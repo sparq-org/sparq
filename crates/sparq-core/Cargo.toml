@@ -30,8 +30,8 @@ parallel = ["dep:rayon", "dep:memchr"]
 # pattern is still answered by one of them, but some merge joins fall back to hashing.
 # ~halves index memory (36 vs 72 B/triple) — for the memory-constrained browser target.
 compact-index = []
-# Experimental lazy tombstone projections. OFF by default: cold
-# reads sort and allocate; forks copy retained projections. See the crate README.
+# Cache sorted deletions on first use of an order. By default, cache on
+# a merge covering all deletions or after the work threshold in the README.
 overlay-deleted-projections = []
 # Out-of-core querying: persist the indexes and memory-map them (native only).
 mmap = ["dep:memmap2", "dep:fs4", "dep:same-file", "dep:winapi-util", "dep:windows-sys"]

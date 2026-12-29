@@ -825,6 +825,8 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
 ///
 /// Both strategies are exact and order-independent; the choice only affects work, never the
 /// boolean. `examined` (distinct values touched) feeds the diagnostic scan counter.
+/// Inlined into the batch closure, its loops compile to more work per value.
+#[inline(never)]
 pub(super) fn block_intersects_anchor(block: &[[Id; 3]], jk: usize, anchor: &AnchorSet) -> (bool, usize) {
     // Cost model: the block scan touches ~`distinct(block)` values at O(1) each; the
     // anchor walk does `|anchor|` binary searches at O(log|block|) each. Prefer the anchor
@@ -873,35 +875,40 @@ pub(super) fn block_intersects_anchor(block: &[[Id; 3]], jk: usize, anchor: &Anc
 /// `None` when no built permutation sorts the matching range by `target_pos` (conservative
 /// decline).
 pub(super) fn skipscan_distinct(graph: &Graph, id_pat: &IdPattern, target_pos: usize) -> Option<(Vec<Id>, usize)> {
-    let scan = graph.store().scan_sorted(id_pat, target_pos);
-    let order = scan.perm.order();
-    // The range's rows are sorted by `target_pos` only when it is the FIRST unbound
-    // column of the chosen permutation's order.
-    if order.into_iter().find(|&c| id_pat[c].is_none()) != Some(target_pos) {
-        return None;
-    }
-    let k = order.iter().position(|&c| c == target_pos)?;
-    skipscan_rows(&scan.rows, |r| r[k])
+    let mut out = Vec::new();
+    let k = id_pat.iter().flatten().count();
+    let flow = graph
+        .store()
+        .scan_batches(id_pat, Some(target_pos), |scan| {
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            distinct_scan_tests::BATCHES.set(distinct_scan_tests::BATCHES.get() + 1);
+            if scan.perm.order().get(k) != Some(&target_pos) {
+                return ControlFlow::Break(());
+            }
+            skipscan_rows(&scan.rows, |r| r[k], &mut out)
+        });
+    let scanned = out.len();
+    flow.is_continue().then_some((out, scanned))
 }
 
 fn skipscan_rows(
     rows: &[[Id; 3]],
     mut key: impl FnMut(&[Id; 3]) -> Id,
-) -> Option<(Vec<Id>, usize)> {
-    let mut out: Vec<Id> = Vec::new();
+    out: &mut Vec<Id>,
+) -> ControlFlow<()> {
     let mut i = 0usize;
     while i < rows.len() {
         if distinct_scan_exhausted(out.len()) {
-            return None;
+            return ControlFlow::Break(());
         }
         let v = key(&rows[i]);
-        out.push(v);
-        // A projected value can span most of the index. Search the suffix
-        // directly to avoid probing a long run twice.
+        // A key can continue in the next batch.
+        if out.last() != Some(&v) {
+            out.push(v);
+        }
         i += rows[i..].partition_point(|r| key(r) <= v).max(1);
     }
-    let scanned = out.len();
-    Some((out, scanned))
+    ControlFlow::Continue(())
 }
 
 /// Returns whether a variable or blank node label repeats within the triple.
@@ -1249,62 +1256,62 @@ pub(super) fn probe_anchor_distinct(
     // pins the FIRST unbound column, so choose the exact permutation ourselves.
     let third = 3 - ppos - jpos;
     let want = perm_for_order([ppos, jpos, third]).ok_or("no such permutation")?;
-    let scan = match graph.store().scan_perm(probe_ip, want) {
-        Some(s) => s,
-        // Permutation not built (e.g. the compact wasm index) or the pattern's bound
-        // positions are not a prefix in it → decline (fall back to the full path).
-        None => return Ok(None),
-    };
-    // `scan_perm` guarantees that order.
-    let (kp, jk) = (0, 1);
-    debug_assert_eq!(scan.perm.order()[kp], ppos);
-    debug_assert_eq!(scan.perm.order()[jk], jpos);
-    let rows = scan.rows.as_ref();
     let mut out: Vec<Id> = Vec::new();
     let mut scanned = 0usize;
-    let mut i = 0usize;
-    // `a.sorted` is non-empty (checked above) and sorted, so min/max are its ends.
-    let (a_min, a_max) = (a.sorted[0], a.sorted[a.sorted.len() - 1]);
-    while i < rows.len() {
-        if budget::exhausted(out.len()) {
-            return Ok(None);
+    let flow = graph.store().scan_perm_batches(probe_ip, want, |scan| {
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        distinct_scan_tests::BATCHES.set(distinct_scan_tests::BATCHES.get() + 1);
+        // The columns of `?p` and the join value in the requested order.
+        let (kp, jk) = (0, 1);
+        let rows = scan.rows.as_ref();
+        let mut i = 0usize;
+        // `a.sorted` is non-empty (checked above) and sorted, so min/max are its ends.
+        let (a_min, a_max) = (a.sorted[0], a.sorted[a.sorted.len() - 1]);
+        while i < rows.len() {
+            if budget::exhausted(out.len()) {
+                return ControlFlow::Break(());
+            }
+            let pv_id = rows[i][kp];
+            let block_len = equal_run_len(&rows[i..], |r| r[kp] <= pv_id);
+            let block = &rows[i..i + block_len];
+            i += block_len;
+            // A hit settles this predicate. A miss only rules out this batch.
+            if out.last() == Some(&pv_id) || seen.contains(&pv_id) {
+                continue;
+            }
+            // The block is join-variable-sorted, so its join range is [first, last]. When that
+            // range is DISJOINT from the anchor set's id range, no anchor member can occur in
+            // it — reject the whole `?p` in O(1) (the common loose-scan win for value-typed
+            // predicates whose objects never overlap the entity id range).
+            let (bmin, bmax) = (block[0][jk], block[block.len() - 1][jk]);
+            scanned += 1;
+            if bmax < a_min || bmin > a_max {
+                continue;
+            }
+            // (sq-7d3dj.30.10) CLIP the join-sorted block to the anchor's id window
+            // `[a_min, a_max]` with two binary searches: every anchor member lies in that
+            // window, so no join value OUTSIDE it can be a hit — dropping them cannot change
+            // the answer. When the anchor entities occupy a narrow id band this discards the
+            // bulk of a large no-hit block in O(log n); when they do not it is two cheap
+            // binary searches and the full gallop below still runs.
+            let cs = block.partition_point(|r| r[jk] < a_min);
+            let ce = block.partition_point(|r| r[jk] <= a_max);
+            let clipped = &block[cs..ce];
+            // Existence: does any join value in the clipped block belong to the anchor set?
+            // Drive from whichever side is shorter: gallop the clipped block's distinct values
+            // with a membership test when the block (post-clip) is the shorter side; otherwise
+            // walk the sorted anchor and binary-search each member into the block. Early-exit
+            // on the first common id. (sq-7d3dj.30.10)
+            let (hit, examined) = block_intersects_anchor(clipped, jk, &a);
+            scanned += examined;
+            if hit {
+                out.push(pv_id);
+            }
         }
-        let pv_id = rows[i][kp];
-        let block_len = equal_run_len(&rows[i..], |r| r[kp] <= pv_id);
-        let block = &rows[i..i + block_len];
-        i += block_len;
-        // Already emitted by an earlier branch — no re-check needed.
-        if seen.contains(&pv_id) {
-            continue;
-        }
-        // The block is join-variable-sorted, so its join range is [first, last]. When that
-        // range is DISJOINT from the anchor set's id range, no anchor member can occur in
-        // it — reject the whole `?p` in O(1) (the common loose-scan win for value-typed
-        // predicates whose objects never overlap the entity id range).
-        let (bmin, bmax) = (block[0][jk], block[block.len() - 1][jk]);
-        scanned += 1;
-        if bmax < a_min || bmin > a_max {
-            continue;
-        }
-        // (sq-7d3dj.30.10) CLIP the join-sorted block to the anchor's id window
-        // `[a_min, a_max]` with two binary searches: every anchor member lies in that
-        // window, so no join value OUTSIDE it can be a hit — dropping them cannot change
-        // the answer. When the anchor entities occupy a narrow id band this discards the
-        // bulk of a large no-hit block in O(log n); when they do not it is two cheap
-        // binary searches and the full gallop below still runs.
-        let cs = block.partition_point(|r| r[jk] < a_min);
-        let ce = block.partition_point(|r| r[jk] <= a_max);
-        let clipped = &block[cs..ce];
-        // Existence: does any join value in the clipped block belong to the anchor set?
-        // Drive from whichever side is shorter: gallop the clipped block's distinct values
-        // with a membership test when the block (post-clip) is the shorter side; otherwise
-        // walk the sorted anchor and binary-search each member into the block. Early-exit
-        // on the first common id. (sq-7d3dj.30.10)
-        let (hit, examined) = block_intersects_anchor(clipped, jk, &a);
-        scanned += examined;
-        if hit {
-            out.push(pv_id);
-        }
+        ControlFlow::Continue(())
+    });
+    if flow != Some(ControlFlow::Continue(())) {
+        return Ok(None);
     }
     Ok(Some((out, scanned)))
 }
@@ -2894,21 +2901,22 @@ fn eval_project_input(
     eval_modified(graph, local, inner)
 }
 
-/// Keep the full width for working-set accounting. A residual filter
-/// must be evaluable using only projected variables.
+/// A residual filter must be evaluable using only projected variables.
 #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
 fn can_narrow_join(patterns: &[TriplePattern], residual: &[Expression], vars: &[Variable]) -> bool {
-    if vars.len() > Row::new().inline_size()
-        || budget::working_set_limited()
+    if (budget::working_set_limited() && patterns.len() < 3)
+        || vars.len() > Row::new().inline_size()
         || !flat_dp_candidate(patterns)
     {
         return false;
     }
-    if residual.is_empty() {
-        return true;
+    if !residual.is_empty() {
+        let visible = vars.iter().cloned().collect();
+        if !residual.iter().all(|f| filter_scope_ok(f, &visible)) {
+            return false;
+        }
     }
-    let visible = vars.iter().cloned().collect();
-    residual.iter().all(|f| filter_scope_ok(f, &visible))
+    !budget::ordinary_plan_required()
 }
 
 /// Evaluates a flattened conjunctive group (triple `patterns` + group `filters`).
@@ -3825,9 +3833,12 @@ fn projected_join_respects_filter_scope_and_budget() {
             assert_eq!(actual.rows, expected.rows);
         });
         NARROW_JOINS.set(0);
-        let result = crate::query_with_budget(&graph, &query, &budget).unwrap();
-        assert_eq!(NARROW_JOINS.get(), usize::from(narrow));
-        assert_eq!(result.rows.len(), count);
+        let run = || crate::query_with_budget(&graph, &query, &budget).unwrap();
+        assert_eq!(crate::with_ordinary_plans(run).rows.len(), count);
+        assert_eq!(NARROW_JOINS.take(), usize::from(narrow));
+        // A query that can start over narrows its joins under a cap too.
+        assert_eq!(run().rows.len(), count);
+        assert_eq!(NARROW_JOINS.take(), usize::from(narrow || limited));
     }
 }
 
@@ -3843,8 +3854,7 @@ impl AnchorSet {
 
 const DISTINCT_POLL_MASK: usize = 4095;
 
-/// Preserve every working-set check. With just a deadline or cancellation
-/// flag, poll in batches as in the unsorted scan.
+/// Check a row or byte cap before each distinct value. Interrupts alone can be batched.
 #[inline]
 fn distinct_scan_exhausted(rows: usize) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
@@ -3890,13 +3900,13 @@ mod distinct_scan_tests {
                 .flat_map(|p| (0..len).map(move |s| [p, s, 0]))
                 .collect();
             let mut reads = 0;
-            let (ids, scanned) = skipscan_rows(&rows, |r| {
+            let mut ids = Vec::new();
+            let flow = skipscan_rows(&rows, |r| {
                 reads += 1;
                 r[0]
-            })
-            .unwrap();
+            }, &mut ids);
+            assert!(flow.is_continue());
             assert_eq!(ids, [0, 1, 2, 3]);
-            assert_eq!(scanned, ids.len());
             // One run head and at most one binary search per distinct key.
             let bound = ids.len() * (2 + rows.len().next_power_of_two().ilog2() as usize);
             assert!(
@@ -3954,7 +3964,74 @@ mod distinct_scan_tests {
     }
 
     thread_local! {
+        pub(super) static BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn pending_distinct_keys_and_anchor_hits_cross_batches() {
+        use std::fmt::Write;
+        let mut data = String::new();
+        for i in 0..320 {
+            writeln!(data, "_:a{i} <urn:member> <urn:t> .").unwrap();
+            writeln!(data, "_:a{i} <urn:hit> _:a{i} .").unwrap();
+            writeln!(data, "<urn:miss{i}> <urn:late> <urn:b> .").unwrap();
+        }
+        data.push_str("_:a1 <urn:gone> _:a2 .");
+        let g = Graph::load_str(&data, "ntriples").unwrap();
+        let limits = crate::QueryBudget::cancelled_by(Default::default());
+        let name = Term::NamedNode(oxrdf::NamedNode::new("urn:g").unwrap());
+        for (pending, fresh, _) in pending_cases(
+            &g,
+            "_:a319 <urn:late> _:a319 .\n_:a1 <urn:hit> _:a50 .",
+            "_:a1 <urn:gone> _:a2 .",
+        ) {
+            // Use the named store directly to check dispatch as well as
+            // the GRAPH wrapper, which has its own scope and dictionary.
+            let mut dataset = Graph::new();
+            dataset.add_named(name.clone(), pending).unwrap();
+            let pending = dataset.named_graph(&name).unwrap();
+            assert!(pending.store().has_overlay());
+            for (body, eligible) in [
+                ("?s ?p ?o", true),
+                (
+                    "?s <urn:member> <urn:t> . ?s ?p ?o",
+                    pending.store().has_perm(sparq_core::store::Perm::Pso),
+                ),
+                ("?s <urn:member> <urn:t> . ?o ?p ?s", true),
+                ("?s ?p ?s", false),
+            ] {
+                let q = format!("SELECT DISTINCT ?p WHERE {{ {body} }}");
+                let expected = assert_same_rows(&fresh, &q, eligible, &limits);
+                BATCHES.take();
+                assert_eq!(assert_same_rows(pending, &q, eligible, &limits), expected);
+                if eligible {
+                    assert!(BATCHES.take() > 1, "{body}");
+                }
+                let named = format!("SELECT DISTINCT ?p WHERE {{ GRAPH <urn:g> {{ {body} }} }}");
+                let mut rows: Vec<_> = crate::query(&dataset, &named)
+                    .unwrap()
+                    .rows
+                    .into_iter()
+                    .map(|r| r[0].as_ref().unwrap().to_string())
+                    .collect();
+                rows.sort();
+                assert_eq!(rows, expected);
+            }
+            let patterns = wcoj_tests::bgp("SELECT * WHERE { ?s <urn:member> <urn:t> . ?o ?p ?s }");
+            let (hits, _) = two_pattern_distinct(
+                pending,
+                &patterns,
+                &Variable::new("p").unwrap(),
+                &FxHashSet::default(),
+                &mut AnchorCache::default(),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(hits.windows(2).all(|w| w[0] < w[1]));
+            let (ids, _) = skipscan_distinct(pending, &[None; 3], 1).unwrap();
+            assert!(ids.windows(2).all(|w| w[0] < w[1]));
+        }
     }
 
     #[test]
@@ -3985,14 +4062,20 @@ mod distinct_scan_tests {
     }
 
     #[test]
-    fn distinct_scans_keep_working_set_checks_and_honor_cancellation() {
+    fn distinct_scans_charge_every_value_and_honor_cancellation() {
         use crate::QueryBudget;
 
         let graph = Graph::load_str("<urn:s> <urn:p> 1, 2, 3, 4 .", "turtle").unwrap();
-        for (max_rows, max_bytes, cancel, polls) in [
-            (Some(1), None, None, 3),
-            (None, Some(budget::BYTES_PER_ID), None, 3),
-            (None, None, Some(std::sync::Arc::new(true.into())), 1),
+        // A cap is charged ahead of each of the 4 values.
+        for (max_rows, max_bytes, cancel, fits, polls) in [
+            (Some(0), None, None, false, 2),
+            (Some(1), None, None, false, 3),
+            (None, Some(budget::BYTES_PER_ID), None, false, 3),
+            (Some(2), None, None, false, 4),
+            (Some(3), None, None, true, 4),
+            (None, Some(2 * budget::BYTES_PER_ID), None, false, 4),
+            (None, Some(3 * budget::BYTES_PER_ID), None, true, 4),
+            (None, None, Some(std::sync::Arc::new(true.into())), false, 1),
         ] {
             let limits = QueryBudget {
                 max_rows,
@@ -4005,12 +4088,13 @@ mod distinct_scan_tests {
                     POLLS.set(0);
                     let pattern = &[None; 3];
                     if anchor {
-                        assert!(collect_var_ids_sorted(&graph, pattern, 2).is_none());
+                        let ids = collect_var_ids_sorted(&graph, pattern, 2);
+                        assert_eq!(ids.is_some(), fits);
                     } else {
-                        assert!(skipscan_distinct(&graph, pattern, 2).is_none());
+                        assert_eq!(skipscan_distinct(&graph, pattern, 2).is_some(), fits);
                     }
                     assert_eq!(POLLS.get(), polls);
-                    assert!(budget::exhausted(0));
+                    assert_eq!(budget::exhausted(0), !fits);
                 });
             }
         }

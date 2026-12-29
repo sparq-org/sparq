@@ -368,11 +368,12 @@ fn assert_greedy_bag(
 ) {
     use sparq_engine::{
         count_prepared_with_budget, query_json_prepared_with_budget, query_prepared_with_budget,
-        without_dp_planner,
+        with_ordinary_plans, without_dp_planner,
     };
     let run = || sorted_bag(query_prepared_with_budget(g, q, budget).unwrap());
-    let expected = without_dp_planner(run);
+    let expected = with_ordinary_plans(|| without_dp_planner(run));
     assert_eq!(expected.len(), count);
+    assert_eq!(with_ordinary_plans(run), expected);
     assert_eq!(run(), expected);
     assert_eq!(count_prepared_with_budget(g, q, budget).unwrap(), count);
     let json = query_json_prepared_with_budget(g, q, budget).unwrap();
