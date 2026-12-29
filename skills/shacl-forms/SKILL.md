@@ -1,6 +1,6 @@
 ---
 name: shacl-forms
-description: "Derive a DASH-compatible, renderer-agnostic form description from SHACL shapes with the opt-in sparq-forms crate: (data graph, shapes graph, focus node, view|edit mode) -> serde-JSON FormDescription — applicable-shape switcher, property-group/field layout (sh:name/sh:description/sh:order/sh:group, sh:inversePath incoming references, sh:deactivated, implicit read-only Other group), DASH widget auto-selection via the documented 0-100 scoring registry (TextField/TextArea/BooleanSelect/Date+DateTimePicker/EnumSelect/InstancesSelect/URIEditor/RichText/SubClass/DetailsEditor and the viewers) with dash:editor/dash:viewer overrides, required/multi cardinality typing, dash:hidden/dash:readOnly/sh:defaultValue presentation flags, per-field constraints and opt-in live SHACL validation hints with DASH suggestions (dash:suggestionGenerator and built-in repairs), and nested sh:node sub-forms, RDF 1.2 annotations of a value (reifiers, sh:reifierShape), read-only sh:values computed fields, dash:propertyRole labels, text direction and the non-abstract classes a new value can have; then review an edited form on an overlay (validation, guard mode, dash:composite, working copies) and get the one SPARQL UPDATE that commits it. Use when an agent or GUI needs a shape-directed data-entry/edit/view form for a focus node (headless: no GUI deps, builds for wasm32)."
+description: "Derive a DASH-compatible, renderer-agnostic form description from SHACL shapes with the opt-in sparq-forms crate: (data graph, shapes graph, focus node, view|edit mode) -> serde-JSON FormDescription — applicable-shape switcher, property-group/field layout (sh:name/sh:description/sh:order/sh:group, sh:inversePath incoming references, sh:deactivated, implicit read-only Other group), DASH widget auto-selection via the documented 0-100 scoring registry (TextField/TextArea/BooleanSelect/Date+DateTimePicker/EnumSelect/InstancesSelect/URIEditor/RichText/SubClass/DetailsEditor and the viewers) with dash:editor/dash:viewer overrides, required/multi cardinality typing, dash:hidden/dash:readOnly/sh:defaultValue presentation flags, per-field constraints and opt-in live SHACL validation hints with DASH suggestions (dash:suggestionGenerator and built-in repairs), nested sh:node sub-forms, RDF 1.2 annotations of a value (reifiers, sh:reifierShape), read-only sh:values computed fields, dash:propertyRole labels, text direction and the non-abstract classes a new value can have; then review an edited form on an overlay (validation, guard mode, dash:composite, working copies) and get the one SPARQL UPDATE that commits it. Use when an agent or GUI needs a shape-directed data-entry/edit/view form for a focus node (headless: no GUI deps, builds for wasm32)."
 license: MIT
 metadata:
   version: "0.1.0"
@@ -191,7 +191,8 @@ What the description carries (all serde `Serialize + Deserialize`):
   when there is neither. The field's own `role` is that IRI.
 - **`instantiable`** — for `sh:class` in edit mode: `{classes: [{class, label?}], cut?}`,
   the named classes and their subclasses in the data graph (where validation looks for
-  them), without those with `dash:abstract true` in either graph. An empty list means that nothing can be created there.
+  them), without those with `dash:abstract true` in either graph. An empty list means
+  that nothing can be created there.
 - **`term.direction`** — `"ltr"` or `"rtl"` on a language-tagged literal.
 
 Amortise shape parsing across focus nodes with `derive_form_with_model`

@@ -100,8 +100,9 @@ assert_eq!(field.widget.editor.as_deref(),
   removed RDF terms, while `try_sparql_update` renders them as one SPARQL 1.1
   `DELETE`/`INSERT` request (`Ok(None)` when nothing changed). It refuses an
   edit to a read-only, inverse or non-bare-property-path field, and one to an existing
-  blank node or that drops an annotation, which need `review`, and any term or field path it cannot render safely, such as an
-  invalid IRI, blank-node label or language tag. IRIs are validated, never
+  blank node or that drops an annotation, which need `review`, and any term or field
+  path it cannot render safely, such as an invalid IRI, blank-node label or language
+  tag. IRIs are validated, never
   escaped; triple terms accept the full RDF 1.2 grammar (e.g. `_:a..b`),
   nested up to 128 levels like sparq-core's N-Triples parser.
   An editable path that is not exactly a path derive renders (one valid
