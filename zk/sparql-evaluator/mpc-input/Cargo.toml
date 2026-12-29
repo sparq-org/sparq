@@ -1,0 +1,16 @@
+# The relation between a holder's signed credentials and what it commits to in a run of
+# `sparq_mpc::three_party`. Compiled into its own guest image, and natively for the prover.
+# `proof-methods/mpc-input` tests it against the engine.
+[package]
+name = "sparq-mpc-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+chacha20 = { version = "0.10", default-features = false, features = ["rng"] }
+serde.workspace = true
+sha2.workspace = true
+oxrdf = { version = "0.3", features = ["rdf-12"] }
+sparq-proved-evaluator-model = { path = "../model", features = ["authenticated-rdf"] }

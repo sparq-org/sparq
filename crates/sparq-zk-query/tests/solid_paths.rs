@@ -693,7 +693,9 @@ fn engine(target: &str, data: &[Credential]) -> Option<bool> {
             if q.predicate.as_str() == graphs::ISSUER {
                 rdf += &format!(
                     "_:g{i} <{}> {} <{}> .\n",
-                    graphs::VERIFIED_ISSUER, q.object, sparq_zk_query::credential::VERIFIED_ISSUERS
+                    graphs::VERIFIED_ISSUER,
+                    q.object,
+                    sparq_zk_query::credential::VERIFIED_ISSUERS
                 );
             }
         }
@@ -749,8 +751,10 @@ fn membership(p: &Predicate) -> bool {
 }
 #[test]
 fn canonical_membership_matches_only_the_same_term() {
-    let Some(gate) = support::gate("canonical_membership_matches_only_the_same_term", &["nargo"])
-    else {
+    let Some(gate) = support::gate(
+        "canonical_membership_matches_only_the_same_term",
+        &["nargo"],
+    ) else {
         return;
     };
     use sparq_zk_query::{credential::assemble_issuer_dataset, interp::evaluate_dataset};
@@ -769,7 +773,11 @@ fn canonical_membership_matches_only_the_same_term() {
         let (data, policy) = canonical_fixtures(target, case);
         let dataset = assemble_issuer_dataset(&data, &policy.trust_members, DIGEST).unwrap();
         let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
-        assert_eq!(released_for(target, &trace.result), Some(expected), "{case}");
+        assert_eq!(
+            released_for(target, &trace.result),
+            Some(expected),
+            "{case}"
+        );
         assert_eq!(engine(target, &data), Some(expected), "engine {case}");
         if case == "excluded-lang" {
             continue;
@@ -938,9 +946,7 @@ fn canonical_table_buckets_refuse_outer_and_body_overflow() {
         let dataset = assemble_issuer_dataset(&data, &policy.trust_members, DIGEST).unwrap();
         evaluate_dataset(plan, &dataset, &SuiteEncoder)
     };
-    let refused = |result: Result<Trace, sparq_zk_query::Error>| {
-        matches!(result, Err(sparq_zk_query::Error::Capacity(m)) if m == "per-table operator output")
-    };
+    let refused = |result: Result<Trace, sparq_zk_query::Error>| matches!(result, Err(sparq_zk_query::Error::Capacity(m)) if m == "per-table operator output");
     // Outer R4, body R32.
     let plan = canonical_plan(target, Size::Request);
     let rows: Vec<_> = plan.nodes().iter().map(|n| n.output.capacity).collect();
@@ -1444,9 +1450,19 @@ fn target_capacity_and_reserved_issuer_controls() {
         assert_eq!(p.credential_quad_capacities(), vec![64; 4]);
         assert_eq!(p.capacity().rows_per_table, 4);
         assert_eq!(p.bounds().rows_per_table, 32);
-        assert!(p.nodes().iter().all(|n| matches!(n.output.capacity,4|32)));
-        assert!(p.nodes().iter().filter(|n| n.output.capacity==32).all(|n|
-            n.output.variables.iter().any(|v| matches!(p.variable_names()[*v as usize].as_str(),"c"|"d"|"m"))));
+        assert!(p
+            .nodes()
+            .iter()
+            .all(|n| matches!(n.output.capacity, 4 | 32)));
+        assert!(p
+            .nodes()
+            .iter()
+            .filter(|n| n.output.capacity == 32)
+            .all(|n| n
+                .output
+                .variables
+                .iter()
+                .any(|v| matches!(p.variable_names()[*v as usize].as_str(), "c" | "d" | "m"))));
     }
     let mut reversed = fixtures("recycled-sum", "honest");
     reversed.reverse();
@@ -1582,8 +1598,14 @@ fn required_closed_value_reads_fail_at_actual_query_sites() {
         let workspace = tempfile::tempdir().unwrap();
         write_package(&package, workspace.path());
         let honest = render(&p, &data, &trace, true);
-        execute(&gate, workspace.path(), &package.name, &honest, "reads_honest")
-            .unwrap_or_else(|e| panic!("{target}: {e}"));
+        execute(
+            &gate,
+            workspace.path(),
+            &package.name,
+            &honest,
+            "reads_honest",
+        )
+        .unwrap_or_else(|e| panic!("{target}: {e}"));
         let (node, input, cell) = required_value_read(target, &p, &trace);
         let key = cell.key[1..].to_vec();
         let marker = format!(
@@ -1637,7 +1659,10 @@ mod post_quantum {
         witness::{prover_toml_pq, HashHolderWitness, PqInput},
     };
     const HOLDER_SECRET: u64 = 0x5eed_4a11;
-    const METHOD: &str = "urn:method";
+    /// One verification method per issuer.
+    fn method(issuer: usize) -> oxrdf::NamedNode {
+        oxrdf::NamedNode::new(format!("urn:method:{issuer}")).unwrap()
+    }
     /// Holder-key node quads per credential.
     pub const HOLDER_QUADS: u32 = 3;
 
@@ -1673,7 +1698,7 @@ mod post_quantum {
             (0..ISSUERS.len())
                 .map(|i| PqTrustMember {
                     issuer: oxrdf::NamedNode::new_unchecked(ISSUERS[i]),
-                    verification_method: oxrdf::NamedNode::new_unchecked(METHOD),
+                    verification_method: method(i),
                     key_word: match self {
                         Self::HashBased(k) => member_hbs::key_word(&k[i].public_key()),
                         Self::MlDsa(k) => member_mldsa::key_word(&member_mldsa::public_key(&k[i])),
@@ -1684,7 +1709,7 @@ mod post_quantum {
         fn issue(&mut self, document: &str, issuer: usize, salt: Fr) -> PqCredential {
             match self {
                 Self::HashBased(keys) => {
-                    let config = format!("_:proof <https://w3id.org/security#cryptosuite> \"{}\" .\n_:proof <https://w3id.org/security#verificationMethod> <{METHOD}> .\n", member_hbs::LMS_POSEIDON2_MERKLE_2026);
+                    let config = format!("_:proof <https://w3id.org/security#cryptosuite> \"{}\" .\n_:proof <https://w3id.org/security#verificationMethod> {} .\n", member_hbs::LMS_POSEIDON2_MERKLE_2026, method(issuer));
                     let key = &mut keys[issuer];
                     let public = key.public_key();
                     PqCredential::hash_based(
@@ -1693,7 +1718,7 @@ mod post_quantum {
                     )
                 }
                 Self::MlDsa(keys) => {
-                    let config = format!("_:proof <https://w3id.org/security#cryptosuite> \"{}\" .\n_:proof <https://w3id.org/security#verificationMethod> <{METHOD}> .\n", member_mldsa::MLDSA44_POSEIDON2_MERKLE_2026);
+                    let config = format!("_:proof <https://w3id.org/security#cryptosuite> \"{}\" .\n_:proof <https://w3id.org/security#verificationMethod> {} .\n", member_mldsa::MLDSA44_POSEIDON2_MERKLE_2026, method(issuer));
                     PqCredential::ml_dsa(
                         member_mldsa::issue(document, &config, &keys[issuer], salt).unwrap(),
                         member_mldsa::public_key(&keys[issuer]),
@@ -1714,10 +1739,19 @@ mod post_quantum {
                 let document = format!("{}{holder}", c.credential.document);
                 let issuer = ISSUERS
                     .iter()
-                    .position(|i| document.contains(&format!("<{}> <{}> <{i}>", "urn:credential", graphs::ISSUER)))
+                    .position(|i| {
+                        document.contains(&format!(
+                            "<{}> <{}> <{i}>",
+                            "urn:credential",
+                            graphs::ISSUER
+                        ))
+                    })
                     .expect("fixture issuer");
                 let c = keys.issue(&document, issuer, Fr::from(700 + n as u64));
-                (sparq_merkle_suite::poseidon::field_bytes(c.signed_message().unwrap()), c)
+                (
+                    sparq_merkle_suite::poseidon::field_bytes(c.signed_message().unwrap()),
+                    c,
+                )
             })
             .collect();
         out.sort_unstable_by_key(|(m, _)| *m);
@@ -1759,9 +1793,15 @@ mod post_quantum {
         let members = keys.members();
         let plan = plan(target, suite, true);
         let dataset = credential_pq::assemble_dataset(&data, &members, DIGEST).unwrap();
-        let trace = sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+        let trace =
+            sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
         assert_eq!(released_for(target, &trace.result), Some(true), "{target}");
-        Case { plan, data, members, trace }
+        Case {
+            plan,
+            data,
+            members,
+            trace,
+        }
     }
     pub fn render(case: &Case, trace: &Trace) -> Result<String, sparq_zk_query::Error> {
         prover_toml_pq(
@@ -1805,13 +1845,23 @@ mod post_quantum {
             );
             // A wrong holder preimage has no witness.
             let wrong = input.replacen(
-                &format!("secret = \"{}\"", sparq_zk::field::field_to_hex(&Fr::from(HOLDER_SECRET))),
+                &format!(
+                    "secret = \"{}\"",
+                    sparq_zk::field::field_to_hex(&Fr::from(HOLDER_SECRET))
+                ),
                 "secret = \"0x02\"",
                 1,
             );
             assert_ne!(wrong, input, "{target}");
             assert!(
-                execute(gate, workspace.0.path(), &package.name, &wrong, "pq_wrong_holder").is_err(),
+                execute(
+                    gate,
+                    workspace.0.path(),
+                    &package.name,
+                    &wrong,
+                    "pq_wrong_holder"
+                )
+                .is_err(),
                 "{target}"
             );
             if let Some(root) = &export {
@@ -1821,7 +1871,8 @@ mod post_quantum {
                 if suite == IssuerSuite::MlDsa44 {
                     let signatures = credential_pq::released_signatures(&case.data).unwrap();
                     let bytes: usize = signatures.iter().map(|s| s.signature.len()).sum();
-                    std::fs::write(dir.join("released_signature_bytes"), bytes.to_string()).unwrap();
+                    std::fs::write(dir.join("released_signature_bytes"), bytes.to_string())
+                        .unwrap();
                 }
             }
             eprintln!("{} target {target}: execution accepted; altered result and wrong holder secret refused", suite.name());
@@ -1849,6 +1900,7 @@ mod post_quantum {
         let member = data[0].trust_member().unwrap();
         let mut other = member.clone();
         other.issuer = oxrdf::NamedNode::new_unchecked(ISSUERS[1]);
+        other.verification_method = method(1);
         let members = vec![member, other];
         let plan = sparq_zk_query::lower::lower(
             "ASK {}",
@@ -1865,7 +1917,8 @@ mod post_quantum {
             ..Default::default()
         });
         let dataset = credential_pq::assemble_dataset(&data, &members, DIGEST).unwrap();
-        let trace = sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+        let trace =
+            sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
         Case {
             plan,
             data,
@@ -1936,12 +1989,13 @@ mod post_quantum {
         );
     }
 
-    pub fn change_release(case: &Case, input: &str, message: bool) -> String {
+    pub fn change_release(case: &Case, input: &str, block: &str) -> String {
         use sparq_zk_query::statement::{binding, hex, Layout, Statement};
         let plan = &case.plan;
-        let envelope = sparq_zk_query::witness::pq_envelope_inputs(&policy(), &case.members).unwrap();
+        let envelope =
+            sparq_zk_query::witness::pq_envelope_inputs(&policy(), &case.members).unwrap();
         let signatures = credential_pq::released_signatures(&case.data).unwrap();
-        let revealed = credential_pq::verify_released(&signatures).unwrap();
+        let revealed = credential_pq::verify_released(&signatures, &case.members).unwrap();
         let statement = Statement {
             request_digest: DIGEST,
             input_commitment: plan
@@ -1950,19 +2004,26 @@ mod post_quantum {
                 .unwrap(),
             signature_mode: 0,
             result: case.trace.witness_result(plan).unwrap(),
+            result_digest: [0; 32],
         };
         let mut words = Layout::new(plan)
             .reconstruct_revealed(plan, &statement, &envelope, &revealed)
             .unwrap();
-        // In a one-slot statement the final words are message, key, binding.
-        // Rebind the altered public input so only the opening check can reject it.
+        // In a one-slot statement the final words are the message, key, method
+        // and issuer, then the binding. Rebind the altered public input so only
+        // the opening check can reject it.
+        let blocks = ["messages", "keys", "methods", "issuers"];
         let old_binding = words.pop().unwrap();
-        let i = words.len() - if message { 2 } else { 1 };
+        let i = words.len() - blocks.len() + blocks.iter().position(|b| *b == block).unwrap();
         let old = words[i];
         words[i][31] ^= 1;
-        assert_eq!(input.matches(&hex(old)).count(), 1);
+        let line = input
+            .lines()
+            .find(|line| line.starts_with(&format!("revealed_{block} = ")))
+            .unwrap();
+        assert_eq!(line.matches(&hex(old)).count(), 1);
         input
-            .replace(&hex(old), &hex(words[i]))
+            .replace(line, &line.replace(&hex(old), &hex(words[i])))
             .replace(&hex(old_binding), &hex(binding(&words).unwrap()))
     }
 
@@ -1983,7 +2044,7 @@ mod post_quantum {
     fn member_plans_change_only_their_own_hash() {
         let target = TARGETS[0];
         let default = canonical_plan(target, Size::Small);
-        // Captured from main (18700d3bb), insurance-count with bounds 2/8/2.
+        // The insurance-count program with bounds 2/8/2.
         use sha2::{Digest, Sha256};
         assert_eq!(
             blake3::Hash::from(default.hash()).to_hex().as_str(),
@@ -1993,11 +2054,14 @@ mod post_quantum {
         let source = &package.files[&format!("{}/src/main.nr", package.name)];
         assert_eq!(
             format!("{:x}", Sha256::digest(source)),
-            "98339ca57226f56d16462b98a686ed3049a1ab8193b8d3645b6b586ec79d44a2"
+            "96a27b2282fb3e50038ab71264a7e2a9ec37a30e79596770d5d812d0f49889da"
         );
         assert_eq!(
             default.hash(),
-            default.clone().with_issuer_suite(IssuerSuite::Schnorr).hash()
+            default
+                .clone()
+                .with_issuer_suite(IssuerSuite::Schnorr)
+                .hash()
         );
         let a = default.clone().with_issuer_suite(IssuerSuite::HashBased);
         let b = default.clone().with_issuer_suite(IssuerSuite::MlDsa44);
@@ -2006,7 +2070,9 @@ mod post_quantum {
         assert_ne!(a.hash(), b.hash());
         assert_eq!(
             codegen::generate(&default).unwrap().files,
-            codegen::generate(&default.clone().with_issuer_suite(IssuerSuite::Schnorr)).unwrap().files
+            codegen::generate(&default.clone().with_issuer_suite(IssuerSuite::Schnorr))
+                .unwrap()
+                .files
         );
     }
     /// The default member at the same bounds, without holder binding: the
@@ -2014,7 +2080,11 @@ mod post_quantum {
     #[test]
     fn default_member_renders_at_member_bounds() {
         let export = std::env::var_os("SPARQ_PQ_EXPORT").map(std::path::PathBuf::from);
-        let targets = if export.is_some() { &TARGETS[..] } else { &TARGETS[..1] };
+        let targets = if export.is_some() {
+            &TARGETS[..]
+        } else {
+            &TARGETS[..1]
+        };
         for &target in targets {
             let (data, policy) = canonical_fixtures(target, "honest");
             let plan = plan(target, IssuerSuite::Schnorr, false);
@@ -2040,9 +2110,22 @@ mod post_quantum {
     fn released_signatures_are_checked_natively() {
         let case = case(TARGETS[0], IssuerSuite::MlDsa44);
         let mut signatures = credential_pq::released_signatures(&case.data).unwrap();
-        credential_pq::verify_released(&signatures).unwrap();
+        credential_pq::verify_released(&signatures, &case.members).unwrap();
+        let honest = signatures[0].clone();
         signatures[0].message[31] ^= 1;
-        assert!(credential_pq::verify_released(&signatures).is_err());
+        assert!(credential_pq::verify_released(&signatures, &case.members).is_err());
+        // Each identifier must agree with the policy entry.
+        let other = oxrdf::NamedNode::new("urn:other").unwrap();
+        for change in [
+            |r: &mut credential_pq::ReleasedSignature, o| r.identifiers.verification_method = o,
+            |r: &mut credential_pq::ReleasedSignature, o| r.identifiers.issuer = Some(o),
+            |r: &mut credential_pq::ReleasedSignature, o| r.identifiers.securing_mechanism = o,
+            |r: &mut credential_pq::ReleasedSignature, _| r.identifiers.cryptosuite.clear(),
+        ] {
+            let mut record = honest.clone();
+            change(&mut record, other.clone());
+            assert!(credential_pq::verify_released(&[record], &case.members).is_err());
+        }
     }
 }
 
@@ -2059,7 +2142,8 @@ fn hash_based_member_executes_all_six_solid_targets() {
 }
 #[test]
 fn ml_dsa_member_executes_all_six_solid_targets() {
-    let Some(gate) = support::gate("ml_dsa_member_executes_all_six_solid_targets", &["nargo"]) else {
+    let Some(gate) = support::gate("ml_dsa_member_executes_all_six_solid_targets", &["nargo"])
+    else {
         return;
     };
     post_quantum::run(&gate, sparq_zk_query::plan::IssuerSuite::MlDsa44);
@@ -2098,7 +2182,7 @@ fn pq_checks_released_message() {
         &gate,
         sparq_zk_query::plan::IssuerSuite::MlDsa44,
         "revealed credential message",
-        |case, input| post_quantum::change_release(case, input, true),
+        |case, input| post_quantum::change_release(case, input, "messages"),
     );
     support::complete(gate);
 }
@@ -2112,7 +2196,35 @@ fn pq_checks_released_key() {
         &gate,
         sparq_zk_query::plan::IssuerSuite::MlDsa44,
         "revealed credential key",
-        |case, input| post_quantum::change_release(case, input, false),
+        |case, input| post_quantum::change_release(case, input, "keys"),
+    );
+    support::complete(gate);
+}
+
+#[test]
+fn pq_checks_released_method() {
+    let Some(gate) = support::gate("pq_checks_released_method", &["nargo"]) else {
+        return;
+    };
+    post_quantum::check_guard(
+        &gate,
+        sparq_zk_query::plan::IssuerSuite::MlDsa44,
+        "revealed credential method",
+        |case, input| post_quantum::change_release(case, input, "methods"),
+    );
+    support::complete(gate);
+}
+
+#[test]
+fn pq_checks_released_issuer() {
+    let Some(gate) = support::gate("pq_checks_released_issuer", &["nargo"]) else {
+        return;
+    };
+    post_quantum::check_guard(
+        &gate,
+        sparq_zk_query::plan::IssuerSuite::MlDsa44,
+        "revealed credential issuer",
+        |case, input| post_quantum::change_release(case, input, "issuers"),
     );
     support::complete(gate);
 }

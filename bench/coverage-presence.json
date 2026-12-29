@@ -4,10 +4,18 @@
     "Counted from source (no compile) by scripts/coverage-presence.py, run every commit by the .github/workflows/ci.yml coverage job. The floor only RISES (--seed will not lower without --allow-lower). Regenerate after adding tests: scripts/coverage-presence.py --seed."
   ],
   "crates": {
+    "sparq-acbench": {
+      "had_integration_dir": true,
+      "min_tests": 145
+    },
     "sparq-algos": {
       "had_integration_dir": true,
       "min_tests": 26,
       "note": "[OPUS-4.8] sq-bif.8: 28 #[test]s measured (22 inline src oracles + 6 tests/topology_oracles.rs integration cases); floor 26 leaves a small margin. integration dir added by this bead."
+    },
+    "sparq-arrow": {
+      "had_integration_dir": true,
+      "min_tests": 46
     },
     "sparq-bench": {
       "had_integration_dir": false,
@@ -31,9 +39,29 @@
       "had_integration_dir": true,
       "min_tests": 10
     },
+    "sparq-conformance-floors": {
+      "had_integration_dir": false,
+      "min_tests": 2
+    },
     "sparq-core": {
       "had_integration_dir": true,
       "min_tests": 67
+    },
+    "sparq-crdt": {
+      "had_integration_dir": false,
+      "min_tests": 84
+    },
+    "sparq-difftest": {
+      "had_integration_dir": true,
+      "min_tests": 52
+    },
+    "sparq-dl-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 24
+    },
+    "sparq-e2ee-ng": {
+      "had_integration_dir": true,
+      "min_tests": 90
     },
     "sparq-engine": {
       "had_integration_dir": true,
@@ -57,6 +85,10 @@
       "had_integration_dir": true,
       "min_tests": 50
     },
+    "sparq-fedplan-mpc": {
+      "had_integration_dir": false,
+      "min_tests": 115
+    },
     "sparq-forms": {
       "had_integration_dir": true,
       "min_tests": 44,
@@ -74,14 +106,81 @@
       "had_integration_dir": true,
       "min_tests": 14
     },
+    "sparq-http3": {
+      "had_integration_dir": true,
+      "min_tests": 8
+    },
     "sparq-introspect": {
       "had_integration_dir": true,
       "min_tests": 15
     },
+    "sparq-jsonld": {
+      "had_integration_dir": true,
+      "min_tests": 480
+    },
+    "sparq-jsonld-registry": {
+      "had_integration_dir": true,
+      "min_tests": 9
+    },
+    "sparq-kb": {
+      "had_integration_dir": true,
+      "min_tests": 160
+    },
+    "sparq-lws-authn": {
+      "had_integration_dir": false,
+      "min_tests": 12
+    },
+    "sparq-lws-authn-openid": {
+      "had_integration_dir": false,
+      "min_tests": 19
+    },
+    "sparq-lws-authn-saml": {
+      "had_integration_dir": false,
+      "min_tests": 16
+    },
+    "sparq-lws-authn-ssi": {
+      "had_integration_dir": false,
+      "min_tests": 6
+    },
+    "sparq-lws-blob-fs": {
+      "had_integration_dir": true,
+      "min_tests": 18
+    },
+    "sparq-lws-blob-key": {
+      "had_integration_dir": false,
+      "min_tests": 5
+    },
+    "sparq-lws-blob-object": {
+      "had_integration_dir": true,
+      "min_tests": 8
+    },
     "sparq-lws-core": {
       "had_integration_dir": true,
-      "min_tests": 1000,
-      "note": "[OPUS-5] sq-gg0qq.11: RATCHETED 880 -> 1000. The 880 floor was seeded at import (sq-gg0qq.2, 893 #[test]s from jeswr/solid-server-rs@1e555b10); the crate has since grown to 1014 counted #[test]/#[tokio::test]/#[rstest] attributes (inline unit + tests/ integration), so the old floor carried 134 tests of slack and would no longer catch a large test loss. Floor 1000 leaves a small margin; recount with scripts/coverage-presence.py --check. The line-% floor (bench/coverage-floor.json) is STILL absent for this crate: seeding one requires a real cargo-llvm-cov measurement (scripts/coverage-gate.py --seed), which sq-gg0qq.11 had no toolchain to perform, so the crate stays presence-gated only — open follow-up work, not closed here."
+      "min_tests": 1000
+    },
+    "sparq-lws-crypt": {
+      "had_integration_dir": true,
+      "min_tests": 60
+    },
+    "sparq-lws-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 30
+    },
+    "sparq-lws-ysync": {
+      "had_integration_dir": false,
+      "min_tests": 42
+    },
+    "sparq-mcp": {
+      "had_integration_dir": true,
+      "min_tests": 210
+    },
+    "sparq-merkle-suite": {
+      "had_integration_dir": true,
+      "min_tests": 79
+    },
+    "sparq-metamorph": {
+      "had_integration_dir": true,
+      "min_tests": 103
     },
     "sparq-mpc": {
       "had_integration_dir": false,
@@ -108,9 +207,21 @@
       "min_tests": 0,
       "note": "pyo3 bindings; tested via pytest, not Rust #[test] (see crates/sparq-py/tests)"
     },
+    "sparq-query-protocol": {
+      "had_integration_dir": true,
+      "min_tests": 32
+    },
     "sparq-reason": {
       "had_integration_dir": true,
       "min_tests": 127
+    },
+    "sparq-reason-diff": {
+      "had_integration_dir": true,
+      "min_tests": 11
+    },
+    "sparq-reason-dl": {
+      "had_integration_dir": true,
+      "min_tests": 540
     },
     "sparq-reason-el": {
       "had_integration_dir": true,
@@ -134,6 +245,10 @@
       "had_integration_dir": true,
       "min_tests": 5
     },
+    "sparq-secprop-vocab": {
+      "had_integration_dir": true,
+      "min_tests": 10
+    },
     "sparq-serve": {
       "had_integration_dir": true,
       "min_tests": 78
@@ -150,6 +265,10 @@
       "had_integration_dir": true,
       "min_tests": 6
     },
+    "sparq-shaclc": {
+      "had_integration_dir": true,
+      "min_tests": 27
+    },
     "sparq-sim": {
       "had_integration_dir": true,
       "min_tests": 14
@@ -163,6 +282,10 @@
       "min_tests": 33,
       "note": "[OPUS-4.8] sq-qcnn.3: 35 inline #[test]s measured across the rows/numeric/join/compare modules (all tests live in the src `mod tests` — the crate has no tests/ integration dir); floor 33 leaves a small margin (mirrors the sparq-algos/-canon style). Brought under the presence gate so the correctness core cannot silently lose its tests."
     },
+    "sparq-terse": {
+      "had_integration_dir": true,
+      "min_tests": 52
+    },
     "sparq-text": {
       "had_integration_dir": true,
       "min_tests": 37
@@ -171,21 +294,57 @@
       "had_integration_dir": true,
       "min_tests": 4
     },
+    "sparq-trust": {
+      "had_integration_dir": true,
+      "min_tests": 330
+    },
+    "sparq-vc": {
+      "had_integration_dir": true,
+      "min_tests": 95
+    },
     "sparq-vectors": {
       "had_integration_dir": true,
       "min_tests": 55
+    },
+    "sparq-wac-oracle": {
+      "had_integration_dir": true,
+      "min_tests": 30
     },
     "sparq-wasm": {
       "had_integration_dir": false,
       "min_tests": 14
     },
+    "sparq-wrapper": {
+      "had_integration_dir": true,
+      "min_tests": 94
+    },
     "sparq-zk": {
       "had_integration_dir": true,
       "min_tests": 79
     },
+    "sparq-zk-acir": {
+      "had_integration_dir": true,
+      "min_tests": 92
+    },
     "sparq-zk-compose": {
       "had_integration_dir": true,
       "min_tests": 147
+    },
+    "sparq-zk-query": {
+      "had_integration_dir": true,
+      "min_tests": 414
+    },
+    "sparq-zk-query-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 11
+    },
+    "sparq-zk-result-wasm": {
+      "had_integration_dir": false,
+      "min_tests": 18
+    },
+    "sparq-zkrdf": {
+      "had_integration_dir": true,
+      "min_tests": 220
     }
   }
 }

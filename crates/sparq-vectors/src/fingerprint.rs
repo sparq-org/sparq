@@ -364,6 +364,23 @@ pub fn check_against(
     }
 }
 
+/// The `.spqv` validator proofs in `store.rs` replace [`Fingerprint::from_bytes_opt`] with an
+/// arbitrary result, so the parser's own totality is proved here.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// PROPERTY: `from_bytes_opt` returns for EVERY header block, and only the all-zero block
+    /// reads as "no fingerprint".
+    #[kani::proof]
+    #[kani::unwind(25)] // one step past the FINGERPRINT_LEN bytes of the zero scan
+    fn fingerprint_from_bytes_opt_never_panics() {
+        let block: [u8; FINGERPRINT_LEN] = kani::any();
+        let fingerprint = Fingerprint::from_bytes_opt(&block);
+        assert!(fingerprint.is_none() == (block == [0; FINGERPRINT_LEN]));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // (sq-32i5) fingerprint unit tests: discrimination, round-trip, and the

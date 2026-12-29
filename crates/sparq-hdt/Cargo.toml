@@ -58,7 +58,7 @@ zlib-ng = ["sparq-codec/zlib-ng"]
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io
 # (required to publish — crates.io strips `path`).
-sparq-core = { path = "../sparq-core", version = "0.1.9" }
+sparq-core = { path = "../sparq-core", version = "0.1.10" }
 oxrdf = { workspace = true, optional = true }
 # Read path uses NO features (id-level translation, no sophia adapter). The `write`
 # feature (above) turns on `hdt/nt` to reach `Hdt::read_nt`; `Hdt::write` is
@@ -66,7 +66,7 @@ oxrdf = { workspace = true, optional = true }
 hdt = { version = "0.7", default-features = false }
 # Compressed containers (`.hdt.gz` / `.hdt.zst` / `.hdt.bz2`): streaming decode, detected by
 # magic bytes, and the matching writers for `save`.
-sparq-codec = { path = "../sparq-codec", version = "0.1.9" }
+sparq-codec = { path = "../sparq-codec", version = "0.1.10" }
 # CRC8/CRC32-C verification in the direct decoder (decode.rs). Same
 # crate (and the same CRC params) the wrapped `hdt` reader uses for the bitmap /
 # sequence sections, so the direct path validates byte-for-byte identically.
