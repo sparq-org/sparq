@@ -30,7 +30,12 @@ fn end() -> Fr {
     Fr::from(1u128 << 125) * Fr::from(1u128 << 124)
 }
 impl Directory {
-    pub(super) fn build(group_by: usize, rows: &[Row], skip: &[Fr]) -> Result<Self, Error> {
+    pub(super) fn build(
+        group_by: usize,
+        rows: &[Row],
+        skip: &[Fr],
+        registry: bool,
+    ) -> Result<Self, Error> {
         let mut groups = BTreeMap::new();
         groups.insert(Fr::from(0), (0, vec![]));
         for row in rows {
@@ -55,8 +60,14 @@ impl Directory {
                 lower,
                 upper,
             ];
-            words.extend(group.iter().flatten());
-            words.resize(5 + GROUP * 6, Fr::from(0));
+            let width = if registry {
+                words.extend(group.iter().flat_map(|row| super::registry::row(0, row)));
+                super::registry::row(0, &Row::default()).len()
+            } else {
+                words.extend(group.iter().flatten());
+                Row::default().len()
+            };
+            words.resize(5 + GROUP * width, Fr::from(0));
             leaves[i] = hash(&words);
             upper = lower;
         }
