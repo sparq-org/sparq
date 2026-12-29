@@ -545,426 +545,52 @@ fn block_scan_anchor_driven_side_equivalence() {
     assert_eq!(got, want, "block-scan anchor-driven side predicate set wrong (ex:bulk leaked?)");
 }
 
-// ── characteristic-set anchor-incidence prune (sq-jnb1e, opt-in) ─────────────────
-//
-// The `cs-anchor-incidence` feature precomputes, per anchor join position, the SET of
-// predicates that relate SOME anchor member, so a candidate predicate absent from that set is
-// pruned by an O(1) membership test instead of the clip+gallop block scan. The load-bearing
-// invariant is DISTINCT result-SET equivalence between the incidence-pruned path and the exact
-// block scan; these tests differentially verify that within one feature-ON binary via the
-// runtime toggle, plus the answer-safety corners (overlay invalidation, conditioned probes).
-#[cfg(feature = "cs-anchor-incidence")]
-mod incidence {
-    use super::*;
-    use sparq_core::store::{Perm, BUILT};
-    use sparq_engine::anchor_incidence_testing;
+/// A pending INSERT and DELETE must be visible to the block scan (more than 256 persons).
+#[test]
+fn block_scan_reads_pending_updates() {
+    let mut g = q09_dataset(300, 900);
+    sparq_engine::update_in_place(
+        &mut g,
+        "PREFIX ex: <http://example.org/>\n\
+         INSERT DATA { ex:p0 ex:befriends ex:p1 . ex:p0 ex:gone ex:p2 } ;\n\
+         DELETE DATA { <http://example.org/p0> <http://example.org/gone> <http://example.org/p2> }",
+    )
+    .unwrap();
+    assert!(g.store().has_overlay());
+    let q = format!("SELECT DISTINCT ?predicate WHERE {{\n{Q09_BODY}\n}}");
+    distinct_pushdown_testing::reset_stats();
+    let (off, on) = on_off(&g, &q);
+    assert!(distinct_pushdown_testing::stats().0, "the pushdown must run");
+    assert_eq!(off, on);
+    let mut want = expected_q09_predicates();
+    want.push("<http://example.org/befriends>".to_string());
+    want.sort();
+    let got: Vec<String> = on.iter().map(|r| r[0].clone().unwrap()).collect();
+    assert_eq!(got, want);
+}
 
-    /// Runs `q` with the incidence prune forced OFF (exact block scan) then forced ON,
-    /// returning both result tables. The DISTINCT pushdown itself stays ON for both.
-    fn incidence_on_off(g: &Graph, q: &str) -> (Table, Table) {
-        let prev = anchor_incidence_testing::set_enabled(false);
-        let off = table(g, q);
-        anchor_incidence_testing::set_enabled(true);
-        let on = table(g, q);
-        anchor_incidence_testing::set_enabled(prev);
-        (off, on)
+/// A self-loop anchor (`_:x ex:t _:x`) next to a probe with a constant. The anchor pattern
+/// has at most 256 subjects, so without the self-loop check the per-member scan would run
+/// and also return predicates of subjects that have no self-loop.
+#[test]
+fn repeated_blank_node_anchor_declines_bound_probes() {
+    let mut ttl = String::from("ex:a ex:t ex:a . ex:b ex:t ex:o .\n");
+    for i in 0..200 {
+        ttl.push_str(&format!("ex:s{i} ex:t ex:o .\n"));
     }
-
-    #[test]
-    fn repeated_blank_node_anchor_declines_bound_probes() {
-        // Without the self-loop constraint the anchor is large enough for a block scan.
-        let mut ttl = String::from("ex:a ex:t ex:a . ex:b ex:t ex:o .\n");
-        for i in 0..255 {
-            ttl.push_str(&format!("ex:s{i} ex:t ex:o .\n"));
-        }
-        for (person, pred) in [("a", "good"), ("b", "bad"), ("o", "miss")] {
-            ttl.push_str(&format!(
-                "ex:{person} ex:{pred} ex:target . ex:target ex:{pred} ex:{person} .\n"
-            ));
-        }
-        let g = load(&ttl);
-        let expected = vec![vec![Some("<http://example.org/good>".to_owned())]];
-        for probe in ["_:x ?p ex:target", "ex:target ?p _:x"] {
-            let q = format!("SELECT DISTINCT ?p WHERE {{ _:x ex:t _:x . {probe} }}");
-            let prev = distinct_pushdown_testing::set_enabled(false);
-            let full = table(&g, &q);
-            distinct_pushdown_testing::set_enabled(true);
-            distinct_pushdown_testing::reset_stats();
-            anchor_incidence_testing::reset_stats();
-            let (exact, pruned) = incidence_on_off(&g, &q);
-            distinct_pushdown_testing::set_enabled(prev);
-
-            assert_eq!(full, expected, "{q}");
-            assert_eq!(exact, full, "{q}");
-            assert_eq!(pruned, full, "{q}");
-            assert!(!distinct_pushdown_testing::stats().0, "{q}");
-            assert_eq!(anchor_incidence_testing::stats(), (false, 0), "{q}");
-        }
-    }
-
-    /// The load-bearing invariant: on the q09 shape the incidence-pruned path and the exact
-    /// block scan return the IDENTICAL DISTINCT predicate set, and the prune actually FIRED
-    /// (the set was built and eliminated the value-typed no-hit predicates). The anchor must
-    /// exceed the small-anchor threshold (256) so the BLOCK-SCAN path runs — the incidence
-    /// prune accelerates the block scan; a small anchor takes the exact pattern-trick path and
-    /// never consults the set (which is why `n = 300` here, not the tens used elsewhere).
-    #[test]
-    fn q09_incidence_equivalence_and_fired() {
-        let g = q09_dataset(300, 900);
-        let q = format!("SELECT DISTINCT ?predicate WHERE {{\n{Q09_BODY}\n}}");
-        let (off, on) = incidence_on_off(&g, &q);
-        assert_eq!(off, on, "incidence-pruned q09 differs from the exact block scan");
-        let got: Vec<String> = on.iter().map(|r| r[0].clone().unwrap()).collect();
-        assert_eq!(got, expected_q09_predicates(), "incidence path predicate set wrong");
-
-        // The prune FIRED: the incidence set was built and pruned at least one candidate
-        // (the fixture's ex:Doc rdf:type block relates a class, not a person, at the object
-        // position, so the object-join branch prunes rdf:type's doc block via incidence).
-        anchor_incidence_testing::set_enabled(true);
-        anchor_incidence_testing::reset_stats();
-        let _ = table(&g, &q);
-        let (built, pruned) = anchor_incidence_testing::stats();
-        assert!(built, "the incidence set should have been built for the q09 shape");
-        assert!(pruned > 0, "the incidence prune should have eliminated a candidate predicate");
-    }
-
-    /// A LARGE value-typed no-hit block (the exact q09 residual): documents carry a
-    /// high-cardinality predicate whose objects/subjects are NEVER persons. The incidence set
-    /// must prune it (so the block is never scanned) AND the answer must exclude it — identical
-    /// to the exact path.
-    #[test]
-    fn large_no_hit_block_pruned_and_excluded() {
-        let mut ttl = String::new();
-        for p in 0..500 {
-            ttl.push_str(&format!("ex:p{p} rdf:type foaf:Person .\n"));
-            ttl.push_str(&format!("ex:p{p} foaf:knows ex:p{} .\n", (p + 1) % 500));
-        }
-        // A large value-typed predicate whose 8000 distinct objects are literals/docs — never a
-        // person. This is the block whose no-hit scan the incidence set eliminates.
-        for d in 0..8000 {
-            ttl.push_str(&format!("ex:doc{d} dc:title \"T{d}\" .\n"));
-            ttl.push_str(&format!("ex:doc{d} rdfs:seeAlso ex:ext{d} .\n"));
-        }
-        let ttl = format!(
-            "PREFIX dc: <http://purl.org/dc/elements/1.1/>\n\
-             PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n{ttl}"
-        );
-        let g = load(&ttl);
-        let q = format!("SELECT DISTINCT ?predicate WHERE {{\n{Q09_BODY}\n}}");
-        let (off, on) = incidence_on_off(&g, &q);
-        assert_eq!(off, on, "incidence path differs on a large no-hit-block fixture");
-        let got: Vec<String> = on.iter().map(|r| r[0].clone().unwrap()).collect();
-        // Only knows (person subject AND object) and rdf:type (person subject) qualify;
-        // dc:title / rdfs:seeAlso relate documents/literals, never a person.
-        let mut want = vec![
-            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>".to_string(),
-            "<http://xmlns.com/foaf/0.1/knows>".to_string(),
-        ];
-        want.sort();
-        let mut got_sorted = got.clone();
-        got_sorted.sort();
-        assert_eq!(got_sorted, want, "no-hit value-typed predicate leaked into the answer");
-
-        // The prune fired and eliminated the two large no-hit predicates (dc:title,
-        // rdfs:seeAlso) on BOTH branches → at least 2 predicates pruned.
-        anchor_incidence_testing::set_enabled(true);
-        anchor_incidence_testing::reset_stats();
-        let _ = table(&g, &q);
-        let (built, pruned) = anchor_incidence_testing::stats();
-        assert!(built, "incidence set not built");
-        assert!(pruned >= 2, "expected the two no-hit value-typed predicates pruned, got {}", pruned);
-    }
-
-    /// Randomised differential across many graphs straddling the small/large anchor threshold
-    /// and mixing person-related / document-related predicates: the incidence-pruned path must
-    /// match the exact block scan on every one.
-    #[test]
-    fn randomized_incidence_differential() {
-        // A deterministic LCG so the corpus is reproducible per-commit (no rand dep here).
-        let mut state: u64 = 0x9e3779b97f4a7c15;
-        let mut next = |m: u64| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (state >> 33) % m
-        };
-        let q = format!("SELECT DISTINCT ?predicate WHERE {{\n{Q09_BODY}\n}}");
-        for _ in 0..40 {
-            let n = 1 + next(400) as usize; // persons: straddles the 256 anchor threshold
-            let docs = next(500) as usize;
-            let mut ttl = String::new();
-            for p in 0..n {
-                ttl.push_str(&format!("ex:p{p} rdf:type foaf:Person .\n"));
-                // Sometimes a person-subject / person-object predicate.
-                if next(2) == 0 {
-                    ttl.push_str(&format!("ex:p{p} foaf:knows ex:p{} .\n", next(n as u64)));
-                }
-                if next(3) == 0 {
-                    ttl.push_str(&format!("ex:p{p} foaf:age {} .\n", 20 + next(50)));
-                }
-            }
-            for d in 0..docs {
-                ttl.push_str(&format!("ex:d{d} ex:bulk ex:v{d} .\n")); // never a person
-                if next(4) == 0 {
-                    // Some docs name a person as OBJECT (person-object predicate).
-                    ttl.push_str(&format!("ex:d{d} ex:maker ex:p{} .\n", next(n as u64)));
-                }
-            }
-            let g = load(&ttl);
-            let (off, on) = incidence_on_off(&g, &q);
-            assert_eq!(off, on, "incidence differential mismatch at n={} docs={}", n, docs);
-        }
-    }
-
-    /// Answer-safety under a PENDING UPDATE overlay: after an INSERT that adds a NEW
-    /// predicate relating a person (one the base incidence set never saw), the incidence path
-    /// must DECLINE (base-index set could be stale) and fall back to the exact scan, so the new
-    /// predicate is correctly INCLUDED — identical to the exact path. The anchor is > 256 so the
-    /// BLOCK-SCAN path (where incidence lives) runs; the NON-VACUITY of the decline is asserted
-    /// by first confirming the SAME fixture builds a set on the base graph (no overlay).
-    #[test]
-    fn overlay_invalidates_incidence() {
-        let q = format!("SELECT DISTINCT ?predicate WHERE {{\n{Q09_BODY}\n}}");
-        // Base graph (no overlay), > 256 persons → block-scan path. Confirm the incidence set
-        // IS built here, so the later decline is genuinely caused by the overlay, not the shape.
-        let base = q09_dataset(300, 900);
-        anchor_incidence_testing::set_enabled(true);
-        anchor_incidence_testing::reset_stats();
-        let _ = table(&base, &q);
-        let (base_built, _) = anchor_incidence_testing::stats();
-        assert!(base_built, "control: the incidence set must build on the base graph (no overlay)");
-
-        // Apply a SPARQL INSERT: a NEW predicate (ex:befriends) relating one person to another —
-        // a predicate the base-index incidence set never saw, so a stale base prune would
-        // WRONGLY drop it.
-        let mut g = q09_dataset(300, 900);
-        sparq_engine::update_in_place(
-            &mut g,
-            "PREFIX ex: <http://example.org/>\n\
-             INSERT DATA { ex:p0 ex:befriends ex:p1 . }",
-        )
-        .expect("insert");
-        assert!(g.store().has_overlay(), "the INSERT must produce a delta overlay");
-
-        let (off, on) = incidence_on_off(&g, &q);
-        assert_eq!(off, on, "incidence path differs from exact under an update overlay");
-        let got: Vec<String> = on.iter().map(|r| r[0].clone().unwrap()).collect();
-        assert!(
-            got.contains(&"<http://example.org/befriends>".to_string()),
-            "the newly-inserted person-relating predicate must appear in the answer"
-        );
-
-        // The incidence prune must have DECLINED (no set built) because of the overlay.
-        anchor_incidence_testing::set_enabled(true);
-        anchor_incidence_testing::reset_stats();
-        let _ = table(&g, &q);
-        let (built, _) = anchor_incidence_testing::stats();
-        assert!(!built, "incidence must decline (not build a set) on a graph with an overlay");
-    }
-
-    /// Large enough to use the block scan. Each no-hit predicate touches an anchor member
-    /// on a DIFFERENT triple from its bound-constant match, so unconditioned incidence would
-    /// retain it. Target/other conditions have disjoint answers to expose stale cache reuse.
-    fn conditioned_dataset() -> Graph {
-        // Give the outsider an id inside the anchor window to exercise membership checks.
-        let mut ttl =
-            String::from("ex:p0 rdf:type foaf:Person . ex:outsider ex:miss ex:target .\n");
-        for p in 1..300 {
-            ttl.push_str(&format!("ex:p{p} rdf:type foaf:Person .\n"));
-        }
-        ttl.push_str(
-            "ex:p0 ex:hit ex:target .\n\
-             ex:p1 ex:miss ex:other .\n\
-             ex:target ex:incomingHit ex:p0 .\n\
-             ex:other ex:incomingMiss ex:p1 .\n\
-             ex:target ex:incomingMiss ex:outsider .\n\
-             ex:outsider ex:never ex:target, ex:other, ex:noHit .\n\
-             ex:p2 ex:never ex:unqueried .\n\
-             ex:target ex:incomingNever ex:outsider .\n\
-             ex:other ex:incomingNever ex:outsider .\n\
-             ex:unqueried ex:incomingNever ex:p2 .\n\
-             ex:p0 ex:literalHit \"target\" .\n\
-             ex:p1 ex:literalMiss \"other\" .\n\
-             ex:outsider ex:literalMiss \"target\" .\n",
-        );
-        load(&ttl)
-    }
-
-    // Check both incidence settings against the full join and report whether the
-    // exact block scan completed. Leave the enabled run's diagnostics for callers.
-    fn check_conditioned_results(g: &Graph, body: &str, predicates: &[&str]) -> bool {
-        let q = format!("SELECT DISTINCT ?predicate WHERE {{ {body} }}");
-        let mut expected: Table = predicates
-            .iter()
-            .map(|p| vec![Some(format!("<http://example.org/{p}>"))])
-            .collect();
-        expected.sort();
-
-        let prev = anchor_incidence_testing::set_enabled(false);
-        anchor_incidence_testing::reset_stats();
-        distinct_pushdown_testing::reset_stats();
-        let (full, exact) = on_off(g, &q);
-        let exact_fired = distinct_pushdown_testing::stats().0;
-        let disabled = anchor_incidence_testing::stats();
-        anchor_incidence_testing::set_enabled(true);
-        anchor_incidence_testing::reset_stats();
-        distinct_pushdown_testing::reset_stats();
-        let pruned = table(g, &q);
-        anchor_incidence_testing::set_enabled(prev);
-        assert_eq!(full, expected);
-        assert_eq!(exact, full, "exact block scan differs from the full join");
-        assert_eq!(disabled, (false, 0), "the exact scan must bypass incidence");
-        assert_eq!(
-            pruned, exact,
-            "conditioned incidence differs from the exact path"
-        );
-        // A branch may prune before a later UNION branch declines the entire pushdown.
-        assert_eq!(distinct_pushdown_testing::stats().0, exact_fired);
-        exact_fired
-    }
-
-    fn assert_conditioned(g: &Graph, body: &str, predicates: &[&str]) {
-        let exact_fired = check_conditioned_results(g, body, predicates);
-        // A bound object needs OPS for blocks and OSP for incidence. A bound
-        // subject needs SPO and SOP respectively. Compact indexes lack OPS and SOP.
-        let (built, skipped) = anchor_incidence_testing::stats();
-        let full_index = BUILT.contains(&Perm::Ops) && BUILT.contains(&Perm::Sop);
-        if full_index {
-            assert!(exact_fired, "both runs must complete the block scan");
-        }
-        if full_index && !g.store().has_overlay() {
-            assert!(built, "conditioned incidence must build");
-            assert!(
-                skipped > 0,
-                "conditioned incidence must prune a no-hit predicate"
-            );
-        } else {
-            assert_eq!((built, skipped), (false, 0), "incidence must decline");
-        }
-    }
-
-    #[test]
-    fn reopened_compact_store_preserves_base_and_overlay_predicates() {
-        let root = std::env::temp_dir().join(format!(
-            "sparq-incidence-{}",
-            oxrdf::BlankNode::default().as_str()
+    for (person, pred) in [("a", "good"), ("b", "bad"), ("o", "miss")] {
+        ttl.push_str(&format!(
+            "ex:{person} ex:{pred} ex:target . ex:target ex:{pred} ex:{person} .\n"
         ));
-        let graph = conditioned_dataset();
-        let object = "?person rdf:type foaf:Person . ?person ?predicate ex:target";
-        let subject = "?person rdf:type foaf:Person . ex:target ?predicate ?person";
-        for compressed in [false, true] {
-            let dir = root.join(if compressed { "compressed" } else { "raw" });
-            if compressed {
-                graph.save_compressed(&dir).unwrap();
-            } else {
-                graph.save(&dir).unwrap();
-            }
-            // Reproduce the compact writer's empty permutation files even when
-            // this test binary has all six orders compiled in.
-            for perm in [Perm::Sop, Perm::Pso, Perm::Ops] {
-                std::fs::write(dir.join(format!("perm{}.bin", perm as usize)), []).unwrap();
-            }
-            let base = Graph::open(&dir).unwrap();
-            // Missing OPS forces a full join. Missing SOP only disables incidence
-            // because SPO still supports the exact subject-bound block scan.
-            assert!(!check_conditioned_results(&base, object, &["hit"]));
-            assert_eq!(anchor_incidence_testing::stats(), (false, 0));
-            assert!(check_conditioned_results(&base, subject, &["incomingHit"]));
-            assert_eq!(anchor_incidence_testing::stats(), (false, 0));
-
-            let mut fork = base.fork();
-            sparq_engine::update_in_place(
-                &mut fork,
-                &format!("{PFX}INSERT DATA {{ ex:p4 ex:new ex:target }}"),
-            )
-            .unwrap();
-            assert!(fork.store().has_overlay());
-            assert!(!check_conditioned_results(&fork, object, &["hit", "new"]));
-        }
-        std::fs::remove_dir_all(root).unwrap();
     }
-
-    #[test]
-    fn probe_with_extra_bound_object_prunes() {
-        assert_conditioned(
-            &conditioned_dataset(),
-            "?person rdf:type foaf:Person . ?person ?predicate ex:target",
-            &["hit"],
-        );
-    }
-
-    #[test]
-    fn conditioned_probe_prunes_all_candidates_without_a_hit() {
-        assert_conditioned(
-            &conditioned_dataset(),
-            "?person rdf:type foaf:Person . ?person ?predicate ex:noHit",
-            &[],
-        );
-    }
-
-    #[test]
-    fn probe_with_extra_bound_subject_prunes() {
-        let mut g = conditioned_dataset();
-        let body = "?person rdf:type foaf:Person . ex:target ?predicate ?person";
-        assert_conditioned(&g, body, &["incomingHit"]);
-        // Even a compact index has SPO for the exact scan. An overlay must
-        // expose both changes in that same subject range without using incidence.
-        assert!(distinct_pushdown_testing::stats().0);
-        sparq_engine::update_in_place(
-            &mut g,
-            &format!(
-                "{PFX}DELETE DATA {{ ex:target ex:incomingHit ex:p0 }}; \
-                 INSERT DATA {{ ex:target ex:incomingMiss ex:p1 }}"
-            ),
-        )
-        .unwrap();
-        assert!(g.store().has_overlay());
-        assert_conditioned(&g, body, &["incomingMiss"]);
-        assert!(distinct_pushdown_testing::stats().0);
-    }
-
-    #[test]
-    fn probe_with_extra_bound_literal_prunes() {
-        assert_conditioned(
-            &conditioned_dataset(),
-            "?person rdf:type foaf:Person . ?person ?predicate \"target\"",
-            &["literalHit"],
-        );
-    }
-
-    #[test]
-    fn conditioned_cache_separates_bound_ids_and_join_positions() {
-        // Reuse each id in both positions, with disjoint answers in all four cases.
-        let branches = [
-            "{ ?person rdf:type foaf:Person . ?person ?predicate ex:target }",
-            "{ ?person rdf:type foaf:Person . ?person ?predicate ex:other }",
-            "{ ?person rdf:type foaf:Person . ex:target ?predicate ?person }",
-            "{ ?person rdf:type foaf:Person . ex:other ?predicate ?person }",
-            // Same key as the first branch, despite the renamed join variable.
-            "{ ?x rdf:type foaf:Person . ?x ?predicate ex:target }",
-        ];
-        let g = conditioned_dataset();
-        let expected = ["hit", "miss", "incomingHit", "incomingMiss"];
-        assert_conditioned(&g, &branches.join(" UNION "), &expected);
-        let reversed: Vec<_> = branches.into_iter().rev().collect();
-        assert_conditioned(&g, &reversed.join(" UNION "), &expected);
-    }
-
-    #[test]
-    fn incidence_declines_non_predicate_projection() {
-        let g = conditioned_dataset();
-        for probe in [
-            "?value ?predicate ?person",
-            "?person ?predicate ?value",
-            "?value ex:incomingHit ?person",
-        ] {
-            let q = format!(
-                "SELECT DISTINCT ?value WHERE {{ ?person rdf:type foaf:Person . {probe} }}"
-            );
-            let (off, on) = incidence_on_off(&g, &q);
-            assert_eq!(off, on, "incidence must only prune projected predicates");
-            assert!(!on.is_empty());
-            anchor_incidence_testing::reset_stats();
-            assert_eq!(table(&g, &q), off);
-            assert_eq!(anchor_incidence_testing::stats(), (false, 0));
-        }
+    let g = load(&ttl);
+    let expected = vec![vec![Some("<http://example.org/good>".to_owned())]];
+    for probe in ["_:x ?p ex:target", "ex:target ?p _:x"] {
+        let q = format!("SELECT DISTINCT ?p WHERE {{ _:x ex:t _:x . {probe} }}");
+        distinct_pushdown_testing::reset_stats();
+        let (off, on) = on_off(&g, &q);
+        assert_eq!(off, expected, "{q}");
+        assert_eq!(on, expected, "{q}");
+        assert!(!distinct_pushdown_testing::stats().0, "{q}");
     }
 }

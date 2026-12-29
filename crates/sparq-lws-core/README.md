@@ -80,7 +80,7 @@ docker run --rm --name sparq-lws-core -p 127.0.0.1:3000:3000 \
 - **WAC-scoped query endpoint** — default-on, query-only
   `GET`/`POST /sparql` for SELECT, ASK, and CONSTRUCT. Each request rebuilds a
   named-graph-per-readable-resource dataset; the default graph is empty and
-  unreadable or uncertain resources never reach the query engine.
+  unreadable resources never reach the query engine, and a failed read fails the query. Queries are [bounded](../../skills/solid-lws-server/references/query.md#one-generation-within-bounds), and writes proceed while one evaluates.
 - **Auth** — Solid-OIDC access tokens + mandatory DPoP, verified-token cache,
   tiered PoP: RFC 8705 mTLS cert-bound tokens and HKDF/HMAC DPoP-SK attestation.
 - **Storage seams** — `Store` / `SparqClient` / `BlobStore` traits: the default-enabled in-process engine (`PSS_SPARQ_BACKEND=embedded` or `SOLID_SERVER_DATA_DIR`), opt-in live SPARQ HTTP client, and filesystem blobs with immutable opaque keys. An unconfigured boot uses the in-memory double. Insert-only PATCH without Read uses `Store::create_in_container_if_absent` and `SparqClient::create_child_if_absent` for atomic child creation. `SparqClient::fold_successor` gives a pending append one retry against the current key after a direct fold. See [stored inserts](../../skills/solid-lws-server/SKILL.md#stored-inserts).

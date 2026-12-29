@@ -1,0 +1,117 @@
+{
+  "file": "people.ttl",
+  "data": [
+    "@prefix ex: <http://example.org/> .",
+    "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .",
+    "",
+    "ex:Researcher rdfs:subClassOf ex:Person .",
+    "ex:alice a ex:Researcher ; ex:name \"Alice\" ; ex:knows ex:bob .",
+    "ex:bob a ex:Person ; ex:name \"Bob\" ."
+  ],
+  "cli": [
+    {
+      "id": "query",
+      "summary": "Load a file and print the answers. Alice is only declared a researcher, so asking for people finds Bob.",
+      "transcript": [
+        "$ sparq-cli query people.ttl turtle '",
+        ">   PREFIX ex: <http://example.org/>",
+        ">   SELECT ?name WHERE { ?who a ex:Person ; ex:name ?name } ORDER BY ?name'",
+        "+-------+",
+        "| ?name |",
+        "+-------+",
+        "| \"Bob\" |",
+        "+-------+",
+        "(1 row(s))"
+      ]
+    },
+    {
+      "id": "reason",
+      "summary": "Derive what the data implies. Add --reason to a query and Alice is a person too.",
+      "transcript": [
+        "$ sparq-cli reason people.ttl turtle rdfs",
+        "7 triples after rdfs reasoning",
+        "$ sparq-cli query people.ttl turtle '",
+        ">   PREFIX ex: <http://example.org/>",
+        ">   SELECT ?name WHERE { ?who a ex:Person ; ex:name ?name } ORDER BY ?name' --reason rdfs",
+        "+---------+",
+        "| ?name   |",
+        "+---------+",
+        "| \"Alice\" |",
+        "| \"Bob\"   |",
+        "+---------+",
+        "(2 row(s))"
+      ]
+    },
+    {
+      "id": "build",
+      "summary": "Write the data to an index directory, for datasets larger than memory. Results go to disk, so nothing is printed.",
+      "transcript": [
+        "$ sparq-cli build people.ttl turtle people-index"
+      ]
+    },
+    {
+      "id": "query-mmap",
+      "summary": "Query that directory in place, without loading the file again.",
+      "transcript": [
+        "$ sparq-cli query-mmap people-index '",
+        ">   PREFIX ex: <http://example.org/>",
+        ">   SELECT ?name WHERE { ex:alice ex:knows/ex:name ?name }' --format csv",
+        "name",
+        "Bob"
+      ]
+    }
+  ],
+  "python": [
+    {
+      "id": "load",
+      "summary": "Load a file, or pass the RDF text itself.",
+      "transcript": [
+        ">>> import sparq",
+        ">>> g = sparq.Graph.load(\"people.ttl\")",
+        ">>> len(g)",
+        "6"
+      ]
+    },
+    {
+      "id": "query",
+      "summary": "Rows are dictionaries of RDF terms.",
+      "transcript": [
+        ">>> people = \"\"\"",
+        "...     PREFIX ex: <http://example.org/>",
+        "...     SELECT ?name WHERE { ?who a ex:Person ; ex:name ?name } ORDER BY ?name\"\"\"",
+        ">>> [row[\"name\"].value for row in g.query(people)]",
+        "['Bob']"
+      ]
+    },
+    {
+      "id": "reason",
+      "summary": "Derive what the data implies, in place. The return value is the number of new triples.",
+      "transcript": [
+        ">>> g.reason(\"rdfs\")",
+        "1",
+        ">>> [row[\"name\"].value for row in g.query(people)]",
+        "['Alice', 'Bob']"
+      ]
+    },
+    {
+      "id": "update",
+      "summary": "Change the graph with SPARQL Update.",
+      "transcript": [
+        ">>> g.update(\"\"\"",
+        "...     PREFIX ex: <http://example.org/>",
+        "...     INSERT DATA { ex:carol a ex:Person ; ex:name \"Carol\" }\"\"\")",
+        ">>> g.ask(\"ASK { ?who <http://example.org/name> 'Carol' }\")",
+        "True"
+      ]
+    },
+    {
+      "id": "save and open",
+      "summary": "Save to a directory, then reopen it without loading it all into memory.",
+      "transcript": [
+        ">>> g.save(\"people-db\")",
+        ">>> [row[\"name\"].value for row in sparq.Graph.open(\"people-db\").query(people)]",
+        "['Alice', 'Bob', 'Carol']"
+      ]
+    }
+  ]
+}
