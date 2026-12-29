@@ -53,8 +53,18 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2 # the merge of the pull request and its two parents
+      # A repeated run checks out the original merge. The pull ref may lag main too. The merge
+      # queue knows by this name that a run can refresh, as in ci-fast.yml.
+      - name: A re-run tests main as it is now
+        id: refresh
+        if: github.event_name == 'pull_request' && github.run_attempt > 1
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: bash scripts/ci-refresh-merge.sh
       - name: What this change can affect
         id: scope
+        env:
+          REFRESHED_MERGE: ${{ steps.refresh.outputs.merge }}
         run: python3 scripts/side_checks.py plan
 
       # ---- Tools, each only for the checks that use it ----
@@ -320,6 +330,7 @@ jobs:
           python3 scripts/check-readme-template.py --self-test
           python3 scripts/preflight.py --self-test
           python3 scripts/mdbook-rewrite-links.py --self-test
+          shellcheck scripts/ci-refresh-merge.sh
           shellcheck scripts/ci-free-disk.sh scripts/tests/test_ci_free_disk.sh
           bash scripts/tests/test_ci_free_disk.sh
           shellcheck scripts/ci-fuzz-replay-guard.sh

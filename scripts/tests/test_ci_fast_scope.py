@@ -50,6 +50,8 @@ unittest.addModuleCleanup(offline.stop)
 
 GATE_FILE = ci_fast_scope.ROOT / ".github/workflows/ci-fast.yml"
 MAIN_FILE = ci_fast_scope.ROOT / ".github/workflows/ci-main.yml"
+#: The other check of a pull request that tests current main when it is repeated.
+SIDE_FILE = ci_fast_scope.ROOT / ".github/workflows/docs-quality.yml"
 #: The per-job layout, which now lives in a file of its own.
 MAIN_JOBS = ["lint", "test", "test-zkrdf", "test-reason", "conformance",
              "evaluator-docs", "test-backing"]
@@ -117,6 +119,15 @@ def would_run(step: dict, values: dict[str, str]) -> bool:
 
 def gate_steps() -> list[dict]:
     return yaml.safe_load(GATE_FILE.read_text())["jobs"]["ci-fast"]["steps"]
+
+
+def side_steps() -> list[dict]:
+    return yaml.safe_load(SIDE_FILE.read_text())["jobs"]["quick-gates"]["steps"]
+
+
+def shared_test(name: str, *added: str) -> str:
+    """A script test with room between its ends, so that changes to both never conflict."""
+    return "\n".join([f"NAMES = [{name!r}]", *["#"] * 9, *added])
 
 
 def steps_that_run(values: dict[str, str]) -> list[str]:
@@ -1270,6 +1281,8 @@ class ConditionReader(unittest.TestCase):
 class Rerun(unittest.TestCase):
     """Run the actual steps from a depth-two checkout of the old merge."""
 
+    steps = staticmethod(gate_steps)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -1277,10 +1290,12 @@ class Rerun(unittest.TestCase):
         self.origin, self.repo = self.tmp / "origin", self.tmp / "checkout"
         self.origin.mkdir()
         self.out = self.tmp / "output"
-        _, self.refresh, self.plan = gate_steps()[:3]
+        _, self.refresh, self.plan = self.steps()[:3]
         self.git("init", "-qb", "main")
         for rel in ("scripts/ci_fast_scope.py", "scripts/ci_select.py", ".config/nextest.toml",
                     "ci/path-ownership.toml", ".github/workflows/ci-fast.yml",
+                    "scripts/ci-refresh-merge.sh", "scripts/side_checks.py",
+                    "scripts/lib/__init__.py", "scripts/lib/post_merge.py",
                     "crates/sparq-core/Cargo.toml"):  # the planner needs one member
             target = self.origin / rel
             target.parent.mkdir(exist_ok=True, parents=True)
@@ -1358,7 +1373,9 @@ exit "$API_STATUS"
         self.assertEqual(self.git("status", "--porcelain", here=True), "")
         self.assertEqual((self.repo / "new").read_text(), "34\n")
         self.assertEqual((self.repo / "note.md").read_text(), "reviewed\n")
-        planned = self.step(self.plan, REFRESHED_MERGE=merge)
+        self.assert_planned(self.step(self.plan, REFRESHED_MERGE=merge), newest)
+
+    def assert_planned(self, planned, newest):
         self.assertEqual(planned.returncode, 0, planned.stderr)
         self.assertIn(f"planning with scripts/ci_fast_scope.py from {newest}", planned.stdout)
         self.assertIn("tier=none", self.out.read_text().splitlines())
@@ -1399,6 +1416,29 @@ exit "$API_STATUS"
                     self.assertIn(reason, result.stdout.splitlines())
                 self.assertEqual(requests.read_text().splitlines(), expected)
 
+    def shared_test_passes(self):
+        return subprocess.run([sys.executable, "scripts/shared.py"], cwd=self.repo,
+                              capture_output=True).returncode == 0
+
+    def test_a_name_that_main_changed_in_a_file_of_the_pull_request_fails_the_rerun_only(self):
+        """The real case: both are green alone, Git sees no conflict, and together they fail."""
+        self.commit("scripts/shared.py", shared_test("old name"))
+        self.checkout("scripts/shared.py", shared_test("old name", 'assert "old name" in NAMES'))
+        self.commit("scripts/shared.py", shared_test("new name"))
+        self.assertTrue(self.shared_test_passes(), "the original merge is green")
+        result = self.step(self.refresh)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.shared_test_passes())
+
+    def test_a_rerun_after_the_fix_of_main_passes(self):
+        self.commit("scripts/shared.py", shared_test("new name", 'assert "old name" in NAMES'))
+        self.checkout()
+        self.assertFalse(self.shared_test_passes(), "main broke the original merge")
+        self.commit("scripts/shared.py", shared_test("new name", 'assert "new name" in NAMES'))
+        result = self.step(self.refresh)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.shared_test_passes())
+
     def test_conflict_is_a_failed_step(self):
         self.checkout()
         self.commit("note.md", "different change to the same line")
@@ -1424,6 +1464,21 @@ exit "$API_STATUS"
         self.git("branch", "-m", "away")
         self.assertNotEqual(self.step(self.refresh).returncode, 0)
         self.assertEqual(self.out.read_text(), "")
+
+
+class SideRerun(Rerun):
+    """The same over the steps of docs-quality.yml, whose plan is that of side_checks.py."""
+
+    steps = staticmethod(side_steps)
+    test_base_planner_reads_the_run_and_reports_the_first_success = None
+
+    def assert_planned(self, planned, newest):
+        self.assertEqual(planned.returncode, 0, planned.stderr)
+        self.assertIn("1 changed path(s); sets: docs", planned.stdout)
+        plan = json.loads((self.tmp / "side-checks.json").read_text())
+        self.assertEqual(plan, {"everything": "", "paths": ["note.md"], "deletes": False})
+        # Without the new merge the plan cannot know what the pull request changes.
+        self.assertIn("Everything runs", self.step(self.plan).stdout)
 
 
 class Wiring(unittest.TestCase):
@@ -1471,6 +1526,22 @@ class Wiring(unittest.TestCase):
                           if "GH_TOKEN" in s.get("env", {})], ["plan"])
         for scope in (self.workflow, self.gate):
             self.assertNotIn("GH_TOKEN", scope.get("env", {}))
+
+    def test_docs_quality_refreshes_with_the_same_step(self):
+        checkout, refresh, scope = side_steps()[:3]
+        self.assertRegex(checkout["uses"], r"^actions/checkout@[0-9a-f]{40}$")
+        self.assertEqual(checkout["with"], {"persist-credentials": False, "fetch-depth": 2})
+        self.assertEqual(refresh, self.gate["steps"][1])
+        self.assertEqual(refresh["run"], "bash scripts/ci-refresh-merge.sh")
+        self.assertEqual(scope["id"], "scope")
+        self.assertEqual(scope["env"], {"REFRESHED_MERGE": "${{ steps.refresh.outputs.merge }}"})
+
+    def test_the_merge_queue_knows_the_step_and_the_jobs_by_their_names(self):
+        queue = runpy.run_path(str(ci_fast_scope.ROOT / "scripts/merge/merge_queue.py"))
+        jobs = yaml.safe_load(SIDE_FILE.read_text())["jobs"]
+        self.assertEqual(queue["REFRESH"], self.gate["steps"][1]["name"])
+        self.assertEqual(queue["JOBS"], {"ci-fast": self.gate["name"],
+                                         "docs-quality": jobs["quick-gates"]["name"]})
 
     def test_each_file_is_reached_by_its_own_events_only(self):
         gate = self.workflow.get("on", self.workflow.get(True))
@@ -1790,7 +1861,11 @@ class Wiring(unittest.TestCase):
         self.assertIn("scripts/ci_fast_scope.py", scripts)      # the derivation found work
         self.assertIn("scripts/lib/fetch-retry.sh", scripts)    # ...transitively, too
         self.assertIn("scripts/check-nextest-slow-list.py", scripts)
+        self.assertIn("scripts/ci-refresh-merge.sh", scripts)
         for script, step in sorted(scripts.items()):
+            if step == self.gate["steps"][1]["name"]:
+                # No first attempt refreshes. The guards run this script (see Rerun).
+                step = "The selection's own guards"
             with self.subTest(script):
                 with patch.object(ci_fast_scope, "_diff", lambda *_: ("base", [script])), \
                         patch.dict(os.environ, {"GITHUB_EVENT_NAME": "pull_request",
