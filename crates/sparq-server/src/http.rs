@@ -738,8 +738,7 @@ pub struct ServerConfig {
     pub shacl_shapes: Option<ShaclShapes>,
     /// (sq-hj4n, gh-916) OPT-IN Solid-style **N3-Patch** (`text/n3`) dialect for the
     /// Graph-Store-Protocol `PATCH` method. When `true`, a `PATCH` whose body is `text/n3` (a
-    /// `solid:InsertDeletePatch`) is parsed into its `solid:deletes` / `solid:inserts` /
-    /// `solid:where` formulas and applied as ONE atomic graph-scoped SPARQL Update through the same
+    /// `solid:InsertDeletePatch`) is applied to the addressed graph as ONE write through the same
     /// sequenced writer the always-on `application/sparql-update` `PATCH` body uses. `false` (the
     /// default) leaves it off: a `text/n3` `PATCH` body is `415` (the always-on
     /// `application/sparql-update` `PATCH` dialect is unaffected — it never depends on this flag).
@@ -2154,6 +2153,26 @@ const SHACL_GUARD_REJECTED_PREFIX: &str = "\u{1}shacl-guard-rejected\u{1}";
 #[cfg(feature = "shacl")]
 const SHACL_GUARD_UNEVALUABLE_PREFIX: &str = "\u{1}shacl-guard-unevaluable\u{1}";
 
+/// One submission to the sequenced writer.
+pub(crate) enum WriteOp {
+    /// SPARQL Update text.
+    Sparql(String),
+    /// A Solid N3 Patch, resolved against the store when the writer gets to it.
+    #[cfg(feature = "n3-patch")]
+    N3Patch(Box<crate::n3_patch::GraphPatch>),
+}
+
+impl WriteOp {
+    /// The request text, for the running-query list and the slow-query log.
+    fn text(&self) -> &str {
+        match self {
+            WriteOp::Sparql(update) => update,
+            #[cfg(feature = "n3-patch")]
+            WriteOp::N3Patch(patch) => &patch.text,
+        }
+    }
+}
+
 /// Why writes are refused after a restore whose snapshot could not be built (see
 /// [`DurableStore::restored_unserved`]).
 const RESTORED_UNSERVED: &str = "the persist directory holds the restored data, but it could not \
@@ -2356,7 +2375,7 @@ impl ServerApplier {
 impl ApplyUpdates for ServerApplier {
     type Snapshot = Graph;
     type Working = Graph;
-    type Update = String;
+    type Update = WriteOp;
 
     fn fork(&mut self, base: &Graph) -> Result<Graph, String> {
         // (sq-7cxr) A fresh attempt (first fork of a batch OR a re-fork during the
@@ -2369,7 +2388,7 @@ impl ApplyUpdates for ServerApplier {
         with_engine_scope(&self.config, || self.inner.fork(base))
     }
 
-    fn apply(&mut self, working: &mut Graph, update: &String) -> Result<(), String> {
+    fn apply(&mut self, working: &mut Graph, update: &WriteOp) -> Result<(), String> {
         // sq-ebii: run the update under the SAME cooperative QueryBudget the read
         // paths use — the memory cap (`max_query_rows`) bounds a `DELETE/INSERT … WHERE`
         // whose WHERE blows up (cross-product alloc capped + abort at the row cap), and the
@@ -2392,28 +2411,40 @@ impl ApplyUpdates for ServerApplier {
         // (the writer skips it), so its cancellation is not silently undone.
         #[cfg(feature = "query-registry")]
         let (budget, _qr_guard) = {
-            let (cancel, guard) = self.running_queries.register_update(update);
+            let (cancel, guard) = self.running_queries.register_update(update.text());
             (update_budget(&self.config).with_cancel(cancel), guard)
         };
         #[cfg(not(feature = "query-registry"))]
         let budget = update_budget(&self.config);
         // Records on drop: a failed update is not replayed.
-        let slow = self.slow_queries.get().map(|log| log.time_update(update));
-        // (Copilot PR#80) When mirroring durably, CAPTURE the resolved effect log of
-        // the in-memory application so the durable graph can replay the EXACT committed delta —
-        // never re-executing the (possibly non-deterministic / side-effecting) update text. With
-        // no durable mirror this is `update_in_place_with_budget` exactly as before (no capture).
-        if let Some(d) = &mut self.durable {
-            let effects = with_engine_scope(&self.config, || {
-                sparq_engine::update_in_place_capturing(working, update, &budget)
-            })?;
-            // Record for the durable mirror ONLY after it applied cleanly in memory — a rejected
-            // update is never persisted (it is not published either).
-            d.batch.extend(effects);
-        } else {
-            with_engine_scope(&self.config, || {
-                sparq_engine::update_in_place_with_budget(working, update, &budget)
-            })?;
+        let slow = self.slow_queries.get().map(|log| log.time_update(update.text()));
+        match update {
+            // (Copilot PR#80) When mirroring durably, CAPTURE the resolved effect log of
+            // the in-memory application so the durable graph can replay the EXACT committed delta —
+            // never re-executing the (possibly non-deterministic / side-effecting) update text. With
+            // no durable mirror this is `update_in_place_with_budget` exactly as before (no capture).
+            WriteOp::Sparql(update) => {
+                if let Some(d) = &mut self.durable {
+                    let effects = with_engine_scope(&self.config, || {
+                        sparq_engine::update_in_place_capturing(working, update, &budget)
+                    })?;
+                    // Record for the durable mirror ONLY after it applied cleanly in memory — a
+                    // rejected update is never persisted (it is not published either).
+                    d.batch.extend(effects);
+                } else {
+                    with_engine_scope(&self.config, || {
+                        sparq_engine::update_in_place_with_budget(working, update, &budget)
+                    })?;
+                }
+            }
+            #[cfg(feature = "n3-patch")]
+            WriteOp::N3Patch(patch) => {
+                let effects = patch.effects(working, &budget)?;
+                sparq_engine::apply_effects(working, &effects)?;
+                if let Some(d) = &mut self.durable {
+                    d.batch.extend(effects);
+                }
+            }
         }
         // sq-lsp7k.2.4: validate the private candidate before seal/publish.
         //
@@ -2569,7 +2600,7 @@ pub(crate) struct ServingCore {
     /// The single sequenced writer (Wave A2): the sole publisher of generations.
     /// `submit` blocks for the group-commit window + batch application, so update
     /// handlers call it on the blocking pool.
-    writer: Arc<Writer<String, Graph>>,
+    writer: Arc<Writer<WriteOp, Graph>>,
 }
 
 /// (sq-kqofk) The opt-in server adapter around the writer-thread CDC hook. The
@@ -2710,7 +2741,7 @@ fn spawn_server_writer(
     applier: ServerApplier,
     config: WriterConfig,
     #[cfg(feature = "change-stream")] change_stream: Option<&ChangeStreamState>,
-) -> Arc<Writer<String, Graph>> {
+) -> Arc<Writer<WriteOp, Graph>> {
     #[cfg(feature = "change-stream")]
     if let Some(change_stream) = change_stream {
         return Arc::new(Writer::spawn_with_commit_hook(
@@ -2744,7 +2775,7 @@ pub struct AppState {
     /// `submit` blocks for the group-commit window + batch application, so update
     /// handlers call it on the blocking pool.
     #[cfg(not(feature = "backup"))]
-    writer: Arc<Writer<String, Graph>>,
+    writer: Arc<Writer<WriteOp, Graph>>,
     /// (sq-o5bi, sq-0g6g) `backup`-only: the swappable serving core (ring + writer).
     /// See [`ServingCore`]. Loaded lock-free on every read/update; replaced atomically only by an
     /// online restore. This `ArcSwap` indirection exists solely to enable that atomic swap and is
@@ -3468,14 +3499,14 @@ impl AppState {
     /// [`ServingCore`] (one atomic refcount bump) so the handle outlives the load guard.
     #[cfg(not(feature = "backup"))]
     #[inline(always)]
-    fn writer(&self) -> &Writer<String, Graph> {
+    fn writer(&self) -> &Writer<WriteOp, Graph> {
         &self.writer
     }
 
     /// (sq-o5bi, sq-0g6g) `backup`-only writer accessor (see [`ring`](Self::ring)).
     #[cfg(feature = "backup")]
     #[inline(always)]
-    fn writer(&self) -> Arc<Writer<String, Graph>> {
+    fn writer(&self) -> Arc<Writer<WriteOp, Graph>> {
         self.core.load().writer.clone()
     }
 
@@ -3508,10 +3539,23 @@ impl AppState {
         // default-graph / dynamically-scoped writes still fall back to the global pod
         // (conservative, never under-invalidating). See [`touched_pods`].
         let touched = touched_pods(sparql);
+        self.submit_write(WriteOp::Sparql(sparql.to_string()), touched)
+    }
+
+    /// Applies a Solid N3 Patch through the sequenced writer, which solves its conditions and
+    /// applies its changes in one step. Blocks and acknowledges as
+    /// [`apply_update`](Self::apply_update) does.
+    #[cfg(feature = "n3-patch")]
+    fn apply_n3_patch(&self, patch: crate::n3_patch::GraphPatch) -> Result<u64, String> {
+        let pod = PodId::new(patch.target().map_or(GLOBAL_POD, |iri| iri.as_str()));
+        self.submit_write(WriteOp::N3Patch(Box::new(patch)), vec![pod])
+    }
+
+    fn submit_write(&self, write: WriteOp, touched: Vec<PodId>) -> Result<u64, String> {
         // (sq-kqofk) CDC recording now happens inside the writer's commit hook, once per
         // published generation and before its acknowledgements. Concurrent submitters can join the
         // same group-commit batch; there is no caller-side change-log lock on this path.
-        let result = self.writer().submit(sparql.to_string(), touched);
+        let result = self.writer().submit(write, touched);
         match result {
             Ok(number) => {
                 // Monotonic max: batch-mates share a generation number and may ack in
@@ -6790,8 +6834,16 @@ async fn admin_backup_delta(
 }
 
 pub(crate) async fn run_update(state: &AppState, update: String) -> Response {
+    run_write(state, move |st| st.apply_update(&update)).await
+}
+
+/// Runs a blocking write off the async workers and answers `204` or its error.
+async fn run_write(
+    state: &AppState,
+    write: impl FnOnce(&AppState) -> Result<u64, String> + Send + 'static,
+) -> Response {
     let st = state.clone();
-    let task = tokio::task::spawn_blocking(move || st.apply_update(&update));
+    let task = tokio::task::spawn_blocking(move || write(&st));
     match await_update_worker(task, &state.config).await {
         UpdateOutcome::Ok(number) => {
             state.metrics().inc_updates();
@@ -9141,6 +9193,10 @@ pub(crate) fn engine_error_response(e: &str, config: &ServerConfig, apply_max_re
 /// hit (the memory cap / deadline tripped inside a `DELETE/INSERT … WHERE`) is a 413 / 503,
 /// exactly like a query; any other rejection (parse / semantic error) is the client's 400.
 fn update_rejection_response(e: &str, config: &ServerConfig) -> Response {
+    #[cfg(feature = "n3-patch")]
+    if let Some(response) = crate::n3_patch::rejection(e) {
+        return response;
+    }
     #[cfg(feature = "shacl")]
     if let Some(report_json) = e.strip_prefix(SHACL_GUARD_REJECTED_PREFIX) {
         return text_response(StatusCode::UNPROCESSABLE_ENTITY, "application/json; charset=utf-8", report_json.to_string(), false);
@@ -9722,10 +9778,10 @@ async fn gsp_delete(state: &AppState, graph: GraphRef) -> Response {
 ///     already the WHERE default). Success → `204`.
 ///
 ///   * **`text/n3`** (OPT-IN, behind the `n3-patch` cargo feature AND the `--n3-patch` runtime
-///     flag) — a Solid-style N3-Patch (`solid:InsertDeletePatch`). Parsed into its
-///     `solid:deletes` / `solid:inserts` / `solid:where` formulas and translated into ONE atomic
-///     graph-scoped SPARQL Update (every block wrapped in `GRAPH <g> { … }` for a named graph),
-///     submitted through the same writer. Success → `204`. With the feature OFF this arm is
+///     flag) — a Solid N3 Patch (`solid:InsertDeletePatch`) of the addressed graph, submitted
+///     through the same writer as ONE write (`crate::n3_patch`). Success → `204`; an invalid patch
+///     → `422`; no or several `solid:where` solutions, or an absent `solid:deletes` triple →
+///     `409`. With the feature OFF this arm is
 ///     `#[cfg]`-stripped entirely, so a `text/n3` body is a plain `415`. With the feature ON but
 ///     the runtime flag OFF it is also `415` (double-opt-in, mirroring `tpf`/`shacl`).
 ///
@@ -9797,14 +9853,11 @@ fn n3_patch_unsupported_media_msg() -> &'static str {
     "PATCH body must be a graph patch: Content-Type 'application/sparql-update'"
 }
 
-/// (sq-hj4n, gh-916) Applies a Solid N3-Patch (`text/n3`) body to the addressed graph.
-/// Compiled ONLY behind the `n3-patch` feature. Honours the `--n3-patch` runtime flag: with it off
-/// the dialect is `415` even though the feature is compiled in (the double-opt-in posture). Parses
-/// the body, builds ONE atomic graph-scoped SPARQL Update, and submits it through the shared
-/// writer (atomic, 204 on success).
+/// (sq-hj4n, gh-916) Applies a Solid N3 Patch (`text/n3`) body to the addressed graph, as one write.
+/// Honours the `--n3-patch` runtime flag: with it off the dialect is `415` even though the feature
+/// is compiled in (the double-opt-in posture).
 #[cfg(feature = "n3-patch")]
 async fn gsp_patch_n3(state: &AppState, graph: GraphRef, body: &Bytes) -> Response {
-    // Double-opt-in: the feature is compiled in, but the operator must also flip the runtime flag.
     if !state.config().n3_patch {
         return json_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -9812,80 +9865,17 @@ async fn gsp_patch_n3(state: &AppState, graph: GraphRef, body: &Bytes) -> Respon
              --n3-patch / SPARQ_N3_PATCH=1, or send an 'application/sparql-update' PATCH body",
         );
     }
-    // The base IRI relative references resolve against — the addressed named graph's IRI (or None
-    // for the default graph), exactly as the GSP RDF-body write path does (`base_iri`).
-    let base = base_iri(&graph);
-    let patch = match crate::n3_patch::parse(body, base) {
-        Ok(p) => p,
-        // (sq-cz89/sq-j9zs) The parse error can quote the offending body token —
-        // withhold it from the client (the operator gets the detail in the server log) via the
-        // same sanitized-error discipline the other body-parse paths use.
-        Err(e) => {
-            return content_error(
-                StatusCode::BAD_REQUEST,
-                "n3-patch-parse",
-                &e.to_string(),
-                &e.detail(),
-                state.config().redact_logs,
-            )
-        }
+    let target = match &graph {
+        GraphRef::Default => None,
+        // The name the other GSP writes store the graph under.
+        GraphRef::Named(iri) => match oxrdf::NamedNode::new(escape_iri(iri)) {
+            Ok(name) => Some(name),
+            Err(_) => return bad_request("the graph is not named by an absolute IRI"),
+        },
     };
-    // Build ONE atomic SPARQL Update from the parsed formulas, graph-scoped via the exact
-    // `graph_data_block` helper the rest of the GSP write path uses (so a named-graph patch wraps
-    // each block in `GRAPH <g> { … }`, the default graph is bare).
-    let update = build_n3_patch_update(&graph, &patch);
-    // Submit through the shared writer: atomic group-commit, 204 on success, the same
-    // budget/timeout/sanitized-rejection discipline as every other update entry point.
-    run_update(state, update).await
-}
-
-/// (sq-hj4n) Assembles the ATOMIC, graph-scoped SPARQL Update for a parsed N3-Patch.
-///
-/// * With a `solid:where` clause → a single pattern-based `DELETE { … } INSERT { … } WHERE { … }`
-///   (one atomic modify; the empty blocks are omitted). The `WHERE` block reads the addressed
-///   graph (`GRAPH <g> { … }` for a named graph), so the variables bind against that graph only.
-/// * Without a `where` clause (ground triples) → `DELETE DATA { … } ; INSERT DATA { … }` (the
-///   DATA-form the GSP write path already uses for concrete triples), the two ops in ONE update so
-///   they commit in ONE generation. The delete runs before the insert (an N3-Patch that deletes a
-///   triple and re-inserts a changed one is then correct).
-///
-/// Each block is wrapped in `GRAPH <g> { … }` for a named graph, or left bare for the default
-/// graph — reusing [`graph_data_block`], the exact helper `gsp_put`/`gsp_post` use.
-#[cfg(feature = "n3-patch")]
-fn build_n3_patch_update(graph: &GraphRef, patch: &crate::n3_patch::N3Patch) -> String {
-    if patch.has_where {
-        // Pattern-based modify: DELETE { … } INSERT { … } WHERE { … }. Omit empty templates.
-        let mut update = String::new();
-        if !patch.deletes.is_empty() {
-            update.push_str("DELETE { ");
-            update.push_str(&graph_data_block(graph, &patch.deletes));
-            update.push_str(" }\n");
-        }
-        if !patch.inserts.is_empty() {
-            update.push_str("INSERT { ");
-            update.push_str(&graph_data_block(graph, &patch.inserts));
-            update.push_str(" }\n");
-        }
-        update.push_str("WHERE { ");
-        update.push_str(&graph_data_block(graph, &patch.conditions));
-        update.push_str(" }");
-        update
-    } else {
-        // Ground DATA-form: DELETE DATA { … } ; INSERT DATA { … } — both in one atomic update.
-        let mut ops: Vec<String> = Vec::new();
-        if !patch.deletes.is_empty() {
-            ops.push(format!(
-                "DELETE DATA {{ {} }}",
-                graph_data_block(graph, &patch.deletes)
-            ));
-        }
-        if !patch.inserts.is_empty() {
-            ops.push(format!(
-                "INSERT DATA {{ {} }}",
-                graph_data_block(graph, &patch.inserts)
-            ));
-        }
-        ops.join(" ;\n")
+    match crate::n3_patch::GraphPatch::parse(body, target, state.config().redact_logs) {
+        Ok(patch) => run_write(state, move |st| st.apply_n3_patch(patch)).await,
+        Err(response) => response,
     }
 }
 
@@ -10767,7 +10757,7 @@ fn rdf_error<'a>(detail: &'a str, malformed: &'a str) -> &'a str {
 /// default) the log records only its [`crate::redact::placeholder`], the length and fingerprint
 /// the request log uses. Operator detail (a persist path, an I/O error) stays with
 /// [`sanitized_error`], in full.
-fn content_error(
+pub(crate) fn content_error(
     status: StatusCode,
     class: &str,
     safe_msg: &str,
@@ -10859,6 +10849,32 @@ mod touched_pods_tests {
 
     fn is_global(update: &str) -> bool {
         has(update, GLOBAL_POD)
+    }
+
+    /// An N3 Patch writes the addressed graph alone, so it invalidates that one, or for the default
+    /// graph everything.
+    #[cfg(feature = "n3-patch")]
+    #[test]
+    fn an_n3_patch_touches_the_addressed_graph() {
+        use super::{AppState, PodId, ServerConfig};
+        const PODS: [&str; 3] = ["http://ex/a", "http://ex/b", GLOBAL_POD];
+        let state = AppState::with_config(Default::default(), ServerConfig::default());
+        let epochs = || PODS.map(|pod| state.current().epochs().epoch(&PodId::new(pod)));
+        let before = epochs();
+        let patch = |target: Option<&str>| {
+            let body = b"@prefix solid: <http://www.w3.org/ns/solid/terms#>.
+                _:p a solid:InsertDeletePatch; solid:inserts { <http://ex/s> <http://ex/p> 1 }.";
+            let target = target.map(oxrdf::NamedNode::new_unchecked);
+            let Ok(patch) = crate::n3_patch::GraphPatch::parse(body, target, false) else {
+                panic!("a valid patch was refused");
+            };
+            state.apply_n3_patch(patch).unwrap();
+        };
+        patch(Some("http://ex/a"));
+        let [a, b, global] = before;
+        assert_eq!(epochs(), [a + 1, b, global]);
+        patch(None);
+        assert_eq!(epochs(), [a + 1, b, global + 1]);
     }
 
     /// A GRAPH-scoped INSERT/DELETE DATA touches exactly that named graph — never global,
@@ -13814,7 +13830,8 @@ mod slow_update_tests {
         let mut applier = ServerApplier::new(Arc::new(ServerConfig::default()))
             .with_slow_queries(state.slow_queries.clone());
         let base = Graph::default();
-        let insert = |i: u8| format!("INSERT DATA {{ <http://ex/{i}> <http://ex/p> 1 }}");
+        let insert =
+            |i: u8| WriteOp::Sparql(format!("INSERT DATA {{ <http://ex/{i}> <http://ex/p> 1 }}"));
         let recorded = || {
             let mut out = String::new();
             state.slow_queries().unwrap().render_metrics(&mut out);
@@ -13823,7 +13840,7 @@ mod slow_update_tests {
 
         let mut working = applier.fork(&base).unwrap();
         applier.apply(&mut working, &insert(1)).unwrap();
-        applier.apply(&mut working, &"nonsense".to_owned()).unwrap_err();
+        applier.apply(&mut working, &WriteOp::Sparql("nonsense".to_owned())).unwrap_err();
         assert_eq!(recorded(), "sparq_slow_queries_total 1", "the failed one");
         let mut working = applier.fork(&base).unwrap();
         applier.apply(&mut working, &insert(1)).unwrap();
@@ -13839,7 +13856,7 @@ mod slow_update_tests {
 /// the log empty, while changing the expected record/generation count makes the test fail.
 #[cfg(all(test, feature = "change-stream"))]
 mod change_stream_commit_hook_tests {
-    use super::{spawn_server_writer, ChangeStreamState, ServerApplier, ServerConfig};
+    use super::{spawn_server_writer, ChangeStreamState, ServerApplier, ServerConfig, WriteOp};
     use sparq_core::Graph;
     use sparq_serve::{GenerationRing, PodId, WriterConfig};
     use std::sync::{Arc, Barrier};
@@ -13878,9 +13895,9 @@ mod change_stream_commit_hook_tests {
                 barrier.wait();
                 writer
                     .submit(
-                        format!(
+                        WriteOp::Sparql(format!(
                             "INSERT DATA {{ <http://ex/s{i}> <http://ex/p> <http://ex/o{i}> }}"
-                        ),
+                        )),
                         [PodId::new("http://ex/g")],
                     )
                     .expect("concurrent update commits")
@@ -13943,7 +13960,9 @@ mod change_stream_commit_hook_tests {
         );
         writer
             .submit(
-                "INSERT DATA { <http://ex/s1> <http://ex/p> <http://ex/o1> }".to_string(),
+                WriteOp::Sparql(
+                    "INSERT DATA { <http://ex/s1> <http://ex/p> <http://ex/o1> }".to_string(),
+                ),
                 [PodId::new("http://ex/g")],
             )
             .expect("first update commits");
@@ -13962,7 +13981,9 @@ mod change_stream_commit_hook_tests {
         );
         writer
             .submit(
-                "INSERT DATA { <http://ex/s2> <http://ex/p> <http://ex/o2> }".to_string(),
+                WriteOp::Sparql(
+                    "INSERT DATA { <http://ex/s2> <http://ex/p> <http://ex/o2> }".to_string(),
+                ),
                 [PodId::new("http://ex/g")],
             )
             .expect("the update itself commits; only the record is dropped");
@@ -13979,7 +14000,9 @@ mod change_stream_commit_hook_tests {
         // Recording resumes gapless from the restarted baseline — the recorder never stopped.
         writer
             .submit(
-                "INSERT DATA { <http://ex/s3> <http://ex/p> <http://ex/o3> }".to_string(),
+                WriteOp::Sparql(
+                    "INSERT DATA { <http://ex/s3> <http://ex/p> <http://ex/o3> }".to_string(),
+                ),
                 [PodId::new("http://ex/g")],
             )
             .expect("post-rebase update commits");

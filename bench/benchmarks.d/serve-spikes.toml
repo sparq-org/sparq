@@ -1,0 +1,12 @@
+[[benchmark]]
+id          = "serve-spikes"
+name        = "Concurrent-serving research spikes"
+category    = "serve"
+measures    = "HTTP throughput/latency closed+open loop (loadgen); result-cache hit ceiling (cache_spike); point-BGP->JSON ceiling (point_spike); snapshot cost + RSS/generation (snapshot_spike); update-stream latency+RSS stability (update_stream_spike); TTFC streaming (stream_spike); group-commit writer throughput + reader p50/p99 (writer_spike); single-writer write-throughput on the PSS update set + reference targets + optional QLever-parity gate (pss_update_throughput, sq-b4lo/gh-52)"
+invoke      = "cd bench/serve && cargo build --release --bin <bin> && ./target/release/<bin>   # bins: loadgen cache_spike point_spike snapshot_spike update_stream_spike stream_spike writer_spike pss_update_throughput   # NOTE (sq-b4lo): some older spikes (snapshot_spike/writer_spike/update_stream_spike) carry AppState API drift — build per-bin; pss_update_throughput is current"
+source      = "bench/serve/{README.md,Cargo.toml}, src/bin/*.rs"
+dataset     = "synthetic, in-spike; writer_spike uses WRITER_UPDATES env (recorded run 30000)"
+quiet_box_sensitive = true  # research spikes, NOT maintained benchmarks; re-run on target hardware before trusting absolutes
+pinning     = "standalone cargo project; per-spike env knobs; numbers calibrate research/concurrent-serving.md"
+records_to  = "stdout; research/concurrent-serving.md §1; bench/serve/README.md (writer_spike recorded run)"
+status      = "ok"  # explicitly measurement spikes, not a regression gate

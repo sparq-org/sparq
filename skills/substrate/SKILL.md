@@ -277,7 +277,7 @@ cargo run -p sparq-substrate --example substrate_overhead --features overhead --
 ```
 
 The envelope's `canonical` flag is true ONLY for a `--canonical` run; a work-box run is
-`environment="indicative"`. Registered in `bench/benchmarks.toml` as `substrate-overhead-delta`
+`environment="indicative"`. Registered in `bench/benchmarks.d/substrate-overhead-delta.toml`
 (`featured = false` — an internal micro-instrument). sq-atjue
 
 ## Cargo feature summary

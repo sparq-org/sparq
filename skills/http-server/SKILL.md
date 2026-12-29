@@ -806,7 +806,7 @@ curl -X PATCH 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
      --data 'DELETE DATA { GRAPH <http://ex/g> { <http://ex/s> <http://ex/p> <http://ex/o> } } ;
              INSERT DATA { GRAPH <http://ex/g> { <http://ex/s> <http://ex/p> <http://ex/o2> } }'
 #   2) text/n3 (Solid N3-Patch, OPT-IN: needs the `n3-patch` build feature AND --n3-patch / SPARQ_N3_PATCH=1;
-#      else 415). A solid:InsertDeletePatch translated into ONE atomic graph-scoped DELETE/INSERT … WHERE:
+#      else 415). solid:where must have exactly one solution and every solid:deletes triple must exist, else 409:
 curl -X PATCH 'http://127.0.0.1:3030/sparql/graph?default' \
      -H 'content-type: text/n3' --data '@prefix solid: <http://www.w3.org/ns/solid/terms#>.
 @prefix ex: <http://ex/>.
@@ -1123,7 +1123,8 @@ DATA`) and submit through the SAME sequenced group-commit writer the
 consistency, blocking-on-commit semantics, the `Sparq-Generation` header (default build,
 `sq-ci2d6`), AND its **auth gate** (a GSP write is as powerful as an UPDATE, so `PUT`/`POST`/
 `DELETE`/`PATCH` are gated by `--auth-token` exactly like an UPDATE; `GET`/`HEAD` are reads). A
-malformed body → `400`; an unsupported body Content-Type → `415`.
+malformed body → `400` (an invalid `text/n3` patch → `422`); an unsupported body Content-Type →
+`415`.
 
 **`PATCH` — atomic, graph-scoped in-place modify (`sq-hj4n`, gh-916).** A `PATCH` on a graph
 resource applies an atomic modify to the addressed graph, with two body dialects:
@@ -1137,19 +1138,16 @@ resource applies an atomic modify to the addressed graph, with two body dialects
   *named*-graph PATCH is the §2.2 conflict `400`. For `?default` the scoping is a no-op (the default
   graph is already the WHERE default). Success → `204`.
 - **`text/n3` (OPT-IN — the `n3-patch` build feature AND `--n3-patch` / `SPARQ_N3_PATCH=1`):** a
-  Solid-style **N3-Patch** (`solid:InsertDeletePatch` with `solid:where` / `solid:deletes` /
-  `solid:inserts` formulas), translated into ONE atomic graph-scoped SPARQL Update (every block
-  wrapped in `GRAPH <g> { … }` for a named graph). With a `solid:where` it is a pattern-based
-  `DELETE/INSERT … WHERE`; without one it is ground `DELETE DATA`/`INSERT DATA` — either way one
-  writer submission. Validation: exactly one patch resource, each formula property at most once, at
-  least one of `deletes`/`inserts`, and no blank node in `deletes`/`where` (only `inserts` may mint
-  one) → otherwise `400`. **Double opt-in** (build feature + runtime flag) mirrors `tpf`/`shacl`:
-  with the feature **off** the N3-Patch parser + dispatch are `#[cfg]`-stripped (a `text/n3` body is
-  then a plain `415`, byte-identical to before, and no new dependency / no `sparq-core` /
-  `sparq-engine` / wasm impact); with the feature **on** but the flag **off** a `text/n3` body is
-  also `415`. The N3 parsing rides `oxttl`'s `N3Parser` — already a server dependency — so even
-  feature-on adds NO new crate. Success → `204`. `PATCH` is a WRITE, gated by `--auth-token` like an
-  UPDATE.
+  [Solid N3 Patch](https://solidproject.org/TR/protocol#n3-patch), read by `sparq-n3-patch`, the
+  same code the Solid server uses. The body holds exactly one `solid:InsertDeletePatch` with at most
+  one each of `solid:where`, `solid:deletes` and `solid:inserts`, at least one of the last two, and
+  in those no blank nodes and no variable that `solid:where` lacks; anything else → `422`. All three
+  are about the addressed graph alone. A `solid:where` must have **exactly one** solution, and every
+  `solid:deletes` triple must be in the graph; otherwise → `409` and nothing changes. The check and
+  the change are one writer submission, so no other write comes between: a `409` after someone
+  else's write means read again and retry. For a change to every match, send a SPARQL Update.
+  **Double opt-in** (build feature + runtime flag): without either one a `text/n3` body is `415`.
+  Success → `204`. `PATCH` is a WRITE, gated by `--auth-token` like an UPDATE.
 
 **5b. Container (ghcr.io).** Published on every `vX.Y.Z` release tag as a distroless OCI image
 index at `ghcr.io/sparq-org/sparq-server`, with `linux/amd64` and `linux/arm64` runtime images.

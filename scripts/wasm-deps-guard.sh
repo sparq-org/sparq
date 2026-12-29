@@ -15,6 +15,8 @@
 #   - sparq-text-wasm   (the tier-b "W-text" BM25 full-text bundle — sq-jbe6)
 #   - sparq-forms-wasm  (the workbench form editor)
 #   - sparq-fedplan-wasm (the federated query planner bundle behind the site's federation demo)
+#   - sparq-geo-wasm (GeoSPARQL and geometry display)
+#   - sparq-vectors-wasm (exact vector search)
 #   - sparq-shacl-wasm  (the tier-b "W-shacl" SHACL validation bundle — sq-lfmf)
 #   - sparq-dl-wasm     (the OWL 2 DL reasoner bundle behind the npm `checkOwlDl` — #7031)
 #   - sparq-policy-wasm (the ODRL evaluator bundle behind the site's usage-control demo)
@@ -41,11 +43,13 @@ BUNDLES=(
   sparq-dl-wasm
   sparq-fedplan-wasm
   sparq-forms-wasm
+  sparq-geo-wasm
   sparq-policy-wasm
   sparq-reason-wasm
   sparq-rsp-wasm
   sparq-shacl-wasm
   sparq-text-wasm
+  sparq-vectors-wasm
 )
 # Crates that must be absent from the wasm32 graph (non-dev deps).
 FORBIDDEN=(rayon flate2 zstd zstd-safe bzip2 sparq-parse mio tokio)

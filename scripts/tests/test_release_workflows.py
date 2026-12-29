@@ -312,7 +312,7 @@ class ReleaseWorkflows(unittest.TestCase):
             for s in job.get("steps", [])
             if s.get("uses", "").startswith("actions/upload-artifact@")
         ]
-        self.assertEqual(len(uploads), 8)
+        self.assertEqual(len(uploads), 9)
         archive = [
             s
             for s in workflow("build-matrix")["jobs"]["build"]["steps"]

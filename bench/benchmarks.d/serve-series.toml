@@ -1,0 +1,14 @@
+[[benchmark]]
+id          = "serve-series"
+crates      = ["sparq-serve", "sparq-server"]
+name        = "Generation ring and warm in-process COUNT"
+category    = "serve"
+measures    = "serve_publish_ns per snapshot, serve_ring_rebuild_ns per history replay and server_count_us_per_request for one warm POST through the SPARQL router"
+invoke      = "bash scripts/ci-bench.sh"
+source      = "crates/sparq-serve/examples/bench.rs, crates/sparq-serve/examples/bench/series.rs, bench/serve-throughput/src/series.rs, bench/serve-throughput/src/corpus.rs"
+dataset     = "Eight snapshots across eight pods, 16 generations per rebuild and four retained predecessors. COUNT uses the 40,000-triple loopback corpus."
+quiet_box_sensitive = true
+pinning     = "One writer or client, one warmup and median of five batches. Check generation numbers, snapshot sizes, epochs, retention and each typed COUNT answer."
+records_to  = "bench-results.json via scripts/ci-bench.sh (full run, trend only)"
+featured    = false
+status      = "ok"

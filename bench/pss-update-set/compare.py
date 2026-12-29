@@ -91,7 +91,7 @@ def parse_args(argv):
         else:
             sys.exit(f"unknown arg {a}")
     # Backward-compat with the registered pss-update-parity invocation
-    # (bench/benchmarks.toml passes only --qlever-token): a token implies the
+    # (bench/benchmarks.d/pss-update-parity.toml passes only --qlever-token): a token implies the
     # historical local QLever endpoint unless --qlever overrides it.
     if opts["qlever"] is None and opts["qlever_token"] is not None:
         opts["qlever"] = "http://127.0.0.1:7019"

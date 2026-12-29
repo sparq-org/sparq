@@ -41,7 +41,7 @@ What already exists and is load-bearing for the decomposition:
 
 - **Registries.** `bench/competitors.json` (pinned versions/digests + per-entry honesty
   caveats; jena-text, jena-geosparql, hdt-cpp, lucene-anserini, PostGIS-loose and the
-  five SPARQL engines are already registered), `bench/benchmarks.toml` +
+  five SPARQL engines are already registered), `bench/benchmarks.d/` +
   `scripts/check-new-bench-registered.py` (suite-id registration gate), and
   `bench/CATALOG.md` (scope + honesty notes, including the rsp-ql "no competitor perf
   column" note this record supersedes in §5.2).

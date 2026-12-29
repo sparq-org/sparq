@@ -1,7 +1,8 @@
-// GeoSPARQL on /capabilities replays captured engine output, so it needs no wasm bundle. Each query
-// must show its own rows, and the map must highlight the features they name.
+import { capturedDemo, checkPhone } from "./support/dataset-demo";
 import type { Locator } from "@playwright/test";
-import { expect, expectRows, openDemo, test } from "./support/surface-demo";
+import { expect, expectRows, test } from "./support/surface-demo";
+
+test.use({ serviceWorkers: "block" });
 
 const highlighted = (demo: Locator) =>
   demo
@@ -44,7 +45,7 @@ const QUERIES = [
 ];
 
 test("each query shows its rows and highlights the features they name", async ({ page }) => {
-  const demo = await openDemo(page, "geosparql");
+  const demo = await capturedDemo(page, "geosparql");
   const result = demo.locator("[data-geo-result]");
   for (const { name, rows, features } of QUERIES) {
     await demo.getByRole("button", { name, exact: true }).click();
@@ -58,7 +59,7 @@ test("each query shows its rows and highlights the features they name", async ({
 });
 
 test("the index answers nearest, radius and box queries", async ({ page }) => {
-  const demo = await openDemo(page, "geosparql");
+  const demo = await capturedDemo(page, "geosparql");
   const index = demo.locator("[data-geo-index]");
   const near = [
     ["london", "0"],
@@ -70,4 +71,5 @@ test("the index answers nearest, radius and box queries", async ({ page }) => {
   await expectRows(index, near);
   await demo.getByRole("button", { name: "Intersects a box over the Channel + Paris" }).click();
   await expectRows(index, [["paris", "—"]]);
+  await checkPhone(page, "geosparql");
 });

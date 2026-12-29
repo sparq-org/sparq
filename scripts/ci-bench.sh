@@ -42,7 +42,7 @@ Q=bench/qlever-synthetic/queries
 OPQ=bench/operators/queries
 # SP2Bench (well-known suite) — per-commit subset + fixed-corpus generator.
 # Trend-only latency like the operator suite, PLUS a hard expected-rows correctness diff.
-# Registry: bench/benchmarks.toml (sp2b); details: bench/sp2b/README.md. (sq-0jp)
+# Registry: bench/benchmarks.d/sp2b.toml; details: bench/sp2b/README.md. (sq-0jp)
 SP2B_GEN=bench/sp2b/gen.sh
 SP2B_Q=bench/sp2b/queries
 SP2B_EXP=bench/sp2b/expected-rows.tsv
@@ -50,14 +50,14 @@ SP2B_TRIPLES="${SP2B_TRIPLES:-250000}"
 # DBPSB/FEASIBLE (well-known suite) — per-commit subset over a pinned, fetched +
 # cached DBpedia Databus slice (NO generator; fetch.sh verifies sha256 + emits a deterministic
 # 750k-triple N-Triples cut). Trend-only latency like sp2b, PLUS a hard expected-rows
-# correctness diff. Registry: bench/benchmarks.toml (dbpsb); details: bench/dbpsb/README.md.
+# correctness diff. Registry: bench/benchmarks.d/dbpsb.toml; details: bench/dbpsb/README.md.
 DBPSB_FETCH=bench/dbpsb/fetch.sh
 DBPSB_Q=bench/dbpsb/queries
 DBPSB_EXP=bench/dbpsb/expected-rows.tsv
 DBPSB_TRIPLES="${DBPSB_TRIPLES:-750000}"
 # WatDiv (Waterloo SPARQL Diversity, sq-13i) — per-commit subset over the FIXED SF=1
 # corpus from the real Waterloo generator (gen.sh; g++ + Boost). Trend-only latency like sp2b,
-# PLUS a hard expected-rows correctness diff (count mode). Registry: bench/benchmarks.toml (watdiv);
+# PLUS a hard expected-rows correctness diff (count mode). Registry: bench/benchmarks.d/watdiv.toml;
 # details: bench/watdiv/README.md. Mirrors the sp2b inline pattern.
 WATDIV_GEN=bench/watdiv/gen.sh
 WATDIV_Q=bench/watdiv/queries
@@ -67,7 +67,7 @@ WATDIV_SF="${WATDIV_SF:-1}"
 # corpus from the prebuilt bsbmtools distribution (gen.sh; JRE + unzip). The Explore mix includes a
 # CONSTRUCT (query12) + a DESCRIBE (query09), so the expected-rows diff runs against MATERIALIZE
 # mode (graph-valued forms report produced-triple counts). Trend-only latency + hard correctness
-# diff. Registry: bench/benchmarks.toml (bsbm); details: bench/bsbm/README.md.
+# diff. Registry: bench/benchmarks.d/bsbm.toml; details: bench/bsbm/README.md.
 BSBM_GEN=bench/bsbm/gen.sh
 BSBM_Q=bench/bsbm/queries
 BSBM_EXP=bench/bsbm/expected-rows.tsv
@@ -77,7 +77,7 @@ BSBM_PC="${BSBM_PC:-300}"
 # closure with `sparq-cli reason`, runs BOTH the extensional + entailed tiers in count mode, and
 # asserts every solution count vs expected-rows.tsv internally (exit 1 on mismatch). So the hook
 # below just invokes run.sh (the self-asserting path) and harvests its count-mode TSV lines into
-# `lubm_<query>_count_us`. Registry: bench/benchmarks.toml (lubm); details: bench/lubm/README.md.
+# `lubm_<query>_count_us`. Registry: bench/benchmarks.d/lubm.toml; details: bench/lubm/README.md.
 LUBM_RUN=bench/lubm/run.sh
 # Deep Taxonomy (DeepTaxonomy, sq-1hgz; parent sq-i0nm "design D") — the rule-heavy N3
 # REASONING suite. Like LUBM, its run.sh is the self-asserting entry point: it reuses the existing
@@ -85,8 +85,8 @@ LUBM_RUN=bench/lubm/run.sh
 # N3 forward closure per depth tier with `sparq-cli reason … n3`, runs query.rq over the closure,
 # and asserts BOTH the closure triple-count AND the query row-count vs expected.tsv internally
 # (exit 1 on any mismatch). So the hook below just invokes run.sh and harvests its metric TSV into
-# `deeptax_d<DEPTH>_{closure_s,query_us,closure_triples}`. Registry: bench/benchmarks.toml
-# (deep-taxonomy); details: bench/deep-taxonomy/README.md. (sq-1hgz)
+# `deeptax_d<DEPTH>_{closure_s,query_us,closure_triples}`. Registry:
+# bench/benchmarks.d/deep-taxonomy.toml; details: bench/deep-taxonomy/README.md. (sq-1hgz)
 DEEPTAX_RUN=bench/deep-taxonomy/run.sh
 DEEPTAX_DEPTHS="${DEEPTAX_DEPTHS:-1000 10000}"
 # OWL sameAs equality micro-suite (sq-msl6, design A3 + A5) — the EQUALITY reasoning
@@ -96,7 +96,7 @@ DEEPTAX_DEPTHS="${DEEPTAX_DEPTHS:-1000 10000}"
 # materializes the OWL-RL closure with `sparq-cli reason … owl`, runs query.rq over the closure, and
 # asserts BOTH the closure triple-count (K·N·(N+M)) AND the query row-count (K·N) vs expected.tsv
 # internally (exit 1 on any mismatch). The hook below invokes run.sh and harvests its metric TSV into
-# `sameas_size<TIER>_{closure_s,query_us,closure_triples}`. Registry: bench/benchmarks.toml (owl-sameas);
+# `sameas_size<TIER>_{closure_s,query_us,closure_triples}`. Registry: bench/benchmarks.d/owl-sameas.toml;
 # details: bench/owl-sameas/README.md. (sq-msl6)
 SAMEAS_RUN=bench/owl-sameas/run.sh
 SAMEAS_TIERS="${SAMEAS_TIERS:-8 32}"
@@ -107,7 +107,7 @@ SAMEAS_TIERS="${SAMEAS_TIERS:-8 32}"
 # focus_nodes vs expected.tsv internally (exit 1 on drift), and prints the
 # `<workload>\t<violations>\t<validate_us>` contract on stdout, harvested below into the ADVISORY
 # `shacl_<workload>_validate_us` (trend-only, NOT in scripts/perf-gate.py). Registry:
-# bench/benchmarks.toml (shacl-validate-bench); details: bench/shacl/README.md.
+# bench/benchmarks.d/shacl-validate-bench.toml; details: bench/shacl/README.md.
 SHACL_RUN=bench/shacl/run.sh
 # FULL-TEXT-SEARCH suite (sq-ustq, design §3.4). Exercises sparq-text (BM25 inverted
 # index + text: magic predicates). Unlike LUBM/SHACL the corpus is SYNTHETIC + generated
@@ -138,7 +138,7 @@ VECTOR_RUN=bench/vector/run.sh
 # float geometry is not bit-stable; exit 1 on drift), and prints `<name>\t<count>\t<us>`. The
 # hook harvests `geo_<name>_us` (ADVISORY) and routes geo_compliance_pass to the HARD-gated
 # DEFICIT geo_compliance_deficit (mode:auto in bench/perf-baseline.json). Registry:
-# bench/benchmarks.toml (geo-bench); details: bench/geo/README.md.
+# bench/benchmarks.d/geo-bench.toml; details: bench/geo/README.md.
 GEO_RUN=bench/geo/run.sh
 # RSP-QL streaming suite (sq-b1hn, design §3.6). sparq-rsp is a CLOCK-FREE library, so a
 # fixed (triple,ts) replay is a pure function — the gate is a DETERMINISTIC per-window result-row
@@ -149,7 +149,7 @@ GEO_RUN=bench/geo/run.sh
 # on drift) and prints the `<metric>\t<value>\t<unit>` contract; the rows are the HARD gate (in
 # run.sh), the single rsp_persistentdict_triples_per_s is ADVISORY (trend-only, NOT in
 # scripts/perf-gate.py). NO competitor perf column — the RSP peers are wall-clock service engines
-# (apples-to-oranges). Registry: bench/benchmarks.toml (rsp-ql); details: bench/rsp/README.md.
+# (apples-to-oranges). Registry: bench/benchmarks.d/rsp-ql.toml; details: bench/rsp/README.md.
 RSP_RUN=bench/rsp/run.sh
 # HDT load-and-decode suite (sq-lrp9, design §3.7). Like FTS/RSP the runner is a crate
 # EXAMPLE (bench_oracle) that only needs `cargo` (sparq-hdt is isolated, not a sparq-cli dependency,
@@ -159,7 +159,7 @@ RSP_RUN=bench/rsp/run.sh
 # load-and-decode-to-native + triple-pattern-resolution gate (the ONLY like-for-like axis vs
 # hdt-cpp/java; query-over-HDT is OUT OF SCOPE). The advisory hdt_load_s / hdt_vs_ntgz_load_s
 # (a contention-robust RATIO) are trend-only (NOT in scripts/perf-gate.py). Registry:
-# bench/benchmarks.toml (hdt-suite); details: bench/hdt/README.md.
+# bench/benchmarks.d/hdt-suite.toml; details: bench/hdt/README.md.
 HDT_RUN=bench/hdt/run.sh
 # Solid WAC/ACP per-commit hook (sq-k0km). Like RSP/HDT the runner is a crate
 # EXAMPLE (sparq-solid's `bench`) that only needs `cargo`. run.sh is the self-asserting entry
@@ -167,8 +167,8 @@ HDT_RUN=bench/hdt/run.sh
 # STRUCTURAL count (named-graph/quad/auth-triple/authorized-row counts — a pure function of the
 # FIXED fixture, byte-stable across machines) vs bench/solid/expected.tsv (exit 1 on drift), then
 # prints the `<metric>\t<value>\tcount` contract. These light up the dashboard's Solid/access-
-# control family row (familyOf: `solid_*` -> solid). Registry: bench/benchmarks.toml
-# (solid-wac-bench); details: bench/solid/README.md.
+# control family row (familyOf: `solid_*` -> solid). Registry:
+# bench/benchmarks.d/solid-wac-bench.toml; details: bench/solid/README.md.
 SOLID_RUN=bench/solid/run.sh
 # sparq-nlq OFFLINE NL->SPARQL per-commit hook (sq-k0km). Crate-example runner
 # (sparq-nlq's `bench`), cargo-only, FULLY OFFLINE (no network, no `live` feature). run.sh pins
@@ -974,7 +974,7 @@ fi
 # Zero-knowledge family (FAMILIES key `zk`, #253) so its rows show real data instead of
 # "not yet reported". EVERY ZK metric name leads with the token `zk` so the dashboard's
 # prefix routing (familyOf: name.split('_')[0]) buckets it into the ZK family. Three feeds,
-# each grounded in an EXISTING bench (bench/benchmarks.toml zk-* registrations) — nothing
+# each grounded in an EXISTING bench (registered as bench/benchmarks.d/zk-*) — nothing
 # invented:
 #
 #  1. zk_compose_<member>_gates  — DETERMINISTIC ultra_honk circuit gate counts for the

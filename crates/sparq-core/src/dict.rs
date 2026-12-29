@@ -2262,6 +2262,7 @@ impl Dict {
     pub(crate) fn save_mmap(&self, dir: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
         std::fs::create_dir_all(dir)?;
+        crate::empty_derived_caches(dir)?;
         // ALL ids — the blob/mmap'd base plus any APPENDED (delta-overlay) terms — so a
         // grown dictionary persists totally (the compaction path relies on this).
         let n = self.len();
@@ -2500,6 +2501,11 @@ impl Dict {
             base: n,
             frozen: Some(std::sync::Arc::new(flat)),
         }
+    }
+
+    /// Every datatype a stored literal has (possibly more: entries are never removed).
+    pub(crate) fn datatypes(&self) -> &[NamedNode] {
+        &self.datatypes
     }
 
     pub fn len(&self) -> usize {

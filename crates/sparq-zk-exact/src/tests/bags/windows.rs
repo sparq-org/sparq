@@ -343,7 +343,12 @@ fn prove_window(suffix: &str, other: &str, alternate: i64) {
     let original = StoredRequest::create(r.clone(), &owner, [3; 32]).unwrap();
     let local = StoredRequest::read(original.bytes(), r.issuers.clone(), &approved).unwrap();
     let current = std::str::from_utf8(original.bytes()).unwrap();
-    for old in ["algebra-bn254-v6", "algebra-bn254-v7"] {
+    for old in [
+        "algebra-bn254-v6",
+        "algebra-bn254-v7",
+        "algebra-bn254-v13",
+        "algebra-bn254-v14",
+    ] {
         let legacy = current.replace(crate::PROFILE, old);
         assert_ne!(legacy, current);
         assert!(matches!(
