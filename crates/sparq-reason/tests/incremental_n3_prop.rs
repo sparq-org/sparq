@@ -3,8 +3,9 @@
 //! over the current base (`reason_n3_terms` — the correctness oracle). Same discipline as
 //! tests/incremental_prop.rs (RDFS) and tests/incremental_owl_prop.rs (OWL 2 RL), with rule
 //! sets exercising: exact counting (multi-atom joins, multi-conclusion rules), the
-//! recursive-SCC layer (transitive ancestry), input-stratified negation (`?UNSCOPED
-//! log:notIncludes` over an input-only predicate — mutations of it must REBUILD), the
+//! recursive-SCC layer (transitive ancestry), negation (`?UNSCOPED log:notIncludes` over an
+//! input-only predicate — mutations of it must not rebuild; random stratified negation is in
+//! tests/incremental_n3_stratified.rs), the
 //! whitelisted builtins (log:uri both directions, string:scrape, string:encodeForUri,
 //! string:concatenation), the rules-level fallback (an unsupported builtin), the sticky
 //! data-level fallback (decimal literals reaching string:concatenation), and the base↔layer
@@ -175,7 +176,7 @@ fn counting_with_layer_guard_and_builtins_matches_from_scratch() {
     for batch in 0..80 {
         let op = rng.below(100);
         if op < 8 {
-            // Guard-predicate mutation (~8%): toggling :hidden must trigger a full rebuild.
+            // Guard-predicate mutation (~8%): toggling :hidden flips :visible.
             guard_batches += 1;
             let x = world.nodes[rng.below(world.nodes.len())].clone();
             let t = [x, ex("hidden"), b_true()];
@@ -189,8 +190,8 @@ fn counting_with_layer_guard_and_builtins_matches_from_scratch() {
             }
             assert_eq!(
                 g.full_rebuilds(),
-                before + 1,
-                "guard mutation must rebuild exactly once (batch {batch})"
+                before,
+                "a guard mutation must stay incremental (batch {batch})"
             );
         } else if op < 54 {
             let n = 1 + rng.below(6);
@@ -218,7 +219,7 @@ fn counting_with_layer_guard_and_builtins_matches_from_scratch() {
         assert_eq!(g.base_len(), base.len(), "base drifted at batch {batch}");
         assert_equal(&g, RULES, &base, &format!("batch {batch}"));
     }
-    assert!(guard_batches > 0, "schedule should have exercised the guard fallback");
+    assert!(guard_batches > 0, "schedule should have exercised the guard");
 }
 
 #[test]
@@ -331,7 +332,7 @@ fn sparq_solid_wac_and_acp_rules_qualification_matrix() {
 }
 
 /// End-to-end WAC sanity on a small pod: the incremental closure equals the engine, ACL
-/// edits maintain incrementally, and an ownAcl edit (a guard predicate) rebuilds.
+/// edits maintain incrementally, an ownAcl edit (a guard predicate) included.
 #[test]
 fn wac_small_pod_differential() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../sparq-solid/rules");
@@ -385,23 +386,27 @@ fn wac_small_pod_differential() {
     assert_equal(&g, &rules, &base, "after mode delete");
     assert!(!g.contains(&[iri("https://alice.ex/#me"), auth_read, res("docs/a")]));
 
-    // ownAcl is a guard predicate: adding a closer ACL rebuilds (documented fallback).
-    let before = g.full_rebuilds();
+    // ownAcl is a guard predicate: a closer ACL retracts what /docs/ inherited.
     let t = [res("docs/"), solidx("ownAcl"), res("docs/.acl")];
     g.insert(std::slice::from_ref(&t));
     base.insert(t);
-    assert_eq!(g.full_rebuilds(), before + 1, "ownAcl delta must rebuild");
     assert_equal(&g, &rules, &base, "after ownAcl insert");
+    let auth_write = [iri("https://alice.ex/#me"), iri("https://sparq.dev/ns/auth#write"), res("docs/a")];
+    assert!(!g.contains(&auth_write));
+    let t = [res("docs/"), solidx("ownAcl"), res("docs/.acl")];
+    g.delete(std::slice::from_ref(&t));
+    base.remove(&t);
+    assert_equal(&g, &rules, &base, "after ownAcl delete");
+    assert!(g.contains(&auth_write));
+    assert_eq!(g.full_rebuilds(), before, "every ACL edit must stay incremental");
 }
 
 #[test]
 fn delete_of_asserted_layer_derivable_fact_is_an_ownership_transfer() {
     // REGRESSION: a fact both ASSERTED and derivable by a recursive layer is excluded from
-    // the layer's derived set while asserted (it seeds the local fixpoint). Deleting its
-    // base copy therefore makes it APPEAR in the layer diff during a DELETE round — which
-    // the sign-homogeneity check used to debug-panic on (and sticky-fallback in release).
-    // It is an ownership transfer, not non-monotonicity: the fact stays in the closure,
-    // now owned by the layer, and the graph must stay on the counting fast path.
+    // the layered facts while asserted. Deleting its base copy is an ownership transfer: the
+    // fact stays in the closure, now owned by the layer, and the graph must stay on the
+    // counting fast path.
     let rules = "@prefix : <http://ex/> .\n\
                  { ?x :parent ?y } => { ?x :ancestor ?y } .\n\
                  { ?x :ancestor ?y . ?y :ancestor ?z } => { ?x :ancestor ?z } .\n";
@@ -570,8 +575,7 @@ fn ownership_transfer_deltas_stay_incremental_and_match_from_scratch() {
     );
     // Review round 2: state the insert direction's coverage explicitly rather than leaving it
     // incidental. The per-batch `full_rebuilds` assertion above is what makes this direction
-    // NON-vacuous — replacing the hand-off branch in `propagate`'s inserting arm with a plain
-    // `removed.is_empty()` bail (its pre-`sq-6tykl.6` behaviour) reds this test at batch 0.
+    // non-vacuous.
     assert!(
         insert_transfers > 0,
         "schedule should have exercised the insert direction of the transfer"

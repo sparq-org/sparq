@@ -235,6 +235,73 @@ fn purpose_term_iri(term: &str) -> Option<&'static str> {
     })
 }
 
+/// The compact term for a `proofPurpose` given as that term or as its `@id`.
+///
+/// This is also the name of the verification relationship in a DID document.
+pub(crate) fn purpose_term(value: &str) -> Option<&'static str> {
+    SUPPORTED_PURPOSE_TERMS
+        .into_iter()
+        .find(|&term| term == value || purpose_term_iri(term) == Some(value))
+}
+
+/// Why [`check_validity`] refused a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidityError {
+    /// A time is not an `xsd:dateTimeStamp`, or its year is too large to compare.
+    InvalidTime,
+    /// The clock is before the start of the period.
+    NotYetValid,
+    /// The clock is at or after the end of the period.
+    Expired,
+}
+
+impl std::fmt::Display for ValidityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ValidityError::InvalidTime => "a time is not a comparable xsd:dateTimeStamp",
+            ValidityError::NotYetValid => "the validity period has not started",
+            ValidityError::Expired => "the validity period has ended",
+        })
+    }
+}
+
+impl std::error::Error for ValidityError {}
+
+/// Check that `now` is at or after `from` and before `until`, comparing exact instants.
+///
+/// Every time must be an `xsd:dateTimeStamp`: a value without a time zone names no
+/// instant and is refused. An absent bound does not restrict the period.
+///
+/// ```
+/// use sparq_vc::{check_validity, ValidityError};
+///
+/// let now = "2026-06-01T12:00:00Z";
+/// assert!(check_validity(now, Some("2026-06-01T14:00:00+02:00"), None).is_ok());
+/// assert_eq!(check_validity(now, None, Some(now)), Err(ValidityError::Expired));
+/// ```
+pub fn check_validity(
+    now: &str,
+    from: Option<&str>,
+    until: Option<&str>,
+) -> Result<(), ValidityError> {
+    let instant = |lex| {
+        check_date_time(lex, true)
+            .ok()
+            .and_then(|()| sparq_core::temporal::ExactTimeline::parse_datetime(lex))
+            .ok_or(ValidityError::InvalidTime)
+    };
+    let now = instant(now)?;
+    let from = from.map(instant).transpose()?;
+    let until = until.map(instant).transpose()?;
+    if from.is_some_and(|from| now.compare_total(from).is_lt()) {
+        return Err(ValidityError::NotYetValid);
+    }
+    if until.is_some_and(|until| now.compare_total(until).is_ge()) {
+        return Err(ValidityError::Expired);
+    }
+    Ok(())
+}
+
 /// Resolves a `proofPurpose` value to its IRI (see the module-level contract).
 fn purpose_iri(value: &str) -> Result<NamedNode, ProofOptionError> {
     if let Some(iri) = purpose_term_iri(value) {
@@ -442,6 +509,43 @@ mod tests {
             check(&config),
             Err(ProofOptionError::Expires { .. })
         ));
+    }
+
+    #[test]
+    fn validity_compares_exact_instants_and_refuses_unzoned_times() {
+        let now = "2026-01-01T00:00:00.5Z";
+        let check = |from, until| check_validity(now, from, until);
+        assert_eq!(check(None, None), Ok(()));
+        assert_eq!(check(Some(now), Some("2026-01-01T00:00:00.50001Z")), Ok(()));
+        assert_eq!(
+            check(Some("2026-01-01T00:00:00.51Z"), None),
+            Err(ValidityError::NotYetValid)
+        );
+        assert_eq!(
+            check(None, Some("2026-01-01T01:00:00.5+01:00")),
+            Err(ValidityError::Expired)
+        );
+        for time in ["2025-01-01T00:00:00", "2025-01-01", ""] {
+            assert_eq!(check(Some(time), None), Err(ValidityError::InvalidTime));
+            assert_eq!(check(None, Some(time)), Err(ValidityError::InvalidTime));
+            assert_eq!(
+                check_validity(time, None, None),
+                Err(ValidityError::InvalidTime)
+            );
+        }
+    }
+
+    #[test]
+    fn purpose_terms_have_one_spelling_per_form() {
+        for term in SUPPORTED_PURPOSE_TERMS {
+            assert_eq!(purpose_term(term), Some(term));
+            assert_eq!(purpose_term(purpose_term_iri(term).unwrap()), Some(term));
+        }
+        assert_eq!(
+            purpose_term("https://w3id.org/security#authentication"),
+            None
+        );
+        assert_eq!(purpose_term("sec:assertionMethod"), None);
     }
 
     #[test]
