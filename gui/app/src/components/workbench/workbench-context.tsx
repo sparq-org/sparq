@@ -32,6 +32,8 @@ export interface WorkbenchActions {
   openTool: (toolId: string) => void;
   /** Open a tool and hand it something to work on. */
   openWith: (handoff: ToolHandoff) => void;
+  /** Ask before closing this tab. The tool calls close only on confirmation. */
+  beforeClose: (toolId: string, ask: (close: () => void) => void) => () => void;
   /** The latest handoff per tool; dropped when that tool's tab closes. */
   handoffs: Readonly<Partial<Record<ToolHandoff["tool"], ReceivedHandoff>>>;
 }
