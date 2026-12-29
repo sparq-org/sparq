@@ -280,7 +280,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 .unwrap();
             }
         }
-        writeln!(source,"    let credential_flags = core::ops_core_suite::credential_mode_flags::<{}>(credential_count, bounds[0], signature_mode, revealed_count, revealed_messages, revealed_keys);",cap.credentials).unwrap();
+        writeln!(source,"    let credential_flags = core::ops_core_suite::credential_mode_flags::<{}>(credential_count, bounds[0], signature_mode, {});",cap.credentials,crate::statement::Layout::revealed_arguments()).unwrap();
         let mut offset = 0;
         writeln!(
             source,
@@ -289,13 +289,18 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         .unwrap();
         for (c, n) in capacities.iter().enumerate() {
             writeln!(source, "    let credential_index_{c}: u32 = {c};").unwrap();
+            let revealed = array(
+                crate::statement::REVEALED_BLOCKS
+                    .iter()
+                    .map(|name| format!("{name}[{c}]")),
+            );
             if ecdsa.is_some() {
-                writeln!(source,"    let (opened_{c}, issuer_{c})=core::ecdsa::open_slot(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,revealed_messages[{c}],revealed_keys[{c}],policy);").unwrap();
+                writeln!(source,"    let (opened_{c}, issuer_{c})=core::ecdsa::open_slot(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,{revealed},policy);").unwrap();
             } else if canonical_envelope {
                 if pq {
-                    writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::suite_pq::{pq_open}::<{n},{resource},{lexical},{method},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,revealed_messages[{c}],revealed_keys[{c}],policy,envelope_{c},holder_evidence);",cap.credentials).unwrap();
+                    writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::suite_pq::{pq_open}::<{n},{resource},{lexical},{method},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,{revealed},policy,envelope_{c},holder_evidence);",cap.credentials).unwrap();
                 } else {
-                writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::ops_core_envelope::open_slot_selected::<{n},{resource},{lexical},{method},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,revealed_messages[{c}],revealed_keys[{c}],policy,envelope_{c},holder_evidence);",cap.credentials).unwrap();
+                    writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::ops_core_envelope::open_slot_selected::<{n},{resource},{lexical},{method},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,{revealed},policy,envelope_{c},holder_evidence);",cap.credentials).unwrap();
                 }
                 let previous = if c == 0 {
                     "holder_used_start".into()
@@ -304,7 +309,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 };
                 writeln!(source,"    let holder_used_{c}=core::ops_core_envelope::merge_coverage({previous},used_{c});").unwrap();
             } else {
-                writeln!(source,"    let opened_{c} = core::ops_core_suite::open_profile_mode_one::<{n}, {resource}, {lexical}, {check_keys}, {method}>(credential_{c}, credential_proof_{c}, counts[{c}], credential_flags[{c}], credential_quad_bounds[{c}], credential_index_{c}, issuer_root, request_digest, signature_mode, revealed_messages[{c}], revealed_keys[{c}]);").unwrap();
+                writeln!(source,"    let opened_{c} = core::ops_core_suite::open_profile_mode_one::<{n}, {resource}, {lexical}, {check_keys}, {method}>(credential_{c}, credential_proof_{c}, counts[{c}], credential_flags[{c}], credential_quad_bounds[{c}], credential_index_{c}, issuer_root, request_digest, signature_mode, {revealed});").unwrap();
             }
             let prior = if c == 0 {
                 "dataset_start".to_owned()
@@ -550,9 +555,12 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         ""
     };
     let revealed_argument = if authenticated {
-        "revealed_count, revealed_messages, revealed_keys, "
+        format!(
+            "result_digest, {}, ",
+            crate::statement::Layout::revealed_arguments()
+        )
     } else {
-        ""
+        String::new()
     };
     writeln!(source, "    ops_core_statement::{binder}({issuer_argument}request_digest, input_commitment, signature_mode, bounds, parameters, indices, result, {revealed_argument}statement_binding);\n}}\n").unwrap();
     let mut program = String::from(

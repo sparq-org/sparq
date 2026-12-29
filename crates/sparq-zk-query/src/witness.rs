@@ -51,6 +51,7 @@ fn prover_toml_with_scan_dataset(
         input_commitment,
         signature_mode: 0,
         result: trace.witness_result(plan)?,
+        result_digest: [0; 32],
     };
     let words = crate::statement::Layout::new(plan).reconstruct(plan, &statement, encoder)?;
     let statement_binding = words.last().expect("statement binding");
@@ -465,8 +466,13 @@ pub fn prover_toml_suite_fixture_revealed(
 fn revealed_inputs(
     credentials: &[crate::credential::Credential],
 ) -> Result<crate::statement::RevealedInputs, Error> {
-    let signatures = crate::statement::RevealedSignature::collect(credentials)?;
-    crate::statement::RevealedInputs::verify(&signatures)
+    let issuers = crate::issuer_policy::IssuerPolicy::Listed;
+    let signatures = crate::statement::RevealedSignature::collect(credentials, &issuers)?;
+    let members = credentials
+        .iter()
+        .map(crate::credential::Credential::trust_member)
+        .collect::<Result<Vec<_>, _>>()?;
+    crate::statement::RevealedInputs::verify(&signatures, &issuers, &members)
 }
 
 struct Authentication<'a> {
@@ -633,6 +639,7 @@ fn render_slots(
         input_commitment,
         signature_mode: u8::from(revealed.is_none()),
         result: trace.witness_result(plan)?,
+        result_digest: trace.result_digest,
     };
     let words = crate::statement::Layout::new(plan)
         .reconstruct_authenticated_mode(plan, &statement, envelope, revealed)?;
@@ -710,28 +717,20 @@ fn render_slots(
     writeln!(out, "now = {}", envelope.now).unwrap();
     writeln!(out, "freshness_required = {}", envelope.freshness_required).unwrap();
     writeln!(out, "earliest_created = {}", envelope.earliest_created).unwrap();
-    let (count, messages, keys) = if let Some(revealed) = revealed {
-        revealed.words(plan)?
-    } else {
-        (
-            0,
-            vec![[0; 32]; cap.credentials as usize],
-            vec![[0; 32]; cap.credentials as usize],
-        )
+    writeln!(
+        out,
+        "result_digest = {}",
+        array(statement.result_digest.iter().map(u8::to_string))
+    )
+    .unwrap();
+    let (count, blocks) = match revealed {
+        Some(revealed) => revealed.words(plan)?,
+        None => crate::statement::RevealedInputs::hidden(cap.credentials as usize),
     };
     writeln!(out, "revealed_count = {count}").unwrap();
-    writeln!(
-        out,
-        "revealed_messages = {}",
-        array(messages.into_iter().map(field))
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "revealed_keys = {}",
-        array(keys.into_iter().map(field))
-    )
-    .unwrap();
+    for (name, block) in crate::statement::REVEALED_BLOCKS.iter().zip(blocks) {
+        writeln!(out, "{name} = {}", array(block.into_iter().map(field))).unwrap();
+    }
     for (c, proof) in proofs.iter().enumerate() {
         writeln!(out, "credential_proof_{c} = {}", json_toml(proof)).unwrap();
     }
@@ -927,13 +926,13 @@ fn json_toml(value: &serde_json::Value) -> String {
 mod envelope;
 #[path = "witness_pq.rs"]
 pub(crate) mod pq;
-pub use pq::{envelope_inputs as pq_envelope_inputs, prover_toml_pq, HashHolderWitness, PqInput};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use envelope::{authenticated_issuers, authorize, render_authorized, CanonicalInput};
 pub use envelope::{
     prover_toml_enveloped, CredentialEvidence, EnvelopeInput, EnvelopeWitness, HolderWitness,
     StatusWitness,
 };
+pub use pq::{envelope_inputs as pq_envelope_inputs, prover_toml_pq, HashHolderWitness, PqInput};
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Render only after the native request has authorized the signing keys.

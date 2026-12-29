@@ -63,11 +63,14 @@ pub fn materialize(profile: Profile, dict: &mut Dict, triples: &mut Vec<[Id;3]>)
 pub fn materialize_rdfs (dict: &mut Dict, triples: &mut Vec<[Id;3]>) -> usize;
 pub fn materialize_owl_rl(dict: &mut Dict, triples: &mut Vec<[Id;3]>) -> usize;
 
-// Opt-in `profile` feature: closure growth/time by stable rule group.
+// Opt-in `profile` feature: what each RDFS / OWL-RL rule cost. Same closure as `materialize`,
+// but rules run one at a time on the calling thread, so it is slower. `Report::stats()` /
+// `top(n)` give `RuleStat { rule, fired_count, derived_count, wall_time }`: conclusions reached,
+// new facts credited (these sum to the returned count), time. CLI: `reason --profile`.
 pub fn materialize_profiled(profile: Profile, dict: &mut Dict, triples: &mut Vec<[Id;3]>)
     -> (usize, profile::Report);
 // Pass `profile::Profiler::with_progress(callback)` to `materialize_profiled_with`
-// when progress notifications are required.
+// for a `Progress { round, derived_count }` after each evaluation round.
 
 // D-entailment (datatype / value-space) — opt-in `d-entail` feature, `sparq_reason::dtype`.
 // rdfD1 datatype-typing under a recognized datatype map; CORRECT TYPED value equality

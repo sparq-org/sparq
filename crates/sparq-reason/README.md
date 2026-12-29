@@ -81,7 +81,7 @@ let g = Graph::from_parts(dict, triples);
   STRICT opacity (batch, or `MaterializedOwlGraph::with_reify_mode`). Off by default — a
   deliberate, non-normative extension; plain `Profile::OwlRl` closures are unchanged.
 - **Proof trees** (`explain` feature) — `why(triple)` returns which rule fired from which
-  premises, recursively down to asserted facts (a flat, ZK-witness-friendly shape).
+  premises, recursively down to asserted facts (a flat, ZK-witness-friendly shape). **Rule costs** (`profile` feature) — `materialize_profiled` reports the time, conclusions and new facts of each RDFS / OWL-RL rule.
 - **RIF/XML importer** (opt-in `rif-xml`) — parse the W3C RIF-Core XML presentation
   syntax into a `rif::Document` with Or-split and Exists-flatten desugaring; fail-closed
   taxonomy rejects `Import` directives, non-Core elements, unknown builtins, non-RIF
