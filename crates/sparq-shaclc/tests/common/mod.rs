@@ -13,8 +13,11 @@ use std::path::PathBuf;
 
 pub const BASE: &str = "urn:x-base:default";
 
+/// `sparq-wasm` compiles this file too, hence the path through the crate directory.
 pub fn fixture_dir(sub: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(sub)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../sparq-shaclc/tests/fixtures")
+        .join(sub)
 }
 
 /// Sorted fixture stems (`*.shaclc`) in a fixtures subdirectory.
