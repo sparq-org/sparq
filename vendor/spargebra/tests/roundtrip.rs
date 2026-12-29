@@ -209,8 +209,8 @@ mod tests {
         // A new pair of braces would start a new blank node scope. FILTER
         // separates triples blocks even though the algebra moves it out.
         for body in [
-            "_:x ?p ?o BIND(?o AS ?a) _:x ?p ?b . _:x <urn:p>* ?o",
-            "_:x ?p ?o VALUES ?y { 1 } _:x ?p ?b . _:x <urn:p>* ?o",
+            "_:x ?p ?o BIND(?o AS ?a) _:y ?p ?b . _:y <urn:p>* ?o",
+            "_:x ?p ?o VALUES ?y { 1 } _:z ?p ?b . _:z <urn:p>* ?o",
             "_:x <urn:p>+ ?o . ?a ?p ?o FILTER(?o) _:x ?p ?b",
             "_:x <urn:p>+ ?o FILTER(?o) _:x ?p ?b . _:x <urn:p>* ?o FILTER(?a) _:x ?x ?y",
             "OPTIONAL { _:x <urn:p>+ ?o FILTER(?o) _:x ?p ?b . _:x <urn:p>* ?o }",
