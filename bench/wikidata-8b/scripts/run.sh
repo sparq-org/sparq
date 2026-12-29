@@ -48,7 +48,7 @@ while true; do
   fi
   MARK=$(ssh $SSHO "ubuntu@$IP" "grep '^== ' r/driver.log 2>/dev/null | tail -1; tail -1 r/mem-sampler.log 2>/dev/null; cat r/abort.txt 2>/dev/null" 2>/dev/null)
   echo "$(date -u +%FT%TZ) elapsed=${EL_H}h (\$$(echo "$EL_H * $HOURLY_BURN_USD" | bc 2>/dev/null || echo '?')) | $MARK"
-  if echo "$MARK" | grep -q '^ABORT:'; then
+  if grep -q '^ABORT:' <<< "$MARK"; then
     echo "DRIVER ABORTED — collect.sh then terminate.sh NOW"; exit 3
   fi
   if ssh $SSHO "ubuntu@$IP" "test -f DONE" 2>/dev/null; then

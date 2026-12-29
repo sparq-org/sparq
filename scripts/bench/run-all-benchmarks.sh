@@ -167,7 +167,7 @@ suite_skip_reason() {
     incremental-reason|sim-olympics|introspect-olympics)
       [ -f "$ROOT/bench/qlever-olympics/olympics.nt" ] || echo "bench/qlever-olympics/olympics.nt not fetched (see bench/qlever-olympics/README.md)" ;;
     wasm-bundle)
-      rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-unknown || echo "wasm32-unknown-unknown target not installed (rustup target add wasm32-unknown-unknown)" ;;
+      rustup target list --installed 2>/dev/null | grep wasm32-unknown-unknown >/dev/null || echo "wasm32-unknown-unknown target not installed (rustup target add wasm32-unknown-unknown)" ;;
     site-bundle) have npm || echo "npm missing (site build)" ;;
     zk-gate-counts|zk-prove-verify)
       have nargo || echo "nargo not on PATH (Noir toolchain; see skills/noir-circuit-patterns)"
@@ -399,7 +399,7 @@ run_suite() {
 
   # selection / dependency / disk gates -> skip with a recorded reason
   if [ -n "${SKIP_MAP[$id]:-}" ]; then reason="${SKIP_MAP[$id]}"
-  elif reason="$(suite_skip_reason "$id" | head -1)" && [ -n "$reason" ]; then :
+  elif reason="$(suite_skip_reason "$id" | sed -n '1p')" && [ -n "$reason" ]; then :
   elif [ -z "$cmd" ]; then reason="external/manual suite — see catalog description"
   else
     local free; free="$(free_gb /tmp)"
