@@ -146,7 +146,7 @@ Each label of ENC #link("../zk-term-encodings/#tab-domains")[Table 4] (#enc("ENC
 
 + The largest possible answer exceeds `maxPresentationBytes` or 1,048,576 bytes.
 + The key bits that the program compares exceed 128 MiB at 160 bytes each.
-+ Evaluation under #rref("EXACT-49") exceeds 16,384 bytes in one term or 100,000 work units.
++ Evaluation of a query that reads neither credential data nor GRAPH (#rref("EXACT-49")) exceeds 16,384 bytes in one term or 100,000 work units.
 
 == Compile the query <sec-exact-compile>
 
@@ -470,7 +470,7 @@ Compile the table form, and every query under `LICENCE3`, as algebra. With a wid
 + The core is the SELECT of the projected variables that no BIND of the tail defines, in their order, over the core pattern.
 + The tail holds at least one operator. Its BINDs define distinct variables that are not in scope in the core pattern. These and the variables in scope there number at most 16.
 + The core compiles without a release of #rref("EXACT-48"), and no core column that the tail reads can hold a blank (#rref("EXACT-14")).
-+ If the tail has an ORDER BY, every core column that can be bound is itself a key and either holds only IRIs and plain strings or is the output of a COUNT, reached only through Project, FILTER and BIND of a variable alone. A column cannot be bound only if its variable is not in scope, if it is a VALUES column of UNDEF, or if it copies or unites such columns.
++ If the tail has an ORDER BY, every core column that can be bound is itself a key and either holds only IRIs and plain strings or is the output of a COUNT that reaches the projection only through Project, FILTER, BINDs that copy it and any BINDs of other variables. Every column counts as able to be bound except one whose variable is not in scope, a VALUES column without a bound cell, and a copy or union of such columns.
 + No term in the evaluation of the tail can exceed 16,384 bytes, and its work added to that of the core is at most 100,000 units, both under Appendix F.
 
 If a step fails, compile the query without a tail. The artifact and presentation limits apply after this choice, and an excess refuses the query. With a tail the program, J, the label capacity, the release words and #rref("EXACT-38") are those of the core. The #dfn[core result] is the canonical result of the core under #rref("EXACT-36") without an order. H MUST obtain R by evaluating the tail on the core result. V MUST remove the columns that the tail defines from R, take the canonical form of the remaining columns as the core result, evaluate the tail on it and refuse any difference from R.
@@ -644,7 +644,7 @@ The offset of a live row MUST lie in 0…2²⁴⁰−1 unless the compiled progr
 
 #rid("EXACT-36") Both parties MUST apply #msec("sec-canonical-result") to a single result matching Q. Under #mreq("VCQ-ANS-4") this method orders the rows of a query with ORDER BY by its keys and then by the encounter order of #rref("EXACT-46"). Keys compare in public order where both parties sort R themselves (#rref("EXACT-46")) or a public tail has the ORDER BY (#rref("EXACT-52")), and otherwise by the rank classes and offsets of #rref("EXACT-34"). For CONSTRUCT round-trip canonical default-graph N-Quads under #cite("RDF-CANON").
 
-The #dfn[public order] takes the rank classes of #rref("EXACT-34") in their order, then a last class of all other and all ill-formed literals. Valid literals of every XSD numeric type compare by exact value, NaN first. `xsd:dateTime` and `xsd:dateTimeStamp` compare by exact instant, and `xsd:date` by that of its midnight, with a missing timezone read as `Z` and placed first on a tie. IRIs and simple strings compare by code points. Tagged strings and the last class compare by the code points of their lexical forms alone.
+The #dfn[public order] takes the rank classes of #rref("EXACT-34") in their order, then a last class of all other and all ill-formed literals. Valid literals of every XSD numeric type compare by exact value, NaN first. `xsd:dateTime` and `xsd:dateTimeStamp` compare by exact instant, and `xsd:date` by that of its midnight, with a missing timezone read as `Z` and placed first on a tie. IRIs and simple strings compare by code points. Tagged strings and the last class compare by the code points of their lexical forms alone. Booleans compare false first. A date or time belongs to the last class if its number of seconds from 1970-01-01T00:00:00, in local time or in UTC, leaves the integer range (#rref("EXACT-14")). DESC reverses the order of its key, including unbound, but not the encounter order.
 
 + For each SELECT blank permutation, stable-sort by the ORDER BY keys, if any, then by public row key and blank indices. For unordered results the public row key follows Answers’ canonical term order, unbound first. For ordered results it is empty or the projected object under #rref("EXACT-46"), which compares IRIs without angle brackets.
 + Choose the lexicographically least compact JSON. For ordered results V only checks first use and #rref("EXACT-38").
@@ -926,14 +926,16 @@ This appendix is normative. It counts the work of a tail in #rref("EXACT-52").
 
 A tail is charged for max(J,1) rows. Each row costs 3 units, plus the cost of every core column that the tail reads and of every subexpression, including each occurrence of a variable or constant and every branch. Nothing is dropped under #rref("EXACT-13"). A BIND and a key cost only their expressions. A value with lexical width l and annotation width a costs `max(1,l+max(a−64,0))`. Both widths count as term sizes for the limit of 16,384 bytes.
 
-The table gives l, a and the number s of fraction digits. An entry "operand" copies the same quantity of the first operand, and an empty entry is 0. Widths are in bytes, and a column without a width under #rref("EXACT-14") has the string width 128 and the IRI width 256.
+The table gives l, a and the number s of fraction digits. An entry "operand" copies the same quantity of the first operand, and an empty entry is 0. Widths are in bytes.
+
+The string width of a column is the greatest number of bytes in the text or the tag of a simple or tagged string that it can hold, and its IRI width that of an IRI. Each is 0 if the column can hold no such term. Otherwise they are the widths of #rref("EXACT-14"), or 128 and 256 where it gives none. Graph names and results of DATATYPE have the IRI width 256. In the core, LANG has the string width 12 if its operand can hold a tagged string and otherwise 0, TZ has 6, and SUBSTR, STRBEFORE, STRAFTER, REPLACE, UCASE, LCASE and STRLANG keep the string width of their first operand. A typed literal here is neither a simple nor a tagged string.
 
 #table(columns: (30%,1fr,22%,17%),
   table.header([Value],[l],[a],[s]),
   [Core column],[The greatest of its string width, its IRI width, 128 if it can hold a typed literal and the width of each typed literal of Q in it, which adds the datatype IRI outside families 3, 4 and 10],[256 if it can hold a literal of family 9, otherwise 64, or its string width if greater and it can hold a tagged string],[The most digits it can have (#rref("EXACT-14"))],
-  [IRI in Q],[Its bytes],[],[],
+  [IRI in Q],[Bytes of the absolute IRI],[],[],
   [Literal in Q],[Bytes of its lexical form],[Bytes of its tag or datatype IRI],[Its digits for `xsd:decimal`],
-  [Comparisons, sameTerm, IN, AND, OR, NOT, BOUND, functions with a boolean result, STRLEN],[5],[],[],
+  [Comparisons, sameTerm, IN, AND, OR, NOT, BOUND, STRLEN, functions other than casts with a boolean result],[5],[],[],
   [`+`, `−`],[max(384,s+3)],[],[Greatest of the operands],
   [`×`],[max(384,s+3)],[],[Sum of the operands],
   [`÷`],[384],[],[18],
@@ -954,7 +956,7 @@ The table gives l, a and the number s of fraction digits. An entry "operand" cop
   [SHA256, SHA384, SHA512],[64, 96, 128],[],[],
 )
 
-BOUND costs nothing for its variable. A value counts as ASCII if it is one of these.
+The tail reads every core column whose variable occurs in one of its expressions, also in BOUND. BOUND costs 5 units and nothing more for the occurrence of its variable. A variable that a BIND of the tail defines has the widths, s and the ASCII property of its expression. Count `a != b` as NOT of `a = b`, `a NOT IN (…)` as NOT of `a IN (…)`, and a sign after an operand as the binary operator. A value counts as ASCII if it is one of these.
 
 - A literal of Q in ASCII
 - A core column that can hold neither an IRI nor a string outside ASCII

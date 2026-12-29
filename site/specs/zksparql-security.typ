@@ -449,7 +449,7 @@ Under ZV6, G6 yields hidden signatures. Revealed evidence transfers (@sec-sec-pr
 #table(
   columns: (1.35fr,0.55fr,0.55fr,2.65fr),
   table.header([Table 13 backend], [C], [Q], [Basis]),
-  [Succinct B1], [`+` (a) conjectured], [`+` (b) conjectured], [ZV6 assumes random oracles and the conjectured soundness that RISC Zero states for version 3.0, 96 bits (RISC-V prover) and 99 bits (recursion) #cite("RISC0-SECURITY"). No figures for version 3.2.0 are known. These figures rest on a proximity conjecture of the kind that #cite("CS-2025") refutes for some parameters. No proven bound or pinned recursion analysis applying #cite("QROM-ARGS") is known.],
+  [Succinct B1], [`+` (a) conjectured], [`+` (b) conjectured], [ZV6 assumes random oracles and B1 for version 3.2.0. RISC Zero states conjectured soundness only for version 3.0, 96 bits (RISC-V prover) and 99 bits (recursion) #cite("RISC0-SECURITY"), and no figures for 3.2.0 are known. The 3.0 figures rest on a proximity conjecture of the kind that #cite("CS-2025") refutes for some parameters. No proven bound or pinned recursion analysis applying #cite("QROM-ARGS") is known.],
   [Groth16 B1], [`+` (q)], [− (r)], [ZV6 needs inner B1, a correct verification circuit, honest secret setup and DL-BN254 (@sec-sec-groups). Shor defeats DL-BN254.],
   [Succinct B2], [open (c)], [open (c)], [Recursive receipts, control identifiers and outer fields lack analysis.],
   [Groth16 B2 per receipt], [`+` (s)], [`+` (t)], [ZV7/ZV9 assume perfect proof privacy despite soundness loss. Source inspection ties outer fields to version, image and journal #cite("RISC0-ZKVM").],
