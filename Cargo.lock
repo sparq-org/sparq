@@ -5693,6 +5693,7 @@ dependencies = [
  "quick-xml 0.37.5",
  "rayon",
  "rustc-hash 2.1.5",
+ "rustix",
  "same-file",
  "sparq-jsonld",
  "sparq-spargebra",
