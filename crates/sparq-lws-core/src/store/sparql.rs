@@ -213,7 +213,7 @@ pub fn update_begin_reclaim(blob_key: &str) -> String {
 }
 
 /// UPDATE: name `blob_key` as being reclaimed, unconditionally. Only for a caller that has just
-/// found no record naming it ([`ask_blob_referenced`]) in the same indivisible job, so the
+/// found no record naming it (as [`ask_blob_referenced`] would) in the same indivisible job, so the
 /// [`update_begin_reclaim`] check would find none either.
 #[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
 pub(super) fn update_mark_reclaiming(blob_key: &str) -> String {
@@ -225,8 +225,9 @@ pub(super) fn update_mark_reclaiming(blob_key: &str) -> String {
     )
 }
 
-/// SELECT the graphs (`?g`) holding a record that names any of `blob_keys` as its bytes.
-#[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
+/// SELECT the graphs (`?g`) holding a record that names any of `blob_keys` as its bytes: the
+/// search of every graph that the embedded client's index of references must agree with.
+#[cfg(all(test, feature = "embedded-sparq", not(target_arch = "wasm32")))]
 pub(super) fn select_blob_referencing_graphs(blob_keys: &[String]) -> String {
     let keys: Vec<String> = blob_keys.iter().map(|k| literal(k)).collect();
     format!(
