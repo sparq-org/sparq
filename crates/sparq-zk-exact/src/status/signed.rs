@@ -126,7 +126,7 @@ impl SignedSnapshot {
 
     /// Authenticate a detached summary with an independently resolved issuer.
     pub fn read(issuer: &Issuer, bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > crate::service::MAX_REQUEST {
+        if bytes.len() > crate::service::request_bounds(false).0 {
             return Err(Error::Capacity);
         }
         let v = serde_json::from_slice(bytes).map_err(|_| Error::Encoding)?;

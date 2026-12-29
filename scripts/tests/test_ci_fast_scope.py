@@ -223,6 +223,7 @@ class Plan(unittest.TestCase):
             "crates/sparq-trust/src/lib.rs",
             "crates/sparq-vc/src/lib.rs",
             "crates/sparq-wac-oracle/src/lib.rs",
+            "crates/sparq-whir/src/lib.rs",
             "crates/sparq-zk-compose/src/lib.rs",
             "crates/sparq-zk/src/lib.rs",
             "crates/sparq-zkrdf/src/lib.rs",

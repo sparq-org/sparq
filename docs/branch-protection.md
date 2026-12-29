@@ -355,7 +355,8 @@ falls back to everything. It keeps both whole exchanges and defers the long test
 [`check-exact-tests.py`](../scripts/check-exact-tests.py) to the full prover suites.
 [`zk-exact-engine`](../.github/workflows/zk-exact-engine.yml) runs those suites on `main` after
 relevant merges, including dependency changes, and on manual dispatch. It also checks the
-compact index, JSON ordering and answers adapter.
+compact index, JSON ordering, the answers adapter and the WebAssembly bindings of the
+post-quantum method.
 
 ### Suites on `main` run once for several merges
 

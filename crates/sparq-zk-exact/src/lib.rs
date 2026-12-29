@@ -5,6 +5,7 @@ mod admission;
 mod artifacts;
 pub mod joint;
 mod plan;
+pub mod pq;
 mod prover;
 mod pseudonym;
 mod r1cs;
