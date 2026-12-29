@@ -358,7 +358,7 @@ pub(crate) fn process_inner(
                 {
                     return Err(JsonLdError::new(E::InvalidVocabMapping));
                 }
-                match result.expand_iri_readonly(s, true, true) {
+                match result.expand_iri(s, true, true) {
                     Some(e) if e.is_empty() || is_absolute_iri(&e) || is_blank_node(&e) => {
                         result.vocabulary_mapping = Some(e);
                     }
@@ -681,7 +681,7 @@ fn derive_iri(
         def.iri = Some(term.to_string());
         Ok(())
     } else if term.contains('/') {
-        match active.expand_iri_readonly(term, false, true) {
+        match active.expand_iri(term, false, true) {
             Some(e) if is_absolute_iri(&e) => {
                 def.iri = Some(e);
                 Ok(())

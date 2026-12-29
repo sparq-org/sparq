@@ -10,6 +10,7 @@
 //! Object members preserve **insertion order** (the writer is order-deterministic), so an
 //! object is a `Vec<(String, Json)>` rather than a hash map.
 
+use crate::fx::FxMap;
 use std::fmt::Write as _;
 
 /// A minimal JSON value used as the working representation for the JSON-LD pipeline. Object
@@ -125,7 +126,7 @@ impl Json {
     /// Serialises this value as canonical minified JSON into `out`.
     pub fn write(&self, out: &mut String) {
         match self {
-            Json::Str(s) => push_string(out, s),
+            Json::Str(s) => write_string(s, out),
             Json::Raw(r) => out.push_str(r),
             Json::Arr(items) => {
                 out.push('[');
@@ -143,7 +144,7 @@ impl Json {
                     if i > 0 {
                         out.push(',');
                     }
-                    push_string(out, k);
+                    write_string(k, out);
                     out.push(':');
                     v.write(out);
                 }
@@ -545,11 +546,12 @@ impl Parser<'_> {
 
     fn parse_object(&mut self) -> Result<Json, JsonParseError> {
         self.pos += 1; // '{'
-        let mut obj = Json::obj();
+        let mut members = Vec::new();
+        let mut positions = FxMap::default();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(obj);
+            return Ok(Json::Obj(members));
         }
         loop {
             self.skip_ws();
@@ -564,13 +566,17 @@ impl Parser<'_> {
             self.pos += 1;
             self.skip_ws();
             let value = self.parse_value()?;
-            obj.set(&key, value);
+            // The last duplicate wins, in the place of the first.
+            match position(&members, &key, &mut positions) {
+                Some(known) => members[known].1 = value,
+                None => members.push((key, value)),
+            }
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
-                    return Ok(obj);
+                    return Ok(Json::Obj(members));
                 }
                 _ => return Err(self.error("expected ',' or '}'")),
             }
@@ -578,14 +584,33 @@ impl Parser<'_> {
     }
 }
 
-/// Appends `s` to `out` as a quoted JSON string literal, escaped per RFC 8259: `"` and `\`,
-/// the short escapes `\b` `\f` `\n` `\r` `\t`, and `\u00XX` (lowercase hex) for the other C0
-/// controls. Everything else, including non-ASCII, passes through verbatim.
+/// Up to this many members, a key is looked up by scanning.
+const LINEAR_LOOKUP: usize = 32;
+
+/// The position of `key` in an object under construction, whose keys are distinct and to which
+/// members are only appended. `positions` starts empty and indexes the members once there are
+/// many, so building an object takes linear time.
+pub(crate) fn position(
+    members: &[(String, Json)],
+    key: &str,
+    positions: &mut FxMap<String, usize>,
+) -> Option<usize> {
+    if members.len() <= LINEAR_LOOKUP {
+        return members.iter().position(|(k, _)| k == key);
+    }
+    for (i, (k, _)) in members.iter().enumerate().skip(positions.len()) {
+        positions.insert(k.clone(), i);
+    }
+    positions.get(key).copied()
+}
+
+/// Appends `s` to `out` as a quoted JSON string literal: the two mandatory escapes (`"`, `\`),
+/// the short escapes `\b` `\t` `\n` `\f` `\r`, and `\u00xx` (lowercase hex) for the remaining
+/// C0 controls. Everything else, including non-ASCII, passes through verbatim.
 ///
-/// Shared by every JSON-LD writer in the workspace. `sparq_core::json` is the escaper of the
-/// other JSON formats: this crate has no dependencies, and that one writes backspace and form
-/// feed as `\u0008` and `\u000c`, so the two are not interchangeable.
-pub fn push_string(out: &mut String, s: &str) {
+/// `sparq_core::json` is the workspace's general escaper. This one is separate because this
+/// crate has no mandatory dependencies, and it differs in using `\b` and `\f`.
+pub fn write_string(s: &str, out: &mut String) {
     out.push('"');
     // Copy runs of bytes that need no escaping in one go; only `"`, `\\` and control
     // characters (all ASCII, so never inside a multi-byte sequence) are rewritten.
@@ -624,7 +649,7 @@ mod tests {
 
     /// Every Unicode scalar value, alone and between other text, escapes as RFC 8259 asks.
     #[test]
-    fn push_string_escapes_every_scalar_value() {
+    fn write_string_escapes_every_scalar_value() {
         let mut got = String::new();
         for c in '\0'..=char::MAX {
             let escaped = match c {
@@ -646,7 +671,7 @@ mod tests {
                 ),
             ] {
                 got.clear();
-                push_string(&mut got, &input);
+                write_string(&input, &mut got);
                 assert_eq!(got, want, "U+{:04X}", c as u32);
             }
         }
@@ -826,6 +851,17 @@ mod tests {
     }
 
     #[test]
+    fn write_uses_the_short_escapes_in_keys_and_values() {
+        let s = "\u{8}\t\n\u{b}\u{c}\r\"\\/\u{7f}é";
+        let mut o = Json::obj();
+        o.set(s, Json::Str(s.into()));
+        let mut out = String::new();
+        o.write(&mut out);
+        let literal = "\"\\b\\t\\n\\u000b\\f\\r\\\"\\\\/\u{7f}é\"";
+        assert_eq!(out, format!("{{{literal}:{literal}}}"));
+    }
+
+    #[test]
     fn parse_scalars_are_preserved_as_raw_tokens() {
         assert_eq!(Json::parse("true").unwrap(), Json::Raw("true".into()));
         assert_eq!(Json::parse("false").unwrap(), Json::Raw("false".into()));
@@ -833,6 +869,28 @@ mod tests {
         assert_eq!(Json::parse("  42 ").unwrap(), Json::Raw("42".into()));
         assert_eq!(Json::parse("-3.5e10").unwrap(), Json::Raw("-3.5e10".into()));
         assert_eq!(Json::parse(r#""hi""#).unwrap(), Json::Str("hi".into()));
+    }
+
+    #[test]
+    fn a_wide_object_keeps_its_order_and_its_last_duplicates() {
+        let member = |i: usize, v: usize| format!(r#""k{i}":{v}"#);
+        let mut text: Vec<_> = (0..100).map(|i| member(i, i)).collect();
+        // One duplicate from before the object was indexed, and one from after.
+        text.extend([member(3, 1000), member(70, 2000), member(100, 100)]);
+        let Json::Obj(members) = Json::parse(&format!("{{{}}}", text.join(","))).unwrap() else {
+            panic!("not an object")
+        };
+        let expected: Vec<_> = (0..=100)
+            .map(|i| {
+                let v = match i {
+                    3 => 1000,
+                    70 => 2000,
+                    _ => i,
+                };
+                (format!("k{i}"), Json::Raw(v.to_string()))
+            })
+            .collect();
+        assert_eq!(members, expected);
     }
 
     #[test]

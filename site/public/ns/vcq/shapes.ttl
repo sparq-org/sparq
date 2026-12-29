@@ -370,7 +370,9 @@ vcqsh:RevealedSignatureRecordShape a sh:NodeShape ;
     [ sh:path vcq:signedMessage ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ;
       sh:order 6 ; sh:description "The issuer record's `signedMessage`."@en ] ,
     [ sh:path vcq:signatureValue ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ;
-      sh:order 7 ; sh:description "The issuer record's `signatureValue` (VCQ-PRE-7)."@en ] ;
+      sh:order 7 ; sh:description "The issuer record's `signatureValue` (VCQ-PRE-7)."@en ] ,
+    [ sh:path vcq:publicKey ; sh:maxCount 1 ; sh:datatype sec:multibase ;
+      sh:order 8 ; sh:description "The raw key, present if the Multikey holds only its digest (VCQ-PRE-5)."@en ] ;
   sh:or (
     [ sh:path vcq:issuer ; sh:maxCount 0 ]
     [ sh:path sec:verificationMethod ; sh:node vcqsh:MultikeyShape ]
