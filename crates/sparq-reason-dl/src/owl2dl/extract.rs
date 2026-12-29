@@ -2665,3 +2665,45 @@ fn range_size(dr: &DataRange) -> (usize, usize) {
     };
     (n + 1, h + 1)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Holding every nested expression once per level would make the cache quadratic in the
+    /// depth, so only a node that is read twice keeps its expression.
+    #[test]
+    fn only_nodes_read_twice_keep_their_expression() {
+        let mut dict = Dict::new();
+        let mut iri = |s: &str| dict.intern_iri(s);
+        let [a, b, sub, union, first, rest, nil, complement] = [
+            "urn:a",
+            "urn:b",
+            "http://www.w3.org/2000/01/rdf-schema#subClassOf",
+            "http://www.w3.org/2002/07/owl#unionOf",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#first",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil",
+            "http://www.w3.org/2002/07/owl#complementOf",
+        ]
+        .map(&mut iri);
+        let [top, shared, l1, l2] =
+            ["t", "s", "l1", "l2"].map(|l| dict.intern(&oxrdf::BlankNode::new_unchecked(l).into()));
+        // a ⊑ (shared ⊔ shared), shared = ¬b.
+        let triples = [
+            [a, sub, top],
+            [top, union, l1],
+            [l1, first, shared],
+            [l1, rest, l2],
+            [l2, first, shared],
+            [l2, rest, nil],
+            [shared, complement, b],
+        ];
+        let mut x = Extractor::new(&dict, &triples, DatatypeMap::Owl2).unwrap();
+        x.declarations().unwrap();
+        x.infer_property_kinds().unwrap();
+        x.axioms().unwrap();
+        assert!(x.class_cache[&top].is_none());
+        assert!(x.class_cache[&shared].is_some());
+    }
+}

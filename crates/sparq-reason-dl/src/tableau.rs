@@ -262,7 +262,7 @@
 //! `C` of a `∀`-member of `sub(O)`, so `|sub⁺(O)| ≤ |sub(O)| · (1 + |{T : Trans(T)}|)`;
 //! chained generation closes after one round because `T' ⊑* T` and `T ⊑* R` give
 //! `T' ⊑* R` (`⊑*` is transitive), so the `∀T'.C` a generated `∀T.C` would demand was
-//! already generated from the original `∀R.C`. `preprocess` pre-interns `sub⁺(O)` (the
+//! already generated from the original `∀R.C`. [`Preprocessor::finish`] pre-interns `sub⁺(O)` (the
 //! §3-step-1 debug assertion is extended by the same seeds) and expansion still moves only
 //! table indices — no rule can mint a concept outside `sub⁺(O)`. The ∀₊-rule is monotone
 //! and self-extinguishing exactly like the ∀-rule, so §3 steps 2–4 go through verbatim with
@@ -475,12 +475,30 @@ impl Verdict {
 /// individuals is still inconsistent).
 #[must_use]
 pub fn consistency(onto: &Ontology, budget: Budget) -> Verdict {
-    let (sys, forest, seed_clash) = preprocess(onto, None);
-    if seed_clash {
-        // The asserted ABox facts alone are contradictory ({A(a), ¬A(a)} or ⊥(a)).
-        return Verdict::Unsatisfiable;
+    let mut input = Preprocessor::default();
+    input.add(onto.axioms());
+    input.decide(budget)
+}
+
+/// An ontology whose consistency together with further axioms is asked repeatedly. It is
+/// preprocessed once, and each question copies only the interned form.
+#[cfg(feature = "dispatch")]
+pub(crate) struct Prepared(Preprocessor);
+
+#[cfg(feature = "dispatch")]
+impl Prepared {
+    pub(crate) fn new(onto: &Ontology) -> Self {
+        let mut input = Preprocessor::default();
+        input.add(onto.axioms());
+        Self(input)
     }
-    run(&sys, forest, budget)
+
+    /// [`consistency`] of the ontology with `additions` after its own axioms.
+    pub(crate) fn consistency_with(&self, additions: &[Axiom], budget: Budget) -> Verdict {
+        let mut input = self.0.clone();
+        input.add(additions);
+        input.decide(budget)
+    }
 }
 
 /// Decide satisfiability of a class expression w.r.t. an ALCH structural ontology
@@ -492,11 +510,10 @@ pub fn consistency(onto: &Ontology, budget: Budget) -> Verdict {
 /// any ALCH class expression; it is NNF'd internally.
 #[must_use]
 pub fn class_satisfiability(class: &ClassExpression, onto: &Ontology, budget: Budget) -> Verdict {
-    let (sys, forest, seed_clash) = preprocess(onto, Some(class));
-    if seed_clash {
-        return Verdict::Unsatisfiable;
-    }
-    run(&sys, forest, budget)
+    let mut input = Preprocessor::default();
+    input.add(onto.axioms());
+    input.add_root(class);
+    input.decide(budget)
 }
 
 /// Fail-closed entry point from an L1 extraction result (module docs §1/§7).
@@ -549,7 +566,7 @@ enum Shape {
 
 /// What makes two concepts the same. Children are ids, so the table stays linear in the
 /// number of distinct concepts however deep they nest.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Key {
     Class(Id),
     /// Any shape but [`Shape::Atom`], which does not name its class.
@@ -557,7 +574,7 @@ enum Key {
 }
 
 /// The preprocessed, immutable constraint system one tableau run works over.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct System {
     /// Interned concept shapes; `ConceptId` indexes this.
     shapes: Vec<Shape>,
@@ -573,7 +590,7 @@ struct System {
     transitive_roles: FxHashSet<Id>,
     /// ∀₊-propagation table (module docs §5a): the interned id of each `∀R.C` ↦ the
     /// `(T, id of ∀T.C)` pairs for every transitive `T ⊑* R`, in ascending-`T` order
-    /// (deterministic scan order, §6). Built once in `preprocess` over the pre-interned
+    /// (deterministic scan order, §6). Built once in `Preprocessor::finish` over the pre-interned
     /// `sub⁺(O)` closure; empty when the input declares no transitive role.
     #[cfg(feature = "dl_transitive")]
     forall_plus: FxHashMap<ConceptId, Vec<(Id, ConceptId)>>,
@@ -655,7 +672,7 @@ impl System {
 
 /// One forest node: a label (interned concepts, ordered by interning index for
 /// deterministic iteration) and an optional tree parent (`None` = root).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Node {
     label: Vec<ConceptId>,
     parent: Option<NonZeroUsize>,
@@ -694,7 +711,7 @@ impl Support {
     const EMPTY: Self = Self(0);
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Supports {
     ids: FxHashMap<Dep, Support>,
     sets: Vec<Dep>,
@@ -738,6 +755,7 @@ impl Supports {
 
 /// The first fact supplies the common support. On generated nodes this is
 /// always the existential filler and thus also the incoming edge's support.
+#[derive(Clone)]
 struct Dependencies {
     common: Support,
     exceptions: Vec<(ConceptId, Support)>,
@@ -757,7 +775,7 @@ struct Snapshot {
 
 /// The completion forest of one search branch: nodes in creation order, plus ALL edges
 /// (root–root ABox edges and ∃-generated tree edges) as `(source, role, target)`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Forest {
     nodes: Vec<Node>,
     edges: Vec<(usize, Id, usize)>,
@@ -903,171 +921,197 @@ impl Forest {
 // Preprocessing (module docs §2)
 // -------------------------------------------------------------------------------------------
 
-/// Build the constraint system and initial forest from a structural ontology, plus an
-/// optional extra fresh root for class satisfiability. Returns `(system, forest,
-/// seed_clash)` where `seed_clash` means the asserted ABox facts alone already clash.
-fn preprocess(onto: &Ontology, extra: Option<&ClassExpression>) -> (System, Forest, bool) {
-    let mut sys = System::default();
-    let mut forest = Forest::default();
-    let mut roots: FxHashMap<Id, usize> = FxHashMap::default();
-    let mut universal_set: FxHashSet<ConceptId> = FxHashSet::default();
-    let mut seeds: Vec<ClassExpression> = Vec::new(); // closure cross-check (§3 step 1)
-    let mut seed_clash = false;
+/// Builds the constraint system and the initial forest, axiom by axiom.
+#[derive(Clone, Default)]
+struct Preprocessor {
+    sys: System,
+    forest: Forest,
+    /// The root of each named individual.
+    roots: FxHashMap<Id, usize>,
+    universal_set: FxHashSet<ConceptId>,
+    /// The asserted super-properties of each role.
+    direct: FxHashMap<Id, FxHashSet<Id>>,
+    /// The expressions interned so far, for the closure cross-check (§3 step 1).
+    seeds: Vec<ClassExpression>,
+    /// The asserted ABox facts alone are contradictory ({A(a), ¬A(a)} or ⊥(a)).
+    seed_clash: bool,
+}
 
-    // RBox first: the transitive role closure (independent of the concept table).
-    let mut direct: FxHashMap<Id, FxHashSet<Id>> = FxHashMap::default();
-    for axiom in onto.axioms() {
-        if let Axiom::SubObjectPropertyOf { sub, sup } = axiom {
-            direct.entry(sub.named()).or_default().insert(sup.named());
-        }
-        // sq-zfwzq (opt-in `dl_transitive`): record `Trans(T)` declarations for
-        // the ∀₊-rule (module docs §5a).
-        #[cfg(feature = "dl_transitive")]
-        if let Axiom::TransitiveObjectProperty { property } = axiom {
-            sys.transitive_roles.insert(property.named());
-        }
-    }
-    for &start in direct.keys() {
-        let mut reach: FxHashSet<Id> = FxHashSet::default();
-        let mut work: Vec<Id> = direct[&start].iter().copied().collect();
-        while let Some(next) = work.pop() {
-            if reach.insert(next) {
-                if let Some(sups) = direct.get(&next) {
-                    work.extend(sups.iter().copied());
-                }
-            }
-        }
-        sys.super_roles.insert(start, reach);
-    }
-
-    // Internalise every GCI in axiom order, including each direction of ≡.
-    let mut add_gci = |sys: &mut System,
-                       seeds: &mut Vec<ClassExpression>,
-                       sub: &ClassExpression,
-                       sup: &ClassExpression| {
-        let u = ClassExpression::ObjectUnionOf(vec![nnf_complement(sub), nnf(sup)]);
-        let cid = sys.seed(u, seeds);
-        if universal_set.insert(cid) {
-            sys.universals.push(cid);
-        }
-    };
-    fn root_of(forest: &mut Forest, roots: &mut FxHashMap<Id, usize>, ind: Id) -> usize {
-        *roots.entry(ind).or_insert_with(|| {
-            forest.nodes.push(Node::default());
-            forest.nodes.len() - 1
+impl Preprocessor {
+    fn root_of(&mut self, ind: Id) -> usize {
+        *self.roots.entry(ind).or_insert_with(|| {
+            self.forest.nodes.push(Node::default());
+            self.forest.nodes.len() - 1
         })
     }
-    for axiom in onto.axioms() {
-        match axiom {
-            Axiom::SubClassOf { sub, sup } => {
-                add_gci(&mut sys, &mut seeds, sub, sup);
-            }
-            Axiom::EquivalentClasses(left, right) => {
-                add_gci(&mut sys, &mut seeds, left, right);
-                add_gci(&mut sys, &mut seeds, right, left);
-            }
-            Axiom::DisjointClasses(left, right) => {
-                // left ⊓ right ⊑ ⊥ (design record §3 desugaring).
-                let both = ClassExpression::ObjectIntersectionOf(vec![left.clone(), right.clone()]);
-                add_gci(&mut sys, &mut seeds, &both, &ClassExpression::Nothing);
-            }
-            Axiom::SubObjectPropertyOf { .. } => {} // handled above
-            #[cfg(feature = "dl_transitive")]
-            Axiom::TransitiveObjectProperty { .. } => {} // handled above (RBox pass)
-            Axiom::ObjectPropertyDomain { property, domain } => {
-                // ∃R.⊤ ⊑ domain.
-                let some_top = ClassExpression::some(property.named(), ClassExpression::Thing);
-                add_gci(&mut sys, &mut seeds, &some_top, domain);
-            }
-            Axiom::ObjectPropertyRange { property, range } => {
-                // ⊤ ⊑ ∀R.range.
-                let all_range = ClassExpression::only(property.named(), range.clone());
-                add_gci(&mut sys, &mut seeds, &ClassExpression::Thing, &all_range);
-            }
-            Axiom::ClassAssertion { class, individual } => {
-                let n = root_of(&mut forest, &mut roots, *individual);
-                let cid = sys.seed(nnf(class), &mut seeds);
-                if forest.add(n, cid, Support::EMPTY, &sys).is_some() {
-                    seed_clash = true;
+
+    /// Internalises `sub ⊑ sup`.
+    fn add_gci(&mut self, sub: &ClassExpression, sup: &ClassExpression) {
+        let u = ClassExpression::ObjectUnionOf(vec![nnf_complement(sub), nnf(sup)]);
+        let cid = self.sys.seed(u, &mut self.seeds);
+        if self.universal_set.insert(cid) {
+            self.sys.universals.push(cid);
+        }
+    }
+
+    /// Labels root `n` with `class`.
+    fn assert_class(&mut self, n: usize, class: &ClassExpression) {
+        let cid = self.sys.seed(nnf(class), &mut self.seeds);
+        let clash = self.forest.add(n, cid, Support::EMPTY, &self.sys);
+        self.seed_clash |= clash.is_some();
+    }
+
+    /// A fresh root for class satisfiability.
+    fn add_root(&mut self, class: &ClassExpression) {
+        self.forest.nodes.push(Node::default());
+        self.assert_class(self.forest.nodes.len() - 1, class);
+    }
+
+    /// Internalises every axiom in order, including each direction of ≡.
+    fn add(&mut self, axioms: &[Axiom]) {
+        for axiom in axioms {
+            match axiom {
+                Axiom::SubClassOf { sub, sup } => self.add_gci(sub, sup),
+                Axiom::EquivalentClasses(left, right) => {
+                    self.add_gci(left, right);
+                    self.add_gci(right, left);
+                }
+                Axiom::DisjointClasses(left, right) => {
+                    // left ⊓ right ⊑ ⊥ (design record §3 desugaring).
+                    let both =
+                        ClassExpression::ObjectIntersectionOf(vec![left.clone(), right.clone()]);
+                    self.add_gci(&both, &ClassExpression::Nothing);
+                }
+                Axiom::SubObjectPropertyOf { sub, sup } => {
+                    self.direct
+                        .entry(sub.named())
+                        .or_default()
+                        .insert(sup.named());
+                }
+                // sq-zfwzq (opt-in `dl_transitive`): record `Trans(T)` declarations for
+                // the ∀₊-rule (module docs §5a).
+                #[cfg(feature = "dl_transitive")]
+                Axiom::TransitiveObjectProperty { property } => {
+                    self.sys.transitive_roles.insert(property.named());
+                }
+                Axiom::ObjectPropertyDomain { property, domain } => {
+                    // ∃R.⊤ ⊑ domain.
+                    let some_top = ClassExpression::some(property.named(), ClassExpression::Thing);
+                    self.add_gci(&some_top, domain);
+                }
+                Axiom::ObjectPropertyRange { property, range } => {
+                    // ⊤ ⊑ ∀R.range.
+                    let all_range = ClassExpression::only(property.named(), range.clone());
+                    self.add_gci(&ClassExpression::Thing, &all_range);
+                }
+                Axiom::ClassAssertion { class, individual } => {
+                    let n = self.root_of(*individual);
+                    self.assert_class(n, class);
+                }
+                Axiom::ObjectPropertyAssertion {
+                    property,
+                    source,
+                    target,
+                } => {
+                    let s = self.root_of(*source);
+                    let t = self.root_of(*target);
+                    self.forest.edges.push((s, property.named(), t));
                 }
             }
-            Axiom::ObjectPropertyAssertion {
-                property,
-                source,
-                target,
-            } => {
-                let s = root_of(&mut forest, &mut roots, *source);
-                let t = root_of(&mut forest, &mut roots, *target);
-                forest.edges.push((s, property.named(), t));
-            }
         }
     }
 
-    // Class-satisfiability root, then the non-empty-domain root (module docs §2).
-    if let Some(class) = extra {
-        forest.nodes.push(Node::default());
-        let n = forest.nodes.len() - 1;
-        let cid = sys.seed(nnf(class), &mut seeds);
-        if forest.add(n, cid, Support::EMPTY, &sys).is_some() {
-            seed_clash = true;
+    fn decide(self, budget: Budget) -> Verdict {
+        let (sys, forest, seed_clash) = self.finish();
+        if seed_clash {
+            return Verdict::Unsatisfiable;
         }
-    } else if forest.nodes.is_empty() {
-        forest.nodes.push(Node::default());
+        run(&sys, forest, budget)
     }
 
-    // §3 step 1, enforced structurally: the interner holds EXACTLY the (NNF)
-    // subexpression closure of the seeds, and expansion below moves only indices.
-    debug_assert!(
-        seeds.iter().all(is_nnf),
-        "preprocessing must emit NNF seeds"
-    );
-    debug_assert_eq!(
-        closure_refs(&seeds).len(),
-        sys.shapes.len(),
-        "interned table must equal the subexpression closure of the seeds"
-    );
-
-    // sq-zfwzq (opt-in `dl_transitive`): pre-intern the ∀₊-closure `sub⁺(O)` and
-    // build the ∀₊-propagation table (module docs §5a). For every `∀R.C` in the closure and
-    // every transitive `T ⊑* R`, the ∀₊-rule may add `∀T.C`, so that concept must be part of
-    // the interned universe BEFORE expansion (termination step 1 stays structural: the rules
-    // move only indices). Generated `∀T.C` concepts are themselves processed (their own
-    // table entries: `T' ⊑* T` transitive), to the finite fixpoint argued in §5a — at most
-    // one `∀T.C` per (transitive role, ∀-filler) pair. Deterministic: the transitive roles
-    // are scanned in ascending id order and the worklist starts in interning order.
-    #[cfg(feature = "dl_transitive")]
-    {
-        let mut trans_sorted: Vec<Id> = sys.transitive_roles.iter().copied().collect();
-        trans_sorted.sort_unstable();
-        if !trans_sorted.is_empty() {
-            let mut work: Vec<ConceptId> = (0..sys.shapes.len() as ConceptId).collect();
-            while let Some(parent) = work.pop() {
-                let Shape::ForAll(r, filler) = sys.shapes[parent as usize] else {
-                    continue;
-                };
-                let mut entries: Vec<(Id, ConceptId)> = Vec::new();
-                for &t in &trans_sorted {
-                    if sys.is_subrole(t, r) {
-                        let known = sys.shapes.len();
-                        let tid = sys.intern_key(Key::Shape(Shape::ForAll(t, filler)));
-                        if sys.shapes.len() > known {
-                            // A new concept needs its own ∀₊ entries.
-                            work.push(tid);
-                        }
-                        entries.push((t, tid));
+    /// Completes the tables that depend on all axioms. Returns `(system, forest,
+    /// seed_clash)`.
+    fn finish(self) -> (System, Forest, bool) {
+        let Self {
+            mut sys,
+            mut forest,
+            direct,
+            seeds,
+            seed_clash,
+            ..
+        } = self;
+        // The transitive role closure.
+        for &start in direct.keys() {
+            let mut reach: FxHashSet<Id> = FxHashSet::default();
+            let mut work: Vec<Id> = direct[&start].iter().copied().collect();
+            while let Some(next) = work.pop() {
+                if reach.insert(next) {
+                    if let Some(sups) = direct.get(&next) {
+                        work.extend(sups.iter().copied());
                     }
                 }
-                if !entries.is_empty() {
-                    sys.forall_plus.insert(parent, entries);
+            }
+            sys.super_roles.insert(start, reach);
+        }
+        // The non-empty-domain root (module docs §2).
+        if forest.nodes.is_empty() {
+            forest.nodes.push(Node::default());
+        }
+
+        // §3 step 1, enforced structurally: the interner holds EXACTLY the (NNF)
+        // subexpression closure of the seeds, and expansion below moves only indices.
+        debug_assert!(
+            seeds.iter().all(is_nnf),
+            "preprocessing must emit NNF seeds"
+        );
+        debug_assert_eq!(
+            closure_refs(&seeds).len(),
+            sys.shapes.len(),
+            "interned table must equal the subexpression closure of the seeds"
+        );
+
+        // sq-zfwzq (opt-in `dl_transitive`): pre-intern the ∀₊-closure `sub⁺(O)` and
+        // build the ∀₊-propagation table (module docs §5a). For every `∀R.C` in the closure and
+        // every transitive `T ⊑* R`, the ∀₊-rule may add `∀T.C`, so that concept must be part of
+        // the interned universe BEFORE expansion (termination step 1 stays structural: the rules
+        // move only indices). Generated `∀T.C` concepts are themselves processed (their own
+        // table entries: `T' ⊑* T` transitive), to the finite fixpoint argued in §5a — at most
+        // one `∀T.C` per (transitive role, ∀-filler) pair. Deterministic: the transitive roles
+        // are scanned in ascending id order and the worklist starts in interning order.
+        #[cfg(feature = "dl_transitive")]
+        {
+            let mut trans_sorted: Vec<Id> = sys.transitive_roles.iter().copied().collect();
+            trans_sorted.sort_unstable();
+            if !trans_sorted.is_empty() {
+                let mut work: Vec<ConceptId> = (0..sys.shapes.len() as ConceptId).collect();
+                while let Some(parent) = work.pop() {
+                    let Shape::ForAll(r, filler) = sys.shapes[parent as usize] else {
+                        continue;
+                    };
+                    let mut entries: Vec<(Id, ConceptId)> = Vec::new();
+                    for &t in &trans_sorted {
+                        if sys.is_subrole(t, r) {
+                            let known = sys.shapes.len();
+                            let tid = sys.intern_key(Key::Shape(Shape::ForAll(t, filler)));
+                            if sys.shapes.len() > known {
+                                // A new concept needs its own ∀₊ entries.
+                                work.push(tid);
+                            }
+                            entries.push((t, tid));
+                        }
+                    }
+                    if !entries.is_empty() {
+                        sys.forall_plus.insert(parent, entries);
+                    }
                 }
             }
         }
-    }
 
-    // Expansion uses only interned ids. Release the keys before allocating successors
-    // and choice points.
-    sys.ids = FxHashMap::default();
-    (sys, forest, seed_clash)
+        // Expansion uses only interned ids. Release the keys before allocating successors
+        // and choice points.
+        sys.ids = FxHashMap::default();
+        (sys, forest, seed_clash)
+    }
 }
 
 // -------------------------------------------------------------------------------------------
@@ -1337,6 +1381,12 @@ mod tests {
     use super::*;
     use crate::model::ClassExpression as CE;
 
+    fn preprocess(onto: &Ontology) -> (System, Forest, bool) {
+        let mut input = Preprocessor::default();
+        input.add(onto.axioms());
+        input.finish()
+    }
+
     const A: Id = 1;
     const B: Id = 2;
 
@@ -1353,7 +1403,7 @@ mod tests {
     }
 
     fn start_search(o: &Ontology) -> (System, Forest, Search) {
-        let (sys, forest, clash) = preprocess(o, None);
+        let (sys, forest, clash) = preprocess(o);
         assert!(!clash);
         let search = Search {
             budget: Budget::default(),
@@ -1383,6 +1433,55 @@ mod tests {
         assert_eq!(b, c);
     }
 
+    /// Every question starts from the ontology alone, whatever was asked before it.
+    #[cfg(feature = "dispatch")]
+    #[test]
+    fn prepared_questions_do_not_see_each_other() {
+        use crate::model::ObjectPropertyExpression as OPE;
+        const R: Id = 3;
+        const S: Id = 4;
+        const X: Id = 5;
+        const Y: Id = 6;
+        let premise = vec![
+            subclass(CE::Class(A), CE::Class(B)),
+            Axiom::SubObjectPropertyOf {
+                sub: OPE::ObjectProperty(R),
+                sup: OPE::ObjectProperty(S),
+            },
+            assert_class(CE::Class(A), X),
+            assert_class(CE::only(S, CE::Class(A)), X),
+        ];
+        let not = |c| CE::ObjectComplementOf(Box::new(CE::Class(c)));
+        let edge = |property| Axiom::ObjectPropertyAssertion {
+            property: OPE::ObjectProperty(property),
+            source: X,
+            target: Y,
+        };
+        let questions = [
+            vec![],
+            vec![assert_class(not(B), X)],
+            vec![assert_class(not(B), Y)],
+            vec![edge(R), assert_class(not(B), Y)],
+            vec![edge(R)],
+            vec![subclass(CE::Class(B), CE::Nothing)],
+            vec![assert_class(not(B), Y)],
+        ];
+        let base = onto(premise.clone());
+        let prepared = Prepared::new(&base);
+        let mut inconsistent = 0;
+        for additions in questions {
+            let whole = onto([premise.clone(), additions.clone()].concat());
+            let expected = consistency(&whole, Budget::default());
+            inconsistent += usize::from(expected.is_unsatisfiable());
+            assert_eq!(
+                prepared.consistency_with(&additions, Budget::default()),
+                expected,
+                "{additions:?}"
+            );
+        }
+        assert_eq!(inconsistent, 3);
+    }
+
     #[test]
     fn plain_assertions_need_only_singleton_labels() {
         let mut o = onto(
@@ -1395,7 +1494,7 @@ mod tests {
         // A repeated assertion needs neither a new node nor a second proof.
         let roots = o.axioms.len();
         o.axioms.push(assert_class(CE::Class(A), 8999));
-        let (_, forest, clash) = preprocess(&o, None);
+        let (_, forest, clash) = preprocess(&o);
         assert!(!clash);
         assert_eq!(forest.nodes.len(), roots);
         for node in &forest.nodes {
@@ -1647,7 +1746,7 @@ mod tests {
 
     #[test]
     fn nested_input_exercises_closure_interner_alignment() {
-        // Deeply nested NNF-relevant input: the debug_assert in preprocess() cross-checks
+        // Deeply nested NNF-relevant input: the debug_assert in `finish` cross-checks
         // the interner against nnf::subexpression_closure on this run.
         let complex = CE::ObjectComplementOf(Box::new(CE::ObjectIntersectionOf(vec![
             CE::Class(A),

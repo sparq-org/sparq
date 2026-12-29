@@ -823,8 +823,9 @@ impl DirectChecker {
         // sq-pbz04.4.10: the first PROFILE branch that decided a budget-exhausted
         // refutation, if any — the traceability attribution (see `EntailmentOutcome::branch`).
         let mut fallback_branch: Option<Branch> = None;
+        let prepared = tableau::Prepared::new(&prem);
         for axiom in &concl_axioms {
-            match self.axiom_entailed(&prem, axiom, &mut fresh) {
+            match self.axiom_entailed(&prem, &prepared, axiom, &mut fresh) {
                 AxiomVerdict::Entailed(via) => {
                     if let Some(branch) = via {
                         fallback_branch.get_or_insert(branch);
@@ -861,6 +862,7 @@ impl DirectChecker {
     fn axiom_entailed(
         &self,
         premise: &Ontology,
+        prepared: &tableau::Prepared,
         conclusion: &Axiom,
         fresh: &mut FreshNames,
     ) -> AxiomVerdict {
@@ -873,9 +875,7 @@ impl DirectChecker {
         let mut first_unknown: Option<UnknownReason> = None;
         let mut fallback_branch: Option<Branch> = None;
         for additions in checks {
-            let mut augmented = premise.clone();
-            augmented.axioms.extend(additions);
-            match tableau::consistency(&augmented, self.budget) {
+            match prepared.consistency_with(&additions, self.budget) {
                 tableau::Verdict::Unsatisfiable => {} // this component is entailed
                 tableau::Verdict::Satisfiable => return AxiomVerdict::NotEntailed(fallback_branch),
                 tableau::Verdict::Unknown(tableau::UnknownReason::ResourceBudget(b)) => {
@@ -883,6 +883,8 @@ impl DirectChecker {
                     // refutation, so re-ask the profile branches under their own guards
                     // (module docs §"Refutation budget fallback"). Any abstention there keeps
                     // the ORIGINAL `ResourceBudget` reason: the tableau is what ran out.
+                    let mut augmented = premise.clone();
+                    augmented.axioms.extend(additions);
                     match refutation_profile_fallback(fresh.dict_mut(), &augmented) {
                         Some(outcome) if outcome.verdict.is_inconsistent() => {
                             // Refutation unsatisfiable ⇒ this component IS entailed.
