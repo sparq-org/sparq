@@ -25,6 +25,17 @@ pub enum CandidateKind {
     Label(Id),
 }
 
+impl CandidateKind {
+    /// The stable name used in the server's and the MCP tool's JSON.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Iri => "iri",
+            Self::LocalName => "localName",
+            Self::Label(_) => "label",
+        }
+    }
+}
+
 /// One prefix-completion result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {

@@ -35,6 +35,9 @@ patched 1.1.21 / 2.1.7 / 5.0.12 with #6676. `postcss` (#45) moved to 8.5.29 thro
 root override, and `sharp` (#32) to 0.35.5 under next 15.5.27, both in #6692. `basic-ftp`
 (GHSA-c475-qrg2-pj4r) moved to patched 6.2.2 through a root override in #6751.
 
+`extract-zip` (GHSA-jmr9-qjv8-65gv, GHSA-7pqw-9j4j-h8q3) is no longer in the lock:
+`@puppeteer/browsers` 3 does not depend on it.
+
 ### Open, dev-only: no non-breaking fix upstream
 
 Each remaining instance is reached only from lint or end-to-end test tooling, never from a
@@ -43,11 +46,8 @@ published package or a built site/GUI bundle. Every row is asserted against the 
 | package | lock path | version | pinned by | advisories |
 |---|---|---|---|---|
 | `braces` | `node_modules/braces` | 3.0.3 | `node_modules/micromatch` 4.0.8 (`^3.0.3`), via `fast-glob` ← `@next/eslint-plugin-next` ← `eslint-config-next` | GHSA-vfj7-8cjw-p6xm |
-| `extract-zip` | `node_modules/extract-zip` | 2.0.1 | `node_modules/@puppeteer/browsers` 2.13.2 (`^2.0.1`), via `webdriverio` 9 (GUI e2e) | GHSA-jmr9-qjv8-65gv, GHSA-7pqw-9j4j-h8q3 |
 
-`braces` 3.0.3 and `extract-zip` 2.0.1 are the latest releases, so no resolver move can fix
-them. The `extract-zip` upstream route is webdriverio 10 (a major bump of the GUI e2e
-harness).
+`braces` 3.0.3 is the latest release, so no resolver move can fix it.
 
 ## Do NOT add `dependabot.yml` `ignore:` entries
 
@@ -100,25 +100,6 @@ close the finding — *not* to relax the check.
             "path": "node_modules/micromatch",
             "version": "4.0.8",
             "range": "^3.0.3"
-          }
-        }
-      ]
-    },
-    {
-      "name": "extract-zip",
-      "advisories": [
-        "GHSA-jmr9-qjv8-65gv",
-        "GHSA-7pqw-9j4j-h8q3"
-      ],
-      "instances": [
-        {
-          "path": "node_modules/extract-zip",
-          "version": "2.0.1",
-          "pinned_by": {
-            "kind": "package",
-            "path": "node_modules/@puppeteer/browsers",
-            "version": "2.13.2",
-            "range": "^2.0.1"
           }
         }
       ]

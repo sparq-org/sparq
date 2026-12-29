@@ -508,7 +508,7 @@ jobs:
           - { os: ubuntu-latest, label: x64-linux, soft: true, tauri_cli: x86_64-unknown-linux-gnu.tgz, tauri_cli_sha256: a7ce5f42f83c7c6d943b64497969a36d496ca7a10f5be1c4e231e4c29684a245 }
           - { os: ubuntu-24.04-arm, label: arm64-linux, soft: true, tauri_cli: aarch64-unknown-linux-gnu.tgz, tauri_cli_sha256: 2b90893a29fee1ea98a45220aac18fea5cd3ad3e01250269292942cf86a4e115 }
           # macOS/Windows: native bundlers documented-untested this pass -> SOFT (non-fatal).
-          - { os: macos-14, label: arm64-darwin, soft: true, tauri_cli: aarch64-apple-darwin.zip, tauri_cli_sha256: 226c0e0983c7f94df459997f673a8a118c63771b0175f6acf5a21b9307f2f468 }
+          - { os: macos-15, label: arm64-darwin, soft: true, tauri_cli: aarch64-apple-darwin.zip, tauri_cli_sha256: 226c0e0983c7f94df459997f673a8a118c63771b0175f6acf5a21b9307f2f468 }
           - { os: macos-15-intel, label: x64-darwin, soft: true, tauri_cli: x86_64-apple-darwin.zip, tauri_cli_sha256: e6e9fbb485e76150007e0977da7739195d1ff001b1eb9d0c59449871db4f9bc7 }
           - { os: windows-latest, label: win-x64, soft: true, tauri_cli: x86_64-pc-windows-msvc.zip, tauri_cli_sha256: b4ecddd30c3150e0c9ca829a2b65d8c56e03adfb94bb9bb2437cafb2c0b32f3c }
     steps:
