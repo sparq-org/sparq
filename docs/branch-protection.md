@@ -92,8 +92,8 @@ The planner lists the crates in `_FULL_TIER` and shared inputs in `_EVERYTHING_P
 | Tier | When | What runs |
 |---|---|---|
 | **none** | **No crate reads anything in the diff** (below). Decided from PATHS ONLY, before `cargo metadata` is ever called. | The recorded counts, and the unsafe register and the selection's guards where their own inputs changed — Python only. No toolchain, no cache restore, no cargo, except that a changed `Cargo.toml` or `Cargo.lock` has Cargo check every lock (in every tier). |
-| **full** | Listed crates and shared inputs until a verified repeat. Always for stacked PRs, merge groups, changes to existing external packages in `Cargo.lock` and any uncertainty, including empty diffs and planner errors. | The changed crates and their dependents within the shared suite, including the relevant `[sparq.slow-tests]` binaries. `sparq-lws-core` builds with its SAML suite. Shared inputs and uncertainties select the fixed **everything** set plus every changed member without relying on the dependency graph. An empty full tier is an **error**. |
-| **quick** | Ordinary crate changes and the repeats described below. | Static checks, Clippy with `-D warnings` on affected crates in the shared set plus every changed member, the W3C ratchet when the closure reaches `sparq-conformance`, and tests of the **directly changed** crates under the `quick` nextest profile. |
+| **full** | A change to an audited full-tier crate or a shared input below, a `Cargo.lock` whose external packages moved, or any uncertainty. This includes an unknown crate, a stacked pull request, an empty diff, a planner error and the merge queue. | The changed crates and their dependents within the shared suite, including the relevant `[sparq.slow-tests]` binaries. `sparq-lws-core` builds with its SAML suite. Shared inputs and uncertainties select the fixed **everything** set plus every changed member without relying on the dependency graph. The proof suites follow the rules below. An empty full tier is an **error**. |
+| **quick** | Everything else. | The static checks; clippy `-D warnings` on the affected crates among this check's own set plus every directly changed workspace member; the W3C ratchet when the closure reaches `sparq-conformance`; and the tests of the **directly changed** crates under the `quick` nextest profile. |
 
 The full-tier list is: `crates/sparq-core`, `crates/sparq-substrate`; every
 authentication / authorisation / access-control / policy surface (`sparq-lws-authn*`,
@@ -107,7 +107,7 @@ format decoders and network transports that parse untrusted bytes (`sparq-hdt`,
 `sparq-query-protocol`, `sparq-mpc`). Every entry is a crate directory, so each one
 selects at least the crate it names.
 
-**Repeating a green run.** A full plan for listed crates or shared inputs switches
+**Repeating a green run.** The table describes the first run. A full plan for listed crates or shared inputs switches
 to quick tests only after the planner verifies a successful earlier attempt of the
 same PR run, head and workflow. The log and summary name the first success, which
 still counts after a failed or cancelled repeat. The new merge keeps the static
