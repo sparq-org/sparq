@@ -12,8 +12,6 @@ license = "MIT"
 publish = false
 
 [patch.crates-io]
-# The evaluator model requests 0.13 for its verifier. Share the 0.14 types here.
-p256 = { path = "../vendor/p256-shim" }
 spargebra = { path = "../vendor/spargebra-shim" }
 
 [profile.release]

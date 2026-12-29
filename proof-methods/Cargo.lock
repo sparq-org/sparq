@@ -1950,13 +1950,6 @@ dependencies = [
 
 [[package]]
 name = "p256"
-version = "0.13.2+compat.0.14"
-dependencies = [
- "p256 0.14.0",
-]
-
-[[package]]
-name = "p256"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
@@ -2899,7 +2892,7 @@ dependencies = [
  "oxjsonld",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
- "p256 0.13.2+compat.0.14",
+ "p256",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2946,7 +2939,7 @@ dependencies = [
  "ed25519-dalek",
  "ml-dsa",
  "oxrdf 0.3.3",
- "p256 0.14.0",
+ "p256",
  "p384",
  "rand_core 0.6.4",
  "serde_json",
@@ -3091,7 +3084,7 @@ dependencies = [
  "getrandom 0.4.3",
  "oxjsonld",
  "oxrdf 0.3.3",
- "p256 0.14.0",
+ "p256",
  "p384",
  "serde_json",
  "sha2 0.10.9",
@@ -3118,7 +3111,7 @@ dependencies = [
  "ed25519-dalek",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
- "p256 0.14.0",
+ "p256",
  "p384",
  "rand_core 0.6.4",
  "rfc6979 0.4.0",
@@ -3204,7 +3197,7 @@ dependencies = [
  "getrandom 0.4.3",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
- "p256 0.14.0",
+ "p256",
  "serde_json",
  "sha2 0.10.9",
  "sparq-canon",

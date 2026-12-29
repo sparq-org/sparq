@@ -42,7 +42,7 @@ spargebra = { version = "=0.4.6", features = ["sparql-12", "sep-0006", "sparq-de
 
 [dev-dependencies]
 base64 = "0.22"
-p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 tempfile = "3"
 sparq-vc = { path = "../../../crates/sparq-vc" }
 oxttl = { version = "0.2", features = ["rdf-12"] }
