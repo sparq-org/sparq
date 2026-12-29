@@ -169,7 +169,7 @@ refusal); entry `building-block` calls `confidential_space::verify_attested`
 over a model request whose nonce is a counter. `tee/gcp/build-image.sh` assembles a single-layer OCI image (static
 musl binary, CA bundle, launch policy allowing log redirect only) without a
 container daemon, pushes it to Artifact Registry and prints the image by
-digest, which is the approved image digest. `REPS` (default 21) is fixed in the
+digest. That image is for measurement only: never approve its digest in a policy. `REPS` (default 21) is fixed in the
 image at build time. `tee/gcp/run.sh` runs that image
 on one Confidential VM, which Compute Engine deletes after two hours at the
 latest, collects the result lines, checks the image digest they state and

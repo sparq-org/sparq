@@ -156,7 +156,9 @@ re-evaluating methods treat the effective boolean value of an ill-typed boolean
 or number as an error. Every method refuses `MINUS` inside `EXISTS` or
 `NOT EXISTS`. The zkVM, re-evaluation and TEE methods also refuse `EXISTS`
 together with `GRAPH`, and `GROUP_CONCAT` over a variable that may hold a
-blank node.
+blank node. They reject `EXISTS` over a credential that contains a blank node
+with `Rejection::Credential`. Full disclosure
+evaluates `EXISTS` in both cases.
 Only the matches extension uses `Answer::Construct { nquads }`. Both `Circuit::prepare` and
 `Circuit::prepare_ecdsa` return `Rejection::UnsupportedQuery` for CONSTRUCT
 before compiling a key.

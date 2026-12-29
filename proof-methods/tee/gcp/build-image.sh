@@ -12,8 +12,8 @@
 #
 # The last line on stdout is the pushed image by digest,
 #   europe-west2-docker.pkg.dev/<repository>@sha256:<hex>
-# and that digest is the approved image digest: pass the whole reference to
-# run.sh. Everything else goes to stderr.
+# Pass the whole reference to run.sh. The image is for measurement only, so
+# never approve its digest in a policy. Everything else goes to stderr.
 #
 # Environment:
 #   REPS        (21) repetitions per query and credential count, fixed in the

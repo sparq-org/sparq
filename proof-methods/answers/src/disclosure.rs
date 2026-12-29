@@ -9,7 +9,6 @@ use sparq_zk_query::credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS, credential_g
 
 const SELECTIVE_IRI: &str = "urn:sparq:vcq:method:selective-disclosure:v1";
 pub(crate) const ISSUER: &str = "https://www.w3.org/2018/credentials#issuer";
-const SUBJECT: &str = "https://www.w3.org/2018/credentials#credentialSubject";
 
 pub(crate) fn parse(text: &str) -> Outcome<Vec<Triple>> {
     oxttl::NTriplesParser::new()
@@ -292,7 +291,8 @@ fn evaluate(
     match method {
         Reevaluation::Full(suite) => {
             // Use V5's authenticated graphs directly, including expanded vc+jwt
-            // payloads. They have canonical labels and the commitment's order.
+            // payloads, in the commitment's order. V5 also requires a
+            // credentialSubject on the root.
             let (commitment, documents) =
                 auth::disclosed_documents(data, &req.issuer_policy(suite), &digest)
                     .map_err(|_| Rejection::Credential)?;
@@ -314,16 +314,8 @@ fn evaluate(
     }
 }
 
-// A whole credential states at least one subject on its root.
 fn whole(doc: Vec<Triple>) -> Outcome<Document> {
-    let (root, issuer) = credential_root(&doc)?;
-    if !doc
-        .iter()
-        .any(|t| t.subject == root && t.predicate.as_str() == SUBJECT)
-    {
-        return Err(Rejection::Credential);
-    }
-    Ok((issuer, doc))
+    Ok((credential_root(&doc)?.1, doc))
 }
 
 fn selective_view(

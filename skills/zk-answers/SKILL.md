@@ -51,6 +51,8 @@ Choose the trusted adapter matching both `method` and `suite` in the local prese
 
 Write the query in SPARQL 1.2. A `VERSION` other than `"1.2"`, or
 `MINUS` inside `EXISTS` or `NOT EXISTS`, returns `Rejection::UnsupportedQuery`.
+So does `EXISTS` together with `GRAPH` in the zkVM, re-evaluation and TEE methods;
+`MINUS` or full disclosure covers such a query.
 
 Generate a fresh random challenge, set the audience, set the byte and SELECT row
 limits and use a validity window in Unix seconds, both ends included. This bearer profile
@@ -98,7 +100,8 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `TeeAttestation::confidential_space(policy)?.with_suite(suite)` or
   `TeeAttestation::nitro(root, pcr0, max_age_ms)?.with_suite(suite)` for
   private evaluation. Both constructors return `Err(Rejection::InvalidRequest)`
-  for a `maxAge` outside `MAX_AGE_RANGE_MS` (1 to 600000 ms). The prover also
+  for a `maxAge` outside `MAX_AGE_RANGE_MS` (1 to 600000 ms). On Confidential
+  Space, a launch that overrides the command or the environment is refused. The prover also
   needs `.with_enclave(Box::new(enclave))`, an `Enclave` that runs one
   `EnclaveRequest` and returns its `EnclaveResponse`. Without one, `prove`
   returns `Rejection::BackendUnavailable`. Use the common `verify` above

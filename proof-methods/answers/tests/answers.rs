@@ -994,8 +994,12 @@ fn every_method_refuses_another_sparql_version_and_minus_inside_exists() {
         prove(&vm, &req, &wallet, &options()),
         Err(Rejection::UnsupportedQuery)
     );
-    // MINUS outside EXISTS and EXISTS without MINUS stay available.
+    // MINUS outside EXISTS and EXISTS without MINUS stay available. Full
+    // disclosure evaluates EXISTS beside GRAPH, also when it reads the name.
+    let named = "ASK { GRAPH ?g { ?s ?p ?o } FILTER EXISTS { GRAPH ?g { ?s ?p ?o } } }";
     for query in [
+        query,
+        named,
         "ASK { ?s ?p ?o MINUS { ?s <urn:absent> ?z } }",
         "ASK { ?s ?p ?o FILTER NOT EXISTS { ?s <urn:absent> ?z } }",
     ] {
