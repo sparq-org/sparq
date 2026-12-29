@@ -866,3 +866,78 @@ async fn admin_compact_on_in_memory_server_is_409() {
     assert_eq!(post_compact(&cl, &s.base, None).await, 409, "in-memory server has nothing to compact");
     s.stop().await;
 }
+
+/// An acknowledged N3 patch, here one that reaches a blank node, is there after a restart; a
+/// refused one is not.
+#[cfg(feature = "n3-patch")]
+#[tokio::test]
+async fn an_n3_patch_is_durable() {
+    let scratch = ScratchDir::new();
+    let config = || ServerConfig {
+        n3_patch: true,
+        ..persist_config(scratch.path())
+    };
+    let cl = reqwest::Client::new();
+    let s1 = Server::start(config()).await;
+    let seed = "INSERT DATA { GRAPH <http://ex/g> { <http://ex/s> <http://ex/at> _:x . _:x <http://ex/city> \"Ghent\" } }";
+    assert_eq!(post_update(&cl, &s1.base, seed).await, 204);
+    // The second one no longer finds its city.
+    for (city, status) in [("Leuven", 204), ("Brugge", 409)] {
+        let resp = cl
+            .patch(format!("{}/sparql/graph?graph=http://ex/g", s1.base))
+            .header("content-type", "text/n3")
+            .body(format!(
+                "@prefix solid: <http://www.w3.org/ns/solid/terms#>. @prefix ex: <http://ex/>.
+                 _:p a solid:InsertDeletePatch; solid:where {{ ex:s ex:at ?x. ?x ex:city \"Ghent\" }};
+                 solid:deletes {{ ?x ex:city \"Ghent\" }}; solid:inserts {{ ?x ex:city \"{city}\" }}."
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status);
+    }
+    s1.stop().await;
+    let s2 = Server::start(config()).await;
+    let city = "SELECT ?c { GRAPH <http://ex/g> { <http://ex/s> <http://ex/at> ?x . ?x <http://ex/city> ?c } }";
+    assert_eq!(single_value(&cl, &s2.base, city, "c").await, "Leuven");
+    s2.stop().await;
+}
+
+/// A named graph whose files do not open is a startup error naming its directory, not a panic,
+/// and the persist dir is left as it was: once the files are readable again the server boots
+/// with every graph.
+#[tokio::test]
+async fn a_damaged_named_graph_is_a_startup_error() {
+    let scratch = ScratchDir::new();
+    let cl = reqwest::Client::new();
+    let s = Server::start(persist_config(scratch.path())).await;
+    for i in 0..3 {
+        let ins = format!(
+            "INSERT DATA {{ GRAPH <http://ex/g{i}> {{ <http://ex/s> <http://ex/p> {i} }} }}"
+        );
+        assert_eq!(post_update(&cl, &s.base, &ins).await, 204);
+    }
+    s.stop().await;
+
+    let slot = scratch.path().join("named").join("1");
+    let moved = scratch.path().with_extension("moved-slot");
+    std::fs::rename(&slot, &moved).unwrap();
+    std::fs::create_dir(&slot).unwrap();
+    let err = match AppState::try_with_config(Graph::new(), persist_config(scratch.path())) {
+        Ok(_) => panic!("a store with a damaged named graph must not boot"),
+        Err(e) => e,
+    };
+    assert!(
+        err.contains("opening persist dir") && err.contains(&slot.display().to_string()),
+        "{err}"
+    );
+
+    std::fs::remove_dir_all(&slot).unwrap();
+    std::fs::rename(&moved, &slot).unwrap();
+    let s = Server::start(persist_config(scratch.path())).await;
+    assert_eq!(
+        count_rows(&cl, &s.base, "SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }").await,
+        3
+    );
+    s.stop().await;
+}

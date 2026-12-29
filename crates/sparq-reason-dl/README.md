@@ -4,22 +4,28 @@
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
-**Opt-in OWL 2 Direct-Semantics support** for the [sparq](../../README.md) RDF engine — a
-layered, fail-closed Direct-Semantics checker. **Built: L1** (structural **ALCH** model +
-fail-closed reverse RDF mapping), **L2** (syntactic EL/QL/RL profile checker), **L3** (the
-terminating **ALCH tableau** — consistency + class satisfiability), and **L4** (the
-fragment-dispatch checker + entailment-by-refutation, behind the opt-in `dispatch` feature).
-It is a **separate crate** — `sparq-core`, `sparq-engine`, and the wasm build carry zero
-Direct-Semantics code, deps, or cost by default; DL is engaged only by depending on this crate.
-
-> **ALCH scope.** The layered ALCH tableau decides the exact ALCH fragment (named classes, ⊤/⊥, ⊓/⊔/¬, ∃/∀ over named
-> object properties, GCIs, `rdfs:subPropertyOf`, ground ABox) — anything else is refused
-> fail-closed as `Unknown(OutOfFragment)` BEFORE reasoning, and deterministic count-budget
-> exhaustion is `Unknown(ResourceBudget)`, never a verdict. The L4 dispatch narrows its RL/EL
-> verdicts further behind explicit completeness guards (see the `check` module docs for the
-> per-branch table); the hypertableau (`owl2dl`) decides what they abstain on. See the design record.
+**Opt-in OWL 2 Direct Semantics and [profile checks](https://www.w3.org/TR/owl2-profiles/)**
+for [sparq](../../README.md). Depending on this crate gives you the OWL 2 structural
+model, DL restrictions, EL/QL/RL membership checks and the hypertableau in `owl2dl`.
+The separate ALCH model has its own extractor, grammar checks for routing and tableau.
+The `dispatch` feature enables the combined Direct-Semantics checker and its optional
+reasoner dependencies. The core engine and default wasm build stay independent.
 
 ## 🚀 Quickstart
+
+Use `owl2dl::extract(&dict, &triples)` to read an ontology. Pass it to
+`owl2dl::check_dl(&dict, &onto)`, then call `owl2dl::check_profiles(&dict, &onto, &dl)`
+with that report. [The example](src/owl2dl/mod.rs) checks all three profiles.
+
+`report.el.verdict()`, `report.ql.verdict()` and `report.rl.verdict()` return `Some(true)`
+only for confirmed DL and profile membership, including EL's chain and range rule.
+Any violation gives `Some(false)`. An incomplete check with no violations gives `None`.
+Each grammar finding appears once per axiom, construct and entity. Messages share
+`Arc<str>` storage and abbreviate long terms. Use `source` for the original triples.
+EL cites the first missing range per chain in axiom order. Unloaded imports and
+exhaustion of `owl2dl::EL_CHAIN_RANGE_BUDGET` appear in `unchecked`.
+
+For ALCH routing, use the smaller model from `sparq_reason_dl::extract`.
 
 ```rust
 use sparq_core::Graph;
@@ -51,25 +57,19 @@ match extract(&dict, &triples) {
   (∀R.C) over **named object properties**; GCIs, `owl:equivalentClass`, `owl:disjointWith`,
   `rdfs:subPropertyOf`, `rdfs:domain`/`rdfs:range`, and a **ground ABox**. Purely structural —
   no semantics are attached at L1.
-- **Fail-closed reverse RDF mapping** (`extract`) — maps `(Dict, &[[Id; 3]])` into the model per
-  the W3C *Mapping to RDF Graphs* tables restricted to ALCH. **A single triple outside the
-  fragment aborts the whole extraction** with a typed `ExtractError`, rather than being silently
-  dropped: the downstream checker must never reason over a graph it only *partially* understood
-  (a dropped axiom can flip a consistency verdict). Understood in full, or refused.
-- **Structured rejection taxonomy** — `ExtractError` distinguishes unsupported logical
-  constructs, data constructs, malformed lists/expressions, and unclassifiable predicates.
-  Every arm has a diagnostic and unit test. Annotations, declarations, and ontology headers
-  are recognised and ignored because they carry no ALCH-logical import.
+- **ALCH reverse RDF mapping** (`extract`) — the entire graph must map to the fragment.
+  `ExtractError` distinguishes unsupported logical constructs, data constructs, malformed
+  lists or expressions and unclassifiable predicates. The ALCH model omits annotations,
+  declarations and ontology headers. The full structural model preserves them.
 - **Forward RDF renderer** (`render`, bead sq-pbz04.4.7) — `render_to_triples(&Ontology, &mut Dict)`
   maps the structural model back to OWL RDF triples (the inverse of `extract`), enabling
   full-fragment round-trip testing (`RDF → extract → render → extract` ≡ same model) and
   diagnostics via `render_to_turtle`. No extra deps; always compiled.
 
-**Profile checker (L2, bead sq-pbz04.4.2):** `profile::profiles(onto)` checks OWL 2 EL/QL/RL
-profile membership via a purely syntactic grammar walk (W3C OWL 2 Profiles §2/§3/§4), returning
-a `ProfileSet` of `Membership::In` / `NotIn(reason)` / `Unknown(err)` (the latter only from
-`profile::profiles_from_extraction` on an extraction failure). Terminating by construction, no
-semantic reasoning.
+**ALCH routing (L2).** `profile::profiles(onto)` returns the first grammar mismatch per
+profile for the small model used by `DirectChecker`. `profile::profiles_from_extraction`
+returns `Membership::Unknown` on extraction failure. For membership on the full model,
+use `owl2dl::check_profiles` as above.
 
 **ALCH tableau (L3, bead sq-pbz04.4.3):** `tableau::consistency(&Ontology, Budget)` and
 `tableau::class_satisfiability(&ClassExpression, &Ontology, Budget)` decide

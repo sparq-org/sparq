@@ -21,7 +21,7 @@
 # graphs are visible to alice, and the authorized-subset row count of the title query). They
 # light up the dashboard's Solid / access-control family row (familyOf: `solid_*` -> solid).
 # This is a TREND/coverage feed, NOT a head-to-head competitor card (no Solid peer engine
-# computes a like-for-like WAC auth view — featured = false in bench/benchmarks.toml).
+# computes a like-for-like WAC auth view — featured = false in bench/benchmarks.d/solid-wac-bench.toml).
 #
 # Usage: bench/solid/run.sh   (run from anywhere; honours $SOLID_BIN override)
 set -euo pipefail

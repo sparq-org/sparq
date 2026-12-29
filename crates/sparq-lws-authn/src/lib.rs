@@ -15,6 +15,7 @@
 
 use std::sync::Arc;
 
+mod es256;
 pub mod fetch;
 pub mod jose;
 // The outbound-address classifier every SSRF guard in sparq shares, compiled from its one

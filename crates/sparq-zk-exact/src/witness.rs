@@ -275,10 +275,14 @@ impl Imported {
 
 #[derive(Clone, Debug)]
 pub struct Evidence {
+    /// Public data conditions established by this answer.
+    pub conditions: Vec<crate::Condition>,
     pub answer: bool,
     pub select: Option<crate::Select>,
     pub graph: Option<crate::Construct>,
     pub commitment: Digest,
+    /// Canonical big-endian field element, only in pseudonym mode.
+    pub pseudonym: Option<Digest>,
     pub proof: Vec<u8>,
 }
 
@@ -394,9 +398,13 @@ impl Agreement {
 /// Local-only proof inputs. No key or snapshot lookup by the verifier.
 #[derive(Default)]
 pub struct Inputs<'a> {
+    /// Allow proving the data conditions explicitly named in this request.
+    pub allow_conditions: bool,
     /// Allow revealing stable issuer signatures and digests for this request.
     pub allow_linkable: bool,
     pub keys: &'a [sig::SecretKey],
+    /// Required exactly for pseudonym requests. Keep the counter locally.
+    pub choose_use: Option<&'a crate::ChooseUse<'a>>,
     pub snapshots: &'a [crate::Snapshot],
     pub agreement: Option<&'a Agreement>,
     /// Post-quantum holder secrets, kept apart from the discrete-log keys.
@@ -407,6 +415,12 @@ pub struct Inputs<'a> {
     pub min_registry: u32,
 }
 
+impl Inputs<'_> {
+    pub(crate) fn allows(&self, req: &Request) -> bool {
+        (req.link_key().is_none() || self.allow_linkable)
+            && (req.checks.conditions.is_empty() || self.allow_conditions)
+    }
+}
 impl Slot {
     /// Open one credential into this blank slot.
     pub(crate) fn fill(
@@ -501,7 +515,9 @@ impl Slot {
                 signed.push(pk);
             }
         }
-        if let Some(policy) = &req.checks.status {
+        if let Some(policy) = &req.checks.signed_status {
+            policy.open(self, &o.entries, inputs.snapshots)?;
+        } else if let Some(policy) = &req.checks.status {
             for (i, e) in o.entries.iter().enumerate() {
                 self.entries[i] = Some(*e);
                 self.paths[i] = inputs
@@ -533,6 +549,32 @@ impl Relation {
         if selected.len() > req.max_credentials as usize {
             return Err(Error::Capacity);
         }
+        let pseudonym = match (&req.checks.pseudonym, inputs.choose_use) {
+            (None, None) => Default::default(),
+            (Some(policy), Some(choose)) => {
+                let pk = selected
+                    .first()
+                    .and_then(|c| c.opening.holder)
+                    .ok_or(Error::Credential)?;
+                if selected.iter().any(|c| c.opening.holder != Some(pk)) {
+                    return Err(Error::Credential);
+                }
+                let key = inputs
+                    .keys
+                    .iter()
+                    .find(|k| k.public_key() == pk)
+                    .ok_or(Error::Credential)?;
+                let index = choose(&req.domain, policy)
+                    .filter(|i| *i < policy.uses)
+                    .ok_or(Error::Refused)?;
+                let secret = zeroize::Zeroizing::new(key.0.into_bigint());
+                crate::pseudonym::Opening {
+                    secret: Fr::from_bigint(*secret).ok_or(Error::Credential)?,
+                    index: index.into(),
+                }
+            }
+            _ => return Err(Error::Refused),
+        };
         let mut slots = vec![Slot::blank(); req.max_credentials as usize];
         let mut answer = false;
         let mut signed = vec![];
@@ -576,6 +618,9 @@ impl Relation {
             Default::default()
         };
         let mut statement = Statement::new(req, plan, answer, commitment, release);
+        if let Some([hi, lo, _, n]) = &mut statement.pseudonym {
+            *n = pseudonym.value([*hi, *lo]);
+        }
         statement.pq_commitment = pq_commitment;
         if statement.shape.linkable {
             statement.bind_revealed(messages, &revealed_pairs(selected));
@@ -587,6 +632,7 @@ impl Relation {
             statement,
             slots,
             blinder,
+            pseudonym,
             pq_blinder,
             agreed: None,
         };
@@ -757,8 +803,8 @@ impl Approved {
     /// Local evidence only. Selection permits wallet access. Consent
     /// follows successful proving and self-verification. Use the scheduled
     /// presentation service for transport, time, size and replay checks.
-    /// Keep [Error::TooManyRows] local. It precedes consent, and the
-    /// presentation service maps it to the same refusal as other declines.
+    /// Keep [Error::TooManyRows] and [Error::OutsideConditions] local.
+    /// Both precede consent and produce the same scheduled refusal.
     pub fn prove(
         &self,
         req: &Request,
@@ -801,10 +847,15 @@ impl Approved {
         inputs: &Inputs<'_>,
         select: impl FnOnce(&Request) -> Option<Vec<usize>>,
     ) -> Result<Evidence> {
-        if (req.link_key().is_some() && !inputs.allow_linkable) || origin != req.domain {
+        if origin != req.domain {
             return Err(Error::Refused);
         }
+        // Report a wrong public condition list even to a wallet that
+        // has not opted in. No wallet access occurs before both checks.
         let plan = self.validated(req)?;
+        if !inputs.allows(req) {
+            return Err(Error::Refused);
+        }
         let indices = select(req).ok_or(Error::Refused)?;
         if indices.len() < req.min_credentials as usize
             || indices.len() > req.max_credentials as usize
@@ -820,7 +871,7 @@ impl Approved {
         }
         self.prove_selected(req, &plan, &selected, inputs)
             .map_err(|e| match e {
-                Error::TooManyRows => e,
+                Error::TooManyRows | Error::OutsideConditions(_) => e,
                 _ => Error::Refused,
             })
     }
@@ -840,12 +891,18 @@ impl Approved {
         let commitment = encode(&relation.statement.commitment)
             .try_into()
             .map_err(|_| Error::Commitment)?;
+        let pseudonym = relation
+            .statement
+            .pseudonym
+            .map(|words| sparq_merkle_suite::poseidon::field_bytes(words[3]));
         let proof = self.prover.prove(self, relation)?;
         let mut proof = encode(&proof);
         if req.link_key().is_some() {
             proof.extend(revealed_pairs(selected));
         }
         let evidence = Evidence {
+            conditions: plan.conditions().to_vec(),
+            pseudonym,
             graph,
             select,
             answer,
@@ -861,6 +918,11 @@ impl VerifierKey {
     /// Validate a canonical three-point proof against the stored statement.
     pub fn verify(&self, req: &Request, e: &Evidence) -> Result<()> {
         let plan = req.admit_for(self)?;
+        if e.conditions != plan.conditions() {
+            return Err(Error::NeededConditions(crate::ConditionSet::new(
+                plan.conditions(),
+            )));
+        }
         if req.input_commitment.is_some_and(|k| e.commitment != k) {
             return Err(Error::Commitment);
         }
@@ -881,6 +943,13 @@ impl VerifierKey {
             Default::default()
         };
         let mut statement = Statement::new(req, &plan, e.answer, k, release);
+        match (&mut statement.pseudonym, &e.pseudonym) {
+            (Some([_, _, _, n]), Some(bytes)) => {
+                *n = crate::status::field(bytes).ok_or(Error::Encoding)?;
+            }
+            (None, None) => {}
+            _ => return Err(Error::Encoding),
+        }
         if let Some(pk) = req.link_key() {
             let mut messages = vec![];
             for pair in pairs.chunks_exact(32 + pk.signature_bytes()) {

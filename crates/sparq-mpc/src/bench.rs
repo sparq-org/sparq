@@ -254,8 +254,8 @@ impl MatrixCell {
     /// [`Self::rounds_sequential`] and [`Self::rounds_batched`] count multiplication
     /// and opening separately. An unchecked join multiplies locally and adds a sharing
     /// of zero before opening. Only the opening sends messages. This costs one round
-    /// per equality, or one for the whole nonempty batch. The checked join still
-    /// needs a degree reduction, so it uses the counter's rounds including checks.
+    /// per equality, or one for the whole nonempty batch. In the checked join each
+    /// chunk needs a reduction round, five check rounds and a round to open its products.
     ///
     /// Returns `None` if both delay and rate are zero. Shuffle, sort and bounded path
     /// also return `None` because their counters omit re-sharings.
@@ -619,7 +619,7 @@ fn model_aggregate_tamper_evident(n: usize, t: usize) -> Result<CommCounter, Mpc
 
 /// Model [`check_hidden_join_tamper_evident`]: the MAC key, then for each of the `scale²`
 /// pairs three deals with MACs (key_L, key_R, mask), one authenticated multiplication and one
-/// open, and the batched checks.
+/// open. Each nonempty chunk has its own MAC check.
 fn model_hidden_join_tamper_evident(
     n: usize,
     t: usize,
@@ -631,10 +631,14 @@ fn model_hidden_join_tamper_evident(
     // `checked_candidate_pairs` caps `pairs` far below `u64::MAX / 3`.
     c.record_authenticated_deals(3 * pairs)?;
     c.record_authenticated_mults(pairs, t)?;
-    for _ in 0..checks_to_open_equalities(pairs) {
+    let checks = checks_to_open_equalities(pairs);
+    for _ in 0..checks {
         c.record_mac_check(t)?;
     }
     c.record_opens(pairs)?;
+    // The counter collapses batchable operations to one multiply/open pair of rounds.
+    // Keep one such pair separate for every chunk after the first.
+    c.batchable_ops -= checks.saturating_sub(1);
     Ok(c)
 }
 
@@ -788,15 +792,11 @@ pub fn check_hidden_join_tamper_evident(
 fn tamper_evident_matches(session: &mut MacSession, scale: usize) -> Result<usize, MpcError> {
     let left = synthetic_table(HolderId::new("left"), scale);
     let right = synthetic_table(HolderId::new("right"), scale);
-    let mut differences = Vec::with_capacity(scale * scale);
-    for (lkey, _) in &left.rows {
-        for (rkey, _) in &right.rows {
-            let l = session.authenticated_share(*lkey);
-            let r = session.authenticated_share(*rkey);
-            differences.push(auth_sub(&l, &r)?);
-        }
-    }
-    let verdicts = open_equalities(session, &differences)?;
+    let verdicts = open_equalities(session, scale * scale, |session, k| {
+        let l = session.authenticated_share(left.rows[k / scale].0);
+        let r = session.authenticated_share(right.rows[k % scale].0);
+        auth_sub(&l, &r)
+    })?;
     Ok(verdicts.into_iter().filter(|&equal| equal).count())
 }
 
@@ -1293,10 +1293,15 @@ mod tests {
 
                 let model = tamper_evident_cell(class, n, scale).unwrap().comm;
                 let case = format!("{class:?} n={n} scale={scale}");
-                assert_eq!(checks.len() > 1, scale == 91, "{case}");
+                if scale == 91 {
+                    assert_eq!(checks, [(8192, 8192), (89, 89)], "{case}");
+                } else {
+                    assert_eq!(checks.len(), 1, "{case}");
+                }
                 assert_eq!(model.coin_tosses, checks.len() as u64, "{case}");
                 let opened: usize = checks.iter().map(|&(_, opened)| 2 + opened).sum();
                 assert_eq!(model.field_elements_opened, opened as u64, "{case}");
+                assert_eq!(model.open_rounds, opened as u64, "{case}");
                 // Two per gate, and the check's own `s·σ`.
                 assert_eq!(
                     model.multiplications,
@@ -1343,18 +1348,32 @@ mod tests {
         assert!(tamper_evident_cell(QueryClass::HiddenValueEquiJoin, 5, 1 << 10).is_err());
     }
 
-    /// Each check adds five batched rounds. The join needs one check, and a second one from
-    /// scale 91. A class without a checked protocol gets no cell.
+    /// Each nonempty chunk takes seven batched rounds. A class without a checked
+    /// protocol gets no cell.
     #[test]
-    fn each_check_adds_five_rounds_and_only_existing_protocols_are_modelled() {
+    fn checked_rounds_follow_the_chunks_and_only_existing_protocols_are_modelled() {
         for &n in DEFAULT_PARTIES {
-            for (scale, checks) in [(1usize, 1), (16, 1), (90, 1), (91, 2)] {
+            for (scale, checks) in [
+                (0usize, 0),
+                (1, 1),
+                (16, 1),
+                (90, 1),
+                (91, 2),
+                (128, 2),
+                (129, 3),
+            ] {
                 let plain = cell(QueryClass::HiddenValueEquiJoin, n, scale).unwrap();
                 let checked =
                     tamper_evident_cell(QueryClass::HiddenValueEquiJoin, n, scale).unwrap();
+                assert_eq!(checked.rounds_batched().unwrap(), 7 * checks);
                 assert_eq!(
-                    checked.rounds_batched().unwrap(),
-                    plain.rounds_batched().unwrap() + 5 * checks
+                    checked.rounds_sequential().unwrap(),
+                    2 * (scale * scale) as u64 + 5 * checks
+                );
+                assert_eq!(checked.comm.coin_tosses, checks);
+                assert_eq!(
+                    checked.comm.open_rounds,
+                    (scale * scale) as u64 + 2 * checks
                 );
                 assert!(checked.bytes_per_party().unwrap() > plain.bytes_per_party().unwrap());
                 // The registry's answer for the operator, not a claim for the checked form.

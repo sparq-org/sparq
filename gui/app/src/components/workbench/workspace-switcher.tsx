@@ -64,7 +64,7 @@ function relativeTime(ts: number): string {
 
 type InlineMode =
   | { kind: "idle" }
-  | { kind: "creating" }
+  | { kind: "creating"; type?: "credentials" }
   | { kind: "renaming"; id: string }
   | { kind: "confirming-delete"; id: string; name: string };
 
@@ -104,9 +104,9 @@ export function WorkspaceSwitcher() {
     const name = inputValue.trim();
     if (!name) return;
     resetMode();
-    await createWorkspace(name);
+    await createWorkspace(name, mode.kind === "creating" ? mode.type : undefined);
     setOpen(false);
-  }, [inputValue, resetMode, createWorkspace]);
+  }, [inputValue, resetMode, createWorkspace, mode]);
 
   const handleRename = React.useCallback(
     async (id: string) => {
@@ -324,6 +324,7 @@ export function WorkspaceSwitcher() {
                             {ws.name}
                           </span>
                           <span className="block truncate text-[10px] text-muted-foreground">
+                            {ws.type === "credentials" && "Credentials · "}
                             {ws.approxTriples.toLocaleString()}{" "}
                             {ws.approxTriples === 1 ? "triple" : "triples"} ·{" "}
                             {ws.sourceCount} src · {relativeTime(ws.updatedAt)}
@@ -418,17 +419,20 @@ export function WorkspaceSwitcher() {
               </button>
             </div>
           ) : (
-            <button
-              data-workspace-new
-              onClick={() => {
-                setMode({ kind: "creating" });
-                setInputValue("");
-              }}
-              className="flex w-full items-center gap-1.5 rounded px-2 py-1 text-xs text-muted-foreground hover:bg-sidebar-accent/40 hover:text-foreground"
-            >
-              <Plus className="size-3" />
-              New workspace
-            </button>
+            ([undefined, "credentials"] as const).map((type) => (
+              <button
+                key={type ?? "ordinary"}
+                data-workspace-new={type ? undefined : ""}
+                onClick={() => {
+                  setMode({ kind: "creating", type });
+                  setInputValue("");
+                }}
+                className="flex w-full items-center gap-1.5 rounded px-2 py-1 text-xs text-muted-foreground hover:bg-sidebar-accent/40 hover:text-foreground"
+              >
+                <Plus className="size-3" />
+                {type ? "Credentials workspace" : "New workspace"}
+              </button>
+            ))
           )}
         </PopoverPrimitive.Content>
       </PopoverPrimitive.Portal>

@@ -1774,6 +1774,7 @@ dependencies = [
  "oxttl 0.2.3",
  "sha2 0.10.9",
  "sparq-core",
+ "sparq-jsonld",
  "thiserror 2.0.18",
 ]
 

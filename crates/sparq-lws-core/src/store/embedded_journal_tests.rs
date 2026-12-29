@@ -433,6 +433,52 @@ async fn acknowledged_writes_survive_repeated_recovery() {
     }
 }
 
+/// Named graphs of the reopened store that have opened their slot so far.
+async fn opened_slots(c: &EmbeddedSparqClient) -> (usize, usize) {
+    c.dispatch(|g| {
+        let named = g.graph.named();
+        Ok((
+            named.iter().filter(|(_, sub)| sub.is_open()).count(),
+            named.len(),
+        ))
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_reopen_opens_only_the_named_graphs_it_serves() {
+    let dir = Directory::empty();
+    let c = dir.open();
+    c.put_meta(PARENT, meta("parent")).await.unwrap();
+    let items: Vec<String> = (0..48).map(|i| format!("{PARENT}item-{i}")).collect();
+    for (i, item) in items.iter().enumerate() {
+        c.create_child(PARENT, item, meta(&format!("item-{i}")))
+            .await
+            .unwrap();
+    }
+    drop(c);
+
+    let c = dir.open();
+    let (opened, total) = opened_slots(&c).await;
+    assert!(total > items.len(), "each resource has its own named graph");
+    assert_eq!(opened, 0, "the reopen opens no named graph");
+    assert_eq!(c.get_meta(&items[7]).await.unwrap(), meta("item-7"));
+    let (one_read, _) = opened_slots(&c).await;
+    assert!(
+        (1..=2).contains(&one_read),
+        "one read opens only the graphs it reads: {one_read} of {total}"
+    );
+    for (i, item) in items.iter().enumerate() {
+        assert_eq!(c.get_meta(item).await.unwrap(), meta(&format!("item-{i}")));
+    }
+    let mut children = c.list_children(PARENT).await.unwrap();
+    children.sort();
+    let mut expected = items.clone();
+    expected.sort();
+    assert_eq!(children, expected);
+}
+
 #[tokio::test]
 async fn every_index_mutator_survives_a_reopen() {
     let dir = Directory::empty();
@@ -502,7 +548,7 @@ async fn leave_frame(c: &EmbeddedSparqClient, update: String, partial: bool) {
         fn quads(g: &Graph) -> std::collections::HashSet<(Option<oxrdf::Term>, [oxrdf::Term; 3])> {
             let mut quads = std::collections::HashSet::new();
             for (slot, graph) in std::iter::once((None, g))
-                .chain(g.named().iter().map(|(name, sub)| (Some(name.clone()), sub)))
+                .chain(g.named().iter().map(|(name, sub)| (Some(name.clone()), &**sub)))
             {
                 for ids in graph.iter_ids() {
                     quads.insert((slot.clone(), ids.map(|id| graph.dict().term(id))));
@@ -1826,7 +1872,7 @@ fn queued_write_and_read_replies_wait_for_the_whole_group() {
         .unwrap();
     }
     drop(tx);
-    actor_loop(graph, rx);
+    actor_loop(graph, rx, &Default::default());
     assert_eq!(replied.load(Ordering::SeqCst), 9);
     group_block_on(async {
         assert_eq!(dir.open().get_meta(CHILD).await.unwrap(), meta("group-8"));
@@ -1880,7 +1926,7 @@ fn failed_group_errors_every_reply_and_stops_before_the_next_job() {
     })
     .ok()
     .unwrap();
-    actor_loop(graph, rx);
+    actor_loop(graph, rx, &Default::default());
     assert_eq!(errors.load(Ordering::SeqCst), 8);
     assert!(tx.is_closed());
     group_block_on(async {
@@ -1967,7 +2013,7 @@ fn busy_queue_releases_each_bounded_group_without_waiting_for_arrivals() {
         .unwrap();
     }
     drop(tx);
-    actor_loop(Graph::new(), rx);
+    actor_loop(Graph::new(), rx, &Default::default());
     assert_eq!(replied.load(Ordering::SeqCst), 130);
 }
 
@@ -2051,7 +2097,7 @@ fn panic_mid_group_fails_all_requests_and_discards_staged_writes() {
         .ok()
         .unwrap();
     }
-    actor_loop(graph, rx);
+    actor_loop(graph, rx, &Default::default());
     assert!(tx.is_closed());
     assert_eq!(errors.load(Ordering::SeqCst), 4);
     group_block_on(async {
@@ -2079,7 +2125,7 @@ fn lone_job_replies_without_waiting_for_another_arrival() {
     })
     .ok()
     .unwrap();
-    let actor = std::thread::spawn(move || actor_loop(Graph::new(), rx));
+    let actor = std::thread::spawn(move || actor_loop(Graph::new(), rx, &Default::default()));
     let result = reply_rx.recv_timeout(std::time::Duration::from_secs(10));
     drop(tx);
     actor.join().unwrap();
@@ -2641,4 +2687,293 @@ async fn a_durable_purge_forks_only_its_graphs_and_keeps_referenced_bytes() {
     }
     assert!(forks[0] > 0 && forks[0] < 64, "{forks:?}");
     assert_eq!(forks[0], forks[1], "a purge forks only the graphs it names");
+}
+
+/// The slot directory of `name` in the store at `dir`, moved out of reach until dropped.
+struct Unreachable {
+    slot: std::path::PathBuf,
+    aside: std::path::PathBuf,
+}
+
+impl Unreachable {
+    fn new(dir: &Directory, name: &str) -> Self {
+        let name = oxrdf::Term::from(oxrdf::NamedNode::new(name).unwrap());
+        // No graph was dropped, so a graph's position is its slot.
+        let graph = Graph::open(&dir.0).unwrap();
+        Self::at(dir, graph.named_graph_index(&name).unwrap())
+    }
+
+    fn at(dir: &Directory, slot: usize) -> Self {
+        let slot = dir.0.join("named").join(slot.to_string());
+        Self {
+            aside: dir.0.join("aside"),
+            slot,
+        }
+    }
+
+    fn take_away(&self) {
+        std::fs::rename(&self.slot, &self.aside).unwrap();
+    }
+
+    fn put_back(&self) {
+        std::fs::rename(&self.aside, &self.slot).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn history_fails_only_the_read_when_a_repeated_names_second_slot_is_unavailable() {
+    let (dir, _) = duplicate_version_snapshot();
+    let c = dir.open();
+    let files = Unreachable::at(&dir, 1);
+    files.take_away();
+    let error = c.versions(Some(CHILD)).await.unwrap_err();
+    assert!(
+        matches!(error, SparqError::Backend(ref e) if e.contains("could not be opened")),
+        "{error:?}"
+    );
+    assert!(!c.lifecycle().has_stopped());
+    files.put_back();
+    let versions = c.versions(Some(CHILD)).await.unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions, c.versions(None).await.unwrap());
+}
+
+#[tokio::test]
+async fn hold_and_purge_propagate_an_unopenable_reference_graph() {
+    use crate::store::history::{Subtree, SubtreeOp, TrashFields};
+
+    const ROOT: &str = "https://pod.example/";
+    const HOLD: &str = "urn:x-sparq-lws:held/old/";
+    const RECORD: &str = "urn:x-sparq-lws:held/old/holder";
+    const OTHER: &str = "https://pod.example/other";
+    let dir = Directory::empty();
+    let tree = {
+        let store = CompositeStore::new(dir.open(), InMemoryBlobStore::new());
+        let c = &store.sparq;
+        c.put_meta(ROOT, meta("root")).await.unwrap();
+        c.create_child(ROOT, PARENT, meta("parent")).await.unwrap();
+        c.create_child(PARENT, CHILD, meta("child")).await.unwrap();
+        let tree = Subtree::capture(
+            &store,
+            ROOT,
+            &[CHILD.into(), PARENT.into()],
+            TrashFields {
+                original: PARENT.into(),
+                trashed_at: std::time::UNIX_EPOCH,
+                deleted_by: None,
+                deleter_could_read: false,
+            },
+        )
+        .await
+        .unwrap();
+        c.change_subtree(&tree, SubtreeOp::Trash).await.unwrap();
+        // The held URL has moved, so a hold must search all references.
+        c.put_meta(
+            HOLD,
+            ResourceMeta {
+                etag: CHILD.into(),
+                ..meta("")
+            },
+        )
+        .await
+        .unwrap();
+        c.put_meta(OTHER, meta("other")).await.unwrap();
+        c.compact().await.unwrap();
+        Subtree::retained(&store, c.trash_entries().await.unwrap().remove(0))
+            .await
+            .unwrap()
+    };
+    let files = Unreachable::new(&dir, OTHER);
+    let c = dir.open();
+    files.take_away();
+    let hold = c.create_child(HOLD, RECORD, meta("child")).await.unwrap_err();
+    let purge = c.change_subtree(&tree, SubtreeOp::Purge).await.unwrap_err();
+    let missing_graph = |error: &SparqError, context: &str| {
+        matches!(error, SparqError::Backend(e) if e.contains(context) && e.contains("could not be opened"))
+    };
+    assert!(
+        missing_graph(&hold, "blob_referenced") && missing_graph(&purge, "subtree/scope"),
+        "hold {hold:?}, purge {purge:?}"
+    );
+    assert!(matches!(
+        c.get_meta(RECORD).await,
+        Err(SparqError::NotFound)
+    ));
+    assert_eq!(c.trash_entries().await.unwrap(), std::slice::from_ref(&tree.entry));
+    assert!(c.reclaiming().await.unwrap().is_empty());
+    files.put_back();
+    c.create_child(HOLD, RECORD, meta("child")).await.unwrap();
+    c.change_subtree(&tree, SubtreeOp::Purge).await.unwrap();
+    assert_eq!(c.get_meta(RECORD).await.unwrap(), meta("child"));
+    assert!(c.trash_entries().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_graph_that_cannot_be_opened_fails_only_the_requests_that_need_it() {
+    const OTHER: &str = "https://pod.example/c/other";
+    let dir = Directory::empty();
+    let c = dir.open();
+    c.put_meta(PARENT, meta("parent")).await.unwrap();
+    c.create_child(PARENT, CHILD, meta("child")).await.unwrap();
+    c.create_child(PARENT, OTHER, meta("other")).await.unwrap();
+    drop(c);
+
+    for (lost, container) in [(CHILD, false), (PARENT, true)] {
+        let files = Unreachable::new(&dir, lost);
+        let c = dir.open();
+        files.take_away();
+        let mut errors = vec![
+            c.get_meta(lost).await.unwrap_err(),
+            c.put_meta(lost, meta("refused")).await.unwrap_err(),
+            c.read_plan(lost, &[]).await.map(drop).unwrap_err(),
+            // A reclaim must know that no record names the bytes, so it needs every graph.
+            c.begin_reclaim("gone").await.map(drop).unwrap_err(),
+            c.begin_reclaim_with_appends("gone")
+                .await
+                .map(drop)
+                .unwrap_err(),
+        ];
+        if container {
+            errors.push(c.list_children(PARENT).await.unwrap_err());
+            errors.push(c.list_children_within(PARENT, 1 << 20).await.unwrap_err());
+            errors.push(
+                c.create_child(PARENT, "https://pod.example/c/new", meta("new"))
+                    .await
+                    .map(drop)
+                    .unwrap_err(),
+            );
+        }
+        for error in errors {
+            assert!(
+                matches!(error, SparqError::Backend(ref e) if e.contains("could not be opened")),
+                "{error:?}"
+            );
+        }
+        // The actor goes on serving everything else, and the instance stays ready.
+        assert_eq!(c.get_meta(OTHER).await.unwrap(), meta("other"));
+        c.put_meta(OTHER, meta("other")).await.unwrap();
+        assert!(!c.lifecycle().has_stopped());
+        // Once its files are readable again, so is the resource, without a restart.
+        files.put_back();
+        let expected = if container { "parent" } else { "child" };
+        assert_eq!(c.get_meta(lost).await.unwrap(), meta(expected));
+        c.put_meta(lost, meta(expected)).await.unwrap();
+        assert!(c.begin_reclaim("gone").await.unwrap());
+        c.end_reclaim("gone").await.unwrap();
+        drop(c);
+    }
+    let c = dir.open();
+    let mut children = c.list_children(PARENT).await.unwrap();
+    children.sort();
+    assert_eq!(children, [CHILD, OTHER]);
+}
+
+/// A compaction closes the slots again while the reference index stays built. The index then
+/// cannot be kept right for a change to a graph it cannot read, so it is discarded.
+#[tokio::test]
+async fn the_reference_index_is_discarded_when_a_changed_graph_cannot_be_opened() {
+    let dir = Directory::empty();
+    let c = dir.open();
+    c.put_meta(PARENT, meta("parent")).await.unwrap();
+    c.create_child(PARENT, CHILD, meta("child")).await.unwrap();
+    assert!(!c.begin_reclaim(&meta("child").blob_key).await.unwrap());
+    c.compact().await.unwrap();
+    let child = oxrdf::NamedNode::new_unchecked(CHILD);
+    let name = child.clone().into();
+    let slot = c
+        .dispatch(move |graph| Ok(graph.named_graph_index(&name).unwrap()))
+        .await
+        .unwrap();
+    let files = Unreachable::at(&dir, slot);
+    files.take_away();
+    let effects = [sparq_engine::UpdateEffect::Drop(
+        spargebra::algebra::GraphTarget::NamedNode(child),
+    )];
+    let changed = c
+        .dispatch(move |graph| Ok(graph.blob_references.before(&graph.graph, &effects)))
+        .await
+        .unwrap();
+    assert_eq!(changed, None);
+    c.begin_reclaim(&meta("child").blob_key).await.unwrap_err();
+    c.dispatch(move |graph| commit(graph, &format!("DROP SILENT GRAPH <{CHILD}>"), "drop"))
+        .await
+        .unwrap_err();
+    assert_eq!(c.get_meta(PARENT).await.unwrap(), meta("parent"));
+    files.put_back();
+    assert!(!c.begin_reclaim(&meta("child").blob_key).await.unwrap());
+    assert!(!c.begin_reclaim(&meta("parent").blob_key).await.unwrap());
+}
+
+#[tokio::test]
+async fn readiness_fails_once_the_graph_actor_has_stopped() {
+    let c = EmbeddedSparqClient::in_memory().unwrap();
+    assert_readiness_fails_after(&c, async {
+        let error = c
+            .dispatch(|_| -> Result<(), SparqError> { panic!("a job panicked") })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SparqError::Backend(ref e) if e == ACTOR_STOPPED));
+    })
+    .await;
+}
+
+/// A failed directory swap in `save` or `compact` freezes the graph. The actor still answers,
+/// but every request then fails until a restart, so the instance is not ready.
+#[tokio::test]
+async fn readiness_fails_once_the_graph_is_frozen() {
+    let c = EmbeddedSparqClient::in_memory().unwrap();
+    assert_readiness_fails_after(&c, async {
+        c.actor
+            .call_barrier(|graph| {
+                graph.freeze_for_test("injected swap failure");
+                Ok(())
+            })
+            .await
+            .unwrap();
+    })
+    .await;
+    let error = c.get_meta(CHILD).await.unwrap_err();
+    assert!(matches!(error, SparqError::Backend(ref e) if e.contains("frozen")));
+
+    let mut frozen = Graph::new();
+    frozen.freeze_for_test("frozen before it was served");
+    let c = EmbeddedSparqClient::over(frozen).unwrap();
+    assert!(c.get_meta(CHILD).await.is_err());
+    assert!(c.lifecycle().has_stopped());
+}
+
+/// Both probe routes over `c` answer ready, and not ready once `failure` has run.
+async fn assert_readiness_fails_after(
+    c: &EmbeddedSparqClient,
+    failure: impl std::future::Future<Output = ()>,
+) {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let store = CompositeStore::new(c.clone(), InMemoryBlobStore::new());
+    let lifecycle = Store::lifecycle(&store);
+    let mut cfg = crate::lws::LwsConfig::new("http://h");
+    cfg.open = true;
+    let lws = crate::lws::router(store, cfg).await.unwrap();
+    let layered = crate::app::with_overload_layers_over_store(
+        lws.clone(),
+        crate::app::OverloadConfig::new(8, None),
+        Default::default(),
+        lifecycle,
+    );
+    let probe = |app: &axum::Router, path: &'static str| {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let answer = app.clone().oneshot(request);
+        async { answer.await.unwrap().status() }
+    };
+    for app in [&lws, &layered] {
+        assert_eq!(probe(app, "/readyz").await, StatusCode::OK);
+    }
+    failure.await;
+    for app in [&lws, &layered] {
+        assert_eq!(probe(app, "/readyz").await, StatusCode::SERVICE_UNAVAILABLE);
+        // The process is up: it is not for the liveness probe to say it cannot serve.
+        assert_eq!(probe(app, "/livez").await, StatusCode::OK);
+    }
 }

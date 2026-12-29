@@ -69,8 +69,8 @@ All 11 tools were classified by reading `tools.ts`, `tool-panel.tsx`, and each p
 | Full-text | `ToolStub` | — | — | **stub, feasible now**: `crates/sparq-text-wasm` + `js` `build:text-wasm` exist, bundle never synced/wired |
 | Streaming | `ToolStub` | — | — | **stub, feasible now**: `crates/sparq-rsp-wasm` + `build:rsp-wasm` exist, never synced/wired |
 | Server | `ToolStub` | — | — | **stub, feasible now**: the SPARQL 1.1 Protocol client core already lives in `@sparq/client` (`endpoint.ts`, `server-health.ts`, `subscriptions.ts`, built for the site's `/try` endpoint mode — and `/try` is being removed by sq-4hiqe, so the GUI becomes this capability's home) |
-| Vector | `ToolStub` | — | walkthrough | **stub, genuinely deferred** (native-only crate; portability spike sq-zeai) |
-| GeoSPARQL | `ToolStub` | — | walkthrough | **stub, genuinely deferred** (same sq-zeai lane) |
+| Vector | `VectorTool` | live | live | **working** via `sparq-vectors-wasm` |
+| GeoSPARQL | `GeoSPARQLTool` | live | live | **working** via `sparq-geo-wasm` |
 | ZK proofs | `ToolStub` | — | — | **stub, deferred out of this epic** — the in-tab proving path is research-grade; the ZK estate's external accredited-cryptographer sign-off is still pending (sq-qhy4), and the stub's caveat text must stay |
 | MPC | `ToolStub` | — | — | **stub, deferred out of this epic** — would be an in-tab illustration only; `sparq-mpc` itself is honest-majority **semi-honest only**, and the stub says so |
 
@@ -165,7 +165,7 @@ Each bead carries `{files, model_tier, invariant, acceptance_test}` in its `bd` 
   is pending (`sq-qhy4`)** — and the MPC crate is honest-majority **semi-honest only**, so
   neither may be presented as a working "live" tab under this epic. Their stub caveat text
   is load-bearing and must not be weakened by the rail regroup.
-- **Vector / GeoSPARQL tabs** — blocked on the `sq-zeai` wasm portability spike.
+- **Vector / GeoSPARQL tabs** shipped separately with optional wasm bundles.
 - **Site `/try` removal** — `sq-4hiqe` (in progress, separate). One coordination note: the
   Server-tool bead treats the GUI as the new home of the endpoint-client UX that `/try`
   hosted; only `@sparq/client` cores (not `site/` components) are reused, so the two epics

@@ -16,10 +16,6 @@ use std::time::Instant;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use rsa::RsaPrivateKey;
-use rsa::pss::BlindedSigningKey;
-use rsa::signature::{RandomizedSigner, SignatureEncoding};
-use rsa::traits::PublicKeyParts;
 use rustls::ClientConfig;
 use sha2::{Digest, Sha256};
 use sparq_vcq_tee_vbs_request::{
@@ -28,6 +24,7 @@ use sparq_vcq_tee_vbs_request::{
 };
 
 use crate::https;
+use crate::request_key;
 use crate::run::ms;
 use crate::tpm::{self, Tpm};
 
@@ -55,7 +52,7 @@ pub struct Attester {
     ak_jwk: Jwk,
     ak_scheme: u16,
     ak_cert_b64: String,
-    request_key: RsaPrivateKey,
+    request_key: request_key::RequestKey,
     request_jwk: Jwk,
 }
 
@@ -89,12 +86,8 @@ impl Attester {
         let tpm = Tpm::open()?;
         let ak = tpm.read_public(tpm::AZURE_AK_HANDLE)?;
         let ak_cert = tpm.nv_read(tpm::AZURE_AK_CERT_NV)?;
-        let request_key = RsaPrivateKey::new(&mut rand::thread_rng(), 2048)
-            .map_err(|e| format!("request key: {e}"))?;
-        let request_jwk = jwk(
-            &request_key.n().to_bytes_be(),
-            &request_key.e().to_bytes_be(),
-        );
+        let request_key = request_key::RequestKey::generate()?;
+        let request_jwk = jwk(&request_key.n, &request_key.e);
         let bearer = https::imds_token("https://attest.azure.net")?;
         Ok(Self {
             instance: instance.trim_end_matches('/').to_owned(),
@@ -224,9 +217,8 @@ impl Attester {
         };
         let header = r#"{"alg":"PS256","typ":"attReqV2"}"#;
         let signing_input = format!("{}.{}", B64.encode(header), B64.encode(payload.as_bytes()));
-        let key = BlindedSigningKey::<Sha256>::new(self.request_key.clone());
-        let signature = key.sign_with_rng(&mut rand::thread_rng(), signing_input.as_bytes());
-        let jws = format!("{signing_input}.{}", B64.encode(signature.to_bytes()));
+        let signature = self.request_key.sign(signing_input.as_bytes())?;
+        let jws = format!("{signing_input}.{}", B64.encode(signature));
         t.jws_sign = ms(start);
 
         let message = if std::env::var("MAA_WRAP").as_deref() == Ok("none") {

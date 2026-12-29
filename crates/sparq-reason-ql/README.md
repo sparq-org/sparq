@@ -101,9 +101,9 @@ another query proves inconsistency. Stop on inconsistency because every tuple fo
 For `Unknown`, leave `is_consistent` false and flag potentially incomplete answers.
 
 `TBox::fully_captured()` requires zero skipped axioms and unrecognised schema terms.
-The extractor ignores domain, range and subproperty axioms involving annotation-only
-properties. Each axiom using a restriction with conflicting properties or fillers
-counts toward `skipped_axioms`. Qualified existentials and functional roles are outside
+QL ignores annotation-only domain, range and subproperty axioms. `skipped_axioms` counts
+declared object or datatype subproperties of annotation-only properties and each axiom using
+a restriction with conflicting properties or fillers. Qualified existentials and functional roles are outside
 the fragment. Uncaptured negatives and unchecked literals can prevent a verdict.
 
 DL-Lite_R and eligible W3C `pr:QL` cases have separate conformance floors.

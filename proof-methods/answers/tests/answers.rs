@@ -1,6 +1,7 @@
 #[path = "../examples/answers/scenario.rs"]
 mod scenario;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use p256::elliptic_curve::Generate;
 use scenario::*;
 use sparq_zk_answers::*;
 use sparq_zk_query::request::SignatureMode;
@@ -1168,8 +1169,8 @@ fn full_disclosure_requires_a_subject_on_the_credential_root() {
         .collect();
     let ed = sparq_vc::SigningKey::generate();
     let bbs = sparq_zkrdf::bbs::SecretKey::generate();
-    let sd_key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
-    let point = sd_key.verifying_key().to_encoded_point(true);
+    let sd_key = p256::ecdsa::SigningKey::generate();
+    let point = sd_key.verifying_key().to_sec1_point(true);
     let key = |vm: &str, key| IssuerKey {
         issuer: ISSUER.into(),
         verification_method: vm.into(),
@@ -1332,7 +1333,7 @@ fn native_ecdsa_lender() {
     let crs = std::env::temp_dir().join("sparq_noir_query_crs");
     let compiler = compiler(dir.path(), &crs);
     use p256::ecdsa::{Signature, SigningKey, signature::Signer};
-    let signer = SigningKey::random(&mut rand_core::OsRng);
+    let signer = SigningKey::generate();
     let (wallet, keys) = bank_with_p256(&signer);
     for (q, expected) in [
         (Q1, Answer::Ask(false)),
@@ -1401,7 +1402,7 @@ fn native_ecdsa_lender() {
     let mut substituted = p.clone();
     edit_proof(&mut substituted, |frame| {
         let disclosure = &mut frame["signatures"][0];
-        let point = signer.verifying_key().to_encoded_point(true);
+        let point = signer.verifying_key().to_sec1_point(true);
         assert_eq!(
             disclosure["key"],
             format!("u{}", URL_SAFE_NO_PAD.encode(point))
@@ -1639,14 +1640,14 @@ fn mldsa44_disclosure_and_replay_share_the_issuer_policy() {
 
 #[test]
 fn selective_identity_follows_the_base_proof_across_views() {
-    let signing = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+    let signing = p256::ecdsa::SigningKey::generate();
     let keys = [IssuerKey {
         issuer: "urn:issuer".into(),
         verification_method: "urn:issuer:p256".into(),
         key: Key::P256(
             signing
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .try_into()
                 .unwrap(),
@@ -2135,6 +2136,7 @@ fn bbs_verifier_requires_distinct_issuers_across_disclosed_views() {
             "request_digest": digest, "dataset": {"credentials": views, "salt": salt}
         });
         let p = AnswerPresentation {
+            conditions: Vec::new(),
             method: method.declaration().iri.into(),
             suite: sd::BBS_SUITE.into(),
             request_digest: digest,
@@ -2227,14 +2229,14 @@ fn zkrdf_requires_the_listed_issuer_for_the_signing_key() {
 
 #[test]
 fn selective_limits_apply_across_the_whole_frame() {
-    let signing = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+    let signing = p256::ecdsa::SigningKey::generate();
     let keys = [IssuerKey {
         issuer: ISSUER.into(),
         verification_method: "urn:bank:sd".into(),
         key: Key::P256(
             signing
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .try_into()
                 .unwrap(),

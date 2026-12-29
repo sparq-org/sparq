@@ -133,7 +133,8 @@ pattern-scope = []
 # This feature is a CHEAP, OPT-IN migration escape hatch (OFF by default; adds NO dependency —
 # a pure query-rewrite change). With it ON, `wrap_read` reverts to the always-on per-pattern
 # GRAPH wrap (`wrap_for_view`) so a bare default-graph pattern once again ranges over the union
-# of the session's authorized named graphs — byte-identical to the pre-flip default. It exists
+# of the session's authorized named graphs, as before the flip. A query with the reserved IRI
+# gets the same answer with and without the feature, so clients can move first. It exists
 # only so a downstream deployment that relied on the old union-always idiom can migrate on its
 # own schedule instead of at once; new code should use `GRAPH ?g` or the spec-minted opt-in.
 # SECURITY: both variants stay STRICTLY within the session's authorized named graphs — the
@@ -223,3 +224,7 @@ sparq-core = { path = "../sparq-core", version = "0.1.10", default-features = fa
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 getrandom = { version = "0.3", features = ["wasm_js"] }
 wasm-bindgen-test = "0.3"
+
+# The `kani` cfg is set only by `cargo kani`, for the `#[cfg(kani)]` proof modules.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

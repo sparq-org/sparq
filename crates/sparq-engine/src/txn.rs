@@ -209,7 +209,9 @@ impl TransactionManager {
     /// The graph is taken by value and becomes the immutable base of generation 0; readers and
     /// writers fork/snapshot it copy-on-write. For DURABILITY, pass a directory-backed graph
     /// (opened from disk, under sparq-core's `mmap` feature) — its WAL travels with the published
-    /// generations.
+    /// generations. Such a graph opens its named graphs on first access, and a transaction begins
+    /// on a snapshot of all of them, so beginning one panics if a named graph cannot be opened:
+    /// call [`Graph::open_all_named`] first to get that as an error.
     pub fn new(graph: Graph) -> TransactionManager {
         TransactionManager {
             state: Mutex::new(State {

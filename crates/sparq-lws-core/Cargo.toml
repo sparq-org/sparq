@@ -113,17 +113,16 @@ tower = "0.5"
 # on-disk indexes); without it only the in-memory path is available. The default `parallel` feature
 # rides along (parallel index build).
 # Declared for native targets below; the wasm profile uses the in-memory store doubles.
-# RDF parse/serialise: oxttl (Turtle/N-Triples) + oxjsonld (JSON-LD ↔ RDF), via oxrdf model (spike §4).
-# The WORKSPACE dep set (which enables `rdf-12`): the sparq workspace unifies `rdf-12` into oxrdf/
-# oxttl in any `--workspace` build anyway, so this crate takes it unconditionally and handles the
-# quoted-triple variants explicitly (rejected fail-closed in the N3 Patch surface — `ldp::patch`).
+# RDF 1.2 terms and Turtle/N-Triples parsing and writing. The WORKSPACE dep set enables `rdf-12`;
+# the N3 Patch surface (`sparq-n3-patch`) rejects quoted triples fail-closed.
 oxrdf.workspace = true
 oxttl.workspace = true
-oxjsonld.workspace = true
-# Dependency-free JSON-LD crate, on every target: `check_untrusted_jsonld` bounds a JSON-LD
-# body's recursion before `oxjsonld` parses it, and the native storage description frames its
-# output with it.
-sparq-jsonld = { path = "../sparq-jsonld" }
+# The Solid N3 Patch parser and `solid:where` solver sparq-server also uses. Its own
+# dependencies are the two crates above and `sparq-jsonld`, which this crate already has, so it adds
+# no other crate to the native or the wasm graph.
+sparq-n3-patch = { path = "../sparq-n3-patch" }
+# JSON-LD input checks and quad conversion on every target, plus storage description framing.
+sparq-jsonld = { path = "../sparq-jsonld", features = ["oxrdf"] }
 # Async trait support for the Store / SparqClient / BlobStore seams.
 async-trait = "0.1"
 bytes = "1"
@@ -234,7 +233,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 # Linked Web Storage (`src/lws/`): ES256 access tokens, did:key / CID / OpenID Connect subject
 # tokens and RFC 9421 notification signatures. p256 and reqwest are already in the resolved graph
 # (p256 as a dev-dependency, reqwest via solid-oidc-verifier), so these entries add no new crate.
-p256 = { version = "0.13", features = ["ecdsa", "jwk", "std"] }
+p256 = { version = "0.14", features = ["ecdsa", "std"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 # The authentication suite interface and the JOSE helpers the suites share (`sparq-lws-authn`),
 # and the suites kept in their own packages, each behind its `authn-*` feature.
@@ -327,8 +326,7 @@ sparq-shacl = { path = "../sparq-shacl" }
 sparq-core = { path = "../sparq-core" }
 # Mint test JWS access tokens + DPoP proofs for the auth-middleware unit tests (mirrors the
 # verifier crate's own test helpers — ES256 keys + RFC 7638 thumbprint).
-p256 = { version = "0.13", features = ["ecdsa", "jwk", "pem", "std"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
+p256 = { version = "0.14", features = ["ecdsa", "pem", "std"] }
 # (`serde_json` is a non-dev, non-optional [dependencies] entry above — the LDP/notifications/PoP
 # handlers name it unconditionally — so the test + example targets already resolve it; a duplicate
 # dev entry adds nothing to the graph. Same reasoning as `tokio-rustls` below.)
@@ -422,6 +420,9 @@ redis-replay = ["dep:redis", "dep:r2d2"]
 # `--no-default-features` to build the engine-free profile.
 # See `sparq_lws_core::store::embedded` and `research/lws-design-records.md` §3.
 embedded-sparq = ["dep:sparq-core", "dep:sparq-engine", "dep:fs4"]
+
+# Native Solid replicas share one object backend and one DPoP replay store.
+log-shipping = ["embedded-sparq", "sparq-core/log-shipping", "blob-object", "redis-replay", "crypt"]
 # sq-r1ei8: default-on full-tier query surface. The route, handler,
 # protocol parser, and engine dependencies are all compiled out together; this
 # is independent of `embedded-sparq`, which remains an internal LDP store backend.

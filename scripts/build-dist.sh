@@ -74,7 +74,7 @@ build_one() {
   # LSE atomics on the aarch64-linux server tier (neoverse implies it, but be explicit).
   [ "$tier" = "arm64-linux" ] && flags="$flags -Ctarget-feature=+lse"
 
-  if ! rustup target list --installed 2>/dev/null | grep -qx "$target"; then
+  if ! rustup target list --installed 2>/dev/null | grep -x "$target" >/dev/null; then
     echo "SKIP $tier — rustc target '$target' not installed."
     echo "     recipe:  RUSTFLAGS=\"$flags\" $CARGO_BUILD --release -p sparq-cli --target $target"
     return 0
@@ -96,7 +96,7 @@ build_pgo() {
   local tier="$1" target="$2" flags="$3"
   local prof; prof="$(pwd)/target/pgo-$tier"
   local profdata
-  profdata="$(find "$HOME/.rustup/toolchains" -name llvm-profdata 2>/dev/null | head -1)"
+  profdata="$(find "$HOME/.rustup/toolchains" -name llvm-profdata 2>/dev/null | sed -n '1p')"
   [ -z "$profdata" ] && { echo "need llvm-tools: rustup component add llvm-tools-preview" >&2; exit 1; }
   rm -rf "$prof"; mkdir -p "$prof"
 

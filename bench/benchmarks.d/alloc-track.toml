@@ -1,0 +1,14 @@
+[[benchmark]]
+id          = "alloc-track"
+crates      = ["sparq-engine", "sparq-substrate"]
+name        = "Operator allocations and peak live heap"
+category    = "query"
+measures    = "op_allocs_total (auto) sums one call per operator. Per-query op_<query>_allocs and op_<query>_peak_heap_bytes locate changes. op_peak_heap_bytes is the largest query peak. These breakdowns are trend-only because individual peaks vary and the count budget applies to the whole suite."
+invoke      = "cargo run --locked --release --manifest-path bench/alloc-track/Cargo.toml --bin alloc_track -- --operators-only --scale 2000 --iters 3"
+source      = "bench/alloc-track/src/main.rs, bench/alloc-track/src/lib.rs, bench/alloc-track/expected-rows.tsv, bench/operators/queries/*.rq, scripts/lib/bench_allocations.py"
+dataset     = "Fixed synthetic social graph with 2000 entities, independent of the latency scale"
+quiet_box_sensitive = false
+pinning     = "One Rayon worker, one warmup and two measured calls per query. Counts must agree. CI checks each result against the pinned row counts before publishing."
+records_to  = "stdout (TSV), then bench-results.json and the benchmark-data history via scripts/ci-bench.sh"
+featured    = false
+status      = "ok"

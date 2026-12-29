@@ -1,3 +1,5 @@
+#![cfg(feature = "canonical-answers")]
+
 use oxrdf::{Literal, Term};
 use sparq_core::Graph;
 use sparq_engine::canonical::row_order;
@@ -13,6 +15,12 @@ fn canonical() -> QueryBudget {
         canonical_answers: true,
         ..Default::default()
     }
+}
+
+/// `SPARQ_FULL_DIFFERENTIALS` runs every combination of the large data. The suites after a merge
+/// set it. Without it the combinations take turns there; the small data always runs all of them.
+fn full_differentials() -> bool {
+    std::env::var_os("SPARQ_FULL_DIFFERENTIALS").is_some_and(|v| !v.is_empty())
 }
 
 // Shuffle complete copies of the domain, so even the small cases cover every group.
@@ -121,6 +129,10 @@ fn randomized_order_matches_reference_across_sort_and_slice_thresholds() {
                     if offset == 5 && !(1_024..2_000).contains(&n) {
                         continue;
                     }
+                    let turn = (desc != distinct) == limit.is_some();
+                    if n > 2_000 && !turn && !full_differentials() {
+                        continue;
+                    }
                     let q = match limit {
                         Some(k) => format!("{ordered} OFFSET {offset} LIMIT {k}"),
                         None => ordered.clone(),
@@ -146,6 +158,9 @@ fn indexed_numeric_and_string_scans_use_projected_ties() {
                 rows.sort_by(|a, b| row_order(a, b, Some(&[(1, desc)])));
                 let key = if desc { "DESC(?v)" } else { "?v" };
                 for modifier in ["", "REDUCED "] {
+                    if n > 2_000 && desc == modifier.is_empty() && !full_differentials() {
+                        continue;
+                    }
                     let q = format!("SELECT {modifier}{body} ORDER BY {key} LIMIT 23 OFFSET 8");
                     let actual = query_with_budget(&graph, &q, &canonical()).unwrap().rows;
                     check_rows(&q, &actual, &rows[8..31]);

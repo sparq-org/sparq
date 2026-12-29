@@ -9,7 +9,7 @@
 #   * Generate (or reuse cached) the WatDiv SF corpus via bench/watdiv/gen.sh.
 #   * Run `sparq-cli bench` TWICE with the SAME command line — once WITHOUT
 #     SPARQ_STORE_PROFILE (raw six-permutation layout) and once WITH
-#     SPARQ_STORE_PROFILE=compressed (block-compressed perms + blob dict via
+#     SPARQ_STORE_PROFILE=compressed (block-compressed perms via
 #     Graph::into_compressed, wired by sq-7d3dj.32.2.1).
 #   * CORRECTNESS INVARIANT: cross-check EVERY query's solution count in BOTH
 #     modes against bench/watdiv/expected-rows.tsv; a mismatch FAILS the run

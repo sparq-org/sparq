@@ -68,9 +68,10 @@ shacl-af = []
 # SPARQL 1.2 RL parser and inference. Independent of SHACL-AF.
 # Default off: no parser code or additional dependencies in validation/wasm.
 sparql-rl = []
-# sq-v0b8 (#796): SHACL Compact Syntax (SCS) PARSER — text → SHACL
-# shapes triples (the parse direction of the SCS surface; the display direction
-# ships client-side in the site). OPT-IN: a hand-rolled lexer + recursive-descent
+# sq-v0b8 (#796): DEPRECATED SHACL Compact Syntax (SCS) PARSER — text → SHACL
+# shapes triples. The products use the generated parser of `sparq-shaclc` (#3709);
+# this one stays for one more release as a fallback and as the oracle of that
+# crate's differential test. OPT-IN: a hand-rolled lexer + recursive-descent
 # parser over `oxrdf` term construction the crate already pulls in, so this adds
 # ZERO new dependencies and the base validation path (plus the default + wasm
 # bundles) carry no parser code when off. See the crate README and

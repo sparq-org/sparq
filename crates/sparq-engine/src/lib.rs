@@ -7,7 +7,12 @@
 #[cfg(feature = "result-cache")]
 pub mod cache;
 pub mod brtpf;
+#[cfg(feature = "canonical-answers")]
 pub mod canonical;
+// The executor still names these comparisons, on branches this build never takes.
+#[cfg(not(feature = "canonical-answers"))]
+#[allow(dead_code)]
+mod canonical;
 // [FABLE-5] (sq-7d3dj.30.14) Membership-cluster pre-materialisation for the greedy BGP
 // planner (SP2Bench q07). NON-DEFAULT `cluster-materialize` feature — when off, zero of
 // this code compiles and the default native + wasm builds are byte-identical. Pure
@@ -218,6 +223,62 @@ pub mod distinct_pushdown_testing {
     }
 }
 
+/// Test-only surface for the streamed joins of [`query_json_stream_with_budget`]. The
+/// settings and counters belong to the current thread. NOT part of the stable query API.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod stream_pipeline_testing {
+    use crate::exec::stream_pipeline::testing::{CONFIG, STATS};
+
+    /// Enables/disables streamed joins, returning the previous value.
+    pub fn set_enabled(v: bool) -> bool {
+        let mut config = CONFIG.get();
+        let previous = std::mem::replace(&mut config.enabled, v);
+        CONFIG.set(config);
+        previous
+    }
+
+    /// Sets the rows of the first and the largest block, and the estimated number of
+    /// solutions from which a query is streamed. Returns the previous values.
+    pub fn set_blocks(first: usize, max: usize, min_rows: usize) -> (usize, usize, usize) {
+        let mut config = CONFIG.get();
+        let previous = (config.block_first, config.block_max, config.min_rows);
+        (config.block_first, config.block_max, config.min_rows) = (first, max, min_rows);
+        CONFIG.set(config);
+        previous
+    }
+
+    /// Sets the number of rows from which a step may use the worker pool. Returns the
+    /// previous value.
+    pub fn set_parallel_rows(rows: usize) -> usize {
+        let mut config = CONFIG.get();
+        let previous = std::mem::replace(&mut config.parallel_rows, rows);
+        CONFIG.set(config);
+        previous
+    }
+
+    /// Clears the counters.
+    pub fn reset_stats() {
+        STATS.take();
+    }
+
+    /// Steps that ran on the worker pool since the last [`reset_stats`].
+    pub fn parallel_steps() -> usize {
+        STATS.get().parallel
+    }
+
+    /// Queries streamed, blocks finished and joined rows before filtering.
+    pub fn stats() -> (usize, usize, usize) {
+        let s = STATS.get();
+        (s.streamed, s.blocks, s.joined)
+    }
+
+    /// Hash, merge and bind joins that sent blocks since the last [`reset_stats`].
+    pub fn joins() -> [usize; 3] {
+        STATS.get().joins
+    }
+}
+
 /// Test-only: runs `f` with the plans whose intermediate results row and byte
 /// caps have always measured, so a differential test can compare them with the
 /// plans that [`QueryBudget`] caps normally try first. Queries without such a
@@ -302,7 +363,9 @@ pub struct QueryBudget {
     /// is refused even if a later operator (e.g. LIMIT) would have shrunk it.
     /// If a faster plan exceeds this or `max_bytes`, a repeatable query retries
     /// once with the ordinary plan before emitting output. Queries containing
-    /// SERVICE or calls to registered functions or aggregates start with that plan.
+    /// SERVICE or calls to registered functions or aggregates run only once.
+    /// An installed spatial provider may prune geometry pairs in that attempt.
+    /// A spatial join charges candidate rows before applying its exact FILTER.
     pub max_rows: Option<usize>,
     /// [OPUS-4.8] (sq-s5is) Upper bound, in BYTES, on the estimated working-set size of
     /// any materialised (intermediate or final) result — the byte-accounted twin of
@@ -339,6 +402,8 @@ pub struct QueryBudget {
     /// strings. Well-typed literals of two of these kinds are unequal. Distinct
     /// literals of any other datatype cannot be compared. Defaults to false.
     /// RDF term identity and the lexical forms of results are unchanged.
+    /// Needs the default feature `canonical-answers`.
+    #[cfg(feature = "canonical-answers")]
     pub canonical_answers: bool,
     /// Cross-thread cooperative cancellation flag. The executor observes `true`
     /// at the same coarse polling sites as the other limits and aborts with
@@ -349,6 +414,16 @@ pub struct QueryBudget {
 }
 
 impl QueryBudget {
+    /// Whether this budget asks for canonical answers. A constant without the feature, so
+    /// that their code is left out of the build.
+    #[inline(always)]
+    pub(crate) fn wants_canonical_answers(&self) -> bool {
+        #[cfg(feature = "canonical-answers")]
+        return self.canonical_answers;
+        #[cfg(not(feature = "canonical-answers"))]
+        false
+    }
+
     /// The do-nothing budget every non-budgeted entry point uses.
     pub fn unlimited() -> Self {
         Self::default()
@@ -612,6 +687,26 @@ pub enum SpatialQuery<'a> {
     BboxIntersects { arg_wkt: &'a str },
 }
 
+/// A necessary condition for two geometry bindings to pass a spatial FILTER.
+/// The original expression decides the operand order and any strict boundary.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SpatialJoinRelation<'a> {
+    /// A topology relation requiring a common point between non-empty geometries.
+    CommonPoint,
+    /// A metric distance at most `radius` in the given unit.
+    DistanceWithin { radius: f64, unit_iri: &'a str },
+}
+
+/// The two distinct sets of indexed literal IDs for one join. The smaller set
+/// supplies the probes. Both sets and the dictionary stay fixed across batches.
+/// The engine sorts the target IDs once so providers can test membership.
+pub struct SpatialJoinQuery<'a> {
+    pub dict: &'a sparq_core::dict::Dict,
+    pub relation: SpatialJoinRelation<'a>,
+    pub probes: &'a [sparq_core::dict::Id],
+    pub targets: &'a [sparq_core::dict::Id],
+}
+
 /// A request for an EXACT-certified candidate set — see
 /// [`SpatialProvider::candidates_exact`]. Separate from [`SpatialQuery`] on
 /// purpose: a `SpatialQuery` names a WINDOW the provider may over-approximate,
@@ -691,6 +786,28 @@ pub trait SpatialProvider: Send + Sync {
         None
     }
 
+    /// For each ID in `query.probes[batch]`, in order, return a superset of its
+    /// matching indexed targets. Return each candidate at most once and only
+    /// if it is in `query.targets`. The engine expands IDs to rows, pairs
+    /// unindexed rows with the entire other side, and applies the original
+    /// FILTER to every candidate.
+    ///
+    /// A range of `0..0` asks whether the provider can serve the relation.
+    /// Return `Some(vec![])` to proceed or `None` to decline. The engine first
+    /// supplies empty ID lists before scanning. For distance it may also
+    /// supply a sample pair to detect two non-point layers before grouping.
+    /// Real batches start at zero and run in order. Decline on a stale or different
+    /// dictionary, unsupported relation, or any doubt. Serving a join assumes
+    /// the registered functions are deterministic and agree with this index.
+    /// Only called with the default feature `spatial-join`.
+    fn join_candidates(
+        &self,
+        _query: &SpatialJoinQuery<'_>,
+        _batch: std::ops::Range<usize>,
+    ) -> Option<Vec<Vec<sparq_core::dict::Id>>> {
+        None
+    }
+
     /// An EXACT-certified candidate set, or `None` for "no exact certification"
     /// (the default — the engine then uses the superset [`candidates`](Self::candidates)
     /// + residual-FILTER path, always correct). [FABLE-5] (sq-lk3aw.4)
@@ -735,8 +852,9 @@ pub trait SpatialProvider: Send + Sync {
 /// want BOTH: the registry does the exact refinement, the index the pushdown) in
 /// either nesting order. [OPUS-4.8]
 ///
-/// If the `geof:` function is not registered, a query that evaluates its FILTER fails.
-/// When the index leaves no row to evaluate, the result is empty instead.
+/// A join between geometry variables requires a registered function. This preserves
+/// the query error from evaluating an unknown function, even if no boxes overlap.
+/// A constant window can still leave no rows on which to evaluate its FILTER.
 pub fn with_spatial_index<T>(idx: std::sync::Arc<dyn SpatialProvider>, f: impl FnOnce() -> T) -> T {
     let _guard = exec::spatial::install(idx);
     f()
@@ -882,9 +1000,13 @@ pub fn ask_view_with_budget(v: &DatasetView, sparql: &str, budget: &QueryBudget)
 /// dataset it describes — built from the store's named graphs; see
 /// [`dataset::build_active`]. `None` (the common case) means: evaluate against
 /// the store itself. Every query entry point calls this once after parsing, so
-/// the no-clause path costs exactly one `Option` check.
-pub(crate) fn active_dataset(graph: &Graph, q: &Query) -> Option<Graph> {
-    q.dataset().map(|ds| dataset::build_active(graph, ds))
+/// the no-clause path costs exactly one `Option` check. `Err` when a graph the
+/// clause lists cannot be opened from its store. Boxed so that `None` moves a pointer through the
+/// `Result` rather than a whole `Graph`.
+pub(crate) fn active_dataset(graph: &Graph, q: &Query) -> Result<Option<Box<Graph>>, String> {
+    q.dataset()
+        .map(|ds| dataset::build_active(graph, ds).map(Box::new))
+        .transpose()
 }
 
 /// Suspends an installed [`DatasetView`] while a dataset-clause query evaluates:
@@ -893,7 +1015,7 @@ pub(crate) fn active_dataset(graph: &Graph, q: &Query) -> Option<Graph> {
 /// non-visible `FROM NAMED` graph distinguishable from an absent one (both must
 /// be the empty active graph, with its unit-row `GRAPH <g> {}` semantics). A
 /// no-op when no view is installed or the query has no dataset clause.
-pub(crate) fn view_scope(active: &Option<Graph>) -> Option<exec::view::Guard> {
+pub(crate) fn view_scope(active: &Option<Box<Graph>>) -> Option<exec::view::Guard> {
     active.is_some().then(exec::view::suspend_all)
 }
 
@@ -1060,7 +1182,7 @@ impl PreparedQuery {
     // preserve those failures or the canonical order of ties.
     fn query_for_budget(&self, _budget: &QueryBudget) -> &Query {
         #[cfg(feature = "algebra-rewrite")]
-        if _budget.strict_numeric_capacity || _budget.temporal_year_range.is_some() || _budget.canonical_answers {
+        if _budget.strict_numeric_capacity || _budget.temporal_year_range.is_some() || _budget.wants_canonical_answers() {
             return self.source_query();
         }
         &self.query
@@ -1313,8 +1435,8 @@ pub fn query_prepared_with_budget_detailed(
 ) -> Result<QueryResult, QueryFailure> {
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics).map_err(QueryFailure::Evaluation)?;
     let q = prepared.query_for_budget(budget);
-    let active = active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = active_dataset(graph, q).map_err(QueryFailure::Evaluation)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
     exec::budget::with_query_budget(budget, semantics, repeatable, || {
@@ -1390,8 +1512,8 @@ pub fn ask_prepared(graph: &Graph, prepared: &PreparedQuery) -> Result<bool, Str
 pub fn ask_prepared_with_budget(graph: &Graph, prepared: &PreparedQuery, budget: &QueryBudget) -> Result<bool, String> {
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     let q = prepared.query_for_budget(budget);
-    let active = active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
     exec::budget::with_query_budget(budget, semantics, repeatable, || {
@@ -1429,8 +1551,8 @@ pub fn query_json_prepared_with_budget(
 ) -> Result<String, String> {
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     let q = prepared.query_for_budget(budget);
-    let active = active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
     exec::budget::with_query_budget(budget, semantics, repeatable, || {
@@ -1449,16 +1571,16 @@ pub fn query_json_prepared_with_budget(
 /// streamed body never holds a second whole-result copy in memory.
 const JSON_CHUNK_BYTES: usize = 64 * 1024;
 
-/// [`query_json_with_budget`] as an ordered sequence of chunks whose concatenation is
-/// **byte-identical** to the single-string result — the server streams these as one
-/// HTTP body instead of concatenating a giant `String` (T16), which removes the
-/// second whole-result copy from peak memory on large SELECTs.
+/// [`query_json_with_budget`] as an ordered sequence of chunks — the server streams these
+/// as one HTTP body instead of concatenating a giant `String` (T16), which removes the
+/// second whole-result copy from peak memory on large SELECTs. The concatenation is the
+/// document of [`query_json_stream_with_budget`], including its order of solutions.
 pub fn query_json_chunks_with_budget(graph: &Graph, sparql: &str, budget: &QueryBudget) -> Result<Vec<String>, String> {
     let prepared = PreparedQuery::parse(sparql)?;
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     let q = prepared.query_for_budget(budget);
-    let active = active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
     exec::budget::with_query_budget(budget, semantics, repeatable, || {
@@ -1473,23 +1595,20 @@ pub fn query_json_chunks_with_budget(graph: &Graph, sparql: &str, budget: &Query
     })
 }
 
-/// Streams the SPARQL-JSON serialisation of a SELECT (or ASK) result, invoking `sink` for
-/// each serialised chunk **as it is produced** rather than materialising the whole
-/// `Vec<String>` first ([`query_json_chunks_with_budget`]).
+/// Passes each chunk of a SELECT or ASK result in SPARQL JSON to `sink`.
+/// Use [`query_json_chunks_with_budget`] to collect the chunks instead.
 ///
-/// [OPUS-4.8] (sq-7d3dj.34.2) This is the TTFB-streaming entry point: the server sinks each
-/// chunk straight onto the HTTP socket, so the results header + early solutions are written
-/// before the whole result is serialised — and, for the single-pattern scan fast path,
-/// before the scan even finishes. The concatenation of the chunks handed to `sink` is
-/// **byte-identical** to [`query_json_with_budget`] for the same query and budget.
+/// A scan or a large final hash, merge or index probe join can emit solutions
+/// during evaluation. The native engine can apply row filters, projection,
+/// DISTINCT, REDUCED, OFFSET and LIMIT across blocks and UNION branches.
+/// For a deterministic query, concatenating the chunks gives the bytes of
+/// [`query_json_with_budget`] with the same plan. Use `ORDER BY` to specify
+/// an order across plans. Sorting and grouping stay buffered.
 ///
-/// `sink` returns [`std::ops::ControlFlow::Break`] to stop early (the consumer went away —
-/// e.g. the HTTP client disconnected); the engine then abandons the remaining work. A
-/// cooperative budget (row / byte cap or deadline) that trips is returned as `Err` exactly
-/// as on the buffered path, but note that on this streaming path some chunks may already
-/// have been handed to `sink` (and flushed to the socket) when the trip is detected — a
-/// post-first-byte trip cannot change the already-sent HTTP status, so the caller truncates
-/// the body (see the server's `stream_select_json`).
+/// Return [`std::ops::ControlFlow::Break`] to stop delivery and further probe work.
+/// A budget failure returns `Err`. If delivery has begun, the partial document
+/// has no closing delimiter. A plan that can still trigger a retry under a row
+/// or byte cap finishes evaluation before it sends a chunk.
 pub fn query_json_stream_with_budget(
     graph: &Graph,
     sparql: &str,
@@ -1515,8 +1634,8 @@ pub fn query_json_stream_prepared_with_budget(
 ) -> Result<(), String> {
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     let q = prepared.query_for_budget(budget);
-    let active = active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let mut sink = |chunk| {
         exec::budget::commit_output();
@@ -1560,8 +1679,8 @@ pub fn count_prepared(graph: &Graph, prepared: &PreparedQuery) -> Result<usize, 
 pub fn count_prepared_with_budget(graph: &Graph, prepared: &PreparedQuery, budget: &QueryBudget) -> Result<usize, String> {
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     let q = prepared.query_for_budget(budget);
-    let active = active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
     exec::budget::with_query_budget(budget, semantics, repeatable, || {

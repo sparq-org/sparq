@@ -27,6 +27,7 @@ import { STREAMING_TOOL_OVERRIDE } from "@/components/workbench/streaming-tool.m
 import { SERVER_TOOL_OVERRIDE } from "@/components/workbench/server-tool.meta";
 import { ODRL_TOOL_OVERRIDE } from "@/components/workbench/odrl-tool.meta";
 import { PLAN_TOOL_OVERRIDE } from "@/components/workbench/plan-explorer.meta";
+import { CREDENTIALS_TOOL_OVERRIDE } from "./credentials-tool.meta";
 import { BUILDER_TOOL_OVERRIDE } from "@/components/workbench/builder-tool.meta";
 import { ToolStub } from "@/components/workbench/tool-stub";
 import { applyToolOverride, toolById, type ToolDef, type ToolOverride } from "@/data/tools";
@@ -66,6 +67,12 @@ const GraphViewTool = lazyPanel(() =>
 const FullTextTool = lazyPanel(() =>
   import("@/components/workbench/full-text-tool").then((m) => ({ default: m.FullTextTool })),
 );
+const VectorTool = lazyPanel(() =>
+  import("@/components/workbench/vector-tool").then((m) => ({ default: m.VectorTool })),
+);
+const GeoSPARQLTool = lazyPanel(() =>
+  import("@/components/workbench/geosparql-tool").then((m) => ({ default: m.GeoSPARQLTool })),
+);
 const StreamingTool = lazyPanel(() =>
   import("@/components/workbench/streaming-tool").then((m) => ({ default: m.StreamingTool })),
 );
@@ -88,17 +95,15 @@ const BrowseTool = lazyPanel(() =>
   import("@/components/workbench/browse-tool").then((m) => ({ default: m.BrowseTool })),
 );
 
+const CredentialsTool = lazyPanel(() => import("./credentials-tool"));
+
 interface ToolPanelEntry {
   Component: ComponentType;
   /** The optional honesty-metadata override the panel's `.meta.ts` owns (undefined = none yet). */
   override?: ToolOverride;
 }
 
-/**
- * Static id → panel registry. Tools with no entry (vector / geosparql / zk / mpc — genuinely
- * deferred behind the sq-zeai portability spike and the ZK/MPC audit posture) fall back to the
- * shared honest ToolStub, exactly as before.
- */
+// Any tools without a panel still use the shared stub.
 const TOOL_PANELS: Record<string, ToolPanelEntry> = {
   // [FABLE-5] sq-ixc3.14 — blurb override: the Query tool now also runs federated SERVICE
   // (native engine on desktop, allowlist-gated fail-closed; honestly native-only in the browser).
@@ -107,6 +112,7 @@ const TOOL_PANELS: Record<string, ToolPanelEntry> = {
   builder: { Component: BuilderTool, override: BUILDER_TOOL_OVERRIDE },
   overview: { Component: OverviewTool },
   browse: { Component: BrowseTool },
+  credentials: { Component: CredentialsTool, override: CREDENTIALS_TOOL_OVERRIDE },
   shacl: { Component: ShaclTool },
   // [GPT-5.6] sq-lsp7k.1.2 — invocation-only chunk shared by desktop and hosted web.
   forms: { Component: FormsTool },
@@ -114,6 +120,8 @@ const TOOL_PANELS: Record<string, ToolPanelEntry> = {
   // OWL 2 RL entailment wired to the engine's forward-chaining reasoner), not an honest stub.
   inference: { Component: InferenceTool },
   "graph-view": { Component: GraphViewTool, override: GRAPH_VIEW_TOOL_OVERRIDE },
+  vector: { Component: VectorTool },
+  geosparql: { Component: GeoSPARQLTool },
   "full-text": { Component: FullTextTool, override: FULL_TEXT_TOOL_OVERRIDE },
   streaming: { Component: StreamingTool, override: STREAMING_TOOL_OVERRIDE },
   server: { Component: ServerTool, override: SERVER_TOOL_OVERRIDE },

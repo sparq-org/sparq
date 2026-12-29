@@ -30,6 +30,9 @@ The desktop bundle is wired via `gui/src-tauri/tauri.conf.json` — `frontendDis
 and `beforeBuildCommand: cd ../app && npm run build:tauri`. **`frontendDist` is no longer
 `site/out`** (the core of `sq-ixc3.8`): the GUI never embeds the marketing site.
 
+Desktop releases set `SPARQ_REQUIRE_ALL_BUNDLES=1` for `build:tauri` so missing
+tool bundles fail the build. Local builds warn and omit missing tools by default.
+
 ## Forms
 
 For the hosted web build, run `npm run build:wasm` and `npm run build:forms-wasm`
@@ -104,6 +107,29 @@ The **Streaming tool**'s registered query belongs to the workspace, not to the t
 until it is stopped, another workspace is opened, or the page is closed. Every workspace update is
 one tick. Large updates are pushed in slices that let the browser work in between, and updates
 that arrive meanwhile wait their turn in order.
+
+## Credentials
+
+Open **Credentials** in any workspace, or choose **Credentials workspace** in the
+switcher to start there each time you open that workspace. All tools stay available.
+**Load sample credentials** adds two invented examples to the current store.
+
+Use **Import** to open, drop, paste or load a credential by URL. Choose JSON-LD
+when pasting JSON. The browser and desktop use the same [offline contexts](app/src/lib/contexts/)
+for credentials v1 and v2, DID v1, Data Integrity v1 and v2, and Multikey v1.
+Both hosts accept only those six context URLs. Fetching other contexts could
+tell a third party which credentials you hold.
+For an unknown URL, put the context in the document or use Turtle or N-Quads.
+
+The list merges the default and named graphs by credential node. Filters apply to
+the first 200 credentials. Dates are compared with the device clock, using UTC
+when a zone is absent. A proof or status entry only indicates what the data contains.
+The workbench does not check signatures, proofs, status lists or schemas. It refuses
+JWT and SD-JWT credentials without decoding them.
+
+Open a named credential in **Browse** or **Forms**, or choose **Query this credential**
+to put a SELECT in the Query editor without running it. Recover the previous editor
+text from **Recent queries**.
 
 ## The direct native engine link (desktop)
 
@@ -269,6 +295,26 @@ what runs. Three rules keep it honest:
 
 The draft is saved with the workspace (`Workspace.builderDraft`). The workspace record treats it as
 opaque text; its format and version belong to `app/src/lib/builder-draft.ts`.
+
+## GeoSPARQL and vector search
+
+Both tools load their own wasm bundle on first use in the web and desktop builds.
+They read the workspace again after an edit. When no usable source is found,
+**Add sample data** appends examples to the workspace on request.
+
+- **GeoSPARQL** runs SELECT and ASK with `geof:` functions. Enable **Compute topology
+  properties** to evaluate relations such as `geo:sfWithin` from the geometries.
+  Select a row or a shape on the plain longitude and latitude grid to highlight both.
+  The grid fetches no map tiles. It lists the reasons it cannot draw a geometry.
+- **Vector** runs an exact cosine scan. Choose **Label spelling** to hash labels.
+  This compares spelling, not meaning. Alternatively, load a JSON object keyed by
+  IRI or select a predicate containing comma-separated numbers or JSON arrays.
+  Choose a seed and `k`, then select a neighbour to use it as the next seed.
+  **Advanced SPARQL** supports `vec:nearest` and `vec:search`.
+
+Build the [GeoSPARQL](../crates/sparq-geo-wasm/README.md) and
+[vector](../crates/sparq-vectors-wasm/README.md) bundles with `npm run build:geo-wasm`
+and `npm run build:vectors-wasm` in `js/` before building the app.
 
 ## Shared TS client
 

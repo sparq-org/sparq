@@ -218,6 +218,29 @@ fn namespace_prefix_is_irrelevant() {
 // ---- CRS / srsName handling consistent with the WKT path --------------------
 
 #[test]
+fn drawing_requires_unambiguous_coordinates() {
+    use sparq_geo::gml::parse_gml_for_drawing;
+
+    let point = r#"<Point srsName="EPSG:4326"><pos>48 2</pos></Point>"#;
+    assert_eq!(
+        parse_gml_for_drawing(point).unwrap(),
+        parse_gml_literal(point).unwrap()
+    );
+    let unknown = r#"<Point srsName="urn:unknown:4326"><pos>48 2</pos></Point>"#;
+    assert_eq!(
+        parse_gml_for_drawing(unknown).unwrap().crs,
+        Crs::Other("urn:unknown:4326".into())
+    );
+    for ambiguous in [
+        r#"<Point><pos srsName="EPSG:4326">48 2</pos></Point>"#,
+        r#"<Point><posList count="2">2 48</posList></Point>"#,
+        "<Point><pos>2 48</pos><posList>1 45</posList></Point>",
+    ] {
+        assert!(parse_gml_for_drawing(ambiguous).is_err());
+    }
+}
+
+#[test]
 fn srs_name_crs84_default_equivalent() {
     let with = parse_gml_literal(
         &format!(r#"<gml:Point srsName="{}"><gml:pos>-83.38 33.95</gml:pos></gml:Point>"#, vocab::CRS84),
@@ -853,5 +876,85 @@ mod sparql {
         let mut hit: Vec<String> = near.iter().map(|(t, _)| t.to_string()).collect();
         hit.sort();
         assert_eq!(hit, vec!["<http://ex/london>", "<http://ex/paris>"]);
+    }
+}
+
+#[test]
+fn drawing_respects_gml2_tuples_without_changing_query_results() {
+    use sparq_geo::gml::parse_gml_for_drawing;
+
+    let line = r#"<LineString><coordinates cs="," ts=" " decimal=".">1,2,3 4,5,6</coordinates></LineString>"#;
+    assert_eq!(
+        parse_gml_literal(line).unwrap().geometry,
+        Geometry::LineString(LineString::from(vec![(1., 2.), (3., 4.), (5., 6.)]))
+    );
+    assert_eq!(
+        parse_gml_for_drawing(line).unwrap().geometry,
+        Geometry::LineString(LineString::from(vec![(1., 2.), (4., 5.)]))
+    );
+    let planar = "<LineString><coordinates>1,2 4,5</coordinates></LineString>";
+    assert_eq!(
+        parse_gml_for_drawing(planar).unwrap(),
+        parse_gml_literal(planar).unwrap()
+    );
+}
+
+#[test]
+fn drawing_refuses_ambiguous_gml2_coordinates() {
+    for attrs in [r#"cs=";" "#, r#"ts=";" "#, r#"decimal="," "#] {
+        let line = format!("<LineString><coordinates {attrs}>1,2 3,4</coordinates></LineString>");
+        assert!(
+            sparq_geo::gml::parse_gml_for_drawing(&line).is_err(),
+            "{attrs}"
+        );
+    }
+    for coords in ["1,2 3,4,5,6", "1,,2 3,4", "1 2 3 4"] {
+        let line = format!("<LineString><coordinates>{coords}</coordinates></LineString>");
+        assert!(
+            sparq_geo::gml::parse_gml_for_drawing(&line).is_err(),
+            "{coords}"
+        );
+    }
+}
+
+#[test]
+fn drawing_needs_exactly_one_exterior() {
+    let ring = "<LinearRing><posList>0 0 1 0 1 1 0 0</posList></LinearRing>";
+    for tag in ["exterior", "outerBoundaryIs"] {
+        let polygon =
+            format!("<Polygon><exterior>{ring}</exterior><{tag}>{ring}</{tag}></Polygon>");
+        assert!(parse_gml_literal(&polygon).is_ok());
+        assert!(sparq_geo::gml::parse_gml_for_drawing(&polygon).is_err());
+    }
+}
+
+#[test]
+fn drawing_refuses_a_shape_that_would_lose_a_part() {
+    use sparq_geo::gml::parse_gml_for_drawing;
+
+    let ring = |x: u8| format!("<LinearRing><posList>{x} 0 {x}.5 0 {x}.5 1 {x} 0</posList></LinearRing>");
+    let patch = |x: u8| format!("<PolygonPatch><exterior>{}</exterior></PolygonPatch>", ring(x));
+    let surface = |patches: &str| format!("<Surface><patches>{patches}</patches></Surface>");
+    let line = "<segments><LineStringSegment><posList>0 0 1 1</posList></LineStringSegment></segments>";
+    let triangle = format!("<Triangle><exterior>{}</exterior></Triangle>", ring(5));
+    for whole in [surface(&patch(0)), format!("<Curve>{line}</Curve>")] {
+        assert_eq!(
+            parse_gml_for_drawing(&whole).unwrap(),
+            parse_gml_literal(&whole).unwrap()
+        );
+    }
+    for cut in [
+        surface(&(patch(0) + &patch(5))),
+        surface(&(patch(0) + &triangle)),
+        format!("<Surface><patches>{0}</patches><patches>{0}</patches></Surface>", patch(0)),
+        format!("<Polygon><exterior>{}{}</exterior></Polygon>", ring(0), ring(5)),
+        format!(
+            "<Polygon><exterior>{}</exterior><interior>{}{}</interior></Polygon>",
+            ring(0), ring(0), ring(0)
+        ),
+        format!("<Curve>{line}{line}</Curve>"),
+    ] {
+        assert!(parse_gml_for_drawing(&cut).is_err(), "{cut}");
+        assert!(parse_gml_literal(&cut).is_ok(), "{cut}");
     }
 }

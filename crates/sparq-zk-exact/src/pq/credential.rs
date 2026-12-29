@@ -289,6 +289,7 @@ pub(crate) fn open(
             &live,
             allow,
             &public.snapshots,
+            None,
         )?
     } else {
         private(cs, slot.status_digest)?

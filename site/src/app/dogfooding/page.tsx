@@ -259,8 +259,10 @@ export default function DogfoodingPage() {
                 label="ingest_pkg.py"
               />{" "}
               deterministically projects the bead backlog and skill front-matter into
-              Turtle. No LLM call, no guesswork &mdash; the output is a function of the
-              committed JSON + YAML.
+              Turtle. With <code className="font-mono text-xs text-foreground">--tree</code>{" "}
+              it describes every skill, research record, crate and conformance floor of the
+              current checkout. No LLM call, no guesswork &mdash; the output is a function of
+              the files in the repository.
             </span>
           </li>
           <li className="flex gap-3">
@@ -294,7 +296,7 @@ export default function DogfoodingPage() {
               />{" "}
               workflow runs on every push to{" "}
               <code className="font-mono text-xs text-foreground">main</code> that touches
-              the ingest scripts, ontology, shapes, beads, or skills. The ingested Turtle
+              the ingest scripts, ontology, shapes, or a file that the ingest reads. The ingested Turtle
               and any quarantine sidecar are uploaded as workflow artifacts so every run is
               auditable.
             </span>

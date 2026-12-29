@@ -163,9 +163,12 @@ standard it implements.
 - **Full-text search** — index and search RDF literals from SPARQL
   ([guide](skills/full-text-search/SKILL.md)).
 - **GeoSPARQL** — spatial filters and functions over geometries with
-  [OGC GeoSPARQL](https://www.ogc.org/standard/geosparql/) ([guide](skills/geosparql/SKILL.md)).
+  [OGC GeoSPARQL](https://www.ogc.org/standard/geosparql/) ([guide](skills/geosparql/SKILL.md),
+  [browser bundle](crates/sparq-geo-wasm/README.md)).
 - **Vector & similarity search** — embedding-based nearest-neighbour and structural similarity
-  over entities ([guide](skills/vector-search/SKILL.md)).
+  over entities ([guide](skills/vector-search/SKILL.md)). The
+  [browser bundle](crates/sparq-vectors-wasm/README.md) runs exact scans over
+  supplied vectors or label hashes. Label hashing compares spelling, not meaning.
 - **Natural-language & GenAI retrieval** — schema introspection and grounded NL→SPARQL for
   LLM agents ([guide](skills/genai-retrieval/SKILL.md)).
 - **HDT archives** — load compressed [HDT](https://www.w3.org/submissions/HDT/) datasets
@@ -225,7 +228,7 @@ See [`AGENTS.md`](AGENTS.md) for the full crate map and what each one does.
   notes and measured verdicts for the engine internals.
 - **Performance** — numbers are **not baked into the docs** (they drift). Live per-commit metrics
   are at the [benchmarks dashboard](https://sparq.jeswr.org/dev/bench); the registry and
-  exact invocations are in [`bench/benchmarks.toml`](bench/benchmarks.toml) and
+  exact invocations are in [`bench/benchmarks.d/`](bench/benchmarks.d/) and
   [`bench/CATALOG.md`](bench/CATALOG.md). The QLever comparison methodology is in
   [`bench/qlever-baselines.md`](bench/qlever-baselines.md) and the continuous Oxigraph
   differential harness in [`research/BENCHMARKS.md`](research/BENCHMARKS.md).

@@ -18,8 +18,9 @@ name: ci-fast
 #   * `quick` — an ordinary diff: clippy on the affected crates among this check's set
 #     plus every directly changed member, and the tests of the DIRECTLY CHANGED crates
 #     under the `quick` nextest profile (the `[sparq.slow-tests]` list left out).
-#   * `full`  — listed crates, shared inputs and every uncertainty. Also tests affected
-#     dependents and runs the relevant slow tests. The planner selects the proof suites.
+#   * `full`  — listed crates, shared inputs and every uncertainty. Adds the slow tests of
+#     the changed crates and the tests of the planner's `WITNESSES`; a shared input or an
+#     uncertainty tests the whole set. The planner selects the proof suites.
 # What `quick` gives up is listed in docs/branch-protection.md.
 #
 # Once an earlier attempt of this PR run passed, only the merge with main is new.
@@ -30,9 +31,9 @@ name: ci-fast
 # planner has no first-parent diff to read, so it answers with the constant whole set —
 # every crate this check tests today, not a tier narrowed from a diff.
 #
-# SELECTION: the reverse-dependency closure of the changed crates, attributed through
-# crate directories and the audited ci/path-ownership.toml, with the fail-closed constant
-# set for every uncertainty. Steps skip, never the job, so the one required job always
+# SELECTION: the changed crates (tests) and their reverse-dependency closure (clippy),
+# attributed through crate directories and the audited ci/path-ownership.toml, with the
+# fail-closed constant set for every uncertainty. Steps skip, never the job, so the one required job always
 # concludes with a real verdict.
 #
 # SCOPE: the heavy suites (full-workspace matrix, coverage, wasm, MSRV, SHACL/inference
@@ -86,31 +87,7 @@ jobs:
         if: github.event_name == 'pull_request' && github.run_attempt > 1
         env:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          [[ "$PR_HEAD" =~ ^[0-9a-f]{40}$ ]]
-          test "$(git rev-parse --verify HEAD^2)" = "$PR_HEAD"
-          git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
-          main=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
-          # Fetch just enough history to merge the two commits, even on an old branch. Both
-          # are named by their hash: git does not deepen a branch whose tip it already has.
-          ready=false
-          for depth in 32 128 512 2048; do
-            git fetch --no-tags --depth="$depth" origin "$main" "$PR_HEAD"
-            if base=$(git merge-base "$main" "$PR_HEAD"); then
-              # A shallow side branch can hide a closer common ancestor.
-              roots=$(git rev-list --max-parents=0 "$main" "$PR_HEAD" --not "$base")
-              if [ -z "$roots" ]; then ready=true; break; fi
-            fi
-          done
-          if ! "$ready"; then echo "Cannot verify the merge base on main" >&2; exit 1; fi
-          tree=$(git merge-tree --write-tree "$main" "$PR_HEAD")
-          merge=$(git -c user.name=ci-fast -c user.email=ci-fast@invalid \
-            commit-tree "$tree" -p "$main" -p "$PR_HEAD" -m "Test the pull request on current main")
-          git checkout --quiet --detach "$merge"
-          test "$(git show -s --format=%P HEAD)" = "$main $PR_HEAD"
-          git diff --quiet HEAD --
-          echo "merge=$merge" >> "$GITHUB_OUTPUT"
+        run: bash scripts/ci-refresh-merge.sh
       # THE ONE DECISION POINT: everything below is keyed on its
       # outputs. It classifies the diff from PATHS ALONE before it ever calls cargo, so a
       # change with no Rust effect leaves every step below skipped.

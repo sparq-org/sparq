@@ -1,0 +1,20 @@
+[[benchmark]]
+id          = "sim-olympics-eval"
+name        = "sparq-sim entity-similarity accuracy + latency"
+category    = "query"
+measures    = "AUC (same-class vs cross-class pairs), precision@10, most_similar(k=10) latency (mean/p50/p95/max); type triples excluded (leakage rule)"
+invoke      = "cargo run --release -p sparq-sim --example olympics_eval"
+source      = "crates/sparq-sim/examples/olympics_eval.rs"
+dataset     = "bench/qlever-olympics/olympics.nt (1.78M triples, gitignored)"
+quiet_box_sensitive = true
+pinning     = "olympics dataset version; ground truth = rdf:type classes"
+records_to  = "stdout; research/genai-design.md §4 gate"
+status      = "ok"
+# sq-5o5.5: trend-only DISPOSITION (featured = false). The sim metrics
+# route to the GenAI capability family on the dashboard (familyOf: `sim_*` -> genai),
+# so the suite is accounted for as a trend row — but it is NOT promoted to a
+# head-to-head FEATURED_SUITES competitor card. A competitor card would make a perf
+# claim and needs a same-scale canonical-host gather (sq-v4if / competitor-gather,
+# EC2-blocked); promote-to-card is deferred to the maintainer. `featured = false`
+# is the documented escape hatch honored by gate G3 and the drift scanner (§5.D).
+featured    = false

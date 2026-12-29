@@ -1,0 +1,12 @@
+[[benchmark]]
+id          = "geo-index-bench"
+name        = "sparq-geo spatial index build + query (human-readable latency probe)"
+category    = "query"
+measures    = "build + within_distance/nearest/intersects query latency on ~100k random CRS84 points. This is the bench_geo REPORT mode (no args): a human-readable latency dump for the crate README. The self-asserting, CI-gated GeoSPARQL suite with deterministic count gates is geo-bench (bench/geo/, design §3.5) — bench_geo's `bench` subcommand"
+invoke      = "cargo run --release -p sparq-geo --example bench_geo"
+source      = "crates/sparq-geo/examples/bench_geo.rs (report mode); see geo-bench for the gated suite"
+dataset     = "N seeded random points over an 8x8 degree window, geo:asWKT N-Triples, in-example"
+quiet_box_sensitive = true
+pinning     = "seeded generator"
+records_to  = "stdout; sparq-geo crate README"
+status      = "ok"

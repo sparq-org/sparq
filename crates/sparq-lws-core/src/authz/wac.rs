@@ -3,7 +3,7 @@
 //!
 //! Resolves the effective `.acl` for a target by walking the container hierarchy (`acl:default`
 //! inheritance), reads each candidate ACL **through the [`Store`]** (ACLs are RDF resources), parses
-//! it with `oxttl`/`oxjsonld`, and computes the modes granted to the requester. Denies with `401`
+//! it with `oxttl`/`sparq-jsonld`, and computes the modes granted to the requester. Denies with `401`
 //! when the requester is anonymous (so the client authenticates), `403` when authenticated but
 //! unauthorized — exactly the prod-solid-server `src/authz/wac.ts` semantics.
 //!
@@ -546,6 +546,11 @@ impl<'a, S: Store> WacAuthorizer<'a, S> {
         let resource = match self.store.read_at(acl, &meta).await {
             Ok(body) => crate::store::Resource { body, meta },
             Err(ServerError::NotFound) => return Ok(None),
+            // A replica retries the entire authorization. A failed fetch
+            // of an indexed ACL cannot justify consulting a parent instead.
+            Err(ServerError::ResourceChanged) if self.store.lifecycle().is_replica() => {
+                return Err(ServerError::ResourceChanged);
+            }
             Err(ServerError::ResourceChanged) => match self.store.read(acl).await {
                 Ok(r) => r,
                 Err(ServerError::NotFound) => return Ok(None),
@@ -721,7 +726,7 @@ impl<'a, S: Store> WacAuthorizer<'a, S> {
     }
 
     /// Resolve the EFFECTIVE ACL governing `resource` ONCE — the expensive part (the child→root walk,
-    /// the per-`.acl` `store.read`, and the `oxttl`/`oxjsonld` parse). Returns the parsed triples + the
+    /// the per-`.acl` `store.read`, and the `oxttl`/`sparq-jsonld` parse). Returns the parsed triples + the
     /// base resource the rules match against + the [`AclScope`] (`AccessTo` for the resource's own ACL,
     /// `Default` for an inherited ancestor ACL), or [`ResolvedAcl::none`] when no ACL governs it
     /// anywhere (fail-closed — no grants for ANY requester).

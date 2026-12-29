@@ -3672,6 +3672,7 @@ dependencies = [
  "sparq-engine",
  "sparq-forms",
  "sparq-hdt",
+ "sparq-jsonld",
  "sparq-policy",
  "sparq-solid",
  "tauri",

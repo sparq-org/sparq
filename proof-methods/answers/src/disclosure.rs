@@ -11,10 +11,7 @@ const SELECTIVE_IRI: &str = "urn:sparq:vcq:method:selective-disclosure:v1";
 pub(crate) const ISSUER: &str = "https://www.w3.org/2018/credentials#issuer";
 
 pub(crate) fn parse(text: &str) -> Outcome<Vec<Triple>> {
-    oxttl::NTriplesParser::new()
-        .for_slice(text.as_bytes())
-        .collect::<Result<_, _>>()
-        .map_err(|_| Rejection::Credential)
+    sparq_canon::parse_ntriples(text).map_err(|_| Rejection::Credential)
 }
 
 fn named(iri: &str) -> Outcome<NamedNode> {
@@ -82,12 +79,11 @@ pub fn sign_vc_jwt(
     method: &str,
     key: &p256::ecdsa::SigningKey,
 ) -> Outcome<SignedCredential> {
-    use p256::ecdsa::{Signature, signature::Signer};
     named(method)?;
     let header = serde_json::json!({"alg": "ES256", "typ": "vc+jwt", "kid": method});
     let proof_config = URL_SAFE_NO_PAD.encode(header.to_string());
     let document = URL_SAFE_NO_PAD.encode(payload);
-    let signature: Signature = key.sign(format!("{proof_config}.{document}").as_bytes());
+    let signature = crate::es256::sign(key, format!("{proof_config}.{document}").as_bytes());
     Ok(SignedCredential {
         document,
         proof_config,
@@ -101,11 +97,10 @@ pub fn sign_p256(
     method: &str,
     key: &p256::ecdsa::SigningKey,
 ) -> Outcome<SignedCredential> {
-    use p256::ecdsa::{Signature, signature::Signer};
     let config = configuration(method, sparq_vc::ECDSA_RDFC_2019, None)?;
     let data =
         sparq_vc::rdfc_hash_data::<Sha256>(doc, &config).map_err(|_| Rejection::Credential)?;
-    let sig: Signature = key.sign(&data);
+    let sig = crate::es256::sign(key, &data);
     split(doc, &config, sig.to_bytes().to_vec())
 }
 
@@ -622,6 +617,7 @@ impl ProofMethod for Reevaluation {
         };
         let (result, commitment) = evaluate(req, digest, &disclosed.dataset, *self)?;
         Ok(Evidence {
+            conditions: Vec::new(),
             result,
             commitment,
             proof: serde_json::to_vec(&disclosed).map_err(|_| Rejection::Malformed)?,

@@ -49,6 +49,11 @@ fn numbers_and_json_literals_use_canonical_forms() {
         "0",
         "http://www.w3.org/2001/XMLSchema#integer"
     )));
+    let zero = r#"{"@id":"https://ex/s","https://ex/p":{"@value":-0.0,"@type":"http://www.w3.org/2001/XMLSchema#double"}}"#;
+    assert_eq!(
+        convert(zero)[0].object,
+        RdfTerm::typed_literal("0.0E0", "http://www.w3.org/2001/XMLSchema#double")
+    );
     assert!(objects.contains(&RdfTerm::typed_literal(
         "9.9E0",
         "http://www.w3.org/2001/XMLSchema#double"

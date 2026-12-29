@@ -85,9 +85,8 @@ regressions — without claiming a nonexistent standard.
 
 ## 3. Soundness / scope notes
 
-- All three crates (`sparq-rsp`, `sparq-geo`, `sparq-text`) are **opt-in, wasm-isolated** (tier-b
-  bundles `sparq-rsp-wasm`, `sparq-text-wasm`), with **zero core-engine dependency**, so wiring
-  their ratchets does **not** touch the lean wasm bundle floor (1686907) or the byte ratchets.
+- The optional `sparq-rsp-wasm`, `sparq-geo-wasm` and `sparq-text-wasm` bundles keep
+  these capabilities separate from the lean wasm bundle and its size floor.
 - The scoreboard crate must stay **free of depending on** `sparq-geo`/`sparq-rsp`/`sparq-text`
   (it already deliberately avoids pulling them in); the `Runner::CrateTest` indirection (run the
   crate's own `cargo test` target) is exactly how this is kept acyclic. New rows follow that

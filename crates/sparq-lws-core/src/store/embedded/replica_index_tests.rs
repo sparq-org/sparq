@@ -1,0 +1,179 @@
+use super::*;
+use crate::store::{
+    history::{self, VersionFields},
+    CompositeStore, InMemoryBlobStore, ResourceMeta, SparqClient,
+};
+
+const ORIGINAL: &str = "https://pod.example/item";
+const COLD: &str = "https://pod.example/unrelated";
+
+fn meta(key: &str) -> ResourceMeta {
+    ResourceMeta {
+        content_type: "text/plain".into(),
+        blob_key: sparq_lws_blob_key::format([key.as_bytes()[0]; 16], false, false),
+        etag: format!("\"{key}\""),
+        append_seq: 0,
+        last_modified: None,
+    }
+}
+
+async fn unopened(index: &EmbeddedSparqClient) -> bool {
+    index
+        .actor
+        .call(|graph| {
+            let name = oxrdf::Term::NamedNode(oxrdf::NamedNode::new(COLD).unwrap());
+            let i = graph
+                .named_graph_index(&name)
+                .expect("unrelated slot was removed");
+            Ok(!graph.named()[i].1.is_open())
+        })
+        .await
+        .unwrap()
+}
+
+async fn check_members(index: &EmbeddedSparqClient) {
+    let (maintained, scanned) = index
+        .actor
+        .call(|g| Ok((g.version_members.clone(), super::super::version_names(g))))
+        .await
+        .unwrap();
+    assert_eq!(maintained, scanned);
+}
+
+#[tokio::test]
+async fn apply_updates_version_members_without_opening_other_named_slots() {
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(data.path().join("format.json"), "{}").unwrap();
+    let writer =
+        EmbeddedSparqClient::open_shipping_writer(data.path(), Default::default()).unwrap();
+    writer.put_meta(COLD, meta("cold")).await.unwrap();
+    writer.put_meta(ORIGINAL, meta("original")).await.unwrap();
+    assert!(writer.replica_history().await.is_err());
+    let id = writer.snapshot().await.unwrap();
+    let image = data.path().join("snapshots").join(id).join("index");
+    let replica = tempfile::tempdir().unwrap();
+    let graph = Graph::bootstrap_replica(&image, &replica.path().join("index")).unwrap();
+    let index = EmbeddedSparqClient::over(graph).unwrap();
+    let store = CompositeStore::new(index.clone(), InMemoryBlobStore::new());
+    let mut state = LdpState::new(store, "https://pod.example");
+    let drain = Drain::new(None).unwrap();
+    state.drain = Some(drain.clone());
+    drain.ready(|| None);
+    #[cfg(feature = "sparql-endpoint")]
+    {
+        assert!(ReplicaAccess::for_server(&state).is_err());
+        state
+            .set_sparql_limits(crate::SparqlLimits::replica())
+            .unwrap();
+    }
+    let access = ReplicaAccess::for_server(&state).unwrap().unwrap();
+    assert!(unopened(&index).await);
+
+    let feed = writer.ship_reader().unwrap();
+    let mut position = index.replica_history().await.unwrap().position();
+    let scans = || {
+        index
+            .actor
+            .call(|_| Ok(super::super::VERSION_SCANS.with(|n| n.get())))
+    };
+    let before = scans().await.unwrap();
+    let mut ordinary = meta("ordinary");
+    ordinary.etag = format!("\"text mentioning {}not-a-slot\"", history::VERSIONS);
+    writer.put_meta(ORIGINAL, ordinary).await.unwrap();
+    let entries = feed.read_after(position, 1 << 20).unwrap();
+    position = access.apply(&index, entries).await.unwrap().position();
+    assert_eq!(
+        scans().await.unwrap(),
+        before,
+        "ordinary apply scanned all names"
+    );
+
+    for next in ["first", "second", "third"] {
+        // Mix an unrelated write with the version change in one feed batch.
+        writer
+            .put_meta("https://pod.example/other", meta(next))
+            .await
+            .unwrap();
+        let member = format!("{}{next}", history::version_dir(ORIGINAL));
+        writer
+            .replace_meta_retaining(
+                ORIGINAL,
+                meta(next),
+                &member,
+                VersionFields {
+                    original: ORIGINAL.to_string(),
+                    max_versions: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let entries = feed.read_after(position, 1 << 20).unwrap();
+        assert!(access.apply(&writer, entries.clone()).await.is_err());
+        position = access.apply(&index, entries).await.unwrap().position();
+        assert_eq!(position, feed.head().unwrap().history.position());
+        check_members(&index).await;
+        assert!(unopened(&index).await);
+        let versions = index.versions(Some(ORIGINAL)).await.unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].member, member);
+        let names = index
+            .actor
+            .call(|graph| Ok(graph.version_members.clone()))
+            .await
+            .unwrap();
+        assert_eq!(names, [member.clone()].into_iter().collect());
+        if next == "second" {
+            // Apply a standalone drop, then leave a live member for restart.
+            writer.delete_meta(&member).await.unwrap();
+            let entries = feed.read_after(position, 1 << 20).unwrap();
+            position = access.apply(&index, entries).await.unwrap().position();
+            check_members(&index).await;
+            assert!(index.versions(Some(ORIGINAL)).await.unwrap().is_empty());
+        }
+    }
+    assert!(unopened(&index).await);
+    assert_eq!(index.get_meta(COLD).await.unwrap(), meta("cold"));
+    assert!(!unopened(&index).await);
+    let lifecycle = index.lifecycle();
+    let lease = lifecycle.acquire().unwrap();
+    assert!(index.begin_epoch(&lease).await.is_err());
+    assert!(index.reset_marker(ORIGINAL, 0, &lease).await.is_err());
+
+    writer
+        .put_meta(ORIGINAL, meta("after-drain"))
+        .await
+        .unwrap();
+    drain.begin(false);
+    assert!(access
+        .apply(&index, feed.read_after(position, 1 << 20).unwrap())
+        .await
+        .is_err());
+    assert_eq!(index.replica_history().await.unwrap().position(), position);
+
+    #[cfg(feature = "odrl-authz")]
+    {
+        use crate::authz::odrl::{OdrlGate, OdrlVerdict};
+        struct Permit;
+        impl OdrlGate for Permit {
+            fn decide_read(&self, _: &str, _: Option<&str>) -> OdrlVerdict {
+                OdrlVerdict::Permit
+            }
+        }
+        state.set_odrl_gate(Arc::new(Permit));
+        assert!(ReplicaAccess::for_server(&state).is_err());
+    }
+
+    drop(state);
+    drop(access);
+    drop(index);
+    let reopened = EmbeddedSparqClient::open_replica(replica.path()).unwrap();
+    assert_eq!(
+        reopened.replica_history().await.unwrap().position(),
+        position
+    );
+    check_members(&reopened).await;
+    assert_eq!(
+        reopened.versions(Some(ORIGINAL)).await.unwrap(),
+        writer.versions(None).await.unwrap()
+    );
+}

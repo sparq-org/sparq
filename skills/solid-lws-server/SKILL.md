@@ -130,7 +130,8 @@ including responses without CORS grants. `app::with_overload_layers(router, over
 uses default reflection only for responses that did not reach an inner CORS layer
 (such as rate-limit, timeout, or body-limit rejections). Pass the router's policy to
 `app::with_overload_layers_and_cors(router, overload, policy)` to apply it to those
-responses too.
+responses too, or to `app::with_overload_layers_over_store(router, overload, policy,
+store.lifecycle())` so that `/readyz` also reports a store that has stopped.
 
 Browser scripts can read `Link`, `ETag`, `Location`,
 `WWW-Authenticate`, `Accept-Patch`, `Allow`, `Retry-After`, and `Preference-Applied`
@@ -248,6 +249,41 @@ becomes 503, reconciliation stops and new mutations receive
 instance. See the [Kubernetes and ECS recipes](../../deploy/lws-handover.md)
 and the native storage guide for the Rust `drain::Drain` API. Clients that never
 finish a request cannot hold the lock beyond the [time limits](references/native-storage.md#time-limits).
+
+Solid startup resumes interrupted blob cleanup before seeding. If a delete fails,
+startup logs the error, keeps its marker and continues with the next key. Every deletion,
+including orphan reconciliation, first commits an index marker and respects
+snapshot pins. By default cleanup runs inline. Native integrations can call
+`CompositeStore::delay_reclaims(delay, drain)` once before
+`Store::finish_reclaims()` to share a timer queue with the orphan sweep.
+`ReconcileReport::queued` counts delayed candidates separately from deletes.
+Draining stops the worker. Recovered markers wait the full delay again.
+
+### Native Solid read replicas
+
+Build with the opt-in `log-shipping` feature. Follow the
+[deployment and recovery guide](references/read-replicas.md). Give the writer
+and each replica its own data directory. Share the object store, Redis replay
+database, public base URL, encryption and authentication settings. Use
+ordinary DPoP on replicas. They refuse startup with DPoP-SK enabled.
+Route all of `/admin/` to the writer.
+`SOLID_SERVER_SHIP_TOKEN` enables `POST /admin/ship/head` and `POST /admin/ship`
+on the writer. Use at least 32 random printable ASCII characters without
+spaces, distinct from the snapshot and drain credentials. Set retention with
+`SOLID_SERVER_SHIP_MAX_BYTES` and `SOLID_SERVER_RECLAIM_DELAY_SECS`.
+
+On each replica set the same feed token and `SOLID_SERVER_REPLICA_OF` to the
+private writer origin. For a private certificate authority, point
+`SOLID_SERVER_REPLICA_CA_FILE` at its PEM bundle on the replica.
+Run `sparq-lws-core bootstrap-replica <copied-snapshot>`
+once, then start the binary normally. The writer's reclaim delay must exceed
+`SOLID_SERVER_REPLICA_WAIT_MS` plus the query deadline. Check `/readyz` before
+routing reads. Every read checks a fresh writer head before authentication.
+Replicas refuse mutations and notification channels with 421. A full
+position wait queue, stalled read or unavailable object gets 503. Feed 409
+or 410 means the replica needs a fresh image. This gives read-your-writes
+and immediate indexed WAC revocation on a continuous history. It provides
+no offline reads or failover.
 
 ### How to run the P0-9 measurement
 
@@ -669,7 +705,8 @@ proof fails because its `jti` is replay-protected. A valid token proves identity
 but does not bypass WAC; the applicable resource or inherited container ACL
 must grant the requested `acl:Read`, `acl:Write`, `acl:Append`, or
 `acl:Control` mode. An N3 `PATCH` with a `solid:where` or `solid:deletes` reads the target, so
-it needs `acl:Read` too (`acl:Control` for an `.acl`). A `PUT`'s or `PATCH`'s response carries
+it needs `acl:Read` too (`acl:Control` for an `.acl`). The patch must have the type
+`solid:InsertDeletePatch`; without it the answer is `422`. A `PUT`'s or `PATCH`'s response carries
 the new `ETag` only to a writer that may read the target. An insert-only `PATCH` by a writer
 without `acl:Read` stores N-Triples lines beside the document, without reading or rewriting
 its bytes. Readers see those lines in its Turtle, N-Triples or N-Quads representation,
@@ -872,8 +909,14 @@ curl -H 'Accept: application/ld+json' https://solid.example/alice/profile/card
 curl -H 'Accept: application/n-triples' https://solid.example/alice/profile/card
 ```
 
-A JSON-LD body whose arrays and objects nest more than 128 levels deep, or whose
-`@context` chains term definitions more than 128 long (or holds an array of more than 128
+The server reads UTF-8 JSON-LD with `sparq-jsonld`, resolving relative IRIs against
+the resource IRI and refusing remote contexts. Only default-graph triples enter
+the resource. Nested nodes can precede their links in re-serialised output. An object with
+the same key twice is a `400`. A stored access control document that does not parse grants
+nothing.
+
+A JSON-LD body whose arrays and objects nest more than about 125 levels deep, or whose
+`@context` chains term definitions more than about 125 long (or holds an array of more than 128
 entries), is a `400`, on every write path and in the wasm build alike. So is a body in any RDF
 format that would expand to far more text than was sent (one long prefix, base, `@vocab` or subject used
 many times), or that nests RDF 1.2 triple terms more than 128 deep. An N3 or SPARQL Update `PATCH` that does either is refused like any other invalid patch. So
@@ -1159,7 +1202,7 @@ cargo run -p sparq-lws-core
 | `SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES` | Positive integer; default 10000 in LWS mode, no limit in Solid mode. With `sparql-endpoint`, bounds readable resources assembled by one query; exceeding it returns `507`. |
 | `SOLID_SERVER_LWS_SPARQL_MAX_BYTES` | Positive integer bytes; default 67108864 (64 MiB) in LWS mode, no limit in Solid mode. With `sparql-endpoint`, bounds authorized RDF bytes passed to parsers per query; exceeding it returns `413`. |
 | `SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES` | Positive integer bytes; unset by default. With `sparql-endpoint`, bounds what each stage of one query holds in memory, in both modes; exceeding it returns `413`. While unset, only collecting the view is bounded, at 16 GiB, and an evaluation can use any amount of memory until its first check after the deadline. Setting it, to any value, [disables some query plans](references/query.md#limits). The process needs more than this, so set it well below what the host can spare. |
-| `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` | Positive integer milliseconds; default 500 in LWS mode, no limit but the request timeout in Solid mode. Empty means unset. With `sparql-endpoint`, bounds the combined query barrier wait, enumeration, authorization and reads. Expiry releases the barrier and returns `503` with `Retry-After`. Must be less than the mutation admission wait (2000 ms), otherwise startup fails. |
+| `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` | Positive integer milliseconds; default 500 in LWS mode and on a read replica, no limit but the request timeout in Solid mode otherwise. Empty means unset. With `sparql-endpoint`, bounds the combined query barrier wait, enumeration, authorization and reads. Expiry releases the barrier and returns `503` with `Retry-After`. Must be less than the mutation admission wait (2000 ms), otherwise startup fails. |
 | `SOLID_SERVER_LWS_PAGE_SIZE` | Container and type-search page size (default 100). |
 | `SOLID_SERVER_LWS_AS_KEY_FILE`, `SOLID_SERVER_LWS_NOTIFY_KEY_FILE` | P-256 private JWKs for access tokens and webhook signatures. A missing file is created with a fresh key (mode 0600); a generated access-token key's `kid` is its RFC 7638 thumbprint (the webhook key's is `notify-key`). Without a file a key lives only for the process. |
 | `SOLID_SERVER_LWS_AS_PREVIOUS_KEY_FILE` | Key rotation: the P-256 JWK (public or private; only the public part is used) the access-token key replaced. It must exist and be a different key from the current one. Keys generated by older builds all carry `kid` `lws-as-1`; when both keys do, the current key goes by its thumbprint instead and the previous key keeps `lws-as-1`, so its tokens still verify. Startup still fails when both files hold the same key, or when the kids collide even after that. It is published in the JWKS, and tokens whose `kid` names it still validate until they expire. To rotate, move the old key file here and point `SOLID_SERVER_LWS_AS_KEY_FILE` at a new path; drop this variable once the token lifetime has passed. |
@@ -1277,6 +1320,11 @@ What the server exposes, all discoverable from the storage description
   (`authn-saml`). `LwsConfig::register_suite` offers one (never for a token type an offered
   suite takes), `LwsConfig::suites` lists them, and the metadata lists their token and
   identifier types. `SOLID_SERVER_LWS_AUTHN` picks among the suites built in.
+  Rust suites using `sparq_lws_authn::jose` exchange `p256::PublicKey` from `p256` 0.14.
+  The SAML `TrustKey::P256` and SSI `MultikeyPublic::P256` variants carry the
+  same type. With a `p256::ecdsa::SigningKey`, use `jose::sign_es256(&key, message)`
+  for the same deterministic signature as `EcKey::sign`. Call `to_bytes()` on the
+  result for raw JWS bytes. The server's signing key files still use P-256 JWKs.
   Storage requests take `Authorization: Bearer <access token>`; a missing or bad token
   gets `401` with `WWW-Authenticate: Bearer resource_metadata="…", realm="…", as_uri="…"`.
   For paths without dot segments, each challenge names RFC 9728 metadata for the exact
@@ -1916,7 +1964,10 @@ reconstructed from the code and cites it line by line; it also maps the source-r
 
 ## Operational checks and boundaries
 
-- `GET /livez` and `GET /readyz` are unauthenticated probes.
+- `GET /livez` and `GET /readyz` are unauthenticated probes. `/readyz` answers `503` once the
+  embedded store has stopped serving until the process restarts (a failed durable write, or a
+  compaction whose directory swap could not be recovered); `/livez` still answers `200`. A resource whose graph cannot be opened from disk fails only
+  the requests that need it, with a `5xx`, and does not change readiness.
 - Do not expose the development seed modes or loopback auth escape hatch in
   production.
 - Scale authenticated instances with a shared replay store only via the

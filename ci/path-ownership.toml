@@ -89,6 +89,8 @@ wasm = [
   "sparq-text-wasm",
   "sparq-fedplan-wasm",
   "sparq-forms-wasm",
+  "sparq-geo-wasm",
+  "sparq-vectors-wasm",
   "sparq-shacl-wasm",
   "sparq-dl-wasm",
   "sparq-zk-exact-wasm",
@@ -132,6 +134,9 @@ differential-smoke = ["sparq-core", "sparq-engine", "sparq-bench"]
 # CONSERVATIVE: it keeps a charter/skill edit aligned with its ingest consumer
 # (sparq-kb re-runs) instead of being silently skipped — an over-trigger, never
 # a skip (design §4.2). No other crate reads these paths.
+# The rest of what `ingest_pkg.py --tree` reads (research/, the crate manifests and
+# READMEs, the scoreboard) has no entry for sparq-kb: its cargo tests read a golden
+# file inside the crate, and scripts/tests/test_ingest_pkg.py reads the real files.
 # Shared original raw-lexical goldens are also read by the engine test.
 [[map]]
 pattern = "zk/sparql-evaluator/fixtures/conformance/raw-literal-whitespace.json"
@@ -431,6 +436,11 @@ readers = ["sparq-conformance"]
 [[map]]
 pattern = "crates/sparq-jsonld-registry/contexts/**"
 readers = ["sparq-conformance"]
+
+# The scan and federated encoders check the same public-input words.
+[[map]]
+pattern = "crates/sparq-mpc/tests/data/scan-public-inputs.txt"
+readers = ["sparq-zk-compose"]
 
 # sparq-vc's published vc-di-ecdsa vector test reads sparq-zk's W3C credential
 # fixture. sparq-zk DEPENDS ON sparq-vc (optional), so the reverse dev-dep would be

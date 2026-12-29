@@ -142,6 +142,14 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: forms
+      - name: Provide the GeoSPARQL wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: geo
+      - name: Provide the vector search wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: vectors
 
       # Build the federated query planner bundle (crates/sparq-fedplan-wasm) that the federation
       # demo on /capabilities loads when it opens. Handled like the W-text bundle above.
@@ -451,7 +459,7 @@ jobs:
           # dev/bench-ec2 may not exist on the branch yet — hard-failing on its absence would
           # brick every deploy and regress sq-iigf. But once the EC2 lane HAS pushed, a missing
           # out/dev/bench-ec2/index.html means the overlay dropped a subtree → hard fail.
-          if git -C "$GITHUB_WORKSPACE" ls-tree -d --name-only origin/benchmark-data dev/bench-ec2 2>/dev/null | grep -q .; then
+          if git -C "$GITHUB_WORKSPACE" ls-tree -d --name-only origin/benchmark-data dev/bench-ec2 2>/dev/null | grep . >/dev/null; then
             if [ -f out/dev/bench-ec2/index.html ]; then
               echo "OK present: dev/bench-ec2/index.html (EC2 dashboard folded)"
             else

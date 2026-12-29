@@ -38,6 +38,8 @@ export interface WorkbenchActions {
   handoffs: Readonly<Partial<Record<ToolHandoff["tool"], ReceivedHandoff>>>;
 }
 
+export const PanelVisible = React.createContext(true);
+
 const WorkbenchContext = React.createContext<WorkbenchActions | null>(null);
 
 export function WorkbenchProvider({

@@ -203,7 +203,7 @@ fn wrap_read(sparql: &str) -> Result<PreparedQuery, String> {
     #[cfg(not(feature = "legacy-union-default-graph"))]
     let rewrite = rewrite::Rewrite::OptIn;
     #[cfg(feature = "legacy-union-default-graph")]
-    let rewrite = rewrite::Rewrite::Union;
+    let rewrite = rewrite::Rewrite::UnionOrOptIn;
     rewrite.prepare(sparql)
 }
 
@@ -532,6 +532,11 @@ impl PodStore {
     /// be reopened first (frozen, or with an unfinished journal frame), or whose drops fail,
     /// is kept as it is: every request is denied and every update refused.
     /// Only views materialized by this store are served.
+    ///
+    /// # Panics
+    /// Reading the pod's rules reads every named graph, so this and later calls may panic when
+    /// one of a directory-backed `graph` cannot be opened. Call [`Graph::open_all_named`] first
+    /// to get that as an error.
     #[cfg_attr(not(feature = "pattern-scope"), allow(clippy::useless_conversion))]
     pub fn new(mut graph: Graph) -> PodStore {
         if graph.check_writable().is_err() && !graph.is_frozen() && !graph.is_directory_backed() {
@@ -925,7 +930,7 @@ impl PodStore {
             .filter_map(|doc| doc.strip_suffix(loader::ACR_SUFFIX).map(|r| (r, doc)))
             .map(|(r, doc)| {
                 let name = Term::NamedNode(NamedNode::new_unchecked(doc.as_str()));
-                (r, self.graph.named_graph(&name).is_some())
+                (r, self.graph.named_graph_index(&name).is_some())
             })
             .collect();
         let controlled = |r: &str| changed.get(r).copied().unwrap_or_else(|| was(r));
@@ -1778,7 +1783,7 @@ impl PodStore {
     #[cfg(feature = "odrl-bridge")]
     fn odrl_grants(&self, session: &Session, mode: Mode, target: &str) -> bool {
         self.odrl_grants_present(session, mode, target)
-            && self.graph.named_graph(&Term::NamedNode(NamedNode::new_unchecked(target))).is_some()
+            && self.graph.named_graph_index(&Term::NamedNode(NamedNode::new_unchecked(target))).is_some()
     }
 
     /// [`PodStore::odrl_grants`] for a `target` the caller knows exists now.
@@ -2372,8 +2377,8 @@ impl PodStore {
     /// [`UNION_DEFAULT_GRAPH_IRI`]), which makes the default graph the union of the
     /// authorized named graphs FOR THAT REQUEST ONLY. `COUNT(*)` counts a triple once for each
     /// of those graphs that has it. The opt-in **`legacy-union-default-graph`**
-    /// feature (OFF by default) uses a union default and leaves the reserved IRI
-    /// uninterpreted. With the explicit union opt-in, `FROM NAMED` limits only the
+    /// feature (OFF by default) uses a union default for queries without the reserved
+    /// IRI too. With the explicit union opt-in, `FROM NAMED` limits only the
     /// query's `GRAPH` patterns. The reserved IRI in `FROM NAMED` is ignored.
     ///
     /// # Errors
@@ -2701,7 +2706,7 @@ impl PodStore {
         // evaluation of the WHERE, before the operation changes anything.
         let mut admission = budget::AuthLedger::new(self.auth_budget);
         let admission_refusal = |e| format!("update denied: {}", loader::write_admission_refusal(e));
-        let mut candidate = self.graph.fork();
+        let mut candidate = self.graph.try_fork().map_err(|e| e.to_string())?;
         let mut auth_input = false;
         let effects = if permit.var_graphs {
             let group_docs = self.group_docs();

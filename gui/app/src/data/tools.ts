@@ -5,13 +5,10 @@
 // dot inherited from the engine's existing tier taxonomy (site/src/data/surfaces.ts) so a
 // `walkthrough`/`soon` capability is never silently dressed up as `live`.
 //
-// The Query (sq-ixc3.9) and SHACL (sq-ixc3.11) tools are working tabs that RUN over the live
-// store with the marketing chrome cut. Every tool whose capability is not genuinely in the
-// GUI's in-tab wasm bundle (`--features shacl,jsonld,serialize-rdf,scs`) stays an honest STUB
-// the later phases fill (sq-ixc3.12 the query workbench multi-view; sq-ixc3.13 the import
-// drawer; sq-zeai the native-only vector/geo wasm spike). A stub tab states plainly what it
-// will do and its current tier — it does not fabricate a result.
+// Optional tools load their own bundles when the tab opens.
 
+import { VECTOR_TOOL_OVERRIDE } from "@/components/workbench/vector-tool.meta";
+import { GEOSPARQL_TOOL_OVERRIDE } from "@/components/workbench/geosparql-tool.meta";
 import type { LucideIcon } from "lucide-react";
 import {
   Database,
@@ -31,13 +28,14 @@ import {
   Workflow,
   Shapes,
   Compass,
+  IdCard,
 } from "lucide-react";
 
 /**
  * Live-execution tier — the honesty dot. Mirrors the engine's existing tier taxonomy
  * (site/src/data/surfaces.ts) so the GUI inherits the same honest "what runs where" framing.
  *   live           — shipped wasm, in-tab today
- *   live-new-wasm  — a new wasm bundle (portability spike first)
+ *   live-new-wasm  — a separate bundle loaded on demand
  *   live-native    — LIVE on the desktop app's native engine; honestly unavailable in the
  *                    hosted web build (the capability is not in the wasm bundle)
  *   live-bbjs      — 3rd-party WASM (bb.js UltraHonk proving); NOT externally audited
@@ -136,6 +134,15 @@ export const TOOLS: ToolDef[] = [
     group: "working",
   },
   {
+    id: "credentials",
+    label: "Credentials",
+    blurb: "List and query credentials in this workspace.",
+    tier: "live",
+    icon: IdCard,
+    built: true,
+    group: "working",
+  },
+  {
     id: "plan",
     label: "Plan",
     // [FABLE-5] sq-ixc3.19 — the visual query-plan explorer: EXPLAIN / EXPLAIN ANALYZE as a
@@ -199,20 +206,14 @@ export const TOOLS: ToolDef[] = [
   {
     id: "vector",
     label: "Vector",
-    blurb: "kNN over embeddings (vec:nearest); native-only, not yet in the wasm bundle.",
-    tier: "walkthrough",
     icon: Binary,
-    built: false,
-    group: "coming-soon",
+    ...VECTOR_TOOL_OVERRIDE,
   },
   {
     id: "geosparql",
     label: "GeoSPARQL",
-    blurb: "Spatial joins + topology (geof:); native-only, not yet in the wasm bundle.",
-    tier: "walkthrough",
     icon: MapPin,
-    built: false,
-    group: "coming-soon",
+    ...GEOSPARQL_TOOL_OVERRIDE,
   },
   {
     id: "streaming",

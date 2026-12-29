@@ -163,7 +163,7 @@ interface WebUploadResult {
 // Native-only HDT is NOT included — there is no JS/WASM decoder bead for it.
 
 const WEB_RDF_ACCEPT = [
-  ".ttl", ".nt", ".nq", ".trig", ".jsonld", ".json",
+  ".ttl", ".nt", ".nq", ".trig", ".jsonld", ".json", ".jwt", ".sd-jwt",
   ".gz", ".gzip", ".tgz", ".zip", ".zst", ".zstd", ".bz2", ".bzip2",
 ];
 
@@ -543,6 +543,8 @@ function ImportDrawer({
               void importWebFiles(waiting.length > 0 ? waiting : webFiles, mode, preserveGraphs);
             };
 
+  const opener = React.useRef<Element | null>(null);
+
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
       <DialogPrimitive.Portal>
@@ -559,6 +561,13 @@ function ImportDrawer({
             "border-l shadow-2xl",
             "data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:slide-out-to-right data-[state=open]:slide-in-from-right",
           )}
+          // The buttons that open the drawer are elsewhere, so the dialog cannot find its opener.
+          onOpenAutoFocus={() => { opener.current = document.activeElement; }}
+          onCloseAutoFocus={(event) => {
+            if (!(opener.current instanceof HTMLElement && opener.current.isConnected)) return;
+            event.preventDefault();
+            opener.current.focus();
+          }}
         >
           <div className="flex items-center gap-2 border-b px-4 py-3">
             <Upload className="size-4 text-primary" aria-hidden />
@@ -654,7 +663,7 @@ function ImportDrawer({
                 ) : (
                   <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
                 )}
-                <span>{feedback.message}</span>
+                <span className="min-w-0 [overflow-wrap:anywhere]">{feedback.message}</span>
               </p>
             )}
 
@@ -954,7 +963,7 @@ function WebFileRow({
           </span>
         )}
         {status?.kind === "error" && (
-          <span className="block text-destructive" data-file-error={name}>
+          <span className="block text-destructive [overflow-wrap:anywhere]" data-file-error={name}>
             {status.message}
           </span>
         )}
@@ -1041,7 +1050,7 @@ function NativeFilePane({
                     </span>
                   )}
                   {status?.kind === "error" && (
-                    <span className="block text-destructive">{status.message}</span>
+                    <span className="block text-destructive [overflow-wrap:anywhere]">{status.message}</span>
                   )}
                   {!status && (
                     <span className="block text-muted-foreground">

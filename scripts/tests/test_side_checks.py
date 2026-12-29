@@ -134,6 +134,13 @@ class ReadingTheChange(Folder):
         self.merge(lambda: self.write("docs/a.md"))
         self.assertFalse(self.plan().everything)
         self.assertTrue(self.plan(sha="0" * 40).everything)
+        # A repeated run names the new merge. GITHUB_SHA is still the original one.
+        self.set_env(REFRESHED_MERGE=self.git("rev-parse", "HEAD"))
+        self.assertEqual(self.plan(sha="0" * 40), side_checks.Plan(paths=("docs/a.md",)))
+        self.set_env(REFRESHED_MERGE="0" * 40)
+        self.assertTrue(self.plan().everything)
+        self.set_env(REFRESHED_MERGE="")
+        self.assertFalse(self.plan().everything, "a first run has no new merge")
         self.git("checkout", "-q", "change")
         self.assertTrue(self.plan().everything, "one parent")
 

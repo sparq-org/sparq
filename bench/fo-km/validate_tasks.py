@@ -27,7 +27,7 @@ def run(overlay_path, sparql):
     """Run pkg-query; return (stdout_data_rows, raw_count). stdout layout: header, ---, rows."""
     cmd = [
         "cargo", "run", "-q", "-p", "sparq-kb", "--features", "close",
-        "--bin", "pkg-query", "--",
+        "--bin", "pkg-query", "--", "--no-tree",
         "--extra-graph", overlay_path, "--close", "owl-rl", "--sparql", sparql,
     ]
     out = subprocess.run(cmd, capture_output=True, text=True)

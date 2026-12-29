@@ -203,6 +203,13 @@ fn temporal(f: &Function, x: &Cell, id: &Wire, live: &Bit) -> Result<Cell> {
     };
     Cell::choose(&ok, &result, &Cell::empty())
 }
+pub(super) fn wide_integer(x: &Cell, live: &Bit) -> Result<Bit> {
+    use ark_ff::Field;
+    let n = (live & x.is(INT)?).select(&x.value, &constant(0))?
+        * Fr::from(SCALE).inverse().expect("nonzero scale");
+    Ok(!integral::Integral::new(n)?.fits()?)
+}
+
 impl Database {
     // A missing variable is skipped. An exhausted COALESCE raises an
     // error. IF retains only the status of the branch it selected.
@@ -311,9 +318,23 @@ impl Database {
                     Expr::Term(Atom::Param(i)) => Some(text::needle(&self.needles, *i, &cells[1])?),
                     _ => Some(text::Needle::new(&cells[1], &row.live)?),
                 };
-                return text::call(f, &cells, needle, &row.live, &self.iri_scope());
+                return self.checked(
+                    ShortText,
+                    text::call(f, &cells, needle, &row.live, &self.iri_scope()),
+                );
             }
-            _ => return text::call(f, &cells, None, &row.live, &self.iri_scope()),
+            _ => {
+                if *f == Lang && self.conditions.contains(ShortText) {
+                    self.checked(
+                        ShortText,
+                        Wire::from(x.is(LONG)?).require_zero_when(&row.live),
+                    )?;
+                }
+                return self.checked(
+                    ShortText,
+                    text::call(f, &cells, None, &row.live, &self.iri_scope()),
+                );
+            }
         };
         boolean(Truth(x.bound()?, b))
     }

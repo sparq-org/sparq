@@ -50,6 +50,8 @@ unittest.addModuleCleanup(offline.stop)
 
 GATE_FILE = ci_fast_scope.ROOT / ".github/workflows/ci-fast.yml"
 MAIN_FILE = ci_fast_scope.ROOT / ".github/workflows/ci-main.yml"
+#: The other check of a pull request that tests current main when it is repeated.
+SIDE_FILE = ci_fast_scope.ROOT / ".github/workflows/docs-quality.yml"
 #: The per-job layout, which now lives in a file of its own.
 MAIN_JOBS = ["lint", "test", "test-zkrdf", "test-reason", "conformance",
              "evaluator-docs", "test-backing"]
@@ -117,6 +119,15 @@ def would_run(step: dict, values: dict[str, str]) -> bool:
 
 def gate_steps() -> list[dict]:
     return yaml.safe_load(GATE_FILE.read_text())["jobs"]["ci-fast"]["steps"]
+
+
+def side_steps() -> list[dict]:
+    return yaml.safe_load(SIDE_FILE.read_text())["jobs"]["quick-gates"]["steps"]
+
+
+def shared_test(name: str, *added: str) -> str:
+    """A script test with room between its ends, so that changes to both never conflict."""
+    return "\n".join([f"NAMES = [{name!r}]", *["#"] * 9, *added])
 
 
 def steps_that_run(values: dict[str, str]) -> list[str]:
@@ -245,6 +256,7 @@ class Plan(PlannerCase):
             "crates/sparq-mcp/src/lib.rs",
             "crates/sparq-merkle-suite/src/lib.rs",
             "crates/sparq-mpc/src/lib.rs",
+            "crates/sparq-n3-patch/src/lib.rs",
             "crates/sparq-parse/src/lib.rs",
             "crates/sparq-policy-wasm/src/lib.rs",
             "crates/sparq-policy/src/lib.rs",
@@ -376,12 +388,14 @@ class Plan(PlannerCase):
         its features unify over the whole build, which is checked after the merge."""
         self.make_merge("crates/engine/src/lib.rs", "crates/core/src/store.rs")
         listed = patch.object(ci_fast_scope, "_FULL_TIER", [("crates/core/**", "the substrate")])
-        with listed:
+        with listed, patch.object(ci_fast_scope, "WITNESSES", {"server", "leaf"}):
             p = self.plan()
+            scope = p.scope
             manifest = self.plan_for("crates/core/Cargo.toml")
         self.assertEqual(p.tier, "full")
         self.assertIn("the substrate", p.reason)
-        self.assertEqual(p.scope, ["core", "engine", "server"])  # full tests the CLOSURE
+        # The diff and the witnesses that depend on it: `leaf` doesn't.
+        self.assertEqual(scope, ["core", "engine", "server"])
         self.assertEqual((manifest.tier, manifest.changed), ("full", ["core"]))
         self.assertEqual(self.plan_for("crates/leaf/Cargo.toml").changed, ["leaf"])
 
@@ -393,7 +407,8 @@ class Plan(PlannerCase):
             '[[map]]\npattern = "notes/**"\ncrates = ["leaf"]\nreason = "x"\n')
         with patch.object(ci_fast_scope, "_FULL_TIER", [("crates/core/**", "the substrate")]):
             listed, other = self.plan_for("circuits/a.nr"), self.plan_for("notes/a.md")
-        self.assertEqual((listed.tier, listed.scope), ("full", ["core", "engine", "server"]))
+        self.assertEqual((listed.tier, listed.scope), ("full", ["core"]))
+        self.assertEqual(listed.affected, ["core", "engine", "server"])
         self.assertEqual((other.tier, other.scope), ("quick", ["leaf"]))
 
     def test_the_whole_set_attributes_a_path_as_a_narrow_plan_does(self):
@@ -772,15 +787,17 @@ class Plan(PlannerCase):
         self.assertEqual(sorted(read - set(written)), [])
 
     def test_each_tier_selects_exactly_what_it_says_it_does(self):
-        """No widening: the full tier is the changed crates plus the affected crates of
-        this check's own set, not the whole core set every time; quick is the changed
-        crates, with clippy still covering the closure within that set."""
+        """No widening: full tests the changed crates and the affected witnesses, and lints
+        the affected crates of this check's own set; quick is the changed crates, with
+        clippy still covering the closure within that set."""
         full = ci_fast_scope.outputs(ci_fast_scope.Plan(
-            "full", True, "", ["sparq-core"], ["sparq-core", "sparq-engine", "sparq-geo"]))
-        self.assertEqual(full["packages"], "-p sparq-core -p sparq-engine")
-        self.assertEqual(full["clippy"], "-p sparq-core -p sparq-engine")
+            "full", True, "", ["sparq-core"],
+            ["sparq-core", "sparq-engine", "sparq-geo", "sparq-lws-core", "sparq-solid"]))
+        self.assertEqual(full["packages"], "-p sparq-core -p sparq-solid")
+        self.assertEqual(full["clippy"], "-p sparq-core -p sparq-engine -p sparq-lws-core -p sparq-solid")
+        self.assertEqual(full["durable"], "false")
         self.assertEqual(full["filterset"],
-                         "(package(=sparq-core) + package(=sparq-engine)) and "
+                         "(package(=sparq-core) + package(=sparq-solid)) and "
                          f"not ({ci_fast_scope.slow_filterset()})")
         self.assertEqual(full["profile"], "ci")
         quick = ci_fast_scope.outputs(ci_fast_scope.Plan(
@@ -788,6 +805,12 @@ class Plan(PlannerCase):
         self.assertEqual((quick["packages"], quick["filterset"], quick["durable"]),
                          ("-p sparq-geo", "package(=sparq-geo)", "false"))
         self.assertEqual(quick["clippy"].split(), ["-p", "sparq-cli", "-p", "sparq-geo"])
+
+    def test_a_shared_input_or_an_uncertainty_still_tests_every_crate_of_the_set(self):
+        for plan in (self.plan_for("Cargo.toml"), ci_fast_scope.everything("why")):
+            with self.subTest(plan.reason):
+                built = set(ci_fast_scope.outputs(plan)["packages"].split()) - {"-p"}
+                self.assertLessEqual(ci_fast_scope.NEXTEST_TODAY, built)
 
     def test_the_filterset_selects_exactly_the_packages_the_command_line_builds(self):
         """MEASURED, nextest 0.9.108: `package(=X)` for a member the `-p` list leaves out
@@ -1045,7 +1068,7 @@ class Repeat(PlannerCase):
         self.assertEqual(values["features"], "")
         ran = self.assert_proofs(values, tested=(), linted=PROOF_STEPS)
         for step in ("Tests (nextest)", "Doctests (nextest does not run these)",
-                     "Verify unsafe register and count ratchet", "The selection's own guards",
+                     "Match unsafe sites to register rows and report counts", "The selection's own guards",
                      "Every out-of-crate test input is declared", "Run conformance suite",
                      "Enforce ratchet (pass+divergence count must not regress)",
                      "clippy (deny warnings, LWS server without the SAML suite)"):
@@ -1164,6 +1187,17 @@ class WorkspaceFacts(unittest.TestCase):
         self.assertEqual(sorted(self.members), sorted(listed))
         self.assertEqual([d for d, name in self.members.items() if d != f"crates/{name}"], [])
 
+    def test_every_dependent_a_full_run_only_lints_is_tested_on_main(self):
+        """The full tier leaves these to ci-main.yml, so that file must name them all."""
+        workspace = ci_select.parse_workspace(ci_select.load_metadata(None, str(ci_fast_scope.ROOT)))
+        self.assertLessEqual(ci_fast_scope.WITNESSES, ci_fast_scope.NEXTEST_TODAY)
+        for witness in ci_fast_scope.WITNESSES:
+            self.assertIn(witness, ci_select.reverse_closure("sparq-core", workspace.reverse_adj))
+        main = (ci_fast_scope.ROOT / ".github/workflows/ci-main.yml").read_text()
+        for crate in sorted(ci_fast_scope.NEXTEST_TODAY | ci_fast_scope.DEDICATED - {"sparq-zk-exact"}):
+            with self.subTest(crate):
+                self.assertRegex(main, rf"-p {crate}(?![\w-])")
+
     def test_no_change_to_a_member_can_shrink_what_runs_for_it(self):
         """B1, over every member: a README, a manifest or the lock beside a source change
         never takes that crate out of clippy or out of the tests."""
@@ -1269,6 +1303,8 @@ class ConditionReader(unittest.TestCase):
 class Rerun(unittest.TestCase):
     """Run the actual steps from a depth-two checkout of the old merge."""
 
+    steps = staticmethod(gate_steps)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -1276,10 +1312,12 @@ class Rerun(unittest.TestCase):
         self.origin, self.repo = self.tmp / "origin", self.tmp / "checkout"
         self.origin.mkdir()
         self.out = self.tmp / "output"
-        _, self.refresh, self.plan = gate_steps()[:3]
+        _, self.refresh, self.plan = self.steps()[:3]
         self.git("init", "-qb", "main")
         for rel in ("scripts/ci_fast_scope.py", "scripts/ci_select.py", ".config/nextest.toml",
                     "ci/path-ownership.toml", ".github/workflows/ci-fast.yml",
+                    "scripts/ci-refresh-merge.sh", "scripts/side_checks.py",
+                    "scripts/lib/__init__.py", "scripts/lib/post_merge.py",
                     "crates/sparq-core/Cargo.toml"):  # the planner needs one member
             target = self.origin / rel
             target.parent.mkdir(exist_ok=True, parents=True)
@@ -1357,7 +1395,9 @@ exit "$API_STATUS"
         self.assertEqual(self.git("status", "--porcelain", here=True), "")
         self.assertEqual((self.repo / "new").read_text(), "34\n")
         self.assertEqual((self.repo / "note.md").read_text(), "reviewed\n")
-        planned = self.step(self.plan, REFRESHED_MERGE=merge)
+        self.assert_planned(self.step(self.plan, REFRESHED_MERGE=merge), newest)
+
+    def assert_planned(self, planned, newest):
         self.assertEqual(planned.returncode, 0, planned.stderr)
         self.assertIn(f"planning with scripts/ci_fast_scope.py from {newest}", planned.stdout)
         self.assertIn("tier=none", self.out.read_text().splitlines())
@@ -1398,6 +1438,29 @@ exit "$API_STATUS"
                     self.assertIn(reason, result.stdout.splitlines())
                 self.assertEqual(requests.read_text().splitlines(), expected)
 
+    def shared_test_passes(self):
+        return subprocess.run([sys.executable, "scripts/shared.py"], cwd=self.repo,
+                              capture_output=True).returncode == 0
+
+    def test_a_name_that_main_changed_in_a_file_of_the_pull_request_fails_the_rerun_only(self):
+        """The real case: both are green alone, Git sees no conflict, and together they fail."""
+        self.commit("scripts/shared.py", shared_test("old name"))
+        self.checkout("scripts/shared.py", shared_test("old name", 'assert "old name" in NAMES'))
+        self.commit("scripts/shared.py", shared_test("new name"))
+        self.assertTrue(self.shared_test_passes(), "the original merge is green")
+        result = self.step(self.refresh)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.shared_test_passes())
+
+    def test_a_rerun_after_the_fix_of_main_passes(self):
+        self.commit("scripts/shared.py", shared_test("new name", 'assert "old name" in NAMES'))
+        self.checkout()
+        self.assertFalse(self.shared_test_passes(), "main broke the original merge")
+        self.commit("scripts/shared.py", shared_test("new name", 'assert "new name" in NAMES'))
+        result = self.step(self.refresh)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.shared_test_passes())
+
     def test_conflict_is_a_failed_step(self):
         self.checkout()
         self.commit("note.md", "different change to the same line")
@@ -1423,6 +1486,21 @@ exit "$API_STATUS"
         self.git("branch", "-m", "away")
         self.assertNotEqual(self.step(self.refresh).returncode, 0)
         self.assertEqual(self.out.read_text(), "")
+
+
+class SideRerun(Rerun):
+    """The same over the steps of docs-quality.yml, whose plan is that of side_checks.py."""
+
+    steps = staticmethod(side_steps)
+    test_base_planner_reads_the_run_and_reports_the_first_success = None
+
+    def assert_planned(self, planned, newest):
+        self.assertEqual(planned.returncode, 0, planned.stderr)
+        self.assertIn("1 changed path(s); sets: docs", planned.stdout)
+        plan = json.loads((self.tmp / "side-checks.json").read_text())
+        self.assertEqual(plan, {"everything": "", "paths": ["note.md"], "deletes": False})
+        # Without the new merge the plan cannot know what the pull request changes.
+        self.assertIn("Everything runs", self.step(self.plan).stdout)
 
 
 class Wiring(unittest.TestCase):
@@ -1470,6 +1548,24 @@ class Wiring(unittest.TestCase):
                           if "GH_TOKEN" in s.get("env", {})], ["plan"])
         for scope in (self.workflow, self.gate):
             self.assertNotIn("GH_TOKEN", scope.get("env", {}))
+
+    def test_docs_quality_refreshes_with_the_same_step(self):
+        checkout, refresh, scope = side_steps()[:3]
+        self.assertRegex(checkout["uses"], r"^actions/checkout@[0-9a-f]{40}$")
+        self.assertEqual(checkout["with"], {"persist-credentials": False, "fetch-depth": 2})
+        self.assertEqual(refresh, self.gate["steps"][1])
+        self.assertEqual(refresh["run"], "bash scripts/ci-refresh-merge.sh")
+        self.assertEqual(scope["id"], "scope")
+        self.assertEqual(scope["env"], {"REFRESHED_MERGE": "${{ steps.refresh.outputs.merge }}"})
+
+    def test_the_merge_queue_knows_the_step_and_the_jobs_by_their_names(self):
+        folder = ci_fast_scope.ROOT / "scripts/merge"
+        with patch.object(sys, "path", [str(folder), *sys.path]):
+            queue = runpy.run_path(str(folder / "merge_queue.py"))
+        jobs = yaml.safe_load(SIDE_FILE.read_text())["jobs"]
+        self.assertEqual(queue["REFRESH"], self.gate["steps"][1]["name"])
+        self.assertEqual(queue["JOBS"], {"ci-fast": self.gate["name"],
+                                         "docs-quality": jobs["quick-gates"]["name"]})
 
     def test_each_file_is_reached_by_its_own_events_only(self):
         gate = self.workflow.get("on", self.workflow.get(True))
@@ -1789,7 +1885,11 @@ class Wiring(unittest.TestCase):
         self.assertIn("scripts/ci_fast_scope.py", scripts)      # the derivation found work
         self.assertIn("scripts/lib/fetch-retry.sh", scripts)    # ...transitively, too
         self.assertIn("scripts/check-nextest-slow-list.py", scripts)
+        self.assertIn("scripts/ci-refresh-merge.sh", scripts)
         for script, step in sorted(scripts.items()):
+            if step == self.gate["steps"][1]["name"]:
+                # No first attempt refreshes. The guards run this script (see Rerun).
+                step = "The selection's own guards"
             with self.subTest(script):
                 with patch.object(ci_fast_scope, "_diff", lambda *_: ("base", [script])), \
                         patch.dict(os.environ, {"GITHUB_EVENT_NAME": "pull_request",
@@ -1966,10 +2066,10 @@ class Wiring(unittest.TestCase):
         self.assertTrue(would_run(step, values))
 
     def test_the_full_differential_grid_runs_after_the_merge_and_not_before(self):
-        """The engine's id-fold differential walks every PAIR of its three axes by
-        default and the three-way corners only when this is set. The required check's
-        budget is the reason it is unset there — on BOTH tiers, which
-        docs/branch-protection.md records; every run after a merge sets it."""
+        """The largest differentials run a sample of their expensive cases by default and
+        all of them only when this is set. The required check's budget is the reason it is
+        unset there — on BOTH tiers, which docs/branch-protection.md records; every run
+        after a merge sets it."""
         flag = "SPARQ_FULL_DIFFERENTIALS"
         self.assertNotIn(flag, self.text, "the pull-request check must not pay for the corners")
         for path in (MAIN_FILE, ci_fast_scope.ROOT / ".github/workflows/ci.yml"):

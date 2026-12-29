@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
+  `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
+  EL property chain restrictions. It reports violations with source triple indices,
+  including the first missing range per chain. Profiles share bounded messages and
+  group repeated findings per axiom. Exhausting the EL range budget leaves membership
+  undecided unless a violation is known. The RDF mapping accepts OWL 1 data range
+  enumerations and distinguishes ontology property targets from ontology headers.
+  Both W3C profile tag directions use this check.
+  ALCH reasoner routing is unchanged.
+- **Indexed GeoSPARQL joins** use an installed spatial provider for common-point
+  relations and bounded metric distances between disconnected groups. The provider
+  bounds its tree walk by the target layer size. If the provider declines after
+  evaluation, the join reuses the groups it already scanned. Mandatory
+  filters can prune rows as soon as their variables are bound. The exact
+  spatial predicate checks surviving candidates, including pairs with
+  unindexed values.
+  `GeoIndex::build_with_predicates` lets layers keep their own serialization
+  predicates. Existing providers can decline the new operation by default (#2756).
+
 - **OWL 2 QL query rewriting** is available in workspace builds of `sparq-cli` with
   `--features ql`. Use `query <file> <format> --reason ql '<sparql>'` for conjunctive
   SELECT and ASK queries, including unions. The CLI checks consistency and runs the
@@ -16,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DataFacts` to prune impossible or redundant disjuncts and inspect the counts.
   QL requires another atom on each `owl:Thing` subject in its branch, ignores annotation-only
   domain, range and subproperty axioms, and skips axioms using ambiguous restrictions.
+  A declared object or datatype subproperty of an annotation-only property now
+  counts as a skipped axiom and triggers the CLI note.
   Rewriting stops at 100,000 distinct CQs per query. Indexed consistency checks apply
   that limit separately to each violation query.
 
@@ -57,6 +78,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Workspace Rust callers** now use `p256` 0.14. The JOSE, SAML and SSI helpers
+  in `sparq-lws-authn` and its suites use `p256::PublicKey`. The ECDSA helpers in
+  `sparq-vc` and `sparq-zk-answers` use `p256::ecdsa::VerifyingKey` and
+  `p256::ecdsa::SigningKey` respectively. These crates are unpublished. Existing
+  keys, signatures and proofs keep their byte formats.
+  `sparq_lws_authn::jose::sign_es256` takes a `p256::ecdsa::SigningKey` and
+  produces the same deterministic signature as `EcKey::sign`.
 - **sparq-reason** now shares one id-level rules kernel across the opt-in
   `compiled-rules`, `datalog` and `rif-core` features. RIF-Core evaluates ordinary
   rules directly and reuses N3's fast path for transitive rules. Newly derived
@@ -68,6 +96,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matching circuit crates. Some of the versions used before are yanked from crates.io. The guest images
   have new identities, the backend identifiers of the zkVM methods name 3.2.0, and `r0vm` 3.2.0 is
   required. Receipts made with an earlier version no longer verify and have to be made again.
+- **Solid server and credentials:** `sparq-lws-core`, the `vc-api` feature of `sparq-vc` and the
+  `vc-bridge` feature of `sparq-zk` convert JSON-LD to RDF with `sparq-jsonld`, like every `Graph`
+  loader, instead of `oxjsonld`. Documents give the same RDF as before, except where that parser
+  departed from JSON-LD 1.1.
+  - **Signatures:** the RDF of some numbers changes, so a signature that sparq made over one no
+    longer verifies, while one made as the specification says now does. A number that is not whole,
+    is 10^21 or more or is typed `xsd:double` is now rounded to a 64-bit float and written with up to
+    15 digits after the point, as JSON-LD requires. That changes some short ones too: `8.2` becomes
+    `8.199999999999999E0`. Whole numbers from 10^20 up to 10^21 are written out in full, as an
+    `xsd:integer` unless they have another type. The members of a JSON literal are sorted by UTF-16
+    code units, which matters only for keys with characters above U+FFFF next to others from U+E000.
+    Issue such credentials again.
+  - **Solid access control: check stored access documents in JSON-LD before you upgrade**, and
+    the group documents that they name. An ACL that is refused now grants nothing, its owner's access
+    included, and a group document that is refused has no members. One that JSON-LD 1.1 reads
+    differently can grant more or less than before. In particular, `acl:origin` is no longer
+    `http://www.w3.org/ns/auth/acl#origin` when the context defines `acl` as an object without
+    `"@prefix": true`, and a rule without that property applies to every origin.
+  - **Solid documents, now refused:** an object with the same key twice, a node with two different
+    `@index` values, a term that maps to no IRI, a number too large for a 64-bit float, an
+    `@included` value that is not a node, a relative `@vocab` without a base, a `null` context after
+    a protected one, and some `@reverse` values. The nesting limit is about 125 levels instead of 128.
+  - **Solid documents, now read differently:** compact IRIs whose prefix is a term that is no prefix,
+    `.` and `..` segments in an `@base` or after `//`, `@type` maps with relative keys or scoped
+    contexts, an `@id` that is a term mapped to `null` or looks like a keyword, statements below a key
+    that maps to no IRI, and the numbers above. An invalid `@base` no
+    longer refuses the document, and an invalid blank node label no longer drops its statements.
+  - Reading a stored JSON-LD document in another format can list its statements in another order.
+- **sparq-jsonld:** the number `-0.0` typed as `xsd:double` becomes `0.0E0`, as the specification says.
+  `untrusted::check_unique_keys` refuses a JSON text with a repeated key, and `quads::to_quads`
+  (feature `oxrdf`, off by default) converts a document to `oxrdf` quads.
 - **sparq-server:** paused clients no longer keep superseded store generations in memory
   indefinitely while the store is being written. Materialised results release their generation
   before sending. A streamed JSON SELECT buffers a bounded remainder; if a larger one's client
@@ -127,8 +186,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Python:** `repr()` of a triple term is now `Term(<<( s p o )>>)` instead of the bare
   `Term(s p o)`, and carriage returns in literals are escaped.
 
+- **sparq-wasm, @sparq-org/sparq:** `Store.parseShaclCompact` uses the strict parser of
+  `sparq-shaclc`, which is generated from a grammar. It also reads the RDF 1.2 additions
+  (triple terms, `@en--ltr`, `TripleTerm`, `reifierShape`) and predeclares `owl:`. Names
+  that the grammar does not allow, such as `ex:-a` or `ex:%2`, are now errors, and so is a
+  `base` that is not an absolute IRI. Blank nodes are labelled `b0`, `b1`, … in every result,
+  so the text of two results can no longer be joined into one document. A minimum count below
+  zero, or a zero written `+0` or `00`, states no `sh:minCount`. The point directly after an
+  integer ends the constraint and is no longer read as part of a decimal. An ill-formed language tag
+  such as `@e` is an error, where it used to give Turtle that could not be loaded. Error
+  messages differ and still name the line. (#3709)
+
+### Deprecated
+
+- **sparq-shacl:** `parse_scs` and `parse_scs_to_graph` (`scs::parse`,
+  `scs::parse_to_graph`; feature `scs`). Use `parse_strict` of `sparq-shaclc` and
+  `graph_from_triples`. They stay for one more release. (#3709)
+
 ### Fixed
 
+- **sparq-reason (N3):** `log:notEqualTo` no longer holds between a universal variable of
+  the document and a term that one of its values equals. A rule filtered by it could
+  conclude a universal statement that also covered the excluded value. Such a filter is
+  undecided, and no `log:notIncludes`, `log:forAllIn` or `log:collectAllIn` holds because
+  of it. (#7733)
 - **sparq-core:** saving or building a store over an earlier one removes its write-ahead
   logs, so the next open does not replay old records over the new data.
 
