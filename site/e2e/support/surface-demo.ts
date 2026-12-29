@@ -24,9 +24,9 @@ export const test = base.extend<{ consoleErrors: void }>({
 });
 
 /**
- * Skip the spec when the bundle its demo loads was not built, as on the light PR lane. `path` is
- * relative to public/wasm/. The nightly a11y-sweep job builds every bundle named here, so each
- * spec runs there; test/e2e-bundle-lanes.test.mjs holds that job to it.
+ * Skip the spec when the bundle its demo loads was not built; site-e2e.yml builds only the main
+ * one. `path` is relative to public/wasm/. The nightly a11y-sweep job builds every bundle named
+ * here, so each spec runs there; test/e2e-bundle-lanes.test.mjs holds that job to it.
  */
 export function requiresBundle(path: string): void {
   const file = fileURLToPath(new URL(`../../public/wasm/${path}`, import.meta.url));

@@ -70,7 +70,7 @@ if (SPARQ_VR && !existsSync("/ms-playwright") && !process.env.SPARQ_VR_ALLOW_HOS
 //     console exist to catch, so those specs run on this export as well.
 const SPARQ_E2E_EXPORT = !!process.env.SPARQ_E2E_EXPORT;
 const CONSOLE_SPECS =
-  /(capabilities-smoke|download-app|download-page|home-smoke|react-compiler-regressions|shacl-rerun-regression|shacl-validator|specs-smoke|surface-sweep)\.spec\.ts$/;
+  /(capabilities-smoke|data-formats|download-app|download-page|full-text|genai|geosparql|home-smoke|http-server|inference|javascript-wasm|mpc|react-compiler-regressions|shacl-rerun-regression|shacl-validator|showcase-mpc-100k|showcase-solid-pairs|specs-smoke|streaming-rsp|surface-sweep|vector)\.spec\.ts$/;
 
 const PORT = Number(process.env.PORT ?? 3210);
 // basePath "/sparq" (next.config.ts) prefixes every route, so the demo lives under it.
