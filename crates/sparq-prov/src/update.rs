@@ -344,18 +344,17 @@ fn terms_to_triple(terms: &[Term; 3]) -> Option<Triple> {
     })
 }
 
-/// A coarse, allocation-free operation-kind label for the activity's `rdfs:label`.
+/// A coarse operation-kind label for the activity's `rdfs:label`.
 ///
 /// Looks at the leading keyword(s) of the (uppercased-insensitive) update text. A
 /// multi-operation body (or one we don't special-case) is labelled `"SPARQL UPDATE"`.
 /// This is a human-facing annotation only — lineage correctness rests on the resolved
 /// effect log, not this string.
 fn kind_label(sparql: &str) -> &'static str {
-    // Strip leading PREFIX/BASE declarations + whitespace to reach the first operation.
-    let body = strip_prologue(sparql);
-    let upper = body.trim_start().to_ascii_uppercase();
+    let upper = sparql.to_ascii_uppercase();
+    let upper = strip_prologue(&upper);
     // Detect a multi-op body conservatively: more than one top-level operation keyword.
-    if is_multi_op(&upper) {
+    if is_multi_op(upper) {
         return "SPARQL UPDATE";
     }
     if upper.starts_with("INSERT DATA") {
@@ -377,23 +376,19 @@ fn kind_label(sparql: &str) -> &'static str {
     }
 }
 
-/// Drop leading `PREFIX …` / `BASE …` declarations so [`kind_label`] sees the first
-/// operation keyword. Operates line-by-line on a best-effort basis (kind is cosmetic).
-fn strip_prologue(sparql: &str) -> &str {
-    let mut rest = sparql.trim_start();
+/// Skip declarations and comments before an operation in uppercased update text.
+fn strip_prologue(mut rest: &str) -> &str {
     loop {
-        let up = rest.to_ascii_uppercase();
-        let decl = if up.starts_with("PREFIX") {
-            // PREFIX ns: <iri> — skip to past the closing '>'.
-            rest.find('>').map(|i| i + 1)
-        } else if up.starts_with("BASE") {
-            rest.find('>').map(|i| i + 1)
+        rest = rest.trim_start();
+        if rest.starts_with('#') {
+            rest = rest.split_once(['\r', '\n']).map_or("", |(_, tail)| tail);
+        } else if rest.starts_with("PREFIX") || rest.starts_with("BASE") {
+            let Some((_, tail)) = rest.split_once('>') else {
+                return rest;
+            };
+            rest = tail;
         } else {
-            None
-        };
-        match decl {
-            Some(i) if i <= rest.len() => rest = rest[i..].trim_start(),
-            _ => return rest,
+            return rest;
         }
     }
 }
@@ -447,8 +442,8 @@ fn has_top_level_semicolon(upper: &str) -> bool {
             b'\'' if !dq && !iri => sq = !sq,
             b'{' if !iri && !dq && !sq => brace += 1,
             b'}' if !iri && !dq && !sq => brace -= 1,
-            b';' if brace == 0 && !iri && !dq && !sq && !upper[i + 1..].trim().is_empty() => {
-                return true;
+            b';' if brace == 0 && !iri && !dq && !sq => {
+                return !strip_prologue(&upper[i + 1..]).is_empty();
             }
             _ => {}
         }
@@ -1072,8 +1067,17 @@ mod tests {
         );
     }
 
-    /// A trailing top-level `;` with nothing after it is NOT a multi-op body — `is_multi_op`
-    /// returns false for a single operation that merely ends in a separator.
+    #[test]
+    fn kind_label_ignores_a_trailing_prologue() {
+        let body = "INSERT DATA { <urn:s> <urn:p> 1 } ; PREFIX x: <urn:x:>";
+        assert_eq!(kind_label(body), "INSERT DATA");
+        assert_eq!(
+            kind_label(&format!("{body} # next\nbase <http://e/>")),
+            "INSERT DATA"
+        );
+        assert_eq!(kind_label(&format!("{body} CLEAR ALL")), "SPARQL UPDATE");
+    }
+
     #[test]
     fn kind_label_trailing_semicolon_is_single_op() {
         assert_eq!(

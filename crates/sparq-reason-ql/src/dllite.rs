@@ -78,6 +78,22 @@ const OWL_CHARACTERISTIC_TYPES: &[&str] = &[
     "IrreflexiveProperty",
 ];
 
+/// The built-in properties that hold between everything, and those that hold of nothing.
+const TOP_ROLES: [&str; 2] = ["topObjectProperty", "topDataProperty"];
+const BOTTOM_ROLES: [&str; 2] = ["bottomObjectProperty", "bottomDataProperty"];
+
+/// Whether an IRI names a datatype of the OWL 2 datatype map or `rdfs:Literal`.
+fn is_datatype(iri: &str) -> bool {
+    iri.starts_with("http://www.w3.org/2001/XMLSchema#")
+        || iri.strip_prefix(RDFS) == Some("Literal")
+        || iri
+            .strip_prefix(OWL)
+            .is_some_and(|n| matches!(n, "real" | "rational"))
+        || iri
+            .strip_prefix("http://www.w3.org/1999/02/22-rdf-syntax-ns#")
+            .is_some_and(|n| matches!(n, "langString" | "PlainLiteral" | "XMLLiteral"))
+}
+
 /// OWL 2 QL-legal `rdf:type` objects — entity-kind declarations that are metadata, not axioms.
 /// These are silently ignored (not counted in any tally). A purely QL-legal TBox that carries
 /// only these declarations (plus the recognised schema predicates) still yields
@@ -206,7 +222,8 @@ pub struct TBox {
     /// Count of axioms that used a construct OUTSIDE DL-Lite_R (and were therefore IGNORED for
     /// rewriting): qualified existentials, unionOf/intersection on the wrong side, cardinality,
     /// nominals, datatype constructs, `owl:equivalentClass` / `owl:equivalentProperty` with a
-    /// complex-expression object (not a named class/property), … Surfaced so a caller can report
+    /// complex-expression object (not a named class/property), an axiom about every individual
+    /// (`owl:Thing` or a top property on the left), an individual with an anonymous type, … Surfaced so a caller can report
     /// "n axioms outside the QL fragment were ignored". Never counts annotation triples or
     /// restriction sub-predicate triples (those are silently ignored as expected). See also
     /// `consistency_relevant` and `unrecognised_schema`.
@@ -217,7 +234,8 @@ pub struct TBox {
     /// a complement blank node shared by two subClassOf triples counts TWICE and its defining
     /// `owl:complementOf` triple counts zero), and one per `owl:complementOf` triple that does
     /// NOT define a consumed complement node (a named-subject `A owl:complementOf B`, an orphan,
-    /// or a malformed complement blank node). These do NOT contribute to the certain-answer
+    /// or a malformed complement blank node). `owl:Nothing` and the bottom properties count one
+    /// each if the graph mentions them, because each is disjoint with itself. A datatype as a range counts one, uncaptured. These do NOT contribute to the certain-answer
     /// rewriting but ARE consistency-relevant. The REWRITER never applies them;
     /// a non-zero count signals that the UCQ answers may under-approximate the certain answers
     /// when the KB is inconsistent (an inconsistent KB certain-answers everything) — unless the
@@ -474,7 +492,10 @@ impl TBox {
                         }
                         // else: non-owl/rdfs object (custom class or rdf: vocab) — ignore.
                     }
-                    // Literal or blank-node rdf:type objects are not TBox targets — ignore.
+                    // OWL 2 QL asserts named classes only, so an anonymous type is not applied.
+                    if matches!(&t.object, Term::BlankNode(_)) {
+                        tbox.skipped += 1;
+                    }
                 }
                 _ => {
                     // Not a TBox-shaping predicate recognised above. If the predicate is in the
@@ -489,7 +510,101 @@ impl TBox {
                 }
             }
         }
+        tbox.account_for_built_ins(triples);
         tbox
+    }
+
+    /// The rest of the TBox reads `owl:Thing`, `owl:Nothing` and the top and bottom properties
+    /// as ordinary names. This adds what they mean, or counts the axioms where a rewriting
+    /// cannot express it.
+    ///
+    /// `owl:Nothing` and the bottom properties are empty: `⊥ ⊑ ¬⊥` says so, and every
+    /// inclusion into them then rewrites to a violation. `owl:Thing` and the existentials of
+    /// the top properties hold of everything: `B ⊑ ¬⊤` is `B ⊑ ¬B`, and an axiom about all
+    /// individuals is counted as skipped, although its inclusion stays for asserted types.
+    fn account_for_built_ins(&mut self, triples: &[Triple]) {
+        let universal_role = |r: &Role| {
+            r.iri
+                .strip_prefix(OWL)
+                .is_some_and(|n| TOP_ROLES.contains(&n))
+        };
+        let universal = |b: &Basic| match b {
+            Basic::Class(c) => c.strip_prefix(OWL) == Some("Thing"),
+            Basic::Exists(r) => universal_role(r),
+        };
+        for ni in std::mem::take(&mut self.neg_incl) {
+            let ni = match ni {
+                NegativeInclusion::Concept(b, top) | NegativeInclusion::Concept(top, b)
+                    if universal(&top) =>
+                {
+                    Some(b)
+                        .filter(|b| !universal(b))
+                        .map(|b| NegativeInclusion::Concept(b.clone(), b))
+                }
+                NegativeInclusion::Role(r, top) | NegativeInclusion::Role(top, r)
+                    if universal_role(&top) =>
+                {
+                    Some(r)
+                        .filter(|r| !universal_role(r))
+                        .map(|r| NegativeInclusion::Role(r.clone(), r))
+                }
+                ni => Some(ni),
+            };
+            match ni {
+                Some(ni) => self.neg_incl.push(ni),
+                None => self.consistency_uncaptured += 1,
+            }
+        }
+        // Whether literals are in the range of their property is not checked.
+        let datatype_ranges = self
+            .concept_incl
+            .iter()
+            .filter(|i| is_datatype(&i.sup))
+            .count();
+        self.consistency_relevant += datatype_ranges;
+        self.consistency_uncaptured += datatype_ranges;
+
+        let trivial = |sup: &str| sup.strip_prefix(OWL) == Some("Thing");
+        self.skipped += self
+            .concept_incl
+            .iter()
+            .filter(|i| universal(&i.sub) && !trivial(&i.sup))
+            .count();
+        self.skipped += self
+            .exists_super
+            .iter()
+            .filter(|(sub, role)| universal(sub) && !universal_role(role))
+            .count();
+        self.skipped += self
+            .role_incl
+            .iter()
+            .filter(|(sub, sup)| universal_role(sub) && !universal_role(sup))
+            .count();
+
+        let mentioned = |iri: &str| {
+            triples.iter().any(|t| {
+                t.predicate.as_str() == iri
+                    || matches!(&t.subject, NamedOrBlankNode::NamedNode(s) if s.as_str() == iri)
+                    || matches!(&t.object, Term::NamedNode(o) if o.as_str() == iri)
+            })
+        };
+        let nothing = format!("{OWL}Nothing");
+        let mut empty = Vec::new();
+        if mentioned(&nothing) {
+            empty.push(Basic::Class(nothing));
+        }
+        for local in BOTTOM_ROLES {
+            let iri = format!("{OWL}{local}");
+            if mentioned(&iri) {
+                empty.push(Basic::Exists(Role::named(iri)));
+            }
+        }
+        self.consistency_relevant += empty.len();
+        self.neg_incl.extend(
+            empty
+                .into_iter()
+                .map(|b| NegativeInclusion::Concept(b.clone(), b)),
+        );
     }
 
     /// Returns `true` if and only if `self.skipped == 0 && self.unrecognised_schema == 0`.

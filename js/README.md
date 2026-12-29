@@ -23,7 +23,10 @@ tracks the lean Cargo build separately.
   blocks, `DELETE/INSERT … WHERE` with graph templates, `CLEAR`/`DROP`/
   `CREATE`/`ADD`/`COPY`/`MOVE`), applied in place through the engine's delta
   overlay — O(batch), no index rebuild — plus quad-level `applyDelta` /
-  `addQuads` / `removeQuads`.
+  `addQuads` / `removeQuads`. `compact()` reclaims what deletes leave behind.
+- Streaming ingest: `fromStream(response.body, format)` parses Turtle, TriG,
+  N-Triples or N-Quads as the bytes arrive, without holding the document.
+- Framed JSON-LD output: `serializeFramed(frame)`.
 - RDF/JS Query streaming: `await queryBindings()` returns a Query-spec
   `ResultStream<Bindings>` with `data` / `end` / `error` events and pull
   backpressure (`read()`, plus `pause()` / `resume()`). The lower-level
@@ -230,6 +233,10 @@ ds.match(null, null, null, DF.namedNode('http://ex/g')); // graph-aware lookup
 // Compressed ingest: .nt.zst (multi-frame OK) / .ttl.gz, codec sniffed by magic
 const fromZst = await SparqStore.fromCompressed(zstBytes, 'ntriples');
 
+// Streaming ingest: parse a fetch body as it arrives
+const response = await fetch('https://example.org/data.ttl');
+const streamed = await SparqStore.fromStream(response.body, 'turtle', { baseIri: response.url });
+
 // Memory-constrained devices: block-compressed index
 const compact = await SparqStore.fromString(bigTurtle, 'turtle', { compressed: true });
 compact.heapBytes(); // rough wasm-side footprint
@@ -416,7 +423,7 @@ verified warm-up from `GET /dictionary/{dict-id}` for the *next* request.
   also address bnodes by label (unlike SPARQL `DELETE DATA`).
 - `update()` and `applyDelta()` mutate in place through the engine's delta
   overlay (append-only dictionary growth; deletes are overlay tombstones until
-  the wasm store is reloaded).
+  `compact()` or a reload).
 - Browsers silently truncate **multi-member gzip** to the first member —
   `fromCompressed` uses `node:zlib` in Node (which loops members) and
   `DecompressionStream` in the browser (single-member only); multi-frame

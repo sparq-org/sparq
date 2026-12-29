@@ -73,7 +73,8 @@ view; `--features trust-graph-did` forwards the DID issuer-key binding (`sq-pfae
   chain as a minimal W3C PROV-O graph (`prov:actedOnBehalfOf` per hop, human/AI principal, effective grant as `auth:*` RDF).
 - **DID issuer-key binding** (`did`, **opt-in `did` feature**, `sq-pfae.3`) — a rule may name its issuer by
   `trust:issuerDid` instead of `trust:issuerKey` hex (`DidKeyResolver` decodes `did:key` offline; `DidWebResolver`
-  reads `did:web` via a **pluggable** fetcher). **Narrows** the forgery vector D′ (no absolute anchor).
+  reads `did:web` via a **pluggable** fetcher). **Breaking:** a `did:web` value must name the verification method by
+  fragment, the document must list it for assertions, and `DidResolver` implementations provide `resolve_method`. **Narrows** the forgery vector D′ (no absolute anchor).
 - **Security properties** (`secprop` / `admissibility`, **opt-in `secprop-vocab` / `secprop-admissibility`**, `sq-5oru9` / `sq-ufsi9`) — the sparq **`sec-prop:` extension**
   ([`secprop-ext.ttl`](../sparq-secprop-vocab/ontologies/secprop-ext.ttl), owned by the dependency-free [`sparq-secprop-vocab`](../sparq-secprop-vocab) leaf since [#3705](https://github.com/sparq-org/sparq/issues/3705); proof-system dimensions + the **assurance / audit-status axis** the vendored ontology lacks) and the §4.3 ODRL → admissible-proof-set reduction as a RUNNABLE N3 ruleset on `sparq-reason` (Rust **default-deny**). Reasons over ANNOTATIONS, not crypto (`sq-qhy4`). Three VENDORED dimension IRIs used as `secx:property` values (`SEC_PROP_POST_QUANTUM_FORGERY` / `_SNOOPING` / `SEC_PROP_SIGNATURE_TYPE_LEAKAGE`) are re-asserted verbatim as `sec-prop:SecurityProperty` subjects and listed in `ALL_SECPROP_IRIS` ([#3441](https://github.com/sparq-org/sparq/issues/3441)).
 - **`trustx:` certification-scope vocabulary** (`framework_vocab`, **opt-in `framework-vocab`**, `sq-6syab.2` / [#1592](https://github.com/sparq-org/sparq/issues/1592)) —

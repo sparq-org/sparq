@@ -1193,8 +1193,13 @@ leftOperands; reduced by `sparq-trust` `admissibility` / `admit`):
   `odrl:profile <https://sparq.dev/ns/odrl-secprop-profile#>`.
 + Each such left-operand carries exactly one `secx:overDimension` fact identifying the
   property dimension it constrains.
-+ Only the operator `odrl:gteq` is given a reduction; a constraint using any other operator
-  #strong[MUST] be treated as *unsatisfied* — which denies.
++ A `secx:requires…` constraint is reduced with the operator `odrl:gteq` only; a constraint
+  using any other operator #strong[MUST] be treated as *unsatisfied* — which denies. So
+  #strong[MUST] a constraint with more than one left operand, operator or right operand.
++ `secx:forbidsAssumption odrl:eq X` asks that the method does not rest on assumption `X`. It is
+  satisfied only if the method's annotations state `secx:doesNotAssume X` and none of them records
+  `secx:assumption X`. A method that is silent about `X` #strong[MUST] be treated as not satisfying
+  it. No current sparq zkSPARQL method makes such a statement.
 + A method is admissible only if it satisfies *every* constraint of the policy
   (default-deny).
 + In the fail-closed pre-check gate (`admit_with_precheck`), the outcomes are `Admitted`,

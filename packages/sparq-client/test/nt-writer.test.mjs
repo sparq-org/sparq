@@ -215,6 +215,31 @@ test("matchQuads / countQuads accept only a single N-Triples term per position",
   assert.equal(seen.length, 14);
 });
 
+test("matchQuads returns whole quads, constants included", () => {
+  const uri = (value) => ({ type: "uri", value });
+  const rows = (...bindings) => ({ query: () => JSON.stringify({ results: { bindings } }) });
+  assert.deepEqual(
+    matchQuads(rows({ o: uri("http://ex/1") }, { o: uri("http://ex/2") }), "<http://ex/s>", " <http://ex/p> "),
+    [
+      { s: uri("http://ex/s"), p: uri("http://ex/p"), o: uri("http://ex/1") },
+      { s: uri("http://ex/s"), p: uri("http://ex/p"), o: uri("http://ex/2") },
+    ],
+  );
+  assert.deepEqual(
+    matchQuads(rows({ s: uri("http://ex/s"), p: uri("http://ex/p") }), null, null, '"v"@en', "<http://ex/g>"),
+    [
+      {
+        s: uri("http://ex/s"),
+        p: uri("http://ex/p"),
+        o: { type: "literal", value: "v", "xml:lang": "en" },
+        g: uri("http://ex/g"),
+      },
+    ],
+  );
+  // In SPARQL a blank node matches any node, so the row cannot claim the one asked for.
+  assert.deepEqual(matchQuads(rows({ p: uri("http://ex/p") }), "_:b0"), [{ p: uri("http://ex/p") }]);
+});
+
 // The shared writer's own output (control characters written as \uXXXX, quotes, backslashes,
 // non-ASCII, U+2028, language tags, directions, datatypes) must round-trip through
 // matchQuads unchanged, and escapes that decode to quote or newline must stay inside the literal.

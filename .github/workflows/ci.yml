@@ -512,6 +512,12 @@ jobs:
         run: cargo build -p sparq-wasm --target wasm32-unknown-unknown --features jsonld-contexts
       - name: clippy (wasm32 target, jsonld-contexts feature, deny warnings)
         run: cargo clippy -p sparq-wasm --target wasm32-unknown-unknown --all-targets --features jsonld-contexts -- -D warnings
+      # #3353 and #3083: each new opt-in feature on its own. The published feature set below
+      # covers them together.
+      - name: clippy (wasm32 target, compact feature, deny warnings)
+        run: cargo clippy -p sparq-wasm --target wasm32-unknown-unknown --all-targets --features compact -- -D warnings
+      - name: clippy (wasm32 target, stream-ingest feature, deny warnings)
+        run: cargo clippy -p sparq-wasm --target wasm32-unknown-unknown --all-targets --features stream-ingest -- -D warnings
       # sq-586sh: also build + clippy WITH the opt-in `policy` feature (the
       # sparq-policy ODRL-evaluator wasm32 probe, #890 ask A) so the wasm32 compat this
       # probe established is gate-protected. NOT in the published bundle (build:wasm) —
@@ -685,6 +691,14 @@ jobs:
       - name: Headless wasm tests (wasm-pack test --node, jsonld-contexts feature)
         working-directory: crates/sparq-wasm
         run: wasm-pack test --node --features jsonld-contexts
+      # #3083, #3353 and #2806: `StoreLoader`, `Store.compact()` and
+      # `Store.serializeFramed` in a real wasm runtime. The native tests (feature-matrix leg
+      # `sparq-wasm (bindings under native cargo test)`) cannot reach the `JsError`
+      # arms or the JS `documentLoader` calls, and wasm32 stores only three index
+      # permutations.
+      - name: Headless wasm tests (wasm-pack test --node, compact + stream-ingest + serialize-rdf features)
+        working-directory: crates/sparq-wasm
+        run: wasm-pack test --node --features compact,stream-ingest,serialize-rdf
       # sq-6qw3 (W-reason): drive the REAL #[wasm_bindgen] Reasoner exports
       # (crates/sparq-reason-wasm/tests/web.rs) in a genuine wasm runtime, in BOTH feature
       # states — the default suite, then with the opt-in `explain` feature so the `why()`
@@ -3171,22 +3185,24 @@ jobs:
     # measured. Sharded, each crate gets its OWN per-crate budget in parallel; a slow crate can
     # no longer starve or truncate the rest.
     # sq-qcnn.28: per-crate timeout via matrix.timeout_minutes (defaults 120min).
-    # Heavy crates (solid, zk-compose, vectors, server, mpc) override to 360min via include
+    # Heavy crates (solid, zk-compose, vectors, server) override to 360min via include
     # entries. sparq-reason is sub-sharded 3×(--shard k/3) so each shard fits in 120min
     # instead of one ~6h monolith.
     # sq-has2g: sparq-engine is sub-sharded 24×(--shard k/24) at 360min each — it
     # has the largest generated mutant set in the workspace and a high per-mutant test cost, and
     # the single 360min job it used to be never finished, which is why it is still unseeded. See
     # the sparq-engine SUB-SHARDS include block for the sizing rationale.
+    # #5892: sparq-mpc is sub-sharded 10×(--shard k/10) for the same reason.
     timeout-minutes: ${{ fromJSON(matrix.timeout_minutes || '120') }}
     continue-on-error: true # advisory while the baseline seeds; remove when promoted to gating
     strategy:
       # fail-fast MUST be false: one crate's failure/timeout must NOT cancel the sibling
       # shards (that would re-create the "only the first few crates measured" bug). max-parallel
-      # bounds concurrent runners so the sweep does not crowd out PR checks — 51 jobs
-      # (24 whole-crate + 3 sparq-reason shards + 24 sparq-engine shards) once a week, at most 3
-      # runners at a time. At 8 the 2026-10-17 sweep held 8 of the 20 standard runners all day
-      # and PR-head ci-fast queued for over an hour. At 3 the sweep spans the weekend, which is
+      # bounds concurrent runners so the sweep does not crowd out PR checks — 60 jobs
+      # (23 whole-crate + 3 sparq-reason shards + 24 sparq-engine shards + 10 sparq-mpc shards)
+      # once a week, at most 3 runners at a time. At 8 the 2026-10-17 sweep held 8 of the 20
+      # standard runners all day and PR-head ci-fast queued for over an hour. At 3 the sweep spans
+      # the weekend, which is
       # why the Saturday tick has its own concurrency group; wall-clock is non-critical for a
       # weekly sweep and the staggered waves warm the shared rust-cache for later waves.
       # sq-has2g COST NOTE, stated plainly: sub-sharding sparq-engine 1->24 is a
@@ -3212,10 +3228,11 @@ jobs:
           - sparq-algos
           - sparq-core
           # sparq-engine is NOT listed here — it is sub-sharded into 24 include entries below
-          # (--shard 1/24 … 24/24). sq-has2g
+          # (--shard 0/24 … 23/24). sq-has2g
           # sparq-reason is NOT listed here — it is sub-sharded into 3 include entries below
-          # (--shard 1/3, 2/3, 3/3) so 3230 mutants fit in 3×120min instead of one ~6h job.
+          # (--shard 0/3, 1/3, 2/3) so 3230 mutants fit in 3×120min instead of one ~6h job.
           # sq-qcnn.28
+          # sparq-mpc is NOT listed here — it is sub-sharded into 10 include entries below. #5892
           - sparq-shacl
           - sparq-geo
           - sparq-text
@@ -3224,7 +3241,6 @@ jobs:
           - sparq-sim
           - sparq-solid
           - sparq-nlq
-          - sparq-mpc
           - sparq-serve
           - sparq-server
           - sparq-zk
@@ -3287,8 +3303,8 @@ jobs:
           # sq-qcnn.28: HEAVY-CRATE TIMEOUT OVERRIDES.
           # Run 28776460517 (2026-07-06): sparq-engine, sparq-solid, sparq-zk-compose,
           # sparq-vectors all cancelled at the old 120min ceiling. Raise to 360min.
-          # sparq-server + sparq-mpc were killed by runner shutdown at 108min/57min; 360min
-          # gives them enough headroom and eliminates the race with the job-level timeout.
+          # sparq-server was killed by runner shutdown at 108min; 360min gives it enough
+          # headroom and eliminates the race with the job-level timeout.
           # sq-has2g: sparq-engine no longer has an entry HERE — raising it to
           # 360min was not enough (it still never finished), so it moved to the SUB-SHARDS
           # block below, where each of its shards carries the 360min override.
@@ -3334,21 +3350,83 @@ jobs:
           - crate: sparq-server
             features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets,complete,service,time-travel,geo,terse,response-compression
             timeout_minutes: 360
-          - crate: sparq-mpc
-            timeout_minutes: 360
           # sq-qcnn.28: sparq-reason SUB-SHARDS.
           # 3230 mutants at ~13s each with 2 workers needs ~350min — over the 360min hard cap.
           # Split into 3 shards of ~1077 mutants each; each fits in ~120min with the runner's
           # 2 concurrent workers. cargo-mutants --shard k/n divides the full mutant list into
-          # n equal slices and processes only slice k. Since sparq-reason is unseeded, the
+          # n equal slices and processes only slice k. It counts k from 0: with 1/n … n/n the
+          # last job exits with an error and slice 0 is never measured. Since sparq-reason is unseeded, the
           # ratchet --check reports "UNSEEDED" for each shard (exit 0) — no ceiling conflict.
           # The 3 artifact uploads use per-shard suffixes set by GITHUB_OUTPUT in the run step.
+          - crate: sparq-reason
+            shard: "0/3"
           - crate: sparq-reason
             shard: "1/3"
           - crate: sparq-reason
             shard: "2/3"
-          - crate: sparq-reason
-            shard: "3/3"
+          # #5892: sparq-mpc SUB-SHARDS. The single job never produced an artifact: one sweep was
+          # cancelled at the 360min cap, and others lost their runner part-way. The split and the
+          # sizing rule are the ones described for sparq-engine below; 10 is likewise an
+          # operational initial value to RE-TUNE from the first sweep that completes.
+          #   • opt_level: the suite is field arithmetic, so running it unoptimised is most of
+          #     the cost of a mutant. Optimising the test build is the "shrink the per-mutant test
+          #     cost" lever. Overflow checks and debug assertions stay on, because the profile is
+          #     still a debug one, so the same tests decide the same mutants.
+          #   • features: src/secprop.rs is compiled only with `secprop-annotations`; without it
+          #     every mutant there is trivially missed (the sparq-canon / sparq-prov quirk).
+          # SEEDING: pass all 10 shard artifacts to ONE `scripts/mutants-gate.py --seed`.
+          # These entries come before sparq-engine's: jobs start in this order, and a sweep that
+          # is cut short has not finished the engine shards.
+          - crate: sparq-mpc
+            shard: "0/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "1/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "2/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "3/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "4/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "5/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "6/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "7/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "8/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "9/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
           # sq-has2g: sparq-engine SUB-SHARDS — seed the LARGEST crate.
           # sparq-engine has been in this matrix (one job, 360min) since sq-qcnn.28 and is
           # STILL absent from bench/mutants-baseline.json: the single job has never finished
@@ -3393,6 +3471,9 @@ jobs:
           # refuses outright when a shard ships no readable mutants.json at all, so an artifact
           # with NO completeness evidence can never pass for a whole run
           # (--allow-unverified-completeness is the explicit, deliberate override).
+          - crate: sparq-engine
+            shard: "0/24"
+            timeout_minutes: 360
           - crate: sparq-engine
             shard: "1/24"
             timeout_minutes: 360
@@ -3462,9 +3543,6 @@ jobs:
           - crate: sparq-engine
             shard: "23/24"
             timeout_minutes: 360
-          - crate: sparq-engine
-            shard: "24/24"
-            timeout_minutes: 360
     concurrency:
       # sq-qcnn.11: per-crate + per-ref concurrency key ("its own concurrency keys")
       # with cancel-in-progress:false so an overlapping run (e.g. a manual workflow_dispatch
@@ -3521,11 +3599,23 @@ jobs:
           CRATE: ${{ matrix.crate }}
           FEATURES: ${{ matrix.features }}
           SHARD: ${{ matrix.shard }}
+          OPT_LEVEL: ${{ matrix.opt_level }}
         run: |
           set -o pipefail
+          # #5892: a mutant can turn a bounded loop into one that never ends and allocates on
+          # every turn. The mutant timeout does not help when memory runs out first: the runner
+          # stops answering, the job is lost and no artifact is uploaded. RLIMIT_DATA (KiB, per
+          # process) makes the allocation fail inside the test process instead, so the test
+          # aborts and the mutant counts as caught. The limit is about half the runner's memory,
+          # far above what a healthy build or test needs. It limits memory only, not run time.
+          ulimit -d 8388608
+          if [ -n "$OPT_LEVEL" ]; then
+            export CARGO_PROFILE_DEV_OPT_LEVEL="$OPT_LEVEL"
+          fi
           # sq-qcnn.28: sub-shard support. SHARD is empty for most crates;
-          # for sparq-reason it is "1/3", "2/3", or "3/3". The shard suffix maps "/" to "-"
-          # for use in file paths and artifact names ("1/3" -> "shard-1-3").
+          # for sparq-reason it is "0/3", "1/3", or "2/3" (sparq-engine and sparq-mpc
+          # likewise). The shard suffix maps "/" to "-" for use in file paths and artifact
+          # names ("1/3" -> "shard-1-3").
           shard_args=()
           artifact_suffix=""
           if [ -n "$SHARD" ]; then

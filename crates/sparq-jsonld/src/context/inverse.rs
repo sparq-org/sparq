@@ -26,7 +26,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use super::{has_keyword_form, is_keyword, ActiveContext, Direction, Override, TermDefinition};
-use super::iri::relativize_iri;
+use super::iri::{relativize_iri, resolve_iri};
 use crate::fx::FxMap;
 use crate::json::Json;
 use crate::options::ProcessingMode;
@@ -269,6 +269,8 @@ fn language_dir_key(
 /// `type_language` is one of `"@type"`, `"@language"`, `"@any"`, or
 /// `"@reverse"` (the last two are aliases over the respective sub-maps).
 ///
+/// A term under a `@language` container is taken only when `in_language_map` accepts it.
+///
 /// (sq-90mu3)
 pub(crate) fn select_term(
     inverse: &InverseContext,
@@ -276,6 +278,7 @@ pub(crate) fn select_term(
     containers: &[&str],
     type_language: &str,
     preferred_values: &[&str],
+    in_language_map: impl Fn(&str) -> bool,
 ) -> Option<String> {
     let container_map = inverse.inner.get(iri)?;
     // §7.2 step 3: iterate containers, then preferred values within each.
@@ -293,7 +296,9 @@ pub(crate) fn select_term(
         // §7.2 step 3.6: check each preferred value in order.
         for pv in preferred_values {
             if let Some(term) = value_map.get(*pv) {
-                return Some(term.clone());
+                if !container.starts_with("@language") || in_language_map(term) {
+                    return Some(term.clone());
+                }
             }
         }
     }
@@ -631,7 +636,21 @@ pub(crate) fn try_compact_iri(
 
         // step 2.17: Term Selection.
         let pvs: Vec<&str> = preferred_values.iter().map(|pv| pv.as_ref()).collect();
-        if let Some(term) = select_term(inverse, iri, &containers, type_language, &pvs) {
+        // A language map has no place for a value's `@direction`: expansion gives every entry
+        // the term's own or the default one. The REC does not check this and changes the value;
+        // here such a value takes another term, or the full IRI.
+        let direction = value.and_then(|v| v.get("@direction")).and_then(Json::as_str);
+        let keeps_direction = |term: &str| {
+            let of_term = match ctx.term_definition(term).map(|d| &d.direction) {
+                Some(Override::Set(dir)) => Some(*dir),
+                Some(Override::Null) => None,
+                Some(Override::Unset) | None => ctx.default_base_direction,
+            };
+            of_term.map(|dir| dir.as_str()) == direction
+        };
+        let selected =
+            select_term(inverse, iri, &containers, type_language, &pvs, keeps_direction);
+        if let Some(term) = selected {
             return Ok(term);
         }
     }
@@ -723,31 +742,11 @@ pub(crate) fn try_compact_iri(
     // sq-90mu3 defect fix.
     if !vocab {
         if let Some(base) = ctx.base_iri.as_deref() {
-            if let Some(relative) = relativize_iri(base, iri) {
-                // (sq-oy1f.27) A relative reference with keyword form
-                // ("@" + ALPHA) would be misread as a keyword where an IRI is
-                // expected — disambiguate with a "./" prefix (W3C compact/0111).
-                if has_keyword_form(&relative) {
-                    return Ok(format!("./{}", relative));
-                }
-                // Likewise a reference spelled like a keyword alias (e.g. of `@id`;
-                // other terms are not consulted for ids) or with a colon in its first
-                // path segment (read as a compact or absolute IRI) would not expand
-                // back. A colon in the query or fragment is harmless, and a "./"
-                // before "#…"/"?…" would drop the base's last segment.
-                let first_segment = relative.split(['/', '?', '#']).next().unwrap_or("");
-                let alias = ctx
-                    .term_definitions
-                    .get(relative.as_str())
-                    .is_some_and(|d| d.iri.as_deref().is_some_and(|i| i.starts_with('@')));
-                if alias || first_segment.contains(':') {
-                    // "./" before a same-document "#…" / "?…" reference would drop the
-                    // base's last segment, so those keep the absolute IRI.
-                    if relative.starts_with(['#', '?']) {
-                        return Ok(iri.to_string());
-                    }
-                    return Ok(format!("./{}", relative));
-                }
+            // The reference must resolve back. An `iri` with empty or dot segments, or with no
+            // path, may have no such form, and stays absolute.
+            if let Some(relative) = relative_reference(ctx, base, iri)
+                .filter(|relative| resolve_iri(base, relative) == iri)
+            {
                 return Ok(relative);
             }
         }
@@ -755,6 +754,34 @@ pub(crate) fn try_compact_iri(
 
     // §7.1 step 7: nothing worked — return the IRI unchanged.
     Ok(iri.to_string())
+}
+
+/// A relative reference from `base` to `iri` that is not read as a keyword, a term or a
+/// compact IRI where a document IRI is expected.
+fn relative_reference(ctx: &ActiveContext, base: &str, iri: &str) -> Option<String> {
+    let relative = relativize_iri(base, iri)?;
+    // (sq-oy1f.27) A relative reference with keyword form ("@" + ALPHA) would be misread as a
+    // keyword where an IRI is expected: disambiguate with a "./" prefix (W3C compact/0111).
+    if has_keyword_form(&relative) {
+        return Some(format!("./{}", relative));
+    }
+    // Likewise a reference spelled like a keyword alias (e.g. of `@id`; other terms are not
+    // consulted for ids) or with a colon in its first path segment (read as a compact or
+    // absolute IRI) would not expand back. A colon in the query or fragment is harmless.
+    let first_segment = relative.split(['/', '?', '#']).next().unwrap_or("");
+    let alias = ctx
+        .term_definitions
+        .get(relative.as_str())
+        .is_some_and(|d| d.iri.as_deref().is_some_and(|i| i.starts_with('@')));
+    if alias || first_segment.contains(':') {
+        // "./" before a same-document "#…" / "?…" reference would drop the base's last
+        // segment, so those keep the absolute IRI.
+        if relative.starts_with(['#', '?']) {
+            return None;
+        }
+        return Some(format!("./{}", relative));
+    }
+    Some(relative)
 }
 
 // ---------------------------------------------------------------------------
@@ -1135,6 +1162,7 @@ mod tests {
             &["@none"],
             "@language",
             &["en", "@none"],
+            |_| true,
         );
         assert_eq!(result.as_deref(), Some("en_label"), "specific language term preferred");
 
@@ -1146,6 +1174,7 @@ mod tests {
             &["@none"],
             "@language",
             &["fr", "@none"],
+            |_| true,
         );
         assert_eq!(result2.as_deref(), Some("any_label"), "@none fallback");
     }
@@ -1154,7 +1183,8 @@ mod tests {
     #[test]
     fn select_term_no_match_returns_none() {
         let inv = InverseContext::default();
-        assert!(select_term(&inv, "http://ex/unknown", &["@none"], "@language", &["@none"]).is_none());
+        assert!(select_term(&inv, "http://ex/unknown", &["@none"], "@language", &["@none"], |_| true)
+            .is_none());
     }
 
     /// Reverse property: type_language "@reverse" looks in the type_ sub-map
@@ -1172,6 +1202,7 @@ mod tests {
             &["@set", "@none"],
             "@reverse",
             &["@reverse", "@none"],
+            |_| true,
         );
         assert_eq!(
             result.as_deref(),
@@ -1270,6 +1301,23 @@ mod tests {
         let result = compact_iri(&ac, &inv, "http://example.org/a/c", None, false, false);
         // With RFC 3986 relativization: "http://example.org/a/b" + "c" → "http://example.org/a/c"
         assert_eq!(result, "c", "same-directory relative compaction");
+    }
+
+    /// §7.1 step 6: an IRI whose relative reference resolves to another IRI stays absolute.
+    #[test]
+    fn compact_iri_keeps_iris_that_have_no_relative_form() {
+        for (base, iri) in [
+            ("http://ex/", "http://ex/web/2020/http://example.org/x"),
+            ("http://ex/d/doc", "http://ex/d/a//b"),
+            ("http://ex/d/doc", "http://ex/d//b"),
+            ("http://ex/d/doc", "http://ex/d/x/../y"),
+            ("http://ex/d/doc", "http://ex/d/./y"),
+            ("http://ex/", "http://ex"),
+        ] {
+            let ac = ActiveContext::new(Some(base));
+            let out = compact_iri(&ac, &ac.inverse_context(), iri, None, false, false);
+            assert_eq!(out, iri, "{base}");
+        }
     }
 
     /// §7.1 step 6 — parent-traversal relative compaction.

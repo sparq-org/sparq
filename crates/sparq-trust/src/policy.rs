@@ -209,7 +209,7 @@ fn operator_asserted_key(node: &Term, policy: &[Triple]) -> Result<PublicKey, Po
 pub enum IssuerBinding {
     /// `trust:issuerKey` — operator-asserted verifying-key hex (the default path).
     OperatorAssertedKey,
-    /// `trust:issuerDid` — the DID string a resolver binds to a verifying key.
+    /// `trust:issuerDid` — the DID URL a resolver binds to a verifying key.
     Did(String),
 }
 

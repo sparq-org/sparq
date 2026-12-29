@@ -20,7 +20,6 @@ use chrono::{SecondsFormat, Utc};
 use ed25519_dalek::{Signer as _, Verifier as _};
 use serde_json::{json, Value};
 use sha2::Sha256;
-use sparq_jsonld::{Json as LdJson, JsonLdOptions};
 
 use crate::{
     did::{DidKeyResolver, DidResolver},
@@ -266,7 +265,7 @@ impl Service {
                 )?;
             }
             let key = DidKeyResolver
-                .resolve_str(vm)
+                .resolve_method(vm, purpose)
                 .map_err(|_| ApiError::new("unresolvable verificationMethod"))?;
             let signature = super::decode_proof_value(string(proof, "proofValue")?)
                 .map_err(|_| ApiError::new("invalid proofValue"))?;
@@ -317,15 +316,11 @@ impl Service {
             &self.contexts.documents(),
         )
         .map_err(|error| ApiError::new(error.message))?;
-        self.check_terms(&value, &sparq_jsonld::context::ActiveContext::new(None))?;
-        let input =
-            LdJson::parse(&value.to_string()).map_err(|_| ApiError::new("invalid JSON-LD"))?;
-        let expanded =
-            sparq_jsonld::expand::expand(&input, &JsonLdOptions::default(), &self.contexts)
-                .map_err(|e| ApiError::new(format!("JSON-LD expansion failed: {e}")))?;
-        let mut expanded_text = String::new();
-        expanded.write(&mut expanded_text);
-        let expanded = expanded_text;
+        // Refuse members that would be missing from the signed RDF.
+        crate::jsonld::check_with(&value, &self.contexts)
+            .map_err(|e| ApiError::new(e.to_string()))?;
+        let expanded = crate::jsonld::expand_with(&value, &self.contexts)
+            .map_err(|e| ApiError::new(e.to_string()))?;
         let mut expanded: Value = serde_json::from_str(&expanded)
             .map_err(|_| ApiError::new("invalid expanded JSON-LD"))?;
         model::expanded_types(&expanded)?;
@@ -353,90 +348,6 @@ impl Service {
             }),
         )
         .map_err(|error| ApiError::new(format!("RDFC-1.0 canonicalization failed: {error}")))
-    }
-
-    // Refuse unmapped properties instead of silently excluding them from the
-    // signed RDF. Process local, type-scoped and property-scoped contexts.
-    fn check_terms(
-        &self,
-        value: &Value,
-        inherited: &sparq_jsonld::context::ActiveContext,
-    ) -> Result<(), ApiError> {
-        match value {
-            Value::Object(object) => {
-                let process = |active: &sparq_jsonld::context::ActiveContext, local: &LdJson| {
-                    active
-                        .process(local, None, &self.contexts, &JsonLdOptions::default())
-                        .map_err(|e| ApiError::new(format!("JSON-LD expansion failed: {e}")))
-                };
-                let mut active = inherited.clone();
-                if let Some(context) = object.get("@context") {
-                    let context = LdJson::parse(&context.to_string())
-                        .map_err(|_| ApiError::new("invalid context"))?;
-                    active = process(&active, &context)?;
-                }
-                let types = object.get("type").or_else(|| object.get("@type"));
-                if let Some(types) = types {
-                    let types = types
-                        .as_array()
-                        .map_or_else(|| vec![types], |a| a.iter().collect());
-                    let mut terms: Vec<_> = types.iter().filter_map(|t| t.as_str()).collect();
-                    terms.sort_unstable();
-                    let before_types = active.clone();
-                    for term in terms {
-                        if let Some(context) =
-                            before_types.term_definition(term).and_then(|d| d.context())
-                        {
-                            active = process(&active, context)?;
-                        }
-                    }
-                }
-                for (key, child) in object {
-                    if key == "@context" {
-                        continue;
-                    }
-                    require(
-                        matches!(
-                            key.as_str(),
-                            "@id"
-                                | "@type"
-                                | "@graph"
-                                | "@included"
-                                | "@value"
-                                | "@language"
-                                | "@direction"
-                                | "@list"
-                                | "@set"
-                                | "@index"
-                                | "@reverse"
-                                | "@nest"
-                        ) || active.term_definition(key).and_then(|t| t.iri()).is_some()
-                            || active.vocabulary_mapping().is_some()
-                            || oxrdf::NamedNode::new(key).is_ok(),
-                        "unmapped JSON-LD property",
-                    )?;
-                    if key == "@value" {
-                        continue;
-                    }
-                    let child_context = active.term_definition(key).and_then(|d| d.context());
-                    let scoped = match child_context {
-                        Some(LdJson::Raw(raw)) if raw == "null" => {
-                            sparq_jsonld::context::ActiveContext::new(None)
-                        }
-                        Some(context) => process(&active, context)?,
-                        None => active.clone(),
-                    };
-                    self.check_terms(child, &scoped)?;
-                }
-            }
-            Value::Array(values) => {
-                for child in values {
-                    self.check_terms(child, inherited)?;
-                }
-            }
-            _ => (),
-        }
-        Ok(())
     }
 }
 
