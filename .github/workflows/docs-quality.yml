@@ -1010,6 +1010,8 @@ jobs:
       # the pull-request one, and that this lane's own cost filter narrows only self-tests.
       - name: Pull-request trigger policy (the queue cannot grow back unnoticed)
         run: python3 scripts/tests/test_pr_trigger_policy.py
+      - name: Check issue links in PR descriptions and commits
+        run: python3 scripts/tests/test_check_issue_links.py
       # Is main green, and may this commit be released? The report the merge script reads and
       # the gate both release paths run, with a hermetic forge in place of `gh`.
       - name: Main health report + release coverage (unknown is never green)
@@ -1173,6 +1175,8 @@ jobs:
           python3 scripts/tests/test_xpath_parser_pin.py
           python3 scripts/bench-adapters/test_adapters.py
           python3 scripts/agent-telemetry/tests/test_metrics_row.py
+      - name: Check shared same-box runners and exercise teardown with local stand-ins
+        run: python3 scripts/tests/test_same_box.py
       - name: shellcheck the reason-dl same-box key self-test
         run: shellcheck scripts/tests/test_reason_dl_same_box_keys.sh
       - name: Self-test reason-dl-same-box.sh (one conversion and envelope per input path)
@@ -1291,7 +1295,7 @@ jobs:
           # computed from, at target/jscpd/jscpd-report.json (under the gitignored /target), whose
           # directory jscpd creates itself. `|| true` swallows the threshold reporter exit 1.
           npx --yes jscpd@5.0.12 --config .jscpd.json --no-colors || true
-          node -e '
+          node - <<'JS' >> "$GITHUB_STEP_SUMMARY" || echo "⚠️ docs-duplication: summary generation failed — see the step log." >> "$GITHUB_STEP_SUMMARY"
             const fs = require("fs");
             const P = "target/jscpd/jscpd-report.json";
             let r = null;
@@ -1344,8 +1348,7 @@ jobs:
             console.log("Reproduce locally: `npx jscpd@5.0.12` — the repo-root `.jscpd.json` is picked");
             console.log("up automatically. Add `--reporters console-full` to print the matched snippets");
             console.log("and judge a finding for yourself.");
-          ' >> "$GITHUB_STEP_SUMMARY" \
-            || echo "⚠️ docs-duplication: summary generation failed — see the step log." >> "$GITHUB_STEP_SUMMARY"
+          JS
 
       # ---- former job: vale (prose, advisory) ----
       - name: vale (prose, advisory) — vendored styles, no network
