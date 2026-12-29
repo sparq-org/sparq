@@ -12,7 +12,7 @@
 //! ```
 //!
 //! The number is the CRC-32 of the file, or of the names in the directory. `-` stands for a
-//! path that was absent. [`load`] compares the lines with the tree, so a changed, a removed
+//! path that was absent. `load` compares the lines with the tree, so a changed, a removed
 //! and a new input are all noticed, and the rules for what is an input stay in one place:
 //! the ingest.
 
