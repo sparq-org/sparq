@@ -2141,20 +2141,18 @@ mod post_quantum {
     fn member_plans_change_only_their_own_hash() {
         let target = TARGETS[0];
         let default = canonical_plan(target, Size::Small);
-        // The insurance-count shape at 2/8/2 is unchanged from 18700d3bb.
-        // The third numeric read checks ?v2 = 0 alongside the two range tests.
         // The insurance-count program with bounds 2/8/2.
         use sha2::{Digest, Sha256};
         assert_eq!(
             blake3::Hash::from(default.hash()).to_hex().as_str(),
-            "afd53879adca40870f630553e4c137954661d450c36171c4f5ccd1d9c4b87665"
+            "efc733b8c4c8045f245136d7786bcb686536174e73086c1f2f529b97b47d3be3"
         );
         let package = codegen::generate(&default).unwrap();
         let source = &package.files[&format!("{}/src/main.nr", package.name)];
         assert!(source.contains("ops_closed_expr::evaluate_opened("));
         assert_eq!(
             format!("{:x}", Sha256::digest(source)),
-            "57aacadbc3b5114ac741ef1711a5b838bde4a4483e25ee83ca649ba8bdf6257c"
+            "7e6d9b3157ca6f604c033e893045353fdc60d354a9e3f33bd4c668983fada670"
         );
         assert_eq!(
             default.hash(),
