@@ -819,10 +819,16 @@ fn large_slices_keep_the_driver_order_and_stop_at_the_limit() {
     }
 }
 
-/// Each block of the driver joins on its own, so only the whole result can exceed the cap.
+/// Each block of the driver and the estimate fit the cap. Only the whole result does not.
 #[test]
 fn a_large_limit_under_a_cap_fails_before_delivery() {
-    let g = products(200, 12);
+    let mut ttl = String::from("@prefix : <http://e/> .\n");
+    for i in 0..3000 {
+        // Every other row has its own key. The rest share 100 keys.
+        let k = if i % 2 == 0 { i } else { i / 2 % 100 * 2 + 1 };
+        writeln!(ttl, ":x{i} :left :k{k} . :k{k} :right {i} .").unwrap();
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
     let query = "PREFIX : <http://e/> SELECT ?x ?n { ?x :left ?k . ?k :right ?n } LIMIT 18000";
     let run = |max_rows| {
         let budget = QueryBudget { max_rows, ..QueryBudget::unlimited() };
@@ -837,7 +843,7 @@ fn a_large_limit_under_a_cap_fails_before_delivery() {
     };
     let _blocks = Blocks::of(128, 512);
     assert_eq!(run(None).0, 1);
-    for cap in [6_000, 12_000, 17_000] {
+    for cap in [8_000, 17_000] {
         assert_eq!(run(Some(cap)), (0, String::new()), "{cap}");
     }
 }

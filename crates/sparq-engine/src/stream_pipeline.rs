@@ -794,11 +794,11 @@ mod tests {
             small.push_str(&format!("<urn:d{d}> <urn:topic> <urn:t{t}> .\n"));
         }
         // One key has several parts of matches, and most probe rows have none.
-        let mut heavy = String::from("<urn:x> <urn:left> <urn:k> .\n");
+        let mut heavy = String::from("<urn:k> <urn:right> 0 .\n");
         for i in 0..2500 {
-            heavy.push_str(&format!("<urn:k> <urn:right> {i} .\n"));
+            heavy.push_str(&format!("<urn:x{i}> <urn:left> <urn:k> .\n"));
             heavy.push_str(&format!("<urn:o{i}> <urn:right> {i} .\n"));
-            heavy.push_str(&format!("<urn:x{i}> <urn:left> <urn:p{i}> .\n"));
+            heavy.push_str(&format!("<urn:p{i}> <urn:right> {i} .\n"));
         }
         let hash = "SELECT ?x ?n { ?x <urn:left> ?k . ?k <urn:right> ?n FILTER(?n >= 0) }";
         let cases = [
@@ -837,7 +837,6 @@ mod tests {
                                 assert!(!text.ends_with("]}}"));
                             }
                         }
-                        // Checked again below: only the last round may succeed.
                         DONE.set(text.ends_with("]}}"));
                     }) {
                         assert!(!DONE.get(), "poll {after} lost the cancellation: {query}");
