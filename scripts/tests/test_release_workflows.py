@@ -83,7 +83,7 @@ class ReleaseWorkflows(unittest.TestCase):
         self.assertEqual(
             decision["env"]["DRY_RUN"], "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}"
         )
-        for key in ("RELEASE_TRAIN", "RELEASE_APPROVAL", "RELEASE_MAINTAINER"):
+        for key in ("RELEASE_TRAIN", "RELEASE_MAINTAINER"):
             self.assertEqual(decision["env"][key], "${{ vars." + key + " }}")
         for key in ("action", "dry_run", "base", "previous", "act", "stamp", "version"):
             self.assertEqual(job["outputs"][key], "${{ steps.decision.outputs." + key + " }}")
@@ -127,6 +127,9 @@ class ReleaseWorkflows(unittest.TestCase):
 
     def test_writers_need_live_run_and_app_never_workflow_fallback(self):
         proposal = self.train["jobs"]["propose"]
+        self.assertEqual(
+            proposal["permissions"], {"contents": "read", "actions": "read", "pull-requests": "read"}
+        )
         self.assertEqual(proposal["needs"], ["decide", "build", "merge"])
         self.assertEqual(proposal["if"], "needs.decide.outputs.action == 'REFRESH'")
         self.assertEqual(self.train["jobs"]["merge"]["needs"], "decide")
@@ -149,7 +152,7 @@ class ReleaseWorkflows(unittest.TestCase):
                 {"ref": "${{ needs.decide.outputs.base }}", "fetch-depth": 0, "persist-credentials": False},
             )
             self.assertEqual(writer["env"]["BASE"], "${{ needs.decide.outputs.base }}")
-            for key in ("RELEASE_TRAIN", "RELEASE_APPROVAL", "RELEASE_MAINTAINER"):
+            for key in ("RELEASE_TRAIN", "RELEASE_MAINTAINER"):
                 self.assertEqual(writer["env"][key], "${{ vars." + key + " }}")
             for item in job["steps"][1:]:
                 cond = live

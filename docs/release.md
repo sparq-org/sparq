@@ -2,38 +2,31 @@
 
 ## Scheduled releases
 
-**Review the single version PR when the release train asks.** One maintainer
-approval is enough. After approval the train checks the proposal again, merges it
-and follows the release through the tag. Agents must never approve or merge a
-version PR without the maintainer's own word.
+**The release train merges its own version PR.** It does not request or
+require a review. People and agents must never approve or merge this PR by hand.
+The maintainer can [hold a release](#controls) by requesting changes.
 
 1. Every hour at minute 43 UTC, [release-train.yml](../.github/workflows/release-train.yml)
-   checks out `main` when the decision runner starts. If the branch moves while
-   deciding, the job fetches main and its tags and restarts with the new code.
-   After three attempts it reports `WAIT`. The summary gives the reason. If no
-   shipped content changed since the last final tag, there is nothing to release.
-   Otherwise the App opens or updates one PR from `release-plz-main`. An unapproved
-   PR accumulates changes for up to a day between refreshes.
-2. On any day, once the last tag is at least 24 hours old, `main_health.py`
-   reports green main and `ci-fast` passes on the current PR head, the train
-   requests the maintainer's review once for this version. The PR body gives
-   the reason. Review the changelog, version records and guest pin.
-3. Only the designated maintainer's latest non-dismissed review counts. Approval
-   belongs to this PR and version. A same-version refresh keeps it only if the
-   reviewed commit and every intervening head can be traced to main builds by
-   this App. The train regenerates their trees and checks the build artifact
-   that binds the pin and the previous head. A new version needs a new review.
-4. The train applies `release:landing` to the open, approved PR while waiting
-   for a refresh or checks. The merge queue stands back for **at most three
-   hours**. Even on a busy `WAIT` tick, the writer can independently verify the
-   same approval and apply just this label. This gives the next hourly run a
-   stable base for the guest build and the following run a chance to merge.
-   Runner delays and failing checks can outlast the hold. The time limit never
-   waives a check. After merge, an untagged workspace version on main is the
-   queue's second signal to stand back while suites run on the version commit.
-   Before a squash merge the train rechecks main, the exact head, reviews,
-   conflicts, configuration and
-   the [release interval](#8d-publish-rate-protections-issues-1135-2552--what-stops-a-runaway-release).
+   checks out `main`. If main moves during the decision, the job reloads the
+   code and tags. After three attempts it reports `WAIT` in the summary.
+   If shipped content changed since the last final tag, the App opens or
+   updates one PR from `release-plz-main`. Changes can accumulate for up to
+   a day between refreshes.
+2. A release is due once 24 hours have passed since the last tag. The train
+   checks the App's commit and build artifact at the exact PR head. It
+   regenerates the release and compares the files with the branch.
+3. Only a due release with no pause or maintainer veto can get the
+   `release:landing` label. The PR must propose the target version.
+   The merge queue stands back for **at most three hours** while the train
+   refreshes the PR or waits for checks. Even on a busy `WAIT` run, the writer
+   can recheck these conditions and apply just the label. The time limit
+   never waives a check. While main is red the label is removed, so a fix can land.
+4. The train requires green main, a passing `ci-fast` on the exact PR head,
+   a conflict-free merge and a passing
+   [release interval guard](#8d-publish-rate-protections-issues-1135-2552--what-stops-a-runaway-release).
+   It rechecks the maintainer's veto, main and the control file just before
+   squash-merging that head. An untagged version on main then signals the
+   queue to stand back while suites run on the version commit.
 5. [post-merge.yml](../.github/workflows/post-merge.yml) starts the full suites.
    [release-plz.yml](../.github/workflows/release-plz.yml) targets the commit
    that last changed the workspace version line. If its first attempt has to wait,
@@ -58,8 +51,8 @@ The train predicts the squash with `git merge-tree --write-tree`. It compares th
 entire difference from newer main, including file modes, with a release regenerated
 there using the original version and date. The pin must match the verified build
 byte for byte. This preserves unrelated edits, including prose in a file updated by
-the release. A conflict or mismatch makes the PR stale. An approved stale PR gets
-an immediate refresh.
+the release. A conflict or mismatch makes the PR stale. When the release is due and
+there is no hold, the train refreshes a stale PR immediately.
 
 Writers recheck main before writing. If it moves during verification, the job
 waits for the next run. The [GitHub merge API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
@@ -68,12 +61,18 @@ the merge cannot be atomic.
 
 ### Controls
 
-[`ci/release-train.toml`](../ci/release-train.toml) holds or releases the scheduled
-train. With `state = "paused"` it neither asks for a review nor merges. Change it to
-`state = "on"` to enable both. The writer reads the file from the head
-of main immediately before acting. A pause in either control holds the scheduled
-release, including after approval. A missing, unreadable or unrecognized file
-also pauses it. Proposal refreshes may continue.
+**To hold one PR**, the designated maintainer selects **Request changes**.
+The hold survives refreshes and version changes on that PR. It lasts until
+the maintainer dismisses the change request or supersedes it with an approval.
+Comments and reviews by other people have no effect. If the train cannot
+read the reviews, it stops.
+
+**To pause scheduled releases**, set `state = "paused"` in
+[`ci/release-train.toml`](../ci/release-train.toml) on main or set the
+repository variable `RELEASE_TRAIN` to `paused`. Either control prevents
+the landing label and merge. Proposal refreshes may continue. The writer
+reads the file from live main before landing. Only `state = "on"` enables
+releases. A missing, unreadable or unrecognized file holds them.
 
 Set these **repository** variables in GitHub. Jobs use the workflow's
 [`vars` context](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#vars-context).
@@ -81,9 +80,8 @@ A change counts from the next run.
 
 | Variable | Effect |
 |---|---|
-| `RELEASE_MAINTAINER` | GitHub login for review. Unset or empty selects `jeswr`. The PR must be App-authored. |
-| `RELEASE_APPROVAL` | Only the exact value `auto` waives the review. Every other value, including unset, requires approval. All other checks still apply. |
-| `RELEASE_TRAIN` | Unset, empty or `on` allows the file to control review requests and merges. Every other value holds the scheduled release. |
+| `RELEASE_MAINTAINER` | GitHub login whose change request holds the PR. Unset or empty selects `jeswr`. |
+| `RELEASE_TRAIN` | Unset, empty or `on` follows the control file. Every other value pauses scheduled releases. |
 
 For a preview, run the **release-train** workflow on `main` with the default
 `dry_run=true`. It can build the patch, with no PR, label, issue, dispatch or merge.
@@ -119,11 +117,11 @@ source stays immutable.
 
 ## Manual version PRs and recovery
 
-**Private security releases stay manual.** Keep private preparation in the
-maintainer's process. Use a hand-written version PR on its own branch, outside
-the reserved `release-plz-main` branch. Follow §1 for the version records and
-guest pin. The maintainer reviews and merges it. No train marker, App author
-or train approval is required on that PR. Once a version is on main the same
+**Private security releases stay manual.** The maintainer decides when to
+release and whether and when to publish an advisory. Keep preparation private.
+Use a hand-written version PR on a separate branch. Reserve `release-plz-main`
+for the train. Follow §1 for the version records and guest pin. The maintainer
+reviews and merges the manual PR. Once the version reaches main, the same
 suite checks, tag guards and publishing flow apply.
 
 If a release stalls, inspect the decision summary and the single open
