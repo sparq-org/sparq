@@ -2,10 +2,10 @@
 #
 #   Leg 1 (feature resolution): cargo metadata check that `vectorized` is absent from the
 #     resolved default workspace feature set and the wasm profile (no build).
-#   Leg 2 (bundle comparison): when vectorized code changed since the last commit that passed,
-#     the default (feature-OFF) wasm bundle of both commits must be the same, moved lines
-#     aside. When it did not change, there is nothing to compare: any other difference is an
-#     ordinary change to code that is always compiled.
+#   Leg 2 (poisoned build): in a scratch copy, every source file of the feature gets a
+#     `compile_error!`. The default (feature-OFF) wasm bundle must still compile, and with the
+#     feature ON it must not. There is no base commit, so an ordinary change cannot turn it red
+#     and a red one stays red until it is fixed.
 #   Leg 3 (cfg audit): every `vectorized` module registration and evaluator call site in
 #     crates/sparq-engine/src/lib.rs and exec.rs sits under `#[cfg(feature = "vectorized")]`.
 #
@@ -13,7 +13,7 @@
 #
 # WHEN: push to main and manual dispatch, not pull requests: the only required PR check is
 # ci-fast (docs/branch-protection.md). To check a branch before merging, dispatch it on that
-# ref with `base_sha` set to its merge-base.
+# ref, or run `python3 scripts/check-vectorized-feature-off.py --leg2`.
 
 name: vectorized-feature-off
 
@@ -25,25 +25,19 @@ on:
       - "**/Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain*"
+      - ".cargo/**"
+      - "js/package.json" # the features of the published bundle
       - ".github/workflows/vectorized-feature-off.yml"
       - "scripts/check-vectorized-feature-off.py"
       - "scripts/tests/test_vectorized_feature_off.py"
-      - "bench/perf-baseline.json"
-      - "bench/feature-off-declaration.json"
-      - "bench/feature-off-declarations/**"
   workflow_dispatch:
-    inputs:
-      base_sha:
-        description: "Base commit for the leg-2 comparison (default: the parent commit)"
-        required: false
-        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  # A newer run may replace a waiting one: leg 2 compares with the last commit that passed, so
-  # the newer run covers its merge too.
+  # A newer run may replace a waiting one: each run checks the whole tree, so the newer run
+  # covers its merge too.
   group: vectorized-feature-off-${{ github.ref }}
   cancel-in-progress: false
 
@@ -87,96 +81,25 @@ jobs:
         env:
           PYTHONPATH: "."
 
-  artifact-exact-equality:
-    name: artifact-exact-equality (wasm bundle feature-OFF)
+  default-build:
+    name: poisoned default build (wasm bundle feature-OFF)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-artifact-exact-equality', github.run_id) }}
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-default-build', github.run_id) }}
       queue: max
-    permissions:
-      contents: read
-      actions: read # the last run that passed
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0 # the base commit must be readable
-
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-
-      - name: Resolve the base commit
-        id: base
-        env:
-          INPUT_BASE: ${{ inputs.base_sha }}
-          PUSHED_PARENT: ${{ github.event.before }}
-          GH_TOKEN: ${{ github.token }}
-        # A push is compared with the last commit whose run passed, so a cancelled run skips no
-        # merge and a red stays red until it is dealt with. When the runs cannot be listed the
-        # step fails: a guessed base could step over a leak.
-        run: |
-          set -euo pipefail
-          BASE="$INPUT_BASE"
-          if [ -z "$BASE" ] && [ "$GITHUB_EVENT_NAME" = push ]; then
-            BASE="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/vectorized-feature-off.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // ""')"
-            # No passing run, or a rerun of a commit older than it.
-            git merge-base --is-ancestor "${BASE:-none}" HEAD 2>/dev/null || BASE="$PUSHED_PARENT"
-          fi
-          BASE="$(git rev-parse --verify "${BASE:-HEAD^}^{commit}")"
-          echo "sha=$BASE" >> "$GITHUB_OUTPUT"
-          echo "Base commit: $BASE" | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Leg 2 — did vectorized code change?
-        id: scope
-        env:
-          BASE_SHA: ${{ steps.base.outputs.sha }}
-        run: |
-          set -euo pipefail
-          python3 scripts/check-vectorized-feature-off.py --leg2-scope "$BASE_SHA" HEAD \
-            | tee -a "$GITHUB_STEP_SUMMARY"
-
-      # From here on only when it did. That is rare, so nothing is cached.
+      # rust-toolchain.toml picks the compiler and the wasm32 target.
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-        if: steps.scope.outputs.compare != 'false'
         with:
           targets: wasm32-unknown-unknown
-
-      - name: Build both default wasm bundles without panic locations
-        if: steps.scope.outputs.compare != 'false'
-        env:
-          BASE_SHA: ${{ steps.base.outputs.sha }}
-          # `-Zlocation-detail=none` leaves line numbers out of the bundle, so lines that only
-          # moved change no byte. It is a nightly flag; this lets the pinned compiler take it.
-          RUSTC_BOOTSTRAP: "1"
-        # Each tree uses its own `.cargo/config.toml` and target directory: a shared one can
-        # hand back the other tree's bundle. The base is built with the head's compiler.
-        run: |
-          set -euo pipefail
-          build() {
-            cargo build --profile release-wasm -p sparq-wasm \
-              --target wasm32-unknown-unknown --target-dir target \
-              --config 'target.wasm32-unknown-unknown.rustflags=["-Zlocation-detail=none"]'
-          }
-          build
-          RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d' ' -f1)"
-          export RUSTUP_TOOLCHAIN
-          git worktree add --detach "$RUNNER_TEMP/base-tree" "$BASE_SHA"
-          cd "$RUNNER_TEMP/base-tree"
-          build
-
-      - name: Leg 2 — the two bundles must be the same, or the difference declared
-        if: steps.scope.outputs.compare != 'false'
-        run: |
-          set -euo pipefail
-          BASE_TREE="$RUNNER_TEMP/base-tree"
-          BUNDLE=target/wasm32-unknown-unknown/release-wasm/sparq_wasm.wasm
-          python3 scripts/check-vectorized-feature-off.py \
-            --leg2-dynamic "$BASE_TREE/$BUNDLE" "$BUNDLE" \
-            "$BASE_TREE/bench/feature-off-declaration.json" bench/feature-off-declaration.json \
-            --declarations-dirs "$BASE_TREE/bench/feature-off-declarations" bench/feature-off-declarations \
-            2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Tripwire self-test (the leg 2 scope and comparator can fail)
+      - name: Leg 2 — no vectorized code in the default wasm bundle
+        run: python3 scripts/check-vectorized-feature-off.py --leg2
+      - name: Tripwire self-test (every leg can fail)
         if: always()
         run: python3 scripts/tests/test_vectorized_feature_off.py

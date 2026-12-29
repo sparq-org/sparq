@@ -2,58 +2,32 @@
 """
 sq-pntvh.8 / sq-v3nel: feature-OFF CI proof for M4 vectorization.
 
-Proves compile-time absence (leg1, leg3) and artifact byte-DETERMINISM (leg2) of
-the vectorized-OFF build. Does NOT prove runtime performance neutrality — that is
-EC2-gated. This is the strongest claim deterministic ratchet infrastructure can
-support.
+Proves that no code of the opt-in `vectorized` feature is compiled into the default
+build. Does NOT prove runtime performance neutrality: that is EC2-gated.
 
 Three legs:
   --leg1 <metadata-json>   cargo metadata check: `vectorized` absent from default features
-  --leg2-scope <base-sha> <head-sha>
-                           Decide whether leg 2 has anything to compare: does the range change
-                           vectorized code (whatever a cfg compiles only with the feature on)?
-                           If not, no difference between the two bundles can be that code, and
-                           leg 2 is green without a build.
-  --leg2-dynamic <base.wasm> <head.wasm> <base-decl.json> <head-decl.json>
-                           Byte comparison of the feature-OFF wasm of the BASE and HEAD trees.
-                           The workflow builds both with `-Zlocation-detail=none`, so panic
-                           locations carry no line number and moved lines change no byte.
-                           Identical bytes pass; anything else needs a declaration file.
-     [--declarations-dirs <base-dir> <head-dir>]
-                           "declared" == the head-tree declarations directory contains at least
-                           one <digits>.json/.md file the base-tree directory does NOT.
+  --leg2                   poisoned build: in a scratch copy of the tree, every source file
+                           that belongs to the feature gets a `compile_error!`, and the
+                           wasm bundle must still compile. How a file could get into the
+                           build (a lost gate, a second declaration, `#[path]`, `include!`,
+                           a build script that sets the cfg, a feature default) does not
+                           matter. The same tree is then built with the feature ON and must
+                           fail, which proves on every run that the poison works.
   --leg3                   cfg-audit: every vectorized call site in lib.rs, exec.rs and
                            every child module of exec is gated; fails if exec declares a
                            child module the audit does not scan
   --self-test              run built-in tripwires that MUST fail (guard the guards)
 
-Leg 2 has no static byte pin, so it does not depend on merge order. The SIZE of a change is
-governed by the wasm_bundle_bytes floor ratchet (+/-2% band) in bench.yml.
+Leg 2 finds the files from the code: a gated `mod` declaration leads to the file, or the
+file's own `//!` header names the feature. A gated file must have that header, because the
+header is what still marks the file when its gate is lost.
 
-Declaration mechanism V2 (sq-v3nel-v2, 2026-07-07): per-PR FILES, not a shared scalar.
-  A reviewed difference in a range that changed vectorized code is accepted by ADDING a
-  bench/feature-off-declarations/<PR-number>.json file (fields: {pr, date, reason}).
-  The gate is satisfied iff the head tree's declarations directory contains at least one
-  <digits>.json/.md file the base tree's does NOT — a set difference on the directory
-  listing. Because different PRs add DIFFERENT files, two declaring PRs never touch the
-  same line and git never marks them CONFLICTING.
+What leg 2 does not see: gated code inside an ordinary file. All of it today calls into a
+poisoned file, so it cannot compile without the feature, and leg 3 audits exec. A copy of
+vectorized code in an ordinary file is ordinary code to every leg.
 
-  WHY V2 replaced the scalar change_token: the original mechanism stored ONE integer in
-  bench/feature-off-declaration.json, so EVERY declaring PR edited the SAME line. The
-  gate check was order-independent but the FILE was not: the first declared PR to merge
-  made every other declared PR textually CONFLICTING (#1720 and #1718 both went DIRTY for
-  exactly this while #1726's declaration merged). Per-PR files remove the shared line.
-
-  TRANSITION WINDOW: check_leg2_dynamic accepts EITHER mechanism so in-flight branches
-  that already bumped the scalar token do not break. "declared" is true if the scalar
-  change_token differs between base and head (legacy) OR a new declaration file was added
-  (V2). The legacy scalar file bench/feature-off-declaration.json is RETIRED (frozen, kept
-  parseable so the script's fail-safe token read still works) but its inequality path stays
-  live until all pre-V2 branches have merged or rebased.
-
-  WHY A PR-body marker was still REJECTED: it is invisible in merge_group events (no PR
-  body on the merged commit set) and is not part of the reviewed diff. A committed per-PR
-  file is audit-visible, least-gameable, and conflict-free.
+The SIZE of the default bundle is governed by the wasm_bundle_bytes ratchet in bench.yml.
 """
 
 from __future__ import annotations
@@ -62,13 +36,10 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from preflight import mask_rust  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Constants — the source files leg 3 audits.
@@ -182,371 +153,142 @@ def check_leg1(metadata_path: str) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Leg 2: DYNAMIC byte-identity — feature-OFF wasm, base tree vs head tree (sq-v3nel)
+# Leg 2: poisoned build: no file of the feature is compiled into the wasm bundle
 # ---------------------------------------------------------------------------
 
-def _read_change_token(decl_path: str) -> int:
-    """Read the integer 'change_token' from a feature-off declaration JSON file (LEGACY).
-
-    Retained for the TRANSITION WINDOW (sq-v3nel-v2): the scalar mechanism is retired but
-    in-flight branches that already bumped the token must still be accepted. The V2
-    per-PR-file mechanism (_new_declaration_files below) is the going-forward path.
-
-    Fail-SAFE default: a missing file, missing field, or non-integer value reads as 0.
-    Because an ABSENT declaration reads the same as an UN-bumped one, an undeclared byte
-    change still fails the gate (the check compares base vs head token for INEQUALITY).
-    """
-    try:
-        with open(decl_path) as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
-        return 0
-    tok = data.get("change_token", 0) if isinstance(data, dict) else 0
-    try:
-        return int(tok)
-    except (TypeError, ValueError):
-        return 0
+_POISON = "vectorized code reached the default build"
+# The profile matters: a declaration can be gated on `debug_assertions`.
+_CHECK_BUNDLE = ["cargo", "check", "--profile", "release-wasm", "-p", "sparq-wasm",
+                 "--target", "wasm32-unknown-unknown"]
+_FEATURE_ON = "sparq-engine/vectorized"
+_HEADER_NAMES_FEATURE = re.compile(r'`vectorized`|feature\s*=\s*"vectorized"')
+_INNER_CFG = re.compile(r"^#!\s*(\[\s*cfg\b.*\])\s*$")
 
 
-# MECHANISM V2 (sq-v3nel-v2): a declaration FILE is bench/feature-off-declarations/
-# <PR-number>.json (or .md). Only names matching <digits>.json|md count as declarations,
-# so a README.md / .gitkeep in the directory is NOT mistaken for a declaration.
-_DECL_FILE_RE = re.compile(r'^\d+\.(?:json|md)$')
+def vectorized_files(root: str) -> tuple[list[str], list[str]]:
+    """(files, problems): the source files under crates/*/src that belong only to the feature,
+    and what keeps that list from being complete.
+
+    A file belongs to it when its `//!` header names the feature, when a gated `mod`
+    declaration leads to it, or when a module that does leads to it."""
+    named: list[str] = []
+    gated: list[str] = []
+    problems: list[str] = []
+    sources: dict[str, list[str]] = {}
+    for crate in sorted(os.listdir(os.path.join(root, "crates"))):
+        for dirpath, dirnames, names in os.walk(os.path.join(root, "crates", crate, "src")):
+            dirnames.sort()
+            for name in sorted(n for n in names if n.endswith(".rs")):
+                path = os.path.join(dirpath, name)
+                with open(path, encoding="utf-8") as fh:
+                    lines = fh.read().split("\n")
+                sources[os.path.relpath(path, root).replace(os.sep, "/")] = lines
+
+    def follow(rel: str, everything: bool) -> None:
+        for lineno, name, child, is_gated, problem, test_only in _child_module_decls(
+                root, rel, sources[rel]):
+            # Without a child the declaration could not be read, so it may well be gated.
+            if child and not (is_gated or everything):
+                continue
+            if child not in sources:
+                problems.append(f"{rel}:{lineno}: the file of module `{name}` cannot be found, and "
+                                f"it may belong to the feature: {problem or child}")
+                continue
+            if is_gated and not test_only and child not in named:
+                problems.append(f"{child}: {rel}:{lineno} gates this file on `vectorized`, but its "
+                                "`//!` header does not name the feature. Say so there: the header "
+                                "is what still marks the file if the gate is lost.")
+            if child not in named and child not in gated:
+                gated.append(child)
+
+    for rel, lines in sources.items():
+        if any(line.startswith("//!") and _HEADER_NAMES_FEATURE.search(line) for line in lines):
+            named.append(rel)
+    for rel, lines in sources.items():
+        if any((m := _INNER_CFG.match(line)) and _attr_gates_vectorized("#" + m.group(1))
+               for line in lines) and rel not in named:
+            problems.append(f"{rel}: the file gates itself on `vectorized`, but its `//!` header "
+                            "does not name the feature.")
+        if any("vectorized" in line for line in lines):
+            follow(rel, everything=False)
+    files = named + gated
+    for rel in files:  # grows while it is walked
+        follow(rel, everything=True)
+        files.extend(f for f in gated if f not in files)
+    return sorted(files), problems
 
 
-def _list_declaration_files(dir_path: str | None) -> set[str]:
-    """Return the set of per-PR declaration file names in a declarations directory.
-
-    Fail-SAFE: a None / missing / non-directory path reads as the EMPTY set, so an absent
-    directory can never be mistaken for a declaration (keeps the gate fail-closed).
-    Only names matching <digits>.json|md are counted (README.md/.gitkeep are ignored).
-    """
-    if not dir_path or not os.path.isdir(dir_path):
-        return set()
-    return {name for name in os.listdir(dir_path) if _DECL_FILE_RE.match(name)}
+def _shipped_features(root: str) -> str:
+    """The features of the published bundle, from the script that builds it."""
+    with open(os.path.join(root, "js", "package.json"), encoding="utf-8") as fh:
+        script = json.load(fh)["scripts"]["build:wasm"]
+    features = re.search(r"--features[ =](\S+)", script)
+    if not features:
+        raise ValueError("js/package.json: `build:wasm` names no --features")
+    return features.group(1)
 
 
-def _new_declaration_files(base_dir: str | None, head_dir: str | None) -> set[str]:
-    """Return declaration files the HEAD tree has that the BASE tree does NOT (set diff).
+def _compile_bundle(tree: str, features: str) -> tuple[int, list[str], str]:
+    """`cargo check` the bundle: (exit code, poisoned files it compiled, output)."""
+    print(f"[leg2] checking the wasm bundle, features: {features or 'none'}", flush=True)
+    done = subprocess.run([*_CHECK_BUNDLE, "--features", features], cwd=tree, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          env={**os.environ, "CARGO_TERM_COLOR": "never"})
+    hits = re.findall(re.escape(_POISON) + r': ([^\s"]+)', done.stdout)
+    return done.returncode, sorted(set(hits)), done.stdout
 
-    A non-empty result means the PR ADDED at least one bench/feature-off-declarations/
-    <PR-number>.json — i.e. it DECLARED an intentional feature-OFF byte change under
-    mechanism V2. Because each PR adds a distinctly-named file, this never collides with
-    another declaring PR (unlike the old shared scalar token line).
-    """
-    return _list_declaration_files(head_dir) - _list_declaration_files(base_dir)
 
-
-def check_leg2_dynamic(base_wasm: str, head_wasm: str,
-                       base_decl: str, head_decl: str,
-                       base_decls_dir: str | None = None,
-                       head_decls_dir: str | None = None) -> int:
-    """Byte comparison of the feature-OFF wasm of the BASE and HEAD trees.
-
-    Runs only for a range that changed vectorized code (check_leg2_scope), on bundles built
-    without panic locations.
-
-      * Identical bytes -> PASS: no vectorized code entered the default build.
-      * Different bytes, DECLARED -> PASS: the head tree has a
-        bench/feature-off-declarations/<PR-number>.json/.md the base tree does not (or the
-        retired scalar change_token differs), so somebody looked and accepted it.
-      * Different bytes, not declared -> FAIL: vectorized code may have leaked.
-
-    The SIZE of a change is governed separately by the wasm_bundle_bytes ratchet in bench.yml.
-
-    Returns 0 on pass, 1 on fail/error.
-    """
-    try:
-        with open(base_wasm, "rb") as fh:
-            base_bytes = fh.read()
-    except OSError as exc:
-        print(f"[leg2] ERROR: cannot read base wasm {base_wasm!r}: {exc}", file=sys.stderr)
+def check_leg2(repo_root: str = ".") -> int:
+    """Return 0 if the wasm bundle, lean and as published, compiles with every file of the
+    feature poisoned, and stops compiling when the feature is turned on."""
+    files, problems = vectorized_files(repo_root)
+    if not files:
+        problems.append("no source file belongs to the `vectorized` feature, so there is nothing "
+                        "to look for. If the feature is gone, remove this check.")
+    if problems:
+        print("[leg2] FAIL: the files of the feature cannot be listed:")
+        print("\n".join(f"  - {p}" for p in problems))
         return 1
-    try:
-        with open(head_wasm, "rb") as fh:
-            head_bytes = fh.read()
-    except OSError as exc:
-        print(f"[leg2] ERROR: cannot read head wasm {head_wasm!r}: {exc}", file=sys.stderr)
-        return 1
-
-    base_len, head_len = len(base_bytes), len(head_bytes)
-
-    if base_bytes == head_bytes:
-        print(
-            f"[leg2] OK — feature-OFF wasm is byte-for-byte IDENTICAL to the base tree "
-            f"({head_len} bytes), so no vectorized code entered the default build."
-        )
-        return 0
-
-    # Bytes differ (size and/or content). Require a declaration.
-    delta = head_len - base_len
-    pct = (delta / base_len * 100) if base_len else float("inf")
-
-    print(
-        f"[leg2] feature-OFF wasm DIFFERS from the base tree: "
-        f"base={base_len} head={head_len} bytes, size delta={delta:+d} ({pct:+.3f}%). "
-        "Comparison is byte-for-byte, so same-length content changes are also detected."
-    )
-
-    # V2 (going-forward): a per-PR declaration FILE was added under
-    # bench/feature-off-declarations/ (set difference on the directory listing). Preferred
-    # because each PR adds a distinct file, so declaring PRs never textually conflict.
-    new_files = _new_declaration_files(base_decls_dir, head_decls_dir)
-    if new_files:
-        print(
-            "[leg2] OK — change DECLARED (mechanism V2): the head tree added "
-            f"bench/feature-off-declarations/{sorted(new_files)} not present in the base "
-            "tree. The feature-OFF byte change is intentional. Its SIZE is governed by the "
-            "wasm_bundle_bytes floor ratchet (+/-2% band) in bench.yml, unchanged by this gate."
-        )
-        return 0
-
-    # LEGACY (retired, accepted during the transition window): the scalar change_token in
-    # bench/feature-off-declaration.json differs between base and head tree. Kept live so
-    # pre-V2 branches that already bumped the token do not break.
-    base_tok = _read_change_token(base_decl)
-    head_tok = _read_change_token(head_decl)
-    if head_tok != base_tok:
-        print(
-            f"[leg2] OK — change DECLARED (legacy scalar, transition window): "
-            f"bench/feature-off-declaration.json change_token {base_tok} -> {head_tok}. "
-            "The feature-OFF byte change is intentional. Its SIZE is governed by the "
-            "wasm_bundle_bytes floor ratchet (+/-2% band) in bench.yml, unchanged by this gate. "
-            "NOTE: the scalar mechanism is retired — new PRs should add a per-PR declaration "
-            "file under bench/feature-off-declarations/ (mechanism V2) instead."
-        )
-        return 0
-
-    print(
-        f"[leg2] VIOLATION: the feature-OFF wasm bundle changed vs the base tree "
-        f"(size delta {delta:+d} bytes, {pct:+.3f}%) but the change is NOT declared "
-        f"(no new bench/feature-off-declarations/<PR>.json file added, and the legacy scalar "
-        f"change_token is unchanged at {base_tok}).\n"
-        "  This range changed vectorized code AND the default bundle, and moved lines are "
-        "already ruled out.\n"
-        "  - If vectorized code LEAKED into the default build, remove it or gate it behind "
-        "#[cfg(feature = \"vectorized\")].\n"
-        "  - If the difference comes from an ordinary change in the same range, say so in "
-        "bench/feature-off-declarations/<PR-number>.json with {pr, date, reason}. A later "
-        "pull request can add it: this check compares with the last commit that passed."
-    )
-    print("\n[leg2] FAIL — undeclared feature-OFF bundle change. Declare it or remove it.")
-    return 1
-
-
-# ---------------------------------------------------------------------------
-# Leg 2, scope: which code is compiled only with `vectorized`, and did it change?
-# ---------------------------------------------------------------------------
-
-# Cargo targets that never reach the wasm bundle. A module file under one of these is
-# still read when a gated `mod` declaration in src/ leads to it.
-_NOT_BUNDLED = re.compile(r"(^|/)(tests|examples|benches|target)/")
-_ATTR_START = re.compile(r"#\s*!?\s*\[")
-# Items that end at `;` even when a `{ .. }` comes first.
-_ENDS_AT_SEMICOLON = re.compile(
-    r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:let|use|type|static|const(?!\s+(?:unsafe|async|extern|fn)\b))\b")
-_ITEM_KEYWORD = re.compile(
-    r"(?:pub|fn|impl|struct|enum|union|trait|mod|const|unsafe|extern|async|macro_rules|if|match)\b")
-
-
-def _cfg_mentions(tree, negated: bool = False) -> bool:
-    """True if `feature = "vectorized"` occurs in `tree` outside every `not(..)`.
-    An unparseable predicate counts."""
-    if tree is None:
-        return True
-    if tree[0] == "kv":
-        return not negated and tree[1:] == ("feature", "vectorized")
-    if tree[0] == "not":
-        return _cfg_mentions(tree[1], not negated)
-    return tree[0] != "flag" and any(_cfg_mentions(kid, negated) for kid in tree[1])
-
-
-def _cfg_requires_test(tree) -> bool:
-    """True if `tree` holds only under `test` or `kani`, which no bundle sets."""
-    if tree is None or tree[0] in ("kv", "not"):
-        return False
-    if tree[0] == "flag":
-        return tree[1] in ("test", "kani")
-    return (any if tree[0] == "all" else all)(map(_cfg_requires_test, tree[1])) and bool(tree[1])
-
-
-def _close(masked: str, start: int) -> int:
-    """Offset just past the bracket that closes the one at `start` (EOF if none does)."""
-    depth = 0
-    for i in range(start, len(masked)):
-        depth += (masked[i] in "([{") - (masked[i] in ")]}")
-        if depth == 0:
-            return i + 1
-    return len(masked)
-
-
-def _item_end(masked: str, pos: int, header_only: bool) -> int:
-    """Offset just past the item, statement, field or arm an attribute ending at `pos`
-    applies to. Where the syntax is unclear the answer is too far, never too near."""
-    while True:
-        while pos < len(masked) and masked[pos].isspace():
-            pos += 1
-        attr = _ATTR_START.match(masked, pos)
-        if not attr:
-            break
-        pos = _close(masked, attr.end() - 1)
-    semicolon_only = bool(_ENDS_AT_SEMICOLON.match(masked, pos))
-    comma_ends = not (semicolon_only or _ITEM_KEYWORD.match(masked, pos))
-    while pos < len(masked):
-        ch = masked[pos]
-        if ch in ")]}":
-            return pos
-        if ch == ";" or (ch == "," and comma_ends):
-            return pos + 1
-        if ch in "([{":
-            if ch == "{" and header_only:
-                return pos
-            pos = _close(masked, pos)
-            if (ch == "{" and not semicolon_only
-                    and not re.match(r"\s*(?:else\b|[;,.?])", masked[pos:pos + 200])):
-                return pos
-            continue
-        pos += 1
-    return pos
-
-
-def _vectorized_spans(text: str, masked: str) -> list[tuple[int, int, bool]]:
-    """(start, end, test_only) of everything in `text` that needs the feature: each attribute that
-    names it together with its item, and any other line that names it.
-
-    An item that also needs `test` or `kani` (test_only) counts as its attributes and header only: its
-    body cannot reach a bundle while they are unchanged. An attribute that names the
-    feature only under `not(..)` marks code of the DEFAULT build and does not count."""
-    spans: list[tuple[int, int, bool]] = []
-    attrs: list[tuple[int, int]] = []
-    for m in _ATTR_START.finditer(masked):
-        end = _close(masked, m.end() - 1)
-        attr = text[m.start():end]
-        if "vectorized" not in attr:
-            continue
-        attrs.append((m.start(), end))
-        inner = attr.replace("!", "", 1) if re.match(r"#\s*!", attr) else attr
-        cfg = _CFG_ATTR.match(inner)
-        if not cfg:
-            spans.append((m.start(), end, False))  # cfg_attr(..), doc(..)
-            continue
-        tree = _parse_cfg(cfg.group(1))
-        if not _cfg_mentions(tree):
-            continue
-        test_only = _cfg_requires_test(tree)
-        if inner != attr:
-            spans.append((0, len(text), test_only))  # `#![cfg(..)]` gates the file
+    failed = False
+    with tempfile.TemporaryDirectory(prefix="feature-off-") as tmp:
+        tree = os.path.join(tmp, "tree")
+        shutil.copytree(repo_root, tree, symlinks=True, ignore=shutil.ignore_patterns(
+            ".git", ".beads", ".claude", "node_modules", "target"))
+        for rel in files:
+            # At the end of the file: inner attributes and `//!` docs must come first.
+            with open(os.path.join(tree, rel), "a", encoding="utf-8") as fh:
+                fh.write(f'\ncompile_error!("{_POISON}: {rel}");\n')
+        print(f"[leg2] poisoned {len(files)} files of the `vectorized` feature:")
+        print("\n".join(f"  - {rel}" for rel in files))
+        shipped = _shipped_features(repo_root)
+        for features in ("", shipped):
+            rc, hits, output = _compile_bundle(tree, features)
+            if rc == 0:
+                continue
+            failed = True
+            print(output)
+            if hits:
+                print(f"[leg2] FAIL: {_POISON}:")
+                print("\n".join(f"  - {rel}" for rel in hits))
+                print("  Put whatever leads to the file (a `mod` declaration, `#[path]`, `include!`, a "
+                      "feature, a build script) back behind the `vectorized` feature. To move the "
+                      "code into the default build on purpose, remove its gate and the sentence "
+                      "about the feature in its `//!` header.")
+            else:
+                print("[leg2] FAIL: the default build does not compile, and not because of the "
+                      "poison. Gated code may have lost its gate; see the errors above.")
+        rc, hits, output = _compile_bundle(tree, f"{shipped},{_FEATURE_ON}")
+        if rc == 0 or not hits:
+            failed = True
+            print(output)
+            print("[leg2] FAIL: the poison does not work: the build with the feature ON did not "
+                  "stop at a poisoned file, so a green default build proves nothing.")
         else:
-            spans.append((m.start(), _item_end(masked, end, test_only), test_only))
-    for m in re.finditer(r'"vectorized"', text):
-        if not any(a <= m.start() < b for a, b in attrs):
-            line_end = text.find("\n", m.end())
-            spans.append((text.rfind("\n", 0, m.start()) + 1,
-                          line_end if line_end >= 0 else len(text), False))
-    return spans
-
-
-def _code_lines(text: str) -> list[str]:
-    """The non-blank lines of `text` that are not whole-line `//` comments."""
-    lines = (line.strip() for line in text.split("\n"))
-    return [line for line in lines if line and not line.startswith("//")]
-
-
-def _toml_mentions(node, path: str = "") -> list[str]:
-    """`key.path=value` for every string or key in a manifest that names the feature."""
-    if isinstance(node, dict):
-        return [hit for key, kid in node.items() for hit in
-                ([f"{path}.{key}={kid}"] if key == "vectorized" else _toml_mentions(kid, f"{path}.{key}"))]
-    if isinstance(node, list):
-        return [hit for kid in node for hit in _toml_mentions(kid, path)]
-    return [f"{path}={node}"] if "vectorized" in str(node) else []
-
-
-def vectorized_code(root: str) -> dict[str, list[str]]:
-    """{path: its vectorized code} for the tree at `root`: the gated items of a file, or the
-    whole file when a gated `mod` declaration leads to it. Raises ValueError when a gated
-    module cannot be resolved, because its code would then be missing from the answer."""
-    out: dict[str, list[str]] = {}
-    whole: list[str] = []
-
-    def follow(rel: str, lines: list[str], wanted) -> None:
-        for lineno, name, child, _, problem in _child_module_decls(root, rel, lines):
-            if not wanted(lineno):
-                continue
-            if child is None:
-                raise ValueError(f"{rel}:{lineno}: gated module `{name}`: {problem}")
-            if child not in whole:
-                whole.append(child)
-
-    for dirpath, dirnames, names in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in (".git", "target"))
-        for name in sorted(names):
-            rel = os.path.relpath(os.path.join(dirpath, name), root).replace(os.sep, "/")
-            manifest = name == "Cargo.toml" or dirpath.endswith("/.cargo")
-            if _NOT_BUNDLED.search(rel) or not (manifest or name.endswith(".rs")):
-                continue
-            with open(os.path.join(root, rel), encoding="utf-8", errors="surrogateescape") as fh:
-                text = fh.read()
-            if "vectorized" not in text:
-                continue
-            if manifest:
-                out[rel] = _toml_mentions(tomllib.loads(text))
-                continue
-            masked = mask_rust(text)
-            for start, end, test_only in _vectorized_spans(text, masked):
-                if code := _code_lines(text[start:end]):
-                    out.setdefault(rel, []).extend(code)
-                if not test_only:
-                    first, last = (text.count("\n", 0, at) + 1 for at in (start, end))
-                    follow(rel, text.split("\n"), lambda line: first <= line <= last)
-    for rel in whole:  # grows while it is walked
-        with open(os.path.join(root, rel), encoding="utf-8", errors="surrogateescape") as fh:
-            text = fh.read()
-        out[rel] = _code_lines(text)
-        follow(rel, text.split("\n"), lambda line: True)
-    return out
-
-
-def _export_tree(repo: str, sha: str, dest: str) -> None:
-    os.mkdir(dest)
-    archive = subprocess.run(["git", "-C", repo, "archive", "--format=tar", sha],
-                             capture_output=True, check=True)
-    subprocess.run(["tar", "-x", "-C", dest], input=archive.stdout, check=True)
-
-
-def check_leg2_scope(repo: str, base_sha: str, head_sha: str, github_output: str = "") -> int:
-    """Say whether leg 2 must compare the bundles of `base_sha` and `head_sha`.
-
-    Code that is gated on `vectorized` in the base and still gated, unchanged, in the head
-    is compiled out of both bundles. So when no vectorized code changed, a difference
-    between the bundles is an ordinary change to code that is always compiled, and leg 2
-    has no question to answer. Anything unclear is compared. Writes `compare=true|false`
-    to `github_output` and returns 0; an unreadable commit raises, which fails the job."""
-    changed: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="featoff-scope-") as tmp:
-        found = []
-        for side, sha in (("base", base_sha), ("head", head_sha)):
-            _export_tree(repo, sha, os.path.join(tmp, side))
-            try:
-                found.append(vectorized_code(os.path.join(tmp, side)))
-            except ValueError as exc:
-                changed.append(f"cannot tell for the {side} commit: {exc}")
-        if not changed:
-            base, head = found
-            changed = sorted(f for f in {*base, *head} if base.get(f) != head.get(f))
-            if not (base or head):
-                changed = ["cannot tell: neither commit has any vectorized code"]
-    commits = f"{base_sha[:12]}..{head_sha[:12]}"
-    if changed:
-        print(f"[leg2] {commits} changes vectorized code, so the default bundles are compared:")
-        print("\n".join(f"  - {item}" for item in changed))
-    else:
-        print(f"[leg2] OK: {commits} leaves all {len(head)} files with vectorized code as they "
-              "were. Any change to the default bundle is an ordinary change to code that is "
-              "always compiled, so nothing is built or compared.")
-    if github_output:
-        with open(github_output, "a", encoding="utf-8") as fh:
-            fh.write(f"compare={'true' if changed else 'false'}\n")
+            print(f"[leg2] the poison works: with the feature ON the build stops at {len(hits)} "
+                  "poisoned files")
+    if failed:
+        return 1
+    print("[leg2] OK: the default build compiles no file of the `vectorized` feature")
     return 0
 
 
@@ -708,6 +450,15 @@ def _cfg_requires_vectorized(tree) -> bool:
     return False
 
 
+def _cfg_requires_test(tree) -> bool:
+    """True if `tree` holds only under `test` or `kani`, which no bundle sets."""
+    if tree is None or tree[0] in ("kv", "not"):
+        return False
+    if tree[0] == "flag":
+        return tree[1] in ("test", "kani")
+    return (any if tree[0] == "all" else all)(map(_cfg_requires_test, tree[1])) and bool(tree[1])
+
+
 def _attr_gates_vectorized(attr: str) -> bool:
     """True if `attr` is a `#[cfg(...)]` whose predicate requires `vectorized`."""
     m = _CFG_ATTR.match(attr.strip())
@@ -735,7 +486,7 @@ def _strip_line_comment(line: str) -> str:
 
 
 def _child_module_decls(repo_root: str, rel: str, lines: list[str]):
-    """Yield (lineno, name, child_rel_or_None, gated_on_vectorized, problem) for every
+    """Yield (lineno, name, child_rel_or_None, gated_on_vectorized, problem, test_only) for every
     out-of-line `mod name;` declaration in `rel`, resolved with rustc's rules:
     `#[path]` is relative to the declaring file's directory; otherwise the child is
     <dir>/<stem>/<name>.rs (or <dir>/<name>.rs from a mod.rs/lib.rs), falling back to
@@ -760,25 +511,25 @@ def _child_module_decls(repo_root: str, rel: str, lines: list[str]):
             # children live) or any other block: not resolved line by line.
             yield lineno, "?", None, False, (
                 "out-of-line `mod` declaration nested inside a block is unsupported: "
-                + line.strip())
+                + line.strip()), False
             continue
         same_line_attrs, rest = _split_leading_attrs(code)
         rest = rest.strip()
         if n_mod > 1:
             yield lineno, "?", None, False, (
-                "more than one `mod` on a line is unsupported: " + line.strip())
+                "more than one `mod` on a line is unsupported: " + line.strip()), False
             continue
         if _MOD_INLINE.match(rest):
             continue
         m = _MOD_DECL.match(rest)
         if m and rest[m.end():].strip():
             yield lineno, "?", None, False, (
-                "trailing code after a `mod` declaration is unsupported: " + line.strip())
+                "trailing code after a `mod` declaration is unsupported: " + line.strip()), False
             continue
         if not m:
             yield lineno, "?", None, False, (
                 "unparseable `mod` declaration (only `mod name;` / `mod name {` on one "
-                "line are understood): " + line.strip())
+                "line are understood): " + line.strip()), False
             continue
         name = m.group(1)[2:] if m.group(1).startswith("r#") else m.group(1)
         attrs: list[str] = list(same_line_attrs)
@@ -798,6 +549,8 @@ def _child_module_decls(repo_root: str, rel: str, lines: list[str]):
                 attrs.extend(more)
                 i -= 1
                 continue
+            if prev.startswith("#!") and prev.endswith("]"):
+                break  # belongs to the enclosing module
             if prev.startswith("#"):
                 problem = ("unparseable attribute before the `mod` declaration: " + prev)
                 break
@@ -808,6 +561,8 @@ def _child_module_decls(repo_root: str, rel: str, lines: list[str]):
                            "unsupported: " + prev)
             break
         is_gated = any(_attr_gates_vectorized(a) for a in attrs)
+        test_only = any(_cfg_requires_test(_parse_cfg(m.group(1)))
+                        for m in map(_CFG_ATTR.match, map(str.strip, attrs)) if m)
         path_like = [a.strip() for a in attrs if _PATH_TOKEN.search(_DOC_STRING.sub("", a))]
         if problem is None:
             odd = [a for a in path_like if not _PATH_ATTR.match(a)]
@@ -817,11 +572,11 @@ def _child_module_decls(repo_root: str, rel: str, lines: list[str]):
             elif len(path_like) > 1:
                 problem = "more than one `path` attribute on a `mod` declaration"
         if problem is not None:
-            yield lineno, name, None, is_gated, problem
+            yield lineno, name, None, is_gated, problem, test_only
             continue
         if line[:len(line) - len(line.lstrip())]:
             yield lineno, name, None, is_gated, (
-                "indented out-of-line `mod` declaration (inside an inline module)")
+                "indented out-of-line `mod` declaration (inside an inline module)"), test_only
             continue
         path_attr = _PATH_ATTR.match(path_like[0]).group(1) if path_like else None
         if path_attr is not None:
@@ -833,9 +588,9 @@ def _child_module_decls(repo_root: str, rel: str, lines: list[str]):
                     and os.path.exists(os.path.join(repo_root, alt))):
                 child = alt
         if not os.path.exists(os.path.join(repo_root, child)):
-            yield lineno, name, None, is_gated, f"resolved file {child} does not exist"
+            yield lineno, name, None, is_gated, f"resolved file {child} does not exist", test_only
             continue
-        yield lineno, name, child, is_gated, None
+        yield lineno, name, child, is_gated, None, test_only
 
 
 def check_leg3(repo_root: str = ".") -> int:
@@ -915,7 +670,7 @@ def check_leg3(repo_root: str = ".") -> int:
     decl_count = 0
     while queue:
         parent = queue.pop(0)
-        for lineno, name, child, is_gated, problem in _child_module_decls(
+        for lineno, name, child, is_gated, problem, _ in _child_module_decls(
                 repo_root, parent, texts[parent]):
             where = f"{parent}:{lineno}"
             decl_count += 1
@@ -1013,57 +768,6 @@ def _leg1_on_dict(meta: dict) -> int:
         return check_leg1(tmp_path)
     finally:
         os.unlink(tmp_path)
-
-
-def _leg2_dynamic_on_bytes(base_bytes: bytes, head_bytes: bytes,
-                           base_tok: int | None, head_tok: int | None,
-                           base_decl_names: list[str] | None = None,
-                           head_decl_names: list[str] | None = None) -> int:
-    """Run the dynamic leg2 check on in-memory wasm bytes + declarations.
-
-    A token of None writes an EMPTY declaration file (missing field) to exercise the
-    fail-safe default (reads as 0). Otherwise writes {"change_token": <int>}.
-
-    base_decl_names / head_decl_names exercise MECHANISM V2: each is a list of file names
-    materialised inside a temp declarations directory (e.g. ["1720.json", "README.md"]).
-    None => no directory passed (V2 disabled for that side).
-    """
-    paths: list[str] = []
-    dirs: list[str] = []
-
-    def _write(data: bytes | str, suffix: str) -> str:
-        mode = "wb" if isinstance(data, bytes) else "w"
-        with tempfile.NamedTemporaryFile(mode=mode, suffix=suffix, delete=False) as tmp:
-            tmp.write(data)
-            paths.append(tmp.name)
-            return tmp.name
-
-    def _mkdir(names: list[str] | None) -> str | None:
-        if names is None:
-            return None
-        d = tempfile.mkdtemp()
-        dirs.append(d)
-        for n in names:
-            with open(os.path.join(d, n), "w") as fh:
-                fh.write("{}")
-        return d
-
-    base_wasm = _write(base_bytes, ".wasm")
-    head_wasm = _write(head_bytes, ".wasm")
-    base_decl = _write("{}" if base_tok is None else json.dumps({"change_token": base_tok}), ".json")
-    head_decl = _write("{}" if head_tok is None else json.dumps({"change_token": head_tok}), ".json")
-    base_dir = _mkdir(base_decl_names)
-    head_dir = _mkdir(head_decl_names)
-    try:
-        return check_leg2_dynamic(base_wasm, head_wasm, base_decl, head_decl,
-                                  base_dir, head_dir)
-    finally:
-        for p in paths:
-            os.unlink(p)
-        for d in dirs:
-            for n in os.listdir(d):
-                os.unlink(os.path.join(d, n))
-            os.rmdir(d)
 
 
 def _leg3_on_tree(files: dict[str, str]) -> int:
@@ -1221,8 +925,8 @@ _LEG3_TREES_GATING_CFG = [
 
 def run_self_test() -> int:
     """
-    Run built-in tripwires. Both MUST detect violations (exit non-zero).
-    Returns 0 only if both tripwires correctly rejected their bad input.
+    Run the built-in tripwires of legs 1 and 3; leg 2 proves its own poison on every run.
+    Returns 0 only if every tripwire gave the right answer.
     """
     all_passed = True
 
@@ -1251,51 +955,6 @@ def run_self_test() -> int:
         print("TRIPWIRE 1 (leg1): PASS — guard correctly detected 'vectorized' in synthetic fixture")
     else:
         print("TRIPWIRE 1 (leg1): FAIL — guard did NOT detect 'vectorized'; the leg1 check is broken")
-        all_passed = False
-
-    # ----- Tripwire 2: Leg 2 (dynamic) must reject an UNDECLARED byte change -----
-    # sq-v3nel: the dynamic check compares base-tree vs head-tree feature-OFF
-    # wasm bytes in the SAME run. Differing bytes with an un-bumped change_token MUST fail.
-    rc = _leg2_dynamic_on_bytes(b"\x00wasm-base", b"\x00wasm-headX", base_tok=0, head_tok=0)
-    if rc != 0:
-        print("TRIPWIRE 2 (leg2): PASS — dynamic check correctly rejected an UNDECLARED "
-              "feature-OFF byte change (bytes differ, change_token un-bumped)")
-    else:
-        print("TRIPWIRE 2 (leg2): FAIL — dynamic check did NOT reject an undeclared change; "
-              "the leg2 check is broken")
-        all_passed = False
-
-    # ----- Tripwire 3: Leg 2 (dynamic) must ACCEPT a declared byte change (guard sanity) -----
-    rc = _leg2_dynamic_on_bytes(b"\x00wasm-base", b"\x00wasm-headX", base_tok=0, head_tok=1)
-    if rc == 0:
-        print("TRIPWIRE 3 (leg2): PASS — dynamic check accepted a DECLARED change "
-              "(bytes differ, change_token 0 -> 1)")
-    else:
-        print("TRIPWIRE 3 (leg2): FAIL — dynamic check rejected a declared change; false positive")
-        all_passed = False
-
-    # ----- Tripwire 4: Leg 2 V2 must ACCEPT a per-PR declaration FILE added by head -----
-    # sq-v3nel-v2: scalar token unchanged, but head added 1720.json not in base.
-    rc = _leg2_dynamic_on_bytes(b"\x00wasm-base", b"\x00wasm-headX", base_tok=0, head_tok=0,
-                                base_decl_names=["README.md"],
-                                head_decl_names=["README.md", "1720.json"])
-    if rc == 0:
-        print("TRIPWIRE 4 (leg2 V2): PASS — dynamic check accepted a DECLARED change via a "
-              "new per-PR file (bench/feature-off-declarations/1720.json added by head)")
-    else:
-        print("TRIPWIRE 4 (leg2 V2): FAIL — V2 file declaration rejected; false positive")
-        all_passed = False
-
-    # ----- Tripwire 5: Leg 2 V2 must REJECT when NO new file is added (README-only) -----
-    # A README.md present on both sides is NOT a declaration; scalar token also unchanged.
-    rc = _leg2_dynamic_on_bytes(b"\x00wasm-base", b"\x00wasm-headX", base_tok=0, head_tok=0,
-                                base_decl_names=["README.md"],
-                                head_decl_names=["README.md"])
-    if rc != 0:
-        print("TRIPWIRE 5 (leg2 V2): PASS — no new per-PR file (only README on both sides) "
-              "correctly rejected as UNDECLARED")
-    else:
-        print("TRIPWIRE 5 (leg2 V2): FAIL — undeclared change slipped through V2; the gate is disabled")
         all_passed = False
 
     # ----- Tripwire 6: Leg 3 must reject an ungated reference in an exec child module -----
@@ -1400,8 +1059,7 @@ def run_self_test() -> int:
         all_passed = False
 
     if all_passed:
-        print("\n[self-test] OK — all tripwires fired correctly. The guards can fail (and "
-              "the dynamic leg2 accepts a declared change).")
+        print("\n[self-test] OK — all tripwires fired correctly. The guards can fail.")
         return 0
     else:
         print("\n[self-test] FAIL — one or more tripwires did not fire. Fix the guard logic.")
@@ -1419,41 +1077,22 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--leg1", metavar="METADATA_JSON",
                       help="cargo metadata JSON to check for vectorized absence")
-    mode.add_argument("--leg2-dynamic", dest="leg2_dynamic", nargs=4,
-                      metavar=("BASE_WASM", "HEAD_WASM", "BASE_DECL", "HEAD_DECL"),
-                      help="DYNAMIC byte-identity: base-tree vs head-tree feature-OFF wasm "
-                           "+ base/head feature-off-declaration.json (legacy scalar). Add "
-                           "--declarations-dirs for mechanism V2 (per-PR files).")
-    mode.add_argument("--leg2-scope", dest="leg2_scope", nargs=2,
-                      metavar=("BASE_SHA", "HEAD_SHA"),
-                      help="does this range change vectorized code? Writes compare=true|false "
-                           "to $GITHUB_OUTPUT")
+    mode.add_argument("--leg2", action="store_true",
+                      help="poison every file of the feature in a scratch copy and check that "
+                           "the default wasm bundle still compiles")
     mode.add_argument("--leg3", action="store_true",
                       help="cfg-audit of vectorized call sites in lib.rs, exec.rs and "
                            "exec's child modules")
     mode.add_argument("--self-test", dest="self_test", action="store_true",
-                      help="run built-in tripwires (both must exit non-zero to pass)")
-    parser.add_argument("--declarations-dirs", dest="declarations_dirs", nargs=2,
-                        metavar=("BASE_DIR", "HEAD_DIR"),
-                        help="MECHANISM V2 (sq-v3nel-v2): base-tree and head-tree "
-                             "bench/feature-off-declarations/ directories. A PR declares by "
-                             "adding its own <PR-number>.json file (set difference). Combined "
-                             "with --leg2-dynamic; either mechanism satisfies the gate.")
+                      help="run built-in tripwires (they must fire to pass)")
     parser.add_argument("--repo-root", default=".",
-                        help="repo root for --leg3 and --leg2-scope (default: cwd)")
+                        help="repo root for --leg2 and --leg3 (default: cwd)")
     args = parser.parse_args()
 
     if args.leg1:
         return check_leg1(args.leg1)
-    elif args.leg2_dynamic:
-        base_dir = args.declarations_dirs[0] if args.declarations_dirs else None
-        head_dir = args.declarations_dirs[1] if args.declarations_dirs else None
-        return check_leg2_dynamic(args.leg2_dynamic[0], args.leg2_dynamic[1],
-                                  args.leg2_dynamic[2], args.leg2_dynamic[3],
-                                  base_dir, head_dir)
-    elif args.leg2_scope:
-        return check_leg2_scope(args.repo_root, *args.leg2_scope,
-                                github_output=os.environ.get("GITHUB_OUTPUT", ""))
+    elif args.leg2:
+        return check_leg2(repo_root=args.repo_root)
     elif args.leg3:
         return check_leg3(repo_root=args.repo_root)
     elif args.self_test:

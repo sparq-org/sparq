@@ -154,16 +154,39 @@ class PullRequestQueue(unittest.TestCase):
 
 
 class PostMergeLanes(unittest.TestCase):
-    def test_no_merge_loses_its_feature_off_comparison(self):
-        # A newer run replaces a waiting one, so it must start from the last commit that
-        # passed, not from its parent. test_vectorized_feature_off.py runs that step.
+    def test_no_merge_escapes_the_feature_off_check(self):
+        # A newer run replaces a waiting one, so each run must check the whole tree. The script
+        # holds all the logic, and test_vectorized_feature_off.py tests it; here the workflow
+        # must call each leg once, unconditionally, and let its failure through.
         doc = documents()["vectorized-feature-off.yml"]
+        script = "python3 scripts/check-vectorized-feature-off.py"
         self.assertEqual(doc["concurrency"], {
             "group": "vectorized-feature-off-${{ github.ref }}", "cancel-in-progress": False})
-        job = doc["jobs"]["artifact-exact-equality"]
-        self.assertEqual(job["permissions"], {"contents": "read", "actions": "read"})
-        base, = (step for step in job["steps"] if step.get("id") == "base")
-        self.assertIn("runs?branch=main&event=push&status=success", base["run"])
+        self.assertNotIn("defaults", doc)
+        self.assertEqual(sorted(doc["jobs"]), ["default-build", "quick-gates"])
+        for job in doc["jobs"].values():
+            self.assertEqual(sorted(job), ["concurrency", "name", "runs-on", "steps"])
+            for step in job["steps"]:
+                self.assertLessEqual(set(step), {"name", "uses", "with", "run", "env", "if"})
+        runs = [step for step in doc["jobs"]["default-build"]["steps"] if "run" in step]
+        self.assertEqual([(step["run"], step.get("if"), step.get("env")) for step in runs], [
+            (f"{script} --leg2", None, None),
+            ("python3 scripts/tests/test_vectorized_feature_off.py", "always()", None)])
+        quick = doc["jobs"]["quick-gates"]["steps"]
+        self.assertFalse([step for step in quick if "if" in step])
+        for command in (f"{script} --leg1 metadata.json", f"{script} --self-test",
+                        f"{script} --leg3"):
+            self.assertTrue([step for step in quick if command in step.get("run", "").split("\n")],
+                            command)
+
+    def test_the_feature_off_check_runs_when_its_inputs_change(self):
+        events = triggers(documents()["vectorized-feature-off.yml"])
+        self.assertIsNone(events["workflow_dispatch"])
+        self.assertEqual(set(events["push"]["paths"]), {
+            "**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain*", ".cargo/**",
+            "js/package.json", ".github/workflows/vectorized-feature-off.yml",
+            "scripts/check-vectorized-feature-off.py",
+            "scripts/tests/test_vectorized_feature_off.py"})
 
     def test_every_moved_lane_still_runs_on_main_and_by_hand(self):
         docs = documents()
