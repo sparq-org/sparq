@@ -631,6 +631,12 @@ jobs:
         run: cargo build -p sparq-dl-wasm --target wasm32-unknown-unknown
       - name: clippy (wasm32 target, sparq-dl-wasm, deny warnings)
         run: cargo clippy -p sparq-dl-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      # The post-quantum answer bindings. Not in wasm-deps-guard.sh: the proof stack
+      # links rayon, which runs on the calling thread on wasm32.
+      - name: Build sparq-zk-exact-wasm for the browser target
+        run: cargo build -p sparq-zk-exact-wasm --target wasm32-unknown-unknown
+      - name: clippy (wasm32 target, sparq-zk-exact-wasm, deny warnings)
+        run: cargo clippy -p sparq-zk-exact-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
       # The ODRL evaluator bundle behind the site's usage-control demo. One feature state.
       - name: Build sparq-policy-wasm for the browser target
         run: cargo build -p sparq-policy-wasm --target wasm32-unknown-unknown
@@ -3166,8 +3172,8 @@ jobs:
     # sites per crate (a hermetic, build-free source scan that strips comments/strings)
     # and FAILS if any crate rose above its committed snapshot in bench/unsafe-snapshot.json
     # without a corresponding compliance/memsafety/unsafe-register.md update + re-seed.
-    # The site check also rejects stale locations, missing rows and duplicates,
-    # including source moves that leave per-crate counts unchanged.
+    # The site check also rejects stale site names, missing rows and duplicates,
+    # including changes that leave per-crate counts unchanged.
     # Unlike `geiger` this is a hard gate (no continue-on-error). No cargo
     # build / cargo-geiger needed: geiger cannot run the virtual workspace manifest and
     # is too heavy/flaky for a gating lane (hence its `|| true`); the deterministic

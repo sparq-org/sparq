@@ -176,6 +176,7 @@ _FULL_TIER: list[tuple[str, str]] = [
     # The zkRDF entry comes FIRST: first match wins, and `sparq-zk*` would swallow it.
     ("crates/sparq-zkrdf/**", "the zkRDF verifier and the published-proof exchange"),
     ("crates/sparq-zk*/**", "the ZK prover/verifier estate"),
+    ("crates/sparq-whir/**", "the hash-based proof system of the exact engine"),
     ("crates/sparq-merkle-suite/**", "the frozen SHA Merkle suite a published proof commits to"),
     ("crates/sparq-vc/**", "verifiable credentials"),
     ("crates/sparq-canon/**", "RDF canonicalisation — every commitment is taken over its output"),

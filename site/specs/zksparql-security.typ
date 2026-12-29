@@ -240,7 +240,7 @@ Only the ML-DSA-44 issuer signature has post-quantum assurance in these suites.
 
 = Exact proof method <sec-sec-exact>
 
-#cite("ZKSPARQL-EXACT-METHOD") covers hidden Schnorr credentials under listed keys or a pinned list. The method makes no claim under #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4"). The analysis covers profile `algebra-bn254-v13`. All its steps are assumed. The `+` entries below hold only if V adopts the stated bound and its assumed steps. #mreq("VCQ-REQ-15") lets V list the method only when V’s policy names it for use without these requirements.
+#cite("ZKSPARQL-EXACT-METHOD") covers hidden Schnorr credentials under listed keys or a pinned list. The method makes no claim under #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4"). The analysis covers profile `algebra-bn254-v14`. All its steps are assumed. The `+` entries below hold only if V adopts the stated bound and its assumed steps. #mreq("VCQ-REQ-15") lets V list the method only when V’s policy names it for use without these requirements.
 
 Third parties trust the setup owner to generate the approved artifacts honestly and destroy the secrets (EXACT-18–20). Assume Groth16 KS with the extended artifacts. Binding the statement words to a proof also assumes weak simulation extractability of Groth16 with the appended input rows (WSE-G16): after seeing honest proofs, an adversary that outputs an accepted proof for other inputs knows a witness for them. X is the generic-group extractor of #cite("GROTH16"), with error εKS. No published proof of knowledge soundness covers the auxiliary elements `[τ^i]₁`, `[τ]₂` and `[τ^N]₂` of EXACT-18. The bound also assumes exhaustive honest projections under COL-38 (CA1), on which duplicate and status checks rely, binding encodings, correct evaluation and checks (EXACT-21–44) and atomic challenge storage (STORE).
 
@@ -449,7 +449,7 @@ Under ZV6, G6 yields hidden signatures. Revealed evidence transfers (@sec-sec-pr
 #table(
   columns: (1.35fr,0.55fr,0.55fr,2.65fr),
   table.header([Table 13 backend], [C], [Q], [Basis]),
-  [Succinct B1], [`+` (a) conjectured], [`+` (b) conjectured], [ZV6 assumes random oracles and RISC Zero’s conjectured soundness of 96 bits (RISC-V prover) and 99 bits (recursion) #cite("RISC0-SECURITY"). These figures rest on a proximity conjecture of the kind that #cite("CS-2025") refutes for some parameters. No proven bound or pinned recursion analysis applying #cite("QROM-ARGS") is known.],
+  [Succinct B1], [`+` (a) conjectured], [`+` (b) conjectured], [ZV6 assumes random oracles and B1 for version 3.2.0. RISC Zero states conjectured soundness only for version 3.0, 96 bits (RISC-V prover) and 99 bits (recursion) #cite("RISC0-SECURITY"), and no figures for 3.2.0 are known. The 3.0 figures rest on a proximity conjecture of the kind that #cite("CS-2025") refutes for some parameters. No proven bound or pinned recursion analysis applying #cite("QROM-ARGS") is known.],
   [Groth16 B1], [`+` (q)], [− (r)], [ZV6 needs inner B1, a correct verification circuit, honest secret setup and DL-BN254 (@sec-sec-groups). Shor defeats DL-BN254.],
   [Succinct B2], [open (c)], [open (c)], [Recursive receipts, control identifiers and outer fields lack analysis.],
   [Groth16 B2 per receipt], [`+` (s)], [`+` (t)], [ZV7/ZV9 assume perfect proof privacy despite soundness loss. Source inspection ties outer fields to version, image and journal #cite("RISC0-ZKVM").],
@@ -797,7 +797,7 @@ composition with the signature proofs through shared masks and one challenge, wh
     RISC Zero zkVM documentation, version 3.0.]),
 ("RISC0-ZKVM", [RISC Zero.
     #link("https://github.com/risc0/risc0/tree/v3.2.0")[_RISC Zero zkVM_].
-    Release v3.2.0, as distributed in `vendor/zk-sdk` of sparq.]),
+    Release v3.2.0, as distributed in `vendor/zk-sdk` of sparq at commit `30c3cfae3099b6e07ea98a8dbdb35f8d6c4e5219`.]),
 ("RS-GAPS", [Ben-Sasson, E.; Carmon, D.; Haböck, U.; Kopparty, S.; Saraf, S. #emph[On
     Proximity Gaps of Reed–Solomon Codes]. STOC 2026.
     https://doi.org/10.1145/3798129.3800827.]),

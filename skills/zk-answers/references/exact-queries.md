@@ -8,7 +8,7 @@ with `columns::TEXT_SCHEMA` or [relative IRIs](exact-order.md#relative-iris)
 with `columns::REFERENCE_SCHEMA` (`IRIPATH2`). Reissue provisional `IRIPATH1`
 credentials and regenerate their setup and pins. Read `Width::encoding` before
 using numeric bounds for [terminal products](exact-order.md#terminal-products) or signed views.
-`Setup::generate()` still selects the age and issuer template.
+For Groth16, `Setup::generate()` selects the age and issuer template.
 Use `Setup::generate_for(&request)?` for general queries and set the maximum credential count, check flags and `max_results` before setup. The public template query travels in the artifact. Use public example constants.
 The circuit reserves `min(live_bound, max_results)` released rows up to 256 and proves the full cardinality. Keep `Error::TooManyRows` local. It precedes consent, and the scheduled service reports only a refusal.
 When `ResourceReport::public_tail` is true, the verifier reconstructs the core bag from the presented columns and replays [eligible final expressions and order](exact-order.md#final-projections) under the native evaluation budget. Both endpoints derive the split from the request.
@@ -59,7 +59,7 @@ reports physical and live rows, expression widths, result rows, answer bytes
 and the first failure. `Request::explain()` includes the full envelope in
 `encoded_bytes` and the serialized holder artifact in `setup_bytes`.
 A zero `setup_bytes` means sizing has not run, as in a plan preview or an
-early failure. Set `max_bytes` for the presentation. Admission charges 160 bytes
+early failure, or that the request is post-quantum and has no setup. Set `max_bytes` for the presentation. Admission charges 160 bytes
 per key bit in `comparison_bits`, including repeated orders, cuts and aggregate comparisons. This
 early budget and the separate serialized setup cap each allow 128 MiB.
 A registered key supplies the fixed size. Add the current query's source

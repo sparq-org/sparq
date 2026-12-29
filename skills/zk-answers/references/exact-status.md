@@ -32,7 +32,7 @@ request.checks.signed_status = Some(SignedStatus {
 let inputs = Inputs { snapshots: &[list], ..Default::default() };
 ```
 
-Leave `checks.status` and `input_commitment` absent. For the subject age check call `request.subject_age_signed(cutoff, validity_time, lists)`. Order the summaries by zero-based issuer position in `request.issuers`, then purpose (revocation before suspension), then URL. Include at least one revocation list per key. Supply both purposes if an issuer signs both. Duplicate tuples are refused. The request accepts up to eight summaries.
+Leave `checks.status` and `input_commitment` absent. The post-quantum method `exact-whir` refuses signed status. For the subject age check call `request.subject_age_signed(cutoff, validity_time, lists)`. Order the summaries by zero-based issuer position in `request.issuers`, then purpose (revocation before suspension), then URL. Include at least one revocation list per key. Supply both purposes if an issuer signs both. Duplicate tuples are refused. The request accepts up to eight summaries.
 
 Each list must be current by the start of the request, expire strictly after its inclusive end and be at most `max_age_seconds` old at that end. The status check applies at the signed as-of instant. A later revocation counts from the next summary. Cache lifetime cannot extend the request window. Use the stored request and the authoritative acceptance clock for online or offline acceptance.
 

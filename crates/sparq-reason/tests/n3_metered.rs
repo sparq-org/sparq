@@ -226,3 +226,77 @@ fn metered_deadline_is_a_tag_and_never_debits_a_failed_closure() {
     assert_eq!(ledger.spent(Dim::JoinRows), 0);
     assert_eq!(ledger.spent(Dim::ClosureFacts), 0);
 }
+
+#[test]
+fn stratified_charges_include_rejected_joins_and_repeated_firings() {
+    let rules = compile(
+        "@prefix : <urn:> . @prefix log: <http://www.w3.org/2000/10/swap/log#> .
+         :a :edge :b . :b :edge :b .
+         { ?x :edge ?x } => { ?x :block :yes . ?x :mark :yes } .
+         { ?x :edge ?y . ?y :mark :yes } => { ?x :joined ?y } .
+         { ?x :joined ?y . ?s log:notIncludes { ?x :block ?z . ?x :mark ?z } }
+            => { ?x :allowed ?y } .",
+    )
+    .unwrap();
+    assert_eq!(rules.n_strata(), 2);
+
+    // The first stratum charges 6, 6, 2. The repeated variable rejects one
+    // row after charging it. Both full rounds above it cost 2 + 1 + 1 + 1.
+    let mut limits = ClosureLimits::default();
+    limits.max_rounds = 5;
+    limits.max_facts = 7;
+    limits.max_join_rows = 6;
+    limits.max_total_join_rows = 24;
+    let mut dict = Dict::new();
+    let (closure, charge) = eval_charged(&mut dict, &[], &rules, limits).unwrap();
+    assert_eq!(charge.join_rows, Some(24));
+    assert_eq!(charge.facts, 7);
+    let allowed = dict.intern_iri("urn:allowed");
+    let b = dict.intern_iri("urn:b");
+    assert!(closure.contains(&[dict.intern_iri("urn:a"), allowed, b]));
+    assert!(!closure.contains(&[b, allowed, b]));
+
+    let mut tight = limits;
+    tight.max_total_join_rows = 23;
+    let refusal = |cap| eval_charged(&mut Dict::new(), &[], &rules, cap).unwrap_err();
+    assert_eq!(
+        refusal(tight),
+        "n3: forward closure limit exceeded: the closure's premise joins and rule firings would \
+         produce more than max_total_join_rows (23) binding rows over all its rounds: the rules \
+         keep joining patterns whose matches multiply (raise ClosureLimits::max_total_join_rows \
+         to allow more)"
+    );
+    tight = limits;
+    tight.max_join_rows = 5;
+    assert!(refusal(tight).contains("max_join_rows (5)"));
+    tight = limits;
+    tight.max_rounds = 4;
+    assert!(refusal(tight).contains("(4 rounds, 7 facts)"));
+    tight = limits;
+    tight.max_facts = 6;
+    assert!(refusal(tight).contains("(5 rounds, 6 facts)"));
+}
+
+#[test]
+fn concatenation_checks_an_existing_output_after_exact_sizing() {
+    let rules = compile(
+        r#"@prefix : <urn:> .
+           @prefix string: <http://www.w3.org/2000/10/swap/string#> .
+           :a :value 7, 8 . :a :target "urn:base7" .
+           { ?x :value ?v . ?x :target ?t . (:base ?v) string:concatenation ?t }
+             => { ?x :matches ?v } ."#,
+    )
+    .unwrap();
+    let mut limits = ClosureLimits::default();
+    // The input list and rendered values fit, the numeric upper bound does not.
+    limits.max_term_bytes = 400;
+    let mut d = Dict::new();
+    let (closure, _) = eval_charged(&mut d, &[], &rules, limits).unwrap();
+    let matches = d.intern_iri("urn:matches");
+    let results: Vec<_> = closure
+        .into_iter()
+        .filter(|row| row[1] == matches)
+        .collect();
+    let seven = d.intern_lit("7", "http://www.w3.org/2001/XMLSchema#integer", None);
+    assert_eq!(results, [[d.intern_iri("urn:a"), matches, seven]]);
+}

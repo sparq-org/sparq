@@ -278,6 +278,14 @@ fn unsupported_requests_are_refused_before_any_contribution() {
         key.joint(&other, &r.domain).err(),
         Some(Error::UnsupportedChecks)
     );
+    // The parties make a Groth16 proof, so registry issuers do not fit.
+    let docs = [1, 2].map(|i| (i, crate::tests::licence(i, &[], false).document));
+    let (issuers, _) = crate::tests::registry::wallet(sparq_merkle_suite::columns::SCHEMA, &docs);
+    let hashed = crate::tests::registry::pq_request(issuers, &r.query);
+    assert_eq!(
+        key.joint(&hashed, &hashed.domain).err(),
+        Some(Error::UnsupportedChecks)
+    );
     let mut bound = r.clone();
     bound.checks.holder_binding = Some(vec![]);
     let mut listed = r.clone();

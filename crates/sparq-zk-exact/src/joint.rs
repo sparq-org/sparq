@@ -71,6 +71,10 @@ impl Approved {
         if origin != req.domain {
             return Err(Error::Refused);
         }
+        // The parties make a Groth16 proof.
+        if req.is_pq() {
+            return Err(Error::UnsupportedChecks);
+        }
         let plan = self.validated(req)?;
         let shape = req.shape_for(&plan);
         let bound = shape.holder || shape.pseudonym;
@@ -319,6 +323,7 @@ impl Session<'_> {
             slots,
             blinder,
             pseudonym: Default::default(),
+            pq_blinder: Fr::from(0),
             agreed: Some(messages.to_vec()),
         };
         let (native, parts) = relation.assign_parts()?;

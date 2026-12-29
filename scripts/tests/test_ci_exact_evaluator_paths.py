@@ -241,7 +241,7 @@ class ExactEngine(unittest.TestCase):
     def test_the_run_on_main_covers_engine_and_adapter_inputs(self):
         paths = suite_paths("zk-exact-engine.yml")
         self.assertFalse(any(path.startswith("!") for path in paths))
-        for crate in ("sparq-zk-exact", "sparq-core", "sparq-engine", "sparq-substrate",
+        for crate in ("sparq-zk-exact", "sparq-zk-exact-wasm", "sparq-whir", "sparq-core", "sparq-engine", "sparq-substrate",
                       "sparq-merkle-suite", "sparq-zk", "sparq-canon"):
             self.assertIn(f"crates/{crate}/**", paths)
         for path in ("vendor/spargebra/**", "vendor/spargebra-shim/**", "proof-methods/answers/**",
@@ -254,7 +254,7 @@ class ExactEngine(unittest.TestCase):
 
     def test_whole_suite_on_each_backend(self):
         jobs = workflow_jobs(ENGINE_WORKFLOW)
-        self.assertEqual(set(jobs), {"portable", "arkworks", "compact"})
+        self.assertEqual(set(jobs), {"portable", "arkworks", "bindings", "compact"})
         for backend, flags in (("portable", ""), ("arkworks", " --release --no-default-features")):
             job = jobs[backend]
             self.assertNotRegex(job, r"(?m)^ +(?:if|continue-on-error|matrix):")
@@ -267,6 +267,16 @@ class ExactEngine(unittest.TestCase):
         self.assertIn("bash scripts/tests/test_exact_routing.sh --no-default-features", jobs["arkworks"])
         for suite in ("test_exact_blinding", "test_bench_routing"):
             self.assertIn(f"python3 scripts/tests/{suite}.py", jobs["arkworks"])
+
+    def test_the_bindings_run_natively_in_node_and_in_a_browser(self):
+        job = workflow_jobs(ENGINE_WORKFLOW)["bindings"]
+        self.assertNotRegex(job, r"(?m)^ +(?:if|continue-on-error):")
+        for command in ("cargo test --locked --release -p sparq-whir -p sparq-zk-exact-wasm",
+                        "wasm-pack test --node --release",
+                        "wasm-pack test --node --release -- --locked -- --include-ignored",
+                        'node tests/js/node.mjs "$RUNNER_TEMP"',
+                        'node tests/js/browser.mjs "$RUNNER_TEMP"'):
+            self.assertRegex(job, rf"(?m)^ +(?:run: )?{re.escape(command)}$")
 
     def test_compact_step_requires_both_suites_and_a_successful_cargo_run(self):
         job = workflow_jobs(ENGINE_WORKFLOW)["compact"]
