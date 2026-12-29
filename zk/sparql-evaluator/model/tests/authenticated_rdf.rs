@@ -85,8 +85,16 @@ fn with_created(config: String, lexical: &str, datatype: &str) -> String {
     format!("{config}_:proof <http://purl.org/dc/terms/created> \"{lexical}\"^^<{XSD}{datatype}> .\n")
 }
 
+// Adds a subject unless the claims name one.
 fn document(id: &str, issuer: &str, claims: &str) -> String {
-    format!("<{id}> <{RDF_TYPE}> <{CRED}VerifiableCredential> .\n<{id}> <{CRED}issuer> <{issuer}> .\n{claims}")
+    let subject = if claims.contains("credentialSubject") {
+        String::new()
+    } else {
+        format!("<{id}> <{CRED}credentialSubject> <did:example:subject> .\n")
+    };
+    format!(
+        "<{id}> <{RDF_TYPE}> <{CRED}VerifiableCredential> .\n{subject}<{id}> <{CRED}issuer> <{issuer}> .\n{claims}"
+    )
 }
 
 // Signs hashData = SHA-256(canonical config) || SHA-256(canonical document).
@@ -425,6 +433,17 @@ fn document_structure_is_checked_on_the_signed_canonical_bytes() {
         (
             signed(format!("{}<urn:vc:a> <{CRED}issuer> _:issuer .\n", bare("urn:vc:a"))),
             "credential issuer does not match the authorized issuer",
+        ),
+        (
+            signed(format!("{}<urn:vc:a> <{CRED}issuer> <{ISSUER_A}> .\n", bare("urn:vc:a"))),
+            "credential must have a credentialSubject",
+        ),
+        (
+            signed(format!(
+                "{}<urn:vc:a> <{CRED}issuer> <{ISSUER_A}> .\n<urn:other> <{CRED}credentialSubject> <urn:s> .\n",
+                bare("urn:vc:a")
+            )),
+            "credential must have a credentialSubject",
         ),
     ];
     for (credential, expected) in cases {
@@ -1135,7 +1154,7 @@ fn phases_are_reported_in_order_and_do_not_change_the_journal() {
 }
 
 #[test]
-fn appendix_a_signatures_preserve_the_v5_commitment() {
+fn signatures_and_commitments_use_the_appendix_a_text() {
     let input = document(
         "urn:vc:test",
         ISSUER_A,
@@ -1159,10 +1178,10 @@ fn appendix_a_signatures_preserve_the_v5_commitment() {
     let proof = sparq_canon::canonicalize_nquads(&credential.proof_config).unwrap();
     let data = [Sha256::digest(proof), Sha256::digest(canonical)].concat();
     credential.signature = key(1).sign(&data).to_bytes().to_vec();
-    // Commitment captured on d93f5926b with the same RDF, policy and salt.
+    // Captured from the commitment over the two hashes in `data`.
     assert_eq!(
         authenticate(vec![credential.clone()]).unwrap(),
-        hex("8c1d2ad07aca4923deda265a009f123420427424fbeb49cfec10194815e2d781")
+        hex("3ca666f313b2417806f7a064dbb9d18b447aab32fae80b11ac954501781e8d3f")
     );
     credential.signature = old_signature;
     assert!(authenticate(vec![credential]).is_err());

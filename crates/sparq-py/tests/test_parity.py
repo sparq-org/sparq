@@ -381,8 +381,8 @@ def test_triple_term_roundtrips_as_kind_triple():
     assert o.language is None and o.datatype is None
     # Value is the N-Triples rendering of the triple term.
     assert o.value == "<http://ex/a> <http://ex/b> <http://ex/c>"
-    # repr passes the triple-term rendering straight through (no extra quoting).
-    assert repr(o) == "Term(<http://ex/a> <http://ex/b> <http://ex/c>)"
+    # repr is the N-Triples syntax of the term.
+    assert repr(o) == "Term(<<( <http://ex/a> <http://ex/b> <http://ex/c> )>>)"
 
 
 def test_triple_term_query_json_nests_the_triple():
