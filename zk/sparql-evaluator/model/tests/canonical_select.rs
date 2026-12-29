@@ -185,6 +185,57 @@ fn only_ties_that_positions_leave_open_require_rdfc_capacity() {
 }
 
 #[test]
+fn labels_and_input_order_never_show_in_a_bag() {
+    let permutations = |n: usize| {
+        let mut all = vec![vec![]];
+        for i in 0..n {
+            all = all
+                .into_iter()
+                .flat_map(|p: Vec<usize>| {
+                    (0..=i).map(move |at| {
+                        let mut p = p.clone();
+                        p.insert(at, i);
+                        p
+                    })
+                })
+                .collect();
+        }
+        all
+    };
+    // One tied group each. The last two need the issuer.
+    for (table, issuer) in [
+        // Nodes in two columns, and rows that differ partly in repeated nodes.
+        (&[[0, 1], [2, 0], [3, 4], [5, 3]][..], true),
+        (&[[0, 1], [2, 0], [3, 3]], false),
+        (&[[0, 1], [0, 2], [0, 3], [4, 0]], false),
+        (&[[0, 1], [0, 1], [2, 3]], false),
+        (&[[0, 1], [1, 0], [2, 2]], true),
+        (&[[0, 1], [1, 2], [2, 0], [3, 4]], true),
+    ] {
+        let nodes = table.iter().flatten().max().unwrap() + 1;
+        let mut expected = None;
+        // A sample is enough for the largest table.
+        let step = if nodes > 5 { 7 } else { 1 };
+        for labels in permutations(nodes).into_iter().step_by(step) {
+            for order in permutations(table.len()) {
+                let rows = order.iter().map(|&i| {
+                    table[i]
+                        .map(|node| blank(format!("n{}", labels[node])))
+                        .to_vec()
+                });
+                let rows = encode(&["x", "y"], rows.collect(), &Default::default()).unwrap();
+                assert_eq!(expected.get_or_insert_with(|| rows.clone()), &rows);
+            }
+        }
+        for policy in &tight() {
+            let rows = table.iter().map(|row| row.map(|n| blank(format!("n{n}"))));
+            let rows = rows.map(|row| row.to_vec()).collect();
+            assert_eq!(encode(&["x", "y"], rows, policy).is_err(), issuer);
+        }
+    }
+}
+
+#[test]
 fn many_unnamed_subjects_do_not_exhaust_the_issuer() {
     // Each subject has the same type and address and its own name.
     let subjects = |label: fn(usize) -> usize| {

@@ -41,18 +41,27 @@ fn settle_ties(rows: &mut [Vec<Option<Term>>]) -> bool {
     for places in uses.values_mut() {
         places.sort_unstable();
     }
-    let places = |cell: &Option<Term>| match cell {
-        Some(Term::BlankNode(node)) => uses.get(node.as_str()),
+    // Compare ranks, so that a node with many places costs no more than others.
+    let mut nodes: Vec<_> = uses.iter().collect();
+    nodes.sort_unstable_by_key(|(_, places)| *places);
+    let mut ranks = BTreeMap::new();
+    for (rank, equal) in nodes.chunk_by(|a, b| a.1 == b.1).enumerate() {
+        for (node, places) in equal {
+            ranks.insert(node.as_str(), (rank, places.len() > 1));
+        }
+    }
+    let rank = |cell: &Option<Term>| match cell {
+        Some(Term::BlankNode(node)) => ranks.get(node.as_str()).copied(),
         _ => None,
     };
     for tied in rows.chunk_by_mut(same_group) {
-        tied.sort_by_cached_key(|row| row.iter().map(places).collect::<Vec<_>>());
+        tied.sort_by_cached_key(|row| row.iter().map(rank).collect::<Vec<_>>());
     }
     !rows.windows(2).any(|w| {
         let cells = || w[0].iter().zip(&w[1]);
         blank_tie(&w[0], &w[1])
-            && cells().all(|(x, y)| places(x) == places(y))
-            && cells().any(|(x, y)| x != y && places(x).is_some_and(|p| p.len() > 1))
+            && cells().all(|(x, y)| rank(x) == rank(y))
+            && cells().any(|(x, y)| x != y && rank(x).is_some_and(|(_, repeated)| repeated))
     })
 }
 
