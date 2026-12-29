@@ -492,6 +492,52 @@ class ScanRefsTests(unittest.TestCase):
             self.assertNotIn(("crate-a", "crates/crate-a/README.md"), resolved)
 
 
+class SymlinkScanTests(unittest.TestCase):
+    """m5: a path inside a crate only BY NAME is read from wherever it really is."""
+
+    def _refs(self, build) -> set[tuple[str, str]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "crates/crate-a/src").mkdir(parents=True)
+            (root / "crates/crate-a/Cargo.toml").write_text('name = "crate-a"\n')
+            (root / "crates/crate-a/src/lib.rs").write_text("")
+            (root / "shared").mkdir()
+            build(root)
+            return {(r.crate, r.resolved)
+                    for r in audit.scan_refs(str(root), audit.enumerate_crates(str(root)))}
+
+    def test_a_source_file_linked_in_from_outside_is_an_out_of_crate_input(self):
+        def build(root: Path) -> None:
+            (root / "shared/net.rs").write_text("pub fn f() {}\n")
+            (root / "crates/crate-a/src/net.rs").symlink_to("../../../shared/net.rs")
+        self.assertIn(("crate-a", "shared/net.rs"), self._refs(build))
+
+    def test_a_linked_directory_is_walked_and_its_reads_are_found(self):
+        """`os.walk` does not open a directory symlink by default, so everything a
+        linked-in module reads would go unaudited."""
+        def build(root: Path) -> None:
+            (root / "shared/mod").mkdir()
+            (root / "shared/mod/read.rs").write_text(
+                'const X: &str = include_str!("../../../../corpus/data.ttl");\n')
+            (root / "corpus").mkdir()
+            (root / "corpus/data.ttl").write_text("")
+            (root / "crates/crate-a/src/linked").symlink_to("../../../shared/mod")
+        refs = self._refs(build)
+        self.assertIn(("crate-a", "shared/mod/read.rs"), refs)
+        self.assertIn(("crate-a", "corpus/data.ttl"), refs)
+
+    def test_a_link_that_stays_inside_the_crate_is_not_an_input(self):
+        def build(root: Path) -> None:
+            (root / "crates/crate-a/src/real.rs").write_text("")
+            (root / "crates/crate-a/src/alias.rs").symlink_to("real.rs")
+        self.assertEqual(self._refs(build), set())
+
+    def test_a_link_that_points_at_its_own_parent_does_not_loop(self):
+        def build(root: Path) -> None:
+            (root / "crates/crate-a/src/loop").symlink_to("..")
+        self._refs(build)  # returns at all
+
+
 class RootLiteralScanTests(unittest.TestCase):
     """Reads of the four roots a full-run trigger does NOT prove coverage for.
 

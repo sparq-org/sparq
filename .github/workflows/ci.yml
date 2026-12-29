@@ -50,9 +50,9 @@ env:
   # The engine's id-fold differential walks a three-axis grid; unset, it walks every
   # pair of axes, and this selects the three-way corners too. Set wherever the suites
   # run AFTER a merge and deliberately NOT on the pull-request check, whose budget is
-  # the point. (The engine test that reads it comes from the slow-tests lane; until
-  # that lands this variable is inert.) scripts/tests/test_ci_fast_scope.py pins which
-  # side of the split sets it.
+  # the point: crates/sparq-engine/src/exec/id_groups_tests.rs reads it, so the corners
+  # are skipped on BOTH tiers of the gate (docs/branch-protection.md records that).
+  # scripts/tests/test_ci_fast_scope.py pins which side of the split sets it.
   SPARQ_FULL_DIFFERENTIALS: "1"
   # sq-shacl-flake: harden EVERY job against transient crates.io
   # registry download hiccups. A `curl failed` mid-download of a single crate
