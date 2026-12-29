@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Echo libtest output and require each named test to pass exactly once."""
+"""Select the short exact suite and check named results from the full suites."""
 
 import argparse
 from collections import Counter
@@ -7,12 +7,35 @@ import re
 import sys
 
 
-NATIVE = """
-tests::bags::domains::admission_precedes_selection
-tests::bags::domains::indexed_proofs_cover_padded_and_full_selections
+# These tests dominate process-per-test runs, so ci-fast leaves them to
+# both full suites on main while keeping the two whole exchanges in the gate.
+DEFERRED = """
+artifacts::tests::mutations::point_bytes_match_checked_canonical_decoding
+artifacts::tests::owner_registration_and_witness_independent_prefetch
+artifacts::tests::rotation::rotated_keys_share_only_identical_local_templates
+plan::eval::order::tests::the_top_row_is_the_smallest_live_one
+prover::tests::pools_of_any_size_agree
+tests::bags::breadth_constraints
 tests::bags::domains::indexed_count_proofs_match_engine
-tests::bags::admission_and_shape
+tests::bags::domains::indexed_proofs_cover_padded_and_full_selections
+tests::bags::domains::language_emptiness_and_datatype_are_independent
+tests::bags::every_operator_constrained
 tests::bags::exchange_and_layout
+tests::bags::malformed::an_unused_row_never_joins_a_group
+tests::bags::masks_and_absence
+tests::bags::windows::canonical::mixed_lookups_and_inactive_constants_match_issued_answers
+tests::bags::windows::canonical::pages::every_operator_can_supply_a_page_key
+tests::bags::windows::canonical::pages::ordered_page_lookup_pairs_use_one_document
+tests::bags::windows::numeric_ranks_precede_dictionary_ties_at_every_cut
+tests::bags::windows::products::product_rounding_and_written_scale_match_plain_rows
+tests::calendar_agreement
+tests::checks::age_and_issuer_proofs_cover_empty_and_populated_name_views
+tests::linkable::canonical_pair_order_and_all_slot_checks
+""".split()
+
+NATIVE = DEFERRED + """
+tests::bags::domains::admission_precedes_selection
+tests::bags::admission_and_shape
 tests::bags::duplicate_select_exchange_matches_engine
 tests::bags::windows::canonical::pages::ordered_page_admission_follows_the_key_operands
 artifacts::decode::recover::tests::fixed_exponent_and_roots_match_arkworks
@@ -46,8 +69,6 @@ artifacts::tests::preview_includes_outlined_witnesses_and_rows
 artifacts::tests::preview_keeps_symbolic_rows_and_matches_final_domains
 artifacts::tests::setup_domain_rounding_crosses_the_budget
 artifacts::tests::small_artifact_with_a_different_program_stops_before_extraction
-artifacts::tests::owner_registration_and_witness_independent_prefetch
-artifacts::tests::rotation::rotated_keys_share_only_identical_local_templates
 artifacts::tests::canonical_key_and_owner_sanity
 artifacts::tests::every_extended_key_element
 artifacts::tests::mutations::accepted_body_edits_including_length_prefixes_are_canonical
@@ -56,7 +77,6 @@ artifacts::tests::mutations::coordinated_domain_lengths_still_require_the_local_
 artifacts::tests::mutations::coordinated_query_lengths_still_require_the_local_template
 artifacts::tests::mutations::every_prefix_bit_and_neighbor_requires_matching_payload
 artifacts::tests::mutations::matching_pin_still_requires_the_complete_body_and_local_shape
-artifacts::tests::mutations::point_bytes_match_checked_canonical_decoding
 artifacts::tests::mutations::program_header_edits_require_a_canonical_compilable_ask
 artifacts::tests::mutations::single_bit_header_changes_require_a_canonical_shape
 artifacts::tests::production_key_perturbations
@@ -132,8 +152,12 @@ SUITES = {"native": NATIVE, "compact": COMPACT, "ordered-json": ORDERED_JSON}
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=SUITES)
+    parser.add_argument("suite", choices=[*SUITES, "pr-filter"])
     args = parser.parse_args()
+
+    if args.suite == "pr-filter":
+        print("not (" + " + ".join(f"test(={name})" for name in DEFERRED) + ")")
+        return
 
     # Cargo may print separate summaries for the library, integration tests
     # and doctests. An empty target is fine, an empty run is not.

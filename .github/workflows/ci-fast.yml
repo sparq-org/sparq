@@ -248,7 +248,7 @@ jobs:
       # version, so the version is pinned here and in ci-main.yml's jobs rather than
       # floating to whatever is newest on the day.
       - name: Install cargo-nextest
-        if: steps.plan.outputs.tests_any == 'true'
+        if: steps.plan.outputs.tests_any == 'true' || steps.plan.outputs.zk_exact == 'true'
         uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: nextest@0.9.108
@@ -264,6 +264,11 @@ jobs:
           cargo nextest run ${{ steps.plan.outputs.packages }}
           --profile ${{ steps.plan.outputs.profile }} --no-fail-fast --no-tests=pass
           -E "$FILTERSET"
+      - name: Exact proofs (short suite)
+        if: steps.plan.outputs.zk_exact == 'true'
+        run: |
+          filterset=$(python3 scripts/check-exact-tests.py pr-filter)
+          cargo nextest run --locked -p sparq-zk-exact --profile ci --no-fail-fast -E "$filterset"
       # FULL TIER AND MAIN ONLY. This leg recompiles sparq-lws-core under a second
       # feature set and then runs that crate's whole suite a second time, and every path
       # the SAML suite is about — authentication, authorisation, access control, policy —

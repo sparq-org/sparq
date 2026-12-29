@@ -76,7 +76,7 @@ the workspace `Cargo.toml`, `rust-toolchain*`, `.cargo/**`, a root `clippy.toml`
 `vendor/**`, both workflow files, the two files the plan is made from
 (`ci_fast_scope.py`, `ci_select.py`), `ci/path-ownership.toml`, `.config/nextest.toml`,
 `ci_audit_inputs.py`, and the scripts this job's own steps run (`fetch-conformance.sh`,
-`lib/fetch-retry.sh`, `ci-free-disk.sh`).
+`lib/fetch-retry.sh`, `ci-free-disk.sh`, `check-exact-tests.py`).
 Every path of the diff is checked against it, not just the first that matches something.
 
 **A crate's own `Cargo.toml`** is a change to that crate, in that crate's tier; feature
@@ -284,9 +284,12 @@ merging: `gui`, the rest of `js`, `python`, the site suites, `windows-store`, `l
 and native-composition lanes, the deploy lints and the proving jobs. None of them is required,
 so none can shadow `ci-fast`.
 
-When a pull request changes `sparq-zk-exact`, `ci-fast` runs its default tests through nextest.
-On relevant pushes to `main` or manual dispatch, [`zk-exact-engine`](../.github/workflows/zk-exact-engine.yml)
-runs both prover suites and checks the compact index, JSON ordering and answers adapter.
+`ci-fast` runs a short nextest suite for `sparq-zk-exact` when the crate changes or the planner
+falls back to everything. It keeps both whole exchanges and defers the long tests listed in
+[`check-exact-tests.py`](../scripts/check-exact-tests.py) to the full prover suites.
+[`zk-exact-engine`](../.github/workflows/zk-exact-engine.yml) runs those suites on relevant
+pushes to `main`, including dependency changes, and on manual dispatch. It also checks the
+compact index, JSON ordering and answers adapter.
 
 **Runner lanes.** A push to `main` starts many jobs at once, and GitHub gives runners to the
 oldest job first. So that a new pull request does not wait behind them, each of those jobs
@@ -300,7 +303,8 @@ its own runner and its short jobs take turns in groups of their own, `ci-main-sh
 other short jobs stay outside. `scripts/tests/test_pr_trigger_policy.py` declares how many of
 each group there are, lists the exceptions, and fails when a new post-merge job names no group.
 
-On other events the lanes add no wait of their own. But most workflows run once at a time per
+The three `zk-exact-engine` jobs share lane 5 on both pushes and manual runs on `main`.
+Other workflows use the shared lanes only on pushes. Most workflows run once at a time per
 branch, so a schedule or a dispatch on `main` waits behind a push run of the same workflow,
 which may be waiting for a lane, and the next merge can replace it while it waits. For a commit
 you want to release, dispatch on a branch at that commit: the release gate accepts a run on any

@@ -270,14 +270,19 @@ def sharing_problems(docs: dict[str, dict]) -> list[str]:
     return problems
 
 
-def lane_group(lane: str, job_id: str, matrix: bool) -> str:
-    """The one accepted group: the lane on a push, else a name no other job has.
+def lane_group(workflow: str, lane: str, job_id: str, matrix: bool) -> str:
+    """Use the shared lane on a merge, otherwise a name no other job has.
 
     The job id is written out because `github.job` is empty until the job's steps run.
     """
     own = (f"format('{{0}}-{job_id}-{{1}}', github.run_id, strategy.job-index)" if matrix
            else f"format('{{0}}-{job_id}', github.run_id)")
-    return f"${{{{ github.event_name == 'push' && {lane} || {own} }}}}"
+    condition = "github.event_name == 'push'"
+    if workflow == "zk-exact-engine.yml":
+        # Dispatch on main must queue the same three jobs in the same lane.
+        condition = "github.ref == 'refs/heads/main'"
+        lane = "'post-merge-lane-5'"
+    return f"${{{{ {condition} && {lane} || {own} }}}}"
 
 
 def lanes_open_to(name: str) -> tuple[str, frozenset[str]]:
@@ -320,7 +325,7 @@ def lanes_of(name: str, job_id: str, job: dict) -> tuple[set[str], list[str]]:
         lanes, named = {str(row.get("lane")) for row in matrix["include"]}, "matrix.lane"
     else:
         lanes, named = set(), "'<lane>'"
-    expected = lane_group(named, job_id, matrix is not None)
+    expected = lane_group(name, named, job_id, matrix is not None)
     if group != expected:
         problems.append(f"{where}: the group is {group!r}, expected {expected!r}")
     problems += [f"{where}: {lane} is not a declared lane" for lane in sorted(lanes - declared)]
@@ -371,6 +376,9 @@ class RunnerLanes(unittest.TestCase):
 
     def test_every_post_merge_job_waits_for_a_declared_lane(self):
         self.assertEqual(lane_problems(self.docs), [])
+
+    def test_exact_jobs_do_the_same_work_on_dispatch_and_push(self):
+        self.assertNotIn("github.event_name", str(self.docs["zk-exact-engine.yml"]["jobs"]))
 
     def test_no_two_workflows_or_pull_requests_share_a_group(self):
         self.assertEqual(sharing_problems(self.docs), [])

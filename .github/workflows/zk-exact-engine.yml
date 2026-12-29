@@ -60,7 +60,7 @@ jobs:
   portable:
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-portable', github.run_id) }}
+      group: ${{ github.ref == 'refs/heads/main' && 'post-merge-lane-5' || format('{0}-portable', github.run_id) }}
       queue: max
     timeout-minutes: 60
     env:
@@ -84,7 +84,7 @@ jobs:
   arkworks:
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-7' || format('{0}-arkworks', github.run_id) }}
+      group: ${{ github.ref == 'refs/heads/main' && 'post-merge-lane-5' || format('{0}-arkworks', github.run_id) }}
       queue: max
     timeout-minutes: 60
     env:
@@ -115,7 +115,7 @@ jobs:
   compact:
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-compact', github.run_id) }}
+      group: ${{ github.ref == 'refs/heads/main' && 'post-merge-lane-5' || format('{0}-compact', github.run_id) }}
       queue: max
     timeout-minutes: 30
     env:

@@ -55,10 +55,10 @@ CORE_CRATES = [
     "sparq-lws-core", "sparq-lws-authn", "sparq-lws-authn-saml",
     "sparq-lws-authn-openid", "sparq-lws-authn-ssi", "sparq-solid",
 ]
-#: Everything this check runs under nextest today: the core crates plus sparq-reason.
+#: The shared nextest leg covers the core crates plus sparq-reason.
 NEXTEST_TODAY = {*CORE_CRATES, "sparq-reason"}
-#: Crates this check tests through a command line of their OWN, never under nextest.
-DEDICATED = {"sparq-merkle-suite", "sparq-zkrdf"}
+#: These crates have their own commands outside the shared nextest and doctest legs.
+DEDICATED = {"sparq-merkle-suite", "sparq-zkrdf", "sparq-zk-exact"}
 #: EVERY crate this check can run anything for. The whole set, as a CONSTANT: every
 #: fallback needs an affected set without asking cargo for the dependency graph — either
 #: because the graph is what failed, or because the change is exactly the case where the
@@ -108,6 +108,7 @@ _EVERYTHING_PATHS: list[tuple[str, str]] = [
     # The scripts this job's own steps run, whose legs are keyed on a crate rather than
     # on the script: a change to one of them is not visible in any closure either.
     ("scripts/fetch-conformance.sh", "the pinned W3C suite fetch the ratchet reads"),
+    ("scripts/check-exact-tests.py", "the exact proof tests the required job selects"),
     ("scripts/lib/fetch-retry.sh", "the retry helper that fetch sources"),
     ("scripts/ci-free-disk.sh", "the disk the full tier's build needs"),
 ]
@@ -341,6 +342,7 @@ class Plan:
     affected: list[str] = field(default_factory=list)  # their reverse closure
     #: The diff, or None when there is no trustworthy one (then every step runs).
     paths: list[str] | None = None
+    fallback: bool = False  # everything(), as distinct from an ordinary full tier
 
     @property
     def scope(self) -> list[str]:
@@ -387,7 +389,7 @@ def everything(reason: str, paths: list[str] | None = None, root: Path = ROOT,
     def keep(crates: set[str] | list[str]) -> list[str]:
         return sorted((set(crates) & names if names else set(crates)) | touched)
 
-    return Plan("full", True, reason, keep(NEXTEST_TODAY), keep(EVERYTHING))
+    return Plan("full", True, reason, keep(NEXTEST_TODAY), keep(EVERYTHING), fallback=True)
 
 
 def _diff(root: Path, base: str | None = None) -> tuple[str, list[str]]:
@@ -556,10 +558,13 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         expression = _filterset(packages)  # profile.quick's default-filter drops the list
     merkle = "sparq-merkle-suite" in scope
     zkrdf = "sparq-zkrdf" in scope
+    # Dependency changes reach the full proof suites after the merge. A fallback
+    # uses the whole set, which also accounts for a removed or renamed crate.
+    zk_exact = "sparq-zk-exact" in (p.affected if p.fallback else p.changed)
     # The W3C ratchet keys on the REVERSE CLOSURE in both tiers, exactly as this check
     # does today, so an engine change still runs it in the quick tier.
     conformance = "sparq-conformance" in set(p.affected)
-    if p.tier == "full" and not (clippy or packages or merkle or zkrdf or conformance):
+    if p.tier == "full" and not (clippy or packages or merkle or zkrdf or zk_exact or conformance):
         raise ci_select.SelectorError(
             f"full tier with nothing to run (changed={p.changed}, affected={p.affected}): "
             f"a full tier means a narrow set could not be proven enough, so an empty "
@@ -587,6 +592,7 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         "durable": str(p.tier == "full" and "sparq-lws-core" in scope).lower(),
         "merkle": str(merkle).lower(),
         "zkrdf": str(zkrdf).lower(),
+        "zk_exact": str(zk_exact).lower(),
         "conformance": str(conformance).lower(),
         # The unsafe register's own inputs, from this diff rather than a second filter.
         "unsafe_register": str(p.touches(_UNSAFE_INPUTS)).lower(),
@@ -610,6 +616,9 @@ def _local_commands(values: dict[str, str]) -> list[str]:
     if values["tests_any"] == "true":
         out.append(f"cargo nextest run {values['packages']} --profile {values['profile']} "
                    f"--no-fail-fast -E \"{values['filterset']}\"")
+    if values["zk_exact"] == "true":
+        out.append("filterset=$(python3 scripts/check-exact-tests.py pr-filter) && "
+                   'cargo nextest run --locked -p sparq-zk-exact --profile ci --no-fail-fast -E "$filterset"')
     if values["doc_packages"]:
         out.append(f"cargo test {values['doc_packages']} --doc")
     if values["lws_saml_tests"] == "true":
