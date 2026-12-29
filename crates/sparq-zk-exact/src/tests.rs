@@ -1320,3 +1320,4 @@ fn generated_assignments() {
 }
 
 mod linkable;
+pub(crate) mod registry;

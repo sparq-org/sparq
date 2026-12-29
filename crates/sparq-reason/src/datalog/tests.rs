@@ -497,6 +497,29 @@ fn filter_double_comparison() {
 }
 
 #[test]
+fn filter_operators_compare_numeric_values_and_drop_unordered_rows() {
+    let mut d = Dict::new();
+    let [s, value, matched] = ["s", "value", "matched"].map(|v| iri(&mut d, v));
+    let [low, zero, nan] = ["-1.5", "-0.0", "NaN"]
+        .map(|v| d.intern_lit(v, "http://www.w3.org/2001/XMLSchema#double", None));
+    let high = int(&mut d, 1);
+    let facts = [low, zero, high, nan, s].map(|v| [s, value, v]);
+    for (op, expected) in [
+        ("=", vec![zero]),
+        ("!=", vec![low, high]),
+        ("<", vec![low]),
+        ("<=", vec![low, zero]),
+        (">", vec![high]),
+        (">=", vec![zero, high]),
+    ] {
+        let src = format!("{P}[?s, ex:matched, ?v] :- [?s, ex:value, ?v], FILTER(?v {op} 0) .");
+        let got = derived(&mut d, &facts, &src);
+        let want = expected.into_iter().map(|v| [s, matched, v]).collect();
+        assert_eq!(got, want, "{op}");
+    }
+}
+
+#[test]
 fn filter_nan_fails_row() {
     let mut d = Dict::new();
     let (a, value) = (iri(&mut d, "a"), iri(&mut d, "value"));
@@ -1076,7 +1099,7 @@ fn non_numeric_value_fails_row() {
     let mut d = Dict::new();
     let (g, value, total) = (iri(&mut d, "g"), iri(&mut d, "value"), iri(&mut d, "total"));
     let (two, text) = (int(&mut d, 2), s(&mut d, "not numeric"));
-    let facts = vec![[g, value, two], [g, value, text]];
+    let facts = vec![[g, value, two], [g, value, text], [g, value, g]];
     let got = derived(
         &mut d,
         &facts,
@@ -2267,4 +2290,316 @@ fn souffle_translation_is_pinned() {
     // A triple under a predicate no atom reads is outside the comparison projection.
     assert!(t.covers([a, edge, b]) && t.covers([a, ty, node]));
     assert!(!t.covers([a, iri(&mut d, "weight"), b]));
+}
+
+#[cfg(feature = "compiled-rules")]
+#[test]
+fn compiled_and_datalog_match_the_substitution_oracle() {
+    use crate::n3::compiled;
+
+    let mut rng = Lcg(0xe5ad_fad3);
+    let (mut blocked, mut permitted) = (false, false);
+    for case in 0..48 {
+        let mut d = Dict::new();
+        let mut facts = random_graph(&mut d, rng.next(100_000), 6, 5 + rng.next(10));
+        let (x, y) = if rng.next(2) == 0 {
+            ("?x", "?y")
+        } else {
+            ("?y", "?x")
+        };
+        let via = if rng.next(2) == 0 { "reach" } else { "edge" };
+        let watched = ["edge", "reach", "open"][rng.next(3) as usize];
+        facts.push([
+            iri(&mut d, "config"),
+            iri(&mut d, "watch"),
+            iri(&mut d, watched),
+        ]);
+
+        // A variable predicate reads every stratum. Keep its rule downstream
+        // of negation, and reuse ?w in two independent negative groups.
+        let dl = format!(
+            "{P}
+            [?x, ex:reach, ?y] :- [{x}, ex:edge, {y}] .
+            [?x, ex:reach, ?z] :- [?x, ex:reach, ?y], [?y, ex:reach, ?z] .
+            [?x, ex:loop, ?x] :- [?x, ex:edge, ?x] .
+            [?x, ex:open, ?y] :- [?x, ex:reach, ?y],
+                NOT {{ [?x, ex:{via}, ?w], [?w, ex:loop, ?w] }},
+                NOT {{ [?y, ex:edge, ?w], [?w, ex:edge, ?x] }} .
+            [?x, ex:seen, ?y] :- [ex:config, ex:watch, ?p], [?x, ?p, ?y] ."
+        );
+        let n3 = format!(
+            "{P}@prefix log: <http://www.w3.org/2000/10/swap/log#> .
+            {{ {x} ex:edge {y} }} => {{ ?x ex:reach ?y }} .
+            {{ ?x ex:reach ?y . ?y ex:reach ?z }} => {{ ?x ex:reach ?z }} .
+            {{ ?x ex:edge ?x }} => {{ ?x ex:loop ?x }} .
+            {{ ?x ex:reach ?y .
+               ?S log:notIncludes {{ ?x ex:{via} ?w . ?w ex:loop ?w }} .
+               ?S log:notIncludes {{ ?y ex:edge ?w . ?w ex:edge ?x }} }}
+                => {{ ?x ex:open ?y }} .
+            {{ ex:config ex:watch ?p . ?x ?p ?y }} => {{ ?x ex:seen ?y }} ."
+        );
+
+        let program = parse_program(&mut d, &dl).unwrap();
+        let strata = stratify(&d, &program).unwrap();
+        let rules = compiled::compile(&n3).unwrap();
+        assert!(strata.n_strata() > 1 && rules.n_strata() > 1);
+        let expected = oracle::eval_naive(&mut d, &facts, &program, &strata);
+        let actual: FxHashSet<_> = eval(&mut d, &facts, &program)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let ids = compiled::eval(&mut d, &facts, &rules).unwrap();
+        assert_eq!(actual, expected, "Datalog case {case}\n{dl}");
+        assert_eq!(
+            ids.into_iter().collect::<FxHashSet<_>>(),
+            expected,
+            "N3 case {case}\n{n3}"
+        );
+        let (reach, open) = (iri(&mut d, "reach"), iri(&mut d, "open"));
+        for &[s, p, o] in &expected {
+            if p == reach {
+                permitted |= expected.contains(&[s, open, o]);
+                blocked |= !expected.contains(&[s, open, o]);
+            }
+        }
+    }
+    assert!(blocked && permitted);
+}
+
+#[test]
+fn aggregate_table_wider_than_a_triple() {
+    let mut d = Dict::new();
+    let [a, b, c, x, y, edge, data, count] =
+        ["a", "b", "c", "x", "y", "edge", "data", "count"].map(|v| iri(&mut d, v));
+    let facts = [[a, edge, b], [b, edge, c], [c, data, x], [c, data, y]];
+    let got = derived(
+        &mut d,
+        &facts,
+        &format!(
+            "{P}[?a, ex:count, ?n] :- [?a, ex:edge, ?b],
+             AGGREGATE([?a, ex:edge, ?b], [?b, ex:edge, ?c], [?c, ex:data, ?v]
+                       ON ?a ?b ?c BIND COUNT(?v) AS ?n),
+             NOT [?c, ex:edge, ?w], FILTER(?n > 1) ."
+        ),
+    );
+    assert_eq!(got, FxHashSet::from_iter([[a, count, int(&mut d, 2)]]));
+}
+
+#[test]
+fn negation_projects_before_multiplying_witnesses() {
+    use crate::n3::kernel::{CANDIDATES, JOINED_ROWS};
+    let mut d = Dict::new();
+    let [p, q, s, t, hub] = ["p", "q", "s", "t", "hub"].map(|v| iri(&mut d, v));
+    let mut facts = Vec::new();
+    let n = 64;
+    for i in 0..n {
+        let x = iri(&mut d, &format!("x{i}"));
+        let b = iri(&mut d, &format!("b{i}"));
+        facts.extend([[x, p, hub], [x, q, b], [hub, s, b], [b, t, x]]);
+    }
+    // Each distinct outer key finds a witness on its first path.
+    for (group, visits) in [
+        ("[?a, ex:q, ?b]", 1),
+        ("[?x, ex:q, ?b]", n),
+        ("[?y, ex:s, ?b]", 1),
+        ("[?x, ex:q, ?b], [?c, ex:q, ?d]", n + 1),
+        // Start at the bound end of the chain.
+        ("[?b, ex:t, ?a], [?x, ex:q, ?b]", 2 * n),
+        ("[?y, ex:s, ?a], [?a, ex:t, ?b], [?y, ex:s, ?c]", 3),
+        // An independent part is searched once. The chain runs through a hub.
+        ("[?x, ex:q, ?z], [?b, ex:q, ?c], [?c, ex:t, ?e]", n + 2),
+        ("[?x, ex:p, ?h], [?b, ex:p, ?h], [?b, ex:q, ?e]", 3 * n),
+    ] {
+        let src = format!("{P}[?x, ex:r, ?x] :- [?x, ex:p, ?y], NOT {{ {group} }} .");
+        let program = parse_program(&mut d, &src).unwrap();
+        JOINED_ROWS.set(0);
+        CANDIDATES.set(0);
+        let closure = eval(&mut d, &facts, &program).unwrap();
+        assert_eq!(closure, facts, "{group}");
+        assert_eq!(CANDIDATES.get(), visits, "{group}");
+        assert_eq!(JOINED_ROWS.get(), n, "only the positive join for {group}");
+    }
+}
+
+#[test]
+fn negation_joins_atoms_through_an_earlier_atom() {
+    let mut d = Dict::new();
+    let [p, q, s, t, a, b, c, e] =
+        ["p", "q", "s", "t", "a", "b", "c", "e"].map(|v| iri(&mut d, v));
+    // ?c is e in the first atom and a in the last, so nothing matches.
+    let facts = [[a, p, a], [e, q, b], [b, s, c], [a, t, c]];
+    let src = format!(
+        "{P}[?x, ex:r, ?x] :- [?x, ex:p, ?y],
+         NOT {{ [?c, ex:q, ?a], [?a, ex:s, ?b], [?c, ex:t, ?d] }} ."
+    );
+    let program = parse_program(&mut d, &src).unwrap();
+    let closure = eval(&mut d, &facts, &program).unwrap();
+    assert_eq!(closure.len(), facts.len() + 1);
+}
+
+#[test]
+fn negation_stops_at_an_atom_without_a_match() {
+    use crate::n3::kernel::CANDIDATES;
+    let mut d = Dict::new();
+    let [p, q, s, flag, cfg, off, hub] =
+        ["p", "q", "s", "flag", "cfg", "off", "hub"].map(|v| iri(&mut d, v));
+    let mut facts = vec![[cfg, flag, off]];
+    let n = 64;
+    for i in 0..n {
+        let [x, y, b] = ["x", "y", "b"].map(|v| iri(&mut d, &format!("{v}{i}")));
+        facts.extend([[x, p, y], [x, q, hub], [b, s, hub]]);
+    }
+    // Two rounds, because a rule with NOT reads the full store in each.
+    for (group, visits) in [
+        // The failed guard is looked up once, before the other part.
+        ("[ex:cfg, ex:flag, ex:on], [?x, ex:q, ?h], [?b, ex:s, ?h]", 0),
+        // A part that finds its witness is not searched again.
+        ("[?a, ex:flag, ?c], [ex:cfg, ex:flag, ex:on], [?x, ex:q, ?h]", 2),
+        // No fact has the predicate, wherever its atom stands.
+        ("[?x, ex:q, ?h], [?b, ex:s, ?h], [?c, ex:none, ?h]", 0),
+        ("[?x, ex:q, ?h], [?b, ex:s, ?h], [?c, ex:none, ?e]", 0),
+    ] {
+        let src = format!("{P}[?x, ex:r, ?x] :- [?x, ex:p, ?y], NOT {{ {group} }} .");
+        let program = parse_program(&mut d, &src).unwrap();
+        CANDIDATES.set(0);
+        let closure = eval(&mut d, &facts, &program).unwrap();
+        assert_eq!(closure.len(), facts.len() + n, "{group}");
+        assert_eq!(CANDIDATES.get(), visits, "{group}");
+    }
+}
+
+#[test]
+fn negation_stops_at_the_first_witness_each_round() {
+    use crate::n3::kernel::CANDIDATES;
+    let mut d = Dict::new();
+    let [e, r, big, bad] = ["e", "r", "big", "bad"].map(|s| iri(&mut d, s));
+    let src = format!(
+        "{P}[?x, ex:r, ?z] :- [?x, ex:r, ?y], [?y, ex:e, ?z] .
+         [ex:bad, ex:r, ex:bad] :- [?x, ex:r, ?y], NOT [?a, ex:big, ?b] ."
+    );
+    let program = parse_program(&mut d, &src).unwrap();
+    let strata = stratify(&d, &program).unwrap();
+    let nodes: Vec<_> = (0..32).map(|i| iri(&mut d, &format!("n{i}"))).collect();
+    let mut facts = vec![[nodes[0], r, nodes[0]]];
+    facts.extend(nodes.windows(2).map(|w| [w[0], e, w[1]]));
+    for present in [false, true] {
+        if present {
+            facts.extend(nodes.iter().map(|&x| [x, big, x]));
+        }
+        let expected = oracle::eval_naive(&mut d, &facts, &program, &strata);
+        CANDIDATES.set(0);
+        let actual = eval(&mut d, &facts, &program).unwrap();
+        assert_eq!(actual.contains(&[bad, r, bad]), !present);
+        assert_eq!(FxHashSet::from_iter(actual), expected);
+        assert_eq!(CANDIDATES.get(), if present { nodes.len() } else { 0 });
+    }
+}
+
+#[test]
+fn negation_truth_tables_match_substitution() {
+    let mut d = Dict::new();
+    let [a, b, c, p, q, r, s, hub] =
+        ["a", "b", "c", "p", "q", "r", "s", "hub"].map(|v| iri(&mut d, v));
+    let facts = [
+        [a, p, hub],
+        [a, p, c],
+        [b, p, hub],
+        [c, p, c],
+        [a, q, a],
+        [a, q, b],
+        [b, q, p],
+        [hub, s, b],
+        [b, s, a],
+    ];
+    // Each bit selects one of the four p facts. Both rows for a must survive
+    // or fail together when the only shared slot is x.
+    for (group, mask) in [
+        ("[?u, ex:q, ?v]", 0),
+        ("[?u, ex:missing, ?v]", 0b1111),
+        ("[?x, ex:q, ?v]", 0b1000),
+        ("[?y, ex:s, ?v]", 0b1010),
+        ("[?x, ex:q, ?v], [?a, ex:q, ?b]", 0b1000),
+        ("[?x, ex:q, ?v], [?a, ex:missing, ?b]", 0b1111),
+        ("[?x, ex:q, ?z], [?b, ex:s, ?c], [?c, ex:q, ?e]", 0b1000),
+        ("[?x, ex:q, ?z], [?b, ex:p, ?c], [?c, ex:q, ?e]", 0b1111),
+        (
+            "[?x, ex:q, ?z], [?b, ex:q, ?c], [?c, ex:missing, ?e]",
+            0b1111,
+        ),
+        ("[?x, ex:q, ?h], [?b, ex:s, ?h], [?b, ex:q, ?e]", 0b1100),
+        ("[?x, ex:q, ?h], [?b, ex:s, ?h], [?b, ex:p, ?e]", 0b1100),
+        ("[?u, ex:s, ?u]", 0b1111),
+        ("[?u, ex:q, ?u]", 0),
+        ("[?x, ex:q, ?v], [?v, ex:s, ?w]", 0b1100),
+        ("[?x, ex:q, ?v], [?v, ex:s, ?x]", 0b1100),
+        ("[?x, ex:q, ?v], [?y, ex:s, ?v]", 0b1110),
+        ("[?v, ex:q, ?v], [?x, ex:q, ?v]", 0b1100),
+        ("[?x, ex:q, ?v], [?v, ex:s, ?w], [?w, ex:p, ?y]", 0b1100),
+        ("[ex:a, ex:q, ex:b]", 0),
+        ("[ex:b, ex:q, ex:a]", 0b1111),
+        ("[?x, ex:q, ?pred]", 0b1011),
+    ] {
+        let src = format!(
+            "{P}[?x, ex:r, ?y] :- [ex:config, ex:read, ?pred], [?x, ?pred, ?y],
+                NOT {{ {group} }} ."
+        );
+        let mut input = facts.to_vec();
+        input.push([iri(&mut d, "config"), iri(&mut d, "read"), p]);
+        let program = parse_program(&mut d, &src).unwrap();
+        let strata = stratify(&d, &program).unwrap();
+        let mut expected: FxHashSet<_> = input.iter().copied().collect();
+        for (i, &[x, _, y]) in input[..4].iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                expected.insert([x, r, y]);
+            }
+        }
+        let reference = oracle::eval_naive(&mut d, &input, &program, &strata);
+        assert_eq!(reference, expected, "{group}");
+        let actual: FxHashSet<_> = eval(&mut d, &input, &program)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(actual, reference, "{group}");
+    }
+}
+
+#[test]
+fn negation_variable_predicate_on_a_fixed_store() {
+    let mut d = Dict::new();
+    let [a, b, p, q, r, s] = ["a", "b", "p", "q", "r", "s"].map(|v| iri(&mut d, v));
+    let facts = [[a, p, q], [b, p, s], [a, q, b], [b, q, b]];
+    let src = format!("{P}[?x, ex:r, ?x] :- [?x, ex:p, ?pred], NOT [?x, ?pred, ?v] .");
+    let program = parse_program(&mut d, &src).unwrap();
+    // On arbitrary inputs ?pred could be ex:r, a cycle through negation.
+    assert!(eval(&mut d, &facts, &program).is_err());
+
+    // Exercise the kernel below the checker. On this fixed input only q
+    // and s can bind ?pred, and neither is derived.
+    let fixed = super::Stratification {
+        rule_stratum: vec![0],
+        n_strata: 1,
+    };
+    let actual = super::eval::eval_stratified(&mut d, &facts, &program, &fixed);
+    let reference = oracle::eval_naive(&mut d, &facts, &program, &fixed);
+    let mut expected = FxHashSet::from_iter(facts);
+    expected.insert([b, r, b]);
+    assert_eq!(reference, expected);
+    assert_eq!(FxHashSet::from_iter(actual), reference);
+}
+
+#[test]
+fn differential_negation_projections() {
+    for group in [
+        "[?a, ex:edge, ?a]",
+        "[?a, ex:edge, ?b], [?b, ex:edge, ?a]",
+        "[?a, ex:edge, ?b], [?b, ex:edge, ?c], [?c, ex:edge, ?a]",
+        "[?a, ex:edge, ?b], [?x, ex:edge, ?a]",
+        "[?b, ex:edge, ?x], [?a, ex:edge, ?b], [?x, ex:edge, ?a]",
+        "[?a, ex:edge, ?a], [?x, ex:edge, ?b], [?c, ex:edge, ?c]",
+    ] {
+        assert_differential(
+            &format!("{P}[?x, a, ex:Open] :- [?x, a, ex:Node], NOT {{ {group} }} ."),
+            0..32,
+        );
+    }
 }

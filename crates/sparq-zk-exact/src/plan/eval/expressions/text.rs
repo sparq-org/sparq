@@ -9,7 +9,12 @@ fn pack(bytes: &[Wire]) -> Wire {
 fn string(value: Wire, tag: Wire) -> Result<Cell> {
     let id = &value + Fr::from(TEXT_BASE) + &tag * Fr::from(1u128 << 125);
     let kind = tag.is_eq(&constant(0))?.select(&constant(STRING), &tag)?;
-    Ok(Cell { id, kind, value })
+    Ok(Cell {
+        id,
+        kind,
+        value,
+        sure: true,
+    })
 }
 pub(super) fn simple(bytes: &[Wire]) -> Cell {
     let value = pack(bytes);
@@ -17,6 +22,7 @@ pub(super) fn simple(bytes: &[Wire]) -> Cell {
         id: &value + Fr::from(TEXT_BASE),
         kind: constant(STRING),
         value,
+        sure: true,
     }
 }
 fn unpack(x: &Wire) -> Result<Vec<Wire>> {
@@ -27,8 +33,65 @@ fn tag(x: &Cell) -> Result<Wire> {
     x.short_language()?.select(&x.kind, &constant(0))
 }
 fn string_arg(x: &Cell, live: &Bit) -> Result<Bit> {
-    (x.is(LONG)? | x.is(LANG_LONG)? | x.is(OTHER)?).conditional_enforce_equal(&Bit::FALSE, live)?;
+    hashed(x)?.conditional_enforce_equal(&Bit::FALSE, live)?;
     Ok(x.is(STRING)? | x.short_language()?)
+}
+// A string known by its digest alone.
+fn hashed(x: &Cell) -> Result<Bit> {
+    Ok(x.is(LONG)? | x.is(LANG_LONG)? | x.is(OTHER)?)
+}
+
+/// The second argument of the substring functions.
+#[derive(Clone)]
+pub(in crate::plan::eval) struct Needle {
+    hashed: Bit,
+    string: Bit,
+    valid: Bit,
+    word: Wire,
+    // One for each character, then zeros.
+    used: Vec<Wire>,
+}
+impl Needle {
+    // The word of an argument that is not a string, or of an unused row, may
+    // not split into characters.
+    pub(super) fn new(y: &Cell, live: &Bit) -> Result<Self> {
+        let string = y.is(STRING)?;
+        let valid = &string | y.short_language()?;
+        let word = (live & &valid).select(&y.value, &constant(0))?;
+        let used = unpack(&word)?
+            .iter()
+            .map(|b| Ok(b.is_neq(&constant(0))?.into()))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            hashed: hashed(y)?,
+            string,
+            valid,
+            word,
+            used,
+        })
+    }
+    // Whether the characters continue with the needle, and end with it if
+    // `end`. All are digits below 512, so one comparison of the packed words
+    // decides for each.
+    fn at(&self, a: &[Wire], end: bool) -> Result<Bit> {
+        let window: Vec<Wire> = if end {
+            a.to_vec()
+        } else {
+            a.iter().zip(&self.used).map(|(a, on)| a * on).collect()
+        };
+        pack(&window).is_eq(&self.word)
+    }
+}
+/// A query constant is the same for all rows, so split it once. The verifier
+/// encodes it, which makes it a regular term whether or not a row is live.
+pub(in crate::plan::eval) type Needles = std::cell::RefCell<BTreeMap<usize, Needle>>;
+pub(super) fn needle(known: &Needles, i: usize, y: &Cell) -> Result<Needle> {
+    if let Some(needle) = known.borrow().get(&i) {
+        return Ok(needle.clone());
+    }
+    let needle = Needle::new(y, &Bit::TRUE)?;
+    known.borrow_mut().insert(i, needle.clone());
+    Ok(needle)
 }
 fn ascii(bytes: &[Wire], on: &Bit) -> Result<()> {
     for b in bytes {
@@ -69,7 +132,15 @@ fn datatype(x: &Cell, live: &Bit, scope: &Wire) -> Result<Cell> {
     }
     Ok(out)
 }
-pub(super) fn call(f: &Function, args: &[Cell], live: &Bit, scope: &Wire) -> Result<Cell> {
+/// Without a needle, the substring functions compare character by character,
+/// see [`Database`].
+pub(super) fn call(
+    f: &Function,
+    args: &[Cell],
+    needle: Option<Needle>,
+    live: &Bit,
+    scope: &Wire,
+) -> Result<Cell> {
     use Function::*;
     let x = &args[0];
     if matches!(f, Datatype) {
@@ -233,18 +304,30 @@ pub(super) fn call(f: &Function, args: &[Cell], live: &Bit, scope: &Wire) -> Res
         }
         Contains | StrStarts | StrEnds | StrBefore | StrAfter => {
             let y = &args[1];
-            let valid = string_arg(y, live)?;
-            ok &= &valid & (y.is(STRING)? | y.kind.is_eq(&x.kind)?);
-            let b = unpack(&(live & &valid).select(&y.value, &constant(0))?)?;
+            let mut size = constant(0);
+            let mut letters = vec![];
+            if let Some(needle) = &needle {
+                needle.hashed.conditional_enforce_equal(&Bit::FALSE, live)?;
+                ok &= &needle.valid & (&needle.string | y.kind.is_eq(&x.kind)?);
+                size += needle.used.iter().sum::<Wire>();
+            } else {
+                let valid = string_arg(y, live)?;
+                ok &= &valid & (y.is(STRING)? | y.kind.is_eq(&x.kind)?);
+                letters = unpack(&(live & &valid).select(&y.value, &constant(0))?)?;
+                for b in &letters {
+                    size += Wire::from(b.is_neq(&constant(0))?);
+                }
+            }
             let mut found = Bit::FALSE;
             let mut first = constant(0);
-            let mut size = constant(0);
-            for b in &b {
-                size += Wire::from(b.is_neq(&constant(0))?);
-            }
             for i in 0..=N {
                 let mut hit = Bit::constant(!matches!(f, StrStarts) || i == 0);
-                for (j, v) in b.iter().enumerate() {
+                if let Some(needle) = &needle {
+                    if hit == Bit::TRUE {
+                        hit = needle.at(&a[i..], matches!(f, StrEnds))?;
+                    }
+                }
+                for (j, v) in letters.iter().enumerate() {
                     let w = a.get(i + j).cloned().unwrap_or_else(|| constant(0));
                     let eq = v.is_eq(&w)?;
                     hit &= if matches!(f, StrEnds) {
@@ -299,4 +382,108 @@ pub(in crate::plan::eval) fn group(
         seen |= on;
     }
     string(compact(&bytes, &Bit::TRUE)?, constant(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::super::join::tests::{constraint_rows, holds},
+        *,
+    };
+    use ark_relations::gr1cs::ConstraintSystem;
+    use oxrdf::Literal;
+
+    // A short string as private words, like one that a table opens.
+    fn term(cs: &Cs, s: &str) -> Cell {
+        let [id, kind, value] = encode(&Literal::from(s).into()).unwrap();
+        let word = |w| alloc(cs, w).unwrap();
+        Cell {
+            id: word(id),
+            kind: word(kind),
+            value: word(value),
+            sure: true,
+        }
+    }
+    fn cases() -> impl Iterator<Item = (Function, &'static str, &'static str, String)> {
+        let long = "abababababab";
+        let words = ["", "a", "b", "ab", "ba", "aba", "cab", "abc", "aab", long];
+        let truth = |b: bool| if b { "1" } else { "0" }.to_owned();
+        words.into_iter().flat_map(move |x| {
+            words.into_iter().flat_map(move |y| {
+                let at = x.find(y);
+                [
+                    (Function::Contains, x, y, truth(at.is_some())),
+                    (Function::StrStarts, x, y, truth(x.starts_with(y))),
+                    (Function::StrEnds, x, y, truth(x.ends_with(y))),
+                    (
+                        Function::StrBefore,
+                        x,
+                        y,
+                        at.map_or("", |i| &x[..i]).to_owned(),
+                    ),
+                    (
+                        Function::StrAfter,
+                        x,
+                        y,
+                        at.map_or("", |i| &x[i + y.len()..]).to_owned(),
+                    ),
+                ]
+            })
+        })
+    }
+
+    #[test]
+    fn substring_functions_agree_with_the_definition() {
+        for (f, x, y, expected) in cases() {
+            let real = ConstraintSystem::<Fr>::new_ref();
+            for cs in [&Cs::None, &real] {
+                let args = [term(cs, x), term(cs, y)];
+                let needle = Needle::new(&args[1], &Bit::TRUE).unwrap();
+                for needle in [Some(needle), None] {
+                    let out = call(&f, &args, needle, &Bit::TRUE, &constant(0)).unwrap();
+                    let value = out.value.value().unwrap();
+                    if matches!(f, Function::StrBefore | Function::StrAfter) {
+                        let term = Literal::from(expected.as_str()).into();
+                        let [id, _, own] = encode(&term).unwrap();
+                        assert_eq!([out.id.value().unwrap(), value], [id, own], "{x} {y}");
+                    } else {
+                        assert_eq!(value != Fr::from(0), expected == "1", "{x} {y}");
+                    }
+                }
+            }
+            assert!(real.is_satisfied().unwrap());
+        }
+    }
+
+    // Name the result and change it, then change each private value alone.
+    #[test]
+    fn a_changed_match_is_refused() {
+        for (f, x, y) in [
+            (Function::Contains, "cab", "ab"),
+            (Function::Contains, "cab", "ac"),
+            (Function::StrStarts, "abc", "ab"),
+            (Function::StrEnds, "abc", "bc"),
+            (Function::StrAfter, "abcab", "b"),
+        ] {
+            let cs = ConstraintSystem::<Fr>::new_ref();
+            let args = [term(&cs, x), term(&cs, y)];
+            let given = cs.num_witness_variables();
+            let needle = Needle::new(&args[1], &Bit::TRUE).unwrap();
+            let out = call(&f, &args, Some(needle), &Bit::TRUE, &constant(0)).unwrap();
+            let value = out.value.value().unwrap();
+            let named = Wire::new_input(cs.clone(), || Ok(value)).unwrap();
+            named.enforce_equal(&out.value).unwrap();
+            let (rows, z, public) = constraint_rows(&cs);
+            assert!(holds(&rows, &z));
+            for i in (1..public).chain(public + given..z.len()) {
+                let mut wrong = z.clone();
+                wrong[i] += Fr::from(1);
+                if holds(&rows, &wrong) {
+                    // Only the inverse in a zero test of zero is free.
+                    let used = rows[2].iter().flatten().any(|(_, k)| *k == i);
+                    assert!(i >= public && !used, "{x} {y} {i}");
+                }
+            }
+        }
+    }
 }

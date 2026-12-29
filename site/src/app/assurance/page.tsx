@@ -109,7 +109,7 @@ const LAYERS: {
     layer: "Memory safety (the unsafe register, Miri, ASan)",
     anchor: "5-memory-safety-the-unsafe-register-miri-asan",
     question: "Is the unsafe surface bounded + justified?",
-    blocks: "yes (count ratchet)",
+    blocks: "yes (site matching)",
     gate: "full",
   },
   {
@@ -240,7 +240,7 @@ export default function AssurancePage() {
           <Code>main</Code> — <Code>clippy -D warnings</Code>, tests on the core crates and
           the W3C SPARQL conformance ratchet. The{" "}
           <strong className="text-foreground">heavy suites run nightly against main</strong>{" "}
-          (full workspace build + tests, the conformance / coverage / unsafe-count ratchets,
+          (full workspace build + tests, the conformance and coverage ratchets, the unsafe register check,
           the opt-in feature matrix, fuzzing, formal verification and supply-chain).
         </p>
         <ol className="space-y-3 text-sm text-muted-foreground">

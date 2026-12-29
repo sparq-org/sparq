@@ -418,7 +418,7 @@ this design at the honest-majority default `t = ⌊(n−1)/2⌋`:
 
 | Operator (`OperatorClass`) | Today (`origin/main`) | With IT-MACs | Residual limit |
 |---|---|---|---|
-| **LinearAggregate** (SUM/COUNT, `run_secure` `shamir.rs:794`) | SemiHonest adversary; RS detect/robust on the degree-`t` open (already has redundancy) | **Malicious, abort** at *every* valid `(n,t)` incl. `n=2t+1`: MAC-check before the single open. The "near-frontier" aggregate becomes malicious-secure end-to-end. | abort (a cheater forces abort); no GOD-vs-malicious unless Goyal–Song–Liu added |
+| **LinearAggregate** (SUM/COUNT, `run_secure` `shamir.rs:794`) | SemiHonest adversary; RS detect/robust on the degree-`t` open (already has redundancy) | The design calls for a MAC check before opening the result, including at `n=2t+1`. This alone does not establish end-to-end security against malicious parties. | abort (a cheater forces abort); no GOD-vs-malicious unless Goyal–Song–Liu added |
 | **EqualityJoin** (`secure_equal`/`HiddenValueJoin` `join.rs:411`) | SemiHonest at `n=2t+1` (Hole 1, the headline); RS detect/abort only at `n>2t+1` | **Malicious, abort** at *minimal* `n=2t+1`: the masked product `m` is authenticated and MAC-checked before open; forged product share / wrong reduce / inconsistent input all caught. **This is sq-km34's core promotion: `SemiHonestOnly → Abort` at minimal N.** | per-pair match-bit leak (L2) is a *confidentiality* axis, orthogonal — fixed by sq-jnkm, not by MACs; abort only |
 | **Comparison** (sq-rrz4, currently `semi_honest_only` `shamir.rs:250`) | not in-crypto (insecure test stand-in `oblivious.rs:962`) | **Malicious, abort** *when built on authenticated mul/reduce*: every gate in the bit-decomp chain authenticated, boolean verdict MAC-checked before open. | depends on sq-rrz4 landing first; abort only; round-per-depth (WAN-wrong, sq-38zk) |
 | **Hidden join (set-returning)** | semi-honest, all-pairs | **Malicious, abort** for *correctness of the match bits*; combine with sq-jnkm (oblivious result-size + match-bit aggregation) for the confidentiality side | obliviousness (L1/L2) is a separate axis; abort only |
@@ -580,11 +580,11 @@ sq-pwr — ids recorded in the report:
    check of both operands of every gate and of the values, before `reconstruct_degree` /
    `reconstruct_disclosed`; `MpcError::MacCheckFailed` on mismatch; masked opens only. Acceptance: a single batched check amortises `|L|·|R|`
    equality opens. Depends on (1)–(3).
-5. **Malicious-secure equality / hidden join (sq-km34 core).** Wire (1)–(4) into `secure_equal`
+5. **Authenticated equality / hidden join (sq-km34 core).** Wire (1)–(4) into `secure_equal`
    / `HiddenValueJoin` (`join.rs:411`,`:443`): authenticate `m = d·r`, MAC-check before open.
    Acceptance: `secure_equal` promotes `EqualityJoin` from `SemiHonestOnly → Abort` at
    `n=2t+1`; differential parity with plaintext join preserved. Depends on (1)–(4).
-6. **Malicious-secure comparison (depends on sq-rrz4 + this stack).** When the secure
+6. **Authenticated comparison (depends on sq-rrz4 + this stack).** When the secure
    greater-than lands (sq-rrz4), build it on authenticated mul/reduce so the boolean verdict is
    MAC-checked. Acceptance: secure verdict == plaintext `(sum > threshold)`, tamper in any gate
    aborts. Depends on (1)–(4) and **sq-rrz4**.
