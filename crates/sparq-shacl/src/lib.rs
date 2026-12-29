@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
 mod eval;
+mod expansion;
 mod functions;
 // (sq-uz0) sh:shapesGraph / owl:imports shapes-graph ASSEMBLY
 // (W3C SHACL §§3.1/3.3 (shapes-graph)) — OPT-IN behind the `imports` cargo feature so the base
@@ -369,7 +370,8 @@ pub fn count_focus_nodes(data: &Graph, model: &ShapesModel) -> usize {
 
 /// (sq-7d3dj.33.1) The calling thread's monotonically-increasing count of
 /// `sh:sparql` constraint query executions the validator has run (one per engine
-/// query). Thread-local so a `validate` on one thread is not perturbed by a
+/// query). A projection evaluated directly against graph indexes adds zero.
+/// Thread-local so a `validate` on one thread is not perturbed by a
 /// concurrent `validate` on another; snapshot and read the delta on the SAME thread.
 ///
 /// Its purpose is a perf / anti-vacuity check: with focus-node batching the delta

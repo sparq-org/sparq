@@ -1,0 +1,58 @@
+{
+  "id": "relay/envelopes-of-an-earlier-epoch",
+  "families": ["membership epoch", "protocol version"],
+  "requirements": ["CRDT-EPOCH-1", "CRDT-WIRE-4"],
+  "why": "Peers in epoch 4 must refuse a1, so the relay does not offer it, and a peer that lacks it takes a snapshot of epoch 4.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"R": "cjE", "S": "cjI"},
+  "envelopes": {
+    "a1": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "b1new": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "4",
+      "origin": "Yg",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["Yg", "1"]}],
+      "removes": []
+    }
+  },
+  "steps": [
+    {"receive": {"at": "R", "envelope": "a1", "outcome": "applied"}},
+    {"advance": {"at": "R", "epoch": "4"}},
+    {"advance": {"at": "S", "epoch": "4"}},
+    {"receive": {"at": "R", "envelope": "b1new", "outcome": "applied"}},
+    {
+      "serve": {
+        "at": "R",
+        "known": {"clock": {}, "cloud": []},
+        "envelopes": ["b1new"],
+        "complete": false
+      }
+    },
+    {"receive": {"at": "S", "envelope": "a1", "outcome": "rejected"}},
+    {"join": {"from": "R", "into": "S"}},
+    {
+      "state": {
+        "at": ["R", "S"],
+        "store": {
+          "<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]],
+          "<http://e/s2> <http://e/p> \"1\" .": [["Yg", "1"]]
+        },
+        "context": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+        "frontier": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []}
+      }
+    }
+  ]
+}

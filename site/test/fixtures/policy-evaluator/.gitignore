@@ -1,0 +1,3 @@
+# Written by `cargo run` in site/test/policy.test.mjs. Regenerable, never source.
+/target/
+/Cargo.lock

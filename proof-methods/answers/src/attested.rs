@@ -16,16 +16,29 @@ use sparq_vcq_tee::confidential_space as cs;
 pub use sparq_vcq_tee::protocol::{EnclaveRequest, EnclaveResponse};
 pub use sparq_vcq_tee::{TeeProof, TrustPolicy as NitroPolicy};
 
-/// The one credential suite both methods read from the [`Wallet`].
-const SUITE: VmSuite = VmSuite::EddsaRdfc2022;
+/// For `disclosed-reevaluation:v1` the holder sends public credentials and the
+/// commitment salt. The verifier checks the proofs and evaluates the query.
+/// BBS derived proofs bind the request digest. Other disclosed credentials
+/// can be reused to answer a new request. The verifier consumes each challenge
+/// once across all suites and methods.
+#[derive(Clone, Copy)]
+pub struct DisclosedReevaluation {
+    suite: VmSuite,
+}
 
-/// `disclosed-reevaluation:v1`: the holder sends its `eddsa-rdfc-2022`
-/// credentials and the commitment salt; the verifier checks the signatures
-/// and evaluates the query itself. Not zero-knowledge.
-///
-/// The evidence is not tied to the request: whoever holds the credentials can
-/// answer any request. Single use comes from the challenge alone.
-pub struct DisclosedReevaluation;
+/// The default `eddsa-rdfc-2022` adapter.
+pub const DISCLOSED_REEVALUATION: DisclosedReevaluation = DisclosedReevaluation {
+    suite: VmSuite::EddsaRdfc2022,
+};
+pub use DISCLOSED_REEVALUATION as DisclosedReevaluation;
+
+impl DisclosedReevaluation {
+    /// Pin the issuer suite for public re-evaluation.
+    #[must_use]
+    pub fn with_suite(self, suite: VmSuite) -> Self {
+        Self { suite }
+    }
+}
 
 impl ProofMethod for DisclosedReevaluation {
     fn declaration(&self) -> Declaration {
@@ -33,9 +46,9 @@ impl ProofMethod for DisclosedReevaluation {
             iri: sparq_vcq_disclosed::METHOD_ID,
             mode: Mode::Disclosed,
             disclosure: Disclosure::Credentials,
-            result_kind: ResultKind::Exact,
+            result_kind: vm::result_kind(self.suite),
             profile: QueryProfile::DefaultGraph,
-            suite: SUITE.name(),
+            suite: self.suite.name(),
             verification_key: Vec::new(),
             parameters: BTreeMap::new(),
         }
@@ -49,10 +62,10 @@ impl ProofMethod for DisclosedReevaluation {
         salt: Digest,
         _: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
-        let expected = vm::guest_request(req, digest, SUITE);
-        let (statement, proof) =
-            sparq_vcq_disclosed::present(&expected, wallet.complete(SUITE).to_vec(), salt)
-                .map_err(|_| Rejection::Credential)?;
+        let expected = vm::guest_request(req, digest, self.suite);
+        let credentials = wallet.disclosed_credentials(self.suite, &expected.nonce)?;
+        let (statement, proof) = sparq_vcq_disclosed::present(&expected, credentials, salt)
+            .map_err(|_| Rejection::Credential)?;
         let (result, commitment) = vm::answer(statement, &expected)?;
         Ok(Evidence {
             result,
@@ -69,7 +82,7 @@ impl ProofMethod for DisclosedReevaluation {
         _: &dyn Fn() -> u64,
     ) -> Outcome<()> {
         let proof = sparq_vcq_disclosed::decode_proof(proof).map_err(|_| Rejection::Malformed)?;
-        let expected = vm::guest_request(req, p.request_digest, SUITE);
+        let expected = vm::guest_request(req, p.request_digest, self.suite);
         let own = sparq_vcq_disclosed::reevaluate(&expected, &proof)
             .map_err(|_| Rejection::InvalidProof)?;
         let (result, commitment) = vm::answer(own, &expected)?;
@@ -94,8 +107,8 @@ pub enum TeePlatform {
     ConfidentialSpace(cs::TrustPolicy),
 }
 
-/// `tee-attestation:v1`: the holder's enclave evaluates the query over the
-/// `eddsa-rdfc-2022` credentials and attests the statement digest with the
+/// For `tee-attestation:v1` the holder's enclave evaluates the query over
+/// private credentials and attests the statement digest with the
 /// envelope digest as its nonce. Hidden mode only.
 ///
 /// The verifier needs only the platform policy; the prover also needs an
@@ -105,6 +118,7 @@ pub enum TeePlatform {
 /// platform, suite and largest age, so the request digest pins all three.
 pub struct TeeAttestation {
     platform: TeePlatform,
+    suite: VmSuite,
     enclave: Option<Box<dyn Enclave>>,
 }
 
@@ -141,6 +155,7 @@ impl TeeAttestation {
                 pcr0: vec![pcr0],
                 max_age_ms,
             }),
+            suite: VmSuite::EddsaRdfc2022,
             enclave: None,
         })
     }
@@ -154,8 +169,16 @@ impl TeeAttestation {
         checked_max_age(policy.max_age_ms)?;
         Ok(Self {
             platform: TeePlatform::ConfidentialSpace(policy),
+            suite: VmSuite::EddsaRdfc2022,
             enclave: None,
         })
+    }
+
+    /// Pin the issuer suite for both the enclave and verifier.
+    #[must_use]
+    pub fn with_suite(mut self, suite: VmSuite) -> Self {
+        self.suite = suite;
+        self
     }
 
     /// The enclave the prover sends guest inputs to.
@@ -204,7 +227,7 @@ impl ProofMethod for TeeAttestation {
         };
         let mut parameters = BTreeMap::from([
             ("platform", platform.to_owned()),
-            ("cryptosuite", SUITE.name().to_owned()),
+            ("cryptosuite", self.suite.name().to_owned()),
             ("maxAge", max_age_ms.to_string()),
         ]);
         if let Some(audience) = extra {
@@ -214,9 +237,9 @@ impl ProofMethod for TeeAttestation {
             iri: sparq_vcq_tee::METHOD_ID,
             mode: Mode::Hidden,
             disclosure: Disclosure::OnlyResult,
-            result_kind: ResultKind::Exact,
+            result_kind: vm::result_kind(self.suite),
             profile: QueryProfile::DefaultGraph,
-            suite: SUITE.name(),
+            suite: self.suite.name(),
             verification_key,
             parameters,
         }
@@ -234,10 +257,10 @@ impl ProofMethod for TeeAttestation {
             .enclave
             .as_deref()
             .ok_or(Rejection::BackendUnavailable)?;
-        let expected = vm::guest_request(req, digest, SUITE);
+        let expected = vm::guest_request(req, digest, self.suite);
         let input = EnclaveRequest {
             request: expected.clone(),
-            credentials: wallet.complete(SUITE).to_vec(),
+            credentials: wallet.private_credentials(self.suite)?,
             salt,
         };
         let (statement, attestation) = match enclave.run(&input)? {
@@ -270,7 +293,7 @@ impl ProofMethod for TeeAttestation {
             serde_json::from_slice(proof).map_err(|_| Rejection::Malformed)?;
         // The nonce of the expected request is the envelope digest, so the
         // journal and the attestation must both name this request.
-        let expected = vm::guest_request(req, p.request_digest, SUITE);
+        let expected = vm::guest_request(req, p.request_digest, self.suite);
         let (result, commitment) = vm::answer(evidence.statement.clone(), &expected)?;
         p.check_result(commitment, result)?;
         self.attest_checked(&expected, &evidence.statement, &evidence.attestation, now)

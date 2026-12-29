@@ -119,6 +119,10 @@ tower = "0.5"
 oxrdf.workspace = true
 oxttl.workspace = true
 oxjsonld.workspace = true
+# Dependency-free JSON-LD crate, on every target: `check_untrusted_jsonld` bounds a JSON-LD
+# body's recursion before `oxjsonld` parses it, and the native storage description frames its
+# output with it.
+sparq-jsonld = { path = "../sparq-jsonld" }
 # Async trait support for the Store / SparqClient / BlobStore seams.
 async-trait = "0.1"
 bytes = "1"
@@ -227,8 +231,6 @@ sparq-lws-blob-fs = { path = "../sparq-lws-blob-fs", optional = true }
 sparq-lws-crypt = { path = "../sparq-lws-crypt", optional = true }
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"], optional = true }
-# Existing default-member JSON-LD processor for compact storage-description output.
-sparq-jsonld = { path = "../sparq-jsonld" }
 # Linked Web Storage (`src/lws/`): ES256 access tokens, did:key / CID / OpenID Connect subject
 # tokens and RFC 9421 notification signatures. p256 and reqwest are already in the resolved graph
 # (p256 as a dev-dependency, reqwest via solid-oidc-verifier), so these entries add no new crate.
@@ -277,7 +279,7 @@ sparq-trust = { path = "../sparq-trust", optional = true }
 # already a transitive dep of sparq-trust, so the feature adds no crate; making it an optional
 # normal dep rather than an unconditional dev-dep keeps the research ZK estate out of the
 # default `cargo test` of this core crate. Run with `--features trust-graph`.
-sparq-zk = { path = "../sparq-zk", version = "0.1.8", optional = true }
+sparq-zk = { path = "../sparq-zk", version = "0.1.10", optional = true }
 pin-project-lite = "0.2"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "tokio", "server-auto", "server-graceful"] }
@@ -366,13 +368,19 @@ h2 = "0.4"
 # The feature-gated HTTP/3 integration test drives a real h3 client against the
 # production LDP router. These stay test-only; the server implementation contains
 # direct h3 use in the shared `sparq-http3` bridge.
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 
 
 [features]
 # Native envelope encryption, like authn-saml: explicitly enabled at build and runtime.
 crypt = ["dep:sparq-lws-crypt", "dep:tracing", "dep:tracing-subscriber"]
+# Customer-managed keys in a cloud KMS (P1-3), one feature per provider so a deployment
+# links only the provider it uses and the default build links neither. Each adds the
+# matching default-off feature on `sparq-lws-crypt`; `SOLID_SERVER_CRYPT_PROVIDER` then
+# selects it at runtime, and a selection this binary was not built with aborts the boot.
+crypt-aws-kms = ["crypt", "sparq-lws-crypt/aws-kms"]
+crypt-azure-kv = ["crypt", "sparq-lws-crypt/azure-kv"]
 # Optional native object-store adapter; provider features are selected on its dependency.
 blob-object = ["dep:sparq-lws-blob-object"]
 # Reusable backend contract suite for downstream adapters.

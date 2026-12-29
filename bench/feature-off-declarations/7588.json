@@ -1,0 +1,5 @@
+{
+  "pr": 7588,
+  "date": "2026-12-17",
+  "reason": "The lean WebAssembly build skips JSON-safe prefixes when escaping strings and compresses linker relocations in release builds. Both changes apply with vectorized disabled."
+}

@@ -133,6 +133,11 @@ pub(crate) struct Truncation {
     /// How deep a term the run keeps ([`generated`]): [`TERM_DEPTH`], or the deepest term
     /// it was given ([`given_terms`]).
     term_depth: Rc<Cell<usize>>,
+    /// The search work the top-level closure in progress may still do.
+    search: Rc<SearchWork>,
+    regexes: Rc<RefCell<Vec<KnownRegex>>>,
+    /// Neither a row limit nor a deadline is set: search work is not counted.
+    uncounted: bool,
 }
 
 impl Truncation {
@@ -150,7 +155,60 @@ impl Truncation {
             limits,
             stack: Rc::default(),
             term_depth: Rc::new(Cell::new(TERM_DEPTH)),
+            search: Rc::new(SearchWork::new(&limits)),
+            regexes: Rc::default(),
+            uncounted: limits.max_join_rows == usize::MAX
+                && limits.max_total_join_rows == usize::MAX
+                && limits.deadline.is_none(),
         }
+    }
+
+    /// Take `units` of [`SearchWork`] before doing it: `false` once the allowance or the
+    /// deadline has refused the run. Under the default limits it always succeeds and
+    /// counts nothing.
+    #[inline]
+    pub(crate) fn search(&self, units: usize) -> bool {
+        self.uncounted || self.search.take(units, units, self)
+    }
+
+    /// [`Truncation::search`] with the units computed only when they are counted.
+    #[inline]
+    pub(crate) fn search_with(&self, units: impl FnOnce() -> usize) -> bool {
+        self.uncounted || self.search(units())
+    }
+
+    /// Read the deadline when enough `units` of work have passed since it was last read,
+    /// for work the allowance does not count: `false` once the run is refused.
+    #[inline]
+    pub(crate) fn tick(&self, units: usize) -> bool {
+        self.uncounted || self.search.take(0, units, self)
+    }
+
+    /// Evaluating the premise atom `pat` for each of `rows`, counted by the size of its
+    /// operands. `counted` is false for a forward rule of the top-level closure: its rows
+    /// are [`JoinWork`], so the atom costs a quarter.
+    #[inline]
+    pub(crate) fn atom<'b, B: Subst + 'b>(
+        &self,
+        pat: &[Term; 3],
+        rows: impl IntoIterator<Item = &'b B>,
+        counted: bool,
+    ) -> bool {
+        if self.uncounted {
+            return true;
+        }
+        rows.into_iter().all(|b| {
+            let bytes =
+                resolved_bytes(&pat[0], b, false).saturating_add(resolved_bytes(&pat[2], b, false));
+            let units = 1 + bytes / TERM_NODE_BYTES;
+            self.search
+                .take(if counted { units } else { units / 4 }, units, self)
+        })
+    }
+
+    fn known_regex(&self, pattern: &str) -> Option<KnownRegex> {
+        let kept = self.regexes.borrow();
+        kept.iter().find(|(re, _)| re.as_str() == pattern).cloned()
     }
 
     /// The first cut the run recorded, if any.
@@ -280,6 +338,8 @@ pub(crate) struct StepBudget {
     depth: usize,
     /// A step was refused: the budget stays spent.
     spent: bool,
+    /// Steps taken, from either allowance.
+    taken: usize,
 }
 
 impl StepBudget {
@@ -289,7 +349,13 @@ impl StepBudget {
             free: 0,
             depth: 0,
             spent: false,
+            taken: 0,
         }
+    }
+
+    /// The steps taken so far, free or not: one unit of [`SearchWork`] each.
+    pub(crate) fn taken(&self) -> usize {
+        self.taken
     }
 
     pub(crate) fn containment() -> Self {
@@ -327,6 +393,7 @@ impl StepBudget {
         if self.spent {
             return false;
         }
+        self.taken += 1;
         if let Some(n) = self.free.checked_sub(1) {
             self.free = n;
             return true;
@@ -389,18 +456,124 @@ pub(crate) fn walk_list<C, M>(
     Bounded::cut(None, "a data list walk passed its length cap")
 }
 
-/// Compile a regex pattern supplied at run time. A pattern the regex engine refuses
-/// (a syntax error, or a resource limit such as nesting depth or compiled size) is a
-/// cut: the builtin cannot decide whether the string matches.
-pub(crate) fn regex(pattern: &str) -> Bounded<Option<regex::Regex>> {
-    match regex::Regex::new(pattern) {
-        Ok(re) => Bounded::complete(Some(re)),
-        Err(_) => Bounded::cut(
+/// The compiled sizes a counted run tries a pattern at, ending with the regex engine's own
+/// default: it pays for the size a pattern needs, not for the largest one.
+const REGEX_SIZES: [usize; 8] = [
+    1 << 10,
+    4 << 10,
+    16 << 10,
+    64 << 10,
+    128 << 10,
+    256 << 10,
+    1 << 20,
+    10 << 20,
+];
+/// Bytes of compiled regex per unit of [`SearchWork`].
+const REGEX_BYTES_PER_UNIT: usize = 256;
+/// Compiled bytes times text bytes, searched once, per unit of [`SearchWork`]. A search can
+/// follow every state of the pattern at every byte.
+const REGEX_SEARCH_PER_UNIT: usize = 1 << 15;
+/// The [`SearchWork`] of parsing one character class, and of folding the case of one: folding
+/// looks at every character of a class, which can be all of Unicode.
+const REGEX_CLASS: usize = 8;
+const REGEX_FOLDED_CLASS: usize = 64;
+const REGEX_FOLDED_WIDE_CLASS: usize = 4096;
+/// How many compiled patterns a run keeps.
+const REGEXES_KEPT: usize = 16;
+
+/// The [`SearchWork`] of parsing `pattern`, which no size limit bounds.
+fn regex_parse_units(pattern: &str) -> usize {
+    let bytes = pattern.as_bytes();
+    let next = |i: usize| bytes.get(i).copied().unwrap_or(0);
+    // Verbose mode skips spaces and comments, which can stand before a `^` or an endpoint.
+    let plain = |b: u8| b.is_ascii_graphic() && b != b'#';
+    let class = |i: &usize| match (bytes[*i], next(i + 1)) {
+        (b'[' | b'-', _) => true,
+        (b'\\', escape) => b"wdspPWDS".contains(&escape),
+        _ => false,
+    };
+    let wide = |i: &usize| match (bytes[*i], next(i + 1)) {
+        (b'[', b':') => next(i + 2) == b'^',
+        (b'[', first) => !plain(first) || first == b'^',
+        (b'-', end) => !plain(end) || end == b'\\',
+        (_, escape) => b"pPWDS".contains(&escape),
+    };
+    let classes = || (0..bytes.len()).filter(class);
+    let folded = pattern.contains("(?") && pattern.contains('i');
+    // A bracket is folded again with all the classes inside it.
+    let any_wide = folded && classes().any(|i| wide(&i));
+    let units = |i: usize| match folded {
+        false => REGEX_CLASS,
+        true if wide(&i) || (any_wide && bytes[i] == b'[') => REGEX_FOLDED_WIDE_CLASS,
+        true => REGEX_FOLDED_CLASS,
+    };
+    classes().map(units).sum::<usize>() + bytes.len() / REGEX_BYTES_PER_UNIT
+}
+
+/// Compile a regex pattern supplied at run time, to search `text` once. A pattern the regex
+/// engine refuses (a syntax error, or a resource limit such as nesting depth or compiled
+/// size) is a cut: the builtin cannot decide whether the string matches. The patterns
+/// compiled last are kept, so a constant pattern is compiled once for all the rows of its
+/// atom.
+pub(crate) fn regex(
+    pattern: &str,
+    text: &str,
+    run: &Truncation,
+) -> Bounded<Option<Rc<regex::Regex>>> {
+    let known = run.known_regex(pattern);
+    let compiled = known.or_else(|| {
+        let sizes = if run.uncounted {
+            &REGEX_SIZES[REGEX_SIZES.len() - 1..]
+        } else {
+            &REGEX_SIZES[..]
+        };
+        for &size in sizes {
+            if !run.search_with(|| regex_parse_units(pattern) + size / REGEX_BYTES_PER_UNIT) {
+                return None;
+            }
+            match regex::RegexBuilder::new(pattern).size_limit(size).build() {
+                Ok(re) => {
+                    let re = Rc::new(re);
+                    let mut kept = run.regexes.borrow_mut();
+                    if kept.len() == REGEXES_KEPT {
+                        kept.remove(0);
+                    }
+                    kept.push((Rc::clone(&re), size));
+                    return Some((re, size));
+                }
+                Err(regex::Error::CompiledTooBig(_)) => {}
+                Err(_) => return None,
+            }
+        }
+        None
+    });
+    match compiled {
+        Some((re, size)) if run.search(size.saturating_mul(text.len()) / REGEX_SEARCH_PER_UNIT) => {
+            Bounded::complete(Some(re))
+        }
+        _ => Bounded::cut(
             None,
             "a regex could not be compiled (syntax or resource limit)",
         ),
     }
 }
+
+/// Count a replacement of every match of `re` in `text`. Each match is a search of the text
+/// left, counted at an eighth of a search to its end. `false` once the run is refused.
+pub(crate) fn regex_replacements(re: &regex::Regex, text: &str, run: &Truncation) -> bool {
+    if run.uncounted {
+        return true;
+    }
+    let size = run.known_regex(re.as_str()).map_or(0, |(_, size)| size);
+    re.find_iter(text).all(|m| {
+        let left = text.len() - m.start();
+        let searched = size.saturating_mul(left) / (8 * REGEX_SEARCH_PER_UNIT);
+        run.search(1 + left / TERM_NODE_BYTES + searched)
+    })
+}
+
+/// A [regex](fn@regex) and the size it was compiled within.
+type KnownRegex = (Rc<regex::Regex>, usize);
 
 /// Compile a regex pattern that is a compile-time constant of a compiled rule set: a
 /// pattern the regex engine refuses makes the rule set an error, never a builtin that
@@ -632,10 +805,23 @@ pub struct ClosureLimits {
     /// a closure accepted before this field existed is still accepted.
     ///
     /// A nested closure gets its own total afresh, as it does its rounds and its per-round
-    /// allowance.
+    /// allowance, but its rows are search work of the closure it runs in (below).
+    ///
+    /// The row limits also bound the **search work** that need not produce a row: each
+    /// attempt of a backward rule (repeated goals included), each fact tried inside a
+    /// backward proof, each step of a formula match, each cell of a data list walked, each
+    /// regex by its classes and compiled size and by the text it searches, each premise atom
+    /// by the size of its operands, and the statements and rows of nested closures. A
+    /// closure may do 32 rule attempts, or as much other work, per row that
+    /// `max_total_join_rows` admits, plus 4096, and one of its rounds the same for
+    /// `max_join_rows`. Past that the run is refused with the error of the limit it follows
+    /// from.
     pub max_total_join_rows: usize,
-    /// Optional absolute deadline, sampled once at the start of each closure round.
-    /// Default `None`; ignored on wasm32. Nested closures inherit this deadline.
+    /// Optional absolute deadline, sampled at the start of each closure round and, inside
+    /// a round, as rows and search work are counted. Default `None`; ignored on wasm32.
+    /// Nested closures inherit this deadline. The joins that run without counting rows
+    /// (unbounded row limits) sample it once a round. One regex is compiled or searched
+    /// without interruption.
     pub deadline: Option<std::time::Instant>,
 }
 
@@ -652,6 +838,119 @@ impl Default for ClosureLimits {
             deadline: None,
         }
     }
+}
+
+/// The [`SearchWork`] of one attempt to unify a goal with a backward rule's conclusion,
+/// besides the size of the terms it copies ([`term_units`]).
+pub(crate) const RULE_ATTEMPT: usize = 16;
+/// The [`SearchWork`] of one statement handed to a nested closure.
+pub(crate) const NESTED_STATEMENT: usize = 8;
+/// The [`SearchWork`] of copying `ts`: one unit per term node, or its bytes in strings.
+pub(crate) fn term_units(ts: &[Term]) -> usize {
+    ts.iter().map(term_bytes).fold(0, usize::saturating_add) / TERM_NODE_BYTES
+}
+
+/// Rule attempts allowed per binding row a limit admits.
+const ATTEMPTS_PER_ROW: usize = 32;
+/// Rule attempts allowed under any limit.
+const BASE_ATTEMPTS: usize = 4096;
+/// Units of [`SearchWork`] between two readings of the deadline.
+const CLOCK_UNITS: usize = 1 << 12;
+
+/// The search work a top-level closure may still do, in units of one stored fact tried
+/// inside a backward proof. It counts work that need not produce a row, which
+/// [`JoinWork`] alone would leave out: every rule attempt ([`RULE_ATTEMPT`], also when the
+/// same goal was searched before), the steps of a [`StepBudget`], the cells of a data list,
+/// each [regex](fn@regex) compiled or searched, and what nested closures read
+/// ([`NESTED_STATEMENT`]) and produce. A nested closure spends the allowance of the closure
+/// it runs in, so nesting does not multiply it.
+///
+/// One round gets the [allowance](SearchWork::allowance) of
+/// [`ClosureLimits::max_join_rows`] and all rounds together that of
+/// [`ClosureLimits::max_total_join_rows`].
+struct SearchWork {
+    round_left: Cell<usize>,
+    total_left: Cell<usize>,
+    /// Units left before the deadline is read again.
+    clock: Cell<usize>,
+    spent: Cell<bool>,
+}
+
+impl SearchWork {
+    /// The units that come with a limit of `rows` binding rows.
+    const fn allowance(rows: usize) -> usize {
+        rows.saturating_mul(ATTEMPTS_PER_ROW)
+            .saturating_add(BASE_ATTEMPTS)
+            .saturating_mul(RULE_ATTEMPT)
+    }
+
+    fn new(limits: &ClosureLimits) -> SearchWork {
+        SearchWork {
+            round_left: Cell::new(SearchWork::allowance(limits.max_join_rows)),
+            total_left: Cell::new(SearchWork::allowance(limits.max_total_join_rows)),
+            clock: Cell::new(CLOCK_UNITS),
+            spent: Cell::new(false),
+        }
+    }
+
+    /// Take `units` from the allowance and `ticks` from the clock.
+    fn take(&self, units: usize, ticks: usize, run: &Truncation) -> bool {
+        if self.spent.get() {
+            return false;
+        }
+        match self.clock.get().checked_sub(ticks) {
+            Some(left) => self.clock.set(left),
+            None => {
+                self.clock.set(CLOCK_UNITS);
+                #[cfg(not(target_arch = "wasm32"))]
+                if past_deadline(&run.limits) {
+                    self.spent.set(true);
+                    run.deadline();
+                    return false;
+                }
+            }
+        }
+        let round = self.round_left.get().checked_sub(units);
+        let total = self.total_left.get().checked_sub(units);
+        if let (Some(round), Some(total)) = (round, total) {
+            self.round_left.set(round);
+            self.total_left.set(total);
+            return true;
+        }
+        self.spent.set(true);
+        let (kind, name, rows, span) = if round.is_some() {
+            let rows = run.limits.max_total_join_rows;
+            (
+                CutKind::TotalJoinRows,
+                "max_total_join_rows",
+                rows,
+                "the closure",
+            )
+        } else {
+            (
+                CutKind::JoinRows,
+                "max_join_rows",
+                run.limits.max_join_rows,
+                "one round",
+            )
+        };
+        run.refuse(kind, || {
+            format!(
+                "n3: {CLOSURE_CUT}: the proof search of {span} would take more steps than \
+                 {name} ({rows}) allows: the rules keep searching without producing binding \
+                 rows (raise ClosureLimits::{name} to allow more)"
+            )
+        });
+        false
+    }
+}
+
+/// Whether `limits` has a deadline and it has passed.
+#[cfg(not(target_arch = "wasm32"))]
+fn past_deadline(limits: &ClosureLimits) -> bool {
+    limits
+        .deadline
+        .is_some_and(|deadline| std::time::Instant::now() >= deadline)
 }
 
 /// The join-work allowance of one round of a forward closure
@@ -676,6 +975,9 @@ pub(crate) struct JoinWork {
     spent: Cell<bool>,
     /// Both limits are the unbounded sentinel: charges are not counted.
     unbounded: bool,
+    /// The closure runs inside another, whose [`SearchWork`] its rows count against.
+    nested: bool,
+    search: Rc<SearchWork>,
 }
 
 impl JoinWork {
@@ -683,6 +985,13 @@ impl JoinWork {
     pub(crate) fn forward(run: &Truncation) -> JoinWork {
         let limit = run.limits.max_join_rows;
         let total_limit = run.limits.max_total_join_rows;
+        // A nested closure runs under the stack units its caller holds.
+        let nested = run.stack.get() > 0;
+        if !nested && !run.search.spent.get() {
+            let fresh = SearchWork::new(&run.limits);
+            run.search.round_left.swap(&fresh.round_left);
+            run.search.total_left.swap(&fresh.total_left);
+        }
         JoinWork {
             left: Cell::new(limit),
             limit,
@@ -690,7 +999,19 @@ impl JoinWork {
             total_limit,
             spent: Cell::new(false),
             unbounded: limit == usize::MAX && total_limit == usize::MAX,
+            nested,
+            search: Rc::clone(&run.search),
         }
+    }
+
+    /// Whether the evaluator may fuse joins and firings without counting intermediate rows.
+    pub(super) fn is_unbounded(&self) -> bool {
+        self.unbounded
+    }
+
+    /// Whether the closure runs inside another one.
+    pub(super) fn is_nested(&self) -> bool {
+        self.nested
     }
 
     /// A new round: the full PER-ROUND allowance again, unless it was spent. The closure's
@@ -698,6 +1019,11 @@ impl JoinWork {
     pub(crate) fn round(&self) {
         if !self.spent.get() {
             self.left.set(self.limit);
+        }
+        if !self.nested {
+            self.search
+                .round_left
+                .set(SearchWork::allowance(self.limit));
         }
     }
 
@@ -731,6 +1057,14 @@ impl JoinWork {
     /// stored. Under the unbounded default it always succeeds and counts nothing.
     #[inline]
     pub(crate) fn charge(&self, n: usize, run: &Truncation) -> bool {
+        let counted = if self.nested {
+            n.saturating_mul(RULE_ATTEMPT)
+        } else {
+            0
+        };
+        if !run.uncounted && !run.search.take(counted, counted.max(n), run) {
+            return false;
+        }
         if self.unbounded {
             return true;
         }
@@ -1436,11 +1770,7 @@ impl ClosureRounds {
     /// caller takes the truncated fact set for a fixpoint.
     pub(crate) fn round(&mut self, facts: usize, cuts: &impl Sink) -> Result<(), String> {
         #[cfg(not(target_arch = "wasm32"))]
-        if self
-            .limits
-            .deadline
-            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
-        {
+        if past_deadline(&self.limits) {
             cuts.deadline();
             return Err("n3: forward closure deadline elapsed".into());
         }
@@ -2070,6 +2400,61 @@ mod tests {
         assert!(run.refusal().is_some_and(|e| e.contains("max_join_rows (2)")));
     }
 
+    /// A round gets its allowance again, a nested closure does not, and work that is only
+    /// ticked reads the deadline without taking from the allowance.
+    #[test]
+    fn search_work_is_taken_from_the_round_and_the_total() {
+        let round = SearchWork::allowance(1);
+        let mut limits = ClosureLimits {
+            max_join_rows: 1,
+            max_total_join_rows: 2,
+            ..ClosureLimits::default()
+        };
+        let run = Truncation::top_level_with(limits);
+        let work = JoinWork::forward(&run);
+        assert!(run.search(round) && run.refusal().is_none());
+        work.round();
+        assert!(run.tick(10 * round) && run.search(1));
+        assert!(!run.search(round) && !run.tick(1));
+        let error = run.refusal().expect("refused");
+        assert!(error.contains("::max_join_rows "), "{error}");
+
+        let run = Truncation::top_level_with(limits);
+        let frames = enter_closure(&run).expect("room");
+        let nested = JoinWork::forward(&run);
+        assert!(run.search(round - RULE_ATTEMPT));
+        nested.round();
+        assert!(nested.charge(1, &run) && !run.search(1));
+        drop(frames);
+
+        limits.max_join_rows = usize::MAX;
+        let run = Truncation::top_level_with(limits);
+        assert!(run.search(SearchWork::allowance(2)) && !run.search(1));
+        let error = run.refusal().expect("refused");
+        assert!(error.contains("::max_total_join_rows "), "{error}");
+
+        let run = Truncation::top_level();
+        assert!(run.search(usize::MAX) && run.search(usize::MAX));
+    }
+
+    #[test]
+    fn counted_work_reads_the_deadline() {
+        let limits = ClosureLimits {
+            deadline: Some(std::time::Instant::now()),
+            ..ClosureLimits::default()
+        };
+        let run = Truncation::top_level_with(limits);
+        assert!(run.tick(CLOCK_UNITS) && !run.tick(1));
+        assert_eq!(
+            run.refusal().as_deref(),
+            Some("n3: forward closure deadline elapsed")
+        );
+        // Rows are counted for the clock also when they are unbounded.
+        let run = Truncation::top_level_with(limits);
+        let work = JoinWork::forward(&run);
+        assert!(work.charge(CLOCK_UNITS, &run) && !work.charge(1, &run));
+    }
+
     thread_local! {
         /// A test's `(rounds, facts)` closure allowance in place of the defaults.
         pub(super) static CLOSURE_OVERRIDE: Cell<Option<(usize, usize)>> =
@@ -2317,12 +2702,11 @@ mod tests {
         (r.map(|c| c.facts.len()), run.get())
     }
 
-    /// Rounds the `n`-edge linear chain needs: one per edge, plus the round that finds
-    /// nothing new and the closing check of the stratum.
-    const fn linear_rounds(n: usize) -> usize {
-        n + LINEAR_EXTRA_ROUNDS
+    /// One round per edge and one that finds nothing new. This chain has no
+    /// downstream reader, so only debug builds run a further closing check.
+    fn linear_rounds(n: usize) -> usize {
+        n + 1 + usize::from(cfg!(debug_assertions))
     }
-    const LINEAR_EXTRA_ROUNDS: usize = 2;
 
     #[test]
     fn a_long_linear_walk_closes_under_the_default_allowance() {
@@ -2519,8 +2903,9 @@ mod tests {
         let malformed = walk_list(1usize, |_| false, |_| None::<(usize, usize)>);
         assert_eq!(cut_of(malformed), (None, false));
 
-        assert!(cut_of(regex("a+")).0.is_some());
-        let (re, cut) = cut_of(regex("("));
+        let run = Truncation::top_level();
+        assert!(cut_of(regex("a+", "", &run)).0.is_some());
+        let (re, cut) = cut_of(regex("(", "", &run));
         assert!(re.is_none() && cut);
 
         assert!(enter_nesting(PARSE_DEPTH).is_ok());

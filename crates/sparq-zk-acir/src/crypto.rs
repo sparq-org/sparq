@@ -166,10 +166,11 @@ pub(crate) fn set_root(c: &Circuit, leaf: W, depth: W, index: u64, path: &[Fr]) 
 
 /// The flags are prefix bits derived from the same bounded count. If j is
 /// active, every earlier slot is active too. Padding need not be distinct.
-pub(crate) fn distinct_messages(c: &Circuit, messages: &[W], active: &[W]) {
-    for (j, &message) in messages.iter().enumerate() {
-        for &earlier in &messages[..j] {
-            c.forbid(active[j], c.eq(earlier, message));
+pub(crate) fn distinct_credentials(c: &Circuit, identities: &[(W, W)], active: &[W]) {
+    for (j, &(issuer, content)) in identities.iter().enumerate() {
+        for &(prior_issuer, prior_content) in &identities[..j] {
+            let duplicate = c.mul(c.eq(prior_issuer, issuer), c.eq(prior_content, content));
+            c.forbid(active[j], duplicate);
         }
     }
 }
@@ -310,16 +311,19 @@ mod tests {
 
     #[test]
     fn distinctness_covers_nonadjacent_active_slots_and_ignores_padding() {
-        for (messages, count, valid) in [
-            ([4u32, 2, 4, 0], 3, false),
-            ([4, 2, 1, 2], 4, false),
-            ([4, 2, 0, 0], 2, true),
-            ([0, 0, 0, 0], 1, true),
+        for (issuers, contents, count, valid) in [
+            ([1u32, 2, 1, 0], [4u32, 2, 4, 0], 3, false),
+            ([1, 1, 2, 1], [4, 2, 1, 2], 4, false),
+            ([1, 2, 1, 2], [4, 4, 2, 2], 4, true),
+            ([1, 1, 0, 0], [4, 2, 0, 0], 2, true),
+            ([0; 4], [0; 4], 1, true),
         ] {
             let c = Circuit::default();
             let active = std::array::from_fn::<_, 4, _>(|i| c.bit(i < count));
-            distinct_messages(&c, &messages.map(|m| c.input(m)), &active);
-            assert_eq!(c.check().is_ok(), valid, "{messages:?}");
+            let pairs =
+                std::array::from_fn::<_, 4, _>(|i| (c.input(issuers[i]), c.input(contents[i])));
+            distinct_credentials(&c, &pairs, &active);
+            assert_eq!(c.check().is_ok(), valid, "{issuers:?} {contents:?}");
         }
     }
 

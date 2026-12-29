@@ -43,6 +43,10 @@ pub mod revoke;
 pub mod issuer;
 // [OPUS-4.8] sq-xqfg (HolderPoP T5): in-circuit holder Proof-of-Possession (B2).
 pub mod holder;
+// Post-quantum issuer signature: LMS-shaped (LM-OTS w=4 + Merkle tree) over
+// Poseidon2, with Rust-generated cross vectors. Research grade, unaudited.
+pub mod hbs;
+pub mod hbs_vectors;
 // [OPUS-4.8] sq-bwwl (hidden-join sq-8mwz): in-circuit hidden cross-credential JOIN.
 pub mod join;
 // sq-j506 (#7103): the DualLeafV2 component-witnessed variants of the scan and

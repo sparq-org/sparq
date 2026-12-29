@@ -1,6 +1,6 @@
 //! W3C ecdsa-rdfc-2019, P-256 only. Research grade and externally unaudited.
 use crate::envelope::{Membership, PublicPolicy};
-use crate::ops_core_suite::OpenedCredential;
+use crate::ops_core_suite::{OpenedCredential, RevealedWords};
 use crate::term::{TermCell, hash_bytes};
 use std::collections::bounded_vec::BoundedVec;
 
@@ -23,6 +23,16 @@ fn signed_input<let D: u32, let C: u32>(proof: Proof<D,C>) -> [u8;64] {
     let mut data = [0;64];
     for i in 0..32 { data[i] = config[i]; data[32+i] = doc[i]; }
     data
+}
+
+// S.Content is the document half of hashData. Preserve it losslessly
+// across the two fields used by the shared C5 comparison.
+fn content(data: [u8; 64]) -> [Field; 2] {
+    let mut halves: [Field; 2] = [0; 2];
+    for i in 0..32 {
+        halves[i / 16] = halves[i / 16] * 256 + data[32 + i] as Field;
+    }
+    halves
 }
 
 fn key_word(x: [u8;32], y: [u8;32]) -> Field {
@@ -52,37 +62,40 @@ fn signature(x: [u8;32], y: [u8;32], sig: [u8;64], data: [u8;64]) {
 
 fn authorize<let N: u32>(rows: [[TermCell;4];N], count: u32, method: TermCell,
     key: Field, membership: Membership<4>, root: Field, depth: u32) -> TermCell {
-    let subject = crate::suite_metadata::credential_subject(rows, count);
+    let subject = crate::envelope::credential_root(rows, count);
     let issuer = crate::suite_metadata::property(rows, count, subject, crate::term::iri_issuer());
-    assert(subject.bound() & (issuer.kind() == 1), "RDFC issuer identity");
+    assert(issuer.kind() == 1, "RDFC issuer identity");
     let leaf = crate::envelope::trust_leaf(issuer, method, key);
     assert(crate::envelope::set_merkle_root(leaf, membership, depth) == root, "RDFC issuer authorization");
     issuer
 }
 
-fn disclose(message: Field, key: Field, public_message: Field, public_key: Field, sig: [u8;64]) {
-    assert((message == public_message) & (key == public_key) & (sig == [0;64]), "RDFC disclosure");
+// CIRC-26 C6: message, key, method and issuer entries of the slot's record.
+fn disclose(own: RevealedWords, public: RevealedWords, sig: [u8;64]) {
+    assert((own == public) & (sig == [0;64]), "RDFC disclosure");
 }
 
 pub fn open_slot<let N: u32, let D: u32, let C: u32>(
     raw: [crate::rdfc::Quad; N], proof: Proof<D,C>, count: u32, active: bool, bound: u32,
-    index: u32, digest: [u8;32], mode: u8, public_message: Field, public_key: Field, policy: PublicPolicy,
+    index: u32, digest: [u8;32], mode: u8, revealed: RevealedWords, policy: PublicPolicy,
 ) -> (OpenedCredential<N>, TermCell) {
     crate::ops_core_suite::check_limits::<N>(count, bound);
     check_activity(active, count);
     let rows = crate::rdfc::document(proof.document, proof.document_len, raw, count, index + 1);
     let mut issuer = crate::term::padding();
     let mut message = 0;
+    let mut document_hash = [0; 2];
     if active {
         let method = crate::rdfc::configuration(proof.config, proof.config_len, proof.created, proof.method);
         let key = key_word(proof.x,proof.y);
         issuer = authorize(rows, count, method, key, proof.membership, policy.issuer_root, policy.issuer_depth);
         let data = signed_input(proof);
+        document_hash = content(data);
         message = hash_bytes(0x524446434d534731, BoundedVec::<u8,64>::from_array(data));
         if mode == 1 {
             signature(proof.x, proof.y, proof.signature, data);
         } else {
-            disclose(message, key, public_message, public_key, proof.signature);
+            disclose([message, key, method.enc(), issuer.enc()], revealed, proof.signature);
         }
     } else {
         assert((proof.config_len == 0) & (proof.config == [0;C]) & (proof.signature == [0;64])
@@ -91,7 +104,36 @@ pub fn open_slot<let N: u32, let D: u32, let C: u32>(
         crate::suite_entry::open_bounded_cell(proof.created, 0).assert_padding();
         crate::suite_entry::open_bounded_cell(crate::ops_core_profile::optional_resource(proof.method), 0).assert_padding();
     }
-    (crate::ops_core_suite::from_quads(rows, count, message, index, digest),issuer)
+    (crate::ops_core_suite::from_quads(rows, count, message, document_hash, index, digest),issuer)
+}
+
+#[test]
+fn content_uses_all_document_bytes_and_no_configuration_bytes() {
+    let mut data: [u8; 64] = [0; 64];
+    data[31] = 1;
+    data[32] = 0xff;
+    data[47] = 0x19;
+    data[48] = 0x80;
+    data[63] = 0xaa;
+    let expected: [Field; 2] = [
+        0xff000000000000000000000000000019,
+        0x800000000000000000000000000000aa,
+    ];
+    assert(content(data) == expected);
+    data[31] = 2;
+    assert(content(data) == expected);
+}
+
+#[test(should_fail_with = "credentialSubject absent on credential root")]
+fn a_subject_in_padding_cannot_supply_a_missing_subject() {
+    let name = crate::envelope::iri_bytes("urn:s".as_bytes());
+    let empty = crate::term::padding();
+    let rows = [
+        [name, crate::term::iri_rdf_type(), crate::term::iri_vc_type(), empty],
+        [name, crate::term::iri_issuer(), name, empty],
+        [name, crate::term::iri_subject(), name, empty],
+    ];
+    let _issuer = authorize(rows, 2, name, 1, std::mem::zeroed(), 0, 0);
 }
 
 #[test(should_fail_with="RDFC signature")]
@@ -102,15 +144,24 @@ fn rejects_invalid_signature() {
 }
 
 #[test(should_fail_with="RDFC disclosure")]
-fn rejects_substituted_key() { disclose(1,2,1,3,[0;64]); }
+fn rejects_substituted_key() { disclose([1,2,3,4],[1,5,3,4],[0;64]); }
 
 #[test(should_fail_with="RDFC disclosure")]
-fn rejects_substituted_message() { disclose(1,2,3,2,[0;64]); }
+fn rejects_substituted_message() { disclose([1,2,3,4],[5,2,3,4],[0;64]); }
+
+#[test]
+fn accepts_the_four_slot_words() { disclose([1,2,3,4],[1,2,3,4],[0;64]); }
 
 #[test(should_fail_with="RDFC disclosure")]
-fn rejects_unused_signature() { disclose(1,2,1,2,[1;64]); }
+fn rejects_substituted_method() { disclose([1,2,3,4],[1,2,5,4],[0;64]); }
 
-#[test(should_fail_with="RDFC issuer identity")]
+#[test(should_fail_with="RDFC disclosure")]
+fn rejects_substituted_issuer() { disclose([1,2,3,4],[1,2,3,5],[0;64]); }
+
+#[test(should_fail_with="RDFC disclosure")]
+fn rejects_unused_signature() { disclose([1,2,3,4],[1,2,3,4],[1;64]); }
+
+#[test(should_fail_with="credential root")]
 fn missing_root() {
     let empty = crate::term::padding();
     let root = crate::envelope::trust_leaf(empty,empty,1);
@@ -121,8 +172,9 @@ fn missing_root() {
 fn wrong_trust_tree() {
     let name = crate::envelope::iri_bytes("urn:s".as_bytes());
     let rows = [[name,crate::term::iri_rdf_type(),crate::term::iri_vc_type(),crate::term::padding()],
-        [name,crate::term::iri_issuer(),name,crate::term::padding()]];
-    let _issuer = authorize(rows,2,name,1,std::mem::zeroed(),0,0);
+        [name,crate::term::iri_issuer(),name,crate::term::padding()],
+        [name,crate::term::iri_subject(),name,crate::term::padding()]];
+    let _issuer = authorize(rows,3,name,1,std::mem::zeroed(),0,0);
 }
 
 fn check_activity(active: bool, count: u32) {
@@ -137,5 +189,5 @@ fn inactive_signature() {
     let mut proof: Proof<1,1> = std::mem::zeroed();
     proof.signature[0] = 1;
     let _slot = open_slot::<1,1,1>(std::mem::zeroed(),proof,0,false,1,0,
-        [0;32],1,0,0,std::mem::zeroed());
+        [0;32],1,[0;4],std::mem::zeroed());
 }

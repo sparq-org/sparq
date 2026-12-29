@@ -297,9 +297,9 @@ checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
 
 [[package]]
 name = "arrow-array"
-version = "60.2.0"
+version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7a75080e8066219ed2d1e3b8fd2eb0b1a4b35d03b6fa87fb1035e93bd8dac95"
+checksum = "617229e31cd7297c2f2f3a978cf065abbae894b879f8cadaf510dac6446e38c3"
 dependencies = [
  "ahash",
  "arrow-buffer",
@@ -315,11 +315,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "arrow-buffer"
-version = "60.2.0"
+name = "arrow-bit-utils"
+version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c6bf2edf52662586214410c6030204215453eb86b8715037e8951326e173b19"
+checksum = "91a5c54f45d166a778c736babd16f39200d0a738ac62c6dc301e0fef15e1ee5c"
+
+[[package]]
+name = "arrow-buffer"
+version = "60.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b86a4f24df7717062ac93e35d08fa1c05abeab3e36c4b19212466ef223a37ea"
 dependencies = [
+ "arrow-bit-utils",
  "bytes",
  "half",
  "num-bigint 0.5.1",
@@ -328,9 +335,9 @@ dependencies = [
 
 [[package]]
 name = "arrow-cmp"
-version = "60.2.0"
+version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7e23e1092a61d7addfe57a69bf5cde7628b7b6685adea11731c19acdfd86695"
+checksum = "0a1e79782d1f6549e80a63ff41967d6d16bc6b0449b0f3ee8f59b3f9aeeae77c"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -339,9 +346,9 @@ dependencies = [
 
 [[package]]
 name = "arrow-data"
-version = "60.2.0"
+version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0a7becabdb9bf3fa058b55845c52e0f792bedc88fd0e28d6580c9730a902b60"
+checksum = "d2b355948b7f221eb92baa7e13e16b1735434fccf3abde7e59dad0c313818129"
 dependencies = [
  "arrow-buffer",
  "arrow-schema",
@@ -352,9 +359,9 @@ dependencies = [
 
 [[package]]
 name = "arrow-ipc"
-version = "60.2.0"
+version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d6fe9198046b67abf4e3e3ef70de2d705099975bdc2a7d9f0661675a978a083"
+checksum = "2a7217218ea4024f263eda3a276ec53a752ee3a9ba5f99014ff1c42f4bd77568"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -366,18 +373,18 @@ dependencies = [
 
 [[package]]
 name = "arrow-schema"
-version = "60.2.0"
+version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e7574c4175cc731e0d26a8384bc25d455c5e220250988a772c1af843592444b"
+checksum = "b82b7b940f16b6ff80919f5c029847a4cb2b42fbceddf1cc121563e300509b63"
 dependencies = [
  "bitflags",
 ]
 
 [[package]]
 name = "arrow-select"
-version = "60.2.0"
+version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d6a571e56e54b485b9f2d1dac4c3c34edcaffaa2668a23a7204108b66ef163d"
+checksum = "429c215c4d78816600f01f7eb3418fe4ed5b210df6a55a20a83a3789236de818"
 dependencies = [
  "ahash",
  "arrow-array",
@@ -409,7 +416,7 @@ dependencies = [
  "nom",
  "num-traits",
  "rusticata-macros",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "time",
 ]
 
@@ -484,9 +491,9 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "aws-lc-rs"
-version = "1.19.0"
+version = "1.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
+checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
 dependencies = [
  "aws-lc-sys",
  "untrusted 0.7.1",
@@ -495,14 +502,13 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-sys"
-version = "0.47.0"
+version = "0.48.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
+checksum = "82ec955e13eec806cd038e664fd67b891ed5df90d973b525ce6b61464f0e2563"
 dependencies = [
  "cc",
  "cmake",
  "dunce",
- "fs_extra",
  "pkg-config",
 ]
 
@@ -732,6 +738,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bls12_381"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7bc6d6292be3a19e6379786dac800f551e5865a5bb51ebbe3064ab80433f403"
+dependencies = [
+ "ff",
+ "group",
+ "pairing",
+ "rand_core 0.6.4",
+ "subtle",
+]
+
+[[package]]
 name = "bls12_381_plus"
 version = "0.8.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -886,6 +905,7 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -1694,9 +1714,9 @@ checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
 
 [[package]]
 name = "flatbuffers"
-version = "25.12.19"
+version = "26.12.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35f6839d7b3b98adde531effaf34f0c2badc6f4735d26fe74709d8e513a96ef3"
+checksum = "2b0b29c95a6f9bbe80ede8bc6954f7d58185a9efa2b6de5d37f5fc4234c52a60"
 dependencies = [
  "bitflags",
  "rustc_version",
@@ -1768,31 +1788,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "fs_extra"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
-
-[[package]]
 name = "fsum"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f5f673e5179fc055a5cb48fb40fc3f317160598d60c93b0ef8173504117765b0"
-
-[[package]]
-name = "futures"
-version = "0.3.32"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b147ee9d1f6d097cef9ce628cd2ee62288d963e16fb287bd9286455b241382d"
-dependencies = [
- "futures-channel",
- "futures-core",
- "futures-executor",
- "futures-io",
- "futures-sink",
- "futures-task",
- "futures-util",
-]
 
 [[package]]
 name = "futures-channel"
@@ -1856,7 +1855,6 @@ version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
 dependencies = [
- "futures-channel",
  "futures-core",
  "futures-io",
  "futures-macro",
@@ -1931,7 +1929,7 @@ dependencies = [
  "rstar 0.12.2",
  "serde",
  "spade",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2028,7 +2026,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "log",
  "presser",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "windows",
 ]
 
@@ -2064,9 +2062,9 @@ dependencies = [
 
 [[package]]
 name = "h3"
-version = "0.0.8"
+version = "0.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10872b55cfb02a821b69dc7cf8dc6a71d6af25eb9a79662bec4a9d016056b3be"
+checksum = "1f4e2c6a913fc1792a3f22d0e4b6f48378956aec17a6dc5a59b52c2e7138944e"
 dependencies = [
  "bytes",
  "fastrand",
@@ -2078,15 +2076,14 @@ dependencies = [
 
 [[package]]
 name = "h3-quinn"
-version = "0.0.10"
+version = "0.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b2e732c8d91a74731663ac8479ab505042fbf547b9a207213ab7fbcbfc4f8b4"
+checksum = "41dac2c8d40fbb0c18ba9b0293aad69b61d0de96fbdd0b6b286bd83d9392d0cf"
 dependencies = [
  "bytes",
- "futures",
+ "futures-util",
  "h3",
  "quinn",
- "tokio",
  "tokio-util",
 ]
 
@@ -2175,7 +2172,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "wasm-bindgen",
 ]
 
@@ -2224,7 +2221,7 @@ dependencies = [
  "ipnet",
  "jni",
  "rand 0.10.1",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tinyvec",
  "tokio",
  "tracing",
@@ -2245,7 +2242,7 @@ dependencies = [
  "prefix-trie",
  "rand 0.10.1",
  "ring",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tinyvec",
  "tracing",
  "url",
@@ -2272,7 +2269,7 @@ dependencies = [
  "resolv-conf",
  "smallvec",
  "system-configuration",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
 ]
@@ -2452,8 +2449,6 @@ dependencies = [
 [[package]]
 name = "i_overlay"
 version = "4.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8dd314b4668e2b3a12508f2e125558c82a6c0a8636fa5107a900f79ce414e450"
 dependencies = [
  "i_float 1.16.0",
  "i_key_sort",
@@ -2744,7 +2739,7 @@ dependencies = [
  "jni-sys 0.4.1",
  "log",
  "simd_cesu8",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "walkdir",
  "windows-link 0.2.1",
 ]
@@ -2883,9 +2878,9 @@ checksum = "34b357333733e8260735ba5894eb928c02ecc69c78715f01a8019e7fa7f2db4c"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libloading"
@@ -3098,9 +3093,9 @@ dependencies = [
 
 [[package]]
 name = "mio"
-version = "1.2.1"
+version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02bd0af71c67b473010cbbc60715ee815645a4dc942899111f494b4b737d6fda"
+checksum = "2cdc282e00476816b4c0672d24e3cbf09caf9fef4916d8910fd9ffcefaebdc0b"
 dependencies = [
  "libc",
  "wasi",
@@ -3180,7 +3175,7 @@ dependencies = [
  "once_cell",
  "rustc-hash 1.1.0",
  "spirv",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "unicode-ident",
 ]
 
@@ -3193,7 +3188,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "indexmap",
  "rustc-hash 1.1.0",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3440,7 +3435,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "url",
@@ -3516,12 +3511,12 @@ dependencies = [
  "oxrdfio",
  "oxsdatatypes",
  "rand 0.9.4",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "siphasher",
  "sparesults",
  "spareval",
  "spargebra",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3549,7 +3544,7 @@ dependencies = [
  "oxiri",
  "oxrdf 0.3.3",
  "ryu-js",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3561,7 +3556,7 @@ dependencies = [
  "oxilangtag",
  "oxiri",
  "rand 0.8.6",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3577,7 +3572,7 @@ dependencies = [
  "rand 0.9.4",
  "serde",
  "sha2 0.10.9",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3590,7 +3585,7 @@ dependencies = [
  "oxrdf 0.3.3",
  "oxrdfxml",
  "oxttl 0.2.3",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3603,7 +3598,7 @@ dependencies = [
  "oxiri",
  "oxrdf 0.3.3",
  "quick-xml 0.37.5",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3612,7 +3607,7 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06fa874d87eae638daae9b4e3198864fe2cce68589f227c0b2cf5b62b1530516"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3625,7 +3620,7 @@ dependencies = [
  "oxilangtag",
  "oxiri",
  "oxrdf 0.2.4",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3638,7 +3633,7 @@ dependencies = [
  "oxilangtag",
  "oxiri",
  "oxrdf 0.3.3",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3715,12 +3710,13 @@ dependencies = [
 
 [[package]]
 name = "parquet"
-version = "60.2.0"
+version = "60.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6701f0dd63f5ee23a0f1f2865ff76825c301759d6ab649e3e5686cc32d066957"
+checksum = "fe4ce4d87b2083aa44267f17c3256bc447de565459f2676d7d2d2755f794c9f2"
 dependencies = [
  "ahash",
  "arrow-array",
+ "arrow-bit-utils",
  "arrow-buffer",
  "arrow-data",
  "arrow-ipc",
@@ -3728,7 +3724,6 @@ dependencies = [
  "arrow-select",
  "base64 0.23.1",
  "bytes",
- "chrono",
  "half",
  "hashbrown 0.17.2",
  "num-bigint 0.5.1",
@@ -4034,7 +4029,7 @@ checksum = "8a9a8e6a70c71f11595fa32f9128ebe56f1d986ad380db858799640a1039a0e2"
 dependencies = [
  "console_log",
  "js-sys",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "wasm-bindgen",
  "web-sys",
 ]
@@ -4153,10 +4148,10 @@ dependencies = [
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "rustls",
  "socket2",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "web-time",
@@ -4175,11 +4170,11 @@ dependencies = [
  "rand 0.10.1",
  "rand_pcg",
  "ring",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tinyvec",
  "tracing",
  "web-time",
@@ -4417,15 +4412,15 @@ dependencies = [
  "itertools 0.14.0",
  "oxrdf 0.2.4",
  "sha2 0.10.9",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
 ]
 
 [[package]]
 name = "redis"
-version = "1.8.4"
+version = "1.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ece4ecb6aedca8e106b6c9adde031be35d31e0e8573cc90c4370e4709a2e715f"
+checksum = "83cab959dede97fd49a1b0bdceb5cecede918c8ae4d64f1002a85d9d7e37555d"
 dependencies = [
  "arcstr",
  "combine",
@@ -4628,9 +4623,9 @@ checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.4"
+version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rustc_version"
@@ -5075,7 +5070,7 @@ checksum = "0d585997b0ac10be3c5ee635f1bab02d512760d14b7c468801ac8a01d9ae5f1d"
 dependencies = [
  "num-bigint 0.4.6",
  "num-traits",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "time",
 ]
 
@@ -5134,7 +5129,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "url",
 ]
@@ -5161,7 +5156,7 @@ dependencies = [
  "memchr",
  "oxrdf 0.3.3",
  "quick-xml 0.37.5",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -5178,13 +5173,13 @@ dependencies = [
  "oxsdatatypes",
  "rand 0.9.4",
  "regex",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "sha1 0.10.6",
  "sha2 0.10.9",
  "sparesults",
  "spargebra",
  "sparopt",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -5207,7 +5202,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-acbench"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "hex",
  "oxrdf 0.3.3",
@@ -5218,17 +5213,17 @@ dependencies = [
 
 [[package]]
 name = "sparq-algos"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "proptest",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "sparq-core",
 ]
 
 [[package]]
 name = "sparq-arrow"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -5244,7 +5239,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-bench"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "libc",
  "oxigraph",
@@ -5258,7 +5253,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-canon"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "base16ct 1.0.0",
  "digest 0.10.7",
@@ -5273,12 +5268,12 @@ dependencies = [
  "sha2 0.10.9",
  "sparq-core",
  "sparq-engine",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "sparq-cli"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "bzip2",
  "flate2",
@@ -5301,14 +5296,14 @@ dependencies = [
 
 [[package]]
 name = "sparq-conformance"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxjsonld",
  "oxrdf 0.3.3",
  "oxrdfxml",
  "oxttl 0.2.3",
  "quick-xml 0.41.0",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde_json",
  "sparq-conformance-floors",
  "sparq-core",
@@ -5327,11 +5322,11 @@ dependencies = [
 
 [[package]]
 name = "sparq-conformance-floors"
-version = "0.1.8"
+version = "0.1.10"
 
 [[package]]
 name = "sparq-core"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "fs4",
  "hashbrown 0.17.2",
@@ -5344,27 +5339,34 @@ dependencies = [
  "oxrdfxml",
  "oxttl 0.2.3",
  "proptest",
+ "quick-xml 0.37.5",
  "rayon",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "same-file",
+ "sparq-jsonld",
  "winapi-util",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "sparq-crdt"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
+ "fs4",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
+ "proptest",
  "serde_json",
  "sha2 0.10.9",
+ "sparq-core",
+ "sparq-engine",
+ "sparq-spargebra",
  "tempfile",
 ]
 
 [[package]]
 name = "sparq-difftest"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "bigdecimal",
  "num-bigint 0.5.1",
@@ -5376,7 +5378,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-dl-wasm"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf 0.3.3",
@@ -5388,7 +5390,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-e2ee-ng"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
@@ -5404,15 +5406,17 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
+ "getrandom 0.3.4",
+ "js-sys",
  "md-5 0.11.0",
  "oxiri",
  "oxrdf 0.3.3",
  "proptest",
  "rayon",
  "regex",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "ryu",
  "serde_json",
  "sha1 0.11.0",
@@ -5429,12 +5433,12 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine-serialize"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "proptest",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde_json",
  "sparq-core",
  "sparq-jsonld",
@@ -5442,7 +5446,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine-service"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "proptest",
@@ -5455,11 +5459,11 @@ dependencies = [
 
 [[package]]
 name = "sparq-fedclient"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde_json",
  "sparq-core",
  "sparq-engine",
@@ -5472,26 +5476,27 @@ dependencies = [
 
 [[package]]
 name = "sparq-fedplan"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "criterion",
  "foldhash 0.2.0",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
 ]
 
 [[package]]
 name = "sparq-fedplan-mpc"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
+ "oxrdf 0.3.3",
  "sparq-fedplan",
  "sparq-mpc",
 ]
 
 [[package]]
 name = "sparq-forms"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf 0.3.3",
@@ -5505,7 +5510,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-geo"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "crs-definitions",
  "geo",
@@ -5517,7 +5522,7 @@ dependencies = [
  "quick-xml 0.41.0",
  "rand 0.10.1",
  "rstar 0.13.0",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "sparq-conformance-floors",
  "sparq-core",
  "sparq-engine",
@@ -5528,7 +5533,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-gpu"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "bytemuck",
  "pollster",
@@ -5538,7 +5543,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-hdt"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "bzip2",
  "crc",
@@ -5555,7 +5560,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-http3"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "axum",
  "bytes",
@@ -5566,7 +5571,7 @@ dependencies = [
  "quinn",
  "rcgen",
  "rustls",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tower",
  "tower-http 0.7.1",
@@ -5574,12 +5579,12 @@ dependencies = [
 
 [[package]]
 name = "sparq-introspect"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "sparq-core",
@@ -5589,7 +5594,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "html5ever",
  "oxiri",
@@ -5598,14 +5603,14 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld-registry"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "sparq-jsonld",
 ]
 
 [[package]]
 name = "sparq-kb"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
@@ -5701,7 +5706,7 @@ dependencies = [
  "object_store",
  "sparq-lws-blob-key",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "url",
 ]
@@ -5768,7 +5773,7 @@ dependencies = [
  "sparq-zk",
  "subtle",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -5785,16 +5790,19 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
+ "base64 0.22.1",
  "proptest",
+ "reqwest 0.12.28",
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
  "zeroize",
 ]
 
 [[package]]
 name = "sparq-lws-wasm"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "async-trait",
  "axum",
@@ -5819,14 +5827,14 @@ dependencies = [
  "async-trait",
  "getrandom 0.3.4",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "yrs",
 ]
 
 [[package]]
 name = "sparq-mcp"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
@@ -5845,7 +5853,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-merkle-suite"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "ark-ff",
  "ed25519-dalek",
@@ -5853,6 +5861,7 @@ dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.2",
  "hmac",
+ "ml-dsa",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "serde_json",
@@ -5865,7 +5874,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-metamorph"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "criterion",
  "percent-encoding",
@@ -5879,14 +5888,18 @@ dependencies = [
 
 [[package]]
 name = "sparq-mpc"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
+ "chacha20 0.10.2",
+ "ed25519-dalek",
  "getrandom 0.4.2",
  "oxrdf 0.3.3",
+ "rayon",
  "sha2 0.11.0",
  "sparq-core",
  "sparq-engine",
  "sparq-secprop-vocab",
+ "sparq-spargebra",
  "sparq-trust",
  "subtle",
  "zeroize",
@@ -5894,7 +5907,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-nlq"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "proptest",
@@ -5910,7 +5923,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-parse"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "flate2",
  "proptest",
@@ -5920,7 +5933,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-policy"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "sparq-conformance-floors",
@@ -5931,7 +5944,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-prov"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
@@ -5944,7 +5957,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-py"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5961,11 +5974,11 @@ dependencies = [
 
 [[package]]
 name = "sparq-query-protocol"
-version = "0.1.8"
+version = "0.1.10"
 
 [[package]]
 name = "sparq-reason"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxiri",
  "oxrdf 0.3.3",
@@ -5973,7 +5986,7 @@ dependencies = [
  "quick-xml 0.41.0",
  "rayon",
  "regex",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "sha2 0.10.9",
  "smallvec",
  "sparq-core",
@@ -5983,7 +5996,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-reason-diff"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "sparq-core",
  "sparq-reason",
@@ -5991,7 +6004,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-reason-dl"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "criterion",
  "num-bigint 0.5.1",
@@ -6000,7 +6013,7 @@ dependencies = [
  "oxrdf 0.3.3",
  "regex-automata",
  "regex-syntax",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "sparq-core",
  "sparq-reason",
  "sparq-reason-el",
@@ -6009,21 +6022,21 @@ dependencies = [
 
 [[package]]
 name = "sparq-reason-el"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "sparq-core",
  "sparq-substrate",
 ]
 
 [[package]]
 name = "sparq-reason-ql"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "sparq-core",
  "sparq-engine",
  "sparq-reason",
@@ -6032,7 +6045,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-reason-wasm"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf 0.3.3",
@@ -6045,11 +6058,11 @@ dependencies = [
 
 [[package]]
 name = "sparq-rsp"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "proptest",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde_json",
  "sparq-conformance-floors",
  "sparq-core",
@@ -6060,7 +6073,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-rsp-wasm"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf 0.3.3",
@@ -6073,7 +6086,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-secprop-vocab"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
@@ -6081,11 +6094,11 @@ dependencies = [
 
 [[package]]
 name = "sparq-serve"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "arc-swap",
  "oxrdf 0.3.3",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "sparq-core",
  "sparq-engine",
  "sparq-spargebra",
@@ -6093,7 +6106,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-server"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "arc-swap",
  "axum",
@@ -6139,12 +6152,12 @@ dependencies = [
 
 [[package]]
 name = "sparq-shacl"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "regex",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "sparq-conformance-floors",
@@ -6156,7 +6169,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-shacl-wasm"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf 0.3.3",
@@ -6168,7 +6181,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-shaclc"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
@@ -6178,22 +6191,22 @@ dependencies = [
 
 [[package]]
 name = "sparq-sim"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "proptest",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde_json",
  "sparq-core",
 ]
 
 [[package]]
 name = "sparq-solid"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf 0.3.3",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde_json",
  "sparq-conformance-floors",
  "sparq-core",
@@ -6216,25 +6229,25 @@ dependencies = [
  "oxrdf 0.3.3",
  "peg 0.8.6",
  "rand 0.9.4",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "sparq-substrate"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "criterion",
  "hashbrown 0.17.2",
  "oxrdf 0.3.3",
  "proptest",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "smallvec",
  "sparq-core",
 ]
 
 [[package]]
 name = "sparq-terse"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "proptest",
@@ -6246,14 +6259,15 @@ dependencies = [
 
 [[package]]
 name = "sparq-text"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "proptest",
  "rand 0.10.1",
  "rayon",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde_json",
+ "sparq-algos",
  "sparq-conformance-floors",
  "sparq-core",
  "sparq-engine",
@@ -6263,7 +6277,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-text-wasm"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "getrandom 0.3.4",
  "sparq-core",
@@ -6275,7 +6289,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-trust"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "flate2",
  "getrandom 0.4.2",
@@ -6294,7 +6308,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-vc"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -6322,7 +6336,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-vectors"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "getrandom 0.3.4",
  "instant-distance",
@@ -6331,7 +6345,7 @@ dependencies = [
  "proptest",
  "rayon",
  "reqwest 0.12.28",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde_json",
  "sparq-core",
  "sparq-engine",
@@ -6340,11 +6354,12 @@ dependencies = [
  "sparq-shacl",
  "sparq-sim",
  "sparq-spargebra",
+ "wasm-bindgen-test",
 ]
 
 [[package]]
 name = "sparq-wac-oracle"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "sparq-core",
  "sparq-policy",
@@ -6353,7 +6368,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-wasm"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.3.4",
@@ -6365,6 +6380,7 @@ dependencies = [
  "sparq-core",
  "sparq-engine",
  "sparq-forms",
+ "sparq-jsonld",
  "sparq-policy",
  "sparq-shacl",
  "wasm-bindgen",
@@ -6373,7 +6389,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-wrapper"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "sparq-core",
@@ -6381,7 +6397,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -6403,6 +6419,7 @@ dependencies = [
  "sparq-canon",
  "sparq-core",
  "sparq-engine",
+ "sparq-jsonld",
  "sparq-secprop-vocab",
  "sparq-spargebra",
  "sparq-vc",
@@ -6412,7 +6429,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-acir"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "ark-ec",
  "ark-ed-on-bn254",
@@ -6433,7 +6450,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-compose"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "blake3",
  "libc",
@@ -6447,7 +6464,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-query"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -6477,7 +6494,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-query-wasm"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.3.4",
@@ -6498,7 +6515,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-result-wasm"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.3.4",
@@ -6516,12 +6533,14 @@ dependencies = [
 
 [[package]]
 name = "sparq-zkrdf"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
+ "bls12_381",
  "bls12_381_plus",
  "elliptic-curve",
  "ff",
  "hex",
+ "hmac",
  "oxrdf 0.3.3",
  "oxsdatatypes",
  "oxttl 0.2.3",
@@ -6743,11 +6762,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
- "thiserror-impl 2.0.21",
+ "thiserror-impl 2.0.24",
 ]
 
 [[package]]
@@ -6763,9 +6782,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote 1.0.45",
@@ -6857,9 +6876,9 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
@@ -6868,7 +6887,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -7019,9 +7038,9 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "log",
  "pin-project-lite",
@@ -7031,13 +7050,13 @@ dependencies = [
 
 [[package]]
 name = "tracing-attributes"
-version = "0.1.31"
+version = "0.1.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
+checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
 dependencies = [
  "proc-macro2",
  "quote 1.0.45",
- "syn 2.0.117",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -7051,9 +7070,9 @@ dependencies = [
 
 [[package]]
 name = "tracing-subscriber"
-version = "0.3.23"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
  "matchers",
  "once_cell",
@@ -7083,7 +7102,7 @@ dependencies = [
  "log",
  "rand 0.9.4",
  "sha1 0.10.6",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -7536,7 +7555,7 @@ dependencies = [
  "raw-window-handle",
  "rustc-hash 1.1.0",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
  "wgpu-core-deps-windows-linux-android",
@@ -7617,7 +7636,7 @@ dependencies = [
  "renderdoc-sys",
  "smallvec",
  "static_assertions",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "wasm-bindgen",
  "wayland-sys",
  "web-sys",
@@ -8014,9 +8033,9 @@ dependencies = [
 
 [[package]]
 name = "wkt"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efb2b923ccc882312e559ffaa832a055ba9d1ac0cc8e86b3e25453247e4b81d7"
+checksum = "c9ea54d13e287a50e6e6535389106d309fdbdc491a33a1b570260c4ee7f5b61b"
 dependencies = [
  "geo-traits",
  "geo-types",
@@ -8055,7 +8074,7 @@ dependencies = [
  "nom",
  "oid-registry",
  "rusticata-macros",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "time",
 ]
 
@@ -8119,7 +8138,7 @@ dependencies = [
  "serde_json",
  "smallstr",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -8230,27 +8249,27 @@ checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
 
 [[package]]
 name = "zstd"
-version = "0.14.5"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
+checksum = "d25f36787002b70aac879a442581115c6e081666bcb8c3ed9e84ce39d7808e7f"
 dependencies = [
  "zstd-safe",
 ]
 
 [[package]]
 name = "zstd-safe"
-version = "8.4.0"
+version = "8.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
+checksum = "0f95732a2aa71ff534f91aeeab9563307c63f6cf74e84c6dac899e6bcdec8fcc"
 dependencies = [
  "zstd-sys",
 ]
 
 [[package]]
 name = "zstd-sys"
-version = "2.2.0+zstd.1.6.0"
+version = "2.2.1+zstd.1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+checksum = "f2942abde77c8e89708627091e1001f664c8f50e4979ca99d0d30a4ee5f40127"
 dependencies = [
  "cc",
  "pkg-config",

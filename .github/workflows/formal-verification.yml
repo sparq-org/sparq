@@ -17,12 +17,8 @@
 #     step-summary machinery as the nightly kani.yml lane; a counterexample OR a
 #     per-harness timeout is red.
 #
-# WHICH SUITES RUN: `pr_gate = true` suites only. The two mmap-validator totality
-# suites are `pr_gate = false` (owner sq-og8u8): their harnesses exceed the 20m
-# per-harness CBMC budget on this runner class and have never completed in CI. They
-# stay on the nightly kani.yml lane (honest red there)
-# and flip to pr_gate = true when sq-og8u8 bounds them. This is recorded in the
-# manifest itself (`pr_gate_blocked_by`), enforced by the D4 manifest rule.
+# WHICH SUITES RUN: `pr_gate = true` suites only. A suite that cannot complete here is
+# `pr_gate = false` with an owner (`pr_gate_blocked_by`), enforced by the D4 manifest rule.
 #
 # Third-party actions are pinned by full commit SHA (supply-chain hardening); the
 # trailing `# vX.Y.Z` comment is what Dependabot follows to bump the pin. Toolchain
@@ -69,7 +65,7 @@ jobs:
       any: ${{ steps.sel.outputs.any }}
       suites: ${{ steps.sel.outputs.suites }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -135,7 +131,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-06-11
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # Same pinned nightly as kani.yml / miri.yml / asan.yml so a toolchain bump
@@ -145,7 +141,7 @@ jobs:
         with:
           toolchain: nightly-2026-06-11
       - name: Cache cargo + target
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           # Distinct from kani.yml's `kani-<crate>` keys so a dispatch on a branch never
           # poisons that lane's warm cache.
@@ -235,7 +231,7 @@ jobs:
                 # CUT (clamped by the remaining step budget) vs TIMEOUT (full ${tmo} spent) are
                 # different findings and get different messages — on a gating leg the author
                 # needs to know whether THEIR change blew the proof budget or the suite simply
-                # no longer fits the runner. Both are red here (this leg has no debt tier).
+                # no longer fits the runner. Both are red.
                 if [ "$this_tmo" -lt "$tmo_s" ]; then
                   res="⏱️ CUT (only ${this_tmo}s of the \`${budget}\` step budget left)"
                   had_unrun=1

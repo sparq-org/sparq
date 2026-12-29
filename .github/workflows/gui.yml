@@ -4,22 +4,24 @@
 # WHY: the GUI design record (research/gui-design.md §3) calls for a PATH-SCOPED,
 # NON-merge-queue lane modelled on site-e2e.yml / js.yml. It validates the things a dev box
 # without the webview system libraries (webkit2gtk / WebView2 / WKWebView) cannot:
-#   1. the shared framework-agnostic TS client (packages/sparq-client) typechecks,
-#   2. the site still builds AND typechecks (ESLint CLI + tsc) consuming that shared package,
+#   1. the shared framework-agnostic TS client (packages/sparq-client) typechecks and passes its
+#      unit tests (js.yml, which runs on every push, checks its tracked wasm d.ts),
+#   2. the operational GUI frontend builds, typechecks and passes its mocked-IPC suite,
 #   3. the Tauri crate (gui/src-tauri) compiles + clippies CLEAN against the real engine, on
 #      EVERY desktop platform the release matrix ships (macOS / Linux x64 + arm64 / Windows).
 #
-# SCOPE: PRs that touch gui/**, packages/sparq-client/**, or this workflow. A Rust-/docs-only
-# PR skips it. It is NOT a `merge_group` lane. Re-runs on push to main for post-merge cover.
+# SCOPE: pushes to main that touch the paths below, and every day. The marketing site is not among
+# them: site-e2e.yml lints, typechecks and builds it, and pages.yml builds it on every push. Nor are
+# the engine crates that the desktop app compiles, because they change far more often than it does:
+# an engine change that breaks only the desktop app is found by the daily run or the release gate
+# (scripts/main_health.py), not by the merge itself.
 #
 # BLOCKING vs ADVISORY. None of these jobs is a required check (the one required check is
 # ci-fast); a job is declared advisory in `.github/advisory-registry.json` (#3773 — before that, exclusion was inferred from
 # the job NAME matching `\b(advisory|informational)\b`, which silently neutralised real gates
 # in THIS file). A job with no declaration GATES, whatever it is called. So:
-#   * "shared TS client typecheck", "site build + typecheck (consuming @sparq/client)", the
-#     operational-GUI frontend job, "GUI Playwright mocked-IPC lane" and — since #3773 —
-#     "GUI hermetic guards (browserName tripwire + no-sleep-gate)" have no registry entry and
-#     therefore GATE. This bit gui.yml once (PR #748): a per-platform job that is
+#   * the operational-GUI frontend job (with its grep gates and the mocked-IPC suite) has no
+#     registry entry and therefore GATES. This bit gui.yml once (PR #748): a per-platform job that is
 #     not declared advisory is GATING, and a macOS/Windows runner-image/webview flake would
 #     then show red on EVERY PR.
 #   * the per-platform Tauri "GUI build + clippy (…, advisory)" matrix and the
@@ -35,8 +37,8 @@
 #     branch-protection required-contexts, a `needs:user` repo-settings action) to PROMOTE
 #     them to a hard gate once reliably green.
 #   * HERMETIC checks (grep/find over checked-in files) must NOT live inside those advisory
-#     jobs: #3773 found the browserName tripwire + no-sleep-gate doing exactly that. They are
-#     now their own gating job; the registry's `gate_script_waiver` fields record the one
+#     jobs: #3773 found the browserName tripwire + no-sleep-gate doing exactly that. They
+#     now open the gating `gui-app` job; the registry's `gate_script_waiver` fields record the one
 #     remaining, deliberately-diagnostic re-run.
 #
 # Every action below is SHA-pinned (Scorecard Pinned-Dependencies); the lane is
@@ -44,31 +46,30 @@
 name: gui
 
 on:
-  pull_request:
-    # + ready_for_review so the un-draft moment re-runs this lane.
-    types: [opened, synchronize, reopened, ready_for_review]
-    # The `site build + typecheck` job here consumes `site/` (its static export +
-    # the bundle-wasm-esm script) and `js/` (the @sparq-org/sparq source it bundles), and resolves
-    # workspace deps from the root lockfile — so changes to ANY of those can break it. They were
-    # previously omitted, so a `site/`+lockfile regression (an unresolved `fzstd` in the ESM
-    # bundle) slipped onto `main` undetected and only surfaced on a PR whose `gate` re-scans the
-    # merge ref. List every input the jobs read.
-    paths:
-      - "gui/**"
-      - "packages/sparq-client/**"
-      - "site/**"
-      - "js/**"
-      - "package-lock.json"
-      - ".github/workflows/gui.yml"
   push:
     branches: [main]
+    # What the jobs read, except the engine crates and their lock file (see SCOPE): the frontend, the
+    # shared client, the forms fixtures its tests load, the recipe of the wasm bundles, the Rust
+    # workspace settings, and the root lockfile the workspace installs from.
     paths:
       - "gui/**"
       - "packages/sparq-client/**"
-      - "site/**"
-      - "js/**"
+      - "crates/sparq-forms/tests/fixtures/*.golden.json"
+      - "crates/sparq-wasm/npm.toml"
+      - "js/package.json"
+      - "js/scripts/**"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - ".cargo/config.toml"
+      - "scripts/ci/tauri-driver-drift-tripwire.sh"
+      - "scripts/wasm_bundle.py"
+      - ".github/actions/wasm-bundle/**"
+      - "package.json"
       - "package-lock.json"
       - ".github/workflows/gui.yml"
+  # For the engine crates: nightly-alerts files a failure.
+  schedule:
+    - cron: "19 7 * * *"
   # sq-ymr2e.6 — manual flake probe: run the tauri-driver smoke N times in sequence
   # to measure consecutive-green rate. Trigger via "Run workflow" in the GitHub Actions UI.
   # The `probe_runs` input defaults to 20 (the acceptance-criteria bar); the tauri-e2e-probe job
@@ -87,205 +88,92 @@ permissions:
 # One in-flight run per PR/branch; cancel a superseded run (the per-platform Tauri build is
 # expensive — the design calls out cancel-in-progress for exactly this reason).
 concurrency:
-  group: gui-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: gui-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  shared-client:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    name: shared TS client typecheck
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: packages/sparq-client
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-
-      # sq-jpki.1 — repo-root npm workspaces: packages/sparq-client is a workspace
-      # member and the per-member lock was dropped. `npm install` (run in packages/sparq-client)
-      # resolves the member's deps via the repo-root workspace, installing into the hoisted root
-      # node_modules; the typecheck then runs against that tree. (This lane uses `npm install`,
-      # not `npm ci`, so it is tolerant of a not-yet-regenerated lock — unchanged behaviour.)
-      - name: Install dependencies
-        run: npm install
-
-      - name: Typecheck (@sparq/client)
-        run: npm run typecheck
-
-      - name: Unit tests (@sparq/client)
-        run: npm test
-
-  site-with-shared-client:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    name: site build + typecheck (consuming @sparq/client)
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-
-      # The site's static export hard-fails without the wasm bundle; build it first
-      # (wasm-pack target, then the lean shacl,jsonld bundle the site syncs into public/).
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
-        with:
-          # CI-economy (2026-07-18 directive 2b): this wasm lane compiles
-          # the same sparq-wasm dependency stack as the other js/pages/gui/site wasm
-          # lanes — ONE shared dependency cache across them keeps demand inside the
-          # 10 GB Actions-cache budget (sq-3sbrr doctrine: save on push-to-main
-          # only, so PR runs are restore-only and never churn the shared budget).
-          shared-key: site-wasm
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-
-      # PR #3511 review finding 5: redundant second cargo cache REMOVED —
-      # the Swatinem/rust-cache above (shared-key: site-wasm) already caches
-      # ~/.cargo/registry + ~/.cargo/git + target/ across the js/pages/gui/site wasm
-      # lanes, restore-only off main. The former PR-scoped `actions/cache`
-      # (gui-wasm-…-hashFiles(Cargo.lock)) covered the same paths and only churned
-      # the shared 10 GB Actions-cache budget with a duplicate PR-scoped copy.
-
-      # Prebuilt, SHA-pinned, exactly-versioned wasm-pack (sq-khm3f, #5776): a
-      # `cargo install` recompiles it from crates.io and flakes on a registry blip.
-      - name: Install wasm-pack
-        uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
-        with:
-          version: v0.15.0
-
-      - name: Build wasm bundle (shacl,jsonld)
-        working-directory: js
-        run: npm run build:wasm
-
-      # sq-jpki — the @sparq/client hand-written WasmStore mirror is now DELETED:
-      # the package re-exports the wasm-pack GENERATED `Store` surface from the TRACKED copy
-      # `packages/sparq-client/src/generated/sparq_wasm.d.ts`. With the freshly built
-      # js/wasm/sparq_wasm.d.ts now present, assert that tracked copy is BYTE-IDENTICAL to it,
-      # so a binding change that was not re-synced (`npm run sync:wasm-types`) fails CI here
-      # rather than letting the tracked d.ts drift from the engine. (The `shared-client` job
-      # above runs the bare typecheck WITHOUT the artifact, resolving the Store surface from the
-      # tracked copy; this is the only lane that can verify the tracked copy still matches a
-      # fresh build — the design's §4 single-source-of-truth check.) This replaces the obsolete
-      # sq-06gq subset-conformance guard, which checked a mirror that no longer exists.
-      - name: Install @sparq/client dependencies
-        working-directory: packages/sparq-client
-        run: npm install
-
-      - name: "@sparq/client tracked wasm d.ts byte-identical to fresh build"
-        working-directory: packages/sparq-client
-        run: npm run check:wasm-types
-
-      - name: Install site dependencies
-        working-directory: site
-        run: npm install
-
-      - name: Site lint
-        working-directory: site
-        run: npm run lint
-
-      - name: Site typecheck
-        working-directory: site
-        run: npx tsc --noEmit
-
-      - name: Site static export build (consumes @sparq/client)
-        working-directory: site
-        run: npm run build
-
   # sq-ixc3.8 / sq-ixc3.9 — the DISTINCT operational GUI frontend (gui/app).
   #
   # This is the load-bearing deliverable of the GUI-foundation work: the workbench frontend is a
   # SEPARATE Next.js app (NOT the marketing site), static-exported for BOTH the Tauri desktop
   # webview (root-relative) AND a hosted "Try the GUI live" web target (sub-path). It runs the
-  # in-tab WASM engine, so the build embeds the lean shacl,jsonld bundle (built first). GATING
+  # in-tab WASM engine, so the build embeds the shacl,jsonld bundle. GATING
   # (no `advisory` keyword): it is TS + a static export, fully reproducible on a Linux runner
   # without any webview system libraries, so a break here is a real regression.
+  #
+  # sq-ymr2e.5 — the job then drives that Tauri-target export in headless Chromium with
+  # window.__TAURI__ + window.__TAURI_INTERNALS__ stubbed (gui/e2e-playwright): no Tauri binary,
+  # no display server, no real IPC. It gates (ratified, .github/E2E-GATING-POLICY.md §6).
+  #
+  # #3773 — the three grep gates run first. They need no toolchain or install, and they must stay
+  # out of the advisory `tauri-e2e` job, where they could not fail anything.
+  #
+  # The Tauri-target export is uploaded for `tauri-e2e`, whose shell embeds it.
   gui-app:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    name: "operational GUI frontend (build + lint + typecheck, both targets)"
+    name: "operational GUI frontend (build, lint, typecheck, mocked-IPC e2e)"
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-gui-app', github.run_id) }}
+      queue: max
+    timeout-minutes: 35
+    outputs:
+      exported: ${{ steps.export.outcome }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The GUI frontend embeds the in-tab engine, so the wasm bundle must be built first
-      # (the same shacl,jsonld bundle the site syncs).
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
-        with:
-          # CI-economy (2026-07-18 directive 2b): this wasm lane compiles
-          # the same sparq-wasm dependency stack as the other js/pages/gui/site wasm
-          # lanes — ONE shared dependency cache across them keeps demand inside the
-          # 10 GB Actions-cache budget (sq-3sbrr doctrine: save on push-to-main
-          # only, so PR runs are restore-only and never churn the shared budget).
-          shared-key: site-wasm
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Issue #1740 regression guard: gui/e2e/run-e2e.mjs must NOT hard-code a browserName
+      # capability (WebKitGTK >= 2.48 hard-rejects a mismatching one, 0-byte driver log).
+      # The script's version-logging half is a no-op here; `tauri-e2e` runs it for that.
+      - name: "Drift tripwire — browserName regression guard (issue #1740)"
+        run: bash scripts/ci/tauri-driver-drift-tripwire.sh
+
+      # Determinism gates: no arbitrary time-based waits in the tauri-driver harness, and no
+      # waitForTimeout in the Playwright specs (determinism doctrine §1.1).
+      - name: Determinism gate — no arbitrary sleeps (no-sleep-gate)
+        run: bash gui/e2e/support/no-sleep-gate.sh
+
+      - name: Determinism gate — no waitForTimeout
+        run: bash gui/e2e-playwright/support/no-timeout-gate.sh
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
-      # PR #3511 review finding 5: redundant second cargo cache REMOVED —
-      # the Swatinem/rust-cache above (shared-key: site-wasm) already caches
-      # ~/.cargo/registry + ~/.cargo/git + target/ across the js/pages/gui/site wasm
-      # lanes, restore-only off main. The former PR-scoped `actions/cache`
-      # (gui-app-wasm-…-hashFiles(Cargo.lock)) covered the same paths and only churned
-      # the shared 10 GB Actions-cache budget with a duplicate PR-scoped copy.
-
-      # Prebuilt, SHA-pinned, exactly-versioned wasm-pack (sq-khm3f, #5776): a
-      # `cargo install` recompiles it from crates.io and flakes on a registry blip.
-      - name: Install wasm-pack
-        uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
-        with:
-          version: v0.15.0
-
-      - name: Build wasm bundle (shacl,jsonld)
-        working-directory: js
-        run: npm run build:wasm
-
-      # sq-tp1m (#757) — also build the tier-b W-reason bundle (the RDFS / OWL 2 RL
-      # forward-chaining reasoner) so the GUI's Inference tool runs LIVE in the exported artifact.
-      # The GUI's sync-wasm copies it from the crate's pkg/ into public/wasm/reason/; it is
-      # OPTIONAL at build time (sync warn-skips when absent), but building it here makes the hosted
-      # "Try the GUI live" export ship real inference rather than the honest "unavailable" fallback.
-      - name: Build W-reason wasm bundle (RDFS / OWL 2 RL reasoner)
-        working-directory: js
-        run: npm run build:reason-wasm
-
-      # sq-9ifq4 — also build the tier-b W-text bundle (the BM25 inverted index +
-      # text: magic predicates) so the GUI's Full-text tool runs LIVE in the exported artifact.
-      # The GUI's sync-wasm copies it from the crate's pkg/ into public/wasm/text/; it is
-      # OPTIONAL at build time (sync warn-skips when absent), but building it here makes the hosted
-      # "Try the GUI live" export ship real full-text search rather than the honest "unavailable"
-      # fallback.
-      - name: Build W-text wasm bundle (BM25 full-text search)
-        working-directory: js
-        run: npm run build:text-wasm
-
-      # sq-9ifq4 — also build the tier-b W-rsp bundle (the windowed RSP-QL stream
-      # processor) so the GUI's Streaming tool runs LIVE in the exported artifact. The GUI's
-      # sync-wasm copies it from the crate's pkg/ into public/wasm/rsp/; it is OPTIONAL at build
-      # time (sync warn-skips when absent), but building it here makes the hosted "Try the GUI
-      # live" export ship real streaming SPARQL processing rather than the honest "unavailable"
-      # fallback.
-      - name: Build W-rsp wasm bundle (windowed RSP-QL stream processor)
-        working-directory: js
-        run: npm run build:rsp-wasm
-
+      # --ignore-scripts: the js and eyereasoner-compat `prepare` hooks would compile every
+      # wasm bundle of both packages, and nothing below reads their output.
       - name: Install workspace dependencies
-        run: npm install
+        run: npm install --ignore-scripts
+
+      # Before the wasm bundle exists, so the Store surface resolves from the tracked d.ts copy
+      # (src/generated/sparq_wasm.d.ts), as it does for anyone without a bundle.
+      - name: "@sparq/client typecheck"
+        working-directory: packages/sparq-client
+        run: npm run typecheck
+
+      - name: "@sparq/client unit tests"
+        working-directory: packages/sparq-client
+        run: npm test
+
+      - name: Provide the wasm bundle (shacl,jsonld; the in-tab engine)
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: web
+
+      # The GUI's Inference (sq-tp1m), Full-text and Streaming (sq-9ifq4) tools. Each bundle is
+      # OPTIONAL at build time (sync-wasm warn-skips when absent), but with them the export runs the
+      # tools live, as the hosted "Try the GUI live" one does.
+      - name: Provide the W-reason wasm bundle (RDFS / OWL 2 RL reasoner)
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: reason
+      - name: Provide the W-text wasm bundle (BM25 full-text search)
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: text
+      - name: Provide the W-rsp wasm bundle (windowed RSP-QL stream processor)
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: rsp
 
       - name: GUI frontend lint
         working-directory: gui/app
@@ -313,184 +201,79 @@ jobs:
         working-directory: gui/app
         run: npm run build:tauri
 
-  # sq-ymr2e.5 — Playwright mocked-IPC deterministic desktop lane.
-  #
-  # Drives the GUI FRONTEND (gui/app/out, the Tauri-target static export) in headless Chromium
-  # with window.__TAURI__ + window.__TAURI_INTERNALS__ stubbed via page.addInitScript.  No Tauri
-  # binary, no display server, no real IPC — fully deterministic.
-  #
-  # GATING TODAY (no `advisory` keyword): unlike the tauri-driver e2e (which needs webkit2gtk + a
-  # headless webview and keeps `advisory` for runner-image reliability), this lane is pure
-  # Playwright + Chromium on ubuntu-latest — reproducible on every Linux CI runner. It was made
-  # gating at creation (sq-ymr2e.5) on the deterministic-lane rationale (retries=0, mocked IPC).
-  #
-  # sq-ymr2e.12 — GOVERNANCE NOTE: the checked-in gating/probation policy
-  # `.github/E2E-GATING-POLICY.md` (design research/web-gui-test-program.md §6.3) classifies this
-  # lane as a member of the deterministic PROMOTION SET, which is meant to EARN gating on a
-  # probation bar (§3 there) rather than gate from day one. This early promotion pre-dates that
-  # governance and is FLAGGED for the maintainer to ratify (keep gating) or reset to advisory —
-  # see §6 of the policy + tracking issue #1656. This bead does NOT unilaterally demote a green,
-  # deterministic gate; the
-  # lane keeps its current gating status until the maintainer decides. Do not silently flip it.
-  #
-  # PATH SCOPE: gui/** + packages/** (changes to the shared @sparq/client can affect the frontend).
-  # The job is NOT in the `merge_group` event; it carries no advisory-registry entry.
-  gui-mock-ipc:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    name: "GUI Playwright mocked-IPC lane"
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - name: Upload the Tauri-target export
+        id: export
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
-        with:
-          # CI-economy (2026-07-18 directive 2b): this wasm lane compiles
-          # the same sparq-wasm dependency stack as the other js/pages/gui/site wasm
-          # lanes — ONE shared dependency cache across them keeps demand inside the
-          # 10 GB Actions-cache budget (sq-3sbrr doctrine: save on push-to-main
-          # only, so PR runs are restore-only and never churn the shared budget).
-          shared-key: site-wasm
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: gui-app-tauri-export
+          path: gui/app/out
+          include-hidden-files: true
+          overwrite: true # a re-run of this job replaces it; a re-run of tauri-e2e alone finds it
+          if-no-files-found: error
+          retention-days: 1
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-
-      # PR #3511 review finding 5: redundant second cargo cache REMOVED —
-      # the Swatinem/rust-cache above (shared-key: site-wasm) already caches
-      # ~/.cargo/registry + ~/.cargo/git + target/ across the js/pages/gui/site wasm
-      # lanes, restore-only off main. The former PR-scoped `actions/cache`
-      # (gui-mock-ipc-wasm-…-hashFiles(Cargo.lock)) covered the same paths and only
-      # churned the shared 10 GB Actions-cache budget with a duplicate PR-scoped copy.
-
-      # Prebuilt, SHA-pinned, exactly-versioned wasm-pack (sq-khm3f, #5776): a
-      # `cargo install` recompiles it from crates.io and flakes on a registry blip.
-      - name: Install wasm-pack
-        uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
-        with:
-          version: v0.15.0
-
-      # The in-tab WASM engine (shacl,jsonld bundle) is required for queries to run in the browser.
-      - name: Build WASM bundle (shacl,jsonld)
-        working-directory: js
-        run: npm run build:wasm
-
-      # The W-reason bundle enables live RDFS / OWL 2 RL inference in the browser — needed for
-      # the inference-toggle journey to reach "ready" rather than "reasoner unavailable".
-      - name: Build W-reason WASM bundle (RDFS / OWL 2 RL reasoner)
-        working-directory: js
-        run: npm run build:reason-wasm
-
-      # sq-9ifq4 — also build the tier-b W-text bundle (BM25 full-text search)
-      # for the Full-text tool to run live in the browser.
-      - name: Build W-text WASM bundle (BM25 full-text search)
-        working-directory: js
-        run: npm run build:text-wasm
-
-      # sq-9ifq4 — also build the tier-b W-rsp bundle (windowed RSP-QL stream
-      # processor) for the Streaming tool to run live in the browser.
-      - name: Build W-rsp WASM bundle (windowed RSP-QL stream processor)
-        working-directory: js
-        run: npm run build:rsp-wasm
-
-      - name: Install workspace dependencies
-        run: npm install
-
-      # Build the Tauri-target static export (root-relative; the Playwright server serves it).
-      - name: Build GUI frontend static export (Tauri target → gui/app/out/)
-        working-directory: gui/app
-        run: npm run build:tauri
-
-      # Install only the Chromium browser binary (the mock-IPC lane uses only Chromium).
-      - name: Install Playwright Chromium
+      # The runner image already carries every library headless Chromium needs.
+      - name: Install Playwright's headless Chromium
         working-directory: gui/e2e-playwright
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install --only-shell chromium
 
-      # No-timeout gate: forbids waitForTimeout in specs/ + support/ (determinism doctrine §1.1).
-      - name: Determinism gate — no waitForTimeout
-        working-directory: gui/e2e-playwright
-        run: bash support/no-timeout-gate.sh
-
+      # Serves gui/app/out, which the step above left as the Tauri-target export.
       - name: Run Playwright mocked-IPC tests
         working-directory: gui/e2e-playwright
         run: npm test
 
-  # #3773 — HARD hermetic guards, hoisted OUT of the advisory `tauri-e2e` lane.
-  #
-  # Both checks below are pure grep/find over checked-in source: no webview, no WebKitWebDriver,
-  # no xvfb, no Rust toolchain, no npm install. They therefore share NONE of the environment
-  # coupling that makes `tauri-e2e` legitimately advisory — yet they lived inside it, so
-  # `continue-on-error: true` PLUS the old advisory-NAME exclusion swallowed them twice and
-  # neither could fail anything:
-  #   1. the browserName regression guard (bead sq-t6492 / issue #1740) whose own comment claims
-  #      "this step FAILS if that regression is re-introduced" — it did not;
-  #   2. the gui/e2e no-sleep-gate (forbids `await sleep(` / `await setTimeout(` /
-  #      `waitForTimeout(` in the tauri-driver harness).
-  # This job carries NO entry in `.github/advisory-registry.json` (it is a hard check). The VERSION-TRIPWIRE half of the drift script (dpkg/WebKitWebDriver version logging)
-  # is diagnostic and stays in `tauri-e2e`, where webkit2gtk is actually installed; the script
-  # exits 0 when those tools are absent, so the regression guard runs cleanly here.
-  gui-hermetic-guards:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    name: "GUI hermetic guards (browserName tripwire + no-sleep-gate)"
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-
-      # Issue #1740 regression guard: gui/e2e/run-e2e.mjs must NOT hard-code a browserName
-      # capability (WebKitGTK >= 2.48 hard-rejects a mismatching one, 0-byte driver log).
-      - name: Drift tripwire — browserName regression guard (issue #1740)
-        run: bash scripts/ci/tauri-driver-drift-tripwire.sh
-
-      # Determinism gate — forbids arbitrary time-based waits in the tauri-driver harness.
-      - name: Determinism gate — no arbitrary sleeps (no-sleep-gate)
-        working-directory: gui/e2e
-        run: bash support/no-sleep-gate.sh
-
   # sq-bu69 — per-platform Tauri build + clippy matrix.
   #
-  # ADVISORY (see the header): every matrix row's NAME carries the `advisory` keyword (declared
-  # in the registry), and `continue-on-error: true` keeps a macOS/Windows webview or
-  # runner-image flake from failing the run. The
-  # Linux rows build green today (reproduced locally on arm64 with the same clippy/build/test
-  # commands); the macOS/Windows rows are documented-untested in CI this pass — they stay
-  # advisory until proven across the full matrix (bead sq-var9 promotes the leg to a hard
-  # gate then). The TS + site-build jobs above remain GATING.
+  # PART ADVISORY, BY ROW. The lane no longer runs on pull requests, so an advisory row's
+  # failure is seen by nobody: `continue-on-error` leaves the RUN green, and the health
+  # report the merge script reads calls the lane green with it. Which rows may still be
+  # advisory is therefore an evidence question, and ADVISORY_ROWS below is the answer, with
+  # the evidence in the pull request text. The two Linux rows have passed every main run in
+  # which they reached a verdict, as has the Windows row, and all three are now GATING;
+  # the two macOS rows stay advisory, each for a reason sq-var9's criterion ("proven stable
+  # across main") does not yet admit. A failure in a row that is still advisory is no longer silent either:
+  # scripts/nightly_alert.py now opens the lane's issue for it.
+  #
+  # Both expressions name the rows by `matrix.label`, NOT by `matrix.os`: the runner images
+  # move (macos-14 was retired), and keying on the image would silently promote a row the
+  # next time one is renamed. scripts/tests/test_advisory_rows.py keeps the two expressions,
+  # the job name and .github/advisory-registry.json in step with each other.
   #
   # Runner labels are the EXACT set proven in release.yml's desktop build matrix
-  # (macos-14 = Apple silicon, macos-15-intel = Intel Mac, ubuntu-latest = x86_64 Linux,
+  # (macos-15 = Apple silicon, macos-15-intel = Intel Mac, ubuntu-latest = x86_64 Linux,
   # ubuntu-24.04-arm = aarch64 Linux, windows-latest = Windows) so the GUI CI matrix and the
   # release matrix cannot drift. macOS/Windows ship their webview (WKWebView / WebView2) with
   # the OS, so only the Linux rows install the webkit2gtk system libraries.
   tauri-build:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    name: "GUI build + clippy (${{ matrix.label }}, advisory)"
+    name: "GUI build + clippy (${{ matrix.label }}${{ (matrix.label == 'arm64-darwin' || matrix.label == 'x64-darwin') && ', advisory' || '' }})"
     runs-on: ${{ matrix.os }}
-    continue-on-error: true
+    concurrency:
+      group: ${{ github.event_name == 'push' && matrix.lane || format('{0}-tauri-build-{1}', github.run_id, strategy.job-index) }}
+      queue: max
+    continue-on-error: ${{ matrix.label == 'arm64-darwin' || matrix.label == 'x64-darwin' }}
     timeout-minutes: 45
     strategy:
       # Do not let one platform's failure cancel the others — each row is independent
       # diagnostic signal while the leg is advisory.
       fail-fast: false
-      # A pull request builds the x64 Linux row only; the macOS, Windows and arm64 rows run on
-      # the push to main (and on dispatch). They are advisory, so a PR never waited on them, and
-      # they were most of this workflow's runner time.
+      # Every row runs on the push to main and on dispatch. This lane no longer runs on pull
+      # requests at all, so the former PR-only x64-Linux subset is gone with the trigger.
       matrix:
-        include: ${{ fromJSON(github.event_name == 'pull_request'
-          && '[{"os":"ubuntu-latest","label":"x64-linux"}]'
-          || '[{"os":"macos-14","label":"arm64-darwin"},{"os":"macos-15-intel","label":"x64-darwin"},{"os":"ubuntu-latest","label":"x64-linux"},{"os":"ubuntu-24.04-arm","label":"arm64-linux"},{"os":"windows-latest","label":"win-x64"}]') }}
+        include:
+          - { os: macos-15, label: arm64-darwin, lane: post-merge-lane-mac }
+          - { os: macos-15-intel, label: x64-darwin, lane: post-merge-lane-mac }
+          - { os: ubuntu-latest, label: x64-linux, lane: post-merge-lane-3 }
+          - { os: ubuntu-24.04-arm, label: arm64-linux, lane: post-merge-lane-7 }
+          - { os: windows-latest, label: win-x64, lane: post-merge-lane-8 }
     defaults:
       run:
         working-directory: gui/src-tauri
+    env:
+      # Nothing here reads debug info or builds twice, and writing both dominates the link.
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The Tauri webview system libraries (webkit2gtk + GTK/soup/appindicator) are LINUX-ONLY:
       # macOS (WKWebView) and Windows (WebView2) ship their webview with the OS, so the cargo
@@ -519,19 +302,34 @@ jobs:
           rustup default stable
           rustup component add clippy
           rustup show active-toolchain
-      - name: Cache cargo (gui crate)
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            gui/src-tauri/target
-          key: gui-tauri-${{ matrix.label }}-${{ hashFiles('gui/src-tauri/Cargo.lock') }}
+      # No cargo cache: this lane runs too seldom for a target/ of this size to outlive the shared
+      # Actions-cache budget, so every row paid to save one that no later run found.
 
-      # clippy with -D warnings, inheriting the repo's lint bar. Builds against the real
-      # engine path deps (sparq-engine / sparq-core).
+      # clippy with -D warnings, inheriting the repo's lint bar, against the real engine path deps
+      # (sparq-engine / sparq-core). Every opt-in feature on its own as well as the default and the
+      # union, so that no feature's dependency edge first fails in the tag-only release workflow.
+      # All of clippy first: the states share one set of check artifacts.
       - name: Clippy (-D warnings)
         run: cargo clippy --all-targets -- -D warnings
+
+      - name: Clippy (hdt, -D warnings)
+        run: cargo clippy --all-targets --features hdt -- -D warnings
+
+      - name: Clippy (federation, -D warnings)
+        run: cargo clippy --all-targets --features federation -- -D warnings
+
+      - name: Clippy (odrl, -D warnings)
+        run: cargo clippy --all-targets --features odrl -- -D warnings
+
+      - name: Clippy (forms, -D warnings)
+        run: cargo clippy --all-targets --features forms -- -D warnings
+
+      # The exact optional-capability union shipped by release.yml. `custom-protocol` is
+      # intentionally omitted here: unlike the bundle job, this job does not export gui/app/out for
+      # Tauri to embed at compile time. Keep this list in sync with release.yml's "Build Tauri
+      # desktop bundle" command.
+      - name: Clippy (release feature union, -D warnings)
+        run: cargo clippy --all-targets --features hdt,federation,odrl,forms -- -D warnings
 
       - name: Build (debug)
         run: cargo build
@@ -541,58 +339,31 @@ jobs:
       - name: Test (engine command layer)
         run: cargo test
 
-      # Native HDT import is opt-in. Exercise it independently so its dependency
-      # edge and command-layer tests cannot first fail in the tag-only release workflow.
-      - name: Clippy (hdt, -D warnings)
-        run: cargo clippy --all-targets --features hdt -- -D warnings
+      # Every opt-in feature's tests, on every platform, in the state the release ships: HDT import;
+      # federated SERVICE (federation.rs, sq-ixc3.14: a join with a LIVE loopback endpoint through
+      # the real engine client, and the strict egress allowlist refusing an un-allowlisted endpoint
+      # pre-HTTP); the ODRL policy tool (odrl.rs, sq-ixc3.15: fail-closed gating through the REAL
+      # sparq-policy evaluator); and the SHACL-derived forms bridge.
+      - name: Test (desktop release features, native lane)
+        run: cargo test --features hdt,federation,odrl,forms
 
+      # The same tests with each feature on its own, to catch one that passes only beside another.
+      # That does not depend on the platform.
       - name: Test (HDT import, native lane)
+        if: matrix.label == 'x64-linux'
         run: cargo test --features hdt
 
-      # sq-ixc3.14 — the OPT-IN federation feature state: clippy + the native-lane
-      # federated-SERVICE tests (federation.rs), which join the live workspace snapshot with a
-      # LIVE loopback SPARQL endpoint through the real engine SERVICE client and prove the
-      # strict egress allowlist refuses an un-allowlisted endpoint pre-HTTP (fail-closed).
-      # Loopback-only — no external network. Keeps BOTH feature states green.
-      - name: Clippy (federation, -D warnings)
-        run: cargo clippy --all-targets --features federation -- -D warnings
-
       - name: Test (federated SERVICE, native lane)
+        if: matrix.label == 'x64-linux'
         run: cargo test --features federation
 
-      # sq-ixc3.15 — the OPT-IN odrl feature state: clippy + the native-lane ODRL
-      # policy-tool tests (odrl.rs), which drive the REAL sparq-policy evaluator + sparq-solid
-      # PodStore/odrl-bridge gating: a prohibition flips a previously visible named graph to
-      # hidden, a malformed policy denies everything with a visible reason, and a grant-less
-      # requester sees zero rows (fail-closed). Keeps BOTH feature states green.
-      - name: Clippy (odrl, -D warnings)
-        run: cargo clippy --all-targets --features odrl -- -D warnings
-
       - name: Test (ODRL policy tool, native lane)
+        if: matrix.label == 'x64-linux'
         run: cargo test --features odrl
 
-      # Execute the feature-gated bridge tests that compare the native command
-      # serialization with sparq-forms directly; compiling them in the union lane is not enough.
-      - name: Clippy (forms, -D warnings)
-        run: cargo clippy --all-targets --features forms -- -D warnings
-
       - name: Test (SHACL-derived forms, native lane)
+        if: matrix.label == 'x64-linux'
         run: cargo test --features forms
-
-      # Compile the exact optional-capability union shipped by release.yml to catch
-      # dependency feature-unification failures before a tag. `custom-protocol` is intentionally
-      # omitted here: unlike the bundle job, this job does not export gui/app/out for Tauri to
-      # embed at compile time. Keep this list in sync with release.yml's "Build Tauri desktop
-      # bundle" command. This lane also preserves the combined native capability coverage on
-      # every release platform.
-      - name: Clippy (release feature union, -D warnings)
-        run: cargo clippy --all-targets --features hdt,federation,odrl,forms -- -D warnings
-
-      # HDT's feature-on path is compile-covered above; the tests executed in this combined
-      # Linux state exercise the federation, ODRL, and forms paths together.
-      - name: Test (desktop release features, native lane)
-        if: runner.os == 'Linux'
-        run: cargo test --features hdt,federation,odrl,forms
 
   # sq-ymr2e.6 — SHRUNK tauri-driver smoke: max-3-assertion real-IPC test.
   #
@@ -612,7 +383,7 @@ jobs:
   #   * workers=1: the smoke is a single-process script (no parallelism; inherent).
   #   * No arbitrary sleeps: all waits use waitForExist / waitUntil with explicit conditions;
   #     validated by support/no-sleep-gate.sh, which since #3773 runs in the HARD
-  #     `gui-hermetic-guards` job (it used to run here, where it gated nothing). The startup
+  #     `gui-app` job (it used to run here, where it gated nothing). The startup
   #     port-poll uses a callback-style setTimeout (not an awaited sleep) — gate-safe.
   #   * Shell-level retry 1: if the first attempt fails (driver start flake, display-server
   #     race), the step retries once before counting as a failure. Evidence of failure is
@@ -625,14 +396,21 @@ jobs:
   # DELETING the registry entry. #3773: only the environment-coupled webview work is
   # legitimately advisory here — the two hermetic guards were hoisted out.
   tauri-e2e:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: "GUI tauri-driver e2e (Linux, advisory)"
+    # It embeds the export that `gui-app` uploads, so it runs even when a later step there fails.
+    needs: gui-app
+    if: ${{ !cancelled() && needs.gui-app.outputs.exported == 'success' }}
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-tauri-e2e', github.run_id) }}
+      queue: max
     continue-on-error: true
     timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0 # as in `tauri-build`
+      CARGO_INCREMENTAL: 0
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Tauri system dependencies (+ WebKitWebDriver, xvfb)
         run: |
@@ -654,7 +432,7 @@ jobs:
             xvfb
 
       # #3773 — the REGRESSION-GUARD half of this script is now HARD-gated in the
-      # `gui-hermetic-guards` job above (it needs no webview, so it never belonged in this
+      # `gui-app` job above (it needs no webview, so it never belonged in this
       # environment-coupled advisory lane). It is re-run here ONLY for the VERSION TRIPWIRE:
       # logging the runner's webkit2gtk + tauri-driver versions, which requires the apt packages
       # this job installs, so the next runner-image drift is a one-line diagnosis. Diagnostic
@@ -662,62 +440,18 @@ jobs:
       - name: Version tripwire — webkit2gtk + tauri-driver version log (diagnostic)
         run: bash scripts/ci/tauri-driver-drift-tripwire.sh --tauri-driver-version 2.0.6
 
-      # wasm32 target is needed to build the lean WASM bundle the in-tab REPL runs.
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
-        with:
-          # CI-economy (2026-07-18 directive 2b): this wasm lane compiles
-          # the same sparq-wasm dependency stack as the other js/pages/gui/site wasm
-          # lanes — ONE shared dependency cache across them keeps demand inside the
-          # 10 GB Actions-cache budget (sq-3sbrr doctrine: save on push-to-main
-          # only, so PR runs are restore-only and never churn the shared budget).
-          shared-key: site-wasm
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
-      # PR #3511 review finding 5: the ~/.cargo/registry + ~/.cargo/git
-      # paths were DROPPED from this cache — the Swatinem/rust-cache above (shared-key:
-      # site-wasm) already caches them across the wasm lanes. Only gui/src-tauri/target
-      # is KEPT here: it is the SEPARATE Tauri-native build dir (its own
-      # gui/src-tauri/Cargo.lock, not the workspace target/ rust-cache covers), so
-      # this folds in exactly the one path rust-cache misses without the redundant
-      # PR-scoped registry/git duplicate.
-      - name: Cache cargo (gui e2e — tauri native target only)
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The shell's `cargo build` embeds whatever is in `gui/app/out` at COMPILE TIME, so the
+      # frontend must be there first. `gui-app` left it as the root-relative Tauri-target export: a
+      # Tauri webview serves from the custom-protocol root, not a /sparq basePath (gui/README.md).
+      - name: Download the GUI frontend export
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: gui/src-tauri/target
-          key: gui-e2e-${{ runner.os }}-${{ hashFiles('gui/src-tauri/Cargo.lock', 'Cargo.lock') }}
-
-      # Prebuilt, SHA-pinned, exactly-versioned wasm-pack (sq-khm3f, #5776): a
-      # `cargo install` recompiles it from crates.io and flakes on a registry blip.
-      - name: Install wasm-pack
-        uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
-        with:
-          version: v0.15.0
-
-      # Build the frontend the Tauri webview embeds. The shell's `cargo build` embeds whatever
-      # is in `gui/app/out` at COMPILE TIME (sq-ixc3.8 repointed `frontendDist` to the DISTINCT
-      # operational frontend, NOT the marketing site), so the frontend MUST be built first. The
-      # export is root-relative (build:tauri sets NEXT_PUBLIC_BASE_PATH='') because a Tauri
-      # webview serves from the custom-protocol root, not a /sparq basePath (gui/README.md).
-      #
-      # The GUI frontend embeds the in-tab engine, so it needs the shacl,jsonld bundle (its
-      # SHACL tool + JSON-LD ingest) — build the full bundle, not the lean one.
-      - name: Build the WASM bundle (shacl,jsonld; the in-tab engine)
-        working-directory: js
-        run: |
-          npm install
-          npm run build:wasm
-
-      - name: Build the GUI frontend static export (root-relative; embedded by the shell)
-        run: |
-          npm install
-          (cd gui/app && npm run build:tauri)
+          name: gui-app-tauri-export
+          path: gui/app/out
 
       # Build the desktop shell binary (debug). --features custom-protocol (bead sq-t6492) embeds
       # + serves the frontendDist static export (gui/app/out, built above) instead of Tauri's
@@ -737,7 +471,7 @@ jobs:
         working-directory: gui/e2e
         run: npm ci
 
-      # #3773 — the no-sleep-gate MOVED to the HARD `gui-hermetic-guards` job above
+      # #3773 — the no-sleep-gate MOVED to the HARD `gui-app` job above
       # (it is a pure find+grep over gui/e2e/**; re-running it inside this advisory lane would
       # gate nothing).
 
@@ -790,8 +524,17 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 120
+    env:
+      PROBE_RUNS: ${{ inputs.probe_runs }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Check probe_runs
+        run: |
+          if ! [[ "$PROBE_RUNS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::probe_runs must be a positive whole number"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Tauri system dependencies (+ WebKitWebDriver, xvfb)
         run: |
@@ -813,49 +556,18 @@ jobs:
       - name: Drift tripwire — browserName regression guard + version log
         run: bash scripts/ci/tauri-driver-drift-tripwire.sh --tauri-driver-version 2.0.6
 
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
-        with:
-          # CI-economy (2026-07-18 directive 2b): this wasm lane compiles
-          # the same sparq-wasm dependency stack as the other js/pages/gui/site wasm
-          # lanes — ONE shared dependency cache across them keeps demand inside the
-          # 10 GB Actions-cache budget (sq-3sbrr doctrine: save on push-to-main
-          # only, so PR runs are restore-only and never churn the shared budget).
-          shared-key: site-wasm
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
-      # PR #3511 review finding 5: ~/.cargo/registry + ~/.cargo/git DROPPED
-      # (the Swatinem/rust-cache above with shared-key: site-wasm covers them). Only
-      # the SEPARATE Tauri-native gui/src-tauri/target dir is KEPT — the one path
-      # rust-cache misses — dropping the redundant PR-scoped registry/git duplicate.
-      - name: Cache cargo (gui probe — tauri native target only)
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Provide the wasm bundle (shacl,jsonld; the in-tab engine)
+        uses: ./.github/actions/wasm-bundle
         with:
-          path: gui/src-tauri/target
-          key: gui-e2e-probe-${{ runner.os }}-${{ hashFiles('gui/src-tauri/Cargo.lock', 'Cargo.lock') }}
-
-      # Prebuilt, SHA-pinned, exactly-versioned wasm-pack (sq-khm3f, #5776): a
-      # `cargo install` recompiles it from crates.io and flakes on a registry blip.
-      - name: Install wasm-pack
-        uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
-        with:
-          version: v0.15.0
-
-      - name: Build the WASM bundle (shacl,jsonld; the in-tab engine)
-        working-directory: js
-        run: |
-          npm install
-          npm run build:wasm
+          bundle: web
 
       - name: Build the GUI frontend static export (root-relative)
         run: |
-          npm install
+          npm install --ignore-scripts # as in `gui-app`
           (cd gui/app && npm run build:tauri)
 
       # --features custom-protocol (bead sq-t6492): embed + serve frontendDist instead of cfg(dev)
@@ -874,17 +586,16 @@ jobs:
       # Run the smoke N times, counting greens. A pass-on-N/N means the lane is stable.
       # Each iteration writes to its own artifacts/probe-run-$i subdir so earlier
       # failure evidence is not overwritten by later runs; all subdirs are uploaded below.
-      - name: Run flake probe (${{ inputs.probe_runs }} consecutive runs)
+      - name: Run flake probe (consecutive runs)
         working-directory: gui/e2e
         env:
           APP_BINARY: ${{ github.workspace }}/gui/src-tauri/target/debug/sparq-gui
           NO_AT_BRIDGE: "1"
         run: |
-          RUNS=${{ inputs.probe_runs }}
           GREENS=0
           FAILS=0
-          for i in $(seq 1 "$RUNS"); do
-            echo "--- probe run $i / $RUNS ---"
+          for i in $(seq 1 "$PROBE_RUNS"); do
+            echo "--- probe run $i / $PROBE_RUNS ---"
             if ARTIFACTS_DIR="${{ github.workspace }}/gui/e2e/artifacts/probe-run-$i" \
                 xvfb-run --auto-servernum dbus-run-session -- npm run test:e2e; then
               GREENS=$((GREENS + 1))
@@ -894,7 +605,7 @@ jobs:
             fi
           done
           echo ""
-          echo "=== FLAKE PROBE RESULT: $GREENS / $RUNS green, $FAILS failures ==="
+          echo "=== FLAKE PROBE RESULT: $GREENS / $PROBE_RUNS green, $FAILS failures ==="
           # Exit 0 regardless — the probe is informational; CI captures the count.
 
       - name: Upload probe failure artifacts

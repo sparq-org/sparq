@@ -19,9 +19,9 @@
 //! result is unchanged — only fewer rows are scanned.
 //!
 //! **Correctness contract (load-bearing).** This is an OPT-IN performance feature
-//! (`semijoin-bitmap`, OFF by default). With the feature OFF none of this code compiles
-//! and the executor's existing path is byte-identical. With it ON the RESULT is
-//! identical to OFF (the prefilter is membership-exact and only drops rows that would
+//! (`semijoin-bitmap`, OFF by default). Native DISTINCT scans and sparse probe chains
+//! share this structure independently of the binary join prefilter. With the
+//! prefilter ON the result is identical to OFF (it only drops rows that would
 //! fail the join), proven by the feature-on-vs-off differential
 //! (`tests/semijoin_differential.rs`).
 
@@ -65,6 +65,7 @@ impl KeyFilter {
     /// (the join is already empty; the executor handles that separately) — so the caller
     /// can skip installing a prefilter. Chooses the bitmap when the keys are dense within
     /// their min..=max span and the span is bounded, else an exact hash set.
+    #[cfg(any(test, feature = "semijoin-bitmap"))]
     pub(crate) fn build(keys: impl Iterator<Item = Id>) -> Option<KeyFilter> {
         // First pass: distinct keys + min/max, via an exact set. (The set is reused as
         // the sparse fallback, so the sparse path pays for it only once.)
@@ -86,23 +87,44 @@ impl KeyFilter {
         }
         #[cfg(test)]
         BUILDS.set(BUILDS.get() + 1);
-        // The id range the bitmap would have to span (inclusive). `max >= min` holds
-        // because the set is non-empty.
-        let span = (max as u64) - (min as u64) + 1;
-        // Dense ENOUGH and bounded => flat bitmap; else exact hash set. `set.len()` is the
-        // distinct-key count; `span / set.len()` is the average gap between keys.
-        let dense = span <= MAX_BITMAP_SPAN && span <= (set.len() as u64) * MIN_KEY_DENSITY_INV;
-        if dense {
-            let words = (span / 64 + 1) as usize;
-            let mut bits = vec![0u64; words];
-            for &k in &set {
-                let off = (k - min) as usize;
-                bits[off / 64] |= 1u64 << (off % 64);
+        Some(Self::bitmap(min, max, set.iter().copied()).unwrap_or(Self::Set(set)))
+    }
+
+    /// DISTINCT already has sorted, unique IDs. Build a dense index directly
+    /// from the slice, without allocating an intermediate hash set.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn from_sorted(keys: &[Id]) -> Self {
+        if let (Some(&min), Some(&max)) = (keys.first(), keys.last()) {
+            if let Some(filter) = Self::bitmap(min, max, keys.iter().copied()) {
+                return filter;
             }
-            Some(KeyFilter::Bitmap { base: min, bits })
-        } else {
-            Some(KeyFilter::Set(set))
         }
+        Self::Set(keys.iter().copied().collect())
+    }
+
+    fn bitmap(min: Id, max: Id, keys: impl ExactSizeIterator<Item = Id>) -> Option<Self> {
+        let max_span = keys.len() as u64 * MIN_KEY_DENSITY_INV;
+        Self::bounded_bitmap(min, max, keys, max_span)
+    }
+
+    /// Build an exact bitmap when the inclusive key range fits the caller's
+    /// bit budget. All keys must lie within the supplied bounds.
+    pub(crate) fn bounded_bitmap(
+        min: Id,
+        max: Id,
+        keys: impl Iterator<Item = Id>,
+        max_span: u64,
+    ) -> Option<Self> {
+        let span = u64::from(max) - u64::from(min) + 1;
+        if span > MAX_BITMAP_SPAN || span > max_span {
+            return None;
+        }
+        let mut bits = vec![0u64; span.div_ceil(64) as usize];
+        for key in keys {
+            let off = (key - min) as usize;
+            bits[off / 64] |= 1u64 << (off % 64);
+        }
+        Some(Self::Bitmap { base: min, bits })
     }
 
     /// EXACT membership: `true` iff `id` is one of the keys the filter was built from. No

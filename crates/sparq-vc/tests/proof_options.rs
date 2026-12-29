@@ -272,6 +272,7 @@ fn boundary_created_values_round_trip_verbatim() {
     let fx = fixture();
     for &created in VALID_CREATED {
         sparq_vc::validate_created(created).unwrap();
+        sparq_vc::validate_created_zoned(created).unwrap();
         let cfg = ProofConfig::new(vm_for(&fx.key)).with_created(created);
         assert_accepted_everywhere(&fx, &cfg);
         let proof = sign(&triples(), &fx.key, &cfg).unwrap();
@@ -290,6 +291,11 @@ fn issuance_requires_zoned_times_but_verification_reads_older_proofs() {
     let ml = MlDsa44SigningKey::from_seed(&[6; 32]);
     let ed = ed25519_dalek::SigningKey::from_bytes(&ED_SEED);
     for value in ["0000-02-29T12:00:00", "2023-01-01T00:00:00"] {
+        sparq_vc::validate_created(value).unwrap();
+        assert!(matches!(
+            sparq_vc::validate_created_zoned(value),
+            Err(ProofOptionError::Created { value: v, .. }) if v == value
+        ));
         let cfg = ProofConfig::new(vm_for(&fx.key));
         for cfg in [cfg.clone().with_created(value), cfg.with_expires(value)] {
             cfg.validate().unwrap();
@@ -396,6 +402,10 @@ fn invalid_created_is_rejected_by_every_entry_point() {
         let cfg = ProofConfig::new(vm_for(&fx.key)).with_created(created);
         let expected = cfg.validate().expect_err(created);
         assert_eq!(sparq_vc::validate_created(created).unwrap_err(), expected);
+        assert_eq!(
+            sparq_vc::validate_created_zoned(created).unwrap_err(),
+            expected
+        );
         assert!(
             matches!(&expected, ProofOptionError::Created { value, .. } if value == created),
             "{expected:?}"

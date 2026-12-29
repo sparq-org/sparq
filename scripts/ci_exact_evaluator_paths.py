@@ -12,9 +12,9 @@ EXACT_PREFIXES = (
     "zk/sparql-evaluator/", "bench/zk-bindings/", "crates/sparq-core/", "crates/sparq-engine/",
     "crates/sparq-substrate/", "crates/sparq-canon/", "crates/sparq-query-protocol/",
     "crates/sparq-engine-serialize/", "crates/sparq-engine-service/", "crates/sparq-introspect/",
-    "crates/sparq-jsonld/", "crates/sparq-vc/",
-    "vendor/smallstr-shim/", "vendor/spargebra/", "vendor/spargebra-shim/", "vendor/zk-sdk/", ".cargo/",
-    "rust-toolchain",
+    "crates/sparq-jsonld/", "crates/sparq-vc/", "crates/sparq-zkrdf/",
+    "vendor/i_overlay/", "vendor/smallstr-shim/", "vendor/spargebra/", "vendor/spargebra-shim/",
+    "vendor/zk-sdk/", ".cargo/", "rust-toolchain",
     ".github/actions/zk-exact-setup/",
 )
 EXACT_FILES = {
@@ -30,20 +30,17 @@ EXACT_FILES = {
     "bench/differential-divergences.json", "crates/sparq-bench/src/fuzz.rs",
     ".github/workflows/zk-toolchain.yml",
 }
-# Pull requests cover engine, core and substrate as well as the evaluator inputs.
-# Root workspace manifests and locks retain their broader push-trigger coverage.
-PR_PREFIXES = (
-    "zk/sparql-evaluator/", "bench/zk-bindings/", "crates/sparq-canon/",
-    "crates/sparq-engine/", "crates/sparq-core/", "crates/sparq-substrate/",
-    "crates/sparq-query-protocol/", "crates/sparq-vc/", "vendor/spargebra/",
-    "vendor/spargebra-shim/", "vendor/zk-sdk/", ".cargo/", "rust-toolchain", ".github/actions/zk-exact-setup/",
-)
-PR_FILES = (EXACT_FILES - {"Cargo.toml", "Cargo.lock"}) | {
-    "crates/sparq-engine/tests/fixtures/builtin_edges.json",
-    "crates/sparq-engine/tests/fixtures/exact_temporal.json",
-    "crates/sparq-engine/tests/fixtures/temporal_lexical.json",
-}
+# The pull_request leg of zk-exact-evaluator.yml no longer classifies anything: it runs the
+# short `evaluator-guards` job only, so it has no classifier mirror here. The genuine guest
+# and proof jobs are post-merge. scripts/tests/test_pr_trigger_policy.py holds that policy.
 SCOPES = ("exact-evaluator", "evaluator-docs")
+# The required check's wiring, which the `evaluator-docs` job's own test pins. It is split
+# across TWO files: ci-fast.yml is the required check (pull requests and the merge queue)
+# and ci-main.yml runs the same suite after the merge and holds this job.
+DOCS_WIRING_FILES = frozenset({
+    ".github/workflows/ci-fast.yml",
+    ".github/workflows/ci-main.yml",
+})
 # On pull requests these dependencies need the executor check alone. Other events
 # retain the full evaluator input set for both jobs.
 EXECUTOR_ONLY_PR_PREFIXES = (
@@ -55,7 +52,7 @@ def relevant_path(path: str, scope: str = "exact-evaluator") -> bool:
     if scope not in SCOPES:
         raise ValueError(f"unknown selection scope: {scope!r}")
     return (path.startswith(EXACT_PREFIXES) or path in EXACT_FILES
-            or (scope == "evaluator-docs" and path == ".github/workflows/ci-fast.yml"))
+            or (scope == "evaluator-docs" and path in DOCS_WIRING_FILES))
 
 
 def execution_requirements(event: str, base: str, head: str,
@@ -63,7 +60,11 @@ def execution_requirements(event: str, base: str, head: str,
     """Return executor/proof requirements, failing closed on uncertain diffs."""
     if scope not in SCOPES:
         raise ValueError(f"unknown selection scope: {scope!r}")
-    if event not in {"pull_request", "merge_group", "push"}:
+    # A push to main is NEVER narrowed by a diff. The post-merge concurrency group keeps only
+    # the newest waiting run, so a replaced run's commits are covered by the run that takes its
+    # place — but `github.event.before` is the PREVIOUS PUSH, not the previous RUN, so a
+    # diff-narrowed batch would classify only the last push and drop the rest. Run in full.
+    if event not in {"pull_request", "merge_group"}:
         return True, True
     if not all(re.fullmatch(r"[0-9a-fA-F]{40}", sha) and set(sha) != {"0"}
                for sha in (base, head)):

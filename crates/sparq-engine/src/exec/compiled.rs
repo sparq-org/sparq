@@ -643,10 +643,18 @@ pub(super) fn eval_approx_temporal(graph: &Graph, local: &LocalVocab, b: &Bindin
     }
 }
 
+/// Whether two distinct exact values can share the cached image `x`. Cached decimals have at
+/// most [`f64::DIGITS`] significant digits (`sparq_core::numeric_cache_value`), so their images
+/// are distinct, as are those of integers below 2^53. Only larger integers can collide.
+#[inline]
+fn tie_needs_exact_recheck(x: f64) -> bool {
+    x.abs() >= (1_u64 << f64::MANTISSA_DIGITS) as f64
+}
+
 /// The lexical form of an expression IF it is an exact-valued numeric operand (an
 /// integer subtype or xsd:decimal — NOT float/double). Used to re-check comparisons that
-/// the f64 fast path collapsed (integers > 2^53, high-precision decimals). Only reached
-/// when the f64 comparison was equal, so the allocation is rare.
+/// the f64 fast path collapsed. Only reached when [`tie_needs_exact_recheck`] holds, so the
+/// allocation is rare.
 pub(super) fn eval_exact_lexical(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], e: &Expression) -> Option<String> {
     use Expression::*;
     match e {
@@ -870,9 +878,9 @@ pub(super) fn cmp_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[I
     let fast = if arith { None } else { eval_numeric(graph, local, b, row, a).zip(eval_numeric(graph, local, b, row, c)) };
     if let Some((x, y)) = fast {
         // f64 rounding is monotonic — it only ever COLLAPSES distinct values to equal,
-        // never flips an ordering. So re-check exactly ONLY when f64 says equal (catches
-        // integers > 2^53 and high-precision decimals that share an f64).
-        if x == y {
+        // never flips an ordering. So re-check exactly ONLY when f64 says equal and distinct
+        // values can share that f64 (integers from 2^53).
+        if x == y && tie_needs_exact_recheck(x) {
             if let (Some(la), Some(lb)) = (eval_exact_lexical(graph, local, b, row, a), eval_exact_lexical(graph, local, b, row, c)) {
                 if let Some(ord) = cmp_decimal_str(&la, &lb) {
                     return Ok(Value::Bool(f(ord)));
@@ -945,9 +953,9 @@ pub(super) fn equal_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &
     // Fast path: both numeric (NaN == NaN is false, matching op:numeric-equal).
     let fast = if arith { None } else { eval_numeric(graph, local, b, row, a).zip(eval_numeric(graph, local, b, row, c)) };
     if let Some((x, y)) = fast {
-        // Re-check exactly when f64 says equal (see `cmp_expr`): distinct integers > 2^53
-        // or high-precision decimals can share an f64 and must not be reported equal.
-        if x == y {
+        // Re-check exactly when f64 says equal (see `cmp_expr`): distinct integers from 2^53
+        // can share an f64 and must not be reported equal.
+        if x == y && tie_needs_exact_recheck(x) {
             if let (Some(la), Some(lb)) = (eval_exact_lexical(graph, local, b, row, a), eval_exact_lexical(graph, local, b, row, c)) {
                 if let Some(ord) = cmp_decimal_str(&la, &lb) {
                     return Ok(Value::Bool(ord == Ordering::Equal));
@@ -1359,9 +1367,11 @@ impl CompareTerm for Value {
         // mixing value-ordered and type-error pairs is intransitive — the very bug this rank
         // removes; pre-sq-74oy4 the lenient `as_num` wrongly kept such a lexical Numeric).
         // A computed boolean (whose f64 view is 0.0/1.0) classifies as Boolean, keeping it in
-        // one kind with boolean LITERALS (both order `false < true` via `strict_cmp`).
+        // one kind with boolean LITERALS (both order `false < true` via `strict_cmp`). An
+        // ill-formed boolean is Other: "1" = "true" by value, but "maybe" is lexically
+        // between them, so keeping it in the Boolean kind made the order cyclic.
         match lit_kind(self) {
-            LitKind::Bool(_) => LiteralKind::Boolean,
+            LitKind::Bool(Some(_)) => LiteralKind::Boolean,
             LitKind::Num(_) if as_num(self).is_some() || beyond_tower_lexical(self).is_some() => {
                 LiteralKind::Numeric
             }
@@ -1369,7 +1379,7 @@ impl CompareTerm for Value {
             LitKind::Lang(..) => LiteralKind::Lang,
             LitKind::DateTime(Some(_)) => LiteralKind::DateTime,
             LitKind::Date(Some(_)) => LiteralKind::Date,
-            // Ill-formed numerics/temporals, other-XSD, unknown datatypes (and the
+            // Ill-formed numerics/booleans/temporals, other-XSD, unknown datatypes (and the
             // unreachable non-literal case — `compare_terms` gates on the class).
             _ => LiteralKind::Other,
         }
@@ -1754,19 +1764,19 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
         // memoisation of ns-scale pure builtins costs more in key hashing than it saves.
         //
         // NOW(): the execution's pinned instant as xsd:dateTime. RAND(): xsd:double in
-        // [0, 1) from a per-thread splitmix64 seeded once from the OS RNG (see
-        // `rand_unit`) — both native-only for the same reason as UUID()/STRUUID().
-        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "zkvm")))]
+        // [0, 1) from a per-thread splitmix64 seeded once from the platform RNG (see
+        // `rand_unit`). All four need a clock or entropy source: always present on
+        // native, behind `wasm-volatile-builtins` on wasm32, absent in proof guests.
+        #[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
         F::Now => Value::Term(Term::Literal(Literal::new_typed_literal(now_lexical(), xsd::DATE_TIME))),
-        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "zkvm")))]
+        #[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
         F::Rand => Value::Num(Num::Double(rand_unit::next())),
-        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "zkvm")))]
-        F::Uuid => Value::Term(Term::NamedNode(oxrdf::NamedNode::new_unchecked(format!(
-            "urn:uuid:{}",
-            uuid::Uuid::new_v4()
-        )))),
-        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "zkvm")))]
-        F::StrUuid => simple(uuid::Uuid::new_v4().to_string()),
+        #[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
+        F::Uuid => rand_unit::uuid_v4().map_or(Value::Error, |u| {
+            Value::Term(Term::NamedNode(oxrdf::NamedNode::new_unchecked(format!("urn:uuid:{u}"))))
+        }),
+        #[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
+        F::StrUuid => rand_unit::uuid_v4().map_or(Value::Error, simple),
         // xsd:dateTime accessors — parse the lexical form and return the numeric component.
         F::Year => datetime_field(&ev(0)?, 0),
         F::Month => datetime_field(&ev(0)?, 1),
@@ -1903,7 +1913,8 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
                 if let Value::Term(Term::Literal(literal)) = &vals[0] {
                     // Capacity applies to the constructed lexical after the
                     // string-cast preprocessing, while raw typed terms stay strict.
-                    let lexical = if literal.datatype() == xsd::STRING && nn.as_str() == xsd::DATE_TIME.as_str() {
+                    let temporal_target = nn.as_ref() == xsd::DATE_TIME || nn.as_ref() == xsd::DATE;
+                    let lexical = if literal.datatype() == xsd::STRING && temporal_target {
                         literal.value().trim_matches([' ', '\t', '\r', '\n'])
                     } else { literal.value() };
                     budget::check_temporal(lexical, nn.as_str())?;
@@ -1960,10 +1971,7 @@ pub(super) fn eval_function(
     })
 }
 
-// ── Compiled comparison / arithmetic helpers (sq-7d3dj.4) ───────────────────────────────
-// Mirrors of `cmp_expr` / `equal_expr` / `arith` for [`CompiledExpr`].
-// All `Var` accesses are pre-resolved column indices; no `b.col(v)` per row.
-// sq-7d3dj.4
+// Compiled comparisons and arithmetic use pre-resolved columns (sq-7d3dj.4).
 
 pub(super) fn cmp_compiled(
     graph: &Graph,
@@ -1994,7 +2002,7 @@ pub(super) fn cmp_compiled(
         eval_compiled_numeric(graph, local, row, a).zip(eval_compiled_numeric(graph, local, row, c))
     };
     if let Some((x, y)) = fast {
-        if x == y {
+        if x == y && tie_needs_exact_recheck(x) {
             if let (Some(la), Some(lb)) = (
                 eval_compiled_exact_lexical(graph, local, row, a),
                 eval_compiled_exact_lexical(graph, local, row, c),
@@ -2027,6 +2035,10 @@ pub(super) fn cmp_compiled(
             None => Value::Error,
         });
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some((left, right)) = borrowed_strings(graph, row, a, c) {
+        return Ok(Value::Bool(f(left.cmp(right))));
+    }
     let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
     Ok(relational_value(&x, &y, arith, f))
 }
@@ -2044,12 +2056,9 @@ pub(super) fn operand_single_id(graph: &Graph, row: &[Id], e: &CompiledExpr) -> 
     }
 }
 
-/// (sq-7d3dj.30.11) Evaluates `=` between two STATICALLY NON-LITERAL operands by raw-id
-/// (in)equality. Both operands are IRI/bnode (or absent-const → `NO_ID`); the canonicalising dict
-/// gives each such term one id, so `=` is id equality — result-identical to the general path (which
-/// decides IRI/bnode pairs by `p == q` term identity). An UNBOUND operand (`NO_ID` FROM A COLUMN)
-/// is a type error, exactly as the exact path treats an unbound variable. A constant-IRI operand is
-/// never unbound; its `NO_ID` (IRI absent from the dict) legitimately means "never equal".
+/// For proven non-literals, dictionary identity decides equality (sq-7d3dj.30.11).
+/// A missing column is unbound and causes a type error. An absent IRI constant
+/// is still bound and differs from every bound stored term.
 #[cfg(feature = "id-filter-fastpath")]
 #[inline]
 pub(super) fn equal_idfast(graph: &Graph, row: &[Id], a: &IdOperand, c: &IdOperand) -> Value {
@@ -2081,14 +2090,10 @@ pub(super) fn equal_compiled(
         let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
         return Ok(values_equal(&x, &y).map(Value::Bool).unwrap_or(Value::Error));
     }
-    // (sq-7d3dj.30.11) Fast path (b): EQUAL ids of ANY kind are the SAME term (the
-    // canonicalising dict gives each term one id), so `=` is `true` — mirroring the `p == q`
-    // sameTerm short-circuit `values_equal` takes today, which is safe even for ill-typed
-    // literals (sameTerm returns a boolean, never a type error). Requires both operands to be
-    // single-id terms and BOTH bound (an unbound `NO_ID` column would be a type error, not
-    // equal). UNEQUAL ids fall through to the exact path unchanged — crucially, unequal ids of
-    // value-equal literals (`"1"^^integer` = `"1.0"^^decimal`, sq-lr2ii) must NOT be decided here.
-    // An active temporal year range must still see both operands, so it takes the exact path.
+    // Equal bound IDs pass value equality unless the literal is NaN.
+    // Unequal IDs still need value comparison (e.g. integer vs decimal).
+    // Temporal bounds require checking both operands even for identical IDs.
+    // sq-7d3dj.30.11
     #[cfg(feature = "id-filter-fastpath")]
     if !budget::temporal_capacity_active() {
         if let (Some(ida), Some(idc)) = (operand_single_id(graph, row, a), operand_single_id(graph, row, c)) {
@@ -2113,7 +2118,7 @@ pub(super) fn equal_compiled(
         eval_compiled_numeric(graph, local, row, a).zip(eval_compiled_numeric(graph, local, row, c))
     };
     if let Some((x, y)) = fast {
-        if x == y {
+        if x == y && tie_needs_exact_recheck(x) {
             if let (Some(la), Some(lb)) = (
                 eval_compiled_exact_lexical(graph, local, row, a),
                 eval_compiled_exact_lexical(graph, local, row, c),
@@ -2138,6 +2143,10 @@ pub(super) fn equal_compiled(
             Some(o) => Value::Bool(o == Ordering::Equal),
             None => Value::Error,
         });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(eq) = borrowed_equality(graph, row, a, c) {
+        return Ok(Value::Bool(eq));
     }
     let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
     Ok(match values_equal(&x, &y) {
@@ -2173,6 +2182,8 @@ pub(super) fn eval_compiled(
     e: &CompiledExpr,
 ) -> Result<Value, String> {
     use CompiledExpr::*;
+    #[cfg(test)]
+    compiled_expr_tests::record_operand(e);
     match e {
         Var(col) => match col {
             Some(c) if row[*c] != NO_ID => checked_term_value(term_of(graph, local, row[*c]).unwrap()),
@@ -2270,6 +2281,15 @@ pub(super) fn plain_min1(f: f64) -> String {
     }
 }
 
+/// [`plain_min1`] with the shortest digits that identify the `f32`.
+fn plain_min1_f32(f: f32) -> String {
+    if f.fract() == 0.0 && f.abs() < 1e15 {
+        format!("{f:.1}")
+    } else {
+        format!("{f}")
+    }
+}
+
 /// Trim computed decimal fractional zeros beyond the first fractional digit.
 /// Spellings without a fractional part stay unchanged, following the approved
 /// W3C SPARQL results. Cast results retain their separate source-type conventions.
@@ -2358,6 +2378,7 @@ pub(super) enum XsdCast {
     String,
     Boolean,
     DateTime,
+    Date,
     Integer,
     Decimal,
     Float,
@@ -2370,6 +2391,7 @@ impl XsdCast {
             xsd::STRING => Self::String,
             xsd::BOOLEAN => Self::Boolean,
             xsd::DATE_TIME => Self::DateTime,
+            xsd::DATE => Self::Date,
             xsd::INTEGER => Self::Integer,
             xsd::DECIMAL => Self::Decimal,
             xsd::FLOAT => Self::Float,
@@ -2445,6 +2467,26 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
             }
             _ => match src_str() {
                 Some(s) if parse_datetime(&s).is_some() => typed(s, xsd::DATE_TIME),
+                _ => Value::Error,
+            },
+        });
+    }
+    if target == XsdCast::Date {
+        // XPath F&O §19.1.6: a date keeps its value, a dateTime keeps its local date
+        // and timezone (24:00:00 is the next day's midnight), a string must be a valid
+        // xsd:date lexical.
+        return Some(match v {
+            Value::Term(Term::Literal(l)) if l.datatype() == xsd::DATE && temporal_of_lit(l).is_some() => {
+                typed(l.value().to_string(), xsd::DATE)
+            }
+            Value::Term(Term::Literal(l))
+                if (l.datatype() == xsd::DATE_TIME || l.datatype() == xsd::DATE_TIME_STAMP)
+                    && temporal_of_lit(l).is_some() =>
+            {
+                date_of_datetime(l.value()).map_or(Value::Error, |s| typed(s, xsd::DATE))
+            }
+            _ => match src_str() {
+                Some(s) if sparq_core::temporal::Timeline::parse_date(&s).is_some() => typed(s, xsd::DATE),
                 _ => Value::Error,
             },
         });
@@ -2526,9 +2568,18 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
             Num::Int(i) => typed(format!("{i}.0"), dt),
             // decimal -> keeps its lexical
             Num::Dec(d) => typed(d.lexical(), dt),
-            // float/double -> plain decimal form with >= 1 fraction digit
-            Num::Float(f) => typed(plain_min1(f as f64), dt),
-            Num::Double(f) => typed(plain_min1(f), dt),
+            // float/double -> plain decimal form with >= 1 fraction digit. Round to the target
+            // type first: the text of a double would be rounded a second time when it is read
+            // back as a float. INF and NaN keep their XSD names.
+            Num::Float(_) | Num::Double(_) => {
+                let n = if is_flt { Num::Float(n.f32()) } else { Num::Double(n.f64()) };
+                let lexical = match n {
+                    Num::Float(f) if f.is_finite() => plain_min1_f32(f),
+                    Num::Double(f) if f.is_finite() => plain_min1(f),
+                    _ => n.lexical(),
+                };
+                typed(lexical, dt)
+            }
         });
     }
     Some(match src_str() {
@@ -2551,6 +2602,18 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
         }
         None => Value::Error,
     })
+}
+
+/// The `xsd:date` lexical of a valid `xsd:dateTime` lexical: its local date (so
+/// `T24:00:00` rolls to the next day) followed by its timezone, if any.
+fn date_of_datetime(lexical: &str) -> Option<String> {
+    let local_secs = sparq_core::temporal::Timeline::parse_datetime(lexical)?.secs;
+    let (year, month, day) = sparq_core::civil::civil_from_days(local_secs.div_euclid(86_400));
+    let time = lexical.split_once('T')?.1;
+    let tz = time.find(['Z', '+', '-']).map_or("", |i| &time[i..]);
+    let sign = if year < 0 { "-" } else { "" };
+    let year = year.unsigned_abs();
+    Some(format!("{sign}{year:04}-{month:02}-{day:02}{tz}"))
 }
 
 thread_local! {
@@ -2641,24 +2704,9 @@ impl Drop for RowIndex {
 /// scope pinned in `eval_modified`, so every `NOW()` in one execution — across rows,
 /// rayon workers and `EXISTS` re-entry — formats the SAME value (SPARQL 1.1
 /// §17.4.5.1); an un-scoped call falls back to a fresh sample. sq-98w7z.1
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "zkvm")))]
+#[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
 pub(super) fn now_lexical() -> String {
-    let secs = query_now::epoch_secs();
-    let days = secs.div_euclid(86400);
-    let rem = secs.rem_euclid(86400);
-    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    // Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-    format!("{year:04}-{month:02}-{day:02}T{h:02}:{mi:02}:{s:02}Z")
+    sparq_core::civil::format_utc(query_now::epoch_secs())
 }
 
 /// SPARQL 1.1 §17.4.2.9 requires freshness before either term comparison or
@@ -3033,4 +3081,52 @@ pub(super) fn value_to_id_readonly(graph: &Graph, local: &LocalVocab, v: &Value)
         return Ok(id);
     }
     Err(term)
+}
+
+/// Only the dictionary range can be decoded as borrowed record parts.
+#[cfg(not(target_arch = "wasm32"))]
+fn stored_operand(row: &[Id], expr: &CompiledExpr) -> Option<Id> {
+    let CompiledExpr::Var(Some(col)) = expr else {
+        return None;
+    };
+    let id = row[*col];
+    (id != NO_ID && !dict::is_inline(id) && !is_local(id)).then_some(id)
+}
+
+/// Plain strings have the same lexical comparison in equality and ordering.
+/// Other literal families need the typed evaluator, including language tags.
+#[cfg(not(target_arch = "wasm32"))]
+fn borrowed_strings<'a>(
+    graph: &'a Graph,
+    row: &[Id],
+    a: &'a CompiledExpr,
+    c: &'a CompiledExpr,
+) -> Option<(&'a str, &'a str)> {
+    let text = |expr: &'a CompiledExpr| match expr {
+        CompiledExpr::Literal(l, _) if l.datatype() == xsd::STRING => Some(l.value()),
+        _ => graph.dict().plain_string_value(stored_operand(row, expr)?),
+    };
+    Some((text(a)?, text(c)?))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn borrowed_equality(
+    graph: &Graph,
+    row: &[Id],
+    a: &CompiledExpr,
+    c: &CompiledExpr,
+) -> Option<bool> {
+    use CompiledExpr::NamedNode;
+
+    match (a, c) {
+        (NamedNode(iri), expr) | (expr, NamedNode(iri)) => {
+            // Compare both pieces without allocating a joined IRI.
+            let id = stored_operand(row, expr)?;
+            let dict::TermParts::Iri { prefix, suffix } = graph.dict().term_parts(id) else {
+                return None;
+            };
+            Some(iri.as_str().strip_prefix(prefix) == Some(suffix))
+        }
+        _ => borrowed_strings(graph, row, a, c).map(|(left, right)| left == right),
+    }
 }

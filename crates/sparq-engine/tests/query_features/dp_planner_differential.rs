@@ -4,7 +4,7 @@
 //! The library builds with greedy GOO by default. Enabling `dp-planner`
 //! selects DP for eligible groups. Both planners use sorted scans, bind joins,
 //! optional bitmap prefilters and merge/hash joins. The optimized
-//! DP executor handles only plain, unbudgeted single-key joins.
+//! DP executor handles plain single-key joins, including interruptible queries.
 //!
 //! The natural-join cases run in both builds against an independent nested
 //! loop oracle. With DP compiled, `without_dp_planner` and zero or tiny

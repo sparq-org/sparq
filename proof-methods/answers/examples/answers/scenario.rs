@@ -59,7 +59,7 @@ pub fn example_image() -> [u32; 8] {
     )
 }
 
-const DOCUMENT: &str = r#"<urn:record> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+pub const DOCUMENT: &str = r#"<urn:record> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
 <urn:record> <https://www.w3.org/2018/credentials#issuer> <https://bank.example/> .
 <urn:record> <https://www.w3.org/2018/credentials#credentialSubject> <urn:account> .
 <urn:account> <https://bank.example/vocab#completeFor> "2026-06-01/2026-08-31" .
@@ -105,6 +105,7 @@ pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey
         .unwrap()
         .to_nquads();
     let wallet = Wallet {
+        vc_jwt: Vec::new(),
         ed25519: vec![ed_credential],
         mldsa44: vec![sign_mldsa44(&doc, "urn:bank:ml", &mldsa).unwrap()],
         ecdsa: vec![sign_p256(&doc, "urn:bank:ec", ecdsa).unwrap()],

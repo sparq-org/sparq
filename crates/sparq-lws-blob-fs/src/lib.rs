@@ -147,9 +147,19 @@ impl FsBlobStore {
         fs::read(self.path(key)?)
     }
 
-    /// Whether a blob exists. Invalid keys and filesystem errors propagate.
+    /// Whether the key names a readable regular file. Invalid keys, non-files
+    /// and filesystem errors propagate. The body is never buffered.
     pub fn exists(&self, key: &str) -> io::Result<bool> {
-        Ok(self.stat(key)?.is_some())
+        let path = self.path(key)?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a regular file for the blob",
+            )),
+            Ok(_) => File::open(path).map(|_| true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Unlink a blob and sync its parent. Deleting an absent key succeeds.

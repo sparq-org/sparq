@@ -9,6 +9,10 @@ include!(concat!(env!("OUT_DIR"), "/authrdf_methods.rs"));
 #[cfg(feature = "phase-cycles")]
 include!(concat!(env!("OUT_DIR"), "/authrdf_phases_methods.rs"));
 
+// The guest for the inputs of an MPC run.
+#[cfg(feature = "mpc-input")]
+include!(concat!(env!("OUT_DIR"), "/mpc_input_methods.rs"));
+
 // Canonicalisation regression image; never a production evaluator.
 #[cfg(feature = "phase-cycles")]
 include!(concat!(env!("OUT_DIR"), "/canon_check_methods.rs"));

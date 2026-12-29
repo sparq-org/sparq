@@ -17,6 +17,7 @@ pub mod data_ranges;
 pub mod datatypes;
 mod direct;
 pub mod dl_profile;
+pub mod entail;
 pub mod extract;
 pub(crate) mod hypertableau;
 pub mod incremental;
@@ -27,6 +28,7 @@ pub(crate) mod vocab;
 
 pub use datatypes::DatatypeMap;
 pub use dl_profile::{check_dl, DlProfileReport, Unchecked, Violation, ViolationKind};
+pub use entail::{entails, Entailment, EntailmentUnknown};
 pub use extract::{extract, extract_with_datatype_map, ExtractError, ExtractErrorKind};
 pub use incremental::{IncrementalChecker, Reuse};
 pub use justify::{justify, Justification, Justifications};

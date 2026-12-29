@@ -149,7 +149,7 @@ impl Fixture {
             let key = sig::SecretKey::from_seed(seed);
             let mut source = doc.to_owned();
             if !doc.contains("credentials#VerifiableCredential>") {
-                source+=&format!("\n<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .\n");
+                source+=&format!("\n<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .\n<urn:vc> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n");
             }
             if plan.envelope_features().status {
                 let index =
@@ -163,7 +163,7 @@ impl Fixture {
                         &sig::SecretKey::from_seed(23).public_key(),
                     )
                     .unwrap();
-                    source+=&format!("<urn:vc> <{VC}credentialSubject> <urn:subject> .\n<urn:subject> <{VC}confidenceMethod> <urn:holder:key> .\n<urn:holder:key> <{TYPE}> <https://w3id.org/security#Multikey> .\n<urn:holder:key> <https://w3id.org/security#publicKeyMultibase> \"{key}\" .\n");
+                    source+=&format!("<urn:subject> <{VC}confidenceMethod> <urn:holder:key> .\n<urn:holder:key> <{TYPE}> <https://w3id.org/security#Multikey> .\n<urn:holder:key> <https://w3id.org/security#publicKeyMultibase> \"{key}\" .\n");
                 }
             }
             let credential = poseidon::issue(&source, &config, &key, Fr::from(i as u32 + 101))
@@ -207,15 +207,37 @@ impl Fixture {
             public: Vec::new(),
             evidence,
         };
-        fixture.reconstruct()?;
+        let terms = x["resultTerms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| t.as_str().unwrap().parse().unwrap())
+            .collect::<Vec<_>>();
+        // A raw trace whose computed terms are not listed keeps a zero digest.
+        if fixture.release(&terms).is_err() {
+            fixture.reconstruct()?;
+        }
         Ok(fixture)
+    }
+    /// Fix the result digest from the released RDF, as a prover does.
+    pub fn release(&mut self, terms: &[oxrdf::Term]) -> Result<Answer, Error> {
+        let vocabulary = release_vocabulary(&self.credentials, terms)?;
+        let answer = self.trace.release(&self.plan, &vocabulary, &SuiteEncoder)?;
+        self.reconstruct()?;
+        Ok(answer)
     }
     pub fn reconstruct(&mut self) -> Result<(), Error> {
         self.public = self.public_for(&self.trace)?;
         Ok(())
     }
     fn public_for(&self, trace: &Trace) -> Result<Vec<u8>, Error> {
-        self.statement(self.commitment()?, trace.witness_result(&self.plan)?)
+        self.statement(Statement {
+            request_digest: DIGEST,
+            input_commitment: self.commitment()?,
+            signature_mode: 1,
+            result: trace.witness_result(&self.plan)?,
+            result_digest: trace.result_digest,
+        })
     }
 
     pub fn commitment(&self) -> Result<[u8; 32], Error> {
@@ -229,20 +251,16 @@ impl Fixture {
         let answer = Answer::release(&self.trace.result, &self.plan, &vocabulary, &SuiteEncoder)?;
         let commitment = self.commitment()?;
         let start = Instant::now();
-        let expected = self.statement(commitment, answer.encode_for_plan(&self.plan)?)?;
+        let expected = self.statement(Statement::for_answer(
+            &self.plan, DIGEST, commitment, 1, &answer,
+        )?)?;
         if expected != self.public {
             return Err(Error::Invalid("released statement mismatch".into()));
         }
         Ok(start.elapsed())
     }
 
-    fn statement(&self, input_commitment: [u8; 32], result: ResultValue) -> Result<Vec<u8>, Error> {
-        let statement = Statement {
-            request_digest: DIGEST,
-            input_commitment,
-            signature_mode: 1,
-            result,
-        };
+    fn statement(&self, statement: Statement) -> Result<Vec<u8>, Error> {
         let envelope = envelope_policy::derive(&self.policy)?.into();
         Ok(statement::public_input_bytes(
             &Layout::new(&self.plan)

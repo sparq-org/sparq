@@ -38,6 +38,10 @@ pub mod authenticated_rdf;
 #[cfg(feature = "vcq-authenticated")]
 pub mod vcq_authenticated;
 
+/// Proofs that a holder's input to an MPC run follows from its credentials, over a separate guest.
+#[cfg(feature = "mpc-input")]
+pub mod mpc_input;
+
 /// Public presentation contains only the cryptographic receipt and its journal.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -200,14 +204,25 @@ fn prove_program(
     Ok(presentation)
 }
 
+const DEFAULT_SESSION_LIMIT: u64 = 1 << 25;
+
 fn prove_serialized(
     witness: &impl Serialize,
     r0vm: &Path,
     artifact: &[u8],
 ) -> Result<Presentation, Error> {
+    prove_with_limit(witness, r0vm, artifact, DEFAULT_SESSION_LIMIT)
+}
+
+fn prove_with_limit(
+    witness: &impl Serialize,
+    r0vm: &Path,
+    artifact: &[u8],
+    session_limit: u64,
+) -> Result<Presentation, Error> {
     let env = ExecutorEnv::builder()
         // Prover-local denial-of-service guard; exhaustion produces no presentation.
-        .session_limit(Some(1 << 25))
+        .session_limit(Some(session_limit))
         .segment_limit_po2(20)
         .write(witness)
         .map_err(|_| Error("private witness serialization failed"))?

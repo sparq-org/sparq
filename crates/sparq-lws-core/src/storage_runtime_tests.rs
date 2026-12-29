@@ -4,6 +4,10 @@ use super::*;
 #[path = "../tests/common/mod.rs"]
 mod auth_fixture;
 
+#[cfg(all(feature = "embedded-sparq", feature = "blob-fs"))]
+#[path = "snapshot_tests.rs"]
+mod snapshot_tests;
+
 fn config(values: &[(&str, &str)]) -> io::Result<StorageConfig> {
     StorageConfig::read(|key| {
         values
@@ -548,7 +552,7 @@ mod embedded {
         }
     }
 
-    fn logs(dir: &Path) -> Vec<PathBuf> {
+    pub(super) fn logs(dir: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -658,7 +662,7 @@ mod embedded {
         );
     }
 
-    async fn protocol_router(
+    pub(super) async fn protocol_router(
         client: EmbeddedSparqClient,
         blobs: NativeBlobs,
         lws: bool,
@@ -924,11 +928,19 @@ mod crypt;
 
 #[test]
 fn crypt_provider_selection_refuses_unknown_and_unbuilt_providers() {
-    for provider in ["aws-kms", "azure-kv"] {
+    #[cfg(not(feature = "crypt-aws-kms"))]
+    let unbuilt: &[(&str, &str)] = &[("aws-kms", "crypt-aws-kms")];
+    #[cfg(feature = "crypt-aws-kms")]
+    let unbuilt: &[(&str, &str)] = &[];
+    #[cfg(not(feature = "crypt-azure-kv"))]
+    let unbuilt = [unbuilt, &[("azure-kv", "crypt-azure-kv")]].concat();
+    for (provider, feature) in unbuilt {
         let error = config(&[(ENV_CRYPT_PROVIDER, provider)]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         assert!(error.to_string().contains(provider));
         assert!(error.to_string().contains("not built"));
+        // The message must name the feature that would make the selection work.
+        assert!(error.to_string().contains(feature), "{}", error);
     }
     for provider in ["", "unknown"] {
         assert_eq!(
@@ -945,6 +957,139 @@ fn crypt_provider_selection_refuses_unknown_and_unbuilt_providers() {
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         assert!(error.to_string().contains("not built"));
         assert!(error.to_string().contains("crypt"));
+    }
+}
+
+#[cfg(feature = "crypt-aws-kms")]
+#[test]
+fn aws_kms_provider_requires_a_key_and_a_resolvable_region() {
+    const ARN: &str = "arn:aws:kms:eu-west-2:123456789012:key/2b8f1d2e-4a2c-4d9f-9d2b-7c1a0f5e6d30";
+    let error = config(&[(ENV_CRYPT_PROVIDER, "aws-kms")]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains(ENV_CRYPT_AWS_KEY_ID), "{}", error);
+    // An alias names no region, so one must be configured.
+    let error = config(&[
+        (ENV_CRYPT_PROVIDER, "aws-kms"),
+        (ENV_CRYPT_AWS_KEY_ID, "alias/sparq-lws"),
+    ])
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains(ENV_CRYPT_AWS_REGION), "{}", error);
+    assert!(config(&[
+        (ENV_CRYPT_PROVIDER, "aws-kms"),
+        (ENV_CRYPT_AWS_KEY_ID, "alias/sparq-lws"),
+        (ENV_CRYPT_AWS_REGION, "eu-west-2"),
+    ])
+    .unwrap()
+    .crypt_enabled());
+    // A key ARN carries its own region.
+    let cfg = config(&[(ENV_CRYPT_PROVIDER, "aws-kms"), (ENV_CRYPT_AWS_KEY_ID, ARN)]).unwrap();
+    assert!(cfg.crypt_enabled());
+    // An endpoint or region that cannot reach KMS is refused by name at parse time.
+    for (key, values) in [
+        (
+            ENV_CRYPT_AWS_ENDPOINT,
+            &["missing-scheme", "https://", "http://kms.example", "https://kms.example/x"][..],
+        ),
+        (ENV_CRYPT_AWS_REGION, &["eu west", "attacker.example/x"][..]),
+    ] {
+        for value in values {
+            let error = config(&[
+                (ENV_CRYPT_PROVIDER, "aws-kms"),
+                (ENV_CRYPT_AWS_KEY_ID, ARN),
+                (key, value),
+            ])
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains(key), "{}", error);
+        }
+    }
+    assert!(config(&[
+        (ENV_CRYPT_PROVIDER, "aws-kms"),
+        (ENV_CRYPT_AWS_KEY_ID, ARN),
+        (ENV_CRYPT_AWS_ENDPOINT, "http://127.0.0.1:4566"),
+    ])
+    .is_ok());
+    // A missing credential is reported as one, not as a wrong key id.
+    let error = cfg
+        .crypt
+        .as_ref()
+        .unwrap()
+        .keys
+        .boot_error(sparq_lws_crypt::Error::CredentialsUnavailable)
+        .to_string();
+    for part in [
+        "SOLID_SERVER_CRYPT_PROVIDER=aws-kms: workload credentials unavailable",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        ENV_CRYPT_AWS_KEY_ID,
+    ] {
+        assert!(error.contains(part), "{}", error);
+    }
+    // The local provider's KEK file is not read for a cloud provider.
+    assert!(config(&[
+        (ENV_CRYPT_PROVIDER, "aws-kms"),
+        (ENV_CRYPT_AWS_KEY_ID, ARN),
+        (ENV_CRYPT_KEK, "/nonexistent/kek"),
+    ])
+    .unwrap()
+    .crypt_enabled());
+}
+
+#[cfg(feature = "crypt-azure-kv")]
+#[test]
+fn azure_key_vault_provider_requires_a_key_url_and_a_vetted_algorithm() {
+    const KEY_URL: &str = "https://sparq-lws.vault.azure.net/keys/blob-kek";
+    let error = config(&[(ENV_CRYPT_PROVIDER, "azure-kv")]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(
+        error.to_string().contains(ENV_CRYPT_AZURE_KEY_URL),
+        "{}",
+        error
+    );
+    assert!(
+        config(&[
+            (ENV_CRYPT_PROVIDER, "azure-kv"),
+            (ENV_CRYPT_AZURE_KEY_URL, KEY_URL),
+        ])
+        .unwrap()
+        .crypt_enabled()
+    );
+    for url in [
+        "missing-scheme",
+        "http://sparq-lws.vault.azure.net/keys/blob-kek",
+        "https://sparq-lws.vault.azure.net/keys/blob-kek/..",
+    ] {
+        let error = config(&[
+            (ENV_CRYPT_PROVIDER, "azure-kv"),
+            (ENV_CRYPT_AZURE_KEY_URL, url),
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains(ENV_CRYPT_AZURE_KEY_URL), "{}", error);
+    }
+    for algorithm in ["RSA-OAEP-256", "A256KW"] {
+        assert!(config(&[
+            (ENV_CRYPT_PROVIDER, "azure-kv"),
+            (ENV_CRYPT_AZURE_KEY_URL, KEY_URL),
+            (ENV_CRYPT_AZURE_WRAP_ALG, algorithm),
+        ])
+        .unwrap()
+        .crypt_enabled());
+    }
+    for algorithm in ["RSA1_5", "A128KW", "rsa-oaep-256"] {
+        let error = config(&[
+            (ENV_CRYPT_PROVIDER, "azure-kv"),
+            (ENV_CRYPT_AZURE_KEY_URL, KEY_URL),
+            (ENV_CRYPT_AZURE_WRAP_ALG, algorithm),
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{}", algorithm);
+        assert!(
+            error.to_string().contains(ENV_CRYPT_AZURE_WRAP_ALG),
+            "{}",
+            error
+        );
     }
 }
 

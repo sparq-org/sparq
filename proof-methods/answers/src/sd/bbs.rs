@@ -1,39 +1,10 @@
 //! vc-di-bbs baseline over expanded default-graph RDF. Issuance and derivation
 //! use /issuer. Verification also accepts additional signed mandatory statements.
 use super::*;
-use sparq_zkrdf::bbs::{PublicKey, SecretKey, proof_gen, proof_verify, sign};
+use shared::{BBS_BASE as BASE, BBS_DERIVED as DERIVED, public, rows, shuffled};
+use sparq_zkrdf::bbs::{SecretKey, proof_gen, sign};
 
 pub const BBS_SUITE: &str = "bbs-2023";
-const BASE: &[u8] = &[0xd9, 0x5d, 0x02];
-const DERIVED: &[u8] = &[0xd9, 0x5d, 0x03];
-
-// Rank multibase HMAC identifiers in lexical order. Only bN travels with a proof.
-fn shuffled(doc: &[Triple], key: &[u8]) -> Outcome<HashMap<String, usize>> {
-    let mut labels = pseudonyms(doc, key)?
-        .into_iter()
-        .map(|(id, digest)| (multibase(&digest), id))
-        .collect::<Vec<_>>();
-    labels.sort_unstable();
-    Ok(labels
-        .into_iter()
-        .enumerate()
-        .map(|(i, (_, id))| (id, i))
-        .collect())
-}
-
-fn rows<'a>(
-    doc: &'a [Triple],
-    labels: &HashMap<String, usize>,
-) -> Outcome<Vec<(String, &'a Triple)>> {
-    ordered_with(doc, |label| {
-        Ok(format!("b{}", labels.get(label).ok_or(INVALID)?))
-    })
-}
-
-fn public(bytes: &[u8]) -> Outcome<PublicKey> {
-    PublicKey::from_bytes(bytes.try_into().map_err(|_| INVALID)?).map_err(|_| INVALID)
-}
-
 /// Issue a baseline BBS credential with a fresh HMAC key for blank node labels.
 pub fn issue_bbs(
     doc: &[Triple],
@@ -85,10 +56,7 @@ impl BaseCredential {
         let [signature, header, pk, hmac, required] =
             components(&decode(&self.proof_value)?, BASE)?;
         let key = public(pk.as_bytes().ok_or(INVALID)?)?;
-        let hmac = hmac.as_bytes().filter(|k| k.len() == 32).ok_or(INVALID)?;
-        if required != pointers() {
-            return Err(INVALID);
-        }
+        let hmac = hmac_key(&hmac, &required)?;
         let labels = shuffled(&self.document, hmac)?;
         let sorted = rows(&self.document, &labels)?;
         let is_mandatory = mandatory(&self.document)?;
@@ -175,43 +143,13 @@ impl SelectiveDisclosureVerifier for Bbs2023<'_> {
 
 fn verify(p: &SdPresentation<'_>, presentation_header: &[u8]) -> Outcome<()> {
     check_config(p.proof_config, BBS_SUITE)?;
-    let [proof, map, required, selected, ph] = components(p.derived_proof_value, DERIVED)?;
-    if ph.as_bytes().ok_or(INVALID)? != presentation_header {
-        return Err(INVALID);
-    }
-    let proof = proof.as_bytes().ok_or(INVALID)?;
-    // Draft-15 proof encoding has three points, four fixed scalars, and
-    // one more scalar for each undisclosed message.
-    let extra = proof.len().checked_sub(272).ok_or(INVALID)?;
-    if extra % 32 != 0 {
-        return Err(INVALID);
-    }
-    let lines = disclosed_lines(p.disclosed_credential, &map, |v| {
-        Ok(format!("b{}", index(v)?))
-    })?;
-    let required = indices(&required, lines.len())?;
-    let total = lines.len() - required.len() + extra / 32;
-    let selected = indices(&selected, total)?;
-    if selected.len() != lines.len() - required.len() {
-        return Err(INVALID);
-    }
-    let mut mandatory_lines = String::new();
-    let mut messages = vec![None; total];
-    let mut disclosed = selected.into_iter();
-    for (i, line) in lines.iter().enumerate() {
-        if required.binary_search(&i).is_ok() {
-            mandatory_lines.push_str(line);
-        } else {
-            messages[disclosed.next().ok_or(INVALID)?] = Some(line.as_bytes());
-        }
-    }
-    let header = sign_data(p.proof_config, &[], mandatory_lines.as_bytes())?;
-    proof_verify(
+    shared::verify_bbs_view(
+        p.disclosed_credential,
+        &Sha256::digest(canonical(p.proof_config)?).into(),
+        p.derived_proof_value,
         public(p.issuer_pk)?,
-        &header,
         presentation_header,
-        &messages,
-        proof,
+        false,
     )
     .map_err(|_| INVALID)
 }

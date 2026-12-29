@@ -318,7 +318,10 @@ fn rdfc_issuers_sign_escaped_bytes_for_v5() {
                     &ed25519_dalek::Signature::from_slice(&credential.signature).unwrap(),
                 )
                 .unwrap(),
-            auth::Cryptosuite::EddsaSha256Merkle2026 => unreachable!(),
+            auth::Cryptosuite::EddsaSha256Merkle2026
+            | auth::Cryptosuite::VcJwtEs256
+            | auth::Cryptosuite::EcdsaSd2023
+            | auth::Cryptosuite::Bbs2023 => unreachable!("only RDFC issuers above"),
         }
         let policy = auth::Policy::new(vec![auth::AuthorizedKey {
             issuer: "urn:i".into(),

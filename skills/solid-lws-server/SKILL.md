@@ -329,6 +329,8 @@ semantics. Keep **one replica**; this is a single-instance index and blob store.
 
 ### Backup and restore
 
+With `SOLID_SERVER_DATA_DIR`, set `SOLID_SERVER_SNAPSHOT_TOKEN` (default unset, nonempty visible ASCII without spaces) to enable `POST /admin/snapshot` at the native origin in both protocols. Other methods at that URL still reach the resource router. Send `Authorization: Bearer <token>` and save the `timestamp` string from the `201` JSON response. Stop the server before running `sparq-lws-core restore-snapshot <timestamp>` with the same storage settings. The snapshot keeps a compacted index and pins its immutable blobs on the existing backend. For encrypted restores, `EmbeddedSparqClient::into_restore_image` keeps the saved keys for reads and the next write gets a new key. See [online snapshots](references/native-storage.md#online-snapshots) for the Rust methods, retention, bucket lifecycle and recovery checks.
+
 An offline copy of the whole data directory covers the embedded index and the
 filesystem blob backend in both Solid and LWS modes. Stop the server with SIGTERM
 and wait for exit status zero: shutdown has drained requests and completed
@@ -337,9 +339,8 @@ compaction. Then archive the **whole** data directory, including `format.json`,
 
 Restore by unpacking into an **empty** directory and starting the server with
 `SOLID_SERVER_DATA_DIR` pointing at it. Retain the public base URL and external
-configuration/signing keys. Online or hot backup is unsupported; copying a
-running data directory is unsafe. A backup is only as consistent as the stop
-that preceded it.
+configuration/signing keys. Only copy a whole data directory after a clean stop.
+Use the snapshot endpoint while the server is running.
 
 With encryption enabled, the same offline procedure preserves `e1-` blobs,
 wrapped keys in the index, and the major-2 `format.json` marker. Back up the local
@@ -426,6 +427,8 @@ bytes to a fresh key and resets its sequence.
 Reclamation removes a retired key's directory, records and blobs; interrupted reclaim
 work is retried at startup. Orphan reconciliation also claims and removes the insert
 records when it discovers document bytes left after a stop before reclaim began.
+Bytes pinned by a retained snapshot stay, while the insert records and any later
+inserts are still removed.
 Its report counts base-blob candidates; linked insert cleanup is part of that candidate.
 `SparqClient::begin_reclaim_with_appends` returns `(claimed, has_append_directory)`
 in the existing reclaim step. The native clients and HTTP confirmation include that
@@ -472,6 +475,7 @@ rewritten or reused, even after deletion; composite writes mint opaque keys with
 no resource IRI embedded. Existing keys fail. The filesystem must support hard
 links and directory sync. Fan-out initialization is synced on first use per open
 store and shared across clones; reopening clears that record. The standalone
+`exists` checks for a readable regular file and errors on a non-file.
 `list()` returns `Listing { blobs, foreign }`, excluding `tmp/`. Invalid names,
 misplaced keys and non-files are reported as foreign entries. The async adapter
 warns once per listing and returns the valid blobs, so foreign entries do not
@@ -532,12 +536,37 @@ generation. A later independent request can retry after a failed call.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `SOLID_SERVER_CRYPT_PROVIDER` | `none` | `none` keeps plaintext writes. `local` requires the default-off native `crypt` feature. `aws-kms` and `azure-kv` refuse startup as not built. |
+| `SOLID_SERVER_CRYPT_PROVIDER` | `none` | `none` keeps plaintext writes. `local` requires the default-off native `crypt` feature, `aws-kms` requires `crypt-aws-kms`, `azure-kv` requires `crypt-azure-kv`. A provider this binary was not built with aborts the boot and names the missing feature. |
 | `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE` | unset | Required for `local`: a regular file of exactly 32 raw bytes, with no group/other permissions (for example `0600`). |
+| `SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID` | unset | Required for `aws-kms`: the key ARN (recommended), key id or alias. Recorded in each wrapped key, so the spelling must stay stable; pointing an alias at a new key makes every existing data key fail with `wrong KEK`. |
+| `SOLID_SERVER_CRYPT_AWS_KMS_REGION` | from the key ARN | Signing region. Required when the key id is not an ARN. |
+| `SOLID_SERVER_CRYPT_AWS_KMS_ENDPOINT` | regional KMS endpoint | `https://<host>[:port]` override for a VPC interface endpoint, a partition outside `amazonaws.com` such as `aws-cn`, or a local test endpoint (`http` only for loopback). Anything else aborts the boot. |
+| `SOLID_SERVER_CRYPT_AZURE_KEY_URL` | unset | Required for `azure-kv`: `https://<vault-host>/keys/<name>`, optionally versioned. Only the vault host and key name are pinned; the exact version comes from the vault. Public Azure cloud only. |
+| `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG` | `RSA-OAEP-256` | `RSA-OAEP-256` or `A256KW` (Managed HSM). Only `A256KW` authenticates wrapped keys; see the threat model below. Any other value aborts the boot. |
 | `SOLID_SERVER_CRYPT_DEK_TTL_SECS` | `600` | Non-negative integer seconds for every unwrapped DEK, including the current write key. `0` expires immediately; expiry re-unwraps and skips the unused reservation. |
 | `SOLID_SERVER_CRYPT_POD_SCOPE` | unset | Non-empty fixed Solid pod identity, otherwise the first path segment. LWS and subscription pools use the storage root and ignore this override. |
 
-The other encryption variables are read only when the provider is `local`.
+Each provider reads only its own variables. `aws-kms` signs `GenerateDataKey`/`Decrypt`
+with SigV4 under a KMS `EncryptionContext` of `{pod, scheme}`, taking the workload
+identity's credentials from `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` or the ECS /
+EKS Pod Identity container credential endpoint; instance-metadata and web-identity
+credentials are not implemented. `azure-kv` calls `wrapKey`/`unwrapKey` with a managed
+identity (`IDENTITY_ENDPOINT`/`IDENTITY_HEADER`, else instance metadata, with
+a non-empty `AZURE_CLIENT_ID` selecting a user-assigned identity, which App Service and
+Container Apps require for one); because those operations take no
+additional authenticated data, the server seals a commitment to the pod and scheme inside
+the wrapped block and refuses a data key it issued when presented under another pod's
+context. Both providers hold the configured key reference in every wrapped-key record and refuse a record
+naming a different key before contacting the service. `deploy/aws/crypt-kms-*.json` and
+`deploy/azure/crypt-key-vault-access.bicep` grant those operations to the workload identity;
+their READMEs say which other principals could still obtain them.
+A token file named by `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` is read again on every
+credential fetch, so rotation needs no restart. When no key record exists yet, a cloud
+provider must wrap and unwrap a throwaway key before anything is written: a wrong key,
+endpoint or grant refuses the boot and leaves the directory readable by provider `none`.
+A refused call logs a warning with the HTTP status and the service's error code. Throttling,
+server errors and lost connections are tried again a few times within a fixed time limit;
+an authentication, permission or wrong-key answer fails at once.
 Native boot constructs one decorator per exclusive index, before sharing it with
 the router and reconciler. Boot checks every record's provider and local KEK
 identity, then unwraps one existing DEK plus every current DEK,
@@ -565,7 +594,10 @@ they remain available for release.
 
 Blob encryption protects lost/stolen volumes and snapshots, cloud/backup
 operators with byte-plane access and no KMS grant, and storage admins without
-the KEK. It does not protect a root admin dumping process memory or reading the
+the KEK. Someone who can write the index can replace a wrapped-key record: `local`,
+`aws-kms` and `azure-kv` with `A256KW` refuse one they did not wrap, but `azure-kv` with
+the default `RSA-OAEP-256` accepts one made with the RSA public key, so such a writer could
+choose the key for a pod's new bodies. It does not protect a root admin dumping process memory or reading the
 mmap'd index on the running host (P3 scope). The sparq index directory holds the
 RDF graph in plaintext on disk; P1 requires a CMK-encrypted block volume
 (EBS/Azure Disk/dm-crypt). Application-level index encryption is research
@@ -781,6 +813,15 @@ curl -H 'Accept: application/ld+json' https://solid.example/alice/profile/card
 curl -H 'Accept: application/n-triples' https://solid.example/alice/profile/card
 ```
 
+A JSON-LD body whose arrays and objects nest more than 128 levels deep, or whose
+`@context` chains term definitions more than 128 long (or holds an array of more than 128
+entries), is a `400`, on every write path and in the wasm build alike. So is a body in any RDF
+format that would expand to far more text than was sent (one long prefix, base, `@vocab` or subject used
+many times), or that nests RDF 1.2 triple terms more than 128 deep. An N3 or SPARQL Update `PATCH` that does either is refused like any other invalid patch. So
+(`422`) is one whose `solid:where` takes too much searching for the size of the document and the
+patch, or whose variables copy far more text than the document holds. On a SPARQL Update `PATCH`, a
+`PREFIX` or `BASE` line holds nothing else.
+
 N-Triples and N-Quads are read formats only. A PUT or POST body sent with
 either media type is stored as an opaque non-RDF resource, not parsed as RDF,
 and PATCH refuses them with 415. A resource is one default graph, so its
@@ -814,12 +855,14 @@ GET/HEAD support. The SPARQL service and root GET/HEAD discovery link appear onl
 with `sparql-endpoint`, independent of the requester's readable resources.
 
 LWS serves its CID description at `/` with `Accept: application/lws+cid`, preserving
-its verification key and validators. It includes the storage-description service,
-protocol conformance URI, JSON Patch formats and recursive deletion; `MoveResource`
+its verification key and validators. It includes the protocol conformance URI, one
+`PatchSupport` per JSON media type and recursive deletion; `MoveResource`
 is absent; changing `up` through a linkset edit or a content replacement with
 `Prefer: set-linkset` gets `409 Conflict`.
-Notification subscription types come from the catalog (currently webhooks).
-Draft extension terms use an inline context.
+Notification subscription types come from the catalog (webhook, SSE and WebSocket).
+Draft extension terms use the `https://jeswr.org/ns/solid-sd/context/v1` context,
+listed after the CID and LWS contexts. Both modes follow the Solid Storage Service
+Description draft's shapes.
 See [catalog entries and embedding](references/service-description.md) for the
 RDF terms, media maps and the `describe::ServiceCatalog` registration API.
 

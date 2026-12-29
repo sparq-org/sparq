@@ -2427,3 +2427,212 @@ async fn subtree_parent_date_survives_reopen_at_full_quota() {
         );
     }
 }
+
+/// A saved store with `count` unrelated resource graphs, each naming its own bytes.
+fn with_unrelated_graphs(count: usize) -> Directory {
+    let mut data = String::new();
+    for i in 0..count {
+        data.push_str(&format!(
+            "<{}> <{}> \"unrelated-{i}\" <https://pod.example/other/r{i}> .\n",
+            sparql::s_record(),
+            sparql::p_blob_key(),
+        ));
+    }
+    Directory::saved(&Graph::load_dataset(&data, "nquads").unwrap())
+}
+
+/// The name lookups (`sparq_core::take_named_lookups`) and named-graph forks of one job.
+#[cfg(debug_assertions)]
+async fn lookups_and_forks<F>(client: &EmbeddedSparqClient, job: F) -> (usize, usize)
+where
+    F: std::future::Future<Output = ()>,
+{
+    client
+        .dispatch(|_| {
+            sparq_core::take_named_lookups();
+            NAMED_GRAPH_FORKS.with(|count| count.set(0));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    job.await;
+    client
+        .dispatch(|_| {
+            Ok((
+                sparq_core::take_named_lookups(),
+                NAMED_GRAPH_FORKS.with(|count| count.replace(0)),
+            ))
+        })
+        .await
+        .unwrap()
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn durable_single_resource_commits_look_up_only_the_graphs_they_name() {
+    let mut work = Vec::new();
+    for size in [256, 2048] {
+        let dir = with_unrelated_graphs(size);
+        let client = dir.open();
+        let existing = format!("https://pod.example/other/r{}", size / 2);
+        let fresh = "https://pod.example/other/fresh";
+        let update = lookups_and_forks(&client, async {
+            client.put_meta(&existing, meta("updated")).await.unwrap();
+        })
+        .await;
+        let create = lookups_and_forks(&client, async {
+            client.put_meta(fresh, meta("created")).await.unwrap();
+        })
+        .await;
+        let delete = lookups_and_forks(&client, async {
+            client.delete_meta(&existing).await.unwrap();
+        })
+        .await;
+        assert!(update.0 > 0, "the update resolves its graph by name");
+        for (lookups, forks) in [update, create, delete] {
+            assert!(lookups <= 32, "{lookups} name lookups in a store of {size}");
+            assert!(forks <= 1, "{forks} graphs forked in a store of {size}");
+        }
+        work.push([update, create, delete].map(|(_, forks)| forks));
+        drop(client);
+        let reopened = dir.open();
+        assert_eq!(reopened.get_meta(fresh).await.unwrap(), meta("created"));
+        assert!(matches!(
+            reopened.get_meta(&existing).await,
+            Err(SparqError::NotFound)
+        ));
+    }
+    assert_eq!(work[0], work[1], "forks do not depend on the store size");
+}
+
+#[tokio::test]
+async fn a_durable_purge_forks_only_its_graphs_and_keeps_referenced_bytes() {
+    use crate::store::history::{HistoryConfig, Subtree, SubtreeOp, TrashFields};
+    use bytes::Bytes;
+    const ROOT: &str = "https://pod.example/";
+    const HOLD: &str = "urn:x-sparq-lws:held/purge/hold";
+    const SHADOWED: &str = "urn:x-sparq-lws:held/purge/shadowed";
+    let open = |dir: &Directory, blob| {
+        CompositeStore::new(dir.open(), blob)
+            .with_history(HistoryConfig {
+                versions: true,
+                trash: true,
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    let mut forks = Vec::new();
+    for size in [64, 512] {
+        let dir = with_unrelated_graphs(size);
+        let store = open(&dir, InMemoryBlobStore::new());
+        store
+            .write(ROOT, Bytes::new(), "text/turtle")
+            .await
+            .unwrap();
+        store
+            .create_in_container(ROOT, PARENT, Bytes::new(), "application/lws+json")
+            .await
+            .unwrap();
+        store
+            .create_in_container(PARENT, CHILD, Bytes::from_static(b"first"), "text/plain")
+            .await
+            .unwrap();
+        for body in ["middle", "last"] {
+            store
+                .write(CHILD, Bytes::from_static(body.as_bytes()), "text/plain")
+                .await
+                .unwrap();
+        }
+        let versions = store.versions(Some(CHILD)).await.unwrap();
+        let held = [0, 1].map(|i| versions[i].meta.blob_key.clone());
+        // One hold names the first version's bytes; the other graph is named twice and only its
+        // second slot names the second version's bytes. Neither may be reclaimed.
+        let hold = sparql::update_put_meta(HOLD, "text/plain", &held[0], "\"h\"", None).unwrap();
+        let shadow =
+            sparql::update_put_meta(SHADOWED, "text/plain", "unrelated", "\"s\"", None).unwrap();
+        store
+            .sparq
+            .dispatch(move |graph| {
+                commit(graph, &hold, "hold")?;
+                commit(graph, &shadow, "shadow")
+            })
+            .await
+            .unwrap();
+        let trashed = Subtree::capture(
+            &store,
+            ROOT,
+            &[CHILD.into(), PARENT.into()],
+            TrashFields {
+                original: PARENT.into(),
+                trashed_at: std::time::UNIX_EPOCH,
+                deleted_by: None,
+                deleter_could_read: false,
+            },
+        )
+        .await
+        .unwrap();
+        store
+            .change_subtree(&trashed, SubtreeOp::Trash)
+            .await
+            .unwrap();
+        let CompositeStore { sparq, blob, .. } = store;
+        drop(sparq);
+        let mut dataset = Graph::open(&dir.0).unwrap().fork();
+        let second = format!(
+            "<{}> <{}> {} .",
+            sparql::s_record(),
+            sparql::p_blob_key(),
+            sparql::literal(&held[1])
+        );
+        dataset
+            .add_named(
+                oxrdf::NamedNode::new(SHADOWED).unwrap().into(),
+                Graph::load_str(&second, "ntriples").unwrap(),
+            )
+            .unwrap();
+        let dir = Directory::saved(&dataset);
+        drop(dataset);
+        let store = open(&dir, Arc::try_unwrap(blob).ok().unwrap());
+        let keys = store.sparq.referenced_blob_keys().await.unwrap();
+        assert!(held.iter().all(|key| keys.contains(key)));
+        let tree = Subtree::retained(&store, store.trash_entries().await.unwrap().remove(0))
+            .await
+            .unwrap();
+        store
+            .sparq
+            .dispatch(|_| {
+                NAMED_GRAPH_FORKS.with(|count| count.set(0));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // Stop at commit, before the caller starts any blob deletion.
+        let retired = store
+            .sparq
+            .change_subtree(&tree, SubtreeOp::Purge)
+            .await
+            .unwrap();
+        forks.push(
+            store
+                .sparq
+                .dispatch(|_| Ok(NAMED_GRAPH_FORKS.with(|count| count.replace(0))))
+                .await
+                .unwrap(),
+        );
+        assert!(
+            held.iter().all(|key| retired.contains(key)),
+            "the purge retires held bytes too"
+        );
+        let CompositeStore { sparq, .. } = store;
+        drop(sparq);
+        let reopened = dir.open();
+        let live = reopened.referenced_blob_keys().await.unwrap();
+        assert!(held.iter().all(|key| live.contains(key)));
+        let pending: std::collections::HashSet<_> =
+            reopened.reclaiming().await.unwrap().into_iter().collect();
+        assert!(!pending.is_empty());
+        assert_eq!(pending, keys.difference(&live).cloned().collect());
+    }
+    assert!(forks[0] > 0 && forks[0] < 64, "{forks:?}");
+    assert_eq!(forks[0], forks[1], "a purge forks only the graphs it names");
+}

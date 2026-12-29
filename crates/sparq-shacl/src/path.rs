@@ -1,12 +1,21 @@
 //! SHACL property paths: the parsed form, evaluation by direct graph walks, and
 //! serialisation back to a Turtle path expression for validation reports.
 
-use crate::view::{dedup, dedup_ids, GraphView, RDF_FIRST};
+use crate::expansion::MAX_DEPTH;
+use crate::view::{dedup, dedup_ids, GraphView, PredicateRanges, RDF_FIRST};
 use oxrdf::Term;
 use rustc_hash::FxHashSet;
 use sparq_core::dict::Id;
 
 const SH: &str = "http://www.w3.org/ns/shacl#";
+
+fn reserve(parts: usize) -> Result<(), String> {
+    if crate::expansion::take(parts) {
+        Ok(())
+    } else {
+        Err("path expression repeats its nodes too often".into())
+    }
+}
 
 /// A SHACL property path (sh:path), structurally faithful to the shapes graph so
 /// reports can serialise the same expression back out.
@@ -23,9 +32,12 @@ pub enum Path {
 }
 
 impl Path {
-    /// Parses a path expression rooted at `node` in a shapes graph.
+    /// Parses a path expression rooted at `node` in a shapes graph. Fails when
+    /// the expression nests more than 64 levels, or when nodes with several
+    /// referrers make it much larger than the graph.
     pub fn parse(g: &GraphView, node: &Term) -> Result<Path, String> {
-        Self::parse_guarded(g, node, &mut FxHashSet::default())
+        let mut seen = FxHashSet::default();
+        crate::expansion::shared(g, || Self::parse_guarded(g, node, &mut seen))
     }
 
     fn parse_guarded(
@@ -43,7 +55,12 @@ impl Path {
                 if !seen.insert(node.clone()) {
                     return Err("cyclic path expression".into());
                 }
-                let parsed = Self::parse_blank(g, node, seen);
+                let parsed = if seen.len() > MAX_DEPTH {
+                    crate::expansion::exceed();
+                    Err(format!("path expression deeper than {MAX_DEPTH} levels"))
+                } else {
+                    Self::parse_blank(g, node, seen)
+                };
                 seen.remove(node);
                 parsed
             }
@@ -53,18 +70,27 @@ impl Path {
         }
     }
 
+    fn parse_members(
+        g: &GraphView,
+        items: &[Term],
+        seen: &mut FxHashSet<Term>,
+    ) -> Result<Vec<Path>, String> {
+        reserve(items.len())?;
+        items
+            .iter()
+            .map(|i| Self::parse_guarded(g, i, seen))
+            .collect()
+    }
+
     fn parse_blank(g: &GraphView, node: &Term, seen: &mut FxHashSet<Term>) -> Result<Path, String> {
+        reserve(1)?;
         // An rdf:list head is a sequence path.
         if g.object(node, RDF_FIRST).is_some() {
             let items = g.list(node);
             if items.len() < 2 {
                 return Err("sequence path with fewer than two members".into());
             }
-            let parts = items
-                .iter()
-                .map(|i| Self::parse_guarded(g, i, seen))
-                .collect::<Result<Vec<_>, _>>()?;
-            return Ok(Path::Sequence(parts));
+            return Ok(Path::Sequence(Self::parse_members(g, &items, seen)?));
         }
         if let Some(p) = g.object(node, &format!("{SH}inversePath")) {
             return Ok(Path::Inverse(Box::new(Self::parse_guarded(g, &p, seen)?)));
@@ -74,11 +100,7 @@ impl Path {
             if items.len() < 2 {
                 return Err("alternative path with fewer than two members".into());
             }
-            let parts = items
-                .iter()
-                .map(|i| Self::parse_guarded(g, i, seen))
-                .collect::<Result<Vec<_>, _>>()?;
-            return Ok(Path::Alternative(parts));
+            return Ok(Path::Alternative(Self::parse_members(g, &items, seen)?));
         }
         if let Some(p) = g.object(node, &format!("{SH}zeroOrMorePath")) {
             return Ok(Path::ZeroOrMore(Box::new(Self::parse_guarded(
@@ -234,22 +256,16 @@ pub(crate) enum PathIds {
 impl PathIds {
     /// The value-node ids reachable from `start` along this path (a set, in
     /// discovery order) — the id twin of [`Path::values`].
-    pub(crate) fn values_ids(&self, g: &GraphView, start: Id) -> Vec<Id> {
+    pub(crate) fn values_ids(&self, g: &mut PredicateRanges, start: Id) -> Vec<Id> {
         self.step_ids(g, start, true)
     }
 
     /// One application of the path from `node` — the id twin of [`Path::step`].
-    fn step_ids(&self, g: &GraphView, node: Id, forward: bool) -> Vec<Id> {
+    fn step_ids(&self, g: &mut PredicateRanges, node: Id, forward: bool) -> Vec<Id> {
         match self {
             PathIds::Predicate(p) => match p {
                 None => Vec::new(),
-                Some(p) => {
-                    if forward {
-                        g.objects_ids(node, *p)
-                    } else {
-                        g.subjects_ids(*p, node)
-                    }
-                }
+                Some(p) => g.neighbors(node, *p, forward).collect(),
             },
             PathIds::Inverse(inner) => inner.step_ids(g, node, !forward),
             PathIds::Sequence(parts) => {
@@ -280,7 +296,13 @@ impl PathIds {
 }
 
 /// Breadth-first reachability closure over ids — the id twin of [`closure`].
-fn closure_ids(g: &GraphView, start: Id, inner: &PathIds, forward: bool, reflexive: bool) -> Vec<Id> {
+fn closure_ids(
+    g: &mut PredicateRanges,
+    start: Id,
+    inner: &PathIds,
+    forward: bool,
+    reflexive: bool,
+) -> Vec<Id> {
     let mut seen: FxHashSet<Id> = FxHashSet::default();
     let mut out: Vec<Id> = Vec::new();
     let mut queue: Vec<Id> = vec![start];
@@ -821,7 +843,7 @@ mod tests {
                 let by_terms = path.values(&view, &start_term);
                 let start_id = view.id_of(&start_term).expect("start interned");
                 let by_ids: Vec<Term> = compiled
-                    .values_ids(&view, start_id)
+                    .values_ids(&mut PredicateRanges::new(&g, 0), start_id)
                     .into_iter()
                     .map(|id| view.term_of(id))
                     .collect();

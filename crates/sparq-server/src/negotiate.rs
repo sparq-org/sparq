@@ -90,50 +90,17 @@ pub fn negotiate_graph(accept: Option<&str>) -> GraphFormat {
 /// `Err(`[`NotAcceptable`]`)` when the header is PRESENT and non-empty but names no supported
 /// RDF media type and no wildcard, which the HTTP layer maps to `406 Not Acceptable`.
 pub fn negotiate_graph_or_406(accept: Option<&str>) -> Result<GraphFormat, NotAcceptable> {
-    let accept = match accept {
-        // Absent or empty `Accept` → the N-Triples default is permitted (never a 406).
-        Some(a) if !a.trim().is_empty() => a,
-        _ => return Ok(GraphFormat::NTriples),
-    };
-    let mut best: Option<(GraphFormat, f32, usize)> = None;
-    for (media, q) in media_ranges(accept) {
-        let (fmt, spec) = match media.as_str() {
-            "application/n-triples" => (Some(GraphFormat::NTriples), 2),
-            "text/turtle" => (Some(GraphFormat::Turtle), 2),
-            // sq-rt6v: RDF/XML (and the older `application/xml`/`text/xml` aliases
-            // some clients send for RDF/XML — kept lower-specificity so an exact match wins).
-            "application/rdf+xml" => (Some(GraphFormat::RdfXml), 2),
-            "application/xml" | "text/xml" => (Some(GraphFormat::RdfXml), 1),
-            // sq-oy1f.1: JSON-LD, OPT-IN behind the `jsonld` feature. When the
-            // feature is off this arm is compiled out, so `application/ld+json` matches no arm
-            // and falls through to the default (N-Triples) like any unsupported type.
-            #[cfg(feature = "jsonld")]
-            "application/ld+json" => (Some(GraphFormat::JsonLd), 2),
-            "*/*" => (Some(GraphFormat::NTriples), 0),
-            _ => (None, 0),
-        };
-        if let Some(fmt) = fmt {
-            if q <= 0.0 {
-                continue; // q=0 explicitly rejects
-            }
-            let better = match best {
-                None => true,
-                Some((_, bq, bspec)) => q > bq || (q == bq && spec > bspec),
-            };
-            if better {
-                best = Some((fmt, q, spec));
-            }
-        }
-    }
-    // A present, non-empty `Accept` that matched no supported RDF range (and no wildcard) is
-    // unsatisfiable → 406, exactly as Oxigraph does for a CONSTRUCT/DESCRIBE result.
-    best.map(|(f, _, _)| f).ok_or(NotAcceptable)
-}
-
-/// Splits an `Accept` header into (lowercased media range, q-value) pairs, by the grammar every
-/// sparq HTTP surface shares ([`sparq_core::accept`]).
-fn media_ranges(accept: &str) -> impl Iterator<Item = (String, f32)> + '_ {
-    sparq_core::accept::media_ranges(accept).map(|r| (r.essence, r.q))
+    choose_format(accept, GraphFormat::NTriples, |media| match media {
+        "application/n-triples" => Some((GraphFormat::NTriples, 2)),
+        "text/turtle" => Some((GraphFormat::Turtle, 2)),
+        "application/rdf+xml" => Some((GraphFormat::RdfXml, 2)),
+        // Prefer an exact match over the older RDF/XML aliases at equal weight.
+        "application/xml" | "text/xml" => Some((GraphFormat::RdfXml, 1)),
+        #[cfg(feature = "jsonld")]
+        "application/ld+json" => Some((GraphFormat::JsonLd, 2)),
+        "*/*" => Some((GraphFormat::NTriples, 0)),
+        _ => None,
+    })
 }
 
 /// A present-but-unsatisfiable `Accept` header — the HTTP layer maps this to `406 Not
@@ -169,46 +136,99 @@ pub fn negotiate(accept: Option<&str>) -> Format {
 /// the only difference is that a present-but-unsatisfiable header is reported as an error
 /// instead of silently falling back to JSON.
 pub fn negotiate_or_406(accept: Option<&str>) -> Result<Format, NotAcceptable> {
-    let accept = match accept {
-        // Absent or empty `Accept` → the JSON default is permitted (never a 406).
-        Some(a) if !a.trim().is_empty() => a,
-        _ => return Ok(Format::Json),
-    };
+    choose_format(accept, Format::Json, |media| match media {
+        "application/sparql-results+json" | "application/json" => Some((Format::Json, 2)),
+        "application/sparql-results+xml" | "application/xml" | "text/xml" => Some((Format::Xml, 2)),
+        "text/csv" => Some((Format::Csv, 2)),
+        "text/tab-separated-values" => Some((Format::Tsv, 2)),
+        "*/*" => Some((Format::Json, 0)),
+        _ => None,
+    })
+}
 
-    let mut best: Option<(Format, f32, usize)> = None; // (format, q, specificity)
-    for (media, q) in media_ranges(accept) {
-        // specificity: an exact supported type beats a wildcard at equal q; the first
-        // listed wins remaining ties (the `better` test below keeps the earlier match).
-        let (fmt, spec) = match media.as_str() {
-            "application/sparql-results+json" | "application/json" => (Some(Format::Json), 2),
-            "application/sparql-results+xml" | "application/xml" | "text/xml" => (Some(Format::Xml), 2),
-            "text/csv" => (Some(Format::Csv), 2),
-            "text/tab-separated-values" => (Some(Format::Tsv), 2),
-            "*/*" => (Some(Format::Json), 0),
-            _ => (None, 0),
+#[cfg(test)]
+thread_local! {
+    static RANGE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn choose_format<F>(
+    accept: Option<&str>,
+    default: F,
+    lookup: impl Fn(&str) -> Option<(F, u8)>,
+) -> Result<F, NotAcceptable> {
+    let accept = accept.unwrap_or_default();
+    let trimmed = accept.trim();
+    if trimmed.is_empty() {
+        return Ok(default);
+    }
+    // An exact match of the entire header is a single range with implicit
+    // weight one. Lists, parameters and case folding need the shared grammar.
+    if let Some((format, _)) = lookup(trimmed) {
+        return Ok(format);
+    }
+
+    #[cfg(test)]
+    RANGE_PARSES.set(RANGE_PARSES.get() + 1);
+    let mut best = None;
+    for range in sparq_core::accept::media_ranges(accept) {
+        if range.q <= 0.0 {
+            continue;
+        }
+        let Some((format, specificity)) = lookup(&range.essence) else {
+            continue;
         };
-        if let Some(fmt) = fmt {
-            if q <= 0.0 {
-                continue; // q=0 explicitly rejects
-            }
-            let better = match best {
-                None => true,
-                Some((_, bq, bspec)) => q > bq || (q == bq && spec > bspec),
-            };
-            if better {
-                best = Some((fmt, q, spec));
-            }
+        // Keep the earlier range on a tie in both weight and specificity.
+        let rank = (range.q, specificity);
+        if best.as_ref().is_none_or(|&(_, current)| rank > current) {
+            best = Some((format, rank));
         }
     }
-    // A present, non-empty `Accept` that matched no supported range (and no wildcard) is
-    // unsatisfiable → 406, exactly as Oxigraph does. `q=0` on a matched type counts as a
-    // rejection, not a match, so `Accept: application/sparql-results+json;q=0` is also a 406.
-    best.map(|(f, _, _)| f).ok_or(NotAcceptable)
+    best.map(|(format, _)| format).ok_or(NotAcceptable)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_ranges_match_explicit_weights_without_parsing() {
+        fn check<F: std::fmt::Debug + Eq>(
+            negotiate: fn(Option<&str>) -> Result<F, NotAcceptable>,
+            media: &str,
+        ) {
+            let bare = format!(" \t{media} ");
+            let refused = format!("{media};q=0");
+            assert_eq!(negotiate(Some(&refused)), Err(NotAcceptable), "{refused}");
+
+            let weighted = format!("{media};q=1");
+            RANGE_PARSES.set(0);
+            let expected = negotiate(Some(&weighted));
+            assert_eq!(RANGE_PARSES.get(), 1, "{weighted}");
+
+            RANGE_PARSES.set(0);
+            assert_eq!(negotiate(Some(&bare)), expected, "{bare}");
+            // Unsupported types also take the full path, including disabled formats.
+            assert_eq!(RANGE_PARSES.get(), usize::from(expected.is_err()), "{bare}");
+        }
+
+        for media in [
+            "application/sparql-results+json",
+            "application/json",
+            "application/sparql-results+xml",
+            "application/xml",
+            "text/xml",
+            "text/csv",
+            "text/tab-separated-values",
+            "application/n-triples",
+            "text/turtle",
+            "application/rdf+xml",
+            "application/ld+json",
+            "*/*",
+        ] {
+            check(negotiate_or_406, media);
+            check(negotiate_graph_or_406, media);
+        }
+    }
 
     #[test]
     fn defaults_to_json() {
@@ -271,6 +291,16 @@ mod tests {
     #[test]
     fn exact_beats_wildcard() {
         assert_eq!(negotiate(Some("text/csv, */*")), Format::Csv);
+    }
+
+    #[test]
+    fn equal_ranges_keep_the_first_listed() {
+        // Same weight and specificity: the earlier range wins.
+        assert_eq!(negotiate(Some("text/csv, application/json")), Format::Csv);
+        assert_eq!(
+            negotiate_graph(Some("application/xml, text/turtle")),
+            GraphFormat::Turtle
+        );
     }
 
     // sq-406acc: the Oxigraph-parity strict negotiator. An ABSENT / empty / `*/*`

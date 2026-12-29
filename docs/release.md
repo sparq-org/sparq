@@ -139,6 +139,19 @@ Add a `## [X.Y.Z] - YYYY-MM-DD` section to `CHANGELOG.md` (Keep-a-Changelog form
 Added / Changed / Fixed / Removed). Performance claims go in only with a pointer to the
 measurement (e.g. `bench/qlever-baselines.md`). Add the compare/tag link at the bottom.
 
+### v0.1.10
+
+Same pipeline as v0.1.9, outside the 24-hour interval. The Python source package needs the
+patched vendored crates, so check that the sdist build is green before dispatching
+`publish.yml`. npm has no 0.1.9, so publish all three npm packages again.
+
+### v0.1.9
+
+Same pipeline as v0.1.8, well outside the 24-hour interval, so no cadence exception. Confirm
+the `npm ci with the publish npm` step in `js.yml` is green on the version PR's head. After the
+tag's `release.yml` run, dispatch `publish.yml` at the tag for the three npm packages and
+PyPI; `publish_solid_server_native` stays off.
+
 ### v0.1.8
 
 Same pipeline as v0.1.7. Before merging the version PR, confirm the `npm ci with the
@@ -161,7 +174,7 @@ mode only), and crates.io still waits on the §4 bootstrap.
 The v0.1.7 `@sparq-org/sparq` npm publish failed at `npm ci` (solid-server,
 eyereasoner-compat and PyPI did publish): npm 11 refused the lock because the solid-server
 manifest pinned native packages that were not on npm. v0.1.8 carries the fix (pins are
-added at publish time by `native/pin.mjs`) and the `npm ci with the publish npm` job in
+added at publish time by `native/pin.mjs`) and the `npm ci with the publish npm` step in
 `js.yml`, which runs on every version PR; check it is green before merging, since only
 `ci-fast` is required.
 
@@ -236,7 +249,7 @@ git push origin vX.Y.Z
 
 Pushing the tag triggers `.github/workflows/release.yml`:
 
-0. **source identity and publish-cadence guards** — `setup` first runs
+0. **source identity, publish-cadence and green-main guards** — `setup` first runs
    `scripts/check-release-source.py`: the workflow must run at the exact existing release
    tag, the tag must resolve to the workflow/checkout commit, and manifest versions must
    match. A branch dispatch naming an older tag refuses before any build or publication.
@@ -251,6 +264,66 @@ Pushing the tag triggers `.github/workflows/release.yml`:
    published assets or reuse registry versions. The npm, PyPI, GitHub Release, and GHCR
    paths also re-read the remote tag immediately before their irreversible write and refuse
    if it no longer identifies the workflow commit.
+
+   Last in `setup`, `python3 scripts/main_health.py --commit "$GITHUB_SHA"` requires the full
+   post-merge suites to be **green at the release commit**. Only `ci-fast` gates a merge, so
+   the heavy suites (`zk-toolchain`, `zk-exact-evaluator`, `gui`, `js`, the site and
+   conformance lanes, and the rest of its `SUITES` list) run on the push to `main`; this is
+   the last place they can still be insisted on.
+
+   **The rule is deliberately blunt: each suite needs a passing run whose `head_sha` IS that
+   commit** — this repository's own run, started by `push`, `schedule` or `workflow_dispatch`,
+   on any branch. There is no ancestry, no path-filter reasoning and no "an earlier run covers
+   it". The subtler version could not be satisfied from the outside: when a version commit's
+   run was replaced, failed or never started, nothing anyone could do made that commit green,
+   because every remedy runs on a later commit. A run can always be put on an exact commit, so
+   this rule can always be met, and the script prints the commands that meet it. It **fails
+   closed**: red, no run at all, a run still going, a cancelled run and an unreadable listing
+   all refuse. When a commit has several runs of a suite, the newest decides.
+
+   A pass is not proof that everything in a suite worked: `site-visual`, `site-e2e-hero`, the
+   macOS rows and desktop end-to-end job of `gui`, and the scores of `notation3tests` are
+   advisory, so their failures open an issue but do not hold a release.
+
+   **Expect it to refuse the first time, and that is not a fault.** The version commit lands
+   on `main` and the tag job starts within seconds, while the suites it asks about take
+   far longer; on that first pass nothing is red and several suites simply have no answer
+   yet. The gate prints one of four things, and each names its own next step:
+
+   - `NOT READY YET … Still running, or unreadable` — wait, then run the tag job again with
+     the `gh api -X POST repos/<owner>/<repo>/actions/runs/<run id>/rerun-failed-jobs` it
+     prints, with this run's own id already filled in. Nothing retries on its own.
+   - `NOT READY YET … No runner ever took a job of these` — a job nobody picked up (a
+     capacity shortage or a runner image the hosted pool no longer offers). GitHub records
+     that as `cancelled`, so it is **not** a verdict on the commit and no fix is owed; start
+     those jobs again with the `…/rerun-failed-jobs` call printed beside each run, which
+     takes `cancelled` jobs too and leaves finished ones alone. This is how the v0.1.10
+     release run ended. Never use the whole-run `…/rerun` on a release run: it pushes the
+     container image again.
+   - `NOT READY YET … No verdict on this commit and none on its way` — the suite never ran
+     there, or its waiting run was replaced by a later merge's. Waiting will not help. The gate
+     prints the dispatch commands, including, when `main` has moved on, the branch to point at
+     the commit and the call that deletes it afterwards. Every suite accepts a
+     `workflow_dispatch` and runs in full on it, none can publish or deploy, and the branch
+     gets its own concurrency group, so dispatching there disturbs nothing on `main`.
+   - `RED AT THIS COMMIT` — a suite genuinely failed. **Land a new version commit carrying
+     the fix and release that one.** Re-run the suite instead only when the failure was not
+     this commit's fault (an infrastructure failure, a flake, a timeout with no cause in the
+     diff); the gate prints that call too.
+
+   The same check runs in `release-plz.yml` **before** the tag is created and before that job
+   detaches to the tag target, so the refusal usually happens before a tag exists at all.
+   There it carries `--release-plz`, which exits 0 with one line of explanation when
+   `v<version>` is already tagged — that job runs on every push to `main`, and between
+   versions there is nothing to release. Run `python3 scripts/main_health.py` with no
+   arguments to see the current state of `main` and, when a suite is red, the merges since it
+   last passed.
+
+   **After a version PR merges, the whole procedure is:** watch the suites on the version
+   commit; run `python3 scripts/main_health.py --commit <version commit>` to see where they
+   stand; do what the one refusal it prints says — wait, re-run, or dispatch; then re-run
+   `release-plz.yml`'s tag job. When every suite has a passing run on that commit, the tag is
+   created and `release.yml` takes over, re-checking the same rule at the tag.
 1. **package** — builds `sparq-cli` for every hardware tier (same matrix as `dist.yml`:
    arm64/x64 darwin, x86-64 baseline/v2/v3/v4 + arm64 Linux, x64/arm64 Windows) and packages
    each as `sparq-cli-vX.Y.Z-<tier>.tar.gz` (`.zip` on Windows) containing the binary,
@@ -428,8 +501,8 @@ python3 scripts/publish-strip.py --with-vendored   # strip + make the fork a mem
 cargo publish --workspace --dry-run --allow-dirty  # all 13 must package + verify
 
 cargo publish --allow-dirty -p sparq-spargebra
-cargo publish --allow-dirty -p sparq-core
 cargo publish --allow-dirty -p sparq-jsonld
+cargo publish --allow-dirty -p sparq-core
 cargo publish --allow-dirty -p sparq-engine-serialize
 cargo publish --allow-dirty -p sparq-engine-service
 cargo publish --allow-dirty -p sparq-hdt
@@ -495,7 +568,7 @@ docker run --rm -p 3030:3030 -v "$PWD/data:/data:ro" sparq-server --format turtl
 curl 'http://localhost:3030/sparql?query=SELECT%20*%20WHERE%20%7B%3Fs%20%3Fp%20%3Fo%7D%20LIMIT%201'
 ```
 
-Image: multi-stage (`rust:1.87-slim-bookworm` builder → distroless `cc-debian12:nonroot`
+Image: multi-stage (`rust:1.87-slim-bookworm` builder → distroless `cc-debian13:nonroot`
 runtime), `--locked` release build, binds `0.0.0.0:3030` (flags appended as CMD args
 override the entrypoint defaults — the server's arg parser is last-wins).
 
@@ -567,7 +640,10 @@ The bare `sparq` distribution name is taken (see §0a), so `[project].name` is `
 
 [`publish.yml`](../.github/workflows/publish.yml) builds manylinux x86_64/aarch64,
 macOS arm64/x64, and Windows x64 wheels plus an sdist, then publishes through PyPI OIDC
-Trusted Publishing with native PEP-740 attestations. The only remaining prerequisite is
+Trusted Publishing with native PEP-740 attestations. The upload waits for the sdist, so
+`python.yml` builds and installs it on pull requests too. The sdist carries `vendor/`
+except `vendor/zk-sdk`, so a new `[patch.crates-io]` entry in the root `Cargo.toml` needs
+nothing more if its crate lives elsewhere in `vendor/`. The only remaining prerequisite is
 the pending publisher registration in §8b; no manual PyPI bootstrap upload is needed.
 
 <!-- [OPUS-4.8] sq-v286.11 (maintainer #758): CI publishing via OIDC trusted publishing. -->

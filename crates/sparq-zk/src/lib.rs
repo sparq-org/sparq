@@ -76,6 +76,8 @@ pub mod dual_leaf;
 pub mod dual_leaf_boolean;
 pub mod encode;
 pub mod field;
+/// Stateful hash-based (LMS-shaped) issuer signatures over Poseidon2.
+pub mod hbs;
 pub mod ingest;
 // sq-we9vs: dual-leaf `xsd:dateTime`/`xsd:date` host encoders — the
 // §13 signed scaled-epoch, Z-only, fail-closed lanes (same feature gate, same

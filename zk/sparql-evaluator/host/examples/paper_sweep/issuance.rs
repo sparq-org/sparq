@@ -102,7 +102,11 @@ fn issue_staged(
         (canonical(document), canonical(config))
     });
     let (issued_document, issued_config, message) = match suite {
-        Cryptosuite::EcdsaRdfc2019 | Cryptosuite::Mldsa44Rdfc2024 => {
+        Cryptosuite::EcdsaRdfc2019
+        | Cryptosuite::Mldsa44Rdfc2024
+        | Cryptosuite::VcJwtEs256
+        | Cryptosuite::EcdsaSd2023
+        | Cryptosuite::Bbs2023 => {
             unreachable!("this measurement uses an Ed25519 signer")
         }
         Cryptosuite::EddsaRdfc2022 => stages.run(Stage::Prepare, || {

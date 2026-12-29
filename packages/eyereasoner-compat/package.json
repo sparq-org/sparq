@@ -1,6 +1,6 @@
 {
   "name": "@sparq-org/eyereasoner-compat",
-  "version": "0.1.8",
+  "version": "0.1.10",
   "description": "Drop-in migration package for eye-js (eyereasoner): the same n3reasoner API, backed by sparq's native Notation3 forward-chaining reasoner compiled to WebAssembly. Lighter browser payload, no SWI-Prolog.",
   "license": "MIT",
   "repository": {
@@ -39,7 +39,8 @@
     "build:wasm": "wasm-pack build ../../crates/sparq-reason-wasm --target web --release --out-dir pkg-eyereasoner-compat && npm run _copy:wasm",
     "build:ts": "tsc",
     "build:iife": "node scripts/build-iife.mjs",
-    "build": "npm run build:wasm && npm run build:ts && npm run build:iife",
+    "build:js": "npm run build:ts && npm run build:iife",
+    "build": "npm run build:wasm && npm run build:js",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.mjs",
     "check:package": "node guardrails/check-package.mjs",

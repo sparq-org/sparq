@@ -164,9 +164,10 @@ test('full-text-style matching via plain SPARQL string functions', async () => {
   assert.equal(rows[0].get('s').value, 'http://ex/alice');
   assert.equal(store.queryBoolean('ASK { ?s ?p ?o FILTER(STRSTARTS(STR(?o), "AC")) }'), true); // "ACME"
   assert.equal(store.queryBoolean('ASK { ?s ?p ?o FILTER(CONTAINS(STR(?o), "zzz")) }'), false);
-  // REGEX/REPLACE are deliberately compiled out of the wasm build (the engine's
-  // non-default `regex` cargo feature) to keep the bundle small — pin the error.
-  assert.throws(() => store.queryBoolean('ASK { ?s ?p ?o FILTER(REGEX(STR(?o), "z")) }'), /Regex/);
+  // The published bundle enables the `regex` feature (sparql-functions.test.mjs
+  // covers the full builtin set on both engines).
+  assert.equal(store.queryBoolean('ASK { ?s ?p ?o FILTER(REGEX(STR(?o), "^ali", "i")) }'), true);
+  assert.equal(store.queryBoolean('ASK { ?s ?p ?o FILTER(REGEX(STR(?o), "z")) }'), false);
 });
 
 test('query() dispatches on the query form', async () => {

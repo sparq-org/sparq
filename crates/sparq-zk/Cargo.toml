@@ -105,6 +105,7 @@ vc-bridge = [
     "dep:sha2",
     "dep:serde_json",
     "dep:oxjsonld",
+    "dep:sparq-jsonld",
     "dep:bs58",
 ]
 
@@ -113,8 +114,8 @@ sparq-vc = { path = "../sparq-vc", optional = true }
 # sparq term model / store / engine. The engine dep turns on its non-default
 # `zk` feature (the zk-trace executor seam); that feature only exists inside
 # sparq-zk's own dependency graph.
-sparq-core = { path = "../sparq-core", version = "0.1.8" }
-sparq-engine = { path = "../sparq-engine", version = "0.1.8", features = ["zk"] }
+sparq-core = { path = "../sparq-core", version = "0.1.10" }
+sparq-engine = { path = "../sparq-engine", version = "0.1.10", features = ["zk"] }
 oxrdf = { workspace = true }
 spargebra = { workspace = true }
 
@@ -122,7 +123,7 @@ spargebra = { workspace = true }
 # `sparq-canon` crate (the public canonicalization surface; sq-0qip). It owns
 # the oxrdf 0.3 <-> 0.2 bridge and the rdf-canon dependency, so `sparq-zk`'s
 # `canon` module is now just a re-export.
-sparq-canon = { path = "../sparq-canon", version = "0.1.8" }
+sparq-canon = { path = "../sparq-canon", version = "0.1.10" }
 
 # BN254 scalar field (the Noir `Field`) for Poseidon2.
 # The whole arkworks stack (ark-bn254/ark-ff/ark-ec/ark-serialize/ark-ed-on-bn254/
@@ -150,7 +151,7 @@ oxttl = { workspace = true, optional = true }
 # `include_str!("../../sparq-trust/…")` drift test that broke `cargo package` here. It has
 # no dependencies of its own, so the opt-in build grows by a `const &str` table only and
 # the default build pulls nothing.
-sparq-secprop-vocab = { path = "../sparq-secprop-vocab", version = "0.1.8", optional = true }
+sparq-secprop-vocab = { path = "../sparq-secprop-vocab", version = "0.1.10", optional = true }
 
 # sq-u8a8 (epic sq-toze / from side-channel analysis sq-egx6, gap
 # CR-G5): secret-memory hygiene + constant-time-equality PRIMITIVES for the
@@ -202,6 +203,10 @@ sha2 = { version = "0.10", default-features = false, optional = true }
 #     and major as `sparq-vc`'s.
 serde_json = { version = "1", optional = true }
 oxjsonld = { workspace = true, optional = true }
+#   * sparq-jsonld — only its iterative recursion bound, run on the document and every
+#     supplied context before `oxjsonld` (which recurses per nesting level and per
+#     term-definition link) parses them.
+sparq-jsonld = { path = "../sparq-jsonld", version = "0.1.10", optional = true, default-features = false }
 bs58 = { version = "0.5", default-features = false, features = ["alloc"], optional = true }
 
 # [dev-dependencies] removed: the W3C rdf-canon suite (and its serde_json/sha2

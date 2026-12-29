@@ -2,19 +2,18 @@
 //!
 //! The evidence is the credentials themselves. The holder sends every
 //! credential in the input dataset together with the salt of the dataset
-//! commitment. The verifier checks each Ed25519 or P-256 signature against its
+//! commitment. The verifier checks each issuer proof against its
 //! own key table, builds the input dataset and evaluates the query. It accepts
 //! the presentation only when its own result and dataset commitment equal the
 //! ones the presentation states.
 //!
 //! This is not a zero-knowledge method. The verifier learns every disclosed
-//! credential, including its signature, which is the same in every
-//! presentation and so links them. A verifier lists the `disclosed` signature
+//! credential. Issuer signatures and disclosed data can link presentations.
+//! The selective suites use derived proofs. A verifier lists the `disclosed` signature
 //! mode only when it may see that data.
 //!
-//! The relation is exactly the one the `risc0-authenticated-rdf` v5 guest
-//! proves ([`auth::evaluate`]), run natively by the verifier instead of inside
-//! a zkVM. Both methods therefore compute the same dataset commitment
+//! [`auth::evaluate_disclosed`] shares the authenticated graph mapping with
+//! the private V5 guest ([`auth::evaluate`]). Both methods therefore compute the same dataset commitment
 //! ([`auth::dataset_commitment`]) for the same credentials and salt, so a
 //! verifier-agreed commitment can be answered by either method. The input
 //! commitment of a presentation is that value.
@@ -38,8 +37,8 @@
 //! once.
 //!
 //! Research prototype, not externally audited. The bounded canonical RDF
-//! profile and its limits are those of [`auth`]: no JSON-LD processing, no
-//! credential status, no holder binding and no validity-period check.
+//! profile uses [`auth`], including offline JSON-LD for ES256. Credential
+//! status, holder binding and validity periods are outside this profile.
 
 use serde::{Deserialize, Serialize};
 use sparq_proved_evaluator_model::authenticated_rdf::{
@@ -90,6 +89,21 @@ pub fn decode_proof(bytes: &[u8]) -> Result<DisclosedProof, Rejected> {
 /// What a presentation states: the evaluation result and its input commitment.
 pub type Statement = Journal;
 
+/// Evaluate inside the TEE with private base proofs. Only the statement leaves
+/// the measured program. Public evidence goes through [`present`] instead.
+pub fn evaluate_private(
+    request: &Request,
+    credentials: Vec<SignedCredential>,
+    salt: [u8; 32],
+) -> Result<Statement, Rejected> {
+    admission::admit_request(request)?;
+    admission::admit_sizes(request, &credentials)?;
+    auth::evaluate(&Witness {
+        request: request.clone(),
+        dataset: PrivateCredentials { credentials, salt },
+    })
+}
+
 /// Holder side: evaluates the request over the credentials it is about to
 /// disclose and returns the statement and the proof member.
 ///
@@ -109,12 +123,12 @@ pub fn present(
     salt: [u8; 32],
 ) -> Result<(Statement, DisclosedProof), Rejected> {
     admission::admit_request(request)?;
-    admission::admit_sizes(&credentials)?;
+    admission::admit_sizes(request, &credentials)?;
     let witness = Witness {
         request: request.clone(),
         dataset: PrivateCredentials { credentials, salt },
     };
-    let statement = auth::evaluate(&witness)?;
+    let statement = auth::evaluate_disclosed(&witness)?;
     let proof = DisclosedProof {
         version: METHOD_VERSION,
         credentials: witness.dataset.credentials,
@@ -138,12 +152,12 @@ pub fn reevaluate(request: &Request, proof: &DisclosedProof) -> Result<Statement
         return Err(Rejected("unsupported disclosed proof version"));
     }
     admission::admit_request(request)?;
-    admission::admit_sizes(&proof.credentials)?;
+    admission::admit_sizes(request, &proof.credentials)?;
     let dataset = PrivateCredentials {
         credentials: proof.credentials.clone(),
         salt: proof.salt,
     };
-    let own = auth::evaluate(&Witness {
+    let own = auth::evaluate_disclosed(&Witness {
         request: request.clone(),
         dataset,
     })?;

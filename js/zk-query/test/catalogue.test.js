@@ -42,7 +42,10 @@ test('the refreshed holder requires a fresh request for an indexed SCAN plan', a
   t.mock.method(Date, 'now', () => clock * 1000);
 
   await assert.rejects(prove({ request: old, credentials: [] }), /stored request reconstruction differs/);
-  const fresh = request({ query: old.query, policy: old.policy, nonce: '0a'.repeat(32) });
+  // The catalogue's BGP example widens the quad bound for the three envelope triples.
+  const table = JSON.parse(readFileSync(new URL('../assets/catalogue.json', import.meta.url)));
+  const bounds = table.entries.find(entry => entry.example.name === 'bgp').example.bounds;
+  const fresh = request({ query: old.query, policy: { ...old.policy, bounds }, nonce: '0a'.repeat(32) });
   assert.notEqual(fresh.planHash, old.planHash);
   assert.notEqual(fresh.verificationKey, old.verificationKey);
   assert.equal(JSON.parse(host.hostCall('holder', JSON.stringify({ request: fresh, clock }))).planHash, fresh.planHash);

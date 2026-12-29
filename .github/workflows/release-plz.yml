@@ -133,12 +133,12 @@ jobs:
       - name: Mint the sparq-orchestrator App token (bypasses the PR-creation setting)
         id: app-token
         if: env.ORCHESTRATOR_APP_ID != ''
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.ORCHESTRATOR_APP_ID }}
           private-key: ${{ secrets.ORCHESTRATOR_APP_PRIVATE_KEY }}
       - name: Checkout (full history for changelog generation)
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # release-plz / git-cliff walk the full commit history to build the changelog.
           fetch-depth: 0
@@ -188,7 +188,7 @@ jobs:
       # `release` job below still uses the pinned release-plz/action (no containment needed there).
       - name: Install release-plz + cargo-semver-checks (pinned)
         if: steps.bootstrap.outputs.ready == 'true'
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: release-plz@0.3.160,cargo-semver-checks@0.48
       - name: Run release-plz release-pr (output captured for failure classification)
@@ -329,6 +329,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write  # create + push the v<version> git tag
+      actions: read # scripts/main_health.py reads this repository's workflow runs
+      checks: read # ...and the annotations of their jobs
       # [OPUS-4.8] sq-v286.11 — crates.io TRUSTED-PUBLISHING FLIP (step b of release-plz.toml's
       # `publish` note). UNCOMMENT the next line together with the auth-action step + the
       # CARGO_REGISTRY_TOKEN env below, and set `publish = true` in release-plz.toml:
@@ -346,12 +348,12 @@ jobs:
       - name: Mint the sparq-orchestrator App token (tag push must fire release.yml)
         id: app-token
         if: env.ORCHESTRATOR_APP_ID != ''
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.ORCHESTRATOR_APP_ID }}
           private-key: ${{ secrets.ORCHESTRATOR_APP_PRIVATE_KEY }}
       - name: Checkout (full history for tag detection)
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -359,12 +361,46 @@ jobs:
       # when a later push replaces the version commit's run, HEAD is that later commit and
       # the tag lands past the release (v0.1.6 did). Tag the commit that last changed the
       # workspace `version = "…"` line in the root Cargo.toml instead, whichever push runs.
-      - name: Check out the last workspace-version commit (tag target)
+      - name: Work out the tag target
+        id: target
         run: |
           set -euo pipefail
           target="$(git log -1 --format=%H -G'^version = "' -- Cargo.toml)"
           test -n "$target"
-          git checkout --detach "$target"
+          echo "sha=$target" >> "$GITHUB_OUTPUT"
+          echo "tag target: $(git log -1 --format='%h %s' "$target")"
+      # THE GREEN-MAIN GATE. LOAD-BEARING, and the reason the heavy suites may run after the
+      # merge instead of before it: only `ci-fast` gates a merge, so a release tag is the last
+      # place the full suites can still be insisted on. scripts/main_health.py asks, for EACH
+      # suite, whether there is a PASSING RUN WHOSE head_sha IS the tag target — this
+      # repository's own run, started by push, schedule or workflow_dispatch, on any branch.
+      # No ancestry and no path filters: a run can always be put on an exact commit, and when
+      # one is missing the script prints the commands that put it there. It FAILS CLOSED: red,
+      # no run, a run still going, a cancelled run, an unreadable listing — all exit non-zero.
+      #
+      # IT RUNS HERE, BEFORE THE DETACH, AND ON PURPOSE. The tag target is an older commit
+      # whose tree may not contain this script at all (v0.1.10's does not), so a gate run from
+      # the detached target would be `No such file or directory` — which on this job means no
+      # gate. The commit being JUDGED is passed as an argument; the code doing the judging is
+      # this push's.
+      #
+      # `--release-plz` makes the script exit 0, with a line saying so, when `v<version>` is
+      # already tagged: this job runs on EVERY push to main and there is nothing to release
+      # between versions. That decision lives INSIDE the script, so it cannot be turned into
+      # an `if:` that also skips the gate when a release IS pending.
+      #
+      # DO NOT add an `if:`, do not set `continue-on-error`, and do not append `|| true`.
+      # scripts/tests/test_release_green_main.py parses THIS FILE structurally and fails on
+      # each of those mutations — a substring assertion would not catch `if: false`.
+      - name: "Require green full suites on main at the tag target (fail closed)"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/main_health.py --release-plz --commit "${{ steps.target.outputs.sha }}"
+      # release-plz tags HEAD, so the target is checked out only once the gate has passed.
+      - name: Check out the last workspace-version commit (tag target)
+        run: |
+          set -euo pipefail
+          git checkout --detach "${{ steps.target.outputs.sha }}"
           echo "tag target: $(git log -1 --format='%h %s')"
       - name: Rust (preinstalled stable)
         # [FABLE-5] CI-economy (2026-07-18 directive): the ubuntu runner image
@@ -399,7 +435,7 @@ jobs:
       #
       # The `fetch-depth: 0` checkout above is a PRECONDITION: on a shallow checkout the
       # tag list is not authoritative and the guard refuses rather than guessing.
-      - name: Publish-cadence guard (fail-closed minimum release interval, #1135)
+      - name: "Publish-cadence guard (fail-closed minimum release interval, #1135)"
         run: python3 scripts/release-interval-guard.py --enforce --repo-root .
       # [OPUS-4.8] sq-v286.11 — crates.io TRUSTED-PUBLISHING FLIP (continued). When flipping
       # `publish = true`, release-plz runs `cargo publish` BEFORE tagging and needs a crates.io

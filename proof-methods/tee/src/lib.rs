@@ -15,7 +15,7 @@
 //! The holder sends the request, its credentials and the commitment salt to a
 //! program running in an AWS Nitro Enclave. The program runs the same relation
 //! as `disclosed-reevaluation` and the `risc0-authenticated-rdf` v5 guest
-//! ([`auth::evaluate`]): it checks every `eddsa-rdfc-2022` signature against
+//! ([`auth::evaluate`]): it checks every issuer proof against
 //! the request's key table, builds the input dataset and evaluates the query.
 //! It then asks the Nitro Secure Module for an attestation document whose
 //! `user_data` is the [statement digest](statement_digest) and whose `nonce` is

@@ -160,12 +160,22 @@ def derive_supplier($author):
     elif (($ref | test("^path\\+file://.*/zk/sparql-evaluator/methods/guest-canon#"))
           and (.name | test("^sparq[-_]canon[-_]check[-_]guest$"))) then
       {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
+    # The inputs of an MPC run: the relation, its guest and the statements.
+    elif (($ref | test("^path\\+file://.*/zk/sparql-evaluator/(mpc-input|methods/guest-mpc-input)#"))
+          and (.name | test("^sparq[-_]mpc[-_]input([-_]guest)?$"))) then
+      {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
+    elif (($ref | test("^path\\+file://.*/proof-methods/mpc-input#"))
+          and (.name | test("^sparq[-_]mpc[-_]proved[-_]input$"))) then
+      {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
     # The detached proof-methods workspace and its binary targets.
     elif (($ref | test("^path\\+file://.*/proof-methods/aggregate#"))
           and (.name | test("^sparq[-_]verifiable[-_]aggregate$"))) then
       {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
     elif (($ref | test("^path\\+file://.*/proof-methods/(disclosed|tee)#"))
           and (.name | test("^sparq[-_]vcq[-_](disclosed|tee([-_](enclave|holder|cs))?)$"))) then
+      {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
+    elif (($ref | test("^path\\+file://.*/proof-methods/answers#"))
+          and (.name | test("^sparq[-_]vcq[-_]tee[-_]cs$"))) then
       {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
     elif ($ref | test("^path\\+file://.*/vendor/")) then
       # vendored [patch.crates-io] upstream crate -> crates.io is the supplier-of-record
