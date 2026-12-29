@@ -200,7 +200,7 @@ Every claim here is traced to a file + symbol against the current tree.
   interleaving / any budget) is **test-asserted in-crate only**.
 - **Adaptive RE-planner** — `AdaptiveExecutor` (`fedplan` `adaptive` module, behind the
   `adaptive-replan` feature, bead `sq-7s4z`): the divergence trigger, hysteresis margin,
-  suffix re-ordering, latency weighting, and the commutativity soundness proof. The client
+  suffix re-ordering, latency weighting, and the proof of join commutativity. The client
   *drives* it; it does not re-implement it.
 
 **B. `crates/sparq-engine/src/service.rs` + `eval_service`/`try_bound_join_service` in
@@ -374,7 +374,7 @@ its **REAL observed row count**; an adaptive join-ordering phase then drives fed
 `AdaptiveExecutor` — at each operator boundary it re-invokes the planner on the **unjoined
 remainder** when an observation diverges past `divergence_factor`, adopting the cheaper suffix
 only when it clears the hysteresis margin, **at most once per boundary** (no thrash). The
-re-plan DECISION engine (trigger, hysteresis, suffix re-ordering, soundness proof) lives in
+re-plan DECISION engine (trigger, hysteresis, suffix re-ordering, commutativity argument) lives in
 `sparq-fedplan`'s `AdaptiveExecutor` (bead `sq-7s4z`); the client supplies real observed
 cardinalities and joins the re-ordered suffix with the same `natural_join`. **Re-planning
 changes the plan, never the answer** — the adaptive result is multiset-equal to the static plan

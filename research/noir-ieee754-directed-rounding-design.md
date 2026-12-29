@@ -124,7 +124,7 @@ With a **comptime** `MODE`, the rounding direction is fixed at monomorphisation 
 `sq-3x7dl.1` canonical-decode surface is unchanged in shape. A **runtime** mode parameter
 would be prover-supplied unless explicitly constrained or promoted to a public input, and
 would need its own forge analysis. This is an argument *for* the comptime shape; it is
-**not** a statement that the resulting circuits are sound. The obligation stands: the
+**not** evidence of circuit soundness. The obligation stands. The
 implementation PR must show the `sq-3x7dl.1` width-bound assertions in `new()` are intact
 and that no new `unconstrained` hint is introduced.
 
