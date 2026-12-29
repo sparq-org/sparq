@@ -156,6 +156,14 @@ instant-distance = "0.6"
 # Mozilla + Bytecode-Alliance cargo-vet sets; no_std, zero deps.
 percent-encoding = "2.3"
 
+# The tests spend much of their time in dependencies (hashing, signatures, curve
+# arithmetic, RDF terms), which every pull request then runs unoptimised. They compile once
+# and are cached, so they are optimised; most of the workspace's own crates, compiled on
+# every run, are not. Overflow checks and debug assertions stay on in both. A crate's own
+# line below replaces this one.
+[profile.dev.package."*"]
+opt-level = 1
+
 # sparq-vectors' accuracy gate (HNSW recall@10 vs brute force on 50k vectors) runs as
 # an ordinary `cargo test`, but HNSW construction at opt-level 0 is minutes-slow. These
 # overrides optimise ONLY the vector crates in dev builds (integration tests link the

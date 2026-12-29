@@ -30,7 +30,8 @@
 //! are visible for DISTINCT. Evaluation-dependent and custom functions are refused.
 //!
 //! A separate `EXISTS` or `NOT EXISTS` conjunct tests presence or absence in one
-//! GRAPH or one merged triple. It must share variables only with the fact.
+//! GRAPH or one merged triple. Every variable it shares with a joined table
+//! must also be in the fact table.
 //! Inside that GRAPH use triples, paths, joins, unions and filters on variables
 //! certainly bound by their input. Every branch must bind the shared variables.
 //! A shared endpoint of a zero-length path between variables needs another
