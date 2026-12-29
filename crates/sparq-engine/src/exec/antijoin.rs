@@ -111,6 +111,7 @@ pub(super) fn try_theta_antijoin(
     let mut condition = ProbeCondition::default();
     if !local.correlation.is_empty()
         || budget::evaluation_capacity_active()
+        || budget::canonical_answers()
         || !crate::algebra_walk::all_expr(cond, &mut condition)
     {
         return Ok(None);
@@ -942,9 +943,19 @@ pub(super) fn values_bindings(graph: &Graph, local: &mut LocalVocab, variables: 
 
 pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bindings, var: &Variable, expr: &Expression) -> Result<Bindings, String> {
     // Pre-resolve Variable → column index once before the row loop. sq-7d3dj.4.
-    let compiled = compile_expr(expr, &b, local);
+    let tree = compile_expr(expr, &b, local);
     #[cfg(feature = "scalar-program")]
-    let compiled = scalar_program::compile(graph, &compiled, b.rows.len());
+    let compiled = &scalar_program::compile(graph, &tree, b.rows.len());
+    #[cfg(not(feature = "scalar-program"))]
+    let compiled = &tree;
+    let resolve = |row: &Row| -> Result<_, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(id) = borrowed::resolve(graph, local, row, &tree) {
+            return Ok(id);
+        }
+        let v = eval_scalar(graph, local, &b, row, compiled)?;
+        Ok(value_to_id_readonly(graph, local, &v))
+    };
     // BIND was fully serial because each row's computed value was interned immediately. Split it
     // (T1.0b): a PARALLEL pass evaluates the expression (read-only) and resolves the value to an
     // id read-only (inline / graph-dict / already-local); only genuinely new terms fall through to
@@ -954,8 +965,6 @@ pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bind
     #[cfg(feature = "parallel")]
     let resolved: Vec<Result<Id, Term>> = if b.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
-        let lv: &LocalVocab = local;
-        let bref = &b;
         let state = WorkerState::capture();
         let resolved = b
             .rows
@@ -963,8 +972,7 @@ pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bind
             .enumerate()
             .map_init(|| state.enter(), |_, (i, row)| {
                 let _row = RowIndex::enter(i);
-                let v = eval_scalar(graph, lv, bref, row, &compiled)?;
-                Ok(value_to_id_readonly(graph, lv, &v))
+                resolve(row)
             })
             .collect::<Result<Vec<_>, String>>();
         state.finish(resolved)?
@@ -972,8 +980,7 @@ pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bind
         let mut out = Vec::with_capacity(b.rows.len());
         for (i, row) in b.rows.iter().enumerate() {
             let _row = RowIndex::enter(i);
-            let v = eval_scalar(graph, local, &b, row, &compiled)?;
-            out.push(value_to_id_readonly(graph, local, &v));
+            out.push(resolve(row)?);
         }
         out
     };
@@ -982,8 +989,7 @@ pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bind
         let mut out = Vec::with_capacity(b.rows.len());
         for (i, row) in b.rows.iter().enumerate() {
             let _row = RowIndex::enter(i);
-            let v = eval_scalar(graph, local, &b, row, &compiled)?;
-            out.push(value_to_id_readonly(graph, local, &v));
+            out.push(resolve(row)?);
         }
         out
     };

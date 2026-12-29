@@ -48,8 +48,8 @@ if report.conforms_violations_only() { /* fails on sh:Violation only */ }
 # Ok(()) }
 ```
 
-For many data graphs against one shapes graph, parse once with `ShapesModel::parse(&shapes)`
-and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validate -- data.ttl shapes.ttl [--turtle]`.
+Reuse `ShapesModel::parse(&shapes)` across data graphs with `validate_with_model` or recheck specific nodes with `validate_focus_nodes`.
+Run `cargo run -p sparq-shacl --example validate -- data.ttl shapes.ttl [--turtle]`.
 
 ## ✨ Features
 
@@ -57,22 +57,24 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
   official [w3c/data-shapes](https://github.com/w3c/data-shapes) SHACL 1.0 suite.
   Run `fetch-shacl-tests.sh` then `cargo test -p sparq-shacl --test w3c_core`.
 - **SHACL 1.2 Core constraints** cover lists, path comparisons, reifiers and
-  per-constraint severity, messages and deactivation. See the SHACL validation skill
-  for the full list and the [conformance gap map](../../research/shacl12-conformance-gap.md)
-  for the Core, SPARQL and node-expression ratchets.
+  per-constraint severity, messages and deactivation. `sh:equals`, `sh:disjoint` and
+  `sh:subsetOf` preserve value order and repeated violations when checking membership.
+  See the SHACL validation skill and [conformance gap map](../../research/shacl12-conformance-gap.md).
 - **SHACL 1.2 conditional shapes** check focus nodes through `sh:condition`, including nested
   shapes and shape-class superclasses. Failed checks surface as strict errors and
   lenient diagnostics. Only conforming candidates qualify for `sh:targetWhere`.
   A conforming `sh:someValue` candidate resolves the check even if another failed.
-- **SHACL-SPARQL + custom §6 components** — `sh:sparql` (§5.2, results carry
-  `sh:sourceConstraint`; `$this`/`$value` pre-binding propagates into UNION branches,
-  sibling joins and projecting sub-SELECTs, sq-mue75) and SPARQL-based constraint
-  *components* (`sh:ConstraintComponent` + `sh:parameter`/`sh:validator`, §6), with their syntax
-  rules and the constraints parameters declare on their values. Pinned by the W3C `sparql/*` suites.
-- **SHACL 1.2 node expressions** — in both feature states,
-  `eval_node_expression_result(data, shapes, expr, focus, &scope)` distinguishes empty results
-  from failures. `sum` preserves decimal precision within capacity. Custom bodies work in SPARQL functions.
+- **SHACL-SPARQL and custom components** — `sh:sparql` (§5.2) reports `sh:sourceConstraint`.
+  Pre-binding `$this` and `$value` reaches UNION branches, sibling joins and projecting sub-SELECTs.
+  The W3C `sparql/*` suites cover `sh:ConstraintComponent`, `sh:parameter` and `sh:validator` (§6),
+  including syntax and constraints on parameter values.
+- **SHACL 1.2 node expressions** — with or without `shacl-af`, `eval_node_expression_result`
+  distinguishes empty output from failure. SELECT expressions reject `SERVICE` even in `EXISTS`.
+  `sum` preserves decimal precision within capacity. SPARQL functions support custom bodies.
   `sparql:encode-for-uri` and its earlier name `sparql:encode` both use `ENCODE_FOR_URI`.
+- **`query-budget`** (opt-in, implied by `validate-service`) adds `NodeExpressions` to reuse a parsed
+  shapes graph and `with_query_budget` to bound validation and nested queries. Rows include validation
+  results. Only scopes sharing the exhausted limit stop, even if validation skips the query.
 - **SHACL Advanced Features (opt-in `shacl-af`)** — `sh:TripleRule`, `sh:SPARQLRule`, value rules,
   `sh:expression` and `sh:nodeByExpression`. `apply_rules` and standalone `conforms` use SHACL 1.0
   result semantics. Use `conforms_shacl12` for SHACL 1.2 standalone shape checks.
@@ -105,15 +107,13 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
 
 ## Scope and non-goals
 
-`validate_strict` returns `Err(ShaclFailure)` for inadmissible SHACL-SPARQL
-pre-binding, malformed shapes, unsupported entailment regimes, and declared rule execution failures.
-Default validation follows SHACL 1.2 admission rules; `validate_strict_shacl10` uses Appendix A
-admission, counts even nested results at any severity and ignores shape-owned `sh:condition` during
-evaluation. SHACL 1.2 rule entailments use `rules12` with `shacl-af`. `validate` exposes
-processing-failure diagnostics. These checks are not a complete SHACL-of-SHACL validation pass.
-SHACL-SPARQL constraints may query the shapes graph through `$shapesGraph`, and SHACL 1.2 SPARQL
-rules the asserted base graph as `<urn:graph:base>`. Results are not deduplicated across traversal routes
-(a nested shape reports once per parent route); re-entrant recursion conforms. Paths and node expressions nest 64 levels.
+`validate_strict` rejects invalid pre-binding, malformed shapes, unsupported entailment and declared
+rule failures. `validate` reports diagnostics. Neither fully validates SHACL itself. Admission follows
+SHACL 1.2 by default. `validate_strict_shacl10` uses Appendix A, counts nested results at any severity
+and ignores shape-owned `sh:condition`. SHACL 1.2 rule entailment uses `rules12` with `shacl-af`.
+Constraints can query `$shapesGraph` and SPARQL rules can query the asserted `<urn:graph:base>`.
+Nested shapes report once per parent route. Re-entrant recursion conforms. Paths and node expressions
+nest up to 64 levels (`path::MAX_DEPTH`).
 
 ## License
 

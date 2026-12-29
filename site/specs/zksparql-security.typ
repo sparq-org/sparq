@@ -165,9 +165,9 @@ A public literal’s key reveals the comparison value for classes `0x01`–`0x05
 
 = Merkle-root cryptosuites <sec-sec-merkle>
 
-In #cite("ZK-MERKLE-CRYPTOSUITE") Table 2, the original SHA-256 members (Ed25519 E and ML-DSA-44 ML) prefix quads and parents with `0x00` and `0x01` #cite("RFC6962"). Salted Ed25519 (ES) labels quads, salts and leaves. The Poseidon2 members (Schnorr PS, indexed Schnorr PI and hash-based PL) also label nodes, metadata and messages. MA2 covers PI’s unlabelled root fold inside `MS26MESG` (#mrk("MRK-53")). Member identifiers separate messages under one hash even when lower digests coincide. Verification checks the algorithm independently.
+In #cite("ZK-MERKLE-CRYPTOSUITE") Table 2, the original SHA-256 member (Ed25519 E) prefixes quads and parents with `0x00` and `0x01` #cite("RFC6962"). Salted Ed25519 (ES) labels quads, salts and leaves. The Poseidon2 members (Schnorr PS, indexed Schnorr PI, hash-based PL and ML-DSA-44 ML) also label nodes, metadata and messages. MA2 covers PI’s unlabelled root fold inside `MS26MESG` (#mrk("MRK-53")). Member identifiers separate messages under one hash even when lower digests coincide. Verification checks the algorithm independently.
 
-Verify Proof checks the member, salt, count, canonical roots, configuration and signature (#mrk("MRK-44")). Protected JSON-LD terms allow equivalent definitions and scoped overrides #cite("JSON-LD11"). Verification compares exact quads, IRIs and creation strings. Closed options preclude concealed expiry. Legacy URDNA2015 control characters can change hashes, labels and messages. E and PS accept only agreeing forms (#mrk("MRK-62")). Status and validity remain separate.
+Verify Proof checks the member, salt, count, canonical roots, configuration and signature (#mrk("MRK-44")). Protected JSON-LD terms allow equivalent definitions and scoped overrides #cite("JSON-LD11"). Verification compares exact quads, IRIs and creation strings. Closed options preclude concealed expiry. Legacy URDNA2015 control characters can change hashes, labels and messages. E, PS, PL and ML accept only agreeing forms (#mrk("MRK-62")). Status and validity remain separate.
 
 The member, count and salt fix shape and padding. Keys feed terms, quads, leaves, roots and signed messages. Substitution requires a collision or forgery. Singleton trees skip parents. Strict key checking (KCS) adds ENC-5 enforcement to method soundness. ENC-6/7 applicability remains separate.
 
@@ -185,7 +185,7 @@ MA4 distinguishes holder reconstruction from issuer attestation. Holders check c
   columns: (2fr,1fr,1.3fr),
   table.header([#cite("ZK-MERKLE-CRYPTOSUITE") Table 5 property], [C], [Q]),
   [Ed25519 / Baby Jubjub authentication including PI order under ISW], [`+` DLE / DLB], [− DL-Ed25519 / DL-BJJ],
-  [PL / ML authentication], [`+` HBP with MA2 / MLD], [`+` HBP with MA2 / MLD],
+  [PL / ML authentication], [`+` HBP with MA2 / MLD with CR-P2 for the key digest], [`+` Same premises],
   [Fixed tree and content binding under MA4], [`+` CR-SHA256 or CR-P2], [`+` Same premises at MA5 margins],
   [Message hiding with a secret uniform salt of 256 bits or one field element], [`+` MA3 under RF-SHA256 or RF-P2], [`+` MA3 at MA5 margins],
 )
@@ -240,15 +240,15 @@ Only the ML-DSA-44 issuer signature has post-quantum assurance in these suites.
 
 = Exact proof method <sec-sec-exact>
 
-#cite("ZKSPARQL-EXACT-METHOD") covers hidden Schnorr credentials under listed keys or a pinned list. The method makes no claim under #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4"). The analysis covers version 1 (profile `algebra-bn254-v12`) and version 2 (profile `algebra-bn254-v13`). All its steps are assumed. The `+` entries below hold only if V adopts the stated bound and its assumed steps. #mreq("VCQ-REQ-15") lets V list the method only when V’s policy names it for use without these requirements.
+#cite("ZKSPARQL-EXACT-METHOD") covers hidden Schnorr credentials under listed keys or a pinned list. The method makes no claim under #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4"). The analysis covers profile `algebra-bn254-v13`. All its steps are assumed. The `+` entries below hold only if V adopts the stated bound and its assumed steps. #mreq("VCQ-REQ-15") lets V list the method only when V’s policy names it for use without these requirements.
 
 Third parties trust the setup owner to generate the approved artifacts honestly and destroy the secrets (EXACT-18–20). Assume Groth16 KS with the extended artifacts. Binding the statement words to a proof also assumes weak simulation extractability of Groth16 with the appended input rows (WSE-G16): after seeing honest proofs, an adversary that outputs an accepted proof for other inputs knows a witness for them. X is the generic-group extractor of #cite("GROTH16"), with error εKS. No published proof of knowledge soundness covers the auxiliary elements `[τ^i]₁`, `[τ]₂` and `[τ^N]₂` of EXACT-18. The bound also assumes exhaustive honest projections under COL-38 (CA1), on which duplicate and status checks rely, binding encodings, correct evaluation and checks (EXACT-21–44) and atomic challenge storage (STORE).
 
 For classical chosen issuance with n distinct authorized issuer keys among 1–16 rows, assume
 `Pr[E] ≤ εKS + εenc + εcom + n·εiss + εH + εscope`.
-Here εKS bounds extraction failure. For the adversary and extractor together, εenc covers collisions under CR-SHA256 and CR-P2, truncated identities (CA2) and input overlaps (CA3). The term εcom covers conflicting openings under independent EXACT-28 bases and DL-BJJ. Under CA6, εiss bounds forgery per issuer key and εH covers forgery across unknown scoped holder keys, zero when none apply. The term εscope is zero in version 1.
+Here εKS bounds extraction failure. For the adversary and extractor together, εenc covers collisions under CR-SHA256 and CR-P2, truncated identities (CA2) and input overlaps (CA3). The term εcom covers conflicting openings under independent EXACT-28 bases and DL-BJJ. Under CA6, εiss bounds forgery per issuer key and εH covers forgery across unknown scoped holder keys, zero when none apply.
 
-Statement words of version 2 that the relation reads are separate public inputs, and the others enter only b, which WSE-G16 binds to the proof. A list above 256 words is folded into one input under CR-P2. Each input has its own appended row in EXACT-18, so the verifying key fixes the number of inputs and their IC points. CA1 also covers the agreement of identity, kind and value within each signed cell and the preimages of hashed terms (EXACT-50). A cell that breaks this agreement can make any answer that reads its credential, including through triples identical to those of other credentials, differ from the evaluation of Q over every dataset. Scoped identities assume RF-P2 for the dataset digest d, with P on the message list of EXACT-28 modelled as a random oracle. A signed word x and a word y of another sort or slot then satisfy x+k·d=y+k′·d for distinct multiples k and k′ of EXACT-50 with probability εscope ≤ q·W²/r, for q evaluations of P by the adversary and W identities that the relation compares (bounded through EXACT-12). The snapshot tree of Appendix E needs no node labels, because P has arity 3 there, the depth is fixed at 9 and nodes are compared only with nodes. Its digest is the first word of one permutation from the capacity word `EXACTSH3·2⁸+mask`. CR-P2 is assumed to cover that function, as it covers P on three inputs from the capacity word 3·2⁶⁴. Its capacity words have nonzero low 64 bits, so its inputs differ from every initial P state of the specification set. Collisions in the tree and the digest fall under εenc. The linkable method `compact:v3` adds each m, which COL-46 already discloses, to the public inputs.
+Statement words that the relation reads are separate public inputs, and the others enter only b, which WSE-G16 binds to the proof. A list above 256 words keeps 255 inputs and folds the rest into the last one under CR-P2. Each input has its own appended row in EXACT-18, so the verifying key fixes the number of inputs and their IC points. CA1 also covers the agreement of identity, kind and value within each signed cell, the preimages of hashed terms and the COL-49 keys (EXACT-50). A cell that breaks this agreement can make any answer that reads its credential, including through triples identical to those of other credentials, differ from the evaluation of Q over every dataset. Scoped identities assume RF-P2 for the dataset digest d, with P on the message list of EXACT-28 modelled as a random oracle. Each identity of EXACT-50 is a polynomial in d of degree at most D whose coefficients precede d: D=1 with S=1, and with S>1 D=3 or, for the object identity of a copy check, 3 plus the words beside the row. Two distinct such polynomials agree at d with probability εscope ≤ q·D·W²/r, for q evaluations of P by the adversary and W identities that the relation compares (bounded through EXACT-12). The snapshot tree of Appendix E needs no node labels, because P has arity 3 there, the depth is fixed at 9 and nodes are compared only with nodes. Its digest is the first word of one permutation from the capacity word `EXACTSH3·2⁸+mask`. CR-P2 is assumed to cover that function, as it covers P on three inputs from the capacity word 3·2⁶⁴. Its capacity words have nonzero low 64 bits, so its inputs differ from every initial P state of the specification set. Collisions in the tree and the digest fall under εenc. The linkable method `compact:v3` adds each m, which COL-46 already discloses, to the public inputs.
 
 #table(
   columns: (1fr,2.4fr,1.6fr),
@@ -270,27 +270,27 @@ Privacy covers openings, selected rows, directory groups, holder keys and status
 
 = Post-quantum exact method <sec-sec-pqx>
 
-#cite("ZKSPARQL-EXACT-PQ-METHOD") keeps the version 1 relation (profile `algebra-bn254-v12`) of the exact method (@sec-sec-exact) and replaces the issuer signature, the holder key, the commitment and the argument. The paragraph on version 2 there does not apply. All steps are assumed.
+#cite("ZKSPARQL-EXACT-PQ-METHOD") keeps the relation of the exact method (@sec-sec-exact) except as its Table 1 states and replaces the issuer signature, the holder key, the commitment, the issuer rows and the argument. All steps are assumed.
 
 == Issuer registry <sec-sec-pqx-registry>
 
-ML-DSA-44 signs each registry state over a framed digest of suite, method, schema, epoch, size and root (PQX-7). Under MLD and CR-SHA256 the accepted state comes from the holder of the listed key. The argument opens a path from the message m to the listed root. Under CR-P2 the path fixes one leaf for each index, since depth is constant. The labels `REGNODE1` and `REGMSG01` and nonzero leaves separate nodes, messages and padding. The key word binds the key halves inside m to the listed key under CR-P2 and CR-SHA256. S1 then assumes that the issuer appends only messages of credentials that it issued, in addition to CA1.
+ML-DSA-44 signs each registry state over a framed digest of suite, method, schema, epoch, size and root (PQX-7). Under MLD and CR-SHA256 the accepted state comes from the holder of the listed key. The argument opens a path from the message m to the root of a public issuer row that V built itself. Every path has 10 levels, so a leaf never stands for a node, and the leaves are outputs of P under `REGMSG01`. CR-P2 is assumed to cover node, the first word of one permutation plus its first input, as it covers P. The key word binds the issuer identity and the key halves inside m to the chosen row under CR-P2 and CR-SHA256. S1 then assumes that the issuer appends only messages of credentials that it issued, in addition to CA1. Here CA1 also covers the pages, views, directories and subject keys of PQX-3 and the agreement of identity, kind and value in each signed cell. With one credential slot the signed cells rest on CA1, and minted blanks and dead rows on εscope as in @sec-sec-exact. With several, the scoped identities of PQX-24 keep the cells of one issuer apart from those of the others as in @sec-sec-exact, with d of PQX-25 under RF-P2, assumed to cover node as it covers P.
 
 *Freshness.* S1 states membership at the listed epoch. Withdrawal needs the status check. Comparison of published states exposes conflicting histories.
 
 == Argument <sec-sec-pqx-argument>
 
-*Compiled system.* The rows of PQX-30 are satisfiable for u exactly when those of PQX-15 are. Every pass keeps columns 0 and 1. In pass F, rows i and j determine the distinct columns x and y from p, and no other row than k contains x or y. Row k then holds exactly when `z=μp⁵`. In pass L the removed row `l=0` determines the substituted column from the others. In pass G the boolean rows restrict t and s to 0 and 1. The map to `t+2s` is a bijection onto {0,1,2,3}, the roots of q, and all other rows contain t and s only through `t+2s`. The rows that PQX-16 adds hold for all masks.
+*Compiled system.* The rows of PQX-30 are satisfiable for the public inputs exactly when those of PQX-15 are. Every pass keeps columns 0 to ℓ. Pass P merges two columns only where rows force equal values: two zero tests with proportional a, or two rows with equal a and b. It drops a column only if no row reads it, one row fixes it through c, a zero test is its only use or only its boolean rows read it. In pass F, rows i and j determine the distinct columns x and y from p, and no other row than k contains x or y. Row k then holds exactly when `z=μp⁵`. In pass L the removed row `l=0` determines the substituted column from the others. In pass G the boolean rows restrict t and s to 0 and 1. The map to `t+2s` is a bijection onto {0,1,2,3}, the roots of q, and all other rows contain t and s only through `t+2s`. The rows that PQX-16 adds hold for all masks.
 
 *Interactive argument.* The Johnson regime needs mutual correlated agreement up to the Johnson bound, which #cite("MCA-JOHNSON") proves for Reed–Solomon codes. The library sets its error terms, at most 2⁻¹²⁸ for each verifier message, by a theorem that it attributes to #cite("RS-GAPS"). These terms are assumed, as is round-by-round knowledge soundness of the masked sumcheck of degree 3 or 6 with up to five batched matrix rows, three linear forms and WHIR.
 
-*Fiat–Shamir.* Under these premises #cite("IOP") proves soundness in the random oracle model, with a loss factor of about q for q queries plus Merkle collisions. #cite("QROM-ARGS") proves it against quantum queries, with a loss of about q² for search and q³/2²⁵⁶ for collisions. The margin for these parameters has not been computed. Extraction in the QROM is assumed, as are SHA-256 and BLAKE3 as random oracles. The transcript absorbs u before the first message, and u covers the request digest, context, authorization tuples, result and commitment. Key digest, protocol identifier and instance cover the matrices, the parameters, the WHIR configuration, the proof lengths and the method.
+*Fiat–Shamir.* Under these premises #cite("IOP") proves soundness in the random oracle model, with a loss factor of about q for q queries plus Merkle collisions. #cite("QROM-ARGS") proves it against quantum queries, with a loss of about q² for search and q³/2²⁵⁶ for collisions. The margin for these parameters has not been computed. Extraction in the QROM is assumed, as are SHA-256 and BLAKE3 as random oracles. The instance value absorbs every public input before the first message, and the binding word covers the request digest, context, authorization tuples, result and commitment. Key digest, protocol identifier and instance cover the matrices, the parameters, the WHIR configuration, the proof lengths and the method.
 
 *Zero knowledge.* No published proof covers the masks of PQX-19 with the hiding mode of the library. Their statistical hiding is assumed: the field elements of a proof then depend on the committed vector Z of PQX-19 only through the proved values. In this mode each interleaved polynomial of the commitment to Z receives a uniform prefix as long as the number of in-domain samples. Its salts are fresh, uniform and read by no linear form, so they stay uniform given these field elements. If a salt lies outside the prefix of its polynomial, each unopened leaf of this commitment is, for any guess of the rest of Z, an affine function of the salts and hence uniform unless its coefficients vanish. Whether they vanish depends on the query points alone. It is assumed that they do not. With BLAKE3 as a random oracle, a test of the guess against one leaf hash then costs about 2²⁵⁴ evaluations, or 2¹²⁷ with Grover. Otherwise, and for the later commitments, hiding of unsalted leaves stays assumed. The proof length depends on the shape alone, and the event `L>Hmax` (probability at most 2⁻⁴⁰) on the query positions alone.
 
 *Bound.* For classical and quantum chosen issuance with n distinct issuer keys assume
-`Pr[E] ≤ εARG + εenc + εcom + n·εMLD + εH`.
-X is the extractor of the argument, and εARG bounds its failure, including the Fiat–Shamir loss above. The terms εenc and εcom cover collisions under CR-SHA256 and CR-P2, truncated identities (CA2), overlaps of inputs (CA3), two openings of one commitment and false membership in a signed registry state. εMLD bounds forgery of a registry state for one key, and εH bounds recovery of a covered holder secret under PRE-P2, zero when no holder key applies.
+`Pr[E] ≤ εARG + εenc + εcom + n·εMLD + εH + εscope`.
+X is the extractor of the argument, and εARG bounds its failure, including the Fiat–Shamir loss above. The terms εenc and εcom cover collisions under CR-SHA256 and CR-P2, truncated identities (CA2), overlaps of inputs (CA3), two openings of one commitment and false membership in a signed registry state. εMLD bounds forgery of a registry state for one key, εH bounds recovery of a covered holder secret under PRE-P2, zero when no holder key applies, and εscope is that of @sec-sec-exact.
 
 == Poseidon2 <sec-sec-pqx-p2>
 
@@ -303,7 +303,7 @@ Quantum collision costs of about 2⁸⁴ for P (@sec-sec-hash) and 2⁸⁰ for t
   table.header([Property], [C], [Q]),
   [S1], [`+` MLD, CR-P2, CR-SHA256, CA1, honest registry and extraction (assumed)], [`+` Same premises at quantum margins, extraction in the QROM (assumed)],
   [S2], [`+` CR-P2 binds ordered C and the extracted opening (assumed).], [`+` CR-P2 at the quantum margin, extraction in the QROM (assumed)],
-  [S3, S4], [`+` Same relation as version 1 of the exact method, with extraction (assumed)], [`+` Extraction in the QROM (assumed)],
+  [S3, S4], [`+` The relation of PQX-24, with extraction (assumed) and the selection of extremes of PQX-15 (assumed)], [`+` Extraction in the QROM (assumed)],
   [Request binding], [`+` CR-SHA256, CR-P2 and the transcript], [`+` Same premises],
   [Possession], [`+` Extraction (assumed) gives an opening of m and, for covered slots, the holder secret under PRE-P2.], [`+` Extraction in the QROM (assumed), PRE-P2 at a key search cost of 2¹²⁷],
   [Replay], [`+` STORE with request binding], [`+` Same premises],
@@ -322,11 +322,11 @@ The number of honest leaves under the listed roots bounds the anonymity set. The
 
 = Circuit proof method <sec-sec-circuit>
 
-#cite("ZKSPARQL-CIRCUIT") Tables 2–3 register K1, K2 and K2P (Schnorr-Merkle), K3 (ECDSA-RDFC) and K4 (hash-based Merkle). All five use the Poseidon2 cell hash H and an UltraHonk backend B. The in-proof hash D is SHA-256 except in K2P, which uses Poseidon2.
+#cite("ZKSPARQL-CIRCUIT") Tables 2–3 register K1, K2 and K2P (Schnorr-Merkle), K3 (ECDSA-RDFC), K4 (hash-based Merkle) and K5 (ML-DSA-Merkle). All six use the Poseidon2 cell hash H and an UltraHonk backend B. The in-proof hash D is SHA-256 except in K2P, which uses Poseidon2.
 
 With an honestly generated reference string, CI1 assumes KS, completeness, input and cross-key binding for all keys sharing a verifier, disjoint procedure encodings and the claimed ZK level. The pinned variant lacks published analysis. CI3–CI5 trust the release, toolchain and any catalogue. CI8 assumes that the generated circuit enforces CIRC-26 constraints C1–C11 in both directions.
 
-CI2 assumes CR-SHA256, CR-P2 at every used arity and collision resistance for BLAKE3 and `D.Digest`. It also assumes infeasible effective-salt commitment collisions and unforgeable issuer and applicable holder signatures. For K4 it extends DPI and MA2 through unlabelled H, excluding shared nodes and repeated #sig("SIG-3") computations.
+CI2 assumes CR-SHA256, CR-P2 at every used arity and collision resistance for BLAKE3 and `D.Digest`. It also assumes infeasible effective-salt commitment collisions and unforgeable issuer and applicable holder signatures. For K4 it extends DPI and MA2 through unlabelled H, excluding shared nodes and repeated #sig("SIG-3") computations. For K5, CR-P2 on the key digest ties the listed key to the raw key of the MLD signature.
 
 P takes one field per word. `VCQDIGST` frames lengths and ordered 31-byte groups. Splitting ECDSA data or coordinates into 31/31/2 bytes is reversible. SHA-256 uses a fixed prefix, salt and fixed-width words. K2P reduces 32 uniform bytes modulo r, leaving at most six preimages per residue and over 253 bits of min-entropy.
 
@@ -369,11 +369,12 @@ Create step 9 fixes fresh or agreed salt. Commit and Prove share credentials, re
   [K1/K2/K2P issuers and scoped holders], [`+` DLB and key secrecy], [− Shor breaks DL-BJJ. Withholding public keys gives no guarantee.],
   [K3 issuers], [`+` DL-P256], [− Shor breaks DL-P256.],
   [K4 issuers only], [`+` HBP and CI2], [`+` HBP and CI2 even with public I and T],
+  [K5 issuers only], [`+` MLD and CI2], [`+` MLD and CI2 with a public key],
 )
 
 #table(
   columns: (1.3fr,1.6fr,2.1fr),
-  table.header([K1–K4 and K2P], [C], [Q]),
+  table.header([K1–K5 and K2P], [C], [Q]),
   [Answers, access, statement and circuit identity], [`+` Applicable CI1–CI8 and authentication above], [− Shor breaks DL-BN254 for KZG. Revealing signatures or changing D leaves C4/C6/C7 dependent on the backend. Migration needs quantum KS, input and cross-key binding and separate keys and encodings.],
   [Reproduction], [`+` CI3/CI4 and catalogue CI2/CI5], [`+` Same premises at CI10 margins without guaranteed uniqueness],
   [Single use], [`+` STORE alone suffices. Association follows @sec-sec-circuit-binding.], [`+` STORE without assured association],
@@ -411,7 +412,7 @@ CIRC-38 fixes the strategy in the plan hash independently of data. Acceptance im
 
 Distinct tags, fixed order, typed widths, lengths, counts, presence indicators and suite-specific key lengths make #cite("ZKSPARQL-ZKVM") encodings injective (ZKVM-14–17, ZKVM-22). Equal digests for different encodings require a SHA-256 collision. The optional mode frame cannot match the first capacity. Sorting by unique verification method IRI removes dependence on guest row order.
 
-Under CR-SHA256, k binds the tagged policy, salt, count and ordered document and configuration digests. Canonical bytes bind issuer IRIs and graphs modulo blank renaming. Merkle messages follow @sec-sec-merkle. Signatures and JSON spelling remain free. ZKVM-15 steps 1–8 and ZKVM-22 steps 1–3 give the same k as full disclosure under the six conditions in #cite("ZKSPARQL-DISCLOSURE") (`sec-disc-commit`), independently of execution evidence.
+Under CR-SHA256, k binds the tagged policy, salt, count and ordered document and configuration digests. Canonical bytes bind issuer IRIs and graphs modulo blank renaming. Merkle messages follow @sec-sec-merkle. Signatures and JSON spelling remain free. The zkVM method, the TEE method and full disclosure give the same k under the six conditions in #cite("ZKSPARQL-DISCLOSURE") (`sec-disc-commit`), independently of execution evidence.
 
 For a fixed request and entry, normal results (ZKVM-24 G12) decode uniquely modulo blank labels. RDFC-1.0 canonicalizes labels before unordered sorting. `t:index` preserves ordered positions. Under ZV1 or TE6, re-encoding preserves bytes and repeated decoding preserves results.
 
@@ -430,7 +431,7 @@ Classical soundness assumes B1, B3, ZV1, applicable ZV2, ZV6 and ZV8. B1 extract
   [G4–G6], [The guest checks proof configurations and computes messages. It verifies hidden signatures or journals method IRIs and messages in credential order. ZKVM-23 steps 2 and 4 link these to service-checked records (Table 12).],
   [G7–G8], [G7 checks conversion, URLs and one issuer per credential (ZKVM-21). G8 enforces order and distinctness for S1. Canonical labels and lowercase tags give duplicates equal document digests or salt-independent Merkle counts and hashes.],
   [G9–G10], [G9 commits the same collection and salt for S2. G10 bounds dataset bytes and quads.],
-  [G11–G12], [For queries passing ZKVM-4, the default graph suffices. The fixed evaluation and normal journal result establish exact S3. Guest bounds and Check Result give S4 without credential checks.],
+  [G11–G12], [For queries passing ZKVM-4, the guest builds #msec("sec-input") Definition 1 from all committed quads. The issuer graph takes each issuer from the row that authenticates the credential. The fixed evaluation and normal journal result establish exact S3. Guest bounds and Check Result give S4 without credential checks.],
 )
 
 For S1, ZV1 covers JSON sources and contexts outside the guest. Verifiers also trust accepted issuers to sign only graphs and configurations of admitted credentials. For open issuance, step 13 of Verify Answer Presentation checks supplied keys before step 14 extends issuer trust (@sec-sec-attribution).
@@ -795,8 +796,8 @@ composition with the signature proofs through shared masks and one challenge, wh
     #link("https://dev.risczero.com/api/3.0/security-model")[_Cryptographic Security Model_].
     RISC Zero zkVM documentation, version 3.0.]),
 ("RISC0-ZKVM", [RISC Zero.
-    #link("https://github.com/risc0/risc0/tree/v3.0.6")[_RISC Zero zkVM_].
-    Release v3.0.6, as distributed in `vendor/zk-sdk` of sparq revision `93c687c`.]),
+    #link("https://github.com/risc0/risc0/tree/v3.2.0")[_RISC Zero zkVM_].
+    Release v3.2.0, as distributed in `vendor/zk-sdk` of sparq.]),
 ("RS-GAPS", [Ben-Sasson, E.; Carmon, D.; Haböck, U.; Kopparty, S.; Saraf, S. #emph[On
     Proximity Gaps of Reed–Solomon Codes]. STOC 2026.
     https://doi.org/10.1145/3798129.3800827.]),

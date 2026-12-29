@@ -50,40 +50,38 @@ pub(super) fn residual_filter_cols(
     )
 }
 
-/// (sq-7d3dj.30.11) The set of `b` column indices proven NON-LITERAL by the static
-/// term-kind analysis over the FILTER's inner pattern (the id-level fast-path enabler). Empty
-/// when the feature is off. Called once at the FILTER dispatch, before the row loop.
-///
-/// (sq-1ivw7) The analysis is SNAPSHOT-AWARE: it also credits an OBJECT-position variable
-/// of a constant-predicate BGP triple as non-literal when that predicate's object column is proven
-/// literal-free in the CURRENT store snapshot (`graph.predicate_has_literal_object` is false). This
-/// is what unblocks q08/q12b-shaped FILTERs (`?author`/`?erdoes` appear only as `dc:creator`
-/// objects, an IRI-only column). The classifier reads the LIVE `graph` handed to THIS eval, so an
-/// UPDATE that inserted a literal object publishes a new snapshot the next eval re-checks — the
-/// verdict never outlives its snapshot. A per-predicate memo caches the (early-exit) scan so a
-/// predicate probed by several object slots of the same FILTER is scanned at most once.
+/// Only IRIs and blank nodes compare by identity. Check each predicate's
+/// object column once per filter against the current snapshot.
 #[cfg(feature = "id-filter-fastpath")]
 pub(super) fn nonliteral_filter_cols(graph: &Graph, inner: &GraphPattern, b: &Bindings) -> FxHashSet<usize> {
     let memo = std::cell::RefCell::new(FxHashMap::<oxrdf::NamedNode, bool>::default());
-    let obj_may_be_literal = |pred: &oxrdf::NamedNode| -> bool {
+    let needs_value_comparison = |pred: &oxrdf::NamedNode| -> bool {
         if let Some(&v) = memo.borrow().get(pred) {
             return v;
         }
         // Conservative default when the predicate IRI is absent from the dictionary: it matches no
         // triple, so the object variable is unbound — treating it as literal-risk simply declines
         // the fast path (safe, and correct: an unbound operand is a type error, not id equality).
-        let has_lit = match graph.id_of(&oxrdf::Term::NamedNode(pred.clone())) {
+        let by_value = match graph.id_of(&oxrdf::Term::NamedNode(pred.clone())) {
             Some(pid) => {
                 #[cfg(all(test, feature = "value-join"))]
                 eqjoin::CLASSIFICATIONS.set(eqjoin::CLASSIFICATIONS.get() + 1);
-                graph.predicate_has_literal_object(pid)
+                let scan = graph.store().scan(&[None, Some(pid), None]);
+                scan.rows.iter().any(|row| {
+                    let id = scan.to_spo(row)[2];
+                    dict::is_inline(id)
+                        || matches!(
+                            graph.dict().term_parts(id),
+                            dict::TermParts::Lit { .. } | dict::TermParts::Triple(_)
+                        )
+                })
             }
             None => true,
         };
-        memo.borrow_mut().insert(pred.clone(), has_lit);
-        has_lit
+        memo.borrow_mut().insert(pred.clone(), by_value);
+        by_value
     };
-    let vars = nonliteral_vars(inner, &obj_may_be_literal);
+    let vars = nonliteral_vars(inner, &needs_value_comparison);
     vars.iter().filter_map(|v| b.col(v)).collect()
 }
 
@@ -156,7 +154,7 @@ pub(super) fn columnar_filter(
     }
 
     // I3: budget armed ⇒ decline (fallback rule — debit schedule is not uniform-per-row).
-    if budget::active() {
+    if budget::active() || budget::canonical_answers() {
         vec_dispatch::record_decline();
         return Ok(None);
     }
@@ -306,7 +304,7 @@ pub(super) fn columnar_aggregate(
     }
 
     // I3: budget armed ⇒ decline (same fallback rule as columnar_filter).
-    if budget::active() {
+    if budget::active() || budget::canonical_answers() {
         vec_dispatch::record_decline();
         return None;
     }
@@ -518,7 +516,7 @@ pub(super) fn apply_filter_scalar(graph: &Graph, local: &LocalVocab, b: &mut Bin
     #[cfg(feature = "id-filter-fastpath")]
     {
         let cols = IDFAST_NONLIT_COLS.with(|cols| std::mem::take(&mut *cols.borrow_mut()));
-        if !cols.is_empty() {
+        if !cols.is_empty() && !budget::canonical_answers() {
             idfast_rewrite(&mut compiled, &cols);
         }
     }

@@ -6,12 +6,11 @@
 //! compaction-side companions (IRI Compaction, Term Selection, inverse-context
 //! construction) are deferred to a follow-on bead — see the module docs.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
 
-use super::process::{create_term_definition, Env};
+use super::process::{create_term_definition, Env, LocalContext};
 use super::{has_keyword_form, is_keyword, ActiveContext};
 use crate::error::JsonLdError;
-use crate::json::Json;
 
 /// True iff `s` is a blank node identifier (`_:` prefix).
 pub(crate) fn is_blank_node(s: &str) -> bool {
@@ -369,37 +368,48 @@ impl ActiveContext {
     /// the crate-internal `expand_iri_in_context`.
     pub fn expand_iri(&self, value: &str, document_relative: bool, vocab: bool) -> Option<String> {
         self.expand_iri_readonly(value, document_relative, vocab)
+            .map(Cow::into_owned)
+    }
+
+    /// Whether `key` expands to `keyword`, as an entry of a map does.
+    pub(crate) fn key_is(&self, key: &str, keyword: &str) -> bool {
+        // No other key does, since neither a vocabulary mapping nor a prefix starts with `@`.
+        // Building its IRI to find that out could cost much more than reading the key.
+        if is_keyword(key) {
+            return key == keyword;
+        }
+        let def = self.term_definitions.get(key);
+        def.is_some_and(|def| def.iri.as_deref() == Some(keyword))
+    }
+
+    /// IRI expansion of a map entry's key: vocabulary-relative.
+    pub(crate) fn expand_key<'a>(&'a self, key: &'a str) -> Option<Cow<'a, str>> {
+        self.expand_iri_readonly(key, false, true)
     }
 
     /// The read-only core of IRI Expansion — no on-demand term creation (steps that would
     /// invoke Create Term Definition are skipped; the active context is assumed complete).
-    pub(crate) fn expand_iri_readonly(
-        &self,
-        value: &str,
+    pub(crate) fn expand_iri_readonly<'a>(
+        &'a self,
+        value: &'a str,
         document_relative: bool,
         vocab: bool,
-    ) -> Option<String> {
+    ) -> Option<Cow<'a, str>> {
         // §5.2 step 1: a keyword (or null) expands to itself.
         if is_keyword(value) {
-            return Some(value.to_string());
+            return Some(Cow::Borrowed(value));
         }
         // step 2: a keyword-shaped token that is not a recognised keyword expands to null.
         if has_keyword_form(value) {
             return None;
         }
-        // step 4: a term whose IRI mapping is a keyword expands to that keyword.
         if let Some(def) = self.term_definitions.get(value) {
-            if let Some(iri) = &def.iri {
-                if is_keyword(iri) {
-                    return Some(iri.clone());
-                }
-            }
-        }
-        // step 5: a vocabulary reference that is a defined term expands to its IRI mapping
-        // (which may be null — e.g. an explicit `@id: null`, in which case the term drops).
-        if vocab {
-            if let Some(def) = self.term_definitions.get(value) {
-                return def.iri.clone();
+            let iri = def.iri.as_deref();
+            // step 4: a term whose IRI mapping is a keyword expands to that keyword.
+            // step 5: a vocabulary reference that is a defined term expands to its IRI mapping
+            // (which may be null — e.g. an explicit `@id: null`, in which case the term drops).
+            if vocab || iri.is_some_and(is_keyword) {
+                return iri.map(Cow::Borrowed);
             }
         }
         // step 6: a compact IRI or absolute IRI.
@@ -410,7 +420,7 @@ impl ActiveContext {
                 // A blank node identifier or an IRI with an authority (`scheme://…`) is
                 // returned unchanged.
                 if prefix == "_" || suffix.starts_with("//") {
-                    return Some(value.to_string());
+                    return Some(Cow::Borrowed(value));
                 }
                 // sq-oy1f.45 — a colon in a fragment (e.g. `#Test:2`) does
                 // NOT mark a compact-IRI prefix; the prefix must be a valid RFC 3986 URI
@@ -427,29 +437,40 @@ impl ActiveContext {
                     if let Some(pdef) = self.term_definitions.get(prefix) {
                         if pdef.prefix {
                             if let Some(piri) = &pdef.iri {
-                                return Some(format!("{}{}", piri, suffix));
+                                spend_iri(piri);
+                                return Some(Cow::Owned(format!("{}{}", piri, suffix)));
                             }
                         }
                     }
                     // Otherwise the value already contains a valid scheme: treat as absolute IRI.
-                    return Some(value.to_string());
+                    return Some(Cow::Borrowed(value));
                 }
             }
         }
         // step 7: a vocabulary reference with a `@vocab` mapping.
         if vocab {
             if let Some(vocab_iri) = &self.vocabulary_mapping {
-                return Some(format!("{}{}", vocab_iri, value));
+                spend_iri(vocab_iri);
+                return Some(Cow::Owned(format!("{}{}", vocab_iri, value)));
             }
         }
         // step 8: a document-relative reference resolved against the base IRI.
         if document_relative {
             if let Some(base) = &self.base_iri {
-                return Some(resolve_iri(base, value));
+                spend_iri(base);
+                return Some(Cow::Owned(resolve_iri(base, value)));
             }
         }
         // step 9: return unchanged.
-        Some(value.to_string())
+        Some(Cow::Borrowed(value))
+    }
+}
+
+/// Counts a long IRI that a short reference builds on. Only conversions do so: the other
+/// entry points have one budget for documents of every size.
+fn spend_iri(iri: &str) {
+    if crate::to_rdf::limits::active() {
+        super::budget::spend_long(iri.len());
     }
 }
 
@@ -463,8 +484,7 @@ pub(crate) fn expand_iri_in_context(
     value: &str,
     document_relative: bool,
     vocab: bool,
-    local: &Json,
-    defined: &mut BTreeMap<String, bool>,
+    local: &mut LocalContext,
     env: &mut Env,
 ) -> Result<Option<String>, JsonLdError> {
     // Keyword / keyword-shaped tokens short-circuit before any term is created (§5.2 1–2).
@@ -475,18 +495,18 @@ pub(crate) fn expand_iri_in_context(
         return Ok(None);
     }
     // step 3: if the local context defines `value` and it is not yet built, build it.
-    ensure_defined(active, value, local, defined, env)?;
+    ensure_defined(active, value, local, env)?;
     // step 6.3: for a compact IRI, ensure its prefix term is built too.
     if let Some(colon) = value.find(':') {
         if colon > 0 {
             let prefix = &value[..colon];
             let suffix = &value[colon + 1..];
             if prefix != "_" && !suffix.starts_with("//") {
-                ensure_defined(active, prefix, local, defined, env)?;
+                ensure_defined(active, prefix, local, env)?;
             }
         }
     }
-    Ok(active.expand_iri_readonly(value, document_relative, vocab))
+    Ok(active.expand_iri(value, document_relative, vocab))
 }
 
 /// If `term` is defined by the local context and has not yet been built into `active`,
@@ -494,12 +514,11 @@ pub(crate) fn expand_iri_in_context(
 fn ensure_defined(
     active: &mut ActiveContext,
     term: &str,
-    local: &Json,
-    defined: &mut BTreeMap<String, bool>,
+    local: &mut LocalContext,
     env: &mut Env,
 ) -> Result<(), JsonLdError> {
-    if local.get(term).is_some() && defined.get(term) != Some(&true) {
-        create_term_definition(active, local, term, defined, false, false, env)?;
+    if let Some(index) = local.find(term).filter(|&index| !local.is_defined(index)) {
+        create_term_definition(active, local, index, false, false, env)?;
     }
     Ok(())
 }
@@ -549,25 +568,25 @@ fn split_uri(input: &str) -> UriRef<'_> {
 
 /// Removes `.` and `..` complete path segments (RFC 3986 §5.2.4).
 fn remove_dot_segments(path: &str) -> String {
-    let mut input = path.to_string();
-    let mut output = String::new();
+    let mut input = path;
+    let mut output = String::with_capacity(path.len());
     while !input.is_empty() {
         if let Some(r) = input.strip_prefix("../") {
-            input = r.to_string();
+            input = r;
         } else if let Some(r) = input.strip_prefix("./") {
-            input = r.to_string();
-        } else if let Some(r) = input.strip_prefix("/./") {
-            input = format!("/{}", r);
+            input = r;
+        } else if input.starts_with("/./") {
+            input = &input[2..];
         } else if input == "/." {
-            input = "/".to_string();
-        } else if let Some(r) = input.strip_prefix("/../") {
-            input = format!("/{}", r);
+            input = "/";
+        } else if input.starts_with("/../") {
+            input = &input[3..];
             remove_last_segment(&mut output);
         } else if input == "/.." {
-            input = "/".to_string();
+            input = "/";
             remove_last_segment(&mut output);
         } else if input == "." || input == ".." {
-            input.clear();
+            input = "";
         } else {
             let start = usize::from(input.starts_with('/'));
             let next = match input[start..].find('/') {
@@ -575,7 +594,7 @@ fn remove_dot_segments(path: &str) -> String {
                 None => input.len(),
             };
             output.push_str(&input[..next]);
-            input = input[next..].to_string();
+            input = &input[next..];
         }
     }
     output

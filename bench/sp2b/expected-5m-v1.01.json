@@ -1,0 +1,41 @@
+{
+  "corpus_sha256": "a434c1e2eab38854d5190124c05eb4e9d42f0983fe354c82552948a4844a1afa",
+  "queries": {
+    "q01": {
+      "sha256": "9b38c84b8e9ee973cf23cd97b8b124fcdd358a132595034c7977ca5ffe3be92a",
+      "reference": 1
+    },
+    "q03c": {
+      "sha256": "cb87c7bff1e281711f5b3796581d165d5e5e266effdd8a35958048ab2cbb1ae2",
+      "reference": 0
+    },
+    "q08": {
+      "sha256": "29e2736f82bfc0ee91bdd597700eea247f5cf352e87ecf0dc872da0cb22eaac7",
+      "reference": 656
+    },
+    "q09": {
+      "sha256": "72a540e6a337df0240a5da46374eee88632f6ad61715e110aafd063ff4da0a43",
+      "reference": 4
+    },
+    "q10": {
+      "sha256": "b2604c1e57f0c6dc160b72302a5b998dd37aade0b5d5f4b1d1ec1b91fc99e56f",
+      "reference": 656
+    },
+    "q11": {
+      "sha256": "87da887e5a431588dc20c8989bd6f6ce6581b28c05cc3e1cffe53f2873bd729b",
+      "reference": 10
+    },
+    "q12a": {
+      "sha256": "e6bfec53673229855ab048c2fe763552cac20c811b26f66fbe18bd02ae4f083c",
+      "reference": true
+    },
+    "q12b": {
+      "sha256": "8af476514e16d98c20da3f83a5c6d2e6704e80bc33ea304bc3af505e035aefbf",
+      "reference": true
+    },
+    "q12c": {
+      "sha256": "e213637b51bc07fb139f9d22b504d4ed393fe1f3b82fb36579a501d01e5f3139",
+      "reference": false
+    }
+  }
+}

@@ -1,5 +1,9 @@
 pub fn configuration() -> String {
-    String::from("<urn:solid:proof> <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n<urn:solid:proof> <https://w3id.org/security#verificationMethod> <urn:solid:key> .\n<urn:solid:proof> <http://purl.org/dc/terms/created> \"2026-11-13T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n")
+    sparq_merkle_suite::configuration(
+        sparq_merkle_suite::poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
+        &oxrdf::NamedNode::new_unchecked("urn:solid:key"),
+        Some("2026-11-13T00:00:00Z"),
+    )
 }
 
 pub fn document() -> String {

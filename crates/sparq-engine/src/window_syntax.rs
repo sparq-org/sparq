@@ -280,7 +280,11 @@ pub fn query_over_with_budget(
             frame: item.frame,
             new_var: var(&item.out)?,
         };
-        result = apply_window(&result, &spec)?;
+        result = if budget.canonical_answers {
+            crate::window::apply_window_ordered::<true>(&result, &spec)?
+        } else {
+            apply_window(&result, &spec)?
+        };
     }
     // Project to exactly the columns the original SELECT named, in order. The
     // rewritten inner query may have introduced helper columns (partition/order

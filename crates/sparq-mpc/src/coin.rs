@@ -258,25 +258,52 @@ impl Challenge {
     }
 }
 
-/// Run the whole toss for all `n` simulated parties over an ideal broadcast channel and
-/// return the challenge they agree on.
+/// The broadcast channel of one toss. Every method hands on one message. The tests replace what
+/// corrupted parties send; a broadcast passes through once, so every party gets the same one.
+pub(crate) trait CoinWire {
+    fn commitment(&mut self, _party: usize, message: Commitment) -> Commitment {
+        message
+    }
+    fn reveal(&mut self, _party: usize, message: Seed) -> Option<Seed> {
+        Some(message)
+    }
+}
+
+/// A broadcast channel that delivers everything unchanged.
+pub(crate) struct IdealBroadcast;
+
+impl CoinWire for IdealBroadcast {}
+
+/// Run the whole toss for all `n` simulated parties over an ideal broadcast channel, with one
+/// generator that plays every party's, and return the challenge they agree on.
+pub(crate) fn toss(context: CoinContext, rng: &mut dyn MpcRng) -> Result<Challenge, MpcError> {
+    let parties = (0..context.parties)
+        .map(|index| CoinParty::new(context, index, rng))
+        .collect();
+    toss_between(parties, &mut IdealBroadcast)
+}
+
+/// Run the whole toss between `parties`, each of which has drawn its own seed.
 ///
 /// Every party runs its own [`RevealingParty::derive`]; a disagreement is an abort rather
-/// than an assumption, although an ideal broadcast cannot produce one.
-pub(crate) fn toss(context: CoinContext, rng: &mut dyn MpcRng) -> Result<Challenge, MpcError> {
-    let mut committed = Vec::with_capacity(context.parties);
-    let mut commitments = Vec::with_capacity(context.parties);
-    for index in 0..context.parties {
-        let (party, commitment) = CoinParty::new(context, index, rng).commit();
+/// than an assumption, although a broadcast cannot produce one.
+pub(crate) fn toss_between(
+    parties: Vec<CoinParty>,
+    wire: &mut dyn CoinWire,
+) -> Result<Challenge, MpcError> {
+    let mut committed = Vec::with_capacity(parties.len());
+    let mut commitments = Vec::with_capacity(parties.len());
+    for (index, party) in parties.into_iter().enumerate() {
+        let (party, commitment) = party.commit();
         committed.push(party);
-        commitments.push(commitment);
+        commitments.push(wire.commitment(index, commitment));
     }
-    let mut revealing = Vec::with_capacity(context.parties);
-    let mut reveals = Vec::with_capacity(context.parties);
-    for party in committed {
+    let mut revealing = Vec::with_capacity(committed.len());
+    let mut reveals = Vec::with_capacity(committed.len());
+    for (index, party) in committed.into_iter().enumerate() {
         let (party, seed) = party.reveal(&commitments)?;
         revealing.push(party);
-        reveals.push(Some(seed));
+        reveals.push(wire.reveal(index, seed));
     }
     let mut agreed: Option<Challenge> = None;
     for party in revealing {
@@ -394,6 +421,32 @@ mod tests {
         assert_eq!(bits, (1 << 61) - 1, "some bit is never set in 64 draws");
     }
 
+    #[test]
+    fn a_changed_broadcast_commitment_stops_the_toss_before_reveal() {
+        struct ChangeFirst;
+        impl CoinWire for ChangeFirst {
+            fn commitment(&mut self, party: usize, mut message: Commitment) -> Commitment {
+                if party == 0 {
+                    message[0] ^= 1;
+                }
+                message
+            }
+
+            fn reveal(&mut self, _: usize, _: Seed) -> Option<Seed> {
+                panic!("the first party must refuse to reveal");
+            }
+        }
+
+        let parties = (0..CONTEXT.parties)
+            .map(|i| CoinParty::new(CONTEXT, i, &mut InsecureTestRng::new(i as u64)))
+            .collect();
+        let detail = protocol_error(toss_between(parties, &mut ChangeFirst));
+        assert!(
+            detail.contains("commitment broadcast for party 1"),
+            "{detail}"
+        );
+    }
+
     /// A party that changes its seed after seeing the others' is caught by every verifier.
     #[test]
     fn a_reveal_that_does_not_open_its_commitment_aborts() {
@@ -494,6 +547,31 @@ mod tests {
             assert_ne!(CONTEXT.commitment(0, &seed), other.commitment(0, &seed));
         }
         assert_ne!(CONTEXT.commitment(0, &seed), CONTEXT.commitment(1, &seed));
+    }
+
+    /// The communication figure counts exactly the two messages a party broadcasts.
+    #[test]
+    fn broadcast_size_is_one_commitment_and_one_seed() {
+        let mut rng = InsecureTestRng::new(7);
+        let (_, commitment) = CoinParty::new(CONTEXT, 0, &mut rng).commit();
+        assert_eq!(BROADCAST_BYTES_PER_PARTY, commitment.len() + SEED_BYTES);
+    }
+
+    /// The expansion of a root into coefficients, computed independently: the first 128 bits
+    /// of each SHA-512 digest, reduced modulo `P`. Parties must agree on it exactly.
+    #[test]
+    fn coefficients_match_an_independent_computation() {
+        let challenge = Challenge {
+            context: CONTEXT,
+            root: [7; 64],
+        };
+        let expected = [
+            1_124_880_486_947_464_858,
+            2_215_154_341_595_865_408,
+            1_347_193_901_175_340_807,
+            334_907_965_709_495_146,
+        ];
+        assert_eq!(challenge.coefficients(), expected.map(Fp::new));
     }
 
     /// The in-process driver is the same protocol: fresh randomness gives a fresh coin.

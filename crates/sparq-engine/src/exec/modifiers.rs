@@ -442,7 +442,7 @@ pub(super) fn cmp_sort_num(graph: &Graph, fa: f64, ia: Id, fb: f64, ib: Id) -> O
 /// f64's finite range collapsed onto ±INF) bounds every finite exact value directly.
 /// sq-wjl8i
 #[cold]
-pub(super) fn cmp_exact_lex_f64(lex: &str, f: f64) -> Ordering {
+pub(crate) fn cmp_exact_lex_f64(lex: &str, f: f64) -> Ordering {
     if f == f64::INFINITY {
         return Ordering::Less;
     }
@@ -613,9 +613,7 @@ pub(super) fn try_string_scan(
         || !local.correlation.is_empty()
         || trace::enabled()
         || view::default_is_empty()
-        || budget::working_set_limited()
         || budget::evaluation_capacity_active()
-        || store.has_overlay()
         || store.is_compressed()
         || !store.has_perm(Perm::Pso)
     {
@@ -626,14 +624,20 @@ pub(super) fn try_string_scan(
     let Some(p) = pat[1] else {
         return Ok(Some(Bindings::unsorted(vec![s.clone(), o.clone()], vec![])));
     };
+    if store.has_pending(&pat) {
+        return Ok(None);
+    }
     let scan = store.scan(&pat);
     let n = scan.rows.len();
     let trial = n >= PAR_THRESHOLD && n > k && scan.perm == Perm::Pso;
-    if trial
+    let strings = trial
         && string_sample(&scan.rows, |row| {
             graph.dict().plain_string_value(row[2]).is_some()
-        })
-    {
+        });
+    if budget::working_set_limited() && (!strings || budget::keep_ordinary_plan()) {
+        return Ok(None);
+    }
+    if strings {
         let rows = if desc {
             string_rows(
                 graph,
@@ -701,7 +705,7 @@ fn string_rows<'a, K: Ord + Copy>(
         predicate,
         &mut heap,
         |heap, bounds| {
-            budget::check(0)?;
+            budget::check_with_width(heap.len(), 2)?;
             Ok::<_, String>(
                 heap.len() == k && bounds.is_some_and(|b| loses(b, heap.peek().unwrap().0)),
             )
@@ -712,6 +716,9 @@ fn string_rows<'a, K: Ord + Copy>(
             keep_best(heap, k, (key(v), i));
         },
     )?;
+    // Include the last block, even when a mixed column ends the trial.
+    // Each retained position represents the subject and object.
+    budget::check_with_width(heap.len(), 2)?;
     Ok(complete.then(|| {
         heap.into_sorted_vec()
             .into_iter()
@@ -729,6 +736,63 @@ pub(super) fn reorder_rows<K>(b: &mut Bindings, keyed: Vec<(K, usize)>) {
         .map(|(_, i)| std::mem::take(&mut b.rows[i]))
         .collect();
     b.sorted_by = None;
+}
+
+fn compile_order(
+    exprs: &[OrderExpression],
+    b: &Bindings,
+    local: &LocalVocab,
+) -> Vec<(bool, CompiledExpr)> {
+    exprs
+        .iter()
+        .map(|oe| match oe {
+            OrderExpression::Asc(e) => (false, compile_expr(e, b, local)),
+            OrderExpression::Desc(e) => (true, compile_expr(e, b, local)),
+        })
+        .collect()
+}
+
+/// Keep the original term for both ORDER BY and extrema.
+pub(super) fn canonical_sort_term(v: Value) -> Option<Term> {
+    match v {
+        Value::Term(term) => Some(term),
+        other => value_as_term(&other),
+    }
+}
+
+/// Evaluate keys before projection, retaining only the projected cells for ties.
+pub(super) fn order_canonical(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &mut Bindings,
+    exprs: &[OrderExpression],
+    projection: &[Variable],
+) -> Result<(), String> {
+    let compiled = compile_order(exprs, b, local);
+    let keys: Vec<_> = compiled.iter().enumerate().map(|(i, (desc, _))| (i, *desc)).collect();
+    let columns: Vec<_> = projection.iter().map(|v| b.col(v)).collect();
+    let mut keyed = Vec::with_capacity(b.rows.len());
+    for (i, row) in b.rows.iter().enumerate() {
+        if i % 1024 == 0 {
+            budget::check(0)?;
+        }
+        let _row = RowIndex::enter(i);
+        let mut cells = Vec::with_capacity(keys.len() + columns.len());
+        for (_, expr) in &compiled {
+            cells.push(canonical_sort_term(eval_compiled(graph, local, b, row, expr)?));
+        }
+        cells.extend(columns.iter().map(|c| c.and_then(|j| term_of(graph, local, row[j]))));
+        keyed.push((cells, i));
+    }
+    budget::check(0)?;
+    keyed.sort_by(|(a, _), (b, _)| {
+        crate::canonical::key_order(a, b, &keys).then_with(|| {
+            crate::canonical::row_order(&a[keys.len()..], &b[keys.len()..], None)
+        })
+    });
+    budget::check(0)?;
+    reorder_rows(b, keyed);
+    Ok(())
 }
 
 /// Sort or bounded-select the bindings according to `exprs`.
@@ -752,14 +816,7 @@ pub(super) fn order_bindings(
     exprs: &[OrderExpression],
     row_budget: Option<usize>,
 ) -> Result<(), String> {
-    // Pre-resolve Variable → column index once for each ORDER expression. sq-7d3dj.4.
-    let compiled_order: Vec<(bool, CompiledExpr)> = exprs
-        .iter()
-        .map(|oe| match oe {
-            OrderExpression::Asc(e) => (false, compile_expr(e, b, local)),
-            OrderExpression::Desc(e) => (true, compile_expr(e, b, local)),
-        })
-        .collect();
+    let compiled_order = compile_order(exprs, b, local);
 
     if row_budget == Some(0) {
         b.rows.clear();
@@ -1035,10 +1092,34 @@ fn string_blocks_match_stable_slices_and_do_not_retry_a_late_miss() {
         max_rows: Some(10),
         ..Default::default()
     };
-    assert!(crate::query_with_budget(&g, q, &limited)
-        .unwrap_err()
-        .contains("max-rows"));
+    let run = || crate::query_with_budget(&g, q, &limited);
+    assert!(crate::with_ordinary_plans(run).unwrap_err().contains("max-rows"));
     assert_eq!(STRING_SCAN_VISITS.take(), 0);
+    if pso {
+        assert_eq!(run().unwrap().rows, crate::query(&g, q).unwrap().rows);
+        STRING_SCAN_VISITS.take();
+        // Visit every block so a cached bound cannot hide a missed poll.
+        let scan = g.store().scan(&[None, Some(p), None]);
+        let select = |k, limit: crate::QueryBudget| {
+            budget::with_budget(&limit, || {
+                string_rows(&g, p, &scan.rows, k, std::convert::identity, |_, _| false)
+            })
+        };
+        // The first block fills the heap. Stop before reading the rest.
+        let small = crate::QueryBudget { max_bytes: Some(7), ..Default::default() };
+        assert!(select(1, small).unwrap_err().contains("max-bytes"));
+        assert!((1..n).contains(&STRING_SCAN_VISITS.take()));
+        // With a heap large enough for every row, only the last partial
+        // block crosses this cap. Check it before returning the rows.
+        let last = crate::QueryBudget { max_rows: Some(n - 1), ..Default::default() };
+        assert!(select(n, last).unwrap_err().contains("max-rows"));
+        assert_eq!(STRING_SCAN_VISITS.take(), n);
+
+        // A late non-string discards the heap and charges the full scan.
+        let mixed = q.replace("urn:p", "urn:mixed");
+        assert!(crate::query_with_budget(&g, &mixed, &limited).unwrap_err().contains("max-rows"));
+        assert_eq!(STRING_SCAN_VISITS.take(), n - 2);
+    }
     g.insert_triple(
         oxrdf::NamedNode::new("urn:extra").unwrap(),
         oxrdf::NamedNode::new("urn:p").unwrap(),
@@ -1102,6 +1183,25 @@ mod string_block_mutations {
         let pso = g.store().has_perm(Perm::Pso);
         assert_eq!(first(g, best), if pso { g.len() } else { 0 });
         check_warm(g, best);
+    }
+
+    #[test]
+    fn pending_string_scan_only_uses_unchanged_ranges() {
+        let g = graph(BEST);
+        for (pending, fresh, related) in pending_cases(
+            &g,
+            r#"<urn:s1> <urn:p> "" ."#,
+            &format!(r#"<urn:s{BEST}> <urn:p> "a" ."#),
+        ) {
+            let q = "SELECT ?s WHERE { ?s <urn:p> ?v } ORDER BY ?v LIMIT 1";
+            let expected = crate::query(&fresh, q).unwrap();
+            STRING_SCAN_VISITS.take();
+            assert_eq!(crate::query(&pending, q).unwrap().rows, expected.rows);
+            assert_eq!(
+                STRING_SCAN_VISITS.take() > 0,
+                !related && g.store().has_perm(Perm::Pso)
+            );
+        }
     }
 
     #[test]

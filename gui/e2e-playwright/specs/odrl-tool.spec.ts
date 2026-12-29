@@ -10,7 +10,7 @@
 //
 // Stable selectors (declared E2E hooks):
 //   [data-tool="odrl"]                — the rail entry
-//   [data-odrl-policy]                — the policy editor textarea
+//   [data-odrl-policy|dataset|query]  — the editing textareas (highlighting editors)
 //   [data-odrl-run]                   — the run trigger
 //   [data-odrl-decision-a|b]          — the per-requester decision badge (allow|deny)
 //   [data-odrl-pane-a|b]              — the per-requester gated pane
@@ -115,5 +115,62 @@ test.describe("odrl tool", () => {
     await expect(page.locator("[data-odrl-pane-a]")).toContainText("(0 rows)");
     await expect(page.locator("[data-odrl-pane-b]")).toContainText("(0 rows)");
     await expect(page.locator("[data-odrl-pane-ungated]")).toContainText("Secret memo");
+  });
+
+  test("policy, dataset and query are highlighted, stay editable, and do not trap Tab", async ({
+    page,
+  }) => {
+    await page.locator('[data-tool="odrl"]').click();
+
+    // The highlight layer renders the same text as the editing layer, with language tokens.
+    const layer = (hook: string) => page.locator(`[${hook}]`).locator("..").locator("pre");
+    await expect(layer("data-odrl-policy").locator(".sq-tok-prefixed").first()).toBeVisible();
+    await expect(layer("data-odrl-dataset").locator(".sq-tok-string").first()).toBeVisible();
+    await expect(
+      layer("data-odrl-query").locator(".sq-tok-keyword", { hasText: "SELECT" }),
+    ).toBeVisible();
+
+    await setTextareaValue(page, "[data-odrl-policy]", "# only a comment");
+    await expect(layer("data-odrl-policy").locator(".sq-tok-comment")).toHaveText(
+      "# only a comment",
+    );
+
+    // These editors are fields of a form: Tab moves on instead of indenting.
+    const query = page.getByRole("textbox", { name: /^SPARQL query \(run ungated/ });
+    const before = await query.inputValue();
+    await query.focus();
+    await page.keyboard.press("Shift+Tab");
+    await expect(page.locator("[data-odrl-requester-b]")).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(query).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(query).not.toBeFocused();
+    expect(await query.inputValue()).toBe(before);
+  });
+
+  test("long text stays whole and editable: coloured in groups, then plain", async ({ page }) => {
+    await page.locator('[data-tool="odrl"]').click();
+    const layer = page.locator("[data-odrl-dataset]").locator("..").locator("pre");
+    const plain = page.locator("[data-highlight-off]");
+    const line = 'ex:a ex:name "A" .\n';
+
+    const coloured = line.repeat(4000);
+    await setTextareaValue(page, "[data-odrl-dataset]", coloured);
+    await expect(layer.locator(".sq-tok-string").last()).toHaveText('"A"');
+    // Placing the elements in groups is what keeps a paste fast.
+    expect(await layer.evaluate((pre) => pre.childElementCount)).toBeLessThan(200);
+    expect(await layer.textContent()).toBe(`${coloured}\n`);
+    await expect(plain).toHaveCount(0);
+
+    const long = line.repeat(20_000);
+    await setTextareaValue(page, "[data-odrl-dataset]", long);
+    await expect(plain).toBeVisible();
+    expect(await layer.evaluate((pre) => pre.childElementCount)).toBe(0);
+    expect(await layer.textContent()).toBe(`${long}\n`);
+    await expect(page.locator("[data-odrl-dataset]")).toHaveValue(long);
+
+    await setTextareaValue(page, "[data-odrl-dataset]", line);
+    await expect(plain).toHaveCount(0);
+    await expect(layer.locator(".sq-tok-string")).toHaveText('"A"');
   });
 });

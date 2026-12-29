@@ -5,8 +5,9 @@ review has been done, and the crate's security tier does not change (sq-qhy4).
 
 ## Why a second engine
 
-The Shamir engine (`shared_table`, `oblivious_join`) runs all parties in one process with a trusted
-dealer. It holds each key bit as its own field element, and it sorts with a comparison network. That
+The Shamir engine (`shared_table`, `oblivious_join`) runs all parties in one process, by default with
+a trusted dealer. Some of its entry points can use joint randomness of the parties instead
+(`coin_toss`). It holds each key bit as its own field element, and it sorts with a comparison network. That
 makes it a good reference for any number of parties. It is not a way to run a query between machines,
 or on large tables.
 
@@ -14,10 +15,11 @@ This engine runs each computing party as its own program. It has no external dea
 of queries, which covers sums, counts and thresholds over joins:
 
 > `SUM` or `COUNT` over a join of a *fact* table with *register* tables, grouped by nothing or by a
-> public key, where each fact row belongs to one holder who knows its own keys and values.
+> public key. Each holder knows the keys and values of its own rows.
 
-Each table may be split over any number of holders. Each fact row must belong to one holder only.
-A row that two holders have counts twice. Different rows may have the same keys and values.
+Any number of holders can share a table. By default a row at two holders counts twice.
+With `distinct facts` the first holder of each identity counts it. Different identities may
+have the same join keys, group and value.
 A chain `R(a) ⋈ S(a, b) ⋈ T(b)` is in the class, with `S` as the fact table. A join on a key that no single holder knows is not in the class. It needs
 an oblivious sort, which this record leaves for later.
 
@@ -31,7 +33,7 @@ The adversary is semi-honest. It sees everything at **at most one computing part
 holders**, which may work together. A holder that runs a computing party counts as both. Two
 computing parties that work together learn every input.
 
-Holders are trusted to send well-formed input, because nothing checks it. A holder that breaks this
+The parties trust holders to supply well-formed input and consistent identities. A holder that breaks this
 rule can change the result. The parties also trust the network links to be private and
 authenticated. The code opens plain TCP connections, so a deployment has to put them inside a
 protected channel.
@@ -61,7 +63,11 @@ in the sum. The same rule works for XOR with two XOR masks.
 ## The join
 
 Holders sort register rows by key and merge duplicates. For pairs they sum the amounts.
-Fact holders sort rows by the keys in join order and then by group. They merge equal
+For distinct facts each row carries an extra key after the explicit join keys. This identity
+must determine the other keys, group and value across holders. A holder rejects any repeat
+in its own facts before merging or sending. With only one fact holder the check suffices.
+The holder then drops the identity. With several it keeps it as the last join key.
+Fact holders sort rows by the keys in step order and then by group. They merge equal
 rows and sum the values. Compare each key by its four little-endian words in order.
 A holder finds local matches by walking the sorted keys of both tables together.
 Each join has `M ≥ 2` buckets of `l` consecutive bins, with `l` equal to 8 or 4.
@@ -90,11 +96,11 @@ from zero in plan order. Table `i` of holder number `e` has the number `f = i·n
 Thus the first tables of all holders come first. With three tables per holder, each computing
 party deals for one table of each holder.
 
-**Tested pairs.** Count only positive limits. Let `R_J` be the set of register
+**Tested pairs.** Count only positive limits. For an explicit join use the following rule. Let `R_J` be the set of register
 holders for join `J`. Each fact holder already knows which of its keys occur in its own register. When `|R_J| ≥ 2`, the parties test
 the tables of each fact holder against every register holder except itself. With a sole register
 holder they test every pair, including that holder against itself. Every fact
-table thus has at least one factor and a weight in every join.
+table thus has at least one factor in each explicit join.
 
 Let `L_J` count the skipped pairs of a fact table and a register. For register holder `h`, let
 `F_Jh` count the fact tables tested against it. This is `F−s` if its own tables are skipped and `F`
@@ -104,6 +110,23 @@ limits and uses its own rows locally where required. It sends no register table
 or commitment for this join. Its row limit stays in the plan text and digest.
 `Plan::tested` lists pairs of holders in fact holder order, then register holder order.
 `Plan::shares_register` says whether a holder sends a store for a join.
+
+**Distinct step.** With distinct facts and `n ≥ 2`, append one `Absent` join after the
+explicit joins. Its register consists of the fact identities and has the fact row limits.
+Fact holder at position `i` tests only the registers at positions `j < i`. There is no
+local match. Each table of holder `i` has `i` factors. The store at position `j` serves
+`s(n−1−j)` tables. The last holder sends no store. In all, `P_J = sn(n−1)/2`.
+Exactly the first holder of an identity has no earlier match. The parties open neither
+the match nor the identity. The step counts toward the limit of eight joins, the test
+limit, the layout choice and the failure bounds. It can be the only step.
+
+Write `A_J` for the number of tables with at least one factor. It is `F` for an
+explicit join and `F−s` for the distinct step. A table with zero factors has weight
+one everywhere. It needs no placement, binary row, product of match words, zero
+test, resharing or maps for that step. It causes no draws or messages in that step.
+Its values and any indicators still enter the sum. In columns each party simply adds
+its first share. In rows the weight enters the final product as one at P and zero
+at Q and the dealer. The ordinary product over steps still uses all its factors.
 
 Each holder in `H_J` builds a binary store `S` with 63 bits per column. For step `q`,
 bucket `u` uses 128 consecutive columns from `start(u) = 4 floor(uq/64)`.
@@ -137,13 +160,14 @@ its two parts of a store window. Its summand is the XOR over positions `j` of
 The code tabulates all 16 subsets of each four columns, for both inputs, in chunks of
 bins. Each bin takes 32 lookups in each table.
 
-**Each fact row once.** A key in any register must count once across all holders.
+**Presence and absence.** For `Once` a key in any register counts once across all holders.
+For `Absent` a key counts once exactly when it occurs in none of them.
 For a skipped pair a zero row counts as a match without a test of the holder's
 own register. The holder writes zero for a key in that register and keeps its
 value and any presence indicator. It uses the chosen candidate row for every
 other key. The parties still test the product for each bin. Every remaining
-store evaluates to zero on a zero row, so the weight is one even if other
-holders have the key too.
+store evaluates to zero on a zero row, so the match bit is one even if other
+holders have the key too. The weight is then one for `Once` and zero for `Absent`.
 
 No computing party can tell if a holder wrongly zeroed an occupied row.
 The rule that the key must be in the holder's own register relies on an
@@ -159,11 +183,11 @@ of the `s_i` for each nonempty subset. First and second expand `∏(s_i ⊕ t_i)
 from these shares and the complementary products of `t_i`. First includes the term
 with no `s_i`. The dealer contributes zero. Singleton groups pass through unchanged.
 
-Group fact tables by their number of factors, smaller count first. For each class,
+Group tested fact tables by their number of factors, smaller count first. For each class,
 concatenate the bins in fact table order. Factor `i` of each table is its `i`-th
 tested register in plan order. Classes and joins share rounds. A class that finishes
-early waits. Put the products back in full fact table order and run one zero test
-over the whole join.
+early waits. Put the products back in fact table order and run one batch of zero
+tests over the `A_J` tables.
 
 **Pair counting.** Keep every chosen candidate row. For each `h` in `H_J` run one
 test with amounts over the bins of its `F_Jh` fact tables in order. Each weight
@@ -184,11 +208,12 @@ only its own data. The missing share hides zero rows and local amounts just like
 other inputs. These steps open no match bits.
 
 **Empty bins.** A zero row selects no columns. Its match word is zero for every
-register holder. When counting once, the bin therefore has weight one. For pairs
+register holder. A tested empty bin has weight one for `Once` and zero for `Absent`. For pairs
 its amount is also zero, since `T·0 = 0`. In both ways of summing by bin, the
 value and the group indicator of every empty bin are zero. For individual rows, no
-real row takes an empty bin's weight. Padding and markers can receive it. Their
-values and indicators are zero, so they contribute nothing.
+real row takes an empty bin's weight. Padding and markers can inherit either weight.
+Their values and indicators are zero, so they contribute nothing. This also holds in
+each part of a split table and for the constant weights of an untested table.
 
 ## Three-round tests
 
@@ -216,6 +241,10 @@ Both learn `h = c ⊕ κ`, where the dealer knows the XOR `κ` of the masks and 
 in the prime field in round one. For a public answer the sides instead use the same
 random bit from their common seed and send their shares to both neighbours. The dealer
 sends no share of this range. The two masks cancel and only the result opens.
+
+For `Absent` both sides replace `h` by `h ⊕ 1 = (1−c) ⊕ κ` after the lookup.
+The formulas below then give `1−c` and `(1−c)v` with the same mask. The change
+costs no message, round or opening.
 
 **Bits and values.** Let `v_c` be part `o+2` of a value, common to both sides.
 The dealer has the other two parts with sum `v_D`. First has part `o+1` and second
@@ -299,12 +328,12 @@ weight throughout each run. Even an empty bin has one place. The next
 difference cancels its weight. The last map brings the rows into one order
 of length `wide` for all joins. Each unused row takes its own spare place.
 Its weight has no effect because its value and indicator are zero.
-Both maps apply to every join, including the first without groups.
+Both maps apply to every tested table, including the first join without groups.
 
 **Roles.** For fact table `f` of `F` let `t = floor(3f/F)` be its block and `c = (t+J) mod 3`
 its dealer in join `J`, starting at zero. Block `t` starts at table
-`ceil(tF/3)` and ends before `ceil((t+1)F/3)`. Omit the tables of the skipped
-holder from their blocks for a pair test. Keep each remaining table's original
+`ceil(tF/3)` and ends before `ceil((t+1)F/3)`. Omit skipped tables from
+their blocks, including tables with no factors. Keep each remaining table's original
 block and dealer. With `s = 3` block `t` is table `t` of every holder, so an
 omission also leaves the blocks equal. A dealer can have an empty range. The same ranges
 apply to the amounts. The dealer contributes zero to each weight.
@@ -352,8 +381,8 @@ step masks the resulting three summands as usual.
 **Message and draw order.** Each nonempty directed link carries one
 message per computing round. The first such round also carries the
 commitment comparison at the front of every link. For each purpose
-process joins in plan order. Use the smaller product class first for
-counting once. For pair counts take tested registers in plan order.
+process explicit joins in plan order, then the distinct step if present.
+For `Once` and `Absent` process classes by increasing positive factor count. For pair counts take tested registers in plan order.
 Within a batch take fact tables in order and bins in order. For maps
 and row products finish one column, factor or set before the next, and
 take its rows in order. Both parties use each seed in the same order.
@@ -371,10 +400,11 @@ the first factor. The dealer sends the first party's shares in the same
 layout. First and second exchange their summands factor by factor.
 
 Each seed `k_j` between parties `j−1` and `j` has the following draw
-order in a match test. A zero length still uses a draw.
+order in a match test. A zero-length range of a batch still uses a draw.
+A table omitted from a batch contributes no positions to these draws.
 
 1. Draw the cancelling XOR mask for all bins of the batch, `F_Jh·B` for
-   pairs and `FB` when counting once. Draw the second party's
+   pairs and `A_J B` for `Once` or `Absent`. Draw the second party's
    table shares and shift words for dealer `j`, then the first party's
    shift words for dealer `j−1`. Draw the second party's field shares
    of `κ` for dealer `j`.
@@ -384,11 +414,11 @@ order in a match test. A zero length still uses a draw.
    draw the first party's packed `ρ₁` and field mask `μ₁`.
    The field product shares go bin by bin: `ρ₁ρ₂`, `κμ`, then `κv`, `μv`
    and `κμv` for each value column that is summed during the tests.
-3. When counting once with sums during the tests, draw for dealer `j` the
+3. For `Once` or `Absent` with sums during the tests, draw for dealer `j` the
    second party's shares of `κv`, one value column after another.
 
 If the weights are reshared, each party draws one cancelling field mask
-over all `FB` bins after the tests.
+over the `A_J B` tested bins after the tests.
 
 For each map column draw `ρ`, `z` and `m` as above. For each row product
 group draw one vector per factor, weights first and then the value and
@@ -400,18 +430,39 @@ columns in value then indicator order.
 
 ## From SPARQL to a run
 
-The dataset has one named graph for each credential of each holder. `three_party::sparql` takes a query
-whose pattern joins blocks that a holder can evaluate alone:
+Each graph of each holder is a separate named graph. A triple on the default graph
+uses their merge. The planner tries `GRAPH ?m { … }` blocks in order, then
+`SELECT DISTINCT` blocks in order. It takes the first complete assignment.
+The graph name variable must be private to its block. The fact block binds the
+aggregate argument and group if present. It shares a key with each register.
 
-- `GRAPH ?m { … }`, with its own graph variable. Every solution comes from one graph, so from one
-  holder. The solutions of all holders together, with repeats, are the solutions on the dataset.
-- `{ SELECT DISTINCT ?k WHERE { GRAPH ?m { … } } }`, or the same with a single triple pattern on the
-  default graph. Two holders may have the same solution. It then has to count once, which is what the
-  first kind of weight does.
+A plain graph register counts pairs. A DISTINCT register returns only join keys and
+counts once. A DISTINCT block selects from one GRAPH or one triple pattern on the merge.
+As a fact table it returns all projected variables in projection order, including those
+that no join uses. Unbound values have their own marker. An identity containing a
+blank node also includes random digits of its holder, so it equals no identity of
+another holder. Join keys must be bound and may contain only IRIs and literals. Holders stop on bad keys.
 
-One `GRAPH` block is the fact table and shares a variable with every other block. The others are
-register tables. Each holder runs one SELECT query for each table on its own graphs. The module's
-documentation has the full class, and it refuses everything else, with the reason.
+Each outer FILTER conjunct without EXISTS moves to one input block exposing its
+variables, preferring the fact block. Only returned variables are visible for DISTINCT.
+Functions must be deterministic, independent of the evaluation and defined by the engine
+as SPARQL built-ins. Each separate EXISTS or NOT EXISTS conjunct supplies a `Once`
+or `Absent` register. A variable that it shares with a joined table must be in the fact
+table. Its register, like that of MINUS, lists each key once. It takes one merged
+triple or one GRAPH with triples, paths, joins, unions and filters. Each shared variable
+must be bound on every branch. A filter can use only variables certainly bound in its
+own input. A zero-length path with two variable ends can yield a substituted node absent
+from the graph. The planner refuses such a shared endpoint unless another pattern
+requires it to be a graph node.
+
+MINUS on the left spine supplies an `Absent` register. Its right side is one register
+block or one merged triple. The fact block must be on the left and contain every
+shared variable. Without a shared variable MINUS removes nothing. The planner refuses
+that case and variables shared only with later blocks. Registers are numbered in text
+order, with those of EXISTS and NOT EXISTS after all others. The identity register takes
+no extra input. `SumQuery::table` describes its key last on the fact table.
+
+Filters take the effective boolean value of SPARQL 1.2. A `VERSION` other than "1.2" is refused.
 
 **Agreement.** Each holder fixes its rows before it learns the run identifier.
 `SumQuery::rows` records a hash of the exact query bytes and the group terms in
@@ -559,18 +610,18 @@ For rows within the limits, a placement stop has probability at most `2^−45`
 per fact table and join. A store stop has probability at most `2^−45` per
 store. The latter bound also covers a nonmember in the span, which can match
 without a stop. The chance of any such stop or span event is at most
-`Σ_J (F + |H_J|) · 2^−45` in the same model.
+`Σ_J (A_J + |H_J|) · 2^−45` in the same model.
 
 With distinct key hashes, uniform candidates and independent random rows and
 streams, one bound on failure or a wrong answer for the whole query is
 
 `Σ_J ( Σ_f 2^placement_bound(N',B_J,l_J) + Σ_{h∈H_J} 2^store_bound(K_Jh,M_J,l_J,q_Jh,F_Jh) + B_J P_J 2^−63 )`.
 
-Here `f` ranges over fact tables. No independence between tests is needed.
+Here `f` ranges over the `A_J` tested fact tables of each step, including the distinct step. No independence between tests is needed.
 This model idealises the hashes and stream. For uniform 64-bit words the actual bucket
 mapping rounds probabilities. Each draw has probability at most `1+M_J/2^64` times
 its ideal probability. A conservative correction multiplies each join's bound by
-`(1+M_J/2^64)^(2(F N' + Σ_{h∈H_J} K_Jh))`. For `U` distinct input keys add
+`(1+M_J/2^64)^(2(A_J N' + Σ_{h∈H_J} K_Jh))`. For `U` distinct input keys add
 `U(U−1)/2^257` for a collision of their random 256-bit hashes.
 
 **Overflow.** The plan refuses a query unless every possible total and intermediate
@@ -580,15 +631,15 @@ weight is below `p`.
 
 Count 64-bit words over all links. Each shared column costs two copies. Write `D`
 for the store length `start(M−1)+128` and `r = floor(64/a_bits)`. Each holder in `H_J` sends
-`2D` words and, for pairs, `2 ceil(D/r)` more. Each fact table costs `4B` words per join.
-With the column layout it sends another `2BC`, with `C` value columns including
+`2D` words and, for pairs, `2 ceil(D/r)` more. The tested fact tables cost `4A_J B` words per join.
+In columns all fact tables together send another `2FBC`, with `C` value columns including
 any group indicators. For pairs add `2L_J C` words for the local sums over
 all fact tables. With individual rows add `2L_J B` for local amounts instead.
 The map and value costs for individual rows are below.
 
 In the next table `U` counts bins in one batch. For a binary product use
 `B` times the number of fact tables in its class. For the zero test and
-sums when counting once, and for resharing weights, use `U = FB`.
+sums for `Once` and `Absent`, and for resharing weights, use `U = A_J B`.
 For pairs count a zero test, amounts and any sums during tests for each
 `h` in `H_J` with `U = F_Jh B`. Let `P(k)` be twice the sum of
 `ceil(range length/k)` over the three dealer ranges in that batch,
@@ -601,17 +652,17 @@ They omit headers, commitments and other costs independent of the choice.
 | Binary product group of `d` factors, 2 through 4 | 1 per level | `U(2^d−1+2d)` per group |
 | Zero tests | 3 | `10U + P(10) + P(64)` |
 | Amounts per register holder | same 3 | `U(ceil(a_bits(a_bits+3)/128)+4) + P(r) + P(64)` |
-| Sum during tests, once | same 3 | `UC` |
+| Sum during tests, once or absent | same 3 | `UC` |
 | Sum during tests, pairs | same 3 | `3UC` per register holder |
 | Reshare weights first | 1 more | `3U` |
 
 Each level splits the factors evenly into `ceil(count/4)` groups. A class
-with `d` factors takes `ceil(log₄ d)` product rounds. Pair counting skips
+with `d > 0` factors takes `ceil(log₄ d)` product rounds. Pair counting skips
 the product. Take the maximum over all classes and joins. The tests then
 share three rounds. The planner uses the same word cost for bin selection
 and for choosing when to sum. It sums during tests when that costs at most
-`3FB + 2^17` extra words. Otherwise it reshares the weights once at a cost
-of `3FB` words and one extra round. Local sums need no round on either path.
+`3A_J B + 2^17` extra words. Otherwise it reshares the weights once at a cost
+of `3A_J B` words and one extra round. Local sums need no round on either path.
 
 For individual rows write `W = wide`, `S_J = spread` for join `J` and `H`
 for the number of columns per row, one for the value and possibly one for
@@ -622,10 +673,10 @@ products and the markers are independent of the bin count.
 
 | Step | Rounds | Words over all links |
 |---|---|---|
-| Fact values and maps | input | `2F(HW + Σ_J (ceil(S_J/2) + ceil(W/2)))` |
+| Fact values and maps | input | `2FHW + 2 Σ_J A_J (ceil(S_J/2) + ceil(W/2))` |
 | Marker maps with groups | input | `2F ceil(G/2)` |
-| Spread | 1 | `3F Σ_J S_J` |
-| Last order | 1 | `3F Σ_J S_J` |
+| Spread | 1 | `3 Σ_J A_J S_J` |
+| Last order | 1 | `3 Σ_J A_J S_J` |
 | Intermediate product of `d` weights | 1 per level | `FW(2d + 2^d−1−d)` per product |
 | Final products with `d` weights | 1 | `FW(2(d+H) + 2^d−1−d + H(2^d−1))` before summing |
 | Marker selection with groups | 1 | `3FHW` |
@@ -641,7 +692,7 @@ Opening one total takes one round. Opening totals with group presence or opening
 threshold bits takes three. Input and connection setup are outside the round count.
 Commitment comparison shares the first computing round.
 
-**Choosing the layout.** Several joins require rows. A single join without
+**Choosing the layout.** Count the distinct step as a join. Several joins require rows. A single join without
 groups requires columns. A plan that requests an incompatible layout is refused.
 For one join with groups, the default is to find the best sizes for columns, for rows
 with `s = 1` and for rows with `s = 3`. Leave out a choice above `MAX_TESTS` and take the
@@ -663,7 +714,7 @@ earlier levels, which hardly depend on `s`.
 
 | Remaining cost | Words |
 | --- | --- |
-| Values and a last map for each join | `F(2HW + 2k ceil(W/2))` |
+| Values and a last map for each join | `2FHW + 2 ceil(W/2) Σ_J A_J` |
 | Products | `FW(2(w+H) + 2^w−1−w + H(2^w−1))` |
 | Without groups, sum of the full product | `−FW` |
 | With groups, marker map and selection | `F(2 ceil(G/2) + 3HW)` |
@@ -692,8 +743,10 @@ Use UTF-8. The word `m` counts the supplied terms, in order, before any padding.
 It is zero without groups. The source is independent of the run identifier.
 
 **Plan digest.** Compute `D` with `H` over the tag `sparq-mpc/three-party-plan/6`,
-the bytes of `Plan::to_text()`, then one line `sizes B l h:q ...` per join with
-the register holders in `H_J` in order. Append `layout columns`,
+the bytes of `Plan::to_text()`, then one line `sizes B l h:q ...` per step with
+the register holders in `H_J` in order. Distinct facts add the line `distinct facts`
+after `fact`. Explicit absent registers use `register absent` followed by limits.
+The derived identity register has a sizes line only. Append `layout columns`,
 `layout rows 1` or `layout rows 3` for the chosen layout and the number of tables per fact
 holder. If the layout is forced, the plan text itself has a line `layout columns` or
 `layout rows` just after `groups`, without a number. The sizes are decimal. Each line ends
@@ -720,11 +773,11 @@ its commitment. For each table sent it takes a salt of four words as the next
 draw of each seed.
 
 - A register table has the XOR column `S`, then for pair counting the packed XOR column `T`.
-- A fact table has one XOR column per join in order, then the field column `v`.
+- A fact table has one XOR column per step in which it is tested, then the field column `v`.
   For each skipped pair in a pair-counting join, append a field column in
   join order. It holds local sums when summing by bin and local amounts for
-  individual rows. Counting once uses no extra column. For individual rows,
-  each join in order then contributes the spread map and the last map.
+  individual rows. `Once` and `Absent` use no extra column. For individual rows,
+  each tested step in order then contributes the spread map and the last map.
   A single marker map follows if there are groups.
 
 Cut each column of `n` words at `floor(n/3)` and `floor(2n/3)`. In range `o`, parts
@@ -745,7 +798,8 @@ half set to zero.
 **Commitments.** The commitment to part `j` of table `T` is
 `c_j = H("sparq-mpc/three-party-commitment/1" ‖ D ‖ holder ‖ T ‖ j ‖ salt_j ‖ words)`, with the words of
 part `j` of all columns and reorderings of the table in their order. Holders and tables count from 0,
-and fact table `i` of a holder has the number of joins plus `i` as `T`. The commitment to the table is `(c_0, c_1, c_2)`. The
+and register numbers follow the steps. The identity register follows the explicit joins.
+A missing store keeps its number. Fact table `i` of a holder has the number of steps plus `i` as `T`. The commitment to the table is `(c_0, c_1, c_2)`. The
 holder sends all of them to all parties at the end. Each party checks the two that it can compute, and
 the parties compare a hash of all commitments of all holders. This check finishes before
 any answer opens. The salt of a part is known to the two parties that hold it, so the third cannot test a guess against `c_j`.
@@ -757,7 +811,10 @@ by hand in the example takes its source from the plan and has no query to check.
 Reconstruct `v` and the local amount or sum columns by addition modulo `p`.
 Reconstruct the binary columns by XOR.
 For key text `k` use the N-Triples form of the terms with one space between terms.
-Let `K = H("sparq-mpc/three-party-key/1" ‖ k)`. For join number `J` compute
+For identities write `UNDEF` for each unbound variable in its own place.
+If an identity contains a blank node, its text starts with 64 random hexadecimal digits and a
+space. The holder draws the digits once for each table.
+Let `K = H("sparq-mpc/three-party-key/1" ‖ k)`. For step number `J` compute
 
 `h = SHA-512("sparq-mpc/three-party-run-key/3" ‖ run ‖ J ‖ K)`.
 
@@ -790,6 +847,7 @@ A second plan at the end has buckets of eight bins, windows with different
 starts and a key in its second bucket.
 
 *Fact tables.* Check the row count before merging, and the values and groups, against their limits.
+For distinct facts check local uniqueness and derive any identity register from these rows.
 Sort and merge all rows as above, then cut them into `s` tables of at most `N'` rows. No table
 may be left short while a later one has rows. The rest applies to each table with its own rows.
 
@@ -798,10 +856,12 @@ per join, sorted by key. A register opening has no such lists. They stay private
 to the holder and provide a witness for the proof. A zero row alone cannot
 identify the key. No placement list is sent or added to the commitment.
 
-- For each join check that the list gives an injective map `β` of all distinct
+- For a step with no factors the list is empty. In columns assign these rows
+  consecutive places from zero in merged order. No XOR column or maps are shared.
+- For each tested step check that the list gives an injective map `β` of all distinct
   keys to bins. For `β(k) = b` require `floor(b/l) = u_i` for one candidate.
   Write `r_i` in the two words of bin `b`, low word first.
-  For `Once` write two zero words instead exactly when the holder skips its own
+  For `Once` and `Absent` write two zero words instead exactly when the holder skips its own
   pair and `k` occurs in its register. This bin remains occupied. Every bin
   outside the image of `β` is empty and contains two zero words.
 - For each skipped `Pairs` test compute `a(b)` by summing all amounts in this
@@ -821,7 +881,7 @@ identify the key. No placement list is sent or added to the commitment.
   Column `v` contains values in that order. When presence is needed,
   append an indicator column in the same order with one per real row.
   Markers and padding have zero in both columns.
-  - For each join the spread map is a permutation of `0..spread`.
+  - For each tested step the spread map is a permutation of `0..spread`.
     In increasing bin order take place `b` once and then one zero place
     per additional row assigned to that bin. Fill the tail with zero
     places. Take all zero places in increasing order starting at `B`.
@@ -833,7 +893,8 @@ identify the key. No placement list is sent or added to the commitment.
     Check all maps by composing `s1[s2[s3[j]]]` with the prescribed
     seed draws and checking the commitment part of each stage.
 
-An input proof must establish the whole relation, including the prescribed
+The credential-backed input proof excludes distinct facts, absent weights and outer
+filters. For its supported queries an input proof must establish the whole relation, including the prescribed
 free columns and every word of all three parts. The key equations alone allow
 many stores. Some of them also match keys outside the register.
 

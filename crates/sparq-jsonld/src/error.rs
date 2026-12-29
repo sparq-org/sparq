@@ -194,6 +194,27 @@ impl fmt::Display for JsonLdErrorCode {
     }
 }
 
+pub(crate) const CONTEXT_WORK: &str = "context processing exceeds the per-call work budget";
+pub(crate) const DOCUMENT_TOO_DEEP: &str = "the document nests too deeply";
+pub(crate) const TOO_MANY_NULLS: &str = "too many null contexts that do not propagate";
+pub(crate) const TO_RDF_SIZE: &str = "toRdf size limit exceeded";
+pub(crate) const TO_RDF_DEPTH: &str = "toRdf depth limit exceeded";
+pub(crate) const TO_RDF_QUADS: &str = "toRdf quad limit exceeded";
+pub(crate) const SINK_FULL: &str = "the sink takes no more quads";
+
+/// Every reason of [`JsonLdError::limit`].
+pub(crate) const LIMITS: [&str; 9] = [
+    CONTEXT_WORK,
+    DOCUMENT_TOO_DEEP,
+    TOO_MANY_NULLS,
+    TO_RDF_SIZE,
+    TO_RDF_DEPTH,
+    TO_RDF_QUADS,
+    crate::rdf_text::TOO_MUCH_MEMORY,
+    SINK_FULL,
+    crate::json::NESTS_TOO_DEEPLY,
+];
+
 /// A JSON-LD 1.1 processing error: a spec [`JsonLdErrorCode`] plus optional human-readable
 /// context. The code is the load-bearing, machine-checkable part; `detail` is advisory.
 #[derive(Clone, Debug, Eq)]
@@ -231,10 +252,18 @@ impl JsonLdError {
     }
 
     pub(crate) fn limit(reason: &'static str) -> Self {
+        debug_assert!(LIMITS.contains(&reason), "{reason}");
         Self {
             is_limit: true,
             ..Self::with_detail(JsonLdErrorCode::ContextOverflow, reason)
         }
+    }
+
+    /// The limit of this processor that the document passed, if that is the error. It quotes
+    /// nothing from the document, and [`crate::untrusted::is_limit`] holds for it.
+    #[must_use]
+    pub fn limit_message(&self) -> Option<&str> {
+        self.detail().filter(|_| self.is_limit)
     }
 
     /// The spec error code.

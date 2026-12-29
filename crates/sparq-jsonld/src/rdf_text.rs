@@ -13,9 +13,16 @@
 //! 2. [`TextBudget`] while parsing, for what it yields. It sees nothing else.
 //! 3. For JSON-LD, [`check_untrusted_jsonld`](crate::untrusted::check_untrusted_jsonld) in place
 //!    of the first.
+//!
+//! A reader that parses a document while it arrives can check the nesting alone with
+//! [`TripleTermNesting`].
+
+mod nesting;
 
 use std::collections::HashMap;
 use std::fmt;
+
+pub use nesting::TripleTermNesting;
 
 /// Text that terms may expand to per byte of the document.
 const EXPANSION_PER_BYTE: usize = 64;
@@ -31,6 +38,8 @@ const MAX_TRIPLE_TERM_NESTING: usize = 128;
 /// The error for a document whose terms expand too far. It quotes nothing from the document.
 pub const EXPANDS_TOO_FAR: &str =
     "the terms in the RDF document expand to too much text for its size";
+/// The error for a JSON-LD document whose values or graphs take too much memory for its size.
+pub const TOO_MUCH_MEMORY: &str = "the JSON-LD document takes too much memory to expand for its size";
 /// The error for a document whose triple terms nest too deeply.
 pub const NESTS_TOO_DEEPLY: &str = "the RDF document nests triple terms more than 128 deep";
 /// The error for N3 that this module cannot read as the parser would.

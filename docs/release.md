@@ -1,8 +1,163 @@
 # Release runbook
 
-How to cut a sparq release. Everything below is **maintainer-triggered**: the version PR merge
-cuts the tag, while registry uploads require either the one-time bootstrap commands or an
-explicit `publish.yml` dispatch.
+## Scheduled releases
+
+**Review the single version PR when the release train asks.** One maintainer
+approval is enough. After approval the train checks the proposal again, merges it
+and follows the release through the tag. Agents must never approve or merge a
+version PR without the maintainer's own word.
+
+1. Every hour at minute 43 UTC, [release-train.yml](../.github/workflows/release-train.yml)
+   checks out `main` when the decision runner starts. If the branch moves while
+   deciding, the job fetches main and its tags and restarts with the new code.
+   After three attempts it reports `WAIT`. The summary gives the reason. If no
+   shipped content changed since the last final tag, there is nothing to release.
+   Otherwise the App opens or updates one PR from `release-plz-main`. An unapproved
+   PR accumulates changes for up to a day between refreshes.
+2. On any day, once the last tag is at least 24 hours old, `main_health.py`
+   reports green main and `ci-fast` passes on the current PR head, the train
+   requests the maintainer's review once for this version. The PR body gives
+   the reason. Review the changelog, version records and guest pin.
+3. Only the designated maintainer's latest non-dismissed review counts. Approval
+   belongs to this PR and version. A same-version refresh keeps it only if the
+   reviewed commit and every intervening head can be traced to main builds by
+   this App. The train regenerates their trees and checks the build artifact
+   that binds the pin and the previous head. A new version needs a new review.
+4. The train applies `release:landing` to the open, approved PR while waiting
+   for a refresh or checks. The merge queue stands back for **at most three
+   hours**. Even on a busy `WAIT` tick, the writer can independently verify the
+   same approval and apply just this label. This gives the next hourly run a
+   stable base for the guest build and the following run a chance to merge.
+   Runner delays and failing checks can outlast the hold. The time limit never
+   waives a check. After merge, an untagged workspace version on main is the
+   queue's second signal to stand back while suites run on the version commit.
+   Before a squash merge the train rechecks main, the exact head, reviews,
+   conflicts, configuration and
+   the [release interval](#8d-publish-rate-protections-issues-1135-2552--what-stops-a-runaway-release).
+5. [post-merge.yml](../.github/workflows/post-merge.yml) starts the full suites.
+   [release-plz.yml](../.github/workflows/release-plz.yml) targets the commit
+   that last changed the workspace version line. If its first attempt has to wait,
+   the train dispatches the guarded tag job again once every suite passes **on
+   that commit**. An untagged version blocks the next proposal.
+6. A final tag push starts [release.yml](../.github/workflows/release.yml).
+   The GitHub Release always carries the CLI and desktop archives. After release
+   verification and the image decision below, the last job dispatches
+   [publish.yml](../.github/workflows/publish.yml) at the same tag for the three
+   public npm packages, PyPI and crate attestations. Optional native Solid packages
+   stay off. The crates.io bootstrap and upload policy in §4 are unchanged.
+
+### When main moves
+
+Every later job checks out the decision commit. The build artifact binds that
+base, the generated tree including the pin, and the preceding PR head. A proposal
+can still open or land on a newer main if the base is its ancestor, every shipped
+fingerprint is known and unchanged, and the changelog inputs still match. Changes
+to guest inputs, manifests, lock files or the changelog require a refresh.
+
+The train predicts the squash with `git merge-tree --write-tree`. It compares the
+entire difference from newer main, including file modes, with a release regenerated
+there using the original version and date. The pin must match the verified build
+byte for byte. This preserves unrelated edits, including prose in a file updated by
+the release. A conflict or mismatch makes the PR stale. An approved stale PR gets
+an immediate refresh.
+
+Writers recheck main before writing. If it moves during verification, the job
+waits for the next run. The [GitHub merge API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
+pins the PR head SHA. It has no base SHA condition, so the last main check and
+the merge cannot be atomic.
+
+### Controls
+
+[`ci/release-train.toml`](../ci/release-train.toml) holds or releases the scheduled
+train. With `state = "paused"` it neither asks for a review nor merges. Change it to
+`state = "on"` to enable both. The writer reads the file from the head
+of main immediately before acting. A pause in either control holds the scheduled
+release, including after approval. A missing, unreadable or unrecognized file
+also pauses it. Proposal refreshes may continue.
+
+Set these **repository** variables in GitHub. Jobs use the workflow's
+[`vars` context](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#vars-context).
+A change counts from the next run.
+
+| Variable | Effect |
+|---|---|
+| `RELEASE_MAINTAINER` | GitHub login for review. Unset or empty selects `jeswr`. The PR must be App-authored. |
+| `RELEASE_APPROVAL` | Only the exact value `auto` waives the review. Every other value, including unset, requires approval. All other checks still apply. |
+| `RELEASE_TRAIN` | Unset, empty or `on` allows the file to control review requests and merges. Every other value holds the scheduled release. |
+
+For a preview, run the **release-train** workflow on `main` with the default
+`dry_run=true`. It can build the patch, with no PR, label, issue, dispatch or merge.
+Set `dry_run=false` for a live decision. `now=true` brings a refresh forward and
+keeps the minimum interval. An optional `version=X.Y.Z` must exceed the current
+workspace version. Leave it empty for normal version selection. See §8e for the
+App installation and job permissions.
+
+### One tag, selective publication
+
+`python3 scripts/release_content.py vX.Y.Z HEAD` prints the shipped-content
+fingerprints. Each includes the applicable source, normal and build dependencies,
+features, resolved external versions, toolchain and build recipe. Tests, benches,
+examples, prose, CI orchestration and first-party version bumps do not by
+themselves cause a release. Uncertain build inputs count as changed.
+
+The source guard, tag gate, provenance and installation instructions all use
+one workspace version and tag. Each package can skip numbers harmlessly. Its
+next publication takes that day's shared version. The publisher compares each
+package with the tag for **its own latest registry version**. No previous
+publication or no matching tag means publish. An unreadable registry stops the
+job. A published package that needs an unchanged sibling pins the retained
+version in the outgoing manifest. When the server image is unchanged, both the
+image build and its provenance job skip, `latest` stays put and the release
+notes give the usable image tag.
+
+The committed changelog records the offline package plan and links to the
+release. The registry decisions and reasons appear in the workflow summaries.
+The package changelog in the GitHub Release records the verified published and
+retained versions, including corrections from a partial retry. That is the
+installation reference if a registry missed an earlier publication. The tagged
+source stays immutable.
+
+## Manual version PRs and recovery
+
+**Private security releases stay manual.** Keep private preparation in the
+maintainer's process. Use a hand-written version PR on its own branch, outside
+the reserved `release-plz-main` branch. Follow §1 for the version records and
+guest pin. The maintainer reviews and merges it. No train marker, App author
+or train approval is required on that PR. Once a version is on main the same
+suite checks, tag guards and publishing flow apply.
+
+If a release stalls, inspect the decision summary and the single open
+`[release] Release train needs attention` issue. The train reports an untagged
+version with red suites or a wait of 24 hours, a failed release or publication,
+and foreign commits on the proposal branch. It refuses to overwrite those commits.
+
+- **Before the tag**, run `python3 scripts/main_health.py --commit <version-commit>`
+  and follow its per-suite instructions (§3). Once green, wait for the next tick
+  or run `gh workflow run release-plz.yml --ref main`. The same guards run again.
+- **After the tag**, inspect the failed jobs and retry only those jobs with
+  `gh run rerun <run-id> --failed`. Keep the original tag and commit. A source
+  or workflow defect needs a fix-forward version (§3b). A manual `release.yml`
+  dispatch uses its own image namespace and does not start registry publication.
+- **Partial registry upload**, dispatch `publish.yml` at the original final tag
+  with the relevant inputs. A complete retry uses the following command.
+
+```sh
+gh workflow run publish.yml --ref vX.Y.Z \
+  -f publish_npm=true -f publish_solid_server=true \
+  -f publish_eyereasoner_compat=true -f publish_solid_server_native=false \
+  -f publish_pypi=true -f attest_crates=true -f publish_unchanged=false
+```
+
+Use `publish_unchanged=true` only to force selected packages through the
+content comparison. Existing uploads still require provenance. npm checks each
+package's integrity digest, repository, publishing workflow, source tag and
+commit. PyPI checks every distribution against its
+[PEP 740 provenance](https://docs.pypi.org/api/integrity/) and SHA-256.
+For a byte-different rebuild it downloads the original, checks its digest and
+requires a [GitHub build attestation](https://cli.github.com/manual/gh_attestation_verify)
+for those bytes from `publish.yml` at this exact tag and commit. New files are
+attested before upload so a later retry can make that check. Only missing files
+go to PyPI. Missing or inconsistent evidence stops publication.
 
 ## 0. One-time pre-release steps (before the first complete v0.1.4 release)
 
@@ -108,36 +263,40 @@ published manifests, allowing workspace-only tests without adding a registry edg
 version PR must update the root version, every shipped path-dependency requirement, and
 `Cargo.lock` together; the release guard refuses an incomplete dependency closure.
 
-The recovery version PR must set these files explicitly to **0.1.4**. This is deliberately not a
-release-plz-generated PR: before the first dependency-first crates.io bootstrap,
-`release-plz update` runs `cargo package` while calculating changes and Cargo cannot resolve
-the unpublished inter-crate registry dependencies, including in its temporary package graph.
-While `release-plz.toml` has `git_only = true` and `publish = false`, the Release-PR job
-explicitly skips automatic version calculation. The separate tag job remains active and
-creates the new version's tag after the manual version PR merges. It tags the commit that
-last changed `version` in the root `Cargo.toml`, not whatever `main` head its run starts on,
-so a later push cannot move the tag off the version commit.
-After all 12 crates (and the fork) exist, flip `git_only = false` only in the same change that enables
-crates.io OIDC publishing. A generated release-plz PR can resume Cargo versioning then,
-but it is **not merge-ready** until the same PR also aligns every public npm manifest and
-its shared root-lock workspace record. Keep the manual cross-ecosystem version-PR review
-step until that augmentation is automated; the source guard refuses a mismatched tag.
+The train runs `scripts/release_prepare.py` from a full checkout. It compares
+the commit with its latest ancestor `vX.Y.Z` and reads first-parent commits.
+Below 1.0, a breaking change in a publishable package's own directory bumps the
+minor version. Other changes bump the patch. From 1.0, breaking changes bump the
+major, features the minor and other changes the patch. A shipping change without
+a conventional commit still gets a patch and a changelog entry. The starting
+point is the workspace version, including an untagged version.
 
-release-plz does not version npm workspaces. The public `@sparq-org/sparq`,
-`@sparq-org/solid-server`, and `@sparq-org/eyereasoner-compat` manifests and
-their workspace records in the shared root `package-lock.json` must also move to **0.1.4**.
-The compatibility package skips
-0.1.1 and 0.1.2: its registry release is still 0.1.0, while its source has changed since that publish.
-The desktop Cargo manifest, Tauri installer configuration, GUI frontend manifest and
-their lock records also target 0.1.4; private tooling and the independent LWS crate keep
-their own versions. PyPI's version is derived from the Cargo workspace. This version PR prepares 0.1.4;
-its merge is the release-triggering change, not evidence of successful publication.
+For a manual PR, keep Cargo path requirements and all affected lock files,
+npm manifests and shared workspace records, the desktop configuration and
+the Wasmer lock delta aligned. The Python package inherits the workspace version.
+The preparer can write these records locally from a clean checkout. It defaults
+to the commit date, accepts `--version X.Y.Z` and `--date YYYY-MM-DD` and exits
+with status 3 when no shipped content changed. It creates no Git refs.
+
+After the bump, use the toolchain in
+[zk-exact-setup](../.github/actions/zk-exact-setup/action.yml) to refresh the
+guest pin. This separate step applies to hand-written bumps too.
+
+```sh
+export RISC0_BUILD_LOCKED=1
+out="$(mktemp -d)"
+cargo run --locked --manifest-path zk/sparql-evaluator/Cargo.toml \
+  -p sparq-proved-evaluator --features authenticated-rdf \
+  --example export_authrdf_guest -- "$out"
+python3 scripts/release_prepare.py --pin "$out/pin.json"
+```
 
 ## 2. Changelog
 
-Add a `## [X.Y.Z] - YYYY-MM-DD` section to `CHANGELOG.md` (Keep-a-Changelog format:
-Added / Changed / Fixed / Removed). Performance claims go in only with a pointer to the
-measurement (e.g. `bench/qlever-baselines.md`). Add the compare/tag link at the bottom.
+Keep hand-written notes under `## [Unreleased]`. Preparation moves them intact
+under the dated version heading, appends merged changes with breaking entries
+first and updates compare links. Manual PRs should preserve the same structure.
+The version entries below are historical records.
 
 ### v0.1.10
 
@@ -238,14 +397,9 @@ applies). v0.1.5 is also the first crates.io bootstrap target.
 
 ## 3. Tag push → what CI does
 
-Merging the maintainer-reviewed first-release/version PR runs `release-plz release`. Only
-the dependency-final `sparq-cli` entry is allowed to create the workspace tag, so exactly
-one `vX.Y.Z` is pushed. Manual fallback only:
-
-```sh
-git tag vX.Y.Z
-git push origin vX.Y.Z
-```
+Only the dependency-final `sparq-cli` entry in `release-plz.toml` creates
+the workspace tag. A main push or a dispatch of `release-plz.yml` on main runs
+the same guarded tag job. Use that job for recovery.
 
 Pushing the tag triggers `.github/workflows/release.yml`:
 
@@ -265,10 +419,10 @@ Pushing the tag triggers `.github/workflows/release.yml`:
    paths also re-read the remote tag immediately before their irreversible write and refuse
    if it no longer identifies the workflow commit.
 
-   Last in `setup`, `python3 scripts/main_health.py --commit "$GITHUB_SHA"` requires the full
+   Before the container comparison, `python3 scripts/main_health.py --commit "$GITHUB_SHA"` requires the full
    post-merge suites to be **green at the release commit**. Only `ci-fast` gates a merge, so
    the heavy suites (`zk-toolchain`, `zk-exact-evaluator`, `gui`, `js`, the site and
-   conformance lanes, and the rest of its `SUITES` list) run on the push to `main`; this is
+   conformance lanes, and the rest of its `SUITES` list) run after it; this is
    the last place they can still be insisted on.
 
    **The rule is deliberately blunt: each suite needs a passing run whose `head_sha` IS that
@@ -290,9 +444,8 @@ Pushing the tag triggers `.github/workflows/release.yml`:
    far longer; on that first pass nothing is red and several suites simply have no answer
    yet. The gate prints one of four things, and each names its own next step:
 
-   - `NOT READY YET … Still running, or unreadable` — wait, then run the tag job again with
-     the `gh api -X POST repos/<owner>/<repo>/actions/runs/<run id>/rerun-failed-jobs` it
-     prints, with this run's own id already filled in. Nothing retries on its own.
+   - `NOT READY YET … Still running, or unreadable` — wait for the next train
+     decision. An unreadable result cannot authorize a tag.
    - `NOT READY YET … No runner ever took a job of these` — a job nobody picked up (a
      capacity shortage or a runner image the hosted pool no longer offers). GitHub records
      that as `cancelled`, so it is **not** a verdict on the commit and no fix is owed; start
@@ -301,7 +454,9 @@ Pushing the tag triggers `.github/workflows/release.yml`:
      release run ended. Never use the whole-run `…/rerun` on a release run: it pushes the
      container image again.
    - `NOT READY YET … No verdict on this commit and none on its way` — the suite never ran
-     there, or its waiting run was replaced by a later merge's. Waiting will not help. The gate
+     there, or its waiting run was replaced by a later one. While the version commit is `main`'s
+     newest, `post-merge.yml` starts each suite that has not run there (see below), so look at
+     its newest run first. Once `main` has moved on, waiting will not help. The gate
      prints the dispatch commands, including, when `main` has moved on, the branch to point at
      the commit and the call that deletes it afterwards. Every suite accepts a
      `workflow_dispatch` and runs in full on it, none can publish or deploy, and the branch
@@ -319,11 +474,18 @@ Pushing the tag triggers `.github/workflows/release.yml`:
    arguments to see the current state of `main` and, when a suite is red, the merges since it
    last passed.
 
-   **After a version PR merges, the whole procedure is:** watch the suites on the version
-   commit; run `python3 scripts/main_health.py --commit <version commit>` to see where they
-   stand; do what the one refusal it prints says — wait, re-run, or dispatch; then re-run
-   `release-plz.yml`'s tag job. When every suite has a passing run on that commit, the tag is
-   created and `release.yml` takes over, re-checking the same rule at the tag.
+   **The suites start by themselves on the version commit.** On other commits a suite waits for
+   its interval and runs only when its inputs changed (`ci/post-merge.toml`). But while the
+   workspace version has no tag and the version commit is `main`'s newest, `post-merge.yml`
+   starts every suite of the release gate that has not run on it: at the merge, and again each
+   hour. **Hold other merges until the suites have started.** A run started later is on a later
+   commit and does not count for the release; the log of `post-merge.yml` then says so. A suite whose
+   run on the version commit was cancelled is started again once. After that, use the command the
+   gate prints, or `gh workflow run post-merge.yml --ref main -f all=true` while the version
+   commit is still the newest. That leaves out the long daily checks, which no release needs.
+
+   The train waits for a passing run of every suite at that commit. It then
+   starts the tag job again. `release.yml` rechecks the same rule at the tag.
 1. **package** — builds `sparq-cli` for every hardware tier (same matrix as `dist.yml`:
    arm64/x64 darwin, x86-64 baseline/v2/v3/v4 + arm64 Linux, x64/arm64 Windows) and packages
    each as `sparq-cli-vX.Y.Z-<tier>.tar.gz` (`.zip` on Windows) containing the binary,
@@ -331,11 +493,12 @@ Pushing the tag triggers `.github/workflows/release.yml`:
 2. **release** — generates `SHA256SUMS` over all archives and creates the GitHub Release
    with every archive + the checksum manifest attached (plus auto-generated notes linking
    to `CHANGELOG.md`). Verify with `shasum -a 256 -c SHA256SUMS`.
-3. **docker** — builds the `Dockerfile` and pushes
-   `ghcr.io/sparq-org/sparq-server:{X.Y.Z, X.Y, latest}` using the workflow's own
-   `GITHUB_TOKEN` (ghcr needs no extra secrets). **To disable container publishing**,
-   delete the `docker` job from `release.yml` (or gate it with `if: false`) — the other
-   jobs are independent of it.
+3. **docker** builds and pushes the changed server image to
+   `ghcr.io/sparq-org/sparq-server:{X.Y.Z, X.Y, latest}`. The separate
+   `provenance-container` job attests the pushed digest.
+4. **publish** dispatches the top-level trusted publisher at a final tag only
+   after `release` and `verify-provenance` succeed and both image jobs either
+   succeed or skip because the image was retained. A failed image job blocks it.
 
 Note: [GPT-5] `dist.yml` is manual-dispatch only; it does not run on `v*` tags. Both
 `dist.yml` and `release.yml` call the reusable `build-matrix.yml`, which is the single
@@ -480,13 +643,16 @@ drift.
   what is stripped. It refuses a non-optional edge to an unpublished crate, a stripped
   `default` feature, or one published crate enabling a stripped feature of another.
 - **The spargebra fork ships as `sparq-spargebra`.** Every sparq crate depends on
-  `spargebra = { package = "sparq-spargebra", version = "0.4.6", path = "vendor/spargebra" }`,
+  `spargebra = { package = "sparq-spargebra", version = "0.4.8", path = "vendor/spargebra" }`,
   so the published crates keep the SPARQ-PATCHES.md fixes, including §8's recursion-depth
   cap on the unauthenticated `/sparql` endpoint and §10's `MULTIPLICITY()`. (A plain
   `spargebra = "0.4"` would silently resolve unpatched upstream on crates.io.) The library is
   still named `spargebra`, so no source changes. It is versioned independently of the
   workspace, sits outside release-plz's version group, and is published by hand only when
-  its own version changes. Third-party crates that name upstream `spargebra` (oxigraph in
+  its own version changes. Publish the fork before the crates that use it. Version
+  `0.4.8` fixes variable aliases in GROUP BY. Publish the fork before releasing dependent crates.
+  `0.4.7` is the minimum for `resolve_iri_reference`, which `sparq-core` re-exports
+  under the `iri-resolution` feature. Third-party crates that name upstream `spargebra` (oxigraph in
   the bench/differential harnesses) are routed to it through the unpublished re-export shim
   `vendor/spargebra-shim` in `[patch.crates-io]`.
 
@@ -588,7 +754,7 @@ Users get `sparq-cli` plus a `sparq` symlink on PATH.
 
 ## 7. Post-release
 
-- Check the release page artifacts + `SHA256SUMS`, `docker run ghcr.io/sparq-org/sparq-server:X.Y.Z`,
+- Check the release page artifacts + `SHA256SUMS`, the image version named in the release notes,
   and the crates.io pages render the README.
 - **Confirm the isolated-builder provenance verified** (issue #4571 / GX-11 / SL-B3-b). After the
   Release is cut, `release.yml`'s `verify-provenance` job calls
@@ -625,8 +791,8 @@ Users get `sparq-cli` plus a `sparq` symlink on PATH.
   registers. Keep the wording bounded: the verified property is *unforgeable provenance*, not a
   hardened build (the generic generator signs digests our build jobs reported), and the ghcr.io
   container image is still in-band **L2** — so GX-11 narrows, it does not close.
-- Bump `[workspace.package] version` to the next `-dev` cycle if desired, and start a new
-  `## [Unreleased]` section in `CHANGELOG.md`.
+- Check the verified package changelog and the new `## [Unreleased]` section.
+  Leave the tagged workspace version in place until the next version PR.
 
 <!-- [OPUS-4.8] release publishing tracked: bead sq-7re (wheels matrix). PyPI name resolved by sq-8slf (was sq-ed5). -->
 ## Python wheels (PyPI) — wired through Trusted Publishing
@@ -643,8 +809,7 @@ macOS arm64/x64, and Windows x64 wheels plus an sdist, then publishes through Py
 Trusted Publishing with native PEP-740 attestations. The upload waits for the sdist, so
 `python.yml` builds and installs it on pull requests too. The sdist carries `vendor/`
 except `vendor/zk-sdk`, so a new `[patch.crates-io]` entry in the root `Cargo.toml` needs
-nothing more if its crate lives elsewhere in `vendor/`. The only remaining prerequisite is
-the pending publisher registration in §8b; no manual PyPI bootstrap upload is needed.
+nothing more if its crate lives elsewhere in `vendor/`. See §8b for the trusted publisher settings.
 
 <!-- [OPUS-4.8] sq-v286.11 (maintainer #758): CI publishing via OIDC trusted publishing. -->
 ## 8. CI publishing — OIDC trusted publishers (the one-time `needs:user` registry-side steps)
@@ -665,9 +830,8 @@ The primary `npm` job authenticates entirely via OIDC trusted publishing (no `NO
 `npm@^11.5.1` (the trusted-publishing CLI floor — Node 22's bundled npm can be older) and keeps
 `--provenance --access public`.
 
-`@sparq-org/sparq` and `@sparq-org/solid-server` already exist at 0.1.1. Their manual
-bootstrap is complete; **do not run it again or try to republish those versions**.
-Before the 0.1.4 release, verify the remaining registry-side configuration:
+All three public packages have been bootstrapped. Never republish an existing
+version. Check these settings when maintaining the trust configuration.
 
 1. Confirm the `sparq-org` npm organization and the publisher's package-creation rights.
 2. Confirm any bootstrap granular token has been removed.
@@ -678,10 +842,9 @@ Before the 0.1.4 release, verify the remaining registry-side configuration:
    - Environment: **leave blank** (the `npm` job uses no GitHub Environment)
    - Allowed actions: **`npm publish`**
 
-`@sparq-org/eyereasoner-compat` already exists at 0.1.0, so it only needs its Trusted
-Publisher checked. Subsequent CI publishes use the exact-tag command in §2 and verify
-registry provenance (`npm audit signatures`). The bootstrap versions themselves remain
-unattested; configuring Trusted Publishing now does not add attestations to old versions.
+The publisher checks registry provenance for each package. Consumers can run
+`npm audit signatures`. Trusted Publishing cannot add attestations to earlier
+unattested bootstrap versions.
 
 ### 8b. PyPI `sparq-rdf` — WIRED (`publish.yml` `pypi-publish` job)
 
@@ -771,8 +934,8 @@ you flip.
    removed). It keys on **head branch, author and title —
    never a label**, because anything holding `pull-requests: write` can add or remove a
    label. Adding `review:pass` to the Release PR does not make it armable. It fails closed:
-   an unknown head branch refuses rather than admits. The Release PR is merged by a
-   maintainer, by hand, deliberately.
+   an unknown head branch refuses rather than admits. Only the dedicated
+   release train handles the scheduled PR under the controls above.
 
    **Read "armed" literally.** The PreToolUse hook recognises `gh pr merge` **with**
    `--auto`. A direct `gh pr merge <n> --squash` (no `--auto`), `--admin`, a
@@ -792,8 +955,8 @@ you flip.
    override flag; only the fixed v0.1.3 recovery evidence above can admit a shorter
    interval. Ordinary publication still requires the full 24 hours.
 3. **The same interval, on the tag-push path** (issue #2552). Protection 2 only covers
-   releases that go through the Release PR. §3's canonical instruction — push a `vX.Y.Z`
-   tag — fires `release.yml` **directly**, which was previously uncadenced: a hand-pushed
+   releases that go through the Release PR. A `vX.Y.Z` tag push fires
+   `release.yml` **directly**. Before this guard, a hand-pushed
    tag (or a script pushing one) could cut a release minutes after the last. The guard now
    also runs in `release.yml`'s `setup` job, the job every other job there depends on, so a
    refusal stops the archives, the SBOM/VEX, the GitHub Release and the ghcr image.
@@ -807,8 +970,8 @@ you flip.
 
    It is **unconditional** — `workflow_dispatch` builds are guarded too because they
    publish Release assets and container images. GitHub suppresses the downstream release
-   event when these assets are published with `GITHUB_TOKEN`; registry uploads then need
-   the separate explicit package dispatch. Both workflows require an exact existing tag,
+   event when these assets are published with `GITHUB_TOKEN`. The last job starts
+   the explicit package dispatch on final tag pushes. Both workflows require an exact existing tag,
    matching checkout commit and manifest versions. A `-dev` tag also needs matching
    prerelease manifest versions; untagged experiments belong in local builds.
    `scripts/tests/test_release_publish_guard.py` pins the step's `run:`, that it carries
@@ -836,61 +999,24 @@ the cadence verdict it *would* return. It only ever runs `git`, never `cargo`.
 > dependency-first order is the exact bootstrap order in §4; any mismatch blocks the
 > crates.io flip.
 
-### 8e. release-plz forge token — configured and verified (issue #3273)
+### 8e. Release App and workflow permissions
 
-For the first complete release, the checked-in v0.1.4 recovery version PR replaces the generated
-Release-PR because `release-plz update` cannot package the unpublished dependency closure.
-The privileged forge token below is still required **before that PR merges**: the
-`release-plz release` job uses it to push `v0.1.4` as a normal actor so the tag starts
-`release.yml`. Once the 13-name crates.io bootstrap (§4) and post-bootstrap config flip are complete,
-the same token also restores normal generated Release-PRs.
+Install `sparq-orchestrator` on this repository with Contents and Pull requests
+write access. Pull requests write also covers
+[creating the landing label](https://docs.github.com/en/rest/issues/labels#create-a-label)
+on first use. Configure
+`ORCHESTRATOR_APP_ID` and `ORCHESTRATOR_APP_PRIVATE_KEY`. The train accepts
+`RELEASE_PLZ_TOKEN` only as a fallback App installation token. A personal token
+cannot open the version PR. The tag job keeps its existing token chain. Its final
+`GITHUB_TOKEN` fallback cannot trigger the downstream tag-push workflow, so keep
+the App available.
 
-`release-plz.yml` cannot open the Release-PR with the workflow's own `GITHUB_TOKEN`: the
-repo/org setting **Settings → Actions → General → "Allow GitHub Actions to create and approve
-pull requests"** is disabled, so every push to `main` ends in
-`Failed to open PR … 403 Forbidden … /pulls`. The job is advisory and the known 403 is
-contained loudly (signature + live probe), so nothing goes red — but no Release-PR is opened,
-which is what the version/changelog automation and the GUI-download release depend on.
-
-Both jobs now pick their forge token in this order, so **no workflow edit is needed** — only
-the secret:
-
-```text
-App token (ORCHESTRATOR_APP_ID + ORCHESTRATOR_APP_PRIVATE_KEY)  ← preferred
-  || RELEASE_PLZ_TOKEN     (fine-grained PAT: contents:write + pull_requests:write)
-  || GITHUB_TOKEN          (fallback; cannot open PRs while the setting is disabled)
-```
-
-**Historical verification, 2026-08-31:** `ORCHESTRATOR_APP_ID` and
-`ORCHESTRATOR_APP_PRIVATE_KEY` were present, and run `33434042300` successfully minted the
-App token in both the Release-PR and tag jobs. Reconfirm that the App credentials still mint
-a token before merging the v0.1.4 version PR; no PAT or Actions-setting change is needed
-when that probe succeeds.
-
-**Recovery if that App credential is removed or expires — do exactly one:**
-1. Provision `ORCHESTRATOR_APP_ID` + `ORCHESTRATOR_APP_PRIVATE_KEY` (the App used by
-   `release-plz.yml`'s token mint; install it on this repo with contents + pull-requests
-   write), **or**
-2. add a `RELEASE_PLZ_TOKEN` repo secret (fine-grained PAT, same two permissions), **or**
-3. enable the repo setting above.
-
-Options 1–2 also fix a second, independent problem: GitHub suppresses workflow triggers for
-events created with `GITHUB_TOKEN`, so a `v<version>` tag pushed by the `release-plz / tag` job
-would **not** fire `release.yml` (`push: tags: ["v*"]`) — the tag→`release.yml` handoff §3
-describes. A minted App token / PAT is a normal actor and does fire it. Option 3 alone does not.
-
-Once a privileged token is configured the containment step no longer tolerates a 403 at all: a
-provisioned token that still 403s is a real failure (App not installed, PAT expired or
-under-scoped) and fails the job. Promotion: after a main run is observed opening/updating the
-Release-PR, drop the `(advisory)` token from the job name, delete the containment step and
-remove the entry from `.github/advisory-registry.json`.
-
-**You do not have to watch for that moment.** The `release-plz-pr` job self-reports: on every
-successful run it re-runs the same side-effect-free PR-creation probe (`POST /pulls` with
-`head == base`, which can never create a PR), and the moment that probe returns **422** instead
-of **403** — authorization passed, only the body was rejected, i.e. PR-creation is unblocked —
-the run emits a `release-plz Release-PR promotion unblocked (sq-lonae)` warning naming the three
-edits above. The probe runs even on success because `release-plz release-pr` also exits 0 when
-there is simply nothing to release, which says nothing about whether PR-creation is allowed.
-A probe that returns anything else (or does not complete) is reported as inconclusive and never
-claims readiness, and the step can never fail the release path.
+The decision reads Contents for refs, Actions for runs, jobs and artifacts,
+Checks for annotations, and Pull requests for proposals and reviews.
+Only the build job runs the guest compiler.
+It receives no secrets and uploads one patch from the decision commit. The
+proposal job checks the allowed paths, modes and bytes in a private Git index
+before updating the branch with an exact lease. PR and merge operations use
+the App. The workflow token files the deduplicated issue and starts the guarded
+tag retry. Only the final job of `release.yml` has Actions write access to start
+`publish.yml`. The top-level publisher remains the trusted OIDC identity.

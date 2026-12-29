@@ -226,9 +226,21 @@ impl ZkTrace {
 
 thread_local! {
     static ENABLED: Cell<bool> = const { Cell::new(false) };
+    static PREPARATIONS: Cell<usize> = const { Cell::new(0) };
     /// Depth of FILTER (NOT) EXISTS evaluation (step/filter suppression).
     static EXISTS_DEPTH: Cell<u32> = const { Cell::new(0) };
     static STATE: RefCell<State> = RefCell::new(State::default());
+}
+
+pub(crate) fn record_preparation() {
+    PREPARATIONS.with(|n| n.set(n.get().saturating_add(1)));
+}
+
+/// Count and reset this thread's algebra preparation attempts, including
+/// rejected VERSION declarations. For tests of pre-evaluation checks.
+#[doc(hidden)]
+pub fn take_preparation_count() -> usize {
+    PREPARATIONS.with(|n| n.replace(0))
 }
 
 /// One pattern's accumulating input set. Terms are materialized at record
@@ -584,6 +596,46 @@ mod tests {
         assert_eq!(p0.triples.len(), 1);
         assert_eq!(p0.triples[0][2].to_string(), "<http://ex/b>");
         assert!(p0.graph.is_none() && !p0.in_exists);
+    }
+
+    #[test]
+    fn limited_query_records_one_ordinary_trace() {
+        use std::fmt::Write;
+        let mut data = String::from("@prefix : <http://ex/> .\n");
+        for (p, n) in [("p", 300), ("q", 300), ("r", 400), ("s", 400)] {
+            for i in 0..n {
+                writeln!(data, ":k{i} :{p} :k{i} .").unwrap();
+            }
+        }
+        let g = graph(&data);
+        let q = "PREFIX : <http://ex/> SELECT * { ?a :p ?b . ?b :q ?c . ?c :r ?d . ?d :s ?e }";
+        let check = |max_rows| {
+            let budget = crate::QueryBudget {
+                max_rows: Some(max_rows),
+                ..Default::default()
+            };
+            let run = || {
+                let _guard = install();
+                let rows = crate::query_with_budget(&g, q, &budget).map(|r| r.rows.len());
+                (rows, take())
+            };
+            let expected = crate::with_ordinary_plans(run);
+            let actual = run();
+            assert_eq!(actual.1.steps.len(), 4);
+            assert_eq!(actual, expected);
+            actual.0
+        };
+
+        // Only the greedy plan fits at 350 rows. A refusal by the DP
+        // plan must also leave the trace of just one attempt.
+        #[cfg(feature = "dp-planner")]
+        {
+            assert_eq!(check(350).unwrap_err(), "query budget exceeded (max-rows)");
+            assert_eq!(check(400), Ok(300));
+            assert_eq!(crate::without_dp_planner(|| check(350)), Ok(300));
+        }
+        #[cfg(not(feature = "dp-planner"))]
+        assert_eq!(check(350), Ok(300));
     }
 
     #[test]

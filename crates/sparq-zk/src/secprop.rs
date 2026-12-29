@@ -62,7 +62,7 @@
 
 use oxrdf::{NamedOrBlankNode, Term};
 use oxttl::TurtleParser;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The canonical machine-readable per-method annotation graph (the source of truth
 /// this module's accessors and guards parse).
@@ -74,7 +74,7 @@ const METHODS_TTL: &str = include_str!("../ontologies/secprop-methods.ttl");
 // two together (sq-3705). There is no local copy left to drift.
 use sparq_secprop_vocab::{
     SECX_ASSUMPTION, SECX_ASSURANCE, SECX_AUDIT_STATUS, SECX_CLAIMED, SECX_CONJECTURED,
-    SECX_HAS_PROPERTY, SECX_LEVEL, SECX_PQ_FORGEABLE, SECX_PROPERTY, SECX_PROVEN,
+    SECX_DOES_NOT_ASSUME, SECX_HAS_PROPERTY, SECX_LEVEL, SECX_PQ_FORGEABLE, SECX_PROPERTY, SECX_PROVEN,
     SECX_QUERY_PROOF_LAYER, SECX_REPLAYABLE, SECX_SCHEME_REVEALED, SECX_SCOPE,
     SECX_SOURCE_LAYER_ONLY,
 };
@@ -316,6 +316,54 @@ fn assertion_from_pairs(pairs: &[(String, Term)]) -> Option<PropertyAssertion> {
     })
 }
 
+/// What the annotation graph records about the assumptions of one method: the input to
+/// an ODRL `secx:forbidsAssumption` constraint.
+///
+/// The two sets are not each other's complement. An assumption in neither set is one the
+/// graph says nothing about.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RecordedAssumptions {
+    /// Every `secx:assumption` on any of the method's assertions, source-layer ones
+    /// included.
+    pub assumed: BTreeSet<String>,
+    /// Every assumption the method is stated not to rest on (`secx:doesNotAssume`).
+    pub not_assumed: BTreeSet<String>,
+}
+
+/// The assumptions recorded for each method of the bundled annotation graph. A method
+/// with no assumption statement at all has no entry.
+///
+/// These are recorded claims with the same unaudited standing as the rest of the graph
+/// (`sq-qhy4`), not proofs.
+pub fn recorded_assumptions() -> BTreeMap<String, RecordedAssumptions> {
+    let mut owner: BTreeMap<String, String> = BTreeMap::new();
+    let mut on_assertion: Vec<(String, String)> = Vec::new();
+    let mut out: BTreeMap<String, RecordedAssumptions> = BTreeMap::new();
+    for result in TurtleParser::new().for_reader(METHODS_TTL.as_bytes()) {
+        let t = result.expect("bundled secprop-methods.ttl must be valid Turtle");
+        match (t.subject, t.predicate.as_str(), t.object) {
+            (NamedOrBlankNode::NamedNode(m), SECX_HAS_PROPERTY, Term::BlankNode(b)) => {
+                owner.insert(b.into_string(), m.into_string());
+            }
+            (NamedOrBlankNode::NamedNode(m), SECX_DOES_NOT_ASSUME, Term::NamedNode(x)) => {
+                let record = out.entry(m.into_string()).or_default();
+                record.not_assumed.insert(x.into_string());
+            }
+            (NamedOrBlankNode::BlankNode(b), SECX_ASSUMPTION, Term::NamedNode(x)) => {
+                on_assertion.push((b.into_string(), x.into_string()));
+            }
+            _ => {}
+        }
+    }
+    for (assertion, assumption) in on_assertion {
+        if let Some(method) = owner.get(&assertion) {
+            out.entry(method.clone()).or_default().assumed.insert(assumption);
+        }
+    }
+    out
+}
+
 // ── over-claim guards (design §5a) ───────────────────────────────────────────
 
 /// Whether the external audit `sq-qhy4` is still open. The annotation graph and the
@@ -533,6 +581,7 @@ mod tests {
             SECX_ASSURANCE,
             SECX_AUDIT_STATUS,
             SECX_ASSUMPTION,
+            SECX_DOES_NOT_ASSUME,
             SECX_SCOPE,
             SECX_PROVEN,
             SECX_CLAIMED,
@@ -738,6 +787,28 @@ mod tests {
                 "{}: the soundness claim must stay Claimed (never Proven)",
                 iri,
             );
+        }
+    }
+
+    /// The assumption record of each method (#3610): the dual-leaf versions rest on issuer
+    /// honesty and the signature suite on discrete log. The graph records no assumption for
+    /// the string-canonical method, and no method carries a `secx:doesNotAssume` statement.
+    #[test]
+    fn recorded_assumptions_match_the_graph() {
+        use sparq_secprop_vocab::{SECX_DISCRETE_LOG, SECX_ISSUER_HONESTY};
+        let set = |iris: &[&str]| iris.iter().map(|i| i.to_string()).collect::<BTreeSet<_>>();
+        let r = recorded_assumptions();
+        for dl in [
+            crate::registry::ZK_SCHEME_POSEIDON2_DUALLEAF_V1,
+            crate::registry::ZK_SCHEME_POSEIDON2_DUALLEAF_V2,
+        ] {
+            assert_eq!(r[dl].assumed, set(&[SECX_ISSUER_HONESTY]), "{dl}");
+        }
+        assert!(!r.contains_key(crate::registry::ZK_SCHEME_POSEIDON2_RDFC10_V1));
+        let suite = &r[crate::sig::SignatureScheme::POSEIDON2_SCHNORR_V1_IRI];
+        assert_eq!(suite.assumed, set(&[SECX_DISCRETE_LOG]));
+        for (method, record) in &r {
+            assert!(record.not_assumed.is_empty(), "{method}");
         }
     }
 

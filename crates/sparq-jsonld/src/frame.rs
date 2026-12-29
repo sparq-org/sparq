@@ -218,7 +218,8 @@ fn expanded_frame(frame_doc: &Json, options: &JsonLdOptions, loader: &dyn Docume
     let expanded = Rc::new(expand(frame_doc, &fr_opts, loader)?);
     if cacheable {
         FRAME_CACHE.with(|cache| {
-            cache.borrow_mut().insert((frame_doc.clone(), options.clone(), Rc::clone(&expanded)));
+            let entry = (frame_doc.clone(), options.clone(), Rc::clone(&expanded));
+            cache.borrow_mut().insert(entry, frame_doc.size());
         });
     }
     Ok(expanded)
@@ -261,8 +262,14 @@ pub fn compact_framed(
         Json::Arr(items) => items.len(),
         _ => 1,
     };
-    let compacted = compact_expanded(framed, context, options, loader)?;
+    // The clean-up below must not read a JSON literal as framed output.
+    let mut literals = Vec::new();
+    let hidden = has_json_literal(framed).then(|| hide_literals(framed, &mut literals));
+    let compacted = compact_expanded(hidden.as_ref().unwrap_or(framed), context, options, loader)?;
     let mut result = cleanup_preserve(compacted, options.compact_arrays);
+    if !literals.is_empty() {
+        restore_literals(&mut result, &literals);
+    }
     if !frame_options.omit_graph(options.processing_mode) {
         result = ensure_graph_envelope(result, context, framed_len);
     }
@@ -549,13 +556,18 @@ mod output {
 
         /// A `@default` fill: the frame's `default` values (or `@null`), wrapped in
         /// `@preserve` unless `direct` (a `@type` default, whose IRIs must still go through
-        /// IRI compaction).
+        /// IRI compaction). A `"@null"` among other values adds nothing.
         pub(super) fn default_fill(budget: &mut Budget, default: Option<&Json>, direct: bool) -> Result<Out, JsonLdError> {
             budget.charge(default.map_or(16, json_bytes) + 3 * NODE_BYTES + "@preserve".len() + 8)?;
-            let values = match default {
-                Some(d) => Json::Arr(d.items().to_vec()),
-                None => Json::Arr(vec![Json::Str("@null".to_string())]),
-            };
+            let mut values = default.map_or(Vec::new(), |d| d.items().to_vec());
+            if !direct {
+                // No term has a place for these beside other values, or alone.
+                values.retain(|v| v.get("@value").and_then(Json::as_str) != Some("@null"));
+            }
+            if values.is_empty() && !default.is_some_and(|d| d.items().is_empty()) {
+                values.push(Json::Str("@null".to_string()));
+            }
+            let values = Json::Arr(values);
             Ok(Out(if direct {
                 values
             } else {
@@ -1588,6 +1600,9 @@ fn count_all_embeds(j: &Json, ids: &BTreeSet<String>, counts: &mut BTreeMap<Stri
 
 /// Count full embeds of `id` (node objects with that `@id` and other members).
 fn count_embeds(j: &Json, id: &str) -> usize {
+    if is_json_literal(j) {
+        return 0;
+    }
     match j {
         Json::Arr(items) => items.iter().map(|i| count_embeds(i, id)).sum(),
         Json::Obj(members) => {
@@ -1608,7 +1623,7 @@ fn count_embeds(j: &Json, id: &str) -> usize {
 
 /// Demote the first `demote` embeds of `id` to `{"@id": id}` (depth-first order).
 fn demote_embeds(j: &mut Json, id: &str, demote: usize, seen: &mut usize) {
-    if *seen >= demote {
+    if *seen >= demote || is_json_literal(j) {
         return;
     }
     match j {
@@ -1638,6 +1653,9 @@ fn demote_embeds(j: &mut Json, id: &str, demote: usize, seen: &mut usize) {
 /// Remove `@id` members whose value is a blank-node label in `to_clear`
 /// (`pruneBlankNodeIdentifiers`, §4.1 step 7), recursively.
 fn prune_bnode_ids(j: &mut Json, to_clear: &BTreeSet<String>) {
+    if is_json_literal(j) {
+        return;
+    }
     match j {
         Json::Arr(items) => {
             for item in items {
@@ -1656,18 +1674,81 @@ fn prune_bnode_ids(j: &mut Json, to_clear: &BTreeSet<String>) {
     }
 }
 
-/// Post-compaction cleanup (§4.1 step 8.2): unwrap `{"@preserve": …}` wrappers (a
-/// preserved `"@null"` becomes JSON `null`), collapsing a single-element unwrapped
-/// array when `compact_arrays`.
-fn cleanup_preserve(j: Json, compact_arrays: bool) -> Json {
+/// Whether `j` is an expanded JSON literal, whose content is data.
+fn is_json_literal(j: &Json) -> bool {
+    j.get("@type").and_then(Json::as_str) == Some("@json") && j.get("@value").is_some()
+}
+
+/// Whether [`hide_literals`] has something to hide: a JSON literal other than a scalar, or `null`.
+fn has_json_literal(j: &Json) -> bool {
+    if is_json_literal(j) {
+        return j.get("@value").is_some_and(|v| v.is_null() || !v.is_scalar());
+    }
     match j {
-        Json::Arr(items) => Json::Arr(
-            items
-                .into_iter()
-                .map(|i| cleanup_preserve(i, compact_arrays))
-                .filter(|i| !i.is_null())
+        Json::Arr(items) => items.iter().any(has_json_literal),
+        Json::Obj(members) => members.iter().any(|(_, v)| has_json_literal(v)),
+        _ => false,
+    }
+}
+
+/// A copy of `j` in which an object that no document can hold stands for the value of each JSON
+/// literal that [`has_json_literal`] finds. The values go to `literals`.
+fn hide_literals(j: &Json, literals: &mut Vec<Json>) -> Json {
+    let literal = is_json_literal(j) && has_json_literal(j);
+    match j {
+        Json::Arr(items) => Json::Arr(items.iter().map(|i| hide_literals(i, literals)).collect()),
+        Json::Obj(members) => Json::Obj(
+            members
+                .iter()
+                .map(|(k, v)| {
+                    let v = if literal && k == "@value" {
+                        literals.push(v.clone());
+                        Json::Obj(vec![(String::new(), Json::Raw(format!("#{}", literals.len() - 1)))])
+                    } else {
+                        hide_literals(v, literals)
+                    };
+                    (k.clone(), v)
+                })
                 .collect(),
         ),
+        other => other.clone(),
+    }
+}
+
+/// Puts the values back that [`hide_literals`] took.
+fn restore_literals(j: &mut Json, literals: &[Json]) {
+    match j {
+        Json::Arr(items) => items.iter_mut().for_each(|i| restore_literals(i, literals)),
+        Json::Obj(members) => {
+            if let [(_, Json::Raw(index))] = members.as_slice() {
+                if let Some(index) = index.strip_prefix('#').and_then(|i| i.parse::<usize>().ok()) {
+                    *j = literals[index].clone();
+                    return;
+                }
+            }
+            members.iter_mut().for_each(|(_, v)| restore_literals(v, literals));
+        }
+        _ => {}
+    }
+}
+
+/// Post-compaction cleanup (§4.1 step 8.2): unwrap `{"@preserve": …}` wrappers (a
+/// preserved `"@null"` becomes JSON `null`, or nothing in an array), collapsing a
+/// single-element unwrapped array when `compact_arrays`.
+fn cleanup_preserve(j: Json, compact_arrays: bool) -> Json {
+    match j {
+        Json::Arr(items) => {
+            let mut cleaned = Vec::with_capacity(items.len());
+            for item in items {
+                let preserved = item.get("@preserve").is_some();
+                match cleanup_preserve(item, compact_arrays) {
+                    Json::Arr(values) if preserved => cleaned.extend(values),
+                    value if value.is_null() => {}
+                    value => cleaned.push(value),
+                }
+            }
+            Json::Arr(cleaned)
+        }
         Json::Obj(members) => {
             // An object carrying @preserve is replaced by its preserved value.
             if let Some(pos) = members.iter().position(|(k, _)| k == "@preserve") {
@@ -1676,6 +1757,10 @@ fn cleanup_preserve(j: Json, compact_arrays: bool) -> Json {
                     Json::Str(s) if s == "@null" => Json::null(),
                     Json::Arr(items) if items.len() == 1 && compact_arrays => {
                         items.into_iter().next().unwrap()
+                    }
+                    Json::Arr(mut items) => {
+                        items.retain(|item| item.as_str() != Some("@null"));
+                        Json::Arr(items)
                     }
                     other => other,
                 };

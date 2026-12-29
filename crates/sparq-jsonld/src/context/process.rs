@@ -9,14 +9,17 @@
 //! Spec: <https://www.w3.org/TR/json-ld11-api/#context-processing-algorithm> and
 //! <https://www.w3.org/TR/json-ld11-api/#create-term-definition>.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use super::iri::{expand_iri_in_context, is_absolute_iri, is_blank_node, resolve_iri};
-use super::{has_keyword_form, is_keyword, ActiveContext, Direction, Override, TermDefinition};
+use super::{has_keyword_form, is_keyword, ActiveContext, Direction, Override, ScopedContext, TermDefinition};
 use crate::cache::Lru;
 use crate::error::{JsonLdError, JsonLdErrorCode as E};
+use crate::fx::FxMap;
 use crate::json::Json;
-use crate::loader::DocumentLoader;
+use crate::loader::{DocumentLoader, LoadedContext};
 use crate::options::{JsonLdOptions, ProcessingMode};
 use crate::to_rdf::limits;
 
@@ -38,6 +41,39 @@ fn context_error(code: E, error: JsonLdError) -> JsonLdError {
     }
 }
 
+/// Loads the context document at `url`. That of an `@import` is always read as JSON.
+pub(crate) fn load_context(
+    loader: &(impl DocumentLoader + ?Sized),
+    url: &str,
+    import: bool,
+) -> Result<LoadedContext, JsonLdError> {
+    let doc = loader
+        .load_document(url)
+        .map_err(|e| context_error(E::LoadingRemoteContextFailed, e))?;
+    let invalid = |e: &dyn std::fmt::Display| {
+        JsonLdError::with_detail(E::InvalidRemoteContext, format!("<{url}>: {e}"))
+    };
+    let (parsed, document_url) = if import {
+        let parsed = Json::parse(&doc.document)
+            .map_err(|e| invalid(&e))?;
+        limits::check_loaded(&parsed)?;
+        (parsed, doc.document_url)
+    } else {
+        let (parsed, doc) = crate::loader::parse_document(doc, url, &JsonLdOptions::default())
+            .map_err(|e| match limits::active() && e.is_limit {
+                true => e,
+                false => invalid(&e),
+            })?;
+        (parsed, doc.document_url)
+    };
+    let context = match parsed {
+        Json::Obj(members) => members.into_iter().find(|(name, _)| name == "@context"),
+        _ => None,
+    };
+    let (_, context) = context.ok_or_else(|| JsonLdError::new(E::InvalidRemoteContext))?;
+    Ok(LoadedContext { context: Arc::new(context), document_url: document_url.into() })
+}
+
 /// Shared, mutable processing environment threaded through Context Processing and Create
 /// Term Definition — the loader, processing mode, current base URL, the remote-context
 /// recursion guard, and the scoped-context validation flag. Bundled to keep argument
@@ -45,9 +81,20 @@ fn context_error(code: E, error: JsonLdError) -> JsonLdError {
 pub(crate) struct Env<'a> {
     pub(crate) loader: &'a dyn DocumentLoader,
     pub(crate) mode: ProcessingMode,
-    pub(crate) base_url: Option<String>,
+    pub(crate) base_url: Option<Arc<str>>,
     pub(crate) remote_contexts: Vec<String>,
     pub(crate) validate_scoped: bool,
+}
+
+impl Env<'_> {
+    /// The URL that the reference `iri` in the current context names.
+    fn resolve(&self, iri: &str) -> Result<String, JsonLdError> {
+        let Some(base) = &self.base_url else {
+            return Ok(iri.to_string());
+        };
+        super::budget::charge_long(base.len())?;
+        Ok(resolve_iri(base, iri))
+    }
 }
 
 impl ActiveContext {
@@ -67,16 +114,29 @@ impl ActiveContext {
         loader: &dyn DocumentLoader,
         options: &JsonLdOptions,
     ) -> Result<ActiveContext, JsonLdError> {
+        self.process_shared(local_context, base_url.map(Arc::from), loader, options)
+    }
+
+    /// [`process`](Self::process), with a base URL that the term definitions share.
+    pub(crate) fn process_shared(
+        &self,
+        local_context: &Json,
+        base_url: Option<Arc<str>>,
+        loader: &dyn DocumentLoader,
+        options: &JsonLdOptions,
+    ) -> Result<ActiveContext, JsonLdError> {
         // A self-contained context processed over a fresh active context always yields the
         // same result, so recent ones are reused: framing processes the frame's context
         // for expansion and again for compaction.
         let cacheable = self.is_initial() && crate::compact::self_contained(local_context);
-        // A fold that fits at the root may exceed the recursion limit deeper down.
+        // A fold that fits at the root may exceed the recursion limit deeper down, but one that
+        // fits deeper down fits here: framing expands the frame's context deeper than it
+        // compacts against it.
         let depth = super::budget::depth();
         let key = |e: &ProcessedContext| {
-            e.depth == depth
+            e.depth >= depth
                 && e.base == self.base_iri
-                && e.base_url.as_deref() == base_url
+                && e.base_url == base_url
                 && e.mode == options.processing_mode
                 && e.local == *local_context
         };
@@ -95,21 +155,22 @@ impl ActiveContext {
         }
         let (result, work) = super::budget::with_budget(|| {
             let before = super::budget::remaining();
-            let result = self.process_scoped(local_context, base_url, false, true, loader, options);
+            let result = self.process_scoped(local_context, base_url.clone(), false, true, loader, options);
             (result, before - super::budget::remaining())
         });
         let result = result?;
         if cacheable {
             PROCESSED_CACHE.with(|cache| {
-                cache.borrow_mut().insert(ProcessedContext {
+                let entry = ProcessedContext {
                     depth,
                     base: self.base_iri.clone(),
-                    base_url: base_url.map(str::to_string),
+                    base_url,
                     mode: options.processing_mode,
                     work,
                     local: local_context.clone(),
                     result: result.clone(),
-                });
+                };
+                cache.borrow_mut().insert(entry, local_context.size() + result.size());
             });
         }
         Ok(result)
@@ -139,7 +200,7 @@ impl ActiveContext {
     pub(crate) fn process_scoped(
         &self,
         local_context: &Json,
-        base_url: Option<&str>,
+        base_url: Option<Arc<str>>,
         override_protected: bool,
         propagate: bool,
         loader: &dyn DocumentLoader,
@@ -148,7 +209,7 @@ impl ActiveContext {
         let mut env = Env {
             loader,
             mode: options.processing_mode,
-            base_url: base_url.map(str::to_string),
+            base_url,
             remote_contexts: Vec::new(),
             validate_scoped: true,
         };
@@ -167,8 +228,8 @@ impl ActiveContext {
 struct ProcessedContext {
     depth: usize,
     work: usize,
-    base: Option<String>,
-    base_url: Option<String>,
+    base: Option<Arc<str>>,
+    base_url: Option<Arc<str>>,
     mode: ProcessingMode,
     local: Json,
     result: ActiveContext,
@@ -190,8 +251,10 @@ pub(crate) fn process_inner(
 ) -> Result<ActiveContext, JsonLdError> {
     // Recurses for remote contexts, @import and nested scoped contexts.
     let _nested = super::budget::nest()?;
-    // step 1: result is a copy of the input active context.
-    super::budget::charge(active.term_count() + 1)?;
+    // step 1: result is a copy of the input active context, sharing its term table until one
+    // of them changes.
+    super::budget::charge(1)?;
+    super::budget::charge_text(local_context.size(), 1)?;
     let mut result = active.clone();
 
     // step 2: a top-level @propagate overrides the inherited value.
@@ -203,27 +266,28 @@ pub(crate) fn process_inner(
 
     // step 3: when not propagating, remember the input context to revert to.
     if !propagate && result.previous_context.is_none() {
-        super::budget::charge(active.term_count() + 1)?;
-        result.previous_context = Some(std::sync::Arc::new(active.clone()));
+        result.set_previous(active.clone())?;
     }
 
     // step 4: normalise to an array of contexts.
-    let contexts: Vec<Json> = match local_context {
-        Json::Arr(items) => items.clone(),
-        other => vec![other.clone()],
+    let contexts: &[Json] = match local_context {
+        Json::Arr(items) => items,
+        other => std::slice::from_ref(other),
     };
 
+    super::budget::charge(contexts.len() / 4)?;
+
     // step 5: fold each context in turn.
-    for context in &contexts {
+    for context in contexts {
         // 5.1: a null context resets the active context.
         if context.is_null() {
+            super::budget::charge(result.term_count() / 8)?;
             if !override_protected && result.has_protected_terms() {
                 return Err(JsonLdError::new(E::InvalidContextNullification));
             }
-            let mut fresh = ActiveContext::new(active.original_base_url.as_deref());
+            let mut fresh = ActiveContext::with_base(active.original_base_url.clone());
             if !propagate {
-                super::budget::charge(result.term_count() + 1)?;
-                fresh.previous_context = Some(std::sync::Arc::new(result.clone()));
+                fresh.set_previous(result)?;
             }
             result = fresh;
             continue;
@@ -231,10 +295,7 @@ pub(crate) fn process_inner(
 
         // 5.2: a string context is a remote reference.
         if let Json::Str(iri) = context {
-            let resolved = match &env.base_url {
-                Some(b) => resolve_iri(b, iri),
-                None => iri.clone(),
-            };
+            let resolved = env.resolve(iri)?;
             // 5.2.2: skip a context already loaded when not re-validating.
             if !env.validate_scoped && env.remote_contexts.contains(&resolved) {
                 continue;
@@ -245,17 +306,7 @@ pub(crate) fn process_inner(
             }
             env.remote_contexts.push(resolved.clone());
             // 5.2.5: dereference through the loader (deny-by-default).
-            let doc = env
-                .loader
-                .load_document(&resolved)
-                .map_err(|e| context_error(E::LoadingRemoteContextFailed, e))?;
-            let (parsed, doc) =
-                crate::loader::parse_document(doc, &resolved, &JsonLdOptions::default())
-                    .map_err(|e| context_error(E::InvalidRemoteContext, e))?;
-            let loaded_ctx = match parsed.get("@context") {
-                Some(c) => c.clone(),
-                None => return Err(JsonLdError::new(E::InvalidRemoteContext)),
-            };
+            let loaded = env.loader.load_context(&resolved, false)?;
             // 5.2.7: recurse using the retrieved document URL as the base. `remote_contexts`
             // behaves as a properly-scoped stack: `resolved` is visible to the recursion
             // (so nested self-references are detected and the recursion's own `@base` is
@@ -264,9 +315,9 @@ pub(crate) fn process_inner(
             // `remote contexts` copy semantics).
             let saved_base = env.base_url.take();
             let saved_validate = env.validate_scoped;
-            env.base_url = Some(doc.document_url.clone());
+            env.base_url = Some(loaded.document_url);
             env.validate_scoped = false;
-            let recursed = process_inner(&result, &loaded_ctx, override_protected, propagate, env);
+            let recursed = process_inner(&result, &loaded.context, override_protected, propagate, env);
             env.base_url = saved_base;
             env.validate_scoped = saved_validate;
             env.remote_contexts.pop();
@@ -298,25 +349,16 @@ pub(crate) fn process_inner(
             let Json::Str(imp_iri) = imp else {
                 return Err(JsonLdError::new(E::InvalidImportValue));
             };
-            let resolved = match &env.base_url {
-                Some(b) => resolve_iri(b, imp_iri),
-                None => imp_iri.clone(),
-            };
-            let doc = env
-                .loader
-                .load_document(&resolved)
-                .map_err(|e| context_error(E::LoadingRemoteContextFailed, e))?;
-            let parsed = Json::parse(&doc.document)
-                .map_err(|e| JsonLdError::with_detail(E::InvalidRemoteContext, e.to_string()))?;
-            limits::check_loaded(&parsed)?;
-            let import_members = match parsed.get("@context") {
-                Some(Json::Obj(m)) => m.clone(),
-                _ => return Err(JsonLdError::new(E::InvalidRemoteContext)),
+            let resolved = env.resolve(imp_iri)?;
+            let loaded = env.loader.load_context(&resolved, true)?;
+            let Json::Obj(import_members) = &*loaded.context else {
+                return Err(JsonLdError::new(E::InvalidRemoteContext));
             };
             if import_members.iter().any(|(k, _)| k == "@import") {
                 return Err(JsonLdError::new(E::InvalidContextEntry));
             }
-            merged = merge_import(&import_members, context);
+            super::budget::charge_text(loaded.context.copy_size(), 1)?;
+            merged = merge_import(import_members, context);
             &merged
         } else {
             context
@@ -329,9 +371,10 @@ pub(crate) fn process_inner(
                     result.base_iri = None;
                 } else if let Json::Str(s) = b {
                     if is_absolute_iri(s) {
-                        result.base_iri = Some(s.clone());
+                        result.base_iri = Some(s.as_str().into());
                     } else if let Some(cur) = result.base_iri.clone() {
-                        result.base_iri = Some(resolve_iri(&cur, s));
+                        super::budget::charge_long(cur.len())?;
+                        result.base_iri = Some(resolve_iri(&cur, s).into());
                     } else {
                         return Err(JsonLdError::new(E::InvalidBaseIri));
                     }
@@ -346,6 +389,7 @@ pub(crate) fn process_inner(
             if v.is_null() {
                 result.vocabulary_mapping = None;
             } else if let Json::Str(s) = v {
+                super::budget::charge_long(result.iris_size())?;
                 // sq-gzsky — §4.1.2 step 5.8 tests the RAW value: "if value is
                 // neither an IRI nor a blank node identifier, an invalid vocab mapping
                 // error". A RELATIVE reference (including the empty string) resolved
@@ -358,9 +402,9 @@ pub(crate) fn process_inner(
                 {
                     return Err(JsonLdError::new(E::InvalidVocabMapping));
                 }
-                match result.expand_iri_readonly(s, true, true) {
+                match result.expand_iri(s, true, true) {
                     Some(e) if e.is_empty() || is_absolute_iri(&e) || is_blank_node(&e) => {
-                        result.vocabulary_mapping = Some(e);
+                        result.vocabulary_mapping = Some(e.into());
                     }
                     _ => return Err(JsonLdError::new(E::InvalidVocabMapping)),
                 }
@@ -374,7 +418,7 @@ pub(crate) fn process_inner(
             if v.is_null() {
                 result.default_language = None;
             } else if let Json::Str(s) = v {
-                result.default_language = Some(s.clone());
+                result.default_language = Some(s.as_str().into());
             } else {
                 return Err(JsonLdError::new(E::InvalidDefaultLanguage));
             }
@@ -410,17 +454,22 @@ pub(crate) fn process_inner(
             Some(v) => as_bool(v).ok_or_else(|| JsonLdError::new(E::InvalidProtectedValue))?,
             None => false,
         };
-        let mut defined: BTreeMap<String, bool> = BTreeMap::new();
         if let Json::Obj(members) = context {
-            for (key, _) in members {
+            // The first change copies a term table that another context shares.
+            if Arc::strong_count(&result.term_definitions) > 1
+                && members.iter().any(|(key, _)| !is_context_keyword(key))
+            {
+                super::budget::charge(result.term_count() / 4)?;
+            }
+            let mut local = LocalContext::new(members);
+            for (index, (key, _)) in members.iter().enumerate() {
                 if is_context_keyword(key) {
                     continue;
                 }
                 create_term_definition(
                     &mut result,
-                    context,
-                    key,
-                    &mut defined,
+                    &mut local,
+                    index,
                     protected,
                     override_protected,
                     env,
@@ -443,36 +492,92 @@ fn is_context_keyword(key: &str) -> bool {
 /// Merges an imported context under the local one: the imported entries provide defaults,
 /// which the local context's entries override (`@import` itself is dropped).
 fn merge_import(import_members: &[(String, Json)], context: &Json) -> Json {
-    let mut merged = Json::Obj(import_members.to_vec());
+    let mut merged = import_members.to_vec();
     if let Json::Obj(members) = context {
+        let positions: FxMap<_, _> =
+            import_members.iter().enumerate().map(|(i, (k, _))| (k, i)).collect();
         for (k, v) in members {
-            if k == "@import" {
-                continue;
+            match positions.get(k) {
+                _ if k == "@import" => {}
+                Some(&i) => merged[i].1 = v.clone(),
+                None => merged.push((k.clone(), v.clone())),
             }
-            merged.set(k, v.clone());
         }
     }
-    merged
+    Json::Obj(merged)
+}
+
+/// The context definition being folded, with the spec's `defined` map (§4.1.2 step 5.12).
+/// Terms are named by the index of their member, so building one looks up only the terms it
+/// depends on.
+pub(crate) struct LocalContext<'a> {
+    members: &'a [(String, Json)],
+    /// Term → its first member; empty while a scan of `members` is as cheap.
+    index: FxMap<&'a str, usize>,
+    /// Per member: `None` until its definition is started, then whether it is complete.
+    defined: Vec<Option<bool>>,
+}
+
+impl<'a> LocalContext<'a> {
+    /// The most members that are scanned rather than indexed.
+    const SCANNED: usize = 16;
+
+    fn new(members: &'a [(String, Json)]) -> Self {
+        let mut local = LocalContext {
+            members,
+            index: FxMap::default(),
+            defined: vec![None; members.len()],
+        };
+        for (i, (term, _)) in members.iter().enumerate() {
+            let first = if members.len() > Self::SCANNED {
+                *local.index.entry(term.as_str()).or_insert(i)
+            } else {
+                members[..i].iter().position(|(k, _)| k == term).unwrap_or(i)
+            };
+            // Only the first member of a repeated key defines the term.
+            if first != i {
+                local.defined[i] = Some(true);
+            }
+        }
+        local
+    }
+
+    /// The member that defines `term`: the first, as [`Json::get`] reads a repeated key.
+    pub(crate) fn find(&self, term: &str) -> Option<usize> {
+        if self.members.len() > Self::SCANNED {
+            self.index.get(term).copied()
+        } else {
+            self.members.iter().position(|(k, _)| k == term)
+        }
+    }
+
+    /// Whether the definition of the member at `index` is complete.
+    pub(crate) fn is_defined(&self, index: usize) -> bool {
+        self.defined[index] == Some(true)
+    }
 }
 
 /// The **Create Term Definition** algorithm (JSON-LD 1.1 API §4.2.2). Builds (or validates)
-/// the definition for `term` from `local`, storing it into `active` and recording progress
-/// in `defined` (guarding against cyclic references).
+/// the definition for the term at `index` in `local`, storing it into `active` and recording
+/// progress in `local` (guarding against cyclic references).
 pub(crate) fn create_term_definition(
     active: &mut ActiveContext,
-    local: &Json,
-    term: &str,
-    defined: &mut BTreeMap<String, bool>,
+    local: &mut LocalContext,
+    index: usize,
     protected: bool,
     override_protected: bool,
     env: &mut Env,
 ) -> Result<(), JsonLdError> {
-    super::budget::charge(1)?;
+    super::budget::charge(super::budget::DEFINITION)?;
     // Recurses once per term this one depends on ("a": "b", "b": "c", ...), and per
     // nested scoped context it validates.
     let _nested = super::budget::nest()?;
+    // step 3: the term's raw value. Not copied, since a scoped context in it can hold another,
+    // and so on.
+    let members = local.members;
+    let (term, raw) = &members[index];
     // step 1: already built, or a cycle.
-    match defined.get(term) {
+    match local.defined[index] {
         Some(true) => return Ok(()),
         Some(false) => return Err(JsonLdError::new(E::CyclicIriMapping)),
         None => {}
@@ -481,10 +586,7 @@ pub(crate) fn create_term_definition(
     if term.is_empty() {
         return Err(JsonLdError::new(E::InvalidTermDefinition));
     }
-    defined.insert(term.to_string(), false);
-
-    // step 3: the raw value for this term (a missing key defaults to null).
-    let raw = local.get(term).cloned().unwrap_or_else(Json::null);
+    local.defined[index] = Some(false);
 
     // steps 4/5: keyword handling.
     if term == "@type" {
@@ -492,7 +594,7 @@ pub(crate) fn create_term_definition(
             return Err(JsonLdError::new(E::KeywordRedefinition));
         }
         // Redefining @type is allowed only with @container: @set and/or @protected.
-        let ok = match &raw {
+        let ok = match raw {
             Json::Obj(members) => {
                 !members.is_empty()
                     && members.iter().all(|(k, v)| {
@@ -509,21 +611,24 @@ pub(crate) fn create_term_definition(
         return Err(JsonLdError::new(E::KeywordRedefinition));
     } else if has_keyword_form(term) {
         // Keyword-shaped but unrecognised: ignore (no definition created).
-        defined.insert(term.to_string(), true);
+        local.defined[index] = Some(true);
         return Ok(());
     }
 
-    // step 6: remove and remember any existing definition (for the protected check).
-    let previous_definition = active.term_definitions_mut().remove(term);
+    // step 6: remove any existing definition, and remember a protected one for the check.
+    let previous_definition = active.term_definitions_mut().remove_protected(term);
 
     // steps 7–9: normalise the value to a map and record whether it was a simple term.
-    let (value, simple_term) = match &raw {
+    let (value, simple_term) = match raw {
         Json::Str(s) => (
-            Json::Obj(vec![("@id".to_string(), Json::Str(s.clone()))]),
+            Cow::Owned(Json::Obj(vec![("@id".to_string(), Json::Str(s.clone()))])),
             true,
         ),
-        Json::Obj(_) => (raw.clone(), false),
-        j if j.is_null() => (Json::Obj(vec![("@id".to_string(), Json::null())]), false),
+        Json::Obj(_) => (Cow::Borrowed(raw), false),
+        j if j.is_null() => (
+            Cow::Owned(Json::Obj(vec![("@id".to_string(), Json::null())])),
+            false,
+        ),
         _ => return Err(JsonLdError::new(E::InvalidTermDefinition)),
     };
 
@@ -544,8 +649,7 @@ pub(crate) fn create_term_definition(
         let Json::Str(ts) = t else {
             return Err(JsonLdError::new(E::InvalidTypeMapping));
         };
-        let ts = ts.clone();
-        let expanded = expand_iri_in_context(active, &ts, false, true, local, defined, env)?
+        let expanded = expand_iri_in_context(active, ts, false, true, local, env)?
             .ok_or_else(|| JsonLdError::new(E::InvalidTypeMapping))?;
         let valid = match expanded.as_str() {
             "@json" | "@none" => env.mode != ProcessingMode::JsonLd10,
@@ -560,13 +664,13 @@ pub(crate) fn create_term_definition(
 
     // step 13: @reverse — a self-contained branch that stores and returns.
     if let Some(rev) = value.get("@reverse") {
-        return create_reverse_definition(active, local, term, defined, env, &value, rev.clone(), def);
+        return create_reverse_definition(active, local, index, env, &value, rev, def);
     }
     def.reverse = false;
 
     // step 14: derive the IRI mapping.
-    let id_entry = value.get("@id").cloned();
-    let id_differs = match &id_entry {
+    let id_entry = value.get("@id");
+    let id_differs = match id_entry {
         Some(Json::Str(s)) => s != term,
         Some(_) => true, // null (or another non-string) differs from the term
         None => false,
@@ -577,16 +681,15 @@ pub(crate) fn create_term_definition(
             // the common tail so container/index/etc. still apply, then is stored).
             def.iri = None;
         } else {
-            let Json::Str(ids) = &idj else {
+            let Json::Str(ids) = idj else {
                 return Err(JsonLdError::new(E::InvalidIriMapping));
             };
-            let ids = ids.clone();
-            if ids != "@none" && !is_keyword(&ids) && has_keyword_form(&ids) {
+            if ids != "@none" && !is_keyword(ids) && has_keyword_form(ids) {
                 // @id looks like a keyword but is not one: ignore this term.
-                defined.insert(term.to_string(), true);
+                local.defined[index] = Some(true);
                 return Ok(());
             }
-            let expanded = expand_iri_in_context(active, &ids, false, true, local, defined, env)?
+            let expanded = expand_iri_in_context(active, ids, false, true, local, env)?
                 .ok_or_else(|| JsonLdError::new(E::InvalidIriMapping))?;
             if expanded == "@context" {
                 return Err(JsonLdError::new(E::InvalidKeywordAlias));
@@ -617,8 +720,8 @@ pub(crate) fn create_term_definition(
                 && (term.find(':').is_some_and(|i| i > 0 && i < term.len() - 1)
                     || term.contains('/'))
             {
-                defined.insert(term.to_string(), true);
-                let rt = expand_iri_in_context(active, term, false, true, local, defined, env)?;
+                local.defined[index] = Some(true);
+                let rt = expand_iri_in_context(active, term, false, true, local, env)?;
                 if rt.as_deref() != Some(expanded.as_str()) {
                     return Err(JsonLdError::new(E::InvalidIriMapping));
                 }
@@ -638,14 +741,13 @@ pub(crate) fn create_term_definition(
             }
         }
     } else {
-        derive_iri(active, local, term, defined, env, &mut def)?;
+        derive_iri(active, local, term, env, &mut def)?;
     }
 
     finish_definition(
         active,
         local,
-        term,
-        defined,
+        index,
         override_protected,
         env,
         &value,
@@ -659,17 +761,16 @@ pub(crate) fn create_term_definition(
 /// keyword, or a term expanded against `@vocab`.
 fn derive_iri(
     active: &mut ActiveContext,
-    local: &Json,
+    local: &mut LocalContext,
     term: &str,
-    defined: &mut BTreeMap<String, bool>,
     env: &mut Env,
     def: &mut TermDefinition,
 ) -> Result<(), JsonLdError> {
     if term.find(':').is_some_and(|i| i > 0) {
         let colon = term.find(':').unwrap();
         let (prefix, suffix) = (&term[..colon], &term[colon + 1..]);
-        if local.get(prefix).is_some() {
-            create_term_definition(active, local, prefix, defined, false, false, env)?;
+        if let Some(index) = local.find(prefix) {
+            create_term_definition(active, local, index, false, false, env)?;
         }
         if let Some(pdef) = active.term_definitions.get(prefix) {
             if let Some(piri) = &pdef.iri {
@@ -681,7 +782,7 @@ fn derive_iri(
         def.iri = Some(term.to_string());
         Ok(())
     } else if term.contains('/') {
-        match active.expand_iri_readonly(term, false, true) {
+        match active.expand_iri(term, false, true) {
             Some(e) if is_absolute_iri(&e) => {
                 def.iri = Some(e);
                 Ok(())
@@ -703,26 +804,25 @@ fn derive_iri(
 #[allow(clippy::too_many_arguments)]
 fn create_reverse_definition(
     active: &mut ActiveContext,
-    local: &Json,
-    term: &str,
-    defined: &mut BTreeMap<String, bool>,
+    local: &mut LocalContext,
+    index: usize,
     env: &mut Env,
     value: &Json,
-    rev: Json,
+    rev: &Json,
     mut def: TermDefinition,
 ) -> Result<(), JsonLdError> {
+    let term = &local.members[index].0;
     if value.get("@id").is_some() || value.get("@nest").is_some() {
         return Err(JsonLdError::new(E::InvalidReverseProperty));
     }
-    let Json::Str(rs) = &rev else {
+    let Json::Str(rs) = rev else {
         return Err(JsonLdError::new(E::InvalidIriMapping));
     };
     if has_keyword_form(rs) && !is_keyword(rs) {
-        defined.insert(term.to_string(), true);
+        local.defined[index] = Some(true);
         return Ok(());
     }
-    let rs = rs.clone();
-    match expand_iri_in_context(active, &rs, false, true, local, defined, env)? {
+    match expand_iri_in_context(active, rs, false, true, local, env)? {
         Some(e) if is_absolute_iri(&e) || is_blank_node(&e) => def.iri = Some(e),
         _ => return Err(JsonLdError::new(E::InvalidIriMapping)),
     }
@@ -745,16 +845,17 @@ fn create_reverse_definition(
         let Json::Str(is) = idx else {
             return Err(JsonLdError::new(E::InvalidTermDefinition));
         };
-        let is = is.clone();
-        match expand_iri_in_context(active, &is, false, true, local, defined, env)? {
+        match expand_iri_in_context(active, is, false, true, local, env)? {
             Some(e) if is_absolute_iri(&e) => {}
             _ => return Err(JsonLdError::new(E::InvalidTermDefinition)),
         }
-        def.index = Some(is);
+        def.index = Some(is.clone());
     }
     def.reverse = true;
-    active.term_definitions_mut().insert(term.to_string(), def);
-    defined.insert(term.to_string(), true);
+    super::budget::charge_long(def.text_len())?;
+    super::budget::charge(def.text_len() / 64)?;
+    active.term_definitions_mut().insert(term, def)?;
+    local.defined[index] = Some(true);
     Ok(())
 }
 
@@ -764,15 +865,15 @@ fn create_reverse_definition(
 #[allow(clippy::too_many_arguments)]
 fn finish_definition(
     active: &mut ActiveContext,
-    local: &Json,
-    term: &str,
-    defined: &mut BTreeMap<String, bool>,
+    local: &mut LocalContext,
+    index: usize,
     override_protected: bool,
     env: &mut Env,
     value: &Json,
     mut def: TermDefinition,
     previous_definition: Option<TermDefinition>,
 ) -> Result<(), JsonLdError> {
+    let term = &local.members[index].0;
     // @container.
     if let Some(c) = value.get("@container") {
         let members = normalize_container(c).ok_or_else(|| JsonLdError::new(E::InvalidContainerMapping))?;
@@ -797,12 +898,11 @@ fn finish_definition(
         let Json::Str(is) = idx else {
             return Err(JsonLdError::new(E::InvalidTermDefinition));
         };
-        let is = is.clone();
-        match expand_iri_in_context(active, &is, false, true, local, defined, env)? {
+        match expand_iri_in_context(active, is, false, true, local, env)? {
             Some(e) if is_absolute_iri(&e) => {}
             _ => return Err(JsonLdError::new(E::InvalidTermDefinition)),
         }
-        def.index = Some(is);
+        def.index = Some(is.clone());
     }
 
     // @context (a scoped context) — validated now, re-processed on use.
@@ -815,7 +915,8 @@ fn finish_definition(
         let validated = process_inner(active, ctx, true, true, env);
         env.validate_scoped = saved_validate;
         validated.map_err(|error| context_error(E::InvalidScopedContext, error))?;
-        def.context = Some(ctx.clone());
+        super::budget::charge_text(ctx.copy_size(), 1)?;
+        def.context = Some(Arc::new(ScopedContext::new(ctx.clone())));
         def.base_url = env.base_url.clone();
     }
 
@@ -907,8 +1008,10 @@ fn finish_definition(
         }
     }
 
-    active.term_definitions_mut().insert(term.to_string(), def);
-    defined.insert(term.to_string(), true);
+    super::budget::charge_long(def.text_len())?;
+    super::budget::charge(def.text_len() / 64)?;
+    active.term_definitions_mut().insert(term, def)?;
+    local.defined[index] = Some(true);
     Ok(())
 }
 
@@ -992,6 +1095,24 @@ fn as_bool(j: &Json) -> Option<bool> {
 }
 
 #[cfg(test)]
+mod previous_tests {
+    use super::*;
+    use crate::NoopLoader;
+
+    #[test]
+    fn null_contexts_that_do_not_propagate_are_limited() {
+        let apply = |nulls: usize, propagate: bool| {
+            let context = Json::Arr(vec![Json::null(); nulls]);
+            let options = JsonLdOptions::default();
+            ActiveContext::new(None).process_scoped(&context, None, false, propagate, &NoopLoader, &options)
+        };
+        assert!(apply(1_000, false).is_ok());
+        assert!(apply(1_000_000, false).is_err_and(|e| e.is_limit));
+        assert!(apply(1_000_000, true).is_ok());
+    }
+}
+
+#[cfg(test)]
 mod cache_tests {
     use super::*;
     use crate::NoopLoader;
@@ -1018,6 +1139,97 @@ mod cache_tests {
         process(&contexts[8]);
         assert!(Arc::ptr_eq(&a.term_definitions, &process(&contexts[0]).term_definitions));
         assert!(!Arc::ptr_eq(&b.term_definitions, &process(&contexts[1]).term_definitions));
+    }
+
+    /// A small context can build long IRIs, so what counts is the size of the result too.
+    #[test]
+    fn processed_cache_does_not_keep_a_large_result() {
+        PROCESSED_CACHE.with(|cache| *cache.borrow_mut() = Lru::new());
+        let terms: String = (0..400).map(|i| format!(r#","t{i}":"b""#)).collect();
+        for (vocab, hits) in [("v".to_string(), 1), ("v".repeat(4_000), 1)] {
+            let local = parse(&format!(r#"{{"@vocab":"urn:{vocab}"{terms}}}"#));
+            for _ in 0..2 {
+                let ctx = ActiveContext::new(None).process(&local, None, &NoopLoader, &JsonLdOptions::default());
+                assert_eq!(ctx.unwrap().term_count(), 400);
+            }
+            assert_eq!(PROCESSED_CACHE.with(|cache| cache.borrow().hits), hits);
+        }
+    }
+
+    #[test]
+    fn a_new_frame_processes_its_context_once() {
+        PROCESSED_CACHE.with(|cache| *cache.borrow_mut() = Lru::new());
+        let input = parse(r#"{"@id":"http://ex/a","@type":"http://ex/T","http://ex/p":"v"}"#);
+        for i in 1..=3 {
+            let frame = parse(&format!(
+                r#"{{"@context":{{"p":"http://ex/p","u{i}":"http://ex/u"}},"@type":"http://ex/T"}}"#
+            ));
+            crate::frame::frame(&input, &frame, &JsonLdOptions::default(), &Default::default(), &NoopLoader)
+                .unwrap();
+            assert_eq!(PROCESSED_CACHE.with(|cache| cache.borrow().hits), i);
+        }
+    }
+
+    #[test]
+    fn processed_cache_reuses_a_context_only_where_it_fits() {
+        PROCESSED_CACHE.with(|cache| *cache.borrow_mut() = Lru::new());
+        let mut local = r#"{"p":"http://ex/p"}"#.to_string();
+        for _ in 0..10 {
+            local = format!(r#"{{"p":{{"@id":"http://ex/p","@context":{local}}}}}"#);
+        }
+        let local = parse(&local);
+        let process = |depth: usize| {
+            let _nested: Vec<_> = (0..depth).map(|_| crate::context::budget::nest().unwrap()).collect();
+            ActiveContext::new(None).process(&local, None, &NoopLoader, &JsonLdOptions::default())
+        };
+        let hits = || PROCESSED_CACHE.with(|cache| cache.borrow().hits);
+        let too_deep = crate::context::budget::MAX_NESTING - 5;
+        process(3).unwrap();
+        process(3).unwrap();
+        process(0).unwrap();
+        assert_eq!(hits(), 2);
+        // Deeper than it was processed, a context is processed again and can fail.
+        process(4).unwrap();
+        assert!(process(too_deep).is_err());
+        assert_eq!(hits(), 2);
+    }
+
+    /// A definition does not depend on how many other terms its context has.
+    #[test]
+    fn dependencies_resolve_in_scanned_and_indexed_contexts() {
+        let terms = r#""a":"b:x","r":{"@reverse":"b:r"},"t":{"@id":"b:t","@type":"c"},"b:own":{"@container":"@set"},"c":"b:c","b":"http://ex/","@odd":"b:o","n":null"#;
+        let process = |local: &Json| {
+            ActiveContext::new(None).process(local, None, &NoopLoader, &JsonLdOptions::default())
+        };
+        let padded = |terms: &str, n: usize| {
+            let pad: String = (0..n).map(|i| format!(r#","z{i}":"b:z{i}""#)).collect();
+            parse(&format!("{{{terms}{pad}}}"))
+        };
+        let small = process(&padded(terms, 0)).unwrap();
+        for n in [LocalContext::SCANNED - 8, LocalContext::SCANNED - 7, 200] {
+            let large = process(&padded(terms, n)).unwrap();
+            assert_eq!(large.term_count(), small.term_count() + n);
+            for (term, definition) in small.term_definitions.iter() {
+                assert_eq!(large.term_definition(term), Some(definition), "{term}");
+            }
+            let cycle = process(&padded(r#""b":"q:x","q":"b:y""#, n)).unwrap_err();
+            assert_eq!(cycle.code(), E::CyclicIriMapping);
+        }
+    }
+
+    /// Only a `Json` that was not parsed can repeat a key; the first one counts.
+    #[test]
+    fn a_repeated_term_keeps_its_first_definition() {
+        for pad in [0, 40] {
+            let mut members: Vec<_> =
+                (0..pad).map(|i| (format!("z{i}"), Json::Str("http://ex/z".into()))).collect();
+            members.push(("a".into(), Json::Str("http://ex/first".into())));
+            members.push(("a".into(), Json::Str("http://ex/second".into())));
+            let ctx = ActiveContext::new(None)
+                .process(&Json::Obj(members), None, &NoopLoader, &JsonLdOptions::default())
+                .unwrap();
+            assert_eq!(ctx.term_definition("a").unwrap().iri(), Some("http://ex/first"));
+        }
     }
 
     #[test]

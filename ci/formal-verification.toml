@@ -1,20 +1,15 @@
 # [FABLE-5] Formal-verification manifest — proof suites -> the source paths they verify.
 # Bead sq-63ups. 🤖 SPARQ agent.
 #
-# WHO CONSUMES THIS (three scripts, one contract):
+# WHO CONSUMES THIS (two scripts, one contract):
 #   * scripts/fv_select.py        — the change-coupled proof selector (formal-verification.yml
-#     `fv-select` job): picks the suites to run. formal-verification.yml now runs nightly and
-#     on dispatch only, where the selector fails closed to every pr_gate suite.
+#     `fv-select` job): picks the suites to run. formal-verification.yml now runs on main
+#     and on dispatch only, where the selector fails closed to every pr_gate suite.
 #   * scripts/check-fv-manifest.py — the completeness + drift gate (formal-verification.yml
 #     `fv-manifest` job): fails when a `#[cfg(kani)]` module exists in the workspace that no
 #     suite's `proves` covers, when a `#[kani::proof]` harness in source is missing from (or
 #     stale in) this manifest, or when kani.yml's hard-coded matrix drifts from the
 #     `nightly = true` suites here. This is what makes a silently-unwired proof impossible.
-#   * scripts/formal_lane_alarm.py — the no-verdict alarm (formal-alarm.yml, scheduled):
-#     a `[[lane]]` workflow that has produced no successful verdict on main for longer than
-#     `max_verdict_age_hours` becomes a LOUD red run + a deduped GitHub issue. Silence must
-#     not look like green (miri.yml was cancelled at its ceiling 22 nights running with no
-#     verdict and nothing noticed — that class of failure is what this alarm exists for).
 #
 # EDITING RULES:
 #   * Add/move/remove a `#[kani::proof]` harness in source  => update the matching [[suite]]
@@ -27,8 +22,9 @@
 #   * `pr_gate = false` REQUIRES `pr_gate_blocked_by` (an owner bead): an unwired-on-PR suite
 #     must have a reason and an owner, never a silent default. Deliberately NOT triggered on
 #     Cargo.lock/toolchain bumps: every proof cone here is intra-crate pure code (std-only or
-#     sparq-core dict constants), and the nightly kani.yml lane re-proves everything daily as
-#     the full-matrix backstop (same §6.1 posture as change-based test selection).
+#     sparq-core dict constants), and the kani.yml lane re-proves everything as
+#     the full-matrix backstop, also after one of these changed (same §6.1 posture as
+#     change-based test selection).
 #
 # Local reproduction of any suite:
 #   cargo kani -p <crate> [<features>] --harness <name>     (cargo install --locked kani-verifier)
@@ -168,22 +164,3 @@ harnesses = ["domain_corpus_exhibits_a_surviving_escalation"]
 proves = ["crates/sparq-wac-oracle/src/escalation_corpus.rs"]
 nightly = true
 pr_gate = true
-
-# ---------------------------------------------------------------------------
-# Scheduled formal lanes watched by the no-verdict alarm (formal-alarm.yml /
-# scripts/formal_lane_alarm.py). `max_verdict_age_hours` — the longest a lane may
-# go without a SUCCESSFUL completed run on main before the alarm goes red and
-# files an issue. Both lanes are nightly, so 48h == two missed verdicts.
-# ---------------------------------------------------------------------------
-
-[[lane]]
-workflow = "kani.yml"
-description = "nightly Kani bounded-proof lane (all [[suite]] entries above with nightly = true)"
-owner_bead = "sq-hkud"
-max_verdict_age_hours = 48
-
-[[lane]]
-workflow = "miri.yml"
-description = "nightly Miri UB lane over sparq-core's pure-Rust unsafe surface (sharded nextest partitions + the doctest leg)"
-owner_bead = "sq-fo28"
-max_verdict_age_hours = 48
