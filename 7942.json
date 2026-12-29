@@ -1,15 +1,14 @@
 {
  "pr": 7942,
- "sha": "b194b4fd8739906bfe86e7e4a68efe8b0603d7ec",
+ "sha": "daf65459e55e134ed667fde869c62ddde746093a",
  "title": "refactor(attest): put the attestation verifiers in a crate of their own",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNHYNnUxLEctS3Hgm5rL7by",
  "joined": "2026-12-29T21:47:38.855031+00:00",
- "hold_from": "2026-12-29T21:47:38.855031+00:00",
+ "hold_from": "2026-12-29T21:52:04.096848+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
