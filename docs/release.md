@@ -327,7 +327,7 @@ Pushing the tag triggers `.github/workflows/release.yml`:
    starts every suite of the release gate that has not run on it: at the merge, and again each
    hour. **Hold other merges until the suites have started.** A run started later is on a later
    commit and does not count for the release; the log of `post-merge.yml` then says so. A suite whose
-   run on the version commit was cancelled is not started again by itself: use the command the
+   run on the version commit was cancelled is started again once. After that, use the command the
    gate prints, or `gh workflow run post-merge.yml --ref main -f all=true` while the version
    commit is still the newest.
 

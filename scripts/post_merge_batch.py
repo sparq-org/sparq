@@ -4,21 +4,26 @@
 Run by .github/workflows/post-merge.yml after each merge and once an hour. For each suite the
 script takes the newest run on main that gave a verdict, or that is still queued or running and
 will give one. That run's commit is the base. The suite is due when a file that changed between
-the base and main's newest commit matches the table's paths, and either the table's hours have
-passed since that run started or that run failed. No such change, no run: not when the hours are
-long past, and not when the suite is red.
+the base and main's newest commit matches the table's paths and the table's hours have passed
+since that run started. No such change, no run: not when the hours are long past, and not when
+the suite is red. A run that hit its time limit counts as failed (main_health.run_state).
 
-What cannot be known counts as a change, so that a suite runs too often rather than silently
-never: no run with a verdict, a base that is not in main's history, a failed git call. A suite
-whose runs cannot be listed is due at once.
+A first failure does not wait for the hours when a listed path changed, so that a fix is
+confirmed soon. A suite that failed twice in a row waits, and so does one that every change
+starts: any merge would look like its fix.
+
+A base that is not in main's history, or a failed git call, counts as a change, and a suite
+without any verdict is due: too many runs are better than silently none. A suite whose runs
+cannot be listed is left alone, because it may be running; the job then fails, and the next
+hourly run tries again.
 
 Two things look past the hours and the paths:
   * a release: while the workspace version has no tag and main's newest commit is the version
     commit, every suite of the release gate (main_health.SUITES) needs a run on that commit;
   * `--all`, for a person.
 
-A suite is not started twice on one commit. If its run there was cancelled, a person has to
-start it again (or use --all): a suite that hangs would otherwise be started every hour.
+A suite is not started again on a commit where it gave a verdict. A run that was cancelled there,
+or that no runner took, is repeated once; after that a person has to start it (or use --all).
 
 GitHub starts a suite on a branch, not on a commit, so a merge that lands between this script's
 checkout and its call is part of the run.
@@ -56,12 +61,13 @@ def unfinished(run: dict) -> bool:
 
 
 def failed(run: dict) -> bool:
-    return not unfinished(run) and run.get("conclusion") in main_health.RED_CONCLUSIONS
+    return main_health.run_state(run) == main_health.RED
 
 
 def answers(run: dict) -> bool:
-    """Has this run given a verdict, or will it? A cancelled or skipped run has not."""
-    return unfinished(run) or failed(run) or run.get("conclusion") == "success"
+    """Has this run given a verdict, or will it? One that was replaced, skipped or never got a
+    runner has not."""
+    return unfinished(run) or main_health.run_state(run) != main_health.UNKNOWN
 
 
 @functools.lru_cache(maxsize=None)
@@ -91,17 +97,14 @@ def release_commit() -> str | None:
         return None
 
 
-def decide(entries: list[post_merge.Entry], runs: list[dict] | None, head: str, now: datetime,
+def decide(entries: list[post_merge.Entry], runs: list[dict], head: str, now: datetime,
            release: str | None = None, everything: bool = False) -> tuple[bool, str]:
     """(is this suite due on `head`?, why). `runs` are its runs on main, newest first."""
-    if runs is None:
-        return True, "its runs could not be read"
     here = [run for run in runs if run["head_sha"] == head]
-    if everything:
-        here = [run for run in here if answers(run)]
-    if here:
-        return False, ("it ran on this commit" if any(map(answers, here)) else
-                       "its run on this commit was cancelled: start it by hand")
+    if any(map(answers, here)):
+        return False, "it ran on this commit"
+    if len(here) > 1 and not everything:
+        return False, "its runs on this commit were cancelled: start it by hand"
     if everything:
         return True, "every suite was asked for"
     if release:
@@ -109,9 +112,15 @@ def decide(entries: list[post_merge.Entry], runs: list[dict] | None, head: str, 
             return True, "a release needs it on this commit"
         if any(unfinished(run) and run["head_sha"] == release for run in runs):
             return False, "its run on the version commit is not finished, and a release needs it"
-    last = next(filter(answers, runs), None)
+    # Telling a time limit from a replaced run takes requests, so only the newest runs are read.
+    verdicts = (run for age, run in enumerate(runs)
+                if (age < main_health.LOOK_BACK or run.get("conclusion") != "cancelled")
+                and answers(run))
+    last = next(verdicts, None)
     if last is None:
         return True, "no run on main has a verdict"
+    before = next(verdicts, None) if failed(last) else None
+    first_failure = before is not None and not failed(before)
     files, since = changed_files(last["head_sha"], head), last["head_sha"][:12]
     due_at = []
     for entry in entries:
@@ -122,8 +131,8 @@ def decide(entries: list[post_merge.Entry], runs: list[dict] | None, head: str, 
             if name is None:
                 continue
             why = f"{name!r} changed since {since}"
-        if failed(last):
-            return True, f"{why}, where it failed"
+            if first_failure and not entry.any_change:
+                return True, f"{why}, where it failed"
         started = datetime.fromisoformat(last["created_at"])
         due_at.append((started + timedelta(hours=entry.hours), why))
     if not due_at:
@@ -133,12 +142,13 @@ def decide(entries: list[post_merge.Entry], runs: list[dict] | None, head: str, 
 
 
 def runs_of(workflow: str) -> list[dict] | None:
+    """The suite's runs on main, newest first, or None when they cannot be read."""
     for last_try in (False, True):
         try:
             return main_health.suite_runs(workflow)
         except (main_health.Unreadable, KeyError, TypeError) as error:
             if last_try:
-                print(f"::warning::{workflow}: {error}")
+                print(f"::error::{workflow}: {error}")
     return None
 
 
@@ -174,13 +184,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"::notice::A release is pending, but its commit {release[:12]} is no longer main's "
               "newest, so no suite started here can count for it. See what is missing there: "
               f"scripts/main_health.py --commit {release}")
-    off, refused = switched_off(), []
+    off, missed = switched_off(), []
     # Every read is a separate request and the suites are independent. `map` keeps the order.
     with ThreadPoolExecutor(max_workers=8) as pool:
         listings = dict(zip(table, pool.map(runs_of, table)))
     for workflow, entries in table.items():
         if workflow in off:
             print(f"  -     {workflow}: disabled in the repository settings")
+            continue
+        if listings[workflow] is None:
+            print(f"  -     {workflow}: its runs could not be read; the next hourly run tries again")
+            missed.append(workflow)
             continue
         due, why = decide(entries, listings[workflow], head, now,
                           release if workflow in main_health.SUITES else None, args.all)
@@ -190,8 +204,8 @@ def main(argv: list[str] | None = None) -> int:
                 start(workflow)
             except (OSError, subprocess.SubprocessError) as error:
                 print(f"::error::{workflow} could not be started: {error}")
-                refused.append(workflow)
-    return 1 if refused else 0
+                missed.append(workflow)
+    return 1 if missed else 0
 
 
 if __name__ == "__main__":

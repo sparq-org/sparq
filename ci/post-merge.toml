@@ -4,7 +4,8 @@
 # merge and once an hour, and starts a suite on main's newest commit when all of these hold:
 #   * main has moved since the commit of the suite's newest run on main with a verdict (or with
 #     one on its way), and a file that changed in between matches `paths`;
-#   * `hours` have passed since that run started, or that run failed.
+#   * `hours` have passed since that run started. A first failure does not wait, unless every
+#     change starts the suite (no `paths`, or `**` in them).
 # With no such change the suite does not run, however long ago it last did.
 #
 # `workflow`  a file in .github/workflows. It needs a `workflow_dispatch` trigger and no push

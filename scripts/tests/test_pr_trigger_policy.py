@@ -649,14 +649,16 @@ class Starter(unittest.TestCase):
         [cron] = events["schedule"]
         self.assertRegex(cron["cron"], r"^[1-9]\d* \* \* \* \*$")
         self.assertEqual(self.doc["concurrency"], {
-            "group": "post-merge-${{ github.ref }}-${{ inputs.all && 'all' || 'due' }}",
+            # Its own group for each event: a merge must not replace a waiting hourly run.
+            "group": "post-merge-${{ github.ref }}-${{ github.event_name }}-"
+                     "${{ inputs.all && 'all' || 'due' }}",
             "cancel-in-progress": False})
 
     def test_its_jobs_hold_only_the_rights_they_need(self):
         self.assertEqual(self.doc["permissions"], {"contents": "read"})
         jobs = self.doc["jobs"]
         self.assertEqual({job_id: job["permissions"] for job_id, job in jobs.items()}, {
-            "start": {"contents": "read", "actions": "write"},
+            "start": {"contents": "read", "actions": "write", "checks": "read"},
             "alerts": {"contents": "read", "actions": "read", "checks": "read",
                        "issues": "write"}})
         self.assertEqual(jobs["start"]["if"], "github.ref == 'refs/heads/main'")

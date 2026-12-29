@@ -60,6 +60,7 @@ class GitHub:
         self.runs, self.jobs, self.issues, self.comments = {}, {}, [], []
         self.refuse = set()  # path suffixes of writes that fail
         self.commenter = bot_issues.BOT
+        self.asked = []  # the listings of issues that were read
 
     def run(self, run_id, conclusion, *jobs, attempt=1, lane="kani.yml", listed=True,
             event="schedule"):
@@ -105,10 +106,16 @@ class GitHub:
     def listing(self, path, query):
         match path.split("/"):
             case ["issues"]:
-                if "state=all" in query:
-                    return self.issues[::-1]  # newest first, like GitHub
-                assert "state=open" in query
-                return [i for i in self.issues[::-1] if i.get("state") != "closed"]
+                self.asked.append(path)
+                closed = "state=closed" in query
+                assert closed or "state=open" in query
+                return [i for i in self.issues[::-1]  # newest first, like GitHub
+                        if (i.get("state") == "closed") is closed]
+            case ["actions", "runs"]:
+                assert "branch=main&event=workflow_dispatch&status=completed" in query
+                since = query.split("created=%3E%3D")[1].split("&")[0]
+                return [r for r in reversed(self.runs.values())
+                        if r["event"] == "workflow_dispatch" and r["created_at"] >= since]
             case ["issues", number, "comments"]:
                 return [{"user": {"login": self.commenter}, "body": body}
                         for n, body in self.comments if n == int(number)]
@@ -464,12 +471,13 @@ class Cancelled(AlertCase):
         self.assertEqual(len(self.github.issues), 1)
 
     def test_the_catch_up_judges_a_suite_by_its_newest_verdict(self):
-        self.catch_up((28, "failure", 100), (29, "success", 45), (30, "cancelled", 40))
+        out = self.catch_up((28, "failure", 100), (29, "success", 45), (30, "cancelled", 40))
+        self.assertEqual(out.count("ci-main.yml:"), 2, out)  # not the older failure
         self.assertEqual(self.github.issues, [])
 
     def test_the_catch_up_leaves_fresh_and_old_runs_alone(self):
         self.assertEqual(self.catch_up((29, "failure", 10)), "")
-        self.assertEqual(self.catch_up((29, "failure", 7 * 60)), "")
+        self.assertEqual(self.catch_up((29, "failure", 3 * 60)), "")
         self.assertEqual(self.github.issues, [])
 
     def test_the_catch_up_does_not_reopen_a_closed_issue(self):
@@ -478,17 +486,35 @@ class Cancelled(AlertCase):
         self.assertEqual(self.catch_up(), "")
         self.assertEqual(len(self.github.issues), 1)
 
-    def test_the_catch_up_reads_the_other_suites_when_one_cannot_be_read(self):
+    def test_the_catch_up_handles_the_other_suites_when_one_cannot_be_read(self):
         listing = self.github.listing
 
         def broken(path, query):
-            if next(iter(post_merge.suites())) + "/runs" in path:
+            if path == "actions/runs/29/jobs":
                 raise subprocess.CalledProcessError(1, "gh")
             return listing(path, query)
-        self.finished(29, "failure", 45, lane="js.yml")
+        self.finished(28, "failure", 45, lane="js.yml")
+        self.finished(29, "failure", 45)
         with mock.patch.object(self.github, "listing", broken):
-            self.catch_up(whole=False)
+            self.assertIn("::error::ci-main.yml", self.catch_up(whole=False))
         self.assertEqual(len(self.github.issues), 1)
+
+    def test_the_catch_up_reads_the_issues_once(self):
+        for run_id, lane in enumerate(("js.yml", "gui.yml", "python.yml", "ci-main.yml"), 26):
+            self.finished(run_id, "success" if run_id < 29 else "failure", 45, lane=lane)
+        self.catch_up()
+        self.assertEqual(len(self.github.issues), 1)
+        self.assertEqual(self.github.asked, ["issues", "issues"])  # the open and the closed ones
+
+    def test_the_catch_up_opens_one_issue_for_two_failures(self):
+        self.finished(28, "failure", 100)
+        self.github.run(29, "cancelled", job("slow", "cancelled", self.TIMEOUT),
+                        lane="ci-main.yml", event="workflow_dispatch").update(
+            created_at=f"{NOW - timedelta(hours=2):%Y-%m-%dT%H:%M:%SZ}",
+            updated_at=f"{NOW - timedelta(minutes=45):%Y-%m-%dT%H:%M:%SZ}")
+        self.catch_up()
+        self.assertEqual(len(self.github.issues), 1)
+        self.assertIn("`slow`", self.body)
 
     def test_a_job_timeout_is_a_failure_although_github_says_cancelled(self):
         self.handle(1, "cancelled", job("slow", "cancelled", self.TIMEOUT))

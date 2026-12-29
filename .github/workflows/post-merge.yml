@@ -26,9 +26,10 @@ permissions:
   contents: read
 
 # The newest waiting run is enough: each one looks at everything since the suites last ran. But
-# the next merge must not replace a waiting request for every suite, so that has its own group.
+# the next merge must not replace a waiting hourly run, which also records the failures, or a
+# waiting request for every suite. So each has its own group.
 concurrency:
-  group: post-merge-${{ github.ref }}-${{ inputs.all && 'all' || 'due' }}
+  group: post-merge-${{ github.ref }}-${{ github.event_name }}-${{ inputs.all && 'all' || 'due' }}
   cancel-in-progress: false
 
 jobs:
@@ -44,6 +45,7 @@ jobs:
     permissions:
       contents: read # main's history and the release tags
       actions: write # read each suite's runs, and start it
+      checks: read # the jobs' error annotations: only they tell a time limit from a replaced run
     steps:
       # The full history, without file contents outside these folders.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

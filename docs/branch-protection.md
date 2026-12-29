@@ -294,16 +294,19 @@ suite the paths it reads and the shortest time between two runs. A suite starts 
 
 - a file that matches its paths changed since the commit of its newest run on `main` that passed
   or failed, or that is still going;
-- its interval has passed since that run started, or that run failed.
+- its interval has passed since that run started. A first failure does not wait when a path the
+  table names changed, so that a fix is confirmed soon; a suite that failed twice in a row waits.
 
 A suite whose inputs did not change does not run again, however long ago it last ran and even
-when it is red. When the script cannot tell what changed, the suite is due. A cancelled run
-gives no verdict and so does not count, but the script starts a suite only once per commit: to
-repeat it there, dispatch it by hand.
+when it is red. When the script cannot tell what changed, the suite is due. When it cannot read
+a suite's runs, it leaves the suite alone and fails, and the next hourly run tries again. A run
+that hit its time limit counts as failed. One that was cancelled or got no runner gives no
+verdict: the script repeats it once on that commit, and after that a person has to dispatch it.
 
 **What this gives up.** A fault that the pull-request check misses can stay on `main` until the
 suite's next run, and that run covers several merges, so the one at fault has to be narrowed
-down: `scripts/main_health.py` lists the merges since the suite last passed. A suite whose
+down: `scripts/main_health.py` lists the merges since the suite last passed. When all suites
+are green it names those that have not run on the newest merges yet. A suite whose
 result depends on something outside the repository does not notice a change there, so those that
 exist for that reason also have a schedule.
 

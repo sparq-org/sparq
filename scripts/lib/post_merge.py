@@ -22,6 +22,11 @@ class Entry:
     hours: float
     paths: tuple[str, ...] | None
 
+    @property
+    def any_change(self) -> bool:
+        """Does every change start it, but for named exceptions?"""
+        return self.paths is None or "**" in self.paths
+
 
 def read_entries(text: str) -> tuple[dict[str, list[Entry]], list[str]]:
     """The entries by workflow, and what is wrong with the table.

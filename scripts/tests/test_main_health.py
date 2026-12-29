@@ -38,6 +38,7 @@ class GitHub:
         self.jobs: dict[int, list[dict]] = {}
         self.notes: dict[int, list[str]] = {}
         self.history: list[dict] = []
+        self.files = [{"filename": "a"}]  # what every comparison says has changed
         self.broken: set[str] = set()
 
     def run(self, workflow, run_id, conclusion, sha, *, event="push", status="completed",
@@ -125,11 +126,13 @@ class GitHub:
             case ["compare", pair]:
                 base, head = pair.split("...")
                 shas = [c["sha"] for c in self.history]
+                head = shas[0] if head == "main" and shas else head
                 if base not in shas or head not in shas:
                     raise subprocess.CalledProcessError(404, "gh")
                 between = self.history[shas.index(head):shas.index(base)]
                 return json.dumps({"commits": list(reversed(between)),
-                                   "total_commits": len(between)})
+                                   "total_commits": len(between), "files": self.files if between else [],
+                                   "status": "ahead" if between else "identical"})
         raise AssertionError(path)
 
     @staticmethod
@@ -145,7 +148,8 @@ class HealthCase(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         # The forge reads are cached per process; each test gets its own forge.
-        for cached in (main_health.run_jobs, main_health.job_notes, main_health.repository):
+        for cached in (main_health.run_jobs, main_health.job_notes, main_health.repository,
+                       main_health.merged_since):
             cached.cache_clear()
             self.addCleanup(cached.cache_clear)
 
@@ -360,6 +364,7 @@ class Health(HealthCase):
     """No `--commit`: the newest run on main itself, whatever its status."""
 
     def test_a_passing_suite_reports_its_commit_and_exits_zero(self):
+        self.github.commits(A)
         self.github.run("js.yml", 7, "success", A)
         code, out = self.cli("--workflow", "js.yml")
         self.assertEqual(code, 0, out)
@@ -685,6 +690,29 @@ class Suspects(HealthCase):
         code, out = self.cli("--workflow", "js.yml")
         self.assertEqual(code, 1, out)
         self.assertIn("RED  js.yml", out)
+
+
+    def test_a_pass_from_before_the_newest_merges_says_so(self):
+        self.github.commits(C, B, A)
+        self.github.run("js.yml", 1, "success", A)
+        self.github.run("gui.yml", 1, "success", A)
+        self.github.run("python.yml", 1, "success", C)
+        argv = ("--workflow", "js.yml", "--workflow", "gui.yml", "--workflow", "python.yml")
+        code, out = self.cli(*argv)
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"PASS js.yml at {A[:12]} — not run yet on what the 2 merge(s)", out)
+        # gui does not read the file that changed, and python has run on the newest commit.
+        self.assertTrue(out.endswith("newest merges: js.yml.\n"), out)
+        # A rename away from a path it reads, more files than a comparison lists, no answer.
+        for files, broken in (([{"filename": "x", "previous_filename": "gui/package.json"}], None),
+                              ([{"filename": "x"}] * 300, None), ([], "compare/")):
+            with self.subTest(files=len(files), broken=broken):
+                main_health.merged_since.cache_clear()
+                self.github.files = files
+                self.github.broken = {broken} - {None}
+                code, out = self.cli(*argv)
+                self.assertEqual(code, 0, out)
+                self.assertIn(" gui.yml", out.splitlines()[-1])
 
 
 # ------------------------------------------------------------------ the real workflows

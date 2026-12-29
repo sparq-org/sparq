@@ -24,6 +24,7 @@ sys.path[:0] = [str(ROOT / "scripts")]
 import main_health  # noqa: E402
 import post_merge_batch as batch  # noqa: E402
 from lib import post_merge, release_tags  # noqa: E402
+from lib.run_outcomes import TIMED_OUT  # noqa: E402
 
 TABLE = """
 [[suite]]
@@ -56,6 +57,7 @@ class Batch(unittest.TestCase):
         self.table.write_text(TABLE, encoding="utf-8")
         self.runs, self.started, self.unreadable, self.refused = {}, [], set(), set()
         self.disabled, self.tagged = set(), True
+        self.notes = []  # by run id, from 1
         self.git("init", "-q", "-b", "main")
         self.base = self.commit("Cargo.toml", '[workspace.package]\nversion = "1.0.0"\n')
         for patch in (mock.patch.object(batch, "ROOT", self.repo),
@@ -66,7 +68,8 @@ class Batch(unittest.TestCase):
                       mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r"})):
             patch.start()
             self.addCleanup(patch.stop)
-        for cached in (main_health.repository, batch.changed_files):
+        for cached in (main_health.repository, main_health.run_jobs, main_health.job_notes,
+                       batch.changed_files):
             cached.cache_clear()
             self.addCleanup(cached.cache_clear)
 
@@ -85,12 +88,14 @@ class Batch(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def ran(self, workflow, sha, outcome="success", hours=100.0, event="workflow_dispatch",
-            repository="o/r"):
-        """The suite's newest run, started `hours` ago; `outcome` may be a status instead."""
+            repository="o/r", why=None):
+        """The suite's newest run, started `hours` ago; `outcome` may be a status instead.
+        `why`: the annotation of its one bad job, if it has one."""
         going = outcome in ("queued", "in_progress")
         listed = self.runs.setdefault(workflow, [])
+        self.notes.append(why)
         listed.append({
-            "id": len(listed) + 1, "head_sha": sha, "event": event,
+            "id": len(self.notes), "head_sha": sha, "event": event,
             "status": outcome if going else "completed",
             "conclusion": None if going else outcome,
             "head_repository": {"full_name": repository},
@@ -116,6 +121,14 @@ class Batch(unittest.TestCase):
                 {"path": f".github/workflows/{name}",
                  "state": "disabled_manually" if name in self.disabled else "active"}
                 for name in ("gui.yml", "js.yml", "pages.yml")]})
+        if path.startswith("actions/runs/"):
+            run_id = int(path.split("/")[2])
+            return json.dumps({"jobs": [{
+                "id": run_id, "name": "a", "conclusion": "cancelled", "runner_name": "r"}]
+                if self.notes[run_id - 1] else []})
+        if path.startswith("check-runs/"):
+            return json.dumps([{"annotation_level": "failure",
+                                "message": self.notes[int(path.split("/")[1]) - 1]}])
         self.assertIn("branch=main", query)
         name = path.split("/")[2]
         if name in self.unreadable:
@@ -139,7 +152,7 @@ class Batch(unittest.TestCase):
     # ---- nothing merged, no run
 
     def test_a_suite_does_not_run_again_when_nothing_was_merged(self):
-        for outcome in ("success", "failure", "cancelled", "queued"):
+        for outcome in ("success", "failure", "queued"):
             with self.subTest(outcome):
                 self.runs = {}
                 for workflow in ("gui.yml", "js.yml", "pages.yml"):
@@ -208,6 +221,17 @@ class Batch(unittest.TestCase):
                 self.runs["gui.yml"] = []
                 self.ran("gui.yml", self.base, hours=hours)
                 self.assertEqual(self.tick()[0], due)
+        # A change that both entries list: the shorter interval decides, in either order.
+        self.commit("gui/a.ts")
+        self.quiet("js.yml", "pages.yml")
+        for table in (TABLE, TABLE.replace("= 3\n", "= 0\n", 1).replace("= 24", "= 3", 1)
+                      .replace("= 0\n", "= 24\n")):
+            for hours, due in ((2, []), (4, ["gui.yml"])):
+                with self.subTest(table=table, hours=hours):
+                    self.table.write_text(table, encoding="utf-8")
+                    self.runs["gui.yml"] = []
+                    self.ran("gui.yml", self.base, hours=hours)
+                    self.assertEqual(self.tick()[0], due)
 
     # ---- which run is the base
 
@@ -254,10 +278,54 @@ class Batch(unittest.TestCase):
         for outcome in ("failure", "timed_out", "startup_failure"):
             with self.subTest(outcome):
                 self.runs = {}
+                self.ran("pages.yml", self.base, hours=2)
                 self.ran("pages.yml", self.git("rev-parse", "HEAD"), outcome, hours=1)
                 self.commit("site/a", outcome)
                 self.quiet("js.yml", "gui.yml")
                 self.assertEqual(self.tick()[0], ["pages.yml"])
+
+    def test_a_suite_that_stays_red_waits_for_its_hours(self):
+        self.commit("site/a")
+        for hours, due in ((1, []), (25, ["pages.yml"])):
+            with self.subTest(hours):
+                self.runs = {}
+                self.quiet("js.yml", "gui.yml")
+                self.ran("pages.yml", self.base, "success", hours=40)
+                self.ran("pages.yml", self.base, "failure", hours=35)
+                self.ran("pages.yml", self.base, "failure", hours=hours)
+                self.assertEqual(self.tick()[0], due)
+
+    def test_a_red_suite_that_every_change_starts_waits_for_its_hours(self):
+        for paths in ("", 'paths = ["**", "!site/x"]\n'):
+            self.table.write_text(TABLE.replace('"js.yml"\n', f'"js.yml"\n{paths}'),
+                                  encoding="utf-8")
+            for hours, due in ((1, []), (4, ["js.yml"])):
+                with self.subTest(paths=paths, hours=hours):
+                    self.runs = {}
+                    self.ran("js.yml", self.base, "success", hours=9)
+                    self.ran("js.yml", self.git("rev-parse", "HEAD"), "failure", hours=hours)
+                    self.commit("docs/a.md", f"{paths}{hours}")
+                    self.quiet("pages.yml", "gui.yml")
+                    self.assertEqual(self.tick()[0], due)
+
+    def test_a_run_that_hit_its_time_limit_is_a_red_one(self):
+        def timed_out(sha):
+            self.ran("pages.yml", sha, "cancelled", hours=1, why=f"The job {TIMED_OUT} of 6h")
+        self.ran("pages.yml", self.base, hours=200)
+        slow = self.commit("site/a")
+        timed_out(slow)
+        self.quiet("js.yml", "gui.yml")
+        self.assertIn("pages.yml: it ran on this commit", self.tick()[1])
+        # Nothing it reads changed since then, although much did since the last pass.
+        self.commit("docs/a.md")
+        self.quiet("js.yml", "gui.yml")
+        self.assertEqual(self.tick()[0], [])
+        # A possible fix for a first failure does not wait. For a second in a row it does.
+        self.commit("site/b")
+        self.quiet("js.yml", "gui.yml")
+        self.assertEqual(self.tick()[0], ["pages.yml"])
+        timed_out(slow)
+        self.assertEqual(self.tick()[0], [])
 
     def test_a_red_suite_does_not_run_again_by_itself(self):
         self.ran("pages.yml", self.base, "failure", hours=10_000)
@@ -284,12 +352,13 @@ class Batch(unittest.TestCase):
         self.ran("pages.yml", self.base, "cancelled")
         self.assertEqual(self.tick()[0], ["pages.yml"])
 
-    def test_a_suite_whose_runs_cannot_be_read_is_due(self):
-        self.quiet("js.yml", "gui.yml", "pages.yml")
+    def test_a_suite_whose_runs_cannot_be_read_is_left_alone_and_fails_the_job(self):
+        self.quiet("gui.yml")
         self.unreadable = {"pages.yml"}
-        started, log = self.tick()
-        self.assertEqual(started, ["pages.yml"])
-        self.assertIn("::warning::pages.yml: could not read", log)
+        for argv in ((), ("--all",)):
+            started, log = self.tick(*argv, code=1)
+            self.assertEqual(started, ["js.yml"])
+            self.assertIn("::error::pages.yml: could not read", log)
 
     def test_an_unknown_base_counts_as_a_change(self):
         # Rewritten history: the commit exists but is no ancestor, or is gone altogether.
@@ -332,13 +401,25 @@ class Batch(unittest.TestCase):
         head = self.commit("site/a")
         self.quiet("js.yml", "gui.yml")
         self.assertEqual(self.tick()[0], ["pages.yml"])
-        for outcome in ("queued", "in_progress", "success", "failure", "cancelled"):
+        for outcome in ("queued", "in_progress", "success", "failure"):
             with self.subTest(outcome):
                 self.runs["pages.yml"] = self.runs["pages.yml"][:1]
                 self.ran("pages.yml", head, outcome, hours=48)
+                self.assertEqual(self.tick()[0], [])
+
+    def test_a_run_cancelled_on_the_newest_commit_is_repeated_once(self):
+        self.ran("pages.yml", self.base)
+        head = self.commit("site/a")
+        self.quiet("js.yml", "gui.yml")
+        for why in (None, "The job was not acquired by Runner of type hosted"):
+            with self.subTest(why):
+                self.runs["pages.yml"] = self.runs["pages.yml"][:1]
+                self.ran("pages.yml", head, "cancelled", hours=1, why=why)
+                self.assertEqual(self.tick()[0], ["pages.yml"])
+                self.ran("pages.yml", head, "cancelled", hours=1, why=why)
                 started, log = self.tick()
                 self.assertEqual(started, [])
-                self.assertEqual("start it by hand" in log, outcome == "cancelled")
+                self.assertIn("start it by hand", log)
 
     # ---- asking for every suite
 

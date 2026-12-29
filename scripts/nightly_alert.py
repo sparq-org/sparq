@@ -29,9 +29,10 @@ run that was superseded or stopped by a person, which is not a failure.
 Comments carry a hidden marker and are posted before the description that records them, so a
 retry posts what is missing and nothing twice. Any API error is fatal.
 
-`--catch-up` handles the finished runs of the suites in ci/post-merge.toml that no issue mentions
+`--catch-up` handles the suites of ci/post-merge.toml whose newest finished runs no issue mentions
 yet. GitHub does not document whether nightly-alerts.yml starts after a run that a workflow's own
-token started, so post-merge.yml calls this once an hour.
+token started, so post-merge.yml calls this once an hour. The token has an hourly limit of
+requests that the whole repository shares, so one listing serves every suite.
 
     GITHUB_REPOSITORY=owner/repo scripts/nightly_alert.py <run id> | --catch-up [--dry-run]
 """
@@ -54,8 +55,8 @@ MOVING = {"differential.yml", "differential-update.yml", "fuzz.yml", "metamorph.
 # only for the suites that post-merge.yml starts.
 WATCHED_EVENTS = ("schedule", "push", "workflow_dispatch")
 # --catch-up leaves a run alone for this long, so that it does not race nightly-alerts.yml, and
-# gives up on it after the longer time: by then several hourly calls have seen it.
-CATCH_UP_AFTER, CATCH_UP_UNTIL = timedelta(minutes=30), timedelta(hours=6)
+# gives up on it after the longer time: by then an hourly call has seen it.
+CATCH_UP_AFTER, CATCH_UP_UNTIL = timedelta(minutes=30), timedelta(hours=2)
 STATE_RE = re.compile(r"<!-- nightly-alert (\{.*\}) -->")
 MARK_RE = re.compile(r"<!-- nightly-alert ((?:finding|run) \S+) -->")
 FINDING_RE = re.compile(r"Finding ([0-9a-f]{12})\n")
@@ -153,10 +154,11 @@ def newer_runs(run: dict) -> list[dict]:
                   key=lambda r: r["id"])
 
 
-def find_issue(lane: str) -> tuple[dict | None, dict]:
+def find_issue(lane: str, issues: list[dict] | None = None) -> tuple[dict | None, dict]:
     """The lane's open issue and the state recorded in its description. Only the first
-    match counts: job names and error text further down are not ours."""
-    for issue in open_bot_issues():
+    match counts: job names and error text further down are not ours. `issues`: the open
+    ones, when the caller has just read them."""
+    for issue in open_bot_issues() if issues is None else issues:
         found = STATE_RE.search(issue["body"] or "")
         try:
             state = json.loads(found[1]) if found else {}
@@ -229,19 +231,19 @@ def render(lane: str, latest: dict, state: dict, errors: dict, findings: int) ->
     return "\n".join(lines) + "\n"
 
 
-def handle(run: dict, dry_run: bool = False) -> str:
+def handle(run: dict, dry_run: bool = False, issues: list[dict] | None = None) -> str:
     """Bring the lane's issue up to date with one completed run; returns what was done."""
     lane = lane_of(run)
     if not watched(run):
         return f"{lane}: started by hand, nothing to record"
     if run["conclusion"] not in (*VERDICTS, "cancelled"):
         return f"{lane}: conclusion {run['conclusion']}, nothing to record"
-    issue, old = find_issue(lane)
     verdicts, errors = read_run(run)
-    if issue is None and run["conclusion"] == "success" and not open_jobs(verdicts):
-        return f"{lane}: passing, no open issue"
     if run["conclusion"] == "cancelled" and not errors:
         return f"{lane}: superseded or stopped, not a failure"
+    issue, old = find_issue(lane, issues)
+    if issue is None and run["conclusion"] == "success" and not open_jobs(verdicts):
+        return f"{lane}: passing, no open issue"
     newer = newer_runs(run)
     for other in newer:
         verdicts.pop(WHOLE_RUN, None)
@@ -299,29 +301,36 @@ def handle(run: dict, dry_run: bool = False) -> str:
 
 
 def catch_up(dry_run: bool = False) -> bool:
-    """Handle what no issue mentions yet; returns whether every suite could be read."""
+    """Handle what no issue mentions yet; returns whether every suite could be handled."""
     now, ok = datetime.now(timezone.utc), True
+    # A run may have waited for a runner or worked for long before it finished.
     since = (now - CATCH_UP_UNTIL - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    # Closed issues too: closing one must not make the next call open another for the same run.
-    known = "\n".join(i["body"] or "" for i in api_pages(
-        f"issues?state=all&creator=github-actions%5Bbot%5D&since={since}")
+    issues = open_bot_issues()
+    # Closed ones too: closing one must not make the next call open another for the same run.
+    known = "\n".join(i["body"] or "" for i in issues + api_pages(
+        f"issues?state=closed&creator=github-actions%5Bbot%5D&since={since}")
         if i["user"]["login"] == BOT)
-    for lane in post_merge.suites():
-        try:
-            runs = api_pages(f"actions/workflows/{lane}/runs?branch=main&status=completed"
-                             f"&created=%3E%3D{since}", "workflow_runs")
-            todo = []
-            for run in sorted(filter(watched, runs), key=lambda r: r["id"], reverse=True):
-                if f"({run['html_url']})" in known:
-                    break
-                todo.append(run)
-            for run in reversed(todo):
-                age = now - datetime.fromisoformat(run["updated_at"])
-                if CATCH_UP_AFTER <= age <= CATCH_UP_UNTIL:
-                    print(handle(run, dry_run))
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
-            print(f"::error::{lane}: {error}")
-            ok = False
+    lanes: dict[str, list[dict]] = {}
+    for run in sorted(api_pages("actions/runs?branch=main&event=workflow_dispatch&status=completed"
+                                f"&created=%3E%3D{since}", "workflow_runs"),
+                      key=lambda r: r["id"], reverse=True):
+        if watched(run):
+            lanes.setdefault(lane_of(run), []).append(run)
+    for lane, runs in lanes.items():
+        fresh = issues
+        for run in runs:
+            if f"({run['html_url']})" in known:
+                break
+            age = now - datetime.fromisoformat(run["updated_at"])
+            if CATCH_UP_AFTER <= age <= CATCH_UP_UNTIL:
+                try:
+                    print(handle(run, dry_run, fresh))
+                except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+                    print(f"::error::{lane}: {error}")
+                    ok = False
+                fresh = None  # it may have opened or changed the suite's issue
+            if run["conclusion"] in VERDICTS:
+                break  # it judges every older run
     return ok
 
 
