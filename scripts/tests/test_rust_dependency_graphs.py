@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Detached graph coverage and failure propagation, without Cargo/network."""
+import contextlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -156,12 +158,21 @@ class GraphCoverage(unittest.TestCase):
         self.assertTrue(guests <= set(map(str, gate.MANIFESTS)))
         for manifest in gate.MANIFESTS[1:]:
             lock = gate.tomllib.loads((REPO / manifest.with_name("Cargo.lock")).read_text())
-            selected = {p["name"]: p for p in lock["package"] if p["name"] in gate.SDK_PATCHES}
+            packages = [p for p in lock["package"] if p["name"] in gate.SDK_PATCHES]
+            if str(manifest) == "proof-methods/Cargo.toml":
+                # The exact prover uses registry Arkworks. Two crate names
+                # overlap the older vendored SDK, but no SDK patch belongs here.
+                self.assertCountEqual([p["name"] for p in packages],
+                                      ["ark-crypto-primitives", "ark-relations"])
+                for package in packages:
+                    self.assertEqual(package["source"], "registry+https://github.com/rust-lang/crates.io-index")
+                    self.assertIn("checksum", package)
+                    self.assertNotEqual(package["version"], gate.SDK_PATCHES[package["name"]])
+                continue
+            selected = {p["name"]: p for p in packages}
             expected = set(gate.SDK_PATCHES)
             if str(manifest) in guests:
                 expected -= {"risc0-build", "rzup"}
-            if str(manifest) == "proof-methods/Cargo.toml":
-                expected = set()  # No zkVM SDK in the proof-methods graph.
             self.assertEqual(set(selected), expected)
             for name, package in selected.items():
                 self.assertEqual(package["version"], gate.SDK_PATCHES[name])
@@ -212,6 +223,76 @@ class GraphCoverage(unittest.TestCase):
             standalone = gate.STANDALONE if action == "watch-advisories" else ()
             self.assertEqual(read, [*gate.MANIFESTS, *standalone])
             self.assertTrue(all(call.args[0][-2:] == ["check", "advisories"] for call in run.call_args_list))
+
+    def test_the_lock_check_reads_every_lock_that_a_build_here_uses(self):
+        tracked = subprocess.run(["git", "-C", str(REPO), "ls-files", "--", "*Cargo.lock"],
+                                 check=True, capture_output=True, text=True).stdout.split()
+        # Upstream files of vendored packages: no build here resolves them.
+        ours = {lock for lock in tracked
+                if not lock.startswith(("vendor/", "zk/native-composition/vendor"))}
+        read = []
+
+        def record(args, **kwargs):
+            read.append(args)
+            return SimpleNamespace(returncode=0, stderr="")
+        with patch.object(gate.subprocess, "run", side_effect=record):
+            self.assertEqual(gate.run_graphs("locks", REPO), 0)
+        manifests = [Path(args[args.index("--manifest-path") + 1]) for args in read]
+        self.assertEqual({str(m.with_name("Cargo.lock")) for m in manifests}, ours)
+        for args in read:
+            self.assertIn("--locked", args)
+            self.assertIn("--workspace", args)
+            self.assertNotIn("--dry-run", args)
+
+    def test_cargo_refuses_a_lock_that_a_new_path_dependency_made_stale(self):
+        def package(name, dependencies=""):
+            (self.root / name / "src").mkdir(parents=True, exist_ok=True)
+            (self.root / name / "src/lib.rs").write_text("")
+            (self.root / name / "Cargo.toml").write_text(
+                f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n'
+                f"[workspace]\n[dependencies]\n{dependencies}")
+        package("extra")
+        package("used")
+        package("detached", 'used = { path = "../used" }\n')
+        manifest = Path("detached/Cargo.toml")
+        env = {**gate.os.environ, "CARGO_NET_OFFLINE": "true"}
+        subprocess.run(["cargo", "generate-lockfile", "--manifest-path", str(self.root / manifest)],
+                       check=True, capture_output=True, env=env)
+        def check():
+            out = io.StringIO()
+            with patch.multiple(gate, MANIFESTS=(manifest,), STANDALONE=(), NATIVE_COMPOSITION=manifest), \
+                    patch.dict(gate.os.environ, env), contextlib.redirect_stdout(out):
+                return gate.run_graphs("locks", self.root), out.getvalue()
+        self.assertEqual(check()[0], 0)
+        package("used", 'extra = { path = "../extra" }\n')
+        code, out = check()
+        self.assertEqual(code, 1)
+        self.assertIn("::error file=detached/Cargo.lock::This lock is out of date", out)
+        # Not found offline: Cargo failed, but that says nothing about the lock.
+        package("used", 'no-such-crate-here = "1"\n')
+        with patch.dict(gate.os.environ, {"CARGO_HOME": str(self.root / "empty")}):
+            self.assertEqual(check()[0], 2)
+
+    def test_a_lock_that_cargo_refuses_fails_the_run_and_is_named(self):
+        for manifest in (*gate.STANDALONE, gate.NATIVE_COMPOSITION):
+            (self.root / manifest).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / manifest).write_text("[workspace]\n")
+            (self.root / manifest.with_name("Cargo.lock")).write_text("version = 4\n")
+
+        stale = "error: cannot update the lock file x because --locked was passed to prevent this\n"
+        for reasons, code in [({"proof-methods": stale}, 1), ({"proof-methods": "error: no network\n"}, 2),
+                              ({"proof-methods": stale, "bench/ac": "error: no network\n"}, 2),
+                              ({"proof-methods": "error: no network\n", "bench/ac": stale}, 2)]:
+            def refuse(args, **kwargs):
+                folder = str(Path(args[args.index("--manifest-path") + 1]).parent)
+                return SimpleNamespace(returncode=101 if folder in reasons else 0, stderr=reasons.get(folder, "warning: x\n"))
+            out = io.StringIO()
+            with self.subTest(reasons=reasons), patch.object(gate.subprocess, "run", side_effect=refuse), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(gate.run_graphs("locks", self.root), code)
+                self.assertEqual(out.getvalue().count("::error"), len(reasons))
+                self.assertIn("warning: x", out.getvalue())
+                self.assertIn("::error file=proof-methods/Cargo.lock::", out.getvalue())
 
 
 if __name__ == "__main__":

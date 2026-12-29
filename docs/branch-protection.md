@@ -54,7 +54,7 @@ path list, each entry with the reason it may never be narrowed.
 
 | Tier | When | What runs |
 |---|---|---|
-| **none** | **No crate reads anything in the diff** (below). Decided from PATHS ONLY, before `cargo metadata` is ever called. | The unsafe register and the selection's guards where their own inputs changed — Python only. No toolchain, no cache restore, no cargo. |
+| **none** | **No crate reads anything in the diff** (below). Decided from PATHS ONLY, before `cargo metadata` is ever called. | The recorded counts, and the unsafe register and the selection's guards where their own inputs changed — Python only. No toolchain, no cache restore, no cargo, except that a changed `Cargo.toml` or `Cargo.lock` has Cargo check every lock (in every tier). |
 | **full** | Any change to an audited full-tier crate, by its own files or by one the ownership map gives it, **and every uncertainty** — a path that redefines the build for every crate, a `Cargo.lock` whose external packages moved, an attribution naming no member, a stacked pull request, an empty diff, a planner error, the merge queue. | The reverse closure of the changed crates within what this check tests, in the one job, ordered cheapest-first so a defect reds early, plus — where that closure reaches the crate they belong to — the `[sparq.slow-tests]` binaries and the SAML feature set. An uncertainty takes a fixed **everything** set that needs no dependency graph at all — narrowing through the graph is exactly what must not happen when the graph is what changed or could not be read — **union the members the diff changes** — by their own files, by a mapped file or by a direct dependency `Cargo.lock` moved — so the widest answer never runs less than a narrower one would. A full tier with nothing at all to run is an **error**, not a pass. |
 | **quick** | Everything else. | The static checks; clippy `-D warnings` on the affected crates among this check's own set plus every directly changed workspace member; the W3C ratchet when the closure reaches `sparq-conformance`; and the tests of the **directly changed** crates under the `quick` nextest profile. |
 
@@ -76,7 +76,7 @@ the workspace `Cargo.toml`, `rust-toolchain*`, `.cargo/**`, a root `clippy.toml`
 `vendor/**`, both workflow files, the two files the plan is made from
 (`ci_fast_scope.py`, `ci_select.py`), `ci/path-ownership.toml`, `.config/nextest.toml`,
 `ci_audit_inputs.py`, and the scripts this job's own steps run (`fetch-conformance.sh`,
-`lib/fetch-retry.sh`, `ci-free-disk.sh`).
+`lib/fetch-retry.sh`, `ci-free-disk.sh`, `check-exact-tests.py`).
 Every path of the diff is checked against it, not just the first that matches something.
 
 **A crate's own `Cargo.toml`** is a change to that crate, in that crate's tier; feature
@@ -129,8 +129,8 @@ missing or unreadable is not a crate that nothing reads.
 
 ### What the quick tier gives up
 
-Honestly, and only on the quick tier. The **full tier** runs all of it in the one job;
-`ci-main.yml` runs the per-job layout after the merge over the same core set *plus* the storage backings
+Honestly, and only on the quick tier unless an entry says otherwise. The **full tier** runs the
+rest of it in the one job; `ci-main.yml` runs the per-job layout after the merge over the same core set *plus* the storage backings
 and the slow list. Neither is the whole workspace: `cargo test --workspace`,
 `clippy --workspace --all-features` and the other ratchets are `ci.yml`, nightly.
 
@@ -176,6 +176,12 @@ and the slow list. Neither is the whole workspace: `cargo test --workspace`,
   is set wherever the suites run after a merge and deliberately **not** in the gate, on
   either tier: without it `crates/sparq-engine/src/exec/id_groups_tests.rs` walks every
   pair of its three axes but not the three-way corners.
+- **The exact proofs behind a dependency, and their second backend.** `sparq-zk-exact` is
+  not part of the reverse closure on either tier. A change to `sparq-core`, `sparq-engine`,
+  `sparq-zk` or `sparq-canon` neither tests nor compiles it here, unless the check falls
+  back to everything. A change to the crate itself runs its short suite with the default
+  prover; the Arkworks prover (`--no-default-features`) is not built before the merge.
+  `zk-exact-engine.yml` runs the complete suites on both after it.
 - **The live Noir tests,** on either tier. The gate installs neither `nargo` nor `bb` and
   declares that with `SPARQ_ZK_ALLOW_MISSING_TOOLCHAIN`, so the tests of `sparq-zk*` that
   need them print a named skip. `zk-toolchain.yml` installs both and runs them.
@@ -283,6 +289,13 @@ merging: `gui`, the rest of `js`, `python`, the site suites, `windows-store`, `l
 `lws-flip-drill`, `vectors-aarch64`, `xpath-differential`, `notation3tests`, `docs`, `vc-api-interop`, the Lean
 and native-composition lanes, the deploy lints and the proving jobs. None of them is required,
 so none can shadow `ci-fast`.
+
+`ci-fast` runs a short nextest suite for `sparq-zk-exact` when the crate changes or the planner
+falls back to everything. It keeps both whole exchanges and defers the long tests listed in
+[`check-exact-tests.py`](../scripts/check-exact-tests.py) to the full prover suites.
+[`zk-exact-engine`](../.github/workflows/zk-exact-engine.yml) runs those suites on `main` after
+relevant merges, including dependency changes, and on manual dispatch. It also checks the
+compact index, JSON ordering and answers adapter.
 
 ### Suites on `main` run once for several merges
 
