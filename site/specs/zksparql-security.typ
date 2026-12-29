@@ -796,8 +796,8 @@ composition with the signature proofs through shared masks and one challenge, wh
     #link("https://dev.risczero.com/api/3.0/security-model")[_Cryptographic Security Model_].
     RISC Zero zkVM documentation, version 3.0.]),
 ("RISC0-ZKVM", [RISC Zero.
-    #link("https://github.com/risc0/risc0/tree/v3.0.6")[_RISC Zero zkVM_].
-    Release v3.0.6, as distributed in `vendor/zk-sdk` of sparq revision `93c687c`.]),
+    #link("https://github.com/risc0/risc0/tree/v3.2.0")[_RISC Zero zkVM_].
+    Release v3.2.0, as distributed in `vendor/zk-sdk` of sparq.]),
 ("RS-GAPS", [Ben-Sasson, E.; Carmon, D.; Haböck, U.; Kopparty, S.; Saraf, S. #emph[On
     Proximity Gaps of Reed–Solomon Codes]. STOC 2026.
     https://doi.org/10.1145/3798129.3800827.]),
