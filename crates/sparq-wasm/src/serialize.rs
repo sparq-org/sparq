@@ -65,9 +65,11 @@
 
 use sparq_engine::serialize::{
     default_prefixes, graph_to_jsonld_compact, graph_to_jsonld_compact_pretty,
-    graph_to_jsonld_pretty_with, graph_to_jsonld_with, graph_to_trig_pretty_with,
-    graph_to_trig_with, graph_to_turtle_pretty_with, graph_to_turtle_with, parse_context_json,
-    prefixes_from_pairs, JsonLdForm, JsonLdPrettyOptions, Prefixes, PrettyOptions,
+    graph_to_jsonld_document, graph_to_jsonld_pretty_with, graph_to_jsonld_with,
+    graph_to_trig_pretty_with, graph_to_trig_with, graph_to_turtle_pretty_with,
+    graph_to_turtle_with, parse_context_json, prefixes_from_pairs, pretty_jsonld, DocumentLoader,
+    JsonLdDocument, JsonLdError, JsonLdErrorCode, JsonLdForm, JsonLdOptions, JsonLdPrettyOptions,
+    NoopLoader, Prefixes, PrettyOptions, RemoteDocument,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -309,6 +311,113 @@ impl Store {
             graph_to_jsonld_compact(&self.graph, &ctx)
         };
         Ok(out)
+    }
+}
+
+#[wasm_bindgen]
+impl Store {
+    /// Serialises the store as a **framed** JSON-LD 1.1 document: the nodes that match
+    /// `frame`, nested in the shape the frame gives and compacted against its `@context`.
+    ///
+    /// `frame` is the frame's JSON text, an object such as
+    /// `{"@context":{"@vocab":"http://ex/"},"@type":"Book"}`. The whole dataset is framed as
+    /// the JSON-LD specification defines it: a frame without a top-level `@graph` sees all
+    /// graphs merged. `pretty` and `indent` work as in
+    /// [`serializeCompact`](Self::serialize_compact).
+    ///
+    /// A frame or context the processor rejects throws an error that starts with the
+    /// specification's error code, such as `invalid frame`. No other form is returned instead.
+    ///
+    /// **Remote contexts.** This module never fetches. A frame that names a context by URL
+    /// throws unless `documentLoader` is given: a **synchronous** function that takes the URL
+    /// and returns the document text, or a jsonld.js-style object `{ document, documentUrl?,
+    /// contentType?, contextUrl? }` whose `document` is text or parsed JSON. It decides which
+    /// URLs to answer, so fetch the contexts you trust first and look them up in it. An error
+    /// it throws refuses the URL.
+    #[wasm_bindgen(js_name = serializeFramed)]
+    pub fn serialize_framed(
+        &self,
+        frame: &str,
+        pretty: bool,
+        indent: Option<String>,
+        #[wasm_bindgen(js_name = documentLoader)] document_loader: Option<js_sys::Function>,
+    ) -> Result<String, JsError> {
+        let loader = document_loader.map(JsLoader);
+        let loader: &dyn DocumentLoader = match &loader {
+            Some(loader) => loader,
+            None => &NoopLoader,
+        };
+        framed(self, frame, pretty, indent, loader).map_err(|e| JsError::new(&e))
+    }
+}
+
+/// [`Store::serialize_framed`] with any loader and a plain error, so that it runs off wasm.
+fn framed(
+    store: &Store,
+    frame: &str,
+    pretty: bool,
+    indent: Option<String>,
+    loader: &dyn DocumentLoader,
+) -> Result<String, String> {
+    let frame = parse_context_json(frame)
+        .ok_or("the `frame` argument must be a JSON object (a JSON-LD frame)")?;
+    let form = JsonLdDocument::Framed(&frame);
+    let doc = graph_to_jsonld_document(&store.graph, form, &JsonLdOptions::default(), loader)
+        .map_err(|e| e.to_string())?;
+    if !pretty {
+        return Ok(doc);
+    }
+    let indent = indent.unwrap_or_else(|| "  ".to_string());
+    Ok(pretty_jsonld(&doc, &JsonLdPrettyOptions { indent }))
+}
+
+/// A [`DocumentLoader`] that asks the caller's JS function.
+struct JsLoader(js_sys::Function);
+
+impl JsLoader {
+    fn call(&self, url: &str) -> Result<RemoteDocument, String> {
+        let got = self
+            .0
+            .call1(&JsValue::NULL, &JsValue::from_str(url))
+            .map_err(|e| message(&e))?;
+        if let Some(text) = got.as_string() {
+            return Ok(RemoteDocument::new(text, url));
+        }
+        if got.is_instance_of::<js_sys::Promise>() {
+            return Err("documentLoader returned a promise; it must be synchronous".to_string());
+        }
+        let member = |name: &str| {
+            js_sys::Reflect::get(&got, &JsValue::from_str(name)).unwrap_or(JsValue::UNDEFINED)
+        };
+        let document = member("document");
+        let document = document.as_string().or_else(|| {
+            let object = document.is_object().then_some(&document)?;
+            js_sys::JSON::stringify(object).ok()?.as_string()
+        });
+        let document = document.ok_or(
+            "documentLoader must return the document text or an object with a `document`",
+        )?;
+        let final_url = member("documentUrl").as_string();
+        let mut remote = RemoteDocument::new(document, final_url.as_deref().unwrap_or(url));
+        remote.content_type = member("contentType").as_string();
+        remote.context_url = member("contextUrl").as_string();
+        Ok(remote)
+    }
+}
+
+impl DocumentLoader for JsLoader {
+    fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+        self.call(url).map_err(|e| {
+            JsonLdError::with_detail(JsonLdErrorCode::LoadingDocumentFailed, format!("{url}: {e}"))
+        })
+    }
+}
+
+/// The text of a thrown JS value.
+fn message(thrown: &JsValue) -> String {
+    match thrown.dyn_ref::<js_sys::Error>() {
+        Some(error) => String::from(error.message()),
+        None => thrown.as_string().unwrap_or_else(|| "documentLoader threw".to_string()),
     }
 }
 
@@ -664,5 +773,55 @@ mod tests {
         assert_eq!(got, graph_to_jsonld_compact(&g, &ctx), "empty @context matches the engine");
         // No abbreviation with an empty context: the predicate stays a full IRI.
         assert!(got.contains("http://ex/p"), "full-IRI predicate with empty @context: {got}");
+    }
+
+    const FRAME: &str = r#"{"@context":{"@vocab":"http://ex/"},"name":{},"knows":{"name":{}}}"#;
+
+    #[test]
+    fn serialize_framed_nests_the_matching_nodes() {
+        let data = r#"@prefix ex: <http://ex/> .
+            ex:a ex:name "A" ; ex:knows ex:b . ex:b ex:name "B" . ex:c ex:other "C" ."#;
+        let store = Store::load(data, "turtle").unwrap();
+        let min = store.serialize_framed(FRAME, false, None, None).unwrap();
+        assert!(
+            min.contains(r#""knows":{"@id":"http://ex/b","name":"B"}"#),
+            "the known node is nested: {min}"
+        );
+        assert!(!min.contains("other"), "a node outside the frame is left out: {min}");
+
+        // Pretty output differs in whitespace only, and takes the indent.
+        let pretty = store.serialize_framed(FRAME, true, None, None).unwrap();
+        let tabbed = store.serialize_framed(FRAME, true, Some("\t".to_string()), None).unwrap();
+        assert!(pretty.contains("\n  \"") && tabbed.contains("\n\t\""), "{pretty}\n{tabbed}");
+        let parse = |doc: &str| parse_context_json(doc).unwrap();
+        assert_eq!(parse(&pretty), parse(&min));
+    }
+
+    #[test]
+    fn serialize_framed_reports_rejected_input() {
+        let store = Store::load(DATA, "turtle").unwrap();
+        let fails = |frame: &str| framed(&store, frame, false, None, &NoopLoader).unwrap_err();
+        assert!(fails("[").contains("must be a JSON object"));
+        assert!(fails(r#"{"@context":{"@base":5}}"#).starts_with("invalid base IRI"));
+        let remote = fails(r#"{"@context":"http://ex/ctx"}"#);
+        assert!(remote.starts_with("loading remote context failed"), "{remote}");
+    }
+
+    #[test]
+    fn serialize_framed_reads_remote_contexts_through_the_loader() {
+        struct Fixed;
+        impl DocumentLoader for Fixed {
+            fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+                assert_eq!(url, "http://ex/ctx");
+                Ok(RemoteDocument::new(r#"{"@context":{"@vocab":"http://ex/"}}"#, url))
+            }
+        }
+        let store = Store::load(DATA, "turtle").unwrap();
+        let frame = r#"{"@context":"http://ex/ctx","age":30}"#;
+        let doc = framed(&store, frame, false, None, &Fixed).unwrap();
+        assert!(
+            doc.starts_with(r#"{"@context":"http://ex/ctx","@id":"http://ex/alice","age":30,"#),
+            "{doc}"
+        );
     }
 }
