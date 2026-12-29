@@ -5,9 +5,11 @@
 #![cfg(feature = "mpc-input")]
 
 use risc0_zkvm::{Executor, ExecutorEnv, ExitCode, ExternalProver, SessionInfo};
+use sha2::{Digest, Sha256};
 use sparq_mpc_input::{Journal, Witness, check_journal, evaluate};
 use sparq_proved_evaluator::AcceptedGuest;
 use sparq_proved_evaluator::mpc_input::{embedded_artifact, embedded_pin, prove, verify};
+use sparq_proved_evaluator_model::authenticated_rdf::Cryptosuite;
 
 /// The message of `reject` in `methods/guest-mpc-input`, as the SDK shows it.
 const ABORT: &str = "Guest panicked: the MPC input does not follow from the credentials";
@@ -47,6 +49,32 @@ fn the_guest_accepts_what_the_relation_accepts() {
     assert_eq!(session.exit_code, ExitCode::Halted(0));
     let journal: Journal = session.journal.decode().unwrap();
     assert_eq!(journal, evaluate(&witness).unwrap());
+}
+
+/// The guest replaces the number library that P-256 uses too.
+#[test]
+#[ignore = "needs RISC0_SERVER_PATH"]
+fn the_guest_checks_p256_signatures() {
+    use p256::ecdsa::signature::Signer;
+    let key = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+    let hash = |text: &str| Sha256::digest(sparq_canon::canonicalize_nquads(text).unwrap());
+    let mut witness = changed(|w| {
+        w.credentials.request.policy.cryptosuite = Cryptosuite::EcdsaRdfc2019;
+        w.credentials.request.policy.authorization[0].public_key =
+            key.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+        for c in &mut w.credentials.dataset.credentials {
+            c.proof_config = c.proof_config.replace("eddsa-rdfc-2022", "ecdsa-rdfc-2019");
+            let message = [hash(&c.proof_config), hash(&c.document)].concat();
+            let signature: p256::ecdsa::Signature = key.sign(&message);
+            c.signature = signature.to_bytes().to_vec();
+        }
+    });
+    let journal: Journal = execute(&witness).unwrap().journal.decode().unwrap();
+    assert_eq!(journal, evaluate(&witness).unwrap());
+
+    witness.credentials.dataset.credentials[1].signature[40] ^= 1;
+    let errors = execute(&witness).expect_err("a changed signature was accepted");
+    assert!(errors.iter().any(|e| e == ABORT), "{errors:?}");
 }
 
 #[test]
