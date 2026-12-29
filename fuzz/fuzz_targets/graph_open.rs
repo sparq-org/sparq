@@ -113,5 +113,6 @@ fuzz_target!(|data: &[u8]| {
 
     // The contract: a corrupt directory yields Err (or, if the corruption happened to
     // be benign, a valid Graph). A panic/abort/UB here is the bug.
-    let _ = sparq_core::Graph::open(dir.path());
+    // Named graphs open on first access, so open them too.
+    let _ = sparq_core::Graph::open(dir.path()).and_then(|g| g.open_all_named());
 });

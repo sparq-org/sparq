@@ -86,14 +86,16 @@ pub const MAX_INPUTS: usize = 256;
 ///    extractable. The method specification states that assumption. The
 ///    post-quantum proof absorbs every input into its transcript first.
 /// 2. `holder`: with holder binding by signature, the message the holder key
-///    signs, a hash of the request digest.
+///    signs, a hash of the request digest. Pseudonym mode replaces it with
+///    the scope limbs, use limit and disclosed pseudonym.
 /// 3. `times`: validity instant and earliest creation, zero when unused, in
 ///    the narrower codes [`registry::instant`] for the post-quantum method.
 /// 4. `minimum`: the least number of selected credentials.
 /// 5. `cutoff`: the date bound, only without a compiled program.
 /// 6. `issuer_only`: only for the date column scan.
 /// 7. `allow_missing`, then `MAX_KEYS` accepted snapshot digests padded with
-///    zero, only with status checks.
+///    zero, only for digest pins. Signed status instead supplies the
+///    issuer-specific list inputs derived from the authenticated summaries.
 /// 8. `issuers`: `MAX_KEYS` authorization digests padded with zero. The
 ///    post-quantum method reads public words at no cost, so it lists the
 ///    [`ISSUER_WORDS`] of each issuer themselves, and pads with the first
@@ -125,6 +127,7 @@ pub const MAX_INPUTS: usize = 256;
 pub struct Inputs<T> {
     pub binding: T,
     pub holder: Option<T>,
+    pub pseudonym: Option<[T; 4]>,
     pub times: [T; 2],
     pub minimum: T,
     pub cutoff: Option<T>,
@@ -149,6 +152,10 @@ impl<T> Inputs<T> {
         Ok(Inputs {
             binding: f(self.binding)?,
             holder: self.holder.map(&mut f).transpose()?,
+            pseudonym: match self.pseudonym {
+                Some([hi, lo, uses, n]) => Some([f(hi)?, f(lo)?, f(uses)?, f(n)?]),
+                None => None,
+            },
             times: [f(at)?, f(earliest)?],
             minimum: f(self.minimum)?,
             cutoff: self.cutoff.map(&mut f).transpose()?,
@@ -252,6 +259,7 @@ pub struct Statement {
     pub shape: Shape,
     pub release: crate::plan::Release,
     pub context: [Fr; 2],
+    pub pseudonym: Option<[Fr; 4]>,
     pub digest: [Fr; 2],
     pub revealed: Vec<Fr>,
     pub key_count: usize,
@@ -263,6 +271,7 @@ pub struct Statement {
     pub issuer_only: bool,
     pub allow_missing: bool,
     pub snapshots: [Option<Fr>; MAX_KEYS],
+    pub signed_lists: Vec<Fr>,
     pub answer: bool,
     pub commitment: Point,
     /// Hash commitment of the post-quantum method. Unused otherwise.
@@ -275,6 +284,8 @@ impl Statement {
                 .program
                 .as_ref()
                 .map_or_else(Default::default, |p| p.blank()),
+            signed_lists: crate::status::signed::blank(&shape),
+            pseudonym: shape.pseudonym.then(Default::default),
             shape,
             context: Default::default(),
             digest: Default::default(),
@@ -361,6 +372,13 @@ impl Statement {
                 frame(&mut h, iri)
             }
         }
+        let pseudonym = req.checks.pseudonym.as_ref().map(|policy| {
+            h.update(b"EXACTNY1");
+            frame(&mut h, &policy.label);
+            h.update([policy.uses]);
+            let [hi, lo] = policy.scope(&req.domain);
+            [hi, lo, policy.uses.into(), Fr::default()]
+        });
         let keys = std::array::from_fn(|i| {
             let Some(k) = req.issuers.get(i) else {
                 return [Fr::from(0); 8];
@@ -393,8 +411,19 @@ impl Statement {
             ]
         });
         let status = req.checks.status.as_ref();
+        let signed_lists = if let Some(policy) = &req.checks.signed_status {
+            // Include the complete policy even for local proof calls with
+            // a caller-supplied request digest.
+            h.update(b"EXACTSX1");
+            frame(&mut h, &crate::compact_json(&policy.json()));
+            policy.inputs()
+        } else {
+            vec![]
+        };
         Self {
             shape: req.shape_for(plan),
+            pseudonym,
+            signed_lists,
             release,
             context: limbs(&h.finalize().into()),
             digest: limbs(&req.digest),
@@ -459,11 +488,16 @@ impl Statement {
             self.cutoff.into(),
             self.issuer_only.into(),
         ]);
-        if self.shape.status {
+        if self.shape.signed {
+            words.extend(&self.signed_lists);
+        } else if self.shape.status {
             words.push(self.allow_missing.into());
             for d in self.snapshots {
                 words.extend([d.unwrap_or_default(), d.is_some().into()]);
             }
+        }
+        if let Some(inputs) = self.pseudonym {
+            words.extend(inputs);
         }
         words.extend(&self.revealed);
         words.extend(&self.release.words);
@@ -486,6 +520,7 @@ impl Statement {
         Inputs {
             binding: self.digest(),
             holder: (shape.holder && !shape.pq).then(|| hash(&[HOLDER.into(), hi, lo])),
+            pseudonym: self.pseudonym,
             times: if shape.pq {
                 self.times.map(registry::instant)
             } else {
@@ -494,8 +529,10 @@ impl Statement {
             minimum: self.minimum.into(),
             cutoff: scan.then(|| self.cutoff.into()),
             issuer_only: (scan && !shape.subject).then(|| self.issuer_only.into()),
-            allow_missing: shape.status.then(|| self.allow_missing.into()),
-            snapshots: if shape.status {
+            allow_missing: (shape.status && !shape.signed).then(|| self.allow_missing.into()),
+            snapshots: if shape.signed {
+                self.signed_lists.clone()
+            } else if shape.status {
                 self.snapshots.map(Option::unwrap_or_default).to_vec()
             } else {
                 vec![]

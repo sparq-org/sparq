@@ -293,12 +293,18 @@ fn unsupported_requests_are_refused_before_any_contribution() {
         accepted: vec![[1; 32]],
         allow_missing: true,
     });
+    let mut named = r.clone();
+    named.min_credentials = 1;
+    named.checks.pseudonym = Some(crate::Pseudonym {
+        label: "vote".into(),
+        uses: 1,
+    });
     let mut linked = r.clone();
     linked.min_credentials = linked.max_credentials;
     linked.issuers.truncate(1);
     let signer = sparq_merkle_suite::columns::link::SigningKey::ed25519([7; 32]);
     linked.issuers[0].key = crate::IssuerKey::Linkable(signer.public_key());
-    for other in [bound, listed, linked] {
+    for other in [bound, listed, named, linked] {
         let (r, key) = approve_request(other);
         assert_eq!(
             key.joint(&r, &r.domain).err(),

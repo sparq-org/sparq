@@ -448,6 +448,18 @@ Construct a `StatusPolicy` with the digests of independently validated
 use `Agreement::create` on the ordered imported entries and send only the
 commitment to the requester. Reuse of that commitment is linkable.
 
+For [per-verifier pseudonyms](references/exact-pseudonym.md), set `checks.pseudonym = Some(Pseudonym { label: "vote-2027-03".into(), uses: 1 })`, leave `holder_binding` absent and generate a separate setup. Use a positive minimum and the same signed holder key throughout. Supply `Inputs.keys` and `choose_use: Some(&choose)`. Show the authenticated domain, label and limit before choosing a private index. Repeated indices disclose the same value in that scope. Implement `AcceptOnce::accept_once_with_pseudonym` to consume both values atomically. Read `Acceptance::pseudonym` after verification. Local `Evidence::pseudonym` alone consumes nothing.
+
+For [issuer-signed status](references/exact-status.md), set
+`checks.signed_status = Some(SignedStatus { max_age_seconds, lists })`.
+Supply revocation for every issuer and both summaries for issuers signing both purposes.
+Keep `checks.status` and `input_commitment` absent. Use hidden keys.
+Show all named lists to the holder. Everyone learns that each selected credential belongs to a named list with a clear entry at its signed instant.
+The proof keeps the index and the choice among lists and issuers private. Naming a single list can identify it.
+The holder hides only among issued clear entries. `snapshot.clear()` is an upper bound. Refuse summaries that `conflicts`.
+Supply whole lists to all holders alike through `Inputs.snapshots`, without per-index retrieval.
+Later revocation counts from the next summary. Reuse the same revocation-only setup across list layouts for a fixed query shape. Adding suspension selects a separate setup.
+
 Generate `Setup::generate_for(&request)?`, retain its owner key and validate
 the full artifact as above. Call `StoredRequest::create(request, &owner, session)?`.
 For an incoming artifact use `slot.receive(incoming, fetch, &wallet.columns, &inputs, select)`.
@@ -458,7 +470,7 @@ The `fetch` closure returns `Result<Vec<u8>>`. Budget for cold validation on eac
 For previously approved local keys use `StoredRequest::read_pinned(bytes, list_bytes, &approved)?` or
 `StoredRequest::read(bytes, issuers, &approved)?`. Call
 `present_many(&approved, origin, &wallet.columns, &inputs, slot, select)`
-with local `Inputs { keys, snapshots, agreement, allow_linkable: false }`.
+with local `Inputs { keys, snapshots, agreement, ..Default::default() }`.
 Each approval keeps the last public request, its admitted plan and the local matrix digest together.
 Only the same complete request and digest reuse that plan. Otherwise the holder admits the new request and uses its own plan.
 Each proof checks the assignment and verifies locally.

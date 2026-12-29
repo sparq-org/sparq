@@ -232,6 +232,7 @@ impl ProofMethod for ExactG16 {
             .verify(
                 &self.request(r, p.request_digest)?,
                 &g16::Evidence {
+                    pseudonym: None,
                     answer,
                     select,
                     graph,
