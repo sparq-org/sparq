@@ -714,8 +714,10 @@ jobs:
       - name: Doctests (-p sparq-geo --no-default-features --doc) — sq-wo5jw regression lane
         run: cargo test -p sparq-geo --no-default-features --doc
       - name: Test sparq-text without its default-on engine (tests/no_engine.rs)
+        if: ${{ !cancelled() }} # another crate: a sparq-geo failure must not hide this one
         run: cargo test -p sparq-text --no-default-features
       - name: Rustdoc (-p sparq-geo --no-default-features, -D warnings)
+        if: ${{ !cancelled() }}
         # The repo-wide rustdoc gate runs --all-features, where an intra-doc link from
         # an always-compiled doc-comment to an `engine`-gated item RESOLVES — the break
         # only surfaces in the engine-less doc build (bit geof.rs -> registry::geof_registry,
@@ -724,6 +726,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc -p sparq-geo --no-deps --no-default-features
       - name: Clippy (--no-default-features --all-targets -D warnings)
+        if: ${{ !cancelled() }}
         run: cargo clippy -p sparq-geo --no-default-features --all-targets -- -D warnings
 
   # sq-s1uy (epic sq-dnko): THE load-bearing Phase-0 deliverable. Assert the

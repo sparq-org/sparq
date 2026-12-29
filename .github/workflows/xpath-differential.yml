@@ -33,20 +33,13 @@ on:
     # heavy nightly lanes do not contend for the same runner window.
     - cron: "41 5 * * *"
   workflow_dispatch:
-  pull_request:
-    # + ready_for_review so the un-draft moment re-runs this lane.
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "zk/xpath/**"
-      # The oracle IS the engine's scalar evaluator, so an engine change can move an
-      # expected value. The drift guard below turns that into a visible RED check on the
-      # PR that causes it rather than a silent divergence discovered a month later.
-      - "crates/sparq-engine/**"
-      - ".github/workflows/xpath-differential.yml"
   push:
     branches: [main]
     paths:
       - "zk/xpath/**"
+      # The oracle IS the engine's scalar evaluator, so an engine change can move an
+      # expected value. The drift guard below turns that into a RED check on main, which
+      # nightly-alerts files, rather than a silent divergence found a month later.
       - "crates/sparq-engine/**"
       - ".github/workflows/xpath-differential.yml"
 
@@ -54,10 +47,12 @@ on:
 permissions:
   contents: read
 
-# The event is in the key so a scheduled run and a push to main never cancel each other.
+# One run at a time per ref, and a run already going is never cancelled: a burst of merges
+# queues behind the current run and only the newest waiting one survives, so main always gets
+# a verdict on a commit at or after the last one it judged.
 concurrency:
-  group: xpath-differential-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  group: xpath-differential-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -80,8 +75,6 @@ env:
 
 jobs:
   differential-xpath:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: xpath differential oracle (nargo)
     runs-on: ubuntu-latest
     # Building the engine + installing the Noir toolchain + nargo test; generous headroom.

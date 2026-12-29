@@ -439,10 +439,11 @@ scripts/unsafe-gate.py --list         # file:line:text of every counted site
 
 The **`unsafe-register (count ratchet)`** CI lane (`.github/workflows/ci.yml`) runs
 `--self-test`, `--verify-register` and `--check` nightly (and on `workflow_dispatch`);
-the required `ci-fast` workflow runs the same commands in its `lint` job on PRs
-changing `crates/**/*.rs`, this register, the snapshot, checker or either workflow.
-All Rust paths are included so tests, examples and newly unsafe-bearing crates are
-covered. Non-PR `ci-fast` runs always check. A failure blocks the `ci-fast` aggregator;
+the required `ci-fast` check runs the same commands as a step of its single job, on
+pull requests changing `crates/**/*.rs`, this register, the snapshot, the checker or
+either workflow, and `ci-main.yml`'s `lint` job runs them after every merge. All Rust
+paths are included so tests, examples and newly unsafe-bearing crates are covered.
+A failure reds the required check itself (there is no aggregator between them);
 the separate `unsafe report (cargo-geiger, informational)` lane remains visibility-only.
 A change that adds an `unsafe` site requires a register row here, a `// SAFETY:` comment
 in source, and a snapshot re-seed — all three changes land in the same reviewable diff.

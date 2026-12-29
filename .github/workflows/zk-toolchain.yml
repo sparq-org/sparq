@@ -63,6 +63,12 @@ on:
         description: Run the complete query compiler and proof sweep
         type: boolean
         default: false
+  # THE ONE HEAVY LANE THAT STAYS ON PULL REQUESTS, and only for the ZK VERIFIER and the
+  # CIRCUITS it proves: a forged proof that verifies must be caught BEFORE it merges, because
+  # no post-merge revert un-publishes a soundness claim. `forge-suite` is the only job that
+  # runs here (see its `if:` and the two query jobs' `if:`), and the paths below are narrowed
+  # to the verifier crates and the in-tree Noir trees. The `push` leg keeps the FULL input
+  # set, so every input this filter drops is still covered on main.
   pull_request:
     # + ready_for_review so the un-draft moment re-runs this lane.
     types: [opened, synchronize, reopened, ready_for_review]
@@ -71,33 +77,16 @@ on:
       - "crates/sparq-zk/**"
       - "crates/sparq-zk-compose/**"
       - "crates/sparq-zk-acir/**"
-      - "bench/zk-paper/assurance/**"
       - "crates/sparq-zk-query/**"
       - "crates/sparq-zk-query-wasm/**"
-      - "js/zk-query/**"
-      - "js/zk-shared/**"
-      - "zk/noir-query/**"
-      # sq-5reoy: narrowed from zk/** to zk/compose/** — the zk/ieee754 and
-      # zk/xpath trees were externalized to the sparq-org/noir_IEEE754 and
-      # sparq-org/noir_XPath face repos (#1599), whose own CI covers their nargo tests
-      # and the ieee754 differential oracle. zk/compose is the only in-tree Noir tree that
-      # PROVES anything. This lane also tests the dual-leaf constants library and
-      # the separate credential suite library and ABI fixtures under zk/noir-query.
-      - "zk/noir-query/**"
+      # sq-5reoy: zk/compose is the only in-tree Noir tree that PROVES anything; the
+      # zk/ieee754 and zk/xpath trees moved to their face repos (#1599). zk/noir-query holds
+      # the credential suite library and ABI fixtures, zk/dual-leaf-v2 the constants library.
       - "zk/compose/**"
+      - "zk/noir-query/**"
       - "zk/dual-leaf-v2/**"
-      - "bench/zk-compose/campaigns/**"
-      - "bench/zk-bindings/**"
-      - "crates/sparq-conformance/examples/proof_corpus.rs"
-      - "zk/sparql-evaluator/model/**"
       - ".github/workflows/zk-toolchain.yml"
       - ".github/actions/noir-toolchain/**"
-      - ".github/actions/wasm-bindgen/**"
-      - "scripts/zk_query_ci.py"
-      - "scripts/check-zk-toolchain-gate.py"
-      - "scripts/tests/test_zk_query_ci.py"
-      - "scripts/tests/test_zk_query_package_ci.py"
-      - "scripts/tests/test_zk_toolchain_gate.py"
   # (2026-07-18 maintainer directive, merge-queue subset) merge_group
   # REMOVED: the forge suite already ran + gated on any zk-touching PR (paths filter
   # above), re-runs on zk-touching push-to-main below (post-merge detection), and
@@ -105,6 +94,9 @@ on:
   # `detect zk changes` step in `forge-suite` stays — it short-circuits to zk=true
   # on every remaining event, so paths-filtered behaviour is unchanged and the
   # merge_group branch is dead code kept for a cheap revert.
+  # The FULL input set: every path the pull_request leg above drops is covered here, so
+  # nothing this workflow can catch is lost by narrowing that leg. The `query-package` and
+  # `query-hosted` jobs run only on this leg (and on dispatch).
   push:
     branches: [main]
     paths:
@@ -120,7 +112,6 @@ on:
       - "zk/noir-query/**"
       # sq-5reoy: narrowed from zk/** to zk/compose/** (see the pull_request
       # paths note above — the ieee754/xpath trees moved to their face repos, #1599).
-      - "zk/noir-query/**"
       - "zk/compose/**"
       - "zk/dual-leaf-v2/**"
       - "bench/zk-compose/campaigns/**"
@@ -141,8 +132,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: zk-toolchain-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: zk-toolchain-${{ github.ref }}
+  # On main: one run at a time, only the newest waiting run kept, and never cancel the run
+  # that is already proving. On a pull request a new push still supersedes the old run.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -179,10 +172,12 @@ env:
 jobs:
   query-package:
     name: Noir query Node package contracts
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    # Post-merge only: the package contracts rebuild the whole catalogue (hours), and a
+    # regression in them cannot accept a forged proof. forge-suite is the pre-merge leg.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    # Rebuilds the whole catalogue (including the Solid targets) and runs every live
-    # Node contract, the WebAssembly proofs and compiler agreement serially.
+    # Rebuilds the whole catalogue (including the Solid targets), then runs every live
+    # Node contract and the WebAssembly proofs a few at a time, then compiler agreement serially.
     timeout-minutes: 240
     env:
       CARGO_BUILD_JOBS: "3"
@@ -255,7 +250,8 @@ jobs:
   query-hosted:
     name: Noir query hosted contracts
     needs: forge-suite
-    if: needs.forge-suite.outputs.zk == 'true'
+    # Post-merge only, for the same reason as query-package.
+    if: needs.forge-suite.outputs.zk == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
@@ -290,7 +286,7 @@ jobs:
       - name: Run hosted query profile
         run: python3 scripts/zk_query_ci.py hosted
       - name: Check direct ACIR against the pinned query tools
-        run: cargo test --locked -p sparq-zk-acir -- --include-ignored --test-threads=1
+        run: cargo test --locked -p sparq-zk-acir -- --include-ignored --test-threads=4
       - name: Verify hosted query ledger
         run: python3 scripts/check-zk-toolchain-gate.py --verify-ledger "${{ github.workspace }}/.zk-query-hosted-${{ github.run_id }}-${{ github.run_attempt }}.txt" --profile query-hosted
 

@@ -82,7 +82,7 @@ per lane:
    job out of the aggregator's exclusion set). Optionally drop the now-meaningless
    `(advisory)` token from the job `name:` in the same PR; if you do, the entry must go in
    the same commit or C4/C2 in `scripts/check-advisory-registry.py` REDs.
-2. Remove the `continue-on-error: true` on the browser/exec step(s) so a real failure turns
+2. Remove the `continue-on-error: true` on the job (or on its browser/exec step) so a real failure turns
    the job red.
 3. Record the evidence in the §8 ledger and cite it in the PR body.
 
@@ -128,7 +128,7 @@ repo decision ledger, [`docs/decisions/README.md`](../docs/decisions/README.md).
 **Rollback (if the lane later flakes):** apply §4 in reverse — add a
 `.github/advisory-registry.json` entry for a `gui.yml` job that holds only this suite (with
 `owner_bead` + `promotion_criteria` + `job_id`; `gui-app` also holds hard checks, so split the
-suite out again) **and** `continue-on-error: true` on its test step; the lane then re-earns gating uniformly under §3. No
+suite out again) **and** `continue-on-error: true` on that job; the lane then re-earns gating uniformly under §3. No
 branch-protection edit is involved either way (§1). Since #3773 a name edit alone does
 nothing — the declaration is what demotes.
 

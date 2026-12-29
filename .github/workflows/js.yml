@@ -8,53 +8,27 @@
 # this lane caught a real regression (PR #922's undeclared-npm-dep break, surfaced as a
 # red main and fixed in #953 / sq-fvz8). The old "Informational CI" header was stale.
 #
-# WHY a `pull_request` trigger (sq-5lof): js.yml USED to trigger on `push: branches:[main]`
-# ONLY, so the gating `js` check never ran on a PR — it only went green/red AFTER merge to
-# main. That is exactly how #922's regression reached main undetected (no PR-time js
-# validation). The `pull_request` trigger below validates the `js` gate BEFORE merge.
-#
-# SCOPE: PRs that touch the js/wasm/package surfaces (paths below) — a docs-only or pure-
-# Rust-engine PR skips this lane. This keeps the heavy wasm-pack + full-workspace install
-# off unrelated PRs. It is NOT a `merge_group` lane, matching
-# site-e2e.yml / gui.yml. The unfiltered `push: branches:[main]` trigger is KEPT for
-# post-merge cover on every main push (this is the leg #953 fixed — left untouched).
+# POST-MERGE, except the two ZK packages: their `verify` decides whether a proof is
+# accepted, so a pull request that edits one runs that package's tests before it merges.
+# The heavy wasm-pack build plus the full-workspace npm install is one of this repo's
+# larger runner claims, and only `ci-fast` gates a merge, so this lane runs on the
+# unfiltered `push: branches:[main]` (every main push, no paths filter that could let a
+# change through unexamined) and on `workflow_dispatch` for a branch. A red main run
+# opens this lane's issue through .github/workflows/nightly-alerts.yml, and
+# `scripts/main_health.py` reports it, so #922's regression class is still caught —
+# after the merge, not before it. Run it on a branch by hand before merging a js/wasm
+# change.
 name: js
 
 on:
   pull_request:
-    # + ready_for_review so the un-draft moment re-runs this lane.
-    types: [opened, synchronize, reopened, ready_for_review]
-    # The surfaces that can affect the js build/test: the js package itself, the npm
-    # workspace members + root lockfile/manifest it installs from (the #953 root install),
-    # every sparq-*-wasm crate the build compiles (sparq-wasm + reason/rsp/shacl/text/dl-wasm),
-    # and this workflow file. A pure-Rust-engine or docs-only PR matches none of these.
-    # Include sparq-lws-core and the shared Accept code it compiles for wasm32. Other crates
-    # with target-specific dependencies are matched on their manifests only, so a wasm-only
-    # dependency change runs this lane without every engine source edit doing so.
     paths:
-      - "js/**"
-      - "packages/**"
-      - "crates/sparq-wasm/**"
-      - "crates/sparq-*-wasm/**"
-      - "crates/sparq-lws-core/**"
-      - "crates/sparq-core/src/accept.rs"
-      - "crates/sparq-core/src/accept/**"
-      - "crates/sparq-zk-query/**"
-      - "crates/sparq-merkle-suite/**"
-      - "crates/sparq-engine/Cargo.toml"
-      - "crates/sparq-forms/Cargo.toml"
-      - "crates/sparq-shacl/Cargo.toml"
-      - "crates/sparq-reason-dl/Cargo.toml"
-      - "package.json"
-      - "package-lock.json"
-      - "site/package.json"
-      - "gui/app/package.json"
-      - "gui/e2e/package.json"
-      - "gui/e2e-playwright/package.json"
-      - ".github/actions/wasm-bindgen/**"
-      - ".github/workflows/js.yml"
+      - 'js/zk-query/**'
+      - 'js/zk-result/**'
+      - 'js/zk-shared/**'
   push:
     branches: [main]
+  workflow_dispatch:
 
 # Least-privilege default (Scorecard TokenPermissions): this gating
 # build/test job only reads the repo; grant nothing more. Jobs needing writes opt in per-job.
@@ -66,13 +40,12 @@ permissions:
 # site-*). No merge_group trigger exists here, so this can never cancel a
 # merge_group run.
 concurrency:
-  group: js-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: js-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   js:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -249,7 +222,6 @@ jobs:
 
   zk-result:
     name: successful-result Node package
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -274,7 +246,6 @@ jobs:
 
   zk-query:
     name: authenticated-query Node package
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

@@ -3,9 +3,9 @@
 # SCOPE (a non-publishing validate gate — deliberately, and PERMANENTLY):
 #   This workflow installs a PINNED mdbook, builds book/ through the shared
 #   scripts/build-guide.sh (which carries the broken-include "[ERROR]" log grep), runs
-#   `mdbook test`, and uploads the rendered book as a CI artifact. It runs on PRs that
-#   touch the guide or ANY source the guide embeds, so a broken include is caught before
-#   it can ship.
+#   `mdbook test`, and uploads the rendered book as a CI artifact. It runs POST-MERGE, on the
+#   push to main that touches the guide or ANY source the guide embeds, and on dispatch — so a
+#   broken include is caught before it can be PUBLISHED, which pages.yml does from main.
 #
 # WHERE THE GUIDE IS ACTUALLY PUBLISHED (issue #5022 — decided, no longer a blocker):
 #   GitHub Pages exposes exactly ONE deploy slot, and pages.yml owns it (the Next.js
@@ -56,16 +56,6 @@ on:
       - "skills/zk-query-proofs/SKILL.md"
       - "skills/mpc/SKILL.md"
       - ".github/workflows/docs.yml"
-  pull_request:
-    paths:
-      - "book/**"
-      - "scripts/mdbook-rewrite-links.py"
-      - "scripts/build-guide.sh"
-      - "crates/sparq-engine/examples/quickstart.rs"
-      - "README.md"
-      - "skills/zk-query-proofs/SKILL.md"
-      - "skills/mpc/SKILL.md"
-      - ".github/workflows/docs.yml"
   workflow_dispatch:
 
 # Least-privilege (Scorecard TokenPermissions): read-only — this lane neither
@@ -75,7 +65,7 @@ permissions:
 
 concurrency:
   group: docs-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
