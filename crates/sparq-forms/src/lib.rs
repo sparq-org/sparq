@@ -3,17 +3,51 @@
 // `## Usage` rust fence compiles as a doctest.
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
+// A `Refusal` carries the refused value for display. It is built once per edit, so
+// boxing it would cost callers more than its size does.
+#![allow(clippy::result_large_err)]
 
+#[cfg(feature = "review")]
+mod cascade;
+#[cfg(feature = "review")]
+mod changes;
+mod decorate;
 mod derive;
 pub mod description;
+#[cfg(feature = "review")]
 pub mod diff;
+#[cfg(feature = "review")]
+mod field_path;
+#[cfg(feature = "host")]
+pub mod host;
+#[cfg(feature = "review")]
+mod review;
+mod sort;
+#[cfg(feature = "review")]
+mod suggest;
+mod terms;
+#[cfg(feature = "review")]
+mod validate;
 pub mod widgets;
+#[cfg(feature = "review")]
+pub mod working_copy;
 
+#[cfg(feature = "review")]
+pub use changes::MAX_CHANGES;
 pub use description::{
-    Constraints, FormDescription, FormField, FormGroup, FormValue, GroupKind, Mode, ShapeChoice,
-    ShapeVia, TermRef, ValidationHint, WidgetChoice,
+    ChangeSet, ClassChoice, ComputedValues, Constraints, FormDescription, FormField, FormGroup,
+    FormValue, GroupKind, Instantiable, Mode, ShapeChoice, ShapeVia, Suggestion, SuggestionKind,
+    TermRef, TripleRef, ValidationHint, WidgetChoice,
 };
-pub use diff::{to_sparql_update, FieldValueDiff, FormDiff};
+#[cfg(feature = "review")]
+pub use description::{Refusal, RefusalReason};
+#[cfg(feature = "review")]
+pub use diff::{to_sparql_update, try_sparql_update, FieldValueDiff, FormDiff, UnavailableEdit};
+#[cfg(feature = "review")]
+pub use review::{
+    review, review_changes, review_changes_with_optional_guard, FormEdit, GuardReport, Review,
+    ReviewOptions, Violation, WorkingCopyUpdates, INVALID_VALUE,
+};
 pub use widgets::{Resolution, Scorer, Suitability, WidgetContext, WidgetRegistry, DASH};
 
 use oxrdf::Term;
@@ -26,8 +60,7 @@ use sparq_shacl::ShapesModel;
 pub struct FormOptions {
     /// View (read-only) or edit (the default) — see [`Mode`].
     pub mode: Mode,
-    /// Opaque role echoed into the description (`dash:propertyRole` filtering
-    /// lands with F5, sq-lsp7k.1.5).
+    /// Opaque role echoed into the description.
     pub role: Option<String>,
     /// Explicit node-shape choice: derive against THIS shape (it need not
     /// target the focus node) instead of the first applicable one.
@@ -35,6 +68,20 @@ pub struct FormOptions {
     /// Maximum `sh:node` sub-form nesting depth (default 3); deeper values
     /// render without a nested form (the renderer can derive on demand).
     pub max_depth: usize,
+    /// How blank nodes are labelled in the description.
+    pub blank_nodes: BlankNodeLabels,
+}
+
+/// How a description labels blank nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlankNodeLabels {
+    /// `b0`, `b1`, … in first-encounter order: the same input always gives the
+    /// same description, and the labels mean nothing outside it.
+    #[default]
+    Renamed,
+    /// The labels of the data and shapes graphs, so that a renderer can hand an
+    /// edited description or a shape choice back. Review needs these.
+    Source,
 }
 
 impl Default for FormOptions {
@@ -44,6 +91,7 @@ impl Default for FormOptions {
             role: None,
             shape: None,
             max_depth: 3,
+            blank_nodes: BlankNodeLabels::default(),
         }
     }
 }
@@ -77,6 +125,22 @@ pub fn derive_form_with_model(
     opts: &FormOptions,
     registry: &WidgetRegistry,
 ) -> FormDescription {
+    let mut form = derive_raw(data, shapes, model, focus, opts, registry);
+    decorate::attach(&mut form, data, shapes, model);
+    if opts.blank_nodes == BlankNodeLabels::Renamed {
+        derive::rename_blank_nodes(&mut form);
+    }
+    form
+}
+
+fn derive_raw(
+    data: &Graph,
+    shapes: &Graph,
+    model: &ShapesModel,
+    focus: &Term,
+    opts: &FormOptions,
+    registry: &WidgetRegistry,
+) -> FormDescription {
     derive::derive(
         &GraphView::new(data),
         &GraphView::new(shapes),
@@ -87,14 +151,17 @@ pub fn derive_form_with_model(
     )
 }
 
-/// Derives a form and attaches live SHACL results for `focus` to
-/// matching declared, editable fields without mutating `data`.
+#[cfg(feature = "review")]
+/// Derives a form and attaches live SHACL results, with suggested repairs,
+/// without mutating `data`.
 ///
 /// Validation is additive and opt-in: [`derive_form`] and
-/// [`derive_form_with_model`] continue to return fields with empty validation
-/// vectors. Property-level results are matched using the same rendered SHACL
-/// path stored in [`FormField::path`]; node-level and unmatched results are not
-/// attached.
+/// [`derive_form_with_model`] continue to return empty validation vectors.
+/// `focus` is checked against every shape that targets it and against the form's
+/// selected shape, and each nested sub-form's node against that sub-form's shape.
+/// A result is attached to the declared, editable field with the same node and
+/// rendered SHACL path ([`FormField::path`]); any other result about a node of
+/// the form goes to its [`FormDescription::validation`].
 pub fn derive_form_validated(
     data: &Graph,
     shapes: &Graph,
@@ -103,39 +170,22 @@ pub fn derive_form_validated(
     opts: &FormOptions,
     registry: &WidgetRegistry,
 ) -> FormDescription {
-    let mut form = derive_form_with_model(data, shapes, model, focus, opts, registry);
-    let report = sparq_shacl::validate_with_model(data, model);
-
-    for result in report.results {
-        if result.focus_node != *focus {
-            continue;
-        }
-        let Some(path) = result.path.as_ref() else {
-            continue;
-        };
-        let rendered_path = derive::render_path(path);
-        let Some(field) = form
-            .groups
-            .iter_mut()
-            .flat_map(|group| &mut group.fields)
-            .find(|field| {
-                field.editable
-                    && field.property_shape.is_some()
-                    && field.path == rendered_path
-            })
-        else {
-            continue;
-        };
-        let message =
-            derive::pick_literal(result.messages).unwrap_or(result.default_message);
-        field.validation.push(ValidationHint {
-            source_component: result.source_component,
+    let mut form = derive_raw(data, shapes, model, focus, opts, registry);
+    if let Err(message) = sparq_shacl::with_query_budget(decorate::budget(), |_| {
+        decorate::attach(&mut form, data, shapes, model);
+        validate::attach(&mut form, data, shapes, model);
+    }) {
+        form.validation.push(ValidationHint {
+            source_component: "urn:sparq:forms:QueryBudget".into(),
             message,
-            value: result.value.as_ref().map(TermRef::from_term),
-            severity: result.severity,
+            severity: "http://www.w3.org/ns/shacl#Violation".into(),
+            value: None,
+            suggestions: Vec::new(),
         });
     }
-
+    if opts.blank_nodes == BlankNodeLabels::Renamed {
+        derive::rename_blank_nodes(&mut form);
+    }
     form
 }
 

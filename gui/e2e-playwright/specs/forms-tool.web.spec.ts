@@ -1,18 +1,5 @@
 // [OPUS-5] sq-q4apb (#2644) — hosted-web Forms journeys over the REAL in-tab wasm bridge.
 //
-// Until #2644 the js `build:wasm` bundle this lane serves was built WITHOUT the opt-in `forms`
-// cargo feature, so `Store.deriveForm` was genuinely absent and these journeys asserted the
-// explicit-absence state plus a structurally mocked method installed on `Object.prototype`.
-// `build:wasm` now enables `forms`, so the served bundle carries a real `Store.deriveForm`: the
-// wasm-bindgen `Store.prototype` method SHADOWS any `Object.prototype` stand-in, and the absence
-// branch is unreachable in this bundle. Both journeys therefore run against the real derivation —
-// a strictly stronger assertion than the mock they replace.
-//
-// The absent-bridge routing contract (`FormsBridgeUnavailableError`, never demo data) and the
-// exact positional `deriveForm(data, shapes, focus, format, optionsJson)` argument contract keep
-// their dedicated coverage in gui/app/src/lib/forms-bridge.test.ts, which drives the adapter
-// directly and does not depend on which cargo features the bundle was built with.
-//
 // The seeded workspace (gui/app/src/data/sample-graph.ts) carries no SHACL shapes, so the real
 // derivation returns the read-only implicit "Other properties" group over the focus node's own
 // triples — no declared group and no shape switcher. That is the honest hosted-web behaviour for
@@ -24,12 +11,18 @@ const EX = "http://example.org/";
 test("the served wasm bundle derives the active workspace form in-tab, never demo data", async ({
   page,
 }) => {
+  const fetched: string[] = [];
+  page.on("request", (req) => {
+    if (req.url().includes("sparq_forms_wasm")) fetched.push(req.url());
+  });
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Run query" })).toBeEnabled();
+  expect(fetched).toEqual([]);
   await page.locator('[data-tool="forms"]').click();
   const panel = page.locator('[data-tool-panel="forms"]');
 
-  // The real bundle exposes Store.deriveForm, so the web host derives instead of reporting the
-  // unavailable state.
   await expect(panel.locator("[data-form-derive-source]")).toContainText("WASM");
+  expect(fetched.filter((url) => url.endsWith("_bg.wasm"))).toHaveLength(1);
   await expect(panel.locator("[data-form-unavailable]")).toHaveCount(0);
   await expect(panel.locator("[data-form-derive-error]")).toHaveCount(0);
   await expect(panel.locator("[data-form-focus]")).toContainText(`${EX}alice`);
@@ -73,5 +66,17 @@ test("focus and mode changes re-derive the whole description from the wasm engin
 
   await panel.locator('[data-form-mode-choice="view"]').click();
   await expect(panel.locator("[data-form-renderer]")).toHaveAttribute("data-form-mode", "view");
+  await expect(panel.locator("[data-form-derive-error]")).toHaveCount(0);
+});
+
+test("a failed forms download can be retried without reloading the workspace", async ({ page }) => {
+  await page.route("**/sparq_forms_wasm_bg.wasm", (route) => route.abort(), { times: 1 });
+  await page.locator('[data-tool="forms"]').click();
+  const panel = page.locator('[data-tool-panel="forms"]');
+  await expect(panel.locator("[data-form-derive-error]")).toContainText("Could not load");
+  await expect(panel.locator("[data-form-renderer]")).toHaveCount(0);
+  await panel.getByRole("button", { name: "Retry form" }).click();
+  await expect(panel.locator("[data-form-derive-source]")).toContainText("WASM");
+  await expect(panel.locator("[data-form-focus]")).toContainText(`${EX}alice`);
   await expect(panel.locator("[data-form-derive-error]")).toHaveCount(0);
 });

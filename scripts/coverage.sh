@@ -249,6 +249,7 @@ PER_COMMIT_CRATES=(
   sparq-e2ee-sync
   sparq-fedplan-mpc
   sparq-fedplan-wasm
+  sparq-forms-wasm
   sparq-http3
   sparq-jsonld-registry
   sparq-kb
@@ -392,6 +393,7 @@ SHARD_GROUPS=(
     sparq-engine-serialize
     sparq-engine-service
     sparq-forms
+    sparq-forms-wasm
     sparq-http3
     sparq-kb
     sparq-lws-authn

@@ -737,6 +737,13 @@ jobs:
       - name: Test sparq-text without its default-on engine (tests/no_engine.rs)
         if: ${{ !cancelled() }} # another crate: a sparq-geo failure must not hide this one
         run: cargo test -p sparq-text --no-default-features
+      - name: Test form derivation without editing
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test -p sparq-forms --no-default-features
+          cargo test -p sparq-forms --no-default-features --features host
+          cargo clippy -p sparq-forms --no-default-features --all-targets -- -D warnings
+          cargo clippy -p sparq-forms --no-default-features --features host --all-targets -- -D warnings
       - name: Rustdoc (-p sparq-geo --no-default-features, -D warnings)
         if: ${{ !cancelled() }}
         # The repo-wide rustdoc gate runs --all-features, where an intra-doc link from

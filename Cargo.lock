@@ -6008,6 +6008,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-forms-wasm"
+version = "0.1.10"
+dependencies = [
+ "serde_json",
+ "sparq-forms",
+ "wasm-bindgen",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "sparq-geo"
 version = "0.1.10"
 dependencies = [

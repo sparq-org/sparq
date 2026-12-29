@@ -8,7 +8,9 @@ and follows the release through the tag. Agents must never approve or merge a
 version PR without the maintainer's own word.
 
 1. Every hour at minute 43 UTC, [release-train.yml](../.github/workflows/release-train.yml)
-   runs on `main`. The decision and its reason appear in the job summary. If no
+   checks out `main` when the decision runner starts. If the branch moves while
+   deciding, the job fetches main and its tags and restarts with the new code.
+   After three attempts it reports `WAIT`. The summary gives the reason. If no
    shipped content changed since the last final tag, there is nothing to release.
    Otherwise the App opens or updates one PR from `release-plz-main`. An unapproved
    PR accumulates changes for up to a day between refreshes.
@@ -21,13 +23,16 @@ version PR without the maintainer's own word.
    reviewed commit and every intervening head can be traced to main builds by
    this App. The train regenerates their trees and checks the build artifact
    that binds the pin and the previous head. A new version needs a new review.
-4. The merge queue should stand back while the open PR carries `release:landing`
-   **or** the workspace version on main has no tag. The label covers an approved
-   proposal waiting for a refresh or checks. The second signal covers the gap
-   between merge and tag, so the full suites can run on the version commit.
-   The train immediately refreshes a stale approved PR, including after changes
-   to guest inputs, manifests, lock files or the changelog. Before a squash merge
-   it rechecks main, the exact head, reviews, conflicts, configuration and
+4. The train applies `release:landing` to the open, approved PR while waiting
+   for a refresh or checks. The merge queue stands back for **at most three
+   hours**. Even on a busy `WAIT` tick, the writer can independently verify the
+   same approval and apply just this label. This gives the next hourly run a
+   stable base for the guest build and the following run a chance to merge.
+   Runner delays and failing checks can outlast the hold. The time limit never
+   waives a check. After merge, an untagged workspace version on main is the
+   queue's second signal to stand back while suites run on the version commit.
+   Before a squash merge the train rechecks main, the exact head, reviews,
+   conflicts, configuration and
    the [release interval](#8d-publish-rate-protections-issues-1135-2552--what-stops-a-runaway-release).
 5. [post-merge.yml](../.github/workflows/post-merge.yml) starts the full suites.
    [release-plz.yml](../.github/workflows/release-plz.yml) targets the commit
@@ -41,17 +46,44 @@ version PR without the maintainer's own word.
    public npm packages, PyPI and crate attestations. Optional native Solid packages
    stay off. The crates.io bootstrap and upload policy in §4 are unchanged.
 
+### When main moves
+
+Every later job checks out the decision commit. The build artifact binds that
+base, the generated tree including the pin, and the preceding PR head. A proposal
+can still open or land on a newer main if the base is its ancestor, every shipped
+fingerprint is known and unchanged, and the changelog inputs still match. Changes
+to guest inputs, manifests, lock files or the changelog require a refresh.
+
+The train predicts the squash with `git merge-tree --write-tree`. It compares the
+entire difference from newer main, including file modes, with a release regenerated
+there using the original version and date. The pin must match the verified build
+byte for byte. This preserves unrelated edits, including prose in a file updated by
+the release. A conflict or mismatch makes the PR stale. An approved stale PR gets
+an immediate refresh.
+
+Writers recheck main before writing. If it moves during verification, the job
+waits for the next run. The [GitHub merge API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
+pins the PR head SHA. It has no base SHA condition, so the last main check and
+the merge cannot be atomic.
+
 ### Controls
 
-Set these as **repository** variables. The train reads them again through
-[GitHub's variables API](https://docs.github.com/en/rest/actions/variables#list-repository-variables)
-before acting. A failed read stops the write.
+[`ci/release-train.toml`](../ci/release-train.toml) holds or releases the scheduled
+train. With `state = "paused"` it neither asks for a review nor merges. Change it to
+`state = "on"` to enable both. The writer reads the file from the head
+of main immediately before acting. A pause in either control holds the scheduled
+release, including after approval. A missing, unreadable or unrecognized file
+also pauses it. Proposal refreshes may continue.
+
+Set these **repository** variables in GitHub. Jobs use the workflow's
+[`vars` context](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#vars-context).
+A change counts from the next run.
 
 | Variable | Effect |
 |---|---|
 | `RELEASE_MAINTAINER` | GitHub login for review. Unset or empty selects `jeswr`. The PR must be App-authored. |
 | `RELEASE_APPROVAL` | Only the exact value `auto` waives the review. Every other value, including unset, requires approval. All other checks still apply. |
-| `RELEASE_TRAIN` | Unset, empty or `on` enables review requests and merges. `paused` or any other value holds the scheduled release, including after approval. Refreshes can continue. |
+| `RELEASE_TRAIN` | Unset, empty or `on` allows the file to control review requests and merges. Every other value holds the scheduled release. |
 
 For a preview, run the **release-train** workflow on `main` with the default
 `dry_run=true`. It can build the patch, with no PR, label, issue, dispatch or merge.
@@ -971,14 +1003,18 @@ the cadence verdict it *would* return. It only ever runs `git`, never `cargo`.
 ### 8e. Release App and workflow permissions
 
 Install `sparq-orchestrator` on this repository with Contents and Pull requests
-write access, permission to manage labels and Variables read access. Configure
+write access. Pull requests write also covers
+[creating the landing label](https://docs.github.com/en/rest/issues/labels#create-a-label)
+on first use. Configure
 `ORCHESTRATOR_APP_ID` and `ORCHESTRATOR_APP_PRIVATE_KEY`. The train accepts
 `RELEASE_PLZ_TOKEN` only as a fallback App installation token. A personal token
 cannot open the version PR. The tag job keeps its existing token chain. Its final
 `GITHUB_TOKEN` fallback cannot trigger the downstream tag-push workflow, so keep
 the App available.
 
-The decision uses read-only access. Only the build job runs the guest compiler.
+The decision reads Contents for refs, Actions for runs, jobs and artifacts,
+Checks for annotations, and Pull requests for proposals and reviews.
+Only the build job runs the guest compiler.
 It receives no secrets and uploads one patch from the decision commit. The
 proposal job checks the allowed paths, modes and bytes in a private Git index
 before updating the branch with an exact lease. PR and merge operations use
