@@ -154,6 +154,7 @@ fn restored_fixture(original: &Fixture, directory: Directory) -> Fixture {
         mode: original.mode,
         client: original.client.clone(),
         key: EcKey::from_jwk(&original.key.private_jwk().to_string()).unwrap(),
+        settings: original.settings.clone(),
     }
 }
 

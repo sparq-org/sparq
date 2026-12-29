@@ -47,6 +47,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **sparq-server:** paused clients no longer keep superseded store generations in memory
+  indefinitely while the store is being written. Materialised results release their generation
+  before sending. A streamed JSON SELECT buffers a bounded remainder; if a larger one's client
+  accepts no bytes for `ServerConfig::stale_stream_timeout` (`--stale-stream-timeout`,
+  `SPARQ_STALE_STREAM_TIMEOUT`, default 60 seconds, `0` = off), it needs one of
+  `ServerConfig::max_stale_streams` permits (`--max-stale-streams`, `SPARQ_MAX_STALE_STREAMS`,
+  default 4) or is truncated with reason `snapshot-pressure`. A client that keeps accepting
+  bytes is not cut off by this, however slow.
+
 - **sparq-cli, sparq-server:** default builds read RDF/XML files. The streaming and external
   loaders of `sparq-core` read it too, where they took such a file for N-Triples.
 - **sparq-cli:** `--shapes` reads files named `.rdf` and `.owl` as RDF/XML.
@@ -82,6 +91,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-solid** keeps the full readable union as the default graph when a query
+  opts in alongside other dataset clauses. `FROM NAMED` limits only `GRAPH`
+  patterns. Even `GRAPH <g> { }` requires read access to `g` with the opt-in.
+  The union is visible to `EXISTS` in `BIND`, `ORDER BY` and aggregates, except
+  when its pattern has a blank node or a path sequence, which is a parse error.
+  With multiple variable `GRAPH` patterns the opt-in rewrite rejects more than
+  65,536 entries or 4 MiB of names across their filters, counting each distinct
+  `FROM NAMED` name once per pattern. The union IRI is still ignored in
+  `FROM NAMED`. With `legacy-union-default-graph`,
+  `PodStore` leaves the IRI uninterpreted.
 - **JSON-LD output:** the base direction of a literal is written, as `@direction`.
   Compaction no longer drops a direction that a `@language` container cannot hold, or
   writes a relative IRI that resolves to another IRI. `rdfDirection` no longer converts a

@@ -111,8 +111,11 @@ branch and table in the statement. It has no store, opening or commitment.
   `statement` rejects queries that change meaning when printed and parsed again.
 - A property path sequence with an optional step, such as `<urn:a>/<urn:b>*`, is
   [not covered](../../../skills/zk-query-proofs/references/nullable-paths.md).
-- A key term, group or value must be an IRI or a literal. A blank node in the
-  credentials rules out a query with `EXISTS` or `NOT EXISTS`.
+- A key term, group or value must be an IRI or a literal.
+- `statement` refuses `EXISTS` and `NOT EXISTS`, because every table reads a `GRAPH`
+  block. `MINUS` is covered.
+- Each credential needs a `credentialSubject`.
+- `ecdsa-sd-2023` credentials are not covered, because that suite answers only `ASK`.
 
 The statement builder cannot see the holder's data. The guest checks the limits
 on credentials, rows and terms. The host also limits witness size and guest cycles.

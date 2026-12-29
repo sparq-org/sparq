@@ -37,6 +37,13 @@ What is delivered is active security with **selective** abort *in the trusted-de
 for a join includes the masks and the shuffle, without external review (`sq-qhy4`); the unanimous-abort tier below is the
 target, not the current state. `MacSession::mac_check_and_open` carries the exact statement.
 
+**Without the dealer (2026-12-28).** `joint_mac.rs` runs the same sessions on a coin toss with
+checked sharings. The parties draw the MAC key and every mask together, each owner shares its own
+inputs, and `t + 1` parties shuffle in turn through authenticated switches. The module docs say what
+a corrupted party can do at each step and why it does not help. The entry points end in `_through`.
+Still open: separate processes with a real broadcast channel, agreement on the abort, and the external
+review. The registry is unchanged.
+
 **The targeted tier, stated up front (and not over-claimed):** this design delivers
 **honest-majority, malicious-with-abort (unanimous abort)** security for the operators it
 covers. It does **NOT** deliver dishonest-majority (that is a different construction — full
@@ -366,7 +373,8 @@ the adversary's choice, and steering `W` cancels a deviation in the `v_j`.
 one check with probability at most `3/p ≈ 2^-59`: `1/p` for satisfying `m = α·v` by guessing `α`,
 `1/p` for errors that cancel under `χ`, and `1/p` for an error in the `s·σ` reduce that hits
 `−s·σ`. The assumptions are at most `t` static corruptions with `n ≥ 2t+1`, authenticated
-broadcast, and a trusted dealer for the inputs, masks, MAC key and re-sharings. A corrupted party's
+broadcast, and a trusted dealer for the inputs, masks, MAC key and re-sharings, which
+`joint_mac.rs` replaces by the parties. A corrupted party's
 power inside a gate is then to add a value independent of the secrets to each reduced product
 (Genkin et al., STOC'14).
 
@@ -383,7 +391,7 @@ under check.
 
 **What is NOT implemented (scope, honesty).** The coin is written per party but tossed in process;
 `transport.rs` carries no coin messages, and nothing supplies the authenticated broadcast it
-assumes. The dealer is still trusted.
+assumes. The dealer is still trusted, except on the paths of `joint_mac.rs`.
 
 **Why this closes all four holes:** a tampered open (Hole 1) is rejected by the strict open, or
 leaves the value and its MAC inconsistent. A wrong re-sharing (Hole 2) leaves a gate output with
