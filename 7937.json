@@ -5,11 +5,15 @@
  "message": "#7928 put the switch for the full differentials into id_groups_tests, which\nis not compiled with `vectorized`, but two other test modules read it. So\n`cargo clippy --all-targets --all-features` failed. The switch now sits\nbeside the test modules.\n\nClaude-Session: https://claude.ai/code/session_01KLrUevrsM4fUNdKNRMvThw\n",
  "thread": "",
  "joined": "2026-12-29T21:29:17.546531+00:00",
- "hold_from": "2026-12-29T21:29:17.546531+00:00",
- "reruns": 0,
+ "hold_from": "2026-12-29T21:36:50.299070+00:00",
+ "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
+ "note": "main changed one of its crates, so ci-fast was started again.",
  "side_check_ok": "",
- "state": "waiting"
+ "state": "waiting",
+ "requested": [
+  52617761408,
+  1
+ ]
 }
