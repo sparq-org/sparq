@@ -56,6 +56,8 @@ expanded.write(&mut output);
   `to_rdf_sink` hands each quad to an `RdfSink` instead, in the sink's own terms.
   `to_rdf_sink_str` reads a top-level array from its text one item at a time, and also the
   `@graph` array of an object that has only a `@context` before it.
+- `quads::to_quads` (default-off `oxrdf` feature) collects checked `oxrdf` quads. An invalid IRI or
+  language tag drops its statements. An invalid base or datatype fails the conversion.
 
 ### Document loading
 
@@ -73,11 +75,9 @@ JSON-LD and HTML/XHTML. Unsupported types and invalid JSON raise
 
 ### Context reuse
 
-The processor already reuses self-contained root contexts. Enable the optional
-`context-cache` Cargo feature to also reuse local and scoped contexts applied
-to a populated active context. This helps when documents share a vocabulary and
-repeat the same property scopes. The feature is off by default and
-adds no dependencies.
+The processor already reuses self-contained root contexts. The optional `context-cache` Cargo
+feature, off by default and without dependencies, also reuses local and scoped contexts applied to
+a populated active context. This helps when documents share a vocabulary and property scopes.
 
 Each thread keeps up to eight additional successful results, including their
 parent contexts and local JSON. This limits the entry count, so the memory

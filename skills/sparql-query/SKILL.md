@@ -67,7 +67,8 @@ explicit contradictions reject evaluation; this is not full 1.2 conformance.
 With your own `SparqlParser`, keep them via
 `parse_versioned_query`/`parse_versioned_update` (stable upstream parser API).
 
-Read named members through `Graph::named()` or indexed `named_graph(&name)`;
+Read named members through `Graph::named()` (pairs of name and `NamedGraph`, which
+derefs to `Graph` and opens a store slot on first access) or indexed `named_graph(&name)`;
 `named_graph_index(&name)` returns the first matching Vec position for
 `apply_delta_to_named` (re-resolve it after membership changes; it is not a durable slot ID). Direct field access is unavailable. Build in-memory datasets with the fallible named graph
 methods documented in [data formats](../data-formats/named-accessors.md).
@@ -79,7 +80,7 @@ methods documented in [data formats](../data-formats/named-accessors.md).
 ```toml
 [dependencies]
 sparq-core = "0.1"
-sparq-engine = "0.1"   # default features: parallel, regex, digest
+sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers, spatial-join
 oxrdf = { version = "0.3", features = ["rdf-12"] }   # only if you build Terms yourself
 ```
 
@@ -196,8 +197,9 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
   retries once with the ordinary plan and returns that outcome. The deadline and cancellation
   flag span both attempts. A limited query can do its work twice, so a query that once
   finished close to its deadline can time out. With the `zk` recorder armed, a limited
-  query uses the ordinary plan from the start and records a single attempt. The same
-  plan applies to SERVICE and registered functions or aggregates, even inside EXISTS.
+  query uses the ordinary plan from the start and records a single attempt.
+  SERVICE and registered functions or aggregates also run once, even inside EXISTS.
+  An installed spatial provider can still prune pairs in that attempt.
   Built-ins and unary XSD casts still allow retries. Streaming output ends the retry window.
   Tests can use `with_ordinary_plans(|| …)` to compare capped plans on the calling thread.
   `with_cancel(Arc<AtomicBool>)` adds a cross-thread
@@ -284,15 +286,18 @@ SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` varia
   unit-row encoding: 0 vars, one empty row iff satisfiable).
 - `query_json(&Graph, &str) -> Result<String, String>` — SELECT/ASK as SPARQL-1.1 JSON.
 - `query_json_chunks_with_budget(&Graph, &str, &QueryBudget) -> Result<Vec<String>, String>` —
-  streamed JSON (concatenation is byte-identical to `query_json`; for HTTP bodies).
+  streamed JSON for HTTP bodies, with the order of solutions of `query_json_stream_with_budget`.
 - `query_json_stream_with_budget(&Graph, &str, &QueryBudget, sink)` (+ the
   `query_json_stream_prepared_with_budget` no-re-parse variant over a `PreparedQuery`) —
-  emits each JSON chunk to `sink` AS produced (TTFB streaming; the HTTP server's read path).
-  For bare exports such as `SELECT ?s ?p ?o WHERE { ?s ?p ?o }`, the engine scans
-  serially in index order and flushes after complete rows. Returning
-  `std::ops::ControlFlow::Break(())` stops further scanning and block decoding.
-  A budget that trips mid-stream returns `Err` after some chunks may already have reached `sink`,
-  and the document is left unclosed (never a well-formed truncated result).
+  passes each JSON chunk to `sink` as it becomes available. A bare export such as
+  `SELECT ?s ?p ?o WHERE { ?s ?p ?o }` emits complete rows in index order. A large
+  SELECT can emit solutions while its last hash, merge or index probe join runs.
+  Projection, row filters, DISTINCT, REDUCED, OFFSET and LIMIT can run across blocks
+  and UNION branches. The native engine preserves the chosen plan's solution order.
+  Use `ORDER BY` to specify the order across plans. Sorting and grouping stay buffered.
+  Returning `std::ops::ControlFlow::Break(())` stops delivery and further probe work.
+  A budget failure returns `Err` and leaves any partial document unclosed. A plan
+  that might be retried under a cap finishes evaluation before it sends a chunk.
 - `ask(&Graph, &str) -> Result<bool, String>` — requires an ASK query.
 - `count(&Graph, &str) -> Result<usize, String>` — solution count without materialising terms.
 
@@ -345,7 +350,7 @@ An empty pair of templates prints as `INSERT { }` before `WHERE` or `USING`.
   replay it onto a second (e.g. durable mirror) graph WITHOUT re-executing the text. Use this when
   mirroring a sequence of updates so non-deterministic functions (`NOW()`/`RAND()`/`UUID()`/`BNODE()`)
   and `LOAD <remote>` are not re-rolled on the second graph (the server's `--persist` path uses it).
-  Durable application syncs one journal frame before materialization and calls `finish_txn()`;
+  Durable application syncs one journal frame, with graph creations and removals, before materialization and calls `finish_txn()`;
   WALs and named layout are flushed at checkpoint before retained frames are discarded.
   A failure after that commit point requires reopen and may recover the entire update.
 - `where_update_effects(&Graph, &spargebra::Update, reads, &QueryBudget) -> Result<Option<Vec<UpdateEffect>>, String>`
@@ -360,6 +365,11 @@ Prepared (parse/plan once, execute many):
 - `PreparedQuery::parse(&str) -> Result<PreparedQuery, String>` (also `FromStr`, and
   `From<spargebra::Query>` for programmatically built algebra); `query_prepared`, `ask_prepared`,
   `count_prepared`, `construct_prepared`, `describe_prepared` (+ `_with_budget`).
+- After rewriting parsed algebra, use `PreparedQuery::from_query_with_versions(query, versions)?.optimize()`
+  to validate VERSION labels and apply the same optional pass as `parse`. Numeric and temporal
+  capacity checks use the supplied algebra before optimization. Without `algebra-rewrite`,
+  `optimize()` leaves the query unchanged. For a restricted dataset, execute with
+  `with_view(&view, || query_prepared(view.base, &prepared))`.
 - `PreparedQuery::parse_with_transform(sparql, transform)` applies a caller-supplied
   `fn(Query) -> Query` to the parsed algebra before the opt-in `algebra-rewrite`
   pass and retains VERSION announcements. With `params` enabled, each `bind`
@@ -434,6 +444,8 @@ triple/predicate/bucket/byte counts for operational checks.
 ### Canonical answers
 
 Set `QueryBudget.canonical_answers` to `true` at evaluation time. It defaults to `false`.
+The setting and `sparq_engine::canonical` need the feature `canonical-answers`, which is on by
+default. With `default-features = false`, add it by name.
 Missing timezones mean UTC in comparisons of `xsd:dateTime` or `xsd:date` values.
 Dates start at local midnight. The terms, `TZ`, `TIMEZONE`, joins, grouping,
 `DISTINCT`, `MINUS` and `sameTerm` retain their usual behavior.
@@ -1237,8 +1249,8 @@ SPARQL Update `USING` identity behavior.
   extension, the optimizer keeps the original `OPTIONAL` to preserve callback order.
   Supported unary XSD constructors run before extension lookup and allow both strategies.
   The optimizer preserves the original `OPTIONAL` for captured bindings,
-  active `strict_numeric_capacity` or `temporal_year_range` limits, and conditions containing
-  `EXISTS`, volatile builtins, unknown functions or unsupported cast arities. The same applies
+  active `strict_numeric_capacity`, `temporal_year_range` or `canonical_answers`, and conditions
+  containing `EXISTS`, volatile builtins, unknown functions or unsupported cast arities. The same applies
   when a builtin is unavailable in the current build or the `zk` recorder is active.
   Each surviving row is emitted **once**
   (multiplicity preserved), and any shape/scope miss (e.g. `?nb` also bound on the left, or no seedable
@@ -1555,6 +1567,22 @@ SPARQL Update `USING` identity behavior.
   The owning `rewrite::rewrite_query(Query) -> Query` remains available as a convenience wrapper.
   When off, zero rewrite code compiles, the
   default native + wasm builds are byte-identical, and no new dependencies are added (no `unsafe`).
+- **Spatial joins** (feature `spatial-join`, on by default and turned on by `sparq-geo`) use [the GeoSPARQL provider](../geosparql/SKILL.md) installed with
+  `with_spatial_index` and matching registered functions. For a mandatory filter such
+  as `geof:sfIntersects(?a, ?b)` between disconnected groups, the engine normally
+  batches the smaller set of distinct indexed IDs. For a few rows against a
+  large group it can check pairs directly if the product fits the budget. `SpatialProvider::join_candidates`
+  receives a `SpatialJoinQuery` and a probe range. For `0..0`, return `Some(vec![])`
+  to proceed or `None` (the default) to decline. The engine checks the dictionary
+  and relation with empty ID lists before scans and can check a sample pair for
+  distance. For each real probe return distinct IDs from the sorted target list
+  covering every possible match. If the provider declines after the scans, the
+  engine reuses the evaluated groups. Mandatory conjuncts can prune rows before
+  the spatial join. Each remaining unindexed value pairs with the entire opposite
+  input. The join charges candidates at their joined width before the exact
+  spatial FILTER. This can exceed a budget that admitted a cyclic multiway plan.
+  EXPLAIN shows a conditional plan. ANALYZE labels the join when the index supplied candidates.
+  A usable value join takes priority when both edges are present.
 - **Equality-FILTER → value join** is the `value-join` cargo feature (bead
   `sq-7d3dj.30.7`; the SP2Bench q05a/q12a star-intersection shape). It is off in the
   sparq-engine library default and on in the sparq-server default build. With it ON, a conjunctive group
@@ -1577,9 +1605,9 @@ SPARQL Update `USING` identity behavior.
   The original FILTER rechecks candidates, so decimals that round to the same floating-point
   value stay distinct. A projected variable retains its stored term, e.g.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
-  Both optimizations require mandatory equality conjuncts, filters without function calls or
-  EXISTS, no triple-term patterns, no strict numeric capacity or temporal year range, and no
-  proof trace. Date and dateTime keys distinguish the family and timezone presence, adjust
+  The value planner itself requires mandatory equality conjuncts, filters without function calls or
+  EXISTS, no triple-term patterns, no strict numeric capacity, temporal year range or
+  canonical answers, and no proof trace. Date and dateTime keys distinguish the family and timezone presence, adjust
   for offsets and preserve every significant fractional digit. Float comparisons include
   candidates from numeric promotion. The join polls deadlines and cancellation flags.
   Row and byte limits apply to each component and the cumulative candidate pairs of each
@@ -1728,12 +1756,15 @@ SPARQL Update `USING` identity behavior.
   });
   # Ok::<(), String>(())
   ```
-- **Default cargo features** (`parallel`, `regex`, `digest`): `regex` powers REGEX/REPLACE; `digest`
+- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`, `spatial-join`):
+  `canonical-answers` adds [canonical answers](#canonical-answers); `spatial-join` joins geometries
+  through an installed spatial index; `regex` powers REGEX/REPLACE; `digest`
   powers MD5/SHA*; `parallel` enables rayon scan/join/sort/aggregate. The **wasm** crate
   (`sparq-wasm`) disables defaults, so on `wasm32-unknown-unknown` REGEX/hash builtins and
   `QueryBudget::deadline` are absent (`max_rows` still works) unless `sparq-wasm` forwards its
   `regex` / `digest` features. NOW()/RAND()/UUID()/STRUUID() need `wasm-volatile-builtins` on
-  wasm32 (js-sys clock, getrandom entropy); native always has them.
+  wasm32. Standalone browser builds can generate blank node identifiers without enabling
+  those functions. Native builds always include them.
 - **Composition**: `with_functions` and `with_view` install thread-locally (propagated into rayon
   workers), nest in either order, and uninstall on return/unwind. The registry is cheap to clone
   (`Arc`-shared) — build once, reuse across queries/threads.

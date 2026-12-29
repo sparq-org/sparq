@@ -24,8 +24,16 @@ copy is the **single source of truth**, kept byte-identical to a fresh wasm buil
 - The runtime loader: `loadSparq(opts?)` / `prewarmSparq(opts?)` — single cold-start, with a
   configurable `basePath` (defaulted from `NEXT_PUBLIC_BASE_PATH` ?? `"/sparq"` so the site is
   unchanged; a desktop GUI passes its own `tauri://` / `file://` origin).
+- `initWasm(glue, wasm)` initializes a runtime bundle. Retrying a failed load
+  changes the glue URL and keeps the explicit wasm URL. After a dataset traps,
+  discard its handles and call the dataset loader again for a fresh instance.
 - The framework-agnostic query helpers: `matchQuads`, `countQuads`, `streamQueryRows`,
   `sparqShaclValidate`, `formatTerm`.
+- `await loadGeoDataset(basePath)` and `await loadVectorDataset(basePath)` load the
+  optional [spatial](../../crates/sparq-geo-wasm/README.md) and
+  [vector](../../crates/sparq-vectors-wasm/README.md) constructors on demand.
+  Each caller owns its dataset and calls `free()` when done. The vector bundle runs
+  exact scans. Its label hashing compares spelling, not meaning.
 - **RDF-document display + serialisation helpers** (`sq-8uew` / `sq-gb4o`, all dependency-free
   and DOM-free so the site and the Tauri 2 webview share one copy): `prettyTurtle(input, opts?)`
   / `prettyTrig(input, opts?)` reshape the engine's FLAT N-Triples / N-Quads
@@ -43,8 +51,8 @@ copy is the **single source of truth**, kept byte-identical to a fresh wasm buil
   / `declaredPrefixes` / `usedPrefixes` / `missingCommonPrefixes` / `renderPrefixLines` /
   `withPrefixes`, plus the `COMMON_PREFIXES` well-known registry and the `PrefixBinding` type.
   (The PARSE direction — Turtle/SHACL-Compact text → engine — is the engine's job, not this
-  package's: SHACL Compact Syntax *display* lives in `site/` and its parser is tracked under a
-  separate `sparq-shacl` bead.)
+  package's: SHACL Compact Syntax *display* lives in `site/`, and `sparqParseShaclCompact` calls
+  the engine's parser, the `sparq-shaclc` crate, in the wasm bundle.)
 - **Endpoint mode** (`src/endpoint.ts`, `sq-2mke`): the SPARQL 1.1 Protocol HTTP client —
   the companion to the in-tab `WasmStore`. Run the SAME editor against any running
   `sparq-server` (or any conformant endpoint) over `fetch`. `runEndpointQuery(config, sparql)`
@@ -133,6 +141,13 @@ and the browser's transport rules, as classified `SafetyWarning`s (each with a s
 - **Any framework.** No React, no Next.js. The only browser globals touched are the two the
   wasm-pack glue needs at load time (`window.location`, dynamic `import()`), both guarded so
   the module is importable under `tsc` / Node type-checking.
+
+## Workspace type
+
+`newWorkspace(name, query, "credentials")` creates a workspace that the GUI opens
+on Credentials. Omit the last argument for an ordinary workspace. The switcher
+reads `workspaceSummary(ws).type`. The storage backends preserve unfamiliar type
+strings across edits without assigning them a special opening tool.
 
 ## Consumption (repo-root npm workspaces) — `sq-jpki`
 

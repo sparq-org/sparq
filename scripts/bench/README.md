@@ -114,7 +114,7 @@ Results land in `~/sparq-bench-results/<UTC-timestamp>-<git-sha>/`:
 ## Catalog and skip discipline
 
 The catalog (in the script; `--list`) maps each suite to its
-[`bench/benchmarks.toml`](../../bench/benchmarks.toml) registry id(s) —
+[`bench/benchmarks.d/`](../../bench/benchmarks.d/) registry id(s) —
 see [`bench/CATALOG.md`](../../bench/CATALOG.md) for the human guide. Suites whose
 dependency is missing (QLever, EYE, nargo/bb, a GPU, olympics data, an LLM agent,
 an EC2 budget) are **skipped with the reason recorded in the manifest**, never

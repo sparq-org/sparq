@@ -76,22 +76,47 @@ notes = "Android dependency of iana-time-zone in proof-methods. Exact-version ex
 version = "1.0.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.anstream]]
+version = "1.0.1"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
+
 [[exemptions.anstyle]]
 version = "1.0.14"
 criteria = "safe-to-deploy"
 notes = "hdt 0.7.3 runtime dependency; no trusted audit available upstream [SONNET-4.6]"
 
+[[exemptions.anstyle]]
+version = "1.0.15"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
+
 [[exemptions.anstyle-parse]]
 version = "1.0.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.anstyle-parse]]
+version = "1.0.1"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.anstyle-query]]
 version = "1.1.5"
 criteria = "safe-to-deploy"
 
+[[exemptions.anstyle-query]]
+version = "1.1.6"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
+
 [[exemptions.anstyle-wincon]]
 version = "3.0.11"
 criteria = "safe-to-deploy"
+
+[[exemptions.anstyle-wincon]]
+version = "3.0.12"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.anyhow]]
 version = "1.0.104"
@@ -436,9 +461,9 @@ criteria = "safe-to-deploy"
 notes = "BLS12-381 arithmetic of the zkVM guest backend in opt-in, unpublished sparq-zkrdf, and of its tests. The guest patches it to the RISC Zero fork. Exact-version research exemption pending source review. No matching imported audit."
 
 [[exemptions.bls12_381_plus]]
-version = "0.8.18"
+version = "0.10.1"
 criteria = "safe-to-deploy"
-notes = "BLS12-381 pairings and hash-to-curve for BBS, using the existing ff and elliptic-curve versions in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.blst]]
 version = "0.3.17"
@@ -580,19 +605,39 @@ version = "4.6.1"
 criteria = "safe-to-deploy"
 notes = "hdt 0.7.3 runtime dependency; no trusted audit available upstream [SONNET-4.6]"
 
+[[exemptions.clap]]
+version = "4.6.7"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
+
 [[exemptions.clap_builder]]
 version = "4.6.0"
 criteria = "safe-to-deploy"
 notes = "hdt 0.7.3 runtime dependency; no trusted audit available upstream [SONNET-4.6]"
 
+[[exemptions.clap_builder]]
+version = "4.6.7"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
+
 [[exemptions.clap_derive]]
 version = "4.6.1"
 criteria = "safe-to-deploy"
+
+[[exemptions.clap_derive]]
+version = "4.6.7"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.clap_lex]]
 version = "1.1.0"
 criteria = "safe-to-deploy"
 notes = "hdt 0.7.3 runtime dependency; no trusted audit available upstream [SONNET-4.6]"
+
+[[exemptions.clap_lex]]
+version = "1.1.2"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.clear_on_drop]]
 version = "0.2.5"
@@ -615,6 +660,11 @@ criteria = "safe-to-deploy"
 [[exemptions.colorchoice]]
 version = "1.0.5"
 criteria = "safe-to-deploy"
+
+[[exemptions.colorchoice]]
+version = "1.0.6"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.combine]]
 version = "4.6.8"
@@ -664,6 +714,11 @@ criteria = "safe-to-deploy"
 [[exemptions.core-foundation]]
 version = "0.10.1"
 criteria = "safe-to-deploy"
+
+[[exemptions.cpubits]]
+version = "0.1.1"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.cpufeatures]]
 version = "0.2.17"
@@ -722,9 +777,9 @@ version = "0.5.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.crypto-bigint]]
-version = "0.5.5"
+version = "0.7.12"
 criteria = "safe-to-deploy"
-notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.crypto-common]]
 version = "0.1.7"
@@ -906,9 +961,9 @@ version = "0.4.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.ecdsa]]
-version = "0.16.9"
+version = "0.17.1"
 criteria = "safe-to-deploy"
-notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.ed25519]]
 version = "2.2.3"
@@ -928,9 +983,9 @@ criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 4445909572dbd556c457c849c4ca58623d84b27c8fff1e74b0b4227d8b90d17b. ELF parsing feeds method image construction/validation. Bounds, offsets, allocation and malformed executable handling are a concrete binary-input review surface outside the parser cohort. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
 [[exemptions.elliptic-curve]]
-version = "0.13.8"
+version = "0.14.3"
 criteria = "safe-to-deploy"
-notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.enum-ordinalize]]
 version = "4.3.2"
@@ -983,6 +1038,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "0.13.1"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+
+[[exemptions.ff]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.find-msvc-tools]]
 version = "0.1.9"
@@ -1144,6 +1204,11 @@ version = "0.13.0"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
 
+[[exemptions.group]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
+
 [[exemptions.h2]]
 version = "0.4.21"
 criteria = "safe-to-deploy"
@@ -1164,6 +1229,11 @@ notes = "Detached proof-methods workspace (publish=false research crates: TEE at
 [[exemptions.half]]
 version = "2.7.1"
 criteria = "safe-to-deploy"
+
+[[exemptions.hash2curve]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.hash32]]
 version = "0.3.1"
@@ -1220,6 +1290,11 @@ notes = "solid-server-rs import pre-flight (sq-gg0qq.1): transitive of solid-oid
 version = "0.12.4"
 criteria = "safe-to-deploy"
 notes = "Detached proof-methods workspace (publish=false research crates: TEE attestation verifier, CBOR/COSE and X.509 parsing, Nitro Secure Module and vsock on the enclave side); no trusted-import audit available upstream."
+
+[[exemptions.hmac]]
+version = "0.13.0"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.html5ever]]
 version = "0.40.1"
@@ -1888,14 +1963,14 @@ version = "0.2.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.p256]]
-version = "0.13.2"
+version = "0.14.0"
 criteria = "safe-to-deploy"
-notes = "RustCrypto-org crate; direct dep of the OFF-by-default vc-bridge feature (needs safe-to-deploy — subsumes the solid-server-rs sq-gg0qq.1 DEV-ONLY ES256 test-token usage which only needs safe-to-run); no upstream audit covers this exact version [OPUS-4.8]"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.p384]]
-version = "0.13.1"
+version = "0.14.0"
 criteria = "safe-to-deploy"
-notes = "RustCrypto-org crate; direct dep of the OFF-by-default vc-bridge feature (the ecdsa-rdfc-2019 P-384/SHA-384 profile, sq-txg1y). Deliberately the 0.13 line so it shares the already-exempted ecdsa/elliptic-curve/primeorder/sha2 with p256 — it adds NO other package to the lockfile. No upstream audit covers this exact version [OPUS-5]"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.pairing]]
 version = "0.23.0"
@@ -1946,6 +2021,11 @@ criteria = "safe-to-deploy"
 [[exemptions.pem-rfc7468]]
 version = "0.7.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.pem-rfc7468]]
+version = "1.0.0"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.phf]]
 version = "0.14.0"
@@ -2061,10 +2141,15 @@ criteria = "safe-to-deploy"
 version = "0.2.37"
 criteria = "safe-to-deploy"
 
-[[exemptions.primeorder]]
-version = "0.13.6"
+[[exemptions.primefield]]
+version = "0.14.0"
 criteria = "safe-to-deploy"
-notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
+
+[[exemptions.primeorder]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.proc-macro-crate]]
 version = "3.5.0"
@@ -2286,6 +2371,11 @@ version = "0.4.0"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (ecdsa path); no upstream audit covers this exact version [OPUS-4.8]"
 
+[[exemptions.rfc6979]]
+version = "0.6.0"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
+
 [[exemptions.ring]]
 version = "0.17.14"
 criteria = "safe-to-deploy"
@@ -2456,6 +2546,11 @@ version = "0.6.1"
 criteria = "safe-to-deploy"
 notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 0.5.2 under the same policy. Used through the vendored copy in vendor/zk-sdk, whose patch was carried over by hand and replayed against this archive. This is not a recorded audit. Registry archive SHA256 01f82c8e0b93a6f1fc3be9b5668bbd8a39d73435514ee1fffbe2ae1332cd1e5e. No matching imported audit."
 
+[[exemptions.safe_arch]]
+version = "0.7.4"
+criteria = "safe-to-deploy"
+notes = "Safe wrappers around stable x86 intrinsics, used by the binary-field arithmetic of the three-party MPC proof. Read for this entry: Cargo.toml, the module gates in lib.rs, the carry-less multiplication module and the 128-bit integer conversions, shifts and unpack functions that sparq calls. Each module compiles only when the build target enables its instruction set, so an unsupported instruction is not reachable through it. No build script, procedural macro, required dependency, file or network access. The remaining SSE and AVX wrappers were not read, so this is not a full audit. No matching imported audit."
+
 [[exemptions.same-file]]
 version = "1.0.6"
 criteria = "safe-to-deploy"
@@ -2488,9 +2583,9 @@ version = "1.2.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.sec1]]
-version = "0.7.3"
+version = "0.8.1"
 criteria = "safe-to-deploy"
-notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.security-framework]]
 version = "3.7.0"
@@ -2592,6 +2687,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "0.2.0"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+
+[[exemptions.serdect]]
+version = "0.4.3"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.sha1]]
 version = "0.10.7"
@@ -3189,6 +3289,11 @@ criteria = "safe-to-deploy"
 version = "1.0.11"
 criteria = "safe-to-deploy"
 
+[[exemptions.webpki-roots]]
+version = "1.0.12"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
+
 [[exemptions.wgpu]]
 version = "30.0.0"
 criteria = "safe-to-deploy"
@@ -3388,6 +3493,11 @@ criteria = "safe-to-run"
 [[exemptions.wkt]]
 version = "0.15.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.wnaf]]
+version = "0.14.1"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.writeable]]
 version = "0.6.3"

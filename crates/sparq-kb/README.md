@@ -8,8 +8,7 @@
 
 ## 🚀 Quickstart
 
-The crate ships Turtle artifacts as `&str` constants (default build is a pure data +
-Rust-vocab crate — no engine code):
+The crate ships Turtle artifacts as `&str` constants (the default build has no engine code):
 
 ```text
 sparq_kb::PKG_ONTOLOGY   // ontology/pkg/pkg.ttl      — the reuse-first PKG vocabulary
@@ -21,29 +20,46 @@ sparq_kb::PKG_TRUST_GRAPH_FINDINGS // ingest/trust-graph-findings.ttl — sq-7ut
 sparq_kb::vocab::*       // the pkg: IRIs as constants, pinned against the Turtle
 ```
 
-Dogfood the guardrails with sparq's own SHACL engine (opt-in `validate` feature): `cargo test -p
-sparq-kb --features validate` loads the ontology + example instances, runs `pkg.shapes.ttl` via
-`sparq-shacl`, and asserts the valid Findings/Tasks PASS while the deliberately invalid ones
-(missing source/confidence, stale edge) are REPORTED.
+Dogfood the guardrails with sparq's own SHACL engine: `cargo test -p sparq-kb --features validate`.
 
-## 🧪 Phase-1 ingestion PoC (`sq-2m6zm.2`)
+## 🌳 The current tree (`--tree`)
 
-`ingest/ingest_pkg.py` is the **structured-parse** ingestion pipeline over the head docs
-(the highest read-frequency × formalisability slice — **not** a full corpus capture):
+```text
+python3 crates/sparq-kb/ingest/ingest_pkg.py --tree    # Python 3.11 or later, takes seconds
+cargo run -p sparq-kb --features query --bin pkg-query -- --query crate-dependents --arg sparq-shacl
+```
+
+This writes `target/sparq-kb/tree.ttl`: every skill (front matter), every research record (title,
+links to other records, papers by arXiv, ePrint or DOI identifier), every workspace crate
+(description, features, dependencies, README) and every conformance floor. It is **not
+committed**, because nearly every pull request changes it. `pkg-query` loads it on top of the
+committed part. It stops when a question needs the graph and there is none, and it warns when an
+input has changed since. `--no-tree` leaves the graph out.
+
+The readers (`ingest/tree_readers.py`) take structured facts only and guess nothing. What they
+cannot parse and what points nowhere is counted on stderr and listed in `tree.ttl.report.tsv`. A
+paper that a record names only by its authors or title is not found.
+
+## 🧪 The committed part (`sq-2m6zm.2`)
+
+`ingest/ingest_pkg.py` without `--tree` writes `ingest/pkg-instances.ttl`:
 
 - `.beads/issues.jsonl` → `pkg:Task` — a **mechanical** projection of the `bd` model (status / type /
-  priority / labels / typed edges; `bd blocks` → §2.2 `pkg:dependsOn`, `parent-child` →
-  `dcterms:isPartOf`, `research/<doc>.md` → `dcterms:relation` a `pkg:Source`). `bd` stays
-  source-of-record; the PKG mirrors it.
-- the heaviest `skills/*/SKILL.md` **front-matter** → `pkg:Source` + `pkg:Technique`, plus the
-  **write-path** Findings tier (`sq-mztg8.2`, below).
+  priority / labels / typed edges; `parent-child` → `dcterms:isPartOf`, `research/<doc>.md` →
+  `dcterms:relation` a `pkg:Source`). `bd` stays source-of-record; the PKG mirrors it.
+- five head skills → `pkg:Source` + `pkg:Technique`, plus the **write-path** Findings tier.
 
-**Write-path (FO-bridge Phase 4, `sq-mztg8.2`):** the `AGENTS.md` Findings tier is **authored**
-in a compact, IRI-free `ingest/agents-findings.yaml.ld` (generalising the shipped
-`sec-prop.yaml.ld` pattern) and **deterministically compiled** to schema.org-typed PKG Turtle by
-`ingest/yamlld_compile.py` — a compiler, not an LLM. Concept TOKENS (e.g. `about: merge-discipline`)
-resolve via the **guarded `V()`** against the `concepts:` catalog; an **ambiguous token is a HARD
-compile error** (fail-closed — never a silent wrong IRI). Regenerate from the repo root:
+**Both directions of a dependency.** For a task `a` that waits on `b` the ingest writes
+`a pkg:dependsOn b` and its OWL inverse `b pkg:blockedBy a`. The validator does no inference, so
+a guard sees only what is written, and the guard on stale edges reads both forms. Mind the
+direction: the subject of `pkg:blockedBy` is the blocker.
+
+Each `pkg:confidence` also gets a `dqv:QualityMeasurement`; a shape rejects a pair that disagrees.
+
+**Write-path (`sq-mztg8.2`):** the `AGENTS.md` Findings are **authored** in the IRI-free
+`ingest/agents-findings.yaml.ld` and **compiled** by `ingest/yamlld_compile.py`, not by an LLM. A
+concept TOKEN (e.g. `about: merge-discipline`) resolves via the guarded `V()`; an ambiguous one is a
+HARD compile error. Regenerate from the repo root:
 
 ```text
 python3 crates/sparq-kb/ingest/ingest_pkg.py \
@@ -52,19 +68,16 @@ python3 crates/sparq-kb/ingest/ingest_pkg.py \
   --out crates/sparq-kb/ingest/pkg-instances.ttl
 ```
 
-**SHACL conformance is the gate**: the ingest **conforms with 0 violations** (`--features
-validate`). Stale closed→open `bd` edges are **guardrail-excluded** (to `*.stale-edges.tsv`, not
-dropped); `stale_edge_is_caught_by_the_guardrail` proves the §4.4 constraint fires. The write-path's
-compiled Findings tier is itself gated for **SHACL conformance + triple-for-triple round-trip** vs
-the hand-authored tier (`--test yamlld_write_path`; self-test `scripts/tests/test_yamlld_compile.py`).
+**SHACL conformance is the gate**: 0 violations. Stale closed→open `bd` edges are
+**guardrail-excluded** (to `*.stale-edges.tsv`, not dropped). Tests: `--test ingest_shacl`,
+`yamlld_write_path`, `tree_graph`; `scripts/tests/test_{ingest_pkg,yamlld_compile}.py`.
 
 ## 🔬 bd-bridge eval — can sparq REPLACE bd? (`sq-2m6zm.5`)
 
 The honest answer (`tests/bd_bridge_eval.rs`, over the real backlog) is **BRIDGE, do not
-replace** — the read-model meets **0/4** of the §4.5 gate. The **bd→RDF read-model**
-(`ingest_pkg.py`) projects every issue to a SHACL-conformant `pkg:Task` and runs three
-structural queries `bd`'s flat CLI cannot: transitive blocked-by chains (`pkg:dependsOn+`),
-the §4.1 ready-frontier, and the **knowledge↔task JOIN** (which `bd` cannot express at all).
+replace** — the read-model meets **0/4** of the §4.5 gate. It does run three queries `bd`'s flat
+CLI cannot: transitive blocker chains (`pkg:dependsOn+`), the §4.1 ready-frontier, and the
+**knowledge↔task JOIN**.
 
 | # | §4.5 replacement criterion | Met? | What `bd` does that the read-model does not |
 |---|---|---|---|
@@ -78,38 +91,25 @@ write/merge/latency/CLI estate buys nothing (`part2_four_criterion_replacement_g
 
 ## ✨ Features
 
-- **Reuse-first ontology** — generalises the vendored `zkp-sparql` `sig-impl:Assertion`
-  reified-claim pattern into `pkg:Finding`; reuses PROV-O, SKOS, DCAT, **DQV**
-  (`pkg:confidence`/`pkg:assurance` as named `dqv:QualityMeasurement`/`dqv:Metric`; DQV is a W3C
-  **Note**, caveat recorded), FaBiO/FRBR/DC, **CiTO**, schema.org, and nanopublications. ~4 bespoke
-  terms net-new plus the `pkg:dependsOn`/`pkg:blockedBy` `owl:inverseOf` pair. Full record in
-  [`ontology/pkg/PROVENANCE.md`](ontology/pkg/PROVENANCE.md).
+- **Reuse-first ontology** — generalises the vendored `sig-impl:Assertion` into `pkg:Finding`; reuses
+  PROV-O, SKOS, DCAT, **DQV** (a W3C **Note**), FaBiO/FRBR/DC, **CiTO**, schema.org and
+  nanopublications. The net-new terms: [`ontology/pkg/PROVENANCE.md`](ontology/pkg/PROVENANCE.md).
 - **SHACL guardrails** — `pkg.shapes.ttl` makes a source + a confidence value + an assurance basis +
   non-filler content **mandatory** on every `pkg:Finding`, and enforces a valid status / bounded
   priority / no-stale-edge on every `pkg:Task`.
 - **Literature ingestion + tiered dump** (`literature`/`literature-live`, `sq-2489d.5`/`sq-tzars.*`) —
   `[connector]→[extract]→[ground]→[SHACL gate]→[sidecar]` on committed fixtures, ZERO network in CI;
   live adds CORE v3 connector + fail-closed licence routing; `run_tiered` splits per-tier ARTIFACTS.
-- **Boundary-reject accounting** (`sq-tx8v9`) — a live extractor's defensive boundary drops likely
-  hallucinations BEFORE the pipeline sees them; each drop is a `BoundaryReject { source_doi, reason }`
-  carrying only the claimed DOI + a stable reason category (`justification-not-anchored` |
-  `unknown-source`), no abstract-derived text (licence-safe for the committed sidecar). These are
-  **counted, never silently dropped**: `RunMetrics::set_boundary_rejects` surfaces `boundary_rejects`
-  (count), `boundary_reject_reasons` (category→count), and `boundary_rejects_detail` (`(DOI, reason)`)
-  so the fetched→extracted honesty gap shows even though `grounding_rate` sees only survivors.
-- **Opt-in by construction** — default build is data + constants only; the `validate` feature is the only thing that pulls in `sparq-core` + `sparq-shacl`.
-- **No-drift guard** — `vocab.rs` is byte-pinned against `pkg.ttl` by a sync test.
-- **Write-path authoring** (`sq-mztg8.2`) — author Findings in `*.yaml.ld`; `yamlld_compile.py`
-  expands them to PKG Turtle via the **guarded `V()`** (ambiguous TOKEN = hard error).
-- **NL-tool envelope** (`query` feature, `sq-ve5dy`) — `query::nl_tool` returns the **executed
-  SPARQL + resolved IRIs + grounding confidence** (`pkg-query --json`) so the caller can verify the
-  answer was not fabricated.
-- **Citation renderer** (`query` feature, `sq-2489d.11`) — `query::citations::render_citations` renders
-  `prov:wasDerivedFrom` sources as `[source]` citations; reports citation-resolution-rate (target 1.0)
-  + fabricated-count (target 0, MEASURED by the harness, not assumed).
+- **Boundary-reject accounting** (`sq-tx8v9`) — what a live extractor's boundary drops is **counted,
+  never silently dropped**: `RunMetrics::set_boundary_rejects` records the claimed DOI and a stable
+  reason category, with no abstract-derived text.
+- **Opt-in by construction** — the default build is data + constants; `validate` pulls in `sparq-core` + `sparq-shacl`. A sync test pins `vocab.rs` against `pkg.ttl`.
+- **NL-tool envelope** (`query`, `sq-ve5dy`) — `pkg-query --json` returns the **executed SPARQL,
+  resolved IRIs, grounding confidence and warnings**, so the caller can verify the answer.
+- **Citation renderer** (`query`, `sq-2489d.11`) — `render_citations` renders `prov:wasDerivedFrom`
+  sources as `[source]` and MEASURES the citation-resolution-rate and the fabricated-count.
 
 ## 📚 Learn more
-
 - Design records: `research/dogfooding-sparq-knowledge-graph.md` (PR #1063), `research/provenance-driven-genai-kb.md` (§4/§5 literature, `sq-2489d.5`), `research/research-kb-program.md` (`sq-tzars`).
 - `ontology/pkg/PROVENANCE.md` — per-term reuse + `skos:closeMatch` alignment; precedent: `crates/sparq-trust/`.
 - Epic `sq-2m6zm`: ontology/shapes `.1`; ingestion `.2`; **query-the-PKG** helper + skill `.3`; bd-bridge `.5`; write-path `sq-mztg8.2`.

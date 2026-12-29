@@ -14,6 +14,7 @@
     "node": ">=18.20.0"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
     "@playwright/test": "^1.61.0",
     "@types/node": "^26.6.12",
     "serve": "14.2.8",

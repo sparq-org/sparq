@@ -1,6 +1,7 @@
 //! Query rewriting for the two session-query paths (design doc §4.4 / §5):
 //!
-//! 1. **GRAPH wrapping** ([`wrap_for_view`], used by BOTH paths): every default-graph
+//! 1. **GRAPH wrapping** (always for [`rewrite_for`] and [`wrap_for_view`],
+//!    on request for [`wrap_for_view_opt_in`]). Every default-graph
 //!    triple/path pattern is wrapped in `GRAPH ?__sgN { … }` (fresh variable per
 //!    pattern, joined above — cross-document joins keep working; this is the standard
 //!    union-default-graph emulation, modulo duplicate rows when the same triple is
@@ -18,6 +19,7 @@
 //! (O(1) hash check, zero copy) — see [`crate::PodStore::query_as`].
 
 use oxrdf::{NamedNode, Variable};
+use sparq_engine::PreparedQuery;
 use spargebra::algebra::{
     AggregateExpression, Expression, GraphPattern, OrderExpression, QueryDataset,
 };
@@ -48,8 +50,9 @@ const MAX_GRAPH_FILTER_BYTES: usize = 4 << 20;
 /// strips reserved graphs), because an empty `FROM NAMED` list would not survive the
 /// serialize→reparse round-trip and the store's graphs would leak back in.
 ///
-/// Callers normally go through [`crate::PodStore::query_as`], which feeds this the
-/// session's authorized graph set.
+/// [`crate::PodStore::query_as_rewrite`] executes this transformation directly.
+/// Prefer it for session reads: in this text `COUNT(DISTINCT *)` also counts the added
+/// graph variables, and a `SELECT *` without variables of its own shows them.
 ///
 /// # Errors
 ///
@@ -73,8 +76,11 @@ const MAX_GRAPH_FILTER_BYTES: usize = 4 << 20;
 /// # Ok::<(), String>(())
 /// ```
 pub fn rewrite_for(sparql: &str, allowed: &[NamedNode]) -> Result<String, String> {
-    let (mut q, versions) = sparq_engine::parse_versioned_query(SparqlParser::new(), sparql).map_err(|e| e.to_string())?;
-    let dataset = match &mut q {
+    Rewrite::Named(allowed).render(sparql)
+}
+
+fn restrict_dataset(q: &mut Query, allowed: &[NamedNode]) {
+    let dataset = match q {
         Query::Select { dataset, .. }
         | Query::Construct { dataset, .. }
         | Query::Describe { dataset, .. }
@@ -92,19 +98,15 @@ pub fn rewrite_for(sparql: &str, allowed: &[NamedNode]) -> Result<String, String
         named.push(NamedNode::new_unchecked("urn:sparq:nothing"));
     }
     *dataset = Some(QueryDataset { default: Vec::new(), named: Some(named) });
-    wrap_query(&mut q, sparql);
-    serialize_with_versions(q, versions)
 }
 
 /// Rewrite step 1 ONLY — wrap every default-graph triple/path pattern in
 /// `GRAPH ?fresh { … }` (union-default emulation), leaving any dataset clause alone.
 ///
-/// This is the rewrite the **default** `DatasetView` query path needs
-/// ([`crate::PodStore::query_as`]): under the view, graph visibility is already
-/// enforced by the engine (`GRAPH ?g` enumerates only visible graphs, a dataset
-/// clause is intersected with the view), and the view's default graph is empty —
-/// so the only transformation left is making default-graph patterns range over the
-/// (visible) named graphs.
+/// This is the text form of the legacy union rewrite. The caller must enforce
+/// visibility with a dataset view. [`crate::PodStore::query_as`] executes
+/// the algebra directly. In this text `COUNT(DISTINCT *)` also counts the added graph
+/// variables, and a `SELECT *` without variables of its own shows them.
 ///
 /// # Errors
 ///
@@ -119,9 +121,7 @@ pub fn rewrite_for(sparql: &str, allowed: &[NamedNode]) -> Result<String, String
 /// # Ok::<(), String>(())
 /// ```
 pub fn wrap_for_view(sparql: &str) -> Result<String, String> {
-    let (mut q, versions) = sparq_engine::parse_versioned_query(SparqlParser::new(), sparql).map_err(|e| e.to_string())?;
-    wrap_query(&mut q, sparql);
-    serialize_with_versions(q, versions)
+    Rewrite::Union.render(sparql)
 }
 
 /// sq-gq28y (issue #1546). The spec-minted reserved IRI a client uses to opt a
@@ -130,11 +130,13 @@ pub fn wrap_for_view(sparql: &str) -> Result<String, String> {
 /// it appears among a query's default-graph IRIs — a `FROM` clause here (the
 /// `default-graph-uri` protocol parameter is the equivalent signal at the HTTP layer, handled
 /// by the Solid server, not this string API) — the default graph FOR THAT QUERY becomes the
-/// RDF merge of the session's authorized named graphs. In `FROM NAMED` it is treated as
+/// union of the session's authorized named graphs. `COUNT(*)` counts a triple once for each
+/// of those graphs that has it. In `FROM NAMED` it is treated as
 /// absent: it names no graph and, as the only name listed, restricts nothing.
 ///
-/// [`wrap_for_view_opt_in`] always interprets this IRI. The `legacy-union-default-graph`
-/// feature switches [`crate::PodStore`] reads to [`wrap_for_view`], which leaves it alone.
+/// [`wrap_for_view_opt_in`] and `PodStore` reads interpret this IRI. With the
+/// `legacy-union-default-graph` feature, reads without it use the union-always rule of
+/// [`wrap_for_view`], which itself leaves the IRI alone.
 pub const UNION_DEFAULT_GRAPH_IRI: &str = "http://www.w3.org/ns/solid/sparql#union-default-graph";
 
 /// Only an exact `FROM` match opts in. In that case apply any `FROM NAMED` restriction
@@ -255,9 +257,11 @@ fn filter_graph_patterns(
 
 /// sq-gq28y (issue #1546). The **spec-conformant default** read-path rewrite: the
 /// *Access-Controlled SPARQL Query over a Solid Pod* Editor's Draft empty-default +
-/// explicit-union semantics, layered on top of [`wrap_for_view`]. This is the rewrite
-/// [`crate::PodStore::query_as`] uses by default (the `legacy-union-default-graph` feature
-/// swaps it back to [`wrap_for_view`] for a union-always escape hatch).
+/// explicit-union semantics. This helper renders the rewrite as text.
+/// [`crate::PodStore::query_as`] executes the algebra directly by default so
+/// subquery modifiers, shared blank nodes and empty projections survive. With the opt-in,
+/// `COUNT(DISTINCT *)` in this text also counts the added graph variables, and a
+/// `SELECT *` without variables shows them.
 ///
 /// With [`UNION_DEFAULT_GRAPH_IRI`] in `FROM`, default-graph patterns range over all
 /// readable graphs. Other `FROM` clauses add nothing. Without `FROM NAMED`, `GRAPH`
@@ -295,26 +299,71 @@ fn filter_graph_patterns(
 /// assert!(!opted.contains(UNION_DEFAULT_GRAPH_IRI));
 /// ```
 pub fn wrap_for_view_opt_in(sparql: &str) -> Result<String, String> {
-    let (mut q, versions) = sparq_engine::parse_versioned_query(SparqlParser::new(), sparql).map_err(|e| e.to_string())?;
-    if take_union_default_opt_in(&mut q)? {
-        wrap_query(&mut q, sparql);
-    }
-    serialize_with_versions(q, versions)
+    Rewrite::OptIn.render(sparql)
 }
 
-// Query Display omits VERSION metadata. Validate labels before emitting
-// the retained announcements, so unknown text cannot enter the serialized prologue.
-fn serialize_with_versions(query: Query, versions: Vec<String>) -> Result<String, String> {
-    let prepared = sparq_engine::PreparedQuery::from_query_with_versions(query, versions)?;
-    let announcements = prepared.versions().iter()
-        .map(|label| format!("VERSION \"{label}\"\n")).collect::<String>();
-    Ok(format!("{announcements}{}", prepared.query()))
+pub(crate) enum Rewrite<'a> {
+    /// Always wrap default patterns, enforcing visibility through FROM NAMED.
+    Named(&'a [NamedNode]),
+    /// Always wrap default patterns under a view (legacy).
+    Union,
+    /// Wrap only when the client requests the union under a view.
+    OptIn,
+    /// Always wrap, and read an explicit request for the union as [`Self::OptIn`] does.
+    #[cfg(feature = "legacy-union-default-graph")]
+    UnionOrOptIn,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Output {
+    Algebra,
+    Text,
+}
+
+impl Rewrite<'_> {
+    pub(crate) fn prepare(self, sparql: &str) -> Result<PreparedQuery, String> {
+        Ok(self.transform(sparql, Output::Algebra)?.optimize())
+    }
+
+    // Only the public text helpers print the transformed algebra. Query Display
+    // omits the validated VERSION labels and cannot express an empty projection.
+    fn render(self, sparql: &str) -> Result<String, String> {
+        let prepared = self.transform(sparql, Output::Text)?;
+        let announcements = prepared
+            .versions()
+            .iter()
+            .map(|label| format!("VERSION \"{label}\"\n"))
+            .collect::<String>();
+        Ok(format!("{announcements}{}", prepared.query()))
+    }
+
+    fn transform(self, sparql: &str, output: Output) -> Result<PreparedQuery, String> {
+        let (mut q, versions) = sparq_engine::parse_versioned_query(SparqlParser::new(), sparql)
+            .map_err(|e| e.to_string())?;
+        let wrap = match self {
+            Self::Named(allowed) => {
+                restrict_dataset(&mut q, allowed);
+                true
+            }
+            Self::Union => true,
+            Self::OptIn => take_union_default_opt_in(&mut q)?,
+            #[cfg(feature = "legacy-union-default-graph")]
+            Self::UnionOrOptIn => {
+                take_union_default_opt_in(&mut q)?;
+                true
+            }
+        };
+        if wrap {
+            wrap_query(&mut q, sparql, output);
+        }
+        PreparedQuery::from_query_with_versions(q, versions)
+    }
 }
 
 /// Apply the per-pattern GRAPH wrap to a parsed query, with a graph-variable prefix
 /// that cannot collide with any user variable: lengthen until it appears nowhere in
 /// the original query text.
-fn wrap_query(q: &mut Query, original: &str) {
+fn wrap_query(q: &mut Query, original: &str, output: Output) {
     let pattern = match q {
         Query::Select { pattern, .. }
         | Query::Construct { pattern, .. }
@@ -325,11 +374,12 @@ fn wrap_query(q: &mut Query, original: &str) {
     while original.contains(&prefix) {
         prefix.push('x');
     }
-    let mut fresh = Fresh { prefix, n: 0 };
+    let mut fresh = Fresh { prefix, n: 0, output };
     wrap_in_graph(pattern, &mut fresh, false);
 }
 
 struct Fresh {
+    output: Output,
     prefix: String,
     n: usize,
 }
@@ -338,6 +388,22 @@ fn fresh_graph_var(fresh: &mut Fresh) -> NamedNodePattern {
     let v = Variable::new_unchecked(format!("{}{}", fresh.prefix, fresh.n));
     fresh.n += 1;
     NamedNodePattern::Variable(v)
+}
+
+/// The most `GRAPH` patterns joined in one chain.
+const LONGEST_CHAIN: usize = 255;
+
+/// Joins the wrapped patterns of one BGP to the left, in the order they were written.
+/// The engine runs these joins in the shape it gets, so a chain keeps each pattern next to
+/// the ones that share its variables. Longer BGPs become a balanced tree of such chains.
+fn join_wrapped(patterns: &mut impl Iterator<Item = GraphPattern>, len: usize) -> GraphPattern {
+    let join = |left, right| GraphPattern::Join { left: Box::new(left), right: Box::new(right) };
+    if len <= LONGEST_CHAIN {
+        return patterns.take(len).reduce(join).expect("non-empty BGP");
+    }
+    let mid = len.div_ceil(2);
+    let left = join_wrapped(patterns, mid);
+    join(left, join_wrapped(patterns, len - mid))
 }
 
 /// Recursively wrap default-graph-scoped triple/path patterns in `GRAPH ?fresh { … }`.
@@ -351,21 +417,12 @@ fn wrap_in_graph(p: &mut GraphPattern, fresh: &mut Fresh, in_graph: bool) {
             }
             // one GRAPH scope PER TRIPLE pattern: a join above the graph operator, so a
             // BGP may join triples from different documents (union-default semantics)
-            let triples = std::mem::take(patterns);
-            let mut acc: Option<GraphPattern> = None;
-            for t in triples {
-                let wrapped = GraphPattern::Graph {
-                    name: fresh_graph_var(fresh),
-                    inner: Box::new(GraphPattern::Bgp { patterns: vec![t] }),
-                };
-                acc = Some(match acc {
-                    None => wrapped,
-                    Some(left) => {
-                        GraphPattern::Join { left: Box::new(left), right: Box::new(wrapped) }
-                    }
-                });
-            }
-            *p = acc.expect("non-empty");
+            let len = patterns.len();
+            let mut wrapped = std::mem::take(patterns).into_iter().map(|t| GraphPattern::Graph {
+                name: fresh_graph_var(fresh),
+                inner: Box::new(GraphPattern::Bgp { patterns: vec![t] }),
+            });
+            *p = join_wrapped(&mut wrapped, len);
         }
         GraphPattern::Path { .. } => {
             if in_graph {
@@ -388,6 +445,27 @@ fn wrap_in_graph(p: &mut GraphPattern, fresh: &mut Fresh, in_graph: bool) {
         GraphPattern::LeftJoin { left, right, .. } => {
             wrap_in_graph(left, fresh, in_graph);
             wrap_in_graph(right, fresh, in_graph);
+        }
+        GraphPattern::Group { inner, aggregates, .. }
+            if !in_graph && fresh.output == Output::Algebra && aggregates.iter().any(|(_, a)| {
+                matches!(a, AggregateExpression::CountSolutions { distinct: true })
+            }) =>
+        {
+            // COUNT(DISTINCT *) compares entire mappings BEFORE the SELECT
+            // projection. Keep its original scope, including zero variables.
+            // A text rewrite cannot express that zero-column projection.
+            let mut variables = Vec::new();
+            inner.on_in_scope_variable(|v| variables.push(v.clone()));
+            variables.sort_unstable();
+            variables.dedup();
+            let before = fresh.n;
+            wrap_in_graph(inner, fresh, false);
+            if fresh.n != before {
+                **inner = GraphPattern::Project {
+                    inner: Box::new(std::mem::take(inner.as_mut())),
+                    variables,
+                };
+            }
         }
         GraphPattern::Filter { inner, .. }
         | GraphPattern::Extend { inner, .. }

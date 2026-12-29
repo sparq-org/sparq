@@ -1,15 +1,9 @@
 // AUTHORED-BY Claude Opus 4.8
 //! RDF content-type handling for the LDP path.
 //!
-//! M1 supports the two RDF formats the production server allows: **Turtle** and **JSON-LD** (the
-//! house rule — `oxttl` for Turtle, `oxjsonld` for JSON-LD, per the spike §4). This module classifies
-//! a media type and validates that a body parses as RDF in that format, returning the parsed quad
-//! count (proof the body is well-formed RDF) without retaining the graph — the slice stores bytes
-//! verbatim and lets SPARQ be authoritative for the triples.
+//! Validate and negotiate RDF representations. Turtle uses `oxttl`. JSON-LD uses
+//! `sparq-jsonld` with remote loading disabled and a local expanded-form writer.
 //!
-//! M2: content negotiation (an `Accept`-driven serialisation choice) + re-serialisation between the
-//! two RDF formats now land here ([`negotiate_accept`] + [`serialize_triples`]). The JSON-LD
-//! `noRemoteContextLoader` SSRF posture (oxjsonld is local-only by construction) ports favourably.
 //! The Solid read path is hardened via [`negotiate_accept_with_profile`]: q-values, the JSON-LD
 //! `profile` parameter (expanded vs compacted, surfaced in [`NegotiatedFormat`]), and an `Accept`
 //! naming no producible type degrading to `text/turtle` (the Solid default) instead of a 406.
@@ -25,7 +19,6 @@
 
 use std::collections::HashMap;
 
-use oxjsonld::{JsonLdParser, JsonLdSerializer};
 use oxrdf::{BlankNode, GraphNameRef, NamedOrBlankNode, QuadRef, Term, Triple};
 use oxttl::{
     NQuadsParser, NQuadsSerializer, NTriplesParser, NTriplesSerializer, TurtleParser,
@@ -198,28 +191,28 @@ pub fn parse_to_triples(
             Ok(triples)
         }
         RdfFormat::JsonLd => {
-            // oxjsonld recurses once per nesting level and once per link of a chain of term
-            // definitions, so bound both first: an over-deep body is a 400 here instead of a
-            // stack overflow, which would abort a native process and leave a wasm instance
-            // (every pod it hosts) unusable. The check is iterative. It also bounds the memory and work
-            // that the document takes to expand, all of which oxjsonld holds before it yields a quad.
+            // Check recursion and expansion work before parsing, including on wasm.
             sparq_jsonld::untrusted::check_untrusted_jsonld_with_base(body, base_iri.len())
                 .map_err(|e| ServerError::BadRequest(format!("invalid JSON-LD: {e}")))?;
-            // oxjsonld is local-only by construction (no remote context loader) — the SSRF-safe
-            // posture the production server enforces explicitly is the default here.
-            let parser = JsonLdParser::new()
-                .with_base_iri(base_iri)
-                .map_err(|e| ServerError::BadRequest(format!("invalid base IRI: {e}")))?;
-            let mut triples = Vec::new();
-            for quad in sparq_jsonld::untrusted::limited(body.len(), parser.for_slice(body)) {
-                let q =
-                    quad.map_err(|e| ServerError::BadRequest(format!("invalid JSON-LD: {e}")))?;
-                // A resource is a single (default) graph; ignore any named-graph quads.
-                if q.graph_name == oxrdf::GraphName::DefaultGraph {
-                    triples.push(Triple::new(q.subject, q.predicate, q.object));
-                }
-            }
-            Ok(triples)
+            // The processor would keep the last of two equal keys. A rule that silently lost its
+            // `acl:origin` that way would apply more widely than its author wrote.
+            sparq_jsonld::untrusted::check_unique_keys(body)
+                .map_err(|e| ServerError::BadRequest(format!("invalid JSON-LD: {e}")))?;
+            let text = std::str::from_utf8(body)
+                .map_err(|e| ServerError::BadRequest(format!("invalid JSON-LD: {e}")))?;
+            let quads = sparq_jsonld::quads::to_quads(
+                text,
+                Some(base_iri),
+                &sparq_jsonld::NoopLoader,
+                sparq_jsonld::to_rdf::ToRdfLimits::for_input_len(text.len()),
+            )
+            .map_err(|e| ServerError::BadRequest(format!("invalid JSON-LD: {e}")))?;
+            // An LDP resource contains only its default graph.
+            Ok(quads
+                .into_iter()
+                .filter(|q| q.graph_name.is_default_graph())
+                .map(Triple::from)
+                .collect())
         }
         RdfFormat::NTriples => {
             // N-Triples has no relative IRIs, so there is no base to resolve against.
@@ -264,21 +257,7 @@ pub fn serialize_triples(format: RdfFormat, triples: &[Triple]) -> Result<Vec<u8
             ser.finish()
                 .map_err(|e| ServerError::Storage(format!("turtle serialise: {e}")))
         }
-        RdfFormat::JsonLd => {
-            let mut ser = JsonLdSerializer::new().for_writer(Vec::new());
-            for t in triples {
-                let q = QuadRef::new(
-                    t.subject.as_ref(),
-                    t.predicate.as_ref(),
-                    t.object.as_ref(),
-                    GraphNameRef::DefaultGraph,
-                );
-                ser.serialize_quad(q)
-                    .map_err(|e| ServerError::Storage(format!("json-ld serialise: {e}")))?;
-            }
-            ser.finish()
-                .map_err(|e| ServerError::Storage(format!("json-ld serialise: {e}")))
-        }
+        RdfFormat::JsonLd => write_jsonld(triples),
         RdfFormat::NTriples => {
             let mut ser = NTriplesSerializer::new().for_writer(Vec::new());
             for t in triples {
@@ -303,6 +282,92 @@ pub fn serialize_triples(format: RdfFormat, triples: &[Triple]) -> Result<Vec<u8
             Ok(ser.finish())
         }
     }
+}
+
+// Group adjacent values. Start a new node object on a repeated property
+// so a reader never has to resolve duplicate JSON keys.
+fn write_jsonld(triples: &[Triple]) -> Result<Vec<u8>, ServerError> {
+    use sparq_jsonld::json::write_string;
+
+    let mut out = String::from("[");
+    let mut seen = std::collections::HashSet::new();
+    for node in triples.chunk_by(|a, b| a.subject == b.subject) {
+        seen.clear();
+        for values in node.chunk_by(|a, b| a.predicate == b.predicate) {
+            let predicate = values[0].predicate.as_str();
+            if seen.contains(predicate) {
+                seen.clear();
+            }
+            if seen.is_empty() {
+                if out.len() > 1 {
+                    out.push_str("},");
+                }
+                out.push_str(r#"{"@id":"#);
+                match &node[0].subject {
+                    NamedOrBlankNode::NamedNode(n) => write_string(n.as_str(), &mut out),
+                    NamedOrBlankNode::BlankNode(b) => write_string(&b.to_string(), &mut out),
+                }
+            }
+            seen.insert(predicate);
+            out.push(',');
+            write_string(predicate, &mut out);
+            out.push_str(":[");
+            for (index, triple) in values.iter().enumerate() {
+                if index != 0 {
+                    out.push(',');
+                }
+                write_object(&triple.object, &mut out)?;
+            }
+            out.push(']');
+        }
+    }
+    if !triples.is_empty() {
+        out.push('}');
+    }
+    out.push(']');
+    Ok(out.into_bytes())
+}
+
+fn write_object(object: &Term, out: &mut String) -> Result<(), ServerError> {
+    use sparq_jsonld::json::write_string;
+
+    out.push('{');
+    match object {
+        Term::NamedNode(n) => {
+            out.push_str(r#""@id":"#);
+            write_string(n.as_str(), out);
+        }
+        Term::BlankNode(b) => {
+            out.push_str(r#""@id":"#);
+            write_string(&b.to_string(), out);
+        }
+        Term::Literal(lit) => {
+            if let Some(lang) = lit.language() {
+                out.push_str(r#""@language":"#);
+                write_string(lang, out);
+                if let Some(dir) = lit.direction() {
+                    out.push_str(match dir {
+                        oxrdf::BaseDirection::Ltr => r#","@direction":"ltr""#,
+                        oxrdf::BaseDirection::Rtl => r#","@direction":"rtl""#,
+                    });
+                }
+                out.push(',');
+            } else if lit.datatype() != oxrdf::vocab::xsd::STRING {
+                out.push_str(r#""@type":"#);
+                write_string(lit.datatype().as_str(), out);
+                out.push(',');
+            }
+            out.push_str(r#""@value":"#);
+            write_string(lit.value(), out);
+        }
+        Term::Triple(_) => {
+            return Err(ServerError::Storage(
+                "json-ld serialise: JSON-LD does not support RDF 1.2 yet".into(),
+            ))
+        }
+    }
+    out.push('}');
+    Ok(())
 }
 
 /// Serialise a triple set into the negotiated format AND document form, returning the bytes.
@@ -429,13 +494,14 @@ pub enum JsonLdProfileParam {
 }
 
 impl JsonLdProfileParam {
-    /// The canonical profile IRI (the JSON-LD 1.1 IANA registration), via
-    /// [`oxjsonld::JsonLdProfile::iri`] so the spelling stays pinned to the vendored JSON-LD
-    /// implementation. Used to echo the honoured profile back in the response `Content-Type`.
+    const EXPANDED: &'static str = "http://www.w3.org/ns/json-ld#expanded";
+    const COMPACTED: &'static str = "http://www.w3.org/ns/json-ld#compacted";
+
+    /// The canonical profile IRI echoed in the response `Content-Type`.
     pub fn iri(self) -> &'static str {
         match self {
-            Self::Expanded => oxjsonld::JsonLdProfile::Expanded.iri(),
-            Self::Compacted => oxjsonld::JsonLdProfile::Compacted.iri(),
+            Self::Expanded => Self::EXPANDED,
+            Self::Compacted => Self::COMPACTED,
         }
     }
 
@@ -444,17 +510,15 @@ impl JsonLdProfileParam {
     ///
     /// The value is a (usually quoted) whitespace-separated list of profile IRIs; the FIRST one
     /// that names an honoured form wins (client order = client preference). Unknown IRIs are
-    /// skipped. IRIs match the canonical registration exactly (IRIs are case-sensitive) — matched
-    /// via [`oxjsonld::JsonLdProfile::from_iri`] so the accepted spellings stay pinned to the
-    /// vendored JSON-LD implementation, not a hand-copied string.
+    /// skipped. Profile IRIs are case-sensitive.
     fn from_param_value(value: &str) -> Option<Self> {
         value
             .trim()
             .trim_matches('"')
             .split_ascii_whitespace()
-            .find_map(|iri| match oxjsonld::JsonLdProfile::from_iri(iri) {
-                Some(oxjsonld::JsonLdProfile::Expanded) => Some(Self::Expanded),
-                Some(oxjsonld::JsonLdProfile::Compacted) => Some(Self::Compacted),
+            .find_map(|iri| match iri {
+                Self::EXPANDED => Some(Self::Expanded),
+                Self::COMPACTED => Some(Self::Compacted),
                 _ => None,
             })
     }
@@ -1017,7 +1081,115 @@ mod tests {
     }
 
     #[test]
-    fn profile_iris_come_from_the_vendored_implementation() {
+    fn jsonld_writer_preserves_groups_and_escapes() {
+        use oxrdf::{BaseDirection, Literal, NamedNode};
+        let s = NamedNode::new("urn:s").unwrap();
+        let b = BlankNode::new("b").unwrap();
+        let p = NamedNode::new("urn:p").unwrap();
+        let q = NamedNode::new("urn:q").unwrap();
+        let triples = [
+            Triple::new(
+                s.clone(),
+                p.clone(),
+                Literal::new_simple_literal("\0\x08\x0c\x1b\n\r\t\"\\/ 🐝"),
+            ),
+            Triple::new(
+                s.clone(),
+                p.clone(),
+                Literal::new_language_tagged_literal("a", "FR").unwrap(),
+            ),
+            Triple::new(s.clone(), q.clone(), b.clone()),
+            Triple::new(
+                s.clone(),
+                p.clone(),
+                Literal::new_typed_literal("01", oxrdf::vocab::xsd::INTEGER),
+            ),
+            Triple::new(s.clone(), q, s.clone()),
+            Triple::new(
+                b.clone(),
+                p.clone(),
+                Literal::new_directional_language_tagged_literal("אב", "he", BaseDirection::Rtl)
+                    .unwrap(),
+            ),
+            Triple::new(
+                b,
+                p.clone(),
+                Literal::new_directional_language_tagged_literal("xy", "en", BaseDirection::Ltr)
+                    .unwrap(),
+            ),
+            Triple::new(s.clone(), p, s),
+        ];
+        let expected = concat!(
+            r#"[{"@id":"urn:s","urn:p":[{"@value":"\u0000\b\f\u001b\n\r\t\"\\/ 🐝"},"#,
+            r#"{"@language":"fr","@value":"a"}],"urn:q":[{"@id":"_:b"}]},"#,
+            r#"{"@id":"urn:s","urn:p":[{"@type":"http://www.w3.org/2001/XMLSchema#integer","@value":"01"}],"urn:q":[{"@id":"urn:s"}]},"#,
+            r#"{"@id":"_:b","urn:p":[{"@language":"he","@direction":"rtl","@value":"אב"},"#,
+            r#"{"@language":"en","@direction":"ltr","@value":"xy"}]},"#,
+            r#"{"@id":"urn:s","urn:p":[{"@id":"urn:s"}]}]"#
+        );
+        assert_eq!(serialize_triples(RdfFormat::JsonLd, &[]).unwrap(), b"[]");
+        assert_eq!(
+            serialize_triples(RdfFormat::JsonLd, &triples).unwrap(),
+            expected.as_bytes()
+        );
+    }
+
+    #[test]
+    fn jsonld_with_a_repeated_key_is_refused() {
+        let parse = |body: &str| {
+            parse_to_triples(RdfFormat::JsonLd, body.as_bytes(), "https://pod.example/.acl")
+        };
+        let rule = |second: &str| {
+            format!(
+                r##"{{"@id":"#r","http://www.w3.org/ns/auth/acl#origin":{{"@id":"https://a.example"}},
+                "{second}":"https://b.example"}}"##
+            )
+        };
+        assert!(parse(&rule("http://www.w3.org/ns/auth/acl#origin")).is_err());
+        assert!(parse(&rule(r"http://www.w3.org/ns/auth/acl#\u006frigin")).is_err());
+        assert_eq!(parse(&rule("urn:other")).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn jsonld_writer_refuses_triple_terms() {
+        let triples = parse_to_triples(
+            RdfFormat::Turtle,
+            b"<urn:s> <urn:p> <<( <urn:s> <urn:p> <urn:o> )>> .",
+            IRI,
+        )
+        .unwrap();
+        let err = serialize_triples(RdfFormat::JsonLd, &triples).unwrap_err();
+        assert!(
+            matches!(err, ServerError::Storage(msg) if msg == "json-ld serialise: JSON-LD does not support RDF 1.2 yet")
+        );
+    }
+
+    #[test]
+    fn jsonld_default_graph_order_is_stable_after_labelling() {
+        let text = br#"[{"@id":"","urn:q":{"urn:z":"a"},"urn:r":{"urn:z":"b"}},
+                         {"@id":"urn:g","@graph":[{"urn:z":"other"}]}]"#;
+        for _ in 0..2 {
+            let mut triples = parse_to_triples(RdfFormat::JsonLd, text, IRI).unwrap();
+            label_blank_nodes_by_position(&mut triples);
+            assert_eq!(
+                serialize_triples(RdfFormat::JsonLd, &triples).unwrap(),
+                concat!(
+                    r#"[{"@id":"_:b0","urn:z":[{"@value":"a"}]},"#,
+                    r#"{"@id":"https://pod.example/alice/data","urn:q":[{"@id":"_:b0"}]},"#,
+                    r#"{"@id":"_:b1","urn:z":[{"@value":"b"}]},"#,
+                    r#"{"@id":"https://pod.example/alice/data","urn:r":[{"@id":"_:b1"}]}]"#
+                )
+                .as_bytes()
+            );
+        }
+        let err = parse_to_triples(RdfFormat::JsonLd, b"\xff", IRI).unwrap_err();
+        assert!(
+            matches!(err, ServerError::BadRequest(msg) if msg.starts_with("invalid JSON-LD: "))
+        );
+    }
+
+    #[test]
+    fn profile_iris_match_the_registration() {
         assert_eq!(
             JsonLdProfileParam::Expanded.iri(),
             "http://www.w3.org/ns/json-ld#expanded"

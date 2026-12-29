@@ -3,7 +3,7 @@ use crate::request::VC;
 use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Term, Triple, vocab::rdf};
 use sha2::{Digest as _, Sha256};
 use sparq_core::Graph;
-use sparq_proved_evaluator_model::authenticated_rdf as auth;
+use sparq_proved_evaluator_model::{authenticated_rdf as auth, v3::CanonicalResult};
 use sparq_zk::vc_bridge_sd::{SdCryptosuite, SdPresentation, verify_disclosed_proof};
 use sparq_zk_query::credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS, credential_graph};
 
@@ -11,10 +11,7 @@ const SELECTIVE_IRI: &str = "urn:sparq:vcq:method:selective-disclosure:v1";
 pub(crate) const ISSUER: &str = "https://www.w3.org/2018/credentials#issuer";
 
 pub(crate) fn parse(text: &str) -> Outcome<Vec<Triple>> {
-    oxttl::NTriplesParser::new()
-        .for_slice(text.as_bytes())
-        .collect::<Result<_, _>>()
-        .map_err(|_| Rejection::Credential)
+    sparq_canon::parse_ntriples(text).map_err(|_| Rejection::Credential)
 }
 
 fn named(iri: &str) -> Outcome<NamedNode> {
@@ -82,12 +79,11 @@ pub fn sign_vc_jwt(
     method: &str,
     key: &p256::ecdsa::SigningKey,
 ) -> Outcome<SignedCredential> {
-    use p256::ecdsa::{Signature, signature::Signer};
     named(method)?;
     let header = serde_json::json!({"alg": "ES256", "typ": "vc+jwt", "kid": method});
     let proof_config = URL_SAFE_NO_PAD.encode(header.to_string());
     let document = URL_SAFE_NO_PAD.encode(payload);
-    let signature: Signature = key.sign(format!("{proof_config}.{document}").as_bytes());
+    let signature = crate::es256::sign(key, format!("{proof_config}.{document}").as_bytes());
     Ok(SignedCredential {
         document,
         proof_config,
@@ -101,11 +97,10 @@ pub fn sign_p256(
     method: &str,
     key: &p256::ecdsa::SigningKey,
 ) -> Outcome<SignedCredential> {
-    use p256::ecdsa::{Signature, signature::Signer};
     let config = configuration(method, sparq_vc::ECDSA_RDFC_2019, None)?;
     let data =
         sparq_vc::rdfc_hash_data::<Sha256>(doc, &config).map_err(|_| Rejection::Credential)?;
-    let sig: Signature = key.sign(&data);
+    let sig = crate::es256::sign(key, &data);
     split(doc, &config, sig.to_bytes().to_vec())
 }
 
@@ -397,53 +392,29 @@ fn answer(req: &Request, digest: Digest, documents: Vec<Document>) -> Outcome<An
         .map_err(|_| Rejection::UnsupportedQuery)?;
     // SPARQL 1.2: an ill-typed boolean or number has no effective boolean value.
     let budget = sparq_engine::QueryBudget {
+        canonical_answers: true,
         ebv_semantics: Some(auth::EBV_SEMANTICS),
         ..Default::default()
     };
-    if matches!(query, spargebra::Query::Ask { .. }) {
-        Ok(Answer::Ask(
+    match query {
+        spargebra::Query::Ask { .. } => Ok(Answer::Ask(
             sparq_engine::ask_with_budget(&dataset, &req.query, &budget)
                 .map_err(|_| Rejection::UnsupportedQuery)?,
-        ))
-    } else {
-        let result = sparq_engine::query_with_budget(&dataset, &req.query, &budget)
-            .map_err(|_| Rejection::UnsupportedQuery)?;
-        let mut rows = result.rows;
-        rows.sort_by_cached_key(|row| row_key(row));
-        Ok(Answer::Select {
-            variables: result.vars.iter().map(|v| v.as_str().to_owned()).collect(),
-            rows: rows
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|t| t.as_ref().map(ToString::to_string))
-                        .collect()
-                })
-                .collect(),
-        })
+        )),
+        spargebra::Query::Select { pattern, .. } => {
+            let table = sparq_engine::query_with_budget(&dataset, &req.query, &budget)
+                .map_err(|_| Rejection::UnsupportedQuery)?;
+            match auth::canonical_select(table, &pattern, &Default::default())
+                .map_err(|_| Rejection::Capacity)?
+            {
+                CanonicalResult::Select {
+                    variables, rows, ..
+                } => Ok(Answer::Select { variables, rows }),
+                _ => unreachable!("canonical_select always returns a table"),
+            }
+        }
+        _ => Err(Rejection::UnsupportedQuery),
     }
-}
-
-/// The canonical row order: cells in projection order, unbound first, then
-/// blank nodes, IRIs, literals and triple terms, each kind by its N-Triples
-/// text. Blank nodes compare equal until the whole row ties, and then by label.
-fn row_key(row: &[Option<Term>]) -> (Vec<(u8, String)>, Vec<Option<String>>) {
-    let label = |cell: &Option<Term>| match cell {
-        Some(Term::BlankNode(node)) => Some(node.as_str().to_owned()),
-        _ => None,
-    };
-    let term = |cell: &Option<Term>| match cell {
-        None => (0, String::new()),
-        Some(Term::BlankNode(_)) => (1, String::new()),
-        Some(iri @ Term::NamedNode(_)) => (2, iri.to_string()),
-        Some(literal @ Term::Literal(_)) => (3, literal.to_string()),
-        // Admitted credentials hold no triple terms, so no row does either.
-        Some(triple @ Term::Triple(_)) => (4, triple.to_string()),
-    };
-    (
-        row.iter().map(term).collect(),
-        row.iter().map(label).collect(),
-    )
 }
 
 type Derived = (SignedCredential, VerifiedView);
@@ -646,6 +617,7 @@ impl ProofMethod for Reevaluation {
         };
         let (result, commitment) = evaluate(req, digest, &disclosed.dataset, *self)?;
         Ok(Evidence {
+            conditions: Vec::new(),
             result,
             commitment,
             proof: serde_json::to_vec(&disclosed).map_err(|_| Rejection::Malformed)?,
@@ -706,7 +678,7 @@ mod tests {
         for i in 0..ordered.len() {
             for j in 0..ordered.len() {
                 assert_eq!(
-                    row_key(&ordered[i]).cmp(&row_key(&ordered[j])),
+                    sparq_engine::canonical::row_order(&ordered[i], &ordered[j], None),
                     i.cmp(&j),
                     "{i} {j}"
                 );

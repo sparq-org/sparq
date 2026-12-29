@@ -173,6 +173,15 @@ assert sys.path == before, sys.path
         output = self.run_link("coverage-presence", "--check", expected=1)
         self.assertIn("0 tests < floor 1", output)
 
+    def test_symlinked_unsafe_gate_reads_the_invoking_tree(self):
+        register = self.local / "compliance/memsafety/unsafe-register.md"
+        register.parent.mkdir(parents=True)
+        register.write_text("Site | Kind\n---|---\n`crates/sample/lib.rs first fn` | unsafe fn\n")
+        crate = self.local / "crates/sample"
+        crate.mkdir(parents=True)
+        (crate / "lib.rs").write_text("unsafe fn first() {}\n")
+        self.assertIn("register total = 1, live total = 1", self.run_link("unsafe-gate", "--check"))
+
     def test_symlinked_gates_write_only_to_the_invoking_tree(self):
         (self.local / "crates").mkdir()
         summary = self.local / "summary.json"
@@ -187,7 +196,6 @@ assert sys.path == before, sys.path
             ("coverage-presence", "coverage-presence.json", ["--seed"]),
             ("coverage-gate", "coverage-floor.json", ["--seed", summary]),
             ("mutants-gate", "mutants-baseline.json", ["--seed", shard / "outcomes.json"]),
-            ("unsafe-gate", "unsafe-snapshot.json", ["--seed"]),
             ("perf-gate", "perf-baseline.json", ["--update-baseline", current]),
         ]:
             with self.subTest(gate=gate):

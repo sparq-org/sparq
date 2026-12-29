@@ -1,3 +1,4 @@
+use p256::elliptic_curve::Generate;
 use rand_core::{OsRng, RngCore};
 use sparq_zk_answers::*;
 use sparq_zk_query::{
@@ -77,7 +78,7 @@ pub fn now() -> u64 {
 }
 
 pub fn bank() -> (Wallet, Vec<IssuerKey>) {
-    bank_with_p256(&p256::ecdsa::SigningKey::random(&mut OsRng))
+    bank_with_p256(&p256::ecdsa::SigningKey::generate())
 }
 
 pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey>) {
@@ -89,12 +90,17 @@ pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey
     let mldsa = sparq_vc::MlDsa44SigningKey::generate();
     let merkle = ed25519_dalek::SigningKey::generate(&mut OsRng);
     let bbs_di = sparq_zkrdf::bbs::SecretKey::generate();
-    let sd = p256::ecdsa::SigningKey::random(&mut OsRng);
+    let sd = p256::ecdsa::SigningKey::generate();
     let bbs = sparq_zkrdf::bbs::SecretKey::generate();
     let schnorr = sparq_zk::sig::SecretKey::generate().unwrap();
     let config = sparq_merkle_suite::configuration(
         sparq_merkle_suite::poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
         &oxrdf::NamedNode::new_unchecked("urn:bank:sn"),
+        None,
+    );
+    let indexed_config = sparq_merkle_suite::configuration(
+        sparq_merkle_suite::indexed::NAME,
+        &oxrdf::NamedNode::new_unchecked("urn:bank:pos"),
         None,
     );
     let mut seed = [0; 32];
@@ -110,6 +116,7 @@ pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey
         .to_nquads();
     let wallet = Wallet {
         columns: Vec::new(),
+        allow_conditions: false,
         vc_jwt: Vec::new(),
         ed25519: vec![ed_credential],
         mldsa44: vec![sign_mldsa44(&doc, "urn:bank:ml", &mldsa).unwrap()],
@@ -135,10 +142,22 @@ pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey
             issuer_index: 0,
             issuer_siblings: vec![],
         }],
+        indexed: vec![Credential {
+            credential: sparq_merkle_suite::indexed::issue_deterministic(
+                DOCUMENT,
+                &indexed_config,
+                &schnorr,
+                &seed,
+            )
+            .unwrap(),
+            issuer: schnorr.public_key(),
+            issuer_index: 0,
+            issuer_siblings: vec![],
+        }],
     };
     let compressed = |key: &p256::ecdsa::SigningKey| {
         key.verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .try_into()
             .unwrap()
@@ -154,6 +173,7 @@ pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey
             key("urn:bank:ed", Key::Ed25519(ed.verifying_key().to_bytes())),
             key("urn:bank:sd", Key::P256(compressed(&sd))),
             key("urn:bank:sn", Key::Schnorr(schnorr.public_key())),
+            key("urn:bank:pos", Key::IndexedSchnorr(schnorr.public_key())),
             key("urn:bank:bbs", Key::Bbs(bbs.public_key())),
             key("urn:bank:ec", Key::P256Rdfc(compressed(ecdsa))),
             key(
@@ -194,11 +214,20 @@ pub fn request(query: &str, keys: &[IssuerKey], methods: &[&dyn ProofMethod]) ->
     }
 }
 
+/// Presence needs a positive ASK, so only the positive query is offered it.
+pub fn indexed_profile(q: &str) -> OpeningProfile {
+    OpeningProfile::Indexed {
+        run: 1,
+        presence: q == POSITIVE,
+    }
+}
+
 pub fn compiler(root: &Path, crs: &Path) -> Compiler {
     let mut allowed = BucketPolicy::default();
     for q in [Q1, POSITIVE, AMOUNTS] {
         let plan = sparq_zk_query::lower::lower(q, BOUNDS).unwrap();
         allowed.allow_plan(&plan);
+        allowed.allow_plan(&plan.clone().with_opening_profile(indexed_profile(q)));
         allowed.allow_plan(&plan.with_opening_profile(OpeningProfile::EcdsaRdfc2019(BYTES)));
     }
     Compiler::new(root, Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk"))

@@ -14,13 +14,17 @@ thread_local! {
     static IMAGES: RefCell<Option<Images>> = const { RefCell::new(None) };
 }
 
+fn tracked_log(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|s| s.to_str()),
+        Some("wal.log" | "txn.log")
+    ) || (cfg!(feature = "log-shipping") && path.extension().is_some_and(|ext| ext == "seg"))
+}
+
 pub(super) fn synced(path: &Path) {
     IMAGES.with(|images| {
         if let Some(images) = images.borrow_mut().as_mut() {
-            if matches!(
-                path.file_name().and_then(|s| s.to_str()),
-                Some("wal.log" | "txn.log")
-            ) {
+            if tracked_log(path) {
                 images
                     .stable
                     .insert(path.to_path_buf(), std::fs::read(path).unwrap());
@@ -37,7 +41,7 @@ pub(super) fn start(root: &Path) {
             let entry = entry.unwrap();
             if entry.file_type().unwrap().is_dir() {
                 visit(&entry.path(), images);
-            } else if matches!(entry.file_name().to_str(), Some("wal.log" | "txn.log")) {
+            } else if tracked_log(&entry.path()) {
                 images
                     .stable
                     .insert(entry.path(), std::fs::read(entry.path()).unwrap());
@@ -72,7 +76,7 @@ pub(super) fn crash(root: &Path, mut seed: u64) {
             let entry = entry.unwrap();
             if entry.file_type().unwrap().is_dir() {
                 logs(&entry.path(), paths);
-            } else if matches!(entry.file_name().to_str(), Some("wal.log" | "txn.log")) {
+            } else if tracked_log(&entry.path()) {
                 paths.push(entry.path());
             }
         }
@@ -80,9 +84,29 @@ pub(super) fn crash(root: &Path, mut seed: u64) {
     let images = IMAGES.with(|state| state.borrow_mut().take().unwrap());
     let mut paths = Vec::new();
     logs(root, &mut paths);
+    // The seed advances per file, so a listing order would make the outcome depend on the filesystem.
+    paths.sort();
     for path in paths {
         let stable = images.stable.get(&path).map(Vec::as_slice).unwrap_or(&[]);
         let bytes = std::fs::read(&path).unwrap();
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        // A ship segment can tear at any byte, including within its header.
+        if path.extension().is_some_and(|ext| ext == "seg") {
+            let keep =
+                stable.len() + seed as usize % (bytes.len().saturating_sub(stable.len()) + 1);
+            std::fs::write(
+                path,
+                if keep <= bytes.len() {
+                    &bytes[..keep]
+                } else {
+                    stable
+                },
+            )
+            .unwrap();
+            continue;
+        }
         let mut boundaries = vec![stable.len()];
         let mut end = stable.len();
         while end + 12 <= bytes.len() {
@@ -92,9 +116,6 @@ pub(super) fn crash(root: &Path, mut seed: u64) {
                 boundaries.push(end);
             }
         }
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
         let keep = boundaries[seed as usize % boundaries.len()];
         let mut persisted = stable.to_vec();
         if keep > stable.len() {

@@ -170,7 +170,7 @@ ci.yml artifact-upload lines.
   pipeline through the sq-oy1f.41 cutover for free. Framed export in the GUI needs a frame
   document UX and has no consumer — non-goal until one exists.
 - **Benchmarking** — owned by sq-hmd7l.15 (jsonld-bench suite registered in
-  `bench/benchmarks.toml`, competitors jsonld.js + titanium-json-ld pre-registered). Not
+  `bench/benchmarks.d/`, competitors jsonld.js + titanium-json-ld pre-registered). Not
   duplicated here; the epic's perf angle rides sq-oy1f.36's measured oxjsonld-vs-native
   decision.
 - **A generic document-API processor surface in wasm** (jsonld.js-style

@@ -1,8 +1,9 @@
-<!-- sq-54zxy / #3212: design record only. No engine code ships with this file. -->
+<!-- sq-54zxy / #3212: design record. -->
 # A shared durable index for N instances of the Solid/LWS server (sq-54zxy)
 
-> **Status: DESIGN RECORD, proposed.** Nothing described in §6 to §8 is built. The issue
-> asks for research first and no code, and this record adds none.
+> **Status: DESIGN RECORD, partly built.** The first slice (§6.1 to §6.8) is built behind the
+> `log-shipping` feature of `sparq-core` and `sparq-lws-core`. The planned handover (§6.9) and
+> stages 2 and 3 (§7, §8) are not built.
 >
 > Issue: **#3212** · Blocks: phase P2b of **#7187** (list of P2b items in **#7190**) ·
 > Origin: **#1248** item 4 · Related: **#918** (backup, change stream, point-in-time

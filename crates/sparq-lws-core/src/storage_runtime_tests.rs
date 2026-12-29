@@ -1864,3 +1864,15 @@ fn format_backend_identity_is_checked_independently_of_url() {
     assert!(failure.to_string().contains("blob URL mismatch"));
     assert!(!failure.to_string().contains("private"));
 }
+
+#[cfg(feature = "log-shipping")]
+#[path = "shipping_tests.rs"]
+mod shipping_tests;
+
+#[cfg(not(feature = "log-shipping"))]
+#[test]
+fn shipping_settings_require_the_native_feature() {
+    for key in SHIPPING_SETTINGS {
+        assert!(config(&[(key, "1")]).unwrap_err().to_string().contains("log-shipping"));
+    }
+}

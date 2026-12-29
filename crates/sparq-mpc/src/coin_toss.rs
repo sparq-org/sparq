@@ -7,37 +7,33 @@
 //! sharing of the `vss` module, and each party adds the shares it received. The value is
 //! `r = r_1 + … + r_n`, and nobody ever computes it.
 //!
-//! This is not the coin of the `coin` module. That coin is a **public** challenge: it is
-//! committed to and then revealed. A mask must stay **secret**, so nothing about it is
-//! revealed here.
+//! ## What the parties commit to
 //!
-//! ## Why there is no commitment
-//!
-//! The design record describes a commit-then-open toss. A commitment stops a party from
-//! choosing its number after it has seen the others'. Here nobody sees the others': a
-//! corrupted party holds at most `t` shares of an honest contribution, and these are
-//! independent of it. An accepted sharing also fixes the contribution, because the honest
-//! receivers hold points of one polynomial. A separate commitment would add a value that
-//! must then be proved equal to the shared one.
+//! The coin in the `coin` module is a public challenge made by committing to seeds and
+//! revealing them. Here the numbers stay secret. Each owner commits to the pairwise
+//! evaluations of its sharing and privately sends each receiver its row and salts.
+//! Receivers broadcast verdicts in round two. For one to `t` complaints the owner
+//! publishes those rows and salts in a third round. Everyone checks the answers.
+//! An honest owner's complainants already know those rows. No separate commitment
+//! to the contribution is needed, since the accepted rows fix it.
 //!
 //! ## What each property rests on
 //!
-//! At most `t = ⌊(n − 1)/2⌋` parties are corrupted, and the channels are those of the `vss`
-//! module: private and authenticated between each two parties, with an authenticated
-//! broadcast and synchronous rounds. The numbers come from ChaCha20 generators seeded by the
-//! operating system, one for each party.
+//! At most `t = ⌊(n − 1)/2⌋` parties are corrupted. The rounds are synchronous with
+//! private authenticated channels and authenticated broadcast. Each party has its
+//! own ChaCha20 generator seeded by the operating system. Secrecy and consistency
+//! of checked sharing also rely on SHA-256 as a random oracle for hiding and binding.
 //!
-//! | Property | Holds against |
+//! | Property | Scope |
 //! |---|---|
-//! | A mask is uniform and secret from `t` parties | corrupted parties that deviate in the toss: `r` contains the number of an honest party, which is independent of all they see |
-//! | The shares of a mask, or of a holder's own input, are consistent | corrupted parties, including the one that shares |
-//! | A run that is cheated in the sharing step stops | corrupted parties; the abort names disputed pairs |
-//! | A nonzero mask is not zero | parties that follow the protocol; see below |
-//! | The shuffle permutes, and hides the permutation | parties that follow the protocol |
-//! | A run completes | parties that follow the protocol; any single party can stop it |
+//! | Mask secrecy | One honest contribution randomises the sum. The rows seen by `t` parties are independent of it and the other commitments hide their openings. |
+//! | Consistency | On acceptance, all honest receivers' shares lie on one polynomial even if the owner deviates. |
+//! | Sharing abort | A missing or wrongly sized commitment list, more than `t` complaints or a missing or invalid answer names the owner. Every receiver withholding its verdict is named too. |
+//! | Nonzero masks and a hidden permutation | These require parties to follow the protocol below. |
 //!
-//! With `n = 2` the threshold is `t = 0`. Every share then equals the secret, and nothing is
-//! hidden.
+//! One corrupted receiver can stop an honest owner's sharing by staying silent.
+//! Its complaint alone leads to a checked answer. With `n = 2`, the threshold is
+//! `t = 0`. Every share then equals the secret, and nothing is hidden.
 //!
 //! ## The nonzero test
 //!
@@ -186,8 +182,8 @@ impl TossParty {
 /// Toss `count` secret masks. `parties[i]` is the generator of party `i + 1`, and `wire(i)`
 /// carries the messages of the sharing that party `i` owns.
 ///
-/// The sharings are independent, so real parties run all of them in the same three rounds.
-/// One rejected sharing stops the toss.
+/// Independent sharings can run in the same two rounds, with a third round for
+/// answers to complaints. One rejected sharing stops the toss.
 pub(crate) fn toss<'w>(
     count: usize,
     parties: &mut [Box<dyn MpcRng>],
@@ -256,8 +252,8 @@ impl CoinTossRandomness {
         })
     }
 
-    /// `count` independent uniform secret masks from one toss. A batch takes the same three
-    /// rounds as a single mask.
+    /// `count` independent uniform secret masks from one toss. A batch takes two rounds
+    /// without complaints, just like a single mask.
     ///
     /// # Errors
     ///
@@ -270,9 +266,9 @@ impl CoinTossRandomness {
     /// One holder shares several of its own values in one checked sharing.
     ///
     /// If the check fails, all of them are rejected together with [`MpcError::Tampered`].
-    /// Its text gives the disputed pairs, and its `cheaters` only those parties that are
-    /// proved corrupted, given that at most `t` are. The number of values is limited as in
-    /// [`Self::shared_masks`].
+    /// The outside holder has no party number and is named only in the text when at
+    /// fault. `cheaters` lists receivers that withheld their verdict. The number of
+    /// values is limited as in [`Self::shared_masks`].
     pub fn share_own_inputs(&mut self, secrets: &[Fp]) -> Result<Vec<Vec<Share>>, MpcError> {
         let params = VssParams::new(self.n, secrets.len(), None)?;
         let owner = Owner::new(params, secrets, self.holder.as_mut())?;
@@ -426,8 +422,7 @@ impl DistributedRandomness for CoinTossRandomness {
 mod tests {
     use super::*;
     use crate::robust::reconstruct_strict;
-    use crate::vss::exact::{matrix, rank, subsets, Recorder, Scripted};
-    use crate::vss::Row;
+    use crate::vss::exact::{matrix, rank, subsets, Deviation, Recorder, Scripted};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -455,9 +450,9 @@ mod tests {
         }
     }
 
-    /// Exact secrecy of a mask: given everything that `t` parties receive and drew
-    /// themselves, `r` is uniform. For linear functions of uniform numbers that holds if and
-    /// only if `r` is not a combination of what they know.
+    /// Given the row coefficients and field draws of `t` parties, `r` is uniform
+    /// exactly when it is outside their linear span. This excludes salts and the
+    /// hashes of unopened pairs, whose hiding is computational.
     #[test]
     fn t_parties_learn_nothing_about_a_mask() {
         for n in 3..=5usize {
@@ -494,31 +489,29 @@ mod tests {
         }
     }
 
-    /// One party that shares its number inconsistently stops the whole toss, by name.
+    /// One party that shares its number wrongly stops the whole toss, and only it is named. If
+    /// it answers the complaint with the right row, the toss goes on with the same masks.
     #[test]
-    fn a_contribution_that_is_not_a_sharing_stops_the_toss() {
-        struct BadRow;
-        impl Wire for BadRow {
-            fn row(&mut self, to: u64, message: Row) -> Option<Row> {
-                (to != 3).then_some(message)
+    fn a_wrong_contribution_is_repaired_or_stops_the_toss_by_name() {
+        let toss_with = |deviation: Option<Deviation>| {
+            let mut source = CoinTossRandomness::new_seeded(5, 1).unwrap();
+            toss(2, &mut source.parties, &mut |i| match deviation {
+                Some(d) if i == 4 => Box::new(d),
+                _ => Box::new(IdealWire),
+            })
+        };
+        let honest = toss_with(None).unwrap();
+        assert_eq!(toss_with(Some(Deviation::NoRow(3))).unwrap(), honest);
+        assert_eq!(toss_with(Some(Deviation::Complaint(3))).unwrap(), honest);
+        for (deviation, name) in [
+            (Deviation::NoAnswer(3), 4),
+            (Deviation::WrongCommitment, 4),
+            (Deviation::NoVerdict(3), 3),
+        ] {
+            match toss_with(Some(deviation)).unwrap_err() {
+                MpcError::Tampered { cheaters, .. } => assert_eq!(cheaters, [name]),
+                other => panic!("expected Tampered, got {other:?}"),
             }
-        }
-        let mut source = CoinTossRandomness::new_seeded(5, 1).unwrap();
-        let err = toss(2, &mut source.parties, &mut |i| {
-            if i == 4 {
-                Box::new(BadRow)
-            } else {
-                Box::new(IdealWire)
-            }
-        })
-        .unwrap_err();
-        match err {
-            MpcError::Tampered { detail, cheaters } => {
-                assert!(detail.contains("sharing by party 4 rejected"), "{detail}");
-                assert!(detail.contains("{party 4, party 3}"), "{detail}");
-                assert!(cheaters.is_empty(), "one dispute does not name a culprit");
-            }
-            other => panic!("expected Tampered, got {other:?}"),
         }
     }
 

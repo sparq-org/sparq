@@ -133,8 +133,7 @@ GG_FUSEKI_PORT="${GG_FUSEKI_PORT:-$((FUSEKI_PORT + 1))}"
 GG_QUERIES="$ROOT/bench/geo/queries-geographica"
 GG_EXPECTED="$GG_QUERIES/expected-geographica.tsv"
 # Every pinned .rq stem: micro non-topological (q04/q05), spatial selections
-# (q07..q17) and the one LGD/GeoNames spatial join (q19 — typically an honest
-# ERROR(timeout) row on BOTH engines at the default cap; that IS the result).
+# (q07..q17) and the LGD/GeoNames spatial join (q19).
 GG_WORKLOADS="${GG_WORKLOADS:-q04_buffer_geonames q05_buffer_lgd q07_equals_lgd_line \
 q09_intersects_lgd_poly q12_crosses_lgd_line q13_within_geonames_poly \
 q14_within_geonames_pointbuffer q15_distance_geonames_point \
@@ -292,7 +291,7 @@ if want jena-geosparql; then
     FEATURE_CORPUS="$(BENCH_GEO="$BENCH_GEO" "$ROOT/bench/geo/gen.sh" 100000 feature)"
     FEATURE_TRIPLES="$(wc -l < "$FEATURE_CORPUS")"
     log "feature-corpus=$FEATURE_CORPUS ($FEATURE_TRIPLES triples; Jena indexed-radius variant)"
-    JENA_VER="jena-fuseki-geosparql-$FUSEKI_GEO_VERSION ($(java -version 2>&1 | head -1))"
+    JENA_VER="jena-fuseki-geosparql-$FUSEKI_GEO_VERSION ($(java -version 2>&1 | sed -n '1p'))"
     JENA_JAR_SHA="$(sha256sum "$FUSEKI_GEO_JAR" | cut -d' ' -f1)"
     log "starting $ENDPOINT (in-memory dataset, corpus loaded as N-Triples; readiness cap ${FUSEKI_READY_S}s)"
     if ! start_fuseki "$CORPUS" "$FUSEKI_PORT" "$TMP/fuseki.log"; then
@@ -606,8 +605,8 @@ if [ "$GEO_GEOGRAPHICA" = 1 ]; then
     GG_NTRIPLES="$(wc -l < "$GG_CORPUS")"
     log "geographica corpus=$GG_CORPUS ($GG_NTRIPLES triples, sha256 $GG_CORPUS_SHA)"
 
-    # sparq: in-process replay via `bench_geo query` (load + geof: registry +
-    # full SPARQL eval per pinned .rq). Counts are recorded RAW; the envelope
+    # bench_geo query builds the layer index before timing each query.
+    # Counts are recorded raw. The envelope
     # cross-checks them against the pinned expected-geographica.tsv oracle (a
     # drift WITHHOLDS the timing and is itself the recorded result).
     if want sparq; then
@@ -643,7 +642,7 @@ if [ "$GEO_GEOGRAPHICA" = 1 ]; then
       if [ "$GG_JENA_STATUS" = pending ]; then
         sb_teardown
         GG_ENDPOINT="http://127.0.0.1:$GG_FUSEKI_PORT/ds"
-        JENA_VER="jena-fuseki-geosparql-$FUSEKI_GEO_VERSION ($(java -version 2>&1 | head -1))"
+        JENA_VER="jena-fuseki-geosparql-$FUSEKI_GEO_VERSION ($(java -version 2>&1 | sed -n '1p'))"
         JENA_JAR_SHA="$(sha256sum "$FUSEKI_GEO_JAR" | cut -d' ' -f1)"
         log "starting $GG_ENDPOINT (geographica corpus; readiness cap ${FUSEKI_READY_S}s)"
         if ! start_fuseki "$GG_CORPUS" "$GG_FUSEKI_PORT" "$TMP/gg-fuseki.log"; then
@@ -705,8 +704,8 @@ if "sparq" in only:
     engines_meta["sparq"] = {
         "version": os.environ["GIT_COMMIT"],
         "mode": (
-            "in-process (bench_geo query: load + geof: registry + full SPARQL "
-            "eval per pinned .rq, best-of-N; counts cross-checked vs the pinned "
+            "in-process (bench_geo query builds the layer index before SPARQL "
+            "evaluation, best-of-N, counts cross-checked vs the pinned "
             "expected-geographica.tsv oracle)"
         ),
     }
@@ -821,9 +820,9 @@ envelope = {
     "count_crosscheck": cross,
     "count_crosscheck_note": (
         "COUNTS-NOT-COORDINATES: only result-set SIZES are compared. "
-        "expected-geographica.tsv is the pinned oracle (counts derived by "
-        "RUNNING both engines on the pinned corpus at pin time, exact "
-        "agreement on every bounded workload). sparq timing requires "
+        "Both engines agreed on all pinned counts. For q19 jena needs a "
+        "longer cap than the default. "
+        "sparq timing requires "
         "sparq == expected; a jena timing requires jena == sparq (live). "
         "Disagreement is a recorded RESULT; the timing is withheld, never "
         "adjusted."
@@ -832,10 +831,8 @@ envelope = {
     "timings_note": (
         "per-workload best-of-N microseconds. MODE ASYMMETRY: sparq is "
         "in-process, jena is a full HTTP SPARQL round-trip — recorded, not "
-        "adjusted. q19 (the naive cross-product spatial join) typically "
-        "records honest ERROR(timeout) rows on BOTH engines at the default "
-        "cap: neither engine has an indexed spatial-join path — that "
-        "absence IS the comparative result."
+        "adjusted. For q19 sparq probes the R-tree on the two layer "
+        "predicates and applies the exact intersection filter."
     ),
     "env": {
         "host": platform.node(),

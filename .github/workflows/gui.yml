@@ -135,7 +135,7 @@ jobs:
         with:
           bundle: web
 
-      # The GUI's Inference (sq-tp1m), Full-text and Streaming (sq-9ifq4) tools. Each bundle is
+      # The GUI tools that run on separate wasm bundles. Each bundle is
       # OPTIONAL at build time (sync-wasm warn-skips when absent), but with them the export runs the
       # tools live, as the hosted "Try the GUI live" one does.
       - name: Provide the W-reason wasm bundle (RDFS / OWL 2 RL reasoner)
@@ -150,6 +150,14 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: forms
+      - name: Provide the GeoSPARQL wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: geo
+      - name: Provide the vector search wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: vectors
       - name: Provide the W-rsp wasm bundle (windowed RSP-QL stream processor)
         uses: ./.github/actions/wasm-bundle
         with:

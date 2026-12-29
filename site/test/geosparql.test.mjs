@@ -1,20 +1,15 @@
-// [OPUS-4.8] sq-ndaz — unit tests for the /surface/geosparql (GeoSPARQL) walkthrough.
-// This surface is tier-e (no backend behind the static site) so it replays REAL captured
-// output from the sparq-geo binary (built with `--features engine`) over tiny declared
-// in-memory Turtle fixtures — the SAME fixtures the crate's own committed tests assert
-// against (crates/sparq-geo/tests/registry_sparql.rs + tests/e2e.rs + tests/query_rewrite.rs,
-// runnable with `cargo test -p sparq-geo --features engine`). These tests pin the captured
-// data's SHAPE *and SERIALIZATION* so the page can
-// never silently drift into a fabrication — the exact failure mode the sibling http-server
-// page (sq-rnwc) was caught in (dropped datatypes, invented rows). In particular: every
-// result cell is the engine's verbatim oxrdf::Term::Display string; the geof:distance value
-// carries its xsd:double datatype EXACTLY; the GeoIndex metres are pinned; and the map
-// coordinates are the verbatim WKT lon/lat from the fixtures. Run via `npm run test:unit`.
+// Pin the GeoSPARQL demo and its fallback to the Rust fixture.
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
   CITIES,
+  CITIES_TTL,
+  FEATURES_TTL,
+  fixtureProject,
+  highlightedFeatures,
+  indexQuery,
   FEATURES,
   GEO_NS,
   GEO_QUERIES,
@@ -206,4 +201,40 @@ test("shortIri strips the namespace; lookups return undefined for unknown ids", 
   assert.equal(shortIri("<http://example.org/bigben>"), "bigben");
   assert.equal(geoQueryById("does-not-exist"), undefined);
   assert.equal(indexRunById("does-not-exist"), undefined);
+});
+
+test("the sample, queries and fallback match the GeoDataset and native GeoIndex fixture", () => {
+  const file = new URL("../../crates/sparq-geo-wasm/tests/fixtures/surface-geosparql.json", import.meta.url);
+  assert.deepEqual({
+    cities: CITIES_TTL, features: FEATURES_TTL, queries: GEO_QUERIES,
+    index: INDEX_RUNS, center: INDEX_CENTER, build: INDEX_BUILD,
+    indexQueries: INDEX_RUNS.map(({ id }) => indexQuery(id)),
+  }, JSON.parse(readFileSync(file, "utf8")));
+});
+
+test("map highlights full IRIs in this sample, plus the anchor only for the original query", () => {
+  const distance = geoQueryById("distance-400km");
+  assert.deepEqual([...highlightedFeatures(distance, distance.rows, true)].sort(), ["london", "paris"]);
+  const rows = [["<http://other/lyon>", "<http://example.org/london>", "<http://ex/paris>"]];
+  assert.deepEqual([...highlightedFeatures(distance, rows, false)], ["paris"]);
+  assert.deepEqual([...highlightedFeatures(geoQueryById("rewrite-sfwithin"), rows, false)], ["london"]);
+});
+
+test("the sample grid centres the bounds, keeps north up and separates nearby labels", () => {
+  for (const features of [CITIES, FEATURES]) {
+    const project = fixtureProject(features, 360, 220, 22);
+    const positions = features.flatMap((f) => f.coords.map(([lon, lat]) => project(lon, lat)));
+    for (const [axis, size] of [360, 220].entries()) {
+      const values = positions.map((p) => p[axis]);
+      assert.ok(Math.abs(Math.min(...values) + Math.max(...values) - size) < 1e-8);
+      assert.ok(Math.min(...values) >= 22 - 1e-8);
+    }
+    const [x, y] = project(0, 50);
+    assert.ok(project(0, 51)[1] < y);
+    assert.ok(Math.abs(project(1, 50)[0] - x - (y - project(0, 51)[1])) < 1e-8);
+  }
+  const project = fixtureProject(FEATURES, 360, 220, 22);
+  const [london, bigBen] = FEATURES.filter((f) => f.labelOffset)
+    .map((f) => project(...f.coords[0])[1] + f.labelOffset[1]);
+  assert.ok(bigBen - london > 15);
 });

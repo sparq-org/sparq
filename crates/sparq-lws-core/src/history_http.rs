@@ -747,7 +747,7 @@ pub(crate) async fn solid_links<S: Store>(
 pub(crate) fn spawn_solid_sweep<S: Store + 'static>(
     state: &std::sync::Arc<crate::ldp::handler::LdpState<S>>,
 ) {
-    if !state.store.history_config().enabled() {
+    if state.store.lifecycle().is_replica() || !state.store.history_config().enabled() {
         return;
     }
     let weak = std::sync::Arc::downgrade(state);

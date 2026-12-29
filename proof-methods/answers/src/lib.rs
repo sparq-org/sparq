@@ -4,6 +4,8 @@
 mod attested;
 mod circuit;
 mod disclosure;
+#[path = "../../../crates/sparq-lws-authn/src/es256.rs"]
+mod es256;
 mod exact;
 mod query;
 mod request;
@@ -65,6 +67,7 @@ pub enum Rejection {
     Issuer,
     Credential,
     UnsupportedChecks,
+    NeededConditions(sparq_zk_exact::ConditionSet),
     UnsupportedQuery,
     RequiresCompleteDataset,
     /// Native zkRDF refusals such as a false ASK over an open-world view.
@@ -107,10 +110,16 @@ impl Mode {
 #[serde(rename_all = "camelCase")]
 pub enum Disclosure {
     OnlyResult,
+    ResultAndConditions,
     Signatures,
     Credentials,
     MatchingStatements,
     MaskedStatements,
+    /// The result, that no two credentials share an issuer and that no scan
+    /// selected more statements of one credential than the request's run limit.
+    OpenedScans,
+    /// [`Self::Signatures`] and [`Self::OpenedScans`].
+    SignaturesAndOpenedScans,
 }
 
 /// Scope of the common ASK/SELECT fragment.
@@ -139,9 +148,12 @@ impl Declaration {
     fn is_open_world(&self) -> bool {
         match self.disclosure {
             Disclosure::MatchingStatements | Disclosure::MaskedStatements => true,
-            Disclosure::OnlyResult | Disclosure::Signatures | Disclosure::Credentials => {
-                self.suite == sd::SUITE
-            }
+            Disclosure::OnlyResult
+            | Disclosure::ResultAndConditions
+            | Disclosure::Signatures
+            | Disclosure::Credentials
+            | Disclosure::OpenedScans
+            | Disclosure::SignaturesAndOpenedScans => self.suite == sd::SUITE,
         }
     }
 }
@@ -157,7 +169,10 @@ pub struct Wallet {
     pub bbs: Vec<sd::BaseCredential>,
     pub selective: Vec<sd::BaseCredential>,
     pub circuit: Vec<Credential>,
+    pub indexed: Vec<Credential>,
     pub columns: Vec<sparq_zk_exact::Imported>,
+    /// Opt in to the exact method's explicitly declared data conditions.
+    pub allow_conditions: bool,
     pub zkrdf: Vec<sparq_zkrdf::Credential>,
 }
 
@@ -189,6 +204,14 @@ pub struct AnswerPresentation {
     pub commitment: Digest,
     pub result_kind: ResultKind,
     pub result: Answer,
+    /// Conditions proved alongside an exact answer, absent on other methods.
+    #[serde(
+        default,
+        rename = "dataConditions",
+        skip_serializing_if = "Vec::is_empty",
+        with = "exact::conditions"
+    )]
+    pub conditions: Vec<sparq_zk_exact::Condition>,
     /// Multibase base64url, without padding.
     pub proof: String,
 }
@@ -237,6 +260,7 @@ pub struct Options<'a> {
 
 pub struct Evidence {
     pub result: Answer,
+    pub conditions: Vec<sparq_zk_exact::Condition>,
     pub commitment: Digest,
     pub proof: Vec<u8>,
 }
@@ -296,6 +320,9 @@ fn check_statement(
     if p.result_kind != declaration.result_kind {
         return Err(Rejection::ResultForm);
     }
+    if !p.conditions.is_empty() && declaration.iri != sparq_zk_exact::METHOD {
+        return Err(Rejection::Malformed);
+    }
     query::check(request, declaration, Some(&p.result))?;
     Ok(())
 }
@@ -316,6 +343,7 @@ fn envelope(
         commitment: evidence.commitment,
         result_kind: declaration.result_kind,
         result: evidence.result,
+        conditions: evidence.conditions,
         proof: multibase(&evidence.proof),
     }
 }

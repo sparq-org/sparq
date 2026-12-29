@@ -340,6 +340,8 @@ fn covered_calls_build_no_terms() {
 }
 
 thread_local! {
+    pub(super) static NUMBER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static FLOAT_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CAST_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -432,8 +434,9 @@ fn a_failed_walk_stops_at_the_next_unrelated_expression() {
         // Comparisons only skip the left call when it was actually tried.
         ("UCASE(LCASE(?x)) = 'a'", number, 4, 1),
         ("UCASE(LCASE(?x)) < 'a'", number, 4, 1),
-        ("UCASE(?x) = ?y", abc, 2, 1),
-        ("UCASE(?x) < ?y", abc, 2, 1),
+        // A failed string check leaves the left eligible and the right integer stays inline.
+        ("UCASE(?x) = ?y", abc, 2, 0),
+        ("UCASE(?x) < ?y", abc, 2, 0),
     ] {
         let row = [x, number];
         let e = expression(source);
@@ -547,6 +550,8 @@ fn evaluation_limits_keep_the_general_path() {
 
 /// Compare the same column layout and input order in both loops. A private
 /// pool lets the bypass cover every worker without affecting other tests.
+/// The parallel size reads the same four rows again and again, so without
+/// `SPARQ_FULL_DIFFERENTIALS` it runs a sample of the expressions.
 #[test]
 fn filter_bind_select_and_order_match_with_borrowing_disabled() {
     let graph = graph();
@@ -572,7 +577,11 @@ fn filter_bind_select_and_order_match_with_borrowing_disabled() {
                 b.rows.iter().cycle().take(n).cloned().collect(),
             )
         };
-        for &source in EXPRESSIONS.iter().chain(NUMERIC) {
+        for (i, &source) in EXPRESSIONS.iter().chain(NUMERIC).enumerate() {
+            let sampled = i % 8 == 0 || source == "LANG(?x)";
+            if n > b.rows.len() && !sampled && !super::id_groups_tests::full_differential_grid() {
+                continue;
+            }
             // SELECT expressions and BIND lower to the same Extend operator.
             let e = expression(source);
             let (expression, variable) =
@@ -941,6 +950,173 @@ fn compressed_graphs_give_the_general_answer() {
             let quick = eval_compiled(&graph, &local, &b, &row, &compiled).unwrap();
             let general = eval_expr(&graph, &local, &b, &row, &e).unwrap();
             assert_eq!(format!("{quick:?}"), format!("{general:?}"), "{text} on {row:?}");
+        }
+    }
+}
+
+#[test]
+fn numeric_comparisons_borrow_valid_operands_and_preserve_errors() {
+    let ttl = format!(
+        r#"{POOL}
+        <urn:s> <urn:p> 9007199254740992, 9007199254740993, 0.1, 0.10000000000000000000000000000000001,
+            "0.1"^^xsd:float, "16777217"^^xsd:float, "bad"^^xsd:double, "-1"^^xsd:unsignedInt,
+            " 7 "^^xsd:integer, "+007"^^xsd:short, "123.45"^^xsd:integer, "0"^^xsd:positiveInteger,
+            "NaN"^^xsd:double, "-INF"^^xsd:float, 0e0, -0e0 ."#
+    );
+    let graph = Graph::load_str_compressed(&ttl, "turtle").unwrap();
+    let mut local = LocalVocab::for_dataset(&graph);
+    let mut ids: Vec<_> = graph.iter_ids().map(|t| t[2]).collect();
+    let computed = local.intern(Literal::new_typed_literal("9.90", xsd::DECIMAL).into());
+    let iri = local.intern(oxrdf::NamedNode::new_unchecked("urn:local").into());
+    ids.extend([NO_ID, computed, iri]);
+    let mut seed = 173_u64;
+    let mut pick = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ids[((seed >> 32) as usize) % ids.len()]
+    };
+    let vars = ["x", "y"].map(Variable::new_unchecked).to_vec();
+    let rows = (0..2048)
+        .map(|_| Row::from_slice(&[pick(), pick()]))
+        .collect();
+    let b = Bindings::unsorted(vars, rows);
+    for source in [
+        "?x = ?y",
+        "?x < ?y",
+        "?x != ?x",
+        "?x + 1 <= ?y",
+        "?x / ?y > ?x",
+        "?x * 1.0 = ?y",
+        "-?x >= ?y",
+        "+?x = ?y",
+        "?x - ?y",
+        "?x + ?y",
+        "?x * ?y",
+        "?x / ?y",
+        "ABS(?x) = ?y",
+        "?x * 2 = 14",
+        "?x + 1 > 0",
+        "0.1 <= ?x",
+        "?x = 9007199254740993",
+        "1 / ?x",
+    ] {
+        let expr = expression(source);
+        let compiled = compile_expr(&expr, &b, &local);
+        for row in &b.rows {
+            let want = eval_expr(&graph, &local, &b, row, &expr);
+            let got = eval_compiled(&graph, &local, &b, row, &compiled);
+            assert_eq!(
+                format!("{got:?}"),
+                format!("{want:?}"),
+                "{source} on {row:?}"
+            );
+        }
+    }
+
+    let id = |value, dt| {
+        graph
+            .id_of(&Literal::new_typed_literal(value, dt).into())
+            .unwrap()
+    };
+    let large = id("9007199254740993", xsd::INTEGER);
+    let huge = id("340282366920938463463374607431768211456", xsd::INTEGER);
+    let float = id("0.1", xsd::FLOAT);
+    let decimal = id("0.1", xsd::DECIMAL);
+    let nan = id("NaN", xsd::DOUBLE);
+    for (source, row, expected) in [
+        ("?x < ?y", [large, huge], true),
+        ("?x = ?y", [huge, large], false),
+        ("?x = ?y", [float, decimal], true),
+        ("?x > ?y", [decimal, float], false),
+        ("?x = ?y", [nan, nan], false),
+        ("?x <= ?y", [nan, large], false),
+        ("?x = ABS(?y)", [decimal, decimal], true),
+        ("?x / 2 < ?y", [float, decimal], true),
+    ] {
+        let e = compile_expr(&expression(source), &b, &local);
+        take_column_visits();
+        let value = eval_compiled(&graph, &local, &b, &row, &e).unwrap();
+        assert!(
+            matches!(value, Value::Bool(v) if v == expected),
+            "{source} {value:?}"
+        );
+        assert_eq!(take_column_visits(), 0, "{source} on {row:?}");
+    }
+    let var = CompiledExpr::Var(Some(0));
+    let negative = CompiledExpr::UnaryMinus(Box::new(var.clone()));
+    assert!(eval_compiled_exact_lexical(&graph, &local, &[iri], &var).is_none());
+    let signed = eval_compiled_exact_lexical(&graph, &local, &[large], &negative);
+    assert_eq!(signed.as_deref(), Some("-9007199254740993"));
+    for id in [large, computed, id("+007", xsd::SHORT)] {
+        let digits = eval_compiled_exact_lexical(&graph, &local, &[id], &var);
+        assert!(matches!(digits, Some(std::borrow::Cow::Borrowed(_))));
+    }
+}
+
+/// A float and a double use their cached values at their own precision. Integers and decimals
+/// still need the original type and digits. The same rules apply to newly inserted terms.
+#[test]
+fn numeric_operands_use_the_stored_type_and_cache() {
+    let mut graph = Graph::load_str_compressed(
+        r#"@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+           <urn:s> <urn:p> "16777217"^^xsd:float, "-0.0"^^xsd:double, "NaN"^^xsd:float,
+               "256"^^xsd:unsignedByte, "-7"^^xsd:short, <urn:iri>, _:b ."#,
+        "turtle",
+    )
+    .unwrap();
+    crate::update_in_place(
+        &mut graph,
+        "INSERT DATA { <urn:s> <urn:p> 1.25e0, 1.25, 7 }",
+    )
+    .unwrap();
+    assert_eq!(graph.store().overlay_len(), 3);
+    let local = LocalVocab::for_dataset(&graph);
+    let b = pairs(&[NO_ID]);
+    let expr = expression("?x * 1");
+    let compiled = compile_expr(&expr, &b, &local);
+    for (lexical, datatype, reads, hits) in [
+        ("16777217", xsd::FLOAT, 1, 1),
+        ("-0.0", xsd::DOUBLE, 1, 1),
+        ("1.25e0", xsd::DOUBLE, 1, 1),
+        ("NaN", xsd::FLOAT, 1, 0),
+        ("256", xsd::UNSIGNED_BYTE, 1, 0),
+        ("-7", xsd::SHORT, 1, 0),
+        ("1.25", xsd::DECIMAL, 1, 0),
+        ("7", xsd::INTEGER, 0, 0),
+    ] {
+        let id = graph
+            .id_of(&Literal::new_typed_literal(lexical, datatype).into())
+            .unwrap();
+        let row = [id, NO_ID];
+        let want = eval_expr(&graph, &local, &b, &row, &expr).unwrap();
+        NUMBER_READS.set(0);
+        FLOAT_HITS.set(0);
+        take_column_visits();
+        let got = eval_compiled(&graph, &local, &b, &row, &compiled).unwrap();
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "{lexical}");
+        assert_eq!(
+            (NUMBER_READS.take(), FLOAT_HITS.take()),
+            (reads, hits),
+            "{lexical}"
+        );
+        assert_eq!(take_column_visits(), 0, "{lexical}");
+    }
+
+    // A failed plain string check already knows that a nonliteral is not a numeric operand.
+    let iris: Vec<_> = graph
+        .iter_ids()
+        .map(|t| t[2])
+        .filter(|&id| !dict::is_literal_id(graph.dict(), id))
+        .collect();
+    assert_eq!(iris.len(), 2);
+    for source in ["?x = ?y", "?x < ?y", "?x = <urn:iri>", "<urn:iri> = ?x"] {
+        let e = expression(source);
+        let compiled = compile_expr(&e, &b, &local);
+        for row in [[iris[0], iris[1]], [iris[1], iris[0]]] {
+            let want = eval_expr(&graph, &local, &b, &row, &e).unwrap();
+            NUMBER_READS.set(0);
+            let got = eval_compiled(&graph, &local, &b, &row, &compiled).unwrap();
+            assert_eq!(format!("{got:?}"), format!("{want:?}"));
+            assert_eq!(NUMBER_READS.take(), 0, "{source} on {row:?}");
         }
     }
 }

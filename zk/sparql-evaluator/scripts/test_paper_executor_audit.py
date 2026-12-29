@@ -3,6 +3,8 @@ import copy
 import gzip
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -59,6 +61,55 @@ class PaperSchemaTests(unittest.TestCase):
         changed["proofs"][0]["presentation_bincode_bytes"] = 0
         with self.assertRaises(ValueError):
             validate_record(changed)
+
+    def test_audit_counts_detached_signature_samples(self):
+        rows = []
+        for hidden in (False, True):
+            row = record(hidden=hidden, compact=True)
+            row.update(
+                set="main", id="fixture", statements_per_credential=1, admitted=True,
+                query_profile="accepted",
+                execution=dict(user_cycles=1, padded_cycles=1, segments=1),
+                native_evaluate_runs=[dict(total_ns=5, phase_ns={"Query": 3},
+                                           detached_signature_ns=None if hidden else 7)],
+            )
+            rows.append(row)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "records.jsonl.gz"
+            with gzip.open(path, "wt") as handle:
+                handle.write("\n".join(map(json.dumps, rows)))
+            run = subprocess.run(
+                [sys.executable, Path(__file__).with_name("paper_executor_audit.py"),
+                 path, "source", "image", "phase-image", "executor"],
+                capture_output=True, text=True, check=False,
+            )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        configurations = json.loads(run.stdout)["configurations"]
+        self.assertEqual(
+            {c["signature_mode"]: c["native_detached_signature_samples"] for c in configurations},
+            {"hidden": 0, "revealed": 1},
+        )
+        for row, bad in zip(rows, (None, 7), strict=True):
+            row["native_evaluate_runs"][0]["detached_signature_ns"] = bad
+            with self.assertRaisesRegex(ValueError, "detached signature phase"):
+                validate_record(row)
+
+    def test_v6_requires_actual_admission_and_checked_execution(self):
+        row = record(compact=True)
+        row.update(relation_version=6, wire_version=5, admitted=True, query_profile="accepted",
+                   status="executed", answer_matches=True, result={"boolean": False},
+                   expected_answer={"boolean": False}, execution=dict(relation_version=6, wire_version=5))
+        validate_record(row)
+        for field, bad in [("wire_version", 6), ("mode", "unknown"), ("status", "skipped"),
+                           ("query_profile", "refused"), ("guest_aborted", True),
+                           ("answer_matches", False), ("result", {"boolean": True})]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate_record(row | {field: bad})
+        refused = row | dict(admitted=False, status="refused", rejection="profile")
+        with self.assertRaises(ValueError):
+            validate_record(refused)
+        del refused["execution"]
+        validate_record(refused)
 
     def test_incomplete_or_overlapping_measurements_are_rejected(self):
         original = record(merkle=True, hidden=False, proof=True)

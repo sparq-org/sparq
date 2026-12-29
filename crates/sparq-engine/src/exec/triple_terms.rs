@@ -259,6 +259,7 @@ pub(super) fn eval_flat_binary<const MIXED: bool>(
         input,
         #[cfg(feature = "dp-planner")]
         BgpOutput::General(None),
+        None,
     )
 }
 
@@ -270,6 +271,7 @@ pub(super) enum BgpOutput<'a> {
     General(Option<&'a [Variable]>),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
     graph: &Graph,
     patterns: &[TriplePattern],
@@ -278,6 +280,7 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
     alternate: Option<(usize, &sparq_core::store::TripleStore)>,
     input: Option<Bindings>,
     #[cfg(feature = "dp-planner")] output: BgpOutput,
+    mut sink: Option<&mut JoinSink>,
 ) -> Result<Option<Bindings>, String> {
     let (alternate, mut input) = if MIXED {
         (alternate, input)
@@ -316,7 +319,7 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
         && matches!(output, BgpOutput::PlainSelect(_))
         && prepared.iter().any(|p| p.est >= YANNAKAKIS_MIN_REL)
     {
-        return eval_bgp_yannakakis(graph, patterns, pat_filters).map(Some);
+        return eval_yannakakis_to(graph, patterns, pat_filters, sink).map(Some);
     }
 
     // (sq-iywur) Optional DP join-order planner path. When the `dp-planner`
@@ -330,7 +333,7 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
     // (feature off) is byte-identical — this whole block compiles away.
     #[cfg(feature = "dp-planner")]
     if let Some(cfg) = (!MIXED).then(crate::dp::active).flatten() {
-        if let Some(bindings) = eval_bgp_dp(graph, &prepared, pat_filters, cfg, output) {
+        if let Some(bindings) = eval_bgp_dp(graph, &prepared, pat_filters, cfg, output, sink.as_deref_mut()) {
             return bindings.map(Some);
         }
     }
@@ -429,6 +432,11 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
         remaining -= 1;
         let (i, new_card, _connected) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
         cur_card = new_card;
+        let last = if remaining == 0 {
+            sink.take().filter(|s| s.admits_estimate(cur_card as usize))
+        } else {
+            None
+        };
         done[i] = true;
         cs_ctx.note_done(i);
 
@@ -447,14 +455,14 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
             let jv = &connecting[0];
             let rk = result.col(jv).unwrap();
             let pp = var_pos(i, jv).unwrap();
-            result = bind_join_from(
+            result = bind_join_to(
                 (graph, store_for(i)),
                 result,
                 &prepared[i].id_pat,
                 &prepared[i].pos_vars,
-                rk,
-                pp,
+                (rk, pp),
                 pfilter(i),
+                last,
             )?;
             record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
             if result.rows.is_empty() {
@@ -540,9 +548,9 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
             // The general join handles seed tables containing unbound columns.
             result = join_bindings(result, rhs);
         } else if let Some(jv) = merge_var.filter(|jv| rhs.sorted_by.as_ref() == Some(jv)) {
-            result = merge_join(result, rhs, &jv);
+            result = merge_join_to(&result, &rhs, &jv, last);
         } else if !connecting.is_empty() {
-            result = hash_join(result, rhs);
+            result = hash_join_to(&result, &rhs, true, last);
         } else if !seeds.is_empty() {
             completed.push(result);
             result = rhs;

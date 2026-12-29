@@ -23,8 +23,8 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 # Opt-in GeoSPARQL support (T24b). This is a SEPARATE crate so the core engine — and
-# in particular the wasm build — carries zero geometry code or dependencies; spatial
-# support is engaged only by depending on this crate.
+# in particular the lean wasm build — carries zero geometry code or dependencies.
+# The browser workbench loads sparq-geo-wasm separately.
 #
 # Wrap-vs-implement: WKT parsing and the simple-features (DE-9IM) relations are
 # WRAPPED from the standard pure-Rust geo stack (georust: `wkt` + `geo`/`geo-types`)
@@ -66,7 +66,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 # error, never a fabricated integer/boolean. Implies `engine` (registration happens in
 # the registry). sq-lsp7k
 default = ["engine"]
-engine = ["dep:sparq-engine", "dep:spargebra"]
+engine = ["dep:sparq-engine", "dep:spargebra", "sparq-engine/spatial-join"]
 geof_accessors = ["engine"]
 geosparql_rewrite = ["engine"]
 reproject = ["dep:proj4rs"]
@@ -91,10 +91,10 @@ epsg_full = ["reproject", "dep:crs-definitions"]
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io
 # (required to publish — crates.io strips `path`).
-sparq-core = { path = "../sparq-core", version = "0.1.10" }
+sparq-core = { path = "../sparq-core", version = "0.1.10", default-features = false }
 # Behind the `engine` feature (the dependency direction is sparq-geo -> sparq-engine;
-# the engine itself stays geometry-free, and so does the wasm bundle).
-sparq-engine = { path = "../sparq-engine", version = "0.1.10", optional = true }
+# the engine itself stays geometry-free, and so does the lean wasm bundle).
+sparq-engine = { path = "../sparq-engine", version = "0.1.10", optional = true, default-features = false }
 # sq-9g58: the SPARQL algebra the GeoSPARQL query-rewrite extension
 # (src/rewrite.rs) transforms. Behind the `engine` feature only — the rewrite
 # hands a rewritten `spargebra::Query` to `sparq_engine::PreparedQuery`, so the
@@ -105,7 +105,7 @@ oxrdf.workspace = true
 # WKT lexical forms <-> geo-types geometries.
 wkt = "0.15"
 # Geometry algorithms: DE-9IM relate, convex hull, bounding rect, distances.
-geo = "0.33"
+geo = { version = "0.33", default-features = false }
 geo-types = "0.7"
 # 1-D (string-line) overlay: clip a polyline by a polygon (line∩polygon and
 # line−polygon), which `geo`'s `BooleanOps` does NOT provide — `BooleanOps`
@@ -138,6 +138,12 @@ proj4rs = { version = "0.1", optional = true }
 crs-definitions = { version = "0.5.0", default-features = false, features = ["proj4", "wkt"], optional = true }
 # Fast hash maps for the geometry-node -> feature mapping during index build.
 rustc-hash.workspace = true
+
+# Keep parallel algorithms on native targets only.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sparq-core = { path = "../sparq-core", version = "0.1.10" }
+sparq-engine = { path = "../sparq-engine", version = "0.1.10", optional = true }
+geo = "0.33"
 
 [dev-dependencies]
 # sq-z1xv8 — the shared ratchet-floor constants. DEV-ONLY (zero-dep,

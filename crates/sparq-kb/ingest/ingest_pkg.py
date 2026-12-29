@@ -13,14 +13,19 @@
 #   - skills/*/SKILL.md YAML front-matter -> pkg:Source + pkg:Technique triples. A
 #     deterministic parse of the `name:` + `description:` front-matter fields of the
 #     heaviest skill surfaces (the highest read-frequency surface docs).
+#   - `--tree`: every skill, research record, crate and conformance floor of the current
+#     tree, by the readers in tree_readers.py. That part is not committed.
 #
 # The hand-authored AGENTS.md Findings live in agents-findings.ttl (the high-accuracy
 # tier); this script concatenates that file into the ingested graph verbatim.
 #
+# BOTH DIRECTIONS: for each dependency the script writes `a pkg:dependsOn b` and its OWL
+# inverse `b pkg:blockedBy a`. The validator does no inference, so it only sees what is
+# written.
+#
 # GUARDRAIL HONESTY: the bd backlog contains stale dependency edges (a CLOSED task
-# that still blocks an OPEN one) — exactly the bug the design cites. Materialising the
-# pkg:dependsOn owl:inverseOf pkg:blockedBy pair makes the SHACL TaskShape stale-edge
-# constraint fire on them. So the conforming ingest EXCLUDES the stale edges and the
+# that still blocks an OPEN one) — exactly the bug the design cites. The SHACL TaskShape
+# stale-edge constraint fires on them. So the conforming ingest EXCLUDES them and the
 # script REPORTS their count to stderr (and writes them to a sidecar) — that is the
 # guardrail working, and it keeps the ingest at 0 SHACL violations. The excluded
 # edges are real cleanup work (beaded), not silently dropped.
@@ -29,6 +34,7 @@
 #   python3 crates/sparq-kb/ingest/ingest_pkg.py \
 #       --beads .beads/issues.jsonl --skills-dir skills \
 #       --out crates/sparq-kb/ingest/pkg-instances.ttl
+#   python3 crates/sparq-kb/ingest/ingest_pkg.py --tree      # needs Python 3.11 or later
 # Run from the repo root.
 
 import argparse
@@ -41,7 +47,9 @@ import sys
 # write-path Findings tier is now AUTHORED in agents-findings.yaml.ld and compiled here
 # (replacing the raw-Turtle agents-findings.ttl tier) — see yamlld_compile.py.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from yamlld_compile import compile_yaml_ld  # noqa: E402
+import tree_readers  # noqa: E402
+from tree_readers import parse_frontmatter  # noqa: E402
+from yamlld_compile import _esc as esc, compile_yaml_ld, measurement  # noqa: E402
 
 PKG = "https://sparq.dev/ns/pkg#"
 KB = "https://sparq.dev/ns/pkg/kb#"
@@ -87,7 +95,8 @@ ISSUE_TYPE = {
 }
 
 # The heaviest / highest-read-frequency skill surfaces to ingest the front-matter of.
-# (The full skills/ tree is Phase 2; this is the head slice — see the honesty report.)
+# These five stay committed because the tasks of bench/fo-km name them. `--tree` describes
+# every skill, and its text wins over theirs when the query tool loads both.
 HEAD_SKILLS = [
     "http-server",
     "vector-search",
@@ -101,23 +110,13 @@ PREFIXES = """\
 @prefix prov:    <http://www.w3.org/ns/prov#> .
 @prefix skos:    <http://www.w3.org/2004/02/skos/core#> .
 @prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix dqv:     <http://www.w3.org/ns/dqv#> .
 @prefix fabio:   <http://purl.org/spar/fabio/> .
 @prefix schema:  <http://schema.org/> .
 @prefix rdfs:    <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix xsd:     <http://www.w3.org/2001/XMLSchema#> .
 @prefix kb:      <https://sparq.dev/ns/pkg/kb#> .
 """
-
-
-def esc(s: str) -> str:
-    """Escape a string literal for Turtle (a single-line "..." literal)."""
-    return (
-        s.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\n", " ")
-        .replace("\r", " ")
-        .replace("\t", " ")
-    ).strip()
 
 
 def task_iri(bead_id: str) -> str:
@@ -142,9 +141,24 @@ def project_beads(path):
             if o.get("_type") == "issue":
                 issues[o["id"]] = o
 
+    # bd's 'blocks' and 'blocked-by' rows both say "issue_id waits on depends_on_id"
+    # (design §2.2). An edge is stale when the blocker is closed and the waiting task is not.
     lines = []
     stale = []  # (a_dependsOn_b) edges that are stale: b closed, a not closed
-    emitted_deps = 0
+    depends_on = {i: [] for i in issues}
+    blocked_by = {i: [] for i in issues}  # the inverse: the tasks that wait on this one
+    for _, o in sorted(issues.items()):
+        for d in o.get("dependencies", []) or []:
+            a, b = d.get("issue_id"), d.get("depends_on_id")
+            if d.get("type") not in ("blocks", "blocked-by") or a not in issues or b not in issues:
+                continue
+            if b in depends_on[a] or (a, b) in stale:
+                continue  # the same edge, recorded twice
+            if issues[b].get("status") == "closed" and issues[a].get("status") != "closed":
+                stale.append((a, b))
+                continue
+            depends_on[a].append(b)
+            blocked_by[b].append(a)
     research_docs = {}  # doc -> count of beads linking it (drives the pkg:Source mint)
     spec_links = 0  # total pkg:Task -> research-doc edges emitted
     for bead_id, o in sorted(issues.items()):
@@ -163,7 +177,9 @@ def project_beads(path):
             lines.append(f"  pkg:priority {prio} ;")
         for lbl in o.get("labels", []) or []:
             lines.append(f'  pkg:label "{esc(lbl)}" ;')
-        # typed dependency edges
+        lines.extend(f"  pkg:dependsOn {task_iri(b)} ;" for b in depends_on[bead_id])
+        lines.extend(f"  pkg:blockedBy {task_iri(a)} ;" for a in blocked_by[bead_id])
+        # the other typed edges
         for d in o.get("dependencies", []) or []:
             dtype = d.get("type")
             a = d.get("issue_id")
@@ -171,22 +187,7 @@ def project_beads(path):
             if a not in issues or b not in issues:
                 continue  # dangling endpoint — skip (would be a SHACL/closure miss)
             b_iri = task_iri(b)
-            if dtype == "blocks":
-                # bd 'blocks' (a,b) renders as "a DEPENDS ON b" -> a pkg:dependsOn b
-                # (design §2.2). Materialise the OWL inverse pkg:blockedBy so the
-                # stale-edge SHACL constraint can fire — but EXCLUDE the edge when it
-                # is stale (b closed, a not closed) to keep the ingest conforming.
-                b_closed = issues[b].get("status") == "closed"
-                a_closed = o.get("status") == "closed"
-                if b_closed and not a_closed:
-                    stale.append((a, b))
-                    continue
-                lines.append(f"  pkg:dependsOn {b_iri} ;")
-                emitted_deps += 1
-            elif dtype == "blocked-by":
-                lines.append(f"  pkg:blockedBy {b_iri} ;")
-                emitted_deps += 1
-            elif dtype in ("parent-child", "parent"):
+            if dtype in ("parent-child", "parent"):
                 # child (a) isPartOf parent (b); §4.1 umbrella detection uses this.
                 lines.append(f"  dcterms:isPartOf {b_iri} ;")
             elif dtype == "discovered-from":
@@ -221,47 +222,18 @@ def project_beads(path):
         lines.append(f'  dcterms:format "text/markdown" ;')
         lines.append(f"  pkg:exploredStatus pkg:Explored ;")
         lines.append(f"  pkg:followUpPriority 2 ;")
-        lines.append(f"  pkg:confidence 0.9 .")
+        lines.append(f"  pkg:confidence 0.9 ;")
+        lines.extend(measurement(diri, "pkg:SourceReliabilityMeasurement", "0.9"))
 
     stats = {
         "tasks": len(issues),
-        "deps_emitted": emitted_deps,
+        "deps_emitted": sum(map(len, depends_on.values())),
         "stale_excluded": len(stale),
         "stale": stale,
         "research_docs": len(research_docs),
         "spec_links": spec_links,
     }
     return lines, stats
-
-
-FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
-
-
-def parse_frontmatter(text):
-    """Parse the leading YAML front-matter `name:` + `description:` (stdlib only).
-
-    Skill front-matter uses simple `key: value` (description may be quoted). We do a
-    minimal, deterministic parse rather than pull a YAML dep.
-    """
-    m = FRONTMATTER_RE.match(text)
-    if not m:
-        return None
-    block = m.group(1)
-    out = {}
-    cur = None
-    for raw in block.split("\n"):
-        mm = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", raw)
-        if mm:
-            cur = mm.group(1)
-            out[cur] = mm.group(2).strip()
-        elif cur is not None and raw.strip():
-            out[cur] += " " + raw.strip()
-    # strip surrounding quotes on the description if present
-    for k in out:
-        v = out[k]
-        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-            out[k] = v[1:-1]
-    return out
 
 
 def project_skills(skills_dir):
@@ -281,7 +253,7 @@ def project_skills(skills_dir):
         sname = fm.get("name", name)
         desc = fm["description"]
         # A short title (>=4 chars for SourceShape) + the full description as abstract.
-        title = f"{sname} skill — sparq surface guide"
+        title = tree_readers.skill_title(sname)
         src = f"kb:skill-{sname}"
         tech = f"kb:surface-{sname}"
         lines.append(f"\n{src} a pkg:Source , pkg:Document , fabio:Expression ;")
@@ -292,7 +264,8 @@ def project_skills(skills_dir):
         lines.append(f"  pkg:exploredStatus pkg:Explored ;")
         lines.append(f"  pkg:followUpPriority 1 ;")
         lines.append(f"  pkg:confidence 0.9 ;")
-        lines.append(f"  dcterms:subject {tech} .")
+        lines.append(f"  dcterms:subject {tech} ;")
+        lines.extend(measurement(src, "pkg:SourceReliabilityMeasurement", "0.9"))
         # The surface the skill documents, as a pkg:Technique (skos:Concept).
         lines.append(f"\n{tech} a pkg:Technique ;")
         lines.append(f'  skos:prefLabel "{esc(sname)} surface"@en-GB ;')
@@ -304,8 +277,13 @@ def project_skills(skills_dir):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--beads", required=True)
-    ap.add_argument("--skills-dir", required=True)
+    ap.add_argument("--tree", action="store_true",
+                    help="describe the current tree instead: every skill, research record, "
+                         f"crate and conformance floor, to {tree_readers.TREE_GRAPH}")
+    ap.add_argument("--root", default=os.path.join(os.path.dirname(__file__), "..", "..", ".."),
+                    help="with --tree: the repository to read (default: this one)")
+    ap.add_argument("--beads")
+    ap.add_argument("--skills-dir")
     ap.add_argument("--findings", default=None,
                     help="LEGACY: a pre-rendered findings .ttl to append verbatim "
                          "(the raw-Turtle tier; superseded by --findings-yamlld)")
@@ -314,8 +292,12 @@ def main():
                          "FO-bridge Phase 4 sq-mztg8.2): deterministically COMPILED to "
                          "the schema.org-typed PKG Turtle and appended. An ambiguous "
                          "concept token fails the compile (reds the ingest).")
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out")
     args = ap.parse_args()
+    if args.tree:
+        return tree_readers.run(os.path.abspath(args.root), args.out)
+    if not (args.beads and args.skills_dir and args.out):
+        ap.error("--beads, --skills-dir and --out are required without --tree")
 
     header = (
         "# pkg-instances.ttl — the Phase-1 ingested PKG graph (GENERATED by\n"
@@ -389,7 +371,8 @@ def main():
         file=sys.stderr,
     )
     print(f"[ingest] stale-edge sidecar -> {sidecar}", file=sys.stderr)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

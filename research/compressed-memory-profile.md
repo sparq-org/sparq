@@ -203,7 +203,7 @@ All beads are context-independent specs; bead ids are recorded in the epic
 | # | Surface (crate) | Tier | Files (exclusive) | One-line scope |
 |---|---|---|---|---|
 | 1 | `sparq-cli` | sonnet | `crates/sparq-cli/src/main.rs`, `crates/sparq-cli/tests/store_profile.rs` (new), `skills/cli/SKILL.md` | `SPARQ_STORE_PROFILE` env in the shared load helper + re-land the `memstat` subcommand from commit `5ce8b4f9` |
-| 2 | bench scripts | sonnet | `scripts/bench/compressed-query-delta.sh` (new), `scripts/bench/bytes-per-triple.sh` (re-land), `bench/benchmarks.toml` | raw-vs-compressed WatDiv A/B harness emitting the house JSON envelope; re-land + register the D7 instrument |
+| 2 | bench scripts | sonnet | `scripts/bench/compressed-query-delta.sh` (new), `scripts/bench/bytes-per-triple.sh` (re-land), `bench/benchmarks.d/` | raw-vs-compressed WatDiv A/B harness emitting the house JSON envelope; re-land + register the D7 instrument |
 | 3 | canonical bench results | sonnet | `bench/canonical-competitor-results/<date>/canonical-compressed-delta-*.json` (new), `research/compressed-memory-profile.md` (§9 results, post-merge), `research/perf-dominance-gap-2026-07.md` (D7 row) | quiet-EC2 canonical run at 1M/10M/50M; publish the B/triple + latency trade table |
 | 4 | `sparq-core` (spike) | opus | `crates/sparq-core/src/compress.rs` (`#[cfg(test)]` only) | per-field byte attribution across id-density regimes; H1/H2/H3 verdict; follow-up bead iff a format change is warranted |
 | 5 | ci-bench gate | sonnet | `scripts/ci-bench.sh`, `bench/perf-baseline.json` | deterministic `comp_store_bytes_per_triple` ratchet via `compare-compress` (on main today — no dependency on bead 1) |

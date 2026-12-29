@@ -1,7 +1,7 @@
 //! Measure an already retained answer without generating a proof.
 //!
 //! `paper_verify REQUEST.json ANSWER.json` verifies against an independently
-//! supplied request and the embedded approved V5 pin. `paper_verify --size-only
+//! supplied request and the embedded approved V6 pin. `paper_verify --size-only
 //! ANSWER.json` measures encoding only, without any verification claim.
 use serde_json::{Value, json};
 use sparq_proved_evaluator::authenticated_rdf::{
@@ -56,7 +56,7 @@ fn main() {
             embedded_authrdf_artifact().to_vec(),
             &embedded_authrdf_pin(),
         )
-        .expect("approved V5 pin");
+        .expect("approved V6 pin");
         let mut nonces = Once::default();
         let inputs = black_box((&answer, &expected, &mut nonces, &guest));
         let start = Instant::now();

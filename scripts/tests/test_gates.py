@@ -10,7 +10,7 @@
 # tokens + documented-token sets) via the *_overrides kwargs, and main() is driven
 # with --changed-files fixtures + --dry-run so it never shells out.
 # (Caveat: the main() smoke tests call main() WITHOUT overrides, so they may still
-# consult the in-repo bench/benchmarks.toml or the crate READMEs/SKILL.md on disk —
+# consult the in-repo bench/benchmarks.d/ or the crate READMEs/SKILL.md on disk —
 # those are committed files, not git/network state, so the runs stay deterministic.)
 #
 # Run:  python3 scripts/tests/test_gates.py
@@ -84,7 +84,7 @@ class G1Test(unittest.TestCase):
 
     def test_new_crate_with_bench_readme_skill_passes(self):
         added = ["crates/sparq-foo/Cargo.toml", "crates/sparq-foo/README.md"]
-        modified = ["skills/sparq-foo/SKILL.md", "bench/benchmarks.toml"]
+        modified = ["skills/sparq-foo/SKILL.md", "bench/benchmarks.d/foo.toml"]
         changed, added_paths = g1.parse_status_lines(_statused(added, modified))
         violations = g1.evaluate(
             changed,
@@ -100,10 +100,12 @@ class G1Test(unittest.TestCase):
             manifest = root / "crates/sparq-foo/Cargo.toml"
             manifest.parent.mkdir(parents=True)
             manifest.write_text('[package]\nname = "actual-name"\n')
-            reg = root / "benchmarks.toml"
-            with patch.object(g1, "REPO_ROOT", root), patch.object(g1, "BENCH_REGISTRY", reg):
+            folder = root / "benchmarks.d"
+            folder.mkdir()
+            reg = folder / "actual-name.toml"
+            with patch.object(g1, "REPO_ROOT", root), patch.object(g1, "BENCH_REGISTRY", folder):
                 self.assertFalse(g1.crate_is_stub("sparq-foo", []))
-                reg.write_text('[[benchmark]]\nid = "shared"\nstatus = "ok"\n'
+                reg.write_text('[[benchmark]]\nid = "actual-name-suite"\nstatus = "ok"\n'
                                'crates = ["actual-name", "another"]')
                 self.assertTrue(g1.crate_has_registered_bench("sparq-foo"))
                 reg.write_text('[crate_exemptions]\nactual-name = "Covered through another"')
@@ -692,8 +694,138 @@ coverage = _load("coverage_gate", "coverage-gate.py")
 mutants = _load("mutants_gate", "mutants-gate.py")
 presence = _load("coverage_presence", "coverage-presence.py")
 unsafe = _load("unsafe_gate", "unsafe-gate.py")
+evidence = _load("paper_evidence", "verify-paper-evidence.py")
 perf_gate = _load("perf_gate", "perf-gate.py")
 ratchet = coverage.ratchet
+
+
+class PaperEvidenceTest(unittest.TestCase):
+    """Run the actual check and output modes against a private set of sources."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.input = self.root / "input.json"
+        self.output = self.root / "generated/evidence.json"
+        self.allow = self.root / "allow.json"
+        self.allow.write_text('{"keys": [], "seed_count": 0}')
+
+    def resolve(self, records, error=None):
+        original = json.dumps({"records": records})
+        self.input.write_text(original)
+        args = [evidence.__file__, "--strict", "--root", str(self.root), "--evidence", str(self.input),
+                "--allowlist", str(self.allow)]
+        previous = self.output.read_text() if self.output.exists() else None
+        for writing in (False, True):
+            argv = args + (["--output", str(self.output)] if writing else [])
+            with patch.object(sys, "argv", argv):
+                code, diagnostic = ratchet.capture(evidence.main)
+            self.assertEqual(code, int(error is not None), diagnostic)
+            if error:
+                self.assertIn(error, diagnostic)
+            if error or not writing:
+                self.assertEqual(self.output.read_text() if self.output.exists() else None, previous)
+        self.assertEqual(self.input.read_text(), original)
+        if not error:
+            resolved = json.loads(self.output.read_text())["records"]
+            return {k: r["value"] for k, r in resolved.items()}
+
+    def test_live_sources_update_while_frozen_results_require_agreement(self):
+        source = self.root / "report.json"
+        record = {"environment": "canonical", "source": "report.json floor",
+                  "binding": {"kind": "json-pointer", "file": "report.json", "pointer": "/floor"}}
+        records = {"live": record, "measured": {"source": "pilot", "environment": "indicative", "value": 0}}
+        source.write_text('{"floor": 51}')
+        self.assertEqual(self.resolve(records), {"live": 51, "measured": 0})
+        source.write_text('{"floor": 53}')
+        self.assertEqual(self.resolve(records), {"live": 53, "measured": 0})
+        record["value"] = 53
+        self.resolve(records, "remove value")
+        record["frozen"] = True
+        self.assertEqual(self.resolve(records), {"live": 53, "measured": 0})
+        source.write_text('{"floor": 59}')
+        self.resolve(records, "DRIFT")
+        source.unlink()
+        self.resolve(records, "source missing")
+        del record["value"]
+        self.resolve(records, "needs a value")
+
+    def test_malformed_records_never_publish_even_when_other_records_resolve(self):
+        valid = {"source": "pilot", "environment": "indicative", "value": 0}
+        for change, reason in [
+            ({"environment": "unknown"}, "environment must be"),
+            ({"source": " "}, "missing source"),
+            ({"value": None}, "needs a value"),
+            ({"frozen": "true"}, "frozen must be a boolean"),
+            ({"binding": None}, "binding must be an object"),
+        ]:
+            with self.subTest(change=change):
+                self.resolve({"valid": valid, "broken": valid | change}, reason)
+
+    def test_rust_declaration_cannot_pick_up_another_functions_assertion(self):
+        source = self.root / "lib.rs"
+        record = {"environment": "canonical", "source": "lib.rs limit",
+                  "binding": {"kind": "rust-anchor", "file": "lib.rs",
+                              "anchor": "limit", "match": "limit >= {value}"}}
+        source.write_text("trait T { fn limit(); fn other() { assert!(limit >= 12); } }")
+        self.resolve({"threshold": record}, "item has no body")
+        source.write_text("fn limit(input: [u8; 7]) { assert!(limit >= 13); }")
+        self.assertEqual(self.resolve({"threshold": record}), {"threshold": 13})
+
+    def test_scoreboard_excludes_extensions_and_counts_zero_floor_suites(self):
+        source = self.root / "scoreboard.json"
+        rows = [{"label": "A", "is_extension": False, "ratchet_floor": 37},
+                {"label": "B", "is_extension": True, "ratchet_floor": 101},
+                {"label": "C", "is_extension": False, "ratchet_floor": 0}]
+        records = {m: {"environment": "canonical", "source": "scoreboard.json",
+                       "binding": {"kind": "scoreboard", "file": "scoreboard.json", "metric": m}}
+                   for m in ("suite-count", "floor-sum")}
+        source.write_text(json.dumps({"suites": rows}))
+        self.assertEqual(self.resolve(records), {"suite-count": 2, "floor-sum": 37})
+        rows[2]["ratchet_floor"] = 5
+        source.write_text(json.dumps({"suites": rows}))
+        self.assertEqual(self.resolve(records), {"suite-count": 2, "floor-sum": 42})
+        source.write_text(json.dumps({"suites": rows + rows[:1]}))
+        self.resolve(records, "duplicate scoreboard suite")
+        for change in ({"is_extension": 0}, {"ratchet_floor": True}, {"ratchet_floor": -1}):
+            source.write_text(json.dumps({"suites": [rows[0] | change, *rows[1:]]}))
+            self.resolve(records, "invalid is_extension or ratchet_floor")
+
+    def test_register_counts_resolve_paths_and_reject_duplicates(self):
+        source = self.root / "register.md"
+        rows = ("### `sparq-a`\n\nSite | Kind\n---|---\n`src/lib.rs read fn` | unsafe fn\n"
+                "`crates/sparq-b/src/lib.rs next fn` | unsafe fn\n")
+        records = {m: {"environment": "canonical", "source": "register.md",
+                       "binding": {"kind": "unsafe-register", "file": "register.md", "metric": m}}
+                   for m in ("sites", "crates")}
+        records["a"] = {"environment": "canonical", "source": "register.md sparq-a",
+                        "binding": {**records["sites"]["binding"], "crate": "sparq-a"}}
+        source.write_text(rows)
+        self.assertEqual(self.resolve(records), {"sites": 2, "crates": 2, "a": 1})
+        source.write_text(rows + "`src/lib.rs write fn` | unsafe fn\n")
+        self.assertEqual(self.resolve(records), {"sites": 3, "crates": 2, "a": 2})
+        source.write_text(rows + "`crates/sparq-a/src/lib.rs read fn` | unsafe fn\n")
+        self.resolve(records, "duplicate register rows")
+        source.write_text(rows.replace("src/lib.rs read", "../../src/lib.rs read"))
+        self.resolve(records, "invalid crate path")
+
+    def test_doc_anchor_tracks_the_number_and_rejects_even_identical_matches(self):
+        source = self.root / "counts.md"
+        records = {"docs": {"environment": "canonical", "source": "counts.md",
+                            "binding": {"kind": "doc-anchor", "file": "counts.md",
+                                        "quote": "Found **{value}** documents"}}}
+        for n in (7, 11):
+            source.write_text(f"Found **{n}** documents")
+            self.assertEqual(self.resolve(records), {"docs": n})
+        source.write_text("Found **11** documents\n" * 2)
+        self.resolve(records, "matches 2 times")
+        records["docs"]["binding"]["quote"] = "Found 11"
+        source.write_text("Found 110 documents")
+        self.resolve(records, "only part of a number")
+        records["docs"]["binding"]["quote"] = "Delta: {value}"
+        source.write_text("Delta: -3.5")
+        self.assertEqual(self.resolve(records), {"docs": -3.5})
 
 
 class RatchetGateTest(unittest.TestCase):
@@ -712,7 +844,7 @@ class RatchetGateTest(unittest.TestCase):
         # writer must only be able to replace a fixture.
         self.default = self.root / "default.json"
         for gate, name in [(coverage, "DEFAULT_FLOOR"), (mutants, "DEFAULT_BASELINE"),
-                           (presence, "DEFAULT"), (unsafe, "DEFAULT_SNAPSHOT"),
+                           (presence, "DEFAULT"), (unsafe, "DEFAULT_REGISTER"),
                            (perf_gate, "DEFAULT_BASELINE")]:
             self.enterContext(patch.object(gate, name, str(self.default)))
         # These fixtures never need git, the alarm probe or a re-measure command.
@@ -794,20 +926,27 @@ class RatchetGateTest(unittest.TestCase):
             with self.assertRaises(TypeError):
                 presence.seed(self.base, allow_lower=False)
 
-    def test_unsafe_sparse_snapshot_and_reviewed_reseed(self):
+    def test_unsafe_register_is_the_ceiling_in_both_directions(self):
+        table = "| Site | Kind |\n|---|---|\n"
+        row = "| `crates/sample/lib.rs first fn` | unsafe fn |\n"
         with patch.multiple(unsafe, REPO_ROOT=str(self.root), SCAN_ROOT=str(self.crate.parent)):
+            self.default.write_text(table)
             self.source.write_text("// unsafe {}\n")
-            self.run_cli(unsafe, "--seed", self.base)
+            self.assertIn("register total = 0, live total = 0", self.run_cli(unsafe, "--check"))
             self.source.write_text("unsafe fn first() {}\n")
-            self.assertIn("NEW (FAIL)", self.run_cli(unsafe, "--check", self.base, expected=1))
-            self.run_cli(unsafe, "--seed", self.base)
-            self.run_cli(unsafe, "--check", self.base)
-            self.source.write_text("unsafe fn first() {}\nunsafe fn second() {}\n")
-            output = self.run_cli(unsafe, "--check", self.base, expected=1)
-            self.assertIn("RISE (FAIL)", output)
-            self.assertIn("::error::unsafe-count ratchet REGRESSED:", output)
+            self.assertIn("no register row", self.run_cli(unsafe, "--check", expected=1))
+            self.default.write_text(table + row)
+            self.assertIn("register total = 1, live total = 1", self.run_cli(unsafe, "--check"))
+            self.source.write_text("unsafe fn second() {}\n")
+            output = self.run_cli(unsafe, "--check", expected=1)
+            self.assertIn("::error::unsafe-register: 2 mismatch", output)
+            self.assertIn("no live unsafe site crates/sample/lib.rs first fn", output)
+            self.assertIn("no register row: crates/sample/lib.rs second fn", output)
             self.source.write_text("")
-            self.assertIn("sample: 0 < snapshot 1", self.run_cli(unsafe, "--check", self.base))
+            output = self.run_cli(unsafe, "--check", expected=1)
+            self.assertRegex(output, r"sample\s+1\s+0\n")
+            self.assertIn("register total = 1, live total = 0", output)
+            self.assertEqual(self.default.read_text(), table + row)
 
     def test_partial_run_still_reads_every_bound(self):
         Path(self.base).write_text('{"crates":{"absent":{}}}')

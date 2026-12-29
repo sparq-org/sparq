@@ -146,6 +146,11 @@ premise→conclusion against the W3C OWL 2 Profiles REC §4.1 (profile grammar) 
 the OWL-RL row (78 pass + 13 divergence) is at the RL ceiling and the inference ratchet
 **HOLDS at 1967** (raising it would require faking a pass, forbidden):
 
+(December 2026: the OWL corpus pin moved from a 2016 web.archive.org capture to the
+W3C-hosted export of November 2009. That export adds one RL pass and one more divergence of
+the same kind, WebOnt-I5.26-010, whose conclusion is only the existence of an anonymous
+`owl:Restriction`. The row is now 79 pass + 14 divergences and the ratchet 1969.)
+
 | divergence(s) | needs | why non-RL |
 |---|---|---|
 | chain2trans1 | `?p a owl:TransitiveProperty` from a self-chain | a TBox-AXIOM conclusion; no RL/RDF rule has an axiom in its head (PR1 completeness is assertion-only) |

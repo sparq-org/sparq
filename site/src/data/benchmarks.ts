@@ -515,7 +515,7 @@ export function fullSuiteGroupsForFamily(key: string): FullSuiteGroup[] {
 
   // [FABLE-5] sq-hmd7l.28 — surface same-box comparisons whose FAMILY is this one but which
   // have NO CI-feed metric yet (so suiteGroupsForFamily produced no group for them). Without
-  // this a canonical fts/geo/hdt/update/materialize gather would land in competitors.json and
+  // this a canonical fts/geo/hdt/update/materialize gather would land in competitors.d/ and
   // stay INVISIBLE on the site (the group list is bench-driven). We synthesize a group per
   // such comparison carrying the same-box table + its honest live summary, zero metric rows.
   // A `-http` twin is NOT synthesized standalone: it attaches to its base via httpSameBoxFor.
@@ -655,7 +655,7 @@ function httpSameBoxFor(suite: string): SameBoxComparison | undefined {
 // [FABLE-5] sq-hmd7l.28 — map a same_box_comparison's `suite` id (as the ingest emits it) to
 // the capability FAMILY whose page should render it. This is the seam that lets a new-axis
 // canonical gather surface on the site WITHOUT hand-editing the page: the ingest writes the
-// entry into competitors.json under a known suite id, and this table routes it to a family.
+// entry into competitors.d/ under a known suite id, and this table routes it to a family.
 // A comparison whose suite is not listed (a brand-new axis) still renders on the SPARQL-suite
 // pages via the existing fuzzy sameBoxFor() bind, so it is never dropped silently.
 const SAMEBOX_SUITE_FAMILY: { match: RegExp; family: string }[] = [

@@ -6,7 +6,7 @@
 //! `.acl` evaluation:
 //!
 //! - [`mode`] — the four access modes + the HTTP-method → required-mode mapping (`.acl` ⇒ Control).
-//! - [`acl`] — rule-matching: a parsed `.acl` graph (`oxrdf::Triple`s, parsed via `oxttl`/`oxjsonld`,
+//! - [`acl`] — rule-matching: a parsed `.acl` graph (`oxrdf::Triple`s, parsed via `oxttl`/`sparq-jsonld`,
 //!   NEVER hand-parsed) → the modes granted to a requester under an `accessTo`/`default` scope.
 //! - [`wac`] — the authorizer: own-ACL-else-nearest-ancestor-`acl:default` resolution (child→root,
 //!   fail-closed), the allow/deny [`Decision`] with the 401-vs-403 split, and the

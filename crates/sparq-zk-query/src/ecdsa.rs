@@ -52,7 +52,7 @@ fn public_key(key: &[u8; 33]) -> Result<VerifyingKey, Error> {
 fn key_word(key: &VerifyingKey) -> Fr {
     suite::hash_bytes(
         u64::from_be_bytes(*b"RDFCP256"),
-        &key.to_encoded_point(false).as_bytes()[1..],
+        &key.to_sec1_point(false).as_bytes()[1..],
     )
 }
 
@@ -181,7 +181,7 @@ pub(crate) struct Opening<'a> {
     pub siblings: Vec<Word>,
     pub disclosure: RevealedSignature,
     pub normalized: [u8; 64],
-    pub point: p256::EncodedPoint,
+    pub point: p256::Sec1Point,
 }
 
 impl Credential {
@@ -192,11 +192,7 @@ impl Credential {
         // The Noir primitive takes low S. Preserve the original DI bytes for disclosure.
         let signature = Signature::from_slice(&self.signature)
             .map_err(|_| Error::Invalid("ecdsa-rdfc-2019 signature".into()))?;
-        let normalized = signature
-            .normalize_s()
-            .unwrap_or(signature)
-            .to_bytes()
-            .into();
+        let normalized = signature.normalize_s().to_bytes().into();
         let quads = parse(&self.document)?;
         let config = parse(&self.proof_config)?;
         let get = |name: &str| {
@@ -245,7 +241,7 @@ impl Credential {
             siblings,
             disclosure,
             normalized,
-            point: key.to_encoded_point(false),
+            point: key.to_sec1_point(false),
         })
     }
 }
@@ -302,7 +298,10 @@ pub(crate) fn open<'a>(
         dataset
             .issuers
             .push(SuiteEncoder.encode(&opening.issuer.clone().into())?);
-        dataset.cells.push(CredentialCells { quads });
+        dataset.cells.push(CredentialCells {
+            quads,
+            source: crate::interp::CellSource::Ecdsa,
+        });
         dataset.openings.push(opening);
     }
     dataset.commitment = commit_messages(&messages, salt);

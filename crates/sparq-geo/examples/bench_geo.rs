@@ -12,6 +12,9 @@
 //!
 //! # 3. Untimed nearest-neighbour entity oracle (one IRI per line):
 //! cargo run --release -p sparq-geo --example bench_geo -- nearest-ids <corpus.nt> <k>
+//!
+//! # Count exact checks for an indexed two-layer query (needs the engine feature)
+//! cargo run --release -p sparq-geo --example bench_geo -- join-checks
 //! ```
 //!
 //! ## Mode 2 contract — `name\tcount\tus`
@@ -110,8 +113,77 @@ fn main() {
         Some("bench") => bench_mode(&args[1..]),
         Some("nearest-ids") => nearest_ids_mode(&args[1..]),
         Some("query") => query_mode(&args[1..]),
+        #[cfg(feature = "engine")]
+        Some("join-checks") => println!("{}", join_checks()),
         _ => report_mode(args.first().and_then(|a| a.parse().ok()).unwrap_or(CORPUS_N)),
     }
+}
+
+#[cfg(feature = "engine")]
+fn layers(graph: &Graph) -> std::sync::Arc<sparq_geo::GeoIndexProvider> {
+    let predicates = [
+        oxrdf::NamedNode::new_unchecked("http://www.geonames.org/ontology#asWKT"),
+        oxrdf::NamedNode::new_unchecked("http://linkedgeodata.org/ontology/asWKT"),
+    ];
+    std::sync::Arc::new(sparq_geo::GeoIndexProvider::new(
+        GeoIndex::build_with_predicates(graph, &predicates),
+    ))
+}
+
+/// Each diagonal has one endpoint and one off-line point inside its box.
+/// Check the actual pairs as well as counting calls to the exact predicate.
+#[cfg(feature = "engine")]
+fn join_checks() -> usize {
+    use std::fmt::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let mut ttl = String::from("@prefix geo: <http://www.opengis.net/ont/geosparql#> .\n");
+    let mut expected = Vec::new();
+    for i in 0..256 {
+        let (x, y) = (2 * (i % 16), 2 * (i / 16));
+        let (x1, y1) = (x + 1, y + 1);
+        writeln!(ttl, r#"<urn:p{i}> <http://www.geonames.org/ontology#asWKT> "POINT({x} {y})"^^geo:wktLiteral ."#).unwrap();
+        writeln!(ttl, r#"<urn:q{i}> <http://www.geonames.org/ontology#asWKT> "POINT({x} {y1})"^^geo:wktLiteral ."#).unwrap();
+        writeln!(ttl, r#"<urn:l{i}> <http://linkedgeodata.org/ontology/asWKT> "LINESTRING({x} {y},{x1} {y1})"^^geo:wktLiteral ."#).unwrap();
+        expected.push((format!("<urn:p{i}>"), format!("<urn:l{i}>")));
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut reg = sparq_geo::geof_registry();
+    let iri = format!("{}sfIntersects", sparq_geo::vocab::GEOF_NS);
+    let exact = reg.get(&iri).unwrap().clone();
+    let counter = calls.clone();
+    reg.register(iri, move |args| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        exact(args)
+    });
+    let query = "PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+        SELECT ?p ?l WHERE {
+            ?p <http://www.geonames.org/ontology#asWKT> ?a .
+            ?l <http://linkedgeodata.org/ontology/asWKT> ?b .
+            FILTER(geof:sfIntersects(?a, ?b))
+        }";
+    let result = sparq_engine::with_spatial_index(layers(&graph), || {
+        sparq_engine::query_with_functions(&graph, query, &reg)
+    })
+    .unwrap();
+    let mut pairs: Vec<_> = result
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                r[0].as_ref().unwrap().to_string(),
+                r[1].as_ref().unwrap().to_string(),
+            )
+        })
+        .collect();
+    pairs.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(pairs, expected);
+    let count = calls.load(Ordering::Relaxed);
+    assert!(count >= pairs.len());
+    count
 }
 
 /// Emit the exact nearest-neighbour entity set for the same-box crosscheck.
@@ -168,6 +240,7 @@ fn query_mode(args: &[String]) {
         .unwrap_or_else(|e| panic!("read query {query_path}: {e}"));
     let graph = Graph::load_str(&nt, "ntriples").unwrap_or_else(|e| panic!("parse corpus: {e}"));
     let reg = sparq_geo::geof_registry();
+    let index = layers(&graph);
 
     // Best-of-iters over the FULL query (parse + plan + eval); the count must be
     // identical across iters (a drifting count would poison the size oracle).
@@ -175,8 +248,10 @@ fn query_mode(args: &[String]) {
     let mut us = f64::INFINITY;
     for _ in 0..iters {
         let t = Instant::now();
-        let r = sparq_engine::query_with_functions(&graph, &sparql, &reg)
-            .unwrap_or_else(|e| panic!("query {query_path}: {e}"));
+        let r = sparq_engine::with_spatial_index(index.clone(), || {
+            sparq_engine::query_with_functions(&graph, &sparql, &reg)
+        })
+        .unwrap_or_else(|e| panic!("query {query_path}: {e}"));
         us = us.min(t.elapsed().as_secs_f64() * 1e6);
         let c = comparable_count(&r);
         if let Some(prev) = count {

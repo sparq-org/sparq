@@ -63,10 +63,14 @@ pub struct SparqlLimits {
     /// Maximum time a query may keep changes waiting while it assembles its view (503 past it),
     /// its own wait for the change in progress included. Must be positive and shorter than the
     /// two-second mutation admission wait of the LWS mode, whose default is 500 ms. `None`, the
-    /// Solid default, leaves it to `timeout`; the LWS mode refuses it.
+    /// Solid default, leaves it to `timeout`; the LWS mode and read replicas refuse it.
     #[cfg(not(target_arch = "wasm32"))]
     pub barrier_budget: Option<std::time::Duration>,
 }
+
+/// The default of [`SparqlLimits::barrier_budget`] where there is one.
+#[cfg(not(target_arch = "wasm32"))]
+const BARRIER_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Default for SparqlLimits {
@@ -84,13 +88,23 @@ impl Default for SparqlLimits {
 }
 
 impl SparqlLimits {
+    /// The defaults of a read replica in Solid mode. A query that keeps changes waiting there
+    /// also keeps every read waiting for the writer's newest commit.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn replica() -> Self {
+        Self {
+            barrier_budget: Some(BARRIER_BUDGET),
+            ..Self::default()
+        }
+    }
+
     /// The defaults of the LWS mode.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn lws() -> Self {
         Self {
             max_resources: Some(10_000),
             max_bytes: Some(64 << 20),
-            barrier_budget: Some(std::time::Duration::from_millis(500)),
+            barrier_budget: Some(BARRIER_BUDGET),
             ..Self::default()
         }
     }

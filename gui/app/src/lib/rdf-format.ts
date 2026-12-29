@@ -68,12 +68,21 @@ const CONTENT_TYPE_FORMATS: Record<string, string> = {
   "application/n-quads": "nquads",
   "application/trig": "trig",
   "application/ld+json": "jsonld",
+  "application/vc": "jsonld",
+  "application/vp": "jsonld",
+  "application/vc+ld+json": "jsonld",
+  "application/vp+ld+json": "jsonld",
 };
+
+export const JWT_MESSAGE = "Signed JWT credentials cannot be imported yet.";
 
 /** Engine format for a response `Content-Type`, or `undefined` if unrecognised / absent. */
 export function formatFromContentType(contentType: string | null): string | undefined {
   if (!contentType) return undefined;
   const mime = contentType.split(";")[0].trim().toLowerCase();
+  if (["application/vc+jwt", "application/vp+jwt", "application/vc+sd-jwt", "application/dc+sd-jwt"].includes(mime)) {
+    throw new Error(JWT_MESSAGE);
+  }
   return CONTENT_TYPE_FORMATS[mime];
 }
 

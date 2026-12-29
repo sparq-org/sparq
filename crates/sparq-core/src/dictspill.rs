@@ -37,7 +37,7 @@
 
 use crate::dict::{self, Dict, Id, TermParts};
 use rustc_hash::FxHashMap;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// The byte-string-keyed ingest intern-cache map (`ShardState::cache`). Kept on FxHash:
@@ -959,6 +959,8 @@ pub(crate) fn consolidate(mut st: SpillInterner, dir: &Path, tmp: &Path, cfg: &S
     // rank == the sharded path's local id order) and stream-write every dictionary file
     // in final-id order. Nothing term-shaped stays resident.
     ensure_disk(dir, cfg.disk_floor)?;
+    // Before `numer_w` and `tempi_w`, which use the same temporary names.
+    crate::empty_derived_caches(dir).map_err(io_err)?;
     let mut prefixes = TableBuilder::default();
     let mut datatypes = TableBuilder::default();
     let mut terms_w =
@@ -968,7 +970,9 @@ pub(crate) fn consolidate(mut st: SpillInterner, dir: &Path, tmp: &Path, cfg: &S
     let mut numer_w = BufWriter::new(
         crate::FreshFile::create(&dir.join(crate::NUMERIC_CACHE_FILE)).map_err(io_err)?,
     );
+    // Without gates, until every term has been seen.
     numer_w.write_all(&crate::NUMERICS_MAGIC).map_err(io_err)?;
+    let mut gates = 0;
     let mut tempi_w = BufWriter::new(
         crate::FreshFile::create(&dir.join(crate::TEMPORAL_CACHE_FILE)).map_err(io_err)?,
     );
@@ -1018,7 +1022,9 @@ pub(crate) fn consolidate(mut st: SpillInterner, dir: &Path, tmp: &Path, cfg: &S
                     // acceptance set (so a per-datatype-ill-formed lexical folds to the NaN
                     // cache-miss sentinel identically in either build path).
                     let numeric = if lang.is_none() && crate::is_numeric_datatype_str(datatype) {
-                        crate::cached_numeric_f64(value, datatype)
+                        let cell = crate::cached_numeric_f64(value, datatype);
+                        gates |= crate::numeric_gate_of(value, datatype, !cell.is_nan());
+                        cell
                     } else {
                         f64::NAN
                     };
@@ -1146,17 +1152,6 @@ pub(crate) fn consolidate(mut st: SpillInterner, dir: &Path, tmp: &Path, cfg: &S
     // Flush the dictionary blobs (leaf records + appended triple-term records).
     crate::commit_fresh(terms_w).map_err(io_err)?;
     crate::commit_fresh(offs_w).map_err(io_err)?;
-    crate::commit_fresh(numer_w).map_err(io_err)?;
-
-    // temporals-v4.bin layout = all instants then all flags: append the spilled flags.
-    flags_w.flush().map_err(io_err)?;
-    drop(flags_w);
-    {
-        let mut fr = BufReader::new(std::fs::File::open(&flags_path).map_err(io_err)?);
-        std::io::copy(&mut fr, &mut tempi_w).map_err(io_err)?;
-        crate::commit_fresh(tempi_w).map_err(io_err)?;
-        std::fs::remove_file(&flags_path).ok();
-    }
 
     // dict-meta.bin (version header + prefixes + datatypes + term count) — identical bytes to
     // `save_mmap`. (review 1409) The version header records the id-space partition.
@@ -1193,6 +1188,21 @@ pub(crate) fn consolidate(mut st: SpillInterner, dir: &Path, tmp: &Path, cfg: &S
         }
         crate::commit_fresh(hw).map_err(io_err)?;
         crate::commit_fresh(iw).map_err(io_err)?;
+    }
+
+    // The caches last: they describe the complete dictionary.
+    numer_w.seek(SeekFrom::Start(0)).map_err(io_err)?;
+    numer_w.write_all(&crate::numerics_header(gates)).map_err(io_err)?;
+    crate::commit_fresh(numer_w).map_err(io_err)?;
+
+    // temporals-v4.bin layout = all instants then all flags: append the spilled flags.
+    flags_w.flush().map_err(io_err)?;
+    drop(flags_w);
+    {
+        let mut fr = BufReader::new(std::fs::File::open(&flags_path).map_err(io_err)?);
+        std::io::copy(&mut fr, &mut tempi_w).map_err(io_err)?;
+        crate::commit_fresh(tempi_w).map_err(io_err)?;
+        std::fs::remove_file(&flags_path).ok();
     }
 
     Ok(RemapPlan { staged_path, staged_count, shards: shards_out, tt_finals: tt_finals.per_occurrence })
@@ -1237,7 +1247,6 @@ fn finalize_triple_terms(
 
     // Random-access reader over a shard's dense `seq -> final id` remap file (4 B/entry).
     // Triple terms are rare, so per-component seeks are cheap; opened lazily per shard.
-    use std::io::{Seek, SeekFrom};
     let mut remap_files: Vec<Option<std::fs::File>> = (0..shards_out.len()).map(|_| None).collect();
     let mut leaf_final = |shard: usize, seq: u32| -> Result<u32, String> {
         let f = match &mut remap_files[shard] {

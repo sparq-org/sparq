@@ -24,7 +24,8 @@ fabricated; secondary reporting is marked.
 
 Grounded in `crates/sparq-vectors` (+ `-sim`, `-introspect`, `-nlq`, `-text`) and the skills/research.
 
-**`sparq-vectors` (the ANN crate).** Opt-in, separate crate; the default + wasm builds don't compile it.
+**`sparq-vectors` (the ANN crate).** The default engine and lean wasm builds omit it.
+The optional `sparq-vectors-wasm` bundle runs exact scans in the browser.
 - **Store:** one f32 embedding per dict **term id**, flat mmap `.spqv` (id → `header + id·stride`, O(1),
   zero-copy). Sparse by design (entities, not every literal). `StreamingWriter` for O(1)-RAM builds;
   `open_from_bytes` for filesystem-less. A **graph fingerprint** guards against dict-id-shifting rebuilds.

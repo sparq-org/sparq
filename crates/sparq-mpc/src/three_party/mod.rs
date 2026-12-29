@@ -76,11 +76,13 @@
 //! The protocol, its costs, and the probability that a holder has to give up are in
 //! `research/mpc-three-party-engine.md`.
 
+mod checked;
 mod holder;
 mod math;
 mod net;
 mod party;
 mod plan;
+mod proof;
 mod query;
 mod reorder;
 pub mod sparql;

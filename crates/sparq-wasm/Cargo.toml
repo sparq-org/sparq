@@ -33,6 +33,10 @@ js-sys = { version = "0.3", optional = true }
 # bundle. This is the (a) WASM consumer of #162 — the (c) HTTP endpoint is separate.
 sparq-shacl = { path = "../sparq-shacl", default-features = false, optional = true }
 
+# #3709: the generated SHACL Compact Syntax parser behind the `scs` feature. Its only
+# dependency is `oxrdf`. OPTIONAL, so the lean default bundle links none of it.
+sparq-shaclc = { path = "../sparq-shaclc", optional = true }
+
 # sq-1dd5t (#1047): expose RDFC-1.0 (RDF Dataset Canonicalization) to the
 # @sparq-org/sparq RDF/JS `Dataset` (toCanonical / equals / contains), OPT-IN behind the
 # `canon` feature (OFF by default). `default-features = false` drops `sparq-core`'s
@@ -103,14 +107,16 @@ shacl = ["dep:sparq-shacl"]
 # sq-yqi1: also compile SHACL Advanced Features (sh:rule) into the binding.
 # Implies `shacl`; OFF by default.
 shacl-af = ["shacl", "sparq-shacl/shacl-af"]
-# sq-quly (#796): expose `sparq-shacl`'s SHACL Compact Syntax (SCS) parser
+# sq-quly (#796): expose the strict SHACL Compact Syntax (SCS) parser of `sparq-shaclc`
 # as the `Store::parseShaclCompact(text, base?)` wasm binding — SCS text → the shapes
 # graph serialised as Turtle. OFF by default so the lean bundle is byte-identical to
-# before. Implies BOTH `shacl` (forwards to `sparq-shacl/scs`, which lives under that
-# dep) AND `serialize-rdf` (the binding REUSES the existing `Store::serialize` engine
-# writer to emit the shapes graph as Turtle — it rolls no new serializer). The site
-# REPL build (js `build:wasm`) turns it on.
-scs = ["shacl", "serialize-rdf", "sparq-shacl/scs"]
+# before. Implies BOTH `shacl` (`sparq-shacl` builds the shapes graph from the parsed
+# triples) AND `serialize-rdf` (the binding REUSES the existing `Store::serialize` engine
+# writer to emit the shapes graph as Turtle — it rolls no new serializer). It does not
+# turn on `sparq-shacl/scs`, the deprecated hand-written parser (#3709;
+# tests/shacl_compact.rs checks this line). The site REPL build (js `build:wasm`) turns
+# it on.
+scs = ["shacl", "serialize-rdf", "dep:sparq-shaclc"]
 # sq-dvyi: JSON-LD ingest in the browser, OPT-IN behind the `jsonld` feature
 # (OFF by default). Forwards to sparq-core's `jsonld` feature so the parser is
 # only linked when enabled. The DEFAULT (lean) bundle — the one scripts/ci-bench.sh tracks
@@ -206,6 +212,11 @@ stream-ingest = ["dep:oxttl", "dep:sparq-jsonld"]
 # wasm-deps-guard checks `-e no-dev`), and its runner pairs with the crate's
 # wasm-bindgen 0.2.122 (the 0.3.x line is co-released with the 0.2.x wasm-bindgen).
 wasm-bindgen-test = "0.3"
+# tests/shacl_compact.rs compares `Store.parseShaclCompact` with the deprecated parser
+# behind `sparq-shacl/scs`, and reads Turtle with an independent parser. Dev-only: cargo
+# does not unify dev-dependency features into a build of the bundle.
+sparq-shacl = { path = "../sparq-shacl", default-features = false, features = ["scs"] }
+oxttl.workspace = true
 
 [package.metadata.wasm-pack.profile.release]
 # Optimise the wasm for size.

@@ -103,9 +103,7 @@ categories = ["database-implementations", "parsing", "science"]
 # Term model + parsers (best-in-class; we build the store + engine ourselves).
 oxrdf = { version = "0.3", features = ["rdf-12"] }
 oxttl = { version = "0.2", features = ["rdf-12"] }
-# JSON-LD parser (same oxigraph family as oxrdf/oxttl, pure-Rust + wasm-portable — no
-# native-only deps, so it is safe in the lean wasm bundle). sq-dvyi: the
-# engine-side JSON-LD ingest the browser REPL's upload/URL path needs.
+# Independent comparison parser for sparq-conformance/jsonld-suite only.
 oxjsonld = { version = "0.2", features = ["rdf-12"] }
 # RDF/XML parser (same oxigraph family; the version sparq-server already pins for its GSP
 # request-body reader + conformance harness, so it is proven in-tree). sq-f47w1
@@ -155,6 +153,14 @@ instant-distance = "0.6"
 # (#3712). Already in the tree transitively (ureq / axum / url), audited via the imported
 # Mozilla + Bytecode-Alliance cargo-vet sets; no_std, zero deps.
 percent-encoding = "2.3"
+
+# The tests spend much of their time in dependencies (hashing, signatures, curve
+# arithmetic, RDF terms), which every pull request then runs unoptimised. They compile once
+# and are cached, so they are optimised; most of the workspace's own crates, compiled on
+# every run, are not. Overflow checks and debug assertions stay on in both. A crate's own
+# line below replaces this one.
+[profile.dev.package."*"]
+opt-level = 1
 
 # sparq-vectors' accuracy gate (HNSW recall@10 vs brute force on 50k vectors) runs as
 # an ordinary `cargo test`, but HNSW construction at opt-level 0 is minutes-slow. These

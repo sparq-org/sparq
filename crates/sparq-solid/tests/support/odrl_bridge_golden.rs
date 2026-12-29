@@ -34,6 +34,15 @@ pub(crate) fn graph_snapshot(graph: &Graph) -> Value {
     json!({"default": triples(graph), "named": named})
 }
 
+/// The goldens pin what the bridge decides and mirrors. The rule-origin records beside
+/// the mirror came later and have their own tests in `odrl_bridge.rs`.
+fn without_rule_origins(mut snapshot: Value) -> Value {
+    if let Some(Value::Array(triples)) = snapshot.pointer_mut("/named/<urn:sparq:auth-bridged>") {
+        triples.retain(|t| !t.as_str().unwrap().starts_with("<urn:sparq:odrl-origin?"));
+    }
+    snapshot
+}
+
 // oxttl gives anonymous nodes a fresh hexadecimal label on each source load.
 // Preserve authored labels and all other wording; rename only generated labels,
 // consistently within an outcome. These labels also differ on main versus itself.
@@ -130,9 +139,11 @@ pub(crate) fn check(
         }
     };
     normalize_generated_nodes(&mut outcome, policy, &mut BTreeMap::new());
-    let input = json!({"policy": policy, "request": format!("{request:?}"), "before": before});
+    // `violated_duties` is newer than the goldens and empty in every one of these requests.
+    let request = format!("{request:?}").replace(", violated_duties: {}", "");
+    let input = json!({"policy": policy, "request": request, "before": without_rule_origins(before)});
     let key = serde_json::to_string(&input).unwrap();
-    let actual = json!({"input": input, "outcome": outcome, "graph": graph_snapshot(graph)});
+    let actual = json!({"input": input, "outcome": outcome, "graph": without_rule_origins(graph_snapshot(graph))});
     if let Ok(dir) = std::env::var("ODRL_BRIDGE_GOLDEN_DIR") {
         let hash = key.bytes().fold(0xcbf29ce484222325u64, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x100000001b3)

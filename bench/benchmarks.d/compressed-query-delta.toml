@@ -1,0 +1,15 @@
+# sq-7d3dj.32.2.2 — compressed-query-delta: per-query latency A/B
+# raw vs SPARQ_STORE_PROFILE=compressed on WatDiv, with correctness cross-check.
+[[benchmark]]
+id          = "compressed-query-delta"
+name        = "Compressed-store per-query latency delta (raw vs SPARQ_STORE_PROFILE=compressed)"
+category    = "compression"
+measures    = "per-query min-of-N latency (us) in raw mode and compressed mode on the WatDiv Basic-Testing suite (16 queries); solution-count agreement in BOTH modes vs bench/watdiv/expected-rows.tsv (correctness gate); raw_us + comp_us per query in the JSON envelope"
+invoke      = "scripts/bench/compressed-query-delta.sh [out.json]   # env: SF=1 ITERS=3"
+source      = "scripts/bench/compressed-query-delta.sh; crates/sparq-cli/src/main.rs (cmd_bench + SPARQ_STORE_PROFILE env, sq-7d3dj.32.2.1); bench/watdiv/{gen.sh,queries,expected-rows.tsv}"
+dataset     = "REAL WatDiv v0.6 generator at SF=1 (same sha256-pinned tarball as the watdiv suite); bench/watdiv/gen.sh deterministic seed-1; ~106k distinct N-Triples"
+quiet_box_sensitive = true  # wall-clock latency; canonical numbers from a quiet EC2 box (sq-7d3dj.32.2.3)
+pinning     = "watdiv tarball sha256 + seed-1 RNG PIN; SF (default 1); ITERS (default 3); query dir bench/watdiv/queries; expected-rows.tsv"
+records_to  = "stdout (single-line JSON envelope with rows array); optional [out.json] arg; canonical EC2 timings in sq-7d3dj.32.2.3 envelope"
+featured    = false  # internal A/B harness for the compression programme; not a dashboard series (work-box timings are non-canonical)
+status      = "ok"

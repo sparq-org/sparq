@@ -1,6 +1,7 @@
 #[path = "../examples/answers/scenario.rs"]
 mod scenario;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use p256::elliptic_curve::Generate;
 use scenario::*;
 use sparq_zk_answers::*;
 use sparq_zk_query::request::SignatureMode;
@@ -118,6 +119,22 @@ fn native_circuit_comparison() {
     for q in [Q1, POSITIVE] {
         let circuit = Circuit::prepare(&compiler, q, BOUNDS, SignatureMode::Hidden).unwrap();
         compare(q, &wallet, &keys, Some(&circuit));
+        let indexed = Circuit::prepare_with_profile(
+            &compiler,
+            q,
+            BOUNDS,
+            SignatureMode::Hidden,
+            indexed_profile(q),
+        )
+        .unwrap();
+        // The offer declares the method identifier of its opening profile, the
+        // same one the inner request descriptor and canonical RDF carry.
+        assert_eq!(circuit.declaration().iri, sparq_zk_query::request::METHOD);
+        assert_eq!(
+            indexed.declaration().iri,
+            sparq_zk_query::request::INDEXED_METHOD
+        );
+        compare(q, &wallet, &keys, Some(&indexed));
     }
     let revealed = Circuit::prepare(&compiler, POSITIVE, BOUNDS, SignatureMode::Revealed).unwrap();
     let mut req = request(POSITIVE, &keys, &[&revealed]);
@@ -869,7 +886,8 @@ _:x <urn:record> <urn:item{i}> .
 }
 
 #[test]
-fn full_disclosure_numbers_credentials_in_commitment_order() {
+fn full_disclosure_numbers_graphs_in_result_order_after_authentication() {
+    use sparq_proved_evaluator_model::authenticated_rdf as auth;
     let key = sparq_vc::SigningKey::generate();
     let keys = [IssuerKey {
         issuer: ISSUER.into(),
@@ -893,6 +911,7 @@ fn full_disclosure_numbers_credentials_in_commitment_order() {
         let wallet = Wallet {
             ed25519: documents
                 .iter()
+                .rev()
                 .map(|(_, _, doc)| credential(doc, &key, "urn:key"))
                 .collect(),
             ..Default::default()
@@ -902,21 +921,43 @@ fn full_disclosure_numbers_credentials_in_commitment_order() {
             &keys,
             &[&FullDisclosure],
         );
-        let p = prove(&FullDisclosure, &req, &wallet, &options()).unwrap();
-        let Answer::Select { mut rows, .. } = p.result else {
+        // Check the commitment order on the authenticated documents. The
+        // public graph labels no longer expose those internal positions.
+        let data = auth::PrivateCredentials {
+            credentials: wallet.ed25519.clone(),
+            salt: [7; 32],
+        };
+        let (commitment, graphs) = auth::disclosed_documents(
+            &data,
+            &req.issuer_policy(VmSuite::EddsaRdfc2022),
+            &req.digest().unwrap(),
+        )
+        .unwrap();
+        let values: Vec<_> = graphs
+            .iter()
+            .flatten()
+            .filter(|q| q.predicate.as_str() == "urn:v")
+            .map(|q| q.object.to_string())
+            .collect();
+        assert_eq!(
+            values,
+            documents.each_ref().map(|(_, value, _)| value.clone())
+        );
+        let options = Options {
+            salt: Some(data.salt),
+            ..options()
+        };
+        let p = prove(&FullDisclosure, &req, &wallet, &options).unwrap();
+        assert_eq!(p.commitment, commitment);
+        let Answer::Select { rows, .. } = p.result else {
             panic!("SELECT expected")
         };
-        let digest = req.digest().unwrap();
-        let mut expected: Vec<_> = (0..)
-            .zip(&documents)
-            .map(|(i, (_, value, _))| {
-                let graph = sparq_zk_query::credential::credential_graph(digest, i).unwrap();
-                let name = format!("_:gu{}", URL_SAFE_NO_PAD.encode(graph.enc));
-                vec![Some(value.clone()), Some(name)]
-            })
-            .collect();
-        rows.sort();
-        expected.sort();
+        let expected = [0, 1].map(|i| {
+            [
+                Some(format!("\"{trial}{i}\\uFFFE\"")),
+                Some(format!("_:b{i}")),
+            ]
+        });
         assert_eq!(rows, expected, "{trial}");
     }
 }
@@ -1079,7 +1120,7 @@ fn full_disclosure_rows_follow_the_canonical_order() {
     };
     let cell = |row: usize| rows[row][0].as_deref();
     assert_eq!(rows[0], [None, Some("\"q\"".into())]);
-    assert!(cell(1).unwrap().starts_with("_:"));
+    assert_eq!(cell(1), Some("_:b0"));
     assert_eq!(
         [cell(2), cell(3), cell(4), cell(5)],
         [
@@ -1102,7 +1143,7 @@ fn full_disclosure_rows_follow_the_canonical_order() {
             &reordered.encode(),
             &verifier(&store)
         ),
-        Err(Rejection::ResultMismatch)
+        Err(Rejection::ResultForm)
     );
     assert_eq!(
         verify(&FullDisclosure, &req, &p.encode(), &verifier(&store)),
@@ -1128,8 +1169,8 @@ fn full_disclosure_requires_a_subject_on_the_credential_root() {
         .collect();
     let ed = sparq_vc::SigningKey::generate();
     let bbs = sparq_zkrdf::bbs::SecretKey::generate();
-    let sd_key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
-    let point = sd_key.verifying_key().to_encoded_point(true);
+    let sd_key = p256::ecdsa::SigningKey::generate();
+    let point = sd_key.verifying_key().to_sec1_point(true);
     let key = |vm: &str, key| IssuerKey {
         issuer: ISSUER.into(),
         verification_method: vm.into(),
@@ -1292,7 +1333,7 @@ fn native_ecdsa_lender() {
     let crs = std::env::temp_dir().join("sparq_noir_query_crs");
     let compiler = compiler(dir.path(), &crs);
     use p256::ecdsa::{Signature, SigningKey, signature::Signer};
-    let signer = SigningKey::random(&mut rand_core::OsRng);
+    let signer = SigningKey::generate();
     let (wallet, keys) = bank_with_p256(&signer);
     for (q, expected) in [
         (Q1, Answer::Ask(false)),
@@ -1361,7 +1402,7 @@ fn native_ecdsa_lender() {
     let mut substituted = p.clone();
     edit_proof(&mut substituted, |frame| {
         let disclosure = &mut frame["signatures"][0];
-        let point = signer.verifying_key().to_encoded_point(true);
+        let point = signer.verifying_key().to_sec1_point(true);
         assert_eq!(
             disclosure["key"],
             format!("u{}", URL_SAFE_NO_PAD.encode(point))
@@ -1599,14 +1640,14 @@ fn mldsa44_disclosure_and_replay_share_the_issuer_policy() {
 
 #[test]
 fn selective_identity_follows_the_base_proof_across_views() {
-    let signing = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+    let signing = p256::ecdsa::SigningKey::generate();
     let keys = [IssuerKey {
         issuer: "urn:issuer".into(),
         verification_method: "urn:issuer:p256".into(),
         key: Key::P256(
             signing
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .try_into()
                 .unwrap(),
@@ -2095,6 +2136,7 @@ fn bbs_verifier_requires_distinct_issuers_across_disclosed_views() {
             "request_digest": digest, "dataset": {"credentials": views, "salt": salt}
         });
         let p = AnswerPresentation {
+            conditions: Vec::new(),
             method: method.declaration().iri.into(),
             suite: sd::BBS_SUITE.into(),
             request_digest: digest,
@@ -2187,14 +2229,14 @@ fn zkrdf_requires_the_listed_issuer_for_the_signing_key() {
 
 #[test]
 fn selective_limits_apply_across_the_whole_frame() {
-    let signing = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+    let signing = p256::ecdsa::SigningKey::generate();
     let keys = [IssuerKey {
         issuer: ISSUER.into(),
         verification_method: "urn:bank:sd".into(),
         key: Key::P256(
             signing
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .try_into()
                 .unwrap(),

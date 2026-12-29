@@ -57,9 +57,17 @@ use std::path::{Path, PathBuf};
 struct Scope {
     root: PathBuf,
     whole_filesystem: bool,
-    /// The files that need no more syncing than the barrier's.
-    #[cfg(test)]
-    handled: std::collections::HashSet<PathBuf>,
+}
+
+/// The files that need no more syncing than the barrier's, on whichever thread they were
+/// written: a builder's helper threads sync theirs at once.
+#[cfg(test)]
+static HANDLED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(test)]
+fn handled() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<PathBuf>> {
+    HANDLED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 thread_local! {
@@ -93,11 +101,7 @@ pub(super) fn sync_contents(file: &std::fs::File, path: &Path) -> std::io::Resul
         "file-synced"
     };
     #[cfg(test)]
-    SCOPE.with(|scope| {
-        if let Some(scope) = scope.borrow_mut().as_mut() {
-            scope.handled.insert(path.to_path_buf());
-        }
-    });
+    handled().insert(path.to_path_buf());
     Ok(step)
 }
 
@@ -118,11 +122,16 @@ impl StagedSync {
             let previous = scope.borrow_mut().replace(Scope {
                 root: root.to_path_buf(),
                 whole_filesystem: filesystem.is_some(),
-                #[cfg(test)]
-                handled: files_with_contents(root).into_iter().collect(),
             });
             debug_assert!(previous.is_none(), "one staged base per thread at a time");
         });
+        #[cfg(test)]
+        {
+            // The staging path is reused from swap to swap: forget what an earlier one held.
+            let mut handled = handled();
+            handled.retain(|file| !file.starts_with(root));
+            handled.extend(files_with_contents(root));
+        }
         Ok(Self {
             root: root.to_path_buf(),
             filesystem,
@@ -325,17 +334,15 @@ fn files_with_contents(dir: &Path) -> Vec<PathBuf> {
 /// otherwise.
 #[cfg(test)]
 fn assert_all_handled(root: &Path) {
-    SCOPE.with(|scope| {
-        let scope = scope.borrow();
-        let handled = &scope.as_ref().expect("finished once").handled;
-        for file in files_with_contents(root) {
-            assert!(
-                handled.contains(&file),
-                "{} was staged but not written as a `FreshFile`",
-                file.display()
-            );
-        }
-    });
+    let files = files_with_contents(root);
+    let handled = handled();
+    for file in files {
+        assert!(
+            handled.contains(&file),
+            "{} was staged but not written as a `FreshFile`",
+            file.display()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -347,6 +354,30 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    /// The check of [`StagedSync::finish`] sees a helper thread's files, and nothing of an
+    /// earlier swap at the same path.
+    #[test]
+    fn only_files_written_as_fresh_files_pass_the_check() {
+        let dir = scratch("handled");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file");
+        let sync = StagedSync::begin(&dir).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut fresh = crate::FreshFile::create(&file).unwrap();
+                std::io::Write::write_all(&mut fresh, b"contents").unwrap();
+                fresh.commit().unwrap();
+            });
+        });
+        sync.finish().unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let sync = StagedSync::begin(&dir).unwrap();
+        std::fs::write(&file, b"contents").unwrap();
+        let unsynced = std::panic::AssertUnwindSafe(|| sync.finish());
+        assert!(std::panic::catch_unwind(unsynced).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[cfg(target_os = "linux")]

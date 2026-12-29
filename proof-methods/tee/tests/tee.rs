@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use p384::ecdsa::SigningKey;
-use rand_core::OsRng;
+use p384::elliptic_curve::Generate;
 use sparq_proved_evaluator_model::DatasetAuthority;
 use sparq_proved_evaluator_model::authenticated_rdf::{self as auth, Request};
 use sparq_proved_evaluator_model::v3::CanonicalResult;
@@ -405,10 +405,10 @@ fn chain_rejection(nitro: &mut TestNitro, now: u64) -> &'static str {
 
 #[test]
 fn certificate_path_constraints() {
-    let root_key = SigningKey::random(&mut OsRng);
-    let mid_key = SigningKey::random(&mut OsRng);
-    let extra_key = SigningKey::random(&mut OsRng);
-    let leaf_key = SigningKey::random(&mut OsRng);
+    let root_key = SigningKey::generate();
+    let mid_key = SigningKey::generate();
+    let extra_key = SigningKey::generate();
+    let leaf_key = SigningKey::generate();
     let root = cert(Profile::Root, "CN=test-root", &root_key, &root_key);
     // Ahead of the certificates built below, whose notBefore is truncated to
     // the whole second they are built in.
@@ -606,4 +606,56 @@ fn certificate_path_constraints() {
     let request = fixtures::request(query("Q1"), DatasetAuthority::HolderDeclared, NONCE);
     let (statement, proof) = present(&mut nitro, &request, 1);
     assert!(verify(&request, &statement, &proof, &policy, now).is_ok());
+}
+
+#[test]
+fn p384_certificate_and_cose_bytes() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use p384::pkcs8::{DecodePrivateKey, EncodePrivateKey};
+
+    let der = STANDARD
+        .decode(concat!(
+            "MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDAHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH",
+            "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwehZANiAASwG/xKLX/iCV5mJ8xcr5q9FT1bVR/n9tphXanRv9EB",
+            "6NGR6FkCwKNOqjoW5maIC3MFn2WMTWpuV8CVnegBCbD6a1a9Y9HVcBqT0VMi8iZ6FVJmQcYM0HyRKm31",
+            "iqmT2Js=",
+        ))
+        .unwrap();
+    let key = SigningKey::from_pkcs8_der(&der).unwrap();
+    assert_eq!(&key.to_bytes()[..], &[7; 48]);
+    assert_eq!(key.to_pkcs8_der().unwrap().as_bytes(), der);
+    assert!(SigningKey::from_pkcs8_der(&der[1..]).is_err());
+    let mut wrong_point = der;
+    *wrong_point.last_mut().unwrap() ^= 1;
+    assert!(SigningKey::from_pkcs8_der(&wrong_point).is_err());
+
+    let root = cert_with(
+        Profile::Root,
+        "CN=bytes",
+        &key,
+        &key,
+        window(1_700_000_000_000, 3600),
+        |_| {},
+    );
+    assert_eq!(
+        STANDARD.encode(&root),
+        concat!(
+            "MIIBjjCCARSgAwIBAgIBATAKBggqhkjOPQQDAzAQMQ4wDAYDVQQDDAVieXRlczAeFw0yMzExMTQyMjEz",
+            "MjBaFw0yMzExMTQyMzEzMjBaMBAxDjAMBgNVBAMMBWJ5dGVzMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE",
+            "sBv8Si1/4gleZifMXK+avRU9W1Uf5/baYV2p0b/RAejRkehZAsCjTqo6FuZmiAtzBZ9ljE1qblfAlZ3o",
+            "AQmw+mtWvWPR1XAak9FTIvImehVSZkHGDNB8kSpt9Yqpk9ibo0IwQDAdBgNVHQ4EFgQU/VDXXc6AYmtP",
+            "2/GfQ1Jrh82KK14wDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwMDaAAw",
+            "ZQIxAIrSvJdbQi0DO4GPVhRltwdlMb5fM4zqNbgzV+SwjPbZ9TgL9tjd/iwICz6t0BfUTAIwbLy7Bt5S",
+            "IXFOIBR9JQI4/O/Em+b4XWVIZ9s7eeAasXBLFwa9iCw5g3PYigzpNDEW",
+        )
+    );
+    let nitro = TestNitro::with_chain(root, vec![], vec![], key);
+    let cose = nitro.sign_parts(vec![0xa1, 1, 0x38, 34], vec![], b"payload".to_vec());
+    assert_eq!(
+        STANDARD.encode(cose),
+        concat!(
+            "0oREoQE4IqBHcGF5bG9hZFhg92IrsgGN7f+QM9bqbTeiVoa2ZX+sh70rNQjaSKLCncV+skDPKUopt440",
+            "iLkvNYoIMO47T70Fmh/6C5RPog9uFLERlG+8J6tJHEyE3AbX5ePleP+GuDbQRjAwxul+gvhW",
+        )
+    );
 }

@@ -2780,7 +2780,7 @@ fn empty_range_check_is_confined_to_plain_joins_before_projection() {
         panic!()
     };
     let input = budget::with_budget(&live, || {
-        eval_flat_select(&g, patterns, &[], BgpOutput::PlainSelect(variables))
+        eval_flat_select(&g, patterns, &[], BgpOutput::PlainSelect(variables), None)
     })
     .unwrap();
     assert!(RANGE_CHECKED.take());

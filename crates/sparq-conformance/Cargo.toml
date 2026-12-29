@@ -60,7 +60,7 @@ rdfxml = ["sparq-core/rdfxml"]
 # back to RDF for the fromRdf semantic-equivalence comparison).
 # sq-kk1mq — also enables dep:sparq-jsonld so the expand lane can call
 # the native expand() algorithm directly instead of going through the RDF writer.
-jsonld-suite = ["sparq-core/jsonld", "sparq-engine/serialize-rdf", "dep:oxjsonld", "dep:sparq-jsonld", "sparq-jsonld/html"]
+jsonld-suite = ["sparq-core/jsonld", "sparq-engine/serialize-rdf", "dep:oxjsonld", "dep:sparq-jsonld", "sparq-jsonld/html", "sparq-jsonld/oxrdf", "dep:sparq-canon"]
 # sq-jocpn — run the whole conformance lane (including the W3C rdf-turtle suite in
 # `turtle_suite.rs`, which parses THROUGH `sparq_core::Graph::parse_to_triples_with_base`) with the
 # native byte-level Turtle parser instead of oxttl. OFF by default; enabling it forwards to
@@ -162,35 +162,11 @@ el-suite = ["dep:sparq-reason-el", "sparq-reason-el/rbox", "sparq-reason-el/cdom
 # ci.yml el-suite lane (`--features el-suite,el-suite-par`). Pure-Rust, no new deps.
 el-suite-par = ["el-suite", "sparq-reason-el/par"]
 
-# sq-pbz04.4.5 (epic sq-pbz04.4) — the OWL 2 **Direct-Semantics arm** of the
-# OWL WG export (the `inference::dl_suite` runner + the crate-local `tests/dl_suite.rs`
-# floors). OPT-IN and OFF by default so the bare `cargo test -p sparq-conformance`, the
-# inference BINARY, and the default `--workspace` shards neither link the `sparq-reason-dl`
-# checker (nor, transitively, its `dispatch`-feature RL/EL reasoner deps) nor change a
-# single existing ratchet floor — the lean opt-in posture. Forwards to
-# `sparq-reason-dl/dispatch` (the L4 fragment-dispatch DirectChecker; depending on the
-# crate alone gives only L1–L3). Two lanes with TRI-STATE accounting
-# {Pass, Fail, OutOfFragment(reason)} — an ABSTENTION IS NEVER A PASS: the
-# profile-identification lane (the L2 syntactic checker vs the export's POSITIVE
-# `test:profile` tags ONLY — the explicit-negative direction was MEASURED and not adopted,
-# because L2's `In` is fragment-grammar membership and cannot refute full-profile
-# membership (runner module docs); nothing is inferred from a MISSING tag) and the
-# Direct consistency/entailment lane (the L4
-# dispatch under a PINNED deterministic count budget). HONESTLY a sparq EXTENSION ratchet
-# over the SCOPED FRAGMENT the layered checker implements — NOT full OWL 2 DL, and never
-# folded into standards-conformance totals; the dual-tagged tests' RDF-Based runs stay in
-# the owl_suite / el-suite lanes (separate semantics). When OFF the lane compiles to a
-# single self-SKIP `#[test]`. Pure-Rust, no new third-party deps.
-# sq-zfwzq: the arm also enables the opt-in transitive-roles extension
-# (`sparq-reason-dl/dl_transitive`), graduating the corpus's transitive consistency /
-# entailment / profile cases from fail-closed abstentions to definitive verdicts (floors
-# re-pinned with the per-mechanism evidence in `tests/dl_suite.rs`).
-# sq-fj8lj: the arm also enables the graduated QL dispatch branch
-# (`sparq-reason-dl/dispatch_ql` → sparq-reason-ql's DL-Lite_R consistency checker), so the
-# lane exercises the feature-on path. MEASURED at the pinned export snapshot: ZERO corpus
-# rows dispatch to the QL branch (in-QL ∧ not-RL ∧ not-EL forces a complement shape absent
-# from the extractable corpus — the pre-change abstention histogram had no
-# "QL consistency pending" entry), so every floor is UNCHANGED.
+# The optional OWL WG Direct arm checks positive and explicit negative profile
+# tags against owl2dl's DL, EL, QL and RL rules. A missing tag implies nothing.
+# Consistency and entailment use DirectChecker dispatch with a count budget.
+# tests/dl_suite.rs tracks these extension lanes separately from RDF-Based
+# Semantics. Abstentions and exclusions earn no credit.
 dl-direct = ["dep:sparq-reason-dl", "sparq-reason-dl/dispatch", "sparq-reason-dl/dl_transitive", "sparq-reason-dl/dispatch_ql"]
 
 # sq-ushvx (epic sq-my8wd) — the in-process SERVICE-federation test harness.
@@ -327,10 +303,7 @@ sparq-reason-ql = { path = "../sparq-reason-ql", optional = true }
 # EL-profiled OWL 2 test case. OFF by default (optional, behind `el-suite`) so the default
 # harness build links zero EL code — the lean opt-in posture.
 sparq-reason-el = { path = "../sparq-reason-el", optional = true }
-# sq-pbz04.4.5 — the OPT-IN layered OWL 2 Direct-Semantics checker (L1 fail-closed
-# extraction, L2 profile checker, L3 ALCH tableau, L4 dispatch via its `dispatch` feature),
-# used ONLY by the `dl-direct` arm. OFF by default (optional, behind `dl-direct`) so the
-# default harness build links zero Direct-Semantics code — the lean opt-in posture.
+# Full-model profile checks and Direct-Semantics reasoning for dl-direct.
 sparq-reason-dl = { path = "../sparq-reason-dl", optional = true }
 oxrdf.workspace = true
 oxttl.workspace = true
@@ -340,17 +313,9 @@ rustc-hash.workspace = true
 oxrdfxml = { version = "0.2", features = ["rdf-12"] }
 quick-xml = "0.41"
 serde_json = "1"
-# sq-oy1f.2 — JSON-LD parser, used ONLY by the `jsonld-suite` lane to
-# re-parse the engine writer's JSON-LD output back into RDF (the fromRdf
-# semantic-equivalence oracle). Same oxigraph family already in-tree; OFF by
-# default (optional, behind `jsonld-suite`) so the default harness build never
-# links it.
+# RDFC-1.0 credential bytes and an independent parser for the JSON-LD differential.
+sparq-canon = { path = "../sparq-canon", optional = true }
 oxjsonld = { workspace = true, optional = true }
-# sq-kk1mq — native JSON-LD expander, used ONLY by the expand lane of
-# the `jsonld-suite` to call the document-level expand() algorithm directly
-# (document-level JSON comparator oracle). OFF by default (optional, behind
-# `jsonld-suite`) so the default harness build never links it — the lean opt-in
-# posture.
 sparq-jsonld = { path = "../sparq-jsonld", optional = true, default-features = false }
 
 # sq-hmd7l.15 — the bench/jsonld comparative-harness runner (expand /

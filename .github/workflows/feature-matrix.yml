@@ -593,7 +593,8 @@ jobs:
       - name: Assert endpoint-only dependencies are absent from the core tier
         run: |
           set -euo pipefail
-          if cargo tree -p sparq-lws-core --no-default-features --edges normal | grep -Eq 'async-lock v|spargebra v|sparq-(core|engine) v'; then
+          tree="$(cargo tree -p sparq-lws-core --no-default-features --edges normal)"
+          if grep -Eq 'async-lock v|spargebra v|sparq-(core|engine) v' <<< "$tree"; then
             echo "::error::SPARQL endpoint dependency leaked into the pure Solid tier" >&2
             exit 1
           fi

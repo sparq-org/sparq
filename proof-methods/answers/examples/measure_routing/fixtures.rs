@@ -3,6 +3,7 @@
 //! licence itself is `sparq_vcq_disclosed::fixtures::licence`. Public test
 //! data only; keys are generated per run.
 
+use p256::elliptic_curve::Generate;
 use rand_core::{OsRng, RngCore};
 use sparq_vcq_disclosed::fixtures::licence::{self, Variant};
 use sparq_zk_answers::*;
@@ -145,7 +146,7 @@ impl Authority {
     pub fn generate() -> Self {
         Self {
             ed25519: sparq_vc::SigningKey::generate(),
-            p256: p256::ecdsa::SigningKey::random(&mut OsRng),
+            p256: p256::ecdsa::SigningKey::generate(),
             bbs2023: sparq_zkrdf::bbs::SecretKey::generate(),
             zkrdf: sparq_zkrdf::bbs::SecretKey::generate(),
             columns: sparq_zk::sig::SecretKey::generate().expect("column key"),
@@ -177,7 +178,7 @@ impl Authority {
                 Key::Ed25519(self.ed25519.verifying_key().to_bytes()),
             ),
             Method::EcdsaSd => {
-                let point = self.p256.verifying_key().to_encoded_point(true);
+                let point = self.p256.verifying_key().to_sec1_point(true);
                 (
                     vm("sd"),
                     Key::P256(point.as_bytes().try_into().expect("33 bytes")),
