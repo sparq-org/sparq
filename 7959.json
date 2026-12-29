@@ -1,0 +1,14 @@
+{
+ "pr": 7959,
+ "sha": "3b7d5d9b770b4ec10cbb535bf8fc0e5847815ded",
+ "title": "feat(gui): find resources by name in forms and the command palette",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
+ "joined": "2026-12-29T22:38:21.095053+00:00",
+ "hold_from": "2026-12-29T22:38:21.095053+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
