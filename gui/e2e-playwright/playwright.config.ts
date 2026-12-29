@@ -29,9 +29,9 @@ export default defineConfig({
 
   // Determinism doctrine §1.1 — 0 retries: a flaky test is a broken test.
   retries: 0,
-  // Serial execution keeps results deterministic across the shared WASM tab.
-  workers: 1,
-  fullyParallel: false,
+  // Every test has its own browser context, and the server only reads a finished export.
+  workers: "100%",
+  fullyParallel: true,
   forbidOnly: !!process.env.CI,
   reporter: process.env.CI ? [["github"], ["list"]] : [["list"]],
 
