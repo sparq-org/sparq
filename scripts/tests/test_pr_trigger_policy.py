@@ -75,7 +75,7 @@ BESIDES_THE_RELEASE_SUITES = frozenset({
 # The workflows that still start on every push to main, and why.
 ON_EVERY_PUSH = {
     "post-merge.yml": "starts the suites that are due",
-    "release-plz.yml": "tags the version commit and keeps the Release-PR current",
+    "release-plz.yml": "tags the version commit when its suites pass",
     "codeql.yml": "operationally disabled, as above",
 }
 # The suites that also keep a schedule: each looks for something that changes outside this
@@ -107,7 +107,6 @@ CI_MAIN_SHORTS = frozenset(
 RELEASE_PLZ = "short, one run at a time, and a release tag must not wait behind a suite"
 OUTSIDE_THE_LANES = {
     "ci-main.yml:test": "saves the cache pull requests restore, and is ci-main's longest job",
-    "release-plz.yml:release-plz-pr": RELEASE_PLZ,
     "release-plz.yml:release-plz-release": RELEASE_PLZ,
     "pages.yml:deploy": "short, and the workflow's own `pages` group already runs one at a time",
     "nightly-alerts.yml:alert": "seconds long, and it reports the suites that have finished",
