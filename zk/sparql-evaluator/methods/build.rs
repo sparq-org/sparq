@@ -136,7 +136,7 @@ fn main() {
         sources.extend(AUTHRDF_SOURCES);
     }
     if env::var_os("CARGO_FEATURE_MPC_INPUT").is_some() {
-        build.guest(&MPC_INPUT);
+        guests.push(&MPC_INPUT);
         sources.extend(AUTHRDF_SOURCES);
         sources.extend(["zk/sparql-evaluator/mpc-input", "zk/sparql-evaluator/methods/guest-mpc-input"]);
     }
