@@ -138,6 +138,7 @@ _:s <https://www.w3.org/ns/credentials/status#statusPurpose> "revocation" .
             .then(|| g16::Agreement::create(&[&wallet.columns[0]]).unwrap());
         template.input_commitment = agreement.as_ref().map(|a| a.commitment);
         let inputs = Inputs {
+            allow_conditions: false,
             allow_linkable: false,
             keys: &keys,
             snapshots: &snapshots,

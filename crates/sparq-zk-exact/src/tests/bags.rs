@@ -1,5 +1,6 @@
 mod bounded;
 mod choices;
+mod conditions;
 mod domains;
 mod inputs;
 mod malformed;
@@ -1331,8 +1332,14 @@ fn private_expression_bounds_do_not_truncate() {
     )
     .unwrap();
     let c = Imported::import(&signed).unwrap();
+    let mut long = req("SELECT (STRLEN(?x) AS ?n) { ?s <urn:label> ?x }", 1);
+    long.checks.conditions = vec![Condition::ShortText];
+    let plan = long.admit(long.verification_key).unwrap();
+    assert_eq!(
+        Relation::prepare(&long, &plan, &c).err(),
+        Some(Error::OutsideConditions(Condition::ShortText))
+    );
     for q in [
-        "SELECT (STRLEN(?x) AS ?n) { ?s <urn:label> ?x }",
         "SELECT (UCASE(?x) AS ?n) { ?s <urn:unicode> ?x }",
         "SELECT (?x * ?x AS ?n) { ?s <urn:small> ?x }",
         "SELECT ?x { ?s <urn:label> ?x } ORDER BY ?x",

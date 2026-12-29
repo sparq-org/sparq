@@ -516,11 +516,13 @@ impl Program {
             }
         }
         let constants = self.constants().into_iter().map(Wire::Constant);
-        let rows = db.run(
-            self,
-            &constants.collect::<Vec<_>>(),
-            &Wire::Constant(factor),
-        )?;
+        let rows = db
+            .run(
+                self,
+                &constants.collect::<Vec<_>>(),
+                &Wire::Constant(factor),
+            )
+            .map_err(|e| db.evaluation_error(e))?;
         let answer = any(&rows).value()?;
         if self.names.is_none() && !self.construct() {
             return Ok((answer, self.blank()));

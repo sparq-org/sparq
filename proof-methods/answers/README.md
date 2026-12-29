@@ -68,6 +68,13 @@ Selection chooses a wallet entry for private processing. Consent sees a
 self-verified candidate. Use the [scheduled carrier](../../crates/sparq-zk-exact/README.md#-exchange-and-disclosures)
 for transport. The measurement driver advances a fixture clock without sleeping.
 
+`ExactG16` carries the setup's `VerifierKey::conditions()` in the declaration's
+`dataConditions` parameter and in `AnswerPresentation::conditions`. For a nonempty
+list the declaration uses `Disclosure::ResultAndConditions`. Leave
+`Wallet::allow_conditions` false unless the holder authorizes the checks.
+A presentation shows that the data met the listed conditions, and a refusal can mean that it did not.
+The verifier must therefore name the conditions in the request, and the consent callback receives the proved list in `Evidence::conditions`.
+
 `DisclosedReevaluation`, `TeeAttestation` and `ZkVm` default to `eddsa-rdfc-2022`.
 Use `.with_suite(suite)` on each adapter to select another V5 suite. For
 zkVM execution, BBS pairing checks require the larger session limit selected

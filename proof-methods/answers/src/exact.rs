@@ -3,6 +3,38 @@ use super::*;
 use sparq_merkle_suite::columns;
 use sparq_zk_exact as g16;
 
+pub(super) mod conditions {
+    use super::*;
+
+    pub(crate) fn serialize<S: serde::Serializer>(
+        list: &[g16::Condition],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(list.iter().map(|c| c.as_str()))
+    }
+
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<g16::Condition>, D::Error> {
+        use serde::de::Error;
+        let names = Vec::<String>::deserialize(deserializer)?;
+        if !(1..=4).contains(&names.len()) || names.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(D::Error::custom("noncanonical dataConditions"));
+        }
+        names
+            .iter()
+            .map(|s| {
+                g16::Condition::parse(s).ok_or_else(|| D::Error::custom("unknown data condition"))
+            })
+            .collect()
+    }
+}
+
+pub(super) fn parameter(list: &[g16::Condition]) -> Option<String> {
+    (!list.is_empty())
+        .then(|| serde_json::json!(list.iter().map(|c| c.as_str()).collect::<Vec<_>>()).to_string())
+}
+
 type Selection = dyn Fn(&g16::Request) -> Option<usize> + Send + Sync;
 type Consent = dyn Fn(&g16::Request, &g16::Evidence) -> bool + Send + Sync;
 
@@ -78,7 +110,10 @@ impl ExactG16 {
             max_credentials: 1,
             verification_key: self.owner.digest(),
             issuers,
-            checks: g16::Checks::default(),
+            checks: g16::Checks {
+                conditions: self.owner.conditions().to_vec(),
+                ..Default::default()
+            },
             trust_list: None,
             input_commitment: None,
             query: r.query.clone(),
@@ -90,6 +125,7 @@ fn reject(e: g16::Error) -> Rejection {
     match e {
         g16::Error::UnsupportedQuery => Rejection::UnsupportedQuery,
         g16::Error::UnsupportedChecks => Rejection::UnsupportedChecks,
+        g16::Error::NeededConditions(list) => Rejection::NeededConditions(list),
         g16::Error::Credential => Rejection::Credential,
         g16::Error::Issuer => Rejection::Issuer,
         g16::Error::InvalidRequest => Rejection::InvalidRequest,
@@ -100,7 +136,7 @@ fn reject(e: g16::Error) -> Rejection {
 
 impl ProofMethod for ExactG16 {
     fn declaration(&self) -> Declaration {
-        Declaration {
+        let mut declaration = Declaration {
             iri: g16::METHOD,
             verification_key: self.owner.digest().to_vec(),
             parameters: BTreeMap::from([
@@ -119,7 +155,12 @@ impl ProofMethod for ExactG16 {
             suite: columns::SUITE,
             mode: Mode::Hidden,
             disclosure: Disclosure::OnlyResult,
+        };
+        if let Some(list) = parameter(self.owner.conditions()) {
+            declaration.parameters.insert("dataConditions", list);
+            declaration.disclosure = Disclosure::ResultAndConditions;
         }
+        declaration
     }
     fn make_evidence(
         &self,
@@ -143,6 +184,7 @@ impl ProofMethod for ExactG16 {
             &self.declaration(),
             Evidence {
                 result: Answer::Ask(false),
+                conditions: req.checks.conditions.clone(),
                 commitment: [0; 32],
                 proof: vec![0; 128],
             },
@@ -152,16 +194,21 @@ impl ProofMethod for ExactG16 {
         }
         let e = self
             .holder
-            .prove(
+            .prove_many(
                 &req,
                 &self.origin,
                 &wallet.columns,
-                &self.select,
+                &g16::Inputs {
+                    allow_conditions: wallet.allow_conditions,
+                    ..Default::default()
+                },
+                |req| (self.select)(req).map(|i| vec![i]),
                 &self.consent,
             )
             .map_err(|_| refuse)?;
         r.check_time(now()).map_err(|_| refuse)?;
         Ok(Evidence {
+            conditions: e.conditions,
             result: if let Some(g) = e.graph {
                 Answer::Construct {
                     nquads: g.nquads().into(),
@@ -233,6 +280,7 @@ impl ProofMethod for ExactG16 {
                 &self.request(r, p.request_digest)?,
                 &g16::Evidence {
                     pseudonym: None,
+                    conditions: p.conditions.clone(),
                     answer,
                     select,
                     graph,
@@ -278,6 +326,7 @@ mod tests {
         // Preserve array order, duplicate solutions and unbound cells. Only
         // object keys are sorted, including the fields inside Select.
         let p = AnswerPresentation {
+            conditions: Vec::new(),
             method: g16::METHOD.into(),
             suite: columns::SUITE.into(),
             request_digest: [1; 32],

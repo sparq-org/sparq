@@ -201,6 +201,13 @@ fn temporal(f: &Function, x: &Cell, id: &Wire, live: &Bit) -> Result<Cell> {
     };
     Cell::choose(&ok, &result, &Cell::empty())
 }
+pub(super) fn wide_integer(x: &Cell, live: &Bit) -> Result<Bit> {
+    use ark_ff::Field;
+    let n = (live & x.is(INT)?).select(&x.value, &constant(0))?
+        * Fr::from(SCALE).inverse().expect("nonzero scale");
+    Ok(!integral::Integral::new(n)?.fits()?)
+}
+
 impl Database {
     // A missing variable is skipped. An exhausted COALESCE raises an
     // error. IF retains only the status of the branch it selected.
@@ -294,7 +301,18 @@ impl Database {
             Year | Month | Day | Hours | Minutes | Seconds | Tz | Timezone => {
                 return temporal(f, x, &self.bare(x), &row.live)
             }
-            _ => return text::call(f, &cells, &row.live, &self.iri_scope()),
+            _ => {
+                if *f == Lang && self.conditions.contains(ShortText) {
+                    self.checked(
+                        ShortText,
+                        Wire::from(x.is(LONG)?).require_zero_when(&row.live),
+                    )?;
+                }
+                return self.checked(
+                    ShortText,
+                    text::call(f, &cells, &row.live, &self.iri_scope()),
+                );
+            }
         };
         boolean(Truth(x.bound()?, b))
     }

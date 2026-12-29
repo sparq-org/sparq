@@ -114,6 +114,8 @@ impl Imported {
 
 #[derive(Clone, Debug)]
 pub struct Evidence {
+    /// Public data conditions established by this answer.
+    pub conditions: Vec<crate::Condition>,
     pub answer: bool,
     pub select: Option<crate::Select>,
     pub graph: Option<crate::Construct>,
@@ -202,6 +204,8 @@ impl Agreement {
 /// Local-only proof inputs. No key or snapshot lookup by the verifier.
 #[derive(Default)]
 pub struct Inputs<'a> {
+    /// Allow proving the data conditions explicitly named in this request.
+    pub allow_conditions: bool,
     /// Allow revealing stable issuer signatures and digests for this request.
     pub allow_linkable: bool,
     pub keys: &'a [sig::SecretKey],
@@ -209,6 +213,13 @@ pub struct Inputs<'a> {
     pub choose_use: Option<&'a crate::ChooseUse<'a>>,
     pub snapshots: &'a [crate::Snapshot],
     pub agreement: Option<&'a Agreement>,
+}
+
+impl Inputs<'_> {
+    pub(crate) fn allows(&self, req: &Request) -> bool {
+        (req.link_key().is_none() || self.allow_linkable)
+            && (req.checks.conditions.is_empty() || self.allow_conditions)
+    }
 }
 
 impl Relation {
@@ -518,8 +529,8 @@ impl Approved {
     /// Local evidence only. Selection permits wallet access. Consent
     /// follows successful proving and self-verification. Use the scheduled
     /// presentation service for transport, time, size and replay checks.
-    /// Keep [Error::TooManyRows] local. It precedes consent, and the
-    /// presentation service maps it to the same refusal as other declines.
+    /// Keep [Error::TooManyRows] and [Error::OutsideConditions] local.
+    /// Both precede consent and produce the same scheduled refusal.
     pub fn prove(
         &self,
         req: &Request,
@@ -562,10 +573,15 @@ impl Approved {
         inputs: &Inputs<'_>,
         select: impl FnOnce(&Request) -> Option<Vec<usize>>,
     ) -> Result<Evidence> {
-        if (req.link_key().is_some() && !inputs.allow_linkable) || origin != req.domain {
+        if origin != req.domain {
             return Err(Error::Refused);
         }
+        // Report a wrong public condition list even to a wallet that
+        // has not opted in. No wallet access occurs before both checks.
         let plan = self.validated(req)?;
+        if !inputs.allows(req) {
+            return Err(Error::Refused);
+        }
         let indices = select(req).ok_or(Error::Refused)?;
         if indices.len() < req.min_credentials as usize
             || indices.len() > req.max_credentials as usize
@@ -581,7 +597,7 @@ impl Approved {
         }
         self.prove_selected(req, &plan, &selected, inputs)
             .map_err(|e| match e {
-                Error::TooManyRows => e,
+                Error::TooManyRows | Error::OutsideConditions(_) => e,
                 _ => Error::Refused,
             })
     }
@@ -635,6 +651,7 @@ impl Approved {
             proof.extend(revealed_pairs(selected));
         }
         let evidence = Evidence {
+            conditions: plan.conditions().to_vec(),
             pseudonym,
             graph,
             select,
@@ -651,6 +668,11 @@ impl VerifierKey {
     /// Validate a canonical three-point proof against the stored statement.
     pub fn verify(&self, req: &Request, e: &Evidence) -> Result<()> {
         let plan = req.admit_for(self)?;
+        if e.conditions != plan.conditions() {
+            return Err(Error::NeededConditions(crate::ConditionSet::new(
+                plan.conditions(),
+            )));
+        }
         if req.input_commitment.is_some_and(|k| e.commitment != k) {
             return Err(Error::Commitment);
         }

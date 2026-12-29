@@ -340,3 +340,112 @@ fn full_disclosure_answers_every_select_and_ask_but_not_construct() {
         Err(Rejection::UnsupportedQuery)
     );
 }
+
+#[test]
+fn exact_data_conditions_are_declared_opted_into_and_verified() {
+    use sparq_merkle_suite::columns;
+    use sparq_zk_exact::{self as g16, Condition::NoBlankKey};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let authority = Authority::generate();
+    let keys = authority.keys(Method::ExactG16);
+    let Key::Columns(key) = keys[0].key else {
+        unreachable!()
+    };
+    let query = "SELECT ?s { ?s <urn:payments:account> ?x } ORDER BY ?s";
+    let template = g16::Request {
+        query: query.into(),
+        digest: [0; 32],
+        domain: fixtures::AUDIENCE.into(),
+        challenge: [1; 32],
+        verification_key: [0; 32],
+        from: 1,
+        until: 2,
+        max_bytes: 1 << 24,
+        max_results: 64,
+        min_credentials: 1,
+        max_credentials: 1,
+        allowed_types: vec![columns::LICENCE.into()],
+        checks: g16::Checks {
+            conditions: vec![NoBlankKey],
+            ..Default::default()
+        },
+        trust_list: None,
+        input_commitment: None,
+        issuers: vec![g16::Issuer {
+            schema: columns::SCHEMA,
+            iri: keys[0].issuer.clone(),
+            method: keys[0].verification_method.clone(),
+            key: key.into(),
+        }],
+    };
+    let setup = g16::Setup::generate_for(&template).unwrap();
+    let owner = setup.verifier().unwrap();
+    let approved = g16::HolderCache::default()
+        .prefetch(owner.digest(), &setup.encode())
+        .unwrap();
+    let selected = Arc::new(AtomicBool::new(false));
+    let flag = selected.clone();
+    let method = ExactG16::new(
+        owner,
+        approved,
+        fixtures::AUDIENCE,
+        move |_| {
+            flag.store(true, Ordering::Relaxed);
+            Some(0)
+        },
+        |request, evidence| {
+            assert_eq!(request.checks.conditions, [NoBlankKey]);
+            assert_eq!(evidence.conditions, request.checks.conditions);
+            true
+        },
+    )
+    .unwrap();
+    let declaration = method.declaration();
+    assert_eq!(declaration.disclosure, Disclosure::ResultAndConditions);
+    assert_eq!(
+        declaration.parameters["dataConditions"],
+        r#"["no-blank-key"]"#
+    );
+    let req = fixtures::request(query, &keys, declaration);
+    let doc = licence::document(Variant::Base) + "<urn:user> <urn:payments:account> <urn:x> .\n";
+    let credential = authority.checked_columns(&doc, Default::default());
+    let mut wallet = Wallet {
+        columns: vec![g16::Imported::import(&credential).unwrap()],
+        ..Default::default()
+    };
+    assert_eq!(
+        prove(&method, &req, &wallet, &fixtures::options()),
+        Err(Rejection::Refused)
+    );
+    assert!(!selected.load(Ordering::Relaxed));
+    wallet.allow_conditions = true;
+    let mut omitted = req.clone();
+    omitted.methods[0].parameters.remove("dataConditions");
+    assert_ne!(req.digest().unwrap(), omitted.digest().unwrap());
+    assert_eq!(
+        prove(&method, &omitted, &wallet, &fixtures::options()),
+        Err(Rejection::Refused)
+    );
+    assert!(!selected.load(Ordering::Relaxed));
+    let p = prove(&method, &req, &wallet, &fixtures::options()).unwrap();
+    assert!(selected.load(Ordering::Relaxed));
+    assert_eq!(p.conditions, [NoBlankKey]);
+    let value: serde_json::Value = serde_json::from_slice(&p.encode()).unwrap();
+    assert_eq!(value["dataConditions"], serde_json::json!(["no-blank-key"]));
+    let once = Store::default();
+    let verifier = fixtures::verifier(&once);
+    for list in [
+        vec![],
+        vec![g16::Condition::ShortIri],
+        vec![NoBlankKey, NoBlankKey],
+    ] {
+        let mut edited = p.clone();
+        edited.conditions = list;
+        assert!(verify(&method, &req, &edited.encode(), &verifier).is_err());
+    }
+    assert_eq!(verify(&method, &req, &p.encode(), &verifier), Ok(p));
+}

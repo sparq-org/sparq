@@ -1746,6 +1746,7 @@ fn bbs_verifier_requires_distinct_issuers_across_disclosed_views() {
             "request_digest": digest, "dataset": {"credentials": views, "salt": salt}
         });
         let p = AnswerPresentation {
+            conditions: Vec::new(),
             method: method.declaration().iri.into(),
             suite: sd::BBS_SUITE.into(),
             request_digest: digest,

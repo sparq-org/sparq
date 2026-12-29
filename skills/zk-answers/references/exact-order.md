@@ -1,13 +1,16 @@
 # Exact ordering and projection rules
 
 Upgrade both endpoints to experimental, externally unaudited `algebra-bn254-v14`.
-Regenerate every setup, pin and stored request. Method IDs and signed columns
-are unchanged. Mixed profiles fail before selection. See [IRIPATH2 migration](#relative-iris).
+Regenerate pre-v14 setup, pins and stored requests. Existing v14 requests
+with no [data conditions](exact-queries.md#data-conditions) keep their shapes
+and pins. Method IDs and signed columns are unchanged. Mixed profiles fail
+before selection. See [IRIPATH2 migration](#relative-iris).
 
 Set `max_results` before setup. The shape reserves `min(live_bound, max_results)`
 rows up to 256. The circuit counts every live occurrence. Overflow gives the
-holder `Error::TooManyRows` before consent. Keep it local. The scheduled
-service reveals only a decline.
+holder `Error::TooManyRows` before consent. A failed data condition gives
+`Error::OutsideConditions(condition)` at the same stage. Keep both errors
+local. The scheduled service reveals only a decline.
 
 ## Ordering and aggregates
 
@@ -113,7 +116,7 @@ join. Direct subjects of a `NUMERIC4` quantity scan and their copies sort by
 the issuer's complete IRI words, up to 256 bytes, if the request allows one
 credential. With several credentials the order must follow from the terms
 alone, so the holder refuses a longer subject. Other private IRI keys are
-limited to 30 bytes. Setup decoding recompiles the query. Pin the same compiler revision
+limited to 30 bytes. Use [`short-iri`](exact-queries.md#data-conditions) when the plan needs this guarantee. Setup decoding recompiles the query. Pin the same compiler revision
 on both sides and recheck setup loading before upgrading.
 
 A projected variable absent from the input schema and a VALUES column
@@ -157,12 +160,12 @@ Within a tied rank the answer can still
 reveal encounter order. Public VALUES order remains available.
 A ground existence check may enable or disable a whole public table.
 A cut can affect a join, filter, group or DISTINCT even under a final ASK.
-An effective sort key that may contain a private blank node can also
-cause refusal, including when that key is projected away or already
+An effective sort key that may distinguish private blank nodes requires
+`no-blank-key`, including when that key is projected away or already
 released. Replacing a blank label with a public ordinal can change the
 pattern of repeated answers. For `SELECT ?s { ?s :p ?x } ORDER BY DESC(?s)`
 use `NUMERIC4` with its signed IRI subject guarantee. The wide profile
-allows blank subjects on that predicate.
+allows blank subjects on that predicate and needs `no-blank-key` for this query.
 
 A projection followed by a global non-distinct `COUNT(*)` can use
 just the number of occurrences in a page. The same applies to an ASK or
@@ -229,13 +232,15 @@ except that AVG returns integer zero when COUNT is zero. DISTINCT uses RDF
 term identity across stored and computed values. Use ground operands for
 SAMPLE, MIN and MAX. A grouping key has one RDF identity per group. Other
 eligible extrema include direct VALUES columns of canonical integers or
-booleans and the signed quantity scans above. An unrelated read cannot
+booleans and the signed quantity scans above. The planner can also require [data conditions](exact-queries.md#data-conditions) for extrema of IRI subjects, account IRIs and plain names. An unrelated read cannot
 establish an operand's order. The engine checks GROUP BY aliases in source order. For example,
 `GROUP BY (?x AS ?k) ?k` reads the fresh alias. Reversing the two keys
 tries to assign to a name already in scope and fails. In the exact
 profile omit the repeated key and use just `GROUP BY (?x AS ?k)`.
 
 ## Numeric expressions
+
+When the planner asks for [`total-range`](exact-queries.md#data-conditions), the circuit checks the exact group total before AVG division. A partial integer overflow can cause the native engine to promote and round before later cancellation. The circuit keeps the exact total throughout.
 
 To match the default engine on signed 64-bit overflow, convert both operands to binary64
 before the operation and round the result to nearest with ties to even.

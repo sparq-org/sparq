@@ -406,7 +406,7 @@ fn an_iri_subject_guarantee_permits_a_complete_public_sort() {
     for issuer in &mut wide.issuers {
         issuer.schema = columns::WIDE_SCHEMA;
     }
-    consumers::refuse(&wide, "order key may distinguish blank nodes");
+    consumers::require_ground(&mut wide);
     let doc = issue(1, &[("a", "1", "integer"), ("s", "01", "integer")]);
     let r = numeric_request(query, 1);
     let expected = ["urn:s", "urn:a"].map(|s| Term::from(oxrdf::NamedNode::new(s).unwrap()));
