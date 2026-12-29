@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   none of the premise's predicates. The refusals that remain (builtin operands, quoted
   values, scoped clauses, blank constants) are unchanged. (#6882)
 
+- **Python:** the `%%sparq` notebook magic queries a graph in the notebook or a SPARQL
+  endpoint, and `Term.n3()` returns a term in N-Triples syntax.
+
 ### Changed
 
 - **sparq-cli, sparq-server:** default builds read RDF/XML files. The streaming and external
@@ -41,6 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   maintained by delete-and-rederive, and recomputed only when a change takes out a
   large share of their facts. A rule that reads an unbound builtin input now runs in
   fallback mode. (#2895)
+
+- **Python:** `repr()` of a triple term is now `Term(<<( s p o )>>)` instead of the bare
+  `Term(s p o)`, and carriage returns in literals are escaped.
 
 ### Fixed
 
