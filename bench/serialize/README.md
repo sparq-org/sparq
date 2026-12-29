@@ -50,12 +50,32 @@ and NO timing row (e.g. rapper's Turtle writer rewrites `xsd:double` literals
 into bare decimal syntax, which re-parses as `xsd:decimal`). Only a *sparq*
 gate failure reds the panel.
 
-Scope: JSON-LD serialization is compared on the `jsonld-bench` axis
-(sq-hmd7l.15), not here. RDF/XML has no sparq writer and no in-repo re-parse
-oracle, so it is out of scope (recorded in the gap record). SPARQL
-result-set serialization (JSON/XML/CSV) is a separate follow-up axis.
+The comparison panel leaves JSON-LD to `jsonld-bench`. The cross-commit
+series below includes both JSON-LD and RDF/XML.
 
 Set `SERIALIZE_JSON_OUT=bench/competitor-results/<name>.json` (git-ignored) to
 capture the machine-readable envelope (host + engine versions + both regimes).
 Work-box timings are NON-canonical — see the QUIET-BOX convention in
 [`bench/CATALOG.md`](../CATALOG.md); numbers are never committed to markdown.
+
+## Cross-commit result writing
+
+A full `bash scripts/ci-bench.sh` run times writes from materialized results.
+The [writer probe](../serve-throughput/src/writing.rs) shares the server
+build with the in-process COUNT benchmark. [result-rows.tsv](result-rows.tsv)
+pins the denominators independently of the fixture generator. Each series
+reports the median of five writes after one warmup. All six documents must
+pass the [reader checks](../serve-throughput/src/check.rs) outside the timer.
+
+- SELECT covers mixed terms, long escaped literals and sparse bindings.
+  `sparesults` checks JSON, XML and TSV for variable order, row order,
+  unbound cells and exact terms, including the base direction of a string.
+- CSV uses Python's standard CSV reader. It compares lexical values, including
+  embedded newlines, with the same empty field for an unbound cell and an
+  empty string. It preserves blank-node identity up to consistent renaming.
+- CONSTRUCT covers N-Triples, Turtle, RDF/XML, JSON-LD, N-Quads and TriG.
+  `oxrdfio` reads the default graph back in order. Each document has one
+  blank-node mapping across subjects and objects.
+
+Run the damage tests from the repository root with
+`cargo test --locked --manifest-path bench/serve-throughput/Cargo.toml --example ci_series`.

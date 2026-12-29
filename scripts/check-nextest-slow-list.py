@@ -12,7 +12,7 @@ agree:
     `default-filter`: the full tier runs everything, and the entries it does exclude on
     the command line are excluded because a dedicated step runs them instead.
   * `main_step` — the step that still runs the entry after the merge. It must be a real
-    step of `.github/workflows/ci-main.yml`, whose every job runs on a push to main, and
+    step of `.github/workflows/ci-main.yml`, whose every job runs on main after merges, and
     that step's COMMAND must name the entry's package and its exact test binary and must
     not swallow a failure. A step that keeps its name while losing `--test <binary>`, or
     that gains `|| true`, has stopped running the test.
@@ -197,7 +197,7 @@ def problems(root: Path = ROOT) -> list[str]:
         block = main_steps.get(name)
         if block is None:
             bad.append(f"slow-list main_step {name!r} is not a step of {MAIN}, every job of "
-                       "which runs on a push to main — the test would stop running before "
+                       "which runs on main after merges — the test would stop running before "
                        "a merge")
             continue
         flat = " ".join(block.split())

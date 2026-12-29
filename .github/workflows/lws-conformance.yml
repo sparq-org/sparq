@@ -11,14 +11,6 @@
 name: lws-conformance
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "crates/sparq-lws-core/**"
-      - "crates/sparq-lws-authn*/**"
-      - "crates/sparq-lws-blob-*/**"
-      - "crates/sparq-lws-crypt/**"
-      - ".github/workflows/lws-conformance.yml"
   workflow_dispatch:
     inputs:
       blob_object:
@@ -51,12 +43,12 @@ env:
 
 jobs:
   blob-object:
-    # After a merge like the legs below; a dispatch runs it on request.
-    if: github.event_name == 'push' || inputs.blob_object
+    # On main with the legs below; a dispatch on another branch runs it on request.
+    if: github.ref == 'refs/heads/main' || inputs.blob_object
     name: lws object-store integration
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-blob-object', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-3' || format('{0}-blob-object', github.run_id) }}
       queue: max
     timeout-minutes: 45
     env:
@@ -146,7 +138,7 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && matrix.lane || format('{0}-touchstone-{1}', github.run_id, strategy.job-index) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && matrix.lane || format('{0}-touchstone-{1}', github.run_id, strategy.job-index) }}
       queue: max
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
@@ -225,7 +217,7 @@ jobs:
     name: lws lws-net
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-lws-net', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-8' || format('{0}-lws-net', github.run_id) }}
       queue: max
     timeout-minutes: 45
     steps:
