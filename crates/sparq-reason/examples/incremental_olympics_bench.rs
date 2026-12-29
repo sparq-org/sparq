@@ -171,38 +171,34 @@ fn fresh_inserts(dict: &mut Dict, n: usize, tag: &str) -> Vec<[Id; 3]> {
     out
 }
 
-// sq-x58ow (parent sq-6tykl.4): sample ONLY triples whose deletion stays on the
-// pure-ABox incremental path. `is_rebuild_trigger` MUST mirror
-// `MaterializedOwlGraph::triggers_rebuild` — not just the six TBox *predicates* but also
-// axiom-typing triples (`p == rdf:type` && an axiom-class object like
-// `owl:TransitiveProperty`) and any triple mentioning an occurrence-guarded id
-// (`owl:Thing`/`owl:Nothing`/the XSD numeric tower). Excluding only the six TBox predicates
-// (the prior behaviour) let the fixed-seed sampler draw the lone
-// `[syn:locatedIn, rdf:type, owl:TransitiveProperty]` axiom triple on the fixpoint workload,
-// which legitimately takes the rebuild path and trips the "ABox deltas must not rebuild"
-// assert — forcing the bench to pin awkward draw-safe tier sizes. With the faithful guard the
-// suite can use round tier sizes at any scale.
-fn sample_deletes(
-    base: &[[Id; 3]],
-    rng: &mut Rng,
-    n: usize,
-    is_rebuild_trigger: &dyn Fn(&[Id; 3]) -> bool,
-) -> Vec<[Id; 3]> {
+// Use the same ABox restriction for both workloads. A singleton probe exercises
+// the reasoner's actual deletion rule without changing the timed graph.
+fn sample_deletes(base: &[[Id; 3]], dict: &mut Dict, rng: &mut Rng, n: usize) -> Vec<[Id; 3]> {
+    let mut probe = MaterializedOwlGraph::new(dict, &[]);
+    let mut candidates: Vec<_> = (0..base.len()).collect();
+    let mut seen = FxHashSet::default();
     let mut out = Vec::with_capacity(n);
-    let mut seen = rustc_hash::FxHashSet::default();
     while out.len() < n {
-        let t = base[rng.below(base.len())];
-        if is_rebuild_trigger(&t) {
-            continue; // ABox deltas only: TBox / axiom-typing / guarded deltas rebuild.
+        assert!(
+            !candidates.is_empty(),
+            "not enough distinct ABox triples for {n} deletions"
+        );
+        let pos = candidates.swap_remove(rng.below(candidates.len()));
+        let t = base[pos];
+        if !seen.insert(t) {
+            continue;
         }
-        if seen.insert(t) {
+        probe.insert(dict, &[t]);
+        let before = probe.full_rebuilds();
+        assert_eq!(probe.delete(dict, &[t]), 1);
+        if probe.full_rebuilds() == before {
             out.push(t);
         }
     }
     out
 }
 
-fn bench_rdfs(base: &[[Id; 3]], dict: &mut Dict, is_rebuild_trigger: &dyn Fn(&[Id; 3]) -> bool) {
+fn bench_rdfs(base: &[[Id; 3]], dict: &mut Dict) {
     println!("\n== RDFS (MaterializedGraph) ==");
     let t = Instant::now();
     let mut g = MaterializedGraph::new(dict, base);
@@ -221,14 +217,15 @@ fn bench_rdfs(base: &[[Id; 3]], dict: &mut Dict, is_rebuild_trigger: &dyn Fn(&[I
 
     let mut rng = Rng(0xBEEF_0001);
     for &n in &[1usize, 100, 10_000] {
+        let del = sample_deletes(base, dict, &mut rng, n);
         let ins = fresh_inserts(dict, n, &format!("rdfs{n}"));
         let t = Instant::now();
         g.insert(&ins);
         let ti = secs(t);
-        let del = sample_deletes(base, &mut rng, n, is_rebuild_trigger);
         let t = Instant::now();
-        g.delete(&del);
+        let removed = g.delete(&del);
         let td = secs(t);
+        assert_eq!(removed, n);
         // restore
         g.delete(&ins);
         g.insert(&del);
@@ -238,16 +235,13 @@ fn bench_rdfs(base: &[[Id; 3]], dict: &mut Dict, is_rebuild_trigger: &dyn Fn(&[I
             full_secs / td
         );
     }
-    assert_eq!(g.len(), full.iter().collect::<rustc_hash::FxHashSet<_>>().len());
+    assert_eq!(g.full_rebuilds(), 0, "ABox deltas must not rebuild");
+    full.sort_unstable();
+    full.dedup();
+    assert_eq!(g.closure(), full);
 }
 
-fn bench_owl(
-    base: &[[Id; 3]],
-    dict: &mut Dict,
-    is_rebuild_trigger: &dyn Fn(&[Id; 3]) -> bool,
-    label: &str,
-    expect: OwlMode,
-) {
+fn bench_owl(base: &[[Id; 3]], dict: &mut Dict, label: &str, expect: OwlMode) {
     println!("\n== OWL 2 RL (MaterializedOwlGraph, {label}) ==");
     let t = Instant::now();
     let mut g = MaterializedOwlGraph::new(dict, base);
@@ -268,14 +262,15 @@ fn bench_owl(
 
     let mut rng = Rng(0xBEEF_0002);
     for &n in &[1usize, 100, 10_000] {
+        let del = sample_deletes(base, dict, &mut rng, n);
         let ins = fresh_inserts(dict, n, &format!("owl{label}{n}"));
         let t = Instant::now();
         g.insert(dict, &ins);
         let ti = secs(t);
-        let del = sample_deletes(base, &mut rng, n, is_rebuild_trigger);
         let t = Instant::now();
-        g.delete(dict, &del);
+        let removed = g.delete(dict, &del);
         let td = secs(t);
+        assert_eq!(removed, n);
         g.delete(dict, &ins);
         g.insert(dict, &del);
         println!(
@@ -285,7 +280,9 @@ fn bench_owl(
         );
     }
     assert_eq!(g.full_rebuilds(), 0, "ABox deltas must not rebuild");
-    assert_eq!(g.len(), full.iter().collect::<rustc_hash::FxHashSet<_>>().len());
+    full.sort_unstable();
+    full.dedup();
+    assert_eq!(g.closure(), full);
 }
 
 // ---- N3 / WAC ------------------------------------------------------------------------------
@@ -475,64 +472,66 @@ fn main() {
             println!("parsed {} triples in {:.1}s", abox.len(), secs(t));
             drop(text);
 
-            let mut iri = |s: String| dict.intern_iri(&s);
-            // The six TBox *predicates* whose mutation always rebuilds.
-            let tbox_preds: FxHashSet<Id> = [
-                format!("{RDFS}subClassOf"),
-                format!("{RDFS}subPropertyOf"),
-                format!("{RDFS}domain"),
-                format!("{RDFS}range"),
-                format!("{OWL}inverseOf"),
-                format!("{OWL}equivalentClass"),
-            ]
-            .into_iter()
-            .map(&mut iri)
-            .collect();
-            // sq-x58ow: the rest of `triggers_rebuild`'s surface — axiom-typing
-            // (`p == rdf:type` && an axiom-class object) and occurrence-guarded ids.
-            let ty = iri(RDF_TYPE.into());
-            let axiom_objs: FxHashSet<Id> = [
-                format!("{OWL}SymmetricProperty"),
-                format!("{OWL}TransitiveProperty"),
-                format!("{OWL}FunctionalProperty"),
-                format!("{OWL}InverseFunctionalProperty"),
-            ]
-            .into_iter()
-            .map(&mut iri)
-            .collect();
-            // Occurrence-guarded ids (owl:Thing/Nothing + the XSD numeric tower). None occur
-            // as sampled term ids in this driver's synthetic data — typed literals intern
-            // distinctly from their datatype IRI — but the guard mirrors the library exactly
-            // so it stays correct if the fixtures ever grow such a triple.
-            let special: FxHashSet<Id> = [format!("{OWL}Thing"), format!("{OWL}Nothing")]
-                .into_iter()
-                .map(&mut iri)
-                .collect();
-            let is_rebuild_trigger = |t: &[Id; 3]| -> bool {
-                tbox_preds.contains(&t[1])
-                    || (t[1] == ty && axiom_objs.contains(&t[2]))
-                    || t.iter().any(|id| special.contains(id))
-            };
-
             // RDFS: data + synthesized RDFS TBox.
             let mut base = abox.clone();
             base.extend(olympics_tbox(&mut dict, false, false));
-            bench_rdfs(&base, &mut dict, &is_rebuild_trigger);
+            bench_rdfs(&base, &mut dict);
 
             // OWL monotone: + inverseOf/equivalentClass.
             let mut base = abox.clone();
             base.extend(olympics_tbox(&mut dict, true, false));
-            bench_owl(&base, &mut dict, &is_rebuild_trigger, "mono", OwlMode::CountingMono);
+            bench_owl(&base, &mut dict, "mono", OwlMode::CountingMono);
 
             // OWL fixpoint: + a transitive locatedIn over a synthetic 200-edge chain.
             let mut base = abox;
             base.extend(olympics_tbox(&mut dict, true, true));
             base.extend(located_chain(&mut dict));
-            bench_owl(&base, &mut dict, &is_rebuild_trigger, "fixpoint", OwlMode::CountingFixpoint);
+            bench_owl(&base, &mut dict, "fixpoint", OwlMode::CountingFixpoint);
         }
         Err(e) => {
             println!("olympics dataset not found ({path}: {e}) — skipping RDFS/OWL workloads");
         }
     }
     bench_n3_wac();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_distinct_incremental_deletions_are_sampled() {
+        let mut dict = Dict::new();
+        let [a, p, b] = ["urn:a", "urn:p", "urn:b"].map(|s| dict.intern_iri(s));
+        let ty = dict.intern_iri(RDF_TYPE);
+        let integer = "http://www.w3.org/2001/XMLSchema#integer";
+        let xsd = dict.intern_iri(integer);
+        let ordinary = [[a, ty, b], [a, p, dict.intern_lit("7", integer, None)]];
+        let base = [
+            [p, ty, dict.intern_iri(&format!("{OWL}TransitiveProperty"))],
+            [p, dict.intern_iri(&format!("{OWL}equivalentProperty")), b],
+            [a, p, dict.intern_iri(&format!("{OWL}Thing"))],
+            [xsd, p, b],
+            [a, xsd, b],
+            [a, p, xsd],
+            ordinary[0],
+            ordinary[0],
+            ordinary[1],
+        ];
+        for seed in 1..=16 {
+            let sample = sample_deletes(&base, &mut dict, &mut Rng(seed), 2);
+            assert_eq!(
+                sample.into_iter().collect::<FxHashSet<_>>(),
+                FxHashSet::from_iter(ordinary)
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "not enough distinct ABox triples")]
+    fn insufficient_incremental_triples_stop_sampling() {
+        let mut dict = Dict::new();
+        let t = ["urn:a", "urn:p", "urn:b"].map(|s| dict.intern_iri(s));
+        sample_deletes(&[t, t], &mut dict, &mut Rng(1), 2);
+    }
 }

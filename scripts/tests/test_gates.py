@@ -94,6 +94,25 @@ class G1Test(unittest.TestCase):
         )
         self.assertEqual(violations, [])
 
+    def test_real_package_uses_the_same_coverage_rules_as_the_registry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "crates/sparq-foo/Cargo.toml"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text('[package]\nname = "actual-name"\n')
+            reg = root / "benchmarks.toml"
+            with patch.object(g1, "REPO_ROOT", root), patch.object(g1, "BENCH_REGISTRY", reg):
+                self.assertFalse(g1.crate_is_stub("sparq-foo", []))
+                reg.write_text('[[benchmark]]\nid = "shared"\nstatus = "ok"\n'
+                               'crates = ["actual-name", "another"]')
+                self.assertTrue(g1.crate_has_registered_bench("sparq-foo"))
+                reg.write_text('[crate_exemptions]\nactual-name = "Covered through another"')
+                self.assertTrue(g1.crate_has_registered_bench("sparq-foo"))
+                reg.write_text('[crate_exemptions]\nactual-name = " "')
+                self.assertFalse(g1.crate_has_registered_bench("sparq-foo"))
+                manifest.write_text('[package]\nname = "actual-name"\npublish = []')
+                self.assertTrue(g1.crate_is_stub("sparq-foo", []))
+
     def test_stub_crate_needs_only_readme(self):
         # publish = false → bench + SKILL are waived; README still required.
         added = ["crates/sparq-foo/Cargo.toml", "crates/sparq-foo/README.md"]
