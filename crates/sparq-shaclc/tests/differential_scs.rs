@@ -63,3 +63,40 @@ fn generated_parser_matches_the_hand_rolled_scs_parser_on_the_shared_corpus() {
         names.len()
     );
 }
+
+/// Both parsers resolve every reference to the same IRI, whatever the base.
+#[test]
+fn both_parsers_resolve_iris_alike() {
+    const BASES: &[&str] = &[
+        "http://h",
+        "http://h?q",
+        "http://h/a/b",
+        "http://h/a/b/../c?q#f",
+        "urn:x-base:default",
+        "u:a/b/c",
+        "u:",
+    ];
+    const PIECES: &[&str] = &["", ".", "..", "a", "..a", ":", "/", "//", "?", "#", "u:"];
+    let mut compared = 0usize;
+    for base in BASES {
+        for a in PIECES {
+            for b in PIECES {
+                for c in PIECES {
+                    for d in PIECES {
+                        let doc = format!("IMPORTS <{a}{b}{c}{d}>");
+                        let generated = parse_strict(&doc, base).unwrap().0;
+                        let hand_rolled = sparq_shacl::scs::parse(&doc, base).unwrap();
+                        assert!(
+                            is_isomorphic(&generated, &hand_rolled),
+                            "base <{base}>, {doc}\n--- generated ---\n{}\n--- hand-rolled ---\n{}",
+                            dump(&generated),
+                            dump(&hand_rolled)
+                        );
+                        compared += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(compared, BASES.len() * PIECES.len().pow(4));
+}

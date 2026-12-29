@@ -1505,80 +1505,131 @@ fn unescape_local(local: &str) -> String {
     out
 }
 
-/// Minimal IRI-reference resolution against `base` covering the cases the SCS
-/// fixtures produce: an absolute IRI (has a scheme) is returned unchanged; an
-/// empty reference resolves to the base (minus its fragment); a fragment
-/// (`#frag`) replaces the base fragment; an absolute-path / network-path ref
-/// inherits the base scheme/authority; otherwise the reference replaces the
-/// base's last path segment. (Full RFC-3986 dot-segment merging is not needed —
-/// the corpus only exercises absolute IRIs, `<>`, and fragment / last-segment
-/// relatives.)
+/// Resolves an IRI reference against `base` as RFC 3986 section 5.2 says. It is
+/// written out here because `sparq-shacl` does not depend on `sparq-shaclc`; that
+/// crate's `differential_scs` test compares the two.
 fn resolve_against(base: &str, reference: &str) -> String {
-    if reference.is_empty() {
-        return match base.split_once('#') {
-            Some((b, _)) => b.to_string(),
-            None => base.to_string(),
+    let r = IriParts::split(reference);
+    let b = IriParts::split(base);
+    let (scheme, authority, path, query);
+    if r.scheme.is_some() || r.authority.is_some() {
+        scheme = r.scheme.or(b.scheme);
+        authority = r.authority;
+        path = remove_dot_segments(r.path);
+        query = r.query;
+    } else {
+        scheme = b.scheme;
+        authority = b.authority;
+        if r.path.is_empty() {
+            path = b.path.to_string();
+            query = r.query.or(b.query);
+        } else {
+            path = if r.path.starts_with('/') {
+                remove_dot_segments(r.path)
+            } else if b.authority.is_some() && b.path.is_empty() {
+                remove_dot_segments(&format!("/{}", r.path))
+            } else {
+                let directory = b.path.rfind('/').map_or("", |slash| &b.path[..=slash]);
+                remove_dot_segments(&format!("{directory}{}", r.path))
+            };
+            query = r.query;
+        }
+    }
+    let mut out = String::with_capacity(base.len() + reference.len());
+    if let Some(scheme) = scheme {
+        out.push_str(scheme);
+        out.push(':');
+    }
+    if let Some(authority) = authority {
+        out.push_str("//");
+        out.push_str(authority);
+    }
+    out.push_str(&path);
+    if let Some(query) = query {
+        out.push('?');
+        out.push_str(query);
+    }
+    if let Some(fragment) = r.fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
+}
+
+/// The components of an IRI reference (RFC 3986, appendix B).
+struct IriParts<'a> {
+    scheme: Option<&'a str>,
+    authority: Option<&'a str>,
+    path: &'a str,
+    query: Option<&'a str>,
+    fragment: Option<&'a str>,
+}
+
+impl<'a> IriParts<'a> {
+    fn split(iri: &'a str) -> Self {
+        let (rest, fragment) = match iri.split_once('#') {
+            Some((rest, fragment)) => (rest, Some(fragment)),
+            None => (iri, None),
         };
-    }
-    if has_scheme(reference) {
-        return reference.to_string();
-    }
-    if let Some(frag) = reference.strip_prefix('#') {
-        let b = base.split_once('#').map(|(b, _)| b).unwrap_or(base);
-        return format!("{}#{}", b, frag);
-    }
-    if reference.starts_with("//") {
-        if let Some(scheme) = base.split_once(':').map(|(s, _)| s) {
-            return format!("{}:{}", scheme, reference);
+        let (rest, query) = match rest.split_once('?') {
+            Some((rest, query)) => (rest, Some(query)),
+            None => (rest, None),
+        };
+        let (scheme, rest) = match rest.split_once(':') {
+            Some((scheme, rest)) if is_scheme(scheme) => (Some(scheme), rest),
+            _ => (None, rest),
+        };
+        let (authority, path) = match rest.strip_prefix("//") {
+            Some(rest) => {
+                let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+                (Some(authority), path)
+            }
+            None => (None, rest),
+        };
+        Self {
+            scheme,
+            authority,
+            path,
+            query,
+            fragment,
         }
-        return reference.to_string();
-    }
-    if reference.starts_with('/') {
-        return join_abs_path(base, reference);
-    }
-    // relative-path reference: replace base's last path segment.
-    let base_no_frag = base.split_once('#').map(|(b, _)| b).unwrap_or(base);
-    let base_no_query = base_no_frag
-        .split_once('?')
-        .map(|(b, _)| b)
-        .unwrap_or(base_no_frag);
-    match base_no_query.rfind('/') {
-        Some(idx) => format!("{}{}", &base_no_query[..=idx], reference),
-        None => reference.to_string(),
     }
 }
 
-fn has_scheme(s: &str) -> bool {
-    // scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"
-    let bytes = s.as_bytes();
-    if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
-        return false;
-    }
-    let mut i = 1;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b':' {
-            return true;
-        }
-        if !(b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.') {
-            return false;
-        }
-        i += 1;
-    }
-    false
+/// `scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`
+fn is_scheme(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
-fn join_abs_path(base: &str, path: &str) -> String {
-    match base.split_once("://") {
-        Some((scheme, rest)) => {
-            let authority = rest.split('/').next().unwrap_or("");
-            format!("{}://{}{}", scheme, authority, path)
+/// RFC 3986 section 5.2.4.
+fn remove_dot_segments(path: &str) -> String {
+    let mut input = path;
+    let mut out = String::with_capacity(path.len());
+    while !input.is_empty() {
+        if let Some(rest) = input
+            .strip_prefix("../")
+            .or_else(|| input.strip_prefix("./"))
+        {
+            input = rest;
+        } else if input.starts_with("/./") {
+            input = &input[2..];
+        } else if input == "/." {
+            input = "/";
+        } else if input.starts_with("/../") || input == "/.." {
+            input = if input == "/.." { "/" } else { &input[3..] };
+            out.truncate(out.rfind('/').unwrap_or(0));
+        } else if input == "." || input == ".." {
+            input = "";
+        } else {
+            let start = usize::from(input.starts_with('/'));
+            let end = input[start..].find('/').map_or(input.len(), |i| i + start);
+            out.push_str(&input[..end]);
+            input = &input[end..];
         }
-        None => match base.split_once(':') {
-            Some((scheme, _)) => format!("{}:{}", scheme, path),
-            None => path.to_string(),
-        },
     }
+    out
 }
 
 #[cfg(test)]
@@ -1733,5 +1784,64 @@ mod tests {
             "http://e.org/path/other"
         );
         assert_eq!(resolve_against("http://e.org/a/b", "/c"), "http://e.org/c");
+        // no path in the base: the reference must not become the host
+        assert_eq!(resolve_against("http://e.org", "lib"), "http://e.org/lib");
+        assert_eq!(resolve_against("http://e.org?q", "lib"), "http://e.org/lib");
+        assert_eq!(resolve_against(DEFAULT_BASE, "lib"), "urn:lib");
+    }
+
+    /// Every example of RFC 3986 section 5.4.
+    #[test]
+    fn resolves_the_examples_of_rfc_3986() {
+        for (reference, expected) in [
+            ("g:h", "g:h"),
+            ("g", "http://a/b/c/g"),
+            ("./g", "http://a/b/c/g"),
+            ("g/", "http://a/b/c/g/"),
+            ("/g", "http://a/g"),
+            ("//g", "http://g"),
+            ("?y", "http://a/b/c/d;p?y"),
+            ("g?y", "http://a/b/c/g?y"),
+            ("#s", "http://a/b/c/d;p?q#s"),
+            ("g#s", "http://a/b/c/g#s"),
+            ("g?y#s", "http://a/b/c/g?y#s"),
+            (";x", "http://a/b/c/;x"),
+            ("g;x", "http://a/b/c/g;x"),
+            ("g;x?y#s", "http://a/b/c/g;x?y#s"),
+            ("", "http://a/b/c/d;p?q"),
+            (".", "http://a/b/c/"),
+            ("./", "http://a/b/c/"),
+            ("..", "http://a/b/"),
+            ("../", "http://a/b/"),
+            ("../g", "http://a/b/g"),
+            ("../..", "http://a/"),
+            ("../../", "http://a/"),
+            ("../../g", "http://a/g"),
+            ("../../../g", "http://a/g"),
+            ("../../../../g", "http://a/g"),
+            ("/./g", "http://a/g"),
+            ("/../g", "http://a/g"),
+            ("g.", "http://a/b/c/g."),
+            (".g", "http://a/b/c/.g"),
+            ("g..", "http://a/b/c/g.."),
+            ("..g", "http://a/b/c/..g"),
+            ("./../g", "http://a/b/g"),
+            ("./g/.", "http://a/b/c/g/"),
+            ("g/./h", "http://a/b/c/g/h"),
+            ("g/../h", "http://a/b/c/h"),
+            ("g;x=1/./y", "http://a/b/c/g;x=1/y"),
+            ("g;x=1/../y", "http://a/b/c/y"),
+            ("g?y/./x", "http://a/b/c/g?y/./x"),
+            ("g?y/../x", "http://a/b/c/g?y/../x"),
+            ("g#s/./x", "http://a/b/c/g#s/./x"),
+            ("g#s/../x", "http://a/b/c/g#s/../x"),
+            ("http:g", "http:g"),
+        ] {
+            assert_eq!(
+                resolve_against("http://a/b/c/d;p?q", reference),
+                expected,
+                "{reference}"
+            );
+        }
     }
 }
