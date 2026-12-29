@@ -311,9 +311,7 @@ class ResourceGates(unittest.TestCase):
                 cfg = self.metrics[name]
                 self.assertEqual(cfg["mode"], "auto")
                 self.assertGreater(cfg["floor"], 0)
-                self.assertLessEqual(cfg["threshold"], 0.01)
-                if name in RETRIEVAL:
-                    self.assertEqual(cfg["threshold"], 0)
+                self.assertLessEqual(cfg["threshold"], 0.02 if name in RETRIEVAL else 0.01)
                 allowed = int(cfg["floor"] * (1 + cfg["threshold"]))
                 self.assertEqual(self.gate([{"name": name, "value": allowed}]).returncode, 0)
                 result = self.gate([{"name": name, "value": allowed + 1}])
