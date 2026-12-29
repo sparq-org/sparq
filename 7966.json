@@ -1,0 +1,14 @@
+{
+ "pr": 7966,
+ "sha": "f69f22ac979441c72f91a831d8b420aea7a72b8f",
+ "title": "perf(engine): choose between the spatial index and direct checks by cost (#7966)",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
+ "joined": "2026-12-29T23:06:18.960555+00:00",
+ "hold_from": "2026-12-29T23:06:18.960555+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
