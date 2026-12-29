@@ -3,12 +3,12 @@
 
 Honest-majority Shamir MPC over federated SPARQL (research question RQ2) provides secret sharing, authenticated
 MAC shares, hidden-value joins, robust reconstruction, and transports. The fully oblivious join and hidden-key
-DISTINCT accept every canonical field key (`0 <= key < 2^61 - 1`), including every `encode_term` output. For
-disclosed-key sorts, `Coordinator::sort` sends each party one `Message::SwapLayer` frame per comparator layer and
-reports the network depth in rounds.
+DISTINCT accept every canonical field key (`0 <= key < 2^61 - 1`), including every `encode_term` output.
+Disclosed-key sorts (`Coordinator::sort`) send each party one `Message::SwapLayer` frame per comparator layer.
 
 `three_party` is a separate engine for sums, counts and thresholds over joins: three computing parties as separate
-programs over TCP, any number of data holders, no dealer. `examples/three_party.rs` runs it from a SPARQL query.
+programs over TCP, any number of data holders, no dealer. `examples/three_party.rs` runs it from a SPARQL query. An
+experimental, unreviewed plan option checks the parties' messages before the answer opens.
 
 > **Internal crate — not published** to crates.io (`publish = false`).
 > **No security guarantee — research-grade and externally unaudited (`sq-qhy4`).**

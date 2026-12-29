@@ -1933,3 +1933,88 @@ fn a_parsed_quantified_clause_is_rejected() {
         assert_eq!(reason_n3_terms(&src, None).err().expect("rejected"), QUANTIFIER_ERROR, "{src}");
     }
 }
+
+/// Whether `premise`, with `?y` bound to what `subject` states and `?f` to its value,
+/// lets the rule conclude `:c :says ?f`, in the text engine and the incremental one.
+fn says(data: &str, premise: &str) -> bool {
+    let src = format!(
+        "@prefix : <{EX}>.\n@prefix log: <http://www.w3.org/2000/10/swap/log#>.\n\
+         @prefix math: <http://www.w3.org/2000/10/swap/math#>.\n\
+         @prefix string: <http://www.w3.org/2000/10/swap/string#>.\n\
+         {data}\n{{ ?y :k ?f. {premise} }} => {{ :c :says ?f }}.\n"
+    );
+    let said = |facts: &[[Term; 3]]| facts.iter().any(|f| f[0] == iri("c") && f[1] == iri("says"));
+    let naive = said(&closure(&src));
+    let graph = sparq_reason::MaterializedN3Graph::new(&src, &[]).expect("incremental reasons");
+    let incremental: Vec<_> = graph.closure();
+    assert_eq!(said(&incremental), naive, "the engines disagree: {src}");
+    naive
+}
+
+/// GH #7733: `∀z. z :k { z :p :b }` and a filter that some values of `z` pass and others do
+/// not. The conclusion would still be quantified over all of them.
+#[test]
+fn a_filter_on_an_uninstantiated_universal_is_undecided() {
+    let universal = "@forAll :z. :z :k { :z :p :b }.";
+    assert!(says(universal, ""), "without a filter the conclusion holds for every value");
+    for filter in [
+        "?y log:notEqualTo :m.",
+        ":m log:notEqualTo ?y.",
+        "?y log:equalTo :m.",
+        "( ?y :a ) log:notEqualTo ( :m :a ).",
+        "<<( ?y :p :b )>> log:notEqualTo <<( :m :p :b )>>.",
+        "?f log:notEqualTo { :m :p :b }.",
+        // Both statements are the one statement of the other formula for one value.
+        "?f log:notEqualTo { :m :p :b. :m :p :b }.",
+        "?y math:notEqualTo 3.",
+        "?y math:lessThan 3.",
+        "?y string:notEqualIgnoringCase \"m\".",
+        "?y string:notMatches \"m\".",
+        // The negation of an undecided filter is undecided, and so is its negation.
+        "?SCOPE log:notIncludes { ?y log:equalTo :m }.",
+        "?SCOPE log:notIncludes { ?y log:notEqualTo :m }.",
+        "?SCOPE log:notIncludes { ?y math:lessThan 3 }.",
+        "?SCOPE log:notIncludes { ?SCOPE log:notIncludes { ?y log:equalTo :m } }.",
+        "( { ?y log:equalTo :m } { :c :never :c } ) log:forAllIn ?SCOPE.",
+        "( :t { ?y log:equalTo :m } () ) log:collectAllIn ?SCOPE.",
+    ] {
+        assert!(!says(universal, filter), "{filter}");
+        // A document's own quickvar is a universal of it too.
+        assert!(!says("?z :k { ?z :p :b }.", filter), "quickvar: {filter}");
+    }
+}
+
+/// Every value gives one answer, so the filter is decided.
+#[test]
+fn a_filter_no_value_can_change_is_decided() {
+    let universal = "@forAll :z. :z :k { :z :p :b }.";
+    for filter in [
+        "?y log:equalTo ?y.",
+        "( ?y :a ) log:notEqualTo ( :m :b ).",
+        "( ?y ) log:notEqualTo ( ?y ?y ).",
+        "( ?y ) log:notEqualTo :m.",
+        "<<( ?y :p :b )>> log:notEqualTo <<( :m :p :c )>>.",
+        "?f log:notEqualTo { :m :p :c }.",
+        "?f log:notEqualTo { :m :p :b. :m :p :c }.",
+        "?f log:notEqualTo :m.",
+        // No value given from outside the formula is its own bound variable.
+        "?f log:notEqualTo { @forAll :w. :w :p :b }.",
+        "?SCOPE log:notIncludes { ( ?y :a ) log:equalTo ( :m :b ) }.",
+        "( { ?y :k ?f } { ?y log:equalTo ?y } ) log:forAllIn ?SCOPE.",
+    ] {
+        assert!(says(universal, filter), "{filter}");
+    }
+    for filter in [
+        "?y log:notEqualTo ?y.",
+        "( ?y :a ) log:equalTo ( :m :b ).",
+        "?SCOPE log:notIncludes { ?y log:equalTo ?y }.",
+        // One solution settles the clause, whatever another row leaves undecided.
+        "?SCOPE log:notIncludes { ?a :q ?b. ?b log:notEqualTo :m }.",
+    ] {
+        assert!(!says(&format!("{universal} @forAll :v. :a :q :v. :a :q :n."), filter), "{filter}");
+    }
+    // Ground operands, and one ground row next to a universal one.
+    assert!(says(":n :k { :n :p :b }.", "?y log:notEqualTo :m."));
+    assert!(!says(":m :k { :m :p :b }.", "?y log:notEqualTo :m."));
+    assert!(says(&format!("{universal} :n :k :v."), "?y log:notEqualTo :m."));
+}

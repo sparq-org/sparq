@@ -1040,9 +1040,7 @@ impl SolidMcpServer {
     /// budget. Authorization never errors: unauthorized graphs are invisible.
     fn tool_query(&self, args: &Value) -> Result<String, String> {
         let sparql = arg_str(args, "sparql")?;
-        let wrapped = sparq_solid::wrap_for_view_opt_in(sparql)?;
-        let view = self.store.view_for(&self.session(), Mode::Read);
-        sparq_engine::query_json_view_with_budget(&view, &wrapped, &self.budget())
+        self.store.query_json_as_with_budget(&self.session(), Mode::Read, sparql, &self.budget())
     }
 
     /// Borrow the named graph stored under `url`, if any.

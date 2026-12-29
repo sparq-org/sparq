@@ -442,6 +442,15 @@ authenticated provenance values. It makes no credential status, holder binding o
 wallet-completeness claim. See the
 [native model reference](../../skills/zk-query-proofs/references/authenticated-rdf-model.md).
 
+V5 uses [canonical SELECT results](../../skills/zk-query-proofs/references/authenticated-rdf-model.md#select-results)
+and interprets missing time zones as UTC. Bags keep duplicates, sort by
+projected terms and use the bounded RDFC-1.0 table for blank-node ties that
+the positions of the nodes leave open.
+With `ORDER BY`, rows tied on every key and differing only in blank nodes
+follow the credential's own label order. That order is visible. Numbering
+starts at `_:b0` on first use in the final rows and columns. The exact V3
+guest keeps its original string order and RDFC-1.0 result labels.
+
 zkp-14.5 adds source for a separately pinned V5 guest
 (`methods/guest-authrdf`, methods feature `authenticated-rdf`, off by default).
 The host feature `authenticated-rdf` (off by default) adds a low-level API:

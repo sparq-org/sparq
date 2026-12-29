@@ -16,7 +16,7 @@ which is itself recorded honestly rather than presented as an independent second
 
 | Framework | Verdict |
 |---|---|
-| **Memory-safety** | Substantively **PASS** — auditor SIGN-OFF (`FINDINGS: 0`); unsafe-register + gating count-ratchet + Miri/oracle/fuzz coverage. A *defensible attestation, not a rubber stamp*. |
+| **Memory-safety** | Substantively **PASS** — auditor SIGN-OFF (`FINDINGS: 0`); unsafe register + one-to-one site check + Miri/oracle/fuzz coverage. A *defensible attestation, not a rubber stamp*. |
 | **ASVS L2** | Applicable controls **implemented & verified**; external L2 assessor + pentest is the AUDIT-READY ceiling. The one material engine leak (error-body info-leak) is **fixed (PR #241)**. |
 | **CIS** | **PASS / N/A(operator)** except one P1 (no container-image CVE scan / Dockerfile linter, `sq-toze.31`) + one P3 (`HEALTHCHECK`). |
 | **SBOM** | **Strong** — 22 implemented & verified / 6 audit-ready / 3 gap (all P2 completeness/hygiene); publication/signing half is config-verified, operating-verification pending first `v*` release. |
@@ -35,8 +35,8 @@ These are re-runnable, file-or-test-cited, and gating in CI — sparq can stand 
 
 - [MS-1](memsafety/evidence.md#ms-1--confined-unsafe-surface) documents the use of
   `#![forbid(unsafe_code)]`. The concentrated `sparq-core` unsafe surface (mmap /
-  dict-spill / SIMD = boundary **B5**) is enumerated, per-site justified, **count-ratcheted as a
-  merge gate**, and covered by Miri + a corruption oracle + cargo-fuzz. (memsafety, SIGN-OFF)
+  dict-spill / SIMD = boundary **B5**) is enumerated, per-site justified, **checked against the register
+  before merge**, and covered by Miri + a corruption oracle + cargo-fuzz. (memsafety, SIGN-OFF)
 - CodeQL SAST (gating), clippy `-D warnings` (gating), cargo-deny advisories/bans/licenses/sources
   **PR-gate** (GX-1 closed via #210), CycloneDX SBOM + VEX, OpenSSF Scorecard (published).
 - SLSA **Build L2** provenance + buildkit `provenance: mode=max` + SHA256SUMS + cargo-auditable on the
