@@ -9,9 +9,8 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed scripts/tests/test_ci_fast_scope.py since the green run, so ci-fast and docs-quality were started again.",
+ "note": "",
  "side_check_ok": "",
- "state": "waiting",
  "requested": [
   52614799594,
   1
