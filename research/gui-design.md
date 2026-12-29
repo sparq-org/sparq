@@ -261,8 +261,8 @@ the GUI shares from:
   `repl.tsx` (564 lines — a full SPARQL playground), the per-feature playgrounds
   (`shacl-playground.tsx`, `inference-playground.tsx`, `text-playground.tsx`,
   `rsp-playground.tsx`), the flagship demos (`zk-car-hire.tsx`, `mpc-demo.tsx`,
-  `solid-pairs-demo.tsx`), and the captured walkthroughs (`http-server-walkthrough.tsx`
-  and the vector/genai/geosparql walkthroughs), plus shared `components/ui/` primitives.
+  `solid-pairs-demo.tsx`), the live vector and GeoSPARQL demos, and the captured HTTP and
+  natural-language walkthroughs, plus shared `components/ui/` primitives.
 - **Engine-binding TypeScript** (`site/src/lib/`): `sparq-wasm.ts` is a production-grade,
   documented client wrapper around the WASM `Store` — `loadSparq()` / `prewarmSparq()`
   single-init (`site/src/lib/sparq-wasm.ts:243-271`), `loadIntoStore`, `storeToNQuads` /
@@ -296,9 +296,8 @@ a full-power primary store. The built artifact is on the order of **~2.6 MB** fo
 
 - **No live backend.** `/surface/http-server` is, by its own header in
   `site/src/lib/http-server.ts:3-8`, a captured curl/SSE transcript fallback — "the static
-  GitHub-Pages site has no backend to talk to." The vector / genai / geosparql surfaces are
-  `walkthrough` for the same reason, and MPC is `live-sim`. A desktop app with a real local
-  engine is exactly what closes these.
+  GitHub-Pages site has no backend to talk to." Vector search and GeoSPARQL run in
+  separate browser bundles. They need no backend. MPC is `live-sim`.
 - **No shared type source (RESOLVED — `sq-jpki`).** The WASM `Store` surface was once
   declared once in `js/` (the `wasm-pack`-generated `sparq_wasm.d.ts`) and **re-declared by
   hand** as the `WasmStore` interface in `site/src/lib/sparq-wasm.ts`, giving two
@@ -583,8 +582,8 @@ SPARQL engine and ~20 showcase surfaces, and the MVP workbench + server-connect 
 | RDFS / OWL-RL / N3 closure + proof trees | Materialize + proof-tree view | **`live-new-wasm`** — `inference-playground.tsx`, `reason-wasm.ts` |
 | BM25 full-text via magic predicates | Search box + ranked results | **`live-new-wasm`** — `text-playground.tsx`, `sparq-text-wasm.ts` |
 | RSP-QL streaming windows | Window config + R/I/DSTREAM tick view | **`live-new-wasm`** — `rsp-playground.tsx`, `sparq-rsp-wasm.ts` |
-| Vector kNN (`vec:nearest`) | Embedding viz + kNN results | **`walkthrough`** — `sparq-vectors` opt-in native, not in the lean wasm; captured output today |
-| GeoSPARQL (`geof:`, R-tree, topology) | Map overlay + spatial-join results | **`walkthrough`** — `sparq-geo` native-only, server `geo` feature off by default |
+| Vector kNN (`vec:nearest`) | Ranked neighbours and SPARQL results | **`live-new-wasm`** — `sparq-vectors-wasm` scans supplied vectors or label hashes. Label hashing compares spelling, not meaning. |
+| GeoSPARQL (`geof:`, topology) | Plain grid and spatial-join results | **`live-new-wasm`** — `sparq-geo-wasm` runs spatial queries and converts WKT and GML for drawing. |
 | GenAI / NLQ (schema-card / VoID → NL→SPARQL) | Schema card + NL prompt → generated SPARQL | **`walkthrough`** — `sparq-nlq` / `sparq-introspect` native, needs a model backend |
 | ZK query proofs (BGP+FILTER, attestation, revocation) | Commit → prove → verify, in-tab | **`live-bbjs`** — `zk-car-hire.tsx`, `zk-prover.ts` via `@noir-lang/noir_js` + `@aztec/bb.js` UltraHonk. **Not externally audited** |
 | MPC federation (additive sharing) | Multi-party threshold demo | **`live-sim`** — `mpc-demo.tsx`, `mpc-sim.ts` — a faithful JS illustration, **not** the native `sparq-mpc` protocol, no CSPRNG, **not** live MPC |
@@ -596,7 +595,7 @@ SPARQL engine and ~20 showcase surfaces, and the MVP workbench + server-connect 
 
 The honest pattern: everything in the **lean wasm bundle** (core SPARQL, data formats,
 SHACL) is `live`. Everything that is an opt-in **native crate not compiled to wasm**
-(vector, geo, nlq, fedclient, policy, prov, native MPC) is `walkthrough` / `live-sim` /
+(nlq, fedclient, policy, prov, native MPC) is `walkthrough` / `live-sim` /
 `soon`, because the GitHub Pages host has no backend and those crates aren't in `js/wasm`.
 
 ### MVP — a credible workbench around the live engine (SHIPPED)
@@ -678,10 +677,9 @@ e. **Drag-drop / import Verifiable Credentials and query over them (`sq-3p0z`, #
 9. **Graph/triple visualisation of results (`sq-lyp8`, `live`).** CONSTRUCT/DESCRIBE already
    returns N-Triples in-tab; render it as a node-link graph. Pure client-side over existing
    output.
-10. **Vector + Geo go `live-new-wasm` (`sq-zeai`).** Portability spikes to add
-    `sparq-vectors` / `sparq-geo` to a wasm bundle (the surfaces' own tier comments name this
-    as the blocker), upgrading kNN viz and the GeoSPARQL map overlay from `walkthrough` to
-    live. Follows the proven `sparq-{shacl,reason,text,rsp}-wasm` pattern.
+10. **Vector + Geo (`sq-zeai`, `live-new-wasm`).** Both tools read the current workspace
+    when opened and after edits. The site uses the same bundles on small samples, with
+    labelled captured answers available while loading or offline.
 11. **Policy / PROV / Federation views (`sq-6v53`, `soon` today).** An ODRL policy editor +
     conflict / containment view over `sparq-policy`; a PROV-O lineage graph over
     `sparq-prov::derive_construct`; a federation-plan visualiser over `sparq-fedclient`.

@@ -104,7 +104,7 @@ authentication / authorisation / access-control / policy surface (`sparq-lws-aut
 with no carve-out** — `sparq-lws-core`, `sparq-solid`, `sparq-server`, every other
 `sparq-lws-*` crate, `sparq-lws-crypt`, `sparq-lws-blob-fs` and `sparq-e2ee-ng`); the
 format decoders and network transports that parse untrusted bytes (`sparq-hdt`,
-`sparq-parse`, `sparq-jsonld`, `sparq-shaclc`, `sparq-terse`, `sparq-http3`,
+`sparq-parse`, `sparq-jsonld`, `sparq-n3-patch`, `sparq-shaclc`, `sparq-terse`, `sparq-http3`,
 `sparq-fedclient`, `sparq-serve`, `sparq-mcp`); the ZK and proof estate
 (`sparq-zk*`, `sparq-zkrdf`, `sparq-merkle-suite`, `sparq-vc`, `sparq-canon`,
 `sparq-query-protocol`, `sparq-mpc`). Every entry is a crate directory, so each one
@@ -297,13 +297,12 @@ table names changed (see "Suites on `main` run once for several merges"):
 | `mutants.yml` (the cargo-mutants sweep) | at most once in four weeks, after a merge + `workflow_dispatch` |
 | `feature-matrix.yml` (opt-in feature legs) | daily + `workflow_dispatch` |
 | `fuzz.yml` (cargo-fuzz + differential smoke), `differential.yml`, `differential-update.yml`, `metamorph.yml` | daily, and once a week without a change, because every run tries new inputs + `workflow_dispatch` |
-| `kani.yml`, `asan.yml`, `shacl-diff-fuzz.yml` | daily + `workflow_dispatch` |
+| `kani.yml`, `asan.yml`, `miri.yml`, `shacl-diff-fuzz.yml` | daily + `workflow_dispatch` |
 | `formal-verification.yml` (Kani `pr_gate` suites) | daily + `workflow_dispatch` |
 | `supply-chain.yml` (cargo-deny, cargo-vet, SBOM, VEX) | after merges to `main` + nightly + `workflow_dispatch` |
 | `bench.yml` (benchmarks + regression ratchet) | after merges to `main` + `workflow_dispatch` + PRs labelled `bench` |
 | `nightly-full-sweep.yml` (site a11y / full-surface visual / cross-browser, tauri smoke) | daily + `workflow_dispatch`, which runs a short smoke mode unless you pass `-f mode=full` |
 | `datalog-souffle.yml` (stratified-Datalog differential against a pinned Soufflé binary, run with `SPARQ_DATALOG_SOUFFLE_REQUIRED=1` so a missing binary fails instead of skipping) | daily + `workflow_dispatch` |
-| `miri.yml` | nightly + `workflow_dispatch` |
 | `container-scan.yml`, `vectorized-feature-off.yml` | after merges to `main` that touch their inputs + `workflow_dispatch` (container-scan also nightly) |
 
 `nightly-alerts.yml` takes a runner only for a watched run on `main` that ends in

@@ -240,7 +240,7 @@ Only the ML-DSA-44 issuer signature has post-quantum assurance in these suites.
 
 = Exact proof method <sec-sec-exact>
 
-#cite("ZKSPARQL-EXACT-METHOD") covers hidden Schnorr credentials under listed keys or a pinned list. The method makes no claim under #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4"). The analysis covers profile `algebra-bn254-v14`. All its steps are assumed. The `+` entries below hold only if V adopts the stated bound and its assumed steps. #mreq("VCQ-REQ-15") lets V list the method only when V’s policy names it for use without these requirements.
+#cite("ZKSPARQL-EXACT-METHOD") covers hidden Schnorr credentials under listed keys or a pinned list. The method makes no claim under #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4"). The analysis covers profile `algebra-bn254-v15`. All its steps are assumed. The `+` entries below hold only if V adopts the stated bound and its assumed steps. #mreq("VCQ-REQ-15") lets V list the method only when V’s policy names it for use without these requirements.
 
 Third parties trust the setup owner to generate the approved artifacts honestly and destroy the secrets (EXACT-18–20). Assume Groth16 KS with the extended artifacts. Binding the statement words to a proof also assumes weak simulation extractability of Groth16 with the appended input rows (WSE-G16): after seeing honest proofs, an adversary that outputs an accepted proof for other inputs knows a witness for them. X is the generic-group extractor of #cite("GROTH16"), with error εKS. No published proof of knowledge soundness covers the auxiliary elements `[τ^i]₁`, `[τ]₂` and `[τ^N]₂` of EXACT-18. The bound also assumes exhaustive honest projections under COL-38 (CA1), on which duplicate and status checks rely, binding encodings, correct evaluation and checks (EXACT-21–44) and atomic challenge storage (STORE).
 
@@ -269,6 +269,8 @@ A cut result can reveal the order of private rows. EXACT-46 and EXACT-47 admit i
 *Signed status.* Under CA6 and CR-P2 a list that passes EXACT-54 comes from the holder of the row's key. The relation then shows only that each credential has clear entries in some lists of its issuer. The request discloses the eligible lists, so the holder hides among their clear entries that belong to issued credentials. An issuer that signs a list for one holder, or different lists for one instant, can shrink this set. A revocation takes effect with the first list that V requires after it.
 
 *Pseudonyms.* The equation of EXACT-55 fixes n from key, scope and use number, so under STORE one key gets at most `uses` acceptances per scope. A limit per person also needs issuers that sign one holder key per person. Pseudonyms for different scopes or use numbers are unlinkable to each other if P with secret first argument a is a pseudorandom function and a has high entropy. This is assumed and holds only against classical adversaries, because a discrete logarithm of the holder key gives a. Two equal pseudonyms link their presentations, also across issuers and verifiers with the same domain. Proving needs a itself, so the use of the key cannot be delegated without it. Request binding then rests on WSE-G16 alone, without a holder signature.
+
+An entry with `dataConditions` also shows that the operands read in the credentials met these conditions (EXACT-53).
 
 Privacy covers openings, selected rows, directory groups, holder keys and status paths subject to the result. It excludes selection, approvals, query history, refusals, timing, transport and remote prover access.
 

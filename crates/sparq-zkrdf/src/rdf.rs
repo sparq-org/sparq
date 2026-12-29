@@ -10,6 +10,7 @@ use oxrdf::{
 use oxttl::NTriplesParser;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use sparq_jsonld::rdf_text::check_turtle;
 use std::collections::HashMap;
 
 impl Profile {
@@ -127,6 +128,7 @@ impl Profile {
     /// Sign deduplicated ground N-Triples for this profile only. The original
     /// ASK profile uses lexical order. The others order by a keyed digest.
     pub fn issue(self, key: &SecretKey, triples: &str) -> Result<Credential> {
+        check_turtle(triples.as_bytes(), 0).map_err(|_| Error::UnsupportedRdf)?;
         let mut facts = vec![];
         for t in NTriplesParser::new().for_slice(triples) {
             let t = t.map_err(|_| Error::UnsupportedRdf)?;

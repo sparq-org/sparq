@@ -160,6 +160,7 @@ fn prove_selected(
     let proof = key.prove(&z, METHOD.as_bytes()).map_err(|_| Error::Proof)?;
     let evidence = Evidence {
         pseudonym: None,
+        conditions: vec![],
         graph,
         select,
         answer,
@@ -181,7 +182,7 @@ fn verify_admitted(req: &Request, plan: &crate::Plan, e: &Evidence) -> Result<()
     if req.input_commitment.is_some_and(|k| e.commitment != k) {
         return Err(Error::Commitment);
     }
-    if e.pseudonym.is_some() {
+    if e.pseudonym.is_some() || !e.conditions.is_empty() {
         return Err(Error::Encoding);
     }
     let k = decode_field(&e.commitment)?;

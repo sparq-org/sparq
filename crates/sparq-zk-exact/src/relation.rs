@@ -601,8 +601,14 @@ impl ConstraintSynthesizer<Fr> for Relation {
             }
             mark(&cs, Part::Public);
         }
+        // Every setup must identify this relation, even for a program with
+        // no literal comparisons. Scale the existing answer equality by the
+        // nonzero profile string so old matrices cannot validate a new pin.
+        let profile = Fr::from_be_bytes_mod_order(crate::PROFILE.as_bytes());
+        let check_answer =
+            || (&public.answer * profile).enforce_equal(&(Wire::from(answer) * profile));
         if x.shape.pq {
-            public.answer.enforce_equal(&Wire::from(answer))?;
+            check_answer()?;
             let blinder = private(&cs, self.pq_blinder)?;
             return sponge(&[constant(crate::pq::COMMIT), d, blinder])?
                 .enforce_equal(&public.commitment[0]);
@@ -617,7 +623,7 @@ impl ConstraintSynthesizer<Fr> for Relation {
         for (word, own) in public.commitment.iter().zip([&k.x, &k.y]) {
             word.enforce_equal(own)?;
         }
-        public.answer.enforce_equal(&Wire::from(answer))?;
+        check_answer()?;
         Ok(())
     }
 }

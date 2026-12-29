@@ -5810,6 +5810,7 @@ dependencies = [
  "sha2 0.10.9",
  "sparq-core",
  "sparq-engine",
+ "sparq-jsonld",
  "thiserror 2.0.24",
 ]
 
@@ -6150,6 +6151,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-geo-wasm"
+version = "0.1.10"
+dependencies = [
+ "geo",
+ "getrandom 0.3.4",
+ "js-sys",
+ "serde_json",
+ "sparq-core",
+ "sparq-engine",
+ "sparq-geo",
+ "wasm-bindgen",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "sparq-gpu"
 version = "0.1.10"
 dependencies = [
@@ -6386,6 +6402,7 @@ dependencies = [
  "sparq-lws-blob-object",
  "sparq-lws-crypt",
  "sparq-lws-ysync",
+ "sparq-n3-patch",
  "sparq-policy",
  "sparq-shacl",
  "sparq-solid",
@@ -6530,6 +6547,15 @@ dependencies = [
  "sparq-trust",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "sparq-n3-patch"
+version = "0.1.10"
+dependencies = [
+ "oxrdf 0.3.3",
+ "oxttl 0.2.3",
+ "sparq-jsonld",
 ]
 
 [[package]]
@@ -6770,6 +6796,7 @@ dependencies = [
  "sparq-geo",
  "sparq-http3",
  "sparq-introspect",
+ "sparq-n3-patch",
  "sparq-policy",
  "sparq-serve",
  "sparq-shacl",
@@ -6998,6 +7025,22 @@ dependencies = [
  "sparq-shacl",
  "sparq-sim",
  "sparq-spargebra",
+ "wasm-bindgen-test",
+]
+
+[[package]]
+name = "sparq-vectors-wasm"
+version = "0.1.10"
+dependencies = [
+ "getrandom 0.3.4",
+ "js-sys",
+ "oxrdf 0.3.3",
+ "serde",
+ "serde_json",
+ "sparq-core",
+ "sparq-engine",
+ "sparq-vectors",
+ "wasm-bindgen",
  "wasm-bindgen-test",
 ]
 
@@ -7273,6 +7316,7 @@ dependencies = [
  "sha2 0.10.9",
  "sparq-core",
  "sparq-engine",
+ "sparq-jsonld",
  "sparq-spargebra",
  "subtle",
 ]

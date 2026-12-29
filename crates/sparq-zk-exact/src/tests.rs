@@ -345,14 +345,14 @@ fn ordered_profile_statement_context() {
         Default::default(),
     );
     // Independent Python hashlib calculation over EXACTX02, the seven
-    // length-prefixed v14 ASK strings and the fixed big-endian fields.
+    // length-prefixed v15 ASK strings and the fixed big-endian fields.
     // Split the SHA-256 digest into two big-endian limbs.
     // Both endpoints share the encoder, so a round trip cannot pin this.
     assert_eq!(
         statement.context,
         [
-            Fr::from(0xa427ef03c84a5fef8dfbc73631695976_u128),
-            Fr::from(0x1768cd08341e7805fe410ab19ec692d9_u128),
+            Fr::from(0x8659b34c0eddb22cfb5ae44e166c7457_u128),
+            Fr::from(0xcd436a85024bd49e3c3ba0c12734b6d5_u128),
         ]
     );
 }
@@ -449,7 +449,7 @@ fn incoming(v: &VerifierKey, artifact: &[u8], stale: &Setup, c: &Imported) {
     let mut malformed: serde_json::Value = serde_json::from_slice(stored.bytes()).unwrap();
     assert_eq!(
         malformed["proofMethod"][0]["parameters"]["profile"],
-        "algebra-bn254-v14"
+        "algebra-bn254-v15"
     );
     malformed["query"] = "invalid query".into();
     let malformed = serde_json::to_vec(&malformed).unwrap();
@@ -457,7 +457,7 @@ fn incoming(v: &VerifierKey, artifact: &[u8], stale: &Setup, c: &Imported) {
     // other request fields and the verifier pin match.
     let current = std::str::from_utf8(stored.bytes()).unwrap();
     let legacy = current.replace(PROFILE, "algebra-bn254-v10");
-    let other = current.replace(PROFILE, "algebra-bn254-v13");
+    let other = current.replace(PROFILE, "algebra-bn254-v14");
     assert_ne!(current, legacy);
     assert_ne!(current, other);
     for case in [
@@ -754,6 +754,7 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
         assert_eq!(
             check(&first),
             Ok(Acceptance {
+                conditions: vec![],
                 pseudonym: None,
                 graph: None,
                 select: None,
@@ -776,6 +777,7 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
         assert_eq!(
             other.verify(v, &false_bytes, &req.domain, &store),
             Ok(Acceptance {
+                conditions: vec![],
                 pseudonym: None,
                 graph: None,
                 select: None,
@@ -1308,8 +1310,15 @@ mod differential;
 fn generated_assignments() {
     differential::run(20, |req, plan, wallet| {
         let selected = wallet.iter().collect::<Vec<_>>();
-        let relation = match Relation::select(req, plan, &selected, &Inputs::default()) {
-            Err(Error::Capacity) => return None,
+        let inputs = Inputs {
+            allow_conditions: true,
+            ..Default::default()
+        };
+        let relation = match Relation::select(req, plan, &selected, &inputs) {
+            Err(e @ (Error::Capacity | Error::TooManyRows | Error::OutsideConditions(_))) => {
+                eprintln!("local refusal {e:?}");
+                return None;
+            }
             relation => relation.unwrap(),
         };
         let answer = (

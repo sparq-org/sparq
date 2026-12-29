@@ -191,6 +191,7 @@ _FULL_TIER: list[tuple[str, str]] = [
     ("crates/sparq-parse/**", "compressed result frames decoded from untrusted bytes"),
     ("crates/sparq-jsonld/**", "the JSON-LD document pipeline"),
     ("crates/sparq-shaclc/**", "the SHACL compact-syntax parser"),
+    ("crates/sparq-n3-patch/**", "the parser and solver for patches clients send to both servers"),
     ("crates/sparq-terse/**", "the shorthand transpiler that emits SPARQL"),
     # -- what carries bytes to and from somewhere else -------------------------
     ("crates/sparq-http3/**", "the HTTP/3-over-QUIC transport bridge"),

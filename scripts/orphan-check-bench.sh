@@ -180,7 +180,7 @@ mapfile -t KILL_SET < <(printf '%s\n' "${INSTANCES[@]}" | drop_excluded)
 # If anything was filtered, say so loudly (a prod/dev box wrongly carrying the bench tag is
 # itself a finding worth surfacing — but we still never terminate it).
 for ex in "${NEVER_TOUCH[@]}"; do
-  if printf '%s\n' "${INSTANCES[@]}" | grep -qxF "$ex"; then
+  if printf '%s\n' "${INSTANCES[@]}" | grep -xF "$ex" >/dev/null; then
     log "WARNING: protected instance $ex carries the bench tag but is HARD-EXCLUDED — NOT terminating it."
   fi
 done

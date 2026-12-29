@@ -89,6 +89,8 @@ wasm = [
   "sparq-text-wasm",
   "sparq-fedplan-wasm",
   "sparq-forms-wasm",
+  "sparq-geo-wasm",
+  "sparq-vectors-wasm",
   "sparq-shacl-wasm",
   "sparq-dl-wasm",
   "sparq-zk-exact-wasm",
@@ -431,6 +433,11 @@ readers = ["sparq-conformance"]
 [[map]]
 pattern = "crates/sparq-jsonld-registry/contexts/**"
 readers = ["sparq-conformance"]
+
+# The scan and federated encoders check the same public-input words.
+[[map]]
+pattern = "crates/sparq-mpc/tests/data/scan-public-inputs.txt"
+readers = ["sparq-zk-compose"]
 
 # sparq-vc's published vc-di-ecdsa vector test reads sparq-zk's W3C credential
 # fixture. sparq-zk DEPENDS ON sparq-vc (optional), so the reverse dev-dep would be

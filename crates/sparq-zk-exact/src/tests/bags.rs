@@ -1,5 +1,7 @@
 mod bounded;
 mod choices;
+mod comparisons;
+mod conditions;
 mod domains;
 mod inputs;
 mod malformed;
@@ -49,6 +51,11 @@ pub(crate) fn req(q: &str, slots: u8) -> Request {
     r.max_bytes = 1 << 20;
     r
 }
+// Several credentials order a subject by its short key.
+fn short_iris(mut r: Request) -> Request {
+    r.checks.conditions = vec![Condition::ShortIri];
+    r
+}
 fn evaluate(r: &Request, w: &[&Imported]) -> Relation {
     let plan = r
         .admit(r.verification_key)
@@ -84,6 +91,36 @@ fn labelled(query: &str) -> String {
     format!("VERSION '1.2' {query}")
 }
 fn compare(r: &Request, graph: &sparq_core::Graph, p: &Relation) {
+    compare_using(r, graph, p, &Default::default());
+}
+
+// Use only when neither ORDER BY nor the choice between equal extrema
+// can affect the answer. The engine has separate canonical tie rules.
+fn compare_expressions(r: &Request, graph: &sparq_core::Graph, p: &Relation) {
+    compare_using(
+        r,
+        graph,
+        p,
+        &sparq_engine::QueryBudget {
+            canonical_answers: true,
+            ..Default::default()
+        },
+    );
+}
+
+fn check_expressions(r: &Request, doc: &Credential) -> Relation {
+    let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
+    let p = evaluate(r, &[&Imported::import(doc).unwrap()]);
+    compare_expressions(r, &graph, &p);
+    p
+}
+
+fn compare_using(
+    r: &Request,
+    graph: &sparq_core::Graph,
+    p: &Relation,
+    budget: &sparq_engine::QueryBudget,
+) {
     let query = labelled(&r.query);
     if let Some(g) = &p.statement.release.graph {
         let plain = sparq_engine::construct(graph, &query).unwrap();
@@ -95,7 +132,7 @@ fn compare(r: &Request, graph: &sparq_core::Graph, p: &Relation) {
         assert_eq!(Construct::read(&g.json()).unwrap(), *g);
         assert_eq!(Construct::from_nquads(&expected).unwrap(), *g);
     } else if let Some(s) = &p.statement.release.select {
-        let plain = sparq_engine::query(graph, &query).unwrap();
+        let plain = sparq_engine::query_with_budget(graph, &query, budget).unwrap();
         assert_eq!(
             s.variables,
             plain.vars.iter().map(|v| v.as_str()).collect::<Vec<_>>()
@@ -128,7 +165,7 @@ fn compare(r: &Request, graph: &sparq_core::Graph, p: &Relation) {
     } else {
         assert_eq!(
             p.statement.answer,
-            sparq_engine::ask(graph, &query).unwrap(),
+            sparq_engine::ask_with_budget(graph, &query, budget).unwrap(),
             "{}",
             r.query
         );
@@ -267,7 +304,7 @@ fn differential_algebra() {
     for &q in CASES {
         let r = req(q, 1);
         let p = evaluate(&r, &[&c]);
-        compare(&r, &graph, &p);
+        compare_expressions(&r, &graph, &p);
     }
 }
 
@@ -281,7 +318,7 @@ fn every_operator_constrained() {
         let r = req(q, 1);
         let t = local(r.shape().unwrap());
         let mut p = evaluate(&r, &[&c]);
-        compare(&r, &graph, &p);
+        compare_expressions(&r, &graph, &p);
         assert!(valid(&t, p.clone()), "{q}");
         // A different issuer and issuance salt must fit the identical matrix
         // and public result layout.
@@ -328,7 +365,7 @@ fn masks_and_absence() {
         for q in CASES {
             let r = req(q, 1);
             let p = evaluate(&r, &[&c]);
-            compare(&r, &graph, &p);
+            compare_expressions(&r, &graph, &p);
             if *q == B {
                 assert_eq!(p.statement.answer, mask & 6 != 0);
             }
@@ -495,8 +532,8 @@ fn ordered_program_matrices_match_the_profile() {
             1,
             8,
             [
-                82, 198, 160, 208, 39, 159, 234, 147, 19, 66, 2, 68, 232, 187, 151, 204, 52, 63,
-                180, 206, 170, 158, 135, 81, 235, 125, 137, 192, 73, 3, 182, 59,
+                8, 25, 20, 6, 54, 178, 253, 9, 162, 221, 51, 151, 165, 208, 137, 143, 175, 149,
+                139, 67, 39, 104, 152, 60, 107, 110, 196, 62, 96, 132, 166, 72,
             ],
         ),
         (
@@ -504,8 +541,8 @@ fn ordered_program_matrices_match_the_profile() {
             4,
             64,
             [
-                70, 159, 185, 121, 28, 2, 154, 215, 195, 53, 68, 100, 165, 48, 41, 196, 243, 198,
-                224, 201, 45, 142, 236, 199, 184, 181, 167, 91, 231, 95, 84, 99,
+                21, 233, 243, 216, 197, 95, 58, 136, 104, 93, 182, 17, 246, 114, 229, 32, 117, 24,
+                109, 107, 171, 207, 41, 248, 17, 184, 7, 127, 84, 155, 32, 171,
             ],
         ),
     ] {
@@ -529,8 +566,8 @@ fn a_minted_object_keeps_its_matrices() {
     assert_eq!(
         digest,
         [
-            33, 29, 2, 100, 121, 182, 2, 72, 129, 117, 226, 28, 201, 141, 137, 1, 107, 114, 22, 35,
-            72, 214, 140, 186, 18, 161, 54, 159, 43, 161, 224, 193
+            106, 232, 24, 25, 53, 92, 222, 116, 2, 129, 89, 48, 127, 205, 182, 6, 1, 252, 95, 59,
+            180, 118, 199, 227, 123, 75, 36, 150, 177, 253, 137, 99
         ]
     );
 }
@@ -1331,8 +1368,14 @@ fn private_expression_bounds_do_not_truncate() {
     )
     .unwrap();
     let c = Imported::import(&signed).unwrap();
+    let mut long = req("SELECT (STRLEN(?x) AS ?n) { ?s <urn:label> ?x }", 1);
+    long.checks.conditions = vec![Condition::ShortText];
+    let plan = long.admit(long.verification_key).unwrap();
+    assert_eq!(
+        Relation::prepare(&long, &plan, &c).err(),
+        Some(Error::OutsideConditions(Condition::ShortText))
+    );
     for q in [
-        "SELECT (STRLEN(?x) AS ?n) { ?s <urn:label> ?x }",
         "SELECT (UCASE(?x) AS ?n) { ?s <urn:unicode> ?x }",
         "SELECT (?x * ?x AS ?n) { ?s <urn:small> ?x }",
         "SELECT ?x { ?s <urn:label> ?x } ORDER BY ?x",

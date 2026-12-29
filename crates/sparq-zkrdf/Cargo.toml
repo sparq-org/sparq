@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 sparq-core = { path = "../sparq-core", default-features = false }
+sparq-jsonld = { path = "../sparq-jsonld", default-features = false }
 # Visible expressions can hash a text and match a pattern.
 sparq-engine = { path = "../sparq-engine", default-features = false, features = ["digest", "regex"] }
 oxrdf = { workspace = true, features = ["serde"] }

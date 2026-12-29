@@ -11,6 +11,8 @@
 //! falls back to the in-memory double, keeping that profile's LDP surface covered too.
 
 use crate::common;
+#[path = "../../../sparq-n3-patch/tests/corpus/mod.rs"]
+mod n3_corpus;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
@@ -563,7 +565,7 @@ async fn lws_segments_and_outer_slashes_stay_reachable() {
                 _ => (
                     "text/n3",
                     "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
-_:p solid:inserts { <urn:a> <urn:b> <urn:c> . }.\n"
+_:p a solid:InsertDeletePatch; solid:inserts { <urn:a> <urn:b> <urn:c> . }.\n"
                         .to_string(),
                 ),
             };
@@ -634,7 +636,7 @@ async fn nothing_is_written_under_a_repeated_slash() {
             "PATCH" => (
                 "text/n3",
                 "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
-_:p solid:inserts { <urn:a> <urn:b> <urn:c> . }.\n"
+_:p a solid:InsertDeletePatch; solid:inserts { <urn:a> <urn:b> <urn:c> . }.\n"
                     .to_string(),
             ),
             _ => ("text/turtle", TURTLE.to_string()),
@@ -746,7 +748,7 @@ async fn encoded_separators_are_literal_names_and_dot_segments_are_not_written()
         }
     }
     let patch = "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
-_:p solid:inserts { <urn:a> <urn:b> <urn:c> . }.\n";
+_:p a solid:InsertDeletePatch; solid:inserts { <urn:a> <urn:b> <urn:c> . }.\n";
     for encoded in [
         "/alice/%2E%2E",
         "/alice/%2e",
@@ -1514,6 +1516,45 @@ async fn patch_with_sparql_update_insert_data_applies() {
     assert!(text.contains("\"al\""), "patched body: {text}");
 }
 
+/// The other half is `sparq-server/tests/gsp_patch.rs`: both servers answer the shared corpus alike.
+#[tokio::test]
+async fn n3_patch_agrees_with_the_graph_store_server() {
+    for case in n3_corpus::CASES {
+        let h = Harness::new().await;
+        let path = n3_corpus::TARGET.strip_prefix(BASE_URL).unwrap();
+        let put = h
+            .request("PUT", path, Some("text/turtle"), Body::from(case.stored()))
+            .await;
+        assert_eq!(put.status(), StatusCode::CREATED, "{}", case.name);
+        let patch = h
+            .request("PATCH", path, Some("text/n3"), Body::from(case.body()))
+            .await;
+        let get = h.request("GET", path, None, Body::empty()).await;
+        let served = to_bytes(get.into_body(), usize::MAX).await.unwrap();
+        let served = std::str::from_utf8(&served).unwrap();
+        case.check(patch.status().as_u16(), served);
+    }
+}
+
+#[tokio::test]
+async fn n3_patch_with_an_endless_where_is_422() {
+    let h = Harness::new().await;
+    let (stored, patch) = n3_corpus::too_much_work();
+    let put = h
+        .request(
+            "PUT",
+            "/alice/data",
+            Some("text/turtle"),
+            Body::from(stored),
+        )
+        .await;
+    assert_eq!(put.status(), StatusCode::CREATED);
+    let resp = h
+        .request("PATCH", "/alice/data", Some("text/n3"), Body::from(patch))
+        .await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
 #[tokio::test]
 async fn patch_deleting_an_absent_triple_is_409() {
     let h = Harness::new().await;
@@ -1526,7 +1567,7 @@ async fn patch_deleting_an_absent_triple_is_409() {
     .await;
     let doc = "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
 @prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
-_:patch solid:deletes { <https://pod.example/alice/data#me> foaf:name \"NotThere\" . }.\n";
+_:patch a solid:InsertDeletePatch; solid:deletes { <https://pod.example/alice/data#me> foaf:name \"NotThere\" . }.\n";
     let resp = h
         .request("PATCH", "/alice/data", Some("text/n3"), Body::from(doc))
         .await;
@@ -1548,7 +1589,7 @@ async fn patch_with_a_templated_where_renames() {
     .await;
     let doc = "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
 @prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
-_:patch solid:where   { <https://pod.example/alice/data#me> foaf:name ?n . };\n\
+_:patch a solid:InsertDeletePatch; solid:where   { <https://pod.example/alice/data#me> foaf:name ?n . };\n\
   solid:deletes { <https://pod.example/alice/data#me> foaf:name ?n . };\n\
   solid:inserts { <https://pod.example/alice/data#me> foaf:name \"Renamed\" . }.\n";
     let resp = h
@@ -1584,7 +1625,7 @@ async fn patch_with_a_multi_solution_where_is_409() {
     .await;
     let doc = "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
 @prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
-_:patch solid:where { <https://pod.example/alice/data#me> foaf:name ?n . };\n\
+_:patch a solid:InsertDeletePatch; solid:where { <https://pod.example/alice/data#me> foaf:name ?n . };\n\
   solid:deletes { <https://pod.example/alice/data#me> foaf:name ?n . }.\n";
     let resp = h
         .request("PATCH", "/alice/data", Some("text/n3"), Body::from(doc))
@@ -1622,7 +1663,7 @@ async fn unauthenticated_patch_is_401_with_challenge() {
 /// missing target" cases.
 const N3_DELETE_PATCH: &str = "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
 @prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
-_:patch solid:deletes { <https://pod.example/alice/data#me> foaf:name \"Alice\" . }.\n";
+_:patch a solid:InsertDeletePatch; solid:deletes { <https://pod.example/alice/data#me> foaf:name \"Alice\" . }.\n";
 
 #[tokio::test]
 async fn anonymous_patch_with_deletes_is_a_uniform_401_missing_or_present() {
@@ -1715,7 +1756,7 @@ async fn append_only_caller_patch_with_deletes_is_uniformly_denied_no_oracle() {
             Body::from(
                 "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
 @prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
-_:p solid:deletes { <https://pod.example/alice/restricted/missing#x> foaf:name \"x\" . }.\n",
+_:p a solid:InsertDeletePatch; solid:deletes { <https://pod.example/alice/restricted/missing#x> foaf:name \"x\" . }.\n",
             ),
         )
         .await;
@@ -1775,11 +1816,11 @@ async fn a_writer_without_read_learns_nothing_from_a_patch() {
     };
     let deletes = "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
 @prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
-_:p solid:deletes { <https://pod.example/alice/drop/doc#me> foaf:name \"Alice\" . }.\n";
+_:p a solid:InsertDeletePatch; solid:deletes { <https://pod.example/alice/drop/doc#me> foaf:name \"Alice\" . }.\n";
     assert_eq!(patch(deletes).await.status(), StatusCode::FORBIDDEN);
     let inserts = "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
 @prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
-_:p solid:inserts { <https://pod.example/alice/drop/doc#me> foaf:nick \"A\" . }.\n";
+_:p a solid:InsertDeletePatch; solid:inserts { <https://pod.example/alice/drop/doc#me> foaf:nick \"A\" . }.\n";
     let r = patch(inserts).await;
     assert!(r.status().is_success(), "{}", r.status());
     assert!(!r.headers().contains_key("etag"));
@@ -1805,7 +1846,7 @@ _:p solid:inserts { <https://pod.example/alice/drop/doc#me> foaf:nick \"A\" . }.
         .await;
     assert_eq!(note.status(), StatusCode::CREATED);
     let insert = "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
-_:p solid:inserts { <https://pod.example/alice/drop/note#a> <https://e.example/p> 1 . }.\n";
+_:p a solid:InsertDeletePatch; solid:inserts { <https://pod.example/alice/drop/note#a> <https://e.example/p> 1 . }.\n";
     let r = h
         .request(
             "PATCH",
@@ -1917,7 +1958,7 @@ async fn an_append_without_read_follows_the_request_alone() {
     for name in ["good", "broken", "large"] {
         let insert = format!(
             "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
-_:p solid:inserts {{ <https://pod.example/alice/{name}#b> <https://e.example/q> \"v\" . }}.\n"
+_:p a solid:InsertDeletePatch; solid:inserts {{ <https://pod.example/alice/{name}#b> <https://e.example/q> \"v\" . }}.\n"
         );
         let r = h
             .request(
@@ -1991,7 +2032,7 @@ async fn an_append_without_read_takes_line_formats() {
     for (name, _, _) in docs {
         let insert = format!(
             "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
-_:p solid:inserts {{ <https://pod.example/alice/{name}#b> <https://e.example/q> \"v\" . }}.\n"
+_:p a solid:InsertDeletePatch; solid:inserts {{ <https://pod.example/alice/{name}#b> <https://e.example/q> \"v\" . }}.\n"
         );
         let r = h
             .request(
@@ -2054,7 +2095,7 @@ async fn a_patch_keeps_line_formats_and_named_graphs() {
     for (name, ct, _) in docs {
         let insert = format!(
             "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
-_:p solid:inserts {{ <https://pod.example/alice/{name}#b> <https://e.example/q> \"v\" . }}.\n"
+_:p a solid:InsertDeletePatch; solid:inserts {{ <https://pod.example/alice/{name}#b> <https://e.example/q> \"v\" . }}.\n"
         );
         let r = h
             .request(

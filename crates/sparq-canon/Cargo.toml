@@ -39,6 +39,8 @@ readme = "README.md"
 sparq-core = { path = "../sparq-core", version = "0.1.10", default-features = false }
 oxrdf = { workspace = true }
 oxttl = { workspace = true }
+# Checks how deep triple terms nest before this crate parses text. It has no dependencies.
+sparq-jsonld = { path = "../sparq-jsonld", version = "0.1.10", default-features = false }
 
 # RDFC-1.0 (W3C RDF Dataset Canonicalization). The zkp-ld `rdf-canon` 0.15.3
 # algorithm is vendored as the private `src/rdfc/` module with sparq's

@@ -14,8 +14,8 @@
 // hard-fail with a clear message while inference is on (until it is turned off or the bundle is
 // rebuilt), as the UI says.
 
+import { initWasm, type WorkspaceInferenceMode } from "@sparq/client";
 import { basePath } from "@/lib/base-path";
-import type { WorkspaceInferenceMode } from "@sparq/client";
 
 /**
  * The JS-facing `Reasoner` surface the W-reason bundle exports (mirrors crates/sparq-reason-wasm
@@ -69,9 +69,7 @@ export async function loadReasoner(): Promise<WasmReasoner> {
       const base = basePath();
       const gluePath = `${base}/wasm/reason/sparq_reason_wasm.js`;
       const wasmPath = `${base}/wasm/reason/sparq_reason_wasm_bg.wasm`;
-      const mod = (await import(/* webpackIgnore: true */ gluePath)) as ReasonModule;
-      await mod.default({ module_or_path: new URL(wasmPath, window.location.origin) });
-      return mod;
+      return initWasm<ReasonModule>(gluePath, new URL(wasmPath, window.location.href));
     })();
     modulePromise.catch(() => {
       modulePromise = null; // allow retry on transient failure / a later synced build

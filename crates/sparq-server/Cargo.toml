@@ -286,19 +286,14 @@ brtpf = ["tpf"]
 shacl = ["server", "dep:sparq-shacl"]
 # (sq-hj4n, gh-916) `n3-patch` (default OFF) adds the OPTIONAL Solid-style N3-Patch
 # (`solid:InsertDeletePatch`, media type `text/n3`) dialect to the Graph-Store-Protocol `PATCH`
-# method. With it on, a `PATCH` carrying a `text/n3` body is parsed into its `solid:deletes` /
-# `solid:inserts` / `solid:where` formulas and translated into ONE atomic graph-scoped SPARQL
-# Update submitted through the SAME sequenced group-commit writer the `application/sparql-update`
-# PATCH path uses (so it inherits atomicity + the auth gate). The N3 parsing rides the `oxttl`
-# `N3Parser` — `oxttl` is ALREADY a server dependency (the GSP read-side Turtle serialiser), so
-# this pulls NO new dependency. The OTHER PATCH dialect (`application/sparql-update` body) is
-# ALWAYS-ON and is NOT behind this feature. Without the `n3-patch` feature the N3-Patch parser +
-# its dispatch arm are `#[cfg]`-stripped: a `text/n3` PATCH body is then a plain `415` and the
-# crate is byte-identical to before — sparq-core / sparq-engine / the wasm bundle untouched
-# either way (sparq-wasm depends on sparq-core/-engine directly, never on sparq-server). STILL OFF
-# AT RUNTIME by default even when compiled in — the operator must additionally set `--n3-patch` /
-# `SPARQ_N3_PATCH=1` (`ServerConfig::n3_patch`), mirroring `tpf` / `shacl` / `federation-descriptors`.
-n3-patch = ["server"]
+# method, submitted through the SAME sequenced group-commit writer as the
+# `application/sparql-update` dialect, which is ALWAYS-ON and NOT behind this feature. It pulls
+# `sparq-n3-patch`, the parser and `solid:where` solver sparq-lws-core also uses, whose own
+# dependencies (oxrdf, oxttl, sparq-jsonld) this crate already has. Without the feature a `text/n3` PATCH body is a
+# plain `415` and nothing of it is compiled. STILL OFF AT RUNTIME by default even when compiled in —
+# the operator must additionally set `--n3-patch` / `SPARQ_N3_PATCH=1` (`ServerConfig::n3_patch`),
+# mirroring `tpf` / `shacl` / `federation-descriptors`.
+n3-patch = ["server", "dep:sparq-n3-patch"]
 # (sq-o5bi) `backup` (default OFF) mounts the OPT-IN ONLINE consistent-snapshot
 # backup/restore admin routes: `POST /admin/backup` streams a single self-describing artifact
 # of the CURRENTLY-PINNED generation (triples + per-pod epoch vectors + writer seq) WHILE
@@ -530,6 +525,8 @@ sparq-zk = { path = "../sparq-zk", version = "0.1.10", optional = true }
 # bridge entry points take `&sparq_policy::Policy`), so the server needs the direct edge.
 # OFF by default — the standard build never compiles sparq-policy.
 sparq-policy = { path = "../sparq-policy", version = "0.1.10", optional = true }
+# Behind the opt-in `n3-patch` feature only: the shared Solid N3 Patch parser and solver.
+sparq-n3-patch = { path = "../sparq-n3-patch", version = "0.1.10", optional = true }
 oxrdf.workspace = true
 # sq-rt6v: prefix-compacting Turtle + RDF/XML graph serialisation, and RDF/XML
 # request-body parsing, for the GSP read/write + CONSTRUCT/DESCRIBE surface. Both crates are

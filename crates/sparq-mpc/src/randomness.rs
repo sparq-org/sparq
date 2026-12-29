@@ -57,8 +57,8 @@
 //! docs before relying on any of it.
 //! [`crate::coin_toss::CoinTossRandomness`]
 //! ([`RandomnessModel::HonestMajorityCoinToss`]) needs no setup, works for any `n` up to a
-//! fixed bound, and shares a holder's own input with a check that all shares lie on one
-//! polynomial. Its module docs say which steps hold against parties that deviate. All
+//! fixed bound, and uses SHA-256 commitments to check that the honest receivers'
+//! shares lie on one polynomial. Its module docs give the assumptions. All
 //! three sources play every party in one process.
 //!
 //! **NO variant is `deployable()` today.** The model is a self-reported
@@ -284,9 +284,9 @@ pub trait DistributedRandomness {
     /// polynomial that reconstructs to different values for different quorums — is
     /// NOT guaranteed by this method. The [`RandomnessModel::TrustedDealerSim`]
     /// implementor performs an UNCHECKED plain sharing (the holder is assumed to
-    /// share correctly). [`crate::coin_toss::CoinTossRandomness`] checks between the
-    /// parties that the shares lie on one degree-`t` polynomial, and aborts when they
-    /// do not — the input-side twin of [`crate::robust`]'s output-side check. A caller
+    /// share correctly). [`crate::coin_toss::CoinTossRandomness`] checks the owner's
+    /// commitments and any answers to complaints. On acceptance, honest receivers
+    /// hold points of a single polynomial of degree at most `t`. A caller
     /// that needs that guarantee MUST gate on [`require_deployable`](Self::require_deployable) —
     /// a necessary, not sufficient, check.
     fn vss_own_input(&mut self, secret: Fp) -> Result<Vec<Share>, MpcError>;
