@@ -55,6 +55,8 @@ fn integer_text(id: Id) -> String {
 }
 
 fn change_case(value: &str, f: &F) -> String {
+    #[cfg(test)]
+    CASE_CHANGES.set(CASE_CHANGES.get() + 1);
     match f {
         F::LCase => value.to_lowercase(),
         _ => value.to_uppercase(),
@@ -101,7 +103,8 @@ fn plain_text<'a>(graph: &'a Graph, row: &[Id], e: &'a CompiledExpr) -> Option<C
     read(graph, row, e, true)?.untagged()
 }
 
-/// `plain` stops at a tag that the result would keep, before any text is made.
+/// `plain` stops as soon as the result is known to keep a language tag.
+/// STRBEFORE and STRAFTER must first check whether the substring matches.
 fn read<'a>(graph: &'a Graph, row: &[Id], e: &'a CompiledExpr, plain: bool) -> Option<Text<'a>> {
     #[cfg(test)]
     READS.set(READS.get() + 1);
@@ -132,6 +135,7 @@ fn read<'a>(graph: &'a Graph, row: &[Id], e: &'a CompiledExpr, plain: bool) -> O
 thread_local! {
     pub(super) static DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CASE_CHANGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Leave operand validation to the evaluator under either capacity limit.
@@ -219,6 +223,9 @@ fn text_call<'a>(
             let Some(at) = whole.value.find(&*part.value) else {
                 return Some(Text::simple(""));
             };
+            if plain && whole.lang.is_some() {
+                return None;
+            }
             let range = if matches!(f, F::StrBefore) {
                 0..at
             } else {

@@ -15,6 +15,8 @@ const POOL: &str = r#"
     <http://ex.org/a#b>, <http://ex.org/>, <urn:a>, <abc:>, _:b, <<( <urn:a> <urn:b> "abc" )>> .
 "#;
 
+const UPPERCASE_BEFORE: &str = r#"UCASE(STRBEFORE(UCASE(?x), "B")) = "A""#;
+
 /// Expressions over `?x`, or over `?x` and `?y`.
 const EXPRESSIONS: &[&str] = &[
     r#"CONTAINS(?x, "bc")"#,
@@ -59,6 +61,10 @@ const EXPRESSIONS: &[&str] = &[
     r#"STRAFTER(LCASE(?x), "b")"#,
     r##"STRAFTER(STR(?x), "#")"##,
     r#"STRBEFORE(UCASE(SUBSTR(?x, 1)), "C")"#,
+    r#"STRBEFORE(?x, "b") = "a""#,
+    r#"STRAFTER(?x, "a") < "bd""#,
+    r#"STRBEFORE(?x, "b") IN ("a")"#,
+    UPPERCASE_BEFORE,
     r#"LANG(?x) = "en""#,
     r#"LANG(?x) != "" "#,
     r#"LANG(?x) = LANG(?y)"#,
@@ -838,16 +844,24 @@ fn dictionary_reads_cover_compressed_and_pending_terms() {
 fn the_language_slot_decides_the_datatype() {
     let mut dict = dict::Dict::new();
     let iri = dict.intern_iri("urn:s");
-    let ids = ["en--ltr", "en", "en--up"].map(|slot| {
-        dict.intern_lit("abc", oxrdf::vocab::rdf::LANG_STRING.as_str(), Some(slot))
-    });
+    let slots = ["en--ltr", "en", "en--up", "en--xyz"];
+    let ids = slots
+        .map(|slot| dict.intern_lit("abc", oxrdf::vocab::rdf::LANG_STRING.as_str(), Some(slot)));
     let graph = Graph::from_parts(dict, ids.iter().map(|&id| [iri, iri, id]).collect());
     let local = LocalVocab::for_dataset(&graph);
     let b = pairs(&ids);
     for (text, want) in [
         ("DATATYPE(?x)", None),
-        ("DATATYPE(?x) = <http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString>", Some([true, false, false])),
-        ("DATATYPE(?x) = <http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>", Some([false, true, true])),
+        (
+            "DATATYPE(?x) = <http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString>",
+            Some([true, false, false, false]),
+        ),
+        (
+            "DATATYPE(?x) = <http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>",
+            Some([false, true, true, true]),
+        ),
+        ("UCASE(?x)", None),
+        ("CONTAINS(?x, LCASE(?x))", Some([true; 4])),
     ] {
         let e = expression(text);
         let compiled = compile_expr(&e, &b, &local);
@@ -858,30 +872,57 @@ fn the_language_slot_decides_the_datatype() {
             assert_eq!(format!("{quick:?}"), format!("{general:?}"), "{text} {i}");
             if let Some(want) = want {
                 assert_eq!(value_as_term(&quick), value_as_term(&Value::Bool(want[i])), "{text} {i}");
+            } else if text == "UCASE(?x)" {
+                assert_eq!(str_lit(&quick), Some(("ABC".into(), Some(slots[i].into()))));
             }
         }
     }
 }
 
-/// The result of a tagged string is made once, for BIND as well as for a comparison, which
-/// needs the typed evaluator.
+/// A plain comparison leaves case conversion of tagged text to the typed evaluator.
+/// Finding a match may require the inner conversion. BIND makes the tagged result once.
 #[test]
 fn tagged_strings_are_read_once() {
     let graph = Graph::load_str(r#"<urn:s> <urn:p> "abc"@en, "ABC"@en ."#, "turtle").unwrap();
     let mut local = LocalVocab::for_dataset(&graph);
-    let ids: Vec<Id> = graph.iter_ids().map(|t| t[2]).collect();
-    let b = pairs(&ids);
-    let row = [ids[0], ids[1]];
+    let abc = Literal::new_language_tagged_literal_unchecked("abc", "en");
+    let b = pairs(&[graph.id_of(&abc.into()).unwrap()]);
+    let row = &b.rows[0];
+    for (source, changes, expected) in [
+        (r#"UCASE(?x) = "ABC""#, 0, None),
+        (r#"UCASE(?x) < "B""#, 0, None),
+        (r#"UCASE(?x) IN ("ABC")"#, 0, None),
+        (UPPERCASE_BEFORE, 1, None),
+        (r#"UCASE(STRAFTER(UCASE(?x), "A")) = "BC""#, 1, None),
+        (r#"UCASE(STRAFTER(UCASE(?x), "Z")) = """#, 2, Some(true)),
+    ] {
+        let compiled = compile_expr(&expression(source), &b, &local);
+        borrowed::CASE_CHANGES.set(0);
+        let quick = match &compiled {
+            CompiledExpr::Equal(a, c) => borrowed::equal(&graph, row, a, c).ok(),
+            CompiledExpr::Less(a, c) => borrowed::strings(&graph, row, a, c)
+                .ok()
+                .map(|(x, y)| x < y),
+            CompiledExpr::In(a, list) => borrowed::any_equal(&graph, row, a, list),
+            _ => panic!("{source}"),
+        };
+        assert_eq!(quick, expected, "{source}");
+        assert_eq!(borrowed::CASE_CHANGES.get(), changes, "{source}");
+    }
     let compiled = compile_expr(&expression("UCASE(?x)"), &b, &local);
-    take_column_visits();
-    let id = borrowed::resolve(&graph, &local, &row, &compiled).expect("covered").expect("stored");
-    assert_eq!(take_column_visits(), 0);
+    borrowed::CASE_CHANGES.set(0);
+    let id = borrowed::resolve(&graph, &local, row, &compiled)
+        .expect("covered")
+        .expect("stored");
+    assert_eq!(borrowed::CASE_CHANGES.get(), 1);
     assert_eq!(term_of(&graph, &local, id), Some(Literal::new_language_tagged_literal_unchecked("ABC", "en").into()));
     let compiled = compile_expr(&expression("SUBSTR(?x, 2)"), &b, &local);
-    let term = borrowed::resolve(&graph, &local, &row, &compiled).expect("covered").expect_err("new");
+    let term = borrowed::resolve(&graph, &local, row, &compiled)
+        .expect("covered")
+        .expect_err("new");
     assert_eq!(term, Literal::new_language_tagged_literal_unchecked("bc", "en").into());
     let id = local.intern(term);
-    assert_eq!(borrowed::resolve(&graph, &local, &row, &compiled), Some(Ok(id)));
+    assert_eq!(borrowed::resolve(&graph, &local, row, &compiled), Some(Ok(id)));
 }
 
 /// The compressed form of a graph holds the same terms.

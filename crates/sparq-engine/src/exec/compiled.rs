@@ -2883,14 +2883,13 @@ pub(super) fn str_lit(v: &Value) -> Option<(String, Option<String>)> {
 /// see [`str_lit`]) tag the operand carried.
 pub(super) fn lit_with_lang(s: String, lang: Option<&str>) -> Value {
     Value::Term(Term::Literal(match lang {
-        Some(l) => match l.split_once("--") {
-            Some((tag, dir)) => Literal::new_directional_language_tagged_literal_unchecked(
-                s,
-                tag,
-                if dir == "rtl" { oxrdf::BaseDirection::Rtl } else { oxrdf::BaseDirection::Ltr },
-            ),
-            None => Literal::new_language_tagged_literal_unchecked(s, l),
-        },
+        Some(slot) => {
+            let (tag, dir) = dict::split_lang_dir(slot);
+            match dir.and_then(dict::parse_base_direction) {
+                Some(dir) => Literal::new_directional_language_tagged_literal_unchecked(s, tag, dir),
+                None => Literal::new_language_tagged_literal_unchecked(s, tag),
+            }
+        }
         None => Literal::new_simple_literal(s),
     }))
 }
