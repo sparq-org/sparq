@@ -755,7 +755,7 @@ It does not cover:
 Everything that a computing party `C` uses is also known to one of the other two: each input part, each seed and
 each message it received. So all messages of `C` are a fixed function of data that the other two hold between
 them. After the last computing round `C` proves to both that it sent exactly these messages. This is a distributed
-zero-knowledge proof [16, 17], whose size grows with the logarithm of the run.
+zero-knowledge proof [16, 17], which is short compared with the run (see [Batches](#the-proof)).
 
 Every relation is written as a sum of products `x·y`, where one verifier knows `x` and the other knows `y`, plus
 terms that one of them computes alone. Two identities do most of the work. If one verifier has a bit `b1` and the
@@ -777,14 +777,17 @@ Each party makes two proofs for the whole run: one over `GF(2^128)` for binary s
   fold in each proof takes more blocks, 64 for the tables and ten for the digits of pair amounts, all others take two.
 - **Batches.** The vectors are never in memory as a whole. A fold works on one batch of rows at a time: all other rows count
   as part of a single block whose partner is zero, so they only pick up a known factor. A batch is generated
-  from the tape, folded to one element and dropped. This changes the order of the folds, not the proof.
+  from the tape, folded to one element and dropped. There is still one claim and one pair of pads, but there are more folds than
+  without batches: `log2 S` for each batch of `S` rows, and `log2` of the number of batches at the end. `S` is a power of two, at least
+  `2^17`. It grows with the input so that a proof has at most about 97, 65 or 33 batches, depending on the number of rows. So the size of a
+  proof grows with the input up to that limit and with `log2 S` beyond it.
 - **Pads.** `P` ends in `(π, 0)` and `Q` in `(0, θ)`, with `π` and `θ` from the seeds that `C` shares with `V1` and `V2`. The product
   doesn't change and the last elements are uniform for the other verifier.
 - **Check.** The verifiers exchange their last element, their share of the claim and the last challenge. Both check them.
 
 A false statement passes with probability at most `(4 + Σ(2k−2)) / |K|` for each try at the hash, which is
-modelled as a random oracle. This includes the coefficients that join the relations: each is one random element or a
-product of two, and no two relations share the same product. The batch size grows with the input so that the bound stays below `2^-110`.
+modelled as a random oracle. The sum goes over all folds of all batches. Two of the four come from the coefficients that join the relations: each is one random element or a
+product of two, and no two relations share the same product. The limits on the number of batches keep the bound below `2^-110`.
 
 The arithmetic uses carry-less multiplication and 512-bit integer instructions where the processor has them, chosen at run time. The
 portable code gives the same results and is tested against them.
@@ -794,7 +797,7 @@ portable code gives the same results and is tested against them.
 | Step | Difference |
 |---|---|
 | Setup | two rounds: commitments to fresh seed contributions, then the contributions and the input commitments, which are compared before any other message |
-| Binary product | same messages |
+| Binary product | messages of the same number and size, but the products are in `GF(2^64) = GF(2)[x]/(x^64 + x^4 + x^3 + x + 1)`, the subfield of `GF(2^128)`. A product is again zero exactly when a factor is |
 | Zero test | tables on 16, four and one groups of four bits, and only XOR; four rounds instead of three |
 | Amounts for pairs | the dealer also sends its masked summand and carries, a side its low bits and quotient, all as XOR shares; amounts have at most 53 bits |
 | Map | party `C` also shares its intermediate column: one more vector |

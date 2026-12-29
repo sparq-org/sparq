@@ -30,9 +30,9 @@ impl Schedule {
         // Two possible short tails add at most one batch. Include
         // both pads in the final folds and charge a k<=64 initial fold.
         // The numerators of the error bound (research/mpc-three-party-engine.md) are at most
-        //   2 + 2*(97*20 + 7 + 63) = 4022,
-        //   2 + 2*(65*24 + 7 + 63) = 3262,
-        //   2 + 2*(33*59 + 6 + 63) = 4034 (up to usize::MAX).
+        //   4 + 2*(97*20 + 7 + 63) = 4024,
+        //   4 + 2*(65*24 + 7 + 63) = 3264,
+        //   4 + 2*(33*59 + 6 + 63) = 4036 (up to usize::MAX).
         // All three are below p² / 2^110.
         let n = dense + columns;
         let batches = if n <= 1 << 26 {
