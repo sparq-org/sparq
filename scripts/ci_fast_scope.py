@@ -153,6 +153,9 @@ _FULL_TIER: list[tuple[str, str]] = [
     # surface and the room relay. Every one of them is auth, crypto, storage or network.
     ("crates/sparq-lws-*/**", "the Linked Web Storage estate: authn, blob storage, keys"),
     ("crates/sparq-e2ee-ng/**", "the opt-in end-to-end-encryption profile's primitives"),
+    ("crates/sparq-e2ee-ng-broker/**", "the encrypted-block broker: its network protocol and store"),
+    ("crates/sparq-e2ee-sync/**", "the encrypted sync client: keys, stored bytes and its broker link"),
+    ("crates/sparq-crdt/**", "the replication journal and the decoder of peers' envelopes"),
     ("crates/sparq-policy/**", "the policy engine"),
     ("crates/sparq-trust/**", "the trust graph that admits principals"),
     ("crates/sparq-wac-oracle/**", "the Web Access Control decision oracle"),

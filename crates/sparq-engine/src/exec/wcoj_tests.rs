@@ -21,7 +21,7 @@ pub(super) fn bgp(sparql: &str) -> Vec<TriplePattern> {
 }
 
 /// Sorted set of result rows from a Bindings, for order-independent equality.
-fn rowset(b: &Bindings) -> Vec<Vec<(String, Id)>> {
+pub(super) fn rowset(b: &Bindings) -> Vec<Vec<(String, Id)>> {
     let mut rows: Vec<Vec<(String, Id)>> = b
         .rows
         .iter()
@@ -133,6 +133,38 @@ fn key_only_merge_reuses_ordered_rows_and_declines_incompatible_inputs() {
             assert_eq!(actual.sorted_by, reference.sorted_by);
             assert_eq!(actual.rows, reference.rows);
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn capped_merge_keeps_the_ordinary_plan_for_a_short_key_prefix() {
+    let k = Variable::new("key").unwrap();
+    let v = Variable::new("value").unwrap();
+    let cap = crate::QueryBudget {
+        max_rows: Some(100),
+        ..Default::default()
+    };
+    for (id, capped, retained) in [(1, true, false), (100, true, true), (1, false, true)] {
+        let unlimited = crate::QueryBudget::unlimited();
+        let budget = if capped { &cap } else { &unlimited };
+        budget::with_query_budget(budget, crate::EbvSemantics::Rec2013, true, || {
+            let keys = Bindings::new(
+                vec![k.clone()],
+                vec![Row::from_slice(&[id]), Row::from_slice(&[id + 1])],
+                Some(k.clone()),
+            );
+            let data = Bindings::new(
+                vec![k.clone(), v.clone()],
+                (1..=100).map(|i| Row::from_slice(&[i, 7])).collect(),
+                Some(k.clone()),
+            );
+            CHECKED_UNIQUENESS.set(false);
+            let out = join_bindings(keys, data);
+            assert_eq!(out.rows[0], Row::from_slice(&[id, 7]));
+            assert_eq!(CHECKED_UNIQUENESS.get(), retained);
+            assert_eq!(budget::replanned(), capped && retained);
+        });
     }
 }
 
@@ -478,6 +510,39 @@ fn wcoj_repeated_variable_pattern() {
 
 // ---- (sq-5zf8i / §A4) Yannakakis full-semijoin prepass ---------
 
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "yannakakis",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn yannakakis_scan_does_not_retry_the_same_plan() {
+    use crate::{BudgetExceeded, PreparedQuery, QueryBudget, QueryFailure};
+    use std::fmt::Write;
+
+    let mut ttl = String::from("@prefix : <urn:> . :s0 :b 1 ; :c 2 .");
+    for i in 0..5000 {
+        writeln!(ttl, ":s{i} :a {i} .").unwrap();
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let query =
+        PreparedQuery::parse("PREFIX : <urn:> SELECT * { ?s :a ?x ; :b ?y ; :c ?z }").unwrap();
+    for (max_rows, max_bytes, cause) in [
+        (Some(100), None, BudgetExceeded::Rows),
+        (None, Some(800), BudgetExceeded::Bytes),
+    ] {
+        let cap = QueryBudget {
+            max_rows,
+            max_bytes,
+            ..Default::default()
+        };
+        budget::RESTARTS.set(0);
+        let error = crate::query_prepared_with_budget_detailed(&graph, &query, &cap).unwrap_err();
+        assert_eq!(error, QueryFailure::Budget(cause));
+        assert_eq!(budget::RESTARTS.take(), 0);
+    }
+}
+
 /// A direct unit test for the ENGAGED prepass: a relation large enough to clear the
 /// `YANNAKAKIS_MIN_REL` cost-gate, with most rows DANGLING (no join partner), so the
 /// reduction actually fires. The prepass result must equal the binary plan's, row for
@@ -593,7 +658,7 @@ fn key_list_merge_preserves_payload_order_and_selective_probes() {
         (&graph, "?s :key 1", "?s :other ?o", None, pso),
         (&graph, "?s :key 1", "?s :small ?o", None, false),
         (&graph, "?s :key 3", "?s :small ?o", gt, false),
-        (&updated, "?s :key 3", "?s :small ?o", None, false),
+        (&updated, "?s :key 3", "?s :small ?o", None, pso),
         (&compressed, "?s :key 3", "?s :small ?o", None, false),
         (&graph, "?s :key 1", "?s :p ?o", None, pso),
         (&graph, "?s :key 2", "?s :p ?o", None, pso),
@@ -814,10 +879,13 @@ fn merged_scans_match_materialised_leaves_in_order() {
     not(target_arch = "wasm32")
 ))]
 std::thread_local! {
+    pub(super) static PROJECTION_RANGES: std::cell::RefCell<Vec<(sparq_core::store::Perm, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     pub(super) static SIBLING_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     pub(super) static PROJECTED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static OBJECT_POSTING_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CHAIN_BUILD: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    pub(super) static CHAIN_CAPACITY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CHAIN_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CHAIN_GROUPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PROBED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1058,6 +1126,30 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
                 assert_eq!(probes, 17 + 9);
                 assert_eq!(actual.rows.len(), 1 + 15 * 8);
 
+                // An unrelated update keeps the uniqueness proof. Replacing
+                // one key with a duplicate preserves the stale distinct count.
+                let mut pending = graph.fork();
+                pending
+                    .apply_delta_nquads("<urn:x> <urn:extra> <urn:y> .", "")
+                    .unwrap();
+                let got = eval_join_tree(&pending, &prepared, &tree, &[], projection);
+                assert_eq!(CHAIN_BUILD.take(), (0, 0));
+                assert_eq!(CHAIN_PROBES.take(), probes);
+                assert_eq!(got.rows, expected.rows);
+                pending
+                    .apply_delta_nquads(
+                        "<urn:k2> <urn:all> <urn:second> .",
+                        "<urn:k3> <urn:all> <urn:value> .",
+                    )
+                    .unwrap();
+                let prepared = prepare_bgp(&pending, &patterns).unwrap();
+                let got = eval_join_tree(&pending, &prepared, &tree, &[], projection);
+                let mut rebuilt = pending.fork();
+                rebuilt.compact().unwrap();
+                let leaf = |i| eval_join_tree(&rebuilt, &prepared, &Leaf(i), &[], None);
+                let reference = join_bindings(leaf(0), join_bindings(leaf(1), leaf(2)));
+                assert_eq!(rowset(&got), rowset(&reference));
+
                 // Even matching saved counts must leave verification on.
                 let root = std::env::temp_dir().join(oxrdf::BlankNode::default().as_str());
                 let dir = root.join("chain");
@@ -1103,6 +1195,22 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
                 assert!((1..scan).contains(&probes), "{left} {edge} {predicate}");
             } else {
                 assert_eq!(probes, scan, "{left} {edge} {predicate}");
+            }
+            if left == "?x :pick ?s" && edge == "edge" && predicate == "all" && prune {
+                // The deferred reserve includes a short prefix from the sibling.
+                let limit = crate::QueryBudget {
+                    max_rows: Some(2000),
+                    ..Default::default()
+                };
+                CHAIN_CAPACITY.take();
+                let (_, error) = planning::limits_tests::first_attempt(&limit, || {
+                    eval_join_tree(&graph, &prepared, &tree, &[], projection)
+                });
+                assert_eq!(
+                    error,
+                    Some(crate::QueryFailure::Budget(crate::BudgetExceeded::Rows))
+                );
+                assert!((2001..=2048).contains(&CHAIN_CAPACITY.take()));
             }
         } else {
             assert_eq!(probes, 0);
@@ -1493,7 +1601,7 @@ fn keyed_star_matches_materialized_joins_in_order() {
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     let live = QueryBudget::cancelled_by(Default::default());
-    // A row cap retains materialization and the original DP tree.
+    // The ordinary plan retains materialization and the original DP tree.
     let capped = QueryBudget {
         max_rows: Some(g.len()),
         ..Default::default()
@@ -1516,16 +1624,58 @@ fn keyed_star_matches_materialized_joins_in_order() {
     ] {
         let q = format!("PREFIX : <urn:> SELECT {vars} WHERE {{ {body} }}");
         KEYED_STAR_STEPS.take();
-        let expected = crate::query_with_budget(&g, &q, &capped).unwrap();
+        let run = |b| crate::query_with_budget(&g, &q, b).unwrap();
+        let expected = crate::with_ordinary_plans(|| run(&capped));
         assert!(KEYED_STAR_STEPS.take().is_none());
         assert_eq!(expected.rows.is_empty(), body == disjoint);
-        let got = crate::query_with_budget(&g, &q, &live).unwrap();
-        assert_eq!(KEYED_STAR_STEPS.take().is_some(), eligible && pso, "{q}");
-        assert_eq!(got.vars, expected.vars);
-        assert!(got.rows == expected.rows, "{q}");
+        for budget in [&live, &capped] {
+            let got = run(budget);
+            assert_eq!(KEYED_STAR_STEPS.take().is_some(), eligible && pso, "{q}");
+            assert_eq!(got.vars, expected.vars);
+            assert!(got.rows == expected.rows, "{q}");
+        }
     }
 
     if pso {
+        use crate::dp::JoinTree::{Join, Leaf};
+        let patterns =
+            bgp("PREFIX : <urn:> SELECT * WHERE { ?s :x ?u ; :y ?v ; :a :yes ; :b :yes }");
+        let tree = Join(
+            Box::new(Join(Box::new(Leaf(0)), Box::new(Leaf(1)))),
+            Box::new(Join(Box::new(Leaf(2)), Box::new(Leaf(3)))),
+        );
+        for (predicate, object) in [
+            ("a", "yes"),
+            ("b", "yes"),
+            ("x", "u1"),
+            ("y", "v1"),
+            ("other", "v1"),
+        ] {
+            let mut pending = g.fork();
+            let triple = format!("<urn:s0> <urn:{predicate}> <urn:{object}> .");
+            let eligible = predicate == "other";
+            if eligible {
+                pending.apply_delta_nquads(&triple, "").unwrap();
+            } else {
+                pending.apply_delta_nquads("", &triple).unwrap();
+            }
+            assert_eq!(pending.store().overlay_len(), 1);
+            let prepared = prepare_bgp(&pending, &patterns).unwrap();
+            PROJECTION_RANGES.take();
+            let fast = budget::with_budget(&live, || try_keyed_star(&pending, &prepared, &tree));
+            assert_eq!(fast.is_some(), eligible, "{predicate}");
+            assert_eq!(
+                PROJECTION_RANGES.take().len(),
+                if eligible { 4 } else { 0 },
+                "{predicate}"
+            );
+            let actual =
+                fast.unwrap_or_else(|| eval_join_tree(&pending, &prepared, &tree, &[], None));
+            pending.compact().unwrap();
+            let expected = eval_join_tree(&pending, &prepared, &tree, &[], None);
+            assert_eq!(rowset(&actual), rowset(&expected));
+        }
+
         let q = format!("PREFIX : <urn:> SELECT ?s WHERE {{ {pair} }}");
         let err = bind_join_run_grouping::cancel_at(1024..4096, 0, |budget| {
             crate::query_with_budget(&g, &q, budget).unwrap_err()
@@ -1615,6 +1765,21 @@ fn keyed_star_incoming_probe_matches_both_hash_orders() {
             ttl.push_str(&format!(" :u{i} :edge :s{target} ."));
         }
         let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for (pending, fresh, related) in pending_cases(
+            &g,
+            "<urn:s701> <urn:a> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+            "<urn:s0> <urn:a> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+        ) {
+            let prepared = prepare_bgp(&pending, &patterns).unwrap();
+            budget::with_budget(&live, || {
+                let expected = eval_join_tree(&fresh, &prepared, &tree, &[], None);
+                KEYED_STAR_STEPS.take();
+                let actual = try_keyed_star(&pending, &prepared, &tree)
+                    .unwrap_or_else(|| eval_join_tree(&pending, &prepared, &tree, &[], None));
+                assert_eq!(KEYED_STAR_STEPS.take().is_some(), direct && pso && !related);
+                assert_eq!(actual.rows, expected.rows);
+            });
+        }
         let prepared = prepare_bgp(&g, &patterns).unwrap();
         budget::with_budget(&live, || {
             let general = || eval_join_tree(&g, &prepared, &tree, &[], None);
@@ -1756,5 +1921,46 @@ fn keyed_star_random_ranges_preserve_products_and_probe_order() {
         }
         assert_eq!(merge_keyed_star(&a, &b, &x, None), single);
         assert_eq!(merge_keyed_star(&a, &b, &x, Some(&y)), paired);
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn pending_planned_merge_checks_both_inputs() {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use sparq_core::store::Perm;
+    let mut data =
+        String::from("@prefix : <urn:> . :a :key :yes ; :small :v ; :large :v . :b :key :yes .");
+    for i in 0..PAR_THRESHOLD {
+        data.push_str(&format!(" :s{i} :large :v ."));
+    }
+    let g = Graph::load_str(&data, "turtle").unwrap();
+    let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
+    for p in ["small", "large"] {
+        let patterns = bgp(&format!(
+            "PREFIX : <urn:> SELECT * WHERE {{ ?s :key :yes . ?s :{p} ?v }}"
+        ));
+        for (pred, obj) in [("key", "yes"), (p, "v")] {
+            for (pending, fresh, related) in pending_cases(
+                &g,
+                &format!("<urn:fresh> <urn:{pred}> <urn:{obj}> ."),
+                &format!("<urn:a> <urn:{pred}> <urn:{obj}> ."),
+            ) {
+                let prepared = prepare_bgp(&pending, &patterns).unwrap();
+                let leaf = |i| eval_join_tree(&fresh, &prepared, &Leaf(i), &[], None);
+                let expected = join_bindings(leaf(0), leaf(1));
+                MERGED_SCANS.take();
+                let got = eval_join_tree(&pending, &prepared, &tree, &[], None);
+                assert_eq!(rowset(&got), rowset(&expected));
+                assert_eq!(
+                    MERGED_SCANS.take(),
+                    usize::from(!related && g.store().has_perm(Perm::Pso))
+                );
+            }
+        }
     }
 }

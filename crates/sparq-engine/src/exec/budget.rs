@@ -60,6 +60,10 @@ pub(in crate::exec) struct Limits {
     strict_numeric_capacity: bool,
     ebv_semantics: crate::EbvSemantics,
     cancel: Option<CancelPtr>,
+    /// The query can start over with its ordinary plan ([`with_query_budget`]).
+    restartable: bool,
+    /// It evaluated some part with another plan since it (re)started.
+    replanned: bool,
 }
 
 const OFF: Limits = Limits {
@@ -74,6 +78,8 @@ const OFF: Limits = Limits {
     strict_numeric_capacity: false,
     ebv_semantics: crate::EbvSemantics::Rec2013,
     cancel: None,
+    restartable: false,
+    replanned: false,
 };
 
 impl Limits {
@@ -144,6 +150,7 @@ impl Limits {
 
 thread_local! {
     static ACTIVE: Cell<Limits> = const { Cell::new(OFF) };
+    static ORDINARY_PLANS: Cell<bool> = const { Cell::new(false) };
     static EXCEEDED: Cell<Option<BudgetExceeded>> = const { Cell::new(None) };
     // Semantic capacity cannot be refunded by a SERVICE byte rollback.
     static CAPACITY_EXCEEDED: Cell<Option<EvaluationCapacity>> = const { Cell::new(None) };
@@ -165,7 +172,7 @@ impl Drop for Guard<'_> {
     }
 }
 
-fn install(b: &QueryBudget) -> Guard<'_> {
+fn install(b: &QueryBudget, ebv_semantics: crate::EbvSemantics, restartable: bool) -> Guard<'_> {
     let cancel = b
         .cancel
         .as_ref()
@@ -190,8 +197,10 @@ fn install(b: &QueryBudget) -> Guard<'_> {
             extra_bytes: 0,
             temporal_year_range: b.temporal_year_range,
             strict_numeric_capacity: b.strict_numeric_capacity,
-            ebv_semantics: b.ebv_semantics.unwrap_or_default(),
+            ebv_semantics,
             cancel,
+            restartable,
+            replanned: false,
         })
     });
     let exceeded = EXCEEDED.with(|e| e.replace(None));
@@ -205,15 +214,78 @@ fn install(b: &QueryBudget) -> Guard<'_> {
     }
 }
 
-// Query entry only. The resolved rule is copied into LocalVocab;
-// per-row evaluation and Rayon workers never consult this TLS selector.
-pub(crate) fn with_query_budget<T>(b: &QueryBudget, semantics: crate::EbvSemantics, f: impl FnOnce() -> T) -> T {
-    let _scope = install(b);
+/// Query entry only. The resolved rule is copied into LocalVocab;
+/// per-row evaluation and Rayon workers never consult this TLS selector.
+///
+/// A row or byte cap measures intermediate results, so its outcome depends
+/// on the plan. Faster plans ([`keep_ordinary_plan`]) usually need less, but
+/// that is not guaranteed. If one of them exceeds a cap, evaluate the query
+/// once more with the ordinary plan, whose outcome is then final. The time
+/// limit and the cancellation flag span both attempts.
+pub(crate) fn with_query_budget<T>(
+    b: &QueryBudget,
+    semantics: crate::EbvSemantics,
+    repeatable: bool,
+    mut f: impl FnMut() -> T,
+) -> T {
+    #[cfg(feature = "zk")]
+    let repeatable = repeatable && !crate::zk::enabled();
+    let restartable = repeatable
+        && (b.max_rows.is_some() || b.max_bytes.is_some())
+        && !ORDINARY_PLANS.with(Cell::get);
+    {
+        let _scope = install(b, semantics, restartable);
+        let result = f();
+        if !replanned()
+            || !matches!(
+                failure(),
+                Some(QueryFailure::Budget(
+                    BudgetExceeded::Rows | BudgetExceeded::Bytes
+                ))
+            )
+        {
+            return result;
+        }
+    }
+    retry(b, semantics, f)
+}
+
+// Keep the second execution out of the path through a successful query.
+// The first result and its budget frame have both gone out of scope.
+#[cold]
+fn retry<T>(b: &QueryBudget, semantics: crate::EbvSemantics, f: impl FnOnce() -> T) -> T {
+    #[cfg(test)]
+    RESTARTS.with(|n| n.set(n.get() + 1));
+    let _scope = install(b, semantics, false);
+    f()
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::exec) static RESTARTS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Part of the output has left the engine, so the query cannot start over.
+pub(crate) fn commit_output() {
     ACTIVE.with(|a| {
         let mut limits = a.get();
-        limits.ebv_semantics = semantics;
-        a.set(limits);
+        if limits.restartable {
+            limits.restartable = false;
+            limits.replanned = false;
+            a.set(limits);
+        }
     });
+}
+
+/// See [`crate::with_ordinary_plans`].
+pub(crate) fn with_ordinary_plans<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ORDINARY_PLANS.with(|o| o.set(self.0));
+        }
+    }
+    let _restore = Restore(ORDINARY_PLANS.with(|o| o.replace(true)));
     f()
 }
 
@@ -227,7 +299,7 @@ pub(super) fn ebv_semantics() -> crate::EbvSemantics {
 /// callbacks, keeps each borrowed cancellation owner alive, and restores idle
 /// OFF/None after a top-level call. Aborting panics have no continuation.
 pub(crate) fn with_budget<T>(b: &QueryBudget, f: impl FnOnce() -> T) -> T {
-    let _guard = install(b);
+    let _guard = install(b, b.ebv_semantics.unwrap_or_default(), false);
     f()
 }
 
@@ -461,13 +533,26 @@ pub(super) fn fits(rows: usize, width_in_ids: usize) -> bool {
     })
 }
 
+/// Price this operator's rows until the guard leaves scope.
+#[must_use]
+pub(super) struct RowWidth(usize);
+
+impl Drop for RowWidth {
+    fn drop(&mut self) {
+        restore_width(self.0);
+    }
+}
+
+#[inline]
+pub(super) fn row_width(width_in_ids: usize) -> RowWidth {
+    RowWidth(set_width(width_in_ids))
+}
+
 /// Checks materialized rows at their own width and restores the caller's width.
 #[inline]
 pub(super) fn check_with_width(rows: usize, width_in_ids: usize) -> Result<(), String> {
-    let previous = set_width(width_in_ids);
-    let result = check(rows);
-    restore_width(previous);
-    result
+    let _width = row_width(width_in_ids);
+    check(rows)
 }
 
 // Read before Guard restores the parent frame. Only actual emitters
@@ -499,6 +584,16 @@ pub(in crate::exec) fn worker_install(limits: &Limits, charged: usize) -> Guard<
 pub(in crate::exec) fn worker_charge(limits: &Limits, charged: usize) -> usize {
     let now = ACTIVE.with(|a| a.get().extra_bytes);
     now.saturating_sub(limits.extra_bytes.saturating_add(charged))
+}
+
+#[inline]
+pub(in crate::exec) fn replanned() -> bool {
+    ACTIVE.with(|a| a.get().replanned)
+}
+
+#[cfg(feature = "parallel")]
+pub(in crate::exec) fn record_worker_replan() {
+    ACTIVE.with(|a| a.set(Limits { replanned: true, ..a.get() }));
 }
 
 /// Records on this thread the failure that a worker met, and returns its error.
@@ -752,6 +847,155 @@ pub(in crate::exec) fn working_set_limited() -> bool {
     })
 }
 
+/// Repeating a SERVICE request or a caller's callback can have observable
+/// effects. Check the executed algebra once, including nested expressions.
+pub(crate) fn repeatable(b: &QueryBudget, query: &spargebra::Query) -> bool {
+    use spargebra::Query;
+    if b.max_rows.is_none() && b.max_bytes.is_none() {
+        return true;
+    }
+    let (Query::Select { pattern, .. }
+    | Query::Ask { pattern, .. }
+    | Query::Construct { pattern, .. }
+    | Query::Describe { pattern, .. }) = query;
+    repeatable_pattern(b, pattern)
+}
+
+pub(crate) fn repeatable_pattern(b: &QueryBudget, pattern: &spargebra::algebra::GraphPattern) -> bool {
+    use spargebra::algebra::{Expression, Function, GraphPattern};
+
+    struct Repeatable;
+    impl crate::algebra_walk::Visitor for Repeatable {
+        fn pattern(&mut self, p: &GraphPattern) -> bool {
+            !matches!(p, GraphPattern::Service { .. })
+        }
+
+        fn expression(&mut self, e: &Expression) -> bool {
+            let Expression::FunctionCall(Function::Custom(iri), args) = e else {
+                return true;
+            };
+            // These builtins take precedence over registry dispatch.
+            (args.is_empty() && iri.as_str() == super::MULTIPLICITY_FN_IRI)
+                || (args.len() == 1 && super::XsdCast::from_iri(iri.as_ref()).is_some())
+                || super::functions::lookup(iri.as_str()).is_none()
+        }
+
+        #[cfg(feature = "window-functions")]
+        fn aggregate(&mut self, a: &spargebra::algebra::AggregateExpression) -> bool {
+            use spargebra::algebra::{AggregateExpression, AggregateFunction};
+            match a {
+                AggregateExpression::FunctionCall { name: AggregateFunction::Custom(iri), .. } => {
+                    super::aggregates::lookup(iri.as_str()).is_none()
+                }
+                _ => true,
+            }
+        }
+    }
+    if b.max_rows.is_none() && b.max_bytes.is_none() {
+        return true;
+    }
+    // A projection over a basic graph pattern has no calls to repeat.
+    let inner = match pattern {
+        GraphPattern::Project { inner, .. } => inner.as_ref(),
+        _ => pattern,
+    };
+    matches!(inner, GraphPattern::Bgp { .. })
+        || crate::algebra_walk::all_pattern(inner, &mut Repeatable)
+}
+
+/// Avoid opening index ranges for a plan that cannot be used.
+/// This read leaves the choice of plan to the executor.
+#[cfg(any(feature = "dp-planner", feature = "value-join"))]
+pub(super) fn ordinary_plan_required() -> bool {
+    ACTIVE.with(|a| {
+        let limits = a.get();
+        limits.working_set_limited() && !limits.restartable
+    })
+}
+
+/// Must this query keep the plan whose intermediate results its row or byte
+/// cap has always measured? Ask before choosing another plan, and charge the
+/// rows that plan holds. [`with_query_budget`] repeats the query if they
+/// exceed a cap. Updates and nested evaluations under [`with_budget`] cannot
+/// start over. A path with the same rows at every check needs no permission.
+#[cfg_attr(
+    all(
+        target_arch = "wasm32",
+        not(any(
+            feature = "algebra-rewrite",
+            feature = "value-join",
+            feature = "dp-planner"
+        ))
+    ),
+    allow(dead_code)
+)]
+#[inline]
+pub(in crate::exec) fn keep_ordinary_plan() -> bool {
+    ACTIVE.with(|a| {
+        let mut limits = a.get();
+        if !limits.working_set_limited() {
+            return false;
+        }
+        if limits.restartable && !limits.replanned {
+            // The ordinary plan has already failed. Do not repeat it.
+            if failure().is_some() {
+                return true;
+            }
+            limits.replanned = true;
+            a.set(limits);
+        }
+        !limits.restartable
+    })
+}
+
+/// Charge an intermediate result as soon as it is complete, at its own width.
+/// The ordinary plan leaves some of them to the next operator, so this only
+/// applies while the query can still start over. The failure is sticky.
+#[inline]
+pub(in crate::exec) fn charge_intermediate(rows: usize, width_in_ids: usize) {
+    if replanned() {
+        let _ = check_with_width(rows, width_in_ids);
+    }
+}
+
+/// Check a proposed lookup table before a probe commits to using it.
+#[cfg(any(
+    test,
+    feature = "value-join",
+    all(
+        not(target_arch = "wasm32"),
+        any(not(feature = "vectorized"), feature = "parallel")
+    )
+))]
+#[inline]
+pub(super) fn scratch_fits(bytes: usize) -> bool {
+    let limits = ACTIVE.with(Cell::get);
+    bytes.saturating_add(limits.extra_bytes) <= limits.max_bytes
+}
+
+/// Charge the `bytes` of a lookup structure that the ordinary plan
+/// does not build. It holds no rows, so it only counts towards the byte cap.
+/// The bitmaps in `compose` and `next_keys` are covered by their input
+/// charge, since each uses at most one row's size per input row.
+#[cfg(any(
+    test,
+    feature = "value-join",
+    all(
+        not(target_arch = "wasm32"),
+        any(not(feature = "vectorized"), feature = "parallel")
+    )
+))]
+#[inline]
+pub(in crate::exec) fn charge_scratch(bytes: usize) {
+    if replanned() && !scratch_fits(bytes) {
+        EXCEEDED.with(|e| {
+            if e.get().is_none() {
+                e.set(Some(BudgetExceeded::Bytes));
+            }
+        });
+    }
+}
+
 #[inline]
 pub(in crate::exec) fn strict_numeric() -> bool {
     ACTIVE.with(|a| a.get().strict_numeric_capacity)
@@ -772,6 +1016,18 @@ pub(in crate::exec) fn temporal_capacity_active() -> bool {
 #[inline]
 pub(crate) fn active() -> bool {
     ACTIVE.with(|c| c.get().on)
+}
+
+/// Rows that can still fit in an intermediate at its output width.
+#[cfg(feature = "dp-planner")]
+pub(super) fn admitted_rows(width_in_ids: usize) -> usize {
+    let a = ACTIVE.with(Cell::get);
+    if a.max_bytes == usize::MAX {
+        return a.max_rows;
+    }
+    let width = width_in_ids.max(1).saturating_mul(BYTES_PER_ID);
+    a.max_rows
+        .min(a.max_bytes.saturating_sub(a.extra_bytes) / width)
 }
 
 /// Caps a speculative `Vec` pre-allocation while a budget is active, so a
@@ -834,6 +1090,93 @@ mod nested_budget_tests {
         #[cfg(not(target_arch = "wasm32"))]
         assert_eq!(got.deadline, want.deadline);
         assert_eq!(EXCEEDED.with(Cell::get).map(BudgetExceeded::label), sticky);
+    }
+
+    #[test]
+    fn a_cap_exceeded_by_another_plan_repeats_the_query_once() {
+        let rows = |max_rows| QueryBudget {
+            max_rows: Some(max_rows),
+            ..QueryBudget::unlimited()
+        };
+        // Two rows with the ordinary plan and `fast` with the other one.
+        let run = |budget: &QueryBudget, fast: usize, commit: bool| {
+            let mut plans = Vec::new();
+            let result = with_query_budget(budget, crate::EbvSemantics::Rec2013, true, || {
+                let ordinary = keep_ordinary_plan();
+                #[cfg(any(feature = "dp-planner", feature = "value-join"))]
+                assert_eq!(ordinary_plan_required(), ordinary);
+                plans.push(ordinary);
+                if commit {
+                    commit_output();
+                    #[cfg(any(feature = "dp-planner", feature = "value-join"))]
+                    assert_eq!(ordinary_plan_required(), working_set_limited());
+                    assert_eq!(keep_ordinary_plan(), working_set_limited());
+                }
+                check(if ordinary { 2 } else { fast })
+            });
+            (plans, result.is_ok())
+        };
+        for commit in [false, true] {
+            assert_eq!(run(&rows(1), 1, commit), (vec![false], true));
+            assert_eq!(run(&rows(3), 3, commit), (vec![false], true));
+        }
+        assert_eq!(run(&rows(2), 3, false), (vec![false, true], true));
+        assert_eq!(run(&rows(1), 3, false), (vec![false, true], false));
+        assert_eq!(run(&rows(2), 3, true), (vec![false], false));
+        assert_eq!(run(&QueryBudget::unlimited(), 3, false), (vec![false], true));
+        with_ordinary_plans(|| assert_eq!(run(&rows(1), 1, false), (vec![true], false)));
+
+        // Neither the ordinary plan nor another cause repeats a query.
+        for (budget, ask, failure) in [
+            (rows(1), false, Some(BudgetExceeded::Rows)),
+            (QueryBudget { cancel: Some(Arc::new(AtomicBool::new(true))), ..rows(9) }, true, Some(BudgetExceeded::Cancelled)),
+            (rows(9), true, None),
+        ] {
+            let mut runs = 0;
+            let result: Result<(), String> = with_query_budget(&budget, crate::EbvSemantics::Rec2013, true, || {
+                runs += 1;
+                assert!(!ask || !keep_ordinary_plan());
+                check(2)?;
+                Err("other".into())
+            });
+            assert!(result.is_err());
+            assert_eq!((runs, EXCEEDED.with(Cell::get)), (1, None), "{failure:?}");
+        }
+        // Nor does a plan that is chosen after the ordinary one has failed.
+        let mut runs = 0;
+        let result = with_query_budget(&rows(1), crate::EbvSemantics::Rec2013, true, || {
+            runs += 1;
+            assert!(check(2).is_err());
+            assert!(keep_ordinary_plan());
+            check(0)
+        });
+        assert!(result.is_err());
+        assert_eq!(runs, 1);
+        // Updates and nested queries cannot start over.
+        with_budget(&rows(1), || assert!(keep_ordinary_plan()));
+        with_budget(&QueryBudget::unlimited(), || assert!(!keep_ordinary_plan()));
+    }
+
+    #[test]
+    fn charges_beyond_the_ordinary_plan_only_apply_while_it_can_repeat() {
+        let bytes = QueryBudget {
+            max_bytes: Some(24),
+            ..QueryBudget::unlimited()
+        };
+        for (rows, width, scratch, fits) in [(3, 2, 24, true), (4, 2, 0, false), (0, 0, 25, false)] {
+            for ask in [false, true] {
+                let mut runs = 0;
+                let result = with_query_budget(&bytes, crate::EbvSemantics::Rec2013, true, || {
+                    runs += 1;
+                    let _ = ask && keep_ordinary_plan();
+                    charge_intermediate(rows, width);
+                    charge_scratch(scratch);
+                    check(0)
+                });
+                assert_eq!(result, Ok(()));
+                assert_eq!(runs, 1 + usize::from(ask && !fits), "{rows} {width} {scratch}");
+            }
+        }
     }
 
     #[test]

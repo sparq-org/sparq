@@ -126,3 +126,62 @@ async fn offline_restore_rejects_invalid_images_before_replacing_the_index() {
     assert_eq!(live.meta, new);
     assert_eq!(live.body, b"live"[..]);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn storage_directories_stay_owner_only_through_snapshot_and_restore() {
+    use std::os::unix::fs::PermissionsExt;
+    fn directories(path: &Path) -> Vec<std::path::PathBuf> {
+        let mut found = vec![path.to_owned()];
+        for entry in fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                found.extend(directories(&entry.path()));
+            }
+        }
+        found
+    }
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    // As a Kubernetes volume root with fsGroup: open to the group, and the group is inherited.
+    fs::set_permissions(data, fs::Permissions::from_mode(0o2770)).unwrap();
+    fs::write(data.join("format.json"), FORMAT).unwrap();
+    let (index, store) = open(data);
+    store
+        .write(DOC, Bytes::from_static(b"before"), "text/plain")
+        .await
+        .unwrap();
+    assert_eq!(mode(&data.join("index")), 0o700, "created");
+    // The snapshot compacts, which puts a new index directory in place.
+    let id = index.snapshot().await.unwrap();
+    drop((store, index));
+    let checked = || {
+        assert_eq!(mode(&data.join("index")), 0o700);
+        for root in ["blobs", "snapshots"] {
+            for path in directories(&data.join(root)) {
+                assert_eq!(mode(&path), 0o700, "{}", path.display());
+            }
+        }
+        for lock in [
+            "index.lock",
+            "index.compact-new.lock",
+            "index.compact-old.lock",
+        ] {
+            assert_eq!(mode(&data.join(lock)), 0o600, "{lock}");
+        }
+    };
+    checked();
+    let output = restore(data, &id);
+    assert!(output.status.success(), "{output:?}");
+    checked();
+    // What the operator set up is left alone, by an open and by the swap of a compaction.
+    fs::set_permissions(data.join("index"), fs::Permissions::from_mode(0o750)).unwrap();
+    fs::set_permissions(data.join("blobs"), fs::Permissions::from_mode(0o750)).unwrap();
+    let (index, store) = open(data);
+    assert_eq!(store.read(DOC).await.unwrap().body, b"before"[..]);
+    index.compact().await.unwrap();
+    assert_eq!(mode(&data.join("index")), 0o750);
+    assert_eq!(mode(&data.join("blobs")), 0o750);
+    assert_eq!(mode(data), 0o770);
+}

@@ -2,7 +2,7 @@
 //! expressions. An expression can hold `EXISTS`, which evaluates any pattern: a worker without
 //! this state would ignore the dataset view, the SERVICE allowlist and the query's limits.
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A copy of the initiating thread's state. Every parallel loop that evaluates expressions takes
@@ -12,6 +12,7 @@ pub(super) struct WorkerState {
     limits: budget::Limits,
     /// Bytes of computed terms that the workers' runs have added so far.
     charged: AtomicUsize,
+    replanned: AtomicBool,
     functions: Option<Arc<crate::FunctionRegistry>>,
     view: view::State,
     spatial: Option<Arc<dyn crate::SpatialProvider>>,
@@ -32,6 +33,7 @@ impl WorkerState {
         Self {
             limits: budget::snapshot(),
             charged: AtomicUsize::new(0),
+            replanned: AtomicBool::new(false),
             functions: functions::snapshot(),
             view: view::snapshot(),
             spatial: spatial::snapshot(),
@@ -75,6 +77,11 @@ impl WorkerState {
     /// limit, so its rows are not the answer. What the workers added counts for the query, so that
     /// a byte limit does not depend on how the rows were shared out.
     pub(super) fn finish<T>(self, result: Result<T, String>) -> Result<T, String> {
+        // A worker may have chosen another plan inside EXISTS. Even a
+        // successful run can put the combined byte charge over the cap.
+        if self.replanned.into_inner() {
+            budget::record_worker_replan();
+        }
         match self.failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
             Some(failure) => Err(budget::worker_failed(failure)),
             None => {
@@ -109,6 +116,9 @@ pub(super) struct Entered<'a> {
 impl Drop for Entered<'_> {
     fn drop(&mut self) {
         // This runs before the fields drop, so the limits still are the query's.
+        if budget::replanned() {
+            self.state.replanned.store(true, Ordering::Relaxed);
+        }
         let added = budget::worker_charge(&self.state.limits, self.charged);
         self.state.charged.fetch_add(added, Ordering::Relaxed);
         if let Some(failure) = budget::failure() {

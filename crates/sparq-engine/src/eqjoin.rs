@@ -68,11 +68,12 @@
 //!   needs that conjunct to be TRUE (false and type-error both eliminate), which
 //!   is exactly join semantics. An equality under `||` / `!` / `IF` is never used
 //!   as a key.
-//! * No row or byte budget is armed (`budget::working_set_limited()`): those
-//!   debits are plan-shaped, so the safe answer is the verbatim plan. A deadline
-//!   or cancellation flag alone does not depend on the plan, so it keeps the
-//!   join (the join loops poll it), and so do proof-only capacity checks off.
-//!   Strict numeric capacity and a temporal year range decline. With the `zk` feature, an armed proof trace
+//! * Any row or byte cap can be retried with the verbatim plan
+//!   (`budget::keep_ordinary_plan()`): those debits are plan-shaped, so
+//!   exceeding a cap here must not decide the query. The join charges its
+//!   inputs and output like any other. A deadline or cancellation flag alone
+//!   does not depend on the plan, and the join loops poll it. Strict numeric
+//!   capacity and a temporal year range decline. With the `zk` feature, an armed proof trace
 //!   also declines (the recorded FILTER obligation set must cover the full
 //!   product-side operand stream, exactly as `columnar_filter` I2 declines).
 //!
@@ -101,6 +102,7 @@ thread_local! {
     #[cfg(feature = "id-filter-fastpath")]
     pub(super) static CLASSIFICATIONS: Cell<usize> = const { Cell::new(0) };
     static ASK_WITNESS: Cell<bool> = const { Cell::new(false) };
+    static PROBE_BATCHES: Cell<usize> = const { Cell::new(0) };
     static PROBE_EDGES: Cell<usize> = const { Cell::new(0) };
     static PEAK_ROWS: Cell<usize> = const { Cell::new(0) };
 }
@@ -192,7 +194,7 @@ pub(crate) fn component_join_plan(
             }
         }
     }
-    if edges.is_empty() {
+    if edges.is_empty() || budget::keep_ordinary_plan() {
         return None;
     }
 
@@ -243,22 +245,31 @@ pub(super) fn probe_chain(
     let Some((&(mut pattern, input), rest)) = steps.split_first() else {
         return accept(path);
     };
-    pattern[input] = path.last().copied();
-    let scan = graph.store().scan(&pattern);
-    for row in scan.rows.iter() {
-        if *remaining == 0 {
-            break;
-        }
-        *remaining -= 1;
-        #[cfg(test)]
-        PROBE_EDGES.set(PROBE_EDGES.get() + 1);
-        path.push(scan.to_spo(row)[2 - input]);
-        if probe_chain(graph, rest, path, remaining, accept) {
-            return true;
-        }
-        path.pop();
+    if *remaining == 0 {
+        return false;
     }
-    false
+    pattern[input] = path.last().copied();
+    let mut hit = false;
+    let _ = graph.store().scan_batches(&pattern, None, |scan| {
+        #[cfg(test)]
+        PROBE_BATCHES.set(PROBE_BATCHES.get() + 1);
+        for row in scan.rows.iter() {
+            *remaining -= 1;
+            #[cfg(test)]
+            PROBE_EDGES.set(PROBE_EDGES.get() + 1);
+            path.push(scan.to_spo(row)[2 - input]);
+            if probe_chain(graph, rest, path, remaining, accept) {
+                hit = true;
+                return ControlFlow::Break(());
+            }
+            path.pop();
+            if *remaining == 0 {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    hit
 }
 
 // Recheck candidates from both index probes and materialised endpoints.
@@ -298,7 +309,7 @@ pub(super) fn try_ask(
     if patterns.len() != 6
         || trace::enabled()
         || view::default_is_empty()
-        || graph.store().has_overlay()
+        || !ordered_reads_allowed(graph)
         || patterns.iter().any(has_intra_triple_repeated_var)
     {
         return Ok(None);
@@ -334,7 +345,7 @@ pub(super) fn try_ask(
     }
     budget::check(0)?;
     // Look for a shared endpoint by walking the second path backwards.
-    // Only borrow raw ranges, and only speculate when all scans are large.
+    // Only speculate on raw indexes when all scans are large.
     if !graph.store().is_compressed() {
         let left = prepare_bgp(graph, &plan.components[0].patterns)?;
         let right = prepare_bgp(graph, &plan.components[1].patterns)?;
@@ -395,13 +406,15 @@ fn execute_component_join(
     let n_comps = components.len();
     let mut clusters: Vec<Option<Bindings>> = Vec::with_capacity(n_comps);
     for component in components {
-        clusters.push(Some(eval_flat_conjunctive(
+        let b = eval_flat_conjunctive(
             graph,
             local,
             &component.patterns,
             component.filters,
             None,
-        )?));
+        )?;
+        budget::check_with_width(b.rows.len(), b.vars.len())?;
+        clusters.push(Some(b));
     }
 
     // Merge clusters along the equality edges (each merge is one value join). An
@@ -445,7 +458,9 @@ fn execute_component_join(
                     }
                 }
             }
-            clusters[ca] = Some(value_join(graph, local, left, a, right, b)?);
+            let joined = value_join(graph, local, left, a, right, b)?;
+            budget::check_with_width(joined.rows.len(), joined.vars.len())?;
+            clusters[ca] = Some(joined);
             for c in cluster_of_comp.iter_mut() {
                 if *c == cb {
                     *c = ca;
@@ -466,6 +481,7 @@ fn execute_component_join(
     let mut b = live.next().expect("at least one cluster");
     for next in live {
         b = join_bindings(b, next);
+        budget::check_with_width(b.rows.len(), b.vars.len())?;
     }
     for f in &residual {
         apply_filter(graph, local, &mut b, f)?;
@@ -799,6 +815,9 @@ pub(crate) fn literal_seed_plan<'a>(
         }
     }
     plan.ids.retain(|id| *id != NO_ID);
+    if budget::ordinary_plan_required() {
+        return Ok(None);
+    }
     Ok(Some(plan))
 }
 
@@ -831,6 +850,9 @@ pub(super) fn try_literal_seed(
         }
     }
 
+    if budget::keep_ordinary_plan() {
+        return Ok(None);
+    }
     record_probe();
     let var = plan.var;
     let empty = || Bindings::unsorted(collect_vars(patterns), vec![]);
@@ -862,6 +884,9 @@ pub(super) fn try_literal_seed(
             // Cardinality estimates can choose different layouts for each id.
             Some(prev) => union_bindings(prev, part),
         });
+        if let Some(b) = &result {
+            budget::check_with_width(b.rows.len(), b.vars.len())?;
+        }
     }
     if trace::enabled() {
         trace::literal_seed(graph, &plan);
@@ -887,19 +912,41 @@ fn value_join(
         // BGP-derived bindings) — fall back to the generic join (cross product).
         return Ok(join_bindings(left, right));
     };
-    let lkeys: Vec<JKey> = left.rows.iter().map(|r| key_of(graph, r[lc])).collect();
-    let rkeys: Vec<JKey> = right.rows.iter().map(|r| key_of(graph, r[rc])).collect();
+    // Rows only hold ids. A key, its table entry and any text of its own are
+    // extra memory that the cross product does without.
+    let mut scratch_bytes = 0usize;
+    let mut keys_of = |rows: &[Row], col: usize| -> Result<Vec<JKey>, String> {
+        let mut keys = Vec::with_capacity(budget::cap_alloc(rows.len()));
+        for (i, row) in rows.iter().enumerate() {
+            let key = key_of(graph, row[col]);
+            scratch_bytes += size_of::<JKey>()
+                + size_of::<(&JKey, Vec<u32>)>()
+                + match &key {
+                    JKey::Str(value) => value.len(),
+                    JKey::LangLit(tag, value) => tag.len() + value.len(),
+                    _ => 0,
+                };
+            keys.push(key);
+            if (i + 1).is_multiple_of(4096) || i + 1 == rows.len() {
+                budget::charge_scratch(scratch_bytes);
+                budget::check(0)?;
+            }
+        }
+        Ok(keys)
+    };
+    let lkeys = keys_of(&left.rows, lc)?;
+    let rkeys = keys_of(&right.rows, rc)?;
 
     let mut out_vars = left.vars.clone();
     out_vars.extend(right.vars.iter().cloned());
     let mut rows: Vec<Row> = Vec::new();
-    // Polls the deadline and cancellation flag while the output grows.
+    // Charges the output while it grows.
     let emit = |rows: &mut Vec<Row>, l: &Row, r: &Row| -> Result<(), String> {
         let mut row = l.clone();
         row.extend_from_slice(r);
         rows.push(row);
         if rows.len().is_multiple_of(4096) {
-            budget::check(0)?;
+            budget::check_with_width(rows.len(), out_vars.len())?;
         }
         Ok(())
     };
@@ -1443,9 +1490,13 @@ mod tests {
             max_rows: Some(10),
             ..Default::default()
         };
-        let limited = crate::explain_analyze_with_budget(&g, q, &budget).unwrap();
+        let run = || crate::explain_analyze_with_budget(&g, q, &budget).unwrap();
+        let limited = crate::with_ordinary_plans(run);
         assert!(limited.contains("1. scan ?s <urn:q> ?n"), "{limited}");
         assert!(!limited.contains("literal seed"), "{limited}");
+        let limited = run();
+        assert!(!limited.contains("1. scan ?s <urn:q>"), "{limited}");
+        assert!(limited.contains("literal seed"), "{limited}");
     }
 
     #[test]
@@ -1607,8 +1658,11 @@ mod tests {
             max_rows: Some(10),
             ..Default::default()
         };
-        assert_eq!(query_with_budget(&g, &q, &budget).unwrap().rows.len(), 1);
+        let run = || query_with_budget(&g, &q, &budget).unwrap().rows.len();
+        assert_eq!(crate::with_ordinary_plans(run), 1);
         assert_eq!(fired(), before);
+        assert_eq!(run(), 1);
+        assert_eq!(fired(), before + 1);
     }
 
     #[test]
@@ -1935,15 +1989,22 @@ mod tests {
     }
 
     #[test]
-    fn declines_when_budget_armed() {
+    fn declines_for_the_ordinary_plan_under_a_cap() {
         let g = load("<http://ex/a> <http://ex/p> \"v\" .\n<http://ex/b> <http://ex/q> \"v\" .\n");
         let q = format!(
             "{PFX} SELECT ?x ?y WHERE {{ <http://ex/a> ex:p ?x . <http://ex/b> ex:q ?y . FILTER(?x = ?y) }}"
         );
-        let before = fired();
-        let r = query_with_budget(&g, &q, &QueryBudget { max_rows: Some(1_000_000), ..Default::default() }).unwrap();
-        assert_eq!(fired(), before, "must decline under an armed budget");
-        assert_eq!(r.rows.len(), 1);
+        for cap in [
+            QueryBudget { max_rows: Some(1_000_000), ..Default::default() },
+            QueryBudget { max_bytes: Some(1_000_000), ..Default::default() },
+        ] {
+            let run = || query_with_budget(&g, &q, &cap).unwrap().rows.len();
+            let before = fired();
+            assert_eq!(crate::with_ordinary_plans(run), 1);
+            assert_eq!(fired(), before);
+            assert_eq!(run(), 1);
+            assert_eq!(fired(), before + 1);
+        }
     }
 
     #[test]
@@ -2070,6 +2131,87 @@ mod tests {
             let rows = bag(&g, &format!("{PFX} {query}"));
             assert_eq!(rows.len(), 1);
             assert_eq!(CLASSIFICATIONS.take(), 0, "{query}");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pending_probe_chain_stops_on_a_hit_or_spent_allowance() {
+        let mut data = String::new();
+        for i in 0..500 {
+            data.push_str(&format!("<urn:s> <urn:p> <urn:o{i}> .\n"));
+        }
+        let g = Graph::load_str(&data, "ntriples").unwrap();
+        for (pending, fresh, _) in pending_cases(
+            &g,
+            "<urn:s> <urn:p> <urn:new> .",
+            "<urn:s> <urn:p> <urn:o50> .",
+        ) {
+            let [s, p, _] = g.iter_ids().next().unwrap();
+            let pat = [Some(s), Some(p), None];
+            let expected = fresh.store().scan(&pat);
+            for limit in [1, 100] {
+                let mut path = smallvec::smallvec![s];
+                let mut left = limit;
+                PROBE_BATCHES.take();
+                let target = expected.rows[99][2];
+                let hit = probe_chain(&pending, &[(pat, 0)], &mut path, &mut left, &|path| {
+                    path[1] == target
+                });
+                assert_eq!(hit, limit == 100);
+                assert_eq!(left, 0);
+                assert_eq!(path.len(), if hit { 2 } else { 1 });
+                assert!(PROBE_BATCHES.take() > 0);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pending_ask_witnesses_probe_large_ranges_and_resume_after_misses() {
+        // Serial TriG gives the two actual paths the first IDs. Padding
+        // exceeds the threshold without introducing another witness.
+        let mut data = format!(
+            "{PFX} ex:d a ex:D ; ex:link ex:s ; ex:by ex:key, ex:s .
+             ex:e a ex:E ; ex:other ex:t . ex:s ex:value ex:n . ex:t ex:value ex:n .
+             ex:key a ex:Person ; ex:id 1 ."
+        );
+        for i in 0..8200 {
+            data.push_str(&format!(
+                " ex:d{i} a ex:D . ex:e{i} a ex:E .
+                  ex:x{i} ex:value {i} ; ex:link ex:y{i} ; ex:other ex:y{i} ; ex:by ex:y{i} ."
+            ));
+        }
+        let base = Graph::load_str(&data, "trig").unwrap();
+        let paths = format!(
+            "{PFX} ASK {{ ?d a ex:D ; ex:link ?s . ?e a ex:E ; ex:other ?t .
+             ?s ex:value ?a . ?t ex:value ?b FILTER(?a = ?b) }}"
+        );
+        #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+        let arms = format!(
+            "{PFX} ASK {{ ?k a ex:Person ; ex:id 1 .
+             {{ ?d ex:by ?k, ?a . ?a ex:value ?n FILTER(?a != ?k) }} UNION
+             {{ ?e ex:other ?k, ?b . ?b ex:value ?m FILTER(?b != ?k) }} }}"
+        );
+        for (pending, fresh, _) in pending_cases(
+            &base,
+            "<http://ex/s> <http://ex/value> <http://ex/m> .",
+            "<http://ex/s> <http://ex/value> <http://ex/n> .",
+        ) {
+            for q in [
+                &paths,
+                #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+                &arms,
+            ] {
+                let expected = !general_bag(&fresh, q).is_empty();
+                PROBE_EDGES.take();
+                PROBE_BATCHES.take();
+                let (answer, scans) = with_scans(|| crate::ask(&pending, q).unwrap());
+                assert_eq!(answer, expected, "{q}");
+                assert!(PROBE_BATCHES.take() > 0, "{q}");
+                assert!((1..=128).contains(&PROBE_EDGES.take()));
+                assert_eq!(scans.iter().all(|p| p[2].is_some()), expected, "{q}");
+            }
         }
     }
 
