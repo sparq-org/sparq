@@ -129,6 +129,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-reason (N3):** `log:notEqualTo` no longer holds between a universal variable of
+  the document and a term that one of its values equals. A rule filtered by it could
+  conclude a universal statement that also covered the excluded value. Such a filter is
+  undecided, and no `log:notIncludes`, `log:forAllIn` or `log:collectAllIn` holds because
+  of it. (#7733)
 - **sparq-core:** saving or building a store over an earlier one removes its write-ahead
   logs, so the next open does not replay old records over the new data.
 
