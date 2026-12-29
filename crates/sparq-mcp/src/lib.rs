@@ -52,6 +52,8 @@
 //! - `text` (feature `text`) — the `text_search` tool: BM25 full-text search over the
 //!   graph's string literals via a lazily-built, incrementally-reconciled `sparq-text`
 //!   index. sq-lsp7k.10
+//!   The same feature lights the `complete` tool: IRIs by the start of their IRI, local
+//!   name or label.
 //! - `shacl` (feature `shacl`) — the read-only `validate` tool: validate the served
 //!   graph against caller-supplied shapes via `sparq-shacl`. sq-lsp7k.22
 //!   The same feature lights the read-only `describe_form` tool: derive a shape-aware

@@ -54,5 +54,7 @@ and intermediate values.
   (#link("../zksparql-zkrdf-method/#req-zkrdf-12")[ZKRDF-12]).
 - *Errors.* The first error of every step of `Derive`, `Order`, `Prove`, `Verify`, Parse, `Supports` and `EstablishKey`.
 
+The implementation's own limits under #link("../zksparql-zkrdf-method/#req-zkrdf-43")[ZKRDF-43], each reported as `RESOURCE_LIMIT_ERROR`: 100,000 working rows, 2^28 bytes of working rows, and, on the joined branch of the compact method, 128 levels of algebra, where each BIND, VALUES, OPTIONAL, FILTER and operator of a flat list adds one level.
+
 The vector index `index.json` at `https://w3id.org/sparq/vcq/vectors/` lists this set as "Per configuration, every
 operation" with the status "not yet published".
