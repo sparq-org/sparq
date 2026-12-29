@@ -18,6 +18,53 @@ fn blank_tie(a: &[Option<Term>], b: &[Option<Term>]) -> bool {
         })
 }
 
+// Order tied rows by where each of their blank nodes occurs in the table. This
+// uses no label. Return false if rows still tie that differ in a node which
+// occurs more than once, because only then can their order show.
+fn settle_ties(rows: &mut [Vec<Option<Term>>]) -> bool {
+    if !rows.windows(2).any(|w| blank_tie(&w[0], &w[1])) {
+        return true;
+    }
+    let same_group = |a: &Vec<_>, b: &Vec<_>| a == b || blank_tie(a, b);
+    let mut uses = BTreeMap::<String, Vec<(usize, usize)>>::new();
+    for (group, tied) in rows.chunk_by(same_group).enumerate() {
+        for row in tied {
+            for (column, cell) in row.iter().enumerate() {
+                if let Some(Term::BlankNode(node)) = cell {
+                    uses.entry(node.as_str().to_owned())
+                        .or_default()
+                        .push((group, column));
+                }
+            }
+        }
+    }
+    for places in uses.values_mut() {
+        places.sort_unstable();
+    }
+    // Compare ranks, so that a node with many places costs no more than others.
+    let mut nodes: Vec<_> = uses.iter().collect();
+    nodes.sort_unstable_by_key(|(_, places)| *places);
+    let mut ranks = BTreeMap::new();
+    for (rank, equal) in nodes.chunk_by(|a, b| a.1 == b.1).enumerate() {
+        for (node, places) in equal {
+            ranks.insert(node.as_str(), (rank, places.len() > 1));
+        }
+    }
+    let rank = |cell: &Option<Term>| match cell {
+        Some(Term::BlankNode(node)) => ranks.get(node.as_str()).copied(),
+        _ => None,
+    };
+    for tied in rows.chunk_by_mut(same_group) {
+        tied.sort_by_cached_key(|row| row.iter().map(rank).collect::<Vec<_>>());
+    }
+    !rows.windows(2).any(|w| {
+        let cells = || w[0].iter().zip(&w[1]);
+        blank_tie(&w[0], &w[1])
+            && cells().all(|(x, y)| rank(x) == rank(y))
+            && cells().any(|(x, y)| x != y && rank(x).is_some_and(|(_, repeated)| repeated))
+    })
+}
+
 fn parse_cell(text: &str) -> Result<Term, Rejected> {
     // oxrdf trims whitespace and descends into triple terms. Keep the parser
     // on its non-recursive paths even for a noncanonical spelling.
@@ -32,7 +79,7 @@ fn order_bag(
     policy: &CanonicalizationPolicy,
 ) -> Result<Vec<Vec<Option<Term>>>, Rejected> {
     table.rows.sort_unstable_by(|a, b| row_order(a, b, None));
-    if !table.rows.windows(2).any(|w| blank_tie(&w[0], &w[1])) {
+    if settle_ties(&mut table.rows) {
         return Ok(table.rows);
     }
     // Keep V3's bounded issuer and the exact guest's source intact.
@@ -55,9 +102,10 @@ fn order_bag(
 
 /// Encode a SELECT table evaluated with [`sparq_engine::QueryBudget::canonical_answers`].
 /// Pass the outer SELECT pattern. ORDER BY keeps the engine's sequence, including
-/// the order of the credential's own labels on otherwise tied rows. Unordered
-/// bags use whole-table RDFC-1.0 labels only to break such ties. In either case
-/// the public labels follow first occurrence in the final table.
+/// the order of the credential's own labels on otherwise tied rows. Bags order
+/// such rows by where their blank nodes occur in the table. Whole-table RDFC-1.0
+/// labels break ties that this leaves between nodes occurring more than once.
+/// The public labels follow first occurrence in the final table.
 ///
 /// # Errors
 /// Rejects invalid cells, inconsistent widths and exhausted encoding limits.

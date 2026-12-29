@@ -195,17 +195,21 @@ Full disclosure, disclosed re-evaluation, TEE and zkVM use the same
 [canonical results](../../skills/zk-query-proofs/references/authenticated-rdf-model.md#select-results).
 A missing time zone means UTC. Compare cells in projection order, with
 unbound first, then blank nodes, IRIs and literals. Compare N-Triples text
-within a kind, leaving blank labels empty. Only ties that differ solely
-in blank nodes need the bounded RDFC-1.0 table encoding. In final row and
-column order, name each new blank node `_:b0`, `_:b1`, … and reuse that name.
+within a kind, leaving blank labels empty. Rows that differ solely
+in blank nodes are ordered by where those nodes occur in the table. Ties that
+this leaves between repeated nodes need the bounded RDFC-1.0 table encoding.
+A table beyond its limits is refused, with `Rejection::Capacity` by full
+disclosure and `Rejection::Credential` by the others. In final row and column
+order, name each new blank node `_:b0`, `_:b1`, … and reuse that name.
 The underlying evaluator also supports `ORDER BY`. If all keys tie and only
 blank nodes differ, the credential's own label order is visible.
 
 `verify` returns `Rejection::ResultForm` for a wrong projection, row width,
 term spelling, language tag case, first-use label or checkable row order.
-The zkRDF matches methods sort the proved rows into this order for the answer.
-The exact method follows it too, but declares its own sequence for `ORDER BY`
-queries, which its proof establishes. The circuit keeps its own check. It
+Compact zkRDF matches sort the proved rows into this order for the answer. The
+ordered and typed matches show the sequence of their proofs. The exact method
+follows the canonical order too, but declares its own sequence for `ORDER BY`
+queries, which its verifier checks. The circuit keeps its own check. It
 numbers blank nodes before the public sort, so `_:b1` can appear before `_:b0`.
 
 ### Full and selective disclosure

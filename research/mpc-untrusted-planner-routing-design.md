@@ -105,8 +105,8 @@ relevant existing records and what each *does* cover:
   to the federation measurement) and listing `sparq-mpc` as a sibling opt-in crate. **It is
   deliberately MPC-agnostic.**
 - [`feature-research-federation.md`](./feature-research-federation.md) — flags exactly this
-  seam as undecided: item **Z1** ("privacy-preserving federation — combine the federation
-  client with `sparq-mpc`/`sparq-zk`", impact 5, effort Large, `ambiguous-ask-user`), item
+  seam as undecided. It lists **Z1** (proposed MPC/ZK federation, impact 5, effort Large,
+  `ambiguous-ask-user`),
   **B7** (access-control-aware source skipping, "the natural seam for sparq's ZK/MPC privacy
   track"), and **Z2** (char-set-driven source selection). All three are marked needing a
   maintainer decision; **none has a design record.**
@@ -197,8 +197,8 @@ attested sources) — **not** the split idea itself, which it should borrow hone
   computation so sub-circuits run on **party-subsets in parallel**, and it is the standout
   evidence that malicious N-party relational analytics is tractable *because of* planning, not
   despite it. The lesson directly relevant to sparq's untrusted-planner stance: decomposition is
-  the scaling lever, and a *maliciously-secure* protocol tolerates an adversarial planner by
-  construction.
+  the scaling lever. Security against malicious participants does not by itself cover
+  an adversarial planner.
 - **Secrecy (NSDI'23) / ORQ (SOSP'25)** — the oblivious-operator cost model and join-aggregate
   fusion. ORQ is the honest performance anchor for "even SOTA relational MPC is minutes-to-tens-
   of-minutes per query on LAN; joins are the cost center." The planner's job is to keep work OUT

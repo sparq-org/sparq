@@ -637,12 +637,13 @@ curl -G http://127.0.0.1:3030/sparql \
 
 <!-- value-join: comment separates the two adjacent blockquotes (markdownlint MD028). -->
 
-> **Default-on equality value join (`value-join` feature).** The server's default set also
-> lights sparq-engine's equality value join: `FILTER(?a = ?b)` across otherwise disconnected
-> pattern groups runs as a hash join instead of a cross product, under the query deadline and
-> for ASK and LIMIT too. `--max-query-rows` and `--max-query-bytes` count its inputs, keys and
-> output. If they exceed a cap, eligible queries retry once with the original plan.
-> The original FILTER rechecks every joined row.
+> **Default-on equality value join (`value-join` feature).** A `FILTER(?a = ?b)` across
+> disconnected pattern groups can use a hash join, including for ASK and LIMIT. Date
+> and dateTime keys retain exact fractional seconds and timezone presence. The original
+> FILTER rechecks candidates. Both `--max-query-rows` and `--max-query-bytes` apply to
+> each input, the hash index and the cumulative pairs considered by each join, including
+> exact fallback comparisons and pairs rejected by filters. If they exceed a cap, eligible
+> queries retry once with the original plan. ANALYZE honors the cap under a deadline alone. A count marked `stopped at cap` has no q-error.
 
 **2. EXPLAIN a query plan (no execution) or analyze (execute + per-operator trace).**
 `text/plain` response. Use `explain` / `explain=plan` (or `Accept: text/x-sparq-explain`)
@@ -1312,6 +1313,9 @@ fewer typos, higher `score`, preferred language, then text.
 With the optional `complete-rank` feature, `rank=importance` sets `score` to the IRI's PageRank
 in the default graph. Predicate-only IRIs score zero. Without `rank`, every score is zero.
 An unsupported `rank`, including `importance` without the feature, returns `400`.
+
+Eight completions run at a time and the others wait. A request that gets no answer within the query
+timeout returns `503`; the first one after a write builds the index again, which can take that long.
 
 ```sh
 cargo run -p sparq-server --features complete -- data.ttl --complete

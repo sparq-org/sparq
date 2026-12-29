@@ -106,12 +106,18 @@ pub(crate) fn check(
                 }
                 // Authenticated matches fill the limit or refuse.
                 if extended
-                    && matches!(pattern, G::Slice { length: Some(n), .. } if *n != rows.len())
+                    && matches!(pattern, G::Slice { length, .. } if *length != Some(rows.len()))
                 {
                     return Err(Rejection::ResultForm);
                 }
-                // The circuit numbers blanks before its public sort.
-                if method.iri != sparq_zk_query::request::METHOD {
+                // The circuit numbers blanks before its public sort. The ordered
+                // and typed matches keep the row sequence of their proofs.
+                let own_form = [
+                    sparq_zk_query::request::METHOD,
+                    sparq_zkrdf::matches_iri(),
+                    sparq_zkrdf::typed_matches_iri(),
+                ];
+                if !own_form.contains(&method.iri) {
                     // The exact method declares its own ORDER BY sequence.
                     let check = if exact {
                         auth::check_select_with_method_order
@@ -122,8 +128,12 @@ pub(crate) fn check(
                     return Ok(patterns);
                 }
                 let inner = match pattern {
-                    G::Distinct { inner } => inner.as_ref(),
+                    G::Slice { inner, .. } if extended => inner.as_ref(),
                     _ => pattern,
+                };
+                let inner = match inner {
+                    G::Distinct { inner } => inner.as_ref(),
+                    _ => inner,
                 };
                 let G::Project {
                     variables: expected,

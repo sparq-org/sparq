@@ -24,7 +24,8 @@
 //! only in blank nodes reveal the order of the credential's own labels.
 //! Both forms number blank nodes from `_:b0` on first use in the final rows.
 //! The choice of rows for LIMIT or OFFSET without ORDER BY, the value of
-//! SAMPLE, GROUP_CONCAT order and duplicate removal by REDUCED remain open.
+//! SAMPLE, GROUP_CONCAT order, the rounding of floating-point aggregates and
+//! duplicate removal by REDUCED remain open.
 //!
 //! This crate works over the internal v5 [`Request`] and [`Journal`]. Its
 //! [`present`], [`reevaluate`] and [`verify`] are building blocks: they bind

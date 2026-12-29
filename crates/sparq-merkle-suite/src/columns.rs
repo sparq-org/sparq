@@ -11,6 +11,7 @@ mod checks;
 pub mod directory;
 pub mod link;
 pub mod reference;
+pub mod registry;
 pub mod table;
 pub mod text;
 pub use checks::{
@@ -146,7 +147,15 @@ pub fn date_code(l: &Literal) -> Result<u32, Error> {
         .fold(0, |v, c| v * 10 + u32::from(c - b'0')))
 }
 
+/// A holder key in the encoding of one suite.
+type ParseHolder = fn(&str) -> Result<sig::PublicKey, Error>;
+
 fn project(document: &str, times: ProofTimes, suite: &str, schema: u64) -> Result<Opening, Error> {
+    let holder: ParseHolder = if suite == registry::SUITE {
+        registry::parse_holder
+    } else {
+        parse_multikey
+    };
     let cap = capacity(schema).ok_or(INVALID)?;
     let rows = sparq_canon::parse_nquads(document).map_err(|_| INVALID)?;
     let mut roots = rows.iter().filter(|q| q.predicate.as_str()=="http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
@@ -162,7 +171,14 @@ fn project(document: &str, times: ProofTimes, suite: &str, schema: u64) -> Resul
     }
     let mut issuer = None;
     let mut subject = false;
-    let mut dates = [0; WIDE_CAPACITY];
+    // A registry column writes a row without a date as a code after every
+    // date, so no cutoff admits it. The other suites write zero.
+    let undated = if suite == registry::SUITE {
+        registry::UNDATED
+    } else {
+        0
+    };
+    let mut dates = [undated; WIDE_CAPACITY];
     let mut residual = Sha256::new_with_prefix(b"EXACTRS1");
     let mut dictionary = std::collections::BTreeSet::new();
     for (i, q) in rows.iter().enumerate() {
@@ -218,7 +234,7 @@ fn project(document: &str, times: ProofTimes, suite: &str, schema: u64) -> Resul
     let mut births = rows
         .iter()
         .zip(dates)
-        .filter_map(|(q, d)| (d != 0 && Term::from(q.subject.clone()) == *driver).then_some(d));
+        .filter_map(|(q, d)| (d != undated && Term::from(q.subject.clone()) == *driver).then_some(d));
     let first = births.next().unwrap_or_default();
     let subject_date = if subjects.next().is_none() && births.next().is_none() {
         first
@@ -240,7 +256,7 @@ fn project(document: &str, times: ProofTimes, suite: &str, schema: u64) -> Resul
         frame(&mut h, term.as_bytes())
     }
     let mut opening = Opening {
-        table: table::Table::new(&rows, schema)?,
+        table: table::Table::new(&rows, schema, holder, suite == registry::SUITE)?,
         graph_digest: limbs(&Sha256::digest(document).into()),
         times: [None; 4],
         holder: None,
@@ -252,7 +268,7 @@ fn project(document: &str, times: ProofTimes, suite: &str, schema: u64) -> Resul
         dates,
         subject_date,
     };
-    checks::project(&rows, root, times, &mut opening)?;
+    checks::project(&rows, root, times, holder, &mut opening)?;
     Ok(opening)
 }
 
@@ -268,12 +284,12 @@ impl Opening {
         hash(&column)
     }
     pub fn message(&self, method: &str, key: sig::PublicKey, salt: &[u8; 32]) -> Result<Fr, Error> {
-        self.digest(method, [key.0.x, key.0.y], salt, MESSAGE)
+        self.digest(method, &[key.0.x, key.0.y], salt, MESSAGE)
     }
     fn digest(
         &self,
         method: &str,
-        key: [Fr; 2],
+        key: &[Fr],
         salt: &[u8; 32],
         domain: u64,
     ) -> Result<Fr, Error> {
@@ -290,8 +306,9 @@ impl Opening {
             type_lo,
             a,
             b,
-            key[0],
-            key[1],
+        ];
+        message.extend(key);
+        message.extend([
             s,
             t,
             d,
@@ -308,7 +325,7 @@ impl Opening {
             y,
             entries_digest(&self.entries),
             Fr::from(self.subject_date),
-        ];
+        ]);
         message.extend(self.table.signed_roots(self.schema));
         Ok(hash(&message))
     }

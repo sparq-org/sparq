@@ -149,9 +149,11 @@ result, outer SELECT pattern and canonicalization limits.
 - Without an outer `ORDER BY`, compare projected cells from left to right.
   Unbound comes first, then blank nodes, IRIs and literals. Within a kind
   compare canonical N-Triples with blank labels left empty. Keep duplicates.
-  Only when two rows differ solely in blank nodes does the encoder use the
-  existing bounded RDFC-1.0 table labels to break ties. This keeps the
-  credential's label order out of the bag. The output byte limit always applies.
+  Rows that differ solely in blank nodes tie. Order them by where each of
+  their nodes occurs in the table. Bounded RDFC-1.0 table labels break ties
+  that remain between nodes occurring more than once, and a table beyond its
+  limits is refused. Any other tie cannot show. This keeps the credential's
+  label order out of the bag. The output byte limit always applies.
 - With `ORDER BY`, keep the engine's sequence. It compares key values in
   the requested directions, then projected terms in ascending order. When
   every key ties and only blank nodes differ, the credential's own labels

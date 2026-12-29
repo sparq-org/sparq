@@ -128,14 +128,13 @@ makes "an ODRL gate in front of a query" feasible rather than hand-wavy:
 - **SAFE — Policy-Aware SPARQL Federation over RDF Data Cubes** (Khan et al.) — federation engine that
   enforces policy-based access on sensitive statistical data across sources; the closest prior art to
   "policy-aware *federation*", though it is access-policy + cube-shaped, not ODRL usage control or
-  privacy-preserving compute. [SAFE — PMC](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC5288952/).
+  computation over hidden inputs. [SAFE — PMC](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC5288952/).
 - **Access-Control Obligations for SPARQL-DL** (Sacco/Passant-line) — modeling/enforcing *obligations*
   (not just permits) on SPARQL queries — the duty half.
   [Modeling and Enforcing Access Control Obligations for SPARQL-DL — ACM](https://dl.acm.org/doi/10.1145/2993318.2993337).
-- **Privacy-preserving decentralized querying** — translating access policies into **SHACL shapes**
-  that *query results* are validated against (a "shape gate" on outputs) and privacy-preserving
-  aggregation over decentralized stores. [Towards Querying in Decentralized Environments with
-  Privacy-Preserving Aggregation — arXiv 2008.06265](https://arxiv.org/pdf/2008.06265),
+- **Disclosure controls for decentralized queries** — check results against **SHACL shapes**
+  derived from access policies and study aggregation over decentralized stores.
+  [Towards Querying in Decentralized Environments with Privacy-Preserving Aggregation](https://arxiv.org/pdf/2008.06265), <!-- privacy-claims-allow: paper title -->
   [A SPARQL-based framework to preserve privacy of sensitive RDF — Springer](https://link.springer.com/article/10.1007/s11761-023-00368-6).
 
 ### 1.5 Data-spaces usage control (where ODRL is the standard, and where MPC is entering)
@@ -275,7 +274,7 @@ FIT legend: `clear-fit:<component>` = lands in an existing/obvious crate;
   #4, #7, #8, #9 — a single-node ODRL usage-control layer over `sparq-solid`/`sparq-shacl`.
 - **Ambiguous / needs @jeswr:** #6 (the federated disclosure-control headline — research-grade, MPC
   envelope, paper-vs-product call) and #10 (data-spaces ecosystem scope). #5 straddles: the
-  mechanism is clear, but it only *means* something once the ZK estate is sound.
+  proposed mechanism depends on verifier soundness, which still awaits external review.
 
 ---
 
@@ -293,7 +292,7 @@ FIT legend: `clear-fit:<component>` = lands in an existing/obvious crate;
 - Rewriting of SPARQL/Update Queries for Securing Data Access (Springer) — https://link.springer.com/chapter/10.1007/978-3-642-17650-0_2
 - SAFE: Policy-Aware SPARQL Federation over RDF Data Cubes (PMC) — https://www.ncbi.nlm.nih.gov/pmc/articles/PMC5288952/
 - Modeling and Enforcing Access Control Obligations for SPARQL-DL (ACM) — https://dl.acm.org/doi/10.1145/2993318.2993337
-- Towards Querying in Decentralized Environments with Privacy-Preserving Aggregation (arXiv 2008.06265) — https://arxiv.org/pdf/2008.06265
+- Towards Querying in Decentralized Environments with Privacy-Preserving Aggregation (arXiv 2008.06265) — https://arxiv.org/pdf/2008.06265 <!-- privacy-claims-allow: paper title -->
 - A SPARQL-based framework to preserve privacy of sensitive RDF (Springer) — https://link.springer.com/article/10.1007/s11761-023-00368-6
 - Secure Computation and Trustless Data Intermediaries in Data Spaces (arXiv 2410.16442) — https://arxiv.org/abs/2410.16442
 - IDS Usage Control — Dataspace Connector — https://international-data-spaces-association.github.io/DataspaceConnector/Documentation/v5/UsageControl

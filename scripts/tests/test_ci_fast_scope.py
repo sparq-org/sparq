@@ -187,6 +187,7 @@ class Plan(unittest.TestCase):
         """A `_FULL_TIER` entry that matched nothing would silently narrow the check."""
         samples = {
             "crates/sparq-canon/src/lib.rs",
+            "crates/sparq-codec/src/lib.rs",
             "crates/sparq-control-name/src/lib.rs",
             "crates/sparq-core/src/store.rs",
             "crates/sparq-crdt/src/lib.rs",
@@ -223,6 +224,7 @@ class Plan(unittest.TestCase):
             "crates/sparq-trust/src/lib.rs",
             "crates/sparq-vc/src/lib.rs",
             "crates/sparq-wac-oracle/src/lib.rs",
+            "crates/sparq-whir/src/lib.rs",
             "crates/sparq-zk-compose/src/lib.rs",
             "crates/sparq-zk/src/lib.rs",
             "crates/sparq-zkrdf/src/lib.rs",
@@ -243,7 +245,7 @@ class Plan(unittest.TestCase):
             "vendor/spargebra/src/lib.rs", "clippy.toml", ".clippy.toml",
             ".github/workflows/ci-fast.yml", ".github/workflows/ci-main.yml",
             "scripts/ci_fast_scope.py", "scripts/ci_select.py",
-            "scripts/ci_audit_inputs.py", "ci/path-ownership.toml",
+            "scripts/ci_audit_inputs.py", "scripts/workspace_members.py", "ci/path-ownership.toml",
             "scripts/check-exact-tests.py",
             ".config/nextest.toml", "scripts/fetch-conformance.sh",
             "scripts/lib/fetch-retry.sh", "scripts/ci-free-disk.sh",
@@ -852,6 +854,10 @@ class WorkspaceFacts(unittest.TestCase):
     def test_no_change_to_a_member_can_shrink_what_runs_for_it(self):
         """B1, over every member: a README, a manifest or the lock beside a source change
         never takes that crate out of clippy or out of the tests."""
+        # `everything` reads the members again on each call; nothing changes them here.
+        members = patch.object(ci_fast_scope, "_members", lambda *_: self.members)
+        members.start()
+        self.addCleanup(members.stop)
         for directory, crate in sorted(self.members.items()):
             with self.subTest(crate):
                 for extra in (f"{directory}/README.md", f"{directory}/Cargo.toml"):

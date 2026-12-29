@@ -176,8 +176,9 @@ fn inner(profile: Profile, req: &Request, digest: Digest) -> QueryRequest {
     }
 }
 
-// The proof keeps its own row sequence. The envelope shows canonical row order.
-fn answer(result: NativeAnswer) -> Answer {
+// The proof keeps its own row sequence. For compact matches the envelope shows
+// canonical row order. The older profiles show the sequence of the proof.
+fn answer(profile: Profile, result: NativeAnswer) -> Answer {
     match result {
         NativeAnswer::Ask(value) => Answer::Ask(value),
         NativeAnswer::Construct { nquads } => Answer::Construct { nquads },
@@ -188,7 +189,9 @@ fn answer(result: NativeAnswer) -> Answer {
                     .into_iter()
                     .map(|row| row.into_iter().map(Some).collect())
                     .collect();
-                rows.sort_by(|a, b| sparq_engine::canonical::row_order(a, b, None));
+                if profile == Profile::CompactMatches {
+                    rows.sort_by(|a, b| sparq_engine::canonical::row_order(a, b, None));
+                }
                 rows.into_iter()
                     .map(|row| row.into_iter().map(|t| t.map(|t| t.to_string())).collect())
                     .collect()
@@ -229,7 +232,7 @@ impl<T: MaskedMethod> ProofMethod for T {
             return Ok(Evidence {
                 proof: p.encode().map_err(refusal)?,
                 commitment: p.input_commitment,
-                result: answer(p.result),
+                result: answer(T::PROFILE, p.result),
             });
         }
         // The outer digest and commitment have fixed-width encodings. The
@@ -243,7 +246,7 @@ impl<T: MaskedMethod> ProofMethod for T {
                 &declaration,
                 Evidence {
                     commitment: [0; 32],
-                    result: answer(candidate.clone()),
+                    result: answer(T::PROFILE, candidate.clone()),
                     proof: Vec::new(),
                 },
             );
@@ -261,7 +264,7 @@ impl<T: MaskedMethod> ProofMethod for T {
         Ok(Evidence {
             proof: p.encode().map_err(|_| HOLDER_REFUSAL)?,
             commitment: p.input_commitment,
-            result: answer(p.result),
+            result: answer(T::PROFILE, p.result),
         })
     }
 
@@ -278,7 +281,7 @@ impl<T: MaskedMethod> ProofMethod for T {
         if kind != p.result_kind {
             return Err(Rejection::ResultForm);
         }
-        p.check_result(view.input_commitment, answer(view.result))
+        p.check_result(view.input_commitment, answer(T::PROFILE, view.result))
     }
 }
 

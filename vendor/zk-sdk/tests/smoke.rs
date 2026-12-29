@@ -7,7 +7,7 @@ pub use rzup::{Result, RzupError};
 mod upstream_signature {
     include!(concat!(
         env!("SPARQ_SDK_VENDOR_ROOT"),
-        "/rzup-0.5.2/src/distribution/signature.rs"
+        "/rzup-0.6.1/src/distribution/signature.rs"
     ));
 }
 

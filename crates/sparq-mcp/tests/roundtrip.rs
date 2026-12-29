@@ -446,6 +446,14 @@ fn update_applies_when_enabled_and_query_observes_it() {
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     assert!(names.contains(&"update"));
+    assert_eq!(names.contains(&"apply_form_edit"), cfg!(feature = "shacl"));
+    if !cfg!(feature = "shacl") {
+        let reply = call(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"apply_form_edit","arguments":{}}}"#,
+        );
+        assert_eq!(reply["error"]["code"], -32601);
+    }
 
     // Apply a real INSERT.
     let upd = call(

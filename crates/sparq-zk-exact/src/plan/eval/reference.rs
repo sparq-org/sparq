@@ -10,7 +10,8 @@ pub(in crate::plan) struct Reference {
 }
 
 impl Reference {
-    /// Words that fix the two signed ones.
+    /// Words that fix the resolved IRI. Tags whose prefixes share a selector
+    /// resolve to the same one.
     pub(super) fn words(&self) -> Vec<Wire> {
         let suffix = std::iter::once(&self.suffix);
         self.selectors.iter().chain(suffix).cloned().collect()
@@ -30,7 +31,7 @@ pub(super) fn open(
     op: &Resolver,
     columns: &Columns,
     live: &Bit,
-    roots: &[Wire],
+    root: &Wire,
     rows: &[Triple],
 ) -> Result<Vec<Reference>> {
     let view = op.view();
@@ -57,7 +58,7 @@ pub(super) fn open(
         references.push(Reference { selectors, suffix });
     }
     if !cs.is_none() {
-        sponge(&words)?.conditional_enforce_equal(&roots[PAGES.len() + view], live)?;
+        sponge(&words)?.conditional_enforce_equal(root, live)?;
     }
     Ok(references)
 }
