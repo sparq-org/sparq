@@ -2,6 +2,7 @@
 //! and denominator arithmetic outside the circuit supplies a candidate image.
 //! term_image proves that the decimal lies in its rounding interval.
 use std::collections::bounded_vec::BoundedVec;
+use crate::term_image::{digits_position, MAX_DIGITS};
 use crate::term_key::equals;
 use crate::term_number::Number;
 
@@ -269,10 +270,20 @@ pub(crate) fn checked_image<let L: u32>(p: Parts<L>, bits: u64, single: bool) ->
     let huge = !empty & (order > if single { 39 } else { 309 });
     let direct = empty | tiny | huge;
     if direct { assert(bits == if huge { infinity } else { 0 }, "extreme IEEE image"); }
-    // The digits after p.count are zero. Read all L places as one mantissa.
-    // Its significant digits are then at most L, so 10^-order bounds e.
-    let e = if direct { 0 } else { p.effective - (L - p.count) as i32 };
-    let side = crate::term_image::digits_position(p.digits, direct, e, if direct { one } else { bits }, single);
+    // The digits after p.count are zero. Read all places as one mantissa. Its
+    // significant digits are then at most their count, so 10^-order bounds e.
+    let checked = if direct { one } else { bits };
+    let side = if L > MAX_DIGITS {
+        // The holder refuses such a number.
+        assert(direct | (p.count <= MAX_DIGITS), "decimal digits");
+        let mut digits: [u8; MAX_DIGITS] = [0; MAX_DIGITS];
+        for i in 0..MAX_DIGITS { if i < L { digits[i] = p.digits[i]; } }
+        let e = if direct { 0 } else { p.effective - (MAX_DIGITS - p.count) as i32 };
+        digits_position(digits, direct, e, checked, single)
+    } else {
+        let e = if direct { 0 } else { p.effective - (L - p.count) as i32 };
+        digits_position(p.digits, direct, e, checked, single)
+    };
     if empty { 1 } else if tiny { 2 } else if huge { 0 } else { side }
 }
 
@@ -411,7 +422,44 @@ fn long_mantissas_use_every_limb() {
     assert_eq(long_side::<137>(0x3ff0000000000000), 1);
     assert_eq(long_side::<160>(0x3ff0000000000000), 1);
     assert_eq(long_side::<256>(0x3ff0000000000000), 1);
+    assert_eq(long_side::<257>(0x3ff0000000000000), 1);
+    assert_eq(long_side::<512>(0x3ff0000000000000), 1);
+    assert_eq(long_side::<513>(0x3ff0000000000000), 1);
 }
+
+fn padded<let L: u32, let N: u32>(text: str<N>, bits: u64, single: bool) -> u8 {
+    let bytes = text.as_bytes();
+    let mut out: [u8; L] = [0; L];
+    for i in 0..N { out[i] = bytes[i]; }
+    checked_image(parts(BoundedVec::from_parts_unchecked(out, N)), bits, single)
+}
+
+fn whole<let L: u32>(first: u8, zeros: u32, bits: u64) -> u8 {
+    let mut text: [u8; L] = [0; L];
+    text[0] = first;
+    for i in 1..L { if i <= zeros { text[i] = 48; } }
+    checked_image(parts(BoundedVec::from_parts_unchecked(text, zeros + 1)), bits, false)
+}
+
+// The smallest and largest finite values and the first beyond them.
+#[test]
+fn widest_images_cover_the_whole_range() {
+    assert_eq(whole::<312>(49, 308, 0x7fe1ccf385ebc8a0), 0);
+    assert_eq(whole::<600>(49, 308, 0x7fe1ccf385ebc8a0), 0);
+    assert_eq(whole::<312>(50, 308, 0x7ff0000000000000), 0);
+    assert_eq(whole::<600>(49, 599, 0x7ff0000000000000), 0);
+    assert_eq(padded::<312, 23>("2.4703282292062327e-324", 0, false), 2);
+    assert_eq(padded::<512, 23>("2.4703282292062328e-324", 1, false), 0);
+    assert_eq(padded::<512, 22>("1.7976931348623158e308", 0x7fefffffffffffff, false), 2);
+    assert_eq(padded::<512, 22>("1.7976931348623159e308", 0x7ff0000000000000, false), 0);
+    assert_eq(padded::<512, 21>("3.4028235677973366e38", 0x7f7fffff, true), 2);
+    assert_eq(padded::<2000, 21>("3.4028235677973367e38", 0x7f800000, true), 0);
+    assert_eq(padded::<512, 8>("16777217", 0x4b800000, true), 2);
+    assert_eq(padded::<512, 6>("5e-324", 1, false), 2);
+}
+
+#[test(should_fail_with="decimal digits")]
+fn a_number_above_the_widest_limbs_is_refused() { let _bad = long_side::<600>(0x3ff0000000000000); }
 
 // All nines before a final point round up to the next power of ten.
 fn long_integer<let L: u32>(bits: u64) -> u8 {
@@ -428,6 +476,7 @@ fn long_integers_fit_the_scale() {
     let _side = long_integer::<160>(0x60f2357684599702);
     let _side = long_integer::<161>(0x6126c2d4256ffcc3);
     let _side = long_integer::<256>(0x74e10cb132c2ff63);
+    let _side = long_integer::<309>(0x7fe1ccf385ebc8a0);
 }
 
 #[test(should_fail_with="IEEE upper midpoint")]
@@ -435,6 +484,12 @@ fn long_mantissa_rejects_the_value_below() { let _bad = long_side::<160>(0x3feff
 
 #[test(should_fail_with="IEEE lower midpoint")]
 fn long_mantissa_rejects_the_value_above() { let _bad = long_side::<256>(0x3ff0000000000001); }
+
+#[test(should_fail_with="IEEE upper midpoint")]
+fn widest_mantissa_rejects_the_value_below() { let _bad = long_side::<512>(0x3fefffffffffffff); }
+
+#[test(should_fail_with="IEEE lower midpoint")]
+fn widest_mantissa_rejects_the_value_above() { let _bad = long_side::<512>(0x3ff0000000000001); }
 
 #[test(should_fail_with="IEEE upper midpoint")]
 fn image_rejects_wrong_candidate() { let _bad = side("2.5", 0x401fffff, true); }

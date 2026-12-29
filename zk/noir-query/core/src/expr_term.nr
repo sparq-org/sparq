@@ -598,46 +598,54 @@ fn reference_shape<let L: u32>(
     valid
 }
 
-// Remove dot segments only from a path resolved relative to BASE. The
-// stack contains the output positions just after preceding path slashes.
-// A parent segment pops one position. Discarded suffixes are zero padded.
+// RFC 3986 section 5.2.4 on the bytes [start, end) of a merged path. Each
+// segment includes the slash before it, which only the first one can lack.
+// The stack holds the output position of each segment, so a parent segment
+// pops one entry. Discarded suffixes are zero padded.
 fn normalize<let N: u32>(
-    raw: StringLane<N>, path: u32, start: u32, end: u32, authority: bool,
+    raw: StringLane<N>, start: u32, end: u32, authority: bool,
 ) -> (StringLane<N>, bool) {
     let mut out = empty();
-    let mut positions = [0; N + 1];
-    positions[0] = path;
+    let mut positions = [start; N + 1];
     let mut depth: u32 = 0;
+    // The next byte to read, and the place where a segment without a slash
+    // can begin: at the start, or after a dot segment removed from there.
     let mut resume: u32 = 0;
-    let mut valid = true;
+    let mut bare = start;
     for i in 0..N {
-        let c = raw.bytes[i];
-        let next = if i + 1 < N { raw.bytes[i + 1] } else { 0 };
-        let after = if i + 2 < N { raw.bytes[i + 2] } else { 0 };
-        let begins = (i == start) | (if i > 0 { raw.bytes[i - 1] == 47 } else { false });
-        let dot = begins & (i >= start) & (i < end) & (c == 46);
-        let one = dot & ((i + 1 == end) | (next == 47));
-        let two = dot & (next == 46) & ((i + 2 == end) | (after == 47));
-        if one | two {
-            let until = i + if two { 3 } else { 2 };
-            resume = if until < end { until } else { end };
+        let at = |k: u32| if i + k < N { raw.bytes[i + k] } else { 0 };
+        let within = (i >= start) & (i < end) & (i >= resume);
+        let slash = within & (raw.bytes[i] == 47);
+        let free = within & (i == bare) & !slash;
+        // The byte at end is a delimiter or padding, never a dot or a slash.
+        let (x, y, z) = if slash { (at(1), at(2), at(3)) } else { (at(0), at(1), at(2)) };
+        let text = i + slash as u32;
+        let one = (slash | free) & (x == 46) & ((text + 1 == end) | (y == 47));
+        let two = (slash | free) & (x == 46) & (y == 46) & ((text + 2 == end) | (z == 47));
+        let removed = one | two;
+        let after = text + if two { 2 } else { 1 };
+        let last = removed & (after == end);
+        if two & slash & (depth > 0) {
+            depth = depth - 1;
+            out.len = positions[depth];
         }
-        if two & (depth > authority as u32) { depth = depth - 1; }
-        if two { out.len = positions[depth]; }
-        let take = (i >= resume) & (i < raw.len);
-        let slash = take & (i >= path) & (i < end) & (c == 47);
-        out.bytes[out.len] = c;
+        let segment = (slash | free) & (!removed | (slash & last));
+        positions[depth] = if segment { out.len } else { positions[depth] };
+        depth = depth + segment as u32;
+        let take = (i >= resume) & (i < raw.len) & (segment | !(slash | free));
+        out.bytes[out.len] = raw.bytes[i];
         out.len = out.len + take as u32;
-        depth = depth + slash as u32;
-        positions[depth] = if slash { out.len } else { positions[depth] };
-        // Oxiri rejects an ambiguous authority after dot removal and
-        // at the end of the path. A later slash can complete the pair.
-        if (one | two | (i + 1 == end)) & !authority & (out.len > path + 1) {
-            valid = valid & !((out.bytes[path] == 47) & (out.bytes[path + 1] == 47));
+        if removed {
+            // A slash after the dots starts the next segment, unless the
+            // removed one had none before it.
+            resume = after + (free & !last) as u32;
+            bare = if free { resume } else { bare };
         }
     }
     for i in 0..N { out.bytes[i] = if i < out.len { out.bytes[i] } else { 0 }; }
-    (out, valid)
+    // Two slashes would introduce an authority.
+    let doubled = if start + 1 < N { (out.bytes[start] == 47) & (out.bytes[start + 1] == 47) } else { false };
+    (out, authority | !doubled)
 }
 
 // Resolution can grow the operand by at most the public base and one
@@ -676,8 +684,10 @@ where
     for i in 0..L { raw.bytes[start + i] = source.bytes[i]; }
     raw.len = start + source.len;
     let mut err = error | !a.cell.bound() | (!identity & (!plain(a) | !valid | (relative & !base_valid)));
-    if merge {
-        let (normalized, good) = normalize(raw, bp, start, start + end, ba);
+    // An empty path inherits the base path as it is written.
+    if merge | (relative & auth) {
+        let first = if auth { start + path } else { bp };
+        let (normalized, good) = normalize(raw, first, start + end, auth | ba);
         raw = normalized;
         err = err | !good;
     }

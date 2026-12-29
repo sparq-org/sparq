@@ -5067,6 +5067,38 @@
       "rows_per_table": 2
     },
     {
+      "dataset": "<urn:a> <urn:p> \"1.0E300\"^^<http://www.w3.org/2001/XMLSchema#double> .\n<urn:b> <urn:p> \"2.5\"^^<http://www.w3.org/2001/XMLSchema#double> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "<urn:a>",
+                "\"1000000000000000052504760255204420248704468581108159154915854115511802457988908195786371375080447864043704443832883878176942523235360430575644792184786706982848387200926575803737830233794788090059368953234970799945081119038967640880074652742780142494579258788820056842838115669472196386865459400540160.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+              ]
+            ],
+            "variables": [
+              "s",
+              "d"
+            ]
+          }
+        }
+      },
+      "features": [
+        "casts"
+      ],
+      "id": "expr-cast-decimal-wide",
+      "probes": [
+        "xsd:decimal"
+      ],
+      "query": "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ?s ?d { ?s <urn:p> ?x BIND(xsd:decimal(?x) AS ?d) FILTER(?d > 1000000) }",
+      "signed_profile": "solid",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 2
+    },
+    {
       "dataset": "<urn:a> <urn:p> \"/.//host\" .\n<urn:b> <urn:p> \"/a/..//host\" .\n<urn:c> <urn:p> \"/ok\" .\n<urn:d> <urn:p> \"a/..//host\" .\n",
       "expected": {
         "kind": "result",

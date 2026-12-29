@@ -61,6 +61,7 @@
     "expr-branch",
     "expr-calendar",
     "expr-case",
+    "expr-cast-decimal-wide",
     "expr-casts",
     "expr-constructors",
     "expr-divide-filter",

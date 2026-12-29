@@ -389,11 +389,10 @@ fn resolve(source: &Term, base: &Term) -> Result {
     let Term::NamedNode(base) = base else {
         return Err(Error::Sparql);
     };
-    // The engine preserves absolute spellings, including dot segments.
-    // Only relative references are resolved against the public base.
-    let iri = oxiri::Iri::parse(text.to_owned())
-        .or_else(|_| oxiri::Iri::parse(base.as_str())?.resolve(text))
-        .map_err(|_| Error::Sparql)?;
+    // An absolute IRI keeps its spelling, including dot segments. Only
+    // relative references are resolved against the public base.
+    let base = oxiri::Iri::parse(base.as_str().to_owned()).map_err(|_| Error::Sparql)?;
+    let iri = sparq_core::resolve_iri_reference(&base, text).ok_or(Error::Sparql)?;
     Ok(NamedNode::new_unchecked(iri.into_inner()).into())
 }
 pub(super) fn function(op: &ExprOp, args: &[std::result::Result<Term, Error>]) -> Result {

@@ -168,6 +168,7 @@
         "expr-signed-special",
         "expr-signed-cast-columns",
         "expr-signed-edges-decimal",
+        "expr-cast-decimal-wide",
         "expr-signed-lex-nbsp"
       ],
       "rejection_cases": [],
@@ -1643,6 +1644,7 @@
         "expr-signed-special",
         "expr-signed-cast-columns",
         "expr-signed-edges-decimal",
+        "expr-cast-decimal-wide",
         "expr-signed-lex-nbsp",
         "expr-signed-truth-cast",
         "expr-signed-exacteq-equal",
@@ -3011,6 +3013,10 @@
     },
     {
       "id": "expr-signed-edges-decimal",
+      "status": "passing"
+    },
+    {
+      "id": "expr-cast-decimal-wide",
       "status": "passing"
     },
     {

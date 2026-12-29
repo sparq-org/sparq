@@ -631,11 +631,12 @@ fn resolve_iri(input: &Term, base: &str) -> Option<Term> {
         Term::Literal(l) if l.datatype() == xsd::STRING => l.value(),
         _ => return None,
     };
-    let iri = oxrdf::NamedNode::new(text).ok().or_else(|| {
-        let relative = oxiri::Iri::parse(base).ok()?.resolve(text).ok()?;
-        Some(oxrdf::NamedNode::new_unchecked(relative.into_inner()))
-    })?;
-    Some(iri.into())
+    // Without a base, only an absolute IRI has a value.
+    let iri = match oxiri::Iri::parse(base.to_owned()) {
+        Ok(base) => sparq_core::resolve_iri_reference(&base, text)?,
+        Err(_) => oxiri::Iri::parse(text.to_owned()).ok()?,
+    };
+    Some(oxrdf::NamedNode::new_unchecked(iri.into_inner()).into())
 }
 
 fn apply(op: TermOp, term: &Term) -> Result<Option<Term>, Error> {

@@ -144,6 +144,25 @@ pub(crate) fn is_beyond(e: &Error) -> bool {
 
 const RANGE: &str = "exact number outside the signed 128-bit range";
 
+/// The circuit rounds a number of at most this many digits, counting leading
+/// zeros and a sign. Keep it equal to `MAX_DIGITS` in term_image.nr.
+const MAX_DIGITS: usize = 512;
+
+/// Refuse a number that the circuit cannot round.
+pub(crate) fn check_digits(text: &str, datatype: &str) -> Result<(), Error> {
+    let numeric = [xsd::DECIMAL, xsd::FLOAT, xsd::DOUBLE]
+        .iter()
+        .any(|dt| dt.as_str() == datatype)
+        || sparq_core::is_integer_datatype(datatype);
+    let mantissa = text.split(['e', 'E']).next().unwrap_or("");
+    let digits = mantissa.bytes().filter(|&b| b != b'.');
+    let number = |b| matches!(b, b'0'..=b'9' | b'.' | b'+' | b'-');
+    if numeric && digits.count() > MAX_DIGITS && mantissa.bytes().all(number) {
+        return Err(Error::Capacity("digits of a number".into()));
+    }
+    Ok(())
+}
+
 /// The prover's numeric tower. An exact value always holds a [`Num::Dec`]
 /// mantissa of 128 bits, and an integer stays an integer over that entire
 /// range. The engine instead leaves the integer type at 64 bits and then
@@ -489,6 +508,7 @@ fn cast(op: Op, input: &Term) -> Result<Option<Term>, Error> {
             _ => xsd::BOOLEAN,
         };
         read = Literal::new_typed_literal(l.value().trim_matches(SPACE), target);
+        check_digits(read.value(), target.as_str())?;
         &read
     } else {
         l
@@ -608,5 +628,30 @@ impl crate::plan::Plan {
             }
             Expr::Term(_) | Expr::InList { .. } => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_number_wider_than_the_circuit_can_round_is_refused() {
+        let core = include_str!("../../../zk/noir-query/core/src/term_image.nr");
+        assert!(core.contains(&format!("global MAX_DIGITS: u32 = {MAX_DIGITS};")));
+        let widest = format!("-0.{}E9", "1".repeat(MAX_DIGITS - 2));
+        let wider = format!("{}1", "0".repeat(MAX_DIGITS));
+        let double = xsd::DOUBLE.as_str();
+        check_digits(&widest, double).unwrap();
+        for datatype in [xsd::INTEGER, xsd::DECIMAL, xsd::FLOAT, xsd::DOUBLE] {
+            let refused = check_digits(&wider, datatype.as_str());
+            assert!(matches!(refused, Err(Error::Capacity(_))));
+        }
+        // The circuit does not read these as numbers.
+        check_digits(&wider, xsd::STRING.as_str()).unwrap();
+        check_digits(&wider.replace("00", "0:"), double).unwrap();
+        let text: Term = Literal::new_simple_literal(wider).into();
+        assert!(matches!(cast(Op::CastDouble, &text), Err(Error::Capacity(_))));
+        assert_eq!(cast(Op::CastString, &text).unwrap(), Some(text.clone()));
     }
 }

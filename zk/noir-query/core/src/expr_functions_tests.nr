@@ -1055,7 +1055,7 @@ fn iri_relative_rootless_base() {
     );
     assert(!e);
     assert(!v.capacity);
-    check_text(v.value.lexical, "urn:c".as_bytes());
+    check_text(v.value.lexical, "urn:/c".as_bytes());
 }
 
 #[test]

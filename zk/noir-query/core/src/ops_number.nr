@@ -78,7 +78,12 @@ pub(crate) fn interpret<let L: u32, let D: u32, let G: u32>(
     let exact = integer_datatype(dt) | (dt == DT_DECIMAL);
     // A credential commits to the key, but its class must also
     // agree with the spelling beyond the arithmetic mantissa.
-    let digits = crate::term_float::parts(text);
+    let mut digits = crate::term_float::parts(text);
+    if L > crate::term_image::MAX_DIGITS {
+        // Text that is neither a number nor cast to one can be any digits.
+        let numeric = exact | (dt == DT_FLOAT) | (dt == DT_DOUBLE);
+        digits.valid = digits.valid & (numeric | (form != dt));
+    }
     let (number, good, key, formed) = if L <= 72 { fixed::from_parts(digits, form) }
         else { fixed::parse_keyed(text, form) };
     assert(!exact | (key == a.cell.key()), "numeric key differs from lexical form");

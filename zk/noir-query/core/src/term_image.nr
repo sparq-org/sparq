@@ -152,9 +152,9 @@ fn position<let N: u32, let K: u32, let A: u32, let T: u32, let O: u32>(
     let limbs = table[row];
     let small = power5(k % 32);
     let net = integer(bounds.shift) - e;
-    // Eleven bits exclude a negative shift. The limb index is checked below.
+    // Either width excludes a negative shift. The limb index is checked below.
     let shift = (120 * O) as Field + if negative { -net } else { net };
-    shift.assert_max_bit_size::<11>();
+    if K > 19 { shift.assert_max_bit_size::<12>(); } else { shift.assert_max_bit_size::<11>(); }
     let shift = shift as u32;
     let whole = shift / 120;
     assert(whole < K, "IEEE scale");
@@ -240,22 +240,32 @@ pub(crate) fn decimal_position(n: u128, scale: u32, bits: u64, single: bool) -> 
     position::<2, 10, 13, 8, 2>([low, high], -(scale as i32), bits, single, table)
 }
 
+// The most decimal digits of a number whose IEEE image can be checked. The
+// exact expansion of a finite binary64 value has fewer than 310 whole digits.
+pub(crate) global MAX_DIGITS: u32 = 512;
+
 // The mantissa of L decimal digits, with unused trailing digits zero.
 // The value one replaces them where the caller decides the image directly.
 pub(crate) fn digits_position<let L: u32>(
     digits: [u8; L], one: bool, e: i32, bits: u64, single: bool,
 ) -> u8 {
-    std::static_assert(L <= 256, "decimal digits");
+    std::static_assert(L <= MAX_DIGITS, "decimal digits");
     if L <= 72 {
         let table = comptime { power_table::<13, 8>(152587890625) };
         let (low, high) = split::<120>(if one { 1 } else { chunk(digits, 0, 72) });
         position::<2, 10, 13, 8, 2>([low, high], e, bits, single, table)
     } else if L <= 160 {
         let table = comptime { power_table::<16, 10>(152587890625) };
-        position::<5, 14, 16, 10, 4>(mantissa(digits, one), e, bits, single, table)
-    } else {
+        let chunks = comptime { power_table::<8, 8>(1000000000000000000) };
+        position::<5, 14, 16, 10, 4>(mantissa(digits, one, chunks), e, bits, single, table)
+    } else if L <= 256 {
         let table = comptime { power_table::<19, 12>(152587890625) };
-        position::<8, 19, 19, 12, 7>(mantissa(digits, one), e, bits, single, table)
+        let chunks = comptime { power_table::<8, 8>(1000000000000000000) };
+        position::<8, 19, 19, 12, 7>(mantissa(digits, one, chunks), e, bits, single, table)
+    } else {
+        let table = comptime { power_table::<27, 17>(152587890625) };
+        let chunks = comptime { power_table::<15, 15>(1000000000000000000) };
+        position::<15, 27, 27, 17, 10>(mantissa(digits, one, chunks), e, bits, single, table)
     }
 }
 
@@ -267,14 +277,16 @@ fn chunk<let L: u32>(digits: [u8; L], skip: u32, width: u32) -> Field {
     value
 }
 
-fn mantissa<let L: u32, let N: u32>(digits: [u8; L], one: bool) -> [Field; N] {
-    // 10^(36j) for the 36-digit chunks counted from the right.
-    let powers: [[Field; 8]; 8] = comptime { power_table::<8, 8>(1000000000000000000) };
+// powers[j] is 10^(36j) for the 36-digit chunks counted from the right.
+fn mantissa<let L: u32, let N: u32, let J: u32>(
+    digits: [u8; L], one: bool, powers: [[Field; J]; J],
+) -> [Field; N] {
+    std::static_assert(L <= 36 * J, "decimal chunks");
     let mut sums = [0; N];
-    for j in 0..8 {
+    for j in 0..J {
         if j * 36 < L {
             let value = chunk(digits, j * 36, 36);
-            for i in 0..8 {
+            for i in 0..J {
                 if i < N { sums[i] = sums[i] + value * powers[j][i]; }
                 else if j * 36 < L { assert(powers[j][i] == 0); }
             }

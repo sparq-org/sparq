@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { compile_program, createFileManager } from '@noir-lang/noir_wasm';
 import { Barretenberg, BackendType, UltraHonkBackend } from '@aztec/bb.js';
 import { equalArtifacts, equalKeys } from '../../../js/zk-query/scripts/compiler-agreement.mjs';
+import { useArchives } from '../../../js/zk-query/scripts/archives.mjs';
 
 function controls() {
   const artifact = { abi: { parameters: [] }, bytecode: Buffer.from([1, 2]).toString('base64') };
@@ -19,6 +20,7 @@ function controls() {
 controls();
 if (process.argv[2] === '--self-test') process.exit(0);
 
+useArchives();
 const [packageDir, nativeArtifact, nativeKey, cache, crsPath] = process.argv.slice(2);
 assert(packageDir && nativeArtifact && nativeKey && cache, 'compiler-agreement arguments');
 assert(Number(process.versions.node.split('.')[0]) >= 24, 'Node runtime');

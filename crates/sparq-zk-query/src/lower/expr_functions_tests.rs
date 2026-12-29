@@ -754,7 +754,22 @@ const IRI_RESOLUTIONS: &[(&str, &str, &str)] = &[
         "http://other/a/../b",
         "http://other/a/../b",
     ),
-    ("urn:a/b", "../c", "urn:c"),
+    ("urn:a/b", "../c", "urn:/c"),
+    ("urn:a", "../../x/./c", "urn:x/c"),
+    ("urn:a", "./..", "urn:"),
+    ("urn:a/b/c", "../..", "urn:/"),
+    ("urn:/x", ".//y/../z", ""),
+    ("urn:/x", "a/..//y", ""),
+    ("https://h/x", ".//y", "https://h//y"),
+    ("https://h", "../x", "https://h/x"),
+    ("https://h/a/../b/./c?q#f", "d", "https://h/b/d"),
+    ("https://h/a/../b/./c?q#f", "?n", "https://h/a/../b/./c?n"),
+    ("https://h/a/b", "//o/a//./../b?x/../y#z/.", "https://o/a/b?x/../y#z/."),
+    ("https://h/a/b", "//o/x/..?q", "https://o/?q"),
+    ("https://h/a/b", "//o", "https://o"),
+    ("https://h/a/b", "/../g/.", "https://h/g/"),
+    ("https://h/a/b", "g?y/../x", "https://h/a/g?y/../x"),
+    ("https://h/a/b", "..g/.h/g..", "https://h/a/..g/.h/g.."),
     ("urn:a/b", "x", "urn:a/x"),
     ("urn:base:", "x", "urn:x"),
     ("http://é.org/", "x", "http://é.org/x"),
@@ -772,11 +787,14 @@ fn iri_absolute_and_relative_references_match_engine() {
             Literal::new_simple_literal(text)
         );
         let ir = from_spargebra_with_context(&parsed(&query), &slots(), &[], Some(&base)).unwrap();
-        let expected: Term = NamedNode::new(expected).unwrap().into();
+        // An empty result is an error: two slashes would add an authority.
+        let expected: Option<Term> =
+            (!expected.is_empty()).then(|| NamedNode::new(expected).unwrap().into());
         let rows = sparq_engine::query(&sparq_core::Graph::new(), &query)
             .unwrap()
             .rows;
-        assert_eq!(rows, vec![vec![Some(expected.clone())]], "{query}");
-        assert_eq!(mirror::eval(&ir, &BTreeMap::new()), Ok(expected), "{query}");
+        assert_eq!(rows, vec![vec![expected.clone()]], "{query}");
+        let result = mirror::eval(&ir, &BTreeMap::new());
+        assert_eq!(result, expected.ok_or(Error::Sparql), "{query}");
     }
 }

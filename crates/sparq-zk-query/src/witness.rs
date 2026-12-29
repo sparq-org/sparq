@@ -1075,6 +1075,7 @@ pub(crate) fn term_opening_fields(
         ),
         Some(oxrdf::Term::Triple(_)) => return Err(Error::Excluded("triple term".into())),
     };
+    crate::numeric::check_digits(text, dt)?;
     opening_fields(
         term.is_some(),
         kind,

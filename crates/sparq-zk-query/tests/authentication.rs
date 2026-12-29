@@ -2319,7 +2319,10 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
                 &driver,
                 &render(&altered, digest),
                 "altered_correlated_table",
-                "operator length",
+                match target {
+                    Target::Group => "missing group",
+                    _ => "operator length",
+                },
             );
             fixture_support::assert_result_refused(&driver, &trace, |changed| {
                 render(changed, digest)
@@ -3018,6 +3021,24 @@ fn signed_concat_input(query: &str, part: &str) -> (sparq_zk_query::plan::Plan, 
     signed_pair_input(query, &rdf, sparq_zk_query::capacity::OpeningProfile::Solid)
 }
 
+/// The answer as the engine types it. The engine returns an integer outside 64
+/// bits as a decimal, while the method keeps it an integer.
+fn engine_integers(answer: &sparq_zk_query::answer::Answer) -> sparq_zk_query::answer::Answer {
+    use oxrdf::{vocab::xsd, Literal, Term};
+    let mut answer = answer.clone();
+    let sparq_zk_query::answer::Answer::Select { rows, .. } = &mut answer else {
+        panic!("expected SELECT");
+    };
+    for cell in rows.iter_mut().flatten() {
+        if let Some(Term::Literal(l)) = cell {
+            if l.datatype() == xsd::INTEGER && l.value().parse::<i64>().is_err() {
+                *cell = Some(Literal::new_typed_literal(l.value(), xsd::DECIMAL).into());
+            }
+        }
+    }
+    answer
+}
+
 fn signed_numeric_input(query: &str, rdf: &str) -> (sparq_zk_query::plan::Plan, String) {
     signed_pair_input(query, rdf, sparq_zk_query::capacity::OpeningProfile::Wide)
 }
@@ -3042,7 +3063,7 @@ fn signed_pair_input(
     let mut trace = evaluate(&plan, &cells, &SuiteEncoder).unwrap();
     let (_, terms) = fixture_support::dataset(rdf);
     let answer = trace.release(&plan, &terms, &SuiteEncoder).unwrap();
-    fixture_support::assert_engine_sequence(query, rdf, &answer);
+    fixture_support::assert_engine_sequence(query, rdf, &engine_integers(&answer));
     assert_eq!(
         answer.encode_for_plan(&plan).unwrap(),
         trace.witness_result(&plan).unwrap()
