@@ -168,6 +168,9 @@ PER_COMMIT_CRATES=(
   # sq-97cxm: sparq-jsonld — native JSON-LD 1.1 processing and RDF conversion.
   # No cargo features (whole surface default-compiled), so no measure() case arm.
   sparq-jsonld
+  # The compressed-file readers and writers of sparq-cli and sparq-hdt. Its one feature only
+  # swaps the gzip backend, so no measure() case arm.
+  sparq-codec
   # sq-bif.7: the OPT-IN ODRL usage-control policy crate, untracked by BOTH
   # gates. The STATELESS evaluator (parse/eval/compare/hierarchy) is default-on, but the
   # stateful `odrl:count` counter stores (the `count`/`count_file`/`count_backend` modules
@@ -356,6 +359,7 @@ SHARD_GROUPS=(
   "
   # shard 2
   "
+    sparq-codec
     sparq-fedplan
     sparq-fedplan-wasm
     sparq-gpu

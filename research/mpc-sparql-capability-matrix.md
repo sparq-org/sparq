@@ -23,7 +23,7 @@
 
 **What this is.** The project owner's standing directive for the MPC track asks for *"the
 most performant ways of handling ALL queries at ALL configurations, the most
-privacy-preserving way, any other desirable MPC properties, and a deep understanding of
+privacy-preserving way, any other desirable MPC properties, and a deep understanding of <!-- privacy-claims-allow: quoted research objective -->
 exactly what can be achieved with MPC and SPARQL."* The existing records answer the
 *systems* question (security taxonomy, protocol families, benchmark methodology, the M4
 attestation verdict). They do **not** yet resolve it to a single **operator × configuration
@@ -489,7 +489,7 @@ system delivers dishonest-majority-malicious correctness for SPARQL/graph query 
 
 ---
 
-## 5. Most privacy-preserving handling per operator (leakage + how to minimise)
+## 5. Leakage per operator and how to minimise it
 
 Reusing the parent's seven-channel leakage taxonomy (§4.2 there), resolved per operator. For
 each operator we give the **leakiest (cheapest)** and the **most-private (costliest)** variant

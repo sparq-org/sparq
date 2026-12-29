@@ -41,7 +41,7 @@ historical design record:**
 1. **No ZK/MPC security property may be claimed as proven.** The single-prover ZK verifier
    is internally re-audited "sound-as-landed for its threat model" but has **no external
    audit** (bead **sq-qhy4**, open + externally gated); the collaborative/multi-prover path
-   is re-open (**sq-9hrn**) and the malicious-secure MPC layer is a stub. A ZK/MPC paper
+   is re-open (**sq-9hrn**). MPC assumes an honest majority and semi-honest parties. A ZK/MPC paper
    today is an **honest design / limitations / negative-result** contribution — arXiv/WIP
    only — and **must cite sq-qhy4** as the gate.
 2. **All wall-clock numbers on the dev work-box are NON-CANONICAL.** The session runs on an

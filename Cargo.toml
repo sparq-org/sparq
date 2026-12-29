@@ -27,6 +27,7 @@ default-members = [
     "crates/sparq-reason",
     "crates/sparq-shacl",
     "crates/sparq-hdt",
+    "crates/sparq-codec",
     "crates/sparq-conformance",
     "crates/sparq-conformance-floors",
     "crates/sparq-bench",

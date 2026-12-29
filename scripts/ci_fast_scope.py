@@ -184,6 +184,7 @@ _FULL_TIER: list[tuple[str, str]] = [
     ("crates/sparq-mpc/**", "the multi-party computation protocols"),
     # -- what decodes bytes nobody in this repo wrote --------------------------
     ("crates/sparq-hdt/**", "a binary archive format decoded from untrusted bytes"),
+    ("crates/sparq-codec/**", "compressed RDF files decoded from untrusted bytes"),
     ("crates/sparq-parse/**", "compressed result frames decoded from untrusted bytes"),
     ("crates/sparq-jsonld/**", "the JSON-LD document pipeline"),
     ("crates/sparq-shaclc/**", "the SHACL compact-syntax parser"),
