@@ -38,7 +38,8 @@ try {
   GML literal. It returns a GeoJSON geometry object in longitude, latitude order.
   It checks geographic and Web Mercator bounds and verifies a round trip for
   other supported projections, including WGS84 UTM. This does not check each
-  projection’s area of use. Unknown CRSs and empty geometries throw an error.
+  projection’s area of use. A line across the antimeridian keeps its points, so a plain
+  longitude and latitude plot draws it across the whole map. Unknown CRSs and empty geometries throw an error.
   GML 2 `coordinates` needs the default separators and a consistent tuple width.
   Drawing uses the first two ordinates. EPSG:4326 URNs are latitude first,
   while the legacy `epsg.xml#4326` URL uses longitude first.

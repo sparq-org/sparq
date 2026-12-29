@@ -296,6 +296,27 @@ struct Node {
 }
 
 impl Node {
+    /// For drawing, refuse an element with several children where only one is read.
+    fn drawn_whole(&self) -> Result<(), GeoError> {
+        if self.drawing && self.children.len() > 1 {
+            return Err(GeoError::Unsupported(format!(
+                "GML <{}> with more than one part",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// The only child named `name`. For drawing, refuse a second one.
+    fn sole_child<'a>(&'a self, name: &'a str) -> Result<Option<&'a Node>, GeoError> {
+        let mut found = self.children_named(name);
+        let first = found.next();
+        if self.drawing && found.next().is_some() {
+            return Err(GeoError::Parse(format!("Multiple GML <{name}> in <{}>", self.name)));
+        }
+        Ok(first)
+    }
+
     /// The first child whose local name equals `name` (case-insensitive).
     fn child(&self, name: &str) -> Option<&Node> {
         self.children.iter().find(|c| c.name == name)
@@ -929,7 +950,13 @@ fn build_linestring(node: &Node) -> Result<LineString<f64>, GeoError> {
 fn build_ring(node: &Node) -> Result<LineString<f64>, GeoError> {
     // The ring may be the node itself (a LinearRing) or wrapped in
     // exterior/interior/outerBoundaryIs/innerBoundaryIs holding a LinearRing.
-    let ring_node = node.child("linearring").unwrap_or(node);
+    let ring_node = match node.child("linearring") {
+        Some(ring) => {
+            node.drawn_whole()?;
+            ring
+        }
+        None => node,
+    };
     let coords = coords_of(ring_node)?;
     if coords.len() < 4 || (node.drawing && coords.first() != coords.last()) {
         return Err(GeoError::Parse(
@@ -1105,7 +1132,7 @@ fn build_envelope(node: &Node) -> Result<Polygon<f64>, GeoError> {
 /// (`gml:Arc` / `gml:ArcString` / `gml:CircularArcByCenterPoint`) densified to a
 /// polyline at [`ARC_STEP_DEG`].
 fn build_curve(node: &Node) -> Result<LineString<f64>, GeoError> {
-    let segments = node.child("segments").ok_or_else(|| {
+    let segments = node.sole_child("segments")?.ok_or_else(|| {
         GeoError::Parse("GML gml:Curve missing gml:segments".to_string())
     })?;
     let coords = densify_segments(&segments.children)?;
@@ -1310,11 +1337,13 @@ fn densify_arc_by_center(seg: &Node) -> Result<Vec<Coord<f64>>, GeoError> {
 /// near-SF case) ONE `gml:PolygonPatch`, whose `gml:exterior` / `gml:interior`
 /// boundaries are rings that may themselves contain arc segments (a `gml:Ring`
 /// wrapping curve members) and are densified the same way. Only the first patch
-/// is taken (a multi-patch surface is beyond a single `geo_types::Polygon`).
+/// is taken (a multi-patch surface is beyond a single `geo_types::Polygon`). Drawing
+/// refuses such a surface instead.
 fn build_surface(node: &Node) -> Result<Polygon<f64>, GeoError> {
-    let patches = node.child("patches").ok_or_else(|| {
+    let patches = node.sole_child("patches")?.ok_or_else(|| {
         GeoError::Parse("GML gml:Surface missing gml:patches".to_string())
     })?;
+    patches.drawn_whole()?;
     let patch = patches
         .child("polygonpatch")
         .or_else(|| patches.child("rectangle"))
@@ -1343,14 +1372,16 @@ fn build_surface_ring(wrap: &Node) -> Result<LineString<f64>, GeoError> {
         return build_ring(wrap);
     }
     if let Some(ring) = wrap.child("ring") {
+        wrap.drawn_whole()?;
         let mut coords: Vec<Coord<f64>> = Vec::new();
         for member in ring.children_named("curvemember") {
+            member.drawn_whole()?;
             let curve = member.child("curve").ok_or_else(|| {
                 GeoError::Unsupported(
                     "GML gml:Ring member is not a gml:Curve".to_string(),
                 )
             })?;
-            let segments = curve.child("segments").ok_or_else(|| {
+            let segments = curve.sole_child("segments")?.ok_or_else(|| {
                 GeoError::Parse("GML gml:Curve in ring missing gml:segments".to_string())
             })?;
             append_joined(&mut coords, densify_segments(&segments.children)?);

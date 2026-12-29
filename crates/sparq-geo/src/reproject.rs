@@ -321,6 +321,12 @@ pub fn to_crs84(g: &GeoGeometry) -> Result<GeoGeometry, GeoError> {
     project(g, false)
 }
 
+/// Half the width of the square Web Mercator world, in metres.
+const HALF_WORLD: f64 = 20_037_508.342_789_244;
+/// How far a drawn projected coordinate may be off, in metres. Extents are often written
+/// with fewer digits than their limits have.
+const TOLERANCE_METRES: f64 = 0.01;
+
 /// Like [`to_crs84`], but refuse out-of-range or wrapped coordinates before plotting.
 pub fn to_crs84_for_drawing(g: &GeoGeometry) -> Result<GeoGeometry, GeoError> {
     let projected = project(g, true)?;
@@ -374,7 +380,7 @@ fn project(g: &GeoGeometry, drawing: bool) -> Result<GeoGeometry, GeoError> {
         // Normalise the input into proj's convention: geographic sources are
         // written in the authority axis order in DEGREES but proj4rs consumes
         // long/lat RADIANS; projected sources are metres, fed verbatim.
-        let (x, y) = match src_axis {
+        let (mut x, mut y) = match src_axis {
             Some(AxisOrder::LatLong) => (c.y.to_radians(), c.x.to_radians()),
             Some(AxisOrder::LongLat) => (c.x.to_radians(), c.y.to_radians()),
             None => (c.x, c.y),
@@ -385,10 +391,12 @@ fn project(g: &GeoGeometry, drawing: bool) -> Result<GeoGeometry, GeoError> {
                 Some(AxisOrder::LatLong) => check_degrees(c.y, c.x)?,
                 Some(AxisOrder::LongLat) => check_degrees(c.x, c.y)?,
                 None if epsg == 3857 => {
-                    const HALF_WORLD: f64 = 20_037_508.342_789_244;
-                    if x.abs() > HALF_WORLD || y.abs() > HALF_WORLD {
+                    if x.abs().max(y.abs()) > HALF_WORLD + TOLERANCE_METRES {
                         return Err(GeoError::Parse("Web Mercator coordinate out of range".into()));
                     }
+                    // Past the limit by a rounding error, a longitude would wrap.
+                    x = x.clamp(-HALF_WORLD, HALF_WORLD);
+                    y = y.clamp(-HALF_WORLD, HALF_WORLD);
                 }
                 None => {}
             }
@@ -398,7 +406,6 @@ fn project(g: &GeoGeometry, drawing: bool) -> Result<GeoGeometry, GeoError> {
             GeoError::Unsupported(format!("EPSG:{epsg} -> CRS84 transform failed: {e}"))
         })?;
         if drawing && src_axis.is_none() && epsg != 3857 {
-            const TOLERANCE_METRES: f64 = 0.01;
             let mut back = p;
             proj4rs::transform::transform(&dst, &src, &mut back).map_err(|e| {
                 GeoError::Unsupported(format!("CRS84 -> EPSG:{epsg} transform failed: {e}"))
@@ -407,6 +414,10 @@ fn project(g: &GeoGeometry, drawing: bool) -> Result<GeoGeometry, GeoError> {
             if !error.is_finite() || error > TOLERANCE_METRES {
                 return Err(GeoError::Parse(format!("EPSG:{epsg} coordinate fails round trip")));
             }
+        }
+        if drawing && src_axis.is_some() && y.abs() == std::f64::consts::FRAC_PI_2 {
+            // The transform drops the longitude of a pole, which the edges of a plot need.
+            p.0 = x;
         }
         // Geographic outputs are radians in proj convention.
         Ok(Coord { x: p.0.to_degrees(), y: p.1.to_degrees() })

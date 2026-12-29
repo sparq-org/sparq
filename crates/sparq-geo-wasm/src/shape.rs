@@ -218,6 +218,29 @@ mod tests {
     }
 
     #[test]
+    fn world_extents_keep_their_corners() {
+        let world = json!([[-180.0, -90.0], [180.0, -90.0], [180.0, 90.0], [-180.0, 90.0]]);
+        for epsg in [4326, 4258, 4269] {
+            let line = format!(
+                "<http://www.opengis.net/def/crs/EPSG/0/{epsg}> \
+                 LINESTRING(-90 -180, -90 180, 90 180, 90 -180)"
+            );
+            assert_eq!(geojson(&line, WKT_LITERAL).unwrap()["coordinates"], world, "{epsg}");
+        }
+        for edge in ["20037508.342789244", "20037508.34278925", "20037508.3428"] {
+            let line = format!(
+                "<http://www.opengis.net/def/crs/EPSG/0/3857> LINESTRING(-{edge} 0, {edge} 0)"
+            );
+            let ends = &geojson(&line, WKT_LITERAL).unwrap()["coordinates"];
+            for (i, lon) in [(0, -180.0), (1, 180.0)] {
+                assert!((ends[i][0].as_f64().unwrap() - lon).abs() < 1e-9, "{edge}: {ends}");
+            }
+        }
+        let outside = "<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(20037509 0)";
+        assert!(geojson(outside, WKT_LITERAL).is_err());
+    }
+
+    #[test]
     fn gml_uses_one_identifiable_crs() {
         for invalid in [
             r#"<Point srsName="urn:unknown:4326"><pos>48 2</pos></Point>"#,

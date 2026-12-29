@@ -927,3 +927,34 @@ fn drawing_needs_exactly_one_exterior() {
         assert!(sparq_geo::gml::parse_gml_for_drawing(&polygon).is_err());
     }
 }
+
+#[test]
+fn drawing_refuses_a_shape_that_would_lose_a_part() {
+    use sparq_geo::gml::parse_gml_for_drawing;
+
+    let ring = |x: u8| format!("<LinearRing><posList>{x} 0 {x}.5 0 {x}.5 1 {x} 0</posList></LinearRing>");
+    let patch = |x: u8| format!("<PolygonPatch><exterior>{}</exterior></PolygonPatch>", ring(x));
+    let surface = |patches: &str| format!("<Surface><patches>{patches}</patches></Surface>");
+    let line = "<segments><LineStringSegment><posList>0 0 1 1</posList></LineStringSegment></segments>";
+    let triangle = format!("<Triangle><exterior>{}</exterior></Triangle>", ring(5));
+    for whole in [surface(&patch(0)), format!("<Curve>{line}</Curve>")] {
+        assert_eq!(
+            parse_gml_for_drawing(&whole).unwrap(),
+            parse_gml_literal(&whole).unwrap()
+        );
+    }
+    for cut in [
+        surface(&(patch(0) + &patch(5))),
+        surface(&(patch(0) + &triangle)),
+        format!("<Surface><patches>{0}</patches><patches>{0}</patches></Surface>", patch(0)),
+        format!("<Polygon><exterior>{}{}</exterior></Polygon>", ring(0), ring(5)),
+        format!(
+            "<Polygon><exterior>{}</exterior><interior>{}{}</interior></Polygon>",
+            ring(0), ring(0), ring(0)
+        ),
+        format!("<Curve>{line}{line}</Curve>"),
+    ] {
+        assert!(parse_gml_for_drawing(&cut).is_err(), "{cut}");
+        assert!(parse_gml_literal(&cut).is_ok(), "{cut}");
+    }
+}
