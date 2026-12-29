@@ -148,6 +148,13 @@ jobs:
         with:
           bundle: text
 
+      # Build the federated query planner bundle (crates/sparq-fedplan-wasm) that the federation
+      # demo on /capabilities loads when it opens. Handled like the W-text bundle above.
+      - name: Provide the federation planner wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: fedplan
+
       # The ODRL evaluator bundle (crates/sparq-policy-wasm) behind the usage-control demo on
       # /capabilities. sync-wasm copies it into public/wasm/policy/; the demo loads it when opened.
       - name: Build policy wasm bundle

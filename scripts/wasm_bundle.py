@@ -29,6 +29,7 @@ BUNDLES = {
     "reason": ("sparq-reason-wasm", "release-wasm", "js", "build:reason-wasm", ("crates/sparq-reason-wasm/pkg",)),
     "rsp": ("sparq-rsp-wasm", "release-wasm", "js", "build:rsp-wasm", ("crates/sparq-rsp-wasm/pkg",)),
     "text": ("sparq-text-wasm", "release-wasm", "js", "build:text-wasm", ("crates/sparq-text-wasm/pkg",)),
+    "fedplan": ("sparq-fedplan-wasm", "release-wasm", "js", "build:fedplan-wasm", ("crates/sparq-fedplan-wasm/pkg",)),
     "policy": ("sparq-policy-wasm", "release-wasm", "js", "build:policy-wasm", ("crates/sparq-policy-wasm/pkg",)),
     "eye": ("sparq-reason-wasm", "release", "packages/eyereasoner-compat", "build:wasm", ("packages/eyereasoner-compat/wasm",)),
     "lws": ("sparq-lws-wasm", "release-wasm", "packages/solid-server", "build:lws-wasm", ("packages/solid-server/wasm",)),
