@@ -5724,6 +5724,7 @@ dependencies = [
  "sparq-hdt",
  "sparq-reason",
  "sparq-reason-el",
+ "sparq-reason-ql",
  "sparq-server",
  "sparq-shacl",
  "sparq-spargebra",
@@ -6434,6 +6435,16 @@ dependencies = [
  "sparq-core",
  "sparq-engine",
  "sparq-secprop-vocab",
+]
+
+[[package]]
+name = "sparq-policy-wasm"
+version = "0.1.10"
+dependencies = [
+ "getrandom 0.3.4",
+ "sparq-policy",
+ "wasm-bindgen",
+ "wasm-bindgen-test",
 ]
 
 [[package]]

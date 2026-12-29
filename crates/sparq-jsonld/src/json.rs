@@ -617,22 +617,25 @@ pub fn write_string(s: &str, out: &mut String) {
     let bytes = s.as_bytes();
     let mut start = 0;
     for (i, &b) in bytes.iter().enumerate() {
-        let esc = match b {
-            b'"' => "\\\"",
-            b'\\' => "\\\\",
-            b'\n' => "\\n",
-            b'\r' => "\\r",
-            b'\t' => "\\t",
-            0x08 => "\\b",
-            0x0C => "\\f",
-            b if b < 0x20 => "",
+        let short = match b {
+            b'"' | b'\\' => b,
+            b'\n' => b'n',
+            b'\r' => b'r',
+            b'\t' => b't',
+            0x08 => b'b',
+            0x0C => b'f',
+            b if b < 0x20 => 0,
             _ => continue,
         };
-        out.push_str(&s[start..i]);
-        if esc.is_empty() {
+        // Adjacent escapes have nothing between them to copy.
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        if short == 0 {
             let _ = write!(out, "\\u{:04x}", b);
         } else {
-            out.push_str(esc);
+            out.push('\\');
+            out.push(char::from(short));
         }
         start = i + 1;
     }
@@ -643,6 +646,36 @@ pub fn write_string(s: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every Unicode scalar value, alone and between other text, escapes as RFC 8259 asks.
+    #[test]
+    fn write_string_escapes_every_scalar_value() {
+        let mut got = String::new();
+        for c in '\0'..=char::MAX {
+            let escaped = match c {
+                '"' => "\\\"".to_string(),
+                '\\' => "\\\\".to_string(),
+                '\u{08}' => "\\b".to_string(),
+                '\u{0C}' => "\\f".to_string(),
+                '\n' => "\\n".to_string(),
+                '\r' => "\\r".to_string(),
+                '\t' => "\\t".to_string(),
+                '\0'..='\u{1F}' => format!("\\u{:04x}", c as u32),
+                c => c.to_string(),
+            };
+            for (input, want) in [
+                (c.to_string(), format!("\"{escaped}\"")),
+                (
+                    format!("é{c}{c}\n名{c}"),
+                    format!("\"é{escaped}{escaped}\\n名{escaped}\""),
+                ),
+            ] {
+                got.clear();
+                write_string(&input, &mut got);
+                assert_eq!(got, want, "U+{:04X}", c as u32);
+            }
+        }
+    }
 
     fn nested_objects(depth: usize) -> String {
         format!("{}1{}", "{\"p\":".repeat(depth), "}".repeat(depth))

@@ -94,8 +94,9 @@ RDFC-1.0 only for blank-node ties. Read `_:b0`, `_:b1`, … as first occurrences
 in final row and column order. With `ORDER BY` in the underlying evaluator,
 rows tied on every key and differing only in blank nodes reveal the order of
 the credential's own labels. `verify` rejects malformed tables with
-`Rejection::ResultForm`. The circuit keeps its own blank numbering. The exact
-method and both zkRDF matches profiles keep their N-Triples string order.
+`Rejection::ResultForm`. The exact method and the zkRDF matches profiles use the
+same row order, except that the exact method proves its own sequence for
+`ORDER BY`. The circuit keeps its own row order and blank numbering.
 
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
    RDF triples with a `sparq_vc::SigningKey`. Full disclosure needs at least one
@@ -487,6 +488,11 @@ signature post-quantum. Groth16 soundness remains classical.
 The routing driver includes both native schemes alongside hidden age,
 join-absence, payment-bag and group-count. `Approved::constraints()` reports
 the matrix size. Linkable proof bytes include all digest and signature pairs.
+
+### Joint exact answers
+
+Several holders can answer one request without showing each other their credentials. Three computing parties make the proof on secret shares with `Approved::joint`, `joint::Session::contribute`, `joint::Session::compute` and `StoredRequest::present_joint`. The verifier's code and the presentation are the ordinary ones.
+Soundness does not depend on the parties. Privacy needs at least two honest parties and a third that follows the protocol. Read [how to run it, what it covers and who learns what](references/exact-joint.md).
 
 ### General exact queries
 

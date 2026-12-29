@@ -686,7 +686,7 @@ jobs:
       - name: Self-test Miri verdict classifier (timeout-vs-UB split + exit codes)
         run: python3 scripts/miri_classify_verdict.py --self-test
       # issue #1135 — the crates.io PUBLISHING protections, gated here because
-      # the release path itself (release-plz.yml) runs ONLY on push:main and therefore
+      # the release path itself (release-plz.yml) runs only on main pushes and dispatches, so it
       # never registers on this PR's `gate`: a defect in it would otherwise surface for
       # the first time at release time, when the mistake is irreversible.
       #   * release_pr_guard.py    — the branch/author/title Release-PR exclusion that
@@ -709,6 +709,13 @@ jobs:
           python3 scripts/tests/test_release_publish_guard.py
           python3 scripts/tests/test_release_source.py
           python3 scripts/tests/test_release_gui_staging.py
+      - name: Self-test release train and registry publication
+        run: |
+          python3 scripts/tests/test_release_prepare.py
+          python3 scripts/tests/test_release_content.py
+          python3 scripts/tests/test_release_train.py
+          python3 scripts/tests/test_release_registry.py
+          python3 scripts/tests/test_release_workflows.py
       # sq-ur7o: every SHA-pinned `taiki-e/install-action` step MUST carry an
       # explicit `with: tool:`. install-action picks the tool from its @<tool> git ref; the
       # code-scanning=0 SHA-pin policy DROPS that selector, so without `with: tool:` the
@@ -1082,10 +1089,8 @@ jobs:
       # (installed in the shared setup above).
       - name: Hosted-runner reservation for the miri/kani nightly lanes (issue 6349)
         run: python3 scripts/tests/test_nightly_runner_reservation.py
-      # #6436: exercise the actual nightly admission helper and
-      # mutation evidence producer offline, including green skipped follow-ups.
-      - name: Heavy nightly completion freshness (issue 6436)
-        run: python3 scripts/tests/test_ci_nightly_freshness.py
+      - name: Mutation sweep covers every shard
+        run: python3 scripts/tests/test_mutation_sweep.py
       # test_feature_matrix_tiers.py (50 tests) — the feature-matrix tier
       # detector (scripts/feature-matrix-tiers.py): cfg expression parser
       # (feature/test/not/any/all/other nodes + balanced-paren error), all
@@ -1176,6 +1181,8 @@ jobs:
           python3 scripts/agent-telemetry/tests/test_metrics_row.py
       - name: Check shared same-box runners and exercise teardown with local stand-ins
         run: python3 scripts/tests/test_same_box.py
+      - name: Self-test the resource paper's gather and summary
+        run: python3 scripts/tests/test_resource_paper.py
       - name: shellcheck the reason-dl same-box key self-test
         run: shellcheck scripts/tests/test_reason_dl_same_box_keys.sh
       - name: Self-test reason-dl-same-box.sh (one conversion and envelope per input path)
