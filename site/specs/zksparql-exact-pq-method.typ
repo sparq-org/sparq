@@ -51,7 +51,7 @@
 #sotd() <sec-pqx-status>
 
 
-This research prototype has no external audit. All choices are PROVISIONAL. The implementation, pull request 7680 of #cite("ENGINE"), has not merged. Pinned source revisions define the constraint matrices, the WHIR protocol and one rounding rule (#rref("PQX-15"), #rref("PQX-21"), #rref("PQX-22")).
+This research prototype has no external audit. All choices are PROVISIONAL. #cite("ENGINE") implements the method. Pinned source revisions define the constraint matrices, the WHIR protocol and one rounding rule (#rref("PQX-15"), #rref("PQX-21"), #rref("PQX-22")).
 
 = Introduction <sec-pqx-intro>
 
@@ -77,17 +77,12 @@ Notation follows #exact("EXACT-4") and #cite("ZKSPARQL-ANSWERS") (Answers). In a
   [#exact("EXACT-7"), last row],[Agreed k],[Replaced],[#rref("PQX-25")],
   [#exact("EXACT-8")],[Key derivation, registry sizes],[Amended],[#rref("PQX-23")],
   [#exact("EXACT-12"), Artifact row],[Shape limits],[Amended],[#rref("PQX-14")],
-  [#exact("EXACT-12"), Slice and Group rows],[Work with S>1],[Amended],[#rref("PQX-15")],
-  [#exact("EXACT-14"), Order row],[Subject sort keys],[Amended],[#rref("PQX-15")],
   [#exact("EXACT-17")],[Proof bytes],[Replaced],[#rref("PQX-22")],
   [#exact("EXACT-18")–#exact("EXACT-20")],[Constraint system, verification key],[Replaced],[#rref("PQX-15")–#rref("PQX-17"), #rref("PQX-23"), #rref("PQX-30")],
   [#exact("EXACT-21")],[Import],[Replaced],[#rref("PQX-8")],
   [#exact("EXACT-24"), #exact("EXACT-25"), #exact("EXACT-50")],[Signature, times, scopes],[Amended],[#rref("PQX-24")],
   [#exact("EXACT-26")],[Holder secret],[Replaced],[#rref("PQX-24")],
   [#exact("EXACT-28")],[Hash commitment],[Replaced],[#rref("PQX-25")],
-  [#exact("EXACT-34"), #exact("EXACT-46")],[Sort keys, selection by MIN, MAX and LIMIT 1],[Amended],[#rref("PQX-15")],
-  [#exact("EXACT-34"), family 7 identities],[Compared strings],[Not applicable],[],
-  [#exact("EXACT-39"), Create 8 (values)],[Subject sort keys],[Amended],[#rref("PQX-15")],
   [#exact("EXACT-40")–#exact("EXACT-42")],[Statement, public inputs],[Amended],[#rref("PQX-26")],
   [#exact("EXACT-43")],[Prove],[Replaced],[#rref("PQX-27")],
   [#exact("EXACT-44"), #exact("EXACT-45")],[Verify, errors],[Amended],[#rref("PQX-28"), #rref("PQX-29")],
@@ -143,7 +138,7 @@ Issuer and wallet exchange these parts, registry states and paths through a loca
 
 A page of capacity c has as root the chain of its #dfn[page words]: `⌈c/36⌉` words of kinds, word j holding `Σᵢ kinds(row 36j+i)·128ⁱ` for `i<36`, then `id(s),id(o),V(o)` of each #col("COL-10") row, followed on page 0 by its `id(p)`, then the #col("COL-49") subject and quantity keys. `kinds` is 0 for an all-zero row, else `2F(s)−1+4F(o)` for `F(o)<16` and `2F(s)+63` otherwise. A name view (#col("COL-51")) has the root `chain(data)`, a directory leaf (#col("COL-50")) lists rows as `id(s),id(o),kinds,V(o),id(p)`, and references keep #col("COL-52").
 
-I MUST compute pages, keys and views from `document` and sign identity, kind and value of one term in each cell. Joins and NOT EXISTS compare identities, while computed terms such as `STR(?n)` follow the value of the cell. With several credentials, ORDER BY over subjects follows the #col("COL-49") subject keys, and each listed issuer MUST sign subject keys that match the subjects of their rows.
+I MUST compute pages, keys and views from `document` and sign identity, kind and value of one term in each cell. Joins and NOT EXISTS compare identities, while computed terms such as `STR(?n)` follow the value of the cell.
 
 #rid("PQX-4") I MUST sign the 64 bytes `SHA(suite)‖word(m)` with ML-DSA-44 (`ML-DSA.Sign`, hedged or deterministic, empty context string) and give all parts of the registry credential to H alone. I MUST draw a new salt if m is zero or equals a leaf of the registry.
 
@@ -206,7 +201,7 @@ Under this suite #col("COL-13") step 2 and #col("COL-39") admit only this encodi
 
 == Proof method entry <sec-pqx-entry>
 
-#rid("PQX-11") The entry MUST carry the method IRI, the `parameters` of #exact("EXACT-3") with the profile `algebra-bn254-v13` and as `verificationKey` the 32-byte key digest of #rref("PQX-17") for the shape of the request. The method IRI distinguishes the relations.
+#rid("PQX-11") The entry MUST carry the method IRI, the `parameters` of #exact("EXACT-3") with the profile `algebra-bn254-v14` and as `verificationKey` the 32-byte key digest of #rref("PQX-17") for the shape of the request. The method IRI distinguishes the relations.
 
 == Issuer keys in requests <sec-pqx-keys>
 
@@ -252,7 +247,7 @@ The argument is a zero-knowledge sumcheck for the rows of a compiled constraint 
 
 == Constraint system <sec-pqx-constraints>
 
-#rid("PQX-15") Both parties MUST compile the relation of #rref("PQX-24") for the shape of the request (#exact("EXACT-16")) into the matrices A, B and C that `pq_template` of #cite("ENGINE") defines, with n rows and v columns. Column 0 holds the constant 1, columns 1 to ℓ the public inputs `u₁,…,u_ℓ` (#rref("PQX-26")) and the others the private assignment. A row holds if `ab=c`. The matrices compute sort keys, their ranges and their ties, and select the row of MIN, MAX and a Slice with LIMIT 1 and no OFFSET, as `pq_template` does, in place of #exact("EXACT-34") and of the rules for S>1 in #exact("EXACT-46"). For every S, the Slice and Group rows of #exact("EXACT-12") use their values for S=1. ORDER BY keys that are subjects of `NUMERIC4` scans use their #col("COL-49") subject keys, without the limits of 30 bytes in #exact("EXACT-14") and #exact("EXACT-39").
+#rid("PQX-15") Both parties MUST compile the relation of #rref("PQX-24") for the shape of the request (#exact("EXACT-16")) into the matrices A, B and C that `pq_template` of #cite("ENGINE") defines, with n rows and v columns. Column 0 holds the constant 1, columns 1 to ℓ the public inputs `u₁,…,u_ℓ` (#rref("PQX-26")) and the others the private assignment. A row holds if `ab=c`.
 
 == Compiled system <sec-pqx-compiled>
 
@@ -579,10 +574,10 @@ Inputs: COL A.2 with the birth date `"2009-05-23"^^xsd:date` and the added tripl
   [#rref("PQX-7") digest],[`717aebeb4c5e62eef70995508c607d333c16edb255689525f8fa1b7c85e74aa8`],
   [SHA of the state signature],[`19a61b6c1b6f0f05c1f684c62384f3bf68bf461e1edcc6e7f6e334c3dd82efd7`],
   [K],[`1697c21cdeb3f6e6554b480115f0476e5b519fbe2e9eb67c7f8d8b0fb29cca04`],
-  [Ctx],[`7d244260a66f3a3476927b8b9ec496d5d6e9dca52ab6c9583b9852862a385316`],
+  [Ctx],[`4467e8cac26c98fd0191e36ce716f2682b6048e5773cf5ba795ad624dab9200b`],
   [auth₀ (class 1, scope 0, `sel=1`)],[`1622686d3ea4d2d1eea45f4c58b815bd11eb4d4783d8fb799be1d64762cd980a`],
-  [Binding word b],[`2e034900c765101d39019ccbd9b8998aefd011ce5d4a5f850897946f6c7b2f74`],
-  [SHA of the `le` encodings of the 88 inputs `b,0,0,1,20090523,0,(kw,root,1,1,0)×16,1,K`],[`ed6a31d95ec053ee3560eec93ef85748755871df542b63c8b81baf3a5a0917fd`],
+  [Binding word b],[`282f737150dcf081734f73211ae783ccb0ba709fe4f904fd4693d0e04c0e6c16`],
+  [SHA of the `le` encodings of the 88 inputs `b,0,0,1,20090523,0,(kw,root,1,1,0)×16,1,K`],[`fcb60757f3ca15dbd7c1891080336dc6ae735e12d3cea83d8c05592c85c9ac84`],
   [s (from the holder seed)],[`02f3365948b901d2f76c0900a86bf401531f0dfd2c0c1f1158f9330610a885e3`],
   [Holder key],[`f8580c001183d560e1b1faa9fe616d7ad16821fac2dac2c9621ffff6f6f6babba835bf0de`],
   [List SHA (5,103 bytes)],[`24d452d4c8a742745ef17d47c0e60bd58150221515a6c2e14914b07d588f6806`],
@@ -658,7 +653,7 @@ This section is non-normative.
 
 This section is non-normative.
 
-The initial draft dates from 24 December 2026. On 28 December 2026 the method moved to version 2 of the exact method.
+The initial draft dates from 24 December 2026. On 28 December 2026 the method moved to version 2 of the exact method. On 29 December 2026 it took the profile `algebra-bn254-v14` with the sort keys and selections of EXACT.
 
 = References <sec-pqx-refs>
 
@@ -675,7 +670,7 @@ The initial draft dates from 24 December 2026. On 28 December 2026 the method mo
   ("FIPS204", [NIST. FIPS 204, Module-Lattice-Based Digital Signature Standard. 2024.]),
   ("BLAKE3", [J. O'Connor et al. BLAKE3, one function, fast everywhere. 2020.]),
   ("PROVEKIT-WHIR", [World Foundation. `provekit-whir` 0.3.0, revision `c6512dc0643973f8baa87e6509ef9d74013e4343` of https://github.com/worldfnd/whir. Package SHA-256 `aa307557f74f40d83a3bf638f83a1a779ba6a5384eb6d3dad4220f3509f21e80` on crates.io.]),
-  ("ENGINE", [The sparq project. #link("https://github.com/sparq-org/sparq")[sparq repository], crates `sparq-zk-exact`, `sparq-merkle-suite` and `sparq-whir`, revision `b2dfb7b08f23b008dfa1175115d4203efcb6d593` (pull request 7680, not merged).]),
+  ("ENGINE", [The sparq project. #link("https://github.com/sparq-org/sparq")[sparq repository], crates `sparq-zk-exact`, `sparq-merkle-suite` and `sparq-whir`, revision `bbd22bfb0681443e8d117c57768e21e370634075`.]),
 ))
 
 == Informative references <sec-pqx-refs-informative>
