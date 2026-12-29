@@ -186,6 +186,8 @@ class Plan(unittest.TestCase):
             "crates/sparq-lws-authn/src/lib.rs", "crates/sparq-lws-authn-saml/src/lib.rs",
             "crates/sparq-lws-crypt/src/lib.rs", "crates/sparq-lws-blob-fs/src/lib.rs",
             "crates/sparq-e2ee-ng/src/lib.rs",
+            "crates/sparq-e2ee-ng-broker/src/lib.rs", "crates/sparq-e2ee-sync/src/lib.rs",
+            "crates/sparq-crdt/src/lib.rs",
             "crates/sparq-policy/src/lib.rs", "crates/sparq-trust/src/lib.rs",
             "crates/sparq-wac-oracle/src/lib.rs", "crates/sparq-secprop-vocab/src/lib.rs",
             "crates/sparq-control-name/src/lib.rs",

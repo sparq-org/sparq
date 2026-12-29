@@ -8,6 +8,7 @@
 
 mod keys;
 mod request;
+mod service;
 mod view;
 
 pub use view::{EvaluationContext, QueryView};
@@ -21,7 +22,7 @@ use crate::summary::CausalSummary;
 use crate::CrdtError;
 use keys::{decode_recorded, KeyLog};
 use sparq_core::Graph;
-use sparq_engine::QueryBudget;
+use sparq_engine::{QueryBudget, QueryResult};
 use std::fmt;
 use std::path::Path;
 
@@ -34,9 +35,9 @@ const KEYS_FILE: &str = "requests.log";
 pub enum UpdateError {
     /// The request is not valid SPARQL 1.1 Update.
     Syntax(String),
-    /// The request is valid but the profile excludes it: graph management or
-    /// `LOAD`, an RDF 1.2 term, or an IRI in the reserved skolem namespace that
-    /// was never minted.
+    /// The request is valid but the profile excludes it: graph management,
+    /// `LOAD`, `SERVICE`, an RDF 1.2 term, or an IRI in the reserved skolem
+    /// namespace that was never minted.
     Refused(String),
     /// The engine gave up on a `WHERE` pattern, for example because the
     /// [`QueryBudget`] ran out.
@@ -142,7 +143,13 @@ impl OriginEvaluator {
         &self.replica
     }
 
-    /// The visible dataset, for [`sparq_engine::query`] and the like.
+    /// Evaluates a query on the visible dataset: see [`QueryView::query`].
+    pub fn query(&self, query: &str, budget: &QueryBudget) -> Result<QueryResult, String> {
+        self.view.query(query, budget)
+    }
+
+    /// The visible dataset, for other entry points of [`sparq_engine`]: see
+    /// [`QueryView::graph`].
     pub fn graph(&self) -> &Graph {
         self.view.graph()
     }
@@ -153,8 +160,8 @@ impl OriginEvaluator {
     /// The operations run in source order, each against the result of those
     /// before it, and take effect together or not at all (`CRDT-UPD-BATCH-1`).
     /// Request blank nodes become fresh skolem IRIs. `INSERT DATA`,
-    /// `DELETE DATA` and `DELETE`/`INSERT … WHERE` are accepted; everything
-    /// else is [`UpdateError::Refused`].
+    /// `DELETE DATA` and `DELETE`/`INSERT … WHERE` without `SERVICE` are accepted;
+    /// everything else is [`UpdateError::Refused`].
     ///
     /// With a `key`, a retry of the same request returns the envelope that the
     /// first attempt committed, also after a restart, and changes nothing. A
