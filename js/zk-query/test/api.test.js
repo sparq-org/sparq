@@ -49,7 +49,9 @@ test('signature mode is bound to the stored request and shares the catalogue pla
   assert.throws(() => withMode('other'), /unknown variant/);
   const host = createRequire(import.meta.url)('../wasm/sparq_zk_query_wasm.cjs');
   const presentation = { ...fixture.presentation, requestDigest: revealed.digest, signatureMode: 0 };
-  const malformed = { message: '', publicKey: '', signatureHex: '' };
+  const malformed = {
+    securingMechanism: '', cryptosuite: '', verificationMethod: '', message: '', publicKey: '', signatureHex: '',
+  };
   const statement = (signatureMode, revealedSignatures) => host.hostCall('statement', JSON.stringify({
     request: revealed, presentation: { ...presentation, signatureMode, revealedSignatures },
   }));

@@ -1,15 +1,11 @@
-# Feature-matrix fragment for `sparq-wasm`.
-#
-# SCOPE (issue #2384): adding/removing/renaming a leg changes the emitted
-# leg-name set, and THAT is a TWO-FILE change — this fragment AND
-# scripts/tests/feature-matrix-legnames.golden.txt. Every other edit here (features,
-# test, tier, tier-reason, comments) leaves the name set alone and is a SINGLE-file
-# change. See README.md in this directory.
+# Feature-matrix fragment for `sparq-wasm`. Fields, naming rules and the two-file scope rule:
+# see README.md in this directory. Adding, renaming or dropping a leg also changes
+# scripts/tests/feature-matrix-legnames.golden.txt.
 
-# #3083, #3353 and #2806: the native unit tests of `StoreLoader` (random chunkings, whole
-# document error texts, UTF-8 offsets), `Store.compact` and `Store.serializeFramed`. The
-# `wasm-pack test --node` step in ci.yml runs only the crate's `tests/`.
-- name: "sparq-wasm (compact, stream-ingest, serialize-rdf)"
+# The binding modules behind opt-in features carry native `#[test]`s. ci.yml builds and lints
+# those features for wasm32, and its wasm-pack run uses the default set, so only this leg runs
+# them. `volatile-builtins` is left out: it calls into JavaScript.
+- name: "sparq-wasm (bindings under native cargo test)"
   crate: "sparq-wasm"
-  features: "compact,stream-ingest,serialize-rdf"
+  features: "shacl-af,scs,jsonld-contexts,regex,digest,canon,policy,forms,explain-json,bytes-ingest,native-ttl,compact,stream-ingest,serialize-rdf"
   test: true
