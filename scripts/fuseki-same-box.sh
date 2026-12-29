@@ -154,6 +154,10 @@ if [ "$BACKEND" = "jena" ] && ! jena_binaries_present; then
     fetch_jena || die "auto-fetch of the pinned Apache Jena ${FUSEKI_JENA_VERSION} tarballs failed"
   fi
 fi
+if [ "${FUSEKI_PREPARE_ONLY:-0}" = 1 ]; then
+  jena_binaries_present || die "Jena tools unavailable"
+  exit 0
+fi
 log "backend: $BACKEND (port $FUSEKI_PORT, dataset /$FUSEKI_DS)"
 
 sb_scratch fuseki-db "$FUSEKI_MIN_FREE_GB"
@@ -188,7 +192,11 @@ start_jena() {
   export FUSEKI_BASE="$STORE_DIR/fuseki-base"
   mkdir -p "$FUSEKI_BASE"
   # --tdb2 --loc serves the bulk-loaded store; /$FUSEKI_DS mounts query+data endpoints.
-  "$fs" --port "$FUSEKI_PORT" --tdb2 --loc "$STORE_DIR" "/$FUSEKI_DS" >>"$STORE_DIR/fuseki.log" 2>&1 &
+  local server_args=()
+  if [ -n "${FUSEKI_SERVER_TIMEOUT_MS:-}" ]; then
+    server_args+=("--timeout=$FUSEKI_SERVER_TIMEOUT_MS")
+  fi
+  "$fs" "${server_args[@]}" --port "$FUSEKI_PORT" --tdb2 --loc "$STORE_DIR" "/$FUSEKI_DS" >>"$STORE_DIR/fuseki.log" 2>&1 &
   SRV_PID=$!
   sb_defer sb_stop_pid "$SRV_PID"
 }
@@ -223,9 +231,11 @@ start_docker() {
 
 if [ "$BACKEND" = jena ]; then
   start_jena
+  sb_client "$ENDPOINT" "$SRV_PID"
   sb_wait_ready "$FUSEKI_READY_TIMEOUT" 2 sb_pid_alive "$SRV_PID" "$STORE_DIR/fuseki.log" sb_sparql_probe "$ENDPOINT"
 else
   start_docker
+  sb_client "$ENDPOINT" "$SB_CID"
   sb_wait_ready "$FUSEKI_READY_TIMEOUT" 2 sb_container_alive "$SB_CID" - sb_sparql_probe "$ENDPOINT"
 fi
 log "server ready at $ENDPOINT"

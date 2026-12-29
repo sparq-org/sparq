@@ -34,6 +34,7 @@
 #   QLEVER_JOBS         ServerMain worker threads    (default 4)
 #   QLEVER_MIN_FREE_GB  abort index if free disk <   (default 10)
 #   QLEVER_NAME         container name               (default qlever-srv-$$)
+#   SAME_BOX_MEMORY_MAX Docker memory limit for index and server, no swap (default unset)
 #
 # OUTPUT TSV FORMAT (matches the harness's <name>\t<rows>\t<best_us>):
 #   q01<TAB>123<TAB>4567.8        — rows + best wall micros over <iters> runs
@@ -74,9 +75,11 @@ INDEX_DIR="$TMP"
 INDEX_BASE="$INDEX_DIR/idx"
 
 # ---- 0. pull the image (bounded) -------------------------------------------------------
-log "pulling $QLEVER_IMAGE (<= ${QLEVER_PULL_TIMEOUT}s)"
-sb_timed "$QLEVER_PULL_TIMEOUT" docker pull -q "$QLEVER_IMAGE" \
-  || log "pull failed/slow — continuing with any locally cached image"
+if [ "${SAME_BOX_PREPULLED:-0}" != 1 ]; then
+  log "pulling $QLEVER_IMAGE (<= ${QLEVER_PULL_TIMEOUT}s)"
+  sb_timed "$QLEVER_PULL_TIMEOUT" docker pull -q "$QLEVER_IMAGE" \
+    || log "pull failed/slow — continuing with any locally cached image"
+fi
 
 # Resolve a host path the container can bind-mount. Both the corpus and the index dir are
 # mounted read-only/read-write respectively under /data.
@@ -99,7 +102,16 @@ CORPUS_FILE="$(basename "$CORPUS")"
 # index dir Just Work regardless of the host uid. The binaries live in /qlever (already on PATH).
 #   qlever-index -i <base> -F <fmt> -f <file>   (writes <base>.index.* files)
 log "building index (<= ${QLEVER_INDEX_TIMEOUT}s) from $CORPUS_FILE [$FORMAT]"
-if sb_timed "$QLEVER_INDEX_TIMEOUT" docker run --rm -u 0:0 --entrypoint qlever-index \
+memory_args=()
+if [ -n "${SAME_BOX_MEMORY_MAX:-}" ]; then
+  memory_args+=("--memory=$SAME_BOX_MEMORY_MAX" "--memory-swap=$SAME_BOX_MEMORY_MAX")
+fi
+index_args=("${memory_args[@]}")
+if [ -n "${QLEVER_INDEX_NAME:-}" ]; then
+  index_args+=(--name "$QLEVER_INDEX_NAME" --cidfile "$TMP/index.cid")
+  sb_defer _sb_stop_container "$TMP/index.cid" rm -f
+fi
+if sb_timed "$QLEVER_INDEX_TIMEOUT" docker run --rm "${index_args[@]}" -u 0:0 --entrypoint qlever-index \
       -v "$CORPUS_DIR":/in:ro -v "$INDEX_DIR":/data \
       "$QLEVER_IMAGE" \
       -i /data/idx -F "$FORMAT" -f "/in/$CORPUS_FILE" \
@@ -121,13 +133,18 @@ fi
 # Bypass the entrypoint + run as root (same reasons as the index build). Run detached (-d)
 # with a fixed --name and publish the port.
 log "starting qlever-server on :$QLEVER_PORT (container '$QLEVER_NAME')"
-sb_detach "$QLEVER_PULL_TIMEOUT" rm --name "$QLEVER_NAME" -u 0:0 --entrypoint qlever-server \
+server_args=()
+if [ -n "${QLEVER_SERVER_TIMEOUT:-}" ]; then
+  server_args+=(--default-query-timeout "${QLEVER_SERVER_TIMEOUT}s")
+fi
+sb_detach "$QLEVER_PULL_TIMEOUT" rm --name "$QLEVER_NAME" "${memory_args[@]}" -u 0:0 --entrypoint qlever-server \
   -p "${QLEVER_PORT}:${QLEVER_PORT}" \
   -v "$INDEX_DIR":/data "$QLEVER_IMAGE" \
-  -i /data/idx -p "$QLEVER_PORT" -j "$QLEVER_JOBS" \
+  -i /data/idx -p "$QLEVER_PORT" -j "$QLEVER_JOBS" "${server_args[@]}" \
   || die "failed to start qlever-server container"
 
 ENDPOINT="http://localhost:${QLEVER_PORT}"
+sb_client "http://127.0.0.1:${QLEVER_PORT}/" "$QLEVER_NAME"
 sb_wait_ready "$QLEVER_READY_TIMEOUT" 2 sb_container_alive "$SB_CID" - sb_sparql_probe "$ENDPOINT"
 log "server ready"
 

@@ -72,7 +72,8 @@ pub fn construct_prepared_with_budget_detailed(
     let _query_base = crate::exec::set_query_base(q.base_iri().map(|b| b.as_str()));
     match q {
         Query::Construct { template, pattern, .. } => {
-            crate::exec::budget::with_query_budget(budget, semantics, || {
+            let repeatable = crate::exec::budget::repeatable(budget, q);
+            crate::exec::budget::with_query_budget(budget, semantics, repeatable, || {
                 let _query_base = crate::exec::set_query_base(q.base_iri().map(|b| b.as_str()));
                 let result = (|| {
                     let solutions = crate::exec::eval_select(graph, pattern)?;
@@ -129,7 +130,8 @@ pub fn describe_prepared_with_budget_detailed(
     let _query_base = crate::exec::set_query_base(q.base_iri().map(|b| b.as_str()));
     match q {
         Query::Describe { pattern, .. } => {
-            crate::exec::budget::with_query_budget(budget, semantics, || {
+            let repeatable = crate::exec::budget::repeatable(budget, q);
+            crate::exec::budget::with_query_budget(budget, semantics, repeatable, || {
                 let _query_base = crate::exec::set_query_base(q.base_iri().map(|b| b.as_str()));
                 let result = (|| {
                     let solutions = crate::exec::eval_select(graph, pattern)?;
