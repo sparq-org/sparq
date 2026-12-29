@@ -68,7 +68,11 @@ if !review.refusals.is_empty() {
   `source_component` = `sparq_forms::INVALID_VALUE`.
 - **Stale edits**: with `before` set, an edit is refused when the data no longer
   derives those values. `rebase: true` instead carries what the person changed
-  over to the data as it is now. Changed fields must still be writable.
+  over to the data as it is now. Read-only fields still cause a refusal.
+  Edits whose fields disappeared are left out of the update and listed in
+  `review.unavailable` as `{label, value}` with the typed text, or just `{label}`
+  for a removal. The list is omitted when empty. Keep the original draft visible
+  and ask before accepting a partial result.
   A carried repair is stale if a triple it needs to remove has disappeared.
 - **Guard mode** validates the whole graph before and after against all shapes.
   Only a *new* result blocks: focus, path, value, shape, constraint and severity
@@ -79,7 +83,8 @@ if !review.refusals.is_empty() {
 - **`dash:composite true`**: removing such a value also deletes the triples of
   the part, and in turn of its composite parts. Which links lead to parts comes from
   the `sh:node` shape of the field above and from targets. The cascade always spares the
-  form's focus. It keeps a part with other references, including mentions in
+  form's focus and any sub-form still connected to it after the direct removals,
+  including through inverse paths. It keeps parts with other references, including mentions in
   triple terms or named graphs, and reports this in `review.notes`. Working copies
   and the removed link's own annotations do not count as other references.
 - **Annotations** are edited in place in `values[].annotations`: add a form with a new

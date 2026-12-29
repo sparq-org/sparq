@@ -277,7 +277,10 @@ const HOUSE: &str = r#"
 fn removing_a_composite_value_deletes_its_parts() {
     let shapes = graph(SHAPES);
     let data = graph(HOUSE);
-    let review = edit(&data, &shapes, |form| set(form, "Address", &[]));
+    let review = edit(&data, &shapes, |form| {
+        assert!(field(form, "Address").values[0].nested.is_some());
+        set(form, "Address", &[]);
+    });
     assert_eq!(review.changes.removed.len(), 4, "{:?}", review.changes);
     let after = apply(&data, &review.update.unwrap());
     assert_eq!(triples(&after).len(), 2);
@@ -1109,4 +1112,129 @@ fn nested_parts_follow_the_shapes_of_their_own_fields() {
     let result = edit(&data, &shapes, |form| set(form, "Part", &[]));
     let after = apply(&data, &result.update.unwrap());
     assert_eq!(triples(&after), triples(&graph(&format!("{person} {kept}"))));
+}
+
+#[test]
+fn inverse_subform_survives_a_self_link() {
+    cut_in_subform("ex:x ex:child ex:x .");
+}
+
+#[test]
+fn inverse_subform_survives_a_cycle() {
+    cut_in_subform("ex:x ex:child ex:z . ex:z ex:child ex:x .");
+}
+
+fn cut_in_subform(links: &str) {
+    let shapes = graph(&format!(
+        r#"{TREE}
+        ex:S sh:targetClass ex:Person ;
+        sh:property [ sh:path [ sh:inversePath ex:owner ] ; sh:name "Folders" ; sh:node ex:F ] ."#
+    ));
+    let kept = r#"ex:alice a ex:Person . ex:x ex:owner ex:alice ; ex:name "X" ."#;
+
+    let data = graph(&format!("{kept} {links}"));
+    let result = edit(&data, &shapes, |form| {
+        let x = field(form, "Folders").values[0]
+            .nested
+            .as_deref_mut()
+            .unwrap();
+        set(x, "Child", &[]);
+    });
+    assert_eq!(
+        triples(&apply(&data, &result.update.unwrap())),
+        triples(&graph(kept))
+    );
+    assert_eq!(
+        result.notes,
+        ["<http://example.org/x> is still in use, so its own triples are kept"]
+    );
+}
+
+#[test]
+fn removed_links_contribute_both_shapes_and_release_their_subforms() {
+    let shapes = graph(
+        r#"ex:S sh:targetNode ex:alice ;
+        sh:property [ sh:path ex:a ; sh:name "A" ; sh:node ex:A ; dash:composite true ],
+                    [ sh:path ex:b ; sh:name "B" ; sh:node ex:B ; dash:composite true ] .
+        ex:A sh:property [ sh:path ex:x ; dash:composite true ] .
+        ex:B sh:property [ sh:path ex:y ; dash:composite true ] ."#,
+    );
+    let data = graph(
+        "ex:alice ex:a ex:p ; ex:b ex:p . ex:p ex:x ex:px ; ex:y ex:py .
+                      ex:px ex:n 1 . ex:py ex:n 2 .",
+    );
+    let result = edit(&data, &shapes, |form| {
+        for label in ["A", "B"] {
+            assert!(field(form, label).values[0].nested.is_some());
+            set(form, label, &[]);
+        }
+    });
+    assert!(result.notes.is_empty());
+    assert!(apply(&data, &result.update.unwrap()).is_empty());
+}
+
+#[test]
+fn rebase_lists_unavailable_values_and_keeps_other_edits() {
+    let shapes = graph(SHAPES);
+    let before = form(&graph(HOUSE), &shapes);
+    let mut edited = before.clone();
+    set(&mut edited, "Name", &[text("Ally")]);
+    let home = field(&mut edited, "Address").values[0]
+        .nested
+        .as_deref_mut()
+        .unwrap();
+    set(home, "City", &[text("Leeds")]);
+    set(home, "Geo", &[]);
+    let request = FormEdit {
+        before: Some(before),
+        edited: Some(edited),
+        ..Default::default()
+    };
+    let opts = ReviewOptions {
+        rebase: true,
+        ..Default::default()
+    };
+    let data = graph(&HOUSE.replace("ex:address ex:home", "ex:address ex:new"));
+    let result = review(&data, &shapes, &node("alice"), &options(), &request, &opts).unwrap();
+    assert!(result.refusals.is_empty(), "{:?}", result.refusals);
+    assert_eq!(
+        serde_json::to_value(&result).unwrap()["unavailable"],
+        serde_json::json!([{"label":"City", "value":"Leeds"}, {"label":"Geo"}])
+    );
+    let expected = graph(
+        &HOUSE
+            .replace("ex:address ex:home", "ex:address ex:new")
+            .replace("Alice", "Ally"),
+    );
+    assert_eq!(
+        triples(&apply(&data, &result.update.unwrap())),
+        triples(&expected)
+    );
+}
+
+#[test]
+fn rebase_without_the_resource_or_its_class_only_lists_the_edit() {
+    let shapes = graph(SHAPES);
+    let before = form(&graph(ALICE), &shapes);
+    let mut edited = before.clone();
+    set(&mut edited, "Name", &[text("Ally")]);
+    let request = FormEdit {
+        before: Some(before),
+        edited: Some(edited),
+        ..Default::default()
+    };
+    for data in [graph(""), graph(r#"ex:alice ex:name "Alice" ."#)] {
+        let opts = ReviewOptions {
+            rebase: true,
+            ..Default::default()
+        };
+        let result = review(&data, &shapes, &node("alice"), &options(), &request, &opts).unwrap();
+        assert!(result.refusals.is_empty(), "{:?}", result.refusals);
+        assert!(result.update.is_none());
+        assert!(result.changes.is_empty());
+        assert_eq!(
+            serde_json::to_value(&result).unwrap()["unavailable"],
+            serde_json::json!([{"label":"Name", "value":"Ally"}])
+        );
+    }
 }

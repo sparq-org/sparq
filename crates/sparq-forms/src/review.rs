@@ -128,6 +128,9 @@ pub struct Review {
     /// Why the edit cannot be written. Empty for an edit that can.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub refusals: Vec<Refusal>,
+    /// During rebase, changes left out because their fields no longer exist.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub unavailable: Vec<crate::UnavailableEdit>,
     /// Consequences worth telling the person about.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub notes: Vec<String>,
@@ -489,6 +492,13 @@ fn review_inner(
     {
         refusals.push(stale_edit());
     }
+    let mut unavailable = Vec::new();
+    let carried = rebase.map(|before| {
+        let mut draft = edited.clone();
+        crate::diff::retain_available(before, &mut draft, Some(&baseline), &mut unavailable);
+        draft
+    });
+    let edited = carried.as_ref().unwrap_or(edited);
     refusals.extend(check_paths(edited).err());
     let start = rebase.unwrap_or(&baseline);
     refusals.extend(unwritable_edits(start, edited, Some(data), Some(&baseline)));
@@ -567,9 +577,9 @@ fn review_inner(
     if matches!(input, Input::Draft) {
         drop_unused_nodes(&view, &mut direct, &mut patch);
     }
-    let mut composite = Composite::new();
+    let mut composite = Composite::default();
     composite_fields(&baseline, &mut composite);
-    let (parts, part_notes) = cascade(focus, &direct, &composite, &view, &shapes_view, model);
+    let (parts, part_notes) = cascade(focus, &direct, &composite, &view, &shapes_view, model)?;
     notes.extend(part_notes);
     let mut removed = direct.removed.clone();
     removed.extend(parts);
@@ -595,7 +605,7 @@ fn review_inner(
         let fields = Changes::new(carried(&diff.added), carried(&diff.removed));
         // What follows from the fields need not be carried either, and must not be:
         // it would still apply after the person has undone the edit.
-        let (implied, _) = cascade(focus, &fields, &composite, &view, &shapes_view, model);
+        let (implied, _) = cascade(focus, &fields, &composite, &view, &shapes_view, model)?;
         let rest = Changes {
             added: without(&direct.added, &fields.added),
             removed: without(&without(&direct.removed, &fields.removed), &implied),
@@ -667,6 +677,7 @@ fn review_inner(
             outside,
             update,
             refusals,
+            unavailable,
             notes,
             guard,
             working_copy,

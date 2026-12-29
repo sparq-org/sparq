@@ -616,10 +616,10 @@ fn a_referenced_reifier_is_kept_and_the_review_reports_why() {
     args["guard"] = json!(false);
     let result = payload(&mut server, EDIT, args);
     assert_eq!(result["applied"], true);
-    assert!(result["notes"][0]
-        .as_str()
-        .unwrap()
-        .contains("refers to it"));
+    assert_eq!(
+        result["notes"],
+        json!(["<urn:r> is still in use, so its own triples are kept"])
+    );
     assert!(sparq_engine::ask(server.graph(), r#"ASK { <urn:r> <urn:source> "HR" }"#).unwrap());
     assert_eq!(server.graph().len(), 3);
 }

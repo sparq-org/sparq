@@ -337,6 +337,84 @@ pub(crate) fn new_resource(data: &Graph, term: &TermRef) -> bool {
         && term.to_term().is_ok_and(|node| data.id_of(&node).is_none())
 }
 
+/// A draft edit whose field has disappeared from the fresh form.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnavailableEdit {
+    pub label: String,
+    /// The typed text. Absent for a removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// Leave missing fields out of both the writability check and the diff.
+/// A path shown only in the implicit Other group has lost its declared field.
+pub(crate) fn retain_available(
+    before: &FormDescription,
+    edited: &mut FormDescription,
+    fresh: Option<&FormDescription>,
+    unavailable: &mut Vec<UnavailableEdit>,
+) {
+    for group in &mut edited.groups {
+        group.fields.retain_mut(|field| {
+            let Some(old) = fields(before).find(|old| old.path == field.path) else {
+                return true;
+            };
+            let current = fresh.into_iter().flat_map(fields).find(|new| {
+                new.path == field.path
+                    && (old.property_shape.is_none() || new.property_shape.is_some())
+            });
+            let prior = |term: &TermRef| old.values.iter().find(|v| v.term == *term);
+            if current.is_none() && old.editable {
+                let mut added = 0;
+                for value in &field.values {
+                    if prior(&value.term).is_none() {
+                        unavailable.push(UnavailableEdit {
+                            label: old.label.clone(),
+                            value: Some(value.term.value.clone()),
+                        });
+                        added += 1;
+                    }
+                }
+                // Pair replacements with their old values. Only unpaired removals need a row.
+                let removed = old
+                    .values
+                    .iter()
+                    .filter(|v| !field.values.iter().any(|new| new.term == v.term));
+                for _ in removed.skip(added) {
+                    unavailable.push(UnavailableEdit {
+                        label: old.label.clone(),
+                        value: None,
+                    });
+                }
+            }
+            for value in &mut field.values {
+                if let Some(nested) = &mut value.nested {
+                    if let Some(previous) = prior(&value.term).and_then(|v| v.nested.as_deref()) {
+                        let now = current
+                            .and_then(|f| f.values.iter().find(|v| v.term == value.term))
+                            .and_then(|v| v.nested.as_deref());
+                        retain_available(previous, nested, now, unavailable);
+                    }
+                }
+                for annotation in &mut value.annotations {
+                    let same = |a: &&FormDescription| a.focus == annotation.focus;
+                    if let Some(previous) =
+                        old.values.iter().flat_map(|v| &v.annotations).find(same)
+                    {
+                        let now = current
+                            .into_iter()
+                            .flat_map(|f| &f.values)
+                            .flat_map(|v| &v.annotations)
+                            .find(same);
+                        retain_available(previous, annotation, now, unavailable);
+                    }
+                }
+            }
+            current.is_some() || !old.editable
+        });
+    }
+}
+
 /// When reviewing with the data, the freshly derived fields are authoritative.
 /// Only a new resource can be assigned a class via the create control.
 pub(crate) fn unwritable_edits(

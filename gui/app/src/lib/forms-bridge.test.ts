@@ -335,3 +335,22 @@ test("a wasm trap invalidates both the workspace and its module", async () => {
     assert.equal(loads, 2);
   }
 });
+
+test("a review after a trap rebuilds the same snapshot without another derive", async () => {
+  const { parsed, Workspace } = fixture();
+  let loads = 0;
+  const cache = createFormCache(async () => {
+    const first = ++loads === 1;
+    return class extends Workspace {
+      reviewForm(request: string) {
+        if (first) throw new WebAssembly.RuntimeError("trap");
+        return super.reviewForm(request);
+      }
+    };
+  });
+  await derive(cache, "first");
+  await assert.rejects(async () => cache.review("edit", "first"), /trap/);
+  assert.equal(await cache.review("next", "first"), "firstnext");
+  assert.deepEqual(parsed, ["first", "first"]);
+  assert.equal(loads, 2);
+});

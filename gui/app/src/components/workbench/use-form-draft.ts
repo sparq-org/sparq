@@ -51,6 +51,8 @@ interface Session {
   review: FormReview | null;
   /** The stored values changed under the draft: the newer form, until a choice is made. */
   conflict: StoredForm | null;
+  /** A partial rebase awaiting confirmation. Keep the original draft until then. */
+  carry?: FormReview;
   /** The draft is being written, so the next stored form replaces it. */
   committing: boolean;
 }
@@ -112,9 +114,9 @@ export function useFormDraft(stored: StoredForm | null, deriving: boolean, wasmR
     } else if (sameValues(stored.description, session.baseline.description)) {
       // Keep the edits, but check them against the new snapshot.
       setChecking(true);
-      setSession({ ...session, baseline: stored, conflict: null, review: null });
+      setSession({ ...session, baseline: stored, conflict: null, review: null, carry: undefined });
     } else {
-      setSession({ ...session, conflict: stored, review: null });
+      setSession({ ...session, conflict: stored, review: null, carry: undefined });
     }
   }
 
@@ -133,6 +135,10 @@ export function useFormDraft(stored: StoredForm | null, deriving: boolean, wasmR
       const review = result.output;
       if (input.request.options?.rebase && review.refusals?.length) {
         setNotice({ kind: "blocked", message: review.refusals[0].message });
+        return;
+      }
+      if (input.request.options?.rebase && review.unavailable?.length) {
+        setSession((current) => current && { ...current, carry: review });
         return;
       }
       setSession((current) => current && {
@@ -177,7 +183,7 @@ export function useFormDraft(stored: StoredForm | null, deriving: boolean, wasmR
   const change = (draft: FormDescription) => {
     if (!session || busy) return;
     setNotice(null);
-    const next = { ...session, draft, review: null };
+    const next = { ...session, draft, review: null, carry: undefined };
     setSession(next);
     if (session.conflict) return; // checked once the person has chosen which data to build on
     const rederive = needsRederive(draft);
@@ -207,7 +213,16 @@ export function useFormDraft(stored: StoredForm | null, deriving: boolean, wasmR
 
   /** Carries the draft's changes over to the data as it is now. */
   const keepEdits = () => {
-    if (!session?.conflict) return;
+    if (!session?.conflict || busy) return;
+    setNotice(null);
+    if (session.carry) {
+      const review = session.carry;
+      setSession({
+        ...session, baseline: session.conflict, conflict: null, carry: undefined,
+        draft: review.description, patch: review.outside, review,
+      });
+      return;
+    }
     check({
       request: { ...base(session), ...about(session.conflict), options: { rebase: true } },
       replace: true,

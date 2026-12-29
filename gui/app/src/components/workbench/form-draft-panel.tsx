@@ -20,6 +20,11 @@ export function FormDraftPanel({ form, savedCopies }: {
 }) {
   const [guard, setGuard] = React.useState(true);
   const { session, dirty, checking, busy, notice } = form;
+  const discard = React.useRef<HTMLButtonElement>(null);
+  const nothingLeft = !!session?.carry && !session.carry.update;
+  React.useLayoutEffect(() => {
+    if (nothingLeft) discard.current?.focus();
+  }, [nothingLeft]);
   if (!session) return null;
   const { review, conflict, workingCopy } = session;
   const changes = dirty ? review?.changes : undefined;
@@ -31,13 +36,26 @@ export function FormDraftPanel({ form, savedCopies }: {
   return (
     <section className="space-y-2 rounded-md border bg-card p-3" aria-label="Draft" data-form-draft>
       {conflict ? (
-        <div role="alert" className="space-y-2 rounded-md border border-warning/40 bg-warning/5 p-2 text-xs" data-form-conflict>
+        <div role="alert" aria-atomic="true" className="space-y-2 rounded-md border border-warning/40 bg-warning/5 p-2 text-xs" data-form-conflict>
           <p>The data of this resource changed while you were editing. Your edits are not lost.</p>
+          {session.carry ? (
+            <>
+              <p>These edits are no longer possible because this part of the data is gone.</p>
+              <ul className="list-disc break-words pl-5">
+                {session.carry.unavailable?.map(({ label, value }, i) => (
+                  <li key={i}>{label}{value !== undefined ? ` "${value}"` : ""}</li>
+                ))}
+              </ul>
+              {nothingLeft ? <p>Nothing can be carried over. You can copy your text before discarding.</p> : null}
+            </>
+          ) : null}
           <div className="flex flex-wrap gap-1.5">
-            <Button type="button" size="sm" disabled={busy} onClick={form.keepEdits} data-form-keep-edits>
-              Apply my edits to the new data
-            </Button>
-            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={form.discard}>
+            {!nothingLeft ? (
+              <Button type="button" size="sm" aria-disabled={busy} onClick={form.keepEdits} data-form-keep-edits>
+                {session.carry ? "Carry over the rest" : "Apply my edits to the new data"}
+              </Button>
+            ) : null}
+            <Button ref={discard} type="button" size="sm" variant="outline" disabled={busy} onClick={form.discard}>
               Discard my edits
             </Button>
           </div>

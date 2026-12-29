@@ -42,7 +42,7 @@ pub use description::{
 #[cfg(feature = "review")]
 pub use description::{Refusal, RefusalReason};
 #[cfg(feature = "review")]
-pub use diff::{to_sparql_update, try_sparql_update, FieldValueDiff, FormDiff};
+pub use diff::{to_sparql_update, try_sparql_update, FieldValueDiff, FormDiff, UnavailableEdit};
 #[cfg(feature = "review")]
 pub use review::{
     review, review_changes, review_changes_with_optional_guard, FormEdit, GuardReport, Review,

@@ -160,6 +160,55 @@ test("a change of the data under an edit asks before it is built on", async ({ p
   await page.locator('[data-tool="forms"]').click();
   await expect(panel.locator("[data-form-conflict]")).toBeVisible();
   await expect(nameOf(panel)).toHaveValue("Nora L");
+  await checkNothingLeft(panel, "Nora L");
+});
+
+async function checkNothingLeft(panel: Locator, name: string) {
+  const question = panel.locator("[data-form-conflict]");
+  await question.locator("[data-form-keep-edits]").press("Enter");
+  await expect(question.getByRole("list")).toContainText('Name "' + name + '"');
+  await expect(question).toContainText("Nothing can be carried over");
+  await expect(nameOf(panel)).toHaveValue(name);
+  await expect(question.getByRole("button")).toHaveCount(1);
+  const discard = question.getByRole("button", { name: "Discard my edits" });
+  await expect(discard).toBeFocused();
+  await discard.press("Enter");
+  await expect(question).toHaveCount(0);
+}
+
+test("losing the class leaves the typed value available to copy", async ({ page }) => {
+  const panel = await openForm(page, "nora");
+  await nameOf(panel).fill("Nora K");
+  await runInEditor(page, `${PREFIXES} DELETE DATA { ex:nora a ex:Staff }`, "update");
+  await page.locator('[data-tool="forms"]').click();
+  await checkNothingLeft(panel, "Nora K");
+  await ask(page, 'ex:nora ex:name "Nora"', true);
+});
+
+test("a replaced part leaves its city behind only after confirmation", async ({ page }) => {
+  const panel = await openForm(page, "nora");
+  const city = panel.getByRole("textbox", { name: "City" });
+  await city.fill("Leeds");
+  await nameOf(panel).fill("Nora K");
+  await runInEditor(page, `${PREFIXES} DELETE WHERE { ex:nora ex:address ?a } ;
+    INSERT DATA { ex:nora ex:address ex:new . ex:new ex:city "Paris" }`, "update");
+  await page.locator('[data-tool="forms"]').click();
+  const question = panel.locator("[data-form-conflict]");
+  const carry = question.locator("[data-form-keep-edits]");
+  await carry.press("Enter");
+  await expect(question.getByRole("list")).toContainText('City "Leeds"');
+  await expect(question).toHaveAttribute("role", "alert");
+  await expect(city).toHaveValue("Leeds");
+  await expect(carry).toHaveText("Carry over the rest");
+  await expect(carry).toBeFocused();
+  await carry.press("Enter");
+  await expect(question).toHaveCount(0);
+  await expect(city).toHaveValue("Paris");
+  await expect(nameOf(panel)).toHaveValue("Nora K");
+  await panel.locator("[data-form-commit]").click();
+  await expect(panel.locator('[data-form-notice="done"]')).toBeVisible();
+  await ask(page, 'ex:nora ex:name "Nora K" ; ex:address [ ex:city "Paris" ]', true);
+  await ask(page, '?a ex:city "Leeds"', false);
 });
 
 test("a working copy survives a reload, asserts nothing, and is applied or deleted", async ({ page }) => {

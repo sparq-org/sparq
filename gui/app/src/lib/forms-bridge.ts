@@ -127,7 +127,7 @@ export async function deriveForm(
 }
 
 /** Review against the snapshot used for derivation. */
-export type WasmReviewForm = (requestJson: string, data: string) => string | null;
+export type WasmReviewForm = (requestJson: string, data: string) => string | null | Promise<string>;
 
 export interface ReviewFormRequest {
   /** The workspace as N-Quads. Only sent to the desktop host; the web host checks it against its cache. */
@@ -170,7 +170,7 @@ export async function reviewFormWith(
     ? await adapters.desktopReview(
         JSON.stringify({ ...request, data: req.data, format: "nquads" }),
       )
-    : adapters.webReview(JSON.stringify(request), req.data);
+    : await adapters.webReview(JSON.stringify(request), req.data);
   if (json === null) throw new FormsBridgeUnavailableError();
   return parseFormReview(json);
 }

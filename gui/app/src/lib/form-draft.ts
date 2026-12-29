@@ -67,6 +67,7 @@ export interface FormReview {
   outside: ChangeSet;
   update?: string;
   refusals?: FormRefusal[];
+  unavailable?: { label: string; value?: string }[];
   notes?: string[];
   guard?: {
     passes: boolean;

@@ -23,7 +23,7 @@ async function loadForms(): Promise<Constructor> {
   }
 }
 
-/** One tool owns one parsed snapshot. Only a derivation can replace it. */
+/** One tool owns one parsed snapshot. A review can recover it after a trap. */
 export function createFormCache(load = loadForms) {
   let loading: Promise<Constructor> | undefined;
   let current: { data: string; format: string; workspace: Workspace } | undefined;
@@ -54,23 +54,30 @@ export function createFormCache(load = loadForms) {
     }
   }
 
+  async function open(data: string, format: string, run: (workspace: Workspace) => string) {
+    const ticket = ++generation;
+    if (current?.data !== data || current.format !== format) release();
+    loading ??= load().catch((cause) => {
+      loading = undefined;
+      throw cause;
+    });
+    const FormWorkspace = await loading;
+    if (ticket !== generation) throw new Error("Form request superseded.");
+    return invoke(() => {
+      current ??= { data, format, workspace: new FormWorkspace(data, format) };
+      return run(current.workspace);
+    });
+  }
+
   return {
-    async derive(data: string, shapes: string, focus: string, format: string, options: string) {
-      const ticket = ++generation;
-      if (current?.data !== data || current.format !== format) release();
-      loading ??= load().catch((cause) => {
-        loading = undefined;
-        throw cause;
-      });
-      const FormWorkspace = await loading;
-      if (ticket !== generation) throw new Error("Form request superseded.");
-      return invoke(() => {
-        current ??= { data, format, workspace: new FormWorkspace(data, format) };
-        return current.workspace.deriveForm(focus, options, shapes === data ? undefined : shapes);
-      });
+    derive(data: string, shapes: string, focus: string, format: string, options: string) {
+      return open(data, format, (workspace) =>
+        workspace.deriveForm(focus, options, shapes === data ? undefined : shapes));
     },
     review(request: string, data: string) {
-      if (!current || current.data !== data) throw new Error("The form workspace changed.");
+      // Reviews use the workspace N-Quads for both data and shapes.
+      if (!current) return open(data, "nquads", (workspace) => workspace.reviewForm(request));
+      if (current.data !== data) throw new Error("The form workspace changed.");
       const { workspace } = current;
       return invoke(() => workspace.reviewForm(request));
     },

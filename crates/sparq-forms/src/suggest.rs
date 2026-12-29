@@ -79,7 +79,7 @@ impl<'a> Suggester<'a> {
         model: &'a ShapesModel,
         form: &FormDescription,
     ) -> Self {
-        let mut composite = Composite::new();
+        let mut composite = Composite::default();
         composite_fields(form, &mut composite);
         let mut read_only = std::collections::HashSet::new();
         read_only_fields(form, &mut read_only);
@@ -130,14 +130,16 @@ impl<'a> Suggester<'a> {
             }
             let mut changes = changes.effective(&self.data);
             // The preview shows what applying it deletes, also the parts of a value.
-            let (parts, _) = cascade(
+            let Ok((parts, _)) = cascade(
                 focus,
                 &changes,
                 &self.composite,
                 &self.data,
                 &self.shapes,
                 self.model,
-            );
+            ) else {
+                break;
+            };
             changes.removed.extend(parts);
             if changes.is_empty() || changes.len() > MAX_SUGGESTION_CHANGES {
                 continue;

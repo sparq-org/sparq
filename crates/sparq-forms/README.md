@@ -92,8 +92,8 @@ Without `review`, requesting `"validate": true` is an error.
 - **Review and commit** — `review` validates an edited form on a copy-on-write
   overlay and returns the one SPARQL update that makes exactly the reviewed
   changes, with explicit refusals for what cannot be written. Guard mode blocks
-  only violations the edit adds; `dash:composite` parts are deleted with their
-  whole; an edit of data that changed since is reported as stale, or rebased.
+  only new violations. Composite deletion spares sub-forms still in use. A rebase
+  omits edits to missing fields and lists them in `review.unavailable`.
 - **Standalone changes** — `review_changes` checks a `ChangeSet` against the current form.
   Unknown display labels create new nodes. A missing removal makes the edit stale.
   `review_changes_with_optional_guard` takes a query budget and reports an incomplete
