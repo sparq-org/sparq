@@ -1,5 +1,8 @@
 //! Field-native member. All primitive operations reuse `sparq-zk`.
-use crate::{comparison_key, Error, Fr, KEY_BYTES};
+use crate::{
+    canonical::{canonical_config, canonical_document, check_configuration, check_document},
+    comparison_key, Error, Fr, CANONICALIZATION_LIMITS, KEY_BYTES,
+};
 use ark_ff::{BigInteger, PrimeField};
 use oxrdf::{GraphName, Quad, Term};
 use sha2::{Digest, Sha256, Sha512};
@@ -72,9 +75,16 @@ pub fn issue_deterministic(
     key: &sig::SecretKey,
     salt_seed: &[u8; 32],
 ) -> Result<Credential, Error> {
-    let document = sparq_canon::canonicalize_nquads(document)
-        .map_err(|_| Error("document canonicalization rejected"))?;
-    let proof_config = crate::canonical_config(proof_config, SCHNORR_POSEIDON2_MERKLE_2026)?;
+    let (document, _) = canonical_document(
+        document,
+        SCHNORR_POSEIDON2_MERKLE_2026,
+        &CANONICALIZATION_LIMITS,
+    )?;
+    let proof_config = canonical_config(
+        proof_config,
+        SCHNORR_POSEIDON2_MERKLE_2026,
+        &CANONICALIZATION_LIMITS,
+    )?;
     let (x, y) = key
         .public_key()
         .coords()
@@ -306,7 +316,8 @@ pub struct Credential {
 }
 
 /// Issue after RDFC-1.0 canonicalization. The signer is the existing Baby Jubjub
-/// signer; the caller supplies the private field salt.
+/// signer; the caller supplies the private field salt. `proof_config` must have
+/// exactly the members of [`crate::configuration`]; verification checks them again.
 pub fn issue(
     document: &str,
     proof_config: &str,
@@ -345,19 +356,13 @@ pub(crate) fn prepare(
     suite: &str,
     salt: Fr,
 ) -> Result<Prepared, Error> {
-    let document = sparq_canon::canonicalize_nquads(document)
-        .map_err(|_| Error("document canonicalization rejected"))?;
-    let proof_config = crate::canonical_config(proof_config, suite)?;
-    let mut rows = Vec::new();
-    for (q, line) in oxttl::NQuadsParser::new()
-        .for_slice(document.as_bytes())
+    let (document, quads) = canonical_document(document, suite, &CANONICALIZATION_LIMITS)?;
+    let proof_config = canonical_config(proof_config, suite, &CANONICALIZATION_LIMITS)?;
+    let mut rows = quads
+        .iter()
         .zip(document.lines())
-    {
-        rows.push((
-            quad_hash(&q.map_err(|_| Error("quad parsing rejected"))?)?,
-            line,
-        ));
-    }
+        .map(|(quad, line)| Ok((quad_hash(quad)?, line)))
+        .collect::<Result<Vec<_>, Error>>()?;
     rows.sort_unstable_by_key(|(q, _)| q.into_bigint());
     let count = u32::try_from(rows.len()).map_err(|_| Error("quad count exceeds member range"))?;
     let root = root(&rows.iter().map(|(q, _)| *q).collect::<Vec<_>>(), salt)?;
@@ -379,20 +384,10 @@ pub(crate) fn check_tree(
     count: u32,
     tree_root: Fr,
 ) -> Result<[u8; 32], Error> {
-    let canonical_config = crate::canonical_config(proof_config, suite)?;
-    if canonical_config != proof_config {
-        return Err(Error("configuration is not canonical"));
-    }
-    let canonical = sparq_canon::canonicalize_nquads(document)
-        .map_err(|_| Error("document canonicalization rejected"))?;
-    let mut original = document.lines().collect::<Vec<_>>();
-    original.sort_unstable();
-    if original.join("\n") + "\n" != canonical {
-        return Err(Error("document is not canonical"));
-    }
-    let qs = oxttl::NQuadsParser::new()
-        .for_slice(document.as_bytes())
-        .map(|q| quad_hash(&q.map_err(|_| Error("quad parsing rejected"))?))
+    check_configuration(proof_config, suite, &CANONICALIZATION_LIMITS)?;
+    let qs = check_document(document, suite, &CANONICALIZATION_LIMITS)?
+        .iter()
+        .map(quad_hash)
         .collect::<Result<Vec<_>, _>>()?;
     if qs.len() != count as usize || root(&qs, salt)? != tree_root {
         return Err(Error("count or root differs"));
