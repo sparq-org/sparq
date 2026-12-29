@@ -105,6 +105,21 @@ fn reserved_iri_in_from_named_is_absent_graph_stays_usable() {
     assert_eq!(s.query_as(&alice(), Mode::Read, &with_reserved).unwrap().rows.len(), 599);
 }
 
+#[test]
+fn union_with_empty_graph_pattern_requires_a_readable_named_graph() {
+    let s = small_store();
+    for (name, readable) in [
+        (N1, true),
+        (SECRET, false),
+        ("https://pod.ex/absent", false),
+    ] {
+        let q = format!(
+            "ASK FROM <{UNION_DEFAULT_GRAPH_IRI}> FROM NAMED <{name}> {{ GRAPH <{name}> {{ }} }}"
+        );
+        assert_eq!(s.ask_as(&alice(), Mode::Read, &q).unwrap(), readable, "{q}");
+    }
+}
+
 /// The reserved IRI is a signal, never a graph name: even under the opt-in, `GRAPH ?g` never
 /// binds it, and it never appears in results.
 #[test]

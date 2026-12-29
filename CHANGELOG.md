@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **sparq-solid** keeps the full readable union as the default graph when a query
+  opts in alongside other dataset clauses. `FROM NAMED` limits only `GRAPH`
+  patterns. Even `GRAPH <g> { }` requires read access to `g` with the opt-in.
+  The union is visible to `EXISTS` in `BIND`, `ORDER BY` and aggregates, except
+  when its pattern has a blank node or a path sequence, which is a parse error.
+  With multiple variable `GRAPH` patterns the opt-in rewrite rejects more than
+  65,536 entries across their filters, counting each distinct non-reserved
+  `FROM NAMED` name once per pattern. With `legacy-union-default-graph`,
+  `PodStore` leaves the IRI uninterpreted.
+
 ## [0.1.10] - 2026-12-28
 
 A patch release that limits what untrusted RDF, SPARQL, SHACL, N3 and geometry input can
@@ -70,11 +82,6 @@ and every registry and release artifact. crates.io publication still waits on th
   the original pairing allowance remains independently enforced.
 
 ### Fixed
-
-- **sparq-solid:** a query that combines the union default graph IRI with other
-  dataset clauses keeps the union of all readable graphs as its default graph.
-  Another `FROM` adds nothing, and `FROM NAMED` limits only `GRAPH` patterns.
-  The union is also visible to `EXISTS` in `BIND`, `ORDER BY` and aggregates.
 
 - **sparq-server:** code-built configurations that set only the existing trust
   pair limit retain its legacy signature/pair meaning. Explicit combined limits

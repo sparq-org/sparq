@@ -566,7 +566,8 @@ by Notes fails with `precondition_failed`. Notes then reads the resource again a
   exception. In a `FROM` clause, alone or with others, it #strong[MUST] make the default graph the
   union of all resources that the caller may read. If the query has no `FROM NAMED` clause, its named
   graphs #strong[MUST] then remain all of these resources, so `GRAPH` still works. In a `FROM NAMED`
-  clause the union IRI names nothing.
+  clause the server #strong[MUST] treat the union IRI as absent: it names no graph, and a query that
+  names only this IRI there is evaluated as if it had no `FROM NAMED` clause.
 ]
 
 #req("QUERY-2", "Partial")[

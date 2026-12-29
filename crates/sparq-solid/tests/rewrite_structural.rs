@@ -10,7 +10,8 @@
 //! not vacuous line-touchers.
 
 use oxrdf::NamedNode;
-use sparq_solid::{rewrite_for, wrap_for_view};
+use sparq_solid::{rewrite_for, wrap_for_view, wrap_for_view_opt_in, UNION_DEFAULT_GRAPH_IRI};
+use std::fmt::Write;
 
 const G: &str = "https://pod.ex/notes/n1.ttl";
 
@@ -247,6 +248,78 @@ fn rewrite_for_drops_default_graph_clause() {
         "fails closed: {out}"
     );
     assert_reparses(&out);
+}
+
+// The explicit opt-in API interprets the IRI even on a legacy PodStore build.
+fn union_query(names: impl IntoIterator<Item = usize>, body: &str) -> String {
+    let mut q = format!("ASK FROM <{UNION_DEFAULT_GRAPH_IRI}>");
+    for i in names {
+        write!(q, " FROM NAMED <urn:g{i}>").unwrap();
+    }
+    write!(q, " WHERE {{ {body} }}").unwrap();
+    q
+}
+
+#[test]
+fn union_filters_keep_first_occurrences_and_allow_exactly_65536_entries() {
+    let q = union_query([2, 1, 2, 0, 1], "GRAPH ?g {}");
+    let out = wrap_for_view_opt_in(&q).unwrap();
+    assert!(out.contains("IN (<urn:g2>, <urn:g1>, <urn:g0>)"), "{out}");
+
+    let q = union_query((0..2048).chain([0, 1]), &"GRAPH ?g {} ".repeat(32));
+    let out = wrap_for_view_opt_in(&q).unwrap();
+    assert_eq!(out.matches("<urn:g").count(), 65_536);
+}
+
+#[test]
+fn union_rejects_one_entry_above_the_limit() {
+    let q = union_query([0], &"GRAPH ?g {} ".repeat(65_537));
+    assert_eq!(
+        wrap_for_view_opt_in(&q).err().as_deref(),
+        Some("FROM NAMED expansion exceeds limit 65536 (distinct names=1, variable GRAPH patterns=65537)")
+    );
+}
+
+#[test]
+fn union_counts_graph_patterns_in_exists_and_subqueries() {
+    let q = union_query(
+        0..32_769,
+        "{ SELECT ?g WHERE { GRAPH ?g {} } } FILTER EXISTS { GRAPH ?h {} }",
+    );
+    assert_eq!(
+        wrap_for_view_opt_in(&q).err().as_deref(),
+        Some("FROM NAMED expansion exceeds limit 65536 (distinct names=32769, variable GRAPH patterns=2)")
+    );
+}
+
+#[test]
+fn union_allows_one_variable_graph_with_more_than_65536_names() {
+    let q = union_query(0..65_537, "GRAPH ?g {}");
+    let out = wrap_for_view_opt_in(&q).unwrap();
+    assert_eq!(out.matches("<urn:g").count(), 65_537);
+}
+
+#[test]
+fn union_fixed_graphs_do_not_copy_the_list() {
+    let q = union_query(
+        0..2048,
+        &"GRAPH <urn:g1> {} GRAPH <urn:other> {} ".repeat(64),
+    );
+    let out = wrap_for_view_opt_in(&q).unwrap();
+    assert!(out.len() < q.len());
+    assert_eq!(out.matches("FILTER(").count(), 64);
+    assert_eq!(out.matches("false").count(), 64);
+    assert_reparses(&out);
+}
+
+#[test]
+fn reserved_name_alone_restricts_no_graph_pattern() {
+    for from in [String::new(), format!("FROM <{UNION_DEFAULT_GRAPH_IRI}>")] {
+        let q = format!("ASK {from} FROM NAMED <{UNION_DEFAULT_GRAPH_IRI}> {{ GRAPH ?g {{ ?s ?p ?o }} }}");
+        let out = wrap_for_view_opt_in(&q).unwrap();
+        assert!(!out.contains("FROM") && !out.contains("FILTER"), "{out}");
+        assert_reparses(&out);
+    }
 }
 
 /// The graph-variable prefix lengthens until it cannot collide with ANY user variable —
