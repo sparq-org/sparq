@@ -6,12 +6,15 @@
 //! N-Triples runs through sparq-core's line parser on complete lines; the unfinished last
 //! line is carried over. Between two pushes the loader holds that unfinished token or line,
 //! at most three bytes of a split UTF-8 character, and the parsed terms and triples.
+//!
+//! Every format refuses triple terms nested more than 128 deep, as the N-Triples parser does.
 
 use std::collections::HashMap;
 
 use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term};
 use sparq_core::dict::{Dict, Id};
 use sparq_core::Graph;
+use sparq_jsonld::rdf_text::{TripleTermNesting, NESTS_TOO_DEEPLY};
 use wasm_bindgen::prelude::*;
 
 use crate::Store;
@@ -25,7 +28,8 @@ use crate::Store;
 /// ```
 ///
 /// A chunk may end anywhere, also inside a token or a UTF-8 character: the store is the one
-/// `Store.load` builds from the whole document.
+/// `Store.load` builds from the whole document. Triple terms may nest 128 deep. `Store.load`
+/// may refuse other nesting in Turtle, such as that of collections, where this does not.
 #[wasm_bindgen]
 pub struct StoreLoader {
     state: State,
@@ -112,6 +116,8 @@ impl StoreLoader {
 /// The state of one document being loaded.
 struct Ingest {
     parser: Parser,
+    /// Not used for N-Triples, whose parser has the limit itself.
+    nesting: TripleTermNesting,
     /// The first bytes of a UTF-8 character that the last chunk cut off.
     partial_char: Vec<u8>,
     /// Bytes of the document handed to the parser so far.
@@ -159,6 +165,7 @@ impl Ingest {
         };
         Ok(Ingest {
             parser,
+            nesting: TripleTermNesting::default(),
             partial_char: Vec::new(),
             parsed: 0,
             graphs: Graphs::new(dataset),
@@ -187,7 +194,20 @@ impl Ingest {
             text = text.strip_prefix("\u{feff}".as_bytes()).unwrap_or(text);
         }
         self.parsed += complete;
-        self.parse(text)
+        if matches!(self.parser, Parser::NTriples(_)) {
+            return self.parse(text);
+        }
+        match self.nesting.advance(text) {
+            Ok(()) => self.parse(text),
+            Err(at) => {
+                // A syntax error before the limit is reported first, wherever the chunks end.
+                self.parse(&text[..at])?;
+                Err(format!(
+                    "{NESTS_TOO_DEEPLY}, at byte {}",
+                    self.parsed - text.len() + at
+                ))
+            }
+        }
     }
 
     /// Feeds valid UTF-8 to the parser and takes the statements it completes.
@@ -560,6 +580,41 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.ends_with("invalid byte at 2"), "{error}");
+    }
+
+    #[test]
+    fn deep_triple_terms_are_refused_wherever_the_chunks_end() {
+        let ok = "<http://ex/a> <http://ex/p> \"<<( \\\" <<(\" . # <<(\n";
+        let open = "<<( <http://ex/a> <http://ex/p> ";
+        let nested = |n: usize| {
+            let (open, close) = (open.repeat(n), " )>>".repeat(n));
+            format!("{ok}<http://ex/a> <http://ex/p> {open}_:b{close} .\n")
+        };
+        for format in ["turtle", "trig", "nquads", "ntriples"] {
+            let (accepted, refused) = (nested(128).repeat(2), nested(129));
+            let whole = Store {
+                graph: Graph::load_str(&accepted, format).unwrap(),
+            };
+            for size in [1, 2, 3, 7, 64, 1 << 20] {
+                let load = |doc: &str| load(doc.as_bytes().chunks(size), format, None, false);
+                let got = load(&accepted).unwrap();
+                assert_eq!(got.size(), whole.size(), "{format} {size}");
+                let error = load(&refused).err().unwrap();
+                if format == "ntriples" {
+                    assert!(error.contains("more than 128 levels deep"), "{error}");
+                } else {
+                    let at = nested(129).rfind(open).unwrap() + 1;
+                    assert_eq!(error, format!("{NESTS_TOO_DEEPLY}, at byte {at}"));
+                }
+                // Far past the limit, where a parser that went on would exhaust the stack.
+                assert!(load(&nested(100_000)).is_err(), "{format} {size}");
+                if format != "ntriples" {
+                    let malformed = load(&format!("{ok}<http://ex/a> ] {}", nested(200)));
+                    let malformed = malformed.err().unwrap();
+                    assert!(!malformed.contains("deep"), "{format} {size}: {malformed}");
+                }
+            }
+        }
     }
 
     #[test]

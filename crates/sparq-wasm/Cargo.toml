@@ -76,8 +76,9 @@ sparq-policy = { path = "../sparq-policy", default-features = false, optional = 
 # a name to link against. Not in the wasm-deps-guard forbidden set. OPTIONAL, so the lean
 # default bundle links none of it.
 oxjsonld = { workspace = true, optional = true }
-# Only for its iterative nesting check on the document and on each host-supplied context
-# (already in the graph: sparq-core's `jsonld` feature links it for the same check).
+# Only for its iterative nesting checks: on the document and each host-supplied context of
+# `jsonld-contexts` (already in the graph: sparq-core's `jsonld` feature links it for the same
+# check), and on the triple terms of a document that `stream-ingest` parses.
 sparq-jsonld = { path = "../sparq-jsonld", version = "0.1.10", optional = true, default-features = false }
 
 # #3083: the push parsers behind `stream-ingest`. sparq-core already links the same
@@ -219,7 +220,7 @@ compact = []
 # #3083: the `StoreLoader` class, which parses a document from byte chunks as they arrive.
 # OFF by default, so the lean bundle is byte-identical; the published bundle (js
 # `build:wasm`) turns it on.
-stream-ingest = ["dep:oxttl"]
+stream-ingest = ["dep:oxttl", "dep:sparq-jsonld"]
 
 [dev-dependencies]
 # sq-9qz6 pt2 — headless wasm test harness. Exercises the #[wasm_bindgen]
