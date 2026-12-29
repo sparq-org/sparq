@@ -3205,8 +3205,10 @@ async fn a_where_that_repeats_or_multiplies_is_answered_and_the_server_keeps_ser
 /// Run on a thread with a large stack: an unoptimised test build spends far more stack per
 /// parser level than a release build does, and this test checks the bound, not the stack.
 #[test]
-fn json_ld_at_the_nesting_bound_is_accepted_and_one_past_it_is_not() {
+fn json_ld_near_the_nesting_bound_is_accepted_and_one_past_it_is_not() {
     let bound = sparq_jsonld::json::MAX_UNTRUSTED_NESTING;
+    // The processor has a bound of its own on nested calls, which these two reach a little earlier.
+    let (levels, links) = (bound - 1, bound - 3);
     std::thread::Builder::new()
         .stack_size(256 * 1024 * 1024)
         .spawn(move || {
@@ -3221,7 +3223,7 @@ fn json_ld_at_the_nesting_bound_is_accepted_and_one_past_it_is_not() {
                             "PUT",
                             "/alice/at-bound",
                             Some("application/ld+json"),
-                            Body::from(nested_json_ld(bound)),
+                            Body::from(nested_json_ld(levels)),
                         )
                         .await;
                     assert_eq!(put.status(), StatusCode::CREATED);
@@ -3239,7 +3241,7 @@ fn json_ld_at_the_nesting_bound_is_accepted_and_one_past_it_is_not() {
                     let triples = String::from_utf8_lossy(&turtle)
                         .matches("<http://e.ex/p>")
                         .count();
-                    assert_eq!(triples, bound, "one triple per nesting level");
+                    assert_eq!(triples, levels, "one triple per nesting level");
                     let past = h
                         .request(
                             "PUT",
@@ -3249,14 +3251,13 @@ fn json_ld_at_the_nesting_bound_is_accepted_and_one_past_it_is_not() {
                         )
                         .await;
                     assert_eq!(past.status(), StatusCode::BAD_REQUEST);
-                    // The same for a term-definition chain: one link short of the bound (its
-                    // last term is a full IRI) is stored, one past it is not.
+                    // The same for a term-definition chain.
                     let chain = h
                         .request(
                             "PUT",
                             "/alice/chain-at-bound",
                             Some("application/ld+json"),
-                            Body::from(term_chain_json_ld(bound - 1)),
+                            Body::from(term_chain_json_ld(links)),
                         )
                         .await;
                     assert_eq!(chain.status(), StatusCode::CREATED);

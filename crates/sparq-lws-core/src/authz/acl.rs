@@ -2,7 +2,7 @@
 //! Web Access Control rule-matching: turn a parsed `.acl` graph into the set of [`AccessMode`]s
 //! granted to a requester for a given resource + inheritance scope.
 //!
-//! The ACL document is parsed via `oxttl`/`oxjsonld` into `oxrdf::Triple`s (the house rule — NEVER
+//! The ACL document is parsed via `oxttl`/`sparq-jsonld` into `oxrdf::Triple`s (the house rule — NEVER
 //! hand-parse/concat ACL by string) and matched here against the `acl:` vocabulary. This is the
 //! semantic port of prod-solid-server `src/authz/acl.ts`.
 //!
