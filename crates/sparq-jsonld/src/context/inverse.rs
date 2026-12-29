@@ -143,8 +143,12 @@ impl ActiveContext {
 
             // §4.3 step 4.5 ("@any"): record this term as an unconstrained
             // fallback — first-write-wins (shortest/lexicographic guarantee
-            // comes from the sort above).
-            tl_map.any.entry("@none".to_string()).or_insert_with(|| term.to_string());
+            // comes from the sort above). Only an empty list looks here. The specification
+            // records every term, but a reverse property cannot hold a list, and under a
+            // `@json` term the list would read back as a JSON literal.
+            if !term_def.reverse && term_def.type_mapping.as_deref() != Some("@json") {
+                tl_map.any.entry("@none".to_string()).or_insert_with(|| term.to_string());
+            }
 
             if term_def.reverse {
                 // §4.3 step 4.6: reverse property — store in type map under
@@ -278,7 +282,7 @@ pub(crate) fn select_term(
     containers: &[&str],
     type_language: &str,
     preferred_values: &[&str],
-    in_language_map: impl Fn(&str) -> bool,
+    fits: impl Fn(&str, &str) -> bool,
 ) -> Option<String> {
     let container_map = inverse.inner.get(iri)?;
     // §7.2 step 3: iterate containers, then preferred values within each.
@@ -296,7 +300,7 @@ pub(crate) fn select_term(
         // §7.2 step 3.6: check each preferred value in order.
         for pv in preferred_values {
             if let Some(term) = value_map.get(*pv) {
-                if !container.starts_with("@language") || in_language_map(term) {
+                if fits(term, container) {
                     return Some(term.clone());
                 }
             }
@@ -309,6 +313,72 @@ pub(crate) fn select_term(
 // ---------------------------------------------------------------------------
 // §7.1 IRI Compaction
 // ---------------------------------------------------------------------------
+
+/// Whether a JSON literal, or a list of them, reads back unchanged from under the `@json`
+/// term `def`. Expansion takes the term's whole value as one JSON literal, so the term has
+/// no place for an `@index`, for a list object, or for a list of any other length than one.
+/// A map container changes nothing in that, but some processors read an object under it as a
+/// map, so a literal that is an object takes another term, or the full IRI.
+fn json_term_fits(def: &TermDefinition, value: &Json) -> bool {
+    let container = |c: &str| def.container.iter().any(|m| m == c);
+    let map = ["@index", "@id", "@type", "@language"].into_iter().any(container);
+    match value.get("@list") {
+        Some(Json::Arr(items)) => {
+            container("@list")
+                && value.get("@index").is_none()
+                && matches!(items.as_slice(), [item] if item.get("@index").is_none())
+        }
+        Some(_) => false,
+        None => {
+            value.get("@index").is_none()
+                && value.get("@value").is_some_and(|v| !(map && matches!(v, Json::Obj(_))))
+        }
+    }
+}
+
+/// Whether `value`, an expanded value or an empty array, reads back from under the term `def`.
+/// Term Selection answers this for the terms it offers, but the full IRI that it falls back to
+/// can itself be a term.
+pub(crate) fn term_holds(ctx: &ActiveContext, def: &TermDefinition, value: &Json) -> bool {
+    let has = |c: &str| def.container.iter().any(|m| m == c);
+    let json = def.type_mapping.as_deref() == Some("@json");
+    let is_literal = |v: &Json| v.get("@type").and_then(Json::as_str) == Some("@json");
+    if has("@list") {
+        let Some(Json::Arr(items)) = value.get("@list") else { return false };
+        let literal = items.first().is_some_and(is_literal) && json_term_fits(def, value);
+        return value.get("@index").is_none() && (!json || literal);
+    }
+    if matches!(value, Json::Arr(_)) {
+        return !json;
+    }
+    if json {
+        return !has("@graph") && is_literal(value) && value.get("@index").is_none();
+    }
+    if has("@graph") {
+        // A lone scalar would read back from a map of graphs, but not beside a graph.
+        return is_graph_object_shape(value);
+    }
+    if has("@language") {
+        // The entries of a language map are strings, which get the term's direction.
+        let direction = value.get("@direction").and_then(Json::as_str);
+        return matches!(value.get("@value"), Some(Json::Str(_)))
+            && value.get("@type").is_none()
+            && value.get("@index").is_none()
+            && entry_direction(ctx, Some(def)) == direction;
+    }
+    // A type map reads a value object's `@type` as that of a node.
+    !(has("@type") && value.get("@value").is_some() && value.get("@type").is_some())
+}
+
+/// The `@direction` that the entries of a language map under the term `def` read back with.
+fn entry_direction(ctx: &ActiveContext, def: Option<&TermDefinition>) -> Option<&'static str> {
+    let direction = match def.map(|d| &d.direction) {
+        Some(Override::Set(dir)) => Some(*dir),
+        Some(Override::Null) => None,
+        Some(Override::Unset) | None => ctx.default_base_direction,
+    };
+    direction.map(|dir| dir.as_str())
+}
 
 /// True iff `j` has the **graph object** shape: a map with `@graph` whose other
 /// entries are at most `@id`, `@index`, and `@context`. Used by the container-
@@ -640,16 +710,18 @@ pub(crate) fn try_compact_iri(
         // the term's own or the default one. The REC does not check this and changes the value;
         // here such a value takes another term, or the full IRI.
         let direction = value.and_then(|v| v.get("@direction")).and_then(Json::as_str);
-        let keeps_direction = |term: &str| {
-            let of_term = match ctx.term_definition(term).map(|d| &d.direction) {
-                Some(Override::Set(dir)) => Some(*dir),
-                Some(Override::Null) => None,
-                Some(Override::Unset) | None => ctx.default_base_direction,
-            };
-            of_term.map(|dir| dir.as_str()) == direction
+        // Likewise a `@json` term reads whatever is under it as one JSON literal.
+        let fits = |term: &str, container: &str| {
+            let def = ctx.term_definition(term);
+            if let (Some(def), Some(value)) = (def, value) {
+                if def.type_mapping.as_deref() == Some("@json") && !json_term_fits(def, value) {
+                    return false;
+                }
+            }
+            !container.starts_with("@language") || entry_direction(ctx, def) == direction
         };
         let selected =
-            select_term(inverse, iri, &containers, type_language, &pvs, keeps_direction);
+            select_term(inverse, iri, &containers, type_language, &pvs, fits);
         if let Some(term) = selected {
             return Ok(term);
         }
@@ -1162,7 +1234,7 @@ mod tests {
             &["@none"],
             "@language",
             &["en", "@none"],
-            |_| true,
+            |_, _| true,
         );
         assert_eq!(result.as_deref(), Some("en_label"), "specific language term preferred");
 
@@ -1174,7 +1246,7 @@ mod tests {
             &["@none"],
             "@language",
             &["fr", "@none"],
-            |_| true,
+            |_, _| true,
         );
         assert_eq!(result2.as_deref(), Some("any_label"), "@none fallback");
     }
@@ -1183,7 +1255,7 @@ mod tests {
     #[test]
     fn select_term_no_match_returns_none() {
         let inv = InverseContext::default();
-        assert!(select_term(&inv, "http://ex/unknown", &["@none"], "@language", &["@none"], |_| true)
+        assert!(select_term(&inv, "http://ex/unknown", &["@none"], "@language", &["@none"], |_, _| true)
             .is_none());
     }
 
@@ -1202,7 +1274,7 @@ mod tests {
             &["@set", "@none"],
             "@reverse",
             &["@reverse", "@none"],
-            |_| true,
+            |_, _| true,
         );
         assert_eq!(
             result.as_deref(),

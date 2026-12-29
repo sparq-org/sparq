@@ -63,7 +63,11 @@
 //! cargo run -p sparq-jsonld --release --example jsonld_conformance             # full scoreboard
 //! cargo run -p sparq-jsonld --release --example jsonld_conformance -- --json   # machine-readable only
 //! cargo run -p sparq-jsonld --release --example jsonld_conformance -- --smoke  # pinned smoke subset
+//! cargo run -p sparq-jsonld --release --example jsonld_conformance -- --dump cases.jsonl
 //! ```
+//!
+//! `--dump <file>` scores nothing: it writes sparq's compacted and framed output over the
+//! suites, one case per line, for `tests/pyld/compare.py` to read back with pyld.
 //!
 //! `--smoke` runs the FIRST [`SMOKE_N`] manifest entries of every operation
 //! (deterministic at the suite pin) and asserts the EXACT pinned
@@ -80,8 +84,10 @@ use sparq_jsonld::frame::{frame as jsonld_frame, FrameOptions};
 use sparq_jsonld::from_rdf::{from_rdf, FromRdfOptions, RdfQuad, RdfTerm};
 use sparq_jsonld::{
     compact::compact as jsonld_compact, expand as jsonld_expand, flatten as jsonld_flatten,
+    flatten::flatten_with_context as jsonld_flatten_with_context,
     FsLoader, Json, JsonLdError, JsonLdOptions, NoopLoader, ProcessingMode, RdfDirection,
 };
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -364,6 +370,33 @@ fn doc_base(e: &Entry) -> String {
     e.base_override
         .clone()
         .unwrap_or_else(|| format!("{}{}", SUITE_BASE, e.input))
+}
+
+fn compact_options(e: &Entry) -> JsonLdOptions {
+    let mut opts = JsonLdOptions::default();
+    opts.base = Some(doc_base(e));
+    opts.processing_mode = processing_mode(e);
+    if let Some(ca) = e.compact_arrays {
+        opts.compact_arrays = ca;
+    }
+    if let Some(cr) = e.compact_to_relative {
+        opts.compact_to_relative = cr;
+    }
+    opts
+}
+
+fn frame_options(e: &Entry) -> (JsonLdOptions, FrameOptions) {
+    let mut opts = JsonLdOptions::default();
+    opts.base = Some(
+        e.base_override
+            .clone()
+            .unwrap_or_else(|| format!("{}{}", FRAME_SUITE_BASE, e.input)),
+    );
+    opts.processing_mode = processing_mode(e);
+    opts.ordered = e.ordered.unwrap_or(false);
+    let mut fopts = FrameOptions::default();
+    fopts.omit_graph = e.omit_graph;
+    (opts, fopts)
 }
 
 fn read_json(root: &Path, rel: &str) -> Result<Json, String> {
@@ -673,15 +706,7 @@ fn run_compact(root: &Path, entries: &[Entry]) -> Score {
                 continue;
             }
         };
-        let mut opts = JsonLdOptions::default();
-        opts.base = Some(doc_base(e));
-        opts.processing_mode = processing_mode(e);
-        if let Some(ca) = e.compact_arrays {
-            opts.compact_arrays = ca;
-        }
-        if let Some(cr) = e.compact_to_relative {
-            opts.compact_to_relative = cr;
-        }
+        let opts = compact_options(e);
         let outcome = jsonld_compact(&input, &ctx, &opts, &loader);
         if is_negative {
             check_expected_error(&mut s, e, outcome.as_ref().err());
@@ -758,16 +783,7 @@ fn run_frame(root: &Path, entries: &[Entry]) -> Score {
                 continue;
             }
         };
-        let mut opts = JsonLdOptions::default();
-        opts.base = Some(
-            e.base_override
-                .clone()
-                .unwrap_or_else(|| format!("{}{}", FRAME_SUITE_BASE, e.input)),
-        );
-        opts.processing_mode = processing_mode(e);
-        opts.ordered = e.ordered.unwrap_or(false);
-        let mut fopts = FrameOptions::default();
-        fopts.omit_graph = e.omit_graph;
+        let (opts, fopts) = frame_options(e);
         let framed = jsonld_frame(&input, &frame_doc, &opts, &fopts, &NoopLoader);
         if e.is_negative || e.expect_error_code.is_some() {
             let want = e.expect_error_code.as_deref().unwrap_or("");
@@ -872,6 +888,140 @@ fn compare_expected(s: &mut Score, root: &Path, e: &Entry, expect_rel: &str, got
     }
 }
 
+// ── Corpus dump for the pyld read-back lane (tests/pyld/compare.py) ─────────
+
+/// Writes one JSON line per document sparq compacts or frames: `output` is that document,
+/// `expanded` is sparq's own reading of it, and `base` / `mode` are the options a second
+/// processor needs to read it the same way.
+struct Dump<W: Write> {
+    out: W,
+    loader: FsLoader,
+    count: usize,
+}
+
+impl<W: Write> Dump<W> {
+    fn case(
+        &mut self,
+        id: &str,
+        opts: &JsonLdOptions,
+        output: Result<Json, JsonLdError>,
+    ) -> Result<(), String> {
+        let mut case = Json::obj();
+        case.set("id", Json::Str(id.to_string()));
+        case.set("base", Json::Str(opts.base.clone().unwrap_or_default()));
+        case.set("mode", Json::Str(opts.processing_mode.as_str().to_string()));
+        // An error becomes a line of its own, so a case cannot drop out unnoticed.
+        let expanded = output.and_then(|output| {
+            let mut opts = opts.clone();
+            opts.expand_context = None;
+            let expanded = jsonld_expand(&output, &opts, &self.loader);
+            case.set("output", output);
+            expanded
+        });
+        match expanded {
+            Ok(expanded) => case.set("expanded", expanded),
+            Err(why) => case.set("error", Json::Str(why.to_string())),
+        }
+        let mut line = String::new();
+        case.write(&mut line);
+        self.count += 1;
+        writeln!(self.out, "{line}").map_err(|e| e.to_string())
+    }
+}
+
+fn dump(api_root: &Path, frame_root: &Path, file: &str) -> Result<usize, String> {
+    let out = std::fs::File::create(file).map_err(|e| format!("create {file}: {e}"))?;
+    let mut dump = Dump {
+        out: std::io::BufWriter::new(out),
+        loader: FsLoader::new().map_prefix(SUITE_BASE, api_root),
+        count: 0,
+    };
+    let positive = |root: &Path, cat: &str| -> Result<Vec<Entry>, String> {
+        let mut entries = read_manifest(root, cat)?;
+        entries.retain(|e| !e.is_negative && e.expect_error_code.is_none());
+        Ok(entries)
+    };
+
+    // Each document with its own options. The compact and flatten manifests supply a
+    // context; the other inputs are compacted with their own.
+    let mut documents: Vec<(String, Json, String)> = Vec::new();
+    let mut contexts: Vec<(String, Json)> = Vec::new();
+    for cat in ["compact", "flatten", "expand", "toRdf"] {
+        for e in positive(api_root, cat)? {
+            let id = format!("{cat}{}", e.id);
+            let input = read_json(api_root, &e.input)?;
+            let mut opts = compact_options(&e);
+            if let Some(rel) = &e.expand_context_path {
+                opts.expand_context = Some(read_json(api_root, rel)?);
+            }
+            let context = match &e.context {
+                Some(rel) => read_json(api_root, rel)?,
+                None => {
+                    let mut own = Json::obj();
+                    own.set("@context", input.get("@context").cloned().unwrap_or_else(Json::obj));
+                    own
+                }
+            };
+            let output = if cat == "flatten" {
+                jsonld_flatten_with_context(&input, Some(&context), &opts, &dump.loader)
+            } else {
+                jsonld_compact(&input, &context, &opts, &dump.loader)
+            };
+            dump.case(&id, &opts, output)?;
+
+            if opts.processing_mode == ProcessingMode::JsonLd11 {
+                if cat == "compact" {
+                    contexts.push((id.clone(), context));
+                }
+                if let Ok(expanded) = jsonld_expand(&input, &opts, &dump.loader) {
+                    let mut text = String::new();
+                    expanded.write(&mut text);
+                    if !documents.iter().any(|(_, _, seen)| *seen == text) {
+                        documents.push((id, expanded, text));
+                    }
+                }
+            }
+        }
+    }
+    let frames = positive(frame_root, "frame")?;
+    for e in &frames {
+        let (opts, fopts) = frame_options(e);
+        let input = read_json(frame_root, &e.input)?;
+        let frame = read_json(frame_root, e.frame.as_deref().unwrap_or_default())?;
+        let framed = jsonld_frame(&input, &frame, &opts, &fopts, &NoopLoader);
+        dump.case(&format!("frame{}", e.id), &opts, framed)?;
+    }
+
+    // Every document with every context, and every framing input with every frame. These
+    // pairs have no expected output anywhere, and reach term selections that the suite's
+    // own pairs do not. A pair sparq refuses to combine has no output to read back.
+    let mut opts = JsonLdOptions::default();
+    opts.base = Some(SUITE_BASE.to_string());
+    for (document, expanded, _) in &documents {
+        for (context_id, context) in &contexts {
+            for (arrays, suffix) in [(true, ""), (false, " arrays")] {
+                opts.compact_arrays = arrays;
+                if let Ok(output) = jsonld_compact(expanded, context, &opts, &dump.loader) {
+                    dump.case(&format!("{document} {context_id}{suffix}"), &opts, Ok(output))?;
+                }
+            }
+        }
+    }
+    let mut opts = JsonLdOptions::default();
+    opts.base = Some(FRAME_SUITE_BASE.to_string());
+    for document in &frames {
+        let input = read_json(frame_root, &document.input)?;
+        for e in &frames {
+            let frame = read_json(frame_root, e.frame.as_deref().unwrap_or_default())?;
+            if let Ok(output) = jsonld_frame(&input, &frame, &opts, &FrameOptions::default(), &NoopLoader) {
+                dump.case(&format!("frame{} frame{}", document.id, e.id), &opts, Ok(output))?;
+            }
+        }
+    }
+    dump.out.flush().map_err(|e| e.to_string())?;
+    Ok(dump.count)
+}
+
 // ── Scoreboard assembly + output ─────────────────────────────────────────────
 
 struct Row {
@@ -970,16 +1120,32 @@ fn print_human(rows: &[Row], mode: &str) {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let smoke = args.iter().any(|a| a == "--smoke");
-    let json_only = args.iter().any(|a| a == "--json");
-    if let Some(bad) = args.iter().find(|a| *a != "--smoke" && *a != "--json") {
-        eprintln!("unknown argument {bad:?} (supported: --smoke --json)");
-        return ExitCode::FAILURE;
-    }
-
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let api_root = manifest_dir.join("../../tests/w3c/json-ld-api/tests");
     let frame_root = manifest_dir.join("../../tests/w3c/json-ld-framing/tests");
+    if let [flag, file] = args.as_slice() {
+        if flag == "--dump" {
+            // Unlike the scoreboard, a missing suite is an error here: an empty dump
+            // must not look like a clean comparison.
+            return match dump(&api_root, &frame_root, file) {
+                Ok(count) => {
+                    println!("wrote {count} cases to {file}");
+                    ExitCode::SUCCESS
+                }
+                Err(why) => {
+                    eprintln!("ERROR: {why}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
+    let smoke = args.iter().any(|a| a == "--smoke");
+    let json_only = args.iter().any(|a| a == "--json");
+    if let Some(bad) = args.iter().find(|a| *a != "--smoke" && *a != "--json") {
+        eprintln!("unknown argument {bad:?} (supported: --smoke --json, or --dump <file> alone)");
+        return ExitCode::FAILURE;
+    }
+
     if !api_root.exists() {
         // Offline-green convention: never fabricate a row, never fail a fresh
         // checkout — say exactly what is missing and exit 0.
