@@ -158,7 +158,7 @@ re-derived from `scripts/unsafe-gate.py --list`. [OPUS-5]
 |---|---|---|---|
 | `src/main.rs:1071` | `Mmap::map` | own-for-lifetime | read-only map of a perm file held open for the call. |
 | `src/main.rs:1074` | slice reinterpret (read) | page-align; whole `[u32;3]` rows | `n = len/12`; `n==0` handled. CLI utility over a file the operator named. |
-| `src/main.rs:1942` (`mimalloc`) | C declaration of `mi_collect` | `void mi_collect(bool force)` in `mimalloc.h` | The same feature links the global allocator. The call takes a boolean by value, accepts no pointers and leaves live allocations valid. |
+| `src/main.rs:1943` (`mimalloc`) | C declaration of `mi_collect` | `void mi_collect(bool force)` in `mimalloc.h` | The same feature links the global allocator. The call takes a boolean by value, accepts no pointers and leaves live allocations valid. |
 
 ### `sparq-zk-compose` — 3 sites (cross-process advisory file locks)
 

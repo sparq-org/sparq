@@ -14,8 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `compacted`, `framed`). `--jsonld-document IRI PATH` gives the contexts and frames
   that a `Link` header may name; the server fetches none.
 - **sparq-cli:** `dump` (feature `serialize-rdf`) takes `--frame`, `--jsonld-base` and
-  `--rdf-direction`, and `--context` for every compacted or flattened form. The opt-in
-  feature `remote-contexts` adds `--allow-remote-contexts HOSTS`.
+  `--rdf-direction`. The opt-in feature `remote-contexts` adds
+  `--allow-remote-contexts HOSTS`.
 - **sparq-py:** `expand`, `compact`, `flatten` and `frame`, and `context`, `frame` and
   `options` for `Graph.serialize`.
 - **sparq-wasm, @sparq-org/sparq:** `SparqStore.fromStream` loads a document from the
@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `serializeFramed` writes framed JSON-LD.
 - **sparq-jsonld:** `to_rdf::to_rdf_sink` hands each quad to a caller's `RdfSink`, and
   `rdf_text::TripleTermNesting` checks a document that arrives in chunks.
+- **sparq-reason (N3):** a rule premise's own `@forAll` is supported in more places. Its
+  atoms can be proved by separately quantified statements, its predicate can be a
+  variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude
+  none of the premise's predicates. The refusals that remain (builtin operands, quoted
+  values, scoped clauses, blank constants) are unchanged. (#6882)
 
 ### Changed
 
@@ -30,6 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loaders of `sparq-core` read it too, where they took such a file for N-Triples.
 - **sparq-cli:** `dump` exits 2 for an unknown option, and for one without an
   effect on the chosen format. It ignored them.
+- **sparq-reason:** `MaterializedN3Graph` maintains stratified `log:notIncludes`
+  incrementally: negation over derived predicates no longer runs in fallback mode, and a
+  change to a negated predicate no longer rebuilds the closure. Recursive rules are
+  maintained by delete-and-rederive, and recomputed only when a change takes out a
+  large share of their facts. A rule that reads an unbound builtin input now runs in
+  fallback mode. (#2895)
 
 ### Fixed
 
@@ -37,6 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Compaction no longer drops a direction that a `@language` container cannot hold, or
   writes a relative IRI that resolves to another IRI. `rdfDirection` no longer converts a
   literal that a value object cannot hold in full.
+- **sparq-reason:** `MaterializedN3Graph` agreed with a fresh run only for some insert
+  orders when a premise joined on the subject of a `log:uri` over a literal that is not a
+  plain `xsd:string`, or read a variable written inside a triple term in a builtin
+  operand. (#2895)
 
 ## [0.1.10] - 2026-12-28
 
