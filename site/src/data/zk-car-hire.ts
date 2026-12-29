@@ -200,7 +200,7 @@ export const PUBLIC_INPUT_LABELS = [
   "operand_enc (committed age-term anchor)",
   "op = 3 (≥)",
   "bound = 25",
-  "expected (the verdict)",
+  "expected = true (the claim)",
 ];
 
 /** [OPUS-4.8] sq-1s2 — the plain-language "what each circuit-family member proves"

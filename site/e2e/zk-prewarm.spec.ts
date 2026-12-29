@@ -142,3 +142,14 @@ test("captured-manifest fallback verifies a real proof in-tab", async ({ page })
   // The composed verdict also reaches ELIGIBLE on the fallback path.
   await expect(page.locator('[data-zk-verdict="eligible"]')).toBeVisible();
 });
+
+test("a holder under 25 gets no proof", async ({ page }) => {
+  await gotoReady(page);
+  await page.getByRole("button", { name: "24", exact: true }).click();
+  await page.getByRole("button", { name: "Generate ZK proof" }).click();
+
+  await expect(page.getByText("Not eligible — and no proof exists")).toBeVisible({
+    timeout: 90_000,
+  });
+  await expect(page.locator("[data-proof-result]")).toHaveCount(0);
+});
