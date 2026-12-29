@@ -1317,6 +1317,9 @@ With the optional `complete-rank` feature, `rank=importance` sets `score` to the
 in the default graph. Predicate-only IRIs score zero. Without `rank`, every score is zero.
 An unsupported `rank`, including `importance` without the feature, returns `400`.
 
+Eight completions run at a time and the others wait. A request that gets no answer within the query
+timeout returns `503`; the first one after a write builds the index again, which can take that long.
+
 ```sh
 cargo run -p sparq-server --features complete -- data.ttl --complete
 curl -G http://127.0.0.1:3030/complete --data-urlencode 'q=ali' --data-urlencode 'limit=10'

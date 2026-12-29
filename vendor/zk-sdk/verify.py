@@ -62,8 +62,8 @@ def patch_table_paths(manifest: Path, versions: dict, inventory: set) -> None:
 def check() -> None:
     metadata = json.loads((ROOT / "UPSTREAM.json").read_text())
     expected_versions = {
-        "risc0-build": "3.0.6", "rzup": "0.5.2", "ark-relations": "0.5.1",
-        "ark-crypto-primitives": "0.5.0", "risc0-zkvm": "3.0.6",
+        "risc0-build": "3.0.8", "rzup": "0.6.1", "ark-relations": "0.5.1",
+        "ark-crypto-primitives": "0.5.0", "risc0-zkvm": "3.2.0",
         "risc0-zkos-v1compat": "2.2.3",
     }
     guest_patches = {"ark-relations", "ark-crypto-primitives", "risc0-zkvm", "risc0-zkos-v1compat"}
@@ -87,7 +87,7 @@ def check() -> None:
             assert hashlib.sha256((directory / path).read_bytes()).hexdigest() == sha, (name, path)
         assert hashlib.sha256((ROOT / f"{name}.patch").read_bytes()).hexdigest() == package["patch_sha256"]
         reconstruct(package, directory)
-    rzup = tomllib.loads((ROOT / "rzup-0.5.2/Cargo.toml").read_text())
+    rzup = tomllib.loads((ROOT / "rzup-0.6.1/Cargo.toml").read_text())
     assert rzup["features"]["default"] == ["cli", "install", "publish"]
     assert all("signatures" in rzup["features"][f] for f in ["install", "publish"])
     assert rzup["dependencies"]["rsa"]["optional"] is True
@@ -97,9 +97,9 @@ def check() -> None:
     assert all("dep:derivative" in primitives["features"][f]
                for f in ["crh", "encryption", "signature"])
     assert all("crh" in primitives["features"][f] for f in ["commitment", "merkle_tree"])
-    vm = tomllib.loads((ROOT / "risc0-zkvm-3.0.6/Cargo.toml").read_text())
+    vm = tomllib.loads((ROOT / "risc0-zkvm-3.2.0/Cargo.toml").read_text())
     kernel = tomllib.loads((ROOT / "risc0-zkos-v1compat-2.2.3/Cargo.toml").read_text())
-    build = tomllib.loads((ROOT / "risc0-build-3.0.6/Cargo.toml").read_text())
+    build = tomllib.loads((ROOT / "risc0-build-3.0.8/Cargo.toml").read_text())
     assert vm["features"]["default"] == ["client", "bonsai"]
     assert vm["dependencies"]["rrs-lib"]["optional"] is True
     assert "dep:rrs-lib" in vm["features"]["prove"]
@@ -134,7 +134,7 @@ def check() -> None:
         assert {p["name"] for p in lock["package"]
                 if any(d.split()[0] == "include_bytes_aligned" for d in p.get("dependencies", []))
                 } <= {"risc0-bigint2"}, (relative, "include_bytes_aligned")
-        assert {p["version"] for p in lock["package"] if p["name"] == "risc0-zkvm"} == {"3.0.6"}
+        assert {p["version"] for p in lock["package"] if p["name"] == "risc0-zkvm"} == {"3.2.0"}
         assert {p["version"] for p in lock["package"] if p["name"] == "tracing-subscriber"} == {"0.3.23"}
     print("SDK upstream/patched inventories, patch reconstruction, hashes, retained feature defaults and detached patch selections match")
 
@@ -158,7 +158,7 @@ publish = false
 default = ["publish"]
 publish = []
 [dependencies]
-rzup = {{ path = {json.dumps(str(ROOT / "rzup-0.5.2"))}, default-features = false }}
+rzup = {{ path = {json.dumps(str(ROOT / "rzup-0.6.1"))}, default-features = false }}
 ark-relations = {{ path = {json.dumps(str(ROOT / "ark-relations-0.5.1"))}, features = ["std"] }}
 ark-bn254 = "=0.5.0"
 tracing = "=0.1.44"

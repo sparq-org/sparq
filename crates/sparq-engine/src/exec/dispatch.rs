@@ -23,8 +23,15 @@ fn eval_modifiers(
     // A proof guest has no wall clock; its wrapper rejects NOW().
     #[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
     let _query_now = query_now::scope();
+    // Only the outer SELECT breaks ORDER BY ties on the projected cells.
+    let canonical_root = root && budget::canonical_answers();
     match p {
         GraphPattern::Project { inner, variables } => {
+            if let (true, GraphPattern::OrderBy { inner, expression }) = (canonical_root, inner.as_ref()) {
+                let mut b = eval_modified(graph, local, inner)?;
+                order_canonical(graph, local, &mut b, expression, variables)?;
+                return Ok(project_bindings(b, variables));
+            }
             let b = eval_project_input(graph, local, inner, variables)?;
             Ok(project_bindings(b, variables))
         }
@@ -45,11 +52,11 @@ fn eval_modifiers(
                     return Ok(b);
                 }
             }
-            let mut b = eval_modified(graph, local, inner)?;
+            let mut b = eval_modifiers(graph, local, inner, canonical_root)?;
             distinct_bindings(&mut b);
             Ok(b)
         }
-        GraphPattern::Reduced { inner } => eval_modified(graph, local, inner),
+        GraphPattern::Reduced { inner } => eval_modifiers(graph, local, inner, canonical_root),
         GraphPattern::Slice { inner, start, length } => {
             // LIMIT early-termination: a bare LIMIT (no ORDER BY / DISTINCT /
             // aggregation above it, which all need the full result) can stop after
@@ -79,7 +86,7 @@ fn eval_modifiers(
                     // contains an OrderBy and the budget k = offset + limit is within the
                     // threshold, use bounded selection instead of a full stable sort.
                     // Result is byte-identical to the full-sort+slice path. sq-7d3dj.30.2
-                    if cap <= TOP_K_ORDER_BY_THRESHOLD {
+                    if cap <= TOP_K_ORDER_BY_THRESHOLD && !budget::canonical_answers() {
                         if let Some(mut b) = try_topk_orderby(graph, local, inner, cap)? {
                             slice_bindings(&mut b, *start, *length);
                             return Ok(b);
@@ -87,13 +94,17 @@ fn eval_modifiers(
                     }
                 }
             }
-            let mut b = eval_modified(graph, local, inner)?;
+            let mut b = eval_modifiers(graph, local, inner, canonical_root)?;
             slice_bindings(&mut b, *start, *length);
             Ok(b)
         }
         GraphPattern::OrderBy { inner, expression } => {
             let mut b = eval_modified(graph, local, inner)?;
-            order_bindings(graph, local, &mut b, expression, None)?;
+            if budget::canonical_answers() {
+                order_canonical(graph, local, &mut b, expression, &[])?;
+            } else {
+                order_bindings(graph, local, &mut b, expression, None)?;
+            }
             Ok(b)
         }
         GraphPattern::Group { inner, variables, aggregates } => {

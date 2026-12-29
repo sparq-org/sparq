@@ -1,5 +1,5 @@
-//! Fold only closed, deterministic SELECT projections. The verifier and
-//! holder independently derive the same VALUES leaf from the stored query.
+//! Evaluate closed SELECT projections and deterministic public suffixes.
+//! Both endpoints derive the VALUES leaf from the query and released cells.
 //! Never execute a query that could read a graph, function registry, service,
 //! clock or random source, even behind a lazy expression.
 use super::*;
@@ -9,12 +9,14 @@ pub(super) mod classify;
 pub(crate) use classify::ExactQuery;
 pub use classify::{ClosedSelectPreview, SelectClassification};
 mod pattern;
+mod tail;
 use budget::Budget;
 pub(super) use classify::{
     boolean_extremum, check_order, extremum_page, public_sample_input, window_input,
 };
+pub(super) use tail::Tail;
 
-fn pure_node(e: &E, child: impl Fn(&E) -> bool) -> bool {
+fn pure_node(e: &E, mut child: impl FnMut(&E) -> bool) -> bool {
     use E::*;
     match e {
         NamedNode(_) | Literal(_) | Variable(_) | Bound(_) => true,
@@ -564,6 +566,7 @@ mod tests {
                 parsed.query,
                 4,
                 Compiler::new(&mut report, schema, 1),
+                None,
                 None,
                 None,
             )

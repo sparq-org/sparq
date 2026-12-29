@@ -18,7 +18,8 @@
 //!    staleness on its own. The caller therefore supplies a monotonically-increasing
 //!    **version token** ([`u64`]) that it bumps on every mutation
 //!    (`apply_delta` / `update` / reload). A cached entry is keyed by
-//!    `(query, version, resolved EBV semantics)`; once the version advances, every prior entry is
+//!    query, version, EBV semantics, canonical answer rules and capacity limits.
+//!    Once the version advances, every prior entry is
 //!    unreachable (and reclaimed lazily). This is the standard "the writer owns the
 //!    epoch" contract — the same discipline the snapshot-generation machinery in
 //!    `sparq-core` already uses. A caller that holds an immutable graph snapshot can
@@ -119,7 +120,7 @@ fn function_is_deterministic(f: &Function) -> bool {
     )
 }
 
-/// The cache key: the parsed query algebra paired with the caller's graph version.
+/// The parsed query, caller's graph version and evaluation rules.
 ///
 /// Keying on [`Query`] (which is `Eq + Hash`) rather than the raw SPARQL string makes
 /// the cache insensitive to whitespace, comments and prefix spelling — two textual
@@ -129,6 +130,7 @@ struct Key {
     version: u64,
     query: Query,
     ebv_semantics: crate::EbvSemantics,
+    canonical_answers: bool,
     // Semantic capacity limits change the result (a capacity error versus a value),
     // so a result cached under one setting must never answer another.
     temporal_year_range: Option<(i64, i64)>,
@@ -215,6 +217,7 @@ impl ResultCache {
             version,
             query: query.clone(),
             ebv_semantics: budget.ebv_semantics.unwrap_or_default(),
+            canonical_answers: budget.canonical_answers,
             temporal_year_range: budget.temporal_year_range,
             strict_numeric_capacity: budget.strict_numeric_capacity,
         };

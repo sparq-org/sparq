@@ -824,7 +824,7 @@ def main(argv: list[str] | None = None) -> int:
         "check — that is why this gate exists (beads sq-t099c + sq-1d528). Offences:\n"
     )
     for off in offences:
-        print(f"    - {off}")
+        print(f"  - {off}")
     return 1
 
 
