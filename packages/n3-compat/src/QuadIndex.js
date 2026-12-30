@@ -15,7 +15,7 @@ const GRAPH = [3];
 // The factors of the hash function are random, so that nobody can prepare quads that collide
 const factor = () => Math.random() * 0x100000000 | 1;
 const F0 = factor(), F1 = factor(), F2 = factor(), F3 = factor();
-function hash(subject, predicate, object, graph) {
+export function hash(subject, predicate, object, graph) {
   let h = Math.imul(subject, F0) + Math.imul(predicate, F1) + Math.imul(object, F2) + Math.imul(graph, F3) | 0;
   h = Math.imul(h ^ h >>> 16, 0x85EBCA6B);
   h = Math.imul(h ^ h >>> 13, 0xC2B2AE35);
@@ -107,9 +107,11 @@ function lowerBound(quads, slots, low, high, order, keys, depth) {
   return low;
 }
 
-// Returns the place after the last slot with the given keys, starting at a slot that has them.
+// Returns the place after the last slot with the given keys, starting at their lower bound.
 // This is fast for short ranges.
 function upperBound(quads, slots, low, high, order, keys, depth) {
+  if (low === high || compareKeys(quads, slots[low], order, keys, depth) !== 0)
+    return low;
   let step = 1;
   while (low + step < high && compareKeys(quads, slots[low + step], order, keys, depth) === 0)
     low += step, step *= 2;
@@ -298,6 +300,8 @@ export default class QuadIndex {
 
   // Frees the slots of removed quads
   compact() {
+    if (this.length === this.size)
+      return;
     const { quads, length, size, state: { dead } } = this, slots = new Uint32Array(length + 1);
     this.quads = new Uint32Array(Math.max(8, size + (size >> 1)) * 4);
     let next = 0;
@@ -353,8 +357,7 @@ export default class QuadIndex {
       let place = 0, end = slots.length;
       if (depth !== 0) {
         place = lowerBound(quads, slots, 0, end, order, keys, depth);
-        end = place < end && compareKeys(quads, slots[place], order, keys, depth) === 0 ?
-          upperBound(quads, slots, place, end, order, keys, depth) : place;
+        end = upperBound(quads, slots, place, end, order, keys, depth);
       }
       if (place < end)
         parts.push({ slots, place, end });
@@ -533,8 +536,7 @@ export default class QuadIndex {
 
   // Returns a copy, which shares the sorted lists because they don't change
   clone() {
-    if (this.length !== this.size)
-      this.compact();
+    this.compact();
     const copy = new QuadIndex();
     copy.quads = this.quads.slice(0, this.length * 4);
     copy.length = copy.size = this.size;
