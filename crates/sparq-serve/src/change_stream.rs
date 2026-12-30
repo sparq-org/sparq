@@ -1182,7 +1182,28 @@ fn create_segment(path: &Path) -> Result<(File, u64), BackupError> {
     f.write_all(header.as_bytes())?;
     f.flush()?;
     f.sync_data()?;
+    sync_parent_dir(path)?;
     Ok((f, header.len() as u64))
+}
+
+/// fsyncs the directory CONTAINING `path`, committing the directory entry a preceding
+/// `create`/`rename` only staged. Syncing a file's CONTENTS does not persist the name that
+/// points at them: on POSIX, without this a crash right afterwards can bring the old directory
+/// entry back, or lose a freshly created file entirely.
+#[cfg(unix)]
+pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(dir) if dir.as_os_str().is_empty() => File::open(".")?.sync_all(),
+        Some(dir) => File::open(dir)?.sync_all(),
+        None => Ok(()),
+    }
+}
+
+/// Directory fsync is a POSIX notion: here a directory cannot be opened as a file. How durable
+/// a new name is, is then up to the filesystem.
+#[cfg(not(unix))]
+pub(crate) fn sync_parent_dir(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Lists every change-stream segment file in `dir` as `(first_seq, path)`. Non-segment files
@@ -2688,6 +2709,20 @@ mod tests {
         let next = ring.publish(graph_with(""), []);
         log.record_commit(&last, &next).expect("record");
         assert_eq!(log.poll(0).expect("poll").len(), 2);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_parent_dir_opens_the_directory_of_the_file() {
+        let tmp = scratch("sync");
+        let _ = fs::remove_dir_all(&tmp);
+        sync_parent_dir(&tmp.join("file")).expect_err("no such directory");
+        fs::create_dir_all(&tmp).expect("create");
+        sync_parent_dir(&tmp.join("file")).expect("sync");
+        // A bare name stands in the current directory, and the root has no parent.
+        sync_parent_dir(Path::new("file")).expect("sync the current directory");
+        sync_parent_dir(Path::new("/")).expect("nothing to sync");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

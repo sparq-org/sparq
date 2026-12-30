@@ -77,7 +77,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::backup::BackupError;
-use crate::change_stream::{earliest_retained_seq, read_from, ChangeOp, ChangeRecord};
+use crate::change_stream::{
+    earliest_retained_seq, read_from, sync_parent_dir, ChangeOp, ChangeRecord,
+};
 
 /// Everything that can go wrong delivering a change record to a broker.
 #[derive(Debug)]
@@ -859,30 +861,6 @@ fn read_offset(path: &Path) -> Result<Option<u64>, SinkError> {
             ))
         })?;
     Ok(Some(seq))
-}
-
-/// fsyncs the directory CONTAINING `path`, committing the directory entry a preceding
-/// `create`/`rename` only staged. Syncing a file's CONTENTS does not persist the name that
-/// points at them: on POSIX, without this a crash right after the rename can resurrect the
-/// old directory entry (the previous watermark) or lose a freshly-created one entirely.
-#[cfg(unix)]
-fn sync_parent_dir(path: &Path) -> Result<(), SinkError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::File::open(parent)?.sync_all()?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn sync_parent_dir(_path: &Path) -> Result<(), SinkError> {
-    // Directory fsync is a POSIX notion — a directory cannot be opened as a file here. On
-    // these platforms the watermark's durability is only what the filesystem gives a
-    // replacing rename, which is weaker than the Unix guarantee; a crash in that window can
-    // still expose the previous watermark, so consumers must dedupe on `sequenceNumber`
-    // (which the delivery contract requires regardless).
-    Ok(())
 }
 
 /// Persists a relay's watermark durably: write a temp file, fsync it, rename over the old one,

@@ -334,7 +334,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rewrites preserve the RDF subject restriction on literals.
 - **sparq-serve, sparq-server:** the change log (feature `change-stream`) no longer loses the
   records that follow a failed write, such as one on a full disk, after it was rebased. It also
-  opens again after a crash in the moment when a new segment file was created.
+  opens again after a crash in the moment when a new segment file was created, and the name of a
+  new segment file now survives a power failure.
 
 - **sparq-serve:** `NatsSink` (feature `change-sink`) stops using a connection after an error.
   Before, a late answer of the broker could confirm messages that it had never received, and a
