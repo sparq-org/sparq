@@ -1,0 +1,14 @@
+{
+ "pr": 7976,
+ "sha": "748131bc68632cf056fa388fdbb6f7673c4ca4db",
+ "title": "feat(zk-exact): answer date questions over several credentials",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG3gh76gxji4gJ3bzArchZuB",
+ "joined": "2026-12-30T00:06:48.991887+00:00",
+ "hold_from": "2026-12-30T00:06:48.991887+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
