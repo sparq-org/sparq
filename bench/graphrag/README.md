@@ -19,9 +19,9 @@ There are four kinds of questions. One step: a property of the entity in the que
 entities with a relation to it. Several steps: a path over two or more documents. Conclusion: the
 answer is stated nowhere and follows from the ontology.
 
-Half of the templates are marked `dev`: the constants in `sparq-rag` were chosen with them. The
-other half is `test`. Don't tune with it. If you change the retrieval after a look at the test
-half, write new templates first.
+About half of the templates are marked `dev`: the constants in `sparq-rag` were chosen with them.
+The others are `test`. Don't tune with them. If you change the retrieval after a look at the test
+results, write new templates first.
 
 ## Measures
 
