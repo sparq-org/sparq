@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "NOT MERGED #7955: main is broken, waiting for main is not broken: a test for version 0.2.0 needs a fix first, wait for it",
+ "note": "waits for #7948, which is before it: both change crates/sparq-lws-core/",
  "side_check_ok": "",
  "state": "waiting"
 }
