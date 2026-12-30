@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use oxrdf::Triple;
 use sparq_engine::serialize::{
-    default_prefixes, write_jsonld, write_jsonld_document, DocumentLoader, JsonLdDocument,
+    default_prefixes, stop_jsonld_when, write_jsonld, write_jsonld_document, DocumentLoader, JsonLdDocument,
     JsonLdError, JsonLdErrorCode, JsonLdForm, JsonLdOptions, JsonLdValue, NamedGraph,
     RemoteDocument,
 };
@@ -233,7 +233,7 @@ impl JsonLdOutput {
     /// Whether the context or frame is one the processor accepts, so a bad one is a client
     /// error before the query runs. The outer error is as in [`write`](Self::write).
     pub fn check(&self) -> std::io::Result<Result<(), JsonLdError>> {
-        Ok(self.write(&[])?.map(drop))
+        Ok(self.write(&[], || false)?.map(drop))
     }
 
     /// The response `Content-Type`, naming the profile.
@@ -256,7 +256,13 @@ impl JsonLdOutput {
     }
 
     /// The whole document for `triples`. The outer error is the host's: it has no thread to spare.
-    pub fn write(&self, triples: &[Triple]) -> std::io::Result<Result<String, JsonLdError>> {
+    ///
+    /// Applying a context or frame fails soon after `stopped` returns true.
+    pub fn write(
+        &self,
+        triples: &[Triple],
+        stopped: impl Fn() -> bool + Send + 'static,
+    ) -> std::io::Result<Result<String, JsonLdError>> {
         let view: [NamedGraph<'_>; 1] = [(None, triples)];
         let plain = |form| Ok(Ok(write_jsonld(&view, form, &default_prefixes())));
         let document = match &self.document {
@@ -269,7 +275,9 @@ impl JsonLdOutput {
         // The processor recurses up to its nesting limit, which an unoptimised build does not
         // fit in the stack of a blocking worker.
         on_own_stack(STACK_BYTES, || {
-            write_jsonld_document(&view, document, &JsonLdOptions::default(), &self.documents)
+            stop_jsonld_when(stopped, || {
+                write_jsonld_document(&view, document, &JsonLdOptions::default(), &self.documents)
+            })
         })
     }
 }

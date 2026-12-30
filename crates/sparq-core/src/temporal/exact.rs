@@ -76,6 +76,11 @@ impl<'a> ExactTimeline<'a> {
         })
     }
 
+    /// The digits after the decimal point of the seconds, without trailing zeros.
+    pub fn fraction(self) -> &'a str {
+        self.fraction
+    }
+
     /// The value in microseconds on the UTC timeline, rounded towards the past.
     ///
     /// Never decreases along [`compare_total`](Self::compare_total), so it can abbreviate

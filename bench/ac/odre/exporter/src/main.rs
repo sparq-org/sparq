@@ -144,6 +144,15 @@ fn main() {
         n_allow,
         cases.len() - n_allow
     );
+    let refused = cases.iter().filter(|c| c.parse_error.is_some()).count();
+    if refused > 0 {
+        eprintln!(
+            "[odre-export] ERROR: sparq refused {refused} of the {} compiled policies, so \
+             those cases compare nothing.",
+            cases.len()
+        );
+        std::process::exit(1);
+    }
     if cases.is_empty() {
         eprintln!("[odre-export] ERROR: empty corpus — an empty ledger would make the");
         eprintln!("             agreement report vacuous. Refusing to claim a run.");
@@ -303,6 +312,10 @@ fn build_case(
     }
     req = req.with_party_memberships(party_collections.iter()
         .map(|collection| (ed.request.agent.clone(), collection.clone())));
+    // A rule targets the container of a subtree intent, so say that this resource is in it.
+    req = req.with_asset_memberships(relevant.iter()
+        .filter(|it| it.scope == Scope::Subtree && it.resource_uri != ed.request.resource)
+        .map(|it| (ed.request.resource.clone(), it.resource_uri.clone())));
 
     let owned: Vec<IntentRow> = relevant.iter().map(|r| (*r).clone()).collect();
     let oracle_allow = oracle_odrl(&ed.request, &owned) == Decision::Allow;
@@ -423,7 +436,7 @@ fn constructs_of(relevant: &[&IntentRow]) -> BTreeSet<String> {
                 set.insert("assignee:party".to_owned());
                 set.insert("constraint:systemDevice".to_owned())
             }
-            Audience::AllExcept(_) => set.insert("assignee:party-set".to_owned()),
+            Audience::AllExcept(_) => set.insert("constraint:recipient".to_owned()),
         };
         collect_condition_constructs(&it.condition, &mut set);
     }

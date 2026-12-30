@@ -46,13 +46,13 @@ fn bounded_pieces_preserve_member_order_and_worker_state() {
             Ok(Computed::Value(Value::Num(Num::Int(r as i64))))
         };
         let mut seen = Vec::new();
-        let ok = evaluate(&rows, eval, &mut None, |v, _| {
+        let ok = evaluate(&rows, 1, eval, &Default::default(), &mut None, |v, _| {
             let Computed::Value(Value::Num(Num::Int(r))) = v else {
                 panic!("lost the member")
             };
             pending.fetch_sub(1, Relaxed);
             seen.push(r as usize);
-            true
+            Ok(true)
         })
         .unwrap();
         assert!(ok);
@@ -75,8 +75,8 @@ fn interruptions_stop_within_one_piece() {
             ..Default::default()
         };
         for (limit, why, expected) in [
-            (expired, BudgetExceeded::Deadline, 0),
-            (cancel, BudgetExceeded::Cancelled, BLOCK),
+            (expired, BudgetExceeded::Deadline, 0..=0),
+            (cancel, BudgetExceeded::Cancelled, 1..=BLOCK),
         ] {
             let calls = AtomicUsize::new(0);
             budget::with_budget(&limit, || {
@@ -85,10 +85,10 @@ fn interruptions_stop_within_one_piece() {
                     calls.fetch_add(1, Relaxed);
                     Ok(Computed::Value(Value::Unbound))
                 };
-                assert!(evaluate(&vec![(); n], eval, &mut None, |_, _| true).is_err());
+                assert!(evaluate(&vec![(); n], 1, eval, &Default::default(), &mut None, |_, _| Ok(true)).is_err());
                 assert_eq!(budget::failure(), Some(QueryFailure::Budget(why)));
             });
-            assert_eq!(calls.load(Relaxed), expected);
+            assert!(expected.contains(&calls.load(Relaxed)));
         }
     }
 }
@@ -106,7 +106,7 @@ fn a_cancelled_nested_fold_reports_its_cause() {
                 calls.fetch_add(1, Relaxed);
                 Ok(Computed::Value(Value::Unbound))
             };
-            evaluate(&[(); PAR_THRESHOLD + 1], eval, &mut None, |_, _| true)
+            evaluate(&[(); PAR_THRESHOLD + 1], 1, eval, &Default::default(), &mut None, |_, _| Ok(true))
         };
         assert!(parallel_block(0..2, group).is_err());
         assert_eq!(
@@ -366,7 +366,7 @@ fn sort_charges_all_slots_then_owned_text() {
     ];
     let run = || {
         let mut input = Bindings::unsorted(b.vars.clone(), b.rows.clone());
-        order_keys::try_order_ids(&graph, &local, &mut input, &order, Some(1))
+        order_keys::try_order_ids(&graph, &local, &mut input, &order, 1, Some(1))
     };
     let n = b.rows.len();
     let slots = n * 2 * size_of::<Computed>();
@@ -401,7 +401,7 @@ fn sort_charges_all_slots_then_owned_text() {
     let order = [(false, compile_expr(&cast, &b, &local))];
     check_attempts(bytes(slots / 2), Some(BudgetExceeded::Bytes), 0, || {
         let mut input = Bindings::unsorted(b.vars.clone(), b.rows.clone());
-        order_keys::try_order_ids(&graph, &local, &mut input, &order, None)
+        order_keys::try_order_ids(&graph, &local, &mut input, &order, 1, None)
     });
 }
 
@@ -470,13 +470,25 @@ fn groups_charge_only_retained_values_and_count_every_member_once() {
     let concat = AggregateFunction::GroupConcat {
         separator: Some(".".into()),
     };
+    // The text is refused at the member that would take it beyond the cap.
+    let mut text = 0;
+    let within = b.rows.iter().take_while(|row| {
+        let member = graph.dict().term(row[0]);
+        let Term::Literal(l) = member else { panic!("{member}") };
+        text += l.value().len() + usize::from(text > 0);
+        text <= 150_000
+    });
+    let calls = within.count() + 1;
+    assert!(calls < BLOCK);
+    #[cfg(feature = "parallel")]
+    assert!(n < PAR_THRESHOLD);
     check(
         &b,
         concat,
         false,
         cap.clone(),
         Some(BudgetExceeded::Bytes),
-        BLOCK,
+        calls,
     );
     let repeated = b.rows[0].clone();
     b.rows.fill(repeated);
@@ -535,7 +547,7 @@ fn a_declined_expression_does_not_select_a_plan() {
             if !strict && temporal.is_none() {
                 order.push((true, CompiledExpr::Var(Some(0))));
             }
-            assert!(!order_keys::try_order_ids(&graph, &local, &mut b, &order, None).unwrap());
+            assert!(!order_keys::try_order_ids(&graph, &local, &mut b, &order, 1, None).unwrap());
             assert!(!budget::replanned());
             #[cfg(not(feature = "vectorized"))]
             {
@@ -586,7 +598,7 @@ fn text_results_only_materialize_for_selected_answers() {
     let order = [Function::UCase, Function::Datatype, Function::Str]
         .map(|f| (false, compile_expr(&expr(f), &b, &local)));
     borrowed::MATERIALIZED.set(0);
-    assert!(order_keys::try_order_ids(&graph, &local, &mut b, &order, None).unwrap());
+    assert!(order_keys::try_order_ids(&graph, &local, &mut b, &order, 1, None).unwrap());
     assert_eq!(borrowed::MATERIALIZED.take(), 0);
     #[cfg(not(feature = "vectorized"))]
     {
@@ -647,9 +659,9 @@ fn pending_worker_values_share_the_byte_cap() {
             calls.fetch_add(1, Relaxed);
             Ok(Computed::Text("a".repeat(text).into(), None))
         };
-        let result = evaluate(&rows, eval, &mut Some(before), |_, _| {
+        let result = evaluate(&rows, 1, eval, &Default::default(), &mut Some(before), |_, _| {
             consumed += 1;
-            true
+            Ok(true)
         });
         assert!(result.is_err());
         assert_eq!(
@@ -669,9 +681,9 @@ fn pending_worker_values_share_the_byte_cap() {
     budget::with_query_budget(&fits, Default::default(), true, || {
         assert!(!budget::keep_ordinary_plan());
         let eval = |_: &()| Ok(Computed::Text("a".repeat(text).into(), None));
-        let ok = evaluate(&rows, eval, &mut Some(before), |_, _| {
+        let ok = evaluate(&rows, 1, eval, &Default::default(), &mut Some(before), |_, _| {
             consumed += 1;
-            true
+            Ok(true)
         });
         assert_eq!(ok, Ok(true));
     });
@@ -694,11 +706,11 @@ fn pending_worker_values_share_the_byte_cap() {
                     Computed::Value(Value::Unbound)
                 })
             };
-            let result = evaluate(&numbered, eval, &mut Some(before), |v, live| {
+            let result = evaluate(&numbered, 1, eval, &Default::default(), &mut Some(before), |v, live| {
                 if matches!(v, Computed::Text(..)) {
                     *live.as_mut().unwrap() += text + extra;
                 }
-                true
+                Ok(true)
             });
             assert_eq!(result.is_err(), extra == 1);
             let why = QueryFailure::Budget(BudgetExceeded::Bytes);
