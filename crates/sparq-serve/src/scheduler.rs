@@ -593,3 +593,52 @@ fn run_job_catching<T>(work: Box<dyn FnOnce() -> T + Send + 'static>) -> Result<
         Err(_) => Err(SchedError::Panicked),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn job(seq: u64, cost: Cost, enqueued: Instant) -> Job<()> {
+        Job {
+            seq,
+            cost,
+            lane: Lane::Heavy,
+            enqueued,
+            work: Box::new(|| ()),
+            slot: Slot::new(),
+        }
+    }
+
+    /// The cheaper job goes first, waiting makes up for cost, and between equals the older
+    /// submission wins, wherever it stands in the queue.
+    #[test]
+    fn heavy_jobs_leave_in_the_order_of_their_priority() {
+        // No instant is reached during the test, so no job has waited yet.
+        let later = Instant::now() + Duration::from_secs(3600);
+        let mut queue: Vec<_> = [(3, 7), (1, 9), (4, 7), (2, 7), (0, 8)]
+            .into_iter()
+            .map(|(seq, cost)| job(seq, cost, later))
+            .collect();
+        let mut order = Vec::new();
+        while !queue.is_empty() {
+            order.push(pick_heavy(&mut queue).seq);
+        }
+        assert_eq!(order, [2, 3, 4, 0, 1]);
+    }
+
+    /// One microsecond of waiting is worth one unit of estimated cost.
+    #[test]
+    fn a_heavy_job_gains_priority_while_it_waits() {
+        let start = Instant::now();
+        let at = |cost, waited| {
+            HeavyKey { cost, enqueued: start }.effective(start + Duration::from_micros(waited))
+        };
+        assert_eq!(at(0, 0), P0);
+        assert_eq!(at(10, 0), P0 - 10);
+        assert_eq!(at(10, 4), P0 - 6);
+        assert_eq!(at(10, 25), P0 + 15);
+        assert!(at(u64::MAX, 0) < at(1, 0));
+        assert!(at(u64::MAX, 5) > at(u64::MAX, 0));
+    }
+}
