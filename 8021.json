@@ -1,15 +1,14 @@
 {
  "pr": 8021,
- "sha": "f04146a010a87114c75b5c6c4094d09fcb32ff7a",
+ "sha": "2d13ab832039c58fc92e072ef9f0665b75f0adc3",
  "title": "test(bench): a benchmark or a reason for every crate and every SPARQL construct",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
  "joined": "2026-12-30T03:00:48.581026+00:00",
- "hold_from": "2026-12-30T17:08:54.986077+00:00",
+ "hold_from": "2026-12-30T17:29:39.378876+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
