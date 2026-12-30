@@ -1,0 +1,30 @@
+# From a question to facts with sources (GitHub #2788). Nothing in the workspace depends on this
+# crate, so the engine and the wasm bundles are the same with and without it.
+[package]
+name = "sparq-rag"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Retrieval for language models over an RDF dataset: finds the entities of a question, walks the graph around them, and packs the facts with their sources and derivations into a token budget"
+readme = "README.md"
+
+[dependencies]
+oxrdf.workspace = true
+rustc-hash = "2"
+serde_json = "1"
+sparq-core = { path = "../sparq-core" }
+sparq-reason = { path = "../sparq-reason" }
+sparq-text = { path = "../sparq-text" }
+sparq-vectors = { path = "../sparq-vectors" }
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+sparq-engine = { path = "../sparq-engine" }
+sparq-reason = { path = "../sparq-reason", features = ["compiled-rules"] }
