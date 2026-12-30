@@ -1,15 +1,14 @@
 {
  "pr": 7988,
- "sha": "7f65398df901b5ac30ae7cc701d1e77cec6cefdf",
+ "sha": "0149c6039b2e87ef7990bf306324a1a205043163",
  "title": "fix(reason): use an OWL list only when it is whole",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG71WpuZrJZ52kpFLFf7DRoX",
  "joined": "2026-12-30T01:04:27.544373+00:00",
- "hold_from": "2026-12-30T17:08:54.986077+00:00",
+ "hold_from": "2026-12-30T17:37:14.063554+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
