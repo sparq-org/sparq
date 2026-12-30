@@ -1,0 +1,14 @@
+{
+ "pr": 7989,
+ "sha": "c7d286a29e1a811c3c0123be3eaf1ab9ea169fae",
+ "title": "docs(zk): correct outdated notes on credentials and gate counts (#7989)",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG3gh76gxji4gJ3bzArchZuB",
+ "joined": "2026-12-30T01:06:02.240224+00:00",
+ "hold_from": "2026-12-30T01:06:02.240224+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
