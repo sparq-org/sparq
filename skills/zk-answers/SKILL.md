@@ -176,6 +176,12 @@ proofs. The circuit keeps its own row order and blank numbering.
   Issue with `sparq_merkle_suite::indexed::issue`, store the credentials in
   `Wallet::indexed` and authorize the issuer with `Key::IndexedSchnorr`.
   Its method offer uses `sparq_zk_query::request::INDEXED_METHOD`.
+  A sorted range (`presence: false`) that fixes the object or bounds it by an
+  interval returns `Rejection::IndexedRangeObjectKeys` before compilation,
+  because its circuit can be too large to prove reliably. Ranges over a
+  predicate alone and presence openings are available. A filter outside the
+  range repeats the key check for each row, so keep `rows_per_table` small.
+  Use `Circuit::prepare` otherwise.
   Opened scans admit one credential per issuer and map a repeated issuer to
   `Rejection::InvalidProof`. Even in hidden mode an accepted opened proof shows
   that the credentials have different issuers and that no scan selected more than

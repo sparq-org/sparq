@@ -26,7 +26,8 @@
 // single fetch with `performance.now()` and label it as a measured per-request latency.
 
 import type { EndpointConfig } from "./endpoint.js";
-import { parseEndpointUrl } from "./endpoint.js";
+import { connectionSafetyWarnings, parseEndpointUrl } from "./endpoint.js";
+import { collectByteStream } from "./decompress.js";
 import { parseNTriples, type RdfStatement, type RdfTerm } from "./pretty-turtle.js";
 
 // ---------------------------------------------------------------------------
@@ -562,6 +563,57 @@ async function fetchOutcome<T>(
     const base = e instanceof Error ? e.message : String(e);
     return { status: "error", message: `Could not parse the server response: ${base}` };
   }
+}
+
+const MAX_DESCRIPTOR_BYTES = 128 * 1024;
+
+/** Two unauthenticated GETs. Keep the RDF intact for the federation client's discovery parser. */
+export async function fetchPlanningDescriptors(
+  url: string, signal?: AbortSignal, fetchImpl: typeof fetch = fetch,
+): Promise<{ serviceDescription: FetchOutcome<string>; void: FetchOutcome<string> }> {
+  const warnings = connectionSafetyWarnings({ url });
+  const blocked = warnings.find((warning) => warning.level === "error");
+  if (blocked) throw new Error(blocked.message);
+  const endpoint = parseEndpointUrl(url);
+  const voidUrl = deriveServerUrl(url, VOID_PATH);
+  if (!endpoint || !voidUrl || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+    throw new Error("Enter the endpoint URL without credentials, a query string or a fragment.");
+  }
+  const read = (path: string, absent: number[]) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    const abort = () => controller.abort();
+    if (signal?.aborted) abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    return fetchOutcome(path, {
+      method: "GET",
+      headers: { Accept: "application/n-triples, text/turtle;q=0.9" },
+      credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
+      signal: controller.signal,
+    }, fetchImpl, async (response) => {
+      const type = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+      if (type === "text/html" || type === "application/xhtml+xml") {
+        throw new Error("Received an HTML page. Expected a Turtle or N-Triples descriptor.");
+      }
+      if (!response.body) throw new Error("Empty descriptor.");
+      const bytes = await collectByteStream(response.body, (count) => {
+        if (count > MAX_DESCRIPTOR_BYTES) {
+          throw new Error(`Descriptor exceeds ${MAX_DESCRIPTOR_BYTES} bytes.`);
+        }
+      });
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      if (!text.trim()) throw new Error("Empty descriptor.");
+      return text;
+    }, absent).finally(() => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      controller.abort();
+    });
+  };
+  const [serviceDescription, stats] = await Promise.all([
+    read(endpoint.href, [404, 400]), read(voidUrl, [404]),
+  ]);
+  return { serviceDescription, void: stats };
 }
 
 /** Parse an RDF descriptor body (N-Triples) into statements, then reshape via `extract`. */

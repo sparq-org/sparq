@@ -8,6 +8,7 @@
 // Optional tools load their own bundles when the tab opens.
 
 import { VECTOR_TOOL_OVERRIDE } from "@/components/workbench/vector-tool.meta";
+import { LINEAGE_TOOL_OVERRIDE } from "@/components/workbench/lineage-tool.meta";
 import { GEOSPARQL_TOOL_OVERRIDE } from "@/components/workbench/geosparql-tool.meta";
 import type { LucideIcon } from "lucide-react";
 import {
@@ -24,6 +25,7 @@ import {
   Users,
   Server,
   Scale,
+  GitBranch,
   Gauge,
   Workflow,
   Shapes,
@@ -245,14 +247,17 @@ export const TOOLS: ToolDef[] = [
     group: "coming-soon",
   },
   {
+    id: "lineage",
+    label: "Lineage",
+    icon: GitBranch,
+    ...LINEAGE_TOOL_OVERRIDE,
+  },
+  {
     id: "odrl",
     label: "Policies",
-    // [FABLE-5] sq-ixc3.15 — the ODRL usage-control tool. NATIVE-ONLY: the sparq-policy
-    // evaluator + sparq-solid enforcement store are not in the in-tab wasm bundle, so the
-    // hosted web build degrades honestly (the panel shows the native-only message).
     blurb:
-      "Author + evaluate an ODRL policy; preview the access-gated result set per requester next to the ungated rows.",
-    tier: "live-native",
+      "Check conflicts, compare ODRL policies and preview which graphs each requester can read.",
+    tier: "live-new-wasm",
     icon: Scale,
     built: false,
     group: "coming-soon",

@@ -202,6 +202,160 @@ fn static_admission_defers_holder_and_freshness_to_query_time() {
     );
 }
 
+/// A grant is in force from the credential's issue time, for the rule's freshness window.
+#[test]
+fn a_static_grant_starts_at_the_issue_time() {
+    let (sk, pk) = gov_key();
+    let mut store = PodStore::new(Graph::load_dataset(&pod_nquads(), "nquads").unwrap());
+    store.materialize_wac().unwrap();
+    let rules = gov_age_rules(GOV_ISSUER, &pk);
+    let mut cred = signed_cred(&sk, "25");
+    let day = 86_400;
+    for issued_at in [NOW + 100 * day, NOW + 200 * day] {
+        cred.issued_at_unix_secs = issued_at;
+        store
+            .admit_trust_credential_static(&cred, &rules, &iri(RESOURCE_X), ACR_ABAC_RULE)
+            .unwrap();
+    }
+    for (days, reads) in [(0, false), (99, false), (100, true), (130, true), (131, false), (200, true)] {
+        assert_eq!(read_at(&mut store, JESSE, &at(NOW + days * day)), reads, "day {days}");
+    }
+}
+
+/// A credential admitted for one resource grants nothing on another the rule names.
+#[test]
+fn grants_are_installed_on_the_admitted_target_only() {
+    const Y: &str = "https://pod.ex/resourceY";
+    let (sk, pk) = gov_key();
+    let mut rules = gov_age_rules(GOV_ISSUER, &pk);
+    for rule in &mut rules {
+        rule.scope = iri("https://pod.ex/");
+    }
+    let cred = signed_cred(&sk, "25");
+    let pod = pod_nquads() + &format!("<{Y}#it> <https://ex.dev/ns#title> \"y\" <{Y}> .\n");
+    let session = TrustSession {
+        agent: iri(JESSE),
+        now_unix_secs: NOW,
+    };
+    for (target, granted) in [(RESOURCE_X, vec![RESOURCE_X]), (Y, vec![])] {
+        for snapshot in [false, true] {
+            let mut store = PodStore::new(Graph::load_dataset(&pod, "nquads").unwrap());
+            store.materialize_wac().unwrap();
+            let target = iri(target);
+            let installed = if snapshot {
+                store
+                    .admit_trust_credential_with_rule(&cred, &rules, &session, &target, ACR_ABAC_RULE)
+                    .unwrap()
+                    .installed_grants
+                    .len()
+            } else {
+                store
+                    .admit_trust_credential_static(&cred, &rules, &target, ACR_ABAC_RULE)
+                    .unwrap()
+                    .installed_count
+            };
+            assert_eq!(installed, granted.len(), "{target} snapshot {snapshot}");
+            let now = at(NOW);
+            let jesse = Session {
+                agent: Some(JESSE),
+                now: Some(&now),
+                ..Session::default()
+            };
+            let read = store.accessible(&jesse, Mode::Read);
+            let read: Vec<&str> = read.iter().map(|n| n.as_str()).collect();
+            assert_eq!(read, granted, "{target} snapshot {snapshot}");
+        }
+    }
+}
+
+/// A deny the rule derives holds on a resource other than the admitted one too.
+#[test]
+fn a_derived_deny_is_installed_on_any_resource() {
+    const Y: &str = "https://pod.ex/resourceY";
+    let (sk, pk) = gov_key();
+    let acl = "http://www.w3.org/ns/auth/acl#";
+    let mut pod = pod_nquads() + &format!("<{Y}#it> <https://ex.dev/ns#title> \"y\" <{Y}> .\n");
+    for (p, o) in [
+        ("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_owned(), format!("{acl}Authorization")),
+        (format!("{acl}agent"), JESSE.to_owned()),
+        (format!("{acl}accessTo"), Y.to_owned()),
+        (format!("{acl}mode"), format!("{acl}Read")),
+    ] {
+        pod += &format!("<{Y}.acl#a> <{p}> <{o}> <{Y}.acl> .\n");
+    }
+    let mut store = PodStore::new(Graph::load_dataset(&pod, "nquads").unwrap());
+    store.materialize_wac().unwrap();
+    let jesse = Session {
+        agent: Some(JESSE),
+        ..Session::default()
+    };
+    let read = |store: &PodStore| {
+        let read = store.accessible(&jesse, Mode::Read);
+        read.iter().map(|n| n.as_str().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(read(&store), [Y]);
+    let rule = format!(
+        "@prefix schema: <http://schema.org/> . @prefix auth: <https://sparq.dev/ns/auth#> .\n\
+         {{ ?x schema:age ?y }} => {{ ?x auth:read <{RESOURCE_X}> . ?x auth:denyRead <{Y}> }} ."
+    );
+    let session = TrustSession {
+        agent: iri(JESSE),
+        now_unix_secs: NOW,
+    };
+    let rules = gov_age_rules(GOV_ISSUER, &pk);
+    store
+        .admit_trust_credential_with_rule(&signed_cred(&sk, "25"), &rules, &session, &iri(RESOURCE_X), &rule)
+        .unwrap();
+    assert_eq!(read(&store), [RESOURCE_X]);
+}
+
+/// Each allow holds on the admitted target only and each deny anywhere, whatever the mode. Any other
+/// `auth:` property fails the call and installs nothing.
+#[test]
+fn every_mode_has_its_deny_and_nothing_else_is_accepted() {
+    const Y: &str = "https://pod.ex/resourceY";
+    let (sk, pk) = gov_key();
+    let rules = gov_age_rules(GOV_ISSUER, &pk);
+    let session = TrustSession {
+        agent: iri(JESSE),
+        now_unix_secs: NOW,
+    };
+    let derive = |head: &str| {
+        let mut store = PodStore::new(Graph::load_dataset(&pod_nquads(), "nquads").unwrap());
+        store.materialize_wac().unwrap();
+        let rule = format!(
+            "@prefix schema: <http://schema.org/> . @prefix auth: <https://sparq.dev/ns/auth#> .\n\
+             {{ ?x schema:age ?y }} => {{ {head} }} ."
+        );
+        let out = store.admit_trust_credential_with_rule(
+            &signed_cred(&sk, "25"),
+            &rules,
+            &session,
+            &iri(RESOURCE_X),
+            &rule,
+        );
+        let read = jesse_can_read_resource_x(&mut store);
+        (out.map(|out| out.installed_grants.len()), read)
+    };
+    for mode in ["read", "write", "append", "control"] {
+        let deny = format!("deny{}{}", mode[..1].to_uppercase(), &mode[1..]);
+        let head = |p: &str, o: &str| format!("?x auth:{p} <{o}>");
+        assert_eq!(derive(&head(mode, RESOURCE_X)).0, Ok(1), "{mode}");
+        assert_eq!(derive(&head(mode, Y)).0, Ok(0), "{mode}");
+        assert_eq!(derive(&head(&deny, RESOURCE_X)).0, Ok(1), "{deny}");
+        assert_eq!(derive(&head(&deny, Y)).0, Ok(1), "{deny}");
+    }
+    for other in [
+        format!("<{Y}> auth:withheld true"),
+        format!("<urn:g> auth:effect auth:Deny ; auth:agent ?x ; auth:graph <{RESOURCE_X}>"),
+        format!("<urn:g> auth:graph <{Y}>"),
+    ] {
+        let (out, read) = derive(&format!("?x auth:read <{RESOURCE_X}> . {other}"));
+        assert!(out.unwrap_err().contains("does not install"), "{other}");
+        assert!(!read, "{other}");
+    }
+}
+
 /// STRICT ADDITIVITY (G6): with the `trust-graph` feature compiled in but NO admission
 /// call made, the store's auth view is IDENTICAL to a plain WAC materialise — the
 /// feature is additive, never a behaviour change to the WAC/ACP path. (The byte-level

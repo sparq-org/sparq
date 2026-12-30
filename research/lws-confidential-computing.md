@@ -1,8 +1,9 @@
 # Running the LWS server under attested confidential computing
 
 > **Status: provisional design record** for [#7191](https://github.com/sparq-org/sparq/issues/7191)
-> (parent [#7187](https://github.com/sparq-org/sparq/issues/7187)). Nothing here is implemented in
-> `sparq-lws-core` or `sparq-lws-crypt`. The evaluation recipe in
+> (parent [#7187](https://github.com/sparq-org/sparq/issues/7187)). Only the platform-neutral
+> `attested` module of `sparq-lws-crypt` (§4, task 4) is implemented. No platform backend exists and
+> `sparq-lws-core` has no setting for it. The evaluation recipe in
 > [`deploy/gcp/confidential-space/`](../deploy/gcp/confidential-space/README.md) has **not been run
 > on a cloud**; its shim has only been tested offline against stub endpoints. No external review of
 > this design has taken place.
@@ -171,16 +172,17 @@ measured-boot image. The cost is that the run cannot demonstrate durable restart
 
 ### The existing contract
 
-`KeyProvider` (`crates/sparq-lws-crypt/src/key.rs:114`) is an async, object-safe trait:
+`KeyProvider` (`crates/sparq-lws-crypt/src/key.rs`) is an async, object-safe trait:
 
 ```rust
 fn id(&self) -> &str;
 async fn generate_data_key(&self, context: &KeyContext) -> Result<(SecretKey, WrappedKey)>;
 async fn unwrap(&self, wrapped: &WrappedKey, context: &KeyContext) -> Result<SecretKey>;
+fn check_kek(&self, wrapped: &WrappedKey) -> Result<()>;
+async fn rewrap(&self, wrapped: &WrappedKey, context: &KeyContext) -> Result<WrappedKey>;
 ```
 
-Pull request #7556 adds `check_kek`, which defaults to success, and `rewrap`, which defaults to
-`ProviderUnavailable`. The issue asks for a wrapper that supplies the document on both calls.
+`rewrap` defaults to `ProviderUnavailable`. The issue asks for a wrapper that supplies the document on both calls.
 A generic wrapper cannot do that, because evidence enters at a different point on each cloud:
 
 | Cloud | Where evidence goes | What comes back |
@@ -192,9 +194,9 @@ A generic wrapper cannot do that, because evidence enters at a different point o
 Adding an evidence argument to `KeyProvider` was rejected: `local` and plain KMS callers would carry
 a parameter they ignore, and it would still not fit GCP or Azure.
 
-### Proposed types
+### Types
 
-These live in a default-off `attested` module of `sparq-lws-crypt`:
+These are in the default-off `attested` module of `sparq-lws-crypt`:
 
 ```rust
 /// Produces platform evidence, optionally bound to a public key held in this process.
@@ -220,28 +222,37 @@ pub trait AttestedRelease: Send + Sync {
     async fn establish(&self) -> Result<Grant<Self::Provider>>;
 }
 
+/// `lifetime` counts from the call to `establish`.
 pub struct Grant<P> {
     pub provider: Arc<P>,
     pub lifetime: Duration,
 }
 
-pub struct AttestedKeyProvider<R: AttestedRelease> { /* release, current grant, renewal lock */ }
+/// One hour and 30 seconds by default.
+pub struct AttestedOptions {
+    pub max_lifetime: Duration,
+    pub timeout: Duration,
+}
 
-impl<R: AttestedRelease> AttestedKeyProvider<R> {
+pub struct AttestedKeyProvider<R: AttestedRelease> { /* id, current grant, renewal task */ }
+
+impl<R: AttestedRelease + 'static> AttestedKeyProvider<R> {
     /// Fails unless a first grant is obtained, so a refused measurement stops startup.
     pub async fn connect(release: R) -> Result<Self>;
+    pub async fn connect_with(release: R, options: AttestedOptions) -> Result<Self>;
 }
 ```
 
 `AttestedKeyProvider<R>` implements `KeyProvider`. Each backend owns an `EvidenceSource`; the wrapper
 owns timing and failure rules only.
 
-- **`id()` returns the inner provider's id.** Startup rejects any DEK record whose `provider_id`
+- **`id()` returns the inner provider's id.** `AttestedRelease::id` states it, and a grant whose
+  provider has another id is refused. Startup rejects any DEK record whose `provider_id`
   differs (`crates/sparq-lws-core/src/store/blob_crypt.rs:349`), so a separate `attested` id would
   force a rewrap just to turn attestation on. Azure is the exception: locally wrapped keys have a
   different payload from `wrapKey`, so that backend needs its own id and a migration.
-- **`check_kek` and `rewrap` must be forwarded explicitly.** If the wrapper inherits the defaults, a
-  KEK mismatch passes unnoticed, and rotation is refused on backends that support it.
+- **`rewrap` must be forwarded explicitly.** If the wrapper inherits the trait's default, rotation is
+  refused on backends that support it. `check_kek` has no default.
 - **The AWS backend refuses `rewrap`.** Wrapping an existing DEK needs `Encrypt` or `ReEncrypt`, which
   cannot be attested. KEK rotation there creates new DEKs instead, and the backend needs a
   [previous, unwrap-only key](#rotating-the-aws-key) to open the old ones meanwhile.
@@ -319,17 +330,16 @@ The procedure is:
 
 ### Errors
 
-Add two variants to `sparq_lws_crypt::Error`, both without payloads:
+`sparq_lws_crypt::Error` has two variants for this, both without payloads:
 
 | Variant | Meaning | Handling |
 | --- | --- | --- |
-| `AttestationUnavailable` | The platform or attestation service produced no evidence. | Retry with backoff. |
+| `AttestationUnavailable` | The platform or attestation service produced no evidence, or none in time. | Retry with backoff. |
 | `ReleaseDenied` | The authority refused the request. | Alert an operator; retry slowly. |
 
 A denial must not become `AuthenticationFailed`, which callers read as tampering. Cloud responses
 often do not say whether identity or measurement caused a refusal, so the message must not claim to
-know. The enum is exhaustive and the crate is unpublished, so adding variants is acceptable now;
-`blob_crypt.rs` keeps flattening them into a backend error for HTTP callers.
+know. `blob_crypt.rs` flattens both into a backend error for HTTP callers.
 
 ### Caching and renewal
 
@@ -337,9 +347,11 @@ know. The enum is exhaustive and the crate is unpublished, so adding variants is
 - The lifetime is the shortest of the credential lifetime, the evidence lifetime and a configured
   maximum.
 - Renewal starts at roughly four fifths of the lifetime with jitter, as Google's launcher does
-  **[R]**. One renewal runs at a time; other callers keep using the current grant.
-- If renewal fails, the current grant stays usable until it expires. After that every call fails
-  closed. Failures use a short shared backoff, so a request burst does not become a KMS burst.
+  **[R]**. A background task does it, not the callers. So there is one renewal at a time, no call waits
+  for it, and an idle server keeps a current grant.
+- If renewal fails, the current grant stays usable until it expires. Then its provider is dropped, which
+  erases a KEK it holds, and every call fails closed. The task waits longer after each failure, up to
+  a minute, so a request burst does not become a KMS burst.
 - The DEK cache is separate and unchanged. It drops an expired key before asking for a new one, so
   losing the KMS stops reads once the DEK TTL passes.
 

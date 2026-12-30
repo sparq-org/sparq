@@ -13,7 +13,7 @@ mod write;
 
 pub use access::Access;
 pub use client::{Answer, Branch, Client, Gaps, Settings};
-pub use connection::{Connection, ConnectionLimits};
+pub use connection::{AsyncTransport, Connection, ConnectionLimits};
 pub use error::Error;
 #[cfg(not(target_family = "wasm"))]
 pub use store::FileStore;

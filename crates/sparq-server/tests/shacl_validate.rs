@@ -354,3 +354,44 @@ async fn read_auth_gates_the_endpoint() {
         .unwrap();
     assert_eq!(resp.status(), 200);
 }
+
+#[tokio::test]
+async fn validation_stops_at_the_limits_of_a_query() {
+    let run = |config: ServerConfig| async move {
+        let base = spawn_with(VIOLATING_DATA, true, config).await;
+        let request = client().post(format!("{base}/shacl/validate"));
+        let request = request.header("Content-Type", "text/turtle").body(SHAPES);
+        request.send().await.unwrap().status().as_u16()
+    };
+    let default = ServerConfig::default;
+    let no_time = Some(std::time::Duration::ZERO);
+    assert_eq!(run(ServerConfig { query_timeout: no_time, ..default() }).await, 503);
+    assert_eq!(run(ServerConfig { max_query_rows: Some(0), ..default() }).await, 413);
+    assert_eq!(run(ServerConfig { max_query_rows: Some(1), ..default() }).await, 200);
+}
+
+/// Shapes that all name one list with a long text.
+fn sharing_a_long_text(shapes: usize) -> String {
+    let long = "x".repeat(500_000);
+    let users: String = (0..shapes).map(|i| format!("ex:s{i} a sh:NodeShape ; sh:in ex:list . ")).collect();
+    format!(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://example.org/> .
+         @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+         {users} ex:list rdf:first '{long}' ; rdf:rest () ."
+    )
+}
+
+#[tokio::test]
+async fn shapes_that_a_limit_cuts_get_no_verdict() {
+    let base = spawn(VIOLATING_DATA, true).await;
+    for (shapes, status) in [(3, 200), (3_000, 413)] {
+        let resp = client()
+            .post(format!("{base}/shacl/validate"))
+            .header("Content-Type", "text/turtle")
+            .body(sharing_a_long_text(shapes))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status, "{shapes} shapes");
+    }
+}

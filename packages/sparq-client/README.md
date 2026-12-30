@@ -34,6 +34,13 @@ copy is the **single source of truth**, kept byte-identical to a fresh wasm buil
   [vector](../../crates/sparq-vectors-wasm/README.md) constructors on demand.
   Each caller owns its dataset and calls `free()` when done. The vector bundle runs
   exact scans. Its label hashing compares spelling, not meaning.
+- `loadPolicyModule(basePath)`, `loadProvModule(basePath)` and `loadFedClientModule(basePath)`
+  load the workbench's [ODRL](../../crates/sparq-policy-wasm/README.md),
+  [lineage](../../crates/sparq-prov-wasm/README.md) and
+  [federated planning](../../crates/sparq-fedclient-wasm/README.md) modules on demand.
+  `fetchPlanningDescriptors(url, signal?)` reads the service description and VoID as
+  separate `FetchOutcome<string>` values after checking the endpoint. Each read is an
+  unauthenticated GET, capped at 128 KiB. The planner itself never contacts a source.
 - **RDF-document display + serialisation helpers** (`sq-8uew` / `sq-gb4o`, all dependency-free
   and DOM-free so the site and the Tauri 2 webview share one copy): `prettyTurtle(input, opts?)`
   / `prettyTrig(input, opts?)` reshape the engine's FLAT N-Triples / N-Quads

@@ -99,6 +99,7 @@ mod numeric_capacity;
 // suffices; the rayon-parallel branches use a captured `Limits` snapshot to cap
 // their own work and the next on-thread check converts that into the error.
 pub(crate) mod budget;
+pub(crate) mod computed_strings;
 
 // ---- EXPLAIN ANALYZE operator trace (T22) -------------------------------------
 //
@@ -337,7 +338,13 @@ impl sjoin::Budget for EngineBudget {
 
     #[inline]
     fn poll_within_group(&self) -> bool {
-        !budget::working_set_limited()
+        true
+    }
+
+    /// A row or byte cap would refuse the finished group anyway.
+    #[inline]
+    fn refuses(&self, rows: usize) -> bool {
+        budget::working_set_limited() && budget::exhausted(rows)
     }
 }
 
@@ -356,8 +363,9 @@ fn is_local(id: Id) -> bool {
 /// byte-accounted budget's local-vocab accounting. The struct itself plus the lexical
 /// bytes of the value/IRI (+ datatype IRI / language tag for a literal). A LOWER bound
 /// (ignores allocator overhead), conservative in the same direction the rest of the cap
-/// is. The vocabulary and computed values charge the same estimate under a byte limit.
-fn local_term_bytes(t: &Term) -> usize {
+/// is. The vocabulary, computed values and the triples of a CONSTRUCT or DESCRIBE charge
+/// the same estimate under a byte limit.
+pub(crate) fn local_term_bytes(t: &Term) -> usize {
     let base = std::mem::size_of::<Term>();
     match t {
         Term::NamedNode(n) => base + n.as_str().len(),
@@ -377,6 +385,8 @@ fn local_term_bytes(t: &Term) -> usize {
 #[derive(Default)]
 pub struct LocalVocab<'dataset> {
     ebv_semantics: crate::EbvSemantics,
+    /// Bounds the strings this evaluation computes, on every thread it uses.
+    strings: computed_strings::ComputedStrings,
     terms: Vec<Term>,
     ids: FxHashMap<Term, Id>,
     /// Parallel to `terms`: the f64 value of each numeric local literal (NaN
@@ -387,7 +397,8 @@ pub struct LocalVocab<'dataset> {
     /// Bound outer terms for EXISTS expression substitution. Kept with
     /// this evaluation's vocabulary, so nested queries and Rayon workers cannot
     /// inherit another evaluation's bindings through thread-local state.
-    correlation: FxHashMap<Variable, Term>,
+    /// Each nested EXISTS inherits them all, so they are shared.
+    correlation: FxHashMap<Variable, std::sync::Arc<Term>>,
     /// The active dataset catalog is independent of the active graph.
     /// Nested GRAPH switches graph dictionaries without losing this borrowed
     /// catalog; it is scoped to this evaluation, with no cloning or global state.
@@ -417,6 +428,7 @@ impl<'dataset> LocalVocab<'dataset> {
         };
         Self {
             ebv_semantics: budget::ebv_semantics(),
+            strings: computed_strings::ComputedStrings::new(budget::max_bytes()),
             dataset: Some(dataset),
             blank_nodes: Some(blank_nodes),
             ..Self::default()
@@ -427,6 +439,7 @@ impl<'dataset> LocalVocab<'dataset> {
     fn nested(&self) -> Self {
         Self {
             ebv_semantics: self.ebv_semantics,
+            strings: self.strings.nested(),
             dataset: self.dataset,
             blank_nodes: self.blank_nodes.clone(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -438,6 +451,17 @@ impl<'dataset> LocalVocab<'dataset> {
     /// Interns a term, returning a stable id: equal terms get the same id so
     /// DISTINCT, GROUP BY, joins and equality work on computed values.
     fn intern(&mut self, t: Term) -> Id {
+        let computed = self.terms.len();
+        let id = self.intern_stored(t);
+        if self.terms.len() > computed {
+            self.strings.retain(id, &self.terms[computed]);
+        }
+        id
+    }
+    /// [`Self::intern`] for a term copied from another graph of the dataset, which
+    /// does not count as a computed string.
+    #[inline]
+    fn intern_stored(&mut self, t: Term) -> Id {
         if let Term::Literal(literal) = &t {
             // Sticky: interning cannot turn an evaluation-capacity failure into unbound.
             let _ = budget::check_temporal(literal.value(), literal.datatype().as_str());
@@ -469,6 +493,7 @@ impl<'dataset> LocalVocab<'dataset> {
     /// already present at the mark did not append an entry, so it keeps its original ID.
     #[cfg(any(not(target_arch = "wasm32"), feature = "service", feature = "service-local"))]
     fn rollback_to(&mut self, mark: usize) {
+        self.strings.forget_from(mark);
         for t in self.terms.drain(mark..) {
             self.ids.remove(&t);
         }
@@ -684,6 +709,16 @@ mod aggregation;
 pub(crate) use self::aggregation::*;
 #[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
 mod id_groups;
+/// Whether the differentials of this crate walk every combination of their axes.
+///
+/// Set `SPARQ_FULL_DIFFERENTIALS` for that. The suites that run after a merge set it; the
+/// pull-request check does not. Unset, the cheap cases still run in full, and the expensive
+/// ones, which are nearly all of the cost, take turns.
+#[cfg(test)]
+fn full_differential_grid() -> bool {
+    std::env::var_os("SPARQ_FULL_DIFFERENTIALS").is_some_and(|v| !v.is_empty())
+}
+
 #[cfg(all(test, not(any(target_arch = "wasm32", feature = "vectorized"))))]
 mod id_groups_tests;
 #[cfg(not(target_arch = "wasm32"))]

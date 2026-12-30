@@ -146,18 +146,20 @@ fn supported(q: &Quad) -> bool {
                 && (!object.starts_with(ACL) || RefMode::from_acl_iri(object).is_some())
         }
         _ => {
-            return matches!(
-                local,
-                "resource"
-                    | "accessControlResource"
-                    | "accessControl"
-                    | "memberAccessControl"
-                    | "apply"
-                    | "allOf"
-                    | "anyOf"
-                    | "noneOf"
-                    | "access"
-            )
+            // The object is a node; the parser reads no blank ones.
+            return !object.is_empty()
+                && matches!(
+                    local,
+                    "resource"
+                        | "accessControlResource"
+                        | "accessControl"
+                        | "memberAccessControl"
+                        | "apply"
+                        | "allOf"
+                        | "anyOf"
+                        | "noneOf"
+                        | "access"
+                );
         }
     };
     match object.strip_prefix(ACP) {

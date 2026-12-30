@@ -671,6 +671,13 @@ jobs:
         if: needs.config.outputs.mode == 'full'
         working-directory: js
         run: npm run build:wasm
+      - name: Build workbench policy, lineage and federation bundles
+        if: needs.config.outputs.mode == 'full'
+        working-directory: js
+        run: |
+          npm run build:policy-wasm
+          npm run build:prov-wasm
+          npm run build:fedclient-wasm
       - name: Build the GUI frontend static export (root-relative; embedded by the shell)
         if: needs.config.outputs.mode == 'full'
         run: |

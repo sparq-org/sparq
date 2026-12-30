@@ -79,6 +79,9 @@ const StreamingTool = lazyPanel(() =>
 const ServerTool = lazyPanel(() =>
   import("@/components/workbench/server-tool").then((m) => ({ default: m.ServerTool })),
 );
+const LineageTool = lazyPanel(() =>
+  import("@/components/workbench/lineage-tool").then((m) => ({ default: m.LineageTool })),
+);
 const OdrlTool = lazyPanel(() =>
   import("@/components/workbench/odrl-tool").then((m) => ({ default: m.OdrlTool })),
 );
@@ -125,9 +128,7 @@ const TOOL_PANELS: Record<string, ToolPanelEntry> = {
   "full-text": { Component: FullTextTool, override: FULL_TEXT_TOOL_OVERRIDE },
   streaming: { Component: StreamingTool, override: STREAMING_TOOL_OVERRIDE },
   server: { Component: ServerTool, override: SERVER_TOOL_OVERRIDE },
-  // [FABLE-5] sq-ixc3.15 — the ODRL policy tool: a working panel over the desktop's NATIVE
-  // engine (evaluate + fail-closed gated preview); the hosted web build degrades honestly
-  // inside the panel (the `live-native` tier's framing).
+  lineage: { Component: LineageTool },
   odrl: { Component: OdrlTool, override: ODRL_TOOL_OVERRIDE },
   // [FABLE-5] sq-ixc3.19 — the visual query-plan explorer (EXPLAIN/ANALYZE operator tree +
   // q-error heat + the this-workbench query monitor with endpoint Kill).

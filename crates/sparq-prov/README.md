@@ -8,6 +8,10 @@ optionally records *who/what/when* produced them, as standard PROV-O RDF:
 a `prov:Activity` (the operation, time-stamped), a `prov:Entity` (the result),
 and the lineage edges `prov:wasGeneratedBy`, `prov:used`, `prov:wasDerivedFrom`.
 
+The activity label records `CONSTRUCT`, `DESCRIBE` or the update kind. Follow
+`prov:qualifiedAssociation/prov:hadPlan` to the `prov:Plan` whose `prov:value`
+is the verbatim SPARQL. The association names the agent if supplied.
+
 [PROV-O]: https://www.w3.org/TR/prov-o/
 
 > Bead sq-ntcg · CDMC capability gap **CD-1** (first-class data lineage).
@@ -60,10 +64,9 @@ let nt      = d.prov_ntriples();    // …or canonical N-Triples
   `E prov:wasGeneratedBy A` · `A prov:used Iᵢ` · `E prov:wasDerivedFrom Iᵢ` ·
   (optional) `A prov:wasAssociatedWith <agent>`. Every IRI is absolute, so the
   graph is valid PROV-O that round-trips through any RDF parser.
-- **Opt-in, zero core overhead** — a standalone member (like `sparq-canon`):
-  nothing in sparq's default build or the wasm artifact depends on it, so the
-  capability is **off by default** and the lean core is byte-identical without
-  it. Pull it in explicitly only where you need lineage.
+- **Opt-in** — pull in this crate explicitly or load the separate
+  [`sparq-prov-wasm`](../sparq-prov-wasm/README.md) bundle used by the Lineage tool.
+  The lean core and default wasm bundle stay independent of lineage.
 - **Configurable identity** — IRIs default to stable, content-addressed
   `urn:sparq:prov:` nodes (same derivation ⇒ same IRIs); set `ProvConfig`
   `activity`/`entity`/`used`/`agent` to integrate with an external provenance

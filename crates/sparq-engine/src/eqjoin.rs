@@ -1209,6 +1209,7 @@ fn value_join(
         let n = if all { right.rows.len() } else { hard.len() };
         for ri in (0..n).map(|i| if all { i } else { hard[i] }) {
             let rrow = &right.rows[ri];
+            budget::check_row()?;
             if !out.next_pair()? || (pair_true(lrow[lc], rrow[rc])? && out.push(lrow, rrow)?) {
                 return Ok(());
             }
@@ -2904,7 +2905,7 @@ mod tests {
             } else {
                 g
             };
-            let sample = trial == 0 && !super::super::id_groups_tests::full_differential_grid();
+            let sample = trial == 0 && !super::super::full_differential_grid();
             for (shape, body) in [
                 TWO_SIDES.to_owned(),
                 "?a ex:p ?x ; ex:t ?t . ?b ex:q ?y FILTER(?y = ?x && ?a != ex:l3)".to_owned(),

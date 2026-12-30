@@ -549,13 +549,13 @@ SPARQL engine and ~20 showcase surfaces, and the MVP workbench + server-connect 
 | MPC federation (additive sharing) | Multi-party threshold demo | **`live-sim`** — `mpc-demo.tsx`, `mpc-sim.ts` — a faithful JS illustration, **not** the native `sparq-mpc` protocol, no CSPRNG, **not** live MPC |
 | Access control (Solid WAC/ACP) FROM NAMED restriction | (user, app)-pair → different result sets | **`live`** (engine restriction) — `solid-pairs-demo.tsx`; ACP decision materialized at build time |
 | HTTP server: SPARQL Protocol, GSP, `/metrics`, WS+SSE subscriptions, VoID/Service Description | Connect-to-endpoint mode + live subscription stream + health panel | **`live` (against the user's own server)** — SHIPPED in the GUI/site as endpoint mode (`sq-2mke`, `connect-panel.tsx`), subscriptions (`sq-9ij6`, `subscriptions-view.tsx`), health (`sq-he72`). The static Pages demo of these stays a `walkthrough`; the app drives a real endpoint |
-| Federation client (TPF/brTPF/SPARQL, pushdown) | Multi-source federation plan + per-leaf fan-out | **`soon`** — `sparq-fedclient` native, feature-gated; no GUI surface yet |
-| Usage-control policy (ODRL) conflict/containment | Policy editor + conflict/refinement view | **`soon`** — `sparq-policy` (`contains` / `detect_conflicts`); no GUI |
-| PROV-O lineage of derived data | Lineage graph of a CONSTRUCT derivation | **`soon`** — `sparq-prov` (`derive_construct`); no GUI |
+| Federation client (TPF/brTPF/SPARQL, pushdown) | Source selection, estimated join tree and requests | **`live-new-wasm`** — Plan explorer uses `sparq-fedclient-wasm` to plan locally without executing |
+| Usage-control policy (ODRL) conflict/containment | Rules, conflicts, two-way comparison and per-requester preview | **`live-new-wasm`** — `sparq-policy-wasm` checks the editors on both hosts. Desktop previews use `odrl_preview` |
+| PROV-O lineage of derived data | CONSTRUCT or DESCRIBE and its record | **`live-new-wasm`** — `sparq-prov-wasm`. Adding to the workspace is explicit |
 
 The honest pattern: everything in the **lean wasm bundle** (core SPARQL, data formats,
 SHACL) is `live`. Everything that is an opt-in **native crate not compiled to wasm**
-(nlq, fedclient, policy, prov, native MPC) is `walkthrough` / `live-sim` /
+(nlq, native MPC) is `walkthrough` / `live-sim` /
 `soon`, because the GitHub Pages host has no backend and those crates aren't in `js/wasm`.
 
 ### MVP — a credible workbench around the live engine (SHIPPED)
@@ -637,10 +637,9 @@ e. **Credentials** supports import and query on both hosts (§2b).
 10. **Vector + Geo (`sq-zeai`, `live-new-wasm`).** Both tools read the current workspace
     when opened and after edits. The site uses the same bundles on small samples, with
     labelled captured answers available while loading or offline.
-11. **Policy / PROV / Federation views (`sq-6v53`, `soon` today).** An ODRL policy editor +
-    conflict / containment view over `sparq-policy`; a PROV-O lineage graph over
-    `sparq-prov::derive_construct`; a federation-plan visualiser over `sparq-fedclient`.
-    Each needs either a wasm port or endpoint mode first.
+11. **Policy / PROV / Federation views (`live-new-wasm`).** The three tools load
+    separate bundles on demand. Lineage records declared inputs. Only an explicit
+    descriptor read in Federated plan contacts a source.
 12. **Paginated / lazy results (`sq-9w4t`).** Page-wise query evaluation with a bounded
     read-ahead cache, for large result sets in the embedded store.
 

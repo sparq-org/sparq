@@ -67,3 +67,35 @@ fn a_document_without_rules_denies() {
         .unwrap();
     assert!(!empty.evaluate(&Request::new("urn:act")).allow);
 }
+
+#[wasm_bindgen_test]
+fn policy_analysis_is_three_valued() {
+    let policy = Policy::new(POLICY, "turtle").ok().unwrap();
+    let empty = Policy::new("", "turtle").ok().unwrap();
+    let conflicts: serde_json::Value = serde_json::from_str(&policy.detect_conflicts()).unwrap();
+    assert_eq!(conflicts[0]["overlap"], "possible");
+    assert_eq!(conflicts[0]["prohibition"], "urn:not-mallory");
+    assert_eq!(policy.contains(&empty), "unknown");
+    let refused = Policy::new(
+        &POLICY.replace("a odrl:Set", "a odrl:Set ; odrl:conflict odrl:perm"),
+        "turtle",
+    )
+    .ok()
+    .unwrap();
+    assert!(refused.conflict_admissibility().unwrap().contains("perm"));
+    assert!(refused.rules().contains("urn:may"));
+    assert!(!refused.evaluate(&read("urn:research", "urn:alice")).allow);
+}
+
+#[wasm_bindgen_test]
+fn uses_the_solid_rewrite_and_reports_errors() {
+    use sparq_policy_wasm::wrap_for_view;
+    let opted =
+        "SELECT ?s FROM <http://www.w3.org/ns/solid/sparql#union-default-graph> WHERE { ?s ?p ?o }";
+    assert!(wrap_for_view(opted).ok().unwrap().contains("GRAPH"));
+    assert!(wrap_for_view("SELECT").is_err());
+    assert!(wrap_for_view(&" ".repeat(65_537)).is_err());
+    assert!(Policy::new(&" ".repeat(262_145), "turtle").is_err());
+    assert!(Policy::new(&"[".repeat(5000), "turtle").is_err());
+    assert!(Policy::new(POLICY, "turtle").is_ok());
+}

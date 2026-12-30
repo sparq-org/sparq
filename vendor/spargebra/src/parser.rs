@@ -27,8 +27,6 @@ use deterministic_collections::HashSet;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::mem::take;
-#[cfg(feature = "standard-unicode-escaping")]
-use std::str::Chars;
 use std::str::FromStr;
 
 /// A SPARQL parser
@@ -266,7 +264,7 @@ enum SparqlSyntaxErrorKind {
 #[cfg(feature = "standard-unicode-escaping")]
 pub(super) fn unescape_unicode_codepoints(input: &str) -> Cow<'_, str> {
     if needs_unescape_unicode_codepoints(input) {
-        UnescapeUnicodeCharIterator::new(input).collect()
+        UnescapeUnicodeCharIterator { rest: input }.collect()
     } else {
         input.into()
     }
@@ -285,18 +283,7 @@ fn needs_unescape_unicode_codepoints(input: &str) -> bool {
 
 #[cfg(feature = "standard-unicode-escaping")]
 struct UnescapeUnicodeCharIterator<'a> {
-    iter: Chars<'a>,
-    buffer: String,
-}
-
-#[cfg(feature = "standard-unicode-escaping")]
-impl<'a> UnescapeUnicodeCharIterator<'a> {
-    fn new(string: &'a str) -> Self {
-        Self {
-            iter: string.chars(),
-            buffer: String::with_capacity(9),
-        }
-    }
+    rest: &'a str,
 }
 
 #[cfg(feature = "standard-unicode-escaping")]
@@ -304,59 +291,24 @@ impl Iterator for UnescapeUnicodeCharIterator<'_> {
     type Item = char;
 
     fn next(&mut self) -> Option<char> {
-        let c = if self.buffer.is_empty() {
-            self.iter.next()?
-        } else {
-            self.buffer.remove(0)
+        let input = self.rest;
+        let digits = match input.as_bytes() {
+            [b'\\', b'u', ..] => 4,
+            [b'\\', b'U', ..] => 8,
+            _ => 0,
         };
-        match c {
-            '\\' => match self.iter.next() {
-                Some('u') => {
-                    self.buffer.push('u');
-                    for _ in 0..4 {
-                        if let Some(c) = self.iter.next() {
-                            self.buffer.push(c);
-                        } else {
-                            return Some('\\');
-                        }
-                    }
-                    if let Some(c) = u32::from_str_radix(&self.buffer[1..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                    {
-                        self.buffer.clear();
-                        Some(c)
-                    } else {
-                        Some('\\')
-                    }
-                }
-                Some('U') => {
-                    self.buffer.push('U');
-                    for _ in 0..8 {
-                        if let Some(c) = self.iter.next() {
-                            self.buffer.push(c);
-                        } else {
-                            return Some('\\');
-                        }
-                    }
-                    if let Some(c) = u32::from_str_radix(&self.buffer[1..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                    {
-                        self.buffer.clear();
-                        Some(c)
-                    } else {
-                        Some('\\')
-                    }
-                }
-                Some(c) => {
-                    self.buffer.push(c);
-                    Some('\\')
-                }
-                None => Some('\\'),
-            },
-            _ => Some(c),
+        let escaped = input
+            .get(2..2 + digits)
+            .filter(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| char::from_u32(u32::from_str_radix(hex, 16).ok()?));
+        if escaped.is_some() {
+            self.rest = &input[2 + digits..];
+            return escaped;
         }
+        let mut chars = input.chars();
+        let c = chars.next();
+        self.rest = chars.as_str();
+        c
     }
 }
 

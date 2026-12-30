@@ -1250,6 +1250,17 @@ class RealMetadataShapeTests(unittest.TestCase):
                 self.assertIn(f"{crate}-wasm", cs._LANE_SEEDS["wasm"])
                 self.assertTrue(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]))
 
+    def test_workbench_plans_and_lineage_run_their_wasm_bundles(self):
+        for name in ("fedclient", "prov"):
+            bundle = f"sparq-{name}-wasm"
+            for crate in (f"sparq-{name}", bundle):
+                with self.subTest(crate=crate):
+                    sel = cs.select([f"crates/{crate}/src/lib.rs"], self.meta)
+                    self.assertEqual(sel.mode, "selected")
+                    self.assertIn(bundle, sel.affected)
+                    self.assertIn(bundle, cs._LANE_SEEDS["wasm"])
+                    self.assertTrue(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]))
+
     def test_hdt_only_pr_skips_fuzz_and_wasm(self):
         # Neither the fuzz seeds nor the browser bundles depend on HDT.
         sel = cs.select(["crates/sparq-hdt/src/lib.rs"], self.meta)

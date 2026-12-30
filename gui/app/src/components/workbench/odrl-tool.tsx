@@ -3,35 +3,23 @@
 // [FABLE-5] sq-ixc3.15 — the ODRL policy tool: author/validate a policy, evaluate a request,
 // and preview the access-controlled result set per requester NEXT TO the ungated rows.
 //
-// The whole round-trip runs in ONE native command (`odrl_preview`, gui/src-tauri/src/odrl.rs):
-// parse the Turtle ODRL policy → evaluate the (party, action, target) request per requester →
-// decide `read` on every named graph per requester → run the SAME SPARQL query ungated AND per
-// requester over exactly the graphs the policy's own verdict grants. NATIVE-ONLY: the ODRL stack
-// is not in the in-tab wasm bundle, so the hosted web build degrades honestly (WEB_ODRL_MESSAGE,
-// run disabled) — never a fabricated decision.
-//
-// Follows the GUI workbench translation rule (research/gui-design.md §A.4/§A.5): marketing
-// chrome CUT, live-result rendering only, honest error messaging. FAIL-CLOSED UX invariants:
-//   - A malformed policy renders the deny-everything banner with the parser's verbatim reason;
-//     every gated pane shows the REAL zero-row result over the empty granted set.
-//   - A requester's pane lists the named graphs the policy HID versus the ungated pane, so a
-//     prohibition visibly flips a previously visible graph to hidden.
-//   - No result is ever synthesized in the webview; every row comes from the native engine.
-
 import * as React from "react";
 import { Scale, Loader2, Play } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
-import { toolById, TIER_META } from "@/data/tools";
+import { TIER_META } from "@/data/tools";
+import { basePath } from "@/lib/base-path";
+import { PolicyAnalysis } from "@/components/workbench/policy-analysis";
+import { TermTable } from "@/components/workbench/term-table";
 import { WorkbenchSparqlEditor } from "@/components/workbench/sparql-editor";
 import { WorkbenchTurtleEditor } from "@/components/workbench/turtle-editor";
 import { recordAppError } from "@/lib/app-errors";
 import { useEngine } from "@/lib/engine-context";
+import { queryUsesService } from "@/lib/federation";
 import { isTauriRuntime, nativeOdrlPreview } from "@/lib/tauri-ipc";
 import {
-  WEB_ODRL_MESSAGE,
   ODRL_ACTIONS,
   SAMPLE_DATASET_TRIG,
   SAMPLE_POLICY_TTL,
@@ -43,7 +31,7 @@ import {
   type OdrlPreviewResult,
   type OdrlPane,
 } from "@/lib/odrl";
-import { isAskResult, termValue, type SparqlResults } from "@sparq/client";
+import { isAskResult, loadPolicyModule, loadSparq, termValue, type SparqlResults } from "@sparq/client";
 
 // [FABLE-5] sq-qgkwy.2 — the override lives in the sibling `.meta.ts` (eagerly bundled for the
 // rail/tab honesty read path) so THIS panel module can stay behind a lazy dynamic import().
@@ -115,32 +103,13 @@ function LabeledEditor({
 function PaneTable({ results }: { results: SparqlResults }) {
   const vars = results.head?.vars ?? [];
   const rows = results.results?.bindings ?? [];
-  if (rows.length === 0) {
-    return <p className="px-2 py-1.5 text-xs text-muted-foreground">(0 rows)</p>;
-  }
   return (
-    <table className="w-full text-left text-xs">
-      <thead className="border-b bg-card">
-        <tr>
-          {vars.map((v) => (
-            <th key={v} className="px-2 py-1 font-medium text-muted-foreground">
-              ?{v}
-            </th>
-          ))}
-        </tr>
-      </thead>
-      <tbody>
-        {rows.map((row, ri) => (
-          <tr key={ri} className="border-b">
-            {vars.map((v) => (
-              <td key={v} className="px-2 py-1 font-mono">
-                {termValue(row[v]) ?? ""}
-              </td>
-            ))}
-          </tr>
-        ))}
-      </tbody>
-    </table>
+    <TermTable
+      label="Preview results"
+      columns={vars.map((v) => `?${v}`)}
+      count={rows.length}
+      row={(i) => vars.map((v) => termValue(rows[i][v]) ?? "")}
+    />
   );
 }
 
@@ -222,9 +191,12 @@ function RequesterPane({
 
 export function OdrlTool() {
   const native = isTauriRuntime();
-  const { snapshotStore } = useEngine();
+  const { snapshotStore, storeEpoch } = useEngine();
 
   const [policy, setPolicy] = React.useState(SAMPLE_POLICY_TTL);
+  const [compare, setCompare] = React.useState(
+    "@prefix odrl: <http://www.w3.org/ns/odrl/2/> .\n<urn:b> a odrl:Set ; odrl:permission [ odrl:action odrl:read ] .",
+  );
   const [datasetSource, setDatasetSource] = React.useState<DatasetSource>("sample");
   const [sampleDataset, setSampleDataset] = React.useState(SAMPLE_DATASET_TRIG);
   const [action, setAction] = React.useState(ODRL_ACTIONS[0].iri);
@@ -232,57 +204,47 @@ export function OdrlTool() {
   const [requesterA, setRequesterA] = React.useState<string>(SAMPLE_REQUESTERS[0]);
   const [requesterB, setRequesterB] = React.useState<string>(SAMPLE_REQUESTERS[1]);
   const [query, setQuery] = React.useState(SAMPLE_QUERY);
-  const [run, setRun] = React.useState<RunState>({ kind: "idle" });
+  const [last, setLast] = React.useState<{ input: object; state: RunState }>();
+  const serial = React.useRef(0);
+  const tier = TIER_META[native ? "live-native" : "live-new-wasm"];
+  const dataset = datasetSource === "sample" ? sampleDataset : storeEpoch;
+  const input = React.useMemo(() => ({
+    policy, action, target, requesters: [requesterA, requesterB], query, dataset,
+  }), [policy, action, target, requesterA, requesterB, query, dataset]);
+  const run: RunState = last?.input === input ? last.state : { kind: "idle" };
 
-  // toolById (not tool-panel's resolveTool) to avoid an import cycle with the registry; the
-  // override does not change the tier, so the base read is the honest one.
-  const tool = toolById("odrl");
-  const tier = tool ? TIER_META[tool.tier] : null;
-
-  const onRun = React.useCallback(() => {
-    // The live-store snapshot is N-Quads; the editable sample is TriG.
-    const dataset =
-      datasetSource === "sample" ? sampleDataset : (snapshotStore() ?? "");
-    const format = datasetSource === "sample" ? "trig" : "nquads";
-    setRun({ kind: "running" });
-    void nativeOdrlPreview({
-      dataset,
-      format,
-      policy,
-      action,
-      target,
-      requesters: [requesterA, requesterB],
-      query,
-    }).then(
-      (preview) => {
-        // `null` = not in the desktop shell (the button is disabled there, but stay honest).
-        if (preview === null) setRun({ kind: "error", message: WEB_ODRL_MESSAGE });
-        else setRun({ kind: "result", preview });
-      },
-      (err) => {
-        recordAppError("policy", err);
-        setRun({
-          kind: "error",
-          message: err instanceof Error ? err.message : String(err),
-        });
-      },
-    );
-  }, [
-    datasetSource,
-    sampleDataset,
-    snapshotStore,
-    policy,
-    action,
-    target,
-    requesterA,
-    requesterB,
-    query,
-  ]);
+  async function onRun() {
+    if (run.kind === "running") return;
+    const id = ++serial.current;
+    setLast({ input, state: { kind: "running" } });
+    try {
+      const data = typeof dataset === "string" ? dataset : snapshotStore();
+      if (data === null) throw new Error("Could not snapshot the workspace.");
+      const args = { ...input, dataset: data, format: datasetSource === "sample" ? "trig" : "nquads" };
+      let preview;
+      if (native) {
+        preview = await nativeOdrlPreview(args);
+        if (!preview) throw new Error("The desktop preview command is unavailable.");
+      } else {
+        if (queryUsesService(query)) throw new Error("The browser cannot run SERVICE. Remove it from the query.");
+        const [Store, module, { previewPolicy }] = await Promise.all([
+          loadSparq({ basePath: basePath() }), loadPolicyModule(basePath()), import("@/lib/odrl-web"),
+        ]);
+        preview = previewPolicy(Store, module, args);
+      }
+      if (serial.current === id) setLast({ input, state: { kind: "result", preview } });
+    } catch (err) {
+      recordAppError("policy", err);
+      if (serial.current === id) {
+        const message = err instanceof Error ? err.message : String(err);
+        setLast({ input, state: { kind: "error", message } });
+      }
+    }
+  }
 
   return (
-    <div className="flex h-full flex-col overflow-auto">
-      {/* Operational header: icon + verb + the honesty tier dot. */}
-      <div className="flex items-center gap-2 border-b bg-card px-3 py-1.5">
+    <div data-tool-panel="odrl" className="h-full scroll-pt-32 overflow-auto">
+      <div className="sticky top-0 z-20 flex flex-wrap items-center gap-2 border-b bg-card px-3 py-1.5">
         <Scale className="size-4 text-primary" aria-hidden />
         <h2 className="text-sm font-semibold">Policies (ODRL)</h2>
         {tier && (
@@ -294,38 +256,46 @@ export function OdrlTool() {
             {tier.label}
           </span>
         )}
+        <span role="status" className="text-xs text-muted-foreground">
+          {run.kind === "result" ? "Results below." : run.kind === "error" ? "Error below." : ""}
+        </span>
         <Button
           size="sm"
           onClick={onRun}
-          disabled={!native || run.kind === "running"}
+          aria-disabled={run.kind === "running"}
           data-odrl-run=""
           className="ml-auto"
         >
           {run.kind === "running" ? <Loader2 className="animate-spin" /> : <Play />}
           Evaluate + preview
         </Button>
+        <p className="w-full text-xs text-muted-foreground" data-odrl-verdict-note="">
+          This preview shows the policy’s own verdict for each requester. It does not enforce access
+          control. A server also applies its own access rules, so its answers can differ.
+        </p>
       </div>
 
-      {/* Honest web-build degradation: the ODRL stack is not in the wasm bundle. */}
-      {!native && (
-        <p
-          data-odrl-web-note=""
-          className="border-b bg-card px-3 py-2 text-xs text-[var(--warning)]"
-        >
-          {WEB_ODRL_MESSAGE}
-        </p>
-      )}
-
-      {/* Authoring: policy + dataset. */}
       <div className="grid gap-3 p-3 md:grid-cols-2">
         <LabeledEditor
           editor={WorkbenchTurtleEditor}
-          label="ODRL policy (Turtle)"
+          label="ODRL policy A (Turtle)"
           value={policy}
           onChange={setPolicy}
           hook="data-odrl-policy"
-          height="h-72"
+          height="h-56"
         />
+        <LabeledEditor
+          editor={WorkbenchTurtleEditor}
+          label="Compare with policy B (Turtle)"
+          value={compare}
+          onChange={setCompare}
+          hook="data-odrl-compare"
+          height="h-56"
+        />
+      </div>
+      <PolicyAnalysis policy={policy} compare={compare} onChange={setPolicy} />
+
+      <div className="grid gap-3 p-3 md:grid-cols-2">
         <div className="flex flex-col gap-2">
           <div className="flex items-center gap-3 text-xs">
             <span className="font-medium text-muted-foreground">Dataset</span>
@@ -361,65 +331,61 @@ export function OdrlTool() {
             />
           ) : (
             <p className="rounded-md border bg-card p-2 text-xs text-muted-foreground">
-              The whole live workspace store (every named graph) is snapshotted to the native
-              engine at run time. Gating decides per NAMED graph — data in the default graph is
-              not addressable by an ODRL target.
+              The preview reads a snapshot of the workspace when you run it. Each named graph
+              needs a read grant. The gated default graph starts empty.
             </p>
           )}
         </div>
-      </div>
-
-      {/* Request form: action / target / the two requesters. */}
-      <div className="grid gap-3 px-3 pb-3 md:grid-cols-4">
-        <div className="flex flex-col gap-1">
-          <label htmlFor="odrl-action" className="text-xs font-medium text-muted-foreground">
-            Action
-          </label>
-          <select
-            id="odrl-action"
-            data-odrl-action=""
-            value={action}
-            onChange={(e) => setAction(e.target.value)}
-            className="rounded-md border bg-background px-2 py-1.5 font-mono text-xs outline-none focus:ring-2 focus:ring-ring"
-          >
-            {ODRL_ACTIONS.map((a) => (
-              <option key={a.iri} value={a.iri}>
-                odrl:{a.label}
-              </option>
+        <div className="space-y-3">
+          <div className="grid gap-3 lg:grid-cols-2">
+            <div className="flex flex-col gap-1">
+              <label htmlFor="odrl-action" className="text-xs font-medium text-muted-foreground">
+                Action
+              </label>
+              <select
+                id="odrl-action"
+                data-odrl-action=""
+                value={action}
+                onChange={(e) => setAction(e.target.value)}
+                className="rounded-md border bg-background px-2 py-1.5 font-mono text-xs outline-none focus:ring-2 focus:ring-ring"
+              >
+                {ODRL_ACTIONS.map((a) => (
+                  <option key={a.iri} value={a.iri}>
+                    odrl:{a.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {(
+              [
+                ["Target (named graph IRI)", target, setTarget, "data-odrl-target"],
+                ["Requester A (WebID)", requesterA, setRequesterA, "data-odrl-requester-a"],
+                ["Requester B (WebID)", requesterB, setRequesterB, "data-odrl-requester-b"],
+              ] as const
+            ).map(([label, value, set, hook]) => (
+              <div key={hook} className="flex flex-col gap-1">
+                <span className="text-xs font-medium text-muted-foreground">{label}</span>
+                <input
+                  {...{ [hook]: "" }}
+                  value={value}
+                  onChange={(e) => set(e.target.value)}
+                  spellCheck={false}
+                  aria-label={label}
+                  className="rounded-md border bg-background px-2 py-1.5 font-mono text-xs outline-none focus:ring-2 focus:ring-ring"
+                />
+              </div>
             ))}
-          </select>
-        </div>
-        {(
-          [
-            ["Target (named graph IRI)", target, setTarget, "data-odrl-target"],
-            ["Requester A (WebID)", requesterA, setRequesterA, "data-odrl-requester-a"],
-            ["Requester B (WebID)", requesterB, setRequesterB, "data-odrl-requester-b"],
-          ] as const
-        ).map(([label, value, set, hook]) => (
-          <div key={hook} className="flex flex-col gap-1">
-            <span className="text-xs font-medium text-muted-foreground">{label}</span>
-            <input
-              {...{ [hook]: "" }}
-              value={value}
-              onChange={(e) => set(e.target.value)}
-              spellCheck={false}
-              aria-label={label}
-              className="rounded-md border bg-background px-2 py-1.5 font-mono text-xs outline-none focus:ring-2 focus:ring-ring"
-            />
           </div>
-        ))}
-      </div>
 
-      {/* The SAME query every pane runs. */}
-      <div className="px-3 pb-3">
-        <LabeledEditor
-          editor={WorkbenchSparqlEditor}
-          label="SPARQL query (run ungated + per requester through the gated view)"
-          value={query}
-          onChange={setQuery}
-          hook="data-odrl-query"
-          height="h-28"
-        />
+          <LabeledEditor
+            editor={WorkbenchSparqlEditor}
+            label="SPARQL query (run ungated + per requester through the gated view)"
+            value={query}
+            onChange={setQuery}
+            hook="data-odrl-query"
+            height="h-28"
+          />
+        </div>
       </div>
 
       {/* Results. */}
@@ -451,10 +417,8 @@ function PreviewResult({ preview }: { preview: OdrlPreviewResult }) {
       {/* Policy validation status — malformed ⇒ the deny-everything banner, reason verbatim. */}
       {preview.policy_ok ? (
         <p className="text-xs text-muted-foreground" data-odrl-policy-ok="">
-          Policy OK — {preview.permissions} permission(s), {preview.prohibitions}{" "}
-          prohibition(s).
-          {preview.refused &&
-            " REFUSED: the policy's odrl:conflict strategy cannot be honored — nothing is granted (fail-closed)."}
+          Policy parsed · {preview.permissions} permission(s), {preview.prohibitions} prohibition(s).
+          {preview.refused && " Policy refused. Its conflict strategy cannot be honored. No graphs are granted."}
         </p>
       ) : (
         <pre
@@ -464,11 +428,6 @@ function PreviewResult({ preview }: { preview: OdrlPreviewResult }) {
           {describeMalformedPolicy(preview.policy_error ?? "unknown parse error")}
         </pre>
       )}
-
-      <p className="text-xs text-muted-foreground" data-odrl-verdict-note="">
-        {"Each pane shows the policy's own verdict, decided per request for that requester. " +
-          "Enforcement on a sparq v0.1.5 server can differ from this preview."}
-      </p>
 
       {/* The two gated panes, side by side. */}
       <div className="flex flex-col gap-3 lg:flex-row">

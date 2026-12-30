@@ -1,0 +1,610 @@
+//! Lower a single SELECT basic graph pattern to the planner and pushdown models.
+//! No request is issued.
+
+use crate::planner::render_pattern_clause;
+use crate::pushdown::expression_vars;
+use crate::{
+    exclusive_groups, lower_leaf, push_group, Capability, ExclusiveGroup, Filter, FilterClass,
+    Interface, OrderKey, PushedGroup,
+};
+use spargebra::algebra::{Expression as E, GraphPattern as G, OrderExpression};
+use spargebra::term::{NamedNodePattern, TermPattern};
+use spargebra::{Query, SparqlParser};
+use sparq_fedplan::{
+    select_sources, Bgp, PatternSources, SourceCandidate, SourceDescriptor, Term, TriplePattern,
+    Var,
+};
+use std::collections::HashMap;
+
+/// A SELECT with one BGP. FILTER indices in requests refer to `filters` in this order.
+pub struct Select {
+    /// The user's projected variables, without the leading question marks.
+    pub projection: Vec<String>,
+    /// Query-order patterns, in the planner's vocabulary.
+    pub bgp: Bgp,
+    /// Individual conjuncts. A disjunction stays intact.
+    pub filters: Vec<Filter>,
+    order: Vec<OrderKey>,
+    order_vars: Vec<String>,
+    local_order: bool,
+    limit: Option<u64>,
+}
+
+/// An exclusive group, a single fragment, or one branch of a multi-source leaf.
+pub struct Request {
+    pub group: ExclusiveGroup,
+    pub exclusive: bool,
+    pub pushed: PushedGroup,
+}
+
+impl Select {
+    /// Parse the algebra before lowering it. Silently dropping an operator would change the plan.
+    pub fn parse(query: &str) -> Result<Self, String> {
+        let (parsed, versions) = SparqlParser::new()
+            .with_preserved_path_sequences()
+            .parse_query_with_versions(query)
+            .map_err(|e| {
+                if !query.trim().is_empty() && SparqlParser::new().parse_update(query).is_ok() {
+                    unsupported("SPARQL Update")
+                } else {
+                    format!("Invalid SPARQL: {e}")
+                }
+            })?;
+        if !versions.is_empty() {
+            return Err(unsupported("VERSION"));
+        }
+        let mut pattern = match parsed {
+            Query::Select {
+                dataset: None,
+                pattern,
+                ..
+            } => pattern,
+            Query::Select { .. } => return Err(unsupported("FROM")),
+            Query::Ask { .. } => return Err(unsupported("ASK")),
+            Query::Describe { .. } => return Err(unsupported("DESCRIBE")),
+            Query::Construct { .. } => return Err(unsupported("CONSTRUCT")),
+        };
+        let mut limit = None;
+        if let G::Slice {
+            inner,
+            start,
+            length,
+        } = pattern
+        {
+            if start != 0 || length.is_none() {
+                return Err(unsupported("OFFSET"));
+            }
+            limit = length.map(|n| n as u64);
+            pattern = *inner;
+        }
+        let G::Project { inner, variables } = pattern else {
+            return Err(unsupported(operator(&pattern)));
+        };
+        let projection = variables
+            .into_iter()
+            .map(|v| v.as_str().to_owned())
+            .collect();
+        pattern = *inner;
+        let mut order = Vec::new();
+        let mut order_vars = Vec::new();
+        let mut local_order = false;
+        if let G::OrderBy { inner, expression } = pattern {
+            for key in expression {
+                let descending = matches!(key, OrderExpression::Desc(_));
+                let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = key;
+                if !expression_vars(&e, &mut order_vars) {
+                    return Err(unsupported("ORDER BY EXISTS"));
+                }
+                if let E::Variable(v) = e {
+                    order.push(OrderKey {
+                        var: v.as_str().into(),
+                        descending,
+                    });
+                } else {
+                    // The endpoint renderer only accepts variable keys.
+                    local_order = true;
+                }
+            }
+            pattern = *inner;
+        }
+        let mut filters = Vec::new();
+        while let G::Filter { expr, inner } = pattern {
+            if matches!(*inner, G::Group { .. }) {
+                return Err(unsupported("HAVING"));
+            }
+            conjuncts(&expr, &mut filters)?;
+            pattern = *inner;
+        }
+        let G::Bgp { patterns } = pattern else {
+            return Err(unsupported(operator(&pattern)));
+        };
+        if patterns.is_empty() {
+            return Err(unsupported("empty WHERE"));
+        }
+        if limit.is_some() || query.contains('^') {
+            check_surface(query)?;
+        }
+        // A query blank node is an existential variable shared within this BGP.
+        let mut blanks = HashMap::new();
+        let mut id = 0;
+        let mut prefix = "__blank".to_owned();
+        while query.contains(&prefix) {
+            id += 1;
+            prefix = format!("__blank{id}_");
+        }
+        let mut term = |t: TermPattern| -> Result<Term, String> {
+            Ok(match t {
+                TermPattern::Variable(v) => Term::Var(Var::new(v.as_str())),
+                TermPattern::NamedNode(n) => Term::Iri(n.into_string()),
+                TermPattern::Literal(l) => Term::Literal(l.to_string()),
+                TermPattern::Triple(_) => return Err(unsupported("triple term")),
+                TermPattern::BlankNode(b) => {
+                    let next = blanks.len();
+                    let v = blanks
+                        .entry(b)
+                        .or_insert_with(|| Var::new(format!("{prefix}{next}")));
+                    Term::Var(v.clone())
+                }
+            })
+        };
+        let mut bgp = Bgp::default();
+        for tp in patterns {
+            if matches!(tp.subject, TermPattern::Literal(_)) {
+                return Err(unsupported("Literal subject"));
+            }
+            let predicate = match tp.predicate {
+                NamedNodePattern::NamedNode(n) => Term::Iri(n.into_string()),
+                NamedNodePattern::Variable(v) => Term::Var(Var::new(v.as_str())),
+            };
+            bgp.patterns.push(TriplePattern::new(
+                term(tp.subject)?,
+                predicate,
+                term(tp.object)?,
+            ));
+        }
+        Ok(Self {
+            projection,
+            bgp,
+            filters,
+            order,
+            order_vars,
+            local_order,
+            limit,
+        })
+    }
+
+    /// Render the same patterns used by the leaf and group requests.
+    pub fn patterns(&self) -> Result<Vec<String>, String> {
+        self.bgp
+            .patterns
+            .iter()
+            .map(|tp| render_pattern_clause(tp).map_err(|e| e.to_string()))
+            .collect()
+    }
+
+    /// A source without property partitions has no basis for predicate pruning.
+    /// Retain it with the planner's open-predicate estimate.
+    pub fn select(&self, descriptors: &[SourceDescriptor]) -> Vec<PatternSources> {
+        let mut selection = select_sources(&self.bgp, descriptors);
+        for (source, d) in descriptors.iter().enumerate() {
+            if d.predicates().next().is_none() {
+                for (tp, ps) in self.bgp.patterns.iter().zip(&mut selection) {
+                    // Class evidence may already have retained this source.
+                    if tp.predicate_iri().is_some()
+                        && !ps.candidates.iter().any(|c| c.source == source)
+                    {
+                        ps.candidates.push(SourceCandidate {
+                            source,
+                            estimated_cardinality: d.total_triples.max(1) as f64,
+                        });
+                    }
+                }
+            }
+        }
+        selection
+    }
+
+    /// Plan the requests for this selection. Only one group covering the full BGP can
+    /// safely take a final LIMIT. Other groups must return the keys needed to join locally.
+    pub fn requests(
+        &self,
+        selection: &[PatternSources],
+        caps: &[Capability],
+    ) -> Result<Vec<Request>, String> {
+        if selection.len() != self.bgp.len()
+            || selection
+                .iter()
+                .enumerate()
+                .any(|(i, p)| p.pattern != i || p.candidates.iter().any(|c| c.source >= caps.len()))
+        {
+            return Err("Selection does not match the patterns and sources".into());
+        }
+        let mut requests = Vec::new();
+        for group in exclusive_groups(selection, &self.bgp) {
+            let cap = caps.get(group.source).ok_or("Missing source capability")?;
+            if matches!(cap.interface, Interface::BrTpf | Interface::Tpf) {
+                for pattern in group.patterns {
+                    let leaf = ExclusiveGroup {
+                        source: group.source,
+                        patterns: vec![pattern],
+                    };
+                    requests.push(self.push(leaf, cap)?);
+                }
+            } else {
+                requests.push(self.push(group, cap)?);
+            }
+        }
+        for ps in selection.iter().filter(|p| p.candidates.len() > 1) {
+            let pattern = self.bgp.patterns.get(ps.pattern).ok_or("Missing pattern")?;
+            let sub = lower_leaf(pattern).map_err(|e| e.to_string())?;
+            for candidate in &ps.candidates {
+                requests.push(Request {
+                    group: ExclusiveGroup {
+                        source: candidate.source,
+                        patterns: vec![ps.pattern],
+                    },
+                    exclusive: false,
+                    pushed: PushedGroup {
+                        sub: sub.clone(),
+                        pushed_filters: vec![],
+                        local_filters: (0..self.filters.len()).collect(),
+                    },
+                });
+            }
+        }
+        Ok(requests)
+    }
+
+    fn push(&self, group: ExclusiveGroup, cap: &Capability) -> Result<Request, String> {
+        let whole = group.patterns.len() == self.bgp.len();
+        let modifiers = whole && !self.local_order && cap.order_limit;
+        let mut output = self.projection.clone();
+        if !modifiers {
+            output.extend_from_slice(&self.order_vars);
+        }
+        for (i, tp) in self.bgp.patterns.iter().enumerate() {
+            if !group.patterns.contains(&i) {
+                output.extend(tp.vars().into_iter().map(|v| v.0.clone()));
+            }
+        }
+        let pushed = push_group(
+            &group,
+            &self.bgp,
+            cap,
+            &output,
+            &self.filters,
+            if modifiers { &self.order } else { &[] },
+            if modifiers { self.limit } else { None },
+        )
+        .ok_or("Cannot render this group as a SPARQL request")?;
+        Ok(Request {
+            group,
+            exclusive: true,
+            pushed,
+        })
+    }
+}
+
+// The parser reverses inverse predicates and folds OFFSET 0 into LIMIT. Check these
+// two spellings only after parsing, skipping quoted text, datatype markers and IRIs.
+fn check_surface(query: &str) -> Result<(), String> {
+    let text = query.as_bytes();
+    let mut i = 0;
+    let mut after_group = false;
+    let mut after_limit = false;
+    while let Some(&c) = text.get(i) {
+        let rest = &text[i..];
+        let boundary = after_group
+            && (text[i - 1].is_ascii_whitespace() || matches!(text[i - 1], b'}' | b')'));
+        let clause = |name: &[u8]| {
+            // An ORDER BY function can start with a prefix such as offset0:.
+            rest.split_at_checked(name.len())
+                .is_some_and(|(word, tail)| {
+                    word.eq_ignore_ascii_case(name)
+                        && tail
+                            .iter()
+                            .take_while(|b| !b.is_ascii_whitespace() && **b != b'#')
+                            .all(|&b| b != b':')
+                })
+        };
+        match c {
+            b'#' => {
+                i += rest
+                    .iter()
+                    .position(|b| matches!(b, b'\n' | b'\r'))
+                    .unwrap_or(rest.len())
+            }
+            b'{' | b'}' => {
+                after_group = c == b'}';
+                i += 1;
+            }
+            b'\\' => i += 2,
+            b'\'' | b'"' => {
+                let quotes = [c; 3];
+                let end = if rest.starts_with(&quotes) {
+                    &quotes[..]
+                } else {
+                    &quotes[..1]
+                };
+                i += end.len();
+                while i < text.len() && !text[i..].starts_with(end) {
+                    i += if text[i] == b'\\' { 2 } else { 1 };
+                }
+                i += end.len();
+            }
+            b'<' => {
+                // A less-than comparison can start with the same character.
+                i += 1;
+                let end = text[i..]
+                    .iter()
+                    .position(|&b| b <= b' ' || b"<>\"{}|^`".contains(&b));
+                if let Some(n) = end {
+                    if text[i + n] == b'>' {
+                        i += n + 1;
+                    }
+                }
+            }
+            b'^' if rest.starts_with(b"^^") => i += 2,
+            b'^' => return Err(unsupported("Property path")),
+            // LIMIT's integer and OFFSET need no intervening whitespace.
+            b'l' | b'L' if boundary && clause(b"LIMIT") => {
+                after_limit = true;
+                i += 5;
+            }
+            b'o' | b'O' if (boundary || after_limit) && clause(b"OFFSET") => {
+                return Err(unsupported("OFFSET"));
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
+fn unsupported(what: &str) -> String {
+    format!("{what} is not supported. Use SELECT with one basic graph pattern, FILTER, ORDER BY and LIMIT.")
+}
+
+fn operator(p: &G) -> &'static str {
+    match p {
+        G::Bgp { .. } => "Joining separate graph patterns",
+        G::Join { right, .. } if matches!(right.as_ref(), G::Values { .. }) => "VALUES",
+        G::Join { left, right } if matches!(left.as_ref(), G::Bgp { .. }) => operator(right),
+        G::Join { left, .. } => operator(left),
+        G::Path { .. } => "Property path",
+        G::LeftJoin { .. } => "OPTIONAL",
+        G::Lateral { .. } => "LATERAL",
+        G::Union { .. } => "UNION",
+        G::Graph { .. } => "GRAPH",
+        G::Extend { inner, .. } if matches!(inner.as_ref(), G::Group { .. }) => "Aggregate",
+        G::Extend { .. } => "BIND or SELECT expression",
+        G::Minus { .. } => "MINUS",
+        G::Values { .. } => "VALUES",
+        G::Project { .. } | G::OrderBy { .. } | G::Slice { .. } => "Subquery",
+        G::Distinct { .. } => "DISTINCT",
+        G::Reduced { .. } => "REDUCED",
+        G::Group { .. } => "GROUP BY or aggregate",
+        G::Service { .. } => "SERVICE",
+        G::Filter { inner, .. } => operator(inner),
+    }
+}
+
+fn conjuncts(expr: &E, out: &mut Vec<Filter>) -> Result<(), String> {
+    if let E::And(a, b) = expr {
+        conjuncts(a, out)?;
+        return conjuncts(b, out);
+    }
+    let mut vars = Vec::new();
+    if !expression_vars(expr, &mut vars) {
+        return Err(unsupported("FILTER EXISTS"));
+    }
+    let needs = match expr {
+        E::Equal(..) | E::In(..) => FilterClass::Equality,
+        _ => FilterClass::Full,
+    };
+    out.push(Filter::new(vars, filter_text(expr), needs));
+    Ok(())
+}
+
+// Expression's Display omits arithmetic parentheses. Preserve the parsed precedence even
+// when arithmetic is nested in a comparison or function argument.
+fn filter_text(expr: &E) -> String {
+    let render = filter_text;
+    let binary = |a: &E, op: &str, b: &E| format!("({} {op} {})", render(a), render(b));
+    let list = |args: &[E]| args.iter().map(render).collect::<Vec<_>>().join(", ");
+    match expr {
+        E::Or(a, b) => binary(a, "||", b),
+        E::And(a, b) => binary(a, "&&", b),
+        E::Equal(a, b) => binary(a, "=", b),
+        E::Greater(a, b) => binary(a, ">", b),
+        E::GreaterOrEqual(a, b) => binary(a, ">=", b),
+        E::Less(a, b) => binary(a, "<", b),
+        E::LessOrEqual(a, b) => binary(a, "<=", b),
+        E::Add(a, b) => binary(a, "+", b),
+        E::Subtract(a, b) => binary(a, "-", b),
+        E::Multiply(a, b) => binary(a, "*", b),
+        E::Divide(a, b) => binary(a, "/", b),
+        E::Not(e) => format!("!({})", render(e)),
+        E::UnaryPlus(e) => format!("+({})", render(e)),
+        E::UnaryMinus(e) => format!("-({})", render(e)),
+        E::SameTerm(a, b) => format!("sameTerm({}, {})", render(a), render(b)),
+        E::In(e, args) => format!("({} IN ({}))", render(e), list(args)),
+        E::If(a, b, c) => format!("IF({}, {}, {})", render(a), render(b), render(c)),
+        E::Coalesce(args) => format!("COALESCE({})", list(args)),
+        E::FunctionCall(f, args) => format!("{f}({})", list(args)),
+        E::Bound(_) | E::Literal(_) | E::Variable(_) | E::NamedNode(_) | E::Exists(_) => {
+            expr.to_string()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparq_fedplan::SourceId;
+
+    #[test]
+    fn unsupported_constructs_are_identified() {
+        for (query, name) in [
+            ("ASK { ?s ?p ?o }", "ASK"),
+            ("INSERT DATA { <urn:s> <urn:p> <urn:o> }", "Update"),
+            (r#"SELECT * { "subject" ?p ?o }"#, "Literal subject"),
+            ("DESCRIBE ?s WHERE { ?s ?p ?o }", "DESCRIBE"),
+            ("CONSTRUCT WHERE { ?s ?p ?o }", "CONSTRUCT"),
+            ("SELECT DISTINCT * { ?s ?p ?o }", "DISTINCT"),
+            ("SELECT REDUCED * { ?s ?p ?o }", "REDUCED"),
+            ("SELECT * FROM <urn:g> { ?s ?p ?o }", "FROM"),
+            ("SELECT * { GRAPH ?g { ?s ?p ?o } }", "GRAPH"),
+            ("SELECT * { ?s ?p ?o OPTIONAL { ?s ?q ?x } }", "OPTIONAL"),
+            ("SELECT * { { ?s ?p ?o } UNION { ?s ?q ?x } }", "UNION"),
+            ("SELECT * { ?s ?p ?o MINUS { ?s ?q ?x } }", "MINUS"),
+            ("SELECT * { ?s ?p ?o BIND(?o AS ?x) }", "BIND"),
+            ("SELECT * { ?s ?p ?o FILTER EXISTS { ?s ?q ?x } }", "EXISTS"),
+            (
+                "SELECT * { ?s ?p ?o SERVICE <urn:a> { ?s ?q ?x } }",
+                "SERVICE",
+            ),
+            ("SELECT * { ?s ?p ?o VALUES ?s { <urn:a> } }", "VALUES"),
+            (
+                "SELECT * { ?s ?p ?o FILTER (?o > ?min) } VALUES ?min { 1 }",
+                "VALUES",
+            ),
+            (
+                "SELECT ?s { ?s ?p ?o } GROUP BY ?s HAVING (COUNT(*) > 1)",
+                "HAVING",
+            ),
+            ("SELECT * { ?s ^<urn:p> ?o }", "path"),
+            ("SELECT * { ?s ?p ?o } LIMIT 3 OFFSET 0", "OFFSET"),
+            ("SELECT * { ?s ?p ?o } LIMIT 10OFFSET 0", "OFFSET"),
+            ("SELECT * { ?s ?p ?o }LIMIT3offset0", "OFFSET"),
+            ("SELECT * { ?s ?p ?o } offset 0 limit 3", "OFFSET"),
+            ("SELECT * { ?s <urn:p>+ ?o }", "path"),
+            ("SELECT * { ?s <urn:p>/<urn:q> ?o }", "path"),
+            ("SELECT * { ?s ?p ?o } OFFSET 1", "OFFSET"),
+            ("SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }", "Aggregate"),
+            ("SELECT ?s { ?s ?p ?o } GROUP BY ?s", "GROUP BY"),
+            ("SELECT * { SELECT ?s { ?s ?p ?o } }", "Subquery"),
+            ("SELECT * WHERE {}", "empty WHERE"),
+        ] {
+            let error = Select::parse(query).err().unwrap_or_default();
+            assert!(
+                error.contains("not supported") && error.contains(name),
+                "{query}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_in_terms_and_comments_is_data() {
+        let query = r#"PREFIX offset: <https://example.org/#>
+            PREFIX offset0: <urn:f:>
+            SELECT ?offset { ?offset offset:offset "0"^^<urn:datatype> .
+                ?offset <urn:other> """Let's try ^ and OFFSET 0""" .
+                FILTER (?offset < 10 && REGEX("^abc", '^a'))
+            } ORDER BY ?offset ?limit10offset offset0:val(?offset) LIMIT 3 # OFFSET 0 ^ex:prop"#;
+        assert_eq!(Select::parse(query).unwrap().bgp.len(), 2);
+    }
+
+    #[test]
+    fn connects_blank_nodes_and_keeps_expression_order_local() {
+        let q = Select::parse(
+            "PREFIX ex: <urn:ex:> SELECT ?__blank0 {
+           _:a ex:p ?__blank0 ; ex:q ?y FILTER(?__blank0 = ?y || ?y = 3)
+        } ORDER BY STR(?y) LIMIT 2",
+        )
+        .unwrap();
+        assert!(q.bgp.shares_var(0, 1));
+        assert_eq!(q.filters.len(), 1);
+        let selection = q.select(&[SourceDescriptor::builder(SourceId::new("A")).build()]);
+        let requests = q.requests(&selection, &[Capability::endpoint()]).unwrap();
+        let request = &requests[0].pushed;
+        assert_eq!(request.sub.project, ["__blank0", "y"]);
+        assert!(!request.sub.sparql.contains("LIMIT"));
+        assert_eq!(request.pushed_filters, [0]);
+        assert!(q.requests(&selection, &[]).is_err());
+    }
+
+    #[test]
+    fn preserves_nested_arithmetic_in_pushed_filters() {
+        let sparql = "SELECT * { ?x ?y ?z FILTER(ABS((?x + ?y) * ?z) > ?x / (?y - ?z)) }";
+        let q = Select::parse(sparql).unwrap();
+        let selection = q.select(&[SourceDescriptor::builder(SourceId::new("A")).build()]);
+        let requests = q.requests(&selection, &[Capability::endpoint()]).unwrap();
+        let parse = |text: &str| SparqlParser::new().parse_query(text).unwrap();
+        assert_eq!(parse(sparql), parse(&requests[0].pushed.sub.sparql));
+    }
+
+    #[test]
+    fn only_deterministic_filters_with_group_variables_travel() {
+        let q = Select::parse(
+            "SELECT * WHERE {
+                ?s <urn:p> ?x . ?s <urn:q> ?y
+                FILTER(RAND() > 0.5)
+                FILTER(1 = 1)
+                FILTER(?x > 2)
+                FILTER(?y < 3)
+            }",
+        )
+        .unwrap();
+        let sources = [0, 1].map(|pattern| PatternSources {
+            pattern,
+            candidates: vec![SourceCandidate {
+                source: pattern,
+                estimated_cardinality: 2.0,
+            }],
+        });
+        let requests = q
+            .requests(&sources, &[Capability::endpoint(), Capability::endpoint()])
+            .unwrap();
+        assert_eq!(requests.len(), 2);
+        for (i, r) in requests.iter().enumerate() {
+            assert_eq!(r.pushed.pushed_filters, [i + 2]);
+            assert!(r.pushed.local_filters.starts_with(&[0, 1]));
+            assert!(!r.pushed.sub.sparql.contains("RAND"));
+        }
+    }
+
+    #[test]
+    fn nested_volatile_functions_stay_local_even_with_variables() {
+        for call in ["RAND()", "UUID()", "STRUUID()", "BNODE()", "NOW()"] {
+            let q = Select::parse(&format!(
+                "SELECT * {{ ?s ?p ?x FILTER(STR(?x) != STR({call})) }}"
+            ))
+            .unwrap();
+            let selected = q.select(&[SourceDescriptor::builder(SourceId::new("S")).build()]);
+            let requests = q.requests(&selected, &[Capability::endpoint()]).unwrap();
+            assert_eq!(requests[0].pushed.local_filters, [0], "{call}");
+            assert!(!requests[0].pushed.sub.sparql.contains("FILTER"));
+        }
+    }
+
+    #[test]
+    fn projects_join_keys_and_avoids_partial_limits() {
+        let q = Select::parse(
+            "SELECT ?name WHERE {
+            ?s <urn:name> ?name . ?s <urn:age> ?age
+        } ORDER BY ?age LIMIT 2",
+        )
+        .unwrap();
+        let selection: Vec<_> = (0..2)
+            .map(|i| PatternSources {
+                pattern: i,
+                candidates: vec![SourceCandidate {
+                    source: i,
+                    estimated_cardinality: 1.0,
+                }],
+            })
+            .collect();
+        let requests = q
+            .requests(
+                &selection,
+                &[Capability::endpoint(), Capability::endpoint()],
+            )
+            .unwrap();
+        assert_eq!(requests[0].pushed.sub.project, ["s", "name"]);
+        assert_eq!(requests[1].pushed.sub.project, ["s", "age"]);
+        for r in &requests {
+            assert!(!r.pushed.sub.sparql.contains("LIMIT"));
+            assert!(!r.pushed.sub.sparql.contains("ORDER BY"));
+        }
+    }
+}

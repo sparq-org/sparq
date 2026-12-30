@@ -17,6 +17,8 @@ const BUNDLES = [
   ["sparq-rsp-wasm", "sparq_rsp_wasm_bg.wasm"],
   ["sparq-text-wasm", "sparq_text_wasm_bg.wasm"],
   ["sparq-fedplan-wasm", "sparq_fedplan_wasm_bg.wasm"],
+  ["sparq-fedclient-wasm", "sparq_fedclient_wasm_bg.wasm"],
+  ["sparq-prov-wasm", "sparq_prov_wasm_bg.wasm"],
   ["sparq-forms-wasm", "sparq_forms_wasm_bg.wasm"],
   ["sparq-geo-wasm", "sparq_geo_wasm_bg.wasm"],
   ["sparq-vectors-wasm", "sparq_vectors_wasm_bg.wasm"],
