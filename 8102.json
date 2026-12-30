@@ -1,0 +1,14 @@
+{
+ "pr": 8102,
+ "sha": "ccbf713b8b5a0d4f2766125d2fa024c4f6690025",
+ "title": "feat(cli): import JSON files with RML mappings",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG2LYD2SXdzvtTkU7UuAqzxS",
+ "joined": "2026-12-30T23:33:47.912032+00:00",
+ "hold_from": "2026-12-30T23:33:47.912032+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
