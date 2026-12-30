@@ -1,15 +1,14 @@
 {
  "pr": 7963,
- "sha": "252cb9b76f45bc90e2d5acea92e672c11099f2c7",
+ "sha": "80b74125f026027b6b805a1548a9505c0a8c2226",
  "title": "feat(engine,server): partial answers with a token to continue",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
  "joined": "2026-12-29T22:53:36.370760+00:00",
- "hold_from": "2026-12-30T17:08:54.986077+00:00",
+ "hold_from": "2026-12-30T17:49:38.520222+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
