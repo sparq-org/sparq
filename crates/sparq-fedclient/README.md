@@ -13,6 +13,9 @@ LIMIT. `select` and `requests` power the [workbench planner](../sparq-fedclient-
 with pasted descriptors. HTTP execution is native: `Select::stream` sends the requests. The
 [`federate`](examples/federate/main.rs) example answers a whole SELECT over several endpoints.
 
+`SignedHttp` sends a bearer token, or header fields such as a DPoP proof, to the private
+sources they belong to and to no other URL. `tests/private_pods.rs` queries two Solid pods.
+
 > **Internal crate — not published** to crates.io (`publish = false`). Opt-in and
 > OFF by default (`fedclient` / `fedclient-adaptive` / `pattern_probe` cargo features), native-only
 > HTTP transport (never enters the wasm bundle). Early/research: no performance

@@ -430,7 +430,8 @@ since:
   **narrows** a source's result, so it is correctness-preserving; the FILTER model is light
   (the parsed-query FILTER algebra wiring is Phase 5).
 - The [execution reference](references/execution.md) covers streaming joins,
-  multi-source fan-out, TPF and brTPF transports, the wire codec and adaptive plans.
+  multi-source fan-out, credentials for private sources (`SignedHttp`), TPF and brTPF
+  transports, the wire codec and adaptive plans.
 
 **Test-quality note — the mutation ratchet is measured features-ON (`sq-3dyje.6`).** The whole
 `sparq-fedclient` surface (and every test file) is `#[cfg(feature = "fedclient")]`-gated, so
