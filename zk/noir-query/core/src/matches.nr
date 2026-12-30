@@ -83,3 +83,56 @@ fn assert_bound<let A: u32, let VA: u32, let V: u32>(table: Table<A, VA>, column
         for i in 0..A { assert((i >= table.len) | get(table.rows[i], columns[v]).bound, "unbound join key"); }
     } }
 }
+
+// Sixteen rows with keys that repeat, in a table with one more column.
+fn sample(seed: u32, len: u32) -> Table<16, 2> {
+    let mut table = crate::table::empty();
+    for i in 0..len {
+        let value = (i * 7 + seed) % 5 + 1;
+        table.rows[i] = [cell(value), cell(i + 1)];
+    }
+    table.len = len;
+    table
+}
+fn cell(n: u32) -> crate::table::TermCell {
+    crate::table::TermCell {
+        bound: true, kind: 1 + (n % 2) as u8, enc: (n / 2) as Field, key_class: 0, key: 0, dt: 0, lang: 0,
+        scope: (n % 2) * 3,
+    }
+}
+
+fn agree(ac: [u32; 3], bc: [u32; 3], common: bool, lengths: [u32; 2]) {
+    let left = sample(0, lengths[0]);
+    let right = sample(3, lengths[1]);
+    let named = matches(left, right, ac, bc, true, common);
+    let paired = matches(left, right, ac, bc, false, common);
+    assert(named.named & !paired.named);
+    assert_eq(named.counts, paired.counts);
+    for i in 0..16 { for j in 0..16 {
+        let (same, _, _) = compatible(left.rows[i], right.rows[j], ac, bc);
+        let both = (i < left.len) & (j < right.len);
+        assert_eq(both & (named.left[i] == named.right[j]), both & same);
+    } }
+}
+
+#[test]
+fn names_agree_with_pairs() {
+    for common in [false, true] {
+        agree([0, 1, 2], [0, 2, 1], common, [16, 16]);
+        agree([0, 1, 2], [0, 2, 1], common, [9, 0]);
+        agree([0, 1, 2], [0, 1, 2], common, [13, 16]);
+        agree([0, 1, 2], [2, 2, 0], common, [7, 11]);
+    }
+}
+#[test(should_fail_with = "unbound join key")]
+fn names_refuse_an_unbound_key() {
+    let mut left = sample(0, 9);
+    left.rows[4][0] = crate::table::unbound();
+    let _ = matches(left, sample(3, 9), [0, 1, 2], [0, 2, 1], true, false);
+}
+#[test]
+fn names_ignore_other_unbound_cells() {
+    let mut left = sample(0, 9);
+    left.rows[4][1] = crate::table::unbound();
+    let _ = matches(left, sample(3, 9), [0, 1, 2], [0, 2, 1], true, false);
+}

@@ -56,7 +56,8 @@ pub(super) fn render(
         }
         _ => ["0"; 3].map(String::from),
     };
-    let header = json!({"root":root,"pos":pos,"issuer":issuer,"created":text,"created_len":created.len()});
+    let header =
+        json!({"root":root,"pos":pos,"issuer":issuer,"created":text,"created_len":created.len()});
     writeln!(out, "header_{c} = {}", json_toml(&header)).unwrap();
     let params = crate::interp::parameter_cells(plan.parameters(), &SuiteEncoder)?;
     let siblings_len = depth(plan.credential_quad_capacities()[c]) as usize;
@@ -81,7 +82,10 @@ pub(super) fn render(
     // The bytes of a literal whose key the selector reads.
     let object = |pos: Option<usize>| -> Result<serde_json::Value, Error> {
         let object = pos.map(|p| &quads[order[p]].object);
-        object_opening(object.filter(|o| matches!(o, oxrdf::Term::Literal(_))), limits)
+        object_opening(
+            object.filter(|o| matches!(o, oxrdf::Term::Literal(_))),
+            limits,
+        )
     };
     for scan in &access.scans {
         let i = scan.node;

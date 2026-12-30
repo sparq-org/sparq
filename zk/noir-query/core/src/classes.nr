@@ -1,6 +1,5 @@
 //! Numbers for equal keys, without comparing every pair of them.
 use crate::table::{Positions, positions};
-use crate::term::{assert_halves_in_order, bounded_lt};
 
 /// The different keys among the taken ones, in their order. Two taken keys have
 /// one class exactly if they are equal.
@@ -60,10 +59,8 @@ fn classes_at<let N: u32, let G: u32>(
             order[i][g][f] = own[i];
         }
     } } }
-    for k in 1..N {
-        assert(live[k] * (1 - live[k - 1]) == 0, "order of classes");
-        assert_rises(order[k - 1], order[k], live[k] == 1);
-    }
+    for k in 1..N { assert(live[k] * (1 - live[k - 1]) == 0, "order of classes"); }
+    crate::ascent::assert_keys_rise(order, live, used, true);
     Classes { of, member, live }
 }
 
@@ -108,20 +105,6 @@ unconstrained fn places_of<let N: u32>(classes: Classes<N>, taken: [bool; N], la
         if (name <= N) & (name != 0) { places[name] = k as Field + 1; }
     }
     places
-}
-
-// The first term that differs decides.
-fn assert_rises<let G: u32>(a: [[Field; 2]; G], b: [[Field; 2]; G], required: bool) {
-    let mut x = a[G - 1];
-    let mut y = b[G - 1];
-    for i in 1..G {
-        let g = G - 1 - i;
-        if a[g] != b[g] { x = a[g]; y = b[g]; }
-    }
-    if !required { x = [0; 2]; y = [0; 2]; }
-    // Tags are below 2^60. Terms of one encoding are ordered by their tags.
-    let strict = required & !bounded_lt::<60>(x[1], y[1]);
-    assert_halves_in_order(std::field::bn254::decompose(x[0]), std::field::bn254::decompose(y[0]), strict);
 }
 
 unconstrained fn classes_of<let N: u32, let G: u32>(
@@ -215,7 +198,7 @@ fn equal_keys_have_one_class() {
     assert_eq(numbered::<5>([2, 0, 2, 1, 99], [1, 3, 0, 99]), [3, 1, 3, 2, 0]);
     assert_eq(numbered::<9>([2, 0, 2, 1, 99], [1, 3, 2, 99]), [3, 1, 3, 2, 0]);
 }
-#[test(should_fail_with="field order")]
+#[test(should_fail_with="assert_max_bit_size")]
 fn a_key_has_no_second_class() { let _ = numbered::<9>([2, 0, 3, 1, 99], [1, 3, 0, 2]); }
 #[test(should_fail_with="field order")]
 fn classes_are_in_order() { let _ = numbered::<9>([1, 0, 1, 2, 99], [1, 0, 3, 99]); }

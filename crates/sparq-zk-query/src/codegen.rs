@@ -248,6 +248,9 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         ""
     };
     for (i, node) in plan.nodes.iter().enumerate() {
+        if plan.table_of(i as NodeId) != i as NodeId {
+            continue;
+        }
         writeln!(
             inputs,
             "    t{i}: Table<{}, {}>,",
@@ -538,6 +541,9 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 let offset = index(*offset);
                 let limit = limit.map(&index).unwrap_or_else(|| "4294967295".into());
                 writeln!(source, "    core::ops_sequence::ordered(t{input}, permutation_{i}, ordered_{i}, {opened}, {specs}, {projected}, {distinct}, {offset}, {limit}, {sequence}, t{i});").unwrap();
+            }
+            Operator::Project(_) if plan.table_of(i as NodeId) != i as NodeId => {
+                writeln!(source, "    let t{i} = t{};", plan.table_of(i as NodeId)).unwrap()
             }
             Operator::Project(a) => writeln!(
                 source,

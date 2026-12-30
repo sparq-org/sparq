@@ -66,7 +66,7 @@ pub fn numeric(a: (Lane<Numeric>, bool), function: u8) -> (Lane<Numeric>, bool) 
                 n.negative & (r != 0)
             };
             n.magnitude = (q + increment as u128) as Field * SCALE;
-            capacity = capacity | !n.magnitude.lt(EXACT_LIMIT);
+            capacity = capacity | !crate::term::field_lt(n.magnitude, EXACT_LIMIT);
             n.negative = n.negative & (n.magnitude != 0);
         }
     } else if function == ROUND {

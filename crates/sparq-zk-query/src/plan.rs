@@ -835,9 +835,7 @@ impl Plan {
                     right,
                     ref condition,
                     ..
-                }) if self.indexed_optional(condition.as_ref()) => {
-                    check_relation(left, right)?
-                }
+                }) if self.indexed_optional(condition.as_ref()) => check_relation(left, right)?,
                 Operator::Closed(C::LeftJoin { left, right, .. }) => {
                     // OPTIONAL scans the output for every candidate pair
                     // and once more per left row for the unmatched case.
@@ -906,6 +904,17 @@ impl Plan {
     }
     pub fn result_node(&self) -> NodeId {
         self.result
+    }
+    /// The node whose table this one shares. A projection to all columns of
+    /// its input changes nothing, so the circuit has one table for both.
+    pub fn table_of(&self, id: NodeId) -> NodeId {
+        let node = &self.nodes[id as usize];
+        match node.operator {
+            Operator::Project(input) if self.nodes[input as usize].output == node.output => {
+                self.table_of(input)
+            }
+            _ => id,
+        }
     }
     pub fn form(&self) -> ResultForm {
         self.form

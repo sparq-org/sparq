@@ -338,7 +338,7 @@ pub fn binary(a: (Lane<Numeric>, bool), b: (Lane<Numeric>, bool), op: u8) -> (La
     let mut capacity = a.capacity | b.capacity;
     if ty <= DECIMAL {
         let yn = y.negative ^ (op == SUB);
-        let x_large = !(x.magnitude.lt(y.magnitude));
+        let x_large = !crate::term::field_lt(x.magnitude, y.magnitude);
         let mut magnitude = if x.negative == yn {
             x.magnitude + y.magnitude
         } else if x_large {
@@ -370,7 +370,7 @@ pub fn binary(a: (Lane<Numeric>, bool), b: (Lane<Numeric>, bool), op: u8) -> (La
             capacity = capacity | (r != 0);
             error = error | ((op == DIV) & (y.magnitude == 0));
         }
-        capacity = capacity | !magnitude.lt(EXACT_LIMIT);
+        capacity = capacity | !crate::term::field_lt(magnitude, EXACT_LIMIT);
         value = Numeric { ty, negative: negative & (magnitude != 0), magnitude, bits: 0 };
     } else if ty == FLOAT {
         value = ieee_binary(to_float(x) as u64, to_float(y) as u64, true, op);

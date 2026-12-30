@@ -187,32 +187,13 @@ fn check_opened_key<let L: u32>(cell: TermCell, lexical: BoundedVec<u8, L>, expe
 
 /// Canonical unsigned field order, including values above the signed bit range.
 pub fn field_lt(a: Field, b: Field) -> bool {
-    // Safety: the order of the canonical halves proves the claimed answer.
+    // Safety: the order of the two fields proves the claimed answer.
     let less = unsafe { less_hint(a, b) };
-    let x = std::field::bn254::decompose(a);
-    let y = std::field::bn254::decompose(b);
-    let (low, high) = if less { (x, y) } else { (y, x) };
-    assert_halves_in_order(low, high, less);
+    let low = if less { a } else { b };
+    crate::ascent::assert_order(low, a + b - low, less);
     less
 }
 unconstrained fn less_hint(a: Field, b: Field) -> bool { a.lt(b) }
-
-/// Assert a < b, or a <= b if not strict, for the canonical 128-bit halves
-/// (low, high) of two fields.
-pub(crate) fn assert_halves_in_order(a: (Field, Field), b: (Field, Field), strict: bool) {
-    // Safety: a borrow that puts both differences in range proves the order.
-    let borrow = unsafe { borrow_hint(a, b, strict) } as Field;
-    let low = b.0 - a.0 - strict as Field + borrow * 0x100000000000000000000000000000000;
-    let high = b.1 - a.1 - borrow;
-    low.assert_max_bit_size::<128>();
-    high.assert_max_bit_size::<128>();
-}
-unconstrained fn borrow_hint(a: (Field, Field), b: (Field, Field), strict: bool) -> bool {
-    let borrow = b.0.lt(a.0) | (strict & (a.0 == b.0));
-    // Diagnostic only. The caller's ranges constrain the order.
-    assert(a.1.lt(b.1) | (!borrow & (a.1 == b.1)), "field order");
-    borrow
-}
 
 /// The order of two values below 2^B, from the sign of their difference.
 /// The caller establishes both bounds.
@@ -323,19 +304,6 @@ fn field_order_is_canonical_across_limb_and_modulus_boundaries() {
         0 - 2, 0 - 1];
     for i in 0..9 { for j in 0..9 { assert(field_lt(values[i], values[j]) == (i < j)); } }
 }
-#[test]
-fn halves_in_order_cover_strict_and_equal_pairs() {
-    let limb = 0x100000000000000000000000000000000;
-    let values = [0, 1, limb - 1, limb, limb + 1, 2 * limb, -1];
-    for i in 0..7 { for j in i..7 {
-        let (a, b) = (std::field::bn254::decompose(values[i]), std::field::bn254::decompose(values[j]));
-        assert_halves_in_order(a, b, i < j);
-    } }
-}
-#[test(should_fail_with = "field order")]
-fn equal_halves_are_not_strictly_ordered() { assert_halves_in_order((3, 4), (3, 4), true); }
-#[test(should_fail_with = "field order")]
-fn the_high_half_decides_the_order() { assert_halves_in_order((0, 5), (9, 4), false); }
 #[test]
 fn bounded_order_matches_the_field_order() {
     let top = 0x1000000000000000000000000000000000000000000000000000000000000;

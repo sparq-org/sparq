@@ -53,13 +53,13 @@ where
             capacity = class == CLASS_UNREPRESENTABLE;
             if class == CLASS_DECIMAL {
                 let bias: Field = 0x800000000000000000000000000000000000000000000000000000000000;
-                let negative = payload.lt(bias);
+                let negative = crate::term::field_lt(payload, bias);
                 let magnitude = if negative {
                     bias - payload
                 } else {
                     payload - bias
                 };
-                capacity = !magnitude.lt(crate::expr_core::EXACT_LIMIT);
+                capacity = !crate::term::field_lt(magnitude, crate::expr_core::EXACT_LIMIT);
                 if !capacity {
                     s.number = exact(if integer { INTEGER } else { DECIMAL }, negative, magnitude);
                 }

@@ -93,7 +93,7 @@ fn indexed_scan_rejects_a_dropped_match() {
         Table {rows:[[iri(1)],[unbound()]],len:1}, [0,0], [0,0]);
 }
 
-#[test(should_fail_with="scan extra binding")]
+#[test(should_fail_with="scan first payload")]
 fn indexed_scan_rejects_an_extra_row() {
     crate::ops_core::scan([[iri(1),iri(9),iri(10)]],
         [true],[0,1,1],[unbound(),iri(9),iri(10)],
@@ -161,7 +161,7 @@ fn indexed_scan_rejects_a_constant_match_in_output_padding() {
     crate::ops_core::scan([triple], [true], [1; 3], triple, empty::<2, 1>(), [0], [0; 2]);
 }
 
-#[test(should_fail_with="scan source index")]
+#[test(should_fail_with="scan extra binding")]
 fn indexed_scan_rejects_an_out_of_range_source() {
     crate::ops_core::scan([[iri(1),iri(8),iri(10)]],
         [true],[0,1,1],[unbound(),iri(9),iri(10)],

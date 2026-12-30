@@ -963,7 +963,7 @@ fn execute_issuer_ask(plan: &sparq_zk_query::plan::Plan, input: &str, check_cont
         assert!(error.contains(reason), "{tag}: {error}");
     };
     let mut altered = honest.clone();
-    let result_table = format!("t{}", plan.result_node());
+    let result_table = format!("t{}", plan.table_of(plan.result_node()));
     altered[&result_table]["rows"][0][0]["enc"] = json!("0x01");
     reject(&altered, "ask_table", "canonical permutation");
     let mut altered = honest.clone();

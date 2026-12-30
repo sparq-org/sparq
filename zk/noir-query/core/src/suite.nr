@@ -2,7 +2,7 @@
 use poseidon::poseidon2::Poseidon2;
 use compose::issuer::Point;
 use crate::suite_signature::verify;
-use crate::term::{TermCell, assert_halves_in_order};
+use crate::term::TermCell;
 use crate::suite_constants::{QUAD_DOMAIN, SALT_DOMAIN, LEAF_DOMAIN, NODE_DOMAIN, MESSAGE_DOMAIN, SUITE_ID, KIND_IRI, KIND_BLANK_NODE, KIND_LITERAL};
 
 pub fn quad_hash(enc: [Field; 4]) -> Field {
@@ -26,7 +26,7 @@ pub(crate) fn credential_root_and_content<let N: u32>(
     std::static_assert((N > 0) & ((N & (N - 1)) == 0), "power-of-two credential capacity");
     assert((count > 0) & (count <= N), "wrong count");
     let mut row: [Field; N] = [0; N];
-    let mut previous: (Field, Field) = (0, 0);
+    let mut hashes = [0; N];
     for i in 0..N {
         let mut value: Field = 0;
         if i < count {
@@ -37,9 +37,7 @@ pub(crate) fn credential_root_and_content<let N: u32>(
             assert(quad[2].kind() > 0, "object kind");
             assert(quad[3].kind() < KIND_LITERAL, "graph kind");
             let q = quad_hash([quad[0].enc(), quad[1].enc(), quad[2].enc(), quad[3].enc()]);
-            let halves = std::field::bn254::decompose(q);
-            if i > 0 { assert_halves_in_order(previous, halves, true); }
-            previous = halves;
+            hashes[i] = q;
             assert(salts[i] == leaf_salt(salt, i), "leaf salt not derived from tree salt");
             value = leaf(q, salt, i);
         } else {
@@ -48,6 +46,7 @@ pub(crate) fn credential_root_and_content<let N: u32>(
         }
         row[i] = value;
     }
+    crate::ascent::assert_prefix_rises(hashes, count);
     let mut result = row[0];
     let mut depth: u32 = 0;
     for bit in 0..32 { if (N >> bit) > 1 { depth = depth + 1; } }

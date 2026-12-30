@@ -1490,6 +1490,9 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
             }
         }
         for (n, table) in trace.tables.iter().enumerate() {
+            if plan.table_of(n as u32) != n as u32 {
+                continue;
+            }
             // Only the table changes. The signed openings stay in place, even
             // when no term has the altered identity.
             let name = format!("t{n} = ");
@@ -1971,7 +1974,7 @@ fn admitted_corpus_suite_inputs_match_both_host_oracles() {
                     let honest = signed_input(&plan, signed, &trace, 7);
                     if let Some((changed, _)) = omit_answer(&plan, &trace) {
                         let omitted = signed_input(&plan, signed, &changed, 7);
-                        let table = format!("t{} = ", plan.result_node());
+                        let table = format!("t{} = ", plan.table_of(plan.result_node()));
                         for field in ["result = ", &table] {
                             let before = honest.lines().find(|l| l.starts_with(field)).unwrap();
                             let after = omitted.lines().find(|l| l.starts_with(field)).unwrap();

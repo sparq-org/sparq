@@ -240,7 +240,7 @@ fn unbound_row_cannot_be_omitted() {
 fn unbound_row_cannot_be_added() {
     ops_core::values::<0, 2, 1>([], Table {rows: [[unbound()]; 2], len: 1});
 }
-#[test(should_fail_with = "operator rows")]
+#[test(should_fail_with = "canonical permutation")]
 fn equal_cardinality_does_not_allow_changed_values() {
     ops_core::values([[iri(1)], [iri(2)]], Table {rows: [[iri(1)], [iri(3)]], len: 2});
 }

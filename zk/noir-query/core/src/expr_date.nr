@@ -346,7 +346,7 @@ pub fn compare(
     let whole = sparq_xpath::datetime_equal(a.value.value, b.value.value);
     let eq = whole & (a.value.fraction == b.value.fraction);
     let less = sparq_xpath::datetime_less_than(a.value.value, b.value.value)
-        | (whole & a.value.fraction.lt(b.value.fraction));
+        | (whole & crate::term::field_lt(a.value.fraction, b.value.fraction));
     let result = if op == 0 {
         eq
     } else if op == 1 {

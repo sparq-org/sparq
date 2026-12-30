@@ -87,9 +87,9 @@ pub fn numeric_compare(
         let lt = if x.negative != y.negative {
             x.negative
         } else if x.negative {
-            y.magnitude.lt(x.magnitude)
+            crate::term::field_lt(y.magnitude, x.magnitude)
         } else {
-            x.magnitude.lt(y.magnitude)
+            crate::term::field_lt(x.magnitude, y.magnitude)
         };
         value = relation(eq, lt, !eq & !lt, op);
     } else if ty == FLOAT {

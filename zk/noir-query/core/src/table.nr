@@ -31,12 +31,13 @@ pub fn metadata_fields(cell:TermCell) -> [Field;4] {
 }
 
 pub fn check_cell(cell: TermCell) {
-    if cell.bound {
-        assert((cell.kind >= 1) & (cell.kind <= 3), "term kind");
-        assert((cell.kind == 2) | (cell.scope == 0), "term scope");
-    } else {
-        assert(equal_cell(cell, unbound()), "unbound padding");
-    }
+    let unused = 1 - cell.bound as Field;
+    for field in packed(cell) { assert(unused * field == 0, "unbound padding"); }
+    // The kind is 1, 2 or 3, or zero in an unbound cell.
+    let kind = cell.kind as Field;
+    let low = (kind - 1) * (kind - 2);
+    assert(low * (kind - 3) == 0 - 6 * unused, "term kind");
+    assert((kind - 2) * cell.scope as Field == 0, "term scope");
 }
 
 pub struct Table<let R: u32, let V: u32> {
@@ -82,17 +83,29 @@ pub(crate) fn check_storage<let R:u32,let V:u32>(table:Table<R,V>) {
     assert(table.len<=R,"table capacity");
     for i in 0..R {for v in 0..V {
         check_cell(table.rows[i][v]);
-        assert((i<table.len)|equal_cell(table.rows[i][v],unbound()),"table padding");
+        assert((i<table.len)|!table.rows[i][v].bound,"table padding");
     }}
 }
 
+/// The rows of a table are in the order of their terms. Equal rows are neighbours.
 pub fn check_table<let R: u32, let V: u32>(table: Table<R, V>) {
     check_storage(table);
-    for i in 0..R {
-        if i > 0 {
-            assert((i >= table.len) | !row_less(table.rows[i], table.rows[i - 1]), "table order");
-        }
+    // Safety: this only names what is wrong. It proves nothing.
+    let live = unsafe { ordered(table) };
+    for i in 0..R { assert(live[i] == (i < table.len) as Field, "table order"); }
+    // Rows without columns are equal.
+    if V > 0 {
+        crate::ascent::assert_keys_rise(table.rows.map(|row: [TermCell; V]| row.map(identity)), live, [true; V], false);
     }
+}
+
+unconstrained fn ordered<let R: u32, let V: u32>(table: Table<R, V>) -> [Field; R] {
+    let mut live = [0; R];
+    for i in 0..R { if i < table.len {
+        live[i] = 1;
+        if (i > 0) & (V > 0) { assert(!row_less(table.rows[i], table.rows[i - 1]), "table order"); }
+    } }
+    live
 }
 
 /// A cell in five fields. The types of the small ones bound them, so that

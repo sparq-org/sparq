@@ -1,6 +1,9 @@
 //! Exact core table relations. Each expected row is constructed inside the gadget.
 
-use crate::table::{TermCell, Table, unbound, same_term, same_row, empty, append, check_table, assert_table, check_credential_cells};
+use crate::table::{
+    Positions, Table, TermCell, append, assert_table, check_credential_cells, check_table, empty, identity, packed,
+    positions, same_row, same_term, unbound,
+};
 
 pub struct Dataset<let D: u32> {
     pub rows: [[TermCell; 3]; D],
@@ -97,30 +100,55 @@ pub(crate) fn collect<let D: u32, let R: u32, let V: u32>(
     for r in 1..R {
         assert((r>=out.len)|!same_row(out.rows[r],out.rows[r-1]),"scan distinct bindings");
     }
+    let matches = matched.map(|m: bool| m as Field);
+    let mut live = [0; R];
+    for r in 0..R { live[r] = (r < out.len) as Field; }
+    // Memory reads replace a comparison of every position with every row.
+    let targets: Positions<R, D> = chosen(matches, target);
+    let sources: Positions<D, R> = chosen(live, source);
+    let shown = targets.read(live);
+    for i in 0..D { assert(shown[i] == matches[i], "scan completeness or capacity"); }
+    let found = sources.read(matches);
+    for r in 0..R { assert(found[r] == live[r], "scan extra binding"); }
+    for v in 0..V {
+        for f in 0..2 {
+            let expected = targets.read(out.rows.map(|row: [TermCell; V]| identity(row[v])[f]));
+            for i in 0..D {
+                assert(expected[i] == matches[i] * identity(projected[i][v])[f], "scan completeness or capacity");
+            }
+        }
+        for f in 0..5 {
+            let cells = sources.read(projected.map(|row: [TermCell; V]| packed(row[v])[f]));
+            for r in 0..R { assert(cells[r] == packed(out.rows[r][v])[f], "scan first payload"); }
+        }
+    }
+    // No match is before the source of its row. A difference below zero wraps out of the range.
+    let first = targets.read(source.map(|i: u32| i as Field));
     for i in 0..D {
-        let matches = matched[i];
-        let row = projected[i];
-        assert(!matches|(target[i]<out.len),"scan completeness or capacity");
-        if R>0 {
-            let r=if matches {target[i]} else {0};
-            // Immutable indexed reads use ROM rather than a dataset/output cross product.
-            assert(!matches|same_row(row,out.rows[r]),"scan completeness or capacity");
-            assert(!matches|(source[r]<=i),"scan first payload");
-        }
+        // Safety: this only names what is wrong. It proves nothing.
+        let gap = unsafe { distance(matched[i], first[i], i as Field) };
+        assert(gap == matches[i] * (i as Field - first[i]), "scan first payload");
+        gap.assert_max_bit_size::<14>();
     }
-    for r in 0..R {
-        // D may be empty for isolated fixtures; no source lookup exists then.
-        if D==0 {assert(out.len==0,"scan extra binding");}
-        else {
-            let live=r<out.len;
-            assert(!live|(source[r]<D),"scan source index");
-            let i=if live {source[r]} else {0};
-            // Read the match flag and projection already computed from this input.
-            let row = projected[i];
-            assert(!live | (matched[i] & same_row(row, out.rows[r])), "scan extra binding");
-            assert(!live|crate::table::equal_row(row,out.rows[r]),"scan first payload");
-        }
-    }
+}
+
+unconstrained fn distance(required: bool, a: Field, b: Field) -> Field {
+    assert(!required | !b.lt(a), "scan first payload");
+    if required { b - a } else { 0 }
+}
+
+// The given positions where `used` is one, and none elsewhere.
+fn chosen<let A: u32, let R: u32>(used: [Field; R], given: [u32; R]) -> Positions<A, R> {
+    // Safety: the loop gives every position its only possible value.
+    let at = unsafe { used_positions::<A, R>(used, given) };
+    for r in 0..R { assert(at[r] as Field == used[r] * (given[r] as Field - A as Field) + A as Field, "scan position"); }
+    positions(at)
+}
+
+unconstrained fn used_positions<let A: u32, let R: u32>(used: [Field; R], given: [u32; R]) -> [u16; R] {
+    let mut at = [A as u16; R];
+    for r in 0..R { if used[r] == 1 { at[r] = given[r] as u16; } }
+    at
 }
 
 fn scan_row<let V:u32>(triple:[TermCell;3],active:bool,slots:[u32;3],constants:[TermCell;3])->(bool,[TermCell;V]) {

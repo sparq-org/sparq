@@ -188,6 +188,9 @@ fn prover_toml_with_scan_dataset(
     .unwrap();
     let widths = plan.read_capacities()?;
     for (i, (t, node)) in trace.tables.iter().zip(plan.nodes()).enumerate() {
+        if plan.table_of(i as u32) != i as u32 {
+            continue;
+        }
         writeln!(out, "t{i} = {}", table(&t.rows, &node.output)?).unwrap();
         if let Some(site) = &widths[i].text {
             use crate::plan_reads::TextOperand;

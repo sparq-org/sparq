@@ -331,7 +331,7 @@ fn supplied_trace_renders_all_tables_and_keeps_the_public_request() {
     for i in 0..p.nodes().len() {
         assert!(a
             .lines()
-            .any(|l| l.starts_with(&format!("t{i} = {{ len = "))));
+            .any(|l| l.starts_with(&format!("t{} = {{ len = ", p.table_of(i as u32)))));
     }
     let mut wrong = trace.clone();
     wrong.tables.pop();

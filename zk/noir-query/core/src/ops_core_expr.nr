@@ -217,7 +217,7 @@ fn compare_terms(op: u8, a: TermCell, b: TermCell) -> (Lane<bool>, bool) {
         let x = a.key - a.key_class as Field * crate::ops_closed_numeric::PREFIX;
         let y = b.key - b.key_class as Field * crate::ops_closed_numeric::PREFIX;
         let eq = (x == y) & (a.key_class == b.key_class);
-        let lt = x.lt(y) | ((x == y) & (a.key_class < b.key_class));
+        let lt = crate::term::bounded_lt::<248>(x, y) | ((x == y) & (a.key_class < b.key_class));
         truth(expr_compare::relation(eq, lt, !eq & !lt, op), false)
     } else { truth(false, !equality | !valued(a) | !valued(b)) }
 }

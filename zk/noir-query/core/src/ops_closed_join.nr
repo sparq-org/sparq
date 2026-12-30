@@ -345,3 +345,70 @@ fn rows_join_excludes_inactive_source_pairs() {
     let input=Table{rows:[[iri(1)],[unbound()]],len:1};
     join(input,input,[0],[0],[[0,0]],Table{rows:[[iri(1)]],len:1});
 }
+
+// Twelve rows on each side with four keys, so that the rows get names.
+fn named_side(shift: Field) -> Table<16, 2> {
+    let mut table = empty();
+    table.len = 12;
+    for i in 0..12 { table.rows[i] = [iri((i / 3) as Field + 1), iri(shift + i as Field)]; }
+    table
+}
+// Keys 2 to 5 on the right, so that key 1 has no match on the left.
+fn named_right() -> Table<16, 2> {
+    let mut table = named_side(100);
+    for i in 0..12 { table.rows[i][0] = iri((i / 3) as Field + 2); }
+    table
+}
+fn named_pairs(optional: bool) -> ([[u32; 2]; 32], Table<32, 3>) {
+    let mut pairs = [[0; 2]; 32];
+    let mut out = empty();
+    for i in 0..12 {
+        if i >= 3 {
+            for j in 0..3 {
+                pairs[out.len] = [i, i / 3 * 3 - 3 + j];
+                out.rows[out.len] = [iri((i / 3) as Field + 1), iri(50 + i as Field), iri(100 + pairs[out.len][1] as Field)];
+                out.len += 1;
+            }
+        } else if optional {
+            pairs[out.len] = [i, 16];
+            out.rows[out.len] = [iri(1), iri(50 + i as Field), unbound()];
+            out.len += 1;
+        }
+    }
+    (pairs, out)
+}
+#[test]
+fn named_rows_join_and_fall_back() {
+    let (pairs, out) = named_pairs(false);
+    join_bound(named_side(50), named_right(), [0, 1, 2], [0, 2, 1], pairs, out);
+    join(named_side(50), named_right(), [0, 1, 2], [0, 2, 1], pairs, out);
+    let (pairs, out) = named_pairs(true);
+    optional_bound(named_side(50), named_right(), [0, 1, 2], [0, 2, 1], pairs, out);
+    optional(named_side(50), named_right(), [0, 1, 2], [0, 2, 1], pairs, out);
+}
+#[test(should_fail_with = "join pair compatibility")]
+fn named_rows_refuse_a_pair_of_two_keys() {
+    let (mut pairs, mut out) = named_pairs(false);
+    pairs[0][1] = 3;
+    out.rows[0][2] = iri(103);
+    // The rows of the first left row stay in order.
+    let row = out.rows[0]; out.rows[0] = out.rows[1]; out.rows[1] = out.rows[2]; out.rows[2] = row;
+    let pair = pairs[0]; pairs[0] = pairs[1]; pairs[1] = pairs[2]; pairs[2] = pair;
+    join_bound(named_side(50), named_right(), [0, 1, 2], [0, 2, 1], pairs, out);
+}
+#[test(should_fail_with = "operator length")]
+fn named_rows_refuse_a_missing_pair() {
+    let (mut pairs, mut out) = named_pairs(false);
+    out.len -= 1;
+    pairs[out.len] = [0; 2];
+    out.rows[out.len] = [unbound(); 3];
+    join_bound(named_side(50), named_right(), [0, 1, 2], [0, 2, 1], pairs, out);
+}
+#[test(should_fail_with = "join fallback")]
+fn named_rows_refuse_a_false_fallback() {
+    let (mut pairs, mut out) = named_pairs(true);
+    // The first pair of the fourth left row becomes a fallback.
+    pairs[3][1] = 16;
+    out.rows[3][2] = unbound();
+    optional_bound(named_side(50), named_right(), [0, 1, 2], [0, 2, 1], pairs, out);
+}
