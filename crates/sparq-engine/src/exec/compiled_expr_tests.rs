@@ -426,9 +426,9 @@ fn compile_expr_matches_eval_expr_for_all_variants() {
     // Compare all expression lanes with captured outer terms too.
     // Inner columns deliberately contain different values (and UNBOUND).
     let mut captured = LocalVocab::default();
-    captured.correlation.insert(va, Term::BlankNode(BlankNode::new_unchecked("outer")));
-    captured.correlation.insert(vb, Term::Literal(Literal::new_typed_literal("9007199254740993", xsd::INTEGER)));
-    captured.correlation.insert(vc, Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/outer")));
+    captured.correlation.insert(va, std::sync::Arc::new(Term::BlankNode(BlankNode::new_unchecked("outer"))));
+    captured.correlation.insert(vb, std::sync::Arc::new(Term::Literal(Literal::new_typed_literal("9007199254740993", xsd::INTEGER))));
+    captured.correlation.insert(vc, std::sync::Arc::new(Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/outer"))));
     for e in &exprs {
         assert_compiled_matches_original(&g, &captured, &b, e);
     }

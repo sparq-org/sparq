@@ -277,8 +277,8 @@ async fn delete_doc_k3_counts() {
         .await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT, "delete 204");
     assert_eq!(
-        d.sparql_queries, 8,
-        "DELETE = planned target walk (2) + planned parent walk (2) + existence/aux probes + reading back that the removed bytes were named as reclaimed, depth-independent (was 10): {d:?}"
+        d.sparql_queries, 9,
+        "DELETE = planned target walk (2) + planned parent walk (2) + existence/aux probes + confirming the removal of the document and its rules + reading back the bytes it named as reclaimed, depth-independent (was 10): {d:?}"
     );
     assert_eq!(d.blob_puts, 0, "no body write: {d:?}");
     assert_eq!(d.max_in_flight, 1, "strictly sequential");

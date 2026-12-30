@@ -25,8 +25,10 @@ fn b64(bytes: &[u8]) -> String {
 }
 
 fn key() -> RsaKeyPair {
-    RsaKeyPair::from_pkcs8(include_bytes!("../../tests/fixtures/rs256-test-a.pk8"))
-        .expect("test key")
+    RsaKeyPair::from_pkcs8(include_bytes!(
+        "../../../../crates/sparq-attest/tests/fixtures/rs256-test-a.pk8"
+    ))
+    .expect("test key")
 }
 
 fn jwks(key: &RsaKeyPair) -> Jwks {

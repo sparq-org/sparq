@@ -77,6 +77,10 @@ pub(super) fn charge(left: &mut usize, n: usize) -> Result<(), JsonLdError> {
     Ok(())
 }
 
+/// How deeply an expanded document may nest: an array around the document, an object and an array
+/// for each level of the input, and the value object in the innermost one.
+pub(super) const MAX_EXPANDED_DEPTH: usize = 2 * budget::MAX_NESTING + 2;
+
 // Check before cloning contexts or walking opaque @json values recursively.
 pub(super) fn check_tree(value: &Json, depth: usize, left: &mut usize) -> Result<(), JsonLdError> {
     charge(left, 1)?;
@@ -249,7 +253,7 @@ pub(crate) fn materialize(bytes: usize) -> Result<(), JsonLdError> {
 // Only for freshly generated values. Descendants returned by expand_element
 // have already been metered and must not be charged again as they move.
 pub(crate) fn materialize_value(value: &Json) -> Result<(), JsonLdError> {
-    meter(|| value.held(), |left| check_tree(value, crate::json::MAX_DEPTH, left))
+    meter(|| value.held(), |left| check_tree(value, MAX_EXPANDED_DEPTH, left))
 }
 
 struct MeteredLoader<'a> {
@@ -363,7 +367,7 @@ impl ToRdfLimits {
                 Ok(item)
             };
             crate::expand::expand_items(options, loader, context.as_ref(), next, |item| {
-                check_tree(&item, crate::json::MAX_DEPTH, &mut expanded_left)?;
+                check_tree(&item, MAX_EXPANDED_DEPTH, &mut expanded_left)?;
                 each(item)
             })
         })
