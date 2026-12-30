@@ -56,7 +56,8 @@ another session was faster, GitHub refuses the push and the script tries again f
   ten minutes. Nobody has to clear it: run the same command again.
 - **Hold.** If `main` is broken, run `merge_queue.py hold "<what is broken, and the PR that fixes it>"`.
   Every merge then waits, in every project. The fix merges with `FIXES_MAIN=1`. Afterwards run
-  `merge_queue.py resume`.
+  `merge_queue.py resume`. During a hold, a drain checks only the fix and the caller's own entry,
+  and no entry expires. `resume` starts each entry's time again but keeps its place.
 
 A session that cannot read or change this state cannot merge.
 
