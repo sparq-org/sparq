@@ -8,11 +8,13 @@
 //! # The three property families
 //!
 //! 1. **`eval ≡ naive reference` (`family1_*`).** A random small graph and a random
-//!    query (BGP / OPTIONAL / UNION / FILTER / BIND / DISTINCT / subset projection /
-//!    ORDER BY / LIMIT / OFFSET) are generated; the engine's solution multiset must
+//!    query (BGP / OPTIONAL / UNION, also one inside the other / FILTER / BIND /
+//!    DISTINCT / subset projection / ORDER BY with one to three keys / LIMIT / OFFSET)
+//!    are generated; the engine's solution multiset must
 //!    equal an in-test naive nested-loop evaluator's under MULTISET semantics (§2.1
 //!    of the comparison-model record). ORDER BY output is additionally checked for
-//!    sortedness (see family 3); any LIMIT/OFFSET slice without a total order is
+//!    sortedness (see family 3), a later key among the rows with the same terms in the
+//!    keys before it (`check_order`); any LIMIT/OFFSET slice without a total order is
 //!    checked as sub-multiset + cardinality (§2.2: which rows survive a slice is
 //!    implementation-defined, but HOW MANY survive is not).
 //! 2. **Join-order invariance (`family2_*`).** Permuting the triple patterns of a
@@ -133,6 +135,9 @@
 //!   red (every joined row duplicated vs the oracle multiset).
 //! * DISTINCT no-op (`distinct_bindings` emptied) → family 1 red on a
 //!   `SELECT DISTINCT` query whose oracle multiset deduped.
+//! * later sort keys dropped (`compiled_order` cut to one key) → family 1 red.
+//! * `A OPTIONAL { B OPTIONAL { C } }` evaluated as `A OPTIONAL { B } OPTIONAL { C }` →
+//!   `oracle_known_answer_nested_optional` and family 1 red.
 //!
 //! Additionally `oracle_known_answer_*` pin the oracle itself against hand-computed
 //! rows (a degenerate oracle cannot silently agree with the engine), and
@@ -468,35 +473,47 @@ impl Tp {
 #[derive(Clone, Debug)]
 enum Body {
     Bgp(Vec<Tp>),
-    /// base BGP OPTIONAL { right BGP }
-    Opt(Vec<Tp>, Vec<Tp>),
-    /// { left BGP } UNION { right BGP }
-    Union(Vec<Tp>, Vec<Tp>),
+    /// left OPTIONAL { right }
+    Opt(Box<Body>, Box<Body>),
+    /// { left } UNION { right }
+    Union(Box<Body>, Box<Body>),
 }
 
 impl Body {
+    fn opt(l: Body, r: Body) -> Self {
+        Body::Opt(Box::new(l), Box::new(r))
+    }
+    fn union(l: Body, r: Body) -> Self {
+        Body::Union(Box::new(l), Box::new(r))
+    }
+    /// The left side of an OPTIONAL needs no braces, whatever it is: the group
+    /// before the keyword is its left operand, which also gives a chain of OPTIONALs.
     fn render(&self) -> String {
-        let bgp = |tps: &[Tp]| tps.iter().map(Tp::render).collect::<Vec<_>>().join(" . ");
         match self {
-            Body::Bgp(tps) => bgp(tps),
-            Body::Opt(l, r) => format!("{} OPTIONAL {{ {} }}", bgp(l), bgp(r)),
-            Body::Union(a, b) => format!("{{ {} }} UNION {{ {} }}", bgp(a), bgp(b)),
+            Body::Bgp(tps) => tps.iter().map(Tp::render).collect::<Vec<_>>().join(" . "),
+            Body::Opt(l, r) => format!("{} OPTIONAL {{ {} }}", l.render(), r.render()),
+            Body::Union(a, b) => format!("{{ {} }} UNION {{ {} }}", a.render(), b.render()),
+        }
+    }
+    /// The patterns of every BGP, from left to right.
+    fn patterns(&self) -> Vec<&Tp> {
+        match self {
+            Body::Bgp(tps) => tps.iter().collect(),
+            Body::Opt(l, r) | Body::Union(l, r) => [l.patterns(), r.patterns()].concat(),
+        }
+    }
+    /// The operators above the deepest BGP.
+    fn depth(&self) -> usize {
+        match self {
+            Body::Bgp(_) => 0,
+            Body::Opt(l, r) | Body::Union(l, r) => 1 + l.depth().max(r.depth()),
         }
     }
     /// All variables, sorted.
     fn vars(&self) -> Vec<V> {
         let mut out = Vec::new();
-        let mut add = |tps: &[Tp]| {
-            for tp in tps {
-                tp.vars(&mut out);
-            }
-        };
-        match self {
-            Body::Bgp(tps) => add(tps),
-            Body::Opt(l, r) | Body::Union(l, r) => {
-                add(l);
-                add(r);
-            }
+        for tp in self.patterns() {
+            tp.vars(&mut out);
         }
         out.sort_unstable();
         out
@@ -570,8 +587,8 @@ struct Q {
     distinct: bool,
     /// Projected variables, sorted, nonempty, ⊆ in-scope vars.
     project: Vec<V>,
-    /// (variable ∈ project, descending?)
-    order: Option<(V, bool)>,
+    /// (variable ∈ project, descending?), the primary key first. Empty: no ORDER BY.
+    order: Vec<(V, bool)>,
     limit: Option<usize>,
     /// OFFSET j — compared under the §2.2 cardinality-only model (sq-ilweo).
     offset: Option<usize>,
@@ -598,11 +615,14 @@ impl Q {
             s.push_str(&f.render());
         }
         s.push_str(" }");
-        if let Some((v, desc)) = &self.order {
+        if !self.order.is_empty() {
+            s.push_str(" ORDER BY");
+        }
+        for (v, desc) in &self.order {
             if *desc {
-                s.push_str(&format!(" ORDER BY DESC({})", vname(*v)));
+                s.push_str(&format!(" DESC({})", vname(*v)));
             } else {
-                s.push_str(&format!(" ORDER BY {}", vname(*v)));
+                s.push_str(&format!(" {}", vname(*v)));
             }
         }
         if let Some(k) = self.limit {
@@ -680,8 +700,8 @@ fn eval_body(data: &[[T; 3]], body: &Body) -> Vec<Row> {
     match body {
         Body::Bgp(tps) => eval_bgp(data, tps),
         Body::Opt(l, r) => {
-            let left = eval_bgp(data, l);
-            let right = eval_bgp(data, r);
+            let left = eval_body(data, l);
+            let right = eval_body(data, r);
             let mut out = Vec::new();
             for lr in &left {
                 let mut matched = false;
@@ -698,8 +718,8 @@ fn eval_body(data: &[[T; 3]], body: &Body) -> Vec<Row> {
             out
         }
         Body::Union(a, b) => {
-            let mut out = eval_bgp(data, a);
-            out.extend(eval_bgp(data, b));
+            let mut out = eval_body(data, a);
+            out.extend(eval_body(data, b));
             out
         }
     }
@@ -1022,14 +1042,37 @@ fn check_case(data: &[[T; 3]], q: &Q, label: &str, rows: &[Vec<Option<String>>])
             prop_assert!(is_sub_multiset(&en_ms, &or_ms), "sliced rows not a sub-multiset: {}", ctx());
         }
     }
-    if let Some((v, desc)) = &q.order {
-        let col = q.project.iter().position(|p| p == v).expect("order var projected");
-        let keys: Vec<Option<T>> = rows.iter().map(|r| r[col].as_deref().map(parse_rendered)).collect();
-        if let Err(e) = check_sorted(&keys, *desc, &ctx()) {
-            return Err(TestCaseError::fail(e));
+    check_order(q, rows, &ctx()).map_err(TestCaseError::fail)
+}
+
+/// Check every key of the ORDER BY. A later key decides only between rows that tie on
+/// the keys before it, and which rows tie by value is the engine's business. But rows
+/// whose earlier keys are the SAME TERMS always tie, so among them, wherever they stand
+/// in the result, the next key must be monotone.
+fn check_order(q: &Q, rows: &[Vec<Option<String>>], ctx: &str) -> Result<(), String> {
+    for (i, (_, desc)) in q.order.iter().enumerate() {
+        for group in key_groups(q, rows, i) {
+            let keys: Vec<Option<T>> = group.iter().map(|c| c.map(parse_rendered)).collect();
+            check_sorted(&keys, *desc, &format!("key {} of {}", i + 1, ctx))?;
         }
     }
     Ok(())
+}
+
+/// The cells of sort key `i` in result order, one group per combination of the terms
+/// of the keys before it.
+fn key_groups<'a>(q: &Q, rows: &'a [Vec<Option<String>>], i: usize) -> Vec<Vec<Option<&'a str>>> {
+    let cols: Vec<usize> = q.order[..=i]
+        .iter()
+        .map(|(v, _)| q.project.iter().position(|p| p == v).expect("order var projected"))
+        .collect();
+    let mut groups = std::collections::BTreeMap::<Vec<Option<&str>>, Vec<Option<&str>>>::new();
+    for row in rows {
+        let mut cells: Vec<Option<&str>> = cols.iter().map(|c| row[*c].as_deref()).collect();
+        let key = cells.pop().expect("at least one key");
+        groups.entry(cells).or_default().push(key);
+    }
+    groups.into_values().collect()
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1131,19 +1174,36 @@ fn arb_bgp(min: usize, max: usize) -> impl Strategy<Value = Vec<Tp>> {
 /// Force at least one variable so the SELECT projection is never empty.
 fn ensure_var(mut body: Body) -> Body {
     if body.vars().is_empty() {
-        let fix = |tps: &mut Vec<Tp>| tps[0].s = Pos::Var(0);
-        match &mut body {
-            Body::Bgp(tps) | Body::Opt(tps, _) | Body::Union(tps, _) => fix(tps),
+        let mut first = &mut body;
+        while let Body::Opt(l, _) | Body::Union(l, _) = first {
+            first = l;
+        }
+        if let Body::Bgp(tps) = first {
+            tps[0].s = Pos::Var(0);
         }
     }
     body
 }
 
+/// One OPTIONAL or UNION over two bodies.
+fn arb_operator(l: BoxedStrategy<Body>, r: BoxedStrategy<Body>) -> BoxedStrategy<Body> {
+    (any::<bool>(), l, r)
+        .prop_map(|(union, l, r)| if union { Body::union(l, r) } else { Body::opt(l, r) })
+        .boxed()
+}
+
+/// A BGP, one OPTIONAL or UNION, or one of them with another in its left operand, its
+/// right operand or both. An inner operator joins single patterns, which bounds the
+/// cross products that the nested loops of the reference walk through.
 fn arb_body() -> impl Strategy<Value = Body> {
+    let bgp = |max| arb_bgp(1, max).prop_map(Body::Bgp).boxed();
+    let inner = || arb_operator(bgp(1), bgp(1));
     prop_oneof![
-        3 => arb_bgp(1, 3).prop_map(Body::Bgp),
-        1 => (arb_bgp(1, 2), arb_bgp(1, 2)).prop_map(|(l, r)| Body::Opt(l, r)),
-        1 => (arb_bgp(1, 2), arb_bgp(1, 2)).prop_map(|(a, b)| Body::Union(a, b)),
+        6 => bgp(3),
+        4 => arb_operator(bgp(2), bgp(2)),
+        2 => arb_operator(inner(), bgp(2)),
+        2 => arb_operator(bgp(2), inner()),
+        1 => arb_operator(inner(), inner()),
     ]
     .prop_map(ensure_var)
 }
@@ -1238,7 +1298,7 @@ struct QSeed {
     filter: Option<ExprSeed>,
     distinct: bool,
     proj_mask: u16,
-    order: Option<(u8, bool)>, // (projected-var seed, desc)
+    order: Vec<(u8, bool)>, // (projected-var seed, desc)
     limit: Option<usize>,
     offset: Option<usize>,
 }
@@ -1250,7 +1310,10 @@ fn arb_qseed() -> impl Strategy<Value = QSeed> {
         proptest::option::weighted(0.45, arb_expr_seed()),
         proptest::bool::weighted(0.25),
         any::<u16>(),
-        proptest::option::weighted(0.35, (any::<u8>(), any::<bool>())),
+        prop_oneof![
+            3 => Just(vec![]),
+            2 => proptest::collection::vec((any::<u8>(), any::<bool>()), 1..=3),
+        ],
         proptest::option::weighted(0.2, 0usize..=8),
         proptest::option::weighted(0.2, 0usize..=5),
     )
@@ -1293,7 +1356,14 @@ fn build_query(seed: QSeed) -> Q {
     if project.is_empty() {
         project = scope.clone();
     }
-    let order = seed.order.map(|(vs, desc)| (project[vs as usize % project.len()], desc));
+    // A second key on the same variable would decide nothing.
+    let mut order: Vec<(V, bool)> = Vec::new();
+    for (vs, desc) in seed.order {
+        let v = project[vs as usize % project.len()];
+        if order.iter().all(|(known, _)| *known != v) {
+            order.push((v, desc));
+        }
+    }
     Q {
         body: seed.body,
         bind,
@@ -1334,10 +1404,7 @@ fn object_pool() -> Vec<T> {
 /// positions may take any term.
 fn instantiate(body: &Body, seed: &[u8]) -> Vec<[T; 3]> {
     let vars = body.vars();
-    let all_tps: Vec<&Tp> = match body {
-        Body::Bgp(tps) => tps.iter().collect(),
-        Body::Opt(l, r) | Body::Union(l, r) => l.iter().chain(r.iter()).collect(),
-    };
+    let all_tps = body.patterns();
     let position_class = |v: &V| {
         let mut class = 2u8; // 0 = predicate, 1 = subject, 2 = object-only
         for tp in &all_tps {
@@ -1397,7 +1464,7 @@ fn arb_case() -> impl Strategy<Value = (Vec<[T; 3]>, Q)> {
 
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: 96,
+        cases: 512,
         ..ProptestConfig::default()
     })]
 
@@ -1454,7 +1521,7 @@ proptest! {
             let body = Body::Bgp(patterns);
             let vars = body.vars();
             let filter = fseed.as_ref().map(|f| build_expr(f, &vars));
-            Q { body, bind: None, filter, distinct: false, project: vars, order: None, limit: None, offset: None }
+            Q { body, bind: None, filter, distinct: false, project: vars, order: vec![], limit: None, offset: None }
         };
         let q1 = build(tps);
         let q2 = build(shuffled);
@@ -1567,15 +1634,15 @@ fn oracle_known_answer_optional() {
         [s(0), p(1), T::Str("a".to_string())],
     ];
     let q = Q {
-        body: Body::Opt(
-            vec![Tp { s: Pos::Var(0), p: Pos::Const(p(0)), o: Pos::Var(1) }],
-            vec![Tp { s: Pos::Var(1), p: Pos::Const(p(0)), o: Pos::Var(2) }],
+        body: Body::opt(
+            Body::Bgp(vec![Tp { s: Pos::Var(0), p: Pos::Const(p(0)), o: Pos::Var(1) }]),
+            Body::Bgp(vec![Tp { s: Pos::Var(1), p: Pos::Const(p(0)), o: Pos::Var(2) }]),
         ),
         bind: None,
         filter: None,
         distinct: false,
         project: vec![0, 1, 2],
-        order: None,
+        order: vec![],
         limit: None,
         offset: None,
     };
@@ -1586,6 +1653,50 @@ fn oracle_known_answer_optional() {
     assert_eq!(multiset(&oracle_eval(&data, &q)), multiset(&expected), "oracle vs hand-computed");
     let g = Graph::load_str(&to_ntriples(&data), "ntriples").unwrap();
     assert_eq!(multiset(&engine_rows(&g, &q.render())), multiset(&expected), "engine vs hand-computed");
+}
+
+/// An OPTIONAL in the right side of another, hand-computed. Data:
+///   s0 p0 s1 ; s6 p0 s1 ; s1 p1 s2 ; s3 p2 s0 ; s4 p2 s5
+/// Query: SELECT ?v0 ?v1 ?v2 WHERE {
+///          ?v0 <p0> ?v1 OPTIONAL { ?v1 <p1> ?v2 OPTIONAL { ?v3 <p2> ?v0 } } }
+/// The inner OPTIONAL binds ?v0 to s0 and to s5 before the outer one joins. So ?v0 = s0
+/// gets ?v2 = s2, and ?v0 = s6 joins neither solution and keeps ?v2 unbound. An
+/// evaluator that passed ?v0 = s6 inwards would miss the inner match and bind ?v2.
+#[test]
+fn oracle_known_answer_nested_optional() {
+    let s = |i: usize| T::Iri(format!("http://ex/s{i}"));
+    let p = |i: usize| T::Iri(PRED_IRIS[i].to_string());
+    let tp = |s: V, i: usize, o: V| Body::Bgp(vec![Tp { s: Pos::Var(s), p: Pos::Const(p(i)), o: Pos::Var(o) }]);
+    let data = vec![
+        [s(0), p(0), s(1)],
+        [s(6), p(0), s(1)],
+        [s(1), p(1), s(2)],
+        [s(3), p(2), s(0)],
+        [s(4), p(2), s(5)],
+    ];
+    let q = Q {
+        body: Body::opt(tp(0, 0, 1), Body::opt(tp(1, 1, 2), tp(3, 2, 0))),
+        bind: None,
+        filter: None,
+        distinct: false,
+        project: vec![0, 1, 2],
+        order: vec![],
+        limit: None,
+        offset: None,
+    };
+    assert_eq!(
+        q.render(),
+        "SELECT ?v0 ?v1 ?v2 WHERE { ?v0 <http://ex/p0> ?v1 OPTIONAL { ?v1 <http://ex/p1> ?v2 OPTIONAL { ?v3 <http://ex/p2> ?v0 } } }"
+    );
+    let expected = vec![
+        vec![Some(s(0).render()), Some(s(1).render()), Some(s(2).render())],
+        vec![Some(s(6).render()), Some(s(1).render()), None],
+    ];
+    assert_eq!(multiset(&oracle_eval(&data, &q)), multiset(&expected), "oracle vs hand-computed");
+    let g = Graph::load_str(&to_ntriples(&data), "ntriples").unwrap();
+    for (label, rows) in engine_paths(&g, &q.render()) {
+        assert_eq!(multiset(&rows), multiset(&expected), "engine vs hand-computed, path {}", label);
+    }
 }
 
 /// UNION + DISTINCT + subset projection + FILTER, hand-computed. Data:
@@ -1604,15 +1715,15 @@ fn oracle_known_answer_union_distinct_filter() {
         [s(0), p(1), T::Int(1)],
     ];
     let q = Q {
-        body: Body::Union(
-            vec![Tp { s: Pos::Var(0), p: Pos::Const(p(0)), o: Pos::Var(1) }],
-            vec![Tp { s: Pos::Var(0), p: Pos::Const(p(1)), o: Pos::Var(1) }],
+        body: Body::union(
+            Body::Bgp(vec![Tp { s: Pos::Var(0), p: Pos::Const(p(0)), o: Pos::Var(1) }]),
+            Body::Bgp(vec![Tp { s: Pos::Var(0), p: Pos::Const(p(1)), o: Pos::Var(1) }]),
         ),
         bind: None,
         filter: Some(Expr::LtVK(1, 2)),
         distinct: true,
         project: vec![0],
-        order: None,
+        order: vec![],
         limit: None,
         offset: None,
     };
@@ -1645,7 +1756,7 @@ fn oracle_known_answer_bind_forms() {
         filter: None,
         distinct: false,
         project: vec![0, 1, BIND_VAR],
-        order: None,
+        order: vec![],
         limit: None,
         offset: None,
     };
@@ -1691,7 +1802,7 @@ fn oracle_known_answer_computed_double() {
         filter: None,
         distinct: false,
         project: vec![0, 1, BIND_VAR],
-        order: None,
+        order: vec![],
         limit: None,
         offset: None,
     };
@@ -1746,7 +1857,7 @@ fn oracle_known_answer_nan() {
         filter: Some(filter),
         distinct: false,
         project: vec![0],
-        order: None,
+        order: vec![],
         limit: None,
         offset: None,
     };
@@ -1818,7 +1929,7 @@ fn oracle_known_answer_var_var_relational() {
         filter: Some(filter),
         distinct: false,
         project: vec![0],
-        order: None,
+        order: vec![],
         limit: None,
         offset: None,
     };
@@ -1914,17 +2025,27 @@ fn generator_diversity_floor() {
     // sq-ilweo widening floors: PlusK binds actually meeting a double in the data
     // (the computed-double path), and graphs actually containing the NaN term.
     let (mut plusk_dbl, mut nan_data) = (0, 0);
+    // Operators inside operators, and results in which a second or third sort key
+    // decides between rows with the same terms before it (#2442).
+    let (mut opt_left, mut opt_right, mut union_nested, mut later_key) = (0, 0, 0, 0);
     for _ in 0..n {
         let (data, q) = strategy.new_tree(&mut runner).expect("gen").current();
-        match q.body {
+        match &q.body {
             Body::Bgp(_) => bgp += 1,
-            Body::Opt(..) => opt += 1,
-            Body::Union(..) => union += 1,
+            Body::Opt(l, r) => {
+                opt += 1;
+                opt_left += usize::from(l.depth() > 0);
+                opt_right += usize::from(r.depth() > 0);
+            }
+            Body::Union(l, r) => {
+                union += 1;
+                union_nested += usize::from(l.depth() + r.depth() > 0);
+            }
         }
         filt += usize::from(q.filter.is_some());
         bind += usize::from(q.bind.is_some());
         distinct += usize::from(q.distinct);
-        order += usize::from(q.order.is_some());
+        order += usize::from(!q.order.is_empty());
         limit += usize::from(q.limit.is_some());
         offset += usize::from(q.offset.is_some());
         let has_dbl = data.iter().any(|t| t.iter().any(|x| matches!(x, T::Dbl(..))));
@@ -1936,10 +2057,13 @@ fn generator_diversity_floor() {
         let ms = multiset(&rows);
         dups += usize::from(ms.windows(2).any(|w| w[0] == w[1]));
         unbound_cells += usize::from(rows.iter().any(|r| r.iter().any(Option::is_none)));
+        later_key += usize::from((1..q.order.len()).any(|i| {
+            key_groups(&q, &rows, i).iter().any(|keys| keys.iter().any(|k| *k != keys[0]))
+        }));
     }
     eprintln!(
-        "diversity: nonempty={}/{} multi_row={} dups={} unbound={} shapes: bgp={} opt={} union={} filter={} bind={} distinct={} order={} limit={} offset={} plusk_dbl={} nan_data={}",
-        nonempty, n, multi_row, dups, unbound_cells, bgp, opt, union, filt, bind, distinct, order, limit, offset, plusk_dbl, nan_data
+        "diversity: nonempty={}/{} multi_row={} dups={} unbound={} shapes: bgp={} opt={} union={} filter={} bind={} distinct={} order={} limit={} offset={} plusk_dbl={} nan_data={} opt_left={} opt_right={} union_nested={} later_key={}",
+        nonempty, n, multi_row, dups, unbound_cells, bgp, opt, union, filt, bind, distinct, order, limit, offset, plusk_dbl, nan_data, opt_left, opt_right, union_nested, later_key
     );
     // Conservative floors — deterministic because the seed is fixed.
     assert!(nonempty * 100 >= n * 25, "nonempty results: {}/{}", nonempty, n);
@@ -1951,7 +2075,9 @@ fn generator_diversity_floor() {
     for (label, count) in [
         ("bgp", bgp), ("optional", opt), ("union", union), ("filter", filt),
         ("bind", bind), ("distinct", distinct), ("order", order), ("limit", limit),
-        ("offset", offset),
+        ("offset", offset), ("operator left of optional", opt_left),
+        ("operator inside optional", opt_right), ("operator inside union", union_nested),
+        ("deciding later sort key", later_key),
     ] {
         assert!(count >= 10, "query shape {} generated only {} times in {}", label, count, n);
     }
@@ -2048,6 +2174,27 @@ fn check_sorted_detects_violations() {
     // and value-equal cross-type numerics are a tie, not a violation.
     let tie = vec![Some(T::Dec(10, 1)), Some(T::Int(1))];
     assert!(check_sorted(&tie, false, "unit").is_ok());
+}
+
+/// The second key counts among rows with the same term in the first, also when a row
+/// of equal value stands between them. Between different terms it says nothing.
+#[test]
+fn check_order_reads_later_keys_within_equal_terms() {
+    let q = Q {
+        body: Body::Bgp(vec![]),
+        bind: None,
+        filter: None,
+        distinct: false,
+        project: vec![0, 1],
+        order: vec![(1, false), (0, true)],
+        limit: None,
+        offset: None,
+    };
+    let (one, decimal) = (T::Int(1), T::Dec(10, 1));
+    let rows = |cells: [(i64, &T); 3]| cells.map(|(v0, v1)| vec![Some(T::Int(v0).render()), Some(v1.render())]);
+    assert!(check_order(&q, &rows([(5, &one), (9, &decimal), (4, &one)]), "unit").is_ok());
+    assert!(check_order(&q, &rows([(4, &one), (9, &decimal), (5, &one)]), "unit").is_err());
+    assert!(check_order(&q, &rows([(5, &T::Int(2)), (4, &one), (3, &one)]), "unit").is_err());
 }
 
 #[test]
