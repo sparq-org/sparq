@@ -42,6 +42,10 @@ struct Rules {
     check_after_call: bool,
     /// An entry reaches the own journal only after it was seen in the log.
     log_before_journal: bool,
+    /// A candidate that goes on from its own index first looks whether that ends inside a group.
+    finish_groups: bool,
+    /// So does a follower.
+    follower_finishes_groups: bool,
     /// A follower reads the pointer before it follows a seal.
     follower_reads_pointer: bool,
     /// Key lists are read after the lease was raised.
@@ -63,6 +67,8 @@ const DESIGN: Rules = Rules {
     check_lease: true,
     check_after_call: true,
     log_before_journal: true,
+    finish_groups: true,
+    follower_finishes_groups: true,
     follower_reads_pointer: true,
     lists_after_lease: true,
     snapshot_checks_lease: true,
@@ -107,6 +113,12 @@ fn processes_that_start_again_with_their_own_index() {
 }
 
 #[test]
+fn an_index_that_ends_inside_a_group() {
+    holds("the writer itself", two(2, 1, 1).crashes(1));
+    holds("a follower that stops", two(2, 0, 1).follower().crashes(1));
+}
+
+#[test]
 fn a_paused_writer_with_images_calls_and_snapshots() {
     holds("images", two(2, 1, 2));
     holds("calls", two(1, 1, 0).calls(1));
@@ -147,12 +159,14 @@ fn without_any_one_of_its_rules_the_protocol_breaks() {
         read_pointer_at_the_end, two(1, 1, 1), "the writer lacks a confirmed write";
         read_pointer_at_seals, two(1, 2, 1).crashes(1), "the writer lacks a confirmed write";
         stop_at_higher_epoch, three(1, 2, 0), "the writer lacks a confirmed write";
-        pointer_by_version, two(2, 1, 2), "the writer lacks a confirmed write";
-        delete_after_move, two(1, 1, 1), "the writer lacks a confirmed write";
+        pointer_by_version, two(2, 1, 2), "a takeover never ends";
+        delete_after_move, two(1, 1, 1), "a takeover never ends";
         confirm_stored, two(1, 1, 1), "a confirmed write is not in the history";
         check_lease, two(1, 1, 0).calls(1), "an answered position lacks a confirmed write";
         check_after_call, two(1, 1, 0).calls(1), "an answered position lacks a confirmed write";
-        log_before_journal, two(1, 1, 1), "a writer has another history";
+        log_before_journal, two(1, 1, 1), "a takeover never ends";
+        finish_groups, two(2, 1, 0).crashes(1), "the writer lacks a confirmed write";
+        follower_finishes_groups, two(2, 0, 0).follower().crashes(1), "a follower stands still";
         follower_reads_pointer, two(1, 1, 1).follower(), "a follower stands still";
         lists_after_lease, two(1, 1, 0).snapshots(1), "a snapshot lost a body";
         snapshot_checks_lease, two(1, 1, 0).snapshots(1), "a snapshot lost a body";

@@ -12,15 +12,29 @@ pub fn after((epoch, slot): Place) -> Place {
     (epoch, slot + 1)
 }
 
+/// The place after a group of entries. An object has the number of its first entry.
+pub fn end_of((epoch, slot): Place, group: Group) -> Place {
+    (epoch, slot + 1 + u8::from(group.1 != 0))
+}
+
 /// The entries that made an index, in order. A write is `1..8`. `8 + w` removes what `w` added.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct History(u64);
 
 pub const REMOVE: u8 = 8;
 
+/// One entry, or two that a writer commits together. Then the second is not zero.
+pub type Group = (u8, u8);
+
+pub fn set_of(group: Group) -> Set {
+    (1 << group.0 | 1 << group.1) & !1
+}
+
 impl History {
     pub fn push(&mut self, entry: u8) {
-        self.0 = self.0 << 4 | u64::from(entry);
+        if entry != 0 {
+            self.0 = self.0 << 4 | u64::from(entry);
+        }
     }
 
     pub fn entries(self) -> impl Iterator<Item = u8> {
@@ -50,7 +64,7 @@ impl History {
 pub enum Object {
     /// The first object of a stream.
     Start,
-    Entry(u8),
+    Entries(Group),
     /// The end of a stream. The log goes on in the stream of this epoch, in the same slot.
     Seal(Epoch),
 }
@@ -75,7 +89,8 @@ pub enum Message {
     List(Set),
 }
 
-/// An index on the disk of a process, and where the log goes on after it.
+/// An index on the disk of a process, and where the log goes on after it: in the stream of its
+/// last entry, at the next number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Index {
     pub history: History,
@@ -83,9 +98,10 @@ pub struct Index {
 }
 
 impl Index {
-    pub fn push(&mut self, entry: u8) {
-        self.history.push(entry);
-        self.next = after(self.next);
+    pub fn push(&mut self, group: Group) {
+        self.history.push(group.0);
+        self.history.push(group.1);
+        self.next = end_of(self.next, group);
     }
 }
 
@@ -101,7 +117,7 @@ pub enum Snapshot {
 pub struct Writer {
     pub index: Index,
     /// Sent to the next slot. Nobody has an answer yet.
-    pub pending: Option<u8>,
+    pub pending: Option<Group>,
     pub pointer: u8,
     pub moving: Option<Pointer>,
     /// A call for the position, with what was confirmed when it arrived.
@@ -120,7 +136,13 @@ pub enum Phase {
     Raising(Epoch),
     ReadLists(Epoch),
     ReadPointer(Epoch),
-    /// Read the log at this place. An empty slot is sealed.
+    /// Read the log at this place, which is where the own index ends. That may be inside a
+    /// group, of which the index then has only the beginning.
+    Resume(Epoch, Place),
+    /// There is no object at that place. Look for the one that has the entry before it, here or
+    /// at a lower number.
+    LookBack(Epoch, Place, u8),
+    /// Read the log at this place, where an object begins or will begin. An empty slot is sealed.
     Walk(Epoch, Place),
     /// There is a seal that names the last epoch. Has the pointer moved past it?
     AtSeal(Epoch, Place, Epoch),
@@ -140,7 +162,7 @@ impl Process {
     /// Go on from the own index, or from an image.
     pub fn begin(&self, epoch: Epoch) -> Phase {
         match self.index {
-            Some(index) => Phase::Walk(epoch, index.next),
+            Some(index) => Phase::Resume(epoch, index.next),
             None => Phase::ReadPointer(epoch),
         }
     }
@@ -151,8 +173,24 @@ impl Process {
 pub struct Follower {
     pub history: History,
     pub at: Place,
+    /// Whether an object begins at `at`, or will begin there.
+    pub whole: bool,
     /// What it has read at `at`. The pointer comes next.
     pub seen: Option<Option<Epoch>>,
+    /// As in [`Phase::LookBack`].
+    pub back: Option<u8>,
+}
+
+/// What a look at one place before the end of an index says.
+pub enum Found {
+    /// A group ends where the index ends.
+    Whole,
+    /// The index has the first entry of this group, and lacks the second.
+    Rest(Group),
+    /// No object begins there.
+    Nothing,
+    /// The object that should be there was deleted.
+    Gone,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -251,7 +289,9 @@ impl State {
         self.follower = Some(Follower {
             history: History::default(),
             at: self.pointer.from,
+            whole: true,
             seen: None,
+            back: None,
         });
         self
     }
@@ -263,13 +303,36 @@ impl State {
             at = match object {
                 Object::Seal(next) => (*next, at.1),
                 Object::Start => after(at),
-                Object::Entry(entry) => {
-                    history.push(*entry);
-                    after(at)
+                Object::Entries(group) => {
+                    history.push(group.0);
+                    history.push(group.1);
+                    end_of(at, *group)
                 }
             };
         }
         history
+    }
+
+    /// Look for the object with the last entry of an index that ends at `at`.
+    pub fn look_back(&self, at: Place, slot: u8) -> Found {
+        let place = (at.0, slot);
+        let end = match self.log.get(&place) {
+            None if slot > 0 => return Found::Nothing,
+            None | Some(Object::Seal(_)) => return Found::Gone,
+            Some(Object::Start) => after(place),
+            Some(Object::Entries(group)) => {
+                let end = end_of(place, *group);
+                if end > at {
+                    return Found::Rest(*group);
+                }
+                end
+            }
+        };
+        if end == at {
+            Found::Whole
+        } else {
+            Found::Gone
+        }
     }
 
     pub fn listed(&self) -> Set {

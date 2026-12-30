@@ -55,6 +55,12 @@ impl State {
                 next.follower = Some(moved);
                 all.push((("the follower goes on", None), next));
             }
+            if let (Some(stopped), 1..) = (follower.stop_inside(self), self.left.crashes) {
+                let mut next = self.clone();
+                next.follower = Some(stopped);
+                next.left.crashes -= 1;
+                all.push((("the follower stops inside a group", None), next));
+            }
         }
         for (_, next) in &mut all {
             next.tidy(rules);
@@ -106,6 +112,36 @@ impl State {
                 emit("read the key lists", next);
             }
             Phase::ReadPointer(epoch) => emit("load the image", self.load_image(p, epoch)),
+            Phase::Resume(epoch, at) => {
+                if rules.finish_groups && !self.log.contains_key(&at) {
+                    emit("nothing begins there", to(Phase::LookBack(epoch, at, at.1)));
+                } else {
+                    emit("go on from the own index", to(Phase::Walk(epoch, at)));
+                }
+            }
+            Phase::LookBack(epoch, at, slot) if slot == at.1 => {
+                if self.pointer.from > at {
+                    emit("the image is newer", self.load_image(p, epoch));
+                } else if self.pointer.from == at {
+                    emit("the index is the image", to(Phase::Walk(epoch, at)));
+                } else {
+                    emit("look back", to(Phase::LookBack(epoch, at, slot - 1)));
+                }
+            }
+            Phase::LookBack(epoch, at, slot) => match self.look_back(at, slot) {
+                Found::Whole => emit("the last group is whole", to(Phase::Walk(epoch, at))),
+                Found::Nothing => emit("look back", to(Phase::LookBack(epoch, at, slot - 1))),
+                Found::Gone => emit(
+                    "the last group is deleted",
+                    to(Phase::LookBack(epoch, at, at.1)),
+                ),
+                Found::Rest(group) => {
+                    let mut next = to(Phase::Walk(epoch, after(at)));
+                    let index = next.processes[p].index.as_mut().expect("an index");
+                    index.push((group.1, 0));
+                    emit("read the rest of a group", next);
+                }
+            },
             Phase::Walk(epoch, at) => match self.log.get(&at) {
                 None => {
                     let mut next = self.clone();
@@ -121,12 +157,16 @@ impl State {
                     emit("read a seal", to(Phase::AtSeal(epoch, at, *named)));
                 }
                 Some(object) => {
-                    let mut next = to(Phase::Walk(epoch, after(at)));
                     let mut index = process.index.expect("an index");
-                    if let Object::Entry(entry) = object {
-                        index.history.push(*entry);
+                    // A process keeps what it has read, not which seals it followed.
+                    index.next = at;
+                    if let Object::Entries(group) = object {
+                        self.crash_inside(p, index, *group, emit);
+                        index.push(*group);
+                    } else {
+                        index.next = after(at);
                     }
-                    index.next = after(at);
+                    let mut next = to(Phase::Walk(epoch, index.next));
                     next.processes[p].index = Some(index);
                     emit("read the log", next);
                 }
@@ -147,10 +187,7 @@ impl State {
                     next.messages.insert(Message::Create(start, Object::Start));
                     emit("start a stream", next);
                 } else {
-                    let mut next = to(Phase::Walk(epoch, (named, at.1)));
-                    let index = next.processes[p].index.as_mut().expect("an index");
-                    index.next = (named, at.1);
-                    emit("follow the seal", next);
+                    emit("follow the seal", to(Phase::Walk(epoch, (named, at.1))));
                 }
             }
             Phase::Starting(start, pointer) => match self.log.get(&start) {
@@ -166,6 +203,24 @@ impl State {
                 Some(_) => emit("the own stream has ended", to(Phase::Off)),
             },
             Phase::Writing(writer) => self.write(p, writer, rules, emit),
+        }
+    }
+
+    /// The process stops while its journal gets a group of two entries.
+    fn crash_inside(
+        &self,
+        p: usize,
+        mut index: Index,
+        group: Group,
+        emit: &mut impl FnMut(&'static str, State),
+    ) {
+        if self.left.crashes > 0 && group.1 != 0 {
+            index.push((group.0, 0));
+            let mut next = self.clone();
+            next.left.crashes -= 1;
+            next.processes[p].phase = Phase::Off;
+            next.processes[p].index = Some(index);
+            emit("crash inside a group", next);
         }
     }
 
@@ -207,47 +262,53 @@ impl State {
         let slot = writer.index.next;
         let owns = self.lease.0 == slot.0;
 
-        // One entry at a time.
-        if let Some(entry) = writer.pending {
+        // One group at a time.
+        if let Some(group) = writer.pending {
             match self.log.get(&slot) {
                 None if rules.confirm_stored => {}
-                None | Some(Object::Entry(_)) => {
+                None | Some(Object::Entries(_)) => {
                     let mut index = writer.index;
-                    index.push(entry);
+                    self.crash_inside(p, index, group, emit);
+                    index.push(group);
                     let mut next = with(&|w| {
                         w.index = index;
                         w.pending = None;
                     });
                     next.processes[p].index = Some(index);
-                    next.confirmed |= 1 << entry;
+                    next.confirmed |= set_of(group);
                     emit("confirm a write", next);
                 }
                 Some(_) => emit("the slot is sealed", stop()),
             }
         } else {
-            let mut send = |what, entry: u8, mut next: State| {
+            let mut send = |what, group: Group, left: Limits| {
+                let mut next = with(&|w| w.pending = Some(group));
+                next.left = left;
                 next.messages
-                    .insert(Message::Create(slot, Object::Entry(entry)));
+                    .insert(Message::Create(slot, Object::Entries(group)));
                 if !rules.log_before_journal {
                     let mut index = writer.index;
-                    index.push(entry);
+                    index.push(group);
                     next.processes[p].index = Some(index);
                 }
                 emit(what, next);
             };
-            if self.left.writes > 0 {
-                // The number left makes the entry unique.
-                let entry = self.left.writes;
-                let mut next = with(&|w| w.pending = Some(entry));
-                next.left.writes -= 1;
-                send("write", entry, next);
+            // The number left makes the entry unique.
+            let (writes, mut left) = (self.left.writes, self.left);
+            if writes > 0 {
+                left.writes = writes - 1;
+                send("write", (writes, 0), left);
+            }
+            if writes > 1 {
+                left.writes = writes - 2;
+                send("write a group", (writes, writes - 1), left);
             }
             let bodies = writer.index.history.bodies();
             if self.left.removals > 0 && bodies != 0 {
+                let mut left = self.left;
+                left.removals -= 1;
                 let entry = REMOVE + bodies.trailing_zeros() as u8;
-                let mut next = with(&|w| w.pending = Some(entry));
-                next.left.removals -= 1;
-                send("remove", entry, next);
+                send("remove", (entry, 0), left);
             }
         }
 
@@ -338,8 +399,8 @@ impl State {
         }
 
         let mut removed = writer.index.history.set() >> REMOVE;
-        if let (Some(entry), false) = (writer.pending, rules.delete_after_removal) {
-            removed |= 1 << entry >> REMOVE;
+        if let (Some(group), false) = (writer.pending, rules.delete_after_removal) {
+            removed |= set_of(group) >> REMOVE;
         }
         removed &= !writer.pinned & !self.deleted;
         if removed != 0 {
@@ -351,20 +412,58 @@ impl State {
 }
 
 impl Follower {
+    fn load(&mut self, pointer: Pointer) {
+        self.history = pointer.image;
+        self.at = pointer.from;
+        self.whole = true;
+    }
+
+    /// The process stops when its journal has only the first of two entries, and starts again.
+    fn stop_inside(mut self, state: &State) -> Option<Self> {
+        match state.log.get(&self.at) {
+            Some(Object::Entries(group)) if group.1 != 0 => {
+                self.history.push(group.0);
+                self.at = after(self.at);
+                (self.whole, self.seen, self.back) = (false, None, None);
+                Some(self)
+            }
+            _ => None,
+        }
+    }
+
     pub fn step(mut self, state: &State, rules: &Rules) -> Option<Self> {
         let behind = state.pointer.from > self.at;
         if let Some(seen) = self.seen.take() {
             match seen {
-                _ if behind => {
-                    self.history = state.pointer.image;
-                    self.at = state.pointer.from;
-                }
+                _ if behind => self.load(state.pointer),
                 Some(epoch) => self.at.0 = epoch,
                 None => {}
             }
             return Some(self);
         }
+        if let Some(slot) = self.back.take() {
+            if slot == self.at.1 {
+                match behind {
+                    true => self.load(state.pointer),
+                    false if state.pointer.from == self.at => self.whole = true,
+                    false => self.back = Some(slot - 1),
+                }
+                return Some(self);
+            }
+            match state.look_back(self.at, slot) {
+                Found::Whole => self.whole = true,
+                Found::Nothing => self.back = Some(slot - 1),
+                Found::Gone => self.back = Some(self.at.1),
+                Found::Rest(group) => {
+                    self.history.push(group.1);
+                    self.at = after(self.at);
+                    self.whole = true;
+                }
+            }
+            return Some(self);
+        }
         match state.log.get(&self.at) {
+            None if !self.whole && rules.follower_finishes_groups => self.back = Some(self.at.1),
             // An empty slot is the end of the log, or it was deleted.
             None if behind => self.seen = Some(None),
             None => return None,
@@ -373,9 +472,11 @@ impl Follower {
             }
             Some(Object::Seal(epoch)) => self.at.0 = *epoch,
             Some(Object::Start) => self.at = after(self.at),
-            Some(Object::Entry(entry)) => {
-                self.history.push(*entry);
-                self.at = after(self.at);
+            Some(Object::Entries(group)) => {
+                self.history.push(group.0);
+                self.history.push(group.1);
+                self.at = end_of(self.at, *group);
+                self.whole = true;
             }
         }
         Some(self)
