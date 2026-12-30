@@ -1,0 +1,14 @@
+{
+ "pr": 8025,
+ "sha": "e45fee0d69492a7c465277fa440b18ab997f285a",
+ "title": "bench(fo-km): round 2 with eight ontologies and exact scoring",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
+ "joined": "2026-12-30T03:38:08.734282+00:00",
+ "hold_from": "2026-12-30T03:38:08.734282+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
