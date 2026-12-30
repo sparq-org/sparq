@@ -1,0 +1,14 @@
+{
+ "pr": 8029,
+ "sha": "dfa0f6deb67f1688360f89810dd80bce3c50f121",
+ "title": "feat(engine): order joins by the rows they write",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
+ "joined": "2026-12-30T11:11:10.348959+00:00",
+ "hold_from": "2026-12-30T11:11:10.348959+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
