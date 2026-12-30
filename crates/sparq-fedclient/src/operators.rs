@@ -2145,6 +2145,43 @@ mod tests {
         );
     }
 
+    /// Blank nodes inside triple terms count too, on both sides and at any depth.
+    #[test]
+    fn separate_blanks_reaches_into_triple_terms() {
+        let blank = || Term::BlankNode(BlankNode::new("b0").unwrap());
+        let triple = |subject: Term, object: Term| {
+            let predicate = NamedNode::new("http://ex/p").unwrap();
+            let subject = subject.try_into().unwrap();
+            Term::from(Triple { subject, predicate, object })
+        };
+        let labels = |term: &Term| -> Vec<String> {
+            let text = term.to_string();
+            let words = text.split_whitespace();
+            words.filter(|w| w.starts_with("_:")).map(str::to_owned).collect()
+        };
+        for (term, count) in [
+            (blank(), 1),
+            (triple(blank(), nn("http://ex/o")), 1),
+            (triple(nn("http://ex/s"), blank()), 1),
+            (triple(blank(), triple(blank(), blank())), 3),
+            (triple(nn("http://ex/s"), nn("http://ex/o")), 0),
+        ] {
+            let answer = || Relation {
+                vars: vec!["s".into()],
+                rows: vec![vec![Some(term.clone())]],
+            };
+            let (mut first, mut second) = (answer(), answer());
+            separate_blanks(&mut first, &["t".into()]).unwrap();
+            separate_blanks(&mut second, &[]).unwrap();
+            let [first, second] = [first, second].map(|r| labels(r.rows[0][0].as_ref().unwrap()));
+            assert_eq!([first.len(), second.len()], [count; 2], "{term}");
+            // One node stays one node in its answer, and is another one in the next.
+            assert!(first.iter().all(|l| *l == first[0] && !second.contains(l)), "{term}");
+            let joined = separate_blanks(&mut answer(), &["s".into()]);
+            assert_eq!(joined.is_err(), count > 0, "{term}");
+        }
+    }
+
     // ─── sq-7yf0: multi-source UNION-per-leaf fan-out ─────────────────────────────────
 
     /// A single canned answer for one sub-query, as a one-entry map. sq-7yf0.

@@ -235,6 +235,7 @@ fn labels_keep_nodes_apart_in_the_solutions() {
     check(&["_:a p x", "_:a p y"], &[["s", "p", "o"]], 2);
     check(&["n p _:a . n q _:b"], &[["s", "p", "o"], ["s", "q", "t"]], 2);
     check(&["_:a p x . _:a p y"], &[["s", "p", "o"]], 1);
+    check(&["_:a p x . _:b p y"], &[["s", "p", "o"]], 2);
 }
 
 /// Random data and queries: a query is refused, or gets the answer of nested loops over all the
