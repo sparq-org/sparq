@@ -1,15 +1,14 @@
 {
  "pr": 8025,
- "sha": "e45fee0d69492a7c465277fa440b18ab997f285a",
- "title": "bench(fo-km): round 2 with eight ontologies and exact scoring",
+ "sha": "13d3ab902458c83a8c9363d235f613cfab77eeca",
+ "title": "test(bench): round 2 of the ontology comparison, with eight ontologies and exact scoring",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
  "joined": "2026-12-30T03:38:08.734282+00:00",
- "hold_from": "2026-12-30T03:38:08.734282+00:00",
+ "hold_from": "2026-12-30T05:31:37.143994+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "ci-fast ended as failure, inspect the run and fix it. If main caused it and main is fixed, re-run the failed job, which tests current main.",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
