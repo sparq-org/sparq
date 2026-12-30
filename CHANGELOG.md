@@ -205,6 +205,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-reason (OWL 2 RL):** the rules and the consistency check use an RDF list only
+  when it is whole, that is, when it ends in `rdf:nil`. A list that broke off gave an
+  `owl:intersectionOf` too many instances, and a circular one made an `owl:AllDifferent` or
+  `owl:AllDisjointClasses` axiom inconsistent by itself. The check now also reads lists of
+  more than 10,000 members to their end.
 - **sparq-reason (N3):** `log:notEqualTo` no longer holds between a universal variable of
   the document and a term that one of its values equals. A rule filtered by it could
   conclude a universal statement that also covered the excluded value. Such a filter is
