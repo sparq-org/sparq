@@ -456,6 +456,7 @@ async fn matrix_index<S: SparqClient + 'static>(lws_mode: bool, index: S) -> Har
                     trashed_at: std::time::SystemTime::now(),
                     deleted_by: Some("https://deleter.example/#me".into()),
                     deleter_could_read: could_read,
+                    rules: None,
                 },
             )
             .await
@@ -2183,4 +2184,260 @@ async fn subtree_container_names_memory() {
 #[tokio::test]
 async fn subtree_container_names_embedded() {
     subtree_container_names(sparq_lws_core::store::EmbeddedSparqClient::in_memory().unwrap()).await;
+}
+
+/// A resource's own access rules end with it: a resource created at the same name later
+/// starts from the rules it inherits.
+async fn deleted_resources_take_their_rules<S: SparqClient + 'static>(index: S, trash: bool) {
+    const BOB: &str = "https://bob.example/profile#me";
+    let h = Harness::new(false, index, trash).await;
+    let link = (
+        "link",
+        r#"<http://www.w3.org/ns/ldp#BasicContainer>; rel="type""#,
+    );
+    for (path, headers) in [
+        ("/doc", vec![("content-type", "text/plain")]),
+        ("/box/", vec![("content-type", "text/turtle"), link]),
+    ] {
+        let iri = format!("{BASE}{path}");
+        let acl_path = format!("{path}.acl");
+        let rules = format!(
+            "@prefix acl: <http://www.w3.org/ns/auth/acl#>.
+             <#o> a acl:Authorization; acl:agent <{}>; acl:accessTo <{iri}>; acl:default <{iri}>;
+               acl:mode acl:Read, acl:Write, acl:Control.
+             <#b> a acl:Authorization; acl:agent <{BOB}>; acl:accessTo <{iri}>; acl:mode acl:Read.",
+            common::WEBID
+        );
+        let create = || async { h.call("PUT", path, &headers, "").await.0 };
+        let bob = || async { h.call_as(BOB, "GET", path, &[], "").await.0 };
+        assert!(create().await.is_success(), "{path}");
+        assert_eq!(
+            bob().await,
+            StatusCode::FORBIDDEN,
+            "{path}: inherited rules"
+        );
+        let turtle = [("content-type", "text/turtle")];
+        let (status, ..) = h.call("PUT", &acl_path, &turtle, &rules).await;
+        assert!(status.is_success(), "{path}: {status}");
+        assert_eq!(bob().await, StatusCode::OK, "{path}: its own rules");
+        let (status, ..) = h.call("DELETE", path, &[], "").await;
+        assert!(status.is_success(), "{path}: {status}");
+        let (status, ..) = h.call("GET", &acl_path, &[], "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: its rules are gone");
+        assert!(create().await.is_success(), "{path}: created again");
+        assert_eq!(
+            bob().await,
+            StatusCode::FORBIDDEN,
+            "{path}: inherited again"
+        );
+    }
+}
+#[tokio::test]
+async fn deleted_resources_take_their_rules_memory() {
+    for trash in [false, true] {
+        deleted_resources_take_their_rules(InMemorySparqClient::new(), trash).await;
+    }
+}
+#[cfg(feature = "embedded-sparq")]
+#[tokio::test]
+async fn deleted_resources_take_their_rules_embedded() {
+    for trash in [false, true] {
+        let index = sparq_lws_core::store::EmbeddedSparqClient::in_memory().unwrap();
+        deleted_resources_take_their_rules(index, trash).await;
+    }
+}
+
+/// In the trash a document's rules govern nothing and are not readable. They come back with it,
+/// and a restore that would meet rules stored since is refused and changes nothing.
+async fn rules_wait_in_the_trash<S: SparqClient + 'static>(index: S) {
+    const BOB: &str = "https://bob.example/profile#me";
+    let h = Harness::new(false, index, true).await;
+    let rules = |mode: &str| {
+        format!(
+            "@prefix acl: <http://www.w3.org/ns/auth/acl#>.
+             <#o> a acl:Authorization; acl:agent <{}>; acl:accessTo <{BASE}/doc>;
+               acl:mode acl:Read, acl:Write, acl:Control.
+             <#b> a acl:Authorization; acl:agent <{BOB}>; acl:accessTo <{BASE}/doc>; acl:mode acl:{mode}.",
+            common::WEBID
+        )
+    };
+    let turtle = [("content-type", "text/turtle")];
+    let bob = || async { h.call_as(BOB, "GET", "/doc", &[], "").await.0 };
+    let (status, ..) = h
+        .call("PUT", "/doc", &[("content-type", "text/plain")], "body")
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let kept = rules("Read");
+    assert!(h
+        .call("PUT", "/doc.acl", &turtle, &kept)
+        .await
+        .0
+        .is_success());
+    assert_eq!(bob().await, StatusCode::OK);
+    assert_eq!(
+        h.call("DELETE", "/doc", &[], "").await.0,
+        StatusCode::NO_CONTENT
+    );
+
+    let entries = h.trash_list().await;
+    let [entry] = entries.as_slice() else {
+        panic!("only the document is listed: {entries:?}")
+    };
+    let beside = format!("{}.acl", entry.strip_prefix(BASE).unwrap());
+    for path in ["/doc.acl", beside.as_str()] {
+        let (status, ..) = h.call("GET", path, &[], "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+    let (status, ..) = h.call("DELETE", &beside, &[], "").await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "only the entry can be purged"
+    );
+
+    let request = json!({ "restore": entry }).to_string();
+    let restore = || async {
+        let kind = [("content-type", "application/json")];
+        h.call("POST", "/.trash/", &kind, &request).await.0
+    };
+    let since = rules("Append");
+    assert!(h
+        .call("PUT", "/doc.acl", &turtle, &since)
+        .await
+        .0
+        .is_success());
+    assert_eq!(restore().await, StatusCode::CONFLICT);
+    assert_eq!(h.call("GET", "/doc.acl", &[], "").await.2, since);
+    assert_eq!(h.trash_list().await.len(), 1, "the entry stays");
+    assert_eq!(
+        h.call("DELETE", "/doc.acl", &[], "").await.0,
+        StatusCode::NO_CONTENT
+    );
+
+    assert_eq!(restore().await, StatusCode::CREATED);
+    assert_eq!(h.call("GET", "/doc.acl", &[], "").await.2, kept);
+    assert_eq!(bob().await, StatusCode::OK, "its own rules again");
+    assert!(h.trash_list().await.is_empty());
+}
+#[tokio::test]
+async fn rules_wait_in_the_trash_memory() {
+    rules_wait_in_the_trash(InMemorySparqClient::new()).await;
+}
+#[cfg(feature = "embedded-sparq")]
+#[tokio::test]
+async fn rules_wait_in_the_trash_embedded() {
+    let index = sparq_lws_core::store::EmbeddedSparqClient::in_memory().unwrap();
+    rules_wait_in_the_trash(index).await;
+}
+
+/// A container's rules do not count as a member, and one with a member keeps both.
+#[tokio::test]
+async fn a_container_keeps_its_rules_until_it_is_deleted() {
+    let h = Harness::new(false, InMemorySparqClient::new(), false).await;
+    let turtle = ("content-type", "text/turtle");
+    let link = (
+        "link",
+        r#"<http://www.w3.org/ns/ldp#BasicContainer>; rel="type""#,
+    );
+    assert!(h
+        .call("PUT", "/box/", &[turtle, link], "")
+        .await
+        .0
+        .is_success());
+    let rules = format!(
+        "@prefix acl: <http://www.w3.org/ns/auth/acl#>.
+         <#o> a acl:Authorization; acl:agent <{}>; acl:accessTo <{BASE}/box/>;
+           acl:default <{BASE}/box/>; acl:mode acl:Read, acl:Write, acl:Control.",
+        common::WEBID
+    );
+    assert!(h
+        .call("PUT", "/box/.acl", &[turtle], &rules)
+        .await
+        .0
+        .is_success());
+    assert!(h.call("PUT", "/box/a", &[turtle], "").await.0.is_success());
+    assert_eq!(
+        h.call("DELETE", "/box/", &[], "").await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(h.call("GET", "/box/.acl", &[], "").await.0, StatusCode::OK);
+    assert_eq!(
+        h.call("DELETE", "/box/a", &[], "").await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        h.call("DELETE", "/box/", &[], "").await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        h.call("GET", "/box/.acl", &[], "").await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// The storage root is not deleted, however empty, and its rules stay.
+#[tokio::test]
+async fn the_storage_root_cannot_be_deleted() {
+    let h = Harness::new(false, InMemorySparqClient::new(), false).await;
+    let (status, headers, _) = h.call("DELETE", "/", &[], "").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let without = "OPTIONS, HEAD, GET, PUT, POST, PATCH";
+    assert_eq!(headers["allow"], without);
+    h.call("PUT", "/doc", &[("content-type", "text/plain")], "x")
+        .await;
+    let with = "OPTIONS, HEAD, GET, PUT, POST, DELETE, PATCH";
+    for (path, allow) in [("/", without), ("/doc", with)] {
+        for method in ["OPTIONS", "GET"] {
+            let (_, headers, _) = h.call(method, path, &[], "").await;
+            assert_eq!(headers["allow"], allow, "{method} {path}");
+        }
+    }
+    for path in ["/", "/.acl"] {
+        assert_eq!(
+            h.call("GET", path, &[], "").await.0,
+            StatusCode::OK,
+            "{path}"
+        );
+    }
+    let (status, ..) = h
+        .call_as("https://bob.example/#me", "DELETE", "/", &[], "")
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// On the LWS surface a document named `x.acl` is a resource of its own.
+async fn lws_names_are_not_rules<S: SparqClient + 'static>(index: S, trash: bool) {
+    let h = Harness::new(true, index, trash).await;
+    let kind = ("content-type", "text/plain");
+    for name in ["x", "x.acl"] {
+        let (status, headers, _) = h.call("POST", "/", &[kind, ("slug", name)], name).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(headers["location"], format!("{BASE}/{name}"));
+    }
+    assert_eq!(
+        h.call("DELETE", "/x", &[], "").await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(h.call("GET", "/x.acl", &[], "").await.2, "x.acl");
+    if trash {
+        let request = json!({ "restore": h.trash_list().await.remove(0) }).to_string();
+        let kind = [("content-type", "application/json")];
+        let (status, ..) = h.call("POST", "/.lws/trash/", &kind, &request).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(h.call("GET", "/x.acl", &[], "").await.2, "x.acl");
+    }
+}
+#[tokio::test]
+async fn lws_names_are_not_rules_memory() {
+    for trash in [false, true] {
+        lws_names_are_not_rules(InMemorySparqClient::new(), trash).await;
+    }
+}
+#[cfg(feature = "embedded-sparq")]
+#[tokio::test]
+async fn lws_names_are_not_rules_embedded() {
+    for trash in [false, true] {
+        let index = sparq_lws_core::store::EmbeddedSparqClient::in_memory().unwrap();
+        lws_names_are_not_rules(index, trash).await;
+    }
 }

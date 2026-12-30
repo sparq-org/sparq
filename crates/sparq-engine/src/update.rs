@@ -17,13 +17,15 @@
 // CLEAR/DROP arms route through the durable `Graph` methods instead of swapping in a fresh
 // in-memory graph — so it is imported locally in the test module rather than crate-wide.
 use crate::dataset::{build, decode_triples, TripleSet, TripleTerms};
-use crate::construct::{object_term, predicate_term, subject_term};
+use crate::construct::{object_term, predicate_term, subject_term, template_copies, Copies};
+use crate::exec::budget;
+use crate::exec::computed_strings::TemplateBytes;
 use oxrdf::{BlankNode, NamedOrBlankNode, Term, Variable};
 use rustc_hash::FxHashMap;
 use spargebra::algebra::{Expression, Function, GraphPattern, GraphTarget, QueryDataset};
 use spargebra::term::{
     GraphName, GraphNamePattern, GroundQuad, GroundQuadPattern, GroundTerm, GroundTermPattern,
-    NamedNodePattern, Quad, QuadPattern,
+    NamedNodePattern, Quad, QuadPattern, TriplePattern,
 };
 use spargebra::GraphUpdateOperation;
 use spargebra::SparqlParser;
@@ -341,15 +343,52 @@ fn instantiate_templates(
     let result = crate::exec::eval_select_inner(active, pattern, Some(destination))?;
     let cols: FxHashMap<Variable, usize> =
         result.vars.iter().enumerate().map(|(i, v)| (v.clone(), i)).collect();
+    // Each template copies strings as that of a CONSTRUCT does, and is bounded alike. A variable
+    // in both is not repeated: an update that renames or moves long values has it once in each.
+    let copies = |template: &[(TriplePattern, &GraphNamePattern)]| {
+        let quads = template.iter().map(|(tp, graph)| (tp, *graph));
+        template_copies(quads, result.vars.len(), |v| cols.get(v).copied())
+    };
+    let deleted = delete.iter().map(|qp| {
+        let (subject, object) = (qp.subject.clone().into(), qp.object.clone().into());
+        (TriplePattern { subject, predicate: qp.predicate.clone(), object }, &qp.graph_name)
+    });
+    let deleted = copies(&deleted.collect::<Vec<_>>());
+    let inserted = insert.iter().map(|qp| {
+        let (subject, object) = (qp.subject.clone(), qp.object.clone());
+        (TriplePattern { subject, predicate: qp.predicate.clone(), object }, &qp.graph_name)
+    });
+    let inserted = copies(&inserted.collect::<Vec<_>>());
+    let mut bytes = TemplateBytes::new();
     let mut dels: Vec<SlotTriple> = Vec::new();
     let mut inss: Vec<SlotTriple> = Vec::new();
     for row in &result.rows {
         let get = |v: &Variable| -> Option<Term> { cols.get(v).and_then(|&i| row[i].clone()) };
-        dels.extend(delete.iter().filter_map(|qp| delete_subst(qp, &get)));
+        let mut keep = |out: &mut Vec<SlotTriple>, quad: Option<SlotTriple>, copies: &Copies| {
+            budget::check_row()?;
+            if let Some(quad) = quad {
+                charge_quad(out.len() + 1, &quad)?;
+                copies.count(row, &mut bytes)?;
+                out.push(quad);
+            }
+            Ok::<_, String>(())
+        };
+        for (qp, copies) in delete.iter().zip(&deleted) {
+            keep(&mut dels, delete_subst(qp, &get), copies)?;
+        }
         let mut fresh = FreshBnodes { map: FxHashMap::default() };
-        inss.extend(insert.iter().filter_map(|qp| insert_subst(qp, &get, &mut fresh)));
+        for (qp, copies) in insert.iter().zip(&inserted) {
+            keep(&mut inss, insert_subst(qp, &get, &mut fresh), copies)?;
+        }
     }
     Ok((dels, inss))
+}
+
+/// Counts the `n`th quad that an update deletes, or the `n`th it inserts, against the limits.
+fn charge_quad(n: usize, (slot, triple): &SlotTriple) -> Result<(), String> {
+    budget::charge_output(n, || {
+        slot.iter().chain(triple).map(crate::exec::local_term_bytes).sum()
+    })
 }
 
 // --- LOAD ----------------------------------------------------------------------------------------
@@ -850,14 +889,10 @@ pub enum UpdateEffect {
 type EffectSink<'a> = Option<&'a mut Vec<UpdateEffect>>;
 
 /// Records a resolved delta effect (only when a sink is present and the batch is non-empty).
-fn record_delta(sink: &mut EffectSink, slot: &GraphSlot, inserts: &[TripleTerms], deletes: &[TripleTerms]) {
+fn record_delta(sink: &mut EffectSink, slot: GraphSlot, inserts: Vec<TripleTerms>, deletes: Vec<TripleTerms>) {
     if let Some(s) = sink {
         if !inserts.is_empty() || !deletes.is_empty() {
-            s.push(UpdateEffect::Delta {
-                slot: slot.clone(),
-                inserts: inserts.to_vec(),
-                deletes: deletes.to_vec(),
-            });
+            s.push(UpdateEffect::Delta { slot, inserts, deletes });
         }
     }
 }
@@ -935,12 +970,12 @@ pub fn data_update_effects(
                 let mut fresh = FreshBnodes { map: FxHashMap::default() };
                 let triples: Vec<_> = data.iter().map(|q| quad_to_triple_fresh(q, &mut fresh)).collect();
                 for (slot, ins) in group_by_slot(triples) {
-                    record_delta(&mut sink, &slot, &ins, &[]);
+                    record_delta(&mut sink, slot, ins, Vec::new());
                 }
             }
             GraphUpdateOperation::DeleteData { data } => {
                 for (slot, del) in group_by_slot(data.iter().map(ground_quad_to_triple).collect()) {
-                    record_delta(&mut sink, &slot, &[], &del);
+                    record_delta(&mut sink, slot, Vec::new(), del);
                 }
             }
             _ => return Ok(None),
@@ -993,10 +1028,10 @@ pub fn where_update_effects_over(
     // All deletes first, then all inserts, per graph slot: the order the in-place apply
     // records them in.
     for (slot, del) in group_by_slot(dels) {
-        record_delta(&mut sink, &slot, &[], &del);
+        record_delta(&mut sink, slot, Vec::new(), del);
     }
     for (slot, ins) in group_by_slot(inss) {
-        record_delta(&mut sink, &slot, &ins, &[]);
+        record_delta(&mut sink, slot, ins, Vec::new());
     }
     Ok(Some(effects))
 }
@@ -1078,13 +1113,13 @@ fn apply_update_in_place(
                 let triples: Vec<_> = data.iter().map(|q| quad_to_triple_fresh(q, &mut fresh)).collect();
                 for (slot, ins) in group_by_slot(triples) {
                     apply_slot_delta(graph, &slot, &ins, &[])?;
-                    record_delta(&mut sink, &slot, &ins, &[]);
+                    record_delta(&mut sink, slot, ins, Vec::new());
                 }
             }
             GraphUpdateOperation::DeleteData { data } => {
                 for (slot, del) in group_by_slot(data.iter().map(ground_quad_to_triple).collect()) {
                     apply_slot_delta(graph, &slot, &[], &del)?;
-                    record_delta(&mut sink, &slot, &[], &del);
+                    record_delta(&mut sink, slot, Vec::new(), del);
                 }
             }
             // (sq-glw2) CLEAR keeps the named-graph SLOT but empties it. On a
@@ -1150,7 +1185,7 @@ fn apply_update_in_place(
                         // Capture the RESOLVED loaded triples: a re-LOAD on the durable graph
                         // could fetch different remote content, so we mirror what was actually
                         // committed in memory, not a second fetch.
-                        record_delta(&mut sink, &slot, &ins, &[]);
+                        record_delta(&mut sink, slot, ins, Vec::new());
                     }
                     Err(e) => {
                         if !silent {
@@ -1172,11 +1207,11 @@ fn apply_update_in_place(
                 // All deletes first, then all inserts (SPARQL semantics), per graph slot.
                 for (slot, del) in dels {
                     apply_slot_delta(graph, &slot, &[], &del)?;
-                    record_delta(&mut sink, &slot, &[], &del);
+                    record_delta(&mut sink, slot, Vec::new(), del);
                 }
                 for (slot, ins) in inss {
                     apply_slot_delta(graph, &slot, &ins, &[])?;
-                    record_delta(&mut sink, &slot, &ins, &[]);
+                    record_delta(&mut sink, slot, ins, Vec::new());
                 }
             }
         }
