@@ -1,15 +1,14 @@
 {
  "pr": 7957,
- "sha": "6536e9784ae9c6ded43be013b66ff81ccd197dc6",
+ "sha": "d51ac7a928a9823ba78bcff7b68e2f01ae8b93f5",
  "title": "fix(reason): read N3 tokens that stand side by side or apart",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG71WpuZrJZ52kpFLFf7DRoX",
  "joined": "2026-12-29T22:30:45.762746+00:00",
- "hold_from": "2026-12-30T17:08:54.986077+00:00",
+ "hold_from": "2026-12-30T17:36:49.069605+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
