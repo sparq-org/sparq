@@ -247,12 +247,21 @@ fn converts(a: Amount, other: Amount) -> bool {
 
 // The conversions hold for the input that stands in where none is needed. So a
 // private condition around a call costs nothing, and a public one removes it.
+// Each selects its operand itself. A selection under a private condition can
+// give any value where that condition fails, and these checks ignore it.
 #[no_predicates]
-fn widen(bits: u64) -> u64 { arithmetic::widen_float(bits) }
+fn widen(x: Amount, y: Amount, wide_x: bool, wide_y: bool) -> u64 {
+    arithmetic::widen_float(if wide_x { x.ieee.bits } else if wide_y { y.ieee.bits } else { 0 })
+}
 #[no_predicates]
-fn narrow(bits: u64, position: u8) -> u64 { arithmetic::narrow_float(bits, position) as u64 }
+fn narrow(x: Amount, y: Amount, narrow_x: bool, narrow_y: bool) -> u64 {
+    arithmetic::narrow_float(if narrow_x { x.ieee.bits } else if narrow_y { y.ieee.bits } else { 0 },
+        if narrow_x { x.position } else if narrow_y { y.position } else { 1 }) as u64
+}
 #[no_predicates]
-fn exact_image<let L: u32>(number: fixed::Value, single: bool) -> u64 { fixed::ieee::<L>(number, single) }
+fn exact_image<let L: u32>(x: Amount, y: Amount, image_x: bool, image_y: bool, single: bool) -> u64 {
+    fixed::ieee::<L>(if image_x { x.number } else if image_y { y.number } else { fixed::zero() }, single)
+}
 
 // The type of a pair of which one operand is not exact. At most one operand
 // is converted, so each kind of conversion serves the pair once. Zero selects
@@ -264,20 +273,13 @@ fn promote_pair<let L: u32>(x: Amount, y: Amount) -> (Numeric, Numeric) {
     // Two operands of the type float promote to that type.
     let widens = |a: Amount| !single & !a.exact & (a.ieee.ty == FLOAT);
     let (wide_x, wide_y) = (widens(x), widens(y));
-    let wide = if wide_x | wide_y {
-        widen(if wide_x { x.ieee.bits } else if wide_y { y.ieee.bits } else { 0 })
-    } else { 0 };
+    let wide = if wide_x | wide_y { widen(x, y, wide_x, wide_y) } else { 0 };
     // Two exact operands never promote to a single float.
     let narrows = |a: Amount| single & a.exact & !a.intermediate & a.known_single.is_none();
     let (narrow_x, narrow_y) = (narrows(x), narrows(y));
-    let narrow = if narrow_x | narrow_y {
-        narrow(if narrow_x { x.ieee.bits } else if narrow_y { y.ieee.bits } else { 0 },
-            if narrow_x { x.position } else if narrow_y { y.position } else { 1 })
-    } else { 0 };
+    let narrow = if narrow_x | narrow_y { narrow(x, y, narrow_x, narrow_y) } else { 0 };
     let (image_x, image_y) = (converts(x, y), converts(y, x));
-    let image = if image_x | image_y {
-        exact_image::<L>(if image_x { x.number } else if image_y { y.number } else { fixed::zero() }, single)
-    } else { 0 };
+    let image = if image_x | image_y { exact_image::<L>(x, y, image_x, image_y, single) } else { 0 };
     let promoted = |a: Amount, widened: bool, narrowed: bool, converted: bool| {
         if widened { floating(DOUBLE, wide) }
         else if single & a.known_single.is_some() { floating(FLOAT, a.known_single.unwrap()) }

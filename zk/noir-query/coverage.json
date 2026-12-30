@@ -551,6 +551,7 @@
         "expr-signed-round",
         "expr-signed-round-ieee",
         "expr-signed-product",
+        "expr-signed-product-mixed",
         "expr-signed-ieee",
         "expr-signed-zero",
         "expr-signed-division",
@@ -2805,6 +2806,10 @@
     },
     {
       "id": "expr-signed-product",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-product-mixed",
       "status": "passing"
     },
     {

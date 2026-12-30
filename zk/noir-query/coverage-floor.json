@@ -204,6 +204,7 @@
     "expr-signed-pairs-reverse",
     "expr-signed-pattern",
     "expr-signed-product",
+    "expr-signed-product-mixed",
     "expr-signed-public-coalesce",
     "expr-signed-public-filter",
     "expr-signed-relative",

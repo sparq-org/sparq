@@ -2838,6 +2838,128 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#expressions"
     },
     {
+      "dataset": "<urn:a> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:a> <urn:p> \"1.5\"^^<http://www.w3.org/2001/XMLSchema#float> .\n<urn:a> <urn:p> \"1E1\"^^<http://www.w3.org/2001/XMLSchema#double> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"4\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+              ],
+              [
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"3.0E0\"^^<http://www.w3.org/2001/XMLSchema#float>"
+              ],
+              [
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"1E1\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"2.0E1\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ],
+              [
+                "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"3.0E0\"^^<http://www.w3.org/2001/XMLSchema#float>"
+              ],
+              [
+                "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"2.25E0\"^^<http://www.w3.org/2001/XMLSchema#float>"
+              ],
+              [
+                "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"1E1\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"1.5E1\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ],
+              [
+                "\"1E1\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"2.0E1\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ],
+              [
+                "\"1E1\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"1.5E1\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ],
+              [
+                "\"1E1\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"1E1\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"1.0E2\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ]
+            ],
+            "variables": [
+              "x",
+              "y",
+              "product"
+            ],
+            "engine_rows": [
+              [
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"4\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+              ],
+              [
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"3\"^^<http://www.w3.org/2001/XMLSchema#float>"
+              ],
+              [
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"1E1\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"20\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ],
+              [
+                "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"3\"^^<http://www.w3.org/2001/XMLSchema#float>"
+              ],
+              [
+                "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"2.25E0\"^^<http://www.w3.org/2001/XMLSchema#float>"
+              ],
+              [
+                "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"1E1\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"15\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ],
+              [
+                "\"1E1\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"20\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ],
+              [
+                "\"1E1\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"15\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ],
+              [
+                "\"1E1\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"1E1\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"100\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ]
+            ]
+          }
+        }
+      },
+      "features": [
+        "numeric_functions"
+      ],
+      "id": "expr-signed-product-mixed",
+      "probes": [
+        "IEEE",
+        "*"
+      ],
+      "query": "SELECT ?x ?y (?x * ?y AS ?product) { ?s <urn:p> ?x , ?y }",
+      "signed_profile": "solid",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 16
+    },
+    {
       "dataset": "<urn:a> <urn:p> \"1.5e2\"^^<http://www.w3.org/2001/XMLSchema#double> .\n<urn:b> <urn:p> \"bad\" .\n",
       "expected": {
         "kind": "result",

@@ -707,8 +707,8 @@ fn expression_family(fixture: &Value) -> Option<&'static str> {
             "signed-hashes" => "private_hashes",
             "signed-case" => "private_case",
             "signed-math" | "signed-zero" | "signed-division" => "private_math",
-            "signed-ieee" | "signed-product" | "signed-scale" | "signed-round"
-            | "signed-round-ieee" => "private_numeric",
+            "signed-ieee" | "signed-product" | "signed-product-mixed" | "signed-scale"
+            | "signed-round" | "signed-round-ieee" => "private_numeric",
             "signed-cast" | "signed-cast-columns" | "signed-numcast" | "signed-special" => {
                 "private_casts"
             }

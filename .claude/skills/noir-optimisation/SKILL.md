@@ -661,6 +661,22 @@ even when only one is "selected" by the witness. Don't write
 gates on the zero path — write a single straight-line expression and
 let constant-folding handle constant inputs.
 
+### `#[no_predicates]` and values chosen under a condition
+`#[no_predicates]` keeps the constraints of a function free of the caller's
+condition, so they also hold where that condition fails. There the compiler may
+give any value to a variable that an `if` chose under the condition. An honest
+prover then fails, and only for some rows.
+
+Pass the operands and the flags, and let the function choose its input itself:
+
+```noir
+#[no_predicates]
+fn widen(x: u64, y: u64, use_x: bool) -> u64 { convert(if use_x { x } else { y }) }
+```
+
+Test such a function with a program that has private inputs. `nargo test` folds
+constants, so it does not show this fault.
+
 ### Public-input layout drift
 
 `main`'s public-input layout is a contract; changing the order
