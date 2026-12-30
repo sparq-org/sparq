@@ -103,9 +103,32 @@ pub(crate) struct Roles {
     pub(crate) second: Range<usize>,
 }
 
+/// The most secret seeds that a party needs: one to connect and two for the checks.
+pub(super) const SEEDS: usize = 3;
+
+/// Where a party takes its secret seeds from.
+pub(super) enum Seeds {
+    /// The system, each time one is needed.
+    System,
+    /// Drawn before. A party that starts again has to use the same ones, see [`super::turns`].
+    Drawn(std::array::IntoIter<[u64; 4], SEEDS>),
+}
+
+impl Seeds {
+    fn next(&mut self) -> Result<[u64; 4], MpcError> {
+        match self {
+            Seeds::System => random_seed(),
+            Seeds::Drawn(seeds) => seeds
+                .next()
+                .ok_or_else(|| MpcError::Protocol("a party needs more seeds".into())),
+        }
+    }
+}
+
 /// One computing party.
 pub struct Party {
     pub(crate) id: usize,
+    seeds: Seeds,
     next: Link,
     previous: Link,
     /// Expands the seed of part `id`, which the previous party also has.
@@ -130,16 +153,26 @@ impl Party {
     /// seeds and checks that both neighbours run the plan with this digest.
     pub fn connect(
         id: usize,
+        next: Link,
+        previous: Link,
+        plan_digest: [u64; 4],
+    ) -> Result<Party, MpcError> {
+        Party::connect_with(id, next, previous, plan_digest, Seeds::System)
+    }
+
+    pub(super) fn connect_with(
+        id: usize,
         mut next: Link,
         mut previous: Link,
         plan_digest: [u64; 4],
+        mut seeds: Seeds,
     ) -> Result<Party, MpcError> {
         if id > 2 {
             return Err(MpcError::Protocol(
                 "a computing party is number 0, 1 or 2".into(),
             ));
         }
-        let own = random_seed()?;
+        let own = seeds.next()?;
         let hello = |seed: [u64; 4]| [&plan_digest[..], &[id as u64], &seed].concat();
         previous.send(hello(own))?;
         next.send(hello([0; 4]))?;
@@ -154,6 +187,7 @@ impl Party {
         }
         Ok(Party {
             id,
+            seeds,
             greeting: next.sent_bytes() + previous.sent_bytes(),
             next,
             previous,
@@ -163,6 +197,11 @@ impl Party {
             rounds: 0,
             input_bytes: 0,
         })
+    }
+
+    /// A secret seed that no other party knows.
+    pub(super) fn seed(&mut self) -> Result<[u64; 4], MpcError> {
+        self.seeds.next()
     }
 
     /// What has been sent so far, without the first agreement.

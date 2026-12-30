@@ -1,7 +1,8 @@
 # sparq-mpc — MPC over federated SPARQL (RQ2). Through M3.
-# Native-only research crate. DELIBERATELY NOT a dependency of sparq-wasm:
-# the WASM bundle must stay free of any MPC/crypto surface (verify with
-# `cargo tree -p sparq-wasm` — sparq-mpc must NOT appear).
+# DELIBERATELY NOT a dependency of sparq-wasm: that WASM bundle must stay free of
+# any MPC/crypto surface (verify with `cargo tree -p sparq-wasm` — sparq-mpc must
+# NOT appear). `sparq-mpc-wasm` is a separate bundle that runs `three_party` on one
+# thread, to show the protocol.
 #
 # Through M3 this builds: the invariant per-holder local sub-evaluation (M0); the
 # disclosed-key global-IRI join (M2); and — M3 — a REAL honest-majority Shamir
@@ -25,11 +26,11 @@ repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "MPC over federated SPARQL (RQ2): per-holder local sub-evaluation + invariant trait boundaries for the MPC primitive, global-IRI join, and collaborative attested-source proof. Native-only research scaffold; crypto deferred."
+description = "MPC over federated SPARQL (RQ2): per-holder local sub-evaluation + invariant trait boundaries for the MPC primitive, global-IRI join, and collaborative attested-source proof. Research scaffold; crypto deferred."
 publish = false
 
-# The only reverse dependency is sparq-fedplan-mpc, behind its default-OFF
-# `fedplan-mpc` feature. sparq-wasm does NOT depend on this crate, so the browser
+# The reverse dependencies are sparq-mpc-wasm and, behind its default-OFF
+# `fedplan-mpc` feature, sparq-fedplan-mpc. sparq-wasm does NOT depend on this crate, so the browser
 # bundle is untouched (verify with `cargo tree -p sparq-wasm`). The only real dependency is the SPARQL engine, used for the
 # invariant "each holder evaluates locally over its own graphs" core.
 
@@ -117,6 +118,10 @@ regex-syntax = { version = "0.8", default-features = false }
 # `secprop-ext.ttl` by a real crate edge rather than a copied string table. The
 # default build pulls nothing.
 sparq-secprop-vocab = { path = "../sparq-secprop-vocab", version = "0.1.10", optional = true }
+
+# `three_party` measures its phases. The standard clock stops the program in a browser.
+[target.'cfg(target_family = "wasm")'.dependencies]
+web-time = "1"
 
 # Batch-level PCLMULQDQ dispatch, keeping the portable path on other CPUs.
 # With PCLMULQDQ in the build target, use the safe static intrinsic directly.

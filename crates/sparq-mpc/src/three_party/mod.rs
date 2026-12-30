@@ -42,6 +42,7 @@
 //! - [`share_rows`] is all that a holder does.
 //! - [`Party::connect`] and [`run`] are what a computing party does.
 //! - [`run_in_process`] runs everything in threads of one process, for tests.
+//! - [`run_in_turns`] runs everything on one thread, for demonstrations in a browser.
 //!
 //! The example `three_party` is one program of a real run, over TCP.
 //!
@@ -90,6 +91,7 @@ mod store;
 mod tables;
 #[cfg(test)]
 mod tests;
+mod turns;
 
 pub use holder::{
     share_rows, share_rows_with_openings, Commitment, FactRow, HolderRows, JoinKey, Opening,
@@ -103,6 +105,7 @@ pub use plan::{
 };
 pub use query::{run, Answer, Outcome, Phase};
 pub use store::{encode_store, store_key, StoreKey};
+pub use turns::{run_in_turns, Turns};
 
 use crate::partial::MpcError;
 

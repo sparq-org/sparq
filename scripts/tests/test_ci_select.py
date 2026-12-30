@@ -1232,13 +1232,14 @@ class RealMetadataShapeTests(unittest.TestCase):
                 self.assertIn("sparq-zk-exact-wasm", sel.affected)
                 self.assertTrue(cs.lane_runs(sel, seeds))
 
-    def test_policy_bundle_runs_wasm(self):
-        for crate in ("sparq-policy-wasm", "sparq-policy"):
-            with self.subTest(crate=crate):
-                sel = cs.select([f"crates/{crate}/src/lib.rs"], self.meta)
-                self.assertEqual(sel.mode, "selected")
-                self.assertIn("sparq-policy-wasm", sel.affected)
-                self.assertTrue(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]))
+    def test_policy_and_mpc_bundles_run_wasm(self):
+        for name in ("policy", "mpc"):
+            for crate in (f"sparq-{name}-wasm", f"sparq-{name}"):
+                with self.subTest(crate=crate):
+                    sel = cs.select([f"crates/{crate}/src/lib.rs"], self.meta)
+                    self.assertEqual(sel.mode, "selected")
+                    self.assertIn(f"sparq-{name}-wasm", sel.affected)
+                    self.assertTrue(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]))
 
     def test_geo_and_vector_prs_run_their_wasm_bundles_without_core_fuzz(self):
         for crate in ("sparq-geo", "sparq-vectors"):

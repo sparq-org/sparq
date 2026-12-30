@@ -7,7 +7,9 @@
 //! reordering to select running sums at markers, then subtract neighbours.
 //! Only the requested totals, group presence or threshold bits are opened.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_family = "wasm"))]
+use std::time::Instant;
 
 use rayon::prelude::*;
 
@@ -20,6 +22,8 @@ use super::reorder::{validate, SplitMap};
 use super::store;
 use super::tables::{Kind, RowFactors};
 use crate::partial::MpcError;
+#[cfg(target_family = "wasm")]
+use web_time::Instant;
 
 /// What a run opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,9 +112,7 @@ pub fn run(party: &mut Party, plan: &Plan, holders: &mut [Link]) -> Result<Outco
     let (registers, facts, commitments) = receive_inputs(party, plan, holders)?;
     done("input", party);
     if plan.is_checked() {
-        let answer = super::checked::compute(
-            party, plan, &registers, &facts, &commitments, done,
-        )?;
+        let answer = super::checked::compute(party, plan, &registers, &facts, &commitments, done)?;
         return Ok(Outcome {
             plan: plan.digest(),
             answer,
