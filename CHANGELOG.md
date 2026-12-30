@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unindexed values.
   `GeoIndex::build_with_predicates` lets layers keep their own serialization
   predicates. Existing providers can decline the new operation by default (#2756).
+- **sparq-geo:** the opt-in feature `geof_aggregates` adds the GeoSPARQL 1.1 aggregates
+  `geof:aggBoundingBox`, `geof:aggConvexHull` and `geof:aggUnion` for a `GROUP BY`, with
+  `geof_aggregate_registry()` (#3066).
 
 - **OWL 2 QL query rewriting** is available in workspace builds of `sparq-cli` with
   `--features ql`. Use `query <file> <format> --reason ql '<sparql>'` for conjunctive

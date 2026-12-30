@@ -65,9 +65,14 @@ rustdoc-args = ["--cfg", "docsrs"]
 # GEOMETRYCOLLECTION's sf: class) is an honest GeoError::Unsupported-mapped expression
 # error, never a fabricated integer/boolean. Implies `engine` (registration happens in
 # the registry). sq-lsp7k
+# `geof_aggregates` (opt-in, OFF by default): the [`aggregates`] module — the GeoSPARQL 1.1
+# spatial aggregates geof:aggBoundingBox, geof:aggConvexHull and geof:aggUnion as a
+# sparq-engine `CustomAggregateRegistry`. Implies `engine` and the engine's own opt-in for
+# custom aggregates, `window-functions`.
 default = ["engine"]
 engine = ["dep:sparq-engine", "dep:spargebra", "sparq-engine/spatial-join"]
 geof_accessors = ["engine"]
+geof_aggregates = ["engine", "sparq-engine/window-functions"]
 geosparql_rewrite = ["engine"]
 reproject = ["dep:proj4rs"]
 # (sq-lk3aw.4) topology_index also lights the ENGINE's exact-candidate seam

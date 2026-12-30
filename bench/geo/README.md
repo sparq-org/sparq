@@ -112,20 +112,22 @@ projected distance is a different operation — it is a sub-component lower boun
 | `q01`–`q06` | micro, functions that aren't topological |
 | `q07`–`q17` | micro, selections with a given geometry |
 | `q18`–`q27` | micro, joins of two layers |
+| `q28`, `q29` | micro, aggregations (`geof:aggBoundingBox` and `geof:aggUnion` of GeoSPARQL 1.1) |
 | `stat0`–`stat2` | scenario "compute statistics" |
 | `rapid0`–`rapid5` | scenario "rapid mapping" |
 
-- **Left out**: `q28` and `q29` (geometry aggregates, #3066), and three scenarios that a count
-  can't check: map search (the published list has a placeholder instead of the name to search),
-  geocoding (it uses no geometry function) and reverse geocoding (`LIMIT 1`).
+- **Left out**: three scenarios that a count can't check: map search (the published list has a
+  placeholder instead of the name to search), geocoding (it uses no geometry function) and
+  reverse geocoding (`LIMIT 1`).
 - **Oracle**: `queries-geographica/expected-geographica.tsv`. sparq, Jena and GEOS gave the same
-  counts, except that Jena can't answer `q06`. The header of the file names the queries that can
-  need a longer `GG_TIMEOUT_S` for Jena. The comparison
+  counts, except that Jena can't answer `q06`, `q28` and `q29`. The header of the file names the
+  queries that can need a longer `GG_TIMEOUT_S` for Jena. The comparison
   withholds a sparq timing if the count differs from the pinned one, and a Jena timing if the two
   live counts differ.
 - **sparq runner**: `bench_geo query <corpus.nt> <query.rq> [iters]` loads the unchanged corpus
   and builds a `GeoIndex` for the layer predicates before it times the query. It emits
-  `name\tcount\tus` with the count from the query.
+  `name\tcount\tus` with the count from the query. `q28` and `q29` need a runner that was built
+  with `--features geof_aggregates`, as `geo-same-box.sh` builds it.
 - **Joins**: the engine probes the R-tree for boxes that intersect and checks each candidate pair
   with the filter of the query. The synthetic join gate runs without the Geographica download.
 

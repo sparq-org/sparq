@@ -231,7 +231,7 @@ sb_scratch geo-same-box
 # ---- 0. sparq binary + the shared fixed corpus --------------------------------
 if [ ! -x "$BENCH_GEO" ]; then
   log "building sparq bench_geo (cargo -p sparq-geo --example bench_geo)"
-  cargo build --release -q -p sparq-geo --example bench_geo
+  cargo build --release -q -p sparq-geo --features geof_aggregates --example bench_geo
   BENCH_GEO="$ROOT/target/release/examples/bench_geo"
 fi
 # The FIXED ~100k-point corpus (cached, deterministic). expected.tsv is pinned to

@@ -1,0 +1,10 @@
+# Geographica micro aggregations, "QUERY 28 - Extent_GAG" (micro_aggregations.lst,
+# geographica2.di.uoa.gr).
+# Changed from upstream (bench/geo/README.md): no GRAPH wrapper, a count instead of the rows.
+# The Strabon function strdf:extent is geof:aggBoundingBox in GeoSPARQL 1.1.
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+SELECT (COUNT(?ret) AS ?n) WHERE {
+  SELECT (geof:aggBoundingBox(?o1) AS ?ret) WHERE {
+    ?s1 <http://geo.linkedopendata.gr/gag/ontology/asWKT> ?o1 .
+  }
+}

@@ -8,7 +8,8 @@
 # counts: sparq (bench_geo query), jena-fuseki-geosparql 5.4.0 over HTTP, and
 # GEOS without any SPARQL engine.
 #
-#   * q06 is the exception: Jena 5.4.0 has no area function and counts 0.
+#   * q06, q28 and q29 are the exceptions: Jena 5.4.0 has no area function and no
+#     spatial aggregates, and counts 0.
 #   * q15 and q18 have their own form for Jena, see their .jena.rq files.
 #   * q18, q19, q27 and rapid5: Jena checks very many pairs and can need a longer
 #     GG_TIMEOUT_S than the default.
@@ -48,6 +49,8 @@ q24_join_within_clc_gag	34083
 q25_join_crosses_lgd_gag	2645
 q26_join_touches_gag_gag	1022
 q27_join_overlaps_gag_clc	17005
+q28_extent_gag	1
+q29_union_gag	1
 stat0_clc_categories	34
 stat1_geonames_categories	13
 stat2_geonames_in_urban_fabric	1

@@ -57,7 +57,7 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
   See the [skill](../../skills/geosparql/SKILL.md) for fetching, feature flags, EARL reporting, revision overrides and known gaps.
 - **Geometry results** — polygon overlays return decimal operand coordinates unchanged,
   up to about nine digits across the extent, and wind shells counter-clockwise and holes
-  clockwise. An overlay with one surface is a `POLYGON`; a single boundary ring is a `LINESTRING`.
+  clockwise. An overlay with one surface is a `POLYGON`; a single boundary ring is a `LINESTRING`. The opt-in `geof_aggregates` feature unites the geometries of a `GROUP BY` (`geof:aggUnion`, `aggBoundingBox`, `aggConvexHull`).
 - **WKT and GML** — `geo:wktLiteral` and GML Simple Features `geo:gmlLiteral` can
   interoperate in one `geof:` call. Blank lexical forms represent empty geometries in
   CRS84. GML `Point` and `LineString` accept a blank `posList` without `count`
