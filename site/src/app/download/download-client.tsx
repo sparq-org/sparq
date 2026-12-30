@@ -939,7 +939,7 @@ export function DownloadClient({ children }: { children?: React.ReactNode }) {
         {/* Remaining platforms → compact grid (3-up when a platform is promoted, 2×2 otherwise). */}
         <div
           className={cn(
-            "grid gap-4",
+            "grid grid-cols-1 gap-4",
             primary ? "md:grid-cols-3" : "sm:grid-cols-2",
           )}
         >
@@ -985,7 +985,7 @@ export function DownloadClient({ children }: { children?: React.ReactNode }) {
           </a>
           .
         </p>
-        <div className="grid gap-4 md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           <CliServerCard
             state={release}
             cliArchive={cliArchive}

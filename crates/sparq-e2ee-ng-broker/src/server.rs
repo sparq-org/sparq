@@ -1,4 +1,5 @@
-//! The TCP listener: one thread per connection, frames behind a 4-byte length.
+//! The listeners: one thread per connection. On TCP, frames are behind a 4-byte
+//! length; `websocket.rs` has the other kind.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -65,8 +66,17 @@ impl Default for ServerConfig {
 #[derive(Debug)]
 pub struct Server {
     listener: TcpListener,
+    #[cfg(feature = "websocket")]
+    websocket: Option<(TcpListener, crate::websocket::Origins)>,
     broker: Arc<Mutex<Broker>>,
     cfg: ServerConfig,
+}
+
+/// What the connections have in common.
+pub(crate) struct Shared {
+    broker: Arc<Mutex<Broker>>,
+    pub(crate) cfg: ServerConfig,
+    unsent: Unsent,
 }
 
 /// Room for unsent answers that all connections share.
@@ -130,13 +140,35 @@ impl Server {
     pub fn new(listener: TcpListener, broker: Broker, cfg: ServerConfig) -> Self {
         Server {
             listener,
+            #[cfg(feature = "websocket")]
+            websocket: None,
             broker: Arc::new(Mutex::new(broker)),
             cfg,
         }
     }
 
-    /// Accept connections until the process ends. Returns only if the retention
-    /// thread cannot be started.
+    /// Serve the same broker over WebSocket on a second listener, for browsers. One
+    /// binary message holds one frame, without the length that precedes it on TCP.
+    /// All limits hold for both listeners together.
+    ///
+    /// A browser names the origin of the page that connects, such as
+    /// `https://app.example`. It is refused unless `origins` has it, or has `*`.
+    /// This keeps other pages from using a broker that only their visitor can
+    /// reach. It is no access control: a program can send any origin, or none, and
+    /// is served without one.
+    #[cfg(feature = "websocket")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+    pub fn with_websocket(
+        mut self,
+        listener: TcpListener,
+        origins: impl IntoIterator<Item = String>,
+    ) -> Self {
+        self.websocket = Some((listener, origins.into_iter().collect()));
+        self
+    }
+
+    /// Accept connections until the process ends. Returns only if a thread that it
+    /// needs cannot be started.
     pub fn run(self) -> io::Result<()> {
         let (broker, every) = (Arc::clone(&self.broker), self.cfg.gc_interval);
         thread::Builder::new()
@@ -148,122 +180,245 @@ impl Server {
                 }
             })?;
         let limits = lock(&self.broker).limits();
-        let unsent = Arc::new(Unsent {
-            free: Mutex::new(self.cfg.max_unsent_bytes.max(limits.max_message_bytes)),
-            freed: Condvar::new(),
+        let shared = Arc::new(Shared {
+            broker: self.broker,
+            cfg: self.cfg,
+            unsent: Unsent {
+                free: Mutex::new(self.cfg.max_unsent_bytes.max(limits.max_message_bytes)),
+                freed: Condvar::new(),
+            },
         });
-        loop {
-            let Ok((stream, _)) = self.listener.accept() else {
-                // Out of file descriptors, most likely: let connections end.
-                thread::sleep(Duration::from_millis(100));
-                continue;
-            };
-            let Some(id) = lock(&self.broker).connect(now()) else {
-                continue;
-            };
-            let (broker, cfg) = (Arc::clone(&self.broker), self.cfg);
-            let unsent = Arc::clone(&unsent);
-            let spawned = thread::Builder::new().spawn(move || {
-                // Either side ending the connection is ordinary.
-                let _ = serve(&broker, id, stream, &cfg, &unsent);
-                lock(&broker).disconnect(id);
-            });
-            if spawned.is_err() {
-                lock(&self.broker).disconnect(id);
-            }
+        #[cfg(feature = "websocket")]
+        if let Some((listener, origins)) = self.websocket {
+            let (shared, origins) = (Arc::clone(&shared), Arc::new(origins));
+            thread::Builder::new()
+                .name("websocket".into())
+                .spawn(move || {
+                    accept(&shared, &listener, move |shared, id, stream| {
+                        crate::websocket::serve(shared, id, stream, &origins)
+                    })
+                })?;
+        }
+        accept(&shared, &self.listener, |shared, id, stream| {
+            let connected = Instant::now();
+            serve(shared, id, connected, &mut Tcp::new(stream))
+        })
+    }
+}
+
+/// Give each connection a thread that runs `serve`.
+fn accept(
+    shared: &Arc<Shared>,
+    listener: &TcpListener,
+    serve: impl Fn(&Shared, ConnectionId, TcpStream) -> io::Result<()> + Clone + Send + 'static,
+) -> ! {
+    loop {
+        let Ok((stream, _)) = listener.accept() else {
+            // Out of file descriptors, most likely: let connections end.
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        let Some(id) = lock(&shared.broker).connect(now()) else {
+            continue;
+        };
+        let (mine, serve) = (Arc::clone(shared), serve.clone());
+        let spawned = thread::Builder::new().spawn(move || {
+            // Either side ending the connection is ordinary.
+            let _ = prepare(&stream, &mine.cfg).and_then(|()| serve(&mine, id, stream));
+            lock(&mine.broker).disconnect(id);
+        });
+        if spawned.is_err() {
+            lock(&shared.broker).disconnect(id);
         }
     }
 }
 
-fn serve(
-    broker: &Mutex<Broker>,
-    id: ConnectionId,
-    mut stream: TcpStream,
-    cfg: &ServerConfig,
-    unsent: &Unsent,
-) -> io::Result<()> {
-    let limits = lock(broker).limits();
+fn prepare(stream: &TcpStream, cfg: &ServerConfig) -> io::Result<()> {
     // A zero timeout is an error; it would mean waiting for ever.
     let tick = cfg.poll_interval.max(Duration::from_millis(1));
     stream.set_read_timeout(Some(tick))?;
     stream.set_write_timeout(Some(tick))?;
-    stream.set_nodelay(true)?;
-    let mut frames = FrameBuffer::default();
-    let mut chunk = vec![0; 64 * 1024];
-    let connected = Instant::now();
-    let mut last_frame = connected;
-    loop {
-        // Frames are handled before more is read, so at most one frame and one
-        // chunk are buffered.
+    stream.set_nodelay(true)
+}
+
+/// A client's end of one connection.
+pub(crate) trait Link {
+    /// The next frame, of at most `limit` bytes. Bytes that arrived with an earlier
+    /// one come first; only without a whole frame among them does this read, and
+    /// then only once.
+    fn next_frame(&mut self, limit: u64, read: MayRead) -> io::Result<Received>;
+
+    /// Write one frame, giving the client `timeout` for all of it rather than for
+    /// each part.
+    fn write_frame(&mut self, frame: &[u8], timeout: Duration) -> io::Result<()>;
+}
+
+/// Whether and how [`Link::next_frame`] may read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MayRead {
+    No,
+    /// What is there already.
+    Ready,
+    /// Wait for bytes, for the stream's read timeout.
+    Wait,
+}
+
+pub(crate) enum Received {
+    Frame(Vec<u8>),
+    /// No whole frame yet.
+    Nothing,
+    /// A frame that is longer than allowed. The connection cannot go on.
+    TooLong,
+    Closed,
+}
+
+/// Read once. `None` if there is nothing, `Some(0)` if the client has closed.
+pub(crate) fn read_once(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    read: MayRead,
+) -> io::Result<Option<usize>> {
+    if read == MayRead::No {
+        return Ok(None);
+    }
+    if read == MayRead::Ready {
+        stream.set_nonblocking(true)?;
+    }
+    let got = stream.read(buf);
+    if read == MayRead::Ready {
+        stream.set_nonblocking(false)?;
+    }
+    match got {
+        Ok(n) => Ok(Some(n)),
+        Err(e) if is_wait(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+struct Tcp {
+    stream: TcpStream,
+    frames: FrameBuffer,
+    chunk: Vec<u8>,
+}
+
+impl Tcp {
+    fn new(stream: TcpStream) -> Self {
+        Tcp {
+            stream,
+            frames: FrameBuffer::default(),
+            chunk: vec![0; CHUNK],
+        }
+    }
+}
+
+/// Most bytes read at once.
+pub(crate) const CHUNK: usize = 64 * 1024;
+
+impl Link for Tcp {
+    fn next_frame(&mut self, limit: u64, mut read: MayRead) -> io::Result<Received> {
         loop {
-            let limit = lock(broker).frame_limit(id);
-            let frame = match frames.next_frame(limit) {
-                Ok(Some(f)) => f,
-                Ok(None) => break,
-                Err(_) => {
-                    let e = Response::Error(ErrorCode::LimitExceeded).encode(0);
-                    return write_frame(&mut stream, &e, cfg.write_timeout);
+            match self.frames.next_frame(limit) {
+                Ok(Some(f)) => return Ok(Received::Frame(f)),
+                Ok(None) => {}
+                Err(_) => return Ok(Received::TooLong),
+            }
+            match read_once(&mut self.stream, &mut self.chunk, read)? {
+                Some(0) => return Ok(Received::Closed),
+                Some(n) => self.frames.extend(&self.chunk[..n]),
+                None => return Ok(Received::Nothing),
+            }
+            read = MayRead::No;
+        }
+    }
+
+    fn write_frame(&mut self, frame: &[u8], timeout: Duration) -> io::Result<()> {
+        let prefix = FrameBuffer::prefix(frame).map_err(io::Error::other)?;
+        // Not joined: that would be a second copy of a large frame.
+        write_parts(&mut self.stream, [&prefix, frame], timeout)
+    }
+}
+
+/// Serve one connection, open since `connected`, until it ends.
+pub(crate) fn serve(
+    shared: &Shared,
+    id: ConnectionId,
+    connected: Instant,
+    link: &mut impl Link,
+) -> io::Result<()> {
+    let Shared {
+        broker,
+        cfg,
+        unsent,
+    } = shared;
+    let limits = lock(broker).limits();
+    let mut last_frame = connected;
+    let mut read = MayRead::No;
+    loop {
+        let limit = lock(broker).frame_limit(id);
+        match link.next_frame(limit, read)? {
+            Received::Frame(frame) => {
+                last_frame = Instant::now();
+                // The answer's size is known only once it exists, so take room for
+                // the largest one first.
+                let mut room = None;
+                if peek_asks_for_blocks(&frame) {
+                    room = Some(unsent.reserve(limits.max_message_bytes, cfg.write_timeout)?);
                 }
-            };
-            last_frame = Instant::now();
-            // The answer's size is known only once it exists, so take room for
-            // the largest one first.
-            let mut room = None;
-            if peek_asks_for_blocks(&frame) {
-                room = Some(unsent.reserve(limits.max_message_bytes, cfg.write_timeout)?);
+                let turn = lock(broker).receive(id, now(), &frame);
+                drop(frame);
+                if let Some(r) = &mut room {
+                    r.shrink_to(turn.reply.len() as u64);
+                }
+                link.write_frame(&turn.reply, cfg.write_timeout)?;
+                if turn.close {
+                    return Ok(());
+                }
+                // Frames are handled before more is read, so at most one frame and
+                // one chunk are buffered.
+                read = MayRead::No;
+                continue;
             }
-            let turn = lock(broker).receive(id, now(), &frame);
-            drop(frame);
-            if let Some(r) = &mut room {
-                r.shrink_to(turn.reply.len() as u64);
+            Received::Nothing => {}
+            Received::TooLong => {
+                let e = Response::Error(ErrorCode::LimitExceeded).encode(0);
+                return link.write_frame(&e, cfg.write_timeout);
             }
-            write_frame(&mut stream, &turn.reply, cfg.write_timeout)?;
-            if turn.close {
-                return Ok(());
-            }
+            Received::Closed => return Ok(()),
         }
         // One announcement per turn, so that a busy topic does not keep the
         // connection's own requests waiting.
         let push = lock(broker).poll(id, now());
-        let pushed = push.is_some();
+        read = if push.is_some() {
+            MayRead::Ready
+        } else {
+            MayRead::Wait
+        };
         if let Some(p) = push {
-            write_frame(&mut stream, &p, cfg.write_timeout)?;
+            link.write_frame(&p, cfg.write_timeout)?;
         }
         let idle = last_frame.elapsed() >= cfg.idle_timeout;
         let late = connected.elapsed() >= cfg.handshake_timeout;
         if idle || late && !lock(broker).is_negotiated(id) {
             return Ok(());
         }
-        if pushed {
-            stream.set_nonblocking(true)?;
-        }
-        let read = stream.read(&mut chunk);
-        if pushed {
-            stream.set_nonblocking(false)?;
-        }
-        match read {
-            Ok(0) => return Ok(()),
-            Ok(n) => frames.extend(&chunk[..n]),
-            Err(e) if is_wait(&e) => {}
-            Err(e) => return Err(e),
-        }
     }
 }
 
-fn is_wait(e: &io::Error) -> bool {
+pub(crate) fn is_wait(e: &io::Error) -> bool {
     matches!(
         e.kind(),
         ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
     )
 }
 
-/// Write one frame, giving the client `timeout` for all of it rather than for
-/// each part.
-fn write_frame(stream: &mut TcpStream, frame: &[u8], timeout: Duration) -> io::Result<()> {
-    let prefix = FrameBuffer::prefix(frame).map_err(io::Error::other)?;
+/// Write all `parts`, within `timeout` altogether.
+pub(crate) fn write_parts(
+    stream: &mut TcpStream,
+    parts: [&[u8]; 2],
+    timeout: Duration,
+) -> io::Result<()> {
     let start = Instant::now();
-    // Not joined: that would be a second copy of a large frame.
-    for mut rest in [&prefix[..], frame] {
+    for mut rest in parts {
         while !rest.is_empty() {
             match stream.write(rest) {
                 Ok(0) => return Err(ErrorKind::WriteZero.into()),

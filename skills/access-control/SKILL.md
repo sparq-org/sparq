@@ -179,7 +179,8 @@ Materialize the authorization view from the access-control documents, then enfor
   `urn:skolem:`/`urn:sparq:` IRI anywhere, name no reserved principal (`auth:`/`solidx:`, or
   an IRI containing `&client=`) as agent, member, origin, client or issuer, and use no
   `auth:`/`solidx:` predicate or class. An `.acr` may also use only
-  the ACP terms the rules evaluate: ACP's authorization-graph properties; an attribute
+  the ACP terms the rules evaluate: ACP's authorization-graph properties, linking to an IRI
+  or a blank node (an IRI in quotes is a literal, and is refused); an attribute
   value that is an IRI and, if an `acp:` individual, one implemented for that attribute
   (`PublicAgent`, `AuthenticatedAgent`, `CreatorAgent`, `OwnerAgent`; `PublicClient`;
   `PublicIssuer`), so not `AuthenticatedClient`, `AuthenticatedIssuer` or the WAC classes
@@ -1322,7 +1323,8 @@ SAME `Vec<TrustRule>` the gate consumes:
   not touch these grants. It is the
   **materialise-time** path (the `sq-xc4y` static/dynamic split). It runs only the
   session-INDEPENDENT class (signature, type-scope, scope) and installs each derived grant as an
-  `auth:ConditionalGrant` whose holder (`auth:agent`) and freshness (`auth:notAfter`) are
+  `auth:ConditionalGrant` whose holder (`auth:agent`) and freshness (`auth:notBefore`, the
+  issue time, to `auth:notAfter`) are
   re-checked **per request** by the shipped sq-0q7n `cond_applies` path — so holder/freshness are
   never frozen into the materialise-once view (a stale or wrong-holder request is denied at query
   time). **Use this, or `admit_trust_credential`, for a long-lived view.**
@@ -1331,7 +1333,12 @@ SAME `Vec<TrustRule>` the gate consumes:
   installs an UNCONDITIONAL grant valid for that request only (do not use it to populate a
   long-lived view).
 
-Both install on top of the unchanged auth view (the ODRL-bridge precedent). The
+All install on top of the unchanged auth view (the ODRL-bridge precedent), and only access to
+`target`, which the rule has to name by exactly the IRI passed: a rule that derives access to
+another resource needs an admission for that one. An `auth:deny*` that the rule derives in the
+snapshot path is installed for any resource; the other two install no denies. A rule that
+derives any `auth:` property besides the four modes and the four denies is an error in the
+snapshot path. The
 `sparq-trust` surface is `sparq_trust::{vocab, policy, admit, wire, delegation}` (+ the opt-in
 `delegation_prov` / `did` / `store` / `secprop` / `framework_vocab` modules) — see
 [`crates/sparq-trust/README.md`](../../crates/sparq-trust/README.md) and the design record

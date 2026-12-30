@@ -335,19 +335,17 @@ fn reserved_name_alone_restricts_no_graph_pattern() {
     }
 }
 
-/// The graph-variable prefix lengthens until it cannot collide with ANY user variable —
-/// including the lengthened `?__sgx…` forms.
+/// The graph-variable prefix gets a number that no variable of the user has.
 #[test]
-fn prefix_lengthens_past_nested_collisions() {
-    // user already uses ?__sg AND ?__sgx — the prefix must grow to ?__sgxx
-    let q = "SELECT ?__sg ?__sgx WHERE { ?__sg <urn:p> ?__sgx . ?a <urn:q> ?b }";
+fn prefix_is_numbered_past_collisions() {
+    // The user's variables hold the plain prefix and the first numbered one.
+    let q = "SELECT ?__sg ?__sg0_0 WHERE { ?__sg <urn:p> ?__sg0_0 . ?a <urn:q> ?b }";
     let out = wrap_for_view(q).unwrap();
     assert!(
-        out.contains("GRAPH ?__sgxx"),
-        "prefix grew past collisions: {out}"
+        out.contains("GRAPH ?__sg1_0 ") && out.contains("GRAPH ?__sg1_1 "),
+        "{out}"
     );
-    assert!(!out.contains("GRAPH ?__sg0"), "{out}");
-    assert!(!out.contains("GRAPH ?__sgx0"), "{out}");
+    assert_eq!(out.matches("GRAPH ").count(), 2, "{out}");
     assert_reparses(&out);
 }
 
