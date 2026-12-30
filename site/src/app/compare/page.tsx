@@ -229,7 +229,7 @@ export default function ComparePage() {
       {MATRIX.map((section) => (
         <section key={section.id} id={section.id} className="space-y-3 scroll-mt-24">
           <h2 className="text-lg font-semibold">{section.title}</h2>
-          <div className="overflow-x-auto rounded-xl border">
+          <div className="relative overflow-x-auto rounded-xl border">
             <table className="w-full border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b bg-muted/40 text-xs uppercase tracking-wide text-muted-foreground">

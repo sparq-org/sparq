@@ -236,7 +236,7 @@ export function SolidPairsDemo() {
             pair on each side, run, and watch the result sets diverge.
           </CardDescription>
         </CardHeader>
-        <CardContent className="grid gap-4 md:grid-cols-2">
+        <CardContent className="grid grid-cols-1 gap-4 md:grid-cols-2">
           <SessionPicker
             legend="Pair A"
             value={sessionId}
@@ -273,7 +273,7 @@ export function SolidPairsDemo() {
       </Card>
 
       {/* Side-by-side results. */}
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <SessionResult
           pair="A"
           session={session}
@@ -364,7 +364,7 @@ function PodMap() {
       <p className="text-xs font-medium text-muted-foreground">
         The Pod — one named graph per document:
       </p>
-      <div className="grid gap-2 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
         {POD_DOCS.map((d) => {
           const Icon = SENS_ICON[d.sensitivity];
           return (
@@ -446,7 +446,7 @@ function SessionResult({
           <AppWindow className="size-4 text-muted-foreground" aria-hidden="true" />
           {session.app}
         </CardTitle>
-        <CardDescription className="font-mono text-[11px]">
+        <CardDescription className="break-words font-mono text-[11px]">
           agent={session.userWebId ?? "(anonymous)"} · client={session.appId ?? "(any)"}
         </CardDescription>
       </CardHeader>

@@ -108,7 +108,7 @@ export default function DeployPage() {
           </p>
         </div>
 
-        <div className="grid gap-5 lg:grid-cols-2">
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
           {DEPLOY_OPTIONS.map((option) => {
             const Icon = PROVIDER_ICONS[option.id];
             return (
@@ -175,7 +175,7 @@ export default function DeployPage() {
                     />
                   )}
 
-                  <Button variant="link" className="mt-auto w-fit px-0" asChild>
+                  <Button variant="link" className="mt-auto w-fit max-w-full px-0 max-sm:h-auto max-sm:whitespace-normal" asChild>
                     <a
                       href={option.docsHref}
                       target="_blank"
@@ -268,7 +268,7 @@ export default function DeployPage() {
             images provide a production perimeter by themselves.
           </p>
         </div>
-        <div className="grid gap-4 md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           {SECURE_DEFAULTS.map((item) => {
             const Icon = SECURE_DEFAULT_ICONS[item.rule];
             return (
@@ -291,7 +291,7 @@ export default function DeployPage() {
 
       <section
         aria-labelledby="operations-heading"
-        className="grid gap-5 border-t pt-8 md:grid-cols-2"
+        className="grid grid-cols-1 gap-5 border-t pt-8 md:grid-cols-2"
       >
         <div className="space-y-3">
           <h2 id="operations-heading" className="text-xl font-semibold">

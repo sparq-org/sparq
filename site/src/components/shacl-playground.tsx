@@ -16,7 +16,7 @@ import {
   FileCode2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { onTablistKeyDown, rovingTabIndex } from "@sparq/client";
+import { onRadioGroupKeyDown, onTablistKeyDown, rovingTabIndex } from "@sparq/client";
 
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -393,6 +393,7 @@ function ShapesModeToggle({
     <div
       role="radiogroup"
       aria-label="Shapes input syntax"
+      onKeyDown={onRadioGroupKeyDown}
       className="inline-flex rounded-lg border bg-muted/40 p-0.5"
     >
       {options.map((o) => (
@@ -401,6 +402,7 @@ function ShapesModeToggle({
           type="button"
           role="radio"
           aria-checked={mode === o.value}
+          tabIndex={rovingTabIndex(mode === o.value)}
           onClick={() => onChange(o.value)}
           className={cn(
             "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/40",

@@ -117,8 +117,9 @@ copy is the **single source of truth**, kept byte-identical to a fresh wasm buil
   opt-in feature answers `404`, surfaced as `not-exposed` — an **honest "the operator turned this
   off"**, never a fabricated metric or capability. Consumes the existing `sparq-server` API and
   **bypasses no server gate**.
-- **Tab lists and command palettes** (`src/a11y.ts`): `onTablistKeyDown` with `rovingTabIndex`
-  gives a `role="tablist"` the WAI-ARIA arrow, Home and End keys and one Tab stop.
+- **Tab lists, option groups and command palettes** (`src/a11y.ts`): `onTablistKeyDown` or
+  `onRadioGroupKeyDown` with `rovingTabIndex` gives a `role="tablist"` or `role="radiogroup"` the
+  WAI-ARIA arrow, Home and End keys and one Tab stop.
   `selectedOptionStore` tells a combobox which option of its list is highlighted.
 
   [text exposition format]: https://prometheus.io/docs/instrumenting/exposition_formats/

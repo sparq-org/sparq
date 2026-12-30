@@ -75,7 +75,7 @@ export function CapabilityLaneGrid({
 
   return (
     <>
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         {rows.map((r) => (
           <CapabilityRowItem
             key={r.slug}

@@ -1,8 +1,8 @@
 // Keyboard and screen-reader behaviour shared by the site and the GUI app. Framework-agnostic:
-// a React app passes `onTablistKeyDown` as `onKeyDown` and hands `selectedOptionStore` to
+// a React app passes one of the key handlers as `onKeyDown` and hands `selectedOptionStore` to
 // `useSyncExternalStore`.
 
-/** The part of a DOM or React keyboard event that {@link onTablistKeyDown} needs. */
+/** The part of a DOM or React keyboard event that the key handlers need. */
 export interface TablistKeyEvent {
   readonly key: string;
   readonly altKey: boolean;
@@ -14,48 +14,58 @@ export interface TablistKeyEvent {
 }
 
 /**
- * The `tabindex` of one tab. Only one tab of a tablist is in the page's Tab order, so Tab moves
- * past the tablist in one step and the arrow keys move within it.
+ * The `tabindex` of one tab or radio option. Only one of them is in the page's Tab order, so Tab
+ * moves past the widget in one step and the arrow keys move within it.
  */
 export function rovingTabIndex(isTabStop: boolean): 0 | -1 {
   return isTabStop ? 0 : -1;
 }
 
 /**
- * The WAI-ARIA tabs keys for a horizontal `role="tablist"`: Left and Right move to the previous
- * and next enabled tab and wrap, Home and End go to the first and last. The tab that gets the
- * focus is also activated by a click, so a widget needs no second selection path. Attach it to
- * the tablist; the tabs are focusable `role="tab"` elements inside it.
+ * Moves the focus to another enabled element of `role` in the widget, and clicks it. A widget
+ * then needs no second selection path. Home and End go to the first and last one, `forward` and
+ * `back` to the next and previous one, and they wrap.
  */
-export function onTablistKeyDown(event: TablistKeyEvent): void {
+function moveWithin(
+  event: TablistKeyEvent,
+  role: "tab" | "radio",
+  forward: readonly string[],
+  back: readonly string[],
+): void {
   // Alt+Left is the browser's Back; leave every modified arrow to the browser.
   if (event.altKey || event.ctrlKey || event.metaKey) return;
-  const tabs = Array.from(
-    event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]'),
-  ).filter((tab) => !tab.matches(':disabled, [aria-disabled="true"]'));
-  const current = tabs.indexOf(event.target as HTMLElement);
-  if (current === -1 || tabs.length < 2) return;
+  const items = Array.from(
+    event.currentTarget.querySelectorAll<HTMLElement>(`[role="${role}"]`),
+  ).filter((item) => !item.matches(':disabled, [aria-disabled="true"]'));
+  const current = items.indexOf(event.target as HTMLElement);
+  if (current === -1 || items.length < 2) return;
 
   let next: number;
-  switch (event.key) {
-    case "ArrowRight":
-      next = (current + 1) % tabs.length;
-      break;
-    case "ArrowLeft":
-      next = (current - 1 + tabs.length) % tabs.length;
-      break;
-    case "Home":
-      next = 0;
-      break;
-    case "End":
-      next = tabs.length - 1;
-      break;
-    default:
-      return;
-  }
+  if (forward.includes(event.key)) next = (current + 1) % items.length;
+  else if (back.includes(event.key)) next = (current - 1 + items.length) % items.length;
+  else if (event.key === "Home") next = 0;
+  else if (event.key === "End") next = items.length - 1;
+  else return;
   event.preventDefault();
-  tabs[next].focus();
-  tabs[next].click();
+  items[next].focus();
+  items[next].click();
+}
+
+/**
+ * The WAI-ARIA tabs keys for a horizontal `role="tablist"`: Left, Right, Home and End. Attach it
+ * to the tablist; the tabs are focusable `role="tab"` elements inside it.
+ */
+export function onTablistKeyDown(event: TablistKeyEvent): void {
+  moveWithin(event, "tab", ["ArrowRight"], ["ArrowLeft"]);
+}
+
+/**
+ * The WAI-ARIA keys for a `role="radiogroup"` of buttons: Right and Down, Left and Up, and also
+ * Home and End. Attach it to the group; the options are focusable `role="radio"` elements inside
+ * it. A native `<input type="radio">` needs none of this.
+ */
+export function onRadioGroupKeyDown(event: TablistKeyEvent): void {
+  moveWithin(event, "radio", ["ArrowRight", "ArrowDown"], ["ArrowLeft", "ArrowUp"]);
 }
 
 /**

@@ -180,6 +180,37 @@ test.describe("WAI-ARIA tabs contract", () => {
   }
 });
 
+// The options are buttons, so the arrow keys, which a native radio button has, are ours to add.
+for (const { route, name } of [
+  { route: "surface/inference/", name: "Reasoning profile" },
+  { route: "surface/shacl/", name: "Shapes input syntax" },
+]) {
+  test(`${name}: an option group with one Tab stop and arrow keys`, async ({ page }) => {
+    await gotoAppReady(page, route);
+    const group = page.getByRole("radiogroup", { name, exact: true });
+    const options = group.getByRole("radio");
+    const only = async (option: Locator) => {
+      await expect(option).toBeFocused();
+      await expect(option).toHaveAttribute("aria-checked", "true");
+      await expect(group.locator('[aria-checked="true"]')).toHaveCount(1);
+      await expect(group.locator('[tabindex="0"]')).toHaveCount(1);
+      await expect(option).toHaveAttribute("tabindex", "0");
+    };
+    await options.first().focus();
+    await only(options.first());
+    for (const [key, option] of [
+      ["ArrowRight", options.nth(1)], ["ArrowLeft", options.first()], ["ArrowDown", options.nth(1)],
+      ["ArrowUp", options.first()], ["ArrowUp", options.last()], ["ArrowDown", options.first()],
+      ["End", options.last()], ["Home", options.first()],
+    ] as const) {
+      await page.keyboard.press(key);
+      await only(option);
+    }
+    await page.keyboard.press("Tab");
+    await expect(group.locator(":focus")).toHaveCount(0);
+  });
+}
+
 test("SHACL report view: roving focus, and a Tab stop when no tab matches the view", async ({
   page,
 }) => {
