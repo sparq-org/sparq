@@ -242,6 +242,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   terms nested more than 128 deep are an ordinary error from every loader. Before, some
   loaders overflowed the stack, which ended the process or broke the WebAssembly instance.
 
+- **sparq-spargebra:** `CONCAT`, `COALESCE` and `BNODE` may have a space, a line break or a
+  comment before the bracket, like all other functions. Queries with many function calls
+  parse faster, and the browser packages are smaller.
+
+- **sparq-spargebra:** two triples in the data or the templates of an update need a dot
+  between them, as SPARQL requires. Before, `INSERT DATA { :a :b :c :d :e :f }` was read as two
+  triples; now it is a syntax error, so a forgotten object or dot is noticed.
+
 - **sparq-solid, sparq-mcp:** a long variable name in a query no longer makes the rewritten
   query many times larger.
 

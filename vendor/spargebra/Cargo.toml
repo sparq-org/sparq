@@ -74,6 +74,10 @@ path = "tests/recursion_depth.rs"
 name = "update_prologue"
 path = "tests/update_prologue.rs"
 
+[[test]]
+name = "update_triples"
+path = "tests/update_triples.rs"
+
 # [OPUS-4.8] Regression test for the custom-aggregate DISTINCT parse fix
 # (SPARQ-PATCHES.md §9, bead sq-fldo). Declared explicitly for the same
 # `autotests = false` reason as the recursion-depth target above. Not an
@@ -93,6 +97,10 @@ path = "tests/size_limits.rs"
 [[test]]
 name = "roundtrip"
 path = "tests/roundtrip.rs"
+
+[[test]]
+name = "built_in"
+path = "tests/built_in.rs"
 
 [dependencies.oxilangtag]
 version = "0.1"

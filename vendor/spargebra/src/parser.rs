@@ -1,6 +1,7 @@
 #![allow(clippy::ignored_unit_patterns)]
 
 use crate::algebra::*;
+use crate::built_in::BuiltIn;
 use crate::iri_resolution::has_scheme;
 use crate::query::*;
 use crate::term::*;
@@ -2467,13 +2468,19 @@ parser! {
             q.into_iter().map(|q| GroundQuad::try_from(Quad::try_from(q)?)).collect::<Result<Vec<_>, ()>>().map_err(|()| "Variables and blank nodes are not allowed in DELETE DATA")
         }
 
-        rule Quads() -> Vec<QuadPattern> = q:(Quads_TriplesTemplate() / Quads_QuadsNotTriples()) ** (_) {
-            q.into_iter().flatten().collect()
+        rule Quads() -> Vec<QuadPattern> = a:Quads_TriplesTemplate()? _ b:Quads_item() ** (_) {
+            let mut quads = a.unwrap_or_default();
+            quads.extend(b.into_iter().flatten());
+            quads
+        }
+        rule Quads_item() -> Vec<QuadPattern> = a:QuadsNotTriples() _ "."? _ b:Quads_TriplesTemplate()? {
+            let mut quads = a;
+            quads.extend(b.unwrap_or_default());
+            quads
         }
         rule Quads_TriplesTemplate() -> Vec<QuadPattern> = t:TriplesTemplate() {
             t.into_iter().map(|t| QuadPattern::new(t.subject, t.predicate, t.object, GraphNamePattern::DefaultGraph)).collect()
         } //TODO: return iter?
-        rule Quads_QuadsNotTriples() -> Vec<QuadPattern> = q:QuadsNotTriples() _ "."? { q }
 
         rule QuadsNotTriples() -> Vec<QuadPattern> = i("GRAPH") _ g:VarOrIri() _ "{" _ t:TriplesTemplate()? _ "}" {?
             let t = t.unwrap_or_default();
@@ -3380,127 +3387,17 @@ parser! {
             Ok(e)
         }
 
+        // One rule for all functions with ordinary arguments. A rule for each name compiled its
+        // own copy of the argument list, and tried the names one after another.
         rule BuiltInCall() -> Expression =
             a:Aggregate() {? state.new_aggregation(a).map(Into::into) } /
-            i("STR") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Str, vec![e]) } /
-            i("LANG") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Lang, vec![e]) } /
-            i("LANGMATCHES") _ "(" _ a:Argument() _ "," _ b:Argument() _ ")" { Expression::FunctionCall(Function::LangMatches, vec![a, b]) } /
-            i("LANGDIR") _ "(" _ e:Argument() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::LangDir, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The LANGDIR function is only available in SPARQL 1.2")}
-            } /
-            i("DATATYPE") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Datatype, vec![e]) } /
             i("BOUND") _ "(" _ v:Var() _ ")" { Expression::Bound(v) } /
-            (i("IRI") / i("URI")) _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Iri, vec![e]) } /
-            i("BNODE") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::BNode, vec![e]) } /
-            i("BNODE") NIL() { Expression::FunctionCall(Function::BNode, vec![]) }  /
-            i("RAND") _ NIL() { Expression::FunctionCall(Function::Rand, vec![]) } /
-            i("ABS") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Abs, vec![e]) } /
-            i("CEIL") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Ceil, vec![e]) } /
-            i("FLOOR") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Floor, vec![e]) } /
-            i("ROUND") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Round, vec![e]) } /
-            i("CONCAT") e:ExpressionList() { Expression::FunctionCall(Function::Concat, e) } /
-            SubstringExpression() /
-            i("STRLEN") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::StrLen, vec![e]) } /
-            StrReplaceExpression() /
-            i("UCASE") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::UCase, vec![e]) } /
-            i("LCASE") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::LCase, vec![e]) } /
-            i("ENCODE_FOR_URI") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::EncodeForUri, vec![e]) } /
-            i("CONTAINS") _ "(" _ a:Argument() _ "," _ b:Argument() _ ")" { Expression::FunctionCall(Function::Contains, vec![a, b]) } /
-            i("STRSTARTS") _ "(" _ a:Argument() _ "," _ b:Argument() _ ")" { Expression::FunctionCall(Function::StrStarts, vec![a, b]) } /
-            i("STRENDS") _ "(" _ a:Argument() _ "," _ b:Argument() _ ")" { Expression::FunctionCall(Function::StrEnds, vec![a, b]) } /
-            i("STRBEFORE") _ "(" _ a:Argument() _ "," _ b:Argument() _ ")" { Expression::FunctionCall(Function::StrBefore, vec![a, b]) } /
-            i("STRAFTER") _ "(" _ a:Argument() _ "," _ b:Argument() _ ")" { Expression::FunctionCall(Function::StrAfter, vec![a, b]) } /
-            i("YEAR") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Year, vec![e]) } /
-            i("MONTH") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Month, vec![e]) } /
-            i("DAY") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Day, vec![e]) } /
-            i("HOURS") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Hours, vec![e]) } /
-            i("MINUTES") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Minutes, vec![e]) } /
-            i("SECONDS") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Seconds, vec![e]) } /
-            i("TIMEZONE") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Timezone, vec![e]) } /
-            i("TZ") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Tz, vec![e]) } /
-            i("NOW") _ NIL() { Expression::FunctionCall(Function::Now, vec![]) } /
-            i("UUID") _ NIL() { Expression::FunctionCall(Function::Uuid, vec![]) }/
-            i("STRUUID") _ NIL() { Expression::FunctionCall(Function::StrUuid, vec![]) } /
-            i("MD5") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Md5, vec![e]) } /
-            i("SHA1") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Sha1, vec![e]) } /
-            i("SHA256") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Sha256, vec![e]) } /
-            i("SHA384") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Sha384, vec![e]) } /
-            i("SHA512") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Sha512, vec![e]) } /
-            i("COALESCE") e:ExpressionList() { Expression::Coalesce(e) } /
-            i("IF") _ "(" _ a:Argument() _ "," _ b:Argument() _ "," _ c:Argument() _ ")" { Expression::If(Box::new(a), Box::new(b), Box::new(c)) } /
-            i("STRLANG") _ "(" _ a:Argument() _ "," _ b:Argument() _ ")" { Expression::FunctionCall(Function::StrLang, vec![a, b]) }  /
-            i("STRLANGDIR") _ "(" _ a:Argument() _ "," _ b:Argument() _ "," _ c:Argument() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::StrLangDir, vec![a, b, c]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The STRLANGDIR function is only available in SPARQL 1.2")}
-            } /
-            i("STRDT") _ "(" _ a:Argument() _ "," _ b:Argument() _ ")" { Expression::FunctionCall(Function::StrDt, vec![a, b]) } /
-            i("sameTerm") _ "(" _ a:Argument() _ "," _ b:Argument() _ ")" { Expression::SameTerm(Box::new(a), Box::new(b)) } /
-            (i("isIRI") / i("isURI")) _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::IsIri, vec![e]) } /
-            i("isBLANK") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::IsBlank, vec![e]) } /
-            i("isLITERAL") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::IsLiteral, vec![e]) } /
-            i("isNUMERIC") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::IsNumeric, vec![e]) } /
-            i("hasLang") _ "(" _ e:Argument() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::HasLang, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The hasLang function is only available in SPARQL 1.2")}
-            } /
-            i("hasLangDir") _ "(" _ e:Argument() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::HasLangDir, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The hasLangDir function is only available in SPARQL 1.2")}
-            } /
-            RegexExpression() /
             ExistsFunc() /
             NotExistsFunc() /
-            i("TRIPLE") _ "(" _ s:Argument() _ "," _ p:Argument() "," _ o:Argument() ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::Triple, vec![s, p, o]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The TRIPLE function is only available in SPARQL 1.2")}
-            } /
-            i("SUBJECT") _ "(" _ e:Argument() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::Subject, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The SUBJECT function is only available in SPARQL 1.2")}
-            } /
-            i("PREDICATE") _ "(" _ e:Argument() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::Predicate, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The PREDICATE function is only available in SPARQL 1.2")}
-            } /
-            i("OBJECT") _ "(" _ e:Argument() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::Object, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The OBJECT function is only available in SPARQL 1.2")}
-            } /
-            i("isTriple") _ "(" _ e:Argument() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::IsTriple, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The isTriple function is only available in SPARQL 1.2")}
-            } /
-            // [OPUS-4.8] (sq-v411r, SPARQ-PATCH) Zero-argument `MULTIPLICITY()` extension builtin
-            // (the SPARQL 1.2 algebra `multiplicity` device): like `NOW()`/`RAND()` it takes an
-            // empty arg list. To keep the shared `Function` enum byte-compatible with downstream
-            // crates that exhaustively match it (sparopt/spareval), it is represented as a
-            // `Function::Custom` with a reserved `urn:sparq:fn:multiplicity` IRI rather than a new
-            // enum variant; the sparq engine recognises that IRI. NOT a W3C-standard callable
-            // builtin — see `SPARQ-PATCHES.md`.
-            i("MULTIPLICITY") _ NIL() {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::Custom(NamedNode::new_unchecked("urn:sparq:fn:multiplicity")), vec![]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The MULTIPLICITY function is only available in SPARQL 1.2")}
-            } /
-            i("ADJUST") _ "("  _ a:Argument() _ "," _ b:Argument() _ ")" {?
-                #[cfg(feature = "sep-0002")]{Ok(Expression::FunctionCall(Function::Adjust, vec![a, b]))}
-                #[cfg(not(feature = "sep-0002"))]{Err("The ADJUST function is only available in SPARQL-dev SEP 0002")}
-            }
+            f:BuiltIn() _ e:ExpressionList() {? f.call(e) }
 
-        rule RegexExpression() -> Expression =
-            i("REGEX") _ "(" _ a:Argument() _ "," _ b:Argument() _ c:LastArgument()? ")" { Expression::FunctionCall(Function::Regex, [a, b].into_iter().chain(c).collect()) }
-
-        // Read as optional. Trying the longer call first and then the shorter one from its start
-        // would parse nested calls a number of times exponential in their depth.
-        rule LastArgument() -> Expression = "," _ e:Argument() _ { e }
-
-
-        rule SubstringExpression() -> Expression =
-            i("SUBSTR") _ "(" _ a:Argument() _ "," _ b:Argument() _ c:LastArgument()? ")" { Expression::FunctionCall(Function::SubStr, [a, b].into_iter().chain(c).collect()) }
-
-
-        rule StrReplaceExpression() -> Expression =
-            i("REPLACE") _ "(" _ a:Argument() _ "," _ b:Argument() _ "," _ c:Argument() _ d:LastArgument()? ")" { Expression::FunctionCall(Function::Replace, [a, b, c].into_iter().chain(d).collect()) }
+        rule BuiltIn() -> &'static BuiltIn =
+            name:$(['a'..='z' | 'A'..='Z' | '0'..='9' | '_']+) {? BuiltIn::named(name).ok_or("a function") }
 
         rule ExistsFunc() -> Expression = i("EXISTS") _ p:GroupGraphPattern() { Expression::Exists(Box::new(p)) }
 
@@ -3520,7 +3417,8 @@ parser! {
         // once. In `distinct:f(...)` it is the start of a name.
         rule Distinct() -> bool = i("DISTINCT") !RestOfPrefix() { true } / { false }
         rule RestOfPrefix() = (PN_CHARS() / ".")* ":"
-        // Read as optional, as LastArgument is.
+        // Read as optional. Trying the longer call first and then the shorter one from its start
+        // would parse nested calls a number of times exponential in their depth.
         rule Separator() -> String = ";" _ i("SEPARATOR") _ "=" _ s:String() _ { s }
 
         // Whether a name is an aggregate is known before the arguments are read, so that they are

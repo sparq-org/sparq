@@ -605,3 +605,24 @@ Unicode preprocessing would read a literal backslash followed by `u` or
 `tests/roundtrip.rs` compares reparsed algebra. The workspace also checks
 seeded inputs, the W3C suites and a `PodStore` rewrite. Fresh aggregate
 names are compared by binding position and use.
+
+## 27. One table for the built-in functions
+
+`src/built_in.rs` lists the functions with ordinary arguments: name, least and
+most arguments, and what the call becomes. One grammar rule reads the name, looks it
+up and reads the arguments. Upstream has an alternative for each function. The
+parser tried them one after another, and each compiled its own copy of the argument
+list, which made the rule the largest function in the browser build. A new function
+is one line in the table.
+
+White space and comments may stand between `CONCAT`, `COALESCE` or `BNODE` and the
+bracket, as the SPARQL grammar allows between any two tokens. `tests/built_in.rs`
+checks every name with every number of arguments.
+
+## 28. A dot between two triples of an update
+
+`src/parser.rs`, rule `Quads`. Two triples outside of a `GRAPH` block could follow each other
+without a dot, so `INSERT DATA { :a :b :c :d :e :f }` was read as two triples, and a reifier with
+a property list, `:a :b :c ~ [ :d :e ]`, as a reifier and a new statement. The rule now has the
+shape of the SPARQL grammar, `TriplesTemplate? (QuadsNotTriples '.'? TriplesTemplate?)*`.
+`tests/update_triples.rs` has the cases.
