@@ -69,6 +69,8 @@ reconciler calls `delete` for entries with no generation.
 The optional `sparq-lws-core/blob-object` adapter implements the server's
 `BlobStore` trait. See [the server usage guide](../../skills/solid-lws-server/SKILL.md)
 and its [object-store reference](../../skills/solid-lws-server/references/blob-object.md).
+`tests/failover_model/` explores the protocol of
+[automatic failover](../../research/shared-durable-index.md), which will use records.
 
 ## License
 
