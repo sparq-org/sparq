@@ -61,14 +61,12 @@ impl TripleTermNesting {
         let mut at = 0;
         while let Some(&byte) = chunk.get(at) {
             // Most bytes are inside a token that only a few bytes end.
-            let skip = |stop: &dyn Fn(u8) -> bool| {
-                chunk[at..].iter().position(|&b| stop(b)).unwrap_or(chunk.len() - at)
-            };
+            let rest = &chunk[at..];
             let skipped = match self.state {
-                State::Comment => skip(&|b| matches!(b, b'\n' | b'\r')),
-                State::Iri => skip(&|b| matches!(b, b'>' | b'\\')),
-                State::Name => skip(&|b| b == b'\\' || !is_name(b)),
-                State::Short(quote) | State::Long(quote, 0) => skip(&|b| b == quote || b == b'\\'),
+                State::Comment => until(rest, b'\n', b'\r'),
+                State::Iri => until(rest, b'>', b'\\'),
+                State::Name => rest.iter().position(|&b| b == b'\\' || !is_name(b)).unwrap_or(rest.len()),
+                State::Short(quote) | State::Long(quote, 0) => until(rest, quote, b'\\'),
                 _ => 0,
             };
             if skipped > 0 {
@@ -124,6 +122,24 @@ impl TripleTermNesting {
     }
 }
 
+/// The position of the first `a` or `b`, or the length of `bytes`. Reads eight bytes at a time.
+fn until(bytes: &[u8], a: u8, b: u8) -> usize {
+    const LOW: u64 = u64::from_ne_bytes([1; 8]);
+    const HIGH: u64 = LOW << 7;
+    // The lowest high bit set marks the first byte of `word` that is zero.
+    let zero = |word: u64| word.wrapping_sub(LOW) & !word & HIGH;
+    let (words, _) = bytes.as_chunks::<8>();
+    for (i, word) in words.iter().enumerate() {
+        let word = u64::from_le_bytes(*word);
+        let found = zero(word ^ (LOW * u64::from(a))) | zero(word ^ (LOW * u64::from(b)));
+        if found != 0 {
+            return i * 8 + (found.trailing_zeros() / 8) as usize;
+        }
+    }
+    let tail = words.len() * 8;
+    tail + bytes[tail..].iter().position(|&c| c == a || c == b).unwrap_or(bytes.len() - tail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{check_turtle, NESTS_TOO_DEEPLY};
@@ -140,6 +156,19 @@ mod tests {
             start += chunk.len();
         }
         None
+    }
+
+    #[test]
+    fn until_finds_the_first_of_two_bytes() {
+        let mut random = 1_u64;
+        for _ in 0..20_000 {
+            random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let len = (random >> 40) as usize % 40;
+            // Bytes next to the ones looked for, and with the high bit set.
+            let bytes: Vec<u8> = (0..len as u32).map(|i| b"=>?\\[]\x00\x01\xbe\xdc\xff "[(random.rotate_left(i * 5) >> 33) as usize % 12]).collect();
+            let first = bytes.iter().position(|b| matches!(b, b'>' | b'\\')).unwrap_or(len);
+            assert_eq!(until(&bytes, b'>', b'\\'), first, "{bytes:?}");
+        }
     }
 
     /// Documents of tokens and pieces of tokens in any order, cut anywhere: the answer is the one

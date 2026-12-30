@@ -4284,6 +4284,7 @@ async fn delete<S: Store + 'static>(
             trashed_at: crate::clock::now(),
             deleted_by: agent.subject.clone(),
             deleter_could_read: true,
+            rules: None,
         };
         let tree = match Subtree::capture(&state.store, &parent, &iris, fields).await {
             Ok(tree) => tree,
@@ -4306,6 +4307,7 @@ async fn delete<S: Store + 'static>(
             trashed_at: crate::clock::now(),
             deleted_by: agent.subject.clone(),
             deleter_could_read: could_read,
+            rules: None,
         };
         let removal = {
             let state = state.detached();
@@ -7928,6 +7930,7 @@ mod tests {
                         trashed_at: crate::clock::now(),
                         deleted_by: None,
                         deleter_could_read: true,
+                        rules: None,
                     },
                 )
                 .await
