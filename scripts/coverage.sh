@@ -755,9 +755,10 @@ measure() {
     # floor gates. (Mirrors the sparq-core `--features mmap,dict-spill` quirk above.)
     sparq-fedclient)
       # `fedclient` enables the module surface + REUSE seams; `fedclient-adaptive`
-      # turns on the Phase-7 adaptive re-planning module (its tests are gated on it).
-      cargo_args+=(--features fedclient,fedclient-adaptive)
-      features+=("fedclient" "fedclient-adaptive") ;;
+      # turns on the Phase-7 adaptive re-planning module (its tests are gated on it), and
+      # `federate` turns on the answers to whole queries.
+      cargo_args+=(--features fedclient,fedclient-adaptive,federate)
+      features+=("fedclient" "fedclient-adaptive" "federate") ;;
     sparq-fedplan)
       # `fedplan` enables the planner; `adaptive-replan` the live re-planning module.
       cargo_args+=(--features fedplan,adaptive-replan)

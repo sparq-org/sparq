@@ -2,19 +2,19 @@
 //! its timings and request counts as one line of JSON. `bench/federation` uses it.
 //!
 //! ```text
-//! cargo run --release -p sparq-fedclient --features pattern_probe --example federate -- \
+//! cargo run --release -p sparq-fedclient --features federate --example federate -- \
 //!     --source=https://a.example/sparql --source=https://b.example/sparql < query.rq
 //! ```
 //!
 //! Endpoints with a private address, such as 127.0.0.1, are refused unless
 //! `--allow-private=<host[:port]>` names them.
 
-mod answer;
-
-use answer::{answer, Member};
 use sparq_fedclient::discovery::{Fetcher, HttpFetcher};
 use sparq_fedclient::source::Capability;
-use sparq_fedclient::{EgressGuard, Endpoint, FedError, FederatedSource, SourceType, SubQuery};
+use sparq_fedclient::{
+    Answer, EgressGuard, Endpoint, FedError, FederatedSource, Federation, Member,
+    PatternProbeConfig, SourceType, SubQuery,
+};
 use std::io::Read;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -95,9 +95,17 @@ fn run() -> Result<serde_json::Value, String> {
         .map(|(url, source)| Member::discover(url, Arc::clone(source) as _, &fetcher))
         .collect::<Result<Vec<_>, _>>()?;
     let discover_ms = start.elapsed().as_secs_f64() * 1e3;
-    let result = answer(&query, &members, &fetcher)?;
+    let answer = Federation::new(&members)
+        .probing(&fetcher, PatternProbeConfig::default())
+        .query(&query)
+        .map_err(|e| e.to_string())?;
     let exec_ms = start.elapsed().as_secs_f64() * 1e3;
 
+    let Answer::Solutions(solutions) = answer else {
+        return Err("Use a SELECT query".into());
+    };
+    let vars: Vec<_> = solutions.vars.iter().map(oxrdf::Variable::new_unchecked).collect();
+    let result = sparq_engine::json::to_sparql_json_rows(&vars, &solutions.rows);
     let mut result: serde_json::Value =
         serde_json::from_str(&result).map_err(|e| format!("Unreadable result: {e}"))?;
     let queries: serde_json::Map<_, _> = urls
