@@ -779,6 +779,11 @@ its epoch in the upper half. So the position of an index says where the log goes
 nothing else has to be stored with an index. A seal uses up no number: the next stream begins in the
 slot where the last one ended.
 
+**An index can end inside a group.** A crash can leave the first commits of a group in the local
+journal without the rest. Then no object begins where the index goes on, and that slot looks like the
+end of the log, although the object before it has more. Whoever goes on from an index therefore
+finds the object with its last entry before it takes an empty slot for the end (§7.2, step 2).
+
 A writer creates only in its own epoch's stream, at the slot after its last one. A seal has no
 position and no entry; it says which epoch continues the log. The chain of streams joined by
 seals **is** the history. A paused writer finds either its own entry or the seal in its slot,
@@ -795,6 +800,10 @@ before deletion (safety would rest on clocks).
    (§6.9), and stop if one cannot be read.
 2. Go on from the own index. Without one, read the snapshot pointer: the image, and the epoch
    and slot from which the log continues. If its epoch is above `e`, stop. Load the image.
+   If no object begins where the own index ends, read the pointer too. If it is past that place, load
+   the image. If it is at that place, the index ends with a whole group. Otherwise look for the
+   object that has the last entry of the index: at the number of that entry, then at the
+   numbers below. Apply what the index lacks of it. If it is gone, begin this step again.
 3. Read the log from there, applying entries. At an empty slot, create a seal that names `e`,
    and read the slot again.
 4. At a seal that names a higher epoch than `e`, **stop**: another candidate has the lease. At
@@ -811,7 +820,9 @@ An earlier form of this record read the pointer again only at the seal that name
 could then follow a useless seal of somebody else, past entries that it never read. It noticed that at
 the end and started again, but its own index was wrong by then. The model of §7.5 found that a
 confirmed write was lost this way. With the pointer read at every seal, an index is right after
-every entry, so a process that stops in the middle can use its index later.
+every entry, so a process that stops in the middle can use its index later. Another form had no look
+back in step 2. A crash test of the engine found that such a candidate sealed the log inside a
+confirmed group, and lost the rest of it.
 
 A candidate that stalls after step 1 can do nothing later: either its seal comes first and the
 next candidate reads its entries, or it finds a seal with a higher epoch.
@@ -826,7 +837,7 @@ pass removes it.
 
 **A follower** that finds an empty slot below the pointer has fallen behind retention, as with
 `410`. It must read the pointer before it treats an empty slot as the end, and before it follows
-a seal, as a candidate does.
+a seal, as a candidate does. When it starts again from its own index, it looks back as in step 2.
 
 ### 7.3 Reads
 
@@ -873,7 +884,7 @@ requests grow with groups. This is why stage 2 is a separate mode. A quorum of l
 `crates/sparq-lws-blob-object/tests/failover_model/` is the protocol of §7.1 to §7.3 as a small
 program. It goes through **every** order of events for small cases: a writer and one or two
 candidates that may stop for ever or go on much later, creates that arrive late, twice or never,
-images, pointer moves, deletion at any allowed moment, head calls, a follower, processes that start
+groups of commits and a crash inside one, images, pointer moves, deletion at any allowed moment, head calls, a follower, processes that start
 again with their own index, and the key lists of operator snapshots with the deletion of bodies.
 
 In each state it checks that every confirmed write is in the history and in the index of the current
