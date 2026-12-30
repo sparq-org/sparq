@@ -505,6 +505,23 @@ fn nested_exists_does_not_copy_the_outer_strings_at_each_level() {
     }
 }
 
+/// A group that runs once for all solutions copies their terms, if the bound allows it.
+#[test]
+fn exists_for_all_solutions_keeps_to_the_bound() {
+    use crate::exec::exists_join::DECIDED;
+    let g = graph();
+    let long = "x".repeat(101 * 1024);
+    let q = format!(
+        "ASK {{ VALUES ?i {{ 1 2 }} BIND('{long}' AS ?a) \
+         FILTER EXISTS {{ ?s ?p ?o BIND(STRLEN(?a) AS ?n) FILTER(?n > ?i) }} }}"
+    );
+    for (max, at_once) in [(250, None), (350, Some(0)), (450, Some(1))] {
+        DECIDED.set(0);
+        let answer = with_bound(max * 1024, || crate::ask(&g, &q));
+        assert_eq!(answer.ok().map(|_| DECIDED.get()), at_once, "{max}");
+    }
+}
+
 /// An expression inside EXISTS shares a long outer term too, with the same answer.
 #[test]
 fn a_captured_long_string_is_shared_by_its_uses() {

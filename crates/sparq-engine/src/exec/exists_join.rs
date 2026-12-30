@@ -79,6 +79,8 @@ pub(super) fn try_filter(
         || budget::working_set_limited()
         || budget::evaluation_capacity_active()
         || budget::canonical_answers()
+        // The groups may copy the computed terms of the outer solutions.
+        || !local.strings.can_double()
         || !all_expr(expr, &mut Repeatable)
     {
         return Ok(false);
