@@ -1,15 +1,14 @@
 {
  "pr": 7992,
- "sha": "60ac317ef7b9b1b322f55f36382852b1a25cb77b",
+ "sha": "d16267ff8665a5bb67d99cb981ef00fd54537b88",
  "title": "test(substrate): prove that the merge join misses no match",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
  "joined": "2026-12-30T01:12:26.149590+00:00",
- "hold_from": "2026-12-30T17:08:54.986077+00:00",
+ "hold_from": "2026-12-30T17:43:39.852777+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
