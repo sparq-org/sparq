@@ -27,6 +27,7 @@
 // never enters the main page bundle, mirroring the lean-wasm REPL loader.
 
 import ageOperandEnc from "@/data/zk-age-operand-enc.generated.json";
+import { ageClaimInputs } from "@/lib/age-claim";
 
 /** Field encodings of `"<age>"^^xsd:integer`: the `operand_enc` public input that binds
  *  the age to the committed credential. The native encoder writes the file
@@ -39,8 +40,6 @@ const AGE_OPERAND_ENC: Record<string, string> = ageOperandEnc;
 export const PROVABLE_AGES = Object.keys(AGE_OPERAND_ENC)
   .map(Number)
   .sort((a, b) => a - b);
-
-export const AGE_THRESHOLD = 25;
 
 /**
  * [OPUS-4.8] sq-8dx2 — the fallback "captured ProofManifest + live in-tab verify".
@@ -90,8 +89,6 @@ export interface VerifyResult {
 }
 
 export interface ProofResult {
-  /** The disclosed eligibility verdict. */
-  eligible: boolean;
   /** The proof bytes. This demo path does not keep the compared age confidential. */
   proofByteLength: number;
   /** The public inputs the verifier sees. */
@@ -265,42 +262,26 @@ function maxThreads(): number {
   return Math.min(navigator.hardwareConcurrency || 1, 8);
 }
 
-/** Two ASCII decimal digit-bytes of a 2-digit age (the witness). */
-function ageDigits(age: number): string[] {
-  const s = String(age).padStart(2, "0");
-  return [String(s.charCodeAt(0)), String(s.charCodeAt(1))];
-}
-
 /**
  * Generate AND verify a real UltraHonk proof that the holder's age
  * satisfies `age ≥ 25`, entirely in the browser. Throws if `age` is not one of
  * {@link PROVABLE_AGES}. For an under-age value the circuit is unsatisfiable, so
- * `execute` throws — which is the honest "you cannot forge eligibility" outcome.
+ * `execute` throws an error that `isFalseClaim` recognises.
  */
 export async function proveAgeEligibility(age: number): Promise<ProofResult> {
   const operandEnc = AGE_OPERAND_ENC[age];
   if (!operandEnc) {
     throw new Error(`no committed operand_enc fixture for age ${age}`);
   }
-  const eligible = age >= AGE_THRESHOLD;
 
   // Reuse the shared, pre-warmed prover context (dynamic imports + circuit fetch +
   // instantiated UltraHonk backend). If pre-warm has not finished, this awaits the
   // same in-flight promise — never a second cold start.
   const { Noir, backend, circuit, threads } = await loadProver();
 
-  const inputs = {
-    challenge: "0x1", // per-presentation verifier nonce (fixed here for the demo)
-    operand_enc: operandEnc,
-    op: "3", // OP_GE
-    bound: String(AGE_THRESHOLD),
-    expected: eligible,
-    digits: ageDigits(age), // witness: the exact age
-  };
-
   const noir = new Noir(circuit);
   // For an under-age claim the verdict assertion fails here: no proof possible.
-  const { witness } = await noir.execute(inputs);
+  const { witness } = await noir.execute(ageClaimInputs(age, operandEnc));
 
   const t0 = performance.now();
   const proof = await backend.generateProof(witness, PROOF_OPTIONS);
@@ -313,7 +294,6 @@ export async function proveAgeEligibility(age: number): Promise<ProofResult> {
   const verifyMs = performance.now() - t1;
 
   return {
-    eligible,
     proofByteLength: proof.proof.length,
     publicInputs: proof.publicInputs,
     verified,
