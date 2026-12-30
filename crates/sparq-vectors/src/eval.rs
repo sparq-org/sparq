@@ -1560,10 +1560,7 @@ pub fn run_arms(
             let mut learn: Vec<[Id; 3]> = held_out.asserted_train.iter_ids().collect();
             learn.extend(axioms);
             let graph = materialise_closure(dict.clone(), learn, cfg.profile).graph;
-            let mut constraints = TypeConstraints::mine(&graph);
-            constraints.take_signatures(&graph, &signatures, &held_out.closed_train, |p| {
-                !held_out.splits.schema_preds.contains(&p)
-            });
+            let constraints = constraints_of_arm(&graph, &signatures, &held_out);
             let (model, _) = train(&graph, &constraints, tcfg);
             let mask = UfoMask::build(&graph, cfg.gufo_ns);
             let measure = |mask| evaluate(&model, &held_out.splits, cfg.long_tail_threshold, mask).0;
@@ -1576,6 +1573,15 @@ pub fn run_arms(
         }
     }
     Ok(runs)
+}
+
+/// The types of `graph`, with the domains and ranges that the graph without an overlay has.
+fn constraints_of_arm(graph: &Graph, own: &TypeConstraints, held_out: &HeldOut) -> TypeConstraints {
+    let mut constraints = TypeConstraints::mine(graph);
+    constraints.take_signatures(graph, own, &held_out.closed_train, |p| {
+        !held_out.splits.schema_preds.contains(&p)
+    });
+    constraints
 }
 
 /// The class axioms of a Turtle document, with their terms added to `dict`.
@@ -2340,6 +2346,23 @@ mod tests {
     }
 
     #[test]
+    fn the_share_ruled_out_counts_both_ends() {
+        // Tools can't own anything, and nothing is known about what can be owned.
+        let ttl = format!(
+            "{PREFIXES} ex:owns rdfs:domain ex:Worker . ex:Worker owl:disjointWith ex:Tool .\n\
+             ex:a a ex:Worker ; ex:owns ex:x . ex:b a ex:Worker ; ex:owns ex:y .\n\
+             ex:x a ex:Tool . ex:y a ex:Tool . ex:z a ex:Tool ."
+        );
+        let (dict, triples) = Graph::parse_to_triples(&ttl, "turtle").unwrap();
+        let mut held_out = HeldOut::new(&dict, &triples, &EvalConfig::small(0), 1);
+        let owns = |t: &&[Id; 3]| dict.term(t[1]) == iri("http://ex/owns");
+        held_out.splits.test = triples.iter().filter(owns).copied().collect();
+        let mask = UfoMask::build(&held_out.closed_train, crate::GUFO_NS);
+        let pool = held_out.splits.entities.len() as f64;
+        assert_eq!(mask.share_ruled_out(&held_out.splits), 3.0 / (2.0 * pool));
+    }
+
+    #[test]
     fn an_overlay_gives_class_axioms_and_leaves_the_negative_samples_alone() {
         let (dict, triples) = Graph::parse_to_triples(&workers_and_tools(), "turtle").unwrap();
         let mut with = dict.clone();
@@ -2348,20 +2371,17 @@ mod tests {
         assert_eq!(axioms.len(), 2);
         assert!(class_axioms("no turtle", &mut with).is_err());
 
-        let plain = materialise_closure(dict, triples.clone(), Profile::Rdfs).graph;
+        let held_out = HeldOut::new(&dict, &triples, &EvalConfig::small(0), 1);
         let all = triples.into_iter().chain(axioms).collect();
         let graph = materialise_closure(with, all, Profile::Rdfs).graph;
         let id = |s: &str| graph.id_of(&iri(s)).unwrap();
         let (knows, worker, tool) = (id("http://ex/knows"), id("http://ex/w3"), id("http://ex/t3"));
         let a = id(SCHEMA_PREDICATES[0]);
 
-        let mut constraints = TypeConstraints::mine(&graph);
         // With the common root, everything seems to fit.
-        assert!(constraints.admissible_object(knows, tool));
-        let signatures = TypeConstraints::mine(&plain);
-        constraints.take_signatures(&graph, &signatures, &plain, |p| {
-            plain.dict().term(p) != iri(SCHEMA_PREDICATES[0])
-        });
+        assert!(TypeConstraints::mine(&graph).admissible_object(knows, tool));
+        let own = TypeConstraints::mine(&held_out.closed_train);
+        let constraints = constraints_of_arm(&graph, &own, &held_out);
         assert!(constraints.admissible_object(knows, worker));
         assert!(constraints.admissible_subject(knows, worker));
         assert!(!constraints.admissible_object(knows, tool));
@@ -2382,15 +2402,19 @@ mod tests {
             "ex:Worker rdfs:subClassOf up:A , up:B . up:A owl:disjointWith up:B .",
         );
         assert!(two.starts_with("overlay 1 contradicts the graph: <http://ex/w"), "{two}");
-        // A relation whose range is no class of its objects. The closure adds the class, so this
-        // shows only in a graph that is not closed.
-        let ttl = format!(
-            "{PREFIXES} ex:a ex:p ex:b . ex:b a ex:B . ex:p rdfs:range ex:C . ex:B owl:disjointWith ex:C ."
-        );
-        let (dict, triples) = Graph::parse_to_triples(&ttl, "turtle").unwrap();
-        let graph = Graph::from_parts(dict, triples);
-        let found = UfoMask::build(&graph, crate::GUFO_NS).contradiction(&graph);
-        assert_eq!(found.as_deref(), Some("<http://ex/a> <http://ex/p> <http://ex/b>"));
+        // It names the two classes, not a triple.
+        assert!(two.contains("<http://up/") && !two.contains("#type"), "{two}");
+        // A relation whose domain or range is no class of the things at that end. The closure adds
+        // the class, so this shows only in a graph that is not closed.
+        for end in ["ex:a a ex:B . ex:p rdfs:domain", "ex:b a ex:B . ex:p rdfs:range"] {
+            let ttl = format!(
+                "{PREFIXES} ex:a ex:p ex:b . {end} ex:C . ex:B owl:disjointWith ex:C ."
+            );
+            let (dict, triples) = Graph::parse_to_triples(&ttl, "turtle").unwrap();
+            let graph = Graph::from_parts(dict, triples);
+            let found = UfoMask::build(&graph, crate::GUFO_NS).contradiction(&graph);
+            assert_eq!(found.as_deref(), Some("<http://ex/a> <http://ex/p> <http://ex/b>"));
+        }
         assert!(clash("ex:Worker rdfs:subClassOf").starts_with("overlay 1: "));
     }
 

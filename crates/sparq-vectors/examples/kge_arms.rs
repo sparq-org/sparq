@@ -212,7 +212,7 @@ mod tests {
             ":Task rdfs:subClassOf :Action . :Person rdfs:subClassOf :Agent .\n\
              :part rdfs:domain :Action .\n\
              :a a :Task ; :part :b ; :by :p ; rdfs:label \"a\" .\n\
-             :b a :Task . :c a :Crate . :f a :Feature ; :part :c . :p a :Person .",
+             :b a :Task ; :part :f . :c a :Crate . :f a :Feature ; :part :c . :p a :Person .",
             &["Task", "Crate", "Feature"],
             &[["part", "Task", "Task"], ["part", "Feature", "Crate"], ["part", "Crate", "Task"]],
         )
