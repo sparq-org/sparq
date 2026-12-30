@@ -586,8 +586,12 @@ impl Bindings {
 
 mod entry;
 pub use self::entry::*;
+#[cfg(feature = "stream-joins")]
 #[path = "stream_pipeline.rs"]
 pub(crate) mod stream_pipeline;
+#[cfg(not(feature = "stream-joins"))]
+#[path = "stream_pipeline_off.rs"]
+mod stream_pipeline;
 use self::stream_pipeline::{JoinSink, Sink};
 
 mod dispatch;
