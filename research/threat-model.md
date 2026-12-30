@@ -384,11 +384,10 @@ base dir — `crates/sparq-engine/src/update.rs`; the server never calls
 reachable.
 *RESIDUAL GAP:* the gate is a single shared secret (no per-user identity / scopes
 / TLS of its own — deliver it over TLS via a proxy, and use a real authz layer
-such as `sparq-solid` for per-user authz). With `--auth-token-read` the
-`/subscriptions` WebSocket needs the token too (`ws_auth_gate`): in the `Authorization`
-header or, for browsers, as a `bearer.<token>` subprotocol. Beads, all closed:
-**sq-zcby** (write gate), **sq-o4qf** (bind posture), **sq-cxk5** (subscriptions
-gate), **sq-ebii** (deploy-policy doc).
+such as `sparq-solid` for per-user authz), and the `/subscriptions` WebSocket
+(a read surface) is **not** gated by the token yet — **bead sq-cxk5** tracks
+gating it. Beads: **sq-zcby** (write gate, done), **sq-o4qf** (bind posture),
+**sq-cxk5** (subscriptions gate, open), **sq-ebii** (deploy-policy doc).
 
 **T-HTTP-DoS — Denial of service (request flood / pathological query).**
 *Mechanism:* expensive queries, large bodies, connection floods.
@@ -502,14 +501,19 @@ SPARQL queries of a validation.
 Ordered by severity. Every gap was mapped to a bead. "Done" means that the bead is closed; what is
 left of a row then stands under RESIDUAL.
 
+Two rows still have their old text. Row 5: with `--auth-token-read` the `/subscriptions` WebSocket needs
+the token too, in the `Authorization` header or, for browsers, as a `bearer.<token>` subprotocol
+(`ws_auth_gate`, sq-cxk5). Row 6: the policy and the 500 bodies are done (sq-ebii). RDFS and OWL-RL
+materialization still has no budget, and SHACL has one only with an opt-in feature.
+
 | # | Residual risk | Severity | Boundary | Recommendation | Bead |
 |---|---|---|---|---|---|
 | 1 | Non-UTF-8 dictionary blob → `from_utf8_unchecked` → **UB** on a hostile/corrupt store | **Critical** (UB) | B5 | Replace `from_utf8_unchecked` with checked `from_utf8`; validate `dict-offs.bin` length & every offset at open | **sq-znld** (done) |
 | 2 | mmap loader unfuzzed against hostile/truncated files (the whole B5 surface incl. dict-spill & raw-perm sortedness, plus parser-robustness) | **High** | B5 / B1 | Add a fuzz target: corrupt/truncated/hostile store + hostile RDF/SPARQL bytes → must error, never UB/panic-loop; run under `--features dict-spill` | **sq-ky2a** (done) |
 | 3 | Compressed-perm header arithmetic overflow + unchecked block offsets/varints → panic / OOB-read | **High** | B5 | `checked_mul`/`checked_add` header math; bounds-check directory offsets and varint reads | **sq-ed2i** (done) |
 | 4 | SPARQL parser stack-overflow on deeply-nested query → process abort | **High** → mitigated | B2 | Recursion-depth cap (`MAX_RECURSION_DEPTH = 128`) at the parse productions returning a clean `TooDeeplyNested` error; engine-seam + 1 MiB body-cap regression assertion; upstream the cap | **sq-v5dg** (cap, done) + **sq-1ukn** (cert assertion, done) |
-| 5 | Server auth: write surface now has a Bearer-token gate (`--auth-token`, sq-zcby) + bind-posture refusal (sq-o4qf); the read token covers `/subscriptions` (sq-cxk5); RESIDUAL — no per-user authz, `max-results` unlimited by default, no rate limit / query-complexity bound | **Medium** (was High) | B3 / B2 | Rate limit in the gateway, a `max-results` that fits the deployment; default-on versions of both remain open | **sq-zcby**, **sq-o4qf**, **sq-cxk5**, **sq-ebii** (all done) |
-| 6 | Server timeout-memory-decompression-SSRF policy and 500-error disclosure (both closed); RESIDUAL — no budget for RDFS/OWL-RL materialization, SHACL budget only with an opt-in feature | **Medium** | B3 / B1 | Add a materialization budget and turn on the validation budget where ontologies or shapes are untrusted | **sq-ebii** (done) |
+| 5 | Server auth: write surface now has a Bearer-token gate (`--auth-token`, sq-zcby) + bind-posture refusal (sq-o4qf); RESIDUAL — `/subscriptions` WS not yet token-gated, no per-user authz, `max-results` unlimited, no rate limit / query-complexity bound | **Medium** (was High) | B3 / B2 | Gate the subscriptions WS (sq-cxk5); default-on rate limit + sensible `max-results`; document gateway expectation | **sq-zcby** (write gate, done) + **sq-o4qf** (bind, done) + **sq-cxk5** (WS, new) + **sq-ebii** (exists, P2) |
+| 6 | No documented/enforced server timeout-memory-decompression-SSRF policy; minor 500-error engine-internal disclosure; reason/SHACL materialization budgets | **Medium** | B3 / B1 | Write+enforce the DoS/SSRF policy doc; redact `{:?}` algebra from 500s; add reasoning/validation budgets when exposed to untrusted input | **sq-ebii** (exists, P2) |
 | 7 | SERVICE federation had zero SSRF egress filtering with the `service` feature enabled | **Medium** → mitigated (feature off by default) | B4 | Default-deny loopback/RFC1918/link-local/metadata; config allowlist; document the sharp edge | **sq-2v6f** (done) |
 | 8 | Decompression bomb on CLI/operator ingest (the server caps the graph writes it inflates) | **Medium** | B1 | Decompression-ratio + output-size cap on the fused-decompress ingest | none open; **sq-ebii** (done) covered the server |
 
