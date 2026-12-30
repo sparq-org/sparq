@@ -347,6 +347,16 @@ class Verdicts(unittest.TestCase):
             with self.assertRaisesRegex(round2.PlanError, "too few questions"):
                 self.score()
 
+    def test_the_published_results_are_what_the_runs_give(self):
+        folder = ROOT / "bench/fo-km/round2"
+        runs = sorted(path.parent for path in folder.glob("*/gold.json"))
+        self.assertTrue(runs)
+        published = (folder / "RESULTS.md").read_text(encoding="utf-8")
+        for run in runs:
+            table, verdict = quiet(round2.score, run)[1].strip().split("\n\n")
+            self.assertIn(f"\n{table}\n", published, run.name)
+            self.assertIn(f"\n{verdict}\n", published, run.name)
+
     def test_the_checksum_covers_the_plan_the_overlays_and_the_questions(self):
         before = round2.digest()
         read = Path.read_bytes

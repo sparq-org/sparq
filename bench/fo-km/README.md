@@ -5,7 +5,7 @@
 > NOT a perf claim — the actual A/B numbers live here (the `bench/` tree), never frozen
 > into markdown.
 
-**Round 2** has eight ontologies, 34 questions and exact scoring: see [`round2/`](round2/README.md). The rest of this file describes round 1, whose results are in `RESULTS.md`.
+**Round 2** has eight ontologies, 34 questions and exact scoring: see [`round2/`](round2/README.md) and its [results](round2/RESULTS.md). The rest of this file describes round 1, whose results are in `RESULTS.md`.
 
 ## What this measures
 

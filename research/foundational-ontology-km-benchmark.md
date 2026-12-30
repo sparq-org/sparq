@@ -215,6 +215,10 @@ must add the **TH/ER/CC strata to reach ≥30 FO-exercising tasks** before any
 
 #### Metric 1 — agent NL→tool/pkg-query accuracy + real token cost (RUNNABLE ON THIS BOX)
 
+Round 2 of this metric, with eight ontologies and 34 questions, has run: no ontology helps. Its
+record, [`bench/fo-km/round2/RESULTS.md`](../bench/fo-km/round2/RESULTS.md), also says what that
+run could not show.
+
 **Machinery (already on `main`):** `bench/pkg-dogfood/` —
 `run.py` + `tokens.py` (char/token-proxy read-payload A/B, no API key needed;
 cache-discounted `effective_input = 1.0·fresh + 0.1·cache_read + 1.25·cache_write`),

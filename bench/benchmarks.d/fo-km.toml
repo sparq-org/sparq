@@ -12,7 +12,7 @@ source      = "bench/fo-km/{README.md,tasks.jsonl,build_tasks.py,validate_tasks.
 dataset     = "the shipped PKG (crates/sparq-kb PKG_ONTOLOGY + PKG_INSTANCES) plus one minimal FO-taxonomy overlay TTL per arm (bench/fo-km/overlays/, vendored in-repo); 16 stratified FO-exercising tasks (bench/fo-km/tasks.jsonl). Round 2: nine arms and 34 questions (bench/fo-km/round2/{arms,tasks}.toml), right answers computed from the graph"
 quiet_box_sensitive = false  # result-fidelity (accuracy / gold-count match), not wall-clock; closure-build cost is non-canonical
 pinning     = "tasks.jsonl + the overlay TTLs are committed; regenerate tasks via build_tasks.py"
-records_to  = "bench/fo-km/RESULTS.md (Metric 1, PR #1108); round 2 has no run yet, its plan is bench/fo-km/round2/PLAN.md; bench/fo-km/STABILITY.md (Metric 3 pilot, sq-mztg8.3 — PILOT, needs-maintainer-steer on grading protocol + N)"
+records_to  = "bench/fo-km/RESULTS.md (Metric 1, PR #1108); round 2: bench/fo-km/round2/RESULTS.md, by the rules of bench/fo-km/round2/PLAN.md; bench/fo-km/STABILITY.md (Metric 3 pilot, sq-mztg8.3 — PILOT, needs-maintainer-steer on grading protocol + N)"
 # featured = false: internal Metric-1 harness; ships the harness, not the verdict (the A/B run +
 # pre-registered kill-criteria are the orchestrator's next step). Dashboard promotion is a
 # DISPOSITION deferred to a maintainer (no perf claim; design research/foundational-ontology-km-benchmark.md §7).

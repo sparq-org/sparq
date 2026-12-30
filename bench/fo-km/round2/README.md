@@ -1,6 +1,6 @@
 # Round 2: nine arms, 34 questions, exact scoring
 
-Does an upper ontology help an agent that asks our knowledge graph? [`PLAN.md`](PLAN.md) has the arms, the rules and the verdicts, fixed before any run. There is no result yet: the sessions need a model.
+Does an upper ontology help an agent that asks our knowledge graph? [`PLAN.md`](PLAN.md) has the arms, the rules and the verdicts, fixed before any run. [`RESULTS.md`](RESULTS.md) has the result: none of the eight does.
 
 ```sh
 python3 bench/fo-km/round2/round2.py check                         # seconds, no model
@@ -14,4 +14,4 @@ python3 bench/fo-km/round2/round2.py score RUN                     # table and v
 
 `answers.jsonl` has one line for each session: `{"arm": "gist", "task": "th01", "answer": 12, "tokens": 45000}`. `collect` writes it from the transcripts, with the token count of [`analyze.py`](../analyze.py). Without transcripts, write it by hand; `tokens` may be left out.
 
-To publish a run, add `RUN` with `gold.json` and `answers.jsonl` next to this file, and the table to a `RESULTS.md`.
+To publish a run, add `RUN` with `gold.json` and `answers.jsonl` next to this file, and the table to `RESULTS.md`. A test compares the two. A changed question, overlay or plan needs a new run: `score` refuses the old one.
