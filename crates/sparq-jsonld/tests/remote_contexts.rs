@@ -318,26 +318,28 @@ fn a_known_context_takes_as_much_memory() {
 
 #[test]
 fn a_known_context_still_nests_within_the_recursion_limit() {
-    let (web, url) = (Web::default(), "http://deep.example/context");
-    // Its scoped contexts nest eleven levels deep.
-    let context = (0..10).fold(r#"{"p":"http://ex/p"}"#.to_string(), |inner, _| {
-        format!(r#"{{"p":"http://ex/p","s":{{"@id":"http://ex/s","@context":{inner}}}}}"#)
-    });
-    let nested = |levels: usize| {
-        let inner = format!(r#"{{"@context":"{url}","p":1}}"#);
-        Json::parse(&(0..levels).fold(inner, |doc, _| format!(r#"{{"http://ex/n":{doc}}}"#))).unwrap()
+    let (web, url) = (Web::default(), |links: usize| format!("http://deep.example/{links}"));
+    // Each term depends on the next one. That nearly fills the limit, and a few links do the rest.
+    let terms: Vec<_> = (100..226).map(|i| format!(r#""t{i}":"t{}""#, i + 1)).collect();
+    let context = format!(r#"{{{},"t226":"http://ex/p"}}"#, terms.join(","));
+    // Fewer links than contexts are kept.
+    for links in 1..15 {
+        web.put(&url(links), &format!(r#"{{"@context":"{}"}}"#, url(links - 1)));
+    }
+    let outcome = |links| {
+        let doc = Json::parse(&format!(r#"{{"@context":"{}","t100":1}}"#, url(links))).unwrap();
+        expand(&doc, &JsonLdOptions::default(), &web).map_err(|e| e.to_string())
     };
-    let outcome = |levels| expand(&nested(levels), &JsonLdOptions::default(), &web).map_err(|e| e.to_string());
     let (mut passed, mut failed) = (0, 0);
-    for levels in 50..120 {
-        web.put(url, &unread(&format!(r#"{{"@context":{context}}}"#)));
-        let first = outcome(levels);
-        // What a document with less nesting left does not fit further inside.
+    for links in 0..15 {
+        web.put(&url(0), &unread(&format!(r#"{{"@context":{context}}}"#)));
+        let first = outcome(links);
+        // The result kept for a document that names the context itself may not fit behind links.
         outcome(0).unwrap();
-        assert_eq!(first, outcome(levels), "{levels}");
+        assert_eq!(first, outcome(links), "{links}");
         *if first.is_ok() { &mut passed } else { &mut failed } += 1;
     }
-    assert!(passed > 5 && failed > 5, "{passed} passed, {failed} failed");
+    assert!(passed > 3 && failed > 3, "{passed} passed, {failed} failed");
 }
 
 #[test]
