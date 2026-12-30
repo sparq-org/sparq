@@ -394,6 +394,11 @@ impl fmt::Debug for NatsOptions {
 /// watermark meaningful. Server-initiated `PING`s are answered while waiting; a `-ERR` line
 /// becomes [`SinkError::Broker`].
 ///
+/// **One error ends the connection.** After a timeout or a `-ERR` it is unknown what the server
+/// has read, and a late `PONG` would confirm messages it never saw. So the sink sends nothing
+/// more and every later call fails. Connect again and put the new sink in the relay's place
+/// ([`BrokerRelay::sink_mut`]); the next pump sends the unconfirmed records again.
+///
 /// **Core NATS, not JetStream:** a published message is not persisted by the broker, so
 /// delivery is only as durable as the subscriber that is listening. The durable, replayable
 /// copy is the [`change_stream`](crate::change_stream) log this relay reads from — that is the
@@ -404,6 +409,8 @@ pub struct NatsSink<S: Read + Write> {
     io: BufReader<S>,
     /// Messages written but not yet confirmed by a `PING`/`PONG` round-trip.
     pending: usize,
+    /// An exchange with the server did not end well: nothing more may be sent.
+    failed: bool,
 }
 
 // Hand-written so a sink over a non-`Debug` transport is still `Debug` (and so no part of the
@@ -439,6 +446,7 @@ impl<S: Read + Write> NatsSink<S> {
         let mut sink = NatsSink {
             io: BufReader::new(stream),
             pending: 0,
+            failed: false,
         };
         let greeting = sink.read_line()?;
         if !greeting.starts_with("INFO") {
@@ -470,6 +478,22 @@ impl<S: Read + Write> NatsSink<S> {
     /// The underlying byte stream (diagnostics; the sink keeps owning it).
     pub fn stream(&self) -> &S {
         self.io.get_ref()
+    }
+
+    /// Runs one exchange with the server, unless an earlier one failed.
+    fn exchange(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<(), SinkError>,
+    ) -> Result<(), SinkError> {
+        if self.failed {
+            return Err(SinkError::Protocol(
+                "an earlier exchange on this NATS connection failed; connect again".to_string(),
+            ));
+        }
+        self.failed = true;
+        run(self)?;
+        self.failed = false;
+        Ok(())
     }
 
     fn write_frame(&mut self, bytes: &[u8]) -> Result<(), SinkError> {
@@ -524,20 +548,24 @@ impl<S: Read + Write> ChangeSink for NatsSink<S> {
     fn deliver(&mut self, message: &BrokerMessage) -> Result<(), SinkError> {
         validate_nats_subject(&message.subject)?;
         let header = format!("PUB {} {}\r\n", message.subject, message.payload.len());
-        self.write_frame(header.as_bytes())?;
-        self.write_frame(&message.payload)?;
-        self.write_frame(b"\r\n")?;
+        self.exchange(|sink| {
+            sink.write_frame(header.as_bytes())?;
+            sink.write_frame(&message.payload)?;
+            sink.write_frame(b"\r\n")
+        })?;
         self.pending += 1;
         Ok(())
     }
 
     fn flush(&mut self) -> Result<(), SinkError> {
-        if self.pending == 0 {
+        if self.pending == 0 && !self.failed {
             return Ok(());
         }
-        self.write_frame(b"PING\r\n")?;
-        self.io.get_mut().flush()?;
-        self.await_pong()?;
+        self.exchange(|sink| {
+            sink.write_frame(b"PING\r\n")?;
+            sink.io.get_mut().flush()?;
+            sink.await_pong()
+        })?;
         self.pending = 0;
         Ok(())
     }
@@ -1516,5 +1544,98 @@ mod tests {
             let written = String::from_utf8_lossy(&sink.stream().writes).to_string();
             assert!(!written.contains("PUB"), "nothing was written: {}", written);
         }
+    }
+
+    /// A connection that takes `room` more bytes, and whose reads can time out in between.
+    struct FlakyIo {
+        reads: std::collections::VecDeque<Option<&'static str>>,
+        writes: Vec<u8>,
+        room: usize,
+    }
+
+    impl Read for FlakyIo {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.reads.pop_front() {
+                Some(Some(line)) => {
+                    buf[..line.len()].copy_from_slice(line.as_bytes());
+                    Ok(line.len())
+                }
+                Some(None) => Err(io::ErrorKind::TimedOut.into()),
+                None => Ok(0),
+            }
+        }
+    }
+
+    impl Write for FlakyIo {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.room);
+            if n == 0 {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.room -= n;
+            self.writes.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn flaky_sink(replies: &[Option<&'static str>]) -> NatsSink<FlakyIo> {
+        let greeting = [Some("INFO {}\r\n"), Some("PONG\r\n")];
+        let io = FlakyIo {
+            reads: greeting.iter().chain(replies).copied().collect(),
+            writes: Vec::new(),
+            room: usize::MAX,
+        };
+        NatsSink::handshake(io, &NatsOptions::default()).expect("handshake")
+    }
+
+    /// A `PONG` that comes too late, or after an error, answers an older `PING`. It must not
+    /// confirm what was sent after that.
+    #[test]
+    fn nats_sink_does_not_take_a_late_pong_for_a_new_flush() {
+        for first_reply in [None, Some("-ERR 'Permissions Violation'\r\n")] {
+            let mut sink = flaky_sink(&[first_reply, Some("PONG\r\n")]);
+            sink.deliver(&message("{}")).expect("publish");
+            sink.flush().expect_err("no answer");
+            let sent = sink.stream().writes.len();
+            sink.deliver(&message("{}")).expect_err("the connection is unusable");
+            sink.flush().expect_err("and stays so");
+            assert_eq!(sink.stream().writes.len(), sent, "nothing more is sent");
+        }
+    }
+
+    /// A message that went out only in part would swallow the next one as its payload.
+    #[test]
+    fn nats_sink_sends_nothing_after_a_partial_message() {
+        for room in 0.."PUB sparq.changes 2\r\n{}\r\n".len() {
+            let mut sink = flaky_sink(&[Some("PONG\r\n")]);
+            sink.io.get_mut().room = room;
+            sink.deliver(&message("{}")).expect_err("no room");
+            sink.io.get_mut().room = usize::MAX;
+            let sent = sink.stream().writes.len();
+            sink.deliver(&message("{}")).expect_err("the connection is unusable");
+            sink.flush().expect_err("and stays so");
+            assert_eq!(sink.stream().writes.len(), sent, "nothing more is sent");
+        }
+    }
+
+    /// Without anything to confirm, a flush sends nothing. A refused subject sends nothing
+    /// either, so the connection stays usable.
+    #[test]
+    fn nats_sink_flushes_only_what_it_sent() {
+        let mut sink = flaky_sink(&[Some("PONG\r\n")]);
+        let sent = sink.stream().writes.len();
+        sink.flush().expect("nothing to confirm");
+        let mut refused = message("{}");
+        refused.subject = "a b".to_string();
+        sink.deliver(&refused).expect_err("refused");
+        assert_eq!(sink.stream().writes.len(), sent);
+        sink.deliver(&message("{}")).expect("publish");
+        sink.flush().expect("flush");
+        sink.flush().expect("nothing left to confirm");
+        assert!(sink.stream().writes.ends_with(b"{}\r\nPING\r\n"));
     }
 }
