@@ -691,6 +691,10 @@ mod capped_prefix;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod capped_prefix_tests;
 #[cfg(not(target_arch = "wasm32"))]
+mod capped_union;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod capped_union_tests;
+#[cfg(not(target_arch = "wasm32"))]
 mod exists_join;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod exists_join_tests;

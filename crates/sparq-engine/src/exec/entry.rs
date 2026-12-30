@@ -231,8 +231,11 @@ fn deadline_keeps_single_pattern_scans_and_ask_probes() {
            { ?x :member ?s, ?o . ?o a ?t FILTER(?o != ?s) } UNION
            { ?x :member ?s, ?o . ?o :p ?v FILTER(?o != ?s) } }",
     );
-    assert!(crate::ask_prepared_with_budget(&g, &union, &deadline).unwrap());
+    let ask = || crate::ask_prepared_with_budget(&g, &union, &deadline).unwrap();
+    assert!(ask());
     assert!(filter_probe::ROOT_CHECKED.take());
+    BGP_PREPARATIONS.set(0);
+    assert!(capped_union::without(ask));
     assert_eq!(BGP_PREPARATIONS.take(), 3, "prefix and both arms");
 }
 

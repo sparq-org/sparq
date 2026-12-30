@@ -255,12 +255,14 @@ impl<'a> Arm<'a> {
     }
 }
 
+/// The solutions of the UNION for the one key, or some of them if `ask` is the whole pattern
+/// of an ASK.
 fn try_union(
     graph: &Graph,
-    local: &LocalVocab,
+    local: &mut LocalVocab,
     union: &GraphPattern,
     seed: (&Variable, Id),
-    ask: bool,
+    ask: Option<&GraphPattern>,
 ) -> Result<Option<Bindings>, String> {
     let GraphPattern::Union { left, right } = union else {
         return Ok(None);
@@ -279,7 +281,7 @@ fn try_union(
     }
     let mut sub = FxHashMap::default();
     sub.insert(var.clone(), iri);
-    let probe = ask && !graph.store().is_compressed();
+    let probe = ask.is_some() && !graph.store().is_compressed();
     let Some(mut l) = Arm::prepare(graph, left, seed, &sub, probe)? else {
         return Ok(None);
     };
@@ -297,6 +299,12 @@ fn try_union(
             if remaining == 0 {
                 break;
             }
+        }
+    }
+    if let Some(p) = ask {
+        // Its solutions have the key too, so they fit the prefix.
+        if let Some(b) = capped_union::try_arms(graph, local, p, 1)? {
+            return Ok(Some(b));
         }
     }
     let (Some(lt), Some(rt)) = (l.plan(graph), r.plan(graph)) else {
@@ -383,7 +391,7 @@ pub(super) fn try_root(
     // The prefix is one row with one variable, certain in both arms.
     // No grouping or reconstruction of the left partition is needed.
     let seed = (key, prefix.rows[0][0]);
-    let joined = if let Some(child) = try_union(graph, local, right, seed, ask)? {
+    let joined = if let Some(child) = try_union(graph, local, right, seed, ask.then_some(inner))? {
         budget::check_with_width(child.rows.len(), child.vars.len())?;
         sip::record(child.rows.len(), 1);
         join_bindings(prefix, child)

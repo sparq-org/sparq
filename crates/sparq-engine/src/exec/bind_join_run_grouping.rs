@@ -615,9 +615,16 @@ fn check_join_budget(g: &Graph, query: &str, rows: usize, width: usize, cap: usi
                 limit.max_bytes = max_bytes;
                 take_observed();
                 budget::RESTARTS.set(0);
-                let err = run(&limit).unwrap_err();
+                let result = run(&limit);
+                // With LIMIT, a few rows go through the join first and can be enough.
+                if query.ends_with("LIMIT 1") && result.as_ref().is_ok_and(|b| b.len() == 1) {
+                    continue;
+                }
+                let err = result.unwrap_err();
                 assert_eq!(err, format!("query budget exceeded ({cause})"));
-                assert_eq!(take_observed().1, scans * (1 + budget::RESTARTS.take()));
+                if !query.ends_with("LIMIT 1") {
+                    assert_eq!(take_observed().1, scans * (1 + budget::RESTARTS.take()));
+                }
             }
         }
     });

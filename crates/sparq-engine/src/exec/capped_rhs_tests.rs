@@ -10,7 +10,7 @@ thread_local! {
 
 // Observe the actual branch, scan closure and returned metadata.
 #[derive(Debug, PartialEq, Eq)]
-struct Step {
+pub(super) struct Step {
     start: usize,
     pattern: usize,
     kernel: &'static str,
@@ -41,7 +41,7 @@ pub(super) fn step(
     });
 }
 
-fn trace<T>(f: impl FnOnce() -> T) -> (T, Vec<Step>) {
+pub(super) fn trace<T>(f: impl FnOnce() -> T) -> (T, Vec<Step>) {
     STEPS.with_borrow_mut(|steps| *steps = Some(Vec::new()));
     let result = f();
     let steps = STEPS.with_borrow_mut(|steps| steps.take().unwrap());
@@ -99,10 +99,12 @@ fn capped_rhs_changing_sort_mixed_kernels_preserves_full_bag() {
         .filter(|s| s.pattern == 2)
         .map(|s| (s.start, s.requested, s.scanned, s.actual.as_deref()))
         .collect();
+    // One row of the first block goes ahead of the others.
     if sparq_core::store::BUILT.contains(&sparq_core::store::Perm::Pso) {
         assert_eq!(
             q,
             [
+                (0, "bind", None, false, None),
                 (0, "bind", None, false, None),
                 (1024, "merge", Some(0), true, Some("s")),
                 (65536, "bind", None, false, None)
@@ -112,6 +114,7 @@ fn capped_rhs_changing_sort_mixed_kernels_preserves_full_bag() {
             r,
             [
                 (0, None, true, Some("s")),
+                (0, None, false, Some("s")),
                 (1024, Some(0), true, Some("s")),
                 (65536, None, true, Some("s"))
             ]
@@ -123,6 +126,7 @@ fn capped_rhs_changing_sort_mixed_kernels_preserves_full_bag() {
             q,
             [
                 (0, "bind", None, false, None),
+                (0, "bind", None, false, None),
                 (1024, "hash", None, true, Some("x")),
                 (65536, "bind", None, false, None)
             ]
@@ -131,6 +135,7 @@ fn capped_rhs_changing_sort_mixed_kernels_preserves_full_bag() {
             r,
             [
                 (0, None, true, Some("x")),
+                (0, None, false, Some("x")),
                 (1024, None, false, Some("x")),
                 (65536, None, false, Some("x"))
             ]
@@ -490,7 +495,7 @@ fn capped_rhs_three_block_miss() {
     };
     // A nonempty intermediate, unlike the all-miss witness, exercises the row ceiling.
     let expansion =
-        "PREFIX : <http://ex/> ASK { ?s :p ?o . ?s :q ?other . FILTER(?o + 0 >= 0) }";
+        "PREFIX : <http://ex/> ASK { ?s :p ?o . ?s :q ?other . FILTER(?o + 0 < 0) }";
     assert!(
         crate::ask_with_budget(&graph, expansion, &row_limited)
             .unwrap_err()
@@ -824,12 +829,13 @@ fn capped_rhs_later_block_extends_the_plan_and_preserves_projected_duplicates() 
     take_work();
     let (limited, steps) = trace(|| crate::query(&graph, &format!("{query} LIMIT 3000")).unwrap());
     assert_eq!(bag(&limited), bag(&full));
-    assert_eq!(take_work(), [1, 2, 2, 0, 2, 0, 0]);
+    // The last step looks up one key first, then 8, and then scans for all others.
+    assert_eq!(take_work(), [1, 2, 2, 2, 2, 0, 0]);
     assert_eq!(
         steps
             .iter()
             .map(|s| (s.start, s.pattern))
             .collect::<Vec<_>>(),
-        [(0, 1), (1024, 1), (1024, 2)]
+        [(0, 1), (1024, 1), (1024, 2), (1024, 2), (1024, 2)]
     );
 }

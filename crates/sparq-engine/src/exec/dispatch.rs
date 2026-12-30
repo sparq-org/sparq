@@ -1484,7 +1484,8 @@ pub(super) fn try_capped(
                 return Ok(Some(b));
             }
             // Multi-pattern (or residual-FILTER) conjunctive shape: the block-driven
-            // capped join chain.
+            // capped join chain. A join or OPTIONAL above can reject its first rows.
+            let cap = if matches!(usage, CapUse::Slice) { cap } else { cap.max(CAPPED_SEED_BLOCK) };
             if !bgp_uses_binary(&patterns) || !extract_quoted_constraints(&patterns).1.is_empty() {
                 return Ok(None); // Cycles and triple-term decomposition need a different plan.
             }
@@ -1530,6 +1531,12 @@ pub(super) fn try_capped(
             Ok(Some(union_bindings(l, r)))
         }
         GraphPattern::Join { left, right } => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if sink.is_none() {
+                if let Some(b) = capped_union::try_arms(graph, local, inner, cap)? {
+                    return Ok(Some(b));
+                }
+            }
             let probe = match usage {
                 CapUse::Slice => CapUse::JoinProbe,
                 other => other,
@@ -1673,6 +1680,9 @@ pub(super) fn try_capped(
         // A large slice is better streamed.
         #[cfg(not(target_arch = "wasm32"))]
         GraphPattern::Filter { inner: input, expr } if sink.is_none() => {
+            if let Some(b) = capped_union::try_arms(graph, local, inner, cap)? {
+                return Ok(Some(b));
+            }
             capped_prefix::try_prefix(graph, local, inner, input, cap, |local, b| {
                 filter_solutions(graph, local, input, b, expr)
             })
@@ -1755,6 +1765,11 @@ pub(super) const CAPPED_SEED_BLOCK_2: usize = 65_536;
 /// `CAPPED_SEED_BLOCK_2`, then the remainder), applying the residual FILTERs per
 /// block and stopping as soon as `cap` fully-FILTERed rows exist.
 ///
+/// Each row of a block can have many matches in every step. So one row of a table goes to
+/// the end of the chain first, then 8, 64 and more, always from the last table that has rows
+/// left. This holds for steps that look up keys in an index. If a few thousand rows were not
+/// enough, the rest takes one pass, in which each other step scans its pattern once.
+///
 /// SOUNDNESS. Every chain step is per-seed-row local — a join (bind / merge / hash /
 /// cross) or a row-wise FILTER over a seed subset yields exactly the full result's
 /// rows that originate from that subset — so the blocks are disjoint, their
@@ -1776,15 +1791,45 @@ pub(super) fn eval_bgp_binary_capped(
     prepared: Vec<Prepared>,
     sink: Option<&mut Sink>,
 ) -> Result<Bindings, String> {
+    Ok(capped_chain(graph, local, patterns, filters, cap, prepared, ChainUse::All(sink))?.0)
+}
+
+/// How far a chain of joins goes for its first results.
+pub(super) enum ChainUse<'a, 's> {
+    /// To the end.
+    All(Option<&'a mut Sink<'s>>),
+    /// It gives up where a step has to scan more rows than this, or join more than a few
+    /// thousand rows.
+    #[cfg(not(target_arch = "wasm32"))]
+    FirstRows(usize),
+}
+
+/// [`eval_bgp_binary_capped`] for either use. The flag is false if the chain gave up before
+/// it had `cap` rows.
+pub(super) fn capped_chain(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    patterns: &[TriplePattern],
+    filters: &[Expression],
+    cap: usize,
+    prepared: Vec<Prepared>,
+    usage: ChainUse,
+) -> Result<(Bindings, bool), String> {
+    let (sink, longest_scan) = match usage {
+        ChainUse::All(sink) => (sink, None::<usize>),
+        #[cfg(not(target_arch = "wasm32"))]
+        ChainUse::FirstRows(longest_scan) => (None, Some(longest_scan)),
+    };
+    let first_rows = longest_scan.is_some();
     let (pat_filters, residual) = split_sargable(graph, patterns, filters);
     let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
     if prepared.iter().any(|p| p.unsatisfiable) {
-        return Ok(Bindings::unsorted(collect_vars(patterns), vec![]));
+        return Ok((Bindings::unsorted(collect_vars(patterns), vec![]), true));
     }
     if cap == 0 {
         // Zero rows requested: an empty partial answer is valid under the contract
         // (`|result| >= cap` — the caller's slice truncates to nothing either way).
-        return Ok(Bindings::unsorted(collect_vars(patterns), vec![]));
+        return Ok((Bindings::unsorted(collect_vars(patterns), vec![]), true));
     }
     let seed = goo_seed(&prepared);
     let seed_sort_col = goo_seed_sort(&prepared, seed, pfilter(seed).map(|(c, _)| c));
@@ -1800,7 +1845,7 @@ pub(super) fn eval_bgp_binary_capped(
             None,
         )
     };
-    // Often the first block is enough. The whole scan starts with the same rows.
+    // Often the first blocks are enough. A longer scan starts with the same rows.
     #[cfg(not(target_arch = "wasm32"))]
     let bytes = budget::byte_savepoint();
     let mut seed_all = scan_seed(Some(CAPPED_SEED_BLOCK));
@@ -1824,11 +1869,24 @@ pub(super) fn eval_bgp_binary_capped(
     let mut output = sink.map(|s| JoinSink::new(s, graph, local, patterns, &residual));
     let mut acc: Option<Bindings> = None;
     let mut start = 0usize;
-    while start < seed_all.rows.len() || unread {
+    // The same for every `cap`, so that the pages of LIMIT with OFFSET fit together.
+    // Under a capacity limit, a result past `cap` can fail the query. Which ones do must not change.
+    let mut width = if budget::evaluation_capacity_active() { usize::MAX } else { 1 };
+    // Rows that wait for a step, and how many of them went through it. The last ones
+    // are the furthest in the chain.
+    let mut waiting: Vec<(usize, Bindings, usize)> = Vec::new();
+    let mut complete = true;
+    'blocks: while start < seed_all.rows.len() || unread {
+        if first_rows && start > 0 {
+            complete = false;
+            break;
+        }
         if start > 0 && std::mem::take(&mut unread) {
             #[cfg(not(target_arch = "wasm32"))]
             budget::restore_bytes(bytes);
-            seed_all = scan_seed(None);
+            let limit = (start == CAPPED_SEED_BLOCK).then_some(CAPPED_SEED_BLOCK_2);
+            seed_all = scan_seed(limit);
+            unread = limit == Some(seed_all.rows.len());
             if start == seed_all.rows.len() {
                 break;
             }
@@ -1844,132 +1902,167 @@ pub(super) fn eval_bgp_binary_capped(
         };
         // One seed slice through the whole chain. A contiguous slice of a sorted
         // scan stays sorted, so merge-join eligibility is preserved.
-        let mut result = Bindings::new(
+        let block = Bindings::new(
             seed_all.vars.clone(),
             seed_all.rows[start..end].to_vec(),
             seed_all.sorted_by.clone(),
         );
-        for step in 1..prepared.len() {
-            if step == order.len() {
-                let prev = order[step - 1];
-                done[prev] = true;
-                cs_ctx.note_done(prev);
-                record_pattern_ndv(graph, &prepared, prev, cur_card, &mut var_ndv, &cs_ctx);
-                let (i, card, _) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
-                #[cfg(test)]
-                capped_rhs_tests::observe(4);
-                cur_card = card;
-                order.push(i);
+        waiting.push((1, block, 0));
+        while !waiting.is_empty() {
+            let found = acc.as_ref().is_some_and(|b| !b.rows.is_empty());
+            if first_rows && (width == usize::MAX || width >= CAPPED_SEED_BLOCK && !found) {
+                complete = false;
+                break 'blocks;
             }
-            let i = order[step];
-            let last = output.as_mut().filter(|s| {
-                step + 1 == prepared.len() && s.admits_estimate(cur_card as usize)
-            });
-            // Same step selection as `eval_bgp_binary`: bind-join when the running
-            // block is much smaller than the pattern; else merge / hash / cross.
-            let connecting: Vec<Variable> =
-                result.vars.iter().filter(|v| prepared[i].var_pos(v).is_some()).cloned().collect();
-            if connecting.len() == 1
-                && distinct_pattern_vars(&prepared[i].pos_vars)
-                && prepared[i].prefer_bind(result.rows.len())
-            {
-                let jv = &connecting[0];
-                let rk = result.col(jv).unwrap();
-                let pp = prepared[i].var_pos(jv).unwrap();
-                #[cfg(test)]
-                capped_rhs_tests::observe(3);
-                #[cfg(test)]
-                capped_rhs_tests::step(start, i, "bind", None, false, None);
-                result = bind_join_to(
-                    (graph, graph.store()), result, &prepared[i].id_pat, &prepared[i].pos_vars,
-                    (rk, pp), pfilter(i), last,
-                )?;
-            } else {
-                let filt = pfilter(i);
-                let merge_var = result.sorted_by.clone().filter(|sv| prepared[i].var_pos(sv).is_some());
-                let scan_sort = filt.map(|(c, _)| c).or_else(|| merge_var.as_ref().map(|jv| prepared[i].var_pos(jv).unwrap()));
-                let mut uncached = None;
-                let mut spare_slot = None;
-                let slot = rhs_cache.get_mut(i).unwrap_or(&mut spare_slot);
-                #[cfg(test)]
-                let mut scanned = false;
-                let (rhs, index) = capped_rhs(slot, &mut rhs_remaining, &mut uncached, scan_sort, || {
+            // Once all rows are wanted, those of the later steps join in when their step comes.
+            let last_pass = width == usize::MAX;
+            let at = if last_pass { 0 } else { waiting.len() - 1 };
+            let (next, mut result, mut read) = waiting.remove(at);
+            let mut long_scan = false;
+            for step in next..prepared.len() {
+                if step == order.len() {
+                    let prev = order[step - 1];
+                    done[prev] = true;
+                    cs_ctx.note_done(prev);
+                    record_pattern_ndv(graph, &prepared, prev, cur_card, &mut var_ndv, &cs_ctx);
+                    let (i, card, _) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
                     #[cfg(test)]
-                    {
-                        capped_rhs_tests::observe(2);
-                        scanned = true;
-                    }
-                    scan_to_bindings(
-                        graph,
-                        &prepared[i].id_pat,
-                        &prepared[i].pos_vars,
-                        scan_sort,
-                        filt,
-                        None,
-                        #[cfg(feature = "semijoin-bitmap")]
-                        None,
-                    )
-                });
-                if let Some(jv) = merge_var.filter(|jv| rhs.sorted_by.as_ref() == Some(jv)) {
-                    #[cfg(test)]
-                    capped_rhs_tests::step(start, i, "merge", scan_sort, scanned, rhs.sorted_by.as_ref());
-                    result = merge_join_to(&result, rhs, &jv, last);
-                } else if !connecting.is_empty() {
-                    #[cfg(test)]
-                    capped_rhs_tests::step(start, i, "hash", scan_sort, scanned, rhs.sorted_by.as_ref());
-                    result = capped_hash_join_to(
-                        &result, rhs, index, &mut rhs_remaining, unread || end < seed_all.rows.len(), last,
-                    );
-                } else {
-                    #[cfg(test)]
-                    capped_rhs_tests::step(start, i, "cross", scan_sort, scanned, rhs.sorted_by.as_ref());
-                    result = cross_product_ref(&result, rhs);
+                    capped_rhs_tests::observe(4);
+                    cur_card = card;
+                    order.push(i);
                 }
-                // As in eval_bgp_binary, charge the completed join before
-                // residual filters can shrink this block to the requested cap.
-                budget::check_with_width(result.rows.len(), result.vars.len())?;
+                if last_pass && step > next && waiting.first().is_some_and(|w| w.0 == step && w.1.vars == result.vars) {
+                    let (_, mut rest, read) = waiting.remove(0);
+                    rest.rows.drain(..read);
+                    rest.rows.append(&mut result.rows);
+                    result = Bindings::unsorted(result.vars, rest.rows);
+                }
+                let i = order[step];
+                let last = output.as_mut().filter(|s| {
+                    step + 1 == prepared.len() && s.admits_estimate(cur_card as usize)
+                });
+                // Same step selection as `eval_bgp_binary`: bind-join when the running
+                // block is much smaller than the pattern; else merge / hash / cross.
+                let connecting: Vec<Variable> =
+                    result.vars.iter().filter(|v| prepared[i].var_pos(v).is_some()).cloned().collect();
+                let bind = |rows| {
+                    connecting.len() == 1
+                        && distinct_pattern_vars(&prepared[i].pos_vars)
+                        && prepared[i].prefer_bind(rows)
+                };
+                // Index lookups for some of the rows are enough if they lead to `cap` results.
+                // They must be few of them, because a join of all rows takes less time for each.
+                if (result.rows.len() - read) / 8 >= width && bind(width) {
+                    let rows = result.rows[read..read + width].to_vec();
+                    let part = Bindings::new(result.vars.clone(), rows, result.sorted_by.clone());
+                    waiting.push((step, std::mem::replace(&mut result, part), read + width));
+                } else if read > 0 {
+                    result.rows.drain(..read);
+                }
+                read = 0;
+                if bind(result.rows.len()) {
+                    let jv = &connecting[0];
+                    let rk = result.col(jv).unwrap();
+                    let pp = prepared[i].var_pos(jv).unwrap();
+                    #[cfg(test)]
+                    capped_rhs_tests::observe(3);
+                    #[cfg(test)]
+                    capped_rhs_tests::step(start, i, "bind", None, false, None);
+                    result = bind_join_to(
+                        (graph, graph.store()), result, &prepared[i].id_pat, &prepared[i].pos_vars,
+                        (rk, pp), pfilter(i), last,
+                    )?;
+                } else if longest_scan.is_some_and(|n| connecting.is_empty() || prepared[i].est > n) {
+                    complete = false;
+                    break 'blocks;
+                } else {
+                    let filt = pfilter(i);
+                    let merge_var = result.sorted_by.clone().filter(|sv| prepared[i].var_pos(sv).is_some());
+                    let scan_sort = filt.map(|(c, _)| c).or_else(|| merge_var.as_ref().map(|jv| prepared[i].var_pos(jv).unwrap()));
+                    let mut uncached = None;
+                    let mut spare_slot = None;
+                    let slot = rhs_cache.get_mut(i).unwrap_or(&mut spare_slot);
+                    #[cfg(test)]
+                    let mut scanned = false;
+                    let (rhs, index) = capped_rhs(slot, &mut rhs_remaining, &mut uncached, scan_sort, || {
+                        #[cfg(test)]
+                        {
+                            capped_rhs_tests::observe(2);
+                            scanned = true;
+                        }
+                        scan_to_bindings(
+                            graph,
+                            &prepared[i].id_pat,
+                            &prepared[i].pos_vars,
+                            scan_sort,
+                            filt,
+                            None,
+                            #[cfg(feature = "semijoin-bitmap")]
+                            None,
+                        )
+                    });
+                    long_scan |= rhs.rows.len() / 8 > result.rows.len();
+                    if let Some(jv) = merge_var.filter(|jv| rhs.sorted_by.as_ref() == Some(jv)) {
+                        #[cfg(test)]
+                        capped_rhs_tests::step(start, i, "merge", scan_sort, scanned, rhs.sorted_by.as_ref());
+                        result = merge_join_to(&result, rhs, &jv, last);
+                    } else if !connecting.is_empty() {
+                        #[cfg(test)]
+                        capped_rhs_tests::step(start, i, "hash", scan_sort, scanned, rhs.sorted_by.as_ref());
+                        result = capped_hash_join_to(
+                            &result, rhs, index, &mut rhs_remaining, unread || end < seed_all.rows.len() || !waiting.is_empty(), last,
+                        );
+                    } else {
+                        #[cfg(test)]
+                        capped_rhs_tests::step(start, i, "cross", scan_sort, scanned, rhs.sorted_by.as_ref());
+                        result = cross_product_ref(&result, rhs);
+                    }
+                    // As in eval_bgp_binary, charge the completed join before
+                    // residual filters can shrink this block to the requested cap.
+                    budget::check_with_width(result.rows.len(), result.vars.len())?;
+                }
+                if result.rows.is_empty() {
+                    break;
+                }
             }
-            if result.rows.is_empty() {
-                break;
-            }
-        }
-        // Residual FILTERs per block — a row only counts toward the cap once it has
-        // passed EVERY filter (the late-FILTER safety property: a partial solution
-        // never fires the early exit).
-        // (sq-1ivw7) Install the snapshot-aware non-literal column set (indexing THIS
-        // block's `result` layout — the BGP variables) so the id fast path fires on capped fused
-        // BGP+FILTER shapes too. Drain-safe as in `eval_flat_conjunctive`.
-        if let Some(out) = output.as_ref().filter(|out| out.streamed()) {
-            if out.stopped() {
-                return Ok(result);
-            }
-            start = end;
-            continue;
-        }
-        #[cfg(feature = "id-filter-fastpath")]
-        let idfast_cols = residual_filter_cols(graph, patterns, &result, &residual);
-        for f in &residual {
-            if result.rows.is_empty() {
-                break;
+            width = if long_scan || width >= CAPPED_SEED_BLOCK { usize::MAX } else { width * 8 };
+            // Residual FILTERs per block — a row only counts toward the cap once it has
+            // passed EVERY filter (the late-FILTER safety property: a partial solution
+            // never fires the early exit).
+            // (sq-1ivw7) Install the snapshot-aware non-literal column set (indexing THIS
+            // block's `result` layout — the BGP variables) so the id fast path fires on capped fused
+            // BGP+FILTER shapes too. Drain-safe as in `eval_flat_conjunctive`.
+            if let Some(out) = output.as_ref().filter(|out| out.streamed()) {
+                if out.stopped() {
+                    return Ok((result, true));
+                }
+                continue;
             }
             #[cfg(feature = "id-filter-fastpath")]
-            with_idfast_nonlit_cols(idfast_cols.clone(), || apply_filter(graph, local, &mut result, f))?;
-            #[cfg(not(feature = "id-filter-fastpath"))]
-            apply_filter(graph, local, &mut result, f)?;
-        }
-        let merged = match acc.take() {
-            None => result,
-            Some(a) => union_bindings(a, result),
-        };
-        budget::check(merged.rows.len())?;
-        let satisfied = merged.rows.len() >= cap;
-        acc = Some(merged);
-        if satisfied {
-            break;
+            let idfast_cols = residual_filter_cols(graph, patterns, &result, &residual);
+            for f in &residual {
+                if result.rows.is_empty() {
+                    break;
+                }
+                #[cfg(feature = "id-filter-fastpath")]
+                with_idfast_nonlit_cols(idfast_cols.clone(), || apply_filter(graph, local, &mut result, f))?;
+                #[cfg(not(feature = "id-filter-fastpath"))]
+                apply_filter(graph, local, &mut result, f)?;
+            }
+            let merged = match acc.take() {
+                None => result,
+                Some(a) => union_bindings(a, result),
+            };
+            budget::check(merged.rows.len())?;
+            let satisfied = merged.rows.len() >= cap;
+            acc = Some(merged);
+            if satisfied {
+                return Ok((acc.unwrap(), true));
+            }
         }
         start = end;
     }
-    Ok(acc.unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![])))
+    Ok((acc.unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![])), complete))
 }
 
 // Conservative private allowance for retained scan and index storage, not a

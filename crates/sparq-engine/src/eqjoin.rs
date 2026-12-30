@@ -3016,10 +3016,16 @@ mod tests {
             {{ ?x ex:topic ?k . ?x a ex:Work FILTER(?x != ?k) }} UNION
             {{ ?y ex:category ?k . ?y a ex:Work FILTER(?y != ?k) }} }}"
         );
-        let ordinary = access_plan(|| general_bag(&g, &q));
-        assert!(ordinary.0.is_empty());
-        assert_eq!((ordinary.1.len(), ordinary.2), (1, 0));
-        assert_eq!(access_plan(|| bag(&g, &q)), ordinary);
+        // Each arm looks for a first solution on its own, unless that is off.
+        for (scans, apart) in [(2, true), (1, false)] {
+            let run = |f: &dyn Fn() -> Vec<Vec<String>>| {
+                access_plan(|| if apart { f() } else { capped_union::without(f) })
+            };
+            let ordinary = run(&|| general_bag(&g, &q));
+            assert!(ordinary.0.is_empty());
+            assert_eq!((ordinary.1.len(), ordinary.2), (scans, 0));
+            assert_eq!(run(&|| bag(&g, &q)), ordinary);
+        }
     }
 
     #[cfg(all(feature = "algebra-rewrite", feature = "id-filter-fastpath"))]
@@ -3143,9 +3149,10 @@ mod tests {
                 &arms,
             ] {
                 let expected = !general_bag(&fresh, q).is_empty();
+                assert_eq!(crate::ask(&pending, q).unwrap(), expected, "{q}");
                 PROBE_EDGES.take();
                 PROBE_BATCHES.take();
-                let (answer, scans) = with_scans(|| crate::ask(&pending, q).unwrap());
+                let (answer, scans) = with_scans(|| capped_union::without(|| crate::ask(&pending, q).unwrap()));
                 assert_eq!(answer, expected, "{q}");
                 assert!(PROBE_BATCHES.take() > 0, "{q}");
                 assert!((1..=128).contains(&PROBE_EDGES.take()));
@@ -3315,7 +3322,9 @@ mod tests {
                 data.push_str(&format!(" ex:v{i} ex:name {i} ."));
             }
             let g = Graph::load_str(&data, "trig").unwrap();
-            let (answer, scans) = with_scans(|| crate::ask(&g, &q).unwrap());
+            assert!(crate::ask(&g, &q).unwrap());
+            let (answer, scans) =
+                with_scans(|| capped_union::without(|| crate::ask(&g, &q).unwrap()));
             assert!(answer);
             assert_eq!(general_bag(&g, &q).len(), 1);
             assert_eq!(
@@ -3362,6 +3371,12 @@ mod tests {
                     UNION_REWRITTEN.take();
                     let before = fired();
                     assert_eq!(bag(&g, &q), expected, "{key} {q}");
+                    if form == "ASK" {
+                        // The plan of both arms, without looking for a first solution.
+                        sip::reset_stats();
+                        UNION_REWRITTEN.take();
+                        assert_eq!(capped_union::without(|| bag(&g, &q)), expected);
+                    }
                     assert_eq!(UNION_REWRITTEN.take(), rewritten, "{key} {budget} {q}");
                     assert_eq!(fired() > before, stats.0 && !rewritten);
                     assert_eq!(sip::stats(), stats);
@@ -3402,8 +3417,9 @@ mod tests {
             let q = format!("{PFX} ASK {{ ?s a ex:Person ; ex:id 1 . {{ {l} }} UNION {{ {r} }} }}");
             let expected = general_bag(&g, &q);
             assert_eq!(!expected.is_empty(), answer);
+            assert_eq!(bag(&g, &q), expected, "{q}");
             filter_probe::ARM_PLANS.take();
-            let (actual, scans) = with_scans(|| bag(&g, &q));
+            let (actual, scans) = with_scans(|| capped_union::without(|| bag(&g, &q)));
             assert_eq!(actual, expected, "{q}");
             assert_eq!(filter_probe::ARM_PLANS.take(), plans, "{q}");
             assert_eq!(scans.iter().all(|p| p[2].is_some()), early, "{q} {scans:?}");
@@ -3534,10 +3550,11 @@ mod tests {
             for form in ["SELECT ?n", "SELECT DISTINCT ?n", "ASK"] {
                 let q =
                     format!("{PFX} {form} WHERE {{ {prefix} . {{ {left} }} UNION {{ {right} }} }}");
-                let ordinary = access_plan(|| general_bag(&g, &q));
+                assert!(!bag(&g, &q).is_empty(), "{q}");
+                let ordinary = access_plan(|| capped_union::without(|| general_bag(&g, &q)));
                 assert!(!ordinary.0.is_empty(), "{q}");
                 let before = fired();
-                let actual = access_plan(|| bag(&g, &q));
+                let actual = access_plan(|| capped_union::without(|| bag(&g, &q)));
                 let enabled = cfg!(all(feature = "dp-planner", not(feature = "yannakakis")));
                 // Compare every range in order, including duplicate patterns.
                 assert_eq!(actual, ordinary, "{q}");
@@ -3625,9 +3642,12 @@ mod tests {
             let g = Graph::load_str(&data, "turtle").unwrap();
             for (l, r) in [(topic, tag), (tag, topic)] {
                 let q = format!("{PFX} ASK {{ ex:me ex:category ?t . {{ {l} }} UNION {{ {r} }} }}");
-                let (expected, ordinary) = with_scans(|| general_bag(&g, &q));
+                assert_eq!(assert_declines(&g, &q).is_empty(), witness == "ex:t1");
+                let (expected, ordinary) =
+                    with_scans(|| capped_union::without(|| general_bag(&g, &q)));
                 assert_eq!(expected.is_empty(), witness == "ex:t1");
-                let (actual, scans) = with_scans(|| assert_declines(&g, &q));
+                let (actual, scans) =
+                    with_scans(|| capped_union::without(|| assert_declines(&g, &q)));
                 assert_eq!(actual, expected, "{q} {keys} {witness}");
                 assert_eq!(scans, ordinary, "{q}");
                 let key = iri_id(&g, "http://ex/t0");
@@ -3685,8 +3705,10 @@ mod tests {
             };
             #[cfg(feature = "dp-planner")]
             let check = |arms| crate::without_dp_planner(|| check(arms));
-            check((topic, category));
-            check((category, topic));
+            capped_union::without(|| {
+                check((topic, category));
+                check((category, topic));
+            });
         }
     }
 
