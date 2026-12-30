@@ -1,0 +1,14 @@
+{
+ "pr": 8056,
+ "sha": "9aab9067df454e4265eca7c7db035f4578e47fe7",
+ "title": "fix(lws): wait for a stop signal before the first connection",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNHYNnUxLEctS3Hgm5rL7by",
+ "joined": "2026-12-30T17:47:14.113557+00:00",
+ "hold_from": "2026-12-30T17:47:14.113557+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
