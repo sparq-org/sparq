@@ -196,6 +196,7 @@ standard it implements.
 - **Federated MPC** *(research scaffold — no security guarantee yet)* — model evaluating SPARQL
   across parties with multi-party computation ([guide](skills/mpc/SKILL.md)); honest-majority
   semi-honest, **not** maliciously secure ([SECURITY.md](SECURITY.md)). <!-- privacy-claims-allow: negative caveat ("not maliciously secure"); sq-toze.35 -->
+  The [workbench](gui/README.md) shows it on your own named graphs, with every party in one tab.
 - **Verifiable joint aggregates** *(research-grade, not externally audited)* — signed
   commitments and verifiable count/sum releases, threshold verdicts or refusals in a detached crate
   ([guide](skills/verifiable-aggregate/SKILL.md)).

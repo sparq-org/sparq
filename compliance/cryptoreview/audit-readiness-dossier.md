@@ -53,9 +53,10 @@ verified*, not an established property.
 > **Containment (honest mitigant, NOT a substitute for the audit).** All three
 > bespoke-crypto crates (`sparq-zk`, `sparq-zk-compose`, `sparq-mpc`) are
 > `publish = false` and are excluded from `sparq-wasm`; they are never shipped to
-> crates.io / npm / PyPI and never enter the browser bundle (CR-13). A downstream
-> consumer of the published artifacts cannot reach this code by default. The
-> assurance gap is real but contained to an opt-in research surface.
+> crates.io / npm / PyPI and never enter the engine's browser bundle (CR-13). A downstream
+> consumer of the published packages cannot reach this code by default. The workbench app
+> loads `sparq-zk` and `sparq-mpc` in two tools that are labelled as unaudited research.
+> The assurance gap is real but contained to an opt-in research surface.
 
 ## 1. Scope of the audit
 

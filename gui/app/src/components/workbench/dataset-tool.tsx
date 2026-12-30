@@ -66,13 +66,14 @@ export function useWorkspaceDataset<D extends { free(): void }, T>(
 }
 
 export function DatasetHeader({
-  title, ready, error, retry, sample, children,
+  title, ready, error, retry, sample, sampleFormat = "turtle", children,
 }: {
   title: string;
   ready: boolean;
   error?: string;
   retry: () => void;
   sample?: string;
+  sampleFormat?: "turtle" | "trig";
   children: React.ReactNode;
 }) {
   const { importRdf, recordImport } = useWorkspace();
@@ -88,7 +89,7 @@ export function DatasetHeader({
     const label = `${title} sample`;
     try {
       const { format, bytes } = await importRdf({
-        kind: "paste", mode: "add", preserveGraphs: true, format: "turtle", label, text: sample,
+        kind: "paste", mode: "add", preserveGraphs: true, format: sampleFormat, label, text: sample,
       });
       await recordImport({ kind: "local", label, format, bytes, importedAt: Date.now() }, snapshotStore());
       setNotice("Sample added to the workspace.");

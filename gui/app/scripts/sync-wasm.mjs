@@ -77,6 +77,7 @@ for (const [dir, tool] of [
   ["prov", "Lineage"],
   ["fedclient", "Federated plan"],
   ["zk-exact", "ZK proofs"],
+  ["mpc", "MPC"],
 ]) {
   const pkg = join(here, "..", "..", "..", "crates", `sparq-${dir}-wasm`, "pkg");
   const stem = `sparq_${dir.replaceAll("-", "_")}_wasm`;

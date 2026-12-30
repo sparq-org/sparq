@@ -162,6 +162,10 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: zk-exact
+      - name: Provide the mpc wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: mpc
 
       # Build the federated query planner bundle (crates/sparq-fedplan-wasm) that the federation
       # demo on /capabilities loads when it opens. Handled like the W-text bundle above.

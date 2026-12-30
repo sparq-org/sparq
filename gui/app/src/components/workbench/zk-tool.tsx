@@ -7,7 +7,7 @@ import { Download, Play, Square } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { message } from "@/components/workbench/dataset-tool";
-import { WorkbenchSparqlEditor } from "@/components/workbench/sparql-editor";
+import { ExampleQuestions, QueryField } from "@/components/workbench/query-field";
 import { TermTable } from "@/components/workbench/term-table";
 import { TIER_META } from "@/data/tools";
 import { basePath } from "@/lib/base-path";
@@ -32,25 +32,6 @@ const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 export function ZkTool() {
   const { workspace } = useWorkspace();
   return <ZkExchange key={workspace?.id} />;
-}
-
-function Editor({ label, value, onChange, onRun }: {
-  label: string; value: string; onChange: (text: string) => void; onRun: () => void;
-}) {
-  const id = React.useId();
-  return (
-    <div className="min-w-0 space-y-1">
-      <label htmlFor={id} className="font-medium">{label}</label>
-      <div className="flex h-40 min-h-28 resize-y flex-col overflow-hidden rounded-md border focus-within:ring-2 focus-within:ring-ring">
-        <WorkbenchSparqlEditor
-          id={id} value={value} ariaLabel={label} tabIndents={false} onChange={onChange}
-          onKeyDown={(e) => {
-            if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); onRun(); }
-          }}
-        />
-      </div>
-    </div>
-  );
 }
 
 type Run = { input: object; epoch: number; error?: string; result?: ExchangeResult };
@@ -171,19 +152,14 @@ function ZkExchange() {
         project has audited it, and there is no published proof that the method hides everything it should.</p>
       <div className="grid items-start gap-3 lg:grid-cols-2">
         <div className="min-w-0 space-y-2">
-          <Editor label="Facts to sign (CONSTRUCT or DESCRIBE)" value={factsQuery} onChange={setFactsQuery} onRun={run} />
+          <QueryField label="Facts to sign (CONSTRUCT or DESCRIBE)" value={factsQuery} onChange={setFactsQuery} onRun={run} />
           <p className="text-muted-foreground">
             One credential holds {FACT_LIMIT} facts: IRIs, blank nodes, whole and decimal numbers, booleans, dates,
             times, and text of up to 128 bytes.</p>
         </div>
         <div className="min-w-0 space-y-2">
-          <Editor label="Question (ASK, SELECT or CONSTRUCT)" value={question} onChange={setQuestion} onRun={run} />
-          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Example questions">
-            {QUESTIONS.map(({ label, sparql }) => (
-              <Button key={label} size="sm" variant={sparql === question ? "secondary" : "outline"}
-                aria-pressed={sparql === question} onClick={() => setQuestion(sparql)}>{label}</Button>
-            ))}
-          </div>
+          <QueryField label="Question (ASK, SELECT or CONSTRUCT)" value={question} onChange={setQuestion} onRun={run} />
+          <ExampleQuestions examples={QUESTIONS} current={question} pick={setQuestion} />
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-2">

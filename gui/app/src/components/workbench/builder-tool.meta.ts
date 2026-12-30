@@ -5,8 +5,6 @@ import type { ToolOverride } from "@/data/tools";
 
 export const BUILDER_TOOL_OVERRIDE: ToolOverride = {
   tier: "live",
-  built: true,
-  group: "working",
   blurb:
     "Draw a query pattern with choices from the live store, see the SPARQL it stands for, and run or edit it.",
 };

@@ -59,6 +59,7 @@
     "build:fedclient-wasm": "wasm-pack build ../crates/sparq-fedclient-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false",
     "build:prov-wasm": "wasm-pack build ../crates/sparq-prov-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false",
     "build:zk-exact-wasm": "wasm-pack build ../crates/sparq-zk-exact-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false",
+    "build:mpc-wasm": "wasm-pack build ../crates/sparq-mpc-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false",
     "build:geo-wasm": "wasm-pack build ../crates/sparq-geo-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false",
     "build:vectors-wasm": "wasm-pack build ../crates/sparq-vectors-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false",
     "build:text-wasm": "wasm-pack build ../crates/sparq-text-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false",

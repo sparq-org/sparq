@@ -64,7 +64,7 @@ gui/
       app/              #   single route — the workbench shell (no /about, /benchmarks, …)
       components/
         workbench/      #   the shell: left-rail · top-bar · tab-strip · status-bar +
-                        #     query-workbench (the working Query tool) + tool-stub (honest stubs)
+                        #     query-workbench (the Query tool) + one panel file per tool
         ui/             #   reused design-system primitives (button, badge) — sibling of the site
       data/tools.ts     #   the TOOLS taxonomy (each a VERB with an honesty-tier dot)
       lib/engine-context.tsx  # the ONE live wasm store + measured-latency query path
@@ -216,6 +216,15 @@ says when a question is unsupported or needs a proof that is too big. A worker d
 computing, so **Stop** ends it at once. This is on the research track: it has had no
 external audit, and the zero knowledge of its proofs has no published proof.
 
+**MPC** answers one sum or count over several named graphs, with a join between them. Each
+graph plays an organisation that sends its rows in random-looking parts to three computing
+parties. The tab shows what everybody learns, what each party received, and that an ordinary
+query over the same graphs gives the same answer. It runs the
+[three-party engine](../crates/sparq-mpc-wasm/README.md) with every party in one worker, so
+it demonstrates the protocol and protects nothing. It assumes that all parties follow the
+protocol and that no two of the three work together. It is on the research track and has had
+no external audit.
+
 Build these tools' optional bundles from `js/` before building the GUI.
 
 ```sh
@@ -223,6 +232,7 @@ npm run build:policy-wasm
 npm run build:prov-wasm
 npm run build:fedclient-wasm
 npm run build:zk-exact-wasm
+npm run build:mpc-wasm
 ```
 
 For **graph exploration**, the Graph view tool has two sides. *One query* draws a CONSTRUCT / DESCRIBE
@@ -367,6 +377,6 @@ loaders, and the result-shaping helpers — the **same package the site uses** �
 No performance number is baked in — the status bar shows the **measured** latency of the query you
 just ran, labelled as such (this work box / CI runner is non-canonical). The ZK/MPC tools are
 **research-grade and not externally audited** (`sparq-mpc` is honest-majority semi-honest
-only, and the site's MPC demo is an in-tab JS simulation, not live MPC) — the ZK tool and the MPC
-stub carry those caveats and never present either as a settled cryptographic guarantee. A
-`walkthrough`/`soon` tool is never silently dressed up as `live`.
+only, and the site's MPC demo is an in-tab JS simulation, not live MPC). Both tools carry those
+caveats and never present either as a settled cryptographic guarantee. Every tool in the rail
+has a dot that says where it runs.

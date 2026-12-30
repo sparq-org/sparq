@@ -26,6 +26,7 @@ const BUNDLES = [
   ["sparq-shacl-wasm", "sparq_shacl_wasm_bg.wasm"],
   ["sparq-policy-wasm", "sparq_policy_wasm_bg.wasm"],
   ["sparq-zk-exact-wasm", "sparq_zk_exact_wasm_bg.wasm"],
+  ["sparq-mpc-wasm", "sparq_mpc_wasm_bg.wasm"],
 ];
 
 function commandVersion(command, args = ["--version"]) {

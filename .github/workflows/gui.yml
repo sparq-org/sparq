@@ -174,6 +174,10 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: zk-exact
+      - name: Provide the mpc wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: mpc
       - name: Provide the W-rsp wasm bundle (windowed RSP-QL stream processor)
         uses: ./.github/actions/wasm-bundle
         with:
@@ -584,6 +588,10 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: zk-exact
+      - name: Provide the mpc wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: mpc
 
       - name: Build the GUI frontend static export (root-relative)
         run: |

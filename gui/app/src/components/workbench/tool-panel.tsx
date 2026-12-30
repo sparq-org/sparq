@@ -2,9 +2,7 @@
 
 // [FABLE-5] sq-5lyme — the static tool-panel REGISTRY (was an if-chain): one panel file per
 // tool, so each later tool bead lands in ITS OWN file with zero shared-file conflict (epic
-// sq-2ucrz, research/gui-consolidation-fix-plan.md). The Query / SHACL / Inference tools are
-// WORKING tabs over the live store; every tool whose capability is not genuinely available
-// stays an honest STUB (ToolStub) — a stub never fabricates a result.
+// sq-2ucrz, research/gui-consolidation-fix-plan.md).
 //
 // [FABLE-5] sq-qgkwy.2 — CODE-SPLIT: every panel except the default Query tab is loaded via a
 // lazy `next/dynamic` import(), so a rarely-opened tool costs ZERO first-load bytes and its
@@ -12,9 +10,9 @@
 // The Query panel stays a STATIC import — it is the default tab and must paint first render.
 //
 // A registry entry may carry the optional honesty-metadata override its panel owns (ToolOverride
-// in data/tools.ts); `resolveTool` merges it over the base ToolDef. That read path (rail / tab /
-// palette grouping) runs at FIRST PAINT, so overrides are imported EAGERLY from each tool's
-// sibling `.meta.ts` file — still one per-tool file, so a tool bead flips its tier/copy/group
+// in data/tools.ts); `resolveTool` merges it over the base ToolDef. That read path (rail / tab)
+// runs at FIRST PAINT, so overrides are imported EAGERLY from each tool's
+// sibling `.meta.ts` file — still one per-tool file, so a tool bead flips its tier/copy
 // inside its OWN meta file, never in the shared data/tools.ts (the sq-5lyme seam, unchanged).
 
 import dynamic from "next/dynamic";
@@ -29,7 +27,6 @@ import { ODRL_TOOL_OVERRIDE } from "@/components/workbench/odrl-tool.meta";
 import { PLAN_TOOL_OVERRIDE } from "@/components/workbench/plan-explorer.meta";
 import { CREDENTIALS_TOOL_OVERRIDE } from "./credentials-tool.meta";
 import { BUILDER_TOOL_OVERRIDE } from "@/components/workbench/builder-tool.meta";
-import { ToolStub } from "@/components/workbench/tool-stub";
 import { applyToolOverride, toolById, type ToolDef, type ToolOverride } from "@/data/tools";
 
 /**
@@ -82,6 +79,9 @@ const ServerTool = lazyPanel(() =>
 const ZkTool = lazyPanel(() =>
   import("@/components/workbench/zk-tool").then((m) => ({ default: m.ZkTool })),
 );
+const MpcTool = lazyPanel(() =>
+  import("@/components/workbench/mpc-tool").then((m) => ({ default: m.MpcTool })),
+);
 const LineageTool = lazyPanel(() =>
   import("@/components/workbench/lineage-tool").then((m) => ({ default: m.LineageTool })),
 );
@@ -109,7 +109,6 @@ interface ToolPanelEntry {
   override?: ToolOverride;
 }
 
-// Any tools without a panel still use the shared stub.
 const TOOL_PANELS: Record<string, ToolPanelEntry> = {
   // [FABLE-5] sq-ixc3.14 — blurb override: the Query tool now also runs federated SERVICE
   // (native engine on desktop, allowlist-gated fail-closed; honestly native-only in the browser).
@@ -133,6 +132,7 @@ const TOOL_PANELS: Record<string, ToolPanelEntry> = {
   server: { Component: ServerTool, override: SERVER_TOOL_OVERRIDE },
   lineage: { Component: LineageTool },
   zk: { Component: ZkTool },
+  mpc: { Component: MpcTool },
   odrl: { Component: OdrlTool, override: ODRL_TOOL_OVERRIDE },
   // [FABLE-5] sq-ixc3.19 — the visual query-plan explorer (EXPLAIN/ANALYZE operator tree +
   // q-error heat + the this-workbench query monitor with endpoint Kill).
@@ -151,5 +151,5 @@ export function resolveTool(id: string): ToolDef | undefined {
 export function ToolPanel({ toolId }: { toolId: string }) {
   const entry = TOOL_PANELS[toolId];
   if (entry) return <entry.Component />;
-  return <ToolStub toolId={toolId} />;
+  return <p className="p-8 text-center text-sm text-muted-foreground">Unknown tool: {toolId}</p>;
 }
