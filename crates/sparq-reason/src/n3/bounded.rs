@@ -1009,6 +1009,11 @@ impl JoinWork {
         self.unbounded
     }
 
+    /// The rows that the round may still produce, or `None` when they are not counted.
+    pub(super) fn rows_left(&self) -> Option<usize> {
+        (!self.unbounded).then(|| self.left.get().min(self.total_left.get()))
+    }
+
     /// Whether the closure runs inside another one.
     pub(super) fn is_nested(&self) -> bool {
         self.nested

@@ -105,6 +105,7 @@
 pub mod compiled;
 #[cfg(any(feature = "compiled-rules", feature = "datalog", feature = "rif-core"))]
 pub(crate) mod kernel;
+mod join_order;
 mod model;
 pub mod parser;
 // [OPUS-5] sq-xqchl.2 (GH #3143) — the crate's single N3 writer (terms, statements, and
@@ -464,6 +465,12 @@ mod fact_set {
             self.0.contains(row as &dyn Terms)
         }
 
+        /// The stored fact with these terms.
+        pub(super) fn get(&self, row: [&Term; 3]) -> Option<&SharedFact> {
+            let key = ProjectedFact::projected(row);
+            self.0.get(&key as &dyn Terms).map(HashedFact::row)
+        }
+
         pub(super) fn into_rows(self) -> Vec<[Term; 3]> {
             self.0.into_iter().map(|f| f.row.into_terms()).collect()
         }
@@ -612,11 +619,14 @@ enum Matches<T> {
 }
 
 impl<T: Copy> Matches<T> {
-    fn record<K: Eq + std::hash::Hash>(index: &mut HashMap<K, Self>, key: K, pos: T) {
+    /// Returns how many rows now share this endpoint.
+    fn record<K: Eq + std::hash::Hash>(index: &mut HashMap<K, Self>, key: K, pos: T) -> usize {
         index
             .entry(key)
             .and_modify(|hits| hits.push(pos))
-            .or_insert(Self::One(pos));
+            .or_insert(Self::One(pos))
+            .as_slice()
+            .len()
     }
 
     fn push(&mut self, pos: T) {
@@ -822,6 +832,8 @@ type PostingIndex = HashMap<BoundTerm, Positions>;
 #[derive(Default)]
 struct Postings<const COLUMN: usize> {
     positions: OnceCell<PostingIndex>,
+    /// The most rows that share one endpoint.
+    longest: std::cell::Cell<usize>,
 }
 
 #[expect(
@@ -829,8 +841,30 @@ struct Postings<const COLUMN: usize> {
     reason = "the cached fingerprint is a pure function of the immutable term and never affects equality"
 )]
 impl<const COLUMN: usize> Postings<COLUMN> {
-    fn record(index: &mut PostingIndex, row: &SharedFact, pos: usize) {
-        Positions::record(index, row.column(COLUMN), pos);
+    fn record(
+        index: &mut PostingIndex,
+        longest: &std::cell::Cell<usize>,
+        row: &SharedFact,
+        pos: usize,
+    ) {
+        let shared = Positions::record(index, row.column(COLUMN), pos);
+        longest.set(longest.get().max(shared));
+    }
+
+    fn longest(&self, rows: &[SharedFact]) -> usize {
+        self.index(rows);
+        self.longest.get()
+    }
+
+    /// [`Self::places`], or `None` when it takes an index over more than `indexed` rows that
+    /// is not built yet.
+    fn places_within(
+        &self,
+        rows: &[SharedFact],
+        key: &BoundTerm,
+        indexed: usize,
+    ) -> Option<&[usize]> {
+        (self.positions.get().is_some() || rows.len() <= indexed).then(|| self.places(rows, key))
     }
 
     fn append(&mut self, row: &SharedFact, pos: usize) {
@@ -839,7 +873,7 @@ impl<const COLUMN: usize> Postings<COLUMN> {
             if COLUMN == 2 {
                 tests::OBJECT_UPDATES.set(tests::OBJECT_UPDATES.get() + 1);
             }
-            Self::record(index, row, pos);
+            Self::record(index, &self.longest, row, pos);
         }
     }
 
@@ -854,10 +888,18 @@ impl<const COLUMN: usize> Postings<COLUMN> {
                 if pos == sample && index.len() == sample {
                     index.reserve(rows.len() - pos);
                 }
-                Self::record(&mut index, row, pos);
+                Self::record(&mut index, &self.longest, row, pos);
             }
             index
         })
+    }
+
+    /// The positions of the rows with `key` at this end.
+    fn places(&self, rows: &[SharedFact], key: &BoundTerm) -> &[usize] {
+        self.index(rows)
+            .get(key)
+            .map(Positions::as_slice)
+            .unwrap_or_default()
     }
 
     fn matching<'a>(
@@ -865,12 +907,7 @@ impl<const COLUMN: usize> Postings<COLUMN> {
         rows: &'a [SharedFact],
         key: &BoundTerm,
     ) -> impl ExactSizeIterator<Item = &'a SharedFact> {
-        let positions = self
-            .index(rows)
-            .get(key)
-            .map(Positions::as_slice)
-            .unwrap_or_default();
-        positions.iter().map(|&i| &rows[i])
+        self.places(rows, key).iter().map(|&i| &rows[i])
     }
 }
 
@@ -912,6 +949,9 @@ fn is_atomic(t: &Term) -> bool {
 fn small_atom(t: &Term) -> bool {
     is_atomic(t) && BoundTerm::fits_inline(t)
 }
+
+/// Up to this many facts of one subject are compared one by one with a known object.
+const MANY_FACTS: usize = 8;
 
 impl FactIndex {
     // The index flag covers only the endpoints. Check the predicate too.
@@ -965,24 +1005,63 @@ impl FactIndex {
         p: &Term,
         o: &BoundTerm,
         prepare: impl FnOnce(usize, &BoundTerm),
-        visit: impl FnMut(&'a SharedFact) -> bool,
+        mut visit: impl FnMut(&'a SharedFact) -> bool,
+    ) -> bool {
+        self.visit_places(s, p, o, prepare, |_, fact| visit(fact))
+    }
+
+    /// Like [`Self::visit_candidates`], and `visit` also gets the position of each fact among
+    /// the rows of its predicate, or 0 where at most one fact can match.
+    fn visit_places<'a>(
+        &'a self,
+        s: &BoundTerm,
+        p: &Term,
+        o: &BoundTerm,
+        prepare: impl FnOnce(usize, &BoundTerm),
+        mut visit: impl FnMut(usize, &'a SharedFact) -> bool,
     ) -> bool {
         if !p.is_ground() {
-            return self.all.iter().all(visit);
+            return self.all.iter().all(|fact| visit(0, fact));
         }
         let Some(pred) = self.p.get(p) else {
             return true;
         };
         let rows = &pred.rows;
+        let mut at = |places: &[usize]| places.iter().all(|&i| visit(i, &rows[i]));
         if s.term().is_ground() {
             prepare(0, s);
-            pred.subjects.matching(rows, s).all(visit)
+            let places = pred.subjects.places(rows, s);
+            // With a known object too at most one of them matches.
+            if places.len() > MANY_FACTS && small_atom(s.term()) && small_atom(o.term()) {
+                let fact = self.all.get([s.term(), p, o.term()]);
+                return fact.is_none_or(|fact| visit(0, fact));
+            }
+            at(places)
         } else if o.term().is_ground() {
             prepare(2, o);
-            pred.objects.matching(rows, o).all(visit)
+            at(pred.objects.places(rows, o))
         } else {
-            rows.iter().all(visit)
+            rows.iter().enumerate().all(|(i, fact)| visit(i, fact))
         }
+    }
+
+    /// Whether matching `atom` for `rows` bindings like `b` may try `many` facts or more, as
+    /// far as the lengths of the posting lists tell.
+    fn may_try(&self, atom: &[Term; 3], b: &Binding, rows: usize, many: usize) -> bool {
+        let Some(pred) = self.p.get(&atom[1]) else {
+            return false;
+        };
+        let enough = |tried: usize| tried >= 8 && tried.saturating_mul(rows) >= many;
+        let known = |t: &Term| match t {
+            Term::Var(v) => b.get(v).is_some(),
+            _ => true,
+        };
+        enough(pred.rows.len())
+            && if known(&atom[0]) {
+                enough(pred.subjects.longest(&pred.rows))
+            } else {
+                !known(&atom[2]) || enough(pred.objects.longest(&pred.rows))
+            }
     }
 }
 
@@ -5148,6 +5227,8 @@ enum JoinMode<'d> {
 struct Premise<'a> {
     atoms: &'a [[Term; 3]],
     probes: Vec<AtomProbes>,
+    /// For each atom the end of its run of plain joins ([`join_order`]).
+    runs: OnceCell<Vec<usize>>,
     /// For a rule with premise universals (GH #6882).
     quantified: Option<Quantified<'a>>,
 }
@@ -5174,6 +5255,7 @@ impl<'a> Premise<'a> {
         Self {
             atoms,
             probes: Vec::new(),
+            runs: OnceCell::new(),
             quantified: None,
         }
     }
@@ -5369,8 +5451,10 @@ fn match_premise_admitted(
         JoinMode::All | JoinMode::Delta(..) => None,
     };
     let mut bindings: Vec<Binding> = vec![seed.clone()];
+    // The atoms before this one are matched.
+    let mut matched_to = 0;
     for (ai, pat) in premise.iter().enumerate() {
-        if Some(ai) == skip {
+        if Some(ai) == skip || ai < matched_to {
             continue;
         }
         if !bw.truncated.atom(pat, &bindings, counted) {
@@ -5837,6 +5921,18 @@ fn match_premise_admitted(
         } else {
             // Join atom: selective FactIndex lookup (no full scan) for each current binding,
             // PLUS goal-directed resolution against the backward (`<=`) rules.
+            match join_order::rest_of_run(plan, ai, skip, &bindings, facts, bw, counted) {
+                Ok(None) => {}
+                Ok(Some((rows, end))) => {
+                    bindings = rows;
+                    if bindings.is_empty() {
+                        break;
+                    }
+                    matched_to = end;
+                    continue;
+                }
+                Err(join_order::Refused) => return Vec::new(),
+            }
             let mut next = Vec::new();
             let keys = atom_keys(pat);
             if plan.probes.len() <= ai {
