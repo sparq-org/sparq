@@ -163,7 +163,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-core and everything that loads Turtle:** the `native-ttl` parser is now part of the
   `parallel` feature, so all default builds load Turtle several times faster on one thread. It
   leaves a document that it does not read exactly as `oxttl` would to `oxttl`, which also reports
-  the errors (#2765).
+  the errors (#2765). It reads two forms of RDF 1.2 that `oxttl` refuses: the reifier `~ []`, and a
+  long string as the object of a triple term or a reified triple.
 - **sparq-cli:** `--shapes` reads files named `.rdf` and `.owl` as RDF/XML.
 - **sparq-cli:** `dump` exits 2 for an unknown option, and for one without an
   effect on the chosen format. It ignored them.
