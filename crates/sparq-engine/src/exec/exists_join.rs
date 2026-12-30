@@ -65,7 +65,7 @@ pub(super) fn try_filter(
     b: &mut Bindings,
     expr: &Expression,
 ) -> Result<bool, String> {
-    if b.rows.len() < 2 || !exists_value::has_exists(expr) || !admits(local, expr) {
+    if b.rows.len() < 2 || !exists_value::has_exists(expr) || !admits(local, b.rows.len(), expr) {
         return Ok(false);
     }
     let conjuncts = split_and(expr);
@@ -107,9 +107,9 @@ pub(super) fn try_filter(
     Ok(true)
 }
 
-/// Can the tests in `e` be evaluated for all solutions at once? The answer and
+/// Can the tests in `e` be evaluated for all `rows` solutions at once? The answer and
 /// the errors have to stay the same.
-pub(super) fn admits(local: &LocalVocab, e: &Expression) -> bool {
+pub(super) fn admits(local: &LocalVocab, rows: usize, e: &Expression) -> bool {
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
         return false;
@@ -126,8 +126,7 @@ pub(super) fn admits(local: &LocalVocab, e: &Expression) -> bool {
         && !budget::working_set_limited()
         && !budget::evaluation_capacity_active()
         && !budget::canonical_answers()
-        // The groups may copy the computed terms of the outer solutions.
-        && local.strings.can_double()
+        && local.strings.can_copy(rows)
         && all_expr(e, &mut Repeatable)
 }
 

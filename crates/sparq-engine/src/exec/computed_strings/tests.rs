@@ -505,21 +505,27 @@ fn nested_exists_does_not_copy_the_outer_strings_at_each_level() {
     }
 }
 
-/// A group that runs once for all solutions copies their terms, if the bound allows it.
+/// A group that runs once for all solutions copies their terms, unless they are very long or
+/// the copies could exceed the bound.
 #[test]
-fn exists_for_all_solutions_keeps_to_the_bound() {
-    use crate::exec::exists_join::DECIDED;
+fn a_group_for_all_solutions_copies_few_long_strings() {
+    use crate::exec::exists_group::KEYED;
     let g = graph();
-    let long = "x".repeat(101 * 1024);
-    let q = format!(
-        "ASK {{ VALUES ?i {{ 1 2 }} BIND('{long}' AS ?a) \
-         FILTER EXISTS {{ ?s ?p ?o BIND(STRLEN(?a) AS ?n) FILTER(?n > ?i) }} }}"
-    );
-    for (max, at_once) in [(250, None), (350, Some(0)), (450, Some(1))] {
-        DECIDED.set(0);
-        let answer = with_bound(max * 1024, || crate::ask(&g, &q));
-        assert_eq!(answer.ok().map(|_| DECIDED.get()), at_once, "{max}");
-    }
+    let rows = (0..40).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
+    let run = |length: usize, max: usize| {
+        let q = format!(
+            "SELECT * {{ VALUES ?i {{ {rows} }} BIND(CONCAT('{}', STR(?i)) AS ?a) \
+             FILTER EXISTS {{ ?s ?p ?o OPTIONAL {{ ?s ?p ?n FILTER(CONCAT(?a, STR(?i)) != ?a) }} FILTER(BOUND(?n)) }} }}",
+            "x".repeat(length)
+        );
+        KEYED.set(0);
+        let r = with_bound(max << 10, || crate::query(&g, &q)).unwrap();
+        assert_eq!(r.rows.len(), 40);
+        KEYED.get()
+    };
+    // The vocabulary has each string twice.
+    assert_eq!((run(1 << 10, 1 << 20), run(1 << 10, 150), run(1 << 10, 120)), (1, 1, 0));
+    assert_eq!((run(2 << 10, 1 << 20), run(3 << 10, 1 << 20)), (1, 0));
 }
 
 /// An expression inside EXISTS shares a long outer term too, with the same answer.
