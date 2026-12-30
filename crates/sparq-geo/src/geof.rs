@@ -43,8 +43,8 @@
 //! `--no-default-features` rustdoc. sq-wo5jw)
 
 use crate::crossings::{
-    check_buffer, check_clip, check_distance, check_overlay, check_relation, planar_distance,
-    ring_lines, share_near_vertices, sweep, GridRings,
+    check_buffer, check_clip, check_distance, check_overlay, check_relation, overlay,
+    planar_distance, ring_lines, share_near_vertices, sweep, GridRings,
 };
 use crate::literal::{in_range, Crs, GeoGeometry};
 use crate::GeoError;
@@ -911,11 +911,10 @@ use geo::orient::Direction;
 use geo::CoordinatePosition;
 use geo_types::Line;
 
-use geo_overlay::core::fill_rule::FillRule;
-use geo_overlay::core::overlay::{IntOverlayOptions, Overlay, ShapeType};
-use geo_overlay::core::overlay_rule::OverlayRule;
-use geo_overlay::i_float::int::point::IntPoint;
-use i_overlay::core::fill_rule::FillRule as ClipFillRule;
+use i_overlay::core::fill_rule::FillRule;
+use i_overlay::core::overlay::{IntOverlayOptions, Overlay, ShapeType};
+use i_overlay::core::overlay_rule::OverlayRule;
+use i_overlay::i_float::int::point::IntPoint;
 use i_overlay::float::clip::FloatClip;
 use i_overlay::string::clip::ClipRule;
 
@@ -1061,7 +1060,7 @@ fn polygon_overlay(
     let lattice = Lattice::new(a, b);
     let mut operands = [a, b].map(|operand| lattice.rings(operand));
     share_near_vertices(&mut operands)?;
-    Ok(overlay_rings(&lattice, &operands, rule, FillRule::EvenOdd))
+    overlay_rings(&lattice, &operands, rule, FillRule::EvenOdd)
 }
 
 fn overlay_rings(
@@ -1069,8 +1068,8 @@ fn overlay_rings(
     operands: &[GridRings; 2],
     rule: OverlayRule,
     fill: FillRule,
-) -> Geometry<f64> {
-    let mut overlay = Overlay::new_custom(
+) -> Result<Geometry<f64>, GeoError> {
+    let mut operation = Overlay::new_custom(
         operands.iter().flatten().map(Vec::len).sum(),
         IntOverlayOptions {
             // A vertex of one part on another part's edge stays a vertex of
@@ -1084,7 +1083,7 @@ fn overlay_rings(
     for (rings, role) in operands.iter().zip([ShapeType::Subject, ShapeType::Clip]) {
         for ring in rings {
             let cells = ring.iter().map(|c| IntPoint::new(c.x as i32, c.y as i32));
-            overlay.add_path_iter(cells, role);
+            operation.add_path_iter(cells, role);
         }
     }
     let polygon = |shape: Vec<Vec<IntPoint>>| {
@@ -1096,8 +1095,8 @@ fn overlay_rings(
         polygon.interiors_mut(|holes| holes.iter_mut().for_each(Winding::make_cw_winding));
         polygon
     };
-    let shapes = overlay.overlay(rule, fill);
-    collect_polygons(shapes.into_iter().map(polygon).collect())
+    let shapes = overlay(|| operation.overlay(rule, fill))?;
+    Ok(collect_polygons(shapes.into_iter().map(polygon).collect()))
 }
 
 /// The integer grid of an overlay: `scale` cells per coordinate unit, and the cell in the
@@ -1408,20 +1407,20 @@ fn clip_line_by_polygon(
     // correctly regardless of how the WKT oriented the rings (verified by
     // spike); the positive/negative rules are NOT — do not use them.
     let rule = ClipRule { invert, boundary_included };
-    let mut out: Vec<LineString<f64>> = Vec::new();
-    for ls in lines {
-        if ls.0.len() < 2 {
-            continue;
+    // One limit for all lines: each of them is compared with the whole polygon.
+    let pieces = overlay(|| {
+        let mut pieces = Vec::new();
+        for ls in lines.iter().filter(|ls| ls.0.len() >= 2) {
+            let path: Vec<[f64; 2]> = ls.0.iter().map(|c| [c.x, c.y]).collect();
+            pieces.extend(path.clip_by(&shapes, FillRule::EvenOdd, rule));
         }
-        let path: Vec<[f64; 2]> = ls.0.iter().map(|c| [c.x, c.y]).collect();
-        for piece in path.clip_by(&shapes, ClipFillRule::EvenOdd, rule) {
-            if piece.len() < 2 {
-                continue;
-            }
-            out.push(LineString(piece.into_iter().map(|p| Coord { x: p[0], y: p[1] }).collect()));
-        }
-    }
-    Ok(out)
+        pieces
+    })?;
+    Ok(pieces
+        .into_iter()
+        .filter(|piece| piece.len() >= 2)
+        .map(|piece| LineString(piece.into_iter().map(|p| Coord { x: p[0], y: p[1] }).collect()))
+        .collect())
 }
 
 /// `a − b` for two 1-D operands (line − line): the portions of `a` not
@@ -1537,7 +1536,7 @@ pub(crate) fn union_of_polygons(polygons: Vec<Polygon<f64>>) -> Result<Geometry<
     let mut operands = [rings.clone(), rings];
     share_near_vertices(&mut operands)?;
     operands[1].clear();
-    Ok(overlay_rings(&lattice, &operands, OverlayRule::Subject, FillRule::NonZero))
+    overlay_rings(&lattice, &operands, OverlayRule::Subject, FillRule::NonZero)
 }
 
 // ---- difference / symDifference ---------------------------------------------------
@@ -1719,7 +1718,7 @@ fn planar_buffer(g: &Geometry<f64>, radius: f64) -> Result<MultiPolygon<f64>, Ge
     }
     let g = without_short_paths(g, ShortPaths::ForBuffer);
     check_buffer(&g, radius)?;
-    Ok(g.buffer(radius))
+    overlay(|| g.buffer(radius))
 }
 
 // ---- Lexical-level mirrors (the engine-builtin shape) ------------------------------
