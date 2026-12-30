@@ -94,29 +94,53 @@ pub(crate) fn distinct_from_numbers(term: &Term) -> bool {
     }
 }
 
-/// The least common IEEE type of a pair decides the comparison. Each exact
-/// spelling is rounded to it once.
+/// A number in both IEEE types. An exact spelling is rounded to each once.
+pub(crate) struct Images {
+    double: bool,
+    single: f32,
+    wide: f64,
+}
+
+impl Images {
+    pub(crate) fn of(n: Num) -> Self {
+        Self {
+            double: matches!(n, Num::Double(_)),
+            single: n.f32(),
+            wide: n.f64(),
+        }
+    }
+
+    pub(crate) fn of_text(exact: &str) -> Option<Self> {
+        Some(Self {
+            double: false,
+            single: exact.parse().ok()?,
+            wide: exact.parse().ok()?,
+        })
+    }
+
+    /// The least common IEEE type of the pair decides.
+    pub(crate) fn compare(self, other: Self) -> Option<Ordering> {
+        if self.double || other.double {
+            self.wide.partial_cmp(&other.wide)
+        } else {
+            self.single.partial_cmp(&other.single)
+        }
+    }
+}
+
 fn numbers(a: &Literal, b: &Literal) -> Option<Option<Ordering>> {
     if plain(a) && plain(b) {
         return cmp_plain_decimal(a.value(), b.value()).map(Some);
     }
     let read = |l: &Literal| {
-        Some(match as_numeric(l) {
-            _ if plain(l) => (
-                false,
-                l.value().parse::<f32>().ok()?,
-                l.value().parse::<f64>().ok()?,
-            ),
-            Some(n) => (matches!(n, Num::Double(_)), n.f32(), n.f64()),
-            None => return None,
-        })
+        if plain(l) {
+            Images::of_text(l.value())
+        } else {
+            as_numeric(l).map(Images::of)
+        }
     };
-    let ((x, single_x, double_x), (y, single_y, double_y)) = (read(a)?, read(b)?);
-    Some(if x || y {
-        double_x.partial_cmp(&double_y)
-    } else {
-        single_x.partial_cmp(&single_y)
-    })
+    let (x, y) = (read(a)?, read(b)?);
+    Some(x.compare(y))
 }
 
 /// `None` is a type error. A date or dateTime outside the timeline has no

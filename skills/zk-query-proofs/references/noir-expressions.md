@@ -172,8 +172,9 @@ evaluates itself.
   refusal applies where a consumer needs the value. A type error of the same
   operation takes precedence, as in `?x + "a"`.
 - A valid literal outside the range keeps its term. Unary plus,
-  `xsd:string`, a direct comparison with another exact
-  literal and `ORDER BY ?x` use its digits. `ORDER BY ABS(?x)` refuses, also
+  `xsd:string`, a comparison with another exact
+  number and `ORDER BY ?x` use its digits. A comparison with a float or a
+  double rounds it to that type. `ORDER BY ABS(?x)` refuses, also
   for the least 128-bit integer. ABS of a term that is no number is unbound.
 - The engine prints computed numbers in shorter forms, such as `"2"^^xsd:decimal`.
   It also reads the calendar fields of an `xsd:dateTimeStamp`.

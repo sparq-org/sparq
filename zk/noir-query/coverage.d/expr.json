@@ -6862,14 +6862,26 @@
               ],
               [
                 "<urn:b>",
-                null,
-                null
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
               ]
             ],
             "variables": [
               "s",
               "a",
               "b"
+            ],
+            "engine_rows": [
+              [
+                "<urn:a>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+              ],
+              [
+                "<urn:b>",
+                null,
+                null
+              ]
             ]
           }
         }
