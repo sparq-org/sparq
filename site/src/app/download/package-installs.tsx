@@ -48,7 +48,7 @@ export function PackageInstalls() {
         versions and requirements; package availability is separate from the desktop
         downloads below.
       </p>
-      <div className="grid gap-4 md:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         {PACKAGES.map(({ title, description, command, links }) => (
           <Card key={title} className="min-w-0">
             <CardHeader>

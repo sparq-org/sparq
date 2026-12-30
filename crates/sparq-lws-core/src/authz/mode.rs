@@ -55,6 +55,11 @@ impl AccessMode {
 /// The `.acl` auxiliary-resource suffix (`<resource>.acl`, `<container>/.acl`).
 pub const ACL_SUFFIX: &str = ".acl";
 
+/// The IRI a resource's own ACL is stored at: `<document>.acl`, `<container>/.acl`.
+pub(crate) fn acl_of(resource: &str) -> String {
+    format!("{resource}{ACL_SUFFIX}")
+}
+
 /// Whether an IRI names an ACL auxiliary resource (ends in `.acl`).
 ///
 /// This is the predicate the WAC resolver and the handler use to gate ACL access at Control; it
