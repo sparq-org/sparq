@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #8006, which is before it: both change crates/sparq-jsonld/",
+ "note": "waits for #8008, which is before it: both change crates/sparq-jsonld/",
  "side_check_ok": "",
  "state": "waiting"
 }
