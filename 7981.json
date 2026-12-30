@@ -1,15 +1,14 @@
 {
  "pr": 7981,
- "sha": "184d8d27ec93fcdc2463d064d4b883071c454efb",
+ "sha": "b263adf007805dc0a15beecce574ff68ea6aa729",
  "title": "fix(reason-el): apply domains, ranges and every property chain",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG71WpuZrJZ52kpFLFf7DRoX",
  "joined": "2026-12-30T00:20:08.412246+00:00",
- "hold_from": "2026-12-30T17:08:54.986077+00:00",
+ "hold_from": "2026-12-30T17:37:10.341784+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
