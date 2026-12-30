@@ -247,6 +247,7 @@ async fn local_mutations(index: &EmbeddedSparqClient, objects: NativeBlobs) {
                     trashed_at: std::time::SystemTime::now(),
                     deleted_by: Some(WEBID.into()),
                     deleter_could_read: true,
+                    rules: None,
                 },
             )
             .await,
@@ -262,6 +263,7 @@ async fn local_mutations(index: &EmbeddedSparqClient, objects: NativeBlobs) {
     rejected(index.delete_resource(missing, Some(root)).await);
     rejected(index.delete_resource_retiring(missing, None).await);
     rejected(index.delete_meta_if_empty(root, None).await);
+    rejected(index.delete_with_rules(missing, Some(root), ITEM).await);
     rejected(index.create_child(root, missing, meta.clone()).await);
     rejected(index.replace_child(root, ITEM, meta.clone()).await);
     // Even a conditional no-op must be an error on a replica.

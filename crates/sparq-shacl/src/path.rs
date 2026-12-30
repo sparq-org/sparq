@@ -42,6 +42,20 @@ impl Path {
         crate::expansion::shared(g, || Self::parse_guarded(g, node, &mut seen))
     }
 
+    /// The length of its IRIs.
+    #[cfg(feature = "query-budget")]
+    pub(crate) fn text_len(&self) -> usize {
+        match self {
+            Path::Predicate(iri) => iri.len(),
+            Path::Inverse(p) | Path::ZeroOrMore(p) | Path::OneOrMore(p) | Path::ZeroOrOne(p) => {
+                p.text_len()
+            }
+            Path::Sequence(parts) | Path::Alternative(parts) => {
+                parts.iter().map(Path::text_len).sum()
+            }
+        }
+    }
+
     fn parse_guarded(
         g: &GraphView,
         node: &Term,

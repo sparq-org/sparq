@@ -21,7 +21,7 @@ import { cn } from "@/lib/utils";
 // 155) → ~6.1:1 on the tinted bg (was 4.09:1 with --success). Dark mode: same as --success
 // (already ~5.7:1). Defined in globals.css.
 const badgeVariants = cva(
-  "inline-flex items-center justify-center rounded-4xl h-5 px-2 text-xs font-medium w-fit whitespace-nowrap shrink-0 gap-1 [&>svg]:size-3 transition-shadow outline-none focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+  "inline-flex items-center justify-center rounded-4xl h-5 px-2 text-xs font-medium w-fit whitespace-nowrap shrink-0 gap-1 [&>svg]:size-3 transition-shadow outline-none focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background max-sm:h-auto max-sm:min-h-5 max-sm:max-w-full max-sm:whitespace-normal max-sm:py-0.5",
   {
     variants: {
       variant: {

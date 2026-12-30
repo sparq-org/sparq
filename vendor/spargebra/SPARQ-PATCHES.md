@@ -455,7 +455,8 @@ ordinary syntax error for each of these.
   written once and copied at every use, and each level of nested `SELECT *` lists the
   variables in scope again. The copies may add `EXPANSION_PER_BYTE`
   bytes per byte of the request plus `EXPANSION_FLOOR`, reported as `ExpandsTooFar`.
-  A relative IRI counts at least the length of the base, which resolution reads.
+  A relative IRI counts at least the length of the base, which resolution reads, and is
+  kept without the room that resolution reserves for the base.
   So a request of nearly a megabyte that repeats a long subject, predicate and graph
   name over a hundred thousand very short relative IRIs can be refused, although its
   copies alone would fit.
@@ -573,7 +574,14 @@ boundary scans or copies earlier labels. UPDATE retains that map across
 own request-wide check. The query and update cases are in
 `parser::blank_node_scope_tests`.
 
-## 25. One copy of each variable walk
+## 25. Incomplete codepoint escapes
+
+With the feature `standard-unicode-escaping`, which nothing in the workspace enables, an
+incomplete `\u` or `\U` could make the parser panic or skip the escape after it. An
+incomplete escape now stays in the text as it is, and the grammar judges it.
+`tests/size_limits.rs` has the cases.
+
+## 26. One copy of each variable walk
 
 `lookup_used_variable`, `lookup_in_scope_variables`, `lookup_used_variables`
 and `lookup_triple_pattern_variables` take their callback as `&mut dyn FnMut`.
