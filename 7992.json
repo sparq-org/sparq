@@ -1,0 +1,14 @@
+{
+ "pr": 7992,
+ "sha": "60ac317ef7b9b1b322f55f36382852b1a25cb77b",
+ "title": "test(substrate): prove that the merge join misses no match",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
+ "joined": "2026-12-30T01:12:26.149590+00:00",
+ "hold_from": "2026-12-30T01:12:26.149590+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
