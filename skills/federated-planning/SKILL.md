@@ -144,6 +144,46 @@ inconsistent responses, or budget exhaustion retain it with the uniform fallback
 capped SELECT row count replaces that fallback and can change ranking/join order, never the
 answer multiset. sq-fx5id.
 
+## Answer a whole query (`sparq_fedclient::Federation`)
+
+The federation client also runs queries. Its default-OFF `federate` feature (which implies
+`pattern_probe`) answers SELECT, ASK and CONSTRUCT over several endpoints as if their data
+were one graph:
+
+```rust
+use sparq_fedclient::{discovery::HttpFetcher, EgressGuard, Endpoint};
+use sparq_fedclient::{Answer, Federation, Member, PatternProbeConfig};
+use std::sync::Arc;
+
+let http = HttpFetcher::new();
+let mut members = Vec::new();
+for url in ["https://a.example/sparql", "https://b.example/sparql"] {
+    let source = Endpoint::with_guard_native(url, EgressGuard::deny_private());
+    members.push(Member::discover(url, Arc::new(source), &http)?);
+}
+let federation = Federation::new(&members).probing(&http, PatternProbeConfig::default());
+if let Answer::Solutions(solutions) = federation.query("SELECT * { ?s ?p ?o } LIMIT 10")? {
+    println!("{} solutions", solutions.rows.len());
+}
+```
+
+A `Member` can also be built by hand from any `FederatedSource`, for example an `Endpoint`
+over your own `Transport`.
+
+- **Supported:** OPTIONAL, UNION, MINUS, FILTER with EXISTS, VALUES, BIND, subqueries,
+  aggregates, property paths, DISTINCT, ORDER BY, LIMIT and OFFSET.
+- **`QueryError::Unsupported`:** GRAPH, FROM, SERVICE, LATERAL, DESCRIBE, and triple terms in
+  a pattern.
+- **Merge as in RDF:** a triple that several sources have counts once. Two sources never
+  share a blank node.
+- **Blank nodes:** a source names its blank nodes anew in each answer. One node can therefore
+  appear under several names in the result. If a query compares blank nodes of two answers,
+  such as `?p :address ?a . ?a :city ?c` over several sources, it starts again and first reads
+  all matching triples with blank nodes from each source in one answer. Fragment servers and
+  endpoints without FILTER can't do that. The query then ends with `QueryError::BlankNode`,
+  never with a wrong answer.
+- **Failures:** if a source fails, so does the query. There are no partial answers.
+
 ## Plan the join (bind vs hash)
 
 ```rust

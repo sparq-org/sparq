@@ -70,6 +70,9 @@ fedclient-adaptive = ["fedclient", "sparq-fedplan/adaptive-replan"]
 # sq-fx5id: bounded, per-query pattern-level ASK/cardinality probing. OFF by
 # default and implies the client surface whose SSRF-guarded Fetcher + planner bridge it reuses.
 pattern_probe = ["fedclient"]
+# Whole SPARQL queries over several sources (`Federation`). `sparq-engine` evaluates what no
+# source can, and reads the solutions of each part through a local SERVICE handler.
+federate = ["pattern_probe", "sparq-engine/service-local"]
 
 [dependencies]
 # REUSE: the cost-based planner + StreamJoin operator (planner-bridge §4.2, physical
@@ -113,8 +116,7 @@ oxiri = { version = "0.2", optional = true }
 # points one-way INTO the engine (never the reverse), so the boundary guard is unaffected.
 [dev-dependencies]
 sparq-core = { path = "../sparq-core" }
-# `service-local` lets the `federate` example hand the solutions of each pattern to the engine.
-sparq-engine = { path = "../sparq-engine", features = ["service", "service-local"] }
+sparq-engine = { path = "../sparq-engine", features = ["service"] }
 # sq-my8wd.2: stand up a REAL in-process `sparq-server` loopback endpoint on
 # `127.0.0.1:0` in `tests/endpoint_loopback_result_equals_local.rs` (gated on `fedclient`), so
 # the `Endpoint` SRJ adapter + `discovery` are driven over the crate's own native `ureq` HTTP
@@ -133,4 +135,4 @@ sparq-lws-core = { path = "../sparq-lws-core", default-features = false, feature
 # Runs one query over several endpoints: the sparq column of `bench/federation`.
 [[example]]
 name = "federate"
-required-features = ["pattern_probe"]
+required-features = ["federate"]

@@ -7,7 +7,7 @@
 //! [`StreamingJoin`].
 
 use crate::operators::{
-    bgp_vars, fetch_leaf_relation, natural_join, rel_row_project, separate_blanks,
+    bgp_vars, fetch_leaf_relation, has_blank, natural_join, rel_row_project, separate_blanks,
 };
 use crate::planner::pattern_vars;
 use crate::pushdown::{bind_block_size, render_values_block};
@@ -22,17 +22,18 @@ use sparq_fedplan::{
     plan_bgp, JoinAlgo, JoinNode, PatternSources, PlanOptions, SourceDescriptor, Term,
     TriplePattern,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
-type Source = Arc<dyn FederatedSource + Send + Sync>;
+pub(crate) type Source = Arc<dyn FederatedSource + Send + Sync>;
 
 /// The solutions of the patterns. The caller applies the [`Select::residual`] filters, then
 /// ORDER BY, the projection and LIMIT.
 pub struct Answers {
-    /// The solutions, as they arrive. Duplicates are kept, and there is no defined order.
+    /// The solutions, as they arrive, in no defined order. Solutions that differ only in
+    /// variables left out of `vars` stay separate.
     pub solutions: SolutionStream,
     /// The variables of each solution. Variables that the query does not need are left out.
     pub vars: Vec<String>,
@@ -50,11 +51,33 @@ impl Select {
     /// Send the requests for this `selection`. Source `i` is described by `descriptors[i]` and
     /// `caps[i]` and is asked through `sources[i]`.
     ///
-    /// A pattern kept for several sources gets all their solutions, as SPARQL's UNION would.
-    /// The names of blank nodes mean nothing outside one answer, so each answer gets its own,
-    /// and the stream ends with an error if two answers had to be joined on a blank node.
+    /// The answer is that of the merged data of all sources: a triple that several of them have
+    /// counts once, and no two sources share a blank node. The names of blank nodes mean nothing
+    /// outside one answer, so each answer gets its own, and the stream ends with
+    /// [`FedError::BlankNode`] if two answers of one source had to be joined on a blank node.
     pub fn stream(
         &self,
+        selection: &[PatternSources],
+        descriptors: &[SourceDescriptor],
+        caps: &[Capability],
+        sources: &[Source],
+        opts: &StreamOptions,
+    ) -> Result<Answers, String> {
+        self.stream_from(None, None, selection, descriptors, caps, sources, opts)
+    }
+
+    /// [`stream`](Self::stream), joined with the solutions in `seed`. Their variables must be
+    /// bound in every row and occur in the patterns. Where that is cheaper, the sources are
+    /// asked only for solutions that agree with a row of `seed`.
+    ///
+    /// The source `own`, if any, is in this process and has the triples with blank nodes of all
+    /// the others. Its names are the same in every answer. Where it is asked for a pattern too,
+    /// such triples of the others are left out.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stream_from(
+        &self,
+        seed: Option<Relation>,
+        own: Option<usize>,
         selection: &[PatternSources],
         descriptors: &[SourceDescriptor],
         caps: &[Capability],
@@ -78,30 +101,37 @@ impl Select {
             let cap = &caps[request.group.source];
             let first = &self.bgp.patterns[patterns[0]];
             let fragment = matches!(cap.interface, Interface::BrTpf | Interface::Tpf);
+            let index = request.group.source;
+            let asked_too = (0..self.bgp.len()).filter(|i| {
+                !patterns.contains(i) && selection[*i].candidates.iter().any(|c| c.source == index)
+            });
             let arm = Arm {
-                source: Arc::clone(&sources[request.group.source]),
+                index,
+                own: own == Some(index),
+                named: false,
+                source: Arc::clone(&sources[index]),
+                joined: asked_too
+                    .flat_map(|i| pattern_vars(&self.bgp.patterns[i]))
+                    .collect(),
                 block: if fragment { 0 } else { bind_block_size(cap) },
                 ask: if fragment {
                     Ask::Fragment(first.clone())
                 } else {
-                    Ask::Sparql(request.pushed.sub)
+                    Ask::Sparql(request.pushed.sub, None)
                 },
             };
             match leaves.iter_mut().find(|l| l.patterns == patterns) {
                 Some(leaf) => leaf.arms.push(arm),
                 None => {
                     let vars = match &arm.ask {
-                        Ask::Sparql(sub) => sub.project.clone(),
+                        Ask::Sparql(sub, _) => sub.project.clone(),
                         Ask::Fragment(tp) => pattern_vars(tp),
                     };
-                    let joins = |v: &String| {
-                        self.bgp.patterns.iter().enumerate().any(|(i, tp)| {
-                            !patterns.contains(&i) && tp.vars().iter().any(|t| t.0 == *v)
-                        })
-                    };
+                    let rows = patterns.iter().map(|&p| selection[p].total_cardinality());
                     leaves.push(Leaf {
-                        joined: vars.iter().filter(|v| joins(v)).cloned().collect(),
                         vars,
+                        rows: rows.fold(f64::INFINITY, f64::min),
+                        algo: None,
                         patterns,
                         arms: vec![arm],
                     })
@@ -115,34 +145,96 @@ impl Select {
         order(&tree.root, &mut steps);
         let step = |leaf: &Leaf| steps.iter().position(|(p, _)| leaf.patterns.contains(p));
         leaves.sort_by_key(step);
-
-        let arms = leaves.iter().map(|l| l.arms.len()).sum();
-        // Every scan is queued before the first solution is read, so the queue holds them all.
-        let pool = ScatterPool::new(opts.workers, arms);
-        let mut leaves = leaves.into_iter();
-        let first = leaves.next().ok_or("Missing pattern")?;
-        let mut vars = first.vars.clone();
-        let mut solutions = scan(first, &pool, opts);
-        for leaf in leaves {
-            let key: Vec<String> = vars
-                .iter()
-                .filter(|v| leaf.vars.contains(v))
-                .cloned()
-                .collect();
-            let algo = step(&leaf).and_then(|i| steps[i].1);
-            let block = leaf.arms.iter().map(|a| a.block).min().unwrap_or(0);
-            let join =
-                StreamingJoin::new(&vars, &leaf.vars, opts.join_opts.clone(), opts.channel_cap);
-            let joined = join.out_vars().to_vec();
-            solutions = if algo == Some(JoinAlgo::Bind) && block > 0 && !key.is_empty() {
-                bind_join(solutions, vars, key, leaf, block, opts)
-            } else {
-                join.run(solutions, scan(leaf, &pool, opts))
-            };
-            vars = joined;
+        for leaf in &mut leaves {
+            leaf.algo = step(leaf).and_then(|i| steps[i].1);
+            let own = leaf.arms.iter().any(|a| a.own);
+            for arm in &mut leaf.arms {
+                arm.named = own && !arm.own;
+            }
         }
-        Ok(Answers { solutions, vars })
+        Ok(join_leaves(seed, leaves, opts))
     }
+}
+
+/// Ask one source for the solutions of `sub`, joined with `seed` as in
+/// [`Select::stream_from`]. A `VALUES` block with keys goes into each `place` of the query.
+#[cfg(feature = "federate")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ask_one(
+    seed: Option<Relation>,
+    index: usize,
+    source: &Source,
+    cap: &Capability,
+    sub: SubQuery,
+    place: String,
+    rows: f64,
+    opts: &StreamOptions,
+) -> Answers {
+    let leaf = Leaf {
+        patterns: Vec::new(),
+        vars: sub.project.clone(),
+        rows,
+        algo: None,
+        arms: vec![Arm {
+            index,
+            own: false,
+            named: false,
+            source: Arc::clone(source),
+            joined: Vec::new(),
+            block: bind_block_size(cap),
+            ask: Ask::Sparql(sub, Some(place)),
+        }],
+    };
+    join_leaves(seed, vec![leaf], opts)
+}
+
+/// Join the leaves in their order. After a `seed`, those that share a variable with the
+/// solutions so far go first.
+fn join_leaves(
+    seed: Option<Relation>,
+    mut leaves: Vec<Leaf>,
+    opts: &StreamOptions,
+) -> Answers {
+    let arms = leaves.iter().map(|l| l.arms.len()).sum();
+    // Every scan is queued before the first solution is read, so the queue holds them all.
+    let pool = ScatterPool::new(opts.workers, arms);
+    let seeds = seed.as_ref().map(|s| s.rows.len() as f64);
+    let (mut vars, mut solutions) = match seed {
+        Some(seed) => (
+            seed.vars.clone(),
+            SolutionStream::from_rows(seed.vars, seed.rows),
+        ),
+        None => {
+            let first = leaves.remove(0);
+            (first.vars.clone(), scan(first, &pool, opts))
+        }
+    };
+    while !leaves.is_empty() {
+        let next = leaves
+            .iter()
+            .position(|l| seeds.is_some() && l.vars.iter().any(|v| vars.contains(v)));
+        let leaf = leaves.remove(next.unwrap_or(0));
+        let key: Vec<String> = vars
+            .iter()
+            .filter(|v| leaf.vars.contains(v))
+            .cloned()
+            .collect();
+        let bind = match seeds {
+            Some(seeds) => seeds <= leaf.rows,
+            None => leaf.algo == Some(JoinAlgo::Bind),
+        };
+        let others = leaf.arms.iter().filter(|a| !a.own);
+        let block = others.map(|a| a.block).min().unwrap_or(0);
+        let join = StreamingJoin::new(&vars, &leaf.vars, opts.join_opts.clone(), opts.channel_cap);
+        let joined = join.out_vars().to_vec();
+        solutions = if bind && block > 0 && !key.is_empty() {
+            bind_join(solutions, vars, key, leaf, block, opts)
+        } else {
+            join.run(solutions, scan(leaf, &pool, opts))
+        };
+        vars = joined;
+    }
+    Answers { solutions, vars }
 }
 
 /// The patterns in join order, each with the algorithm that joins it to those before it.
@@ -162,35 +254,48 @@ fn order(node: &JoinNode, out: &mut Vec<(usize, Option<JoinAlgo>)>) {
 struct Leaf {
     patterns: Vec<usize>,
     vars: Vec<String>,
-    /// The variables that a pattern of another leaf uses too.
-    joined: Vec<String>,
+    /// About how many solutions the sources have for this leaf.
+    rows: f64,
+    /// How the plan joins the leaf to those before it.
+    algo: Option<JoinAlgo>,
     arms: Vec<Arm>,
 }
 
 struct Arm {
+    index: usize,
+    /// Whether this is the source in this process that has the blank nodes of all others.
+    own: bool,
+    /// Whether to leave out triples with blank nodes, because such a source has them.
+    named: bool,
     source: Source,
+    /// The variables of the patterns that this source gets in other requests.
+    joined: Vec<String>,
     ask: Ask,
     /// The largest `VALUES` block for this source. Zero means that it takes none.
     block: usize,
 }
 
 enum Ask {
-    Sparql(SubQuery),
+    /// The text in the query that a `VALUES` block replaces. Without it, the block goes to the
+    /// start of the WHERE clause.
+    Sparql(SubQuery, Option<String>),
     Fragment(TriplePattern),
 }
 
 impl Arm {
-    fn fetch(&self, values: &str, vars: &[String], joined: &[String]) -> Result<Relation, FedError> {
+    fn fetch(&self, values: &str, vars: &[String]) -> Result<Relation, FedError> {
         let answer = match &self.ask {
             Ask::Fragment(tp) => fetch_leaf_relation(self.source.as_ref(), tp),
-            Ask::Sparql(sub) => {
-                // The first brace opens the WHERE clause: only variables come before it.
-                let sparql = sub.sparql.replacen('{', &format!("{{ {values}"), 1);
+            Ask::Sparql(sub, place) => {
+                let sparql = match place.as_deref() {
+                    // Only variables come before the first brace.
+                    None => sub.sparql.replacen('{', &format!("{{ {values}"), 1),
+                    Some("") => sub.sparql.clone(),
+                    Some(place) => sub.sparql.replace(place, values),
+                };
+                let project = sub.project.clone();
                 self.source
-                    .execute(&SubQuery {
-                        sparql,
-                        project: sub.project.clone(),
-                    })
+                    .execute(&SubQuery { sparql, project })
                     .map_err(InterpError::Source)
                     .and_then(|body| parse_srj(&body).map_err(InterpError::BadSrj))
             }
@@ -199,7 +304,13 @@ impl Arm {
             InterpError::Source(e) => e,
             e => FedError::Transport(e.to_string()),
         })?;
-        separate_blanks(&mut answer, joined)?;
+        if self.named {
+            let blank = |term: &RdfTerm| matches!(term, RdfTerm::BlankNode(_));
+            answer.rows.retain(|row| !row.iter().flatten().any(blank));
+        }
+        if !self.own {
+            separate_blanks(&mut answer, self.index, &self.joined)?;
+        }
         let project = |row: &Vec<_>| rel_row_project(&answer.vars, row, vars);
         let rows = answer.rows.iter().map(project).collect();
         Ok(Relation {
@@ -209,14 +320,36 @@ impl Arm {
     }
 }
 
+/// Drops the solutions that another source of the same leaf gave before. Such a leaf is one
+/// pattern with all its variables, so a solution stands for one triple of the merged data.
+#[derive(Default)]
+struct Merged(Option<Mutex<HashSet<Vec<Option<RdfTerm>>>>>);
+
+impl Merged {
+    fn new(leaf: &Leaf) -> Self {
+        Merged((leaf.arms.len() > 1).then(Mutex::default))
+    }
+
+    fn first(&self, row: &[Option<RdfTerm>]) -> bool {
+        self.0.as_ref().is_none_or(|seen| {
+            let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+            seen.insert(row.to_vec())
+        })
+    }
+}
+
 /// Ask every source of the leaf for all its solutions, one job for each source.
 fn scan(leaf: Leaf, pool: &ScatterPool, opts: &StreamOptions) -> SolutionStream {
     let (sink, stream) = SolutionStream::bounded(opts.channel_cap);
+    let merged = Arc::new(Merged::new(&leaf));
     for arm in leaf.arms {
-        let (sink, vars, joined) = (sink.clone(), leaf.vars.clone(), leaf.joined.clone());
-        pool.submit(move || match arm.fetch("", &vars, &joined) {
+        let (sink, vars, merged) = (sink.clone(), leaf.vars.clone(), Arc::clone(&merged));
+        pool.submit(move || match arm.fetch("", &vars) {
             Ok(answer) => {
                 for row in answer.rows {
+                    if !merged.first(&row) {
+                        continue;
+                    }
                     if !sink.emit(Solution::new(vars.clone(), row)) {
                         return;
                     }
@@ -232,23 +365,48 @@ fn scan(leaf: Leaf, pool: &ScatterPool, opts: &StreamOptions) -> SolutionStream 
 
 /// Join `left` with the leaf: collect solutions until they have `block` different keys, ask
 /// the sources for those keys only, and join the answers with the collected solutions.
+///
+/// No source is asked for a blank node. It can only match in answers of its own source, which
+/// are checked for it, or in the source in this process.
 fn bind_join(
     left: SolutionStream,
     left_vars: Vec<String>,
     key: Vec<String>,
-    leaf: Leaf,
+    mut leaf: Leaf,
     block: usize,
     opts: &StreamOptions,
 ) -> SolutionStream {
     let (sink, out) = SolutionStream::bounded(opts.channel_cap);
     let workers = opts.workers;
+    let own = leaf.arms.iter().position(|a| a.own);
+    let own = own.map(|i| leaf.arms.remove(i));
     let leaf = Arc::new(leaf);
     // Set when a request fails or nobody reads `out` any more: send no further requests.
     let stop = Arc::new(AtomicBool::new(false));
     thread::spawn(move || {
+        // The source in this process is asked once for everything.
+        let mut local: HashMap<Vec<Option<RdfTerm>>, Vec<Vec<Option<RdfTerm>>>> = HashMap::new();
+        if let Some(own) = own {
+            match own.fetch("", &leaf.vars) {
+                Ok(answer) => {
+                    for row in answer.rows {
+                        let k = rel_row_project(&answer.vars, &row, &key);
+                        local.entry(k).or_default().push(row);
+                    }
+                }
+                Err(e) => {
+                    sink.emit_err(e);
+                    return;
+                }
+            }
+        }
         // Its own pool: these jobs wait for the reader of `out`, which may itself be a bind join.
         let pool = ScatterPool::new(workers, workers);
         let ask = |rows: Vec<Vec<Option<RdfTerm>>>, keys: HashSet<Vec<Option<RdfTerm>>>| {
+            let mine = Relation {
+                vars: leaf.vars.clone(),
+                rows: keys.iter().filter_map(|k| local.get(k)).flatten().cloned().collect(),
+            };
             let (sink, leaf, key) = (sink.clone(), Arc::clone(&leaf), key.clone());
             let stop = Arc::clone(&stop);
             let left = Relation {
@@ -256,20 +414,34 @@ fn bind_join(
                 rows,
             };
             pool.submit(move || {
+                let send = |answer: &Relation| {
+                    let Relation { vars, rows } = natural_join(&left, answer);
+                    let mut rows = rows.into_iter();
+                    rows.all(|row| sink.emit(Solution::new(vars.clone(), row)))
+                };
+                if !send(&mine) {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                // A blank node only has a name in this process.
+                let named = |k: &&Vec<Option<RdfTerm>>| !k.iter().flatten().any(has_blank);
+                let keys: Vec<_> = keys.iter().filter(named).collect();
+                if keys.is_empty() {
+                    return;
+                }
                 // Without a block the source returns more than needed, never less.
-                let keys: Option<Vec<Vec<Term>>> = keys.iter().map(|k| values(k)).collect();
+                let keys: Option<Vec<Vec<Term>>> = keys.into_iter().map(|k| values(k)).collect();
                 let values = keys
                     .and_then(|keys| render_values_block(&key, &keys).ok())
                     .unwrap_or_default();
+                let merged = Merged::new(&leaf);
                 for arm in &leaf.arms {
                     if stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    let read = match arm.fetch(&values, &leaf.vars, &leaf.joined) {
-                        Ok(answer) => {
-                            let Relation { vars, rows } = natural_join(&left, &answer);
-                            rows.into_iter()
-                                .all(|row| sink.emit(Solution::new(vars.clone(), row)))
+                    let read = match arm.fetch(&values, &leaf.vars) {
+                        Ok(mut answer) => {
+                            answer.rows.retain(|row| merged.first(row));
+                            send(&answer)
                         }
                         Err(e) => {
                             sink.emit_err(e);
