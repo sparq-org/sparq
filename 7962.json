@@ -1,15 +1,14 @@
 {
  "pr": 7962,
- "sha": "c144cadfd033eee9cbe4e3c22d3382db98f6341d",
+ "sha": "33ec121684e51b16475e32574e17dcf7049826f2",
  "title": "feat(reason): a second N3 parser, generated from a grammar",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG71WpuZrJZ52kpFLFf7DRoX",
  "joined": "2026-12-29T22:51:23.091232+00:00",
- "hold_from": "2026-12-30T17:08:54.986077+00:00",
+ "hold_from": "2026-12-30T17:37:06.444025+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
