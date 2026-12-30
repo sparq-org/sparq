@@ -1,0 +1,14 @@
+{
+ "pr": 8026,
+ "sha": "2bae6cc3af7fc1b9d385dc3c88513dbe090516d7",
+ "title": "perf(reason-dl): classify an OWL 2 DL ontology on one growing model",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG71WpuZrJZ52kpFLFf7DRoX",
+ "joined": "2026-12-30T03:57:45.751297+00:00",
+ "hold_from": "2026-12-30T03:57:45.751297+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
