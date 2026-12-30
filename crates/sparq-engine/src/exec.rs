@@ -666,6 +666,10 @@ mod restrict;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod restrict_tests;
 #[cfg(not(target_arch = "wasm32"))]
+mod in_list;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod in_list_tests;
+#[cfg(not(target_arch = "wasm32"))]
 mod path_walk;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod path_group;
@@ -744,6 +748,10 @@ mod computed_tests;
 
 mod compiled;
 pub(crate) use self::compiled::*;
+mod constant_list;
+use constant_list::ConstantList;
+#[cfg(test)]
+mod constant_list_tests;
 
 /// Whether a unary call to this IRI is an XSD constructor handled by the
 /// engine before consulting the extension function registry.

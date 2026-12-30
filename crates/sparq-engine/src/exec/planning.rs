@@ -19,6 +19,17 @@ pub(crate) struct Prepared {
 /// Index lookup cost in scan rows for greedy plans and unlimited DP joins.
 pub(super) const BIND_PROBE_COST: usize = 8;
 
+/// The cost of one lookup where a plan starts from known keys, in triples that
+/// a scan reads. A compressed index decodes about half a block for it, which
+/// takes half as long per triple as the rest of a scan.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn probe_price(graph: &Graph) -> usize {
+    match graph.store().is_compressed() {
+        true => sparq_core::compress::BLOCK / 4,
+        false => BIND_PROBE_COST,
+    }
+}
+
 /// Interruptible joins budget for both range boundaries per driver row.
 /// Unlimited joins keep the fixed crossover even when updates are pending
 /// or multiple keys can share an ordered range.

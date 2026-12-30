@@ -1447,6 +1447,10 @@ pub(super) fn try_capped(
                     return try_single_scan(graph, &patterns[0], pat_filters[0], Some(cap), None);
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(b) = in_list::try_listed(graph, local, p, &filters, cap)? {
+                return Ok(Some(b));
+            }
             #[cfg(feature = "value-join")]
             if let Some(b) = eqjoin::try_capped_component_join(graph, local, p, &patterns, &filters, cap)? {
                 return Ok(Some(b));
@@ -2811,11 +2815,19 @@ pub(super) fn eval_pattern_to(
                 return Ok(b);
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(b) = in_list::try_listed(graph, local, p, &filters, usize::MAX)? {
+            return Ok(b);
+        }
         return eval_conjunctive_to(graph, local, &patterns, filters, projection, sink);
     }
     match p {
         GraphPattern::Bgp { patterns } => eval_bgp(graph, patterns),
         GraphPattern::Filter { expr, inner } => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(b) = in_list::try_listed(graph, local, p, std::slice::from_ref(expr), usize::MAX)? {
+                return Ok(b);
+            }
             // (sq-zz8z, gh-51) Prefix-scoped-aggregate fast path: a
             // `GRAPH ?g { … } FILTER(STRSTARTS(STR(?g), "prefix"))` (the PSS multi-tenant
             // `usage(prefix)` shape) only needs the named graphs whose IRI starts with `prefix`.

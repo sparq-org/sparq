@@ -48,7 +48,8 @@ pub(super) enum CompiledExpr {
     UnaryMinus(Box<Self>),
     If(Box<Self>, Box<Self>, Box<Self>),
     Coalesce(Vec<Self>),
-    In(Box<Self>, Vec<Self>),
+    // Boxed, because a larger expression makes every match on it slower.
+    In(Box<Self>, Box<ConstantList>),
     FunctionCall(spargebra::algebra::Function, Vec<Self>),
     /// `EXISTS` is kept uncompiled: it re-evaluates the inner graph pattern per row.
     Exists(Box<GraphPattern>),
@@ -117,11 +118,16 @@ pub(super) fn idfast_rewrite(e: &mut CompiledExpr, nonlit_cols: &FxHashSet<usize
             idfast_rewrite(b, nonlit_cols);
             idfast_rewrite(c, nonlit_cols);
         }
-        C::Coalesce(es) | C::In(_, es) | C::FunctionCall(_, es) => {
+        C::Coalesce(es) | C::FunctionCall(_, es) => {
+            for x in es {
+                idfast_rewrite(x, nonlit_cols);
+            }
+        }
+        C::In(_, es) => {
             // `In(a, list)` keeps `a` unchanged (its top-level shape is not an Equal), but its list
             // items are ordinary expressions; only the list items recurse here (a is not rewritten
             // because `IN` is not an `=`; leaving it exact is correct and simplest).
-            for x in es {
+            for x in es.iter_mut() {
                 idfast_rewrite(x, nonlit_cols);
             }
         }
@@ -181,7 +187,8 @@ pub(super) fn compile_expr(e: &Expression, b: &Bindings, local: &LocalVocab) -> 
         ),
         Coalesce(es) => CompiledExpr::Coalesce(es.iter().map(|ce| compile_expr(ce, b, local)).collect()),
         In(a, list) => {
-            CompiledExpr::In(Box::new(compile_expr(a, b, local)), list.iter().map(|ce| compile_expr(ce, b, local)).collect())
+            let items = list.iter().map(|ce| compile_expr(ce, b, local)).collect();
+            CompiledExpr::In(Box::new(compile_expr(a, b, local)), Box::new(ConstantList::new(items, b.rows.len())))
         }
         FunctionCall(f, args) => {
             CompiledExpr::FunctionCall(f.clone(), args.iter().map(|ce| compile_expr(ce, b, local)).collect())
@@ -2494,13 +2501,18 @@ fn eval_compiled_inner(
             Ok(Value::Error)
         }
         In(a, list) => {
+            if let Var(Some(col)) = a.as_ref() {
+                if let Some(found) = list.find(graph, local, row[*col]) {
+                    return Ok(found);
+                }
+            }
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(found) = borrowed::any_equal(graph, row, a, list) {
                 return Ok(Value::Bool(found));
             }
             let x = eval_compiled(graph, local, b, row, a)?;
             let mut errored = false;
-            for c in list {
+            for c in list.iter() {
                 let y = eval_compiled(graph, local, b, row, c)?;
                 match values_equal(&x, &y) {
                     Some(true) => return Ok(Value::Bool(true)),

@@ -68,6 +68,22 @@ pub(super) fn operand(
     try_restricted(graph, local, p, known, 1.0 / BIND_PROBE_COST as f64)
 }
 
+/// The solutions of a filtered `p` that are compatible with a row of `known`,
+/// if its filter drops all others, or `None` to evaluate `p` as usual.
+pub(super) fn compatible(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    p: &GraphPattern,
+    known: &Bindings,
+) -> Result<Option<Bindings>, String> {
+    let mark = trace::enabled().then(trace::checkpoint);
+    let b = restricted(graph, local, p, known, 1.0 / BIND_PROBE_COST as f64)?;
+    if let Some(mark) = mark.filter(|_| b.is_none()) {
+        trace::rewind(mark);
+    }
+    Ok(b)
+}
+
 /// A proof lists the triples that the ordinary plan reads.
 fn recording() -> bool {
     #[cfg(feature = "zk")]
@@ -332,6 +348,7 @@ fn seeded(
 /// A greedy join order and its estimated cost in triples read. A plan that
 /// starts from `keys` looks up every pattern. Any other plan can also scan.
 fn plan(graph: &Graph, prepared: &[Prepared], keys: Option<&Bindings>) -> (Vec<usize>, f64) {
+    let price = probe_price(graph) as f64;
     let mut cs = CsCtx::new(prepared);
     let mut ndv: FxHashMap<Variable, f64> = FxHashMap::default();
     let mut done = vec![false; prepared.len()];
@@ -356,7 +373,7 @@ fn plan(graph: &Graph, prepared: &[Prepared], keys: Option<&Bindings>) -> (Vec<u
     };
     while order.len() < prepared.len() {
         let (i, out, _) = goo_pick(graph, prepared, &done, &ndv, rows, &cs);
-        let lookups = rows * BIND_PROBE_COST as f64;
+        let lookups = rows * price;
         cost += if keys.is_some() { lookups + out } else { lookups.min(prepared[i].est as f64) + out };
         rows = out;
         done[i] = true;
@@ -369,10 +386,9 @@ fn plan(graph: &Graph, prepared: &[Prepared], keys: Option<&Bindings>) -> (Vec<u
 
 /// Join one pattern by looking up its known variables for each row. Return
 /// `None` once that has taken all of the `work` left.
-fn look_up(graph: &Graph, input: Bindings, pattern: &Prepared, work: &mut usize) -> Result<Option<Bindings>, String> {
+pub(super) fn look_up(graph: &Graph, input: Bindings, pattern: &Prepared, work: &mut usize) -> Result<Option<Bindings>, String> {
     let store = graph.store();
-    // Reading a range of these stores copies it.
-    let copies = store.is_compressed() || store.has_overlay();
+    let price = probe_price(graph);
     let columns: [Option<usize>; 3] =
         std::array::from_fn(|pos| pattern.pos_vars[pos].as_ref().and_then(|v| input.col(v)));
     let new: SmallVec<[usize; 3]> =
@@ -390,24 +406,27 @@ fn look_up(graph: &Graph, input: Bindings, pattern: &Prepared, work: &mut usize)
                 *slot = Some(row[col]);
             }
         }
-        let mut spend = |triples: usize| {
-            let left = work.checked_sub(BIND_PROBE_COST + triples);
+        let mut spend = |cost: usize| {
+            let left = work.checked_sub(cost);
             *work = left.unwrap_or(0);
-            left.is_some()
+            left.map_or(ControlFlow::Break(()), |_| ControlFlow::Continue(()))
         };
-        if copies && !spend(store.estimate(&bound)) {
+        if spend(price).is_break() {
             return Ok(None);
         }
-        let scan = store.scan(&bound);
-        if !copies && !spend(scan.rows.len()) {
+        let done = store.scan_batches(&bound, None, |scan| {
+            spend(scan.rows.len())?;
+            rows.extend(scan.rows.iter().map(|triple| {
+                let spo = scan.to_spo(triple);
+                let mut out = row.clone();
+                out.extend(new.iter().map(|&pos| spo[pos]));
+                out
+            }));
+            ControlFlow::Continue(())
+        });
+        if done.is_break() {
             return Ok(None);
         }
-        rows.extend(scan.rows.iter().map(|triple| {
-            let spo = scan.to_spo(triple);
-            let mut out = row.clone();
-            out.extend(new.iter().map(|&pos| spo[pos]));
-            out
-        }));
     }
     budget::check_with_width(rows.len(), vars.len())?;
     Ok(Some(Bindings::unsorted(vars, rows)))

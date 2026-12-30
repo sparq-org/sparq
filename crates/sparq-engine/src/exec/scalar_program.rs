@@ -60,6 +60,12 @@ enum Op<'a> {
         col: usize,
         iris: Vec<(Id, &'a oxrdf::NamedNode)>,
     },
+    /// A long list decides most values without the operations up to `end`.
+    Listed {
+        col: usize,
+        items: &'a ConstantList,
+        end: usize,
+    },
     PlainTest {
         col: usize,
         function: &'a Function,
@@ -196,8 +202,11 @@ impl<'a> Program<'a> {
             In(needle, items) => {
                 // A non-empty list of constant IRIs compares by identity even
                 // for literal needles. Keep the names too for query-local ids.
+                let mut indexed = None;
                 if let Var(Some(col)) = needle.as_ref() {
-                    if !items.is_empty() && items.iter().all(|e| matches!(e, NamedNode(_))) {
+                    if items.is_indexed() {
+                        indexed = Some((self.push(dst, Op::Jump(0)), *col));
+                    } else if !items.is_empty() && items.iter().all(|e| matches!(e, NamedNode(_))) {
                         let iris = items
                             .iter()
                             .map(|e| {
@@ -212,13 +221,16 @@ impl<'a> Program<'a> {
                 self.emit(graph, needle, dst + 1)?;
                 self.push(dst, Op::Bool(false));
                 let mut jumps = SmallVec::<[usize; 4]>::new();
-                for item in items {
+                for item in items.iter() {
                     self.emit(graph, item, dst + 2)?;
                     jumps.push(self.push(dst, Op::Jump(0)));
                 }
                 let end = self.code.len();
                 for jump in jumps {
                     self.code[jump].1 = Op::InItem(end);
+                }
+                if let Some((jump, col)) = indexed {
+                    self.code[jump].1 = Op::Listed { col, items, end };
                 }
                 return Some(());
             }
@@ -403,6 +415,13 @@ pub(super) fn eval_scalar(
                 }
                 Some(false) => continue,
                 None => Value::Error,
+            },
+            Op::Listed { col, items, end } => match items.find(graph, local, row[col]) {
+                Some(found) => {
+                    pc = end;
+                    found
+                }
+                None => continue,
             },
             Op::IriIn { col, ref iris } => {
                 let id = row[col];

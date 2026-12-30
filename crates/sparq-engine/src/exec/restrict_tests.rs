@@ -1,29 +1,29 @@
-use super::restrict::{operand, repeatable, ABANDONED, ALWAYS, OPTIMISTIC, SEEDED};
+use super::restrict::{look_up, operand, repeatable, ABANDONED, ALWAYS, OPTIMISTIC, SEEDED};
 use super::*;
 use std::fmt::Write;
 
-const PREFIX: &str = "PREFIX : <http://ex/> ";
+pub(super) const PREFIX: &str = "PREFIX : <http://ex/> ";
 
 /// A small random number generator for repeatable test data.
-struct Random(u64);
+pub(super) struct Random(u64);
 
 impl Random {
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
     }
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         ((self.0 >> 16) % n as u64) as usize
     }
-    fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+    pub(super) fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
         of[self.below(of.len())]
     }
 }
 
 /// Four predicates between a few nodes and values, some of them in named graphs.
-fn dataset(seed: u64) -> Graph {
+pub(super) fn dataset(seed: u64) -> Graph {
     let mut random = Random::new(seed);
     let mut trig = PREFIX.to_owned();
     for _ in 0..80 {
@@ -45,7 +45,7 @@ fn dataset(seed: u64) -> Graph {
     Graph::load_dataset(&trig, "trig").unwrap()
 }
 
-fn sorted(g: &Graph, q: &str) -> Vec<String> {
+pub(super) fn sorted(g: &Graph, q: &str) -> Vec<String> {
     let result = crate::query(g, q).unwrap_or_else(|e| panic!("{e}: {q}"));
     let mut names: Vec<usize> = (0..result.vars.len()).collect();
     names.sort_by_key(|&c| result.vars[c].as_str().to_owned());
@@ -58,7 +58,7 @@ fn sorted(g: &Graph, q: &str) -> Vec<String> {
 
 /// The rows, checked against joins of two complete operands. Also how many
 /// patterns started from known keys.
-fn check(g: &Graph, q: &str) -> (Vec<String>, usize) {
+pub(super) fn check(g: &Graph, q: &str) -> (Vec<String>, usize) {
     let q = format!("{PREFIX}{q}");
     let always = ALWAYS.replace(false);
     let enabled = sip::set_enabled(false);
@@ -76,7 +76,7 @@ fn check(g: &Graph, q: &str) -> (Vec<String>, usize) {
 }
 
 /// Operands that start from the keys `?a` and `?b` of the other side.
-const SEEDS: &[&str] = &[
+pub(super) const SEEDS: &[&str] = &[
     "?a :p1 ?x",
     "?x :p1 ?a . ?x :p2 ?y",
     "?a :p1 ?x FILTER(?x != :n1)",
@@ -303,6 +303,28 @@ fn a_remote_part_keeps_the_ordinary_plan() {
     }
 }
 
+/// One key can have most of the triples of a pattern.
+#[test]
+fn a_lookup_stops_within_a_long_range() {
+    let subjects: String = (0..2000).map(|i| format!(":s{i} :p :o .\n")).collect();
+    let g = Graph::load_str(&format!("{PREFIX}{subjects}"), "turtle").unwrap();
+    let patterns = super::wcoj_tests::bgp(&format!("{PREFIX}SELECT * {{ ?s :p ?o }}"));
+    for g in [g.fork(), g.into_compressed()] {
+        let pattern = &prepare_bgp(&g, &patterns).unwrap()[0];
+        let object = g.id_of(&Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/o")));
+        let key = || {
+            let rows = vec![object.into_iter().collect()];
+            Bindings::unsorted(vec![Variable::new_unchecked("o")], rows)
+        };
+        let enough = 2000 + probe_price(&g);
+        for (mut work, rows) in [(enough, Some(2000)), (enough - 1, None)] {
+            let found = look_up(&g, key(), pattern, &mut work).unwrap();
+            assert_eq!(found.map(|b| b.rows.len()), rows);
+            assert_eq!(work, 0);
+        }
+    }
+}
+
 /// The second plan stops at its limit and begins again.
 #[test]
 fn a_trace_has_each_operator_once() {
@@ -342,7 +364,7 @@ fn a_trace_has_each_operator_once() {
     }
 }
 
-fn group(random: &mut Random, depth: usize) -> String {
+pub(super) fn group(random: &mut Random, depth: usize) -> String {
     let mut out = String::new();
     for _ in 0..=random.below(3) {
         let (a, b) = (
