@@ -230,6 +230,13 @@ per-comparison reparsing. Forks start with an empty memo; dictionary appends ext
 initialized entries only for new temporal IDs. Cold mmap lookup still scans temporal
 flags and parses all cached temporal literals; selective cold-read performance remains
 unmeasured. See [cache work and benchmark scope](temporal-cache-work.md).
+
+`xsd:time`, the three duration datatypes and the Gregorian ones (`xsd:gYear`, ...) also
+compare by value, outside that cache: `"PT60M"^^xsd:duration = "PT1H"^^xsd:duration`.
+The order is the partial one of XSD, so `<` between `P1M` and `P30D` is an error, as is
+any comparison of a time with a zone against one without at most 14 hours away. `ORDER BY`,
+`MIN` and `MAX` place such pairs deterministically. Durations of all three datatypes sort
+together. `xsd:hexBinary` and `xsd:base64Binary` still compare by their text.
 SECONDS preserves all validated
 fractional digits as an xsd:decimal result; this does not expand finite decimal
 arithmetic. See [exact temporal scope](../zk-query-proofs/references/exact-temporals.md).
