@@ -100,6 +100,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   target, assignee or constraint stated for the whole policy, and an inherited policy that is
   not in the document. State these on each rule.
 
+- **sparq-core** keeps less in memory for each term. The cached values of numbers and dates
+  now take one bit and a running count for a term without such a value, where at most a
+  quarter of the terms have one. Until now every term had room for a number (#3189).
+
 - **Workspace Rust callers** now use `p256` 0.14. The JOSE, SAML and SSI helpers
   in `sparq-lws-authn` and its suites use `p256::PublicKey`. The ECDSA helpers in
   `sparq-vc` and `sparq-zk-answers` use `p256::ecdsa::VerifyingKey` and
