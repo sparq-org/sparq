@@ -2791,6 +2791,102 @@ mod tests {
         assert!(has_fresh, "a fresh alpha-renamed existential var must appear in body");
     }
 
+    /// The renamed variable of an `Exists` never takes the name of a variable that the rule
+    /// uses elsewhere, wherever in the body that variable stands.
+    #[test]
+    fn a_renamed_variable_captures_no_variable_of_the_body() {
+        let iri = |local: &str| {
+            format!("<Const type=\"http://www.w3.org/2007/rif#iri\">http://ex/{local}</Const>")
+        };
+        let var = |name: &str| format!("<Var>{name}</Var>");
+        let taken = var("__ex0");
+        let list = format!("<List><items>{}{taken}</items></List>", iri("a"));
+        let frame = |s: &str, p: &str, o: &str| {
+            format!("<Frame><object>{s}</object><slot>{p}{o}</slot></Frame>")
+        };
+        let x = var("x");
+        for user in [
+            frame(&taken, &iri("q"), &x),
+            frame(&x, &taken, &iri("b")),
+            frame(&x, &iri("q"), &taken),
+            frame(&x, &iri("q"), &list),
+            format!("<Member><instance>{taken}</instance><class>{}</class></Member>", iri("C")),
+            format!("<Member><instance>{x}</instance><class>{taken}</class></Member>"),
+            format!("<Subclass><sub>{taken}</sub><sup>{}</sup></Subclass>", iri("C")),
+            format!("<Subclass><sub>{}</sub><sup>{taken}</sup></Subclass>", iri("C")),
+            format!("<Equal><left>{taken}</left><right>{x}</right></Equal>"),
+            format!("<Equal><left>{x}</left><right>{taken}</right></Equal>"),
+        ] {
+            let xml = format!(
+                "<Document xmlns=\"http://www.w3.org/2007/rif#\"><payload><Group><sentences>\
+                 <Forall><declare>{x}</declare><formula><Implies><if><And>\
+                 <formula><Exists><declare>{z}</declare><formula>{inner}</formula></Exists></formula>\
+                 <formula>{user}</formula></And></if><then>{head}</then></Implies></formula></Forall>\
+                 </sentences></Group></payload></Document>",
+                z = var("z"),
+                inner = frame(&x, &iri("p"), &var("z")),
+                head = frame(&x, &iri("r"), &iri("b")),
+            );
+            let doc = import(xml.as_bytes()).unwrap_or_else(|e| panic!("{user}: {e:?}"));
+            let Atom::Frame { val: Term::Var(renamed), .. } = &doc.rules[0].body[0] else {
+                panic!("{user}: the body starts with the frame of the Exists");
+            };
+            assert!(renamed != "z" && renamed != "__ex0", "{user}: z became {renamed}");
+        }
+    }
+
+    /// An attribute in another namespace is not the unqualified RIF attribute of that name.
+    #[test]
+    fn a_prefixed_attribute_is_not_read() {
+        let xml = br#"<Document xmlns="http://www.w3.org/2007/rif#" xmlns:x="http://ex/ns#">
+  <payload><Group><sentences>
+    <Frame>
+      <object><Const x:type="http://ex/other" type="http://www.w3.org/2007/rif#iri">http://ex/s</Const></object>
+      <slot>
+        <Const type="http://www.w3.org/2007/rif#iri">http://ex/p</Const>
+        <Const type="http://www.w3.org/2007/rif#iri">http://ex/o</Const>
+      </slot>
+    </Frame>
+  </sentences></Group></payload>
+</Document>"#;
+        let doc = import(xml).expect("a foreign attribute is ignored");
+        let Atom::Frame { obj, .. } = &doc.rules[0].head[0] else { panic!("a frame") };
+        assert_eq!(obj, &Term::Iri("http://ex/s".to_string()));
+    }
+
+    /// `<External>` takes an `<Atom>` or an `<Expr>`, and names any other element it finds.
+    #[test]
+    fn an_external_holds_an_atom_or_an_expression() {
+        let document = |tag: &str| {
+            format!(
+                "<Document xmlns=\"http://www.w3.org/2007/rif#\"><payload><Group><sentences>\
+                 <Forall><declare><Var>x</Var></declare><formula><Implies><if><And>\
+                 <formula><Member><instance><Var>x</Var></instance>\
+                 <class><Const type=\"http://www.w3.org/2007/rif#iri\">http://ex/C</Const></class>\
+                 </Member></formula><formula><External><content><{tag}>\
+                 <op><Const type=\"http://www.w3.org/2007/rif#iri\">\
+                 http://www.w3.org/2007/rif-builtin-predicate#numeric-less-than</Const></op>\
+                 <args ordered=\"yes\"><Var>x</Var><Const \
+                 type=\"http://www.w3.org/2001/XMLSchema#integer\">3</Const></args>\
+                 </{tag}></content></External></formula></And></if><then>\
+                 <Member><instance><Var>x</Var></instance>\
+                 <class><Const type=\"http://www.w3.org/2007/rif#iri\">http://ex/D</Const></class>\
+                 </Member></then></Implies></formula></Forall></sentences></Group></payload></Document>"
+            )
+        };
+        for tag in ["Atom", "Expr"] {
+            let doc = import(document(tag).as_bytes()).unwrap_or_else(|e| panic!("{tag}: {e:?}"));
+            assert!(
+                matches!(&doc.rules[0].body[1], Atom::Builtin { op: Builtin::NumericLessThan, .. }),
+                "{tag}"
+            );
+        }
+        assert!(matches!(
+            import(document("Frame").as_bytes()),
+            Err(ImportError::UnrecognizedElement { tag }) if tag == "Frame"
+        ));
+    }
+
     /// Round-trip: parse minimal XML and verify structural equality with hand-built Document.
     #[test]
     fn test_round_trip_structural_equality() {
