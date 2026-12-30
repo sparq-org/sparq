@@ -255,11 +255,13 @@ pub(crate) fn value_words<let L: u32, let D: u32, let G: u32, let N: u32, let T:
     let text = BoundedVec::from_parts_unchecked(raw.lexical, raw.lexical_len);
     let date = c.dt == DT_DATE;
     let clock = date | (c.dt == DT_DATETIME);
-    let time = crate::ops_calendar::moment(text, date, false);
+    // One walk serves the date and the number that the text can be.
+    let scan = crate::term_calendar::scan(text);
+    let time = crate::ops_calendar::moment_of(scan.calendar(date), false);
     // ABS ignores a calendar value. Any other key needs its instant.
     let beyond = clock & time.beyond & !absolute;
     let instant = clock & time.valid;
-    let number = number(c, text, absolute);
+    let number = number(c, text, scan.number(), absolute);
     let (yes, truth) = crate::ops_number::truth_value(text);
     let truth = truth & (c.dt == DT_BOOLEAN);
     let (_, key) = crate::term_key::recompute(text, DT_BOOLEAN);
@@ -277,7 +279,7 @@ pub(crate) fn value_words<let L: u32, let D: u32, let G: u32, let N: u32, let T:
         else if (class == DATE) | (class == DATETIME) { time.second as Field }
         else { 0 };
     let fraction: [Field; L / FIELD_DIGITS + 1] =
-        fraction(text, time.fraction, time.end, instant & !date);
+        fraction(text, time, instant & !date);
     let plain = (class == 2) | (class == STRING) | (class == TAGGED);
     let mut out = [0; N + T + 1];
     out[0] = class * CLASS + small;
@@ -305,17 +307,18 @@ struct Number<let N: u32> {
     digits: [Field; N],
 }
 
-fn number<let L: u32>(c: TermCell, text: BoundedVec<u8, L>, absolute: bool) -> Number<L / FIELD_DIGITS + 1> {
+fn number<let L: u32>(
+    c: TermCell, text: BoundedVec<u8, L>, walk: crate::term_number::Number<L>, absolute: bool,
+) -> Number<L / FIELD_DIGITS + 1> {
     let integer = crate::term_key::integer_datatype(c.dt);
     let exact = integer | (c.dt == DT_DECIMAL);
     let single = c.dt == DT_FLOAT;
     let floating = single | (c.dt == DT_DOUBLE);
-    let walk = crate::term_number::read(text);
     let (class, key) = crate::term_key::decimal_number(walk, c.dt, integer).0;
     assert(!exact | (key == c.key), "numeric key differs from lexical form");
     let parts = crate::term_float::number_parts(text, walk);
     let (valid, nan, bits, side) = crate::term_float::ranked_parts(parts, single);
-    let wide = if single { crate::expr_arith::widen_float(bits) } else { bits };
+    let wide = crate::expr_arith::widened(bits, single);
     let (image_class, image_key) = crate::term_key::float_key(valid, nan, wide);
     assert(!floating | (image_key == c.key), "IEEE key differs from lexical form");
     let held = exact & (class != CLASS_NONE);
@@ -375,21 +378,14 @@ fn significant<let L: u32>(p: crate::term_float::Parts<L>, wanted: bool) -> [Fie
 
 // The digits of the seconds behind their point, FIELD_DIGITS to a word. Zeros
 // at the end do not matter.
-fn fraction<let L: u32>(text: BoundedVec<u8, L>, start: u32, end: u32, wanted: bool) -> [Field; L / FIELD_DIGITS + 1] {
-    let wanted = wanted & (start < end);
-    let mut out = [0; L / FIELD_DIGITS + 1];
-    // A year has four digits, so the point has at least nineteen bytes before it.
-    if L <= 20 {}
-    else if L <= FIELD_DIGITS + 20 {
-        let mut behind = [0; L + 1];
-        for k in 0..L - 20 {
-            let i = L - 1 - k;
-            behind[i] = behind[i + 1] + (text.get_unchecked(i) as Field - 48) * power_of_ten(k);
-        }
-        let (first, last, shift) = if wanted { (start, end, start - 20) } else { (L, L, 0) };
-        out[0] = (behind[first] - behind[last]) * power_of_ten(shift);
-    } else { out = aligned(text.storage(), 48, start, end, wanted); }
-    out
+fn fraction<let L: u32>(
+    text: BoundedVec<u8, L>, time: crate::ops_calendar::Moment, wanted: bool,
+) -> [Field; L / FIELD_DIGITS + 1] {
+    if L <= FIELD_DIGITS {
+        let mut out = [0; L / FIELD_DIGITS + 1];
+        if wanted { out[0] = time.places; }
+        out
+    } else { aligned(text.storage(), 48, time.fraction, time.end, wanted) }
 }
 
 // The digits from start to end, moved to the left.

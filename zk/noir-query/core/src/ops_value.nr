@@ -64,7 +64,7 @@ fn compare_instants<let L: u32, let M: u32>(
     x: BoundedVec<u8, L>, a: Moment, y: BoundedVec<u8, M>, b: Moment, op: u8,
 ) -> (Lane<bool>, bool) {
     assert(a.valid & b.valid, "calendar range");
-    let (equal, before) = fraction_order(x, a.fraction, a.end, y, b.fraction, b.end);
+    let (equal, before) = fraction_order(x, a, y, b);
     crate::expr_compare::time_relation(
         a.second, b.second, equal, before, op,
     )
@@ -138,7 +138,6 @@ pub(crate) struct TimeOperand<let L: u32> {
     cell: TermCell,
     text: BoundedVec<u8, L>,
     at: Moment,
-    tail: bool,
 }
 
 pub(crate) fn read_time<let L: u32, let D: u32, let G: u32>(
@@ -151,12 +150,7 @@ pub(crate) fn read_time<let L: u32, let D: u32, let G: u32>(
     let typed = date | stamp | (cell.dt == DT_DATETIME);
     at.valid = at.valid & typed;
     at.beyond = at.beyond & typed;
-    let mut tail = false;
-    for i in 0..L {
-        tail = tail | (!date & (i >= at.fraction + 3) & (i < at.end)
-            & (text.get_unchecked(i) != 48));
-    }
-    TimeOperand { cell, text, at, tail }
+    TimeOperand { cell, text, at }
 }
 
 pub(crate) fn time_equality<let L: u32>(x: TimeOperand<L>, y: TimeOperand<L>) -> (Lane<bool>, bool) {
@@ -196,7 +190,7 @@ pub(crate) fn time_parameter<let L: u32>(
             else { time / 1000 - before_epoch as i64 };
         crate::expr_compare::time_relation(
             x.at.second, (whole as u64) ^ 0x8000000000000000,
-            (x.at.millis == ms) & !x.tail, x.at.millis < ms, op,
+            (x.at.millis == ms) & x.at.precise, x.at.millis < ms, op,
         )
     }
 }
@@ -333,7 +327,7 @@ fn ordered_parameters_retain_digits_beyond_the_comparison_key() {
     let public_text = std::collections::bounded_vec::BoundedVec::<u8, 24>::from_array(
         "1969-12-31T23:59:59.999Z".as_bytes(),
     );
-    let parts = crate::term_key::calendar(public_text, false);
+    let parts = crate::term_calendar::calendar(public_text, false);
     target.key_class = parts.class;
     target.key = parts.key;
     assert(crate::expr_core::filter_accept(compare_parameter(cell, earlier, target, 3, gt)));

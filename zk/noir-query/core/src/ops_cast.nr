@@ -1,14 +1,14 @@
 //! Casts of one authenticated column. Every requested cast of a row reads
 //! the same whitespace-free text, digits and rounded images. The sources are
 //! those of SPARQL 17.5, and every result has its canonical XSD 1.1 form.
-use crate::expr_arith::{narrow_float, widen_float};
+use crate::expr_arith::{narrow_float, widened};
 use crate::expr_core::FLOAT;
 use crate::ops_decimal as fixed;
 use crate::ops_lexical::{literal, Opened};
 use crate::ops_number::{
     empty, ieee_key, ieee_literal, interpret, Interpreted, parse_float_parts, Parsed, plain, truth_value,
 };
-use crate::ops_number_format::{canonical, digits, scientific, special, spell, whole, Scales, Shortest};
+use crate::ops_number_format::{canonical, digits, name_special, scientific, spell, whole, Scales, Shortest};
 use crate::suite_constants::{DT_BOOLEAN, DT_DATETIME, DT_DECIMAL, DT_DOUBLE, DT_FLOAT, DT_STRING};
 use crate::table::{Table, TermCell, unbound};
 use std::collections::bounded_vec::BoundedVec;
@@ -301,7 +301,7 @@ fn row<let L: u32, let N: u32, let W: u32>(
 
     let float = value.ieee.ty == FLOAT;
     let bits = value.ieee.bits;
-    let wide = if float { widen_float(bits) } else { bits };
+    let wide = widened(bits, float);
     let measured = binary(if real { wide } else { 0 });
     let mut short: Shortest = std::mem::zeroed();
     let mut long: Shortest = std::mem::zeroed();
@@ -404,7 +404,7 @@ fn string_cast<let L: u32>(
     else if real {
         let spelling = if usual { whole(own.negative, own.mantissa, own.exponent) }
             else { scientific(own.negative, own.mantissa, own.exponent) };
-        text = copy(if own.special { special::<32>(own) } else { spell(spelling) });
+        text = copy(name_special(spell::<32>(spelling), own));
     } else if boolean {
         text = copy(BoundedVec::<u8, 5>::from_parts_unchecked(
             if yes { [116, 114, 117, 101, 0] } else { "false".as_bytes() }, if yes { 4 } else { 5 },

@@ -421,6 +421,16 @@ fn lexical_columns(
     Ok(columns)
 }
 
+// Rows that bind all their shared columns match by one name per row. The
+// other gadgets compare the cells of every pair.
+fn bound_suffix(plan: &Plan, left: NodeId, right: NodeId) -> &'static str {
+    if plan.binds_shared(left, right) {
+        "_bound"
+    } else {
+        ""
+    }
+}
+
 pub(super) fn indexed_join(
     i: usize,
     left: NodeId,
@@ -432,6 +442,7 @@ pub(super) fn indexed_join(
     let nodes = &wiring.plan.nodes;
     let output = &nodes[i].output;
     let cols = |id: NodeId| columns(&nodes[id as usize].output.variables, &output.variables);
+    let bound = bound_suffix(wiring.plan, left, right);
     writeln!(
         wiring.inputs,
         "    closed_pairs_{i}: [[u32; 2]; {}],",
@@ -440,7 +451,7 @@ pub(super) fn indexed_join(
     .unwrap();
     writeln!(
         out,
-        "    core::ops_closed_join::{method}(t{left}, t{right}, {}, {}, closed_pairs_{i}, t{i});",
+        "    core::ops_closed_join::{method}{bound}(t{left}, t{right}, {}, {}, closed_pairs_{i}, t{i});",
         cols(left),
         cols(right)
     )
@@ -467,7 +478,7 @@ pub(super) fn generate(
             right,
             condition,
             ..
-        } if plan.indexed_optional(*left, *right, condition.as_ref()) => {
+        } if plan.indexed_optional(condition.as_ref()) => {
             indexed_join(i, *left, *right, "optional", wiring, out)
         }
         C::CredentialProfile {
@@ -585,7 +596,8 @@ pub(super) fn generate(
         .unwrap(),
         C::Minus { left, right } => writeln!(
             out,
-            "    core::ops_closed_negation::minus(t{left}, t{right}, {}, t{i});",
+            "    core::ops_closed_negation::minus{}(t{left}, t{right}, {}, t{i});",
+            bound_suffix(plan, *left, *right),
             columns(schema(*right), schema(*left))
         )
         .unwrap(),
@@ -994,7 +1006,8 @@ fn predicate_source(
         }
         Predicate::SemiJoin(right) => writeln!(
             out,
-            "    let {name} = core::ops_closed_negation::semi_join(t{input}, t{right}, {});",
+            "    let {name} = core::ops_closed_negation::semi_join{}(t{input}, t{right}, {});",
+            bound_suffix(plan, input, *right),
             columns(
                 &plan.nodes[*right as usize].output.variables,
                 &plan.nodes[input as usize].output.variables

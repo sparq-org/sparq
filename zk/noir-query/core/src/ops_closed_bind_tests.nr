@@ -21,7 +21,7 @@ fn run(out:Table<2,2>){crate::ops_closed_extend::boolean(input(),[0,1],1,[Boolea
 #[test(should_fail_with="table padding")]fn bind_boolean_padding(){let mut out=append(empty::<2,2>(),[iri(1),boolean(true)],true);out.rows[1]=[iri(2),boolean(false)];crate::ops_closed_extend::boolean(append(empty::<2,1>(),[iri(1)],true),[0,1],1,[Boolean{value:true,is_error:false};2],out);}
 #[test(should_fail_with="operator capacity")]fn bind_boolean_overflow(){crate::ops_closed_extend::boolean(input(),[0,1],1,[Boolean{value:true,is_error:false};2],empty::<1,2>());}
 #[test]fn bind_error_keeps_an_unbound_solution(){crate::ops_closed_extend::boolean(input(),[0,1],1,[Boolean{value:false,is_error:true};2],append(append(empty::<2,2>(),[iri(1),unbound()],true),[iri(2),unbound()],true));}
-#[test(should_fail_with="operator rows")]fn bind_boolean_wrong_result(){let mut out=output();out.rows[0][1]=boolean(false);run(out);}
+#[test(should_fail_with="canonical permutation")]fn bind_boolean_wrong_result(){let mut out=output();out.rows[0][1]=boolean(false);run(out);}
 #[test]fn existence_can_feed_boolean_bind(){
     let right=append(empty::<2,1>(),[iri(3)],true);
     let values=crate::ops_closed_negation::existence([right,empty()]);

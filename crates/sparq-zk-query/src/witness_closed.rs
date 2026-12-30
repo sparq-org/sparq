@@ -126,7 +126,7 @@ pub(crate) fn append_join_pairs(plan: &Plan, trace: &Trace, out: &mut String) ->
                 right,
                 ref condition,
                 ..
-            }) if plan.indexed_optional(left, right, condition.as_ref()) => (
+            }) if plan.indexed_optional(condition.as_ref()) => (
                 left,
                 right,
                 Some(plan.nodes()[right as usize].output.capacity),

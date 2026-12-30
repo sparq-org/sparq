@@ -35,10 +35,10 @@ pub fn check_profiled<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let D:u3
             // The key of a string does not show whether the string has a value.
             public = public & (cell.key_class != 0x7f) & (cell.key_class != 0)
                 & (cell.key_class != 6) & (cell.key_class != 7);
-            let number=crate::ops_core_suite::read_number(raw[r][k],profiles[k]);
+            let values=crate::ops_core_suite::read_values(raw[r][k],cell.dt,profiles[k]);
             let opened=(r<input.len) & cell.bound & (cell.kind==3) & !public;
             if opened {
-                let (checked,mark)=crate::ops_core_suite::checked_profiled_literal(cell,raw[r][k],profiles[k],number);
+                let (checked,mark)=crate::ops_core_suite::checked_profiled_literal(cell,raw[r][k],profiles[k],values);
                 assert(equal_cell(checked,cell),"read opening differs from input cell");
                 marked=mark;
             } else {

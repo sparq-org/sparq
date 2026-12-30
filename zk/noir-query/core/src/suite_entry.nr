@@ -41,15 +41,20 @@ pub fn open_cell<let L: u32>(raw: TermOpening<L>, credential: u32) -> TermCell {
 pub fn open_bounded_cell<let L: u32, let D: u32, let G: u32>(
     raw: BoundedTermOpening<L, D, G>, credential: u32,
 ) -> TermCell {
-    if raw.bound {
-        open_term(raw.kind, BoundedVec::from_parts_unchecked(raw.lexical, raw.lexical_len),
-            BoundedVec::from_parts_unchecked(raw.datatype, raw.datatype_len),
-            BoundedVec::from_parts_unchecked(raw.language, raw.language_len), raw.key, credential)
-    } else {
+    if raw.bound { open_present::<L, D, G>(raw, credential) } else {
+        // The opening of kind zero has no characters, metadata or key.
         assert((raw.kind == 0) & (raw.lexical_len == 0) & (raw.datatype_len == 0) & (raw.language_len == 0), "non-zero padding");
-        assert_raw_padding(raw);
         padding()
     }
+}
+
+// An unbound opening passes every check here, as the default graph does. So the
+// checks need not depend on the binding, which would add a product to each.
+#[no_predicates]
+fn open_present<let L: u32, let D: u32, let G: u32>(raw: BoundedTermOpening<L, D, G>, credential: u32) -> TermCell {
+    open_term(raw.kind, BoundedVec::from_parts_unchecked(raw.lexical, raw.lexical_len),
+        BoundedVec::from_parts_unchecked(raw.datatype, raw.datatype_len),
+        BoundedVec::from_parts_unchecked(raw.language, raw.language_len), raw.key, credential)
 }
 
 pub fn open_quads<let N: u32, let L: u32>(raw: [[TermOpening<L>; 4]; N], credential: u32) -> [[TermCell; 4]; N] {

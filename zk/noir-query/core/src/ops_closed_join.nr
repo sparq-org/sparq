@@ -1,12 +1,19 @@
 //! Exact bounded join with a private inverse mapping for the canonical output.
-//! Complete pair counting and ordered equal-binding runs constrain a bijection.
-use crate::table::{TermCell,Table,empty,unbound,check_table,equal_row,same_row};
-use crate::ops_closed_common::compatible;
+//! The number of matches and rising pairs of equal output rows constrain a bijection.
+use crate::table::{Table, TermCell, check_table, empty, identity, packed, positions, Positions, same_row, unbound};
+use crate::matches::{live, matches};
 
 pub fn join<let A:u32,let B:u32,let R:u32,let VA:u32,let VB:u32,let V:u32>(
     left:Table<A,VA>,right:Table<B,VB>,ac:[u32;V],bc:[u32;V],
     pairs:[[u32;2];R],out:Table<R,V>) {
-    checked_join(left, right, ac, bc, pairs, false, out);
+    checked_join(left, right, ac, bc, false, pairs, false, out);
+}
+
+/// A join whose shared columns are bound in every row. Others are refused.
+pub fn join_bound<let A:u32,let B:u32,let R:u32,let VA:u32,let VB:u32,let V:u32>(
+    left:Table<A,VA>,right:Table<B,VB>,ac:[u32;V],bc:[u32;V],
+    pairs:[[u32;2];R],out:Table<R,V>) {
+    checked_join(left, right, ac, bc, true, pairs, false, out);
 }
 
 // An unmatched OPTIONAL row carries the public right capacity as a
@@ -14,59 +21,152 @@ pub fn join<let A:u32,let B:u32,let R:u32,let VA:u32,let VB:u32,let V:u32>(
 pub fn optional<let A:u32,let B:u32,let R:u32,let VA:u32,let VB:u32,let V:u32>(
     left:Table<A,VA>,right:Table<B,VB>,ac:[u32;V],bc:[u32;V],
     pairs:[[u32;2];R],out:Table<R,V>) {
-    checked_join(left, right, ac, bc, pairs, true, out);
+    checked_join(left, right, ac, bc, false, pairs, true, out);
+}
+
+/// An OPTIONAL whose shared columns are bound in every row. Others are refused.
+pub fn optional_bound<let A:u32,let B:u32,let R:u32,let VA:u32,let VB:u32,let V:u32>(
+    left:Table<A,VA>,right:Table<B,VB>,ac:[u32;V],bc:[u32;V],
+    pairs:[[u32;2];R],out:Table<R,V>) {
+    checked_join(left, right, ac, bc, true, pairs, true, out);
 }
 
 fn checked_join<let A:u32,let B:u32,let R:u32,let VA:u32,let VB:u32,let V:u32>(
-    left:Table<A,VA>,right:Table<B,VB>,ac:[u32;V],bc:[u32;V],
+    left:Table<A,VA>,right:Table<B,VB>,ac:[u32;V],bc:[u32;V],bound:bool,
     pairs:[[u32;2];R],optional:bool,out:Table<R,V>) {
     // Every left occurrence contributes at most max(1, B) rows.
     std::static_assert((A as u64) * (B as u64) <= 1048576, "closed join pair count");
     check_table(left);check_table(right);check_table(out);
-    for v in 0..V {assert((ac[v]<=VA)&(bc[v]<=VB),"join column");}
-    let mut count: u32 = 0;
-    let mut unmatched = [false; A];
-    // Count independently of the inverse map. An inactive right slot
-    // cannot suppress the fallback for a left occurrence.
+    // The number of matches does not depend on the inverse map. An inactive
+    // right slot cannot suppress the fallback for a left occurrence.
+    let found = matches(left, right, ac, bc, bound, false);
+    let pairs = checked_pairs(found.counts, left.len, live(right), pairs, optional, out.len);
+    if found.named {
+        // The sentinel has no name.
+        let names = pairs.left.read(found.left);
+        let expected = pairs.right.read(found.right);
+        for r in 0..R { assert(names[r] * (1 - pairs.fallback[r]) == expected[r], "join pair compatibility"); }
+    }
+    assert_merged(left, right, ac, bc, found.named, pairs, out);
+}
+
+/// The rows of the two tables that make each output row, and none for padding.
+pub(crate) struct Pairs<let A: u32, let B: u32, let R: u32> {
+    pub(crate) left: Positions<A, R>,
+    pub(crate) right: Positions<B, R>,
+    // One for a left row without a match. It has no right row.
+    pub(crate) fallback: [Field; R],
+    order: [Field; R],
+}
+
+// `counts` holds the number of matches of each left row.
+pub(crate) fn checked_pairs<let A: u32, let B: u32, let R: u32>(
+    counts: [Field; A], len: u32, rights: [bool; B], pairs: [[u32; 2]; R], optional: bool, out: u32,
+) -> Pairs<A, B, R> {
+    let mut count = 0;
+    let mut unmatched = [0; A];
     for i in 0..A {
-        let mut found = false;
-        for j in 0..B {
-            let (matches, _, _) = compatible(left.rows[i], right.rows[j], ac, bc);
-            let active = (i < left.len) & (j < right.len) & matches;
-            count = count + active as u32;
-            found = found | active;
-        }
-        unmatched[i] = optional & (i < left.len) & !found;
-        count = count + unmatched[i] as u32;
+        if optional { unmatched[i] = ((i < len) & (counts[i] == 0)) as Field; }
+        count += counts[i] + unmatched[i];
     }
-    assert(count<=R,"operator capacity");
-    assert(out.len==count,"operator length");
+    // The sum is below 2^21.
+    assert(!crate::term::bounded_lt::<28>(R as Field, count), "operator capacity");
+    assert(out as Field == count, "operator length");
+    // Safety: the loop below gives every position its only possible value.
+    let at = unsafe { places::<A, B, R>(pairs, out) };
+    let mut fallback = [0; R];
+    let mut order = [0; R];
     for r in 0..R {
-        let active = r < out.len;
-        let fallback = optional & (pairs[r][1] == B);
-        let valid = (pairs[r][0] < left.len) & ((pairs[r][1] < right.len) | fallback);
-        assert(!active|valid,"join pair index");
-        assert(active|((pairs[r][0]==0)&(pairs[r][1]==0)),"join pair padding");
-        if A > 0 {
-            let ai = if active & (pairs[r][0] < A) { pairs[r][0] } else { 0 };
-            assert(!active | (fallback == unmatched[ai]), "join fallback");
-            let mut row = crate::ops_closed_common::project_row(left.rows[ai], ac);
-            if B > 0 {
-                let bi = if active & (pairs[r][1] < B) { pairs[r][1] } else { 0 };
-                let (matches, _, merged) = compatible(left.rows[ai], right.rows[bi], ac, bc);
-                assert(!active | fallback | matches, "join pair compatibility");
-                if !fallback { row = merged; }
-            }
-            assert(!active | equal_row(row, out.rows[r]), "operator rows");
-        }
-        if r > 0 {
-            // The sentinel needs its own position after the last real pair.
-            let stride = B as u64 + 1;
-            let previous = pairs[r-1][0] as u64 * stride + pairs[r-1][1] as u64;
-            let current = pairs[r][0] as u64 * stride + pairs[r][1] as u64;
-            assert(!active|!same_row(out.rows[r-1],out.rows[r])|(previous<current),"join pair order");
-        }
+        let active = (r < out) as Field;
+        let (first, second) = (pairs[r][0] as Field, pairs[r][1] as Field);
+        assert((1 - active) * first == 0, "join pair padding");
+        assert((1 - active) * second == 0, "join pair padding");
+        assert(at[r][0] as Field == first + (1 - active) * A as Field, "join pair index");
+        assert(at[r][1] as Field == second + (1 - active) * B as Field, "join pair index");
+        if optional { fallback[r] = active * (second == B as Field) as Field; }
+        // The sentinel needs its own position after the last real pair.
+        order[r] = first * (B as Field + 1) + second;
     }
+    let left: Positions<A, R> = positions(at.map(|p: [u16; 2]| p[0]));
+    let right: Positions<B, R> = positions(at.map(|p: [u16; 2]| p[1]));
+    let mut present = [0; A];
+    for i in 0..A { present[i] = (i < len) as Field; }
+    let present = left.read(present);
+    let partners = right.read(rights.map(|b: bool| b as Field));
+    let alone = left.read(unmatched);
+    for r in 0..R {
+        let active = (r < out) as Field;
+        assert(present[r] == active, "join pair index");
+        assert(partners[r] == active - fallback[r], "join pair index");
+        if optional { assert(alone[r] == fallback[r], "join fallback"); }
+    }
+    Pairs { left, right, fallback, order }
+}
+
+unconstrained fn places<let A: u32, let B: u32, let R: u32>(pairs: [[u32; 2]; R], len: u32) -> [[u16; 2]; R] {
+    let mut at = [[A as u16, B as u16]; R];
+    for r in 0..R { if r < len { at[r] = [pairs[r][0] as u16, pairs[r][1] as u16]; } }
+    at
+}
+
+// Each output row has the terms of its pair, and equal rows have rising pairs.
+// An unbound cell is zero in every field, as is the row of no position.
+pub(crate) fn assert_merged<let A: u32, let B: u32, let R: u32, let VA: u32, let VB: u32, let V: u32>(
+    left: Table<A, VA>, right: Table<B, VB>, ac: [u32; V], bc: [u32; V], matched: bool, pairs: Pairs<A, B, R>,
+    out: Table<R, V>,
+) {
+    for v in 0..V {
+        let shared = (ac[v] < VA) & (bc[v] < VB);
+        let mut cells = [[0; 5]; R];
+        let mut open = [1; R];
+        if ac[v] < VA {
+            let column = left.rows.map(|row: [TermCell; VA]| row[ac[v]]);
+            for f in 0..5 {
+                let read = pairs.left.read(column.map(|c: TermCell| packed(c)[f]));
+                for r in 0..R { cells[r][f] = read[r]; }
+            }
+            if shared & !matched {
+                let bound = pairs.left.read(column.map(|c: TermCell| c.bound as Field));
+                for r in 0..R { open[r] = 1 - bound[r]; }
+            }
+        }
+        if (bc[v] < VB) & !(shared & matched) {
+            let column = right.rows.map(|row: [TermCell; VB]| row[bc[v]]);
+            let mut other = [[0; 5]; R];
+            for f in 0..5 {
+                let read = pairs.right.read(column.map(|c: TermCell| packed(c)[f]));
+                for r in 0..R { other[r][f] = read[r]; }
+            }
+            if shared {
+                let bound = pairs.right.read(column.map(|c: TermCell| c.bound as Field));
+                let own = left.rows.map(|row: [TermCell; VA]| identity(row[ac[v]])[1]);
+                let own = pairs.left.read(own);
+                let tag = pairs.right.read(column.map(|c: TermCell| identity(c)[1]));
+                for r in 0..R {
+                    let both = (1 - open[r]) * bound[r];
+                    std::as_witness(both);
+                    assert(both * (own[r] - tag[r]) == 0, "join pair compatibility");
+                    assert(both * (cells[r][1] - other[r][1]) == 0, "join pair compatibility");
+                }
+            }
+            for r in 0..R { for f in 0..5 { cells[r][f] += open[r] * other[r][f]; } }
+        }
+        for r in 0..R { assert(cells[r] == packed(out.rows[r][v]), "operator rows"); }
+    }
+    for r in 1..R {
+        let equal = (r < out.len) & same_row(out.rows[r - 1], out.rows[r]);
+        // A difference that is not positive wraps out of the range.
+        // Safety: the next line gives the gap its only possible value.
+        let gap = unsafe { rise(equal, pairs.order[r - 1], pairs.order[r]) };
+        assert(gap == equal as Field * (pairs.order[r] - pairs.order[r - 1] - 1), "join pair order");
+        gap.assert_max_bit_size::<28>();
+    }
+}
+
+// The assertion here only names what is wrong. It proves nothing.
+unconstrained fn rise(required: bool, a: Field, b: Field) -> Field {
+    assert(!required | a.lt(b), "join pair order");
+    if required { b - a - 1 } else { 0 }
 }
 
 fn optional_pair(pairs: [[u32; 2]; 2]) {

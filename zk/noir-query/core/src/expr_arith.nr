@@ -93,53 +93,137 @@ pub fn exact_to_bits<let M: u32, let B: u32>(a: Numeric) -> u64 {
     }
 }
 
+unconstrained fn low_word(value: Field) -> u64 { value as u64 }
+
+/// The word that equals a field. Any other field is refused.
+pub(crate) fn word(value: Field) -> u64 {
+    // Safety: the type bounds the hint, which equals the field.
+    let out = unsafe { low_word(value) };
+    assert(out as Field == value, "64-bit word");
+    out
+}
+
+/// The same for a small word.
+pub(crate) fn small_word(value: Field) -> u32 {
+    // Safety: the type bounds the hint, which equals the field.
+    let out = unsafe { low_word(value) as u32 };
+    assert(out as Field == value, "32-bit word");
+    out
+}
+
+comptime fn powers_of_two<let N: u32>(first: u32) -> [Field; N] {
+    let mut out: [Field; N] = [1; N];
+    for _ in 0..first { out[0] = out[0] * 2; }
+    for i in 1..N { out[i] = out[i - 1] * 2; }
+    out
+}
+
+unconstrained fn split_bits(bits: u64, single: bool) -> (bool, u64, u64) {
+    if single { (bits >> 31 == 1, (bits >> 23) & 255, bits & 0x7fffff) }
+    else { (bits >> 63 == 1, (bits >> 52) & 2047, bits & 0xfffffffffffff) }
+}
+
+// 2^52 over each place that the leading bit of a subnormal binary32 can have.
+global LEADING: [Field; 23] = comptime {
+    let up = powers_of_two::<23>(30);
+    let mut out: [Field; 23] = [0; 23];
+    for i in 0..23 { out[i] = up[22 - i]; }
+    out
+};
+
+unconstrained fn leading_bit(value: u64) -> u32 {
+    let mut high = 0;
+    for i in 0..23 { if (value >> i as u64) & 1 == 1 { high = i; } }
+    high
+}
+
 // binary32 -> binary64 is exact, including subnormals. The external library has
 // no cross-format conversion entry point at the pinned tag.
 pub fn widen_float(bits: u64) -> u64 {
-    (bits as Field).assert_max_bit_size::<32>();
-    let sign = (bits >> 31) * 0x8000000000000000;
-    let exp = (bits >> 23) & 255;
-    let mant = bits & 0x7fffff;
-    let digits = (mant as Field).to_le_bits::<23>();
-    let mut high: u64 = 0;
-    for i in 0..23 { if digits[i] { high = i as u64; } }
-    if exp == 255 {
-        sign + 0x7ff0000000000000 + (if mant == 0 { 0 } else { 0x8000000000000 })
-    } else if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            sign + (874 + high) * 0x10000000000000 + ((mant - (1_u64 << high)) << (52 - high))
-        }
-    } else {
-        sign + (exp + 896) * 0x10000000000000 + mant * 0x20000000
-    }
+    // Safety: the ranges of the three fields make the split unique.
+    let (negative, exp, mant) = unsafe { split_bits(bits, true) };
+    (exp as Field).assert_max_bit_size::<8>();
+    (mant as Field).assert_max_bit_size::<23>();
+    assert(bits as Field == negative as Field * 0x80000000 + exp as Field * 0x800000 + mant as Field, "binary32 bits");
+    let least = exp == 0;
+    let zero = least & (mant == 0);
+    let tiny = least & !zero;
+    // A subnormal value moves its leading bit to the hidden place. One stands
+    // in for every other value.
+    let small = if tiny { mant as Field } else { 1 };
+    // Safety: only one shift puts the leading bit in its place.
+    let high = unsafe { leading_bit(small as u64) };
+    let moved = small * LEADING[high];
+    (moved - 0x10000000000000).assert_max_bit_size::<52>();
+    let last = exp == 255;
+    let usual = (exp as Field + 896) * 0x10000000000000 + mant as Field * 0x20000000;
+    let size = if tiny { (873 + high as Field) * 0x10000000000000 + moved }
+        else if zero { 0 }
+        else if last { 0x7ff0000000000000 + (mant != 0) as Field * 0x8000000000000 }
+        else { usual };
+    word(negative as Field * 0x8000000000000000 + size)
 }
+
+/// The binary64 bits of a value in either format. No check depends on which
+/// format it has.
+pub(crate) fn widened(bits: u64, single: bool) -> u64 {
+    let wide = widen_float(if single { bits } else { 0 });
+    if single { wide } else { bits }
+}
+
+global NARROW: [Field; 26] = comptime { powers_of_two::<26>(29) };
+
+unconstrained fn halves(value: Field) -> (Field, bool) {
+    ((value as u64 / 2) as Field, value as u64 % 2 == 1)
+}
+unconstrained fn narrowed(sig: Field, shift: u32) -> (Field, bool, Field) {
+    let kept = sig as u64 >> shift as u64;
+    ((kept / 2) as Field, kept % 2 == 1, sig - (kept << shift as u64) as Field)
+}
+
 // Round the binary64 image of a number to binary32. position tells whether
 // the number is below its image (0), equal to it (1) or above it (2). An even
 // image of an inexact number moves to its odd neighbour on the side of the
 // number, so that the second rounding gives the result of a single one.
 pub(crate) fn narrow_float(bits: u64, position: u8) -> u32 {
-    let sign = (bits >> 63) as u32 * 0x80000000;
-    let above = (position == 2) != (sign != 0);
-    let size = bits & 0x7fffffffffffffff;
-    let nudge = (position != 1) & (size & 1 == 0);
+    // Safety: the ranges of the fields make each split below unique.
+    let (negative, exp, mant) = unsafe { split_bits(bits, false) };
+    (exp as Field).assert_max_bit_size::<11>();
+    let size = exp as Field * 0x10000000000000 + mant as Field;
+    assert(bits as Field == negative as Field * 0x8000000000000000 + size, "binary64 bits");
+    // Safety: as above.
+    let (half, odd) = unsafe { halves(mant as Field) };
+    half.assert_max_bit_size::<51>();
+    assert(mant as Field == 2 * half + odd as Field, "binary64 bits");
+    let above = (position == 2) != negative;
+    let nudge = (position != 1) & !odd;
     let down = nudge & !above & (size != 0);
-    let odd = if down { size - 1 } else { size + nudge as u64 };
-    let e = odd >> 52;
-    let m = odd & 0xfffffffffffff;
-    let sig = 0x10000000000000 | m;
-    let tiny = e < 897;
-    let shift = if !tiny { 29 } else if e < 873 { 54 } else { 926 - e };
-    let kept = sig >> shift;
-    let half = 1_u64 << (shift - 1);
-    let rest = sig - (kept << shift);
-    let up = (rest > half) | ((rest == half) & (kept & 1 == 1));
+    // The even image only borrows from its exponent if its fraction is zero.
+    let borrow = down & (mant == 0);
+    let e = exp as Field - borrow as Field;
+    let m = mant as Field + if borrow { 0xfffffffffffff } else if down { -1 } else { nudge as Field };
+    let last = e == 2047;
+    // The shift is 29 for a normal result, one more for each exponent below
+    // it, and 54 where nothing is left.
+    let tiny = crate::term::bounded_lt::<12>(e, 897);
+    let least = crate::term::bounded_lt::<12>(e, 873);
+    let extra = small_word(if !tiny { 0 } else if least { 25 } else { 897 - e });
+    let sig = 0x10000000000000 + m;
+    let unit = NARROW[extra];
+    // Safety: as above.
+    let (pairs, one, rest) = unsafe { narrowed(sig, 29 + extra) };
+    pairs.assert_max_bit_size::<23>();
+    rest.assert_max_bit_size::<54>();
+    (unit - 1 - rest).assert_max_bit_size::<54>();
+    let kept = 2 * pairs + one as Field;
+    assert(sig == kept * unit + rest, "binary32 digits");
+    let up = !crate::term::bounded_lt::<56>(2 * rest, unit + !one as Field);
     // The hidden bit of a normal result adds one to its exponent field.
-    let base = kept + if tiny { 0 } else { ((e - 897) as u32 << 23) as u64 };
-    let out = if e == 2047 { 0x7f800000 + if m == 0 { 0 } else { 0x400000 } }
-        else if e >= 1151 { 0x7f800000 } else { base + up as u64 };
-    sign + out as u32
+    let base = kept + if tiny { 0 } else { (e - 897) * 0x800000 };
+    let huge = !crate::term::bounded_lt::<12>(e, 1151);
+    let out = if last { 0x7f800000 + if m == 0 { 0 } else { 0x400000 } }
+        else if huge { 0x7f800000 } else { base + up as Field };
+    small_word(negative as Field * 0x80000000 + out)
 }
 
 #[test]
@@ -180,7 +264,7 @@ pub fn to_double(a: Numeric) -> u64 {
     if a.ty <= DECIMAL {
         exact_to_bits::<52, 1023>(a)
     } else if a.ty == FLOAT {
-        widen_float(a.bits)
+        widened(a.bits, true)
     } else {
         a.bits
     }

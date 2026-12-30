@@ -210,7 +210,7 @@ fn signed_word(value: Field) -> i32 {
 
 pub(crate) fn parse_number<let L: u32>(text: BoundedVec<u8, L>, n: Number<L>, single: bool) -> (bool, bool, u64) {
     let (valid, nan, raw, _) = ranked_parts(number_parts(text, n), single);
-    (valid, nan, if single { crate::expr_arith::widen_float(raw) } else { raw })
+    (valid, nan, crate::expr_arith::widened(raw, single))
 }
 
 // Arithmetic on xsd:float needs the original binary32 bits. Comparison

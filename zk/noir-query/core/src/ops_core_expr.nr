@@ -550,7 +550,7 @@ fn opened_stamp_compares_by_instant_in_both_directions_and_lists() {
     let text = std::collections::bounded_vec::BoundedVec::<u8, 24>::from_array(
         "2024-01-01T00:00:00.123Z".as_bytes(),
     );
-    let calendar = crate::term_key::calendar(text, false);
+    let calendar = crate::term_calendar::calendar(text, false);
     let mut target = stamp;
     target.enc = 2;
     target.dt = crate::suite_constants::DT_DATETIME;

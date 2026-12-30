@@ -3,7 +3,7 @@
 use crate::expr_core::{lane, Numeric, FLOAT, DOUBLE, floating};
 use crate::ops_decimal as fixed;
 use crate::expr_arith as arithmetic;
-use crate::ops_number_format::{Scales, digits, plain as decimal_spelling, scientific, special, spell};
+use crate::ops_number_format::{Scales, digits, name_special, plain as decimal_spelling, scientific, spell};
 use crate::ops_lexical::{Opened, literal};
 use crate::suite_constants::{
     DT_FLOAT, DT_DOUBLE, DT_INTEGER, DT_DECIMAL,
@@ -107,7 +107,7 @@ pub(crate) fn ieee_key(valid: bool, single: bool, bits: u64) -> Field {
 }
 
 fn ieee_class_key(valid: bool, single: bool, bits: u64) -> (u8, Field) {
-    let wide = if single { arithmetic::widen_float(bits) } else { bits };
+    let wide = arithmetic::widened(bits, single);
     let nan = (wide & 0x7fffffffffffffff) > 0x7ff0000000000000;
     crate::term_key::float_key(valid, nan, wide)
 }
@@ -159,7 +159,8 @@ fn cell<let W: u32>(v: Amount, scales: Scales) -> TermCell {
     let own = digits(bits, single, scales);
     let spelling = if exact { decimal_spelling(n.negative, n.magnitude as Field, n.scale, !n.integer) }
         else { scientific(own.negative, own.mantissa, own.exponent) };
-    let text: BoundedVec<u8, W> = if own.special { special(own) } else { spell(spelling) };
+    // A special value has the digits of zero, so its spelling needs no condition.
+    let text: BoundedVec<u8, W> = name_special(spell(spelling), own);
     let (name, dt) = if exact {
         if n.integer { ("integer".as_bytes(), DT_INTEGER) } else { ("decimal".as_bytes(), DT_DECIMAL) }
     } else if single { ("float\0\0".as_bytes(), DT_FLOAT) } else { ("double\0".as_bytes(), DT_DOUBLE) };
@@ -236,24 +237,6 @@ pub fn amount<let L: u32>(input: Parsed<L>) -> Amount {
     }
 }
 
-// L is a public upper bound on the decimal scale of the operand.
-// Zero selects the general conversion for unbounded intermediates.
-// An input or a folded literal already carries its double image.
-fn as_float<let L: u32>(a: Amount, single: bool, convert: bool) -> Numeric {
-    if !single & (a.ieee.ty == FLOAT) {
-        floating(DOUBLE, arithmetic::widen_float(a.ieee.bits))
-    } else if a.known_single.is_some() {
-        if single { floating(FLOAT, a.known_single.unwrap()) } else { a.ieee }
-    } else if !a.intermediate {
-        if single & a.exact {
-            floating(FLOAT, arithmetic::narrow_float(a.ieee.bits, a.position) as u64)
-        } else { a.ieee }
-    } else if convert {
-        let bits = fixed::ieee::<L>(a.number, single);
-        floating(if single { FLOAT } else { DOUBLE }, bits)
-    } else { a.ieee }
-}
-
 // Convert an exact result only if the pair can need its IEEE value. An
 // exact operand promotes only against an IEEE one. Test the other operand
 // here, so a public exact literal removes the circuit.
@@ -261,11 +244,47 @@ fn converts(a: Amount, other: Amount) -> bool {
     a.exact & !other.exact & a.intermediate
 }
 
+// The conversions hold for the input that stands in where none is needed. So a
+// private condition around a call costs nothing, and a public one removes it.
+#[no_predicates]
+fn widen(bits: u64) -> u64 { arithmetic::widen_float(bits) }
+#[no_predicates]
+fn narrow(bits: u64, position: u8) -> u64 { arithmetic::narrow_float(bits, position) as u64 }
+#[no_predicates]
+fn exact_image<let L: u32>(number: fixed::Value, single: bool) -> u64 { fixed::ieee::<L>(number, single) }
+
+// The type of a pair of which one operand is not exact. At most one operand
+// is converted, so each kind of conversion serves the pair once. Zero selects
+// the general conversion for unbounded intermediates. An input or a folded
+// literal already carries its double image.
 fn promote_pair<let L: u32>(x: Amount, y: Amount) -> (Numeric, Numeric) {
     let single = !(x.exact & y.exact) & (x.exact | (x.ieee.ty == FLOAT))
         & (y.exact | (y.ieee.ty == FLOAT));
-    (as_float::<L>(x, single, converts(x, y)),
-        as_float::<L>(y, single, converts(y, x)))
+    // Two operands of the type float promote to that type.
+    let widens = |a: Amount| !single & !a.exact & (a.ieee.ty == FLOAT);
+    let (wide_x, wide_y) = (widens(x), widens(y));
+    let wide = if wide_x | wide_y {
+        widen(if wide_x { x.ieee.bits } else if wide_y { y.ieee.bits } else { 0 })
+    } else { 0 };
+    // Two exact operands never promote to a single float.
+    let narrows = |a: Amount| single & a.exact & !a.intermediate & a.known_single.is_none();
+    let (narrow_x, narrow_y) = (narrows(x), narrows(y));
+    let narrow = if narrow_x | narrow_y {
+        narrow(if narrow_x { x.ieee.bits } else if narrow_y { y.ieee.bits } else { 0 },
+            if narrow_x { x.position } else if narrow_y { y.position } else { 1 })
+    } else { 0 };
+    let (image_x, image_y) = (converts(x, y), converts(y, x));
+    let image = if image_x | image_y {
+        exact_image::<L>(if image_x { x.number } else if image_y { y.number } else { fixed::zero() }, single)
+    } else { 0 };
+    let promoted = |a: Amount, widened: bool, narrowed: bool, converted: bool| {
+        if widened { floating(DOUBLE, wide) }
+        else if single & a.known_single.is_some() { floating(FLOAT, a.known_single.unwrap()) }
+        else if narrowed { floating(FLOAT, narrow) }
+        else if converted { floating(if single { FLOAT } else { DOUBLE }, image) }
+        else { a.ieee }
+    };
+    (promoted(x, wide_x, narrow_x, image_x), promoted(y, wide_y, narrow_y, image_y))
 }
 
 pub fn calculate(x: Amount, y: Amount, operation: u8) -> Amount {
@@ -514,8 +533,26 @@ fn private_numeric_predicate_promotion_and_error() {
     let five = integer(5);
     let two = integer(2);
     let exact = known(true, 0, false, 4611686293305294849, 0, 0x5e800001, 0x43d0000010000000);
-    assert(as_float::<0>(exact, true, false).bits == 0x5e800001);
-    assert(as_float::<0>(exact, false, false).bits == 0x43d0000010000000);
+    let real = |bits: u64, ty: u8| {
+        let mut out = counter(0);
+        out.exact = false;
+        out.ieee = floating(ty, bits);
+        out
+    };
+    let single = real(0x3f800000, FLOAT);
+    let double = real(0x3ff0000000000000, DOUBLE);
+    for swap in [false, true] {
+        let promoted = |other: Amount| {
+            let (a, b) = if swap { promote_pair::<0>(other, exact) } else { promote_pair::<0>(exact, other) };
+            let (a, b) = if swap { (b, a) } else { (a, b) };
+            assert(b.bits == other.ieee.bits);
+            a.bits
+        };
+        assert(promoted(single) == 0x5e800001);
+        assert(promoted(double) == 0x43d0000010000000);
+        let (a, b) = if swap { promote_pair::<0>(double, single) } else { promote_pair::<0>(single, double) };
+        assert((a.bits == 0x3ff0000000000000) & (b.bits == 0x3ff0000000000000));
+    }
     let first = calculate(five, two, arithmetic::SUB);
     let second = calculate(first, one, arithmetic::SUB);
     let ok = compare(second, two, crate::expr_compare::EQ);

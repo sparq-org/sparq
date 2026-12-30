@@ -5,47 +5,55 @@
 //! A text of at most FIELD_DIGITS bytes also yields its digits as integers.
 use std::collections::bounded_vec::BoundedVec;
 
-// Byte classes. Text ends at its first padding byte, which is zero.
-global END: u32 = 0;
-global ZERO: u32 = 1;
-global DIGIT: u32 = 2;
-global PLUS: u32 = 3;
-global MINUS: u32 = 4;
-global POINT: u32 = 5;
-global MARKER: u32 = 6;
+// Byte classes. Text ends at its first padding byte, which is zero. The last
+// three only occur in dates and times, which `term_calendar` reads.
+pub(crate) global END: u32 = 0;
+pub(crate) global ZERO: u32 = 1;
+pub(crate) global DIGIT: u32 = 2;
+pub(crate) global PLUS: u32 = 3;
+pub(crate) global MINUS: u32 = 4;
+pub(crate) global POINT: u32 = 5;
+pub(crate) global MARKER: u32 = 6;
 global OTHER: u32 = 7;
-global CLASSES: u32 = 8;
+pub(crate) global COLON: u32 = 8;
+pub(crate) global TIME: u32 = 9;
+pub(crate) global ZULU: u32 = 10;
+pub(crate) global CLASSES: u32 = 11;
 
 // States, named after the byte that was read last.
-global START: u8 = 0;
+pub(crate) global START: u8 = 0;
 global SIGN: u8 = 1;
 // Mantissa digits before the point: only zeros so far, or not.
-global WHOLE_ZERO: u8 = 2;
-global WHOLE: u8 = 3;
+pub(crate) global WHOLE_ZERO: u8 = 2;
+pub(crate) global WHOLE: u8 = 3;
 // The point, without a digit before it, after zeros, and after other digits.
-global BARE_POINT: u8 = 4;
-global POINT_ZERO: u8 = 5;
-global POINT_DIGIT: u8 = 6;
+pub(crate) global BARE_POINT: u8 = 4;
+pub(crate) global POINT_ZERO: u8 = 5;
+pub(crate) global POINT_DIGIT: u8 = 6;
 global FRACTION_ZERO: u8 = 7;
 global FRACTION: u8 = 8;
-global EXPONENT_MARKER: u8 = 9;
+pub(crate) global EXPONENT_MARKER: u8 = 9;
 global EXPONENT_PLUS: u8 = 10;
 global EXPONENT_MINUS: u8 = 11;
 global EXPONENT_DIGIT: u8 = 12;
-global DONE: u8 = 13;
-global DEAD: u8 = 14;
-global STATES: u32 = 15;
+pub(crate) global DONE: u8 = 13;
+pub(crate) global DEAD: u8 = 14;
+pub(crate) global STATES: u32 = 15;
 
-global CLASS: [u8; 256] = classes();
-global NEXT: [u8; STATES * CLASSES] = transitions();
-global ACCEPTS: [bool; STATES] = members([WHOLE_ZERO, WHOLE, POINT_ZERO, POINT_DIGIT, FRACTION_ZERO, FRACTION, EXPONENT_DIGIT, DONE]);
+pub(crate) global CLASS: [u8; 256] = classes();
+pub(crate) global NEXT: [u8; STATES * CLASSES] = transitions();
+pub(crate) global ACCEPTS: [bool; STATES] = members([WHOLE_ZERO, WHOLE, POINT_ZERO, POINT_DIGIT, FRACTION_ZERO, FRACTION, EXPONENT_DIGIT, DONE]);
 global IS_DIGIT: [bool; STATES] = members([WHOLE_ZERO, WHOLE, FRACTION_ZERO, FRACTION]);
 global IS_POINTED: [bool; STATES] = members([BARE_POINT, POINT_ZERO, POINT_DIGIT, FRACTION_ZERO, FRACTION]);
-global IS_POWER: [bool; STATES] = members([EXPONENT_DIGIT]);
-global COUNTS: [Field; STATES] = counts();
+pub(crate) global POWERS: [Field; STATES] = {
+    let mut out = [0; STATES];
+    out[EXPONENT_DIGIT as u32] = 1;
+    out
+};
+pub(crate) global COUNTS: [Field; STATES] = counts();
 
 // Ten for a fractional digit, because its point takes a place in the text.
-global WEIGHTS: [Field; STATES] = {
+pub(crate) global WEIGHTS: [Field; STATES] = {
     let mut out = [0; STATES];
     for i in 0..STATES { out[i] = IS_DIGIT[i] as Field * if IS_POINTED[i] { 10 } else { 1 }; }
     out
@@ -123,7 +131,7 @@ pub(crate) unconstrained fn decimal_digits(value: Field) -> [u8; 77] {
 }
 
 // Lanes of the running count. Below 2^16 bytes no lane carries into the next.
-global LANE: Field = 0x10000;
+pub(crate) global LANE: Field = 0x10000;
 
 fn classes() -> [u8; 256] {
     let mut out = [OTHER as u8; 256];
@@ -135,6 +143,9 @@ fn classes() -> [u8; 256] {
     out[46] = POINT as u8;
     out[69] = MARKER as u8;
     out[101] = MARKER as u8;
+    out[58] = COLON as u8;
+    out[84] = TIME as u8;
+    out[90] = ZULU as u8;
     out
 }
 
@@ -203,8 +214,8 @@ pub(crate) struct Number<let L: u32> {
     // The digits after the exponent marker, or L + 400 if that is less. No
     // number has more than L places to move back below the finite range.
     pub power: Field,
-    // All mantissa digits, for a text of at most FIELD_DIGITS bytes. Zero for
-    // a longer text, and for one that is no number.
+    // All mantissa digits. More than FIELD_DIGITS significant ones can wrap in
+    // the field. Zero for a text of at most that many bytes that is no number.
     pub mantissa: Field,
     // For a longer text, per byte: its value as a mantissa digit or zero,
     // whether it is a mantissa digit, and whether the mantissa has its point.
@@ -213,73 +224,128 @@ pub(crate) struct Number<let L: u32> {
     pub pointed: [bool; L],
 }
 
-// The digits of the mantissa and of the exponent. Both sums weigh a byte by its
-// distance from the end of the capacity. The number of bytes behind the last
-// digit then gives one power of ten to divide by, which is exact.
-fn digits_of<let L: u32>(text: BoundedVec<u8, L>, states: [u32; L], valid: bool, mantissa_end: Field) -> (Field, Field) {
-    let mut mantissa: Field = 0;
-    let mut power: Field = 0;
-    for i in 0..L {
-        let weight = POWERS_OF_TEN[L - 1 - i];
-        let digit = text.get_unchecked(i) as Field - 48;
-        mantissa = mantissa + WEIGHTS[states[i]] * digit * weight;
-        power = power + IS_POWER[states[i]] as Field * digit * weight;
-    }
-    let behind = |end: Field| if valid { (L as Field - end) as u32 } else { 0 };
-    let mantissa = mantissa / power_of_ten(behind(mantissa_end));
-    let power = power / power_of_ten(behind(text.len() as Field));
-    if valid { (mantissa, power) } else { (0, 0) }
+/// The state behind every byte, and the sum of what these states count.
+pub(crate) struct Walk<let L: u32> {
+    pub states: [u32; L],
+    pub total: Field,
 }
 
 /// `text` has zero padding, as every opened or constructed string.
-pub(crate) fn read<let L: u32>(text: BoundedVec<u8, L>) -> Number<L> {
+pub(crate) fn walk<let L: u32, let S: u32, let N: u32>(
+    text: BoundedVec<u8, L>, next: [u8; N], counts: [Field; S],
+) -> Walk<L> {
     std::static_assert(L < 65536, "number capacity");
-    let first = crate::term_key::at(text, 0);
-    let negative = first == 45;
     let mut state = START;
     let mut total: Field = 0;
+    let mut states: [u32; L] = [0; L];
+    for i in 0..L {
+        state = next[state as u32 * CLASSES + CLASS[text.get_unchecked(i) as u32] as u32];
+        states[i] = state as u32;
+        total = total + counts[state as u32];
+    }
+    Walk { states, total }
+}
+
+/// The digits that have a weight in their state, as one number that ends with
+/// the capacity of the text. A sum over at most FIELD_DIGITS bytes is exact.
+pub(crate) fn positional<let L: u32, let S: u32>(
+    text: BoundedVec<u8, L>, states: [u32; L], weights: [Field; S],
+) -> Field {
+    let mut sum: Field = 0;
+    for i in 0..L {
+        sum = sum + weights[states[i]] * (text.get_unchecked(i) as Field - 48) * POWERS_OF_TEN[L - 1 - i];
+    }
+    sum
+}
+
+/// Such a number without the places behind the first `end` bytes.
+pub(crate) fn ending_at<let L: u32>(sum: Field, end: Field, valid: bool) -> Field {
+    let places = crate::expr_arith::small_word(if valid { L as Field - end } else { 0 });
+    if valid { sum / power_of_ten(places) } else { 0 }
+}
+
+unconstrained fn split_counts<let F: u32>(total: Field) -> ([u16; 4], [bool; F]) {
+    let bytes = total.to_le_bytes::<32>();
+    let mut counts = [0; 4];
+    for i in 0..4 { counts[i] = bytes[2 * i] as u16 + 256 * bytes[2 * i + 1] as u16; }
+    let mut flags = [false; F];
+    for i in 0..F { flags[i] = (bytes[8 + i / 8] >> (i % 8) as u8) & 1 == 1; }
+    (counts, flags)
+}
+
+/// The four counts and the flags of a walk. No walk passes a state with a flag
+/// twice, so each lane and bit of the total stays in its range.
+pub(crate) fn lanes<let F: u32>(total: Field) -> ([Field; 4], [bool; F]) {
+    // Safety: the types bound the parts, so only one split has this sum.
+    let (counts, flags) = unsafe { split_counts::<F>(total) };
+    let mut sum: Field = 0;
+    let mut weight: Field = 1;
+    let mut out = [0; 4];
+    for i in 0..4 {
+        out[i] = counts[i] as Field;
+        sum = sum + out[i] * weight;
+        weight = weight * LANE;
+    }
+    for i in 0..F {
+        sum = sum + flags[i] as Field * weight;
+        weight = weight * 2;
+    }
+    assert(sum == total, "counts of a text");
+    (out, flags)
+}
+
+/// An exponent, or the cap if that is less.
+pub(crate) fn capped<let L: u32>(power: Field) -> Field {
+    let cap = L as Field + 400;
+    if crate::term::bounded_lt::<240>(cap, power) { cap } else { power }
+}
+
+pub(crate) fn read<let L: u32>(text: BoundedVec<u8, L>) -> Number<L> {
+    let first = crate::term_key::at(text, 0);
+    let negative = first == 45;
+    let Walk { states, total } = walk(text, NEXT, COUNTS);
     let mut places: [u8; L] = [0; L];
     let mut is_digit: [bool; L] = [false; L];
     let mut pointed: [bool; L] = [false; L];
-    let mut states: [u32; L] = [0; L];
-    for i in 0..L {
-        let byte = text.get_unchecked(i);
-        state = NEXT[state as u32 * CLASSES + CLASS[byte as u32] as u32];
-        let at = state as u32;
-        states[i] = at;
-        total = total + COUNTS[at];
-        if L > FIELD_DIGITS {
-            is_digit[i] = IS_DIGIT[at];
-            pointed[i] = IS_POINTED[at];
-            places[i] = if is_digit[i] { byte - 48 } else { 0 };
+    if L > FIELD_DIGITS {
+        for i in 0..L {
+            is_digit[i] = IS_DIGIT[states[i]];
+            pointed[i] = IS_POINTED[states[i]];
+            places[i] = if is_digit[i] { text.get_unchecked(i) - 48 } else { 0 };
         }
     }
-    // No walk passes a point, a marker or an exponent minus twice, so each
-    // lane and bit of the total stays in its range.
-    let bytes = total.to_le_bytes::<9>();
-    let lane = |i: u32| bytes[2 * i] as Field + 256 * bytes[2 * i + 1] as Field;
-    let bits = (bytes[8] as Field).to_le_bits::<3>();
+    let (counts, flags) = lanes::<3>(total);
+    let last = if L == 0 { START as u32 } else { states[L - 1] };
     // An interior zero byte leaves fewer bytes read than the text has.
-    let valid = ACCEPTS[state as u32] & (lane(0) == text.len() as Field);
+    let valid = ACCEPTS[last] & (counts[0] == text.len() as Field);
     let signed = negative | (first == 43);
-    let cap = L as Field + 400;
+    // The mantissa and the exponent weigh a byte by its distance from the end
+    // of the capacity. The number of bytes behind the last digit then gives one
+    // power of ten to divide by, which is exact.
     let (mantissa, power) = if L <= FIELD_DIGITS {
-        let (mantissa, power) = digits_of(text, states, valid, lane(1) + signed as Field);
-        (mantissa, if crate::term::bounded_lt::<240>(cap, power) { cap } else { power })
-    } else { (0, long_power(text, states, cap)) };
+        (ending_at::<L>(positional(text, states, WEIGHTS), counts[1] + signed as Field, valid),
+            capped::<L>(ending_at::<L>(positional(text, states, POWERS), text.len() as Field, valid)))
+    } else { (long_mantissa(text, states), long_power(text, states, L as Field + 400)) };
     Number {
-        valid, signed, negative,
-        point: bits[0], exponent: bits[1], exponent_negative: bits[2],
-        digits: lane(1), fraction: lane(2), significant: lane(3),
+        valid, signed, negative, point: flags[0], exponent: flags[1], exponent_negative: flags[2],
+        digits: counts[1], fraction: counts[2], significant: counts[3],
         power, mantissa, places, is_digit, pointed,
     }
+}
+
+fn long_mantissa<let L: u32>(text: BoundedVec<u8, L>, states: [u32; L]) -> Field {
+    let mut mantissa: Field = 0;
+    for i in 0..L {
+        mantissa += IS_DIGIT[states[i]] as Field * (mantissa * 9 + text.get_unchecked(i) as Field - 48);
+    }
+    mantissa
 }
 
 fn long_power<let L: u32>(text: BoundedVec<u8, L>, states: [u32; L], cap: Field) -> Field {
     let mut power: Field = 0;
     for i in 0..L {
         // An exponent digit replaces the power by 10 * power + digit.
-        power = power + IS_POWER[states[i]] as Field * (power * 9 + text.get_unchecked(i) as Field - 48);
+        power = power + POWERS[states[i]] * (power * 9 + text.get_unchecked(i) as Field - 48);
         // Twenty-eight more digits stay below 2^128. A value beyond the
         // cap cannot return below it.
         if ((i + 1) % 28 == 0) | (i + 1 == L) {
@@ -340,7 +406,8 @@ unconstrained fn every_byte_has_one_class() {
         let byte = b as u8;
         let expected = if b == 0 { END } else if byte == 48 { ZERO } else if crate::term_key::digit(byte) { DIGIT }
             else if byte == 43 { PLUS } else if byte == 45 { MINUS } else if byte == 46 { POINT }
-            else if (byte == 69) | (byte == 101) { MARKER } else { OTHER };
+            else if (byte == 69) | (byte == 101) { MARKER }
+            else if byte == 58 { COLON } else if byte == 84 { TIME } else if byte == 90 { ZULU } else { OTHER };
         assert_eq(CLASS[b] as u32, expected);
     }
 }

@@ -201,22 +201,15 @@ pub fn ask<let R: u32, let V: u32>(input: Table<R, V>, result: bool) {
 /// exactly if they hold one blank node.
 fn relabel<let R: u32, let V: u32>(input: Table<R, V>, labels: [[u32; V]; R]) -> Table<R, V> {
     let mut released = input;
+    let mut keys = [[[0; 2]; 1]; R * V];
+    let mut blanks = [false; R * V];
+    let mut names: [u32; R * V] = [0; R * V];
     for r in 0..R { for v in 0..V {
         let original = input.rows[r][v];
         let blank = (r < input.len) & original.bound & (original.kind == 2);
-        for prior_row in 0..r + 1 { for prior_col in 0..V {
-            if (prior_row < r) | (prior_col < v) {
-                let prior = input.rows[prior_row][prior_col];
-                // An earlier row than a live row is live.
-                let both = blank & prior.bound & (prior.kind == 2);
-                assert(
-                    !both
-                        | (same_term(original, prior)
-                            == (labels[r][v] == labels[prior_row][prior_col])),
-                    "released blank label",
-                );
-            }
-        } }
+        keys[r * V + v] = [crate::table::identity(original)];
+        blanks[r * V + v] = blank;
+        names[r * V + v] = labels[r][v];
         if blank {
             released.rows[r][v] = TermCell {
                 bound: true, kind: 2, enc: labels[r][v] as Field, key_class: 0, key: 0, dt: 0, lang: 0, scope: 0,
@@ -226,6 +219,7 @@ fn relabel<let R: u32, let V: u32>(input: Table<R, V>, labels: [[u32; V]; R]) ->
             released.rows[r][v].key = 0;
         }
     } }
+    crate::classes::assert_labels(keys, blanks, names);
     released
 }
 
@@ -276,17 +270,5 @@ pub fn released_set<let A: u32, let R: u32, let V: u32>(
     check_table(input);
     let released = relabel(input, labels);
     check_table(out);
-    let mut witnessed = [false; R];
-    for i in 0..A {
-        let mut covered = false;
-        for j in 0..R {
-            let hit = crate::table::equal_row(released.rows[i], out.rows[j]);
-            covered = covered | ((j < out.len) & hit);
-            witnessed[j] = witnessed[j] | ((i < input.len) & hit);
-        }
-        assert((i >= input.len) | covered, "released set missing binding");
-    }
-    for j in 0..R {
-        assert((j >= out.len) | witnessed[j], "released set extra binding");
-    }
+    crate::table::assert_same_set(released, out);
 }

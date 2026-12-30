@@ -2,6 +2,7 @@
 use std::collections::bounded_vec::BoundedVec;
 use crate::suite_constants::{CLASS_NONE, CLASS_DECIMAL, CLASS_DOUBLE, CLASS_DATE_TIME, CLASS_LOCAL_DATE_TIME, CLASS_BOOLEAN, CLASS_STRING, CLASS_STRING_PREFIX, CLASS_DATE, CLASS_UNREPRESENTABLE, DT_INTEGER, DT_DECIMAL, DT_DOUBLE, DT_FLOAT, DT_DATETIME, DT_BOOLEAN, DT_STRING, DT_DATE, DT_NONPOSITIVEINTEGER, DT_NEGATIVEINTEGER, DT_LONG, DT_INT, DT_SHORT, DT_BYTE, DT_NONNEGATIVEINTEGER, DT_UNSIGNEDLONG, DT_UNSIGNEDINT, DT_UNSIGNEDSHORT, DT_UNSIGNEDBYTE, DT_POSITIVEINTEGER};
 use crate::term::bounded_lt;
+use crate::term_calendar::calendar;
 use crate::term_number::{FIELD_DIGITS, Number, power_of_ten, Units, units};
 
 pub(crate) fn at<let L: u32>(text: BoundedVec<u8, L>, i: u32) -> u8 {
@@ -9,7 +10,7 @@ pub(crate) fn at<let L: u32>(text: BoundedVec<u8, L>, i: u32) -> u8 {
 }
 // 208 is 256 - 48. Exactly the ten digit bytes wrap to a value below ten.
 pub(crate) fn digit(b: u8) -> bool { ((b as u16 + 208) as u8) < 10 }
-fn class_key(class: u8, payload: Field) -> (u8, Field) {
+pub(crate) fn class_key(class: u8, payload: Field) -> (u8, Field) {
     (class, class as Field * 0x1000000000000000000000000000000000000000000000000000000000000 + payload)
 }
 pub(crate) fn integer_datatype(dt: Field) -> bool {
@@ -111,8 +112,7 @@ pub(crate) fn equals<let L: u32, let N: u32>(text: BoundedVec<u8, L>, expected: 
 pub(crate) fn computed_key(negative: bool, magnitude: u128, scale: u32) -> (u8, Field) {
     if scale > 18 { class_key(CLASS_UNREPRESENTABLE, 0) }
     else {
-        let mut scaled = magnitude as Field;
-        for i in 0..18 { if i >= scale { scaled = scaled * 10; } }
+        let scaled = magnitude as Field * power_of_ten(18 - scale);
         let offset = crate::ops_closed_numeric::OFFSET;
         class_key(CLASS_DECIMAL, if negative { offset - scaled } else { offset + scaled })
     }
@@ -222,11 +222,6 @@ fn decimal_key_checks_the_suffix_after_the_retained_digits() {
     assert(decimal(padded, DT_POSITIVEINTEGER, true).0 == CLASS_DECIMAL);
 }
 
-fn pair<let L: u32>(text: BoundedVec<u8, L>, i: u32) -> (bool, u32) {
-    let a = at(text, i);
-    let b = at(text, i + 1);
-    (digit(a) & digit(b), if digit(a) & digit(b) { (a - 48) as u32 * 10 + (b - 48) as u32 } else { 0 })
-}
 fn temporal<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> (u8, Field) {
     let (class, key, _) = temporal_zone(text, date);
     (class, key)
@@ -243,188 +238,14 @@ fn temporal_zone<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> (u8, Field,
     (c.class, c.key, c.zoned)
 }
 
-/// The same lexical validation feeds both the credential value key and
-/// component access. A local dateTime can have an unrepresentable key.
-pub(crate) struct Calendar {
-    pub class: u8,
-    pub key: Field,
-    pub zoned: bool,
-    pub offset: i64,
-    pub year: i64,
-    pub year_len: u32,
-    pub month: u32,
-    pub day: u32,
-    pub month_days: u32,
-    pub hour: u32,
-    pub minute: u32,
-    pub second: u32,
-    pub fraction: u32,
-    pub millis: u32,
-    pub zone: u32,
-}
-
-pub(crate) fn calendar<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> Calendar {
-    let negative = at(text, 0) == 45;
-    let start = negative as u32;
-    // Scan the backing bytes once from the end. A byte at index 0 is
-    // the sign or the first digit. Positions start at the sentinel L.
-    let mut dash = L;
-    let mut other = L;
-    let mut nonzero = L;
-    // From each possible first fractional digit: the end of its digit
-    // run, and the first later byte other than 0 past three places.
-    let mut runs: [u32; L] = [L; L];
-    let mut tails: [u32; L] = [L; L];
-    for k in 1..L {
-        let i = L - k;
-        let b = text.get_unchecked(i);
-        if b == 45 { dash = i; }
-        if !digit(b) { other = i; }
-        // The year has a byte and "-MM-DDThh:mm:ss." takes sixteen.
-        if i >= 17 { runs[i] = other; }
-        if i >= 20 {
-            if b != 48 { nonzero = i; }
-            tails[i - 3] = nonzero;
-        }
-    }
-    // A separator counts only inside the declared text.
-    let found = dash < text.len();
-    let year_end = if found { dash } else { L };
-    let stop = if found { dash } else { text.len() };
-    let year_len = stop - start;
-    let mut prefix: Field = 0;
-    for i in 0..13 {
-        if i < L {
-            // The first twelve positions after the sign.
-            let active = (i < stop) & (if negative { i > 0 } else { i < 12 });
-            let b = text.get_unchecked(i);
-            let d = if digit(b) { b as Field - 48 } else { 0 };
-            if active { prefix = prefix * 10 + d; }
-        }
-    }
-    // 400 divides 10^4, so four digits fix the leap rule of any year.
-    let mut year = prefix;
-    if (L > 4) & (year_len > 4) {
-        year = 0;
-        for j in 0..4 {
-            let b = text.get_unchecked(stop - 4 + j);
-            year = year * 10 + if digit(b) { (b - 48) as Field } else { 0 };
-        }
-    }
-    let year = year as u32;
-    let mut valid = found & (other == dash) & (negative | digit(at(text, 0)))
-        & (year_len >= 4) & ((year_len == 4) | (at(text, start) != 48));
-    let (m_ok, month) = pair(text, year_end + 1);
-    let (d_ok, day) = pair(text, year_end + 4);
-    let modulo = year % 400;
-    let leap = (modulo % 4 == 0) & ((modulo % 100 != 0) | (modulo == 0));
-    let mut days: u32 = 31;
-    if (month == 4) | (month == 6) | (month == 9) | (month == 11) { days = 30; }
-    if month == 2 { days = if leap { 29 } else { 28 }; }
-    valid = valid & m_ok & d_ok & (at(text, year_end + 3) == 45) & (month >= 1) & (month <= 12) & (day >= 1) & (day <= days);
-    let date_end = year_end + 6;
-    let mut zone = date_end;
-    let mut hour: u32 = 0;
-    let mut minute: u32 = 0;
-    let mut second: u32 = 0;
-    let mut millis: u32 = 0;
-    let mut precise = true;
-    if !date {
-        let clock = date_end + 1;
-        let (h_ok, h) = pair(text, clock);
-        let (m_ok, m) = pair(text, clock + 3);
-        let (s_ok, s) = pair(text, clock + 6);
-        hour = h; minute = m; second = s;
-        valid = valid & (at(text, date_end) == 84) & h_ok & m_ok & s_ok
-            & (at(text, clock + 2) == 58) & (at(text, clock + 5) == 58);
-        zone = clock + 8;
-        if at(text, zone) == 46 {
-            // A point inside the text leaves first <= len <= L.
-            let first = zone + 1;
-            let run = if first < L { runs[first] } else { first };
-            zone = if run < text.len() { run } else { text.len() };
-            for j in 0..3 {
-                let d = if first + j < zone { text.get_unchecked(first + j) - 48 } else { 0 };
-                millis = millis * 10 + d as u32;
-            }
-            let tail = if first < L { tails[first] } else { first };
-            precise = tail >= zone;
-            valid = valid & (zone > first);
-        }
-        let end_of_day = (hour == 24) & (minute == 0) & (second == 0) & (millis == 0) & precise;
-        valid = valid & ((hour <= 23) | end_of_day) & (minute <= 59) & (second <= 59);
-    }
-    let zoned = zone < text.len();
-    let mut minutes: u32 = 0;
-    let mut behind = false;
-    if zoned {
-        if at(text, zone) == 90 { valid = valid & (zone + 1 == text.len()); }
-        else {
-            let (h_ok, h) = pair(text, zone + 1);
-            let (m_ok, m) = pair(text, zone + 4);
-            valid = valid & ((at(text, zone) == 43) | (at(text, zone) == 45)) & h_ok & m_ok
-                & (at(text, zone + 3) == 58) & (zone + 6 == text.len()) & (m <= 59) & (h * 60 + m <= 840);
-            minutes = h * 60 + m;
-            behind = at(text, zone) == 45;
-        }
-    } else { valid = valid & (zone == text.len()); }
-    let representable = !negative & (year_len == 4) & (year > 0) & (hour != 24) & precise & !(date & zoned);
-    // Shift the four-digit year by one 400-year cycle, so January of year
-    // zero stays nonnegative. Every term is far below the field modulus.
-    let shifted = year + 400 - (month <= 2) as u32;
-    let era = shifted / 400;
-    let civil = era as Field * 146097 + cycle_day(shifted - era * 400, month, day) as Field - 865566;
-    let ahead = if behind { -(minutes as Field) } else { minutes as Field };
-    let value = if date { civil } else {
-        (civil * 86400 + hour as Field * 3600 + (minute as Field - ahead) * 60 + second as Field) * 1000 + millis as Field
-    };
-    let biased = value + 0x8000000000000000;
-    let (class, key) = if !valid { class_key(CLASS_NONE, 0) }
-    else if !representable { class_key(CLASS_UNREPRESENTABLE, 0) }
-    else { class_key(if date { CLASS_DATE } else if zoned { CLASS_DATE_TIME } else { CLASS_LOCAL_DATE_TIME }, biased * 0x100000000000000000000000000000000000000000000) };
-    let local_year = prefix as i64;
-    let offset = if behind { -(minutes as i64) } else { minutes as i64 };
-    Calendar {
-        class, key, zoned, offset, year: if negative { -local_year } else { local_year },
-        year_len, month, day, month_days: days, hour, minute, second, fraction: date_end + 10, millis, zone,
-    }
-}
-
-// Days from 1 March of the first year in a 400-year cycle, plus one.
-fn cycle_day(year: u32, month: u32, day: u32) -> u32 {
-    let from_march = if month > 2 { month - 3 } else { month + 9 };
-    year * 365 + year / 4 - year / 100 + (153 * from_march + 2) / 5 + day
-}
-
-// The Unix day of a year with at most twelve digits. Shift it by 10^12,
-// a whole number of cycles, so the divisions are unsigned.
-pub(crate) fn civil_day(year: i64, month: u32, day: u32) -> i64 {
-    let shifted = (year + 1000000000000) as u64 - (month <= 2) as u64;
-    let era = shifted / 400;
-    era as i64 * 146097 + cycle_day((shifted - era * 400) as u32, month, day) as i64
-        - 365242500719469
-}
-
-#[test]
-fn civil_days_cover_every_cycle_and_sign() {
-    assert_eq(civil_day(1970, 1, 1), 0);
-    assert_eq(civil_day(1969, 12, 31), -1);
-    assert_eq(civil_day(2000, 2, 29), 11016);
-    assert_eq(civil_day(2000, 3, 1), 11017);
-    assert_eq(civil_day(0, 1, 1), -719528);
-    assert_eq(civil_day(-400, 1, 1), -719528 - 146097);
-    assert_eq(civil_day(-1, 12, 31), -719529);
-    assert_eq(civil_day(999999999999, 12, 31), 365242499280471);
-    assert_eq(civil_day(-999999999999, 1, 1), -365242500719162);
-}
-
 fn check_calendar<let N: u32>(text: [u8; N], date: bool, class: u8, millis: u32, end: u32) {
-    // Nonzero backing bytes after the declared end must not count.
-    let mut raw = [48; 48];
-    for i in 0..N { raw[i] = text[i]; }
-    let c = calendar(BoundedVec::from_parts_unchecked(raw, N), date);
-    assert_eq(c.class, class);
-    if class != CLASS_NONE { assert_eq(c.millis, millis); assert_eq(c.zone, end); }
+    let same = |c: crate::term_calendar::Calendar| {
+        assert_eq(c.class, class);
+        if class != CLASS_NONE { assert_eq(c.millis, millis); assert_eq(c.zone, end); }
+    };
+    same(calendar(BoundedVec::<u8, N>::from_array(text), date));
+    same(calendar(BoundedVec::<u8, 48>::from_array(text), date));
+    same(calendar(BoundedVec::<u8, 80>::from_array(text), date));
 }
 
 #[test]

@@ -835,7 +835,7 @@ impl Plan {
                     right,
                     ref condition,
                     ..
-                }) if self.indexed_optional(left, right, condition.as_ref()) => {
+                }) if self.indexed_optional(condition.as_ref()) => {
                     check_relation(left, right)?
                 }
                 Operator::Closed(C::LeftJoin { left, right, .. }) => {
@@ -944,17 +944,60 @@ impl Plan {
         node.dataset_pattern().is_some() && self.keys_from_one_scan(other, &node.output.variables)
     }
 
-    // When either side is a fully bound scan key, the output is
-    // bounded by the sum of the input capacities. Check a private
-    // inverse map instead of rescanning that output for every pair.
-    pub(crate) fn indexed_optional(
-        &self,
-        left: NodeId,
-        right: NodeId,
-        condition: Option<&Expr>,
-    ) -> bool {
+    // An OPTIONAL without a condition is a join that also keeps the rows
+    // without a match. Check a private inverse map of its output.
+    pub(crate) fn indexed_optional(&self, condition: Option<&Expr>) -> bool {
         condition.is_none()
-            && (self.unique_scan_match(left, right) || self.unique_scan_match(right, left))
+    }
+
+    /// Whether every row of the node binds the variable. The circuit checks
+    /// this again, so an unclear operator only costs the cheaper join.
+    fn binds(&self, id: NodeId, v: Var) -> bool {
+        use crate::plan_closed::ClosedOperator as C;
+        let node = &self.nodes[id as usize];
+        let Some(column) = node.output.variables.iter().position(|x| *x == v) else {
+            return false;
+        };
+        match &node.operator {
+            Operator::Scan(_)
+            | Operator::Closed(
+                C::DatasetScan { .. }
+                | C::GraphScan { context: None, .. }
+                | C::PathMatch { .. }
+                | C::PathNegated { scope: None, .. },
+            ) => true,
+            Operator::Values(rows) => rows.iter().all(|row| row[column].is_some()),
+            Operator::Join(left, right) => self.binds(*left, v) || self.binds(*right, v),
+            Operator::Closed(C::Union { left, right }) => {
+                self.binds(*left, v) && self.binds(*right, v)
+            }
+            Operator::Filter(input, _)
+            | Operator::Project(input)
+            | Operator::Distinct(input)
+            | Operator::Slice { input, .. }
+            | Operator::Ordered { input, .. }
+            | Operator::Closed(
+                C::Filter { input, .. }
+                | C::LeftJoin { left: input, .. }
+                | C::Minus { left: input, .. }
+                | C::Compute { input, .. }
+                | C::Extend { input, .. }
+                | C::BindBoolean { input, .. }
+                | C::Group { input, .. },
+            ) => self.binds(*input, v),
+            _ => false,
+        }
+    }
+
+    /// Whether the rows of both nodes bind all the variables they share.
+    pub(crate) fn binds_shared(&self, left: NodeId, right: NodeId) -> bool {
+        let right_variables = &self.nodes[right as usize].output.variables;
+        self.nodes[left as usize]
+            .output
+            .variables
+            .iter()
+            .filter(|v| right_variables.contains(v))
+            .all(|v| self.binds(left, *v) && self.binds(right, *v))
     }
 
     fn join_member_bound(

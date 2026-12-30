@@ -2,7 +2,9 @@
 use crate::ops_lexical::{Opened, integer, literal, string};
 use crate::suite_constants::{DT_DATETIME, DT_DECIMAL, DT_STRING};
 use crate::table::{TermCell, unbound};
-use crate::term_key::{Calendar, calendar};
+use crate::term::bounded_lt;
+use crate::term_calendar::{Calendar, calendar};
+use crate::term_number::{FIELD_DIGITS, power_of_ten};
 use std::collections::bounded_vec::BoundedVec;
 
 pub struct Parsed<let L: u32> {
@@ -13,62 +15,82 @@ pub struct Parsed<let L: u32> {
     beyond: bool,
 }
 
-// The engine validates local midnight, local time, then the UTC instant
-// against i64 seconds. Check boundaries before doing signed arithmetic.
-// A valid value outside that range has no instant: every use of it that
-// needs one is refused, and it is never read as malformed.
-pub(crate) fn instant(c: Calendar) -> (i64, bool) {
-    let day = crate::term_key::civil_day(c.year, c.month, c.day);
-    let max: i64 = 9223372036854775807;
-    let limit = max / 86400;
-    let valid = (c.year_len <= 12) & (day >= -limit) & (day <= limit);
-    let midnight = (if valid { day } else { 0 }) * 86400;
-    let seconds = c.hour as i64 * 3600 + c.minute as i64 * 60 + c.second as i64;
-    let local_ok = midnight <= max - seconds;
-    let local = midnight + if local_ok { seconds } else { 0 };
-    let offset = c.offset * 60;
-    let utc_ok = if offset < 0 { local <= max + offset } else { local >= -max - 1 + offset };
-    (local - if utc_ok { offset } else { 0 }, valid & local_ok & utc_ok)
+// The order of two values between -2^70 and 2^70.
+fn before(a: Field, b: Field) -> bool {
+    let shift: Field = 0x400000000000000000;
+    bounded_lt::<72>(a + shift, b + shift)
 }
 
-// A biased UTC second and a slice of fractional digits. Unzoned
-// values retain their local second until the comparison selects a rule.
+// The engine validates local midnight, local time, then the UTC instant
+// against i64 seconds. A valid value outside that range has no instant: every
+// use of it that needs one is refused, and it is never read as malformed.
+// The second is biased by 2^63, so it is never negative.
+pub(crate) fn instant(c: Calendar) -> (u64, bool) {
+    let least: Field = -0x8000000000000000;
+    let last: Field = 0x7fffffffffffffff;
+    // The last day whose midnight is in range.
+    let limit: Field = 106751991167300;
+    let days = (c.year_len <= 12) & !before(c.day_number, -limit) & !before(limit, c.day_number);
+    let local = c.day_number * 86400 + c.hour as Field * 3600 + c.minute as Field * 60 + c.second as Field;
+    let ahead = if c.behind { -(c.minutes as Field) } else { c.minutes as Field };
+    let second = local - ahead * 60;
+    // A local time after its midnight is never too early.
+    let valid = days & !before(last, local) & !before(second, least) & !before(last, second);
+    (crate::expr_arith::word(if valid { second - least } else { 0 }), valid)
+}
+
+// A biased UTC second and the places behind it. Unzoned values retain their
+// local second until the comparison selects a rule.
 pub(crate) struct Moment {
     pub valid: bool,
     pub beyond: bool,
     pub second: u64,
     pub millis: u32,
+    pub precise: bool,
+    // The places as one number, for a text that fits in a field, and where they
+    // start and end in the text.
+    pub places: Field,
     pub fraction: u32,
     pub end: u32,
     pub zoned: bool,
 }
 
 pub(crate) fn moment<let L: u32>(text: BoundedVec<u8, L>, date: bool, stamp: bool) -> Moment {
-    let parts = calendar(text, date);
-    let (seconds, fits) = instant(parts);
+    moment_of(calendar(text, date), stamp)
+}
+
+pub(crate) fn moment_of(parts: Calendar, stamp: bool) -> Moment {
+    let (second, fits) = instant(parts);
     let formed = (parts.class != 0) & (!stamp | parts.zoned);
     Moment {
         valid: formed & fits,
         beyond: formed & !fits,
-        second: (seconds as u64) ^ 0x8000000000000000,
-        millis: parts.millis, fraction: parts.fraction, end: parts.zone, zoned: parts.zoned,
+        second, millis: parts.millis, precise: parts.precise, places: parts.places,
+        fraction: parts.fraction, end: parts.zone, zoned: parts.zoned,
     }
 }
 
 // Pad the shorter fraction with zeros. Only valid moments reach this
 // comparison, so each end is bounded by the authenticated lexical length.
 pub(crate) fn fraction_order<let L: u32, let M: u32>(
-    x: BoundedVec<u8, L>, a: u32, end_x: u32, y: BoundedVec<u8, M>, b: u32, end_y: u32,
+    x: BoundedVec<u8, L>, a: Moment, y: BoundedVec<u8, M>, b: Moment,
 ) -> (bool, bool) {
-    let mut equal = true;
-    let mut before = false;
-    for i in 0..(if L > M { L } else { M }) {
-        let av = if a + i < end_x { x.get(a + i) } else { 48 };
-        let bv = if b + i < end_y { y.get(b + i) } else { 48 };
-        before = before | (equal & (av < bv));
-        equal = equal & (av == bv);
+    if (L <= FIELD_DIGITS) & (M <= FIELD_DIGITS) {
+        // Move both to the places of the longer text, which are below 2^176.
+        let av = a.places * power_of_ten(if M > L { M - L } else { 0 });
+        let bv = b.places * power_of_ten(if L > M { L - M } else { 0 });
+        (av == bv, bounded_lt::<176>(av, bv))
+    } else {
+        let mut equal = true;
+        let mut before = false;
+        for i in 0..(if L > M { L } else { M }) {
+            let av = if a.fraction + i < a.end { x.get(a.fraction + i) } else { 48 };
+            let bv = if b.fraction + i < b.end { y.get(b.fraction + i) } else { 48 };
+            before = before | (equal & (av < bv));
+            equal = equal & (av == bv);
+        }
+        (equal, before)
     }
-    (equal, before)
 }
 
 fn parse_one<let L: u32, let D: u32, let G: u32>(source: Opened<L, D, G>) -> Parsed<L> {
@@ -150,7 +172,7 @@ pub(crate) fn canonical<let L: u32, let W: u32>(
     let prefix = minus as u32 + carry as u32;
     let first = start + drop as u32;
     let body = if valid { prefix + last - first } else { 0 };
-    let utc = c.zoned & (c.offset == 0);
+    let utc = c.zoned & (c.minutes == 0);
     let zone = if !c.zoned { 0 } else if utc { 1 } else { 6 };
     let len = body + if valid { zone } else { 0 };
     let mut out = [0; W];
@@ -168,9 +190,11 @@ pub(crate) fn canonical<let L: u32, let W: u32>(
 fn component(c: Calendar, op: u8) -> TermCell {
     let midnight = c.hour == 24;
     let next = rollover(c);
-    let year = c.year + next.year as i64;
+    // Before year zero the next year is the smaller number.
+    let up = next.year as Field;
+    let below = c.negative & (c.year != 0) & (c.year != up);
     let value = if op == 40 {
-        (if year < 0 { -year } else { year }) as u64 as Field
+        if below { c.year - up } else if c.negative { up - c.year } else { c.year + up }
     } else if op == 41 {
         (if next.year { 1 } else { c.month + next.month as u32 }) as Field
     } else if op == 42 {
@@ -178,7 +202,7 @@ fn component(c: Calendar, op: u8) -> TermCell {
     } else if op == 43 {
         (if midnight { 0 } else { c.hour }) as Field
     } else { c.minute as Field };
-    integer((op == 40) & (year < 0), value)
+    integer((op == 40) & below, value)
 }
 
 fn seconds<let L: u32>(date: Parsed<L>) -> TermCell {
@@ -211,16 +235,15 @@ fn zone<let L: u32>(date: Parsed<L>) -> TermCell {
     string(out)
 }
 
-fn duration(offset: i64) -> TermCell {
+fn duration(behind: bool, minutes: u32) -> TermCell {
     let mut out: BoundedVec<u8, 9> = BoundedVec::new();
-    if offset < 0 { out.push(45); }
+    if behind & (minutes != 0) { out.push(45); }
     out.push(80);
     out.push(84);
-    if offset == 0 {
+    if minutes == 0 {
         out.push(48);
         out.push(83);
     } else {
-        let minutes = (if offset < 0 { -offset } else { offset }) as u32;
         for i in 0..2 {
             let n = (if i == 0 { minutes / 60 } else { minutes % 60 }) as u8;
             if n > 0 {
@@ -246,7 +269,7 @@ pub fn project<let R: u32, let L: u32>(dates: [Parsed<L>; R], op: u8) -> [TermCe
             else if op == 45 { out[r] = seconds(date); }
             else if op == 46 { out[r] = zone(date); }
             else if op == 47 {
-                if c.zoned { out[r] = duration(c.offset); }
+                if c.zoned { out[r] = duration(c.behind, c.minutes); }
             } else {
                 out[r] = literal(date.text, "http://www.w3.org/2001/XMLSchema#dateTime".as_bytes(), c.key);
             }

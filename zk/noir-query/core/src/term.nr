@@ -3,7 +3,7 @@
 //! constructor, and is shared when the same opening is used by key recomputation.
 use std::collections::bounded_vec::BoundedVec;
 use poseidon::poseidon2::Poseidon2;
-use crate::term_bytes::{BytePacker, check_bytes};
+use crate::term_bytes::{check_bytes, frame_hash};
 use crate::suite_constants::{DT_LANGSTRING, KIND_DEFAULT_GRAPH, KIND_BLANK_NODE, KIND_LITERAL, DEFAULT_GRAPH_ENC, GRAPH_DOMAIN};
 
 pub struct TermCell {
@@ -76,35 +76,22 @@ pub(crate) fn open_framed_term<let L: u32, let D: u32, let G: u32>(
     language: BoundedVec<u8, G>, key: [u8; 31], credential: u32,
 ) -> (TermCell, Field) {
     assert(kind <= KIND_LITERAL, "term kind");
-    let length = 1 + if kind == KIND_DEFAULT_GRAPH { 0 } else { 4 + lexical.len() }
-        + if kind == KIND_LITERAL { 8 + datatype.len() + language.len() } else { 0 };
-    if kind == KIND_DEFAULT_GRAPH { assert(lexical.len() == 0, "default graph lexical"); }
-    let mut encoded: BytePacker<L + D + G + 13> =
-        BytePacker::framed_prefix(kind, lexical, if kind == KIND_DEFAULT_GRAPH { 5 } else { length });
+    let literal = kind == KIND_LITERAL;
+    let default_graph = kind == KIND_DEFAULT_GRAPH;
+    assert(!default_graph | (lexical.len() == 0), "default graph lexical");
     let mut key_field: Field = 0;
     for i in 0..31 { key_field = key_field * 256 + key[i] as Field; }
-    let mut dt: Field = 0;
-    let mut lang: Field = 0;
-    if kind == KIND_LITERAL {
-        assert(datatype.len() > 0, "literal datatype");
-        encoded.framed(datatype);
-        encoded.framed(language);
-        dt = crate::term_ids::datatype(datatype);
-        assert(crate::term_key::class_matches(key[0], dt), "class disagrees with datatype");
-        crate::term_key::check_key_shape(key);
-        assert((language.len() > 0) == (dt == DT_LANGSTRING), "language datatype");
-        lang = crate::term_ids::language(language);
-    } else {
-        assert((datatype.len() == 0) & (language.len() == 0) & (key_field == 0), "non-literal metadata");
-        // The helpers check backing storage even for an empty opening.
-        check_bytes(datatype);
-        assert((language.len() > 0) == (dt == DT_LANGSTRING), "language datatype");
-        check_bytes(language);
-    }
-    // The framed prefix checks lexical backing storage in every term kind.
-    let (framed, enc, identity) = if kind == KIND_DEFAULT_GRAPH { (0, DEFAULT_GRAPH_ENC, DEFAULT_GRAPH_ENC) } else {
-        // The shared frame includes kind, lexical bytes, datatype and language.
-        let framed = encoded.finish();
+    assert(literal | (key_field == 0), "non-literal metadata");
+    assert(!literal | (datatype.len() > 0), "literal datatype");
+    // The frame checks the backing storage of all three strings.
+    let framed = frame_hash(kind, lexical, datatype, language);
+    let dt = if literal { crate::term_ids::datatype(datatype) } else { 0 };
+    let lang = if literal { crate::term_ids::language(language) } else { 0 };
+    assert(!literal | crate::term_key::class_matches(key[0], dt), "class disagrees with datatype");
+    // A key of zeros has the shape of a class without a payload.
+    crate::term_key::check_key_shape(key);
+    assert((language.len() > 0) == (dt == DT_LANGSTRING), "language datatype");
+    let (framed, enc, identity) = if default_graph { (0, DEFAULT_GRAPH_ENC, DEFAULT_GRAPH_ENC) } else {
         (framed, Poseidon2::hash([kind as Field, framed, key_field], 3), Poseidon2::hash([kind as Field, framed], 2))
     };
     (TermCell { constructed: [], bound: true, kind, enc, identity, key_class: key[0], key: key_field, dt, lang,
@@ -116,14 +103,11 @@ pub(crate) fn open_framed_term<let L: u32, let D: u32, let G: u32>(
 pub(crate) fn computed_literal<let L: u32, let D: u32>(
     lexical: BoundedVec<u8, L>, datatype: BoundedVec<u8, D>, dt: Field, key: (u8, Field),
 ) -> crate::table::TermCell {
-    let length = 13 + lexical.len() + datatype.len();
-    let mut encoded: BytePacker<L + D + 13> = BytePacker::framed_prefix(KIND_LITERAL, lexical, length);
-    encoded.framed(datatype);
-    encoded.framed(BoundedVec::<u8, 0>::new());
+    let framed = frame_hash(KIND_LITERAL, lexical, datatype, BoundedVec::<u8, 0>::new());
     crate::table::TermCell {
         bound: true, kind: KIND_LITERAL,
         // A table holds the identity, which has no key.
-        enc: Poseidon2::hash([KIND_LITERAL as Field, encoded.finish()], 2),
+        enc: Poseidon2::hash([KIND_LITERAL as Field, framed], 2),
         key_class: key.0, key: key.1, dt, lang: crate::suite_constants::LANG_EMPTY, scope: 0,
     }
 }

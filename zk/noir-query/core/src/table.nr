@@ -129,6 +129,7 @@ pub(crate) fn positions<let A: u32, let R: u32>(at: [u16; R]) -> Positions<A, R>
 }
 
 impl<let A: u32, let R: u32> Positions<A, R> {
+    pub(crate) fn at(self, r: u32) -> u32 { self.at[r] as u32 }
     pub(crate) fn read(self, values: [Field; A]) -> [Field; R] {
         let mut result = [0; R];
         if small::<A, R>() {
@@ -183,6 +184,41 @@ unconstrained fn gather<let A: u32, let R: u32, let V: u32>(
     rows: [[TermCell; V]; A], at: [u16; R],
 ) -> [[TermCell; V]; R] {
     at.map(|i: u16| if i as u32 < A { rows[i as u32] } else { [unbound(); V] })
+}
+
+/// Two tables with checked storage hold the same rows. A row can occur more
+/// than once on either side.
+pub(crate) fn assert_same_set<let A: u32, let R: u32, let V: u32>(input: Table<A, V>, out: Table<R, V>) {
+    // Safety: are_shown accepts only positions of equal rows.
+    let at = unsafe { shown(input, out) };
+    // Safety: are_shown accepts only positions of equal rows.
+    let source = unsafe { shown(out, input) };
+    assert(are_shown(input, out, at), "released set missing binding");
+    assert(are_shown(out, input, source), "released set extra binding");
+}
+
+// Whether every row of `rows` reads its equal among the rows of `other`.
+fn are_shown<let A: u32, let R: u32, let V: u32>(rows: Table<A, V>, other: Table<R, V>, at: [u16; A]) -> bool {
+    let at: Positions<R, A> = positions(at);
+    let mut live = [0; R];
+    for r in 0..R { live[r] = (r < other.len) as Field; }
+    let found = at.read(live);
+    let mut all = true;
+    for i in 0..A { all = all & ((i >= rows.len) | (found[i] == 1)); }
+    for v in 0..V { for f in 0..5 {
+        let read = at.read(other.rows.map(|row: [TermCell; V]| packed(row[v])[f]));
+        for i in 0..A { all = all & ((i >= rows.len) | (read[i] == packed(rows.rows[i][v])[f])); }
+    } }
+    all
+}
+
+// The place of each row in the other table, or none.
+unconstrained fn shown<let A: u32, let R: u32, let V: u32>(rows: Table<A, V>, other: Table<R, V>) -> [u16; A] {
+    let mut at = [R as u16; A];
+    for i in 0..A { if i < rows.len {
+        for r in 0..R { if (r < other.len) & equal_row(rows.rows[i], other.rows[r]) { at[i] = r as u16; } }
+    } }
+    at
 }
 
 // Refuse unless a < b for two positions, where required.
