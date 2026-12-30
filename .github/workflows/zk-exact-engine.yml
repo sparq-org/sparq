@@ -39,7 +39,7 @@ jobs:
         run: |
           set -o pipefail
           SPARQ_EXPECT_EXACT_PROVER=portable cargo test --locked -p sparq-zk-exact -- \
-            --test-threads=2 --format pretty --color never | python3 scripts/check-exact-tests.py native
+            --include-ignored --test-threads=2 --format pretty --color never | python3 scripts/check-exact-tests.py native
       - name: Exchange proofs between default and insertion-ordered JSON builds
         run: bash scripts/tests/test_exact_json.sh
 
@@ -63,7 +63,7 @@ jobs:
         run: |
           set -o pipefail
           SPARQ_EXPECT_EXACT_PROVER=arkworks cargo test --locked -p sparq-zk-exact --release --no-default-features -- \
-            --test-threads=2 --format pretty --color never | python3 scripts/check-exact-tests.py native
+            --include-ignored --test-threads=2 --format pretty --color never | python3 scripts/check-exact-tests.py native
       - name: Recompute the blinding vector
         run: python3 scripts/tests/test_exact_blinding.py
       - name: Check routing and binary identity

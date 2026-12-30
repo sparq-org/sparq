@@ -1,0 +1,10 @@
+# Feature-matrix fragment for `sparq-e2ee-ng-broker`. See README.md in this directory.
+# SCOPE (issue #2384): adding, removing or renaming a leg is a TWO-FILE change: this
+# fragment AND scripts/tests/feature-matrix-legnames.golden.txt.
+
+# `Server::with_websocket`, `--listen-ws` and tests/websocket.rs only exist under this
+# opt-in feature.
+- name: "sparq-e2ee-ng-broker (websocket — listener for browsers)"
+  crate: "sparq-e2ee-ng-broker"
+  features: "websocket"
+  test: true
