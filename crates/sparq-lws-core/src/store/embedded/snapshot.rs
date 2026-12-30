@@ -634,7 +634,10 @@ impl Snapshots {
         let dir = self.root().join(id);
         let local = dir.try_exists()?;
         if local && fs::read_to_string(dir.join("blob-keys.txt"))? != manifest {
-            return Err(list_error(id, &"differs from the snapshot in this directory"));
+            return Err(list_error(
+                id,
+                &"differs from the snapshot in this directory",
+            ));
         }
         Ok((manifest.to_owned(), local))
     }

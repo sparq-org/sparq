@@ -169,8 +169,7 @@ async fn the_server_ends_and_the_commands_move_the_writer() {
     let refused = a.start_with(&WRITER).finish();
     assert_eq!(refused.status.code(), Some(1));
 
-    let digest = token.rsplit_once('.').unwrap().1;
-    let other = format!("{position}1.{digest}");
+    let other = token.replacen(&position, &format!("{position}1"), 1);
     for args in [
         &["promote"][..],
         &["promote", "--at"],
@@ -188,7 +187,55 @@ async fn the_server_ends_and_the_commands_move_the_writer() {
     assert_eq!(b.snapshot("/item.txt").await.body, b"moved");
     b.put("/item.txt", "changed".into(), "text/plain").await;
     assert_eq!(b.snapshot("/item.txt").await.body, b"changed");
+    // The token is used up, although the old directory is still at its position.
+    let refused = run(&a, &[], &["promote", "--at", token]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
     writer.stop();
+}
+
+#[tokio::test]
+async fn the_older_of_two_writers_ends_and_stays_away() {
+    let objects = Directory::new();
+    let a = storage(&objects).await;
+    let b = host(&a);
+    let mut settings = WRITER.to_vec();
+    // Overwritten bytes are deleted after this, and the writer looks who owns them.
+    settings.push(("SOLID_SERVER_RECLAIM_DELAY_SECS", "1"));
+    let writer = a.boot_with(&settings).await;
+    a.put("/item.txt", "one".into(), "text/plain").await;
+    writer.stop();
+    // Somebody starts a copy of the directory, and means it.
+    let copied = Command::new("cp")
+        .arg("-r")
+        .arg(a.data().join("."))
+        .arg(b.data())
+        .status();
+    assert!(copied.unwrap().success());
+    let older = a.boot_with(&settings).await;
+    let refused = b.start_with(&settings).finish();
+    assert_eq!(refused.status.code(), Some(1));
+    std::fs::remove_file(b.data().join("owner")).unwrap();
+    let newer = b.boot_with(&settings).await;
+
+    a.put("/item.txt", "two".into(), "text/plain").await;
+    let ended = older.finish();
+    let log = String::from_utf8(ended.stderr).unwrap();
+    assert_eq!(ended.status.code(), Some(1), "{log}");
+    assert!(log.contains("another writer has claimed"), "{log}");
+    // Its bytes are still there for the newer one.
+    assert_eq!(b.snapshot("/item.txt").await.body, b"one");
+    b.put("/item.txt", "three".into(), "text/plain").await;
+
+    let refused = a.start_with(&settings).finish();
+    let log = String::from_utf8(refused.stderr).unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{log}");
+    assert!(log.contains("out of date"), "{log}");
+    let refused = run(&a, &[], &["forget-snapshot", "1"]);
+    let log = String::from_utf8(refused.stderr).unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{log}");
+    assert!(log.contains("out of date"), "{log}");
+    assert_eq!(b.snapshot("/item.txt").await.body, b"three");
+    newer.stop();
 }
 
 #[tokio::test]

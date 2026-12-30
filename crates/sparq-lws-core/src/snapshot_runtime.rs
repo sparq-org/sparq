@@ -110,6 +110,9 @@ impl StorageConfig {
             )));
         };
         let lists = blobs.0;
+        // The snapshots of the writer that came later are not this directory's to forget.
+        #[cfg(feature = "log-shipping")]
+        EmbeddedSparqClient::check_owner(data, &lists).await?;
         if !lists
             .key_list_ids()
             .await

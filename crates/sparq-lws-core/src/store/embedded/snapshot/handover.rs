@@ -3,6 +3,7 @@
 //! the key lists in the blob store.
 
 use super::*;
+use crate::store::embedded::owner;
 use sparq_core::shipping::Position;
 use sparq_lws_blob_object::ObjectBlobStore;
 use std::sync::atomic::Ordering;
@@ -16,13 +17,15 @@ const RECORD: &str = "handover";
 pub struct HandoverToken {
     /// The last commit of the old writer.
     pub position: Position,
+    /// The number of the old writer's claim on the object store. No writer came after it.
+    pub owner: u64,
     /// The SHA-256 digest of all stored snapshot key lists.
     pub lists: String,
 }
 
 impl std::fmt::Display for HandoverToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}.{}", self.position, self.lists)
+        write!(f, "{}.{}.{}", self.position, self.owner, self.lists)
     }
 }
 
@@ -31,13 +34,15 @@ impl std::str::FromStr for HandoverToken {
 
     fn from_str(token: &str) -> io::Result<Self> {
         let malformed = || invalid("not a handover token");
-        let (position, lists) = token.trim().rsplit_once('.').ok_or_else(malformed)?;
+        let (rest, lists) = token.trim().rsplit_once('.').ok_or_else(malformed)?;
+        let (position, owner) = rest.rsplit_once('.').ok_or_else(malformed)?;
         let digest = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
         if lists.len() != 64 || !lists.bytes().all(digest) {
             return Err(malformed());
         }
         Ok(Self {
             position: position.parse().map_err(|_| malformed())?,
+            owner: owner.parse().map_err(|_| malformed())?,
             lists: lists.to_owned(),
         })
     }
@@ -151,6 +156,7 @@ impl EmbeddedSparqClient {
         };
         let token = HandoverToken {
             position,
+            owner: record.owner,
             lists: Snapshots::load(data)?.digest(lists).await?,
         };
         let changed = token != record;
@@ -162,7 +168,8 @@ impl EmbeddedSparqClient {
     /// and `lists` holds exactly the key lists that the old writer has seen: without them,
     /// the new writer would delete bytes that a snapshot needs.
     ///
-    /// The caller makes sure that no other directory was promoted with this token.
+    /// Fails as well when a writer has started since on another directory that was promoted
+    /// with this token. The caller makes sure that none is about to start.
     pub async fn promote(
         data: &Path,
         lists: &ObjectBlobStore,
@@ -177,11 +184,14 @@ impl EmbeddedSparqClient {
                 token.position
             )));
         }
+        let claim = owner::unclaimed_since(lists, token.owner).await?;
         if Snapshots::load(data)?.digest(lists).await? != token.lists {
             return Err(invalid(
                 "the stored snapshot key lists differ from those at the handover",
             ));
         }
+        // The next start of this directory goes on from the old writer's claim.
+        claim.store(data)?;
         graph.promote_replica(token.position)
     }
 }

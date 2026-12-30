@@ -643,7 +643,8 @@ mod tests {
             let request = Request::builder().method(method).uri("/item").body(body);
             tower::ServiceExt::oneshot(app.clone(), request.unwrap())
         };
-        let stuck = || Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+        let stuck =
+            || Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
         for _ in 0..2 {
             let change = tokio::spawn(send("PUT", stuck()));
             tokio::task::yield_now().await;

@@ -336,7 +336,7 @@ fn only_a_new_directory_is_filled() {
         let site = Site::new();
         let writer = site.boot(&site.writer(false), true).await;
         site.snapshot(&writer).await;
-        for left in ["ship", "snapshots", "blobs"] {
+        for left in ["ship", "snapshots", "blobs", "owner"] {
             let data = Directory::new();
             fs::create_dir(data.0.join(left)).unwrap();
             let cfg = site.joining(&data, &writer.listener.url, false);

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures_util::future::join;
+use futures_util::{future::join, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload, PutResult, UpdateVersion};
 
@@ -89,12 +89,6 @@ impl ObjectBlobStore {
 impl Records {
     /// `name` has parts of `a-z`, `0-9` and `-`, joined by `/`.
     fn path(&self, name: &str) -> Result<Path, Error> {
-        let plain = |part: &str| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
-        };
         if !name.split('/').all(plain) {
             return Err(Error::InvalidKey);
         }
@@ -119,6 +113,24 @@ impl Records {
         };
         let body = found.bytes().await.map_err(opaque_error)?;
         Ok(Some(Record { body, version }))
+    }
+
+    /// The last parts of all names directly below `name`, in no particular order.
+    pub async fn list(&self, name: &str) -> Result<Vec<String>, Error> {
+        let under = self.path(name)?;
+        self.store
+            .list(Some(&under))
+            .try_filter_map(|meta| {
+                let mut parts = meta.location.prefix_match(&under).into_iter().flatten();
+                let last = match (parts.next(), parts.next()) {
+                    (Some(last), None) if plain(last.as_ref()) => Some(last.as_ref().to_owned()),
+                    _ => None,
+                };
+                std::future::ready(Ok(last))
+            })
+            .try_collect()
+            .await
+            .map_err(opaque_error)
     }
 
     /// Create a record, unless there is one.
@@ -240,6 +252,13 @@ impl Records {
             _ => Err(Error::Unconditional),
         }
     }
+}
+
+fn plain(part: &str) -> bool {
+    !part.is_empty()
+        && part
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
 }
 
 /// What a write with an unclear answer turned out to be.

@@ -397,6 +397,15 @@ async fn records_have_plain_names_and_are_no_blobs() {
     done(records.create(&format!("log/{blob}"), text("x")).await);
     let blobs: Vec<_> = store.list().try_collect().await.unwrap();
     assert!(blobs.is_empty(), "{blobs:?}");
+
+    done(records.create("log/7/1", text("deeper")).await);
+    done(records.create("log-other", text("beside")).await);
+    let foreign = Path::from("tenant/blobs/writer/log/Not ours");
+    raw.put(&foreign, text("x").into()).await.unwrap();
+    assert_eq!(records.list("log").await.unwrap(), [blob]);
+    assert_eq!(records.list("log/7").await.unwrap(), ["1"]);
+    assert!(records.list("none").await.unwrap().is_empty());
+    assert_eq!(records.list("../blobs").await, Err(Error::InvalidKey));
     let shown = format!("{records:?} {version:?}");
     assert_eq!(shown, "Records { .. } Version { .. }");
 }

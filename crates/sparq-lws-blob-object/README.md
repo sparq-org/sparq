@@ -56,9 +56,10 @@ bytes again succeeds, and different bytes are refused. Blob listings pass over t
 `records()` gives small objects at `<prefix>/writer/<name>` that change only under a
 condition: `create` needs that there is none, and `replace` names the version it replaces.
 When an answer is lost, both read the object to find out what happened. No two writes of one
-name may have the same bytes. Call `check_conditions(<random id>)` once before relying on
-them. It returns `Error::Unconditional` for a store that ignores a condition, and for
-`file://`, which cannot replace under one. The server does not use records yet.
+name may have the same bytes. `list` names the records below a prefix. Call
+`check_conditions(<random id>)` once before relying on `replace`. It returns
+`Error::Unconditional` for a store that ignores a condition, and for `file://`, which cannot
+replace under one. A server that serves read replicas uses `create` to claim its store.
 No conditional-delete generation is advertised.
 The server adapter rejects `delete_if_unchanged` with a backend error; the
 reconciler calls `delete` for entries with no generation.

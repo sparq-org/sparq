@@ -27,7 +27,7 @@ use std::{
 /// Beside the index, so that the finished copy can be renamed into place.
 const INCOMING: &str = "incoming";
 /// What only a directory that has been a writer holds. The rest is a copy of the writer's.
-const WRITERS_OWN: [&str; 3] = ["ship", "snapshots", "blobs"];
+const WRITERS_OWN: [&str; 4] = ["ship", "snapshots", "blobs", "owner"];
 
 /// Waits that get longer, for a writer that is away or has no snapshot yet.
 struct Pause(Duration);

@@ -3,7 +3,7 @@
 
 > **Status: DESIGN RECORD, partly built.** The first slice (§6.1 to §6.8) is built behind the
 > `log-shipping` feature of `sparq-core` and `sparq-lws-core`, and so are the planned handover
-> (§6.9) and the snapshot download (§6.5). Stages 2 and 3 (§7, §8) are not.
+> (§6.9), the snapshot download (§6.5) and the owner object (§6.10). Stages 2 and 3 (§7, §8) are not.
 >
 > Issue: **#3212** · Blocks: phase P2b of **#7187** (list of P2b items in **#7190**) ·
 > Origin: **#1248** item 4 · Related: **#918** (backup, change stream, point-in-time
@@ -207,7 +207,7 @@ them. None of the four merges independent writes afterwards.
 
 | Failure | D, stage 1 | E, lease only | F, stage 2 | H, Raft |
 |---|---|---|---|---|
-| Split brain | No second writer is elected, and a replica directory refuses to open as one. **Two copies of the writer's own directory are not prevented**, see below | **Both commit** | Each slot has one winner, and the slot that ends an epoch is never freed | Majority vote |
+| Split brain | No second writer is elected, and a replica directory refuses to open as one. Two copies of the writer's own directory: the older one ends soon, see below | **Both commit** | Each slot has one winner, and the slot that ends an epoch is never freed | Majority vote |
 | Paused former writer | Not replaced while it lives, so it is just slow; replicas in the default mode wait, then refuse | **May commit and delete** | Loses its next create and stops; deletes follow a commit in the log | Term check |
 | Partial upload | Entry checksum; torn tail dropped and rebuilt from the journal | Same | An object is visible whole or not at all. Unknown outcome: read the slot back | Log matching |
 | Clocks | A wrong clock costs refusals, never a wrong answer. Bounded mode measures age on one clock | **Safety depends on them** | Affect how soon failover happens. Reads at the old writer only if the operator opts out of the lease check | Only with lease reads |
@@ -222,7 +222,7 @@ writer's directory, or a volume detached by force while its writer still runs. R
 cross between the two histories, but the blobs are shared, and each writer deletes bytes that only
 the other names. A replica cannot tell a replaced writer from a slow one before it has seen the new
 timeline. So stage 1 requires that the old writer is known to be stopped before its volume moves.
-Task 11 adds an owner object in the blob store that stops the older of the two; only stage 2
+The owner object of task 11 (§6.10) stops the older of the two soon after; only stage 2
 removes the case.
 
 ## 6. Stage 1, the first slice
@@ -690,17 +690,17 @@ position, and a replica behind that gets `410`. So the operator names those that
 3. The index actor checks that the last commit is still `P`; if not, step 2 is repeated. Every
    retained snapshot must have its list. A failure accepts changes again. Then record the
    **handover token** beside the index, mark the directory `root-replica`, refuse every later commit
-   in this process, answer with the token and exit without a compaction. The token is `P` and a
-   digest of all lists. Before the marker, the record means nothing and the directory is still the
+   in this process, answer with the token and exit without a compaction. The token is `P`, the
+   number of the writer's claim (§6.10) and a digest of all lists. Before the marker, the record means nothing and the directory is still the
    writer. After it, `handover-token` prints the token again.
-4. `promote --at <token>` on one stopped replica. It refuses unless its position is `P` and the
-   lists that it reads have that digest. It marks the directory `root-writer`, and the next start
+4. `promote --at <token>` on one stopped replica. It refuses unless its position is `P`, the
+   lists that it reads have that digest and nobody has claimed the store since. It marks the directory `root-writer`, and the next start
    opens a timeline from there. Point the other replicas at the new writer.
 
 The commit path has no new lock: safety comes from the check of `P` in the job that writes the
 marker. If the chosen replica cannot start, the same command promotes the old directory. That is
 allowed only while no promoted directory has started as a writer: two would delete each other's
-bytes. Nothing enforces it before the owner object of task 11.
+bytes. The owner object enforces it.
 
 A writer refuses the handover once a client has opened a collaboration session, because edits that
 a room has accepted are stored only by the last step of a drain. The operator restarts it first. To
@@ -711,6 +711,35 @@ snapshot, with and without encryption; `promote` with a missing, added or damage
 another position; two replicas with one behind, at the time limit and with the second setting; a
 commit during the wait; a crash at each step; a history that continues after two handovers and still
 equals a writer that never moved; and three real servers with a client that writes until refused.
+
+### 6.10 The owner object
+
+Built with task 11. It covers the case of §5.3 where two writers run over one blob store.
+
+- **Claim.** Each start of a shipping writer creates `<prefix>/writer/owner/<number>`, one above the
+  highest number there, before it writes to the store or deletes from it. The body has a random id.
+  The highest claim owns the store. The start then removes lower ones.
+- **Why numbered objects and not one that is replaced.** A create needs one condition that every
+  backend has, `file:` too. A conditional replace is not needed here.
+- **Look.** A writer lists the claims before a batch of deletions, at most once a second, and
+  every few seconds besides. When it sees a higher one, its index refuses every later operation,
+  the server drains and the process fails.
+- **Which one goes on.** The newer. The older one may be a process that no one can reach any more.
+  But a supervisor starts the older one again, and it would then be the newer. So a data directory
+  remembers its last claim, written before the create. If somebody else has claimed the store
+  since, the start is refused, and an operator has to remove that memory to go on.
+- **Handover.** The token has the number of the old writer's claim. `promote` refuses once there is
+  a higher one, and stores that claim in the promoted directory. So of two directories promoted
+  with one token, the first to start goes on.
+
+**What it does not do.** A look and the deletion after it are two requests, and both writers accept
+changes until the older one looks. So it limits the damage of two writers. Only stage 2 excludes it,
+because there every commit is a conditional create. A store that does not answer changes nothing for a
+running writer: its deletions fail anyway, and the claim is no lease. Builds without the check
+claim nothing.
+
+Tests: two writers in one process and as two real programs; a directory and its copy; a claim that
+was cut off between the file and the object; one that arrives late; a damaged one; and a used token.
 
 ## 7. Stage 2, automatic failover
 
@@ -908,7 +937,7 @@ others and may start at any time, but must be merged before task 5.
 | 8 | `sparq-core`, `sparq-lws-core` | Snapshot download route, a first start from it, and a newer image in place of the index while the process runs (built, §6.5). Tests: a download cut at every byte, changed bytes and names, a snapshot removed in the middle, revoked access, encryption | 6 |
 | 9 | `sparq-lws-core` | Bounded mode and position tokens. Tests: refusal at the limit, a suspended clock, a wall clock that jumps, and a token from before a writer restart, a restore and a bootstrap | 6 |
 | 10 | `sparq-lws-core` | Notifications from applied frames; list the multi-commit LWS operations, then replicas in LWS mode | 6 |
-| 11 | `sparq-lws-blob-object`, `sparq-lws-core` | Conditional put, conditional update and the startup probe, tested against a scripted store and one real compatible server **first** (built: `Records` in `sparq-lws-blob-object`). Then the first use: an owner object that a writer claims at open and reads before each batch of deletes | 4 |
+| 11 | `sparq-lws-blob-object`, `sparq-lws-core` | Conditional put, conditional update and the startup probe, tested against a scripted store and one real compatible server **first** (built: `Records` in `sparq-lws-blob-object`). Then the first use: an owner object that a writer claims at open and reads before each batch of deletes (built, §6.10) | 4 |
 | 12 | `sparq-bench` | Commit cost with shipping on, replica apply rate, strict read cost. Results go to the benchmark store, not to markdown | 6 |
 | 13 | `sparq-lws-core` | Stage 2: committed model first, then lease, epoch streams, snapshot pointer, takeover and promotion | 7, 11 |
 

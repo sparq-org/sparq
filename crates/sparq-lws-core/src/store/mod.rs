@@ -72,6 +72,9 @@ pub struct Lifecycle {
     /// Another data directory may continue this history. See `EmbeddedSparqClient::hand_over`.
     #[cfg(all(feature = "log-shipping", not(target_arch = "wasm32")))]
     handed_over: std::sync::atomic::AtomicBool,
+    /// The claim of a shipping writer on the store of its blobs.
+    #[cfg(all(feature = "log-shipping", not(target_arch = "wasm32")))]
+    owner: std::sync::OnceLock<embedded::Owner>,
     held: std::sync::atomic::AtomicBool,
     /// The backend has stopped for good: every later operation fails until the process restarts.
     #[cfg(not(target_arch = "wasm32"))]

@@ -2,17 +2,21 @@
 //! All settings used on the request path are captured before binding the listener.
 
 use super::{
-    invalid, StorageConfig, ENV_BLOB_URL, ENV_RECLAIM_DELAY, ENV_REPLICA_CA_FILE, ENV_REPLICA_NAME,
-    ENV_REPLICA_OF, ENV_REPLICA_WAIT, ENV_SHIP_MAX_BYTES, ENV_SHIP_TOKEN,
+    invalid, NativeBlobs, StorageConfig, ENV_BLOB_URL, ENV_RECLAIM_DELAY, ENV_REPLICA_CA_FILE,
+    ENV_REPLICA_NAME, ENV_REPLICA_OF, ENV_REPLICA_WAIT, ENV_SHIP_MAX_BYTES, ENV_SHIP_TOKEN,
 };
 use axum::Router;
 use sha2::{Digest, Sha256};
 use sparq_core::shipping::ShipConfig;
 use sparq_lws_core::{
-    drain::Drain, operator::OperatorToken, redis_replay::BackendReplay, store::EmbeddedSparqClient,
+    drain::Drain,
+    operator::OperatorToken,
+    redis_replay::BackendReplay,
+    store::{blob_object::ObjectBlobStore, EmbeddedSparqClient},
 };
 use std::{
     io,
+    path::Path,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -166,6 +170,34 @@ impl StorageConfig {
                 .map_err(|_| invalid("replay store already configured"))?;
         }
         Ok(())
+    }
+
+    /// The data directory and the object store of a shipping writer.
+    fn written_store(&self) -> io::Result<Option<(&Path, ObjectBlobStore)>> {
+        let (Some(data), Some(_), false) = (&self.data_dir, &self.shipping, self.is_replica())
+        else {
+            return Ok(None);
+        };
+        match self.native_blobs(None)? {
+            NativeBlobs::Object(blobs) => Ok(Some((data, blobs.0))),
+            _ => Ok(None),
+        }
+    }
+
+    /// Refuse the data directory of a writer if another one has taken over its object store.
+    pub(super) async fn check_owner(&self) -> io::Result<()> {
+        match self.written_store()? {
+            Some((data, blobs)) => EmbeddedSparqClient::check_owner(data, &blobs).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Make the writer `client` the owner of its object store.
+    pub(super) async fn claim_store(&self, client: &EmbeddedSparqClient) -> io::Result<()> {
+        match self.written_store()? {
+            Some((data, blobs)) => client.claim_store(data, &blobs).await,
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn reclaim_delay(&self) -> Duration {

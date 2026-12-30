@@ -103,6 +103,12 @@ async fn finish<S: SparqClient + ?Sized, B: BlobStore + ?Sized>(
     claim: &Claim,
 ) -> ServerResult<Outcome> {
     let lifecycle = sparq.lifecycle();
+    // The newer of two writers may still name these bytes.
+    #[cfg(all(feature = "log-shipping", not(target_arch = "wasm32")))]
+    if let Some(owner) = lifecycle.owner.get() {
+        let owned = owner.require().await;
+        owned.map_err(|e| ServerError::Storage(e.to_string()))?;
+    }
     let key = &claim.key;
     let removed = if lifecycle.pinned(key) {
         // The live edges may go even if the snapshot keeps these bytes.
@@ -253,7 +259,8 @@ mod delayed {
                 let run = async {
                     while let Some((due, claim)) = recv.recv().await {
                         tokio::time::sleep_until(due).await;
-                        let Some(_guard) = crate::drain::background_after_pause(&drain).await else {
+                        let Some(_guard) = crate::drain::background_after_pause(&drain).await
+                        else {
                             break;
                         };
                         let (Some(sparq), Some(blob)) = (index.upgrade(), blobs.upgrade()) else {

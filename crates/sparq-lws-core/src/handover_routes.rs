@@ -182,6 +182,12 @@ impl Handover {
             )
             .await?
             .map_err(|e| failed(&e))?;
+        let owner = self.index.store_claim().ok_or_else(|| {
+            kept(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "this writer has no claim on the object store",
+            )
+        })?;
         loop {
             let caught_up = self.followers.caught_up(&ask.wait_for, &self.reader);
             let (position, missing) = match self.before(until, "", caught_up).await {
@@ -206,6 +212,7 @@ impl Handover {
             };
             let token = HandoverToken {
                 position,
+                owner,
                 lists: lists.clone(),
             };
             // Never cancelled: it is this step that decides.

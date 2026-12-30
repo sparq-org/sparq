@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SOLID_SERVER_REPLICA_NAME`. The replica feed keeps answering while the writer drains. For
   Rust hosts: `Drain::pause`, `EmbeddedSparqClient::{hand_over, promote, handover_token}`.
   `Drain::ready` now takes a closure that can run again after a pause.
+- **sparq-lws-core (`log-shipping`):** one writer for each object store. Each start of a
+  shipping writer claims the store. An older writer that still runs then ends with status 1,
+  and its data directory does not start again until an operator removes its `owner` file. A
+  handover token works until a promoted directory has started. The credentials must allow
+  listing, reading, creating and deleting under `writer/`. For Rust hosts:
+  `EmbeddedSparqClient::{check_owner, claim_store, store_claim, superseded, is_superseded}`.
 - **sparq-core (`log-shipping`):** `Graph::hand_over_writer` and `Graph::promote_replica` pass
   the writer role on at an exact position.
 - **sparq-lws-core (`log-shipping`):** a replica loads the writer's newest snapshot by itself,

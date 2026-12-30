@@ -90,7 +90,11 @@ use super::sparq::{DeleteOutcome, ReadPlan, ResourceMeta, SparqClient, SparqErro
 use super::sparql;
 use super::timestamp;
 
+#[cfg(feature = "log-shipping")]
+mod owner;
 mod references;
+#[cfg(feature = "log-shipping")]
+pub(super) use owner::Owner;
 #[cfg(feature = "log-shipping")]
 mod replica_index;
 #[cfg(feature = "log-shipping")]

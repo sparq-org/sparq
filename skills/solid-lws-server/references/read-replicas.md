@@ -80,6 +80,33 @@ returns the index to `root`. The next shipping start creates a new history.
 Take a new snapshot after restoring or switching shipping off and on. Never
 roll back a live directory or start a second writer on a copy.
 
+### One writer for each object store
+
+Two writers over one object store delete each other's bytes. Always stop the old
+one before you start another, for example before you move its volume. If that goes
+wrong, the server limits the damage:
+
+- Each start of a shipping writer claims the object store, with a small object at
+  `<prefix>/writer/owner/<number>`. The newest claim owns the store. The
+  credentials must allow listing, reading, creating and deleting there.
+- A writer looks for a newer claim before it deletes bytes and every ten seconds. When it
+  finds one, it accepts no more changes, drains and exits with status 1. The log
+  says `another writer has claimed the object store`. Until then both writers accept
+  changes, and those of the older one are missing at the newer one.
+- `<data>/owner` holds the last claim of a data directory. If another directory has
+  claimed the store since, this one is out of date and does not start as a writer.
+  So a supervisor that restarts the older writer cannot take the store back.
+  `forget-snapshot` refuses too.
+
+To go on with an out-of-date directory all the same, such as one from a backup, stop
+the other writer, remove `<data>/owner` and start the server. Changes that only the
+other writer has are then lost. Point the replicas at this writer. They need new
+snapshots.
+
+A store that cannot be reached prevents a start but does not end a running writer.
+Writers of builds without this check, or without the feed token, claim nothing. The
+check does not see them.
+
 To disable shipping, start this build without the feed token, size cap or
 delay. Wait for pending reclaims to finish before downgrading the binary.
 Older builds cannot open shipping roles or restore shipping images.
@@ -302,9 +329,9 @@ Before you begin:
    ```
 
    This refuses, and changes nothing, unless the directory is at the position of
-   the token and the blob store holds the same
+   the token, the blob store holds the same
    [snapshot key lists](native-storage.md#snapshots-on-an-object-backend) as at
-   the handover.
+   the handover, and no writer has started on that store since.
 3. Start that directory with the **writer's** settings: remove every
    `SOLID_SERVER_REPLICA_*` setting and set the feed token, drain token and
    snapshot token. Route changes and `/admin/` to it.
@@ -312,10 +339,10 @@ Before you begin:
    and restart it. The old directory can follow as a replica too. It needs no new
    image.
 
-**Promote one directory for each token.** Two writers from the same position would
-delete each other's bytes, and nothing stops the second one. If the chosen replica
-cannot start as the writer, you may promote the old directory with the same token
-instead, but only when no promoted directory has started yet.
+**Promote one directory for each token.** If the chosen replica cannot start as the
+writer, you may promote another one, or the old directory, with the same token. The
+token is used up once a promoted directory has started. A second promoted directory
+is then [out of date](#one-writer-for-each-object-store) and does not start.
 
 | Setting in the request | Default | Effect |
 | --- | --- | --- |

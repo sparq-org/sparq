@@ -669,9 +669,14 @@ impl StorageConfig {
     pub async fn open_embedded(
         &self,
     ) -> io::Result<(sparq_lws_core::store::EmbeddedSparqClient, NativeBlobs)> {
+        // An outdated directory of a writer is refused before anything is written there.
+        #[cfg(feature = "log-shipping")]
+        self.check_owner().await?;
         let (client, blobs) = self
             .open_embedded_with(self.has_data_dir(), |path| self.native_blobs(path))
             .await?;
+        #[cfg(feature = "log-shipping")]
+        self.claim_store(&client).await?;
         // Before anything can delete a blob. A replica deletes none.
         #[cfg(feature = "blob-object")]
         if let (NativeBlobs::Object(blobs), false) = (&blobs, self.is_replica()) {
@@ -1089,6 +1094,15 @@ fn validate_format(bytes: &[u8], encrypted: bool, blob_url: Option<&str>) -> io:
 const COMPACT_MARGIN: u64 = 64 * 1024 * 1024;
 #[cfg(feature = "embedded-sparq")]
 const WAL_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+/// How often a shipping writer looks for a newer writer on its object store.
+#[cfg(feature = "log-shipping")]
+const OWNER_CHECK: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(10)
+};
+#[cfg(feature = "embedded-sparq")]
+const SUPERSEDED: &str = "another writer has claimed the object store";
 #[cfg(feature = "embedded-sparq")]
 const WAL_CHECK_MAX_DELAY: Duration = Duration::from_secs(3600);
 
@@ -1302,6 +1316,10 @@ impl StorageShutdown {
         let Some((client, index, threshold)) = &self.durable else {
             return;
         };
+        #[cfg(feature = "log-shipping")]
+        let superseded = client.superseded(OWNER_CHECK);
+        #[cfg(not(feature = "log-shipping"))]
+        let superseded = std::future::pending();
         let watch = async {
             match threshold {
                 Some(threshold) => {
@@ -1312,6 +1330,10 @@ impl StorageShutdown {
         };
         tokio::select! {
             () = drain.draining() => {}
+            () = superseded => {
+                eprintln!("  STORAGE: {SUPERSEDED}. This one ends now.");
+                drain.begin(false);
+            }
             never = watch => match never {},
         }
         #[cfg(feature = "crypt")]
@@ -1349,6 +1371,10 @@ impl StorageShutdown {
             #[cfg(feature = "log-shipping")]
             if client.handed_over() {
                 return Ok(());
+            }
+            #[cfg(feature = "log-shipping")]
+            if client.is_superseded() {
+                return Err(SUPERSEDED.into());
             }
             // Graph::compact checkpoints and fsyncs the image and parent directory under
             // the index lock. The last handle (including any serving reads) joins the actor.

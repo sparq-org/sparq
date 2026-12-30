@@ -458,7 +458,11 @@ fn a_process_loss_around_the_marker_leaves_a_writer_or_a_token() {
         site.snapshot(&writer).await;
         let position = site.position(&writer).await;
         let lists = writer.index.snapshot_lists().await.unwrap();
-        let handover = HandoverToken { position, lists };
+        let handover = HandoverToken {
+            position,
+            owner: writer.index.store_claim().unwrap(),
+            lists,
+        };
         writer.stop().await;
         // Before the marker: the record is there, and the directory is still a writer.
         fs::write(site.data.0.join("handover"), format!("{handover}\n")).unwrap();
@@ -470,6 +474,7 @@ fn a_process_loss_around_the_marker_leaves_a_writer_or_a_token() {
         site.put(&writer, "/item", "text").await;
         let handover = HandoverToken {
             position: site.position(&writer).await,
+            owner: writer.index.store_claim().unwrap(),
             ..handover
         };
         // After the marker: nobody was told the token, and the server may be killed here.

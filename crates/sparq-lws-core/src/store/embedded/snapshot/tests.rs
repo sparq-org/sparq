@@ -589,6 +589,7 @@ async fn a_writer_is_not_handed_over_while_a_snapshot_is_written() {
             .unwrap()
             .history
             .position(),
+        owner: 1,
         lists: "0".repeat(64),
     };
     let staged = index.snapshot_job(Snapshots::stage).await.unwrap();
