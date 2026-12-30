@@ -1,11 +1,11 @@
 {
  "pr": 8047,
- "sha": "6949bd09ddb86f68abbed58adae1ed26b40fba93",
+ "sha": "2d76d335ccaaf5df1bf82bfea0bc6bdd25ceb3d0",
  "title": "perf(wasm): leave streamed joins out of the browser bundle",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
  "joined": "2026-12-30T11:44:59.492768+00:00",
- "hold_from": "2026-12-30T11:44:59.492768+00:00",
+ "hold_from": "2026-12-30T11:54:00.838021+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
