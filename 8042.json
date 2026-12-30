@@ -1,15 +1,14 @@
 {
  "pr": 8042,
- "sha": "6e19ce2a493993d251a360b2b670fcc994145068",
+ "sha": "06588af986fd50d18c616063f24799ca9a6c3144",
  "title": "perf(engine): compare stored nodes without building their terms",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
  "joined": "2026-12-30T08:22:21.835402+00:00",
- "hold_from": "2026-12-30T17:08:54.986077+00:00",
+ "hold_from": "2026-12-30T17:48:42.209806+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
