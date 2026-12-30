@@ -322,3 +322,36 @@ fn generated_token_noise_and_all_truncations_return_without_panicking() {
         let _ = parse(&text, BASE);
     }
 }
+
+/// Each IRI and each expression is parsed with all declarations, so a long declaration
+/// before many of them is refused.
+#[test]
+fn a_long_declaration_is_not_read_for_every_part() {
+    use sparq_shacl::sparql_rl::{check_well_formed, RuleErrorKind};
+    let long = format!("BASE <http://example/{}/>", "x".repeat(500_000));
+    let iris: String = (0..34_000).map(|i| format!("<{i}> <p> 1 . ")).collect();
+    let refused = parse(&format!("{long} DATA {{ {iris} }}"), BASE).map(drop);
+    assert_eq!(refused.unwrap_err().kind, ErrorKind::Limit);
+    parse(&format!("BASE <http://example/> DATA {{ {iris} }}"), BASE).unwrap();
+
+    let filters = "FILTER(?v > 1) ".repeat(20_000);
+    let rule = |base: &str| {
+        let text = format!("{base} RULE {{ ?s ?p 1 }} WHERE {{ ?s ?p ?v {filters} }}");
+        check_well_formed(&text, BASE).map_err(|e| e.kind)
+    };
+    assert_eq!(rule(&long), Err(RuleErrorKind::Limit));
+    assert_eq!(rule("BASE <http://example/>"), Ok(()));
+
+    // Few expressions with many IRIs that repeat the declaration.
+    let part = format!("FILTER(?v IN ({}<>)) ", "<>, ".repeat(149)).repeat(300);
+    for (declaration, part) in [("BASE <IRI>", part.clone()), ("PREFIX p: <IRI>", part.replace("<>", "p:"))] {
+        let rule = |length: usize| {
+            let iri = format!("http://example/{}/", "x".repeat(length));
+            let declaration = declaration.replace("IRI", &iri);
+            let text = format!("{declaration} RULE {{ ?s ?p 1 }} WHERE {{ ?s ?p ?v {part} }}");
+            check_well_formed(&text, BASE).map_err(|e| e.kind)
+        };
+        assert_eq!(rule(100_000), Err(RuleErrorKind::Limit));
+        assert_eq!(rule(100), Ok(()));
+    }
+}

@@ -169,7 +169,7 @@ fn repeated_real_atoms_retain_main_results_with_default_limits() {
     let mut rdf = String::from("@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:p> a o:Set .\n");
     for i in 0..64 {
         rdf.push_str(&format!(
-            "<urn:p> o:permission <urn:r{i}> . <urn:r{i}> o:constraint <urn:lc> .\n"
+            "<urn:p> o:permission <urn:r{i}> . <urn:r{i}> o:action o:read ; o:constraint <urn:lc> .\n"
         ));
     }
     for i in 0..1000 {
@@ -189,7 +189,13 @@ fn per_property_extraction_preserves_references_missing_fields_and_sets() {
         for direct in ["o:rightOperand <urn:a>, <urn:b>;", ""] {
             for reference in ["o:rightOperandReference <urn:b>, <urn:c>;", ""] {
                 for op in ["o:operator o:isAnyOf;", "o:operator o:eq;", ""] {
-                    let rdf = format!("@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:p> o:permission [ o:constraint <urn:c> ] . <urn:c> {left} {direct} {reference} {op} a o:Constraint .");
+                    let rdf = format!("@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:p> o:permission [ o:action o:read ; o:constraint <urn:c> ] . <urn:c> {left} {direct} {reference} {op} a o:Constraint .");
+                    // Refused, since one of the two would be read.
+                    if !direct.is_empty() && !reference.is_empty() {
+                        let parsed = current::parse_policy_str(&rdf, "turtle");
+                        assert!(parsed.unwrap_err().contains("of which one would be read"));
+                        continue;
+                    }
                     parse_policy_str(&rdf, "turtle").unwrap();
                 }
             }
@@ -207,7 +213,7 @@ mod policy_bench;
 
 #[test]
 fn list_cells_and_several_compounds_on_one_rule_retain_main_results() {
-    let mut rdf = String::from("@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:p> o:permission <urn:r> . <urn:r> o:constraint <urn:lc1>, <urn:lc2> . <urn:lc1> o:and (");
+    let mut rdf = String::from("@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:p> o:permission <urn:r> . <urn:r> o:action o:read ; o:constraint <urn:lc1>, <urn:lc2> . <urn:lc1> o:and (");
     for i in 0..1000 {
         rdf.push_str(&format!(" <urn:a{i}>"));
     }
@@ -217,7 +223,7 @@ fn list_cells_and_several_compounds_on_one_rule_retain_main_results() {
 
 #[test]
 fn shared_folded_set_atoms_retain_main_results() {
-    let mut rdf = String::from("@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:p> o:permission <urn:r> . <urn:r> o:constraint <urn:root> . <urn:atom> o:leftOperand o:purpose ; o:operator o:isAnyOf ; o:rightOperand (");
+    let mut rdf = String::from("@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:p> o:permission <urn:r> . <urn:r> o:action o:read ; o:constraint <urn:root> . <urn:atom> o:leftOperand o:purpose ; o:operator o:isAnyOf ; o:rightOperand (");
     for i in 0..2000 {
         rdf.push_str(&format!(" <urn:value{i}>"));
     }
@@ -273,7 +279,7 @@ fn calibrate_operand_ceiling() {
             String::from("@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:p> a o:Set .\n");
         for i in 0..rules {
             rdf.push_str(&format!(
-                "<urn:p> o:permission <urn:r{i}> . <urn:r{i}> o:constraint <urn:lc> .\n"
+                "<urn:p> o:permission <urn:r{i}> . <urn:r{i}> o:action o:read ; o:constraint <urn:lc> .\n"
             ));
         }
         if list {
@@ -341,14 +347,14 @@ fn compound_operands_without_left_fields_keep_the_guard_reading() {
         "o:operator o:eq, o:neq; o:rightOperand <urn:value>",
         r#"o:operator o:eq; o:rightOperand "invalid"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp>"#,
     ] {
-        let rdf = format!("@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:p> o:permission <urn:r> . <urn:r> o:constraint <urn:lc> . <urn:lc> o:and <urn:c> . <urn:c> {fields} .");
+        let rdf = format!("@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:p> o:permission <urn:r> . <urn:r> o:action o:read ; o:constraint <urn:lc> . <urn:lc> o:and <urn:c> . <urn:c> {fields} .");
         parse_policy_str(&rdf, "turtle").unwrap();
     }
 }
 
 #[test]
 fn padded_compound_retains_main_expansion_refusal() {
-    let mut rdf = String::from("@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:p> o:permission <urn:r> . <urn:r> o:constraint <urn:lc> .\n");
+    let mut rdf = String::from("@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:p> o:permission <urn:r> . <urn:r> o:action o:read ; o:constraint <urn:lc> .\n");
     for i in 0..2000 {
         rdf.push_str(&format!("<urn:lc> o:and <urn:a{i}> . <urn:a{i}> o:leftOperand o:purpose; o:operator o:eq; o:rightOperand <urn:value> .\n"));
     }
@@ -369,7 +375,7 @@ fn folded_cache_retains_typed_operand_identity() {
             let rdf = format!(
                 r#"@prefix o: <http://www.w3.org/ns/odrl/2/> . @prefix x: <http://www.w3.org/2001/XMLSchema#> .
                 <urn:p> o:permission <urn:r0>, <urn:r1> .
-                <urn:r0> o:constraint <urn:c0> . <urn:r1> o:constraint <urn:c1> .
+                <urn:r0> o:action o:read ; o:constraint <urn:c0> . <urn:r1> o:action o:read ; o:constraint <urn:c1> .
                 <urn:c0> o:leftOperand o:purpose; o:operator o:eq; o:rightOperand "{value}"^^x:{datatype} .
                 <urn:c1> o:leftOperand o:purpose; o:operator o:eq; o:rightOperand "{value}" ."#
             );
@@ -381,7 +387,7 @@ fn folded_cache_retains_typed_operand_identity() {
 #[test]
 fn repeated_atomic_rights_retain_main_operand_allowance() {
     for list in [false, true] {
-        let mut rdf = String::from("@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:p> o:permission <urn:r> . <urn:r> o:constraint <urn:root> .\n");
+        let mut rdf = String::from("@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:p> o:permission <urn:r> . <urn:r> o:action o:read ; o:constraint <urn:root> .\n");
         if list {
             rdf.push_str("<urn:list> <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> <urn:value>; <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .\n");
         }
@@ -397,7 +403,7 @@ fn repeated_atomic_rights_retain_main_operand_allowance() {
 fn shared_combinator_lists_keep_direct_positions_and_deduplicate_members() {
     let rdf = r#"@prefix o: <http://www.w3.org/ns/odrl/2/> .
         <urn:p> o:permission <urn:r0>, <urn:r1> .
-        <urn:r0> o:constraint <urn:lc> . <urn:r1> o:constraint <urn:lc> .
+        <urn:r0> o:action o:read ; o:constraint <urn:lc> . <urn:r1> o:action o:read ; o:constraint <urn:lc> .
         <urn:lc> o:and ( <urn:a> <urn:b> <urn:a> ), ( <urn:b> <urn:c> ), <urn:b> .
         <urn:a> o:leftOperand o:purpose; o:operator o:eq; o:rightOperand <urn:va> .
         <urn:b> o:leftOperand o:purpose; o:operator o:eq; o:rightOperand <urn:vb> .
@@ -423,7 +429,7 @@ fn unattached_shared_combinators_keep_main_empty_policy_result() {
 #[test]
 fn compact_prefixes_retain_main_results_with_default_limits() {
     let mut rdf = format!(
-        "@prefix o: <http://www.w3.org/ns/odrl/2/> . @prefix l: <urn:{}> . @prefix : <urn:> . :p o:permission :r .\n",
+        "@prefix o: <http://www.w3.org/ns/odrl/2/> . @prefix l: <urn:{}> . @prefix : <urn:> . :p o:permission :r . :r o:action o:read .\n",
         "long".repeat(1000)
     );
     for i in 0..16 {
@@ -441,7 +447,7 @@ fn shared_combinator_list_references_retain_main_defaults() {
     for attached in [false, true] {
         let mut rdf = String::from("@prefix o: <http://www.w3.org/ns/odrl/2/> . @prefix r: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> . <urn:p> o:permission <urn:r> . <urn:r> o:action o:read . <urn:list> r:first <urn:a>; r:rest r:nil . <urn:a> o:leftOperand o:purpose; o:operator o:eq; o:rightOperand <urn:v> .\n");
         if attached {
-            rdf.push_str("<urn:r> o:constraint <urn:root> .\n");
+            rdf.push_str("<urn:r> o:action o:read ; o:constraint <urn:root> .\n");
         }
         for i in 0..if attached { 500 } else { 2000 } {
             if attached {
