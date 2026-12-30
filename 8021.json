@@ -1,0 +1,14 @@
+{
+ "pr": 8021,
+ "sha": "f916d65e4b36bf109543ea9ea980a1f088ec0d72",
+ "title": "bench: a benchmark or a reason for every crate and every SPARQL construct",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
+ "joined": "2026-12-30T03:00:48.581026+00:00",
+ "hold_from": "2026-12-30T03:00:48.581026+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
