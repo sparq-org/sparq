@@ -22,7 +22,10 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{future_to_promise, JsFuture};
 use zeroize::Zeroizing;
 
+mod issuer;
 pub mod wire;
+
+pub use issuer::issue_credentials;
 
 type Result<T> = std::result::Result<T, Error>;
 type JsResult<T> = std::result::Result<T, JsError>;

@@ -32,7 +32,7 @@ use sparq_jsonld::from_rdf::{from_rdf, FromRdfOptions, RdfQuad, RdfTerm};
 use sparq_jsonld::ProcessingMode;
 
 pub use sparq_jsonld::{
-    ActiveContext, DocumentLoader, Json, JsonLdError, JsonLdErrorCode, JsonLdOptions, NoopLoader,
+    stop_when, ActiveContext, DocumentLoader, Json, JsonLdError, JsonLdErrorCode, JsonLdOptions, NoopLoader,
     RdfDirection, RemoteDocument,
 };
 
