@@ -42,11 +42,23 @@
   },
   "8062": {
    "cargo": true,
+   "failed": {
+    "at": "2026-12-30T18:56:19.476835+00:00",
+    "note": "docs-quality ended as failure, it needs an audit record in supply-chain/, which a thread has to add"
+   },
    "message": "This updates smallvec.\n",
-   "note": "waiting for ci-fast to finish",
+   "note": "docs-quality ended as failure, it needs an audit record in supply-chain/, which a thread has to add",
    "reason": "",
    "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
    "sha": "69b3e8914914cdda6511e012f55453fc503bcc1d"
+  },
+  "8063": {
+   "cargo": false,
+   "message": "",
+   "note": "held for .github/actions/zk-exact-setup/ (a job of the release train uses this action); held for bench.yml#bench (a job that publishes, signs or can change something uses this pin)",
+   "reason": "held for .github/actions/zk-exact-setup/ (a job of the release train uses this action); held for bench.yml#bench (a job that publishes, signs or can change something uses this pin)",
+   "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
+   "sha": "00f74bb62490ee129c33554cf9175d3d3c6f3c58"
   }
  },
  "left": {}
