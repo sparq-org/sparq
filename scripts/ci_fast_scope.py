@@ -192,6 +192,7 @@ _FULL_TIER: list[tuple[str, str]] = [
     ("crates/sparq-canon/**", "RDF canonicalisation — every commitment is taken over its output"),
     ("crates/sparq-query-protocol/**", "the query/proof wire protocol"),
     ("crates/sparq-mpc/**", "the multi-party computation protocols"),
+    ("crates/sparq-mpc-wasm/**", "the multi-party computation protocols as a browser module"),
     # -- what decodes bytes nobody in this repo wrote --------------------------
     ("crates/sparq-fedclient-wasm/**", "the workbench parser for endpoint descriptors"),
     ("crates/sparq-prov-wasm/**", "the workbench reader of stored RDF for lineage"),

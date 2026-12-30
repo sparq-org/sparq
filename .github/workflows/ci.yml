@@ -449,7 +449,7 @@ jobs:
           done
 
   wasm:
-    name: wasm build (sparq-wasm + sparq-reason-wasm + sparq-rsp-wasm + sparq-text-wasm + sparq-fedplan-wasm + sparq-fedclient-wasm + sparq-prov-wasm + sparq-forms-wasm + sparq-geo-wasm + sparq-vectors-wasm + sparq-shacl-wasm + sparq-solid)
+    name: wasm build (sparq-wasm + sparq-reason-wasm + sparq-rsp-wasm + sparq-text-wasm + sparq-fedplan-wasm + sparq-fedclient-wasm + sparq-prov-wasm + sparq-mpc-wasm + sparq-forms-wasm + sparq-geo-wasm + sparq-vectors-wasm + sparq-shacl-wasm + sparq-solid)
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-wasm', github.run_id) }}
@@ -653,6 +653,11 @@ jobs:
         run: cargo build -p sparq-zk-exact-wasm --target wasm32-unknown-unknown
       - name: clippy (wasm32 target, sparq-zk-exact-wasm, deny warnings)
         run: cargo clippy -p sparq-zk-exact-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      # The three-party engine on one thread. Not in wasm-deps-guard.sh for the same reason.
+      - name: Build sparq-mpc-wasm for the browser target
+        run: cargo build -p sparq-mpc-wasm --target wasm32-unknown-unknown
+      - name: clippy (wasm32 target, sparq-mpc-wasm, deny warnings)
+        run: cargo clippy -p sparq-mpc-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
       # The ODRL evaluator bundle behind the site's usage-control demo. One feature state.
       - name: Build sparq-policy-wasm for the browser target
         run: cargo build -p sparq-policy-wasm --target wasm32-unknown-unknown
@@ -779,6 +784,9 @@ jobs:
         run: wasm-pack test --node
       - name: Headless wasm tests (sparq-prov-wasm, wasm-pack test --node)
         working-directory: crates/sparq-prov-wasm
+        run: wasm-pack test --node
+      - name: Headless wasm tests (sparq-mpc-wasm, wasm-pack test --node)
+        working-directory: crates/sparq-mpc-wasm
         run: wasm-pack test --node
       - name: Headless wasm tests (sparq-geo-wasm, wasm-pack test --node)
         working-directory: crates/sparq-geo-wasm

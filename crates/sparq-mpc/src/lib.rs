@@ -20,7 +20,7 @@
 //! `2^61 − 1`, and a CSPRNG masking seam) is **not**
 //! FIPS-approved and is **not** inside any FIPS 140-3 / CMVP-validated module.
 //! sparq makes **no FIPS claim and no CMVP claim**. The crate is `publish =
-//! false`, native-only, and not in the default dependency graph, so a
+//! false` and not in the default dependency graph, so a
 //! FIPS-constrained operator keeps it out of FIPS scope by not opting in. (The
 //! malicious-security / collaborative-proof core is in any case DEFERRED behind
 //! honest `NotYetImplemented` stubs — see below.) See
@@ -104,12 +104,13 @@
 //! - [`partial`] — shared value types crossing module boundaries
 //!   ([`PartialResult`], [`HolderId`], [`MpcError`]). No crypto.
 //!
-//! ## Why native-only / not in the wasm build
+//! ## Not in the `sparq-wasm` bundle
 //!
-//! MPC is inter-process / inter-host and the eventual crypto (secret sharing,
-//! collaborative proving) has no browser story at this milestone. Keeping
-//! `sparq-mpc` out of `sparq-wasm`'s dependency graph guarantees the browser
-//! bundle carries zero MPC surface (mirrors how `sparq-zk` is isolated).
+//! MPC is inter-process / inter-host. Keeping `sparq-mpc` out of `sparq-wasm`'s
+//! dependency graph guarantees that the browser engine carries zero MPC surface
+//! (mirrors how `sparq-zk` is isolated). The separate `sparq-mpc-wasm` bundle runs all
+//! programs of a [`three_party`] run in one tab. That shows the protocol and protects
+//! nothing.
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
 // sq-km34.1: IT-MAC authenticated secret sharing — the FOUNDATION design

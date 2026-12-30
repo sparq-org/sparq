@@ -1,0 +1,33 @@
+[package]
+name = "sparq-mpc-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "The three-party engine of sparq-mpc on one thread, for the workbench; research only, not externally audited"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sparq-mpc = { path = "../sparq-mpc" }
+sparq-engine = { path = "../sparq-engine" }
+sparq-core = { path = "../sparq-core", features = ["untrusted-rdf"] }
+oxrdf.workspace = true
+oxttl.workspace = true
+getrandom_latest = { package = "getrandom", version = "0.4" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "0.2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }
+# The same crate as above. Only the browser needs the feature.
+getrandom_latest = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+[package.metadata.wasm-pack.profile.custom]
+wasm-opt = ["-O"]

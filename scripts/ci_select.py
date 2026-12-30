@@ -398,6 +398,7 @@ _LANE_SEEDS: dict[str, list[str]] = {
         "sparq-shacl-wasm",
         "sparq-dl-wasm",
         "sparq-zk-exact-wasm",
+        "sparq-mpc-wasm",
         "sparq-policy-wasm",
         "sparq-introspect",
         "sparq-solid",

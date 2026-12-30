@@ -7,7 +7,9 @@
 
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -16,6 +18,12 @@ use crate::partial::MpcError;
 enum Incoming {
     Tcp(BufReader<TcpStream>),
     Local(Receiver<Vec<u64>>),
+    /// The messages of a party that takes turns with the others, see [`super::turns`].
+    Kept {
+        messages: std::vec::IntoIter<Vec<u64>>,
+        /// Set when the party needs a message that is not there yet.
+        waiting: Arc<AtomicBool>,
+    },
 }
 
 /// One end of a link.
@@ -74,6 +82,25 @@ impl Link {
         (end(to_b, from_b), end(to_a, from_a))
     }
 
+    /// A link that first reads `messages` and then sets `waiting`, and what is sent to it.
+    pub(super) fn kept(
+        messages: Vec<Vec<u64>>,
+        waiting: &Arc<AtomicBool>,
+    ) -> (Link, Receiver<Vec<u64>>) {
+        let (out, sent) = channel();
+        let link = Link {
+            out: Some(out),
+            writer: None,
+            incoming: Incoming::Kept {
+                messages: messages.into_iter(),
+                waiting: waiting.clone(),
+            },
+            sent_bytes: 0,
+            received_bytes: 0,
+        };
+        (link, sent)
+    }
+
     /// Queues a message.
     pub(crate) fn send(&mut self, message: Vec<u64>) -> Result<(), MpcError> {
         self.sent_bytes += 8 + 8 * message.len() as u64;
@@ -89,6 +116,10 @@ impl Link {
     pub(crate) fn receive(&mut self, len: usize) -> Result<Vec<u64>, MpcError> {
         let message = match &mut self.incoming {
             Incoming::Local(queue) => queue.recv().map_err(closed)?,
+            Incoming::Kept { messages, waiting } => messages.next().ok_or_else(|| {
+                waiting.store(true, Ordering::Relaxed);
+                closed("the message is not there yet")
+            })?,
             Incoming::Tcp(stream) => {
                 let mut word = [0; 8];
                 stream.read_exact(&mut word).map_err(closed)?;
@@ -132,7 +163,7 @@ impl Link {
     pub(crate) fn receive_any(&mut self) -> Option<Vec<u64>> {
         match &mut self.incoming {
             Incoming::Local(queue) => queue.recv().ok(),
-            Incoming::Tcp(_) => unreachable!("not used in tests"),
+            Incoming::Tcp(_) | Incoming::Kept { .. } => unreachable!("not used in tests"),
         }
     }
 

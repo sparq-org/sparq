@@ -6,6 +6,7 @@ mod absent;
 pub(super) mod checked;
 mod compatibility;
 mod encoding;
+mod turns;
 
 thread_local! {
     // Only the threads of a fixed-seed transcript opt in.
