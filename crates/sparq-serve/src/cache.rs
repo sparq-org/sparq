@@ -652,7 +652,7 @@ impl ResultCache {
     /// waiters, just not retained. On insert, LRU-evict until the new total fits.
     fn insert_locked(&self, inner: &mut Inner, key: &CacheKey, bytes: Bytes, validity: Validity) {
         let len = bytes.len();
-        if len > self.config.max_entry_bytes {
+        if len > self.config.max_entry_bytes.min(self.config.max_bytes) {
             self.admission_rejects.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -660,17 +660,10 @@ impl ResultCache {
         if let Some(old) = inner.map.remove(key) {
             inner.bytes_used -= old.bytes.len();
         }
-        // Evict LRU until this body fits within the budget. A single entry can
-        // never exceed max_bytes here because max_entry_bytes <= max_bytes is the
-        // sane config; if mis-configured we still stop when the map is empty.
-        while inner.bytes_used + len > self.config.max_bytes && !inner.map.is_empty() {
+        // Evict LRU until this body fits within the budget. An empty map holds any body
+        // that was admitted above.
+        while inner.bytes_used + len > self.config.max_bytes {
             self.evict_one_locked(inner);
-        }
-        if inner.bytes_used + len > self.config.max_bytes {
-            // Even an empty cache can't hold it (max_entry_bytes > max_bytes
-            // mis-config): refuse admission rather than overflow the budget.
-            self.admission_rejects.fetch_add(1, Ordering::Relaxed);
-            return;
         }
         let tick = self.tick.fetch_add(1, Ordering::Relaxed);
         inner.map.insert(

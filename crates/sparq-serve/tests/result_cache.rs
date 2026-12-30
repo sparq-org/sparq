@@ -534,6 +534,92 @@ fn lru_eviction_under_byte_budget() {
     assert!(cache.bytes_used() <= 250, "never exceeds the byte budget");
 }
 
+/// The byte budget and the counters follow every way a body comes and goes.
+#[test]
+fn bytes_and_counters_are_exact() {
+    let cache = ResultCache::with_config(CacheConfig {
+        max_bytes: 100,
+        max_entry_bytes: 60,
+        rename_variables: false,
+    });
+    let scope = ScopeKey::unrestricted();
+    let epochs = PodEpochs::default();
+    let put = |q: &str, len: usize, generation| {
+        let footprint = ReadFootprint::Unbounded;
+        let guard = lead(cache.lease(q, scope, FMT, footprint, &epochs, generation));
+        guard.fulfill(b(&"x".repeat(len)), &epochs, generation);
+    };
+    let has = |q: &str, generation| cache.get(q, scope, FMT, &epochs, generation).is_some();
+
+    // The largest body and the full budget are allowed, one byte more is not.
+    put("Q1", 60, 0);
+    put("Q2", 40, 0);
+    assert_eq!((cache.len(), cache.bytes_used()), (2, 100));
+    put("Q3", 61, 0);
+    put("Q3", 500, 0);
+    assert_eq!((cache.len(), cache.bytes_used()), (2, 100));
+    assert!(has("Q1", 0));
+    // One byte over the budget: the least recently used body goes, and only that one.
+    put("Q4", 1, 0);
+    assert_eq!((cache.len(), cache.bytes_used()), (2, 61));
+    assert!(has("Q1", 0) && !has("Q2", 0) && has("Q4", 0));
+    // A stale body gives its bytes back, also when nothing replaces it.
+    assert!(!has("Q1", 1));
+    assert_eq!((cache.len(), cache.bytes_used()), (1, 1));
+    // An answer can replace a body of the same key.
+    let guard = lead(cache.lease("Q4", scope, FMT, ReadFootprint::Unbounded, &epochs, 1));
+    guard.fulfill(b("four"), &epochs, 1);
+    assert_eq!((cache.len(), cache.bytes_used()), (1, 4));
+
+    let stats = cache.stats();
+    assert_eq!(stats.hits, 3);
+    // Five leases of keys without a body, and Q2 after it was evicted.
+    assert_eq!(stats.misses, 6);
+    assert_eq!(stats.stale, 2);
+    assert_eq!(stats.inserts, 4);
+    assert_eq!(stats.evictions, 1);
+    assert_eq!(stats.admission_rejects, 2);
+}
+
+/// A body that no budget can hold is refused, and nothing is evicted for it.
+#[test]
+fn a_body_over_the_whole_budget_is_not_admitted() {
+    let cache = ResultCache::with_config(CacheConfig {
+        max_bytes: 10,
+        max_entry_bytes: 60,
+        rename_variables: false,
+    });
+    let scope = ScopeKey::unrestricted();
+    let epochs = PodEpochs::default();
+    for (q, len, held) in [("Q1", 10, 10), ("Q2", 11, 10), ("Q3", 9, 9), ("Q4", 2, 2)] {
+        let guard = lead(cache.lease(q, scope, FMT, ReadFootprint::Unbounded, &epochs, 0));
+        guard.fulfill(b(&"x".repeat(len)), &epochs, 0);
+        assert_eq!(cache.bytes_used(), held, "after {q}");
+    }
+    assert_eq!(cache.stats().admission_rejects, 1);
+}
+
+/// The renaming form is a choice of the caller, off by default.
+#[test]
+fn renamed_variables_share_an_entry_only_when_asked() {
+    assert!(!CacheConfig::default().rename_variables);
+    let scope = ScopeKey::unrestricted();
+    let epochs = PodEpochs::default();
+    for rename_variables in [false, true] {
+        let cache = ResultCache::with_config(CacheConfig { rename_variables, ..CacheConfig::default() });
+        let guard = lead(cache.lease("ASK { ?a ?b ?c }", scope, FMT, ReadFootprint::Unbounded, &epochs, 0));
+        guard.fulfill(b("true"), &epochs, 0);
+        let other = cache.get("ASK { ?x ?y ?z }", scope, FMT, &epochs, 0);
+        assert_eq!(other.is_some(), rename_variables);
+    }
+}
+
+#[test]
+fn default_bounds() {
+    let config = CacheConfig::default();
+    assert_eq!((config.max_bytes, config.max_entry_bytes), (67_108_864, 262_144));
+}
+
 /// Admission: a body larger than `max_entry_bytes` is never cached (oversize /
 /// streaming results, §6.3) — but the bytes are still returned to the caller.
 #[test]
