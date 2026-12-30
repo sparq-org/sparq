@@ -24,7 +24,7 @@
 //!   ([`verify`]) — i.e. that *this signer asserted exactly these triples,
 //!   unmodified* — resolving the proof's `verificationMethod` `did:key`/`did:web`
 //!   to an Ed25519 key.
-//! - **SIGN** a named graph, a whole store, or a materialized SELECT result-set
+//! - **SIGN** a graph, the default graph of a store, or a materialized SELECT result-set
 //!   ([`sign`]), producing a **portable "this endpoint asserted this answer"
 //!   proof** any W3C-conformant verifier can check.
 //!
