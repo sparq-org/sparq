@@ -1,0 +1,14 @@
+{
+ "pr": 8076,
+ "sha": "2513174014ded3e0a57c9a20e5638d6f66f853ba",
+ "title": "tools(docs): report research citations that point past the end of a file",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGFcdXWassgvMbi3iYi4z9Ni",
+ "joined": "2026-12-30T22:52:31.477221+00:00",
+ "hold_from": "2026-12-30T22:52:31.477221+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
