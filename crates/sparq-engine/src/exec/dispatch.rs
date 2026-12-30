@@ -24,6 +24,10 @@ pub(super) fn eval_modifiers(
     // A proof guest has no wall clock; its wrapper rejects NOW().
     #[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
     let _query_now = query_now::scope();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(p) = graph_modifiers::push(graph, local, p) {
+        return eval_modifiers(graph, local, &p, root, sink);
+    }
     // Only the outer SELECT breaks ORDER BY ties on the projected cells.
     let canonical_root = root && budget::canonical_answers();
     match p {
@@ -2560,20 +2564,22 @@ pub(super) fn eval_graph_named_pref(
             (None, Some((cap, usage))) => try_capped(sub, &mut sub_local, inner, cap, usage, None)?,
             (known, _) => known,
         };
-        let b = b.map_or_else(|| eval_graph_pattern(sub, &mut sub_local, inner), Ok)?;
-        let rows: Vec<Row> = b
-            .rows
-            .iter()
-            .map(|r| {
-                r.iter()
-                    .map(|&id| match term_of(sub, &sub_local, id) {
-                        Some(t) => value_to_id(graph, local, &Value::Term(t)),
-                        None => NO_ID,
-                    })
-                    .collect()
-            })
-            .collect();
-        Ok(Bindings::unsorted(b.vars, rows))
+        let mut b = b.map_or_else(|| eval_graph_pattern(sub, &mut sub_local, inner), Ok)?;
+        // To translate a term, it is built and looked up, so do it once for each.
+        let mut translated: FxHashMap<Id, Id> = FxHashMap::default();
+        for (i, row) in b.rows.iter_mut().enumerate() {
+            if i.is_multiple_of(1024) {
+                budget::check(0)?;
+            }
+            // Inline values and unbound cells have the same ID in every graph.
+            for id in row.iter_mut().filter(|id| **id != NO_ID && !dict::is_inline(**id)) {
+                *id = *translated.entry(*id).or_insert_with(|| match term_of(sub, &sub_local, *id) {
+                    Some(t) => value_to_id(graph, local, &Value::Term(t)),
+                    None => NO_ID,
+                });
+            }
+        }
+        Ok(Bindings::unsorted(b.vars, b.rows))
     }
     let dataset = local.dataset.unwrap_or(graph);
     match name {

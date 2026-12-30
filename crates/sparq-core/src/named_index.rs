@@ -34,6 +34,11 @@ impl NamedIndex {
         index
     }
 
+    /// How many different names there are.
+    pub fn names(&self) -> usize {
+        self.table.len()
+    }
+
     pub fn positions(&self, named: &[(Term, NamedGraph)], name: &Term) -> Option<&Positions> {
         self.table.find(self.hashes.hash_one(name), |p| {
             #[cfg(any(test, debug_assertions))]

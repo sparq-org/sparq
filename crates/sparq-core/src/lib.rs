@@ -1870,6 +1870,12 @@ impl Graph {
         found.into_iter().flat_map(|p| std::iter::once(p.first).chain(p.duplicates.iter().copied()))
     }
 
+    /// Whether two named graphs have the same name. Only [`add_named`](Self::add_named) can
+    /// cause this.
+    pub fn has_repeated_names(&self) -> bool {
+        self.named_index.names() < self.named.len()
+    }
+
     /// The named graphs, in their (positional) order: each a self-contained graph (read
     /// through [`NamedGraph`]'s `Deref`), keyed by its name term. A store's named graph opens
     /// its slot the first time it is read (and panics when that fails: see

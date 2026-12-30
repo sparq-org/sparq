@@ -8,9 +8,9 @@ use std::fmt::Write;
 
 const GRAPHS: usize = 7;
 
-/// Graphs over the same few nodes, and triples about the graphs. Two graphs
-/// have the same name, and one has a blank node as its name.
-fn graphs(seed: u64) -> Graph {
+/// Graphs over the same few nodes, and triples about the graphs. One graph has
+/// a blank node as its name, and two have the same name if one is `repeated`.
+pub(super) fn graphs(seed: u64, repeated: bool) -> Graph {
     let mut random = Random::new(seed);
     let mut trig = PREFIX.to_owned();
     for i in 0..120 {
@@ -33,6 +33,9 @@ fn graphs(seed: u64) -> Graph {
         .unwrap();
     }
     let mut dataset = Graph::load_dataset(&trig, "trig").unwrap();
+    if !repeated {
+        return dataset;
+    }
     let again = "<http://ex/n1> <http://ex/p1> <http://ex/n2>, <http://ex/n9> .";
     let name = NamedNode::new_unchecked("http://ex/g1");
     let again = Graph::load_str(again, "turtle").unwrap();
@@ -116,10 +119,10 @@ fn known_keys_do_not_change_the_answer() {
     let (seed, count) = (var("GRAPHS_SEED", 1), var("GRAPHS", 3000));
     let mut random = Random::new(seed);
     let (mut listed, mut keyed) = (0, 0);
-    let mut data = graphs(seed);
+    let mut data = graphs(seed, true);
     for i in 0..count {
         if i % 50 == 0 {
-            data = graphs(seed + i);
+            data = graphs(seed + i, true);
         }
         let operand = format!("GRAPH {} {{ {} }}", random.pick(NAMES), random.pick(INNER));
         let q = fill(random.pick(SHAPES), random.pick(KNOWN), &operand);
@@ -147,7 +150,7 @@ fn a_view_hides_known_graphs() {
     LISTED.set(0);
     KEYED.set(0);
     for seed in 0..4 {
-        let data = graphs(seed);
+        let data = graphs(seed, true);
         let mut rest = data.fork();
         rest.retain_named(|name, _| visible.contains(name)).unwrap();
         let view = crate::DatasetView {
@@ -260,7 +263,10 @@ fn patterns_in_large_graphs_start_from_the_keys() {
             "VALUES (?g ?s) { (:g1 :s1) (:g2 :s2) (:g1 :s3) } GRAPH ?g { ?s :p ?o }",
             2,
         ),
-        ("GRAPH ?g { ?s :p ?o } FILTER(?s IN (:s1, :s2))", 3),
+        (
+            "{ GRAPH ?g { ?s :p ?o } FILTER(?s IN (:s1, :s2)) } UNION {}",
+            3,
+        ),
         ("?s :name \"name 77\" OPTIONAL { GRAPH ?g { ?s :p ?o } }", 3),
         ("?s :name ?n GRAPH ?g { ?s :p ?o }", 0),
         ("?g :label \"graph 1\" GRAPH ?g { ?s :p ?o }", 0),

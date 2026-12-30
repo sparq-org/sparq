@@ -11,6 +11,7 @@ assert_eq!(dataset.named().len(), 1);
 assert!(dataset.named_graph(&name).is_some());
 let position = dataset.named_graph_index(&name).unwrap();
 assert!(dataset.named_graph_positions(&name).eq([position])); // more if `add_named` repeated the name
+assert!(!dataset.has_repeated_names());
 dataset.apply_delta_to_named(position, &[], &[]).unwrap();
 let removed = dataset.remove_named(&name).unwrap().unwrap();
 dataset.set_named(name, removed).unwrap();

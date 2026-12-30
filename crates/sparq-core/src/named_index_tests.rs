@@ -48,6 +48,10 @@ fn assert_state(graph: &Graph, expected: &Model) {
         &actual, expected,
         "membership, payload and Vec iteration order"
     );
+    let mut names: Vec<String> = expected.iter().map(|(n, _)| n.to_string()).collect();
+    names.sort();
+    let repeated = names.windows(2).any(|two| two[0] == two[1]);
+    assert_eq!(graph.has_repeated_names(), repeated);
     for n in (0..16)
         .map(name)
         .chain(expected.iter().map(|(n, _)| n.clone()))
