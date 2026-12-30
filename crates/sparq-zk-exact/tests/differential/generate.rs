@@ -93,7 +93,12 @@ pub(super) fn generate(seed: u64) -> Case {
         "mixed" => format!(r#"SELECT ?v ?b {{ ?s :account ?a VALUES ?v {{ {n} "a"@en true UNDEF }} BIND((?v {cmp} {n}) AS ?b) }}"#),
         "group" => format!("SELECT ?a (COUNT(?s) AS ?n) {{ ?s :account ?a FILTER(?s != <urn:s{n}>) }} GROUP BY ?a"),
         "exists" => format!("ASK {{ ?s :p ?x FILTER EXISTS {{ ?s :q ?y FILTER(?x {cmp} ?y) }} }}"),
-        "date" => format!(r#"SELECT ?d {{ ?s schema:birthDate ?d FILTER(?d {cmp} "{date}{zone}"^^xsd:date) }}"#),
+        "date" => [
+            "SELECT ?d { ?s schema:birthDate ?d }".into(),
+            "SELECT ?s ?d { ?s schema:birthDate ?d }".into(),
+            "SELECT ?a ?d { ?s :account ?a . ?s schema:birthDate ?d }".into(),
+            format!(r#"SELECT ?d {{ ?s schema:birthDate ?d FILTER(?d {cmp} "{date}{zone}"^^xsd:date) }}"#),
+        ].choose(&mut rng).unwrap().clone(),
         "bind" => format!("SELECT ?x ?b {{ ?s :p ?x BIND(IF(?x {cmp} {n}, ?x + 1, ?missing) AS ?b) }}"),
         "having" => format!("SELECT ?a (COUNT(*) AS ?n) {{ ?s :account ?a }} GROUP BY ?a HAVING(COUNT(*) {cmp} {n})"),
         "coalesce" => format!("SELECT ?x ?b {{ ?s :p ?x BIND(COALESCE(IF({condition}, ?x, ?missing), {n}) AS ?b) }}"),
@@ -101,7 +106,15 @@ pub(super) fn generate(seed: u64) -> Case {
         _ => unreachable!(),
     };
     let schema = match family {
-        "age" | "language" | "timezone" | "blank" | "date" => columns::SCHEMA,
+        "age" | "language" | "timezone" | "blank" => columns::SCHEMA,
+        "date" => *[
+            columns::SCHEMA,
+            columns::NUMERIC_SCHEMA,
+            columns::TEXT_SCHEMA,
+            columns::INDEXED_SCHEMA,
+        ]
+        .choose(&mut rng)
+        .unwrap(),
         "unicode" => columns::TEXT_SCHEMA,
         "random" => *[
             columns::SCHEMA,
@@ -145,6 +158,29 @@ pub(super) fn generate(seed: u64) -> Case {
             rows.push(format!(
                 r#"<urn:s{i}> <urn:payments:returned> "true"^^<{XSD}boolean> ."#
             ));
+        }
+        if family == "date" {
+            // Up to nine dates, one more than the condition on them allows.
+            // Some are in several credentials or have a blank subject.
+            rows.remove(0);
+            // A directory can't hold nine at all.
+            let mut dates = [0, 1, 3, 8, 9].choose(&mut rng).copied().unwrap();
+            if schema == columns::INDEXED_SCHEMA {
+                dates = dates.min(8);
+            }
+            for j in 0..dates {
+                // A subject has few rows, for the directory of subjects.
+                let subject = match rng.gen_range(0..4) {
+                    0 if j == 0 => format!("<urn:s{i}>"),
+                    1 if j < 4 => "_:local".into(),
+                    2 | 3 if j < 6 => "<urn:common>".into(),
+                    _ => format!("<urn:s{i}:{j}>"),
+                };
+                rows.push(format!(
+                    r#"{subject} <https://schema.org/birthDate> "20{:02}-05-23"^^<{XSD}date> ."#,
+                    j + rng.gen_range(0..2)
+                ));
+            }
         }
         rows.shuffle(&mut rng);
         facts.push(rows);

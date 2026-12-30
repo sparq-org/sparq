@@ -103,11 +103,13 @@
 //!                             between body reads, reset after each chunk — an honest large upload is not
 //!                             penalised, only a stall). Closes the slow-body DoS a complete-header client
 //!                             could otherwise use. 0 disables   [30, env SPARQ_BODY_READ_TIMEOUT]
-//!   --max-results N           maximum SELECT rows (413 beyond), 0 off    [unlimited, env SPARQ_MAX_RESULTS]
+//!   --max-results N           maximum SELECT rows or graph-result triples (413 beyond), 0 off [unlimited, env SPARQ_MAX_RESULTS]
 //!   --max-query-rows N        [sq-ebii] coarse MEMORY CAP: working-set row ceiling on EVERY
 //!                             query form (413 beyond), 0 off             [unlimited, env SPARQ_MAX_QUERY_ROWS]
 //!   --max-query-bytes N       [sq-s5is] BYTE-ACCOUNTED memory cap: prices row WIDTH and
-//!                             computed-literal size on EVERY form (413 beyond), 0 off
+//!                             computed-literal size on EVERY form (413 beyond), 0 off.
+//!                             When off, one computed string is still limited to 64 MiB, a
+//!                             computed regex to 16 KiB, and all together to 1 GiB (413 beyond)
 //!                                                                        [unlimited, env SPARQ_MAX_QUERY_BYTES]
 //!   --max-decompress-ratio N  [sq-ebii] DECOMPRESSION-RATIO cap for a `Content-Encoding: gzip`
 //!                             request body (zip-bomb guard; 413), 0 = refuse gzip bodies

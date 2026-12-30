@@ -16,7 +16,8 @@
 //! 5. **Three-valued constraints:** each constraint and compound is True, False or
 //!    Unknown. Missing evidence, an unsupported or malformed constraint (the parser's
 //!    guard), and an incomparable pair are all Unknown, and `and`/`or`/`xone` propagate
-//!    it (Kleene). A permission grants only on True; a prohibition fires on True **or**
+//!    it (Kleene). So is membership in a party collection the policy declares, unless the
+//!    request states memberships ([`Request::with_party_memberships`]). A permission grants only on True; a prohibition fires on True **or**
 //!    Unknown, so it stops applying only when one of its constraints is definitely False.
 //!
 
@@ -125,6 +126,9 @@ pub struct Request {
     /// state-of-the-world graph), never inferred — with an empty set, assignee matching is
     /// byte-for-byte the exact-IRI base case and access is never widened.
     pub(crate) party_memberships: BTreeSet<(String, String)>,
+    /// Whether the caller said anything about party memberships, even that there are none.
+    /// If not, membership in a collection the policy declares is Unknown.
+    party_memberships_stated: bool,
     /// **Asset-collection** membership evidence: `(asset, collection)` pairs asserting
     /// `asset odrl:partOf collection` (an `odrl:AssetCollection`). A rule whose `target`
     /// names a collection matches a request whose [`target`](Request::target) is a member
@@ -309,12 +313,19 @@ impl Request {
     ) -> Request {
         self.party_memberships
             .insert((party.into(), collection.into()));
+        self.party_memberships_stated = true;
         self
     }
 
     /// Declare many **party-collection membership** edges `(party, collection)` at once
     /// (chainable) — the bulk form of [`Request::with_party_membership`].
     /// sq-k7itg.
+    ///
+    /// The memberships stated here or there are taken as complete, so an empty iterator says
+    /// that the caller looked and the party is in no collection. A request that never calls
+    /// either leaves membership in a collection the policy declares
+    /// ([`Policy::party_collections`](crate::Policy::party_collections)) Unknown: a prohibition
+    /// on the collection applies, and a permission for it does not.
     pub fn with_party_memberships<P, C, I>(mut self, edges: I) -> Request
     where
         P: Into<String>,
@@ -324,6 +335,7 @@ impl Request {
         for (p, c) in edges {
             self.party_memberships.insert((p.into(), c.into()));
         }
+        self.party_memberships_stated = true;
         self
     }
 
@@ -419,6 +431,7 @@ impl Request {
             edges.extend(unstated);
         }
         fill(&mut self.party_memberships, &earlier.party_memberships);
+        self.party_memberships_stated |= earlier.party_memberships_stated;
         fill(&mut self.asset_memberships, &earlier.asset_memberships);
         fill(&mut self.purpose_subsumes, &earlier.purpose_subsumes);
         if let Some(recipient) = earlier.context.get(ODRL_RECIPIENT) {
@@ -433,6 +446,7 @@ impl Request {
     /// [`Request::with_unstated_evidence`] defines it.
     pub fn states_same_evidence(&self, other: &Request) -> bool {
         self.party_memberships == other.party_memberships
+            && self.party_memberships_stated == other.party_memberships_stated
             && self.asset_memberships == other.asset_memberships
             && self.purpose_subsumes == other.purpose_subsumes
             && self.context.get(ODRL_RECIPIENT) == other.context.get(ODRL_RECIPIENT)
@@ -450,6 +464,17 @@ impl Request {
                         .contains(&(p.to_owned(), target.to_owned()))
             }
             None => false,
+        }
+    }
+
+    /// The collections of `policy` that this request's party may or may not be in: all it
+    /// declares, when the request says nothing about memberships, and otherwise none.
+    fn undecided_collections<'p>(&self, policy: &'p Policy) -> &'p BTreeSet<String> {
+        static NONE: BTreeSet<String> = BTreeSet::new();
+        if self.party_memberships_stated {
+            &NONE
+        } else {
+            &policy.party_collections
         }
     }
 
@@ -669,10 +694,11 @@ pub fn decide_with_duties(policy: &ValidatedPolicy, request: &Request, duties: D
     // 1. A prohibition overrides everything unless it DEFINITELY does not apply: one
     //    whose constraints are Unknown (no evidence, unsupported, incomparable) still
     //    fires (fail-closed carve-out). A permission below grants only on a definite yes.
+    let undecided = request.undecided_collections(policy);
     let mut blocking: Vec<String> = Vec::new();
     let mut why: Vec<String> = Vec::new();
     for rule in &policy.prohibitions {
-        match classify_prohibition(rule, request, &req_action) {
+        match classify_prohibition(rule, request, &req_action, undecided) {
             RuleClass::Match => why.push(format!("prohibition {} matches the request", rule.id)),
             RuleClass::Ambiguous => why.push(format!(
                 "prohibition {} may match the request (a constraint is unknown)",
@@ -689,7 +715,7 @@ pub fn decide_with_duties(policy: &ValidatedPolicy, request: &Request, duties: D
     // 2. Find a permission that matches AND whose duties do not stand in the way.
     let mut caveats: Vec<String> = Vec::new();
     for rule in &policy.permissions {
-        let m = rule_matches(rule, request, &req_action);
+        let m = rule_matches(rule, request, &req_action, undecided);
         if !m.is_match {
             caveats.extend(m.reasons);
             continue;
@@ -794,10 +820,11 @@ pub fn duty_discharged(duty: &crate::model::Duty, request: &Request) -> bool {
 /// ```
 pub fn matched_prohibition<'p>(policy: &'p ValidatedPolicy, request: &Request) -> Option<&'p Rule> {
     let req_action = Action(request.action.clone());
+    let undecided = request.undecided_collections(policy);
     policy
         .prohibitions
         .iter()
-        .find(|rule| !matches!(classify_prohibition(rule, request, &req_action), RuleClass::DefinitelyNo))
+        .find(|rule| !matches!(classify_prohibition(rule, request, &req_action, undecided), RuleClass::DefinitelyNo))
 }
 
 /// Whether `policy`'s prohibitions still carve `request` out — and, when they do
@@ -858,9 +885,10 @@ pub fn matched_prohibition<'p>(policy: &'p ValidatedPolicy, request: &Request) -
 /// ```
 pub fn prohibition_status(policy: &ValidatedPolicy, request: &Request) -> ProhibitionStatus {
     let req_action = Action(request.action.clone());
+    let undecided = request.undecided_collections(policy);
     let mut any_ambiguous = false;
     for rule in &policy.prohibitions {
-        match classify_prohibition(rule, request, &req_action) {
+        match classify_prohibition(rule, request, &req_action, undecided) {
             RuleClass::Match => return ProhibitionStatus::Applies,
             RuleClass::Ambiguous => any_ambiguous = true,
             RuleClass::DefinitelyNo => {}
@@ -983,7 +1011,7 @@ pub fn purpose_status(rule: &Rule, request: &Request) -> PurposeMatch {
             continue;
         }
         constrained = true;
-        match constraint_status(c, request) {
+        match constraint_status(c, request, &BTreeSet::new()) {
             ConstraintStatus::Satisfied => {}
             ConstraintStatus::DefinitelyUnsatisfied => return PurposeMatch::DefinitelyUnsatisfied,
             ConstraintStatus::Unprovable => any_unprovable = true,
@@ -1039,7 +1067,9 @@ pub enum RecipientMatch {
 /// evaluator acts on (no claimed enforcement that isn't actually checked). The
 /// recipient evidence is the explicit `odrl:recipient` context value, or — when none
 /// is set — the requesting [`Request::party`] (the recipient-of-data is who is asking;
-/// see `resolve_actual`).
+/// see `resolve_actual`). It does not see the policy, so a request that states no party
+/// memberships is judged as in no collection, where [`evaluate`] answers Unknown for one that
+/// the policy declares.
 ///
 /// Returns [`RecipientMatch::NotConstrained`] when the rule has no recipient constraint.
 ///
@@ -1075,7 +1105,7 @@ pub fn recipient_status(rule: &Rule, request: &Request) -> RecipientMatch {
             continue;
         }
         constrained = true;
-        match constraint_status(c, request) {
+        match constraint_status(c, request, &BTreeSet::new()) {
             ConstraintStatus::Satisfied => {}
             ConstraintStatus::DefinitelyUnsatisfied => {
                 return RecipientMatch::DefinitelyUnsatisfied
@@ -1174,7 +1204,7 @@ pub fn datetime_status(rule: &Rule, request: &Request) -> DateTimeMatch {
             continue;
         }
         constrained = true;
-        match constraint_status(c, request) {
+        match constraint_status(c, request, &BTreeSet::new()) {
             ConstraintStatus::Satisfied => {}
             ConstraintStatus::DefinitelyUnsatisfied => return DateTimeMatch::DefinitelyUnsatisfied,
             ConstraintStatus::Unprovable => any_unprovable = true,
@@ -1273,7 +1303,7 @@ pub fn spatial_status(rule: &Rule, request: &Request) -> SpatialMatch {
             continue;
         }
         constrained = true;
-        match constraint_status(c, request) {
+        match constraint_status(c, request, &BTreeSet::new()) {
             ConstraintStatus::Satisfied => {}
             ConstraintStatus::DefinitelyUnsatisfied => return SpatialMatch::DefinitelyUnsatisfied,
             ConstraintStatus::Unprovable => any_unprovable = true,
@@ -1305,7 +1335,7 @@ enum RuleClass {
 /// (action / target / assignee) are definite (no "world state" needed). Constraints
 /// split into *definitely false* (evidence present, bound not met — a definite no) vs
 /// *unprovable* (no evidence for the dimension — ambiguous). sq-2pcf.
-fn classify_prohibition(rule: &Rule, request: &Request, req_action: &Action) -> RuleClass {
+fn classify_prohibition(rule: &Rule, request: &Request, req_action: &Action, undecided: &BTreeSet<String>) -> RuleClass {
     // Structural attributes are definite: if any disagrees the rule no longer names
     // this request at all (a genuine withdrawal of *this* carve-out). Action/target/
     // assignee use the SAME action-hierarchy + collection-membership matching as the
@@ -1327,7 +1357,12 @@ fn classify_prohibition(rule: &Rule, request: &Request, req_action: &Action) -> 
     }
     if let Some(a) = &rule.assignee {
         if !request.party_matches(a) && !opaque(a) {
-            return RuleClass::DefinitelyNo;
+            // Someone may be in a collection the request says nothing about. An anonymous
+            // requester is no party, so in none.
+            if request.party.is_none() || !undecided.contains(a) {
+                return RuleClass::DefinitelyNo;
+            }
+            any_ambiguous = true;
         }
     }
     // Structural attributes agree — the constraints decide. A constraint that is
@@ -1335,14 +1370,14 @@ fn classify_prohibition(rule: &Rule, request: &Request, req_action: &Action) -> 
     // unprovable for lack of evidence is ambiguous (a deny must NOT be retracted on it).
     // Atomic and compound (logical) constraints fold in identically.
     for c in &rule.constraints {
-        match constraint_status(c, request) {
+        match constraint_status(c, request, undecided) {
             ConstraintStatus::Satisfied => {}
             ConstraintStatus::DefinitelyUnsatisfied => return RuleClass::DefinitelyNo,
             ConstraintStatus::Unprovable => any_ambiguous = true,
         }
     }
     for lc in &rule.logical_constraints {
-        match logical_constraint_status(lc, request) {
+        match logical_constraint_status(lc, request, undecided) {
             ConstraintStatus::Satisfied => {}
             ConstraintStatus::DefinitelyUnsatisfied => return RuleClass::DefinitelyNo,
             ConstraintStatus::Unprovable => any_ambiguous = true,
@@ -1356,8 +1391,8 @@ fn classify_prohibition(rule: &Rule, request: &Request, req_action: &Action) -> 
 }
 
 /// Whether one constraint is satisfied, *definitely* unsatisfied, or *unprovable* for
-/// lack of evidence — the three-valued refinement of [`constraint_satisfied`] that
-/// deny-retraction needs (a plain bool conflates the last two). sq-2pcf.
+/// lack of evidence — three-valued, because deny-retraction needs what a plain bool conflates.
+/// `undecided` holds the party collections that the request leaves open. sq-2pcf.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConstraintStatus {
     /// The request supplies evidence and the comparison holds.
@@ -1368,7 +1403,7 @@ enum ConstraintStatus {
     Unprovable,
 }
 
-fn constraint_status(c: &Constraint, request: &Request) -> ConstraintStatus {
+fn constraint_status(c: &Constraint, request: &Request, undecided: &BTreeSet<String>) -> ConstraintStatus {
     // The parser's guard for an unsupported or malformed constraint is Unknown, never
     // a definite false: a prohibition carrying it still fires.
     if c.left == crate::parse::MALFORMED {
@@ -1393,6 +1428,16 @@ fn constraint_status(c: &Constraint, request: &Request) -> ConstraintStatus {
         // An incomparable pair (mismatched types, an unparseable dateTime, a typed set
         // member) is Unknown too, so it can neither satisfy nor refute a constraint.
         Some(actual) if !comparable(actual, c.operator, &c.right) => ConstraintStatus::Unprovable,
+        // A recipient that is none of the parties named, nor known to be in one, beside a
+        // collection it may be in. A request that states its memberships has no reason to
+        // mention `odrl:All`, which is everyone, so that one stays open.
+        Some(actual)
+            if c.left == ODRL_RECIPIENT
+                && recipient_among(c, |m| undecided.contains(m) || is_everyone(m))
+                && !recipient_among(c, |m| recipient_matches(actual.as_str(), m, request)) =>
+        {
+            ConstraintStatus::Unprovable
+        }
         Some(actual) => {
             if compare_constraint(c, actual, request) {
                 ConstraintStatus::Satisfied
@@ -1406,11 +1451,15 @@ fn constraint_status(c: &Constraint, request: &Request) -> ConstraintStatus {
 /// The three-valued verdict of one [`ConstraintNode`] operand — an atomic constraint
 /// goes through [`constraint_status`], a nested compound recurses through
 /// [`logical_constraint_status`]. sq-a0zef.
-fn constraint_node_status(node: &ConstraintNode, request: &Request) -> ConstraintStatus {
+fn constraint_node_status(
+    node: &ConstraintNode,
+    request: &Request,
+    undecided: &BTreeSet<String>,
+) -> ConstraintStatus {
     match node {
-        ConstraintNode::Atomic(c) => constraint_status(c, request),
-        ConstraintNode::SharedAtomic(c) => constraint_status(c, request),
-        ConstraintNode::Compound(lc) => logical_constraint_status(lc, request),
+        ConstraintNode::Atomic(c) => constraint_status(c, request, undecided),
+        ConstraintNode::SharedAtomic(c) => constraint_status(c, request, undecided),
+        ConstraintNode::Compound(lc) => logical_constraint_status(lc, request, undecided),
     }
 }
 
@@ -1435,13 +1484,17 @@ fn constraint_node_status(node: &ConstraintNode, request: &Request) -> Constrain
 ///   true, so the exact-one count is not provable → `Unprovable`, never silently
 ///   `Satisfied`). `DefinitelyUnsatisfied` iff the count of `Satisfied` is provably ≠ 1
 ///   (≥ 2 whatever the rest, or 0 with no unprovable operand). Otherwise `Unprovable`.
-fn logical_constraint_status(lc: &LogicalConstraint, request: &Request) -> ConstraintStatus {
+fn logical_constraint_status(
+    lc: &LogicalConstraint,
+    request: &Request,
+    undecided: &BTreeSet<String>,
+) -> ConstraintStatus {
     use ConstraintStatus::*;
     let mut n_sat = 0usize;
     let mut n_unsat = 0usize;
     let mut n_unprov = 0usize;
     for operand in &lc.operands {
-        match constraint_node_status(operand, request) {
+        match constraint_node_status(operand, request, undecided) {
             Satisfied => n_sat += 1,
             DefinitelyUnsatisfied => n_unsat += 1,
             Unprovable => n_unprov += 1,
@@ -1555,6 +1608,55 @@ fn compare_subsumed(actual: &Value, op: Operator, bound: &Value, request: &Reque
     }
 }
 
+/// Whether `named` holds for a party that recipient constraint `c` names: its one value, or a
+/// member of its set for a set operator.
+fn recipient_among(c: &Constraint, mut named: impl FnMut(&str) -> bool) -> bool {
+    match c.operator {
+        Operator::IsPartOf | Operator::IsAnyOf | Operator::IsNoneOf => c.right.any_set_member(named),
+        _ => named(c.right.as_str()),
+    }
+}
+
+/// Whether `party` is `odrl:All`.
+fn is_everyone(party: &str) -> bool {
+    party.strip_prefix(crate::model::ODRL_NS) == Some("All")
+}
+
+/// Whether recipient `r` is `named`, or stated by the request to be a member of it.
+fn recipient_matches(r: &str, named: &str, request: &Request) -> bool {
+    r == named
+        || request
+            .party_memberships
+            .contains(&(r.to_owned(), named.to_owned()))
+}
+
+/// Calls `visit` with each party `rule` names: its assignee, and those in the bounds of its
+/// recipient constraints, inside compounds too.
+pub(crate) fn for_each_party(rule: &Rule, visit: &mut dyn FnMut(&str)) {
+    fn atomic(c: &Constraint, visit: &mut dyn FnMut(&str)) {
+        if c.left == ODRL_RECIPIENT {
+            recipient_among(c, |party| {
+                visit(party);
+                false
+            });
+        }
+    }
+    fn logical(l: &LogicalConstraint, visit: &mut dyn FnMut(&str)) {
+        for operand in &l.operands {
+            match operand {
+                ConstraintNode::Atomic(c) => atomic(c, visit),
+                ConstraintNode::SharedAtomic(c) => atomic(c, visit),
+                ConstraintNode::Compound(l) => logical(l, visit),
+            }
+        }
+    }
+    if let Some(party) = &rule.assignee {
+        visit(party);
+    }
+    rule.constraints.iter().for_each(|c| atomic(c, visit));
+    rule.logical_constraints.iter().for_each(|l| logical(l, visit));
+}
+
 /// Party-collection-aware comparison for the `odrl:recipient` dimension — invoked
 /// only when the request supplies [`Request::party_memberships`] evidence (see
 /// [`compare_constraint`]). sq-c2aze.
@@ -1582,12 +1684,7 @@ fn compare_subsumed(actual: &Value, op: Operator, bound: &Value, request: &Reque
 /// case — access is never widened on absent evidence.
 fn compare_recipient(actual: &Value, op: Operator, bound: &Value, request: &Request) -> bool {
     let r = actual.as_str();
-    let member_match = |m: &str| -> bool {
-        r == m
-            || request
-                .party_memberships
-                .contains(&(r.to_owned(), m.to_owned()))
-    };
+    let member_match = |m: &str| recipient_matches(r, m, request);
     let any_in_set = |bound: &Value| -> bool {
         bound.any_set_member(&member_match)
     };
@@ -1649,7 +1746,7 @@ struct Match {
     reasons: Vec<String>,
 }
 
-fn rule_matches(rule: &Rule, request: &Request, req_action: &Action) -> Match {
+fn rule_matches(rule: &Rule, request: &Request, req_action: &Action, undecided: &BTreeSet<String>) -> Match {
     let mut reasons = Vec::new();
 
     // Action: the rule's action must permit the requested action (the ODRL action
@@ -1698,7 +1795,7 @@ fn rule_matches(rule: &Rule, request: &Request, req_action: &Action) -> Match {
     // Compound logical constraints: every one must be satisfied (logical AND with the
     // atomic constraints — sq-a0zef). Fail-closed: an indeterminate compound is unsat.
     for lc in &rule.logical_constraints {
-        if logical_constraint_status(lc, request) != ConstraintStatus::Satisfied {
+        if logical_constraint_status(lc, request, undecided) != ConstraintStatus::Satisfied {
             reasons.push(format!(
                 "rule {} logical constraint {} ({:?}) unsatisfied",
                 rule.id, lc.id, lc.operator
@@ -1712,7 +1809,7 @@ fn rule_matches(rule: &Rule, request: &Request, req_action: &Action) -> Match {
 
     // Constraints: every one must be satisfied (logical AND).
     for c in &rule.constraints {
-        if !constraint_satisfied(c, request) {
+        if constraint_status(c, request, undecided) != ConstraintStatus::Satisfied {
             reasons.push(format!(
                 "rule {} constraint ({} {:?} {}) unsatisfied",
                 rule.id, c.left, c.operator, c.right
@@ -1728,19 +1825,6 @@ fn rule_matches(rule: &Rule, request: &Request, req_action: &Action) -> Match {
         is_match: true,
         reasons,
     }
-}
-
-/// Is a single constraint satisfied by the request context?
-///
-/// The request supplies the *actual* value for the constraint's `leftOperand`
-/// (e.g. the actual request time for `odrl:dateTime`, or the requesting party for
-/// `odrl:recipient` — see [`resolve_actual`]); the constraint's `rightOperand` is the
-/// bound. A constraint whose left operand has **no** value (no context value AND, for
-/// recipient, no party) is **unsatisfied** (fail-closed: we cannot prove the world
-/// meets a constraint we have no evidence about — including a `recipient neq X`
-/// constraint with no identity to compare).
-fn constraint_satisfied(c: &Constraint, request: &Request) -> bool {
-    constraint_status(c, request) == ConstraintStatus::Satisfied
 }
 
 /// Compare an actual request value against a constraint right-operand under an
