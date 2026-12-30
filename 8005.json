@@ -9,6 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "",
- "side_check_ok": ""
+ "note": "waits for #7978, which is before it: both change crates/sparq-engine/",
+ "side_check_ok": "",
+ "state": "waiting"
 }
