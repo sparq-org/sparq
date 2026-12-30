@@ -9,7 +9,7 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
+ "note": "NOT MERGED #8024: main is broken, waiting for main is not broken: a test for version 0.2.0 needs a fix first, wait for it",
  "side_check_ok": "",
  "state": "waiting",
  "requested": [
