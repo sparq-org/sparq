@@ -307,6 +307,14 @@ pub fn target_memberships_metered(
 /// [`constraint_budget_refusal`] tells that refusal from any other parse error).
 /// Constraint fields and compound collections are folded only when a rule reaches
 /// them; unreachable malformed or conflicting constraints do not refuse parsing.
+///
+/// Also refused is a policy that leaves out something a rule needs, or states something the
+/// parsed rules could not hold: a rule without an `odrl:action`, a rule that no policy links,
+/// an `odrl:` property that ODRL does not define for the node it is on, a constraint of which
+/// only a part would be read, a prohibition with several actions,
+/// targets or assignees or with one that no request can match, an action, target, assignee
+/// or constraint stated for a whole policy and not for each rule, and an inherited policy
+/// that is not in the graph. The skill `usage-control-policy` has the full list.
 /// The result is validated ([`Policy::validate`]).
 pub fn parse_policy(graph: &Graph) -> Result<ValidatedPolicy, String> {
     let mut ledger = default_ledger(graph);
@@ -325,10 +333,22 @@ pub fn parse_policy_metered(graph: &Graph, ledger: &mut Ledger) -> Result<Valida
     // sq-ueydm.
     let lists = rdf_list_table(graph, ledger)?;
     let permissions = rules(graph, "permission", true, &lists, ledger)?;
-    let prohibitions = rules(graph, "prohibition", false, &lists, ledger)?;
+    let mut prohibitions = rules(graph, "prohibition", false, &lists, ledger)?;
+    // `odrl:All` is everyone, a request without a party included.
+    for rule in &mut prohibitions {
+        rule.assignee.take_if(|party| *party == format!("{ODRL_NS}All"));
+    }
     refuse_unsupported_rule_heads(graph, &lists, ledger)?;
+    refuse_incomplete_rules(graph, ledger)?;
     let conflict = policy_conflict(graph, ledger)?;
-    let party_collections = party_collections(graph, ledger)?;
+    let mut party_collections = party_collections(graph, ledger)?;
+    for rule in permissions.iter().chain(&prohibitions) {
+        crate::eval::for_each_party(rule, &mut |party| {
+            if party.starts_with(ODRL_NS) {
+                party_collections.insert(party.to_owned());
+            }
+        });
+    }
     Policy {
         iri,
         permissions,
@@ -343,7 +363,9 @@ pub fn parse_policy_metered(graph: &Graph, ledger: &mut Ledger) -> Result<Valida
 /// [`Policy`] so a consumer that FREEZES a rule into an identity-matched head can route
 /// collection-valued heads to a membership-aware path. sq-rf9uv.
 ///
-/// Two independent signals, unioned:
+/// Two independent signals, unioned (the parser adds each assignee and recipient in the ODRL
+/// namespace, such as `odrl:AllConnections`: ODRL defines those as groups, whose members a
+/// document cannot list):
 ///
 /// - `?c a odrl:PartyCollection` — the explicit ODRL 2.2 type declaration.
 /// - `?m odrl:partOf ?c` where `?c` is not explicitly `a odrl:AssetCollection` — the
@@ -2116,6 +2138,589 @@ fn refuse_unsupported_rule_heads(
         ));
     }
     Ok(())
+}
+
+/// The ODRL 2.2 properties that every rule and duty can have, and a policy for all its rules.
+/// Those this crate does not evaluate (the party functions, `relation`, `output`) do not limit
+/// a rule.
+const RULE_PROPERTIES: [&str; 22] = [
+    "action",
+    "target",
+    "assignee",
+    "assigner",
+    "constraint",
+    "uid",
+    "relation",
+    "output",
+    "function",
+    "attributedParty",
+    "attributingParty",
+    "compensatedParty",
+    "compensatingParty",
+    "consentedParty",
+    "consentingParty",
+    "contractedParty",
+    "contractingParty",
+    "informedParty",
+    "informingParty",
+    "payeeParty",
+    "trackedParty",
+    "trackingParty",
+];
+
+/// The ODRL 2.2 properties only a policy can have.
+const POLICY_PROPERTIES: [&str; 10] = [
+    "permission",
+    "prohibition",
+    "obligation",
+    "profile",
+    "conflict",
+    "undefined",
+    "inheritFrom",
+    "inheritAllowed",
+    "inheritRelation",
+    "hasPolicy",
+];
+
+/// The ODRL 2.2 properties of a constraint. `dataType` and `status` say more about the operands.
+const CONSTRAINT_PROPERTIES: [&str; 12] = [
+    "leftOperand",
+    "operator",
+    "rightOperand",
+    "rightOperandReference",
+    "and",
+    "or",
+    "xone",
+    "andSequence",
+    "unit",
+    "dataType",
+    "status",
+    "uid",
+];
+
+/// The ODRL classes of a policy.
+const POLICY_CLASSES: [&str; 8] = [
+    "Policy",
+    "Set",
+    "Offer",
+    "Agreement",
+    "Assertion",
+    "Privacy",
+    "Request",
+    "Ticket",
+];
+
+/// The actions of the ODRL 2.2 vocabulary, its deprecated ones included.
+const ACTIONS: [&str; 63] = [
+    "acceptTracking",
+    "adHocShare",
+    "aggregate",
+    "annotate",
+    "anonymize",
+    "append",
+    "appendTo",
+    "archive",
+    "attachPolicy",
+    "attachSource",
+    "attribute",
+    "commercialize",
+    "compensate",
+    "concurrentUse",
+    "copy",
+    "delete",
+    "derive",
+    "digitize",
+    "display",
+    "distribute",
+    "ensureExclusivity",
+    "execute",
+    "export",
+    "extract",
+    "extractChar",
+    "extractPage",
+    "extractWord",
+    "give",
+    "grantUse",
+    "include",
+    "index",
+    "inform",
+    "install",
+    "lease",
+    "lend",
+    "license",
+    "modify",
+    "move",
+    "nextPolicy",
+    "obtainConsent",
+    "pay",
+    "play",
+    "present",
+    "preview",
+    "print",
+    "read",
+    "reproduce",
+    "reviewPolicy",
+    "secondaryUse",
+    "sell",
+    "share",
+    "shareAlike",
+    "stream",
+    "synchronize",
+    "textToSpeech",
+    "transfer",
+    "transform",
+    "translate",
+    "uninstall",
+    "use",
+    "watermark",
+    "write",
+    "writeTo",
+];
+
+/// Refuses (fail-closed) a policy that states something this crate would leave out of its
+/// rules, or that a rule needs and lacks:
+///
+/// - a rule without its own `odrl:action`, which ODRL requires. The one exception is a rule
+///   that states its class (`a odrl:Permission`) and nothing else, which the ODRL Test Suite
+///   uses for "any request". A prohibition of that shape is refused next to a permission, since
+///   [`Action::use_`] does not cover every action one can grant;
+/// - a node that has an `odrl:action`, target, assignee, constraint or duty, or the class of a
+///   permission or prohibition, and that no policy links as a rule;
+/// - a node of class `odrl:Prohibition` that is linked as anything but a prohibition, or one of
+///   class `odrl:Permission` as anything but a permission, or one of class `odrl:Duty` as
+///   either;
+/// - a policy, rule, duty or constraint with a property in the ODRL namespace that ODRL does
+///   not define for it, such as a misspelled `odrl:assignee`;
+/// - a constraint that states two things of which one would be read
+///   ([`refuse_partly_read_constraints`]);
+/// - a prohibition with several actions, targets or assignees, or a duty with several
+///   actions: a [`Rule`] holds one of each. A permission keeps the first;
+/// - a prohibition whose action, target or assignee can match no request
+///   ([`refuse_unmatchable_head`]);
+/// - an action, target or assignee stated for the whole policy (ODRL's compact form, or
+///   `odrl:hasPolicy` / `odrl:assigneeOf` pointing at it) that a prohibition does not
+///   repeat or for which a permission states no value of its own, any stated for a policy
+///   that inherits, and any `odrl:constraint` on a policy;
+/// - an `odrl:inheritFrom` parent that neither has rules in this graph nor inherits any. Rules
+///   are collected from every policy in the graph, so a parent stated here is already in force.
+fn refuse_incomplete_rules(graph: &Graph, ledger: &mut Ledger) -> Result<(), String> {
+    let key = |id: Id| node_key(&graph.dict().term(id));
+    let mut rules_of: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+    let (mut permissions, mut prohibitions) = (BTreeSet::new(), BTreeSet::new());
+    for (kind, of_kind) in [
+        ("permission", &mut permissions),
+        ("prohibition", &mut prohibitions),
+    ] {
+        scan_property(
+            graph,
+            &format!("{ODRL_NS}{kind}"),
+            ledger,
+            |policy, rule| {
+                rules_of.entry(policy).or_default().insert(rule);
+                of_kind.insert(rule);
+            },
+        )?;
+    }
+    let all_rules: BTreeSet<Id> = rules_of.values().flatten().copied().collect();
+    let permits = all_rules.len() > prohibitions.len();
+    refuse_partly_read_constraints(graph, &all_rules, ledger)?;
+    let mut duties = BTreeSet::new();
+    // The nodes with what only a rule or a duty states.
+    let mut loose = BTreeSet::new();
+    // The nodes that have an action without being a rule: what somebody has to do.
+    let mut to_do = BTreeSet::new();
+    for property in ["duty", "obligation", "remedy", "consequence", "failure"] {
+        scan_property(
+            graph,
+            &format!("{ODRL_NS}{property}"),
+            ledger,
+            |rule, duty| {
+                to_do.insert(duty);
+                if property == "duty" {
+                    loose.insert(rule);
+                    if all_rules.contains(&rule) {
+                        duties.insert(duty);
+                    }
+                }
+            },
+        )?;
+    }
+
+    let mut with_rules: BTreeSet<Id> = rules_of.keys().copied().collect();
+    scan_property(
+        graph,
+        &format!("{ODRL_NS}obligation"),
+        ledger,
+        |policy, _| {
+            with_rules.insert(policy);
+        },
+    )?;
+    let mut policies = with_rules.clone();
+    let mut inherits = BTreeSet::new();
+    let mut parents = Vec::new();
+    scan_property(graph, &format!("{ODRL_NS}inheritFrom"), ledger, |s, o| {
+        policies.insert(s);
+        inherits.insert(s);
+        parents.push((s, o));
+    })?;
+    let missing =
+        |(_, parent): &&(Id, Id)| !with_rules.contains(parent) && !inherits.contains(parent);
+    if let Some(&(child, parent)) = parents.iter().find(missing) {
+        return Err(format!(
+            "policy {} inherits from {}, which has no rules in this document; the policy is \
+             refused (fail-closed) rather than read without them",
+            key(child),
+            key(parent)
+        ));
+    }
+    let rdf_type = graph.dict().lookup_iri(&format!("{RDF_NS}type"));
+    let mut of_class = |class: &str, found: &mut BTreeSet<Id>| {
+        let class = graph.dict().lookup_iri(&format!("{ODRL_NS}{class}"));
+        let pattern = [None, Some(rdf_type), Some(class)];
+        ledger
+            .charge(Dim::QueryRows, graph.store().estimate(&pattern))
+            .map_err(|e| ledger_error(e, ConstraintBudget::Rows))?;
+        let scan = graph.store().scan(&pattern);
+        found.extend(scan.rows.iter().map(|row| scan.to_spo(row)[0]));
+        Ok::<_, String>(())
+    };
+    for class in POLICY_CLASSES {
+        of_class(class, &mut policies)?;
+    }
+    let (mut as_permission, mut as_prohibition) = (BTreeSet::new(), BTreeSet::new());
+    let mut as_duty = BTreeSet::new();
+    of_class("Duty", &mut as_duty)?;
+    of_class("Permission", &mut as_permission)?;
+    of_class("Prohibition", &mut as_prohibition)?;
+
+    let mut constrained = None;
+    scan_property(graph, &format!("{ODRL_NS}constraint"), ledger, |s, _| {
+        loose.insert(s);
+        if policies.contains(&s) {
+            constrained.get_or_insert(s);
+        }
+    })?;
+    if let Some(policy) = constrained {
+        return Err(format!(
+            "policy {} carries an odrl:constraint itself; a constraint only takes effect on \
+             a rule, so the policy is refused (fail-closed) rather than read without it",
+            key(policy)
+        ));
+    }
+
+    let mut no_action = BTreeSet::new();
+    // The collections that have a member stated in this document.
+    let mut with_members = BTreeSet::new();
+    if !prohibitions.is_empty() {
+        scan_property(graph, &format!("{ODRL_NS}partOf"), ledger, |s, o| {
+            if s != o {
+                with_members.insert(o);
+            }
+        })?;
+    }
+    for (property, inverse) in [
+        ("action", None),
+        ("target", Some("hasPolicy")),
+        ("assignee", Some("assigneeOf")),
+    ] {
+        // What each rule states itself, and what is stated for it from outside.
+        let mut stated: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+        let mut shared: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+        scan_property(graph, &format!("{ODRL_NS}{property}"), ledger, |s, o| {
+            if all_rules.contains(&s) || duties.contains(&s) {
+                stated.entry(s).or_default().insert(o);
+            }
+            loose.insert(s);
+            if policies.contains(&s) {
+                shared.entry(s).or_default().insert(o);
+            }
+        })?;
+        if let Some(inverse) = inverse {
+            scan_property(graph, &format!("{ODRL_NS}{inverse}"), ledger, |s, o| {
+                if policies.contains(&o) || all_rules.contains(&o) {
+                    shared.entry(o).or_default().insert(s);
+                }
+            })?;
+        }
+        let acting = (property == "action").then_some(&duties);
+        for rule in prohibitions.iter().chain(acting.into_iter().flatten()) {
+            if stated.get(rule).is_some_and(|v| v.len() > 1) {
+                return Err(format!(
+                    "{} has several odrl:{property} values, of which one would be read, so \
+                     the policy is refused (fail-closed). State one prohibition or duty for \
+                     each value",
+                    key(*rule)
+                ));
+            }
+        }
+        for rule in &prohibitions {
+            for head in stated.get(rule).into_iter().flatten() {
+                refuse_unmatchable_head(graph, *rule, property, *head, &with_members, ledger)?;
+            }
+        }
+        // A prohibition states at most one value by now, so comparing the sets is cheap.
+        for (subject, values) in &shared {
+            if inherits.contains(subject) {
+                return Err(format!(
+                    "policy {} inherits rules and states an odrl:{property} for all of them, \
+                     which is not supported, so the policy is refused (fail-closed)",
+                    key(*subject)
+                ));
+            }
+            let itself = all_rules.get(subject);
+            for rule in rules_of.get(subject).into_iter().flatten().chain(itself) {
+                let own = stated.get(rule);
+                if own.is_none() || (prohibitions.contains(rule) && own != Some(values)) {
+                    return Err(format!(
+                        "an odrl:{property} is stated for all of {}, which rule {} does not \
+                         repeat; properties of a whole policy are not supported, so the \
+                         policy is refused (fail-closed). State it on each rule",
+                        key(*subject),
+                        key(*rule)
+                    ));
+                }
+            }
+        }
+        if property == "action" {
+            let rules = all_rules.iter().copied();
+            no_action = rules.filter(|r| !stated.contains_key(r)).collect();
+        }
+    }
+
+    let known = |properties: &[&[&str]]| -> BTreeSet<Id> {
+        properties
+            .iter()
+            .copied()
+            .flatten()
+            .map(|p| graph.dict().lookup_iri(&format!("{ODRL_NS}{p}")))
+            .collect()
+    };
+    let for_permissions = known(&[&RULE_PROPERTIES, &["duty"]]);
+    let for_prohibitions = known(&[&RULE_PROPERTIES, &["remedy", "failure"]]);
+    let for_duties = known(&[&RULE_PROPERTIES, &["consequence", "failure"]]);
+    let for_policies = known(&[&RULE_PROPERTIES, &POLICY_PROPERTIES]);
+    let mut nodes = policies.clone();
+    nodes.extend(&all_rules);
+    nodes.extend(&duties);
+    for node in nodes {
+        let rule = all_rules.contains(&node);
+        let prohibition = prohibitions.contains(&node);
+        let class = if prohibition {
+            "Prohibition"
+        } else {
+            "Permission"
+        };
+        let class = graph.dict().lookup_iri(&format!("{ODRL_NS}{class}"));
+        let known = match (prohibition, rule, duties.contains(&node)) {
+            (true, ..) => &for_prohibitions,
+            (_, true, _) => &for_permissions,
+            (.., true) => &for_duties,
+            _ => &for_policies,
+        };
+        let pattern = [Some(node), None, None];
+        ledger
+            .charge(Dim::QueryRows, graph.store().estimate(&pattern))
+            .map_err(|e| ledger_error(e, ConstraintBudget::Rows))?;
+        let scan = graph.store().scan(&pattern);
+        let mut only_class = rule && !scan.rows.is_empty();
+        for row in scan.rows.iter() {
+            let statement = scan.to_spo(row);
+            only_class &= statement == [node, rdf_type, class];
+            if statement[1] == rdf_type || known.contains(&statement[1]) {
+                continue;
+            }
+            let property = term_str(&graph.dict().term(statement[1]));
+            if property.starts_with(ODRL_NS) {
+                return Err(format!(
+                    "{} has the property {property}, which ODRL does not define for it, so \
+                     the policy is refused (fail-closed) rather than read without it",
+                    key(node)
+                ));
+            }
+        }
+        if !no_action.contains(&node) {
+            continue;
+        }
+        if !only_class || (prohibition && permits) {
+            return Err(format!(
+                "rule {} has no odrl:action, which ODRL requires, so the policy is refused \
+                 (fail-closed)",
+                key(node)
+            ));
+        }
+    }
+
+    // Last, so that a misspelled property is named first.
+    for (class, of_class, linked, other) in [
+        ("Permission", &as_permission, &permissions, &prohibitions),
+        ("Prohibition", &as_prohibition, &prohibitions, &permissions),
+    ] {
+        let is_linked = |n: &Id| all_rules.contains(n) || to_do.contains(n);
+        let fits = |n: &Id| linked.contains(n) && !other.contains(n);
+        if let Some(node) = of_class.iter().find(|n| is_linked(n) && !fits(n)) {
+            return Err(format!(
+                "{} has the class odrl:{class}, but is linked as something else, so the policy \
+                 is refused (fail-closed)",
+                key(*node)
+            ));
+        }
+        loose.extend(of_class);
+    }
+    if let Some(node) = as_duty.iter().find(|n| all_rules.contains(n)) {
+        return Err(format!(
+            "{} has the class odrl:Duty, but is linked as a permission or prohibition, so the \
+             policy is refused (fail-closed)",
+            key(*node)
+        ));
+    }
+    let is_rule = |node: &Id| all_rules.contains(node) || to_do.contains(node);
+    if let Some(node) = loose.iter().find(|n| !is_rule(n) && !policies.contains(n)) {
+        return Err(format!(
+            "{} is written as a rule, but no policy has it as its odrl:permission or \
+             odrl:prohibition, so the policy is refused (fail-closed) rather than read \
+             without it",
+            key(*node)
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a constraint of a rule, or an operand of one, of which the parser would read only a
+/// part: with an `odrl:` property that ODRL does not define for it, with more than one of a
+/// comparison and the combinators, or with a right operand and a reference to one.
+fn refuse_partly_read_constraints(
+    graph: &Graph,
+    rules: &BTreeSet<Id>,
+    ledger: &mut Ledger,
+) -> Result<(), String> {
+    let odrl = |property: &str| graph.dict().lookup_iri(&format!("{ODRL_NS}{property}"));
+    let known = CONSTRAINT_PROPERTIES.map(|property| (odrl(property), property));
+    let list = ["first", "rest"].map(|p| graph.dict().lookup_iri(&format!("{RDF_NS}{p}")));
+    let mut open = Vec::new();
+    scan_property(
+        graph,
+        &format!("{ODRL_NS}constraint"),
+        ledger,
+        |rule, constraint| {
+            if rules.contains(&rule) {
+                open.push(constraint);
+            }
+        },
+    )?;
+    let mut seen = BTreeSet::new();
+    while let Some(node) = open.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        let pattern = [Some(node), None, None];
+        ledger
+            .charge(Dim::QueryRows, graph.store().estimate(&pattern))
+            .map_err(|e| ledger_error(e, ConstraintBudget::Rows))?;
+        let scan = graph.store().scan(&pattern);
+        let (mut forms, mut rights) = (BTreeSet::new(), BTreeSet::new());
+        for row in scan.rows.iter() {
+            let [_, property, value] = scan.to_spo(row);
+            if list.contains(&property) {
+                forms.insert("a list");
+                open.push(value);
+                continue;
+            }
+            match known
+                .iter()
+                .find(|(id, _)| *id == property)
+                .map(|(_, p)| *p)
+            {
+                Some(p @ ("and" | "or" | "xone" | "andSequence")) => {
+                    forms.insert(p);
+                    open.push(value);
+                }
+                Some("leftOperand" | "operator" | "unit" | "status" | "dataType") => {
+                    forms.insert("a comparison");
+                }
+                Some(p @ ("rightOperand" | "rightOperandReference")) => {
+                    forms.insert("a comparison");
+                    rights.insert(p);
+                }
+                Some(_) => {}
+                None => {
+                    let property = term_str(&graph.dict().term(property));
+                    if property.starts_with(ODRL_NS) {
+                        return Err(format!(
+                            "constraint {} has the property {property}, which ODRL does not \
+                             define for it, so the policy is refused (fail-closed) rather \
+                             than read without it",
+                            node_key(&graph.dict().term(node))
+                        ));
+                    }
+                }
+            }
+        }
+        let several = [forms, rights].into_iter().find(|parts| parts.len() > 1);
+        if let Some(parts) = several {
+            return Err(format!(
+                "constraint {} has {}, of which one would be read, so the policy is refused \
+                 (fail-closed)",
+                node_key(&graph.dict().term(node)),
+                parts.into_iter().collect::<Vec<_>>().join(" and ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a prohibition's action, target or assignee that no request can match, since such a
+/// prohibition never fires: a literal, `rdf:nil`, an `odrl:` action the vocabulary does not
+/// have, an `odrl:` term as the target, a node that only describes the action or asset meant
+/// (`rdf:value`, `odrl:uid`), or a collection whose members are only said to be elsewhere
+/// (`odrl:source`). `with_members` are the collections that have a member by `odrl:partOf`.
+fn refuse_unmatchable_head(
+    graph: &Graph,
+    rule: Id,
+    property: &str,
+    head: Id,
+    with_members: &BTreeSet<Id>,
+    ledger: &mut Ledger,
+) -> Result<(), String> {
+    let term = graph.dict().term(head);
+    // Whether `head` has this property with a value that does not read as `head` itself.
+    let mut has_other = |iri: String| {
+        let pattern = [Some(head), Some(graph.dict().lookup_iri(&iri)), None];
+        ledger
+            .charge(Dim::QueryRows, 1 + graph.store().estimate(&pattern))
+            .map_err(|e| ledger_error(e, ConstraintBudget::Rows))?;
+        let scan = graph.store().scan(&pattern);
+        let itself = term_str(&term);
+        let mut values = scan.rows.iter().map(|row| scan.to_spo(row)[2]);
+        Ok::<_, String>(values.any(|v| term_str(&graph.dict().term(v)) != itself))
+    };
+    let why = match &term {
+        // `refuse_unsupported_rule_heads` has refused blank nodes.
+        Term::BlankNode(_) => return Ok(()),
+        Term::NamedNode(n) => {
+            let vocabulary = n.as_str().strip_prefix(ODRL_NS);
+            if n.as_str() == format!("{RDF_NS}nil") {
+                "is an empty list"
+            } else if property == "action" && vocabulary.is_some_and(|a| !ACTIONS.contains(&a)) {
+                "is no action of the ODRL vocabulary"
+            } else if property == "target" && vocabulary.is_some() {
+                "is a term of the ODRL vocabulary and no asset"
+            } else if has_other(format!("{RDF_NS}value"))? || has_other(format!("{ODRL_NS}uid"))? {
+                "only describes another value"
+            } else if has_other(format!("{ODRL_NS}source"))? && !with_members.contains(&head) {
+                "has its members elsewhere (odrl:source), which are not read, and none by \
+                 odrl:partOf"
+            } else {
+                return Ok(());
+            }
+        }
+        _ => "is not an IRI",
+    };
+    Err(format!(
+        "prohibition {} has the odrl:{property} {}, which {why}, so no request can match it and \
+         the policy is refused (fail-closed)",
+        node_key(&graph.dict().term(rule)),
+        node_key(&term)
+    ))
 }
 
 /// Build a [`Constraint`], turning anything malformed/unknown into an

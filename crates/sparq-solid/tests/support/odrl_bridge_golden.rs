@@ -139,8 +139,12 @@ pub(crate) fn check(
         }
     };
     normalize_generated_nodes(&mut outcome, policy, &mut BTreeMap::new());
-    // `violated_duties` is newer than the goldens and empty in every one of these requests.
-    let request = format!("{request:?}").replace(", violated_duties: {}", "");
+    // Both fields are newer than the goldens. `violated_duties` is empty in every one of these
+    // requests, and what a request states about parties also shows in its edges.
+    let mut request = format!("{request:?}").replace(", violated_duties: {}", "");
+    for stated in ["false", "true"] {
+        request = request.replace(&format!("party_memberships_stated: {stated}, "), "");
+    }
     let input = json!({"policy": policy, "request": request, "before": without_rule_origins(before)});
     let key = serde_json::to_string(&input).unwrap();
     let actual = json!({"input": input, "outcome": outcome, "graph": without_rule_origins(graph_snapshot(graph))});

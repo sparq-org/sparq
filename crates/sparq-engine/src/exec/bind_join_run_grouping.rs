@@ -15,6 +15,7 @@ std::thread_local! {
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     pub(super) static PROJECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static BATCH_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static EXPANDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OBSERVED: std::cell::RefCell<(usize, Vec<Perm>)> = const {
         std::cell::RefCell::new((0, Vec::new()))
     };
@@ -228,6 +229,94 @@ fn join_limits_take_priority_over_cancellation_during_a_group() {
             assert_eq!(failure, Some(QueryFailure::Budget(cause)), "bind={bind}");
         }
     }
+}
+
+/// A cap refuses a large group before it is expanded, and a group that a cap
+/// admits still ends at the next poll.
+#[test]
+fn caps_refuse_a_group_before_it_is_expanded() {
+    use crate::{BudgetExceeded, QueryBudget, QueryFailure};
+
+    let mut ttl = String::from("@prefix : <urn:> .\n");
+    for i in 0..2000 {
+        ttl.push_str(&format!(":hub :has {i} .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let hub = id(&g, "urn:hub");
+    let key = Variable::new("k").unwrap();
+    let value = Variable::new("v").unwrap();
+    let side = |v| {
+        Bindings::new(
+            vec![key.clone(), Variable::new(v).unwrap()],
+            (0..2000).map(|i| Row::from_slice(&[hub, i + 1])).collect(),
+            Some(key.clone()),
+        )
+    };
+    let pat: IdPattern = [None, Some(id(&g, "urn:has")), None];
+    let vars = [Some(key.clone()), None, Some(value.clone())];
+    let expand: [(&str, &dyn Fn() -> usize); 3] = [
+        ("merge", &|| merge_join(side("x"), side("y"), &key).rows.len()),
+        ("bind", &|| {
+            EXPANDED.set(0);
+            let out = bind_join(&g, side("x"), &pat, &vars, 0, 0, None);
+            assert!(budget::failure().is_none() || out.is_err());
+            EXPANDED.take()
+        }),
+        ("outer", &|| {
+            compose::unmatched_tests::COMBINED.set(0);
+            let out = left_outer_join(&g, &mut LocalVocab::for_dataset(&g), side("x"), side("y"), None);
+            assert!(budget::failure().is_none() || out.is_err());
+            compose::unmatched_tests::COMBINED.take()
+        }),
+    ];
+    for (name, run) in expand {
+        for (max_rows, max_bytes, cause) in [
+            (Some(100_000), None, BudgetExceeded::Rows),
+            (None, Some(100_000), BudgetExceeded::Bytes),
+        ] {
+            let limits = QueryBudget { max_rows, max_bytes, ..Default::default() };
+            let (rows, failure) = budget::with_budget(&limits, || (run(), budget::failure()));
+            assert_eq!(failure, Some(QueryFailure::Budget(cause)), "{name}");
+            assert_eq!(rows, 0, "{name} expanded a group that the cap refuses");
+        }
+        // The cap admits all four million rows. Cancel at the first poll
+        // after the check of the group's size.
+        let (rows, failure) = cancel_at(0..usize::MAX, 2, |b| {
+            let limits = QueryBudget { max_rows: Some(4_000_000), ..b.clone() };
+            budget::with_budget(&limits, || (run(), budget::failure()))
+        });
+        assert_eq!(failure, Some(QueryFailure::Budget(BudgetExceeded::Cancelled)), "{name}");
+        assert!(rows <= 2048, "{name} went on for {rows} rows after the cancellation");
+    }
+}
+
+/// With a second shared column only the matches count, and a group that
+/// rejects nearly every pair still ends at a poll.
+#[test]
+fn a_second_shared_column_charges_the_matches_alone() {
+    use crate::{BudgetExceeded, QueryBudget, QueryFailure};
+
+    let key = Variable::new("k").unwrap();
+    let side = |v: &str, same: bool| {
+        let row = |i| Row::from_slice(&[7, if same { 1 } else { i }, i]);
+        Bindings::new(
+            vec![key.clone(), Variable::new("z").unwrap(), Variable::new(v).unwrap()],
+            (1..=1000).map(row).collect(),
+            Some(key.clone()),
+        )
+    };
+    let join = |same| merge_join(side("x", same), side("y", same), &key).rows.len();
+    let limits = QueryBudget { max_rows: Some(1000), ..Default::default() };
+    // One pair in a thousand agrees on ?z, so the cap admits the group.
+    assert_eq!(budget::with_budget(&limits, || (join(false), budget::failure())), (1000, None));
+    // Every pair agrees: the rows are charged as they are produced.
+    let (rows, failure) = budget::with_budget(&limits, || (join(true), budget::failure()));
+    assert_eq!((rows, failure), (0, Some(QueryFailure::Budget(BudgetExceeded::Rows))));
+    let (rows, failure) = cancel_at(0..usize::MAX, 1, |b| {
+        let limits = QueryBudget { max_rows: Some(1000), ..b.clone() };
+        budget::with_budget(&limits, || (join(false), budget::failure()))
+    });
+    assert_eq!((rows, failure), (0, Some(QueryFailure::Budget(BudgetExceeded::Cancelled))));
 }
 
 #[test]
@@ -1208,7 +1297,8 @@ fn dp_merge_charges_completed_groups_at_the_next_boundary() {
     // in both index sets, so this exercises merge even on compact indexes.
     let text = "PREFIX : <urn:> SELECT ?s WHERE { :p ?s ?x . :q ?s ?y . :r ?s ?z }";
     let mut ttl = String::from("@prefix : <urn:> . :p :hit 1 . :q :hit 2 . :r :hit 3 .\n");
-    for i in 0..33 {
+    // 32 * 32 pairs are the most that a merge expands before it asks.
+    for i in 0..32 {
         ttl.push_str(&format!(":p :a {i} . :q :a {i} .\n"));
     }
     for i in 0..60 {

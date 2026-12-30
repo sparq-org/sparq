@@ -584,6 +584,25 @@ mod wasm_store {
             Ok(outcome)
         }
 
+        async fn delete_with_rules(
+            &self,
+            iri: &str,
+            parent: Option<&str>,
+            rules: &str,
+        ) -> ServerResult<DeleteOutcome> {
+            let outcome = self.inner.delete_with_rules(iri, parent, rules).await?;
+            if matches!(outcome, DeleteOutcome::Deleted) {
+                // Nothing awaits between the two records, so no snapshot holds only one.
+                for gone in [iri, rules] {
+                    self.journal.append(Mutation::Delete {
+                        iri: gone.to_owned(),
+                        parent: parent.map(str::to_owned),
+                    });
+                }
+            }
+            Ok(outcome)
+        }
+
         async fn fence(&self, fence: &sparq_lws_core::store::Fence) -> ServerResult<()> {
             // The stores this build wraps never report a write unsettled; forwarded so that one
             // that did could still be settled (its outcome is then read back like any other).
@@ -781,6 +800,38 @@ mod tests {
             .unwrap();
         store.delete(iri, None).await.unwrap();
         assert!(journal.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_document_and_its_rules_leave_the_journal_together() {
+        use axum::body::Bytes;
+        use sparq_lws_core::store::{
+            CompositeStore, DeleteOutcome, InMemoryBlobStore, InMemorySparqClient, Store,
+        };
+        use std::sync::Arc;
+        let journal = Arc::new(Journal::new());
+        let store = PersistentStore::new(
+            CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new()),
+            journal.clone(),
+        );
+        let (doc, rules) = ("https://pod.example/doc", "https://pod.example/doc.acl");
+        for iri in [doc, rules] {
+            store
+                .write(iri, Bytes::from_static(b"x"), "text/turtle")
+                .await
+                .unwrap();
+        }
+        let outcome = store.delete_with_rules(doc, None, rules).await.unwrap();
+        assert_eq!(outcome, DeleteOutcome::Deleted);
+        assert!(journal.is_empty());
+        store
+            .write(rules, Bytes::from_static(b"x"), "text/turtle")
+            .await
+            .unwrap();
+        let outcome = store.delete_with_rules(doc, None, rules).await.unwrap();
+        assert_eq!(outcome, DeleteOutcome::NotFound);
+        assert_eq!(journal.len(), 1, "nothing was deleted");
     }
 
     #[test]

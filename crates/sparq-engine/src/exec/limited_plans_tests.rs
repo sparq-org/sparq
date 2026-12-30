@@ -264,14 +264,9 @@ fn every_query_form_repeats_with_the_ordinary_plan() {
         &|b| crate::query_json_chunks_with_budget(&g, &select, b).map(|c| c.concat()),
         &json,
         &|b| crate::count_with_budget(&g, &select, b).map(|n| n.to_string()),
-        &|b| {
-            crate::construct_ntriples_with_budget(
-                &g,
-                &form("CONSTRUCT { ?x :is ?y . :l :is ?y }"),
-                b,
-            )
-        },
-        &|b| crate::describe_with_budget(&g, &form("DESCRIBE ?x :l"), b).map(|t| format!("{t:?}")),
+        // The triples of a graph result count too. A literal has none, so the plans decide.
+        &|b| crate::construct_ntriples_with_budget(&g, &form("CONSTRUCT { ?x :is ?y }"), b),
+        &|b| crate::describe_with_budget(&g, &form("DESCRIBE ?x"), b).map(|t| format!("{t:?}")),
     ];
     for (i, run) in runs.iter().enumerate() {
         let expected = run(&unlimited);

@@ -80,12 +80,7 @@ impl ParsedGraph {
     /// `sh:Warning` / `sh:Info` severities, exactly as the stateless
     /// `Validator.conforms` documents.
     pub fn conforms(&self, shapes: &ParsedGraph, violations_only: bool) -> bool {
-        let report = sparq_shacl::validate(&self.graph, &shapes.graph);
-        if violations_only {
-            report.conforms_violations_only()
-        } else {
-            report.conforms
-        }
+        crate::conforms(&self.graph, &shapes.graph, violations_only)
     }
 }
 
