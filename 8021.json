@@ -1,15 +1,14 @@
 {
  "pr": 8021,
- "sha": "f916d65e4b36bf109543ea9ea980a1f088ec0d72",
+ "sha": "28cddea0926fe9e0a122c365d3bdfe3c54906ec5",
  "title": "bench: a benchmark or a reason for every crate and every SPARQL construct",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
  "joined": "2026-12-30T03:00:48.581026+00:00",
- "hold_from": "2026-12-30T03:00:48.581026+00:00",
+ "hold_from": "2026-12-30T05:24:03.402538+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "ci-fast ended as failure, inspect the run and fix it. If main caused it and main is fixed, re-run the failed job, which tests current main.",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
