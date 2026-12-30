@@ -1,6 +1,6 @@
 //! GitHub #5359: RDF 1.2 directional-language literals (`"…"@en--ltr`) are
-//! outside RDFC-1.0's RDF-1.1 data model and cannot cross the standard path's
-//! oxrdf-0.2 bridge. Every standard entry point must fail closed with the typed
+//! outside RDFC-1.0's RDF-1.1 data model. Every standard entry point must fail
+//! closed with the typed
 //! `CanonError::DirectionalLiteral`, not a generic `CanonError::Bridge`.
 
 use oxrdf::{BaseDirection, BlankNode, GraphName, Literal, NamedNode, Quad, Triple};
@@ -37,6 +37,30 @@ fn standard_dataset_paths_reject_directional_literal_with_typed_error() {
         &ds,
     ));
     assert_directional(sparq_canon::issued_identifiers(&ds));
+    assert_directional(sparq_canon::canonicalize_quads_appendix_a_with::<
+        sha2::Sha256,
+    >(&ds, None));
+}
+
+#[test]
+fn bounded_paths_reject_directional_literal_with_typed_error() {
+    let ds = [directional_quad()];
+    let limits = sparq_canon::CanonicalizationLimits {
+        max_quads: 8,
+        max_input_bytes: 1024,
+        max_output_bytes: 1024,
+        max_hndq_calls: 8,
+        max_permutation_steps: 8,
+    };
+    assert_directional(sparq_canon::canonicalize_quads_bounded_with::<sha2::Sha256>(&ds, &limits));
+    assert_directional(sparq_canon::issue_quads_bounded_with::<sha2::Sha256>(
+        &ds, &limits,
+    ));
+    assert_directional(sparq_canon::issue_quads_bounded_ordered_with::<sha2::Sha256>(&ds, &limits));
+    assert_directional(sparq_canon::canonicalize_nquads_bounded(
+        &format!("{} .\n", ds[0]),
+        &limits,
+    ));
 }
 
 #[test]

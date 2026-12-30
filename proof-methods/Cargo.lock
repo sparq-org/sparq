@@ -1847,20 +1847,8 @@ checksum = "f6e1380a504a8571763f13b8bcad629ff90d0300d47d8a519f3c6c599625840e"
 dependencies = [
  "json-event-parser",
  "oxiri",
- "oxrdf 0.3.3",
+ "oxrdf",
  "ryu-js",
- "thiserror",
-]
-
-[[package]]
-name = "oxrdf"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a04761319ef84de1f59782f189d072cbfc3a9a40c4e8bded8667202fbd35b02a"
-dependencies = [
- "oxilangtag",
- "oxiri",
- "rand 0.8.8",
  "thiserror",
 ]
 
@@ -1888,19 +1876,6 @@ dependencies = [
 
 [[package]]
 name = "oxttl"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d385f1776d7cace455ef6b7c54407838eff902ca897303d06eb12a26f4cf8a0"
-dependencies = [
- "memchr",
- "oxilangtag",
- "oxiri",
- "oxrdf 0.2.4",
- "thiserror",
-]
-
-[[package]]
-name = "oxttl"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f03fd471bd54c23d76631c0a2677aa4bb308d905f6e491ee35dcb0732b7c5c6c"
@@ -1908,7 +1883,7 @@ dependencies = [
  "memchr",
  "oxilangtag",
  "oxiri",
- "oxrdf 0.3.3",
+ "oxrdf",
  "thiserror",
 ]
 
@@ -2696,10 +2671,8 @@ dependencies = [
  "base16ct",
  "digest 0.10.7",
  "itertools 0.15.0",
- "oxrdf 0.2.4",
- "oxrdf 0.3.3",
- "oxttl 0.1.8",
- "oxttl 0.2.3",
+ "oxrdf",
+ "oxttl",
  "sha2 0.10.9",
  "sparq-core",
  "sparq-jsonld",
@@ -2713,8 +2686,8 @@ dependencies = [
  "hashbrown 0.17.1",
  "memchr",
  "oxiri",
- "oxrdf 0.3.3",
- "oxttl 0.2.3",
+ "oxrdf",
+ "oxttl",
  "rayon",
  "rustc-hash",
  "sparq-spargebra",
@@ -2726,7 +2699,7 @@ version = "0.1.10"
 dependencies = [
  "md-5",
  "oxiri",
- "oxrdf 0.3.3",
+ "oxrdf",
  "rayon",
  "regex",
  "rustc-hash",
@@ -2743,7 +2716,7 @@ dependencies = [
 name = "sparq-jsonld"
 version = "0.1.10"
 dependencies = [
- "oxrdf 0.3.3",
+ "oxrdf",
 ]
 
 [[package]]
@@ -2757,8 +2730,8 @@ dependencies = [
  "getrandom 0.4.3",
  "ml-dsa",
  "oxiri",
- "oxrdf 0.3.3",
- "oxttl 0.2.3",
+ "oxrdf",
+ "oxttl",
  "sha2 0.10.9",
  "sparq-canon",
  "sparq-core",
@@ -2773,7 +2746,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
  "multiversion",
- "oxrdf 0.3.3",
+ "oxrdf",
  "rayon",
  "regex-syntax",
  "rustversion",
@@ -2791,7 +2764,7 @@ name = "sparq-mpc-input"
 version = "0.1.0"
 dependencies = [
  "chacha20 0.10.2",
- "oxrdf 0.3.3",
+ "oxrdf",
  "serde",
  "sha2 0.10.9",
  "sparq-proved-evaluator-model",
@@ -2803,7 +2776,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
- "oxrdf 0.3.3",
+ "oxrdf",
  "serde_json",
  "sha2 0.10.9",
  "spargebra",
@@ -2825,8 +2798,8 @@ dependencies = [
  "json-event-parser",
  "ml-dsa",
  "oxjsonld",
- "oxrdf 0.3.3",
- "oxttl 0.2.3",
+ "oxrdf",
+ "oxttl",
  "p256",
  "serde",
  "serde_json",
@@ -2848,7 +2821,7 @@ version = "0.4.8"
 dependencies = [
  "oxilangtag",
  "oxiri",
- "oxrdf 0.3.3",
+ "oxrdf",
  "peg",
  "rand 0.9.5",
  "thiserror",
@@ -2859,7 +2832,7 @@ name = "sparq-substrate"
 version = "0.1.10"
 dependencies = [
  "hashbrown 0.17.1",
- "oxrdf 0.3.3",
+ "oxrdf",
  "rustc-hash",
  "smallvec",
  "sparq-core",
@@ -2873,7 +2846,7 @@ dependencies = [
  "bs58",
  "ed25519-dalek",
  "ml-dsa",
- "oxrdf 0.3.3",
+ "oxrdf",
  "p256",
  "p384",
  "rand_core 0.6.4",
@@ -3015,7 +2988,7 @@ dependencies = [
  "bs58",
  "ed25519-dalek",
  "getrandom 0.4.3",
- "oxrdf 0.3.3",
+ "oxrdf",
  "p256",
  "p384",
  "serde_json",
@@ -3041,8 +3014,8 @@ dependencies = [
  "der 0.7.10",
  "ecdsa",
  "ed25519-dalek",
- "oxrdf 0.3.3",
- "oxttl 0.2.3",
+ "oxrdf",
+ "oxttl",
  "p256",
  "p384",
  "rand_core 0.6.4",
@@ -3077,7 +3050,7 @@ version = "0.1.10"
 dependencies = [
  "blake3",
  "libc",
- "oxrdf 0.3.3",
+ "oxrdf",
  "serde",
  "serde_json",
  "sparq-spargebra",
@@ -3099,7 +3072,7 @@ dependencies = [
  "ark-serialize",
  "base64 0.22.1",
  "chrono",
- "oxrdf 0.3.3",
+ "oxrdf",
  "rand 0.8.8",
  "rayon",
  "rustix",
@@ -3127,7 +3100,7 @@ dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.3.4",
  "getrandom 0.4.3",
- "oxrdf 0.3.3",
+ "oxrdf",
  "p256",
  "serde_json",
  "sha2 0.10.9",
@@ -3156,9 +3129,9 @@ dependencies = [
  "hash2curve",
  "hex",
  "hmac 0.13.0",
- "oxrdf 0.3.3",
+ "oxrdf",
  "oxsdatatypes",
- "oxttl 0.2.3",
+ "oxttl",
  "pairing",
  "rand_core 0.6.4",
  "risc0-bigint2",

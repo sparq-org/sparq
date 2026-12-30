@@ -8,14 +8,14 @@
 //! `tests/rdf-canon-testdata/`) through BOTH implementations **in one process**:
 //!
 //! - `sparq` — the public `sparq-canon` API (`canonicalize_quads` /
-//!   `canonicalize_quads_with::<Sha384>`), oxrdf-0.3↔0.2 bridge included; and
+//!   `canonicalize_quads_with::<Sha384>`); and
 //! - `rdf-canon` — the `rdf_canon` crate driven natively over oxrdf-0.2 quads
-//!   parsed directly from the fixture bytes (no bridge).
+//!   parsed directly from the fixture bytes.
 //!
 //! HONESTY: `sparq-canon` runs this same `rdf-canon` algorithm, vendored as its
 //! private `src/rdfc/` module plus sparq's label-independence tie-breaks
 //! (`src/rdfc/SPARQ-PATCHES.md`), so the delta between the two columns is a
-//! **bridge + patch overhead measure** (serialize-0.3→text→parse-0.2, guard
+//! **check + patch overhead measure** (the checks on the input quads, guard
 //! configuration, and the tie-break keys), NOT an independent-implementation
 //! comparison (that is the JS `rdf-canonize` column of `bench/canon/run.sh`).
 //! The `rdf-canon` column is upstream, unpatched, pulled as a dev-dependency.
@@ -192,7 +192,7 @@ fn manifest_entries() -> (Vec<Entry>, Vec<Entry>, Vec<Entry>) {
 }
 
 /// A fixture parsed ONCE per term model, so timing measures canonicalization
-/// (bridge included on the sparq side), not file IO or the N-Quads parse.
+/// (with the input checks on the sparq side), not file IO or the N-Quads parse.
 struct Loaded {
     entry: Entry,
     quads03: Vec<oxrdf::Quad>,
@@ -497,9 +497,9 @@ fn main() {
             "rdf_canon": rdf_canon_pin,
         },
         "red": red,
-        "note": "bridge + patch overhead measure: the rdf-canon column is upstream at this pin; \
+        "note": "check + patch overhead measure: the rdf-canon column is upstream at this pin; \
                  the sparq column runs the vendored, label-independence-patched copy of it \
-                 plus the oxrdf-0.3<->0.2 bridge. Work-box timings are \
+                 plus the checks on its input quads. Work-box timings are \
                  NON-canonical (bench/CATALOG.md QUIET-BOX); the independent-implementation \
                  check is the rdf-canonize JS column of bench/canon/run.sh.",
     });

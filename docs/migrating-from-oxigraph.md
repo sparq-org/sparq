@@ -40,11 +40,10 @@ cargo tree -p sparq-core -i oxrdf
 | ---------------- | ---------- | ----------- | ----- |
 | sparq (workspace) | `0.3`      | **0.3.3**   | `features = ["rdf-12"]` (RDF 1.2 / triple terms) |
 | Oxigraph 0.5      | `0.3`      | **0.3.3**   | same minor, same patch |
-| sparq-canon (only) | `0.2.4`   | 0.2.4       | a *separate, isolated* dep — the URDNA2015 bridge speaks `oxrdf 0.2`; it is internal to canonicalisation and does not touch the public term model |
 
-The lone `oxrdf 0.2.4` in the tree (`sparq-canon`'s RDFC-1.0 bridge) is
-deliberate and quarantined; it never appears in `sparq-core` / `sparq-engine`
-public signatures. Your migration only ever sees `oxrdf 0.3.3` types.
+The `oxrdf 0.2.4` in sparq's lockfile comes from test-only dependencies and from a
+token verifier that does not expose it. Your migration only ever sees `oxrdf 0.3.3`
+types.
 
 ## Store initialisation
 

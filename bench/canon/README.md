@@ -37,9 +37,9 @@ n-cliques (deterministic, never committed) to scale the sweep.
 | rdf-canonize | digitalbazaar JS reference — the **independent implementation** | parity/timing at `maxWorkFactor=3` (its raised conformance posture); poison rows at BOTH `@default` and `@wf3` |
 | rdf-canon | zkp-ld/yamdan Rust crate, driven directly | as shipped (HNDQ call limit) |
 
-- **sparq-canon delegates its RDFC-1.0 algorithm to the `rdf-canon` crate** —
+- **sparq-canon vendors the RDFC-1.0 algorithm of the `rdf-canon` crate** —
   at the default matching pin the rdf-canon column measures sparq's
-  oxrdf-0.3↔0.2 bridge + guard configuration, *not* an independent
+  fixes, input checks and guard configuration, *not* an independent
   implementation (override `CANON_RDF_CANON_VERSION` to compare a newer
   upstream). Cross-implementation confirmation comes from the JS column.
 - **rdf-canonize's shipped default guard (`maxWorkFactor=1`) fail-closes on 18

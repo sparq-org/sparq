@@ -3,9 +3,8 @@
 //!
 //! This drives sparq-canon's **public API** (`canonicalize` / `issue_quads` /
 //! the `*_with` SHA-384 profile, plus the single-graph `canonicalize_triples`
-//! the ZK commitment pipeline calls) over the official vectors — so the same
-//! oxrdf-0.3 <-> oxrdf-0.2 bridge the crate ships is what gets validated. A
-//! bridge bug fails the suite exactly like a canonicalization bug would.
+//! the ZK commitment pipeline calls) over the official vectors, so what the
+//! crate ships is what gets validated.
 //!
 //! The manifest itself is parsed with sparq (dogfooding the engine).
 //!

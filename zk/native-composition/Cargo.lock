@@ -1602,18 +1602,6 @@ checksum = "54b4ed3a7192fa19f5f48f99871f2755047fabefd7f222f12a1df1773796a102"
 
 [[package]]
 name = "oxrdf"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a04761319ef84de1f59782f189d072cbfc3a9a40c4e8bded8667202fbd35b02a"
-dependencies = [
- "oxilangtag",
- "oxiri",
- "rand 0.8.8",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "oxrdf"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0afd5c28e4a399c57ee2bc3accd40c7b671fdc7b6537499f14e95b265af7d7e0"
@@ -1626,19 +1614,6 @@ dependencies = [
 
 [[package]]
 name = "oxttl"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d385f1776d7cace455ef6b7c54407838eff902ca897303d06eb12a26f4cf8a0"
-dependencies = [
- "memchr",
- "oxilangtag",
- "oxiri",
- "oxrdf 0.2.4",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "oxttl"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f03fd471bd54c23d76631c0a2677aa4bb308d905f6e491ee35dcb0732b7c5c6c"
@@ -1646,7 +1621,7 @@ dependencies = [
  "memchr",
  "oxilangtag",
  "oxiri",
- "oxrdf 0.3.3",
+ "oxrdf",
  "thiserror 2.0.20",
 ]
 
@@ -1847,7 +1822,6 @@ version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
 dependencies = [
- "libc",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
 ]
@@ -2354,10 +2328,8 @@ dependencies = [
  "base16ct",
  "digest",
  "itertools 0.15.0",
- "oxrdf 0.2.4",
- "oxrdf 0.3.3",
- "oxttl 0.1.8",
- "oxttl 0.2.3",
+ "oxrdf",
+ "oxttl",
  "sha2",
  "sparq-core",
  "sparq-jsonld",
@@ -2369,8 +2341,8 @@ name = "sparq-core"
 version = "0.1.10"
 dependencies = [
  "hashbrown 0.17.1",
- "oxrdf 0.3.3",
- "oxttl 0.2.3",
+ "oxrdf",
+ "oxttl",
  "rustc-hash 2.1.3",
 ]
 
@@ -2389,7 +2361,7 @@ dependencies = [
  "blake2",
  "dock_crypto_utils",
  "legogroth16",
- "oxrdf 0.3.3",
+ "oxrdf",
  "proof_system",
  "serde_json",
  "sha2",
@@ -2403,7 +2375,7 @@ version = "0.4.8"
 dependencies = [
  "oxilangtag",
  "oxiri",
- "oxrdf 0.3.3",
+ "oxrdf",
  "peg",
  "rand 0.9.5",
  "thiserror 2.0.20",

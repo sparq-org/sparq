@@ -3,11 +3,11 @@
 #[cfg(target_os = "zkvm")]
 pub(super) use ordered::Dataset;
 #[cfg(not(target_os = "zkvm"))]
-pub(super) use oxrdf02::Dataset;
+pub(super) use oxrdf::Dataset;
 
 #[cfg(any(target_os = "zkvm", test))]
 mod ordered {
-    use oxrdf02::{Quad, QuadRef};
+    use oxrdf::{Quad, QuadRef};
     use std::collections::BTreeMap;
 
     #[derive(Default)]
@@ -39,7 +39,7 @@ mod ordered {
 #[cfg(test)]
 mod tests {
     use super::ordered::Dataset;
-    use oxrdf02::{GraphName, Literal, NamedNode, Quad};
+    use oxrdf::{GraphName, Literal, NamedNode, Quad};
 
     #[test]
     fn ordered_adapter_preserves_the_native_quad_set() {
@@ -58,7 +58,7 @@ mod tests {
             NamedNode::new_unchecked("urn:g"),
         );
         let quads = vec![second.clone(), first.clone(), second];
-        let native = oxrdf02::Dataset::from_iter(&quads);
+        let native = oxrdf::Dataset::from_iter(&quads);
         let ordered = Dataset::from_iter(&quads);
         let mut expected: Vec<_> = native.iter().map(|quad| quad.to_string()).collect();
         expected.sort();

@@ -7,7 +7,7 @@ use oxttl::NQuadsParser;
 use std::collections::{BTreeMap as WorkMap, BTreeSet as WorkSet};
 #[cfg(not(target_os = "zkvm"))]
 use std::collections::{HashMap as WorkMap, HashSet as WorkSet};
-use std::{collections::HashMap, fmt::Write};
+use std::{borrow::Cow, collections::HashMap, fmt::Write};
 
 /// Explicit resource limits for the standard RDFC-1.0 entry points.
 ///
@@ -149,30 +149,31 @@ fn capacity(message: &str) -> CanonError {
     CanonError::Canonicalization(message.into())
 }
 
+/// Counts the bytes of the N-Quads document that is written to it.
 struct Document {
-    text: String,
+    len: usize,
     limit: usize,
 }
 
 impl std::fmt::Write for Document {
     fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        if text.len() > self.limit.saturating_sub(self.text.len()) {
+        if text.len() > self.limit.saturating_sub(self.len) {
             return Err(std::fmt::Error);
         }
-        self.text.push_str(text);
+        self.len += text.len();
         Ok(())
     }
 }
 
-fn prepare(
-    dataset: &[Quad],
+fn prepare<'a>(
+    dataset: &'a [Quad],
     limits: &CanonicalizationLimits,
-) -> Result<Vec<oxrdf02::Quad>, CanonError> {
+) -> Result<Cow<'a, [Quad]>, CanonError> {
     if dataset.len() > limits.max_quads {
         return Err(capacity("canonical input quad capacity"));
     }
     let mut document = Document {
-        text: String::new(),
+        len: 0,
         limit: limits.max_input_bytes,
     };
     let mut related: WorkSet<&str> = WorkSet::new();
@@ -224,12 +225,12 @@ fn prepare(
     let label_allowance = related.len().max(1).ilog10() as usize + 5;
     let output_bound = occurrences
         .checked_mul(label_allowance)
-        .and_then(|extra| document.text.len().checked_add(extra))
+        .and_then(|extra| document.len.checked_add(extra))
         .ok_or_else(|| capacity("canonical output size overflow"))?;
     if output_bound > limits.max_output_bytes {
         return Err(capacity("canonical output capacity"));
     }
-    crate::parse_02(&document.text)
+    crate::rdf11(dataset)
 }
 
 /// Canonicalize using RDFC-1.0 Appendix A for blank-node hashing and output.
@@ -249,6 +250,6 @@ pub fn canonicalize_quads_appendix_a_with<D: Digest>(
         serialization: NQuadsSerialization::AppendixA,
         ..Default::default()
     };
-    crate::rdfc::canonicalize_quads_with::<D>(&crate::bridge_to_02(dataset)?, &options)
+    crate::rdfc::canonicalize_quads_with::<D>(&crate::rdf11(dataset)?, &options)
         .map_err(|error| CanonError::Canonicalization(error.to_string()))
 }

@@ -15,9 +15,9 @@ dataset hashing, signing, diffing, deduplication, and content-addressing.
 `sparq-canon` is the **opt-in public surface** for this. Add it explicitly; it is
 **not** in sparq's default build (`sparq-core` stays lean, the wasm artifact is
 unchanged unless you pull this in). The RDFC-1.0 algorithm itself is the
-maintained zkp-ld [`rdf-canon`](https://crates.io/crates/rdf-canon) crate;
-`sparq-canon` owns the single oxrdf-0.3 ↔ oxrdf-0.2 canonical-N-Quads bridge and
-exposes a clean API over sparq's term model. `sparq-zk` depends on it.
+zkp-ld [`rdf-canon`](https://crates.io/crates/rdf-canon) crate, vendored with
+sparq's fixes. `sparq-canon` exposes a clean API over sparq's term model.
+`sparq-zk` depends on it.
 
 ## Add the dependency
 
@@ -184,15 +184,16 @@ crate grew — keep a wildcard arm) and has six variants:
   `NestedBlankNode`.
 - `DirectionalLiteral` — an RDF 1.2 directional language-tagged literal
   (`"…"@en--ltr` / `--rtl`) reached a **standard** entry point: RDFC-1.0 is
-  RDF-1.1-only and the oxrdf-0.2 bridge cannot carry a base direction, so the
+  RDF-1.1-only and has no base direction, so the
   standard paths fail closed. The opt-in `rdf12-triple-terms` profile
   canonicalizes directional literals natively.
 - `Canonicalization(String)` — `rdf-canon` rejected the dataset. This includes
   the **HNDQ call-limit guard**: RDFC-1.0 has pathological-input blow-ups, so a
   recursive call exhaustion fails closed. The separate bounded APIs also guard
   permutation work that occurs inside a call.
-- `Bridge(String)` — an internal serialize/parse error (should not occur for
-  well-formed RDFC-1.0-model input; surfaced rather than swallowed).
+- `Bridge(String)` — the input is malformed: text that does not parse, or a quad
+  with an IRI, blank-node label or language tag that N-Quads cannot carry. Only the
+  `*_unchecked` constructors of oxrdf can build such a quad.
 
 ## ⚠️ Opt-in NON-STANDARD RDF 1.2 triple-term profile
 
@@ -361,8 +362,8 @@ cap. Full mode adds rdf-canonize (JS — the independent implementation; its
 shipped `maxWorkFactor=1` guard fail-closes on 18/64 approved evals, so parity
 runs at its raised `maxWorkFactor=3` posture, both postures recorded on the
 poison panel) and the rdf-canon crate driven directly (at the default matching
-pin that column measures this crate's bridge overhead — sparq-canon delegates
-its algorithm to that same crate). Honesty notes + tunables:
+pin that column measures what this crate's fixes and input checks cost —
+sparq-canon vendors that same algorithm). Honesty notes + tunables:
 `bench/canon/README.md`; first-read gap record: `research/gap-canon-2026-07.md`.
 
 ## When NOT to use it
@@ -376,7 +377,7 @@ its algorithm to that same crate). Honesty notes + tunables:
 
 Verified against `sparq-canon` 0.1.6 source. The standard RDFC-1.0 path is
 `rdf-canon` 0.15.3 (W3C-suite validated); `sparq-canon` is the single-sourced
-bridge + public API. The opt-in, off-by-default `rdf12-triple-terms` profile
+public API. The opt-in, off-by-default `rdf12-triple-terms` profile
 (sq-hslb) is a native RDFC-1.0 re-implementation extended to RDF 1.2
 triple terms — **non-standard** (W3C RDFC-1.0 is RDF-1.1-only) — now with a
 `*_with::<D: Digest>` hash-profile sibling on every entry point for SHA-384

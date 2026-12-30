@@ -3,8 +3,8 @@
 #
 # Compares sparq-canon (driven through its PUBLIC API via the canon_bench
 # example) against rdf-canonize (JS, digitalbazaar — the independent reference
-# implementation) and the rdf-canon Rust crate (which sparq-canon itself
-# delegates to — that column measures sparq's bridge overhead, see README) on:
+# implementation) and the rdf-canon Rust crate (whose algorithm sparq-canon
+# vendors — that column measures sparq's fixes and input checks, see README) on:
 #
 #   PHASE A (gate, before ANY timing): byte-identical canonical N-Quads on the
 #           NON-pathological W3C rdf-canon suite fixtures (the vendored

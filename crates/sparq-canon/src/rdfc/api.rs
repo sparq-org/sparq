@@ -8,9 +8,9 @@ use super::{
 };
 use digest::Digest;
 use super::dataset::Dataset;
-use oxrdf02::{
-    BlankNode, BlankNodeRef, GraphName, GraphNameRef, Quad, QuadRef, Subject, SubjectRef,
-    Term, TermRef,
+use oxrdf::{
+    BlankNode, BlankNodeRef, GraphName, GraphNameRef, NamedOrBlankNode, NamedOrBlankNodeRef, Quad,
+    QuadRef, Term, TermRef,
 };
 use sha2::Sha256;
 #[cfg(target_os = "zkvm")]
@@ -97,11 +97,11 @@ fn relabel_quad(
 }
 
 fn relabel_subject(
-    s: SubjectRef,
+    s: NamedOrBlankNodeRef,
     issued_identifiers_map: &HashMap<String, String>,
-) -> Result<Subject, CanonicalizationError> {
+) -> Result<NamedOrBlankNode, CanonicalizationError> {
     match s {
-        SubjectRef::BlankNode(b) => Ok(Subject::BlankNode(relabel_blank_node(
+        NamedOrBlankNodeRef::BlankNode(b) => Ok(NamedOrBlankNode::BlankNode(relabel_blank_node(
             b,
             issued_identifiers_map,
         )?)),
@@ -156,7 +156,7 @@ mod budget_tests {
                 if a != b {
                     quads.push(Quad::new(
                         BlankNode::new(format!("n{a}")).unwrap(),
-                        oxrdf02::NamedNode::new("urn:p").unwrap(),
+                        oxrdf::NamedNode::new("urn:p").unwrap(),
                         BlankNode::new(format!("n{b}")).unwrap(),
                         GraphName::DefaultGraph,
                     ));
@@ -168,7 +168,7 @@ mod budget_tests {
 
     #[test]
     fn pruned_candidates_consume_the_exact_budget() {
-        let quads = crate::parse_02(include_str!(
+        let quads = crate::parse_nquads(include_str!(
             "../../tests/rdf-canon-testdata/rdfc10/test044-in.nq"
         ))
         .unwrap();
@@ -202,13 +202,13 @@ mod budget_tests {
         let quads = vec![
             Quad::new(
                 BlankNode::new("a").unwrap(),
-                oxrdf02::NamedNode::new("urn:p").unwrap(),
+                oxrdf::NamedNode::new("urn:p").unwrap(),
                 BlankNode::new("b").unwrap(),
                 GraphName::DefaultGraph,
             ),
             Quad::new(
                 BlankNode::new("b").unwrap(),
-                oxrdf02::NamedNode::new("urn:p").unwrap(),
+                oxrdf::NamedNode::new("urn:p").unwrap(),
                 BlankNode::new("a").unwrap(),
                 GraphName::DefaultGraph,
             ),

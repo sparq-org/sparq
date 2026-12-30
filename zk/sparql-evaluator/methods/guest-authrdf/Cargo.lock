@@ -1400,20 +1400,8 @@ checksum = "f6e1380a504a8571763f13b8bcad629ff90d0300d47d8a519f3c6c599625840e"
 dependencies = [
  "json-event-parser",
  "oxiri",
- "oxrdf 0.3.3",
+ "oxrdf",
  "ryu-js",
- "thiserror",
-]
-
-[[package]]
-name = "oxrdf"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a04761319ef84de1f59782f189d072cbfc3a9a40c4e8bded8667202fbd35b02a"
-dependencies = [
- "oxilangtag",
- "oxiri",
- "rand 0.8.8",
  "thiserror",
 ]
 
@@ -1441,19 +1429,6 @@ dependencies = [
 
 [[package]]
 name = "oxttl"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d385f1776d7cace455ef6b7c54407838eff902ca897303d06eb12a26f4cf8a0"
-dependencies = [
- "memchr",
- "oxilangtag",
- "oxiri",
- "oxrdf 0.2.4",
- "thiserror",
-]
-
-[[package]]
-name = "oxttl"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f03fd471bd54c23d76631c0a2677aa4bb308d905f6e491ee35dcb0732b7c5c6c"
@@ -1461,7 +1436,7 @@ dependencies = [
  "memchr",
  "oxilangtag",
  "oxiri",
- "oxrdf 0.3.3",
+ "oxrdf",
  "thiserror",
 ]
 
@@ -1657,7 +1632,6 @@ version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
 dependencies = [
- "libc",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
 ]
@@ -2173,10 +2147,8 @@ dependencies = [
  "base16ct",
  "digest 0.10.7",
  "itertools 0.15.0",
- "oxrdf 0.2.4",
- "oxrdf 0.3.3",
- "oxttl 0.1.8",
- "oxttl 0.2.3",
+ "oxrdf",
+ "oxttl",
  "sha2 0.10.9",
  "sparq-core",
  "sparq-jsonld",
@@ -2189,8 +2161,8 @@ version = "0.1.10"
 dependencies = [
  "hashbrown 0.17.1",
  "oxiri",
- "oxrdf 0.3.3",
- "oxttl 0.2.3",
+ "oxrdf",
+ "oxttl",
  "rustc-hash",
  "sparq-spargebra",
 ]
@@ -2201,7 +2173,7 @@ version = "0.1.10"
 dependencies = [
  "md-5",
  "oxiri",
- "oxrdf 0.3.3",
+ "oxrdf",
  "regex",
  "rustc-hash",
  "sha1",
@@ -2228,8 +2200,8 @@ dependencies = [
  "json-event-parser",
  "ml-dsa",
  "oxjsonld",
- "oxrdf 0.3.3",
- "oxttl 0.2.3",
+ "oxrdf",
+ "oxttl",
  "p256",
  "serde",
  "serde_json",
@@ -2247,7 +2219,7 @@ version = "0.4.8"
 dependencies = [
  "oxilangtag",
  "oxiri",
- "oxrdf 0.3.3",
+ "oxrdf",
  "peg",
  "rand 0.9.5",
  "thiserror",
@@ -2258,7 +2230,7 @@ name = "sparq-substrate"
 version = "0.1.10"
 dependencies = [
  "hashbrown 0.17.1",
- "oxrdf 0.3.3",
+ "oxrdf",
  "rustc-hash",
  "smallvec",
  "sparq-core",
@@ -2278,9 +2250,9 @@ dependencies = [
  "hash2curve",
  "hex",
  "hmac 0.13.0",
- "oxrdf 0.3.3",
+ "oxrdf",
  "oxsdatatypes",
- "oxttl 0.2.3",
+ "oxttl",
  "pairing",
  "rand_core 0.6.4",
  "risc0-bigint2",
