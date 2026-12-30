@@ -1204,7 +1204,7 @@ impl Graph {
                 // parallel with a serial fallback on any mis-split — see parse_turtle_parallel.
                 #[cfg(feature = "parallel")]
                 {
-                    return parse_turtle_parallel(input);
+                    return parse_turtle_parallel(input, None);
                 }
                 #[cfg(not(feature = "parallel"))]
                 {
@@ -1253,9 +1253,7 @@ impl Graph {
 
     /// [`parse_to_triples`](Self::parse_to_triples) with a base IRI for resolving the
     /// document's relative IRIs (Turtle / TriG; the line-based formats have no
-    /// relative IRIs and ignore `base`). Parses serially — base-IRI documents are
-    /// typically small (shapes graphs, manifests), so the parallel chunked path is
-    /// not worth its base-rewriting complexity here.
+    /// relative IRIs and ignore `base`).
     pub fn parse_to_triples_with_base(
         text: &str,
         format: &str,
@@ -1309,7 +1307,14 @@ impl Graph {
             // (sq-m2pc) Turtle is gated on its explicit alias set, mirroring
             // `parse_to_triples`; an unknown `format` errors instead of parsing as Turtle.
             _ if is_turtle_format(format) => {
-                triples = parse_turtle(bytes, Some(base), &mut dict)?;
+                #[cfg(feature = "parallel")]
+                {
+                    return parse_turtle_parallel(bytes, Some(base));
+                }
+                #[cfg(not(feature = "parallel"))]
+                {
+                    triples = parse_turtle(bytes, Some(base), &mut dict)?;
+                }
             }
             _ => return Err(unknown_format_err(format)),
         }
@@ -1328,7 +1333,7 @@ impl Graph {
         // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of a JSON-LD processor).
         #[cfg(feature = "jsonld")]
         if is_jsonld_format(format) {
-            return Self::load_dataset_serial(text, format);
+            return Self::load_dataset_serial(text, format, None);
         }
         // (sq-01yr) The N-Quads/TriG dataset aliases — including `nq`/
         // `application/n-quads` (mirroring sq-m2pc) — take the dataset path so their named
@@ -1357,12 +1362,12 @@ impl Graph {
             if matches!(format, "nquads" | "n-quads" | "nq" | "application/n-quads") {
                 Self::load_nquads_parallel(text.as_bytes())
             } else {
-                Self::load_trig_parallel(text.as_bytes())
+                Self::load_trig_parallel(text, None)
             }
         }
         #[cfg(not(feature = "parallel"))]
         {
-            Self::load_dataset_serial(text, format)
+            Self::load_dataset_serial(text, format, None)
         }
     }
 
@@ -1371,21 +1376,28 @@ impl Graph {
     /// [`load_str_with_base`](Self::load_str_with_base), preserving named graphs instead of
     /// folding them. The entry point for base-relative dataset documents addressed by their
     /// location (e.g. the W3C rdf-trig conformance suite, whose expectation files bake in the
-    /// suite's canonical base). Parses serially — base-IRI documents are typically small
-    /// (manifests, test actions), so the parallel chunked path is not worth base-rewriting
-    /// complexity here (mirroring `parse_to_triples_with_base`). The line-based N-Quads format
-    /// has no relative IRIs, so `base` has no effect on it; non-dataset formats defer to
-    /// `load_str_with_base` (named-graph-free).
+    /// suite's canonical base). The line-based N-Quads format has no relative IRIs, so `base` has
+    /// no effect on it; non-dataset formats defer to `load_str_with_base` (named-graph-free).
     pub fn load_dataset_with_base(text: &str, format: &str, base: &str) -> Result<Graph, String> {
         if !is_dataset_format(format) {
             #[cfg(feature = "jsonld")]
             if is_jsonld_format(format) {
-                return Self::load_dataset_serial_base(text, format, Some(base));
+                return Self::load_dataset_serial(text, format, Some(base));
             }
             return Self::load_str_with_base(text, format, base);
         }
+        if !is_trig_format(format) {
+            return Self::load_dataset(text, format);
+        }
         expansion::check(text.as_bytes(), format, Some(base))?;
-        Self::load_dataset_serial_base(text, format, Some(base))
+        #[cfg(feature = "parallel")]
+        {
+            Self::load_trig_parallel(text, Some(base))
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            Self::load_dataset_serial(text, format, Some(base))
+        }
     }
 
     /// (sq-25r3) Serial dataset loader (the correctness reference + the non-`parallel`
@@ -1393,13 +1405,8 @@ impl Graph {
     /// graph, with the default graph as the main graph. Named graphs are emitted in
     /// FIRST-OCCURRENCE document order (deterministic — the old `HashMap` iteration order was not),
     /// so the parallel path can be a byte-identical drop-in.
-    fn load_dataset_serial(text: &str, format: &str) -> Result<Graph, String> {
-        Self::load_dataset_serial_base(text, format, None)
-    }
-
-    /// (sq-tonhr.2) [`load_dataset_serial`] with an optional base IRI — the shared
-    /// body behind the no-base serial loader and [`load_dataset_with_base`].
-    fn load_dataset_serial_base(text: &str, format: &str, base: Option<&str>) -> Result<Graph, String> {
+    /// Relative IRIs are resolved against `base`.
+    fn load_dataset_serial(text: &str, format: &str, base: Option<&str>) -> Result<Graph, String> {
         use oxrdf::GraphName;
         use std::collections::HashMap;
         let bytes = text.as_bytes();
@@ -1576,31 +1583,26 @@ impl Graph {
     /// ([`load_dataset_serial`]) when the document is not safely splittable OR any chunk fails to
     /// re-parse, so the result always equals the serial parse (up to anonymous blank-node ids).
     #[cfg(feature = "parallel")]
-    fn load_trig_parallel(bytes: &[u8]) -> Result<Graph, String> {
-        // Below ~1 statement/thread or on a single thread, chunking is pure overhead — parse
+    fn load_trig_parallel(text: &str, base: Option<&str>) -> Result<Graph, String> {
+        // On a single thread or for a small document, chunking is pure overhead — parse
         // serially. Otherwise aim for ~4 chunks/thread (the Turtle policy), capped by document size.
         let threads = rayon::current_num_threads().max(1);
-        if threads == 1 {
-            return Self::load_dataset_serial(std::str::from_utf8(bytes).map_err(|e| e.to_string())?, "trig");
+        if threads == 1 || text.len() < CHUNK {
+            return Self::load_dataset_serial(text, "trig", base);
         }
-        let target = (threads * 4).min(bytes.len() / 8192 + 1).max(1);
-        Self::load_trig_chunked(bytes, target)
+        let target = (threads * 4).min(text.len() / CHUNK + 1);
+        Self::load_trig_chunked(text, base, target)
     }
 
     /// [`load_trig_parallel`] with an explicit chunk-count `target` — separated so the differential
     /// tests can force small documents to fan out across many chunks (and so the splitter's
     /// per-graph routing + `label { … }` re-wrapping is exercised across genuine chunk boundaries).
     #[cfg(feature = "parallel")]
-    fn load_trig_chunked(bytes: &[u8], target: usize) -> Result<Graph, String> {
+    fn load_trig_chunked(text: &str, base: Option<&str>, target: usize) -> Result<Graph, String> {
         use rayon::prelude::*;
         use std::collections::HashMap;
-        let serial = || {
-            Self::load_dataset_serial(
-                std::str::from_utf8(bytes).map_err(|e| e.to_string())?,
-                "trig",
-            )
-        };
-        let chunks = match trig_chunks(bytes, target) {
+        let serial = || Self::load_dataset_serial(text, "trig", base);
+        let chunks = match trig_chunks(text.as_bytes(), base, target) {
             Some(c) if c.len() > 1 => c,
             // Not safely splittable (or only one chunk): the serial path is the reference anyway.
             _ => return serial(),
@@ -10972,6 +10974,16 @@ fn turtle_group_size(statements: usize, target: usize) -> Option<usize> {
     (statements >= 2).then(|| (statements / target.max(1)).max(1))
 }
 
+/// The base of a document as the first directive of its chunks. `None` if it is not an IRI, which the
+/// serial parser reports.
+#[cfg(feature = "parallel")]
+fn base_directive(base: Option<&str>) -> Option<Vec<u8>> {
+    match base {
+        None => Some(Vec::new()),
+        Some(base) => oxiri::Iri::parse(base).is_ok().then(|| format!("BASE <{base}>\n").into_bytes()),
+    }
+}
+
 /// The most directive text that the chunks of a document may repeat, all together. A document that
 /// alternates directives with statements would repeat it for every statement, so it is read serially.
 #[cfg(feature = "parallel")]
@@ -11027,13 +11039,13 @@ fn replay_limit(bytes: &[u8]) -> usize {
 /// The parallel result therefore equals the serial parse up to anonymous blank-node ids,
 /// which differ run-to-run even between two serial parses.
 #[cfg(feature = "parallel")]
-fn turtle_chunks(bytes: &[u8], target: usize) -> Option<TurtleChunks<'_>> {
+fn turtle_chunks<'a>(bytes: &'a [u8], base: Option<&str>, target: usize) -> Option<TurtleChunks<'a>> {
     let blocks = turtle_blocks(bytes, target)?;
     let statements: usize = blocks.iter().map(|b| b.statements).sum();
     let per = turtle_group_size(statements, target)?;
 
     // Replay directives in document order, including redefinitions and relative bases.
-    let mut directives = Vec::new();
+    let mut directives = base_directive(base)?;
     let mut bodies = Vec::new();
     let mut replayed = 0;
     let mut units = blocks.into_iter().flat_map(|b| b.units).peekable();
@@ -11072,16 +11084,27 @@ fn turtle_chunks(bytes: &[u8], target: usize) -> Option<TurtleChunks<'_>> {
     (*checked == directives.len()).then_some(TurtleChunks { directives, bodies })
 }
 
+/// The least size of the Turtle and TriG chunks that a load aims at, in bytes.
+#[cfg(feature = "parallel")]
+const CHUNK: usize = 8192;
+
+/// Turtle of less than this many bytes is read before other threads could help.
+#[cfg(feature = "parallel")]
+const SERIAL_TURTLE: usize = 8 * CHUNK;
+
 /// Parse Turtle in parallel by statement-boundary chunking (see [`turtle_chunks`]). If the input
 /// is not safely splittable, OR any chunk fails to parse (an over-eager split), it falls back to
 /// the serial parser — so the result always equals a plain serial Turtle parse, up to anonymous
 /// blank-node ids (which differ run-to-run even between two serial parses; labeled blank nodes
 /// and all ground terms are byte-identical).
 #[cfg(feature = "parallel")]
-fn parse_turtle_parallel(input: impl AsRef<[u8]>) -> Result<(Dict, Vec<[Id; 3]>), String> {
+fn parse_turtle_parallel(
+    input: impl AsRef<[u8]>,
+    base: Option<&str>,
+) -> Result<(Dict, Vec<[Id; 3]>), String> {
     let bytes = input.as_ref();
     let threads = rayon::current_num_threads().max(1);
-    if threads == 1 {
+    if threads == 1 || bytes.len() < SERIAL_TURTLE {
         // No parallelism available: chunking is pure overhead (measured ~16% at 1T on the
         // wikidata slice — 1.300 s chunked vs 1.12 s serial) — parse directly.
         // (sq-wrn61) Pre-size the dict table so the intern loop skips the early
@@ -11091,19 +11114,19 @@ fn parse_turtle_parallel(input: impl AsRef<[u8]>) -> Result<(Dict, Vec<[Id; 3]>)
         // little, never wrong). Chunked callers merge into a ShardedDict, so this only
         // applies to the serial branch.
         let mut dict = Dict::with_capacity(estimate_turtle_triples(bytes.len()) / 2);
-        return parse_turtle(bytes, None, &mut dict).map(|t| (dict, t));
+        return parse_turtle(bytes, base, &mut dict).map(|t| (dict, t));
     }
-    let target = (threads * 4).min(bytes.len() / 8192 + 1).max(1);
-    parse_turtle_chunked(input, target)
+    let target = (threads * 4).min(bytes.len() / CHUNK + 1);
+    parse_turtle_chunked(input, base, target)
 }
 
 #[cfg(feature = "parallel")]
-fn turtle_partials(bytes: &[u8], target: usize) -> Option<ChunkPartials> {
+fn turtle_partials(bytes: &[u8], base: Option<&str>, target: usize) -> Option<ChunkPartials> {
     use rayon::prelude::*;
-    if let Some(partials) = turtle_lines::parse_document(bytes, target) {
+    if let Some(partials) = turtle_lines::parse_document(bytes, base, target) {
         return Some(partials);
     }
-    let chunks = turtle_chunks(bytes, target)?;
+    let chunks = turtle_chunks(bytes, base, target)?;
     if chunks.len() < 2 {
         return None;
     }
@@ -11119,12 +11142,13 @@ fn turtle_partials(bytes: &[u8], target: usize) -> Option<ChunkPartials> {
 #[cfg(feature = "parallel")]
 fn parse_turtle_chunked(
     input: impl AsRef<[u8]>,
+    base: Option<&str>,
     target: usize,
 ) -> Result<(Dict, Vec<[Id; 3]>), String> {
     let bytes = input.as_ref();
-    let Some(partials) = turtle_partials(bytes, target) else {
+    let Some(partials) = turtle_partials(bytes, base, target) else {
         let mut dict = Dict::new();
-        return parse_turtle(bytes, None, &mut dict).map(|t| (dict, t));
+        return parse_turtle(bytes, base, &mut dict).map(|t| (dict, t));
     };
     drop(input);
     // (sq-eq26, T4) Consolidate the per-chunk partial dicts through the SHARED
@@ -11228,7 +11252,7 @@ struct TrigStmt {
 /// Two-level only: TriG graph blocks do not nest, so the scanner needs no stack — just a current
 /// graph context (`None` at the top level, `Some(label)` inside one block).
 #[cfg(feature = "parallel")]
-fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
+fn trig_chunks(bytes: &[u8], base: Option<&str>, target: usize) -> Option<Vec<Vec<u8>>> {
     if has_bare_cr(bytes, 0..bytes.len()) {
         return None;
     }
@@ -11346,8 +11370,9 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
 
     // Directive snapshot: the verbatim, in-order bytes of `dirs[..dirs_before]`, joined by `\n` —
     // the exact replay [`turtle_chunks`] uses (correct for redefinitions and relative `@base`).
+    let base = base_directive(base)?;
     let snapshot = |dirs_before: usize| -> Vec<u8> {
-        let mut pre = Vec::new();
+        let mut pre = base.clone();
         for &(s, e) in &dirs[..dirs_before] {
             pre.extend_from_slice(&bytes[s..e]);
             pre.push(b'\n');
@@ -12658,7 +12683,7 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     fn assert_turtle_matches_serial(bytes: &[u8], target: usize) {
-        let (dict, triples) = parse_turtle_chunked(bytes, target).unwrap();
+        let (dict, triples) = parse_turtle_chunked(bytes, None, target).unwrap();
         let mut serial = Dict::new();
         let reference = parse_turtle(bytes, None, &mut serial).unwrap();
         assert_eq!(
@@ -12695,7 +12720,7 @@ mod tests {
         let targets: &[usize] = if cfg!(miri) { &[2, 8] } else { &[2, 3, 4, 8] };
         for &target in targets {
             assert!(turtle_blocks(bytes, target).unwrap().len() > 1);
-            let chunks = turtle_chunks(bytes, target).unwrap();
+            let chunks = turtle_chunks(bytes, None, target).unwrap();
             assert_eq!(chunks.directives.len(), header.len() + change.len());
             let mut actual = (0..chunks.len()).map(|i| chunks.input(i));
             let per = rows.len() / target;
@@ -12763,7 +12788,7 @@ mod tests {
             let cut = newline_chunk_bounds(bytes, 2)[0].1;
             assert!(scan_turtle_block(&bytes[..cut], 0).is_none());
             assert_eq!(turtle_blocks(bytes, 2).unwrap().len(), 1);
-            let chunks = turtle_chunks(bytes, 2).unwrap();
+            let chunks = turtle_chunks(bytes, None, 2).unwrap();
             assert!(chunks.len() > 1);
             if !before.starts_with("PREFIX") {
                 assert!(matches!(chunks.input(0), std::borrow::Cow::Borrowed(_)));
@@ -12782,7 +12807,7 @@ mod tests {
         let bytes = doc.as_bytes();
         assert!(turtle_blocks(bytes, 2).unwrap().len() > 1);
         let expected = parse_turtle(bytes, None, &mut Dict::new()).unwrap_err();
-        assert_eq!(parse_turtle_chunked(bytes, 2).err(), Some(expected));
+        assert_eq!(parse_turtle_chunked(bytes, None, 2).err(), Some(expected));
     }
 
     #[cfg(feature = "parallel")]
@@ -12808,8 +12833,8 @@ mod tests {
             ));
         }
         assert!(cfg!(miri) || ttl.len() > 8192);
-        assert!(turtle_chunks(ttl.as_bytes(), 32).is_some(), "blank-node-free doc should fan out");
-        let (pd, pt) = parse_turtle_parallel(ttl.as_bytes()).unwrap();
+        assert!(turtle_chunks(ttl.as_bytes(), None, 32).is_some(), "blank-node-free doc should fan out");
+        let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), None, 32).unwrap();
         let mut sd = Dict::new();
         let st = parse_turtle(ttl.as_bytes(), None, &mut sd).unwrap();
         assert_eq!(decoded(&pd, &pt), decoded(&sd, &st), "parallel split must equal serial");
@@ -12822,7 +12847,7 @@ mod tests {
             "@prefix : <http://ex/> .\n{}",
             ":a :p [ :q :r ] .\n:x :y ( :i1 :i2 ) .\n_:b :z :w .\n".repeat(miri_n(300))
         );
-        assert!(turtle_chunks(bn.as_bytes(), 32).is_some(), "blank nodes must no longer bail to serial");
+        assert!(turtle_chunks(bn.as_bytes(), None, 32).is_some(), "blank nodes must no longer bail to serial");
     }
 
     /// (sq-98w7z.1) Regression: the parallel Turtle terminator scan must be LINEAR in
@@ -12850,9 +12875,9 @@ mod tests {
         let rows = 20_000usize;
         let ttl: String =
             (0..rows).map(|i| format!("<http://ex/s{}> <http://ex/p> <http://ex/o> .\n", i)).collect();
-        assert!(turtle_chunks(ttl.as_bytes(), 32).is_some(), "quote-free body should fan out");
+        assert!(turtle_chunks(ttl.as_bytes(), None, 32).is_some(), "quote-free body should fan out");
         let t = std::time::Instant::now();
-        let (_d, triples) = parse_turtle_parallel(ttl.as_bytes()).unwrap();
+        let (_d, triples) = parse_turtle_chunked(ttl.as_bytes(), None, 32).unwrap();
         let elapsed = t.elapsed();
         assert_eq!(triples.len(), rows, "every quote-free statement must parse");
         assert!(
@@ -12953,12 +12978,12 @@ mod tests {
     #[test]
     fn parallel_turtle_quoted_triples_match_serial() {
         let differential = |ttl: &str, target: usize, want_fanout: bool| {
-            let chunks = turtle_chunks(ttl.as_bytes(), target);
+            let chunks = turtle_chunks(ttl.as_bytes(), None, target);
             if want_fanout {
                 let c = chunks.expect("quoted-triple doc must fan out, not bail to serial");
                 assert!(c.len() > 1, "doc must split into multiple chunks (boundaries between triple-term statements)");
             }
-            let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), target).unwrap();
+            let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), None, target).unwrap();
             let mut sd = Dict::new();
             let st = parse_turtle(ttl.as_bytes(), None, &mut sd).unwrap();
             assert_eq!(
@@ -13133,9 +13158,9 @@ mod tests {
     #[test]
     fn parallel_turtle_bnodes_match_serial() {
         let differential = |ttl: &str, target: usize| {
-            let chunks = turtle_chunks(ttl.as_bytes(), target).expect("doc must fan out");
+            let chunks = turtle_chunks(ttl.as_bytes(), None, target).expect("doc must fan out");
             assert!(chunks.len() > 1, "doc must split into multiple chunks");
-            let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), target).unwrap();
+            let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), None, target).unwrap();
             let mut sd = Dict::new();
             let st = parse_turtle(ttl.as_bytes(), None, &mut sd).unwrap();
             assert_eq!(
@@ -13232,7 +13257,7 @@ mod tests {
         assert!(cfg!(miri) || ttl.len() > 8192);
 
         let target = 32;
-        let chunks = turtle_chunks(ttl.as_bytes(), target).expect("doc must fan out");
+        let chunks = turtle_chunks(ttl.as_bytes(), None, target).expect("doc must fan out");
         assert!(
             chunks.len() > 1,
             "doc must split into multiple chunks to exercise the merge"
@@ -13249,7 +13274,7 @@ mod tests {
                 rayon::current_num_threads() > 1,
                 "pool must expose the sharded path"
             );
-            parse_turtle_chunked(ttl.as_bytes(), target).unwrap()
+            parse_turtle_chunked(ttl.as_bytes(), None, target).unwrap()
         });
 
         // Serial reference: the single-chunk parser, no sharding.
@@ -13280,12 +13305,12 @@ mod tests {
             let document = |n: usize| -> String {
                 (0..n).map(directive).chain(["<u:s> <u:x> 0 .\n".to_owned()]).collect()
             };
-            assert!(turtle_chunks(document(20).as_bytes(), 4).is_some());
-            assert!(trig_chunks(document(20).as_bytes(), 4).is_some());
+            assert!(turtle_chunks(document(20).as_bytes(), None, 4).is_some());
+            assert!(trig_chunks(document(20).as_bytes(), None, 4).is_some());
             let large = document(n);
             assert!(large.len() > 8192);
-            assert!(turtle_chunks(large.as_bytes(), 4).is_none());
-            assert!(trig_chunks(large.as_bytes(), 4).is_none());
+            assert!(turtle_chunks(large.as_bytes(), None, 4).is_none());
+            assert!(trig_chunks(large.as_bytes(), None, 4).is_none());
             on_two_threads(|| {
                 assert_eq!(Graph::load_str(&large, "turtle").unwrap().len(), n);
                 assert_eq!(Graph::load_dataset(&large, "trig").unwrap().len(), n);
@@ -13314,9 +13339,9 @@ mod tests {
         }
         assert!(cfg!(miri) || clean.len() > 8192);
         // The escaped-`#` doc must still split (no spurious comment-eating of terminators)…
-        assert!(turtle_chunks(clean.as_bytes(), 32).is_some(), "escaped # must not break the split");
+        assert!(turtle_chunks(clean.as_bytes(), None, 32).is_some(), "escaped # must not break the split");
         // …and parse identically to the serial parser.
-        let (pd, pt) = parse_turtle_chunked(clean.as_bytes(), 32).unwrap();
+        let (pd, pt) = parse_turtle_chunked(clean.as_bytes(), None, 32).unwrap();
         let mut sd = Dict::new();
         let st = parse_turtle(clean.as_bytes(), None, &mut sd).unwrap();
         assert_eq!(canon_bnodes(&pd, &pt), canon_bnodes(&sd, &st), "escaped-# chunked parse must equal serial");
@@ -13341,10 +13366,10 @@ mod tests {
         for i in 2 * miri_n(150)..3 * miri_n(150) {
             interspersed.push_str(&format!("<sub{i}> ex:p <rel{i}> .\n"));
         }
-        let chunks = turtle_chunks(interspersed.as_bytes(), 32)
+        let chunks = turtle_chunks(interspersed.as_bytes(), None, 32)
             .expect("T3: interspersed @base no longer forces serial");
         assert!(chunks.len() > 1, "must fan out across the interspersed @base");
-        let (pd, pt) = parse_turtle_chunked(interspersed.as_bytes(), 32).unwrap();
+        let (pd, pt) = parse_turtle_chunked(interspersed.as_bytes(), None, 32).unwrap();
         let mut sd = Dict::new();
         let st = parse_turtle(interspersed.as_bytes(), None, &mut sd).unwrap();
         assert_eq!(
@@ -13363,12 +13388,12 @@ mod tests {
     #[test]
     fn parallel_turtle_interspersed_directives_match_serial() {
         let differential = |ttl: &str, target: usize, expect_fanout: bool| {
-            let chunks = turtle_chunks(ttl.as_bytes(), target);
+            let chunks = turtle_chunks(ttl.as_bytes(), None, target);
             if expect_fanout {
                 let c = chunks.expect("T3: interspersed @-directives must fan out, not bail");
                 assert!(c.len() > 1, "must split into multiple chunks");
             }
-            let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), target).unwrap();
+            let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), None, target).unwrap();
             let mut sd = Dict::new();
             let st = parse_turtle(ttl.as_bytes(), None, &mut sd).unwrap();
             assert_eq!(
@@ -13497,7 +13522,7 @@ mod tests {
             let bounds = newline_chunk_bounds(nq.as_bytes(), target);
             assert!(bounds.len() > 1, "doc must split into multiple ranges (len {})", nq.len());
             let par = Graph::load_nquads_chunked(nq.as_bytes(), target).unwrap();
-            let ser = Graph::load_dataset_serial(nq, "nquads").unwrap();
+            let ser = Graph::load_dataset_serial(nq, "nquads", None).unwrap();
             // Same default-graph length + same named-graph names IN ORDER (the deterministic
             // first-occurrence order both paths now use).
             assert_eq!(par.len(), ser.len(), "default-graph triple count differs");
@@ -13621,11 +13646,11 @@ mod tests {
     #[test]
     fn parallel_trig_matches_serial() {
         let differential = |trig: &str, target: usize| {
-            let chunks = trig_chunks(trig.as_bytes(), target)
+            let chunks = trig_chunks(trig.as_bytes(), None, target)
                 .unwrap_or_else(|| panic!("doc must be splittable (len {})", trig.len()));
             assert!(chunks.len() > 1, "doc must split into multiple chunks (len {})", trig.len());
-            let par = Graph::load_trig_chunked(trig.as_bytes(), target).unwrap();
-            let ser = Graph::load_dataset_serial(trig, "trig").unwrap();
+            let par = Graph::load_trig_chunked(trig, None, target).unwrap();
+            let ser = Graph::load_dataset_serial(trig, "trig", None).unwrap();
             assert_eq!(par.len(), ser.len(), "default-graph triple count differs");
             let par_names: Vec<String> = par.named.iter().map(|(n, _)| n.to_string()).collect();
             let ser_names: Vec<String> = ser.named.iter().map(|(n, _)| n.to_string()).collect();
@@ -13795,12 +13820,12 @@ mod tests {
 
         // Accepted dataset aliases still load through the serial reference.
         for fmt in ["nquads", "n-quads", "nq", "application/n-quads"] {
-            let g = Graph::load_dataset_serial(nq, fmt)
+            let g = Graph::load_dataset_serial(nq, fmt, None)
                 .unwrap_or_else(|e| panic!("alias {fmt:?} must parse as N-Quads, got {e}"));
             assert_eq!(g.named.len() + g.len(), 1, "alias {fmt:?}");
         }
         for fmt in ["trig", "application/trig"] {
-            let g = Graph::load_dataset_serial(trig, fmt)
+            let g = Graph::load_dataset_serial(trig, fmt, None)
                 .unwrap_or_else(|e| panic!("alias {fmt:?} must parse as TriG, got {e}"));
             assert_eq!(g.len(), 1, "alias {fmt:?}");
         }
@@ -13814,7 +13839,7 @@ mod tests {
         // the OPT-IN `rdfxml` feature is built, so the blanket `load_dataset(...).is_err()`
         // assertion no longer holds for it. Handled in the dedicated block after this loop.
         for bogus in ["bogusfmt", "trg", "TriG", ""] {
-            let e = match Graph::load_dataset_serial(trig, bogus) {
+            let e = match Graph::load_dataset_serial(trig, bogus, None) {
                 Err(e) => e,
                 Ok(_) => panic!("unknown format {bogus:?} must error, not fall back to TriG"),
             };
@@ -13832,7 +13857,7 @@ mod tests {
         // built, because RDF/XML carries no named graphs and never reaches a quad-bearing parser.
         for off in ["rdfxml", "rdf-xml", "application/rdf+xml"] {
             assert!(
-                Graph::load_dataset_serial(trig, off).is_err(),
+                Graph::load_dataset_serial(trig, off, None).is_err(),
                 "RDF/XML {off:?} is not a dataset serial format — must error"
             );
         }
@@ -13855,9 +13880,9 @@ mod tests {
         }
         trig.push_str("GRAPH :g1 { _:shared :c :d . }\n");
         assert!(trig.len() > 8192, "one chunk would skip the parallel loader");
-        assert!(trig_chunks(trig.as_bytes(), 2).is_some_and(|chunks| chunks.len() > 1));
+        assert!(trig_chunks(trig.as_bytes(), None, 2).is_some_and(|chunks| chunks.len() > 1));
         let pub_g = on_two_threads(|| Graph::load_dataset(&trig, "trig")).unwrap();
-        let ser = Graph::load_dataset_serial(&trig, "trig").unwrap();
+        let ser = Graph::load_dataset_serial(&trig, "trig", None).unwrap();
         assert_eq!(pub_g.len(), ser.len());
         assert_eq!(pub_g.named.len(), ser.named.len(), "named graph count");
         assert_eq!(canon_dataset(&pub_g), canon_dataset(&ser), "public load_dataset must equal serial");
@@ -13919,7 +13944,7 @@ mod tests {
             "@prefix : <http://ex/> .\n:a :p :b .\nGRAPH :g { :x undef:y :z . }\n:c :d :e .\n",
         ];
         for src in cases {
-            let serial_err = Graph::load_dataset_serial(src, "trig").is_err();
+            let serial_err = Graph::load_dataset_serial(src, "trig", None).is_err();
             let public_err = Graph::load_dataset(src, "trig").is_err();
             assert_eq!(public_err, serial_err, "rejection parity differs for {src:?}");
             assert!(serial_err, "case was expected to be invalid TriG: {src:?}");
@@ -13940,7 +13965,7 @@ mod tests {
         }
         nq.push_str("_:shared <http://ex/c> <http://ex/d> <http://ex/g1> .\n");
         let pub_g = Graph::load_dataset(&nq, "nquads").unwrap();
-        let ser = Graph::load_dataset_serial(&nq, "nquads").unwrap();
+        let ser = Graph::load_dataset_serial(&nq, "nquads", None).unwrap();
         assert_eq!(pub_g.len(), ser.len());
         assert_eq!(pub_g.named.len(), ser.named.len(), "named graph count");
         assert_eq!(canon_dataset(&pub_g), canon_dataset(&ser), "public load_dataset must equal serial");
@@ -14012,7 +14037,7 @@ mod tests {
             // bail then serial), at several fan-out targets.
             for target in [1usize, 2, 8, 32] {
                 assert!(
-                    parse_turtle_chunked(src.as_bytes(), target).is_err(),
+                    parse_turtle_chunked(src.as_bytes(), None, target).is_err(),
                     "case {k} target {target}: parallel path must reject malformed Turtle"
                 );
             }
@@ -14120,10 +14145,16 @@ mod tests {
         }
     }
 
-    /// Chunks must give the graphs or the error of the serial parse. Returns whether the
-    /// scanner accepted the document.
+    /// Chunks must give the graphs or the error of the serial parse, also with a base for the
+    /// document. Returns whether the scanner accepted the document.
     #[cfg(feature = "parallel")]
     fn chunks_match_serial(text: &str, trig: bool, target: usize) -> bool {
+        chunks_match_serial_with(text, Some("http://base/a/b?c"), trig, target);
+        chunks_match_serial_with(text, None, trig, target)
+    }
+
+    #[cfg(feature = "parallel")]
+    fn chunks_match_serial_with(text: &str, base: Option<&str>, trig: bool, target: usize) -> bool {
         // Each parse names anonymous nodes anew. A node too many still adds a triple.
         let label = |term: Term| match term {
             Term::BlankNode(node) if !matches!(node.as_str(), "a" | "b" | "g") => "[]".to_owned(),
@@ -14145,22 +14176,79 @@ mod tests {
                     (decode(&graph), named)
                 })
             };
-            let actual = load(Graph::load_trig_chunked(text.as_bytes(), target));
-            let expected = load(Graph::load_dataset_serial(text, "trig"));
-            assert_eq!(actual, expected, "{target} {text}");
-            return trig_chunks(text.as_bytes(), target).is_some_and(|chunks| chunks.len() > 1);
+            let actual = load(Graph::load_trig_chunked(text, base, target));
+            let expected = load(Graph::load_dataset_serial(text, "trig", base));
+            assert_eq!(actual, expected, "{base:?} {target} {text}");
+            return trig_chunks(text.as_bytes(), base, target).is_some_and(|chunks| chunks.len() > 1);
         }
         let mut dict = Dict::new();
-        let serial = parse_turtle(text.as_bytes(), None, &mut dict).map(|rows| (dict, rows));
+        let serial = parse_turtle(text.as_bytes(), base, &mut dict).map(|rows| (dict, rows));
         let load =
             |parsed: Result<_, String>| parsed.map(|(d, rows)| decode(&Graph::build(d, rows)));
-        let actual = load(parse_turtle_chunked(text.as_bytes(), target));
-        assert_eq!(actual, load(serial), "{target} {text}");
-        turtle_chunks(text.as_bytes(), target).is_some_and(|chunks| chunks.len() > 1)
+        let actual = load(parse_turtle_chunked(text.as_bytes(), base, target));
+        assert_eq!(actual, load(serial), "{base:?} {target} {text}");
+        turtle_chunks(text.as_bytes(), base, target).is_some_and(|chunks| chunks.len() > 1)
     }
 
     #[cfg(feature = "parallel")]
     const SCOPE_HEADER: &str = "@prefix : <http://a/> .\n@prefix x: <http://x/> .\n";
+
+    /// The base of the document holds in every chunk until a directive changes it. The loaders that
+    /// take one split large documents too.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn chunks_start_with_the_base_of_the_document() {
+        // Written into a directive, this would be two of them.
+        let two = "http://a/> PREFIX y: <http://y/";
+        let base = Some("http://base/a/b?c");
+        let row = |i: usize| format!("<s{i}> <../p> <#o{i}>, <?q>, <> .\n");
+        let rows: String = (0..20).map(row).collect();
+        let changes = ["", "@base <x/> .\n", "BASE<../y/>\n", "PREFIX : <n#>\n:s a :c .\n", "BASE <http://other/>\n"];
+        for change in changes {
+            for again in changes {
+                let turtle = format!("{rows}{change}{rows}{again}{rows}");
+                let trig = format!("{rows}{change}<g> {{ {rows} }}\n{again}GRAPH <g> {{ {rows} }}");
+                for target in [2, 7, 64] {
+                    assert!(chunks_match_serial_with(&turtle, base, false, target), "{turtle}");
+                    assert!(chunks_match_serial_with(&trig, base, true, target), "{trig}");
+                }
+                // No chunk is left to the serial parse.
+                let chunks = turtle_chunks(turtle.as_bytes(), base, 7).unwrap();
+                assert!((0..chunks.len()).all(|i| chunks.parse(i).is_ok()), "{turtle}");
+                let chunks = trig_chunks(trig.as_bytes(), base, 7).unwrap();
+                assert!(chunks.iter().all(|chunk| parse_trig_chunk(chunk).is_ok()), "{trig}");
+            }
+        }
+        assert!(turtle_lines::parse_document(rows.as_bytes(), base, 4).is_some());
+
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let large: String = (0..2_000).map(row).collect();
+        assert!(large.len() > SERIAL_TURTLE);
+        let quads = "<http://a/s> <http://a/p> \"o\" <http://a/g> .\n".repeat(2_000);
+        for (text, format, base, error) in [
+            (large.clone(), "turtle", "http://base/", None),
+            (large.clone(), "trig", "http://base/", None),
+            (quads, "nq", "no base", None),
+            (large.clone(), "turtle", "no base", Some("invalid base IRI \"no base\": ")),
+            (large.clone(), "trig", "no base", Some("invalid base IRI \"no base\": ")),
+            (large.clone(), "turtle", two, Some("invalid base IRI ")),
+            (large.clone(), "trig", two, Some("invalid base IRI ")),
+            // Not at the line of a chunk.
+            (format!("{large}<s> p:q 1 ."), "turtle", "http://base/", Some("line 2001 ")),
+            (format!("{large}<s> p:q 1 ."), "trig", "http://base/", Some("line 2001 ")),
+        ] {
+            let loaded = pool.install(|| Graph::load_dataset_with_base(&text, format, base));
+            match (loaded, error) {
+                (Ok(graph), None) => {
+                    let format = if format == "turtle" { "trig" } else { format };
+                    let serial = Graph::load_dataset_serial(&text, format, Some(base));
+                    assert_eq!(canon_dataset(&graph), canon_dataset(&serial.unwrap()));
+                }
+                (Err(actual), Some(expected)) => assert!(actual.contains(expected), "{actual}"),
+                (loaded, _) => panic!("{format} {base} {:?}", loaded.map(|graph| graph.len())),
+            }
+        }
+    }
 
     /// Each of these changed the graph, or was accepted, when only the chunks saw it.
     #[cfg(feature = "parallel")]
@@ -14295,7 +14383,7 @@ mod tests {
         // Without directives the chunks borrow the text.
         for line_end in ["\n", "\r\n"] {
             let text = format!("<urn:s> <urn:p> \"o\".{line_end}").repeat(40);
-            let chunks = turtle_chunks(text.as_bytes(), 8).unwrap();
+            let chunks = turtle_chunks(text.as_bytes(), None, 8).unwrap();
             for i in 0..chunks.len() {
                 assert!(matches!(chunks.input(i), std::borrow::Cow::Borrowed(_)));
                 assert!(chunks.input(i).ends_with(line_end.as_bytes()));
@@ -14469,7 +14557,7 @@ mod tests {
             assert!(next_terminator(joined.as_bytes(), 0).is_none());
             assert!(!is_one_statement(joined.as_bytes()));
             let block = format!("{SCOPE_HEADER}:x :p :o . {{ {change} }}");
-            assert!(trig_chunks(block.as_bytes(), 2).is_none());
+            assert!(trig_chunks(block.as_bytes(), None, 2).is_none());
         }
         assert_eq!(next_sparql_directive_end(b"BASE<version>", 0), Some(13));
     }
@@ -14523,10 +14611,10 @@ mod tests {
                 terms.collect::<Vec<_>>()
             };
             for target in [2, 8] {
-                let (actual, rows) = parse_turtle_chunked(text.as_bytes(), target).unwrap();
+                let (actual, rows) = parse_turtle_chunked(text.as_bytes(), None, target).unwrap();
                 assert_eq!(decode(&actual, &rows), decode(&dict, &expected), "{change:?}");
-                let trig = Graph::load_trig_chunked(text.as_bytes(), target).unwrap();
-                let serial = Graph::load_dataset_serial(&text, "trig").unwrap();
+                let trig = Graph::load_trig_chunked(&text, None, target).unwrap();
+                let serial = Graph::load_dataset_serial(&text, "trig", None).unwrap();
                 assert_eq!(canon_dataset(&trig), canon_dataset(&serial), "{change:?}");
             }
         }

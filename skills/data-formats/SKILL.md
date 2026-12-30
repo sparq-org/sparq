@@ -367,8 +367,7 @@ pub fn load_dataset(text: &str, format: &str) -> Result<Graph, String>
 
 // sq-tonhr.2 — load_dataset with a base IRI for the document's relative
 // IRIs (the DATASET companion to load_str_with_base): named graphs preserved,
-// SERIAL parse (base-relative docs are small — manifests, W3C test actions; the
-// rdf-trig conformance lane drives this). N-Quads has no relative IRIs (base
+// parsed in chunks like load_dataset. N-Quads has no relative IRIs (base
 // ignored); non-dataset formats defer to load_str_with_base.
 pub fn load_dataset_with_base(text: &str, format: &str, base: &str) -> Result<Graph, String>
 

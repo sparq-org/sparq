@@ -164,6 +164,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `parallel` feature, so all default builds load Turtle several times faster on one thread. It
   leaves a document that it does not read exactly as `oxttl` would to `oxttl`, which also reports
   the errors (#2765).
+- **sparq-core:** `load_str_with_base`, `parse_to_triples_with_base` and `load_dataset_with_base` load
+  large Turtle, TriG and N-Quads documents on all threads, as the loaders without a base do (#3075).
 - **sparq-cli:** `--shapes` reads files named `.rdf` and `.owl` as RDF/XML.
 - **sparq-cli:** `dump` exits 2 for an unknown option, and for one without an
   effect on the chosen format. It ignored them.

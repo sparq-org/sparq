@@ -3,9 +3,9 @@
 //! Declining drops the entire partial dictionary, including any earlier rows.
 
 use super::{
-    has_bare_cr, is_sparql_directive_start, parse_turtle_body, scan_turtle_block, skip_ws_comments,
-    turtle_chunk_capacity, turtle_group_size, turtle_unit_end, ChunkPartials, Dict, Id,
-    TurtleParser, TurtleUnit,
+    base_directive, has_bare_cr, is_sparql_directive_start, parse_turtle_body, scan_turtle_block,
+    skip_ws_comments, turtle_chunk_capacity, turtle_group_size, turtle_unit_end, ChunkPartials,
+    Dict, Id, TurtleParser, TurtleUnit,
 };
 use oxrdf::vocab::{rdf, xsd};
 use oxrdf::NamedNodeRef;
@@ -16,11 +16,12 @@ use rustc_hash::FxHashMap;
 /// turtle_blocks, each cut includes its LF. Each group must prove it
 /// ends at a statement boundary with unchanged scope and the predicted
 /// statement count. Otherwise discard all groups and scan the document.
-pub(super) fn parse_document(bytes: &[u8], target: usize) -> Option<ChunkPartials> {
+pub(super) fn parse_document(bytes: &[u8], base: Option<&str>, target: usize) -> Option<ChunkPartials> {
     if target < 2 {
         return None;
     }
-    let (directives, start) = leading_directives(bytes)?;
+    let (leading, start) = leading_directives(bytes)?;
+    let directives = [base_directive(base)?, leading].concat();
     let body = &bytes[start..];
     let counts = count_lines(body)?;
     let lines = counts.iter().sum::<usize>() + usize::from(!body.ends_with(b"\n"));
@@ -466,9 +467,9 @@ mod tests {
                 }
                 let bytes = doc.as_bytes();
                 for target in [2, 3, 8, 19] {
-                    let scanned = turtle_chunks(bytes, target).unwrap();
+                    let scanned = turtle_chunks(bytes, None, target).unwrap();
                     TURTLE_SCANS.set(0);
-                    let partials = turtle_partials(bytes, target).unwrap();
+                    let partials = turtle_partials(bytes, None, target).unwrap();
                     assert_eq!(TURTLE_SCANS.get(), 0);
                     assert_eq!(partials.len(), scanned.len());
                     for (i, (dict, triples)) in partials.into_iter().enumerate() {
@@ -530,7 +531,7 @@ mod tests {
                 let once = IRI_SPLITS.replace(0);
                 assert!(once > 0);
                 TURTLE_SCANS.set(0);
-                let (dict, actual) = parse_turtle_chunked(doc.as_bytes(), 8).unwrap();
+                let (dict, actual) = parse_turtle_chunked(doc.as_bytes(), None, 8).unwrap();
                 assert_eq!(TURTLE_SCANS.get(), 1, "{tail:?}");
                 assert_eq!(IRI_SPLITS.get(), once, "{tail:?}");
                 assert_eq!(actual, expected, "{tail:?}");
@@ -543,10 +544,10 @@ mod tests {
     fn uncertain_lines_restart_with_document_scope() {
         let header = "@prefix : <urn:before:> .\n";
         let rows = ":s :p _:same .\n".repeat(7);
-        assert!(parse_document(b"", 2).is_none());
-        assert!(parse_document(b"<urn:a> a\n<urn:b> .\n<urn:a> a <urn:c> .", 2).is_none());
-        assert!(parse_document(rows.as_bytes(), 1).is_none());
-        assert!(parse_document(b"<urn:a> a <urn:b> .", 2).is_none());
+        assert!(parse_document(b"", None, 2).is_none());
+        assert!(parse_document(b"<urn:a> a\n<urn:b> .\n<urn:a> a <urn:c> .", None, 2).is_none());
+        assert!(parse_document(rows.as_bytes(), None, 1).is_none());
+        assert!(parse_document(b"<urn:a> a <urn:b> .", None, 2).is_none());
         for tail in [
             "PREFIX : <urn:after:>\n:s :p _:same .",
             "@prefix : <urn:after:> .\n:s :p _:same .",
@@ -569,7 +570,7 @@ mod tests {
             let expected = parse_turtle(bytes, None, &mut serial);
             for target in [2, 4, 12] {
                 TURTLE_SCANS.set(0);
-                let actual = parse_turtle_chunked(bytes, target);
+                let actual = parse_turtle_chunked(bytes, None, target);
                 assert_eq!(TURTLE_SCANS.get(), 1, "{tail:?}");
                 match (&expected, actual) {
                     (Ok(rows), Ok((dict, triples))) => {
