@@ -92,52 +92,25 @@ impl State {
                     if self.snapshots_matter() {
                         emit("has the lease", to(Phase::ReadLists(from + 1)));
                     } else {
-                        emit("has the lease", to(Phase::ReadPointer(from + 1)));
+                        emit("has the lease", to(process.begin(from + 1)));
                     }
                 } else if self.lease.0 > from {
                     emit("somebody else has the lease", to(Phase::Off));
                 }
             }
             Phase::ReadLists(epoch) => {
-                let mut next = to(Phase::ReadPointer(epoch));
+                let mut next = to(process.begin(epoch));
                 if rules.lists_after_lease {
                     next.processes[p].pinned = self.listed();
                 }
                 emit("read the key lists", next);
             }
-            Phase::ReadPointer(epoch) => {
-                let pointer = self.pointer;
-                let phase = match process.index {
-                    _ if pointer.from.0 > epoch => Phase::Off,
-                    Some(index)
-                        if index.last.0 >= pointer.from || !rules.own_index_reaches_pointer =>
-                    {
-                        Phase::ReadOwn(epoch, pointer)
-                    }
-                    _ => Phase::Walk(epoch, pointer.from, pointer.image),
-                };
-                emit("read the pointer", to(phase));
-            }
-            Phase::ReadOwn(epoch, pointer) => {
-                let index = process.index.expect("an index");
-                let (place, object) = index.last;
-                let on_the_log = self.log.get(&place) == Some(&object);
-                let next = if on_the_log || !rules.check_own_index {
-                    to(Phase::Walk(epoch, after(place), index.history))
-                } else {
-                    let mut next = to(Phase::Walk(epoch, pointer.from, pointer.image));
-                    next.processes[p].index = None;
-                    next
-                };
-                emit("look for the own index on the log", next);
-            }
-            Phase::Walk(epoch, at, mut history) => match self.log.get(&at) {
+            Phase::ReadPointer(epoch) => emit("load the image", self.load_image(p, epoch)),
+            Phase::Walk(epoch, at) => match self.log.get(&at) {
                 None => {
                     let mut next = self.clone();
-                    if next
-                        .messages
-                        .insert(Message::Create(at, Object::Seal(epoch)))
-                    {
+                    let seal = Message::Create(at, Object::Seal(epoch));
+                    if next.messages.insert(seal) {
                         emit("seal the end", next);
                     }
                 }
@@ -145,59 +118,49 @@ impl State {
                     emit("a higher epoch goes on", to(Phase::Off));
                 }
                 Some(Object::Seal(named)) => {
-                    emit("read a seal", to(Phase::AtSeal(epoch, at, history, *named)));
+                    emit("read a seal", to(Phase::AtSeal(epoch, at, *named)));
                 }
                 Some(object) => {
+                    let mut next = to(Phase::Walk(epoch, after(at)));
+                    let mut index = process.index.expect("an index");
                     if let Object::Entry(entry) = object {
-                        history.push(*entry);
+                        index.history.push(*entry);
                     }
-                    let mut next = to(Phase::Walk(epoch, after(at), history));
-                    next.processes[p].index = Some(Index {
-                        history,
-                        last: (at, *object),
-                    });
+                    index.next = after(at);
+                    next.processes[p].index = Some(index);
                     emit("read the log", next);
                 }
             },
-            Phase::AtSeal(epoch, at, history, named) => {
-                let (look, last) = match named == epoch {
-                    true => (rules.read_pointer_at_the_end, true),
-                    false => (rules.read_pointer_at_seals, false),
+            Phase::AtSeal(epoch, at, named) => {
+                let look = match named == epoch {
+                    true => rules.read_pointer_at_the_end,
+                    false => rules.read_pointer_at_seals,
                 };
                 if look && self.pointer.from > at {
                     emit(
                         "the pointer has moved past the seal",
-                        to(Phase::ReadPointer(epoch)),
+                        self.load_image(p, epoch),
                     );
-                } else if last {
-                    let mut next = to(Phase::Starting {
-                        epoch,
-                        pointer: self.pointer.version,
-                        history,
-                    });
-                    next.messages
-                        .insert(Message::Create((epoch, 0), Object::Start));
+                } else if named == epoch {
+                    let start = (epoch, at.1);
+                    let mut next = to(Phase::Starting(start, self.pointer.version));
+                    next.messages.insert(Message::Create(start, Object::Start));
                     emit("start a stream", next);
                 } else {
-                    emit(
-                        "follow the seal",
-                        to(Phase::Walk(epoch, (named, 0), history)),
-                    );
+                    let mut next = to(Phase::Walk(epoch, (named, at.1)));
+                    let index = next.processes[p].index.as_mut().expect("an index");
+                    index.next = (named, at.1);
+                    emit("follow the seal", next);
                 }
             }
-            Phase::Starting {
-                epoch,
-                pointer,
-                history,
-            } => match self.log.get(&(epoch, 0)) {
+            Phase::Starting(start, pointer) => match self.log.get(&start) {
                 None => {}
                 Some(Object::Start) => {
-                    let writer = Writer::new(epoch, history, pointer, process.pinned);
+                    let mut index = process.index.expect("an index");
+                    index.next = after(start);
+                    let writer = Writer::new(index, pointer, process.pinned);
                     let mut next = to(Phase::Writing(writer));
-                    next.processes[p].index = Some(Index {
-                        history,
-                        last: ((epoch, 0), Object::Start),
-                    });
+                    next.processes[p].index = Some(index);
                     emit("is the writer", next);
                 }
                 Some(_) => emit("the own stream has ended", to(Phase::Off)),
@@ -206,7 +169,23 @@ impl State {
         }
     }
 
-    pub fn write(
+    /// Replace the index of the process `p` by the newest image.
+    fn load_image(&self, p: usize, epoch: Epoch) -> Self {
+        let mut next = self.clone();
+        let pointer = self.pointer;
+        if pointer.from.0 > epoch {
+            next.processes[p].phase = Phase::Off;
+        } else {
+            next.processes[p].phase = Phase::Walk(epoch, pointer.from);
+            next.processes[p].index = Some(Index {
+                history: pointer.image,
+                next: pointer.from,
+            });
+        }
+        next
+    }
+
+    fn write(
         &self,
         p: usize,
         writer: Writer,
@@ -225,19 +204,21 @@ impl State {
             next.processes[p].phase = Phase::Off;
             next
         };
-        let owns = self.lease.0 == writer.epoch;
-        let slot = (writer.epoch, writer.next);
+        let slot = writer.index.next;
+        let owns = self.lease.0 == slot.0;
 
         // One entry at a time.
         if let Some(entry) = writer.pending {
             match self.log.get(&slot) {
                 None if rules.confirm_stored => {}
                 None | Some(Object::Entry(_)) => {
+                    let mut index = writer.index;
+                    index.push(entry);
                     let mut next = with(&|w| {
-                        w.history.push(entry);
-                        w.next += 1;
+                        w.index = index;
                         w.pending = None;
                     });
+                    next.processes[p].index = Some(index);
                     next.confirmed |= 1 << entry;
                     emit("confirm a write", next);
                 }
@@ -247,13 +228,11 @@ impl State {
             let mut send = |what, entry: u8, mut next: State| {
                 next.messages
                     .insert(Message::Create(slot, Object::Entry(entry)));
-                // The own journal does not wait for the log.
-                let mut history = writer.history;
-                history.push(entry);
-                next.processes[p].index = Some(Index {
-                    history,
-                    last: (slot, Object::Entry(entry)),
-                });
+                if !rules.log_before_journal {
+                    let mut index = writer.index;
+                    index.push(entry);
+                    next.processes[p].index = Some(index);
+                }
                 emit(what, next);
             };
             if self.left.writes > 0 {
@@ -263,7 +242,7 @@ impl State {
                 next.left.writes -= 1;
                 send("write", entry, next);
             }
-            let bodies = writer.history.bodies();
+            let bodies = writer.index.history.bodies();
             if self.left.removals > 0 && bodies != 0 {
                 let entry = REMOVE + bodies.trailing_zeros() as u8;
                 let mut next = with(&|w| w.pending = Some(entry));
@@ -289,7 +268,7 @@ impl State {
             None if self.left.moves > 0 && slot > self.pointer.from => {
                 let pointer = Pointer {
                     version: self.left.moves,
-                    image: writer.history,
+                    image: writer.index.history,
                     from: slot,
                 };
                 let mut next = with(&|w| w.moving = Some(pointer));
@@ -317,7 +296,7 @@ impl State {
                         w.call = None;
                         w.early_check = false;
                     });
-                    if confirmed & !writer.history.set() != 0 {
+                    if confirmed & !writer.index.history.set() != 0 {
                         next.broken = Some("an answered position lacks a confirmed write");
                     }
                     emit("answer the call", next);
@@ -327,7 +306,7 @@ impl State {
             }
         }
 
-        let bodies = writer.history.bodies();
+        let bodies = writer.index.history.bodies();
         match writer.snapshot {
             None if self.left.snapshots > 0 && bodies != 0 => {
                 let mut next = with(&|w| {
@@ -358,7 +337,7 @@ impl State {
             _ => {}
         }
 
-        let mut removed = writer.history.set() >> REMOVE;
+        let mut removed = writer.index.history.set() >> REMOVE;
         if let (Some(entry), false) = (writer.pending, rules.delete_after_removal) {
             removed |= 1 << entry >> REMOVE;
         }
@@ -380,7 +359,7 @@ impl Follower {
                     self.history = state.pointer.image;
                     self.at = state.pointer.from;
                 }
-                Some(epoch) => self.at = (epoch, 0),
+                Some(epoch) => self.at.0 = epoch,
                 None => {}
             }
             return Some(self);
@@ -392,7 +371,7 @@ impl Follower {
             Some(Object::Seal(epoch)) if rules.follower_reads_pointer => {
                 self.seen = Some(Some(*epoch));
             }
-            Some(Object::Seal(epoch)) => self.at = (*epoch, 0),
+            Some(Object::Seal(epoch)) => self.at.0 = *epoch,
             Some(Object::Start) => self.at = after(self.at),
             Some(Object::Entry(entry)) => {
                 self.history.push(*entry);
