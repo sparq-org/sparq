@@ -90,9 +90,11 @@ limit, which counts both as they are read. A single listing is read whole before
 
 `SparqlLimits::barrier_budget` bounds waiting for in-flight changes to drain
 and enumeration, authorization and reads under the barrier together. It defaults
-to 500 ms in LWS mode, which requires one. Solid mode has no default: a barrier ends when the
-view is collected or the request deadline passes, because a large storage takes longer to
-collect than any short budget, and changes wait for it meanwhile. `SparqlLimits::with_env` reads
+to 500 ms in both modes. Collecting the view of a large storage can take longer, so a query that
+changes keep overlapping can end in `503` there; raise the budget to give it more time. An
+embedder of the Solid mode may set `None`: a barrier then ends when the view is collected or the
+request deadline passes, and every change waits for it meanwhile. LWS mode refuses `None`.
+`SparqlLimits::with_env` reads
 `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` as positive integer
 milliseconds; an empty value means unset. The value must be shorter than the
 existing mutation admission wait of two seconds, for both environment and
@@ -120,7 +122,7 @@ resolves its private record before publication and contributes no data graph.
 | `max_resources` | `SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES` | 10000 | none | `507` |
 | `max_bytes` | `SOLID_SERVER_LWS_SPARQL_MAX_BYTES` | 64 MiB | none | `413` |
 | `max_working_bytes` | `SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES` | 16 GiB, for the view only | 16 GiB, for the view only | `413` |
-| `barrier_budget` | `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` | 500 ms | none | `503` |
+| `barrier_budget` | `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` | 500 ms | 500 ms | `503` |
 | `timeout` | `SOLID_SERVER_REQUEST_TIMEOUT_SECS` | 30 s | 30 s | `504` |
 
 `SparqlLimits::default()` holds the Solid defaults and `SparqlLimits::lws()` the LWS ones;
@@ -163,4 +165,4 @@ admission limit. Expiry returns `504`.
 
 The server binary applies the environment in both modes; the `SOLID_SERVER_LWS_` names are
 shared. The WebAssembly build has neither a clock nor an environment: its `/sparql` keeps the
-default bound on collecting the view, and its evaluation has no limit.
+default bound on collecting the view, and neither a barrier nor its evaluation has a time limit.

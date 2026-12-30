@@ -617,12 +617,29 @@ fn for_runs(
 }
 
 /// Sort the rows or select the first `limit` in order. Leave expressions that can return
-/// a boolean or a different value on each call to the general evaluator.
+/// a boolean or a different value on each call to the general evaluator. Each row counts as
+/// `cost` rows while a computed key is made.
 pub(super) fn try_order_ids(
     graph: &Graph,
     local: &LocalVocab,
     b: &mut Bindings,
     order: &[(bool, CompiledExpr)],
+    cost: usize,
+    limit: Option<usize>,
+) -> Result<bool, String> {
+    // The computed keys end with the sort, or with the attempt.
+    let held = local.strings.mark();
+    let sorted = order_ids(graph, local, b, order, cost, limit);
+    local.strings.reset(held);
+    sorted
+}
+
+fn order_ids(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &mut Bindings,
+    order: &[(bool, CompiledExpr)],
+    cost: usize,
     limit: Option<usize>,
 ) -> Result<bool, String> {
     let n = b.rows.len();
@@ -670,7 +687,7 @@ pub(super) fn try_order_ids(
             let source = match e {
                 CompiledExpr::Var(Some(col)) => Source::Stored(*col),
                 e => {
-                    let Some(values) = evaluate_column(graph, local, b, e, &mut bytes)? else {
+                    let Some(values) = evaluate_column(graph, local, b, e, cost, &mut bytes)? else {
                         return Ok(None);
                     };
                     Source::Computed(values)
@@ -734,22 +751,24 @@ fn evaluate_column<'a>(
     local: &LocalVocab,
     b: &Bindings,
     e: &'a CompiledExpr,
+    cost: usize,
     bytes: &mut Option<usize>,
 ) -> Result<Option<Vec<Computed<'a>>>, String> {
     let eval = |row: &Row| eval_computed(graph, local, b, row, e);
     let mut values = Vec::with_capacity(b.rows.len());
-    let taken = computed::evaluate(&b.rows, eval, bytes, |value, live| {
+    let taken = computed::evaluate(&b.rows, cost, eval, &local.strings, bytes, |value, live| {
         // A later column might never see this row during the sort, even if it has no key.
         match &value {
-            Computed::Value(Value::Bool(_)) => return false,
-            Computed::Value(Value::Term(t)) if !term_has_key(t) => return false,
+            Computed::Value(Value::Bool(_)) => return Ok(false),
+            Computed::Value(Value::Term(t)) if !term_has_key(t) => return Ok(false),
             _ => {}
         }
         if let Some(bytes) = live {
             *bytes = bytes.saturating_add(value.heap_bytes());
         }
+        local.strings.hold_bytes(value.counted_bytes())?;
         values.push(value);
-        true
+        Ok(true)
     })?;
     Ok(taken.then_some(values))
 }
@@ -805,7 +824,7 @@ fn a_computed_boolean_or_triple_cannot_be_hidden_in_a_later_key() {
         vec![Row::from_slice(&[NO_ID]); 300],
     );
     let read = |b: &Bindings, e| {
-        evaluate_column(&graph, &local, b, &e, &mut None)
+        evaluate_column(&graph, &local, b, &e, 1, &mut None)
             .unwrap()
             .is_some()
     };

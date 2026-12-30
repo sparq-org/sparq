@@ -4,14 +4,20 @@
 //! under `sh:not`, which no report shows.
 //! Without `query-budget` the handle is empty and each check compiles away.
 
+use crate::report::ValidationResult;
+use oxrdf::Term;
 use sparq_core::Graph;
 use sparq_engine::{PreparedQuery, QueryResult};
 
 #[cfg(feature = "query-budget")]
 use {
+    crate::path::Path,
     sparq_engine::QueryBudget,
     std::cell::RefCell,
-    std::sync::{atomic::Ordering, Arc, OnceLock},
+    std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, OnceLock,
+    },
 };
 
 #[cfg(feature = "query-budget")]
@@ -19,6 +25,8 @@ struct Active {
     budget: QueryBudget,
     /// Why validation stopped. Once set, its results are incomplete.
     stopped: OnceLock<&'static str>,
+    /// The bytes of long texts in results so far.
+    texts: AtomicUsize,
 }
 
 #[cfg(feature = "query-budget")]
@@ -71,11 +79,15 @@ pub(crate) fn with_budget<T>(
     let active = Arc::new(Active {
         budget,
         stopped: OnceLock::new(),
+        texts: AtomicUsize::new(0),
     });
     let limits = Limits {
         active: Some(active.clone()),
     };
     let result = limits.scope(|| active.run(run));
+    if let Some(parent) = &outer {
+        parent.add_bytes(active.texts.load(Ordering::Relaxed));
+    }
     if let (Some(parent), Some(reason)) = (outer, active.stopped.get()) {
         // A tighter local cap can fail a preview without failing validation.
         // Each scope polls its own clock and cancellation flag on return.
@@ -136,6 +148,41 @@ impl Limits {
         false
     }
 
+    /// Counts the long texts of a new result against the byte cap: each result has a copy of
+    /// its messages, path and value.
+    pub(crate) fn counted(&self, result: ValidationResult) -> ValidationResult {
+        #[cfg(feature = "query-budget")]
+        if let Some(active) = &self.active {
+            let terms = [&result.focus_node, &result.source_shape].into_iter();
+            let terms = terms.chain(&result.value).chain(&result.messages);
+            let path = result.path.as_ref().map_or(0, Path::text_len);
+            active.add_text(terms, path + result.default_message.len());
+        }
+        result
+    }
+
+    /// Counts the long ones of `terms`, and `other` bytes if they are many, like
+    /// [`Self::counted`]. `false` once validation stopped.
+    pub(crate) fn count<'t>(&self, terms: impl IntoIterator<Item = &'t Term>, other: usize) -> bool {
+        #[cfg(feature = "query-budget")]
+        if let Some(active) = &self.active {
+            active.add_text(terms, other);
+            return active.stopped.get().is_none();
+        }
+        let _ = (terms, other);
+        true
+    }
+
+    /// Whether one text of a result may have `bytes`. If not, validation stops.
+    pub(crate) fn fits(&self, bytes: usize) -> bool {
+        #[cfg(feature = "query-budget")]
+        if let Some(active) = &self.active {
+            return active.fits(bytes);
+        }
+        let _ = bytes;
+        true
+    }
+
     pub(crate) fn query(&self, data: &Graph, query: &PreparedQuery) -> Result<QueryResult, String> {
         #[cfg(feature = "query-budget")]
         if let Some(active) = &self.active {
@@ -156,13 +203,13 @@ impl Limits {
     pub(crate) fn construct(
         &self,
         data: &Graph,
-        query: &str,
+        query: &PreparedQuery,
     ) -> Result<Vec<oxrdf::Triple>, String> {
         #[cfg(feature = "query-budget")]
         if let Some(active) = &self.active {
-            return active.run(|b| sparq_engine::construct_with_budget(data, query, b));
+            return active.run(|b| sparq_engine::construct_prepared_with_budget(data, query, b));
         }
-        sparq_engine::construct(data, query)
+        sparq_engine::construct_prepared(data, query)
     }
 }
 
@@ -172,6 +219,24 @@ impl Active {
     const BYTES: &'static str = "query budget exceeded (max-bytes)";
     const TIMEOUT: &'static str = "query budget exceeded (timeout)";
     const CANCELLED: &'static str = "query budget exceeded (cancelled)";
+
+    fn fits(&self, bytes: usize) -> bool {
+        let fits = self.budget.max_bytes.is_none_or(|max| bytes <= max);
+        if !fits {
+            let _ = self.stopped.set(Self::BYTES);
+        }
+        fits
+    }
+
+    fn add_text<'t>(&self, terms: impl IntoIterator<Item = &'t Term>, other: usize) {
+        let terms = terms.into_iter().map(crate::expansion::long_text).sum::<usize>();
+        self.add_bytes(terms + if other > crate::expansion::LONG_TEXT { other } else { 0 });
+    }
+
+    fn add_bytes(&self, bytes: usize) {
+        let before = self.texts.fetch_add(bytes, Ordering::Relaxed);
+        self.fits(before.saturating_add(bytes));
+    }
 
     fn poll(&self, results: usize) -> bool {
         if self.stopped.get().is_some() {
@@ -325,6 +390,59 @@ mod tests {
             assert!(Limits::current().stopped(0));
         });
         assert_eq!(result.unwrap_err(), "query budget exceeded (max-rows)");
+    }
+
+    #[test]
+    fn long_texts_in_results_count_against_the_byte_cap() {
+        let long = "x".repeat(10_000);
+        let mut data = String::from("@prefix ex: <http://ex.org/> . ");
+        for i in 0..100 {
+            data += &format!("ex:n{i} a ex:T ; ex:p ex:v{i} . ");
+        }
+        let data = Graph::load_str(&data, "turtle").unwrap();
+        let select = "sh:select 'SELECT $this ?value WHERE { $this <http://ex.org/p> ?value }'";
+        let slots = "{?value}".repeat(1_000);
+        for (constraint, bytes) in [
+            (format!("sh:class ex:U ; sh:message '{long}'"), 1_000_000),
+            (format!("sh:sparql [ sh:message '{long}' ; {select} ]"), 1_000_000),
+            (format!("sh:sparql [ {select} ] ; sh:message '{long}'"), 1_000_000),
+            (format!("sh:sparql [ sh:message '{slots}' ; {select} ]"), 1_600_000),
+            (format!("sh:property [ sh:path ex:{long} ; sh:minCount 1 ]"), 1_000_000),
+            (format!("sh:hasValue '{long}'"), 1_000_000),
+        ] {
+            let shapes = format!("{TTL} ex:S sh:targetClass ex:T ; {constraint} .");
+            let shapes = Graph::load_str(&shapes, "turtle").unwrap();
+            let run = |max_bytes| {
+                let budget = QueryBudget { max_bytes: Some(max_bytes), ..QueryBudget::default() };
+                with_query_budget(budget, |_| crate::validate(&data, &shapes).results.len())
+            };
+            assert_eq!(run(bytes * 5), Ok(100), "{constraint}");
+            let stopped = run(bytes / 2);
+            assert_eq!(stopped, Err("query budget exceeded (max-bytes)".into()), "{constraint}");
+        }
+        // One result with a text that the cap doesn't allow.
+        let shapes = format!("{TTL} ex:S sh:targetNode ex:n1 ; sh:sparql [ sh:message '{slots}' ; {select} ] .");
+        let shapes = Graph::load_str(&shapes, "turtle").unwrap();
+        let budget = QueryBudget { max_bytes: Some(9_000), ..QueryBudget::default() };
+        assert!(with_query_budget(budget, |_| crate::validate(&data, &shapes)).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parsing_shapes_stops_at_the_deadline() {
+        let shapes = format!("{TTL} ex:S sh:targetNode ex:n1 ; sh:class ex:U .");
+        let shapes = Graph::load_str(&shapes, "turtle").unwrap();
+        let budget = QueryBudget {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(20)),
+            ..QueryBudget::default()
+        };
+        let mut parsed = 1;
+        let result = with_query_budget(budget, |_| {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            parsed = ShapesModel::parse(&shapes).shapes[0].components.len();
+        });
+        assert!(result.is_err());
+        assert_eq!(parsed, 0);
     }
 
     /// Runs `f` with a cap of ten results over many focus nodes that each give one.
