@@ -340,13 +340,14 @@ impl TermDefinition {
     /// comparison the spec uses to decide whether a redefinition of a protected term is a
     /// no-op (allowed) or a `protected term redefinition` error.
     ///
-    /// The order of the keys in a scoped context means nothing, and its base URL matters only if
-    /// it loads another context: two published contexts can state the same term in their own files.
+    /// The order of the keys in a scoped context and of the items of a `@container` means nothing.
+    /// The base URL matters only for the relative URL of a context to load: two published contexts
+    /// can state the same term in their own files.
     pub(crate) fn same_except_protected(&self, other: &TermDefinition) -> bool {
         let same_context = match (&self.context, &other.context) {
             (Some(a), Some(b)) => {
-                a.json.same_value(&b.json)
-                    && (self.base_url == other.base_url || !loads_a_context(&a.json, true))
+                same_local_context(&a.json, &b.json)
+                    && (self.base_url == other.base_url || !loads_a_relative_context(&a.json, true))
             }
             (a, b) => a.is_none() && b.is_none(),
         };
@@ -354,20 +355,53 @@ impl TermDefinition {
             protected: false,
             context: None,
             base_url: None,
+            container: sorted(definition.container.clone()),
             ..definition.clone()
         };
         same_context && rest(self) == rest(other)
     }
 }
 
-/// Whether a local context, or a value inside one, names another context by URL.
-fn loads_a_context(value: &Json, is_context: bool) -> bool {
+/// The items of a `@container`, which is a set.
+fn sorted(mut container: Vec<String>) -> Vec<String> {
+    container.sort_unstable();
+    container
+}
+
+/// Whether two local contexts, or values inside them, are equal except for the order of the
+/// object members and of the items of a `@container`.
+fn same_local_context(a: &Json, b: &Json) -> bool {
+    match (a, b) {
+        (Json::Arr(a), Json::Arr(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_local_context(a, b))
+        }
+        (Json::Obj(a), Json::Obj(b)) => {
+            let by_key = |members: &[(String, Json)]| {
+                let mut order: Vec<usize> = (0..members.len()).collect();
+                order.sort_by(|&i, &j| members[i].0.cmp(&members[j].0));
+                order
+            };
+            a.len() == b.len()
+                && by_key(a).into_iter().zip(by_key(b)).all(|(i, j)| {
+                    let ((key, a), (other, b)) = (&a[i], &b[j]);
+                    let container = |value| process::normalize_container(value).map(sorted);
+                    key == other
+                        && (same_local_context(a, b)
+                            || key == "@container" && container(a) == container(b))
+                })
+        }
+        _ => a == b,
+    }
+}
+
+/// Whether a local context, or a value inside one, names another context by a relative URL.
+fn loads_a_relative_context(value: &Json, is_context: bool) -> bool {
     match value {
-        Json::Str(_) => is_context,
-        Json::Arr(items) => items.iter().any(|item| loads_a_context(item, is_context)),
-        Json::Obj(members) => members
-            .iter()
-            .any(|(key, value)| loads_a_context(value, key == "@context" || key == "@import")),
+        Json::Str(url) => is_context && !iri::is_absolute_iri(url),
+        Json::Arr(items) => items.iter().any(|item| loads_a_relative_context(item, is_context)),
+        Json::Obj(members) => members.iter().any(|(key, value)| {
+            loads_a_relative_context(value, key == "@context" || key == "@import")
+        }),
         Json::Raw(_) => false,
     }
 }

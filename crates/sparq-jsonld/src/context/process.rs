@@ -1017,7 +1017,7 @@ fn finish_definition(
 
 /// Normalises an `@container` value (a string or array of strings) to a list of keywords,
 /// or `None` if it is not a string / string-array.
-fn normalize_container(c: &Json) -> Option<Vec<String>> {
+pub(super) fn normalize_container(c: &Json) -> Option<Vec<String>> {
     match c {
         Json::Str(s) => Some(vec![s.clone()]),
         Json::Arr(items) => {
