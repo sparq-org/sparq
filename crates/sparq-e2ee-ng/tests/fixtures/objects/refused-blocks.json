@@ -1,0 +1,123 @@
+{
+  "id": "objects/refused-blocks",
+  "requirements": ["CORE-3", "CORE-6"],
+  "why": "A block of each object does not open, although its parent names the octets that are here, so no other block can take its place. The receiver derives the key and the associated data from what it expects. In the case of the commitment to another key the tag matches: only the comparison of the commitment finds it.",
+  "epochs": {
+    "e0": {"epoch": 0, "publishers": ["alice"]},
+    "e1": {"epoch": 1, "publishers": ["alice"]}
+  },
+  "cases": {
+    "another ciphertext": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "changed": "ciphertext"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "another nonce": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "changed": "nonce"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "another commitment": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "changed": "commitment"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "a commitment to another key": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "commitsTo": "another key"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "a root with a commitment to another key": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"], "commitsTo": "another key"},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "a root under another read secret": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"], "sealedFor": {"readSecret": "another"}},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "a leaf under another read secret": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "sealedFor": {"readSecret": "another"}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "sealed for another repository": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "sealedFor": {"repository": "another"}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "sealed for another branch": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "sealedFor": {"branch": "another"}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "sealed for another epoch": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "sealedFor": {"epoch": "e1"}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "sealed as another kind": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "sealedFor": {"kind": "snapshot"}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "sealed as a part of another object": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "sealedFor": {"object": "another"}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "sealed for another position": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "sealedFor": {"position": 2}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "sealed for another number of blocks": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "sealedFor": {"count": 4}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    }
+  }
+}

@@ -50,6 +50,8 @@ mod crash;
 mod journal_tests;
 #[cfg(all(test, feature = "mmap"))]
 mod swap_tests;
+#[doc(hidden)]
+pub mod expansion;
 #[cfg(feature = "mmap")]
 pub mod extsort;
 // (sq-7d3dj.18) Prefix-memoized IRI-validation fast path in FRONT of the full
@@ -70,6 +72,7 @@ mod load_file;
 pub mod meter;
 mod metered;
 mod named_index;
+mod nesting;
 #[cfg(test)]
 mod named_index_tests;
 #[cfg(test)]
@@ -1134,6 +1137,7 @@ impl Graph {
         let mut dict = Dict::new();
         let mut triples: Vec<[Id; 3]> = Vec::new();
         let bytes = input.as_ref();
+        expansion::check(bytes, format, None)?;
 
         macro_rules! push_triple {
             ($s:expr, $p:expr, $o:expr) => {{
@@ -1161,12 +1165,14 @@ impl Graph {
                 triples = nt::parse_chunk(bytes, &mut dict)?;
             }
             "nquads" | "n-quads" | "nq" | "application/n-quads" => {
+                nesting::check(bytes)?;
                 for q in NQuadsParser::new().for_slice(bytes) {
                     let q = q.map_err(|e| e.to_string())?;
                     push_triple!(&q.subject, &q.predicate, &q.object);
                 }
             }
             "trig" | "application/trig" => {
+                nesting::check(bytes)?;
                 for q in TriGParser::new().for_slice(bytes) {
                     let q = q.map_err(|e| e.to_string())?;
                     push_triple!(&q.subject, &q.predicate, &q.object);
@@ -1212,6 +1218,7 @@ impl Graph {
                 }
                 #[cfg(all(not(feature = "parallel"), not(feature = "native-ttl")))]
                 {
+                    nesting::check(bytes)?;
                     for t in TurtleParser::new().for_slice(bytes) {
                         let t = t.map_err(|e| e.to_string())?;
                         push_triple!(&t.subject, &t.predicate, &t.object);
@@ -1271,6 +1278,7 @@ impl Graph {
         let mut dict = Dict::new();
         let mut triples: Vec<[Id; 3]> = Vec::new();
         let bytes = text.as_bytes();
+        expansion::check(bytes, format, Some(base))?;
 
         macro_rules! push_triple {
             ($s:expr, $p:expr, $o:expr) => {{
@@ -1286,6 +1294,7 @@ impl Graph {
                 return Self::parse_to_triples(text, format);
             }
             "trig" | "application/trig" => {
+                nesting::check(bytes)?;
                 let parser = TriGParser::new()
                     .with_base_iri(base)
                     .map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
@@ -1327,6 +1336,7 @@ impl Graph {
                 }
                 #[cfg(not(feature = "native-ttl"))]
                 {
+                    nesting::check(bytes)?;
                     let parser = TurtleParser::new()
                         .with_base_iri(base)
                         .map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
@@ -1362,6 +1372,7 @@ impl Graph {
         if !is_dataset_format(format) {
             return Self::load_str(text, format);
         }
+        expansion::check(text.as_bytes(), format, None)?;
         // (sq-25r3) N-Quads is newline-delimited, so a byte-range chunk-parallel parse
         // is correct: the quad's 4th (graph) field just routes its triple to a per-graph bucket,
         // and each graph's buckets merge through the SAME dataset-scoped sharded/serial dict merge
@@ -1408,6 +1419,7 @@ impl Graph {
             }
             return Self::load_str_with_base(text, format, base);
         }
+        expansion::check(text.as_bytes(), format, Some(base))?;
         Self::load_dataset_serial_base(text, format, Some(base))
     }
 
@@ -1431,9 +1443,10 @@ impl Graph {
         let mut groups: Vec<(Option<Term>, Vec<[Term; 3]>)> = Vec::new();
         let mut index: HashMap<Option<Term>, usize> = HashMap::new();
         macro_rules! group {
-            ($parser:expr) => {
+            ($parser:expr) => {{
+                nesting::check(bytes)?;
                 group!(@ $parser.for_slice(bytes).map(|q| q.map_err(|e| e.to_string())))
-            };
+            }};
             (@ $quads:expr) => {
                 for q in $quads {
                     let q = q?;
@@ -2186,19 +2199,19 @@ impl Graph {
 
         match format {
             "nquads" | "n-quads" => {
-                for q in NQuadsParser::new().for_reader(reader) {
+                for q in NQuadsParser::new().for_reader(nesting::Checked::lines(reader)) {
                     let q = q.map_err(|e| e.to_string())?;
                     push_triple!(&q.subject, &q.predicate, &q.object);
                 }
             }
             "trig" | "application/trig" => {
-                for q in TriGParser::new().for_reader(reader) {
+                for q in TriGParser::new().for_reader(nesting::Checked::new(reader)) {
                     let q = q.map_err(|e| e.to_string())?;
                     push_triple!(&q.subject, &q.predicate, &q.object);
                 }
             }
             "turtle" | "ttl" => {
-                for t in TurtleParser::new().for_reader(reader) {
+                for t in TurtleParser::new().for_reader(nesting::Checked::new(reader)) {
                     let t = t.map_err(|e| e.to_string())?;
                     push_triple!(&t.subject, &t.predicate, &t.object);
                 }
@@ -2219,7 +2232,7 @@ impl Graph {
                 }
             }
             _ => {
-                for t in NTriplesParser::new().for_reader(reader) {
+                for t in NTriplesParser::new().for_reader(nesting::Checked::lines(reader)) {
                     let t = t.map_err(|e| e.to_string())?;
                     push_triple!(&t.subject, &t.predicate, &t.object);
                 }
@@ -3205,19 +3218,19 @@ impl Graph {
         } else {
             match format {
                 "nquads" | "n-quads" => {
-                    for q in NQuadsParser::new().for_reader(reader) {
+                    for q in NQuadsParser::new().for_reader(nesting::Checked::lines(reader)) {
                         let q = q.map_err(|e| e.to_string())?;
                         push_triple!(&q.subject, &q.predicate, &q.object);
                     }
                 }
                 "trig" | "application/trig" => {
-                    for q in TriGParser::new().for_reader(reader) {
+                    for q in TriGParser::new().for_reader(nesting::Checked::new(reader)) {
                         let q = q.map_err(|e| e.to_string())?;
                         push_triple!(&q.subject, &q.predicate, &q.object);
                     }
                 }
                 "turtle" | "ttl" => {
-                    for t in TurtleParser::new().for_reader(reader) {
+                    for t in TurtleParser::new().for_reader(nesting::Checked::new(reader)) {
                         let t = t.map_err(|e| e.to_string())?;
                         push_triple!(&t.subject, &t.predicate, &t.object);
                     }
@@ -3237,7 +3250,7 @@ impl Graph {
                     #[cfg(feature = "parallel")]
                     build_external_ntriples_parallel(reader, &mut dict, &mut buf, &mut runs, &tmp, chunk)?;
                     #[cfg(not(feature = "parallel"))]
-                    for t in NTriplesParser::new().for_reader(reader) {
+                    for t in NTriplesParser::new().for_reader(nesting::Checked::lines(reader)) {
                         let t = t.map_err(|e| e.to_string())?;
                         push_triple!(&t.subject, &t.predicate, &t.object);
                     }
@@ -3567,12 +3580,12 @@ impl Graph {
 
         match format {
             "nquads" | "n-quads" => {
-                for q in NQuadsParser::new().for_reader(reader) {
+                for q in NQuadsParser::new().for_reader(nesting::Checked::lines(reader)) {
                     route!(q);
                 }
             }
             "trig" | "application/trig" => {
-                for q in TriGParser::new().for_reader(reader) {
+                for q in TriGParser::new().for_reader(nesting::Checked::new(reader)) {
                     route!(q);
                 }
             }
@@ -4828,6 +4841,7 @@ impl Graph {
         type Slot = Option<Term>;
         type SlotDelta = (Slot, Vec<[Term; 3]>, Vec<[Term; 3]>);
         fn parse(text: &str) -> Result<Vec<(Slot, [Term; 3])>, String> {
+            nesting::check(text.as_bytes())?;
             let mut out = Vec::new();
             for q in NQuadsParser::new().for_slice(text.as_bytes()) {
                 let q = q.map_err(|e| e.to_string())?;
@@ -10522,6 +10536,7 @@ fn parse_turtle_chunk(bytes: &[u8], dict: &mut Dict) -> Result<Vec<[Id; 3]>, Str
     // estimate is low — so the parse result is byte-for-byte identical.
     #[cfg(not(feature = "native-ttl"))]
     {
+        nesting::check(bytes)?;
         let mut triples = Vec::with_capacity(estimate_turtle_triples(bytes.len()));
         for t in TurtleParser::new().for_slice(bytes) {
             let t = t.map_err(|e| e.to_string())?;
@@ -10653,6 +10668,8 @@ fn next_sparql_directive_end(bytes: &[u8], start: usize) -> Option<usize> {
 fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
     let n = bytes.len();
     let mut i = start;
+    // The first `. < #` at or after `i`, or `n` if there is none.
+    let mut stop = None;
     while i < n {
         // (T2) SIMD-skip the uninteresting run to the next byte that can change the
         // scan state. At top level only `. < # " ' \` matter — every other byte is copied
@@ -10673,19 +10690,17 @@ fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
         // 55k-triple load hang for minutes. Fix: find the FIRST `. < #` (the class that ends a
         // scan region), then look for a quote/backslash ONLY in the window BEFORE it. Each byte
         // is now examined by the bounded second pass at most once, restoring O(n).
-        let a = memchr::memchr3(b'.', b'<', b'#', &bytes[i..]);
-        // Second pass is bounded: if `a` found a byte at offset `x`, a quote/backslash can only
-        // matter if it occurs strictly before `x` (otherwise `a`'s byte wins the `min`); if `a`
-        // found nothing, the region to the end is the whole tail (unchanged behaviour, but now it
-        // is the ONLY full-tail scan and it terminates the statement search via `None`).
-        let bound = a.map_or(bytes.len() - i, |x| x);
-        let b = memchr::memchr3(b'"', b'\'', b'\\', &bytes[i..i + bound]);
-        i += match (a, b) {
-            (None, None) => return None, // no interesting byte before EOF → incomplete statement
-            (Some(x), None) => x,
-            (None, Some(y)) => y,
-            (Some(x), Some(y)) => x.min(y),
-        };
+        // That first byte stays the same until the scan passes it, so it is only searched for
+        // then: a long list of literals has none between them.
+        if stop.is_none_or(|s| s < i) {
+            stop = Some(memchr::memchr3(b'.', b'<', b'#', &bytes[i..]).map_or(n, |x| i + x));
+        }
+        let end = stop.unwrap_or(n);
+        match memchr::memchr3(b'"', b'\'', b'\\', &bytes[i..end]) {
+            Some(y) => i += y,
+            None if end == n => return None, // no interesting byte before EOF → incomplete statement
+            None => i = end,
+        }
         match bytes[i] {
             b'#' => {
                 match memchr::memchr(b'\n', &bytes[i..]) {
@@ -11308,6 +11323,7 @@ fn parse_trig_chunk(bytes: &[u8]) -> Result<Vec<(Option<nt::GraphKey>, Dict, Vec
     use std::collections::HashMap;
     let mut buckets: Vec<(Option<nt::GraphKey>, Dict, Vec<[Id; 3]>)> = Vec::new();
     let mut index: HashMap<Option<nt::GraphKey>, usize> = HashMap::new();
+    nesting::check(bytes)?;
     for q in TriGParser::new().for_slice(bytes) {
         let q = q.map_err(|e| e.to_string())?;
         let key = match q.graph_name {
@@ -12112,6 +12128,78 @@ mod tests {
     #[test]
     fn jsonld_malformed_errors() {
         assert!(Graph::load_str("{ not json", "jsonld").is_err());
+    }
+
+    /// Triple terms nested more than 128 deep are an error from every loader that parses with
+    /// `oxttl`, never a stack overflow (dropping such a term recurses per level).
+    #[test]
+    fn deeply_nested_triple_terms_are_an_error_from_every_loader() {
+        /// Hands the parser a few bytes at a time, so that tokens cross chunk edges.
+        struct Trickle<'a>(&'a [u8]);
+        impl std::io::Read for Trickle<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.len().min(buf.len()).min(7);
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let nested = |depth: usize| {
+            let open = "<<( <http://ex/s> <http://ex/p> ".repeat(depth);
+            // Statements before the deep one, so that the parallel loaders split the document.
+            let lead = "<http://ex/a> <http://ex/b> \"<<( not a term\" .\n".repeat(200);
+            format!("{lead}<http://ex/s> <http://ex/p> {open}<http://ex/o>{} .\n", " )>>".repeat(depth))
+        };
+        type Load = fn(&str, &str) -> Result<usize, String>;
+        let loaders: [(&str, Load); 7] = [
+            ("load_str", |d, f| Graph::load_str(d, f).map(|g| g.len())),
+            ("load_str_with_base", |d, f| Graph::load_str_with_base(d, f, "http://ex/").map(|g| g.len())),
+            ("load_dataset", |d, f| Graph::load_dataset(d, f).map(|g| g.len())),
+            ("load_dataset_with_base", |d, f| {
+                Graph::load_dataset_with_base(d, f, "http://ex/").map(|g| g.len())
+            }),
+            ("load_metered", |d, f| {
+                Graph::load_metered(d, f, &mut crate::meter::Ledger::new(crate::meter::Limits::default()))
+                    .map(|g| g.len())
+                    .map_err(|e| e.to_string())
+            }),
+            ("load_reader", |d, f| Graph::load_reader(d.as_bytes(), f).map(|g| g.len())),
+            ("load_reader, small chunks", |d, f| Graph::load_reader(Trickle(d.as_bytes()), f).map(|g| g.len())),
+        ];
+        for (name, load) in loaders {
+            for format in ["turtle", "trig", "nquads", "ntriples"] {
+                for depth in [129, 1_000, 200_000] {
+                    let err = load(&nested(depth), format).expect_err(name);
+                    assert!(err.contains("deep"), "{name}, {format}, {depth}: {err}");
+                }
+                // A ledger has a lower bound of its own on the terms that it charges.
+                let most = if name == "load_metered" { 64 } else { 128 };
+                assert_eq!(load(&nested(most), format), Ok(2), "{name}, {format}");
+            }
+        }
+        let mut graph = Graph::load_str("", "turtle").unwrap();
+        let err = graph.apply_delta_nquads(&nested(200_000), "").unwrap_err();
+        assert!(err.contains("deep"), "{err}");
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn deeply_nested_triple_terms_are_an_error_from_the_disk_builders() {
+        let deep = "<http://ex/s> <http://ex/p> ".to_owned()
+            + &"<<( <http://ex/s> <http://ex/p> ".repeat(200_000)
+            + "<http://ex/o>"
+            + &" )>>".repeat(200_000)
+            + " .\n";
+        let dir = std::env::temp_dir().join(format!("sparq-nesting-{}", std::process::id()));
+        for format in ["turtle", "trig", "nquads", "ntriples"] {
+            let err = Graph::build_external(deep.as_bytes(), format, &dir, 1 << 20).expect_err(format);
+            assert!(err.contains("deep"), "{format}: {err}");
+        }
+        for format in ["trig", "nquads"] {
+            let err = Graph::build_external_quads(deep.as_bytes(), format, &dir, 1 << 20).expect_err(format);
+            assert!(err.contains("deep"), "{format}: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// JSON-LD nested past `sparq_jsonld::json::MAX_UNTRUSTED_NESTING` is an error from every
@@ -13916,6 +14004,18 @@ mod tests {
                 Graph::parse_to_triples(src, "turtle").is_ok(),
                 "sparq turtle path must ACCEPT well-formed Turtle: {src:?}"
             );
+        }
+    }
+
+    /// One statement with many literals or escapes and no other stop takes linear time.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn next_terminator_is_linear_in_quotes_and_escapes() {
+        for part in ["\"a\",", "'a',", "a\\-", "\"\"\"a\"\"\","] {
+            let text = format!(":s :p {}:o .\n", part.repeat(500_000));
+            let start = std::time::Instant::now();
+            assert_eq!(super::next_terminator(text.as_bytes(), 0), Some(text.len() - 1), "{part}");
+            assert!(start.elapsed().as_secs() < 20, "{part}");
         }
     }
 

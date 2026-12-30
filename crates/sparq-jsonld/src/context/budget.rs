@@ -7,10 +7,11 @@
 //! fails with `context overflow` once the call's budget is spent. Nested entry points
 //! share the outermost budget.
 //!
-//! It also bounds how deeply the recursive walks nest ([`nest`]), so a deeply nested
+//! It also bounds how deeply the recursive walks nest ([`nest`], [`nest_context`]), so a deeply nested
 //! document or context fails with `context overflow` instead of exhausting the stack.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::thread::LocalKey;
 
 use crate::error::JsonLdError;
 
@@ -125,13 +126,61 @@ pub(crate) fn with_work_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
     })
 }
 
+type Stopped = Box<dyn Fn() -> bool>;
+
+thread_local! {
+    static STOPPED: RefCell<Option<Stopped>> = const { RefCell::new(None) };
+}
+
+/// Runs `work` with a way to end it early: soon after `stopped` returns true, conversion from RDF,
+/// compaction and framing on this thread fail with `context overflow`. They call `stopped` for
+/// every few values, so it must be cheap and must not run the processor itself.
+///
+/// Use it for a deadline or a cancellation. The caller can tell that error from others by asking
+/// `stopped` again.
+///
+/// ```
+/// use sparq_jsonld::{compact, stop_when, Json, JsonLdOptions, NoopLoader};
+///
+/// let document = Json::parse(r#"{"http://ex/p": [{"@value": 1}]}"#).unwrap();
+/// let compacted = |now| {
+///     let work = || compact::compact(&document, &Json::obj(), &JsonLdOptions::default(), &NoopLoader);
+///     stop_when(move || now, work)
+/// };
+/// assert!(compacted(false).is_ok() && compacted(true).is_err());
+/// ```
+pub fn stop_when<T>(stopped: impl Fn() -> bool + 'static, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Stopped>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STOPPED.set(self.0.take());
+        }
+    }
+    let _restore = Restore(STOPPED.replace(Some(Box::new(stopped))));
+    work()
+}
+
+/// Fails once the caller of [`stop_when`] wants the work to end.
+pub(crate) fn poll() -> Result<(), JsonLdError> {
+    if STOPPED.with_borrow(|s| s.as_ref().is_some_and(|stopped| stopped())) {
+        return Err(JsonLdError::limit(crate::error::STOPPED));
+    }
+    Ok(())
+}
+
 /// How deeply the recursive document walks (expansion, compaction, frame matching) may
 /// nest on one thread before they fail with `context overflow` instead of exhausting the
 /// stack. Parsed documents nest at most [`MAX_DEPTH`](crate::json::MAX_DEPTH) deep.
 pub(crate) const MAX_NESTING: usize = 128;
 
+/// How deeply context processing may recurse: a chain of term definitions as long as
+/// [`crate::untrusted`] allows, in a context that a few others hold. It has a count of its own,
+/// since a node at any depth can bring such a context.
+pub(crate) const MAX_CONTEXT_NESTING: usize = crate::json::MAX_UNTRUSTED_NESTING + 8;
+
 thread_local! {
     static NESTING: Cell<usize> = const { Cell::new(0) };
+    static CONTEXT_NESTING: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Snapshot inside `with_budget` for replaying a successful context fold.
@@ -140,27 +189,35 @@ pub(super) fn remaining() -> usize {
         .expect("context processing runs inside with_budget")
 }
 
+/// The levels of context processing that are open.
 pub(super) fn depth() -> usize {
-    NESTING.get()
+    CONTEXT_NESTING.get()
 }
 
-/// One level of a recursive document walk; dropping it leaves the level.
-pub(crate) struct Nested(());
+/// One level of a recursive walk; dropping it leaves the level.
+pub(crate) struct Nested(&'static LocalKey<Cell<usize>>);
 
 impl Drop for Nested {
     fn drop(&mut self) {
-        NESTING.with(|n| n.set(n.get() - 1));
+        self.0.set(self.0.get() - 1);
     }
 }
 
 /// Enters one more level of a recursive document walk.
 pub(crate) fn nest() -> Result<Nested, JsonLdError> {
-    NESTING.with(|n| {
-        let depth = n.get();
-        if depth >= MAX_NESTING {
-            return Err(JsonLdError::limit(crate::error::DOCUMENT_TOO_DEEP));
-        }
-        n.set(depth + 1);
-        Ok(Nested(()))
-    })
+    enter(&NESTING, MAX_NESTING)
+}
+
+/// Enters one more level of context processing.
+pub(super) fn nest_context() -> Result<Nested, JsonLdError> {
+    enter(&CONTEXT_NESTING, MAX_CONTEXT_NESTING)
+}
+
+fn enter(levels: &'static LocalKey<Cell<usize>>, max: usize) -> Result<Nested, JsonLdError> {
+    let depth = levels.get();
+    if depth >= max {
+        return Err(JsonLdError::limit(crate::error::DOCUMENT_TOO_DEEP));
+    }
+    levels.set(depth + 1);
+    Ok(Nested(levels))
 }

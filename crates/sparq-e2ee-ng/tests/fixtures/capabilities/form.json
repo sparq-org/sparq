@@ -1,0 +1,282 @@
+{
+  "id": "capabilities/form",
+  "requirements": ["BR-4", "CORE-1"],
+  "why": "The administrator signed each of these capabilities as it is, but none has the form that Annex A allows. Some of them could be read in two ways.",
+  "branches": ["a", "b", "c"],
+  "cases": {
+    "another suite": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "fields": {"9": "urn:jeswr:w3id:e2ee-ng:draft:2026-07#suite-v1"},
+      "accepted": false
+    },
+    "another version": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "fields": {"1": 1},
+      "accepted": false
+    },
+    "an unknown key": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "encoding": "an unknown key",
+      "accepted": false
+    },
+    "a trailing octet": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "encoding": "a trailing octet",
+      "accepted": false
+    },
+    "an unknown authority": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "fields": {"6": ["read", "write"]},
+      "accepted": false
+    },
+    "authorities in another order": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read", "publish"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "fields": {"6": ["publish", "read"]},
+      "accepted": false
+    },
+    "an authority twice": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "fields": {"6": ["read", "read"]},
+      "accepted": false
+    },
+    "no topic": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "fields": {"5": null},
+      "accepted": false
+    },
+    "no nonce": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "fields": {"13": null},
+      "accepted": false
+    },
+    "a validity that ends before it begins": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [20, 10],
+      "accepted": false
+    },
+    "a last epoch before its own": {
+      "epoch": 3,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "lastEpoch": 2,
+      "accepted": false
+    },
+    "a lower branch after the first": {
+      "epoch": 1,
+      "branches": ["b", "a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "accepted": false
+    },
+    "further branches in another order": {
+      "epoch": 1,
+      "branches": ["a", "c", "b"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "accepted": false
+    },
+    "a branch twice": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["publish"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "fields": {"18": [{"1": {"branch": "a"}, "2": {"topicOf": "b"}}]},
+      "accepted": false
+    },
+    "one topic for two branches": {
+      "epoch": 1,
+      "branches": ["a", "b"],
+      "authority": ["publish"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "fields": {"18": [{"1": {"branch": "b"}, "2": {"topicOf": "a"}}]},
+      "accepted": false
+    },
+    "an empty list of further branches": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["publish"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "fields": {"18": []},
+      "accepted": false
+    },
+    "an integer in 2 octets": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "encoding": "an integer in 2 octets",
+      "accepted": false
+    },
+    "an integer in 3 octets": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "encoding": "an integer in 3 octets",
+      "accepted": false
+    },
+    "an integer in 5 octets": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "encoding": "an integer in 5 octets",
+      "accepted": false
+    },
+    "an integer in 9 octets": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "encoding": "an integer in 9 octets",
+      "accepted": false
+    },
+    "keys out of order": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "encoding": "keys out of order",
+      "accepted": false
+    },
+    "a key twice": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "encoding": "a key twice",
+      "accepted": false
+    },
+    "an indefinite length": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "encoding": "an indefinite length",
+      "accepted": false
+    },
+    "the last octet is missing": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "encoding": "the last octet is missing",
+      "accepted": false
+    },
+    "ignored: a text as a key": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "ignored": "a text as a key",
+      "accepted": false
+    },
+    "ignored: keys out of order": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "ignored": "keys out of order",
+      "accepted": false
+    },
+    "ignored: a key twice": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "ignored": "a key twice",
+      "accepted": false
+    },
+    "ignored: an integer in 2 octets": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "ignored": "an integer in 2 octets",
+      "accepted": false
+    },
+    "ignored: an indefinite length": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "ignored": "an indefinite length",
+      "accepted": false
+    },
+    "a short topic": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "fields": {"5": {"octets": 31}},
+      "accepted": false
+    },
+    "a text as its epoch": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "fields": {"4": "1"},
+      "accepted": false
+    },
+    "an empty list of read secrets": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "changedAfterwards": {"19": []},
+      "accepted": false
+    },
+    "another version, changed after it was signed": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "changedAfterwards": {"1": 1},
+      "accepted": false
+    },
+    "authorities in another order, changed after it was signed": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read", "publish"],
+      "validity": [10, 20],
+      "changedAfterwards": {"6": ["publish", "read"]},
+      "accepted": false,
+      "publisher": "bob"
+    }
+  }
+}

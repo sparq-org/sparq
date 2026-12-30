@@ -52,13 +52,25 @@ pub trait Budget {
     /// result at a key-group boundary.
     fn exhausted(&self, rows: usize) -> bool;
 
-    /// Allow extra `exhausted` calls during a merge group using the row count
-    /// at group entry. Leave this off when the completed group must be charged
-    /// before a concurrent interruption can take effect.
+    /// Allow extra `exhausted` calls during a merge group, every
+    /// [`GROUP_POLL`] candidate pairs. They pass the row count at group entry,
+    /// or the current one when a second shared column decides each pair.
     fn poll_within_group(&self) -> bool {
         false
     }
+
+    /// Whether a cap refuses a result of `rows` rows. [`merge_join`] asks this
+    /// before it expands a group of more than [`GROUP_POLL`] rows whose size is
+    /// already known, so a cap costs no memory for the rows it refuses. The
+    /// join then stops before the group. A budget that only stops when it has
+    /// enough rows must keep the default.
+    fn refuses(&self, _rows: usize) -> bool {
+        false
+    }
 }
+
+/// Candidate pairs of one key group that a merge may combine between two polls.
+pub const GROUP_POLL: usize = 1024;
 
 /// An unbounded [`Budget`]: never stops the join. Zero-sized; its `exhausted`
 /// folds to a constant `false` the optimiser removes, so an unbounded kernel call
@@ -237,8 +249,9 @@ pub type JoinTable = HashMap<Key, Posting, FxBuildHasher>;
 /// row plus the `right_only` columns — per matching pair into `out`.
 ///
 /// The inputs are plain row slices; the caller owns the output buffer and the
-/// `out_vars` layout. Polls between groups and optionally within large products. If a poll
-/// stops the join mid-group, only previously completed groups are retained.
+/// `out_vars` layout. Polls between groups and optionally within large products, and asks
+/// [`Budget::refuses`] before a large product of known size. If a poll stops the join
+/// mid-group, only previously completed groups are retained.
 // The column-layout arguments are the price of operating on plain row slices instead of the
 // engine's private `Bindings` struct — the whole point of the move (zero-overhead, shareable).
 #[allow(clippy::too_many_arguments)]
@@ -278,48 +291,70 @@ pub fn merge_join_blocks<B: Budget>(
         if budget.exhausted(out.len()) {
             break;
         }
-        let (lv, rv) = (l[i][lk], r[j][rk]);
-        match lv.cmp(&rv) {
-            Ordering::Less => i += 1,
-            Ordering::Greater => j += 1,
-            Ordering::Equal => {
-                let mut i2 = i;
-                while i2 < l.len() && l[i2][lk] == lv {
-                    i2 += 1;
-                }
-                let mut j2 = j;
-                while j2 < r.len() && r[j2][rk] == rv {
-                    j2 += 1;
-                }
-                let start = out.len();
-                let mut until_poll = 1024;
-                for lrow in &l[i..i2] {
-                    for rrow in &r[j..j2] {
-                        // Count candidate pairs even if another shared column
-                        // rejects most of them. Keep the group boundary contract.
-                        if until_poll == 0 {
-                            if budget.poll_within_group() && budget.exhausted(start) {
-                                out.truncate(start);
-                                return;
-                            }
-                            until_poll = 1024;
+        let (i2, j2, equal) = merge_step(l, i, |row| row[lk], r, j, |row| row[rk]);
+        if equal {
+            let start = out.len();
+            // Without a second shared column every pair is a row.
+            let exact = extra_shared.is_empty();
+            let pairs = (i2 - i).saturating_mul(j2 - j);
+            if exact && pairs > GROUP_POLL && budget.refuses(start.saturating_add(pairs)) {
+                return;
+            }
+            let mut until_poll = GROUP_POLL;
+            for lrow in &l[i..i2] {
+                for rrow in &r[j..j2] {
+                    // Count candidate pairs even if another shared column
+                    // rejects most of them. Keep the group boundary contract.
+                    if until_poll == 0 {
+                        let rows = if exact { start } else { out.len() };
+                        if budget.poll_within_group() && budget.exhausted(rows) {
+                            out.truncate(start);
+                            return;
                         }
-                        until_poll -= 1;
-                        if extra_shared.iter().all(|&(lc, rc)| lrow[lc] == rrow[rc]) {
-                            let mut row = lrow.clone();
-                            for &rc in right_only {
-                                row.push(rrow[rc]);
-                            }
-                            out.push(row);
-                            if drain(out) {
-                                return;
-                            }
+                        until_poll = GROUP_POLL;
+                    }
+                    until_poll -= 1;
+                    if extra_shared.iter().all(|&(lc, rc)| lrow[lc] == rrow[rc]) {
+                        let mut row = lrow.clone();
+                        for &rc in right_only {
+                            row.push(rrow[rc]);
+                        }
+                        out.push(row);
+                        if drain(out) {
+                            return;
                         }
                     }
                 }
-                i = i2;
-                j = j2;
             }
+        }
+        (i, j) = (i2, j2);
+    }
+}
+
+/// Where a merge join continues after rows `i` and `j`, and whether the rows it passes on both
+/// sides all have the same key. If not, they have no match. Proved in `kani_proofs`.
+#[inline(always)]
+fn merge_step<R>(
+    left: &[R],
+    i: usize,
+    left_key: impl Fn(&R) -> Id,
+    right: &[R],
+    j: usize,
+    right_key: impl Fn(&R) -> Id,
+) -> (usize, usize, bool) {
+    let key = left_key(&left[i]);
+    match key.cmp(&right_key(&right[j])) {
+        Ordering::Less => (i + 1, j, false),
+        Ordering::Greater => (i, j + 1, false),
+        Ordering::Equal => {
+            let (mut i, mut j) = (i, j);
+            while i < left.len() && left_key(&left[i]) == key {
+                i += 1;
+            }
+            while j < right.len() && right_key(&right[j]) == key {
+                j += 1;
+            }
+            (i, j, true)
         }
     }
 }
@@ -1458,6 +1493,40 @@ mod tests {
     }
 
     #[test]
+    fn merge_asks_the_budget_before_it_expands_a_large_group() {
+        struct Cap(usize, std::cell::RefCell<Vec<usize>>);
+        impl Budget for Cap {
+            fn exhausted(&self, _: usize) -> bool {
+                false
+            }
+
+            fn refuses(&self, rows: usize) -> bool {
+                self.1.borrow_mut().push(rows);
+                rows > self.0
+            }
+        }
+        // Keys 1 and 2 have 1 and 32 * 32 pairs, too few to ask. Key 3 has 33 * 33.
+        let mut input = vec![row(&[1])];
+        input.resize(33, row(&[2]));
+        input.resize(66, row(&[3]));
+        let before = 1 + 32 * 32;
+        let total = before + 33 * 33;
+        for (cap, kept) in [(total, total), (total - 1, before)] {
+            let cap = Cap(cap, Default::default());
+            let mut out = Vec::new();
+            merge_join(&input, 0, &input, 0, &[], &[], &cap, &mut out);
+            assert_eq!(out.len(), kept);
+            assert_eq!(cap.1.take(), [total]);
+        }
+        // A second shared column decides each pair, so the size is unknown.
+        let cap = Cap(0, Default::default());
+        let mut out = Vec::new();
+        merge_join(&input, 0, &input, 0, &[(0, 0)], &[], &cap, &mut out);
+        assert_eq!(out.len(), total);
+        assert!(cap.1.take().is_empty());
+    }
+
+    #[test]
     fn lftj_two_relations_triangle_edge() {
         // Two relations over levels [0,1]: R(a,b) and S(a,b). Both share both
         // levels, so LFTJ yields the intersection of the tuple sets.
@@ -1622,6 +1691,41 @@ mod tests {
         assert_eq!(lk.as_slice(), &[10u32, 30u32]);
         assert_eq!(rk.as_slice(), &[10u32, 30u32]);
         assert_eq!(lk, rk); // equal exactly when the join columns agree
+    }
+
+    /// What `kani_proofs` leaves out: the loop around `merge_step` and the pairs of a block.
+    #[test]
+    fn merge_join_equals_a_nested_loop() {
+        // Every ascending list of up to four keys out of 0, 1 and 2.
+        let mut sides: Vec<Vec<Row>> = vec![vec![]];
+        for len in 0..4 {
+            let shorter: Vec<_> = sides
+                .iter()
+                .filter(|side| side.len() == len)
+                .cloned()
+                .collect();
+            for side in shorter {
+                for key in side.last().map_or(0, |last| last[0])..3 {
+                    let mut longer = side.clone();
+                    longer.push(row(&[key, len as Id % 2, 100 + len as Id]));
+                    sides.push(longer);
+                }
+            }
+        }
+        assert_eq!(sides.len(), 35);
+        for left in &sides {
+            for right in &sides {
+                let mut expected = Vec::new();
+                for l in left {
+                    for r in right.iter().filter(|r| l[..2] == r[..2]) {
+                        expected.push(row(&[l[0], l[1], l[2], r[2]]));
+                    }
+                }
+                let mut out = Vec::new();
+                merge_join(left, 0, right, 0, &[(1, 1)], &[2], &NoBudget, &mut out);
+                assert_eq!(out, expected, "{left:?} {right:?}");
+            }
+        }
     }
 
     #[test]
@@ -2268,5 +2372,54 @@ mod tests {
         dt.probe_emit(&probe, &keys, &NoBudget, &mut |b, _p| delta_out.push(b.clone()));
 
         assert_eq!(static_out, delta_out, "delta and static single-column joins must agree under the fast path");
+    }
+}
+
+// Run with `cargo kani -p sparq-substrate --features join`.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    const ROWS: usize = 8;
+
+    /// Up to `ROWS` keys in ascending order.
+    fn sorted(keys: &[Id; ROWS]) -> &[Id] {
+        let len = kani::any_where(|len| *len <= ROWS);
+        for i in 1..ROWS {
+            kani::assume(keys[i - 1] <= keys[i]);
+        }
+        &keys[..len]
+    }
+
+    /// Whether no row before `i` or `j` can match a row from `i` or `j` on.
+    fn clean(left: &[Id], i: usize, right: &[Id], j: usize) -> bool {
+        (i == 0 || j == right.len() || left[i - 1] < right[j])
+            && (j == 0 || i == left.len() || right[j - 1] < left[i])
+    }
+
+    /// The merge join finds each pair of rows with equal keys exactly once: it starts `clean`,
+    /// and from there each step moves forward, stays `clean`, and passes the matches of the
+    /// rows it leaves behind as one block.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn a_merge_step_misses_no_match() {
+        let (left, right) = (kani::any(), kani::any());
+        let (left, right) = (sorted(&left), sorted(&right));
+        let (i, j): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(i < left.len() && j < right.len() && clean(left, i, right, j));
+
+        let (i2, j2, equal) = merge_step(left, i, |k| *k, right, j, |k| *k);
+        assert!(i <= i2 && i2 <= left.len() && j <= j2 && j2 <= right.len() && i + j < i2 + j2);
+        assert!(clean(left, i2, right, j2));
+
+        let (x, y): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(i <= x && x < left.len() && j <= y && y < right.len());
+        let passed = x < i2 && y < j2;
+        if equal && passed {
+            assert!(left[x] == right[y]);
+        }
+        if left[x] == right[y] {
+            assert!(equal && passed || i2 <= x && j2 <= y);
+        }
     }
 }
