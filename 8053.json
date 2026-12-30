@@ -10,5 +10,5 @@
  "built_with": "",
  "fixes_main": "",
  "note": "",
- "side_check_ok": ""
+ "side_check_ok": "test_dependabot_hold.py fails on main too, #8052 fixes it"
 }
