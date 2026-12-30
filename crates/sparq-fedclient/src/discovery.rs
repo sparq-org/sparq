@@ -288,6 +288,22 @@ pub struct Capability {
     pub result_formats: Vec<MediaType>,
 }
 
+/// The part of a discovered capability that the planner and the pushdown use.
+impl From<Capability> for crate::source::Capability {
+    fn from(found: Capability) -> Self {
+        crate::source::Capability {
+            pushable_filters: match found.pushable_filters {
+                FilterClass::Full => crate::source::FilterClass::Full,
+                FilterClass::None => crate::source::FilterClass::None,
+            },
+            order_limit: found.order_limit,
+            aggregates: found.aggregates,
+            property_paths: found.property_paths,
+            ..crate::source::Capability::endpoint()
+        }
+    }
+}
+
 impl Capability {
     /// The conservative capability assumed for an endpoint that **answers an `ASK` but
     /// publishes no Service Description** — the FedX-style fallback (§4.1). It claims full

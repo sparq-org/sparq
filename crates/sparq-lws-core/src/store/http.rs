@@ -608,6 +608,49 @@ impl HttpSparqClient {
         Err(SparqError::NotFound)
     }
 
+    /// Run the guarded delete `update` of `iri` and learn what it did from its completion marker,
+    /// which the caller clears after a delete.
+    async fn delete_and_classify(
+        &self,
+        update: &str,
+        iri: &str,
+        nonce: &str,
+        epoch: u64,
+        touches: &[&str],
+    ) -> Result<DeleteOutcome, SparqError> {
+        let fenced = self.update_fenced(update, nonce, touches).await?;
+
+        // Disambiguate the outcome with bounded follow-up ASKs (the protocol can't return rows from an
+        // UPDATE; documented). FIRST: did the guard match (⇒ the delete ran)? ASK for OUR marker — a
+        // nonce nothing else touches, so this is immune to a concurrent containment mutation.
+        let marker_q = sparql::ask_delete_marker(iri, nonce)?;
+        let (body, _ct) = self
+            .query_raw(&marker_q, ACCEPT_RESULTS_JSON)
+            .await
+            .map_err(SparqHttpError::into_sparq)?;
+        if parse_ask_json(&body).map_err(SparqHttpError::into_sparq)? {
+            return Ok(DeleteOutcome::Deleted);
+        }
+        self.require_epoch(epoch).await?;
+        // Marker absent ⇒ the delete did NOT run (container was non-empty OR absent). Split the two by
+        // a single ASK on the container's own record: present ⇒ NotEmpty (it had members, so the empty
+        // guard blocked the delete), absent ⇒ NotFound (it was never indexed). Fail-closed.
+        let exists_q = sparql::ask_exists(iri)?;
+        let (body, _ct) = self
+            .query_raw(&exists_q, ACCEPT_RESULTS_JSON)
+            .await
+            .map_err(SparqHttpError::into_sparq)?;
+        match parse_ask_json(&body).map_err(SparqHttpError::into_sparq)? {
+            // A fenced delete that did not run may have been fenced before it ran, not refused
+            // for members: what is known is only that it did not run (and never will).
+            true if fenced => Err(SparqError::Backend(
+                "fatal: the delete failed and did not run".into(),
+            )),
+            true => Ok(DeleteOutcome::NotEmpty),
+            false => Ok(DeleteOutcome::NotFound),
+        }
+    }
+
     async fn clear_completion(&self, iri: &str, nonce: &str) {
         if let Ok(update) = sparql::update_clear_completion(iri, nonce) {
             // Only this nonce is removed. Its write is final and any required receipt has been read.
@@ -944,38 +987,43 @@ impl SparqClient for HttpSparqClient {
         let epoch = self.epoch.load(Ordering::Acquire);
         let u = sparql::update_delete_container_if_empty_fenced(iri, parent, &nonce, epoch)?;
         let touches: Vec<&str> = std::iter::once(iri).chain(parent).collect();
-        let fenced = self.update_fenced(&u, &nonce, &touches).await?;
-
-        // Disambiguate the outcome with bounded follow-up ASKs (the protocol can't return rows from an
-        // UPDATE; documented). FIRST: did the guard match (⇒ the delete ran)? ASK for OUR marker — a
-        // nonce nothing else touches, so this is immune to a concurrent containment mutation.
-        let marker_q = sparql::ask_delete_marker(iri, &nonce)?;
-        let (body, _ct) = self
-            .query_raw(&marker_q, ACCEPT_RESULTS_JSON)
-            .await
-            .map_err(SparqHttpError::into_sparq)?;
-        if parse_ask_json(&body).map_err(SparqHttpError::into_sparq)? {
+        let outcome = self
+            .delete_and_classify(&u, iri, &nonce, epoch, &touches)
+            .await?;
+        if outcome == DeleteOutcome::Deleted {
             self.clear_completion(iri, &nonce).await;
-            return Ok(DeleteOutcome::Deleted);
         }
-        self.require_epoch(epoch).await?;
-        // Marker absent ⇒ the delete did NOT run (container was non-empty OR absent). Split the two by
-        // a single ASK on the container's own record: present ⇒ NotEmpty (it had members, so the empty
-        // guard blocked the delete), absent ⇒ NotFound (it was never indexed). Fail-closed.
-        let exists_q = sparql::ask_exists(iri)?;
-        let (body, _ct) = self
-            .query_raw(&exists_q, ACCEPT_RESULTS_JSON)
-            .await
-            .map_err(SparqHttpError::into_sparq)?;
-        match parse_ask_json(&body).map_err(SparqHttpError::into_sparq)? {
-            // A fenced delete that did not run may have been fenced before it ran, not refused
-            // for members: what is known is only that it did not run (and never will).
-            true if fenced => Err(SparqError::Backend(
-                "fatal: the delete failed and did not run".into(),
-            )),
-            true => Ok(DeleteOutcome::NotEmpty),
-            false => Ok(DeleteOutcome::NotFound),
+        Ok(outcome)
+    }
+
+    async fn delete_with_rules(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        rules: &str,
+    ) -> Result<(DeleteOutcome, Vec<String>), SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri), parent, Some(rules)])?;
+        let nonce = next_nonce()?;
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let u = sparql::update_delete_with_rules_fenced(iri, parent, rules, &nonce, epoch)?;
+        let touches: Vec<&str> = [iri, rules].into_iter().chain(parent).collect();
+        let outcome = self
+            .delete_and_classify(&u, iri, &nonce, epoch, &touches)
+            .await?;
+        if outcome != DeleteOutcome::Deleted {
+            return Ok((outcome, Vec::new()));
         }
+        // As in `delete_resource`: if this read fails, the orphan-blob reconciler can reclaim
+        // the bytes.
+        let keys = self
+            .query_select(&sparql::select_deleted_blob_key(&nonce)?)
+            .await?
+            .rows
+            .into_iter()
+            .filter_map(|mut row| row.remove("bk"))
+            .collect();
+        self.clear_completion(iri, &nonce).await;
+        Ok((outcome, keys))
     }
 
     async fn create_child(
@@ -1670,6 +1718,10 @@ mod tests {
                         .delete_meta_if_empty(child, Some(parent))
                         .await
                         .map(|_| ()),
+                    "delete_with_rules" => client
+                        .delete_with_rules(child, Some(parent), "https://pod.example/c/d.acl")
+                        .await
+                        .map(|_| ()),
                     "empty_delete_absent" => {
                         client.delete_meta_if_empty(absent, None).await.map(|_| ())
                     }
@@ -1699,6 +1751,7 @@ mod tests {
             "empty_delete_absent",
             "empty_delete_nonempty",
             "delete_resource_parentless",
+            "delete_with_rules",
         ])
         .await;
     }
@@ -1906,6 +1959,75 @@ mod tests {
         assert_eq!(
             client.get_meta(sibling).await.unwrap().blob_key,
             "candidate"
+        );
+        server.abort();
+    }
+
+    #[cfg(feature = "embedded-sparq")]
+    #[tokio::test]
+    async fn a_delete_takes_the_rules_in_the_same_update() {
+        let (client, graph, server) = engine_endpoint().await;
+        let (parent, child, sibling) = (
+            "https://pod.example/c/",
+            "https://pod.example/c/d",
+            "https://pod.example/c/sibling",
+        );
+        let keyed = |key: &str| ResourceMeta {
+            blob_key: key.into(),
+            ..meta()
+        };
+        let snapshot = || {
+            sparq_engine::query_json(
+                &graph.lock().unwrap(),
+                "SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o",
+            )
+            .unwrap()
+        };
+        client.put_meta(parent, keyed("parent")).await.unwrap();
+        client.create_child(parent, sibling, meta()).await.unwrap();
+        let rules = format!("{child}.acl");
+        for ruled in [true, false] {
+            client
+                .create_child(parent, child, keyed("body"))
+                .await
+                .unwrap();
+            let mut expected = vec!["body".to_string()];
+            if ruled {
+                client.put_meta(&rules, keyed("rules")).await.unwrap();
+                expected.push("rules".into());
+            }
+            let (outcome, mut keys) = client
+                .delete_with_rules(child, Some(parent), &rules)
+                .await
+                .unwrap();
+            keys.sort();
+            assert_eq!((outcome, keys), (DeleteOutcome::Deleted, expected));
+            assert!(!client.exists(child).await.unwrap() && !client.exists(&rules).await.unwrap());
+            assert_eq!(client.list_children(parent).await.unwrap(), [sibling]);
+        }
+        // Refused, it changes nothing: a container with a member, and an absent resource.
+        let own = "https://pod.example/c/.acl";
+        client.put_meta(own, keyed("own")).await.unwrap();
+        client.put_meta(&rules, meta()).await.unwrap();
+        let before = snapshot();
+        for (iri, outcome) in [
+            (parent, DeleteOutcome::NotEmpty),
+            (child, DeleteOutcome::NotFound),
+        ] {
+            let result = client
+                .delete_with_rules(iri, None, &format!("{iri}.acl"))
+                .await;
+            assert_eq!(result.unwrap(), (outcome, Vec::new()));
+            assert_eq!(snapshot(), before);
+        }
+        client.delete_resource(sibling, Some(parent)).await.unwrap();
+        let (outcome, mut keys) = client.delete_with_rules(parent, None, own).await.unwrap();
+        keys.sort();
+        assert_eq!(outcome, DeleteOutcome::Deleted);
+        assert_eq!(keys, ["own", "parent"]);
+        assert!(
+            !snapshot().contains("deletedBlobKey"),
+            "receipts cleaned up"
         );
         server.abort();
     }

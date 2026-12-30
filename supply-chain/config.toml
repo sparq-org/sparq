@@ -1347,10 +1347,6 @@ criteria = "safe-to-deploy"
 version = "1.16.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.i_float]]
-version = "3.0.0"
-criteria = "safe-to-deploy"
-
 [[exemptions.i_key_sort]]
 version = "0.10.3"
 criteria = "safe-to-deploy"
@@ -1359,24 +1355,12 @@ criteria = "safe-to-deploy"
 version = "4.5.2"
 criteria = "safe-to-deploy"
 
-[[exemptions.i_overlay]]
-version = "7.0.2"
-criteria = "safe-to-deploy"
-
 [[exemptions.i_shape]]
 version = "1.18.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.i_shape]]
-version = "3.0.0"
-criteria = "safe-to-deploy"
-
 [[exemptions.i_tree]]
 version = "0.18.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.i_tree]]
-version = "0.19.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.iana-time-zone]]

@@ -10,7 +10,7 @@
 //! It also bounds how deeply the recursive walks nest ([`nest`]), so a deeply nested
 //! document or context fails with `context overflow` instead of exhausting the stack.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use crate::error::JsonLdError;
 
@@ -123,6 +123,48 @@ pub(crate) fn with_work_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
         LEFT.set(Some(left.min(limit)));
         f()
     })
+}
+
+type Stopped = Box<dyn Fn() -> bool>;
+
+thread_local! {
+    static STOPPED: RefCell<Option<Stopped>> = const { RefCell::new(None) };
+}
+
+/// Runs `work` with a way to end it early: soon after `stopped` returns true, conversion from RDF,
+/// compaction and framing on this thread fail with `context overflow`. They call `stopped` for
+/// every few values, so it must be cheap and must not run the processor itself.
+///
+/// Use it for a deadline or a cancellation. The caller can tell that error from others by asking
+/// `stopped` again.
+///
+/// ```
+/// use sparq_jsonld::{compact, stop_when, Json, JsonLdOptions, NoopLoader};
+///
+/// let document = Json::parse(r#"{"http://ex/p": [{"@value": 1}]}"#).unwrap();
+/// let compacted = |now| {
+///     let work = || compact::compact(&document, &Json::obj(), &JsonLdOptions::default(), &NoopLoader);
+///     stop_when(move || now, work)
+/// };
+/// assert!(compacted(false).is_ok() && compacted(true).is_err());
+/// ```
+pub fn stop_when<T>(stopped: impl Fn() -> bool + 'static, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Stopped>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STOPPED.set(self.0.take());
+        }
+    }
+    let _restore = Restore(STOPPED.replace(Some(Box::new(stopped))));
+    work()
+}
+
+/// Fails once the caller of [`stop_when`] wants the work to end.
+pub(crate) fn poll() -> Result<(), JsonLdError> {
+    if STOPPED.with_borrow(|s| s.as_ref().is_some_and(|stopped| stopped())) {
+        return Err(JsonLdError::limit(crate::error::STOPPED));
+    }
+    Ok(())
 }
 
 /// How deeply the recursive document walks (expansion, compaction, frame matching) may
