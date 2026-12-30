@@ -1,0 +1,16 @@
+# All findings with a confidence, with one source each. To measure one population, add a pattern
+# that selects it, such as `?finding prov:wasGeneratedBy <the pilot's run>`.
+PREFIX pkg: <https://sparq.dev/ns/pkg#>
+PREFIX cito: <http://purl.org/spar/cito/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX sigimpl: <https://w3id.org/zkp-sparql/sig-impl#>
+SELECT ?finding ?confidence (MIN(STR(?cited)) AS ?source) (MIN(STR(?where)) AS ?place)
+       (MIN(STR(?label)) AS ?title) (MIN(STR(?text)) AS ?statement)
+WHERE {
+  ?finding a pkg:Finding ; pkg:confidence ?confidence ; cito:citesAsEvidence ?cited .
+  OPTIONAL { ?finding dcterms:source ?where }
+  OPTIONAL { ?finding rdfs:label ?label }
+  OPTIONAL { ?finding sigimpl:justification ?text }
+}
+GROUP BY ?finding ?confidence

@@ -203,6 +203,9 @@ jobs:
           # needs: tools bench/pss-update-set/**
           python3 scripts/tests/test_same_box.py
 
+          # needs: tools bench/confidence-calibration/**
+          python3 scripts/tests/test_confidence_calibration.py
+
           # needs: tools bench/sp2b/**
           python3 scripts/tests/test_resource_paper.py
 

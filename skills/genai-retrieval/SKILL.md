@@ -415,8 +415,8 @@ same Phase-1 provenance join also drives **answer-qualification**: fold the answ
 supporting `pkg:assurance`/`pkg:confidence` **weakest-link** into a verb hedge + verbal
 band, and below a `min_confidence` floor **abstain**. The knob lives on `NlqConfig::qualify`
 and `Nlq::ask_qualified` returns the `Answer` plus an `AnswerQualification`. The band
-*reflects asserted assurance* — it is **NOT** a calibrated confidence; no reliability
-measurement exists yet, and none is claimed. sq-2489d.2
+*reflects asserted assurance* — it is **NOT** a calibrated confidence. `bench/confidence-calibration/`
+can measure calibration; until its `RESULTS.md` has a `PASS`, none is claimed. sq-2489d.2
 
 ```rust
 use sparq_nlq::{NlqConfig, qualify::QualifyConfig};
@@ -683,8 +683,8 @@ in `bench/compose/RESULTS.md` and `bench/compose/k4/` (work-box, NON-CANONICAL).
   machinery. Weakest-link by design: `min` confidence + weakest assurance, so an extra
   low/un-provenanced binding can only lower the qualification. The verbal band **reflects
   asserted assurance — it is NOT a calibrated confidence**; a "calibrated confidence" claim
-  needs a reliability-diagram measurement on calibrated confidences, which does not exist
-  yet (deferred, `research/provenance-driven-genai-kb.md` §5 Phase 2). Qualification is
+  needs a `PASS` in `bench/confidence-calibration/RESULTS.md`, for the findings and the
+  confidence bins of that entry. There is none yet. Qualification is
   post-hoc + read-only (the prompt/query/transcript are unchanged), so it is
   fixture-compatible — flipping it on needs no re-record. sq-2489d.2
 - **`ReplayLlm` is exact-prompt match.** Prompts are deterministic functions of the

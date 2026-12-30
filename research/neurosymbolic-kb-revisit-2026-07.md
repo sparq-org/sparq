@@ -257,6 +257,10 @@ harness yet, because with only hand-authored confidences it would be a vacuous
 measurement. Order it *after* the pilot produces machine-tier findings. This matches the
 existing rung-C decision; no change needed.
 
+**Later (2026-12):** the harness exists, in `bench/confidence-calibration/`. It says
+`INSUFFICIENT DATA` for the findings of today, so it can't produce the vacuous verdict that
+this section warns about. The pass mark is fixed before the pilot has data. The disclaimer stays.
+
 ## 8. Summary of verdicts
 
 | Component | Verdict | One-line reason |
