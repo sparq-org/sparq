@@ -1,0 +1,14 @@
+{
+ "pr": 8032,
+ "sha": "f42da109c853fbff09f3a397178e6d8226c11eaf",
+ "title": "feat(rag): facts with their sources for a question, within a token budget",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
+ "joined": "2026-12-30T05:10:44.266869+00:00",
+ "hold_from": "2026-12-30T05:10:44.266869+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
