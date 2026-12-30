@@ -888,10 +888,15 @@ pub(super) fn block_intersects_anchor(block: &[[Id; 3]], jk: usize, anchor: &Anc
 
 /// Enumerates the DISTINCT ids at canonical position `target_pos` via a loose/skip scan
 /// over a permutation sorted by that column (galloping past each value's block with a
-/// binary search rather than touching every row). Returns `(values, rows_touched)`, or
-/// `None` when no built permutation sorts the matching range by `target_pos` (conservative
-/// decline).
-pub(super) fn skipscan_distinct(graph: &Graph, id_pat: &IdPattern, target_pos: usize) -> Option<(Vec<Id>, usize)> {
+/// binary search rather than touching every row), and stops at `limit` of them. Returns
+/// `(values, rows_touched)`, or `None` when no built permutation sorts the matching range by
+/// `target_pos` (conservative decline).
+pub(super) fn skipscan_distinct(
+    graph: &Graph,
+    id_pat: &IdPattern,
+    target_pos: usize,
+    limit: usize,
+) -> Option<(Vec<Id>, usize)> {
     let mut out = Vec::new();
     let k = id_pat.iter().flatten().count();
     let flow = graph
@@ -902,16 +907,17 @@ pub(super) fn skipscan_distinct(graph: &Graph, id_pat: &IdPattern, target_pos: u
             if scan.perm.order().get(k) != Some(&target_pos) {
                 return ControlFlow::Break(());
             }
-            skipscan_rows(&scan.rows, |r| r[k], &mut out)
+            skipscan_rows(&scan.rows, |r| r[k], &mut out, limit)
         });
     let scanned = out.len();
-    flow.is_continue().then_some((out, scanned))
+    (flow.is_continue() || scanned >= limit).then_some((out, scanned))
 }
 
 fn skipscan_rows(
     rows: &[[Id; 3]],
     mut key: impl FnMut(&[Id; 3]) -> Id,
     out: &mut Vec<Id>,
+    limit: usize,
 ) -> ControlFlow<()> {
     let mut i = 0usize;
     while i < rows.len() {
@@ -923,6 +929,9 @@ fn skipscan_rows(
         }
         if !known {
             out.push(v);
+            if out.len() >= limit {
+                return ControlFlow::Break(());
+            }
         }
         i += rows[i..].partition_point(|r| key(r) <= v).max(1);
     }
@@ -1007,7 +1016,7 @@ pub(super) fn branch_distinct_values(
         return Ok(None);
     }
     match patterns.len() {
-        1 => single_pattern_distinct(graph, &patterns[0], pvar, seen),
+        1 => single_pattern_distinct(graph, &patterns[0], pvar, seen, usize::MAX),
         2 => two_pattern_distinct(
             graph,
             &patterns,
@@ -1026,6 +1035,7 @@ pub(super) fn single_pattern_distinct(
     tp: &TriplePattern,
     pvar: &Variable,
     seen: &FxHashSet<Id>,
+    limit: usize,
 ) -> Result<Option<(Vec<Id>, usize)>, String> {
     let (id_pat, pos_vars, unsat) = prepare_pattern(graph, tp)?;
     if unsat {
@@ -1035,7 +1045,7 @@ pub(super) fn single_pattern_distinct(
         [p] => *p,
         _ => return Ok(None),
     };
-    let (vals, scanned) = match skipscan_distinct(graph, &id_pat, ppos) {
+    let (vals, scanned) = match skipscan_distinct(graph, &id_pat, ppos, limit) {
         Some(x) => x,
         None => return Ok(None),
     };
@@ -1175,7 +1185,7 @@ pub(super) fn anchor_driven_distinct(
 ) -> Result<Option<(Vec<Id>, usize)>, String> {
     // The `?p` universe (distinct `?p` in the probe range, ignoring the join) — a cheap
     // superset the answer can never exceed, so once we have collected it we can stop reading.
-    let (universe_vals, _) = match skipscan_distinct(graph, probe_ip, ppos) {
+    let (universe_vals, _) = match skipscan_distinct(graph, probe_ip, ppos, usize::MAX) {
         Some(x) => x,
         None => return Ok(None),
     };
@@ -1193,7 +1203,7 @@ pub(super) fn anchor_driven_distinct(
         // Bind the join column to this anchor member; keep the probe's other positions.
         let mut member_pat = *probe_ip;
         member_pat[jpos] = Some(m);
-        let (vals, s) = match skipscan_distinct(graph, &member_pat, ppos) {
+        let (vals, s) = match skipscan_distinct(graph, &member_pat, ppos, usize::MAX) {
             Some(x) => x,
             None => return Ok(None),
         };
@@ -1401,10 +1411,11 @@ impl CapUse {
 /// evaluated when the left already satisfies the cap; OPTIONAL — cap the left
 /// and seed eligible right patterns from its keys; Join — a capped-left
 /// probe joined through the SIP correlated path, declining when the probe misses;
-/// BIND — row-count preserving. Everything else returns `None` and the caller falls
-/// back to full evaluation — in particular DISTINCT / ORDER BY / aggregation need
-/// the full result, and a bare FILTER over a non-conjunctive inner cannot count
-/// capped rows soundly (a row may only count once it has passed every filter).
+/// BIND — row-count preserving; GRAPH — a cap in each graph, and no further graph
+/// than needed; FILTER and DISTINCT over such a shape — see [`capped_prefix`].
+/// Everything else returns `None` and the caller falls
+/// back to full evaluation — in particular ORDER BY / aggregation need the full
+/// result.
 pub(super) fn try_capped(
     graph: &Graph,
     local: &mut LocalVocab,
@@ -1422,12 +1433,24 @@ pub(super) fn try_capped(
     if crate::zk::enabled() {
         return Ok(None);
     }
-    // The general evaluator handles empty views and applies captured bindings
-    // before deciding which rows can count toward the cap.
-    if view::default_is_empty() || local.substitute_exists_domains {
+    // The general evaluator applies captured bindings before deciding which
+    // rows can count toward the cap.
+    if local.substitute_exists_domains {
+        return Ok(None);
+    }
+    // It also handles empty views. They still show the named graphs.
+    use GraphPattern as G;
+    let descends = matches!(inner, G::Graph { .. } | G::Project { .. } | G::Reduced { .. } | G::Union { .. });
+    if view::default_is_empty() && !descends {
         return Ok(None);
     }
     match inner {
+        GraphPattern::Graph { name, inner } => {
+            budget::check(0)?;
+            let b = eval_graph_named_pref(graph, local, name, inner, Visit::All, Some((cap, usage)))?;
+            budget::check_with_width(b.rows.len(), b.vars.len())?;
+            Ok(Some(b))
+        }
         GraphPattern::Project { inner, variables } => {
             Ok(try_capped(graph, local, inner, cap, usage, sink)?.map(|b| project_bindings(b, variables)))
         }
@@ -1642,6 +1665,23 @@ pub(super) fn try_capped(
             };
             Ok(Some(extend_bindings(graph, local, b, variable, expression)?))
         }
+        // A large slice is better streamed.
+        #[cfg(not(target_arch = "wasm32"))]
+        GraphPattern::Filter { inner: input, expr } if sink.is_none() => {
+            capped_prefix::try_prefix(graph, local, inner, input, cap, |local, b| {
+                filter_solutions(graph, local, input, b, expr)
+            })
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        GraphPattern::Distinct { inner: input } if sink.is_none() => {
+            if let Some(b) = capped_prefix::try_first_values(graph, input, cap)? {
+                return Ok(Some(b));
+            }
+            capped_prefix::try_prefix(graph, local, inner, input, cap, |_, b| {
+                distinct_bindings(b);
+                Ok(())
+            })
+        }
         _ => Ok(None),
     }
 }
@@ -1743,16 +1783,23 @@ pub(super) fn eval_bgp_binary_capped(
     }
     let seed = goo_seed(&prepared);
     let seed_sort_col = goo_seed_sort(&prepared, seed, pfilter(seed).map(|(c, _)| c));
-    let seed_all = scan_to_bindings(
-        graph,
-        &prepared[seed].id_pat,
-        &prepared[seed].pos_vars,
-        seed_sort_col,
-        pfilter(seed),
-        None,
-        #[cfg(feature = "semijoin-bitmap")]
-        None,
-    );
+    let scan_seed = |limit| {
+        scan_to_bindings(
+            graph,
+            &prepared[seed].id_pat,
+            &prepared[seed].pos_vars,
+            seed_sort_col,
+            pfilter(seed),
+            limit,
+            #[cfg(feature = "semijoin-bitmap")]
+            None,
+        )
+    };
+    // Often the first block is enough. The whole scan starts with the same rows.
+    #[cfg(not(target_arch = "wasm32"))]
+    let bytes = budget::byte_savepoint();
+    let mut seed_all = scan_seed(Some(CAPPED_SEED_BLOCK));
+    let mut unread = seed_all.rows.len() == CAPPED_SEED_BLOCK;
 
     #[cfg(test)]
     capped_rhs_tests::observe(0);
@@ -1760,7 +1807,7 @@ pub(super) fn eval_bgp_binary_capped(
     // filters are immutable here; each slot also keys the requested scan order.
     // Armed budgets retain the old per-step lifetime and polling: their working-set
     // estimate does not account for multiple retained RHS relations.
-    let reuse_rhs = seed_all.rows.len() > CAPPED_SEED_BLOCK && !budget::active();
+    let reuse_rhs = unread && !budget::active();
     let (mut rhs_cache, mut rhs_remaining) = capped_rhs_cache(prepared.len(), reuse_rhs);
     // Extend the plan only when a block first reaches a step. An empty
     // intermediate can skip the rest of a long chain in every block.
@@ -1772,7 +1819,15 @@ pub(super) fn eval_bgp_binary_capped(
     let mut output = sink.map(|s| JoinSink::new(s, graph, local, patterns, &residual));
     let mut acc: Option<Bindings> = None;
     let mut start = 0usize;
-    while start < seed_all.rows.len() {
+    while start < seed_all.rows.len() || unread {
+        if start > 0 && std::mem::take(&mut unread) {
+            #[cfg(not(target_arch = "wasm32"))]
+            budget::restore_bytes(bytes);
+            seed_all = scan_seed(None);
+            if start == seed_all.rows.len() {
+                break;
+            }
+        }
         #[cfg(test)]
         capped_rhs_tests::observe(1);
         let end = if start == 0 {
@@ -1858,7 +1913,7 @@ pub(super) fn eval_bgp_binary_capped(
                     #[cfg(test)]
                     capped_rhs_tests::step(start, i, "hash", scan_sort, scanned, rhs.sorted_by.as_ref());
                     result = capped_hash_join_to(
-                        &result, rhs, index, &mut rhs_remaining, end < seed_all.rows.len(), last,
+                        &result, rhs, index, &mut rhs_remaining, unread || end < seed_all.rows.len(), last,
                     );
                 } else {
                     #[cfg(test)]
@@ -2391,7 +2446,7 @@ pub(super) fn eval_graph_named(
     name: &NamedNodePattern,
     inner: &GraphPattern,
 ) -> Result<Bindings, String> {
-    eval_graph_named_pref(graph, local, name, inner, Visit::All)
+    eval_graph_named_pref(graph, local, name, inner, Visit::All, None)
 }
 
 /// (sq-zz8z, gh-51) Extracts a SOUND graph-IRI prefix from a FILTER expression scoping
@@ -2454,13 +2509,17 @@ pub(super) enum Visit<'a> {
 /// result (the caller's residual filter, if any, still runs and is then a no-op on the same rows),
 /// so results are IDENTICAL to the unindexed path; the prefix only shrinks how many graphs are
 /// visited. [`Visit::All`] (and the concrete-IRI case) keeps the original full enumeration.
+///
+/// With a `cap`, the rows follow the contract of [`try_capped`].
 pub(super) fn eval_graph_named_pref(
     graph: &Graph,
     local: &mut LocalVocab,
     name: &NamedNodePattern,
     inner: &GraphPattern,
     visit: Visit<'_>,
+    cap: Option<(usize, CapUse)>,
 ) -> Result<Bindings, String> {
+    #[cfg_attr(feature = "zk", expect(clippy::too_many_arguments, reason = "the name of the graph"))]
     fn eval_translated(
         graph: &Graph,
         local: &mut LocalVocab,
@@ -2469,6 +2528,7 @@ pub(super) fn eval_graph_named_pref(
         inner: &GraphPattern,
         _visit: Visit<'_>,
         _rows: Option<&[usize]>,
+        cap: Option<(usize, CapUse)>,
     ) -> Result<Bindings, String> {
         // Inside GRAPH the evaluation graph IS the named sub-graph: suspend a
         // view's empty-default short-circuit for the inner pattern (L1 view).
@@ -2495,7 +2555,11 @@ pub(super) fn eval_graph_named_pref(
         };
         #[cfg(target_arch = "wasm32")]
         let known = None;
-        let b = known.map_or_else(|| eval_graph_pattern(sub, &mut sub_local, inner), Ok)?;
+        let b = match (known, cap) {
+            (None, Some((cap, usage))) => try_capped(sub, &mut sub_local, inner, cap, usage, None)?,
+            (known, _) => known,
+        };
+        let b = b.map_or_else(|| eval_graph_pattern(sub, &mut sub_local, inner), Ok)?;
         let rows: Vec<Row> = b
             .rows
             .iter()
@@ -2527,6 +2591,7 @@ pub(super) fn eval_graph_named_pref(
                     inner,
                     visit,
                     None,
+                    cap,
                 ),
                 // The named graph is absent → ZERO solutions (even for `GRAPH <g> {}`,
                 // which must NOT yield the unit row), but with `inner`'s variable
@@ -2555,8 +2620,10 @@ pub(super) fn eval_graph_named_pref(
             // `None`-branch insert order, so projected results are unchanged.
             let mut out_vars: Option<Vec<Variable>> = None;
             let mut out_rows: Vec<Row> = Vec::new();
+            // Rows that name another graph are dropped below, so they can't be counted inside.
+            let inner_cap = cap.filter(|_| !pattern_has_var(inner, v));
             // `rows` are those of the known keys that belong to the graph, if any keys are known.
-            let mut per_graph = |graph: &Graph, local: &mut LocalVocab, gname: &Term, sub: &Graph, rows: Option<&[usize]>| -> Result<(), String> {
+            let mut per_graph = |graph: &Graph, local: &mut LocalVocab, gname: &Term, sub: &Graph, rows: Option<&[usize]>| -> Result<bool, String> {
                 // zk-trace: each iteration of `GRAPH ?g` tags the enclosed scans/filters with the
                 // iteration's named graph — the scope is installed INSIDE eval_translated (one
                 // place), so the operator boundary stream is not double-nested.
@@ -2569,6 +2636,7 @@ pub(super) fn eval_graph_named_pref(
                     inner,
                     visit,
                     rows,
+                    inner_cap.map(|(cap, usage)| (cap - out_rows.len(), usage)),
                 )?;
                 let gid = value_to_id(graph, local, &Value::Term(gname.clone()));
                 // Resolve this graph's columns into the shared `?g`-first schema, set on the first
@@ -2629,7 +2697,7 @@ pub(super) fn eval_graph_named_pref(
                             .collect(),
                     );
                 }
-                Ok(())
+                Ok(cap.is_some_and(|(cap, _)| out_rows.len() >= cap))
             };
             let captured = local.correlation.get(v).filter(|_| local.substitute_exists_domains);
             if let Some(target) = captured.cloned() {
@@ -2665,8 +2733,9 @@ pub(super) fn eval_graph_named_pref(
                     });
                     dataset.for_named_graphs_with_prefix(pref, |gname, sub| {
                         if failed.is_ok() && view::allows(gname) {
-                            failed =
-                                view::open(sub).and_then(|sub| per_graph(graph, local, gname, sub, None));
+                            failed = view::open(sub)
+                                .and_then(|sub| per_graph(graph, local, gname, sub, None))
+                                .map(|_| ());
                         }
                     });
                     failed?;
@@ -2675,8 +2744,9 @@ pub(super) fn eval_graph_named_pref(
                 _ => {
                     // Unopened graphs open together first: they outlive this query, and opened
                     // one by one below they would be scattered between its short-lived rows.
+                    // A cap can stop before most graphs, and leaves those closed.
                     for (gname, sub) in dataset.named() {
-                        if !sub.is_open() && view::allows(gname) {
+                        if cap.is_none() && !sub.is_open() && view::allows(gname) {
                             view::open(sub)?;
                         }
                     }
@@ -2684,7 +2754,9 @@ pub(super) fn eval_graph_named_pref(
                         if !view::allows(gname) {
                             continue; // not visible under the installed dataset view (L1)
                         }
-                        per_graph(graph, local, gname, view::open(sub)?, None)?;
+                        if per_graph(graph, local, gname, view::open(sub)?, None)? {
+                            break;
+                        }
                     }
                 }
             }
@@ -2886,6 +2958,7 @@ pub(super) fn eval_pattern_to(
                         &NamedNodePattern::Variable(gv.clone()),
                         ginner,
                         Visit::Prefix(&prefix),
+                        None,
                     )?;
                     // (sq-7d3dj.30.11) Install the static non-literal column set for the
                     // id-level FILTER fast path, scoped to this one dispatch.
@@ -4131,7 +4204,7 @@ mod distinct_scan_tests {
             let flow = skipscan_rows(&rows, |r| {
                 reads += 1;
                 r[0]
-            }, &mut ids);
+            }, &mut ids, usize::MAX);
             assert!(flow.is_continue());
             assert_eq!(ids, [0, 1, 2, 3]);
             // One run head and at most one binary search per distinct key.
@@ -4256,7 +4329,7 @@ mod distinct_scan_tests {
             .unwrap()
             .unwrap();
             assert!(hits.windows(2).all(|w| w[0] < w[1]));
-            let (ids, _) = skipscan_distinct(pending, &[None; 3], 1).unwrap();
+            let (ids, _) = skipscan_distinct(pending, &[None; 3], 1, usize::MAX).unwrap();
             assert!(ids.windows(2).all(|w| w[0] < w[1]));
         }
     }
@@ -4318,7 +4391,7 @@ mod distinct_scan_tests {
                         let ids = collect_var_ids_sorted(&graph, pattern, 2);
                         assert_eq!(ids.is_some(), fits);
                     } else {
-                        assert_eq!(skipscan_distinct(&graph, pattern, 2).is_some(), fits);
+                        assert_eq!(skipscan_distinct(&graph, pattern, 2, usize::MAX).is_some(), fits);
                     }
                     assert_eq!(POLLS.get(), polls);
                     assert_eq!(budget::exhausted(0), !fits);

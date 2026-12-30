@@ -203,11 +203,8 @@ fn capped_rhs_named_view_overlay_and_residual_exists() {
     let (base, steps) = trace(|| crate::query(&graph, query).unwrap());
     assert_eq!(base.rows.len(), 2);
     assert_eq!(base.rows[0], base.rows[1]);
-    // EXISTS is deliberately non-conjunctive: prove the existing fallback remains.
-    assert!(
-        steps.is_empty(),
-        "EXISTS must retain the scope-safe fallback"
-    );
+    // EXISTS is deliberately non-conjunctive: it tests the solutions of a capped group.
+    assert!(steps.iter().any(|s| s.scanned), "{steps:?}");
     let eligible = query.replace(" && EXISTS { ?s :visible true }", "");
     let (eligible_base, eligible_steps) = trace(|| crate::query(&graph, &eligible).unwrap());
     assert_eq!(eligible_base.rows.len(), 3);
@@ -255,7 +252,7 @@ fn capped_rhs_named_view_overlay_and_residual_exists() {
     let (changed, changed_steps) = trace(|| crate::query(&graph, query).unwrap());
     assert_eq!(changed.rows.len(), 1);
     assert_eq!(changed.rows[0], base.rows[0]);
-    assert!(changed_steps.is_empty(), "overlay EXISTS retains fallback");
+    assert!(changed_steps.iter().any(|s| s.scanned), "{changed_steps:?}");
     let (eligible_overlay, overlay_steps) = trace(|| crate::query(&graph, &eligible).unwrap());
     assert_eq!(eligible_overlay.rows.len(), 2);
     assert!(overlay_steps.iter().any(|s| s.scanned));

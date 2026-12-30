@@ -90,7 +90,7 @@ pub(super) fn eval_known(
         required: matches!(name, NamedNodePattern::NamedNode(_)),
         left_out: Cell::new(false),
     };
-    let b = eval_graph_named_pref(graph, local, name, inner, Visit::Keys(&keys))?;
+    let b = eval_graph_named_pref(graph, local, name, inner, Visit::Keys(&keys), None)?;
     Ok((!keys.left_out.get()).then_some(b))
 }
 

@@ -683,6 +683,10 @@ pub(crate) mod path_group;
 mod path_group_tests;
 /// Set-at-a-time EXISTS.
 #[cfg(not(target_arch = "wasm32"))]
+mod capped_prefix;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod capped_prefix_tests;
+#[cfg(not(target_arch = "wasm32"))]
 mod exists_join;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod exists_join_tests;
