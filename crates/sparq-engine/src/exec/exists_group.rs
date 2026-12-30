@@ -15,6 +15,7 @@
 
 use super::exists_join::{compares_literals_only, pair, single_pass};
 use super::*;
+use std::sync::Arc;
 use crate::algebra_walk::{all_pattern, Visitor};
 
 #[cfg(test)]
@@ -119,7 +120,7 @@ enum Plan<'a> {
 
 struct Planner {
     /// The outer variables that the group mentions, with example values.
-    captures: FxHashMap<Variable, Term>,
+    captures: FxHashMap<Variable, Arc<Term>>,
     /// Does substitution remove the keys from the domains that MINUS compares?
     substituted: bool,
     /// Do nested tests follow the same rule?
@@ -127,7 +128,7 @@ struct Planner {
 }
 
 impl Planner {
-    fn new(pattern: &GraphPattern, captures: FxHashMap<Variable, Term>) -> Self {
+    fn new(pattern: &GraphPattern, captures: FxHashMap<Variable, Arc<Term>>) -> Self {
         let nested = exists_domain::has_projection_or_optional(pattern);
         let substituted = nested || exists_domain::required(pattern, &captures);
         Self {
@@ -580,7 +581,8 @@ fn certain(p: &GraphPattern) -> FxHashSet<Variable> {
 
 /// Could a keyed plan answer the test for some outer solutions?
 pub(super) fn applies(outer: &Bindings, pattern: &GraphPattern) -> bool {
-    let example = |term: Term| -> FxHashMap<Variable, Term> {
+    let example = |term: Term| -> FxHashMap<Variable, Arc<Term>> {
+        let term = Arc::new(term);
         let mentioned = outer.vars.iter().filter(|v| pattern_has_var(pattern, v));
         mentioned.map(|v| (v.clone(), term.clone())).collect()
     };
@@ -670,7 +672,7 @@ pub(super) fn matches(
             .vars
             .iter()
             .cloned()
-            .zip(terms.map(|t| t.expect("bound")))
+            .zip(terms.map(|t| Arc::new(t.expect("bound"))))
             .collect();
         match Planner::new(pattern, captures).plan(pattern) {
             Some(plan) => plans.push(plan),
