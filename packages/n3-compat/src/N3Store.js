@@ -1,6 +1,6 @@
 // **N3Store** objects store N3 quads by graph in memory.
 import { Readable } from 'readable-stream';
-import { default as N3DataFactory, Term, termToId, termFromId } from './N3DataFactory';
+import { default as N3DataFactory, Term, NamedNode, termToId, termFromId } from './N3DataFactory';
 import namespaces from './IRIs';
 import { isDefaultGraph } from './N3Util';
 import N3Writer from './N3Writer';
@@ -24,14 +24,20 @@ function finalizeObserver({ store, observer }) {
 // that starts with such a marker (as relative IRIs can) is wrapped in < and >.
 const markedIRI = /^[?_"[.<]/;
 function entityKey(term) {
+  // The IDs of most terms of this library are their keys, except those of quads, which are empty.
+  // IRIs usually start with a letter, which never marks a term type.
+  if (term instanceof Term) {
+    const { id } = term;
+    if (id === '' ? term.termType !== 'Quad' : id.charCodeAt(0) >= 0x61 || !(term instanceof NamedNode))
+      return id;
+  }
   // Strings are term ids, which only need wrapping when they are IRIs starting with < or .
   if (typeof term === 'string') {
     const first = term.charCodeAt(0);
     return first !== 0x3C && first !== 0x2E || term === '<>' ? term : `<${term}>`;
   }
-  // IDs of IRIs usually start with a lowercase scheme letter, which never marks a term type
   const id = termToId(term);
-  if (id.charCodeAt(0) >= 0x61 || !term)
+  if (!term)
     return id;
   // Keys of quoted triples are built from the keys of their components
   if (term.termType === 'Quad')
@@ -53,10 +59,11 @@ function nestedKey(term) {
 // ## Constructor
 export class N3EntityIndex {
   constructor(options = {}) {
-    // `_numbers` maps the keys of entities such as `http://xmlns.com/foaf/0.1/name` to numbers,
+    // `_ids` maps the keys of entities such as `http://xmlns.com/foaf/0.1/name` to numbers,
     // so that the index of quads only has numbers. The default graph has the number 1.
-    this._numbers = new Map([['', 1]]);
-    // inverse of `_numbers`
+    this._ids = Object.create(null);
+    this._ids[''] = 1;
+    // inverse of `_ids`
     this._entities = ['', ''];
     // `_terms` keeps terms, unless a custom factory creates them
     this._terms = [null, null];
@@ -64,19 +71,11 @@ export class N3EntityIndex {
     this._blankNodeIndex = 0;
     this._factory = options.factory || N3DataFactory;
     this._keepsTerms = this._factory === N3DataFactory;
-    // Consecutive quads often have the same subject
-    this._lastKey = '';
-    this._lastNumber = 1;
   }
 
   // ### `_id` is the last number
   get _id() {
     return this._entities.length - 1;
-  }
-
-  // ### `_ids` returns all keys with their numbers as an object
-  get _ids() {
-    return Object.assign(Object.create(null), Object.fromEntries(this._numbers));
   }
 
   // ### `_term` returns the term with the given number
@@ -106,7 +105,7 @@ export class N3EntityIndex {
   // ### `_key` returns the key of a term, or undefined if the term has parts without number.
   // With `add`, the parts get numbers.
   _key(term, add) {
-    if (term && term.termType === 'Quad') {
+    if (term && !term.id && term.termType === 'Quad') {
       let key = '';
       const parts = [term.subject, term.predicate, term.object];
       // This assumes that no graph term is present - we may wish to error if there is one
@@ -125,28 +124,27 @@ export class N3EntityIndex {
 
   // ### `_termToNumericId` returns the number of a term, or undefined if it has none
   _termToNumericId(term) {
-    const key = this._key(term, false);
-    return key === this._lastKey ? this._lastNumber : this._numbers.get(key);
+    if (typeof term !== 'string')
+      return this._ids[this._key(term, false)];
+    // The string is the key unless it starts with < or . as an IRI (see `entityKey`). Read the first
+    // character from the key after a match, which is cheaper than from a concatenated string.
+    const number = this._ids[term], first = (number ? this._entities[number] : term).charCodeAt(0);
+    return first !== 0x3C && first !== 0x2E ? number : this._ids[entityKey(term)];
   }
 
   // ### `_termToNewNumericId` returns the number of a term, and adds the term if it has none
   _termToNewNumericId(term) {
+    if (typeof term === 'string')
+      return this._termToNumericId(term) || this._addEntity(entityKey(term), null);
     const key = this._key(term, true);
-    if (key === this._lastKey)
-      return this._lastNumber;
-    let number = this._numbers.get(key);
-    if (number === undefined)
-      number = this._addEntity(key, term);
-    this._lastKey = key;
-    return this._lastNumber = number;
+    return this._ids[key] || this._addEntity(key, term);
   }
 
+  // ### `_addEntity` gives the next number to a key.
+  // Terms of the default factory can be returned as they are.
   _addEntity(key, term) {
-    const number = this._entities.push(key) - 1;
-    this._numbers.set(key, number);
-    // Terms of the default factory can be returned as they are
     this._terms.push(this._keepsTerms && term instanceof Term && term.termType !== 'Quad' ? term : null);
-    return number;
+    return this._ids[key] = this._entities.push(key) - 1;
   }
 
   createBlankNode(suggestedName) {
@@ -154,13 +152,13 @@ export class N3EntityIndex {
     // Generate a name based on the suggested name
     if (suggestedName) {
       name = suggestedName = `_:${suggestedName}`, index = 1;
-      while (this._numbers.has(name))
+      while (this._ids[name])
         name = suggestedName + index++;
     }
     // Generate a generic blank node name
     else {
       do { name = `_:b${this._blankNodeIndex++}`; }
-      while (this._numbers.has(name));
+      while (this._ids[name]);
     }
     // Add the blank node to the entities, avoiding the generation of duplicates
     this._addEntity(name, null);
@@ -366,16 +364,15 @@ export default class N3Store {
   }
 
   // ### `_addFrom` adds the quads of a store that shares this store's entity index,
-  // so no terms need to be converted. With `other`, it only adds the quads that are
-  // in that store (if `wanted`) or not in it.
-  _addFrom(store, other = null, wanted = false) {
+  // so no terms need to be converted. With `other`, it only adds the quads that are not in that store.
+  _addFrom(store, other = null) {
     if (other === null && this._size === 0 && this._observers === null)
       this._index = store._index.clone(), this._size = this._index.size;
     else {
       const cursor = store._index.match(), { quads } = cursor;
       for (let at; (at = cursor.next()) >= 0;) {
         const subject = quads[at], predicate = quads[at + 1], object = quads[at + 2], graph = quads[at + 3];
-        if (other === null || other._index.has(subject, predicate, object, graph) === wanted)
+        if (other === null || !other._index.has(subject, predicate, object, graph))
           this._addQuad(subject, predicate, object, graph);
       }
     }
@@ -403,10 +400,15 @@ export default class N3Store {
         (object === undefined || object === null) &&
         (graph === undefined || graph === null))
       ({ subject: subjectOrQuad, predicate, object, graph } = subjectOrQuad);
+    // Fully bound quads need no pattern
+    if (subjectOrQuad && predicate && object && graph !== undefined && graph !== null) {
+      const subjectId = this._termToNumericId(subjectOrQuad), predicateId = this._termToNumericId(predicate),
+          objectId = this._termToNumericId(object), graphId = this._termToNumericId(graph);
+      return !!subjectId && !!predicateId && !!objectId && !!graphId &&
+        this._index.has(subjectId, predicateId, objectId, graphId);
+    }
     const pattern = this._pattern(subjectOrQuad, predicate, object, graph);
-    if (pattern === null)
-      return false;
-    return pattern.includes(0) ? this._index.match(...pattern).next() >= 0 : this._index.has(...pattern);
+    return pattern !== null && this._index.match(...pattern).next() >= 0;
   }
 
   // ### `import` adds a stream of quads to the store
@@ -837,7 +839,7 @@ export default class N3Store {
       return new N3Store({ entityIndex: this._entityIndex });
 
     if ((other instanceof N3Store) && other._entityIndex === this._entityIndex) {
-      return new N3Store({ entityIndex: this._entityIndex })._addFrom(this, other, false);
+      return new N3Store({ entityIndex: this._entityIndex })._addFrom(this, other);
     }
 
     return this.filter(quad => !other.has(quad));
@@ -877,8 +879,11 @@ export default class N3Store {
 
     if (other instanceof N3Store && this._entityIndex === other._entityIndex) {
       const store = new N3Store({ entityIndex: this._entityIndex });
-      return other === this ? store._addFrom(this) :
-        other._index.size < this._index.size ? store._addFrom(other, this, true) : store._addFrom(this, other, true);
+      if (other === this)
+        return store._addFrom(this);
+      this._index.intersect(other._index, store._index);
+      store._size = store._index.size;
+      return store;
     }
 
     // Test the quads of the smaller dataset against the larger one

@@ -131,7 +131,8 @@ class Cursor {
   constructor(index, order, parts) {
     this.index = index;
     this.quads = index.quads;
-    this.epoch = index.epoch;
+    this.state = index.state;
+    this.removals = index.removals;
     this.order = order;
     // Lists of slots, each with its current place and its end
     this.parts = parts;
@@ -149,8 +150,9 @@ class Cursor {
         slot = this.slots[this.place++];
       else if (this.parts.length < 2 || (slot = this.nextOfParts()) < 0)
         return -1;
-      const { index, quads } = this, { dead } = index, at = slot * 4;
-      if (index.epoch === this.epoch && (dead === null || dead[slot] === 0) ||
+      const { index, state, quads } = this, removal = state.dead === null ? 0 : state.dead[slot], at = slot * 4;
+      // If the quad was removed after the start, or got another slot, look whether it is there now
+      if (removal === 0 && index.state === state || (removal === 0 || removal > this.removals) &&
           index.has(quads[at], quads[at + 1], quads[at + 2], quads[at + 3]))
         return at;
     }
@@ -178,13 +180,13 @@ export default class QuadIndex {
     this.length = this.size = 0;
     // The hash table has the numbers of slots, counted from 1. It is made when it is needed.
     this.table = null;
-    // Marks the slots of removed quads
-    this.dead = null;
-    // Changes when quads get other slots
-    this.epoch = 0;
+    // `dead` has the number of the removal for the slots of removed quads, and 0 for the others.
+    // There is a new object when the quads get other slots.
+    this.state = { dead: null };
+    this.removals = 0;
     this.orders = null;
     // The number of quads in every graph
-    this.graphs = new Map();
+    this.graphs = null;
     this.graph = null;
   }
 
@@ -202,7 +204,7 @@ export default class QuadIndex {
   }
 
   makeTable() {
-    const { quads, dead, length } = this;
+    const { quads, length, state: { dead } } = this;
     let capacity = 16;
     while (capacity < this.size * 2 + 2)
       capacity *= 2;
@@ -250,6 +252,8 @@ export default class QuadIndex {
     this.length++;
     this.size++;
     if (this.graph === null || this.graph.id !== graph) {
+      if (this.graphs === null)
+        this.graphs = new Map();
       this.graph = this.graphs.get(graph);
       if (this.graph === undefined)
         this.graphs.set(graph, this.graph = { id: graph, size: 0 });
@@ -258,21 +262,21 @@ export default class QuadIndex {
   }
 
   reserve(slots) {
-    const { quads, dead } = this;
+    const { quads, state } = this, { dead } = state;
     (this.quads = new Uint32Array(slots * 4)).set(quads);
     if (dead !== null)
-      (this.dead = new Uint8Array(slots)).set(dead);
+      (state.dead = new Uint32Array(slots)).set(dead);
   }
 
   // Removes a quad and returns whether it was there
   remove(subject, predicate, object, graph) {
     if (!this.has(subject, predicate, object, graph))
       return false;
-    const { table, quads } = this, mask = table.length - 1;
+    const { table, quads, state } = this, mask = table.length - 1;
     let free = this.find(subject, predicate, object, graph);
-    if (this.dead === null)
-      this.dead = new Uint8Array(quads.length / 4);
-    this.dead[table[free] - 1] = 1;
+    if (state.dead === null)
+      state.dead = new Uint32Array(quads.length / 4);
+    state.dead[table[free] - 1] = ++this.removals;
     // Move the quads after it, so that the search for them doesn't end at the free place
     for (let place = free + 1 & mask, slot; (slot = table[place]) !== 0; place = place + 1 & mask) {
       const at = slot * 4 - 4, home = hash(quads[at], quads[at + 1], quads[at + 2], quads[at + 3]);
@@ -294,7 +298,7 @@ export default class QuadIndex {
 
   // Frees the slots of removed quads
   compact() {
-    const { quads, dead, length, size } = this, slots = new Uint32Array(length + 1);
+    const { quads, length, size, state: { dead } } = this, slots = new Uint32Array(length + 1);
     this.quads = new Uint32Array(Math.max(8, size + (size >> 1)) * 4);
     let next = 0;
     for (let slot = 0; slot < length; slot++) {
@@ -316,8 +320,8 @@ export default class QuadIndex {
       }
     }
     this.length = next;
-    this.table = this.dead = null;
-    this.epoch++;
+    this.table = null;
+    this.state = { dead: null };
   }
 
   // Returns the sorted lists of slots that together have all quads.
@@ -325,7 +329,7 @@ export default class QuadIndex {
   runs(number) {
     const orders = this.orders || (this.orders = ORDERS.map(() => null));
     const order = orders[number] || (orders[number] = { done: 0, runs: [] });
-    const { quads, dead, length } = this, { runs, done } = order;
+    const { quads, length, state: { dead } } = this, { runs, done } = order;
     if (done < length) {
       let slots = new Uint32Array(length - done), count = 0;
       for (let slot = done; slot < length; slot++)
@@ -342,24 +346,8 @@ export default class QuadIndex {
     return runs;
   }
 
-  // Finds the quads that match the pattern, in which 0 and undefined match everything.
-  // They come sorted by graph, and in every graph like in N3.js: patterns with an object and without
-  // a predicate, or with a subject and an object, by object; other patterns with a predicate and
-  // without a subject by predicate; all others by subject.
-  match(subject, predicate, object, graph) {
-    const first = object && (subject || !predicate) ? 2 : !subject && predicate ? 1 : 0;
-    const keys = first === 0 ? [subject, predicate, object] :
-        first === 1 ? [predicate, object, subject] : [object, subject, predicate];
-    let depth = keys[0] ? keys[1] ? keys[2] ? 3 : 2 : 1 : 0;
-    let number = first;
-    // With a single graph, its number can be given, which saves the orders for all graphs
-    if (!graph && this.graphs.size === 1)
-      [graph] = this.graphs.keys();
-    if (graph)
-      keys.unshift(graph), depth++;
-    else if (depth !== 0)
-      number += 3;
-
+  // Returns the parts of the sorted lists in which the slots have the given first keys
+  ranges(number, keys, depth) {
     const { quads } = this, order = ORDERS[number], parts = [];
     for (const slots of this.size === 0 ? [] : this.runs(number)) {
       let place = 0, end = slots.length;
@@ -371,20 +359,42 @@ export default class QuadIndex {
       if (place < end)
         parts.push({ slots, place, end });
     }
-    const cursor = new Cursor(this, order, parts);
+    return parts;
+  }
+
+  // Finds the quads that match the pattern, in which 0 and undefined match everything.
+  // They come sorted by graph, and in every graph like in N3.js: patterns with an object and without
+  // a predicate, or with a subject and an object, by object; other patterns with a predicate and
+  // without a subject by predicate; all others by subject.
+  match(subject, predicate, object, graph) {
+    let number = object && (subject || !predicate) ? 2 : !subject && predicate ? 1 : 0, depth = 0;
+    const first = number, keys = number === 0 ? [subject, predicate, object] :
+        number === 1 ? [predicate, object, subject] : [object, subject, predicate];
+    while (keys[depth])
+      depth++;
+    // With a single graph, its number can be given, which saves the orders for all graphs
+    if (!graph && this.size !== 0 && this.graphs.size === 1)
+      [graph] = this.graphIds();
+    if (graph)
+      keys.unshift(graph), depth++;
+    else if (depth !== 0)
+      number += 3;
+
+    const parts = this.ranges(number, keys, depth), cursor = new Cursor(this, ORDERS[number], parts);
     if (number < 3 || parts.length === 0)
       return cursor;
-
     // Sort by graph
     let slots = new Uint32Array(parts.reduce((sum, { place, end }) => sum + end - place, 0)), length = 0;
     for (let at; (at = cursor.next()) >= 0;)
       slots[length++] = at / 4;
-    slots = sort(quads, length === slots.length ? slots : slots.slice(0, length), GRAPH);
+    slots = sort(this.quads, length === slots.length ? slots : slots.slice(0, length), GRAPH);
     return new Cursor(this, ORDERS[first], [{ slots, place: 0, end: length }]);
   }
 
   // Counts the quads that match the pattern
   count(subject, predicate, object, graph) {
+    if (this.size === 0)
+      return 0;
     if (!subject && !predicate && !object) {
       if (!graph)
         return this.size;
@@ -393,15 +403,74 @@ export default class QuadIndex {
     }
     if (subject && predicate && object && graph)
       return this.has(subject, predicate, object, graph) ? 1 : 0;
-    const cursor = this.match(subject, predicate, object, graph);
-    let count = 0;
-    if (this.length === this.size)
-      for (const { place, end } of cursor.parts)
-        count += end - place;
+    if (!graph && this.graphs.size === 1)
+      [graph] = this.graphIds();
+    // The first keys of the order that has the given ones first
+    let number = subject ? object && !predicate ? 2 : 0 : predicate ? 1 : 2, depth = 0;
+    const keys = number === 0 ? [subject, predicate, object] :
+        number === 1 ? [predicate, object, subject] : [object, subject, predicate];
+    while (keys[depth])
+      depth++;
+    if (graph)
+      keys.unshift(graph), depth++;
     else
-      while (cursor.next() >= 0)
-        count++;
+      number += 3;
+    const { dead } = this.state;
+    let count = 0;
+    for (const { slots, place, end } of this.ranges(number, keys, depth)) {
+      count += end - place;
+      if (this.length !== this.size)
+        for (let i = place; i < end; i++)
+          if (dead[slots[i]] !== 0)
+            count--;
+    }
     return count;
+  }
+
+  // Adds the quads that are in both indexes to an empty one
+  intersect(other, result) {
+    const [small, large] = this.size < other.size ? [this, other] : [other, this];
+    if (small.size === 0)
+      return;
+    if (small.size < large.size >> 4) {
+      const cursor = small.match(), { quads } = cursor;
+      for (let at; (at = cursor.next()) >= 0;)
+        if (large.has(quads[at], quads[at + 1], quads[at + 2], quads[at + 3]))
+          result.append(quads[at], quads[at + 1], quads[at + 2], quads[at + 3]);
+      return;
+    }
+    // Go through both in the same order, and skip what the other doesn't have
+    let left = small, right = large, slots = left.sorted(), others = right.sorted(), i = 0, j = 0;
+    const isDead = ({ state: { dead } }, slot) => dead !== null && dead[slot] !== 0;
+    const keys = [0, 0, 0, 0], [order] = ORDERS;
+    while (i < slots.length && j < others.length) {
+      const at = slots[i] * 4, { quads } = left;
+      for (let key = 0; key < 4; key++)
+        keys[key] = quads[at + order[key]];
+      // The first place in the other list that is not before this quad
+      let step = 1;
+      while (j < others.length && compareKeys(right.quads, others[j], order, keys, 4) < 0)
+        j += step, step *= 2;
+      if (step > 2)
+        j = lowerBound(right.quads, others, j - (step >> 1) + 1, Math.min(j, others.length), order, keys, 4);
+      if (j < others.length && compareKeys(right.quads, others[j], order, keys, 4) === 0) {
+        if (!isDead(left, slots[i]) && !isDead(right, others[j]))
+          result.append(quads[at], quads[at + 1], quads[at + 2], quads[at + 3]);
+        j++;
+      }
+      i++;
+      [left, right, slots, others, i, j] = [right, left, others, slots, j, i];
+    }
+  }
+
+  // Returns all slots by graph and subject in a single list
+  sorted() {
+    const runs = this.runs(0);
+    while (runs.length > 1) {
+      const last = runs.pop();
+      runs.push(merge(this.quads, runs.pop(), last, ORDERS[0]));
+    }
+    return runs[0];
   }
 
   // Calls the function with the numbers in the given place of all quads that match the pattern.
@@ -434,15 +503,15 @@ export default class QuadIndex {
 
   // Calls the function once with every number that follows the given keys in the order
   forEachKey(number, depth, keys, callback) {
-    const { quads } = this, order = ORDERS[number], runs = this.runs(number), found = [];
+    const { quads, state: { dead } } = this, order = ORDERS[number], runs = this.runs(number), found = [];
     for (const slots of runs) {
       let place = lowerBound(quads, slots, 0, slots.length, order, keys, depth);
       while (place < slots.length && compareKeys(quads, slots[place], order, keys, depth) === 0) {
         const key = keys[depth] = quads[slots[place] * 4 + order[depth]];
         const end = upperBound(quads, slots, place, slots.length, order, keys, depth + 1);
         // One of the quads with this key must still be there
-        if (this.dead !== null)
-          while (place < end && this.dead[slots[place]] === 1)
+        if (dead !== null)
+          while (place < end && dead[slots[place]] !== 0)
             place++;
         if (place < end)
           found.push(key);
@@ -458,7 +527,7 @@ export default class QuadIndex {
 
   // The graphs in the order of their numbers
   graphIds() {
-    const ids = [...this.graphs.keys()];
+    const ids = this.size === 0 ? [] : [...this.graphs.keys()];
     return ids.length > 1 ? ids.sort((a, b) => a - b) : ids;
   }
 
@@ -471,8 +540,8 @@ export default class QuadIndex {
     copy.length = copy.size = this.size;
     copy.table = this.table && this.table.slice();
     copy.orders = this.orders && this.orders.map(order => order && { done: order.done, runs: order.runs.slice() });
-    for (const { id, size } of this.graphs.values())
-      copy.graphs.set(id, { id, size });
+    if (this.size !== 0)
+      copy.graphs = new Map([...this.graphs].map(([id, { size }]) => [id, { id, size }]));
     return copy;
   }
 }
