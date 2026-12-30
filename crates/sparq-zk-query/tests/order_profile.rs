@@ -442,7 +442,8 @@ fn check_capture_rows() {
         quads_per_credential: 4,
         rows_per_table: 4,
     };
-    let query = "SELECT ?s { ?s <urn:p> ?k FILTER EXISTS { FILTER(?k = <urn:key>) } }
+    let query =
+        "SELECT ?s { ?s <urn:p> ?k FILTER EXISTS { BIND(?k AS ?z) FILTER(?z = <urn:key>) } }
                  ORDER BY ?k LIMIT 1";
     let plan = lower(query, bounds).unwrap();
     let nodes = plan.nodes().len();
