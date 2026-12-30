@@ -1,0 +1,14 @@
+{
+ "pr": 8114,
+ "sha": "a09780b99faf6e081f7f4ecc3c0655046509e54a",
+ "title": "fix(n3-patch): refuse a formula as the patch resource",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2026-12-30T23:42:23.787219+00:00",
+ "hold_from": "2026-12-30T23:42:23.787219+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
