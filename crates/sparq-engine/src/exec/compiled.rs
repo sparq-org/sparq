@@ -2846,7 +2846,8 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
     if target == XsdCast::String {
         // STR semantics with VALUE canonicalisation for typed sources: booleans print
         // true/false, decimals trim trailing zeros ("0.0" -> "0"), float/double print
-        // plain when integral ("0E1" -> "0") — everything else keeps its lexical.
+        // plain digits unless they are large or small ("0E1" -> "0", "1e6" -> "1.0E6") —
+        // everything else keeps its lexical.
         if let Some(b) = as_bool_val(v) {
             return Some(typed(b.to_string(), xsd::STRING));
         }
@@ -2854,11 +2855,11 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
             let s = match n {
                 Num::Int(i) => i.to_string(),
                 Num::Dec(d) => dec_trim(d),
-                // plain shortest decimal form, never scientific ("0E1" -> "0",
-                // "1.25"^^xsd:float -> "1.25")
-                Num::Float(f) if f.is_finite() => format!("{f}"),
-                Num::Double(f) if f.is_finite() => format!("{f}"),
-                other => other.lexical(),
+                // XPath F&O §19.1.2.2: plain digits if 0.000001 <= |x| < 1000000 or zero,
+                // else the canonical form.
+                Num::Float(f) if f == 0.0 || (1e-6..1e6).contains(&f.abs()) => format!("{f}"),
+                Num::Double(f) if f == 0.0 || (1e-6..1e6).contains(&f.abs()) => format!("{f}"),
+                other => other.canonical_lexical(),
             };
             return Some(typed(s, xsd::STRING));
         }
@@ -2887,6 +2888,14 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
                     && temporal_of_lit(l).is_some() =>
             {
                 typed(l.value().to_string(), xsd::DATE_TIME)
+            }
+            // XPath F&O §19.1.6: a date becomes its midnight, in its timezone.
+            Value::Term(Term::Literal(l)) if l.datatype() == xsd::DATE && temporal_of_lit(l).is_some() => {
+                // `Z` or `+hh:mm`; the date itself has no colon.
+                let date = l.value();
+                let end = if date.ends_with('Z') { 1 } else if date.contains(':') { 6 } else { 0 };
+                let (date, tz) = date.split_at(date.len() - end);
+                typed(format!("{date}T00:00:00{tz}"), xsd::DATE_TIME)
             }
             _ => match src_str() {
                 Some(s) if parse_datetime(&s).is_some() => typed(s, xsd::DATE_TIME),
