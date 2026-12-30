@@ -88,7 +88,7 @@ WORKFLOWS = ROOT / ".github/workflows"
 # absent: their findings are swallowed by design, so they cannot be red. Three suites below
 # still pass when part of what they run fails: `site-visual` and `site-e2e-hero` are advisory
 # (their failures open an issue instead), and `notation3tests` only reports its score. The
-# same holds for the advisory macOS rows and the desktop end-to-end job of `gui`.
+# same holds for the desktop end-to-end job of `gui`.
 # scripts/tests/test_pr_trigger_policy.py keeps this list inside the set of workflows that
 # run post-merge, and scripts/tests/test_main_health.py requires every one of them to accept
 # a `workflow_dispatch`: without that, a commit with no run could never be made releasable.

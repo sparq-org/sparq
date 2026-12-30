@@ -255,7 +255,7 @@ fn bench_bound_endpoint_pushdown_1m_edges() {
 
     // BEFORE: the previous algorithm — full all-pairs closure, then filter.
     let t = Instant::now();
-    let full = transitive_closure_pairs(path_pairs(&g, &knows, PathEnds::NONE).unwrap());
+    let full = transitive_closure_pairs(path_pairs(&g, &knows, PathEnds::NONE).unwrap()).unwrap();
     let before = t.elapsed().as_secs_f64();
     let s0 = starts[0];
     let filtered = full.iter().filter(|&&(x, _)| x == s0).count();

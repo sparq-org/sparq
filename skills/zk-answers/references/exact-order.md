@@ -1,7 +1,7 @@
 # Exact ordering and projection rules
 
-Upgrade both endpoints to experimental, externally unaudited `algebra-bn254-v15`.
-Regenerate pre-v15 setup, pins and stored requests. Method identifiers
+Upgrade both endpoints to experimental, externally unaudited `algebra-bn254-v16`.
+Regenerate pre-v16 setup, pins and stored requests. Method identifiers
 and signed columns are unchanged. Mixed profiles fail
 before selection. See [IRIPATH2 migration](#relative-iris).
 

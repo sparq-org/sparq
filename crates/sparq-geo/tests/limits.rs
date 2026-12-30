@@ -760,6 +760,40 @@ fn overlays_of_long_segments_are_fast_or_limited() {
 }
 
 #[test]
+fn overlays_that_split_without_end_are_limited() {
+    // Rings of long strokes that nearly coincide. They cross only a few times, but every
+    // rounding of a crossing makes them cross again.
+    let ring = |n: usize, mut seed: u64| {
+        let extent = f64::from(1 << 30);
+        let (sin, cos) = 1.2_f64.sin_cos();
+        // Offsets from 0 to 12 without a pattern.
+        let mut offset = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            12.0 * (seed >> 40) as f64 / f64::from(1 << 24)
+        };
+        let path: Vec<_> = (0..n)
+            .map(|i| {
+                let x = extent * ((i % 2) as f64 * 1.2 - 0.6) + offset();
+                let y = offset() * 2.0 - 2.0;
+                (x * cos - y * sin, x * sin + y * cos)
+            })
+            .collect();
+        vertices(path.iter().copied().chain([path[0]]))
+    };
+    let start = std::time::Instant::now();
+    let [a, b] = [1, 2].map(|seed| wkt(&format!("POLYGON(({}))", ring(101, seed))));
+    assert_limited(call("union", &[a, b]));
+    // One of these lines stays below the limit. They share it, or each would cost as much.
+    let lines: Vec<_> = (0..40).map(|y| format!("(0 {y}, 1 {y})")).collect();
+    let lines = wkt(&format!("MULTILINESTRING({})", lines.join(", ")));
+    let polygon = wkt(&format!("POLYGON(({}))", ring(21, 2)));
+    assert_limited(call("intersection", &[lines, polygon]));
+    assert!(start.elapsed().as_secs() < 120, "{:?}", start.elapsed());
+    // The limit is per overlay, so the next one is not affected.
+    assert!(call("union", &[wkt(SQUARE), wkt(SQUARE)]).is_ok());
+}
+
+#[test]
 fn planar_distance_does_not_depend_on_the_size() {
     // Degenerate and ordinary parts, all within 2 units of (x, 0).
     let parts = |x: i32| {

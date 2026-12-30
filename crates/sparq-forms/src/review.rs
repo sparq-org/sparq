@@ -165,7 +165,7 @@ pub fn review(
 ) -> Result<Review, Refusal> {
     sparq_shacl::with_query_budget(decorate::budget(), |_| {
         let context = Context::new(data, shapes, focus, form);
-        let mut baseline = context.derive(&context.data);
+        let mut baseline = context.derive(&context.data)?;
         if edit.before.is_some() && !opts.rebase {
             decorate::attach(&mut baseline, &context.data, shapes, &context.model);
         }
@@ -227,7 +227,7 @@ fn review_patch(
     let prepare =
         |limits: &QueryBudget| {
             let context = Context::new(data, shapes, focus, form);
-            let baseline = context.derive(&context.data);
+            let baseline = context.derive(&context.data)?;
             let mut current = baseline.clone();
             decorate::attach(&mut current, &context.data, shapes, &context.model);
             validate::attach(&mut current, &context.data, shapes, &context.model);
@@ -446,15 +446,19 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn derive(&self, data: &Graph) -> FormDescription {
-        crate::derive_raw(
+    fn derive(&self, data: &Graph) -> Result<FormDescription, Refusal> {
+        let (form, stopped) = crate::derive_raw(
             data,
             self.shapes,
             &self.model,
             self.focus,
             &self.form,
             &self.registry,
-        )
+        );
+        match stopped {
+            None => Ok(form),
+            Some(message) => Err(Refusal::new(RefusalReason::TooLarge, message)),
+        }
     }
 }
 
@@ -594,7 +598,7 @@ fn review_inner(
         }
     };
     let (mut description, outside) = if opts.rederive || opts.rebase || opts.load_working_copy {
-        let mut fresh = context.derive(&after);
+        let mut fresh = context.derive(&after)?;
         let diff = FormDiff::between(&baseline, &fresh);
         let carried = |changes: &[FieldValueDiff]| {
             changes

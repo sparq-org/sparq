@@ -789,8 +789,9 @@ fn computed_terms_are_charged_once_at_interning() {
                     (cap < cost).then_some(QueryFailure::Budget(BudgetExceeded::Bytes))
                 );
                 assert_eq!(local.terms, std::slice::from_ref(&result));
-                let again = extend_bindings(&graph, &mut local, pairs(&ids), &out, &e).unwrap();
-                assert_eq!(bound.rows, again.rows);
+                // A query that has failed does not start another loop.
+                let again = extend_bindings(&graph, &mut local, pairs(&ids), &out, &e);
+                assert_eq!(again.ok().map(|b| b.rows), (cap >= cost).then_some(bound.rows));
                 assert_eq!(local.terms.len(), 1);
                 assert_eq!(
                     budget::failure(),

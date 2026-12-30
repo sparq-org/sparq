@@ -103,7 +103,10 @@ the instance unusable. Load a new one. Keep JavaScript copies of seeds and crede
 Requests and presentations are the carriers of `sparq-zk-exact`, byte for byte. The module
 [`wire`](src/wire.rs) defines the JSON of templates, issuers, credentials and registrations.
 Native issuers write the last two with `wire::encode_credential` and
-`wire::encode_registration`. See the
+`wire::encode_registration`. In JavaScript,
+`JSON.parse(issueCredentials("LICENCE3", method, seed, documents))` signs N-Triples
+documents with a 32-byte secret seed and lists them in one new registry. It returns
+`issuers` and, per document, `credentials[i].credential` and `.registration`. See the
 [skill](../../skills/zk-answers/SKILL.md#post-quantum-answers-in-javascript) for the
 template members.
 

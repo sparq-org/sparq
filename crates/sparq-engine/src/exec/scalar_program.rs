@@ -38,7 +38,8 @@ enum Op<'a> {
     Iri(&'a oxrdf::NamedNode),
     Literal(&'a Literal),
     Exists(&'a GraphPattern),
-    Call(&'a Function, usize),
+    /// The flag: the second argument, the pattern of REGEX and REPLACE, is a constant.
+    Call(&'a Function, usize, bool),
     SameTerm,
     Compare(CmpOp),
     // Only two leaves. Reuse the numeric cache, exact decimal tie check
@@ -99,7 +100,7 @@ pub(super) fn compile<'a>(graph: &Graph, expr: &'a C, rows: usize) -> Scalar<'a>
 }
 
 fn leaf(e: &C) -> bool {
-    matches!(e, C::Var(_) | C::Literal(..) | C::NamedNode(_))
+    matches!(e, C::Var(_) | C::Literal(..) | C::NamedNode(_) | C::Captured(_))
 }
 
 impl<'a> Program<'a> {
@@ -156,7 +157,7 @@ impl<'a> Program<'a> {
                 };
                 let cached = |e: &C| match cmp {
                     CmpOp::Eq => leaf(e),
-                    _ => matches!(e, Var(_) | Literal(..)),
+                    _ => matches!(e, Var(_) | Literal(..) | Captured(_)),
                 };
                 // Arithmetic comparisons have an additional pre-evaluation
                 // decimal path (also through unary signs). Keep that path intact.
@@ -271,7 +272,7 @@ impl<'a> Program<'a> {
         for (i, arg) in args.iter().enumerate() {
             self.emit(graph, arg, dst + i)?;
         }
-        self.push(dst, Op::Call(f, args.len()));
+        self.push(dst, Op::Call(f, args.len(), matches!(args.get(1), Some(C::Literal(..)))));
         if let Some((jump, col, pattern)) = probe {
             self.code[jump].1 = Op::PlainTest {
                 col,
@@ -319,6 +320,12 @@ fn eager_args_safe(f: &Function, args: &[C]) -> bool {
     })
 }
 
+/// A stored or constant term, whose text counts as rows if it is long.
+fn term_value(term: Term) -> Result<Value, String> {
+    budget::check_text(computed_strings::term_bytes(&term))?;
+    Ok(Value::Term(term))
+}
+
 pub(super) fn eval_scalar(
     graph: &Graph,
     local: &LocalVocab,
@@ -339,20 +346,23 @@ pub(super) fn eval_scalar(
     while let Some(&(dst, ref op)) = program.code.get(pc) {
         pc += 1;
         values[dst] = match *op {
-            Op::Column(col) => term_of(graph, local, row[col]).map_or(Value::Unbound, Value::Term),
+            Op::Column(col) => match term_of(graph, local, row[col]) {
+                Some(term) => term_value(term)?,
+                None => Value::Unbound,
+            },
             Op::Bound(col) => Value::Bool(row[col] != NO_ID),
             Op::Unbound => Value::Unbound,
             Op::Error => Value::Error,
             Op::Bool(b) => Value::Bool(b),
-            Op::Captured(t) => Value::Term(t.clone()),
+            Op::Captured(t) => term_value(t.clone())?,
             Op::Iri(n) => Value::Term(Term::NamedNode(n.clone())),
-            Op::Literal(l) => Value::Term(Term::Literal(l.clone())),
+            Op::Literal(l) => term_value(Term::Literal(l.clone()))?,
             Op::Exists(pattern) => Value::Bool(eval_exists(graph, local, b, row, pattern)?),
-            Op::Call(f, n) => {
+            Op::Call(f, n, written) => {
                 // Builtins request each argument at most once. Move it out
                 // through the existing shared evaluator's Fn callback.
                 let args = std::cell::Cell::from_mut(&mut values[dst..dst + n]).as_slice_of_cells();
-                eval_function_inner(graph, local, b, f, n, |i| Ok(args[i].replace(Value::Unbound)))?
+                eval_function_inner(graph, local, b, f, n, written, |i| Ok(args[i].replace(Value::Unbound)))?
             }
             Op::SameTerm => same_term_value(&values[dst], &values[dst + 1]),
             Op::Compare(CmpOp::Eq) => {
@@ -415,14 +425,17 @@ pub(super) fn eval_scalar(
             }
             // Remember errors until a match overrides them. Evaluate the
             // needle only once, even if it's a volatile expression.
-            Op::InItem(end) => match values_equal(&values[dst + 1], &values[dst + 2]) {
-                Some(true) => {
-                    pc = end;
-                    Value::Bool(true)
+            Op::InItem(end) => {
+                budget::check_text(computed_strings::value_bytes(&values[dst + 1]))?;
+                match values_equal(&values[dst + 1], &values[dst + 2]) {
+                    Some(true) => {
+                        pc = end;
+                        Value::Bool(true)
+                    }
+                    Some(false) => continue,
+                    None => Value::Error,
                 }
-                Some(false) => continue,
-                None => Value::Error,
-            },
+            }
             Op::IriIn { col, ref iris } => {
                 let id = row[col];
                 if id == NO_ID {
@@ -450,6 +463,10 @@ pub(super) fn eval_scalar(
                 let Some(text) = graph.dict().plain_string_value(id) else {
                     continue;
                 };
+                // Once the query must stop, the operations that follow fail.
+                if budget::stop_after_text(text.len()) {
+                    continue;
+                }
                 #[cfg(test)]
                 tests::record_dictionary_probe();
                 pc = end;
@@ -458,7 +475,7 @@ pub(super) fn eval_scalar(
                     Function::StrStarts => Value::Bool(text.starts_with(pattern)),
                     Function::StrEnds => Value::Bool(text.ends_with(pattern)),
                     #[cfg(feature = "regex")]
-                    Function::Regex => regex_cache::get(pattern, "")
+                    Function::Regex => regex_cache::get(pattern, "", true)
                         .map_or(Value::Error, |re| Value::Bool(re.is_match(text))),
                     _ => unreachable!(),
                 }
