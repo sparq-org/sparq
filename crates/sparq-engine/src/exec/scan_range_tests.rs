@@ -76,6 +76,14 @@ fn two_bounds_pass_what_both_pass() {
 }
 
 #[test]
+fn a_list_has_its_numbers() {
+    let list = [5.0, -3.0, 0.5, 2.0, 7.0, 1e300, 4.0, 6.0];
+    for x in numbers().into_iter().chain(list) {
+        assert_eq!(NumCmp::OneOf(list).test(x), list.contains(&x), "{x}");
+    }
+}
+
+#[test]
 fn integers_in_the_range_are_those_that_pass() {
     let singles = comparisons();
     let pairs = singles
