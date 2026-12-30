@@ -752,24 +752,28 @@ mod tests {
     #[test]
     fn jsonld_nests_exactly_as_deep_as_the_first_check_allows() {
         const MAX: usize = sparq_jsonld::json::MAX_UNTRUSTED_NESTING;
-        for (open, close) in [(r#"{"http://e/p":"#, "}"), (r#"{"http://e/p":["#, "]}")] {
-            let levels = open.matches(['{', '[']).count();
-            let nested = |n: usize| format!("{}1{}", open.repeat(n), close.repeat(n));
-            let parse = |n| parse_to_triples(RdfFormat::JsonLd, nested(n).as_bytes(), IRI);
-            assert_eq!(parse(MAX / levels).unwrap().len(), MAX / levels);
-            assert!(matches!(parse(MAX / levels + 1), Err(ServerError::BadRequest(_))));
-        }
-        // So with a chain of term definitions, in the innermost node too.
-        let chain = |terms: usize| {
-            let definitions: String = (1..terms).map(|i| format!(r#""t{i}":"t{}:x","#, i + 1)).collect();
-            format!(r#"{{"@context":{{{definitions}"t{terms}":"http://e/"}},"t1":1}}"#)
+        let run = || {
+            for (open, close) in [(r#"{"http://e/p":"#, "}"), (r#"{"http://e/p":["#, "]}")] {
+                let levels = open.matches(['{', '[']).count();
+                let nested = |n: usize| format!("{}1{}", open.repeat(n), close.repeat(n));
+                let parse = |n| parse_to_triples(RdfFormat::JsonLd, nested(n).as_bytes(), IRI);
+                assert_eq!(parse(MAX / levels).unwrap().len(), MAX / levels);
+                assert!(matches!(parse(MAX / levels + 1), Err(ServerError::BadRequest(_))));
+            }
+            // So with a chain of term definitions, in the innermost node too.
+            let chain = |terms: usize| {
+                let definitions: String = (1..terms).map(|i| format!(r#""t{i}":"t{}:x","#, i + 1)).collect();
+                format!(r#"{{"@context":{{{definitions}"t{terms}":"http://e/"}},"t1":1}}"#)
+            };
+            for outer in [0, MAX - 2] {
+                let body = |terms| format!("{}{}{}", r#"{"http://e/p":"#.repeat(outer), chain(terms), "}".repeat(outer));
+                let parse = |terms| parse_to_triples(RdfFormat::JsonLd, body(terms).as_bytes(), IRI);
+                assert_eq!(parse(MAX).unwrap().len(), outer + 1);
+                assert!(matches!(parse(MAX + 1), Err(ServerError::BadRequest(_))));
+            }
         };
-        for outer in [0, MAX - 2] {
-            let body = |terms| format!("{}{}{}", r#"{"http://e/p":"#.repeat(outer), chain(terms), "}".repeat(outer));
-            let parse = |terms| parse_to_triples(RdfFormat::JsonLd, body(terms).as_bytes(), IRI);
-            assert_eq!(parse(MAX).unwrap().len(), outer + 1);
-            assert!(matches!(parse(MAX + 1), Err(ServerError::BadRequest(_))));
-        }
+        // An unoptimised build takes several times the stack.
+        std::thread::Builder::new().stack_size(8 << 20).spawn(run).unwrap().join().unwrap();
     }
 
     #[test]
