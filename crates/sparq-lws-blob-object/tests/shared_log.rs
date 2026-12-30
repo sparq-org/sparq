@@ -10,7 +10,11 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures_util::{future::join_all, stream::BoxStream};
+use futures_util::{
+    future::{join, join_all},
+    stream::BoxStream,
+    StreamExt, TryStreamExt,
+};
 use object_store::{
     memory::InMemory, path::Path, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
     ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload,
@@ -22,14 +26,19 @@ type Put = (Path, PutPayload, PutOptions);
 
 /// Random numbers that are the same in each run of a test.
 #[derive(Debug)]
-struct Dice(u64);
+struct Dice(Mutex<u64>);
 
 impl Dice {
-    fn roll(&mut self, sides: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 16) % sides
+    fn new(seed: u64) -> Self {
+        Self(Mutex::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1))
+    }
+
+    fn roll(&self, sides: u64) -> u64 {
+        let mut state = self.0.lock().unwrap();
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        (*state >> 16) % sides
     }
 }
 
@@ -37,8 +46,8 @@ impl Dice {
 /// answer: it is stored, or lost, or arrives later, perhaps twice.
 #[derive(Debug)]
 struct Unreliable {
-    inner: InMemory,
-    dice: Mutex<Dice>,
+    inner: Arc<InMemory>,
+    dice: Dice,
     trouble: AtomicU32,
     /// Nothing can be written at all.
     down: AtomicBool,
@@ -61,16 +70,12 @@ fn no_answer() -> object_store::Error {
 impl Unreliable {
     fn new(seed: u64, trouble: u32) -> Arc<Self> {
         Arc::new(Self {
-            inner: InMemory::new(),
-            dice: Mutex::new(Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)),
+            inner: Arc::default(),
+            dice: Dice::new(seed),
             trouble: AtomicU32::new(trouble),
             down: AtomicBool::new(false),
             late: Mutex::default(),
         })
-    }
-
-    fn roll(&self, sides: u64) -> u64 {
-        self.dice.lock().unwrap().roll(sides)
     }
 
     fn log(self: &Arc<Self>) -> SharedLog {
@@ -79,13 +84,13 @@ impl Unreliable {
     }
 
     async fn wait(&self) {
-        for _ in 0..self.roll(4) {
+        for _ in 0..self.dice.roll(4) {
             tokio::task::yield_now().await;
         }
         let late = self.late.lock().unwrap().len() as u64;
-        if late > 0 && self.roll(3) == 0 {
-            let which = self.roll(late) as usize;
-            let (path, body, options) = match self.roll(2) {
+        if late > 0 && self.dice.roll(3) == 0 {
+            let which = self.dice.roll(late) as usize;
+            let (path, body, options) = match self.dice.roll(2) {
                 0 => self.late.lock().unwrap()[which].clone(),
                 _ => self.late.lock().unwrap().remove(which),
             };
@@ -94,7 +99,6 @@ impl Unreliable {
     }
 
     async fn objects(&self) -> Vec<String> {
-        use futures_util::TryStreamExt;
         let root = Path::from("tenant/blobs/writer/log");
         let list = self.inner.list(Some(&root));
         let names = list.map_ok(|meta| {
@@ -122,10 +126,10 @@ impl ObjectStore for Unreliable {
             return Err(no_answer());
         }
         let trouble = self.trouble.load(Relaxed);
-        if trouble == 0 || self.roll(trouble.into()) > 0 {
+        if trouble == 0 || self.dice.roll(trouble.into()) > 0 {
             return self.inner.put_opts(path, body, options).await;
         }
-        match self.roll(3) {
+        match self.dice.roll(3) {
             0 => drop(self.inner.put_opts(path, body, options).await),
             1 => {}
             _ => self
@@ -151,7 +155,18 @@ impl ObjectStore for Unreliable {
         &self,
         paths: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.inner.delete_stream(paths)
+        // Some stores report an object that is not there.
+        let store = self.inner.clone();
+        let deleted = paths.and_then(move |path| {
+            let store = store.clone();
+            async move {
+                tokio::task::yield_now().await;
+                store.head(&path).await?;
+                store.delete(&path).await?;
+                Ok(path)
+            }
+        });
+        deleted.boxed()
     }
     fn list(&self, under: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         self.inner.list(under)
@@ -319,10 +334,17 @@ async fn old_objects_are_deleted_but_never_a_seal() {
     assert!(publish(&mut second, &two, &images, "two").await.unwrap());
     assert!(write(&mut second, &two, &[2002]).await.unwrap());
 
+    // An image can neither go back nor contain more than the log.
+    for wrong in [START, place(2, 8), place(3, 1)] {
+        let refused = second.publish("wrong", wrong).await;
+        assert_eq!(refused, Err(Error::Configuration));
+    }
     let past = place(2, 6);
     assert_eq!(second.forget_before(past).await, Err(Error::Configuration));
     let from = second.image().from;
-    assert_eq!(second.forget_before(from).await, Ok(4));
+    // The writer that was replaced may delete at the same time.
+    let both = join(second.forget_before(from), second.forget_before(from)).await;
+    assert_eq!(both.0.unwrap() + both.1.unwrap(), 4);
     assert_eq!(store.objects().await, ["0/1", "1/3", "2/5"]);
     assert_eq!(second.forget_before(from).await, Ok(0));
 
@@ -356,6 +378,7 @@ async fn one_of_two_candidates_wins() {
     assert_eq!(log.claim(Some(&seen), "b", "http://b").await, Ok(None));
     let seen = log.lease().await.unwrap().unwrap();
     assert_eq!(seen, lease);
+    assert_eq!(seen.renewal, 1);
     let next = log.claim(Some(&seen), "b", "http://b").await.unwrap();
     assert_eq!(next.as_ref().unwrap().epoch, 2);
     assert!(!log.renew(&mut lease).await.unwrap());
@@ -380,9 +403,20 @@ async fn an_unclear_append_can_only_be_repeated() {
     assert_eq!(writer.append(other).await, Err(Error::AlreadyExists));
     store.down.store(false, Relaxed);
     assert_eq!(writer.append(entry).await, Ok(true));
+    store.down.store(true, Relaxed);
+    let mut lease = log.lease().await.unwrap().unwrap();
+    assert_eq!(log.renew(&mut lease).await, Err(Error::Backend));
+    store.down.store(false, Relaxed);
+    assert_eq!(log.renew(&mut lease).await, Ok(true));
     // It goes only into the slot that is next.
     let gap = segment(place(1, 5), &[1005]);
     assert_eq!(writer.append(gap).await, Err(Error::Damaged));
+    // Nobody else puts entries there.
+    let path = Path::from(format!("tenant/blobs/writer/log/{:020}/{:020}", 1, 3));
+    let foreign = segment(place(1, 3), &[7]);
+    store.inner.put(&path, foreign.into()).await.unwrap();
+    let entry = segment(writer.next(), &[1002]);
+    assert_eq!(writer.append(entry).await, Err(Error::Damaged));
 }
 
 #[tokio::test]
@@ -399,7 +433,18 @@ async fn a_damaged_object_is_reported() {
     };
     let backwards = seal(b"SPQSEAL1", [1, 2, 1]);
     let unknown = seal(b"SPQSEAL2", [1, 2, 2]);
-    let bad = [cut, elsewhere, empty, gap.into(), backwards, unknown];
+    let other_slot = seal(b"SPQSEAL1", [1, 3, 2]);
+    let other_stream = seal(b"SPQSEAL1", [0, 2, 2]);
+    let bad = [
+        cut,
+        elsewhere,
+        empty,
+        gap.into(),
+        backwards,
+        unknown,
+        other_slot,
+        other_stream,
+    ];
     for body in bad {
         let store = Unreliable::new(1, 0);
         let (log, images, disk) = (store.log(), empty_image(), Disk::default());
@@ -450,14 +495,14 @@ struct Observer {
 
 /// One life of a server process.
 async fn live(
-    store: &Unreliable,
+    dice: &Dice,
     log: &SharedLog,
     disk: &Disk,
     images: &Images,
     observer: &Observer,
 ) -> Result<(), Error> {
     let seen = log.lease().await?;
-    let id = store.roll(u64::MAX).to_string();
+    let id = dice.roll(u64::MAX).to_string();
     let Some(mut lease) = log.claim(seen.as_ref(), &id, "http://a").await? else {
         return Ok(());
     };
@@ -466,7 +511,7 @@ async fn live(
     };
     *observer.writers.borrow_mut() += 1;
     for count in 1..=6 {
-        match store.roll(6) {
+        match dice.roll(6) {
             0 => {
                 let id = format!("{id}-{count}");
                 if !publish(&mut stream, disk, images, &id).await? {
@@ -485,7 +530,7 @@ async fn live(
             2 => drop(log.renew(&mut lease).await?),
             _ => {
                 let first = lease.epoch * 1000 + 2 * count;
-                let new = &[first, first + 1][..1 + store.roll(2) as usize];
+                let new = &[first, first + 1][..1 + dice.roll(2) as usize];
                 let mut stored = write(&mut stream, disk, new).await;
                 if stored == Err(Error::Backend) {
                     stored = write(&mut stream, disk, new).await;
@@ -501,49 +546,95 @@ async fn live(
     Ok(())
 }
 
+/// Several processes that live and die at the same time.
+async fn overlap(
+    dice: &Dice,
+    log: &SharedLog,
+    disks: &[Disk],
+    images: &Images,
+    observer: &Observer,
+) {
+    while log.begin("empty", START).await == Err(Error::Backend) {}
+    let processes = disks.iter().map(|disk| async {
+        for _ in 0..4 {
+            let life = live(dice, log, disk, images, observer);
+            match crash_after(40 + dice.roll(400), life).await {
+                None | Some(Ok(()) | Err(Error::Backend)) => {}
+                Some(Err(error)) => panic!("{error}"),
+            }
+            if dice.roll(4) == 0 {
+                disk.borrow_mut().take();
+            }
+        }
+    });
+    join_all(processes).await;
+}
+
+/// A last writer has everything that was confirmed, once, and no index has anything else.
+async fn check_history(log: &SharedLog, disks: &[Disk], images: &Images, observer: &Observer) {
+    let last = Disk::default();
+    next_writer(log, &last, images).await;
+    let history = last.take().unwrap();
+    let mut once = history.clone();
+    once.sort_unstable();
+    once.dedup();
+    assert_eq!(once.len(), history.len(), "{history:?}");
+    for value in observer.confirmed.borrow().iter() {
+        assert!(history.contains(value), "{value} is not in {history:?}");
+    }
+    let images = images.borrow();
+    let indexes = disks.iter().filter_map(Disk::take);
+    for index in indexes.chain(images.values().cloned()) {
+        assert!(history.starts_with(&index), "{index:?} and {history:?}");
+    }
+}
+
 #[tokio::test]
 async fn nothing_confirmed_is_lost_whatever_happens() {
     let observer = Observer::default();
     for seed in 1..=2000 {
         observer.confirmed.borrow_mut().clear();
         let store = Unreliable::new(seed, 6);
-        let (log, images) = (store.log(), empty_image());
-        while log.begin("empty", START).await == Err(Error::Backend) {}
-        let disks: [Disk; 3] = Default::default();
-        let processes = disks.iter().map(|disk| async {
-            for _ in 0..4 {
-                let life = live(&store, &log, disk, &images, &observer);
-                match crash_after(40 + store.roll(400), life).await {
-                    None | Some(Ok(()) | Err(Error::Backend)) => {}
-                    Some(Err(error)) => panic!("seed {seed}: {error}"),
-                }
-                if store.roll(4) == 0 {
-                    disk.borrow_mut().take();
-                }
-            }
-        });
-        join_all(processes).await;
-
+        let (log, images, disks) = (store.log(), empty_image(), <[Disk; 3]>::default());
+        // The seed of a failure is in the captured output.
+        println!("seed {seed}");
+        overlap(&store.dice, &log, &disks, &images, &observer).await;
         store.trouble.store(0, Relaxed);
-        let last = Disk::default();
-        let (_, _stream) = next_writer(&log, &last, &images).await;
-        let history = last.take().unwrap();
-        let mut once = history.clone();
-        once.sort_unstable();
-        once.dedup();
-        assert_eq!(once.len(), history.len(), "seed {seed}: {history:?}");
-        for value in observer.confirmed.borrow().iter() {
-            assert!(history.contains(value), "seed {seed}: {value} is lost");
-        }
-        for disk in disks {
-            let index = disk.take().unwrap_or_default();
-            assert!(history.starts_with(&index), "seed {seed}: {index:?}");
-        }
-        for image in images.take().into_values() {
-            assert!(history.starts_with(&image), "seed {seed}: {image:?}");
-        }
+        check_history(&log, &disks, &images, &observer).await;
     }
     // The test means nothing if these things do not happen.
     let (writers, refused) = (observer.writers.take(), observer.refused.take());
     assert!(writers > 8000 && refused > 800, "{writers} {refused}");
+}
+
+/// Like the server's `minio_` tests, this needs a dedicated bucket.
+#[cfg(feature = "aws")]
+#[tokio::test]
+#[ignore = "needs LWS_BLOB_TEST_URL, _ENDPOINT, _ACCESS_KEY and _SECRET_KEY"]
+async fn minio_keeps_everything_that_was_confirmed() {
+    let var = |name: &str| {
+        let name = format!("LWS_BLOB_TEST_{name}");
+        std::env::var(&name).unwrap_or_else(|_| panic!("set {name}"))
+    };
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos() as u64;
+    println!("seed {now}");
+    let dice = Dice::new(now);
+    for round in 0..5 {
+        let store = ObjectBlobStore::from_url(
+            &format!("{}/log-{now}-{round}", var("URL")),
+            [
+                ("aws_endpoint", var("ENDPOINT")),
+                ("aws_access_key_id", var("ACCESS_KEY")),
+                ("aws_secret_access_key", var("SECRET_KEY")),
+                ("aws_region", "us-east-1".into()),
+                ("aws_allow_http", "true".into()),
+            ],
+        );
+        let log = store.unwrap().shared_log();
+        let (images, disks) = (empty_image(), <[Disk; 3]>::default());
+        let observer = Observer::default();
+        overlap(&dice, &log, &disks, &images, &observer).await;
+        check_history(&log, &disks, &images, &observer).await;
+        assert!(observer.writers.take() > 1);
+    }
 }

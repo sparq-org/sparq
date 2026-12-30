@@ -768,8 +768,10 @@ acknowledge a write that is in no history. So each epoch has its own stream, and
 that ends a stream is never deleted:
 
 ```text
-log/<epoch, 20 digits>/<slot, 20 digits>    one group of entries, or one seal
-seal: magic "SPQSEAL1", this epoch, next epoch, checksum
+lease                                       epoch, renewals, holder, address
+image                                       the snapshot pointer: epoch, slot, name of the image
+log/<epoch, 20 digits>/<slot, 20 digits>    one group of entries (§6.3), or one seal
+seal: magic "SPQSEAL1", this epoch, this slot, next epoch
 ```
 
 **The slot is the sequence number of the first entry in it** (§6.1), and the timeline of a writer has
@@ -884,10 +886,13 @@ answer for a snapshot.
 turning stage 2 on. A change of the protocol starts in the model. Run its larger cases too, with
 `--release -- --ignored`.
 
-Further tests come with the code: the same steps on the real code with a scripted store that
-returns `409`, `412`, timeouts after success and delayed writes; a writer paused at every step of
-commit, head call, snapshot and reclaim; and a history checker for C1 to C5 while writers are
-killed.
+`tests/shared_log.rs` runs the real code for the same steps, with several processes at once over a
+store that loses answers and delivers writes late or twice. Each process stops at a random request
+and starts again with the index that it has. In the end, a last writer has every confirmed write
+once, and no index and no image has anything else. The same runs against a real S3-compatible server.
+
+Still to come with the server: a writer paused at every step of commit, head call, snapshot and
+reclaim, and a history checker for C1 to C5 while writers are killed.
 
 ## 8. Stage 3, one writer per pod
 
@@ -962,7 +967,7 @@ others and may start at any time, but must be merged before task 5.
 | 10 | `sparq-lws-core` | Notifications from applied frames; list the multi-commit LWS operations, then replicas in LWS mode | 6 |
 | 11 | `sparq-lws-blob-object`, `sparq-lws-core` | Conditional put, conditional update and the startup probe, tested against a scripted store and one real compatible server **first** (built: `Records` in `sparq-lws-blob-object`). Then the first use: an owner object that a writer claims at open and reads before each batch of deletes (built, §6.10) | 4 |
 | 12 | `sparq-bench` | Commit cost with shipping on, replica apply rate, strict read cost. Results go to the benchmark store, not to markdown | 6 |
-| 13 | `sparq-lws-core` | Stage 2: committed model first (built, §7.5), then lease, epoch streams, snapshot pointer, takeover and promotion | 7, 11 |
+| 13 | `sparq-lws-blob-object`, `sparq-core`, `sparq-lws-core` | Stage 2: committed model first (built, §7.5). Then lease, epoch streams, snapshot pointer and takeover over the object store (built: `SharedLog` in `sparq-lws-blob-object`). Then the commit point in the engine, the images, and takeover and promotion in the server | 7, 11 |
 
 ## 13. Sources
 

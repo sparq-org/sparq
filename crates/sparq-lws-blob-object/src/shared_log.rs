@@ -213,7 +213,7 @@ impl SharedLog {
     }
 
     /// Tell the others that the holder is alive. `false` means that somebody else has the lease.
-    /// After an error, call this again.
+    /// After an error, call this again with the same lease.
     pub async fn renew(&self, lease: &mut Lease) -> Result<bool, Error> {
         let renewal = lease.renewal + 1;
         let body = Lease::body(lease.epoch, &lease.holder, renewal, &lease.address);
@@ -223,15 +223,7 @@ impl SharedLog {
                 lease.renewal = renewal;
                 Ok(true)
             }
-            Written::Lost(record) => {
-                let now = Lease::parse(record)?;
-                // A renewal that had no answer may have arrived after all.
-                let own = now.epoch == lease.epoch && now.holder == lease.holder;
-                if own {
-                    *lease = now;
-                }
-                Ok(own)
-            }
+            Written::Lost(_) => Ok(false),
         }
     }
 
