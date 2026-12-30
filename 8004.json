@@ -1,0 +1,14 @@
+{
+ "pr": 8004,
+ "sha": "99219ddc426dfde9f0a573241785e6428331b2c3",
+ "title": "fix(site): fit every page on a narrow screen and add arrow keys to option groups",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
+ "joined": "2026-12-30T01:38:02.389550+00:00",
+ "hold_from": "2026-12-30T01:38:02.389550+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
