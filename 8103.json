@@ -1,0 +1,14 @@
+{
+ "pr": 8103,
+ "sha": "9fc892d17e11d49c04946e5a9cd21d6d8a61408d",
+ "title": "test(zk): measure coverage of the opt-in features of the ZK crates",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGHcYeSCgkLUr9C293LwnSnD",
+ "joined": "2026-12-30T23:33:45.575625+00:00",
+ "hold_from": "2026-12-30T23:33:45.575625+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
