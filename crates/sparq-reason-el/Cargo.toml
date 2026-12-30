@@ -44,7 +44,7 @@ default = []
 # (CR10 role inclusion + CR11 role composition, the EL+ role automaton — the SNOMED-critical
 # right-identity/transitive role reasoning). OFF by default so the E1 classifier (and the lean
 # wasm port) carry zero role-automaton code: without `rbox` every `rdfs:subPropertyOf`,
-# `owl:propertyChainAxiom` and `owl:TransitiveProperty` axiom is left unapplied (roles are
+# `owl:propertyChainAxiom` and `owl:TransitiveProperty` axiom is left unapplied and counted (roles are
 # compared for equality only, exactly the E1 behaviour). No new dependency — reuses oxrdf +
 # rustc-hash. Spike: research/owl2-el-ql-reasoning-spike.md §5 (EL-track E2).
 rbox = []
@@ -126,6 +126,11 @@ rustc-hash.workspace = true
 # (`dep:` + optional), so the default build links nothing new. Like sparq-core it sits
 # below the engine, so no dependency cycle.
 sparq-substrate = { path = "../sparq-substrate", version = "0.1.10", default-features = false, optional = true }
+
+[dev-dependencies]
+# The second opinion of tests/against_owl_dl.rs. sparq-reason-dl can itself use this crate, but only
+# under its `dispatch` feature, which stays off here.
+sparq-reason-dl = { path = "../sparq-reason-dl" }
 
 # sq-s2nob: the Hasse scale benchmark uses the `hasse`-gated DirectHierarchy API, so it
 # only builds with the feature on. `required-features` keeps a default `cargo build --all-targets`

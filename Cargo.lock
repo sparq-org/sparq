@@ -6821,6 +6821,7 @@ dependencies = [
  "oxrdf 0.3.3",
  "rustc-hash 2.1.5",
  "sparq-core",
+ "sparq-reason-dl",
  "sparq-substrate",
 ]
 

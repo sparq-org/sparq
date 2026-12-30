@@ -144,7 +144,9 @@ mod gated {
     /// WebOnt-equivalentProperty-003)
     /// 67→72 when the corpus pin moved to the W3C-hosted export: no classifier change, that
     /// export selects 114 check rows instead of 111.
-    pub const EL_SUITE_FLOOR: usize = 72;
+    /// 72→74 when the classifier learned owl:equivalentProperty (WebOnt-equivalentProperty-002)
+    /// and owl:ReflexiveProperty (New-Feature-ReflexiveProperty-001).
+    pub const EL_SUITE_FLOOR: usize = 74;
 
     const T: &str = "http://www.w3.org/2007/OWL/testOntology#";
     const OWL_ONTOLOGY: &str = "http://www.w3.org/2002/07/owl#Ontology";
@@ -174,10 +176,8 @@ mod gated {
     ///   conclusion that is an individual fact (`owl:sameAs` / `owl:differentFrom` / a
     ///   property assertion / a `rdf:type owl:Thing` ClassAssertion), or an inconsistency
     ///   forced purely by instance assertions, is out of reach.
-    /// * RBox / property reasoning — role inclusions / chains / transitivity /
-    ///   reflexivity / `owl:hasSelf` / `owl:hasKey` / negative-property-assertions are the
-    ///   OFF-by-default `rbox` feature (or outside EL entirely); without it roles are
-    ///   compared for equality only.
+    /// * RBox / property reasoning — role inclusions / chains / transitivity are the
+    ///   OFF-by-default `rbox` feature; without it roles are compared for equality only.
     /// * Output-vocabulary / outside-EL — a conclusion in the `owl:equivalentClass` /
     ///   `owl:equivalentProperty` / `owl:TransitiveProperty` axiom form (the classifier
     ///   emits `rdfs:subClassOf` edges, not those axioms) or using `owl:unionOf` (outside
@@ -209,13 +209,6 @@ mod gated {
              (rbox drives class-subsumption, not ABox property-assertion output)",
         ),
         (
-            "New-Feature-ReflexiveProperty-001",
-            "PERMANENT — conclusion is the ABox assertion `Peter knows Peter` from a reflexive \
-             object property; owl:ReflexiveObjectProperty introduces a universal self-loop for ALL \
-             individuals, which the realiser does not implement (only the per-individual hasSelf \
-             mechanism from owl:hasSelf restrictions is handled, sq-pbz04.2.6)",
-        ),
-        (
             "New-Feature-SelfRestriction-002",
             "PERMANENT — conclusion types individual Peter into an owl:hasSelf restriction (the \
              CONVERSE of CR-Self-1: a raw self-loop forces ∃r.Self class membership); the realiser \
@@ -226,11 +219,9 @@ mod gated {
         (
             "WebOnt-equivalentProperty-001",
             "PERMANENT — conclusion is the ABox property assertion `X hasHead Y` where `hasHead` \
-             is declared equivalent to `hasLeader` via owl:equivalentProperty; the rbox extractor \
-             does NOT extract owl:equivalentProperty axioms as role inclusions (only \
-             rdfs:subPropertyOf, owl:propertyChainAxiom, and owl:TransitiveProperty are extracted), \
-             so no role-inclusion edge exists and the realiser cannot derive the instance-level \
-             property assertion",
+             is declared equivalent to `hasLeader` via owl:equivalentProperty; the role inclusions \
+             are applied, but the realiser does not emit instance-level property assertions that \
+             follow from them",
         ),
         (
             "WebOnt-sameAs-001",
@@ -246,17 +237,6 @@ mod gated {
              (from a self property-chain); rbox/CR10/CR11 is on but no EL rule emits the \
              owl:TransitiveProperty axiom form — the classifier emits rdfs:subClassOf and \
              rdfs:subPropertyOf role-inclusion edges, not property-type declarations",
-        ),
-        (
-            "WebOnt-equivalentProperty-002",
-            "PERMANENT — conclusion is the property subsumption `hasHead rdfs:subPropertyOf \
-             hasLeader` (both directions); the rbox extractor does NOT extract the \
-             owl:equivalentProperty axiom in the premise as role inclusions (only \
-             rdfs:subPropertyOf, owl:propertyChainAxiom, and owl:TransitiveProperty are \
-             extracted), so no rdfs:subPropertyOf is derived in either direction — distinct from \
-             WebOnt-equivalentProperty-003 (graduated sq-pbz04.2.10) where EXPLICIT \
-             rdfs:subPropertyOf triples in the premise let the rbox closure and \
-             augment_equivalent_properties complete the conclusion",
         ),
         (
             "WebOnt-I5.5-005",

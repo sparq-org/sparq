@@ -684,22 +684,22 @@
       "id": "elk",
       "name": "ELK (OWL 2 EL reasoner, Java)",
       "kind": "binary",
-      "role": "[SONNET-4.6 sq-hmd7l.1] ELK is the reference OWL 2 EL consequence-based reasoner (Oxford/Yandex). The reason-el-real suite compares sparq-reason-el classification on real ontologies (GO / OpenGALEN) vs ELK. Apache-2.0 -> numbers are publishable. ELK is the gold-standard EL classifier.",
-      "pinned_version": "elk-reasoner (pin the exact Maven artifact version / jar release at gather time)",
+      "role": "[SONNET-4.6 sq-hmd7l.1] ELK is the reference OWL 2 EL consequence-based reasoner (Oxford/Yandex). The reason-el-real suite compares sparq-reason-el classification on real ontologies (GO / ChEBI) vs ELK. Apache-2.0 -> numbers are publishable. ELK is the gold-standard EL classifier.",
+      "pinned_version": "0.6.0 (Maven artifact io.github.liveontologies:elk-distribution-cli)",
       "version_source": "the ELK jar version (from the jar manifest or the ELK CLI --version), recorded in the gather results file",
-      "install_recipe": "download elk-owlapi-standalone-<ver>.jar from https://github.com/liveontologies/elk-reasoner/releases (Apache-2.0). gather-only — NOT a committed dependency.",
-      "run_recipe": "java -jar elk-owlapi-standalone-<ver>.jar --input <ontology.owl> --task classify; cross-check the subsumption count vs sparq-reason-el before trusting timing.",
+      "install_recipe": "scripts/bench/reason-el-same-box.sh downloads elk-distribution-cli-<ver>.zip from Maven Central (Apache-2.0). gather-only — NOT a committed dependency.",
+      "run_recipe": "scripts/bench/reason-el-same-box.sh runs java -jar elk.jar --input <ontology.ofn> --classify --output <taxonomy.ofn> (functional syntax only) and compares every subsumption pair with sparq-reason-el before trusting timing.",
       "comparable_suites": [
         {
           "sparq_suite": "reason-el-real",
-          "note": "OWL 2 EL classification on real ontologies (GO / OpenGALEN) — subsumption count oracle + timing vs sparq-reason-el; cross-check subsumption count before trusting timing"
+          "note": "OWL 2 EL classification on real ontologies (GO / ChEBI): every subsumption pair compared with sparq-reason-el before trusting timing"
         }
       ],
       "version_env_metadata": "gather records the ELK jar version, java -version, and the host env block",
       "quiet_box_sensitive": true,
       "dashboard_engine_id": "elk",
-      "unverified_pin": true,
-      "honesty_caveat": "Jar version is unverified and TBD; to be pinned to a real Maven artifact version at the first gather run."
+      "unverified_pin": false,
+      "honesty_caveat": "The ELK timing includes the start of the JVM and reading the file; sparq's is the classification alone."
     },
     {
       "id": "ontop",

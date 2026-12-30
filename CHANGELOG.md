@@ -205,6 +205,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **OWL 2 EL classification** missed subsumptions that follow from property axioms, without
+  saying so. `sparq-reason-el` now applies `rdfs:domain`, `rdfs:range`,
+  `owl:ReflexiveProperty` and `owl:AllDisjointClasses`. With `rbox` it also applies every
+  `owl:propertyChainAxiom` of a property (it kept only one), `owl:equivalentProperty`, and the
+  domain and range of a super-property. A property axiom that is not applied, such as a
+  functional or symmetric property, counts in `Report::skipped_axioms` if a class uses the
+  property. The Gene Ontology with all its imports now gives the same subsumptions as ELK
+  (#3228).
 - **sparq-reason (N3):** `log:notEqualTo` no longer holds between a universal variable of
   the document and a term that one of its values equals. A rule filtered by it could
   conclude a universal statement that also covered the excluded value. Such a filter is

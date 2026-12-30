@@ -509,22 +509,29 @@ fn giving_structure_to_an_object_only_node_replaces_its_axioms() {
 
 #[test]
 fn an_rbox_axiom_falls_back() {
-    // `rdfs:subPropertyOf` changes the role automaton EVERY existing link is closed under. Without
+    // A role inclusion changes the role automaton EVERY existing link is closed under. Without
     // `rbox` it is not applied at all, so the edit changes nothing.
+    for axiom in [
+        "rdfs:subPropertyOf :alsoBrandNew",
+        "owl:equivalentProperty :alsoBrandNew",
+        "owl:propertyChainAxiom ( :r :alsoBrandNew )",
+        "a owl:TransitiveProperty",
+    ] {
+        a_role_axiom_falls_back(axiom);
+    }
+}
+
+fn a_role_axiom_falls_back(axiom: &str) {
     // The RBox triple is parsed WITH the fixture (so its vocabulary is interned in the dict, as the
     // API requires of any edit) and then held back out of the starting graph.
     let ttl = format!(
         "{PRE}
          :A rdfs:subClassOf [ owl:onProperty :r ; owl:someValuesFrom :B ] .
-         :brandNewProp rdfs:subPropertyOf :alsoBrandNew ."
+         :brandNewProp {axiom} ."
     );
     let (dict, all) = parse(&ttl);
-    let sub_prop = vocab(&dict, "http://www.w3.org/2000/01/rdf-schema#subPropertyOf");
-    let rbox_triple = [
-        iri(&dict, "brandNewProp"),
-        sub_prop,
-        iri(&dict, "alsoBrandNew"),
-    ];
+    let new = iri(&dict, "brandNewProp");
+    let rbox_triple = *all.iter().find(|t| t[0] == new).expect("the role axiom");
     let start: Vec<[Id; 3]> = all.iter().copied().filter(|t| *t != rbox_triple).collect();
     let mut inc = IncrementalClassifier::new(&dict, &start);
 
@@ -801,11 +808,15 @@ fn stress_tbox() -> String {
          [ a owl:Restriction ; owl:onProperty :t ; owl:hasSelf \"true\"^^xsd:boolean ] rdfs:subClassOf :E2 .
          :F1 owl:disjointWith :F2 .
          :F3 rdfs:subClassOf :F1 . :F3 rdfs:subClassOf :F2 .
-         [ owl:unionOf ( :A1 :B1 ) ] rdfs:subClassOf :G1 ."
+         [ owl:unionOf ( :A1 :B1 ) ] rdfs:subClassOf :G1 .
+         :r rdfs:domain :A6 ; rdfs:range [ owl:onProperty :s ; owl:someValuesFrom :B1 ] .
+         :s rdfs:range :A1 . :t rdfs:range :E3 ; a owl:FunctionalProperty .
+         [ a owl:AllDisjointClasses ; owl:members ( :F1 :C1 :E1 ) ] ."
     )
 }
 
-/// Groups the graph into EDIT UNITS: a top-level class axiom plus, transitively, every triple whose
+/// Groups the graph into EDIT UNITS: a top-level class axiom (or a domain, a range, or the type of
+/// a property or of an `owl:AllDisjointClasses` node) plus, transitively, every triple whose
 /// subject is a bnode only that axiom reaches. Editing whole units is what a real ontology editor
 /// does (you add or delete an axiom, not half a restriction). The triple-at-a-time streams split
 /// units across edits.
@@ -813,7 +824,13 @@ fn edit_units(dict: &Dict, triples: &[[Id; 3]]) -> Vec<Vec<[Id; 3]>> {
     let sub = sub_class_of(dict);
     let equiv = vocab(dict, "http://www.w3.org/2002/07/owl#equivalentClass");
     let disjoint = vocab(dict, "http://www.w3.org/2002/07/owl#disjointWith");
-    let is_axiom = |p: Id| p == sub || p == equiv || p == disjoint;
+    let domain = vocab(dict, "http://www.w3.org/2000/01/rdf-schema#domain");
+    let range = vocab(dict, "http://www.w3.org/2000/01/rdf-schema#range");
+    let ty = vocab(dict, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let transitive = vocab(dict, "http://www.w3.org/2002/07/owl#TransitiveProperty");
+    let is_axiom = |[_, p, o]: [Id; 3]| {
+        [sub, equiv, disjoint, domain, range].contains(&p) || (p == ty && o != transitive)
+    };
 
     // Anonymous (blank-node) structure is owned by the axiom that references it.
     let anon = |id: Id| {
@@ -825,7 +842,7 @@ fn edit_units(dict: &Dict, triples: &[[Id; 3]]) -> Vec<Vec<[Id; 3]>> {
     };
     let mut units = Vec::new();
     for &t in triples {
-        if !is_axiom(t[1]) {
+        if !is_axiom(t) {
             continue;
         }
         let mut unit = vec![t];
@@ -833,7 +850,7 @@ fn edit_units(dict: &Dict, triples: &[[Id; 3]]) -> Vec<Vec<[Id; 3]>> {
         let mut seen: std::collections::HashSet<Id> = frontier.iter().copied().collect();
         while let Some(node) = frontier.pop() {
             for &u in triples {
-                if u[0] != node || is_axiom(u[1]) {
+                if u[0] != node || is_axiom(u) {
                     continue;
                 }
                 unit.push(u);
@@ -1068,6 +1085,16 @@ fn random_tboxes_survive_every_order_of_retraction() {
             "{PRE} :r rdfs:subPropertyOf :s . :s a owl:TransitiveProperty .
              :r owl:propertyChainAxiom ( :s :r :s ) .\n"
         );
+        for _ in 0..rng.below(4) {
+            let (class, p) = (random_class(&mut rng, 1), ["r", "s"][rng.below(2)]);
+            ttl += &match rng.below(8) {
+                0..=2 => format!(":{p} rdfs:domain {class} .\n"),
+                3 | 4 => format!(":{p} rdfs:range {class} .\n"),
+                5 => format!("[ a owl:AllDisjointClasses ; owl:members ( {class} :C1 :C2 ) ] .\n"),
+                6 => format!(":{p} a owl:ReflexiveProperty .\n"),
+                _ => format!(":t a owl:FunctionalProperty . {class} rdfs:subClassOf [ owl:onProperty :t ; owl:someValuesFrom :C0 ] .\n"),
+            };
+        }
         for _ in 0..12 {
             let (a, b) = (random_class(&mut rng, 2), random_class(&mut rng, 2));
             let p = match rng.below(12) {

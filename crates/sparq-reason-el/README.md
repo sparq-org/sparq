@@ -52,8 +52,10 @@ For a typed view (super-classes, subsumption test, unsatisfiable classes) use
   (an asserted/derived `a r a`) reads off as `∃r.Self ∈ S({a})` (CRs3 — sound: a nominal is a singleton).
   With `rbox` it propagates to `∃s.Self` for `r ⊑* s`; generic `(X,X)` links never trigger either,
   malformed shapes stay counted skips, `abox` self-loops realise as `a r a`.
-- **RBox role automaton + lattice readoff** *(opt-in `rbox` feature, Phases E2/E3)* — `rdfs:subPropertyOf`
-  inclusions (**CR10**), `owl:propertyChainAxiom` + `owl:TransitiveProperty` compositions (**CR11**), incl. the
+- **Domains, ranges, reflexive properties, disjoint class lists** — in every feature state; with
+  `rbox` a domain or range also holds for the properties below.
+- **RBox role automaton + lattice readoff** *(opt-in `rbox` feature, Phases E2/E3)* — `rdfs:subPropertyOf` and
+  `owl:equivalentProperty` inclusions (**CR10**), `owl:propertyChainAxiom` + `owl:TransitiveProperty` compositions (**CR11**), incl. the
   SNOMED-critical right-identity `r ∘ s ⊑ s`; and a **role-lattice readoff**: `classify_graph` also emits the
   NON-REFLEXIVE told-inclusion closure as `rdfs:subPropertyOf` triples (`Report::emitted_role_subsumptions`
   counts the new ones). A told RBox that is NOT regular (a role-dependency cycle through a property-chain constraint — forbidden by the OWL 2 global restrictions) is flagged via
@@ -93,7 +95,8 @@ For a typed view (super-classes, subsumption test, unsatisfiable classes) use
   hierarchy equals a full re-classification on BOTH paths.
 - **Honest fragment reporting** — class axioms outside the active fragment, and axioms over a
   malformed RDF list, are counted in `Report::skipped_axioms`, never silently misapplied. Without `cdomain` that includes ALL
-  concrete-domain shapes; with it, only the unsupported remainder above.
+  concrete-domain shapes; with it, only the unsupported remainder above. Property axioms that are not
+  applied (such as a functional property, a data range, or without `rbox` the hierarchy) count if a class uses the property.
 
 **Scope:** EL+⊥ + safe nominals/CR6 + self-restrictions/CR-Self (E1, default), EL+ role reasoning (E2, `rbox`), transitive
 reduction (E3, `hasse`), exact-numeric concrete domains (CR7–CR9, `cdomain`), ABox realisation +

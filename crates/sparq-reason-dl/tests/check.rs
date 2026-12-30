@@ -295,6 +295,23 @@ fn el_consistent_for_top_free_tbox() {
     assert_eq!(branch, Branch::ElClassification);
 }
 
+#[test]
+fn el_consistent_with_a_domain_and_a_range() {
+    // The empty role satisfies both. A sub-property axiom is still not applied.
+    let tbox = ":A rdfs:subClassOf [ owl:onProperty :r ; owl:someValuesFrom :B ] . \
+                :r rdfs:domain :C ; rdfs:range :D .";
+    let (verdict, branch) = check_starved(tbox);
+    assert_eq!(verdict, ConsistencyVerdict::Consistent);
+    assert_eq!(branch, Branch::ElClassification);
+    let (verdict, _) = check_starved(&format!("{tbox} :r rdfs:subPropertyOf :s ."));
+    assert_eq!(
+        verdict,
+        ConsistencyVerdict::Unknown(UnknownReason::ElUnappliedAxioms(
+            "SubObjectPropertyOf".to_string()
+        ))
+    );
+}
+
 // -------------------------------------------------------------------------------------------
 // QL + ALCH branches, extraction, budget
 // -------------------------------------------------------------------------------------------

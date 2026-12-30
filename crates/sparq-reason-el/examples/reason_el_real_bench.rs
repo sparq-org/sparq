@@ -16,9 +16,9 @@
 //!     lattice. The pinned count includes a CR4 existential subsumption OWL 2 RL cannot
 //!     reach, so a classifier regression flips it red (non-vacuous).
 //!
-//!   * GATHER (`<path> [format]`): classify an arbitrary ontology converted to RDF
-//!     (`format` defaults to `turtle`; pass `ntriples` for a riot-converted GO/OpenGALEN
-//!     dump) and PRINT `classes=<n> subsumptions=<n> emitted=<n> skipped_axioms=<n>
+//!   * GATHER (`<path> [format [pairs-file]]`): classify an arbitrary ontology converted to
+//!     RDF (`format` defaults to `turtle`; pass `ntriples` for a converted GO/ChEBI dump),
+//!     write the pairs to `pairs-file` as `C<TAB>D` lines if it is given, and PRINT `classes=<n> subsumptions=<n> emitted=<n> skipped_axioms=<n>
 //!     classify_s=<t>` — NO assertion (real-ontology counts are recorded + cross-checked
 //!     vs ELK by scripts/bench/reason-el-same-box.sh, never baked in here). The
 //!     subsumption count is emitted BEFORE any timing claim so the harness can enforce the
@@ -26,7 +26,7 @@
 //!
 //! The fixture uses only is-a + role-EQUALITY existentials (no property chains), so its
 //! complete closure is identical with or without the `rbox` feature; the same example
-//! built `--features rbox` (as the GO/OpenGALEN gather does, for part-of role chains)
+//! built `--features rbox` (as the GO gather does, for part-of role chains)
 //! gets role reasoning for free via `Classifier::classify` and the pinned smoke count is
 //! unchanged. Work-box wall-clock is non-canonical — printed as a trend only.
 
@@ -69,6 +69,8 @@ struct Metrics {
     skipped_axioms: usize,
     /// Wall-clock of `classify_graph` only (parse excluded). Non-canonical on a shared box.
     classify_s: f64,
+    /// The pairs behind `subsumptions`, as `C<TAB>D` lines.
+    pairs: String,
 }
 
 /// Parses `text` as `format`, runs the full classifier, and reads off the oracle metrics.
@@ -87,6 +89,10 @@ fn classify_text(text: &str, format: &str) -> Result<Metrics, String> {
     // appended every derived named edge, so a scan of the subClassOf triples with named-IRI
     // endpoints (dropping self-loops, owl:Thing supers, and edges to anonymous restriction
     // bnodes) is exactly the engine-vs-ELK oracle metric. A set dedupes told∩derived overlap.
+    let iri = |id: Id| match dict.term_parts(id) {
+        TermParts::Iri { prefix, suffix } => Some(format!("{prefix}{suffix}")),
+        _ => None,
+    };
     let named = |id: Id| matches!(dict.term_parts(id), TermParts::Iri { .. });
     let mut pairs: rustc_hash::FxHashSet<(Id, Id)> = rustc_hash::FxHashSet::default();
     let mut classes: rustc_hash::FxHashSet<Id> = rustc_hash::FxHashSet::default();
@@ -104,6 +110,10 @@ fn classify_text(text: &str, format: &str) -> Result<Metrics, String> {
         emitted: report.emitted_subsumptions,
         skipped_axioms: report.skipped_axioms,
         classify_s,
+        pairs: pairs
+            .iter()
+            .filter_map(|&(c, d)| Some(format!("{}\t{}\n", iri(c)?, iri(d)?)))
+            .collect(),
     })
 }
 
@@ -137,11 +147,14 @@ fn run_smoke() {
     );
 }
 
-fn run_gather(path: &str, format: &str) {
+fn run_gather(path: &str, format: &str, pairs_file: Option<&String>) {
     let text = std::fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("cannot read ontology {path}: {e}"));
     let m = classify_text(&text, format)
         .unwrap_or_else(|e| panic!("cannot classify {path} as {format}: {e}"));
+    if let Some(file) = pairs_file {
+        std::fs::write(file, &m.pairs).unwrap_or_else(|e| panic!("cannot write {file}: {e}"));
+    }
     // Subsumption count FIRST (the cross-check oracle), timing after — the harness records the
     // count per ontology before it trusts any wall-clock (the sq-hmd7l.8 invariant).
     println!(
@@ -156,7 +169,7 @@ fn main() {
         None | Some("--smoke") => run_smoke(),
         Some(path) => {
             let format = args.get(1).map(String::as_str).unwrap_or("turtle");
-            run_gather(path, format);
+            run_gather(path, format, args.get(2));
         }
     }
 }

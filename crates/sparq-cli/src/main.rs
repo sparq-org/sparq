@@ -1482,11 +1482,13 @@ fn el_classify_parts(
     );
     if report.skipped_axioms > 0 {
         eprintln!(
-            "  NOTE: {} class axiom(s) used a construct this build does NOT reason over and were NOT applied\n\
+            "  NOTE: {} axiom(s) used a construct this build does NOT reason over and were NOT applied\n\
              \x20       — either outside EL entirely (union / complement / allValuesFrom / cardinality /\n\
-             \x20         multi-individual oneOf, which need a different calculus), or IN OWL 2 EL but\n\
+             \x20         multi-individual oneOf / functional, symmetric, inverse and disjoint object\n\
+             \x20         properties, which need a different calculus), or IN OWL 2 EL but\n\
              \x20         deferred here: this CLI enables `rbox` and NOT `cdomain`, so every concrete-domain\n\
-             \x20         axiom (faceted owl:onDatatype/owl:withRestrictions, literal owl:hasValue/owl:oneOf)\n\
+             \x20         axiom (faceted owl:onDatatype/owl:withRestrictions, literal owl:hasValue/owl:oneOf,\n\
+             \x20         the range or functionality of a data property that a class uses)\n\
              \x20         is skipped. The lattice may be INCOMPLETE for those axioms.",
             report.skipped_axioms
         );
