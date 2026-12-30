@@ -1,0 +1,14 @@
+{
+ "pr": 8069,
+ "sha": "9ed6f58754f1a9140de4fef5b8a9a4048d65a420",
+ "title": "test(mpc): expect that queries survive being printed",
+ "message": "Four queries were refused as inputs of a proof because printing them changed what they mean. The printer now keeps their brackets and filters, so they are covered, and the test expects the printed text instead of the refusal.\n\nThe release tag moves to this commit.\n",
+ "thread": "cmsg_013ZakhZjfHXV6BnBpD3Dh8pW5T4rmUuSsJYgZSsyor8Tm",
+ "joined": "2026-12-30T22:32:49.844543+00:00",
+ "hold_from": "2026-12-30T22:32:49.844543+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "1",
+ "note": "",
+ "side_check_ok": ""
+}
