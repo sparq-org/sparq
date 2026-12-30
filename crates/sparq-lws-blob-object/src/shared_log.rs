@@ -225,7 +225,7 @@ impl SharedLog {
     }
 
     /// Tell the others that the holder is alive. `false` means that somebody else has the lease.
-    /// After an error, call this again with the same lease.
+    /// After an error, or a call that was cancelled, call this again with the same lease.
     pub async fn renew(&self, lease: &mut Lease) -> Result<bool, Error> {
         let address = lease.address.clone();
         self.update(lease, address).await
@@ -238,17 +238,27 @@ impl SharedLog {
     }
 
     async fn update(&self, lease: &mut Lease, address: Option<String>) -> Result<bool, Error> {
-        let renewal = lease.renewal + 1;
-        let body = Lease::body(lease.epoch, &lease.holder, renewal, address.as_deref());
-        match self.write(LEASE, body, Some(&lease.version)).await? {
-            Written::Done(version) => {
-                lease.version = version;
-                lease.renewal = renewal;
-                lease.address = address;
-                Ok(true)
+        for _ in 0..ATTEMPTS {
+            let renewal = lease.renewal + 1;
+            let body = Lease::body(lease.epoch, &lease.holder, renewal, address.as_deref());
+            match self.write(LEASE, body, Some(&lease.version)).await? {
+                Written::Done(version) => {
+                    lease.version = version;
+                    lease.renewal = renewal;
+                    lease.address = address;
+                    return Ok(true);
+                }
+                Written::Lost(record) => {
+                    let now = Lease::parse(record)?;
+                    if (now.epoch, &now.holder) != (lease.epoch, &lease.holder) {
+                        return Ok(false);
+                    }
+                    // An earlier call of this holder has arrived after it was given up.
+                    *lease = now;
+                }
             }
-            Written::Lost(_) => Ok(false),
         }
+        Err(Error::Backend)
     }
 
     /// Whether nobody after the writer of `epoch` can have committed anything until now. An

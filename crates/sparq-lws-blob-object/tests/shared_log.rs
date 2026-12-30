@@ -648,8 +648,15 @@ async fn one_of_two_candidates_wins() {
     let seen = log.lease().await.unwrap().unwrap();
     assert_eq!(seen, lease);
     assert_eq!(seen.renewal, 1);
+    // A renewal that nobody waited for does not take the lease away.
+    let mut same = seen.clone();
+    assert!(log.renew(&mut same).await.unwrap());
+    assert!(log.renew(&mut lease).await.unwrap());
+    assert_eq!(lease.renewal, 2);
+    assert!(log.renew(&mut same).await.unwrap());
     // It gives the lease back.
     assert!(log.release(&mut lease).await.unwrap());
+    assert_eq!(lease.renewal, 4);
     assert_eq!(log.claim(Some(&seen), "b", "http://b").await, Ok(None));
     let seen = log.lease().await.unwrap().unwrap();
     assert_eq!((seen.epoch, seen.address.as_ref()), (1, None));
