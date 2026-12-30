@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7973, which is before it: they conflict",
+ "note": "waits for #7977, which is before it: both change crates/sparq-cli/",
  "side_check_ok": "",
  "state": "waiting"
 }
