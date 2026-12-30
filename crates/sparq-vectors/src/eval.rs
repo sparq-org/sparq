@@ -624,7 +624,8 @@ impl UfoMask {
 ///
 /// Returns the four cells in a fixed order: `[(closure=F,tc=F), (F,T), (T,F), (T,T)]`.
 ///
-/// The held-out triples leave no trace in the training graph, see [`HeldOut`].
+/// The held-out triples leave no trace in the training graph: they are taken out before the
+/// closure, so it adds nothing that only they entail.
 pub fn run_ablation(
     text: &str,
     format: &str,
