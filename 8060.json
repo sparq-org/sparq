@@ -1,0 +1,14 @@
+{
+ "pr": 8060,
+ "sha": "af837b6579508c36eb41a866fb3750682705206d",
+ "title": "fix(jsonld): accept documents exactly at the nesting limits",
+ "message": "The Solid server's first check accepts JSON-LD with 128 levels and a chain of 128 term\ndefinitions. The conversion after it stopped earlier, so both got a 400. Plain values no\nlonger count as a level, the cap on the expanded form is derived from the input limit, and\ncontexts have a count of their own.\n\nAlso builds sparq-engine with the `vectorized` feature alone again, which replaces #8057.\n\nThe new comment on the version line makes this the commit that gets the v0.2.0 tag. The\nguest pin is rebuilt from this source.\n\nClaude-Session: https://claude.ai/code/session_01KLrUevrsM4fUNdKNRMvThw\n",
+ "thread": "",
+ "joined": "2026-12-30T18:33:19.831985+00:00",
+ "hold_from": "2026-12-30T18:33:19.831985+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "1",
+ "note": "",
+ "side_check_ok": ""
+}
