@@ -486,11 +486,23 @@
     font-weight: 600;
   }
 
-  /* Code blocks and tables scroll by themselves, so a wide one does not widen the page on a
-     phone. scripts/scrollable-html.mjs adds the wrapper and makes both focusable. */
+  /* Code blocks, tables and long formulas scroll by themselves, so a wide one does not widen the
+     page on a phone. scripts/scrollable-html.mjs adds the wrappers and makes them focusable. */
   .paper-prose pre,
-  .table-scroll {
+  .table-scroll,
+  div.math-scroll {
     overflow-x: auto;
+  }
+  /* A formula in a sentence needs a box of its own to scroll, which moves it off the line of the
+     text. It gets one only where the screen is narrow. */
+  @media (width < 40rem) {
+    span.math-scroll {
+      display: inline-block;
+      max-width: 100%;
+      overflow-x: auto;
+      overflow-y: hidden;
+      vertical-align: middle;
+    }
   }
   .table-scroll {
     margin: 1rem 0;
@@ -500,7 +512,8 @@
   }
   .spec-prose pre:focus-visible,
   .paper-prose pre:focus-visible,
-  .table-scroll:focus-visible {
+  .table-scroll:focus-visible,
+  .math-scroll:focus-visible {
     outline: 2px solid var(--ring);
     outline-offset: 2px;
   }
@@ -616,7 +629,12 @@
     color: var(--primary);
     text-decoration: underline;
     text-underline-offset: 2px;
-    white-space: nowrap;
+  }
+  /* A long reference name is wider than a phone, so there it may break. */
+  @media (width >= 40rem) {
+    .spec-prose a.spec-ref {
+      white-space: nowrap;
+    }
   }
 
   /* Informative note asides. */
