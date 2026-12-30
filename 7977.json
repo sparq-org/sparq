@@ -1,0 +1,14 @@
+{
+ "pr": 7977,
+ "sha": "afed629a722d95957d15e3d26bf3060a07c8f2e8",
+ "title": "feat(server,cli): resolve V(\"phrase\") in terse queries",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
+ "joined": "2026-12-30T00:11:20.934442+00:00",
+ "hold_from": "2026-12-30T00:11:20.934442+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
