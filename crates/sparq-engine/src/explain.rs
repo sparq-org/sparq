@@ -606,7 +606,7 @@ fn render_binary_order(
     let pfilter = |i: usize| pat_filters[i];
     let mut cs_ctx = exec::CsCtx::new(prepared);
     let seed = exec::goo_seed(prepared);
-    let seed_sort_col = exec::goo_seed_sort(prepared, seed, pfilter(seed).map(|(c, _)| c));
+    let seed_sort_col = exec::goo_seed_sort(graph.store(), prepared, seed, pfilter(seed));
     let mut sorted_by = predicted_sort_var(&prepared[seed], seed_sort_col);
     let mut vars: Vec<Variable> = Vec::new();
     add_vars(&mut vars, &prepared[seed]);
@@ -657,7 +657,8 @@ fn render_binary_order(
             );
         } else {
             let merge_var = sorted_by.clone().filter(|sv| pr.var_pos(sv).is_some());
-            let scan_sort = filt.map(|(c, _)| c).or_else(|| merge_var.as_ref().and_then(|jv| pr.var_pos(jv)));
+            let merge_col = merge_var.as_ref().and_then(|jv| pr.var_pos(jv));
+            let scan_sort = exec::filtered_sort(graph.store(), &pr.id_pat, filt, merge_col);
             let rhs_sorted = predicted_sort_var(pr, scan_sort);
             if let Some(jv) = merge_var.filter(|jv| rhs_sorted.as_ref() == Some(jv)) {
                 strategy = format!(

@@ -659,11 +659,17 @@ fn a_heavy_key_is_split_into_blocks() {
     });
 }
 
+/// Numbers for `:right`. Not all are integers, so a filter on them decides the
+/// order of the scan, and their join is a hash join.
+fn number(i: usize) -> String {
+    if i == 0 { "0.5".to_owned() } else { i.to_string() }
+}
+
 fn products(keys: usize, per_key: usize) -> Graph {
     let mut ttl = String::from("@prefix : <http://e/> .\n:k0 :in :f .\n");
     for i in 0..keys * per_key {
         let k = i % keys;
-        writeln!(ttl, ":x{i} :left :k{k} . :k{k} :right {i} .").unwrap();
+        writeln!(ttl, ":x{i} :left :k{k} . :k{k} :right {} .", number(i)).unwrap();
     }
     for i in 0..3000 {
         writeln!(ttl, ":k0 :many :m{i} .").unwrap();
@@ -857,7 +863,7 @@ fn sparse_matches_keep_the_probe_order() {
         for i in 0..60_000 {
             writeln!(ttl, ":x{i} :left :k{} .", i * 7 % 60_000).unwrap();
             if i % step == 0 {
-                writeln!(ttl, ":k{} :right {i} .", if i % 60 == 0 { i } else { i + 100_000 }).unwrap();
+                writeln!(ttl, ":k{} :right {} .", if i % 60 == 0 { i } else { i + 100_000 }, number(i)).unwrap();
             }
         }
         writeln!(ttl, ":k60 :right 1, 2, 3 .").unwrap();

@@ -384,7 +384,7 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
         var_ndv.extend(table.vars.iter().cloned().map(|v| (v, rows)));
         (table, rows, prepared.len())
     } else {
-        let seed_sort_col = goo_seed_sort(&prepared, seed, pfilter(seed).map(|(c, _)| c));
+        let seed_sort_col = goo_seed_sort(store_for(seed), &prepared, seed, pfilter(seed));
         let result = scan_to_bindings_from(
             (graph, store_for(seed), accept_all_rows),
             &prepared[seed].id_pat,
@@ -471,11 +471,12 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
             continue;
         }
 
-        // Execute: a pushed-down filter forces the scan into its own column order
-        // (and filters inline); otherwise sort by the join variable for a merge.
+        // Execute: sort by the join variable for a merge, unless a pushed-down filter
+        // needs its own column order (it filters inline).
         let filt = pfilter(i);
         let merge_var = result.sorted_by.clone().filter(|sv| var_pos(i, sv).is_some());
-        let scan_sort = filt.map(|(c, _)| c).or_else(|| merge_var.as_ref().map(|jv| var_pos(i, jv).unwrap()));
+        let merge_col = merge_var.as_ref().map(|jv| var_pos(i, jv).unwrap());
+        let scan_sort = filtered_sort(store_for(i), &prepared[i].id_pat, filt, merge_col);
 
         // (sq-gr8mb / §A3) Semi-join prefilter: build a membership filter over
         // ONE connecting variable's ids from the already-materialised `result`, and pass

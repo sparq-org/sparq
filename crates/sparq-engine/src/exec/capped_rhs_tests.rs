@@ -610,11 +610,16 @@ fn capped_rhs_public_bags_repeated_variables_and_first_block_hit() {
     );
 }
 
+/// Not all numbers are integers, so a filter on them decides the order of the scan.
+fn number(i: usize) -> String {
+    if i == 0 { "0.5".to_owned() } else { i.to_string() }
+}
+
 #[test]
 fn capped_rhs_hash_build_survives_two_empty_filtered_blocks() {
     let mut ttl = String::from("@prefix : <http://ex/> .\n");
     for i in 0..65_540 {
-        ttl.push_str(&format!(":s{i} :p {i} ; :q :s{i} .\n"));
+        ttl.push_str(&format!(":s{i} :p {} ; :q :s{i} .\n", number(i)));
     }
     let graph = Graph::load_str(&ttl, "turtle").unwrap();
     // Scan the seed by ?o. Repeating ?s rules out a bind regardless of block
@@ -815,9 +820,9 @@ fn capped_rhs_later_block_extends_the_plan_and_preserves_projected_duplicates() 
         // Only the later seed block reaches :r. Extra nonmatching :q rows
         // keep the seed choice independent of the number of matches.
         let q = if i < 1_024 { i + 1 } else { i };
-        ttl.push_str(&format!(":s{i} :p {i} ; :q {q} ; :r 1, 2 .\n"));
+        ttl.push_str(&format!(":s{i} :p {} ; :q {q} ; :r 1, 2 .\n", number(i)));
     }
-    ttl.push_str(":extra :q 0 .");
+    ttl.push_str(":extra :q 0.5 .");
     let graph = Graph::load_str(&ttl, "turtle").unwrap();
     let query = "PREFIX : <http://ex/> SELECT ?x WHERE {
         ?s :p ?o . ?s :q ?o . ?s :r ?x . FILTER(?o >= 0)

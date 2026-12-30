@@ -197,6 +197,7 @@ pub(super) fn columnar_filter(
         NumCmp::Lt(t) => VecCmp::Lt(t),
         NumCmp::Le(t) => VecCmp::Le(t),
         NumCmp::Eq(t) => VecCmp::Eq(t),
+        NumCmp::Between(_) | NumCmp::OneOf(_) => { vec_dispatch::record_decline(); return Ok(None); }
     };
 
     let col_idx = match b.col(&var) {

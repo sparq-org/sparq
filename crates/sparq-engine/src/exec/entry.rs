@@ -758,13 +758,12 @@ pub(super) fn single_pattern_scan_json_emit(
     };
 
     let sort_col = filt.map(|(c, _)| c);
-    let flow = if flush.is_some() {
-        graph.store().scan_batches(&id_pat, sort_col, write_batch)
+    let store = graph.store();
+    let flow = if flush.is_none() {
+        write_batch(filtered_scan(store, &id_pat, sort_col, filt))
     } else {
-        write_batch(match sort_col {
-            Some(c) => graph.store().scan_sorted(&id_pat, c),
-            None => graph.store().scan(&id_pat),
-        })
+        let ids = filt.and_then(|filter| passing_ids(store, &id_pat, filter));
+        store.scan_batches_between(&id_pat, sort_col, ids, write_batch)
     };
     if flow.is_break() {
         return Some(());
@@ -1380,10 +1379,15 @@ mod lazy_scan_tests {
                     .unwrap();
                     assert!(graph.store().has_overlay());
                 }
-                // Only scans that include e:n intersect the pending changes.
+                // Only scans that include e:n intersect the pending changes. A
+                // filter on integers reads only those that pass.
                 let check = |q: &str, includes_n: bool| {
                     let (body, batches) = stream(&graph, q);
-                    if compressed || (overlay && includes_n) {
+                    if includes_n && q.contains("FILTER") {
+                        let whole = q.split("FILTER").next().unwrap().to_owned() + "}";
+                        let all = stream(&graph, &whole).1;
+                        assert!(batches <= all, "{batches} of {all} for {q}");
+                    } else if compressed || (overlay && includes_n) {
                         assert!(batches > 1, "expected incremental batches for {q}");
                     } else {
                         assert_eq!(batches, 1, "expected a single raw range for {q}");
@@ -1397,10 +1401,9 @@ mod lazy_scan_tests {
                 };
                 check(DUMP, true);
                 check("SELECT ?o ?absent ?s WHERE { ?s <http://ex/n> ?o }", true);
-                check(
-                    "SELECT ?s WHERE { ?s <http://ex/n> ?o FILTER(?o < 0) }",
-                    true,
-                );
+                let none = "SELECT ?s WHERE { ?s <http://ex/n> ?o FILTER(?o < 0) }";
+                check(none, true);
+                assert_eq!(stream(&graph, none).1, 0);
                 for op in ["<", "<=", "=", ">=", ">"] {
                     for p in ["m", "n"] {
                         let k = next() % 512;

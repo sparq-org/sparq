@@ -1757,7 +1757,7 @@ pub(super) fn eval_bgp_binary_capped(
         return Ok(Bindings::unsorted(collect_vars(patterns), vec![]));
     }
     let seed = goo_seed(&prepared);
-    let seed_sort_col = goo_seed_sort(&prepared, seed, pfilter(seed).map(|(c, _)| c));
+    let seed_sort_col = goo_seed_sort(graph.store(), &prepared, seed, pfilter(seed));
     let seed_all = scan_to_bindings(
         graph,
         &prepared[seed].id_pat,
@@ -1842,7 +1842,8 @@ pub(super) fn eval_bgp_binary_capped(
             } else {
                 let filt = pfilter(i);
                 let merge_var = result.sorted_by.clone().filter(|sv| prepared[i].var_pos(sv).is_some());
-                let scan_sort = filt.map(|(c, _)| c).or_else(|| merge_var.as_ref().map(|jv| prepared[i].var_pos(jv).unwrap()));
+                let merge_col = merge_var.as_ref().map(|jv| prepared[i].var_pos(jv).unwrap());
+                let scan_sort = filtered_sort(graph.store(), &prepared[i].id_pat, filt, merge_col);
                 let mut uncached = None;
                 let mut spare_slot = None;
                 let slot = rhs_cache.get_mut(i).unwrap_or(&mut spare_slot);
@@ -2233,30 +2234,22 @@ pub(super) fn count_single_filtered(
 ) -> Option<usize> {
     // Resolve every filter to (canonical position, comparison); all must be sargable.
     let mut cmps: Vec<(usize, ScanCmp)> = Vec::with_capacity(filters.len());
-    for f in filters {
-        let (var, cmp) = extract_sargable(graph, f)?;
+    for f in filters.iter().flat_map(split_and) {
+        let (var, cmp) = extract_comparison(graph, f)?;
         let pos = pos_vars.iter().position(|v| v.as_ref() == Some(&var))?;
-        cmps.push((pos, cmp));
+        // Both ends of a range make one comparison.
+        let both = cmps.iter_mut().filter(|(p, _)| *p == pos).find_map(|(_, first)| Some((first.and(cmp)?, first)));
+        match both {
+            Some((both, first)) => *first = both,
+            None => cmps.push((pos, cmp)),
+        }
     }
 
-    // Fast path: one filter on an all-inline column -> binary-searched range size
-    // (the same value-sorted slice range-pruning uses, but we only need its length).
-    // Requires the scan to be ACTUALLY sorted by the filter column (a reduced
-    // permutation set may not deliver that order, in which case we fall through to the
-    // count-scan below).
-    if let [(fpos, cmp)] = cmps[..] {
-        let scan = graph.store().scan_sorted(id_pat, fpos);
-        let sorted_by_f = scan.perm.order().into_iter().find(|&c| id_pat[c].is_none()) == Some(fpos);
-        if sorted_by_f && scan.rows.first().is_some_and(|r| dict::is_inline(scan.to_spo(r)[fpos])) {
-            return Some(match inline_pass_values(cmp) {
-                Some((lo, hi)) => {
-                    let (lo_id, hi_id) = (dict::INLINE_BASE + lo, dict::INLINE_BASE + hi);
-                    let start = scan.rows.partition_point(|r| scan.to_spo(r)[fpos] < lo_id);
-                    let end = scan.rows.partition_point(|r| scan.to_spo(r)[fpos] <= hi_id);
-                    end - start
-                }
-                None => 0,
-            });
+    // Fast path: one filter on an all-inline column that an index is sorted by.
+    // The size of a range needs no scan.
+    if let Some(&filter) = cmps.first().filter(|(_, cmp)| cmps.len() == 1 && cmp.is_range()) {
+        if let Some(n) = passing_rows(graph.store(), id_pat, filter) {
+            return Some(n);
         }
     }
 
@@ -3973,7 +3966,8 @@ fn projected_join_respects_filter_scope_and_budget() {
         // The generic root join must still receive the projection.
         ("?s x:a ?a", false, true, 9),
         ("FILTER(?a < ?b)", false, true, 7),
-        ("FILTER(?a < ?b && ?c = 6)", false, false, 4),
+        // Without seeds from literals, a scan tests ?c.
+        ("FILTER(?a < ?b && ?c = 6)", false, cfg!(not(feature = "value-join")), 4),
         ("FILTER(?a < ?b)", true, false, 7),
     ] {
         let query = format!(

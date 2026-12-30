@@ -320,6 +320,16 @@ Forks inherit the base's guarantee.
 Reopened indexes, including those decompressed into memory, and compact indexes
 only offer planner estimates. Check for unbound IDs separately.
 
+To read only a range of ids in one column, call
+`graph.store().scan_between(&pattern, column, (first, last))`. Both ends are included.
+Small integers from 0 on have ids in the order of their values, starting at
+`dict::INLINE_BASE`. `count_between` counts the rows without reading them. Both return
+`None` if no index is sorted by this column after the bound ones, or if `first` is
+greater than `last`. `scan_batches_between(&pattern, Some(column), Some((first, last)), visit)`
+streams the same rows, and every match in these two cases.
+`scan_order(&pattern, sort_col)` names the order that `scan` or `scan_sorted` would use,
+and `scan.into_order(perm)` sorts the rows of a scan for another order.
+
 To read a pattern incrementally, call `graph.store().scan_batches(&pattern, sort_col, visit)`.
 Pass `None` for `scan` order or `Some(column)` for the same preference as `scan_sorted`.
 Each `Scan` batch borrows its rows for the duration of the callback. Batches are nonempty.

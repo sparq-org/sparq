@@ -435,12 +435,19 @@ const FILTER_QUERY: &str = "PREFIX ex: <http://ex/> SELECT ?key ?rank ?value WHE
         ?key ex:seed ?rank . ?key ex:payload ?value . FILTER(?rank >= 0) }";
 
 fn query_graph() -> Graph {
+    graph_with_ranks("0.5")
+}
+
+/// The rank of the last seed is not an integer in most tests. Integers can be
+/// filtered in the order of the keys.
+fn graph_with_ranks(last: &str) -> Graph {
     let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
     for key in 0..1024 {
         ttl.push_str(&format!("ex:k{key} ex:payload {}, {} .\n", 2 * key, 2 * key + 1));
         if key < 32 {
             // Rank order differs from key order; the filter chooses the rank scan.
-            ttl.push_str(&format!("ex:k{key} ex:seed {} .\n", 31 - key));
+            let rank = if key == 31 { last.to_owned() } else { (31 - key).to_string() };
+            ttl.push_str(&format!("ex:k{key} ex:seed {rank} .\n"));
         }
     }
     Graph::load_str(&ttl, "turtle").unwrap()
@@ -470,6 +477,11 @@ fn sparql_seed_scan_uses_available_order_and_filter_scan_requires_sorting() {
     let filtered = crate::query(&g, FILTER_QUERY).unwrap();
     assert_eq!(take_observed(), (1, 32), "rank-filter seed must be sorted");
     assert_eq!(query_bag(sorted), query_bag(filtered));
+
+    let integers = graph_with_ranks("0");
+    let result = crate::query(&integers, FILTER_QUERY).unwrap();
+    assert_eq!(take_observed(), expected, "integers leave the order to the join");
+    assert_eq!(result.rows.len(), 64);
 }
 
 #[test]

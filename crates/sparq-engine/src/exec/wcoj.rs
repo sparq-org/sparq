@@ -442,10 +442,7 @@ pub(super) fn scan_to_bindings_from(
             }
         }
     }
-    let scan = match sort_col {
-        Some(c) => store.scan_sorted(id_pat, c),
-        None => store.scan(id_pat),
-    };
+    let scan = filtered_scan(store, id_pat, sort_col, filter);
     #[cfg(test)]
     wcoj_tests::observe_scan(*id_pat);
     let (actual_sort, scan_rows) = pruned_scan_rows(&scan, id_pat, filter);

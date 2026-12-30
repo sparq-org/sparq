@@ -461,7 +461,7 @@ fn leading_block(
         graph,
         &prepared[i].id_pat,
         &prepared[i].pos_vars,
-        goo_seed_sort(prepared, i, filter.map(|(c, _)| c)),
+        goo_seed_sort(graph.store(), prepared, i, filter),
         filter,
         Some(block),
         #[cfg(feature = "semijoin-bitmap")]

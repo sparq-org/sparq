@@ -641,6 +641,8 @@ pub(crate) mod service_reader_transport;
 
 mod sargable;
 pub(crate) use self::sargable::*;
+#[cfg(test)]
+mod scan_range_tests;
 
 #[cfg(feature = "spatial-join")]
 pub(crate) mod spatial_join;

@@ -247,19 +247,22 @@ pub(crate) fn goo_seed(prepared: &[Prepared]) -> usize {
     (0..prepared.len()).min_by_key(|&i| prepared[i].est).unwrap()
 }
 
-/// The seed scan's requested sort column: a pushed-down filter scans in its own
-/// column's order (sequential numeric access); otherwise sort by the first seed
-/// variable shared with another pattern, to enable a merge join.
-pub(crate) fn goo_seed_sort(prepared: &[Prepared], seed: usize, filter_col: Option<usize>) -> Option<usize> {
-    if filter_col.is_some() {
-        return filter_col;
-    }
-    prepared[seed]
+/// The seed scan's requested sort column: the first seed variable shared with another
+/// pattern, to enable a merge join, or the column of a pushed-down filter that needs
+/// sequential numeric access ([`filtered_sort`]).
+pub(crate) fn goo_seed_sort(
+    store: &sparq_core::store::TripleStore,
+    prepared: &[Prepared],
+    seed: usize,
+    filter: Option<(usize, ScanCmp)>,
+) -> Option<usize> {
+    let join = prepared[seed]
         .pos_vars
         .iter()
         .flatten()
         .find(|v| (0..prepared.len()).any(|j| j != seed && prepared[j].var_pos(v).is_some()))
-        .and_then(|v| prepared[seed].var_pos(v))
+        .and_then(|v| prepared[seed].var_pos(v));
+    filtered_sort(store, &prepared[seed].id_pat, filter, join)
 }
 
 /// The characteristic-set planning context (the opt-in `cs-planner` feature) the

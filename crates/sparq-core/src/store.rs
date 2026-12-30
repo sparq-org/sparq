@@ -529,6 +529,12 @@ pub struct TripleStore {
 /// is a no-op and skipped; the double-buffer invariant keeps the current partial
 /// result in `v` whether or not a pass runs, so the final result is always in `v`.
 fn radix_sort_rows(v: &mut Vec<[Id; 3]>) {
+    radix_sort_rows_from(v, 0);
+}
+
+/// [`radix_sort_rows`] without its first passes. From pass 4 on, rows that agree in
+/// columns 0 and 1 keep their relative order.
+fn radix_sort_rows_from(v: &mut Vec<[Id; 3]>, first: usize) {
     let n = v.len();
     if n < 2 {
         return;
@@ -536,7 +542,7 @@ fn radix_sort_rows(v: &mut Vec<[Id; 3]>) {
     // Scratch back-buffer; `v` and `scratch` are swapped after each executed pass so
     // the sorted-so-far data always lives in `v` (a skipped pass leaves it there too).
     let mut scratch: Vec<[Id; 3]> = vec![[0; 3]; n];
-    for pass in 0..12usize {
+    for pass in first..12 {
         // Byte `pass` of the packed key, LSB first. col2 holds bytes 0..4, col1 4..8,
         // col0 8..12 — so the most-significant byte (pass 11) is column 0's top byte.
         let col = 2 - pass / 4;
@@ -1953,6 +1959,19 @@ impl TripleStore {
         self.choose(pattern)
     }
 
+    fn choose_order(&self, pattern: &Pattern, sort_col: Option<usize>) -> (Perm, usize) {
+        match sort_col {
+            Some(c) => self.choose_sorted(pattern, c),
+            None => self.choose(pattern),
+        }
+    }
+
+    /// The order of the rows of [`Self::scan`] or, with a preferred sort column,
+    /// [`Self::scan_sorted`].
+    pub fn scan_order(&self, pattern: &Pattern, sort_col: Option<usize>) -> Perm {
+        self.choose_order(pattern, sort_col).0
+    }
+
     /// Whether pending insertions or deletions match this pattern. Uses
     /// the same order as [`Self::scan`]. A clean raw range can be borrowed.
     /// The first call after an update can sort pending changes in that order.
@@ -1979,6 +1998,36 @@ impl TripleStore {
         self.scan_with(pattern, perm, lead)
     }
 
+    /// The matches whose id in the canonical column `col` is one of `ids`, from
+    /// the first to the last, in the order of [`Self::scan_sorted`]. Only this
+    /// part of the index is read. `None` if no index has them next to each other.
+    pub fn scan_between(&self, pattern: &Pattern, col: usize, ids: (Id, Id)) -> Option<Scan<'_>> {
+        let (perm, lo, hi) = self.bounds_between(pattern, col, ids)?;
+        Some(self.scan_bounds(perm, lo, hi))
+    }
+
+    /// How many matches [`Self::scan_between`] returns, at the cost of
+    /// [`Self::estimate`].
+    pub fn count_between(&self, pattern: &Pattern, col: usize, ids: (Id, Id)) -> Option<usize> {
+        let (perm, lo, hi) = self.bounds_between(pattern, col, ids)?;
+        Some(self.count_bounds(perm, lo, hi))
+    }
+
+    fn bounds_between(
+        &self,
+        pattern: &Pattern,
+        col: usize,
+        (first, last): (Id, Id),
+    ) -> Option<(Perm, [Id; 3], [Id; 3])> {
+        let (perm, lead) = self.choose_sorted(pattern, col);
+        let (mut lo, mut hi) = Self::bounds(pattern, perm, lead);
+        if first > last || perm.order().get(lead) != Some(&col) {
+            return None;
+        }
+        (lo[lead], hi[lead]) = (first, last);
+        Some((perm, lo, hi))
+    }
+
     /// Visit nonempty borrowed batches in the order of [`Self::scan`] or, with a
     /// preferred sort column, [`Self::scan_sorted`]. A miss never calls `visit`.
     /// Batch sizes are unspecified. Raw ranges can be borrowed whole. Compressed
@@ -1991,11 +2040,26 @@ impl TripleStore {
         sort_col: Option<usize>,
         visit: impl FnMut(Scan<'_>) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        let (perm, lead) = match sort_col {
-            Some(c) => self.choose_sorted(pattern, c),
-            None => self.choose(pattern),
-        };
-        self.batches_with(pattern, perm, lead, visit)
+        self.scan_batches_between(pattern, sort_col, None, visit)
+    }
+
+    /// [`Self::scan_batches`] for the ids that [`Self::scan_between`] takes, in the
+    /// sort column. It visits every match without `ids`, or if that function has
+    /// no scan.
+    pub fn scan_batches_between(
+        &self,
+        pattern: &Pattern,
+        sort_col: Option<usize>,
+        ids: Option<(Id, Id)>,
+        visit: impl FnMut(Scan<'_>) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let part = sort_col.zip(ids).and_then(|(col, ids)| self.bounds_between(pattern, col, ids));
+        let (perm, lo, hi) = part.unwrap_or_else(|| {
+            let (perm, lead) = self.choose_order(pattern, sort_col);
+            let (lo, hi) = Self::bounds(pattern, perm, lead);
+            (perm, lo, hi)
+        });
+        self.batches_with(perm, (lo, hi), visit)
     }
 
     /// Visit batches in exactly [`Self::scan_perm`] order. Returns `None`
@@ -2007,19 +2071,17 @@ impl TripleStore {
         visit: impl FnMut(Scan<'_>) -> ControlFlow<()>,
     ) -> Option<ControlFlow<()>> {
         let lead = self.prefix_len(pattern, perm)?;
-        Some(self.batches_with(pattern, perm, lead, visit))
+        Some(self.batches_with(perm, Self::bounds(pattern, perm, lead), visit))
     }
 
     fn batches_with(
         &self,
-        pattern: &Pattern,
         perm: Perm,
-        lead: usize,
+        (lo, hi): ([Id; 3], [Id; 3]),
         mut visit: impl FnMut(Scan<'_>) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         use crate::compress::BLOCK;
 
-        let (lo, hi) = Self::bounds(pattern, perm, lead);
         let base = &self.perms[perm as usize];
         let mut emit = |rows: &[[Id; 3]]| {
             if rows.is_empty() {
@@ -2138,6 +2200,10 @@ impl TripleStore {
 
     fn scan_with(&self, pattern: &Pattern, perm: Perm, lead: usize) -> Scan<'_> {
         let (lo, hi) = Self::bounds(pattern, perm, lead);
+        self.scan_bounds(perm, lo, hi)
+    }
+
+    fn scan_bounds(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> Scan<'_> {
         let base = self.perms[perm as usize].rows_in(lo, hi);
         let rows = match &self.overlay {
             None => base,
@@ -2154,6 +2220,10 @@ impl TripleStore {
     pub fn estimate(&self, pattern: &Pattern) -> usize {
         let (perm, lead) = self.choose(pattern);
         let (lo, hi) = Self::bounds(pattern, perm, lead);
+        self.count_bounds(perm, lo, hi)
+    }
+
+    fn count_bounds(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> usize {
         let base = self.perms[perm as usize].count_in(lo, hi);
         match &self.overlay {
             None => base,
@@ -2200,6 +2270,25 @@ impl<'a> Scan<'a> {
         out[order[1]] = row[1];
         out[order[2]] = row[2];
         out
+    }
+
+    /// The same rows in the order of another index.
+    pub fn into_order(self, perm: Perm) -> Scan<'a> {
+        if perm == self.perm {
+            return self;
+        }
+        let order = perm.order();
+        let mut rows: Vec<[Id; 3]> = self
+            .rows
+            .iter()
+            .map(|row| {
+                let spo = self.to_spo(row);
+                order.map(|col| spo[col])
+            })
+            .collect();
+        // Rows that agree in the first two columns are sorted by the third already.
+        radix_sort_rows_from(&mut rows, 4);
+        Scan { rows: rows.into(), perm }
     }
 }
 
@@ -3506,6 +3595,78 @@ mod tests {
         for p in 1..=13 {
             assert_eq!(raw.pred_stat(p), cmp.pred_stat(p), "pred_stat differs for {p}");
         }
+    }
+
+    /// A scan of some ids of a column is this part of the whole scan, and rows can
+    /// be sorted into the order of every index.
+    #[test]
+    fn scans_between_two_ids_match_the_whole_scan() {
+        let mut state = 0x2545_F491u32;
+        let mut rng = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let mut triples = |n| -> Vec<[Id; 3]> {
+            (0..n).map(|_| [1 + rng() % 30, 1 + rng() % 4, if rng() % 9 == 0 { Id::MAX } else { 1 + rng() % 300 }]).collect()
+        };
+        let base = triples(if cfg!(miri) { 300 } else { 3_000 });
+        let added = triples(50);
+        let mut stores = vec![TripleStore::from_triples(base.clone()), TripleStore::from_triples_compressed(base.clone())];
+        for mut store in [stores[0].fork(), stores[1].fork()] {
+            store.apply_delta(&added, &base[..40]);
+            stores.push(store);
+        }
+        let ranges = [(0, 0), (1, 1), (2, 3), (3, 2), (20, 200), (29, Id::MAX), (Id::MAX, Id::MAX), (0, Id::MAX)];
+        let mut parts = 0;
+        for store in &stores {
+            for s in [None, Some(7), Some(31)] {
+                for p in [None, Some(2)] {
+                    for o in [None, Some(Id::MAX), Some(base[50][2])] {
+                        let pattern = [s, p, o];
+                        for col in 0..3 {
+                            let whole = store.scan_sorted(&pattern, col);
+                            assert_eq!(store.scan_order(&pattern, Some(col)), whole.perm);
+                            let bound = pattern.iter().flatten().count();
+                            let sorted = pattern[col].is_none() && whole.perm.order()[bound] == col;
+                            for (first, last) in ranges {
+                                let count = store.count_between(&pattern, col, (first, last));
+                                let part = store.scan_between(&pattern, col, (first, last));
+                                let mut batches = Vec::new();
+                                let _ = store.scan_batches_between(&pattern, Some(col), Some((first, last)), |scan| {
+                                    assert_eq!(scan.perm, whole.perm);
+                                    batches.extend_from_slice(&scan.rows);
+                                    ControlFlow::Continue(())
+                                });
+                                assert_eq!(part.is_some(), sorted && first <= last, "{pattern:?} {col} {first} {last}");
+                                let Some(part) = part else {
+                                    assert_eq!(count, None);
+                                    assert_eq!(batches, *whole.rows);
+                                    continue;
+                                };
+                                let mut expected = whole.rows.to_vec();
+                                expected.retain(|row| (first..=last).contains(&row[bound]));
+                                assert_eq!((part.perm, &*part.rows), (whole.perm, &*expected), "{pattern:?} {col} {first} {last}");
+                                assert_eq!(count, Some(expected.len()));
+                                assert_eq!(batches, expected);
+                                parts += usize::from(!expected.is_empty() && expected.len() < whole.rows.len());
+                            }
+                        }
+                        let natural = store.scan(&pattern);
+                        assert_eq!(store.scan_order(&pattern, None), natural.perm);
+                        for perm in Perm::ALL {
+                            let mut expected: Vec<[Id; 3]> =
+                                natural.rows.iter().map(|row| perm.order().map(|col| natural.to_spo(row)[col])).collect();
+                            expected.sort_unstable();
+                            let other = store.scan(&pattern).into_order(perm);
+                            assert_eq!((other.perm, &*other.rows), (perm, &*expected), "{pattern:?} {perm:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(parts > 50, "{parts}");
     }
 
     /// sq-559dp — the IN-RAM compressed profile honours the SPQCPRM2 emit gate.
