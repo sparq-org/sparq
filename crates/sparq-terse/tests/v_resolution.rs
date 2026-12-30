@@ -8,8 +8,11 @@
 #![cfg(feature = "vectors")]
 
 use sparq_core::Graph;
-use sparq_terse::{terse_to_sparql_with, Method, ResolveCtx, ResolveGate, TerseError};
+use sparq_terse::{
+    phrases, terse_to_sparql_with, Method, ResolveCtx, ResolveGate, ResolveIndex, TerseError,
+};
 use sparq_vectors::store::VectorStore;
+use std::sync::Arc;
 
 /// A small PKG-like graph: a few concepts with labels (for lexical linking) and one
 /// ambiguous pair (two entities sharing a label substring).
@@ -346,6 +349,89 @@ fn ambiguity_margin_refuses_a_too_close_runner_up() {
         }
         other => panic!("expected Unresolved(ambiguous), got {other:?}"),
     }
+}
+
+#[test]
+fn two_entities_that_fit_equally_well_are_both_named() {
+    let g = Graph::load_str(
+        r#"@prefix ex: <http://example.org/> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        ex:planet rdfs:label "Mercury" . ex:metal rdfs:label "mercury" .
+        ex:solar rdfs:label "Solar wind" . ex:power rdfs:label "Wind power" ."#,
+        "turtle",
+    )
+    .expect("graph parses");
+    let ctx = ResolveCtx::lexical(&g);
+    for (phrase, both) in [
+        ("Mercury", ["metal", "planet"]),
+        ("wind", ["power", "solar"]),
+    ] {
+        match ctx.resolve(phrase, None) {
+            Err(TerseError::Unresolved {
+                why, candidates, ..
+            }) => {
+                assert!(why.contains("ambiguous"), "{why}");
+                let mut iris: Vec<_> = candidates.into_iter().map(|c| c.0).collect();
+                iris.sort();
+                assert_eq!(iris, both.map(|name| format!("http://example.org/{name}")));
+            }
+            other => panic!("{phrase}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_index_serves_many_contexts_and_checks_its_store_once() {
+    let g = graph();
+    let gate = ResolveGate {
+        min_score: -1.0,
+        min_confidence: 0.0,
+    };
+    let query = [0.9, 0.1, 0.0, 0.0];
+    let index = ResolveIndex::build(&g, Some(Arc::new(build_store(&g))));
+    for _ in 0..2 {
+        let ctx = ResolveCtx::with_index(&g, &index).with_gate(gate);
+        assert_eq!(ctx.resolve("Cat", None).unwrap().method, Method::Lexical);
+        let near = ctx.resolve("zzz", Some(&query)).unwrap();
+        assert_eq!(near.method, Method::Vector);
+        for unusable in [&query[..3], &[0.0; 4], &[1e30; 4]] {
+            let refused = ctx.resolve("zzz", Some(unusable));
+            assert!(
+                matches!(refused, Err(TerseError::Unresolved { .. })),
+                "{refused:?}"
+            );
+        }
+    }
+
+    // A store of another graph is refused each time, and only where a phrase needs it.
+    let other = Graph::load_str("<http://e/a> <http://e/p> <http://e/b> .", "nt").unwrap();
+    let index = ResolveIndex::build(&g, Some(Arc::new(build_store(&other))));
+    for _ in 0..2 {
+        let ctx = ResolveCtx::with_index(&g, &index).with_gate(gate);
+        assert!(ctx.resolve("Cat", None).is_ok());
+        let stale = ctx.resolve("zzz", Some(&query));
+        assert!(
+            matches!(stale, Err(TerseError::StaleStore { .. })),
+            "{stale:?}"
+        );
+        // The context's own store replaces the one of the index, with its own check.
+        let store = build_store(&g);
+        let ctx = ctx.with_vector_store(&store);
+        assert!(ctx.resolve("zzz", Some(&query)).is_ok());
+    }
+    assert!(matches!(
+        ResolveCtx::with_index(&g, &ResolveIndex::build(&g, None)).resolve("zzz", Some(&query)),
+        Err(TerseError::Unresolved { .. })
+    ));
+}
+
+#[test]
+fn phrases_come_in_source_order_without_quoted_ones() {
+    assert_eq!(
+        phrases(r#"ASK { ?s ?p V("a \"b\"") , V('c') , "V(\"d\")" , V("a \"b\"") }"#),
+        ["a \"b\"", "c", "a \"b\""]
+    );
+    assert!(phrases("ASK { ?s K:type ?o }").is_empty());
 }
 
 /// Builds a real `.spqv` store keyed to `graph`'s fingerprint, with one 4-d vector per

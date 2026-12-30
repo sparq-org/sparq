@@ -11,8 +11,8 @@
 //!     auditable expansion, not an opaque answer);
 //!   * identity pass-through — canonical SPARQL with no terse token round-trips unchanged;
 //!   * loud-fail discipline — an unknown `K:<name>` keyword is a `400` (never a silent guess),
-//!     and a `V("phrase")` construct is a `400` in this lean (no-`vectors`) server build (concept
-//!     resolution is a future extension; the V() ambiguity caveat is tracked by sq-26fdp);
+//!     and a `V("phrase")` is a `400` without the `terse-vectors` feature (with it, see
+//!     `terse_phrases.rs`);
 //!   * the wrong HTTP method is a `405`;
 //!   * read-auth gating (`--auth-token-read`) — `401` without the bearer token, `200` with it.
 #![cfg(feature = "terse")]
@@ -100,7 +100,7 @@ async fn keyword_expands_to_canonical_sparql_and_is_echoed() {
     );
     // The frozen legend version is published with the response.
     assert!(body.contains("\"legendVersion\":\"pkg-keywords/v1\""), "{body}");
-    // Lean server build: no V() resolution path, so resolutions is always empty.
+    // No V() in the query.
     assert!(body.contains("\"resolutions\":[]"), "{body}");
 }
 
@@ -139,6 +139,7 @@ async fn unknown_keyword_is_400() {
     assert!(body.contains("unknown keyword"), "{body}");
 }
 
+#[cfg(not(feature = "terse-vectors"))]
 #[tokio::test]
 async fn v_construct_is_400_in_lean_build() {
     let base = spawn(true).await;
@@ -148,8 +149,7 @@ async fn v_construct_is_400_in_lean_build() {
         .send()
         .await
         .unwrap();
-    // The lean (no-`vectors`) server build cannot resolve V(): it loud-fails rather than guessing
-    // (the V() ambiguity caveat is tracked by sq-26fdp).
+    // This build cannot resolve V(): it loud-fails rather than guessing.
     assert_eq!(resp.status(), 400);
     let body = resp.text().await.unwrap();
     assert!(body.contains("vectors"), "{body}");

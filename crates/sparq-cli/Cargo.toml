@@ -100,11 +100,14 @@ zlib-ng = ["sparq-codec/zlib-ng", "sparq-hdt?/zlib-ng"]
 # server's `POST /terse/transpile` endpoint returns. It never executes the query: the agent runs the
 # printed `canonical_sparql` through `query` (or pipes it to `--query`). Forwards the LEAN
 # `sparq-terse` build (no `vectors`): the keyword layer is fully on; a `V("phrase")` construct
-# loud-FAILS (exit 2) rather than guessing — concept resolution is a future `vectors`-gated
-# extension (the V() ambiguity caveat is tracked by sq-26fdp). OFF by default — a build without
+# loud-FAILS (exit 2) unless `terse-vectors` is on. OFF by default — a build without
 # the feature carries no terse code and the subcommand is absent. Enable with
 # `cargo build -p sparq-cli --features terse`.
 terse = ["dep:sparq-terse"]
+# `V("phrase")` in `terse`: the entity with that label in a data file or an index directory, or
+# the nearest one to a given vector in a `.spqv` store. Default OFF; it pulls sparq-nlq and
+# sparq-vectors, no model and no network access.
+terse-vectors = ["terse", "sparq-terse/vectors", "dep:sparq-vectors", "dep:serde_json"]
 # (sq-lsp7k.2.3) `shacl` (default OFF) answers `SERVICE <urn:sparq:shacl:validate>` in
 # `query` and `query-mmap` with SHACL validation results, and adds `--shapes <file>`.
 shacl = ["dep:sparq-shacl", "sparq-shacl/validate-service", "sparq-engine/service-local"]
@@ -233,6 +236,10 @@ sparq-hdt = { path = "../sparq-hdt", version = "0.1.10", optional = true }
 # `vectors` feature, so this is the LEAN build (depends only on `spargebra`, already in the CLI's
 # tree). OFF by default — a build without the `terse` feature carries no terse code.
 sparq-terse = { path = "../sparq-terse", version = "0.1.10", optional = true }
+# Behind the opt-in `terse-vectors` feature only: the vector store, and the JSON file with the
+# vectors of the phrases (serde_json is in the tree through sparq-nlq).
+sparq-vectors = { path = "../sparq-vectors", version = "0.1.10", optional = true }
+serde_json = { version = "1", optional = true }
 # (sq-lsp7k.2.3) Behind the opt-in `shacl` feature only.
 sparq-shacl = { path = "../sparq-shacl", version = "0.1.10", optional = true }
 oxttl.workspace = true

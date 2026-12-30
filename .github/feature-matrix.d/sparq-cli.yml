@@ -41,6 +41,12 @@
   features: "terse"
   test: true
 
+# `V("phrase")` in `terse` with a data file, an index directory and a vector store.
+- name: "sparq-cli (terse-vectors)"
+  crate: "sparq-cli"
+  features: "terse-vectors"
+  test: true
+
 # sq-8ju74: the HDT loader hook (`hdt`) + the `to-hdt` exporter (`hdt-write`,
 # which implies `hdt`). Both suites were SILENT GAPS before this leg: tests/hdt_cli.rs
 # (`#[cfg(feature = "hdt")]`) and tests/hdt_write_cli.rs (`#[cfg(feature = "hdt-write")]`)

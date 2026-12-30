@@ -141,6 +141,10 @@
 //!                             query (the `K:<name>` keyword layer over canonical SPARQL), the server
 //!                             returns the CANONICAL SPARQL it expands to (it never executes it). Off
 //!                             by default                                 [off, env SPARQ_TERSE=1]
+//!   --terse-vectors FILE      (feature `terse-vectors`) the `.spqv` vector store for a
+//!                             `V("phrase")` that no label matches. Needs `--terse` and a
+//!                             `--persist` directory that already holds the database the vectors
+//!                             were built from                  [none, env SPARQ_TERSE_VECTORS]
 //!   --templates               [sq-lsp7k.10] (feature `templates`) serve the OPT-IN named
 //!                             parameterized-template REST surface: `GET /templates` lists,
 //!                             `PUT`/`GET`/`DELETE /templates/{name}` manage one definition,
@@ -559,6 +563,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             // (it never executes it). Off by default (env SPARQ_TERSE=1).
             #[cfg(feature = "terse")]
             "--terse" => config.terse = true,
+            #[cfg(feature = "terse-vectors")]
+            "--terse-vectors" => {
+                let file = args.next().ok_or("--terse-vectors requires a file path")?;
+                config.terse_vectors = Some(file.into());
+            }
             // sq-lsp7k.10: OPT-IN named-parameterized-template REST surface — the
             // /templates store (list / PUT-GET-DELETE one definition / POST-invoke with typed
             // JSON arguments). Query invocations are read-gated; template writes and UPDATE
@@ -678,7 +687,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     ""
                 };
                 // sq-vczh2: surface the OPT-IN terse-transpiler endpoint flag (feature terse).
-                let terse = if cfg!(feature = "terse") {
+                let terse = if cfg!(feature = "terse-vectors") {
+                    " [--terse [--terse-vectors FILE]]"
+                } else if cfg!(feature = "terse") {
                     " [--terse]"
                 } else {
                     ""

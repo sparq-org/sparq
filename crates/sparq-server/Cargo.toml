@@ -341,16 +341,18 @@ rdfxml = ["sparq-core/rdfxml"]
 # verifiable EXPANSION the agent can inspect, never an opaque answer (it does NOT execute the
 # query — the agent runs the returned canonical SPARQL through the normal `/sparql` path). The
 # server compiles the LEAN default `sparq-terse` build (no `vectors` feature): the keyword layer
-# is fully on, a `V("phrase")` construct loud-FAILS with a 400 rather than guessing (concept
-# resolution needs a graph-bound resolver + an embedder — a future `vectors`-gated extension; the
-# V() ambiguity caveat is tracked by sq-26fdp). It pulls `sparq-terse` (light: it depends only on
-# `spargebra`, already a server dep, in this lean build) and mounts the route. STILL OFF AT
+# is fully on, a `V("phrase")` construct loud-FAILS with a 400 unless `terse-vectors` is on. It
+# pulls `sparq-terse` (light: it depends only on `spargebra`, already a server dep, in this lean build) and mounts the route. STILL OFF AT
 # RUNTIME by default even when compiled in — the operator must additionally set `--terse` /
 # `SPARQ_TERSE=1` (`ServerConfig::terse`), mirroring `tpf` / `shacl` / `federation-descriptors`.
 # Without the feature, zero cost: no `sparq-terse` dependency, no route, byte-identical to before;
 # sparq-core / sparq-engine / the wasm bundle untouched either way (sparq-wasm depends on
 # sparq-core/-engine directly, never on sparq-server). Needs `server`.
 terse = ["server", "dep:sparq-terse"]
+# `V("phrase")` in a terse query becomes the entity with that label in the served graph. With
+# `--terse-vectors FILE` a phrase without a matching label can use a vector that the client sends.
+# Default OFF; it pulls sparq-nlq and sparq-vectors, no model and no network access.
+terse-vectors = ["terse", "sparq-terse/vectors", "dep:sparq-vectors"]
 # (sq-2999l, gh-906) `change-stream` (default OFF) mounts the OPT-IN HTTP CDC poll
 # endpoint `GET /streams` in the Amazon-Neptune-Streams `GetRecords` shape over the MERGED durable
 # change-stream (sq-b4fns / #1223, in sparq-serve). The endpoint reads the segmented, fsync'd
@@ -501,6 +503,8 @@ sparq-shacl = { path = "../sparq-shacl", version = "0.1.10", optional = true }
 # sparq-core/-engine/-nlq/-vectors. OFF by default — a build without the `terse` feature carries
 # zero terse code.
 sparq-terse = { path = "../sparq-terse", version = "0.1.10", optional = true }
+# The vector store behind the opt-in `terse-vectors` feature only.
+sparq-vectors = { path = "../sparq-vectors", version = "0.1.10", optional = true }
 # (sq-snopa.6, issue #992 FR-4) Behind the opt-in `solid-authz` feature only: the Solid
 # WAC/ACP library authoriser (`sparq_solid::PodStore::decide` / `wac_allow` / `query_json_as` ->
 # `WacDecision`) for the `POST /authz/*` endpoints. It transitively pulls sparq-engine (already a

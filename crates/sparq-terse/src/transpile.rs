@@ -460,6 +460,13 @@ pub(crate) fn v_spans(src: &str) -> Vec<VSpan> {
     })
 }
 
+/// The phrase of every `V("phrase")` in `src`, in source order, to check or embed them before
+/// [`terse_to_sparql_with`].
+#[cfg(feature = "vectors")]
+pub fn phrases(src: &str) -> Vec<String> {
+    v_spans(src).into_iter().map(|span| span.phrase).collect()
+}
+
 /// The shared lexer for `V("phrase")` constructs. Walks `src` char-by-char, tracking
 /// whether we are inside a string literal or IRI (where a `V(` must be ignored), and for
 /// each top-level `V(` immediately followed by a single quoted string and a `)`, invokes

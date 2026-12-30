@@ -70,6 +70,8 @@ sparq-sim = { path = "../sparq-sim", version = "0.1.10" }
 # Graph::id_of). Workspace-pinned so the term type is byte-identical to sparq-core's
 # (id_of takes oxrdf::Term).
 oxrdf.workspace = true
+# Finds the labels that contain a word of a phrase in one pass (already used by `regex`).
+aho-corasick = "1"
 # Validation: parse the generated query to algebra BEFORE touching the engine, so the
 # repair round gets a real parser error message.
 spargebra.workspace = true

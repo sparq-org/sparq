@@ -40,6 +40,6 @@ pub use resolve::{Method, Resolution};
 pub use transpile::{terse_to_sparql, Expansion};
 
 #[cfg(feature = "vectors")]
-pub use resolve::{ResolveCtx, ResolveGate};
+pub use resolve::{ResolveCtx, ResolveGate, ResolveIndex};
 #[cfg(feature = "vectors")]
-pub use transpile::terse_to_sparql_with;
+pub use transpile::{phrases, terse_to_sparql_with};
