@@ -1,15 +1,14 @@
 {
  "pr": 8027,
- "sha": "adc50906802c2504125039dd3da7e172dfc3e297",
+ "sha": "040ebd2dfcee30d24115866f53f7ab71d654d375",
  "title": "fix(vectors): the link prediction harness no longer rewards leaks and broken runs",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
  "joined": "2026-12-30T04:07:40.366905+00:00",
- "hold_from": "2026-12-30T17:08:54.986077+00:00",
+ "hold_from": "2026-12-30T17:29:23.619211+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
