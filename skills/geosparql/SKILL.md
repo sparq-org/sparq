@@ -369,17 +369,20 @@ Line/line and line/polygon **unions** are plain set-unions (not noded/dissolved)
   The benchmark omits some of those bindings. RDFS closure also adds
   geometry-property solutions absent from some expected answers.
 
-  In R19, the hull, intersection, union, difference and symmetric-difference
+  In R19 (the geometry functions), no answer of sparq is wrong in space; the text
+  differs. The hull, intersection, union, difference and symmetric-difference
   answers have the same vertices as sparq's but wind shells clockwise. The
-  distance answers differ in spelling (`0.0`) and value: under the crate's
-  spherical model, the expected distances from C to G and E exceed the distances
-  between known points on those geometries. The buffer queries request ten
-  metres, but the reference buffers extend ten degrees beyond the input bounds.
-  The envelope answers use `BOX`, `ENVELOPE` or malformed polygons. GML
-  answers use the GeoSPARQL ontology's `gml` IRI as their XML namespace.
-  These mismatches do not by themselves establish an incorrect geometry: the
-  benchmark compares serialization, not spatial equivalence. This community
-  corpus is not an official OGC ETS and passing it does not confer certification.
+  envelope answers use `BOX`, `ENVELOPE` or malformed polygons, and one of them
+  is the same shape as sparq's. GML answers use the GeoSPARQL ontology's `gml`
+  IRI as their XML namespace. The distance answers differ in spelling (`0.0`) and
+  value: the expected distances from C to G and E exceed the distances between
+  known points on those geometries, on a sphere and on the WGS 84 ellipsoid. The
+  buffer queries request ten metres, but the reference buffers extend ten degrees
+  beyond the input bounds. The test `geometry_functions_give_the_published_shapes`
+  checks all of this: it compares shapes instead of text, distances against the
+  ellipsoid, and the width of the buffer. A change that only moves an R19 answer
+  closer to the published text is not a correction. This community corpus is not
+  an official OGC ETS and passing it does not confer certification.
 
   The `gsb_compliance` example uses the same `crates/sparq-geo/fetch-geosparql-benchmark.sh`
   recipe; pass `"$GSB/src/main/resources"` when `GSB` holds its returned checkout.
