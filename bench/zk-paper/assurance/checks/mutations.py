@@ -11,7 +11,7 @@ SCAN = "ops_core.nr"
 JOIN = "ops_closed_join.nr"
 SHOWN = "shown[i] == matches[i]"
 COUNT = "out as Field == count"
-PRESENT = "present[r] == active"
+PARTNER = "partners[r] == active - fallback[r]"
 # A repeated pair is refused by the range of the gap, which this condition switches on.
 ORDER = "(r < out.len) & same_row(out.rows[r - 1], out.rows[r])"
 SITES = [
@@ -22,7 +22,7 @@ SITES = [
     (SCAN, SHOWN, "single-t0-omit", 0),
     (SCAN, SHOWN, "ground-t0-omit", 0),
     (JOIN, COUNT, "multiplicity-t2-omit", 1),
-    (JOIN, PRESENT, "multiplicity-private-pair-padding-row", 2),
+    (JOIN, PARTNER, "multiplicity-private-pair-padding-row", 2),
     (JOIN, "cells[r] == packed(out.rows[r][v])", "pair-private-payload", 1),
     (JOIN, ORDER, "multiplicity-private-pair-repeat", 2),
 ]
@@ -34,7 +34,7 @@ def edits(sources, smoke):
             continue
         src = sources[file]
         # The length is a parameter of its own in one of the functions.
-        length = "out" if cond in (COUNT, PRESENT) else "out.len"
+        length = "out" if cond in (COUNT, PARTNER) else "out.len"
         if cond == ORDER:
             start, end = "let equal = " + cond, ";"
             changed = "let equal = false;", start + f" & ({length} != {size});"

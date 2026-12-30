@@ -10,6 +10,7 @@ from .traces import (
     load,
     model,
     public,
+    relation,
 )
 from .validate import eq, require
 
@@ -69,6 +70,15 @@ def join_map_cases():
     yield mutate("multiplicity", "pair-padding-row", "join pair index", (slot, [0, t["t1"]["len"]]))
 
 
+def late_source(case, node, label):
+    # The next quad can match the pattern too. Otherwise it is no source at all.
+    p, t = load(case)
+    later = t[f"source_{node}"][0] + 1
+    matches = relation(dict(p, cells=p["cells"][later : later + 1]), t, node)
+    expected = "scan first payload" if matches else "scan extra binding"
+    return mutate(case, label, expected, ([f"source_{node}", 0], later))
+
+
 def sweep():
     yield from payload_cases()
     yield from join_map_cases()
@@ -88,7 +98,7 @@ def sweep():
         src = t["source_0"][0]
         # target outside the live range, even if the backing table is full
         yield mutate(case, "target", SCAN, (["target_0", src], t["t0"]["len"]))
-        yield mutate(case, "late-source", "scan first payload", (["source_0", 0], src + 1))
+        yield late_source(case, 0, "late-source")
         yield mutate(case, "live-identity", SCAN, (["t0", "rows", 0, 1, "enc"], ZERO))
         yield mutate(case, "short-length", "table padding", (["t0", "len"], t["t0"]["len"] - 1))
         if t["t0"]["len"] < len(t["t0"]["rows"]):
@@ -112,7 +122,7 @@ def sweep():
     for case in ("pair", "join", "absence"):
         _, t = load(case)
         yield mutate(case, "right-target", SCAN, (["target_1", t["source_1"][0]], t["t1"]["len"]))
-        yield mutate(case, "right-source", "scan first payload", (["source_1", 0], t["source_1"][0] + 1))
+        yield late_source(case, 1, "right-source")
     for case in ("empty", "single"):
         _, t = load(case)
         yield mutate(case, "capacity", "table capacity", (["t0", "len"], len(t["t0"]["rows"]) + 1))
