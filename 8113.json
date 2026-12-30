@@ -1,0 +1,14 @@
+{
+ "pr": 8113,
+ "sha": "4b75eb201e57dce71d53058711f7f1159baf349d",
+ "title": "feat(server): access rules with API keys, OpenID tokens and roles",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
+ "joined": "2026-12-30T23:42:08.595318+00:00",
+ "hold_from": "2026-12-30T23:42:08.595318+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
