@@ -1,0 +1,14 @@
+{
+ "pr": 8015,
+ "sha": "a4468700176f0f43cbff3b8b9adc0d813e2af38a",
+ "title": "bench(inference): run and pin the cwm column of the N3 comparison",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
+ "joined": "2026-12-30T02:18:49.079654+00:00",
+ "hold_from": "2026-12-30T02:18:49.079654+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
