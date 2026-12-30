@@ -417,6 +417,12 @@ mod tests {
                 "ASK { ?s e:a\\#b\\?c \"é  ü\"@de }",
                 "ASK { ?v0 e:a\\#b\\?c \"é  ü\"@de }",
             ),
+            // A string ends at the first quote that is not escaped, a long one at three.
+            (
+                "ASK  { 'x'  ?p  \"a\\\"  ?b\\\\\"  ,  '''c'  ?d'''  }",
+                "ASK { 'x' ?p \"a\\\"  ?b\\\\\" , '''c'  ?d''' }",
+                "ASK { 'x' ?v0 \"a\\\"  ?b\\\\\" , '''c'  ?d''' }",
+            ),
             // An optional path step and a comparison are not variables or IRIs.
             (
                 "ASK  { ?s  e:p?  ?o FILTER(?o  <  5 && 5  >  ?o) }",
@@ -429,6 +435,7 @@ mod tests {
                 "ASK { ?v0 ?v1 \\é }",
             ),
             ("ASK  \\", "ASK \\", "ASK \\"),
+            ("ASK  {}  # to the end", "ASK {}", "ASK {}"),
             // A codepoint escape can stand for a quote or a `#`, so nothing is touched.
             (
                 "ASK  { ?s ?p \\u0022 }",

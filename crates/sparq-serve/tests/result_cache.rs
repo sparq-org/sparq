@@ -21,7 +21,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use sparq_serve::{
-    Bytes, CacheConfig, LeaseOutcome, PodEpochs, PodId, ReadFootprint, ResultCache, ScopeKey,
+    Bytes, CacheConfig, LeadGuard, LeaseOutcome, PodEpochs, PodId, ReadFootprint, ResultCache, ScopeKey,
     WaitOutcome,
 };
 
@@ -390,6 +390,112 @@ fn abandoned_lease_promotes_a_waiter() {
         WaitOutcome::Bytes(_) => panic!("waiter should have been promoted after abandon"),
     }
     assert_eq!(&*cache.get(q, scope, FMT, &epochs, 0).expect("now cached"), b"RECOVERED");
+}
+
+/// Takes the lease, or fails the test.
+fn lead(outcome: LeaseOutcome) -> LeadGuard {
+    match outcome {
+        LeaseOutcome::Lead(guard) => guard,
+        other => panic!("expected Lead, got {}", outcome_name(&other)),
+    }
+}
+
+/// A request that sees a write must not get the answer of an execution that started
+/// before the write, also while that execution still runs.
+#[test]
+fn a_request_after_a_write_does_not_wait_for_an_older_execution() {
+    let q = "SELECT * WHERE { ?s ?p ?o }";
+    let scope = ScopeKey::unrestricted();
+    let bounded = ReadFootprint::Pods(vec![PodId::from("g")]);
+    let (before, after) = (epochs_with(&[("g", 1)]), epochs_with(&[("g", 2)]));
+    let elsewhere = epochs_with(&[("g", 1), ("h", 1)]);
+    for footprint in [bounded.clone(), ReadFootprint::Unbounded] {
+        let cache = ResultCache::new();
+        let old = lead(cache.lease(q, scope, FMT, footprint.clone(), &before, 1));
+        let new = lead(cache.lease(q, scope, FMT, footprint.clone(), &after, 2));
+        // The older execution ends first, and the newer one stays the one to wait for.
+        old.fulfill(b("OLD"), &before, 1);
+        assert!(cache.get(q, scope, FMT, &after, 2).is_none());
+        let waiter = match cache.lease(q, scope, FMT, footprint.clone(), &after, 2) {
+            LeaseOutcome::Wait(waiter) => waiter,
+            other => panic!("expected Wait, got {}", outcome_name(&other)),
+        };
+        new.fulfill(b("NEW"), &after, 2);
+        match waiter.wait(footprint) {
+            WaitOutcome::Bytes(bytes) => assert_eq!(&*bytes, b"NEW"),
+            WaitOutcome::Promoted(_) => panic!("the leader did not abandon"),
+        }
+        assert_eq!(cache.get(q, scope, FMT, &after, 2).as_deref(), Some(&b"NEW"[..]));
+    }
+    // Ending last, the older execution does not replace the newer answer.
+    let cache = ResultCache::new();
+    let old = lead(cache.lease(q, scope, FMT, bounded.clone(), &before, 1));
+    let new = lead(cache.lease(q, scope, FMT, bounded.clone(), &after, 2));
+    new.fulfill(b("NEW"), &after, 2);
+    old.fulfill(b("OLD"), &before, 1);
+    assert_eq!(cache.get(q, scope, FMT, &after, 2).as_deref(), Some(&b"NEW"[..]));
+    // A write to a pod that the query does not read changes nothing for it.
+    let cache = ResultCache::new();
+    let _leader = lead(cache.lease(q, scope, FMT, bounded.clone(), &before, 1));
+    let outcome = cache.lease(q, scope, FMT, bounded, &elsewhere, 2);
+    assert_eq!(outcome_name(&outcome), "Wait");
+}
+
+/// A flush drops the bodies, and also what is still executing.
+#[test]
+fn clear_forgets_bodies_and_running_executions() {
+    let cache = ResultCache::new();
+    let scope = ScopeKey::unrestricted();
+    let epochs = PodEpochs::default();
+    let request = |q| cache.lease(q, scope, FMT, ReadFootprint::Unbounded, &epochs, 0);
+    lead(request("ASK {}")).fulfill(b("BODY"), &epochs, 0);
+    let running = lead(request("ASK { ?s ?p ?o }"));
+    assert_eq!((cache.len(), cache.bytes_used(), cache.is_empty()), (1, 4, false));
+    cache.clear();
+    assert_eq!((cache.len(), cache.bytes_used(), cache.is_empty()), (0, 0, true));
+    assert_eq!(outcome_name(&request("ASK {}")), "Lead");
+    assert_eq!(&*running.fulfill(b("LATE"), &epochs, 0), b"LATE");
+    assert!(cache.is_empty());
+}
+
+/// When a leader gives up, one of its waiters executes and the others wait for that one,
+/// as do requests that arrive later.
+#[test]
+fn an_abandoned_lease_has_one_new_leader() {
+    let cache = ResultCache::new();
+    let scope = ScopeKey::unrestricted();
+    let epochs = PodEpochs::default();
+    let footprint = ReadFootprint::Unbounded;
+    let request = || cache.lease("ASK {}", scope, FMT, footprint.clone(), &epochs, 0);
+    let leader = lead(request());
+    let waiters: Vec<_> = (0..8)
+        .map(|_| match request() {
+            LeaseOutcome::Wait(waiter) => waiter,
+            other => panic!("expected Wait, got {}", outcome_name(&other)),
+        })
+        .collect();
+    let executions = AtomicU64::new(0);
+    thread::scope(|s| {
+        for waiter in waiters {
+            let (footprint, epochs) = (footprint.clone(), &epochs);
+            let (request, executions) = (&request, &executions);
+            s.spawn(move || {
+                let bytes = match waiter.wait(footprint) {
+                    WaitOutcome::Bytes(bytes) => bytes,
+                    WaitOutcome::Promoted(guard) => {
+                        executions.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(outcome_name(&request()), "Wait");
+                        thread::sleep(std::time::Duration::from_millis(20));
+                        guard.fulfill(b("SECOND"), epochs, 0)
+                    }
+                };
+                assert_eq!(&*bytes, b"SECOND");
+            });
+        }
+        drop(leader);
+    });
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome_name(&request()), "Hit");
 }
 
 /// Byte-budget LRU: with a tiny budget, inserting past it evicts the

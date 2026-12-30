@@ -384,6 +384,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   holds for queries with an apostrophe in an IRI, a `\#` or `\'` in a prefixed name, or a comment
   that ends with a carriage return.
 
+- **sparq-serve:** with the optional `result-cache` feature, a request that already sees a write no
+  longer waits for the answer of an execution that started before the write; it executes the query
+  itself. When an execution is given up, one waiting request takes over instead of all of them.
+
 ### Merged changes
 
 - **BREAKING** feat(jsonld): read JSON\-LD in the Solid server and credential code with sparq\-jsonld \(\#7889\) (#7889)
