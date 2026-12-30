@@ -14,6 +14,7 @@ use crate::GeoError;
 use geo::line_intersection::{line_intersection, LineIntersection};
 use geo::{BoundingRect, CoordsIter, Distance, Euclidean, Intersects};
 use geo_types::{Coord, Geometry, Line, LineString, MultiPolygon, Point, Polygon, Rect};
+use i_overlay::limit::{within, SplitLimit};
 use rstar::{PointDistance, RTree, RTreeObject, AABB};
 use std::cell::Cell;
 use std::f64::consts::PI;
@@ -37,6 +38,11 @@ const MAX_COLUMN_PAIRS: u64 = 2_000_000_000;
 /// `i_overlay` compares all pairs again, up to about this often, while it has to round
 /// the crossings.
 const ROUNDS: u64 = 10;
+/// The most work of `i_overlay` on splitting the segments of one overlay, over all rounds.
+const MAX_SPLITTING: SplitLimit = SplitLimit {
+    pairs: 3 * (MAX_COLUMN_PAIRS / 2) as usize,
+    splits: 4_000_000,
+};
 /// The work for a polygon that a line is clipped to: for each segment, for each pair with
 /// touching bounding boxes, and for each crossing, which costs more if there are many.
 /// Every line repeats it.
@@ -62,6 +68,13 @@ fn too_complex() -> GeoError {
     GeoError::Unsupported(
         "geometries with this many segments, or with segments that meet this often".to_string(),
     )
+}
+
+/// Runs an overlay that passed its check. The check counts the crossings once, but
+/// `i_overlay` rounds them to its grid and compares the segments again, and segments that
+/// nearly coincide can then meet more often. Above the limit it is an error.
+pub(crate) fn overlay<T>(run: impl FnOnce() -> T) -> Result<T, GeoError> {
+    within(MAX_SPLITTING, run).ok_or_else(too_complex)
 }
 
 /// Checks that the distance in metres between `a` and `b` takes at most

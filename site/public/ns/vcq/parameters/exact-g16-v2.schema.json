@@ -8,7 +8,7 @@
   "additionalProperties": false,
   "properties": {
     "profile": {
-      "const": "algebra-bn254-v15"
+      "const": "algebra-bn254-v16"
     },
     "schema": {
       "const": "https://licensing.example/vocab#DrivingLicence"
@@ -30,21 +30,37 @@
       "description": "The exact list required by the plan, in wire-name order. Omit when empty.",
       "type": "array",
       "enum": [
+        ["few-rows"],
         ["no-blank-key"],
         ["short-iri"],
         ["short-text"],
         ["total-range"],
+        ["few-rows", "no-blank-key"],
+        ["few-rows", "short-iri"],
+        ["few-rows", "short-text"],
+        ["few-rows", "total-range"],
         ["no-blank-key", "short-iri"],
         ["no-blank-key", "short-text"],
         ["no-blank-key", "total-range"],
         ["short-iri", "short-text"],
         ["short-iri", "total-range"],
         ["short-text", "total-range"],
+        ["few-rows", "no-blank-key", "short-iri"],
+        ["few-rows", "no-blank-key", "short-text"],
+        ["few-rows", "no-blank-key", "total-range"],
+        ["few-rows", "short-iri", "short-text"],
+        ["few-rows", "short-iri", "total-range"],
+        ["few-rows", "short-text", "total-range"],
         ["no-blank-key", "short-iri", "short-text"],
         ["no-blank-key", "short-iri", "total-range"],
         ["no-blank-key", "short-text", "total-range"],
         ["short-iri", "short-text", "total-range"],
-        ["no-blank-key", "short-iri", "short-text", "total-range"]
+        ["few-rows", "no-blank-key", "short-iri", "short-text"],
+        ["few-rows", "no-blank-key", "short-iri", "total-range"],
+        ["few-rows", "no-blank-key", "short-text", "total-range"],
+        ["few-rows", "short-iri", "short-text", "total-range"],
+        ["no-blank-key", "short-iri", "short-text", "total-range"],
+        ["few-rows", "no-blank-key", "short-iri", "short-text", "total-range"]
       ]
     },
     "maxCredentials": {

@@ -785,6 +785,7 @@ pub fn compile_acp(row: &IntentRow, group_members: &[String]) -> CompiledPolicy 
 /// # ODRL semantics
 /// - Conditions compile to `odrl:constraint` values.
 /// - `Audience::Group(g)` → `odrl:PartyCollection` with `odrl:source <g>`.
+/// - `Audience::AllExcept(excl)` → no assignee, and `odrl:recipient odrl:isNoneOf excl`.
 /// - `Effect::Allow` → `odrl:Permission`; `Effect::Deny` → `odrl:Prohibition`.
 /// - All intents with any [`Condition`] variant are natively expressible in ODRL only.
 ///
@@ -806,9 +807,6 @@ pub fn compile_odrl(row: &IntentRow) -> CompiledPolicy {
     triples.push(format!(
         "{policy_id} <http://www.w3.org/ns/odrl/2/uid> {policy_id} ."
     ));
-    triples.push(format!(
-        "{policy_id} <http://www.w3.org/ns/odrl/2/target> {resource} ."
-    ));
 
     let rule_id = format!("<{}#odrl-rule>", row.resource_uri);
     let rule_type = match row.effect {
@@ -816,6 +814,10 @@ pub fn compile_odrl(row: &IntentRow) -> CompiledPolicy {
         Effect::Deny => "<http://www.w3.org/ns/odrl/2/prohibition>",
     };
     triples.push(format!("{policy_id} {rule_type} {rule_id} ."));
+    // On the rule, not on the policy: a rule is read on its own.
+    triples.push(format!(
+        "{rule_id} <http://www.w3.org/ns/odrl/2/target> {resource} ."
+    ));
 
     // action: sparql:read / write / control (custom sparq:acl namespace)
     if row.mode.read {
@@ -886,11 +888,22 @@ pub fn compile_odrl(row: &IntentRow) -> CompiledPolicy {
             triples.push(format!("{rule_id} <http://www.w3.org/ns/odrl/2/constraint> {cst_id} ."));
         }
         Audience::AllExcept(excl) => {
-            // ODRL Prohibition naturally expresses all-except.
-            for agent in excl {
+            // The rule is for everyone (no assignee), unless the recipient is one of
+            // the excluded agents. As assignees they would be the ones it applies to.
+            if !excl.is_empty() {
+                let cst_id = format!("<{}#odrl-except-cst>", row.resource_uri);
                 triples.push(format!(
-                    "{rule_id} <http://www.w3.org/ns/odrl/2/assignee> <{agent}> ."
+                    "{cst_id} <http://www.w3.org/ns/odrl/2/leftOperand> <http://www.w3.org/ns/odrl/2/recipient> ."
                 ));
+                triples.push(format!(
+                    "{cst_id} <http://www.w3.org/ns/odrl/2/operator> <http://www.w3.org/ns/odrl/2/isNoneOf> ."
+                ));
+                for agent in excl {
+                    triples.push(format!(
+                        "{cst_id} <http://www.w3.org/ns/odrl/2/rightOperand> <{agent}> ."
+                    ));
+                }
+                triples.push(format!("{rule_id} <http://www.w3.org/ns/odrl/2/constraint> {cst_id} ."));
             }
         }
     }
