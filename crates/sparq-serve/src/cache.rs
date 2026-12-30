@@ -371,7 +371,8 @@ pub struct LeadGuard {
 
 impl LeadGuard {
     /// Publishes `bytes` as the result for this key: records the freshness against
-    /// the live `epochs`/`generation`, inserts under the byte budget (admission may
+    /// `epochs`/`generation`, which have to be those of the generation that the query
+    /// was executed on, not of a newer one; inserts under the byte budget (admission may
     /// reject an oversize body, and an answer is not kept once a request that sees a
     /// later write leads — the bytes are still returned and shared with waiters), and
     /// wakes all waiters. Returns the same `bytes` for the caller's own use (so the
@@ -731,5 +732,26 @@ impl ResultCache {
         inner.map.clear();
         inner.leases.clear();
         inner.bytes_used = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two requests can store the same key one after the other, when the first one took over
+    /// an execution that was given up.
+    #[test]
+    fn a_replaced_body_gives_its_bytes_back() {
+        let cache = ResultCache::new();
+        let key = cache.key("ASK {}", ScopeKey::unrestricted(), "json");
+        let mut inner = cache.inner.lock().unwrap();
+        for body in ["first body", "second", "the third body"] {
+            let bytes = Bytes::from(body.as_bytes());
+            cache.insert_locked(&mut inner, &key, bytes.clone(), Validity::Generation(0));
+            assert_eq!(inner.bytes_used, body.len());
+            assert_eq!(inner.map[&key].bytes, bytes);
+        }
+        assert_eq!(inner.map.len(), 1);
     }
 }
