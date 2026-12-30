@@ -5,10 +5,19 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
  "joined": "2026-12-30T00:31:15.633019+00:00",
- "hold_from": "2026-12-30T18:56:12.625727+00:00",
- "reruns": 0,
+ "hold_from": "2026-12-30T19:07:32.570673+00:00",
+ "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "",
- "side_check_ok": ""
+ "note": "main changed ci/dependabot-hold.toml scripts/ci_fast_scope.py scripts/coverage.sh scripts/tests/test_ci_fast_scope.py since the green run, so ci-fast and docs-quality were started again.",
+ "side_check_ok": "",
+ "requested": [
+  52808634045,
+  1
+ ],
+ "requested_docs": [
+  52808633983,
+  2
+ ],
+ "state": "waiting"
 }
