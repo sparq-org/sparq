@@ -44,7 +44,7 @@ For form edits use `cargo run -p sparq-mcp --features stdio,shacl -- --allow-upd
 - **`construct`** — run a read-only CONSTRUCT/DESCRIBE; returns N-Triples text.
 - **`introspect`** — the effective schema the graph actually uses (classes, predicates, prefixes, characteristic sets) as JSON or token-budgeted text; exact counts, no sampling.
 - **`shapes`** — given a class IRI, the data-grounded SHACL-style shape of that class: valid predicates, datatypes/object-kinds, observed range, and only the cardinalities the data proves. Structured grounding for a **client** LLM — no server-side model.
-- **`stats`** — dataset totals (triples, distinct subjects, typed entities, class / predicate / namespace counts).
+- **`stats`** — totals of the default graph (triples, distinct subjects, typed entities, class / predicate / namespace counts), and how many named graphs there are with how many triples.
 - **`classes`** — list class IRIs with instance and predicate counts, largest class first. <!-- sq-cekgj -->
 - **`prefixes`** — list detected namespace declarations and distinct IRI term counts, largest namespace first. <!-- sq-kx5b0 -->
 - **`void`** — emit a W3C VoID dataset descriptor as N-Triples, optionally including characteristic-set statistics; `dataset` defaults to `urn:sparq:dataset`.
@@ -52,7 +52,7 @@ For form edits use `cargo run -p sparq-mcp --features stdio,shacl -- --allow-upd
 - **`ask`** / **`nl_query`** *(feature `nlq`, OFF by default)* — NL via `sparq-nlq`: `ask` runs NL→SPARQL→validate→**execute** server-side (executed SPARQL + real result rows + citations); `nl_query` **translates only**, returning a validated (parses, no `SERVICE`) but **unexecuted** query to review and run via `query`. Both embed a **configurable** LLM call (`ANTHROPIC_API_KEY`, or OpenAI-compatible `SPARQ_NLQ_ENDPOINT_URL`+`_MODEL`); no model is bundled, and unconfigured they are unadvertised and error "not configured" — never fabricate.
 - **`update`** *(gated, OFF by default)* — apply an atomic SPARQL 1.1 Update; neither advertised in `tools/list` nor callable unless `ServerConfig::allow_update` is set.
 - **`template_list` / `template_invoke`** *(feature `templates`, OFF by default)* — named parameterized templates (registered on `ServerConfig::templates`) invoked with **typed, fail-closed** JSON arguments through the #901 injection-safe algebra binding; an UPDATE template stays behind the same `allow_update` gate (sq-lsp7k.10).
-- **`text_search`** *(feature `text`, OFF by default)* — BM25 full-text search over the graph's string literals (`sparq-text`; lazily built, incrementally reconciled).
+- **`text_search`** *(feature `text`, OFF by default)* — BM25 full-text search over the string literals of the default graph (`sparq-text`; lazily built, incrementally reconciled).
 - **`complete`** *(feature `text`, OFF by default)* — Find IRIs used in default graph triples by the start of the IRI, local name or label. Blank nodes are excluded. Returns up to 100 candidates with `truncated` when more exist.
 - **`validate`** *(feature `shacl`, OFF by default)* — read-only validation against caller-supplied shapes; returns `{conforms, results}`, with parse failures as tool errors. sq-lsp7k.22
 - **`describe_form`** *(feature `shacl`)* — returns the read-only description for `focus` and `shapes`, with optional `format`, `shape` and `mode`. It includes RDF 1.2 annotations, computed values, labels, text direction and classes for new resources. Use `validate: true` for repair suggestions.
@@ -89,7 +89,8 @@ itself disclose the change. <!-- sq-cmjmr -->
 
 Each tool ships a proper MCP `inputSchema` (JSON-Schema); `tools/call` wraps output in
 the MCP `CallToolResult` shape, and a bad query is an MCP tool error (`isError: true`),
-not a protocol error, so the agent can read it and retry.
+not a protocol error, so the agent can read it and retry. So is an argument that the schema
+does not have, or one of the wrong type or out of range.
 
 ## 🔒 Trust model — read this
 

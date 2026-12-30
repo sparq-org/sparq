@@ -10,6 +10,7 @@
 
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sparq_core::Graph;
 use sparq_engine::QueryBudget;
@@ -17,7 +18,7 @@ use sparq_introspect::Introspection;
 
 use crate::jsonrpc::{
     Request, Response, RpcError, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND,
-    RESOURCE_NOT_FOUND,
+    PARSE_ERROR, RESOURCE_NOT_FOUND,
 };
 use crate::prompts;
 use crate::resources::{self, ReadError};
@@ -224,7 +225,7 @@ impl McpServer {
     /// an array of the non-notification responses: every element is dispatched in order,
     /// notification entries are omitted, an all-notification batch gets no response at
     /// all, an empty array is answered with a single (non-array) `INVALID_REQUEST` error,
-    /// and a malformed element gets its own null-id error without voiding the rest of the
+    /// and a malformed element gets an error of its own without voiding the rest of the
     /// batch — the JSON-RPC 2.0 §6 contract the MCP 2025-03-26 revision requires.
     /// gh #2497
     pub fn handle_message(&mut self, raw: &str) -> Option<String> {
@@ -370,11 +371,10 @@ impl McpServer {
                 ),
             ));
         }
-        let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
-        // Some clients send null for an optional argument that they leave out.
-        if let Value::Object(args) = &mut args {
-            args.retain(|_, value| !value.is_null());
-        }
+        let args = match tools::call_arguments(&tools::advertised(self), params) {
+            Ok(args) => args,
+            Err(message) => return Ok(tool_text_result(message, true)),
+        };
 
         let result = match name {
             "query" => self.tool_query(&args),
@@ -441,14 +441,7 @@ impl McpServer {
         let ix = Introspection::build(&self.graph);
         match format {
             "json" => Ok(ix.to_json()),
-            "text" => {
-                let budget = args
-                    .get("budget_chars")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize)
-                    .unwrap_or(4000);
-                Ok(ix.to_text_summary(budget))
-            }
+            "text" => Ok(ix.to_text_summary(arg_count(args, "budget_chars", 4000))),
             other => Err(format!(
                 "unknown format `{}` (expected \"json\" or \"text\")",
                 other
@@ -461,8 +454,7 @@ impl McpServer {
     /// server-side model — reuses the introspection schema miner. sq-zak4f
     fn tool_shapes(&self, args: &Value) -> Result<String, String> {
         let class_iri = arg_str(args, "class")?;
-        let ix = Introspection::build(&self.graph);
-        let shape = crate::shapes::class_shape(&ix, class_iri)?;
+        let shape = crate::shapes::class_shape(&self.graph, class_iri)?;
         Ok(serde_json::to_string_pretty(&shape).unwrap_or_else(|_| shape.to_string()))
     }
 
@@ -484,10 +476,14 @@ impl McpServer {
         crate::nlq::nl_query(&self.graph, question)
     }
 
-    /// `stats`: dataset totals as a small JSON object.
+    /// `stats`: totals of the default graph, and the size of the named graphs, as a small JSON
+    /// object.
     fn tool_stats(&self) -> Result<String, String> {
         let ix = Introspection::build(&self.graph);
+        let (named_graphs, named_graph_triples) = named_size(&self.graph);
         let stats = json!({
+            "named_graphs": named_graphs,
+            "named_graph_triples": named_graph_triples,
             "triples": self.graph.len(),
             "distinct_subjects": ix.subjects,
             "typed_entities": ix.entities,
@@ -546,23 +542,15 @@ impl McpServer {
 
     /// `void`: W3C VoID dataset descriptor as deterministic N-Triples.
     fn tool_void(&self, args: &Value) -> Result<String, String> {
-        let dataset_iri = match args.get("dataset") {
-            None => "urn:sparq:dataset",
-            Some(value) => value
-                .as_str()
-                .ok_or_else(|| "argument `dataset` must be a string".to_string())?,
-        };
-        let characteristic_sets = match args.get("characteristic_sets") {
-            None => false,
-            Some(value) => value
-                .as_bool()
-                .ok_or_else(|| "argument `characteristic_sets` must be a boolean".to_string())?,
+        let dataset = match args.get("dataset") {
+            None => resources::DATASET_URI.to_string(),
+            Some(value) => iri_arg(value, "dataset")?,
         };
         let ix = Introspection::build(&self.graph);
-        Ok(if characteristic_sets {
-            ix.to_void_with_cs(dataset_iri)
+        Ok(if args["characteristic_sets"] == true {
+            ix.to_void_with_cs(&dataset)
         } else {
-            ix.to_void(dataset_iri)
+            ix.to_void(&dataset)
         })
     }
 
@@ -574,14 +562,15 @@ impl McpServer {
             Some(value) => Some(iri_arg(value, "class")?),
         };
         let mut constraints = Vec::new();
-        for item in arg_array(args, "constraints")?.unwrap_or(&[]) {
+        for item in args["constraints"].as_array().into_iter().flatten() {
             let object: oxrdf::Term = arg_str(item, "object")?.parse().map_err(|error| {
                 format!("constraint `object` must be an N-Triples term such as <http://ex/a> or \"red\": {error}")
             })?;
             let predicate = iri_arg(&item["predicate"], "predicate")?;
             constraints.push((predicate, object.to_string()));
         }
-        let facet_predicates = arg_array(args, "predicates")?
+        let facet_predicates = args["predicates"]
+            .as_array()
             .map(|items| {
                 items
                     .iter()
@@ -599,7 +588,7 @@ impl McpServer {
             ));
         }
         let default_predicates = facet_predicates.is_none();
-        let top_k = arg_limit(args, "top_k", 10, tools::FACETS_MAX)?;
+        let top_k = arg_count(args, "top_k", 10);
         let mut response = sparq_introspect::facets(
             &self.graph,
             &sparq_introspect::FacetRequest {
@@ -647,7 +636,8 @@ impl McpServer {
             .clone();
         if template.is_update() && !self.allow_update() {
             return Err(format!(
-                "template `{}` is a SPARQL UPDATE and this server is read-only                  (start it with update enabled to allow template writes)",
+                "template `{}` is a SPARQL UPDATE and this server is read-only \
+                 (start it with update enabled to allow template writes)",
                 name
             ));
         }
@@ -675,11 +665,7 @@ impl McpServer {
     fn tool_text_search(&mut self, args: &Value) -> Result<String, String> {
         let query = arg_str(args, "query")?;
         let mode = args.get("mode").and_then(Value::as_str).unwrap_or("and");
-        let limit = args
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(20)
-            .clamp(1, 1000) as usize;
+        let limit = arg_count(args, "limit", 20);
         // Lazy build / incremental reconcile (a shrunken dictionary — impossible within
         // one live Graph, but guarded anyway — forces a rebuild).
         let rebuild = match &self.text_index {
@@ -701,6 +687,12 @@ impl McpServer {
                 ))
             }
         };
+        // The dictionary, and so the index, keeps a literal after its last triple is deleted.
+        let in_use = |id| {
+            let uses = self.graph.store().scan(&[None, None, Some(id)]);
+            !uses.rows.is_empty()
+        };
+        let hits: Vec<_> = hits.into_iter().filter(|hit| in_use(hit.id)).collect();
         let total = hits.len();
         let rows: Vec<Value> = hits
             .iter()
@@ -723,7 +715,7 @@ impl McpServer {
         if prefix.is_empty() {
             return Err("argument `prefix` must not be empty".to_string());
         }
-        let limit = arg_limit(args, "limit", 20, tools::COMPLETE_MAX)?;
+        let limit = arg_count(args, "limit", 20);
         let index = self
             .completion_index
             .get_or_insert_with(|| sparq_text::CompletionIndex::build(&self.graph));
@@ -832,7 +824,7 @@ impl McpServer {
             opts.shape = Some(parse_shape(shape)?);
         }
 
-        let validate = args.get("validate").and_then(Value::as_bool) == Some(true);
+        let validate = args["validate"] == true;
         let form = sparq_shacl::with_query_budget(self.budget(), |_| {
             if validate {
                 sparq_forms::derive_form_validated(
@@ -862,7 +854,25 @@ impl McpServer {
             self.completion_index = None;
         }
         sparq_engine::update_in_place_atomic_with_budget(&mut self.graph, sparql, budget)?;
-        Ok(format!("ok; graph now has {} triples", self.graph.len()))
+        Ok(format!("ok; graph now has {}", describe_size(&self.graph)))
+    }
+}
+
+/// The number of named graphs, and of the triples in them.
+fn named_size(graph: &Graph) -> (usize, usize) {
+    let named = graph.named();
+    (
+        named.len(),
+        named.iter().map(|(_, graph)| graph.len()).sum(),
+    )
+}
+
+/// The size of `graph` in words. A dataset can keep all of its triples in named graphs.
+pub fn describe_size(graph: &Graph) -> String {
+    let triples = graph.len();
+    match named_size(graph) {
+        (0, _) => format!("{triples} triples"),
+        (graphs, named) => format!("{triples} triples, and {named} in named graphs ({graphs})"),
     }
 }
 
@@ -904,25 +914,10 @@ pub(crate) fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String>
         .ok_or_else(|| format!("missing required string argument `{}`", key))
 }
 
-/// An optional array argument.
-fn arg_array<'a>(args: &'a Value, key: &str) -> Result<Option<&'a [Value]>, String> {
-    match args.get(key) {
-        None => Ok(None),
-        Some(Value::Array(items)) => Ok(Some(items)),
-        Some(_) => Err(format!("argument `{key}` must be an array")),
-    }
-}
-
-/// An optional count argument from 1 to `max`.
-fn arg_limit(args: &Value, key: &str, default: usize, max: usize) -> Result<usize, String> {
-    let Some(value) = args.get(key) else {
-        return Ok(default);
-    };
-    value
-        .as_u64()
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|n| (1..=max).contains(n))
-        .ok_or_else(|| format!("argument `{key}` must be an integer from 1 to {max}"))
+/// An optional count. The schema of the tool states its range, see [`tools::call_arguments`].
+pub(crate) fn arg_count(args: &Value, key: &str, default: usize) -> usize {
+    let count = args.get(key).and_then(Value::as_u64);
+    count.map_or(default, |n| usize::try_from(n).unwrap_or(usize::MAX))
 }
 
 /// `value` as an absolute IRI, written without angle brackets.
@@ -966,13 +961,35 @@ fn serialize_batch(responses: &[Response]) -> String {
     })
 }
 
-/// The response to an uncorrelatable parse failure: JSON-RPC gives us no id to echo
-/// back, so the id is JSON null.
+/// The response to a message that is not JSON: there is no id to echo, so it is null.
 fn parse_error(e: serde_json::Error) -> Response {
     Response::err(
         Value::Null,
-        RpcError::new(INVALID_REQUEST, format!("invalid JSON-RPC request: {}", e)),
+        RpcError::new(PARSE_ERROR, format!("invalid JSON: {}", e)),
     )
+}
+
+/// The response to JSON that is not a request, with its id where it has a usable one.
+/// `None` for a response: this server sends no requests, so nothing waits for it, and an error
+/// that carries its id would look like the answer to a request of the client.
+fn invalid_request(message: &Value, reason: serde_json::Error) -> Option<Response> {
+    let is_response = message.get("result").or(message.get("error")).is_some();
+    if is_response && message.get("method").is_none() {
+        return None;
+    }
+    let id = message.get("id").filter(|id| is_request_id(id));
+    Some(Response::err(
+        id.cloned().unwrap_or(Value::Null),
+        RpcError::new(
+            INVALID_REQUEST,
+            format!("invalid JSON-RPC request: {}", reason),
+        ),
+    ))
+}
+
+/// MCP allows a string or a number as the id of a request, and no `null`.
+fn is_request_id(id: &Value) -> bool {
+    id.is_string() || id.is_number()
 }
 
 /// Dispatch one already-parsed request, returning its response — or `None` when it is
@@ -981,12 +998,17 @@ fn dispatch_request<F>(req: &Request, dispatch: &mut F) -> Option<Response>
 where
     F: FnMut(&Request) -> Result<Value, RpcError>,
 {
-    let is_notification = req.is_notification();
-    let id = req.id.clone().unwrap_or(Value::Null);
-    let outcome = dispatch(req);
-    if is_notification {
-        return None;
+    if req.id.as_ref().is_some_and(|id| !is_request_id(id)) {
+        return Some(Response::err(
+            Value::Null,
+            RpcError::new(
+                INVALID_REQUEST,
+                "invalid JSON-RPC request: the id must be a string or a number",
+            ),
+        ));
     }
+    let outcome = dispatch(req);
+    let id = req.id.clone()?;
     Some(match outcome {
         Ok(result) => Response::ok(id, result),
         Err(e) => Response::err(id, e),
@@ -996,13 +1018,13 @@ where
 /// Dispatch one *batch element*. An element that is not a well-formed request object
 /// gets its own `INVALID_REQUEST` error rather than voiding the whole batch, which is
 /// what JSON-RPC 2.0 §6 requires.
-fn dispatch_element<F>(elem: Value, dispatch: &mut F) -> Option<Response>
+fn dispatch_element<F>(elem: &Value, dispatch: &mut F) -> Option<Response>
 where
     F: FnMut(&Request) -> Result<Value, RpcError>,
 {
-    match serde_json::from_value::<Request>(elem) {
+    match Request::deserialize(elem) {
         Ok(req) => dispatch_request(&req, dispatch),
-        Err(e) => Some(parse_error(e)),
+        Err(e) => invalid_request(elem, e),
     }
 }
 
@@ -1021,8 +1043,8 @@ where
 ///   like a single notification;
 /// - an EMPTY array is itself an invalid request, answered with a single *non-array*
 ///   error object;
-/// - a malformed element is answered with its own null-id error and does not void the
-///   rest of the batch.
+/// - a malformed element is answered with an error of its own and does not void the rest of
+///   the batch.
 ///
 /// A batch is accepted whatever revision was negotiated: receiving one is a strict
 /// superset of the revisions that dropped batching, the framing is unambiguous, and
@@ -1051,7 +1073,7 @@ where
             )));
         }
         let responses: Vec<Response> = elements
-            .into_iter()
+            .iter()
             .filter_map(|elem| dispatch_element(elem, &mut dispatch))
             .collect();
         if responses.is_empty() {
@@ -1060,11 +1082,15 @@ where
         return Some(serialize_batch(&responses));
     }
 
-    let req: Request = match serde_json::from_str(raw) {
-        Ok(r) => r,
-        Err(e) => return Some(serialize(&parse_error(e))),
+    let response = match serde_json::from_str::<Request>(raw) {
+        Ok(req) => dispatch_request(&req, &mut dispatch),
+        // Read it again as any JSON: is it a malformed request, or not JSON at all?
+        Err(e) => match serde_json::from_str(raw) {
+            Ok(message) => invalid_request(&message, e),
+            Err(e) => Some(parse_error(e)),
+        },
     };
-    dispatch_request(&req, &mut dispatch).map(|resp| serialize(&resp))
+    response.map(|response| serialize(&response))
 }
 
 #[cfg(test)]
