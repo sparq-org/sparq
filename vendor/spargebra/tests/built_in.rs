@@ -160,3 +160,14 @@ fn adjust_takes_two_arguments() {
         );
     }
 }
+
+#[cfg(not(feature = "sparql-12"))]
+#[test]
+fn functions_of_sparql_1_2_say_what_is_missing() {
+    let error = SparqlParser::new().parse_query("SELECT (isTriple(?a) AS ?z) WHERE { }");
+    let error = error.expect_err("the feature is off").to_string();
+    assert!(
+        error.contains("isTriple function is only available in SPARQL 1.2"),
+        "{error}"
+    );
+}

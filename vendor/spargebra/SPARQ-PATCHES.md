@@ -618,3 +618,12 @@ is one line in the table.
 White space and comments may stand between `CONCAT`, `COALESCE` or `BNODE` and the
 bracket, as the SPARQL grammar allows between any two tokens. `tests/built_in.rs`
 checks every name with every number of arguments.
+
+## 28. Syntax errors where the text is wrong
+
+A keyword that did not match reported its failure after the text it was compared
+with. The furthest failure wins, so an error stood up to fourteen characters too far
+to the right and named the longest keyword, such as `ENCODE_FOR_URI`, whatever was
+wrong. The rule `i` now reports the keyword where it should start. Letters, digits
+and local names have short names in the message instead of their character ranges.
+`tests/syntax_errors.rs` pins places and texts.

@@ -246,6 +246,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   comment before the bracket, like all other functions. Queries with many function calls
   parse faster, and the browser packages are smaller.
 
+- **sparq-spargebra:** a syntax error names the place where the query is wrong and what may
+  stand there. Before, it often stood several characters further right and named one long
+  keyword.
+
 - **sparq-solid, sparq-mcp:** a long variable name in a query no longer makes the rewritten
   query many times larger.
 

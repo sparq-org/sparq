@@ -866,7 +866,7 @@ mod window_origin_default_tests {
         let downstream_error = sparq_engine::PreparedQuery::parse(&parsed.sparql).unwrap_err();
         assert_eq!(
             downstream_error,
-            "error at 2:8: expected one of HAVING, OFFSET, VALUES"
+            "error at 2:2: expected one of EOF, GROUP, HAVING, LIMIT, OFFSET, ORDER, VALUES"
         );
     }
 

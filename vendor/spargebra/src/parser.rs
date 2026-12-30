@@ -3391,7 +3391,8 @@ parser! {
             f:BuiltIn() _ e:ExpressionList() {? f.call(e) }
 
         rule BuiltIn() -> &'static BuiltIn =
-            name:$(['a'..='z' | 'A'..='Z' | '0'..='9' | '_']+) {? BuiltIn::named(name).ok_or("a function") }
+            name:$(quiet! { ['a'..='z' | 'A'..='Z' | '0'..='9' | '_']+ }) {? BuiltIn::named(name).ok_or("a function") } /
+            expected!("a function")
 
         rule ExistsFunc() -> Expression = i("EXISTS") _ p:GroupGraphPattern() { Expression::Exists(Box::new(p)) }
 
@@ -3556,11 +3557,11 @@ parser! {
             ))
         }
 
-        rule INTEGER() = ['0'..='9']+
+        rule INTEGER() = DIGIT()+
 
-        rule DECIMAL() = ['0'..='9']* "." ['0'..='9']+
+        rule DECIMAL() = DIGIT()* "." DIGIT()+
 
-        rule DOUBLE() = (['0'..='9']+ "." ['0'..='9']* / "." ['0'..='9']+ / ['0'..='9']+) EXPONENT()
+        rule DOUBLE() = (DIGIT()+ "." DIGIT()* / "." DIGIT()+ / DIGIT()+) EXPONENT()
 
         rule INTEGER_POSITIVE() = "+" INTEGER()
 
@@ -3574,7 +3575,9 @@ parser! {
 
         rule DOUBLE_NEGATIVE() = "-" DOUBLE()
 
-        rule EXPONENT() = ['e' | 'E'] ['+' | '-']? ['0'..='9']+
+        rule EXPONENT() = ['e' | 'E'] ['+' | '-']? DIGIT()+
+
+        rule DIGIT() = quiet! { ['0'..='9'] } / expected!("a digit")
 
         rule STRING_LITERAL1() -> String = "'" l:$((STRING_LITERAL1_simple_char() / ECHAR() / UCHAR())*) "'" {?
              unescape_string(l)
@@ -3609,17 +3612,17 @@ parser! {
 
         rule ANON() = "[" WS()* "]"
 
-        rule PN_CHARS_BASE() = ['A' ..= 'Z' | 'a' ..= 'z' | '\u{00C0}'..='\u{00D6}' | '\u{00D8}'..='\u{00F6}' | '\u{00F8}'..='\u{02FF}' | '\u{0370}'..='\u{037D}' | '\u{037F}'..='\u{1FFF}' | '\u{200C}'..='\u{200D}' | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}' | '\u{3001}'..='\u{D7FF}' | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}']
+        rule PN_CHARS_BASE() = quiet! { ['A' ..= 'Z' | 'a' ..= 'z' | '\u{00C0}'..='\u{00D6}' | '\u{00D8}'..='\u{00F6}' | '\u{00F8}'..='\u{02FF}' | '\u{0370}'..='\u{037D}' | '\u{037F}'..='\u{1FFF}' | '\u{200C}'..='\u{200D}' | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}' | '\u{3001}'..='\u{D7FF}' | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}'] } / expected!("a letter")
 
-        rule PN_CHARS_U() = ['_'] / PN_CHARS_BASE()
+        rule PN_CHARS_U() = quiet! { ['_'] } / PN_CHARS_BASE()
 
-        rule VARNAME() = (['0'..='9'] / PN_CHARS_U()) (['0' ..= '9' | '\u{00B7}' | '\u{0300}'..='\u{036F}' | '\u{203F}'..='\u{2040}'] / PN_CHARS_U())*
+        rule VARNAME() = (DIGIT() / PN_CHARS_U()) quiet! { (['0' ..= '9' | '\u{00B7}' | '\u{0300}'..='\u{036F}' | '\u{203F}'..='\u{2040}'] / PN_CHARS_U())* }
 
-        rule PN_CHARS() = ['-' | '0' ..= '9' | '\u{00B7}' | '\u{0300}'..='\u{036F}' | '\u{203F}'..='\u{2040}'] / PN_CHARS_U()
+        rule PN_CHARS() = quiet! { ['-' | '0' ..= '9' | '\u{00B7}' | '\u{0300}'..='\u{036F}' | '\u{203F}'..='\u{2040}'] / PN_CHARS_U() } / expected!("a letter")
 
         rule PN_PREFIX() = PN_CHARS_BASE() PN_CHARS()* ("."+ PN_CHARS()+)*
 
-        rule PN_LOCAL() = (PN_CHARS_U() / [':' | '0'..='9'] / PLX()) (PN_CHARS() / [':'] / PLX())* (['.']+ (PN_CHARS() / [':'] / PLX())+)?
+        rule PN_LOCAL() = quiet! { (PN_CHARS_U() / [':' | '0'..='9'] / PLX()) (PN_CHARS() / [':'] / PLX())* (['.']+ (PN_CHARS() / [':'] / PLX())+)? } / expected!("a local name")
 
         rule PLX() = PERCENT() / PN_LOCAL_ESC()
 

@@ -98,6 +98,10 @@ path = "tests/roundtrip.rs"
 name = "built_in"
 path = "tests/built_in.rs"
 
+[[test]]
+name = "syntax_errors"
+path = "tests/syntax_errors.rs"
+
 [dependencies.oxilangtag]
 version = "0.1"
 
