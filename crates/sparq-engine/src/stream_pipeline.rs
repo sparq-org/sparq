@@ -596,7 +596,7 @@ impl<'a, 's> JoinSink<'a, 's> {
                 // Reading all sort keys only pays if many solutions follow, or no more.
                 let wanted = self.sink.skip.saturating_add(self.sink.remaining);
                 let many = (order.probe.rows.len() / 8).max(first);
-                (Some(order), wanted.min(many))
+                (Some(order), wanted.min(many).min(held_rows(vars)))
             }
         };
         let union = self.sink.prefix.as_ref().map(|b| {
@@ -628,6 +628,11 @@ impl<'a, 's> JoinSink<'a, 's> {
         }
         Some(blocks)
     }
+}
+
+/// How many rows a join can hold for a sort, and one more so that the limit is noticed.
+fn held_rows(vars: &[Variable]) -> usize {
+    budget::admitted_rows(vars.len()).saturating_add(1)
 }
 
 /// The input that a join reads row by row. Its solutions have the same order.
@@ -716,8 +721,9 @@ impl Blocks<'_, '_> {
         if !*self.streamed {
             // All rows stay here to be sorted.
             testing::count(|s| s.joined = rows.len());
-            self.next = rows.len().saturating_add(self.max);
-            return budget::check_with_width(rows.len(), self.batch.vars.len()).is_err();
+            let vars = &self.batch.vars;
+            self.next = rows.len().saturating_add(self.max).min(held_rows(vars));
+            return budget::check_with_width(rows.len(), vars.len()).is_err();
         }
         self.flush(rows)
     }

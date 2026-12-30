@@ -278,6 +278,82 @@ fn bound_join_block_boundary_unions_all_blocks() {
     assert_eq!(seen.borrow().len(), 3, "block size 1 over 3 subjects => 3 requests");
 }
 
+/// Answers each request with the next of its documents.
+struct InTurn(RefCell<std::vec::IntoIter<String>>);
+impl Transport for InTurn {
+    fn fetch(&self, _e: &str, _q: &str) -> Result<String, String> {
+        Ok(self.0.borrow_mut().next().expect("one document for each request"))
+    }
+}
+
+#[test]
+fn bound_join_matches_a_changed_header_by_name() {
+    let people = ["alice", "bob", "carol"];
+    // The variables that the endpoint names for the block of each person.
+    let cases: [[&[&str]; 3]; 4] = [
+        [&["s", "name"], &["name", "s"], &["s", "name"]],
+        [&["s", "name", "x"], &["s"], &["x", "s"]],
+        [&["s"], &["s", "name"], &["name", "x", "s"]],
+        [&["x", "name", "s"], &["s", "x"], &["s", "name", "x"]],
+    ];
+    for heads in cases {
+        let document = |(head, person): (&&[&str], &str)| {
+            let cells: Vec<_> = head
+                .iter()
+                .map(|&var| match var {
+                    "s" => format!(r#""s":{{"type":"uri","value":"http://ex/{person}"}}"#),
+                    _ => format!(r#""{var}":{{"type":"literal","value":"{var} of {person}"}}"#),
+                })
+                .collect();
+            format!(r#"{{"head":{{"vars":{head:?}}},"results":{{"bindings":[{{{}}}]}}}}"#, cells.join(","))
+        };
+        let documents: Vec<_> = heads.iter().zip(people).map(document).collect();
+        let _g = service_transport::install(Box::new(InTurn(RefCell::new(documents.into_iter()))));
+        let q = "PREFIX ex: <http://ex/> SELECT ?s ?name ?x WHERE \
+                 { ?s a ex:Person . SERVICE <http://r/> { ?s ex:name ?name ; ex:x ?x } } ";
+        let res = sparq_engine_service::service::with_service_bound_join_block_size(1, || {
+            eval_select(&three_persons(), &pattern(q)).unwrap()
+        });
+        let mut want: Vec<_> = heads
+            .iter()
+            .zip(people)
+            .map(|(head, person)| {
+                let literal = |var| head.contains(&var).then(|| format!("\"{var} of {person}\""));
+                vec![Some(format!("<http://ex/{person}>")), literal("name"), literal("x")]
+            })
+            .collect();
+        want.sort();
+        assert_eq!(canon(&res), want, "{heads:?}");
+    }
+}
+
+#[test]
+fn a_changed_header_adds_no_variables_of_its_own() {
+    let documents: Vec<_> = (0..3)
+        .map(|block| {
+            let others: String = (0..20_000).map(|i| format!(r#","x{block}_{i}""#)).collect();
+            let person = ["alice", "bob", "carol"][block];
+            format!(r#"{{"head":{{"vars":["s"{others}]}},"results":{{"bindings":[{{"s":{{"type":"uri","value":"http://ex/{person}"}}}}]}}}}"#)
+        })
+        .collect();
+    let _g = service_transport::install(Box::new(InTurn(RefCell::new(documents.into_iter()))));
+    let graph = three_persons();
+    let GraphPattern::Project { inner, .. } =
+        pattern("SELECT * WHERE { ?s a <http://ex/Person> . SERVICE <http://r/> { ?s <http://ex/name> ?name } }")
+    else {
+        unreachable!()
+    };
+    let GraphPattern::Join { left, right } = *inner else { unreachable!() };
+    let mut local = LocalVocab::default();
+    let left = eval_graph_pattern(&graph, &mut local, &left).unwrap();
+    let rows = sparq_engine_service::service::with_service_bound_join_block_size(1, || {
+        try_bound_join_service(&graph, &mut local, &left, &right).unwrap().unwrap()
+    });
+    let names: Vec<_> = rows.vars.iter().map(|v| v.as_str()).collect();
+    assert_eq!(names, ["s", "name"]);
+    assert_eq!(rows.rows.len(), 3);
+}
+
 #[test]
 fn bound_join_optional_keeps_unmatched() {
     let q = "PREFIX ex: <http://ex/> SELECT ?s ?name WHERE \

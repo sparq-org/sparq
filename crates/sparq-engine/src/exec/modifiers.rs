@@ -21,7 +21,15 @@ pub(super) fn project_bindings(mut b: Bindings, vars: &[Variable]) -> Bindings {
     #[cfg(not(feature = "parallel"))]
     let projected = false;
     if !projected {
-        project_block(&mut b.rows, &cols, recycle);
+        const BLOCK: usize = 256;
+        for block in b.rows.chunks_mut(BLOCK) {
+            if budget::stop_after(block.len() * cols.len() / 32) {
+                // The query ends with an error, and rows of two widths must not get any further.
+                b.retain_rows(|_| false);
+                break;
+            }
+            project_block(block, &cols, recycle);
+        }
     }
     b.sorted_by = b.sorted_by.filter(|sv| vars.contains(sv));
     b.vars = vars.to_vec();
@@ -143,7 +151,8 @@ pub(super) fn distinct_bindings(b: &mut Bindings) {
         return;
     }
     let mut seen = WorkSet::new();
-    b.retain_rows(|r| seen.insert(r.clone()));
+    let cost = budget::rows_for(b.vars.len());
+    b.retain_rows(|r| !budget::stop_after(cost) && seen.insert(r.clone()));
 }
 
 pub(super) fn slice_bindings(b: &mut Bindings, start: usize, length: Option<usize>) {
@@ -692,6 +701,7 @@ pub(super) fn try_string_scan(
             local,
             &mut b,
             &[(desc, CompiledExpr::Var(Some(1)))],
+            1,
             Some(k),
         )?;
     } else {
@@ -851,7 +861,8 @@ pub(super) fn order_bindings(
         }
     }
 
-    order_compiled(graph, local, b, &compiled_order, row_budget)
+    let keys = exprs.iter().map(|(OrderExpression::Asc(e) | OrderExpression::Desc(e))| e);
+    order_compiled(graph, local, b, &compiled_order, budget::rows_for_expressions(keys), row_budget)
 }
 
 fn order_compiled(
@@ -859,13 +870,14 @@ fn order_compiled(
     local: &LocalVocab,
     b: &mut Bindings,
     compiled_order: &[(bool, CompiledExpr)],
+    cost: usize,
     row_budget: Option<usize>,
 ) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
-    if order_keys::try_order_ids(graph, local, b, compiled_order, row_budget)? {
+    if order_keys::try_order_ids(graph, local, b, compiled_order, cost, row_budget)? {
         return Ok(());
     }
-    order_general(graph, local, b, compiled_order, row_budget)
+    order_general(graph, local, b, compiled_order, cost, row_budget)
 }
 
 /// The sort key of a plain variable's value.
@@ -970,11 +982,13 @@ fn cmp_ids(graph: &Graph, local: &LocalVocab, a: Id, b: Id) -> Ordering {
     )
 }
 
+/// Each row counts as `cost` rows while its keys are computed.
 pub(super) fn order_general(
     graph: &Graph,
     local: &LocalVocab,
     b: &mut Bindings,
     compiled_order: &[(bool, CompiledExpr)],
+    cost: usize,
     row_budget: Option<usize>,
 ) -> Result<(), String> {
     let n = b.rows.len();
@@ -985,7 +999,8 @@ pub(super) fn order_general(
     // expressions fall back to identity-preserving evaluation. The plain-variable case is
     // unpacked here so the column lookup and the cache probes happen exactly once per row
     // (column index was pre-resolved above). sq-7d3dj.4 / sq-7d3dj.30.2 (Iri).
-    let cell_of = |row: &Row, e: &CompiledExpr| -> Result<SortCell, String> {
+    // Adds the counted bytes of a computed key to `kept`.
+    let cell_of = |row: &Row, e: &CompiledExpr, kept: &mut usize| -> Result<SortCell, String> {
         if budget::strict_numeric() {
             return Ok(sort_cell_val(eval_compiled(graph, local, b, row, e)?));
         }
@@ -1001,15 +1016,25 @@ pub(super) fn order_general(
         // integer/decimal division by zero (a type error, so an unbound key) into infinity.
         // The exact `Value` is ordered by `compare_values`, which already rechecks numeric
         // ties exactly — the same order `cmp_expr` and MIN/MAX give (#3198).
-        Ok(sort_cell_val(eval_compiled(graph, local, b, row, e)?))
+        let value = eval_compiled(graph, local, b, row, e)?;
+        // The cell keeps the value and its collation key.
+        *kept += 2 * match e {
+            CompiledExpr::Var(column) => local.strings.long_bytes(column.map_or(NO_ID, |c| row[c])),
+            _ => computed_strings::counted_value(&value),
+        };
+        Ok(sort_cell_val(value))
     };
+    let held = local.strings.mark();
     // Carry the input index with each key so both sorts can gather rows
     // and their BNODE(str) identities in the same order.
     let key_of = |(i, row): (usize, &Row)| -> Result<_, String> {
+        budget::check_rows(cost)?;
         let _row = RowIndex::enter(i);
         let mut key = Vec::with_capacity(compiled_order.len());
         for (desc, ce) in compiled_order {
-            key.push((*desc, cell_of(row, ce)?));
+            let mut kept = 0;
+            key.push((*desc, cell_of(row, ce, &mut kept)?));
+            local.strings.hold_bytes(kept)?;
         }
         Ok((key, i))
     };
@@ -1062,6 +1087,7 @@ pub(super) fn order_general(
     }
 
     reorder_rows(b, keyed);
+    local.strings.reset(held);
     Ok(())
 }
 
