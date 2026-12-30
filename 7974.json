@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7966, which is before it: they conflict",
+ "note": "waits for #7970, which is before it: they conflict",
  "side_check_ok": "",
  "state": "waiting"
 }
