@@ -1,0 +1,26 @@
+{
+  "id": "relay/stored-blocks",
+  "requirements": ["RL-1"],
+  "why": "Alice and Carol may both write. The relay gives back the octets that it got, finds a block by its identifier and by its digest whether it was announced or not, and takes the same block again. The block other has the identifier of a. If the relay took it, somebody who may write could replace what others refer to.",
+  "topics": {"t0": 0},
+  "admissions": [{"of": "alice", "to": "t0"}, {"of": "carol", "to": "t0"}],
+  "blocks": [
+    {"name": "other", "text": "something else", "identifierOf": "a"},
+    {"name": "a", "text": "a"},
+    {"name": "b", "text": "b"},
+    {"name": "c", "text": "c"}
+  ],
+  "steps": [
+    {"store": {"by": "alice", "in": "t0", "blocks": ["a", "b"], "expect": "accepted"}},
+    {"fetch": {"in": "t0", "identifiers": ["a", "b", "c"], "expect": ["a", "b"]}},
+    {"fetch": {"in": "t0", "digests": ["a", "b", "c"], "expect": ["a", "b"]}},
+    {"store": {"by": "alice", "in": "t0", "blocks": ["a"], "expect": "accepted"}},
+    {"store": {"by": "carol", "in": "t0", "blocks": ["a"], "expect": "accepted"}},
+    {"fetch": {"in": "t0", "identifiers": ["a"], "expect": ["a"]}},
+    {"store": {"by": "carol", "in": "t0", "blocks": ["other"], "expect": "refused"}},
+    {"fetch": {"in": "t0", "identifiers": ["a"], "expect": ["a"]}},
+    {"fetch": {"in": "t0", "digests": ["a", "other"], "expect": ["a"]}},
+    {"store": {"by": "carol", "in": "t0", "blocks": ["c"], "expect": "accepted"}},
+    {"fetch": {"in": "t0", "identifiers": ["c"], "expect": ["c"]}}
+  ]
+}

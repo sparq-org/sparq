@@ -594,6 +594,13 @@ let sealed = draft.seal(&k_read, &publisher)?;
   verify. Commits written by
   older code with unsorted or duplicate parents no longer decode.
 
+## Test another implementation
+
+[`crates/sparq-e2ee-ng/tests/fixtures`](../../crates/sparq-e2ee-ng/tests/fixtures/README.md) has JSON
+cases with exact octets for opening objects, checking capabilities and deciding which commits count, and
+cases without octets for a relay and for requests that a client must refuse. The expected outcomes follow
+from the draft, not from this crate. They test behaviour only: no case shows that anything stays secret.
+
 ## Learn more
 
 - Design record: [`research/e2ee-nextgraph-variant-gpt56-2026-07.md`](../../research/e2ee-nextgraph-variant-gpt56-2026-07.md)

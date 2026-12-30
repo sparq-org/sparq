@@ -1,0 +1,99 @@
+{
+  "id": "replay/competing-transitions",
+  "requirements": ["ED-7", "ED-8", "ED-4"],
+  "why": "Two devices of the administrator began epoch 1. The content digest of u is smaller than that of t, so u counts, and t and t2 do not. R cannot read u at first and follows t. When it gets access, it computes the dataset again: s2 has the value that u2 gave it. S cannot read t and never notices that there was another one.",
+  "epochs": {
+    "e0": {"epoch": 0, "publishers": ["alice"]},
+    "e1": {"epoch": 1, "publishers": ["alice"]},
+    "f1": {"epoch": 1, "publishers": ["alice"]}
+  },
+  "replicas": {"R": {"access": ["e0", "e1"]}, "S": {"access": ["e0", "f1"]}},
+  "commits": {
+    "a1": {
+      "by": "alice", "in": "e0", "parents": [], "clock": 1,
+      "deltas": [{
+        "origin": "YQ", "sequence": "1", "basis": {"clock": {}, "cloud": []},
+        "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+        "removes": []
+      }]
+    },
+    "t": {"by": "admin", "closes": "e0", "in": "e1", "parents": ["a1"], "clock": 2},
+    "u": {"by": "admin", "closes": "e0", "in": "f1", "parents": ["a1"], "clock": 2},
+    "t2": {
+      "by": "alice", "in": "e1", "parents": ["t"], "clock": 3,
+      "deltas": [{
+        "origin": "YQ", "sequence": "2", "basis": {"clock": {"YQ": "1"}, "cloud": []},
+        "adds": [{"quad": "<http://e/s2> <http://e/p> \"t\" .", "dot": ["YQ", "2"]}],
+        "removes": []
+      }]
+    },
+    "u2": {
+      "by": "alice", "in": "f1", "parents": ["u"], "clock": 3,
+      "deltas": [{
+        "origin": "Yg", "sequence": "1", "basis": {"clock": {"YQ": "1"}, "cloud": []},
+        "adds": [{"quad": "<http://e/s2> <http://e/p> \"u\" .", "dot": ["Yg", "1"]}],
+        "removes": []
+      }]
+    }
+  },
+  "steps": [
+    {"receive": {"at": "R", "commits": ["a1", "t", "t2", "u", "u2"]}},
+    {
+      "state": {
+        "at": ["R"],
+        "counts": ["a1", "t", "t2"],
+        "unread": ["u", "u2"],
+        "epoch": 1,
+        "frontier": ["t2"],
+        "store": {
+          "<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]],
+          "<http://e/s2> <http://e/p> \"t\" .": [["YQ", "2"]]
+        }
+      }
+    },
+    {"access": {"at": "R", "epoch": "f1"}},
+    {
+      "state": {
+        "at": ["R"],
+        "counts": ["a1", "u", "u2"],
+        "closedOut": ["t", "t2"],
+        "competing": ["t"],
+        "epoch": 1,
+        "frontier": ["u2"],
+        "store": {
+          "<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]],
+          "<http://e/s2> <http://e/p> \"u\" .": [["Yg", "1"]]
+        }
+      }
+    },
+    {"receive": {"at": "S", "commits": ["a1", "t", "t2", "u", "u2"]}},
+    {
+      "state": {
+        "at": ["S"],
+        "counts": ["a1", "u", "u2"],
+        "unread": ["t", "t2"],
+        "epoch": 1,
+        "frontier": ["u2"],
+        "store": {
+          "<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]],
+          "<http://e/s2> <http://e/p> \"u\" .": [["Yg", "1"]]
+        }
+      }
+    },
+    {
+      "everyOrder": {
+        "access": ["e0", "e1", "f1"],
+        "of": ["a1", "t", "t2", "u", "u2"],
+        "counts": ["a1", "u", "u2"],
+        "closedOut": ["t", "t2"],
+        "competing": ["t"],
+        "epoch": 1,
+        "frontier": ["u2"],
+        "store": {
+          "<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]],
+          "<http://e/s2> <http://e/p> \"u\" .": [["Yg", "1"]]
+        }
+      }
+    }
+  ]
+}

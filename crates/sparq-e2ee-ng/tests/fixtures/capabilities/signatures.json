@@ -1,0 +1,132 @@
+{
+  "id": "capabilities/signatures",
+  "requirements": ["BR-4"],
+  "why": "Bob knows the key of the administrator from elsewhere. The signature of a grant is by another key, or it does not cover what the capability says now.",
+  "branches": ["a", "b"],
+  "cases": {
+    "signed by somebody else": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "signedBy": "mallory",
+      "accepted": false
+    },
+    "to administer, signed with the key in it": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["admin"],
+      "validity": [10, 20],
+      "signedBy": "mallory",
+      "changedAfterwards": {
+        "12": {
+          "privateKeyOf": "mallory"
+        }
+      },
+      "accepted": false
+    },
+    "no signature": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "changedAfterwards": {"14": null},
+      "accepted": false
+    },
+    "another epoch, read secret and digest": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read", "publish"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "changedAfterwards": {
+        "4": 2,
+        "20": [
+          {
+            "digestFor": "a",
+            "asEpoch": 2
+          }
+        ]
+      },
+      "accepted": false
+    },
+    "another topic": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "changedAfterwards": {"5": {"topicOf": "b"}},
+      "accepted": false
+    },
+    "a longer validity": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "changedAfterwards": {"7": {"1": 10, "2": 21}},
+      "accepted": false
+    },
+    "another read secret and digest": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "changedAfterwards": {
+        "10": {
+          "readSecretOf": "b"
+        },
+        "20": [
+          {
+            "digestFor": "b",
+            "asBranch": "a"
+          }
+        ]
+      },
+      "accepted": false
+    },
+    "another key for publishing": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read", "publish"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "changedAfterwards": {
+        "11": {
+          "privateKeyOf": "carol"
+        },
+        "15": {
+          "publicKeyOf": "carol"
+        }
+      },
+      "accepted": false
+    },
+    "a last epoch": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "changedAfterwards": {"17": 7},
+      "accepted": false
+    },
+    "another branch in addition": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["publish"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "changedAfterwards": {
+        "18": [
+          {
+            "1": {
+              "branch": "b"
+            },
+            "2": {
+              "topicOf": "b"
+            }
+          }
+        ]
+      },
+      "accepted": false
+    }
+  }
+}

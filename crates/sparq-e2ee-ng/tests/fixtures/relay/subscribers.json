@@ -1,0 +1,40 @@
+{
+  "id": "relay/subscribers",
+  "requirements": ["RL-2"],
+  "why": "A subscriber hears of each commit that is announced after the place it names, once, and of those of its topic only. A commit that is announced again is not news. Who starts at the beginning hears of all.",
+  "topics": {"t0": 0, "t1": 0},
+  "admissions": [
+    {"of": "alice", "to": "t0"},
+    {"of": "carol", "to": "t0"},
+    {"of": "alice", "to": "t1"}
+  ],
+  "blocks": [
+    {"name": "a", "text": "a"},
+    {"name": "b", "text": "b"},
+    {"name": "c", "text": "c"},
+    {"name": "d", "text": "d"}
+  ],
+  "steps": [
+    {
+      "store": {
+        "by": "alice",
+        "in": "t0",
+        "blocks": ["a", "b", "c"],
+        "expect": "accepted"
+      }
+    },
+    {"store": {"by": "alice", "in": "t1", "blocks": ["d"], "expect": "accepted"}},
+    {"subscribe": {"as": "first", "to": "t0"}},
+    {"announce": {"by": "alice", "in": "t0", "commit": "a", "expect": "accepted"}},
+    {"announce": {"by": "alice", "in": "t0", "commit": "b", "expect": "accepted"}},
+    {"subscribe": {"as": "second", "to": "t0", "after": "a"}},
+    {"announce": {"by": "alice", "in": "t1", "commit": "d", "expect": "accepted"}},
+    {"announce": {"by": "carol", "in": "t0", "commit": "a", "expect": "accepted"}},
+    {"announce": {"by": "alice", "in": "t0", "commit": "c", "expect": "accepted"}},
+    {"hears": {"as": "first", "announced": ["a", "b", "c"]}},
+    {"hears": {"as": "second", "announced": ["b", "c"]}},
+    {"hears": {"as": "second", "announced": []}},
+    {"list": {"in": "t0", "announced": ["a", "b", "c"]}},
+    {"list": {"in": "t1", "announced": ["d"]}}
+  ]
+}

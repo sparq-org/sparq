@@ -1,0 +1,62 @@
+{
+  "id": "replay/a-transition-closes-its-epoch",
+  "requirements": ["ED-3", "ED-4", "ED-6", "ED-8"],
+  "why": "t1 closes e0 and has a1 as its only ancestor. b1 was concurrent, so it does not count, whether it arrives before t1 or after it. Without t1 it does. The epoch of the dataset is that of the last transition that counts.",
+  "epochs": {
+    "e0": {"epoch": 0, "publishers": ["alice", "bob"]},
+    "e1": {"epoch": 1, "publishers": ["alice"]}
+  },
+  "commits": {
+    "a1": {
+      "by": "alice", "in": "e0", "parents": [], "clock": 1,
+      "deltas": [{
+        "origin": "YQ", "sequence": "1", "basis": {"clock": {}, "cloud": []},
+        "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+        "removes": []
+      }]
+    },
+    "b1": {
+      "by": "bob", "in": "e0", "parents": ["a1"], "clock": 2,
+      "deltas": [{
+        "origin": "Yg", "sequence": "1", "basis": {"clock": {"YQ": "1"}, "cloud": []},
+        "adds": [],
+        "removes": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]}]
+      }]
+    },
+    "t1": {"by": "admin", "closes": "e0", "in": "e1", "parents": ["a1"], "clock": 2},
+    "a2": {
+      "by": "alice", "in": "e1", "parents": ["t1"], "clock": 3,
+      "deltas": [{
+        "origin": "YQ", "sequence": "2", "basis": {"clock": {"YQ": "1"}, "cloud": []},
+        "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}],
+        "removes": []
+      }]
+    }
+  },
+  "steps": [
+    {
+      "everyOrder": {
+        "access": ["e0", "e1"],
+        "of": ["a1", "b1"],
+        "counts": ["a1", "b1"],
+        "epoch": 0,
+        "frontier": ["b1"],
+        "store": {}
+      }
+    },
+    {
+      "everyOrder": {
+        "access": ["e0", "e1"],
+        "of": ["a1", "b1", "t1", "a2"],
+        "counts": ["a1", "t1", "a2"],
+        "closedOut": ["b1"],
+        "epoch": 1,
+        "frontier": ["a2"],
+        "store": {
+          "<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]],
+          "<http://e/s2> <http://e/p> \"1\" .": [["YQ", "2"]]
+        }
+      }
+    }
+  ]
+}
