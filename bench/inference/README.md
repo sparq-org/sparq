@@ -2,14 +2,14 @@
 
 ## N3 competitor columns — `eye-comparison.sh` (EYE / cwm / jen3)
 
-`bench/inference/eye-comparison.sh` compares sparq's N3 forward closure against
-**EYE** (the pinned reference — required; the run fails early without it) and two
-optional columns added by sq-hmd7l.11: **cwm** (W3C SWAP, Python — the honest
-*slow* column) and **jen3** (`java -jar jen3.jar`, a Java/Apache-Jena fork with N3
-support — *not* an npm library). An absent optional tool prints `absent` in its
-column and the run stays green (graceful skip). Knobs: `CWM=`, `JEN3_JAR=`,
-`JAVA=`, plus heavy-cell opt-ins `CWM_HEAVY=1` and `EYE_DT100K=1` /
-`JEN3_DT100K=1` / `CWM_DT100K=1`.
+`bench/inference/eye-comparison.sh` compares sparq's N3 forward closure against **EYE**
+(the pinned reference — required; the run fails early without it) and two optional
+columns added by sq-hmd7l.11: **cwm** (W3C SWAP, Python 2; [`get-cwm.sh`](./get-cwm.sh)
+installs the pinned source) and **jen3** (`java -jar jen3.jar`, a Java/Apache-Jena fork
+with N3 support — *not* an npm library). An absent optional tool prints `absent` in its
+column and the run stays green (graceful skip). Knobs: `CWM=`, `JEN3_JAR=`, `JAVA=`,
+plus heavy-cell opt-ins `CWM_HEAVY=1` and `EYE_DT100K=1` / `JEN3_DT100K=1` /
+`CWM_DT100K=1`.
 
 **Correctness gate before timing** (mirrors `bench/deep-taxonomy/run.sh`): each
 workload's sparq closure count is asserted against its deterministic structural
@@ -32,7 +32,9 @@ for the numbers (the harness prints both the before/after times and the speedup)
 Reference (RR-2023 paper, i7-1165G7 laptop) for DT-1000: EYE-fw 0.1 s, VLog 1.6 s, Nemo 1.7 s,
 cwm 180 s — sparq is faster than EYE-fw and substantially faster than VLog/Nemo on DT-1000
 (different hardware; indicative). These are CITED external figures; see
-research/inference-sota.md for the full landscape.
+research/inference-sota.md for the full landscape. The paper's DT-1000 has 3,001 rules, one per
+subclass link. `gen_deeptaxonomy.py` has one rule and writes the links as facts, which is far less
+work for cwm: here it is faster than EYE on dt1k.
 
 ## RDFS/OWL materialization (semi-naive + index)
 The RDFS materializer (`materialize_rdfs`) also moved from naive fixpoint to semi-naive +

@@ -602,11 +602,11 @@
       "id": "cwm",
       "name": "cwm (W3C Closed World Machine, N3 reasoner)",
       "kind": "binary",
-      "role": "[SONNET-4.6 sq-hmd7l.1] Tim Berners-Lee's cwm is the reference Python N3 reasoner. Used as an N3-rules competitor on the inference-eye-comparison suite alongside EYE; the third column in sq-hmd7l.11's cwm+jen3 addition. MIT/W3C -> numbers are publishable. cwm is Python-2 legacy; run under Python 2 or the python3 fork.",
-      "pinned_version": "cwm (pin the exact version/git commit at gather time; `cwm --version` or `python2 cwm.py --version`)",
-      "version_source": "`cwm --version` or the git commit of the checked-out source, recorded in the gather results file",
-      "install_recipe": "download from https://www.w3.org/2000/10/swap/cwm.py (or the cwm git mirror). Requires Python 2 or the community Python 3 fork. gather-only — NOT a committed dependency.",
-      "run_recipe": "CWM=<path>/cwm bench/inference/eye-comparison.sh (the cwm column; graceful 'absent' skip without the tool). The harness runs `cwm <file> --think --data` (closure serialized with rules stripped) and closure-gates the count BEFORE timing; socrates+dt1k only by default (CWM_HEAVY=1 / CWM_DT100K=1 for the larger cells) — cwm is the honest SLOW column.",
+      "role": "[SONNET-4.6 sq-hmd7l.1] Tim Berners-Lee's cwm is the reference Python N3 reasoner. Used as an N3-rules competitor on the inference-eye-comparison suite alongside EYE; the third column in sq-hmd7l.11's cwm+jen3 addition. MIT/W3C -> numbers are publishable. cwm needs Python 2.7.",
+      "pinned_version": "commit 7a71cfd27e48aa79b1c111053d2ca58c2051a782 of github.com/linkeddata/swap (master), run under CPython 2.7.15 from conda-forge",
+      "version_source": "the commit in bench/inference/get-cwm.sh. cwm itself reports no version.",
+      "install_recipe": "PYTHON2=<python2.7> bash bench/inference/get-cwm.sh <new-directory> fetches the pinned source, writes a `cwm` launcher and checks that it derives a rule's conclusion. The repository's `python3` branch fails that check: it leaves the variables of the conclusion unbound. gather-only — NOT a committed dependency.",
+      "run_recipe": "CWM=<new-directory>/cwm bench/inference/eye-comparison.sh (the cwm column; graceful 'absent' skip without the tool). The harness runs `cwm <file> --think --data` (closure serialized with rules stripped) and closure-gates the count BEFORE timing; socrates, dt1k and dt10k by default (CWM_HEAVY=1 for anc500/grid30, CWM_DT100K=1 for dt100k).",
       "comparable_suites": [
         {
           "sparq_suite": "inference-eye-comparison",
@@ -615,9 +615,7 @@
       ],
       "version_env_metadata": "gather records the cwm version/commit, Python version, and the host env block",
       "quiet_box_sensitive": true,
-      "dashboard_engine_id": "cwm",
-      "unverified_pin": true,
-      "honesty_caveat": "Version/commit is unverified and TBD; to be pinned to a real version or commit at the first gather run."
+      "dashboard_engine_id": "cwm"
     },
     {
       "id": "jen3",

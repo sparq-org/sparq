@@ -9,8 +9,8 @@
 > now cross-checked in-run against the deterministic expected sizes below
 > (sparq's own count is asserted too, mirroring `bench/deep-taxonomy`); jen3 is
 > gated via its rule-free `-inferences` output (ground + derived = closure),
-> cwm via its rule-stripped `--data` closure. cwm defaults to the small cells
-> only (`CWM_HEAVY=1` opts into the rest) — it is the honest *slow* column.
+> cwm via its rule-stripped `--data` closure. cwm needs `CWM_HEAVY=1` for anc500
+> and grid30 and `CWM_DT100K=1` for dt100k.
 > No numbers in this file were re-measured; the tables below remain the 2026-06
 > EYE-only record. Method + caveats: `research/gap-n3-2026-07.md`.
 
