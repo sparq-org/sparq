@@ -9,7 +9,6 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "docs-quality ended as failure, inspect the run and fix it. If main caused it and main is fixed, re-run the failed job, which tests current main.",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
