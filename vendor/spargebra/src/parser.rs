@@ -3635,12 +3635,14 @@ parser! {
         //comment
         rule comment() = quiet! { ['#'] (!['\r' | '\n'] [_])* }
 
-        rule i(literal: &'static str) = input: $([_]*<{literal.len()}>) {?
+        // A keyword that isn't there is reported where it should start. The error of the
+        // condition alone would stand after the text that was compared with it.
+        rule i(literal: &'static str) = quiet! { input: $([_]*<{literal.len()}>) {?
             if input.eq_ignore_ascii_case(literal) {
                 Ok(())
             } else {
                 Err(literal)
             }
-        }
+        } } / expected!(literal)
     }
 }
