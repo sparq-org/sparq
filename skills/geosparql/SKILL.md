@@ -323,7 +323,7 @@ Line/line and line/polygon **unions** are plain set-unions (not noded/dissolved)
 - **Per-commit HARD gate:** `bench/geo/run.sh` (fixed 100k-point CRS84 corpus; result-set-size +
   compliance counts asserted vs `bench/geo/expected.tsv` — COUNTS-NOT-COORDINATES).
 - **Same-box competitor comparison:** `scripts/bench/geo-same-box.sh` (vs jena-fuseki-geosparql;
-  opt-in `GEO_GEOGRAPHICA=1` adds the Geographica real-world LGD/GeoNames family — pinned recipe
+  opt-in `GEO_GEOGRAPHICA=1` adds the real-world part of Geographica — pinned recipe
   `bench/geo/geographica.sh`, pinned queries `bench/geo/queries-geographica/`). No timing is
   trusted without result-set-size agreement per query; see `bench/geo/README.md`.
 - **Ad-hoc query timing:** `bench_geo query <corpus.nt> <query.rq> [iters]` (the crate example,

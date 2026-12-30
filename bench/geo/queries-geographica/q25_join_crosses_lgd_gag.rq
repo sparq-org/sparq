@@ -1,0 +1,8 @@
+# Geographica micro joins, "QUERY 25 - Crosses_LGD_GAG" (micro_joins.lst, geographica2.di.uoa.gr).
+# Changed from upstream (bench/geo/README.md): no GRAPH wrapper, a count instead of the rows.
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+SELECT (COUNT(*) AS ?n) WHERE {
+  ?s1 <http://linkedgeodata.org/ontology/asWKT> ?o1 .
+  ?s2 <http://geo.linkedopendata.gr/gag/ontology/asWKT> ?o2 .
+  FILTER(geof:sfCrosses(?o1, ?o2))
+}

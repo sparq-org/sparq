@@ -1,0 +1,11 @@
+# Geographica micro joins, "QUERY 18 - Equals_GeoNames_DBPedia" (micro_joins.lst,
+# geographica2.di.uoa.gr), in the form for Jena.
+# Changed from q18_join_equals_geonames_dbpedia.rq: geof:sfEquals of Jena 5.4.0 tests the pattern
+# TFFFTFFFT, which needs two boundaries that meet. A point has no boundary, so two equal points
+# never match. This pattern is topological equality for all geometries.
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+SELECT (COUNT(*) AS ?n) WHERE {
+  ?s1 <http://www.geonames.org/ontology#asWKT> ?o1 .
+  ?s2 <http://dbpedia.org/property/asWKT> ?o2 .
+  FILTER(geof:relate(?o1, ?o2, "T*F**FFF*"))
+}

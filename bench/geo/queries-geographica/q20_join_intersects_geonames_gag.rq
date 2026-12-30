@@ -1,0 +1,9 @@
+# Geographica micro joins, "QUERY 20 - Intersects_GeoNames_GAG" (micro_joins.lst,
+# geographica2.di.uoa.gr).
+# Changed from upstream (bench/geo/README.md): no GRAPH wrapper, a count instead of the rows.
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+SELECT (COUNT(*) AS ?n) WHERE {
+  ?s1 <http://www.geonames.org/ontology#asWKT> ?o1 .
+  ?s2 <http://geo.linkedopendata.gr/gag/ontology/asWKT> ?o2 .
+  FILTER(geof:sfIntersects(?o1, ?o2))
+}
