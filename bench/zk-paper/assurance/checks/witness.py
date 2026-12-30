@@ -117,7 +117,7 @@ def sweep():
         _, t = load(case)
         yield mutate(case, "capacity", "table capacity", (["t0", "len"], len(t["t0"]["rows"]) + 1))
     _, t = load("ask")
-    yield mutate("ask", "source-backward", "scan extra binding", (["source_0", 1], 0))
+    yield mutate("ask", "source-backward", "scan first payload", (["source_0", 1], 0))
     yield mutate("ask", "wrong-live-target", SCAN, (["target_0", 1], 0))
     yield mutate("ask", "order", "table order", (["t0", "rows"], t["t0"]["rows"][::-1]))
     _, t = load("pair")

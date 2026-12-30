@@ -9,7 +9,7 @@ from answers import EMPTY, ZERO
 from common import WORK, read, sha, words
 from common import record as journal
 
-from .validate import FIX, eq, public_types, require
+from .validate import FIX, eq, public_types, require, table_of
 
 CELL = list(EMPTY)
 SCAN = "scan completeness or capacity"
@@ -58,6 +58,10 @@ def active(table):
     return table["rows"][: table["len"]]
 
 
+def shown(p, t, i):
+    return active(t[f"t{table_of(p['nodes'], i)}"])
+
+
 def table(values, width, r):
     width = max(1, width)
     values = [x + [EMPTY] * (width - len(x)) for x in values]
@@ -69,7 +73,7 @@ def table(values, width, r):
 
 
 def release(p, t):
-    vals = active(t["t" + str(p["result"])])
+    vals = shown(p, t, p["result"])
     if p["form"] == "Ask":
         return bool(vals)
     # Only IRI projection in this subset.
@@ -95,7 +99,7 @@ def relation(p, t, i):
     vs = n["vars"]
 
     def bindings(j):
-        return [dict(zip(p["nodes"][j]["vars"], row)) for row in active(t[f"t{j}"])]
+        return [dict(zip(p["nodes"][j]["vars"], row)) for row in shown(p, t, j)]
 
     pars = t["parameters"]
     if kind == "scan":
@@ -136,7 +140,7 @@ def relation(p, t, i):
 def join_pairs(p, t, i):
     # Row r names its pair of input rows in slot r, and an unused slot holds zeros.
     n = p["nodes"][i]
-    a, b = ([dict(zip(p["nodes"][j]["vars"], row)) for row in active(t[f"t{j}"])] for j in n["op"][1:])
+    a, b = ([dict(zip(p["nodes"][j]["vars"], row)) for row in shown(p, t, j)] for j in n["op"][1:])
     pairs = [
         (key([(y | x)[v] for v in n["vars"]]), [j, k])
         for j, x in enumerate(a)
@@ -155,7 +159,8 @@ def model(p, t, replace=None):
             vals = replace[1]
         elif n["op"][0] == "join":
             calc[f"closed_pairs_{i}"] = join_pairs(p, calc, i)
-        calc[f"t{i}"] = table(vals, len(n["vars"]), n["capacity"])
+        if table_of(p["nodes"], i) == i:
+            calc[f"t{i}"] = table(vals, len(n["vars"]), n["capacity"])
     calc["result"] = release(p, calc)
     return calc
 
@@ -199,8 +204,10 @@ def load(case):
     if p["mode"] == "Operator":
         eq(t["credentials"][0][: t["counts"][0]], p["cells"], "supplied cells")
     expected = model(p, t)
+    eq(t.keys(), expected.keys(), "input tables")
     for i in range(len(p["nodes"])):
-        eq(t[f"t{i}"], expected[f"t{i}"], f"{case} t{i}")
+        if table_of(p["nodes"], i) == i:
+            eq(t[f"t{i}"], expected[f"t{i}"], f"{case} t{i}")
         if p["nodes"][i]["op"][0] == "join":
             eq(t[f"closed_pairs_{i}"], expected[f"closed_pairs_{i}"], f"{case} join pairs {i}")
     eq(t["result"], expected["result"], case + " public answer")
@@ -236,7 +243,7 @@ def wrong(p, t, i, action):
         require(not vals, "expected empty")
         vals.append([EMPTY] * len(node["vars"]))
     elif action == "include":
-        vals = active(t["t" + str(node["op"][1])])
+        vals = shown(p, t, node["op"][1])
     else:
         raise ValueError(action)
     alt = model(p, t, (i, vals))
@@ -277,7 +284,6 @@ RELEASES = [
     ("multiplicity", 2, "duplicate", LENGTH),
     ("pair", 0, "duplicate", "scan distinct bindings"),
     ("absence", 1, "omit", SCAN),
-    ("signed", 1, "omit", LENGTH),
     ("signed_absence", 1, "omit", SCAN),
     ("signed_join", 2, "duplicate", LENGTH),
     ("signed_filter", 1, "include", LENGTH),
@@ -291,7 +297,6 @@ RELEASES = [
     ("absence", 2, "include", LENGTH),
     ("filtered", 1, "include", LENGTH),
     ("single", 0, "omit", SCAN),
-    ("ask", 1, "clear", LENGTH),
     ("ground", 0, "omit", SCAN),
 ]
 

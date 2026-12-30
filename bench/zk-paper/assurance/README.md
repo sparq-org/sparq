@@ -154,9 +154,9 @@ assertion about the request digest. Proof verification refuses a changed one,
 as `every_public_word_is_bound_by_the_proof` in
 `crates/sparq-zk-acir/tests/direct.rs` checks for every public input.
 
-The full run checks 21 recomputed releases and 97 private perturbations,
+The full run checks 19 recomputed releases and 97 private perturbations,
 including permitted changes to unused indices. It deletes and conditionally
-weakens each of nine scan and join assertions. Each edit must preserve the
+weakens each of nine scan and join conditions. Each edit must preserve the
 honest input. A control distinguishes the edit when its previously rejected
 assignment executes. Two different vectors exercise the same scan site, so
 the 20 comparisons cover 18 unique edits. A tool failure never counts as an

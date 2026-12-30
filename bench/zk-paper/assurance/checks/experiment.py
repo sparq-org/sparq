@@ -86,6 +86,6 @@ def run(args):
             v for v in private if v[1] in ("single-private-payload", "single-private-free-target")
         )
     traces.campaign(runner, "statement", traces.statement_controls(), 1)
-    traces.campaign(runner, "releases", releases, 2 if args.smoke else 21)
+    traces.campaign(runner, "releases", releases, 2 if args.smoke else 19)
     traces.campaign(runner, "witness", private, 2 if args.smoke else 97)
     mutations.main(runner, args.smoke)

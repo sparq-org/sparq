@@ -9,17 +9,21 @@ from .witness import join_map_cases, payload_cases
 # Anchor edits to unique assertion text, never to a line number.
 SCAN = "ops_core.nr"
 JOIN = "ops_closed_join.nr"
-ORDER = "!active|!same_row(out.rows[r-1],out.rows[r])|(previous<current)"
+SHOWN = "shown[i] == matches[i]"
+COUNT = "out as Field == count"
+PRESENT = "present[r] == active"
+# A repeated pair is refused by the range of the gap, which this condition switches on.
+ORDER = "(r < out.len) & same_row(out.rows[r - 1], out.rows[r])"
 SITES = [
-    (SCAN, "!matches|same_row(row,out.rows[r])", "join-t0-omit", 1),
+    (SCAN, "expected[i] == matches[i] * identity(projected[i][v])[f]", "join-t0-omit", 1),
     (SCAN, "(r>=out.len)|!same_row(out.rows[r],out.rows[r-1])", "pair-t0-duplicate", 2),
-    (SCAN, "!live | (matched[i] & same_row(row, out.rows[r]))", "empty-t0-extra", 1),
-    (SCAN, "!live|crate::table::equal_row(row,out.rows[r])", "single-private-payload", 1),
-    (SCAN, "!matches|(target[i]<out.len)", "single-t0-omit", 0),
-    (SCAN, "!matches|(target[i]<out.len)", "ground-t0-omit", 0),
-    (JOIN, "out.len==count", "multiplicity-t2-omit", 1),
-    (JOIN, "!active|valid", "multiplicity-private-pair-padding-row", 2),
-    (JOIN, "!active | equal_row(row, out.rows[r])", "pair-private-payload", 1),
+    (SCAN, "found[r] == live[r]", "empty-t0-extra", 1),
+    (SCAN, "cells[r] == packed(out.rows[r][v])[f]", "single-private-payload", 1),
+    (SCAN, SHOWN, "single-t0-omit", 0),
+    (SCAN, SHOWN, "ground-t0-omit", 0),
+    (JOIN, COUNT, "multiplicity-t2-omit", 1),
+    (JOIN, PRESENT, "multiplicity-private-pair-padding-row", 2),
+    (JOIN, "cells[r] == packed(out.rows[r][v])", "pair-private-payload", 1),
     (JOIN, ORDER, "multiplicity-private-pair-repeat", 2),
 ]
 
@@ -29,15 +33,21 @@ def edits(sources, smoke):
         if smoke and vector != "ground-t0-omit":
             continue
         src = sources[file]
-        start = "assert(" + cond + ","
+        # The length is a parameter of its own in one of the functions.
+        length = "out" if cond in (COUNT, PRESENT) else "out.len"
+        if cond == ORDER:
+            start, end = "let equal = " + cond, ";"
+            changed = "let equal = false;", start + f" & ({length} != {size});"
+        else:
+            start, end = "assert(" + cond + ",", ");"
+            changed = "", None
         eq(src.count(start), 1, "assertion site")
         index = src.index(start)
         line = src.count("\n", 0, index) + 1
-        before = src[index : src.index(");", index) + 2]
-        for mode, after in [
-            ("delete", ""),
-            ("conditional", before.replace(cond, f"({cond}) | (out.len=={size})")),
-        ]:
+        before = src[index : src.index(end, index) + len(end)]
+        deleted, conditional = changed
+        conditional = conditional or before.replace(cond, f"({cond}) | ({length}=={size})")
+        for mode, after in [("delete", deleted), ("conditional", conditional)]:
             name = f"{vector}-{mode}"
             yield (
                 {

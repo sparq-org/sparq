@@ -230,6 +230,14 @@ def public_types(p):
     return types
 
 
+def table_of(nodes, i):
+    """The node whose table this one shares."""
+    kind, *args = nodes[i]["op"]
+    if kind == "project" and nodes[i]["vars"] == nodes[args[0]]["vars"]:
+        return table_of(nodes, args[0])
+    return i
+
+
 def obligations(p):
     # Interpret the plan over table identifiers and schema maps. Every statement
     # must discharge exactly one obligation, in dependency order.
@@ -380,7 +388,10 @@ def obligations(p):
         # A schema without variables still occupies one phantom unbound column.
         phys = max(1, width)
         t = f"t{i}"
-        private(t, f"Table<{r},{phys}>")
+        # A projection to every column of its input shares the input's table.
+        shared = table_of(nodes, i) != i
+        if not shared:
+            private(t, f"Table<{r},{phys}>")
 
         def schema(j, i=i):
             require(0 <= j < i, "backward edge")
@@ -412,12 +423,20 @@ def obligations(p):
             a, b = args
             eq(set(variables), set(schema(a)) | set(schema(b)), "join schema")
             check(
-                "core::ops_closed_join::join", f"t{a}", f"t{b}",
-                columns(a, variables), columns(b, variables), f"closed_pairs_{i}", t,
+                "core::ops_closed_join::join_bound",
+                f"t{a}",
+                f"t{b}",
+                columns(a, variables),
+                columns(b, variables),
+                f"closed_pairs_{i}",
+                t,
             )
         elif kind == "project":
             (a,) = args
-            check(core + "project", f"t{a}", columns(a, variables), t)
+            if shared:
+                checks.append((t, f"t{table_of(nodes, a)}"))
+            else:
+                check(core + "project", f"t{a}", columns(a, variables), t)
         elif kind == "values":
             (values,) = args
             require(all(len(row) == width for row in values), "VALUES width")
@@ -433,7 +452,7 @@ def obligations(p):
                 b = pred[1][1]
                 pos, neg = f"closed_predicate_{i}_1", f"closed_predicate_{i}_0"
                 check(
-                    "core::ops_closed_negation::semi_join",
+                    "core::ops_closed_negation::semi_join_bound",
                     f"t{a}",
                     f"t{b}",
                     columns(b, variables),
@@ -506,7 +525,7 @@ def validate(source, p):
 
 def controls():
     yield "join", "missing-call", "    ops_core::check_bound(t2, bounds[2]);", ""
-    yield "join", "swap-inputs", "join(t0, t1,", "join(t1, t0,"
+    yield "join", "swap-inputs", "join_bound(t0, t1,", "join_bound(t1, t0,"
     yield "join", "column", "[0, 1, 2], [0, 2, 1]", "[0, 1, 2], [0, 1, 2]"
     yield "join", "parameter", "parameters[1]", "parameters[0]"
     yield "join", "project", "project(t2, [0]", "project(t2, [1]"
