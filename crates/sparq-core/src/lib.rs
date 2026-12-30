@@ -1862,6 +1862,14 @@ impl Graph {
         self.named_index.positions(&self.named, name).map(|p| p.first)
     }
 
+    /// Every position of the exact name term in [`named`](Self::named), in order. Only
+    /// [`add_named`](Self::add_named) can give several graphs the same name. The notes of
+    /// [`named_graph_index`](Self::named_graph_index) apply here too.
+    pub fn named_graph_positions(&self, name: &Term) -> impl Iterator<Item = usize> + '_ {
+        let found = self.named_index.positions(&self.named, name);
+        found.into_iter().flat_map(|p| std::iter::once(p.first).chain(p.duplicates.iter().copied()))
+    }
+
     /// The named graphs, in their (positional) order: each a self-contained graph (read
     /// through [`NamedGraph`]'s `Deref`), keyed by its name term. A store's named graph opens
     /// its slot the first time it is read (and panics when that fails: see

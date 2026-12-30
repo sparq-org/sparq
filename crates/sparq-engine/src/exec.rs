@@ -666,6 +666,12 @@ mod restrict;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod restrict_tests;
 #[cfg(not(target_arch = "wasm32"))]
+mod graph_keys;
+#[cfg(not(target_arch = "wasm32"))]
+use graph_keys::GraphKeys;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod graph_keys_tests;
+#[cfg(not(target_arch = "wasm32"))]
 mod in_list;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod in_list_tests;

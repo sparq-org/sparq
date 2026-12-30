@@ -7,7 +7,7 @@
 //! Everything else keeps the substitution path in `compiled.rs`.
 
 use super::*;
-use crate::algebra_walk::{all_expr, Visitor};
+use crate::algebra_walk::{all_expr, all_pattern, Visitor};
 
 #[cfg(test)]
 thread_local! {
@@ -240,11 +240,12 @@ fn matches(
         }
     });
     let mut inner_local = local.nested();
+    let known = with_own_terms(local, &mut inner_local, outer, &plan.core)?;
     let inner = restrict::eval_restricted(
         graph,
         &mut inner_local,
         &plan.core,
-        outer,
+        known.as_ref().unwrap_or(outer),
         (!needed.is_empty()).then_some(&needed),
     )?;
     budget::check(inner.rows.len())?;
@@ -252,6 +253,33 @@ fn matches(
         return Ok(Some(vec![false; outer.rows.len()]));
     }
     pair(graph, local, outer, &inner, &plan.conditions)
+}
+
+/// `outer` with its computed terms as IDs of `inner_local`, if a GRAPH in `p`
+/// could look those terms up. Every other pattern only needs stored terms.
+fn with_own_terms(
+    local: &LocalVocab,
+    inner_local: &mut LocalVocab,
+    outer: &Bindings,
+    p: &GraphPattern,
+) -> Result<Option<Bindings>, String> {
+    struct NoGraph;
+    impl Visitor for NoGraph {
+        fn pattern(&mut self, p: &GraphPattern) -> bool {
+            !matches!(p, GraphPattern::Graph { .. })
+        }
+    }
+    if all_pattern(p, &mut NoGraph) || !outer.rows.iter().flatten().any(|&id| is_local(id)) {
+        return Ok(None);
+    }
+    let mut rows = outer.rows.clone();
+    for (i, id) in rows.iter_mut().flatten().enumerate() {
+        graph_keys::poll(i)?;
+        if is_local(*id) {
+            *id = inner_local.intern(local.term(*id).clone());
+        }
+    }
+    Ok(Some(Bindings::unsorted(outer.vars.clone(), rows)))
 }
 
 /// An outer cell as an ID of the active graph. A computed term that the graph

@@ -123,7 +123,8 @@ residue as it opens; otherwise `compact` or `vacuum` removes it.
 Exact lookups use an in-memory side index;
 `graph.named_graph_index(&name)` returns the first matching Vec position for
 `apply_delta_to_named`. Positions can change after removal and are not durable slot IDs.
-Duplicate names retain their original order and resolve to the first member. Use `add_named`, `extend_named`, `set_named`,
+Duplicate names retain their original order and resolve to the first member;
+`graph.named_graph_positions(&name)` returns the positions of all members with that name. Use `add_named`, `extend_named`, `set_named`,
 `remove_named`, `retain_named`, and `take_named` for in-memory members; these
 return `Result` and keep both exact-name and prefix indexes current. Store-backed
 members cannot be replaced, extracted, or shifted through those methods. A directory-backed

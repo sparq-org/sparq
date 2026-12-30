@@ -95,6 +95,8 @@ pub(super) const SEEDS: &[&str] = &[
     "SELECT ?a (COUNT(*) AS ?n) { ?x :p1 ?a } GROUP BY ?a HAVING(COUNT(*) > 1)",
     // `?b` is another variable outside of this one.
     "SELECT ?a { ?a :p1 ?b }",
+    "GRAPH :g0 { ?a :p1 ?x }",
+    "GRAPH ?g { ?a :p1 ?x OPTIONAL { ?x :p2 ?y } }",
 ];
 
 /// Operands that are evaluated on their own.
@@ -118,7 +120,7 @@ const WHOLE: &[&str] = &[
     // No key, or none that every solution has.
     "?x :p1 ?y",
     "VALUES ?a { :n1 :n2 }",
-    "GRAPH :g0 { ?a :p1 ?x }",
+    "GRAPH :g0 { ?x :p1 ?y }",
 ];
 
 /// `#` is the operand. Each has a small side with the keys `?a` and `?b`.

@@ -56,6 +56,10 @@ fn assert_state(graph: &Graph, expected: &Model) {
             .named()
             .iter()
             .position(|(candidate, _)| *candidate == n);
+        let all = graph.named().iter().enumerate();
+        assert!(graph
+            .named_graph_positions(&n)
+            .eq(all.filter(|(_, (name, _))| *name == n).map(|(i, _)| i)));
         assert_eq!(
             graph.named_graph_index(&n),
             oracle,

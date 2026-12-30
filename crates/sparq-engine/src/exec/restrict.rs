@@ -95,7 +95,7 @@ fn recording() -> bool {
 /// [`eval_restricted`], or `None` if no part of `p` should start from the keys.
 /// `most` limits the rows of `outer` that are read to find the keys, for each
 /// triple that a plan without them would read.
-fn try_restricted(
+pub(super) fn try_restricted(
     graph: &Graph,
     local: &mut LocalVocab,
     p: &GraphPattern,
@@ -177,6 +177,7 @@ fn restricted(
             let r = r.map_or_else(|| eval_graph_pattern(graph, local, right), Ok)?;
             return Ok(Some(union_bindings(l, r)));
         }
+        G::Graph { name, inner } => return graph_keys::eval_known(graph, local, name, inner, outer, most),
         G::Filter { inner, .. }
         | G::LeftJoin { left: inner, .. }
         | G::Minus { left: inner, .. }

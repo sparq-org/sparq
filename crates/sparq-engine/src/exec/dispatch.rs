@@ -2391,7 +2391,7 @@ pub(super) fn eval_graph_named(
     name: &NamedNodePattern,
     inner: &GraphPattern,
 ) -> Result<Bindings, String> {
-    eval_graph_named_pref(graph, local, name, inner, None)
+    eval_graph_named_pref(graph, local, name, inner, Visit::All)
 }
 
 /// (sq-zz8z, gh-51) Extracts a SOUND graph-IRI prefix from a FILTER expression scoping
@@ -2435,20 +2435,31 @@ pub(super) fn recognise_graph_prefix(expr: &Expression, gv: &Variable) -> Option
     }
 }
 
+/// What is known about the solutions of a `GRAPH` pattern before it runs.
+#[derive(Clone, Copy)]
+pub(super) enum Visit<'a> {
+    All,
+    /// The graph variable has an IRI with this prefix.
+    Prefix(&'a str),
+    /// Every solution that matters is compatible with one of these keys.
+    #[cfg(not(target_arch = "wasm32"))]
+    Keys(&'a GraphKeys<'a>),
+}
+
 /// (sq-zz8z, gh-51) `eval_graph_named` with an optional graph-IRI PREFIX restriction
-/// for the `GRAPH ?g` (variable) case: when `Some(prefix)`, only named graphs whose `STR(?g)`
+/// for the `GRAPH ?g` (variable) case: with [`Visit::Prefix`], only named graphs whose `STR(?g)`
 /// starts with `prefix` are enumerated — via the sorted prefix index's RANGE SCAN
 /// ([`Graph::for_named_graphs_with_prefix`]) rather than a full O(graphs) scan. This is purely an
 /// enumeration restriction equivalent to a `FILTER(STRSTARTS(STR(?g), prefix))` applied to the
 /// result (the caller's residual filter, if any, still runs and is then a no-op on the same rows),
 /// so results are IDENTICAL to the unindexed path; the prefix only shrinks how many graphs are
-/// visited. `None` (and the concrete-IRI case) keeps the original full enumeration.
+/// visited. [`Visit::All`] (and the concrete-IRI case) keeps the original full enumeration.
 pub(super) fn eval_graph_named_pref(
     graph: &Graph,
     local: &mut LocalVocab,
     name: &NamedNodePattern,
     inner: &GraphPattern,
-    prefix: Option<&str>,
+    visit: Visit<'_>,
 ) -> Result<Bindings, String> {
     fn eval_translated(
         graph: &Graph,
@@ -2456,6 +2467,8 @@ pub(super) fn eval_graph_named_pref(
         sub: &Graph,
         #[cfg(feature = "zk")] gname: &Term,
         inner: &GraphPattern,
+        _visit: Visit<'_>,
+        _rows: Option<&[usize]>,
     ) -> Result<Bindings, String> {
         // Inside GRAPH the evaluation graph IS the named sub-graph: suspend a
         // view's empty-default short-circuit for the inner pattern (L1 view).
@@ -2473,7 +2486,16 @@ pub(super) fn eval_graph_named_pref(
             substitute_nested_exists: local.substitute_nested_exists,
             ..local.nested()
         };
-        let b = eval_graph_pattern(sub, &mut sub_local, inner)?;
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        graph_keys::VISITED.set(graph_keys::VISITED.get() + 1);
+        #[cfg(not(target_arch = "wasm32"))]
+        let known = match _visit {
+            Visit::Keys(keys) => keys.operand(graph, local, sub, &mut sub_local, inner, _rows)?,
+            _ => None,
+        };
+        #[cfg(target_arch = "wasm32")]
+        let known = None;
+        let b = known.map_or_else(|| eval_graph_pattern(sub, &mut sub_local, inner), Ok)?;
         let rows: Vec<Row> = b
             .rows
             .iter()
@@ -2503,6 +2525,8 @@ pub(super) fn eval_graph_named_pref(
                     #[cfg(feature = "zk")]
                     &target,
                     inner,
+                    visit,
+                    None,
                 ),
                 // The named graph is absent → ZERO solutions (even for `GRAPH <g> {}`,
                 // which must NOT yield the unit row), but with `inner`'s variable
@@ -2531,7 +2555,8 @@ pub(super) fn eval_graph_named_pref(
             // `None`-branch insert order, so projected results are unchanged.
             let mut out_vars: Option<Vec<Variable>> = None;
             let mut out_rows: Vec<Row> = Vec::new();
-            let mut per_graph = |graph: &Graph, local: &mut LocalVocab, gname: &Term, sub: &Graph| -> Result<(), String> {
+            // `rows` are those of the known keys that belong to the graph, if any keys are known.
+            let mut per_graph = |graph: &Graph, local: &mut LocalVocab, gname: &Term, sub: &Graph, rows: Option<&[usize]>| -> Result<(), String> {
                 // zk-trace: each iteration of `GRAPH ?g` tags the enclosed scans/filters with the
                 // iteration's named graph — the scope is installed INSIDE eval_translated (one
                 // place), so the operator boundary stream is not double-nested.
@@ -2542,6 +2567,8 @@ pub(super) fn eval_graph_named_pref(
                     #[cfg(feature = "zk")]
                     gname,
                     inner,
+                    visit,
+                    rows,
                 )?;
                 let gid = value_to_id(graph, local, &Value::Term(gname.clone()));
                 // Resolve this graph's columns into the shared `?g`-first schema, set on the first
@@ -2607,15 +2634,28 @@ pub(super) fn eval_graph_named_pref(
             let captured = local.correlation.get(v).filter(|_| local.substitute_exists_domains);
             if let Some(target) = captured.cloned() {
                 if let Some(sub) = view::named_graph(dataset, &target)? {
-                    per_graph(graph, local, &target, sub)?;
+                    per_graph(graph, local, &target, sub, None)?;
                 }
                 let vars = out_vars.unwrap_or_else(|| vec![v.clone()]);
                 return Ok(Bindings::unsorted(vars, out_rows));
             }
-            match prefix {
+            match visit {
+                #[cfg(not(target_arch = "wasm32"))]
+                Visit::Keys(GraphKeys { graphs: Some(graphs), .. }) => {
+                    let named = dataset.named();
+                    let visible = |i: &usize| view::allows(&named[*i].0);
+                    // Unopened graphs open together first, as below.
+                    for (i, _) in graphs.iter().filter(|(i, _)| !named[*i].1.is_open() && visible(i)) {
+                        view::open(&named[*i].1)?;
+                    }
+                    for (i, rows) in graphs.iter().filter(|(i, _)| visible(i)) {
+                        let (gname, sub) = &named[*i];
+                        per_graph(graph, local, gname, view::open(sub)?, Some(rows))?;
+                    }
+                }
                 // Indexed range scan over only the prefix-matching graphs (O(log G + matches)).
                 // The view-visibility (L1) check stays — a non-visible graph is still skipped.
-                Some(pref) => {
+                Visit::Prefix(pref) => {
                     let mut failed: Result<(), String> = Ok(());
                     // Unopened matches open together first, as below, and only they.
                     dataset.for_named_graphs_with_prefix(pref, |gname, sub| {
@@ -2626,13 +2666,13 @@ pub(super) fn eval_graph_named_pref(
                     dataset.for_named_graphs_with_prefix(pref, |gname, sub| {
                         if failed.is_ok() && view::allows(gname) {
                             failed =
-                                view::open(sub).and_then(|sub| per_graph(graph, local, gname, sub));
+                                view::open(sub).and_then(|sub| per_graph(graph, local, gname, sub, None));
                         }
                     });
                     failed?;
                 }
                 // Full enumeration (no prefix restriction).
-                None => {
+                _ => {
                     // Unopened graphs open together first: they outlive this query, and opened
                     // one by one below they would be scattered between its short-lived rows.
                     for (gname, sub) in dataset.named() {
@@ -2644,7 +2684,7 @@ pub(super) fn eval_graph_named_pref(
                         if !view::allows(gname) {
                             continue; // not visible under the installed dataset view (L1)
                         }
-                        per_graph(graph, local, gname, view::open(sub)?)?;
+                        per_graph(graph, local, gname, view::open(sub)?, None)?;
                     }
                 }
             }
@@ -2845,7 +2885,7 @@ pub(super) fn eval_pattern_to(
                         local,
                         &NamedNodePattern::Variable(gv.clone()),
                         ginner,
-                        Some(&prefix),
+                        Visit::Prefix(&prefix),
                     )?;
                     // (sq-7d3dj.30.11) Install the static non-literal column set for the
                     // id-level FILTER fast path, scoped to this one dispatch.
@@ -2912,6 +2952,12 @@ pub(super) fn eval_pattern_to(
                 && restrict::allowed(local)
                 && !budget::keep_ordinary_plan()
             {
+                let r = eval_graph_pattern(graph, local, right)?;
+                return restrict::join_operand(graph, local, r, left);
+            }
+            // Triples about the graphs often come last as well.
+            #[cfg(not(target_arch = "wasm32"))]
+            if graph_keys::comes_last(graph, local, left, right)? {
                 let r = eval_graph_pattern(graph, local, right)?;
                 return restrict::join_operand(graph, local, r, left);
             }
