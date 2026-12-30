@@ -94,7 +94,8 @@ response advertises its live port as `Alt-Svc: h3=":<port>"; ma=86400`; no heade
 > bind** (e.g. `0.0.0.0`) unless you set `--allow-remote` (env `SPARQ_ALLOW_REMOTE=1`) OR the
 > whole surface is authenticated (`--auth-token` AND `--auth-token-read`) — a write-token
 > alone still leaves reads open. Deliver the token over TLS (terminate it at a proxy). For
-> real per-user authz, front it with a reverse proxy / API gateway (or `sparq-solid`). SPARQL
+> several callers with their own rights use `--access` (the `access` feature: API keys, OpenID
+> providers, roles, graphs; see "Access rules"), or a reverse proxy / API gateway. SPARQL
 > `SERVICE` federation is OFF
 > in the default build (the `service` cargo feature is off); a `SERVICE` clause then
 > errors at execution. Build with `--features service` to enable it — and even then the
@@ -1763,6 +1764,8 @@ env overrides the default.
 | `--slow-query-ring N` | `SPARQ_SLOW_QUERY_RING` | `32` | how many the slow-query log retains, slowest first (clamped to 1 to 1024) |
 | `--auth-token TOKEN` | `SPARQ_AUTH_TOKEN` | off (no auth) | require `Authorization: Bearer TOKEN` on every WRITE (SPARQL Update + GSP PUT/POST/DELETE) → `401` + `WWW-Authenticate: Bearer` otherwise; constant-time compared (QLever's `-a`) |
 | `--auth-token-read` | `SPARQ_AUTH_TOKEN_READ` | off | ALSO gate reads with the same token (only meaningful with a token set) |
+| `--access FILE` | `SPARQ_ACCESS` | off | (feature `access`) API keys, OpenID providers, roles and their graphs, instead of `--auth-token`; see "Access rules" |
+| `--new-access-key` | — | — | (feature `access`) print a new API key and its hash, then exit |
 | `--allow-remote` | `SPARQ_ALLOW_REMOTE` | off | opt in to a non-loopback bind; without it a non-loopback `--addr` is **refused** unless the surface is fully authenticated (`--auth-token` AND `--auth-token-read`), with it it warns and proceeds |
 | `--service-allow HOST[:PORT]\|*.SUFFIX[:PORT]` (repeatable) | `SPARQ_SERVICE_ALLOW` (comma/ws-sep) | empty = **deny ALL SERVICE** | (feature `service`) allowlist a SERVICE egress host (exact or `*.suffix` wildcard); a `:PORT` makes it **port-scoped** — that host on THAT port only (else every port) (`sq-a7jw4`); CLI + file + env are all merged (combined additively) |
 | `--service-allow-file PATH` | — | — | (feature `service`) load allowlist entries, one per line (`#` comments + blanks ignored) |
@@ -1924,6 +1927,85 @@ posture, the body limit, the SERVICE allowlist, or the row caps (an allowlisted 
 needs the token to write). Library callers set `ServerConfig.cors_allow: CorsAllowlist`
 (re-exported at the crate root).
 
+### Access rules — API keys, OpenID providers, roles and graphs (`access` feature, default OFF)
+
+`--access FILE` (env `SPARQ_ACCESS`) replaces the one shared `--auth-token` with several callers
+who may do different things. Build with `--features access` for API keys, or
+`--features access-openid` to also accept the tokens of an OpenID provider such as Keycloak
+(the crates.io package has only `access`). The file is JSON, read once at startup. An unknown
+field, an unknown role or a malformed key is a startup error, and so is `--auth-token` beside it.
+
+```json
+{
+  "roles": [
+    { "name": "reader", "may": "read" },
+    { "name": "news-editor", "may": "write", "graphs": ["http://example.org/news"] },
+    { "name": "operator", "may": "admin" }
+  ],
+  "everyone": [],
+  "keys": [
+    { "name": "nightly-import", "sha256": "<64 hex digits>", "roles": ["news-editor"], "expires": "2027-06-30" }
+  ],
+  "openid": [
+    {
+      "issuer": "https://login.example.org/realms/main",
+      "audience": "sparq",
+      "claim": ["realm_access", "roles"],
+      "grant": [
+        { "value": "kb-operators", "roles": ["operator"] },
+        { "roles": ["reader"] }
+      ]
+    }
+  ]
+}
+```
+
+- **Roles.** `may` is `read`, `write` (which includes reading) or `admin` (which includes both, the
+  `/admin/*` and `/queries` routes, and everything else). `graphs` limits `read` and `write` to the
+  named graphs it lists; `"default"` is the default graph. Without `graphs` a role covers all of
+  them. A caller with several roles may do what any of them allows. `everyone` lists the roles of a
+  caller without a credential, and signed-in callers have them too. It can't hold `admin`.
+- **API keys.** `sparq-server --new-access-key` prints a random key and its SHA-256. Give the key
+  to its user and put only the hash into the file. Clients send `Authorization: Bearer <key>`, and
+  a browser's WebSocket the subprotocol `bearer.<key>`. A key of fewer than 32 characters is never
+  accepted. A key ends when the day in `expires` begins (UTC).
+- **OpenID.** The server accepts a JWT signed by the provider (ES256, RS256 or EdDSA) with exactly
+  this `iss`, the `audience` in `aud`, a `sub`, and valid `iat`, `exp` and `nbf`. `claim` names the
+  claim with the caller's groups or roles, or the path to it: a list, or one string with spaces.
+  Each `grant` whose `value` is there adds its roles, one without a `value` always does. Tokens
+  bound to a key (`cnf`) are refused, because their proof is not checked. The keys come from the
+  provider's `/.well-known/openid-configuration` over HTTPS at a public address. They are fetched
+  again after an hour, or when a token names a new key (at most once a minute), and count for a day
+  if the provider can't be reached. For a provider in a private network, or without network access,
+  give its key set as `"jwks_file": "keys.json"` (a path relative to the rules file).
+  `"insecure_fetch": true` allows plain HTTP and private addresses, for tests only.
+- **Answers.** `401` for no credential or one that is not valid, also where `everyone` may read;
+  `403` with `WWW-Authenticate: Bearer error="insufficient_scope"` for a caller whose roles don't
+  allow it; `503` while the keys of the token's provider can't be fetched. For a graph out of reach
+  the answer is the same whether or not it exists.
+- **Queries of a caller limited to some graphs** see a store with only these graphs: `GRAPH ?g`,
+  `FROM`, `COUNT` and `DESCRIBE` behave as if the others did not exist. `EXPLAIN` is refused.
+- **Updates of such a caller** see the same graphs in `WHERE`. An update that would change a graph
+  out of reach is refused as a whole, also if only its data says which graph that is. `CLEAR ALL`,
+  `DROP NAMED` and the like need a role for every graph, and so does a `POST` to the Graph Store
+  without a graph.
+- **Other routes** (`/subscriptions`, `/metrics`, `/facets`, `/templates` and so on) work on the
+  whole store and need a role that reads every graph. `/health` stays open.
+- **Bind posture.** The server binds a non-loopback address without `--allow-remote` only if
+  `everyone` is empty or its roles allow nothing.
+- **Audit.** Both audit logs record a caller as `token:key:<name>` or `token:openid:<fingerprint>`,
+  the same one for every token of a user.
+
+**What it does not do.** Changing the file needs a restart, so a key is revoked by a restart or by
+its `expires`. An open subscription continues after its credential ends. Keys and tokens travel in
+the clear without TLS. This is access control inside one server process: whoever can read the data
+directory, a backup or the traffic reads every graph. For rights per resource or person in Solid
+pods use [`access-control`](../access-control/SKILL.md) or
+[`solid-lws-server`](../solid-lws-server/SKILL.md).
+
+From Rust: `ServerConfig { access: Some(Arc::new(AccessRules::load(path)?)), .. }` with
+`sparq_server::access::AccessRules`; `access::new_key()` returns a key and its hash.
+
 ### Access audit log — opt-in per-query audit trail (`sq-0bxp`, CDMC CD-2)
 
 A **per-query access audit log** for compliance regimes that need a per-subject / per-query
@@ -2079,8 +2161,8 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   `--addr` (incl. `0.0.0.0`/`::`) unless `--allow-remote` / `SPARQ_ALLOW_REMOTE=1` OR the
   whole surface is authenticated (`--auth-token` AND `--auth-token-read`); even then it warns.
   A write-token alone still leaves reads open, so it does NOT by itself make a remote bind
-  safe. Deliver the token over TLS (terminate at a proxy). For per-user authz front it with a
-  reverse proxy / gateway (or `sparq-solid`). The token is authentication, NOT a resource
+  safe. Deliver the token over TLS (terminate at a proxy). For per-user authz use `--access`
+  (see "Access rules") or a reverse proxy / gateway. The token is authentication, NOT a resource
   cap: it is orthogonal to the DoS caps. No rate limit; `--max-results` / `--max-query-rows`
   are unlimited by default — set the four hardening caps (timeout, memory, decompression-ratio,
   SERVICE allowlist; see "Server hardening — the four DoS/SSRF limits") **plus** a gateway

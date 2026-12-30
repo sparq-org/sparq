@@ -133,12 +133,23 @@ pub fn requester_identity(presented_token: Option<&str>) -> String {
     }
 }
 
+/// The requester of the current request. A caller that the `--access` rules know is recorded as
+/// `token:` with its name there.
+fn requester(presented_token: Option<&str>) -> String {
+    #[cfg(feature = "access")]
+    if let Some(name) = crate::access::caller_name() {
+        return format!("token:{name}");
+    }
+    requester_identity(presented_token)
+}
+
 /// The access decision recorded in the `decision` field, with a reason on a denial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     /// The request passed the auth gate and was processed.
     Allowed,
-    /// The request was refused at the auth gate (401) — missing or invalid Bearer token.
+    /// The request was refused: at the auth gate (401) — missing or invalid Bearer token, or by
+    /// the `--access` rules (403).
     DeniedAuth,
 }
 
@@ -178,7 +189,7 @@ impl AuditRecord {
         Self {
             started: Instant::now(),
             op,
-            requester: requester_identity(presented_token),
+            requester: requester(presented_token),
             fingerprint: sparql
                 .map(query_fingerprint)
                 .unwrap_or_else(|| "-".to_string()),
@@ -186,7 +197,7 @@ impl AuditRecord {
     }
 
     /// Emits the audit event under [`AUDIT_TARGET`], deriving the decision + status from the
-    /// finished [`Response`]: a `401` is a denial (`denied`), anything else is `allowed`. The
+    /// finished [`Response`]: a `401` or `403` is a denial (`denied`), anything else is `allowed`. The
     /// HTTP status code is recorded as the outcome (`status`); for a successful SELECT the
     /// engine's row count is not cheaply available post-hoc, so the status class is the
     /// authoritative outcome field (an operator correlates the fingerprint with the request
@@ -194,7 +205,7 @@ impl AuditRecord {
     /// from the `debug` request log.
     pub fn emit(self, resp: &Response) {
         let status = resp.status();
-        let decision = if status == StatusCode::UNAUTHORIZED {
+        let decision = if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             Decision::DeniedAuth
         } else {
             Decision::Allowed
@@ -214,7 +225,10 @@ impl AuditRecord {
             op = self.op.as_str(),
             fingerprint = %self.fingerprint,
             decision = decision.as_str(),
-            reason = decision.reason(),
+            reason = match status {
+                StatusCode::FORBIDDEN => "auth: no role of the caller allows this",
+                _ => decision.reason(),
+            },
             status = status.as_u16(),
             rows = row_count,
             duration_us = self.started.elapsed().as_micros() as u64,

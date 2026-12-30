@@ -46,6 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `profile` of an `Accept: application/ld+json` range (`expanded`, `flattened`,
   `compacted`, `framed`). `--jsonld-document IRI PATH` gives the contexts and frames
   that a `Link` header may name; the server fetches none.
+- **sparq-server:** the opt-in feature `access` adds `--access FILE`, access rules for several
+  callers instead of the one `--auth-token`: API keys with an expiry day, and roles that read,
+  write or administer all graphs or only the ones they list. Other graphs look absent to a
+  query, and an update that would change one is refused. `access-openid` also accepts the
+  tokens of OpenID providers. `--new-access-key` makes a key. (#907)
 - **sparq-cli:** `dump` (feature `serialize-rdf`) takes `--frame`, `--jsonld-base` and
   `--rdf-direction`. The opt-in feature `remote-contexts` adds
   `--allow-remote-contexts HOSTS`.

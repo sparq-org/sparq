@@ -3,9 +3,10 @@
 //!
 //! Usage:
 //!   sparq-server --health-probe [--health-probe-addr 127.0.0.1:3030]
+//!   sparq-server --new-access-key
 //!   sparq-server [--addr 127.0.0.1:3030] [--allow-remote] [--format turtle]
 //!                [--persist DIR]
-//!                [--auth-token TOKEN] [--auth-token-read]
+//!                [--auth-token TOKEN] [--auth-token-read] [--access FILE]
 //!                [--query-timeout SECS] [--update-where-timeout SECS] [--max-body-bytes N] [--max-concurrent N]
 //!                [--max-stale-streams N] [--stale-stream-timeout SECS]
 //!                [--max-results N] [--max-query-rows N] [--max-decompress-ratio N]
@@ -60,6 +61,11 @@
 //! token from that header OR (for browsers, which cannot set headers on a WS handshake) a
 //! `Sec-WebSocket-Protocol: bearer.<token>` subprotocol. With no read token configured both
 //! are open (back-compatible).
+//!
+//! `--access FILE` (env `SPARQ_ACCESS`, `access` build feature) replaces that one shared token by
+//! API keys, tokens of OpenID providers (`access-openid`) and roles, which can be limited to some
+//! graphs. `--new-access-key` prints a new key and the hash that the file needs. See
+//! skills/http-server/SKILL.md.
 //!
 //! SECURITY (bind): `--addr` defaults to loopback (127.0.0.1:3030), reachable only from this
 //! host. A NON-loopback bind (e.g. `0.0.0.0`) is REFUSED unless `--allow-remote` (env
@@ -505,6 +511,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             // sq-zcby: ALSO gate reads with the same token (QLever-style; only
             // meaningful alongside --auth-token).
             "--auth-token-read" => config.auth_token_read = true,
+            #[cfg(feature = "access")]
+            "--access" => {
+                let path = args.next().ok_or("--access requires a file path")?;
+                let rules = sparq_server::access::AccessRules::load(path.as_ref())?;
+                config.access = Some(std::sync::Arc::new(rules));
+            }
+            #[cfg(feature = "access")]
+            "--new-access-key" => {
+                let (key, sha256) = sparq_server::access::new_key()?;
+                println!("key:    {key}\nsha256: {sha256}");
+                return Ok(());
+            }
             // sq-d3d8 (epic sq-3183): OPT-IN federation discovery descriptors —
             // serve a W3C VoID at /.well-known/void and a SPARQL Service Description for a
             // GET /sparql with no query. Off by default (env SPARQ_FEDERATION_DESCRIPTORS=1).
@@ -644,6 +662,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     ""
                 };
+                let access = if cfg!(feature = "access") {
+                    " [--access FILE]"
+                } else {
+                    ""
+                };
                 // sq-lsp7k.5.2: surface the OPT-IN facet-count endpoint flag.
                 let facets = if cfg!(feature = "facets") {
                     " [--facets]"
@@ -711,7 +734,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 eprintln!(
                     "usage: sparq-server [--addr HOST:PORT] [--allow-remote] [--persist DIR] \
-                     [--auth-token TOKEN] [--auth-token-read] [--format FMT] \
+                     [--auth-token TOKEN] [--auth-token-read]{access} [--format FMT] \
                      [--query-timeout SECS] [--update-where-timeout SECS] [--no-adaptive-commit] [--header-read-timeout SECS] \
                      [--max-body-bytes N] [--max-concurrent N] [--max-stale-streams N] [--stale-stream-timeout SECS] \
                      [--max-results N] [--max-query-rows N] [--max-query-bytes N] [--max-decompress-ratio N] \
@@ -719,7 +742,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                      [--max-subscriptions-per-conn N]{time_travel}{service}{jsonld}{facets}{complete}{brtpf}{shacl}{n3_patch}{terse}{templates}{backup}{change_stream} \
                      [--cors-allow-origin ORIGIN]... [--cors-allow-origin-file PATH] [--verbose] \
                      [--log-full-requests]{slow_query}{http3} [DATA_FILE]\n  \
-                     or: sparq-server --health-probe [--health-probe-addr HOST:PORT]\n\n  \
+                     or: sparq-server --health-probe [--health-probe-addr HOST:PORT]\n  \
+                     or: sparq-server --new-access-key (the `access` build feature)\n\n  \
                      HEALTH-PROBE: --health-probe (the container HEALTHCHECK) connects to an \
                      already-running server's /health on 127.0.0.1:3030 (override with \
                      --health-probe-addr or SPARQ_HEALTH_PROBE_ADDR) and exits 0 (healthy) / \
@@ -736,6 +760,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                      PUT/POST/DELETE) -> 401 + 'WWW-Authenticate: Bearer' otherwise \
                      (constant-time compared; QLever's -a). Add --auth-token-read (env \
                      SPARQ_AUTH_TOKEN_READ=1) to ALSO gate reads. Unset = no auth.\n  \
+                     ACCESS (the `access` build feature): --access FILE (env SPARQ_ACCESS) \
+                     reads API keys, OpenID providers, roles and their graphs from a JSON file, \
+                     instead of --auth-token. --new-access-key prints a new key and its hash.\n  \
                      SECURITY (bind): --addr defaults to loopback (127.0.0.1); a non-loopback \
                      bind (e.g. 0.0.0.0) is REFUSED unless --allow-remote (or \
                      SPARQ_ALLOW_REMOTE=1) is set OR the whole surface is authenticated \
@@ -778,6 +805,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             other => data_file = Some(other.to_string()),
         }
+    }
+
+    #[cfg(feature = "access")]
+    if config.access.is_some() && config.auth_token.is_some() {
+        return Err("--access and --auth-token cannot be combined: give the token a role as a key in the --access file".into());
     }
 
     // sq-oprna.6: TCP TLS is selected by a complete credential pair. Reject a lone
@@ -1122,7 +1154,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // gated surface is reported too. No token = silent (the bind posture already warns on a
     // non-loopback bind without auth).
     let auth = AuthPosture::from_config(&config);
+    #[cfg(feature = "access")]
+    if let Some(rules) = &config.access {
+        eprintln!("access rules: {rules}");
+    }
     match auth {
+        _ if config.auth_token.is_none() => {}
         AuthPosture::None => {}
         AuthPosture::WriteOnly => eprintln!(
             "auth: --auth-token set — WRITES require 'Authorization: Bearer <token>'; READS \
