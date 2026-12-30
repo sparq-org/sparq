@@ -1,15 +1,14 @@
 {
  "pr": 8033,
- "sha": "75214d500c51aeb01ec4d76f3339ba0a3bbde57b",
+ "sha": "85daf9375aa66a988f133cad7654f6887fd3dd06",
  "title": "fix(fedclient): never join blank nodes of two answers by label",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
  "joined": "2026-12-30T05:32:29.075242+00:00",
- "hold_from": "2026-12-30T17:08:54.986077+00:00",
+ "hold_from": "2026-12-30T17:29:45.506356+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
