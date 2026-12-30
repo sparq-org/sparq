@@ -814,6 +814,8 @@ fn fork_scoped(graph: &ActorGraph, names: &[oxrdf::Term], op: &str) -> Result<Gr
 #[cfg(test)]
 thread_local! {
     static NAMED_GRAPH_FORKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Commits applied to a directory-backed index.
+    static COMMITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Evaluate a whole request on a fork of the graphs it names, then apply its captured effects
@@ -861,6 +863,8 @@ fn commit_in(
         }
     };
     let changed = graph.blob_references.before(&graph.graph, &effects);
+    #[cfg(test)]
+    COMMITS.with(|count| count.set(count.get() + 1));
     #[cfg(test)]
     let result = match graph.apply_failure.take() {
         Some(error) => Err(error),
@@ -1164,7 +1168,8 @@ impl SparqClient for EmbeddedSparqClient {
         fields: super::history::TrashFields,
     ) -> Result<(), SparqError> {
         self.lifecycle.require_writer()?;
-        super::limits::refuse_marker_operands(&[Some(iri), parent, Some(member)])?;
+        let rules = fields.rules.as_deref();
+        super::limits::refuse_marker_operands(&[Some(iri), parent, Some(member), rules])?;
         let (iri, parent, member) = (
             iri.to_string(),
             parent.map(str::to_string),
@@ -1459,6 +1464,23 @@ impl SparqClient for EmbeddedSparqClient {
             })
         })
         .await
+    }
+
+    async fn delete_with_rules(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        rules: &str,
+    ) -> Result<(DeleteOutcome, Vec<String>), SparqError> {
+        self.lifecycle.require_writer()?;
+        super::limits::refuse_marker_operands(&[Some(iri), parent, Some(rules)])?;
+        let (iri, parent, rules) = (
+            iri.to_string(),
+            parent.map(str::to_string),
+            rules.to_string(),
+        );
+        self.dispatch(move |g| history_ops::delete_with_rules(g, &iri, parent.as_deref(), &rules))
+            .await
     }
 
     async fn delete_meta_if_empty(

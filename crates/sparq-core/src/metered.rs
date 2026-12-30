@@ -106,6 +106,13 @@ fn load(
         .map_err(|e| LoadError::Parse(e.to_owned()))?;
     #[cfg(not(feature = "untrusted-rdf"))]
     let budget: Option<TextBudget> = None;
+    #[cfg(not(feature = "untrusted-rdf"))]
+    if crate::is_turtle_format(format)
+        || crate::is_dataset_format(format)
+        || matches!(format, "ntriples" | "n-triples" | "nt" | "application/n-triples")
+    {
+        crate::nesting::check(text.as_bytes()).map_err(LoadError::Parse)?;
+    }
     #[cfg(feature = "rdfxml")]
     if crate::is_rdfxml_format(format) {
         crate::untrusted::rdfxml::check_rdfxml(text.as_bytes(), base.map_or(0, str::len))
