@@ -1507,8 +1507,8 @@ pub struct ArmRun {
 /// help a model to find missing links?
 ///
 /// `overlays` has one Turtle document per arm. Only its `rdfs:subClassOf` and `owl:disjointWith`
-/// axioms between named classes are used, and the declarations of its classes; everything else
-/// is left out. An empty overlay is the baseline: the graph with its own classes.
+/// axioms between named classes are used. An empty overlay is the baseline: the graph with its own
+/// classes.
 ///
 /// For each seed, all arms share the split of the asserted triples, the entities to rank and the
 /// rule for the negative samples. They differ in two things. The model learns from the
@@ -1592,10 +1592,7 @@ fn class_axioms(text: &str, dict: &mut Dict) -> Result<Vec<[Id; 3]>, String> {
         let (Some(s), Some(p), Some(o)) = (named(s), named(p), named(o)) else {
             continue;
         };
-        let axiom = p.strip_prefix(RDFS) == Some("subClassOf")
-            || p.strip_prefix(OWL) == Some("disjointWith")
-            || (p == SCHEMA_PREDICATES[0] && o.strip_prefix(OWL) == Some("Class"));
-        if axiom {
+        if p.strip_prefix(RDFS) == Some("subClassOf") || p.strip_prefix(OWL) == Some("disjointWith") {
             axioms.push([dict.intern_iri(&s), dict.intern_iri(&p), dict.intern_iri(&o)]);
         }
     }
@@ -2347,8 +2344,8 @@ mod tests {
         let (dict, triples) = Graph::parse_to_triples(&workers_and_tools(), "turtle").unwrap();
         let mut with = dict.clone();
         let axioms = class_axioms(&one_root(), &mut with).unwrap();
-        // A class and two places. The header, the label and the link are left out.
-        assert_eq!(axioms.len(), 3);
+        // Two places. The header, the declaration, the label and the link are left out.
+        assert_eq!(axioms.len(), 2);
         assert!(class_axioms("no turtle", &mut with).is_err());
 
         let plain = materialise_closure(dict, triples.clone(), Profile::Rdfs).graph;

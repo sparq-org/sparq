@@ -372,6 +372,10 @@ pub struct NegativeSampler<'a> {
     /// Positive `(h, r, t)` triples, used to reject a corruption that accidentally reproduces a
     /// true triple (the standard "filtered" negative-sampling guard).
     positives: FxHashSet<[Id; 3]>,
+    /// All negatives of the slots that have few: `(true, r, t)` stands for `(?, r, t)` and
+    /// `(false, r, h)` for `(h, r, ?)`. When nearly every entity is a true answer, as with the
+    /// members of a root class, drawing from `entities` would hit true triples again and again.
+    few_left: FxHashMap<(bool, Id, Id), Vec<Id>>,
     mode: SamplingMode,
 }
 
@@ -429,13 +433,44 @@ impl<'a> NegativeSampler<'a> {
         let mut triple_terms: Vec<Id> = triple_set.into_iter().collect();
         triple_terms.sort_unstable();
 
-        NegativeSampler {
+        let mut answers: FxHashMap<(bool, Id, Id), usize> = FxHashMap::default();
+        for &[s, p, o] in &positives {
+            *answers.entry((true, p, o)).or_default() += 1;
+            *answers.entry((false, p, s)).or_default() += 1;
+        }
+        let mut sampler = NegativeSampler {
             constraints,
             entities,
             triple_terms,
             positives,
+            few_left: FxHashMap::default(),
             mode,
+        };
+        for (slot, n) in answers {
+            // More than seven in eight entities are true answers.
+            if n * 8 > sampler.entities.len() * 7 {
+                let (head, r, kept) = slot;
+                let all = sampler.entities.iter().copied();
+                let left = all
+                    .filter(|&c| {
+                        let triple = if head { [c, r, kept] } else { [kept, r, c] };
+                        sampler.is_negative(triple, head)
+                    })
+                    .collect();
+                sampler.few_left.insert(slot, left);
+            }
         }
+        sampler
+    }
+
+    /// Is this triple a corruption that the mode allows? `head` says which end was replaced.
+    fn is_negative(&self, [h, r, t]: [Id; 3], head: bool) -> bool {
+        let fits = || match (self.mode, head) {
+            (SamplingMode::Unconstrained, _) => true,
+            (SamplingMode::TypeConstrained, true) => self.constraints.admissible_subject(r, h),
+            (SamplingMode::TypeConstrained, false) => self.constraints.admissible_object(r, t),
+        };
+        !self.positives.contains(&[h, r, t]) && fits()
     }
 
     /// The number of candidate entities in the **atomic** (IRI/blank) corruption pool.
@@ -480,10 +515,14 @@ impl<'a> NegativeSampler<'a> {
         // a collected positive is in exactly one pool, and an id in neither pool falls back to the
         // atomic pool (today's behaviour for out-of-graph callers).
         let quoted_slot = self.triple_terms.binary_search(&original).is_ok();
+        let slot = match side {
+            Corrupt::Head => (true, r, t),
+            Corrupt::Tail => (false, r, h),
+        };
         let pool: &[Id] = if quoted_slot {
             &self.triple_terms
         } else {
-            &self.entities
+            self.few_left.get(&slot).unwrap_or(&self.entities)
         };
         if pool.is_empty() || n == 0 {
             return Vec::new();
@@ -510,20 +549,16 @@ impl<'a> NegativeSampler<'a> {
             if candidate == original || emitted.contains(&candidate) {
                 continue;
             }
-            // Filtered guard: never emit a corruption that is itself a true triple.
-            if self.positives.contains(&[nh, r, nt]) {
+            // Never emit a corruption that is itself a true triple. Quoted-term candidates bypass
+            // the type constraint, the only difference between the modes (no `rdf:type` on a quoted
+            // term; see above).
+            let ok = if quoted_slot {
+                !self.positives.contains(&[nh, r, nt])
+            } else {
+                self.is_negative([nh, r, nt], side == Corrupt::Head)
+            };
+            if !ok {
                 continue;
-            }
-            // Type-constraint filter — the only behavioural difference between the two modes.
-            // Quoted-term candidates bypass it (no `rdf:type` on a quoted term; see above).
-            if self.mode == SamplingMode::TypeConstrained && !quoted_slot {
-                let ok = match side {
-                    Corrupt::Head => self.constraints.admissible_subject(r, candidate),
-                    Corrupt::Tail => self.constraints.admissible_object(r, candidate),
-                };
-                if !ok {
-                    continue;
-                }
             }
 
             emitted.insert(candidate);
@@ -769,6 +804,38 @@ ex:bob   ex:owns ex:tom .
             );
         }
         let _ = (alice, rex);
+    }
+
+    #[test]
+    fn a_class_of_nearly_everything_has_few_negatives() {
+        let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+        for i in 0..100 {
+            ttl += &format!("ex:e{i} a ex:Thing ; ex:next ex:e{} .\n", (i + 1) % 100);
+        }
+        ttl += "ex:x a ex:Other ; ex:next ex:y .\n";
+        let c = close_for_vectorise(&ttl, "turtle", Profile::Rdfs).unwrap();
+        let id = |name: &str| c.graph.id_of(&iri(&format!("http://ex/{name}"))).unwrap();
+        let a = c.graph.id_of(&type_term()).unwrap();
+        let (thing, next) = (id("Thing"), id("next"));
+        let tc = TypeConstraints::mine(&c.graph);
+        let heads = |mode, triple, n| {
+            let sampler = NegativeSampler::new(&c.graph, &tc, mode);
+            // Only `? a ex:Thing` has few negatives.
+            assert_eq!(sampler.few_left.len(), 1);
+            let drawn = sampler.sample(triple, Corrupt::Head, n, 7);
+            drawn.iter().map(|t| t[0]).collect::<FxHashSet<Id>>()
+        };
+        // The two classes and the two other entities are all that is left.
+        let left: FxHashSet<Id> = ["Thing", "Other", "x", "y"].map(id).into_iter().collect();
+        let member = [id("e5"), a, thing];
+        assert_eq!(heads(SamplingMode::Unconstrained, member, 50), left);
+        assert_eq!(heads(SamplingMode::Unconstrained, member, 2).len(), 2);
+        // Nothing but `ex:x` has a type and is no thing.
+        let typed = heads(SamplingMode::TypeConstrained, member, 50);
+        assert!(typed.is_subset(&left) && typed.contains(&id("x")), "{typed:?}");
+        assert!(!typed.contains(&id("Other")));
+        // Other relations have the whole pool.
+        assert_eq!(heads(SamplingMode::Unconstrained, [id("e5"), next, id("e6")], 50).len(), 50);
     }
 
     #[test]
