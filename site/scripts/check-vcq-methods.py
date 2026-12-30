@@ -939,6 +939,7 @@ def samples():
         change(columns, profile="algebra-bn254-v12"),
         change(columns, profile="algebra-bn254-v13"),
         change(columns, profile="algebra-bn254-v14"),
+        change(columns, profile="algebra-bn254-v15"),
         change(columns, profile="algebra-bn254-v16"),
         change(columns, inProofHash=SHA256),
         change(columns, pseudonym={"label": "", "uses": 1}),

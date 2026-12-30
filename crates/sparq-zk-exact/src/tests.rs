@@ -345,14 +345,14 @@ fn ordered_profile_statement_context() {
         Default::default(),
     );
     // Independent Python hashlib calculation over EXACTX02, the seven
-    // length-prefixed v16 ASK strings and the fixed big-endian fields.
+    // length-prefixed v17 ASK strings and the fixed big-endian fields.
     // Split the SHA-256 digest into two big-endian limbs.
     // Both endpoints share the encoder, so a round trip cannot pin this.
     assert_eq!(
         statement.context,
         [
-            Fr::from(0x24b5f57d64de6a05ea972f5ca90562fb_u128),
-            Fr::from(0xe2a3743869580b3da983d9646ad89945_u128),
+            Fr::from(0x94579e653a932436403d35a2cf07ba6e_u128),
+            Fr::from(0x1c49ca91d2162ba6a6dd6ac8f2c31549_u128),
         ]
     );
 }

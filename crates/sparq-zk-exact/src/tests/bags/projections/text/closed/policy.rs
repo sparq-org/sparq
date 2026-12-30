@@ -387,40 +387,40 @@ fn registered_matrix_pins_survive_closed_folding() {
         conflicting.min_credentials = minimum;
         before_preparation(&conflicting, "UnsupportedQuery");
     }
-    // Pin the v16 rows before factor ordering, then the local templates
+    // Pin the v17 rows before factor ordering, then the local templates
     // separately against ordered, arkworks-finalized rows.
     // The artifact source is the original unprefixed query in each case.
     let (mut got, mut want) = (vec![], vec![]);
     for (query, raw, ordered) in [
         (
             r#"SELECT (REPLACE('a b',' ','_') AS ?v) {}"#,
-            "5be89b93463def56c398bf1debdef8affbd6adf0f40ea33a1c209c78fe782879",
-            "3aaee89f1ef62baa562f55fd7baf00c747ef9a81b9b0d6e84f873ef6588aac8a",
+            "314c400de1e6234b434ded579f11502c3bfdc72743b917aa90d408bea58dbf21",
+            "30a5c575f9e12005bcbc9dce9dbbec088fe900b338d8b13bd4dbd35b8ae6f35a",
         ),
         (
             r#"SELECT (REPLACE('a-b','-','_') AS ?v) {}"#,
-            "5be89b93463def56c398bf1debdef8affbd6adf0f40ea33a1c209c78fe782879",
-            "3aaee89f1ef62baa562f55fd7baf00c747ef9a81b9b0d6e84f873ef6588aac8a",
+            "314c400de1e6234b434ded579f11502c3bfdc72743b917aa90d408bea58dbf21",
+            "30a5c575f9e12005bcbc9dce9dbbec088fe900b338d8b13bd4dbd35b8ae6f35a",
         ),
         (
             r#"SELECT (REPLACE('a_b','_','_') AS ?v) {}"#,
-            "5be89b93463def56c398bf1debdef8affbd6adf0f40ea33a1c209c78fe782879",
-            "3aaee89f1ef62baa562f55fd7baf00c747ef9a81b9b0d6e84f873ef6588aac8a",
+            "314c400de1e6234b434ded579f11502c3bfdc72743b917aa90d408bea58dbf21",
+            "30a5c575f9e12005bcbc9dce9dbbec088fe900b338d8b13bd4dbd35b8ae6f35a",
         ),
         (
             r#"SELECT ?x { VALUES ?x { 'a' 'b' } } ORDER BY ?x"#,
-            "183d9a1dec3f200af0d4b1ee918cde5d0ec05d07e9a1d5ec5d8cb500d2ccdb56",
-            "900ed7986a7806c506182624fbb591837b0470597b775fa9c11356a2bff3cb71",
+            "0f7fb7d273723acb88b45ed90c028d67c7bd6c496a7144d6dfd264f02e66ba94",
+            "0b49aceca4888ccff7f45f8ca907c174d2d5743a54c34a072032f87af809d820",
         ),
         (
             "SELECT (REPLACE(?s,'[0-9]','x') AS ?v) { VALUES ?s { 'A1' 'B2' 'A2' 'B1' UNDEF } } ORDER BY ASC(?v)",
-            "f8c12f3c5d3461f2e82ee811bacb16b3acb66985c0415be86d863758f5411aa0",
-            "dab10f2641dd34093041e3ecf5e1b2cfb4cb3144e027255c04b86cfaad1f68f5",
+            "b3553bdc46c7660b75be9f3cdea9a6eca356d201aa9e1b1370d502f1ce0201e6",
+            "ddf20f88bca8a450a56eacb82b96bc169c5c3241b885d64e625a04fa76f32d98",
         ),
         (
             r#"SELECT (IF(true,1,REGEX("123","[0-9]")) AS ?v) {}"#,
-            "788a504b9130989f5f7fa307eee0ae940d2c8f324094707cda50459b72431f97",
-            "c95fca7cfcc1d89eae9c4a9ff0c86b962b830e8c0b5ebcf1edb7d4ede0d8bc0a",
+            "46491400f977cf9316290f1ff0273ea1a1e6a62770e738776e53de8db557bd67",
+            "d6a836fa762ad9381e6c4ad51bd63d079fe718c5f885b18a79c31fd0c63fdce0",
         ),
     ] {
         let mut r = request(query);
