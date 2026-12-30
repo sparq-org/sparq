@@ -2756,4 +2756,136 @@ mod tests {
         sync_parent_dir(Path::new("/")).expect("nothing to sync");
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    /// The bytes of a segment. Files that exist must stay readable, so a change here needs a
+    /// new `SEGMENT_FORMAT_VERSION`.
+    #[test]
+    fn a_segment_has_exactly_these_bytes() {
+        let tmp = scratch("golden");
+        let _ = fs::remove_dir_all(&tmp);
+        let change = |op, quad: &str| Change { op, quad: quad.to_string() };
+        let commit = ChangeRecord {
+            seq: 0,
+            generation: 7,
+            timestamp_unix_nanos: 5,
+            changes: vec![
+                change(ChangeOp::Insert, "<http://ex/a> <http://ex/p> <http://ex/b> ."),
+                change(ChangeOp::Delete, "<http://ex/c> <http://ex/p> \"é\" ."),
+                change(ChangeOp::Delete, "<http://ex/d> <http://ex/p> \"\" ."),
+            ],
+            rebase: false,
+        };
+        let gap = ChangeRecord {
+            seq: 1,
+            generation: 9,
+            timestamp_unix_nanos: 6,
+            changes: Vec::new(),
+            rebase: true,
+        };
+        assert_eq!((commit.insert_count(), commit.delete_count()), (1, 2));
+        let mut log = ChangeLog::open(&tmp).expect("open");
+        log.append(&commit).expect("append");
+        log.append(&gap).expect("append");
+        let expected = "SPARQ-CHANGESTREAM 1\n\
+            record 169 bea510b48db1f006\n\
+            seq 0\ngeneration 7\ntimestamp 5\ninserts 1\ndeletes 2\n\
+            + <http://ex/a> <http://ex/p> <http://ex/b> .\n\
+            - <http://ex/c> <http://ex/p> \"é\" .\n\
+            - <http://ex/d> <http://ex/p> \"\" .\n\
+            \n\
+            record 60 c9a61c80c982623d\n\
+            seq 1\ngeneration 9\ntimestamp 6\nrebase 1\ninserts 0\ndeletes 0\n\
+            \n";
+        let path = tmp.join("changestream-00000000000000000000.cdc");
+        assert_eq!(fs::read_to_string(path).expect("read"), expected);
+        assert_eq!(log.active_bytes, expected.len() as u64);
+        assert_eq!(log.poll(0).expect("poll"), [commit, gap]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A log that a crash cut at any byte opens with the records before the cut, and the
+    /// file ends right after the last of them.
+    #[test]
+    fn a_log_cut_at_any_byte_keeps_the_complete_records() {
+        let tmp = scratch("cut-anywhere");
+        let _ = fs::remove_dir_all(&tmp);
+        let ring: GenerationRing<Graph> = GenerationRing::new(graph_with(""));
+        let mut log = ChangeLog::open(&tmp).expect("open");
+        let mut last = ring.current();
+        let mut ends = vec![log.active_bytes];
+        for i in 0..3 {
+            let nq = format!("<http://ex/s{i}> <http://ex/p> <http://ex/o> .\n");
+            let next = ring.publish(graph_with(&nq), []);
+            log.record_commit(&last, &next).expect("record");
+            ends.push(log.active_bytes);
+            last = next;
+        }
+        let records = log.poll(0).expect("poll");
+        drop(log);
+        let path = segment_path(&tmp, 0);
+        let whole = fs::read(&path).expect("read");
+        assert_eq!(ends[3], whole.len() as u64);
+
+        for cut in ends[0]..=ends[3] {
+            fs::write(&path, &whole[..cut as usize]).expect("write");
+            let complete = ends[1..].iter().filter(|&&end| end <= cut).count();
+            assert_eq!(read_from(&tmp, 0).expect("poll"), records[..complete], "{cut}");
+            let log = ChangeLog::open(&tmp).expect("open");
+            assert_eq!(log.next_seq(), complete as u64, "{cut}");
+            assert_eq!(log.last_generation(), complete.checked_sub(1).map(|i| records[i].generation));
+            assert_eq!(log.active_bytes, ends[complete], "{cut}");
+            assert_eq!(fs::metadata(&path).expect("metadata").len(), ends[complete], "{cut}");
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A segment takes records until it has reached its target size, and at least one.
+    /// A log that is opened again counts the bytes that are already there.
+    #[test]
+    fn a_segment_is_closed_once_it_reaches_its_target() {
+        let tmp = scratch("target");
+        let record = |seq| ChangeRecord {
+            seq,
+            generation: seq + 1,
+            timestamp_unix_nanos: 5,
+            changes: Vec::new(),
+            rebase: false,
+        };
+        let header = segment_header().len() as u64;
+        // Every record here has the same size.
+        let size = {
+            let _ = fs::remove_dir_all(&tmp);
+            let mut log = ChangeLog::open(&tmp).expect("open");
+            log.append(&record(0)).expect("append");
+            log.active_bytes - header
+        };
+        for (target, first_seqs) in [
+            (0, vec![0, 1, 2, 3]),
+            (header + size, vec![0, 1, 2, 3]),
+            (header + size + 1, vec![0, 2]),
+            (header + 2 * size, vec![0, 2]),
+            (header + 2 * size + 1, vec![0, 3]),
+        ] {
+            for reopen in [false, true] {
+                let _ = fs::remove_dir_all(&tmp);
+                let config = ChangeLogConfig { segment_target_bytes: target, ..Default::default() };
+                let open = || ChangeLog::open_with_config(&tmp, config.clone()).expect("open");
+                let mut log = open();
+                for seq in 0..4 {
+                    log.append(&record(seq)).expect("append");
+                    log.next_seq = seq + 1;
+                    if reopen {
+                        log = open();
+                        assert_eq!(log.next_seq(), seq + 1);
+                    }
+                }
+                let mut segments = segment_files(&tmp).expect("list");
+                segments.sort();
+                let keys: Vec<u64> = segments.iter().map(|(seq, _)| *seq).collect();
+                assert_eq!(keys, first_seqs, "target {target}, reopen {reopen}");
+                assert_eq!(log.poll(0).expect("poll").len(), 4);
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
