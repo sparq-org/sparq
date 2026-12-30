@@ -404,9 +404,11 @@ pub fn load_reader_parallel<R: std::io::Read + Send>(reader: R, format: &str) ->
 // Turtle is read by the parser of `sparq_core`'s `ttl` module, which interns each term straight
 // from the document. It hands every document that it can't read to `oxttl`, such as one with a
 // syntax error. So the documents that load, their triples and the error messages are those of
-// `oxttl`. Anonymous blank nodes get random labels, as from `oxttl`. The `parallel` feature turns
-// the parser on. A build without it, such as one for the browser, uses only `oxttl` unless it has
-// the `native-ttl` feature. The published browser package has it.
+// `oxttl`, except that it reads the reifier `~ []` and long strings in triple terms and reified
+// triples, which are valid and which `oxttl` refuses. Anonymous blank nodes get random labels, as
+// from `oxttl`. The `parallel` feature turns the parser on. A build without it, such as one for the
+// browser, uses only `oxttl` unless it has the `native-ttl` feature. The published browser package
+// has it.
 
 // Parse WITHOUT building indexes — the seam reasoning/transform hooks use.
 pub fn parse_to_triples(text: &str, format: &str) -> Result<(Dict, Vec<[Id; 3]>), String>

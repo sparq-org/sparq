@@ -1,5 +1,6 @@
 //! Compares the parser with `oxttl`. Where it reads a document at all, `oxttl` has to accept the
-//! document and to read the same triples from it.
+//! document and to read the same triples from it. The two forms that only this parser reads are
+//! first written in another way for `oxttl`.
 
 use crate::dict::{Dict, Id};
 use oxrdf::{NamedOrBlankNode, Term};
@@ -73,6 +74,76 @@ fn canonical(rows: &[[Term; 3]]) -> Vec<String> {
     lines
 }
 
+/// `text` with labels for the reifiers `~ []`, and with short strings in place of the long ones in
+/// triple terms and reified triples. `oxttl` refuses these two forms.
+fn for_oxttl(text: &[u8]) -> Vec<u8> {
+    let end_of = |from: usize, is_end: &dyn Fn(&[u8]) -> bool| {
+        let end = (from..text.len()).find(|&at| is_end(&text[at..]));
+        end.unwrap_or(text.len())
+    };
+    let end_of_comment = |from| end_of(from, &|rest| matches!(rest[0], b'\n' | b'\r'));
+    let skip_space = |mut at: usize| loop {
+        match text.get(at) {
+            Some(b' ' | b'\t' | b'\n' | b'\r') => at += 1,
+            Some(b'#') => at = end_of_comment(at),
+            _ => return at,
+        }
+    };
+    let (mut out, mut at, mut depth, mut labels) = (Vec::new(), 0, 0, 0);
+    while at < text.len() {
+        let (rest, start) = (&text[at..], at);
+        match rest[0] {
+            b'#' => at = end_of_comment(at),
+            b'\\' => at += 2,
+            b'<' if rest.starts_with(b"<<") => (at, depth) = (at + 2, depth + 1),
+            b'<' => at = end_of(at, &|rest| rest[0] == b'>') + 1,
+            b'>' if rest.starts_with(b">>") => (at, depth) = (at + 2, depth - 1),
+            b'~' => {
+                at += 1;
+                let open = skip_space(at);
+                let close = skip_space(open + 1);
+                if text.get(open) == Some(&b'[') && text.get(close) == Some(&b']') {
+                    // As long as a random label.
+                    out.extend(format!("~ _:{labels:032} ").bytes());
+                    labels += 1;
+                    at = close + 1;
+                    continue;
+                }
+            }
+            quote @ (b'"' | b'\'') => {
+                let long = rest.starts_with(&[quote; 3]);
+                let quotes = if long { 3 } else { 1 };
+                let mut value = Vec::new();
+                at += quotes;
+                while at < text.len() && !text[at..].starts_with(&[quote; 3][..quotes]) {
+                    match text[at] {
+                        b'\\' if at + 1 < text.len() => {
+                            value.extend(&text[at..at + 2]);
+                            at += 1;
+                        }
+                        b'\n' => value.extend(b"\\n"),
+                        b'\r' => value.extend(b"\\r"),
+                        byte if byte == quote => value.extend([b'\\', quote]),
+                        byte => value.push(byte),
+                    }
+                    at += 1;
+                }
+                at += quotes;
+                if long && depth > 0 {
+                    out.push(quote);
+                    out.extend(value);
+                    out.push(quote);
+                    continue;
+                }
+            }
+            _ => at += 1,
+        }
+        at = at.min(text.len());
+        out.extend(&text[start..at]);
+    }
+    out
+}
+
 /// Whether the parser reads `text`. If it does, `oxttl` must agree.
 #[track_caller]
 fn reads(text: &[u8], base: Option<&str>) -> bool {
@@ -80,7 +151,7 @@ fn reads(text: &[u8], base: Option<&str>) -> bool {
         return false;
     };
     let shown = String::from_utf8_lossy(text);
-    match reference(text, base) {
+    match reference(text, base).or_else(|_| reference(&for_oxttl(text), base)) {
         Ok(expected) => assert_eq!(canonical(&rows), canonical(&expected), "{shown}"),
         Err(error) => panic!("read a document that oxttl refuses with {error}: {shown}"),
     }
@@ -284,8 +355,6 @@ fn rare_documents_are_left_to_oxttl() {
         ("version\"1.2\"", true),
         // Its label ends before the first of two dots.
         ("_:a..b :p :o .", false),
-        (":s :p :o ~ [] .", false),
-        ("<< :s :p \"\"\"o\"\"\" >> :q :r .", false),
         // The second block gets the reifier of the first one, or of a triple inside of it.
         (":s :p :o ~ :r {| :q 1 |} {| :q 2 |} .", true),
         (":s :p :o ~ :r {| :q 1 ~ :a ~ :b |} {| :q 2 |} .", true),
@@ -303,6 +372,48 @@ fn rare_documents_are_left_to_oxttl() {
     // A byte that is not UTF-8 does no harm in a comment.
     assert!(!reads(b"#\xFF\n<urn:s> <urn:p> <urn:o> .", None));
     assert!(reference(b"#\xFF\n<urn:s> <urn:p> <urn:o> .", None).is_ok());
+}
+
+/// The grammar allows them, but `oxttl` refuses them.
+#[test]
+fn two_forms_are_only_read_here() {
+    for (statement, other) in [
+        (":s :p :o ~ [] .", ":s :p :o ~ ."),
+        (":s :p :o ~[\t\r\n]~ [ ], 1 .", ":s :p :o ~ ~ , 1 ."),
+        (
+            ":s :p :o ~ [ ] {| :q 1 |} ; :q 2 .",
+            ":s :p :o {| :q 1 |} ; :q 2 .",
+        ),
+        ("<< :s :p :o ~ [] >> :q :r .", "<< :s :p :o >> :q :r ."),
+        (
+            ":s :p <<( :a :b \"\"\"c\n\"d\"\\t\"\"\"@en )>> .",
+            ":s :p <<( :a :b \"c\\n\\\"d\\\"\\t\"@en )>> .",
+        ),
+        (
+            "<< :s :p '''o''' >> :q <<( :a :b ''''''^^x:t )>> .",
+            "<< :s :p 'o' >> :q <<( :a :b ''^^x:t )>> .",
+        ),
+    ] {
+        assert!(reads_statement(statement), "{statement}");
+        let [text, other] = [statement, other].map(|text| format!("{PREFIXES}{text}"));
+        assert!(reference(text.as_bytes(), None).is_err(), "{statement}");
+        assert_eq!(
+            canonical(&fast(text.as_bytes(), None).unwrap()),
+            canonical(&reference(other.as_bytes(), None).unwrap()),
+            "{statement}"
+        );
+    }
+    for statement in [
+        ":s :p :o ~ [ :q 1 ] .",
+        "<< :s :p :o ~ [ :q 1 ] >> :q :r .",
+        ":s :p :o ~ [ .",
+        ":s :p :o ~ [] [] .",
+        ":s :p :o ~ () .",
+        ":s :p <<( :a :b \"\"\"c\"\" )>> .",
+        ":s :p <<( \"\"\"a\"\"\" :b :c )>> .",
+    ] {
+        assert!(!reads_statement(statement), "{statement}");
+    }
 }
 
 /// Every level uses stack, and `oxttl` needs none for them.
@@ -585,7 +696,7 @@ impl Writer {
         self.token("~");
         match self.random.below(3) {
             0 => self.iri(),
-            1 => self.any(&["_:r", "_:r2"]),
+            1 => self.any(&["_:r", "_:r2", "[]", "[ ]"]),
             _ => {}
         }
     }
@@ -718,10 +829,10 @@ fn random_documents_are_read_as_oxttl_reads_them() {
         let base = (writer.random.below(4) > 0).then_some("http://base/a/b?c#d");
         let mut text = writer.text.clone().into_bytes();
         read += usize::from(reads(&text, base));
-        valid += usize::from(reference(&text, base).is_ok());
+        valid += usize::from(reference(&for_oxttl(&text), base).is_ok());
         damage(&mut writer.random, &mut text);
         damaged_read += usize::from(reads(&text, base));
-        damaged_valid += usize::from(reference(&text, base).is_ok());
+        damaged_valid += usize::from(reference(&for_oxttl(&text), base).is_ok());
     }
     println!(
         "{read} of {valid} valid documents, and {damaged_read} of {damaged_valid} after damage"
