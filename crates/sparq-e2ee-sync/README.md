@@ -5,7 +5,8 @@ through an untrusted broker or a Solid pod, and answers SPARQL queries locally. 
 workspace and opt-in (`publish = false`, not a default member).
 
 > **No security guarantee: research-grade and externally unaudited (`sq-qhy4`).** What
-> follows is what the code is designed and tested to do, not a proof.
+> follows is what the code is designed and tested to do, not a proof. Who learns what is in the
+> [disclosure statement](https://sparq.jeswr.org/surface/encrypted-sync/#disclosure).
 
 ## 🚀 Quickstart
 

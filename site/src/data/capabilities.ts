@@ -2,9 +2,7 @@
 // from the single GROUPS source (data/surfaces.ts). This is the ONE place that says, per
 // surface, whether on /capabilities it is:
 //
-//   * a DEEP-PAGE row ("Open →") — one of the 5 retained live deep pages that still live at
-//     their own /surface/<slug> route (sparql, data-formats, javascript-wasm, shacl,
-//     inference). These are NOT removed and keep their hand-built deep page.
+//   * a DEEP-PAGE row ("Open →") — a page of its own at /surface/<slug>: DEEP_PAGE_SLUGS below.
 //   * a DEMO row ("Demo ▸") — a surface whose /surface/<slug> walkthrough page is REMOVED and
 //     whose existing interactive component is now lazily mounted in-place on /capabilities
 //     (see components/capabilities/lazy-demo.tsx). Its old route ships a client redirect stub
@@ -23,13 +21,14 @@ export function surfaceBySlug(slug: string): Surface | undefined {
   return ALL_SURFACES.find((s) => s.slug === slug);
 }
 
-/** The 5 surfaces that KEEP a hand-built deep page at /surface/<slug> (research §2). */
+/** The surfaces with a hand-built page at /surface/<slug> (research §2). */
 export const DEEP_PAGE_SLUGS = new Set([
   "sparql",
   "data-formats",
   "javascript-wasm",
   "shacl",
   "inference",
+  "encrypted-sync",
 ]);
 
 export type CapabilityKind = "deep" | "demo" | "native";
@@ -65,7 +64,7 @@ export function capabilityAnchor(themeId: string): string {
 
 /**
  * Every surface that previously had a /surface/<slug> route which is now REMOVED (a demo
- * row) — used to generate the client-side redirect stubs. The 5 deep pages are excluded
+ * row) — used to generate the client-side redirect stubs. The deep pages are excluded
  * (they keep their own route). The map value is the /capabilities anchor the stub redirects to.
  */
 export function removedSurfaceRoutes(): { slug: string; anchor: string }[] {

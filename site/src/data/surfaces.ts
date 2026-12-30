@@ -23,6 +23,7 @@ import {
   MapPin,
   Radio,
   Lock,
+  LockKeyhole,
   Network,
   Server,
   Terminal,
@@ -328,7 +329,7 @@ export const GROUPS: SurfaceGroup[] = [
     id: "privacy",
     label: "Privacy (ZK / MPC)",
     description:
-      "Answer queries without revealing the data — zero-knowledge query proofs and threshold MPC federation. Research-grade: the v1 verifier is not externally audited.",
+      "Answer queries without revealing the data — zero-knowledge query proofs, threshold MPC federation and encrypted sync. Research-grade: neither the v1 verifier nor the encryption is externally audited.",
     surfaces: [
       {
         slug: "zk",
@@ -346,6 +347,16 @@ export const GROUPS: SurfaceGroup[] = [
         blurb: "Federated SPARQL across distrusting holders (Shamir, threshold).",
         tier: "live-sim",
         icon: Network,
+        built: true,
+      },
+      {
+        slug: "encrypted-sync",
+        href: "/surface/encrypted-sync",
+        title: "Encrypted sync",
+        blurb:
+          "Several people edit one RDF graph through a server that gets only encrypted data, and query it on their own devices.",
+        tier: "native",
+        icon: LockKeyhole,
         built: true,
       },
     ],

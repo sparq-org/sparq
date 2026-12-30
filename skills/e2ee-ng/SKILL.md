@@ -28,6 +28,9 @@ else is built on.
 > protocol (design §8.4) and the commit DAG of a branch; the client that syncs and queries a
 > branch is `sparq-e2ee-sync` ([below](#sync-a-branch-and-query-it)). Encryption + key material live **only** behind
 > this crate: `sparq-core` / `sparq-engine` / `sparq-substrate` never link a cipher.
+> What a broker, a pod, a member and a removed member each learn is in the
+> [disclosure statement](https://sparq.jeswr.org/surface/encrypted-sync/#disclosure). An application that
+> uses this profile owes its users such a statement (`STMT-1` in the draft).
 
 ## Quickstart
 

@@ -1074,6 +1074,8 @@ member's topics through the connection, account, administrator key and publisher
   It #mustnot claim proven security, forward secrecy or recovery from compromise.
 ]
 
+The statement for sparq is at #link("https://sparq.jeswr.org/surface/encrypted-sync/#disclosure").
+
 = Rationale <sec-rationale>
 
 #emph[This section is informative.]

@@ -6,6 +6,7 @@ blocks. JavaScript for [`sparq-e2ee-sync`](../../crates/sparq-e2ee-sync/README.m
 
 > **No security guarantee: research-grade and externally unaudited (`sq-qhy4`).** Not on npm
 > (`"private": true`), and in no other sparq package or bundle.
+> [Who learns what](https://sparq.jeswr.org/surface/encrypted-sync/#disclosure).
 
 ## 🚀 Quickstart
 
