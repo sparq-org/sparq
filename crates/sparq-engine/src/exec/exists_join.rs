@@ -64,6 +64,7 @@ pub(super) fn try_filter(
         || budget::working_set_limited()
         || budget::evaluation_capacity_active()
         || budget::canonical_answers()
+        || !local.strings.can_copy(b.rows.len())
         || !all_expr(expr, &mut Repeatable)
     {
         return Ok(false);
