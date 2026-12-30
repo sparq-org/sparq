@@ -91,8 +91,8 @@ jobs:
     # has the largest generated mutant set in the workspace and a high per-mutant test cost, and
     # the single 360min job it used to be never finished, which is why it is still unseeded. See
     # the sparq-engine SUB-SHARDS include block for the sizing rationale.
-    # #5892: sparq-mpc (--shard k/10) and sparq-reason (--shard k/20) are sub-sharded for the same
-    # reason.
+    # #5892, #2625: sparq-mpc (--shard k/10), sparq-reason (--shard k/20) and sparq-shacl
+    # (--shard k/8) are sub-sharded for the same reason.
     timeout-minutes: ${{ fromJSON(matrix.timeout_minutes || '120') }}
     continue-on-error: true # advisory while the baseline seeds; remove when promoted to gating
     strategy:
@@ -125,8 +125,8 @@ jobs:
           - sparq-core
           # sparq-engine is NOT listed here — it is sub-sharded into 24 include entries below
           # (--shard 0/24 … 23/24). sq-has2g
-          # sparq-reason (20) and sparq-mpc (10) are NOT listed here either, for the same reason. #5892
-          - sparq-shacl
+          # sparq-reason (20), sparq-mpc (10) and sparq-shacl (8) are NOT listed here either, for the
+          # same reason. #5892 #2625
           - sparq-geo
           - sparq-text
           - sparq-hdt
@@ -171,7 +171,19 @@ jobs:
           # test gap, just non-compiled code. Adding the feature makes the ceiling
           # honest and matches scripts/coverage.sh's PER-CRATE QUIRKS.
           - crate: sparq-prov
-            features: reason
+            features: reason,why-not
+          # #2625: the same quirk. Code behind these features is mutated either way, and without
+          # them no test build compiles it, so every mutant there would count as missed.
+          - crate: sparq-text
+            features: fuzzy,highlight,rank
+          - crate: sparq-hdt
+            features: write,load-filter
+          # Its suite builds sparq-engine, so a mutant is built incrementally (see sparq-reason),
+          # and the features double the number of mutants that are worth a test run.
+          - crate: sparq-serve
+            features: backup,change-stream,change-sink,result-cache,params
+            incremental: "1"
+            timeout_minutes: 360
           # sq-3dyje.7: sparq-fedplan QUIRK — the ENTIRE crate surface is
           # `#[cfg(feature = "fedplan")]`-gated (empty crate by default), and every
           # `#[cfg(test)]` block and test file is gated the same way. Without the
@@ -438,6 +450,51 @@ jobs:
             shard: "19/20"
             features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
             opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          # #2625: sparq-shacl SUB-SHARDS. Its features gate whole modules, so without them every
+          # mutant there is trivially missed, and with them one job is too short. `validate-service`
+          # turns `query-budget` on. `scs` belongs here as long as src/scs.rs exists. The sizing rule
+          # is the one described for sparq-engine below; 8 is likewise an initial value to RE-TUNE.
+          # SEEDING: pass all 8 shard artifacts to ONE `scripts/mutants-gate.py --seed`.
+          - crate: sparq-shacl
+            shard: "0/8"
+            features: shacl-af,sparql-rl,scs,imports,validate-service
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-shacl
+            shard: "1/8"
+            features: shacl-af,sparql-rl,scs,imports,validate-service
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-shacl
+            shard: "2/8"
+            features: shacl-af,sparql-rl,scs,imports,validate-service
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-shacl
+            shard: "3/8"
+            features: shacl-af,sparql-rl,scs,imports,validate-service
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-shacl
+            shard: "4/8"
+            features: shacl-af,sparql-rl,scs,imports,validate-service
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-shacl
+            shard: "5/8"
+            features: shacl-af,sparql-rl,scs,imports,validate-service
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-shacl
+            shard: "6/8"
+            features: shacl-af,sparql-rl,scs,imports,validate-service
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-shacl
+            shard: "7/8"
+            features: shacl-af,sparql-rl,scs,imports,validate-service
             incremental: "1"
             timeout_minutes: 360
           # sq-has2g: sparq-engine SUB-SHARDS — seed the LARGEST crate.

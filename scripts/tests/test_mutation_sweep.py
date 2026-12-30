@@ -49,7 +49,7 @@ class Sweep(unittest.TestCase):
     def test_no_crate_leaves_the_sweep_unnoticed(self):
         # Adding or removing a leg changes these numbers on purpose.
         shards = [row for row in self.matrix["include"] if "shard" in row]
-        self.assertEqual((len(self.matrix["crate"]), len(shards)), (23, 54))
+        self.assertEqual((len(self.matrix["crate"]), len(shards)), (22, 62))
         members = {tomllib.loads(path.read_text(encoding="utf-8"))["package"]["name"]
                    for path in (ROOT / "crates").glob("*/Cargo.toml")}
         self.assertEqual({*self.matrix["crate"], *(r["crate"] for r in self.matrix["include"])}
