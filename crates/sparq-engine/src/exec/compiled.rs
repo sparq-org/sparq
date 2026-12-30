@@ -176,8 +176,13 @@ pub(super) fn compile_expr(e: &Expression, b: &Bindings, local: &LocalVocab) -> 
         Bound(v) => CompiledExpr::BoundCol(b.col(v)),
         NamedNode(n) => CompiledExpr::NamedNode(n.clone()),
         Literal(l) => compiled_literal(l),
-        And(a, d) => CompiledExpr::And(Box::new(compile_expr(a, b, local)), Box::new(compile_expr(d, b, local))),
-        Or(a, d) => CompiledExpr::Or(Box::new(compile_expr(a, b, local)), Box::new(compile_expr(d, b, local))),
+        And(a, d) | Or(a, d) => {
+            if let Some(chain) = constant_list::compile_chain(e, b, local) {
+                return chain;
+            }
+            let both = if matches!(e, And(..)) { CompiledExpr::And } else { CompiledExpr::Or };
+            both(Box::new(compile_expr(a, b, local)), Box::new(compile_expr(d, b, local)))
+        }
         Not(a) => CompiledExpr::Not(Box::new(compile_expr(a, b, local))),
         Equal(a, d) => CompiledExpr::Equal(Box::new(compile_expr(a, b, local)), Box::new(compile_expr(d, b, local))),
         SameTerm(a, d) => CompiledExpr::SameTerm(Box::new(compile_expr(a, b, local)), Box::new(compile_expr(d, b, local))),

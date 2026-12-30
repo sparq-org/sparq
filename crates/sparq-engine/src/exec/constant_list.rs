@@ -1,5 +1,5 @@
 //! The items of an `IN` list, and an index that finds a stored value in a long
-//! list of constants.
+//! list of constants. A long `?v = :a || ?v = :b` becomes such a list.
 
 use super::*;
 use std::sync::OnceLock;
@@ -10,10 +10,11 @@ thread_local! {
     pub(super) static INDEXED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// From this many items and rows on, building the index costs less than
-/// comparing every row with every item.
-const LONG: usize = 16;
+/// From this many items, rows and comparisons on, building the index costs less
+/// than comparing every row with every item.
+const ITEMS: usize = 3;
 const ROWS: usize = 64;
+const COMPARISONS: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub(super) struct ConstantList {
@@ -37,14 +38,18 @@ impl std::ops::DerefMut for ConstantList {
     }
 }
 
+/// How many items a list for `rows` rows needs to get an index.
+fn least_items(rows: usize) -> Option<usize> {
+    // Both capacity limits observe each comparison.
+    let indexed =
+        cfg!(not(target_arch = "wasm32")) && rows >= ROWS && !budget::evaluation_capacity_active();
+    indexed.then(|| ITEMS.max(COMPARISONS.div_ceil(rows)))
+}
+
 impl ConstantList {
     /// The items to compare with a value in each of `rows` rows.
     pub(super) fn new(items: Vec<CompiledExpr>, rows: usize) -> Self {
-        // Both capacity limits observe each comparison.
-        let long = cfg!(not(target_arch = "wasm32"))
-            && items.len() >= LONG
-            && rows >= ROWS
-            && !budget::evaluation_capacity_active();
+        let long = least_items(rows).is_some_and(|least| items.len() >= least);
         Self {
             items,
             index: long.then(OnceLock::new),
@@ -75,6 +80,114 @@ impl ConstantList {
     }
 }
 
+/// Compiles a long `||`, where many comparisons of one variable with constants
+/// become one list: `?v = 1 || ?v = 2` is `?v IN (1, 2)`. In a long `&&`,
+/// `?v != 1 && ?v != 2` is `?v NOT IN (1, 2)`. `None` if `e` is short.
+pub(super) fn compile_chain(
+    e: &Expression,
+    b: &Bindings,
+    local: &LocalVocab,
+) -> Option<CompiledExpr> {
+    let any = matches!(e, Expression::Or(..));
+    let least = least_items(b.rows.len())?;
+    parts(e, any).nth(least - 1)?;
+    let mut lists: FxHashMap<&Variable, Vec<&Expression>> = FxHashMap::default();
+    // Each list takes the place of its first comparison, so a row that a later one
+    // decides skips what stands between them.
+    if parts(e, any).all(can_skip_expression) {
+        for (v, constant) in parts(e, any).filter_map(|e| compared(e, any)) {
+            lists.entry(v).or_default().push(constant);
+        }
+    }
+    let mut lists: FxHashMap<_, _> = lists
+        .into_iter()
+        .filter(|(_, items)| items.len() >= least)
+        .map(|(v, items)| (v, Some(items)))
+        .collect();
+    let mut compiled = Vec::new();
+    for e in parts(e, any) {
+        let list = match compared(e, any) {
+            Some((v, _)) => lists.get_mut(v).map(|items| (v, items.take())),
+            None => None,
+        };
+        compiled.push(match list {
+            None => compile_expr(e, b, local),
+            Some((_, None)) => continue,
+            Some((v, Some(items))) => {
+                let v = compile_expr(&Expression::Variable(v.clone()), b, local);
+                let items = items.into_iter().map(|e| compile_expr(e, b, local));
+                let list = ConstantList::new(items.collect(), b.rows.len());
+                let found = CompiledExpr::In(Box::new(v), Box::new(list));
+                match any {
+                    true => found,
+                    false => CompiledExpr::Not(Box::new(found)),
+                }
+            }
+        });
+    }
+    let join = if any {
+        CompiledExpr::Or
+    } else {
+        CompiledExpr::And
+    };
+    // Evaluation uses the stack for each level, so join neighbours first.
+    while compiled.len() > 1 {
+        let mut rest = compiled.into_iter();
+        compiled = Vec::new();
+        while let Some(a) = rest.next() {
+            compiled.push(match rest.next() {
+                Some(b) => join(Box::new(a), Box::new(b)),
+                None => a,
+            });
+        }
+    }
+    compiled.pop()
+}
+
+/// The parts of `a || b || c`, or of `a && b && c`, in their order.
+fn parts(e: &Expression, any: bool) -> impl Iterator<Item = &Expression> {
+    let mut rest = vec![e];
+    std::iter::from_fn(move || loop {
+        match rest.pop()? {
+            Expression::Or(a, b) if any => rest.extend([&**b, &**a]),
+            Expression::And(a, b) if !any => rest.extend([&**b, &**a]),
+            e => return Some(e),
+        }
+    })
+}
+
+/// The variable and the constant of `?v = c`, or of `?v != c` for a `&&`, if an
+/// [`Index`] can have the constant.
+fn compared(e: &Expression, any: bool) -> Option<(&Variable, &Expression)> {
+    let e = match e {
+        Expression::Not(e) if !any => e,
+        e if any => e,
+        _ => return None,
+    };
+    let Expression::Equal(a, b) = e else {
+        return None;
+    };
+    let (v, constant) = match (&**a, &**b) {
+        (Expression::Variable(v), c) | (c, Expression::Variable(v)) => (v, c),
+        _ => return None,
+    };
+    let exact = match constant {
+        Expression::NamedNode(_) => true,
+        Expression::Literal(l) => literal_kind(l).is_some(),
+        _ => false,
+    };
+    exact.then_some((v, constant))
+}
+
+/// Whether a constant is a string or an integer, with its value.
+fn literal_kind(l: &Literal) -> Option<Option<i64>> {
+    match l.datatype() {
+        xsd::STRING => Some(None),
+        xsd::INTEGER => Some(Some(l.value().parse().ok()?)),
+        _ => None,
+    }
+}
+
 /// Constants that are equal only to the same term, and integers.
 #[derive(Clone, Debug, Default)]
 struct Index {
@@ -101,10 +214,7 @@ impl Index {
             let term = match item {
                 CompiledExpr::NamedNode(n) => Term::NamedNode(n.clone()),
                 CompiledExpr::Literal(l, _) => {
-                    if l.datatype() == xsd::STRING {
-                        index.strings = true;
-                    } else if l.datatype() == xsd::INTEGER {
-                        let value: i64 = l.value().parse().ok()?;
+                    if let Some(value) = literal_kind(l)? {
                         index.integers = true;
                         // This id has the value of every other spelling, such as `007`.
                         // A value that has no such id gets one that no stored term has.
@@ -113,7 +223,7 @@ impl Index {
                             .ids
                             .extend(id.and_then(|v| dict::INLINE_BASE.checked_add(v)));
                     } else {
-                        return None;
+                        index.strings = true;
                     }
                     Term::Literal(l.clone())
                 }

@@ -154,16 +154,20 @@ fn an_index_finds_what_comparisons_find() {
 fn short_lists_few_rows_and_capacity_limits_compare_each_item() {
     let graph = half_of_the_values();
     let mut local = LocalVocab::for_dataset(&graph);
-    let mut b = column(&graph, &mut local);
-    let list: Vec<Term> = terms(EXACT[0]).into_iter().cycle().take(16).collect();
-    assert_eq!(check(&graph, &local, &b, &list), b.rows.len());
-    assert_eq!(check(&graph, &local, &b, &list[..15]), 0);
+    let all = column(&graph, &mut local);
+    let used = |rows: usize, items: usize| {
+        let some = all.rows.iter().cycle().take(rows).cloned().collect();
+        let b = Bindings::unsorted(all.vars.clone(), some);
+        let iris = terms(EXACT[0]).into_iter().cycle().take(items);
+        check(&graph, &local, &b, &iris.collect::<Vec<_>>()) == rows
+    };
+    assert!(used(64, 16) && !used(63, 100));
+    assert!(!used(64, 15) && used(69, 15));
+    assert!(used(342, 3) && !used(341, 3) && !used(5000, 2));
     let strict_numeric_capacity = true;
     #[rustfmt::skip]
     let strict = QueryBudget { strict_numeric_capacity, ..QueryBudget::unlimited() };
-    budget::with_budget(&strict, || assert_eq!(check(&graph, &local, &b, &list), 0));
-    b.rows.truncate(63);
-    assert_eq!(check(&graph, &local, &b, &list), 0);
+    budget::with_budget(&strict, || assert!(!used(64, 16)));
 }
 
 /// FILTER, NOT IN and BIND over rows whose terms come from three sources.
@@ -213,4 +217,184 @@ fn queries_use_the_index() {
         count(&format!("?s :p ?v BIND(?v IN ({iris}) AS ?b) FILTER(?b)")),
         140
     );
+}
+
+/// A chain of `parts` with the same value for every way to nest it.
+fn chain(parts: &[Expression], any: bool, left: bool) -> Expression {
+    let join = |a, b| match any {
+        true => Expression::Or(Box::new(a), Box::new(b)),
+        false => Expression::And(Box::new(a), Box::new(b)),
+    };
+    match left {
+        true => parts.iter().cloned().reduce(join).unwrap(),
+        false => {
+            let mut parts = parts.iter().rev().cloned();
+            let last = parts.next().unwrap();
+            parts.fold(last, |rest, e| join(e, rest))
+        }
+    }
+}
+
+fn condition(text: &str) -> Expression {
+    let q = format!("{PREFIXES}SELECT * {{ FILTER({text}) }}");
+    match spargebra::SparqlParser::new().parse_query(&q).unwrap() {
+        spargebra::Query::Select { pattern, .. } => match pattern {
+            GraphPattern::Project { inner, .. } => match *inner {
+                GraphPattern::Filter { expr, .. } => expr,
+                other => panic!("{other}"),
+            },
+            other => panic!("{other}"),
+        },
+        _ => unreachable!(),
+    }
+}
+
+/// Compares a condition with the same condition without an index, in every row.
+/// Returns how many values an index decided.
+fn indexed(graph: &Graph, local: &LocalVocab, b: &Bindings, e: &Expression) -> usize {
+    let compiled = compile_expr(e, b, local);
+    INDEXED.set(0);
+    for row in &b.rows {
+        let expected = eval_expr(graph, local, b, row, e).unwrap();
+        let found = eval_compiled(graph, local, b, row, &compiled).unwrap();
+        let terms: Vec<_> = row.iter().map(|id| term_of(graph, local, *id)).collect();
+        assert_eq!(
+            format!("{found:?}"),
+            format!("{expected:?}"),
+            "{terms:?} {e}"
+        );
+    }
+    INDEXED.get()
+}
+
+/// Rows with every pair of the values that [`column`] has.
+fn two_columns(graph: &Graph, local: &mut LocalVocab) -> Bindings {
+    let one = column(graph, local);
+    let n = one.rows.len();
+    let rows = (0..n * 7).map(|i| [one.rows[i % n][0], one.rows[i * 5 % (n - 1)][0]]);
+    let vars = ["v", "w"].map(Variable::new_unchecked).to_vec();
+    Bindings::unsorted(vars, rows.map(|row| row.into_iter().collect()).collect())
+}
+
+#[test]
+fn long_chains_become_lists() {
+    let graph = half_of_the_values();
+    let mut local = LocalVocab::for_dataset(&graph);
+    let b = two_columns(&graph, &mut local);
+    let rows = b.rows.len();
+    let some = |n: usize, text: &dyn Fn(usize) -> String| -> Vec<Expression> {
+        (0..n).map(|i| condition(&text(i))).collect()
+    };
+    let iri = |i| format!(":x{i}");
+    for left in [true, false] {
+        let run = |parts: &[Expression], any| indexed(&graph, &local, &b, &chain(parts, any, left));
+        // `?v = c`, in both orders, and `?v != c` in a `&&`.
+        assert_eq!(run(&some(16, &|i| format!("?v = {}", iri(i))), true), rows);
+        assert_eq!(run(&some(16, &|i| format!("{} = ?v", iri(i))), true), rows);
+        assert_eq!(
+            run(&some(16, &|i| format!("?v != {}", iri(i))), false),
+            rows
+        );
+        // Two variables and other conditions in between.
+        let mixed = some(48, &|i| match i % 3 {
+            0 => format!("?v = {}", iri(i)),
+            1 => format!("?w = {}", iri(i)),
+            _ => format!("?v > {i}"),
+        });
+        assert!(run(&mixed, true) > rows);
+        // The other operator inside.
+        for (part, inside, any) in [
+            ("?v = ", "?v = :a && ?w = :b", true),
+            ("?v != ", "?v = :a || ?w = :b", false),
+        ] {
+            let mut parts = some(20, &|i| format!("{part}{}", iri(i)));
+            parts.insert(3, condition(inside));
+            assert!(run(&parts, any) > 0, "{inside}");
+        }
+        // Too short, also for each variable.
+        assert!(rows > 400);
+        assert_eq!(run(&some(2, &|i| format!("?v = {}", iri(i))), true), 0);
+        let halves = some(4, &|i| format!("?{} = {}", ["v", "w"][i % 2], iri(i)));
+        assert_eq!(run(&halves, true), 0);
+        // Not one list: the other operator, other comparisons and other constants.
+        for (part, any) in [
+            ("?v = :x", false),
+            ("?v != :x", true),
+            ("SAMETERM(?v, :x)", true),
+            ("?v < 3", true),
+            ("?v = ?w", true),
+            ("?v = 1.5", true),
+            ("?v = 99999999999999999999", true),
+            ("?v = \"a\"@en", true),
+            ("?v = \"2020-01-01\"^^xsd:date", true),
+            ("STR(?v) = \"a\"", true),
+        ] {
+            assert_eq!(run(&some(20, &|_| part.to_owned()), any), 0, "{part}");
+        }
+        // A list would skip what stands before its later comparisons.
+        for part in ["EXISTS { ?v :p ?w }", "RAND() > 2"] {
+            let mut parts = some(20, &|i| format!("?v = {}", iri(i)));
+            parts.insert(3, condition(part));
+            let e = chain(&parts, true, left);
+            let compiled = format!("{:?}", compile_expr(&e, &b, &local));
+            assert!(!compiled.contains("In("), "{part}");
+        }
+    }
+}
+
+/// A chain needs less stack than its parts would one below the other.
+#[test]
+fn chains_are_not_deep() {
+    fn depth(e: &CompiledExpr) -> usize {
+        match e {
+            CompiledExpr::Or(a, b) | CompiledExpr::And(a, b) => 1 + depth(a).max(depth(b)),
+            _ => 0,
+        }
+    }
+    let graph = half_of_the_values();
+    let mut local = LocalVocab::for_dataset(&graph);
+    let b = two_columns(&graph, &mut local);
+    let parts: Vec<_> = (0..200).map(|i| condition(&format!("?v < {i}"))).collect();
+    for (any, left) in [(true, true), (true, false), (false, true)] {
+        let e = chain(&parts, any, left);
+        assert_eq!(depth(&compile_expr(&e, &b, &local)), 8);
+        assert_eq!(indexed(&graph, &local, &b, &e), 0);
+    }
+}
+
+#[test]
+fn chains_with_lists_keep_their_values() {
+    let graph = half_of_the_values();
+    let mut local = LocalVocab::for_dataset(&graph);
+    let b = two_columns(&graph, &mut local);
+    let constants: Vec<String> = VALUES.split_whitespace().map(str::to_owned).collect();
+    let mut state = 0x5EED_u64;
+    let mut below = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as usize % n
+    };
+    let mut decided = 0;
+    for round in 0..60 {
+        let any = round % 2 == 0;
+        let few = below(4) > 0;
+        let parts: Vec<Expression> = (0..20 + below(60))
+            .map(|_| {
+                let v = ["?v", "?w", "?none"][below(5) / 2];
+                let c = &constants[below(if few { 14 } else { constants.len() })];
+                let op = ["=", "!="][usize::from(any == (below(12) == 0))];
+                condition(&match below(14) {
+                    0 => format!("{v} < {c}"),
+                    1 => format!("BOUND({v})"),
+                    2 => format!("!({v} {op} {c})"),
+                    3 => format!("{c} {op} {v}"),
+                    4 => format!("({v} {op} {c} {} ?w = :a)", ["&&", "||"][below(2)]),
+                    _ => format!("{v} {op} {c}"),
+                })
+            })
+            .collect();
+        decided += indexed(&graph, &local, &b, &chain(&parts, any, below(2) == 0));
+    }
+    assert!(decided > 5_000, "{decided}");
 }
