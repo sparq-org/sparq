@@ -332,8 +332,13 @@ fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<B
     // The grouped bind join opens its own predicate range. Decline common
     // predicates from the stored count before touching that index. Check
     // the actual range below too, since statistics are only a planning hint.
-    if !store.is_compressed()
-        && prepared[seed].est >= CAPPED_SEED_BLOCK
+    // On a compressed store that join decodes a block for every subject.
+    let least = if store.is_compressed() {
+        sparq_core::compress::BLOCK
+    } else {
+        CAPPED_SEED_BLOCK
+    };
+    if prepared[seed].est >= least
         && store
             .pred_stat(id)
             .is_none_or(|stat| stat.count <= scan_limit)
@@ -1498,7 +1503,7 @@ thread_local! {
 }
 
 #[cfg(all(test, feature = "algebra-rewrite"))]
-fn prepare_without_rewrite(q: &str) -> crate::PreparedQuery {
+pub(super) fn prepare_without_rewrite(q: &str) -> crate::PreparedQuery {
     let (raw, versions) = crate::parse_versioned_query(spargebra::SparqlParser::new(), q).unwrap();
     crate::PreparedQuery::from_query_with_versions(raw, versions).unwrap()
 }

@@ -123,6 +123,20 @@ pub(crate) fn component_join_plan(
 pub(super) const ASK_PROBE_LIMIT: usize = 128;
 pub(super) const MIN_PROBE_RANGE: usize = 64 * ASK_PROBE_LIMIT;
 
+/// The edges to visit before joining `scans`, or zero if one of them is too
+/// small. A seek in a compressed index decodes a block. Few seeks are then a
+/// small fraction of the shortest range, and longer ranges allow more.
+pub(super) fn probe_limit<'a>(graph: &Graph, scans: impl Iterator<Item = &'a Prepared>) -> usize {
+    let least = scans.map(|p| p.est).min().unwrap_or(0);
+    if least < MIN_PROBE_RANGE {
+        0
+    } else if graph.store().is_compressed() {
+        (least / (8 * sparq_core::compress::BLOCK)).min(ASK_PROBE_LIMIT)
+    } else {
+        ASK_PROBE_LIMIT
+    }
+}
+
 /// Follow a short chain of fixed predicates from a known term. Each step
 /// binds the previous term as subject (0) or object (2). Charge every
 /// visited edge, including dead ends, against one shared allowance. The
@@ -238,29 +252,27 @@ pub(super) fn try_ask(
     }
     budget::check(0)?;
     // Look for a shared endpoint by walking the second path backwards.
-    // Only speculate on raw indexes when all scans are large.
-    if !graph.store().is_compressed() {
-        let left = prepare_bgp(graph, &plan.components[0].patterns)?;
-        let right = prepare_bgp(graph, &plan.components[1].patterns)?;
-        if left.iter().chain(&right).all(|p| p.est >= MIN_PROBE_RANGE) {
-            let steps = [
-                (left[0].id_pat, 2),
-                (left[1].id_pat, 0),
-                (left[2].id_pat, 0),
-                (right[2].id_pat, 2),
-                (right[1].id_pat, 2),
-                (right[0].id_pat, 0),
-            ];
-            let mut path = smallvec::smallvec![left[0].id_pat[2].unwrap()];
-            let mut remaining = ASK_PROBE_LIMIT;
-            if probe_chain(graph, &steps, &mut path, &mut remaining, &|_| true)
-                && checked_endpoint(graph, local, a, b, path[3], expr)?.is_some()
-            {
-                record_probe();
-                return Ok(Some(true));
-            }
-            budget::check(0)?;
+    // Only speculate when all scans are large.
+    let left = prepare_bgp(graph, &plan.components[0].patterns)?;
+    let right = prepare_bgp(graph, &plan.components[1].patterns)?;
+    let mut remaining = probe_limit(graph, left.iter().chain(&right));
+    if remaining > 0 {
+        let steps = [
+            (left[0].id_pat, 2),
+            (left[1].id_pat, 0),
+            (left[2].id_pat, 0),
+            (right[2].id_pat, 2),
+            (right[1].id_pat, 2),
+            (right[0].id_pat, 0),
+        ];
+        let mut path = smallvec::smallvec![left[0].id_pat[2].unwrap()];
+        if probe_chain(graph, &steps, &mut path, &mut remaining, &|_| true)
+            && checked_endpoint(graph, local, a, b, path[3], expr)?.is_some()
+        {
+            record_probe();
+            return Ok(Some(true));
         }
+        budget::check(0)?;
     }
     let bindings = execute_component_join(graph, local, plan, 1, true)?;
     Ok(Some(!bindings.rows.is_empty()))
@@ -3120,7 +3132,8 @@ mod tests {
                   ex:x{i} ex:value {i} ; ex:link ex:y{i} ; ex:other ex:y{i} ; ex:by ex:y{i} ."
             ));
         }
-        let base = Graph::load_str(&data, "trig").unwrap();
+        let raw = Graph::load_str(&data, "trig").unwrap();
+        let zipped = raw.fork().into_compressed();
         let paths = format!(
             "{PFX} ASK {{ ?d a ex:D ; ex:link ?s . ?e a ex:E ; ex:other ?t .
              ?s ex:value ?a . ?t ex:value ?b FILTER(?a = ?b) }}"
@@ -3131,11 +3144,15 @@ mod tests {
              {{ ?d ex:by ?k, ?a . ?a ex:value ?n FILTER(?a != ?k) }} UNION
              {{ ?e ex:other ?k, ?b . ?b ex:value ?m FILTER(?b != ?k) }} }}"
         );
-        for (pending, fresh, _) in pending_cases(
-            &base,
-            "<http://ex/s> <http://ex/value> <http://ex/m> .",
-            "<http://ex/s> <http://ex/value> <http://ex/n> .",
-        ) {
+        for (pending, fresh, _) in [&raw, &zipped].into_iter().flat_map(|base| {
+            pending_cases(
+                base,
+                "<http://ex/s> <http://ex/value> <http://ex/m> .",
+                "<http://ex/s> <http://ex/value> <http://ex/n> .",
+            )
+        }) {
+            // A compressed range of this size allows eight edges per path.
+            let limit = if pending.store().is_compressed() { 16 } else { 128 };
             #[allow(clippy::single_element_loop)] // without dp-planner
             for q in [
                 &paths,
@@ -3148,7 +3165,7 @@ mod tests {
                 let (answer, scans) = with_scans(|| crate::ask(&pending, q).unwrap());
                 assert_eq!(answer, expected, "{q}");
                 assert!(PROBE_BATCHES.take() > 0, "{q}");
-                assert!((1..=128).contains(&PROBE_EDGES.take()));
+                assert!((1..=limit).contains(&PROBE_EDGES.take()), "{q}");
                 assert_eq!(scans.iter().all(|p| p[2].is_some()), expected, "{q}");
             }
         }
@@ -3182,12 +3199,19 @@ mod tests {
               {{ ?d ex:by ?s, ?a . ?a ex:name ?n FILTER(?s != ?a) }}
               UNION {{ ?d ex:ed ?s, ?a . ?a ex:name ?n FILTER(?s != ?a) }} }}"
         );
-        for (n, late_hit, edges) in [(1200, false, 0), (8500, false, 128), (8500, true, 128)] {
+        for (n, late_hit, first, edges) in [
+            (1200, false, 300, [0, 0]),
+            (8500, false, 300, [128, 16]),
+            (8500, true, 300, [128, 16]),
+            // The second arm gets what the first one has left.
+            (9000, false, 10, [128, 16]),
+        ] {
             let mut data = format!("{PFX} ex:s a ex:Person ; ex:id 1 ; ex:name 0 .");
             for i in 0..300 {
-                data.push_str(&format!(
-                    " ex:d{i} ex:by ex:s, ex:a{i} ; ex:ed ex:s, ex:b{i} ."
-                ));
+                data.push_str(&format!(" ex:d{i} ex:ed ex:s, ex:b{i} ."));
+                if i < first {
+                    data.push_str(&format!(" ex:d{i} ex:by ex:s, ex:a{i} ."));
+                }
             }
             for i in 0..n {
                 data.push_str(&format!(" ex:u{i} ex:name {i} ."));
@@ -3199,11 +3223,14 @@ mod tests {
                 data.push_str(" ex:b299 ex:name 1 .");
             }
             let g = Graph::load_str(&data, "trig").unwrap();
-            let expected = general_bag(&g, &q);
-            assert_eq!(!expected.is_empty(), late_hit);
-            PROBE_EDGES.take();
-            assert_eq!(bag(&g, &q), expected);
-            assert_eq!(PROBE_EDGES.take(), edges);
+            // A compressed store allows each arm fewer edges.
+            for (g, edges) in [g.fork(), g.into_compressed()].into_iter().zip(edges) {
+                let expected = general_bag(&g, &q);
+                assert_eq!(!expected.is_empty(), late_hit);
+                PROBE_EDGES.take();
+                assert_eq!(bag(&g, &q), expected);
+                assert_eq!(PROBE_EDGES.take(), edges);
+            }
         }
     }
 

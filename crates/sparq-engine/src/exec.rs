@@ -795,6 +795,8 @@ mod exact_decimal_tests;
 #[cfg(test)]
 mod wcoj_tests;
 #[cfg(test)]
+mod compressed_tests;
+#[cfg(test)]
 mod function_tests;
 /// sq-98w7z.1 — per-row builtin memoisation: (A) the REGEX/REPLACE
 /// compile memo, (B) the RAND() thread-local PRNG, (C) NOW() query-constancy

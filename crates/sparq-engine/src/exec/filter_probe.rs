@@ -163,16 +163,17 @@ impl<'a> Arm<'a> {
         let [anchor, sibling, end] = self.prepared.as_slice() else {
             return Ok(None);
         };
-        if end.pos_vars[0].as_ref() != Some(self.excluded)
-            || end.est < eqjoin::MIN_PROBE_RANGE
-            || sibling.est < eqjoin::MIN_PROBE_RANGE
-        {
+        let limit = eqjoin::probe_limit(graph, [sibling, end].into_iter()).min(*remaining);
+        if end.pos_vars[0].as_ref() != Some(self.excluded) || limit == 0 {
             return Ok(None);
         }
         let steps = [(anchor.id_pat, 2), (sibling.id_pat, 0), (end.id_pat, 0)];
         let mut path = smallvec::smallvec![key];
         // eligible_arm proved that the inequality with the key is mandatory.
-        if !eqjoin::probe_chain(graph, &steps, &mut path, remaining, &|p| p[2] != key) {
+        let mut left = limit;
+        let found = eqjoin::probe_chain(graph, &steps, &mut path, &mut left, &|p| p[2] != key);
+        *remaining -= limit - left;
+        if !found {
             return Ok(None);
         }
         path.remove(0); // The prefix already binds the key.
@@ -279,15 +280,14 @@ fn try_union(
     }
     let mut sub = FxHashMap::default();
     sub.insert(var.clone(), iri);
-    let probe = ask && !graph.store().is_compressed();
-    let Some(mut l) = Arm::prepare(graph, left, seed, &sub, probe)? else {
+    let Some(mut l) = Arm::prepare(graph, left, seed, &sub, ask)? else {
         return Ok(None);
     };
-    let Some(mut r) = Arm::prepare(graph, right, seed, &sub, probe)? else {
+    let Some(mut r) = Arm::prepare(graph, right, seed, &sub, ask)? else {
         return Ok(None);
     };
     eqjoin::record_probe();
-    if probe {
+    if ask {
         let mut remaining = eqjoin::ASK_PROBE_LIMIT;
         for arm in [&l, &r] {
             if let Some(b) = arm.witness(graph, local, key, &mut remaining)? {

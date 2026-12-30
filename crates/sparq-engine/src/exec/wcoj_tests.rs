@@ -914,67 +914,69 @@ fn sorted_sibling_restricts_only_an_ordered_subject_scan() {
     }
     ttl.push_str(" :a :large 1, 2, 3 . :z :large 4 .");
     let graph = Graph::load_str(&ttl, "turtle").unwrap();
-    let pso = BUILT.contains(&Perm::Pso);
-    let projection = [Variable::new("s").unwrap()];
-    let gt = Some((2, ScanCmp::Num(NumCmp::Gt(2.0))));
-    for (body, predicate, project, filter, kept) in [
-        ("?s :p ?a ; :q ?b", "?s :small ?c", false, None, Some(1)),
-        ("?s :p ?a ; :q ?b", "?s :large ?c", true, None, Some(4)),
-        ("?s :p ?a ; :m ?b", "?s :small ?c", false, None, Some(0)),
-        ("?x :p ?s ; :q ?b", "?s :small ?c", false, None, None),
-        ("?s :m ?a ; :q ?b", "?s :large ?c", true, None, Some(0)),
-        ("?s :p ?a ; :q ?b ; :r ?d", "?s :large ?c", true, None, None),
-        (
-            "?s :p ?a ; :q ?b ; :r ?d ; :t ?e",
-            "?s :large ?c",
-            true,
-            None,
-            Some(3),
-        ),
-        (
-            "?s :only ?a ; :q ?b",
-            "?s :large ?c",
-            true,
-            None,
-            Some(PAR_THRESHOLD),
-        ),
-        ("?s :both ?a ; :q ?b", "?s :large ?c", true, None, None),
-        ("?s :p ?a ; :q ?b", "?s :large ?a", true, None, None),
-        ("?s :p ?a ; :q ?b", "?s :large ?s", true, None, None),
-        ("?s :p ?a ; :q ?b", "?s :large ?c", true, gt, None),
-        ("?s :p ?a ; :q ?b", "?s :r ?c", false, None, None),
-    ] {
-        let query = format!("PREFIX : <urn:> SELECT * WHERE {{ {body} . {predicate} }}");
-        let prepared = prepare_bgp(&graph, &bgp(&query)).unwrap();
-        let last = prepared.len() - 1;
-        let left = (1..last).fold(Leaf(0), |l, i| Join(Box::new(l), Box::new(Leaf(i))));
-        let mut filters = vec![None; last];
-        filters.push(filter);
-        let vars = project.then_some(projection.as_slice());
-        let eval =
-            |tree: &crate::dp::JoinTree| eval_join_tree(&graph, &prepared, tree, &filters, None);
-        let (l, r) = (eval(&left), eval(&Leaf(last)));
-        let reference = match vars {
-            Some(v) => join_projected(l, r, v),
-            None => join_bindings(l, r),
-        };
-        let tree = Join(Box::new(left), Box::new(Leaf(last)));
-        SIBLING_ROWS.take();
-        BINDING_SCANS.take();
-        let actual = eval_join_tree(&graph, &prepared, &tree, &filters, vars);
-        assert_eq!(BINDING_SCANS.take(), prepared.len(), "{query}");
-        assert_eq!(SIBLING_ROWS.take(), kept.filter(|_| pso), "{query}");
-        assert_eq!(actual.vars, reference.vars, "{query}");
-        assert_eq!(actual.sorted_by, reference.sorted_by, "{query}");
-        assert!(actual.rows == reference.rows, "{query}");
-        if kept == Some(1) {
-            let limits = crate::QueryBudget {
-                max_rows: Some(graph.len()),
-                ..Default::default()
+    for graph in [graph.fork(), graph.into_compressed()] {
+        let pso = BUILT.contains(&Perm::Pso);
+        let projection = [Variable::new("s").unwrap()];
+        let gt = Some((2, ScanCmp::Num(NumCmp::Gt(2.0))));
+        for (body, predicate, project, filter, kept) in [
+            ("?s :p ?a ; :q ?b", "?s :small ?c", false, None, Some(1)),
+            ("?s :p ?a ; :q ?b", "?s :large ?c", true, None, Some(4)),
+            ("?s :p ?a ; :m ?b", "?s :small ?c", false, None, Some(0)),
+            ("?x :p ?s ; :q ?b", "?s :small ?c", false, None, None),
+            ("?s :m ?a ; :q ?b", "?s :large ?c", true, None, Some(0)),
+            ("?s :p ?a ; :q ?b ; :r ?d", "?s :large ?c", true, None, None),
+            (
+                "?s :p ?a ; :q ?b ; :r ?d ; :t ?e",
+                "?s :large ?c",
+                true,
+                None,
+                Some(3),
+            ),
+            (
+                "?s :only ?a ; :q ?b",
+                "?s :large ?c",
+                true,
+                None,
+                Some(PAR_THRESHOLD),
+            ),
+            ("?s :both ?a ; :q ?b", "?s :large ?c", true, None, None),
+            ("?s :p ?a ; :q ?b", "?s :large ?a", true, None, None),
+            ("?s :p ?a ; :q ?b", "?s :large ?s", true, None, None),
+            ("?s :p ?a ; :q ?b", "?s :large ?c", true, gt, None),
+            ("?s :p ?a ; :q ?b", "?s :r ?c", false, None, None),
+        ] {
+            let query = format!("PREFIX : <urn:> SELECT * WHERE {{ {body} . {predicate} }}");
+            let prepared = prepare_bgp(&graph, &bgp(&query)).unwrap();
+            let last = prepared.len() - 1;
+            let left = (1..last).fold(Leaf(0), |l, i| Join(Box::new(l), Box::new(Leaf(i))));
+            let mut filters = vec![None; last];
+            filters.push(filter);
+            let vars = project.then_some(projection.as_slice());
+            let eval =
+                |tree: &crate::dp::JoinTree| eval_join_tree(&graph, &prepared, tree, &filters, None);
+            let (l, r) = (eval(&left), eval(&Leaf(last)));
+            let reference = match vars {
+                Some(v) => join_projected(l, r, v),
+                None => join_bindings(l, r),
             };
-            let capped = budget::with_budget(&limits, || eval(&tree));
-            assert_eq!(SIBLING_ROWS.take(), None);
-            assert_eq!(capped.rows, reference.rows);
+            let tree = Join(Box::new(left), Box::new(Leaf(last)));
+            SIBLING_ROWS.take();
+            BINDING_SCANS.take();
+            let actual = eval_join_tree(&graph, &prepared, &tree, &filters, vars);
+            assert_eq!(BINDING_SCANS.take(), prepared.len(), "{query}");
+            assert_eq!(SIBLING_ROWS.take(), kept.filter(|_| pso), "{query}");
+            assert_eq!(actual.vars, reference.vars, "{query}");
+            assert_eq!(actual.sorted_by, reference.sorted_by, "{query}");
+            assert!(actual.rows == reference.rows, "{query}");
+            if kept == Some(1) {
+                let limits = crate::QueryBudget {
+                    max_rows: Some(graph.len()),
+                    ..Default::default()
+                };
+                let capped = budget::with_budget(&limits, || eval(&tree));
+                assert_eq!(SIBLING_ROWS.take(), None);
+                assert_eq!(capped.rows, reference.rows);
+            }
         }
     }
 }

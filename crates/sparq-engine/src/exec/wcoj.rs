@@ -1111,6 +1111,29 @@ pub(super) fn bind_join_to(
     .map(|result| result.expect("unbounded join cannot decline"))
 }
 
+/// The matches of `pattern`, or the first of them if there are more than `max`.
+pub(super) fn scan_at_most<'a>(
+    store: &'a sparq_core::store::TripleStore,
+    pattern: &IdPattern,
+    max: usize,
+) -> sparq_core::store::Scan<'a> {
+    use std::ops::ControlFlow::{Break, Continue};
+    let (mut rows, mut perm) = (Vec::new(), sparq_core::store::Perm::Spo);
+    let _ = store.scan_batches(pattern, None, |scan| {
+        perm = scan.perm;
+        rows.extend_from_slice(&scan.rows);
+        if rows.len() > max {
+            Break(())
+        } else {
+            Continue(())
+        }
+    });
+    sparq_core::store::Scan {
+        rows: rows.into(),
+        perm,
+    }
+}
+
 /// A speculative plan may discard the whole join before a skewed key
 /// expands. The trial allowance counts the raw product even when the
 /// next join rejects a key. It is separate from sticky budget failures.
@@ -1245,9 +1268,19 @@ fn bind_join_inner<const TRIAL: bool>(
         } else {
             let mut bound = *id_pat;
             bound[pp] = Some(val);
-            let probe = store.scan(&bound);
+            // A compressed scan would decode every match of the key first.
+            let bounded = TRIAL && store.is_compressed();
+            let probe = if bounded {
+                scan_at_most(store, &bound, max_matches)
+            } else {
+                store.scan(&bound)
+            };
             #[cfg(test)]
-            bind_join_run_grouping::observe_scan(probe.perm);
+            {
+                bind_join_run_grouping::observe_scan(probe.perm);
+                let rows = &bind_join_run_grouping::PROBED_ROWS;
+                rows.set(rows.get() + probe.rows.len());
+            }
             if TRIAL && probe.rows.len() > max_matches {
                 return Ok(None);
             }
@@ -4884,7 +4917,6 @@ pub(super) fn try_project_scans(
                     || left.vars.first() != Some(subject)
                     || left.col(object).is_some()
                     || (projected && left.vars.len() == Row::new().inline_size())
-                    || graph.store().is_compressed()
                     || left.rows.first().is_some_and(|row| row[0] == NO_ID)
                 {
                     return None;
