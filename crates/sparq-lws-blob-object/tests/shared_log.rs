@@ -2,7 +2,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -20,7 +19,9 @@ use object_store::{
     ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload,
     PutResult,
 };
-use sparq_lws_blob_object::{Error, Lease, ObjectBlobStore, Place, SharedLog, Step, Stream};
+use sparq_lws_blob_object::{
+    Error, Follower, Image, Images, Lease, Next, ObjectBlobStore, Place, SharedLog, Step, Stream,
+};
 
 type Put = (Path, PutPayload, PutOptions);
 
@@ -98,17 +99,27 @@ impl Unreliable {
         }
     }
 
-    async fn objects(&self) -> Vec<String> {
-        let root = Path::from("tenant/blobs/writer/log");
+    async fn names(&self, under: &str) -> Vec<String> {
+        let root = Path::from("tenant/blobs/writer").join(under);
         let list = self.inner.list(Some(&root));
         let names = list.map_ok(|meta| {
             let parts = meta.location.prefix_match(&root).unwrap();
-            let numbers = parts.map(|part| part.as_ref().parse::<u64>().unwrap());
-            numbers.map(|n| n.to_string()).collect::<Vec<_>>().join("/")
+            let parts: Vec<_> = parts.map(|part| part.as_ref().to_owned()).collect();
+            parts.join("/")
         });
         let mut names: Vec<_> = names.try_collect().await.unwrap();
         names.sort();
         names
+    }
+
+    /// The objects of the log, without the zeros in their names.
+    async fn objects(&self) -> Vec<String> {
+        let short = |name: String| {
+            let numbers = name.split('/').map(|part| part.parse::<u64>().unwrap());
+            numbers.map(|n| n.to_string()).collect::<Vec<_>>().join("/")
+        };
+        let names = self.names("log").await;
+        names.into_iter().map(short).collect()
     }
 }
 
@@ -142,10 +153,14 @@ impl ObjectStore for Unreliable {
     }
     async fn put_multipart_opts(
         &self,
-        _: &Path,
-        _: PutMultipartOptions,
+        path: &Path,
+        options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        unreachable!()
+        self.wait().await;
+        if self.down.load(Relaxed) {
+            return Err(no_answer());
+        }
+        self.inner.put_multipart_opts(path, options).await
     }
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
         self.wait().await;
@@ -212,17 +227,44 @@ fn epoch_of(value: u64) -> u64 {
 
 /// An index on a disk: all values, in order.
 type Disk = RefCell<Option<Vec<u64>>>;
-/// Images that were stored, by their names.
-type Images = RefCell<HashMap<String, Vec<u64>>>;
-
 /// The log goes on here. A real index knows this from its position alone too.
 fn after(index: &[u64]) -> Place {
     let epoch = index.last().map_or(0, |value| epoch_of(*value));
     place(epoch, 1 + index.len() as u64)
 }
 
-fn empty_image() -> Images {
-    RefCell::new(HashMap::from([("empty".to_owned(), Vec::new())]))
+async fn store_image(log: &SharedLog, id: &str, index: &[u64]) -> Result<(), Error> {
+    let bytes: Vec<u8> = index.iter().flat_map(|value| value.to_le_bytes()).collect();
+    let mut upload = log.upload_image(id, bytes.len() as u64).await?;
+    for piece in bytes.chunks(20) {
+        upload.write(Bytes::copy_from_slice(piece)).await?;
+    }
+    upload.finish().await
+}
+
+/// Read an image in two requests, as after an interruption.
+async fn load_image(log: &SharedLog, id: &str) -> Result<Vec<u64>, Error> {
+    let length = log.image_length(id).await?;
+    let mut bytes = Vec::new();
+    while (bytes.len() as u64) < length {
+        let mut pieces = log.read_image(id, bytes.len() as u64).await?;
+        while let Some(piece) = pieces.next().await {
+            let half = length.div_ceil(2) as usize;
+            let piece = piece?;
+            bytes.extend_from_slice(&piece[..piece.len().min(half)]);
+            if piece.len() > half {
+                break;
+            }
+        }
+    }
+    let number = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap());
+    Ok(bytes.chunks_exact(8).map(number).collect())
+}
+
+/// Set up the log with an empty image.
+async fn begin(log: &SharedLog) -> Result<bool, Error> {
+    store_image(log, "0-empty", &[]).await?;
+    log.begin("0-empty", START).await
 }
 
 /// The process may stop after each entry, as in a journal that was not yet synced.
@@ -233,30 +275,95 @@ async fn extend(disk: &Disk, new: &[u64]) {
     }
 }
 
+/// The part of the log of one process, and its images.
+struct Writer {
+    log: SharedLog,
+    stream: Stream,
+    images: Box<Images>,
+}
+
+impl std::ops::Deref for Writer {
+    type Target = Stream;
+    fn deref(&self) -> &Stream {
+        &self.stream
+    }
+}
+
+impl std::ops::DerefMut for Writer {
+    fn deref_mut(&mut self) -> &mut Stream {
+        &mut self.stream
+    }
+}
+
+impl Writer {
+    async fn is_current(&self) -> Result<bool, Error> {
+        self.log.is_current(self.next().epoch).await
+    }
+
+    async fn publish(&mut self, disk: &Disk, name: &str) -> Result<bool, Error> {
+        let index = disk.borrow().clone().unwrap();
+        let id = format!("{}-{name}", self.next().epoch);
+        store_image(&self.log, &id, &index).await?;
+        self.images.publish(&id, after(&index)).await
+    }
+}
+
+/// Put `image` in the place of the index.
+async fn load(log: &SharedLog, image: &Image, disk: &Disk) -> Result<(), Error> {
+    let index = load_image(log, &image.id).await;
+    if index == Err(Error::NotFound) {
+        // Only an image that is not the newest one any more is deleted.
+        assert_ne!(log.image().await?.as_ref(), Some(image));
+        return Err(Error::Backend);
+    }
+    let index = index?;
+    assert_eq!(after(&index), image.from);
+    *disk.borrow_mut() = Some(index);
+    Ok(())
+}
+
 /// Bring the index on `disk` to the end of the log. `None` if somebody else is ahead.
-async fn take_over(
+async fn take_over(log: &SharedLog, lease: &Lease, disk: &Disk) -> Result<Option<Writer>, Error> {
+    let at = disk.borrow().as_deref().map(after);
+    end_log(log, log.follow(at), lease, disk).await
+}
+
+async fn end_log(
     log: &SharedLog,
+    follower: Follower,
     lease: &Lease,
     disk: &Disk,
-    images: &Images,
-) -> Result<Option<Stream>, Error> {
-    let mut takeover = log.take_over(lease, disk.borrow().as_deref().map(after));
+) -> Result<Option<Writer>, Error> {
+    let mut takeover = follower.take_over(lease);
     loop {
         match takeover.next().await? {
-            Step::Load(image) => {
-                let index = images.borrow()[&image.id].clone();
-                assert_eq!(after(&index), image.from);
-                *disk.borrow_mut() = Some(index);
-            }
+            Step::Load(image) => load(log, &image, disk).await?,
             Step::Apply(entries) => extend(disk, &values(&entries)).await,
-            Step::Begin(mut stream) => {
-                let first = [stream.next().epoch * 1000];
-                let started = write(&mut stream, disk, &first).await?;
-                return Ok(started.then_some(stream));
+            Step::Begin(stream, images) => {
+                let log = log.clone();
+                let mut writer = Writer {
+                    log,
+                    stream,
+                    images,
+                };
+                let first = [writer.next().epoch * 1000];
+                let started = write(&mut writer, disk, &first).await?;
+                return Ok(started.then_some(writer));
             }
             Step::Lost => return Ok(None),
         }
     }
+}
+
+/// Bring the index on `disk` to everything that is committed.
+async fn catch_up(log: &SharedLog, follower: &mut Follower, disk: &Disk) -> Result<(), Error> {
+    while let Some(next) = follower.next().await? {
+        match next {
+            Next::Load(image) => load(log, &image, disk).await?,
+            Next::Apply(entries) => extend(disk, &values(&entries)).await,
+        }
+    }
+    Ok(())
 }
 
 /// Commit in the log first and on the disk second.
@@ -268,33 +375,21 @@ async fn write(stream: &mut Stream, disk: &Disk, new: &[u64]) -> Result<bool, Er
     Ok(stored)
 }
 
-async fn publish(
-    stream: &mut Stream,
-    disk: &Disk,
-    images: &Images,
-    id: &str,
-) -> Result<bool, Error> {
-    let index = disk.borrow().clone().unwrap();
-    let from = after(&index);
-    images.borrow_mut().insert(id.to_owned(), index);
-    stream.publish(id, from).await
-}
-
 /// The first writer, from an empty image.
-async fn first_writer(log: &SharedLog, disk: &Disk, images: &Images) -> (Lease, Stream) {
-    assert!(log.begin("empty", START).await.unwrap());
-    next_writer(log, disk, images).await
+async fn first_writer(log: &SharedLog, disk: &Disk) -> (Lease, Writer) {
+    assert!(begin(log).await.unwrap());
+    next_writer(log, disk).await
 }
 
-async fn next_writer(log: &SharedLog, disk: &Disk, images: &Images) -> (Lease, Stream) {
+async fn next_writer(log: &SharedLog, disk: &Disk) -> (Lease, Writer) {
     loop {
         let seen = log.lease().await.unwrap();
         let id = format!("p{}", seen.as_ref().map_or(1, |lease| lease.epoch + 1));
         // Only a late claim of a process that is gone can be faster.
         let claimed = log.claim(seen.as_ref(), &id, "http://a").await;
         if let Some(lease) = claimed.unwrap() {
-            let stream = take_over(log, &lease, disk, images).await;
-            return (lease, stream.unwrap().expect("nobody else is there"));
+            let writer = take_over(log, &lease, disk).await;
+            return (lease, writer.unwrap().expect("nobody else is there"));
         }
     }
 }
@@ -302,15 +397,15 @@ async fn next_writer(log: &SharedLog, disk: &Disk, images: &Images) -> (Lease, S
 #[tokio::test]
 async fn a_new_writer_goes_on_where_the_last_one_ended() {
     let store = Unreliable::new(1, 0);
-    let (log, images) = (store.log(), empty_image());
+    let log = store.log();
     let (one, two) = (Disk::default(), Disk::default());
-    let (_, mut first) = first_writer(&log, &one, &images).await;
+    let (_, mut first) = first_writer(&log, &one).await;
     assert_eq!(first.next(), place(1, 2));
     assert!(write(&mut first, &one, &[1001, 1002]).await.unwrap());
     assert!(write(&mut first, &one, &[1003]).await.unwrap());
     assert!(first.is_current().await.unwrap());
 
-    let (_, mut second) = next_writer(&log, &two, &images).await;
+    let (_, mut second) = next_writer(&log, &two).await;
     let all = [1000, 1001, 1002, 1003, 2000];
     assert_eq!(*two.borrow().as_ref().unwrap(), all);
     assert_eq!(second.next(), place(2, 6));
@@ -318,11 +413,11 @@ async fn a_new_writer_goes_on_where_the_last_one_ended() {
     // The first one was only slow. It cannot commit, publish or answer any more.
     assert!(!write(&mut first, &one, &[1004]).await.unwrap());
     assert!(!first.is_current().await.unwrap());
-    assert!(publish(&mut second, &two, &images, "two").await.unwrap());
-    assert!(!publish(&mut first, &one, &images, "one").await.unwrap());
+    assert!(second.publish(&two, "two").await.unwrap());
+    assert!(!first.publish(&one, "one").await.unwrap());
 
     // It goes on from its own index as the third.
-    let (_, third) = next_writer(&log, &one, &images).await;
+    let (_, third) = next_writer(&log, &one).await;
     assert_eq!(
         *one.borrow().as_ref().unwrap(),
         [&all[..], &[3000]].concat()
@@ -335,28 +430,51 @@ async fn a_new_writer_goes_on_where_the_last_one_ended() {
 #[tokio::test]
 async fn old_objects_are_deleted_but_never_a_seal() {
     let store = Unreliable::new(1, 0);
-    let (log, images) = (store.log(), empty_image());
+    let log = store.log();
     let (one, two) = (Disk::default(), Disk::default());
-    let (_, mut first) = first_writer(&log, &one, &images).await;
+    let (_, mut first) = first_writer(&log, &one).await;
     assert!(write(&mut first, &one, &[1001]).await.unwrap());
-    let (_, mut second) = next_writer(&log, &two, &images).await;
+    let (_, mut second) = next_writer(&log, &two).await;
+    assert_eq!(second.images.entries_after(), 3);
     assert!(write(&mut second, &two, &[2001]).await.unwrap());
-    assert!(publish(&mut second, &two, &images, "two").await.unwrap());
-    assert!(write(&mut second, &two, &[2002]).await.unwrap());
-
-    // An image can neither go back nor contain more than the log.
-    for wrong in [START, place(2, 8), place(3, 1)] {
-        let refused = second.publish("wrong", wrong).await;
-        assert_eq!(refused, Err(Error::Configuration));
+    // An image that was never published, one of a writer after this one, and a foreign object.
+    for id in ["1-unused", "3-later"] {
+        store_image(&log, id, &[7]).await.unwrap();
     }
-    let past = place(2, 6);
-    assert_eq!(second.forget_before(past).await, Err(Error::Configuration));
-    let from = second.image().from;
-    // The writer that was replaced may delete at the same time.
-    let both = join(second.forget_before(from), second.forget_before(from)).await;
-    assert_eq!(both.0.unwrap() + both.1.unwrap(), 4);
+    let path = Path::from("tenant/blobs/writer/images/foreign");
+    store.inner.put(&path, "x".into()).await.unwrap();
+
+    assert!(second.publish(&two, "a").await.unwrap());
+    assert_eq!(second.images.entries_after(), 0);
+    // Somebody may still load the image before it, and then needs the log from there on.
+    assert_eq!(second.images.delete_old().await, Ok(1));
+    assert_eq!(store.objects().await.len(), 6);
+    let images = ["0-empty", "2-a", "3-later", "foreign"];
+    assert_eq!(store.names("images").await, images);
+    assert!(write(&mut second, &two, &[2002]).await.unwrap());
+    assert_eq!(second.images.entries_after(), 1);
+
+    // An image can neither go back nor contain more than the log, and it tells its writer.
+    let wrong = [
+        ("2-a", place(2, 6)),
+        ("2-b", START),
+        ("2-b", place(2, 7)),
+        ("2-b", place(3, 1)),
+        ("1-b", place(2, 6)),
+        ("b", place(2, 6)),
+    ];
+    for (id, from) in wrong {
+        let refused = second.images.publish(id, from).await;
+        assert_eq!(refused, Err(Error::Configuration), "{id} {from:?}");
+    }
+    assert!(second.publish(&two, "b").await.unwrap());
+    // Several may delete at the same time.
+    let both = join(second.images.delete_old(), second.images.delete_old()).await;
+    assert_eq!(both.0.unwrap() + both.1.unwrap(), 5);
     assert_eq!(store.objects().await, ["0/1", "1/3", "2/5"]);
-    assert_eq!(second.forget_before(from).await, Ok(0));
+    let images = ["2-a", "2-b", "3-later", "foreign"];
+    assert_eq!(store.names("images").await, images);
+    assert_eq!(second.images.delete_old().await, Ok(0));
 
     // The slot of the paused writer's last entry is free again. What it then sends is not part
     // of the log any more, and its next slot has the seal.
@@ -367,17 +485,99 @@ async fn old_objects_are_deleted_but_never_a_seal() {
 
     // An index from before the deletion has to be replaced by the image.
     *one.borrow_mut() = Some(vec![1000]);
-    let (_, _third) = next_writer(&log, &one, &images).await;
+    let (_, _third) = next_writer(&log, &one).await;
     let all = [1000, 1001, 2000, 2001, 2002, 3000];
     assert_eq!(*one.borrow().as_ref().unwrap(), all);
 }
 
 #[tokio::test]
+async fn a_follower_gets_every_entry_and_can_become_the_writer() {
+    let store = Unreliable::new(1, 0);
+    let log = store.log();
+    let (one, two) = (Disk::default(), Disk::default());
+    let mut follower = log.follow(None);
+    // Nothing was set up yet.
+    assert_eq!(follower.next().await.err(), Some(Error::NotFound));
+    let (_, mut first) = first_writer(&log, &one).await;
+    for round in 0..3 {
+        assert!(write(&mut first, &one, &[1001 + round]).await.unwrap());
+        catch_up(&log, &mut follower, &two).await.unwrap();
+        assert_eq!(two, one);
+        assert!(follower.next().await.unwrap().is_none());
+    }
+
+    // It fell behind, and the log that it needs is gone.
+    for (round, name) in ["a", "b"].into_iter().enumerate() {
+        assert!(write(&mut first, &one, &[1010 + round as u64])
+            .await
+            .unwrap());
+        assert!(first.publish(&one, name).await.unwrap());
+        first.images.delete_old().await.unwrap();
+    }
+    assert!(write(&mut first, &one, &[1020]).await.unwrap());
+    catch_up(&log, &mut follower, &two).await.unwrap();
+    assert_eq!(two, one);
+
+    // It follows into the stream of the next writer, and then ends that one itself.
+    let (_, mut second) = next_writer(&log, &one).await;
+    catch_up(&log, &mut follower, &two).await.unwrap();
+    assert_eq!(two, one);
+    assert!(write(&mut second, &one, &[2001]).await.unwrap());
+    let seen = log.lease().await.unwrap();
+    let lease = log.claim(seen.as_ref(), "c", "http://c").await.unwrap();
+    let third = end_log(&log, follower, &lease.unwrap(), &two).await;
+    assert!(third.unwrap().is_some());
+    extend(&one, &[3000]).await;
+    assert_eq!(two, one);
+    assert!(!write(&mut second, &one, &[2002]).await.unwrap());
+
+    // A process that starts again inside a group gets the rest of it.
+    let (_, mut fourth) = next_writer(&log, &two).await;
+    assert!(write(&mut fourth, &two, &[4001, 4002, 4003]).await.unwrap());
+    let all = two.borrow().clone().unwrap();
+    for len in 1..=all.len() {
+        *one.borrow_mut() = Some(all[..len].to_vec());
+        let mut follower = log.follow(one.borrow().as_deref().map(after));
+        catch_up(&log, &mut follower, &one).await.unwrap();
+        assert_eq!(one, two, "from {len}");
+    }
+}
+
+#[tokio::test]
+async fn an_upload_is_seen_when_it_is_complete() {
+    let store = Unreliable::new(1, 0);
+    let log = store.log();
+    let missing = log.read_image("1-a", 0).await.err();
+    assert_eq!(missing, Some(Error::NotFound));
+    let mut upload = log.upload_image("1-a", 1 << 40).await.unwrap();
+    // More than one part.
+    let piece = Bytes::from(vec![7; 1 << 20]);
+    for _ in 0..240 {
+        upload.write(piece.clone()).await.unwrap();
+    }
+    assert!(store.names("images").await.is_empty());
+    upload.finish().await.unwrap();
+    assert_eq!(log.image_length("1-a").await, Ok(240 << 20));
+    let rest = log.read_image("1-a", (240 << 20) - 3).await.unwrap();
+    let rest: Vec<Bytes> = rest.try_collect().await.unwrap();
+    assert_eq!(rest.concat(), [7; 3]);
+
+    let mut upload = log.upload_image("1-b", 1).await.unwrap();
+    upload.write(piece).await.unwrap();
+    upload.abort().await.unwrap();
+    assert_eq!(store.names("images").await, ["1-a"]);
+    for id in ["a", "x-a", "1-A", "1-a/b", "1-.."] {
+        let refused = log.upload_image(id, 1).await.err();
+        assert_eq!(refused, Some(Error::InvalidKey), "{id}");
+    }
+}
+
+#[tokio::test]
 async fn an_index_that_ends_inside_a_group_gets_the_rest_of_it() {
     let store = Unreliable::new(1, 0);
-    let (log, images) = (store.log(), empty_image());
+    let log = store.log();
     let (one, two) = (Disk::default(), Disk::default());
-    let (_, mut first) = first_writer(&log, &one, &images).await;
+    let (_, mut first) = first_writer(&log, &one).await;
     assert!(write(&mut first, &one, &[1001]).await.unwrap());
     let group = [1002, 1003, 1004, 1005];
     assert!(write(&mut first, &one, &group).await.unwrap());
@@ -386,21 +586,22 @@ async fn an_index_that_ends_inside_a_group_gets_the_rest_of_it() {
     let mut all = one.borrow().clone().unwrap();
     for len in 1..=6 {
         *two.borrow_mut() = Some(all[..len].to_vec());
-        let (_, stream) = next_writer(&log, &two, &images).await;
+        let (_, stream) = next_writer(&log, &two).await;
         let epoch = stream.next().epoch;
         all.push(epoch * 1000);
         assert_eq!(*two.borrow().as_ref().unwrap(), all, "from {len}");
     }
 
     // An image from the end of the index, and one from after it.
-    let (_, mut last) = next_writer(&log, &two, &images).await;
+    let (_, mut last) = next_writer(&log, &two).await;
+    assert!(last.publish(&two, "before").await.unwrap());
     assert!(write(&mut last, &two, &[8001, 8002]).await.unwrap());
-    assert!(publish(&mut last, &two, &images, "last").await.unwrap());
-    last.forget_before(last.image().from).await.unwrap();
+    assert!(last.publish(&two, "last").await.unwrap());
+    last.images.delete_old().await.unwrap();
     let all = two.borrow().clone().unwrap();
     for (len, epoch) in [(all.len(), 9), (all.len() - 1, 10), (3, 11)] {
         *one.borrow_mut() = Some(all[..len].to_vec());
-        next_writer(&log, &one, &images).await;
+        next_writer(&log, &one).await;
         let index = one.borrow().clone().unwrap();
         assert!(index.starts_with(&all), "{index:?} from {len}");
         assert_eq!(index.last(), Some(&(epoch * 1000)));
@@ -412,8 +613,8 @@ async fn an_index_with_more_than_the_log_is_reported() {
     // An object that somebody deleted, and an entry that was never stored.
     for deleted in [false, true] {
         let store = Unreliable::new(1, 0);
-        let (log, images, disk) = (store.log(), empty_image(), Disk::default());
-        let (_, mut writer) = first_writer(&log, &disk, &images).await;
+        let (log, disk) = (store.log(), Disk::default());
+        let (_, mut writer) = first_writer(&log, &disk).await;
         assert!(write(&mut writer, &disk, &[1001, 1002]).await.unwrap());
         if deleted {
             let path = Path::from(format!("tenant/blobs/writer/log/{:020}/{:020}", 1, 2));
@@ -423,7 +624,7 @@ async fn an_index_with_more_than_the_log_is_reported() {
         }
         let seen = log.lease().await.unwrap();
         let lease = log.claim(seen.as_ref(), "b", "http://b").await.unwrap();
-        let next = take_over(&log, &lease.unwrap(), &disk, &images).await;
+        let next = take_over(&log, &lease.unwrap(), &disk).await;
         assert_eq!(next.err(), Some(Error::Damaged), "deleted {deleted}");
         // Nothing was written, so the log is as it was.
         assert_eq!(store.objects().await.len(), 3 - usize::from(deleted));
@@ -433,37 +634,43 @@ async fn an_index_with_more_than_the_log_is_reported() {
 #[tokio::test]
 async fn one_of_two_candidates_wins() {
     let store = Unreliable::new(1, 0);
-    let (log, images) = (store.log(), empty_image());
-    assert!(log.begin("empty", START).await.unwrap());
-    assert!(!log.begin("other", START).await.unwrap());
+    let log = store.log();
+    assert!(begin(&log).await.unwrap());
+    assert!(!log.begin("0-other", START).await.unwrap());
     assert_eq!(log.lease().await, Ok(None));
     let mut lease = log.claim(None, "a", "http://a").await.unwrap().unwrap();
     assert_eq!(log.claim(None, "b", "http://b").await, Ok(None));
     let seen = log.lease().await.unwrap().unwrap();
-    assert_eq!((seen.epoch, seen.address.as_str()), (1, "http://a"));
+    assert_eq!((seen.epoch, seen.address.as_deref()), (1, Some("http://a")));
     assert!(log.renew(&mut lease).await.unwrap());
     // The holder was alive in between.
     assert_eq!(log.claim(Some(&seen), "b", "http://b").await, Ok(None));
     let seen = log.lease().await.unwrap().unwrap();
     assert_eq!(seen, lease);
     assert_eq!(seen.renewal, 1);
+    // It gives the lease back.
+    assert!(log.release(&mut lease).await.unwrap());
+    assert_eq!(log.claim(Some(&seen), "b", "http://b").await, Ok(None));
+    let seen = log.lease().await.unwrap().unwrap();
+    assert_eq!((seen.epoch, seen.address.as_ref()), (1, None));
     let next = log.claim(Some(&seen), "b", "http://b").await.unwrap();
     assert_eq!(next.as_ref().unwrap().epoch, 2);
     assert!(!log.renew(&mut lease).await.unwrap());
+    assert!(!log.release(&mut lease).await.unwrap());
 
     // The lower epoch finds the seal of the higher one, wherever it is by then.
     let (one, two) = (Disk::default(), Disk::default());
-    let ahead = take_over(&log, &next.unwrap(), &two, &images).await;
+    let ahead = take_over(&log, &next.unwrap(), &two).await;
     assert!(ahead.unwrap().is_some());
-    let behind = take_over(&log, &lease, &one, &images).await;
+    let behind = take_over(&log, &lease, &one).await;
     assert!(behind.unwrap().is_none());
 }
 
 #[tokio::test]
 async fn an_unclear_append_can_only_be_repeated() {
     let store = Unreliable::new(5, 0);
-    let (log, images, disk) = (store.log(), empty_image(), Disk::default());
-    let (_, mut writer) = first_writer(&log, &disk, &images).await;
+    let (log, disk) = (store.log(), Disk::default());
+    let (_, mut writer) = first_writer(&log, &disk).await;
     let entry = segment(writer.next(), &[1001]);
     store.down.store(true, Relaxed);
     assert_eq!(writer.append(entry.clone()).await, Err(Error::Backend));
@@ -518,13 +725,13 @@ async fn a_damaged_object_is_reported() {
     ];
     for body in bad {
         let store = Unreliable::new(1, 0);
-        let (log, images, disk) = (store.log(), empty_image(), Disk::default());
-        first_writer(&log, &disk, &images).await;
+        let (log, disk) = (store.log(), Disk::default());
+        first_writer(&log, &disk).await;
         let path = Path::from(format!("tenant/blobs/writer/log/{:020}/{:020}", 1, 2));
         store.inner.put(&path, body.into()).await.unwrap();
         let lease = log.lease().await.unwrap();
         let lease = log.claim(lease.as_ref(), "b", "http://b").await;
-        let next = take_over(&log, &lease.unwrap().unwrap(), &disk, &images).await;
+        let next = take_over(&log, &lease.unwrap().unwrap(), &disk).await;
         assert_eq!(next.err(), Some(Error::Damaged));
     }
     let store = Unreliable::new(1, 0);
@@ -538,8 +745,10 @@ async fn a_damaged_object_is_reported() {
         store.inner.put(&path, body.into()).await.unwrap();
         assert_eq!(store.log().lease().await, Err(Error::Damaged), "{body}");
     }
-    let two_words = store.log().claim(None, "a b", "http://a").await;
-    assert_eq!(two_words, Err(Error::Configuration));
+    for (holder, address) in [("a b", "http://a"), ("a", ""), ("a", "-")] {
+        let refused = store.log().claim(None, holder, address).await;
+        assert_eq!(refused, Err(Error::Configuration));
+    }
 }
 
 /// Stops polling after some steps: a crash at any request.
@@ -565,34 +774,35 @@ struct Observer {
 }
 
 /// One life of a server process.
-async fn live(
-    dice: &Dice,
-    log: &SharedLog,
-    disk: &Disk,
-    images: &Images,
-    observer: &Observer,
-) -> Result<(), Error> {
+async fn live(dice: &Dice, log: &SharedLog, disk: &Disk, observer: &Observer) -> Result<(), Error> {
+    let mut follower = log.follow(disk.borrow().as_deref().map(after));
+    for _ in 0..dice.roll(4) {
+        let before = observer.confirmed.borrow().clone();
+        catch_up(log, &mut follower, disk).await?;
+        let index = disk.borrow().clone().unwrap();
+        let has_all = before.iter().all(|value| index.contains(value));
+        assert!(has_all, "{before:?} is not in {index:?}");
+    }
     let seen = log.lease().await?;
     let id = dice.roll(u64::MAX).to_string();
     let Some(mut lease) = log.claim(seen.as_ref(), &id, "http://a").await? else {
         return Ok(());
     };
-    let Some(mut stream) = take_over(log, &lease, disk, images).await? else {
+    let Some(mut writer) = end_log(log, follower, &lease, disk).await? else {
         return Ok(());
     };
     *observer.writers.borrow_mut() += 1;
     for count in 1..=6 {
         match dice.roll(6) {
             0 => {
-                let id = format!("{id}-{count}");
-                if !publish(&mut stream, disk, images, &id).await? {
+                if !writer.publish(disk, &format!("{id}-{count}")).await? {
                     break;
                 }
-                stream.forget_before(stream.image().from).await?;
+                writer.images.delete_old().await?;
             }
             1 => {
                 let before = observer.confirmed.borrow().clone();
-                if stream.is_current().await? {
+                if writer.is_current().await? {
                     let index = disk.borrow().clone().unwrap();
                     let answered = before.iter().all(|value| index.contains(value));
                     assert!(answered, "{before:?} is not in {index:?}");
@@ -602,9 +812,9 @@ async fn live(
             _ => {
                 let first = lease.epoch * 1000 + 3 * count;
                 let new = &[first, first + 1, first + 2][..1 + dice.roll(3) as usize];
-                let mut stored = write(&mut stream, disk, new).await;
+                let mut stored = write(&mut writer, disk, new).await;
                 if stored == Err(Error::Backend) {
-                    stored = write(&mut stream, disk, new).await;
+                    stored = write(&mut writer, disk, new).await;
                 }
                 if !stored? {
                     *observer.refused.borrow_mut() += 1;
@@ -618,17 +828,11 @@ async fn live(
 }
 
 /// Several processes that live and die at the same time.
-async fn overlap(
-    dice: &Dice,
-    log: &SharedLog,
-    disks: &[Disk],
-    images: &Images,
-    observer: &Observer,
-) {
-    while log.begin("empty", START).await == Err(Error::Backend) {}
+async fn overlap(dice: &Dice, log: &SharedLog, disks: &[Disk], observer: &Observer) {
+    while begin(log).await == Err(Error::Backend) {}
     let processes = disks.iter().map(|disk| async {
         for _ in 0..4 {
-            let life = live(dice, log, disk, images, observer);
+            let life = live(dice, log, disk, observer);
             match crash_after(40 + dice.roll(400), life).await {
                 None | Some(Ok(()) | Err(Error::Backend)) => {}
                 Some(Err(error)) => panic!("{error}"),
@@ -642,9 +846,9 @@ async fn overlap(
 }
 
 /// A last writer has everything that was confirmed, once, and no index has anything else.
-async fn check_history(log: &SharedLog, disks: &[Disk], images: &Images, observer: &Observer) {
+async fn check_history(log: &SharedLog, disks: &[Disk], observer: &Observer) {
     let last = Disk::default();
-    next_writer(log, &last, images).await;
+    next_writer(log, &last).await;
     let history = last.take().unwrap();
     let mut once = history.clone();
     once.sort_unstable();
@@ -653,9 +857,7 @@ async fn check_history(log: &SharedLog, disks: &[Disk], images: &Images, observe
     for value in observer.confirmed.borrow().iter() {
         assert!(history.contains(value), "{value} is not in {history:?}");
     }
-    let images = images.borrow();
-    let indexes = disks.iter().filter_map(Disk::take);
-    for index in indexes.chain(images.values().cloned()) {
+    for index in disks.iter().filter_map(Disk::take) {
         assert!(history.starts_with(&index), "{index:?} and {history:?}");
     }
 }
@@ -666,12 +868,12 @@ async fn nothing_confirmed_is_lost_whatever_happens() {
     for seed in 1..=2000 {
         observer.confirmed.borrow_mut().clear();
         let store = Unreliable::new(seed, 6);
-        let (log, images, disks) = (store.log(), empty_image(), <[Disk; 3]>::default());
+        let (log, disks) = (store.log(), <[Disk; 3]>::default());
         // The seed of a failure is in the captured output.
         println!("seed {seed}");
-        overlap(&store.dice, &log, &disks, &images, &observer).await;
+        overlap(&store.dice, &log, &disks, &observer).await;
         store.trouble.store(0, Relaxed);
-        check_history(&log, &disks, &images, &observer).await;
+        check_history(&log, &disks, &observer).await;
     }
     // The test means nothing if these things do not happen.
     let (writers, refused) = (observer.writers.take(), observer.refused.take());
@@ -702,10 +904,10 @@ async fn minio_keeps_everything_that_was_confirmed() {
             ],
         );
         let log = store.unwrap().shared_log();
-        let (images, disks) = (empty_image(), <[Disk; 3]>::default());
+        let disks = <[Disk; 3]>::default();
         let observer = Observer::default();
-        overlap(&dice, &log, &disks, &images, &observer).await;
-        check_history(&log, &disks, &images, &observer).await;
+        overlap(&dice, &log, &disks, &observer).await;
+        check_history(&log, &disks, &observer).await;
         assert!(observer.writers.take() > 1);
     }
 }

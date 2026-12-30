@@ -16,7 +16,9 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode};
 mod records;
 mod shared_log;
 pub use records::{Record, Records, Version, Written};
-pub use shared_log::{Image, Lease, Place, SharedLog, Step, Stream, Takeover};
+pub use shared_log::{
+    Follower, Image, Images, Lease, Next, Place, SharedLog, Step, Stream, Takeover, Upload,
+};
 
 /// An opaque error: backend diagnostic strings can contain configuration and URLs.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

@@ -9,19 +9,28 @@
 //! `research/shared-durable-index.md` §7 has the reasons. `tests/failover_model/` checks the rules
 //! in every order of events: change them there first.
 
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+
 use bytes::Bytes;
-use futures_util::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 
-use crate::{opaque_error, records::Written, Error, ObjectBlobStore, Records, Version};
+use crate::{records::Written, Error, ObjectBlobStore, Records, Version};
+
+mod follow;
+mod images;
+pub use follow::{Follower, Next, Step, Takeover};
+pub use images::{Images, Upload};
 
 const LEASE: &str = "lease";
 const IMAGE: &str = "image";
 const LOG: &str = "log";
+/// Stands in a lease for the address of a holder that has given it back.
+const RELEASED: &str = "-";
 /// How often one conditional write is sent before its outcome counts as unknown.
 const ATTEMPTS: usize = 5;
-/// How often a takeover reads one slot that neither has an object nor takes its seal.
-const SEAL_ATTEMPTS: usize = 5;
 /// The most entries in one object, so that a look back for its beginning ends.
 const MAX_ENTRIES: u64 = 1024;
 
@@ -54,13 +63,14 @@ pub struct Lease {
     pub holder: String,
     /// How often the holder has renewed it.
     pub renewal: u64,
-    /// Where others reach the holder.
-    pub address: String,
+    /// Where others reach the holder, or `None` once it has given the lease back.
+    pub address: Option<String>,
     version: Version,
 }
 
 impl Lease {
-    fn body(epoch: u64, holder: &str, renewal: u64, address: &str) -> Bytes {
+    fn body(epoch: u64, holder: &str, renewal: u64, address: Option<&str>) -> Bytes {
+        let address = address.unwrap_or(RELEASED);
         Bytes::from(format!("{epoch} {renewal} {holder} {address}\n"))
     }
 
@@ -71,7 +81,7 @@ impl Lease {
                 epoch: parts.next()?.parse().ok()?,
                 renewal: parts.next()?.parse().ok()?,
                 holder: parts.next()?.to_owned(),
-                address: parts.next()?.to_owned(),
+                address: Some(parts.next()?.to_owned()).filter(|text| text != RELEASED),
                 version: record.version,
             };
             parts.next().is_none().then_some(lease)
@@ -160,16 +170,6 @@ impl Object {
     }
 }
 
-/// Entries from the one with this number on. They were checked when the object was read.
-fn entries_from(entries: Bytes, seq: u64) -> Option<Bytes> {
-    let mut at = 0;
-    while number(&entries, at)? != seq {
-        let len = entries.get(at + 8..at + 12)?;
-        at += u32::from_le_bytes(len.try_into().ok()?) as usize + 20;
-    }
-    Some(entries.slice(at..))
-}
-
 /// The lease, the log and the newest image beside the blobs of a server.
 #[derive(Clone, Debug)]
 pub struct SharedLog {
@@ -204,11 +204,11 @@ impl SharedLog {
         holder: &str,
         address: &str,
     ) -> Result<Option<Lease>, Error> {
-        if !one_word(holder) || !one_word(address) {
+        if !one_word(holder) || !one_word(address) || address == RELEASED {
             return Err(Error::Configuration);
         }
         let epoch = seen.map_or(1, |lease| lease.epoch + 1);
-        let body = Lease::body(epoch, holder, 0, address);
+        let body = Lease::body(epoch, holder, 0, Some(address));
         let written = self
             .write(LEASE, body, seen.map(|lease| &lease.version))
             .await?;
@@ -217,7 +217,7 @@ impl SharedLog {
                 epoch,
                 holder: holder.to_owned(),
                 renewal: 0,
-                address: address.to_owned(),
+                address: Some(address.to_owned()),
                 version,
             }),
             Written::Lost(_) => None,
@@ -227,22 +227,45 @@ impl SharedLog {
     /// Tell the others that the holder is alive. `false` means that somebody else has the lease.
     /// After an error, call this again with the same lease.
     pub async fn renew(&self, lease: &mut Lease) -> Result<bool, Error> {
+        let address = lease.address.clone();
+        self.update(lease, address).await
+    }
+
+    /// Give the lease back, so that the next writer need not wait. Nothing may be written after
+    /// this. The result is as for [`Self::renew`].
+    pub async fn release(&self, lease: &mut Lease) -> Result<bool, Error> {
+        self.update(lease, None).await
+    }
+
+    async fn update(&self, lease: &mut Lease, address: Option<String>) -> Result<bool, Error> {
         let renewal = lease.renewal + 1;
-        let body = Lease::body(lease.epoch, &lease.holder, renewal, &lease.address);
+        let body = Lease::body(lease.epoch, &lease.holder, renewal, address.as_deref());
         match self.write(LEASE, body, Some(&lease.version)).await? {
             Written::Done(version) => {
                 lease.version = version;
                 lease.renewal = renewal;
+                lease.address = address;
                 Ok(true)
             }
             Written::Lost(_) => Ok(false),
         }
     }
 
+    /// Whether nobody after the writer of `epoch` can have committed anything until now. An
+    /// answer that depends on it must not be older than this call.
+    pub async fn is_current(&self, epoch: u64) -> Result<bool, Error> {
+        let lease = self.lease().await?.ok_or(Error::NotFound)?;
+        Ok(lease.epoch == epoch)
+    }
+
     /// The newest image, or `None` before [`Self::begin`].
     pub async fn image(&self) -> Result<Option<Image>, Error> {
         let record = self.records.read(IMAGE).await?;
         record.map(Image::parse).transpose()
+    }
+
+    async fn newest(&self) -> Result<Image, Error> {
+        self.image().await?.ok_or(Error::NotFound)
     }
 
     /// Set up the log after the stored image `id`, which contains everything before `from`.
@@ -253,18 +276,6 @@ impl SharedLog {
         }
         let written = self.write(IMAGE, Image::body(id, from), None).await?;
         Ok(matches!(written, Written::Done(_)))
-    }
-
-    /// Bring an index to the end of the log and end the log there, for the holder of `lease`.
-    /// `at` is the epoch of the last entry in the index and the number after it, or `None` for an
-    /// index that has to be loaded first.
-    pub fn take_over(&self, lease: &Lease, at: Option<Place>) -> Takeover {
-        Takeover {
-            log: self.clone(),
-            epoch: lease.epoch,
-            at,
-            whole: false,
-        }
     }
 
     /// Write until the outcome is known. Sending the same write again does no harm: at most one
@@ -297,143 +308,13 @@ impl SharedLog {
     }
 }
 
-/// What a process does next on its way to becoming the writer.
-#[derive(Debug)]
-pub enum Step {
-    /// Replace the index by this image.
-    Load(Image),
-    /// Apply these entries to the index, durably.
-    Apply(Bytes),
-    /// The index has all of the log, and nobody else can add to it. Begin a timeline whose first
-    /// entry goes into this stream.
-    Begin(Stream),
-    /// Another process has a higher epoch. The index is right, but it is not the writer's.
-    Lost,
-}
-
-/// The way of an index to the end of the log. A process may stop at any step and begin again
-/// later from the index that it has then.
-#[derive(Debug)]
-pub struct Takeover {
-    log: SharedLog,
-    epoch: u64,
-    at: Option<Place>,
-    /// Whether an object begins at `at`, or will begin there. An index may end inside a group,
-    /// when its process stopped while it wrote one to its journal.
-    whole: bool,
-}
-
-impl Takeover {
-    /// The next step. The one before must be complete. After an error, call this again.
-    pub async fn next(&mut self) -> Result<Step, Error> {
-        let Some(mut at) = self.at else {
-            let image = self.log.image().await?.ok_or(Error::NotFound)?;
-            return Ok(self.load(image));
-        };
-        let mut attempts = 0;
-        loop {
-            match self.log.read(at).await? {
-                Some(Object::Entries(last, entries)) => return Ok(self.apply(at, last, entries)),
-                Some(Object::Seal(next)) if next > self.epoch => return Ok(Step::Lost),
-                Some(Object::Seal(next)) => {
-                    // Retention may have emptied this slot before the seal came. Then the
-                    // image is past it, and what the seal says is not true.
-                    let image = self.log.image().await?.ok_or(Error::NotFound)?;
-                    if image.from > at {
-                        return Ok(self.load(image));
-                    }
-                    at.epoch = next;
-                    if next == self.epoch {
-                        self.at = None;
-                        return Ok(Step::Begin(Stream {
-                            log: self.log.clone(),
-                            next: at,
-                            image,
-                            sent: None,
-                        }));
-                    }
-                    self.at = Some(at);
-                    self.whole = true;
-                }
-                None if !self.whole => {
-                    if let Some(step) = self.finish_group(at).await? {
-                        return Ok(step);
-                    }
-                    self.whole = true;
-                }
-                None if attempts < SEAL_ATTEMPTS => {
-                    attempts += 1;
-                    let end = seal(at, self.epoch);
-                    // Whoever wins this slot, the next read says what is there.
-                    match self.log.records.create(&at.name(), end).await {
-                        Ok(_) | Err(Error::Backend) => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                None => return Err(Error::Backend),
-            }
-        }
-    }
-
-    /// No object begins where the index ends. Find the one with its last entry, and return what
-    /// the index lacks of it, if anything.
-    async fn finish_group(&mut self, at: Place) -> Result<Option<Step>, Error> {
-        let mut seen: Option<Image> = None;
-        loop {
-            let image = self.log.image().await?.ok_or(Error::NotFound)?;
-            if image.from > at {
-                return Ok(Some(self.load(image)));
-            }
-            if image.from == at {
-                return Ok(None);
-            }
-            if seen.as_ref() == Some(&image) {
-                // Nothing was deleted, and yet the log does not have what the index has.
-                return Err(Error::Damaged);
-            }
-            // Nothing from the image on is deleted, unless there is a newer one by now.
-            let first = match image.from.epoch == at.epoch {
-                true => image.from.seq,
-                false => 1,
-            };
-            for seq in (first.max(at.seq.saturating_sub(MAX_ENTRIES))..at.seq).rev() {
-                match self.log.read(Place { seq, ..at }).await? {
-                    None => {}
-                    Some(Object::Entries(last, entries)) if last >= at.seq => {
-                        let rest = entries_from(entries, at.seq).ok_or(Error::Damaged)?;
-                        return Ok(Some(self.apply(at, last, rest)));
-                    }
-                    Some(Object::Entries(last, _)) if last + 1 == at.seq => return Ok(None),
-                    Some(_) => break,
-                }
-            }
-            seen = Some(image);
-        }
-    }
-
-    fn apply(&mut self, mut at: Place, last: u64, entries: Bytes) -> Step {
-        at.seq = last + 1;
-        self.at = Some(at);
-        self.whole = true;
-        Step::Apply(entries)
-    }
-
-    fn load(&mut self, image: Image) -> Step {
-        if image.from.epoch > self.epoch {
-            return Step::Lost;
-        }
-        self.at = Some(image.from);
-        self.whole = true;
-        Step::Load(image)
-    }
-}
-
 /// The part of the log that belongs to one writer.
 #[derive(Debug)]
 pub struct Stream {
     log: SharedLog,
     next: Place,
-    image: Image,
+    /// `next.seq`, for [`Images`].
+    end: Arc<AtomicU64>,
     /// Sent to `next` without a clear answer.
     sent: Option<Bytes>,
 }
@@ -466,6 +347,7 @@ impl Stream {
             Written::Done(_) => {
                 self.sent = None;
                 self.next.seq = last + 1;
+                self.end.store(self.next.seq, Ordering::Release);
                 Ok(true)
             }
             Written::Lost(record) => match Object::parse(self.next, record.body) {
@@ -473,70 +355,6 @@ impl Stream {
                 _ => Err(Error::Damaged),
             },
         }
-    }
-
-    /// Whether nobody else can have committed anything until now. An answer that depends on it
-    /// must not be older than this call.
-    pub async fn is_current(&self) -> Result<bool, Error> {
-        let lease = self.log.lease().await?.ok_or(Error::NotFound)?;
-        Ok(lease.epoch == self.next.epoch)
-    }
-
-    /// Make the stored image `id`, which contains everything before `from`, the newest one.
-    /// `false` means that a successor has already stored another. `id` must be new and random.
-    /// After an error, call this again with the same image.
-    pub async fn publish(&mut self, id: &str, from: Place) -> Result<bool, Error> {
-        let forward = self.image.from <= from && from <= self.next;
-        if !one_word(id) || !forward {
-            return Err(Error::Configuration);
-        }
-        let body = Image::body(id, from);
-        let expected = Some(&self.image.version);
-        match self.log.write(IMAGE, body, expected).await? {
-            Written::Done(version) => {
-                self.image = Image {
-                    id: id.to_owned(),
-                    from,
-                    version,
-                };
-                Ok(true)
-            }
-            Written::Lost(_) => Ok(false),
-        }
-    }
-
-    /// The newest image that this writer knows.
-    pub fn image(&self) -> &Image {
-        &self.image
-    }
-
-    /// Delete the log before `place`, except for the seals. No image after the newest one may
-    /// begin before it. Returns the number of deleted objects.
-    pub async fn forget_before(&self, place: Place) -> Result<usize, Error> {
-        if place > self.image.from {
-            return Err(Error::Configuration);
-        }
-        let store = self.log.records.store();
-        let root = self.log.records.path(LOG)?;
-        let old = store
-            .list(Some(&root))
-            .try_filter_map(move |meta| {
-                let seal = meta.size == SEAL_LEN as u64;
-                let old = place_of(&meta.location, &root).is_some_and(|at| at < place);
-                std::future::ready(Ok((old && !seal).then_some(meta.location)))
-            })
-            .boxed();
-        let deleted = store.delete_stream(old).filter_map(|deleted| {
-            std::future::ready(match deleted {
-                Ok(_) => Some(Ok(1)),
-                Err(object_store::Error::NotFound { .. }) => None,
-                Err(error) => Some(Err(error)),
-            })
-        });
-        deleted
-            .try_fold(0, |sum, one| std::future::ready(Ok(sum + one)))
-            .await
-            .map_err(opaque_error)
     }
 }
 
