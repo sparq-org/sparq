@@ -2468,13 +2468,19 @@ parser! {
             q.into_iter().map(|q| GroundQuad::try_from(Quad::try_from(q)?)).collect::<Result<Vec<_>, ()>>().map_err(|()| "Variables and blank nodes are not allowed in DELETE DATA")
         }
 
-        rule Quads() -> Vec<QuadPattern> = q:(Quads_TriplesTemplate() / Quads_QuadsNotTriples()) ** (_) {
-            q.into_iter().flatten().collect()
+        rule Quads() -> Vec<QuadPattern> = a:Quads_TriplesTemplate()? _ b:Quads_item() ** (_) {
+            let mut quads = a.unwrap_or_default();
+            quads.extend(b.into_iter().flatten());
+            quads
+        }
+        rule Quads_item() -> Vec<QuadPattern> = a:QuadsNotTriples() _ "."? _ b:Quads_TriplesTemplate()? {
+            let mut quads = a;
+            quads.extend(b.unwrap_or_default());
+            quads
         }
         rule Quads_TriplesTemplate() -> Vec<QuadPattern> = t:TriplesTemplate() {
             t.into_iter().map(|t| QuadPattern::new(t.subject, t.predicate, t.object, GraphNamePattern::DefaultGraph)).collect()
         } //TODO: return iter?
-        rule Quads_QuadsNotTriples() -> Vec<QuadPattern> = q:QuadsNotTriples() _ "."? { q }
 
         rule QuadsNotTriples() -> Vec<QuadPattern> = i("GRAPH") _ g:VarOrIri() _ "{" _ t:TriplesTemplate()? _ "}" {?
             let t = t.unwrap_or_default();

@@ -618,3 +618,11 @@ is one line in the table.
 White space and comments may stand between `CONCAT`, `COALESCE` or `BNODE` and the
 bracket, as the SPARQL grammar allows between any two tokens. `tests/built_in.rs`
 checks every name with every number of arguments.
+
+## 28. A dot between two triples of an update
+
+`src/parser.rs`, rule `Quads`. Two triples outside of a `GRAPH` block could follow each other
+without a dot, so `INSERT DATA { :a :b :c :d :e :f }` was read as two triples, and a reifier with
+a property list, `:a :b :c ~ [ :d :e ]`, as a reifier and a new statement. The rule now has the
+shape of the SPARQL grammar, `TriplesTemplate? (QuadsNotTriples '.'? TriplesTemplate?)*`.
+`tests/update_triples.rs` has the cases.
