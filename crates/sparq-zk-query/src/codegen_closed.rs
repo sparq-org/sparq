@@ -602,9 +602,11 @@ pub(super) fn generate(
             let repeat = *quantifier != Q::ZeroOrOne;
             if let Some((prefix, column)) = origins {
                 writeln!(out, "    core::ops_path::reach_from({dataset}, {context}, t{edges}, t{prefix}, {column}, {reflexive}, {repeat}, t{i});").unwrap();
+            } else if let Some(seed) = seed {
+                let seed = term(*seed, ids);
+                writeln!(out, "    core::ops_path::reach_seed({dataset}, {context}, t{edges}, {seed}, {reflexive}, {repeat}, t{i});").unwrap();
             } else {
-                let start = seed.map_or_else(|| wiring.unbound(), |p| term(p, ids));
-                writeln!(out, "    core::ops_path::reach({dataset}, {context}, t{edges}, {start}, {reflexive}, {repeat}, t{i});").unwrap();
+                writeln!(out, "    core::ops_path::reach({dataset}, {context}, t{edges}, {reflexive}, {repeat}, t{i});").unwrap();
             }
         }
         C::PathMatch { input, ends } => {
