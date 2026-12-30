@@ -571,3 +571,36 @@ mod lists {
         );
     }
 }
+
+#[tokio::test]
+async fn a_snapshot_keeps_the_rules_deleted_with_their_document() {
+    let temp = tempfile::tempdir().unwrap();
+    let (index, blobs) = open(temp.path());
+    let store = CompositeStore::new(index.clone(), blobs.clone());
+    let rules = format!("{DOC}.acl");
+    let mut keys = Vec::new();
+    for iri in [DOC, &rules] {
+        let body = Bytes::copy_from_slice(iri.as_bytes());
+        keys.push(
+            store
+                .write(iri, body, "text/turtle")
+                .await
+                .unwrap()
+                .blob_key,
+        );
+    }
+    let id = index.snapshot().await.unwrap();
+    store.delete_with_rules(DOC, None, &rules).await.unwrap();
+    let kept = || keys.iter().filter(|key| blobs.exists(key).unwrap()).count();
+    let sweep = |index: EmbeddedSparqClient| {
+        let blobs = blobs.clone();
+        async move { reconcile_orphans(&index, &blobs, &SWEEP_NOW).await.unwrap() }
+    };
+    assert_eq!((sweep(index.clone()).await.deleted, kept()), (0, 2));
+    drop((store, index));
+
+    // Without the snapshot nothing names them.
+    fs::remove_dir_all(temp.path().join("snapshots").join(&id)).unwrap();
+    let index = EmbeddedSparqClient::open_data_dir(temp.path()).unwrap();
+    assert_eq!((sweep(index).await.deleted, kept()), (2, 0));
+}

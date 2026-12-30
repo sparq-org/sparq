@@ -4,6 +4,7 @@ use crate::segm::winding::WindingCount;
 use crate::split::cross_solver::{CrossSolver, CrossType, EndMask};
 use crate::split::fragment::Fragment;
 use crate::split::grid_layout::{BorderVSegment, FragmentBuffer, GridLayout};
+use crate::split::limit::{Budget, CROSS_WORK};
 use crate::split::line_mark::LineMark;
 use crate::split::snap_radius::SnapRadius;
 use crate::split::solver::SplitSolver;
@@ -15,12 +16,13 @@ impl SplitSolver {
         snap_radius: SnapRadius,
         segments: &mut Vec<Segment<C>>,
         solver: &Solver,
+        budget: &Budget,
     ) -> bool {
         let layout =
             if let Some(layout) = GridLayout::new(segments.iter().map(|it| it.x_segment), segments.len()) {
                 layout
             } else {
-                return self.tree_split(snap_radius, segments, solver);
+                return self.tree_split(snap_radius, segments, solver, budget);
             };
 
         let mut reusable_buffer = Vec::new();
@@ -39,10 +41,14 @@ impl SplitSolver {
                 buffer.add_segment(i, segment.x_segment);
             }
 
-            need_to_fix = self.process(snap_radius.radius(), &mut buffer, solver);
+            need_to_fix = self.process(snap_radius.radius(), &mut buffer, solver, budget);
+            if !budget.spend(0, 0) {
+                return true;
+            }
 
             #[cfg(debug_assertions)]
             debug_assert!(buffer.is_on_border_sorted());
+            let marks = self.marks.len();
             let mut j = 0;
             while j < buffer.on_border.len() {
                 let j0 = j;
@@ -56,6 +62,10 @@ impl SplitSolver {
                 if let Some(fragments) = buffer.groups.get(index) {
                     self.on_border_split(x, fragments, &mut buffer.on_border[j0..j]);
                 }
+            }
+
+            if !budget.spend(0, self.marks.len() - marks) {
+                return true;
             }
 
             if self.marks.is_empty() {
@@ -74,32 +84,38 @@ impl SplitSolver {
     }
 
     #[inline]
-    fn process(&mut self, radius: i64, buffer: &mut FragmentBuffer, _solver: &Solver) -> bool {
+    fn process(
+        &mut self,
+        radius: i64,
+        buffer: &mut FragmentBuffer,
+        _solver: &Solver,
+        budget: &Budget,
+    ) -> bool {
         #[cfg(feature = "allow_multithreading")]
         {
             if _solver.multithreading.is_some() {
-                return self.parallel_split(radius, buffer);
+                return self.parallel_split(radius, buffer, budget);
             }
         }
 
-        self.serial_split(radius, buffer)
+        self.serial_split(radius, buffer, budget)
     }
 
     #[inline]
-    fn serial_split(&mut self, radius: i64, buffer: &mut FragmentBuffer) -> bool {
+    fn serial_split(&mut self, radius: i64, buffer: &mut FragmentBuffer, budget: &Budget) -> bool {
         let mut is_any_round = false;
         for group in buffer.groups.iter_mut() {
             if group.is_empty() {
                 continue;
             }
-            let any_round = SplitSolver::bin_split(radius, group, &mut self.marks);
+            let any_round = SplitSolver::bin_split(radius, group, &mut self.marks, budget);
             is_any_round = is_any_round || any_round;
         }
         is_any_round
     }
 
     #[cfg(feature = "allow_multithreading")]
-    fn parallel_split(&mut self, radius: i64, buffer: &mut FragmentBuffer) -> bool {
+    fn parallel_split(&mut self, radius: i64, buffer: &mut FragmentBuffer, budget: &Budget) -> bool {
         use rayon::iter::IntoParallelRefMutIterator;
         use rayon::iter::ParallelIterator;
 
@@ -115,7 +131,7 @@ impl SplitSolver {
             .par_iter_mut()
             .map(|group| {
                 let mut marks = Vec::with_capacity(marks_capacity);
-                let any_round = SplitSolver::bin_split(radius, group, &mut marks);
+                let any_round = SplitSolver::bin_split(radius, group, &mut marks, budget);
                 TaskResult { any_round, marks }
             })
             .collect();
@@ -143,7 +159,12 @@ impl SplitSolver {
         is_any_round
     }
 
-    fn bin_split(radius: i64, fragments: &mut [Fragment], marks: &mut Vec<LineMark>) -> bool {
+    fn bin_split(
+        radius: i64,
+        fragments: &mut [Fragment],
+        marks: &mut Vec<LineMark>,
+        budget: &Budget,
+    ) -> bool {
         if fragments.len() < 2 {
             return false;
         }
@@ -153,14 +174,17 @@ impl SplitSolver {
         let mut any_round = false;
 
         for (i, fi) in fragments.iter().enumerate().take(fragments.len() - 1) {
+            let (mut pairs, old_marks) = (0, marks.len());
             for fj in fragments.iter().skip(i + 1) {
                 if fi.rect.max_y < fj.rect.min_y {
                     break;
                 }
+                pairs += 1;
                 if !fi.rect.is_intersect_border_include(&fj.rect) {
                     continue;
                 }
 
+                pairs += CROSS_WORK;
                 // MARK: the intersection, ensuring the right order for deterministic results
 
                 let is_round = if fi.x_segment < fj.x_segment {
@@ -170,6 +194,10 @@ impl SplitSolver {
                 };
 
                 any_round = any_round || is_round
+            }
+
+            if !budget.spend(pairs, marks.len() - old_marks) {
+                return true;
             }
         }
 
