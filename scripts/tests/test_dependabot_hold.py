@@ -120,7 +120,10 @@ class WhatThereIs(unittest.TestCase):
         locked: set[str] = set()
         for path in TRACKED:
             if path.endswith("/Cargo.lock") or path == "Cargo.lock":
-                locked |= dependabot.cargo_lock((ROOT / path).read_text(encoding="utf-8"))[0].keys()
+                # With the crates that have no source, because `[patch]` replaces them by a copy in
+                # vendor/. Their names stay held for the day when the patch goes.
+                uses = dependabot.cargo_lock((ROOT / path).read_text(encoding="utf-8"))[1]
+                locked |= {name for name, _, _ in uses}
             elif path.endswith("package-lock.json"):
                 locked |= dependabot.npm_lock((ROOT / path).read_text(encoding="utf-8")).keys()
         for name in (*names("always"), *names("breaking"), *HOLD["helpers"]):
