@@ -204,7 +204,7 @@ impl Dec {
                 match mode {
                     RoundMode::Floor => q,
                     RoundMode::Ceil => q + i128::from(r > 0),
-                    // Compare against the half threshold (`p` is even) without doubling
+                    // Compare against the half threshold (`scale > 0`, so `p` is even) without doubling
                     // a remainder near 10^38, which can overflow signed i128.
                     RoundMode::HalfUp => q + i128::from(r >= p / 2),
                 }
@@ -1407,7 +1407,9 @@ mod tests {
     #[test]
     fn dec_round_to_int_early_return_and_overflow_scale() {
         // Early return: scale 0 is already integer-valued; a zero mantissa is too.
-        assert_eq!(Dec { mant: 5, scale: 0 }.round_to_int(RoundMode::Floor), Dec { mant: 5, scale: 0 });
+        for mode in [RoundMode::Floor, RoundMode::Ceil, RoundMode::HalfUp] {
+            assert_eq!(Dec { mant: 5, scale: 0 }.round_to_int(mode), Dec { mant: 5, scale: 0 });
+        }
         assert_eq!(Dec { mant: 0, scale: 3 }.round_to_int(RoundMode::Ceil), Dec { mant: 0, scale: 0 });
         // Ordinary scale: 2.5 floors to 2, ceils to 3, half-up to 3.
         let two_five = Dec { mant: 25, scale: 1 };

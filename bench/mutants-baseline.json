@@ -134,13 +134,13 @@
       "unviable": 14
     },
     "sparq-substrate": {
-      "_note": "[SONNET-4.6] sq-qcnn.28: ceiling raised --allow-higher from 130 to 182 \u2014 measured_surviving grew 128 to 180 (52 new survivors) in run 28776460517 (2026-07-06). 535 mutants tested, 180 missed. New code added to sparq-substrate since last seeding lacks proportionate tests. Beaded for test-quality follow-up.",
-      "caught": 312,
-      "caught_pct": 64.77,
-      "ceiling": 182,
-      "measured_surviving": 180,
-      "timeout": 19,
-      "unviable": 24
+      "_note": "Measured with the features numeric, join, compare and rows, as in mutants.yml. The survivors were read one by one (#2625): none of them changes a result, so a further one is a gap in the tests.",
+      "caught": 415,
+      "caught_pct": 96.77,
+      "ceiling": 17,
+      "measured_surviving": 15,
+      "timeout": 35,
+      "unviable": 28
     },
     "sparq-text": {
       "caught": 171,
