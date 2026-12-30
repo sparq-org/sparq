@@ -49,6 +49,15 @@ function termToJson(term) {
   }
 }
 
+// Comunica sends a long query as a POST and sets Content-Length itself. `fetch` adds its own,
+// and current Node versions refuse the doubled header ("invalid content-length header").
+function fetchOwnLength(url, init) {
+  if (!init?.headers) return fetch(url, init);
+  const headers = new Headers(init.headers);
+  headers.delete('content-length');
+  return fetch(url, { ...init, headers });
+}
+
 async function main() {
   const sources = [];
   for (const arg of process.argv.slice(2)) {
@@ -61,7 +70,7 @@ async function main() {
   if (!query.trim()) throw new Error('empty query on stdin');
 
   const engine = new QueryEngine();
-  const context = { sources: sources.length ? sources : [new Store()] };
+  const context = { sources: sources.length ? sources : [new Store()], fetch: fetchOwnLength };
 
   const t0 = process.hrtime.bigint();
   const stream = await engine.queryBindings(query, context);
@@ -85,6 +94,9 @@ async function main() {
 }
 
 main().catch((e) => {
-  process.stderr.write(`comunica_runner: ${e && e.stack ? e.stack : e}\n`);
+  // `fetch failed` says nothing by itself; its cause names the socket or the timeout.
+  const cause = e && e.cause ? ` (cause: ${e.cause.code || ''} ${e.cause.message || e.cause})` : '';
+  process.stderr.write(`comunica_runner: ${e && e.message ? e.message : e}${cause}\n`);
+  if (e && e.stack) process.stderr.write(`${e.stack}\n`);
   process.exit(1);
 });

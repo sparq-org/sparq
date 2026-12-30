@@ -7,9 +7,9 @@ not timings. -->
 # Gap record — SPARQL federation (2026-07)
 
 **Axis:** federation (epic `sq-hmd7l`, bead `sq-hmd7l.12`).
-**Status:** harness DELIVERED + smoke green (sparq + gather-time Comunica); Jena naive
-column implemented but NOT-MEASURED (needs a Jena install: `FED_JENA_ARQ`); no canonical
-run yet (§4).
+**Status:** harness DELIVERED + smoke green (sparq + gather-time Comunica, both in the
+explicit and the virtual regime since 2026-12); Jena naive column implemented but
+NOT-MEASURED (needs a Jena install: `FED_JENA_ARQ`); no canonical run yet (§4).
 **Harness:** `bench/federation/` (`run.sh` + `compare.py` + `comunica_runner.mjs`),
 registered as `federation-fedshop`.
 **Feeds:** the master table in `research/perf-dominance-gap-2026-07.md` once a canonical
@@ -20,7 +20,8 @@ run exists.
 | Engine | Federation surface | Comparability |
 |---|---|---|
 | sparq | sparq-server `--features service`: SPARQL 1.1 SERVICE eval + on-by-default bound-join pushdown | subject (server regime: HTTP round-trip timed) |
-| Comunica (`@comunica/query-sparql@^4`) | explicit SERVICE **and** virtual `sources=[members]` (engine-side source selection) | reference federated-SPARQL engine (library regime: engine-internal exec timed; both regimes recorded in the results JSON) |
+| sparq-fedclient (example `federate`) | virtual `sources=[members]`: source selection, pushdown, bind joins | subject of the virtual regime (library regime, like Comunica) |
+| Comunica (`@comunica/query-sparql@^5`) | explicit SERVICE **and** virtual `sources=[members]` (engine-side source selection) | reference federated-SPARQL engine (library regime: engine-internal exec timed; both regimes recorded in the results JSON) |
 | Jena `arq` | explicit SERVICE over an empty default graph | naive baseline (JVM startup included, flagged) |
 
 Scope caveats:
@@ -39,22 +40,31 @@ Scope caveats:
 - **Request counts are uniform:** every engine is pointed at a counting reverse proxy
   per member; ground-truth member relevance is MEASURED (block probes against the
   members' real ports), never assumed.
-- **sparq virtual-regime cell is n/a:** sparq-fedclient (the source-selecting
-  federation client) is a library with no server-exposed endpoint; the harness reports
-  an honest n/a and a fedclient runner column is a follow-up bead (sq-hmd7l.47).
+- **A virtual run starts from nothing:** each run is a fresh process, and its counts
+  include the requests that select the sources. A long-lived client that keeps the
+  members' descriptions sends fewer.
 - **SolidBench** (many small pod-shaped sources) is a follow-up suite candidate.
 
 ## 2. First-read findings (work box — request counts transcribed as deterministic facts; wall times NOT)
 
-Full panel, 500-product corpus, seed 42 (5 queries, all oracles AGREED sparq↔Comunica):
+Full panel, 500-product corpus, seed 42 (5 queries, all oracles AGREED sparq↔Comunica).
+Read again in 2026-12 with Comunica 5.6.2; the first reading used 4.5.0.
 
-1. **Bound-join dominance in requests (deterministic):** on the offer⋈review join (q01)
-   sparq answers with **vendor:1 + ratingsite:5** member requests (VALUES-batched
-   bound-join) vs Comunica-explicit **vendor:2 + ratingsite:248** (per-binding
-   requests) and Comunica-virtual **vendor:7 + ratingsite:38**. The selective
-   bind-join probe (q05) reads sparq **1+6** vs Comunica-explicit **2+318**. Request
-   count is the axis's structural lever: sparq issues 1–2 orders of magnitude fewer
-   member requests on join-heavy shapes.
+1. **Fewest requests on every query (deterministic).** Member requests, vendor +
+   ratingsite. The virtual columns include source selection:
+
+   | Query | sparq explicit | Comunica 5 explicit | Comunica 4 explicit | sparq virtual | Comunica 5 virtual | Comunica 4 virtual |
+   |---|---|---|---|---|---|---|
+   | q01 offers ⋈ reviews | 1 + 5 | 2 + 11 | 2 + 248 | 3 + 7 | 6 + 15 | 9 + 40 |
+   | q02 one product | 1 + 1 | 2 + 2 | 2 + 2 | 3 + 3 | 6 + 6 | 9 + 9 |
+   | q03 offers without a review | 1 + 4 | 2 + 9 | 2 + 2 | 3 + 3 | 5 + 12 | 8 + 6 |
+   | q04 vendor only | 1 + 0 | 2 + 0 | 2 + 0 | 3 + 2 | 5 + 4 | 10 + 4 |
+   | q05 reviews of one vendor | 1 + 6 | 2 + 14 | 2 + 318 | 3 + 9 | 6 + 18 | 44 + 9 |
+
+   Comunica 4 sent one request per binding in the explicit regime. Version 5 sends
+   blocks, so most of the earlier gap is gone: on the join-heavy queries sparq now sends
+   about half as many requests, not a hundredth. On q03 Comunica 4 sent fewer requests
+   than sparq in the explicit regime, because it read all reviews in one request.
 2. **Wall-time ordering (ordinal only, NON-canonical):** sparq's HTTP round-trip was
    consistently 1–2 orders of magnitude below Comunica's engine-internal exec on every
    query — directionally consistent with the request-count gap, but the two timing
@@ -63,22 +73,24 @@ Full panel, 500-product corpus, seed 42 (5 queries, all oracles AGREED sparq↔C
 3. **Source-selection signal is real in the virtual regime:** Comunica-virtual contacts
    both members on the single-member query (q04: precision 0.50 — 4 requests to the
    irrelevant ratingsite member) where the explicit regime is precision 1.0 by query
-   text. This validates the precision/recall instrumentation; sparq cannot enter this
-   comparison until a fedclient runner exists (sq-hmd7l.47).
+   text. sparq-fedclient has the same precision, for another reason: it reads the
+   service description and the statistics of both members (2 requests each) and then
+   sends its only query to the vendor. Without statistics (`FED_DESCRIPTORS=0`) it probes
+   each pattern instead, with 15 to 18 requests in all, and sends the same queries.
 4. **OPTIONAL-SERVICE anti-join agrees cross-engine (q03):** `OPTIONAL { SERVICE … } +
    FILTER(!bound)` produces identical multisets on sparq and Comunica — a semantics
    corner worth locking in as a conformance fact independent of timing.
-5. **Comunica v5 requires Node ≥ 22** (undici@8); the harness pins `@^4` by default and
-   records the resolved version — a canonical gather on a newer box may bump the major
-   deliberately.
+5. **The major version of Comunica matters** (finding 1). The harness installs `@^5` by
+   default, which needs Node ≥ 22, and records the resolved version.
 
 ## 3. Gap verdict (per the dominance mandate)
 
-- **Requests/join-strategy: CLEARLY-AHEAD (deterministic).** No fix bead needed.
+- **Requests/join-strategy: AHEAD (deterministic)**, by a factor of about two against
+  Comunica 5. No fix needed.
 - **Wall time: LIKELY-AHEAD, NOT-CANONICAL.** Instrument bead = run the panel on the
   canonical quiet box (§4); no P1 fix bead — no dimension read behind.
-- **Virtual-regime source selection: NOT-COMPARABLE yet** (sparq column missing, not
-  behind) — follow-up bead sq-hmd7l.47 (sparq-fedclient runner column).
+- **Virtual-regime source selection: AHEAD in requests (deterministic)**, with equal
+  precision and recall.
 
 ## 4. What a canonical run needs
 

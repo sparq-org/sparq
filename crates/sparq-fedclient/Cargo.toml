@@ -110,7 +110,8 @@ ureq = { version = "3", default-features = false, features = ["rustls", "platfor
 # points one-way INTO the engine (never the reverse), so the boundary guard is unaffected.
 [dev-dependencies]
 sparq-core = { path = "../sparq-core" }
-sparq-engine = { path = "../sparq-engine", features = ["service"] }
+# `service-local` lets the `federate` example hand the solutions of each pattern to the engine.
+sparq-engine = { path = "../sparq-engine", features = ["service", "service-local"] }
 # sq-my8wd.2: stand up a REAL in-process `sparq-server` loopback endpoint on
 # `127.0.0.1:0` in `tests/endpoint_loopback_result_equals_local.rs` (gated on `fedclient`), so
 # the `Endpoint` SRJ adapter + `discovery` are driven over the crate's own native `ureq` HTTP
@@ -118,7 +119,13 @@ sparq-engine = { path = "../sparq-engine", features = ["service"] }
 # in-memory `Transport` seam. TEST-ONLY: dev-deps add NO edge to the shipped crate and are
 # EXCLUDED from the boundary guard (`cargo tree -e no-dev`), so the one-way
 # core <- engine <- client arrow is unaffected (`sparq-server` never depends on `sparq-fedclient`).
-# `server` (not `service`) answers `/sparql`, and `brtpf` answers `/tpf`; the fedclient
+# `server` (not `service`) answers `/sparql`, `brtpf` answers `/tpf`, and
+# `federation-descriptors` answers `/.well-known/void`; the fedclient
 # does its own outbound HTTP. `tokio` runs the loopback accept loop on a background thread.
-sparq-server = { path = "../sparq-server", default-features = false, features = ["server", "brtpf"] }
+sparq-server = { path = "../sparq-server", default-features = false, features = ["server", "brtpf", "federation-descriptors"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync"] }
+
+# Runs one query over several endpoints: the sparq column of `bench/federation`.
+[[example]]
+name = "federate"
+required-features = ["pattern_probe"]

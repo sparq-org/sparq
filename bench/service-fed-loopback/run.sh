@@ -11,7 +11,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 HERE="$ROOT/bench/service-fed-loopback"
 COMUNICA_DIR="$ROOT/bench/federation"
 COMUNICA_RUNNER="$COMUNICA_DIR/comunica_runner.mjs"
-COMUNICA_SPEC="${SERVICE_FED_COMUNICA_SPEC:-@comunica/query-sparql@^4}"
+COMUNICA_SPEC="${SERVICE_FED_COMUNICA_SPEC:-@comunica/query-sparql@^5}"
 OUT="${SERVICE_FED_ENVELOPE:-$ROOT/bench/competitor-results/federation-service-loopback-$(date -u +%Y%m%dT%H%M%SZ).json}"
 
 log() { printf '[service-fed-loopback] %s\n' "$*" >&2; }

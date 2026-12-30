@@ -1,5 +1,5 @@
 //! Lower a single SELECT basic graph pattern to the planner and pushdown models.
-//! No request is issued.
+//! No request is issued here: [`Select::stream`] sends the requests.
 
 use crate::planner::render_pattern_clause;
 use crate::pushdown::expression_vars;
@@ -24,6 +24,8 @@ pub struct Select {
     pub bgp: Bgp,
     /// Individual conjuncts. A disjunction stays intact.
     pub filters: Vec<Filter>,
+    /// The parsed form of `filters`, in the same order.
+    pub(crate) expressions: Vec<E>,
     order: Vec<OrderKey>,
     order_vars: Vec<String>,
     local_order: bool,
@@ -53,7 +55,7 @@ impl Select {
         if !versions.is_empty() {
             return Err(unsupported("VERSION"));
         }
-        let mut pattern = match parsed {
+        let pattern = match parsed {
             Query::Select {
                 dataset: None,
                 pattern,
@@ -64,6 +66,23 @@ impl Select {
             Query::Describe { .. } => return Err(unsupported("DESCRIBE")),
             Query::Construct { .. } => return Err(unsupported("CONSTRUCT")),
         };
+        let select = Self::from_algebra(pattern)?;
+        if select.limit.is_some() || query.contains('^') {
+            check_surface(query)?;
+        }
+        Ok(select)
+    }
+
+    /// Lower the pattern of a parsed SELECT. Groups that are joined with each other count as
+    /// one basic graph pattern, together with the filters of each group.
+    pub fn from_algebra(mut pattern: G) -> Result<Self, String> {
+        let mut blank_prefix = "__blank".to_owned();
+        let text = pattern.to_string();
+        let mut id = 0;
+        while text.contains(&blank_prefix) {
+            id += 1;
+            blank_prefix = format!("__blank{id}_");
+        }
         let mut limit = None;
         if let G::Slice {
             inner,
@@ -107,65 +126,26 @@ impl Select {
             }
             pattern = *inner;
         }
-        let mut filters = Vec::new();
-        while let G::Filter { expr, inner } = pattern {
-            if matches!(*inner, G::Group { .. }) {
-                return Err(unsupported("HAVING"));
-            }
-            conjuncts(&expr, &mut filters)?;
-            pattern = *inner;
-        }
-        let G::Bgp { patterns } = pattern else {
-            return Err(unsupported(operator(&pattern)));
+        let mut group = Group {
+            blank_prefix,
+            blanks: 0,
+            bgp: Bgp::default(),
+            filters: Vec::new(),
+            expressions: Vec::new(),
+            foreign_filter: false,
         };
-        if patterns.is_empty() {
+        group.add(pattern, false)?;
+        if group.foreign_filter {
+            return Err(unsupported("A FILTER on a variable of another group"));
+        }
+        if group.bgp.is_empty() {
             return Err(unsupported("empty WHERE"));
-        }
-        if limit.is_some() || query.contains('^') {
-            check_surface(query)?;
-        }
-        // A query blank node is an existential variable shared within this BGP.
-        let mut blanks = HashMap::new();
-        let mut id = 0;
-        let mut prefix = "__blank".to_owned();
-        while query.contains(&prefix) {
-            id += 1;
-            prefix = format!("__blank{id}_");
-        }
-        let mut term = |t: TermPattern| -> Result<Term, String> {
-            Ok(match t {
-                TermPattern::Variable(v) => Term::Var(Var::new(v.as_str())),
-                TermPattern::NamedNode(n) => Term::Iri(n.into_string()),
-                TermPattern::Literal(l) => Term::Literal(l.to_string()),
-                TermPattern::Triple(_) => return Err(unsupported("triple term")),
-                TermPattern::BlankNode(b) => {
-                    let next = blanks.len();
-                    let v = blanks
-                        .entry(b)
-                        .or_insert_with(|| Var::new(format!("{prefix}{next}")));
-                    Term::Var(v.clone())
-                }
-            })
-        };
-        let mut bgp = Bgp::default();
-        for tp in patterns {
-            if matches!(tp.subject, TermPattern::Literal(_)) {
-                return Err(unsupported("Literal subject"));
-            }
-            let predicate = match tp.predicate {
-                NamedNodePattern::NamedNode(n) => Term::Iri(n.into_string()),
-                NamedNodePattern::Variable(v) => Term::Var(Var::new(v.as_str())),
-            };
-            bgp.patterns.push(TriplePattern::new(
-                term(tp.subject)?,
-                predicate,
-                term(tp.object)?,
-            ));
         }
         Ok(Self {
             projection,
-            bgp,
-            filters,
+            bgp: group.bgp,
+            filters: group.filters,
+            expressions: group.expressions,
             order,
             order_vars,
             local_order,
@@ -285,6 +265,86 @@ impl Select {
     }
 }
 
+/// The patterns and filters collected from the groups of one query.
+struct Group {
+    blank_prefix: String,
+    blanks: usize,
+    bgp: Bgp,
+    filters: Vec<Filter>,
+    expressions: Vec<E>,
+    /// Whether a joined group filters on a variable that it does not bind.
+    foreign_filter: bool,
+}
+
+impl Group {
+    /// Add one group. A filter belongs to its own group: inside a join (`joined`) it must not
+    /// read a variable that only another group binds, because it would see that variable
+    /// unbound there and bound in the merged pattern.
+    fn add(&mut self, pattern: G, joined: bool) -> Result<(), String> {
+        match pattern {
+            G::Filter { expr, inner } => {
+                if matches!(*inner, G::Group { .. }) {
+                    return Err(unsupported("HAVING"));
+                }
+                let (filter, first) = (self.filters.len(), self.bgp.len());
+                conjuncts(&expr, &mut self.filters, &mut self.expressions)?;
+                let own = filter..self.filters.len();
+                self.add(*inner, joined)?;
+                let binds = |v: &String| {
+                    self.bgp.patterns[first..]
+                        .iter()
+                        .any(|tp| tp.vars().iter().any(|b| b.0 == *v))
+                };
+                self.foreign_filter |=
+                    joined && !self.filters[own].iter().all(|f| f.vars.iter().all(binds));
+                Ok(())
+            }
+            G::Join { left, right } => {
+                self.add(*left, true)?;
+                self.add(*right, true)
+            }
+            G::Bgp { patterns } => self.add_patterns(patterns),
+            other => Err(unsupported(operator(&other))),
+        }
+    }
+
+    fn add_patterns(&mut self, patterns: Vec<spargebra::term::TriplePattern>) -> Result<(), String> {
+        // A query blank node is an existential variable shared within this BGP.
+        let mut blanks = HashMap::new();
+        let mut term = |t: TermPattern| -> Result<Term, String> {
+            Ok(match t {
+                TermPattern::Variable(v) => Term::Var(Var::new(v.as_str())),
+                TermPattern::NamedNode(n) => Term::Iri(n.into_string()),
+                TermPattern::Literal(l) => Term::Literal(l.to_string()),
+                TermPattern::Triple(_) => return Err(unsupported("triple term")),
+                TermPattern::BlankNode(b) => {
+                    let v = blanks.entry(b).or_insert_with(|| {
+                        let v = Var::new(format!("{}{}", self.blank_prefix, self.blanks));
+                        self.blanks += 1;
+                        v
+                    });
+                    Term::Var(v.clone())
+                }
+            })
+        };
+        for tp in patterns {
+            if matches!(tp.subject, TermPattern::Literal(_)) {
+                return Err(unsupported("Literal subject"));
+            }
+            let predicate = match tp.predicate {
+                NamedNodePattern::NamedNode(n) => Term::Iri(n.into_string()),
+                NamedNodePattern::Variable(v) => Term::Var(Var::new(v.as_str())),
+            };
+            self.bgp.patterns.push(TriplePattern::new(
+                term(tp.subject)?,
+                predicate,
+                term(tp.object)?,
+            ));
+        }
+        Ok(())
+    }
+}
+
 // The parser reverses inverse predicates and folds OFFSET 0 into LIMIT. Check these
 // two spellings only after parsing, skipping quoted text, datatype markers and IRIs.
 fn check_surface(query: &str) -> Result<(), String> {
@@ -388,10 +448,10 @@ fn operator(p: &G) -> &'static str {
     }
 }
 
-fn conjuncts(expr: &E, out: &mut Vec<Filter>) -> Result<(), String> {
+fn conjuncts(expr: &E, out: &mut Vec<Filter>, parsed: &mut Vec<E>) -> Result<(), String> {
     if let E::And(a, b) = expr {
-        conjuncts(a, out)?;
-        return conjuncts(b, out);
+        conjuncts(a, out, parsed)?;
+        return conjuncts(b, out, parsed);
     }
     let mut vars = Vec::new();
     if !expression_vars(expr, &mut vars) {
@@ -402,6 +462,7 @@ fn conjuncts(expr: &E, out: &mut Vec<Filter>) -> Result<(), String> {
         _ => FilterClass::Full,
     };
     out.push(Filter::new(vars, filter_text(expr), needs));
+    parsed.push(expr.clone());
     Ok(())
 }
 
@@ -491,6 +552,27 @@ mod tests {
                 "{query}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn joined_groups_are_one_pattern() {
+        let q = Select::parse(
+            "SELECT ?a { { ?a <urn:p> _:x FILTER(?a > 1) } { ?a <urn:q> _:y FILTER(?a < 9) } \
+             FILTER(?a != 5) }",
+        )
+        .unwrap();
+        assert_eq!(q.bgp.len(), 2);
+        let text: Vec<_> = q.filters.iter().map(|f| f.expr.as_str()).collect();
+        assert_eq!(text.len(), 3);
+        assert!(text[0].contains("!") && text[1].contains('>') && text[2].contains('<'));
+        // The two blank nodes are different.
+        assert_ne!(q.bgp.patterns[0].object, q.bgp.patterns[1].object);
+
+        // ?b is unbound in the first group, so its filter removes everything.
+        let error = Select::parse("SELECT * { { ?a <urn:p> 1 FILTER(?b > 1) } { ?b <urn:q> 2 } }")
+            .err()
+            .unwrap();
+        assert!(error.contains("FILTER on a variable of another group"), "{error}");
     }
 
     #[test]
