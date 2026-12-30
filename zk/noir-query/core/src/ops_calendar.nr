@@ -126,6 +126,9 @@ fn rollover(c: Calendar) -> Rollover {
 
 // The canonical dateTime of a year of any length, and whether the text is a
 // valid dateTime. It keeps the timezone.
+// Every text passes, so no check depends on the condition of a caller. The
+// compiler then keeps this long body out of the loops of its callers.
+#[no_predicates]
 pub(crate) fn canonical<let L: u32, let W: u32>(
     text: BoundedVec<u8, L>,
 ) -> (BoundedVec<u8, W>, bool) {

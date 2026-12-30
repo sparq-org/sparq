@@ -1,5 +1,6 @@
 // Pass-two date components; casts remain outside this checkpoint.
 // Research grade; not externally audited.
+use crate::expr_arith::small_word;
 use crate::expr_core::{DECIMAL, exact, INTEGER, Lane, Numeric, SCALE, StringLane};
 use crate::expr_term::{empty, from_bytes};
 use crate::expr_term_contract::{
@@ -42,52 +43,37 @@ fn pair<let L: u32>(a: BoundedVec<u8, L>, i: u32) -> (u32, bool) {
         }, ok,
     )
 }
+// Every text passes, so no check depends on the condition of a caller. The
+// compiler then keeps this long body out of the loops of its callers.
+#[no_predicates]
 pub(crate) fn trim<let L: u32>(raw: BoundedVec<u8, L>) -> BoundedVec<u8, L> {
-    let mut start: u32 = 0;
-    let mut end = raw.len();
-    let mut leading = true;
+    std::static_assert(L < 16384, "trimmed text capacity");
+    let mut solid = [false; L];
     for i in 0..L {
-        if i < raw.len() {
-            let b = raw.get_unchecked(i);
-            let ws = (b == 32) | (b == 9) | (b == 10) | (b == 13);
-            if leading & ws {
-                start = i + 1;
-            } else {
-                leading = false;
-            }
-        }
+        let b = raw.get_unchecked(i) as Field;
+        solid[i] = (i < raw.len()) & ((b - 32) * (b - 9) * (b - 10) * (b - 13) != 0);
     }
-    let mut trailing = true;
+    // The bytes before the first solid one, and those up to the last one.
+    let mut found = false;
+    let mut start = 0;
+    for i in 0..L {
+        found = found | solid[i];
+        start += !found as Field;
+    }
+    // Zeros follow the last solid byte, so a read may pass the end.
+    let mut memory = [0; L + L];
+    let mut inside = false;
+    let mut end = 0;
     for j in 0..L {
         let i = L - 1 - j;
-        if (i >= start) & (i < raw.len()) {
-            let b = raw.get_unchecked(i);
-            let ws = (b == 32) | (b == 9) | (b == 10) | (b == 13);
-            if trailing & ws {
-                end = i;
-            } else {
-                trailing = false;
-            }
-        }
+        inside = inside | solid[i];
+        end += inside as Field;
+        memory[i] = if inside { raw.get_unchecked(i) } else { 0 };
     }
-    // Move the text by each bit of the leading count. A bit whose step
-    // exceeds the capacity is zero, because start is at most L.
-    std::static_assert(L < 16384, "trimmed text capacity");
-    let moved = (start as Field).to_le_bits::<14>();
-    let mut bytes = raw.storage();
-    for k in 0..14 {
-        let step: u32 = 1 << k;
-        for i in 0..L {
-            if (step <= L) & moved[k] {
-                bytes[i] = if i + step < L { bytes[i + step] } else { 0 };
-            }
-        }
-    }
-    let len = end - start;
-    for i in 0..L {
-        if i >= len { bytes[i] = 0; }
-    }
-    BoundedVec::from_parts_unchecked(bytes, len)
+    let start = small_word(start);
+    let mut bytes = [0; L];
+    for i in 0..L { bytes[i] = memory[start + i]; }
+    BoundedVec::from_parts_unchecked(bytes, if found { small_word(end) - start } else { 0 })
 }
 
 #[test]
@@ -110,6 +96,11 @@ fn trim_moves_every_leading_count_and_clears_the_tail() {
     assert(short.len() == 1);
     assert(short.storage() == [55, 0, 0, 0]);
     assert(trim(BoundedVec::<u8, 4>::new()).len() == 0);
+    let blank = trim(BoundedVec::<u8, 4>::from_parts_unchecked([32, 9, 10, 13], 4));
+    assert((blank.len() == 0) & (blank.storage() == [0; 4]));
+    // U+0000 is not white space.
+    let zero = trim(BoundedVec::<u8, 4>::from_parts_unchecked([32, 0, 0, 32], 3));
+    assert((zero.len() == 2) & (zero.storage() == [0; 4]));
 }
 
 // Input validity is checked independently of the key's representability. This

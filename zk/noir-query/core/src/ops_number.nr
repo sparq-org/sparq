@@ -781,7 +781,7 @@ fn long_integer<let N: u32>(text: [u8; N]) -> [Parsed<65>; 1] {
 fn no_scales() -> Scales {
     // The scale of one, which also serves zero and special values.
     let one = crate::ops_number_format::pack_scale(762939453125, 137438953472, true);
-    [one * (1 + 0x1000000000000000000000000000000); 1023]
+    [one * (1 + 0x2000000000000000000000000000000); 1023]
 }
 
 #[test]

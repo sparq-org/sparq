@@ -77,6 +77,10 @@ fn wants<let N: u32>(ops: [u8; N], op: u8) -> bool {
 // A valid decimal spelling without leading zeros, trailing zeros of the
 // fraction or a needless sign. The flag states whether the value is within
 // the exact tower at its least scale.
+// The text is a decimal or empty, whatever condition surrounds a call. So no
+// check depends on that condition, and the compiler keeps this long body out of
+// the loops of its callers.
+#[no_predicates]
 fn exact_text<let N: u32, let W: u32>(
     text: BoundedVec<u8, N>, point: bool,
 ) -> (BoundedVec<u8, W>, bool) {
@@ -400,7 +404,9 @@ fn string_cast<let L: u32>(
     let size = wide & 0x7fffffffffffffff;
     let usual = (size == 0) | ((size >= 0x3eb0c6f7a0b5ed8d) & (size < 0x412e848000000000));
     let mut text: BoundedVec<u8, L + 32> = copy(value.text);
-    if exact { text = exact_text::<L, L + 32>(value.text, false).0; }
+    let decimal = BoundedVec::from_parts_unchecked(value.text.storage(), if exact { value.text.len() } else { 0 });
+    let (spelling, _) = exact_text::<L, L + 32>(decimal, false);
+    if exact { text = spelling; }
     else if real {
         let spelling = if usual { whole(own.negative, own.mantissa, own.exponent) }
             else { scientific(own.negative, own.mantissa, own.exponent) };
@@ -435,7 +441,7 @@ pub fn project<let R: u32, let L: u32, let N: u32, let W: u32>(
 // special value. The scale for exponent e is 2^(e - 54) * 10^17.
 fn one_binade() -> Scales {
     let scale = |e: u64| crate::ops_number_format::pack_scale(762939453125, 137438953472 >> e, true);
-    let high: Field = 0x1000000000000000000000000000000;
+    let high: Field = 0x2000000000000000000000000000000;
     // Exponent 0 is entry 1022, the first one of its pair.
     let mut scales: Scales = [scale(0) + high * scale(1); 1023];
     scales[512] = scale(2) + high * scale(3);
