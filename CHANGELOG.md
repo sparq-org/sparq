@@ -212,6 +212,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of it. (#7733)
 - **sparq-core:** saving or building a store over an earlier one removes its write-ahead
   logs, so the next open does not replay old records over the new data.
+- **sparq-engine:** with `id-filter-fastpath`, `=` and `!=` between a graph name and an IRI
+  give the same answers as without the feature.
 
 - **sparq-reason-ql** now returns answers that require two projected variables to
   agree or a projected variable to equal a constant. Branch filters and VALUES see

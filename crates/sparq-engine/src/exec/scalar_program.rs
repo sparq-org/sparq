@@ -37,7 +37,7 @@ enum Op<'a> {
     // and temporal comparison without walking any operand subtree.
     CachedCompare(CmpOp, &'a C, &'a C),
     #[cfg(feature = "id-filter-fastpath")]
-    IdEq(&'a IdOperand, &'a IdOperand),
+    IdEq(usize, IdOperand),
     Binary(ArithOp),
     Plus,
     Minus,
@@ -111,7 +111,7 @@ impl<'a> Program<'a> {
             Literal(l, _) => Op::Literal(l),
             Exists(pattern) => Op::Exists(pattern),
             #[cfg(feature = "id-filter-fastpath")]
-            IdEqNonLit(a, b) => Op::IdEq(a, b),
+            IdEqNonLit(col, other) => Op::IdEq(*col, *other),
             Not(a) | UnaryPlus(a) | UnaryMinus(a) => {
                 self.emit(graph, a, dst)?;
                 match expr {
@@ -348,7 +348,7 @@ pub(super) fn eval_scalar(
                 cmp_compiled(graph, local, b, row, a, c, |o| cmp.eval(o))?
             }
             #[cfg(feature = "id-filter-fastpath")]
-            Op::IdEq(a, c) => equal_idfast(graph, row, a, c),
+            Op::IdEq(col, other) => equal_idfast(row, col, other),
             Op::Binary(op) => as_numeric(&values[dst])
                 .zip(as_numeric(&values[dst + 1]))
                 .and_then(|(a, b)| numeric_capacity::binop(a, b, op))

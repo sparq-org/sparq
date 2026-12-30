@@ -538,7 +538,7 @@ fn apply_filter_scalar_block(
     {
         let cols = IDFAST_NONLIT_COLS.with(|cols| std::mem::take(&mut *cols.borrow_mut()));
         if !cols.is_empty() && !budget::canonical_answers() {
-            idfast_rewrite(&mut compiled, &cols);
+            idfast_rewrite(graph, local, &mut compiled, &cols);
         }
     }
     #[cfg(feature = "scalar-program")]

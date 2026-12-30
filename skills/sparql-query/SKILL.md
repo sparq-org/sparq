@@ -1274,10 +1274,7 @@ SPARQL Update `USING` identity behavior.
   A basic graph pattern without residual filters skips classification, including under ASK.
   A FILTER outside a GRAPH block cannot use the outer graph's predicate ranges to classify
   objects bound inside the block. A FILTER inside the block uses that graph's own ranges.
-  **Opt-in comparison limits.** The ID comparison resolves IRI constants in the graph dictionary.
-  An IRI bound only in the query-local vocabulary, such as a graph name, can therefore
-  fail to match the same IRI in a filter. RDF 1.2 triple terms compare their objects
-  by value, so `1` and `1.0` compare equal there.
+  RDF 1.2 triple terms compare their objects by value, so `1` and `1.0` compare equal there.
   **Snapshot soundness:** a prepared query in sparq is parse-only (`PreparedQuery` carries
   algebra, no plan); each evaluation borrows an immutable `&Graph` snapshot (a server request pins a
   generation), so the check is re-run against the LIVE graph every eval — an UPDATE inserting a

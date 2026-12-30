@@ -47,7 +47,7 @@ fn eval_filter_fast(
     nonlit_cols: &FxHashSet<usize>,
 ) -> Vec<Option<bool>> {
     let mut compiled = compile_expr(expr, b, local);
-    idfast_rewrite(&mut compiled, nonlit_cols);
+    idfast_rewrite(graph, local, &mut compiled, nonlit_cols);
     b.rows
         .iter()
         .map(|row| ebv3(&eval_compiled(graph, local, b, row, &compiled).unwrap(), crate::EbvSemantics::Rec2013))
@@ -330,26 +330,24 @@ fn apply_filter_scalar_drains_installed_cols_before_nested_reentry() {
 
 #[test]
 fn equal_idfast_unbound_column_is_type_error() {
-    let g = mixed_graph();
-    let row = [NO_ID, 5u32];
-    // A COLUMN holding NO_ID is unbound -> type error, not false.
-    let v = equal_idfast(&g, &row, &IdOperand::Col(0), &IdOperand::Col(1));
-    assert!(matches!(v, Value::Error), "unbound operand must be a type error");
+    for row in [[NO_ID, 5], [5, NO_ID], [NO_ID, NO_ID]] {
+        let v = equal_idfast(&row, 0, IdOperand::Col(1));
+        assert!(matches!(v, Value::Error), "{row:?}");
+    }
+    for iri in [5, NO_ID] {
+        let v = equal_idfast(&[NO_ID], 0, IdOperand::Iri(iri));
+        assert!(matches!(v, Value::Error), "{iri}");
+    }
 }
 
 #[test]
 fn equal_idfast_absent_const_iri_is_false_not_error() {
-    let g = mixed_graph();
-    let ids = object_ids(&g);
-    let row = [ids[0], 0]; // ids[0] = <http://ex/o1>
-    // A constant IRI absent from the dict resolves to NO_ID but is NOT unbound -> "never equal".
-    let absent = IdOperand::ConstIri(nn("http://ex/NOT_IN_GRAPH"));
-    let v = equal_idfast(&g, &row, &IdOperand::Col(0), &absent);
-    assert!(matches!(v, Value::Bool(false)), "absent const IRI compares as not-equal, not error");
+    let v = equal_idfast(&[5], 0, IdOperand::Iri(NO_ID));
+    assert!(matches!(v, Value::Bool(false)));
 }
 
 #[test]
-fn graph_iri_filters_use_graph_dictionary_ids() {
+fn graph_name_filters_compare_iris_outside_the_dictionary() {
     let g = Graph::load_dataset(
         "<urn:g> { <urn:s> <urn:p> <urn:o> . } <urn:h> { <urn:t> <urn:p> <urn:o> . }",
         "trig",
@@ -358,11 +356,14 @@ fn graph_iri_filters_use_graph_dictionary_ids() {
     // These names and translated subjects occur only in the query-local vocabulary.
     assert!(g.id_of(&Term::NamedNode(nn("urn:g"))).is_none());
     for (expr, expected) in [
-        ("?g = <urn:g>", &[][..]),
-        ("<urn:g> != ?g", &["urn:g", "urn:h"]),
-        ("?s = <urn:s>", &[]),
+        ("?g = <urn:g>", &["urn:g"][..]),
+        ("<urn:g> != ?g", &["urn:h"]),
+        ("?s = <urn:s>", &["urn:g"]),
+        ("?s != <urn:s>", &["urn:h"]),
         ("?g = <urn:absent>", &[]),
-        ("<urn:left> = <urn:right>", &["urn:g", "urn:h"]),
+        ("?g != <urn:absent>", &["urn:g", "urn:h"]),
+        ("<urn:left> = <urn:right>", &[]),
+        ("<urn:left> = <urn:left>", &["urn:g", "urn:h"]),
     ] {
         let q = format!(
             "SELECT ?g WHERE {{ GRAPH ?g {{ ?s <urn:p> ?o }} FILTER({expr}) }} ORDER BY ?g"
@@ -381,9 +382,15 @@ fn equal_idfast_iri_identity() {
     let g = mixed_graph();
     let ids = object_ids(&g);
     let row = [ids[0], ids[0]];
-    assert!(matches!(equal_idfast(&g, &row, &IdOperand::Col(0), &IdOperand::Col(1)), Value::Bool(true)));
+    assert!(matches!(
+        equal_idfast(&row, 0, IdOperand::Col(1)),
+        Value::Bool(true)
+    ));
     let row2 = [ids[0], ids[7]]; // o1 vs "01"^^integer literal id — different ids
-    assert!(matches!(equal_idfast(&g, &row2, &IdOperand::Col(0), &IdOperand::Col(1)), Value::Bool(false)));
+    assert!(matches!(
+        equal_idfast(&row2, 0, IdOperand::Col(1)),
+        Value::Bool(false)
+    ));
 }
 
 // ---- DIFFERENTIAL: fast path vs ground-truth exact semantics, every id pair --------------
@@ -449,6 +456,25 @@ fn differential_equal_id_shortcircuit_all_kinds() {
             assert_eq!(fast[i], want, "equal-id row {} id {}", i, row[0]);
         }
     }
+}
+
+#[test]
+fn equal_ids_of_nan_and_unbound_columns_are_not_equal() {
+    let [nan, number] =
+        ["NaN", "1.5"].map(|v| Term::Literal(Literal::new_typed_literal(v, xsd::DOUBLE)));
+    let nt = format!("<http://ex/s> <http://ex/p> {nan} .\n<http://ex/s> <http://ex/p> {number} .");
+    let g = Graph::load_str(&nt, "ntriples").unwrap();
+    let mut local = LocalVocab::default();
+    let float_nan = Literal::new_typed_literal("NaN", xsd::FLOAT);
+    let cases = [
+        (g.id_of(&nan).unwrap(), Some(false)),
+        (local.intern(Term::Literal(float_nan)), Some(false)),
+        (g.id_of(&number).unwrap(), Some(true)),
+        (NO_ID, None),
+    ];
+    let b = table(&cases.map(|(id, _)| [id, id]));
+    let found = eval_filter_fast(&g, &local, &b, &eq_expr(), &FxHashSet::default());
+    assert_eq!(found, cases.map(|(_, expected)| expected));
 }
 
 #[test]
@@ -611,18 +637,19 @@ fn predrange_fires_on_q08_shape_witness() {
     let cols = nonliteral_filter_cols(&g, &inner, &b);
     assert!(cols.contains(&b.col(&var("a")).unwrap()), "?a credited");
     assert!(cols.contains(&b.col(&var("b")).unwrap()), "?b credited");
-    // The rewrite converts `?a = ?b` into the id fast path.
-    let expr = Expression::Equal(
-        Box::new(Expression::Variable(var("a"))),
-        Box::new(Expression::Variable(var("b"))),
-    );
-    let mut compiled = compile_expr(&expr, &b, &LocalVocab::default());
-    idfast_rewrite(&mut compiled, &cols);
-    assert!(
-        matches!(compiled, CompiledExpr::IdEqNonLit(..)),
-        "the q08-shape `=` must compile to the id fast path; got {:?}",
-        compiled
-    );
+    // The rewrite converts `?a = ?b` into the id fast path, and also a constant on either side.
+    let local = LocalVocab::default();
+    let [a, b_var] = ["a", "b"].map(|v| Expression::Variable(var(v)));
+    let iri = Expression::NamedNode(nn("http://ex/s1"));
+    for (x, y) in [(&a, &b_var), (&a, &iri), (&iri, &a)] {
+        let expr = Expression::Equal(Box::new(x.clone()), Box::new(y.clone()));
+        let mut compiled = compile_expr(&expr, &b, &local);
+        idfast_rewrite(&g, &local, &mut compiled, &cols);
+        assert!(
+            matches!(compiled, CompiledExpr::IdEqNonLit(..)),
+            "{expr}: {compiled:?}"
+        );
+    }
 }
 
 #[test]
@@ -753,7 +780,7 @@ fn mutation_wrong_shortcircuit_would_be_caught() {
     let local = LocalVocab::default();
     let ids = object_ids(&g);
     let id = ids[4]; // "hi" simple literal
-    let correct = equal_idfast(&g, &[id, id], &IdOperand::Col(0), &IdOperand::Col(1));
+    let correct = equal_idfast(&[id, id], 0, IdOperand::Col(1));
     assert!(matches!(correct, Value::Bool(true)));
     // The reference agrees with the correct verdict...
     assert_eq!(reference_equal(&g, &local, id, id), Some(true));

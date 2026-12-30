@@ -28,13 +28,10 @@ pub(super) enum CompiledExpr {
     Or(Box<Self>, Box<Self>),
     Not(Box<Self>),
     Equal(Box<Self>, Box<Self>),
-    /// (sq-7d3dj.30.11) `=` where BOTH operands are statically proven non-literal (a
-    /// column bound only in subject/predicate positions, or a constant IRI). Evaluated by RAW-ID
-    /// (in)equality — skips the per-row term materialisation the general `Equal` arm performs.
-    /// Result-identical to `Equal` for these operands (canonicalising dict: IRI/bnode `=` is id
-    /// equality; unbound operand is a type error). Only produced under `id-filter-fastpath`.
+    /// `=` between a column that never holds a literal and another such column or an IRI.
+    /// Compares ids, with the same result as `Equal` (sq-7d3dj.30.11).
     #[cfg(feature = "id-filter-fastpath")]
-    IdEqNonLit(IdOperand, IdOperand),
+    IdEqNonLit(usize, IdOperand),
     SameTerm(Box<Self>, Box<Self>),
     Greater(Box<Self>, Box<Self>),
     GreaterOrEqual(Box<Self>, Box<Self>),
@@ -54,47 +51,51 @@ pub(super) enum CompiledExpr {
     Exists(Box<GraphPattern>),
 }
 
-/// (sq-7d3dj.30.11) A `=`/`!=` operand resolved to a single RAW ID at eval time:
-/// a bound column, or a constant IRI (resolved once against the graph dictionary). Both forms
-/// are statically non-literal (columns proven so by `nonliteral_vars`; a NamedNode is an IRI).
 #[cfg(feature = "id-filter-fastpath")]
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum IdOperand {
-    /// `row[c]` — a column proven non-literal by the static analysis.
+    /// A column that never holds a literal.
     Col(usize),
-    /// A constant IRI. Its raw id (or `NO_ID` if the IRI is absent from the dictionary, in which
-    /// case it can never equal any bound id) is resolved once at rewrite time.
-    ConstIri(oxrdf::NamedNode),
+    /// The id of a constant IRI, or `NO_ID` if no row can hold it.
+    Iri(Id),
 }
 
-/// Rewrites eligible `Equal(a, c)` nodes of a compiled FILTER expression into the id-level
-/// [`CompiledExpr::IdEqNonLit`] fast path, in place. A node is eligible iff BOTH operands are
-/// statically non-literal — a `Var(Some(c))` whose column `c` is in `nonlit_cols`, or a constant
-/// `NamedNode` (always an IRI). `!=` is `Not(Equal(..))`, so rewriting the inner `Equal` covers it.
-/// Everything else (numeric / temporal / possibly-literal operands, unresolved columns) is left
-/// untouched and takes the existing exact path. (sq-7d3dj.30.11).
+/// Rewrites each `=` between a column of `nonlit_cols` and another one or a constant IRI into
+/// [`CompiledExpr::IdEqNonLit`], in place. `!=` is `Not(Equal(..))`. Every other operand could be
+/// a literal, so it keeps the comparison by value (sq-7d3dj.30.11).
 #[cfg(feature = "id-filter-fastpath")]
-pub(super) fn idfast_rewrite(e: &mut CompiledExpr, nonlit_cols: &FxHashSet<usize>) {
+pub(super) fn idfast_rewrite(
+    graph: &Graph,
+    local: &LocalVocab,
+    e: &mut CompiledExpr,
+    nonlit_cols: &FxHashSet<usize>,
+) {
     use CompiledExpr as C;
-    // A non-literal operand descriptor, or `None` if the operand could be a literal / is not a
-    // single-id term (arithmetic, function call, …).
-    fn nonlit_operand(e: &CompiledExpr, nonlit_cols: &FxHashSet<usize>) -> Option<IdOperand> {
-        match e {
-            C::Var(Some(c)) if nonlit_cols.contains(c) => Some(IdOperand::Col(*c)),
-            C::NamedNode(n) => Some(IdOperand::ConstIri(n.clone())),
-            _ => None,
+    let column = |e: &C| match e {
+        C::Var(Some(c)) if nonlit_cols.contains(c) => Some(*c),
+        _ => None,
+    };
+    let iri = |e: &C| match e {
+        C::NamedNode(n) => {
+            let term = Term::NamedNode(n.clone());
+            let id = graph.id_of(&term).or_else(|| local.ids.get(&term).copied());
+            Some(IdOperand::Iri(id.unwrap_or(NO_ID)))
         }
-    }
+        _ => None,
+    };
+    let rewrite = |e: &mut C| idfast_rewrite(graph, local, e, nonlit_cols);
     match e {
         C::Equal(a, c) => {
-            // Recurse first so nested Equals inside operands are handled uniformly (operands of an
-            // Equal are never themselves the (in)equality we fast-path, but keep the walk total).
-            idfast_rewrite(a, nonlit_cols);
-            idfast_rewrite(c, nonlit_cols);
-            if let (Some(l), Some(r)) =
-                (nonlit_operand(a, nonlit_cols), nonlit_operand(c, nonlit_cols))
-            {
-                *e = C::IdEqNonLit(l, r);
+            rewrite(a);
+            rewrite(c);
+            let operands = match (column(a), column(c)) {
+                (Some(a), Some(c)) => Some((a, IdOperand::Col(c))),
+                (Some(a), None) => iri(c).map(|c| (a, c)),
+                (None, Some(c)) => iri(a).map(|a| (c, a)),
+                (None, None) => None,
+            };
+            if let Some((col, other)) = operands {
+                *e = C::IdEqNonLit(col, other);
             }
         }
         C::And(a, c)
@@ -108,21 +109,21 @@ pub(super) fn idfast_rewrite(e: &mut CompiledExpr, nonlit_cols: &FxHashSet<usize
         | C::Multiply(a, c)
         | C::Divide(a, c)
         | C::SameTerm(a, c) => {
-            idfast_rewrite(a, nonlit_cols);
-            idfast_rewrite(c, nonlit_cols);
+            rewrite(a);
+            rewrite(c);
         }
-        C::Not(a) | C::UnaryPlus(a) | C::UnaryMinus(a) => idfast_rewrite(a, nonlit_cols),
+        C::Not(a) | C::UnaryPlus(a) | C::UnaryMinus(a) => rewrite(a),
         C::If(a, b, c) => {
-            idfast_rewrite(a, nonlit_cols);
-            idfast_rewrite(b, nonlit_cols);
-            idfast_rewrite(c, nonlit_cols);
+            rewrite(a);
+            rewrite(b);
+            rewrite(c);
         }
         C::Coalesce(es) | C::In(_, es) | C::FunctionCall(_, es) => {
             // `In(a, list)` keeps `a` unchanged (its top-level shape is not an Equal), but its list
             // items are ordinary expressions; only the list items recurse here (a is not rewritten
             // because `IN` is not an `=`; leaving it exact is correct and simplest).
             for x in es {
-                idfast_rewrite(x, nonlit_cols);
+                rewrite(x);
             }
         }
         C::IdEqNonLit(..)
@@ -1080,6 +1081,8 @@ pub(super) fn id_is_nan_literal(graph: &Graph, local: &LocalVocab, id: Id) -> bo
         false
     } else if is_local(id) {
         term_is_nan_literal(local.term(id))
+    } else if graph.numeric_value(id).is_some() {
+        false
     } else {
         matches!(graph.dict().term_parts(id), dict::TermParts::Lit { value, datatype, lang: None } if is_nan_lexical(value, datatype))
     }
@@ -2159,39 +2162,20 @@ pub(super) fn cmp_compiled(
     Ok(relational_value(&x, &y, arith, f))
 }
 
-/// (sq-7d3dj.30.11) The single RAW ID an operand resolves to, if it is a bound column
-/// or a constant IRI — else `None` (arithmetic, function call, literal cast, unbound column).
-/// A constant IRI absent from the dictionary yields `NO_ID`, which never equals a bound id.
+/// Such terms are equal if their ids are. An unbound column is a type error.
 #[cfg(feature = "id-filter-fastpath")]
 #[inline]
-pub(super) fn operand_single_id(graph: &Graph, row: &[Id], e: &CompiledExpr) -> Option<Id> {
-    match e {
-        CompiledExpr::Var(Some(c)) => Some(row[*c]),
-        CompiledExpr::NamedNode(n) => Some(graph.id_of(&Term::NamedNode(n.clone())).unwrap_or(NO_ID)),
-        _ => None,
-    }
-}
-
-/// For proven non-literals, dictionary identity decides equality (sq-7d3dj.30.11).
-/// A missing column is unbound and causes a type error. An absent IRI constant
-/// is still bound and differs from every bound stored term.
-#[cfg(feature = "id-filter-fastpath")]
-#[inline]
-pub(super) fn equal_idfast(graph: &Graph, row: &[Id], a: &IdOperand, c: &IdOperand) -> Value {
-    let resolve = |op: &IdOperand| -> (Id, bool) {
-        match op {
-            // A column can be unbound (NO_ID); that is a type error in `=`.
-            IdOperand::Col(col) => (row[*col], true),
-            // A constant IRI is always "bound"; NO_ID here means the IRI is not in the dict.
-            IdOperand::ConstIri(n) => (graph.id_of(&Term::NamedNode(n.clone())).unwrap_or(NO_ID), false),
-        }
+pub(super) fn equal_idfast(row: &[Id], col: usize, other: IdOperand) -> Value {
+    let id = row[col];
+    let other = match other {
+        IdOperand::Col(c) if row[c] == NO_ID => return Value::Error,
+        IdOperand::Col(c) => row[c],
+        IdOperand::Iri(iri) => iri,
     };
-    let (ida, from_col_a) = resolve(a);
-    let (idc, from_col_c) = resolve(c);
-    if (from_col_a && ida == NO_ID) || (from_col_c && idc == NO_ID) {
-        return Value::Error; // unbound operand -> type error (matches the exact path)
+    if id == NO_ID {
+        return Value::Error;
     }
-    Value::Bool(ida == idc)
+    Value::Bool(id == other)
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
@@ -2212,11 +2196,14 @@ pub(super) fn equal_compiled(
     // Temporal bounds require checking both operands even for identical IDs.
     // sq-7d3dj.30.11
     #[cfg(feature = "id-filter-fastpath")]
-    if !budget::temporal_capacity_active() {
-        if let (Some(ida), Some(idc)) = (operand_single_id(graph, row, a), operand_single_id(graph, row, c)) {
-            if ida != NO_ID && ida == idc && !id_is_nan_literal(graph, local, ida) {
-                return Ok(Value::Bool(true));
-            }
+    if let (CompiledExpr::Var(Some(a)), CompiledExpr::Var(Some(c))) = (a, c) {
+        let id = row[*a];
+        if id == row[*c]
+            && id != NO_ID
+            && !budget::temporal_capacity_active()
+            && !id_is_nan_literal(graph, local, id)
+        {
+            return Ok(Value::Bool(true));
         }
     }
     let arith = compiled_expr_has_arith(a) || compiled_expr_has_arith(c);
@@ -2461,7 +2448,7 @@ fn eval_compiled_inner(
         }),
         Equal(a, c) => equal_compiled(graph, local, b, row, a, c),
         #[cfg(feature = "id-filter-fastpath")]
-        IdEqNonLit(a, c) => Ok(equal_idfast(graph, row, a, c)),
+        IdEqNonLit(col, other) => Ok(equal_idfast(row, *col, *other)),
         SameTerm(a, c) => {
             let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
             Ok(same_term_value(&x, &y))
