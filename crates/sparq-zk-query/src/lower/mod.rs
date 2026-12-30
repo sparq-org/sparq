@@ -109,6 +109,8 @@ pub(crate) fn lower_with_table_rows(
             commitment_hash: crate::plan::CommitmentHash::default(),
             credential_quad_bounds: vec![],
             member_domains: Default::default(),
+            tested_pairs: Default::default(),
+            pair_tables: Default::default(),
             member_scans: Default::default(),
             row_buckets: false,
             nodes: vec![],

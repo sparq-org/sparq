@@ -652,6 +652,11 @@ pub struct Plan {
     // Each entry stores the required row count and the original public
     // table bucket, before reserving private members.
     pub(crate) member_domains: std::collections::BTreeMap<usize, (u32, u32)>,
+    // Joins that hold every pair for a test of merged rows, and whether the
+    // pairs that pass stay in a table of their own.
+    pub(crate) tested_pairs: std::collections::BTreeMap<NodeId, bool>,
+    // The entries above that only such a test needs.
+    pub(crate) pair_tables: std::collections::BTreeSet<usize>,
     // Domains exceeding a requested bucket use a dataset bound check.
     // Ordered indices make this part of the program identity deterministic.
     pub(crate) member_scans: std::collections::BTreeMap<usize, u32>,
@@ -726,9 +731,7 @@ impl Plan {
             for (&index, &(_, bucket)) in &old {
                 self.nodes[index].output.capacity = bucket;
             }
-            for index in old.keys() {
-                self.reserve_members(*index as NodeId);
-            }
+            self.reserve_again(&old)?;
             self.size_member_scans()?;
             if self.row_buckets {
                 self.capacity.rows_per_table = self.result_schema().capacity;
@@ -1064,14 +1067,80 @@ impl Plan {
             unreachable!("pairs of a join")
         };
         let capacity = |id: NodeId| self.nodes[id as usize].output.capacity;
-        let current = capacity(join);
         let pairs = self
             .join_member_bound(left, right, capacity(left), capacity(right), false)
             .min(crate::capacity::MAX_ROWS);
-        if pairs > current {
-            let reserved = self.member_domains.entry(join as usize);
-            let rows = &mut reserved.or_insert((0, current)).0;
-            *rows = pairs.max(*rows);
+        if pairs > capacity(join) {
+            self.reserve_pair_table(join as usize, pairs);
+        }
+        self.tested_pairs.insert(join, false);
+        self.apply_member_bounds()
+    }
+
+    fn reserve_rows(&mut self, index: usize, rows: u32) {
+        let bucket = self.nodes[index].output.capacity;
+        let required = self.member_domains.entry(index).or_insert((0, bucket));
+        required.0 = required.0.max(rows);
+    }
+
+    fn reserve_pair_table(&mut self, index: usize, pairs: u32) {
+        if !self.member_domains.contains_key(&index) {
+            self.pair_tables.insert(index);
+        }
+        self.reserve_rows(index, pairs);
+    }
+
+    /// Repeat the reservations of a plan whose buckets have changed.
+    pub(crate) fn reserve_again(
+        &mut self,
+        reserved: &std::collections::BTreeMap<usize, (u32, u32)>,
+    ) -> Result<(), crate::Error> {
+        let pairs = std::mem::take(&mut self.pair_tables);
+        for index in reserved.keys().filter(|index| !pairs.contains(index)) {
+            self.reserve_members(*index as NodeId);
+        }
+        for (join, passing) in std::mem::take(&mut self.tested_pairs) {
+            self.reserve_pairs(join)?;
+            self.reserve_tested(join, passing)?;
+        }
+        Ok(())
+    }
+
+    /// The same room in the tables that a test derives from the pairs: in those
+    /// that keep every row, and with `passing` also in those that keep some.
+    pub(crate) fn reserve_tested(
+        &mut self,
+        join: NodeId,
+        passing: bool,
+    ) -> Result<(), crate::Error> {
+        use crate::plan_closed::ClosedOperator as C;
+        self.tested_pairs.insert(join, passing);
+        let Some(&(pairs, _)) = self.member_domains.get(&(join as usize)) else {
+            return Ok(());
+        };
+        let mut derived = std::collections::BTreeSet::from([join]);
+        for index in join as usize + 1..self.nodes.len() {
+            let input = match self.nodes[index].operator {
+                Operator::Closed(
+                    C::Compute { input, .. }
+                    | C::Extend { input, .. }
+                    | C::BindBoolean { input, .. },
+                ) => input,
+                Operator::Filter(input, _)
+                | Operator::Project(input)
+                | Operator::Closed(C::Filter { input, .. })
+                    if passing =>
+                {
+                    input
+                }
+                _ => continue,
+            };
+            if derived.contains(&input) {
+                derived.insert(index as NodeId);
+                if pairs > self.nodes[index].output.capacity {
+                    self.reserve_pair_table(index, pairs);
+                }
+            }
         }
         self.apply_member_bounds()
     }
@@ -1265,12 +1334,8 @@ impl Plan {
             .rows_per_table
             .min(self.nodes[input as usize].output.capacity);
         if private && (rows >= domain || rows > current) {
-            let capacity = self.nodes[input as usize].output.capacity;
-            let required = self
-                .member_domains
-                .entry(input as usize)
-                .or_insert((0, capacity));
-            required.0 = required.0.max(rows);
+            self.pair_tables.remove(&(input as usize));
+            self.reserve_rows(input as usize, rows);
         }
         (rows, private)
     }
@@ -1412,7 +1477,7 @@ impl Plan {
         }
     }
 
-    fn uses_lexical(&self, select: impl Fn(TermOp) -> bool) -> bool {
+    pub(crate) fn uses_lexical(&self, select: impl Fn(TermOp) -> bool) -> bool {
         self.nodes.iter().any(|node| {
             matches!(&node.operator,
                 Operator::Closed(crate::plan_closed::ClosedOperator::Compute { bindings, .. })

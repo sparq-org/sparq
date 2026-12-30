@@ -176,15 +176,19 @@ impl Plan {
                 _ => unreachable!("outermost solution modifiers"),
             }
         }
+        let moved = |id: usize| match id {
+            id if id <= input as usize => Some(id),
+            id if id >= head as usize => Some(id - removed as usize),
+            _ => None,
+        };
         let domains = std::mem::take(&mut self.member_domains);
         self.member_domains = domains
             .into_iter()
-            .filter(|(id, _)| *id <= input as usize || *id >= head as usize)
-            .map(|(id, bound)| {
-                let shift = if id >= head as usize { removed } else { 0 };
-                (id - shift as usize, bound)
-            })
+            .filter_map(|(id, bound)| Some((moved(id)?, bound)))
             .collect();
+        // Tests of merged rows lie below the solution modifiers.
+        let tables = std::mem::take(&mut self.pair_tables);
+        self.pair_tables = tables.into_iter().filter_map(moved).collect();
     }
 
     /// Rebuild each expression solely from the proved columns, in dependency

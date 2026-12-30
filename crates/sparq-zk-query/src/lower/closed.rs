@@ -179,16 +179,18 @@ impl Builder {
         let Some(keys) = self.deciding(input, &shared, expr) else {
             return Ok(None);
         };
-        let merged = if matches!(&**inner, GraphPattern::Bgp { patterns } if patterns.is_empty()) {
-            input
-        } else {
-            let right = self.closed_in(inner, None, None)?;
-            let merged = self.join(input, right)?;
-            self.plan.reserve_pairs(merged)?;
-            merged
-        };
+        if matches!(&**inner, GraphPattern::Bgp { patterns } if patterns.is_empty()) {
+            let passing = self.closed_filter(input, expr, None, None)?;
+            return self.passing_keys(passing, keys).map(Some);
+        }
+        let right = self.closed_in(inner, None, None)?;
+        let merged = self.join(input, right)?;
+        self.plan.reserve_pairs(merged)?;
         let passing = self.closed_filter(merged, expr, None, None)?;
-        self.passing_keys(passing, keys).map(Some)
+        let found = self.passing_keys(passing, keys)?;
+        // One row can pass with many others, all of which are in the table.
+        self.plan.reserve_tested(merged, true)?;
+        Ok(Some(found))
     }
     /// Variables bound in every row of `id` (conservative: unknown forms bind
     /// none). The semijoin rule knows only the first forms, `every` more.
@@ -631,6 +633,8 @@ impl Builder {
         let merged = self.join(left, right)?;
         self.plan.reserve_pairs(merged)?;
         let passing = self.closed_filter(merged, expr, context, graph)?;
+        // Every merge that passes is a row of the result.
+        self.plan.reserve_tested(merged, false)?;
         let found = self.passing_keys(passing, keys)?;
         let predicate = Predicate::Not(Box::new(Predicate::SemiJoin(found)));
         let filter = C::Filter {

@@ -929,6 +929,159 @@ fn seeded_generated_closed_circuits_agree_and_reject_hidden_right_rows() {
     support::complete(gate);
 }
 
+// Each query tests a merged row, so its plan holds every compatible pair once.
+const MERGED_ROW_QUERIES: &[&str] = &[
+    "SELECT ?s ?x ?y {?s <urn:p> ?x OPTIONAL {?s <urn:q> ?y FILTER(?y > ?x)}}",
+    // The projected left rows and the hidden matches both have duplicates.
+    "SELECT ?x ?y {?s <urn:p> ?x OPTIONAL {?t <urn:q> ?y FILTER(?x = ?y)}}",
+    "SELECT ?x {?s <urn:p> ?x FILTER EXISTS {?t <urn:q> ?y FILTER(?y > ?x)}}",
+    "SELECT ?x {?s <urn:p> ?x FILTER NOT EXISTS {?t <urn:q> ?y FILTER(?y > ?x)}}",
+    // ?u can be unbound, and neither the merge nor the test reads it.
+    "SELECT ?x ?u {?s <urn:p> ?x OPTIONAL {?s <urn:r> ?u}
+        FILTER NOT EXISTS {?t <urn:q> ?y FILTER(?y > ?x)}}",
+    // Here the test does read a variable that can be unbound.
+    "SELECT ?x ?u {?s <urn:p> ?x OPTIONAL {?s <urn:r> ?u}
+        FILTER EXISTS {?t <urn:q> ?y FILTER(?y > ?u)}}",
+];
+
+fn merged_row_data(rows: &[(&str, &str, i64)]) -> String {
+    rows.iter()
+        .map(|(s, p, n)| {
+            format!("<urn:{s}> <urn:{p}> \"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n")
+        })
+        .collect()
+}
+
+#[test]
+fn tests_of_merged_rows_agree_with_the_engine() {
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 16,
+        rows_per_table: 8,
+    };
+    for rows in [
+        &[][..],
+        &[("a", "p", 1), ("b", "p", 1)],
+        &[
+            ("a", "p", 1),
+            ("b", "p", 1),
+            ("a", "q", 1),
+            ("b", "q", 2),
+            ("c", "q", 2),
+        ],
+        &[
+            ("a", "p", 3),
+            ("a", "p", 1),
+            ("b", "p", 2),
+            ("a", "q", 2),
+            ("a", "q", 0),
+            ("a", "r", 1),
+            ("a", "r", 5),
+        ],
+    ] {
+        let rdf = merged_row_data(rows);
+        let (data, _) = fixtures::dataset(&rdf);
+        for query in MERGED_ROW_QUERIES {
+            let plan = lower(query, bounds).unwrap();
+            let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+            fixtures::assert_engine(query, &rdf, &trace.result);
+        }
+    }
+}
+
+#[test]
+fn too_many_merged_rows_are_refused() {
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 32,
+        rows_per_table: 16,
+    };
+    let query = MERGED_ROW_QUERIES[2];
+    let plan = lower(query, bounds).unwrap();
+    for (right, fits) in [(8, true), (9, false)] {
+        let names: Vec<_> = (0..9).map(|i| format!("s{i}")).collect();
+        let left = names[..8].iter().map(|s| (s.as_str(), "p", 1));
+        let rows: Vec<_> = left
+            .chain(names[..right].iter().map(|s| (s.as_str(), "q", 2)))
+            .collect();
+        let rdf = merged_row_data(&rows);
+        let (data, _) = fixtures::dataset(&rdf);
+        match evaluate(&plan, &data, &FixtureEncoder) {
+            Ok(trace) => {
+                assert!(fits, "72 pairs");
+                fixtures::assert_engine(query, &rdf, &trace.result);
+            }
+            Err(error) => {
+                assert!(!fits, "{error}");
+                assert!(matches!(error, sparq_zk_query::Error::Capacity(_)));
+            }
+        }
+    }
+}
+
+#[test]
+fn circuits_for_merged_rows_reject_a_row_left_out_of_any_table() {
+    let Some(gate) = support::gate(
+        "circuits_for_merged_rows_reject_a_row_left_out_of_any_table",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let rdf = merged_row_data(&[
+        ("a", "p", 1),
+        ("b", "p", 1),
+        ("b", "p", 7),
+        ("a", "q", 1),
+        ("b", "q", 2),
+        ("c", "q", 2),
+        ("a", "r", 1),
+    ]);
+    let (data, _) = fixtures::dataset(&rdf);
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 8,
+        rows_per_table: 4,
+    };
+    // The last one tests every left row on its own.
+    for query in &MERGED_ROW_QUERIES[..5] {
+        let plan = lower(query, bounds).unwrap();
+        let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+        fixtures::assert_engine(query, &rdf, &trace.result);
+        let package = generate(&plan).unwrap();
+        let workspace = Workspace::new(&package);
+        let driver = ProgramProver::new(workspace.0.path(), &package.name).unwrap();
+        let inputs = |trace: &sparq_zk_query::interp::Trace| {
+            prover_toml(&plan, &data, &FixtureEncoder, trace, [7; 32], [3; 32]).unwrap()
+        };
+        let honest = inputs(&trace);
+        driver
+            .execute(&honest, "merged_rows")
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        let mut checked = 0;
+        for node in 0..=trace.tables.len() {
+            let mut changed = trace.clone();
+            if let Some(table) = changed.tables.get_mut(node) {
+                table.rows.pop();
+            } else if let ResultValue::Select { rows, .. } = &mut changed.result {
+                rows.pop().expect("every query has a result");
+            }
+            // A table with the rows of its input is no input of the circuit.
+            let changed = inputs(&changed);
+            if changed == honest {
+                continue;
+            }
+            checked += 1;
+            assert!(
+                driver.execute(&changed, "merged_row_left_out").is_err(),
+                "table {node} of {query}"
+            );
+        }
+        // The scans, the join, its test, what passes, what is kept, the result.
+        assert!(checked >= 7, "{checked} tables of {query}");
+    }
+    support::complete(gate);
+}
+
 #[test]
 fn closed_positive_corpus_executes_with_expected_engine_result_and_controls() {
     let Some(gate) = support::gate(

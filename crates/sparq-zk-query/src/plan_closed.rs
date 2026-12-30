@@ -693,9 +693,7 @@ pub fn with_row_bounds(
     // Reserve complete private inputs before checking capture cardinalities.
     plan.bounds = bounds;
     plan.row_buckets = true;
-    for &index in reserved.keys() {
-        plan.reserve_members(index as NodeId);
-    }
+    plan.reserve_again(&reserved)?;
     plan.size_member_scans()?;
     if captures
         .iter()
