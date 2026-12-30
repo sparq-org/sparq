@@ -200,7 +200,8 @@ class ReadingTheChange(Folder):
         with mock.patch.object(side_checks, "make_plan", lambda: plan):
             self.assertEqual(self.main("plan")[0], 0)
         self.assertEqual((self.base / "output").read_text().split(),
-                         ["tools=false", "docs=false", "site=true", "deletions=false", "workflows=false"])
+                         ["tools=false", "docs=false", "site=true", "deletions=false", "workflows=false",
+                          "dependencies=false"])
         self.assertEqual(side_checks.load_plan(), side_checks.Plan(paths=("site/page.tsx",)))
 
     def test_a_plan_that_cannot_be_loaded_runs_everything(self):
@@ -353,8 +354,25 @@ class TheRealList(unittest.TestCase):
     def test_the_steps_read_only_outputs_that_plan_writes(self):
         text = _side_checks.WORKFLOW.read_text(encoding="utf-8")
         read = re.findall(r"steps\.scope\.outputs\.(\w+)", text)
-        self.assertLessEqual({"docs", "tools", "workflows"}, set(read))
+        self.assertLessEqual({"docs", "tools", "workflows", "dependencies"}, set(read))
         self.assertLessEqual(set(read), set(side_checks.SETS))
+
+    def test_only_a_change_of_the_dependencies_pays_for_their_checks(self):
+        for path, pays in (("Cargo.lock", True), ("fuzz/Cargo.lock", True), ("deny.toml", True),
+                           ("Cargo.toml", True), ("crates/sparq-core/Cargo.toml", True),
+                           ("supply-chain/config.toml", True), ("scripts/ci-new-failure.sh", True),
+                           ("crates/sparq-core/src/lib.rs", False), ("docs/release.md", False),
+                           ("scripts/side_checks.py", False), ("docs/Cargo.toml.md", False),
+                           ("package-lock.json", False), (".github/workflows/ci.yml", False)):
+            with self.subTest(path):
+                self.assertEqual(side_checks.Plan(paths=(path,)).reaches(["dependencies"]), pays)
+        # They are skipped only when `plan` says so, and never on main, where supply-chain.yml runs.
+        for step in DOC["jobs"]["quick-gates"]["steps"]:
+            if "outputs.dependencies" in step.get("if", ""):
+                self.assertEqual(step["if"], "${{ !cancelled() && github.event_name != "
+                                 "'workflow_dispatch' && steps.scope.outputs.dependencies != "
+                                 "'false' }}")
+                self.assertNotIn("continue-on-error", step)
 
     def test_a_tool_is_installed_for_each_command_that_uses_it(self):
         def outputs(step) -> set[str]:

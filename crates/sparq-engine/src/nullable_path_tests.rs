@@ -4,7 +4,7 @@ use super::*;
 use PropertyPathExpression as P;
 
 fn specification(graph: &Graph, path: &P, x: Option<Id>, y: Option<Id>) -> Vec<(Id, Id)> {
-    let nodes = || graph_nodes(graph);
+    let nodes = || graph_nodes(graph).unwrap();
     let mut result = match path {
         P::NamedNode(predicate) => {
             let pid = graph.id_of(&Term::NamedNode(predicate.clone()));
