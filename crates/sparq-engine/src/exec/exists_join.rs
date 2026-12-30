@@ -65,7 +65,7 @@ pub(super) fn try_filter(
     b: &mut Bindings,
     expr: &Expression,
 ) -> Result<bool, String> {
-    if b.rows.len() < 2 || !exists_value::has_exists(expr) || !admits(local, expr) {
+    if b.rows.is_empty() || !exists_value::has_exists(expr) || !admits(local, expr) {
         return Ok(false);
     }
     let conjuncts = split_and(expr);

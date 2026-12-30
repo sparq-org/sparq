@@ -119,8 +119,7 @@ fn the_work_is_bounded() {
         ("COALESCE(#, #)", 100),
         ("?v < 30 || (?v >= 60 && #)", 40),
         ("(?v < 30 || #) && (?v > 90 || #)", 100),
-        // One evaluation for one solution, or none.
-        ("?v = 5 && #", 0),
+        ("?v = 5 && #", 1),
         ("?v = -5 && #", 0),
         // An error decides neither.
         ("1 / (?v - 40) < 0 && #", 41),
@@ -164,6 +163,33 @@ fn the_work_is_bounded() {
     let q = "SELECT * { ?s :v ?v OPTIONAL { ?s :w ?w FILTER EXISTS { ?t :w ?x BIND(?x - ?v AS ?d) FILTER(BOUND(?d)) } } }";
     check(&g, q).unwrap();
     assert_eq!((TESTED.get(), JOINED.get()), (0, 0));
+}
+
+/// One solution starts lookups as well. Substitution would read each pattern.
+#[test]
+fn one_solution_does_not_read_the_whole_pattern() {
+    let mut ttl = String::from(PREFIX);
+    for i in 0..3000 {
+        ttl += &format!(
+            ":s{i} :name \"n{i}\" ; :next :s{} ; :v {i} .\n",
+            (i + 1) % 3000
+        );
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let test = "EXISTS { ?s :next ?t . ?t :v ?v }";
+    for q in [
+        "SELECT * { ?s :name \"n7\" FILTER # }",
+        "SELECT * { ?s :name \"n7\" FILTER NOT # }",
+        "SELECT * { ?s :name \"n7\" FILTER(# || ?s = :s1) }",
+        "SELECT * { ?s :name \"n7\" BIND(# AS ?z) }",
+        "SELECT * { ?s :name \"n7\" } ORDER BY #",
+        "SELECT (COUNT(IF(#, 1, 1/0)) AS ?z) { ?s :name \"n7\" }",
+        "SELECT * { ?r :name \"n7\" OPTIONAL { ?r :next ?s FILTER # } }",
+    ] {
+        restrict::SEEDED.set(0);
+        check(&g, &q.replace('#', test)).unwrap();
+        assert_eq!(restrict::SEEDED.get(), 1, "{q}");
+    }
 }
 
 /// Equal rows of the left side each keep their own solutions, in the same order.

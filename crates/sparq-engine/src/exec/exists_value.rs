@@ -70,7 +70,7 @@ fn resolve_for(
     exprs: &[&Expression],
     keep: &[Variable],
 ) -> Result<Option<Resolved>, String> {
-    if b.rows.len() < 2
+    if b.rows.is_empty()
         || b.rows.len() >= Id::MAX as usize
         || !exprs.iter().any(|e| has_exists(e))
         || !exprs.iter().all(|e| admits(local, e))
@@ -147,7 +147,7 @@ pub(super) fn tests_pairs(
     condition: &Expression,
 ) -> Result<bool, String> {
     let rows = left.rows.len().max(right.rows.len());
-    if !has_exists(condition) || !admits(local, condition) || rows < 2 || rows >= Id::MAX as usize {
+    if !has_exists(condition) || !admits(local, condition) || rows == 0 || rows >= Id::MAX as usize {
         return Ok(false);
     }
     let (vars, shared, _) = join_layout(left, right);
@@ -329,8 +329,7 @@ impl Tests<'_, '_> {
 
     /// The column that has the verdicts of a test, or `None` to keep the test.
     fn test(&mut self, p: &GraphPattern, on: Option<&[u32]>) -> Result<Option<Expression>, String> {
-        // A single evaluation is as good for a single solution.
-        if on.map_or(self.rows.rows.len(), <[u32]>::len) < 2 {
+        if on.map_or(self.rows.rows.is_empty(), <[u32]>::is_empty) {
             return Ok(None);
         }
         let outer = project(&self.rows, on, |v| pattern_has_var(p, v))?;

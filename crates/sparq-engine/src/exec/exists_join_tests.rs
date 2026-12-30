@@ -103,6 +103,8 @@ pub(super) const OUTER: &[&str] = &[
     "?a :p1 ?b OPTIONAL { ?a :p2 ?c }",
     "?a :p0 ?b BIND(CONCAT(\"x\", STR(?b)) AS ?c)",
     "?a :p1 ?z BIND(?z + 1 AS ?b)",
+    // A single solution, another one for each graph.
+    "{ SELECT ?a ?b { ?a :p0 ?b } ORDER BY ?b ?a LIMIT 1 }",
 ];
 
 #[test]
@@ -688,6 +690,8 @@ pub(super) const BIND_OUTER: &[&str] = &[
     "?a :p1 ?b OPTIONAL { ?b :p2 ?c }",
     "?a :p0 ?b BIND(CONCAT(\"x\", STR(?b)) AS ?c)",
     "{ ?a :p1 ?b } UNION { ?a :p1 ?b } UNION { ?a :p2 ?c }",
+    // A single solution, another one for each graph.
+    "{ SELECT ?a ?b { ?a :p0 ?b } ORDER BY ?b ?a LIMIT 1 }",
 ];
 
 /// Groups with a BIND that one evaluation can answer.
