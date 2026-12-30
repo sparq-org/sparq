@@ -423,3 +423,23 @@ fn generated_queries_match_a_physically_readable_graph() {
         );
     }
 }
+
+/// One `GRAPH` pattern is joined per triple pattern, so the joins must not nest as deep as the
+/// query is long.
+#[test]
+fn a_very_long_pattern_list_is_answered() {
+    // Debug builds need more than the stack of a test thread for one chain of joins, and
+    // several times this one for 8,000 nested joins.
+    let run = std::thread::Builder::new().stack_size(16 << 20);
+    let answers = || {
+        let body = "<urn:s> <urn:p> <urn:m> . ".repeat(8_000);
+        let store = pod();
+        let session = Session::default();
+        let q = union("SELECT *", &body);
+        unit(store.query_as(&session, Mode::Read, &q).unwrap());
+        let ask = union("ASK", &body);
+        let json = store.query_json_as(&session, Mode::Read, &ask).unwrap();
+        assert!(json.contains("true"), "{json}");
+    };
+    run.spawn(answers).unwrap().join().unwrap();
+}

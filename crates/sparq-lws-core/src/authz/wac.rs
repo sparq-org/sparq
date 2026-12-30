@@ -60,7 +60,7 @@ use super::acl::{
     agent_group_iris, group_document_iri, group_has_member, modes_for, satisfies, AclScope,
     Requester,
 };
-use super::mode::{is_acl_resource, AccessMode, ACL_SUFFIX};
+use super::mode::{acl_of, is_acl_resource, AccessMode, ACL_SUFFIX};
 use super::wac_allow::EffectivePermissions;
 
 /// The outcome of an authorization decision.
@@ -106,7 +106,8 @@ pub struct AclCandidate {
 /// The EFFECTIVE ACL governing a resource, resolved ONCE (the walk + read + parse) so it can be
 /// evaluated against MULTIPLE requesters (e.g. a read's `user` + `public` audiences) without
 /// re-resolving. `None` (no governing ACL anywhere) is the fail-closed case: no grants for anyone.
-struct ResolvedAcl {
+#[derive(Debug)]
+pub(crate) struct ResolvedAcl {
     /// The parsed ACL triples + the base resource the rules match against + the matching scope —
     /// `None` when no ACL governs the resource (fail-closed → empty modes for every requester).
     parsed: Option<(Vec<oxrdf::Triple>, String, AclScope)>,
@@ -256,9 +257,21 @@ impl<'a, S: Store> WacAuthorizer<'a, S> {
         let resolved = self
             .resolve_effective_acl_planned(candidates, plan_acls)
             .await?;
-        // From here the logic is byte-identical to `authorize` (the same modes_with_groups +
-        // satisfies + 401/403 split over the same `ResolvedAcl` shape).
-        let granted = self.modes_with_groups(&resolved, web_id, origin).await?;
+        self.authorize_by(&resolved, required, web_id, origin).await
+    }
+
+    /// The decision under rules resolved before ([`authorize_planned`](Self::authorize_planned)'s,
+    /// or those in force when a resource was deleted). From here the logic is byte-identical to
+    /// `authorize` (the same modes_with_groups + satisfies + 401/403 split over the same
+    /// `ResolvedAcl` shape).
+    pub(crate) async fn authorize_by(
+        &self,
+        resolved: &ResolvedAcl,
+        required: AccessMode,
+        web_id: Option<&str>,
+        origin: Option<&str>,
+    ) -> Result<Decision, ServerError> {
+        let granted = self.modes_with_groups(resolved, web_id, origin).await?;
         if satisfies(&granted, required) {
             return Ok(Decision::Allow(granted));
         }
@@ -442,7 +455,7 @@ impl<'a, S: Store> WacAuthorizer<'a, S> {
     /// Resolve the effective ACL from the plan's presence/etag rows — the in-memory walk over the
     /// combined query's results (§3.1: "the resolver then walks the candidate list in memory,
     /// nearest-first: first present row wins").
-    async fn resolve_effective_acl_planned(
+    pub(crate) async fn resolve_effective_acl_planned(
         &self,
         candidates: &[AclCandidate],
         plan_acls: &[(String, Option<String>)],
@@ -873,7 +886,7 @@ impl<'a, S: Store> WacAuthorizer<'a, S> {
     /// The ACL identifier for a resource: `<document>.acl` and `<container>/.acl`. For a container
     /// `https://pod/c/` the ACL is `https://pod/c/.acl`.
     fn acl_for(&self, resource: &str) -> String {
-        format!("{resource}{ACL_SUFFIX}")
+        acl_of(resource)
     }
 
     /// The ancestor containers of `resource`, NEAREST first, up to and including the storage root.
