@@ -1,0 +1,14 @@
+{
+ "pr": 8074,
+ "sha": "fd0c1385c1ad8a5dd0374b73dc7ec65f4eb8b745",
+ "title": "docs(zk): bring the composed-proof documents in line with the code",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGFcdXWassgvMbi3iYi4z9Ni",
+ "joined": "2026-12-30T22:49:43.311358+00:00",
+ "hold_from": "2026-12-30T22:49:43.311358+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
