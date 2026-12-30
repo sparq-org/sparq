@@ -60,6 +60,7 @@ fn materialise_select(
         .collect();
 
     let col_of: Vec<Option<usize>> = out_vars.iter().map(|v| bindings.col(v)).collect();
+    local.strings.check_output(bindings.rows.iter().map(|row| &row[..]), &col_of)?;
     // Materialise each solution row's terms. This reconstructs an `oxrdf::Term` (an
     // IRI/string allocation) per cell and is the dominant cost of returning a large
     // result — but every row is independent, so do it in parallel on native (the wasm
@@ -74,7 +75,27 @@ fn materialise_select(
     #[cfg(feature = "parallel")]
     let rows: Vec<Vec<Option<Term>>> = if bindings.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
-        bindings.rows.par_iter().map(materialise).collect()
+        let limits = budget::snapshot();
+        // Once a worker sees that the query must stop, the rest of the rows are empty and the
+        // gate below fails.
+        let stopped = std::sync::OnceLock::new();
+        let rows = bindings
+            .rows
+            .par_iter()
+            .enumerate()
+            .map(|(i, row)| {
+                if i % 1024 == 0 {
+                    if let Err(cause) = limits.worker_check(0) {
+                        let _ = stopped.set(cause);
+                    }
+                }
+                if stopped.get().is_some() { Vec::new() } else { materialise(row) }
+            })
+            .collect();
+        if let Some(cause) = stopped.into_inner() {
+            budget::record_worker_failure(cause);
+        }
+        rows
     } else {
         sequential()
     };
@@ -679,15 +700,17 @@ pub(super) fn single_pattern_scan_json_emit(
                 let frags: Vec<_> = rows
                     .par_chunks(chunk)
                     .map(|part| {
-                        limits.worker_check(0)?;
                         let mut n = 0;
                         let mut fragment = String::new();
-                        for spo in part.iter().filter_map(matching) {
-                            if n != 0 {
-                                fragment.push(',');
+                        for rows in part.chunks(1024) {
+                            limits.worker_check(0)?;
+                            for spo in rows.iter().filter_map(matching) {
+                                if n != 0 {
+                                    fragment.push(',');
+                                }
+                                write_bound_row(graph, &cols, &spo, &mut fragment, &mut []);
+                                n += 1;
                             }
-                            write_bound_row(graph, &cols, &spo, &mut fragment, &mut []);
-                            n += 1;
                         }
                         Ok((n, fragment))
                     })
@@ -828,6 +851,7 @@ pub fn eval_select_json_emit(
 
     let out_vars: Vec<&Variable> = bindings.vars.iter().filter(|v| !v.as_str().starts_with(BNODE_VAR_PREFIX)).collect();
     let col_of: Vec<Option<usize>> = out_vars.iter().map(|v| bindings.col(v)).collect();
+    local.strings.check_output(bindings.rows.iter().map(|row| &row[..]), &col_of)?;
 
     let mut head = String::from("{\"head\":{\"vars\":[");
     for (i, v) in out_vars.iter().enumerate() {
@@ -873,8 +897,8 @@ pub fn eval_select_json_emit(
     #[cfg(feature = "parallel")]
     if bindings.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
-        // Limit snapshot the workers re-check at each par-chunk boundary (the installing
-        // thread's sticky flag is out of reach inside rayon).
+        // Limit snapshot the workers re-check as they go (the installing thread's sticky flag is
+        // out of reach inside rayon).
         let limits = budget::snapshot();
         // One string per chunk (≈ per worker), not per row. Chunks stay in order → identical bytes.
         let chunk = bindings.rows.len().div_ceil(rayon::current_num_threads() * 4).max(1);
@@ -882,11 +906,13 @@ pub fn eval_select_json_emit(
             .rows
             .par_chunks(chunk)
             .map(|rows| {
-                limits.worker_check(0)?;
                 let mut f = String::new();
                 // Offsets belong to this fragment and never cross a flush boundary.
                 let mut recent = [None; RECENT_TERMS];
                 for (k, row) in rows.iter().enumerate() {
+                    if k % 1024 == 0 {
+                        limits.worker_check(0)?;
+                    }
                     if k > 0 {
                         f.push(',');
                     }

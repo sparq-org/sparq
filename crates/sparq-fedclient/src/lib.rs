@@ -277,6 +277,10 @@ pub mod stream;
 #[cfg(feature = "fedclient")]
 pub use stream::{Solution, SolutionSink, SolutionStream, StreamItem};
 
+/// Send the requests of one [`select::Select`], with bind joins between its request groups.
+#[cfg(feature = "fedclient")]
+pub mod execute;
+
 /// §4.5 — **adaptive re-planning** (Phase 7, bead sq-ij5x, the FINAL phase of epic sq-dnko):
 /// the opt-in ANAPSID feedback loop. As streaming execution proceeds, each completed operator
 /// reports its OBSERVED leaf cardinality; when that diverges materially from the static

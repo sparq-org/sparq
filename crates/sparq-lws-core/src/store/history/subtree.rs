@@ -331,6 +331,7 @@ mod tests {
                 trashed_at: UNIX_EPOCH + Duration::from_millis(123),
                 deleted_by: None,
                 deleter_could_read: false,
+                rules: None,
             },
         )
         .await
