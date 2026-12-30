@@ -188,31 +188,40 @@ Bindings are unique. The first matching source fixes each output payload.
 In indexed, closed and substitution scans, the first position of a repeated
 variable supplies its payload. Every occurrence must match the same RDF term.
 Negated property sets scan the surviving endpoint pairs in subject then object order.
-`table::assert_canonicalized` checks stable canonical permutations for projection
-and SELECT. Computed occurrence ordinals preserve repeated rows and their full
-payload order. No witness-chosen permutation or source index is used; metadata
-selection is exact in each field. Padding, cardinality, canonical order and
-capacity remain constrained. The reference interpreter's order is unchanged.
+
+A gadget reads a row by its position instead of comparing it with every row.
+The positions are private witnesses of the gadget, chosen by an unconstrained
+function, and the constraints leave one choice. A small table still compares all
+positions, a larger one is a memory.
+
+`table::assert_sorted` serves projection, UNION and SELECT. The output is in
+canonical order, so equal rows are neighbours, and the positions of equal
+neighbours rise. No input row can appear twice, and the equal counts leave none
+out. `table::assert_subsequence` serves FILTER, MINUS, EXISTS and slices: all
+positions rise, and the counts agree. A leading-column projection keeps the
+order of its input, so `table::assert_ordered` compares the rows in place. Every
+relation binds the complete payload, the padding, the cardinality and the
+capacity. The reference interpreter's order is unchanged.
+
+JOIN first counts the matches of every left row. `classes` numbers the equal
+keys of both sides, so a count is one read. Tables without a common bound key
+compare all pairs. Each output row names its pair and has the terms of both
+rows. The pairs of equal output rows rise, and the number of output rows is the
+number of matches, so every pair occurs once. An undersized output refuses.
+Grouping reads the group of each row in the same way. It is the only group that
+the row can have, because the output holds each key once.
+
+Table order compares canonical field values. `ascent` adds up the steps from one
+key to the next. If the sum is below the modulus, no step can have wrapped.
+
+A computed column, a comparison and an ORDER BY key read each hidden term once,
+in the table that first holds it. A join carries the reading to its rows through
+the checked pairs. `ops_position` and `ops_order_key` hold a value as a few
+field words, so that a comparison of two rows does not read their bytes again.
 
 The class-aware temporal scalar helper constrains the bounded word that
 reconstructs its checked key and header. This also enforces the key's zero tail;
 the older byte-based extraction entry point remains available.
-
-FILTER uses `table::assert_selection` to verify a complete stable subsequence.
-Computed prefix counts fix each accepted input row’s destination, and fieldwise
-selection binds its complete payload. Inactive rows and SPARQL errors contribute
-no rows; padding and overflow still refuse. No private row index is admitted.
-
-A leading-column projection preserves the input’s canonical row order. It uses
-`table::assert_ordered` to bind each row and its complete payload directly. Other
-projections retain the stable canonical-permutation relation. Both paths check
-cardinality, padding and capacity.
-
-JOIN matches every compatible source pair to the first unused output occurrence
-of its binding, retaining source-pair order for equal identities. The full payload
-is bound at that occurrence. Complete pair coverage and complete output use
-preserve bag multiplicity; an undersized output refuses. All occurrence choices
-are computed inside the gadget.
 
 The property path gadget checks all single-step and zero-length seeds against
 the canonical endpoint table. Repetition also checks that every one-step
