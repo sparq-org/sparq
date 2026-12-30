@@ -1661,6 +1661,14 @@ mod tests {
             assert_eq!((report.delivered, report.delivered_through_seq), (delivered, Some(2)));
             assert_eq!((report.has_more, relay.sink().flush_count()), (false, flushes));
         }
+        // A batch that is exactly as large as the backlog leaves nothing behind either.
+        for (max_batch, has_more) in [(2, true), (3, false)] {
+            let config = SinkConfig::new("sparq.changes").with_max_batch(max_batch);
+            let consumer = format!("batch-{max_batch}");
+            let mut relay = BrokerRelay::open(&dir, &consumer, RecordingSink::new(), config).expect("open");
+            let report = relay.pump().expect("pump");
+            assert_eq!((report.delivered, report.has_more), (max_batch, has_more));
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 

@@ -93,6 +93,8 @@ fn retention_bound_drops_ring_references_but_not_reader_pins() {
         },
     );
 
+    assert_eq!(ring.retain_bound(), 3);
+
     // No readers: beyond current + K, forgotten generations are freed promptly.
     for i in 1..=10u64 {
         ring.publish(MockSnapshot::new(i, &live), std::iter::empty());

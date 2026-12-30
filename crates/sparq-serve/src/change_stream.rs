@@ -2846,6 +2846,7 @@ mod tests {
     /// A log that is opened again counts the bytes that are already there.
     #[test]
     fn a_segment_is_closed_once_it_reaches_its_target() {
+        assert_eq!(ChangeLogConfig::default().segment_target_bytes, 64 << 20);
         let tmp = scratch("target");
         let record = |seq| ChangeRecord {
             seq,
