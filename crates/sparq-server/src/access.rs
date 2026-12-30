@@ -298,8 +298,7 @@ impl AccessRules {
         };
         let mut keys: Vec<Key> = Vec::new();
         for entry in file.keys {
-            let key =
-                Key::new(&entry, grants).map_err(|e| format!("key {:?}: {e}", entry.name))?;
+            let key = Key::new(&entry, grants).map_err(|e| format!("key {:?}: {e}", entry.name))?;
             if let Some(other) = keys
                 .iter()
                 .find(|k| k.name == key.name || k.sha256 == key.sha256)
