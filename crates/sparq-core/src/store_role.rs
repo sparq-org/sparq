@@ -87,7 +87,7 @@ impl Claim {
             #[cfg(feature = "log-shipping")]
             Self::Replica | Self::Bootstrap => role == Role::Replica,
             #[cfg(feature = "log-shipping")]
-            Self::MarkImage => role == Role::Writer,
+            Self::MarkImage => matches!(role, Role::Writer | Role::Replica),
             #[cfg(feature = "log-shipping")]
             Self::NewImage => role == Role::Image,
         };

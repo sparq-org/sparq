@@ -13,6 +13,7 @@ mod apply;
 mod handover;
 mod log;
 mod roles;
+mod shared;
 
 fn insert(i: u8) -> TxnOp {
     TxnOp::Insert {

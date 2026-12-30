@@ -174,7 +174,7 @@ impl ShipReader {
             };
             let mut header = [0; format::HEADER];
             read_exact(&mut file, &mut header)?;
-            if header != format::header(segment.before.seq + 1) {
+            if header != format::header(0, segment.before.seq + 1) {
                 return Err(invalid("invalid ship segment header").into());
             }
             let (seq, offset) = segment.seek_point(cursor + 1);

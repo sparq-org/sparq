@@ -9,10 +9,11 @@ pub(super) const HEADER: usize = 32;
 pub(super) const PREFIX: usize = 12;
 pub(super) const OVERHEAD: usize = PREFIX + 8;
 
-pub(super) fn header(first: u64) -> [u8; HEADER] {
+/// `epoch` is zero in the local log of a writer.
+pub(super) fn header(epoch: u64, first: u64) -> [u8; HEADER] {
     let mut bytes = [0; HEADER];
     bytes[..8].copy_from_slice(b"SPQSHIP1");
-    // Bytes 8..16 are the epoch, always zero for an unfenced writer.
+    bytes[8..16].copy_from_slice(&epoch.to_le_bytes());
     bytes[16..24].copy_from_slice(&first.to_le_bytes());
     let sum = Wal::checksum(&bytes[..24]);
     bytes[24..].copy_from_slice(&sum.to_le_bytes());

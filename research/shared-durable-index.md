@@ -748,7 +748,8 @@ create-only semantics. Its content is a segment of §6.3 with the lease epoch in
 writer publishes the position and releases replies only after the create succeeds. It has **at
 most one create outstanding**. **The object comes first and the local journal second.** So an index
 never has an entry that the log lacks, whenever its process stops, and it can always go on from its
-own position. A write to both at once would save a local sync per group, which is small beside a
+own position. The directory of such a writer keeps the marker `root-replica`, because only the log
+says who may write: after a crash it opens as a replica at once. A write to both at once would save a local sync per group, which is small beside a
 request to an object store, and would make every index that stopped in between useless.
 
 **The lease only decides who tries.** One object holds an epoch, an owner and a renewal
@@ -984,7 +985,7 @@ others and may start at any time, but must be merged before task 5.
 | 10 | `sparq-lws-core` | Notifications from applied frames; list the multi-commit LWS operations, then replicas in LWS mode | 6 |
 | 11 | `sparq-lws-blob-object`, `sparq-lws-core` | Conditional put, conditional update and the startup probe, tested against a scripted store and one real compatible server **first** (built: `Records` in `sparq-lws-blob-object`). Then the first use: an owner object that a writer claims at open and reads before each batch of deletes (built, §6.10) | 4 |
 | 12 | `sparq-bench` | Commit cost with shipping on, replica apply rate, strict read cost. Results go to the benchmark store, not to markdown | 6 |
-| 13 | `sparq-lws-blob-object`, `sparq-core`, `sparq-lws-core` | Stage 2: committed model first (built, §7.5). Then lease, epoch streams, snapshot pointer and takeover over the object store (built: `SharedLog` in `sparq-lws-blob-object`). Then the commit point in the engine, the images, and takeover and promotion in the server | 7, 11 |
+| 13 | `sparq-lws-blob-object`, `sparq-core`, `sparq-lws-core` | Stage 2: committed model first (built, §7.5). Then lease, epoch streams, snapshot pointer and takeover over the object store (built: `SharedLog` in `sparq-lws-blob-object`). Then the commit point in the engine (built: `Graph::open_shared_writer`), the images, and takeover and promotion in the server | 7, 11 |
 
 ## 13. Sources
 

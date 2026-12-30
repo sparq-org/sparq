@@ -38,6 +38,8 @@ impl TreeState {
     /// encoded bytes until its barrier, so no extra frame copy is needed there.
     fn append_journal(&self, journal: &mut TxnJournal, frame: Vec<u8>) -> std::io::Result<Vec<u8>> {
         if !self.grouping() {
+            #[cfg(feature = "log-shipping")]
+            self.commit_shared(&frame)?;
             journal.append_frame(&frame)?;
             return Ok(frame);
         }
@@ -99,6 +101,8 @@ impl TreeState {
             .take()
             .ok_or_else(|| std::io::Error::other("no group is active"))?;
         let result = (|| {
+            #[cfg(feature = "log-shipping")]
+            self.commit_shared(&group.frames)?;
             TxnJournal::write_frames(&group.owner, &group.needs_entry_sync, &group.frames)?;
             #[cfg(feature = "log-shipping")]
             self.append_shipped_group(&group.frames)?;

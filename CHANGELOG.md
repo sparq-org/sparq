@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   handover token works until a promoted directory has started. The credentials must allow
   listing, reading, creating and deleting under `writer/`. For Rust hosts:
   `EmbeddedSparqClient::{check_owner, claim_store, store_claim, superseded, is_superseded}`.
+- **sparq-core (`log-shipping`):** `Graph::open_shared_writer` opens a replica as a writer that
+  commits each group to a log of several hosts before its own journal.
 - **sparq-core (`log-shipping`):** `Graph::hand_over_writer` and `Graph::promote_replica` pass
   the writer role on at an exact position.
 - **sparq-lws-core (`log-shipping`):** a replica loads the writer's newest snapshot by itself,

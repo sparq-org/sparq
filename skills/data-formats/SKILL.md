@@ -232,6 +232,15 @@ that position. `false` means that another commit came first. Afterwards the writ
 reads, and its directory is a replica. Then `replica.promote_replica(position)?` lets
 `Graph::open_writer` continue the history there. Promote only one directory.
 
+When several hosts share one log, open the writer from a replica with
+`Graph::open_shared_writer(&index, config, epoch, commit)`. Each group first goes to `commit`,
+as one segment with this epoch in its header, and reaches the local journal only when that
+returns. The directory stays a replica, and it never has a commit that the shared log lacks.
+A crash can leave only the first commits of a group in it, so compare positions, not segments,
+before you go on. When `commit` fails, the graph is frozen: drop it and open the directory as a
+replica. `position.epoch()` tells which writer made a commit. The caller has to make sure that
+only one epoch can add to the shared log; `sparq-lws-blob-object` does this over an object store.
+
 Ordinary writable opens refuse protected markers. With the feature enabled,
 `Graph::open_read_only` can read closed writers, replicas and images.
 `Graph::open_without_shipping` explicitly returns a writer to ordinary use.

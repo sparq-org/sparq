@@ -72,9 +72,7 @@ impl Graph {
         let session = tree
             .shipping
             .get()
-            .filter(|s| {
-                s.role == Role::Replica && self.txn.as_ref().is_some_and(|j| j.dir == s.index)
-            })
+            .filter(|_| self.is_open_replica())
             .ok_or_else(|| invalid("expected a writable replica"))?;
         require_index_name(&session.index)?;
         let position = self.shipping_history()?.position();

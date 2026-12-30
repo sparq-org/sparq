@@ -62,8 +62,8 @@ impl Graph {
         self.save_unlocked(&owned.dir, Role::Image)
     }
 
-    /// Mark a complete, checkpointed copy of a writer as an immutable image
-    /// before publishing an online snapshot. The copy must have independent
+    /// Mark a complete, checkpointed copy of a writer (or of a replica) as an immutable
+    /// image before publishing an online snapshot. The copy must have independent
     /// log files. This verifies all slots and the position under its own lock.
     pub fn mark_shipping_image(dir: &Path) -> io::Result<()> {
         let owned = claim_store(dir, Claim::MarkImage, |_, _| Ok(()))?;
@@ -72,7 +72,7 @@ impl Graph {
         {
             return Err(invalid("shipping image must be fully checkpointed"));
         }
-        let mut graph = Self::open_dir(&owned.dir, Some(owned.lock), false, Role::Writer)?;
+        let mut graph = Self::open_dir(&owned.dir, Some(owned.lock), false, owned.role)?;
         graph.replay_logs_in_memory(&owned.dir)?;
         graph.open_all_named()?;
         History::load(&graph)?;
@@ -138,9 +138,11 @@ impl Graph {
         Ok(history.position())
     }
 
-    fn is_open_replica(&self) -> bool {
+    pub(super) fn is_open_replica(&self) -> bool {
         self.tree.shipping.get().is_some_and(|s| {
-            s.role == Role::Replica && self.txn.as_ref().is_some_and(|j| j.dir == s.index)
+            s.role == Role::Replica
+                && s.writer.is_none()
+                && self.txn.as_ref().is_some_and(|j| j.dir == s.index)
         })
     }
 

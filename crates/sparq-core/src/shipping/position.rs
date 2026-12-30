@@ -25,6 +25,19 @@ pub struct Position {
     pub seq: u64,
 }
 
+impl Position {
+    /// The epoch of the writer that opened this timeline, if it was opened by
+    /// [`Graph::open_shared_writer`]. Any other timeline has a random number here.
+    pub fn epoch(self) -> u64 {
+        (self.timeline >> 64) as u64
+    }
+
+    pub(super) fn next_seq(self) -> io::Result<u64> {
+        let next = self.seq.checked_add(1);
+        next.ok_or_else(|| invalid("sequence exhausted"))
+    }
+}
+
 impl fmt::Display for Position {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:032x}.{}", self.timeline, self.seq)
@@ -263,6 +276,11 @@ impl History {
 
 pub(super) fn new_timeline() -> u128 {
     u128::from_str_radix(&random_id(), 16).expect("128-bit store identifier")
+}
+
+/// A new timeline that tells the epoch of its writer.
+pub(super) fn timeline_of(epoch: u64) -> u128 {
+    u128::from(epoch) << 64 | new_timeline() >> 64
 }
 
 pub(super) fn graph_name() -> Term {

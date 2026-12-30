@@ -268,15 +268,24 @@ fn directory_role_matrix() {
             role == "root-image"
         );
         let marked = copy("mark");
-        assert_eq!(
-            Graph::mark_shipping_image(&marked).is_ok(),
-            role == "root-writer"
-        );
-        if role == "root-writer" {
+        let positioned = matches!(role, "root-writer" | "root-replica");
+        assert_eq!(Graph::mark_shipping_image(&marked).is_ok(), positioned);
+        if positioned {
             assert_eq!(marker(&marked), "root-image");
-            let copied = Graph::bootstrap_replica(&marked, &tmp.0.join("from-copy")).unwrap();
+            let boot = tmp.0.join(role).join("from-copy");
+            let copied = Graph::bootstrap_replica(&marked, &boot).unwrap();
             assert_eq!(at(&copied), position);
         }
+        let shared = copy("shared");
+        let writer = Graph::open_shared_writer(
+            &shared,
+            ShipConfig::default(),
+            1,
+            Box::new(|_| Ok(())),
+        );
+        assert_eq!(writer.is_ok(), role == "root-replica");
+        drop(writer);
+        assert_eq!(marker(&shared), role);
         let activated = copy("writer");
         assert_eq!(
             Graph::open_writer(&activated, ShipConfig::default()).is_ok(),

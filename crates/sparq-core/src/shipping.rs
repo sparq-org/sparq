@@ -54,6 +54,7 @@ mod writer;
 pub use log::ShipConfig;
 pub use position::{History, Inclusion, Position, POSITION_GRAPH};
 pub use reader::{ReadError, ShipHead, ShipReader};
+pub use writer::CommitTo;
 pub(super) use replica::claim_fresh;
 
 use crate::{read_store_marker, Graph, Role, TreeState};

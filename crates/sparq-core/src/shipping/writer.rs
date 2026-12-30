@@ -15,6 +15,15 @@ use std::sync::MutexGuard;
 /// is bounded, but the dictionary would otherwise retain every prior position.
 const POSITION_REWRITE_TERMS: usize = 4096;
 
+/// Stores a segment of the log somewhere that survives this host. It returns only when the
+/// segment is stored, or with an error after which the graph has to be opened again.
+pub type CommitTo = Box<dyn FnMut(&[u8]) -> io::Result<()> + Send>;
+
+struct Shared {
+    epoch: u64,
+    commit: CommitTo,
+}
+
 struct Pending {
     ops: Vec<TxnOp>,
     frame: Vec<u8>,
@@ -27,6 +36,8 @@ pub(super) struct Writer {
     pending: Option<Pending>,
     /// Another directory may continue this history: nothing more is committed here.
     handed_over: bool,
+    /// Where a group is committed before the local journal has it.
+    shared: Option<Shared>,
 }
 
 impl Writer {
@@ -46,6 +57,17 @@ impl Writer {
         self.handed_over = true;
     }
 
+    /// The next segment of the log with these journal frames.
+    fn segment(&self, epoch: u64, mut frames: &[u8]) -> io::Result<Vec<u8>> {
+        let mut seq = self.published.next_seq()?;
+        let mut segment = format::header(epoch, seq).to_vec();
+        while !frames.is_empty() {
+            segment.extend(format::encode(seq, format::take_frame(&mut frames)?)?);
+            seq += 1;
+        }
+        Ok(segment)
+    }
+
     fn append(&mut self, mut bytes: &[u8]) -> io::Result<()> {
         let tip = self.history.position();
         let mut before = self.published;
@@ -55,10 +77,7 @@ impl Writer {
             let frame = format::take_frame(&mut bytes)?;
             let after = Position {
                 timeline: tip.timeline,
-                seq: before
-                    .seq
-                    .checked_add(1)
-                    .ok_or_else(|| invalid("sequence exhausted"))?,
+                seq: before.next_seq()?,
             };
             self.log.append(before, after, frame)?;
             before = after;
@@ -154,14 +173,63 @@ impl Graph {
                 published,
                 pending: None,
                 handed_over: false,
+                shared: None,
             }),
         );
         if restart {
-            graph
-                .stage_position(&[], Some(position::new_timeline()))
-                .map_err(|(_, e)| io::Error::other(e))?;
-            graph.finish_txn().map_err(io::Error::other)?;
+            graph.open_timeline(position::new_timeline())?;
         }
+        Ok(graph)
+    }
+
+    fn open_timeline(&mut self, timeline: u128) -> io::Result<()> {
+        self.stage_position(&[], Some(timeline))
+            .map_err(|(_, e)| io::Error::other(e))?;
+        self.finish_txn().map_err(io::Error::other)
+    }
+
+    /// Open the replica at `<data>/index` as the writer of `epoch` in a log that several hosts
+    /// share. Each group of commits goes to `commit` first, as one segment of that log, and
+    /// reaches the local journal only when `commit` has returned. So this directory never has
+    /// anything that the shared log lacks, whenever the process stops.
+    ///
+    /// It stays a `root-replica`: only the shared log says who may write. Open it with
+    /// [`Graph::open_replica`] to apply what the log has got since. `epoch` must be above that of
+    /// every writer before, whose stream must have ended at the position of this replica. The
+    /// first segment opens a timeline with this epoch, see [`Position::epoch`].
+    ///
+    /// When `commit` fails, the graph is frozen, and nothing of that group is on the disk.
+    pub fn open_shared_writer(
+        index: &Path,
+        config: ShipConfig,
+        epoch: u64,
+        commit: CommitTo,
+    ) -> io::Result<Graph> {
+        config.validate()?;
+        let owned = claim_store(index, Claim::Replica, |dir, _| require_index_name(dir))?;
+        let dir = owned.dir;
+        let mut graph = Self::open_dir(&dir, Some(owned.lock), true, Role::Replica)?;
+        let history = History::load(&graph)?;
+        if epoch == 0 || epoch == history.position().epoch() {
+            return Err(invalid(format!("epoch {epoch} cannot begin here")));
+        }
+        graph.reclaim_positions().map_err(io::Error::other)?;
+        let mut log = ShipLog::open(&dir, config, Some(&history))?;
+        log.publish(&history)?;
+        let published = history.position();
+        graph.attach_session(
+            dir,
+            Role::Replica,
+            Some(Writer {
+                log,
+                history,
+                published,
+                pending: None,
+                handed_over: false,
+                shared: Some(Shared { epoch, commit }),
+            }),
+        );
+        graph.open_timeline(position::timeline_of(epoch))?;
         Ok(graph)
     }
 
@@ -297,6 +365,27 @@ impl Graph {
 }
 
 impl TreeState {
+    /// The commit point of a shared log: everything after it only repeats what is stored there.
+    pub(crate) fn commit_shared(&self, frames: &[u8]) -> io::Result<()> {
+        let Some(session) = self.shipping.get().filter(|_| !frames.is_empty()) else {
+            return Ok(());
+        };
+        let taken = session.writer().and_then(|mut writer| {
+            let shared = writer.shared.take()?;
+            Some((writer.segment(shared.epoch, frames), shared))
+        });
+        let Some((segment, mut shared)) = taken else {
+            return Ok(());
+        };
+        // Without the lock: this may take long, and others read the published state meanwhile.
+        (shared.commit)(&segment?)?;
+        fault_point("shared-commit", &session.index)?;
+        if let Some(mut writer) = session.writer() {
+            writer.shared = Some(shared);
+        }
+        Ok(())
+    }
+
     pub(crate) fn append_shipped_group(&self, bytes: &[u8]) -> io::Result<()> {
         if let Some(mut writer) = self.shipping.get().and_then(|s| s.writer()) {
             writer.append(bytes)?;

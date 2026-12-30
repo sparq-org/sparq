@@ -90,7 +90,7 @@ impl Segment {
     /// Keep the contiguous envelope prefix. Only the two endpoints need
     /// RDF decoding to recover the positions on either side of the segment.
     fn scan(bytes: &[u8], first: u64, prior: Option<Position>) -> io::Result<Option<Self>> {
-        let Some(rest) = bytes.strip_prefix(&format::header(first)) else {
+        let Some(rest) = bytes.strip_prefix(&format::header(0, first)) else {
             return Ok(None);
         };
         let Ok(mut last) = Entry::parse(rest) else {
@@ -284,7 +284,7 @@ impl ShipLog {
             let path = segment_path(&self.dir, after.seq);
             fault_point("ship-create", &path)?;
             let mut file = File::create_new(&path)?;
-            file.write_all(&format::header(after.seq))?;
+            file.write_all(&format::header(0, after.seq))?;
             fault_point("ship-header", &path)?;
             fsync_dir(&self.dir)?;
             self.active = Some(file);
