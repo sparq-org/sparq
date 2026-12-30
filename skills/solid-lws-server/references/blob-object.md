@@ -117,6 +117,7 @@ not configure the server binary.
 cargo test -p sparq-lws-core \
   --features blob-object,crypt,test-support,sparq-lws-blob-object/aws \
   --test blob_object --test restart_planes minio_ -- --ignored
+cargo test -p sparq-lws-blob-object --features aws minio_ -- --ignored
 ```
 
 The `lws object-store integration` job in `lws-conformance.yml` starts a pinned

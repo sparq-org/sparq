@@ -887,7 +887,8 @@ journal is shipped instead of a separate change format.
    helpers, so it should.
 3. What reclaim delay and query deadline suit real storages? Dropped bytes stay for the delay,
    and a query over a large storage needs time.
-4. Which object stores pass the startup probe of §7?
+4. Which object stores pass the startup probe of §7? MinIO does, in the release that
+   `lws-conformance.yml` pins. No other store has been tried.
 
 ## 12. Follow-up tasks
 
@@ -907,7 +908,7 @@ others and may start at any time, but must be merged before task 5.
 | 8 | `sparq-core`, `sparq-lws-core` | Snapshot download route, a first start from it, and a newer image in place of the index while the process runs (built, §6.5). Tests: a download cut at every byte, changed bytes and names, a snapshot removed in the middle, revoked access, encryption | 6 |
 | 9 | `sparq-lws-core` | Bounded mode and position tokens. Tests: refusal at the limit, a suspended clock, a wall clock that jumps, and a token from before a writer restart, a restore and a bootstrap | 6 |
 | 10 | `sparq-lws-core` | Notifications from applied frames; list the multi-commit LWS operations, then replicas in LWS mode | 6 |
-| 11 | `sparq-lws-blob-object`, `sparq-lws-core` | Conditional put, conditional update and the startup probe, tested against a scripted store and one real compatible server. First use: an owner object that a writer claims at open and reads before each batch of deletes | 4 |
+| 11 | `sparq-lws-blob-object`, `sparq-lws-core` | Conditional put, conditional update and the startup probe, tested against a scripted store and one real compatible server **first** (built: `Records` in `sparq-lws-blob-object`). Then the first use: an owner object that a writer claims at open and reads before each batch of deletes | 4 |
 | 12 | `sparq-bench` | Commit cost with shipping on, replica apply rate, strict read cost. Results go to the benchmark store, not to markdown | 6 |
 | 13 | `sparq-lws-core` | Stage 2: committed model first, then lease, epoch streams, snapshot pointer, takeover and promotion | 7, 11 |
 
