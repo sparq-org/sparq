@@ -2905,6 +2905,29 @@ fn zero_edge_collection_prohibition_emits_no_conditional_deny() {
     assert!(!reads(&mut store, ALICE), "including every member, evidenced or not");
 }
 
+// 44a. The one-shot deny does not wait for membership evidence either: without any, whoever
+//      asks may be a member. A refresh keeps the deny until memberships are stated.
+#[test]
+fn one_shot_collection_prohibition_applies_without_evidence() {
+    let prohib = lab_prohibition();
+    let req = Request::new(odrl("read")).on(N1).by(ALICE);
+    let mut store = PodStore::new(pod());
+    install_public_read(&mut store, &public_read_permit());
+    assert!(reads(&mut store, ALICE));
+    assert!(store.materialize_odrl_prohibition(&prohib, &req).unwrap().prohibited);
+    assert!(!reads(&mut store, ALICE));
+    store.refresh_odrl_grants().unwrap();
+    assert!(!reads(&mut store, ALICE), "the refresh keeps it");
+    assert!(reads(&mut store, CAROL), "the one-shot deny is alice's own");
+
+    // Stated to be in no collection, alice is not covered.
+    let outside = req.with_party_memberships(<[(&str, &str); 0]>::default());
+    let mut store = PodStore::new(pod());
+    install_public_read(&mut store, &public_read_permit());
+    assert!(!store.materialize_odrl_prohibition(&prohib, &outside).unwrap().prohibited);
+    assert!(reads(&mut store, ALICE));
+}
+
 // 45. THE ZERO-EDGE CARVE-OUT IS CLOSED — the case that actually WIDENED access. With no
 //     `odrl:partOf` edge the `neq` carve-out used to freeze an `auth:Public` grant plus a
 //     `noneOf` matcher naming the collection; the matcher accepts no member session, so

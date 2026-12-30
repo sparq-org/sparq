@@ -42,15 +42,15 @@ fn regex_cache_fresh_equivalence_differential() {
     ];
     let texts = ["Alice", "bob", "BOB", "a.c", "aXc", "abc\nbcd", "a b"];
     for (pat, flags) in cases {
-        let fresh = build_regex(pat, flags);
+        let fresh = build_regex(pat, flags, 10 << 20);
         for round in 0..2 {
-            let cached = regex_cache::get(pat, flags);
+            let cached = regex_cache::get(pat, flags, true);
             assert_eq!(
                 cached.is_some(),
-                fresh.is_some(),
+                fresh.is_ok(),
                 "compile outcome diverged for ({pat:?}, {flags:?}) round {round}"
             );
-            if let (Some(c), Some(f)) = (&cached, &fresh) {
+            if let (Some(c), Ok(f)) = (&cached, &fresh) {
                 for t in &texts {
                     assert_eq!(c.is_match(t), f.is_match(t), "is_match diverged: ({pat:?}, {flags:?}) on {t:?}");
                     assert_eq!(
@@ -118,7 +118,7 @@ fn regex_compiles_once_not_per_row() {
 fn regex_cache_cap_overflow_stays_correct() {
     for i in 0..131 {
         let pat = format!("^p{i}$");
-        let re = regex_cache::get(&pat, "").expect("valid pattern");
+        let re = regex_cache::get(&pat, "", true).expect("valid pattern");
         assert!(re.is_match(&format!("p{i}")));
         assert!(!re.is_match("nope"));
     }

@@ -1,0 +1,136 @@
+# Which Dependabot pull requests the merge queue leaves to a person or a thread, and why.
+#
+# scripts/merge/dependabot.py reads this file from main and compares the locks and manifests of
+# main and the pull request, indirect packages too. A thread can still queue a held pull request
+# with merge-clean.sh. `*` in a name stands for any characters. When two entries name a package,
+# both apply, so nothing in `always` needs to be in `breaking` as well.
+#
+# scripts/tests/test_dependabot_hold.py checks that everything named here exists, that `pins.jobs`
+# lists each job that publishes or can change something, and that every direct dependency of the crates in
+# `proof_crates` is in `always` or in `helpers`.
+
+# The crates that compute a proof, a commitment, a signature or a key.
+proof_crates = [
+  "sparq-zk*", "sparq-zkrdf", "sparq-vc", "sparq-mpc", "sparq-merkle-suite", "sparq-canon",
+  "sparq-whir", "sparq-lws-crypt",
+]
+
+# What those crates use for everything else: encodings, errors, threads, HTTP, the browser, memory.
+# No result of a proof or a key depends on which version of these does the work.
+helpers = [
+  "async-trait", "axum", "base16ct", "base64", "bs58", "chrono", "ciborium", "flate2", "hex",
+  "itertools", "js-sys", "libc", "multiversion", "rayon", "regex-syntax", "reqwest", "rustix",
+  "rustversion", "safe_arch", "serde", "serde_json", "tempfile", "thiserror", "tokio", "tower",
+  "tracing", "wasm-bindgen", "wasm-bindgen-futures", "zeroize",
+]
+
+# ---- Any change to a file below these paths ----
+
+[[paths]]
+path = "zk/"
+reason = "the guest images and circuits, whose identity a verifier pins"
+
+[[paths]]
+path = "proof-methods/"
+reason = "the proof methods and their attestation image"
+
+[[paths]]
+path = "js/zk-query/"
+reason = "a published proof package"
+
+[[paths]]
+path = "js/zk-result/"
+reason = "a published proof package"
+
+[[paths]]
+path = "deploy/"
+reason = "deployment and attestation images, whose measurements a verifier pins"
+
+[[paths]]
+path = ".github/actions/zk-exact-setup/"
+reason = "a job of the release train uses this action"
+
+# ---- Any change to a pin that one of these jobs uses ----
+# Every job of the workflows that make a release or publish an image, any other job with a secret or
+# with more to write than comments and reports, and every job of a workflow in this repository that
+# one of these calls.
+
+[pins]
+reason = "a job that publishes, signs or can change something uses this pin"
+
+[pins.jobs]
+".github/workflows/release.yml" = [
+  "artifact-subjects", "docker", "gui-bundle", "gui-wasm", "npm-native", "package", "provenance",
+  "provenance-artifacts", "provenance-container", "publish", "release", "sbom",
+  "served-conformance", "setup", "verify-provenance",
+]
+".github/workflows/publish.yml" = [
+  "crates", "npm", "npm-eyereasoner-compat", "npm-solid-server", "npm-solid-server-native",
+  "pypi-build", "pypi-publish", "pypi-sdist", "report", "setup",
+]
+".github/workflows/dist.yml" = ["build", "provenance"]
+".github/workflows/release-plz.yml" = ["release-plz-release"]
+".github/workflows/release-train.yml" = ["build", "decide", "merge", "propose"]
+".github/workflows/lws-container.yml" = ["publish"]
+".github/workflows/bench-ec2.yml" = ["ec2-bench", "nightly-full-bench"]
+".github/workflows/bench.yml" = ["bench"]
+".github/workflows/build-matrix.yml" = ["binary-hashes", "build", "hashes"]
+".github/workflows/kb-dump.yml" = ["dump"]
+".github/workflows/nightly-full-sweep.yml" = ["push-refreshed-baselines"]
+".github/workflows/pages.yml" = ["deploy"]
+".github/workflows/post-merge.yml" = ["start"]
+".github/workflows/release-verify.yml" = ["verify"]
+".github/workflows/scorecard.yml" = ["analysis"]
+
+# ---- Any update of these packages ----
+
+[[always]]
+names = [
+  "ark-*", "bls12_381", "bls12_381_plus", "blst", "blstrs", "crypto-bigint", "curve25519-dalek",
+  "elliptic-curve", "ff", "group", "hash2curve", "pairing", "primeorder", "risc0-bigint2",
+]
+reason = "the fields and curves of the proofs and signatures"
+
+[[always]]
+names = [
+  "blake2", "blake3", "digest", "hmac", "keccak", "merlin", "sha2", "sha3", "shake", "spongefish",
+  "tiny-keccak", "turboshake",
+]
+reason = "the hashes and transcripts of the proofs and signatures"
+
+[[always]]
+names = [
+  "aws-lc-rs", "chacha20", "ecdsa", "ed25519", "ed25519-dalek", "getrandom", "ml-dsa", "p256",
+  "p384", "rand", "rand_chacha", "rand_core", "rfc6979", "signature", "subtle",
+]
+reason = "signatures, encryption, and the random numbers that keys and proofs start from"
+
+[[always]]
+names = ["provekit-whir"]
+reason = "a proof system"
+
+[[always]]
+names = ["oxiri", "oxjsonld", "oxrdf", "oxsdatatypes", "oxttl", "rdf-canon"]
+reason = "it reads or writes the RDF text that a proof commits to"
+
+[[always]]
+names = ["@aztec/bb.js", "@noir-lang/*"]
+reason = "the Noir toolchain, which moves by hand as a whole"
+
+[[always]]
+names = ["geo", "i_overlay", "proj4rs"]
+reason = "an earlier update changed GeoSPARQL answers"
+
+# ---- Only a breaking version of these: a new major, or a new minor of 0.x ----
+
+[[breaking]]
+names = ["jsonwebtoken", "ring", "rustls"]
+reason = "TLS and tokens"
+
+[[breaking]]
+names = ["memmap2", "object_store", "yrs"]
+reason = "it reads or writes stored bytes"
+
+[[breaking]]
+names = ["hashbrown", "memchr", "smallvec"]
+reason = "it is on the hot path of queries"

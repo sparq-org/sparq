@@ -246,7 +246,19 @@ const STATIC_ROUTES: RouteEntry[] = [
       ).toBeVisible();
     },
   },
+  ...["assurance/jsonld-conformance", "capabilities/shacl-forms", "compare", "deploy", "genai-retrieval"].map(
+    (slug): RouteEntry => ({
+      path: `${slug}/`,
+      name: `/${slug}`,
+      artifact: async (page) => {
+        await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+      },
+    }),
+  ),
 ];
+
+/** Old addresses that only forward to another page. */
+const REDIRECTS = ["about/", "gui/", "try/"];
 
 // ── Papers index + per-paper routes ───────────────────────────────────────────────────
 
@@ -368,6 +380,21 @@ const BENCHMARKS_SRC = path.join(__specdir, "../src/data/benchmarks.ts");
 // ── Guard tests: route drift fails loudly ─────────────────────────────────────────────
 
 test.describe("surface-sweep route guards", () => {
+  test("every page in src/app/ is in the sweep inventory", () => {
+    const app = path.join(__specdir, "../src/app");
+    const pages = fs
+      .readdirSync(app, { recursive: true, encoding: "utf8" })
+      .filter((file) => path.basename(file) === "page.tsx" && !file.includes("["))
+      .map((file) => file.slice(0, -"page.tsx".length).split(path.sep).join("/"));
+    expect(pages).toEqual(expect.arrayContaining(["", "compare/"]));
+    const known = new Set([
+      ...REDIRECTS,
+      ...REDIRECT_STUB_SURFACE_SLUGS.map((slug) => `surface/${slug}/`),
+      ...ALL_ROUTES.map((route) => route.path),
+    ]);
+    expect(pages.filter((page) => !known.has(page))).toEqual([]);
+  });
+
   // ── Surface guards ──
 
   test("DEEP_SURFACE_SLUGS: every slug has a page.tsx in src/app/surface/", () => {
@@ -545,5 +572,14 @@ for (const entry of ALL_ROUTES) {
       errors,
       `console errors on ${entry.name}:\n${errors.join("\n")}`,
     ).toEqual([]);
+
+    // On a narrow phone only a table or a code block may scroll sideways, not the page
+    // (WCAG 1.4.10).
+    await page.setViewportSize({ width: 320, height: 720 });
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.scrollWidth), {
+        message: `${entry.name} is wider than a 320 px screen`,
+      })
+      .toBeLessThanOrEqual(320);
   });
 }
