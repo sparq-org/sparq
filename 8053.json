@@ -9,6 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "",
- "side_check_ok": "test_dependabot_hold.py fails on main too, #8052 fixes it"
+ "note": "NOT MERGED #8053: main is broken, waiting for main is not broken: a test for version 0.2.0 needs a fix first, wait for it",
+ "side_check_ok": "test_dependabot_hold.py fails on main too, #8052 fixes it",
+ "state": "waiting"
 }
