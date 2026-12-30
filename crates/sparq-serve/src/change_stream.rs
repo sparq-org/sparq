@@ -2475,6 +2475,9 @@ mod tests {
             changes: Vec::new(),
             rebase: true,
         };
+        let marked = encode_record_body(&rec);
+        let unmarked = decode_record_body(&marked.replace("rebase 1", "rebase 0"), Path::new(""));
+        assert_eq!(unmarked.expect("decode"), ChangeRecord { rebase: false, ..rec.clone() });
         let tmp = scratch("rebase-rt");
         let _ = fs::remove_dir_all(&tmp);
         write_segment_with_body(&tmp, &encode_record_body(&rec));

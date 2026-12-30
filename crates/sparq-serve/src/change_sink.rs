@@ -1647,6 +1647,23 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    /// A sink has nothing to flush when it took no record, and a flush would cost a round trip.
+    #[test]
+    fn a_pump_without_a_new_record_does_not_flush() {
+        let tmp = scratch("idle");
+        let _ = fs::remove_dir_all(&tmp);
+        let dir = seeded_log(&tmp, ChangeLogConfig::default());
+        let config = SinkConfig::new("sparq.changes");
+        let mut relay = BrokerRelay::open(&dir, "indexer", RecordingSink::new(), config).expect("open");
+        assert_eq!(relay.consumer(), "indexer");
+        for (delivered, flushes) in [(3, 1), (0, 1)] {
+            let report = relay.pump().expect("pump");
+            assert_eq!((report.delivered, report.delivered_through_seq), (delivered, Some(2)));
+            assert_eq!((report.has_more, relay.sink().flush_count()), (false, flushes));
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn recording_sink_counts_and_hands_over() {
         let mut sink = RecordingSink::new();

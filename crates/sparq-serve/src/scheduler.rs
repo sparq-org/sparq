@@ -641,4 +641,16 @@ mod tests {
         assert!(at(u64::MAX, 0) < at(1, 0));
         assert!(at(u64::MAX, 5) > at(u64::MAX, 0));
     }
+
+    /// At least one heavy job can run, and at least one worker stays free of them.
+    #[test]
+    fn the_heavy_cap_is_exact() {
+        for (workers, heavy_concurrency, cap) in
+            [(4, 0, 1), (4, 1, 1), (4, 2, 2), (4, 3, 3), (4, 4, 3), (4, 9, 3), (2, 9, 1), (1, 9, 1), (0, 0, 1)]
+        {
+            let config = SchedulerConfig { workers, heavy_concurrency, heavy_threshold: 10 };
+            let scheduler = Scheduler::<()>::new(config);
+            assert_eq!((scheduler.workers(), scheduler.heavy_cap()), (workers.max(2), cap));
+        }
+    }
 }
