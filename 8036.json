@@ -1,0 +1,14 @@
+{
+ "pr": 8036,
+ "sha": "8bc19771ee87319664ca3a02f71fa8adfce95641",
+ "title": "feat(engine): measure joins on samples before running them",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
+ "joined": "2026-12-30T11:18:38.215090+00:00",
+ "hold_from": "2026-12-30T11:18:38.215090+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
