@@ -409,6 +409,10 @@ fn generated_n0_shapes_execute_with_exact_table_controls() {
             .execute(&input, "honest")
             .unwrap_or_else(|e| panic!("{query}: {e}"));
         for (i, table) in trace.tables.iter().enumerate() {
+            // A projection to all columns has no table of its own.
+            if plan.table_of(i as u32) != i as u32 {
+                continue;
+            }
             let mut wrong = trace.clone();
             if let Some(row) = wrong.tables[i].rows.first_mut() {
                 if let Some(cell) = row.first_mut() {
@@ -499,6 +503,10 @@ fn seeded_engine_interpreter_and_circuit_differential() {
                 .execute(&input, "differential")
                 .unwrap_or_else(|e| panic!("seed={seed}, {query}: {e}"));
             for (node, table) in trace.tables.iter().enumerate() {
+                // A projection to all columns has no table of its own.
+                if plan.table_of(node as u32) != node as u32 {
+                    continue;
+                }
                 for row in 0..table.rows.len() {
                     let mut altered = trace.clone();
                     if let Some(cell) = altered.tables[node].rows[row].first_mut() {
