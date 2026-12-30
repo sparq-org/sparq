@@ -31,17 +31,19 @@
 #              clause (all three engines). Source selection is trivially bounded
 #              by the query text; the counts still expose join strategy (e.g.
 #              bound-join batching vs per-binding requests).
-#   virtual  — the SERVICE-free conjunction of the same blocks, executed by
-#              Comunica over sources=[all members] (its native federated mode:
-#              the engine does source selection). sparq has no server-exposed
-#              virtual-federation endpoint today (sparq-fedclient is a library)
-#              — that column is an honest n/a (follow-up bead).
+#   virtual  — the SERVICE-free conjunction of the same blocks over
+#              sources=[all members]: the engine does source selection. sparq runs
+#              its federation client (the `federate` example of sparq-fedclient),
+#              Comunica its native federated mode. Both are fresh processes that
+#              know nothing about the members, so their counts and times include
+#              what they ask to select the sources.
 #
 # Timing regimes differ by engine NATURE and are recorded, not hidden:
 #   sparq: HTTP round-trip to the federator (server regime, includes result
-#          serialisation); comunica: engine-internal exec time reported by the
-#          runner (library regime, process startup excluded); jena: arq process
-#          wall time INCLUDING JVM startup (flagged jvm_included in the JSON).
+#          serialisation); comunica, and sparq in the virtual regime:
+#          engine-internal exec time reported by the runner (library regime,
+#          process startup excluded); jena: arq process wall time INCLUDING JVM
+#          startup (flagged jvm_included in the JSON).
 #
 # NON-goals (v1, honest): no dockerized upstream FedShop distribution (the corpus
 # is FedShop-SHAPED, generated in-repo — upstream FedShop RUNS its members in
@@ -343,6 +345,7 @@ class CountingProxy(http.server.ThreadingHTTPServer):
     """Reverse proxy 127.0.0.1:port -> 127.0.0.1:target_port counting every request."""
 
     daemon_threads = True
+    request_queue_size = 128
 
     def __init__(self, port: int, target_port: int):
         self.target_port = target_port
@@ -351,6 +354,11 @@ class CountingProxy(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), _CountingProxyHandler)
         self._thread = threading.Thread(target=self.serve_forever, daemon=True)
         self._thread.start()
+
+    def handle_error(self, request, client_address) -> None:
+        # An engine that exits drops its idle connections. That is not an error here.
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
 
     def reset(self) -> None:
         with self.lock:
@@ -398,10 +406,34 @@ def run_comunica(
     if proc.returncode != 0:
         raise RuntimeError(
             f"comunica runner failed (exit {proc.returncode}): "
-            f"{proc.stderr.decode(errors='replace')[-2000:]}"
+            f"{proc.stderr.decode(errors='replace')[:400]}"
         )
     doc = json.loads(proc.stdout.decode("utf-8"))
     return doc["bindings"], doc["exec_ms"] * 1000.0, doc.get("engine_version", "unknown")
+
+
+def run_fedclient(runner: str, query: str, sources: list[str], timeout: float) -> tuple[list[dict], float, dict]:
+    """Execute via the `federate` example of sparq-fedclient, the sparq column of the
+    virtual regime; returns (bindings, exec_us, the runner's own account of its requests)."""
+    proc = subprocess.run(
+        [runner, "--allow-private=127.0.0.1", *(f"--source={s}" for s in sources)],
+        input=query.encode(),
+        capture_output=True,
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"fedclient runner failed (exit {proc.returncode}): "
+            f"{proc.stderr.decode(errors='replace')[-2000:]}"
+        )
+    doc = json.loads(proc.stdout.decode("utf-8"))
+    account = {
+        "discover_us": round(doc["discover_ms"] * 1000.0),
+        "members_with_statistics": doc["described"],
+        "source_selection_requests": doc["source_selection_requests"],
+        "queries": doc["queries"],
+    }
+    return doc["bindings"], doc["exec_ms"] * 1000.0, account
 
 
 def run_jena(arq: str, query: str, timeout: float, workdir: str) -> tuple[list[dict], float]:
@@ -425,13 +457,40 @@ def run_jena(arq: str, query: str, timeout: float, workdir: str) -> tuple[list[d
     return doc["results"]["bindings"], wall_us
 
 
+def virtual_cell(run, proxies: dict, relevant: set[str], expected: list[dict], iters: int) -> dict:
+    """One engine of the virtual regime. `run()` returns (bindings, us, extra fields). The
+    first run is counted and must agree with `expected` before any run is timed."""
+    cell: dict = {}
+    for proxy in proxies.values():
+        proxy.reset()
+    try:
+        bindings, _, extra = run()
+        cell.update(extra)
+        cell["rows"] = len(bindings)
+        cell["requests"] = {m: p.snapshot() for m, p in proxies.items()}
+        contacted = {m for m, c in cell["requests"].items() if c > 0}
+        p, r = precision_recall(contacted, relevant)
+        cell["contacted_members"] = sorted(contacted)
+        cell["source_selection"] = {"precision": p, "recall": r}
+        cell["agrees_with_explicit_oracle"] = rows_agree(bindings, expected)
+        if cell["agrees_with_explicit_oracle"] and iters:
+            cell["best_us"] = round(min(run()[1] for _ in range(iters)))
+    except (RuntimeError, OSError, subprocess.TimeoutExpired, KeyError, ValueError) as e:
+        cell["status"] = "error"
+        cell["error"] = str(e)[-500:]
+    return cell
+
+
 # ─── Server lifecycle ────────────────────────────────────────────────────────────────
 def wait_ready(endpoint: str, proc: subprocess.Popen, timeout_s: float, what: str) -> None:
     deadline = time.monotonic() + timeout_s
     probe = f"{PREFIXES}SELECT * WHERE {{ ?s ?p ?o }} LIMIT 1"
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError(f"{what} exited during startup (code {proc.returncode})")
+            raise RuntimeError(
+                f"{what} exited during startup (code {proc.returncode}); see its log in the workdir."
+                " The server needs the features service,federation-descriptors"
+            )
         try:
             sparql_json_request(endpoint, probe, timeout=5)
             return
@@ -485,18 +544,24 @@ def run_panel(args) -> int:
         "iters": iters,
         "corpus_sha256": corpus_sha,
         "members": {
-            m: {"endpoint": f"http://127.0.0.1:{proxy_port[m]}/sparql", "backing": "sparq-server"}
+            m: {
+                "endpoint": f"http://127.0.0.1:{proxy_port[m]}/sparql",
+                "backing": "sparq-server",
+                "statistics": args.descriptors,
+            }
             for m in MEMBERS
         },
         "engines": {},
         "queries": [],
         "notes": [
             "NON-canonical unless gathered on a quiet dedicated box (bench/CATALOG.md rules).",
-            "timing regimes: sparq=HTTP round-trip to federator; comunica=engine-internal exec"
-            " (process startup excluded); jena=arq process wall INCLUDING JVM startup.",
+            "timing regimes: sparq=HTTP round-trip to federator; comunica, and sparq in virtual"
+            " mode=engine-internal exec (process startup excluded); jena=arq process wall"
+            " INCLUDING JVM startup.",
             "explicit mode: SERVICE clauses name the members — source selection is bounded by"
-            " the query text; request counts still expose join strategy. virtual mode"
-            " (comunica only): engine-side source selection over sources=[all members].",
+            " the query text; request counts still expose join strategy. virtual mode: engine-side"
+            " source selection over sources=[all members]. Counts and times include it. A cell"
+            " that differs from the explicit answer has no timing.",
         ],
     }
     exit_code = 0
@@ -513,6 +578,7 @@ def run_panel(args) -> int:
                     "ntriples",
                     "--query-timeout",
                     str(int(args.query_timeout)),
+                    *(["--federation-descriptors"] if args.descriptors else []),
                     os.path.join(workdir, f"{m}.nt"),
                 ],
                 stdout=logf,
@@ -663,43 +729,32 @@ def run_panel(args) -> int:
                         qres["explicit"][eng]["best_us"] = round(min(walls))
                         qres["explicit"][eng]["iters"] = len(walls)
 
-                # VIRTUAL regime: comunica-native source selection; sparq honest n/a.
-                for proxy in proxies.values():
-                    proxy.reset()
-                vcell: dict = {}
-                qres["virtual"]["comunica"] = vcell
-                qres["virtual"]["sparq"] = {
-                    "status": "n/a",
-                    "reason": "no server-exposed virtual-federation endpoint (sparq-fedclient is a library; follow-up bead)",
-                }
-                try:
-                    vbindings, _, _ = run_comunica(
-                        args.comunica_runner, virtual_q, list(member_urls.values()), args.query_timeout
-                    )
-                    vcell["rows"] = len(vbindings)
-                    vcell["requests"] = {m: proxies[m].snapshot() for m in MEMBERS}
-                    contacted = {m for m, c in vcell["requests"].items() if c > 0}
-                    p, r = precision_recall(contacted, relevant)
-                    vcell["contacted_members"] = sorted(contacted)
-                    vcell["source_selection"] = {"precision": p, "recall": r}
-                    vcell["agrees_with_explicit_oracle"] = rows_agree(
-                        vbindings, oracle[ok_engines[0]]
-                    )
-                    if not vcell["agrees_with_explicit_oracle"]:
-                        # Honest: virtual-mode divergence is REPORTED, not fatal —
-                        # engine-side source selection over a SERVICE-free conjunction
-                        # is a different query regime (bnode/dedup semantics can differ).
-                        log(f"{q['id']} [comunica virtual]: result set differs from explicit oracle (reported)")
-                    walls = []
-                    for _ in range(iters):
-                        _, w, _ = run_comunica(
-                            args.comunica_runner, virtual_q, list(member_urls.values()), args.query_timeout
-                        )
-                        walls.append(w)
-                    vcell["best_us"] = round(min(walls))
-                except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
-                    vcell["status"] = "error"
-                    vcell["error"] = str(e)[-500:]
+            # VIRTUAL regime: the engine selects the sources.
+            sources = list(member_urls.values())
+            member_of = {url: m for m, url in member_urls.items()}
+
+            def sparq_virtual():
+                rows, us, account = run_fedclient(args.fedclient_bin, virtual_q, sources, args.query_timeout)
+                account["queries"] = {member_of[u]: n for u, n in account["queries"].items()}
+                return rows, us, account
+
+            def comunica_virtual():
+                rows, us, _ = run_comunica(args.comunica_runner, virtual_q, sources, args.query_timeout)
+                return rows, us, {}
+
+            for eng, run in (("sparq", sparq_virtual), ("comunica", comunica_virtual)):
+                if args.smoke and eng != "sparq":
+                    continue
+                cell = virtual_cell(run, proxies, relevant, oracle[ok_engines[0]], 0 if args.smoke else iters)
+                qres["virtual"][eng] = cell
+                if cell.get("status") == "error":
+                    log(f"{q['id']} [{eng} virtual] ERROR: {cell['error'][-200:]}")
+                elif not cell["agrees_with_explicit_oracle"]:
+                    log(f"{q['id']} [{eng} virtual]: result set differs from the explicit oracle")
+                # The members don't share triples or blank nodes, so both regimes have the
+                # same answer. For sparq a difference is a bug. For Comunica it is reported.
+                if eng == "sparq" and not cell.get("agrees_with_explicit_oracle"):
+                    exit_code = 1
 
         if not agreed_any:
             log("FAIL: no query achieved sparq-vs-comunica result-set agreement")
@@ -742,13 +797,15 @@ def print_table(results: dict) -> None:
                 f"{fmt(ss.get('precision')):>5}/{fmt(ss.get('recall')):<6} "
                 f"{'AGREED' if agreed else 'NO'}"
             )
-        vc = q.get("virtual", {}).get("comunica")
-        if vc and "rows" in vc:
+        for eng, vc in q.get("virtual", {}).items():
+            if vc.get("status") == "error":
+                print(f"{q['id']:28} {eng + '*':10} {'ERROR':>6}")
+                continue
             reqs = ",".join(f"{m}:{c}" for m, c in vc.get("requests", {}).items())
             ss = vc.get("source_selection", {})
             fmt = lambda v: "-" if v is None else f"{v:.2f}"
             print(
-                f"{q['id']:28} {'comunica*':10} {vc.get('rows', '-'):>6} "
+                f"{q['id']:28} {eng + '*':10} {vc.get('rows', '-'):>6} "
                 f"{vc.get('best_us', '-'):>10} {reqs:20} "
                 f"{fmt(ss.get('precision')):>5}/{fmt(ss.get('recall')):<6} "
                 f"{'=explicit' if vc.get('agrees_with_explicit_oracle') else 'DIFFERS'}"
@@ -822,6 +879,33 @@ def self_test() -> int:
     check("precision/recall", precision_recall({"a", "b"}, {"a"}) == (0.5, 1.0))
     check("precision empty contacted", precision_recall(set(), {"a"}) == (None, 0.0))
 
+    # Virtual cells: counted first, timed only when the answer agrees.
+    class FakeProxy:
+        def __init__(self):
+            self.count = 9
+
+        def reset(self):
+            self.count = 0
+
+        def snapshot(self):
+            return self.count
+
+    fakes = {"vendor": FakeProxy(), "ratingsite": FakeProxy()}
+
+    def fake_run(rows):
+        def run():
+            fakes["vendor"].count += 2
+            return rows, 5.0, {"note": 1}
+
+        return run
+
+    cell = virtual_cell(fake_run([row_a]), fakes, {"vendor"}, [row_a], 3)
+    check("virtual counts the first run only", cell["requests"] == {"vendor": 2, "ratingsite": 0})
+    check("virtual selection", cell["source_selection"] == {"precision": 1.0, "recall": 1.0})
+    check("virtual timed", cell.get("best_us") == 5 and cell["note"] == 1)
+    cell = virtual_cell(fake_run([row_b]), fakes, {"vendor"}, [row_a], 3)
+    check("virtual difference is not timed", not cell["agrees_with_explicit_oracle"] and "best_us" not in cell)
+
     # Probe query shape.
     check("probe has limit 1", block_probe_query(q1["blocks"][0]).rstrip().endswith("LIMIT 1"))
 
@@ -841,6 +925,17 @@ def main() -> int:
     ap.add_argument("--port-base", type=int, default=int(os.environ.get("FED_PORT_BASE", "7141")))
     ap.add_argument("--sparq-server-bin", default=os.environ.get("SPARQ_SERVER_BIN", "target/release/sparq-server"))
     ap.add_argument("--comunica-runner", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "comunica_runner.mjs"))
+    ap.add_argument(
+        "--fedclient-bin",
+        default=os.environ.get("SPARQ_FEDCLIENT_BIN", "target/release/examples/federate"),
+        help="the `federate` example of sparq-fedclient (sparq column of the virtual regime)",
+    )
+    ap.add_argument(
+        "--descriptors",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="members publish their statistics (VoID and service description)",
+    )
     ap.add_argument("--jena-arq", default=os.environ.get("FED_JENA_ARQ", ""), help="path to Jena arq (optional column)")
     ap.add_argument("--workdir", default=os.environ.get("FED_WORKDIR", "/tmp/sparq-federation-bench"))
     ap.add_argument("--json-out", default="", help="results JSON path (suggest bench/competitor-results/, git-ignored)")

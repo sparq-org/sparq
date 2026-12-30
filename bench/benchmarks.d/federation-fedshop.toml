@@ -1,10 +1,10 @@
 # sq-hmd7l.12 — federation harness (FedShop-shaped vs Comunica + Jena SERVICE)
 [[benchmark]]
 id          = "federation-fedshop"
-crates      = ["sparq-engine-service"]
+crates      = ["sparq-engine-service", "sparq-fedclient"]
 name        = "Federation comparison — FedShop-shaped vs Comunica + Jena SERVICE over local member endpoints"
 category    = "query"
-measures    = "per-query canonical RESULT-SET agreement oracle (asserted BEFORE any timing) + federation wall time (best-of-N) for FedShop-shaped queries over 2 local sparq-server member endpoints; per-member HTTP REQUEST COUNTS via a counting reverse proxy (uniform across engines); source-selection precision/recall vs measured per-member block-relevance ground truth; explicit-SERVICE regime (sparq/comunica/jena) + virtual source-selection regime (comunica)"
+measures    = "per-query canonical RESULT-SET agreement oracle (asserted BEFORE any timing) + federation wall time (best-of-N) for FedShop-shaped queries over 2 local sparq-server member endpoints; per-member HTTP REQUEST COUNTS via a counting reverse proxy (uniform across engines); source-selection precision/recall vs measured per-member block-relevance ground truth; explicit-SERVICE regime (sparq/comunica/jena) + virtual source-selection regime (sparq-fedclient/comunica)"
 invoke      = "bash bench/federation/run.sh [--smoke]  # --smoke = acceptance: one query, sparq-vs-Comunica result-set agreement"
 source      = "bench/federation/{run.sh,compare.py,comunica_runner.mjs}"
 dataset     = "FedShop-shaped vendor+ratingsite shop federation, generated in-repo by compare.py (deterministic seed; per-member sha256 recorded in the results JSON); LargeRDFBench's public endpoints are dead — local replicas only"

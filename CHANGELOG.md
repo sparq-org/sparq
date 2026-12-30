@@ -54,6 +54,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `serializeFramed` writes framed JSON-LD.
 - **sparq-jsonld:** `to_rdf::to_rdf_sink` hands each quad to a caller's `RdfSink`, and
   `rdf_text::TripleTermNesting` checks a document that arrives in chunks.
+- **sparq-fedclient:** `Select::stream` runs a planned SELECT over several endpoints. It
+  sends one query for each request group, pushes solutions as `VALUES` blocks where the
+  planner picks a bind join, and streams the joined solutions. The `federate` example adds
+  discovery, source selection and `sparq-engine` for the rest of the query (#3049).
 - **sparq-reason (N3):** a rule premise's own `@forAll` is supported in more places. Its
   atoms can be proved by separately quantified statements, its predicate can be a
   variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude

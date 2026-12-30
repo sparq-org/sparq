@@ -275,7 +275,7 @@ impl Filter {
 }
 
 /// Collect the variable names `e` references into `out`; `false` when `e` contains `EXISTS`.
-pub(crate) fn expression_vars(e: &spargebra::algebra::Expression, out: &mut Vec<String>) -> bool {
+pub fn expression_vars(e: &spargebra::algebra::Expression, out: &mut Vec<String>) -> bool {
     collect_vars(e, out, false)
 }
 
