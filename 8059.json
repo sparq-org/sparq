@@ -1,0 +1,14 @@
+{
+ "pr": 8059,
+ "sha": "aff8d62aad37e3271e2ba0ad76d7b2cabd6381b0",
+ "title": "feat(geo): bounding box, hull and union of the geometries of a group",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
+ "joined": "2026-12-30T18:04:16.354915+00:00",
+ "hold_from": "2026-12-30T18:04:16.354915+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
