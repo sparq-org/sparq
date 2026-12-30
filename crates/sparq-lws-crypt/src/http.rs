@@ -288,6 +288,7 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<()> {
 
 /// Parse a URL as the client will, refusing user information. The host must follow
 /// `://` directly: the parser would otherwise take it from the first path segment.
+#[cfg(any(feature = "aws-kms", feature = "azure-kv"))]
 pub(crate) fn parse_origin(text: &str) -> Option<reqwest::Url> {
     let (_, authority) = text.split_once("://")?;
     if authority.starts_with(['/', '\\']) {

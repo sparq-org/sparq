@@ -1,9 +1,10 @@
 # Running the LWS server under attested confidential computing
 
 > **Status: provisional design record** for [#7191](https://github.com/sparq-org/sparq/issues/7191)
-> (parent [#7187](https://github.com/sparq-org/sparq/issues/7187)). Only the platform-neutral
-> `attested` module of `sparq-lws-crypt` (§4, task 4) is implemented. No platform backend exists and
-> `sparq-lws-core` has no setting for it. The evaluation recipe in
+> (parent [#7187](https://github.com/sparq-org/sparq/issues/7187)). In `sparq-lws-crypt` the
+> `attested` module (§4, task 4) and the backend for Confidential Space (task 5) are implemented. The
+> backend has only been tested offline against stub endpoints, and `sparq-lws-core` has no setting
+> for either. The evaluation recipe in
 > [`deploy/gcp/confidential-space/`](../deploy/gcp/confidential-space/README.md) has **not been run
 > on a cloud**; its shim has only been tested offline against stub endpoints. No external review of
 > this design has taken place.
@@ -269,9 +270,13 @@ owns timing and failure rules only.
   endpoint, so instance-metadata credentials are a prerequisite. The attest tool reports a temporary
   failure when TPM storage is exhausted and tells callers to serialize and retry **[R]**, which is a
   second reason to cache one document per grant.
-- **GCP.** Send the launcher's token to the STS endpoint, then call Cloud KMS with the federated
-  credential. Cloud KMS has no data-key call in the API read, so generate the DEK in process and use
-  `Encrypt` with `KeyContext::to_bytes()` as authenticated data.
+- **GCP** (built: `ConfidentialSpaceRelease`). Send the launcher's token to the STS endpoint, then call
+  Cloud KMS with the federated credential. Cloud KMS has no data-key call in the API read, so generate
+  the DEK in process and use `Encrypt` with `KeyContext::to_bytes()` as authenticated data. The exchange
+  checks only the provider's condition. The digest is checked by the binding of the key, at each use.
+  So every grant first wraps and unwraps a throwaway DEK. Otherwise a wrong image would start, and fail
+  at its first request. The token comes from the launcher's file, not from its socket: the file has the
+  audience of the token exchange, and nobody on this path would compare a nonce.
 - **Azure.** Send an MAA token to `release`, keep the released KEK in a `SecretKey`, and wrap DEKs
   locally with the existing AES-GCM format under a new provider id.
 
@@ -685,7 +690,7 @@ Each is scoped to one crate or directory. File them as issues after this record 
 | 2 | `crates/sparq-lws-core/conformance` | Durable suite on a plain Confidential VM. | The durable leg passes; overhead is reported in the pull request. |
 | 3 | new `crates/sparq-attest`, `proof-methods/tee` | Extract the platform verifiers. | Existing vectors pass in both places and the crate has no proof dependency. |
 | 4 | `crates/sparq-lws-crypt` | `attested` module: traits, wrapper, errors, cache. | Fake-clock tests cover renewal, single flight, expiry, denial, and forwarding of `check_kek` and, where supported, `rewrap`. |
-| 5 | `crates/sparq-lws-crypt` | Cloud KMS provider and Confidential Space release backend. | Stub-server tests pass and context mismatch is refused. |
+| 5 | `crates/sparq-lws-crypt` | Cloud KMS provider and Confidential Space release backend (built). | Stub-server tests pass and context mismatch is refused. |
 | 6 | `crates/sparq-lws-crypt` | AWS instance credentials, `Recipient` and CMS decryption, NitroTPM source. | A null `Plaintext` is required when attestation is on; malformed CMS is refused; `rewrap` is refused and rotation issues new DEKs. An optional previous key only unwraps: records under either key open, a third key is `WrongKek`, and no data key is requested from the previous one. |
 | 7 | `crates/sparq-lws-crypt` | Azure release backend with local wrapping. | Live claim paths are recorded first; a separate provider id is used. |
 | 8 | `crates/sparq-lws-core` | Settings, release-check mode, grant and export age in readiness. | A refused measurement stops startup before the data directory is opened. |

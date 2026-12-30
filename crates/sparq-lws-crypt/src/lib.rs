@@ -13,7 +13,11 @@ pub mod attested;
 pub mod aws_kms;
 #[cfg(feature = "azure-kv")]
 pub mod azure_kv;
+#[cfg(all(feature = "attested", feature = "gcp-kms"))]
+pub mod confidential_space;
 mod envelope;
+#[cfg(feature = "gcp-kms")]
+pub mod gcp_kms;
 #[cfg(feature = "cloud")]
 pub mod http;
 mod key;
@@ -33,7 +37,11 @@ pub use aws_kms::{
 pub use azure_kv::{
     AzureIdentitySource, AzureKeyVaultKeyProvider, AzureKeyVaultOptions, WrapAlgorithm,
 };
+#[cfg(all(feature = "attested", feature = "gcp-kms"))]
+pub use confidential_space::{ConfidentialSpaceRelease, LauncherToken};
 pub use envelope::{is_envelope, open, parse_header, seal, Dek, Header, MAX_SEALS_PER_DEK};
+#[cfg(feature = "gcp-kms")]
+pub use gcp_kms::{GcpKmsKeyProvider, GcpKmsOptions};
 #[cfg(feature = "cloud")]
 pub use http::{HttpRequest, HttpResponse, HttpTransport, ReqwestTransport};
 pub use key::{KeyContext, KeyProvider, SecretKey, WrappedKey};
@@ -66,6 +74,8 @@ pub enum Error {
     ReleaseDenied,
     /// A key-service endpoint is not a bare HTTPS (or loopback HTTP) origin.
     InvalidEndpoint,
+    /// The name of a key or of an identity provider does not have the documented form.
+    InvalidKeyName,
     /// A Unix KEK file grants permissions to group or other users.
     InsecureKeyFilePermissions,
     /// The DEK has exhausted its seal-attempt budget.
@@ -89,6 +99,7 @@ impl std::fmt::Display for Error {
             Self::InvalidEndpoint => {
                 "key service endpoint must be an https origin with no path (http only for loopback)"
             }
+            Self::InvalidKeyName => "malformed name of a key or identity provider",
             Self::InsecureKeyFilePermissions => "KEK file must grant no group or other permissions",
             Self::SealLimitReached => "DEK seal limit reached; rotate the data key",
             Self::InputTooLong => "input exceeds encryption format length limit",
