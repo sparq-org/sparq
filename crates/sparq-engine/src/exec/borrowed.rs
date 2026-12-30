@@ -455,6 +455,32 @@ pub(super) fn plain_strings<'a>(
     Ok((plain_string(graph, row, a)?, plain_string(graph, row, c)?))
 }
 
+/// Whether two operands are equal, if one is an IRI or a blank node. Such a term equals only
+/// itself, and the dictionary has it once.
+#[inline]
+pub(super) fn same_node(
+    graph: &Graph,
+    row: &[Id],
+    a: &CompiledExpr,
+    c: &CompiledExpr,
+) -> Option<bool> {
+    use dict::TermParts::{Blank, Iri};
+
+    if !enabled() {
+        return None;
+    }
+    if let (CompiledExpr::NamedNode(iri), expr) | (expr, CompiledExpr::NamedNode(iri)) = (a, c) {
+        // Compare both pieces without allocating a joined IRI.
+        return Some(match graph.dict().term_parts(stored_operand(row, expr)?) {
+            Iri { prefix, suffix } => iri.as_str().strip_prefix(prefix) == Some(suffix),
+            _ => false,
+        });
+    }
+    let (x, y) = (stored_operand(row, a)?, stored_operand(row, c)?);
+    let node = |id| matches!(graph.dict().term_parts(id), Iri { .. } | Blank(_));
+    (node(x) || node(y)).then_some(x == y)
+}
+
 /// Whether two operands of `=` are equal.
 pub(super) fn equal(
     graph: &Graph,
@@ -472,18 +498,13 @@ pub(super) fn equal(
         | (FunctionCall(F::Datatype, args), NamedNode(iri)) => {
             Ok(datatype(graph, row, args).ok_or(Declined::NonLiteral)? == iri.as_str())
         }
-        (NamedNode(iri), expr) | (expr, NamedNode(iri)) => {
-            // Compare both pieces without allocating a joined IRI.
-            let id = stored_operand(row, expr).ok_or(Declined::NonLiteral)?;
-            let dict::TermParts::Iri { prefix, suffix } = graph.dict().term_parts(id) else {
-                return Err(Declined::NonLiteral);
-            };
-            Ok(iri.as_str().strip_prefix(prefix) == Some(suffix))
+        (NamedNode(_), _) | (_, NamedNode(_)) => {
+            same_node(graph, row, a, c).ok_or(Declined::NonLiteral)
         }
         _ => match plain_strings(graph, row, a, c) {
             Ok((left, right)) => Ok(left == right),
             Err(Declined::Other) => strings(graph, row, a, c).map(|(left, right)| left == right),
-            Err(reason) => Err(reason),
+            Err(reason) => same_node(graph, row, a, c).ok_or(reason),
         },
     }
 }

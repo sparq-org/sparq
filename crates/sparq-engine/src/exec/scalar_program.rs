@@ -36,6 +36,8 @@ enum Op<'a> {
     // Only two leaves. Reuse the numeric cache, exact decimal tie check
     // and temporal comparison without walking any operand subtree.
     CachedCompare(CmpOp, &'a C, &'a C),
+    /// Two leaves too, which often need no terms.
+    LeafSameTerm(&'a C, &'a C),
     #[cfg(feature = "id-filter-fastpath")]
     IdEq(&'a IdOperand, &'a IdOperand),
     Binary(ArithOp),
@@ -88,6 +90,10 @@ pub(super) fn compile<'a>(graph: &Graph, expr: &'a C, rows: usize) -> Scalar<'a>
     }
 }
 
+fn leaf(e: &C) -> bool {
+    matches!(e, C::Var(_) | C::Literal(..) | C::NamedNode(_))
+}
+
 impl<'a> Program<'a> {
     fn push(&mut self, dst: usize, op: Op<'a>) -> usize {
         let pos = self.code.len();
@@ -120,6 +126,7 @@ impl<'a> Program<'a> {
                     _ => Op::Minus,
                 }
             }
+            SameTerm(a, b) if leaf(a) && leaf(b) => Op::LeafSameTerm(a, b),
             SameTerm(a, b) | Add(a, b) | Subtract(a, b) | Multiply(a, b) | Divide(a, b) => {
                 self.emit(graph, a, dst)?;
                 self.emit(graph, b, dst + 1)?;
@@ -139,7 +146,10 @@ impl<'a> Program<'a> {
                     Less(..) => CmpOp::Lt,
                     _ => CmpOp::Le,
                 };
-                let cached = |e: &C| matches!(e, Var(_) | Literal(..));
+                let cached = |e: &C| match cmp {
+                    CmpOp::Eq => leaf(e),
+                    _ => matches!(e, Var(_) | Literal(..)),
+                };
                 // Arithmetic comparisons have an additional pre-evaluation
                 // decimal path (also through unary signs). Keep that path intact.
                 let arithmetic =
@@ -343,6 +353,7 @@ pub(super) fn eval_scalar(
             Op::Compare(cmp) => {
                 relational_value(&values[dst], &values[dst + 1], false, |o| cmp.eval(o))
             }
+            Op::LeafSameTerm(a, c) => same_term_compiled(graph, local, b, row, a, c)?,
             Op::CachedCompare(CmpOp::Eq, a, c) => equal_compiled(graph, local, b, row, a, c)?,
             Op::CachedCompare(cmp, a, c) => {
                 cmp_compiled(graph, local, b, row, a, c, |o| cmp.eval(o))?

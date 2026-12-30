@@ -125,6 +125,20 @@ const EXPRESSIONS: &[&str] = &[
     r#"?x"#,
 ];
 
+/// Expressions that compare a node with any term.
+const NODES: &[&str] = &[
+    "?x = ?y",
+    "?x != ?y",
+    "?x = <urn:a>",
+    "<http://ex.org/> != ?x",
+    "<urn:absent> = ?x",
+    "sameTerm(?x, ?y)",
+    "!sameTerm(<urn:a>, ?x)",
+    "?x IN (<urn:a>, ?y)",
+    "?x NOT IN (<urn:absent>, <urn:a>)",
+    "?x != ?y && ?x != <urn:a> || sameTerm(?y, <urn:a>)",
+];
+
 /// Expressions that read a term's number.
 const NUMERIC: &[&str] = &[
     "?x + 1",
@@ -216,7 +230,7 @@ fn stored_terms_give_the_general_answer() {
     }
     let b = pairs(&ids);
     let out = Variable::new_unchecked("out");
-    for text in EXPRESSIONS.iter().chain(NUMERIC) {
+    for text in EXPRESSIONS.iter().chain(NODES).chain(NUMERIC) {
         let e = expression(text);
         let compiled = compile_expr(&e, &b, &local);
         #[cfg(feature = "scalar-program")]
@@ -261,6 +275,44 @@ fn stored_terms_give_the_general_answer() {
             );
         }
     }
+}
+
+#[test]
+fn nodes_are_compared_without_building_terms() {
+    let graph = graph();
+    let local = LocalVocab::for_dataset(&graph);
+    let is_node = |&id: &Id| !matches!(graph.dict().term_parts(id), dict::TermParts::Lit { .. });
+    let stored = graph.iter_ids().map(|t| t[2]);
+    let stored: Vec<Id> = stored.filter(|&id| !dict::is_inline(id)).collect();
+    let nodes: Vec<Id> = stored.iter().copied().filter(is_node).collect();
+    let triple = |id: Id| matches!(graph.dict().term_parts(id), dict::TermParts::Triple(_));
+    let visits = |e: &str, x: Id, y: Id| {
+        let b = pairs(&[x, y]);
+        let compiled = compile_expr(&expression(e), &b, &local);
+        take_column_visits();
+        eval_compiled(&graph, &local, &b, &[x, y], &compiled).unwrap();
+        #[cfg(feature = "scalar-program")]
+        {
+            let tree = take_column_visits();
+            let scalar = scalar_program::compile(&graph, &compiled, 2);
+            assert!(matches!(scalar, scalar_program::Scalar::Flat(_)));
+            eval_scalar(&graph, &local, &b, &[x, y], &scalar).unwrap();
+            assert_eq!(take_column_visits(), tree, "{e}");
+            tree
+        }
+        #[cfg(not(feature = "scalar-program"))]
+        take_column_visits()
+    };
+    for &e in NODES {
+        for &x in nodes.iter().filter(|&&x| !triple(x)) {
+            for &y in &stored {
+                assert_eq!(visits(e, x, y), 0, "{e}");
+            }
+        }
+    }
+    // Two triple terms with different objects can be equal.
+    let triple = nodes.iter().copied().find(|&id| triple(id)).unwrap();
+    assert!(visits("?x = ?y", triple, triple) > 0);
 }
 
 #[test]
@@ -322,7 +374,6 @@ fn covered_calls_build_no_terms() {
         r#"STRBEFORE(?x, "bc"@en)"#,
         r#"DATATYPE(?x) = ?y"#,
         r#"?x IN ("a", "abc", 1)"#,
-        r#"?x IN (<urn:a>, <http://ex.org/>)"#,
         r#"?x IN (1, "abc")"#,
         r#"?x IN ()"#,
         // Invalid flags decline after reading STR. Its fallback now builds the term.
@@ -942,7 +993,7 @@ fn compressed_graphs_give_the_general_answer() {
     let local = LocalVocab::for_dataset(&graph);
     let ids: Vec<Id> = graph.iter_ids().map(|t| t[2]).collect();
     let b = pairs(&ids);
-    for text in EXPRESSIONS.iter().chain(NUMERIC) {
+    for text in EXPRESSIONS.iter().chain(NODES).chain(NUMERIC) {
         let e = expression(text);
         let compiled = compile_expr(&e, &b, &local);
         for (i, &x) in ids.iter().enumerate() {
