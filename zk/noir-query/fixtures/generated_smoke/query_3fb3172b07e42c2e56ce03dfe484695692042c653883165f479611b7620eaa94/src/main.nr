@@ -39,7 +39,6 @@ fn main(
     holder_evidence: [core::envelope::HolderEvidence; 1],
     envelope_0: core::ops_core_envelope::CredentialEvidence<4>,
     t0: Table<2, 1>,
-    t1: Table<2, 1>,
 ) {
     ops_core::check_parameters(parameters, 0);
     ops_core::check_indices(indices, 0);
@@ -58,7 +57,7 @@ fn main(
     core::ops_core_statement::check_suite_dataset([opened_0.message()], [issuer_0.enc()], [opened_0.content()], credential_count, presentation_salt, input_commitment);
     ops_core::unit(t0);
     ops_core::check_bound(t0, bounds[2]);
-    ops_core::project(t0, [1], t1);
+    let t1 = t0;
     ops_core::check_bound(t1, bounds[2]);
     ops_core::ask(t1, result);
     ops_core_statement::check_policy(holder_required, holder_issuers_present, holder_issuer_count, holder_issuers, status_required, allow_missing_status, snapshot_root, snapshot_depth, validity_required, now, freshness_required, earliest_created);
