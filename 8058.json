@@ -1,0 +1,14 @@
+{
+ "pr": 8058,
+ "sha": "1ef98cf9646f101d8dcffe7866fdc69da532bb8d",
+ "title": "test(bench): add 25 Geographica queries with pinned counts",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
+ "joined": "2026-12-30T17:53:42.882433+00:00",
+ "hold_from": "2026-12-30T17:53:42.882433+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
