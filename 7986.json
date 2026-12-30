@@ -1,15 +1,14 @@
 {
  "pr": 7986,
- "sha": "7ced57bc71b02787ae6b9c6a11e47e045e49edaa",
- "title": "feat(fedclient): run a SELECT over several endpoints, and compare it with Comunica",
+ "sha": "090232006ebbbceb56405f00ff07fab37e4c4731",
+ "title": "feat(fedclient): run planned SELECTs over several endpoints, and compare with Comunica",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
  "joined": "2026-12-30T00:57:21.306586+00:00",
- "hold_from": "2026-12-30T00:57:21.306586+00:00",
+ "hold_from": "2026-12-30T05:22:19.648438+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "NOT MERGED #7986: main is broken, waiting for main is not broken: version 0.2.0 is being prepared from bacc0d9b4, wait for it",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
