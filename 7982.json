@@ -1,11 +1,11 @@
 {
  "pr": 7982,
- "sha": "cc9acce6dacc5f301ce8a5b4763a72f1871e1ee9",
+ "sha": "28d6e7f5f9312d9f0d12e3cdb302ac1fe276752a",
  "title": "feat(mpc): run the three-party engine in a browser tab",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
  "joined": "2026-12-30T00:31:15.633019+00:00",
- "hold_from": "2026-12-30T00:34:45.031330+00:00",
+ "hold_from": "2026-12-30T01:02:50.671476+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
