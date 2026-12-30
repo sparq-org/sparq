@@ -5,6 +5,7 @@ use crate::segm::segment::Segment;
 use crate::segm::sort::ShapeSegmentsSort;
 use crate::segm::winding::WindingCount;
 use crate::split::cross_solver::{CrossSolver, CrossType, EndMask};
+use crate::split::limit::Budget;
 use crate::split::line_mark::{LineMark, SortMarkByIndexAndPoint};
 use alloc::vec::Vec;
 
@@ -40,17 +41,21 @@ impl SplitSolver {
     fn split<C: WindingCount>(&mut self, segments: &mut Vec<Segment<C>>, solver: &Solver) -> bool {
         let is_list = solver.is_list_split(segments);
         let snap_radius = solver.snap_radius();
-        if is_list {
-            return self.list_split(snap_radius, segments, solver);
-        }
-
-        let is_fragmentation = solver.is_fragmentation_required(segments);
-
-        if is_fragmentation {
-            self.fragment_split(snap_radius, segments, solver)
+        let budget = Budget::of_thread();
+        let any_intersection = if is_list {
+            self.list_split(snap_radius, segments, solver, &budget)
+        } else if solver.is_fragmentation_required(segments) {
+            self.fragment_split(snap_radius, segments, solver, &budget)
         } else {
-            self.tree_split(snap_radius, segments, solver)
+            self.tree_split(snap_radius, segments, solver, &budget)
+        };
+
+        if !budget.settle() {
+            // The segments may still cross, so they are not a graph.
+            self.marks = Vec::new();
+            segments.clear();
         }
+        any_intersection
     }
 
     pub(super) fn cross(

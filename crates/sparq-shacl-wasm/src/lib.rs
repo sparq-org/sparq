@@ -56,9 +56,24 @@ pub use stateful::ParsedGraph;
 /// graphs are folded into the default graph). Errors (as a `JsError`) only if a document
 /// fails to parse — malformed shapes are skipped by the engine, never surfaced as an error.
 fn run(data: &str, shapes: &str, format: &str) -> Result<ValidationReport, JsError> {
-    let data_graph = Graph::load_str(data, format).map_err(|e| JsError::new(&e))?;
-    let shapes_graph = Graph::load_str(shapes, format).map_err(|e| JsError::new(&e))?;
-    Ok(sparq_shacl::validate(&data_graph, &shapes_graph))
+    let (data, shapes) = parse(data, shapes, format)?;
+    Ok(sparq_shacl::validate(&data, &shapes))
+}
+
+fn parse(data: &str, shapes: &str, format: &str) -> Result<(Graph, Graph), JsError> {
+    let load = |text| Graph::load_str(text, format).map_err(|e| JsError::new(&e));
+    Ok((load(data)?, load(shapes)?))
+}
+
+/// Whether `data` conforms, by default or without regard to warnings and information.
+fn conforms(data: &Graph, shapes: &Graph, violations_only: bool) -> bool {
+    let model = sparq_shacl::ShapesModel::parse(shapes);
+    let report = sparq_shacl::validate_with_model(data, &model);
+    if violations_only {
+        report.conforms_violations_only() && !model.is_incomplete()
+    } else {
+        report.conforms
+    }
 }
 
 /// The minimal in-tab SHACL validation entry point: validate an RDF data document against a
@@ -113,12 +128,8 @@ impl Validator {
         format: &str,
         violations_only: bool,
     ) -> Result<bool, JsError> {
-        let report = run(data, shapes, format)?;
-        Ok(if violations_only {
-            report.conforms_violations_only()
-        } else {
-            report.conforms
-        })
+        let (data, shapes) = parse(data, shapes, format)?;
+        Ok(conforms(&data, &shapes, violations_only))
     }
 }
 
@@ -160,6 +171,26 @@ mod tests {
         let data = Graph::load_str(DATA, "turtle").unwrap();
         let shapes = Graph::load_str(SHAPES, "turtle").unwrap();
         sparq_shacl::validate(&data, &shapes)
+    }
+
+    /// No verdict is "conforms" when the shapes use one long text too often to read them all.
+    #[test]
+    fn shapes_that_a_limit_cuts_never_conform() {
+        let data = Graph::load_str("", "turtle").unwrap();
+        for (shapes, whole) in [(3, true), (3_000, false)] {
+            let users: String =
+                (0..shapes).map(|i| format!("ex:s{i} a sh:NodeShape ; sh:in ex:l . ")).collect();
+            let shapes = format!(
+                "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://example.org/> .
+                 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+                 {users} ex:l rdf:first '{}' ; rdf:rest () .",
+                "x".repeat(500_000)
+            );
+            let shapes = Graph::load_str(&shapes, "turtle").unwrap();
+            for violations_only in [false, true] {
+                assert_eq!(conforms(&data, &shapes, violations_only), whole);
+            }
+        }
     }
 
     /// The datatype violation is detected: the report does not conform and carries exactly
