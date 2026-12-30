@@ -22,13 +22,19 @@ function sampleFacts() {
 test("the example questions about the sample graph are proved, and the facts stay out of what is sent", async () => {
   const facts = sampleFacts();
   assert.equal(facts.length, 21);
+  const names = /example\.org|xmlns\.com/;
+  assert.ok(facts.every((fact) => names.test(fact)));
   const answers = [];
   for (const { sparql } of QUESTIONS) {
     const steps: Step[] = [];
     const { result } = await exchange(api, { facts, question: sparql }, (step) => steps.push(step));
     assert.deepEqual(steps, ["sign", "ask", "prove", "check"]);
     assert.deepEqual([result.signed.length, result.left], [21, []]);
-    assert.doesNotMatch(result.presentation, /alice|Alice|foaf/);
+    // The proof is base64, so names in it would only show after decoding.
+    const { proof: { proofValue, ...proof }, ...open } = JSON.parse(result.presentation);
+    const bytes = Buffer.from(proofValue.slice(1), "base64url").toString("latin1");
+    assert.ok(bytes.length > 100_000);
+    assert.doesNotMatch(JSON.stringify([open, proof, bytes]), names);
     answers.push(result.answer.kind === "ask" ? result.answer.value : result.answer.rows);
   }
   assert.deepEqual(answers, [
