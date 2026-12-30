@@ -174,8 +174,8 @@ policy = ["dep:sparq-policy"]
 forms = ["dep:sparq-forms", "dep:serde_json", "dep:js-sys"]
 # Read Turtle with the fast parser of `sparq-core`. It hands what it can't read to `oxttl`, so the
 # documents that load, their triples and the error messages stay the same, except for two valid
-# forms that `oxttl` refuses. OFF by default, because
-# it makes the bundle larger. The published bundle (js `build:wasm`) turns it on.
+# forms that `oxttl` refuses. OFF by default, because it makes the bundle larger. The published
+# bundle (js `build:wasm`) turns it on.
 native-ttl = ["sparq-core/native-ttl"]
 # sq-ixc3.19: expose the engine's STRUCTURED query plan (sparq-engine's
 # `explain_json::PlanNode` — the sq-u4lgr/#902 typed EXPLAIN tree) as the
