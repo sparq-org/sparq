@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use spargebra::term::Variable;
 
 /// Selects the domain-sensitive branch without crossing unresolved scopes.
-pub(super) fn required(pattern: &GraphPattern, captures: &FxHashMap<Variable, Term>) -> bool {
+pub(super) fn required(pattern: &GraphPattern, captures: &FxHashMap<Variable, std::sync::Arc<Term>>) -> bool {
     let mut pending = vec![pattern];
     let mut minus = false;
     let mut structural_capture = false;
@@ -49,7 +49,7 @@ pub(super) fn required(pattern: &GraphPattern, captures: &FxHashMap<Variable, Te
             p.on_in_scope_variable(|v| {
                 if let Some(term) = captures.get(v) {
                     structural_capture = true;
-                    non_ground_capture |= !matches!(term, Term::NamedNode(_) | Term::Literal(_));
+                    non_ground_capture |= !matches!(**term, Term::NamedNode(_) | Term::Literal(_));
                 }
             });
         }
@@ -59,7 +59,7 @@ pub(super) fn required(pattern: &GraphPattern, captures: &FxHashMap<Variable, Te
     minus && structural_capture && !non_ground_capture
 }
 
-fn expression_admitted(expr: &Expression, captures: &FxHashMap<Variable, Term>) -> bool {
+fn expression_admitted(expr: &Expression, captures: &FxHashMap<Variable, std::sync::Arc<Term>>) -> bool {
     use Expression as E;
     let mut pending = vec![expr];
     while let Some(e) = pending.pop() {
@@ -69,7 +69,7 @@ fn expression_admitted(expr: &Expression, captures: &FxHashMap<Variable, Term>) 
             E::Variable(v)
                 if captures
                     .get(v)
-                    .is_some_and(|term| !matches!(term, Term::NamedNode(_) | Term::Literal(_))) =>
+                    .is_some_and(|term| !matches!(**term, Term::NamedNode(_) | Term::Literal(_))) =>
             {
                 return false;
             }
@@ -120,7 +120,7 @@ pub(super) fn has_projection_or_optional(pattern: &GraphPattern) -> bool {
 /// In particular a hidden input or an OPTIONAL needs substitution inside.
 pub(super) fn independent_projected_set(
     pattern: &GraphPattern,
-    captures: &FxHashMap<Variable, Term>,
+    captures: &FxHashMap<Variable, std::sync::Arc<Term>>,
     minus_operand: bool,
 ) -> bool {
     use GraphPattern as G;
@@ -144,7 +144,7 @@ pub(super) fn independent_projected_set(
 
     struct Relation<'a> {
         variables: &'a [Variable],
-        captures: &'a FxHashMap<Variable, Term>,
+        captures: &'a FxHashMap<Variable, std::sync::Arc<Term>>,
         minus_operand: bool,
     }
     impl Visitor for Relation<'_> {
@@ -216,7 +216,7 @@ pub(super) fn restrict(graph: &Graph, local: &LocalVocab, mut bindings: Bindings
             local
                 .correlation
                 .get(variable)
-                .map(|term| (column, term, graph.id_of(term)))
+                .map(|term| (column, &**term, graph.id_of(term)))
         })
         .collect();
     if captured.is_empty() {

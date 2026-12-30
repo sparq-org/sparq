@@ -203,5 +203,7 @@ pub(crate) mod geom;
 pub(crate) mod split;
 pub(crate) mod util;
 
+pub use split::limit;
+
 pub use i_float;
 pub use i_shape;
