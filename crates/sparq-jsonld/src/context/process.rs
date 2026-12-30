@@ -250,7 +250,7 @@ pub(crate) fn process_inner(
     env: &mut Env,
 ) -> Result<ActiveContext, JsonLdError> {
     // Recurses for remote contexts, @import and nested scoped contexts.
-    let _nested = super::budget::nest()?;
+    let _nested = super::budget::nest_context()?;
     // step 1: result is a copy of the input active context, sharing its term table until one
     // of them changes.
     super::budget::charge(1)?;
@@ -576,7 +576,7 @@ pub(crate) fn create_term_definition(
     super::budget::charge(super::budget::DEFINITION)?;
     // Recurses once per term this one depends on ("a": "b", "b": "c", ...), and per
     // nested scoped context it validates.
-    let _nested = super::budget::nest()?;
+    let _nested = super::budget::nest_context()?;
     // step 3: the term's raw value. Not copied, since a scoped context in it can hold another,
     // and so on.
     let members = local.members;
@@ -1198,11 +1198,11 @@ mod cache_tests {
         }
         let local = parse(&local);
         let process = |depth: usize| {
-            let _nested: Vec<_> = (0..depth).map(|_| crate::context::budget::nest().unwrap()).collect();
+            let _nested: Vec<_> = (0..depth).map(|_| crate::context::budget::nest_context().unwrap()).collect();
             ActiveContext::new(None).process(&local, None, &NoopLoader, &JsonLdOptions::default())
         };
         let hits = || PROCESSED_CACHE.with(|cache| cache.borrow().hits);
-        let too_deep = crate::context::budget::MAX_NESTING - 5;
+        let too_deep = crate::context::budget::MAX_CONTEXT_NESTING - 5;
         process(3).unwrap();
         process(3).unwrap();
         process(0).unwrap();

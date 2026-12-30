@@ -165,8 +165,8 @@ class Order(unittest.TestCase):
     def add(self, n, at=0):
         return q.add(self.gh, n, sha(n), "t", "m", T0 + at * MIN)
 
-    def drain(self, at):
-        d = q.Queue(self.gh, T0 + at * MIN)
+    def drain(self, at, asked=None):
+        d = q.Queue(self.gh, T0 + at * MIN, asked)
         with contextlib.redirect_stdout(io.StringIO()):
             d.drain()
         return " | ".join(d.say)
@@ -329,6 +329,38 @@ class Order(unittest.TestCase):
         self.assertEqual(self.gh.landed, [])
         self.drain(101)
         self.assertEqual((self.gh.landed, self.left()), ([2], [1]))
+
+    def test_a_drain_on_hold_checks_only_the_fix_and_the_callers_entry(self):
+        for n in (1, 2, 3):
+            self.gh.pr(n, [f"crates/{n}/x.rs"])
+            self.add(n, n)
+        with patch.dict(os.environ, {"FIXES_MAIN": "1"}):
+            self.add(3, 3)
+        self.gh.codes[2] = q.WAITS
+        self.state.change(lambda files: {q.MAIN_HOLD: "fix #3\n"})
+        self.assertIn("Every merge waits: fix #3", self.drain(4, asked=2))
+        self.assertEqual(self.gh.docs_reads, [sha(2), sha(3)])
+        self.assertEqual((self.gh.landed, self.left()), ([3], [1, 2]))
+
+    def test_time_on_hold_does_not_count(self):
+        self.gh.pr(1, ["crates/a/x.rs"])
+        self.add(1)
+        self.state.change(lambda files: {q.MAIN_HOLD: "fix #3\n"})
+        self.drain(13 * 60)
+        self.assertEqual(self.left(), [1])
+        q.resume(T0 + 14 * 60 * MIN)
+        self.assertEqual(q.held(), "")
+        e = q.read_queue()[0]
+        self.assertEqual((e["joined"], e["hold_from"]),
+                         (T0.isoformat(), (T0 + 14 * 60 * MIN).isoformat()))
+        self.drain(15 * 60)
+        self.assertEqual(self.gh.landed, [1])
+
+    def test_resume_without_a_hold_changes_no_entry(self):
+        self.gh.pr(1, ["crates/a/x.rs"])
+        before = self.add(1)
+        q.resume(T0 + 5 * MIN)
+        self.assertEqual(q.read_queue(), [before])
 
     def test_calling_again_earns_no_new_time_but_a_new_head_does(self):
         self.gh.pr(1, ["crates/a/x.rs"], "running")
@@ -2038,6 +2070,15 @@ class Dependabot(unittest.TestCase):
                 self.assertEqual((entry["title"], entry["message"]),
                                  ("chore(deps): bump 7", f"This updates {says}.\n"))
                 self.assertEqual((self.gh.writes, self.shown()), ([], ""))
+
+    def test_a_drain_on_hold_does_not_look_for_updates(self):
+        self.update(7, self.ITERTOOLS)
+        self.state.change(lambda files: {q.MAIN_HOLD: "fix #3\n"})
+        self.assertIn("Every merge waits: fix #3", self.drain())
+        self.assertEqual((self.landed, q.read_queue(), self.gh.calls), ([], [], []))
+        q.resume(T0)
+        self.drain()
+        self.assertEqual(self.landed, [7])
 
     def test_what_the_caller_says_about_its_own_pull_request_is_not_used(self):
         self.update(7, self.ITERTOOLS)
