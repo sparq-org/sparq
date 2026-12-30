@@ -1,0 +1,14 @@
+{
+ "pr": 8077,
+ "sha": "2087824fff1b0e50b7008f783094f3726b4f71b4",
+ "title": "fix(gui): show an edit in every form field with the same path",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
+ "joined": "2026-12-30T22:52:33.564109+00:00",
+ "hold_from": "2026-12-30T22:52:33.564109+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
