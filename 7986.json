@@ -1,0 +1,14 @@
+{
+ "pr": 7986,
+ "sha": "7ced57bc71b02787ae6b9c6a11e47e045e49edaa",
+ "title": "feat(fedclient): run a SELECT over several endpoints, and compare it with Comunica",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
+ "joined": "2026-12-30T00:57:21.306586+00:00",
+ "hold_from": "2026-12-30T00:57:21.306586+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
