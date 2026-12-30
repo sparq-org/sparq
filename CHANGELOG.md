@@ -78,6 +78,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **sparq-engine (`dp-planner`, on by default in `sparq-server` and `sparq-cli`):** one cost
+  model now orders the joins of three or more connected patterns. It charges for the rows that
+  each join writes, so a pattern with few matches comes first more often. The special
+  plans that the engine tried before are gone. Under a time, row or memory limit, joins look up
+  a few keys instead of reading whole ranges, as they do without a limit. Answers are unchanged;
+  the row order of a query without `ORDER BY` can differ. (#2931)
 - **Workspace Rust callers** now use `p256` 0.14. The JOSE, SAML and SSI helpers
   in `sparq-lws-authn` and its suites use `p256::PublicKey`. The ECDSA helpers in
   `sparq-vc` and `sparq-zk-answers` use `p256::ecdsa::VerifyingKey` and

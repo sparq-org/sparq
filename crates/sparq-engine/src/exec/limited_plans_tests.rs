@@ -207,7 +207,11 @@ fn filtered_union_holds_only_paths_from_the_key() {
     };
     let g = graph(500);
     // The 10 documents have 20 other authors. Each arm finds them all.
-    assert_eq!(assert_needs_rows(&g, &q("SELECT ?n", near), 40), 40 * 4 * 4);
+    let two = prepare(&q("SELECT ?n", near));
+    assert_eq!(
+        [need(&g, &two, Cap::Rows), need(&g, &two, Cap::Bytes)],
+        [40, 40 * 4 * 4]
+    );
     // This arm joins each of them with all three authors of the document.
     assert_eq!(assert_needs_rows(&g, &q("SELECT ?n", far), 60), 60 * 5 * 4);
     // Ranges of this size are probed for a single path first.
@@ -373,25 +377,25 @@ fn projected_joins_charge_each_scan_and_join() {
             &subjects,
             "SELECT ?v WHERE { ?s a :T ; :a ?v ; :b ?w }",
             4000,
-            3,
+            2,
         ),
         (
             &subjects,
             "SELECT DISTINCT ?v WHERE { ?s a :T ; :a ?v ; :b ?w }",
             4000,
-            3,
+            2,
         ),
         (
             &subjects,
             "SELECT * WHERE { ?s a :T ; :a ?v ; :b ?w ; :c ?x ; :d ?y }",
             6000,
-            5,
+            2,
         ),
         (
             &likes,
             "SELECT ?p WHERE { ?p :likes ?i . ?i :cat ?c ; :cat :c1 }",
-            5400,
-            2,
+            270,
+            3,
         ),
         (
             &likes,

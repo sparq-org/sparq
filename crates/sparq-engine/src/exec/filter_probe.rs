@@ -148,7 +148,7 @@ impl<'a> Arm<'a> {
         }
         #[cfg(test)]
         ARM_PLANS.set(ARM_PLANS.get() + 1);
-        Some(plan_bgp_dp(graph, &self.prepared, crate::dp::active()?, None)?.0)
+        plan_bgp_dp(graph, &self.prepared, crate::dp::active()?)
     }
 
     // Once SIP has substituted the only shared variable with an IRI,
@@ -195,63 +195,13 @@ impl<'a> Arm<'a> {
         key: Id,
         tree: JoinTree,
     ) -> Result<Bindings, String> {
-        let mut b = self.eval(graph, key, &tree, None);
+        // The filter drops these rows later, so that they need no join.
+        let differs = |p: &Prepared| Some((p.var_pos(self.excluded)?, ScanCmp::IsNot(key)));
+        let filters: Vec<_> = self.prepared.iter().map(differs).collect();
+        let mut b = eval_join_tree(graph, &self.prepared, &tree, &filters, None);
         budget::check(0)?;
         apply_filter(graph, local, &mut b, &self.expr)?;
         Ok(b)
-    }
-
-    // Each leaf still scans once, in the same permutation as eval_join_tree.
-    // A small sibling can rule out rows before they become bindings.
-    fn eval(
-        &self,
-        graph: &Graph,
-        key: Id,
-        tree: &JoinTree,
-        sibling: Option<&Bindings>,
-    ) -> Bindings {
-        match tree {
-            JoinTree::Leaf(i) => {
-                let p = &self.prepared[*i];
-                let excluded = p.var_pos(self.excluded);
-                let restriction = sibling
-                    .filter(|b| b.rows.len() <= CAPPED_SEED_BLOCK_2 && p.prefer_bind(b.rows.len()))
-                    .and_then(|b| {
-                        let (col, pos) = b
-                            .vars
-                            .iter()
-                            .enumerate()
-                            .find_map(|(col, v)| p.var_pos(v).map(|pos| (col, pos)))?;
-                        let ids: FxHashSet<_> = b.rows.iter().map(|r| r[col]).collect();
-                        Some((pos, ids))
-                    });
-                let accepts = |row: [Id; 3]| {
-                    excluded.is_none_or(|pos| row[pos] != key)
-                        && restriction
-                            .as_ref()
-                            .is_none_or(|(pos, ids)| ids.contains(&row[*pos]))
-                };
-                scan_to_bindings_from(
-                    (graph, graph.store(), accepts),
-                    &p.id_pat,
-                    &p.pos_vars,
-                    None,
-                    None,
-                    None,
-                    #[cfg(feature = "semijoin-bitmap")]
-                    None,
-                )
-            }
-            JoinTree::Join(l, r) => {
-                // Keep the DP traversal order. The leftmost leaf of a
-                // subtree can also use the preceding subtree's bindings.
-                let left = self.eval(graph, key, l, sibling);
-                let right = self.eval(graph, key, r, Some(&left));
-                let out = join_bindings(left, right);
-                budget::charge_intermediate(out.rows.len(), out.vars.len());
-                out
-            }
-        }
     }
 }
 

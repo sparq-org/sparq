@@ -80,6 +80,9 @@ pub(crate) enum ScanCmp<'a> {
     /// A predicate is always an IRI, so dictionary identity is exact.
     #[cfg(feature = "algebra-rewrite")]
     Predicate(Id),
+    /// Holds for every other term.
+    #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+    IsNot(Id),
     Num(NumCmp),
     /// `value OP temporal-constant`. A row passes when the comparison is DECIDABLE and
     /// satisfies the operator; an indeterminate (mixed-timezone window), cross-family
@@ -97,6 +100,8 @@ impl ScanCmp<'_> {
         match *self {
             #[cfg(feature = "algebra-rewrite")]
             ScanCmp::Predicate(id) => format!("predicate ID = {id}"),
+            #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+            ScanCmp::IsNot(id) => format!("ID != {id}"),
             ScanCmp::Num(c) => c.render(),
             ScanCmp::Temp(op, t, _) => format!("{} exact temporal {:?}", op.render(), t.timeline),
         }
@@ -109,6 +114,8 @@ impl ScanCmp<'_> {
         match *self {
             #[cfg(feature = "algebra-rewrite")]
             ScanCmp::Predicate(expected) => id == expected,
+            #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+            ScanCmp::IsNot(other) => id != other,
             ScanCmp::Num(c) => graph.numeric_value(id).is_some_and(|x| c.test(x)),
             ScanCmp::Temp(op, t, approx) => temporal_cmp_of_id(graph, id, t, approx).is_some_and(|o| op.eval(o)),
         }
