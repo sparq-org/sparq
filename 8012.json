@@ -9,6 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "",
- "side_check_ok": ""
+ "note": "waits for #7990, which is before it: both change crates/sparq-e2ee-ng/ crates/sparq-e2ee-sync/",
+ "side_check_ok": "",
+ "state": "waiting"
 }
