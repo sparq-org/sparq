@@ -1,0 +1,14 @@
+{
+ "pr": 7979,
+ "sha": "78648e516ca2021da739a5e79bc51833496dbd45",
+ "title": "perf(engine): start a join operand from the keys of a small one",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
+ "joined": "2026-12-30T00:19:24.217830+00:00",
+ "hold_from": "2026-12-30T00:19:24.217830+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
