@@ -1,6 +1,7 @@
 # sq-hmd7l.6 — external parser competitor columns (serd/rapper/Jena riot)
 [[benchmark]]
 id          = "parse-competitors"
+crates      = ["sparq-parse"]
 name        = "Parse-throughput competitor comparison (serd / rapper / Jena riot)"
 category    = "parse"
 measures    = "MB/s parse throughput on a pinned N-Triples corpus for serd/serdi, raptor/rapper, and Jena riot vs sparq's custom NT parser; triple-count oracle before timing"

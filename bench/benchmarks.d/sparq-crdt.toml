@@ -1,6 +1,7 @@
 # The opt-in sparq-crdt replication surface.
 [[benchmark]]
 id          = "sparq-crdt"
+crates      = ["sparq-crdt"]
 name        = "Replicated RDF dataset: commit, receive, join and recovery"
 category    = "scaling"
 measures    = "min-of-3 microseconds for committing SPARQL Update requests, receiving their envelopes, applying and joining the state in memory, one DELETE/INSERT WHERE, and reopening a replica (metric_us lines)"

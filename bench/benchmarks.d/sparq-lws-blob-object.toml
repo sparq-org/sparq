@@ -1,0 +1,2 @@
+[crate_exemptions]
+sparq-lws-blob-object = "Passes blobs to the object_store crate; the time is the remote service's"

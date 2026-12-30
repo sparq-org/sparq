@@ -9,6 +9,7 @@
 # documented escape hatch for in-crate micro-benches.
 [[benchmark]]
 id          = "fedplan-source-selection"
+crates      = ["sparq-fedplan"]
 name        = "sparq-fedplan source selection + join planning micro-bench"
 category    = "query"
 measures    = "criterion min-of-N wall-clock latency (ns/iter) for select_sources and plan_bgp over a 3-predicate chain BGP at n_sources in {1, 3, 10}; isolates the planner overhead from engine execution cost"

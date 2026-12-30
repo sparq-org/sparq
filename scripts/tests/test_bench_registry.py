@@ -77,6 +77,15 @@ class RegistryRules(Folder):
         self.write(one__toml='[crate_exemptions]\ntwo = "Thin binding"\n')
         self.assertIn("the exemption of 'two' belongs in two.toml", self.errors())
 
+    def test_coverage_table_has_every_crate_with_its_suites_or_reason(self):
+        self.write(one__toml=ONE.replace("status", 'crates = ["a", "b"]\nstatus')
+                   + ONE.replace('"one"', '"one-old"').replace('"ok"', '"stale"\ncrates = ["c", "a"]'),
+                   d__toml='[crate_exemptions]\nd = "Thin binding"\n')
+        table = registry.coverage_table(registry.load_registry(self.dir), {"d", "c", "b", "a"})
+        self.assertEqual(table.splitlines()[2:], [
+            "| `a` | `one` |", "| `b` | `one` |", "| `c` | **nothing, and no reason** |",
+            "| `d` | Thin binding |"])
+
     def test_broken_file(self):
         self.write(one__toml=ONE, two__toml='[[benchmark]]\nid = "two\n')
         self.assertIn("two.toml: not valid TOML", self.errors())

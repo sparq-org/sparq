@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "inference-incremental"
+crates      = ["sparq-reason"]
 name        = "Incremental inference maintenance (insert/delete deltas)"
 category    = "inference"
 measures    = "per-delta insert/delete time (us/ms) vs full re-materialization, RDFS / OWL-RL CountingMono+Fixpoint / N3 WAC; full_rebuilds() == 0 invariant"

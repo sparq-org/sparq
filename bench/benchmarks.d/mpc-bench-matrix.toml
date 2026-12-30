@@ -10,6 +10,7 @@
 # reproducible, never a production claim).
 [[benchmark]]
 id          = "mpc-bench-matrix"
+crates      = ["sparq-mpc"]
 name        = "sparq-mpc (security-model × N × query-class) modelled-cost matrix"
 category    = "query"
 measures    = "Modelled bytes, rounds, multiplications and openings for sums, hidden equi-joins, shuffles, sorts and bounded paths. The sum and join include checked variants and modelled times per network profile. The table and JSON report the backend security descriptor for each operator."

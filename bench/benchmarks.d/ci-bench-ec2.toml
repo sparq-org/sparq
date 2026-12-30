@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "ci-bench-ec2"
+crates      = ["sparq-bench"]
 name        = "CI heavy benchmark on EC2 spot (cost-capped)"
 category    = "scaling"
 measures    = "same metric set as ci-bench at ~10x scale on real hardware (c7g.4xlarge, 16 vCPU)"

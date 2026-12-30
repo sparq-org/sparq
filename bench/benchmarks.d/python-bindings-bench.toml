@@ -1,6 +1,7 @@
 # sq-hmd7l.18 — Python bindings overhead comparison; implemented
 [[benchmark]]
 id          = "python-bindings-bench"
+crates      = ["sparq-py"]
 name        = "Python binding overhead (sparq-py vs pyoxigraph vs rdflib)"
 category    = "serve"
 measures    = "Python-API round-trip time (load + warm min-of-K query, every cell materialised) on the SP2Bench tiny tier; row-count agreement gate across all engines + sparq-cli BEFORE any timing row; binding overhead = sparq-py whole-call - sparq-cli engine-internal (materialize mode, matched python-release codegen); floor (len/ASK/0-row/LIMIT-1 calls) + slope (per-row materialisation) isolate the boundary cost across bindings"
@@ -11,4 +12,4 @@ quiet_box_sensitive = true
 pinning     = "sp2b generator pinned by tarball sha256 + deterministic at -t; engine versions recorded in every results JSON at run time (first gather: pyoxigraph 0.5.9, rdflib 7.6.0)"
 records_to  = "bench/competitor-results/python-bindings-*-<UTC>.json (git-ignored)"
 featured    = false
-status      = "active"  # first-read record: research/gap-python-binding-2026-07.md
+status      = "ok"  # first-read record: research/gap-python-binding-2026-07.md

@@ -3,6 +3,7 @@
 # latency-axis STRUCTURE gate (per-commit) + an IR-quality BEIR axis (gather-only, not yet wired).
 [[benchmark]]
 id          = "text-index-bench"
+crates      = ["sparq-text"]
 name        = "Full-text search — synthetic BM25 corpus (text:matches/phrase/near)"
 category    = "query"
 measures    = "per-workload query latency (us) for and_terms/or_terms/prefix4/phrase/near_slop2 over a synthetic BM25 index, plus the advisory index build time. run.sh carries a HARD self-asserting gate: each workload's TOTAL hit count (summed over a FIXED 200-query set, drawn from an independent seed) AND the integer index bytes-per-doc are asserted vs expected.tsv (deterministic at the pinned corpus; exit 1 on drift). The bytes-per-doc additionally has a mode:auto ratchet (fts_bytes_per_doc in bench/perf-baseline.json). Timing is ADVISORY (mode:noise, trend-only)"

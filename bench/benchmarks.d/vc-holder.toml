@@ -1,5 +1,6 @@
 [[benchmark]]
 id = "vc-holder"
+crates = ["sparq-zk-exact", "sparq-zkrdf", "sparq-vc", "sparq-zk"]
 name = "Standard benchmarks as per-holder credentials (LUBM, WatDiv) across the proof methods"
 category = "zk"
 measures = "per query and credential set: each proof method's admission or refusal reason; when timed, issuer, holder and verifier time and presentation bytes, circuit proving and verification, and plain-engine baselines over the same data and over the whole dataset"

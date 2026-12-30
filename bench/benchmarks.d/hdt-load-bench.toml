@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "hdt-load-bench"
+crates      = ["sparq-hdt"]
 name        = "sparq-hdt load throughput (HDT vs gzipped N-Triples)"
 category    = "ingest"
 measures    = "load wall-clock: HDT archive vs gzipped N-Triples on ~1M synthetic triples"

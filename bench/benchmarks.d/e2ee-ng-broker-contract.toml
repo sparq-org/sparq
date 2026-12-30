@@ -1,5 +1,6 @@
 [[benchmark]]
 id = "e2ee-ng-broker-contract"
+crates = ["sparq-e2ee-ng", "sparq-e2ee-ng-broker"]
 name = "E2EE-NG broker protocol contract"
 category = "conformance"
 measures = "protocol encoding, admission, limits, convergence and persistence correctness"

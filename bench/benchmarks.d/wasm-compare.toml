@@ -1,6 +1,7 @@
 # sq-hmd7l.17 — browser/WASM comparison
 [[benchmark]]
 id          = "wasm-compare"
+crates      = ["sparq-wasm"]
 name        = "Browser/WASM comparison (bundle bytes + in-browser latency vs @oxigraph/oxigraph)"
 category    = "scaling"
 measures    = "WASM bundle bytes (deterministic, load-robust) vs @oxigraph/oxigraph npm WASM + N3.js+quadstore stack; in-browser query latency (quiet-box advisory); result-count oracle"

@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "u64-valueids"
+crates      = ["sparq-engine", "sparq-core"]
 name        = "Inline value-id / dict-resolve cost probe (literals)"
 category    = "query"
 measures    = "FILTER/BIND/GROUP-BY/ORDER-BY latency split by value path: inline int vs dict+numerics-cache (big int/decimal) vs dict-materialized (dateTime)"

@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "inference-eye-comparison"
+crates      = ["sparq-reason"]
 name        = "sparq-reason vs EYE — N3 forward closure"
 category    = "inference"
 measures    = "wall seconds parse->closure->serialize; sparq min-of-3, EYE min-of-3/single; closure-size correctness cross-check"

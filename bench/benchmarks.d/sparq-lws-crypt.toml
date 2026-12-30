@@ -1,0 +1,14 @@
+[[benchmark]]
+id          = "sparq-lws-crypt"
+crates      = ["sparq-lws-crypt"]
+name        = "LWS encryption: seal and open a blob, wrap a pod key"
+category    = "serve"
+measures    = "min-of-20 microseconds to seal and to open one blob of 1 KiB, 64 KiB and 4 MiB (AES-256-GCM envelope), and to generate and unwrap a data key with the local key provider; an envelope under another name must be refused"
+invoke      = "cargo run -p sparq-lws-crypt --release --example bench_crypt"
+source      = "crates/sparq-lws-crypt/examples/bench_crypt.rs"
+dataset     = "constant bytes, generated in-process"
+quiet_box_sensitive = true
+pinning     = "sizes fixed in the source"
+records_to  = "stdout (metric_us lines); not a committed regression number"
+featured    = false
+status      = "ok"

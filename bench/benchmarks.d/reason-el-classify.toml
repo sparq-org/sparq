@@ -8,6 +8,7 @@
 # trend-only. Hermetic: the TBox is generated in-process (pure function of DEPTH, no dataset).
 [[benchmark]]
 id          = "reason-el-classify"
+crates      = ["sparq-reason-el"]
 name        = "sparq-reason-el — OWL 2 EL classification (chain + CR4 existential traversal)"
 category    = "inference"
 measures    = "classification wall time over a DEPTH-parameterised in-process TBox, for two workloads: `chain` (a DEPTH-deep rdfs:subClassOf chain — complete transitive lattice, closed form derived_subsumptions = DEPTH·(DEPTH+1)/2) and `cr4` (a DEPTH-long ∃r.-successor chain with `∃r.B ⊑ B` back-propagation — closed form A_i⊑B_derivations = DEPTH+1, the existential-traversal closure OWL 2 RL silently cannot derive). The example carries a SELF-ASSERTING closure-size gate: both closed forms are asserted in-process (deterministic) so an EL classifier regression — incl. silent under-derivation — fails LOUDLY"

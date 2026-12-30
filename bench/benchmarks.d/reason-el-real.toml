@@ -1,6 +1,7 @@
 # sq-hmd7l.8 — EL classification vs ELK on real ontologies
 [[benchmark]]
 id          = "reason-el-real"
+crates      = ["sparq-reason-el"]
 name        = "OWL 2 EL classification on real ontologies (GO / OpenGALEN) vs ELK"
 category    = "inference"
 measures    = "EL classification wall time + subsumption count on the Gene Ontology (GO) and OpenGALEN ontologies vs ELK; subsumption-count oracle before timing"

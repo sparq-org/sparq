@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "compress-bench"
+crates      = ["sparq-parse"]
 name        = "Compressed result-serialization (D4)"
 category    = "compression"
 measures    = "gzip/zstd ratio + serial-vs-rayon walls, zstd dictionaries, end-to-end serialize+compress, paced-replay TTFB proxy (big); point-query response sizes (small); reference-decoder artifacts"

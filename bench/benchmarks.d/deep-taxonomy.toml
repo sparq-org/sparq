@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "deep-taxonomy"
+crates      = ["sparq-reason"]
 name        = "Deep Taxonomy (DeepTaxonomy) — rule-heavy N3 forward-closure reasoning"
 category    = "inference"
 measures    = "per depth tier (default dt1k+dt10k per-commit; dt100k EC2/nightly): N3 forward-closure time (deeptax_d<DEPTH>_closure_s), a class-membership query over the closure (deeptax_d<DEPTH>_query_us), and the materialized closure triple-count (deeptax_d<DEPTH>_closure_triples). run.sh carries a SELF-ASSERTING closure-size gate: closure_triples (= 2·depth+1) AND query rows (= depth+1) are asserted vs expected.tsv (deterministic) so a sparq-reason regression fails LOUDLY. This is the canonical workload where naive forward chaining blows up O(N^2) and semi-naive + indexing is linear"

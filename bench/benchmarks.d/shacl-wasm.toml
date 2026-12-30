@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "shacl-wasm"
+crates      = ["sparq-shacl-wasm"]
 name        = "Browser SHACL same-runtime comparison — sparq-shacl-wasm vs rdf-validate-shacl"
 category    = "query"
 measures    = "per-workload violations/conforms agreement before end-to-end microsecond timing for both engines in one Node process; peer validate-only timing; deterministic wasm/js artifact and gzip-9 byte sizes per toolchain"

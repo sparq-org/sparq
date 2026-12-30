@@ -2,6 +2,7 @@
 # sq-hmd7l.10 — harness implemented: sparq-side ORE example + same-box wrapper.
 [[benchmark]]
 id          = "reason-dl-ore"
+crates      = ["sparq-reason-dl"]
 name        = "OWL DL tableau harness (ORE corpora) + HermiT / Openllet columns"
 category    = "inference"
 measures    = "OWL DL CONSISTENCY verdict + END-TO-END consistency wall time (one comparable boundary: a full CLI process per engine per ontology, process start → exit, wrapper-clocked — engine startup and ontology load/parse inside EVERY engine's timing; sparq's internal extract/check phases recorded as breakdown only, asserted <= process wall) on ORE (OWL Reasoner Evaluation) corpus ontologies vs HermiT / Openllet, plus EL/QL/RL profile-membership rows; verdict oracle BEFORE timing (no timing row without verdict agreement; a disagreement is a correctness finding — timings nulled + bug bead). HONEST SCOPE: sparq-reason-dl is a scoped ALCH tableau, not full OWL 2 DL — out-of-fragment ontologies record an unknown(out-of-fragment) abstention, never a verdict or timing"
@@ -12,4 +13,4 @@ quiet_box_sensitive = true
 pinning     = "smoke verdicts + EL/QL/RL memberships pinned as assertions in examples/ore_bench.rs; ORE corpus file sha256 + HermiT/Openllet jar versions recorded in the envelope at gather time (prefer Openllet, Apache-2.0, for publishable numbers — HermiT is LGPL-3.0)"
 records_to  = "OUT_DIR envelopes, default /tmp/reason-dl-same-box-results/reason-dl-<ont>-<UTC>.json (git-ignored); research/gap-reason-dl-2026-07.md (methodology; NON-canonical)"
 featured    = false  # harness implemented (sq-hmd7l.10); canonical quiet-box numbers still pending
-status      = "implemented"
+status      = "ok"

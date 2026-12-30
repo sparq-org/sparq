@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "memtier-spikes"
+crates      = ["sparq-core"]
 name        = "Memory-tiering research spikes"
 category    = "serve"
 measures    = "query battery latency + RSS + per-file page-cache residency (mincore); 6-perm vs 3-perm (--features compact); atomic-swap cost; madvise effects; mix/rebuild costs"

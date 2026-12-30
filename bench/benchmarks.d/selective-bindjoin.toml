@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "selective-bindjoin"
+crates      = ["sparq-engine"]
 name        = "Selective (index-nested-loop / bind) join"
 category    = "query"
 measures    = "count + materialize latency, bind-join vs merge-join; intermediate peak memory; vs Oxigraph correctness"

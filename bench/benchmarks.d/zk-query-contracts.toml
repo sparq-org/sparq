@@ -1,5 +1,6 @@
 [[benchmark]]
 id = "zk-query-contracts"
+crates = ["sparq-zk-query"]
 name = "Query method compiler contracts"
 category = "zk"
 measures = "canonical plan identity and named admission refusals"

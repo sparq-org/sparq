@@ -1,0 +1,2 @@
+[crate_exemptions]
+sparq-e2ee-sync = "Moves data between sparq-e2ee-ng and sparq-crdt; its own time is the network"

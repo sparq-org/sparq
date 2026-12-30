@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "lws-core-readpath"
+crates      = ["sparq-lws-core"]
 name        = "lws-core read-response allocation-path harness"
 category    = "query"
 measures    = "deterministic before/after heap allocation-or-reallocation operation counts and saved/percent-fewer delta after byte-identical header-set assertion"

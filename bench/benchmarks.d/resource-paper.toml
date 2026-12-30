@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "resource-paper"
+crates      = ["sparq-server"]
 name        = "Resource paper HTTP comparison"
 category    = "query"
 measures    = "Full-response latency, answer agreement, time to first successful probe and peak memory"

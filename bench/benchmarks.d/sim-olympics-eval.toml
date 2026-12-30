@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "sim-olympics-eval"
+crates      = ["sparq-sim"]
 name        = "sparq-sim entity-similarity accuracy + latency"
 category    = "query"
 measures    = "AUC (same-class vs cross-class pairs), precision@10, most_similar(k=10) latency (mean/p50/p95/max); type triples excluded (leakage rule)"

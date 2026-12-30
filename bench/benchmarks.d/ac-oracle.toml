@@ -5,6 +5,7 @@
 # of the system under test, so this suite is CORRECTNESS (a fail-closed pass/fail), not perf.
 [[benchmark]]
 id          = "ac-oracle"
+crates      = ["sparq-acbench"]
 name        = "Access-controlled-query benchmark oracle (WAC/ACP/ODRL, sparq-acbench)"
 category    = "inference"
 measures    = "W1 decision / W2 result-set / W3 ACL-write-churn agreement between each generator's by-construction expected output and the shared procedural oracle (fail-closed pass/fail per lane); NOT a perf claim — the driver's indicative per-lane wall-clock is advisory + non-canonical"

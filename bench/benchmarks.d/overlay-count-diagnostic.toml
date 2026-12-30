@@ -1,6 +1,7 @@
 # Bounded local diagnostic for deletion projection caching (#4246).
 [[benchmark]]
 id = "overlay-count-diagnostic"
+crates = ["sparq-core"]
 name = "Overlay bound-range counting, cold and warm"
 category = "query"
 measures = "whole SELECT and bound scan latency, requested allocations, store heap, cumulative process RSS"

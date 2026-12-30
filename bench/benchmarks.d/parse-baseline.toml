@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "parse-baseline"
+crates      = ["sparq-parse", "sparq-core"]
 name        = "Custom-parsers BASELINE harness (NT/TTL/compressed)"
 category    = "parse"
 measures    = "MB/s over decompressed bytes: memscan ceiling, oxttl parse-only/parse+intern/full Graph, incumbent NT parser serial+all-cores, gzip/zstd decode-only, streaming-vs-two-stage; median of 3 wall"

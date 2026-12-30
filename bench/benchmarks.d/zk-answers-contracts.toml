@@ -1,5 +1,6 @@
 [[benchmark]]
 id = "zk-answers-contracts"
+crates = ["sparq-query-protocol", "sparq-zk-exact", "sparq-zkrdf"]
 name = "SPARQL answer method contracts"
 category = "zk"
 measures = "method agreement, issuer verification and named refusals"

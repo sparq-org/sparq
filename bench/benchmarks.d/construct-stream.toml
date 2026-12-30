@@ -1,6 +1,7 @@
 # sq-0kq6k — streamed-vs-buffered CONSTRUCT/DESCRIBE response measurement
 [[benchmark]]
 id          = "construct-stream"
+crates      = ["sparq-server"]
 name        = "Streamed vs buffered CONSTRUCT/DESCRIBE response bodies (sparq-server, self-differential)"
 category    = "serve"
 measures    = "time-to-first-byte and peak process RSS (VmHWM) for a large CONSTRUCT, streamed (GET, chunked body) vs buffered (HEAD, whole document rendered to one String — the pre-sq-0kq6k code path, used as the control so no feature flag or second binary is needed); one server process per arm because VmHWM is monotonic; HARD agreement gate BEFORE timing (streamed body length == the Content-Length the buffered HEAD advertises, and the N-Triples body carries the exact expected triple count), plus a corrupt-the-body non-vacuity self-check"

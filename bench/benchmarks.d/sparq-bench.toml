@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "sparq-bench-compare"
+crates      = ["sparq-engine", "sparq-core", "sparq-bench"]
 name        = "sparq vs Oxigraph differential + perf"
 category    = "query"
 measures    = "load time, per-query min-of-K warm latency, peak RSS (MiB); solution-count agreement"
@@ -13,6 +14,7 @@ status      = "ok"
 
 [[benchmark]]
 id          = "sparq-bench-fuzz"
+crates      = ["sparq-engine", "sparq-core", "sparq-bench"]
 name        = "Differential fuzzer vs Oxigraph"
 category    = "query"
 measures    = "correctness only: sparq query().len() == Oxigraph count AND == sparq count(), over N random (graph,query) cases; mismatch prints deterministic repro"
@@ -26,6 +28,7 @@ status      = "ok"
 
 [[benchmark]]
 id          = "sparq-bench-diff"
+crates      = ["sparq-engine", "sparq-core", "sparq-bench"]
 name        = "Single hand-crafted differential probe"
 category    = "query"
 measures    = "correctness: sparq query/count vs Oxigraph count on ONE (data,query); exit 1 on mismatch"

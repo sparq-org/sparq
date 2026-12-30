@@ -1,0 +1,17 @@
+[[benchmark]]
+id          = "wasm-tierb-size"
+crates      = ["sparq-rsp-wasm", "sparq-text-wasm", "sparq-fedplan-wasm", "sparq-fedclient-wasm",
+               "sparq-prov-wasm", "sparq-forms-wasm", "sparq-geo-wasm", "sparq-vectors-wasm",
+               "sparq-reason-wasm", "sparq-shacl-wasm", "sparq-policy-wasm", "sparq-dl-wasm",
+               "sparq-lws-wasm"]
+name        = "Size of the browser bundles beside the main one"
+category    = "compression"
+measures    = "bytes, gzip bytes and SHA-256 of each .wasm file as it is shipped; a bundle that was not built is listed as missing"
+invoke      = "for b in rsp text fedplan fedclient prov forms geo vectors reason policy dl lws; do python3 scripts/wasm_bundle.py build $b; done; node bench/wasm-tierb-size/size.mjs   # bench/shacl-wasm/run.sh builds sparq-shacl-wasm"
+source      = "bench/wasm-tierb-size/size.mjs, scripts/wasm_bundle.py"
+dataset     = "none"
+quiet_box_sensitive = false
+pinning     = "Cargo.lock, rust-toolchain.toml and the wasm-pack and wasm-opt versions that the output names"
+records_to  = "the file named as argument, else bench/wasm-tierb-size/envelope.json (do not commit it)"
+featured    = false
+status      = "ok"

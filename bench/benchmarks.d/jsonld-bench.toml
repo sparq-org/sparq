@@ -1,6 +1,7 @@
 # sq-hmd7l.15 — JSON-LD comparison (implemented; was a sq-hmd7l.1 stub)
 [[benchmark]]
 id          = "jsonld-bench"
+crates      = ["sparq-jsonld"]
 name        = "JSON-LD conformance + throughput (vs jsonld.js / titanium-json-ld)"
 category    = "conformance"
 measures    = "(a) W3C JSON-LD 1.1 conformance pass-rate table: sparq's MEASURED lane counts (expand/flatten/toRdf/fromRdf + the round-trip-oracle compact/frame — NOT 1:1 comparable, caveat pinned) vs the peers' PUBLISHED results, provenance-pinned in bench/jsonld/conformance-peers.json (never estimated). (b) expand/flatten/compact/tordf docs-per-s + MB/s on vendored WebDataCommons-shaped + context-heavy fixtures. INVARIANT: no throughput row without output-equality agreement (expand deep-equality via the conformance json_ld_equal comparator; flatten/tordf canonical-dataset equality; compact round-trip losslessness); failures are recorded exclusions. run.sh --smoke is HARD self-asserting (vendored jsonld.js-generated expectations + expected.tsv anchors + a NEGATIVE comparator self-test; exit 1 on drift); all timing ADVISORY"

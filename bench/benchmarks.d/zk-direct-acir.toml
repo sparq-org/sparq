@@ -1,5 +1,6 @@
 [[benchmark]]
 id = "zk-direct-acir"
+crates = ["sparq-zk-acir"]
 name = "Direct ACIR and Noir query proofs"
 category = "zk"
 measures = "paired proof lifecycle, byte sizes, opcode mix and circuit sizes"

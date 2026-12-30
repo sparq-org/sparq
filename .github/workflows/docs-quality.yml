@@ -185,6 +185,9 @@ jobs:
           # needs: docs site
           node --test site/test/repo-links.test.mjs
 
+          # needs: bench/wasm-tierb-size/**
+          node bench/wasm-tierb-size/size.test.mjs
+
           # THE CRATE TREE: what is measured and what ci-fast selects follow the workspace.
           # needs: tools crates/** bench/coverage-floor.json
           python3 scripts/tests/test_coverage_shards.py
@@ -288,6 +291,7 @@ jobs:
           # needs: tools bench/** book/** crates/** skills/** vendor/** zk/**
           python3 scripts/tests/test_gates.py
           python3 scripts/tests/test_bench_registry.py
+          python3 scripts/tests/test_python_rdf_adapter.py
           python3 scripts/tests/test_check_new_bench_registered.py
           python3 scripts/tests/test_ratchet.py
           python3 scripts/tests/test_yaml_seam.py

@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "wasm-runtime"
+crates      = ["sparq-wasm"]
 name        = "WebAssembly load and query under Node"
 category    = "query"
 measures    = "wasm_load_<format>_ns_per_triple for N-Triples and Turtle, wasm_query_<shape>_us for a three-pattern star and an age filter"

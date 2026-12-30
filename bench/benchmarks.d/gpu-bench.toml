@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "gpu-bench"
+crates      = ["sparq-gpu"]
 name        = "CPU vs GPU hot-path kernels (T24d experiment)"
 category    = "query"
 measures    = "best-of-N interleaved latency: cpu1 / cpuN / gpu-resident / gpu-e2e per kernel x column size (1M/10M/100M); host->device transfer charged honestly; checksums asserted equal"

@@ -4,6 +4,7 @@
 # verdict; the A/B numbers + analysis are PR #1108 (bench/fo-km/{RESULTS.md,analyze.py}).
 [[benchmark]]
 id          = "fo-km"
+crates      = ["sparq-kb"]
 name        = "Foundational-ontology KM-task A/B (Metric 1) over the PKG"
 category    = "inference"
 measures    = "per-arm agent KM-task accuracy (gold count/keys per task) + token cost across no-FO / gUFO / DOLCE-DUL / schema.org overlays; each FO-typed query answered under owl-rl closure of the overlay's rdfs:subClassOf axioms, the no-FO arm cannot answer (the FO-win construction). NOT a perf claim — the closure-build CPU/wall cost is non-canonical and never charged as a token cost"

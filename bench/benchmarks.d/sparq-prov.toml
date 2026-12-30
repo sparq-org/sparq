@@ -1,0 +1,14 @@
+[[benchmark]]
+id          = "sparq-prov"
+crates      = ["sparq-prov"]
+name        = "Lineage records for CONSTRUCT and updates"
+category    = "query"
+measures    = "min-of-5 microseconds for a CONSTRUCT and for an INSERT WHERE, each without and with its PROV-O lineage, and for writing the record; the number of derived triples is checked"
+invoke      = "cargo run -p sparq-prov --release --example bench_prov -- 20000"
+source      = "crates/sparq-prov/examples/bench_prov.rs"
+dataset     = "one age per person, generated in-process; args = [people=20000]"
+quiet_box_sensitive = true
+pinning     = "generator deterministic; pin the number of people"
+records_to  = "stdout (metric_us lines); not a committed regression number"
+featured    = false
+status      = "ok"

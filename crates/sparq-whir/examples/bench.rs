@@ -2,7 +2,10 @@
 //!
 //! ```text
 //! cargo run --release -p sparq-whir --example bench -- <circuit.bin> [num_public]
+//! cargo run --release -p sparq-whir --example bench -- <constraints>
 //! ```
+//!
+//! With a number, the circuit is a chain of that many squarings with a public result.
 //!
 //! The file holds, ark-serialize compressed: `u64 num_variables`, then
 //! `Vec<Vec<Vec<(Fr, usize)>>>` = `[A, B, C]` as row-major sparse rows of
@@ -29,16 +32,39 @@ fn env<T: std::str::FromStr>(name: &str) -> Option<T> {
     std::env::var(name).ok().and_then(|v| v.parse().ok())
 }
 
+/// `z = [1, y, x, x², x⁴, …]`, where `y` closes the chain, with one row per squaring.
+fn squarings(constraints: usize) -> (usize, Vec<Rows>, Vec<Fr>) {
+    let one = Fr::from(1u64);
+    let mut z = vec![one, one, Fr::from(3u64)];
+    let mut factors = Rows::new();
+    let mut products = Rows::new();
+    for i in 0..constraints {
+        let (from, square) = (2 + i, z[2 + i] * z[2 + i]);
+        factors.push(vec![(one, from)]);
+        if i + 1 == constraints {
+            z[1] = square;
+            products.push(vec![(one, 1)]);
+        } else {
+            z.push(square);
+            products.push(vec![(one, from + 1)]);
+        }
+    }
+    (z.len(), vec![factors.clone(), factors, products], z)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let path = args
         .next()
-        .ok_or("usage: bench <circuit.bin> [num_public]")?;
+        .ok_or("usage: bench <circuit.bin> [num_public] | bench <constraints>")?;
     let num_public: usize = args.next().map(|s| s.parse()).transpose()?.unwrap_or(1);
-    let bytes = std::fs::read(path)?;
-    let mut reader = &bytes[..];
     let raw = std::env::var_os("RAW").is_some();
-    let (num_variables, matrices, z) = if raw {
+    let generated = path.parse().ok();
+    let bytes = if generated.is_some() { Vec::new() } else { std::fs::read(path)? };
+    let mut reader = &bytes[..];
+    let (num_variables, matrices, z) = if let Some(constraints) = generated {
+        squarings(constraints)
+    } else if raw {
         let n = usize::try_from(u64::deserialize_uncompressed_unchecked(&mut reader)?)?;
         let matrices: Vec<Rows> = Vec::deserialize_uncompressed_unchecked(&mut reader)?;
         let mut rng = ark_std::test_rng();

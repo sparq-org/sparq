@@ -359,7 +359,7 @@ def run_slope(eng, args):
 
 def check_agreement(docs, cli_doc=None):
     """Return (ok, table_rows). docs: list of adapter workload JSONs.
-    Row counts must agree per query across all docs (and cli_doc if given)."""
+    Every engine (and cli_doc if given) must have run every query, with the same rows."""
     ok = True
     by_engine = {d["engine"]: {q["name"]: q for q in d["results"]["queries"]} for d in docs}
     cli_by_name = {}
@@ -371,22 +371,24 @@ def check_agreement(docs, cli_doc=None):
             else:
                 cli_by_name[q["name"]] = q
     names = sorted({n for qs in by_engine.values() for n in qs})
+    if not names:
+        ok = False
+        print("DISAGREE: no engine ran a query", file=sys.stderr)
     table = []
     for name in names:
-        counts = {e: qs[name]["rows"] for e, qs in by_engine.items() if name in qs}
-        if name in cli_by_name:
-            counts["sparq-cli"] = cli_by_name[name]["rows"]
+        counts = {e: qs.get(name, {}).get("rows", "not run") for e, qs in by_engine.items()}
+        if cli_doc is not None:
+            counts["sparq-cli"] = cli_by_name.get(name, {}).get("rows", "not run")
         if len(set(counts.values())) != 1:
             ok = False
             print(f"DISAGREE {name}: row counts {counts}", file=sys.stderr)
             continue
         row = {"name": name, "rows": next(iter(counts.values()))}
         for e, qs in by_engine.items():
-            if name in qs:
-                row[e + "_us"] = qs[name]["min_us"]
-        if name in cli_by_name:
+            row[e + "_us"] = qs[name]["min_us"]
+        if cli_doc is not None:
             row["cli_engine_us"] = cli_by_name[name]["min_micros"]
-            if "sparq" in by_engine and name in by_engine["sparq"]:
+            if "sparq" in by_engine:
                 row["sparq_binding_overhead_us"] = (
                     by_engine["sparq"][name]["min_us"] - cli_by_name[name]["min_micros"]
                 )

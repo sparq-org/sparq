@@ -5,6 +5,7 @@
 # unguarded query-eval latency, fail-closed on any correctness disagreement while timing.
 [[benchmark]]
 id          = "ac-odrl-overhead"
+crates      = ["sparq-policy", "sparq-solid"]
 name        = "ODRL-gated vs unguarded query-eval overhead (query_as vs plain engine)"
 category    = "inference"
 measures    = "lane A: bridge materialization cost sweep (policy kind × count: permission / permission+prohibition / conditional-recipient / counted); lane B: steady-state per-query latency of PodStore::query_as over an ODRL-materialized <urn:sparq:auth> vs the SAME query unguarded via sparq_engine::query on a data-only twin (permitted subset physically = whole store; result-set EQUALITY asserted per query + stranger anti-vacuity probe, both fail-closed); lane C: refresh_odrl_grants no-op + revocation churn vs ledger size (retraction asserted). U1-U4 acbench resource universes at >=2 scale factors, min+mean of K reps"

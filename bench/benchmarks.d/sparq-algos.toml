@@ -1,6 +1,7 @@
 # sq-mqvm (epic sq-3183): the opt-in sparq-algos graph-analytics surface.
 [[benchmark]]
 id          = "sparq-algos"
+crates      = ["sparq-algos"]
 name        = "Graph analytics (PageRank / centrality / community) throughput"
 category    = "scaling"
 measures    = "min-of-3 microseconds for NodeGraph build, PageRank, degree centrality, weakly-connected components, and label propagation over a generated graph (metric_us lines)"

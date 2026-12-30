@@ -6,6 +6,7 @@
 # verified, NO privacy/soundness claim (sq-qhy4 pending).
 [[benchmark]]
 id          = "trust-graph-closure"
+crates      = ["sparq-trust"]
 name        = "Certification-edge closure overhead + strict-additivity envelope (cert-graph)"
 category    = "inference"
 measures    = "LOAD-BEARING: strict-additivity envelope — zero (surviving) certifications => derive_effective_rules output byte-EQUAL to the input direct_rules (zero-certs / depth_bound=0 / all-edges-rejected lanes, fail-closed); PLUS min-of-K closure wall time over (anchors x certifications x scope kind: any/narrow/broaden/forged) with a per-edge amortised column, every timed cell correctness-gated (expected admitted count + verbatim anchors prefix) before timing"

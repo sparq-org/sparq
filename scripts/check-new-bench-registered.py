@@ -65,17 +65,16 @@ import os
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 if __spec__ and __spec__.parent:
     from .lib.bench_registry import (
-        REGISTRY, RegistryError, load_registry, package_info, registered_crates, suite_ids_at)
+        REGISTRY, RegistryError, load_registry, registered_crates, suite_ids_at, workspace_packages)
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
         from lib.bench_registry import (
-            REGISTRY, RegistryError, load_registry, package_info, registered_crates, suite_ids_at)
+            REGISTRY, RegistryError, load_registry, registered_crates, suite_ids_at, workspace_packages)
     finally:
         sys.path.pop(0)
 
@@ -208,14 +207,9 @@ def _read(path: Path) -> str:
 
 def crate_coverage(root: Path, registry: dict) -> list[str]:
     """Check explicit ownership in both directions, independent of the diff."""
-    workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
-    paths = {p for pattern in workspace["members"] for p in root.glob(pattern)}
-    for pattern in workspace.get("exclude", []):
-        paths.difference_update(root.glob(pattern))
-    members = dict(package_info(p / "Cargo.toml", root) for p in paths)
-    published = {name for name, publish in members.items() if publish}
-    covered, errors = registered_crates(registry, set(members))
-    for name in sorted(published - covered):
+    members = workspace_packages(root)
+    covered, errors = registered_crates(registry, members)
+    for name in sorted(members - covered):
         errors.append(f"{name} needs a benchmark with status ok or a reason in [crate_exemptions]")
     return errors
 
@@ -464,7 +458,7 @@ def main(argv: list[str] | None = None) -> int:
     coverage_errors = crate_coverage(REPO_ROOT, registry)
     if not violations and not coverage_errors:
         print(
-            "G3 new-bench->registry+dashboard: PASS — suites registered and published crates covered."
+            "G3 new-bench->registry+dashboard: PASS — suites registered and every crate covered."
         )
         return 0
 

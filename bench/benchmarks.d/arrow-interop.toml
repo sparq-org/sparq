@@ -1,6 +1,7 @@
 # sq-vwnzh — correctness-gated Arrow/tabular export interop panel.
 [[benchmark]]
 id          = "arrow-interop"
+crates      = ["sparq-arrow"]
 name        = "Arrow/tabular SELECT result export interop — sparq-arrow vs pyoxigraph"
 category    = "query"
 measures    = "exact serialized solution-multiset equality before advisory export latency"
@@ -10,5 +11,5 @@ dataset     = "pinned synthetic Turtle fixture with two fixed SELECT workloads"
 quiet_box_sensitive = true
 pinning     = "fixture.ttl + select-all.rq + select-group.rq + expected.tsv committed oracle"
 records_to  = "stdout JSON or --json-out; loose/in-process scope is machine-labelled"
-status      = "implemented"
+status      = "ok"
 featured    = false

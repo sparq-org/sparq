@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "zk-trace-overhead"
+crates      = ["sparq-engine"]
 name        = "zk-trace per-operator capture overhead criterion bench"
 category    = "zk"
 measures    = "traced (recorder armed+drained) vs untraced latency + overhead ratio, per plan shape (bgp star/chain/triangle, filter, optional, union, distinct, count)"

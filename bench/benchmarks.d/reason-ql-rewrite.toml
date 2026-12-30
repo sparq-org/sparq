@@ -10,6 +10,7 @@
 # to a conformance floor; the bench engages the off-by-default `experimental` feature.
 [[benchmark]]
 id          = "reason-ql-rewrite"
+crates      = ["sparq-reason-ql"]
 name        = "sparq-reason-ql — OWL 2 QL PerfectRef query rewriting (subClassOf + subPropertyOf chains)"
 category    = "inference"
 measures    = "PerfectRef rewrite wall time over a DEPTH-parameterised in-process DL-Lite_R TBox, for two workloads: `subclass` (a DEPTH-deep rdfs:subClassOf chain `C0 ⊑ … ⊑ C_DEPTH` with query `?x rdf:type C_DEPTH`) and `subproperty` (a DEPTH-deep rdfs:subPropertyOf chain `P0 ⊑ … ⊑ P_DEPTH` with query `?x P_DEPTH ?y`). Each has the CLOSED-FORM UCQ size `report.disjuncts = DEPTH + 1` (the original CQ + one backward rewrite per ancestor). The example carries a SELF-ASSERTING gate: both closed forms are asserted in-process (deterministic), so a UCQ blow-up / dedup / non-termination regression — incl. a silent over-count — fails LOUDLY. The exact-linear UCQ size is the proof there is no hidden combinatorial blow-up in the rewrite/reduce fixpoint"

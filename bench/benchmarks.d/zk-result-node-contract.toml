@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "zk-result-node-contract"
+crates      = ["sparq-zk-result-wasm"]
 name        = "Successful-result Node contract — registry stub"
 category    = "zk"
 measures    = "Proof acceptance and verifier rejection controls; no timing claim"

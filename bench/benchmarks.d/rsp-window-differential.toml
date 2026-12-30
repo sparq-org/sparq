@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "rsp-window-differential"
+crates      = ["sparq-rsp"]
 name        = "RSP event-time window-content differential vs RSP4J/YASPER"
 category    = "query"
 measures    = "complete canonical solution multiset equality at every report timestamp against a pinned RSP4J/YASPER capture, plus advisory sparq-rsp emit latency per window; a mutation witness proves content differences are rejected"

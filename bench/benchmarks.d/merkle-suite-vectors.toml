@@ -1,5 +1,6 @@
 [[benchmark]]
 id = "merkle-suite-vectors"
+crates = ["sparq-merkle-suite"]
 name = "Merkle credential suite compatibility vectors"
 category = "zk"
 measures = "deterministic term, key, quad, leaf, root and message compatibility"

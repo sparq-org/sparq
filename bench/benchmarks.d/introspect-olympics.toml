@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "introspect-olympics"
+crates      = ["sparq-introspect"]
 name        = "sparq-introspect build + output measurement"
 category    = "query"
 measures    = "load time, Introspection::build time, to_json/to_text_summary time + sizes; olympics (+ optional 8M synthetic)"

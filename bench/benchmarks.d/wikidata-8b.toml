@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "wikidata-8b"
+crates      = ["sparq-core", "sparq-cli"]
 name        = "Wikidata full-truthy (~8-9.4B) low-resource external build"
 category    = "ingest"
 measures    = "external-memory build wall (8-17h), peak RSS, peak swap, on-disk index bytes, validation COUNT queries; the 'Wikidata on a 16GB box' claim"

@@ -2,6 +2,7 @@
 # design §3.3). Promotes the crate recall gate tests into a tracked recall-DEFICIT metric.
 [[benchmark]]
 id          = "vector-ann-bench"
+crates      = ["sparq-vectors"]
 name        = "Vector / ANN — recall@10 vs exact-kNN (HNSW / Vamana / PQ), as a deficit"
 category    = "query"
 measures    = "per-searcher recall@10 vs nearest_exact emitted as a DEFICIT (recall_deficit_milli = round((1-recall)*1000); design G4 — smaller-is-better, slots into mode:auto with zero perf-gate change), plus advisory per-query latency + HNSW build time. run.sh carries a HARD self-asserting gate: diskann/pq deficits are EXACT-gated vs expected.tsv (single-threaded fixed-seed builds => byte-deterministic) AND clear their floors; hnsw is FLOOR-gated only (instant-distance build is rayon-parallel => +/-1 deficit jitter, so exact equality would flake). The diskann/pq deficits additionally have a mode:auto ratchet (vectors_diskann_recall_at10 / vectors_pq_recall_at10 in bench/perf-baseline.json). Timing is ADVISORY (mode:noise, trend-only)"
