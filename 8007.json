@@ -1,15 +1,14 @@
 {
  "pr": 8007,
- "sha": "c767e111da5c7b565311e9c17fd3b559d7ce146f",
+ "sha": "a084f0a4527830ceedb74d52f0d1faeac1cd6bc8",
  "title": "fix(geo): read a GML surface as the union of all its patches",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
  "joined": "2026-12-30T01:50:56.693713+00:00",
- "hold_from": "2026-12-30T17:08:54.986077+00:00",
+ "hold_from": "2026-12-30T17:17:01.291505+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7966, which is before it: both change crates/sparq-geo/",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
