@@ -260,7 +260,7 @@ def _map_safe_match(path: str, map_entries: list[dict]) -> bool:
     at call time.) This is the CLASS layer reading the same map the closure layer
     already reads, so the two share one notion of "inert". It is FIRST-MATCH-WINS via
     `apply_ownership_map`, so an earlier `crates = [...]` entry wins and returns False
-    — e.g. `site/src/lib/zk-prover.ts` (attributed to sparq-zk-compose by sq-1s2.4)
+    — e.g. `site/src/data/zk-age-operand-enc.generated.json` (sparq-zk-compose reads it)
     stays engine while the rest of `site/**` is inert.
 
     FAIL-CLOSED on every uncertainty (design §2 — absence of proof means run):

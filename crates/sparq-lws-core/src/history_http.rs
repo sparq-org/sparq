@@ -27,6 +27,11 @@ pub(crate) trait Context: Sync {
     async fn read(&self, original: &str) -> ServerResult<Self::ReadGuard>;
     async fn move_to_trash(&self, path: &str, headers: &HeaderMap) -> ServerResult<Response>;
     async fn trash(&self, entry: &TrashEntry) -> ServerResult<bool>;
+    /// Whether a policy beside the access rules closes the content of `original` to this caller,
+    /// who may still list, restore and purge what it left in the trash.
+    fn barred(&self, _original: &str) -> bool {
+        false
+    }
     async fn purge(&self, entry: &TrashEntry) -> ServerResult<()>;
     async fn restore(&self, member: &str, target: &str, parent: &str) -> ServerResult<()>;
 }
@@ -396,6 +401,9 @@ pub(crate) async fn serve<C: Context>(
     if method != Method::GET && method != Method::HEAD {
         return Err(ServerError::MethodNotAllowed);
     }
+    if ctx.barred(&t.fields.original) {
+        return Err(ServerError::Forbidden);
+    }
     let up = crate::lws::resources::parent_of(&url, &base).ok_or(ServerError::NotFound)?;
     if member.ends_with('/') {
         let mut items = Vec::new();
@@ -521,7 +529,21 @@ impl<S: Store> Context for Solid<'_, S> {
                 self.token,
                 self.origin,
             )
-            .await
+            .await?;
+        match (self.barred(original), &self.token.web_id) {
+            (false, _) => Ok(()),
+            (true, Some(_)) => Err(ServerError::Forbidden),
+            (true, None) => Err(self.state.unauthenticated()),
+        }
+    }
+    /// The attached ODRL gate denies reading `original`. Its permit is not asked for: it opens
+    /// the document, not what the document said before.
+    #[cfg(all(feature = "odrl-authz", not(target_arch = "wasm32")))]
+    fn barred(&self, original: &str) -> bool {
+        let gate = self.state.odrl_gate.as_deref();
+        let read = crate::authz::AccessMode::Read;
+        let web_id = self.token.web_id.as_deref();
+        !crate::authz::odrl::compose(gate, original, web_id, read, true)
     }
     async fn move_to_trash(&self, path: &str, headers: &HeaderMap) -> ServerResult<Response> {
         crate::ldp::handler::delete_resource(
@@ -551,7 +573,8 @@ impl<S: Store> Context for Solid<'_, S> {
             .is_ok()
             || (entry.fields.deleter_could_read
                 && self.token.web_id.is_some()
-                && entry.fields.deleted_by == self.token.web_id))
+                && entry.fields.deleted_by == self.token.web_id
+                && !self.barred(&entry.fields.original)))
     }
     async fn purge(&self, entry: &TrashEntry) -> ServerResult<()> {
         let _change = self.state.writes.change().await;
@@ -895,6 +918,7 @@ mod tests {
                     trashed_at: std::time::SystemTime::UNIX_EPOCH,
                     deleted_by: Some(OWNER.into()),
                     deleter_could_read: true,
+                    rules: None,
                 },
             )
             .await

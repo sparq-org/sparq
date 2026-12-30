@@ -279,7 +279,19 @@ pub(crate) struct Shape {
     /// Registry issuers and the transparent hash-based proof system.
     pub pq: bool,
 }
+/// The circuit of a key that is already checked, and the size of its setup
+/// without the query text.
+type Registered<'a> = Option<(&'a Shape, usize)>;
+
 impl Shape {
+    fn setup_bytes(self, registered: Registered<'_>) -> Result<usize> {
+        match registered {
+            Some((shape, fixed)) if *shape == self => {
+                Ok(fixed + self.program.as_ref().map_or(0, |p| p.source.len()))
+            }
+            _ => crate::artifacts::setup_bytes(self),
+        }
+    }
     pub fn message_domain(&self) -> u64 {
         if self.pq {
             columns::registry::MESSAGE
@@ -398,7 +410,7 @@ impl Plan {
         slots: u8,
         max: u32,
         schema: u64,
-        request: Option<&Request>,
+        request: Option<(&Request, Registered<'_>)>,
         report: &mut ResourceReport,
     ) -> Result<Self> {
         report.profile(schema, slots)?;
@@ -412,24 +424,53 @@ impl Plan {
         // Preview has no minimum. On an actual request reject any cut
         // before preparing a constant SELECT. Lowering can still impose
         // additional selection requirements on an unsliced request.
-        if request.is_some_and(|r| r.min_credentials == 0) && parsed.sliced {
+        if request.is_some_and(|(r, _)| r.min_credentials == 0) && parsed.sliced {
             return Err(Error::InvalidRequest);
         }
         if let Ok(plan) = Self::age_query(parsed.query()) {
             return Ok(plan);
         }
-        Ok(Self {
-            program: Some(Arc::new(Program::compile_parsed(
-                parsed,
-                slots,
-                max,
-                schema,
-                request.is_some_and(Request::is_pq),
-                report,
-            )?)),
+        let of = |program| Self {
+            program: Some(Arc::new(program)),
             cutoff: 10101,
             view: View::Default,
-        })
+        };
+        let pq = request.is_some_and(|(r, _)| r.is_pq());
+        let mut retry = report.clone();
+        let ordinary = Program::compile_parsed(parsed, slots, max, schema, pq, report).map(of);
+        // Read few rows of page 0 only if every lowering that reads it whole
+        // is refused, by its analysis or by the size of its setup.
+        if pq || matches!(&ordinary, Ok(Self { program: Some(p), .. }) if !p.reads_whole()) {
+            return ordinary;
+        }
+        let Ok(few) = Program::compile_compact(text, slots, max, schema, &mut retry).map(of) else {
+            return ordinary;
+        };
+        let shape = |plan: &Self| match request {
+            Some((request, _)) => request.shape_for(plan),
+            None => Shape {
+                program: plan.program.clone(),
+                slots,
+                schema,
+                ..Shape::BASE
+            },
+        };
+        let registered = request.and_then(|(_, registered)| registered);
+        let fits = |shape: Shape| {
+            let bytes = shape.setup_bytes(registered);
+            bytes.is_ok_and(|bytes| bytes <= crate::artifacts::MAX_ARTIFACT)
+        };
+        let compact = shape(&few);
+        // No circuit is measured for a key that belongs to another one.
+        if registered.is_none_or(|(key, _)| *key == compact)
+            && compact.clone().check().is_ok()
+            && !ordinary.as_ref().is_ok_and(|plan| fits(shape(plan)))
+            && fits(compact)
+        {
+            *report = retry;
+            return Ok(few);
+        }
+        ordinary
     }
     #[cfg(test)]
     pub(crate) fn age(text: &str) -> Result<Self> {
@@ -797,11 +838,11 @@ impl Request {
     fn validate(
         &self,
         key: Digest,
-        expected: Option<(&Shape, usize)>,
+        registered: Registered<'_>,
         report: &mut ResourceReport,
     ) -> Result<Plan> {
         self.check_fields(key)?;
-        self.analyse(expected, report)
+        self.analyse(registered, report)
     }
     /// Check public policy and encoding constraints before acquiring a key.
     pub(crate) fn check_fields(&self, key: Digest) -> Result<()> {
@@ -873,7 +914,7 @@ impl Request {
         if let Some(policy) = &self.checks.signed_status {
             policy.check(self)?;
         }
-        self.compile_plan(&mut ResourceReport::default())
+        self.compile_plan(None, &mut ResourceReport::default())
             .map(|(_, shape)| shape)
     }
     /// [`Self::admit`] under the key that `derive` finds for the request's
@@ -884,23 +925,19 @@ impl Request {
     ) -> Result<Plan> {
         check_issuer_width(&self.issuers)?;
         let mut report = ResourceReport::default();
-        let (plan, shape) = self.compile_plan(&mut report)?;
+        let (plan, shape) = self.compile_plan(None, &mut report)?;
         self.check_fields(derive(&shape)?)?;
         self.check_size(plan, shape, None, &mut report)
     }
-    fn analyse(
-        &self,
-        expected: Option<(&Shape, usize)>,
-        report: &mut ResourceReport,
-    ) -> Result<Plan> {
-        let (plan, shape) = self.compile_plan(report)?;
-        self.check_size(plan, shape, expected, report)
+    fn analyse(&self, registered: Registered<'_>, report: &mut ResourceReport) -> Result<Plan> {
+        let (plan, shape) = self.compile_plan(registered, report)?;
+        self.check_size(plan, shape, registered, report)
     }
     fn check_size(
         &self,
         plan: Plan,
         shape: Shape,
-        expected: Option<(&Shape, usize)>,
+        registered: Registered<'_>,
         report: &mut ResourceReport,
     ) -> Result<Plan> {
         // The registered dimensions are fixed by the validated artifact.
@@ -908,21 +945,17 @@ impl Request {
         if shape.pq {
             // No setup: both parties compile locally, within the same size
             // limit. A Groth16 verifier key never admits such a request.
-            if expected.is_some() {
+            if registered.is_some() {
                 return Err(Error::Plan);
             }
             let bytes = crate::pq::circuit_bytes(shape)?;
             report.check("circuit bytes", bytes, crate::artifacts::MAX_ARTIFACT)?;
             return Ok(plan);
         }
-        report.setup_bytes = if let Some((registered, fixed)) = expected {
-            if registered != &shape {
-                return Err(Error::Plan);
-            }
-            fixed + shape.program.as_ref().map_or(0, |p| p.source.len())
-        } else {
-            crate::artifacts::setup_bytes(shape)?
-        };
+        if registered.is_some_and(|(key, _)| *key != shape) {
+            return Err(Error::Plan);
+        }
+        report.setup_bytes = shape.setup_bytes(registered)?;
         report.check(
             "setup bytes",
             report.setup_bytes,
@@ -930,7 +963,11 @@ impl Request {
         )?;
         Ok(plan)
     }
-    fn compile_plan(&self, report: &mut ResourceReport) -> Result<(Plan, Shape)> {
+    fn compile_plan(
+        &self,
+        registered: Registered<'_>,
+        report: &mut ResourceReport,
+    ) -> Result<(Plan, Shape)> {
         if let Some(policy) = &self.checks.pseudonym {
             policy.check(self)?;
         }
@@ -958,7 +995,7 @@ impl Request {
             self.max_credentials,
             self.max_results,
             self.schema(),
-            Some(self),
+            Some((self, registered)),
             report,
         )?;
         if self.checks.conditions != plan.conditions() {
@@ -1025,4 +1062,28 @@ fn mismatch_precedes_setup_sizing() {
     assert_eq!(matched.encoded_bytes, report.encoded_bytes);
     assert_eq!(matched.setup_bytes, r.explain().setup_bytes);
     assert!(matched.setup_bytes > 0);
+}
+
+// A key can't choose the lowering that names `few-rows` where the ordinary one
+// is admitted, whatever list the request has.
+#[test]
+fn a_key_does_not_choose_the_lowering() {
+    let mut r = crate::tests::bags::req("SELECT ?d { ?s <https://schema.org/birthDate> ?d }", 1);
+    r.max_results = 8;
+    let few = Program::compile_compact(&r.query, 1, 8, r.schema(), &mut Default::default());
+    let few = Some(Arc::new(few.unwrap()));
+    let shape = Shape {
+        program: few,
+        ..Shape::BASE
+    };
+    let mut admit = |conditions: &[Condition]| {
+        r.checks.conditions = conditions.to_vec();
+        let report = &mut ResourceReport::default();
+        r.validate(r.verification_key, Some((&shape, 1)), report)
+            .err()
+    };
+    assert_eq!(admit(&[]), Some(Error::Plan));
+    let none = ConditionSet::default();
+    let few = &[Condition::FewRows];
+    assert_eq!(admit(few), Some(Error::NeededConditions(none)));
 }
