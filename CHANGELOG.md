@@ -378,6 +378,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
 
+- **sparq-serve:** with the optional `result-cache` feature, two queries that differ only after a
+  `#` inside an IRI, such as `<http://example.org/n#a>` and `<http://example.org/n#b>`, no longer
+  share a cache entry. Before, the second query could get the answer of the first one. The same
+  holds for queries with an apostrophe in an IRI, a `\#` or `\'` in a prefixed name, or a comment
+  that ends with a carriage return.
+
 ### Merged changes
 
 - **BREAKING** feat(jsonld): read JSON\-LD in the Solid server and credential code with sparq\-jsonld \(\#7889\) (#7889)
