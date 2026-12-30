@@ -1,0 +1,14 @@
+{
+ "pr": 8039,
+ "sha": "d011fbe9743dd0e3ede03429bba7e2d79e03e722",
+ "title": "test(bench): no upper ontology helps to predict links in our own graph",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
+ "joined": "2026-12-30T06:56:59.650840+00:00",
+ "hold_from": "2026-12-30T06:56:59.650840+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
