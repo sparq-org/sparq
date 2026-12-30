@@ -1,0 +1,14 @@
+{
+ "pr": 8097,
+ "sha": "9c3972109c0fd2d30a99e1c461cd47e2bee54b69",
+ "title": "fix(vc): sign JSON literals and read every date of a credential",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG3rdtuAK47n6BjZdeiKgfBc",
+ "joined": "2026-12-30T23:26:29.326509+00:00",
+ "hold_from": "2026-12-30T23:26:29.326509+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
