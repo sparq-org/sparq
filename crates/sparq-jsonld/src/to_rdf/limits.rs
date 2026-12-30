@@ -187,6 +187,16 @@ pub(crate) fn check_loaded(doc: &Json) -> Result<(), JsonLdError> {
     Ok(())
 }
 
+/// [`check_loaded`], for a document with `nesting` containers inside one another.
+pub(crate) fn check_nesting(nesting: usize) -> Result<(), JsonLdError> {
+    match EXPANSION.get() {
+        Some(Expansion { depth, .. }) if nesting > depth => {
+            Err(JsonLdError::limit(crate::error::TO_RDF_DEPTH))
+        }
+        _ => Ok(()),
+    }
+}
+
 // Charge new payload as it is retained. The final tree check also covers
 // structural changes such as array flattening and top-level graph reduction.
 fn meter(
@@ -300,7 +310,7 @@ impl DocumentLoader for MeteredLoader<'_> {
             return Ok(loaded.clone());
         }
         let loaded = crate::context::process::load_context(self, url, import)?;
-        let bytes = loaded.context.held();
+        let bytes = loaded.0.held;
         if bytes <= MAX_CONTEXTS {
             let mut kept = self.contexts.borrow_mut();
             if kept.bytes + bytes > MAX_CONTEXTS {

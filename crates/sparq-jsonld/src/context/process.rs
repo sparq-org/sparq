@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::iri::{expand_iri_in_context, is_absolute_iri, is_blank_node, resolve_iri};
+use super::remote::{RemoteContext, Source};
 use super::{has_keyword_form, is_keyword, ActiveContext, Direction, Override, ScopedContext, TermDefinition};
 use crate::cache::Lru;
 use crate::error::{JsonLdError, JsonLdErrorCode as E};
@@ -50,28 +51,33 @@ pub(crate) fn load_context(
     let doc = loader
         .load_document(url)
         .map_err(|e| context_error(E::LoadingRemoteContextFailed, e))?;
+    if let Some(known) = RemoteContext::find(url, import, &doc)? {
+        return Ok(LoadedContext(known));
+    }
+    let (from, content_type) = (doc.document_url.clone(), doc.content_type.clone());
     let invalid = |e: &dyn std::fmt::Display| {
         JsonLdError::with_detail(E::InvalidRemoteContext, format!("<{url}>: {e}"))
     };
-    let (parsed, document_url) = if import {
+    let (parsed, doc) = if import {
         let parsed = Json::parse(&doc.document)
             .map_err(|e| invalid(&e))?;
         limits::check_loaded(&parsed)?;
-        (parsed, doc.document_url)
+        (parsed, doc)
     } else {
-        let (parsed, doc) = crate::loader::parse_document(doc, url, &JsonLdOptions::default())
+        crate::loader::parse_document(doc, url, &JsonLdOptions::default())
             .map_err(|e| match limits::active() && e.is_limit {
                 true => e,
                 false => invalid(&e),
-            })?;
-        (parsed, doc.document_url)
+            })?
     };
+    let nesting = parsed.nesting();
     let context = match parsed {
         Json::Obj(members) => members.into_iter().find(|(name, _)| name == "@context"),
         _ => None,
     };
     let (_, context) = context.ok_or_else(|| JsonLdError::new(E::InvalidRemoteContext))?;
-    Ok(LoadedContext { context: Arc::new(context), document_url: document_url.into() })
+    let source = Source { url: url.to_string(), import, document_url: from, content_type, text: doc.document };
+    Ok(LoadedContext(RemoteContext::keep(source, doc.document_url, nesting, context)))
 }
 
 /// Shared, mutable processing environment threaded through Context Processing and Create
@@ -177,7 +183,7 @@ impl ActiveContext {
     }
 
     /// True iff this is a fresh context from [`ActiveContext::new`].
-    fn is_initial(&self) -> bool {
+    pub(super) fn is_initial(&self) -> bool {
         self.term_definitions.is_empty()
             && self.base_iri == self.original_base_url
             && self.vocabulary_mapping.is_none()
@@ -315,9 +321,9 @@ pub(crate) fn process_inner(
             // `remote contexts` copy semantics).
             let saved_base = env.base_url.take();
             let saved_validate = env.validate_scoped;
-            env.base_url = Some(loaded.document_url);
+            env.base_url = Some(Arc::clone(&loaded.0.document_url));
             env.validate_scoped = false;
-            let recursed = process_inner(&result, &loaded.context, override_protected, propagate, env);
+            let recursed = loaded.0.process(&result, override_protected, propagate, env);
             env.base_url = saved_base;
             env.validate_scoped = saved_validate;
             env.remote_contexts.pop();
@@ -351,13 +357,13 @@ pub(crate) fn process_inner(
             };
             let resolved = env.resolve(imp_iri)?;
             let loaded = env.loader.load_context(&resolved, true)?;
-            let Json::Obj(import_members) = &*loaded.context else {
+            let Json::Obj(import_members) = &loaded.0.context else {
                 return Err(JsonLdError::new(E::InvalidRemoteContext));
             };
             if import_members.iter().any(|(k, _)| k == "@import") {
                 return Err(JsonLdError::new(E::InvalidContextEntry));
             }
-            super::budget::charge_text(loaded.context.copy_size(), 1)?;
+            super::budget::charge_text(loaded.0.context.copy_size(), 1)?;
             merged = merge_import(import_members, context);
             &merged
         } else {

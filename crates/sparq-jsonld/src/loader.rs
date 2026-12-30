@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, PathBuf};
 use std::sync::Arc;
 
+use crate::context::remote::RemoteContext;
 use crate::error::{JsonLdError, JsonLdErrorCode};
 
 /// A retrieved document (the spec's `RemoteDocument`).
@@ -132,10 +133,7 @@ pub trait DocumentLoader {
 /// The `@context` of a remote document, and the document's final URL.
 #[doc(hidden)]
 #[derive(Clone)]
-pub struct LoadedContext {
-    pub(crate) context: Arc<crate::Json>,
-    pub(crate) document_url: Arc<str>,
-}
+pub struct LoadedContext(pub(crate) Arc<RemoteContext>);
 
 /// The default, **fail-closed** loader: every load is refused. This is what a surface gets
 /// unless it explicitly opts into a network- or fixture-backed loader, so merely enabling

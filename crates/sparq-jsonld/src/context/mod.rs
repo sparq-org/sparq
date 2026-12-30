@@ -30,6 +30,7 @@ pub mod inverse;
 pub mod iri;
 pub(crate) mod memo;
 pub mod process;
+pub(crate) mod remote;
 
 /// A base direction (`@direction`): left-to-right or right-to-left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
