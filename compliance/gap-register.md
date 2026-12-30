@@ -143,7 +143,7 @@ watch item).
 | PR-G5 | No regression test pinning the error-body no-echo property — **SHIPPED with PR #241** | Low | `sq-zg0u` (test) |
 | PR-G2 | No built-in structured/queryable access/audit log (only `--verbose` tower-http traces) | Low | `sq-toze.32` |
 | PR-G3 | `--persist` WAL not erasure-complete (deleted triples persist in append-only segments until compaction; Art. 17) | Medium | `sq-toze.33` |
-| PR-G4 | No request-log redaction control (`--verbose` logs full SPARQL incl. embedded PII) | Low | `sq-toze.34` |
+| ~~PR-G4~~ | ~~No request-log redaction control~~ — **CLOSED (sq-toze.34).** Under `--verbose` the request log replaces the query string with a placeholder. `--log-full-requests` turns that off | ~~Low~~ | `sq-toze.34` |
 | PR-X1 | Any privacy claim resting on ZK/MPC is **gated** — verifier remediated (`sq-1s2`) + internally re-audited "sound as landed" (`sq-gbp4`) but **not externally audited / no production guarantee** (gate, not a privacy fix) | — | `sq-toze.35` gate + epic `sq-1s2` |
 
 ### Cryptoreview — readiness doc; ZK verifier remediated + internally re-audited, NOT externally audited
@@ -180,7 +180,7 @@ watch item).
 | **P0 / CRITICAL** | **3** | CR-G1 (external cryptographer), CDMC CD-1 + CD-2 (lineage + access-audit data-maturity). CR-G1 is **external-required**. |
 | **P1 / High** | **~8** | GX-10, GX-12, GX-4, GAP-ISO-1, GX-CRA-1, GX-CRA-2, CDMC CD-3/4/5/8 (P1 cluster). GAP-ISO-1 is an **org act**. *(GX-9 closed — sq-toze.23, dist.yml binaries now SLSA Build L2. MS-G2 closed — sq-8wbn, first-party `undocumented_unsafe_blocks` lint.)* |
 | **P2 / Medium** | **~11** | GX-8 (one row, recurs in 5 slices; the SBOM slice's GS-2 is this same gap), SSDF-G1(=GX-8), MS-G4/G5, ASVS-G1/G3, GAP-ISO-2, GX-CRA-3, PR-G3, CR-G4/G5, CDMC CD-6/7. *(GS-1/3/4/5/6 closed — sq-toze.26/27/28/29/30. MS-G3 closed — sq-hybl, standalone ASan lane.)* |
-| **P3 / Low** | **~7** | GX-11, GX-OSSF-2/3, ASVS-G2/G4, PR-G2/G4/G5. *(GX-13 closed — sq-toze.36, Dockerfile HEALTHCHECK via in-binary `--health-probe`.)* |
+| **P3 / Low** | **~6** | GX-11, GX-OSSF-2/3, ASVS-G2/G4, PR-G2. *(GX-13 closed — sq-toze.36, Dockerfile HEALTHCHECK via in-binary `--health-probe`. PR-G4 closed — sq-toze.34. PR-G5 closed — PR #241.)* |
 
 Counts collapse the recurring cross-cutting gaps (GX-8, GX-9, GX-10, GX-12) to **one row each**; the
 per-slice gap-registers list them once per framework. The only **P0** that is a hard external ceiling

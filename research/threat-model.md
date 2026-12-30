@@ -128,6 +128,20 @@ on-disk store is a *directory* of files (no single `.spq` blob), opened by
 (`perm0..5.bin`), the dictionary (`dict-meta/terms/offs/hash/hid.bin`), and the
 numerics/temporals caches.
 
+> **The three gaps below are closed** (beads sq-znld, sq-ed2i and sq-ky2a). The text and its
+> line numbers describe the loader before the fixes. Today:
+>
+> - `Dict::open_mmap` checks the lengths of the offset and hash files, every offset and
+>   every record, including UTF-8, before it returns. Mapped records are read with
+>   `parse_stored_ref_checked` / `rd_str_checked`.
+> - `CompressedPerm::from_mmap` computes its layout with checked arithmetic, bounds every
+>   directory offset and decodes every block once with a bounds-checked reader.
+> - `crates/sparq-core/tests/mmap_corruption_oracle.rs` opens truncated and altered stores, also
+>   under AddressSanitizer (`.github/workflows/asan.yml`), and
+>   `fuzz/fuzz_targets/graph_open.rs` fuzzes `Graph::open`.
+>
+> What T-MMAP-DoS says about raw permutation files still holds: the format trusts their row order.
+
 **T-MMAP-UB — Tampering / Information disclosure (memory-safety, UB).**
 *Mechanism:* `Dict::open_mmap` (`crates/sparq-core/src/dict.rs:1272`) validates
 only `dict-meta.bin` (magic `DMV1`, version, `INLINE_BASE`); the four data files
@@ -461,9 +475,9 @@ Ordered by severity. Every gap maps to a bead (existing or new).
 
 | # | Residual risk | Severity | Boundary | Recommendation | Bead |
 |---|---|---|---|---|---|
-| 1 | Non-UTF-8 dictionary blob → `from_utf8_unchecked` → **UB** on a hostile/corrupt store | **Critical** (UB) | B5 | Replace `from_utf8_unchecked` with checked `from_utf8`; validate `dict-offs.bin` length & every offset at open | **sq-znld** (new, P1) |
-| 2 | mmap loader unfuzzed against hostile/truncated files (the whole B5 surface incl. dict-spill & raw-perm sortedness, plus parser-robustness) | **High** | B5 / B1 | Add a fuzz target: corrupt/truncated/hostile store + hostile RDF/SPARQL bytes → must error, never UB/panic-loop; run under `--features dict-spill` | **sq-ky2a** (exists, P2) |
-| 3 | Compressed-perm header arithmetic overflow + unchecked block offsets/varints → panic / OOB-read | **High** | B5 | `checked_mul`/`checked_add` header math; bounds-check directory offsets and varint reads | **sq-ed2i** (new, P2) |
+| 1 | Non-UTF-8 dictionary blob → `from_utf8_unchecked` → **UB** on a hostile/corrupt store | **Critical** (UB) | B5 | Replace `from_utf8_unchecked` with checked `from_utf8`; validate `dict-offs.bin` length & every offset at open | **sq-znld** (done) |
+| 2 | mmap loader unfuzzed against hostile/truncated files (the whole B5 surface incl. dict-spill & raw-perm sortedness, plus parser-robustness) | **High** | B5 / B1 | Add a fuzz target: corrupt/truncated/hostile store + hostile RDF/SPARQL bytes → must error, never UB/panic-loop; run under `--features dict-spill` | **sq-ky2a** (done) |
+| 3 | Compressed-perm header arithmetic overflow + unchecked block offsets/varints → panic / OOB-read | **High** | B5 | `checked_mul`/`checked_add` header math; bounds-check directory offsets and varint reads | **sq-ed2i** (done) |
 | 4 | SPARQL parser stack-overflow on deeply-nested query → process abort | **High** → mitigated | B2 | Recursion-depth cap (`MAX_RECURSION_DEPTH = 128`) at the parse productions returning a clean `TooDeeplyNested` error; engine-seam + 1 MiB body-cap regression assertion; upstream the cap | **sq-v5dg** (cap, done) + **sq-1ukn** (cert assertion, done) |
 | 5 | Server auth: write surface now has a Bearer-token gate (`--auth-token`, sq-zcby) + bind-posture refusal (sq-o4qf); RESIDUAL — `/subscriptions` WS not yet token-gated, no per-user authz, `max-results` unlimited, no rate limit / query-complexity bound | **Medium** (was High) | B3 / B2 | Gate the subscriptions WS (sq-cxk5); default-on rate limit + sensible `max-results`; document gateway expectation | **sq-zcby** (write gate, done) + **sq-o4qf** (bind, done) + **sq-cxk5** (WS, new) + **sq-ebii** (exists, P2) |
 | 6 | No documented/enforced server timeout-memory-decompression-SSRF policy; minor 500-error engine-internal disclosure; reason/SHACL materialization budgets | **Medium** | B3 / B1 | Write+enforce the DoS/SSRF policy doc; redact `{:?}` algebra from 500s; add reasoning/validation budgets when exposed to untrusted input | **sq-ebii** (exists, P2) |
@@ -498,11 +512,11 @@ Ordered by severity. Every gap maps to a bead (existing or new).
 - The **server DoS** posture (B3) is decent (timeout, body cap, concurrency
   shed, opt-in row cap) but **incomplete** (no rate limit, unlimited results by
   default, no cost bound).
-- The two **sharpest edges** are: (a) the **memory-safety** boundary B5 — an
-  unfuzzed unsafe loader with at least one outright soundness hole
-  (`from_utf8_unchecked`, sq-znld); and (b) the **unauthenticated server** B3 —
-  open read+write the instant it binds a non-loopback address (sq-o4qf). Neither
-  is "mitigated"; both are tracked.
+- The two **sharpest edges** when this model was written were (a) the
+  **memory-safety** boundary B5, whose loader was unfuzzed and trusted the file
+  (sq-znld, sq-ed2i, sq-ky2a: all closed, see the note in the B5 section), and
+  (b) the **unauthenticated server** B3, which was open for read and write the
+  instant it bound a non-loopback address (sq-o4qf, sq-zcby: see row 5 above).
 - SERVICE-SSRF (B4) is the one place where the *default* (feature off) is the
   mitigation — fine today, a trap for a deployer who flips the feature without
   reading this (sq-2v6f).

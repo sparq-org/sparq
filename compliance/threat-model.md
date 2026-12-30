@@ -39,8 +39,9 @@ tracked in `privacy/gap-register.md`:
 
 - **TP-1 — Incomplete erasure** (a `DELETE`d triple survives in the `--persist` WAL until
   rotation). *Not a security breach* — a data-lifecycle/storage-limitation gap. → PR-G3 (sq-toze.33).
-- **TP-2 — Incidental over-collection in logs** (query text captured when `--verbose` is on). →
-  PR-G4 (sq-toze.34). Default-off keeps the residual low.
+- **TP-2 — Incidental over-collection in logs** (query text captured in the request log). →
+  PR-G4 (sq-toze.34, closed). The log is off by default, and `--verbose` replaces the query
+  string with a placeholder unless the operator passes `--log-full-requests`.
 
 ## ZK/MPC
 

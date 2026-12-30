@@ -279,12 +279,13 @@ confidentiality and any crypto-erase strategy are the **operator's** responsibil
 
 ### 7d. Request logs and metrics
 
-Request logging is **off by default**; `--verbose` enables `TraceLayer` lines that can include
-SPARQL query text (which may embed an identifier, e.g. `FILTER(?email = "alice@…")`) — gap
-**PR-G4** (bead **sq-toze.34**). Prometheus `/metrics` are **aggregate-only** (counts, no
-content). If `--verbose` is enabled, the operator must include those logs in the erasure scope
-and apply the operator's log-retention/redaction policy. See [`controls.md`](./controls.md)
-P-12 / P-2 and [`../data-flow.md`](../data-flow.md).
+Request logging is **off by default**. `--verbose` enables `TraceLayer` lines, in which a
+placeholder with a length and a fingerprint replaces the query string (**PR-G4**, bead
+**sq-toze.34**). With `--log-full-requests` the lines include the SPARQL query text, which may
+embed an identifier, e.g. `FILTER(?email = "alice@…")`. Prometheus `/metrics` are
+**aggregate-only** (counts, no content). If `--verbose` is enabled, the operator must include
+those logs in the erasure scope and apply the operator's log-retention/redaction policy. See
+[`controls.md`](./controls.md) P-12 / P-2 and [`../data-flow.md`](../data-flow.md).
 
 ## 8. Retention-period enforcement (Art. 5(1)(e) storage limitation)
 
@@ -343,7 +344,8 @@ in [`gap-register.md`](./gap-register.md), not claimed as present:
 - **PR-G3** — `--persist` WAL is not erasure-complete; no built-in `compact`/`vacuum` admin
   command. This runbook (bead **sq-toze.33**) documents the manual purge procedure in §7a; the
   optional `compact`/`vacuum` command is the **deferred** code fix, bead **sq-x32t**.
-- **PR-G4** — no request-log redaction control (bead **sq-toze.34**) — affects §7d.
+- **PR-G4** — closed by bead **sq-toze.34**: request-log redaction is on by default (§7d). Full
+  request lines need `--log-full-requests`.
 - A built-in **crypto-erase** / per-tenant key-destruction primitive is a deferred,
   out-of-scope engine feature (bead **sq-du24**); today crypto-erase is the operator's
   storage-layer concern (§7c).

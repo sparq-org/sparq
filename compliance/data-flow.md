@@ -67,7 +67,7 @@ operator's**. It deliberately maps *what the code can touch*, not an idealised d
 
 | Sink | Default | Content | Personal-data risk |
 |---|---|---|---|
-| **Request log (`TraceLayer`)** | **OFF** (opt-in `--verbose`) | full request lines incl. **SPARQL query text** when on | **Query text can embed personal data** when enabled — redaction gap PR-G4 (bead sq-toze.34) |
+| **Request log (`TraceLayer`)** | **OFF** (opt-in `--verbose`) | method, path, status and timing when on; a placeholder with a length and a fingerprint replaces the query string | **Query text can embed personal data** and is logged only with the opt-out `--log-full-requests` (PR-G4, bead sq-toze.34, closed) |
 | **Startup banner (`eprintln!`)** | on | triple counts, persist/auth/bind posture | **no per-request data, no PII** |
 | **Prometheus `/metrics`** | on (scrape) | **aggregate counters + latency histogram + gauges only** | **no query text, rows, IPs, or identifiers** — static route labels only |
 | **Error responses** | on | **generic structured JSON** ("not found", "internal server error", budget limits) | **no data echoed** — one residual: UPDATE *parse* errors echo a query fragment (PR-G1, bead sq-toze.32) |

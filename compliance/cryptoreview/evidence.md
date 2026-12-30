@@ -152,9 +152,10 @@ soundness certificate — it would be dishonest to present it as one. The publis
   sound** — sparq consumes Sigstore (Fulcio/Rekor + Cosign) in the standard keyless way.
 - **SHA-256 digests:** `release.yml` line ~176 `sha256sum -- * > SHA256SUMS` over every
   archive + SBOM + VEX. FIPS 180-4 hash, used for integrity.
-- **RDFC10:** `crates/sparq-zk/src/canon.rs` (module doc: "W3C RDF Dataset Canonicalization
-  via the maintained zkp-ld `rdf-canon` crate, W3C-test-suite-validated"); conformance test
-  `crates/sparq-zk/tests/rdf_canon_suite.rs` (incl. SHA-384 parameterized cases, test075).
+- **RDFC10:** `crates/sparq-canon`, which vendors the zkp-ld `rdf-canon` crate as a private
+  module with sparq's patches (`src/rdfc/SPARQ-PATCHES.md`). `crates/sparq-zk/src/canon.rs`
+  re-exports it. Conformance test `crates/sparq-canon/tests/rdf_canon_suite.rs` (incl. SHA-384
+  parameterized cases, test075).
   Fail-closed on the HNDQ poison-graph limit (`CanonError::Canonicalization`).
 - **CSPRNG:** `crates/sparq-zk/src/ingest.rs` `SaltMint::mint` draws 32 `getrandom::fill` bytes
   per graph; `crates/sparq-mpc/src/rng.rs` `SecureRng::from_os` seeds ChaCha20 (the

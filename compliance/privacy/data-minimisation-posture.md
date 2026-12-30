@@ -131,10 +131,11 @@ The deploying operator (the controller) owns the log-handling policy. Recommende
 2. **If you need request logging, avoid logging query text.**
    - Prefer **POST** for queries (the POST body is not written to the `--verbose` request log;
      only GET query strings are).
-   - When the `--log-redact-queries` control lands (gap **PR-G4** / bead **sq-toze.34**), enable
-     it so the request log carries method+path+status, not the SPARQL text. Until then, **scrub
-     or hash query strings in your log pipeline** (e.g. drop the `query=` parameter from URIs
-     before shipping logs to long-term storage).
+   - Keep redaction on. It is the default under `--verbose` (gap **PR-G4** / bead
+     **sq-toze.34**, closed): the log carries the method, path and status, and a placeholder
+     in place of the query string. If you pass `--log-full-requests` for a debug session,
+     **scrub or hash query strings in your log pipeline** (e.g. drop the `query=` parameter
+     from URIs before shipping logs to long-term storage).
 3. **Prefer the opt-in audit log for an access trail.** If you need an Art. 5(2) accountability /
    SOC 2-monitoring access trail, use `--audit-log` (build with the `audit-log` feature) rather
    than `--verbose`: it records the **fingerprint + op class + decision**, which is an
@@ -186,8 +187,8 @@ The deploying operator (the controller) owns the log-handling policy. Recommende
 - `crates/sparq-server/src/metrics.rs` — aggregate-only Prometheus metrics (no content).
 - [`controls.md`](./controls.md) — P-2 (minimisation), P-8 (auditability), P-12 (error/log
   hygiene).
-- [`gap-register.md`](./gap-register.md) — PR-G2 (no built-in structured audit log), PR-G4 (no
-  request-log redaction control, bead sq-toze.34).
+- [`gap-register.md`](./gap-register.md) — PR-G2 (no built-in structured audit log), PR-G4
+  (request-log redaction, closed by bead sq-toze.34).
 - [`retention-erasure-runbook.md`](./retention-erasure-runbook.md) — §7d / §9 step 9: scrub logs
   as part of an Art. 17 erasure.
 - [`../data-flow.md`](../data-flow.md) — the data-touch map (where the binary can touch data).
