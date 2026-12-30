@@ -360,6 +360,7 @@ async fn slow_reclaim<S: SparqClient + Clone + 'static>(index: S) {
                     trashed_at: std::time::UNIX_EPOCH,
                     deleted_by: None,
                     deleter_could_read: false,
+                    rules: None,
                 },
             )
             .await

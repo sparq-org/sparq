@@ -250,7 +250,7 @@ pub(crate) fn process_inner(
     env: &mut Env,
 ) -> Result<ActiveContext, JsonLdError> {
     // Recurses for remote contexts, @import and nested scoped contexts.
-    let _nested = super::budget::nest()?;
+    let _nested = super::budget::nest_context()?;
     // step 1: result is a copy of the input active context, sharing its term table until one
     // of them changes.
     super::budget::charge(1)?;
@@ -461,7 +461,7 @@ pub(crate) fn process_inner(
             {
                 super::budget::charge(result.term_count() / 4)?;
             }
-            let mut local = LocalContext::new(members);
+            let mut local = LocalContext::new(members, protected);
             for (index, (key, _)) in members.iter().enumerate() {
                 if is_context_keyword(key) {
                     continue;
@@ -470,7 +470,6 @@ pub(crate) fn process_inner(
                     &mut result,
                     &mut local,
                     index,
-                    protected,
                     override_protected,
                     env,
                 )?;
@@ -516,17 +515,21 @@ pub(crate) struct LocalContext<'a> {
     index: FxMap<&'a str, usize>,
     /// Per member: `None` until its definition is started, then whether it is complete.
     defined: Vec<Option<bool>>,
+    /// Its `@protected` flag. It holds for every member, also for one that is built early because
+    /// another depends on it, so the order of the members does not matter.
+    protected: bool,
 }
 
 impl<'a> LocalContext<'a> {
     /// The most members that are scanned rather than indexed.
     const SCANNED: usize = 16;
 
-    fn new(members: &'a [(String, Json)]) -> Self {
+    fn new(members: &'a [(String, Json)], protected: bool) -> Self {
         let mut local = LocalContext {
             members,
             index: FxMap::default(),
             defined: vec![None; members.len()],
+            protected,
         };
         for (i, (term, _)) in members.iter().enumerate() {
             let first = if members.len() > Self::SCANNED {
@@ -564,14 +567,13 @@ pub(crate) fn create_term_definition(
     active: &mut ActiveContext,
     local: &mut LocalContext,
     index: usize,
-    protected: bool,
     override_protected: bool,
     env: &mut Env,
 ) -> Result<(), JsonLdError> {
     super::budget::charge(super::budget::DEFINITION)?;
     // Recurses once per term this one depends on ("a": "b", "b": "c", ...), and per
     // nested scoped context it validates.
-    let _nested = super::budget::nest()?;
+    let _nested = super::budget::nest_context()?;
     // step 3: the term's raw value. Not copied, since a scoped context in it can hold another,
     // and so on.
     let members = local.members;
@@ -616,7 +618,8 @@ pub(crate) fn create_term_definition(
     }
 
     // step 6: remove any existing definition, and remember a protected one for the check.
-    let previous_definition = active.term_definitions_mut().remove_protected(term);
+    let previous_definition =
+        active.term_definitions_mut().remove_protected(term).filter(|_| !override_protected);
 
     // steps 7–9: normalise the value to a map and record whether it was a simple term.
     let (value, simple_term) = match raw {
@@ -634,7 +637,7 @@ pub(crate) fn create_term_definition(
 
     // step 10/11: seed the definition and apply @protected.
     let mut def = TermDefinition {
-        protected,
+        protected: local.protected,
         ..Default::default()
     };
     if let Some(p) = value.get("@protected") {
@@ -664,7 +667,7 @@ pub(crate) fn create_term_definition(
 
     // step 13: @reverse — a self-contained branch that stores and returns.
     if let Some(rev) = value.get("@reverse") {
-        return create_reverse_definition(active, local, index, env, &value, rev, def);
+        return create_reverse_definition(active, local, index, env, &value, rev, def, previous_definition);
     }
     def.reverse = false;
 
@@ -686,8 +689,7 @@ pub(crate) fn create_term_definition(
             };
             if ids != "@none" && !is_keyword(ids) && has_keyword_form(ids) {
                 // @id looks like a keyword but is not one: ignore this term.
-                local.defined[index] = Some(true);
-                return Ok(());
+                return ignore_definition(active, local, index, previous_definition);
             }
             let expanded = expand_iri_in_context(active, ids, false, true, local, env)?
                 .ok_or_else(|| JsonLdError::new(E::InvalidIriMapping))?;
@@ -748,7 +750,6 @@ pub(crate) fn create_term_definition(
         active,
         local,
         index,
-        override_protected,
         env,
         &value,
         def,
@@ -770,7 +771,7 @@ fn derive_iri(
         let colon = term.find(':').unwrap();
         let (prefix, suffix) = (&term[..colon], &term[colon + 1..]);
         if let Some(index) = local.find(prefix) {
-            create_term_definition(active, local, index, false, false, env)?;
+            create_term_definition(active, local, index, false, env)?;
         }
         if let Some(pdef) = active.term_definitions.get(prefix) {
             if let Some(piri) = &pdef.iri {
@@ -810,8 +811,8 @@ fn create_reverse_definition(
     value: &Json,
     rev: &Json,
     mut def: TermDefinition,
+    previous_definition: Option<TermDefinition>,
 ) -> Result<(), JsonLdError> {
-    let term = &local.members[index].0;
     if value.get("@id").is_some() || value.get("@nest").is_some() {
         return Err(JsonLdError::new(E::InvalidReverseProperty));
     }
@@ -819,8 +820,7 @@ fn create_reverse_definition(
         return Err(JsonLdError::new(E::InvalidIriMapping));
     };
     if has_keyword_form(rs) && !is_keyword(rs) {
-        local.defined[index] = Some(true);
-        return Ok(());
+        return ignore_definition(active, local, index, previous_definition);
     }
     match expand_iri_in_context(active, rs, false, true, local, env)? {
         Some(e) if is_absolute_iri(&e) || is_blank_node(&e) => def.iri = Some(e),
@@ -852,22 +852,55 @@ fn create_reverse_definition(
         def.index = Some(is.clone());
     }
     def.reverse = true;
+    store_definition(active, local, index, def, previous_definition)
+}
+
+/// Leaves the term at `index` without a definition, unless it has a protected one: that stays.
+fn ignore_definition(
+    active: &mut ActiveContext,
+    local: &mut LocalContext,
+    index: usize,
+    protected: Option<TermDefinition>,
+) -> Result<(), JsonLdError> {
+    match protected {
+        Some(def) => store_definition(active, local, index, def, None),
+        None => {
+            local.defined[index] = Some(true);
+            Ok(())
+        }
+    }
+}
+
+/// Stores the definition of the term at `index` (§4.2.2 steps 28 and 29). If the term had the
+/// definition `protected`, `def` must say the same.
+fn store_definition(
+    active: &mut ActiveContext,
+    local: &mut LocalContext,
+    index: usize,
+    mut def: TermDefinition,
+    protected: Option<TermDefinition>,
+) -> Result<(), JsonLdError> {
+    if let Some(protected) = protected {
+        if !def.same_except_protected(&protected) {
+            return Err(JsonLdError::new(E::ProtectedTermRedefinition));
+        }
+        def = protected;
+    }
     super::budget::charge_long(def.text_len())?;
     super::budget::charge(def.text_len() / 64)?;
-    active.term_definitions_mut().insert(term, def)?;
+    active.term_definitions_mut().insert(&local.members[index].0, def)?;
     local.defined[index] = Some(true);
     Ok(())
 }
 
 /// Applies the remaining term-definition entries (@container, @index, @context, @language,
-/// @direction, @nest, @prefix), validates the key set, enforces the protected-redefinition
-/// rule, and stores the definition (§4.2.2 steps 17–29).
+/// @direction, @nest, @prefix), validates the key set, and stores the definition (§4.2.2
+/// steps 17–29).
 #[allow(clippy::too_many_arguments)]
 fn finish_definition(
     active: &mut ActiveContext,
     local: &mut LocalContext,
     index: usize,
-    override_protected: bool,
     env: &mut Env,
     value: &Json,
     mut def: TermDefinition,
@@ -995,24 +1028,7 @@ fn finish_definition(
         }
     }
 
-    // step 28: protected-term redefinition guard.
-    if !override_protected {
-        if let Some(prev) = &previous_definition {
-            if prev.is_protected() {
-                if !def.same_except_protected(prev) {
-                    return Err(JsonLdError::new(E::ProtectedTermRedefinition));
-                }
-                // Identical up to @protected: keep the protected definition.
-                def = prev.clone();
-            }
-        }
-    }
-
-    super::budget::charge_long(def.text_len())?;
-    super::budget::charge(def.text_len() / 64)?;
-    active.term_definitions_mut().insert(term, def)?;
-    local.defined[index] = Some(true);
-    Ok(())
+    store_definition(active, local, index, def, previous_definition)
 }
 
 /// Normalises an `@container` value (a string or array of strings) to a list of keywords,
@@ -1179,11 +1195,11 @@ mod cache_tests {
         }
         let local = parse(&local);
         let process = |depth: usize| {
-            let _nested: Vec<_> = (0..depth).map(|_| crate::context::budget::nest().unwrap()).collect();
+            let _nested: Vec<_> = (0..depth).map(|_| crate::context::budget::nest_context().unwrap()).collect();
             ActiveContext::new(None).process(&local, None, &NoopLoader, &JsonLdOptions::default())
         };
         let hits = || PROCESSED_CACHE.with(|cache| cache.borrow().hits);
-        let too_deep = crate::context::budget::MAX_NESTING - 5;
+        let too_deep = crate::context::budget::MAX_CONTEXT_NESTING - 5;
         process(3).unwrap();
         process(3).unwrap();
         process(0).unwrap();

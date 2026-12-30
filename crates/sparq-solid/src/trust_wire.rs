@@ -182,7 +182,9 @@ impl PodStore {
     /// `abac_rule_n3` (the controller-authored `.acr` ABAC rule, e.g.
     /// `{ ?x schema:age ?y . ?y math:greaterThan 18 } => { ?x auth:read <r> }`),
     /// rather than reading it from the store. This is the v1 PoC entry point: the rule
-    /// is the trusted root carried in the Control-gated `.acr` channel.
+    /// is the trusted root carried in the Control-gated `.acr` channel. The credential was
+    /// admitted for `target`, so of the access the rule derives only that on `target`, named
+    /// by exactly this IRI, is installed. An `auth:deny*` holds on any resource.
     ///
     /// **Snapshot path (`sq-xc4y`).** Like `admit_trust_credential_and_materialize`,
     /// this installs an UNCONDITIONAL grant valid for the supplied `session` only. To
@@ -191,7 +193,8 @@ impl PodStore {
     ///
     /// # Errors
     ///
-    /// Returns an error if reasoning fails or the authorization view cannot be written.
+    /// Returns an error if reasoning fails, if the rule derives an `auth:` property other than the
+    /// four modes and the four denies, or if the authorization view cannot be written.
     pub fn admit_trust_credential_with_rule(
         &mut self,
         credential: &PresentedCredential,
@@ -202,6 +205,16 @@ impl PodStore {
     ) -> Result<TrustAdmissionOutcome, String> {
         let admitted = admit(credential, rules, session, target);
         let mut grants = derive_grants(&admitted, abac_rule_n3)?;
+        // Dropping these unsaid could drop a restriction.
+        if let Some(g) = grants.iter().find(|g| {
+            !is_deny(&g.predicate) && mode_iri_for_auth_pred(g.predicate.as_str()).is_none()
+        }) {
+            return Err(format!(
+                "the rule derives {}, which admission does not install",
+                g.predicate
+            ));
+        }
+        grants.retain(|g| is_iri(&g.object, target) || is_deny(&g.predicate));
         // A dropped view is not rebuilt by trust grants (see `PodStore::grant_view`).
         match self.grant_view() {
             Some(view) if !grants.is_empty() => {
@@ -232,12 +245,14 @@ impl PodStore {
     /// `Session.agent` per request) and its `auth:notAfter` is `issued_at + freshWithin`
     /// rendered as an `xsd:dateTime` (re-checked against `Session.now` per request) — the
     /// shipped sq-0q7n path. So a request as the wrong holder, or after the credential
-    /// lapses, is denied at **query time** without a re-materialise, and the dynamic
+    /// lapses, or before it was issued (`auth:notBefore` is `issued_at`), is denied at
+    /// **query time** without a re-materialise, and the dynamic
     /// decision is **never frozen** into the materialise-once view. This is the install
     /// path to use for a long-lived view.
     ///
     /// The grants are **appended** on top of the current (WAC/ACP) view — a trust-graph
-    /// grant can never drop a WAC/ACP grant.
+    /// grant can never drop a WAC/ACP grant. The credential was admitted for `target`, so a
+    /// grant the rule derives on another resource is not installed.
     ///
     /// # Honest scope
     ///
@@ -413,15 +428,13 @@ impl PodStore {
         }
         let mut grants =
             derive_conditional_grants(&admit_static(credential, &rules, target), abac_rule_n3)?;
+        grants.retain(|g| is_iri(&g.grant.object, target));
+        let issued_at = credential.issued_at_unix_secs;
         if let Some(now) = now {
-            // Only grants on `target` that are in their validity period at `now`.
-            grants.retain(|g| {
-                credential.issued_at_unix_secs <= now
-                    && g.not_after_unix_secs >= now
-                    && matches!(&g.grant.object, Term::NamedNode(o) if o == target)
-            });
+            // Only grants that are in their validity period at `now`.
+            grants.retain(|g| issued_at <= now && g.not_after_unix_secs >= now);
         }
-        let mut heads: Vec<String> = grants.iter().filter_map(|g| grant_iri(target, g)).collect();
+        let mut heads: Vec<String> = grants.iter().filter_map(|g| grant_iri(target, g, issued_at)).collect();
         heads.sort_unstable();
         heads.dedup();
         let installed_count = if self.may_install_grants() { heads.len() } else { 0 };
@@ -516,7 +529,10 @@ impl PodStore {
             std::mem::take(&mut self.trust.verdicts).into_iter().partition(gone);
         let added: Vec<[Term; 3]> = new
             .iter()
-            .flat_map(|v| v.grants.iter().filter_map(|g| conditional_grant_head(&v.target, g)))
+            .flat_map(|v| {
+                let issued_at = v.credential.issued_at_unix_secs;
+                v.grants.iter().filter_map(move |g| conditional_grant_head(&v.target, g, issued_at))
+            })
             .flatten()
             .collect();
         kept.extend(new);
@@ -542,6 +558,17 @@ impl PodStore {
         }
         Ok(gone.len())
     }
+}
+
+fn is_iri(term: &Term, iri: &NamedNode) -> bool {
+    matches!(term, Term::NamedNode(n) if n == iri)
+}
+
+fn is_deny(predicate: &NamedNode) -> bool {
+    predicate
+        .as_str()
+        .strip_prefix(AUTH_NS)
+        .is_some_and(|p| matches!(p, "denyRead" | "denyWrite" | "denyAppend" | "denyControl"))
 }
 
 /// v1 PoC: there is no in-store ABAC-rule discovery yet (that is P4 — trust-document
@@ -629,13 +656,16 @@ fn rewrite_auth_view(
 /// - `auth:mode <acl#…>` + `auth:graph <target>` — the access this grant confers;
 /// - `auth:notAfter "<issued_at+freshWithin>"^^xsd:dateTime` — the freshness deadline,
 ///   re-checked against `Session.now` per request (the deferred DYNAMIC freshness check;
-///   a lapsed credential denies *that request* without a re-materialise).
+///   a lapsed credential denies *that request* without a re-materialise);
+/// - `auth:notBefore "<issued_at>"^^xsd:dateTime` — its start, so a grant is never in
+///   force for longer than `freshWithin`, whatever issue time is stated.
 ///
 /// `None` for a derived predicate that is not one of the four access modes.
-fn conditional_grant_head(target: &NamedNode, cg: &ConditionalGrant) -> Option<Vec<[Term; 3]>> {
+fn conditional_grant_head(target: &NamedNode, cg: &ConditionalGrant, issued_at: i64) -> Option<Vec<[Term; 3]>> {
     let mode_iri = mode_iri_for_auth_pred(cg.grant.predicate.as_str())?;
+    let not_before = unix_to_xsd_datetime(issued_at);
     let not_after = unix_to_xsd_datetime(cg.not_after_unix_secs);
-    let grant_iri = grant_iri(target, cg)?;
+    let grant_iri = grant_iri(target, cg, issued_at)?;
     let g = Term::NamedNode(NamedNode::new_unchecked(&grant_iri));
     let xsd_datetime = NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#dateTime");
     Some(vec![
@@ -679,6 +709,11 @@ fn conditional_grant_head(target: &NamedNode, cg: &ConditionalGrant) -> Option<V
             Term::NamedNode(target.clone()),
         ],
         [
+            g.clone(),
+            Term::NamedNode(NamedNode::new_unchecked(format!("{AUTH_NS}notBefore"))),
+            Term::Literal(Literal::new_typed_literal(not_before, xsd_datetime.clone())),
+        ],
+        [
             g,
             Term::NamedNode(NamedNode::new_unchecked(format!("{AUTH_NS}notAfter"))),
             Term::Literal(Literal::new_typed_literal(not_after, xsd_datetime)),
@@ -687,15 +722,16 @@ fn conditional_grant_head(target: &NamedNode, cg: &ConditionalGrant) -> Option<V
 }
 
 /// The IRI of the conditional grant for `cg` on `target`, deterministic in everything the
-/// grant says (holder, mode, graph, deadline): re-running an admission is idempotent, and a
-/// different deadline does not overwrite an earlier one.
-fn grant_iri(target: &NamedNode, cg: &ConditionalGrant) -> Option<String> {
+/// grant says (holder, mode, graph, period): re-running an admission is idempotent, and a
+/// different period does not overwrite an earlier one.
+fn grant_iri(target: &NamedNode, cg: &ConditionalGrant, issued_at: i64) -> Option<String> {
     let mode_iri = mode_iri_for_auth_pred(cg.grant.predicate.as_str())?;
     Some(format!(
-        "urn:sparq:trust-cond?agent={}&mode={}&graph={}&notAfter={}",
+        "urn:sparq:trust-cond?agent={}&mode={}&graph={}&notBefore={}&notAfter={}",
         sparq_reason::n3::encode_for_uri(cg.holder.as_str()),
         sparq_reason::n3::encode_for_uri(mode_iri),
         sparq_reason::n3::encode_for_uri(target.as_str()),
+        sparq_reason::n3::encode_for_uri(&unix_to_xsd_datetime(issued_at)),
         sparq_reason::n3::encode_for_uri(&unix_to_xsd_datetime(cg.not_after_unix_secs)),
     ))
 }
