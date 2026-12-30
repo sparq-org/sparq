@@ -3,8 +3,11 @@
 //! `wasm-bindgen-test-runner`. An unoptimised prover is too slow to be useful.
 #![cfg(target_arch = "wasm32")]
 mod common;
-use common::{checks, issue, Issued, BITS, DOMAIN, LIST, SEED, SESSION, STATUS};
+use common::{
+    checks, issue, issue_for, Issued, BITS, DOMAIN, LIST, SEED, SESSION, SIGNED_BITS, STATUS,
+};
 use js_sys::{Error, Object, Reflect};
+use sparq_merkle_suite::columns::NUMERIC_SCHEMA;
 use sparq_zk_exact_wasm::*;
 use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::JsFuture;
@@ -33,6 +36,14 @@ impl Host {
     host.stored += 1;
     return 'accepted';
   };
+  host.pair = (challenge, from, until, pseudonym) => {
+    if (!(pseudonym instanceof Uint8Array) || pseudonym.length !== 32) throw new Error('pseudonym');
+    const name = pseudonym.join();
+    if (seen.has(name)) return 'replay';
+    const outcome = host.store(challenge, from, until);
+    if (outcome === 'accepted') seen.add(name);
+    return outcome;
+  };
   host.later = async (...args) => { await null; return host.store(...args); };
   host.approve = (answer) => { host.shown.push(answer); return true; };
   return host;
@@ -54,7 +65,12 @@ impl Host {
         self.get("stored").as_f64().unwrap()
     }
     async fn verify(&self, r: &VerifierRequest, bytes: &[u8], store: &str) -> Outcome {
-        settle(r.verify(bytes, DOMAIN, self.get(store).unchecked_into())).await
+        settle(r.verify(bytes, DOMAIN, self.get(store).unchecked_into(), None)).await
+    }
+    async fn pair(&self, r: &VerifierRequest, bytes: &[u8]) -> Outcome {
+        let [store, pair] = ["store", "pair"].map(|name| self.get(name));
+        let pair = Some(pair.unchecked_into());
+        settle(r.verify(bytes, DOMAIN, store.unchecked_into(), pair)).await
     }
 }
 
@@ -106,6 +122,7 @@ struct Present<'a> {
     at: f64,
     clock: HolderClock,
     consent: JsValue,
+    options: Option<PresentOptions>,
 }
 
 impl<'a> Present<'a> {
@@ -118,6 +135,7 @@ impl<'a> Present<'a> {
             at: 6.0,
             clock: host.clock(),
             consent: host.get("approve"),
+            options: None,
         }
     }
     fn run(self, request: &HolderRequest, wallet: &Wallet) -> Result<Vec<u8>, String> {
@@ -131,6 +149,7 @@ impl<'a> Present<'a> {
                 self.at,
                 &self.clock,
                 &self.consent.unchecked_into(),
+                self.options,
             )
             .map_err(message)
     }
@@ -179,6 +198,7 @@ async fn answers_are_accepted_once_and_only_unchanged() {
         &bytes,
         "https://other.example",
         host.get("store").unchecked_into(),
+        None,
     );
     assert_eq!(settle(elsewhere).await, Err("InvalidRequest".into()));
     // Another request of the same verifier has another challenge.
@@ -202,7 +222,7 @@ async fn answers_are_accepted_once_and_only_unchanged() {
         ("async () => 'replay'", "Replay"),
         ("() => 'window'", "Window"),
     ] {
-        let outcome = verifier.verify(&bytes, DOMAIN, function(store).unchecked_into());
+        let outcome = verifier.verify(&bytes, DOMAIN, function(store).unchecked_into(), None);
         assert_eq!(settle(outcome).await, Err(error.into()), "{store}");
     }
     host.at(91.0);
@@ -344,6 +364,91 @@ async fn holder_binding_status_and_pinned_lists() {
     let holder = holder_multikey(SEED.to_vec()).map_err(message).unwrap();
     assert!(issued.credential.document.contains(&holder));
     assert!(holder_multikey(vec![9; 31]).is_err());
+}
+
+#[wasm_bindgen_test]
+async fn conditions_signed_lists_and_pseudonyms() {
+    let host = Host::new();
+    let issued = issue_for(NUMERIC_SCHEMA, true);
+    let list = vec![0; SIGNED_BITS as usize / 8];
+    let template = issued.scoped(&issued.summary(&list)).to_string();
+    let create = || {
+        VerifierRequest::create(&template, &SESSION)
+            .map_err(message)
+            .unwrap()
+    };
+    let verifier = create();
+    let request = HolderRequest::read(&verifier.carrier(), &issued.issuers())
+        .map_err(message)
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_str(&request.explain()).unwrap();
+    assert_eq!(report["conditions"], serde_json::json!(["short-iri"]));
+
+    let mut wallet = wallet(&issued);
+    wallet
+        .add_holder_secret(SEED.to_vec())
+        .map_err(message)
+        .unwrap();
+    wallet
+        .add_status_snapshot(LIST, vec!["revocation".into()], &list, SIGNED_BITS)
+        .map_err(message)
+        .unwrap();
+    let present = |request: &HolderRequest, options: &str| {
+        let mut p = Present::new(&host);
+        p.options = Some(function(options).unchecked_into());
+        p.run(request, &wallet)
+    };
+    // The holder allows nothing by default, and a use number is a number.
+    let refused = Err("Refused".to_owned());
+    assert_eq!(Present::new(&host).run(&request, &wallet), refused);
+    for options in [
+        "{}",
+        "{ chooseUse: () => 0 }",
+        "{ allowConditions: true }",
+        "{ allowConditions: 1, chooseUse: () => 0 }",
+        "{ allowConditions: true, chooseUse: 0 }",
+        "{ allowConditions: true, chooseUse: () => undefined }",
+        "{ allowConditions: true, chooseUse: () => 2 }",
+        "{ allowConditions: true, chooseUse: () => 0.5 }",
+        "{ allowConditions: true, chooseUse: () => { throw new Error('none left'); } }",
+        "{ allowConditions: true, get chooseUse() { throw new Error('closed'); } }",
+    ] {
+        assert_eq!(present(&request, options), refused, "{options}");
+    }
+    let first = r#"{ allowConditions: true, chooseUse: (domain, label, uses) =>
+        domain === "https://shop.example" && label === "vote-2027-03" && uses === 2 ? 0 : 9 }"#;
+    let bytes = present(&request, first).unwrap();
+    let shown = js_sys::Array::from(&host.get("shown"));
+    let shown: serde_json::Value =
+        serde_json::from_str(&shown.get(0).as_string().unwrap()).unwrap();
+
+    // A store for challenges alone never hears of the pseudonym.
+    assert_eq!(
+        host.verify(&verifier, &bytes, "store").await,
+        Err("UnsupportedChecks".into())
+    );
+    assert_eq!(host.stored(), 0.0);
+    let accepted = host.pair(&verifier, &bytes).await.unwrap();
+    assert_eq!(accepted["answer"], true);
+    assert_eq!(accepted["conditions"], report["conditions"]);
+    assert_eq!(accepted["pseudonym"].as_str().unwrap().len(), 44);
+    for member in ["answer", "conditions", "pseudonym", "select"] {
+        assert_eq!(accepted[member], shown[member], "{member}");
+    }
+    assert_eq!(host.pair(&verifier, &bytes).await, Err("Replay".into()));
+
+    // The same use in another request, and the next one.
+    let verifier = create();
+    let request = HolderRequest::read(&verifier.carrier(), &issued.issuers())
+        .map_err(message)
+        .unwrap();
+    let bytes = present(&request, first).unwrap();
+    assert_eq!(host.pair(&verifier, &bytes).await, Err("Replay".into()));
+    let bytes = present(&request, "{ allowConditions: true, chooseUse: () => 1 }").unwrap();
+    let next = host.pair(&verifier, &bytes).await.unwrap();
+    assert_ne!(next["pseudonym"], accepted["pseudonym"]);
+    assert_eq!(host.stored(), 2.0);
+    forget_keys();
 }
 
 /// Second step of three. `examples/cross.rs` makes the request and a native

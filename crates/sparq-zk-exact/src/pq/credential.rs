@@ -39,6 +39,16 @@ impl<'a> Choice<'a> {
             off: !live,
         })
     }
+    /// The position of the chosen issuer in the request, which counts from
+    /// one, and zero for a dead slot. An issuer row that repeats the first one
+    /// as padding has a position without any status list.
+    fn position(&self) -> Wire {
+        let mut position = constant(0);
+        for (i, weight) in self.weights.iter().enumerate() {
+            position += Wire::from(weight.clone()) * Fr::from(i as u64 + 1);
+        }
+        position
+    }
     /// `word` is word `j` of the chosen issuer.
     fn check(&self, j: usize, word: &Wire) -> Result<()> {
         for (row, weight) in self.issuers.chunks(ISSUER_WORDS).zip(&self.weights) {
@@ -230,6 +240,7 @@ pub(crate) fn open(
     live: Bit,
     prior: &[Prior],
     [allow, issuer_only]: [&Bit; 2],
+    shared: Option<&Wire>,
     db: &mut crate::plan::Database,
 ) -> Result<Opened> {
     let shape = &relation.statement.shape;
@@ -281,7 +292,19 @@ pub(crate) fn open(
     }
     let graph = private(cs, registry::graph_word(slot.graph))?;
     let holder = private(cs, slot.holder[0])?;
-    let status = if shape.status {
+    if let Some(shared) = shared {
+        holder.conditional_enforce_equal(shared, &live)?;
+    }
+    let status = if shape.signed {
+        status::signed::check(
+            cs,
+            slot,
+            &live,
+            &choice.position(),
+            &public.snapshots,
+            shape,
+        )?
+    } else if shape.status {
         status::check(
             cs.clone(),
             &slot.entries,

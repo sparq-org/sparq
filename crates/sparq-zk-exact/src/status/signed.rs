@@ -4,7 +4,7 @@ use super::*;
 use crate::{Issuer, IssuerKey, Request};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
-use sparq_merkle_suite::columns;
+use sparq_merkle_suite::columns::{self, registry};
 use sparq_zk::sig;
 
 const SIGNED: u64 = u64::from_be_bytes(*b"EXACTSM1");
@@ -15,11 +15,43 @@ const LISTS: usize = 8;
 const MIN_ROOTS: usize = (Snapshot::MIN_SIGNED_BITS as usize).div_ceil(BLOCK);
 const LIGHT_LISTS: usize = ROOTS / MIN_ROOTS;
 
+/// The part of an [`Issuer`] that a summary names. It leaves out the registry
+/// root, so a new root of the issuer needs no new summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Signer {
+    schema: u64,
+    iri: String,
+    method: String,
+    key: SignerKey,
+}
+
+/// The type of the issuer key selects the signature format.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SignerKey {
+    Hidden(sig::PublicKey),
+    Registry(registry::Key),
+}
+
+impl Signer {
+    fn of(issuer: &Issuer) -> Result<Self> {
+        Ok(Self {
+            schema: issuer.schema,
+            iri: issuer.iri.clone(),
+            method: issuer.method.clone(),
+            key: match &issuer.key {
+                IssuerKey::Hidden(key) => SignerKey::Hidden(*key),
+                IssuerKey::Registry { key, .. } => SignerKey::Registry(key.clone()),
+                IssuerKey::Linkable(_) => return Err(Error::Issuer),
+            },
+        })
+    }
+}
+
 /// An issuer-authenticated public summary. Validity is checked separately
 /// against the entire request window. Use the same key as for issuance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedSnapshot {
-    issuer: Issuer,
+    signer: Signer,
     url: String,
     purpose: Purpose,
     len: u64,
@@ -42,6 +74,33 @@ impl Snapshot {
         as_of: u64,
         expires: u64,
     ) -> Result<SignedSnapshot> {
+        let mut cert = self.summary(issuer, as_of, expires)?;
+        if cert.signer.key != SignerKey::Hidden(key.public_key()) {
+            return Err(Error::Issuer);
+        }
+        cert.signature = sig::signature_to_hex(&sig::sign_deterministic(key, &cert.message()?));
+        Ok(cert)
+    }
+
+    /// [`Self::sign`] for an issuer of the post-quantum method. The summary
+    /// does not depend on the registry root that `issuer` names.
+    pub fn sign_registry(
+        &self,
+        issuer: &Issuer,
+        key: &registry::SigningKey,
+        as_of: u64,
+        expires: u64,
+    ) -> Result<SignedSnapshot> {
+        let mut cert = self.summary(issuer, as_of, expires)?;
+        if cert.signer.key != SignerKey::Registry(key.public_key()) {
+            return Err(Error::Issuer);
+        }
+        cert.signature = crate::service::mb(&key.sign_status(&cert.status()));
+        Ok(cert)
+    }
+
+    // All fields of a summary, not yet signed.
+    fn summary(&self, issuer: &Issuer, as_of: u64, expires: u64) -> Result<SignedSnapshot> {
         let purpose = match self.purposes {
             1 => Purpose::Revocation,
             2 => Purpose::Suspension,
@@ -50,8 +109,8 @@ impl Snapshot {
         if self.len < Self::MIN_SIGNED_BITS || as_of >= expires {
             return Err(Error::Credential);
         }
-        let mut cert = SignedSnapshot {
-            issuer: issuer.clone(),
+        let cert = SignedSnapshot {
+            signer: Signer::of(issuer)?,
             url: self.source.clone(),
             purpose,
             len: self.len,
@@ -61,10 +120,9 @@ impl Snapshot {
             digest: field(&self.digest).ok_or(Error::Credential)?,
             signature: String::new(),
         };
-        if issuer.key != IssuerKey::Hidden(key.public_key()) || cert.digest.is_zero() {
+        if cert.digest.is_zero() {
             return Err(Error::Issuer);
         }
-        cert.signature = sig::signature_to_hex(&sig::sign_deterministic(key, &cert.message()?));
         Ok(cert)
     }
 }
@@ -89,14 +147,28 @@ fn tree_digest(url: &str, purpose: Purpose, roots: &[Fr]) -> Result<Fr> {
 }
 
 impl SignedSnapshot {
+    // What a registry key signs.
+    fn status(&self) -> registry::Status<'_> {
+        registry::Status {
+            issuer: &self.signer.iri,
+            method: &self.signer.method,
+            schema: self.signer.schema,
+            digest: self.digest,
+            bits: self.len,
+            as_of: self.as_of,
+            expires: self.expires,
+        }
+    }
+
+    // What a Baby Jubjub key signs.
     fn message(&self) -> Result<Fr> {
         let [a, b] =
-            columns::identity(&self.issuer.iri, &self.issuer.method).map_err(|_| Error::Issuer)?;
+            columns::identity(&self.signer.iri, &self.signer.method).map_err(|_| Error::Issuer)?;
         Ok(hash(&[
             SIGNED.into(),
             a,
             b,
-            self.issuer.schema.into(),
+            self.signer.schema.into(),
             self.digest,
             self.len.into(),
             self.as_of.into(),
@@ -126,21 +198,23 @@ impl SignedSnapshot {
 
     /// Authenticate a detached summary with an independently resolved issuer.
     pub fn read(issuer: &Issuer, bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > crate::service::request_bounds(false).0 {
+        Self::read_from(Signer::of(issuer)?, bytes)
+    }
+
+    fn read_from(signer: Signer, bytes: &[u8]) -> Result<Self> {
+        let pq = matches!(signer.key, SignerKey::Registry(_));
+        if bytes.len() > crate::service::request_bounds(pq).0 {
             return Err(Error::Capacity);
         }
         let v = serde_json::from_slice(bytes).map_err(|_| Error::Encoding)?;
-        let cert = Self::parse(issuer, &v)?;
+        let cert = Self::parse(signer, &v)?;
         if cert.encode() != bytes {
             return Err(Error::Encoding);
         }
         Ok(cert)
     }
 
-    fn parse(issuer: &Issuer, v: &Value) -> Result<Self> {
-        let IssuerKey::Hidden(pk) = &issuer.key else {
-            return Err(Error::Issuer);
-        };
+    fn parse(signer: Signer, v: &Value) -> Result<Self> {
         let number = |k: &str| v[k].as_u64().ok_or(Error::Encoding);
         let text = |k: &str| v[k].as_str().ok_or(Error::Encoding);
         let purpose = match text("purpose")? {
@@ -166,10 +240,8 @@ impl SignedSnapshot {
             .map(|b| field(b.try_into().expect("field width")).ok_or(Error::Encoding))
             .collect::<Result<Vec<_>>>()?;
         let digest = tree_digest(url, purpose, &roots)?;
-        let signature = text("signature")?;
-        let sig = sig::signature_from_hex(signature).ok_or(Error::Encoding)?;
         let cert = Self {
-            issuer: issuer.clone(),
+            signer,
             url: url.into(),
             purpose,
             len,
@@ -177,12 +249,39 @@ impl SignedSnapshot {
             expires,
             roots,
             digest,
-            signature: sig::signature_to_hex(&sig),
+            signature: text("signature")?.into(),
         };
-        if digest.is_zero() || !sig::verify(pk, &cert.message()?, &sig) {
+        if digest.is_zero() || !cert.signed()? {
             return Err(Error::Issuer);
         }
         Ok(cert)
+    }
+
+    // The signature has one spelling, so the text of a summary has too.
+    fn signed(&self) -> Result<bool> {
+        let text = &self.signature;
+        match &self.signer.key {
+            SignerKey::Hidden(key) => {
+                let sig = sig::signature_from_hex(text).ok_or(Error::Encoding)?;
+                if sig::signature_to_hex(&sig) != *text {
+                    return Err(Error::Encoding);
+                }
+                Ok(sig::verify(key, &self.message()?, &sig))
+            }
+            SignerKey::Registry(key) => {
+                let sig = crate::service::multibase(text)?;
+                Ok(key.verify_status(&self.status(), &sig))
+            }
+        }
+    }
+
+    /// The same summary by a registry issuer.
+    #[cfg(test)]
+    pub(crate) fn signed_by(&self, issuer: &Issuer, key: &registry::SigningKey) -> Self {
+        let mut cert = self.clone();
+        cert.signer = Signer::of(issuer).unwrap();
+        cert.signature = crate::service::mb(&key.sign_status(&cert.status()));
+        Self::read(issuer, &cert.encode()).unwrap()
     }
 
     /// Sign other subtree roots, as an issuer with its own signer could.
@@ -193,7 +292,8 @@ impl SignedSnapshot {
         cert.digest = tree_digest(&cert.url, cert.purpose, &cert.roots).unwrap();
         let message = cert.message().unwrap();
         cert.signature = sig::signature_to_hex(&sig::sign_deterministic(key, &message));
-        Self::read(&cert.issuer, &cert.encode()).unwrap()
+        let bytes = cert.encode();
+        Self::read_from(cert.signer, &bytes).unwrap()
     }
 
     /// The signed list URL, purpose and as-of instant in Unix seconds.
@@ -215,7 +315,7 @@ impl SignedSnapshot {
     /// An honest issuer signs one description only, so a holder should refuse
     /// both. Summaries for different instants are not compared.
     pub fn conflicts(&self, other: &Self) -> bool {
-        self.issuer == other.issuer
+        self.signer == other.signer
             && self.list() == other.list()
             && (self.digest, self.len, self.expires) != (other.digest, other.len, other.expires)
     }
@@ -266,7 +366,8 @@ impl SignedStatus {
         let mut count = 0;
         for (i, list) in self.lists.iter().enumerate() {
             let cert = &list.snapshot;
-            if req.issuers.get(list.issuer) != Some(&cert.issuer) {
+            let issuer = req.issuers.get(list.issuer).ok_or(Error::Issuer)?;
+            if Signer::of(issuer)? != cert.signer {
                 return Err(Error::Issuer);
             }
             if i != 0 && self.lists[i - 1].order() >= list.order() {
@@ -326,7 +427,7 @@ impl SignedStatus {
             let key = issuers.get(issuer).ok_or(Error::Issuer)?;
             lists.push(StatusList {
                 issuer,
-                snapshot: SignedSnapshot::parse(key, row)?,
+                snapshot: SignedSnapshot::parse(Signer::of(key)?, row)?,
             });
         }
         Ok(Self {

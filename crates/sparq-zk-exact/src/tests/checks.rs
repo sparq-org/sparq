@@ -3,9 +3,9 @@ use crate::artifacts::{local, Template};
 use columns::{ProofTimes, Purpose};
 use sparq_merkle_suite::metadata::multikey;
 
-const URL: &str = "https://list.example/license";
+pub(super) const URL: &str = "https://list.example/license";
 const INSTANT: i64 = 1767225600000;
-fn status(index: u32, name: &str, purpose: &str) -> String {
+pub(super) fn status(index: u32, name: &str, purpose: &str) -> String {
     format!(
         r#"<urn:vc> <https://www.w3.org/2018/credentials#credentialStatus> _:{name} .
 _:{name} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/ns/credentials/status#BitstringStatusListEntry> .

@@ -3,6 +3,8 @@ use crate::{artifacts::pq_template, relation::Slot};
 use columns::registry::{self, Registry, SigningKey};
 use sha2::Digest as _;
 
+mod checks;
+
 pub(crate) struct Authority {
     pub secret: SigningKey,
     pub iri: String,
@@ -281,20 +283,13 @@ fn registry_admission() {
     let mut holder = r.clone();
     holder.checks.holder_binding = Some(vec![]);
     holder.admit(r.verification_key).unwrap();
-    let mut pseudonym = r.clone();
-    pseudonym.checks.pseudonym = Some(crate::Pseudonym {
-        label: "vote".into(),
-        uses: 1,
-    });
-    let shape = r.shape().unwrap();
-    for (pseudonym, signed) in [(true, false), (false, true)] {
-        let wrong = crate::admission::Shape {
-            pseudonym,
-            signed,
-            ..shape.clone()
-        };
-        assert!(matches!(wrong.check(), Err(Error::Capacity)));
-    }
+    // A linkable or a joint proof has no registry issuers.
+    let wrong = crate::admission::Shape {
+        linkable: true,
+        ..r.shape().unwrap()
+    };
+    assert!(matches!(wrong.check(), Err(Error::Capacity)));
+    // Signed status names a list for each issuer.
     let mut listed = r.clone();
     listed.checks.signed_status = Some(crate::SignedStatus {
         max_age_seconds: 1,
@@ -302,8 +297,7 @@ fn registry_admission() {
     });
     let mut conditioned = r.clone();
     conditioned.checks.conditions = vec![crate::Condition::ShortText];
-    // A query that needs a condition is refused, whether or not the request
-    // names it.
+    // A request names exactly the conditions that its query needs.
     let two = |schema| {
         let docs = [(1, amount(1)), (2, amount(2))];
         let mut r = pq_request(wallet(schema, &docs).0, "");
@@ -321,19 +315,21 @@ fn registry_admission() {
     assert_eq!(need(&unnamed), [crate::Condition::ShortIri]);
     let mut named = unnamed.clone();
     named.checks.conditions = need(&unnamed);
+    named.admit(r.verification_key).unwrap();
     let mut total = two(columns::NUMERIC_SCHEMA);
     total.query = "PREFIX : <urn:payments:> \
          ASK { { SELECT (SUM(?x) AS ?t) { ?s :p ?x } } FILTER(BOUND(?t)) }"
         .into();
     assert_eq!(need(&total), [crate::Condition::TotalRange]);
-    assert!(total.admit(r.verification_key).is_err());
-    total.checks.conditions = need(&total);
+    let mut bounded = total.clone();
+    bounded.checks.conditions = need(&total);
+    bounded.admit(r.verification_key).unwrap();
     let mut dates = two(columns::NUMERIC_SCHEMA);
     dates.query = "ASK { ?s <https://schema.org/birthDate> ?d }".into();
     assert_eq!(need(&dates), [crate::Condition::FewRows]);
     assert_eq!(dates.admit(r.verification_key).err(), None);
     dates.checks.conditions = need(&dates);
-    for bad in [pseudonym, listed, conditioned, unnamed, named, total, dates] {
+    for bad in [listed, conditioned, unnamed, total, dates] {
         assert!(bad.admit(r.verification_key).is_err());
         assert!(bad.explain().first_failure.is_some());
         assert!(crate::pq::prove(
@@ -578,16 +574,23 @@ pub(crate) fn parity(
     if std::env::var_os("SPARQ_PQ_PARITY").is_none() || inputs.agreement.is_some() {
         return;
     }
+    let keys: Vec<_> = inputs.keys.iter().map(hash_holder).collect();
     // A fresh thread keeps the replay out of the caller's thread-local
     // counters (native preparations, local template traces).
     std::thread::scope(|s| {
         if let Err(e) = s
-            .spawn(|| replay(req, selected, inputs.snapshots, classic))
+            .spawn(|| replay(req, selected, inputs.snapshots, &keys, classic))
             .join()
         {
             std::panic::resume_unwind(e);
         }
     });
+}
+
+/// The registry secret that stands for a Baby Jubjub holder key.
+fn hash_holder(key: &sparq_zk::sig::SecretKey) -> registry::HolderSecret {
+    let key = sparq_merkle_suite::metadata::multikey(&key.public_key()).unwrap();
+    registry::HolderSecret::from_seed(sha2::Sha256::digest(key).into())
 }
 
 /// The document with each Baby Jubjub holder key replaced by a hash holder key.
@@ -611,13 +614,10 @@ fn replay(
     req: &Request,
     selected: &[&Imported],
     snapshots: &[crate::Snapshot],
+    holder_secrets: &[registry::HolderSecret],
     classic: &Relation,
 ) {
     if req.link_key().is_some()
-        || req.checks.holder_binding.is_some()
-        || req.checks.pseudonym.is_some()
-        || req.checks.signed_status.is_some()
-        || !req.checks.conditions.is_empty()
         || req.input_commitment.is_some()
         || req.trust_list.is_some()
         || selected.iter().any(|c| c.source.is_none())
@@ -691,11 +691,34 @@ fn replay(
         })
         .collect();
     let refs: Vec<&Imported> = wallet.iter().collect();
+    // The issuers sign the same lists.
+    if let Some(policy) = &mut twin.checks.signed_status {
+        for list in &mut policy.lists {
+            let by = &twin.issuers[list.issuer];
+            list.snapshot = list.snapshot.signed_by(by, &authority_for(&by.method));
+        }
+    }
+    // Only the size of a circuit decides on few rows, and the methods differ
+    // in that.
+    if let Err(Error::NeededConditions(own)) = twin.admit(twin.verification_key) {
+        let rest = |list: &[crate::Condition]| {
+            let mut list = list.to_vec();
+            list.retain(|c| *c != crate::Condition::FewRows);
+            list
+        };
+        assert_eq!(rest(&own.to_vec()), rest(&req.checks.conditions));
+        twin.checks.conditions = own.to_vec();
+    }
     let plan = twin
         .admit(twin.verification_key)
         .unwrap_or_else(|e| panic!("post-quantum admission {e:?}: {}", req.query));
+    // The holder has chosen this use for the classic pseudonym.
+    let index = ark_ff::PrimeField::into_bigint(classic.pseudonym.index).0[0] as u8;
+    let choose = move |_: &str, _: &crate::Pseudonym| Some(index);
     let pq_inputs = Inputs {
         snapshots,
+        holder_secrets,
+        choose_use: twin.checks.pseudonym.is_some().then_some(&choose),
         ..chosen()
     };
     let rel = Relation::select(&twin, &plan, &refs, &pq_inputs)
@@ -1472,6 +1495,9 @@ mod odd_rows {
         let mut r = pq_request(issuers, &format!("PREFIX : <urn:payments:> {query}"));
         r.max_credentials = 2;
         r.max_results = 256;
+        if query.contains("ORDER BY ?s") {
+            r.checks.conditions = vec![crate::Condition::ShortIri];
+        }
         let plan = r.admit(r.verification_key).unwrap();
         [[0, 1], [1, 0]].iter().any(|order| {
             let slots = order.map(|i| &wallet[i]);
@@ -1551,19 +1577,24 @@ mod odd_rows {
         assert_eq!(with_another_value(queries), [false, true]);
     }
 
-    // The order would compare signed subject keys of two issuers.
+    // The order of the subjects of two issuers follows from their terms and
+    // never from the signed subject keys.
     #[test]
-    fn subject_keys_of_two_issuers_order_nothing() {
-        let docs = [(1, age(1, &[])), (2, age(2, &[]))];
-        let (issuers, _) = wallet(columns::NUMERIC_SCHEMA, &docs);
-        let query = "ASK { { SELECT ?v { ?s :amount ?v } ORDER BY ?s LIMIT 1 } FILTER(?v = 1) }";
-        let mut r = pq_request(issuers, &format!("PREFIX : <urn:payments:> {query}"));
-        r.admit(r.verification_key).unwrap();
-        r.max_credentials = 2;
-        assert!(matches!(
-            r.admit(r.verification_key),
-            Err(Error::UnsupportedQuery)
-        ));
+    fn a_copy_with_another_sort_key_erases_nothing() {
+        let first = |v: u32| {
+            let query = format!(
+                "ASK {{ {{ SELECT ?v {{ ?s :amount ?v }} ORDER BY ?s LIMIT 1 }} FILTER(?v = {v}) }}"
+            );
+            let b = amount("a", 1) + &amount("m", 2);
+            let edit = |t: &mut Table, a: &Table| {
+                let row = a.pages[AMOUNT][0];
+                let i = t.pages[AMOUNT].iter().position(|r| *r == row).unwrap();
+                let last = columns::table::subject_key(&NamedNode::new_unchecked("urn:z"));
+                t.subject_keys[AMOUNT][i] = last.unwrap();
+            };
+            shown(columns::NUMERIC_SCHEMA, &amount("a", 1), &b, edit, &query)
+        };
+        assert_eq!([2, 1].map(first), [false, true]);
     }
 
     #[test]

@@ -2170,7 +2170,6 @@ impl Program {
             slots,
             max,
             profile,
-            false,
             report,
         )
     }
@@ -2180,11 +2179,9 @@ impl Program {
         slots: u8,
         max: u32,
         profile: u64,
-        registry: bool,
         report: &mut ResourceReport,
     ) -> Result<Self> {
-        // The post-quantum method defines no data conditions.
-        let retried = !parsed.inspect && !registry;
+        let retried = !parsed.inspect;
         Self::alternatives(parsed, slots, max, profile, report, retried, false)
     }
 

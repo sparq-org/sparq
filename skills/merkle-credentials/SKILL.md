@@ -522,8 +522,12 @@ schema and epoch. Give the holder the credential, signed root and
 `Imported::import_registry` checks both signatures and the path.
 
 For holder binding use `registry::holder_multikey(&secret)` with a dedicated
-`registry::HolderSecret::from_seed(seed)` per issuer. Keep the seed separate
-from curve keys. See [post-quantum exact answers](../zk-answers/SKILL.md#post-quantum-exact-answers).
+`registry::HolderSecret::from_seed(seed)` per issuer. Only
+[pseudonyms](../zk-answers/references/exact-pseudonym.md#post-quantum-method) over
+several credentials need one secret for all of them. Keep the seed separate from
+curve keys. `key.sign_status(&status)` signs status summaries under a context of its
+own. Call it through [`Snapshot::sign_registry`](../zk-answers/references/exact-status.md).
+See [post-quantum exact answers](../zk-answers/SKILL.md#post-quantum-exact-answers).
 
 ## Signed tables
 

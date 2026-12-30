@@ -10,15 +10,15 @@
 //!
 //! Calls run on the calling thread, so use a worker in a browser. A trap (for
 //! example, no memory left) leaves the instance unusable: load a new one.
-use js_sys::{Function, Promise, Uint8Array};
+use js_sys::{Array, Function, Promise, Uint8Array};
 use sparq_merkle_suite::columns::{registry, Purpose};
 use sparq_zk_exact::{
     pq,
     service::{AcceptOnce, ReleaseClock, ReleaseSlot, StoredRequest},
-    Digest, Error, Evidence, Imported, Inputs, Request, Snapshot, TrustList,
+    Digest, Error, Evidence, Imported, Inputs, Pseudonym, Request, Snapshot, TrustList,
 };
 use std::cell::Cell;
-use wasm_bindgen::prelude::*;
+use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::{future_to_promise, JsFuture};
 use zeroize::Zeroizing;
 
@@ -48,6 +48,27 @@ export type AcceptOnce = (
   from: number,
   until: number,
 ) => "accepted" | "replay" | "window" | Promise<"accepted" | "replay" | "window">;
+/**
+ * `AcceptOnce` for a request with a pseudonym: the same transaction records
+ * the challenge and the pseudonym, only if neither is recorded yet. All
+ * requests share the recorded pseudonyms.
+ */
+export type AcceptPseudonym = (
+  challenge: Uint8Array,
+  from: number,
+  until: number,
+  pseudonym: Uint8Array,
+) => "accepted" | "replay" | "window" | Promise<"accepted" | "replay" | "window">;
+/** What a holder allows beyond the plain checks. Nothing by default. */
+export interface PresentOptions {
+  /** Prove the data conditions that the request names. */
+  allowConditions?: boolean;
+  /**
+   * Choose the use number of a pseudonym, below `uses`. Anything else
+   * declines. Count the uses per holder secret, domain and label.
+   */
+  chooseUse?: (domain: string, label: string, uses: number) => number | undefined;
+}
 /** Sees the exact answer as JSON. Only `true` releases the presentation. */
 export type Consent = (answer: string) => boolean;
 "#;
@@ -65,6 +86,14 @@ extern "C" {
     /// The verifier's durable replay store.
     #[wasm_bindgen(typescript_type = "AcceptOnce", extends = Function)]
     pub type AcceptOnceCallback;
+    #[wasm_bindgen(typescript_type = "AcceptPseudonym", extends = Function)]
+    pub type AcceptPseudonymCallback;
+    #[wasm_bindgen(typescript_type = "PresentOptions")]
+    pub type PresentOptions;
+    #[wasm_bindgen(method, structural, getter, catch, js_name = allowConditions)]
+    fn allow_conditions(this: &PresentOptions) -> std::result::Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, structural, getter, catch, js_name = chooseUse)]
+    fn choose_use(this: &PresentOptions) -> std::result::Result<JsValue, JsValue>;
     /// The holder's decision on the exact answer.
     #[wasm_bindgen(typescript_type = "Consent", extends = Function)]
     pub type ConsentCallback;
@@ -140,18 +169,29 @@ impl VerifierRequest {
 
     /// Verify a presentation for `domain`, then ask the store to accept its
     /// challenge once. The answer appears only after the store accepts.
+    ///
+    /// A request with a pseudonym asks `acceptPseudonym` instead, and refuses
+    /// without one.
     pub fn verify(
         &self,
         presentation: &[u8],
         domain: &str,
         accept_once: AcceptOnceCallback,
+        #[wasm_bindgen(js_name = acceptPseudonym)] accept_pseudonym: Option<
+            AcceptPseudonymCallback,
+        >,
     ) -> AcceptancePromise {
         let deferred = Deferred::default();
         let checked = self.0.verify_pq(presentation, domain, &deferred);
         future_to_promise(async move {
             let accepted = async {
                 let accepted = checked?;
-                store_once(&accept_once, deferred.0.take().ok_or(Error::Store)?).await?;
+                let entry = deferred.0.take().ok_or(Error::Store)?;
+                let store: &Function = match entry.pseudonym {
+                    None => &accept_once,
+                    Some(_) => accept_pseudonym.as_ref().ok_or(Error::UnsupportedChecks)?,
+                };
+                store_once(store, entry).await?;
                 Ok(accepted)
             };
             let accepted = accepted.await.map_err(thrown)?;
@@ -161,26 +201,57 @@ impl VerifierRequest {
     }
 }
 
-/// Holds the challenge of a presentation that passed every other check, for
+struct Entry {
+    challenge: Digest,
+    from: u64,
+    until: u64,
+    pseudonym: Option<Digest>,
+}
+
+/// Holds the entry of a presentation that passed every other check, for
 /// the asynchronous store. `verify` reveals nothing until that store accepts.
 #[derive(Default)]
-struct Deferred(Cell<Option<(Digest, u64, u64)>>);
+struct Deferred(Cell<Option<Entry>>);
+
+impl Deferred {
+    fn keep(&self, challenge: Digest, from: u64, until: u64, pseudonym: Option<Digest>) {
+        self.0.set(Some(Entry {
+            challenge,
+            from,
+            until,
+            pseudonym,
+        }));
+    }
+}
 
 impl AcceptOnce for Deferred {
     fn accept_once(&self, challenge: Digest, from: u64, until: u64) -> Result<()> {
-        self.0.set(Some((challenge, from, until)));
+        self.keep(challenge, from, until, None);
+        Ok(())
+    }
+    fn accept_once_with_pseudonym(
+        &self,
+        challenge: Digest,
+        from: u64,
+        until: u64,
+        pseudonym: Digest,
+    ) -> Result<()> {
+        self.keep(challenge, from, until, Some(pseudonym));
         Ok(())
     }
 }
 
-async fn store_once(store: &Function, (challenge, from, until): (Digest, u64, u64)) -> Result<()> {
+async fn store_once(store: &Function, entry: Entry) -> Result<()> {
+    let arguments = Array::of3(
+        &Uint8Array::from(&entry.challenge[..]),
+        &(entry.from as f64).into(),
+        &(entry.until as f64).into(),
+    );
+    if let Some(pseudonym) = entry.pseudonym {
+        arguments.push(&Uint8Array::from(&pseudonym[..]));
+    }
     let outcome = store
-        .call3(
-            &JsValue::NULL,
-            &Uint8Array::from(&challenge[..]),
-            &(from as f64).into(),
-            &(until as f64).into(),
-        )
+        .apply(&JsValue::NULL, &arguments)
         .map_err(|_| Error::Store)?;
     let outcome = JsFuture::from(Promise::resolve(&outcome))
         .await
@@ -308,6 +379,7 @@ impl HolderRequest {
     /// `selection` holds wallet indices in dataset order. `minRegistry` is
     /// the smallest anonymity set the holder accepts in any listed registry;
     /// zero refuses. `consent` runs after proving and sees the exact answer.
+    /// Data conditions and pseudonyms need the holder's `options`.
     #[allow(clippy::too_many_arguments)]
     pub fn present(
         &self,
@@ -318,6 +390,7 @@ impl HolderRequest {
         at: f64,
         clock: &HolderClock,
         consent: &ConsentCallback,
+        options: Option<PresentOptions>,
     ) -> JsResult<Vec<u8>> {
         let consent = |_: &Request, e: &Evidence| {
             let answer = JsValue::from(wire::evidence(e));
@@ -330,10 +403,30 @@ impl HolderRequest {
             clock,
             consent: &consent,
         };
+        // An option that is absent, throws or has another type allows nothing.
+        let option = |read: fn(&PresentOptions) -> std::result::Result<JsValue, JsValue>| {
+            options.as_ref().and_then(|o| read(o).ok())
+        };
+        let chosen = option(PresentOptions::choose_use).and_then(|v| v.dyn_into::<Function>().ok());
+        let named = self.0.request().checks.pseudonym.is_some();
+        let choose = |domain: &str, policy: &Pseudonym| {
+            let [domain, label] = [domain, &policy.label].map(JsValue::from);
+            let index =
+                chosen
+                    .as_ref()?
+                    .call3(&JsValue::NULL, &domain, &label, &policy.uses.into());
+            index
+                .ok()?
+                .as_f64()
+                .and_then(second)
+                .and_then(|i| i.try_into().ok())
+        };
         let inputs = Inputs {
             holder_secrets: &wallet.secrets,
             snapshots: &wallet.snapshots,
             min_registry,
+            allow_conditions: option(PresentOptions::allow_conditions) == Some(JsValue::TRUE),
+            choose_use: (named && chosen.is_some()).then_some(&choose),
             ..Inputs::default()
         };
         self.0

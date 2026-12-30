@@ -1,10 +1,14 @@
 //! Native tests of the JSON forms. `tests/node.rs` covers the bindings.
 #![cfg(not(target_arch = "wasm32"))]
 mod common;
-use common::{checks, issue};
+use common::{checks, issue, issue_for};
 use serde_json::{json, Value};
-use sparq_zk_exact::{service::StoredRequest, Error, Imported, TrustList};
-use sparq_zk_exact_wasm::wire::*;
+use sparq_merkle_suite::columns::NUMERIC_SCHEMA;
+use sparq_zk_exact::{
+    service::{Acceptance, StoredRequest},
+    Condition, Error, Evidence, Imported, TrustList,
+};
+use sparq_zk_exact_wasm::wire::{self, *};
 
 #[test]
 fn wallet_material_and_issuers_round_trip() {
@@ -61,6 +65,97 @@ fn templates_reach_the_request_unchanged() {
     assert_eq!(r.issuers, std::slice::from_ref(&issued.issuer));
     template["issuers"] = issued.template()["issuers"].clone();
     assert_eq!(decode_template(&template.to_string()), Err(Error::Issuer));
+}
+
+#[test]
+fn conditions_signed_lists_and_pseudonyms_reach_the_request() {
+    let issued = issue_for(NUMERIC_SCHEMA, true);
+    let summary = issued.summary(&[0; common::SIGNED_BITS as usize / 8]);
+    let template = issued.scoped(&summary);
+    let r = decode_template(&template.to_string()).unwrap();
+    assert_eq!(r.checks.conditions, [Condition::ShortIri]);
+    let pseudonym = r.checks.pseudonym.as_ref().unwrap();
+    assert_eq!((&*pseudonym.label, pseudonym.uses), ("vote-2027-03", 2));
+    let signed = r.checks.signed_status.as_ref().unwrap();
+    assert_eq!(signed.max_age_seconds, 89);
+    assert_eq!(signed.lists.len(), 1);
+    assert_eq!(signed.lists[0].issuer, 0);
+    assert_eq!(signed.lists[0].snapshot.encode(), summary.as_bytes());
+    StoredRequest::create_pq(r, common::SESSION).unwrap();
+
+    type Change = fn(&mut Value);
+    let changes: [(Change, Error); 9] = [
+        (|c| c["conditions"] = json!(["short"]), Error::Encoding),
+        (|c| c["conditions"] = "short-iri".into(), Error::Encoding),
+        (|c| c["pseudonym"]["uses"] = 256.into(), Error::Encoding),
+        (|c| c["pseudonym"]["index"] = 0.into(), Error::Encoding),
+        (|c| c["signedStatus"]["maxAge"] = 1.into(), Error::Encoding),
+        (
+            |c| c["signedStatus"]["lists"][0]["url"] = "".into(),
+            Error::Encoding,
+        ),
+        (
+            |c| c["signedStatus"]["lists"][0]["issuer"] = 1.into(),
+            Error::Issuer,
+        ),
+        // Another spelling, and another signed value.
+        (
+            |c| {
+                let text = &mut c["signedStatus"]["lists"][0]["summary"];
+                *text = format!("{} ", text.as_str().unwrap()).into();
+            },
+            Error::Encoding,
+        ),
+        (
+            |c| {
+                let text = &mut c["signedStatus"]["lists"][0]["summary"];
+                let changed = text.as_str().unwrap().replace(":91", ":92");
+                *text = changed.into();
+            },
+            Error::Issuer,
+        ),
+    ];
+    for (i, (change, error)) in changes.into_iter().enumerate() {
+        let mut wrong = template.clone();
+        change(&mut wrong["checks"]);
+        assert_eq!(decode_template(&wrong.to_string()), Err(error), "{i}");
+    }
+}
+
+#[test]
+fn an_answer_shows_its_conditions_and_its_pseudonym() {
+    let mut accepted = Acceptance {
+        conditions: vec![],
+        session: common::SESSION,
+        pseudonym: None,
+        answer: false,
+        select: None,
+        graph: None,
+    };
+    let mut evidence = Evidence {
+        conditions: vec![],
+        answer: false,
+        select: None,
+        graph: None,
+        commitment: [0; 32],
+        pseudonym: None,
+        proof: vec![],
+    };
+    let read = |text: String| serde_json::from_str::<Value>(&text).unwrap();
+    let session = "uAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM";
+    let plain = json!({"answer": false, "session": session});
+    assert_eq!(read(acceptance(&accepted)), plain);
+    assert_eq!(read(wire::evidence(&evidence)), json!({"answer": false}));
+    accepted.conditions = vec![Condition::ShortIri, Condition::TotalRange];
+    accepted.pseudonym = Some(common::SESSION);
+    evidence.conditions.clone_from(&accepted.conditions);
+    evidence.pseudonym = accepted.pseudonym;
+    let mut shown = json!({
+        "answer": false, "conditions": ["short-iri", "total-range"], "pseudonym": session,
+    });
+    assert_eq!(read(wire::evidence(&evidence)), shown);
+    shown["session"] = session.into();
+    assert_eq!(read(acceptance(&accepted)), shown);
 }
 
 #[test]

@@ -557,6 +557,14 @@ commitment as `input_commitment` and supply the agreement in `Inputs::agreement`
 Keep the opening private. Reuse links presentations. Linkable suites are refused under
 this method.
 
+[Data conditions](references/exact-queries.md#data-conditions),
+[signed status](references/exact-status.md) and
+[pseudonyms](references/exact-pseudonym.md#post-quantum-method) work here too.
+Registry issuers sign a status summary with `Snapshot::sign_registry`. A new registry
+root keeps the summary valid. A pseudonym uses the same hash holder secret in every
+selected credential. The method needs `few-rows` for fewer queries than Groth16, so take the
+conditions from `Request::explain().conditions` and not from `Plan::with_schema`.
+
 ### Post-quantum answers in JavaScript
 
 The unpublished [`sparq-zk-exact-wasm`](../../crates/sparq-zk-exact-wasm/README.md) crate
@@ -567,20 +575,29 @@ between it and native builds. Build the bindings from source.
   the 32-byte session, then `VerifierRequest.restore(carrier, issuers, session)` and
   `await verify(presentation, domain, acceptOnce)`. The callback must check the window and
   record the challenge in one durable transaction. Only `"accepted"` accepts.
-  Parse the returned JSON for `session`, `answer` and any `select` or `graph` result.
+  Parse the returned JSON for `session`, `answer` and any `select`, `graph`, `conditions`
+  and `pseudonym`. For a request with a pseudonym also pass
+  `acceptPseudonym(challenge, from, until, pseudonym)`, which records both values in one
+  transaction. Without it the verifier refuses.
 - As holder, call `HolderRequest.read(carrier, issuers)`, `explain()`, then
   `present(origin, wallet, selection, minRegistry, at, clock, consent)` with a `Wallet`
   filled by `importCredential`, `addHolderSecret` and `addStatusSnapshot`.
   Pass wallet indices as a `Uint32Array` in dataset order. Use Rust for presenting
   against an input commitment. JavaScript supports verification of these requests.
+  A last argument `{allowConditions: true, chooseUse: (domain, label, uses) => index}`
+  opts in to data conditions and to a pseudonym.
 - The template is JSON with `query`, `domain`, `from`, `until`, `maxBytes`, `maxResults`,
   `minCredentials`, `maxCredentials`, `allowedTypes` and either `issuers` or
   `trustList: {url, content}`. Optional members are `inputCommitment` and `checks`
   (`validityTime` and `earliestCreated` in milliseconds, `holderBinding` as a list of
-  issuers where an empty list binds all, `status: {accepted, allowMissing}`). `from` and
+  issuers where an empty list binds all, `status: {accepted, allowMissing}`,
+  `signedStatus: {maxAgeSeconds, lists: [{issuer, summary}]}` with the position of the issuer
+  and the exact text that it signed, `pseudonym: {label, uses}` and `conditions` as a list
+  of names). `from` and
   `until` are seconds. Set `allowedTypes` to `["https://licensing.example/vocab#DrivingLicence"]`.
-  Parse `explainTemplate(JSON.stringify(template))` for `encodedBytes`, `firstFailure`
-  and `publicTail`, which is true if the verifier evaluates the final expressions itself.
+  Parse `explainTemplate(JSON.stringify(template))` for `encodedBytes`, `firstFailure`,
+  the `conditions` that the query needs, and `publicTail`, which is true if the verifier
+  evaluates the final expressions itself.
 - JSON binary members use multibase `u`. Encode the bytes from `pinIssuers` for
   `trustList.content`. Pass the raw bytes to `readPinned` and `restorePinned`.
   Native issuers encode keys, credentials and registrations with `wire::encode_*`.

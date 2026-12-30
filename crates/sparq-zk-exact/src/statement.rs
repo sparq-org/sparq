@@ -385,7 +385,7 @@ impl Statement {
             h.update(b"EXACTNY1");
             frame(&mut h, &policy.label);
             h.update([policy.uses]);
-            let [hi, lo] = policy.scope(&req.domain);
+            let [hi, lo] = policy.scope(&req.domain, req.is_pq());
             [hi, lo, policy.uses.into(), Fr::default()]
         });
         let keys = std::array::from_fn(|i| {
@@ -481,6 +481,25 @@ impl Statement {
         h.update(pairs);
         self.context = limbs(&h.finalize().into());
         self.revealed = messages;
+    }
+
+    /// The disclosed pseudonym in canonical bytes.
+    pub fn nullifier(&self) -> Option<crate::Digest> {
+        self.pseudonym
+            .map(|words| sparq_merkle_suite::poseidon::field_bytes(words[3]))
+    }
+
+    /// Take over the pseudonym of a presentation, which has one exactly if
+    /// the request asks for it.
+    pub fn disclose(&mut self, bytes: Option<&crate::Digest>) -> crate::Result<()> {
+        match (&mut self.pseudonym, bytes) {
+            (Some([_, _, _, n]), Some(bytes)) => {
+                *n = crate::status::field(bytes).ok_or(crate::Error::Encoding)?;
+                Ok(())
+            }
+            (None, None) => Ok(()),
+            _ => Err(crate::Error::Encoding),
+        }
     }
 
     /// The sponge over every statement word, in the original order.

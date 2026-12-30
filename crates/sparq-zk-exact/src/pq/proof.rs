@@ -26,6 +26,10 @@ const CACHED_KEYS: usize = 8;
 /// Total size of the cached shapes, by the rule that bounds one shape.
 const CACHED_BYTES: usize = 2 * MAX_ARTIFACT;
 
+// Sizes of the last measured shapes that have no entry above, also of shapes
+// that are too large. The choice of a lowering measures them for each request.
+static SIZES: Mutex<Vec<(Shape, Result<usize>)>> = Mutex::new(Vec::new());
+
 fn cached<T>(shape: &Shape, get: impl FnOnce(&Entry) -> T) -> Result<Option<T>> {
     let keys = KEYS.lock().map_err(|_| Error::Plan)?;
     Ok(keys.iter().find(|e| e.shape.same_template(shape)).map(get))
@@ -34,10 +38,25 @@ fn cached<T>(shape: &Shape, get: impl FnOnce(&Entry) -> T) -> Result<Option<T>> 
 /// Size of a shape's circuit by the rule that bounds a Groth16 setup, so both
 /// methods refuse oversized queries alike.
 pub(crate) fn circuit_bytes(shape: Shape) -> Result<usize> {
-    match cached(&shape, |e| e.bytes)? {
-        Some(bytes) => Ok(bytes),
-        None => setup_bytes(shape),
+    if let Some(bytes) = cached(&shape, |e| e.bytes)? {
+        return Ok(bytes);
     }
+    let find = |sizes: &[(Shape, Result<usize>)]| {
+        let hit = sizes.iter().find(|(s, _)| s.same_template(&shape));
+        hit.map(|(_, bytes)| *bytes)
+    };
+    if let Some(bytes) = find(&SIZES.lock().map_err(|_| Error::Plan)?) {
+        return bytes;
+    }
+    let bytes = setup_bytes(shape.clone());
+    let mut sizes = SIZES.lock().map_err(|_| Error::Plan)?;
+    if find(&sizes).is_none() {
+        if sizes.len() == CACHED_KEYS {
+            sizes.drain(..1);
+        }
+        sizes.push((shape, bytes));
+    }
+    bytes
 }
 
 fn key(shape: &Shape) -> Result<Arc<Key>> {
@@ -73,7 +92,7 @@ fn key(shape: &Shape) -> Result<Arc<Key>> {
     Ok(key)
 }
 
-/// Drop every compiled shape this process holds, with the prover's encoding tables.
+/// Drop every compiled or measured shape this process holds, with the prover's encoding tables.
 ///
 /// Compiled shapes are kept for reuse, keyed by query and parameters. A later
 /// request of a kept shape is answered faster, so its timing can reveal that
@@ -82,6 +101,7 @@ fn key(shape: &Shape) -> Result<Arc<Key>> {
 /// a request that is still compiling keeps its shape afterwards.
 pub fn forget_keys() {
     KEYS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    SIZES.lock().unwrap_or_else(|e| e.into_inner()).clear();
     sparq_whir::forget_tables();
 }
 
@@ -104,7 +124,8 @@ fn admit(req: &Request) -> Result<crate::Plan> {
 
 /// Prove one request over a holder-selected set of registry credentials.
 /// Consent follows successful proving and self-verification. Keep
-/// [`Error::TooManyRows`] local, as for [`crate::Approved::prove`].
+/// [`Error::TooManyRows`] and [`Error::OutsideConditions`] local, as for
+/// [`crate::Approved::prove`].
 pub fn prove(
     req: &Request,
     origin: &str,
@@ -116,7 +137,12 @@ pub fn prove(
     if !req.is_pq() || origin != req.domain {
         return Err(Error::Refused);
     }
-    let plan = admit(req).map_err(|_| Error::Refused)?;
+    // Report a wrong public condition list even to a wallet that has not
+    // opted in. No wallet access occurs before both checks.
+    let plan = admit(req).map_err(Error::admission_refusal)?;
+    if !inputs.allows(req) {
+        return Err(Error::Refused);
+    }
     // The holder's own anonymity floor on every listed registry root. Zero
     // means that none was chosen.
     if inputs.min_registry == 0 || !req.issuers.iter().all(|k| {
@@ -134,7 +160,7 @@ pub fn prove(
         .map(|&i| wallet.get(i).ok_or(Error::Refused))
         .collect::<Result<Vec<_>>>()?;
     let evidence = prove_selected(req, &plan, &selected, inputs).map_err(|e| match e {
-        Error::TooManyRows => e,
+        Error::TooManyRows | Error::OutsideConditions(_) => e,
         _ => Error::Refused,
     })?;
     if !consent(req, &evidence) {
@@ -156,11 +182,12 @@ fn prove_selected(
     let select = relation.statement.release.select.clone();
     let graph = relation.statement.release.graph.clone();
     let commitment = encode_field(relation.statement.pq_commitment);
+    let pseudonym = relation.statement.nullifier();
     let z = relation.assign_with(key.circuit().variables(), cfg!(feature = "fast-prover"))?;
     let proof = key.prove(&z, METHOD.as_bytes()).map_err(|_| Error::Proof)?;
     let evidence = Evidence {
-        pseudonym: None,
-        conditions: vec![],
+        pseudonym,
+        conditions: plan.conditions().to_vec(),
         graph,
         select,
         answer,
@@ -179,11 +206,13 @@ pub fn verify(req: &Request, e: &Evidence) -> Result<()> {
 }
 
 fn verify_admitted(req: &Request, plan: &crate::Plan, e: &Evidence) -> Result<()> {
+    if e.conditions != plan.conditions() {
+        return Err(Error::NeededConditions(crate::ConditionSet::new(
+            plan.conditions(),
+        )));
+    }
     if req.input_commitment.is_some_and(|k| e.commitment != k) {
         return Err(Error::Commitment);
-    }
-    if e.pseudonym.is_some() || !e.conditions.is_empty() {
-        return Err(Error::Encoding);
     }
     let k = decode_field(&e.commitment)?;
     let release = if let Some(p) = &plan.program {
@@ -195,6 +224,7 @@ fn verify_admitted(req: &Request, plan: &crate::Plan, e: &Evidence) -> Result<()
     };
     let mut statement = Statement::new(req, plan, e.answer, Default::default(), release);
     statement.pq_commitment = k;
+    statement.disclose(e.pseudonym.as_ref())?;
     let key = key(&statement.shape)?;
     if e.proof.len() != key.proof_bytes() {
         return Err(Error::Encoding);

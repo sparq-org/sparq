@@ -11,7 +11,7 @@ use ark_groth16::Proof;
 use ark_relations::gr1cs::{ConstraintSynthesizer, ConstraintSystem, SynthesisMode};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use rand::rngs::OsRng;
-use sparq_merkle_suite::columns::{self, Credential};
+use sparq_merkle_suite::columns::{self, registry::HolderSecret, Credential};
 use sparq_zk::sig;
 
 /// Immutable private wallet entry. Only import can construct one. The source
@@ -164,6 +164,9 @@ impl Imported {
 impl Imported {
     pub(crate) fn table(&self) -> &columns::table::Table {
         &self.opening.table
+    }
+    pub(crate) fn entries(&self) -> &[columns::Entry] {
+        &self.opening.entries
     }
     pub(crate) fn commits_to(&self, other: &Self) -> bool {
         self.message == other.message && self.table().roots == other.table().roots
@@ -408,7 +411,7 @@ pub struct Inputs<'a> {
     pub snapshots: &'a [crate::Snapshot],
     pub agreement: Option<&'a Agreement>,
     /// Post-quantum holder secrets, kept apart from the discrete-log keys.
-    pub holder_secrets: &'a [columns::registry::HolderSecret],
+    pub holder_secrets: &'a [HolderSecret],
     /// Post-quantum method: refuse any listed registry root that attests
     /// fewer leaves than this. The default of zero refuses every request, so
     /// that each holder chooses a floor. The leaf count is the issuer's claim.
@@ -419,6 +422,21 @@ impl Inputs<'_> {
     pub(crate) fn allows(&self, req: &Request) -> bool {
         (req.link_key().is_none() || self.allow_linkable)
             && (req.checks.conditions.is_empty() || self.allow_conditions)
+    }
+
+    /// The secret of a holder value, for the pseudonym. Each method reads only
+    /// the secrets of its own kind.
+    fn secret(&self, holder: sig::PublicKey, pq: bool) -> Option<Fr> {
+        if pq {
+            let own = |k: &&HolderSecret| columns::registry::holder_key(k) == holder;
+            return self
+                .holder_secrets
+                .iter()
+                .find(own)
+                .map(HolderSecret::value);
+        }
+        let key = self.keys.iter().find(|k| k.public_key() == holder)?;
+        Fr::from_bigint(*zeroize::Zeroizing::new(key.0.into_bigint()))
     }
 }
 impl Slot {
@@ -549,6 +567,7 @@ impl Relation {
         if selected.len() > req.max_credentials as usize {
             return Err(Error::Capacity);
         }
+        let pq = req.is_pq();
         let pseudonym = match (&req.checks.pseudonym, inputs.choose_use) {
             (None, None) => Default::default(),
             (Some(policy), Some(choose)) => {
@@ -559,17 +578,12 @@ impl Relation {
                 if selected.iter().any(|c| c.opening.holder != Some(pk)) {
                     return Err(Error::Credential);
                 }
-                let key = inputs
-                    .keys
-                    .iter()
-                    .find(|k| k.public_key() == pk)
-                    .ok_or(Error::Credential)?;
+                let secret = inputs.secret(pk, pq).ok_or(Error::Credential)?;
                 let index = choose(&req.domain, policy)
                     .filter(|i| *i < policy.uses)
                     .ok_or(Error::Refused)?;
-                let secret = zeroize::Zeroizing::new(key.0.into_bigint());
                 crate::pseudonym::Opening {
-                    secret: Fr::from_bigint(*secret).ok_or(Error::Credential)?,
+                    secret,
                     index: index.into(),
                 }
             }
@@ -579,7 +593,6 @@ impl Relation {
         let mut answer = false;
         let mut signed = vec![];
         let mut messages = vec![];
-        let pq = req.is_pq();
         for (slot, c) in slots.iter_mut().zip(selected) {
             slot.fill(req, plan, c, inputs, &mut signed, &mut answer)?;
             messages.push(c.message);
@@ -619,7 +632,7 @@ impl Relation {
         };
         let mut statement = Statement::new(req, plan, answer, commitment, release);
         if let Some([hi, lo, _, n]) = &mut statement.pseudonym {
-            *n = pseudonym.value([*hi, *lo]);
+            *n = pseudonym.value([*hi, *lo], pq);
         }
         statement.pq_commitment = pq_commitment;
         if statement.shape.linkable {
@@ -891,10 +904,7 @@ impl Approved {
         let commitment = encode(&relation.statement.commitment)
             .try_into()
             .map_err(|_| Error::Commitment)?;
-        let pseudonym = relation
-            .statement
-            .pseudonym
-            .map(|words| sparq_merkle_suite::poseidon::field_bytes(words[3]));
+        let pseudonym = relation.statement.nullifier();
         let proof = self.prover.prove(self, relation)?;
         let mut proof = encode(&proof);
         if req.link_key().is_some() {
@@ -943,13 +953,7 @@ impl VerifierKey {
             Default::default()
         };
         let mut statement = Statement::new(req, &plan, e.answer, k, release);
-        match (&mut statement.pseudonym, &e.pseudonym) {
-            (Some([_, _, _, n]), Some(bytes)) => {
-                *n = crate::status::field(bytes).ok_or(Error::Encoding)?;
-            }
-            (None, None) => {}
-            _ => return Err(Error::Encoding),
-        }
+        statement.disclose(e.pseudonym.as_ref())?;
         if let Some(pk) = req.link_key() {
             let mut messages = vec![];
             for pair in pairs.chunks_exact(32 + pk.signature_bytes()) {

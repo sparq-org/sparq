@@ -100,7 +100,7 @@ array extends the current presentation draft.
 
 ## Data conditions
 
-Use the query, maximum credentials, result limit and issuer schema from the request. Plan the query before choosing a setup. The post-quantum method `exact-whir` defines no conditions: it refuses requests that name one, and queries that need one. The following verifier code assumes a single schema shared by all issuers.
+Use the query, maximum credentials, result limit and issuer schema from the request. Plan the query before choosing a setup. The post-quantum method `exact-whir` uses the same names and rules. Its circuits are smaller, so it needs `few-rows` for fewer queries. `Plan::with_schema` measures a Groth16 setup, so read the list of a post-quantum request from `Request::explain().conditions` or `Error::NeededConditions`. The following verifier code assumes a single schema shared by all issuers.
 
 ```rust
 let plan = sparq_zk_exact::Plan::with_schema(
@@ -130,7 +130,7 @@ PREFIX schema: <https://schema.org/>
 SELECT ?d { ?s schema:birthDate ?d }
 ```
 
-The hashes of four such tables alone exceed the setup limit. Issue with `INDEXED_SCHEMA` (`INDEXED3`) to answer such queries over one to four credentials without a condition. A preview from `Plan::with_schema` measures the setup without the checks of a request, so read the list of a request with status, holder or pseudonym checks from `Error::NeededConditions`.
+The hashes of four such tables alone exceed the setup limit. The post-quantum method hashes them with fewer constraints and takes up to four credentials. Issue with `INDEXED_SCHEMA` (`INDEXED3`) to answer such queries over one to four credentials without a condition. A preview from `Plan::with_schema` measures the setup without the checks of a request, so read the list of a request with status, holder or pseudonym checks from `Error::NeededConditions`.
 
 For the other conditions only evaluated operands of live rows count. A prior filter removes a row from later checks. IF and COALESCE skip unselected branches. A cut checks its input before discarding rows. Numeric cancellation is allowed even if an intermediate sum exceeds the final range. The native engine can promote a partial integer overflow to binary64 and produce a different rounded answer. For instance, the exact sum of `9223372036854775807`, `1` and `-9223372036854775807` is one regardless of input order.
 

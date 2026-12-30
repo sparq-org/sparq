@@ -320,6 +320,15 @@ impl Triple {
             slot,
         }
     }
+    // A row of the registry suite from the same words. Its page fixes the kind
+    // of every term.
+    fn registry(w: &[Wire], on: Bit, slot: usize) -> Self {
+        let mut row = Self::signed(w, on, slot);
+        for cell in &mut row.cells {
+            cell.sure = true;
+        }
+        row
+    }
 }
 #[derive(Default)]
 pub(crate) struct Database {
@@ -470,17 +479,27 @@ impl Database {
         if compacts && !plan.reads_whole() {
             // No scan reads all of page 0. The compaction checks the rows
             // that it keeps.
-            let mut words = vec![constant(TAG), constant(0), count.clone()];
-            let mut source = vec![];
-            for i in 0..page_capacity(0, plan.profile) {
-                let row = slot.table.pages[0].get(i).copied().unwrap_or_default();
-                let row = row.into_iter().map(|x| alloc(cs, x));
-                source.push(row.collect::<Result<Vec<_>>>()?);
-            }
-            if !cs.is_none() {
-                words.extend(source.iter().flatten().cloned());
-                sponge(&words)?.conditional_enforce_equal(&roots[0], live)?;
-            }
+            let capacity = page_capacity(0, plan.profile);
+            let raw = &slot.table.pages[0];
+            let source = if let Some(tree) = &mut registry {
+                let (signed, opened) = registry::rows(cs, 0, capacity, raw)?;
+                tree.page(0, &registry::page(signed), live)?;
+                let row = |(on, cells): &(Bit, _)| compact::Row::registry(on, cells);
+                opened.iter().map(row).collect()
+            } else {
+                let mut words = vec![constant(TAG), constant(0), count.clone()];
+                let mut source = vec![];
+                for i in 0..capacity {
+                    let row = raw.get(i).copied().unwrap_or_default();
+                    let row = row.into_iter().map(|x| alloc(cs, x));
+                    source.push(row.collect::<Result<Vec<_>>>()?);
+                }
+                if !cs.is_none() {
+                    words.extend(source.iter().flatten().cloned());
+                    sponge(&words)?.conditional_enforce_equal(&roots[0], live)?;
+                }
+                source.into_iter().map(compact::Row::signed).collect()
+            };
             self.sources
                 .push(compact::Source::new(cs, index, live, source));
         }
@@ -523,6 +542,9 @@ impl Database {
                     if !self.sole {
                         sorts.push(registry::sorts(&on, &cells)?);
                     }
+                    if page == 0 && compacts {
+                        source.push(compact::Row::registry(&on, &cells));
+                    }
                     rows.push(Triple {
                         live: on.clone(),
                         unique: on,
@@ -550,7 +572,7 @@ impl Database {
                     plan.reads_values(),
                 )?);
                 if page == 0 && compacts {
-                    source.push(w.clone());
+                    source.push(compact::Row::signed(w.clone()));
                 }
                 prev = on.clone();
                 n += Wire::from(on.clone());
@@ -653,12 +675,24 @@ impl Database {
             for source in &self.sources {
                 let kept = compact::compact(source, &params[3 * param]);
                 for (w, on) in self.checked(FewRows, kept)? {
-                    schema::nonzero_when(&on, &w[0])?;
-                    let values = plan.reads_values();
-                    let sorts = schema::row(plan.profile, 0, &w, &on, plan.slots, values)?;
-                    self.sorts.entry(page).or_default().push(sorts);
-                    let rows = self.pages.entry(page).or_default();
-                    rows.push(Triple::signed(&w, on, source.slot));
+                    let row = if self.registry {
+                        Triple::registry(&w, on, source.slot)
+                    } else {
+                        Triple::signed(&w, on, source.slot)
+                    };
+                    let sorts = if !self.registry {
+                        schema::nonzero_when(&row.live, &w[0])?;
+                        let values = plan.reads_values();
+                        let sorts =
+                            schema::row(plan.profile, 0, &w, &row.live, plan.slots, values)?;
+                        Some(sorts)
+                    } else if self.sole {
+                        None
+                    } else {
+                        Some(registry::sorts(&row.live, &row.cells)?)
+                    };
+                    self.sorts.entry(page).or_default().extend(sorts);
+                    self.pages.entry(page).or_default().push(row);
                     if plan.slots > 1 {
                         self.attached.entry(page).or_default().push(vec![]);
                     }
