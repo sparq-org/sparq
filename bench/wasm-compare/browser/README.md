@@ -117,6 +117,12 @@ queries and row counts are the files in `bench/sp2b/` and `bench/watdiv/`. The
 first run downloads the suite's generator and needs `g++`, for WatDiv also
 Boost.
 
+With a corpus each query has a time limit that covers all its runs
+(`--query-timeout-ms`, one minute if not given). A library that exceeds it, or
+whose process or page dies, starts again without that query (`attempts.mjs`);
+the query is then listed under `unfinished` in the envelope and has no timing.
+A wrong row count is still a failure of the whole run.
+
 Same envelope/exit discipline as `run.mjs`, plus the bead invariant: **no
 latency row without row-count agreement** — per-library oracle checks before
 every timing row and a cross-library/runtime agreement re-check at report

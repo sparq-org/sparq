@@ -49,7 +49,7 @@ async function main() {
     if (!response.ok) throw new Error(`corpus ${corpus.file}: HTTP ${response.status}`);
     corpus.text = await response.text();
   }
-  const { rows, skipped } = await runCompareWorkload({ adapter, quick, corpus, log });
+  const { rows, skipped } = await runCompareWorkload({ adapter, quick, corpus, skip: corpus?.skip, onQuery: window.__WASM_COMPARE_ON_QUERY__, log });
   return { rows, skipped, library };
 }
 

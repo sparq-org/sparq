@@ -30,11 +30,13 @@
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
-import { readFile, writeFile, mkdir, rm, stat } from "node:fs/promises";
+import { fork, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { readFile, writeFile, mkdir, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { startServer } from "./server.mjs";
+import { runInAttempts } from "./attempts.mjs";
 import { CORPORA, prepareCorpus } from "./corpora.mjs";
 import { runCompareWorkload, INSTALL_HINT } from "./compare-workload.mjs";
 import { makeAdapter, pkgVersion, LIBRARIES } from "./adapters.mjs";
@@ -59,10 +61,9 @@ function parseArgs(argv) {
     quick: false,
     out: path.join(HERE, "results"),
     timeoutMs: 900_000,
+    queryTimeoutMs: 60_000,
     child: false,
-    childOut: undefined,
     corpus: undefined,
-    corpusFile: undefined,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -84,9 +85,8 @@ function parseArgs(argv) {
     } else if (a === "--quick") opts.quick = true;
     else if (a === "--out") opts.out = path.resolve(argv[++i] ?? usage("--out requires a value"));
     else if (a === "--timeout-ms") opts.timeoutMs = Number(argv[++i]) || opts.timeoutMs;
+    else if (a === "--query-timeout-ms") opts.queryTimeoutMs = Number(argv[++i]) || opts.queryTimeoutMs;
     else if (a === "--child") opts.child = true;
-    else if (a === "--child-out") opts.childOut = argv[++i];
-    else if (a === "--child-corpus") opts.corpusFile = argv[++i];
     else usage(`unknown argument '${a}'`);
   }
   if (opts.libs.length === 0) opts.libs = [...LIBRARIES];
@@ -100,7 +100,7 @@ function usage(msg) {
   console.error(
     "usage: node compare.mjs [--lib sparq|oxigraph|n3js-quadstore|all]... " +
       `[--runtime node|chromium|all]... [--corpus ${Object.keys(CORPORA).join("|")}] [--quick] ` +
-      "[--out <dir>] [--timeout-ms <n>]",
+      "[--out <dir>] [--timeout-ms <n>] [--query-timeout-ms <n>]",
   );
   process.exit(2);
 }
@@ -108,18 +108,21 @@ function usage(msg) {
 // ---------- child mode: one library, in-process, fresh V8 per library ----------
 async function childMain(opts) {
   const library = opts.libs[0];
+  const send = (message) => new Promise((resolve) => process.send(message, resolve));
+  const [{ corpus, skip }] = await once(process, "message");
   const adapter = await makeAdapter(library);
   let result;
   if (adapter.missing) {
     result = { ok: true, skipped: true, reason: adapter.reason, library };
   } else {
     try {
-      const corpus = opts.corpusFile && JSON.parse(await readFile(opts.corpusFile, "utf8"));
       if (corpus) corpus.text = await readFile(corpus.file, "utf8");
       const wl = await runCompareWorkload({
         adapter,
         quick: opts.quick,
         corpus,
+        skip,
+        onQuery: (query, rows) => send({ query, rows }),
         log: (m) => console.error(`[${library}] ${m}`),
       });
       result = { ok: true, library, version: adapter.version, rows: wl.rows, skipped_phases: wl.skipped };
@@ -127,28 +130,39 @@ async function childMain(opts) {
       result = { ok: false, library, error: String(err?.stack ?? err) };
     }
   }
-  await writeFile(opts.childOut, JSON.stringify(result, null, 2));
+  await send({ result });
   process.exit(result.ok ? 0 : 1);
 }
 
-// ---------- parent runners ----------
-async function runNodeLibrary(library, opts) {
-  const outFile = path.join(os.tmpdir(), `wasm-compare-child-${process.pid}-${library}.json`);
-  const args = [fileURLToPath(import.meta.url), "--child", "--lib", library, "--child-out", outFile];
+// ---------- parent runners: each starts one attempt (attempts.mjs) ----------
+function startNodeLibrary(library, opts, corpus, { skip, onQuery }) {
+  const args = ["--child", "--lib", library];
   if (opts.quick) args.push("--quick");
-  if (opts.corpusFile) args.push("--child-corpus", opts.corpusFile);
-  const r = spawnSync(process.execPath, args, { stdio: ["ignore", "inherit", "inherit"], timeout: opts.timeoutMs });
-  let parsed;
-  try {
-    parsed = JSON.parse(await readFile(outFile, "utf8"));
-  } catch {
-    return { ok: false, library, error: `child exited ${r.status} without a result file` };
-  }
-  parsed.version ??= parsed.skipped ? undefined : null;
-  return parsed;
+  const child = fork(fileURLToPath(import.meta.url), args);
+  const exited = once(child, "exit");
+  const result = new Promise((resolve, reject) => {
+    child.on("message", (m) => (m.result ? resolve(m.result) : onQuery(m.query, m.rows)));
+    child.on("error", reject);
+    exited.then(([code, signal]) => resolve({ gone: `the process ended (${signal ?? `exit ${code}`})` }));
+  });
+  child.send({ corpus, skip });
+  return {
+    result,
+    stop: async () => {
+      child.kill("SIGKILL");
+      await exited;
+    },
+  };
 }
 
-async function runChromiumLibrary(library, opts, port, playwright, corpus) {
+function startChromiumLibrary(library, opts, corpus, { port, playwright }, attempt) {
+  let browser;
+  const launch = async () => (browser = await playwright.chromium.launch());
+  const result = runChromiumLibrary(library, opts, corpus, { port, launch }, attempt);
+  return { result, stop: () => browser?.close() };
+}
+
+async function runChromiumLibrary(library, opts, corpus, { port, launch }, { skip, onQuery }) {
   if (library === "n3js-quadstore") {
     return {
       ok: true,
@@ -169,7 +183,7 @@ async function runChromiumLibrary(library, opts, port, playwright, corpus) {
   }
   let browser;
   try {
-    browser = await playwright.chromium.launch();
+    browser = await launch();
   } catch (err) {
     const firstLine = String(err?.message ?? err).split("\n")[0];
     return {
@@ -179,32 +193,34 @@ async function runChromiumLibrary(library, opts, port, playwright, corpus) {
       reason: `chromium could not launch: ${firstLine} — \`npx playwright install chromium\``,
     };
   }
-  try {
-    const version = `chromium ${browser.version()} (playwright)`;
-    const page = await browser.newPage();
-    page.on("console", (m) => {
-      const text = m.text();
-      if (text.startsWith("[compare]") || m.type() === "error") console.error(`[chromium/${library}] ${text}`);
-    });
-    page.on("pageerror", (e) => console.error(`[chromium/${library}] pageerror: ${e}`));
-    if (corpus) {
-      await page.addInitScript((value) => {
-        window.__WASM_COMPARE_CORPUS__ = value;
-      }, { ...corpus, file: path.basename(corpus.file) });
-    }
-    const q = opts.quick ? "&quick=1" : "";
-    await page.goto(`http://127.0.0.1:${port}/harness/page/compare.html?lib=${library}${q}`);
-    await page.waitForFunction("window.__WASM_COMPARE_DONE__ === true", null, { timeout: opts.timeoutMs });
-    const result = await page.evaluate("window.__WASM_COMPARE_RESULT__");
-    if (!result.ok) return { ok: false, library, error: result.error };
-    const version_str =
-      library === "sparq"
-        ? JSON.parse(await readFile(path.join(REPO, "js", "package.json"), "utf8")).version + " (local shipped bundle)"
-        : await pkgVersion("oxigraph");
-    return { ok: true, library, version: version_str, engine_version: version, rows: result.rows, skipped_phases: result.skipped };
-  } finally {
-    await browser.close();
+  const version = `chromium ${browser.version()} (playwright)`;
+  const page = await browser.newPage();
+  page.on("console", (m) => {
+    const text = m.text();
+    if (text.startsWith("[compare]") || m.type() === "error") console.error(`[chromium/${library}] ${text}`);
+  });
+  page.on("pageerror", (e) => console.error(`[chromium/${library}] pageerror: ${e}`));
+  const crashed = new Promise((resolve) => page.on("crash", () => resolve({ gone: "the page crashed" })));
+  await page.exposeFunction("__WASM_COMPARE_ON_QUERY__", onQuery);
+  if (corpus) {
+    await page.addInitScript((value) => {
+      window.__WASM_COMPARE_CORPUS__ = value;
+    }, { ...corpus, file: path.basename(corpus.file), skip });
   }
+  const q = opts.quick ? "&quick=1" : "";
+  await page.goto(`http://127.0.0.1:${port}/harness/page/compare.html?lib=${library}${q}`);
+  // No time limit here: runInAttempts closes the browser when it is up.
+  const done = page
+    .waitForFunction("window.__WASM_COMPARE_DONE__ === true", null, { timeout: 0 })
+    .then(() => page.evaluate("window.__WASM_COMPARE_RESULT__"));
+  const result = await Promise.race([crashed, done]);
+  if (result.gone) return result;
+  if (!result.ok) return { ok: false, library, error: result.error };
+  const version_str =
+    library === "sparq"
+      ? JSON.parse(await readFile(path.join(REPO, "js", "package.json"), "utf8")).version + " (local shipped bundle)"
+      : await pkgVersion("oxigraph");
+  return { ok: true, library, version: version_str, engine_version: version, rows: result.rows, skipped_phases: result.skipped };
 }
 
 // ---------- reporting ----------
@@ -259,7 +275,7 @@ function printTables(envelopes) {
 // ---------- main ----------
 const opts = parseArgs(process.argv.slice(2));
 if (opts.child) {
-  if (!opts.childOut || opts.libs.length !== 1) usage("--child requires --lib <one> and --child-out <file>");
+  if (!process.send || opts.libs.length !== 1) usage("--child is for the forks of this script");
   await childMain(opts);
 }
 
@@ -284,9 +300,6 @@ if (opts.corpus) {
     console.error(`[compare] ${err.message}`);
     process.exit(2);
   }
-  // The children read it from here.
-  opts.corpusFile = path.join(os.tmpdir(), `wasm-compare-corpus-${process.pid}.json`);
-  await writeFile(opts.corpusFile, JSON.stringify(corpus));
 }
 
 const wasmBytes = await readFile(WASM);
@@ -335,10 +348,13 @@ try {
     for (const library of opts.libs) {
       console.error(`\n[compare] ${runtime}/${library}${opts.quick ? " (quick)" : ""}`);
       const t0 = performance.now();
-      const result =
+      const start =
         runtime === "node"
-          ? await runNodeLibrary(library, opts)
-          : await runChromiumLibrary(library, opts, port, playwright, corpus);
+          ? (attempt) => startNodeLibrary(library, opts, corpus, attempt)
+          : (attempt) => startChromiumLibrary(library, opts, corpus, { port, playwright }, attempt);
+      // The generated workload is one attempt: there, a query that gives no answer is a failure.
+      const limits = { timeoutMs: opts.timeoutMs, queryTimeoutMs: corpus && opts.queryTimeoutMs };
+      const result = await runInAttempts(start, limits);
       const envelope = {
         suite: SUITE,
         bead: BEAD,
@@ -359,7 +375,7 @@ try {
         ...(result.skipped === true
           ? { skipped: true, reason: result.reason }
           : result.ok
-            ? { rows: result.rows, skipped_phases: result.skipped_phases }
+            ? { rows: result.rows, skipped_phases: result.skipped_phases, unfinished: result.unfinished }
             : { failed: true, error: result.error }),
       };
       if (result.ok === false) failed = true;
@@ -376,10 +392,11 @@ try {
   }
 } finally {
   server?.close();
-  if (opts.corpusFile) await rm(opts.corpusFile, { force: true });
 }
 
 const { divergent } = printTables(envelopes);
+for (const e of envelopes)
+  for (const u of e.unfinished ?? []) console.log(`no result: ${e.runtime}/${e.library} ${u.query}: ${u.reason}`);
 const skippedCols = envelopes.filter((e) => e.skipped).map((e) => `${e.runtime}/${e.library}`);
 if (skippedCols.length > 0)
   console.log(`\nskipped-with-notice: ${skippedCols.join(", ")} (see envelope \`reason\` fields)`);

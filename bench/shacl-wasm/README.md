@@ -25,8 +25,8 @@ suite adds no shapes): [`bench/shacl/shapes/*.ttl`](../shacl/shapes) +
 data graph is a small **vendored micro-ABox** (`data/abox.ttl`, LUBM
 vocabulary, hand-authored) so every violation constant is **hand-countable**
 (derivations in `expected.tsv`'s header) and the harness needs no LUBM
-generator / Java in a Node-only environment. Scale-tier corpora for the
-browser story are tracked separately (sq-hmd7l.40).
+generator / Java in a Node-only environment. Larger query corpora in the browser are in
+[`bench/wasm-compare/browser`](../wasm-compare/browser) (`--corpus`).
 
 ## The gate (HARD) vs timing (ADVISORY)
 

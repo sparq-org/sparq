@@ -39,12 +39,18 @@ const now = () => performance.now();
  * `warmup` unmeasured calls, then `iters` measured samples taking the BEST,
  * batching fast calls so coarse timers still resolve them. The per-call
  * `await` overhead is identical for every library (all adapters are async),
- * so cross-library ratios are unaffected.
+ * so cross-library ratios are unaffected. A call that takes longer than
+ * `slowMs` is repeated only once.
  */
-export async function measureAsync(fn, { warmup = 2, iters = 5, minSampleMs = 20 } = {}) {
+export async function measureAsync(fn, { warmup = 2, iters = 5, minSampleMs = 20, slowMs = Infinity } = {}) {
   const t0 = now();
   let out = await fn();
   const first = now() - t0;
+  if (first > slowMs) {
+    const s = now();
+    out = await fn();
+    return { first, warm: now() - s, iters: 1, batch: 1, out };
+  }
   for (let i = 0; i < warmup; i++) await fn();
   const c0 = now();
   await fn();
@@ -79,16 +85,19 @@ function check(cond, msg) {
  *   free?(store)
  *
  * With a `corpus` ({ name, format, text, queries: [{ name, sparql, rows }] }, see corpora.mjs)
- * it loads that text and runs those queries instead, under the same row-count check.
+ * it loads that text and runs those queries instead, under the same row-count check. Before
+ * each query it awaits `onQuery(name, rows)` with the rows so far; it leaves out the queries
+ * in `skip` (see attempts.mjs).
  *
  * @returns {{ rows: object[], skipped: object[] }}
  */
-export async function runCompareWorkload({ adapter, quick = false, tier, corpus, log = () => {} }) {
+export async function runCompareWorkload({ adapter, quick = false, tier, corpus, skip = [], onQuery = () => {}, log = () => {} }) {
   const rows = [];
   const skipped = [];
   const queryTier = tier ?? (quick ? DEFAULT_SIZES[0] : 100_000);
   const loadIters = quick ? 1 : 2;
   const qOpts = quick ? { warmup: 1, iters: 3 } : { warmup: 2, iters: 7 };
+  if (corpus) qOpts.slowMs = 1000;
 
   // ---- Phase: store load (text → queryable store), fresh store per iter. ----
   const inputs = corpus
@@ -133,6 +142,8 @@ export async function runCompareWorkload({ adapter, quick = false, tier, corpus,
   // ---- Phase: query shapes — oracle-checked BEFORE any timing row. ----
   const queries = corpus?.queries ?? QUERIES.map((q) => ({ ...q, rows: q.expected(queryEntities) }));
   for (const q of queries) {
+    if (skip.includes(q.name)) continue;
+    await onQuery(q.name, rows);
     let got = -1;
     const m = await measureAsync(async () => {
       got = await adapter.queryCount(queryStore, q.sparql);
