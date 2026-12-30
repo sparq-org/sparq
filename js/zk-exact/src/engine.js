@@ -25,16 +25,16 @@ export class Engine {
   }
 
   /**
-   * Run `op` in the worker. `store` answers the entry that the worker asks about before it finishes.
+   * Run `op` in the worker. `reply` answers the one question that some operations ask meanwhile.
    * A crash rejects every open call. The next call starts a new worker.
    */
-  call(op, input, store) {
+  call(op, input, reply) {
     if (this.#closed) return Promise.reject(new ZkExactError('Closed'));
     return new Promise((resolve, reject) => {
       const id = this.#next++;
       const worker = (this.#worker ??= this.#start());
       worker.post({ id, op, input }); // throws for a value that cannot be sent
-      this.#calls.set(id, { resolve, reject, store });
+      this.#calls.set(id, { resolve, reject, reply });
       worker.idle(false);
     });
   }
@@ -52,13 +52,13 @@ export class Engine {
     return worker;
   }
 
-  async #receive(worker, { id, entry, value, error, fatal }) {
+  async #receive(worker, { id, question, value, error, fatal }) {
     if (fatal) return this.#crash(error);
     const call = this.#calls.get(id);
-    if (entry) {
-      // Anything but the three outcomes refuses, so a failing store does too.
-      const outcome = await (async () => call.store(entry))().catch(() => 'failed');
-      if (this.#worker === worker) worker.post({ id, outcome });
+    if (question) {
+      // The worker accepts exact answers only, so a store that fails refuses.
+      const answer = await (async () => call.reply(question))().catch(() => 'failed');
+      if (this.#worker === worker) worker.post({ id, answer });
       return;
     }
     this.#calls.delete(id);

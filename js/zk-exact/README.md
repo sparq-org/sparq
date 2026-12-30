@@ -80,6 +80,21 @@ lists, data conditions and pseudonyms.
 - **Replay store.** `openReplayStore` keeps used challenges and pseudonyms in a SQLite file or in
   IndexedDB. All processes that verify for one domain must share it. For another database, pass an
   object with `accept`, which checks the window and records both values in one durable transaction.
+- **A limit on different queries.** Answers add up: a verifier that asks for one age limit after
+  another finds the birth date. Open the holder with a record and give `present` a limit:
+
+  ```js
+  const record = await openQueryRecord('queries.db');
+  const holder = await openHolder({ record });
+  holder.present(carrier, { ...options, maxQueries: 3 });
+  ```
+
+  Each credential then answers at most that many different queries, whoever asks. The same query
+  again is free. A query counts from before the proof, also if it is then refused, because a refusal
+  can answer something too. So call `present` only for a request that the person wants to look at:
+  `read` shows it first. `record.queries(credential)` lists the earlier ones. This is a rule of the
+  holder's own software. The proof does not show it, the specification does not define it, and
+  another device or a new version of the claims starts a new count.
 - **Anonymity floor.** `minRegistry` is the least number of credentials that each accepted issuer's
   list must have. The issuer states this number, and the proof does not check it.
 
@@ -90,12 +105,12 @@ content security policy needs `'wasm-unsafe-eval'` in `script-src` and its own o
 
 ## 📚 Limits
 
-A wrong or missing credential is not visible to the verifier: the proof covers the credentials that
-the holder chose. Repeated questions can reveal more through their answers. JavaScript keeps copies
-of seeds and credentials in memory. To answer a request with an input commitment, or to sign a status
-list, use [Rust](../../crates/sparq-zk-exact/README.md). Requests and answers are the same bytes in
-both, and the [skill](../../skills/zk-answers/SKILL.md#post-quantum-answers-in-javascript) lists the
-queries and formats.
+The verifier does not learn that the holder left a credential out: the proof covers the credentials
+that the holder chose. JavaScript keeps copies of seeds and credentials in memory. To answer a
+request with an input commitment, or to sign a status list, use
+[Rust](../../crates/sparq-zk-exact/README.md). Requests and answers are the same bytes in both, and
+the [skill](../../skills/zk-answers/SKILL.md#post-quantum-answers-in-javascript) lists the queries
+and formats.
 
 ## License
 

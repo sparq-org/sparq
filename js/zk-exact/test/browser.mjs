@@ -25,7 +25,8 @@ try {
   await page.goto(home);
 
   const first = await page.evaluate(async () => {
-    const { issue, openHolder, openReplayStore, openVerifier } = await import('/src/browser.js');
+    const { issue, openHolder, openQueryRecord, openReplayStore, openVerifier } =
+      await import('/src/browser.js');
     const { IS_ADULT, ORIGIN, licence, now, seed } = await import('/test/licence.js');
     const { issuers, credentials } = await issue({
       schema: 'LICENCE3',
@@ -34,7 +35,8 @@ try {
       documents: [licence('adult', '1990-01-01'), licence('child', '2020-01-01')],
     });
     const verifier = await openVerifier({ store: await openReplayStore('replay') });
-    const holder = await openHolder();
+    const record = await openQueryRecord('queries');
+    const holder = await openHolder({ record });
     const request = await verifier.request({
       query: IS_ADULT,
       domain: ORIGIN,
@@ -49,6 +51,7 @@ try {
         issuers,
         credentials: credentials.slice(0, 1),
         minRegistry: 2,
+        maxQueries: 1,
         releaseAt,
         consent,
       });
@@ -62,12 +65,15 @@ try {
     clearInterval(timer);
     const late = now() - releaseAt;
     const accepted = await verifier.verify(request, presentation);
-    return { request, presentation, accepted, code, late, ticks };
+    const queries = await record.queries(credentials[0]);
+    return { request, presentation, accepted, code, late, ticks, queries };
   });
   assert.deepEqual(first.accepted, { answer: true });
   assert.equal(first.code, 'Refused');
   assert.equal(first.late, 0);
   assert.ok(first.ticks > 100, `${first.ticks} ticks`);
+  assert.equal(first.queries.length, 1);
+  assert.match(first.queries[0].query, /ASK/);
 
   // The store outlives the page.
   await page.goto(home);
@@ -79,14 +85,15 @@ try {
   assert.equal(code, 'Replay');
 
   await page.evaluate(async () => {
-    const { openReplayStore } = await import('/src/browser.js');
-    const { rules } = await import('/test/store-rules.js');
-    let count = 0;
+    const { openQueryRecord, openReplayStore } = await import('/src/browser.js');
+    const { recordRules, replayRules } = await import('/test/store-rules.js');
     let checks = 0;
-    await rules(openReplayStore, () => `rules-${count++}`, (actual, expected) => {
+    const equal = (actual, expected) => {
       checks++;
       if (actual !== expected) throw new Error(`check ${checks}: ${actual}, not ${expected}`);
-    });
+    };
+    await replayRules(openReplayStore, () => 'replay-rules', equal);
+    await recordRules(openQueryRecord, () => 'record-rules', equal);
   });
   console.log(`passed in Chromium ${browser.version()}`);
 } finally {

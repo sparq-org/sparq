@@ -1,8 +1,8 @@
-// What every replay store must do. The browser test runs it over IndexedDB.
+// What every durable store must do. The browser test runs this over IndexedDB.
 const value = (byte) => new Uint8Array(32).fill(byte);
 
-/** @param open `openReplayStore` @param name gives a fresh name @param equal throws on a difference */
-export async function rules(open, name, equal) {
+/** `open` is `openReplayStore`, `name` gives a fresh name, and `equal` throws on a difference. */
+export async function replayRules(open, name, equal) {
   let second = 100;
   const clock = () => second;
   const file = name();
@@ -56,4 +56,32 @@ export async function rules(open, name, equal) {
   equal(await accept(10, 90, 301, 50), 'replay');
   equal(await accept(10, 90, 301), 'accepted');
   store.close();
+}
+
+/** The same for `openQueryRecord`. */
+export async function recordRules(open, name, equal) {
+  const file = name();
+  const record = await open(file);
+  const admit = (credentials, id, maxQueries) =>
+    record.admit({ credentials, id, query: `ASK ${id}`, maxQueries });
+  equal(await admit(['a'], '1', 2), true);
+  equal(await admit(['a'], '1', 1), true);
+  equal(await admit(['a'], '2', 1), false);
+  equal(await admit(['a'], '2', 2), true);
+  equal(await admit(['a'], '3', 2), false);
+  // A known query stays allowed when the limit falls.
+  equal(await admit(['a'], '2', 1), true);
+  // A query about two credentials needs room in both, or it is recorded for neither.
+  equal(await admit(['b', 'a'], '4', 2), false);
+  equal(await admit(['b'], '5', 1), true);
+  equal(await admit(['a', 'c'], '6', 3), true);
+  equal(await admit(['c'], '7', 1), false);
+  // Several at once.
+  const many = await Promise.all(['8', '9', '10', '11'].map((id) => admit(['d'], id, 2)));
+  equal(many.filter(Boolean).length, 2);
+  // Another opening of the same name knows everything.
+  const other = await open(file);
+  equal(await other.admit({ credentials: ['b'], id: '12', query: 'ASK 12', maxQueries: 1 }), false);
+  other.close();
+  record.close();
 }

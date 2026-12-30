@@ -77,10 +77,13 @@ independently. Each mismatch must preclude a coverage claim.
 An ordinary unanchored request can still yield an exact answer over the presented roots.
 
 **A6 · Repeated queries — partial.** The Answers draft describes cumulative disclosure.
-Both APIs expose verifier-side nonce handling. Neither prover accepts a holder consent or
-query-history policy. A second request with a fresh challenge is a separate release.
+The Noir packages expose verifier-side nonce handling, and their provers accept no holder
+consent or query-history policy. A second request with a fresh challenge is a separate release.
+The holder of the private post-quantum package keeps a record of queries and refuses more
+than an agreed number of different ones per credential, whoever asks.
 [Draft privacy guidance](../site/specs/zksparql-answers.typ) ·
-[Query API](../js/zk-query/index.d.ts) · [Result API](../js/zk-result/index.d.ts)
+[Query API](../js/zk-query/index.d.ts) · [Result API](../js/zk-result/index.d.ts) ·
+[Record of queries](../js/zk-exact/README.md)
 
 Put the decision in the holder service shared by both proving paths. For a consent grant,
 record the data scope, allowed query templates and release limit. Reserve a release

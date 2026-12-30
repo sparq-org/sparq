@@ -585,6 +585,9 @@ builds. Build it from source with `npm run build` in `js/zk-exact`.
   `trustList`, `credentials` in dataset order, `minRegistry`, `releaseAt` and an asynchronous
   `consent({ request, answer })`. The promise settles in the second `releaseAt` in every case.
   `allowConditions: true` and `pseudonymUse` opt in to data conditions and to a pseudonym.
+- To limit what repeated queries reveal, use `openHolder({ record: await openQueryRecord(name) })`
+  and pass `maxQueries`, the most different queries that each credential answers, whoever asks. A
+  query counts from before the proof. This rule binds only the holder's own software.
 - `issue({ schema, method, seed, documents })` signs documents. Only `domain`, `query`, `until`,
   `maxResults` and `issuers` or `trustList` are required in a template.
 

@@ -15,6 +15,22 @@ async function sleepUntil(second) {
   }
 }
 
+const sha256 = async (text) =>
+  encode(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))));
+
+/** Names a credential by its claims, so signing the same claims again changes nothing. */
+export const credentialKey = ({ credential }) => sha256(JSON.parse(credential).document);
+
+/**
+ * What the record of queries compares. Two requests are the same query only if they agree in
+ * everything that can change the answer or lead to a refusal, for the same credentials.
+ */
+async function recorded({ query, document }, credentials, maxQueries) {
+  const { challenge, domain, validFrom, validUntil, ...asked } = document;
+  const keys = [...new Set(await Promise.all(credentials.map(credentialKey)))].sort();
+  return { credentials: keys, id: await sha256(JSON.stringify([asked, keys])), query, maxQueries };
+}
+
 const withDefaults = (template) => ({
   from: now(),
   maxBytes: MAX_PRESENTATION,
@@ -47,22 +63,30 @@ function verifier(engine, { store } = {}) {
   };
 }
 
-const holder = (engine) => ({
+const holder = (engine, { record } = {}) => ({
   commitment: (seed) => engine.call('commitment', seed),
   read: (carrier, { issuers, trustList }) => engine.call('read', { carrier, issuers, trustList }),
-  async present(carrier, { releaseAt, consent, ...input }) {
+  async present(carrier, { releaseAt, consent, maxQueries, ...input }) {
     // Mistakes in the caller's own code. Nothing here depends on the request or the wallet.
     if (!Number.isSafeInteger(releaseAt)) throw new TypeError('releaseAt is not a whole second');
     if (!(Number.isSafeInteger(input.minRegistry) && input.minRegistry > 0)) {
       throw new TypeError('minRegistry is not a positive whole number');
     }
     if (typeof consent !== 'function') throw new TypeError('consent is not a function');
+    if (record && !(Number.isSafeInteger(maxQueries) && maxQueries > 0)) {
+      throw new TypeError('maxQueries is not a positive whole number');
+    }
 
+    const admit = async (request) =>
+      !record || record.admit(await recorded(request, input.credentials, maxQueries));
     const start = now();
     const candidate = (async () => {
       // This also checks that both seconds are in order and inside the request's window.
-      const proved = await engine.call('prepare', { ...input, carrier, releaseAt, now: start });
-      const { request, answer, presentation } = proved;
+      const { request, answer, presentation } = await engine.call(
+        'prepare',
+        { ...input, carrier, releaseAt, now: start },
+        admit,
+      );
       return (await consent({ request, answer })) === true ? presentation : undefined;
     })().catch(() => undefined);
     // Success and every refusal leave in the same second. A decision that comes later is a refusal.
@@ -88,7 +112,7 @@ export function parties(spawn) {
   };
   return {
     openVerifier: (options) => open(verifier, options),
-    openHolder: () => open(holder),
+    openHolder: (options) => open(holder, options),
     async issue(input) {
       const engine = new Engine(spawn);
       try {

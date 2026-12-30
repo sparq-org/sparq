@@ -150,6 +150,37 @@ export function openReplayStore(
   },
 ): Promise<ReplayStore & { close(): void }>;
 
+/** A query that a holder's record has admitted. */
+export interface RecordedQuery {
+  /** Names the credentials by their claims. */
+  credentials: string[];
+  /** Names the query together with everything else in the request that can change its outcome. */
+  id: string;
+  query: string;
+  /** The most queries that each of the credentials may have. */
+  maxQueries: number;
+}
+
+export interface QueryRecord {
+  /**
+   * One durable and atomic step: if every credential has the query already or has room for it,
+   * record it where it is new and return `true`. Any other result refuses.
+   */
+  admit(entry: RecordedQuery): boolean | Promise<boolean>;
+}
+
+/**
+ * The holder's record of queries in a SQLite file (Node) or an IndexedDB database (browser) of the
+ * given name. It holds the query texts, so keep it as private as the credentials.
+ */
+export function openQueryRecord(name: string): Promise<
+  QueryRecord & {
+    /** The queries about one credential, oldest first, with the UTC second of the first request. */
+    queries(credential: Credential): Promise<{ query: string; second: number }[]>;
+    close(): void;
+  }
+>;
+
 export interface Verifier {
   /** What the request would need, without creating it. */
   explain(template: RequestTemplate): Promise<Report>;
@@ -197,6 +228,12 @@ export type PresentOptions = Issuers & {
   releaseAt: number;
   /** Ask the person. Only `true` before `releaseAt` sends the answer. */
   consent(shown: { request: ReceivedRequest; answer: Answer }): boolean | Promise<boolean>;
+  /**
+   * Needed by a holder with a `record`: the most different queries that each credential answers,
+   * whoever asks. A query counts from before the proof, also if the person or the engine then
+   * refuses. The same query again is free. Ask the person before you raise the number.
+   */
+  maxQueries?: number;
   /** 32-byte seeds of the holder's own keys. */
   holderSecrets?: Uint8Array[];
   statusLists?: StatusList[];
@@ -226,7 +263,7 @@ export interface Holder {
 }
 
 export function openVerifier(options: { store: ReplayStore }): Promise<Verifier>;
-export function openHolder(): Promise<Holder>;
+export function openHolder(options?: { record?: QueryRecord }): Promise<Holder>;
 
 /**
  * Sign N-Triples documents of one issuer and list them in a new registry. `seed` is the issuer's

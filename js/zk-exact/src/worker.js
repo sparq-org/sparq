@@ -70,8 +70,10 @@ const operations = {
       return text(request.carrier());
     }),
 
-  verify: (api, { carrier, issuers, trustList, domain, presentation }, store) =>
+  verify: (api, { carrier, issuers, trustList, domain, presentation }, ask) =>
     scoped(async (keep) => {
+      const store = (challenge, from, until, pseudonym) =>
+        ask({ challenge, from, until, ...(pseudonym && { pseudonym }) });
       const { VerifierRequest } = api;
       const request = keep(
         trustList
@@ -96,11 +98,16 @@ const operations = {
    * Prove without waiting and without releasing anything. The clock given to the bindings stands
    * still at `now` and then jumps to `releaseAt`, so they check the request's window and return as
    * soon as the proof is made. The holder's side waits for the decision and the real second.
+   *
+   * `ask` admits the query before anything depends on the wallet, because a refusal can answer
+   * something too. A request that came from another origin does not count as a query.
    */
-  prepare(api, input) {
+  async prepare(api, input, ask) {
     try {
-      return scoped((keep) => {
+      return await scoped(async (keep) => {
         const request = keep(received(api, input));
+        const shown = describe(request);
+        if (shown.domain !== input.origin || (await ask(shown)) !== true) throw new Error('Refused');
         const wallet = keep(new api.Wallet());
         const { credentials, holderSecrets = [], statusLists = [], pseudonymUse } = input;
         const selection = credentials.map((c) => wallet.importCredential(c.credential, c.registration));
@@ -115,13 +122,13 @@ const operations = {
           input.minRegistry,
           input.releaseAt,
           { now: () => second, waitUntil: (at) => void (second = at) },
-          (shown) => ((answer = JSON.parse(shown)), true),
+          (evidence) => ((answer = JSON.parse(evidence)), true),
           {
             allowConditions: input.allowConditions === true,
             ...(pseudonymUse !== undefined && { chooseUse: () => pseudonymUse }),
           },
         );
-        return { request: describe(request), answer, presentation: text(presentation) };
+        return { request: shown, answer, presentation: text(presentation) };
       });
     } finally {
       api.forgetKeys();
@@ -131,21 +138,20 @@ const operations = {
 
 /** The worker's side of `Engine`. `started` resolves to the bindings once they are loaded. */
 export function serve(started, post) {
-  const outcomes = new Map();
-  return async ({ id, op, input, outcome }) => {
+  const answers = new Map();
+  return async ({ id, op, input, answer }) => {
     if (op === undefined) {
-      outcomes.get(id)(outcome);
-      outcomes.delete(id);
+      answers.get(id)(answer);
+      answers.delete(id);
       return;
     }
-    const store = (challenge, from, until, pseudonym) =>
+    const ask = (question) =>
       new Promise((resolve) => {
-        outcomes.set(id, resolve);
-        post({ id, entry: { challenge, from, until, ...(pseudonym && { pseudonym }) } });
+        answers.set(id, resolve);
+        post({ id, question });
       });
     try {
-      const value = await operations[op](await started, input, store);
-      post({ id, value });
+      post({ id, value: await operations[op](await started, input, ask) });
     } catch (error) {
       post(crashed(error) ? { fatal: true, error: String(error) } : { id, error: error.message });
     }
