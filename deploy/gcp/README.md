@@ -17,7 +17,7 @@ Two service specs:
 | Spec | Image | Port | Health path | Status |
 |---|---|---|---|---|
 | `sparq-server.yaml` | `ghcr.io/sparq-org/sparq-server` | 3030 | `GET /health` | Available |
-| `sparq-lws.yaml` | `ghcr.io/sparq-org/sparq-lws-core` | 3000 | `GET /livez` + `GET /readyz` | Activates once sq-lmz40 ships |
+| `sparq-lws.yaml` | `ghcr.io/sparq-org/sparq-lws-core` | 3000 | `GET /livez` + `GET /readyz` | Ready for evaluation: pods are kept in memory |
 
 For an attested-key evaluation of the LWS server on a Confidential VM (not yet run), see
 [`confidential-space/`](./confidential-space/README.md).
@@ -182,10 +182,6 @@ curl -sS -o /dev/null -w '%{http_code}\n' \
 
 ## sparq-lws (Solid/LWS server) — Cloud Run deploy
 
-**Status: activates once sq-lmz40 ships** (the `ghcr.io/sparq-org/sparq-lws-core` image
-is not yet published). The spec `sparq-lws.yaml` is structurally complete; deploy once the
-image is available.
-
 Before production, apply the [network lockdown](../lws-network-lockdown.md): operator routes off the public
 listener, storage reachable only by the server's identity, and audit logging on.
 
@@ -236,12 +232,11 @@ gcloud run services replace "${RENDERED}" \
   --project="${PROJECT_ID}"
 ```
 
-**Multi-instance note:** `max-instances` defaults to 1 because the in-memory DPoP replay
-store does not survive across instances. To run multiple instances, provision a Redis
-instance and set `SOLID_SERVER_REPLAY_REDIS_URL` via a Secret Manager secretKeyRef
-(see the two commented blocks in `sparq-lws.yaml`). Create the secret, grant only
-`sparq-lws-sa` `roles/secretmanager.secretAccessor` on that secret, pin its version, and
-uncomment both the `run.googleapis.com/secrets` alias and the environment reference.
+**Keep `max-instances` at 1.** Every instance has its own pods: two behind one address would answer
+from different data. A shared Redis (`SOLID_SERVER_REPLAY_REDIS_URL`) does not change that. It only
+shares the check for replayed DPoP proofs. To serve more reads, run a writer and
+[read replicas](../../skills/solid-lws-server/references/read-replicas.md)
+where each can have a volume of its own; Cloud Run has none.
 
 ---
 
@@ -256,14 +251,14 @@ These decisions were made by the SPARQ agent without waiting for a maintainer gr
 | Secret wiring | Secret Manager `secretKeyRef` | R4: token literal never in YAML, env-var plaintext, or logs |
 | Service account | Dedicated SA per server (`sparq-server-sa` / `sparq-lws-sa`) | R5: `secretAccessor` on own secret only; not the Compute default SA |
 | `min-instances` | 1 (default) | R7: avoids cold-start on startup/liveness probe; dataset stays warm |
-| `max-instances` | 1 for both | Both hold instance-local state; LWS additionally needs shared Redis replay protection before scale-out |
+| `max-instances` | 1 for both | Both hold instance-local state: a second instance would answer from different data |
 | CPU/memory | 2 vCPU / 2 GiB | Reasonable default for analytical SPARQL; increase for larger in-memory datasets |
 | LWS `min-instances` | 1 | Same cold-start rationale; Solid server must be warm for WebID-TLS exchanges |
 | Probes | startup (6 × 5 s = 30 s budget) + liveness (10 s period) | Matches sparq-server's typical startup time; aggressive enough to catch hangs |
 | Cloud Run Invoker IAM check | Disabled explicitly | Public managed HTTPS reaches each server's application auth without competing for the Bearer header |
 | Billing | Instance-based CPU | Required by Cloud Run custom health probes; `min-instances: 1` incurs standing cost |
 | Root filesystem | Cloud Run writable ephemeral overlay | Cloud Run does not support `readOnlyRootFilesystem`; images remain non-root and the platform removes elevated capabilities |
-| LWS image tag | `:latest` (parameterised comment to pin) | Image not yet published; operators must pin to a release tag in production |
+| LWS image tag | `:latest` (parameterised comment to pin) | Operators must pin to a release tag in production |
 
 ---
 

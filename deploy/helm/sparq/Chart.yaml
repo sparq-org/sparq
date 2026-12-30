@@ -2,8 +2,8 @@ apiVersion: v2
 name: sparq
 description: >
   Helm chart for sparq-server (W3C SPARQL 1.1 Protocol HTTP server) and sparq-lws-core
-  (native Solid/LWS server). [GPT-5.6] Consumes the published sparq-server image and
-  the planned sq-lmz40 LWS image from ghcr.io/sparq-org; does NOT rebuild a server.
+  (native Solid/LWS server). Consumes the published images from ghcr.io/sparq-org; does
+  NOT rebuild a server.
   Auth is ON by default at the
   template layer (R1 secure-default): sparq-server is open-by-default at the image
   layer, so this chart always wires SPARQ_AUTH_TOKEN from an existing k8s Secret.

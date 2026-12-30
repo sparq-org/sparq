@@ -363,6 +363,17 @@ inherits that ownership. Mounting it alone keeps storage in-memory. Setting
 `SOLID_SERVER_DATA_DIR=/data` opts in to the boot contract above, including
 `/data/index`, `/data/blobs`, and `/data/format.json`.
 
+The published image is built with the crate's `deploy` feature: the default set plus
+`crdt-sync`, `log-shipping`, both cloud key providers and the three object-store
+providers. So [object storage](references/blob-object.md),
+[encryption](references/blob-encryption.md) and
+[read replicas](references/read-replicas.md) need settings only, no build. With none of
+their settings the server works as one built without them, except that a `POST` to one of
+the three `/admin/crypt/` paths is always the encryption route's. The image leaves out
+`http-sparq` and `authn-saml` (their settings stop the start), `http3`, and the library
+features `odrl-authz` and `trust-graph`. To add one, build the image from the repository
+root with `--build-arg CARGO_FLAGS="--features http3"`.
+
 Building the image behind a TLS-intercepting proxy: pass
 `--secret id=build_ca,src=/path/to/ca-bundle.crt` (the bundle never enters a layer),
 and `--build-arg BUILD_JOBS=N` to cap cargo on a memory-limited builder.
@@ -547,8 +558,9 @@ only for an ephemeral test instance.
 
 ## Encryption at rest
 
-Build the native server with `cargo build -p sparq-lws-core --features crypt`
-and set `SOLID_SERVER_CRYPT_PROVIDER=local` to enable the encryption decorator
+Use the published image, or build the native server with
+`cargo build -p sparq-lws-core --features crypt`, and set
+`SOLID_SERVER_CRYPT_PROVIDER=local` to enable the encryption decorator
 `store::blob_crypt::EncryptingBlobStore` over the P1-1
 [envelope and key-provider API](../../crates/sparq-lws-crypt/README.md).
 `BlobStore::put_scoped(&BlobScope, key, body)` defaults to `put` for ordinary

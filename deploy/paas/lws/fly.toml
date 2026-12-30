@@ -1,11 +1,8 @@
 # [SONNET-4.6] sq-dwame — Fly.io app config for sparq-lws-core (Solid/LWS server).
 # [GPT-5.6] Post-hoc hardening: public bind plus single-instance Fly deployment.
 #
-# DEPENDENCY NOTE: the sparq-lws-core image is built by bead sq-lmz40 and will be
-# published to ghcr.io/sparq-org/sparq-lws-core. Until sq-lmz40 is merged and the image
-# is published, this config references the canonical image ref from the design record but
-# the image will not yet be pullable. Decision (per bead brief): ship this config now so
-# the sparq-server path is unblocked; the LWS path activates once sq-lmz40 ships.
+# DURABILITY LIMIT: without a volume the server keeps its pods in memory and loses them on a
+# restart. See deploy/paas/README.md.
 #
 # SECURE-DEFAULTS NOTICE (R9):
 # The sparq-lws-core image is fail-closed by design — anonymous mutation is rejected,
@@ -16,9 +13,8 @@
 # Auto-HTTPS (R3): Fly.io terminates TLS on its shared *.fly.dev domain and on custom
 # domains. The SOLID_SERVER_BASE_URL MUST match your public HTTPS URL.
 #
-# Multi-instance note: LWS uses an in-memory DPoP jti replay store by default.
-# For >1 replica, set SOLID_SERVER_REPLAY_REDIS_URL (with the redis-replay feature).
-# Single-instance deployments are safe without Redis.
+# Keep one instance: every instance has its own pods. A shared Redis shares only the check for
+# replayed DPoP proofs.
 
 # `fly launch --name <unique-name>` replaces this schema-required placeholder.
 app = "sparq-lws-change-me"
@@ -39,9 +35,6 @@ primary_region = "iad"        # US East; change to the region nearest your users
   # SOLID_SERVER_BASE_URL        = "https://sparq-lws.fly.dev"
   # SOLID_SERVER_TRUSTED_ISSUER  = "https://your-oidc-provider.example.com"
   # SOLID_SERVER_AUDIENCE        = "https://sparq-lws.fly.dev"  # defaults to BASE_URL
-  #
-  # Optional scale-out (for >1 replica — requires redis-replay feature):
-  # SOLID_SERVER_REPLAY_REDIS_URL = "redis://..."
   #
   # DEV-ONLY escape hatches — NEVER uncomment in production (R2):
   # SOLID_SERVER_ALLOW_LOOPBACK        = "1"   # dev only

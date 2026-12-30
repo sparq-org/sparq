@@ -102,9 +102,8 @@ locals {
   cpu    = var.cpu != "" ? var.cpu : local.cpu_defaults[var.target]
   memory = var.memory != "" ? var.memory : local.memory_defaults[var.target]
 
-  # [GPT-5.6] Both images require one managed replica: sparq-server stores an
-  # uncoordinated in-memory dataset, while LWS needs Redis-backed DPoP replay
-  # protection before it can scale safely. These templates wire neither store.
+  # Both images require one managed replica: every instance of either server has
+  # its own data in memory. These templates wire no shared store.
   azure_min_replicas = 1
   azure_max_replicas = 1
   gcp_min_instances  = 1

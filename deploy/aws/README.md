@@ -11,7 +11,7 @@ Two templates:
 | Template | Image | Port | Health path | Status |
 |---|---|---|---|---|
 | `sparq-server.yaml` | `ghcr.io/sparq-org/sparq-server` | 3030 | `GET /health` | Available |
-| `sparq-lws.yaml` | `ghcr.io/sparq-org/sparq-lws-core` | 3000 | `GET /readyz` | Activates once sq-lmz40 ships |
+| `sparq-lws.yaml` | `ghcr.io/sparq-org/sparq-lws-core` | 3000 | `GET /readyz` | Ready for evaluation: pods are kept in memory |
 
 ---
 
@@ -130,9 +130,9 @@ aws cloudformation create-stack \
 
 ## sparq-lws-core (Solid server) — Launch Stack
 
-> **Status: activates once [sq-lmz40](https://github.com/sparq-org/sparq/issues) ships.**
-> The `ghcr.io/sparq-org/sparq-lws-core` image is not yet published. The template is
-> structurally complete and cfn-lint valid; deploy once the image is available.
+> **Durability limit:** this template mounts no persistent volume, so the server keeps its pods
+> in memory. When the task is replaced, they are gone. For lasting data, run the image where it
+> can have a [block volume of its own](../../skills/solid-lws-server/SKILL.md#running-durably-in-a-container).
 
 Before production, apply the [network lockdown](../lws-network-lockdown.md): operator routes off the public
 listener, storage reachable only by the server's identity, and audit logging on.
@@ -162,9 +162,10 @@ aws cloudformation create-stack \
 
 ### Single-replica constraint
 
-[GPT-5.6] The canonical image contract builds the crate's default features, which exclude the
-opt-in `redis-replay` feature. The template therefore fixes `DesiredCount` at one; accepting a
-Redis URL would otherwise make that image abort at boot instead of enabling shared replay state.
+The template fixes `DesiredCount` at one, because every task has its own pods: two tasks behind
+one load balancer would answer from different data. A shared Redis
+(`SOLID_SERVER_REPLAY_REDIS_URL`) does not change that. It only shares the check for replayed DPoP
+proofs. To serve more reads, add [read replicas](../../skills/solid-lws-server/references/read-replicas.md).
 
 ### Parameters
 
@@ -177,14 +178,14 @@ Redis URL would otherwise make that image abort at boot instead of enabling shar
 | `SolidAudience` | No | `""` | `SOLID_SERVER_AUDIENCE` (defaults to `SolidBaseUrl`) |
 | `TaskCpu` | No | `512` | Fargate CPU units |
 | `TaskMemory` | No | `1024` | Fargate memory (MiB) |
-| `DesiredCount` | No | `1` | Fixed at one for the canonical image contract |
+| `DesiredCount` | No | `1` | Fixed at one: every task has its own pods |
 | `HealthCheckPath` | No | `/readyz` | ALB readiness path for sparq-lws-core |
 
 ---
 
 ## Customer-managed blob encryption keys (AWS KMS)
 
-Build the LWS image with `--features crypt-aws-kms` and set
+The published image has this provider. Set
 `SOLID_SERVER_CRYPT_PROVIDER=aws-kms` plus `SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID`. The server
 signs `GenerateDataKey`/`Decrypt` with the task role's credentials, taken from the ECS /
 EKS Pod Identity container credential endpoint; no static access key belongs in the task

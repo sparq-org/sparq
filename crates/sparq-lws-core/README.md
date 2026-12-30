@@ -59,7 +59,7 @@ Set `SOLID_SERVER_SNAPSHOT_TOKEN` (default unset, nonempty visible ASCII without
 <!-- sq-lmz40: native image contract; distinct from the wasm/npm development host. -->
 
 Release tags publish `ghcr.io/sparq-org/sparq-lws-core` for `linux/amd64` + `linux/arm64`; pin an immutable `X.Y.Z` tag (also `X.Y` / `latest`).
-It binds `0.0.0.0:3000` via `SOLID_SERVER_BIND`, runs as uid/gid **65532**, serves unauthenticated `GET /livez` + `GET /readyz`, and enables no auth bypass or dev escape hatch; other `SOLID_SERVER_*` / `PSS_*` settings pass through.
+It binds `0.0.0.0:3000` via `SOLID_SERVER_BIND`, runs as uid/gid **65532**, serves unauthenticated `GET /livez` + `GET /readyz`, and enables no auth bypass or dev escape hatch; other `SOLID_SERVER_*` / `PSS_*` settings pass through. Its `deploy` build feature has every option of the deployment guides: object storage (S3, Azure, Google Cloud), encryption with a local, AWS KMS or Azure Key Vault key, read replicas, shared Redis replay protection and CRDT sync. Each stays off until a setting selects it.
 
 ```bash
 VERSION=0.1.0   # the release to deploy
@@ -79,7 +79,7 @@ docker run --rm --name sparq-lws-core -p 127.0.0.1:3000:3000 \
   HTTPS-only WebIDs, anonymous-mutation rejection, and strict WebID↔issuer checks are on
   by default — never set `SOLID_SERVER_ALLOW_LOOPBACK`, the seed vars, or
   `SOLID_SERVER_BIDIRECTIONAL=off`; access stays WAC-controlled.
-- **Storage:** the default `memory` (and `embedded` without a directory) is ephemeral. Set `SOLID_SERVER_DATA_DIR` to a mounted data root to persist both the index and resource bytes; see the storage lifecycle above and [running durably in a container](../../skills/solid-lws-server/SKILL.md#running-durably-in-a-container) (volume, Helm, block storage, one replica). The `http` and `redis-replay` backends require opt-in features.
+- **Storage:** the default `memory` (and `embedded` without a directory) is ephemeral. Set `SOLID_SERVER_DATA_DIR` to a mounted data root to persist both the index and resource bytes; see the storage lifecycle above and [running durably in a container](../../skills/solid-lws-server/SKILL.md#running-durably-in-a-container) (volume, Helm, block storage, one replica). The `http` backend is not in the image.
 
 ## ✨ Features
 

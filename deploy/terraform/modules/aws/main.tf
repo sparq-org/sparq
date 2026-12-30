@@ -549,7 +549,7 @@ resource "aws_ecs_service" "sparq" {
   lifecycle {
     precondition {
       condition     = var.server != "lws" || var.desired_count == 1
-      error_message = "lws must use desired_count=1 unless shared Redis replay protection is wired."
+      error_message = "lws must use desired_count=1: every instance has its own pods."
     }
   }
 }

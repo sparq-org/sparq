@@ -118,6 +118,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matching circuit crates. Some of the versions used before are yanked from crates.io. The guest images
   have new identities, the backend identifiers of the zkVM methods name 3.2.0, and `r0vm` 3.2.0 is
   required. Receipts made with an earlier version no longer verify and have to be made again.
+- **Solid server image:** the published image `sparq-lws-core` is built with the new `deploy`
+  feature: encryption keys from a file, AWS KMS or Azure Key Vault, documents in S3, Google Cloud
+  or Azure storage, a shared replay check in Redis, and read replicas. Each stays off until a
+  setting selects it. Before, these settings stopped the start. The deployment guides and the
+  errors of the templates now say that every instance has its own pods.
 - **Solid server and credentials:** `sparq-lws-core`, the `vc-api` feature of `sparq-vc` and the
   `vc-bridge` feature of `sparq-zk` convert JSON-LD to RDF with `sparq-jsonld`, like every `Graph`
   loader, instead of `oxjsonld`. Documents give the same RDF as before, except where that parser

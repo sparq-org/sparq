@@ -241,7 +241,7 @@ resource "google_cloud_run_v2_service" "sparq" {
     }
     precondition {
       condition     = var.server != "lws" || (var.min_instances == 1 && var.max_instances == 1)
-      error_message = "lws must use exactly one instance unless shared Redis replay protection is wired."
+      error_message = "lws must use exactly one instance: every instance has its own pods."
     }
     # [GPT-5.6] Instances would hold divergent process-local datasets.
     precondition {
