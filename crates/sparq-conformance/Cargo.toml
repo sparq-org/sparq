@@ -318,6 +318,10 @@ sparq-canon = { path = "../sparq-canon", optional = true }
 oxjsonld = { workspace = true, optional = true }
 sparq-jsonld = { path = "../sparq-jsonld", optional = true, default-features = false }
 
+[dev-dependencies]
+# The allocator of the shipped programs, for the timings of the `bench_jsonld` example.
+mimalloc = "0.1"
+
 # sq-hmd7l.15 — the bench/jsonld comparative-harness runner (expand /
 # flatten / compact / toRdf + the output-equality gate + advisory timing).
 # `required-features` keeps it OUT of the default `--all-targets` build: it only

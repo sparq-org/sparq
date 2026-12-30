@@ -44,8 +44,11 @@ same-oracle deficit; (b) expand negatives unverified (109 skips vs peers ~100%);
 conformance deep-equality comparator, flatten/toRdf via canonical-dataset equality,
 compact via round-trip losslessness — **before** any timing row is emitted; failures
 are recorded exclusions, never silent drops. Fixtures: WebDataCommons-shaped
-schema.org docs + a ~100-term context-heavy doc (`bench/jsonld/fixtures/`, synthetic —
-real WDC snippets are not license-clean to vendor).
+schema.org docs + a ~100-term context-heavy doc (`bench/jsonld/fixtures/`, synthetic).
+Since 2026-12 also, on request: generated product graphs of any size, with the expected
+output from their generator, and the examples and the vocabulary of schema.org, downloaded
+at a pinned commit (`bench/jsonld/corpus.py`). Real documents have no expected output, so
+there a document counts only if sparq and jsonld.js agree on it.
 
 ## 3. Throughput results — generated envelopes only (no numbers in this record)
 
@@ -75,10 +78,19 @@ where jsonld.js caches processed contexts. Fix bead: `sq-hmd7l.42` (P2,
 profiling-first). The mandate's bar is order(s)-of-magnitude on EVERY axis —
 canonical quiet-box re-run required before any claim either way.
 
+**Second read (2026-12, work box, jsonld.js 9.0.0):** sparq and jsonld.js agree on the
+expansion, the flattened form and the dataset of all 455 examples of schema.org, and on the
+vocabulary. The one compacted document that is left out has the invalid blank node label `_:`.
+
+- sparq leads on every vendored fixture, also on the context-heavy one.
+- On large documents sparq leads for expand, flatten and toRdf. The lead is smaller than on
+  the small fixtures. Compaction, where the pipelines differ (above), is ahead on the
+  vocabulary and behind on the largest generated document.
+- **sparq is far behind on small documents whose context is given by URL**, the usual form
+  on web pages: it processes the remote context again for every document, and jsonld.js keeps
+  it (#7991).
+
 ## 4. Not measured yet (deferred, beaded)
 
 - Canonical quiet-box wave for this suite (ride the epic's canonical-run bead).
-- Corpus-scale runs (real WebDataCommons samples, downloaded at gather time,
-  git-ignored) + MB/s on large multi-node documents: `sq-hmd7l.43`.
-- Remote-context workloads (sparq's loader is deny-by-default; peers cache remote
-  contexts — needs a fixture-served loader on both sides to be fair).
+- Titanium on the corpora of real documents: its adapter reads single documents only.
