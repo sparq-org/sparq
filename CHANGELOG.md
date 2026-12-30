@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **sparq-shacl (breaking):** the hand-written SHACL Compact Syntax parser behind the
+  feature `scs` (`parse_scs`, `parse_scs_to_graph`, `ScsError`, `DEFAULT_BASE` and the
+  module `scs`), which 0.2.0 deprecated. Use `parse_strict` of `sparq-shaclc` and pass its
+  triples to `sparq_shacl::graph_from_triples`. The feature `scs` of `sparq-wasm` stays.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

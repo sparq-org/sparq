@@ -49,10 +49,9 @@ shape body and can refuse graphs at triple depth 64 or greater.
   `tests/provenance_drift.rs` fails if the grammar drifts from the
   recorded pin — no Node in the build graph or the test loop.
 - **Tested three ways**: the vendored shaclc-js/rdf12 corpus against an
-  independent `oxttl` oracle (graph isomorphism); a differential against
-  `sparq-shacl`'s deprecated hand-rolled `scs` parser on every fixture both accept
-  (divergences are root-caused, beaded, and pinned so the list can only
-  shrink); and push-vs-one-shot chunking invariance.
+  independent `oxttl` oracle (graph isomorphism); the graph of a random document that
+  an older, hand-written parser and this one agreed on (`tests/fixtures/recorded`);
+  and push-vs-one-shot chunking invariance.
 - **Both directions**: `write(...)` is the derived residual-consumption
   printer — the first Rust-side SHACL-CS writer. Printing consumes the
   triples each construct re-emits on parse; a graph the profile cannot

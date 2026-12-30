@@ -1,0 +1,785 @@
+# The graph of strict.shaclc. The hand-written parser that sparq-shacl had up to version
+# 0.2.0 and the generated parser of this crate, which do not share code, both returned it.
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+
+<http://e/dir/doc> owl:imports <http://e/dir/lib> ;
+    a owl:Ontology .
+
+<http://e/S717> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:inversePath [ sh:zeroOrOnePath <http://e/a> ] ] ] .
+
+<http://e/dir/T717> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:not [ sh:class "x"@en-gb ] ;
+    sh:in ( "-2.5"^^xsd:decimal "true"^^xsd:boolean ) .
+
+<http://e/S738> a sh:NodeShape ;
+    sh:targetClass rdf:nil ;
+    sh:targetClass <http://e/a> ;
+    sh:property [ sh:path [ sh:alternativePath ( rdf:nil [ sh:zeroOrMorePath sh:IRI ] ) ] ; sh:nodeKind sh:IRI ] ;
+    sh:property [ sh:path [ sh:zeroOrMorePath sh:IRI ] ; sh:minCount "1"^^xsd:integer ; sh:or ( [ sh:node <http://e/a> ] [ sh:in <http://e/b> ] [ sh:message rdf:nil ] ) ] ;
+    sh:property [ sh:path [ sh:oneOrMorePath <http://e/a.b> ] ; sh:in ( <http://e/%25> ) ] .
+
+<http://e/dir/T738> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:zeroOrMorePath rdf:nil ] ; sh:datatype "q\"A" ; sh:not [ sh:node <http://e/dir/rel> ] ] ;
+    sh:property [ sh:path [ sh:zeroOrOnePath <http://e/a> ] ; sh:class <http://e/x/y> ] .
+
+<http://e/S804> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path <http://e/x/y> ; sh:in "q\"A" ] ;
+    sh:property [ sh:path ( [ sh:zeroOrOnePath <http://e/dir/rel#f> ] sh:IRI ) ; sh:node <http://e/a> ] .
+
+<http://e/dir/T804> a sh:NodeShape .
+
+<http://e/S900> a sh:NodeShape ;
+    sh:not [ sh:nodeKind xsd:date ] ;
+    sh:datatype xsd:date ;
+    sh:property [ sh:path [ sh:inversePath <http://e/a.b> ] ; sh:not [ sh:nodeKind sh:IRI ] ] .
+
+<http://e/dir/T900> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:oneOrMorePath [ sh:alternativePath ( <http://e/x/y> <http://e/a> ) ] ] ; sh:or ( [ sh:datatype <http://e/%25> ] [ sh:nodeKind sh:IRI ] [ sh:not [ sh:node <http://e/> ] ] ) ] .
+
+<http://e/S1205> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:inversePath [ sh:oneOrMorePath <http://e/dir/rel#f> ] ] ; sh:minCount "1"^^xsd:integer ; sh:class <http://e/a.b> ] .
+
+<http://e/dir/T1205> a sh:NodeShape ;
+    sh:targetClass <http://e/x/y> ;
+    sh:targetClass sh:IRI ;
+    sh:targetNode ( "-2.5"^^xsd:decimal ) ;
+    sh:in "1.e3"^^xsd:double ;
+    sh:class ( xsd:date rdf:nil <http://e/%25> ) ;
+    sh:nodeKind ( sh:IRI rdf:nil ) ;
+    sh:not [ sh:message "true"^^xsd:boolean ] .
+
+<http://e/S1577> a sh:NodeShape ;
+    sh:property [ sh:path rdf:nil ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:or ( [ sh:nodeKind sh:BlankNodeOrLiteral ] [ sh:nodeKind sh:BlankNodeOrLiteral ] [ sh:datatype xsd:date ] ) ] ;
+    sh:property [ sh:path [ sh:alternativePath ( [ sh:oneOrMorePath [ sh:zeroOrMorePath <http://e/a> ] ] <http://e/x/y> ) ] ; sh:maxCount "1"^^xsd:integer ; sh:nodeKind ( "1"^^xsd:integer "x"@en-gb ) ] ;
+    sh:in xsd:date ;
+    sh:or ( [ sh:in <http://e/a> ] [ sh:class ( <http://e/%25> ) ] ) ;
+    sh:property [ sh:path <http://e/a> ; sh:nodeKind sh:BlankNodeOrLiteral ; sh:not [ sh:class <http://e/a.b> ] ] .
+
+<http://e/dir/T1577> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:zeroOrMorePath <http://e/dir/rel#f> ] ; sh:minCount "1"^^xsd:integer ; sh:or ( [ sh:nodeKind sh:IRI ] [ sh:not [ sh:node <http://e/> ] ] [ sh:class rdf:nil ] ) ; sh:node [ sh:or ( [ sh:class ( <http://e/b> ) ] [ sh:not [ sh:datatype ( "1"^^xsd:integer ) ] ] ) ; sh:property [ sh:path [ sh:oneOrMorePath <http://e/b> ] ; sh:class <http://e/%25> ; sh:node <http://e/> ] ] ] ;
+    sh:property [ sh:path [ sh:zeroOrMorePath <http://e/%25> ] ; sh:node <http://e/> ; sh:node <http://e/dir/rel> ] .
+
+<http://e/S1695> a sh:NodeShape ;
+    sh:targetClass <http://e/a.b> ;
+    sh:targetClass <http://e/> ;
+    sh:property [ sh:path [ sh:zeroOrMorePath xsd:date ] ; sh:lessThan rdf:nil ; sh:class rdf:nil ] .
+
+<http://e/dir/T1695> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path xsd:date ; sh:node <http://e/a> ] ;
+    sh:property [ sh:path [ sh:oneOrMorePath xsd:date ] ; sh:lessThan "-2.5"^^xsd:decimal ; sh:node <http://e/a> ] .
+
+<http://e/S2160> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:inversePath rdf:nil ] ; sh:minCount "1"^^xsd:integer ; sh:not [ sh:datatype "x"@en-gb ] ; sh:nodeKind ( <http://e/%25> ) ; sh:datatype xsd:date ] .
+
+<http://e/dir/T2160> a sh:NodeShape ;
+    sh:datatype rdf:nil ;
+    sh:in rdf:nil ;
+    sh:or ( [ sh:message "1.e3"^^xsd:double ] [ sh:in "x"@en-gb ] ) .
+
+<http://e/S2309> a sh:NodeShape ;
+    sh:targetClass rdf:nil ;
+    sh:targetClass <http://e/a> ;
+    sh:message sh:IRI ;
+    sh:property [ sh:path [ sh:oneOrMorePath <http://e/x/y> ] ; sh:maxCount "1"^^xsd:integer ; sh:hasValue "true"^^xsd:boolean ; sh:class <http://e/x/y> ; sh:node <http://e/a> ] .
+
+<http://e/dir/T2309> a sh:NodeShape ;
+    sh:targetClass <http://e/a.b> ;
+    sh:targetClass rdf:nil ;
+    sh:nodeKind rdf:nil ;
+    sh:nodeKind "q\"A" .
+
+<http://e/S2466> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:zeroOrMorePath <http://e/a.b> ] ; sh:minCount "1"^^xsd:integer ; sh:message "true"^^xsd:boolean ; sh:node <http://e/a> ; sh:node <http://e/> ] ;
+    sh:property [ sh:path [ sh:zeroOrOnePath <http://e/%25> ] ; sh:class <http://e/x/y> ] .
+
+<http://e/dir/T2466> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:nodeKind rdf:nil ;
+    sh:property [ sh:path <http://e/a> ; sh:maxCount "1"^^xsd:integer ; sh:datatype "1"^^xsd:integer ; sh:class <http://e/a.b> ] ;
+    sh:hasValue <http://e/a.b> .
+
+<http://e/S2515> a sh:NodeShape ;
+    sh:targetClass rdf:nil ;
+    sh:targetClass <http://e/dir/rel#f> ;
+    sh:property [ sh:path [ sh:alternativePath ( <http://e/b> [ sh:zeroOrOnePath <http://e/%25> ] ) ] ; sh:minCount "1"^^xsd:integer ; sh:nodeKind "true"^^xsd:boolean ; sh:datatype xsd:date ] .
+
+<http://e/dir/T2515> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:oneOrMorePath xsd:date ] ; sh:maxCount "1"^^xsd:integer ; sh:nodeKind sh:BlankNodeOrLiteral ; sh:or ( [ sh:class <http://e/a> ] [ sh:message ( xsd:date "1"^^xsd:integer ) ] ) ] ;
+    sh:property [ sh:path [ sh:zeroOrMorePath [ sh:zeroOrOnePath <http://e/dir/rel#f> ] ] ] .
+
+<http://e/S2661> a sh:NodeShape ;
+    sh:targetClass <http://e/> ;
+    sh:targetClass xsd:date ;
+    sh:property [ sh:path [ sh:oneOrMorePath <http://e/x/y> ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:node [ sh:property [ sh:path <http://e/a.b> ; sh:minCount "1"^^xsd:integer ; sh:nodeKind sh:BlankNodeOrLiteral ] ; sh:class ( rdf:nil ) ; sh:class ( "x"@en-gb <http://e/a> ) ] ; sh:class rdf:nil ; sh:in "1.e3"^^xsd:double ] ;
+    sh:nodeKind "1"^^xsd:integer .
+
+<http://e/dir/T2661> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:alternativePath ( <http://e/b> ( <http://e/%25> [ sh:zeroOrOnePath <http://e/%25> ] ) ) ] ; sh:nodeKind sh:BlankNodeOrLiteral ] ;
+    sh:property [ sh:path [ sh:alternativePath ( [ sh:oneOrMorePath <http://e/a> ] <http://e/> ) ] ; sh:node <http://e/dir/rel> ; sh:not [ sh:in <http://e/> ] ] ;
+    sh:property [ sh:path ( <http://e/a.b> [ sh:oneOrMorePath <http://e/x/y> ] ) ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ] .
+
+<http://e/S2890> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:message rdf:nil ;
+    sh:not [ sh:class ( <http://e/> "" ) ] ;
+    sh:property [ sh:path [ sh:alternativePath ( [ sh:inversePath [ sh:zeroOrOnePath [ sh:inversePath [ sh:zeroOrMorePath <http://e/a.b> ] ] ] ] rdf:nil ) ] ; sh:minCount "1"^^xsd:integer ; sh:node [ sh:in rdf:nil ] ] ;
+    sh:property [ sh:path [ sh:alternativePath ( [ sh:zeroOrOnePath <http://e/a.b> ] [ sh:inversePath rdf:nil ] ) ] ; sh:node [ sh:property [ sh:path [ sh:alternativePath ( [ sh:zeroOrOnePath [ sh:zeroOrMorePath rdf:nil ] ] [ sh:inversePath xsd:date ] ) ] ; sh:message <http://e/x/y> ] ; sh:message <http://e/x/y> ; sh:property [ sh:path <http://e/a.b> ; sh:or ( [ sh:not [ sh:node <http://e/dir/rel> ] ] [ sh:not [ sh:class <http://e/a.b> ] ] ) ; sh:or ( [ sh:node [ sh:or ( [ sh:in "1"^^xsd:integer ] [ sh:nodeKind "x"@en-gb ] ) ; sh:property [ sh:path ( <http://e/dir/rel#f> <http://e/a.b> ) ; sh:maxCount "1"^^xsd:integer ; sh:node <http://e/dir/rel> ] ] ] [ sh:not [ sh:node [ sh:property [ sh:path ( [ sh:inversePath sh:IRI ] xsd:date ) ; sh:maxCount "1"^^xsd:integer ; sh:node <http://e/a> ; sh:or ( [ sh:class ( "1.e3"^^xsd:double ) ] [ sh:not [ sh:class <http://e/a> ] ] [ sh:node <http://e/a> ] ) ; sh:or ( [ sh:nodeKind sh:BlankNodeOrLiteral ] [ sh:not [ sh:node <http://e/a> ] ] [ sh:class <http://e/a.b> ] ) ] ; sh:datatype rdf:nil ] ] ] [ sh:node [ sh:property [ sh:path [ sh:alternativePath ( [ sh:zeroOrMorePath <http://e/> ] [ sh:zeroOrOnePath <http://e/dir/rel#f> ] ) ] ] ] ] ) ] ; sh:property [ sh:path ( [ sh:zeroOrMorePath <http://e/x/y> ] [ sh:oneOrMorePath <http://e/x/y> ] ) ; sh:nodeKind sh:BlankNodeOrLiteral ] ] ] .
+
+<http://e/dir/T2890> a sh:NodeShape ;
+    sh:targetClass sh:IRI ;
+    sh:targetClass <http://e/x/y> .
+
+<http://e/S3422> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:zeroOrMorePath <http://e/> ] ] .
+
+<http://e/dir/T3422> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:not [ sh:nodeKind ( "true"^^xsd:boolean "q\"A" "x"@en-gb ) ] ;
+    sh:message sh:IRI ;
+    sh:datatype <http://e/> .
+
+<http://e/S3934> a sh:NodeShape ;
+    sh:targetClass rdf:nil ;
+    sh:targetClass xsd:date ;
+    sh:property [ sh:path <http://e/x/y> ; sh:minCount "1"^^xsd:integer ; sh:hasValue "1.e3"^^xsd:double ; sh:node <http://e/a> ] .
+
+<http://e/dir/T3934> a sh:NodeShape ;
+    sh:targetClass rdf:nil ;
+    sh:targetClass <http://e/a.b> ;
+    sh:property [ sh:path <http://e/a.b> ; sh:nodeKind sh:BlankNodeOrLiteral ] .
+
+<http://e/S4133> a sh:NodeShape ;
+    sh:or ( [ sh:hasValue <http://e/dir/rel#f> ] [ sh:targetNode "" ] [ sh:datatype ( "q\"A" "1.e3"^^xsd:double xsd:date ) ] ) ;
+    sh:property [ sh:path [ sh:inversePath [ sh:zeroOrOnePath <http://e/> ] ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ] ;
+    sh:nodeKind <http://e/a> ;
+    sh:nodeKind <http://e/%25> ;
+    sh:property [ sh:path rdf:nil ; sh:maxCount "1"^^xsd:integer ] .
+
+<http://e/dir/T4133> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path ( [ sh:inversePath <http://e/b> ] [ sh:inversePath sh:IRI ] ) ; sh:nodeKind sh:BlankNodeOrLiteral ; sh:datatype "x"@en-gb ] .
+
+<http://e/S4478> a sh:NodeShape ;
+    sh:property [ sh:path <http://e/a.b> ; sh:or ( [ sh:node [ sh:property [ sh:path ( [ sh:zeroOrOnePath <http://e/%25> ] [ sh:zeroOrOnePath <http://e/x/y> ] ) ; sh:class rdf:nil ] ] ] [ sh:not [ sh:nodeKind sh:IRI ] ] ) ; sh:class <http://e/dir/rel#f> ] ;
+    sh:property [ sh:path [ sh:zeroOrMorePath ( [ sh:oneOrMorePath rdf:nil ] <http://e/b> ) ] ; sh:hasValue "true"^^xsd:boolean ] ;
+    sh:property [ sh:path ( [ sh:zeroOrOnePath <http://e/%25> ] [ sh:inversePath [ sh:zeroOrMorePath <http://e/a.b> ] ] ) ] .
+
+<http://e/dir/T4478> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:oneOrMorePath [ sh:oneOrMorePath rdf:nil ] ] ] ;
+    sh:property [ sh:path rdf:nil ; sh:node <http://e/> ] .
+
+<http://e/S4490> a sh:NodeShape ;
+    sh:property [ sh:path <http://e/x/y> ; sh:nodeKind sh:BlankNodeOrLiteral ; sh:or ( [ sh:nodeKind sh:IRI ] [ sh:class ( <http://e/%25> "1"^^xsd:integer "1.e3"^^xsd:double ) ] ) ; sh:datatype "true"^^xsd:boolean ] .
+
+<http://e/dir/T4490> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path <http://e/dir/rel#f> ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ] .
+
+<http://e/S5255> a sh:NodeShape ;
+    sh:targetClass <http://e/> ;
+    sh:targetClass rdf:nil ;
+    sh:property [ sh:path ( [ sh:zeroOrOnePath rdf:nil ] [ sh:oneOrMorePath <http://e/a> ] ) ; sh:maxCount "1"^^xsd:integer ] ;
+    sh:class sh:IRI ;
+    sh:message <http://e/b> .
+
+<http://e/dir/T5255> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:oneOrMorePath <http://e/b> ] ; sh:minCount "1"^^xsd:integer ; sh:class sh:IRI ] .
+
+<http://e/S5528> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path ( [ sh:oneOrMorePath <http://e/a> ] <http://e/x/y> ) ; sh:nodeKind sh:BlankNodeOrLiteral ; sh:nodeKind sh:IRI ] ;
+    sh:property [ sh:path [ sh:alternativePath ( [ sh:zeroOrMorePath <http://e/%25> ] [ sh:oneOrMorePath <http://e/a.b> ] ) ] ; sh:node [ sh:property [ sh:path [ sh:inversePath [ sh:zeroOrOnePath <http://e/> ] ] ; sh:maxCount "1"^^xsd:integer ; sh:node <http://e/dir/rel> ] ] ; sh:or ( [ sh:node <http://e/dir/rel> ] [ sh:node [ sh:property [ sh:path [ sh:zeroOrOnePath xsd:date ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:datatype "1.e3"^^xsd:double ; sh:hasValue rdf:nil ] ] ] [ sh:not [ sh:class <http://e/a.b> ] ] ) ] .
+
+<http://e/dir/T5528> a sh:NodeShape ;
+    sh:targetClass <http://e/> ;
+    sh:targetClass xsd:date ;
+    sh:property [ sh:path [ sh:zeroOrMorePath <http://e/a.b> ] ; sh:class <http://e/a.b> ; sh:nodeKind sh:IRI ] .
+
+<http://e/S5535> a sh:NodeShape ;
+    sh:targetClass sh:IRI ;
+    sh:targetClass <http://e/a> ;
+    sh:hasValue "true"^^xsd:boolean ;
+    sh:or ( [ sh:in <http://e/dir/rel#f> ] [ sh:class ( "1.e3"^^xsd:double sh:IRI ) ] ) ;
+    sh:property [ sh:path <http://e/a> ; sh:maxCount "1"^^xsd:integer ; sh:not [ sh:node <http://e/a> ] ] .
+
+<http://e/dir/T5535> a sh:NodeShape ;
+    sh:property [ sh:path ( [ sh:oneOrMorePath <http://e/dir/rel#f> ] [ sh:zeroOrMorePath rdf:nil ] ) ; sh:node [] ] ;
+    sh:property [ sh:path ( sh:IRI [ sh:zeroOrMorePath <http://e/dir/rel#f> ] ) ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ] .
+
+<http://e/S5777> a sh:NodeShape ;
+    sh:targetClass <http://e/dir/rel#f> ;
+    sh:targetClass <http://e/a> ;
+    sh:property [ sh:path ( [ sh:zeroOrMorePath <http://e/> ] [ sh:zeroOrOnePath <http://e/a> ] ) ; sh:not [ sh:node [ sh:or ( [ sh:hasValue <http://e/%25> ] [ sh:class rdf:nil ] [ sh:nodeKind ( sh:IRI "true"^^xsd:boolean ) ] ) ; sh:datatype "x"@en-gb ; sh:property [ sh:path [ sh:alternativePath ( <http://e/a.b> [ sh:zeroOrMorePath ( <http://e/x/y> [ sh:oneOrMorePath [ sh:zeroOrMorePath sh:IRI ] ] ) ] ) ] ; sh:class sh:IRI ; sh:hasValue ( "1"^^xsd:integer ) ] ; sh:property [ sh:path ( [ sh:zeroOrOnePath <http://e/x/y> ] [ sh:zeroOrOnePath rdf:nil ] ) ; sh:node [ sh:property [ sh:path [ sh:zeroOrMorePath <http://e/x/y> ] ; sh:maxCount "1"^^xsd:integer ; sh:node <http://e/dir/rel> ; sh:node <http://e/a> ; sh:class <http://e/dir/rel#f> ] ; sh:property [ sh:path [ sh:zeroOrOnePath rdf:nil ] ] ; sh:nodeKind "q\"A" ; sh:not [ sh:class <http://e/x/y> ] ] ; sh:or ( [ sh:nodeKind <http://e/b> ] [ sh:not [ sh:class <http://e/a.b> ] ] ) ] ] ] ; sh:or ( [ sh:node [] ] [ sh:nodeKind sh:BlankNodeOrLiteral ] ) ] ;
+    sh:property [ sh:path [ sh:alternativePath ( <http://e/> [ sh:zeroOrOnePath <http://e/x/y> ] ) ] ; sh:maxCount "1"^^xsd:integer ; sh:not [ sh:class <http://e/> ] ] .
+
+<http://e/dir/T5777> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:zeroOrMorePath <http://e/b> ] ; sh:class <http://e/x/y> ] ;
+    sh:datatype <http://e/a.b> ;
+    sh:not [ sh:datatype <http://e/%25> ] .
+
+<http://e/S5887> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:targetNode "true"^^xsd:boolean ;
+    sh:message ( "x"@en-gb ) .
+
+<http://e/dir/T5887> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path ( <http://e/a> <http://e/a.b> ) ; sh:or ( [ sh:node <http://e/a> ] [ sh:node <http://e/dir/rel> ] ) ; sh:node <http://e/> ] ;
+    sh:property [ sh:path [ sh:zeroOrMorePath <http://e/a.b> ] ; sh:minCount "1"^^xsd:integer ; sh:or ( [ sh:not [ sh:node <http://e/dir/rel> ] ] [ sh:nodeKind sh:BlankNodeOrLiteral ] [ sh:not [ sh:class <http://e/x/y> ] ] ) ; sh:message sh:IRI ] .
+
+<http://e/S5973> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:inversePath sh:IRI ] ; sh:hasValue ( "1"^^xsd:integer ) ] ;
+    sh:property [ sh:path <http://e/a> ; sh:minCount "1"^^xsd:integer ; sh:nodeKind sh:BlankNodeOrLiteral ; sh:not [ sh:node <http://e/> ] ] ;
+    sh:property [ sh:path [ sh:oneOrMorePath <http://e/a.b> ] ] .
+
+<http://e/dir/T5973> a sh:NodeShape ;
+    sh:class "true"^^xsd:boolean ;
+    sh:class "-2.5"^^xsd:decimal ;
+    sh:property [ sh:path [ sh:zeroOrMorePath <http://e/dir/rel#f> ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:not [ sh:nodeKind "q\"A" ] ; sh:nodeKind sh:IRI ] .
+
+<http://e/S6460> a sh:NodeShape ;
+    sh:targetClass sh:IRI ;
+    sh:targetClass <http://e/a> ;
+    sh:property [ sh:path [ sh:zeroOrMorePath <http://e/x/y> ] ; sh:maxCount "1"^^xsd:integer ; sh:class <http://e/> ] ;
+    sh:property [ sh:path <http://e/> ] .
+
+<http://e/dir/T6460> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:oneOrMorePath <http://e/x/y> ] ; sh:class "1"^^xsd:integer ; sh:nodeKind sh:IRI ; sh:not [ sh:node <http://e/a> ] ] .
+
+<http://e/S6651> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path xsd:date ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:or ( [ sh:class <http://e/b> ] [ sh:lessThan <http://e/a.b> ] [ sh:nodeKind "x"@en-gb ] ) ; sh:not [ sh:lessThan ( rdf:nil "1"^^xsd:integer ) ] ] .
+
+<http://e/dir/T6651> a sh:NodeShape ;
+    sh:targetClass <http://e/a.b> ;
+    sh:targetClass <http://e/x/y> .
+
+<http://e/S7026> a sh:NodeShape ;
+    sh:hasValue "x"@en-gb ;
+    sh:or ( [ sh:message <http://e/a> ] [ sh:in sh:IRI ] [ sh:datatype "-2.5"^^xsd:decimal ] ) ;
+    sh:not [ sh:datatype xsd:date ] ;
+    sh:class ( sh:IRI ) .
+
+<http://e/dir/T7026> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:or ( [ sh:not [ sh:datatype "-2.5"^^xsd:decimal ] ] [ sh:not [ sh:targetNode ( "1"^^xsd:integer ) ] ] ) .
+
+<http://e/S7723> a sh:NodeShape ;
+    sh:property [ sh:path ( <http://e/> [ sh:oneOrMorePath xsd:date ] ) ; sh:class rdf:nil ] .
+
+<http://e/dir/T7723> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:zeroOrOnePath <http://e/a.b> ] ; sh:minCount "1"^^xsd:integer ; sh:class ( <http://e/a.b> <http://e/a.b> ) ; sh:not [ sh:nodeKind sh:IRI ] ] ;
+    sh:property [ sh:path [ sh:inversePath <http://e/> ] ] .
+
+<http://e/S7798> a sh:NodeShape ;
+    sh:targetClass <http://e/> ;
+    sh:targetClass <http://e/dir/rel#f> ;
+    sh:or ( [ sh:datatype "" ] [ sh:nodeKind "true"^^xsd:boolean ] ) ;
+    sh:hasValue ( "" ) ;
+    sh:message ( xsd:date ) ;
+    sh:property [ sh:path [ sh:zeroOrMorePath <http://e/b> ] ; sh:minCount "1"^^xsd:integer ; sh:or ( [ sh:node <http://e/a> ] [ sh:not [ sh:datatype xsd:date ] ] [ sh:not [ sh:datatype xsd:date ] ] ) ; sh:nodeKind sh:BlankNodeOrLiteral ; sh:node <http://e/> ] .
+
+<http://e/dir/T7798> a sh:NodeShape ;
+    sh:datatype "" ;
+    sh:nodeKind "-2.5"^^xsd:decimal .
+
+<http://e/S8014> a sh:NodeShape ;
+    sh:targetNode <http://e/x/y> ;
+    sh:class "1"^^xsd:integer ;
+    sh:property [ sh:path xsd:date ] .
+
+<http://e/dir/T8014> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path sh:IRI ; sh:class "a'b\n" ; sh:not [ sh:class sh:IRI ] ; sh:nodeKind ( "true"^^xsd:boolean ) ] ;
+    sh:property [ sh:path [ sh:alternativePath ( <http://e/a.b> rdf:nil ) ] ; sh:class <http://e/dir/rel#f> ] .
+
+<http://e/S8207> a sh:NodeShape ;
+    sh:targetClass xsd:date ;
+    sh:targetClass rdf:nil ;
+    sh:property [ sh:path <http://e/%25> ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:node [ sh:not [ sh:nodeKind ( "1"^^xsd:integer "-2.5"^^xsd:decimal sh:IRI ) ] ] ] .
+
+<http://e/dir/T8207> a sh:NodeShape .
+
+<http://e/S8351> a sh:NodeShape ;
+    sh:targetClass rdf:nil ;
+    sh:targetClass <http://e/dir/rel#f> ;
+    sh:property [ sh:path [ sh:zeroOrMorePath <http://e/x/y> ] ; sh:minCount "1"^^xsd:integer ; sh:or ( [ sh:node <http://e/a> ] [ sh:not [ sh:node <http://e/a> ] ] ) ] .
+
+<http://e/dir/T8351> a sh:NodeShape ;
+    sh:targetClass sh:IRI ;
+    sh:targetClass <http://e/dir/rel#f> ;
+    sh:property [ sh:path [ sh:alternativePath ( <http://e/a.b> [ sh:oneOrMorePath <http://e/x/y> ] ) ] ; sh:lessThan ( "q\"A" "" "-2.5"^^xsd:decimal ) ] ;
+    sh:property [ sh:path ( [ sh:zeroOrMorePath <http://e/a> ] [ sh:inversePath sh:IRI ] ) ; sh:node [ sh:targetNode ( <http://e/x/y> ) ] ] ;
+    sh:property [ sh:path [ sh:inversePath <http://e/> ] ; sh:node <http://e/dir/rel> ; sh:or ( [ sh:class <http://e/x/y> ] [ sh:class <http://e/b> ] [ sh:node <http://e/dir/rel> ] ) ] ;
+    sh:property [ sh:path [ sh:alternativePath ( <http://e/a> [ sh:oneOrMorePath ( <http://e/a> <http://e/b> ) ] ) ] ] .
+
+<http://e/S8551> a sh:NodeShape ;
+    sh:property [ sh:path rdf:nil ; sh:not [ sh:nodeKind sh:IRI ] ] ;
+    sh:property [ sh:path [ sh:zeroOrOnePath [ sh:inversePath <http://e/a> ] ] ; sh:node [ sh:property [ sh:path [ sh:alternativePath ( <http://e/> [ sh:inversePath [ sh:oneOrMorePath rdf:nil ] ] ) ] ; sh:nodeKind sh:IRI ] ] ; sh:class sh:IRI ] .
+
+<http://e/dir/T8551> a sh:NodeShape ;
+    sh:targetClass rdf:nil ;
+    sh:targetClass sh:IRI ;
+    sh:property [ sh:path ( <http://e/x/y> [ sh:zeroOrMorePath sh:IRI ] ) ; sh:nodeKind sh:IRI ; sh:class <http://e/%25> ] .
+
+<http://e/S8573> a sh:NodeShape ;
+    sh:targetClass <http://e/dir/rel#f> ;
+    sh:targetClass xsd:date ;
+    sh:property [ sh:path xsd:date ; sh:minCount "1"^^xsd:integer ; sh:in <http://e/a.b> ] ;
+    sh:message ( rdf:nil "true"^^xsd:boolean xsd:date ) ;
+    sh:property [ sh:path <http://e/a> ; sh:or ( [ sh:class <http://e/x/y> ] [ sh:class sh:IRI ] ) ] .
+
+<http://e/dir/T8573> a sh:NodeShape ;
+    sh:property [ sh:path <http://e/dir/rel#f> ] ;
+    sh:property [ sh:path ( rdf:nil <http://e/b> ) ; sh:maxCount "1"^^xsd:integer ] ;
+    sh:property [ sh:path <http://e/b> ; sh:maxCount "1"^^xsd:integer ; sh:class <http://e/dir/rel#f> ; sh:node <http://e/a> ] ;
+    sh:not [ sh:targetNode ( <http://e/b> ) ] .
+
+<http://e/S8827> a sh:NodeShape ;
+    sh:targetClass <http://e/> ;
+    sh:targetClass <http://e/x/y> ;
+    sh:property [ sh:path [ sh:inversePath <http://e/x/y> ] ] ;
+    sh:not [ sh:datatype <http://e/x/y> ] ;
+    sh:nodeKind "true"^^xsd:boolean ;
+    sh:or ( [ sh:not [ sh:hasValue "x"@en-gb ] ] [ sh:nodeKind rdf:nil ] ) .
+
+<http://e/dir/T8827> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:inversePath [ sh:zeroOrOnePath xsd:date ] ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:class xsd:date ; sh:datatype xsd:date ] ;
+    sh:property [ sh:path <http://e/dir/rel#f> ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:or ( [ sh:hasValue xsd:date ] [ sh:node <http://e/> ] ) ] .
+
+<http://e/S9051> a sh:NodeShape ;
+    sh:targetClass sh:IRI ;
+    sh:targetClass xsd:date .
+
+<http://e/dir/T9051> a sh:NodeShape ;
+    sh:targetClass <http://e/b> ;
+    sh:targetClass sh:IRI ;
+    sh:property [ sh:path [ sh:zeroOrMorePath ( [ sh:zeroOrMorePath <http://e/x/y> ] [ sh:zeroOrMorePath <http://e/%25> ] ) ] ; sh:message ( <http://e/x/y> "1.e3"^^xsd:double ) ] .
+
+<http://e/S9100> a sh:NodeShape ;
+    sh:property [ sh:path ( <http://e/a> [ sh:zeroOrMorePath <http://e/a.b> ] ) ; sh:maxCount "1"^^xsd:integer ; sh:lessThan <http://e/> ] ;
+    sh:hasValue xsd:date ;
+    sh:or ( [ sh:nodeKind "x"@en-gb ] [ sh:hasValue ( <http://e/a> sh:IRI ) ] [ sh:class <http://e/a> ] ) .
+
+<http://e/dir/T9100> a sh:NodeShape ;
+    sh:property [ sh:path <http://e/a> ; sh:minCount "1"^^xsd:integer ; sh:nodeKind sh:BlankNodeOrLiteral ; sh:nodeKind ( <http://e/x/y> "true"^^xsd:boolean ) ] ;
+    sh:targetNode "x"@en-gb ;
+    sh:not [ sh:class "a'b\n" ] .
+
+<http://e/S9106> a sh:NodeShape ;
+    sh:datatype "1"^^xsd:integer .
+
+<http://e/dir/T9106> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:zeroOrMorePath [ sh:oneOrMorePath <http://e/%25> ] ] ; sh:minCount "1"^^xsd:integer ; sh:in "1.e3"^^xsd:double ; sh:not [ sh:node <http://e/dir/rel> ] ; sh:or ( [ sh:nodeKind sh:BlankNodeOrLiteral ] [ sh:class <http://e/b> ] [ sh:datatype <http://e/x/y> ] ) ] ;
+    sh:property [ sh:path [ sh:zeroOrOnePath <http://e/> ] ; sh:or ( [ sh:node [ sh:property [ sh:path [ sh:inversePath ( [ sh:zeroOrOnePath sh:IRI ] [ sh:zeroOrMorePath <http://e/dir/rel#f> ] ) ] ; sh:minCount "1"^^xsd:integer ; sh:or ( [ sh:node <http://e/> ] [ sh:not [ sh:node [ sh:property [ sh:path [ sh:alternativePath ( [ sh:inversePath <http://e/x/y> ] [ sh:inversePath [ sh:zeroOrOnePath <http://e/%25> ] ] ) ] ; sh:minCount "1"^^xsd:integer ; sh:class rdf:nil ] ; sh:message <http://e/x/y> ] ] ] ) ] ] ] [ sh:not [ sh:node <http://e/a> ] ] [ sh:node [ sh:not [ sh:hasValue <http://e/a.b> ] ; sh:property [ sh:path [ sh:zeroOrOnePath sh:IRI ] ; sh:maxCount "1"^^xsd:integer ; sh:or ( [ sh:node [ sh:or ( [ sh:hasValue "1"^^xsd:integer ] [ sh:in rdf:nil ] ) ; sh:property [ sh:path [ sh:inversePath sh:IRI ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:class "a'b\n" ; sh:or ( [ sh:not [ sh:in "true"^^xsd:boolean ] ] [ sh:datatype rdf:nil ] [ sh:not [ sh:node <http://e/dir/rel> ] ] ) ] ] ] [ sh:not [ sh:node <http://e/> ] ] ) ; sh:not [ sh:nodeKind rdf:nil ] ] ] ] ) ] ;
+    sh:property [ sh:path [ sh:inversePath [ sh:zeroOrMorePath xsd:date ] ] ; sh:minCount "1"^^xsd:integer ; sh:node <http://e/a> ; sh:or ( [ sh:not [ sh:class <http://e/> ] ] [ sh:nodeKind sh:IRI ] [ sh:node [ sh:not [ sh:in "1"^^xsd:integer ] ; sh:targetNode rdf:nil ] ] ) ; sh:node [ sh:not [ sh:nodeKind rdf:nil ] ; sh:property [ sh:path [ sh:zeroOrMorePath sh:IRI ] ; sh:nodeKind sh:BlankNodeOrLiteral ] ] ] ;
+    sh:message "-2.5"^^xsd:decimal .
+
+<http://e/S9306> a sh:NodeShape ;
+    sh:targetClass <http://e/dir/rel#f> ;
+    sh:targetClass <http://e/> ;
+    sh:property [ sh:path ( [ sh:inversePath xsd:date ] <http://e/b> ) ; sh:message <http://e/dir/rel#f> ; sh:class <http://e/%25> ] ;
+    sh:property [ sh:path [ sh:zeroOrOnePath <http://e/a> ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:or ( [ sh:message "x"@en-gb ] [ sh:not [ sh:class sh:IRI ] ] ) ] ;
+    sh:property [ sh:path xsd:date ; sh:or ( [ sh:nodeKind "true"^^xsd:boolean ] [ sh:not [ sh:datatype <http://e/dir/rel#f> ] ] ) ] .
+
+<http://e/dir/T9306> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:inversePath [ sh:oneOrMorePath <http://e/a> ] ] ; sh:maxCount "1"^^xsd:integer ; sh:or ( [ sh:node <http://e/> ] [ sh:class <http://e/a> ] ) ] .
+
+<http://e/S9379> a sh:NodeShape ;
+    sh:nodeKind <http://e/%25> ;
+    sh:nodeKind ( "a'b\n" sh:IRI "1"^^xsd:integer ) ;
+    sh:or ( [ sh:datatype ( <http://e/> ) ] [ sh:hasValue "x"@en-gb ] ) .
+
+<http://e/dir/T9379> a sh:NodeShape ;
+    sh:or ( [ sh:nodeKind rdf:nil ] [ sh:message ( "x"@en-gb "1.e3"^^xsd:double rdf:nil ) ] ) ;
+    sh:nodeKind "a'b\n" ;
+    sh:or ( [ sh:nodeKind ( <http://e/a> ) ] [ sh:message <http://e/x/y> ] ) .
+
+<http://e/S9788> a sh:NodeShape ;
+    sh:property [ sh:path ( [ sh:zeroOrOnePath <http://e/%25> ] ( [ sh:zeroOrOnePath <http://e/a> ] [ sh:inversePath [ sh:oneOrMorePath <http://e/> ] ] ) ) ; sh:node <http://e/a> ] .
+
+<http://e/dir/T9788> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:zeroOrOnePath xsd:date ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:or ( [ sh:nodeKind sh:IRI ] [ sh:node <http://e/dir/rel> ] [ sh:not [ sh:hasValue ( "true"^^xsd:boolean <http://e/x/y> ) ] ] ) ; sh:class <http://e/a> ] .
+
+<http://e/S9836> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:zeroOrOnePath <http://e/b> ] ; sh:minCount "1"^^xsd:integer ] ;
+    sh:property [ sh:path [ sh:oneOrMorePath <http://e/x/y> ] ; sh:or ( [ sh:not [ sh:class rdf:nil ] ] [ sh:node <http://e/a> ] ) ] .
+
+<http://e/dir/T9836> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:inversePath <http://e/b> ] ; sh:minCount "1"^^xsd:integer ; sh:class <http://e/a> ; sh:node [ sh:message ( "1.e3"^^xsd:double "1"^^xsd:integer rdf:nil ) ; sh:property [ sh:path [ sh:oneOrMorePath ( [ sh:inversePath <http://e/a> ] [ sh:zeroOrMorePath [ sh:inversePath [ sh:zeroOrOnePath rdf:nil ] ] ] ) ] ; sh:maxCount "1"^^xsd:integer ] ] ] ;
+    sh:property [ sh:path [ sh:zeroOrOnePath <http://e/a> ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:nodeKind ( "a'b\n" <http://e/%25> ) ; sh:not [ sh:node [ sh:property [ sh:path ( [ sh:oneOrMorePath <http://e/%25> ] [ sh:oneOrMorePath <http://e/x/y> ] ) ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:nodeKind sh:BlankNodeOrLiteral ] ] ] ] .
+
+<http://e/S9904> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:class ( <http://e/dir/rel#f> ) ;
+    sh:or ( [ sh:message ( "true"^^xsd:boolean <http://e/> ) ] [ sh:not [ sh:hasValue ( "true"^^xsd:boolean ) ] ] [ sh:message <http://e/> ] ) .
+
+<http://e/dir/T9904> a sh:NodeShape ;
+    sh:targetClass <http://e/> ;
+    sh:targetClass rdf:nil ;
+    sh:property [ sh:path [ sh:oneOrMorePath <http://e/a.b> ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:node [ sh:property [ sh:path [ sh:alternativePath ( xsd:date [ sh:inversePath xsd:date ] ) ] ; sh:class sh:IRI ] ; sh:datatype "q\"A" ; sh:datatype <http://e/> ; sh:class <http://e/b> ] ] .
+
+<http://e/S10207> a sh:NodeShape ;
+    sh:targetClass <http://e/a.b> ;
+    sh:targetClass <http://e/x/y> ;
+    sh:targetNode rdf:nil ;
+    sh:or ( [ sh:message "1"^^xsd:integer ] [ sh:not [ sh:message rdf:nil ] ] ) ;
+    sh:property [ sh:path [ sh:alternativePath ( [ sh:alternativePath ( [ sh:oneOrMorePath xsd:date ] [ sh:inversePath [ sh:zeroOrOnePath <http://e/> ] ] ) ] rdf:nil ) ] ; sh:nodeKind sh:BlankNodeOrLiteral ] .
+
+<http://e/dir/T10207> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:alternativePath ( sh:IRI rdf:nil ) ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:class <http://e/a> ; sh:hasValue "x"@en-gb ] .
+
+<http://e/S10262> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:oneOrMorePath [ sh:zeroOrMorePath <http://e/dir/rel#f> ] ] ; sh:node [ sh:property [ sh:path sh:IRI ; sh:nodeKind <http://e/> ] ; sh:property [ sh:path [ sh:inversePath [ sh:oneOrMorePath <http://e/x/y> ] ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:class sh:IRI ] ] ; sh:not [ sh:class <http://e/> ] ] ;
+    sh:property [ sh:path [ sh:inversePath [ sh:zeroOrOnePath <http://e/> ] ] ; sh:class <http://e/a.b> ] .
+
+<http://e/dir/T10262> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path ( <http://e/> [ sh:zeroOrOnePath <http://e/b> ] ) ] ;
+    sh:message <http://e/dir/rel#f> .
+
+<http://e/S10436> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:message "-2.5"^^xsd:decimal .
+
+<http://e/dir/T10436> a sh:NodeShape ;
+    sh:targetClass xsd:date ;
+    sh:targetClass sh:IRI ;
+    sh:property [ sh:path <http://e/dir/rel#f> ; sh:nodeKind sh:BlankNodeOrLiteral ; sh:class "1"^^xsd:integer ] .
+
+<http://e/S10878> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:zeroOrOnePath [ sh:inversePath [ sh:oneOrMorePath <http://e/a> ] ] ] ; sh:in "" ; sh:node [] ; sh:class <http://e/a> ] ;
+    sh:message "a'b\n" ;
+    sh:hasValue ( "1"^^xsd:integer ) .
+
+<http://e/dir/T10878> a sh:NodeShape ;
+    sh:targetClass <http://e/b> ;
+    sh:targetClass <http://e/dir/rel#f> ;
+    sh:property [ sh:path <http://e/dir/rel#f> ; sh:minCount "1"^^xsd:integer ; sh:nodeKind sh:IRI ] .
+
+<http://e/S10907> a sh:NodeShape .
+
+<http://e/dir/T10907> a sh:NodeShape ;
+    sh:targetClass <http://e/%25> ;
+    sh:targetNode rdf:nil ;
+    sh:hasValue <http://e/a.b> ;
+    sh:property [ sh:path [ sh:zeroOrOnePath [ sh:zeroOrMorePath <http://e/%25> ] ] ; sh:or ( [ sh:node <http://e/dir/rel> ] [ sh:hasValue ( "a'b\n" ) ] ) ; sh:nodeKind sh:IRI ; sh:not [ sh:nodeKind sh:BlankNodeOrLiteral ] ] ;
+    sh:property [ sh:path [ sh:zeroOrOnePath xsd:date ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:datatype xsd:date ] .
+
+<http://e/S11602> a sh:NodeShape ;
+    sh:property [ sh:path ( [ sh:inversePath [ sh:zeroOrOnePath [ sh:zeroOrOnePath rdf:nil ] ] ] [ sh:zeroOrMorePath <http://e/b> ] ) ] ;
+    sh:property [ sh:path [ sh:zeroOrOnePath <http://e/a> ] ; sh:nodeKind <http://e/x/y> ] .
+
+<http://e/dir/T11602> a sh:NodeShape ;
+    sh:datatype "1.e3"^^xsd:double ;
+    sh:in ( "q\"A" "a'b\n" ) .
+
+<http://e/S11823> a sh:NodeShape ;
+    sh:hasValue sh:IRI ;
+    sh:datatype ( "-2.5"^^xsd:decimal rdf:nil ) ;
+    sh:property [ sh:path ( ( [ sh:zeroOrMorePath <http://e/> ] [ sh:zeroOrMorePath <http://e/a.b> ] ) rdf:nil ) ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:node <http://e/a> ] ;
+    sh:property [ sh:path ( rdf:nil <http://e/> ) ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ] .
+
+<http://e/dir/T11823> a sh:NodeShape ;
+    sh:targetClass <http://e/dir/rel#f> ;
+    sh:targetClass sh:IRI ;
+    sh:property [ sh:path ( [ sh:inversePath sh:IRI ] <http://e/x/y> ) ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:or ( [ sh:class <http://e/%25> ] [ sh:class <http://e/b> ] [ sh:nodeKind sh:BlankNodeOrLiteral ] ) ; sh:message "1.e3"^^xsd:double ] .
+
+<http://e/S12925> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path ( [ sh:zeroOrMorePath <http://e/a> ] [ sh:oneOrMorePath [ sh:inversePath <http://e/%25> ] ] ) ; sh:maxCount "1"^^xsd:integer ] ;
+    sh:property [ sh:path [ sh:zeroOrOnePath <http://e/x/y> ] ; sh:maxCount "1"^^xsd:integer ] .
+
+<http://e/dir/T12925> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:alternativePath ( sh:IRI rdf:nil ) ] ; sh:node [ sh:property [ sh:path <http://e/a.b> ] ; sh:property [ sh:path [ sh:zeroOrMorePath <http://e/a.b> ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:lessThan ( <http://e/dir/rel#f> rdf:nil ) ; sh:node [ sh:property [ sh:path xsd:date ; sh:nodeKind ( "1"^^xsd:integer ) ] ; sh:property [ sh:path [ sh:zeroOrOnePath <http://e/a.b> ] ; sh:not [ sh:node <http://e/dir/rel> ] ; sh:lessThan <http://e/x/y> ] ] ] ] ] .
+
+<http://e/S13595> a sh:NodeShape ;
+    sh:datatype rdf:nil .
+
+<http://e/dir/T13595> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:zeroOrMorePath <http://e/x/y> ] ; sh:hasValue "x"@en-gb ; sh:nodeKind sh:IRI ] .
+
+<http://e/S14092> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:zeroOrMorePath <http://e/dir/rel#f> ] ; sh:datatype xsd:date ; sh:nodeKind sh:IRI ] ;
+    sh:property [ sh:path [ sh:zeroOrOnePath xsd:date ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:node <http://e/a> ] ;
+    sh:property [ sh:path [ sh:oneOrMorePath <http://e/a.b> ] ; sh:node <http://e/> ] .
+
+<http://e/dir/T14092> a sh:NodeShape ;
+    sh:property [ sh:path <http://e/> ; sh:maxCount "1"^^xsd:integer ; sh:message <http://e/b> ] .
+
+<http://e/S14676> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path ( [ sh:zeroOrOnePath <http://e/> ] [ sh:zeroOrMorePath <http://e/x/y> ] ) ; sh:class sh:IRI ; sh:or ( [ sh:in "true"^^xsd:boolean ] [ sh:not [ sh:nodeKind sh:BlankNodeOrLiteral ] ] [ sh:class <http://e/%25> ] ) ] .
+
+<http://e/dir/T14676> a sh:NodeShape ;
+    sh:targetClass xsd:date ;
+    sh:targetClass <http://e/dir/rel#f> ;
+    sh:datatype xsd:date .
+
+<http://e/S14751> a sh:NodeShape ;
+    sh:targetClass <http://e/a> ;
+    sh:targetClass <http://e/b> ;
+    sh:not [ sh:class sh:IRI ] .
+
+<http://e/dir/T14751> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:zeroOrMorePath <http://e/x/y> ] ; sh:class "1"^^xsd:integer ; sh:or ( [ sh:node <http://e/a> ] [ sh:nodeKind sh:BlankNodeOrLiteral ] [ sh:not [ sh:class <http://e/a.b> ] ] ) ] ;
+    sh:targetNode "1"^^xsd:integer ;
+    sh:not [ sh:nodeKind ( "x"@en-gb ) ] .
+
+<http://e/S15092> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:inversePath [ sh:zeroOrOnePath <http://e/b> ] ] ; sh:node <http://e/> ; sh:message sh:IRI ] ;
+    sh:property [ sh:path ( [ sh:zeroOrOnePath <http://e/> ] [ sh:inversePath [ sh:zeroOrMorePath <http://e/x/y> ] ] ) ] .
+
+<http://e/dir/T15092> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:inversePath [ sh:zeroOrOnePath rdf:nil ] ] ; sh:not [ sh:class <http://e/> ] ] .
+
+<http://e/S15310> a sh:NodeShape ;
+    sh:targetClass xsd:date ;
+    sh:targetClass rdf:nil ;
+    sh:property [ sh:path <http://e/a.b> ; sh:maxCount "1"^^xsd:integer ; sh:node [] ; sh:nodeKind sh:IRI ] ;
+    sh:property [ sh:path [ sh:alternativePath ( <http://e/a.b> <http://e/> ) ] ; sh:minCount "1"^^xsd:integer ; sh:not [ sh:node <http://e/dir/rel> ] ] .
+
+<http://e/dir/T15310> a sh:NodeShape ;
+    sh:targetClass <http://e/%25> ;
+    sh:targetClass sh:IRI ;
+    sh:property [ sh:path [ sh:zeroOrMorePath [ sh:zeroOrOnePath <http://e/a.b> ] ] ; sh:maxCount "1"^^xsd:integer ; sh:class rdf:nil ; sh:node <http://e/dir/rel> ] ;
+    sh:in "a'b\n" ;
+    sh:class "x"@en-gb .
+
+<http://e/S15560> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:not [ sh:message xsd:date ] ;
+    sh:hasValue ( "a'b\n" "1"^^xsd:integer <http://e/x/y> ) ;
+    sh:property [ sh:path [ sh:inversePath [ sh:zeroOrMorePath <http://e/%25> ] ] ; sh:class <http://e/x/y> ; sh:node [ sh:property [ sh:path <http://e/> ; sh:minCount "1"^^xsd:integer ] ; sh:property [ sh:path <http://e/%25> ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:or ( [ sh:class sh:IRI ] [ sh:not [ sh:nodeKind sh:BlankNodeOrLiteral ] ] [ sh:node <http://e/a> ] ) ; sh:not [ sh:nodeKind ( <http://e/x/y> xsd:date rdf:nil ) ] ] ; sh:property [ sh:path [ sh:oneOrMorePath rdf:nil ] ; sh:minCount "1"^^xsd:integer ] ] ] .
+
+<http://e/dir/T15560> a sh:NodeShape ;
+    a rdfs:Class .
+
+<http://e/S15708> a sh:NodeShape ;
+    sh:targetClass xsd:date ;
+    sh:targetClass <http://e/dir/rel#f> ;
+    sh:property [ sh:path ( xsd:date [ sh:oneOrMorePath <http://e/dir/rel#f> ] ) ; sh:hasValue "-2.5"^^xsd:decimal ; sh:nodeKind sh:BlankNodeOrLiteral ] ;
+    sh:property [ sh:path [ sh:inversePath rdf:nil ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:class <http://e/b> ; sh:datatype xsd:date ] .
+
+<http://e/dir/T15708> a sh:NodeShape ;
+    a rdfs:Class .
+
+<http://e/S15743> a sh:NodeShape ;
+    sh:nodeKind ( <http://e/%25> "a'b\n" "1"^^xsd:integer ) ;
+    sh:nodeKind ( <http://e/x/y> "1"^^xsd:integer ) ;
+    sh:property [ sh:path [ sh:zeroOrMorePath rdf:nil ] ; sh:nodeKind "a'b\n" ; sh:node <http://e/a> ; sh:not [ sh:nodeKind sh:BlankNodeOrLiteral ] ] .
+
+<http://e/dir/T15743> a sh:NodeShape ;
+    sh:targetClass rdf:nil ;
+    sh:targetClass <http://e/dir/rel#f> ;
+    sh:targetNode ( xsd:date "true"^^xsd:boolean ) ;
+    sh:nodeKind "" .
+
+<http://e/S16583> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:zeroOrOnePath [ sh:oneOrMorePath <http://e/b> ] ] ; sh:lessThan "1"^^xsd:integer ; sh:node [ sh:property [ sh:path <http://e/> ] ; sh:property [ sh:path <http://e/%25> ; sh:minCount "1"^^xsd:integer ; sh:nodeKind sh:BlankNodeOrLiteral ] ] ; sh:node [ sh:property [ sh:path <http://e/b> ] ] ] ;
+    sh:property [ sh:path ( [ sh:oneOrMorePath [ sh:zeroOrMorePath rdf:nil ] ] [ sh:zeroOrMorePath <http://e/a.b> ] ) ; sh:or ( [ sh:nodeKind <http://e/dir/rel#f> ] [ sh:not [ sh:nodeKind xsd:date ] ] ) ; sh:not [ sh:nodeKind sh:BlankNodeOrLiteral ] ] .
+
+<http://e/dir/T16583> a sh:NodeShape .
+
+<http://e/S16605> a sh:NodeShape ;
+    sh:targetClass xsd:date ;
+    sh:targetClass <http://e/a> ;
+    sh:property [ sh:path [ sh:oneOrMorePath <http://e/a.b> ] ; sh:maxCount "1"^^xsd:integer ] .
+
+<http://e/dir/T16605> a sh:NodeShape ;
+    sh:targetClass sh:IRI ;
+    sh:property [ sh:path [ sh:zeroOrMorePath <http://e/> ] ; sh:node <http://e/a> ; sh:in rdf:nil ] ;
+    sh:property [ sh:path [ sh:oneOrMorePath <http://e/b> ] ; sh:node [ sh:property [ sh:path [ sh:alternativePath ( <http://e/a.b> [ sh:zeroOrOnePath <http://e/b> ] ) ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:or ( [ sh:not [ sh:class <http://e/%25> ] ] [ sh:node [ sh:property [ sh:path [ sh:zeroOrOnePath [ sh:zeroOrMorePath <http://e/%25> ] ] ; sh:not [ sh:nodeKind sh:BlankNodeOrLiteral ] ] ] ] ) ] ; sh:property [ sh:path ( [ sh:zeroOrMorePath sh:IRI ] <http://e/a.b> ) ; sh:class sh:IRI ; sh:or ( [ sh:not [ sh:class rdf:nil ] ] [ sh:node [ sh:property [ sh:path <http://e/a.b> ; sh:minCount "1"^^xsd:integer ] ; sh:property [ sh:path <http://e/a.b> ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ] ] ] ) ] ] ] .
+
+<http://e/S16716> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:datatype <http://e/%25> .
+
+<http://e/dir/T16716> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:alternativePath ( <http://e/dir/rel#f> [ sh:oneOrMorePath sh:IRI ] ) ] ; sh:datatype "q\"A" ] ;
+    sh:property [ sh:path [ sh:zeroOrOnePath [ sh:inversePath <http://e/> ] ] ; sh:datatype ( <http://e/%25> "1"^^xsd:integer ) ] .
+
+<http://e/S16941> a sh:NodeShape ;
+    sh:targetClass sh:IRI ;
+    sh:targetClass <http://e/%25> ;
+    sh:property [ sh:path ( [ sh:oneOrMorePath <http://e/%25> ] [ sh:inversePath [ sh:zeroOrMorePath [ sh:zeroOrOnePath xsd:date ] ] ] ) ; sh:not [ sh:node [ sh:property [ sh:path [ sh:oneOrMorePath <http://e/x/y> ] ; sh:maxCount "1"^^xsd:integer ; sh:not [ sh:class sh:IRI ] ; sh:or ( [ sh:node [ sh:property [ sh:path [ sh:zeroOrMorePath <http://e/b> ] ; sh:lessThan rdf:nil ; sh:or ( [ sh:nodeKind sh:IRI ] [ sh:nodeKind xsd:date ] [ sh:node <http://e/> ] ) ] ; sh:in "true"^^xsd:boolean ; sh:not [ sh:message "1"^^xsd:integer ] ] ] [ sh:node <http://e/> ] ) ] ; sh:property [ sh:path rdf:nil ; sh:not [ sh:class <http://e/a> ] ; sh:lessThan "a'b\n" ] ] ] ] .
+
+<http://e/dir/T16941> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path ( <http://e/a.b> [ sh:oneOrMorePath [ sh:oneOrMorePath <http://e/x/y> ] ] ) ; sh:maxCount "1"^^xsd:integer ; sh:or ( [ sh:nodeKind sh:IRI ] [ sh:nodeKind "" ] [ sh:node <http://e/> ] ) ] ;
+    sh:property [ sh:path ( [ sh:oneOrMorePath sh:IRI ] [ sh:inversePath [ sh:zeroOrOnePath <http://e/%25> ] ] ) ; sh:class <http://e/%25> ] .
+
+<http://e/S17024> a sh:NodeShape ;
+    sh:targetClass <http://e/a.b> ;
+    sh:targetClass <http://e/b> ;
+    sh:property [ sh:path <http://e/b> ; sh:minCount "1"^^xsd:integer ; sh:or ( [ sh:datatype xsd:date ] [ sh:not [ sh:node <http://e/a> ] ] ) ; sh:not [ sh:node [ sh:property [ sh:path [ sh:inversePath [ sh:zeroOrMorePath <http://e/> ] ] ] ] ] ] .
+
+<http://e/dir/T17024> a sh:NodeShape ;
+    sh:targetClass <http://e/x/y> ;
+    sh:targetClass sh:IRI ;
+    sh:property [ sh:path <http://e/a.b> ; sh:class rdf:nil ] ;
+    sh:property [ sh:path [ sh:alternativePath ( sh:IRI xsd:date ) ] ; sh:class rdf:nil ; sh:node [] ] .
+
+<http://e/S17376> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path <http://e/%25> ] .
+
+<http://e/dir/T17376> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:oneOrMorePath <http://e/a> ] ; sh:maxCount "1"^^xsd:integer ; sh:not [ sh:class <http://e/x/y> ] ] ;
+    sh:property [ sh:path sh:IRI ; sh:minCount "1"^^xsd:integer ; sh:datatype rdf:nil ; sh:nodeKind ( "true"^^xsd:boolean <http://e/a> ) ; sh:node <http://e/dir/rel> ] .
+
+<http://e/S17755> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:zeroOrOnePath sh:IRI ] ; sh:nodeKind sh:BlankNodeOrLiteral ] ;
+    sh:property [ sh:path [ sh:oneOrMorePath <http://e/b> ] ; sh:not [ sh:class "1"^^xsd:integer ] ] .
+
+<http://e/dir/T17755> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path ( [ sh:zeroOrOnePath rdf:nil ] [ sh:zeroOrMorePath <http://e/%25> ] ) ; sh:not [ sh:node [ sh:property [ sh:path [ sh:inversePath <http://e/x/y> ] ; sh:maxCount "1"^^xsd:integer ; sh:class <http://e/a> ] ; sh:property [ sh:path [ sh:alternativePath ( [ sh:zeroOrOnePath xsd:date ] [ sh:inversePath [ sh:oneOrMorePath [ sh:zeroOrMorePath <http://e/%25> ] ] ] ) ] ; sh:class sh:IRI ] ] ] ] ;
+    sh:property [ sh:path [ sh:alternativePath ( [ sh:inversePath <http://e/%25> ] [ sh:zeroOrOnePath <http://e/x/y> ] ) ] ; sh:node [] ] .
+
+<http://e/S17840> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:not [ sh:datatype ( "1.e3"^^xsd:double "1.e3"^^xsd:double ) ] ;
+    sh:hasValue <http://e/b> ;
+    sh:property [ sh:path [ sh:zeroOrMorePath sh:IRI ] ; sh:minCount "1"^^xsd:integer ; sh:node <http://e/dir/rel> ] .
+
+<http://e/dir/T17840> a sh:NodeShape ;
+    sh:targetClass xsd:date ;
+    sh:targetClass <http://e/> ;
+    sh:property [ sh:path ( <http://e/x/y> [ sh:inversePath <http://e/dir/rel#f> ] ) ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:class rdf:nil ; sh:datatype "" ] .
+
+<http://e/S17915> a sh:NodeShape .
+
+<http://e/dir/T17915> a sh:NodeShape ;
+    sh:targetClass sh:IRI ;
+    sh:targetNode <http://e/a> ;
+    sh:property [ sh:path [ sh:alternativePath ( [ sh:oneOrMorePath [ sh:inversePath sh:IRI ] ] [ sh:oneOrMorePath [ sh:zeroOrOnePath <http://e/%25> ] ] ) ] ; sh:datatype rdf:nil ; sh:nodeKind sh:BlankNodeOrLiteral ; sh:class sh:IRI ] .
+
+<http://e/S18181> a sh:NodeShape ;
+    sh:targetClass <http://e/dir/rel#f> ;
+    sh:targetClass <http://e/%25> ;
+    sh:property [ sh:path rdf:nil ; sh:or ( [ sh:in ( "" "true"^^xsd:boolean ) ] [ sh:node [ sh:property [ sh:path <http://e/a.b> ; sh:maxCount "1"^^xsd:integer ; sh:node [ sh:targetNode sh:IRI ] ; sh:not [ sh:class xsd:date ] ] ; sh:property [ sh:path <http://e/b> ; sh:or ( [ sh:class <http://e/x/y> ] [ sh:message "1"^^xsd:integer ] [ sh:not [ sh:node <http://e/> ] ] ) ] ] ] [ sh:node [ sh:property [ sh:path sh:IRI ] ; sh:property [ sh:path [ sh:inversePath [ sh:zeroOrMorePath ( [ sh:zeroOrMorePath [ sh:oneOrMorePath <http://e/%25> ] ] [ sh:oneOrMorePath [ sh:zeroOrMorePath rdf:nil ] ] ) ] ] ; sh:class rdf:nil ] ] ] ) ; sh:or ( [ sh:node [] ] [ sh:class sh:IRI ] [ sh:node <http://e/a> ] ) ] ;
+    sh:property [ sh:path ( [ sh:zeroOrMorePath ( [ sh:inversePath [ sh:zeroOrOnePath sh:IRI ] ] [ sh:zeroOrOnePath rdf:nil ] ) ] rdf:nil ) ; sh:minCount "1"^^xsd:integer ; sh:not [ sh:class <http://e/a> ] ] .
+
+<http://e/dir/T18181> a sh:NodeShape ;
+    sh:targetClass <http://e/dir/rel#f> ;
+    sh:targetClass <http://e/b> .
+
+<http://e/S18317> a sh:NodeShape ;
+    sh:property [ sh:path <http://e/x/y> ; sh:nodeKind sh:BlankNodeOrLiteral ; sh:or ( [ sh:node [ sh:property [ sh:path ( [ sh:oneOrMorePath <http://e/b> ] [ sh:oneOrMorePath rdf:nil ] ) ; sh:maxCount "1"^^xsd:integer ; sh:class <http://e/> ] ; sh:property [ sh:path [ sh:zeroOrMorePath xsd:date ] ; sh:maxCount "1"^^xsd:integer ; sh:or ( [ sh:class <http://e/b> ] [ sh:not [ sh:nodeKind sh:IRI ] ] [ sh:node <http://e/a> ] ) ] ] ] [ sh:node [ sh:property [ sh:path [ sh:oneOrMorePath <http://e/b> ] ; sh:minCount "1"^^xsd:integer ; sh:node <http://e/a> ] ; sh:property [ sh:path [ sh:alternativePath ( [ sh:zeroOrOnePath <http://e/a.b> ] [ sh:oneOrMorePath sh:IRI ] ) ] ] ] ] ) ] ;
+    sh:not [ sh:message "1"^^xsd:integer ] ;
+    sh:or ( [ sh:not [ sh:nodeKind rdf:nil ] ] [ sh:datatype rdf:nil ] [ sh:not [ sh:message ( "1"^^xsd:integer ) ] ] ) .
+
+<http://e/dir/T18317> a sh:NodeShape ;
+    sh:targetClass <http://e/x/y> ;
+    sh:targetClass <http://e/dir/rel#f> ;
+    sh:property [ sh:path [ sh:alternativePath ( <http://e/a.b> [ sh:oneOrMorePath <http://e/a> ] ) ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ] .
+
+<http://e/S18684> a sh:NodeShape ;
+    sh:property [ sh:path [ sh:inversePath [ sh:oneOrMorePath <http://e/dir/rel#f> ] ] ] .
+
+<http://e/dir/T18684> a sh:NodeShape ;
+    sh:property [ sh:path <http://e/dir/rel#f> ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:or ( [ sh:nodeKind sh:IRI ] [ sh:not [ sh:class sh:IRI ] ] ) ] ;
+    sh:not [ sh:class "a'b\n" ] ;
+    sh:in ( sh:IRI "true"^^xsd:boolean ) ;
+    sh:property [ sh:path [ sh:alternativePath ( ( [ sh:inversePath [ sh:zeroOrOnePath <http://e/a.b> ] ] [ sh:inversePath [ sh:oneOrMorePath <http://e/x/y> ] ] ) [ sh:alternativePath ( rdf:nil xsd:date ) ] ) ] ; sh:class <http://e/> ] .
+
+<http://e/S18806> a sh:NodeShape ;
+    sh:targetClass rdf:nil ;
+    sh:property [ sh:path [ sh:zeroOrMorePath <http://e/dir/rel#f> ] ] .
+
+<http://e/dir/T18806> a sh:NodeShape ;
+    sh:targetClass rdf:nil ;
+    sh:targetClass sh:IRI ;
+    sh:property [ sh:path ( [ sh:inversePath [ sh:zeroOrOnePath rdf:nil ] ] <http://e/b> ) ; sh:nodeKind sh:IRI ; sh:hasValue <http://e/b> ; sh:not [ sh:nodeKind "1"^^xsd:integer ] ] .
+
+<http://e/S18894> a sh:NodeShape ;
+    sh:targetClass rdf:nil ;
+    sh:targetClass xsd:date .
+
+<http://e/dir/T18894> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:zeroOrOnePath <http://e/> ] ; sh:hasValue ( "1.e3"^^xsd:double <http://e/> ) ; sh:node [ sh:nodeKind rdf:nil ; sh:nodeKind <http://e/> ; sh:in "1"^^xsd:integer ; sh:message "" ] ; sh:datatype "true"^^xsd:boolean ] .
+
+<http://e/S18906> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path <http://e/dir/rel#f> ; sh:or ( [ sh:nodeKind sh:BlankNodeOrLiteral ] [ sh:not [ sh:nodeKind sh:BlankNodeOrLiteral ] ] ) ; sh:datatype xsd:date ] ;
+    sh:property [ sh:path [ sh:oneOrMorePath [ sh:zeroOrOnePath rdf:nil ] ] ; sh:maxCount "1"^^xsd:integer ; sh:class ( "" "x"@en-gb ) ; sh:lessThan ( "1"^^xsd:integer "a'b\n" ) ] .
+
+<http://e/dir/T18906> a sh:NodeShape ;
+    sh:targetClass <http://e/a.b> ;
+    sh:nodeKind <http://e/x/y> .
+
+<http://e/S19116> a sh:NodeShape ;
+    sh:property [ sh:path <http://e/x/y> ; sh:node <http://e/dir/rel> ] .
+
+<http://e/dir/T19116> a sh:NodeShape ;
+    sh:targetClass sh:IRI ;
+    sh:targetClass <http://e/a> ;
+    sh:property [ sh:path [ sh:alternativePath ( [ sh:inversePath [ sh:oneOrMorePath [ sh:oneOrMorePath sh:IRI ] ] ] [ sh:zeroOrOnePath [ sh:oneOrMorePath <http://e/%25> ] ] ) ] ; sh:not [ sh:lessThan "a'b\n" ] ; sh:message "a'b\n" ] ;
+    sh:nodeKind "1"^^xsd:integer ;
+    sh:class "" .
+
+<http://e/S19146> a sh:NodeShape ;
+    sh:targetClass <http://e/a> ;
+    sh:nodeKind rdf:nil ;
+    sh:or ( [ sh:hasValue "1.e3"^^xsd:double ] [ sh:in ( <http://e/dir/rel#f> "q\"A" xsd:date ) ] [ sh:hasValue ( "1"^^xsd:integer "" ) ] ) .
+
+<http://e/dir/T19146> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path ( [ sh:inversePath [ sh:zeroOrMorePath <http://e/> ] ] <http://e/a> ) ; sh:minCount "1"^^xsd:integer ] .
+
+<http://e/S19266> a sh:NodeShape ;
+    sh:targetClass <http://e/dir/rel#f> ;
+    sh:targetClass <http://e/%25> .
+
+<http://e/dir/T19266> a sh:NodeShape ;
+    sh:targetNode ( sh:IRI "a'b\n" ) ;
+    sh:property [ sh:path [ sh:zeroOrOnePath [ sh:inversePath [ sh:oneOrMorePath xsd:date ] ] ] ; sh:maxCount "1"^^xsd:integer ; sh:in "1"^^xsd:integer ; sh:node <http://e/a> ; sh:not [ sh:node <http://e/dir/rel> ] ] .
+
+<http://e/S19714> a sh:NodeShape ;
+    sh:targetClass sh:IRI ;
+    sh:targetClass <http://e/dir/rel#f> ;
+    sh:not [ sh:targetNode "-2.5"^^xsd:decimal ] .
+
+<http://e/dir/T19714> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:or ( [ sh:datatype "1"^^xsd:integer ] [ sh:datatype ( "x"@en-gb ) ] ) ;
+    sh:in <http://e/x/y> ;
+    sh:targetNode ( rdf:nil ) ;
+    sh:property [ sh:path [ sh:zeroOrOnePath sh:IRI ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:or ( [ sh:node [ sh:hasValue rdf:nil ; sh:property [ sh:path ( [ sh:oneOrMorePath ( [ sh:oneOrMorePath [ sh:inversePath [ sh:zeroOrOnePath <http://e/b> ] ] ] [ sh:oneOrMorePath <http://e/a.b> ] ) ] [ sh:zeroOrMorePath sh:IRI ] ) ; sh:node [ sh:property [ sh:path [ sh:zeroOrMorePath [ sh:inversePath [ sh:zeroOrOnePath rdf:nil ] ] ] ] ; sh:datatype "1"^^xsd:integer ] ] ] ] [ sh:node [] ] [ sh:node <http://e/a> ] ) ] .
+
+<http://e/S19960> a sh:NodeShape ;
+    sh:targetClass <http://e/b> ;
+    sh:targetClass xsd:date ;
+    sh:property [ sh:path [ sh:alternativePath ( [ sh:oneOrMorePath <http://e/a.b> ] <http://e/a.b> ) ] ; sh:maxCount "1"^^xsd:integer ; sh:node [ sh:property [ sh:path [ sh:alternativePath ( [ sh:inversePath [ sh:zeroOrOnePath <http://e/%25> ] ] [ sh:zeroOrMorePath [ sh:oneOrMorePath xsd:date ] ] ) ] ; sh:class rdf:nil ; sh:or ( [ sh:node <http://e/dir/rel> ] [ sh:nodeKind sh:BlankNodeOrLiteral ] [ sh:node [ sh:or ( [ sh:message rdf:nil ] [ sh:datatype <http://e/%25> ] ) ; sh:datatype <http://e/dir/rel#f> ; sh:property [ sh:path rdf:nil ; sh:maxCount "1"^^xsd:integer ; sh:class rdf:nil ; sh:class <http://e/dir/rel#f> ; sh:datatype ( xsd:date ) ] ] ] ) ] ; sh:property [ sh:path sh:IRI ; sh:maxCount "1"^^xsd:integer ] ] ; sh:nodeKind sh:BlankNodeOrLiteral ] ;
+    sh:property [ sh:path [ sh:oneOrMorePath sh:IRI ] ; sh:minCount "2"^^xsd:integer ; sh:maxCount "03"^^xsd:integer ; sh:node <http://e/a> ] .
+
+<http://e/dir/T19960> a sh:NodeShape ;
+    a rdfs:Class ;
+    sh:property [ sh:path [ sh:inversePath [ sh:zeroOrOnePath <http://e/b> ] ] ; sh:maxCount "1"^^xsd:integer ; sh:datatype xsd:date ] .

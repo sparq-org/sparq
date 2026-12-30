@@ -68,15 +68,6 @@ shacl-af = []
 # SPARQL 1.2 RL parser and inference. Independent of SHACL-AF.
 # Default off: no parser code or additional dependencies in validation/wasm.
 sparql-rl = []
-# sq-v0b8 (#796): DEPRECATED SHACL Compact Syntax (SCS) PARSER — text → SHACL
-# shapes triples. The products use the generated parser of `sparq-shaclc` (#3709);
-# this one stays for one more release as a fallback and as the oracle of that
-# crate's differential test. OPT-IN: a hand-rolled lexer + recursive-descent
-# parser over `oxrdf` term construction the crate already pulls in, so this adds
-# ZERO new dependencies and the base validation path (plus the default + wasm
-# bundles) carry no parser code when off. See the crate README and
-# `skills/shacl-validation/SKILL.md`.
-scs = []
 # sq-uz0 (#3405): sh:shapesGraph / owl:imports shapes-graph ASSEMBLY
 # (W3C SHACL §§3.1/3.3 (shapes-graph)) — discovers the data graph's `sh:shapesGraph` references and
 # unions them with their transitive, cycle-guarded `owl:imports` closure via a

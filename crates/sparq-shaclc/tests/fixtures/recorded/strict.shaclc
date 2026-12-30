@@ -1,0 +1,492 @@
+BASE <http://e/dir/doc>
+PREFIX ex: <http://e/>
+IMPORTS <lib>
+
+# seed 717
+shapeClass ex:S717  { ^ex:a? [0..*]   . }
+shapeClass <T717>  { !class='x'@EN-gb in=[-2.5 true] . }
+
+# seed 738
+shape ex:S738 -> rdf:nil ex:a  { rdf:nil|sh:IRI* [0..*] IRI IRI  .
+sh:IRI* [1..*] @ex:a|in=ex:b|message=rdf:nil  .
+ex:a\.b+  in=[ex:%25]  . }
+shape <T738>  { rdf:nil*  datatype="q\"\u0041" !@<rel>  .
+ex:a?  <http://e/x/y>  . }
+
+# seed 804
+shapeClass ex:S804  { <http://e/x/y> [0..*] in="q\"\u0041"  .
+<rel#f>?/sh:IRI  @ex:a  . }
+shape <T804>  {  }
+
+# seed 900
+shape ex:S900  { !nodeKind=xsd:date datatype=xsd:date .
+^ex:a\.b  !IRI  . }
+shape <T900>  { (<http://e/x/y> | ex:a)+  datatype=ex:%25|IRI|!@ex:  . }
+
+# seed 1205
+shapeClass ex:S1205  { ^<rel#f>+ [1..*] ex:a\.b  . }
+shape <T1205> -> <http://e/x/y> sh:IRI  { targetNode=[-2.5] in=1.e3 .
+class=[xsd:date rdf:nil ex:%25] nodeKind=[sh:IRI rdf:nil] .
+!message=true  . }
+
+# seed 1577
+shape ex:S1577  { rdf:nil [2..03] BlankNodeOrLiteral|BlankNodeOrLiteral|xsd:date  .
+(ex:a*)+|<http://e/x/y> [0..1] nodeKind=['1'^^xsd:integer 'x'@EN-gb]  .
+in=xsd:date in=ex:a|class=[ex:%25] .
+ex:a  BlankNodeOrLiteral !ex:a\.b  . }
+shapeClass <T1577>  { <rel#f>* [1..*] IRI|!@ex:|rdf:nil { class=[ex:b]|!datatype=['1'^^xsd:integer]  .
+ex:b+  ex:%25 @ex:  . }  .
+ex:%25*  @ex: @<rel>  . }
+
+# seed 1695
+shape ex:S1695 -> ex:a\.b ex:  { (xsd:date*)  lessThan=[] rdf:nil  . }
+shapeClass <T1695>  { xsd:date  @ex:a @ex:a  .
+xsd:date+ [0..*] lessThan=-2.5 @ex:a  . }
+
+# seed 2160
+shape ex:S2160  { ^(rdf:nil) [1..*] !datatype='x'@EN-gb nodeKind=[ex:%25] xsd:date  . }
+shape <T2160>  { datatype=rdf:nil in=rdf:nil .
+message=1.e3|in='x'@EN-gb  . }
+
+# seed 2309
+shape ex:S2309 -> rdf:nil ex:a  { message=sh:IRI  .
+<http://e/x/y>+ [0..1] hasValue=true <http://e/x/y> @ex:a  . }
+shape <T2309> -> ex:a\.b rdf:nil  { nodeKind=rdf:nil nodeKind="q\"\u0041" . }
+
+# seed 2466
+shapeClass ex:S2466  { ex:a\.b* [1..*] message=true @ex:a @ex:  .
+ex:%25? [0..*] <http://e/x/y>  . }
+shapeClass <T2466>  { nodeKind=rdf:nil  .
+ex:a [0..1] datatype=1 ex:a\.b  .
+hasValue=ex:a\.b  . }
+
+# seed 2515
+shape ex:S2515 -> rdf:nil <rel#f>  { ex:b | ex:%25? [1..*] nodeKind=true xsd:date  . }
+shape <T2515>  { xsd:date+ [0..1] BlankNodeOrLiteral ex:a|message=[xsd:date '1'^^xsd:integer]  .
+((<rel#f>?))* [0..*]   . }
+
+# seed 2661
+shape ex:S2661 -> ex: xsd:date  { <http://e/x/y>+ [2..03] { ex:a\.b [1..*] BlankNodeOrLiteral  .
+class=[rdf:nil] class=['x'@EN-gb ex:a] . } rdf:nil in=1.e3  .
+nodeKind='1'^^xsd:integer  . }
+shape <T2661>  { (ex:b) | (ex:%25 / ex:%25?)  BlankNodeOrLiteral BlankNodeOrLiteral  .
+ex:a+ | ex: [0..*] @<rel> !in=ex:  .
+ex:a\.b / (<http://e/x/y>)+ [2..03]   . }
+
+# seed 2890
+shapeClass ex:S2890  { message=[] !class=[ex: ''] .
+^(^ex:a\.b*)? | rdf:nil [1..*] { in=rdf:nil  . }  .
+ex:a\.b? | ^rdf:nil  { ((rdf:nil)*)? | ^xsd:date  message=<http://e/x/y>  .
+message=<http://e/x/y>  .
+ex:a\.b  !@<rel>|!ex:a\.b { in=1|nodeKind='x'@EN-gb  .
+<rel#f>/ex:a\.b [0..1] @<rel>  . }|!{ ^sh:IRI / xsd:date [0..1] @ex:a class=[1.e3]|!ex:a|@ex:a BlankNodeOrLiteral|!@ex:a|ex:a\.b  .
+datatype=rdf:nil  . }|{ ex:*|<rel#f>?    . }  .
+<http://e/x/y>* / <http://e/x/y>+  BlankNodeOrLiteral  . }  . }
+shape <T2890> -> sh:IRI <http://e/x/y>  {  }
+
+# seed 3422
+shapeClass ex:S3422  { (ex:*) [0..*]   . }
+shapeClass <T3422>  { !nodeKind=[true "q\"\u0041" 'x'@EN-gb]  .
+message=sh:IRI datatype=ex: . }
+
+# seed 3934
+shape ex:S3934 -> rdf:nil xsd:date  { <http://e/x/y> [1..*] hasValue=1.e3 @ex:a  . }
+shape <T3934> -> rdf:nil ex:a\.b  { ex:a\.b  BlankNodeOrLiteral  . }
+
+# seed 4133
+shape ex:S4133  { hasValue=<rel#f>|targetNode=''|datatype=["q\"\u0041" 1.e3 xsd:date]  .
+^ex:? [2..03]   .
+nodeKind=ex:a nodeKind=ex:%25 .
+rdf:nil [0..1]   . }
+shapeClass <T4133>  { ^ex:b / ^sh:IRI  BlankNodeOrLiteral datatype='x'@EN-gb  . }
+
+# seed 4478
+shape ex:S4478  { ex:a\.b  { ex:%25? / <http://e/x/y>?  rdf:nil  . }|!IRI <rel#f>  .
+(rdf:nil+ / ex:b)*  hasValue=true  .
+ex:%25?/^ex:a\.b*    . }
+shape <T4478>  { (rdf:nil+)+    .
+((rdf:nil))  @ex: @ex:  . }
+
+# seed 4490
+shape ex:S4490  { <http://e/x/y> [0..*] BlankNodeOrLiteral IRI|class=[ex:%25 1 1.e3] datatype=true  . }
+shapeClass <T4490>  { <rel#f> [2..03]   . }
+
+# seed 5255
+shape ex:S5255 -> ex: rdf:nil  { rdf:nil? / ex:a+ [0..1]   .
+class=sh:IRI message=ex:b . }
+shapeClass <T5255>  { (ex:b)+ [1..*] sh:IRI  . }
+
+# seed 5528
+shapeClass ex:S5528  { ex:a+/<http://e/x/y>  BlankNodeOrLiteral IRI  .
+ex:%25* | ex:a\.b+  { ^ex:? [0..1] @<rel>  . } @<rel>|{ (xsd:date)? [2..03] datatype=1.e3 hasValue=[]  . }|!ex:a\.b  . }
+shape <T5528> -> ex: xsd:date  { ex:a\.b*  ex:a\.b IRI  . }
+
+# seed 5535
+shape ex:S5535 -> sh:IRI ex:a  { hasValue=true in=<rel#f>|class=[1.e3 sh:IRI] .
+ex:a [0..1] !@ex:a  . }
+shape <T5535>  { <rel#f>+/rdf:nil*  {  }  .
+sh:IRI/<rel#f>* [2..03]   . }
+
+# seed 5777
+shape ex:S5777 -> <rel#f> ex:a  { ex:* / ex:a?  !{ hasValue=ex:%25|class=[]|nodeKind=[sh:IRI true] datatype='x'@EN-gb .
+ex:a\.b|(<http://e/x/y>/(sh:IRI*)+)*  sh:IRI hasValue=['1'^^xsd:integer]  .
+((<http://e/x/y>)? / rdf:nil?) [0..*] { <http://e/x/y>* [0..1] @<rel> @ex:a <rel#f>  .
+rdf:nil? [0..*]   .
+nodeKind="q\"\u0041" !class=<http://e/x/y> . } nodeKind=ex:b|!ex:a\.b  . } {  }|BlankNodeOrLiteral  .
+ex:|((<http://e/x/y>))? [0..1] !ex:  . }
+shapeClass <T5777>  { ex:b*  <http://e/x/y>  .
+datatype=ex:a\.b !datatype=ex:%25 . }
+
+# seed 5887
+shapeClass ex:S5887  { targetNode=true message=['x'@EN-gb] . }
+shapeClass <T5887>  { ex:a / ex:a\.b  @ex:a|@<rel> @ex:  .
+ex:a\.b* [1..*] !@<rel>|BlankNodeOrLiteral|!<http://e/x/y> message=sh:IRI  . }
+
+# seed 5973
+shape ex:S5973  { ^sh:IRI [0..*] hasValue=[1]  .
+ex:a [1..*] BlankNodeOrLiteral !@ex:  .
+ex:a\.b+    . }
+shape <T5973>  { class=true class=-2.5 .
+<rel#f>* [2..03] !nodeKind="q\"\u0041" IRI  . }
+
+# seed 6460
+shape ex:S6460 -> sh:IRI ex:a  { <http://e/x/y>* [0..1] ex:  .
+ex:    . }
+shapeClass <T6460>  { <http://e/x/y>+  class='1'^^xsd:integer IRI !@ex:a  . }
+
+# seed 6651
+shapeClass ex:S6651  { xsd:date [2..03] ex:b|lessThan=ex:a\.b|nodeKind='x'@EN-gb !lessThan=[rdf:nil '1'^^xsd:integer]  . }
+shape <T6651> -> ex:a\.b <http://e/x/y>  {  }
+
+# seed 7026
+shape ex:S7026  { hasValue='x'@EN-gb message=ex:a|in=sh:IRI|datatype=-2.5 .
+!datatype=xsd:date class=[sh:IRI] . }
+shapeClass <T7026>  { !datatype=-2.5|!targetNode=[1]  . }
+
+# seed 7723
+shape ex:S7723  { ex:/xsd:date+  rdf:nil  . }
+shape <T7723>  { ex:a\.b? [1..*] class=[ex:a\.b ex:a\.b] !IRI  .
+^ex: [0..*]   . }
+
+# seed 7798
+shape ex:S7798 -> ex: <rel#f>  { datatype=''|nodeKind=true hasValue=[''] .
+message=[xsd:date]  .
+ex:b* [1..*] @ex:a|!xsd:date|!xsd:date BlankNodeOrLiteral @ex:  . }
+shape <T7798>  { datatype='' nodeKind=-2.5 . }
+
+# seed 8014
+shape ex:S8014  { targetNode=<http://e/x/y>  .
+class=1  .
+xsd:date    . }
+shapeClass <T8014>  { sh:IRI  class='''a'b
+''' !sh:IRI nodeKind=[true]  .
+ex:a\.b | rdf:nil  <rel#f>  . }
+
+# seed 8207
+shape ex:S8207 -> xsd:date rdf:nil  { ex:%25 [2..03] { !nodeKind=['1'^^xsd:integer -2.5 sh:IRI]  . }  . }
+shape <T8207>  {  }
+
+# seed 8351
+shape ex:S8351 -> rdf:nil <rel#f>  { (<http://e/x/y>*) [1..*] @ex:a|!@ex:a  . }
+shape <T8351> -> sh:IRI <rel#f>  { ex:a\.b|<http://e/x/y>+  lessThan=["q\"\u0041" '' -2.5]  .
+ex:a* / ^sh:IRI  { targetNode=[<http://e/x/y>]  . }  .
+^ex:  @<rel> <http://e/x/y>|ex:b|@<rel>  .
+ex:a|(ex:a/ex:b)+    . }
+
+# seed 8551
+shape ex:S8551  { rdf:nil [0..*] !IRI  .
+(^ex:a)?  { ex:|^rdf:nil+  IRI  . } class=sh:IRI  . }
+shape <T8551> -> rdf:nil sh:IRI  { <http://e/x/y> / (sh:IRI)*  IRI ex:%25  . }
+
+# seed 8573
+shape ex:S8573 -> <rel#f> xsd:date  { xsd:date [1..*] in=ex:a\.b  .
+message=[rdf:nil true xsd:date]  .
+ex:a  <http://e/x/y>|sh:IRI  . }
+shape <T8573>  { <rel#f>    .
+rdf:nil / ex:b [0..1]   .
+ex:b [0..1] <rel#f> @ex:a  .
+!targetNode=[ex:b]  . }
+
+# seed 8827
+shape ex:S8827 -> ex: <http://e/x/y>  { (^<http://e/x/y>) [0..*]   .
+!datatype=<http://e/x/y> nodeKind=true .
+!hasValue='x'@EN-gb|nodeKind=[]  . }
+shapeClass <T8827>  { ^xsd:date? [2..03] class=xsd:date xsd:date  .
+<rel#f> [2..03] hasValue=xsd:date|@ex:  . }
+
+# seed 9051
+shape ex:S9051 -> sh:IRI xsd:date  {  }
+shape <T9051> -> ex:b sh:IRI  { (<http://e/x/y>*/ex:%25*)*  message=[<http://e/x/y> 1.e3]  . }
+
+# seed 9100
+shape ex:S9100  { ex:a/ex:a\.b* [0..1] lessThan=ex:  .
+hasValue=xsd:date nodeKind='x'@EN-gb|hasValue=[ex:a sh:IRI]|class=ex:a . }
+shape <T9100>  { ex:a [1..*] BlankNodeOrLiteral nodeKind=[<http://e/x/y> true]  .
+targetNode='x'@EN-gb !class='''a'b
+''' . }
+
+# seed 9106
+shape ex:S9106  { datatype=1  . }
+shape <T9106>  { ((ex:%25+))* [1..*] in=1.e3 !@<rel> BlankNodeOrLiteral|ex:b|datatype=<http://e/x/y>  .
+((ex:)?)  { ^(sh:IRI?/<rel#f>*) [1..*] @ex:|!{ ^<http://e/x/y>|^ex:%25? [1..*] rdf:nil  .
+message=<http://e/x/y>  . }  . }|!@ex:a|{ !hasValue=ex:a\.b  .
+sh:IRI? [0..1] { hasValue='1'^^xsd:integer|in=[]  .
+^sh:IRI [2..03] class='''a'b
+''' !in=true|datatype=[]|!@<rel>  . }|!@ex: !nodeKind=rdf:nil  . }  .
+^xsd:date* [1..*] @ex:a !ex:|IRI|{ !in='1'^^xsd:integer  .
+targetNode=[]  . } { !nodeKind=[]  .
+sh:IRI*  BlankNodeOrLiteral  . }  .
+message=-2.5  . }
+
+# seed 9306
+shape ex:S9306 -> <rel#f> ex:  { (^xsd:date) / ex:b [0..*] message=<rel#f> class=ex:%25  .
+ex:a? [2..03] message='x'@EN-gb|!class=sh:IRI  .
+xsd:date  nodeKind=true|!datatype=<rel#f>  . }
+shapeClass <T9306>  { ^ex:a+ [0..1] @ex:|ex:a  . }
+
+# seed 9379
+shape ex:S9379  { nodeKind=ex:%25  .
+nodeKind=['''a'b
+''' sh:IRI 1] datatype=[ex:]|hasValue='x'@EN-gb . }
+shape <T9379>  { nodeKind=[]|message=['x'@EN-gb 1.e3 rdf:nil] nodeKind='''a'b
+''' .
+nodeKind=[ex:a]|message=<http://e/x/y>  . }
+
+# seed 9788
+shape ex:S9788  { ex:%25?/(ex:a?/^ex:+)  @ex:a  . }
+shapeClass <T9788>  { xsd:date? [2..03] IRI|@<rel>|!hasValue=[true <http://e/x/y>] ex:a  . }
+
+# seed 9836
+shape ex:S9836  { ex:b? [1..*]   .
+<http://e/x/y>+  !rdf:nil|@ex:a  . }
+shape <T9836>  { ^ex:b [1..*] ex:a { message=[1.e3 '1'^^xsd:integer rdf:nil]  .
+(^ex:a/(^rdf:nil?)*)+ [0..1]   . }  .
+((ex:a))? [2..03] nodeKind=['''a'b
+''' ex:%25] !{ ex:%25+ / (<http://e/x/y>+) [2..03] BlankNodeOrLiteral  . }  . }
+
+# seed 9904
+shapeClass ex:S9904  { class=[<rel#f>] message=[true ex:]|!hasValue=[true]|message=ex: . }
+shape <T9904> -> ex: rdf:nil  { (ex:a\.b)+ [2..03] { xsd:date|^xsd:date [0..*] sh:IRI  .
+datatype="q\"\u0041" datatype=ex: .
+class=ex:b  . }  . }
+
+# seed 10207
+shape ex:S10207 -> ex:a\.b <http://e/x/y>  { targetNode=rdf:nil message=1|!message=[] .
+(xsd:date+ | ^ex:?)|rdf:nil  BlankNodeOrLiteral  . }
+shapeClass <T10207>  { sh:IRI | rdf:nil [2..03] ex:a hasValue='x'@EN-gb  . }
+
+# seed 10262
+shape ex:S10262  { (<rel#f>*)+  { sh:IRI [0..*] nodeKind=ex:  .
+^<http://e/x/y>+ [2..03] sh:IRI  . } !class=ex:  .
+^ex:?  ex:a\.b  . }
+shapeClass <T10262>  { ex:/ex:b? [0..*]   .
+message=<rel#f>  . }
+
+# seed 10436
+shapeClass ex:S10436  { message=-2.5  . }
+shape <T10436> -> xsd:date sh:IRI  { <rel#f>  BlankNodeOrLiteral class='1'^^xsd:integer  . }
+
+# seed 10878
+shape ex:S10878  { (^(ex:a)+)?  in='' {  } ex:a  .
+message='''a'b
+''' hasValue=['1'^^xsd:integer] . }
+shape <T10878> -> ex:b <rel#f>  { <rel#f> [1..*] IRI  . }
+
+# seed 10907
+shape ex:S10907  {  }
+shape <T10907> -> ex:%25 ex:%25  { targetNode=rdf:nil hasValue=ex:a\.b .
+(ex:%25*)?  @<rel>|hasValue=['''a'b
+'''] IRI !BlankNodeOrLiteral  .
+xsd:date? [2..03] xsd:date  . }
+
+# seed 11602
+shape ex:S11602  { ^(rdf:nil?)?/ex:b*    .
+ex:a?  nodeKind=<http://e/x/y>  . }
+shape <T11602>  { datatype=1.e3 in=["q\"\u0041" '''a'b
+'''] . }
+
+# seed 11823
+shape ex:S11823  { hasValue=sh:IRI datatype=[-2.5 rdf:nil] .
+((ex:)* / ex:a\.b*) / rdf:nil [2..03] @ex:a  .
+rdf:nil / ex: [2..03]   . }
+shape <T11823> -> <rel#f> sh:IRI  { ^sh:IRI / <http://e/x/y> [2..03] ex:%25|class=ex:b|BlankNodeOrLiteral message=1.e3  . }
+
+# seed 12925
+shapeClass ex:S12925  { (ex:a)*/(^(ex:%25))+ [0..1]   .
+<http://e/x/y>? [0..1]   . }
+shapeClass <T12925>  { sh:IRI | rdf:nil [0..*] { ((ex:a\.b))    .
+ex:a\.b* [2..03] lessThan=[<rel#f> rdf:nil] { xsd:date  nodeKind=['1'^^xsd:integer]  .
+ex:a\.b?  !@<rel> lessThan=<http://e/x/y>  . }  . }  . }
+
+# seed 13595
+shape ex:S13595  { datatype=[]  . }
+shapeClass <T13595>  { (<http://e/x/y>*)  hasValue='x'@EN-gb IRI  . }
+
+# seed 14092
+shapeClass ex:S14092  { (<rel#f>)*  xsd:date IRI  .
+xsd:date? [2..03] @ex:a  .
+(ex:a\.b)+  @ex:  . }
+shape <T14092>  { ex: [0..1] message=ex:b  . }
+
+# seed 14676
+shapeClass ex:S14676  { ex:? / (<http://e/x/y>*)  sh:IRI in=true|!BlankNodeOrLiteral|ex:%25  . }
+shape <T14676> -> xsd:date <rel#f>  { datatype=xsd:date  . }
+
+# seed 14751
+shape ex:S14751 -> ex:a ex:b  { !class=sh:IRI  . }
+shape <T14751>  { <http://e/x/y>* [0..*] class=1 @ex:a|BlankNodeOrLiteral|!ex:a\.b  .
+targetNode='1'^^xsd:integer !nodeKind=['x'@EN-gb] . }
+
+# seed 15092
+shape ex:S15092  { ^ex:b?  @ex: message=sh:IRI  .
+ex:? / ^<http://e/x/y>* [0..*]   . }
+shape <T15092>  { (^rdf:nil?)  !ex:  . }
+
+# seed 15310
+shape ex:S15310 -> xsd:date rdf:nil  { ex:a\.b [0..1] {  } IRI  .
+ex:a\.b | ex: [1..*] !@<rel>  . }
+shape <T15310> -> ex:%25 sh:IRI  { (ex:a\.b?)* [0..1] rdf:nil @<rel>  .
+in='''a'b
+''' class='x'@EN-gb . }
+
+# seed 15560
+shapeClass ex:S15560  { !message=xsd:date hasValue=['''a'b
+''' 1 <http://e/x/y>] .
+^(ex:%25*)  <http://e/x/y> { ex: [1..*]   .
+(ex:%25) [2..03] sh:IRI|!BlankNodeOrLiteral|@ex:a !nodeKind=[<http://e/x/y> xsd:date rdf:nil]  .
+rdf:nil+ [1..*]   . }  . }
+shapeClass <T15560>  {  }
+
+# seed 15708
+shape ex:S15708 -> xsd:date <rel#f>  { xsd:date / <rel#f>+  hasValue=-2.5 BlankNodeOrLiteral  .
+^rdf:nil [2..03] ex:b xsd:date  . }
+shapeClass <T15708>  {  }
+
+# seed 15743
+shape ex:S15743  { nodeKind=[ex:%25 '''a'b
+''' 1] nodeKind=[<http://e/x/y> '1'^^xsd:integer] .
+rdf:nil*  nodeKind='''a'b
+''' @ex:a !BlankNodeOrLiteral  . }
+shape <T15743> -> rdf:nil <rel#f>  { targetNode=[xsd:date true]  .
+nodeKind=''  . }
+
+# seed 16583
+shapeClass ex:S16583  { (ex:b+)?  lessThan='1'^^xsd:integer { ex:    .
+ex:%25 [1..*] BlankNodeOrLiteral  . } { ex:b    . }  .
+((rdf:nil*)+ / ex:a\.b*)  nodeKind=<rel#f>|!nodeKind=xsd:date !BlankNodeOrLiteral  . }
+shape <T16583>  {  }
+
+# seed 16605
+shape ex:S16605 -> xsd:date ex:a  { ex:a\.b+ [0..1]   . }
+shape <T16605> -> sh:IRI sh:IRI  { ex:*  @ex:a in=[]  .
+(ex:b+)  { ex:a\.b|(ex:b?) [2..03] !ex:%25|{ (ex:%25*)? [0..*] !BlankNodeOrLiteral  . }  .
+(sh:IRI)*/ex:a\.b  sh:IRI !rdf:nil|{ ex:a\.b [1..*]   .
+ex:a\.b [2..03]   . }  . }  . }
+
+# seed 16716
+shapeClass ex:S16716  { datatype=ex:%25  . }
+shape <T16716>  { <rel#f> | sh:IRI+ [0..*] datatype="q\"\u0041"  .
+(^ex:)?  datatype=[ex:%25 1]  . }
+
+# seed 16941
+shape ex:S16941 -> sh:IRI ex:%25  { (ex:%25+/^(xsd:date?)*) [0..*] !{ <http://e/x/y>+ [0..1] !sh:IRI { ex:b*  lessThan=[] IRI|nodeKind=xsd:date|@ex:  .
+in=true !message=1 . }|@ex:  .
+rdf:nil  !ex:a lessThan='''a'b
+'''  . }  . }
+shapeClass <T16941>  { ex:a\.b/(<http://e/x/y>+)+ [0..1] IRI|nodeKind=''|@ex:  .
+sh:IRI+/^ex:%25? [0..*] ex:%25  . }
+
+# seed 17024
+shape ex:S17024 -> ex:a\.b ex:b  { ex:b [1..*] xsd:date|!@ex:a !{ ^ex:*    . }  . }
+shape <T17024> -> <http://e/x/y> sh:IRI  { ex:a\.b  rdf:nil  .
+(sh:IRI | xsd:date) [0..*] rdf:nil {  }  . }
+
+# seed 17376
+shapeClass ex:S17376  { ex:%25    . }
+shapeClass <T17376>  { ex:a+ [0..1] !<http://e/x/y>  .
+sh:IRI [1..*] datatype=[] nodeKind=[true ex:a] @<rel>  . }
+
+# seed 17755
+shape ex:S17755  { (sh:IRI)?  BlankNodeOrLiteral  .
+(ex:b+) [0..*] !class=1  . }
+shapeClass <T17755>  { rdf:nil? / ex:%25*  !{ ^<http://e/x/y> [0..1] ex:a  .
+xsd:date? | ^((ex:%25)*)+  sh:IRI  . }  .
+^((ex:%25)) | <http://e/x/y>?  {  }  . }
+
+# seed 17840
+shapeClass ex:S17840  { !datatype=[1.e3 1.e3] hasValue=ex:b .
+sh:IRI* [1..*] @<rel>  . }
+shape <T17840> -> xsd:date ex:  { <http://e/x/y> / (^(<rel#f>)) [2..03] rdf:nil datatype=''  . }
+
+# seed 17915
+shape ex:S17915  {  }
+shape <T17915> -> sh:IRI sh:IRI  { targetNode=ex:a  .
+((^sh:IRI)+ | (ex:%25?)+)  datatype=[] BlankNodeOrLiteral sh:IRI  . }
+
+# seed 18181
+shape ex:S18181 -> <rel#f> ex:%25  { rdf:nil  in=['' true]|{ ex:a\.b [0..1] { targetNode=sh:IRI  . } !class=xsd:date  .
+ex:b  <http://e/x/y>|message=1|!@ex:  . }|{ sh:IRI    .
+^((ex:%25+)* / (rdf:nil*)+)*  rdf:nil  . } {  }|sh:IRI|@ex:a  .
+(^sh:IRI? / rdf:nil?)* / (rdf:nil) [1..*] !ex:a  . }
+shape <T18181> -> <rel#f> ex:b  {  }
+
+# seed 18317
+shape ex:S18317  { <http://e/x/y>  BlankNodeOrLiteral { ex:b+ / rdf:nil+ [0..1] ex:  .
+(xsd:date)* [0..1] ex:b|!IRI|@ex:a  . }|{ ex:b+ [1..*] @ex:a  .
+ex:a\.b? | sh:IRI+    . }  .
+!message=1 !nodeKind=[]|datatype=[]|!message=[1] . }
+shape <T18317> -> <http://e/x/y> <rel#f>  { ex:a\.b|(ex:a+) [2..03]   . }
+
+# seed 18684
+shape ex:S18684  { ^<rel#f>+    . }
+shape <T18684>  { <rel#f> [2..03] IRI|!sh:IRI  .
+!class='''a'b
+''' in=[sh:IRI true] .
+(^ex:a\.b? / (^<http://e/x/y>+)) | ((rdf:nil)|xsd:date)  ex:  . }
+
+# seed 18806
+shape ex:S18806 -> rdf:nil rdf:nil  { <rel#f>*    . }
+shape <T18806> -> rdf:nil sh:IRI  { ^rdf:nil? / ex:b [0..*] IRI hasValue=ex:b !nodeKind=1  . }
+
+# seed 18894
+shape ex:S18894 -> rdf:nil xsd:date  {  }
+shapeClass <T18894>  { ex:?  hasValue=[1.e3 ex:] { nodeKind=[] nodeKind=ex: .
+in='1'^^xsd:integer message='' . } datatype=true  . }
+
+# seed 18906
+shapeClass ex:S18906  { <rel#f>  BlankNodeOrLiteral|!BlankNodeOrLiteral xsd:date  .
+(rdf:nil?)+ [0..1] class=['' 'x'@EN-gb] lessThan=[1 '''a'b
+''']  . }
+shape <T18906> -> ex:a\.b ex:a\.b  { nodeKind=<http://e/x/y>  . }
+
+# seed 19116
+shape ex:S19116  { <http://e/x/y>  @<rel>  . }
+shape <T19116> -> sh:IRI ex:a  { ^((sh:IRI+))+ | (ex:%25+)? [0..*] !lessThan='''a'b
+''' message='''a'b
+'''  .
+nodeKind='1'^^xsd:integer class='' . }
+
+# seed 19146
+shape ex:S19146 -> ex:a ex:a  { nodeKind=[] hasValue=1.e3|in=[<rel#f> "q\"\u0041" xsd:date]|hasValue=[1 ''] . }
+shapeClass <T19146>  { ^ex:*/ex:a [1..*]   . }
+
+# seed 19266
+shape ex:S19266 -> <rel#f> ex:%25  {  }
+shape <T19266>  { targetNode=[sh:IRI '''a'b
+''']  .
+(^xsd:date+)? [0..1] in='1'^^xsd:integer @ex:a !@<rel>  . }
+
+# seed 19714
+shape ex:S19714 -> sh:IRI <rel#f>  { !targetNode=-2.5  . }
+shapeClass <T19714>  { datatype=1|datatype=['x'@EN-gb] in=<http://e/x/y> .
+targetNode=[rdf:nil]  .
+sh:IRI? [2..03] { hasValue=[]  .
+((^ex:b?)+ / ex:a\.b+)+/sh:IRI* [0..*] { (^(rdf:nil?))*    .
+datatype=1  . }  . }|{  }|@ex:a  . }
+
+# seed 19960
+shape ex:S19960 -> ex:b xsd:date  { ex:a\.b+ | ex:a\.b [0..1] { (^(ex:%25)?) | (xsd:date+)*  rdf:nil @<rel>|BlankNodeOrLiteral|{ message=rdf:nil|datatype=ex:%25 datatype=<rel#f> .
+(rdf:nil) [0..1] class=[] <rel#f> datatype=[xsd:date]  . }  .
+sh:IRI [0..1]   . } BlankNodeOrLiteral  .
+sh:IRI+ [2..03] @ex:a  . }
+shapeClass <T19960>  { ^ex:b? [0..1] xsd:date  . }

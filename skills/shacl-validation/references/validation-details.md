@@ -22,14 +22,6 @@
   and `sh:RuleSet` regimes execute before validation; without the feature these
   regimes are unsupported. See [Advanced Features](advanced-features.md) for
   selection, scheduling and failure behavior.
-- **The hand-written SHACL Compact Syntax parser is DEPRECATED, and OPT-IN behind the
-  `scs` cargo feature.** Use `sparq_shaclc::parse_strict` instead (the
-  `shacl-compact-syntax` skill). With the feature off the `scs` module and the `parse_scs` / `parse_scs_to_graph` / `ScsError`
-  / `DEFAULT_BASE` symbols are absent (zero parser code compiled in). It adds no new
-  dependencies. Coverage is honest: any construct outside the supported grammar
-  returns a typed `ScsError` rather than mis-parsing. Both the SCS parse and the
-  reference Turtle must resolve relative IRIs against the same `base` to agree, so
-  the round-trip test passes the fixture's `BASE` (or `DEFAULT_BASE`) to both sides.
 - **Shapes-graph assembly is OPT-IN behind the `imports` cargo feature** (sq-uz0).
   With it off the `imports` module and the `resolve_shapes_graph` / `resolve_imports`
   / `ShapesGraphResolution` symbols are absent (zero assembly code compiled in; no

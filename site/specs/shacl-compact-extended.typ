@@ -936,9 +936,6 @@ This section describes the sparq repository on 29 December 2026.
   [Extended parser], [`parse_extended` in `crates/sparq-shaclc`], [covered by the tests below],
   [Strict and extended writer], [`write` in `crates/sparq-shaclc`],
     [covered by the tests below],
-  [Strict parser], [feature `scs` of `crates/sparq-shacl`],
-    [deprecated; covers only the W3C surface, with differences in detail; for example, it
-      states a negative minimum count, which SCE-MAP-12 omits],
 )
 
 The WebAssembly build of sparq uses `parse_strict` for its method `parseShaclCompact`.

@@ -28,10 +28,7 @@
 //! [`raw`].
 //!
 //! This is the compact-syntax parser the products use (#3709): `sparq-wasm`'s
-//! `Store.parseShaclCompact` calls [`parse_strict`]. The hand-rolled parser in
-//! `sparq-shacl` (feature `scs`) is deprecated. It stays for one more release
-//! and as the oracle of `tests/differential_scs.rs`, which compares the two on
-//! every fixture both accept.
+//! `Store.parseShaclCompact` calls [`parse_strict`].
 //!
 //! Both directions ship: parsing (above) and the derived
 //! **residual-consumption printer** — [`write()`] starts with the whole graph
@@ -48,8 +45,7 @@ pub mod raw;
 use oxrdf::{Literal, NamedOrBlankNode, Term, Triple};
 
 /// The default base IRI when an SCS document declares no `BASE` directive,
-/// matching the shaclc-js / W3C-corpus convention (and `sparq-shacl`'s
-/// `scs::DEFAULT_BASE`).
+/// matching the shaclc-js / W3C-corpus convention.
 pub const DEFAULT_BASE: &str = "urn:x-base:default";
 
 /// Both parsers accept 64 open brackets in a valid document. Each `{`, `(`,

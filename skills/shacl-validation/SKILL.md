@@ -199,32 +199,9 @@ the RDF-1.2 reifiers of a value's asserted triple, and `sh:uniqueLang` keys on t
 
 **SHACL Compact Syntax (SCS)** — parse it with the `sparq-shaclc` crate (`parse_strict`,
 [below](#generated-scs-parser)), then build the shapes graph with
-`sparq_shacl::graph_from_triples`.
-
-The hand-written parser in this crate *(opt-in feature `scs`)* is **deprecated**. It
-stays for one more release as a fallback (`sparq_shacl::scs::…`, re-exported at the
-crate root):
-
-```rust
-// Parse SCS text -> SHACL shapes triples (relative IRIs + the owl:Ontology subject
-// resolve against `base`; pass DEFAULT_BASE for the no-`BASE` convention;
-// it must hold only characters allowed in an IRIREF). More than 64 nested brackets is an error.
-pub fn parse_scs(text: &str, base: &str) -> Result<Vec<oxrdf::Triple>, ScsError>;
-
-// Same, then build a queryable Graph ready to feed `validate`.
-pub fn parse_scs_to_graph(text: &str, base: &str) -> Result<Graph, ScsError>;
-
-pub const DEFAULT_BASE: &str;   // "urn:x-base:default"
-pub struct ScsError { pub line: usize, pub message: String }   // typed; never a silent mis-parse
-```
-
-It emits the SAME shapes triples `validate` consumes, so an SCS document validates
-data identically to the equivalent Turtle. Covers the grammar the W3C `shacl12-cs`
-corpus exercises (32/32 fixtures round-trip graph-isomorphically): directives,
-`shape`/`shapeClass`, full path expressions, `[min..max]`, `nodeKind`, bare-IRI
-`sh:datatype`-vs-`sh:class`, `@`shape-refs (`sh:node`), `param=value`, `!` (`sh:not`),
-`|` (`sh:or`), nested `{...}` shapes (`sh:node`), and `[ ... ]` arrays (`sh:in` /
-`sh:ignoredProperties`).
+`sparq_shacl::graph_from_triples`. The hand-written parser that this crate had behind the
+feature `scs` (`parse_scs`, `parse_scs_to_graph`) was deprecated in 0.2.0 and is removed.
+The `shacl-compact-syntax` skill says how to move from it.
 
 **Shapes-graph assembly: `sh:shapesGraph` + `owl:imports`** *(opt-in feature
 `imports`, sq-uz0)* — W3C SHACL §§3.1/3.3 (shapes-graph) shapes-graph *discovery and union*, so
@@ -300,8 +277,7 @@ being a separate crate; epic sq-tonhr)* — rdf-shuttle-generated strict/extende
 parsers from one Shuttle grammar. The browser/JS surface uses the strict one for
 `Store.parseShaclCompact(text, base?)` (SCS text → the shapes graph as a Turtle
 string, behind `sparq-wasm`'s non-default `scs` feature; see the `javascript-wasm`
-skill). It replaces the deprecated `scs` feature above and is differential-tested
-against it. The `shacl-compact-syntax` skill documents the crate:
+skill). The `shacl-compact-syntax` skill documents the crate:
 
 ```rust
 use sparq_shaclc::{parse, parse_strict, parse_extended, Profile, DEFAULT_BASE};

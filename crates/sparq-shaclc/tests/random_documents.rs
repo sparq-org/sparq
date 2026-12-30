@@ -1,14 +1,30 @@
-//! Random documents, drawn from the grammar: whatever a document says can be
-//! written back.
+//! Random documents, drawn from the grammar: a recorded set states the graph it always
+//! did, and whatever a document says can be written back.
 
 mod common;
 #[path = "common/random.rs"]
 mod random;
 
-use common::{descriptions, dump};
+use common::{descriptions, dump, read_fixture, ttl_oracle};
 use oxrdf::Triple;
 use random::RandomDocument;
 use sparq_shaclc::{parse, write, Profile, DEFAULT_BASE};
+
+/// Two parsers that share no code returned this graph, see `recorded/strict.ttl`. The shapes
+/// are those of `RandomDocument` for the seeds named in the document.
+#[test]
+fn the_recorded_document_states_the_recorded_graph() {
+    let doc = read_fixture("recorded", "strict", "shaclc");
+    let expected = ttl_oracle("recorded", "strict");
+    for profile in [Profile::Strict, Profile::Extended] {
+        let graph = distinct(parse(&doc, DEFAULT_BASE, profile).expect("a valid document").0);
+        // The descriptions leave out blank nodes that no IRI leads to, the count does not.
+        assert_eq!(graph.len(), expected.len(), "{profile:?}");
+        for (got, expected) in descriptions(&graph).iter().zip(descriptions(&expected)) {
+            assert_eq!(*got, expected, "{profile:?}");
+        }
+    }
+}
 
 /// Documents drawn within the bounds of SCE-WRITE-4 must round-trip.
 #[test]

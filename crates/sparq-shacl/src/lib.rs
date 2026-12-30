@@ -36,12 +36,6 @@ pub use node_expr::NodeExpressions;
 pub mod rules;
 #[cfg(feature = "shacl-af")]
 pub mod rules12;
-// (sq-v0b8, #796) DEPRECATED SHACL Compact Syntax (SCS) PARSER (text → shapes
-// triples), superseded by the `sparq-shaclc` crate (#3709) — OPT-IN behind the
-// `scs` cargo feature so the base validation path (and the default + wasm
-// bundles) carry zero parser code when off.
-#[cfg(feature = "scs")]
-pub mod scs;
 // (sq-lsp7k.2.3) Validation results as query rows, behind `validate-service`.
 #[cfg(feature = "validate-service")]
 pub mod service;
@@ -62,11 +56,6 @@ pub use path::Path;
 pub use report::{
     ShapeDiagnostic, ValidationReport, ValidationResult, DEFAULT_CONFORMANCE_DISALLOWS,
 };
-
-// (sq-v0b8) Deprecated SHACL Compact Syntax parser public surface (feature `scs`).
-#[cfg(feature = "scs")]
-#[allow(deprecated)]
-pub use scs::{parse as parse_scs, parse_to_graph as parse_scs_to_graph, ScsError, DEFAULT_BASE};
 
 // (sq-uz0) Shapes-graph assembly public surface (feature `imports`).
 #[cfg(feature = "imports")]
