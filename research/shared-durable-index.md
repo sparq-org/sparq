@@ -858,6 +858,12 @@ must say so.
 writes. Startup runs a probe that races two creates and one stale swap, and refuses a store
 that accepts the loser. The bucket must have no lifecycle rule that expires log objects.
 
+**The log and the images hold the index in plain form.** Without stage 2 the object store holds only
+bodies, and with encryption only ciphertext. So the bucket needs the protection that the index
+volume has, such as encryption with a key of the customer. A server with encryption of bodies refuses
+this mode, because its operator expects that the object store never sees plain data. Encrypted
+segments (§10) would lift that.
+
 **Cost.** Every group waits for a remote write, so latency rises, larger groups form, and
 requests grow with groups. This is why stage 2 is a separate mode. A quorum of log receivers
 (option H, or Neon's form) would replace the object store behind the same interface.
