@@ -22,6 +22,8 @@ const LOG: &str = "log";
 const ATTEMPTS: usize = 5;
 /// How often a takeover reads one slot that neither has an object nor takes its seal.
 const SEAL_ATTEMPTS: usize = 5;
+/// The most entries in one object, so that a look back for its beginning ends.
+const MAX_ENTRIES: u64 = 1024;
 
 const ENTRIES_MAGIC: &[u8] = b"SPQSHIP1";
 const ENTRIES_HEADER: usize = 32;
@@ -158,6 +160,16 @@ impl Object {
     }
 }
 
+/// Entries from the one with this number on. They were checked when the object was read.
+fn entries_from(entries: Bytes, seq: u64) -> Option<Bytes> {
+    let mut at = 0;
+    while number(&entries, at)? != seq {
+        let len = entries.get(at + 8..at + 12)?;
+        at += u32::from_le_bytes(len.try_into().ok()?) as usize + 20;
+    }
+    Some(entries.slice(at..))
+}
+
 /// The lease, the log and the newest image beside the blobs of a server.
 #[derive(Clone, Debug)]
 pub struct SharedLog {
@@ -244,13 +256,14 @@ impl SharedLog {
     }
 
     /// Bring an index to the end of the log and end the log there, for the holder of `lease`.
-    /// `at` is where the log goes on after the index, or `None` for an index that has to be
-    /// loaded first.
+    /// `at` is the epoch of the last entry in the index and the number after it, or `None` for an
+    /// index that has to be loaded first.
     pub fn take_over(&self, lease: &Lease, at: Option<Place>) -> Takeover {
         Takeover {
             log: self.clone(),
             epoch: lease.epoch,
             at,
+            whole: false,
         }
     }
 
@@ -305,6 +318,9 @@ pub struct Takeover {
     log: SharedLog,
     epoch: u64,
     at: Option<Place>,
+    /// Whether an object begins at `at`, or will begin there. An index may end inside a group,
+    /// when its process stopped while it wrote one to its journal.
+    whole: bool,
 }
 
 impl Takeover {
@@ -317,11 +333,7 @@ impl Takeover {
         let mut attempts = 0;
         loop {
             match self.log.read(at).await? {
-                Some(Object::Entries(last, entries)) => {
-                    at.seq = last + 1;
-                    self.at = Some(at);
-                    return Ok(Step::Apply(entries));
-                }
+                Some(Object::Entries(last, entries)) => return Ok(self.apply(at, last, entries)),
                 Some(Object::Seal(next)) if next > self.epoch => return Ok(Step::Lost),
                 Some(Object::Seal(next)) => {
                     // Retention may have emptied this slot before the seal came. Then the
@@ -341,6 +353,13 @@ impl Takeover {
                         }));
                     }
                     self.at = Some(at);
+                    self.whole = true;
+                }
+                None if !self.whole => {
+                    if let Some(step) = self.finish_group(at).await? {
+                        return Ok(step);
+                    }
+                    self.whole = true;
                 }
                 None if attempts < SEAL_ATTEMPTS => {
                     attempts += 1;
@@ -356,11 +375,55 @@ impl Takeover {
         }
     }
 
+    /// No object begins where the index ends. Find the one with its last entry, and return what
+    /// the index lacks of it, if anything.
+    async fn finish_group(&mut self, at: Place) -> Result<Option<Step>, Error> {
+        let mut seen: Option<Image> = None;
+        loop {
+            let image = self.log.image().await?.ok_or(Error::NotFound)?;
+            if image.from > at {
+                return Ok(Some(self.load(image)));
+            }
+            if image.from == at {
+                return Ok(None);
+            }
+            if seen.as_ref() == Some(&image) {
+                // Nothing was deleted, and yet the log does not have what the index has.
+                return Err(Error::Damaged);
+            }
+            // Nothing from the image on is deleted, unless there is a newer one by now.
+            let first = match image.from.epoch == at.epoch {
+                true => image.from.seq,
+                false => 1,
+            };
+            for seq in (first.max(at.seq.saturating_sub(MAX_ENTRIES))..at.seq).rev() {
+                match self.log.read(Place { seq, ..at }).await? {
+                    None => {}
+                    Some(Object::Entries(last, entries)) if last >= at.seq => {
+                        let rest = entries_from(entries, at.seq).ok_or(Error::Damaged)?;
+                        return Ok(Some(self.apply(at, last, rest)));
+                    }
+                    Some(Object::Entries(last, _)) if last + 1 == at.seq => return Ok(None),
+                    Some(_) => break,
+                }
+            }
+            seen = Some(image);
+        }
+    }
+
+    fn apply(&mut self, mut at: Place, last: u64, entries: Bytes) -> Step {
+        at.seq = last + 1;
+        self.at = Some(at);
+        self.whole = true;
+        Step::Apply(entries)
+    }
+
     fn load(&mut self, image: Image) -> Step {
         if image.from.epoch > self.epoch {
             return Step::Lost;
         }
         self.at = Some(image.from);
+        self.whole = true;
         Step::Load(image)
     }
 }
@@ -381,9 +444,9 @@ impl Stream {
         self.next
     }
 
-    /// Store the next entries, with their segment header. Only when this returns `true` are they
-    /// committed. `false` means that a successor has ended the stream. Nothing else can ever be
-    /// added to it.
+    /// Store the next entries, at most 1,024, with their segment header. Only when this returns
+    /// `true` are they committed. `false` means that a successor has ended the stream. Nothing
+    /// else can ever be added to it.
     ///
     /// After an error, nobody knows. Call this again with the same bytes, or stop for good: a
     /// takeover then finds out.
@@ -391,6 +454,9 @@ impl Stream {
         let Some(Object::Entries(last, _)) = Object::parse(self.next, segment.clone()) else {
             return Err(Error::Damaged);
         };
+        if last - self.next.seq >= MAX_ENTRIES {
+            return Err(Error::Configuration);
+        }
         if self.sent.as_ref().is_some_and(|sent| *sent != segment) {
             return Err(Error::AlreadyExists);
         }

@@ -225,6 +225,14 @@ fn empty_image() -> Images {
     RefCell::new(HashMap::from([("empty".to_owned(), Vec::new())]))
 }
 
+/// The process may stop after each entry, as in a journal that was not yet synced.
+async fn extend(disk: &Disk, new: &[u64]) {
+    for value in new {
+        disk.borrow_mut().as_mut().unwrap().push(*value);
+        tokio::task::yield_now().await;
+    }
+}
+
 /// Bring the index on `disk` to the end of the log. `None` if somebody else is ahead.
 async fn take_over(
     log: &SharedLog,
@@ -240,9 +248,7 @@ async fn take_over(
                 assert_eq!(after(&index), image.from);
                 *disk.borrow_mut() = Some(index);
             }
-            Step::Apply(entries) => {
-                disk.borrow_mut().as_mut().unwrap().extend(values(&entries));
-            }
+            Step::Apply(entries) => extend(disk, &values(&entries)).await,
             Step::Begin(mut stream) => {
                 let first = [stream.next().epoch * 1000];
                 let started = write(&mut stream, disk, &first).await?;
@@ -257,7 +263,7 @@ async fn take_over(
 async fn write(stream: &mut Stream, disk: &Disk, new: &[u64]) -> Result<bool, Error> {
     let stored = stream.append(segment(stream.next(), new)).await?;
     if stored {
-        disk.borrow_mut().as_mut().unwrap().extend(new);
+        extend(disk, new).await;
     }
     Ok(stored)
 }
@@ -281,12 +287,16 @@ async fn first_writer(log: &SharedLog, disk: &Disk, images: &Images) -> (Lease, 
 }
 
 async fn next_writer(log: &SharedLog, disk: &Disk, images: &Images) -> (Lease, Stream) {
-    let seen = log.lease().await.unwrap();
-    let id = format!("p{}", seen.as_ref().map_or(1, |lease| lease.epoch + 1));
-    let lease = log.claim(seen.as_ref(), &id, "http://a").await;
-    let lease = lease.unwrap().expect("nobody else is there");
-    let stream = take_over(log, &lease, disk, images).await;
-    (lease, stream.unwrap().expect("nobody else is there"))
+    loop {
+        let seen = log.lease().await.unwrap();
+        let id = format!("p{}", seen.as_ref().map_or(1, |lease| lease.epoch + 1));
+        // Only a late claim of a process that is gone can be faster.
+        let claimed = log.claim(seen.as_ref(), &id, "http://a").await;
+        if let Some(lease) = claimed.unwrap() {
+            let stream = take_over(log, &lease, disk, images).await;
+            return (lease, stream.unwrap().expect("nobody else is there"));
+        }
+    }
 }
 
 #[tokio::test]
@@ -363,6 +373,64 @@ async fn old_objects_are_deleted_but_never_a_seal() {
 }
 
 #[tokio::test]
+async fn an_index_that_ends_inside_a_group_gets_the_rest_of_it() {
+    let store = Unreliable::new(1, 0);
+    let (log, images) = (store.log(), empty_image());
+    let (one, two) = (Disk::default(), Disk::default());
+    let (_, mut first) = first_writer(&log, &one, &images).await;
+    assert!(write(&mut first, &one, &[1001]).await.unwrap());
+    let group = [1002, 1003, 1004, 1005];
+    assert!(write(&mut first, &one, &group).await.unwrap());
+
+    // Every beginning of the log, whether a group ends there or not.
+    let mut all = one.borrow().clone().unwrap();
+    for len in 1..=6 {
+        *two.borrow_mut() = Some(all[..len].to_vec());
+        let (_, stream) = next_writer(&log, &two, &images).await;
+        let epoch = stream.next().epoch;
+        all.push(epoch * 1000);
+        assert_eq!(*two.borrow().as_ref().unwrap(), all, "from {len}");
+    }
+
+    // An image from the end of the index, and one from after it.
+    let (_, mut last) = next_writer(&log, &two, &images).await;
+    assert!(write(&mut last, &two, &[8001, 8002]).await.unwrap());
+    assert!(publish(&mut last, &two, &images, "last").await.unwrap());
+    last.forget_before(last.image().from).await.unwrap();
+    let all = two.borrow().clone().unwrap();
+    for (len, epoch) in [(all.len(), 9), (all.len() - 1, 10), (3, 11)] {
+        *one.borrow_mut() = Some(all[..len].to_vec());
+        next_writer(&log, &one, &images).await;
+        let index = one.borrow().clone().unwrap();
+        assert!(index.starts_with(&all), "{index:?} from {len}");
+        assert_eq!(index.last(), Some(&(epoch * 1000)));
+    }
+}
+
+#[tokio::test]
+async fn an_index_with_more_than_the_log_is_reported() {
+    // An object that somebody deleted, and an entry that was never stored.
+    for deleted in [false, true] {
+        let store = Unreliable::new(1, 0);
+        let (log, images, disk) = (store.log(), empty_image(), Disk::default());
+        let (_, mut writer) = first_writer(&log, &disk, &images).await;
+        assert!(write(&mut writer, &disk, &[1001, 1002]).await.unwrap());
+        if deleted {
+            let path = Path::from(format!("tenant/blobs/writer/log/{:020}/{:020}", 1, 2));
+            store.inner.delete(&path).await.unwrap();
+        } else {
+            extend(&disk, &[1003]).await;
+        }
+        let seen = log.lease().await.unwrap();
+        let lease = log.claim(seen.as_ref(), "b", "http://b").await.unwrap();
+        let next = take_over(&log, &lease.unwrap(), &disk, &images).await;
+        assert_eq!(next.err(), Some(Error::Damaged), "deleted {deleted}");
+        // Nothing was written, so the log is as it was.
+        assert_eq!(store.objects().await.len(), 3 - usize::from(deleted));
+    }
+}
+
+#[tokio::test]
 async fn one_of_two_candidates_wins() {
     let store = Unreliable::new(1, 0);
     let (log, images) = (store.log(), empty_image());
@@ -408,6 +476,9 @@ async fn an_unclear_append_can_only_be_repeated() {
     assert_eq!(log.renew(&mut lease).await, Err(Error::Backend));
     store.down.store(false, Relaxed);
     assert_eq!(log.renew(&mut lease).await, Ok(true));
+    // One object cannot be too long to look back in.
+    let long = segment(writer.next(), &[1002; 1025]);
+    assert_eq!(writer.append(long).await, Err(Error::Configuration));
     // It goes only into the slot that is next.
     let gap = segment(place(1, 5), &[1005]);
     assert_eq!(writer.append(gap).await, Err(Error::Damaged));
@@ -529,8 +600,8 @@ async fn live(
             }
             2 => drop(log.renew(&mut lease).await?),
             _ => {
-                let first = lease.epoch * 1000 + 2 * count;
-                let new = &[first, first + 1][..1 + dice.roll(2) as usize];
+                let first = lease.epoch * 1000 + 3 * count;
+                let new = &[first, first + 1, first + 2][..1 + dice.roll(3) as usize];
                 let mut stored = write(&mut stream, disk, new).await;
                 if stored == Err(Error::Backend) {
                     stored = write(&mut stream, disk, new).await;
