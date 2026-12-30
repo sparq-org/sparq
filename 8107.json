@@ -1,0 +1,14 @@
+{
+ "pr": 8107,
+ "sha": "e843cc75d2898870abcc809a16d7084a57bebfad",
+ "title": "fix(shacl): check dates, times and numbers against their exact XSD forms",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGDWXy84nzXfA8ZxeTGZSmG8",
+ "joined": "2026-12-30T23:43:54.844009+00:00",
+ "hold_from": "2026-12-30T23:43:54.844009+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
