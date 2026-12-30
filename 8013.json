@@ -1,0 +1,14 @@
+{
+ "pr": 8013,
+ "sha": "0db3c794721d52bbfd3e93b9bc2acb54da9c1a72",
+ "title": "perf(core): stop decoding a compressed block after the range ends",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
+ "joined": "2026-12-30T02:02:16.275732+00:00",
+ "hold_from": "2026-12-30T02:02:16.275732+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
