@@ -951,7 +951,10 @@ fn share_nothing(e: &CompiledExpr) -> CompiledExpr {
             $(C::$kind(a, b) => { let (a, b) = both(a, b); C::$kind(a, b) })*
             C::Not(a) => C::Not(Box::new(share_nothing(a))),
             C::UnaryMinus(a) => C::UnaryMinus(Box::new(share_nothing(a))),
-            C::In(a, list) => C::In(Box::new(share_nothing(a)), list.iter().map(share_nothing).collect()),
+            C::In(a, list) => {
+                let items = list.iter().map(share_nothing).collect();
+                C::In(Box::new(share_nothing(a)), Box::new(crate::exec::constant_list::ConstantList::new(items, 0)))
+            }
             C::FunctionCall(f, list) => C::FunctionCall(f.clone(), list.iter().map(share_nothing).collect()),
             _ => e.clone(),
         } };
