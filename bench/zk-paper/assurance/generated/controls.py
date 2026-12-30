@@ -13,7 +13,7 @@ def variants(text):
     assert d["counts"] == [1] and d["t0"]["len"] == 1 and d["t1"]["len"] == 1
     for var, assertion in (
         ("target_0", "scan completeness or capacity"),
-        ("source_0", "scan first payload"),
+        ("source_0", "scan extra binding"),
     ):
         line = next(s for s in text.splitlines() if s.startswith(var + " = "))
         assert d[var] == [0] * 4

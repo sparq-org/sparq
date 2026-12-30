@@ -71,7 +71,7 @@ def pair(op, i, seed):
         elif i < 4:
             bad, reason = (
                 call(target, [4, source[1], 0, 0], table(out)),
-                "scan first payload",
+                "scan extra binding",
             )
         elif i == 4:
             bad, reason = (
