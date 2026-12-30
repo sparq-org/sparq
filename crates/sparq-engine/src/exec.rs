@@ -707,6 +707,10 @@ use self::worker::WorkerState;
 
 mod aggregation;
 pub(crate) use self::aggregation::*;
+#[cfg(not(target_arch = "wasm32"))]
+mod integers;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod integers_tests;
 #[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
 mod id_groups;
 /// Whether the differentials of this crate walk every combination of their axes.

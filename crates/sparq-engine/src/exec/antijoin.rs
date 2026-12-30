@@ -978,7 +978,17 @@ pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bind
     let compiled = &scalar_program::compile(graph, &tree, b.rows.len());
     #[cfg(not(feature = "scalar-program"))]
     let compiled = &tree;
-    let resolve = |local: &LocalVocab, row: &Row| -> Result<_, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let known = integers::ids(&tree, &b.rows, cost)?;
+    #[cfg(target_arch = "wasm32")]
+    let known: Vec<Id> = Vec::new();
+    let all_known = !known.is_empty() && !known.contains(&NO_ID);
+    let resolve = |local: &LocalVocab, i: usize, row: &Row| -> Result<_, String> {
+        if let Some(&id) = known.get(i).filter(|&&id| id != NO_ID) {
+            return Ok(Ok(id));
+        }
+        budget::check_rows(cost)?;
+        let _row = RowIndex::enter(i);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(id) = borrowed::resolve(graph, local, row, &tree) {
             return Ok(id);
@@ -987,9 +997,9 @@ pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bind
         Ok(value_to_id_readonly(graph, local, &v))
     };
     budget::check(0)?;
-    let mut col: Vec<Id> = Vec::with_capacity(b.rows.len());
+    let mut col: Vec<Id> = Vec::with_capacity(if all_known { 0 } else { b.rows.len() });
     #[cfg(feature = "parallel")]
-    let parallel = b.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active();
+    let parallel = !all_known && b.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active();
     #[cfg(not(feature = "parallel"))]
     let parallel = false;
     // Interning needs the vocabulary alone, so a PARALLEL pass (T1.0b) evaluates the expression
@@ -1012,11 +1022,7 @@ pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bind
             let resolved = rows
                 .par_iter()
                 .enumerate()
-                .map_init(|| state.enter(), |_, (i, row)| {
-                    budget::check_rows(cost)?;
-                    let _row = RowIndex::enter(batch * batch_rows + i);
-                    hold_new(lv, resolve(lv, row)?)
-                })
+                .map_init(|| state.enter(), |_, (i, row)| hold_new(lv, resolve(lv, batch * batch_rows + i, row)?))
                 .collect::<Result<Vec<_>, String>>();
             let resolved = state.finish(resolved)?;
             // Interning moves the held terms into the vocabulary, which counts them itself.
@@ -1033,13 +1039,14 @@ pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bind
             local.strings.check_held()?;
         }
     }
-    if !parallel {
+    if !parallel && !all_known {
         for (i, row) in b.rows.iter().enumerate() {
-            budget::check_rows(cost)?;
-            let _row = RowIndex::enter(i);
-            col.push(resolve(local, row)?.unwrap_or_else(|term| local.intern(term)));
+            col.push(resolve(local, i, row)?.unwrap_or_else(|term| local.intern(term)));
             local.strings.check_held()?;
         }
+    }
+    if all_known {
+        col = known;
     }
     b.vars.push(var.clone());
     for (row, id) in b.rows.iter_mut().zip(col) {
