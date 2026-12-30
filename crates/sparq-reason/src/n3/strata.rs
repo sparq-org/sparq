@@ -232,27 +232,45 @@ pub(super) struct Reads<'a>(FxHashSet<Pred<'a>>);
 impl<'a> Reads<'a> {
     /// `None` when the premise can read any predicate.
     pub(super) fn of(premise: &'a [[Term; 3]], backward: &'a [Rule]) -> Option<Self> {
+        Self::outside(premise, &[], backward)
+    }
+
+    /// As [`Self::of`], without the facts that the atoms `joins` of the premise match
+    /// themselves. What a backward rule reads to prove one of these atoms is in it.
+    pub(super) fn outside(
+        premise: &'a [[Term; 3]],
+        joins: &[usize],
+        backward: &'a [Rule],
+    ) -> Option<Self> {
         let mut reads = FxHashSet::default();
         let mut proved = vec![false; backward.len()];
-        let mut premises = vec![premise];
-        while let Some(atoms) = premises.pop() {
+        let mut premises = vec![(premise, joins)];
+        while let Some((atoms, joins)) = premises.pop() {
             if has_supplied_clause(atoms) {
                 return None;
             }
-            let mut deps = Vec::new();
-            premise_deps(atoms, false, &mut deps);
-            for (p, _) in deps {
-                if p == Pred::Unknown {
-                    return None;
-                }
-                if !reads.insert(p) {
+            let mut wanted = Vec::new();
+            for (at, atom) in atoms.iter().enumerate() {
+                if joins.contains(&at) {
+                    wanted.push(atom_pred(atom));
                     continue;
                 }
-                for (rule, proved) in backward.iter().zip(&mut proved) {
-                    if !*proved && produces(rule).into_iter().any(|c| overlaps(c, p)) {
-                        *proved = true;
-                        premises.push(&rule.premise);
+                let mut deps = Vec::new();
+                premise_deps(std::slice::from_ref(atom), false, &mut deps);
+                for (p, _) in deps {
+                    if p == Pred::Unknown {
+                        return None;
                     }
+                    if reads.insert(p) {
+                        wanted.push(p);
+                    }
+                }
+            }
+            for (rule, proved) in backward.iter().zip(&mut proved) {
+                let concludes = |&p: &Pred| produces(rule).into_iter().any(|c| overlaps(c, p));
+                if !*proved && wanted.iter().any(concludes) {
+                    *proved = true;
+                    premises.push((&rule.premise, &[]));
                 }
             }
         }

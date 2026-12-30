@@ -108,6 +108,7 @@ pub(crate) mod kernel;
 mod any_predicate;
 mod join_order;
 mod model;
+mod new_facts;
 pub mod parser;
 // [OPUS-5] sq-xqchl.2 (GH #3143) — the crate's single N3 writer (terms, statements, and
 // whole rules). Rule serialization is what lets a caller emit EYE's "closure PLUS rules"
@@ -476,6 +477,14 @@ mod fact_set {
             self.0.get(&key as &dyn Terms).map(HashedFact::row)
         }
 
+        /// Where the scan of [`Self::iter`] meets this fact. The table keeps its rows in one
+        /// block and scans it from the end.
+        pub(super) fn slot(&self, row: [&Term; 3]) -> Option<usize> {
+            let key = ProjectedFact::projected(row);
+            let fact = self.0.get(&key as &dyn Terms)?;
+            Some(usize::MAX - std::ptr::from_ref(fact).addr())
+        }
+
         /// The stored rows among `rows` in the order of [`Self::iter`]. Each comes with its
         /// [`HashedFact::hash`].
         pub(super) fn in_scan_order(
@@ -485,7 +494,7 @@ mod fact_set {
             let mut stored: Vec<_> = rows
                 .filter_map(|(hash, row)| self.0.get(&HashedFact { hash, row }))
                 .collect();
-            // The table keeps its rows in one block and scans it from the end.
+            // The order of [`Self::slot`].
             stored.sort_unstable_by_key(|fact| std::cmp::Reverse(std::ptr::from_ref(*fact)));
             stored.into_iter().map(HashedFact::row).collect()
         }
@@ -4151,6 +4160,17 @@ fn run_closure_in(
             needs_full.then(|| strata::Reads::of(&r.premise, &backward_rules)).flatten()
         })
         .collect();
+    // Such a rule can start from the new facts of a round that changed only its joins.
+    let from_new_facts: Vec<Option<new_facts::NewFacts>> = rules
+        .iter()
+        .zip(&rule_meta)
+        .zip(&premise_meta)
+        .map(|((r, (joins, needs_full)), universals)| {
+            (*needs_full && universals.is_none())
+                .then(|| new_facts::NewFacts::of(r, joins, &backward_rules))
+                .flatten()
+        })
+        .collect();
 
     // Conclusion EXISTENTIALS: blank labels in each rule's conclusion (fresh
     // instance per firing), and the conclusion's variables (the firing key —
@@ -4368,14 +4388,13 @@ fn run_closure_in(
             };
             let delta_seeds = DeltaSeeds::new(&delta);
             let changed = OnceCell::new();
+            let changed =
+                || changed.get_or_init(|| strata::Changed::of(delta.iter().map(|f| &**f)));
+            // After a cut every negation must reach [`negation_gate`] again.
+            let by_delta = || !naive_round && truncated.get().is_none();
             let unchanged = |ri: usize| {
-                // After a cut every negation must reach [`negation_gate`] again.
-                !naive_round
-                    && truncated.get().is_none()
-                    && full_reads[ri].as_ref().is_some_and(|reads| {
-                        let facts = || delta.iter().map(|f| &**f);
-                        !changed.get_or_init(|| strata::Changed::of(facts())).touches(reads)
-                    })
+                by_delta()
+                    && full_reads[ri].as_ref().is_some_and(|reads| !changed().touches(reads))
             };
             let mut new_delta = RoundDelta::default();
             for (ri, rule) in rules.iter().enumerate() {
@@ -4530,7 +4549,15 @@ fn run_closure_in(
                     // A naive round, or a rule that reads the store outside its joins
                     // (every round): full evaluation, with no delta seeding. A constant
                     // rule (no join) fires only in naive rounds.
-                    if naive_round || *needs_full {
+                    let from_new = from_new_facts[ri]
+                        .as_ref()
+                        .filter(|rule| by_delta() && !rule.touched_by(changed()))
+                        .and_then(|rule| {
+                            rule.rows(ri, &mut premises[ri], &facts, &delta_seeds, &bw)
+                        });
+                    if let Some(rows) = from_new {
+                        rows
+                    } else if naive_round || *needs_full {
                         match bw.root_path(ri) {
                             Some(root) => {
                                 match_premise(&mut premises[ri], &facts, JoinMode::All, &bw, root)
