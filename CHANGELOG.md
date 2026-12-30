@@ -227,6 +227,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-server:** the data file of the command line keeps its named graphs (N-Quads, TriG,
+  JSON-LD). They were merged into the default graph, so `GRAPH` found nothing. A query that
+  relied on the merged graph now needs `GRAPH ?g { … }`.
 - **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
   keys. Before, a limit was checked only after the whole group had been expanded, so a
   short query over one very common value could use far more memory than its limit allows.
