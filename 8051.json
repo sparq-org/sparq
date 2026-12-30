@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
+ "note": "waiting for docs-quality to finish",
  "side_check_ok": "",
  "state": "waiting"
 }
