@@ -1,0 +1,14 @@
+{
+ "pr": 8028,
+ "sha": "a83a129da80f6d9dac0e92f74a349977deaca2c0",
+ "title": "fix(engine): answer LIMIT and ASK over a triple term with variables",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
+ "joined": "2026-12-30T04:25:45.590768+00:00",
+ "hold_from": "2026-12-30T04:25:45.590768+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
