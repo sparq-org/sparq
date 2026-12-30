@@ -9,7 +9,7 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "NOT MERGED #8026: main is broken, waiting for main is not broken: a test for version 0.2.0 needs a fix first, wait for it",
+ "note": "waits for #7981, which is before it: both change crates/sparq-reason-dl/",
  "side_check_ok": "",
  "state": "waiting",
  "requested": [
