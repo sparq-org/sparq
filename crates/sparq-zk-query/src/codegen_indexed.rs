@@ -3,13 +3,7 @@
 use super::*;
 use crate::indexed::{depth, Access};
 
-pub(super) fn declare(
-    source: &mut String,
-    plan: &Plan,
-    access: &Access,
-    c: usize,
-    n: u32,
-) {
+pub(super) fn declare(source: &mut String, plan: &Plan, access: &Access, c: usize, n: u32) {
     let run = access.run.unwrap();
     let limits = plan.opening_profile().limits();
     writeln!(source, "    header_{c}: core::indexed::Header,").unwrap();
