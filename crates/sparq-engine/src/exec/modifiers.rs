@@ -850,7 +850,8 @@ pub(super) fn order_bindings(
             let descending = |e: &OrderExpression| matches!(e, OrderExpression::Desc(_));
             let compiled: Vec<_> =
                 exprs.iter().zip(&r.exprs).map(|(o, e)| (descending(o), compile_expr(e, &r.rows, local))).collect();
-            order_compiled(graph, local, &mut r.rows, &compiled, row_budget)?;
+            let cost = budget::rows_for_expressions(&r.exprs);
+            order_compiled(graph, local, &mut r.rows, &compiled, cost, row_budget)?;
             b.rows = r.rows.rows;
             for row in &mut b.rows {
                 row.truncate(b.vars.len());
