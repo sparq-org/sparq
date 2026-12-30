@@ -421,6 +421,7 @@ impl<S: Read + Write> fmt::Debug for NatsSink<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NatsSink")
             .field("pending", &self.pending)
+            .field("failed", &self.failed)
             .finish_non_exhaustive()
     }
 }
@@ -1580,7 +1581,9 @@ mod tests {
         for first_reply in [None, Some("-ERR 'Permissions Violation'\r\n")] {
             let mut sink = flaky_sink(&[first_reply, Some("PONG\r\n")]);
             sink.deliver(&message("{}")).expect("publish");
+            assert_eq!(format!("{sink:?}"), "NatsSink { pending: 1, failed: false, .. }");
             sink.flush().expect_err("no answer");
+            assert_eq!(format!("{sink:?}"), "NatsSink { pending: 1, failed: true, .. }");
             let sent = sink.stream().writes.len();
             sink.deliver(&message("{}")).expect_err("the connection is unusable");
             sink.flush().expect_err("and stays so");
