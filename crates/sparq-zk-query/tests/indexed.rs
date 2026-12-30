@@ -116,6 +116,22 @@ fn exact_runs_and_positive_only_admission() {
         .is_err());
 }
 
+#[test]
+fn only_ranges_that_fix_or_bound_an_object_check_its_key() {
+    let checks = |query, presence| {
+        lower(query, B)
+            .unwrap()
+            .with_opening_profile(profile(1, presence))
+            .ranges_check_object_keys()
+    };
+    for query in [RANGE, WIDE, EXACT, ASK] {
+        assert!(checks(query, false), "{query}");
+        assert!(!checks(query, true), "{query}");
+        assert!(!lower(query, B).unwrap().ranges_check_object_keys());
+    }
+    assert!(!checks("SELECT ?s ?o WHERE { ?s <urn:p> ?o }", false));
+}
+
 /// One TOML assignment, as the witness renderer emits it.
 fn assignment<'a>(toml: &'a str, name: &str) -> &'a str {
     let prefix = format!("{name} = ");
