@@ -2142,6 +2142,37 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    /// The limits are exact: a log that just fits its budget is left alone, a segment goes in
+    /// the nanosecond in which its newest record reaches the age, and the report counts what went.
+    #[test]
+    fn retention_limits_are_exact() {
+        let tmp = scratch("limits");
+        let _ = fs::remove_dir_all(&tmp);
+        let (mut log, _ring, _last) = one_record_segments(&tmp, 4);
+        let len = |seq| fs::metadata(segment_path(&tmp, seq)).expect("meta").len();
+        let (first, second) = (len(0), len(1));
+        let size = |bytes| RetentionPolicy { max_total_bytes: Some(bytes), ..Default::default() };
+        let report = |segments_dropped, bytes_dropped, first_retained_seq| RetentionReport {
+            segments_dropped,
+            bytes_dropped,
+            first_retained_seq,
+        };
+
+        let total = first + second + len(2) + len(3);
+        assert_eq!(log.apply_retention(&size(total)).expect("fits"), report(0, 0, 0));
+        let budget = total - first - second;
+        let dropped = report(2, first + second, 2);
+        assert_eq!(log.apply_retention(&size(budget)).expect("size"), dropped);
+
+        let age = RetentionPolicy { max_age: Some(Duration::from_nanos(50)), ..Default::default() };
+        let written = log.poll(2).expect("poll")[0].timestamp_unix_nanos;
+        let third = len(2);
+        assert_eq!(log.apply_retention_at(&age, written + 49).expect("age"), report(0, 0, 2));
+        assert_eq!(log.apply_retention_at(&age, written + 50).expect("age"), report(1, third, 3));
+        assert_eq!(log.first_seq(), 3);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     /// Age pressure via the deterministic `apply_retention_at`: with `now` before every
     /// record's cutoff nothing is dropped; with `now` far in the future every non-active
     /// segment is dropped. A flipped age comparison turns the first phase red (everything
