@@ -162,12 +162,8 @@
 //! 1. `ImportError::ImportDirective` — any `Import` element (remote imports: fail-closed).
 //! 2. `ImportError::NonCoreElement { element, reason }` — non-Core dialect elements:
 //!    `Naf`, `Assert`, `Retract`, `Modify`, `Neg`, `NAF`, and PRD constructs.
-//! 3. `ImportError::UnknownExternal { iri }` — `External` calls with IRIs not in the
-//!    supported DTB builtin set. Includes deferred DTB builtins:
-//!    `pred:matches` (XSD-regex vs Rust-regex dialect gap), `func:numeric-integer-divide`
-//!    (truncation vs floor division), `func:numeric-mod` (dividend-sign vs divisor-sign),
-//!    guard predicates, list utilities (`func:get`, …), date/time builtins, and
-//!    `func:substring*` / `func:string-join` / `func:compare`.
+//! 3. `ImportError::UnknownExternal { iri }` — `External` calls with IRIs that RIF-DTB
+//!    does not define ([`Builtin::from_iri`]).
 //! 4. `ImportError::NamedArgUniterm { name }` — named-argument uniterms (not in Core).
 //! 5. `ImportError::UnrecognizedElement { tag }` — XML elements not in the supported grammar.
 //! 6. `ImportError::MalformedXml(String)` — quick-xml parse errors or malformed structure.
@@ -650,90 +646,9 @@ fn check_non_core(tag: &str) -> Result<(), ImportError> {
 // Builtin IRI mapping
 // ---------------------------------------------------------------------------
 
-const FUNC: &str = "http://www.w3.org/2007/rif-builtin-function#";
-const PRED: &str = "http://www.w3.org/2007/rif-builtin-predicate#";
-
 /// Map a DTB builtin IRI to a `Builtin` variant, or return `ImportError::UnknownExternal`.
 fn iri_to_builtin(iri: &str) -> Result<Builtin, ImportError> {
-    // Numeric functions
-    if iri == concat_strs(FUNC, "numeric-add") {
-        return Ok(Builtin::NumericAdd);
-    }
-    if iri == concat_strs(FUNC, "numeric-subtract") {
-        return Ok(Builtin::NumericSubtract);
-    }
-    if iri == concat_strs(FUNC, "numeric-multiply") {
-        return Ok(Builtin::NumericMultiply);
-    }
-    if iri == concat_strs(FUNC, "numeric-divide") {
-        return Ok(Builtin::NumericDivide);
-    }
-    // String functions
-    if iri == concat_strs(FUNC, "upper-case") {
-        return Ok(Builtin::StringUpperCase);
-    }
-    if iri == concat_strs(FUNC, "lower-case") {
-        return Ok(Builtin::StringLowerCase);
-    }
-    if iri == concat_strs(FUNC, "encode-for-uri") {
-        return Ok(Builtin::StringEncodeForUri);
-    }
-    if iri == concat_strs(FUNC, "concat") {
-        return Ok(Builtin::StringConcat);
-    }
-    if iri == concat_strs(FUNC, "string-length") {
-        return Ok(Builtin::StringLength);
-    }
-    // List functions
-    if iri == concat_strs(FUNC, "concatenate") {
-        return Ok(Builtin::ListConcatenate);
-    }
-    // Fix-4: func:count (list-member count) → Builtin::ListLength.
-    // The downstream lowering (list:length) IS implemented; the importer was wrongly
-    // rejecting this IRI as UnknownExternal (Opus adversarial-verify finding).
-    if iri == concat_strs(FUNC, "count") {
-        return Ok(Builtin::ListLength);
-    }
-    // Numeric predicates
-    if iri == concat_strs(PRED, "numeric-equal") {
-        return Ok(Builtin::NumericEqual);
-    }
-    if iri == concat_strs(PRED, "numeric-not-equal") {
-        return Ok(Builtin::NumericNotEqual);
-    }
-    if iri == concat_strs(PRED, "numeric-less-than") {
-        return Ok(Builtin::NumericLessThan);
-    }
-    if iri == concat_strs(PRED, "numeric-greater-than") {
-        return Ok(Builtin::NumericGreaterThan);
-    }
-    if iri == concat_strs(PRED, "numeric-not-less-than") {
-        return Ok(Builtin::NumericNotLessThan);
-    }
-    if iri == concat_strs(PRED, "numeric-not-greater-than") {
-        return Ok(Builtin::NumericNotGreaterThan);
-    }
-    // String predicates
-    if iri == concat_strs(PRED, "contains") {
-        return Ok(Builtin::StringContains);
-    }
-    if iri == concat_strs(PRED, "starts-with") {
-        return Ok(Builtin::StringStartsWith);
-    }
-    if iri == concat_strs(PRED, "ends-with") {
-        return Ok(Builtin::StringEndsWith);
-    }
-    // List predicates
-    if iri == concat_strs(PRED, "list-contains") {
-        return Ok(Builtin::ListContains);
-    }
-    // Deferred / unknown → fail closed
-    Err(ImportError::UnknownExternal { iri: iri.to_string() })
-}
-
-/// Const-friendly string concatenation for use in match arms.
-fn concat_strs(a: &str, b: &str) -> String {
-    format!("{}{}", a, b)
+    Builtin::from_iri(iri).ok_or_else(|| ImportError::UnknownExternal { iri: iri.to_string() })
 }
 
 // ---------------------------------------------------------------------------
@@ -2386,7 +2301,7 @@ mod tests {
                   <formula>
                     <External>
                       <content><Atom>
-                        <op><Const type="http://www.w3.org/2007/rif#iri">http://www.w3.org/2007/rif-builtin-predicate#matches</Const></op>
+                        <op><Const type="http://www.w3.org/2007/rif#iri">http://www.w3.org/2007/rif-builtin-predicate#resembles</Const></op>
                         <args><Var>y</Var><Const type="http://www.w3.org/2001/XMLSchema#string">.*</Const></args>
                       </Atom></content>
                     </External>

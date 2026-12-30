@@ -45,6 +45,8 @@ use trace::Trace;
 #[cfg(feature = "quoted-triples")]
 mod reify;
 // RIF-Core shares the rules kernel and N3 builtin implementations.
+#[cfg(feature = "rif-builtins")]
+pub mod rif_dtb;
 #[cfg(feature = "rif-core")]
 pub mod rif;
 // sq-pbz04.5.3 — OPT-IN RIF/XML importer: parse the W3C RIF-Core
@@ -54,7 +56,7 @@ pub mod rif;
 #[cfg(feature = "rif-xml")]
 pub mod rif_xml;
 // The derived-integer XSD facet table shared by `rif` and `dtype` (issue #5337).
-#[cfg(any(feature = "rif-core", feature = "d-entail"))]
+#[cfg(any(feature = "rif-builtins", feature = "d-entail"))]
 mod xsd_facets;
 #[cfg(feature = "d-entail")]
 pub use dtype::{d_value_eq, d_value_key, materialize_d, DValue, Recognized};

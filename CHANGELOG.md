@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **All built-ins of RIF-DTB** in `sparq-reason`, for RIF-Core rules and, with the new
+  feature `rif-builtins`, as predicates of N3 rules: numbers, booleans, strings with XPath
+  regular expressions, dates, times and durations, lists, language-tagged text, guards and
+  casts. Arguments are typed, so a string is no longer read as a number in RIF rules, and
+  results join with facts by value.
+
+### Changed
+
+- **BREAKING** `rif::Builtin` is now `rif_dtb::Builtin`: it has a variant for every
+  built-in and is `#[non_exhaustive]`, and `inputs()` replaces `arity()`. The closure of a
+  RIF document writes each literal in one form for its value, a whole decimal as `xsd:integer`.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

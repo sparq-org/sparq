@@ -52,9 +52,13 @@ profile = []
 # (facet validation is dtype-resident by design, per the design record §4 seam
 # decision) — see the module doc for the byte-identical-behaviour ledger.
 d-entail = ["sparq-substrate/numeric"]
+# The datatypes and built-ins of RIF-DTB as N3 predicates, under their own IRIs
+# (`func:numeric-add`, `pred:matches`, `xsd:integer` as a cast), as EYE has them.
+# Off, these IRIs are ordinary data.
+rif-builtins = []
 # RIF-Core validates Horn rules and runs them on the shared id-level kernel.
 # N3 supplies builtin evaluation and transitive paths without enabling compiled N3.
-rif-core = ["sparq-substrate/rows", "sparq-substrate/join"]
+rif-core = ["rif-builtins", "sparq-substrate/rows", "sparq-substrate/join"]
 # sq-pbz04.5.3 — OPT-IN RIF/XML importer: parse the W3C RIF-Core XML
 # presentation syntax into `rif::Document` with Or-split / Exists-flatten desugaring
 # and a fail-closed taxonomy (ImportDirective / NonCoreElement / UnknownExternal /

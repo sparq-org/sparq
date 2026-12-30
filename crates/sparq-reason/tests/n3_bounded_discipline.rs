@@ -44,6 +44,7 @@ const EVALUATORS: &[&str] = &[
     "src/n3/kernel.rs",
     "src/n3/strata.rs",
     "src/n3/parser.rs",
+    "src/n3/rif.rs",
     "src/n3/model.rs",
     "src/n3/serialize.rs",
     "src/incremental.rs",

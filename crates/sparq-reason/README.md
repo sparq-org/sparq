@@ -50,16 +50,16 @@ let g = Graph::from_parts(dict, triples);
   decimal arithmetic. A premise-local `@forAll` requires an independent universal from
   the current document or closure. Inline `log:conclusion` and `log:supports` apply outer
   bindings before closing the formula. Enclosing universals stay fixed during that run.
-  A formula supplied by a variable keeps its stored terms.
-  Quantified implications match only asserted rules, including those with an empty premise.
+  A formula supplied by a variable keeps its stored terms. Quantified implications match only
+  asserted rules, including those with an empty premise.
   Use `reason_n3_terms` for universal facts, `reason_n3_query` for projections and
   `reason_n3_pass_all` for closure plus rules. See the [inference guide](../../skills/inference/SKILL.md)
   for containment, proof trees and `ClosureLimits`.
 - **[RIF-Core](https://www.w3.org/TR/rif-core/)** (opt-in `rif-core`) — `rif::Document::closure`
-  validates range restriction and runs Horn rules on the shared id-level rules kernel.
-  Body equality resolves by substitution and numeric value comparison. Builtins use
-  the N3 term evaluator. The term chainer handles list-valued facts, structural
-  matching and documents with transitivity rules. `to_n3_source()` remains available for export.
+  validates range restriction and runs Horn rules on the shared id-level rules kernel, with
+  body equality by substitution and numeric value comparison and lists as terms.
+- **[RIF-DTB](https://www.w3.org/TR/rif-dtb/) builtins** (opt-in `rif-builtins`, part of `rif-core`)
+  — its functions, predicates, guards and casts in RIF and as N3 predicates. See `rif_dtb`.
 - **Incremental maintenance** — `MaterializedGraph` (and `MaterializedN3Graph` for stratified
   N3 rules, negation included) follows inserts/deletes; cost scales with the change.
 - **Stratified Datalog** (opt-in `datalog`) — a small native rule dialect (RDFox-parity
