@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 
 /** Use the same wasm-pack release files the web build copies into public/wasm. */
-export async function wasm<T>(name: "core" | "policy" | "prov" | "fedclient"): Promise<T> {
+export async function wasm<T>(name: "core" | "policy" | "prov" | "fedclient" | "reason"): Promise<T> {
   const path = name === "core"
     ? "js/wasm/sparq_wasm"
     : `crates/sparq-${name}-wasm/pkg/sparq_${name}_wasm`;

@@ -247,6 +247,32 @@ export function entailedFactsFromClosure(
   return { keys, facts };
 }
 
+/** The part of the reasoning bundle that {@link n3Closure} uses. */
+export interface N3Reasoner {
+  /** Every ground fact: the stated ones and the derived ones. */
+  reasonN3(n3: string): string;
+  /** Only the derived ones. */
+  reasonN3New(n3: string): string;
+}
+
+/**
+ * The closure of `base` (N-Triples) under the rule documents, and the facts that the rules
+ * derived. A fact that a rule document states next to its rules is in the closure, but it is
+ * not derived. Asking `reasonN3New` about the whole data would run the rules a second time, so
+ * it is asked only about the rule documents, which are small.
+ */
+export function n3Closure(
+  reasoner: N3Reasoner, rules: string, base: string,
+): EntailedFacts & { closure: string } {
+  const all = reasoner.reasonN3(`${rules}\n${base}`);
+  const stated = tripleKeysOfNTriples(base);
+  const derived = tripleKeysOfNTriples(reasoner.reasonN3New(rules));
+  for (const key of tripleKeysOfNTriples(reasoner.reasonN3(rules))) {
+    if (!derived.has(key)) stated.add(key);
+  }
+  return { closure: `${base}\n${all}`, ...entailedFactsFromClosure(all, stated) };
+}
+
 /**
  * The ENTAILED triple keys: every key of `closureText` that is not a key of `baseKeys`
  * (set difference — `closureText` is the reasoner's base+entailed output; what remains is

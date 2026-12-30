@@ -31,8 +31,13 @@ export interface WasmReasoner {
   entailed(data: string, format: string, profile: string): string;
   /** `{"profile","baseTriples","closureTriples","entailed"}` JSON — counts only. */
   materializeStats(data: string, format: string, profile: string): string;
-  /** N3 rule reasoning (`{ … } => { … }` + facts) -> entailed ground triples as N-Triples. */
+  /**
+   * N3 rule reasoning (`{ … } => { … }` + facts) -> every ground triple as N-Triples: the facts
+   * of the document and what the rules derive from them.
+   */
   reasonN3(n3: string): string;
+  /** As {@link reasonN3}, without the facts that the document states. */
+  reasonN3New(n3: string): string;
   /**
    * [FABLE-5] sq-ixc3.20 — ONE derivation of the triple `(s, p, o)` from the asserted base
    * of `data` under `profile` (`"rdfs"` | `"owl-rl"`), as `sparq-reason`'s proof-tree JSON —

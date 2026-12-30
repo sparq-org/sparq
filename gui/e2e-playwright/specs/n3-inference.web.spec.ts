@@ -270,6 +270,32 @@ test.describe("n3-inference", () => {
     await runAsk(page, ASK_DERIVED, "false");
   });
 
+  test("only what the rules derive is shown as inferred, not what somebody stated", async ({ page }) => {
+    await importPasteReplace(page, DATA_X_A);
+    const panel = await selectN3(page);
+    await authorRule(page, "rule-and-fact", `${RULE_A_TO_B} ex:y a ex:A .`);
+    await expect(panel.locator('[data-inference-status="ready"]')).toBeVisible();
+
+    const list = panel.locator("[data-entailed-facts-browser]");
+    await expect(list.locator("[data-entailed-fact]")).toHaveCount(2);
+    for (const subject of ["x", "y"]) {
+      await expect(list.locator("[data-entailed-fact] code").filter({
+        hasText: `<http://example.org/${subject}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/B> .`,
+      })).toHaveCount(1);
+    }
+    for (const [label, count] of [["Asserted", "2"], ["After reasoning", "4"], ["Entailed", "2"]]) {
+      await expect(panel.locator("[data-inference-stats]").getByText(label, { exact: true }).locator(".."))
+        .toHaveText(count + label);
+    }
+
+    await page.locator('[data-tool="query"]').click();
+    await fillReactTextarea(page, "#repl-query", "SELECT ?s ?p ?o WHERE { ?s ?p ?o }");
+    await page.getByRole("button", { name: "Run query" }).click();
+    const inferred = page.locator("[data-inferred-row]");
+    await expect(inferred).toHaveCount(2);
+    for (const row of await inferred.all()) await expect(row).toContainText("<http://example.org/B>");
+  });
+
   test("(b) BULK upload: two .n3 files in one action, each listed with a toggle", async ({
     page,
   }) => {

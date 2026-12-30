@@ -69,6 +69,7 @@ import { FORM_DRAFT_GRAPH_PREFIX, isFormDraftGraph } from "@/lib/form-draft";
 // of this file so the click-to-explain path and the snapshot writer share ONE writer).
 import {
   entailedFactsFromClosure,
+  n3Closure,
   termToNT,
   tripleKeysOfNTriples,
   type InferredFact,
@@ -168,9 +169,9 @@ export type RunMode = "run" | "explain" | "analyze";
 /**
  * [OPUS-4.8] sq-tp1m (#757) — counts describing what the active inference regime ADDED over the
  * live store. `baseTriples` is the distinct asserted triples the reasoner saw (named graphs are
- * folded into the default graph by the forward-chainer); `closureTriples` the size of the
- * materialised closure (base + entailed); `entailed` the delta reasoning produced. Real measured
- * counts from the engine's reasoner + store, never fabricated.
+ * folded into the default graph by the forward-chainer, and N3 rule documents can state facts);
+ * `closureTriples` the size of the materialised closure (base + entailed); `entailed` the delta
+ * reasoning produced.
  */
 export interface ReasoningInfo {
   mode: Exclude<WorkspaceInferenceMode, "off">;
@@ -667,35 +668,20 @@ function snapshotBytes(store: WasmStore): number {
 }
 
 /**
- * [OPUS-4.8] sq-tp1m (#757) — measure what the active inference regime added: the distinct
- * asserted triples the reasoner saw (`base`, folded to the default graph exactly as the
- * forward-chainer folds named graphs), the closure size (`reasoned`, default-graph N-Triples),
- * and the entailed delta. All three are REAL counts queried from the two live stores — never a
- * fabricated figure. A count over an empty store can throw; treat that as zero.
+ * What the active inference regime added: the size of the closure, the facts in it that were
+ * derived, and the rest, which somebody stated in the store or in a rule document. The derived
+ * facts are those that the Inference tool lists, so the counts and the list always agree.
  */
 function computeReasoningInfo(
-  base: WasmStore,
-  reasoned: WasmStore,
-  mode: Exclude<WorkspaceInferenceMode, "off">,
+  reasoned: WasmStore, entailed: number, mode: Exclude<WorkspaceInferenceMode, "off">,
 ): ReasoningInfo {
-  let baseTriples = 0;
-  try {
-    // Distinct s/p/o across the default graph AND every named graph — the reasoner folds named
-    // graphs into the default graph, so this is the base-triple count it actually reasoned over.
-    baseTriples = base.count(
-      "SELECT DISTINCT ?s ?p ?o WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }",
-    );
-  } catch {
-    /* empty store */
-  }
   let closureTriples = 0;
   try {
     closureTriples = reasoned.count("SELECT * WHERE { ?s ?p ?o }");
   } catch {
-    /* empty closure */
+    /* A count over an empty store can throw. */
   }
-  const entailed = Math.max(0, closureTriples - baseTriples);
-  return { mode, baseTriples, closureTriples, entailed };
+  return { mode, baseTriples: closureTriples - entailed, closureTriples, entailed };
 }
 
 // [OPUS-4.8] sq-xvj9 — the caller-supplied prefix map (sq-l5kr) as the `[prefix, iri]` pairs the
@@ -935,7 +921,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
   // [OPUS-4.8] sq-tp1m (#757) — build (or reuse) the reasoned CLOSURE store for `mode` over the
   // current base store. For RDFS / OWL-RL: serialise to N-Quads + materialize with the W-reason
   // bundle. For N3 (sq-glo5r): fold named graphs to N-Triples, concatenate with enabled rules docs,
-  // call reasonN3 for derived ground triples, load base + derived as the closure. Cached by a
+  // call reasonN3 for all ground triples, load them as the closure. Cached by a
   // `mode:epoch[:rulesHash]` key — the materialisation cost is paid once per change.
   // Throws if the bundle is unavailable or the closure fails — the caller surfaces that honestly.
   const buildReasonedStore = React.useCallback(
@@ -965,19 +951,9 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
         const n3Promise = (async () => {
           const reasoner = await loadReasoner();
           const baseNTriples = storeToNTriples(base);
-          // Combine rules (N3 Turtle) with base facts (N-Triple lines are valid N3/Turtle syntax).
-          const combined = rulesText + "\n" + baseNTriples;
-          // reasonN3 returns ONLY the newly entailed ground N-Triple lines (not the base triples).
-          const derived = reasoner.reasonN3(combined);
-          // Closure = base triples + derived (so queries over the closure see both).
-          const closure = baseNTriples + (derived.trim() ? "\n" + derived : "");
-          const reasoned = Store.load(closure || " ", "ntriples");
-          // [FABLE-5] sq-ixc3.20 — the derived lines ARE the entailed set for N3 mode;
-          // reduce them to canonical keys for the inferred-fact affordance.
-          // [GPT-5.6] Retain the same exact derived set as explainable N-Triples facts for the
-          // Inference tool browser. An empty base is correct because reasonN3 returns additions.
-          const entailed = entailedFactsFromClosure(derived, new Set<string>());
-          entailedCacheRef.current = { key, ...entailed };
+          const { closure, keys, facts } = n3Closure(reasoner, rulesText, baseNTriples);
+          const reasoned = Store.load(closure, "ntriples");
+          entailedCacheRef.current = { key, keys, facts };
           reasonedStoreRef.current = reasoned;
           reasonedKeyRef.current = key;
           return reasoned;
@@ -1060,10 +1036,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
         const reasoned = await buildReasonedStore(mode);
         // A newer invocation ran while we awaited — drop this stale result so we don't clobber it.
         if (gen !== inferenceGenRef.current) return;
-        const base = storeRef.current;
-        const info: ReasoningInfo = base
-          ? computeReasoningInfo(base, reasoned, mode)
-          : { mode, baseTriples: 0, closureTriples: 0, entailed: 0 };
+        const info = computeReasoningInfo(reasoned, entailedCacheRef.current?.facts.length ?? 0, mode);
         setInferenceResult({ request, status: { kind: "ready", info } });
       } catch (err) {
         // Superseded invocations must not publish a stale error over the newer state either.

@@ -9,12 +9,14 @@ import { sameN3Rules } from "./n3-rules.js";
 
 import { parseNTriples, type SparqlTerm } from "@sparq/client";
 
+import { wasm } from "../../test-support/wasm.js";
 import {
   entailedFactsFromClosure,
   entailedKeysFromClosure,
   inferredFactsMatchingKeys,
   keyOfRdfTerm,
   keyOfSparqlTerm,
+  n3Closure,
   termToNT,
   tripleKeyOfBindings,
   tripleKeyOfTerms,
@@ -260,4 +262,23 @@ test("the key of a nested triple term grows with the term, and stays exact", () 
     keyOfLine(line("<<( <http://ex/s> <a> <bI\\u001Fc> )>>")),
     keyOfLine(line("<<( <http://ex/s> <aI\\u001Fb> <c> )>>")),
   );
+});
+
+test("N3 rules: only derived facts count as inferred, not the ones that somebody stated", async () => {
+  const { Reasoner } = await wasm<{ Reasoner: Parameters<typeof n3Closure>[0] }>("reason");
+  const base = '<urn:a> <urn:p> <urn:b> .\n<urn:a> <urn:name> "\\u00e9" .\n_:x <urn:p> <urn:a> .';
+  const rules = `{ ?x <urn:p> ?y } => { ?y <urn:q> ?x } .
+    <urn:stated> <urn:p> <urn:b> . <urn:b> <urn:q> <urn:a> .`;
+  const { closure, keys, facts } = n3Closure(Reasoner, rules, base);
+  // <urn:b> <urn:q> <urn:a> follows from the data, but a rule document states it too.
+  assert.deepEqual(facts.map((fact) => fact.ntriples).sort(), [
+    "<urn:a> <urn:q> _:x .", "<urn:b> <urn:q> <urn:stated> .",
+  ]);
+  assert.equal(keys.size, 2);
+  const all = tripleKeysOfNTriples(closure);
+  assert.equal(all.size, 7);
+  for (const key of tripleKeysOfNTriples(base)) assert.ok(all.has(key));
+  assert.deepEqual(n3Closure(Reasoner, rules, "").facts.map((fact) => fact.ntriples), ["<urn:b> <urn:q> <urn:stated> ."]);
+  assert.deepEqual(n3Closure(Reasoner, "", base).facts, []);
+  assert.deepEqual(n3Closure(Reasoner, "", ""), { closure: "\n", keys: new Set(), facts: [] });
 });
