@@ -5,15 +5,15 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
  "joined": "2026-12-30T05:09:26.898970+00:00",
- "hold_from": "2026-12-30T18:56:12.625727+00:00",
- "reruns": 1,
+ "hold_from": "2026-12-30T18:56:19.476835+00:00",
+ "reruns": 2,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7943, which is before it: both change crates/sparq-shacl/",
+ "note": "main changed one of its crates, so ci-fast was started again.",
  "side_check_ok": "",
  "state": "waiting",
  "requested": [
   52684411108,
-  1
+  2
  ]
 }
