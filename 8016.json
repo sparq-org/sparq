@@ -1,0 +1,14 @@
+{
+ "pr": 8016,
+ "sha": "a1bda1d7414d575c41d918afdc17df6b5ad20277",
+ "title": "refactor(canon): canonicalize without a second copy of oxrdf",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
+ "joined": "2026-12-30T02:21:20.392146+00:00",
+ "hold_from": "2026-12-30T02:21:20.392146+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
