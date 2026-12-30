@@ -1,6 +1,7 @@
 use crate::core::solver::Solver;
 use crate::segm::segment::Segment;
 use crate::segm::winding::WindingCount;
+use crate::split::limit::{Budget, CROSS_WORK};
 use crate::split::snap_radius::SnapRadius;
 use crate::split::solver::SplitSolver;
 use alloc::vec::Vec;
@@ -11,6 +12,7 @@ impl SplitSolver {
         snap_radius: SnapRadius,
         segments: &mut Vec<Segment<C>>,
         solver: &Solver,
+        budget: &Budget,
     ) -> bool {
         let mut need_to_fix = true;
 
@@ -27,18 +29,25 @@ impl SplitSolver {
             for i in 0..segments.len() - 1 {
                 let ei = &segments[i].x_segment;
                 let ri = ei.y_range();
+                let (mut pairs, marks) = (0, self.marks.len());
                 for (j, s) in segments.iter().enumerate().skip(i + 1) {
                     let ej = &s.x_segment;
                     if ei.b.x < ej.a.x {
                         break;
                     }
+                    pairs += 1;
 
                     if ej.is_not_intersect_y_range(&ri) {
                         continue;
                     }
 
+                    pairs += CROSS_WORK;
                     let is_round = SplitSolver::cross(i, j, ei, ej, &mut self.marks, radius);
                     need_to_fix = need_to_fix || is_round
+                }
+
+                if !budget.spend(pairs, self.marks.len() - marks) {
+                    return true;
                 }
             }
 
@@ -52,7 +61,7 @@ impl SplitSolver {
 
             if need_to_fix && !solver.is_list_split(segments) {
                 // finish with tree solver if edges is become large
-                self.tree_split(snap_radius, segments, solver);
+                self.tree_split(snap_radius, segments, solver, budget);
                 return true;
             }
         }

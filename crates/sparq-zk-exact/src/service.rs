@@ -53,7 +53,7 @@ fn conditions(parent: &Value) -> Result<Vec<Condition>> {
         return Ok(vec![]);
     };
     list.as_array()
-        .filter(|items| (1..=4).contains(&items.len()))
+        .filter(|items| (1..=Condition::ALL.len()).contains(&items.len()))
         .ok_or(Error::Encoding)?
         .iter()
         .map(|v| Condition::parse(text(v)?).ok_or(Error::Encoding))
@@ -1104,9 +1104,9 @@ fn canonical_json_request_matches_the_default_profile() {
     let (bytes, digest) = request_bytes(&req).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(&bytes)),
-        "060f4cc316fe11579347e64566bee905f19b1be2a3b3414715d7ee994859e5ae"
+        "e1c1b27a6b9f3b54d6d2bd21f1d615c24e78320e37fcd1e5ede34ab12d21a142"
     );
-    assert_eq!(mb(&digest), "ugPYVZNMDG7OsBkNbIyTWk_-HyWPuswiC7Ej3008Tb0w");
+    assert_eq!(mb(&digest), "u3hAUqpBDtS9srjiBBCz5zCl6Oom4cKkLDAh99Y2sDqQ");
     StoredRequest::check_profile(&bytes).unwrap();
     let parse = |b: &[u8]| StoredRequest::parse(b, req.issuers.clone(), None, [1; 32]);
     let parsed = parse(&bytes).unwrap();
@@ -1130,6 +1130,26 @@ fn canonical_json_request_matches_the_default_profile() {
     }
     req.digest = digest;
     assert_eq!(parsed.request(), &req);
+}
+
+#[test]
+fn every_list_of_conditions_is_read_back() {
+    let mut req = crate::tests::request([1; 32]);
+    let parse = |b: &[u8]| StoredRequest::parse(b, req.issuers.clone(), None, [1; 32]);
+    let mut longest = 0;
+    for bits in 0..1 << 5 {
+        let list = crate::ConditionSet::from_bits(bits).to_vec();
+        longest = longest.max(list.len());
+        let mut req = req.clone();
+        req.checks.conditions.clone_from(&list);
+        let (bytes, _) = request_bytes(&req).unwrap();
+        assert_eq!(parse(&bytes).unwrap().request().checks.conditions, list);
+    }
+    assert_eq!(longest, 5);
+    // One more name than there are conditions repeats one.
+    req.checks.conditions = vec![Condition::ShortIri; longest + 1];
+    let (bytes, _) = request_bytes(&req).unwrap();
+    assert!(matches!(parse(&bytes), Err(Error::Encoding)));
 }
 
 #[test]
@@ -1159,7 +1179,7 @@ fn canonical_json_select_preserves_row_order_and_multiplicity() {
     let bytes = presentation(&req, &e);
     assert_eq!(
         format!("{:x}", Sha256::digest(&bytes)),
-        "38a0c84f30aeebacf9200826d77e9c8a81863d321c644d18b012ccd6449be938"
+        "0ef1aa22f99311d7ee82870213c62c7f086a753bfd08f927119fa2a49e46725a"
     );
     let doc: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(crate::Select::read(&doc["result"]).unwrap(), select);
@@ -1176,8 +1196,8 @@ fn canonical_json_select_preserves_row_order_and_multiplicity() {
     assert_eq!(
         statement.context,
         [
-            Fr::from(0x16881ef1c4c59f455354082338172c1a_u128),
-            Fr::from(0x7964632c4bc8e4e0bba2afa555885f27_u128),
+            Fr::from(0xb5817a96e40c611e2ece2c93a7848924_u128),
+            Fr::from(0xcb0d914a258c9d6f03627ee57b6b53e1_u128),
         ]
     );
 }
@@ -1193,6 +1213,7 @@ fn profile_screen_precedes_setup_and_requires_one_unambiguous_method() {
         "algebra-bn254-v12",
         "algebra-bn254-v13",
         "algebra-bn254-v14",
+        "algebra-bn254-v15",
     ] {
         wrong["proofMethod"][0]["parameters"]["profile"] = old.into();
         assert_eq!(screen(wrong.to_string().as_bytes()), Err(Error::Refused));

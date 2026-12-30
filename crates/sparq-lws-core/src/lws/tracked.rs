@@ -415,6 +415,20 @@ impl<S: Store> Store for Tracked<S> {
         .await?
     }
 
+    async fn delete_with_rules(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        rules: &str,
+    ) -> ServerResult<DeleteOutcome> {
+        let keys: Vec<&str> = [iri, rules].into_iter().chain(parent).collect();
+        self.change(async {
+            let _m = self.gens.mutating(&keys);
+            self.inner.delete_with_rules(iri, parent, rules).await
+        })
+        .await?
+    }
+
     /// A write not settled ([`crate::error::ServerError::Unsettled`]) may still land after its
     /// call returned, until its fence has succeeded: the fence is marked as a change to what that
     /// write changes (the fence carries it, so nothing is kept per unsettled write).
