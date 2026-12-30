@@ -1,0 +1,14 @@
+{
+ "pr": 8066,
+ "sha": "f3a1c5150bbd89955e8df8a8ad70da0688cb6da9",
+ "title": "test(blob-object): explore the failover protocol in every order of events",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNHYNnUxLEctS3Hgm5rL7by",
+ "joined": "2026-12-30T19:08:41.851789+00:00",
+ "hold_from": "2026-12-30T19:08:41.851789+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
