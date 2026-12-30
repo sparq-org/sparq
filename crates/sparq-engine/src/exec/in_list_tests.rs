@@ -60,7 +60,9 @@ fn a_group_with_other_effects_keeps_the_ordinary_plan() {
     ] {
         LISTED.set(0);
         let q = format!("{PREFIX}SELECT * {{ {{ {part} }} FILTER(?a IN (:n1, :n3)) }}");
-        crate::query(&g, &q).unwrap();
+        // Without the rewrite pass, which may move the filter into the group.
+        let q = crate::PreparedQuery::from(spargebra::SparqlParser::new().parse_query(&q).unwrap());
+        crate::query_prepared(&g, &q).unwrap();
         assert_eq!(LISTED.get(), listed, "{part}");
     }
     ALWAYS.set(false);
