@@ -95,6 +95,11 @@ fn start_and_fall_behind(encrypted: bool) {
         let replica = site.boot(&cfg, false).await;
         assert_eq!(relay.downloads().len(), count, "an existing index is kept");
         assert_eq!(body(site.read(&replica, "/item").await).await, "one");
+        // A read of the private routes' paths means an ordinary resource, here too.
+        for path in [HEAD, FEED, IMAGE] {
+            let status = site.read(&replica, path).await.status();
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        }
         site.put(&writer, "/item", "two").await;
         assert_eq!(body(site.read(&replica, "/item").await).await, "two");
 
@@ -279,10 +284,13 @@ fn a_bad_download_stops_the_replica_and_keeps_its_index() {
             .await;
         relay.polling().await;
 
-        for (mode, reason) in [
-            (Mode::Corrupt, "invalid snapshot"),
-            (Mode::NoFingerprint, "fingerprint"),
-            (Mode::Error(StatusCode::UNAUTHORIZED), "shipping token"),
+        // The last two arrive as the writer has them, but the writer's own copy is damaged.
+        for (mode, damaged, reason) in [
+            (Mode::Corrupt, "", "invalid snapshot"),
+            (Mode::NoFingerprint, "", "fingerprint"),
+            (Mode::Error(StatusCode::UNAUTHORIZED), "", "shipping token"),
+            (Mode::Pass, "format.json", "invalid snapshot"),
+            (Mode::Pass, "blob-keys.txt", "invalid snapshot"),
         ] {
             let data = Directory::new();
             fs::remove_dir(&data.0).unwrap();
@@ -293,7 +301,13 @@ fn a_bad_download_stops_the_replica_and_keeps_its_index() {
             relay.feed(Mode::Pause);
             relay.image(mode);
             site.forget(&writer, behind).await;
-            site.snapshot(&writer).await;
+            let image = site.data.0.join("snapshots");
+            let image = image.join(site.snapshot(&writer).await);
+            let original = (!damaged.is_empty()).then(|| {
+                let original = fs::read(image.join(damaged)).unwrap();
+                fs::write(image.join(damaged), "{}").unwrap();
+                original
+            });
             relay.feed(Mode::Pass);
             stopped(&site, &replica, reason).await;
             replica.stop().await;
@@ -303,6 +317,9 @@ fn a_bad_download_stops_the_replica_and_keeps_its_index() {
             drop(graph);
             // The next start tries again.
             relay.image(Mode::Pass);
+            if let Some(original) = original {
+                fs::write(image.join(damaged), original).unwrap();
+            }
             let replica = site.boot(&cfg(), false).await;
             at(&replica, site.position(&writer).await).await;
             replica.stop().await;
