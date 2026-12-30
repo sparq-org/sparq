@@ -50,6 +50,7 @@ LINES = [
     ("(sq-x) / [FABLE-5] (sq-y) One", "(sq-x) / (sq-y) One"),
     ("the `[OPUS-5] sq-x` block", "the `sq-x` block"),
     ("a hard break. [OPUS-5]  ", "a hard break.  "),
+    ("see [GPT-5.6](https://example.org/). [OPUS-5]", "see [GPT-5.6](https://example.org/)."),
 ]
 # These stay as they are, for a person to look at.
 UNCLEAR = [
