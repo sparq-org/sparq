@@ -1,0 +1,14 @@
+{
+ "pr": 8110,
+ "sha": "b95afc9466250bd10e322d7607b3abe1a62b61b3",
+ "title": "fix(mcp): refuse unusable arguments and names, and count shapes per class",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG3rdtuAK47n6BjZdeiKgfBc",
+ "joined": "2026-12-30T23:41:20.030584+00:00",
+ "hold_from": "2026-12-30T23:41:20.030584+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
