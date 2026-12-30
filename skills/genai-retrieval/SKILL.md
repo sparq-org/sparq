@@ -172,12 +172,12 @@ use sparq_nlq::policy::{
     classify_query, classify_update, query_form, QueryForm, QueryPolicy,
 };
 
-let parser = SparqlParser::new();
-let query = parser.parse_query("SELECT * WHERE { ?s ?p ?o }")?;
+// Parsing consumes the parser, so each text gets its own.
+let query = SparqlParser::new().parse_query("SELECT * WHERE { ?s ?p ?o }")?;
 assert_eq!(classify_query(&query), QueryPolicy::ReadOnly);
 assert_eq!(query_form(&query), QueryForm::Select);
 
-let update = parser.parse_update("CLEAR DEFAULT")?;
+let update = SparqlParser::new().parse_update("CLEAR DEFAULT")?;
 assert_eq!(classify_update(&update), QueryPolicy::Mutating);
 # Ok::<(), spargebra::SparqlSyntaxError>(())
 ```
@@ -490,7 +490,7 @@ use sparq_nlq::{NlqConfig, ReplayLlm};
 
 let cases = vec![
     EvalCase::new("How many athletes are on each team?",
-                  "SELECT ?t (COUNT(?a) AS ?n) WHERE { ?a :team ?t } GROUP BY ?t"),
+                  "PREFIX : <http://ex/> SELECT ?t (COUNT(?a) AS ?n) WHERE { ?a :team ?t } GROUP BY ?t"),
     // … more (question, GOLD query) pairs
 ];
 // `ground` flips per cell; the closure hands out a fresh fixture per end-to-end call.

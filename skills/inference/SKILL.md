@@ -1183,12 +1183,13 @@ for t in &closure { println!("{} {} {} .", dict.term(t[0]), dict.term(t[1]), dic
 **3. Incremental RDFS maintenance** (data updates cost time ∝ the change, not a full re-materialize):
 
 ```rust
+use sparq_core::dict::Id;
 use sparq_reason::MaterializedGraph;
 let mut g = MaterializedGraph::new(&mut dict, &base_triples);
 g.insert(&[[alice, ty, person]]);   // closure updated incrementally (one sweep over the delta)
 g.delete(&[[alice, ty, person]]);   // exact-count retraction; a still-derivable fact survives
 assert!(g.contains(&[alice, ty, agent]));   // entailed via subClassOf
-let materialized: Vec<[u64; 3]> = g.closure();   // feed back into Graph::from_parts to query
+let materialized: Vec<[Id; 3]> = g.closure();   // feed back into Graph::from_parts to query
 ```
 
 > Note: an `insert`/`delete` touching a **TBox** triple (`subClassOf`/`subPropertyOf`/`domain`/`range`, and the OWL schema predicates) triggers a full rematerialize — watch `g.full_rebuilds()`. Keep ABox edits and schema edits separate when you care about incremental cost.
