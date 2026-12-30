@@ -1,15 +1,14 @@
 {
  "pr": 7954,
- "sha": "da9fd421a5bcadacbd5b1e245eeeb8324c9e3016",
+ "sha": "f5afb4b803477b234a498ba7323d00979b9754f3",
  "title": "perf(engine): evaluate EXISTS groups with OPTIONAL, MINUS and subqueries once",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
  "joined": "2026-12-29T22:23:36.763678+00:00",
- "hold_from": "2026-12-30T18:56:12.625727+00:00",
+ "hold_from": "2026-12-30T20:00:26.289714+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7945, which is before it: both change crates/sparq-engine/",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
