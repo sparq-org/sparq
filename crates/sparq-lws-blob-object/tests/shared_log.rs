@@ -17,7 +17,7 @@ use futures_util::{
 use object_store::{
     memory::InMemory, path::Path, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
     ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload,
-    PutResult,
+    PutResult, UploadPart,
 };
 use sparq_lws_blob_object::{
     Error, Follower, Image, Images, Lease, Next, ObjectBlobStore, Place, SharedLog, Step, Stream,
@@ -52,12 +52,34 @@ struct Unreliable {
     trouble: AtomicU32,
     /// Nothing can be written at all.
     down: AtomicBool,
+    /// Uploads that were given up.
+    aborted: Arc<AtomicU32>,
     late: Mutex<Vec<Put>>,
 }
 
 impl std::fmt::Display for Unreliable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("unreliable store")
+    }
+}
+
+#[derive(Debug)]
+struct Uploading {
+    inner: Box<dyn MultipartUpload>,
+    aborted: Arc<AtomicU32>,
+}
+
+#[async_trait]
+impl MultipartUpload for Uploading {
+    fn put_part(&mut self, part: PutPayload) -> UploadPart {
+        self.inner.put_part(part)
+    }
+    async fn complete(&mut self) -> object_store::Result<PutResult> {
+        self.inner.complete().await
+    }
+    async fn abort(&mut self) -> object_store::Result<()> {
+        self.aborted.fetch_add(1, Relaxed);
+        self.inner.abort().await
     }
 }
 
@@ -75,6 +97,7 @@ impl Unreliable {
             dice: Dice::new(seed),
             trouble: AtomicU32::new(trouble),
             down: AtomicBool::new(false),
+            aborted: Arc::default(),
             late: Mutex::default(),
         })
     }
@@ -160,7 +183,9 @@ impl ObjectStore for Unreliable {
         if self.down.load(Relaxed) {
             return Err(no_answer());
         }
-        self.inner.put_multipart_opts(path, options).await
+        let inner = self.inner.put_multipart_opts(path, options).await?;
+        let aborted = self.aborted.clone();
+        Ok(Box::new(Uploading { inner, aborted }))
     }
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
         self.wait().await;
@@ -564,7 +589,10 @@ async fn an_upload_is_seen_when_it_is_complete() {
 
     let mut upload = log.upload_image("1-b", 1).await.unwrap();
     upload.write(piece).await.unwrap();
-    upload.abort().await.unwrap();
+    assert_eq!(store.aborted.load(Relaxed), 0);
+    drop(upload);
+    tokio::task::yield_now().await;
+    assert_eq!(store.aborted.load(Relaxed), 1);
     assert_eq!(store.names("images").await, ["1-a"]);
     for id in ["a", "x-a", "1-A", "1-a/b", "1-.."] {
         let refused = log.upload_image(id, 1).await.err();

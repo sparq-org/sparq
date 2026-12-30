@@ -22,30 +22,36 @@ const SMALLEST_PART: u64 = 8 * MIB;
 
 /// An image on its way into the object store. Nobody sees it before [`Self::finish`].
 ///
-/// The parts of an upload that was neither finished nor aborted stay in the store without a
-/// name. The rules of the bucket should delete those after some days.
+/// Dropping it removes what was sent, as far as the process still runs. The rules of the bucket
+/// should delete parts of uploads that never ended after some days.
 #[derive(Debug)]
-pub struct Upload(WriteMultipart);
+pub struct Upload(Option<WriteMultipart>);
+
+const ENDED: &str = "an upload ends once";
 
 impl Upload {
     /// Add bytes, and wait while many are under way.
     pub async fn write(&mut self, bytes: Bytes) -> Result<(), Error> {
-        self.0
-            .wait_for_capacity(UPLOADS)
-            .await
-            .map_err(opaque_error)?;
-        self.0.put(bytes);
+        let upload = self.0.as_mut().expect(ENDED);
+        let room = upload.wait_for_capacity(UPLOADS).await;
+        room.map_err(opaque_error)?;
+        upload.put(bytes);
         Ok(())
     }
 
     /// Store the image under its name.
-    pub async fn finish(self) -> Result<(), Error> {
-        self.0.finish().await.map(drop).map_err(opaque_error)
+    pub async fn finish(mut self) -> Result<(), Error> {
+        let upload = self.0.take().expect(ENDED);
+        upload.finish().await.map(drop).map_err(opaque_error)
     }
+}
 
-    /// Give up, and remove what was sent.
-    pub async fn abort(self) -> Result<(), Error> {
-        self.0.abort().await.map_err(opaque_error)
+impl Drop for Upload {
+    fn drop(&mut self) {
+        let Some(upload) = self.0.take() else { return };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(upload.abort());
+        }
     }
 }
 
@@ -74,7 +80,9 @@ impl SharedLog {
         let part = usize::try_from(part_of(length)).map_err(|_| Error::Configuration)?;
         let upload = self.records.store().put_multipart(&path).await;
         let upload = upload.map_err(opaque_error)?;
-        Ok(Upload(WriteMultipart::new_with_chunk_size(upload, part)))
+        Ok(Upload(Some(WriteMultipart::new_with_chunk_size(
+            upload, part,
+        ))))
     }
 
     /// The bytes of an image from `offset` on. [`Error::NotFound`] means that it was deleted
