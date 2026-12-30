@@ -1210,6 +1210,7 @@ fn value_join(
         let n = if all { right.rows.len() } else { hard.len() };
         for ri in (0..n).map(|i| if all { i } else { hard[i] }) {
             let rrow = &right.rows[ri];
+            budget::check_row()?;
             if !out.next_pair()? || (pair_true(lrow[lc], rrow[rc])? && out.push(lrow, rrow)?) {
                 return Ok(());
             }

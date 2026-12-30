@@ -518,7 +518,7 @@ fn ensure_defined(
     env: &mut Env,
 ) -> Result<(), JsonLdError> {
     if let Some(index) = local.find(term).filter(|&index| !local.is_defined(index)) {
-        create_term_definition(active, local, index, false, false, env)?;
+        create_term_definition(active, local, index, false, env)?;
     }
     Ok(())
 }

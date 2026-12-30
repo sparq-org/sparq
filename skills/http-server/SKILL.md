@@ -1428,7 +1428,8 @@ memory, so there is no per-request data parse, and the 100k-node case where the 
   yields the W3C SHACL report-vocabulary graph (`sparq_shacl::ValidationReport::to_turtle`).
 - Always `200` regardless of conformance — the verdict is in the body (`conforms`), not the HTTP
   status. A malformed shapes body is a `400`, an unsupported `Content-Type` a `415`, a non-`POST`
-  method a `405`.
+  method a `405`. Validation runs under the limits of a query: past `--query-timeout` it is a
+  `503`, past `--max-query-rows` (validation results count as rows) or `--max-query-bytes` a `413`.
 - Covers SHACL Core + SHACL-SPARQL (`sh:sparql`, §5.2) + custom SPARQL constraint components (§6)
   — whatever `sparq-shacl::validate` supports (it is the SAME engine the wasm binding and the
   `sparq-shacl` crate expose; see the `shacl-validation` skill). SHACL-AF `sh:rule` inference is
@@ -1449,6 +1450,7 @@ compiled only with the `shacl` cargo feature **and** served only when `--shacl` 
 is also set (mirrors `tpf` / `federation-descriptors`). Without the feature, zero cost (no route,
 no SHACL code — `sparq-core`/the wasm bundle are untouched); with the feature but not the flag,
 `/shacl/validate` is `404`. Reads are gated by `--auth-token-read` like any GET.
+Shapes that use the same lists, texts or queries too often to be read in full get a `413`, not a report.
 
 **SHACL transaction guard (`sq-lsp7k.2.4`, same `shacl` feature).** Build with
 `--features shacl`, load a shapes graph with `--shacl-shapes FILE` (env
@@ -1749,9 +1751,9 @@ env overrides the default.
 | `--max-stale-streams N` | `SPARQ_MAX_STALE_STREAMS` | `4` (`0`=none) | how many such clients may pause for longer than `--stale-stream-timeout` |
 | `--header-read-timeout SECS` | `SPARQ_HEADER_READ_TIMEOUT` | `15` (`0`=off) | **slow-loris guard**: max time a connection may take to send its complete request-header block — enforced at hyper's HTTP/1 connection layer by `sparq_server::serve` (NOT `axum::serve`, which never installs a timer so its header deadline is inert), so it fires BEFORE a handler and frees the concurrency slot a dribbling client would otherwise hold forever; connection closed when exceeded (`sq-2gqr`) |
 | `--body-read-timeout SECS` | `SPARQ_BODY_READ_TIMEOUT` | `30` (`0`=off) | **slow-body guard** (complement to `--header-read-timeout`): idle deadline between consecutive request-**body** reads — applied by `sparq_server::serve` via a `tower_http` `RequestBodyTimeoutLayer`. Closes the slow-**body** dribble a complete-header client could otherwise use (declare a large `Content-Length`, send a few bytes, stall) to hold the slot under `--max-body-bytes` and before `--query-timeout` starts. The timer RESETS after each received chunk, so an honest large upload is not penalised — only an idle stall is; body read fails → request aborted (`sq-lodb`) |
-| `--max-results N` | `SPARQ_MAX_RESULTS` | unlimited (`0`=off) | result/solution cap (SELECT + CONSTRUCT/DESCRIBE WHERE-solutions + EXPLAIN ANALYZE; not ASK/GSP-read/UPDATE) → honest `413` (not truncation) |
+| `--max-results N` | `SPARQ_MAX_RESULTS` | unlimited (`0`=off) | result/solution cap (SELECT + CONSTRUCT/DESCRIBE WHERE-solutions and triples + EXPLAIN ANALYZE; not ASK/GSP-read/UPDATE) → honest `413` (not truncation) |
 | `--max-query-rows N` | `SPARQ_MAX_QUERY_ROWS` | unlimited (`0`=off) | **memory cap** (coarse): working-set ROW ceiling on **every** form → honest `413` (`sq-ebii`) |
-| `--max-query-bytes N` | `SPARQ_MAX_QUERY_BYTES` | unlimited (`0`=off) | **byte-accounted memory cap**: prices working-set row WIDTH (`rows × vars × id-size`) + computed-literal bytes on **every** form → honest `413` (`sq-s5is`) |
+| `--max-query-bytes N` | `SPARQ_MAX_QUERY_BYTES` | unlimited (`0`=off) | **byte-accounted memory cap**: prices working-set row WIDTH (`rows × vars × id-size`) + computed-literal bytes on **every** form → honest `413` (`sq-s5is`). While off, computed strings are still bounded: 64 MiB for one, 16 KiB for a computed regex pattern, 1 GiB for all held at once → `413`; setting the cap replaces both |
 | `--max-decompress-ratio N` | `SPARQ_MAX_DECOMPRESS_RATIO` | `20` (`0`=refuse gzip) | **zip-bomb guard**: cap on decompressed:compressed for a `Content-Encoding: gzip` body → `413` (`sq-ebii`) |
 | `--max-subscriptions N` | `SPARQ_MAX_SUBSCRIPTIONS` | `256` | server-wide subs |
 | `--max-subscriptions-per-conn N` | `SPARQ_MAX_SUBSCRIPTIONS_PER_CONN` | `16` | per-socket subs |
@@ -1831,7 +1833,7 @@ quota:
    instead of OOMing; the speculative cross-product allocation is also capped up-front.
    *Bounds:* **cardinality (rows), not bytes.* Peak heap ≈ `rows × per-row term cost`, so a
    query with few but very wide rows (many vars / huge literals) can still exceed the implied
-   memory; dictionary growth, sort/group scratch and a CONSTRUCT template are outside it. It
+   memory; dictionary growth and sort/group scratch are outside it. It
    is also approximate in time (coarse checks). Treat it as a blunt anti-OOM breaker, **not**
    an RSS quota. Distinct from `--max-results` (the result/solution cap, folded into the
    budget on SELECT / CONSTRUCT/DESCRIBE / EXPLAIN ANALYZE — but not ASK / GSP-read / UPDATE);
@@ -1843,14 +1845,22 @@ quota:
    costs the estimated working-set BYTES — `rows × width × size_of::<Id>()` for each
    materialised intermediate (so it prices the WIDTH the row cap is blind to) PLUS the bytes
    of query-COMPUTED terms (BIND / aggregate / CONSTRUCT scratch interned into the per-query
-   local vocab — the non-row allocations the row cap misses). Enforced via
+   local vocab — the non-row allocations the row cap misses), of the triples that CONSTRUCT and
+   DESCRIBE return, and of the quads that an UPDATE's templates delete and insert. Enforced via
    `QueryBudget.max_bytes` on **every** form (incl. an UPDATE's WHERE), at the same coarse
    cooperative sites, honest `413` on overflow. *Bounds:* the QUERY working set, estimated as
    a portable **lower** bound on real heap (ignores allocator overhead, `SmallVec`
    inline-vs-spill, and the pre-existing dictionary/index memory) — so it is strictly tighter
    and more width/literal-aware than the row cap, but still a coarse circuit-breaker, **not**
    an exact RSS quota. Composes with (2) and `--max-results`: whichever ceiling trips first
-   aborts.
+   aborts. **Computed strings are bounded even while this cap is off**: a function, cast or
+   `GROUP_CONCAT` result above 64 MiB, a `REGEX`/`REPLACE` pattern above 16 KiB that is not a
+   constant in the query, or more than 1 GiB of computed strings held at once (the first 128
+   bytes of each are free) is the same `413`, raised before the string is allocated or the
+   pattern compiled. What a `CONSTRUCT` or UPDATE template copies for every solution (its
+   constants, and variables it uses more than once) counts towards the 1 GiB. Setting `--max-query-bytes` replaces both defaults, so raise it for a query that
+   really needs a longer string. Stored strings that a query only reads are not counted, and
+   neither are rows: a large join still needs (2) or this cap.
    Both caps measure the plan that runs. If a faster plan exceeds one, the query is evaluated
    once more with a more conservative plan, and only that outcome is final. The query timeout
    spans both attempts. A limited query can do its work twice, so a query that previously

@@ -140,16 +140,13 @@ impl LiveReport {
 //
 //   * action IRI  — `acl#Read` -> `odrl:read`, `acl#Write` -> `odrl:modify`, anything
 //     else kept verbatim. Exactly one action survives per rule, because
-//     `sparq_policy::parse_policy` keeps only the first `odrl:action` of a rule; a rule
+//     `sparq_policy::parse_policy` refuses a rule that has several; a rule
 //     that carries a read action is narrowed to its READ facet (this lane only ever
-//     asks for `Mode::Read`). A rule is NEVER left action-less, because a missing
-//     `odrl:action` parses as the `odrl:use` UMBRELLA, which permits `odrl:read` — that
-//     would be an over-share.
-//   * target hoist — `compile_odrl` puts `odrl:target` on the POLICY node, but
-//     `parse_policy` reads it off the RULE, and a rule with no target matches EVERY
-//     target. Hoisting the policy's target onto its rules is therefore a security
-//     necessity, not a convenience: without it every ODRL policy would grant on every
-//     resource.
+//     asks for `Mode::Read`). A rule is NEVER left action-less, because
+//     `sparq_policy::parse_policy` refuses a policy whose rule has no `odrl:action`.
+//   * target hoist — `compile_odrl` puts `odrl:target` on the RULE, where `parse_policy`
+//     reads it. A target on the POLICY node is copied onto the rules that have none,
+//     because a policy with a target that its rules do not repeat is refused.
 //   * assignee `odrl:All` / `odrl:AllAuthenticated` — dropped, so the rule applies to
 //     any party. Faithful: the ODRL oracle reads `Audience::Public` as "always" and
 //     `Audience::Authenticated` as "the agent IRI is non-empty", and every request the
@@ -306,8 +303,8 @@ fn object_iri(object: &str) -> Option<&str> {
 /// `odrl:action` object `compile_odrl` emitted for that rule.
 ///
 /// Read wins (this lane only asks for `Mode::Read`), then write, then the first action
-/// verbatim. Never returns `None` for a non-empty input: an action-less rule would
-/// parse as the `odrl:use` umbrella, which permits `odrl:read` — an over-share.
+/// verbatim. Never returns `None` for a non-empty input: a policy with an action-less
+/// rule is refused.
 fn translated_action(actions: &[String]) -> Option<String> {
     let has = |iri: &str| actions.iter().any(|a| object_iri(a) == Some(iri));
     if has(ACBENCH_ACL_READ) {
@@ -1995,8 +1992,8 @@ mod tests {
     }
 
     /// `translated_action` prefers read, then write, then the first action verbatim —
-    /// and NEVER returns `None` for a non-empty rule, because an action-less rule
-    /// parses as the `odrl:use` umbrella (which permits `odrl:read` — an over-share).
+    /// and NEVER returns `None` for a non-empty rule, because a policy
+    /// whose rule has no action is refused.
     #[test]
     fn test_translated_action_prefers_read_and_is_never_empty() {
         let read = format!("<{}>", ACBENCH_ACL_READ);
@@ -2021,17 +2018,24 @@ mod tests {
         assert_eq!(translated_action(&[]), None);
     }
 
-    /// SECURITY-CRITICAL: `compile_odrl` puts `odrl:target` on the POLICY node, but
-    /// `sparq_policy::parse_policy` reads it off the RULE and a target-less rule matches
-    /// EVERY target. The rewrite must hoist it, and the parsed rule must carry it.
+    /// SECURITY-CRITICAL: a target on the POLICY node must reach every rule, because
+    /// `sparq_policy::parse_policy` reads it off the RULE.
     #[test]
     fn test_normalize_odrl_hoists_policy_target_onto_rules() {
         let row = odrl_test_intent(
             Audience::Agent("https://alice.ex/card#me".to_string()),
             "https://pod.ex/res1",
         );
-        let compiled = compile_odrl(&row);
-        let normalized = normalize_odrl_ntriples(&compiled.nquads);
+        // `compile_odrl` puts the target on the rule: move it to the policy.
+        let rule = "<https://pod.ex/res1#odrl-rule> <http://www.w3.org/ns/odrl/2/target>";
+        let on_policy = rule.replace("odrl-rule", "odrl-policy");
+        let compiled: Vec<String> = compile_odrl(&row)
+            .nquads
+            .iter()
+            .map(|line| line.replace(rule, &on_policy))
+            .collect();
+        assert!(compiled.iter().any(|line| line.starts_with(&on_policy)));
+        let normalized = normalize_odrl_ntriples(&compiled);
 
         let policy = sparq_policy::parse_policy_str(&normalized, "ntriples").expect("parse");
         assert!(!policy.permissions.is_empty(), "the Allow intent must yield a permission");

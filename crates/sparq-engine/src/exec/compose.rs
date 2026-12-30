@@ -300,6 +300,7 @@ fn left_outer_join_impl(
         right_only: &right_only,
         cap,
         rejected: 0,
+        cost: budget::rows_for_expressions(expr),
         output: Bindings::unsorted(out_vars, Vec::new()),
     };
     if cap == 0 {
@@ -373,6 +374,8 @@ struct LeftJoin<'a> {
     right_only: &'a [usize],
     cap: usize,
     rejected: u64,
+    /// The rows that one candidate counts as.
+    cost: usize,
     output: Bindings,
 }
 
@@ -402,6 +405,7 @@ impl LeftJoin<'_> {
     ) -> Result<bool, String> {
         let before = self.output.rows.len();
         for rrow in candidates {
+            budget::check_rows(self.cost)?;
             #[cfg(all(test, not(target_arch = "wasm32")))]
             {
                 use unmatched_tests::COMBINED;
@@ -418,8 +422,12 @@ impl LeftJoin<'_> {
                 }
             }
             self.output.rows.push(combined);
-            if self.output.rows.len() == self.cap {
+            let rows = self.output.rows.len();
+            if rows == self.cap {
                 return Ok(true);
+            }
+            if rows.is_multiple_of(sjoin::GROUP_POLL) {
+                budget::check_with_width(rows, self.output.vars.len())?;
             }
         }
         if self.output.rows.len() == before {
@@ -504,6 +512,13 @@ fn left_outer_merge(
         // With the condition already applied, a nonempty right run
         // rejects the entire left run, including every duplicate.
         if !unmatched_only || j == j2 {
+            // Without a condition every pair is a row. Refuse a large group
+            // before it is expanded.
+            let pairs = (i2 - i).saturating_mul(j2 - j);
+            if join.expr.is_none() && pairs > sjoin::GROUP_POLL {
+                let rows = join.output.rows.len().saturating_add(pairs);
+                budget::check_with_width(rows.min(join.cap), join.output.vars.len())?;
+            }
             for lrow in &l[i..i2] {
                 if join.emit(lrow, r[j..j2].iter())? {
                     break 'groups;
@@ -517,13 +532,13 @@ fn left_outer_merge(
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod unmatched_tests {
+pub(super) mod unmatched_tests {
     use super::*;
     use crate::QueryBudget;
     use spargebra::SparqlParser;
 
     std::thread_local! {
-        pub(super) static COMBINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(in crate::exec) static COMBINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     #[test]
@@ -683,7 +698,7 @@ mod unmatched_tests {
             if captured {
                 local
                     .correlation
-                    .insert(Variable::new("w").unwrap(), Literal::from(1).into());
+                    .insert(Variable::new("w").unwrap(), std::sync::Arc::new(Literal::from(1).into()));
             }
             COMBINED.take();
             let mut expected = eval_graph_pattern(&graph, &mut local, optional).unwrap();
