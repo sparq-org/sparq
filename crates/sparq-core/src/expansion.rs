@@ -64,6 +64,10 @@ pub(crate) fn check(document: &[u8], format: &str, base: Option<&str>) -> Result
         return Ok(());
     }
     let limit = expansion_limit(document.len());
+    #[cfg(feature = "parallel")]
+    if is_plain(document, base_length, limit) {
+        return Ok(());
+    }
     let seen = quick_pass(document, base_length);
     let fits = if seen.longest_name.max(seen.longest_token) > SHORT_NAME {
         !check_turtle(document, base_length)?.may_expand_too_far
@@ -108,13 +112,112 @@ pub(crate) fn short_namespaces(directives: &[u8]) -> Option<usize> {
 /// statements, after directives whose bases and namespaces have at most `namespace` bytes.
 #[cfg(all(unix, feature = "mmap", feature = "parallel", not(feature = "native-ttl")))]
 pub(crate) fn part_fits(part: &[u8], namespace: usize) -> bool {
+    let limit = part_limit(part.len());
+    if is_plain(part, namespace, limit) {
+        return true;
+    }
     let seen = quick_pass(part, namespace);
     if seen.longest_name.max(seen.longest_token) > SHORT_NAME {
         return check_turtle_part(part, namespace).is_ok_and(|shape| !shape.may_expand_too_far);
     }
-    let limit = part_limit(part.len());
     seen.reifiers.saturating_mul(part.len()) <= limit
         || repeated_text(part, 2 * SHORT_NAME).is_ok_and(|text| text <= limit)
+}
+
+/// Whether [`quick_pass`] would surely find only short names and few reifiers. That holds for most
+/// documents, and this looks at whole blocks of bytes instead of one after the other. Browser builds
+/// go without it to stay small.
+#[cfg(feature = "parallel")]
+fn is_plain(document: &[u8], base_length: usize, limit: usize) -> bool {
+    use rayon::prelude::*;
+    /// Fits the first cache.
+    const PIECE: usize = 1 << 14;
+    let pieces = document.len().div_ceil(PIECE);
+    let bounds = |piece: usize| Bounds::of(document, piece * PIECE..document.len().min((piece + 1) * PIECE));
+    let bounds = if pieces > 64 {
+        (0..pieces).into_par_iter().with_min_len(8).map(bounds).try_reduce(Bounds::default, Bounds::and)
+    } else {
+        (0..pieces).map(bounds).try_fold(Bounds::default(), |all, piece| all.and(piece?))
+    };
+    bounds.is_some_and(|found| {
+        longest_name(found.run, found.bases, base_length) <= SHORT_NAME
+            && found.reifiers.saturating_mul(document.len()) <= limit
+    })
+}
+
+/// What a part of a document has at most.
+#[cfg(feature = "parallel")]
+#[derive(Clone, Copy, Default)]
+struct Bounds {
+    /// The length of the longest text without a [`gap`]. Every IRI and every token is such a text.
+    run: usize,
+    /// The number of keywords of a base, which are also found inside of other words.
+    bases: usize,
+    /// The number of reifiers and annotations.
+    reifiers: usize,
+}
+
+#[cfg(feature = "parallel")]
+impl Bounds {
+    /// How many bytes to look at together.
+    const BLOCK: usize = 32;
+
+    /// The bounds for `part` of `document`, or `None` if there is a text of more than
+    /// [`SHORT_NAME`] bytes without a gap.
+    fn of(document: &[u8], part: std::ops::Range<usize>) -> Option<Bounds> {
+        let (start, end) = (part.start, part.end);
+        // Two gaps in neighbouring blocks are not further apart than this. The same goes for the end of
+        // the document after an incomplete block.
+        let mut run = 2 * Self::BLOCK - 2;
+        for (index, block) in document[part].as_chunks::<{ Self::BLOCK }>().0.iter().enumerate() {
+            if block.iter().fold(0, |found, &byte| found | gap(byte)) == 0 {
+                let (before, after) = document.split_at(start + index * Self::BLOCK);
+                let before = before.iter().rev().take(SHORT_NAME + 1).take_while(|&&byte| gap(byte) == 0);
+                let after = after.iter().take(SHORT_NAME + 1).take_while(|&&byte| gap(byte) == 0);
+                run = run.max(before.count() + after.count());
+                if run > SHORT_NAME {
+                    return None;
+                }
+            }
+        }
+        // The bytes that are `n` further on. Sums of at most 240, so that they fit a byte.
+        let bytes = |n: usize| document[start + n..document.len().min(end + n)].chunks(240);
+        let is = |byte: u8, letter: u8| u8::from(byte | 0x20 == letter);
+        let mut found = Bounds { run, bases: 0, reifiers: 0 };
+        if end - start > 3 {
+            for (((b, a), s), e) in bytes(0).zip(bytes(1)).zip(bytes(2)).zip(bytes(3)) {
+                let ends = s.iter().zip(e).map(|(&s, &e)| is(s, b's') & is(e, b'e'));
+                let bases = b.iter().zip(a).zip(ends).map(|((&b, &a), end)| is(b, b'b') & is(a, b'a') & end);
+                found.bases += usize::from(bases.sum::<u8>());
+            }
+        }
+        if end - start > 1 {
+            for (open, bar) in bytes(0).zip(bytes(1)) {
+                let blocks = open.iter().zip(bar).map(|(&a, &b)| u8::from(a == b'{') & u8::from(b == b'|'));
+                found.reifiers += usize::from(blocks.sum::<u8>());
+            }
+        }
+        for bytes in bytes(0) {
+            found.reifiers += usize::from(bytes.iter().map(|&byte| u8::from(byte == b'~')).sum::<u8>());
+        }
+        Some(found)
+    }
+
+    fn and(self, other: Bounds) -> Option<Bounds> {
+        Some(Bounds {
+            run: self.run.max(other.run),
+            bases: self.bases + other.bases,
+            reifiers: self.reifiers + other.reifiers,
+        })
+    }
+}
+
+/// 1 if no name, blank node label, language tag or IRI can go on over this byte. Numbers instead of
+/// truth values let the compiler look at many bytes at once.
+#[cfg(feature = "parallel")]
+fn gap(byte: u8) -> u8 {
+    let is = |gap: u8| u8::from(byte == gap);
+    is(b' ') | is(b'\n') | is(b'\r') | is(b'\t') | is(b'"') | is(b'<')
 }
 
 struct Seen {
@@ -158,9 +261,14 @@ fn quick_pass(document: &[u8], base_length: usize) -> Seen {
             _ => {}
         }
     }
-    // Resolving adds at most a slash.
-    let longest_name = (longest + 1).saturating_mul(bases.saturating_add(1)).saturating_add(base_length);
+    let longest_name = longest_name(longest, bases, base_length);
     Seen { longest_name, longest_token: longest_token.max(document.len() - token), reifiers }
+}
+
+/// At least the length of the longest name if no IRI has more than `iri` bytes.
+fn longest_name(iri: usize, bases: usize, base_length: usize) -> usize {
+    // Resolving adds at most a slash.
+    (iri + 1).saturating_mul(bases.saturating_add(1)).saturating_add(base_length)
 }
 
 /// The length of the IRI that `text` starts with, or 0 if it does not close as one. The `<` before
@@ -311,7 +419,62 @@ mod tests {
         assert!(names > 20_000 && most > 60, "{names} {most}");
     }
 
-    /// Nor does it call a long local part, blank node label or language tag short.
+    /// What passes without the quick pass would pass it as well, wherever the text stands in its block
+    /// or piece.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn plain_documents_have_only_short_names_and_few_reifiers() {
+        let long = [20, 40, 50, 60, 61, 62, 63, 100, 200, 254, 255, 256, 257, 300].map(|n| "n".repeat(n));
+        let parts = [
+            " ", "\n", "\t", "\r", "\"", "<", ">", "<", ">", "~", "{|", "{", "|", "base", "BASE<", "base#", "base ",
+            "bAse\t", "bas", "e<", "#", "a", "database ", ".",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 20) % n as u64) as usize
+        };
+        let filler = "<urn:n> 1 .".repeat(2_000);
+        for document in [
+            // No block of the long name is without a gap.
+            format!(" <{}> {}", "n".repeat(60), "base ".repeat(4)),
+            // The long name is in the first piece only.
+            format!("<{}> base base {filler}", "n".repeat(100)),
+        ] {
+            assert!(quick_pass(document.as_bytes(), 0).longest_name > SHORT_NAME);
+            assert!(!is_plain(document.as_bytes(), 0, usize::MAX), "{}", &document[..100]);
+        }
+        let (mut plain, mut quick) = (0, 0);
+        for _ in 0..40_000 {
+            let mut document = String::new();
+            // Around the end of a sum or of a piece.
+            let start = [30, 240, 1 << 14][below(3)] - below(30);
+            document.push_str(&filler[..start]);
+            for _ in 0..below(9) {
+                if below(5) == 0 {
+                    document.push_str(&long[below(long.len())]);
+                } else {
+                    document.push_str(parts[below(parts.len())]);
+                }
+            }
+            document.push_str(&filler[..[0, 1, 2, 3, 40, 300][below(6)]]);
+            let base = [0, 9, 100, 300][below(4)];
+            let reifiers = below(3);
+            let limit = reifiers * document.len();
+            let seen = quick_pass(document.as_bytes(), base);
+            let short = seen.longest_name.max(seen.longest_token) <= SHORT_NAME && seen.reifiers <= reifiers;
+            quick += usize::from(short);
+            if is_plain(document.as_bytes(), base, limit) {
+                plain += 1;
+                assert!(short, "{:?}", &document[start..]);
+            }
+        }
+        assert!(plain * 10 > quick * 7 && quick > 10_000 && quick < 30_000, "{plain} {quick}");
+    }
+
+    /// Nor does the quick pass call a long local part, blank node label or language tag short.
     #[test]
     fn the_quick_pass_sees_every_long_token() {
         for (token, length) in [("q:x\\,y", 3), ("_:x.y", 3), ("'x'@en-abcdefgh", 11), ("''^^q:xyz", 3), ("'''\"'''@en-abc", 6)] {

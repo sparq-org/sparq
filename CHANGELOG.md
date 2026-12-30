@@ -146,6 +146,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     that maps to no IRI, and the numbers above. An invalid `@base` no
     longer refuses the document, and an invalid blank node label no longer drops its statements.
   - Reading a stored JSON-LD document in another format can list its statements in another order.
+- **sparq-core:** loading Turtle and TriG looks for long names with vector instructions and, in
+  large documents, on all threads. With several threads this was a third of the time.
 - **sparq-jsonld:** the number `-0.0` typed as `xsd:double` becomes `0.0E0`, as the specification says.
   `untrusted::check_unique_keys` refuses a JSON text with a repeated key, and `quads::to_quads`
   (feature `oxrdf`, off by default) converts a document to `oxrdf` quads.
