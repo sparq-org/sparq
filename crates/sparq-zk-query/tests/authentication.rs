@@ -10,7 +10,7 @@ use sparq_zk_compose::driver::ProgramProver;
 use sparq_zk_query::{
     capacity::{Bounds, OpeningProfile},
     credential::SuiteEncoder,
-    interp::{evaluate, CredentialCells},
+    interp::{evaluate, evaluate_with_vocabulary, CredentialCells},
     lower::lower,
     statement::{Layout, Statement},
     witness::{prover_toml, prover_toml_suite_fixture as prover_toml_authenticated},
@@ -542,7 +542,14 @@ fn check_numeric_metadata(query: &str, read_prefix: &str) {
         (3, "key_class", "key_class"),
     ] {
         let mut forged = parse(&witnesses[i]);
-        let object = &mut forged["credential_0"][0]["object"];
+        // The quads are in the order of their digests, and only one has a literal.
+        let object = forged["credential_0"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .map(|quad| &mut quad["object"])
+            .find(|object| object["kind"] == json!(3))
+            .unwrap();
         let honest = object[field].clone();
         assert_ne!(honest, integer[field]);
         object[field] = integer[field].clone();
@@ -708,7 +715,12 @@ fn signed_key_witness(
         ]);
     }
     let bad_cells = vec![CredentialCells::supplied(operator_rows)];
-    let trace = evaluate(plan, &bad_cells, &SuiteEncoder).unwrap();
+    // The holder knows the signed text, and only the key of the changed cell is wrong.
+    let texts = read_sources
+        .iter()
+        .map(|(_, (object, _))| object.clone())
+        .collect();
+    let trace = evaluate_with_vocabulary(plan, &bad_cells, &SuiteEncoder, texts).unwrap();
     for (i, node) in plan.nodes().iter().enumerate() {
         if let sparq_zk_query::plan::Operator::Filter(input, _) = node.operator {
             let reads = changed
@@ -1534,9 +1546,11 @@ fn request_values_use_exact_verifier_encoded_keys_without_private_openings() {
     };
     let data = vec![authenticated::sign("<urn:s> <urn:p> <urn:o> .", 0)];
     let cells = vec![data[0].cells(0).unwrap()];
-    // A language string has no comparison key, so its row still opens the literal.
+    // The key of a number is enough. A string opens its text, which shows whether it has
+    // a value, and a language string has no comparison key.
     for (literal, opened) in [
-        (format!("\"{}\"", "a".repeat(100)), false),
+        ("5".into(), false),
+        (format!("\"{}\"", "a".repeat(100)), true),
         ("\"hello\"@en".into(), true),
     ] {
         let query = format!("SELECT ?x WHERE {{VALUES ?x {{{literal}}} FILTER(?x = {literal})}}");
