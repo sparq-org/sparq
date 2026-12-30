@@ -14,7 +14,9 @@ use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode};
 
 mod records;
+mod shared_log;
 pub use records::{Record, Records, Version, Written};
+pub use shared_log::{Image, Lease, Place, SharedLog, Step, Stream, Takeover};
 
 /// An opaque error: backend diagnostic strings can contain configuration and URLs.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -37,6 +39,9 @@ pub enum Error {
     /// The object store cannot do a conditional write, or does not check the condition.
     #[error("the object store does not support conditional writes")]
     Unconditional,
+    /// An object of the shared log is not what its name says.
+    #[error("an object of the shared log is damaged")]
+    Damaged,
 }
 
 fn opaque_error(error: object_store::Error) -> Error {

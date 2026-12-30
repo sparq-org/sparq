@@ -88,13 +88,17 @@ impl ObjectBlobStore {
 
 impl Records {
     /// `name` has parts of `a-z`, `0-9` and `-`, joined by `/`.
-    fn path(&self, name: &str) -> Result<Path, Error> {
+    pub(crate) fn path(&self, name: &str) -> Result<Path, Error> {
         if !name.split('/').all(plain) {
             return Err(Error::InvalidKey);
         }
         Ok(name
             .split('/')
             .fold(self.root.clone(), |path, part| path.join(part)))
+    }
+
+    pub(crate) fn store(&self) -> &dyn ObjectStore {
+        &*self.store
     }
 
     /// Read a record, or `None` when there is none.
