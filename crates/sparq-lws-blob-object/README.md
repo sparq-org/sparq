@@ -53,6 +53,12 @@ times, and skip foreign objects.
 `put_key_list`, `key_list`, `key_list_ids` and `delete_key_list` keep the key lists of
 snapshots at `<prefix>/pins/<id>`, with a decimal id. A list never changes: storing the same
 bytes again succeeds, and different bytes are refused. Blob listings pass over them.
+`records()` gives small objects at `<prefix>/writer/<name>` that change only under a
+condition: `create` needs that there is none, and `replace` names the version it replaces.
+When an answer is lost, both read the object to find out what happened. No two writes of one
+name may have the same bytes. Call `check_conditions(<random id>)` once before relying on
+them. It returns `Error::Unconditional` for a store that ignores a condition, and for
+`file://`, which cannot replace under one. The server does not use records yet.
 No conditional-delete generation is advertised.
 The server adapter rejects `delete_if_unchanged` with a backend error; the
 reconciler calls `delete` for entries with no generation.
