@@ -4,7 +4,9 @@
 //! [`plan_bgp`] chooses. Where the planner picks a bind join, the solutions found so far go
 //! to the sources as `VALUES` blocks. All other joins run in a [`StreamingJoin`].
 
-use crate::operators::{bgp_vars, fetch_leaf_relation, natural_join, rel_row_project};
+use crate::operators::{
+    bgp_vars, fetch_leaf_relation, natural_join, rel_row_project, separate_blanks,
+};
 use crate::planner::pattern_vars;
 use crate::pushdown::{bind_block_size, render_values_block};
 use crate::select::{Request, Select};
@@ -12,14 +14,14 @@ use crate::{
     parse_srj, Capability, FedError, FederatedSource, Interface, InterpError, Relation,
     ScatterPool, Solution, SolutionStream, SourceResolver, StreamOptions, StreamingJoin, SubQuery,
 };
-use oxrdf::{BlankNode, Term as RdfTerm, Triple};
+use oxrdf::Term as RdfTerm;
 use spargebra::algebra::Expression;
 use sparq_fedplan::{
     plan_bgp, JoinAlgo, JoinNode, PatternSources, PlanOptions, SourceDescriptor, Term,
     TriplePattern,
 };
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 
@@ -96,7 +98,7 @@ impl Select {
                         })
                     };
                     leaves.push(Leaf {
-                        joined: vars.iter().map(joins).collect(),
+                        joined: vars.iter().filter(|v| joins(v)).cloned().collect(),
                         vars,
                         patterns,
                         arms: vec![arm],
@@ -158,8 +160,8 @@ fn order(node: &JoinNode, out: &mut Vec<(usize, Option<JoinAlgo>)>) {
 struct Leaf {
     patterns: Vec<usize>,
     vars: Vec<String>,
-    /// For each variable, whether a pattern of another leaf uses it too.
-    joined: Vec<bool>,
+    /// The variables that a pattern of another leaf uses too.
+    joined: Vec<String>,
     arms: Vec<Arm>,
 }
 
@@ -176,7 +178,7 @@ enum Ask {
 }
 
 impl Arm {
-    fn fetch(&self, values: &str, vars: &[String], joined: &[bool]) -> Result<Relation, FedError> {
+    fn fetch(&self, values: &str, vars: &[String], joined: &[String]) -> Result<Relation, FedError> {
         let answer = match &self.ask {
             Ask::Fragment(tp) => fetch_leaf_relation(self.source.as_ref(), tp),
             Ask::Sparql(sub) => {
@@ -191,54 +193,17 @@ impl Arm {
                     .and_then(|body| parse_srj(&body).map_err(InterpError::BadSrj))
             }
         };
-        let answer = answer.map_err(|e| match e {
+        let mut answer = answer.map_err(|e| match e {
             InterpError::Source(e) => e,
             e => FedError::Transport(e.to_string()),
         })?;
-        static ANSWERS: AtomicUsize = AtomicUsize::new(0);
-        let scope = ANSWERS.fetch_add(1, Ordering::Relaxed);
-        let mut rows = Vec::with_capacity(answer.rows.len());
-        for row in &answer.rows {
-            let mut row = rel_row_project(&answer.vars, row, vars);
-            for (cell, joined) in row.iter_mut().zip(joined) {
-                if let Some(term) = cell {
-                    if rename_blanks(term, scope) && *joined {
-                        return Err(FedError::Unsupported(
-                            "two answers would have to be joined on a blank node".into(),
-                        ));
-                    }
-                }
-            }
-            rows.push(row);
-        }
+        separate_blanks(&mut answer, joined)?;
+        let project = |row: &Vec<_>| rel_row_project(&answer.vars, row, vars);
+        let rows = answer.rows.iter().map(project).collect();
         Ok(Relation {
             vars: vars.to_vec(),
             rows,
         })
-    }
-}
-
-/// Give the blank nodes of one answer their own names. Returns whether there are any.
-fn rename_blanks(term: &mut RdfTerm, scope: usize) -> bool {
-    match term {
-        RdfTerm::BlankNode(b) => {
-            *b = BlankNode::new_unchecked(format!("a{scope}_{}", b.as_str()));
-            true
-        }
-        RdfTerm::Triple(t) => {
-            let mut subject = RdfTerm::from(t.subject.clone());
-            let mut object = t.object.clone();
-            let found = rename_blanks(&mut subject, scope) | rename_blanks(&mut object, scope);
-            if let (true, Ok(subject)) = (found, subject.try_into()) {
-                **t = Triple {
-                    subject,
-                    predicate: t.predicate.clone(),
-                    object,
-                };
-            }
-            found
-        }
-        _ => false,
     }
 }
 
