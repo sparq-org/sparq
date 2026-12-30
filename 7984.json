@@ -1,0 +1,14 @@
+{
+ "pr": 7984,
+ "sha": "8f08107abb42b2ba4e3cbadd24743083183433d6",
+ "title": "fix(engine): right answers and less work in id-filter-fastpath",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
+ "joined": "2026-12-30T00:35:47.292585+00:00",
+ "hold_from": "2026-12-30T00:35:47.292585+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
