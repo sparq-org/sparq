@@ -68,6 +68,13 @@ fn golden_predicate_targets() {
     check("predicate_targets", "alice", &FormOptions::default());
 }
 
+/// RDF 1.2 annotations in a stable order, sh:values, the label role, a base
+/// direction and the classes under an abstract one.
+#[test]
+fn golden_annotated() {
+    check("annotated", "nora", &FormOptions::default());
+}
+
 /// #6284: every fixture source names its generated golden companion and the
 /// regeneration command, so a change scoped to one source file still sees the
 /// two-file rule (editing a source's content moves the golden JSON).
@@ -101,7 +108,7 @@ fn every_fixture_source_names_its_golden() {
         checked += 1;
     }
     assert!(
-        checked >= 8,
-        "expected the 8 fixture sources, checked {checked}"
+        checked >= 10,
+        "expected the 10 fixture sources, checked {checked}"
     );
 }

@@ -83,7 +83,7 @@
 #![forbid(unsafe_code)]
 
 use oxrdf::{GraphName, Quad, Triple};
-use oxttl::NQuadsParser;
+use oxttl::{NQuadsParser, NTriplesParser};
 use sparq_core::Graph;
 use std::collections::HashMap;
 
@@ -130,11 +130,32 @@ pub fn canonicalize_nquads(input: &str) -> Result<String, CanonError> {
 /// Parses an oxrdf-0.3 N-Quads document into [`Quad`]s (the input side of
 /// [`canonicalize_nquads`]). Surfaced so a caller that needs the parsed quads
 /// (e.g. to also issue identifiers) does not re-implement the parse.
+///
+/// Triple terms nested more than 128 deep are refused before parsing.
 pub fn parse_nquads(input: &str) -> Result<Vec<Quad>, CanonError> {
     parse_nquads_03(input)
 }
 
+/// Parses an N-Triples document with the same limit as [`parse_nquads`].
+pub fn parse_ntriples(input: &str) -> Result<Vec<Triple>, CanonError> {
+    check_nesting(input)?;
+    NTriplesParser::new()
+        .for_slice(input.as_bytes())
+        .map(|item| item.map_err(|e| CanonError::Bridge(e.to_string())))
+        .collect()
+}
+
+/// Terms hold triple terms by nesting boxes, so their depth is checked on the text.
+fn check_nesting(input: &str) -> Result<(), CanonError> {
+    match sparq_jsonld::rdf_text::check_turtle(input.as_bytes(), 0) {
+        Err(sparq_jsonld::rdf_text::NESTS_TOO_DEEPLY) => Err(CanonError::TripleTermDepthExceeded),
+        Err(other) => Err(CanonError::Bridge(other.to_string())),
+        Ok(_) => Ok(()),
+    }
+}
+
 fn parse_nquads_03(input: &str) -> Result<Vec<Quad>, CanonError> {
+    check_nesting(input)?;
     let mut quads = Vec::new();
     for item in NQuadsParser::new().for_slice(input.as_bytes()) {
         quads.push(item.map_err(|e| CanonError::Bridge(e.to_string()))?);
@@ -216,12 +237,11 @@ pub enum CanonError {
     /// blank nodes instead. sq-iaxd.
     NestedBlankNode,
     /// An RDF 1.2 triple term nests deeper than [`MAX_TRIPLE_TERM_DEPTH`].
-    /// Returned only by the opt-in `rdf12-triple-terms` profile's entry points
-    /// (`canonicalize_rdf12` and siblings), which pre-check depth iteratively
-    /// before any recursive descent — deeply-nested adversarial input fails
-    /// closed instead of risking a stack overflow. The variant itself is always
-    /// present (not feature-gated), per the `NestedBlankNode` precedent.
-    /// sq-x3oj2.
+    /// Returned by every entry point that parses text, and by the opt-in
+    /// `rdf12-triple-terms` profile's entry points (`canonicalize_rdf12` and
+    /// siblings), which pre-check depth iteratively before any recursive
+    /// descent. The variant itself is always present (not feature-gated), per
+    /// the `NestedBlankNode` precedent. sq-x3oj2.
     TripleTermDepthExceeded,
     /// An RDF 1.2 directional-language literal (`"…"@lang--ltr` / `--rtl`,
     /// [`oxrdf::BaseDirection`]) reached a **standard** (`rdf-canon`-backed)
@@ -700,6 +720,52 @@ mod tests {
             2,
             "two lines -> two quads"
         );
+    }
+
+    #[test]
+    fn text_nested_past_the_limit_is_refused_before_parsing() {
+        let nested = |depth: usize| {
+            format!(
+                "<http://ex/s> <http://ex/p> {}<http://ex/o>{} .\n",
+                "<<( <http://ex/s> <http://ex/p> ".repeat(depth),
+                " )>>".repeat(depth)
+            )
+        };
+        let edge = nested(MAX_TRIPLE_TERM_DEPTH);
+        assert_eq!(parse_nquads(&edge).unwrap().len(), 1);
+        assert_eq!(parse_ntriples(&edge).unwrap().len(), 1);
+        assert!(matches!(
+            canonicalize_nquads(&edge),
+            Err(CanonError::TripleTerm)
+        ));
+        let limits = CanonicalizationLimits {
+            max_input_bytes: usize::MAX,
+            max_quads: 10,
+            max_output_bytes: usize::MAX,
+            max_hndq_calls: 10,
+            max_permutation_steps: 10,
+        };
+        for depth in [MAX_TRIPLE_TERM_DEPTH + 1, 300_000] {
+            let deep = nested(depth);
+            for refused in [
+                parse_nquads(&deep).map(|_| ()),
+                parse_ntriples(&deep).map(|_| ()),
+                canonicalize_nquads(&deep).map(|_| ()),
+                canonicalize_nquads_bounded(&deep, &limits).map(|_| ()),
+            ] {
+                assert!(matches!(refused, Err(CanonError::TripleTermDepthExceeded)));
+            }
+        }
+        // Brackets in a literal are text.
+        let text = format!("<http://ex/s> <http://ex/p> \"{}\" .\n", "<<(".repeat(200));
+        assert_eq!(parse_nquads(&text).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn parse_ntriples_takes_no_graph_name() {
+        let triple = "<http://ex/s> <http://ex/p> \"o\"";
+        assert_eq!(parse_ntriples(&format!("{triple} .\n")).unwrap().len(), 1);
+        assert!(parse_ntriples(&format!("{triple} <http://ex/g> .\n")).is_err());
     }
 
     /// `parse_nquads` error path: malformed N-Quads must return `CanonError::Bridge`,

@@ -7,7 +7,7 @@ import { jsonLdConformanceLanes, jsonLdEarlReport } from "@/data/jsonld-conforma
 
 export const metadata: Metadata = {
   title: "JSON-LD processor API and store ingest conformance",
-  description: "Separate W3C JSON-LD measurements for the sparq-jsonld processor API and sparq-core Graph ingest over oxjsonld.",
+  description: "Separate W3C JSON-LD measurements for the sparq-jsonld processor API and sparq-core Graph ingest.",
 };
 
 export default function JsonLdConformancePage() {
@@ -34,32 +34,24 @@ export default function JsonLdConformancePage() {
           expand, compact, flatten, frame, toRdf and fromRdf. It reports{" "}
           {jsonLdEarlReport.passed}/{jsonLdEarlReport.total} applicable cases passing,
           including {jsonLdEarlReport.toRdfPassed}/{jsonLdEarlReport.toRdfTotal} toRdf cases.
-          It does not measure store ingest.
         </p>
         <p>
-          Store ingest uses <strong>sparq-core Graph over oxjsonld</strong> and has its own{" "}
-          <code>toRdf-ingest</code> ratchet, excluded from EARL. The switch to native ingest is
-          tracked in{" "}
-          <a href="https://github.com/sparq-org/sparq/issues/7342" className="text-primary underline underline-offset-4">
-            #7342
-          </a>.
-          Until that switch lands, both paths have separate results below.
+          A store loads JSON-LD through the same conversion. Each toRdf case
+          must also load into a <strong>sparq-core Graph</strong> just as the processor converts
+          it without options.
         </p>
       </div>
 
       <p className="max-w-3xl rounded-xl border border-amber-500/30 bg-amber-500/5 p-4 text-sm text-muted-foreground">
         <strong className="text-foreground">Measured floors, not conformance claims.</strong>{" "}
-        Full-manifest floors below retain any 1.0-only compatibility entries. The toRdf
-        runner uses sparq-jsonld for 1.1 cases and oxjsonld for 1.0-only compatibility cases. EARL omits 1.0-only entries and counts every
+        Full-manifest floors below include 1.0-only entries, which toRdf runs in the
+        processor&apos;s 1.0 mode. EARL omits 1.0-only entries and counts every
         other unexecuted entry as failed. A lane below its total is not claimed conformant.
-        Store ingest runs all 467 toRdf entries without skips, using input and base only;
-        unsupported options and remote loading are not emulated, and negatives check
-        rejection rather than exact W3C error codes.
       </p>
 
       <section aria-labelledby="lanes-heading" className="space-y-4">
         <h2 id="lanes-heading" className="text-lg font-semibold">
-          Processor API and store ingest ratchets
+          Processor API ratchets
         </h2>
         <ul className="grid gap-3 sm:grid-cols-2">
           {jsonLdConformanceLanes.map((lane) => {
@@ -79,11 +71,6 @@ export default function JsonLdConformancePage() {
                     <p className="text-xs text-muted-foreground">measured floor</p>
                   </div>
                 </div>
-                {lane.id === "toRdf-ingest" && (
-                  <p className="mt-3 text-xs text-muted-foreground">
-                    Excluded from EARL; failure ceiling {lane.failureCeiling}.
-                  </p>
-                )}
                 {complete ? (
                   <p className="mt-3 flex items-center gap-1.5 text-xs text-muted-foreground">
                     <CheckCircle2 className="size-3.5 text-[var(--success)]" aria-hidden />

@@ -102,7 +102,7 @@ const _: () = assert!(METHOD_VERSION == v3::VERSION);
 /// Parameter-set id for the fixed default V3 policy.
 pub const PARAMETER_SET: &str = "urn:sparq:vcq:params:risc0-exact:v3-default-policy";
 /// Backend pin: the vendored RISC Zero SDK version and the Succinct receipt kind.
-pub const BACKEND_PIN: &str = "urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct";
+pub const BACKEND_PIN: &str = "urn:sparq:vcq:backend:risc0-zkvm:3.2.0:succinct";
 /// Query dialect: SPARQL 1.1 under the pinned V3 graph-result engine snapshot.
 pub const QUERY_DIALECT: &str = "urn:sparq:vcq:dialect:sparq-sparql11-graph-results:v3";
 /// Query fragment: queries the V3 static admission accepts.
@@ -699,7 +699,7 @@ pub(crate) fn check_size(
 }
 
 /// Checks released rows from the verified journal; runs before challenge consumption.
-fn check_rows(rows: usize, bound: u32) -> Result<(), ProtocolError> {
+pub(crate) fn check_rows(rows: usize, bound: u32) -> Result<(), ProtocolError> {
     let requested = u64::try_from(rows).unwrap_or(u64::MAX);
     if requested > u64::from(bound) {
         return Err(ProtocolError::capacity(
@@ -716,7 +716,7 @@ fn check_rows(rows: usize, bound: u32) -> Result<(), ProtocolError> {
 
 /// Checks the verified journal result against the admitted contract.
 ///
-/// Shared with the V5 adapter, whose journal carries the same V3 result type.
+/// V5 shares the ASK and graph checks. Its SELECT bags have their own order.
 pub(crate) fn released_result(
     contract: ResultContract,
     result: &v3::CanonicalResult,

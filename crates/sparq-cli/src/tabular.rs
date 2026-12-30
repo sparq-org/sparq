@@ -1441,10 +1441,11 @@ fn compile_ref(
 /// compression extension (`.gz`/`.zst`/`.zstd`/`.bz2`), minus one format extension.
 fn table_stem(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let name = ["gz", "zst", "zstd", "bz2"]
-        .iter()
-        .find_map(|e| name.strip_suffix(&format!(".{e}")))
-        .unwrap_or(name);
+    // Only in lower case: the stem is part of the generated IRIs, which must not change.
+    let name = match sparq_codec::split_extension(name) {
+        (stem, _) if name[stem.len()..].bytes().any(|b| b.is_ascii_uppercase()) => name,
+        (stem, _) => stem,
+    };
     match name.rsplit_once('.') {
         Some((stem, _)) if !stem.is_empty() => stem.to_owned(),
         _ => name.to_owned(),
@@ -1474,7 +1475,7 @@ fn usage() -> ! {
          \n    --row-provenance    also emit <subject> prov:wasDerivedFrom\
          \n                        <base><table>/row/{{_row}}\
          \n    --sep <char|tab>    field separator (default ',')\
-         \n    --out <file.nt|.nq[.gz|.zst]>  stream the triples/quads out instead of loading\
+         \n    --out <file.nt|.nq[.gz|.zst|.bz2]>  stream the triples/quads out instead of loading\
          \n    --query <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count]\
          \n                        run one query over the loaded graph"
     );
@@ -1697,46 +1698,16 @@ fn build_sources(f: &Flags) -> Result<(Vec<ChunkIter>, bool), String> {
     Ok((srcs, quads))
 }
 
-/// Sink for `--out`: plain, `.gz`, or `.zst` N-Triples — finished EXPLICITLY so a failed
-/// trailer write is an error, not a silently-truncated archive.
-/// The file is a [`crate::OutFile`]: published over the path only once finished.
-enum OutSink {
-    Plain(std::io::BufWriter<crate::OutFile>),
-    Gz(flate2::write::GzEncoder<std::io::BufWriter<crate::OutFile>>),
-    Zst(Box<zstd::stream::write::Encoder<'static, std::io::BufWriter<crate::OutFile>>>),
-}
-
-impl OutSink {
-    fn create(path: &str) -> std::io::Result<OutSink> {
-        let w = std::io::BufWriter::new(crate::OutFile::create(path)?);
-        Ok(if path.ends_with(".gz") {
-            OutSink::Gz(flate2::write::GzEncoder::new(w, flate2::Compression::default()))
-        } else if path.ends_with(".zst") || path.ends_with(".zstd") {
-            OutSink::Zst(Box::new(zstd::stream::write::Encoder::new(w, 0)?))
-        } else {
-            OutSink::Plain(w)
-        })
-    }
-    fn writer(&mut self) -> &mut dyn Write {
-        match self {
-            OutSink::Plain(w) => w,
-            OutSink::Gz(w) => w,
-            OutSink::Zst(w) => w,
-        }
-    }
-    fn finish(self) -> std::io::Result<()> {
-        match self {
-            OutSink::Plain(w) => crate::finish_out(w),
-            OutSink::Gz(w) => w.finish().and_then(crate::finish_out),
-            OutSink::Zst(w) => w.finish().and_then(crate::finish_out),
-        }
-    }
-}
-
-/// Streams `reader` to the output `out_path` ([`OutSink`]), returning how many statements
-/// (lines) it wrote. The sink is dropped on any error, so its unfinished file is removed.
+/// Streams `reader` to the output `out_path`, compressed as its extension says, returning how
+/// many statements (lines) it wrote. The [`crate::OutFile`] is published over the path only once
+/// finished: the sink is dropped on any error, so its unfinished file is removed.
 fn stream_out(reader: &mut NtReader, out_path: &str) -> Result<u64, String> {
-    let mut sink = OutSink::create(out_path).map_err(|e| format!("creating {out_path}: {e}"))?;
+    let mut sink = crate::OutFile::create(out_path)
+        .and_then(|f| {
+            let codec = sparq_codec::Codec::from_path(out_path);
+            sparq_codec::Writer::new(std::io::BufWriter::new(f), codec)
+        })
+        .map_err(|e| format!("creating {out_path}: {e}"))?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut stmts: u64 = 0;
     loop {
@@ -1745,11 +1716,12 @@ fn stream_out(reader: &mut NtReader, out_path: &str) -> Result<u64, String> {
             break;
         }
         stmts += buf[..n].iter().filter(|&&b| b == b'\n').count() as u64;
-        sink.writer()
-            .write_all(&buf[..n])
+        sink.write_all(&buf[..n])
             .map_err(|e| format!("writing {out_path}: {e}"))?;
     }
-    sink.finish().map_err(|e| format!("finishing {out_path}: {e}"))?;
+    sink.finish()
+        .and_then(crate::finish_out)
+        .map_err(|e| format!("finishing {out_path}: {e}"))?;
     Ok(stmts)
 }
 
@@ -2529,6 +2501,7 @@ mod tests {
         assert_eq!(table_stem("people.csv"), "people");
         assert_eq!(table_stem("/a/b/people.csv.gz"), "people");
         assert_eq!(table_stem("x.csv.zst"), "x");
+        assert_eq!(table_stem("x.csv.GZ"), "x.csv");
         assert_eq!(table_stem("noext"), "noext");
     }
 

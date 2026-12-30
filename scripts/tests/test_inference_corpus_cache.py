@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # #4935 — the inference-conformance corpus AVAILABILITY decoupling.
 #
-# WHY a test at all. `Inference conformance (ratchet >= 1967 pass+divergence)` is a
+# WHY a test at all. `Inference conformance (ratchet >= 1969 pass+divergence)` is a
 # GATING check, and it used to re-download the OWL 2 test-case export from
 # web.archive.org over plain http:// on every single run. When that host had a bad
 # few minutes (merge group e5c2e01c, 2026-07-28: six 30 s connect timeouts) the
@@ -30,8 +30,8 @@
 #      still hard-fail. A cached corpus and a downloaded corpus are indistinguishable
 #      to the runner, so a genuine regression still reds.
 #
-#   4. ARCHIVE TRANSPORT — cache misses use HTTPS to fetch the same
-#      timestamped HTTP-origin snapshot, with the original SHA-256 pin intact.
+#   4. SOURCE — cache misses fetch the W3C-hosted export over HTTPS at its own
+#      SHA-256 pin, never web.archive.org, which refuses CI runners (HTTP 429).
 #
 # Hermetic: stdlib only (no PyYAML, no network, no gh, no cargo).
 # Run:  python3 scripts/tests/test_inference_corpus_cache.py
@@ -51,7 +51,7 @@ CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 FETCH_LIB = REPO_ROOT / "scripts" / "lib" / "fetch-retry.sh"
 FETCH_SCRIPT = REPO_ROOT / "scripts" / "fetch-inference-suites.sh"
 
-JOB_NAME = "Inference conformance (ratchet >= 1967 pass+divergence)"
+JOB_NAME = "Inference conformance (ratchet >= 1969 pass+divergence)"
 FETCH_STEP_CMD = "./scripts/fetch-inference-suites.sh"
 CACHED_PATHS = ("tests/w3c/owl2", "tests/w3c/rif-core")
 CACHE_RESTORE = "actions/cache/restore@"
@@ -61,22 +61,23 @@ MAIN_ONLY = "github.ref == 'refs/heads/main'"
 _JOB_KEY = re.compile(r"^ {2}[A-Za-z0-9_-]+:\s*$")
 
 
-class TestOwlArchivePin(unittest.TestCase):
-    # Only the archive transport changes; the captured resource stays HTTP.
-    def test_https_preserves_the_snapshot_and_digest(self) -> None:
+class TestOwlSourcePin(unittest.TestCase):
+    # The OWL floors were measured on exactly these bytes.
+    def test_the_w3c_copy_is_fetched_at_its_digest(self) -> None:
         script = FETCH_SCRIPT.read_text()
         expected = {
-            "OWL_SNAPSHOT": "20160703034201",
-            "OWL_URL": (
-                "https://web.archive.org/web/${OWL_SNAPSHOT}if_/"
-                "http://owl.semanticweb.org/exports/all.rdf"
-            ),
-            "OWL_SHA256": "446e9eae0488e7eb58a8bd7db92b5fb358316c63e3cad1749103cd912664bee4",
+            "OWL_URL": "https://www.w3.org/2009/11/owl-test/all.rdf",
+            "OWL_SHA256": "5383f1ddf4cf2f03703a2f886f41d4e5bc375633a1cfa94a03254fd89330f8bb",
         }
         for name, value in expected.items():
             with self.subTest(name=name):
                 assignments = re.findall(rf'^{name}="([^"]+)"$', script, re.MULTILINE)
                 self.assertEqual(assignments, [value])
+
+    def test_no_active_line_fetches_from_the_archive(self) -> None:
+        for line in FETCH_SCRIPT.read_text().splitlines():
+            if not line.lstrip().startswith("#"):
+                self.assertNotIn("web.archive.org", line)
 
 
 # --------------------------------------------------------------------------- #
@@ -264,7 +265,7 @@ class TestCorpusCacheWiring(unittest.TestCase):
             restore,
             -1,
             "the inference job has no actions/cache/restore step — the OWL 2 corpus is "
-            "being re-downloaded from web.archive.org on every gating run (#4935).",
+            "being re-downloaded from its host on every gating run (#4935).",
         )
         self.assertLess(
             restore,
@@ -284,7 +285,7 @@ class TestCorpusCacheWiring(unittest.TestCase):
             )
 
     def test_cache_key_busts_when_the_pins_change(self) -> None:
-        """The pins (OWL snapshot + sha256, RIF sha256) live in the fetch script, so
+        """The pins (OWL sha256, RIF sha256) live in the fetch script, so
         hashing it is what stops a stale corpus outliving a pin bump."""
         job = "\n".join(l for l in inference_job_lines() if not _is_comment(l))
         self.assertIn(
@@ -342,9 +343,9 @@ class TestRatchetNotWeakened(unittest.TestCase):
     def test_the_ratchet_floor_still_hard_fails(self) -> None:
         job = "\n".join(inference_job_lines())
         self.assertIn(
-            "RATCHET=1967",
+            "RATCHET=1969",
             job,
-            "the inference ratchet floor moved or vanished — the caching change must "
+            "the inference ratchet floor moved or vanished — a caching change must "
             "not touch it.",
         )
         self.assertIn(

@@ -66,12 +66,8 @@ the value-FILTER lane** (from machine-enforced to issuer-honesty-trusted), a NEW
 capability — not the equivalent of a value lie that keeps value and lexical in
 agreement. §5 states this plainly; it is not hand-waved away.
 
-The privacy-claims CI gate (`scripts/check-privacy-claims.sh`) path-excludes
-`research/**` (it defends the *outward* claim surface, not design records). The
-caveat wording proposed for the ZK `SKILL.md`, the `sparq-zk` README, and the
-`gap-register.md` CR-G8 row in §9 — which **is** on the scanned surface — is written
-negated / obligation-framed (and inline-marked where the gate's predicate regex
-over-matches) so it passes the live gate.
+The privacy gate (`scripts/check-privacy-claims.sh`) scans this record and the
+public wording proposed in §9. Both must state the limits of the claims.
 
 All gate counts here are the **measured `bb gates -s ultra_honk` `circuit_size`**
 already snapshotted and regression-gated at
@@ -416,17 +412,19 @@ added (the design says they are coming), nothing *structural* stops it consultin
 `value_component`. Fix: §8 promotes reject-list (v) to a structurally-enforced invariant
 and §8/§11-bead-4 expands the regression guard to the many-to-one datatypes.
 
-### 5.6 The long-term close — canonical issuance is a NAMED PRECONDITION, not just a future option
+### 5.6 Canonical issuance and issuer honesty
 
-The maintainer's own suggestion — *force issuers to issue only canonical-form values* —
-is, per the issuer-desync verdict, **elevated from a documented future option to a NAMED
-PRECONDITION for relying on the value lane in any adversarial-issuer setting.** If an
-issuer is contractually/technically required to emit canonical lexical forms AND
-`VALUE_HOOK = parse(canonical_lexical)`, then for that issuer class INV-VL is restored as
-an issuance invariant, value identity ≡ term identity for hooked datatypes, and the dual
-leaf could collapse back to a value-first single leaf (§7). Until such a conformance
-mechanism exists and is relied upon, **the value-FILTER lane over an adversarial issuer
-is sound only under the explicit honest-issuer-for-value assumption named in §5.2.**
+The proposed canonical-issuance precondition is **issuer self-attestation**.
+It identifies which issuer keys claim to follow the discipline. It gives the
+verifier no evidence that a particular `VALUE_HOOK` came from the committed
+lexical bytes. The value-FILTER lane still assumes an honest issuer. Attestation
+does not restore INV-VL against a malicious or compromised issuer.
+
+If the issuer actually emits canonical terms and computes
+`VALUE_HOOK = parse(canonical_lexical)`, the two agree at issuance. Using value
+equality for term identity would also require an explicit, audited allow-list
+of datatypes whose value handle is injective over canonical RDF terms. The
+many-to-one cases in §5.5 still need a separate lexical identity.
 
 ## 6. The host-side same-leaf co-binding at ingest (issuer-desync fix)
 
@@ -441,10 +439,8 @@ canonical value of its datatype:
   commits the dual leaf only if the parse succeeds and the lexical form is canonical
   (or it canonicalises and records that it did). A non-parseable / non-canonical lexical
   for a hookable datatype is a fail-closed ingest error, not a silent desync.
-- This does **not** prevent a *malicious external issuer* from committing a desynced leaf
-  off-sparq and signing it (only canonical-issuance conformance, §5.6/§7, closes that) —
-  but it guarantees sparq's own commitments are INV-VL-consistent and makes any desynced
-  leaf a deviation from sparq's published ingest behaviour.
+- This check applies to sparq's own ingest. An external issuer could still sign
+  inconsistent components, even after attesting to conformance (§5.6).
 
 This is off-circuit Rust; it is not a gate cost, but it is a real ingest cost and must be
 measured, not assumed negligible (§10 Q5).
@@ -466,9 +462,9 @@ Per the maintainer's "note the performance risk":
   FILTERs (string lane unchanged).
 - **Net.** Same FILTER gate win as value-only, at MORE commit-time cost, while carrying
   the lexical hash forever, **and** at the price of the removed INV-VL on the value lane
-  (§5.2). The maintainer accepted the commit-time trade explicitly (#769); §5.6's
-  canonical issuance is the path to retire both the carried lexical hash and the INV-VL
-  regression.
+  (§5.2). The maintainer accepted the commit-time trade explicitly (#769).
+  Dropping the hash would require the per-datatype conditions in §5.6.
+  Issuer honesty would still be required.
 
 ## 8. §3.4 must-keeps carried onto the DUAL leaf, with the verdict fixes folded in
 
@@ -642,10 +638,8 @@ instantiation) verdicts. Obligation-/negation-framed to pass
    guarantee), or is the honest downgrade to an issuer/ingest assumption accepted? The
    §4/§6 ingest parse + the §4 B1 range-decomposition cost must be `bb gates`-measured
    first.
-6. **Canonical-issuance conformance (§5.6):** is the canonical-issuance conformance
-   mechanism — now a NAMED precondition for relying on the value lane against an
-   adversarial issuer — wanted on the roadmap now (a §11 bead), or accepted as a stated
-   precondition that bounds when the value lane may be relied upon?
+6. Should the value lane require **canonical-issuance self-attestation** (§5.6)
+   to identify which issuers claim to follow the discipline?
 
 ## 11. Beads (orchestrator to create — ordered)
 
@@ -682,12 +676,10 @@ link, not duplicate: **sq-j506** (numeric lane in `encode`/`commit`), **sq-mslu*
    NaN payloads, decimal `"5.0"`/`"5.00"` at fixed `FD` — asserting they do NOT
    join/dedup. Plus a desync-detection test: the §6 fail-closed ingest rejects a
    non-canonical hookable lexical. Depends on 3.
-5. **Canonical-issuance conformance (NAMED PRECONDITION, §5.6).** Design + implement the
-   conformance mechanism that, for conforming issuers, restores INV-VL as an issuance
-   invariant and lets the leaf collapse back to the single value-first leaf (drop the
-   carried lexical hash). Second one-time recommit. Audit-gated. This is the named
-   precondition for relying on the value lane against an adversarial issuer, not merely a
-   roadmap nicety.
+5. **Canonical-issuance conformance (§5.6).** The proposed self-attestation
+   attributes the issuer-honesty assumption to specific keys. A value-only
+   representation would require an audited allow-list of injective datatypes
+   and a second recommit. Other datatypes keep their lexical identity.
 
 Suggested ordering / deps: **1** (register first) → **2** → **3** (depends on 2) → **4**
 (depends on 3) → **5** (depends on 4 + this draft's resolution). 2/3 are audit-gated
@@ -719,8 +711,8 @@ for the value-FILTER lane (not "the issuer could already lie about the value"; t
 keeps value and lexical in agreement). No untrusted party can exploit it (the
 scan/issuer chain still binds to a trusted signature), and a host-side same-leaf
 co-binding at ingest (§6, fail-closed) makes honest sparq ingest unable to desync.
-Canonical-issuance conformance (§5.6) is the NAMED PRECONDITION that restores INV-VL for
-conforming issuers and is the exit path that retires the dual leaf.
+Canonical-issuance self-attestation (§5.6) records the issuer's claim.
+The verifier still relies on issuer honesty for value↔lexical agreement.
 
 **Correction 2 (must-keep + term-identity):** the value-FILTER member MUST *instantiate*,
 not merely name, an explicit in-circuit range-decomposition of VALUE_HOOK (B1) and a
@@ -829,7 +821,7 @@ either derives BOTH the hook and the lexical hash from one successful strict
 canonical parse of the same bytes, or commits nothing. A rejected lexical is an
 ingest error for the dual-leaf lane, not a desynced leaf. (As everywhere in this
 record, this binds only sparq's OWN ingest — a malicious external issuer is
-unconstrained pending §5.6 canonical-issuance; issuer honesty on the value lane
+unconstrained even with §5.6 self-attestation. Issuer honesty on the value lane
 remains an unverified assumption under CR-G8.)
 
 ### 13.3 `xsd:date`

@@ -109,6 +109,12 @@ pub enum ServerError {
     /// included. Maps to 503 + `Retry-After` if a bounded restart still loses the race.
     #[error("resource changed during read")]
     ResourceChanged,
+
+    /// A shipping server could not obtain or decode the indexed bytes.
+    /// Refuse this request without retrying a partial authorization or query.
+    #[cfg(all(feature = "log-shipping", not(target_arch = "wasm32")))]
+    #[error("resource bytes unavailable")]
+    BytesUnavailable,
 }
 
 impl ServerError {
@@ -135,6 +141,8 @@ impl ServerError {
                 StatusCode::INSUFFICIENT_STORAGE
             }
             ServerError::ResourceChanged => StatusCode::SERVICE_UNAVAILABLE,
+            #[cfg(all(feature = "log-shipping", not(target_arch = "wasm32")))]
+            ServerError::BytesUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 }
@@ -172,8 +180,8 @@ impl IntoResponse for ServerError {
             _ => "bad request",
         };
         let mut resp = (status, public_body).into_response();
-        if matches!(self, ServerError::ResourceChanged) {
-            // The resource is being rewritten right now; an immediate retry will normally succeed.
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            // A new request can retry the full read, including authorization.
             resp.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,
                 axum::http::HeaderValue::from_static("1"),

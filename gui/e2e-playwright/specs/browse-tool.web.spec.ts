@@ -402,6 +402,7 @@ test("opening in Forms keeps edits to the same resource and asks before dropping
   await expect(leave).toContainText(`${EX}bea`);
   await leave.getByRole("button", { name: "Keep editing" }).click();
   await expect(leave).toHaveCount(0);
+  await expect(page.locator("[data-form-focus-picker]")).toBeFocused();
   await expect(label).toHaveValue("Rexy");
 
   await openInForms("bea");
@@ -411,11 +412,13 @@ test("opening in Forms keeps edits to the same resource and asks before dropping
   await openInForms("rex");
   await expect(label).toHaveValue("Rex");
 
-  // Choosing another resource by hand settles the question; editing that one does not revive it.
+  // Choosing another resource by hand replaces the question; editing that one does not revive it.
   await label.fill("Rexy");
   await openInForms("bea");
   await expect(leave).toBeVisible();
   await page.locator("[data-form-focus-picker]").selectOption({ label: "fido" });
+  await expect(leave).toContainText("fido");
+  await leave.getByRole("button", { name: "Discard edits and continue" }).click();
   await expect(label).toHaveValue("Fido");
   await label.fill("Fidoy");
   await expect(label).toHaveValue("Fidoy");

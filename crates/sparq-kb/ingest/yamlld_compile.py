@@ -354,6 +354,7 @@ _BASE_PREFIXES = {
     "prov": "http://www.w3.org/ns/prov#",
     "skos": "http://www.w3.org/2004/02/skos/core#",
     "dcterms": "http://purl.org/dc/terms/",
+    "dqv": "http://www.w3.org/ns/dqv#",
     "fabio": "http://purl.org/spar/fabio/",
     "cito": "http://purl.org/spar/cito/",
     "sigimpl": "https://w3id.org/zkp-sparql/sig-impl#",
@@ -380,6 +381,26 @@ def _esc(s: str) -> str:
         .replace("\r", " ")
         .replace("\t", " ")
     ).strip()
+
+
+# The metric that `pkg:confidence` measures, by the class of its subject.
+_METRIC = {
+    "pkg:Finding": "pkg:ConfidenceMeasurement",
+    "pkg:Source": "pkg:SourceReliabilityMeasurement",
+}
+
+
+def measurement(subject: str, metric: str, value: str) -> list[str]:
+    """The last statement of `subject` and, after it, the `dqv:QualityMeasurement` for its
+    `pkg:confidence`. Both forms carry the same `value`, so they cannot disagree."""
+    iri = "kb:quality-" + subject.split(":", 1)[1]
+    return [
+        f"  dqv:hasQualityMeasurement {iri} .",
+        f"\n{iri} a dqv:QualityMeasurement ;",
+        f"  dqv:isMeasurementOf {metric} ;",
+        f"  dqv:computedOn {subject} ;",
+        f"  dqv:value {value} .",
+    ]
 
 
 def _is_curie(s: str) -> bool:
@@ -454,17 +475,29 @@ class Emitter:
         # preserves insertion order).
         keys = [k for k in node if k not in ("@id", "@type")]
         rendered: list[str] = []
+        confidence: list[str] = []
         for k in keys:
             pred = self._pred(k)
             terms = self._obj_terms(k, node[k])
+            if pred == "pkg:confidence":
+                confidence += terms
             for t in terms:
                 rendered.append(f"  {pred} {t}")
         if not rendered:
             # a bare `nid a Type .` — close the type line.
             self.lines[-1] = self.lines[-1].rstrip()[:-1] + "."
             return
-        body = " ;\n".join(rendered) + " ."
-        self.lines.append(body)
+        body = " ;\n".join(rendered)
+        if not confidence:
+            self.lines.append(body + " .")
+            return
+        metrics = [_METRIC[t] for t in type_terms if t in _METRIC]
+        if len(confidence) != 1 or len(metrics) != 1:
+            raise CompileError(
+                f"node {nid}: a confidence needs one value on one pkg:Finding or pkg:Source"
+            )
+        self.lines.append(body + " ;")
+        self.lines += measurement(nid, metrics[0], confidence[0])
 
 
 def _fmt_decimal(v: Any) -> str:

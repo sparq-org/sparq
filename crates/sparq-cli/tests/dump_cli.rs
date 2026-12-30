@@ -250,7 +250,7 @@ fn dump_context_flag_missing_value_errors() {
 
 /// (sq-oy1f.4) DEFAULT-ON JSON-LD round-trip — the load-bearing invariant for making
 /// `jsonld` a default feature of the native CLI: with NO `--features` flag, the binary must both
-/// READ a JSON-LD input document (the `oxjsonld` parser, `sparq-core/jsonld`) and WRITE one back
+/// READ a JSON-LD input document (`sparq-core/jsonld`) and WRITE one back
 /// (the engine's JSON-LD writer, `sparq-engine/serialize-rdf`). This test is gated on the `jsonld`
 /// feature — which is in the CLI default set — so the default `cargo test -p sparq-cli` exercises
 /// the real JSON-LD parse path, while a `--no-default-features --features serialize-rdf` build (no
@@ -269,7 +269,7 @@ fn dump_jsonld_input_roundtrips_default_build() {
       }
     ]"#;
     let data = write(&dir, "g.jsonld", jsonld_in);
-    // Read JSON-LD in (oxjsonld parser), re-emit as expanded JSON-LD (engine writer).
+    // Read JSON-LD in, re-emit as expanded JSON-LD (engine writer).
     let (code, out, err) = run3(&["dump", s(&data), "jsonld", "jsonld-expanded"]);
     assert_eq!(code, 0, "JSON-LD in -> JSON-LD out must succeed in the default build; stderr: {err}");
     // The output is a JSON-LD node-object array carrying the parsed triples.

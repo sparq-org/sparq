@@ -10,6 +10,7 @@
 )]
 
 use spargebra::algebra::GraphPattern;
+use spargebra::term::GroundTerm;
 use spargebra::{Query, SparqlParser};
 use std::time::{Duration, Instant};
 
@@ -492,6 +493,11 @@ fn repeating_a_long_term_is_refused() {
         format!("PREFIX q: <http://q/{long}> INSERT DATA {{ <a:s> <a:p> {} }}", objects(&|i| format!("q:{i}")).join(",")),
         format!("PREFIX q: <http://q/{long}> INSERT DATA {{ <a:s> <a:p> {} }}", vec!["q:"; 5_000].join(",")),
         format!("BASE <http://q/{long}/> INSERT DATA {{ <a:s> <a:p> {} }}", objects(&|i| format!("<{i}>")).join(",")),
+        // Neither dot segments in the base nor an absolute path hide the base from the count.
+        format!("BASE <http://q/{}> INSERT DATA {{ <a:s> <a:p> {} }}", "a/../".repeat(4_000), objects(&|i| format!("<{i}>")).join(",")),
+        format!("BASE <http://q/{long}/> INSERT DATA {{ <a:s> <a:p> {} }}", objects(&|i| format!("</{i}>")).join(",")),
+        // The results are short, but each one reads the base.
+        format!("BASE <http://q/{long}> INSERT DATA {{ <a:s> <a:p> {} }}", objects(&|i| format!("<{i}>")).join(",")),
         format!("INSERT DATA {{ <http://q/{long}> <a:p> {list} }}"),
         format!("INSERT DATA {{ <a:s> <http://q/{long}> {list} }}"),
         format!("INSERT DATA {{ GRAPH <http://q/{long}> {{ <a:s> <a:p> {list} }} }}"),
@@ -522,4 +528,37 @@ fn ordinary_large_requests_are_accepted() {
     // One long literal is not repeated by the statements around it.
     let long = "x".repeat(2_000_000);
     assert_eq!(update_error(&format!("INSERT DATA {{ <a:s> <a:p> \"{long}\", 1, 2; <a:q> 3 }}")), None);
+}
+
+#[test]
+fn a_resolved_iri_keeps_no_room_for_its_base() {
+    let base = "x".repeat(10_000);
+    let query = format!("BASE <http://q/{base}> ASK {{ VALUES ?x {{ <a> }} }}");
+    let Ok(Query::Ask { mut pattern, .. }) = SparqlParser::new().parse_query(&query) else { panic!("an ASK") };
+    while let GraphPattern::Project { inner, .. } = pattern {
+        pattern = *inner;
+    }
+    let GraphPattern::Values { mut bindings, .. } = pattern else { panic!("{pattern}") };
+    let Some(GroundTerm::NamedNode(iri)) = bindings.remove(0).remove(0) else { panic!("an IRI") };
+    let iri = iri.into_string();
+    assert_eq!(iri, "http://q/a");
+    assert!(iri.capacity() < 100, "{}", iri.capacity());
+}
+
+/// An incomplete escape is ordinary text, whatever follows it.
+#[cfg(feature = "standard-unicode-escaping")]
+#[test]
+fn incomplete_unicode_escapes_are_read_as_text() {
+    let parse = |object: &str| SparqlParser::new().parse_query(&format!("ASK {{ ?s ?p {object} }}"));
+    for (escaped, plain) in [
+        (r#""\u0041""#, r#""A""#),
+        (r#""\U00000041\u00e9""#, r#""Aé""#),
+        (r"\u003Chttp://e/>", "<http://e/>"),
+        (r"\u0022\u0041\u0022", r#""A""#),
+    ] {
+        assert_eq!(parse(escaped).unwrap(), parse(plain).unwrap(), "{escaped}");
+    }
+    for text in [r#""é\u\é"u"#, r#""\u"#, r#""\u004""#, r#""\u+041""#, r#""\uD800""#, r#""\U0000é""#, r#""\u\u0041""#, r"\", r"\U"] {
+        assert!(parse(text).is_err(), "{text}");
+    }
 }

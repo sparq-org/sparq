@@ -138,6 +138,8 @@ pub fn export_delta<W: Write>(
             to.number()
         )));
     }
+    from.snapshot().open_all_named()?;
+    to.snapshot().open_all_named()?;
     let from_lines = quad_lines(from.snapshot());
     let to_lines = quad_lines(to.snapshot());
 

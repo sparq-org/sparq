@@ -31,8 +31,9 @@
 # to check each departure against independently reconstructed answers. Wrong
 # sparq answers, unreviewed splits and oracle failures fail the run.
 #
-# TRIGGER — NIGHTLY/HEAVY tier ONLY (schedule + workflow_dispatch), like
-# shacl-diff-fuzz.yml: this workflow never produces a check-run on a PR head
+# TRIGGER — HEAVY tier ONLY: on main at most once a day, when a crate changed since its last run,
+# and once a week anyway, because each run tries new seeds (ci/post-merge.toml); and by hand.
+# Like shacl-diff-fuzz.yml: this workflow never produces a check-run on a PR head
 # commit. fuzz.yml's `differential smoke` job runs fixed regression windows nightly.
 #
 # Third-party actions are pinned by full commit SHA (supply-chain hardening); the
@@ -51,11 +52,6 @@ on:
         description: "seeds per category shard (store-mode and Jena jobs keep their own caps)"
         required: false
         default: ""
-  # Daily heavy tier. 03:53 UTC — offset from ci.yml's coverage cron (03:17) and
-  # fuzz.yml (04:23) per the existing nightly stagger convention, so the heavy
-  # lanes do not contend for the same runner window.
-  schedule:
-    - cron: "53 3 * * *"
 
 permissions:
   contents: read
@@ -77,6 +73,9 @@ jobs:
   differential:
     name: nightly differential (sparq vs Oxigraph, ${{ matrix.name }})
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-differential-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     timeout-minutes: 45
     strategy:
       # Run every shard even if one finds a bug — one night then surfaces EVERY
@@ -228,6 +227,9 @@ jobs:
   jena:
     name: nightly differential (sparq vs Oxigraph and Jena)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-jena', github.run_id) }}
+      queue: max
     timeout-minutes: 30
     env:
       CATEGORY_CAP: "10000"

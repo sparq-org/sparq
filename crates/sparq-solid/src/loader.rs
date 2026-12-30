@@ -182,9 +182,9 @@ const ANNOTATION_NAMESPACES: [&str; 5] = [
 ];
 
 /// Whether the rules implement every ACP term triple `t` of an access-control resource uses:
-/// one of ACP's authorization-graph properties, a matcher attribute whose value is a concrete
-/// IRI or a named individual implemented for that attribute, and, in the `acp:`/`acl:`
-/// namespaces, one of the four modes the view decides.
+/// one of ACP's authorization-graph properties that links to an IRI or a blank node, a matcher
+/// attribute whose value is a concrete IRI or a named individual implemented for that attribute,
+/// and, in the `acp:`/`acl:` namespaces, one of the four modes the view decides.
 fn evaluates_acp(t: &[Term; 3]) -> bool {
     let Term::NamedNode(p) = &t[1] else { return false };
     let iri = match &t[2] {
@@ -211,12 +211,15 @@ fn evaluates_acp(t: &[Term; 3]) -> bool {
         };
     };
     match term {
-        "resource" | "accessControlResource" | "accessControl" | "memberAccessControl"
-        | "apply" | "allOf" | "anyOf" | "noneOf" => true,
-        // Applies a policy to the access-control resource itself. The rules do not read it, so
-        // an allow stated this way grants nothing; a deny must not be lost (see
+        // Each links to a node. The rules find nothing behind a literal, such as an IRI in quotes.
+        //
+        // `access` applies a policy to the access-control resource itself. The rules do not read
+        // it, so an allow stated this way grants nothing; a deny must not be lost (see
         // [`Role::AcrPolicy`]).
-        "access" => true,
+        "resource" | "accessControlResource" | "accessControl" | "memberAccessControl"
+        | "apply" | "allOf" | "anyOf" | "noneOf" | "access" => {
+            matches!(t[2], Term::NamedNode(_) | Term::BlankNode(_))
+        }
         "allow" | "deny" => value(ACL_NS, &["Read", "Write", "Append", "Control"]),
         "agent" => value(
             ACP_NS,
@@ -423,7 +426,7 @@ impl<'g> ControlWrites<'g> {
         self.graph.named().iter().filter_map(move |(n, g)| {
             graph_iri(n)
                 .filter(|iri| Some(*iri) != replaced && reads_as_control(iri, ACR_SUFFIX))
-                .map(|iri| (iri, g))
+                .map(|iri| (iri, &**g))
         })
     }
 
@@ -820,12 +823,12 @@ pub(crate) fn strip_reserved_graphs(graph: &mut Graph) -> Result<(), String> {
 
 /// Remove a view only when its slot exists; a durable drop rewrites surviving slots.
 pub(crate) fn drop_named_view(graph: &mut Graph, name: &Term) -> Result<(), String> {
-    if graph.named_graph(name).is_none() {
+    if graph.named_graph_index(name).is_none() {
         return Ok(());
     }
     view_write_fault()?;
     if graph.is_directory_backed() {
-        while graph.named_graph(name).is_some() {
+        while graph.named_graph_index(name).is_some() {
             graph.drop_named_durable(name)?;
         }
         Ok(())
@@ -1117,7 +1120,7 @@ pub(crate) fn named_graphs(graph: &Graph) -> impl Iterator<Item = (&str, &Graph)
     graph
         .named()
         .iter()
-        .filter_map(|(n, g)| Some((graph_iri(n)?, g)))
+        .filter_map(|(n, g)| Some((graph_iri(n)?, &**g)))
 }
 
 /// Assemble the full fact set: structural facts + the access-control graphs +

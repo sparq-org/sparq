@@ -64,6 +64,32 @@ test("trust-graph-authz: registered, and its honesty caveats are present in the 
   );
 });
 
+// The examples and the grammar of this specification run in crates/sparq-shaclc
+// (tests/spec_examples.rs), which finds them by the tag of their code block.
+test("shacl-compact-extended: registered as a proposal, with every tagged example kind", () => {
+  const spec = specBySlug("shacl-compact-extended");
+  assert.ok(spec, "specBySlug('shacl-compact-extended') must resolve");
+  assert.equal(spec.status, "unofficial");
+  const src = readFileSync(join(SITE, "specs", spec.source), "utf8");
+  for (const tag of [
+    "shaclc",
+    "shaclc-extended",
+    "shaclc-invalid",
+    "turtle",
+    "turtle-extended",
+    "turtle-refused",
+    "residual",
+    "ebnf",
+    "datatypes",
+  ]) {
+    assert.ok(src.includes("\n```" + tag + "\n"), `a ${tag} block must remain`);
+  }
+  const ids = [...src.matchAll(/#req\("(SCE-[A-Z0-9-]+)"\)/g)].map((m) => m[1]);
+  assert.equal(new Set(ids).size, ids.length, "requirement identifiers must be unique");
+  assert.match(src, /a strict parser rejects a document that uses any extension/);
+  assert.match(src, /MUST NOT return part of a\s+document/);
+});
+
 // [GPT-5.6] sq-tag1q.4 — pin the acceptance-critical SPARQL-CRDT design boundaries. These
 // assertions are deliberately exact enough that weakening the convergence claim, omitting
 // skolemisation, or moving WHERE evaluation to receivers makes the test fail.
@@ -106,6 +132,30 @@ test("sparql-crdt: registered with the required convergence and origin-evaluatio
     /Version-1 CRDT metadata.*MUST.*stored and exchanged out of band/,
     "the out-of-band journal/sidecar decision must remain explicit",
   );
+});
+
+// The requirement ids of solid-vector-api are its conformance surface: each is defined once,
+// every reference resolves (in this document and in the vector extension it builds on), and each
+// group of ids has a row in the implementation-status table.
+test("solid-vector-api: requirement ids are unique, resolvable and covered by the status table", () => {
+  const read = (slug) => readFileSync(join(SITE, "specs", specBySlug(slug).source), "utf8");
+  const src = read("solid-vector-api");
+  const ids = (text, fn) => [...text.matchAll(new RegExp(`#${fn}\\("([^"]+)"\\)`, "g"))].map((m) => m[1]);
+
+  // Typst reads a line that starts with "400." or "2022." as a numbered-list item.
+  assert.deepEqual(src.match(/^\s*\d{3,}\. .*$/gm), null, "a wrapped number became a list item");
+
+  const defined = ids(src, "rid");
+  assert.ok(defined.length > 0);
+  assert.deepEqual(defined, [...new Set(defined)], "a requirement id is defined twice");
+  for (const id of ids(src, "rref")) assert.ok(defined.includes(id), `dangling reference: ${id}`);
+
+  const inherited = ids(read("sparql-vector-genai"), "rid");
+  for (const id of ids(src, "vg")) assert.ok(inherited.includes(id), `no such requirement: ${id}`);
+
+  const status = src.slice(src.indexOf("= Implementation status"), src.indexOf("= Open questions"));
+  const groups = new Set([...status.matchAll(/`(SV-[A-Z]+)`/g)].map((m) => m[1]));
+  assert.deepEqual([...groups].sort(), [...new Set(defined.map((id) => id.replace(/-\d+$/, "")))].sort());
 });
 
 test("injectTocAndIds slugs numbered headings and builds a linked ToC", () => {

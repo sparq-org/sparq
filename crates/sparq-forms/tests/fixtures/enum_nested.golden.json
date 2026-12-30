@@ -107,6 +107,16 @@
               }
             }
           ],
+          "instantiable": {
+            "classes": [
+              {
+                "class": {
+                  "kind": "iri",
+                  "value": "http://example.org/Customer"
+                }
+              }
+            ]
+          },
           "constraints": {
             "min_count": 1,
             "max_count": 1,

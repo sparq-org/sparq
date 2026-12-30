@@ -28,9 +28,8 @@
 //!   EBV, by §17.4.1.2 (`IF`). When `ebv(c, μ) = false` it returns `false`; when `c`
 //!   **errors** (type error, unbound variable), `IF` errors, and an error in a
 //!   projection expression leaves `?flag` **unbound while keeping the row** (algebra
-//!   `Extend`, §18.5: when the expression evaluates to an error, `Extend` returns the
-//!   solution mapping unchanged, so the variable stays unbound; a `SELECT`
-//!   expression is `Extend` + `Project`, §18.2.4.4). So the
+//!   `Extend`, §18.5, leaves the mapping unchanged on error). The `SELECT` expression
+//!   adds `Extend` (§18.2.4.4) before `Project` (§18.2.5.2). So the
 //!   rewrite preserves the full trichotomy observably: `true` / `false` / unbound.
 //! * `Project` preserves bag cardinality (no `DISTINCT`), so the rewrite returns
 //!   exactly `|eval(P)|` rows.
@@ -59,10 +58,11 @@
 //!
 //! # Scope preconditions
 //!
-//! Same as TLP (deterministic `c`; no `EXISTS`; plain `SELECT` without
-//! `DISTINCT`/`ORDER`/`LIMIT`/aggregates at the oracle level) — see
-//! [`crate::tlp`] module docs, *Scope preconditions*. Additionally the flag variable
-//! must not occur in `P` or `c`; [`norec_queries`] picks a fresh name automatically.
+//! Both `P` and `c` must be deterministic. The two queries run separately, so even
+//! a deterministic predicate can give different counts if `P` selects different rows.
+//! [`crate::generate`] uses a fixed pattern with `OPTIONAL` and a deterministic predicate.
+//! The other [`crate::tlp`] scope preconditions apply. The flag variable must be
+//! absent from `P` and `c`. [`norec_queries`] picks a fresh name automatically.
 
 use crate::engine::SparqlEngine;
 use crate::tlp::run_select;

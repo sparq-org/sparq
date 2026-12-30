@@ -91,12 +91,14 @@ pub(crate) mod accept;
 mod accept_specificity;
 pub mod body_limit;
 mod clock;
+#[cfg(all(feature = "crdt-sync", not(target_arch = "wasm32")))]
+pub mod crdt;
+#[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+mod crypt_http;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod describe;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod drain;
-#[cfg(all(feature = "crdt-sync", not(target_arch = "wasm32")))]
-pub mod crdt;
 pub(crate) mod entity_tag;
 pub mod error;
 #[cfg(not(target_arch = "wasm32"))]

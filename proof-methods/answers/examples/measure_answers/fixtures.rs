@@ -4,6 +4,7 @@
 //! Public test data only; keys are generated per run.
 
 use oxrdf::Triple;
+use p256::elliptic_curve::Generate;
 use sparq_vcq_disclosed::fixtures as paper;
 use sparq_zk_answers::*;
 
@@ -16,7 +17,7 @@ const PREFIX: &str = "PREFIX bank: <https://bank.example/vocab#>\n";
 /// The answer methods this driver measures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
-    /// `full-disclosure:v1` with `eddsa-rdfc-2022`.
+    /// `full-disclosure:v4` with `eddsa-rdfc-2022`.
     Full,
     /// `selective-disclosure:v1` with `ecdsa-sd-2023`.
     EcdsaSd,
@@ -201,7 +202,7 @@ impl Issuers {
             iris,
             ed25519: (0..n).map(|_| sparq_vc::SigningKey::generate()).collect(),
             p256: (0..n)
-                .map(|_| p256::ecdsa::SigningKey::random(&mut rand_core::OsRng))
+                .map(|_| p256::ecdsa::SigningKey::generate())
                 .collect(),
             bbs2023: (0..n)
                 .map(|_| sparq_zkrdf::bbs::SecretKey::generate())
@@ -227,6 +228,7 @@ impl Issuers {
             sparq_zkrdf::Profile::AskV3 => Key::BbsAskV3,
             sparq_zkrdf::Profile::Matches => Key::BbsMatches,
             sparq_zkrdf::Profile::TypedMatches => Key::BbsTypedMatches,
+            sparq_zkrdf::Profile::CompactMatches => Key::BbsCompactMatches,
         };
         let entry = |i: usize, suffix: &str, key: Key| IssuerKey {
             issuer: self.iris[i].clone(),
@@ -245,7 +247,7 @@ impl Issuers {
                 .iter()
                 .enumerate()
                 .map(|(i, k)| {
-                    let point = k.verifying_key().to_encoded_point(true);
+                    let point = k.verifying_key().to_sec1_point(true);
                     let compressed = point.as_bytes().try_into().expect("33 bytes");
                     entry(i, "sd", Key::P256(compressed))
                 })

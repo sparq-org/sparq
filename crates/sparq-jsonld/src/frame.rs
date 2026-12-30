@@ -218,7 +218,8 @@ fn expanded_frame(frame_doc: &Json, options: &JsonLdOptions, loader: &dyn Docume
     let expanded = Rc::new(expand(frame_doc, &fr_opts, loader)?);
     if cacheable {
         FRAME_CACHE.with(|cache| {
-            cache.borrow_mut().insert((frame_doc.clone(), options.clone(), Rc::clone(&expanded)));
+            let entry = (frame_doc.clone(), options.clone(), Rc::clone(&expanded));
+            cache.borrow_mut().insert(entry, frame_doc.size());
         });
     }
     Ok(expanded)
@@ -512,6 +513,7 @@ mod output {
 
         /// Charges `n` bytes before they are allocated.
         pub(super) fn charge(&mut self, n: usize) -> Result<(), JsonLdError> {
+            crate::context::budget::poll()?;
             match self.left.checked_sub(n) {
                 Some(left) => {
                     self.left = left;
@@ -1314,6 +1316,7 @@ fn filter_subjects(
     let mut out = Vec::new();
     let memo = Memo::default();
     for id in sorted {
+        crate::context::budget::poll()?;
         if let Some(node) = graph_subjects.get(id) {
             if filter_subject(graph_subjects, node, frame_obj, flags, &memo)? {
                 out.push(id.clone());

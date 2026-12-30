@@ -796,3 +796,61 @@ mod guards {
         }
     }
 }
+
+/// A marker can outlive an interrupted Solid write even with no periodic sweep.
+#[tokio::test]
+async fn solid_boot_finishes_reclaims_before_readiness() {
+    use sparq_lws_core::store::{blob_fs::FsBlobStore, EmbeddedSparqClient, SparqClient};
+    let f = Fixture::new(Mode::Solid).await;
+    let key = "b1-0123456789abcdef0123456789abcdef";
+    let data = f.data();
+    {
+        let index = EmbeddedSparqClient::open_data_dir(&data).unwrap();
+        let blobs = FsBlobStore::open(data.join("blobs")).unwrap();
+        blobs.put(key, b"abandoned").unwrap();
+        assert!(index.begin_reclaim(key).await.unwrap());
+        assert!(blobs.exists(key).unwrap());
+    }
+    let server = f.boot().await;
+    server.stop();
+    let index = EmbeddedSparqClient::open_data_dir(&data).unwrap();
+    assert!(index.reclaiming().await.unwrap().is_empty());
+    assert!(!FsBlobStore::open(data.join("blobs"))
+        .unwrap()
+        .exists(key)
+        .unwrap());
+}
+
+/// A stuck delete leaves its marker for later. Other committed markers still
+/// finish, and neither a failed cleanup nor its retry prevents Solid boot.
+#[tokio::test]
+async fn solid_boot_continues_past_an_undeletable_blob_and_retries_next_time() {
+    use sparq_lws_core::store::{blob_fs::FsBlobStore, EmbeddedSparqClient, SparqClient};
+    let f = Fixture::new(Mode::Solid).await;
+    let data = f.data();
+    let blocked = "b1-0123456789abcdef0123456789abcdef";
+    let healthy = "b1-1123456789abcdef0123456789abcdef";
+    let obstacle = data.join("blobs/objects/01/23").join(blocked);
+    {
+        let index = EmbeddedSparqClient::open_data_dir(&data).unwrap();
+        let blobs = FsBlobStore::open(data.join("blobs")).unwrap();
+        std::fs::create_dir_all(&obstacle).unwrap();
+        blobs.put(healthy, b"abandoned").unwrap();
+        assert!(index.begin_reclaim(blocked).await.unwrap());
+        assert!(index.begin_reclaim(healthy).await.unwrap());
+    }
+    f.boot().await.stop();
+    {
+        let index = EmbeddedSparqClient::open_data_dir(&data).unwrap();
+        let blobs = FsBlobStore::open(data.join("blobs")).unwrap();
+        assert_eq!(index.reclaiming().await.unwrap(), [blocked]);
+        assert!(!blobs.exists(healthy).unwrap());
+        std::fs::remove_dir(&obstacle).unwrap();
+        blobs.put(blocked, b"accessible again").unwrap();
+    }
+    f.boot().await.stop();
+    let index = EmbeddedSparqClient::open_data_dir(&data).unwrap();
+    let blobs = FsBlobStore::open(data.join("blobs")).unwrap();
+    assert!(index.reclaiming().await.unwrap().is_empty());
+    assert!(!blobs.exists(blocked).unwrap());
+}

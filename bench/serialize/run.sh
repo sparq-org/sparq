@@ -6,7 +6,7 @@
 # Apache Jena (riot) and an oxrdfio scratch shim, on a deterministic generated
 # blank-node-free N-Triples corpus (never committed). No standard serialization
 # suite exists — corpus-based throughput with per-output round-trip gates is
-# the honest form (see bench/benchmarks.toml `serialize-bench` and
+# the honest form (see bench/benchmarks.d/serialize-bench.toml and
 # research/gap-serialize-2026-07.md).
 #
 #   PHASE A: sparq in-process serialize-only regime (store loaded ONCE;

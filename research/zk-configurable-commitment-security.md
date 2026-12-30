@@ -187,11 +187,12 @@ implemented** (sq-j506 / sq-xojl); the registry can record an ALREADY-ISSUED sel
     status leaf still fails the signed-commitment check); an unsigned or key-not-in-`K`
     commitment still fails; a graph committed under one method's leaf shape cannot be proven
     with a circuit expecting another shape (immutable-method property, §1 of the design).
-  - **Honest mitigants (named, not a substitute for audit):** (a) sparq's own ingest computes
-    both components from the same canonical bytes and **fails closed** on a parse mismatch, so
-    honest sparq ingest cannot self-desync; (b) a named **canonical-issuance precondition**
-    that, if conformed to, restores INV-VL. Neither binds an external malicious issuer
-    committing off-sparq. This is **CR-G8 obligation (1)/(4)** for the auditor.
+  - **CR-G8 obligations (1) and (4).** Sparq's own ingest derives both components
+    from the same canonical bytes and rejects a parse mismatch. The proposed
+    canonical-issuance precondition is issuer self-attestation. It attributes
+    the honest-issuer assumption to the signing key. It cannot establish that
+    the issuer followed the rule or restore INV-VL against a malicious or
+    compromised issuer. The value lane still relies on issuer honesty.
 - **term identity: sound ONLY IF reject-list (v) is structurally enforced.** Identity
   operators must read the `lexical_component` **only**, never the many-to-one `value_component`
   (`-0.0`/`+0.0` collapse, NaN payloads, decimal `"5.0"`/`"5.00"` at fixed scale — design

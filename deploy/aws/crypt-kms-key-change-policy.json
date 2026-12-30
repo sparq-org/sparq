@@ -1,0 +1,27 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadDataKeysUnderThePreviousKey",
+      "Effect": "Allow",
+      "Action": ["kms:Decrypt", "kms:ReEncryptFrom"],
+      "Resource": "arn:aws:kms:<REGION>:<ACCOUNT>:key/<PREVIOUS_KEY_ID>",
+      "Condition": {
+        "ForAllValues:StringEquals": { "kms:EncryptionContextKeys": ["pod", "scheme"] },
+        "Null": { "kms:EncryptionContextKeys": "false" },
+        "StringEquals": { "kms:EncryptionAlgorithm": "SYMMETRIC_DEFAULT" }
+      }
+    },
+    {
+      "Sid": "MoveDataKeysToTheNewKey",
+      "Effect": "Allow",
+      "Action": ["kms:ReEncryptTo"],
+      "Resource": "arn:aws:kms:<REGION>:<ACCOUNT>:key/<KEY_ID>",
+      "Condition": {
+        "ForAllValues:StringEquals": { "kms:EncryptionContextKeys": ["pod", "scheme"] },
+        "Null": { "kms:EncryptionContextKeys": "false" },
+        "StringEquals": { "kms:EncryptionAlgorithm": "SYMMETRIC_DEFAULT" }
+      }
+    }
+  ]
+}

@@ -2343,7 +2343,7 @@ pub fn graph_to_jsonld_with(graph: &Graph, form: JsonLdForm, prefixes: &Prefixes
 // ===========================================================================
 mod compact;
 pub use compact::{
-    parse_context_json, write_jsonld_compact, write_jsonld_document, ActiveContext, DocumentLoader,
+    parse_context_json, stop_when as stop_jsonld_when, write_jsonld_compact, write_jsonld_document, ActiveContext, DocumentLoader,
     Json as JsonLdValue, JsonLdDocument, JsonLdError, JsonLdErrorCode, JsonLdOptions, NoopLoader,
     RdfDirection, RemoteDocument,
 };
@@ -4565,7 +4565,7 @@ ex:bob
     /// Distinct blank nodes across the dataset (graph names and every graph's terms).
     fn blank_count(g: &Graph) -> usize {
         let mut v: Vec<String> = g.named().iter().map(|(n, _)| n.to_string()).collect();
-        for graph in std::iter::once(g).chain(g.named().iter().map(|(_, ng)| ng)) {
+        for graph in std::iter::once(g).chain(g.named().iter().map(|(_, ng)| &**ng)) {
             v.extend(nt_sorted(graph).iter().flat_map(|t| t.split(' ').map(str::to_string)));
         }
         v.retain(|t| t.starts_with("_:"));
@@ -5015,6 +5015,26 @@ ex:bob
         let tagged = |g: &Graph| nt_sorted(g).iter().filter(|t| t.contains("\"@en")).count();
         assert_eq!(nt_sorted(&g1).len(), 6, "{doc}");
         assert_eq!(tagged(&g1), 2, "{doc}");
+    }
+
+    // The writers use native JSON numbers for integers, also beyond the range where a double
+    // is exact.
+    #[test]
+    fn large_integers_survive_a_round_trip() {
+        let integer = "http://www.w3.org/2001/XMLSchema#integer";
+        let g0 = Graph::load_str(
+            &format!(
+                r#"<http://ex/a> <http://ex/p> "9007199254740993"^^<{integer}> ,
+                   "-1050118621198921729"^^<{integer}> , "123456789012345678901234"^^<{integer}> ."#
+            ),
+            "turtle",
+        )
+        .unwrap();
+        for form in [JsonLdForm::Expanded, JsonLdForm::Compacted] {
+            let doc = graph_to_jsonld(&g0, form);
+            let back = Graph::load_str(&doc, "jsonld").unwrap();
+            assert_eq!(nt_sorted(&back), nt_sorted(&g0), "{doc}");
+        }
     }
 
     // Type maps holding node objects are written as plain properties, which sparq's

@@ -1,7 +1,7 @@
 # sparq patches on top of i_overlay 4.5.2
 
-`src` is the source of the `i_overlay-4.5.2` crate from crates.io with the three changes
-below. `geo` uses this version for polygon overlays and buffers; the root
+`src` is the source of the `i_overlay-4.5.2` crate from crates.io with the four changes
+below. `sparq-geo` uses this version for polygon overlays, and `geo` for buffers; the root
 `[patch.crates-io]` table routes it here. The upstream test data, readme images and
 example files are left out. The published crate has no licence text, so `LICENSE-MIT` and
 `LICENSE-APACHE` are copied from the upstream repository at the commit of the release.
@@ -29,7 +29,15 @@ is skipped. `sparq-geo` rejects the line buffers where this is known to happen.
 `src/split/grid_layout.rs`. `add_segment` started from a rounded slope and counted up to the
 height one grid step at a time, which could take millions of steps for a long segment.
 
+## 4. Limit the work of splitting segments
+
+`src/split/limit.rs`, the loops in `src/split`, `src/core/simplify.rs`. Crossings are
+rounded to the grid and the segments compared again, and segments that nearly coincide can
+then meet more often each time, until the memory is full. `limit::within` runs overlays
+with a limit on the comparisons and the splits, and returns `None` above it. Without it
+there is no limit, as before. `sparq-geo` turns `None` into an error.
+
 ## Upstream
 
 Not yet offered upstream. Remove this directory and the `[patch.crates-io]` entry once `geo`
-uses a release with these changes.
+and `sparq-geo` use a release with these changes.

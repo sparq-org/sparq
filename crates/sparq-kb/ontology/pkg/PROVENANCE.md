@@ -35,7 +35,21 @@ method-relation predicates, so the bespoke surface **shrinks, it does not grow**
 | `pkg:followUpPriority` | no term carries a *targeted-follow-up ordering* over un-explored sources. |
 | `pkg:confidence` | no 0..1 numeric *confidence/epistemic-weight* literal exists in `schema:` / DPV / DC; minted as a bounded `xsd:decimal`, aligned to `schema:Rating`. Orthogonal to `pkg:assurance` (the enum epistemic-basis). |
 | `pkg:couldBeMergedWith` | a forward-looking *merge-candidacy* hint with no established precedent; `skos:related` is weaker and not symmetric-by-design. Minted as an `owl:SymmetricProperty`. |
-| `pkg:dependsOn` / `pkg:blockedBy` | the **single** task-dependency `owl:inverseOf` pair. There is deliberately **NO** `pkg:blocks`: bd's `blocks` edge is the *inverse-of-`pkg:dependsOn`* direction, modelled as `pkg:blockedBy`. Every shape / query names only these two predicates so a constraint cannot target an undefined property (design §2.2, must_fix-corrected). |
+| `pkg:dependsOn` / `pkg:blockedBy` | the **single** task-dependency `owl:inverseOf` pair. There is deliberately **NO** `pkg:blocks`: bd's `blocks` edge is the *inverse-of-`pkg:dependsOn`* direction, modelled as `pkg:blockedBy`. The subject of `pkg:blockedBy` is therefore the blocker, although the name suggests the task that waits. Every shape / query names only these two predicates so a constraint cannot target an undefined property (design §2.2, must_fix-corrected). |
+
+The facts about the current tree (`ingest_pkg.py --tree`) add these terms:
+
+| net-new term | why it cannot be reused |
+|---|---|
+| `pkg:Crate` | `schema:SoftwareSourceCode` is any code. The subclass names the workspace members, and the introspection queries list only `pkg:` classes. |
+| `pkg:devDependsOn` / `pkg:optionallyDependsOn` | `dcterms:requires` says "needed to work", which is wrong for a dependency of the tests or of a feature that is off. `pkg:dependsOn` has the domain `pkg:Task`, so a reasoner would type a crate as a task. |
+| `pkg:CrateFeature` | no vocabulary has a compile-time switch of a package. `pkg:Feature` is a type of issue. |
+| `pkg:ConformanceSuite`, `pkg:floor`, `pkg:floorBasis`, `pkg:isExtension` | EARL and DQV record one result of a run. A floor is a bound that may only rise, and it is meaningless without what it counts and whether a standard defines the suite. |
+
+They reuse `dcterms:requires`, `dcterms:isPartOf`, `dcterms:references` (record to record),
+`dcterms:isReferencedBy`, `cito:cites` (record to paper), `fabio:Expression` and `bibo:doi`
+(paper), and `schema:category` (family of a suite). A paper is not a `pkg:Source`: that class
+needs an explored status, and a citation does not say whether anybody read the paper.
 
 The rest reuses external vocabulary:
 
@@ -48,7 +62,7 @@ The rest reuses external vocabulary:
 | `pkg:about` | `rdfs:subPropertyOf dcterms:subject` |
 | `pkg:verdict` | `rdfs:subPropertyOf sig-impl:verdict`; values `sig-impl:yes/no/partial` |
 | `pkg:confidence` (the value) | `rdfs:subPropertyOf dqv:value`; the `dqv:value` of a named `dqv:QualityMeasurement` (kept as a convenience shorthand — see *DQV quality model* below) |
-| `pkg:assurance` | values `secx:Proven` ⊐ `secx:Claimed` ⊐ `secx:Conjectured` (see *dependency* below); also a `dqv:Metric` in the `pkg:EpistemicBasisDimension` |
+| `pkg:assurance` | values `secx:Proven` ⊐ `secx:Claimed` ⊐ `secx:Conjectured` (see *the assurance axis* below); also a `dqv:Metric` in the `pkg:EpistemicBasisDimension` |
 | quality measurements | `dqv:QualityMeasurement` + `dqv:isMeasurementOf` + `dqv:computedOn` + `dqv:value` + `dqv:inDimension` + `dqv:hasQualityMeasurement` |
 | supporting / refuting | `cito:supports` / `cito:citesAsEvidence` / `cito:disagreesWith` |
 | technique extends / uses-method-in | `cito:extends` / `cito:usesMethodIn` (sq-2489d.3 — replaces a bespoke method-relation predicate) |
@@ -121,20 +135,15 @@ only soft `skos:closeMatch` pointers (not `owl:equivalentClass`/hard imports), t
 alignment-with-the-repo decision, recorded here for auditability. A future
 consistency pass could canonicalise the whole repo to `https://schema.org/`.
 
-### Honest note — the `secx:` assurance axis is a forward dependency
+### Where the `secx:` assurance axis is defined
 
-`pkg:assurance` reuses `secx:Proven` / `secx:Claimed` / `secx:Conjectured`
-(namespace `https://w3id.org/zkp-sparql/sec-prop#`; the design's `secx:` prose-prefix
-= the sec-prop *extension* axis). **These three IRIs are defined in the DESIGN record
-`research/security-properties-ontology-design.md` §4.2.2 (epic `sq-0dksu`) and are
-NOT yet shipped as a committed `.ttl`/`.yaml.ld`** — the vendored
-`crates/sparq-trust/ontologies/zkp-sparql/vocab/sec-prop.yaml.ld` defines the eight
-*security properties* but not this assurance axis. They are referenced here by their
-stable `w3id.org` namespace so they unify automatically when `sq-0dksu` ships the
-extension. SHACL `sh:in` checks IRI identity only, so the guardrail fires correctly
-today regardless; but a downstream consumer that *dereferences* `secx:Proven` will
-not resolve it until `sq-0dksu` lands. A bead should track shipping the `secx:`
-assurance individuals (captured as discovered work).
+`pkg:assurance` reuses `secx:Proven` / `secx:Claimed` / `secx:Conjectured` (namespace
+`https://w3id.org/zkp-sparql/sec-prop#`; the `secx:` prefix marks the sec-prop *extension*). They
+are published with labels, definitions and their order (`secx:AssuranceAxis`) in
+[`secprop-ext.ttl`](../../../sparq-secprop-vocab/ontologies/secprop-ext.ttl), next to the rest of
+the extension. The design record is `research/security-properties-ontology-design.md` §4.2.2. The
+test `assurance_levels_are_the_published_ones` keeps `pkg.shapes.ttl` and the compiler equal to
+that file. SHACL `sh:in` compares IRIs only, so the shapes do not need to load it.
 
 ## Namespace
 
@@ -149,7 +158,7 @@ a Rust constant in `../../src/vocab.rs` and byte-pinned against `pkg.ttl` by the
 
 - `crates/sparq-kb` (this crate) — ships the ontology + shapes + example as data, and
   the `validate` feature drives `sparq-shacl` over them (the dogfooding test).
-- Phase-2 ingestion PoC (`sq-2m6zm.2`) — projects `.beads/issues.jsonl` + the
+- Ingestion (`sq-2m6zm.2`) — projects `.beads/issues.jsonl` + the
   AGENTS.md gate matrix + Skills frontmatter into `pkg:`-typed triples, gated on
   these shapes.
 

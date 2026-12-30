@@ -1,0 +1,15 @@
+# sq-hmd7l.7 — materialization same-box comparison vs Jena / VLog / Nemo
+# sq-hmd7l.30/.31 — VLog + Nemo columns wired with VALIDATED OWL-RL/RDFS encodings.
+[[benchmark]]
+id          = "materialize-competitors"
+name        = "Materialization same-box comparison — sparq OWL-RL/RDFS closure vs Jena / VLog / Nemo on LUBM"
+category    = "inference"
+measures    = "OWL-RL/RDFS closure materialization wall time + closure triple count on LUBM(1) ABox+TBox vs Apache Jena (OWL-subset/RDFS), VLog, and Nemo. The VLog + Nemo columns run VALIDATED Datalog encodings that reproduce sparq's closure SET-FOR-SET (owl=150589, rdfs=126732 @ LUBM(1)); closure-triple-count oracle is asserted before any timing"
+invoke      = "VLOG=/path/to/vlog NEMO=/path/to/nmo scripts/bench/materialize-same-box.sh   # LUBM_UNIVS/MAT_ITERS/ONLY tunable; ONLY=sparq LUBM_UNIVS=1 is the exit-0 acceptance path. Non-canonical on the work box; the canonical univ>=100 run is sq-hmd7l.32 on a quiet EC2 box"
+source      = "scripts/bench/materialize-same-box.sh; scripts/bench-adapters/{jena_reason_adapter.java,vlog_adapter.py,nemo_adapter.py}; bench/reason-encodings/{vlog/*.dlog,nemo/*.rls} (VALIDATED encodings, sq-hmd7l.30/.31)"
+dataset     = "REUSES bench/lubm/ LUBM(1) ABox+TBox (-univ 1 -seed 0, ~103k triples; sha256-pinned UBA generator)"
+quiet_box_sensitive = true
+pinning     = "LUBM(1) -univ 1 -seed 0 (same PIN as the lubm suite); the closure counts (owl=150589, rdfs=126732) are pinned in the harness KNOWN_CLOSURE oracle; competitor binary versions pinned at gather time (VLog + Nemo built from source)"
+records_to  = "bench/competitor-results/<engine>-materialize-<UTC>.json (git-ignored envelope); the canonical run records to bench/canonical-competitor-results/<date>/ (sq-hmd7l.32)"
+featured    = false  # sparq/vlog/nemo columns run; canonical univ>=100 numbers are sq-hmd7l.32's job
+status      = "implemented"

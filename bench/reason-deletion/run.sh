@@ -6,7 +6,7 @@
 #
 #   1. ensures the corpus exists (gen.sh -> gen_reason_deletion.py): a deterministic
 #      LUBM-class synthetic ABox at the tier's unit count (units column of expected.tsv).
-#   2. runs the EXISTING, UNMODIFIED driver example
+#   2. runs the incremental driver example
 #        crates/sparq-reason/examples/incremental_olympics_bench.rs
 #      on that corpus. The example itself performs the randomized insert/delete batches
 #      (fixed-seed xorshift; ABox-only sampling) across three workloads — RDFS
@@ -30,7 +30,7 @@
 #   REASONDEL_TIERS="small medium"  tier names (rows of expected.tsv; default per-commit
 #                                   pair; add "large" for the nightly/EC2 tier)
 #   BIN=<path>                      driver binary (default:
-#                                   target/release/examples/incremental_olympics_bench;
+#                                   ${CARGO_TARGET_DIR:-target}/release/examples/incremental_olympics_bench,
 #                                   built automatically if absent)
 #   REASONDEL_CACHE=<dir>           corpus + envelope cache (default /tmp/reason-deletion)
 #   REASONDEL_JSON_OUT=<path>       envelope path (default $REASONDEL_CACHE/
@@ -46,7 +46,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
-BIN="${BIN:-$ROOT/target/release/examples/incremental_olympics_bench}"
+BIN="${BIN:-${CARGO_TARGET_DIR:-$ROOT/target}/release/examples/incremental_olympics_bench}"
 GEN="$ROOT/bench/reason-deletion/gen.sh"
 EXP="$ROOT/bench/reason-deletion/expected.tsv"
 CACHE="${REASONDEL_CACHE:-/tmp/reason-deletion}"

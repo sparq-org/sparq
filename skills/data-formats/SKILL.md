@@ -57,17 +57,23 @@ use `temporal::ExactTimeline`, `ExactTemporal`, or `Graph::exact_temporal_value(
 These borrow the original fraction and compare integer seconds plus lexical digits,
 without allocation; work is linear in literal length. `ExactTimeline::whole_micros()`
 gives an integer that never contradicts `compare_total`, for abbreviated sort keys; values
-in the same microsecond still need the full comparison. Legacy `Timeline`/`Temporal`
+in the same microsecond still need the full comparison. `ExactTimeline::fraction()` is the
+borrowed digits, whose length bounds the cost of a comparison. Legacy `Timeline`/`Temporal`
 and `Graph::temporal_value` contain approximate floating values; vector/cache consumers
 retain them, but query equality/order must use the exact keys. `year_within_capacity`
 checks an explicit year range separately from ordinary datatype validity.
+For a parsed `ExactTemporal` value `t`, use `(t.kind as u8, t.timeline.equality_key())`
+as a hash key for equality. It includes timezone presence, whole seconds adjusted for
+any offset, and fractional digits with trailing zeros removed.
 Malformed Unicode returns `None` without slicing panics. `dateTimeStamp` requires a timezone.
 Raw RDF temporal literals undergo no XML preprocessing; string casts are separate constructors.
 `Graph::open` ignores legacy `numerics.bin`/`temporals.bin` and both v2 caches,
 which could contain padded raw literals, and recomputes values from the dictionary.
 It does not rewrite old caches or drop ill-typed RDF terms. Current writers use
-`numerics-v3.bin` with header `SPQNUM03` and `temporals-v4.bin` across ordinary,
-compressed and external builds. Older numeric headers can contain underflowed
+`numerics-v3.bin` with header `SPQNUM3a` to `SPQNUM3d` and `temporals-v4.bin` across ordinary,
+compressed and external builds. The header letter saves the first numeric filter a
+dictionary scan; `SPQNUM03` files still open and scan on first use, but an earlier release
+rebuilds the cache of a lettered file in memory on each open. Older numeric headers can contain underflowed
 zeros. Opening those archives rebuilds the numeric cache in memory, as for
 missing or wrong-sized cache files. To persist a
 migrated archive, call `Graph::open(old)?.save(new)?` with a separate destination.
@@ -100,8 +106,22 @@ and using bounds. Forks and rebuilt indexes start without bounds.
 
 ## Named graph access
 
-`Graph::named` is private. Read `graph.named()` (an ordered slice) or
-`graph.named_graph(&name)`. Exact lookups use an in-memory side index;
+`Graph::named` is private. Read `graph.named()` (an ordered slice of
+`(Term, NamedGraph)`; `NamedGraph` derefs to `Graph`, so write `&**g` where a
+`&Graph` value is needed) or `graph.named_graph(&name)`. A store's named graph opens
+its slot (layout check, swap recovery, log replay) on first access, so `Graph::open`
+reads the manifest and does no file work per named graph.
+Names and `named_graph_index` never open a slot; `NamedGraph::is_open()` reports whether one
+has opened. A slot that cannot open fails alone: it stays unopened, the next access tries it
+again, writes to it are refused before anything is logged, and the rest of the store stays
+usable. `NamedGraph::try_graph()`, `graph.try_named_graph(&name)` and
+`graph.for_named_graphs_with_prefix` (which passes a `&NamedGraph`) let you handle that error;
+`named_graph(&name)` and dereferencing a `NamedGraph` panic. Call `graph.open_all_named()?`
+to open every slot now, and before `snapshot` or a `TransactionManager`, which read them all
+and cannot return an error; `graph.try_fork()?` is `fork` with that error. `compact`, `vacuum` and `save` open every slot
+themselves and return the error. A store with no unopened slot removes undeclared slot
+residue as it opens; otherwise `compact` or `vacuum` removes it.
+Exact lookups use an in-memory side index;
 `graph.named_graph_index(&name)` returns the first matching Vec position for
 `apply_delta_to_named`. Positions can change after removal and are not durable slot IDs.
 Duplicate names retain their original order and resolve to the first member. Use `add_named`, `extend_named`, `set_named`,
@@ -137,6 +157,8 @@ to checkpoint. Direct
 frames first. `finish_txn()` checkpoints when retained journal bytes reach the internal
 `JOURNAL_CHECKPOINT_BYTES` limit (128 KiB), bounding recovery work while amortizing
 checkpoint writes across small updates. A single frame can exceed that limit.
+Until `finish_txn()`, `check_writable()`, a second commit and the engine's update entry
+points all refuse. After an interrupted materialization, reopen the store.
 
 For an actor or other serial writer, call `begin_group()?`, run journaled updates
 with their usual materialization and `finish_txn()`, then `commit_group()?` before
@@ -158,13 +180,14 @@ slot directories and manifest changes before truncating the journal. The first l
 checkpoint on an older manifest writes a version-3 image. Later layout checkpoints
 append slot changes and fold history once the manifest grows beyond a bounded share of the
 live image. Compaction folds manifest history on rewrite and packs eligible small named
-graphs while preserving their dictionary IDs. When the outside lock is held, compaction
+graphs while preserving their dictionary IDs. A rewritten base, with every named graph in it, is
+opened and checked in staging before it replaces the old one; if that fails the store is unchanged. When the outside lock is held, compaction
 can also migrate full bases in a clean image and preserve the permutation encoding of
 bases that stay full. For downgrade,
 open the store with the current build and call `save` into a fresh directory.
 Base rewrites and saves checkpoint first and refuse unfinished materialization;
 writable open checks access to existing logs, checks that missing logs can be created,
-and checkpoints after ordered replay. Missing logs for compact child bases are retained
+and checkpoints after ordered replay; a named graph's slot does this when it first opens. Missing logs for compact child bases are retained
 from the first append. Switching between parent and child
 journals checkpoints the earlier completed transaction to preserve their recovery order.
 `close(self)` consumes the handle, refuses unfinished materialization and reports checkpoint errors;
@@ -178,6 +201,37 @@ leave the whole update committed; callers must reopen before accepting further w
 Compaction packs sparse named slots throughout the tree even when no graph has pending
 triples, reclaiming both interior holes and the allocation cursor left by trailing drops.
 
+### Log-shipped stores
+
+Enable `sparq-core/log-shipping` (off by default, implies `mmap`). Use
+`Graph::open_writer(&data.join("index"), ShipConfig::default())` with
+`sparq_core::shipping::ShipConfig`. Reserve the sibling `ship/` for its retained
+journal frames. The byte limits `segment_bytes` and `max_bytes` default to 16 MiB
+and 1 GiB. Both must be positive. Rotation removes the oldest closed segments
+as necessary and retains a single oversized entry.
+
+Use the journal protocol above for every update. The writer manages the reserved
+graph `urn:x-sparq:position` and refuses updates targeting it, including a drop of
+all graphs. Use `graph.shipping_history()?.classify(position)` to test inclusion
+across restarts. Each writer open starts a new timeline.
+
+1. Between groups, call `writer.save_shipping_image(&image)?` for a new image,
+   or `Graph::mark_shipping_image(&copy)?` on a complete checkpointed copy.
+2. Call `Graph::bootstrap_replica(&image, &dest)?` with an absent destination.
+   Reopen with `Graph::open_replica(&dest)?`.
+3. Get a cloneable reader with `writer.ship_reader().unwrap()`. Its `head()?`
+   reports the published history and oldest retained predecessor. Request
+   `reader.read_after(replica.shipping_history()?.position(), byte_budget)?`.
+   Pass each nonempty batch to `replica.apply_shipped(&bytes)?`. After a durable
+   error reopen and resume at the recovered position. For `ReadError::Gone` or
+   `ReadError::NotOnHistory`, bootstrap again. Protect the feed like the full store.
+
+Ordinary writable opens refuse protected markers. With the feature enabled,
+`Graph::open_read_only` can read closed writers, replicas and images.
+`Graph::open_without_shipping` explicitly returns a writer to ordinary use.
+Ordinary saves and restores produce `root` stores. Turning shipping back on starts
+an unrelated history. Compaction and vacuum preserve the role and retained feed.
+
 ## Quickstart
 
 Add the dependency (HDT is a separate, native-only crate):
@@ -186,6 +240,7 @@ Add the dependency (HDT is a separate, native-only crate):
 # Cargo.toml
 [dependencies]
 sparq-core = "0.1"            # default features include `parallel` (native)
+sparq-codec = "0.1"           # OPTIONAL — only if you load .gz / .bz2 / .zst files
 sparq-hdt  = "0.1"            # OPTIONAL — only if you load .hdt archives
 # To filter an HDT during its SPO decode instead of building the full Graph:
 # sparq-hdt = { version = "0.1", features = ["load-filter"] }
@@ -204,9 +259,8 @@ use sparq_core::Graph;
 //   `sparq-cli` and `sparq-server` BINARIES enable `jsonld` by DEFAULT (a maintainer-directed
 //   exception), so they read/write JSON-LD out of the box; a library embedder opts in explicitly.
 //   Every JSON-LD loader (`load_reader` included: it reads JSON-LD whole first) refuses, with an
-//   `Err` and before parsing, a document whose arrays and objects nest more than 128 levels deep,
-//   whose `@context` chains term definitions more than 128 long or holds an array of more than
-//   128 entries, or that uses `@import` (`sparq_jsonld::untrusted`).
+//   `Err`, a document whose arrays and objects nest about 128 levels deep, whose `@context` chains
+//   term definitions that long, or that expands far beyond its size.
 //   sq-f47w1 (survey §B1): RDF/XML ("rdfxml"/"rdf-xml"/"application/rdf+xml")
 //   likewise needs the OPT-IN `rdfxml` feature on `sparq-core` (OFF by default — it links
 //   `oxrdfxml`/`quick-xml`, kept off the lean wasm bundle); without it those strings error
@@ -218,11 +272,12 @@ use sparq_core::Graph;
 //   namespace or value used many times) or that nests triple terms more than 128 or elements
 //   more than 2,048 deep, or has more than 1,000 attributes on an element or 1,000 namespace
 //   declarations in scope, is refused with an `Err`. Namespace entities such as `&owl;` are unaffected.
-//   Turtle, TriG, N-Triples and N-Quads loaders have no such limit, since bulk loads trust their
-//   input. For an untrusted document call `sparq_core::untrusted::check_untrusted(bytes, format,
-//   base)` first (feature `untrusted-rdf`, implied by `rdfxml`). Code that calls `oxttl` or
-//   `oxrdfxml` itself has the same checks in `sparq_jsonld::rdf_text` and
-//   `sparq_core::untrusted::rdfxml`.
+//   Turtle and TriG that a loader holds whole are refused in the same way when names of more than
+//   256 bytes, or triples with many reifiers or annotations, repeat too much text. `load_reader`
+//   and the disk builders have no such limit, since bulk loads trust their input. For documents
+//   that other people send to a server, call `sparq_core::untrusted::check_untrusted(bytes,
+//   format, base)` first (feature `untrusted-rdf`, implied by `rdfxml`). Code that calls `oxttl` or `oxrdfxml` itself has the same checks in
+//   `sparq_jsonld::rdf_text` and `sparq_core::untrusted::rdfxml`.
 let ttl = r#"@prefix ex: <http://ex/> .
 ex:alice ex:knows ex:bob ."#;
 let g = Graph::load_str(ttl, "turtle").expect("parse");
@@ -496,6 +551,27 @@ pub fn graph_from_reader_timed<R: BufRead>(reader: R, t: &mut StageTimings) -> R
 pub fn save(graph: &Graph, path: impl AsRef<Path>) -> Result<(), Error>
 ```
 
+`sparq-codec`, compressed files for any loader that takes a reader:
+
+```rust
+#[non_exhaustive] pub enum Codec { Gzip, Bzip2, Zstd }
+impl Codec { pub fn from_path(path: impl AsRef<Path>) -> Option<Codec> }  // .gz .bz2 .zst .zstd, any case
+pub fn split_extension(path: &str) -> (&str, Option<Codec>)               // "a.nt.gz" -> ("a.nt", Gzip)
+
+// READ: the codec is detected by content. `open` also takes `zstd --long` frames, and reports
+// an empty or cut-off file as truncated when its name says it is compressed.
+// `from_open_file` reads an open file, such as standard input, from its position.
+pub fn open(path: impl AsRef<Path>) -> io::Result<Reader<File>>
+pub fn from_open_file(file: File) -> io::Result<Reader<File>>
+impl<R: Read> Reader<R> { pub fn new(inner: R) -> io::Result<Self>; pub fn codec(&self) -> Option<Codec> }
+
+// WRITE: `None` passes bytes through. `finish` writes the trailer.
+impl<W: Write> Writer<W> {
+    pub fn new(inner: W, codec: Option<Codec>) -> io::Result<Self>;
+    pub fn finish(self) -> io::Result<W>;
+}
+```
+
 ## Common recipes
 
 **1. Load a compressed N-Triples dump with the fast parallel streaming path.**
@@ -503,9 +579,7 @@ Decompress on the fly and parse in parallel without ever holding the full text:
 
 ```rust
 use sparq_core::Graph;
-let file = std::fs::File::open("dump.nt.gz")?;
-let reader = flate2::read::MultiGzDecoder::new(file);     // .bz2 -> bzip2::read::MultiBzDecoder
-                                                          // .zst -> zstd::stream::read::Decoder::new
+let reader = sparq_codec::open("dump.nt.gz")?;            // gzip, bzip2, zstd or plain, by content
 let g = Graph::load_reader_parallel(reader, "ntriples")?; // N-Triples gets the pipelined parser
 ```
 
@@ -518,6 +592,10 @@ assert_eq!(g.named().len(), 1);          // each named graph is its own sub-Grap
 ```
 
 **3. Load an HDT archive (and read its header metadata).**
+
+A store saved from an HDT file with an earlier version of sparq keeps
+`rdf:langString` for literals with a base direction. If the file contains
+such literals, convert it again to store them as `rdf:dirLangString`.
 
 ```rust
 let g    = sparq_hdt::load("dataset.hdt")?;        // .hdt / .hdt.gz / .hdt.zst / .hdt.bz2 (by magic bytes)
@@ -545,7 +623,7 @@ assert_eq!(label_stats.triples, labels.len());
 
 ```rust
 use std::path::Path;
-let reader = flate2::read::MultiGzDecoder::new(std::fs::File::open("huge.nt.gz")?);
+let reader = sparq_codec::open("huge.nt.gz")?;
 // stream-parse + external-sort the six permutations onto disk; ~16M triples per spill run:
 sparq_core::Graph::build_external(reader, "ntriples", Path::new("/data/idx"), 16_000_000)?;
 let g = sparq_core::Graph::open(Path::new("/data/idx"))?;   // query with indexes memory-mapped
@@ -728,7 +806,7 @@ expanded `@id`. The compaction is **lossless** — every coercion is invertible 
 `@context`, so a JSON-LD-to-RDF round-trip reconstructs the original dataset (list cells typed
 `rdf:List`, referenced from another graph, naming a graph or used as a type stay explicit nodes;
 `rdf:JSON` literals stay typed strings with their exact lexical form; a predicate whose `@vocab`
-suffix holds a `:` keeps its full IRI; an empty named graph is kept as `{"@id":…,"@graph":[]}`; when a `@type` map would hold a node object, which sparq's oxjsonld reader cannot load, the output is redone with that context's `@type` containers removed, and the emitted `@context` shows it). *Scope:* this is the fromRdf-then-compact (serialise) path — sparq always
+suffix holds a `:` keeps its full IRI; an empty named graph is kept as `{"@id":…,"@graph":[]}`; when a `@type` map would hold a node object, which some processors cannot read, the output is redone with that context's `@type` containers removed, and the emitted `@context` shows it). *Scope:* this is the fromRdf-then-compact (serialise) path — sparq always
 emits RDF, so the input is a `Graph`, not an arbitrary remote document. Scoped and type-scoped
 contexts, `@propagate` and `@protected` follow the W3C algorithm; a remote `@context` or `@import` is
 never fetched, so such a context yields the lossless expanded document instead (JSON-LD
@@ -908,7 +986,8 @@ Rules that follow:
   directory already holds `g`'s state: `g.restore_in_place(other)` replaces it with another
   image (the supported in-place rewrite), `g.compact()` folds the log into its base, and
   `g.is_backed_by(dir)` tells the case apart. A fork of `g` cannot save over `g`'s directory
-  either.
+  either. A save or external build over another store's directory replaces it, write-ahead
+  log included; an unreplayed transaction journal there still refuses it.
 - **Ownership is per root, checked when a directory is claimed.** Every store directory
   carries a marker file, `sparq-store` (`root <id>` or `child <id>`, the id a random identity
   kept for the store's life), written before anything else. Opening, saving or building at a
@@ -919,7 +998,9 @@ Rules that follow:
   `restore_into_durable` into a directory is then refused when it holds another root store, a
   store without a marker, a marker that cannot be read, or a held lock file, and only after
   those checks recovers an interrupted swap of it. A store saved before markers counts as a
-  root by its dictionary or manifest file and is marked on its next writable open. These
+  root by its dictionary or manifest file and is marked on its next writable open. A saved
+  named graph's directory copied out of its store is an ordinary store too, and is marked
+  `root` then. These
   checks see what is on disk when they run; they reserve nothing. Separate processes creating
   nested stores (one inside the other's directory) at the same time are not supported.
 - **Recovery touches only its own staging.** A swap (`compact`, `vacuum`, the restores, a
@@ -933,9 +1014,12 @@ Rules that follow:
   record just before it is renamed in; a rollback marks the new half again before renaming the
   old one back, and clears the old one's record last. Cleanup removes the other entries,
   moves the record-only directory to its `.sparq-part` name, then removes its record and
-  directory; recovery can discard an empty scratch after a stop between those removals.
+  directory; recovery can discard an empty scratch after a stop between those removals. Each
+  named store in the tree loses its `sparq-store` marker after its other files, so a tree
+  removed in part is still recognised as this store's.
   A named drop saves its matching manifest with the staged survivor tree and recovery
   publishes that manifest before removing the old tree.
+  A swap that fails while still writing its copy removes that copy at once.
   Recovery, and the next swap, promote or remove a staging directory only when its record
   names this store, take a half caught between a rename and its record only when its own marker
   carries that store's identity, and remove a record a crash left in the live directory.
@@ -996,12 +1080,24 @@ Rules that follow:
   for directory recovery first. This also works with only the inside lock under a read-only
   parent, where root-directory compaction is unavailable. It can be saved to another directory. A store made under a `077` umask has lock files only its owner can open, so other
   users cannot open it, even read-only.
+- **A swap keeps the directory's permissions** (Unix): the new base takes the group and mode
+  of the directory it replaces, so a store made private to its owner stays so. When a
+  process may not give it that group, the group it has instead and all other users get only
+  what both had. ACL entries are not carried over, and the mode's group bits then apply to the group.
 - **A swap releases the graph's files first.** `compact`, `vacuum` and `restore_in_place`
   stage the new base, then the graph lets go of every file it has in the directory (maps, logs,
   named graphs) before the renames, since Windows refuses to rename a directory with a file in
   it open or mapped. On Windows, a fork or snapshot that still maps the store makes the swap
   fail (the directory is left as it was). Durable named graphs stay within their root store;
   the named accessors refuse to take them out.
+- **The replaced base goes in the background.** `compact` and the restores return once the new
+  base is in place and open; a thread then removes `<dir>.compact-old` (on Windows, and where
+  no thread can start, that happens before they return). Count on up to twice the store's disk
+  space until it ends. The thread holds the store's lock, so nobody else opens the store
+  meanwhile. The next `compact`, `vacuum` or `restore_in_place`, `close`, and dropping the graph
+  wait for it; `vacuum` also waits for its own, so that what it erased is gone when it returns.
+  If the process dies first, the next writable open removes the rest; a read-only open is
+  refused until then, as after any interrupted swap.
 - **A failed swap** (`compact`, `vacuum`, `restore_in_place`) leaves the directory old-or-new,
   never lost: it is recovered at once, under the graph's lock. Completed, the call succeeds and
   the graph is the new store; rolled back, the error is returned and the graph keeps logging to
@@ -1201,7 +1297,7 @@ Rules that follow:
 - **JSON-LD W3C conformance is RATCHETED (honest baseline, not 100%).** A ratcheted W3C
   JSON-LD 1.1 conformance gate (sq-oy1f.2 + sq-3uos5 + sq-oy1f.19 + sq-oy1f) drives the official
   `w3c/json-ld-api` suite AND the SEPARATE `w3c/json-ld-framing` suite through the real paths:
-  **toRdf** through the `jsonld` parser (oxjsonld), and **fromRdf**, **expand**, **flatten**,
+  **toRdf**, whose result each entry's load into a `Graph` must equal, and **fromRdf**, **expand**, **flatten**,
   **compact** + **frame** through the **native `sparq-jsonld` document pipeline**
   (`sparq_jsonld::from_rdf()` sq-oy1f.28 / `expand()` sq-kk1mq / `flatten()` sq-oy1f.26 /
   `compact::compact()` sq-oy1f.27 / `frame::frame()` sq-oy1f.29). **toRdf** compares the parsed
@@ -1212,10 +1308,8 @@ Rules that follow:
   are JSON-LD normal forms / a SELECT+RESHAPE (they drop/merge/prune/fill), so the oracle anchors on
   the expected document, not the input; **fromRdf** additionally keeps the round-trip leg where
   §8.1 is lossless. The floors only RISE; they reflect ACTUAL current pass
-  counts, not full conformance — the
-  remaining toRdf divergences are documented oxjsonld limits (remote/`@import` `@context` needs a
-  `LoadDocumentCallback`; `expandContext`/`rdfDirection` options not applied; a few
-  base-normalization edge cases + leniently-accepted negative tests), and fromRdf skips the
+  counts, not full conformance. Every toRdf case that JSON-LD 1.1 applies to passes. A `Graph` load
+  takes no `expandContext` or `rdfDirection` and refuses remote contexts, and fromRdf skips the
   one JSON-LD-1.0-only positive. The **compact** lane was RE-PINNED off the old engine-writer
   self-reparse oracle (which measured RDF losslessness of `graph_to_jsonld_compact`, not the
   Compaction Algorithm) onto the spec algorithm against the expected document, a strictly

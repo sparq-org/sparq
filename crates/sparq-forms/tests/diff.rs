@@ -1,3 +1,4 @@
+#![cfg(feature = "review")]
 //! Form edit → SPARQL Update integration tests. sq-wn788
 
 use oxrdf::{Literal, NamedNode, Term};
@@ -35,7 +36,7 @@ fn focus() -> Term {
 fn value(term: Term) -> FormValue {
     FormValue {
         term: TermRef::from_term(&term),
-        nested: None,
+        ..Default::default()
     }
 }
 
@@ -129,7 +130,10 @@ fn update_with_greeting(term: TermRef) -> String {
         .flat_map(|group| &mut group.fields)
         .find(|field| field.path == "<http://example.org/greeting>")
         .unwrap();
-    greeting.values = vec![FormValue { term, nested: None }];
+    greeting.values = vec![FormValue {
+        term,
+        ..Default::default()
+    }];
     to_sparql_update(&before, &after)
 }
 
@@ -137,8 +141,8 @@ fn term(kind: &str, value: &str, language: Option<&str>) -> TermRef {
     TermRef {
         kind: kind.into(),
         value: value.into(),
-        datatype: None,
         language: language.map(str::to_string),
+        ..TermRef::default()
     }
 }
 
@@ -176,7 +180,8 @@ fn valid_bnode_lang_and_triple_terms_still_render() {
     let ok = update_with_greeting(term("bnode", "b0", None));
     assert!(ok.contains("_:b0 ."), "{ok}");
     let ok = update_with_greeting(term("literal", "hi", Some("en-GB")));
-    assert!(ok.contains("\"hi\"@en-GB ."), "{ok}");
+    // Language tags are lower-cased, as the store does on ingest.
+    assert!(ok.contains("\"hi\"@en-gb ."), "{ok}");
     let ok = update_with_greeting(term("triple", "<<( <http://a> <http://b> \"c\" )>>", None));
     assert!(ok.contains("<<( <http://a> <http://b> \"c\" )>> ."), "{ok}");
     update(&graph(DATA), &ok).unwrap();
@@ -325,7 +330,7 @@ fn malformed_path_with_valid_edit_fails_closed() {
             if field.path == "<http://example.org/name>" {
                 field.values = vec![FormValue {
                     term: term("literal", "edited", None),
-                    nested: None,
+                    ..Default::default()
                 }];
             } else if field.path == "<http://example.org/greeting>" {
                 if let Some(bad_path) = bad_path {
@@ -339,6 +344,7 @@ fn malformed_path_with_valid_edit_fails_closed() {
     assert!(ok.contains("\"edited\""), "valid edit alone renders: {ok}");
     let deep = format!("{}<http://a>{}", "(".repeat(100_000), ")".repeat(100_000));
     let unclosed = "^(".repeat(1_000_000);
+    let inverse = |depth| format!("{}<urn:p>{}", "^(".repeat(depth), ")".repeat(depth));
     for bad_path in [
         "<http://example.org/greet ing>",
         "<relative>",
@@ -360,6 +366,7 @@ fn malformed_path_with_valid_edit_fails_closed() {
         "[ <http://www.w3.org/ns/shacl#bogusPath> <http://example.org/a> ]",
         &deep,
         &unclosed,
+        &inverse(65),
     ] {
         let update_text = edit(Some(bad_path));
         let shown: String = bad_path.chars().take(80).collect();
@@ -368,6 +375,7 @@ fn malformed_path_with_valid_edit_fails_closed() {
     // Recognised complex paths (both renderings derive can emit) are still
     // excluded, not rejected, so the valid edit next to them is saved.
     for complex in [
+        inverse(64).as_str(),
         "(<http://example.org/a>/<http://example.org/b>)",
         "(<http://example.org/a>|<http://example.org/b>)",
         "^(<http://example.org/a>)",
@@ -465,7 +473,7 @@ fn invalid_iris_cannot_inject_update_syntax() {
     field.path = bad_path.into();
     field.values = vec![FormValue {
         term: term("literal", "hi", None),
-        nested: None,
+        ..Default::default()
     }];
     let update_text = to_sparql_update(&before, &after);
     assert_eq!(

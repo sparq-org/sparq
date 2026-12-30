@@ -712,3 +712,19 @@ fn a_delta_is_sealed_only_on_a_state_that_includes_its_basis() {
         Err(CrdtError::Oversized { .. })
     ));
 }
+
+#[test]
+fn origin_keeps_each_operation_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut origin = open(&dir, 1);
+    update(
+        &mut origin,
+        r#"BASE <http://a/> INSERT { :s :p ?i } WHERE { BIND(IRI("x") AS ?i) };
+           BASE <http://b/> INSERT { :s :p ?i } WHERE { BIND(URI("y") AS ?i) }"#,
+    );
+    assert!(sparq_engine::ask(
+        origin.graph(),
+        "ASK { <http://e/s> <http://e/p> <http://a/x>, <http://b/y> }"
+    )
+    .unwrap());
+}

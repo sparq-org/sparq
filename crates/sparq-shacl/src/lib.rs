@@ -14,25 +14,32 @@ mod functions;
 #[cfg(feature = "imports")]
 pub mod imports;
 mod limits;
+#[cfg(feature = "query-budget")]
+pub use limits::with_query_budget;
 pub mod model;
 mod node_expr;
 mod parameters;
 pub mod path;
+mod prebound_update;
+pub use prebound_update::{prebound_update_changes, UpdateChanges};
 mod report;
 #[cfg(any(feature = "shacl-af", feature = "sparql-rl"))]
 mod rule_schedule;
 pub use node_expr::{
     eval_node_expression, eval_node_expression_result, eval_node_expression_with_scope, Scope,
 };
+#[cfg(feature = "query-budget")]
+pub use node_expr::NodeExpressions;
 // (sq-d1dw) SHACL-AF rules (`sh:rule`) — OPT-IN behind the `shacl-af`
 // cargo feature so the base validation path carries zero rule code when off.
 #[cfg(feature = "shacl-af")]
 pub mod rules;
 #[cfg(feature = "shacl-af")]
 pub mod rules12;
-// (sq-v0b8, #796) SHACL Compact Syntax (SCS) PARSER (text → shapes
-// triples) — OPT-IN behind the `scs` cargo feature so the base validation path
-// (and the default + wasm bundles) carry zero parser code when off.
+// (sq-v0b8, #796) DEPRECATED SHACL Compact Syntax (SCS) PARSER (text → shapes
+// triples), superseded by the `sparq-shaclc` crate (#3709) — OPT-IN behind the
+// `scs` cargo feature so the base validation path (and the default + wasm
+// bundles) carry zero parser code when off.
 #[cfg(feature = "scs")]
 pub mod scs;
 // (sq-lsp7k.2.3) Validation results as query rows, behind `validate-service`.
@@ -56,8 +63,9 @@ pub use report::{
     ShapeDiagnostic, ValidationReport, ValidationResult, DEFAULT_CONFORMANCE_DISALLOWS,
 };
 
-// (sq-v0b8) SHACL Compact Syntax parser public surface (feature `scs`).
+// (sq-v0b8) Deprecated SHACL Compact Syntax parser public surface (feature `scs`).
 #[cfg(feature = "scs")]
+#[allow(deprecated)]
 pub use scs::{parse as parse_scs, parse_to_graph as parse_scs_to_graph, ScsError, DEFAULT_BASE};
 
 // (sq-uz0) Shapes-graph assembly public surface (feature `imports`).
@@ -94,7 +102,8 @@ pub enum FactDomain {
 /// validation report. Constructs the shapes graph never declares (or declares
 /// ill-formed — e.g. an unparsable path) are skipped rather than failing; use
 /// [`validate_strict`] to report ill-formed constructs as a failure instead
-/// (the W3C test-suite `sht:Failure` outcome). (sq-11a)
+/// (the W3C test-suite `sht:Failure` outcome). (sq-11a) If a limit left out a part of the
+/// shapes graph ([`ShapesModel::is_incomplete`]), the report doesn't conform.
 ///
 /// SHACL queries use a validation-scoped function registry containing the shapes'
 /// custom functions. This temporarily replaces any ambient engine function registry;
@@ -117,10 +126,50 @@ pub fn validate_with_model(data: &Graph, model: &ShapesModel) -> ValidationRepor
     validate_with_policy(data, model, report::SeverityPolicy::Shacl12)
 }
 
+/// Validates only the given focus `nodes`, as [`validate_with_model`] would:
+/// against every shape whose targets select them. `extra` adds
+/// `(index into [`ShapesModel::shapes`], node)` pairs to check whatever that
+/// shape's own targets are, for a caller that applies a shape by choice.
+///
+/// This is the cheap form for re-checking one edited resource: constraints run
+/// for these nodes only, though each shape's targets are still enumerated.
+pub fn validate_focus_nodes(
+    data: &Graph,
+    model: &ShapesModel,
+    nodes: &[oxrdf::Term],
+    extra: &[(usize, oxrdf::Term)],
+) -> ValidationReport {
+    validate_scoped(
+        data,
+        model,
+        report::SeverityPolicy::Shacl12,
+        Some((nodes, extra)),
+    )
+}
+
+/// `true` unless the literal's lexical form is outside the lexical space of its
+/// XSD datatype, the check `sh:datatype` applies. A datatype this crate has no
+/// lexical rule for is accepted.
+pub fn is_well_formed_literal(literal: &oxrdf::Literal) -> bool {
+    eval::well_formed(literal)
+}
+
+/// The focus nodes, and extra `(shape, node)` pairs, of a scoped validation.
+type FocusScope<'a> = (&'a [oxrdf::Term], &'a [(usize, oxrdf::Term)]);
+
 fn validate_with_policy(
     data: &Graph,
     model: &ShapesModel,
     severity: report::SeverityPolicy,
+) -> ValidationReport {
+    validate_scoped(data, model, severity, None)
+}
+
+fn validate_scoped(
+    data: &Graph,
+    model: &ShapesModel,
+    severity: report::SeverityPolicy,
+    scope: Option<FocusScope<'_>>,
 ) -> ValidationReport {
     #[cfg(feature = "shacl-af")]
     if model.rule_entailment {
@@ -130,6 +179,7 @@ fn validate_with_policy(
                 &rules::expand_graph(data, &inference.triples),
                 model,
                 severity,
+                scope,
             ),
             Err(message) => ValidationReport::with_diagnostics(
                 Vec::new(),
@@ -144,17 +194,19 @@ fn validate_with_policy(
             ),
         };
     }
-    validate_asserted_with_model(data, model, severity)
+    validate_asserted_with_model(data, model, severity, scope)
 }
 
 fn validate_asserted_with_model(
     data: &Graph,
     model: &ShapesModel,
     severity: report::SeverityPolicy,
+    scope: Option<FocusScope<'_>>,
 ) -> ValidationReport {
     let ((results, mut diagnostics), failures) =
-        functions::with_validation(data, &model.source, severity, || {
-            eval::validate_graph(data, model, severity)
+        functions::with_validation(data, &model.source, severity, || match scope {
+            None => eval::validate_graph(data, model, severity),
+            Some((nodes, extra)) => eval::validate_nodes(data, model, severity, nodes, extra),
         });
     diagnostics.extend(failures.into_iter().map(|node| ShapeDiagnostic {
         source_shape: node,
@@ -171,19 +223,23 @@ fn validate_asserted_with_model(
         source_component: i.predicate.clone(),
         message: i.message.clone(),
     }));
-    ValidationReport::with_diagnostics(
+    let mut report = ValidationReport::with_diagnostics(
         results,
         diagnostics,
         severity,
         model.conformance_disallows(),
-    )
+    );
+    // What was left out could have failed.
+    report.conforms &= !model.incomplete;
+    report
 }
 
 /// (sq-lsp7k.2.1) Validates over the selected [`FactDomain`].
 ///
 /// [`FactDomain::Asserted`] is identical to [`validate`].
 /// [`FactDomain::AssertedPlusInferred`] first computes the SHACL-AF rule
-/// fixpoint, then validates `data ∪ inferred`. The input graph is not mutated.
+/// fixpoint, then validates `data ∪ inferred`. The input graph is not mutated. The report
+/// doesn't conform if the rules were cut short ([`rules::Inference::capped`]).
 #[cfg(feature = "shacl-af")]
 pub fn validate_with_domain(data: &Graph, shapes: &Graph, domain: FactDomain) -> ValidationReport {
     let model = ShapesModel::parse(shapes);
@@ -207,7 +263,10 @@ pub fn validate_with_domain_and_model(
         FactDomain::AssertedPlusInferred => {
             let inference = rules::apply_rules_with_model(data, shapes, model);
             let expanded = rules::expand_graph(data, &inference.triples);
-            validate_with_model(&expanded, model)
+            let mut report = validate_with_model(&expanded, model);
+            // A triple that no rule inferred could have made it fail.
+            report.conforms &= !inference.capped;
+            report
         }
     }
 }
@@ -401,14 +460,7 @@ pub fn sparql_constraint_executions() -> u64 {
 /// Loads a Turtle document into a [`Graph`], resolving relative IRIs against
 /// `base`.
 pub fn load_turtle_with_base(text: &str, base: &str) -> Result<Graph, String> {
-    let parser = oxttl::TurtleParser::new()
-        .with_base_iri(base)
-        .map_err(|e| e.to_string())?;
-    let mut triples = Vec::new();
-    for t in parser.for_slice(text.as_bytes()) {
-        triples.push(t.map_err(|e| e.to_string())?);
-    }
-    Ok(graph_from_triples(triples))
+    Graph::load_str_with_base(text, "turtle", base)
 }
 
 #[cfg(test)]

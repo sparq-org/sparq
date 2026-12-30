@@ -140,7 +140,7 @@ export const FLAGSHIPS: Surface[] = [
 //      /showcase; it is surfaced via FLAGSHIPS, not duplicated as a /surface row here)
 //   5. Serve & embed     — HTTP/MCP servers, CLI, Python, streaming RSP-QL
 // The redesign's aspirational extra rows became beads, not fabricated nav entries: the
-// federation row landed via sq-vw3ax.13 (a captured-output demo row under Serve & embed);
+// federation row landed via sq-vw3ax.13 (a demo row under Serve & embed);
 // structural-similarity remains unbuilt and is still NOT invented here.
 export const GROUPS: SurfaceGroup[] = [
   {
@@ -182,14 +182,8 @@ export const GROUPS: SurfaceGroup[] = [
         slug: "geosparql",
         href: "/surface/geosparql",
         title: "GeoSPARQL",
-        blurb: "geof: functions + sf*/eh*/rcc8* + R-tree GeoIndex with a map overlay.",
-        // [OPUS-4.8] sq-ndaz: tier-e. sparq-geo is an opt-in native crate (the core engine
-        // + lean wasm bundle carry zero geometry code; the server exposes geof: only behind
-        // its non-default `geo` feature), and the static Pages site has no backend — so the
-        // honest surface is a captured-output walkthrough (the real London–Paris distance
-        // < 400 km query, within-polygon spatial join, topology-property rewrite, and R-tree
-        // GeoIndex metres, all answer-exact), not a live hosted endpoint.
-        tier: "walkthrough",
+        blurb: "Measure distances, join points to polygons and compute topology properties on a map.",
+        tier: "live-new-wasm",
         icon: MapPin,
         built: true,
       },
@@ -284,13 +278,7 @@ export const GROUPS: SurfaceGroup[] = [
         title: "ODRL usage control",
         blurb:
           "W3C ODRL 2.2 permission / prohibition / duty → fail-closed Permit / Deny, with purpose / recipient / dateTime / count constraints and deny-overrides.",
-        // [OPUS-4.8] sq-vw3ax.14: walkthrough tier. sparq-policy is an OPT-IN native crate
-        // (publish = false, dependency-of-nothing; `evaluate` is pure Rust, no I/O) that the
-        // lean wasm bundles never carry, and the static Pages site has no backend — so the
-        // honest surface REPLAYS the real evaluate() decision for each (policy, request) pair
-        // (each verdict pinned by a named crate test; src/lib/policy.ts), not a live in-tab run.
-        // A live evaluator would need a dedicated sparq-policy wasm bundle (a separate spike).
-        tier: "walkthrough",
+        tier: "live-new-wasm",
         icon: FileLock2,
         built: true,
       },
@@ -315,14 +303,8 @@ export const GROUPS: SurfaceGroup[] = [
         slug: "vector",
         href: "/surface/vector",
         title: "Vector",
-        blurb: "Embedding store + cosine top-k (HNSW / DiskANN) + k-NN inside SPARQL.",
-        // [OPUS-4.8] sq-dwdm: tier-e. sparq-vectors is an opt-in native crate (nothing in
-        // the workspace or the lean wasm bundle depends on it, and the vec: magic predicate
-        // sits behind the non-default vec-predicate feature), and the static Pages site has
-        // no backend — so the honest surface is a captured-output walkthrough (the real
-        // Usain Bolt label-embedding run + real vec:nearest / vec:search result tables,
-        // answer-exact backend), not a live hosted endpoint.
-        tier: "walkthrough",
+        blurb: "Rank neighbours by cosine similarity and join the results to RDF with vec:search.",
+        tier: "live-new-wasm",
         icon: Binary,
         built: true,
       },
@@ -401,14 +383,10 @@ export const GROUPS: SurfaceGroup[] = [
         title: "Federation",
         blurb:
           "SERVICE + multi-source federation — cost-based source selection (HiBISCuS/CostFed), brTPF/TPF streaming client, SSRF-guarded transport.",
-        // [FABLE-5] sq-vw3ax.13: walkthrough tier. All three federation crates are
-        // opt-in NATIVE code (sparq-engine-service's SERVICE transport sits behind the
-        // engine's non-default `service` feature and its HTTP stack is compiled out on
-        // wasm32; sparq-fedclient and sparq-fedplan are standalone opt-in members no
-        // wasm bundle depends on), and the static Pages site has no backend — so the
-        // honest surface replays REAL captured sparq-fedplan planner output (the
-        // committed capture harness's verbatim selection + plans), not a live run.
-        tier: "walkthrough",
+        // The planner runs live from its own bundle (crates/sparq-fedplan-wasm). Executing a
+        // plan stays native: the SERVICE transport and the fedclient HTTP stack are compiled
+        // out on wasm32, and the page says so.
+        tier: "live-new-wasm",
         icon: Waypoints,
         built: true,
       },

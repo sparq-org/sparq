@@ -60,10 +60,8 @@ pass (`GateIsTheOnlyPath`, `AcquisitionLint`).
 """
 from __future__ import annotations
 
-import concurrent.futures
 import contextlib
 import io
-import multiprocessing
 import re
 import os
 import shutil
@@ -280,33 +278,24 @@ def copy_tree(tmp: str, full_src: bool = False) -> Path:
     return root
 
 
-def _planted(case: tuple[str, str]) -> tuple[int, str, str]:
-    """Check one copied tree in which `rel` has been replaced by `text`."""
-    rel, text = case
-    with tempfile.TemporaryDirectory() as tmp:
-        root = copy_tree(tmp)
-        (root / rel).write_text(text, encoding="utf-8")
-        try:
-            proc = run_script("--check", "--root", str(root))
-        except Exception:  # keep the case's name: it fails in the caller's subTest
-            return -1, "", traceback.format_exc()
-    return proc.returncode, proc.stdout, proc.stderr
-
-
 def planted(cases: list[tuple[str, str, str]]) -> list[tuple[str, subprocess.CompletedProcess[str]]]:
-    """`(label, result)` for each `(label, rel, text)` case of a sweep.
+    """`(label, result)` for each `(label, rel, text)` case of a sweep: one whole-tree check
+    of a fresh copy in which `rel` has been replaced by `text`.
 
-    Every case is one whole-tree check in pure Python over a temporary copy of its own, so
-    a sweep of them runs over the machine's cores instead of one after another. The caller
-    still asserts on every case, in order, under its own `subTest`.
+    The checker keeps what it worked out about a file's text, so a case costs little more
+    than the file it plants.
     """
-    ctx = multiprocessing.get_context("fork")  # keeps the loaded checker module
-    with concurrent.futures.ProcessPoolExecutor(mp_context=ctx) as pool:
-        results = pool.map(_planted, [(rel, text) for _, rel, text in cases])
-    return [
-        (label, subprocess.CompletedProcess(label, code, out, err))
-        for (label, _, _), (code, out, err) in zip(cases, results)
-    ]
+    results = []
+    for label, rel, text in cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = copy_tree(tmp)
+            (root / rel).write_text(text, encoding="utf-8")
+            try:
+                proc = run_script("--check", "--root", str(root))
+            except Exception:  # keep the case's name: it fails in the caller's subTest
+                proc = subprocess.CompletedProcess(label, -1, "", traceback.format_exc())
+        results.append((label, proc))
+    return results
 
 
 class SelfTest(unittest.TestCase):
@@ -332,9 +321,16 @@ class RealTree(unittest.TestCase):
         )
 
     def test_the_command_line_reports_the_same_result(self):
-        """`run_script` skips the process boundary; this covers it, exit code included."""
-        missing = ("--verify-ledger", str(REPO / "no-such-ledger.txt"))
-        for args, code in ((("--check",), 0), (missing, 1)):
+        """`run_script` skips the process boundary; this covers it, exit code included.
+
+        The failing case reads a small fixture tree: a new process starts with nothing
+        worked out, and one pass over the real tree is enough to pay for.
+        """
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        checker._write_fixture(Path(tmp.name))
+        failing = ("--verify-ledger", str(Path(tmp.name, "none.txt")), "--root", tmp.name)
+        for args, code in ((("--check",), 0), (failing, 1)):
             with self.subTest(args):
                 proc = subprocess.run(
                     [sys.executable, str(SCRIPT), *args],
@@ -546,6 +542,15 @@ class CompletionAndInventory(unittest.TestCase):
 
     def findings(self, root):
         return checker.static_findings(root)[0]
+
+    def test_a_file_that_changes_is_read_again(self):
+        """What the checker keeps belongs to a text, not to a path."""
+        rel = "crates/sparq-zk/tests/later.rs"
+        helper = "fn helper(token: Token) {\n    support::complete(token);\n}\n"
+        for text, expected in (("fn helper() {}\n", False), (helper, True),
+                               ("fn helper() {}\n", False)):
+            with self.subTest(text):
+                self.assertEqual(bool(checker._misplaced_completions(rel, text)), expected)
 
     def test_status_assertion_must_reference_the_spawned_value(self):
         self.assertTrue(checker._asserts_status("assert!(out.status.success());", "out"))
@@ -882,15 +887,6 @@ class DriverRouteSuites(unittest.TestCase):
 class SourceReader(unittest.TestCase):
     """The two readers the `src` region scan rests on."""
 
-    def setUp(self):
-        sys.path.insert(0, str(REPO / "scripts"))
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location("zk_gate_checker", SCRIPT)
-        self.mod = importlib.util.module_from_spec(spec)
-        sys.modules["zk_gate_checker"] = self.mod
-        spec.loader.exec_module(self.mod)
-
     def test_blanking_literals_never_moves_a_line(self):
         """A multi-line string literal with a `\\` continuation carries unbalanced
         braces; losing its newline shifts every later line number, and the brace
@@ -900,7 +896,7 @@ class SourceReader(unittest.TestCase):
             for path in (REPO / rel).rglob("*.rs"):
                 text = path.read_text(encoding="utf-8")
                 self.assertEqual(
-                    len(self.mod.strip_noncode(text).splitlines()),
+                    len(checker.strip_noncode(text).splitlines()),
                     len(text.splitlines()),
                     f"line count drifted on {path}",
                 )
@@ -912,7 +908,7 @@ class SourceReader(unittest.TestCase):
                     SRC_GATED[2]):
             text = (REPO / rel).read_text(encoding="utf-8")
             lines = text.splitlines()
-            spans = self.mod.fn_spans(text)
+            spans = checker.fn_spans(text)
             self.assertTrue(spans, rel)
             marks = [i for i, line in enumerate(lines) if line.strip() == "#[test]"]
             self.assertTrue(marks, rel)

@@ -1,5 +1,5 @@
 //! sq-lsp7k.1.1 — sparq-forms derivation micro-bench (registered in
-//! bench/benchmarks.toml as `forms-derive-overhead`, featured = false).
+//! bench/benchmarks.d/forms-derive-overhead.toml, featured = false).
 //!
 //! Measures the cost of `derive_form_with_model` over a SYNTHETIC in-process
 //! shapes+data graph (no external dataset, no network): a person-record shape

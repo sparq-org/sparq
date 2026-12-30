@@ -132,7 +132,8 @@ API: `apply_rules(data, shapes)`, `apply_rules_with_model(data, shapes, &model)`
 facts or the data-plus-inferred closure for validation), the node-expression
 seams `eval_node_expression(data, shapes, expr, focus) -> Option<Vec<Term>>`,
 `eval_node_expression_with_scope(data, shapes, expr, focus, &scope)` and
-`eval_node_expression_result(data, shapes, expr, focus, &scope) -> Result<Vec<Term>, String>`, and
+`eval_node_expression_result(data, shapes, expr, focus, &scope) -> Result<Vec<Term>, String>`
+(or, with `query-budget`, `NodeExpressions::new(shapes)` and `.eval(…)` for many), and
 the conformance primitives `conforms(data, shapes, shape_node)` for SHACL 1.0
 result semantics and `conforms_shacl12(data, shapes, shape_node)` for SHACL 1.2.
 Both return a `ConformanceCheck` (call `.holds(node)` per focus) with the `shacl-af`
@@ -147,7 +148,7 @@ every built-in (`concat`/`count`/`sum`/`min`/`max`/`distinct`/`if`/`exists`/`lim
 `offset`/`flatMap`/`orderBy`/`findFirst`/`matchAll`/`remove`/`instancesOf`/
 `nodesMatching`/`var` + custom `sh:SPARQLFunction`) through the public
 `eval_node_expression` seam and asserts hand-derived result sets — so the operator
-semantics are gated even when the suite is absent. The SCS parser's fail-closed
+semantics are gated even when the suite is absent. The deprecated SCS parser's fail-closed
 error paths and the SHACL-SPARQL §5.2/§6 edge cases get the same treatment
 (`tests/scs_error_paths.rs` under `scs`, `tests/sparql_edge_cases.rs`). The
 pre-binding's deep-algebra arms (`push_values_down` over Group / Slice / Distinct /

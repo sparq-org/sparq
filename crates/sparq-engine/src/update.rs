@@ -17,13 +17,15 @@
 // CLEAR/DROP arms route through the durable `Graph` methods instead of swapping in a fresh
 // in-memory graph — so it is imported locally in the test module rather than crate-wide.
 use crate::dataset::{build, decode_triples, TripleSet, TripleTerms};
-use crate::construct::{object_term, predicate_term, subject_term};
+use crate::construct::{object_term, predicate_term, subject_term, template_copies, Copies};
+use crate::exec::budget;
+use crate::exec::computed_strings::TemplateBytes;
 use oxrdf::{BlankNode, NamedOrBlankNode, Term, Variable};
 use rustc_hash::FxHashMap;
 use spargebra::algebra::{Expression, Function, GraphPattern, GraphTarget, QueryDataset};
 use spargebra::term::{
     GraphName, GraphNamePattern, GroundQuad, GroundQuadPattern, GroundTerm, GroundTermPattern,
-    NamedNodePattern, Quad, QuadPattern,
+    NamedNodePattern, Quad, QuadPattern, TriplePattern,
 };
 use spargebra::GraphUpdateOperation;
 use spargebra::SparqlParser;
@@ -114,29 +116,37 @@ struct Dataset {
 }
 
 impl Dataset {
-    fn decode(graph: &Graph) -> Dataset {
-        Dataset {
+    fn decode(graph: &Graph) -> Result<Dataset, String> {
+        Ok(Dataset {
             default: decode_triples(graph),
-            named: graph.named().iter().map(|(name, g)| (name.clone(), decode_triples(g))).collect(),
-        }
+            named: Self::decode_named(graph, |_| true)?,
+        })
+    }
+
+    /// The named graphs whose name `keep` accepts. `Err` when a store cannot open one.
+    fn decode_named(
+        graph: &Graph,
+        keep: impl Fn(&Term) -> bool,
+    ) -> Result<Vec<(Term, TripleSet)>, String> {
+        graph
+            .named()
+            .iter()
+            .filter(|(name, _)| keep(name))
+            .map(|(name, g)| Ok((name.clone(), decode_triples(crate::exec::view::open(g)?))))
+            .collect()
     }
 
     /// [`Dataset::decode`] restricted to the installed view: only visible named graphs, and
     /// no default graph when the view empties it. Identical to `decode` with no view.
-    fn decode_visible(graph: &Graph) -> Dataset {
-        Dataset {
+    fn decode_visible(graph: &Graph) -> Result<Dataset, String> {
+        Ok(Dataset {
             default: if crate::exec::view::default_is_empty() {
                 TripleSet::default()
             } else {
                 decode_triples(graph)
             },
-            named: graph
-                .named()
-                .iter()
-                .filter(|(name, _)| crate::exec::view::allows(name))
-                .map(|(name, g)| (name.clone(), decode_triples(g)))
-                .collect(),
-        }
+            named: Self::decode_named(graph, crate::exec::view::allows)?,
+        })
     }
 
     fn graph(&self, name: &Term) -> Option<&TripleSet> {
@@ -300,10 +310,11 @@ fn gnp_subst(g: &GraphNamePattern, get: &impl Fn(&Variable) -> Option<Term>) -> 
     }
 }
 
-/// Evaluate the same WHERE dataset for live updates and read-only effect capture.
+/// Evaluate the WHERE over `active` for live updates and read-only effect capture.
 /// USING materializes only visible sources, so suspend the folded read view.
-/// In both cases reserve blank nodes against the complete destination.
+/// In both cases reserve blank nodes against the complete destination, `store`.
 fn instantiate_on_store(
+    active: &Graph,
     store: &Graph,
     using: Option<&QueryDataset>,
     delete: &[GroundQuadPattern],
@@ -311,11 +322,11 @@ fn instantiate_on_store(
     pattern: &GraphPattern,
 ) -> Result<(Vec<SlotTriple>, Vec<SlotTriple>), String> {
     if let Some(using) = using {
-        let active = Dataset::decode_visible(store).build_using(using);
+        let active = Dataset::decode_visible(active)?.build_using(using);
         let _folded = crate::exec::view::suspend_all();
         instantiate_templates(&active, store, delete, insert, pattern)
     } else {
-        instantiate_templates(store, store, delete, insert, pattern)
+        instantiate_templates(active, store, delete, insert, pattern)
     }
 }
 
@@ -332,15 +343,52 @@ fn instantiate_templates(
     let result = crate::exec::eval_select_inner(active, pattern, Some(destination))?;
     let cols: FxHashMap<Variable, usize> =
         result.vars.iter().enumerate().map(|(i, v)| (v.clone(), i)).collect();
+    // Each template copies strings as that of a CONSTRUCT does, and is bounded alike. A variable
+    // in both is not repeated: an update that renames or moves long values has it once in each.
+    let copies = |template: &[(TriplePattern, &GraphNamePattern)]| {
+        let quads = template.iter().map(|(tp, graph)| (tp, *graph));
+        template_copies(quads, result.vars.len(), |v| cols.get(v).copied())
+    };
+    let deleted = delete.iter().map(|qp| {
+        let (subject, object) = (qp.subject.clone().into(), qp.object.clone().into());
+        (TriplePattern { subject, predicate: qp.predicate.clone(), object }, &qp.graph_name)
+    });
+    let deleted = copies(&deleted.collect::<Vec<_>>());
+    let inserted = insert.iter().map(|qp| {
+        let (subject, object) = (qp.subject.clone(), qp.object.clone());
+        (TriplePattern { subject, predicate: qp.predicate.clone(), object }, &qp.graph_name)
+    });
+    let inserted = copies(&inserted.collect::<Vec<_>>());
+    let mut bytes = TemplateBytes::new();
     let mut dels: Vec<SlotTriple> = Vec::new();
     let mut inss: Vec<SlotTriple> = Vec::new();
     for row in &result.rows {
         let get = |v: &Variable| -> Option<Term> { cols.get(v).and_then(|&i| row[i].clone()) };
-        dels.extend(delete.iter().filter_map(|qp| delete_subst(qp, &get)));
+        let mut keep = |out: &mut Vec<SlotTriple>, quad: Option<SlotTriple>, copies: &Copies| {
+            budget::check_row()?;
+            if let Some(quad) = quad {
+                charge_quad(out.len() + 1, &quad)?;
+                copies.count(row, &mut bytes)?;
+                out.push(quad);
+            }
+            Ok::<_, String>(())
+        };
+        for (qp, copies) in delete.iter().zip(&deleted) {
+            keep(&mut dels, delete_subst(qp, &get), copies)?;
+        }
         let mut fresh = FreshBnodes { map: FxHashMap::default() };
-        inss.extend(insert.iter().filter_map(|qp| insert_subst(qp, &get, &mut fresh)));
+        for (qp, copies) in insert.iter().zip(&inserted) {
+            keep(&mut inss, insert_subst(qp, &get, &mut fresh), copies)?;
+        }
     }
     Ok((dels, inss))
+}
+
+/// Counts the `n`th quad that an update deletes, or the `n`th it inserts, against the limits.
+fn charge_quad(n: usize, (slot, triple): &SlotTriple) -> Result<(), String> {
+    budget::charge_output(n, || {
+        slot.iter().chain(triple).map(crate::exec::local_term_bytes).sum()
+    })
 }
 
 // --- LOAD ----------------------------------------------------------------------------------------
@@ -674,6 +722,12 @@ fn require_update_budget(budget: &crate::QueryBudget) -> Result<(), String> {
     Ok(())
 }
 
+/// Installs the base of operation `index` where it differs from the one the
+/// whole update shares, which the caller installs once.
+fn operation_base(update: &Update, index: usize) -> Option<crate::exec::QueryBaseGuard> {
+    update.operation_bases.get(index).map(crate::exec::query_base_worker_install)
+}
+
 /// The shared rebuild loop over an ALREADY-PARSED `Update` (decode → apply ops →
 /// rebuild). Shared by [`update`] and, under the `params` feature, the parameterized
 /// prepared-update path so the bound algebra is applied DIRECTLY (no re-serialise /
@@ -682,8 +736,10 @@ fn apply_update_rebuild(graph: &Graph, upd: &Update) -> Result<Graph, String> {
     // A graph that refuses writes (opened read-only) is not updated, not even into a copy.
     graph.check_writable()?;
     crate::exec::budget::with_query_budget(&crate::QueryBudget::unlimited(), crate::EbvSemantics::Rec2013, false, || {
-        let mut ds = Dataset::decode(graph);
-        for op in &upd.operations {
+        let mut ds = Dataset::decode(graph)?;
+        let _shared = crate::exec::query_base_worker_install(&upd.base_iri);
+        for (index, op) in upd.operations.iter().enumerate() {
+            let _base = operation_base(upd, index);
             apply_op(&mut ds, op)?;
         }
         Ok(ds.build())
@@ -833,14 +889,10 @@ pub enum UpdateEffect {
 type EffectSink<'a> = Option<&'a mut Vec<UpdateEffect>>;
 
 /// Records a resolved delta effect (only when a sink is present and the batch is non-empty).
-fn record_delta(sink: &mut EffectSink, slot: &GraphSlot, inserts: &[TripleTerms], deletes: &[TripleTerms]) {
+fn record_delta(sink: &mut EffectSink, slot: GraphSlot, inserts: Vec<TripleTerms>, deletes: Vec<TripleTerms>) {
     if let Some(s) = sink {
         if !inserts.is_empty() || !deletes.is_empty() {
-            s.push(UpdateEffect::Delta {
-                slot: slot.clone(),
-                inserts: inserts.to_vec(),
-                deletes: deletes.to_vec(),
-            });
+            s.push(UpdateEffect::Delta { slot, inserts, deletes });
         }
     }
 }
@@ -869,6 +921,9 @@ pub fn update_in_place(graph: &mut Graph, sparql: &str) -> Result<(), String> {
 /// CLEAR/DROP/CREATE/LOAD) do not consult the budget — they are bounded by their operand
 /// size, which the request body-size limit already caps — so an unlimited budget (the
 /// default, via [`update_in_place`]) is byte-for-byte the previous behaviour.
+///
+/// When an operation fails, the ones before it stay applied. Use
+/// [`update_in_place_atomic_with_budget`] to apply all or none.
 pub fn update_in_place_with_budget(
     graph: &mut Graph,
     sparql: &str,
@@ -915,12 +970,12 @@ pub fn data_update_effects(
                 let mut fresh = FreshBnodes { map: FxHashMap::default() };
                 let triples: Vec<_> = data.iter().map(|q| quad_to_triple_fresh(q, &mut fresh)).collect();
                 for (slot, ins) in group_by_slot(triples) {
-                    record_delta(&mut sink, &slot, &ins, &[]);
+                    record_delta(&mut sink, slot, ins, Vec::new());
                 }
             }
             GraphUpdateOperation::DeleteData { data } => {
                 for (slot, del) in group_by_slot(data.iter().map(ground_quad_to_triple).collect()) {
-                    record_delta(&mut sink, &slot, &[], &del);
+                    record_delta(&mut sink, slot, Vec::new(), del);
                 }
             }
             _ => return Ok(None),
@@ -943,6 +998,19 @@ pub fn where_update_effects(
     reads: Option<&std::sync::Arc<rustc_hash::FxHashSet<Term>>>,
     budget: &crate::QueryBudget,
 ) -> Result<Option<Vec<UpdateEffect>>, String> {
+    where_update_effects_over(graph, graph, upd, reads, budget)
+}
+
+/// [`where_update_effects`] with the WHERE evaluated over `active`, a dataset derived from
+/// `store` (such as what is left of it for one reader), for effects to commit to `store`: a
+/// node `BNODE()` makes is fresh in all of `store`, and not only in the part the WHERE sees.
+pub fn where_update_effects_over(
+    active: &Graph,
+    store: &Graph,
+    upd: &Update,
+    reads: Option<&std::sync::Arc<rustc_hash::FxHashSet<Term>>>,
+    budget: &crate::QueryBudget,
+) -> Result<Option<Vec<UpdateEffect>>, String> {
     let [GraphUpdateOperation::DeleteInsert { delete, insert, using, pattern }] =
         upd.operations.as_slice()
     else {
@@ -951,17 +1019,19 @@ pub fn where_update_effects(
     require_update_budget(budget)?;
     let _view = reads.map(crate::exec::view::install_reads);
     let (dels, inss) = crate::exec::budget::with_budget(budget, || {
-        instantiate_on_store(graph, using.as_ref(), delete, insert, pattern)
+        let base = upd.operation_bases.first().unwrap_or(&upd.base_iri);
+        let _base = crate::exec::query_base_worker_install(base);
+        instantiate_on_store(active, store, using.as_ref(), delete, insert, pattern)
     })?;
     let mut effects = Vec::new();
     let mut sink: EffectSink = Some(&mut effects);
     // All deletes first, then all inserts, per graph slot: the order the in-place apply
     // records them in.
     for (slot, del) in group_by_slot(dels) {
-        record_delta(&mut sink, &slot, &[], &del);
+        record_delta(&mut sink, slot, Vec::new(), del);
     }
     for (slot, ins) in group_by_slot(inss) {
-        record_delta(&mut sink, &slot, &ins, &[]);
+        record_delta(&mut sink, slot, ins, Vec::new());
     }
     Ok(Some(effects))
 }
@@ -1000,7 +1070,7 @@ pub fn update_in_place_atomic_with_budget(
 ) -> Result<(), String> {
     // This path publishes the whole working copy. Keep a full fork so untouched
     // named graphs survive the swap; durable effect capture can use a scoped fork.
-    let mut working = graph.fork();
+    let mut working = graph.try_fork().map_err(|e| e.to_string())?;
     update_in_place_with_budget(&mut working, sparql, budget)?;
     *graph = working;
     Ok(())
@@ -1032,7 +1102,10 @@ fn apply_update_in_place(
     mut sink: EffectSink,
     mut authorize: Option<&mut WriteAuthorizer<'_>>,
 ) -> Result<(), String> {
-    for op in &upd.operations {
+    graph.check_writable()?;
+    let _shared = crate::exec::query_base_worker_install(&upd.base_iri);
+    for (index, op) in upd.operations.iter().enumerate() {
+        let _base = operation_base(upd, index);
         match op {
             GraphUpdateOperation::InsertData { data } => {
                 // Fresh blank nodes for the whole operation (roborev 1646) — see apply_op.
@@ -1040,13 +1113,13 @@ fn apply_update_in_place(
                 let triples: Vec<_> = data.iter().map(|q| quad_to_triple_fresh(q, &mut fresh)).collect();
                 for (slot, ins) in group_by_slot(triples) {
                     apply_slot_delta(graph, &slot, &ins, &[])?;
-                    record_delta(&mut sink, &slot, &ins, &[]);
+                    record_delta(&mut sink, slot, ins, Vec::new());
                 }
             }
             GraphUpdateOperation::DeleteData { data } => {
                 for (slot, del) in group_by_slot(data.iter().map(ground_quad_to_triple).collect()) {
                     apply_slot_delta(graph, &slot, &[], &del)?;
-                    record_delta(&mut sink, &slot, &[], &del);
+                    record_delta(&mut sink, slot, Vec::new(), del);
                 }
             }
             // (sq-glw2) CLEAR keeps the named-graph SLOT but empties it. On a
@@ -1112,7 +1185,7 @@ fn apply_update_in_place(
                         // Capture the RESOLVED loaded triples: a re-LOAD on the durable graph
                         // could fetch different remote content, so we mirror what was actually
                         // committed in memory, not a second fetch.
-                        record_delta(&mut sink, &slot, &ins, &[]);
+                        record_delta(&mut sink, slot, ins, Vec::new());
                     }
                     Err(e) => {
                         if !silent {
@@ -1123,7 +1196,7 @@ fn apply_update_in_place(
             }
             GraphUpdateOperation::DeleteInsert { delete, insert, using, pattern } => {
                 let (dels, inss) =
-                    instantiate_on_store(graph, using.as_ref(), delete, insert, pattern)?;
+                    instantiate_on_store(graph, graph, using.as_ref(), delete, insert, pattern)?;
                 let (dels, inss) = (group_by_slot(dels), group_by_slot(inss));
                 if let Some(authorize) = authorize.as_deref_mut() {
                     let slots = |g: &[(GraphSlot, Vec<TripleTerms>)]| -> Vec<GraphSlot> {
@@ -1134,11 +1207,11 @@ fn apply_update_in_place(
                 // All deletes first, then all inserts (SPARQL semantics), per graph slot.
                 for (slot, del) in dels {
                     apply_slot_delta(graph, &slot, &[], &del)?;
-                    record_delta(&mut sink, &slot, &[], &del);
+                    record_delta(&mut sink, slot, Vec::new(), del);
                 }
                 for (slot, ins) in inss {
                     apply_slot_delta(graph, &slot, &ins, &[])?;
-                    record_delta(&mut sink, &slot, &ins, &[]);
+                    record_delta(&mut sink, slot, ins, Vec::new());
                 }
             }
         }
@@ -1199,8 +1272,17 @@ pub fn apply_effects_checked(
     graph: &mut Graph,
     effects: &[UpdateEffect],
 ) -> Result<(), ApplyError> {
+    // An earlier update interrupted after its commit point (a caught panic) must be
+    // recovered by a reopen before another one runs.
+    graph.check_writable().map_err(|message| ApplyError {
+        applied: false,
+        message,
+    })?;
     // (sq-ycle) (1) RESOLVE + (2) COMMIT: the single durable commit point for the body.
-    let ops = resolve_effect_ops(graph, effects);
+    let ops = resolve_effect_ops(graph, effects).map_err(|message| ApplyError {
+        applied: false,
+        message,
+    })?;
     graph
         .commit_txn_ops_checked(&ops)
         .map_err(|(written, message)| ApplyError {
@@ -1267,7 +1349,7 @@ fn materialize_effects(graph: &mut Graph, effects: &[UpdateEffect]) -> Result<()
 /// that the atomic redo journal commits in ONE fsync — computed against the CURRENT `graph` state
 /// Data operations keep their per-slot order; creates and drops also record graph existence.
 /// CLEAR records retractions while retaining graph existence.
-fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
+fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Result<Vec<TxnOp>, String> {
     let mut records: Vec<TxnOp> = Vec::new();
 
     // (sq-aalh) A CLEAR/DROP retracts the triples PRESENT WHEN IT RUNS — i.e. the state
@@ -1317,13 +1399,21 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
         records: &mut Vec<TxnOp>,
         running: &mut Vec<(GraphSlot, SlotView<'_>)>,
         slot: &GraphSlot,
-    ) {
+    ) -> Result<(), String> {
         let view = slot_mut(running, slot);
-        let triples = view.triples.get_or_insert_with(|| {
-            let mut triples = match slot {
+        let mut stored = TripleSet::default();
+        if view.triples.is_none() {
+            stored = match slot {
                 None => decode_triples(graph),
-                Some(name) => graph.named_graph(name).map(decode_triples).unwrap_or_default(),
+                Some(name) => graph
+                    .try_named_graph(name)
+                    .map_err(|e| e.to_string())?
+                    .map(decode_triples)
+                    .unwrap_or_default(),
             };
+        }
+        let triples = view.triples.get_or_insert_with(|| {
+            let mut triples = stored;
             for (inserts, deletes) in view.deltas.drain(..) {
                 for t in deletes {
                     triples.remove(t);
@@ -1340,6 +1430,7 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
                 triple: t,
             });
         }
+        Ok(())
     }
 
     // Retract triples before recording a named-graph removal.
@@ -1348,11 +1439,12 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
         records: &mut Vec<TxnOp>,
         running: &mut Vec<(GraphSlot, SlotView<'_>)>,
         slot: &GraphSlot,
-    ) {
-        clear_slot(graph, records, running, slot);
+    ) -> Result<(), String> {
+        clear_slot(graph, records, running, slot)?;
         if let Some(name) = slot {
             records.push(TxnOp::Drop(name.clone()));
         }
+        Ok(())
     }
 
     // Every NAMED slot a `NamedGraphs`/`AllGraphs` CLEAR/DROP must retract: every named graph that
@@ -1401,40 +1493,40 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
             // retracted. They differ in that DROP also removes the slot, which is a change to the
             // dataset's graph SET and so journalled as an existence record of its own.
             UpdateEffect::Clear(target) => match target {
-                GraphTarget::DefaultGraph => clear_slot(graph, &mut records, &mut running, &None),
+                GraphTarget::DefaultGraph => clear_slot(graph, &mut records, &mut running, &None)?,
                 GraphTarget::NamedNode(n) => {
-                    clear_slot(graph, &mut records, &mut running, &Some(Term::NamedNode(n.clone())))
+                    clear_slot(graph, &mut records, &mut running, &Some(Term::NamedNode(n.clone())))?
                 }
                 GraphTarget::NamedGraphs => {
                     for name in named_slots(graph, &running) {
-                        clear_slot(graph, &mut records, &mut running, &name);
+                        clear_slot(graph, &mut records, &mut running, &name)?;
                     }
                 }
                 GraphTarget::AllGraphs => {
-                    clear_slot(graph, &mut records, &mut running, &None);
+                    clear_slot(graph, &mut records, &mut running, &None)?;
                     for name in named_slots(graph, &running) {
-                        clear_slot(graph, &mut records, &mut running, &name);
+                        clear_slot(graph, &mut records, &mut running, &name)?;
                     }
                 }
             },
             UpdateEffect::Drop(target) => match target {
                 // The default graph cannot cease to exist, so a DROP DEFAULT is a clear.
-                GraphTarget::DefaultGraph => clear_slot(graph, &mut records, &mut running, &None),
+                GraphTarget::DefaultGraph => clear_slot(graph, &mut records, &mut running, &None)?,
                 GraphTarget::NamedNode(n) => drop_slot(
                     graph,
                     &mut records,
                     &mut running,
                     &Some(Term::NamedNode(n.clone())),
-                ),
+                )?,
                 GraphTarget::NamedGraphs => {
                     for name in named_slots(graph, &running) {
-                        drop_slot(graph, &mut records, &mut running, &name);
+                        drop_slot(graph, &mut records, &mut running, &name)?;
                     }
                 }
                 GraphTarget::AllGraphs => {
-                    clear_slot(graph, &mut records, &mut running, &None);
+                    clear_slot(graph, &mut records, &mut running, &None)?;
                     for name in named_slots(graph, &running) {
-                        drop_slot(graph, &mut records, &mut running, &name);
+                        drop_slot(graph, &mut records, &mut running, &name)?;
                     }
                 }
             },
@@ -1447,7 +1539,7 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
             }
         }
     }
-    records
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -1572,7 +1664,7 @@ mod tests {
         let base = Graph::load_dataset("", "nquads").unwrap();
         let sparql = "PREFIX : <http://ex/> INSERT DATA { GRAPH :x { :a :b :c } } ; CLEAR GRAPH :x";
         let effects = captured("", sparql);
-        let frame = resolve_effect_ops(&base, &effects);
+        let frame = resolve_effect_ops(&base, &effects).unwrap();
         assert!(
             journal_net(&frame).is_empty(),
             "the durable journal frame must NET to empty (insert retracted by the intra-body CLEAR), \
@@ -1589,7 +1681,7 @@ mod tests {
             "",
             "PREFIX : <http://ex/> INSERT DATA { GRAPH :x { :a :b :c } } ; DROP GRAPH :x",
         );
-        let frame = resolve_effect_ops(&base, &effects);
+        let frame = resolve_effect_ops(&base, &effects).unwrap();
         assert!(
             journal_net(&frame).is_empty(),
             "DROP after an intra-body INSERT must net-retract the inserted quad in the journal, got {:?}",
@@ -1607,7 +1699,7 @@ mod tests {
             ds,
             "PREFIX : <http://ex/> DROP GRAPH :x ; INSERT DATA { GRAPH :x { :a :b :c } }",
         );
-        let net = journal_net(&resolve_effect_ops(&base, &effects));
+        let net = journal_net(&resolve_effect_ops(&base, &effects).unwrap());
         let x = Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/x"));
         let want = [
             Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/a")),
@@ -1624,7 +1716,7 @@ mod tests {
         let base = Graph::load_dataset("", "nquads").unwrap();
         let sparql = "PREFIX : <http://ex/> INSERT DATA { GRAPH :x { :a :b :c } GRAPH :y { :d :e :f } } ; CLEAR GRAPH :x";
         let effects = captured("", sparql);
-        let net = journal_net(&resolve_effect_ops(&base, &effects));
+        let net = journal_net(&resolve_effect_ops(&base, &effects).unwrap());
         let y = Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/y"));
         let yf = [
             Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/d")),
@@ -1646,7 +1738,7 @@ mod tests {
         let base = Graph::load_dataset("", "nquads").unwrap();
         let x = Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/x"));
         let sparql = "PREFIX : <http://ex/> CREATE GRAPH :x ; DROP GRAPH :x";
-        let frame = resolve_effect_ops(&base, &captured("", sparql));
+        let frame = resolve_effect_ops(&base, &captured("", sparql)).unwrap();
         assert_eq!(
             frame,
             vec![TxnOp::Create(x.clone()), TxnOp::Drop(x.clone())],
@@ -1659,7 +1751,8 @@ mod tests {
                 "",
                 "PREFIX : <http://ex/> DROP SILENT GRAPH :x ; CREATE GRAPH :x",
             ),
-        );
+        )
+        .unwrap();
         assert_eq!(
             frame,
             vec![TxnOp::Drop(x.clone()), TxnOp::Create(x.clone())]
@@ -1669,7 +1762,8 @@ mod tests {
         let cleared = resolve_effect_ops(
             &Graph::load_dataset(ds, "nquads").unwrap(),
             &captured(ds, "PREFIX : <http://ex/> CLEAR GRAPH :x"),
-        );
+        )
+        .unwrap();
         assert!(
             cleared.iter().all(|op| matches!(op, TxnOp::Delete { .. })),
             "a CLEAR is retractions only, no existence record: {:?}",
@@ -1680,13 +1774,38 @@ mod tests {
         let dropped = resolve_effect_ops(
             &Graph::load_dataset(ds, "nquads").unwrap(),
             &captured(ds, "PREFIX : <http://ex/> DROP GRAPH :x"),
-        );
+        )
+        .unwrap();
         assert!(
             matches!(dropped.first(), Some(TxnOp::Delete { .. }))
                 && dropped.last() == Some(&TxnOp::Drop(x)),
             "retractions then the existence record: {:?}",
             dropped
         );
+    }
+
+    /// An update interrupted after its commit point leaves the store to its reopen.
+    #[cfg(feature = "parallel")] // mmap comes from the sparq-core dev-dep
+    #[test]
+    fn an_unfinished_frame_refuses_every_update_until_the_reopen() {
+        let dir = std::env::temp_dir().join(format!("sparq_unfinished_{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::new().save(&dir).unwrap();
+        let mut graph = Graph::open(&dir).unwrap();
+        let effects = captured("", "INSERT DATA { <urn:s> <urn:p> <urn:first> }");
+        let frame = resolve_effect_ops(&graph, &effects).unwrap();
+        graph.commit_txn_ops(&frame).unwrap();
+        let second = "INSERT DATA { <urn:s> <urn:p> <urn:second> }";
+        assert!(!apply_effects_checked(&mut graph, &captured("", second)).unwrap_err().applied);
+        assert!(update_in_place(&mut graph, second).is_err());
+        assert!(graph.is_empty());
+        drop(graph);
+        let mut graph = Graph::open(&dir).unwrap();
+        assert_eq!(graph.len(), 1);
+        update_in_place(&mut graph, second).unwrap();
+        assert_eq!(graph.len(), 2);
+        drop(graph);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Committed empty graph creation survives a reopen before materialization.
@@ -1707,7 +1826,7 @@ mod tests {
                 "<http://ex/s> <http://ex/p> <http://ex/o> .",
                 "CREATE GRAPH <http://ex/x>",
             );
-            let frame = resolve_effect_ops(&durable, &effects);
+            let frame = resolve_effect_ops(&durable, &effects).unwrap();
             durable.commit_txn_ops(&frame).unwrap();
             // Crash: no materialisation, no clear_txn.
         }
@@ -1801,7 +1920,7 @@ mod tests {
             // Server flow: capture effects on an in-memory working copy (same start state), resolve
             // the frame against the durable graph's CURRENT state, and COMMIT it — the commit point.
             let effects = captured(ds, sparql);
-            let frame = resolve_effect_ops(&durable, &effects);
+            let frame = resolve_effect_ops(&durable, &effects).unwrap();
             durable.commit_txn_ops(&frame).unwrap();
             // Drop WITHOUT materialising / clearing the journal: simulates a crash right after the
             // single commit fsync, before the per-graph WAL materialisation `apply_effects` does.
@@ -1905,6 +2024,71 @@ mod tests {
         // CLEAR empties the default graph.
         let g = update(&g, "CLEAR ALL").unwrap();
         assert_eq!(count(&g), 0);
+    }
+
+    #[test]
+    fn expressions_use_each_operation_base() {
+        let request = r#"BASE <http://e/> INSERT { <s> <p> ?i } WHERE { BIND(IRI("x") AS ?i) };
+        BASE <sub/> INSERT { <s> <p> ?i } WHERE { BIND(URI("y") AS ?i) }"#;
+        let expected = "ASK { <http://e/s> <http://e/p> <http://e/x> .
+                          <http://e/sub/s> <http://e/sub/p> <http://e/sub/y> }";
+        let mut graph = Graph::new();
+        update_in_place(&mut graph, request).unwrap();
+        assert!(crate::ask(&graph, expected).unwrap());
+        assert!(crate::ask(&update(&Graph::new(), request).unwrap(), expected).unwrap());
+    }
+
+    #[test]
+    fn a_shared_base_is_installed_once() {
+        for (request, per_operation) in [
+            ("BASE <http://e/> CLEAR ALL ; INSERT DATA {} ; CLEAR ALL", false),
+            ("BASE <http://e/> CLEAR ALL ; BASE <http://f/> CLEAR ALL", true),
+        ] {
+            let update = parse_update_rec2013(request).unwrap();
+            for index in 0..update.operations.len() {
+                assert_eq!(operation_base(&update, index).is_some(), per_operation);
+            }
+        }
+    }
+
+    #[test]
+    fn where_effects_use_the_operation_base() {
+        let upd = parse_update_rec2013(
+            r#"BASE <http://e/> INSERT { <s> <p> ?i } WHERE { BIND(IRI("x") AS ?i) }"#,
+        )
+        .unwrap();
+        let effects =
+            where_update_effects(&Graph::new(), &upd, None, &crate::QueryBudget::unlimited())
+                .unwrap()
+                .unwrap();
+        assert!(matches!(&effects[..], [UpdateEffect::Delta { inserts, .. }]
+        if inserts[0][2].to_string() == "<http://e/x>"));
+    }
+
+    #[test]
+    fn operation_base_restored_after_error() {
+        let _outer = crate::exec::set_query_base(Some("http://outer/"));
+        let upd =
+            parse_update_rec2013("BASE <http://inner/> INSERT { <s> <p> <o> } WHERE {}").unwrap();
+        let error = update_in_place_algebra_with_budget(
+            &mut Graph::new(),
+            &upd,
+            None,
+            Some(&mut |_, _| {
+                assert_eq!(
+                    crate::exec::query_base_snapshot().unwrap().as_str(),
+                    "http://inner/"
+                );
+                Err("denied".into())
+            }),
+            &crate::QueryBudget::unlimited(),
+        )
+        .unwrap_err();
+        assert_eq!(error, "denied");
+        assert_eq!(
+            crate::exec::query_base_snapshot().unwrap().as_str(),
+            "http://outer/"
+        );
     }
 
     #[test]
@@ -2935,4 +3119,3 @@ mod capture_replay {
         assert_eq!(dump(&captured), dump(&mirror), "re-applying the effect log does not diverge");
     }
 }
-

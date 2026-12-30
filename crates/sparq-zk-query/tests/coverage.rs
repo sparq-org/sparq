@@ -411,12 +411,21 @@ fn assert_noir_reference(reference: &str, rejection: bool) {
     assert!(function
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-    let source = std::fs::read_to_string(
-        root()
-            .join("zk/noir-query/core/src")
-            .join(format!("{module}.nr")),
-    )
-    .expect("referenced Noir module");
+    let directory = root().join("zk/noir-query/core/src");
+    // The indexed module is inline to preserve the file IDs in existing artifacts.
+    let source = if module == "indexed" {
+        let library = std::fs::read_to_string(directory.join("lib.nr")).unwrap();
+        let (_, body) = library
+            .split_once("\npub mod indexed {\n")
+            .expect("indexed module");
+        body.split_once("\n}\n")
+            .expect("indexed module end")
+            .0
+            .to_owned()
+    } else {
+        std::fs::read_to_string(directory.join(format!("{module}.nr")))
+            .expect("referenced Noir module")
+    };
     let declaration = format!("fn {function}(");
     let preceding = source
         .split_once(&declaration)

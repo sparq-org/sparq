@@ -106,7 +106,7 @@ counting bases the field separates (§6.3): PQS reports total unique bugs, while
 TLP report the bug class their oracle targets. The recipe has since been transplanted to
 Datalog engines — queryFuzz (13 bugs @queryfuzz) and DLSmith (16 bugs @dlsmith) — and to
 graph database systems: randomized differential testing of Gremlin engines
-@gremlin-diff, GDsmith for Cypher (28 reported bugs @gdsmith), graph-aware metamorphic
+@gremlin-diff, GDsmith for Cypher (28 detected bugs @gdsmith), graph-aware metamorphic
 relations in Gamera (39 reported logic bugs, 15 developer-confirmed @gamera), and — the
 closest structural precedent to this paper — a port of TLP itself to Cypher engines
 @gdbmeter.
@@ -411,7 +411,7 @@ plus a pattern with an `OPTIONAL` clause whose object is present on only some su
 (the unbound-error fuel), plus a filter predicate drawn from a grammar spanning
 comparisons, arithmetic, `BOUND`/`COALESCE`, the accessors
 `STR`/`LANG`/`DATATYPE`/`isIRI`/`isLiteral` (the `LANG` atom is itself three-outcome:
-tag / empty string / a type error on an IRI), and the error-absorbing connectives
+tag / empty string / a type error on an IRI), and the logical operators
 `&&`/`||`/`!` at bounded nesting depth.
 
 The grammar _excludes by construction_ everything §3.4 forbids: no
@@ -573,7 +573,7 @@ relations (16 bugs @dlsmith). Datalog's two-valued semantics sidesteps exactly t
 trichotomy that makes the SPARQL derivation non-trivial.
 
 *Graph query languages.* Randomized differential testing found bugs across Gremlin
-implementations @gremlin-diff; GDsmith generates semantics-respecting Cypher (28 reported
+implementations @gremlin-diff; GDsmith generates semantics-respecting Cypher (28 detected
 bugs @gdsmith); Gamera contributes graph-aware metamorphic relations over Gremlin systems
 (39 reported logic bugs, 15 developer-confirmed @gamera). Closest to us, Kamm et al.
 ported TLP to Cypher engines @gdbmeter — but Cypher, like SQL, models its third truth

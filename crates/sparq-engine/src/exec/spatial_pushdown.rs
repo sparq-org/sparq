@@ -13,7 +13,8 @@ use super::*;
 
 /// The `geof:` namespace. (The engine cannot depend on sparq-geo's `vocab`, so the names
 /// the planner can push down are mirrored here; they are OGC-fixed.)
-const GEOF_NS: &str = "http://www.opengis.net/def/function/geosparql/";
+pub(super) const GEOF_NS: &str = "http://www.opengis.net/def/function/geosparql/";
+pub(super) const GEOF_DISTANCE: &str = "http://www.opengis.net/def/function/geosparql/distance";
 
 /// The `geof:` relations that hold only between geometries with a common point, so the
 /// bounding boxes of the two operands intersect whatever the operand order. Each one's
@@ -21,7 +22,7 @@ const GEOF_NS: &str = "http://www.opengis.net/def/function/geosparql/";
 /// holds between two EMPTY geometries, which have no box, so an index has no opinion on
 /// an empty binding. The disjointness tests (`sfDisjoint`, `ehDisjoint`, `rcc8dc`) are
 /// the relations left out.
-fn implies_common_point(relation: &str) -> bool {
+pub(super) fn implies_common_point(relation: &str) -> bool {
     matches!(
         relation,
         "sfEquals"
@@ -113,6 +114,31 @@ pub(super) fn match_geof_distance(args: &[Expression]) -> Option<(Variable, Stri
     None
 }
 
+/// Only upper bounds make finite search windows. Normalize both operand orders
+/// before distinguishing a constant window from a join.
+pub(super) fn distance_bound(e: &Expression) -> Option<(&[Expression], f64, bool)> {
+    use spargebra::algebra::Function;
+    let (call, radius, inclusive) = match e {
+        Expression::Less(l, r) => (l, r, false),
+        Expression::LessOrEqual(l, r) => (l, r, true),
+        Expression::Greater(l, r) => (r, l, false),
+        Expression::GreaterOrEqual(l, r) => (r, l, true),
+        _ => return None,
+    };
+    let Expression::FunctionCall(Function::Custom(nn), args) = call.as_ref() else {
+        return None;
+    };
+    if nn.as_str() != GEOF_DISTANCE {
+        return None;
+    }
+    let Expression::Literal(l) = radius.as_ref() else {
+        return None;
+    };
+    // In particular an xsd:float is rounded to f32 before comparison with a double.
+    let r = sparq_core::numeric_literal_f64(l.value(), l.datatype().as_str())?;
+    (r.is_finite() && r >= 0.0).then_some((args, r, inclusive))
+}
+
 /// Recognises a pushable spatial FILTER. Two shapes:
 ///
 /// * `geof:distance(?g, point, unit) OP radius` with `OP ∈ {<, <=}` (the bound on the
@@ -125,32 +151,19 @@ pub(super) fn match_geof_distance(args: &[Expression]) -> Option<(Variable, Stri
 /// window) stay post-hoc.
 pub(super) fn recognise_spatial(e: &Expression) -> Option<SpatialPushdown> {
     use spargebra::algebra::Function;
-    // distance(...) OP radius — match the comparison, then the distance call inside.
-    let distance_cmp = |call: &Expression, radius: &Expression, inclusive: bool| -> Option<SpatialPushdown> {
-        let Expression::FunctionCall(Function::Custom(nn), cargs) = call else { return None };
-        if nn.as_str().strip_prefix(GEOF_NS) != Some("distance") {
-            return None;
-        }
-        let r = match radius {
-            Expression::Literal(l) => l.value().parse::<f64>().ok()?,
-            _ => return None,
-        };
-        if !r.is_finite() || r < 0.0 {
-            return None;
-        }
-        let (geo_var, point_wkt, unit_iri) = match_geof_distance(cargs)?;
-        Some(SpatialPushdown { geo_var, kind: SpatialKind::DistanceWithin { point_wkt, radius: r, unit_iri, inclusive } })
-    };
+    if let Some((args, radius, inclusive)) = distance_bound(e) {
+        let (geo_var, point_wkt, unit_iri) = match_geof_distance(args)?;
+        return Some(SpatialPushdown {
+            geo_var,
+            kind: SpatialKind::DistanceWithin {
+                point_wkt,
+                radius,
+                unit_iri,
+                inclusive,
+            },
+        });
+    }
     match e {
-        // A finite within-window needs distance on the SMALLER side: `distance(...) < r`
-        // or the mirror `r > distance(...)`. The opposite orientation (`r < distance` /
-        // `distance > r`) is an unbounded EXTERIOR — NOT pushable — so each arm matches
-        // exactly ONE operand orientation (asymmetric on purpose; the earlier symmetric
-        // `.or_else` wrongly recognised the exterior as a within-window).
-        Expression::Less(l, r) => distance_cmp(l, r, false), // distance(...) < r
-        Expression::LessOrEqual(l, r) => distance_cmp(l, r, true), // distance(...) <= r
-        Expression::Greater(l, r) => distance_cmp(r, l, false), // r > distance(...)
-        Expression::GreaterOrEqual(l, r) => distance_cmp(r, l, true), // r >= distance(...)
         // A relation between ?g and a constant, in either order, as the whole FILTER.
         Expression::FunctionCall(Function::Custom(nn), cargs) => {
             let relation = nn.as_str().strip_prefix(GEOF_NS)?;

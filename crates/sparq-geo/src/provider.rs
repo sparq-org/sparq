@@ -38,9 +38,9 @@ use crate::geof::Unit;
 use crate::GeoIndex;
 use geo_types::{Geometry, Point};
 use oxrdf::Term;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::Id;
-use sparq_engine::{SpatialProvider, SpatialQuery};
+use sparq_engine::{SpatialJoinQuery, SpatialJoinRelation, SpatialProvider, SpatialQuery};
 use std::sync::Arc;
 
 /// A [`GeoIndex`] wrapped as a [`SpatialProvider`] for the engine's spatial
@@ -63,20 +63,21 @@ pub struct GeoIndexProvider {
     /// index requires wrapping afresh (per this type's contract), so this is
     /// correct for the provider's lifetime.
     indexed_ids: Arc<FxHashSet<Id>>,
+    /// Reuse the geometry in the immutable index even for repeated literals.
+    slots: FxHashMap<Id, crate::index::TreeItem>,
 }
 
 impl GeoIndexProvider {
     pub fn new(index: GeoIndex) -> Self {
         let indexed = index.entries().map(|e| e.literal.clone()).collect();
-        let indexed_ids = Arc::new(
-            // A named graph has its own dictionary: its ids mean something else in this one.
-            index
-                .entries()
-                .filter(|e| e.graph.is_none())
-                .map(|e| e.literal_id)
-                .collect(),
-        );
-        Self { index, indexed, indexed_ids }
+        let slots = index.literal_slots();
+        let indexed_ids = Arc::new(slots.keys().copied().collect());
+        Self {
+            index,
+            indexed,
+            indexed_ids,
+            slots,
+        }
     }
 
     /// Borrow the wrapped index (e.g. for the non-pushdown query methods).
@@ -141,6 +142,70 @@ impl SpatialProvider for GeoIndexProvider {
         // term `is_indexed` reports; a term indexed only from a named graph has none,
         // which merely leaves its rows to the exact FILTER.
         self.index.indexed_ids_for(dict_ptr).map(|_| Arc::clone(&self.indexed_ids))
+    }
+
+    fn join_candidates(
+        &self,
+        query: &SpatialJoinQuery<'_>,
+        batch: std::ops::Range<usize>,
+    ) -> Option<Vec<Vec<Id>>> {
+        self.index
+            .indexed_ids_for(std::ptr::from_ref(query.dict) as usize)?;
+        if self.index.dict_len != query.dict.len() {
+            return None;
+        }
+        let entry = |id: &Id| self.slots.get(id).map(|slot| self.index.entry_at(slot));
+        let meters = match query.relation {
+            SpatialJoinRelation::CommonPoint => None,
+            SpatialJoinRelation::DistanceWithin { radius, unit_iri } => {
+                let scale = Unit::from_iri(unit_iri).ok()?.meters_scale()?;
+                if !radius.is_finite() || radius < 0.0 {
+                    return None;
+                }
+                let points = |side: &[Id]| {
+                    side.iter().all(|id| {
+                        matches!(
+                            entry(id).map(|e| &e.geometry.geometry),
+                            Some(Geometry::Point(_))
+                        )
+                    })
+                };
+                if batch.start == 0 && !points(query.probes) && !points(query.targets) {
+                    return None;
+                }
+                // Allow for rounding when converting the bound back to metres.
+                Some(radius * scale + 1e-6)
+            }
+        };
+        if batch.start == 0 {
+            // Replacing a graph in place can reuse the address and the length.
+            // Check the actual mappings once while the dictionary is borrowed.
+            for id in query.probes.iter().chain(query.targets) {
+                if query.dict.lookup(&entry(id)?.literal) != *id {
+                    return None;
+                }
+            }
+        }
+        // The engine sorts once. A standalone, single-batch request can
+        // also supply unsorted targets and use the direct scan.
+        let sorted = batch.start != 0 || query.targets.is_sorted();
+        if !sorted && batch.end != query.probes.len() {
+            return None;
+        }
+        query
+            .probes
+            .get(batch)?
+            .iter()
+            .map(|id| {
+                self.index.join_window(
+                    self.slots.get(id)?,
+                    meters,
+                    &self.slots,
+                    query.targets,
+                    sorted,
+                )
+            })
+            .collect()
     }
 
     /// (sq-lk3aw.4) EXACT certification for a constant-region containment

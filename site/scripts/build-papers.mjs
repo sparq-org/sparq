@@ -1,8 +1,8 @@
 // [OPUS-4.8] sq-gum8 — the paper-factory build step.
 //
 // For every paper registered in src/data/papers.ts, this:
-//   1. runs the build-time HONESTY GATE on src/data/paper-evidence.json (schema + the
-//      canonical/indicative invariant), then
+//   1. checks the sources and resolves src/data/paper-evidence.json into the
+//      same generated file the site imports, then
 //   2. compiles the paper's .typ to BOTH a PDF (public/papers/<slug>.pdf — the download)
 //      and a semantic HTML fragment (src/generated/papers/<slug>.html — the in-site render),
 //      injecting the SAME evidence JSON via `--input data=...` so the two artifacts cannot
@@ -27,6 +27,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const SITE = resolve(__dirname, "..");
 const REPO_ROOT = resolve(SITE, ".."); // [OPUS-4.8] sq-mraf: to invoke the shared gates.
 const EVIDENCE_PATH = join(SITE, "src", "data", "paper-evidence.json");
+const RESOLVED_EVIDENCE = join(SITE, "src", "generated", "paper-evidence.json");
 const PAPERS_DIR = join(SITE, "papers");
 const PDF_OUT_DIR = join(SITE, "public", "papers");
 const HTML_OUT_DIR = join(SITE, "src", "generated", "papers");
@@ -79,47 +80,8 @@ function readRegistry() {
   return slugs.map((slug, i) => ({ slug, source: sources[i] }));
 }
 
-// ---- the build-time honesty gate (schema + canonical/indicative invariant) ----------------
-// The .typ-level gate (headline() in papers/_lib/bench.typ) already panics the compile if a
-// headline cites a non-canonical record. This is the data-layer guard that runs FIRST so the
-// failure is a clear, early, build-level message rather than a Typst stack trace, and so the
-// evidence file itself is validated even before any paper references a given key.
-function runHonestyGate() {
-  const raw = JSON.parse(readFileSync(EVIDENCE_PATH, "utf8"));
-  const records = raw.records || {};
-  const VALID_ENV = new Set(["canonical", "indicative"]);
-  const problems = [];
-  for (const [key, r] of Object.entries(records)) {
-    if (!VALID_ENV.has(r.environment)) {
-      problems.push(
-        `record '${key}' has environment='${r.environment}' — must be 'canonical' or 'indicative'`,
-      );
-    }
-    if (!r.source || typeof r.source !== "string") {
-      problems.push(`record '${key}' is missing a 'source' (every number must trace to a real test/dataset)`);
-    }
-    if (r.value === undefined) {
-      problems.push(`record '${key}' is missing a 'value'`);
-    }
-  }
-  if (problems.length) {
-    console.error("\n[paper-factory] HONESTY GATE FAILED:\n  - " + problems.join("\n  - ") + "\n");
-    process.exit(1);
-  }
-  const nCanonical = Object.values(records).filter((r) => r.environment === "canonical").length;
-  const nIndicative = Object.values(records).length - nCanonical;
-  console.log(
-    `[paper-factory] honesty gate passed: ${Object.keys(records).length} evidence records ` +
-      `(${nCanonical} canonical, ${nIndicative} indicative).`,
-  );
-}
-
-// ---- the build-BOUNDARY honesty assertion (bead sq-mraf, Option C) -------------------------
-// [OPUS-4.8] The data-layer runHonestyGate() above validates the evidence-record *envelope*
-// (environment/source/value) but never reads PROSE — the .typ paper text or the human `note`
-// fields. To guarantee the factory can NEVER serve an un-scanned paper, we RE-RUN the two real
-// CI honesty gates here, at the build boundary, over the exact paper sources we are about to
-// compile + the evidence file:
+// The resolver validates the evidence schema. Scan the prose of the tracked sources
+// before writing anything, including the resolved JSON.
 //   - scripts/check-no-perf-numbers.py --enforce <each .typ> <paper-evidence.json>
 //       (the Python gate dispatches a `.typ` path → the accessor-aware Typst scan, and a
 //        paper-evidence.json path → the prose-field scan — beads sq-mkza + sq-4hga).
@@ -176,46 +138,20 @@ function runBuildBoundaryHonestyScan(papers) {
   );
 }
 
-// ---- the fail-closed EVIDENCE-BINDING verifier (bead sq-gum8.13, paper factory F1) --------
-// [OPUS-4.8] runHonestyGate() above validates the record ENVELOPE (environment/source/value
-// present) but never checks that a record's `value` still MATCHES its committed source — a
-// ratchet/floor rise, or a rename, silently republishes a STALE number. This step runs
-// scripts/verify-paper-evidence.py at the build boundary: every environment=canonical record
-// must carry a machine-verified `binding` (kinds: see the verifier's header) whose
-// source resolves AND whose value matches, OR sit on the shrink-only allowlist
-// (scripts/paper-evidence-binding-allowlist.json). FAIL-CLOSED: a drifted value, a
-// missing/renamed source, or a grown allowlist ABORTS the build (no artifact written).
-//
-// HONEST SCOPE (do not oversell): the verifier is MECHANICAL — value<->source match only. A semantic overclaim (a true number framed misleadingly) is NOT caught here;
-// that stays the Stage-5 claims<->evidence human review (skills/academic-paper/SKILL.md,
-// sq-dxi3). It does not touch the ZK/MPC posture (external audit pending, sq-qhy4).
-function runEvidenceBindingVerifier() {
+// Resolve once, before either the real compiler or the placeholder branch.
+// A failed check must abort even if an older generated file exists.
+function resolveEvidence() {
   const verifier = join(REPO_ROOT, "scripts", "verify-paper-evidence.py");
-  if (!existsSync(verifier)) {
-    console.error(
-      `\n[paper-factory] EVIDENCE-BINDING VERIFY: required verifier missing: ${verifier}\n`,
-    );
-    process.exit(1);
-  }
   try {
-    // Runs against the committed evidence file + allowlist, resolving sources under the repo
-    // root (the verifier's defaults). The gate self-reports any drift/missing-anchor to stderr.
-    execFileSync("python3", [verifier], { cwd: REPO_ROOT, stdio: ["ignore", "inherit", "inherit"] });
-  } catch (e) {
-    const code = typeof e.status === "number" ? e.status : 1;
-    console.error(
-      `\n[paper-factory] EVIDENCE-BINDING VERIFY FAILED (exit ${code}).\n` +
-        "  A canonical paper-evidence value no longer matches its committed source, a bound\n" +
-        "  source was renamed/removed, or the shrink-only allowlist grew. Fix the number at its\n" +
-        "  source-of-truth (do not hand-edit the paper value), re-point the binding, or shrink\n" +
-        "  the allowlist. The factory will not republish a stale number. (Mechanical value<->\n" +
-        "  source match only; semantic framing stays the Stage-5 human review.)\n",
-    );
+    execFileSync("python3", [verifier, "--strict", "--output", RESOLVED_EVIDENCE], {
+      cwd: REPO_ROOT,
+      stdio: ["ignore", "inherit", "inherit"],
+    });
+  } catch {
+    console.error("[paper-factory] Could not resolve paper evidence. Check the bindings and their sources.");
     process.exit(1);
   }
-  console.log(
-    "[paper-factory] evidence-binding verify passed: every canonical record is machine-bound or allowlisted.",
-  );
+  return readFileSync(RESOLVED_EVIDENCE, "utf8");
 }
 
 // ---- compile one paper to PDF + HTML ------------------------------------------------------
@@ -251,22 +187,10 @@ function compilePaper(typst, paper, evidenceJson) {
 
 // ---- main ---------------------------------------------------------------------------------
 function main() {
-  runHonestyGate();
-
-  // [OPUS-4.8] sq-gum8.13 (paper factory F1): fail-closed evidence-BINDING verify — every
-  // canonical record's value must still MATCH its committed source (or sit on the shrink-only
-  // allowlist). Runs right after the envelope gate + before any compile/placeholder is written,
-  // so a stale/renamed number aborts the build. Independent of typst (a pure source check).
-  runEvidenceBindingVerifier();
-
-  const typst = resolveTypst();
   const papers = readRegistry();
-
-  // [OPUS-4.8] sq-mraf: build-boundary honesty assertion — re-run the two shared honesty
-  // gates over the exact paper sources + evidence file BEFORE any compile/placeholder is
-  // written, so the factory can never serve an un-scanned or violating paper. Runs even when
-  // typst is absent (the scan is independent of compilation). FAIL-CLOSED.
   runBuildBoundaryHonestyScan(papers);
+  const evidenceJson = resolveEvidence();
+  const typst = resolveTypst();
 
   mkdirSync(PDF_OUT_DIR, { recursive: true });
   mkdirSync(HTML_OUT_DIR, { recursive: true });
@@ -291,7 +215,6 @@ function main() {
     return;
   }
 
-  const evidenceJson = readFileSync(EVIDENCE_PATH, "utf8");
   for (const p of papers) compilePaper(typst, p, evidenceJson);
 
   console.log(`[paper-factory] done: ${papers.length} paper(s).`);

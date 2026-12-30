@@ -63,8 +63,10 @@
 //! the MAC-check passes.
 
 use crate::authenticated::{auth_add, auth_add_constant, auth_scale, auth_sub, AuthenticatedShare};
+use crate::coin_toss::CoinTossRandomness;
 use crate::compare::COMPARE_BITS;
 use crate::field::Fp;
+use crate::joint_mac::MacSource;
 use crate::partial::MpcError;
 use crate::shamir::{MacSession, ShamirBackend};
 
@@ -107,18 +109,21 @@ fn check_in_range(label: &str, v: Fp) -> Result<(), MpcError> {
 /// exactly like [`crate::shamir::MacSession::authenticated_share`] / the dealer) into
 /// [`COMPARE_BITS`] **authenticated** secret-shared bits, LSB-first. Each bit is a
 /// fresh authenticated sharing of a 0/1 under the session key; the cleartext value is
-/// used only to deal the bit shares and is never opened.
-fn share_auth_bits(session: &mut MacSession, v: Fp) -> Vec<AuthenticatedShare> {
+/// used only to deal the bit shares and is never opened. Without a dealer the owner of `v`
+/// shares the bits, and the caller has to check that they are bits.
+fn share_auth_bits<S: MacSource>(
+    session: &mut MacSession<'_, S>,
+    v: Fp,
+) -> Result<Vec<AuthenticatedShare>, MpcError> {
     let raw = v.value();
-    (0..COMPARE_BITS)
-        .map(|k| session.authenticated_share(Fp::new((raw >> k) & 1)))
-        .collect()
+    let bits: Vec<Fp> = (0..COMPARE_BITS).map(|k| Fp::new((raw >> k) & 1)).collect();
+    session.share_inputs(None, &bits)
 }
 
 /// `[a ∧ b]` for authenticated 0/1 sharings — one [`MacSession::auth_mul`] (the
 /// §2.4 MAC-carrying multiplication). A multiplication on 0/1 values is logical AND.
-fn auth_and(
-    session: &mut MacSession,
+fn auth_and<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     a: &AuthenticatedShare,
     b: &AuthenticatedShare,
 ) -> Result<AuthenticatedShare, MpcError> {
@@ -128,8 +133,8 @@ fn auth_and(
 /// `[a ∧ ¬b]` for authenticated bits (= `a > b` at one bit). `¬b = 1 − b` is a FREE
 /// local affine map on the authenticated sharing (value and MAC both updated); the
 /// `∧` is one authenticated multiplication.
-fn auth_and_not(
-    session: &mut MacSession,
+fn auth_and_not<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     a: &AuthenticatedShare,
     b: &AuthenticatedShare,
     key: &crate::authenticated::MacKey,
@@ -141,8 +146,8 @@ fn auth_and_not(
 /// `[a == b]` for authenticated bits: `1 − (a − b)^2`. `(a−b)` is free (linear);
 /// `(a−b)^2` is one authenticated multiplication; `1 − …` is free. Returns an
 /// authenticated 0/1 (`1` iff the bits are equal).
-fn auth_bit_eq(
-    session: &mut MacSession,
+fn auth_bit_eq<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     a: &AuthenticatedShare,
     b: &AuthenticatedShare,
     key: &crate::authenticated::MacKey,
@@ -157,8 +162,8 @@ fn auth_bit_eq(
 /// Identical recurrence to [`crate::compare`]'s `greater_than_bits`, but every
 /// product is a [`MacSession::auth_mul`] and the accumulators are authenticated, so
 /// the WHOLE chain stays MAC-carried.
-fn auth_greater_than_bits(
-    session: &mut MacSession,
+fn auth_greater_than_bits<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     a_bits: &[AuthenticatedShare],
     b_bits: &[AuthenticatedShare],
     key: &crate::authenticated::MacKey,
@@ -219,10 +224,15 @@ pub fn experimental_tamper_evident_greater_than(
 /// The protocol steps of [`experimental_tamper_evident_greater_than`], on a session the
 /// caller owns so that a test can see which values it checks and opens. The caller has
 /// already bounded the inputs.
-fn greater_than_in_session(session: &mut MacSession, a: Fp, b: Fp) -> Result<bool, MpcError> {
+pub(crate) fn greater_than_in_session<S: MacSource>(
+    session: &mut MacSession<'_, S>,
+    a: Fp,
+    b: Fp,
+) -> Result<bool, MpcError> {
     let key = session.mac_key();
-    let a_bits = share_auth_bits(session, a);
-    let b_bits = share_auth_bits(session, b);
+    let a_bits = share_auth_bits(session, a)?;
+    let b_bits = share_auth_bits(session, b)?;
+    session.require_owned_bits(&[&a_bits[..], &b_bits[..]].concat())?;
     let verdict = auth_greater_than_bits(session, &a_bits, &b_bits, &key)?;
 
     // MAC-CHECK BEFORE OPEN (design §2.5): this verifies both operands of every gate above
@@ -254,24 +264,51 @@ pub fn experimental_tamper_evident_threshold(
 }
 
 /// The protocol steps of [`experimental_tamper_evident_threshold`]; see [`greater_than_in_session`].
-fn threshold_in_session(
-    session: &mut MacSession,
+pub(crate) fn threshold_in_session<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     secret: Fp,
     threshold: Fp,
 ) -> Result<bool, MpcError> {
     let key = session.mac_key();
-    let a_bits = share_auth_bits(session, secret);
+    let a_bits = share_auth_bits(session, secret)?;
+    session.require_owned_bits(&a_bits)?;
     let verdict = auth_greater_than_public_bits(session, &a_bits, threshold.value(), &key)?;
     let opened = session.mac_check_and_open(std::slice::from_ref(&verdict))?;
     verdict_bit(opened[0])
+}
+
+/// [`experimental_tamper_evident_greater_than`] without a trusted dealer: the parties of
+/// `source` make the key, the masks and the re-sharings together, the owner of each operand
+/// shares its bits, and the parties check that they are bits. See [`crate::joint_mac`] for what
+/// that holds against, and for its limits.
+pub fn experimental_tamper_evident_greater_than_through(
+    source: &mut CoinTossRandomness,
+    a: Fp,
+    b: Fp,
+) -> Result<bool, MpcError> {
+    check_in_range("a", a)?;
+    check_in_range("b", b)?;
+    greater_than_in_session(&mut source.new_mac_session()?, a, b)
+}
+
+/// [`experimental_tamper_evident_threshold`] without a trusted dealer; see
+/// [`experimental_tamper_evident_greater_than_through`].
+pub fn experimental_tamper_evident_threshold_through(
+    source: &mut CoinTossRandomness,
+    secret: Fp,
+    threshold: Fp,
+) -> Result<bool, MpcError> {
+    check_in_range("secret", secret)?;
+    check_in_range("threshold", threshold)?;
+    threshold_in_session(&mut source.new_mac_session()?, secret, threshold)
 }
 
 /// MSB-first comparison of authenticated secret bits `a_bits` against a PUBLIC value
 /// `pub_val` (its bits are constants). Same recurrence as [`auth_greater_than_bits`]
 /// but every product against a public bit is a FREE local affine map, so the only
 /// authenticated multiplications are the `eq`/`gt` chain steps.
-fn auth_greater_than_public_bits(
-    session: &mut MacSession,
+fn auth_greater_than_public_bits<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     a_bits: &[AuthenticatedShare],
     pub_val: u64,
     key: &crate::authenticated::MacKey,
@@ -436,8 +473,8 @@ mod tests {
         let mut session = dealer.new_mac_session();
         let key = session.mac_key();
 
-        let mut a_bits = share_auth_bits(&mut session, Fp::new(1));
-        let b_bits = share_auth_bits(&mut session, Fp::new(0));
+        let mut a_bits = share_auth_bits(&mut session, Fp::new(1)).unwrap();
+        let b_bits = share_auth_bits(&mut session, Fp::new(0)).unwrap();
         a_bits[0] = tamper_value(&a_bits[0]); // value+δ, MAC untouched
 
         let verdict = auth_greater_than_bits(&mut session, &a_bits, &b_bits, &key).unwrap();
@@ -528,8 +565,8 @@ mod tests {
         drop(session);
         let mut session = dealer.new_mac_session();
         let key = session.mac_key();
-        let a_bits = share_auth_bits(&mut session, Fp::one());
-        let mut b_bits = share_auth_bits(&mut session, Fp::one());
+        let a_bits = share_auth_bits(&mut session, Fp::one()).unwrap();
+        let mut b_bits = share_auth_bits(&mut session, Fp::one()).unwrap();
         b_bits[0] = {
             let lowered = b_bits[0]
                 .value_shares()
@@ -561,8 +598,8 @@ mod tests {
         let mut dealer = backend.dealer();
         let mut session = dealer.new_mac_session();
         let key = session.mac_key();
-        let a_bits = share_auth_bits(&mut session, Fp::new(9));
-        let b_bits = share_auth_bits(&mut session, Fp::new(4));
+        let a_bits = share_auth_bits(&mut session, Fp::new(9)).unwrap();
+        let b_bits = share_auth_bits(&mut session, Fp::new(4)).unwrap();
         let verdict = auth_greater_than_bits(&mut session, &a_bits, &b_bits, &key).unwrap();
 
         // Corrupt the verdict's value sharing without fixing its MAC.
@@ -582,8 +619,8 @@ mod tests {
         let mut dealer = backend.dealer();
         let mut session = dealer.new_mac_session();
         let key = session.mac_key();
-        let a_bits = share_auth_bits(&mut session, Fp::new(6));
-        let b_bits = share_auth_bits(&mut session, Fp::new(6));
+        let a_bits = share_auth_bits(&mut session, Fp::new(6)).unwrap();
+        let b_bits = share_auth_bits(&mut session, Fp::new(6)).unwrap();
         let verdict = auth_greater_than_bits(&mut session, &a_bits, &b_bits, &key).unwrap();
         let tampered = tamper_mac(&verdict);
         let checked = session.mac_check(std::slice::from_ref(&tampered));
@@ -605,8 +642,8 @@ mod tests {
                 let mut dealer = backend.dealer();
                 let mut session = dealer.new_mac_session();
                 let key = session.mac_key();
-                let a_bits = share_auth_bits(&mut session, Fp::new(a));
-                let b_bits = share_auth_bits(&mut session, Fp::new(b));
+                let a_bits = share_auth_bits(&mut session, Fp::new(a)).unwrap();
+                let b_bits = share_auth_bits(&mut session, Fp::new(b)).unwrap();
                 let verdict = auth_greater_than_bits(&mut session, &a_bits, &b_bits, &key).unwrap();
                 session
                     .mac_check(std::slice::from_ref(&verdict))

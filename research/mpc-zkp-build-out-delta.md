@@ -153,8 +153,8 @@ behind the off-by-default `insecure-test-rng` cargo feature.
 - **Goal:** before *any* collaborative-proving claim, validate the construction against the
   CRYPTO'25 coZK pitfalls: proving on an inconsistent/extended witness can LEAK honest
   provers' inputs, and "SOTA malicious compilers as-is are insecure in general." Required
-  guidance: honest-majority semi-honest-prover ≈ malicious-secure *only if the extended
-  witness is validated before proving*; the closest usable stack (TACEO co-snarks /
+  guidance for the honest-majority design includes *validating the extended witness
+  before proving*. The closest usable stack (TACEO co-snarks /
   coNoir⇄Barretenberg) is explicitly **unaudited** and predates 2025/1026.
 - **Crate(s):** none directly — a research/audit deliverable governing `sparq-mpc::proof` +
   `sparq-zk-compose` when M4 v1 / the M4 spike is built.
@@ -252,7 +252,7 @@ the delta is three small filed items plus a state-of-play correction.
   ZK security claim until it does (and `sq-toze.35`/`sq-toze.23` track the standing "not-yet-
   externally-audited" posture). The collaborative (multi-prover) path is **not** covered by
   the single-prover re-audit and needs its own coZK re-audit (M-D) before any claim.
-- The privacy-preserving federated join (M4) is **gated on the ZK-soundness landing** — that
+- The proposed federated join (M4) is **gated on the ZK-soundness landing** — that
   gate is now satisfied for the build, but the *attestation soundness claim* remains gated on
   M-D + `sq-qhy4`.
 - No fabricated performance numbers anywhere; the viable regime is honest-majority /

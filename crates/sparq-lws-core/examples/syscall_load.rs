@@ -63,8 +63,8 @@ use http::{Method, Request};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1::{self, SendRequest};
 use hyper_util::rt::TokioIo;
-use p256::ecdsa::{signature::Signer, Signature, SigningKey, VerifyingKey};
-use rand_core::OsRng;
+use p256::ecdsa::{SigningKey, VerifyingKey};
+use p256::elliptic_curve::Generate;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -115,7 +115,7 @@ struct KeyKit {
 
 impl KeyKit {
     fn generate() -> Self {
-        Self::from_signing(SigningKey::random(&mut OsRng))
+        Self::from_signing(SigningKey::generate())
     }
 
     /// A DETERMINISTIC key derived from a seed string (SHA-256 → the P-256 scalar). Used for the
@@ -140,7 +140,7 @@ impl KeyKit {
 
     fn from_signing(signing: SigningKey) -> Self {
         let verifying: VerifyingKey = *signing.verifying_key();
-        let point = verifying.to_encoded_point(false);
+        let point = verifying.to_sec1_point(false);
         let x = b64url(point.x().expect("uncompressed point has x"));
         let y = b64url(point.y().expect("uncompressed point has y"));
         let public_jwk = json!({ "kty": "EC", "crv": "P-256", "x": x, "y": y });
@@ -155,7 +155,7 @@ impl KeyKit {
 
     fn sign(&self, header: &Value, claims: &Value) -> String {
         let signing_input = format!("{}.{}", b64url_json(header), b64url_json(claims));
-        let sig: Signature = self.signing.sign(signing_input.as_bytes());
+        let sig = sparq_lws_authn::jose::sign_es256(&self.signing, signing_input.as_bytes());
         format!("{signing_input}.{}", b64url(&sig.to_bytes()))
     }
 }

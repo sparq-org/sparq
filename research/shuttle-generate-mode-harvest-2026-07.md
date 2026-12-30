@@ -37,7 +37,7 @@ them that this is a lower bound from an interim harness, not the spec's generate
 
 `spec/SHUTTLE.md` §9 derives a third artifact from a grammar: a conformance-pair generator
 producing coverage-directed (document, expected-quads) pairs *valid by construction*, plus two
-provably-sound negative families (LL-table mutants, per-`shtl:errorCode` semantic negatives),
+families of invalid inputs derived from the grammar (LL-table mutants, per-`shtl:errorCode` semantic negatives),
 emitted as a W3C-format `manifest.ttl`.
 
 **That mode is not implemented upstream.** Verified at `jeswr/rdf-shuttle`

@@ -29,7 +29,7 @@ it does not re-own them:
 | GX-1 | cargo-deny advisories PR-gate | V10.2 (dependency integrity) | **Resolved** — `supply-chain.yml` job `cargo-deny check (advisories) — GATING` (no `continue-on-error`). Owned by `sbom`/`ssdf`. |
 | GX-3 | `.well-known/security.txt` (RFC 9116) | V14 (machine-discoverable disclosure) | **Resolved** — `.well-known/security.txt` present (bead `sq-toze.4` ✓). Cited as PASS. |
 | GX-6 | CONTRIBUTING secure-coding section | V1.1 (documented secure-coding standard) | **Resolved** — `CONTRIBUTING.md#secure-coding` (bead `sq-toze.7` ✓). Cited as PASS for V1. |
-| GX-5 | unsafe-justification register + geiger ratchet | V10.3.2 (no unverified code) | **Resolved** — `compliance/memsafety/unsafe-register.md` (bead `sq-toze.6` ✓). ASVS V10 cites memsafety, doesn't re-litigate. |
+| GX-5 | unsafe-justification register + site check | V10.3.2 (no unverified code) | **Resolved** — `compliance/memsafety/unsafe-register.md` (bead `sq-toze.6` ✓). ASVS V10 cites memsafety, doesn't re-litigate. |
 
 ## Items that are N/A by architecture (not gaps)
 

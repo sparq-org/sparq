@@ -64,6 +64,11 @@ mod slow_query;
 #[cfg(feature = "server")]
 pub mod status_contract;
 
+/// OPT-IN IRI and label completion (`GET /complete`). Compiled only behind the `complete`
+/// feature and served only when [`ServerConfig::complete`] is also set.
+#[cfg(feature = "complete")]
+mod complete;
+
 /// (sq-0bxp) OPT-IN per-query access audit log (CDMC CD-2 / ISO 27001 A.8.15 /
 /// EU CRA logging). Compiled only behind the `audit-log` feature, and emitted only when
 /// [`ServerConfig::audit_log`] (`--audit-log` / `SPARQ_AUDIT_LOG=1`) is also set. Emits a
@@ -115,19 +120,8 @@ pub mod tpf;
 #[cfg(feature = "change-stream")]
 pub mod streams;
 
-/// (sq-hj4n, gh-916) OPT-IN Solid-style **N3-Patch** parsing (`text/n3`) for the
-/// Graph-Store-Protocol `PATCH` method — the `solid:InsertDeletePatch` dialect (`solid:where` /
-/// `solid:deletes` / `solid:inserts` formulas), translated into ONE atomic graph-scoped SPARQL
-/// Update. Pure (no async; the async dispatch is in [`http`]). Compiled ONLY behind the `n3-patch`
-/// feature, and served only when [`ServerConfig::n3_patch`] is also set (`--n3-patch` /
-/// `SPARQ_N3_PATCH=1`) — the same double-opt-in as [`tpf`]. The N3 parsing rides the `oxttl`
-/// `N3Parser` (already a server dependency for the GSP read-side Turtle serialiser), so it pulls
-/// NO new dependency. With the feature off this module and its dispatch arm are `#[cfg]`-stripped:
-/// a `text/n3` `PATCH` body is then a plain `415`, byte-identical to before. The OTHER `PATCH`
-/// dialect (`application/sparql-update` body) is always-on, in [`http`], and NOT behind this
-/// feature.
 #[cfg(feature = "n3-patch")]
-pub mod n3_patch;
+mod n3_patch;
 
 /// (sq-snopa.6, issue #992 FR-4) OPT-IN Solid **WAC/ACP HTTP authorization** surface —
 /// the `POST /authz/decide`, `POST /authz/wac-allow` and `POST /authz/query` endpoints, a THIN
@@ -156,6 +150,14 @@ pub mod solid_authz;
 /// before. See the module docs.
 #[cfg(feature = "templates")]
 pub mod templates;
+
+/// Whether the client of a streamed response is still accepting it.
+#[cfg(feature = "server")]
+mod client_progress;
+
+/// Limits on streamed SELECTs that hold a superseded store generation for a slow client.
+#[cfg(feature = "server")]
+mod stream_pin;
 
 /// Prometheus metrics — hand-rolled text exposition at `GET /metrics` (T22).
 #[cfg(feature = "server")]

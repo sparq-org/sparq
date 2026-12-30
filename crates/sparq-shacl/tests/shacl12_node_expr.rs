@@ -1,6 +1,10 @@
 //! Behavioral guards independent of the fetched W3C manifests.
 use oxrdf::{Literal, NamedNode, Term};
 use sparq_core::Graph;
+#[cfg(feature = "query-budget")]
+use sparq_engine::QueryBudget;
+#[cfg(feature = "query-budget")]
+use sparq_shacl::NodeExpressions;
 use sparq_shacl::{eval_node_expression_result, view::GraphView, Scope};
 
 const PREFIXES: &str = r#"
@@ -723,4 +727,85 @@ fn review_conformance_does_not_promote_prefix_metadata_to_a_shape() {
     "#,
     );
     assert!(run(&graph(""), &shapes, &Scope::default()).is_err());
+}
+
+#[cfg(feature = "query-budget")]
+#[test]
+fn one_shapes_graph_evaluates_many_expressions_under_a_budget() {
+    let shapes = graph(
+        r#"ex:Decl ex:one [shnex:count (7 8)] ; ex:all [sh:select "SELECT ?o { ?s ?p ?o }"] ;
+             ex:bad [ex:unknown 1] ."#,
+    );
+    let data = graph("ex:a ex:p 1, 2, 3 .");
+    let expr = |local: &str| {
+        GraphView::new(&shapes)
+            .object(&iri("Decl"), &format!("urn:ex:{local}"))
+            .unwrap()
+    };
+    let budget = QueryBudget {
+        max_rows: Some(2),
+        ..QueryBudget::default()
+    };
+    let mut free = NodeExpressions::new(&shapes);
+    let mut bounded = NodeExpressions::new(&shapes).with_budget(budget);
+    let focus = iri("focus");
+    let scope = Scope::default();
+    for (local, count, within) in [("one", 1, true), ("all", 3, false)] {
+        let found = free.eval(&data, &expr(local), &focus, &scope).unwrap();
+        assert_eq!(found.len(), count);
+        let limited = bounded.eval(&data, &expr(local), &focus, &scope);
+        assert_eq!(limited.is_ok(), within, "{limited:?}");
+    }
+    assert!(free.eval(&data, &expr("bad"), &focus, &scope).is_err());
+    // The budget ends with the evaluation.
+    assert_eq!(
+        free.eval(&data, &expr("all"), &focus, &scope)
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[cfg(feature = "query-budget")]
+#[test]
+fn a_host_limit_survives_nested_calls_and_ends_with_the_review() {
+    use sparq_shacl::with_query_budget;
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    let shapes = graph(r#"ex:Decl ex:all [sh:select "SELECT ?o { ?s ?p ?o }"] ."#);
+    let all = GraphView::new(&shapes)
+        .object(&iri("Decl"), "urn:ex:all")
+        .unwrap();
+    let data = graph("ex:a ex:p 1, 2, 3 .");
+    let mut expressions = NodeExpressions::new(&shapes);
+    let mut read = || expressions.eval(&data, &all, &iri("focus"), &Scope::default());
+    for (budget, expected) in [
+        (
+            QueryBudget {
+                max_rows: Some(1),
+                ..QueryBudget::default()
+            },
+            "max-rows",
+        ),
+        (
+            QueryBudget {
+                max_bytes: Some(1),
+                ..QueryBudget::default()
+            },
+            "max-bytes",
+        ),
+    ] {
+        let error = with_query_budget(budget, |_| {
+            let _ = read(); // Even a host that discards the error must see the failure.
+            assert!(with_query_budget(QueryBudget::default(), |_| ()).is_err());
+        })
+        .unwrap_err();
+        assert_eq!(error, format!("query budget exceeded ({expected})"));
+        assert_eq!(read().unwrap().len(), 3);
+    }
+
+    let cancelled = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(true)));
+    let error = with_query_budget(cancelled, |_| panic!("cancelled before review")).unwrap_err();
+    assert_eq!(error, "query budget exceeded (cancelled)");
+    assert_eq!(read().unwrap().len(), 3);
 }

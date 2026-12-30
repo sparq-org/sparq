@@ -25,14 +25,16 @@ mod log {
     use std::borrow::Cow;
     use std::fmt::Write as _;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::sync::{Arc, Mutex, MutexGuard, Weak};
     use std::time::{Duration, Instant};
 
     use axum::extract::State;
     use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
     use axum::response::{IntoResponse, Response};
     use sparq_core::json::push_string;
+    use sparq_core::Graph;
     use sparq_engine::{PlanNode, SlowQuery, SlowQueryRing};
+    use sparq_serve::Generation;
 
     use crate::http::{auth_gate, json_error, text_response, with_extensions, Operation};
     use crate::{AppState, PinnedGen};
@@ -50,6 +52,7 @@ mod log {
     /// Operators standing in for the plan of an entry that has none.
     const UPDATE: &str = "Update";
     const DATASET_CLAUSE: &str = "Unplanned (dataset clause)";
+    const RELEASED: &str = "Unplanned (store changed since)";
     const PLANNER_BUSY: &str = "Unplanned (planner busy)";
     const PLANNER_ERROR: &str = "Unplanned (planner error)";
 
@@ -93,6 +96,7 @@ mod log {
                 } else {
                     Ok(PinnedGen::clone(gen))
                 },
+                released: None,
             }
             .start()
         }
@@ -103,6 +107,7 @@ mod log {
                 log: Arc::clone(self),
                 sparql: Cow::Borrowed(sparql),
                 snapshot: Err(UPDATE),
+                released: None,
             }
             .start()
         }
@@ -158,6 +163,8 @@ mod log {
         sparql: Cow<'a, str>,
         /// What to plan against, or the operator to record instead of a plan.
         snapshot: Result<PinnedGen, &'static str>,
+        /// Set by [`Timer::release_snapshot`]: the snapshot, if something else still keeps it.
+        released: Option<Weak<Generation<Graph>>>,
     }
 
     /// A job handed to a worker.
@@ -177,6 +184,7 @@ mod log {
                 log: self.log,
                 sparql: Cow::Owned(self.sparql.into_owned()),
                 snapshot: self.snapshot,
+                released: self.released,
             }
         }
 
@@ -185,6 +193,9 @@ mod log {
             self.log.total.fetch_add(1, Ordering::Relaxed);
             if !self.log.admits(nanos) {
                 return;
+            }
+            if let Some(gen) = self.released.take().and_then(|gen| gen.upgrade()) {
+                self.snapshot = Ok(gen);
             }
             if self.snapshot.is_ok() {
                 if let Some(slot) = PlanSlot::take(&self.log) {
@@ -280,6 +291,16 @@ mod log {
         pub(crate) fn hold(mut self) -> Option<Held> {
             let (job, nanos) = self.stop()?;
             Some(Held(job.into_owned(), nanos))
+        }
+
+        /// Stops keeping the snapshot in memory. A worker calls this when it releases its own
+        /// pin, so that a slow client cannot hold a superseded generation through the timer.
+        pub(crate) fn release_snapshot(&mut self) {
+            let Some(job) = &mut self.job else { return };
+            if let Ok(gen) = &job.snapshot {
+                job.released = Some(Arc::downgrade(gen));
+                job.snapshot = Err(RELEASED);
+            }
         }
 
         /// Where the worker adds the time it waits for the client.
@@ -467,6 +488,37 @@ mod log {
             }
         }
 
+        #[test]
+        fn a_released_snapshot_is_planned_only_while_the_store_keeps_it() {
+            let state = state();
+            let log = state.slow_queries().unwrap();
+            let run = |supersede: bool| {
+                let gen = state.current();
+                let holders = Arc::strong_count(&gen);
+                let mut timer = log.time_query("ASK {}", false, &gen);
+                assert_eq!(Arc::strong_count(&gen), holders + 1);
+                timer.release_snapshot();
+                assert_eq!(Arc::strong_count(&gen), holders);
+                let kept = Arc::downgrade(&gen);
+                drop(gen);
+                for i in 0..100 {
+                    if !supersede || kept.strong_count() == 0 {
+                        break;
+                    }
+                    let update = format!("INSERT DATA {{ <http://ex/s> <http://ex/p> {i} }}");
+                    state.apply_update(&update).unwrap();
+                }
+                *log.ring() = SlowQueryRing::new(8);
+                drop(timer);
+                // The writer thread may still be recording the updates.
+                let entries = log.ring().slowest_with_time();
+                let mut operators = entries.iter().map(|(q, _)| q.plan.operator.clone());
+                operators.find(|o| o != UPDATE).expect("the query is recorded")
+            };
+            assert!(!run(false).starts_with("Unplanned"));
+            assert_eq!(run(true), RELEASED);
+        }
+
         /// The ring is locked for as long as this runs: a list made on the runtime's only
         /// thread would block it until the lock's holder gives up.
         #[tokio::test]
@@ -535,6 +587,9 @@ mod log {
         }
         pub(crate) fn hold(self) -> Option<Held> {
             match self {}
+        }
+        pub(crate) fn release_snapshot(&mut self) {
+            match *self {}
         }
         pub(crate) fn stall_counter(&mut self) -> Arc<AtomicU64> {
             match *self {}

@@ -143,7 +143,8 @@ sq-tag1q.4. The binding is:
 - **B6 — Routing must not carry CRDT identifiers.** The CRDT `dataset` field is an
   IRI-shaped stable identifier that sits **inside** the ciphertext. It **MUST NOT** be used
   as, or derived into, a clear routing key: doing so would re-link epoch-rotated topics to
-  one stable dataset and undo the unlinkability #2001 §5 claims for `RepoId`/`BranchId`.
+  one stable dataset. (#2001 §5 hides the values of `RepoId`/`BranchId`, not that topics
+  belong together: a relay can group a repository's topics by the admin key.)
 - **B7 — Full-payload encryption.** The entire delta — adds, removes, causal context,
   origin id, sequence — is inside the AEAD envelope (#2002 §9). Only the routing fields the
   relay strictly needs stay clear, and those are enumerated by #2001 §5, not chosen ad hoc.
@@ -195,7 +196,7 @@ ciphertext, no external audit — all of it sq-qhy4-gated, all of it designed-no
 
 | Bead | Surface | What this reconciliation binds it to |
 |---|---|---|
-| **sq-tag1q.5** | `site/specs/e2ee-sparql.typ` — the E2EE-SPARQL spec draft (gated by the survey; **not yet written**) | Specify **one** optional profile, **Profile BR**, alongside the survey's mandatory Profile CS. Carry #2005 BR-1…BR-9 as the normative clauses, **amended by** ledger rows 2–8, 10, 13 and §4 A1–A3. Use #2001 §8 as the v0 binding annex. Keep the ZK/MPC composition informative-only with the sq-qhy4 caveat verbatim. Reference `sparq-crdt-delta/1` for the CRDT — do not restate the algebra. |
+| **sq-tag1q.5** | `site/specs/e2ee-sparql.typ` — the E2EE-SPARQL spec draft (gated by the survey; written, unofficial draft) | Specify **one** optional profile, **Profile BR**, alongside the survey's mandatory Profile CS. Carry #2005 BR-1…BR-9 as the normative clauses, **amended by** ledger rows 2–8, 10, 13 and §4 A1–A3. Use #2001 §8 as the v0 binding annex. Keep the ZK/MPC composition informative-only with the sq-qhy4 caveat verbatim. Reference `sparq-crdt-delta/1` for the CRDT — do not restate the algebra. |
 | **sq-tag1q.4** *(landed)* | `site/specs/sparql-crdt.typ` | Unchanged and authoritative for the CRDT. Ledger row 18 records that its `CRDT-SCOPE` supersedes #2002 §5.2 on `COPY`/`MOVE`/`ADD`. |
 | **sq-tag1q.9** *(landed)* | `crates/sparq-e2ee-ng` | Corroborates rows 2, 3, 6, 8. No change required. When its sync layer lands it inherits B1–B8. |
 | **sq-tag1q.7.x** *(partly landed)* | `crates/sparq-crdt` | The single CRDT artifact (B1). Its epoch field is the epoch of B3; its JCS bytes are the opaque payload of B4. |

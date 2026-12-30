@@ -66,6 +66,8 @@ const isDigit = (c: string): boolean => c >= "0" && c <= "9";
 const isNameStart = (c: string): boolean =>
   (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c === "_" || c.charCodeAt(0) > 127;
 const isNameChar = (c: string): boolean => isNameStart(c) || isDigit(c) || c === "-" || c === "." || c === "·";
+// A variable name has no `-` or `.`: in `?s ?p ?name.` the dot ends the triple.
+const isVarChar = (c: string): boolean => isNameStart(c) || isDigit(c);
 
 /**
  * Tokenize a SPARQL string for HIGHLIGHTING. Pure: no side effects, no DOM. The returned
@@ -121,7 +123,7 @@ export function tokenizeSparql(input: string): SparqlToken[] {
     // Variable: `?x` or `$x`.
     if (c === "?" || c === "$") {
       let j = i + 1;
-      while (j < n && isNameChar(input[j])) j++;
+      while (j < n && isVarChar(input[j])) j++;
       // A lone `?` (e.g. a property-path `?`) with no name is punctuation.
       if (j === i + 1) {
         push(c, "punctuation");

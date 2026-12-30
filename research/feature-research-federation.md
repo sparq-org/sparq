@@ -185,7 +185,7 @@ strategic/large, needs a product call. Impact 1–5 (federation value). Effort S
 
 | # | Feature | Fit | Imp | Eff | Rationale |
 |---|---|---|---|---|---|
-| Z1 | **Privacy-preserving federation** — combine the federation client (C3) with `sparq-mpc`/`sparq-zk` so a multi-source join runs under MPC and/or returns a ZK proof of correct federated evaluation | `ambiguous-ask-user` (the MPC+ZKP epic's federated dimension) | 5 | L | This is sparq's *differentiator* no other engine has: federated SPARQL where sources never reveal raw bindings (MPC) and the client gets an attested-correct answer (ZK). Aligns with the MPC+ZKP project. [SAFE](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC5288952/), `mpc-protocols` skill |
+| Z1 | **Proposed MPC/ZK federation** — study a multi-source join with the federation client (C3), `sparq-mpc` and `sparq-zk` | `ambiguous-ask-user` (the MPC+ZKP epic's federated dimension) | 5 | L | The goals are to limit disclosure of source bindings and check the result. Neither is guaranteed. MPC assumes an honest majority and semi-honest parties. The verifier awaits external audit. [SAFE](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC5288952/), `mpc-protocols` skill |
 | Z2 | **Char-set-driven source selection** reusing the existing dict-id char-set miner for join-aware pruning across endpoints | `clear-fit:` (feeds C3) | 4 | S→M | sparq already computes char-sets for the *local* planner over colocated dict-id indexes — the same table is exactly what CostFed/Odyssey use for *federated* source selection. Asset reuse, not new research. [CostFed](http://olafhartig.de/files/SaleemEtAl_CostFed_Semantics2018_Preprint.pdf) |
 
 ---
@@ -216,8 +216,7 @@ first, then the strategic bets:
    maps directly onto sparq's permutation indexes; brTPF shares C1's binding machinery.
 
 **Tier 3 — strategic / ask-the-user bets:**
-7. **Z1 — privacy-preserving federation (MPC/ZK over a federated join).** sparq's genuine
-   differentiator and the federated face of the MPC+ZKP epic — but large and product-defining;
+7. **Z1 — proposed MPC/ZK federation.** The federated join is a research proposal
    flagged `ambiguous-ask-user`.
 8. **B5 / B7 — link-traversal client + heterogeneous-source architecture** (Comunica-class). The
    decentralised-Web / Solid bet via `sparq-solid`; high value but an architectural commitment.

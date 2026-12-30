@@ -5,37 +5,29 @@
 # NON-merge-queue lane modelled on site-e2e.yml / js.yml. It validates the things a dev box
 # without the webview system libraries (webkit2gtk / WebView2 / WKWebView) cannot:
 #   1. the shared framework-agnostic TS client (packages/sparq-client) typechecks and passes its
-#      unit tests (js.yml, which runs on every push, checks its tracked wasm d.ts),
+#      unit tests (js.yml, which any merge can start, checks its tracked wasm d.ts),
 #   2. the operational GUI frontend builds, typechecks and passes its mocked-IPC suite,
 #   3. the Tauri crate (gui/src-tauri) compiles + clippies CLEAN against the real engine, on
 #      EVERY desktop platform the release matrix ships (macOS / Linux x64 + arm64 / Windows).
 #
-# SCOPE: pushes to main that touch the paths below, and every day. The marketing site is not among
-# them: site-e2e.yml lints, typechecks and builds it, and pages.yml builds it on every push. Nor are
-# the engine crates that the desktop app compiles, because they change far more often than it does:
-# an engine change that breaks only the desktop app is found by the daily run or the release gate
-# (scripts/main_health.py), not by the merge itself.
+# SCOPE: main, after merges that touch what these jobs read (ci/post-merge.toml). The marketing
+# site is not part of that: site-e2e.yml lints, typechecks and builds it, and pages.yml builds it
+# too. The crates that the desktop app compiles change far more often than it does, so they start
+# this lane once a day at most: a crate change that breaks only the desktop app is found then, or
+# by the release gate (scripts/main_health.py).
 #
 # BLOCKING vs ADVISORY. None of these jobs is a required check (the one required check is
 # ci-fast); a job is declared advisory in `.github/advisory-registry.json` (#3773 — before that, exclusion was inferred from
 # the job NAME matching `\b(advisory|informational)\b`, which silently neutralised real gates
 # in THIS file). A job with no declaration GATES, whatever it is called. So:
 #   * the operational-GUI frontend job (with its grep gates and the mocked-IPC suite) has no
-#     registry entry and therefore GATES. This bit gui.yml once (PR #748): a per-platform job that is
-#     not declared advisory is GATING, and a macOS/Windows runner-image/webview flake would
-#     then show red on EVERY PR.
-#   * the per-platform Tauri "GUI build + clippy (…, advisory)" matrix and the
-#     "GUI tauri-driver e2e (Linux, advisory)" job ARE declared in the registry (and set
-#     `continue-on-error: true`), so a webview/runner-image flake on a platform we have not
-#     yet proven reliably green never fails the run. The Linux rows (ubuntu-latest
-#     x64 + ubuntu-24.04-arm) build green today; the macOS/Windows rows stay advisory until
-#     proven across the full matrix. sq-pnnl — the tauri-driver e2e is a REAL
-#     launch+run-a-query assertion (gui/e2e, not the old no-op scaffold), but the headless
-#     WebKitWebDriver + tauri-driver + xvfb webview session is environment-coupled, so it
-#     KEEPS its declaration + `continue-on-error` and is strictly non-gating. Bead sq-var9
-#     deletes the registry entries + `continue-on-error` (and the maintainer adds gui to the
-#     branch-protection required-contexts, a `needs:user` repo-settings action) to PROMOTE
-#     them to a hard gate once reliably green.
+#     registry entry and therefore GATES.
+#   * the per-platform Tauri "GUI build + clippy" matrix has no entry either and GATES on all
+#     five platforms. The release ships the desktop app for each of them.
+#   * the "GUI tauri-driver e2e (Linux, advisory)" job IS declared in the registry (and sets
+#     `continue-on-error: true`). It is a REAL launch+run-a-query assertion (gui/e2e), but the
+#     headless WebKitWebDriver + tauri-driver + xvfb webview session is environment-coupled, so
+#     it stays advisory for good (.github/E2E-GATING-POLICY.md §2).
 #   * HERMETIC checks (grep/find over checked-in files) must NOT live inside those advisory
 #     jobs: #3773 found the browserName tripwire + no-sleep-gate doing exactly that. They
 #     now open the gating `gui-app` job; the registry's `gate_script_waiver` fields record the one
@@ -46,40 +38,16 @@
 name: gui
 
 on:
-  push:
-    branches: [main]
-    # What the jobs read, except the engine crates and their lock file (see SCOPE): the frontend, the
-    # shared client, the forms fixtures its tests load, the recipe of the wasm bundles, the Rust
-    # workspace settings, and the root lockfile the workspace installs from.
-    paths:
-      - "gui/**"
-      - "packages/sparq-client/**"
-      - "crates/sparq-forms/tests/fixtures/*.golden.json"
-      - "crates/sparq-wasm/npm.toml"
-      - "js/package.json"
-      - "js/scripts/**"
-      - "Cargo.toml"
-      - "rust-toolchain.toml"
-      - ".cargo/config.toml"
-      - "scripts/ci/tauri-driver-drift-tripwire.sh"
-      - "scripts/wasm_bundle.py"
-      - ".github/actions/wasm-bundle/**"
-      - "package.json"
-      - "package-lock.json"
-      - ".github/workflows/gui.yml"
-  # For the engine crates: nightly-alerts files a failure.
-  schedule:
-    - cron: "19 7 * * *"
   # sq-ymr2e.6 — manual flake probe: run the tauri-driver smoke N times in sequence
   # to measure consecutive-green rate. Trigger via "Run workflow" in the GitHub Actions UI.
-  # The `probe_runs` input defaults to 20 (the acceptance-criteria bar); the tauri-e2e-probe job
-  # below runs only when this event fires. Use this to gather evidence before promotion.
+  # The acceptance-criteria bar is 20 runs. Without the input the tauri-e2e-probe job below does
+  # not start, because post-merge.yml starts this workflow by the same event.
   workflow_dispatch:
     inputs:
       probe_runs:
-        description: "Number of consecutive smoke runs (flake probe)"
+        description: "Number of consecutive smoke runs (flake probe); empty for no probe"
         required: false
-        default: "20"
+        default: ""
 
 # Least-privilege default (Scorecard TokenPermissions): read-only; this lane never writes.
 permissions:
@@ -113,7 +81,7 @@ jobs:
     name: "operational GUI frontend (build, lint, typecheck, mocked-IPC e2e)"
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-gui-app', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-5' || format('{0}-gui-app', github.run_id) }}
       queue: max
     timeout-minutes: 35
     outputs:
@@ -159,7 +127,7 @@ jobs:
         with:
           bundle: web
 
-      # The GUI's Inference (sq-tp1m), Full-text and Streaming (sq-9ifq4) tools. Each bundle is
+      # The GUI tools that run on separate wasm bundles. Each bundle is
       # OPTIONAL at build time (sync-wasm warn-skips when absent), but with them the export runs the
       # tools live, as the hosted "Try the GUI live" one does.
       - name: Provide the W-reason wasm bundle (RDFS / OWL 2 RL reasoner)
@@ -170,6 +138,30 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: text
+      - name: Provide the GUI forms wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: forms
+      - name: Provide the GeoSPARQL wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: geo
+      - name: Provide the vector search wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: vectors
+      - name: Provide the policy wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: policy
+      - name: Provide the prov wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: prov
+      - name: Provide the fedclient wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: fedclient
       - name: Provide the W-rsp wasm bundle (windowed RSP-QL stream processor)
         uses: ./.github/actions/wasm-bundle
         with:
@@ -224,20 +216,11 @@ jobs:
 
   # sq-bu69 — per-platform Tauri build + clippy matrix.
   #
-  # PART ADVISORY, BY ROW. The lane no longer runs on pull requests, so an advisory row's
-  # failure is seen by nobody: `continue-on-error` leaves the RUN green, and the health
-  # report the merge script reads calls the lane green with it. Which rows may still be
-  # advisory is therefore an evidence question, and ADVISORY_ROWS below is the answer, with
-  # the evidence in the pull request text. The two Linux rows have passed every main run in
-  # which they reached a verdict, as has the Windows row, and all three are now GATING;
-  # the two macOS rows stay advisory, each for a reason sq-var9's criterion ("proven stable
-  # across main") does not yet admit. A failure in a row that is still advisory is no longer silent either:
-  # scripts/nightly_alert.py now opens the lane's issue for it.
-  #
-  # Both expressions name the rows by `matrix.label`, NOT by `matrix.os`: the runner images
-  # move (macos-14 was retired), and keying on the image would silently promote a row the
-  # next time one is renamed. scripts/tests/test_advisory_rows.py keeps the two expressions,
-  # the job name and .github/advisory-registry.json in step with each other.
+  # EVERY ROW GATES. The lane does not run on pull requests, so a failure that the run swallows
+  # (`continue-on-error`) is seen by nobody: the run concludes `success`, and the health report
+  # that the merge script reads calls the lane green. The macOS rows were the last ones to
+  # swallow theirs. A row that gets no runner still gives no verdict, and main_health.py starts it
+  # again. scripts/tests/test_advisory_rows.py keeps it that way.
   #
   # Runner labels are the EXACT set proven in release.yml's desktop build matrix
   # (macos-15 = Apple silicon, macos-15-intel = Intel Mac, ubuntu-latest = x86_64 Linux,
@@ -245,18 +228,16 @@ jobs:
   # release matrix cannot drift. macOS/Windows ship their webview (WKWebView / WebView2) with
   # the OS, so only the Linux rows install the webkit2gtk system libraries.
   tauri-build:
-    name: "GUI build + clippy (${{ matrix.label }}${{ (matrix.label == 'arm64-darwin' || matrix.label == 'x64-darwin') && ', advisory' || '' }})"
+    name: "GUI build + clippy (${{ matrix.label }})"
     runs-on: ${{ matrix.os }}
     concurrency:
-      group: ${{ github.event_name == 'push' && matrix.lane || format('{0}-tauri-build-{1}', github.run_id, strategy.job-index) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && matrix.lane || format('{0}-tauri-build-{1}', github.run_id, strategy.job-index) }}
       queue: max
-    continue-on-error: ${{ matrix.label == 'arm64-darwin' || matrix.label == 'x64-darwin' }}
     timeout-minutes: 45
     strategy:
-      # Do not let one platform's failure cancel the others — each row is independent
-      # diagnostic signal while the leg is advisory.
+      # Do not let one platform's failure cancel the others: each row is its own signal.
       fail-fast: false
-      # Every row runs on the push to main and on dispatch. This lane no longer runs on pull
+      # Every row runs on every start of this workflow. This lane no longer runs on pull
       # requests at all, so the former PR-only x64-Linux subset is gone with the trigger.
       matrix:
         include:
@@ -402,7 +383,7 @@ jobs:
     if: ${{ !cancelled() && needs.gui-app.outputs.exported == 'success' }}
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-tauri-e2e', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-6' || format('{0}-tauri-e2e', github.run_id) }}
       queue: max
     continue-on-error: true
     timeout-minutes: 40
@@ -513,14 +494,14 @@ jobs:
           retention-days: 7
 
   # sq-ymr2e.6 — flake probe: run the smoke N times to gather consecutive-green
-  # evidence. Only triggered by `workflow_dispatch` (the per-PR lane is the `tauri-e2e` job
+  # evidence. Only started by a dispatch that sets `probe_runs` (the usual lane is the `tauri-e2e` job
   # above). Requires the same build prerequisites — shares the same setup steps.
   #
-  # Usage: GitHub Actions UI → "Run workflow" → set probe_runs (default 20). The promotion bar
+  # Usage: GitHub Actions UI → "Run workflow" → set probe_runs. The promotion bar
   # (sq-ymr2e.6 acceptance criteria) is 20 consecutive greens; link the run in the PR body.
   tauri-e2e-probe:
     name: "GUI tauri-driver flake probe (Linux, advisory)"
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.probe_runs
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 120
@@ -564,6 +545,18 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: web
+      - name: Provide the policy wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: policy
+      - name: Provide the prov wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: prov
+      - name: Provide the fedclient wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: fedclient
 
       - name: Build the GUI frontend static export (root-relative)
         run: |

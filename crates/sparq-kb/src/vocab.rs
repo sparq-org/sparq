@@ -14,8 +14,8 @@
 //!
 //! Reuse-first: PKG mints almost NO net-new bespoke terms. The genuinely net-new ones
 //! are [`EXPLORED_STATUS`], [`FOLLOW_UP_PRIORITY`], [`CONFIDENCE`],
-//! [`COULD_BE_MERGED_WITH`], and the [`DEPENDS_ON`]/[`BLOCKED_BY`] `owl:inverseOf`
-//! pair; everything else reuses PROV-O, SKOS, DCAT, DQV, FaBiO/FRBR/DC, CiTO,
+//! [`COULD_BE_MERGED_WITH`], the [`DEPENDS_ON`]/[`BLOCKED_BY`] `owl:inverseOf`
+//! pair, and the terms for crates and conformance suites; everything else reuses PROV-O, SKOS, DCAT, DQV, FaBiO/FRBR/DC, CiTO,
 //! schema.org, nanopublications, and the vendored `zkp-sparql` `sig-impl:`/`secx:`
 //! pattern. The DQV quality model (sq-2489d.3) adds NO net-new bespoke predicate: the
 //! [`EPISTEMIC_WEIGHT_DIMENSION`]/[`EPISTEMIC_BASIS_DIMENSION`] and
@@ -96,7 +96,8 @@ pub const COULD_BE_MERGED_WITH: &str = "https://sparq.dev/ns/pkg#couldBeMergedWi
 /// `pkg:dependsOn` — **NET-NEW** a task waits on its dependency (`owl:inverseOf
 /// pkg:blockedBy`). There is deliberately NO `pkg:blocks` (§2.2).
 pub const DEPENDS_ON: &str = "https://sparq.dev/ns/pkg#dependsOn";
-/// `pkg:blockedBy` — **NET-NEW** the OWL inverse of `pkg:dependsOn` (§2.2).
+/// `pkg:blockedBy` — **NET-NEW** the OWL inverse of `pkg:dependsOn` (§2.2). The subject is
+/// the blocker and the object is the task that waits, whatever the name suggests.
 pub const BLOCKED_BY: &str = "https://sparq.dev/ns/pkg#blockedBy";
 /// `pkg:status` — the task status (a `pkg:Statuses` concept).
 pub const STATUS: &str = "https://sparq.dev/ns/pkg#status";
@@ -108,6 +109,25 @@ pub const PRIORITY: &str = "https://sparq.dev/ns/pkg#priority";
 pub const SURFACE: &str = "https://sparq.dev/ns/pkg#surface";
 /// `pkg:label` — a free-form bd label string.
 pub const LABEL: &str = "https://sparq.dev/ns/pkg#label";
+
+// --- the current tree (`ingest_pkg.py --tree`) -----------------------------
+
+/// `pkg:Crate` — **NET-NEW** a member of the Cargo workspace (`schema:SoftwareSourceCode`).
+pub const CRATE: &str = "https://sparq.dev/ns/pkg#Crate";
+/// `pkg:devDependsOn` — **NET-NEW** a crate needs another one for its tests only.
+pub const DEV_DEPENDS_ON: &str = "https://sparq.dev/ns/pkg#devDependsOn";
+/// `pkg:optionallyDependsOn` — **NET-NEW** a crate needs another one when a feature is on.
+pub const OPTIONALLY_DEPENDS_ON: &str = "https://sparq.dev/ns/pkg#optionallyDependsOn";
+/// `pkg:CrateFeature` — **NET-NEW** a cargo feature ([`FEATURE`] is a type of issue).
+pub const CRATE_FEATURE: &str = "https://sparq.dev/ns/pkg#CrateFeature";
+/// `pkg:ConformanceSuite` — **NET-NEW** a test suite with a floor that may only rise.
+pub const CONFORMANCE_SUITE: &str = "https://sparq.dev/ns/pkg#ConformanceSuite";
+/// `pkg:floor` — **NET-NEW** the count that a suite must reach.
+pub const FLOOR: &str = "https://sparq.dev/ns/pkg#floor";
+/// `pkg:floorBasis` — **NET-NEW** what the floor counts.
+pub const FLOOR_BASIS: &str = "https://sparq.dev/ns/pkg#floorBasis";
+/// `pkg:isExtension` — **NET-NEW** whether a suite tests what no standard defines.
+pub const IS_EXTENSION: &str = "https://sparq.dev/ns/pkg#isExtension";
 
 // --- explored-status individuals -------------------------------------------
 
@@ -236,6 +256,14 @@ pub const ALL: &[&str] = &[
     PRIORITY,
     SURFACE,
     LABEL,
+    CRATE,
+    DEV_DEPENDS_ON,
+    OPTIONALLY_DEPENDS_ON,
+    CRATE_FEATURE,
+    CONFORMANCE_SUITE,
+    FLOOR,
+    FLOOR_BASIS,
+    IS_EXTENSION,
     UNEXPLORED,
     EXPLORING,
     EXPLORED,
@@ -319,6 +347,34 @@ mod tests {
                 "pkg.ttl declares `pkg:{local}` but no Rust constant names it — \
                  add the constant to vocab.rs or remove the term (sq-2m6zm.1)",
             );
+        }
+    }
+
+    /// The `secx:` assurance levels are defined in `sparq-secprop-vocab` (issue #3260). The
+    /// shapes and the YAML-LD compiler repeat them, and must name exactly those.
+    #[test]
+    fn assurance_levels_are_the_published_ones() {
+        let vocabulary = sparq_secprop_vocab::SECPROP_EXT_TTL;
+        let levels: Vec<&str> = vocabulary
+            .split_once("secx:AssuranceAxis a skos:OrderedCollection")
+            .and_then(|(_, rest)| rest.split_once("skos:memberList ("))
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(list, _)| list.split_whitespace().collect())
+            .expect("the vocabulary lists the assurance axis");
+        assert_eq!(levels.len(), 3, "the axis has three levels: {levels:?}");
+
+        let shapes = crate::PKG_SHAPES;
+        assert!(
+            shapes.contains(&format!("sh:in ( {} )", levels.join(" "))),
+            "pkg.shapes.ttl must allow exactly {levels:?} for pkg:assurance",
+        );
+        let compiler = include_str!("../ingest/yamlld_compile.py");
+        for level in &levels {
+            assert!(compiler.contains(&format!(": \"{level}\",")), "the compiler lacks {level}");
+        }
+        assert_eq!(compiler.matches(": \"secx:").count(), levels.len(), "a level that is not published");
+        for text in [vocabulary, shapes, compiler] {
+            assert!(text.contains(sparq_secprop_vocab::SEC_PROP_NS), "another secx: namespace");
         }
     }
 

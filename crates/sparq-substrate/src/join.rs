@@ -52,13 +52,25 @@ pub trait Budget {
     /// result at a key-group boundary.
     fn exhausted(&self, rows: usize) -> bool;
 
-    /// Allow extra `exhausted` calls during a merge group using the row count
-    /// at group entry. Leave this off when the completed group must be charged
-    /// before a concurrent interruption can take effect.
+    /// Allow extra `exhausted` calls during a merge group, every
+    /// [`GROUP_POLL`] candidate pairs. They pass the row count at group entry,
+    /// or the current one when a second shared column decides each pair.
     fn poll_within_group(&self) -> bool {
         false
     }
+
+    /// Whether a cap refuses a result of `rows` rows. [`merge_join`] asks this
+    /// before it expands a group of more than [`GROUP_POLL`] rows whose size is
+    /// already known, so a cap costs no memory for the rows it refuses. The
+    /// join then stops before the group. A budget that only stops when it has
+    /// enough rows must keep the default.
+    fn refuses(&self, _rows: usize) -> bool {
+        false
+    }
 }
+
+/// Candidate pairs of one key group that a merge may combine between two polls.
+pub const GROUP_POLL: usize = 1024;
 
 /// An unbounded [`Budget`]: never stops the join. Zero-sized; its `exhausted`
 /// folds to a constant `false` the optimiser removes, so an unbounded kernel call
@@ -237,8 +249,9 @@ pub type JoinTable = HashMap<Key, Posting, FxBuildHasher>;
 /// row plus the `right_only` columns — per matching pair into `out`.
 ///
 /// The inputs are plain row slices; the caller owns the output buffer and the
-/// `out_vars` layout. Polls between groups and optionally within large products. If a poll
-/// stops the join mid-group, only previously completed groups are retained.
+/// `out_vars` layout. Polls between groups and optionally within large products, and asks
+/// [`Budget::refuses`] before a large product of known size. If a poll stops the join
+/// mid-group, only previously completed groups are retained.
 // The column-layout arguments are the price of operating on plain row slices instead of the
 // engine's private `Bindings` struct — the whole point of the move (zero-overhead, shareable).
 #[allow(clippy::too_many_arguments)]
@@ -252,6 +265,24 @@ pub fn merge_join<B: Budget>(
     right_only: &[usize],
     budget: &B,
     out: &mut Vec<Row>,
+) {
+    merge_join_blocks(left, lk, right, rk, extra_shared, right_only, budget, out, |_| false);
+}
+
+/// As [`merge_join`], with an opportunity to drain `out` after each match.
+/// Return true to stop, including in the middle of a key group.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn merge_join_blocks<B: Budget>(
+    left: &[Row],
+    lk: usize,
+    right: &[Row],
+    rk: usize,
+    extra_shared: &[(usize, usize)],
+    right_only: &[usize],
+    budget: &B,
+    out: &mut Vec<Row>,
+    mut drain: impl FnMut(&mut Vec<Row>) -> bool,
 ) {
     let (l, r) = (left, right);
     let (mut i, mut j) = (0, 0);
@@ -274,17 +305,24 @@ pub fn merge_join<B: Budget>(
                     j2 += 1;
                 }
                 let start = out.len();
-                let mut until_poll = 1024;
+                // Without a second shared column every pair is a row.
+                let exact = extra_shared.is_empty();
+                let pairs = (i2 - i).saturating_mul(j2 - j);
+                if exact && pairs > GROUP_POLL && budget.refuses(start.saturating_add(pairs)) {
+                    return;
+                }
+                let mut until_poll = GROUP_POLL;
                 for lrow in &l[i..i2] {
                     for rrow in &r[j..j2] {
                         // Count candidate pairs even if another shared column
                         // rejects most of them. Keep the group boundary contract.
                         if until_poll == 0 {
-                            if budget.poll_within_group() && budget.exhausted(start) {
+                            let rows = if exact { start } else { out.len() };
+                            if budget.poll_within_group() && budget.exhausted(rows) {
                                 out.truncate(start);
                                 return;
                             }
-                            until_poll = 1024;
+                            until_poll = GROUP_POLL;
                         }
                         until_poll -= 1;
                         if extra_shared.iter().all(|&(lc, rc)| lrow[lc] == rrow[rc]) {
@@ -293,6 +331,9 @@ pub fn merge_join<B: Budget>(
                                 row.push(rrow[rc]);
                             }
                             out.push(row);
+                            if drain(out) {
+                                return;
+                            }
                         }
                     }
                 }
@@ -376,6 +417,18 @@ pub fn probe_emit(
     out: &mut Vec<Row>,
 ) {
     let matches = probe_matches(prow, keys, tables);
+    emit_matches(prow, matches, build, probe_only, out);
+}
+
+/// Append a run (or a slice of a run) returned by [`probe_matches`].
+#[inline]
+pub fn emit_matches(
+    prow: &Row,
+    matches: &[usize],
+    build: &[Row],
+    probe_only: &[usize],
+    out: &mut Vec<Row>,
+) {
     if matches.is_empty() {
         return;
     }
@@ -1422,6 +1475,40 @@ mod tests {
             assert_eq!(cancel.0.into_inner(), [0, 1, 1]);
             assert_eq!(out, [row(&[1])]);
         }
+    }
+
+    #[test]
+    fn merge_asks_the_budget_before_it_expands_a_large_group() {
+        struct Cap(usize, std::cell::RefCell<Vec<usize>>);
+        impl Budget for Cap {
+            fn exhausted(&self, _: usize) -> bool {
+                false
+            }
+
+            fn refuses(&self, rows: usize) -> bool {
+                self.1.borrow_mut().push(rows);
+                rows > self.0
+            }
+        }
+        // Keys 1 and 2 have 1 and 32 * 32 pairs, too few to ask. Key 3 has 33 * 33.
+        let mut input = vec![row(&[1])];
+        input.resize(33, row(&[2]));
+        input.resize(66, row(&[3]));
+        let before = 1 + 32 * 32;
+        let total = before + 33 * 33;
+        for (cap, kept) in [(total, total), (total - 1, before)] {
+            let cap = Cap(cap, Default::default());
+            let mut out = Vec::new();
+            merge_join(&input, 0, &input, 0, &[], &[], &cap, &mut out);
+            assert_eq!(out.len(), kept);
+            assert_eq!(cap.1.take(), [total]);
+        }
+        // A second shared column decides each pair, so the size is unknown.
+        let cap = Cap(0, Default::default());
+        let mut out = Vec::new();
+        merge_join(&input, 0, &input, 0, &[(0, 0)], &[], &cap, &mut out);
+        assert_eq!(out.len(), total);
+        assert!(cap.1.take().is_empty());
     }
 
     #[test]

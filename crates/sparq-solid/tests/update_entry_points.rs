@@ -152,6 +152,25 @@ fn every_entry_point_persists_what_it_writes() {
             .save(&dir)
             .unwrap();
         let triple = format!("<{NOTE}#it> <https://ex.dev/ns#via> \"{name}\"");
+        let check_note = |store: &PodStore| {
+            let note = store
+                .graph()
+                .named_graph(&oxrdf::NamedNode::new_unchecked(NOTE).into())
+                .unwrap();
+            let mut rows: Vec<_> = note
+                .iter_ids()
+                .map(|ids| ids.map(|id| note.dict().term(id).to_string()).join(" "))
+                .collect();
+            rows.sort();
+            assert_eq!(
+                rows,
+                [
+                    format!("<{NOTE}#it> <https://ex.dev/ns#title> \"hello\""),
+                    format!("<{NOTE}#it> <https://ex.dev/ns#via> \"{name}\""),
+                ],
+                "{name}"
+            );
+        };
         {
             let mut store = PodStore::new(Graph::open(&dir).unwrap());
             if *acp {
@@ -159,21 +178,20 @@ fn every_entry_point_persists_what_it_writes() {
             } else {
                 store.materialize_wac().unwrap();
             }
-            let before = graph_len(&store, NOTE);
             entry(
                 &mut store,
                 &sess(ADMIN),
-                &format!("INSERT DATA {{ GRAPH <{NOTE}> {{ {triple} }} }}"),
+                &format!(
+                    "INSERT DATA {{ GRAPH <{NOTE}> {{ <urn:s> <urn:target> <{NOTE}> }} }} ; \
+                     DELETE {{ GRAPH ?g {{ <urn:s> <urn:target> ?g }} }} \
+                     INSERT {{ GRAPH ?g {{ {triple} }} }} \
+                     WHERE {{ GRAPH <{NOTE}> {{ <urn:s> <urn:target> ?g }} }}"
+                ),
             )
             .unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert_eq!(graph_len(&store, NOTE), before + 1, "{name}");
+            check_note(&store);
         }
-        let reopened = PodStore::new(Graph::open(&dir).unwrap());
-        assert_eq!(
-            graph_len(&reopened, NOTE),
-            2,
-            "{name}: the write did not survive a reopen"
-        );
+        check_note(&PodStore::new(Graph::open(&dir).unwrap()));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

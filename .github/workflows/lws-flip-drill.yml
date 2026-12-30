@@ -1,19 +1,12 @@
 # Single-writer handover drill for sparq-lws-core (issue #7190): drain a serving process,
 # hand its data directory to a process waiting on the index lock, then flip back.
 # crates/sparq-lws-core/conformance/flip-drill.py holds the invariants; test-flip-drill.py
-# shows that they can fail. Runs after a merge that touches the server, a byte-plane crate or
-# sparq-core, which holds the index storage. Dispatch it on a branch to run it before merging.
+# shows that they can fail. Runs after merges that touch the server, a byte-plane crate or
+# sparq-core, which holds the index storage: post-merge.yml starts it (ci/post-merge.toml).
+# Dispatch it on a branch to run it before merging.
 name: lws-flip-drill
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "crates/sparq-lws-core/**"
-      - "crates/sparq-lws-blob-fs/**"
-      - "crates/sparq-lws-blob-key/**"
-      - "crates/sparq-core/src/**"
-      - ".github/workflows/lws-flip-drill.yml"
   workflow_dispatch:
 
 concurrency:
@@ -28,7 +21,7 @@ jobs:
     name: lws-flip-drill
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-lws-flip-drill', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-5' || format('{0}-lws-flip-drill', github.run_id) }}
       queue: max
     timeout-minutes: 45
     env:

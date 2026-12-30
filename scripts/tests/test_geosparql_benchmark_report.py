@@ -7,10 +7,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _side_checks  # noqa: E402
 
 
 class BenchmarkReportTest(unittest.TestCase):
@@ -206,17 +209,13 @@ sys.exit(101)
                 self.assertEqual(json.loads(args.read_text())[-1],
                                  str(self.clone / "src/main/resources"))
 
-    def test_fetch_and_report_tests_are_unconditionally_wired_in_quick_gates(self):
+    def test_fetch_and_report_tests_run_whenever_a_change_can_affect_them(self):
         import yaml
 
         workflow = yaml.safe_load((ROOT / ".github/workflows/docs-quality.yml").read_text())
-        job = workflow["jobs"]["quick-gates"]
-        command = "python3 scripts/tests/test_geosparql_benchmark_report.py"
-        steps = [step for step in job["steps"] if step.get("run") == command]
-        self.assertEqual(len(steps), 1)
-        self.assertNotIn("continue-on-error", job)
-        self.assertNotIn("if", steps[0])
-        self.assertNotIn("continue-on-error", steps[0])
+        needs = _side_checks.needs_of(
+            "python3 scripts/tests/test_geosparql_benchmark_report.py", workflow)
+        self.assertLessEqual({"tools", "crates/sparq-geo/**", "bench/geo/**"}, set(needs))
 
     def test_table_rejects_missing_wrong_and_malformed_outcomes(self):
         spec = importlib.util.spec_from_file_location("gsb_report", ROOT / "crates/sparq-geo/benchmark-report.py")

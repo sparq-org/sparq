@@ -15,10 +15,10 @@ the opt-in `decision-report` deterministic summary of already-computed decisions
 lives in [`skills/usage-control-policy/SKILL.md`](../../skills/usage-control-policy/SKILL.md).
 
 > **Internal crate — not published** to crates.io (`publish = false`); opt-in;
-> other workspace crates reach it only through optional, default-off features. **Single-node only.** The headline
+> other workspace crates reach it only through optional, default-off features, apart from its separate
+> browser bundle, [`sparq-policy-wasm`](../sparq-policy-wasm/README.md). **Single-node only.** The headline
 > federated-disclosure / ODRL→MPC composition (per-node ODRL driving the
-> `sparq-mpc` disclosed-vs-hidden split; `Duty` → ZK proof obligation) is
-> **deferred** — it would inherit the MPC honest-majority/LAN envelope and the
+> `sparq-mpc` disclosed-vs-hidden split; `Duty` → ZK proof obligation) is **deferred** — it would inherit the MPC honest-majority/LAN envelope and the
 > open ZK-soundness remediation. <!-- privacy-claims-allow: NEGATIVE — names the deferred ZK/MPC composition + its open soundness remediation; sq-qhy4 -->
 
 **Conformance:** ratcheted against the MIT-licensed [SolidLab ODRL Test Suite](https://github.com/SolidLabResearch/ODRL-Test-Suite) through the real `evaluate` path (`tests/odrl_test_suite.rs`, sq-tmsd6; **67/68 pass** after the constraint-matching batch added `odrl:LogicalConstraint` compound constraints, party/asset collection membership, and the `odrl:use` action hierarchy — sq-euhr3/sq-k7itg/sq-a0zef; 1 documented not-implemented divergence — the SKILL has the oracle).

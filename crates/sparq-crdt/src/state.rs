@@ -140,6 +140,11 @@ impl DatasetState {
         self.store.get(quad)
     }
 
+    /// The quad asserted by `dot`, or `None` if the dot is unknown or was removed.
+    pub fn live_quad(&self, dot: &Dot) -> Option<&CanonicalQuad> {
+        self.live.get(dot)
+    }
+
     /// Every visible quad with its non-empty set of live dots.
     pub fn store(&self) -> &BTreeMap<CanonicalQuad, BTreeSet<Dot>> {
         &self.store
@@ -440,6 +445,17 @@ mod tests {
         assert_eq!(s.dots(&quad(1)), None);
         assert!(s.context().contains(&dot(1, 1)));
         assert_ne!(s, DatasetState::new());
+    }
+
+    #[test]
+    fn live_quad_tracks_each_dot_until_it_is_removed() {
+        let mut s = state(&[envelope(1, &[(1, dot(1, 1)), (2, dot(1, 2))], &[])]);
+        assert_eq!(s.live_quad(&dot(1, 1)), Some(&quad(1)));
+        assert_eq!(s.live_quad(&dot(1, 3)), None);
+        s.apply(&envelope(2, &[], &[(1, dot(1, 1))])).unwrap();
+        assert!(s.context().contains(&dot(1, 1)));
+        assert_eq!(s.live_quad(&dot(1, 1)), None);
+        assert_eq!(s.live_quad(&dot(1, 2)), Some(&quad(2)));
     }
 
     #[test]

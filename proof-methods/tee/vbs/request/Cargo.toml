@@ -1,0 +1,15 @@
+# The `report_signed` member of an `azure-vbs` attestation request: the host
+# builds it, the enclave parses it strictly and hashes it. Platform independent,
+# so the enclave's binding check is tested on every platform.
+[package]
+name = "sparq-vcq-tee-vbs-request"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+base64 = "0.22.1"

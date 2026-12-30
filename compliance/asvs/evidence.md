@@ -34,9 +34,9 @@ cargo deny check advisories bans sources licenses
   touchpoints. Closes GX-6 (bead `sq-toze.7` ✓).
 - **Threat model.** `research/threat-model.md` (STRIDE; boundaries B1–B5). B3 = the
   no-auth-by-default server boundary; B5 = the mmap unsafe surface.
-- **Component isolation.** `grep -rl "forbid(unsafe_code)" crates/ | wc -l` → the unsafe
-  surface is confined to a handful of crates; the rest are `#![forbid(unsafe_code)]` (exact
-  count is the live grep; the per-site register is `compliance/memsafety/unsafe-register.md`).
+- **Component isolation.** Use the [MS-1 commands](../memsafety/evidence.md#ms-1--confined-unsafe-surface)
+  for `forbid(unsafe_code)` coverage. `python3 scripts/unsafe-gate.py --check` compares
+  first-party sites with the [register](../memsafety/unsafe-register.md) and prints counts.
 
 ## V2.10 / V6.2 — Constant-time secret comparison + secrets not in source
 

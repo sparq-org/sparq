@@ -125,6 +125,8 @@ enum ReplayJob {
     /// READ-ONLY existence probe: `EXISTS dpop:jti:<jti>` → bool. NEVER mutates (no SET) — the
     /// optimization-hint pre-check seam (`ReplayStore::contains`). Reply carries `bool`.
     Contains(String, Sender<Result<bool, ReplayBackendError>>),
+    #[cfg(feature = "log-shipping")]
+    Identity(Sender<Result<String, ReplayBackendError>>),
 }
 
 /// A distributed DPoP-`jti` replay store backed by a shared Redis (`SET NX PX`).
@@ -335,10 +337,18 @@ fn run_worker(
             Ok(ReplayJob::Contains(jti, reply)) => {
                 let _ = reply.send(contains_one(&pool, &jti, op_timeout));
             }
+            #[cfg(feature = "log-shipping")]
+            Ok(ReplayJob::Identity(reply)) => {
+                let _ = reply.send(shipping::identity(&pool, op_timeout));
+            }
             Err(_) => return, // channel closed: store dropped, no more work.
         }
     }
 }
+
+#[cfg(feature = "log-shipping")]
+#[path = "replay_identity.rs"]
+mod shipping;
 
 /// Perform ONE atomic `SET dpop:jti:<jti> 1 NX PX <ttl_ms>` on a pooled blocking connection.
 ///

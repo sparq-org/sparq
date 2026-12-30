@@ -11,26 +11,13 @@
 #
 # This does NOT prove runtime performance neutrality.
 #
-# WHEN: push to main and manual dispatch, not pull requests: the only required PR check is
-# ci-fast (docs/branch-protection.md). To check a branch before merging, dispatch it on that
-# ref, or run `python3 scripts/check-vectorized-feature-off.py --leg2`.
+# WHEN: after merges, started by post-merge.yml (ci/post-merge.toml), and manual dispatch, not
+# pull requests: the only required PR check is ci-fast (docs/branch-protection.md). To check a
+# branch before merging, dispatch it on that ref, or run `python3 scripts/check-vectorized-feature-off.py --leg2`.
 
 name: vectorized-feature-off
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "**/*.rs"
-      - "**/Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain*"
-      - ".cargo/**"
-      - "js/package.json" # the wasm bundles and their features
-      - "crates/sparq-wasm/npm.toml"
-      - ".github/workflows/vectorized-feature-off.yml"
-      - "scripts/check-vectorized-feature-off.py"
-      - "scripts/tests/test_vectorized_feature_off.py"
   workflow_dispatch:
 
 permissions:
@@ -52,7 +39,7 @@ jobs:
     name: vectorized-feature-off quick-gates (feature-resolution + cfg-audit)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-quick-gates', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-3' || format('{0}-quick-gates', github.run_id) }}
       queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -86,7 +73,7 @@ jobs:
     name: poisoned default build (wasm bundles feature-OFF)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-default-build', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-8' || format('{0}-default-build', github.run_id) }}
       queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

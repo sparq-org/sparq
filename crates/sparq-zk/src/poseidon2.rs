@@ -35,6 +35,11 @@ static ROUND_CONSTANT: LazyLock<[[Fr; 4]; 64]> = LazyLock::new(|| {
     ROUND_CONSTANT_HEX.map(|round| round.map(field_from_hex))
 });
 
+/// MRK-19 constants for constraint backends mirroring this permutation.
+pub fn parameters() -> (&'static [Fr; 4], &'static [[Fr; 4]; 64]) {
+    (&INTERNAL_MATRIX_DIAGONAL, &ROUND_CONSTANT)
+}
+
 #[inline]
 fn single_box(x: Fr) -> Fr {
     let s = x.square();

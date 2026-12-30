@@ -2,6 +2,7 @@
 //! `wrapKey` and `unwrapKey` over a managed identity.
 
 use std::{
+    collections::HashMap,
     fmt,
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -105,6 +106,10 @@ pub struct AzureKeyVaultOptions {
     /// from the `wrapKey` response and recorded in the wrapped key, so a key
     /// rotation in the vault leaves older wrapped keys unwrappable.
     pub key_url: String,
+    /// The key being replaced, in the same form, or `None`. It may be in another vault
+    /// or Managed HSM. Its records stay readable and [`KeyProvider::rewrap`] moves them
+    /// to `key_url`; it wraps nothing new.
+    pub previous_key_url: Option<String>,
     /// The wrapping algorithm used for new data keys.
     pub algorithm: WrapAlgorithm,
     /// Client id of a user-assigned managed identity. Left unset,
@@ -120,17 +125,54 @@ impl AzureKeyVaultOptions {
     pub fn new(key_url: impl Into<String>, algorithm: WrapAlgorithm) -> Self {
         Self {
             key_url: key_url.into(),
+            previous_key_url: None,
             algorithm,
             client_id: None,
             timeout: DEFAULT_TIMEOUT,
         }
     }
 
-    /// Check the key URL without contacting the vault. Anything but
+    /// Check the key URLs without contacting a vault. Anything but
     /// `https://<vault-host>/keys/<name>[/<version>]` is refused with
     /// [`Error::InvalidEndpoint`].
     pub fn validate(&self) -> Result<()> {
-        key_prefix(&self.key_url).map(|_| ())
+        std::iter::once(&self.key_url)
+            .chain(&self.previous_key_url)
+            .try_for_each(|url| VaultKey::parse(url).map(|_| ()))
+    }
+}
+
+/// One configured key: its request URL, the prefix of its versioned key ids, and the
+/// token audience of the service that holds it.
+struct VaultKey {
+    url: String,
+    prefix: String,
+    resource: &'static str,
+}
+
+impl VaultKey {
+    fn parse(key_url: &str) -> Result<Self> {
+        let (prefix, host, url) = key_prefix(key_url)?;
+        let resource = if host
+            .trim_end_matches('.')
+            .ends_with(".managedhsm.azure.net")
+        {
+            "https://managedhsm.azure.net"
+        } else {
+            "https://vault.azure.net"
+        };
+        Ok(Self {
+            url,
+            prefix,
+            resource,
+        })
+    }
+
+    /// Whether `key_id` is this vault and key followed by one version segment. The
+    /// id becomes a request path, so a separator, dot segment, escape or query in
+    /// it could reach another key or another operation.
+    fn names(&self, key_id: &str) -> bool {
+        key_id.strip_prefix(&self.prefix).is_some_and(is_version)
     }
 }
 
@@ -152,17 +194,22 @@ impl AzureKeyVaultOptions {
 /// returned as `kek_id`, and `LP(alg) || LP(ciphertext)` as its payload, where `LP`
 /// is a big-endian `u32` byte length followed by the bytes. `unwrap` refuses
 /// another provider id with [`Error::WrongProvider`], a key id that is not the
-/// configured vault and key followed by one alphanumeric version with
+/// configured or previous vault and key followed by one alphanumeric version with
 /// [`Error::WrongKek`], and any algorithm outside [`WrapAlgorithm`] with
 /// [`Error::MalformedInput`].
+///
+/// A new key version in the vault applies to new wraps at once and leaves older
+/// records under their own version. `rewrap` unwraps a data key and wraps it again, so
+/// the record names the version the vault uses now. It returns the new record only once
+/// `unwrapKey` gives the same data key back, and the old one if nothing changed.
 pub struct AzureKeyVaultKeyProvider {
     options: AzureKeyVaultOptions,
-    prefix: String,
-    resource: &'static str,
+    active: VaultKey,
+    previous: Option<VaultKey>,
     source: AzureIdentitySource,
     service: Box<dyn HttpTransport>,
     metadata: Box<dyn HttpTransport>,
-    token: Mutex<Option<(String, u64)>>,
+    tokens: Mutex<HashMap<&'static str, (String, u64)>>,
     clock: Option<u64>,
 }
 
@@ -194,29 +241,20 @@ impl AzureKeyVaultKeyProvider {
     /// Build a provider over caller-supplied transports, for a deployment that
     /// routes the vault through its own client, and for offline contract tests.
     pub fn with_transports(
-        mut options: AzureKeyVaultOptions,
+        options: AzureKeyVaultOptions,
         source: AzureIdentitySource,
         service: Box<dyn HttpTransport>,
         metadata: Box<dyn HttpTransport>,
     ) -> Result<Self> {
-        let (prefix, host, key_url) = key_prefix(&options.key_url)?;
-        options.key_url = key_url;
-        let resource = if host
-            .trim_end_matches('.')
-            .ends_with(".managedhsm.azure.net")
-        {
-            "https://managedhsm.azure.net"
-        } else {
-            "https://vault.azure.net"
-        };
+        let previous = options.previous_key_url.as_deref();
         Ok(Self {
+            active: VaultKey::parse(&options.key_url)?,
+            previous: previous.map(VaultKey::parse).transpose()?,
             options,
-            prefix,
-            resource,
             source,
             service,
             metadata,
-            token: Mutex::new(None),
+            tokens: Mutex::default(),
             clock: None,
         })
     }
@@ -237,20 +275,58 @@ impl AzureKeyVaultKeyProvider {
         }
     }
 
-    /// Accept only the configured vault and key followed by one version segment. The
-    /// id becomes a request path, so a separator, dot segment, escape or query in
-    /// it could reach another key or another operation.
-    fn check_key_id(&self, key_id: &str) -> Result<()> {
-        key_id
-            .strip_prefix(&self.prefix)
-            .filter(|version| is_version(version))
-            .map(|_| ())
+    /// The configured key that issued a record.
+    fn key_for(&self, wrapped: &WrappedKey) -> Result<&VaultKey> {
+        if wrapped.provider_id != PROVIDER_ID {
+            return Err(Error::WrongProvider);
+        }
+        std::iter::once(&self.active)
+            .chain(&self.previous)
+            .find(|key| key.names(&wrapped.kek_id))
             .ok_or(Error::WrongKek)
     }
 
-    async fn token(&self) -> std::result::Result<String, Failure> {
+    /// Wrap a data key and its context commitment under the active key.
+    async fn wrap(&self, key: &SecretKey, context: &KeyContext) -> Result<WrappedKey> {
+        let mut block = Zeroizing::new([0; CONTEXT_COMMITMENT + 32]);
+        block[..CONTEXT_COMMITMENT].copy_from_slice(&commitment(context)?);
+        block[CONTEXT_COMMITMENT..].copy_from_slice(key.as_bytes());
+        let algorithm = self.options.algorithm;
+        let active = &self.active;
+        let json = self
+            .vault(active.resource, &active.url, WRAP, algorithm, &*block)
+            .await?;
+        let kid = json.text("kid").ok_or(Error::ProviderUnavailable)?;
+        // Pin the answer to the configured vault and key: a redirected or spoofed
+        // response must not install a key id this provider would later trust.
+        if !active.names(kid) {
+            return Err(Error::WrongKek);
+        }
+        let value = json.text("value").ok_or(Error::ProviderUnavailable)?;
+        let ciphertext = BASE64URL
+            .decode(value)
+            .map_err(|_| Error::ProviderUnavailable)?;
+        if ciphertext.is_empty() {
+            return Err(Error::MalformedInput);
+        }
+        let mut bytes = Vec::new();
+        wire::push_field(&mut bytes, algorithm.as_str().as_bytes())?;
+        wire::push_field(&mut bytes, &ciphertext)?;
+        Ok(WrappedKey {
+            provider_id: PROVIDER_ID.to_owned(),
+            kek_id: kid.to_owned(),
+            bytes,
+        })
+    }
+
+    async fn token(&self, resource: &'static str) -> std::result::Result<String, Failure> {
         let now = self.now()?;
-        if let Some((token, expiry)) = self.token.lock().ok().and_then(|slot| slot.clone()) {
+        let cached = self
+            .tokens
+            .lock()
+            .ok()
+            .and_then(|tokens| tokens.get(resource).cloned());
+        if let Some((token, expiry)) = cached {
             if expiry > now.saturating_add(TOKEN_SKEW) {
                 return Ok(token);
             }
@@ -258,12 +334,12 @@ impl AzureKeyVaultKeyProvider {
         let mut url = match &self.source {
             AzureIdentitySource::InstanceMetadata => format!(
                 "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource={}",
-                encode_query(self.resource)
+                encode_query(resource)
             ),
             AzureIdentitySource::AppService { endpoint, .. } => format!(
                 "{}?api-version=2019-08-01&resource={}",
                 endpoint,
-                encode_query(self.resource)
+                encode_query(resource)
             ),
         };
         if let Some(client_id) = &self.options.client_id {
@@ -287,7 +363,7 @@ impl AzureKeyVaultKeyProvider {
                 body: Zeroizing::default(),
             })
             .await
-            .map_err(|_| Error::CredentialsUnavailable)?;
+            .map_err(|_| Failure::Transient(Error::CredentialsUnavailable))?;
         let json = SecretJson::parse(&response.body);
         if response.status != 200 {
             let code = json.as_ref().ok().and_then(|json| json.text("error"));
@@ -314,33 +390,35 @@ impl AzureKeyVaultKeyProvider {
                     .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
             })
             .unwrap_or(0);
-        if let Ok(mut slot) = self.token.lock() {
-            *slot = Some((token.clone(), expiry));
+        if let Ok(mut tokens) = self.tokens.lock() {
+            tokens.insert(resource, (token.clone(), expiry));
         }
         Ok(token)
     }
 
     async fn vault(
         &self,
+        resource: &'static str,
         key_url: &str,
         operation: &str,
         algorithm: WrapAlgorithm,
         value: &[u8],
     ) -> Result<SecretJson> {
         http::with_retries(self.options.timeout, || {
-            self.vault_once(key_url, operation, algorithm, value)
+            self.vault_once(resource, key_url, operation, algorithm, value)
         })
         .await
     }
 
     async fn vault_once(
         &self,
+        resource: &'static str,
         key_url: &str,
         operation: &str,
         algorithm: WrapAlgorithm,
         value: &[u8],
     ) -> std::result::Result<SecretJson, Failure> {
-        let token = self.token().await?;
+        let token = self.token(resource).await?;
         let response = self
             .service
             .send(HttpRequest {
@@ -385,42 +463,33 @@ impl KeyProvider for AzureKeyVaultKeyProvider {
     async fn generate_data_key(&self, context: &KeyContext) -> Result<(SecretKey, WrappedKey)> {
         let mut key = SecretKey::from_bytes([0; 32]);
         rand::fill(key.0.as_mut()).map_err(|_| Error::ProviderUnavailable)?;
-        let mut block = Zeroizing::new([0; CONTEXT_COMMITMENT + 32]);
-        block[..CONTEXT_COMMITMENT].copy_from_slice(&commitment(context)?);
-        block[CONTEXT_COMMITMENT..].copy_from_slice(key.as_bytes());
-        let algorithm = self.options.algorithm;
-        let json = self
-            .vault(&self.options.key_url, WRAP, algorithm, block.as_slice())
-            .await?;
-        let kid = json.text("kid").ok_or(Error::ProviderUnavailable)?;
-        // Pin the answer to the configured vault and key: a redirected or spoofed
-        // response must not install a key id this provider would later trust.
-        self.check_key_id(kid)?;
-        let value = json.text("value").ok_or(Error::ProviderUnavailable)?;
-        let ciphertext = BASE64URL
-            .decode(value)
-            .map_err(|_| Error::ProviderUnavailable)?;
-        if ciphertext.is_empty() {
-            return Err(Error::MalformedInput);
+        let wrapped = self.wrap(&key, context).await?;
+        Ok((key, wrapped))
+    }
+
+    fn check_kek(&self, wrapped: &WrappedKey) -> Result<()> {
+        self.key_for(wrapped).map(|_| ())
+    }
+
+    async fn rewrap(&self, wrapped: &WrappedKey, context: &KeyContext) -> Result<WrappedKey> {
+        let key = self.unwrap(wrapped, context).await?;
+        // Only the vault knows which version is current, so the answer decides.
+        let new = self.wrap(&key, context).await?;
+        if new.kek_id == wrapped.kek_id
+            && wire::field(&mut new.bytes.as_slice())?
+                == wire::field(&mut wrapped.bytes.as_slice())?
+        {
+            return Ok(wrapped.clone());
         }
-        let mut bytes = Vec::new();
-        wire::push_field(&mut bytes, algorithm.as_str().as_bytes())?;
-        wire::push_field(&mut bytes, &ciphertext)?;
-        Ok((
-            key,
-            WrappedKey {
-                provider_id: PROVIDER_ID.to_owned(),
-                kek_id: kid.to_owned(),
-                bytes,
-            },
-        ))
+        // The caller replaces the only record of this key, so it must be readable.
+        let reread = self.unwrap(&new, context).await?;
+        constant_time::verify_slices_are_equal(reread.as_bytes(), key.as_bytes())
+            .map_err(|_| Error::AuthenticationFailed)?;
+        Ok(new)
     }
 
     async fn unwrap(&self, wrapped: &WrappedKey, context: &KeyContext) -> Result<SecretKey> {
-        if wrapped.provider_id != PROVIDER_ID {
-            return Err(Error::WrongProvider);
-        }
-        self.check_key_id(&wrapped.kek_id)?;
+        let resource = self.key_for(wrapped)?.resource;
         let mut payload = wrapped.bytes.as_slice();
         let algorithm = WrapAlgorithm::parse(
             std::str::from_utf8(wire::field(&mut payload)?).map_err(|_| Error::MalformedInput)?,
@@ -430,7 +499,7 @@ impl KeyProvider for AzureKeyVaultKeyProvider {
             return Err(Error::MalformedInput);
         }
         let json = self
-            .vault(&wrapped.kek_id, UNWRAP, algorithm, ciphertext)
+            .vault(resource, &wrapped.kek_id, UNWRAP, algorithm, ciphertext)
             .await?;
         let value = json.text("value").ok_or(Error::ProviderUnavailable)?;
         let block = http::decode(&BASE64URL, value)?;

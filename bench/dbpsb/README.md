@@ -5,7 +5,7 @@ A real-data SPARQL suite over a pinned slice of **DBpedia**: query-log-shaped qu
 DBPSB / FEASIBLE family) over a fixed, sha256-pinned DBpedia Databus file. Unlike SP2Bench
 (synthetic generator) this suite is **fetch-and-cache** — there is no generator; the point of
 DBPSB is to run realistic queries over *real* DBpedia. Registry entry: `dbpsb` in
-[`bench/benchmarks.toml`](../benchmarks.toml).
+[`bench/benchmarks.d/dbpsb.toml`](../benchmarks.d/dbpsb.toml).
 
 > **Attribution / license.** Data is **DBpedia**, published on the
 > [DBpedia Databus](https://databus.dbpedia.org/), licensed **CC-BY-SA 4.0**

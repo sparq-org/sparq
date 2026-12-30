@@ -1,0 +1,15 @@
+[[benchmark]]
+id          = "inference-owl-bench"
+name        = "RDFS / OWL-RL materialization throughput"
+category    = "inference"
+measures    = "min-of-3 closure seconds (CLI 'in Xs' timer): rdfs-instances, owl-route-rdfs, owl-transitive, owl-restrictions; <5% regression budget gate"
+invoke      = "SPARQ_CLI=target/release/sparq-cli bench/inference/owl-bench.sh"
+source      = "bench/inference/owl-bench.sh"
+dataset     = "synthesized in-script: 100k individuals x depth-20 subClassOf; 2k-edge owl:TransitiveProperty chain; 50k individuals x restriction axioms"
+quiet_box_sensitive = true
+pinning     = "in-script generators are deterministic; trans chain capped at 2k (quadratic closure)"
+records_to  = "stdout; bench/inference/eye-comparison.md (RDFS/OWL section)"
+# sq-5o5.2: trend-only inference-closure coverage, not a head-to-head competitor
+# card — featured = false is a dashboard DISPOSITION (no perf claim). Promotion deferred to a maintainer.
+featured    = false
+status      = "ok"

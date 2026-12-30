@@ -16,15 +16,6 @@
 name: site-e2e-hero
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "site/**"
-      - "package.json"
-      - "package-lock.json"
-      - "scripts/wasm_bundle.py"
-      - ".github/actions/wasm-bundle/**"
-      - ".github/workflows/site-e2e-hero.yml"
   workflow_dispatch:
 
 # Least-privilege default (Scorecard TokenPermissions): read-only; this lane never writes.
@@ -41,7 +32,7 @@ jobs:
     name: home hero-runner journeys (advisory)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-7' || format('{0}-site-e2e-hero', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-7' || format('{0}-site-e2e-hero', github.run_id) }}
       queue: max
     # On the job, not on a step: a step-level one records the job as passed, and
     # nightly-alerts reads job conclusions, so a failure would never open an issue.

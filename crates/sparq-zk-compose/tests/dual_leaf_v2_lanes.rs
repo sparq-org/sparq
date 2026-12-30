@@ -29,8 +29,8 @@
 //! # Honest scope
 //!
 //! Nothing here is an external assurance claim. V2 value lanes are research-grade
-//! and not externally audited (sq-qhy4). The INV-VL issuer-honesty assumption is
-//! a V1 legacy assumption; V1 value members remain refused.
+//! and not externally audited (sq-qhy4). They need the INV-VL
+//! issuer-honesty assumption, as V1 does. V1 value members remain refused.
 #![cfg(feature = "dual-leaf")]
 
 use oxrdf::{Literal, NamedNode};

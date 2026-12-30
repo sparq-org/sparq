@@ -18,25 +18,24 @@ beads, spin workers, review, merge. Two structural problems force a redesign:
    The maintainer now wants them automated, with **CI as the correctness backstop** and one new
    safeguard against **untrusted third-party input**.
 
-## Shape (all on free infra)
+## Original worker proposal
 
 A new issue (from the maintainer or the system) is auto-labeled `model/role/package/priority`; a cron
-+ (later) issue-opened workflow dispatches workers in priority order. Each worker is a **GitHub
-Actions job on the free standard runner in the public sparq repo**; it asks a **private account
-registry** for a model account (respecting per-account limits + a cross-codebase reaction-lock +
-prompt-cache affinity), implements on a branch off the merge-queue tip, and opens a **draft** PR. A
++ (later) issue-opened workflow dispatches workers in priority order. The original
+proposal placed each worker in the public sparq repo. The worker asks the **public account
+registry** for an account subject to limits, leases and prompt-cache affinity.
+It implements on a branch off the merge-queue tip and opens a **draft** PR. A
 **batcher** clusters disjoint draft PRs into one CI run and merges; a **groomer** keeps the backlog +
 fleet healthy. No manual per-item orchestration.
 
 ## Cost model (non-billable)
 
-- **Workers run on the FREE standard `ubuntu-latest` runner** in the **public** sparq repo — public
-  repos get unlimited free standard-runner minutes. **No billable larger runners.** RAM is the
+- The original proposal used standard `ubuntu-latest` runners in the public sparq repo.
+  Public repos get unlimited free standard-runner minutes. **No billable larger runners.** RAM is the
   free-tier bound (~16 GB); crate-scoped builds fit; a rare over-16 GB task is a manual exception, not
   a reason to pay.
-- **Private-repo Actions minutes are kept ~zero.** The registry is read via **API** (issues,
-  reactions, files, secrets) from the public worker using the automation token — API reads cost no
-  Actions minutes. Heavy compute never runs in the private repo.
+- The [worker design](orchestration-private-registry-worker.md) moved workers to the public
+  account registry. Its standard runners follow the same cost model.
 
 ## Tracker: GitHub issues (full migration from bd)
 
@@ -74,38 +73,36 @@ tier and tagged for re-review under Opus 5; `haiku`/`sonnet` do cheap or mechani
 (GPT) is a cross-provider implementation fallback. The registry consumes the chain to pick the first
 available account.
 
-## Private account registry (separate private repo `jeswr/agent-account-registry`)
+## Public account registry
 
-**No public repo ever holds account handles, limits, usage, tokens, or selection logic.** The
-registry (its own README documents the full schema):
+`jeswr/agent-account-registry` publishes pseudonymous handles, per-account limits, usage probes
+and the selection algorithm. Token values and personal account details stay out of public data.
+The registry stores tokens as encrypted secrets. Public records refer to them by `secret_ref`.
+
 - **One issue per account** (body = YAML: provider, tier caps, reset schedule, `max_concurrent_workers`,
-  `secret_ref`). **Tokens live only in GitHub secrets** named by `secret_ref`.
+  `secret_ref`).
 - **Lease mutex (cross-codebase) — CAS ledger, not reactions.** The GPT-5.6 review
   ([issue-native-orchestration-review-gpt56.md](issue-native-orchestration-review-gpt56.md), C3)
   showed reaction-counting cannot be a mutex (GitHub allows one reaction per identity, so same-bot
   workers all see one 🚀). Replaced with a **compare-and-swap lease ledger** (`data/leases.json` in the
-  private registry): claim = read the file + its blob SHA, reclaim expired leases, append a lease with
+  registry): claim = read the file + its blob SHA, reclaim expired leases, append a lease with
   a **unique `claim_id` + `expires_at`** if a slot is free, then `PUT` with the read SHA (a concurrent
   writer changed the SHA → 409 → retry). Every codebase CAS-updates the SAME ledger, so capacity is
   global. Release + heartbeat are keyed by `claim_id`; the groomer reclaims by expiry.
-- **`select-and-claim`** (`scripts/select-and-claim.py`, private, self-tested): walk the model chain →
+- **`select-and-claim`** (`scripts/select-and-claim.py`, self-tested): walk the model chain →
   filter by cap + reset → prefer **prompt-cache affinity** (most-recent same-`package+role` within the
   ~5-min Anthropic cache TTL) → CAS-claim → return `{account, secret_ref, claim_id}`.
 - **`deferred`:** all eligible accounts full → the sparq issue is labeled `status:deferred`; a later
   tick retries.
 
-## DECISION NEEDED — model-token placement
+## Original token placement options
 
-The public worker needs the chosen account's **token** to run the agent. Two options (maintainer
-sign-off before real tokens are wired):
+The original proposal considered two ways to give a worker access to its chosen account.
 
-- **(A) Masked public-repo secret (recommended, free).** Store each account token as a secret in the
-  public sparq repo; the worker reads it by handle via `toJSON(secrets)` (so no handle appears in the
-  workflow file). GitHub secrets are encrypted at rest, **masked in logs**, and **blocked from
-  fork-PR workflows**. Account *metadata + selection* still live only in the private repo; only the
-  opaque token value sits (masked) in the public repo. Zero extra infra, fully free.
+- **(A) Target repository secret (rejected).** This option would copy account tokens into the
+  target's secrets. The selection rules and pseudonymous handles are public in the registry.
 - **(B) Private proxy.** A small service (the bot) holds the tokens and proxies model calls so the
-  token never touches the public repo. Strongest isolation, but needs a running service and complex
+  token never reaches the target repo. Strongest isolation, but needs a running service and complex
   agent-CLI plumbing (agents expect direct provider access).
 
 Recommendation **REVISED after the GPT-5.6 review (S1/D4): (B) the private broker.** The review shows
@@ -114,9 +111,8 @@ can exfiltrate *every* repo secret; masking is log-redaction, not DLP; `pull_req
 same-repo branches defeat fork-withholding. Adopt (B): a private allocator/broker that validates the
 public worker's GitHub **OIDC** identity, atomically grants a **lease**, and returns a **short-lived,
 model-scoped, single-claim** capability (or proxies the model call) — no long-lived provider/registry/
-admin credential ever sits in the public repo. **Interim remediation already done:** the seeded
-account tokens were moved out of the public repo into the private registry. This decision awaits the
-maintainer's final sign-off before Phase 3 wires worker credentials.
+admin credential in the target repo. The seeded tokens moved to the registry's encrypted secrets.
+The [worker design](orchestration-private-registry-worker.md) supersedes both placement options.
 
 ## Automation identity + the trust safeguard
 
@@ -158,13 +154,13 @@ The existing `ci-summary / gate` + branch protection remain the correctness back
 0. Foundations — registry repo, labels, routing table, trust-gate, this record. **(this PR)**
 1. Migrate bd → issues + `ready-issues.py`.
 2. Auto-labeling (`triage-issue.yml`) + trust workflows (`notify-maintainer`, `promote-on-approval`, `retriage`).
-3. Dispatch engine (`dispatch-fleet.sh`) + the free-runner worker + private `select-and-claim`.
+3. Dispatch engine (`dispatch-fleet.sh`) + the free-runner worker + `select-and-claim`.
 4. Batched merge (`batch-merge.yml`) + main-CI debounce + issue auto-close.
 5. Grooming agent.
 6. Fully Actions-native issue-opened trigger.
 
 ## What needs the maintainer
 
-- **Account tokens** (paste into private-repo secrets; I can seed the one local `~/.codex` account).
+- **Account tokens** belong in the registry's encrypted secrets.
 - **Automation identity** (App install or a machine-account PAT).
-- **Token-placement sign-off** (A vs B above).
+- **Token placement** follows the [worker design](orchestration-private-registry-worker.md).

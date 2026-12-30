@@ -3,6 +3,7 @@
   "schemaVersion": 2,
   "records": {
     "demo.shacl_floor": {
+      "frozen": true,
       "value": 77,
       "unit": "passing-assertions",
       "environment": "canonical",

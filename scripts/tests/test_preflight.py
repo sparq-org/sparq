@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _side_checks  # noqa: E402
 from _yaml_seam import yaml_or_local_skip  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -806,6 +808,45 @@ def _delegate(name: str, rel: str, **kw):
 class RunDelegatesBehaviour(unittest.TestCase):
     """What `run_delegates` DOES — pinned end to end against real subprocesses."""
 
+    def test_research_claim_fails_preflight_but_measurements_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            for name in ("check-privacy-claims.sh", "honesty-phrases.json", "check-no-perf-numbers.py"):
+                shutil.copyfile(REPO_ROOT / "scripts" / name, scripts / name)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            path = "research/record.md"
+            record = root / path
+            record.parent.mkdir()
+            record.write_text("Queries run at 1800000 triples/sec.\n")
+            subprocess.run(["git", "add", "--", path], cwd=root, check=True)
+            gates = [d for d in pf.DELEGATES if d.name in ("privacy-claims", "no-perf-numbers")]
+            with mock.patch.object(pf, "DELEGATES", gates):
+                clean = pf.run_delegates([path], root, None)
+                self.assertCountEqual(clean.ran, ["privacy-claims", "no-perf-numbers"])
+                self.assertEqual(clean.findings, [])
+                record.write_text("The MPC protocol is fully secure and leaks nothing.\n")
+                result = pf.run_delegates([path], root, None)
+                self.assertEqual([f.check for f in result.findings], ["privacy-claims"])
+                self.assertIn(path + ":1:", result.findings[0].detail)
+
+    def test_perf_diff_includes_the_published_prose_sources(self) -> None:
+        gate = next(d for d in pf.DELEGATES if d.name == "no-perf-numbers")
+        with tempfile.TemporaryDirectory() as td:
+            scripts = Path(td) / "scripts"
+            scripts.mkdir()
+            shutil.copyfile(REPO_ROOT / gate.script, Path(td) / gate.script)
+            for path in ("docs/guide.md", "site/papers/a.typ", "site/specs/nested/b.typ",
+                         "site/src/data/paper-evidence.json", "orchestration/start-here.toml"):
+                with self.subTest(path=path), mock.patch.object(pf, "DELEGATES", [gate]):
+                    source = Path(td) / path
+                    source.parent.mkdir(parents=True, exist_ok=True)
+                    source.write_text('{"note":"Queries run at 1800000 triples/sec."}\n')
+                    result = pf.run_delegates([path], Path(td), None)
+                    self.assertEqual([f.check for f in result.findings], ["no-perf-numbers"])
+                    self.assertIn("throughput", result.findings[0].detail)
+
     def test_a_failing_delegate_becomes_a_finding(self) -> None:
         # THE headline behaviour. Kills: `if proc.returncode != 0:` -> `if False:`
         # (a FAILING gate reported as PASS), and `run_delegates` returning an
@@ -1083,12 +1124,13 @@ class TheYamlSeamIsGating(unittest.TestCase):
                                 f"the step running {cmd} is continue-on-error")
 
     def test_neither_leg_is_conditionally_skipped(self) -> None:
-        # An `if:` on the step is the cheapest way to make a gate vacuous.
+        # An `if:` on the step is the cheapest way to make a gate vacuous. The one condition
+        # allowed is "a script, a workflow or a worker brief changed", which is all they read.
+        doc = self.yaml.safe_load((REPO_ROOT / self.WORKFLOW).read_text())
         for cmd in self.STEP_RUNS:
-            _jid, _job, step = self._job_hosting(cmd)
-            assert step is not None
-            self.assertIsNone(step.get("if"),
-                              f"the step running {cmd} is guarded by an if:")
+            self.assertIn("tools", _side_checks.needs_of(cmd, doc))
+        self.assertTrue(_side_checks.side_checks.matches(
+            ".claude/agents/sparq-docs.md", _side_checks.side_checks.SETS["tools"]))
 
     def test_neither_leg_is_invoked_with_its_exit_code_discarded(self) -> None:
         # The commonest swallow shape, and the one a SUBSTRING match cannot see:

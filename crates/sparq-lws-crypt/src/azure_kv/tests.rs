@@ -419,6 +419,33 @@ async fn service_refusals_are_classified_and_only_transient_ones_repeated() {
     assert_eq!((service.calls(), metadata.calls()), (0, 1));
 }
 
+/// The identity endpoint can refuse connections while a container starts.
+#[tokio::test(start_paused = true)]
+async fn a_lost_connection_to_the_identity_endpoint_is_retried() {
+    let alice = context("https://pods.example/alice/");
+    let lost = || Err(Error::ProviderUnavailable);
+    let metadata = Script::slow(vec![lost(), Ok(TOKEN)], Duration::ZERO);
+    let provider = AzureKeyVaultKeyProvider::with_transports(
+        AzureKeyVaultOptions::new(KEY_URL, WrapAlgorithm::A256Kw),
+        AzureIdentitySource::InstanceMetadata,
+        Box::new(FakeVault::new()),
+        Box::new(metadata.clone()),
+    )
+    .unwrap()
+    .with_fixed_time(FIXED_TIME);
+    provider.generate_data_key(&alice).await.unwrap();
+    assert_eq!(metadata.calls(), 2);
+
+    let service = Script::new(&[(500, "")]);
+    let metadata = Script::slow(vec![lost()], Duration::ZERO);
+    let provider = scripted(service.clone(), metadata.clone());
+    assert_eq!(
+        provider.generate_data_key(&alice).await.unwrap_err(),
+        Error::CredentialsUnavailable
+    );
+    assert_eq!((service.calls(), metadata.calls()), (0, 4));
+}
+
 /// One throttled, failed or lost answer must not fail a key operation, and so a boot.
 #[tokio::test(start_paused = true)]
 async fn a_transient_service_failure_is_retried() {
@@ -545,7 +572,7 @@ async fn identity_request_shape() {
         )
         .unwrap()
         .with_fixed_time(FIXED_TIME);
-        provider.token().await.unwrap();
+        provider.token(provider.active.resource).await.unwrap();
         let requests = recorder.0.lock().unwrap().clone();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, "GET");
@@ -558,7 +585,7 @@ async fn identity_request_shape() {
         );
         assert_eq!(requests[0].header("metadata"), Some("true"));
         // The cached token is reused rather than re-fetched.
-        provider.token().await.unwrap();
+        provider.token(provider.active.resource).await.unwrap();
         assert_eq!(recorder.0.lock().unwrap().len(), 1);
     }
 }
@@ -758,4 +785,217 @@ async fn diagnostics_redact_the_vault_identity() {
     let rendered = format!("{:?}", request);
     assert!(!rendered.contains("secret-token"), "{}", rendered);
     assert!(!rendered.contains("wrapped"), "{}", rendered);
+}
+
+/// Keys in two services, each with the versions it has had. The last is current.
+struct Vaults(Mutex<Vec<(String, Vec<String>)>>, Mutex<Vec<HttpRequest>>);
+
+const HSM_KEY: &str = "https://sparq.managedhsm.azure.net/keys/blob-kek";
+
+impl Vaults {
+    fn new() -> Arc<Self> {
+        let key = |url: &str| (url.to_owned(), vec!["v1".to_owned()]);
+        Arc::new(Self(
+            Mutex::new(vec![key(KEY_URL), key(HSM_KEY)]),
+            Mutex::default(),
+        ))
+    }
+
+    fn calls(&self) -> Vec<String> {
+        std::mem::take(&mut *self.1.lock().unwrap())
+            .into_iter()
+            .map(|request| {
+                let (path, _) = request.url.split_once('?').unwrap();
+                let token = request.header("authorization").unwrap();
+                format!("{token} {path}")
+            })
+            .collect()
+    }
+}
+
+#[async_trait]
+impl HttpTransport for Vaults {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        let (path, _) = request.url.split_once('?').unwrap();
+        let (id, operation) = path.rsplit_once('/').unwrap();
+        let (id, operation) = (id.to_owned(), operation.to_owned());
+        self.1.lock().unwrap().push(request);
+        let keys = self.0.lock().unwrap();
+        let (url, versions) = keys.iter().find(|(url, _)| id.starts_with(url)).unwrap();
+        // Bind the block to its version, as a new version is new key material.
+        let version = id.strip_prefix(&format!("{url}/"));
+        let version = version
+            .unwrap_or_else(|| versions.last().unwrap())
+            .to_owned();
+        assert!(versions.contains(&version));
+        let algorithm = body["alg"].as_str().unwrap();
+        let mut value = BASE64URL.decode(body["value"].as_str().unwrap()).unwrap();
+        if operation == WRAP {
+            value = match algorithm {
+                "RSA-OAEP-256" => rsa_wrap(&value),
+                _ => aes_wrap(&KEK, &value),
+            };
+            value.extend_from_slice(version.as_bytes());
+        } else {
+            let at = value.len() - 2;
+            assert_eq!(value.split_off(at), version.as_bytes());
+            value = unwrap_block(algorithm, &value).unwrap();
+        }
+        Ok(HttpResponse {
+            status: 200,
+            body: serde_json::to_vec(&serde_json::json!({
+                "kid": format!("{url}/{version}"),
+                "value": BASE64URL.encode(&value),
+            }))
+            .unwrap()
+            .into(),
+        })
+    }
+}
+
+/// Answers with a token naming the audience it was asked for.
+struct AudienceIdentity;
+
+#[async_trait]
+impl HttpTransport for AudienceIdentity {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
+        let hsm = request.url.contains("managedhsm");
+        Ok(HttpResponse {
+            status: 200,
+            body: serde_json::to_vec(&serde_json::json!({
+                "access_token": if hsm { "hsm" } else { "vault" },
+                "expires_on": "4102444800",
+            }))
+            .unwrap()
+            .into(),
+        })
+    }
+}
+
+fn over(
+    vaults: &Arc<Vaults>,
+    key: &str,
+    previous: Option<&str>,
+    algorithm: WrapAlgorithm,
+) -> AzureKeyVaultKeyProvider {
+    let mut options = AzureKeyVaultOptions::new(key, algorithm);
+    options.previous_key_url = previous.map(str::to_owned);
+    AzureKeyVaultKeyProvider::with_transports(
+        options,
+        AzureIdentitySource::InstanceMetadata,
+        Box::new(vaults.clone()),
+        Box::new(AudienceIdentity),
+    )
+    .unwrap()
+    .with_fixed_time(FIXED_TIME)
+}
+
+#[tokio::test]
+async fn rewrap_moves_a_record_to_the_current_version_only() {
+    let vaults = Vaults::new();
+    let provider = over(&vaults, KEY_URL, None, WrapAlgorithm::RsaOaep256);
+    let alice = context("https://pods.example/alice/");
+    let (key, first) = provider.generate_data_key(&alice).await.unwrap();
+    assert_eq!(first.kek_id, format!("{KEY_URL}/v1"));
+    // Nothing changed in the vault, so the record stays as it is.
+    assert_eq!(provider.rewrap(&first, &alice).await.unwrap(), first);
+
+    vaults.0.lock().unwrap()[0].1.push("v2".to_owned());
+    vaults.calls();
+    let second = provider.rewrap(&first, &alice).await.unwrap();
+    assert_eq!(second.kek_id, format!("{KEY_URL}/v2"));
+    let vault = "Bearer vault https://sparq-lws.vault.azure.net/keys/blob-kek";
+    assert_eq!(
+        vaults.calls(),
+        [
+            format!("{vault}/v1/unwrapkey"),
+            format!("{vault}/wrapkey"),
+            format!("{vault}/v2/unwrapkey"),
+        ]
+    );
+    for record in [&first, &second] {
+        let read = provider.unwrap(record, &alice).await.unwrap();
+        assert_eq!(read.as_bytes(), key.as_bytes());
+    }
+    let bob = context("https://pods.example/bob/");
+    assert_eq!(
+        provider.rewrap(&first, &bob).await.unwrap_err(),
+        Error::AuthenticationFailed
+    );
+}
+
+#[tokio::test]
+async fn rewrap_moves_a_record_to_another_key_service_and_algorithm() {
+    let vaults = Vaults::new();
+    let alice = context("https://pods.example/alice/");
+    let old = over(&vaults, KEY_URL, None, WrapAlgorithm::RsaOaep256);
+    let (key, record) = old.generate_data_key(&alice).await.unwrap();
+    vaults.calls();
+
+    let new = over(&vaults, HSM_KEY, None, WrapAlgorithm::A256Kw);
+    assert_eq!(new.check_kek(&record), Err(Error::WrongKek));
+    assert_eq!(new.rewrap(&record, &alice).await, Err(Error::WrongKek));
+    assert!(vaults.calls().is_empty());
+
+    let both = over(&vaults, HSM_KEY, Some(KEY_URL), WrapAlgorithm::A256Kw);
+    both.check_kek(&record).unwrap();
+    let moved = both.rewrap(&record, &alice).await.unwrap();
+    assert_eq!(moved.kek_id, format!("{HSM_KEY}/v1"));
+    assert_eq!(
+        vaults.calls(),
+        [
+            format!("Bearer vault {KEY_URL}/v1/unwrapkey"),
+            format!("Bearer hsm {HSM_KEY}/wrapkey"),
+            format!("Bearer hsm {HSM_KEY}/v1/unwrapkey"),
+        ]
+    );
+    assert_eq!(
+        new.unwrap(&moved, &alice).await.unwrap().as_bytes(),
+        key.as_bytes()
+    );
+    assert_eq!(
+        old.unwrap(&moved, &alice).await.unwrap_err(),
+        Error::WrongKek
+    );
+    // New data keys use the active key while the previous one is still configured.
+    let (_, fresh) = both.generate_data_key(&alice).await.unwrap();
+    assert_eq!(fresh.kek_id, moved.kek_id);
+}
+
+/// A record is replaced only by one that opens to the same data key.
+#[tokio::test]
+async fn rewrap_refuses_a_replacement_that_does_not_read_back() {
+    let alice = context("https://pods.example/alice/");
+    let block = |byte: u8| {
+        let mut block = commitment(&alice).unwrap().to_vec();
+        block.extend_from_slice(&[byte; 32]);
+        BASE64URL.encode(block)
+    };
+    let answer = |value: String| {
+        let kid = format!("{KEY_URL}/v2");
+        let body = serde_json::json!({ "kid": kid, "value": value }).to_string();
+        (200, &*body.leak())
+    };
+    let service = Script::new(&[
+        answer(block(1)),
+        answer(BASE64URL.encode([9; 72])),
+        answer(block(2)),
+    ]);
+    let provider = scripted(service, Script::new(&[TOKEN]));
+    assert_eq!(
+        provider
+            .rewrap(&record(WrapAlgorithm::A256Kw, &[0; 72]), &alice)
+            .await,
+        Err(Error::AuthenticationFailed)
+    );
+}
+
+#[test]
+fn a_previous_key_url_is_validated() {
+    let mut options = AzureKeyVaultOptions::new(KEY_URL, WrapAlgorithm::A256Kw);
+    options.previous_key_url = Some(HSM_KEY.to_owned());
+    options.validate().unwrap();
+    options.previous_key_url = Some("http://sparq-lws.vault.azure.net/keys/old".to_owned());
+    assert_eq!(options.validate(), Err(Error::InvalidEndpoint));
 }

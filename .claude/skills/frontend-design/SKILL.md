@@ -22,8 +22,7 @@ is not "trim words"; it is to keep each frontend doing only its own job.
 > **Litmus test for any new frontend work:** *"Does this help someone DECIDE
 > (website) or DO (GUI)?"* If a change makes the website more of a workbench, or the
 > GUI more of a brochure, it is going the wrong way. The GUI must **never just wrap the
-> marketing site** (today `gui/` is a `src-tauri` scaffold whose `frontendDist` points at
-> `site/out` — that is a placeholder, not the design).
+> marketing site**. Both hosts render the workbench from `gui/app/`.
 
 Design records (read these for the full spec — this skill is the reusable *method*):
 `research/website-redesign.md` and `research/gui-design.md`.
@@ -170,7 +169,7 @@ The GUI is a **workbench shell**, not a route tree. Its model is an IDE, not a b
   **work area** = an IDE-style **tab strip** of open tools (default = Query editor), and a
   **bottom status bar** (measured last-run latency · row count · target · persistence
   backend). No Showcase/Benchmarks/About tabs.
-- **The 16 marketing surfaces become TOOLS, not pages.** Query · Graph view · SHACL ·
+- **The 16 marketing surfaces become TOOLS, not pages.** Query · Overview · Browse · Credentials · Graph view · SHACL ·
   Inference · Full-text · Vector · GeoSPARQL · Federation · ZK · MPC · Server — each is a
   verb the user *opens as a tab against the current store*, carrying a small honesty-tier
   dot — **not** a page that *describes* the feature.
@@ -192,11 +191,9 @@ The GUI is a **workbench shell**, not a route tree. Its model is an IDE, not a b
   `/benchmarks`, `/showcase` routes. A single **Help** item opens the website / GitHub in the
   system browser. *The app is the tool; the website is the explainer.*
 
-**Ground-truth caveat (do not repeat the false premise).** `gui/` today is a `src-tauri`
-scaffold with **no React frontend** and zero imports of `site/` components ("a scaffold, not
-a shipped app"). Building the GUI frontend that imports site components is **net-new work**,
-gated on its CI lane (`.github/workflows/gui.yml`) being green — it is *not* a move within an
-existing reuse path.
+**Credentials** lists imported RDF in any workspace. Its workspace type only picks
+the opening tab. Show the date state separately from proof and status information.
+Import uses offline JSON-LD contexts. Never imply that importing checks a signature.
 
 ---
 

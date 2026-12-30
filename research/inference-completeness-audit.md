@@ -146,6 +146,11 @@ premise→conclusion against the W3C OWL 2 Profiles REC §4.1 (profile grammar) 
 the OWL-RL row (78 pass + 13 divergence) is at the RL ceiling and the inference ratchet
 **HOLDS at 1967** (raising it would require faking a pass, forbidden):
 
+(December 2026: the OWL corpus pin moved from a 2016 web.archive.org capture to the
+W3C-hosted export of November 2009. That export adds one RL pass and one more divergence of
+the same kind, WebOnt-I5.26-010, whose conclusion is only the existence of an anonymous
+`owl:Restriction`. The row is now 79 pass + 14 divergences and the ratchet 1969.)
+
 | divergence(s) | needs | why non-RL |
 |---|---|---|
 | chain2trans1 | `?p a owl:TransitiveProperty` from a self-chain | a TBox-AXIOM conclusion; no RL/RDF rule has an axiom in its head (PR1 completeness is assertion-only) |
@@ -162,6 +167,14 @@ beyond-RL extension, NOT in-profile RL completeness, so per the bead's hard rule
 **remain documented divergences**. (If a complete-classification / beyond-RL surface is
 ever wanted, that is the EL/QL classifier territory — `sparq-reason-el`/`-ql` — not more
 RL rules.)
+
+**Answered since (December 2026).** That surface exists now:
+`sparq_reason_dl::check::DirectChecker::entailment` answers such questions under the OWL 2
+Direct Semantics. It says `Entailed` for 12 of the 13 conclusions, and `NotEntailed` when the
+axiom that carries the entailment is left out. The thirteenth, I5.5-005, only states that an
+anonymous union exists, which is no axiom, so the checker says `Unknown`. The test
+`conclusions_beyond_the_rl_rules_are_entailed` in `crates/sparq-reason-dl/tests/check.rs` pins
+this. The RL row keeps its divergences, because the RL materialiser does not change.
 
 **sq-pbz04.1.3 disposition pass (2026-07) [FABLE-5]:** an independent re-audit from the
 raw export premises/conclusions (all 13 extracted and checked term-by-term against the

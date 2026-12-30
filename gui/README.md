@@ -30,6 +30,21 @@ The desktop bundle is wired via `gui/src-tauri/tauri.conf.json` — `frontendDis
 and `beforeBuildCommand: cd ../app && npm run build:tauri`. **`frontendDist` is no longer
 `site/out`** (the core of `sq-ixc3.8`): the GUI never embeds the marketing site.
 
+Desktop releases set `SPARQ_REQUIRE_ALL_BUNDLES=1` for `build:tauri` so missing
+tool bundles fail the build. Local builds warn and omit missing tools by default.
+
+## Forms
+
+For the hosted web build, run `npm run build:wasm` and `npm run build:forms-wasm`
+in `js/` before `npm run build:web` in `gui/app/`. The browser loads the
+[forms bundle](../crates/sparq-forms-wasm/README.md) when it first derives a form.
+Use **Retry form** after a failed download. Derivation and edit review share one
+parsed N-Quads snapshot until the workspace changes.
+
+Desktop uses the Tauri `derive_form` and `review_form` commands (enable the
+`forms` feature in `gui/src-tauri`). Both hosts commit through the workbench's
+usual update path, which checks that the store epoch still matches the draft.
+
 ## Why Tauri 2
 
 The design weighed Tauri 2 vs egui/iced vs Electron/PWA and chose **Tauri 2** because it (1)
@@ -93,6 +108,29 @@ until it is stopped, another workspace is opened, or the page is closed. Every w
 one tick. Large updates are pushed in slices that let the browser work in between, and updates
 that arrive meanwhile wait their turn in order.
 
+## Credentials
+
+Open **Credentials** in any workspace, or choose **Credentials workspace** in the
+switcher to start there each time you open that workspace. All tools stay available.
+**Load sample credentials** adds two invented examples to the current store.
+
+Use **Import** to open, drop, paste or load a credential by URL. Choose JSON-LD
+when pasting JSON. The browser and desktop use the same [offline contexts](app/src/lib/contexts/)
+for credentials v1 and v2, DID v1, Data Integrity v1 and v2, and Multikey v1.
+Both hosts accept only those six context URLs. Fetching other contexts could
+tell a third party which credentials you hold.
+For an unknown URL, put the context in the document or use Turtle or N-Quads.
+
+The list merges the default and named graphs by credential node. Filters apply to
+the first 200 credentials. Dates are compared with the device clock, using UTC
+when a zone is absent. A proof or status entry only indicates what the data contains.
+The workbench does not check signatures, proofs, status lists or schemas. It refuses
+JWT and SD-JWT credentials without decoding them.
+
+Open a named credential in **Browse** or **Forms**, or choose **Query this credential**
+to put a SELECT in the Query editor without running it. Recover the previous editor
+text from **Recent queries**.
+
 ## The direct native engine link (desktop)
 
 `src-tauri/src/engine.rs` is the concrete proof of the design's embedding decision: a native
@@ -135,18 +173,46 @@ CONSTRUCT and DESCRIBE take the same path, also from the Graph view tool. **Stop
 once (`cancel_service_query`); a request already sent cannot be recalled, so the native run ends
 when it returns or times out and the late answer is dropped.
 
-For **usage control** (`sq-ixc3.15`), the **Policies (ODRL) tool** runs its whole round-trip in
-one native command (`odrl_preview`, behind the crate's opt-in `odrl` feature, pulling the
-research-track `sparq-policy` evaluator + `sparq-solid`'s read rewrite): author/validate a
-Turtle ODRL policy, evaluate a (party, action, target) request — decision + matched rules + unmet
-constraints — then run the SAME SPARQL query ungated AND per requester over the named graphs the
-**policy's own verdict** (`sparq_policy::decide`, one `read` request per graph) lets that requester
-read, through the same fail-closed view path as `PodStore::query_json_as`. Nothing is
-materialized, so the panes show what the policy says. Enforcement on a sparq v0.1.5 server can differ
-from the preview; the UI notes this beside the panes. A malformed policy grants **nothing** — deny-everything with
-the parser's verbatim reason — and an `odrl:prohibition` visibly flips a previously visible named
-graph to hidden in that requester's pane. The browser build labels the tool **native-only** (the ODRL stack is not
-in the wasm bundle) instead of pretending.
+**Policies (ODRL)** checks the Turtle policy as you type. It lists the rules, marks both
+sides of each certain or possible conflict and shows any refusal reason. Compare a second
+policy in both directions. An unknown answer means the evaluator could prove neither
+containment nor a counterexample. When either document declares a collection or uses
+`odrl:partOf`, a negative answer notes that membership evidence can change the decision.
+**Add rule** appends one statement and keeps your text.
+
+**Evaluate + preview** shows an explicit decision per requester, the ungated SELECT or ASK,
+and the same query over only the named graphs that requester may read. The default graph
+starts empty. Malformed policies and refused strategies grant no graphs. This preview does
+not enforce access. It uses the requester IRIs you enter. A server uses the authenticated
+identity and also applies its own access rules, so its answers can differ.
+The preview uses the collection memberships that the policy states. It grants nothing where the
+answer depends on whether a requester belongs to a party collection, or where the policy has
+rules for part of a graph. A prohibition on displaying, presenting, printing or playing a
+graph hides it as well. Desktop uses
+`odrl_preview` (feature `odrl`). The browser uses `sparq-policy-wasm` and a temporary
+store per requester. Both paths share [preview cases](fixtures/odrl-preview.json).
+
+**Lineage** runs CONSTRUCT or DESCRIBE on a snapshot of the workspace. Edit the list of
+input IRIs and optionally name an agent. The PROV-O graph and downloadable Turtle record
+name those inputs without attributing individual triples. The activity label gives the
+query form and its associated plan holds the query text. **Add to workspace** imports the
+derived triples into the graph named by the entity IRI and the record into the default graph.
+
+**Plan explorer → Federated plan** explains one SELECT basic graph pattern with FILTERs,
+ORDER BY and LIMIT. Edit the three-source example or add SPARQL, brTPF and TPF sources.
+Paste service descriptions and VoID as Turtle or N-Triples. **Read descriptors** alone
+fetches those two documents from a URL you enter, without credentials. Planning stays local.
+It shows kept and pruned sources, estimated rows and costs, and the requests and filter
+placement for each source. **No statistics** marks missing counts and any estimates that
+depend on them. It never executes the query.
+
+Build these tools' optional bundles from `js/` before building the GUI.
+
+```sh
+npm run build:policy-wasm
+npm run build:prov-wasm
+npm run build:fedclient-wasm
+```
 
 For **graph exploration**, the Graph view tool has two sides. *One query* draws a CONSTRUCT / DESCRIBE
 answer. *Lens* starts from a **graph lens** and opens it node by node: up to five SPARQL queries for the
@@ -172,6 +238,22 @@ The **file ingest library** is a shared zero-server multi-file upload harness fo
 **Entry points** — `pickFiles(opts)` opens a file picker using File System Access `showOpenFilePicker` where available, falling back to `<input type="file" multiple>` for browser parity (the floor); `collectDroppedFiles(dataTransfer)` extracts files from a drop event (must be called synchronously from the drop handler). Both return each `File` with its `FileSystemFileHandle`, or `null` where the browser has none. `pickTextFiles` and `readDroppedFiles` add the reading as text. All work in the static `/app` export with no server and no Tauri global.
 
 **UI layer** — `<Dropzone>` (standalone dashed panel + keyboard-accessible button), `<DropTarget>` (wraps children as a drop surface with a hover overlay), and `useFileDrop` (raw drag/drop wiring for custom affordances). All three consume the same `IngestResult` contract, so callers surface accepted and rejected files identically.
+
+## Completion in the SPARQL editor
+
+`WorkbenchSparqlEditor` offers variables of the query, prefixes, and the dataset's IRIs, found by
+IRI, local name or label. This works in Query, Plan, Graph view, the query builder, lens editors
+and the policy editor. The popup opens while a variable, prefixed name or IRI is being typed.
+Ctrl+Space or Alt+Down opens it to look up a term by the start of its label. Arrow keys
+choose, Enter or Tab inserts, Escape closes. Tab and Enter keep their editing meaning until an
+option is chosen. In forms, Tab moves to the next field when no option is chosen.
+
+`lib/sparql-completion.ts` decides what fits at the caret, `lib/dataset-terms.ts` keeps one
+completion index per state of the store, and the index itself is `TermCompletion` in the text wasm
+bundle, fetched by the first lookup. Both hosts use the same path, because both query the same
+in-tab store. The index covers the data as loaded: a term that occurs only in triples added by
+inference is not offered. Indexing runs on the page's own thread, so it is off above
+`MAX_INDEXED_QUADS`. Ctrl+Space and Alt+Down then say so.
 
 ## Reading an imported file again (`lib/local-files.ts`)
 
@@ -241,6 +323,26 @@ what runs. Three rules keep it honest:
 
 The draft is saved with the workspace (`Workspace.builderDraft`). The workspace record treats it as
 opaque text; its format and version belong to `app/src/lib/builder-draft.ts`.
+
+## GeoSPARQL and vector search
+
+Both tools load their own wasm bundle on first use in the web and desktop builds.
+They read the workspace again after an edit. When no usable source is found,
+**Add sample data** appends examples to the workspace on request.
+
+- **GeoSPARQL** runs SELECT and ASK with `geof:` functions. Enable **Compute topology
+  properties** to evaluate relations such as `geo:sfWithin` from the geometries.
+  Select a row or a shape on the plain longitude and latitude grid to highlight both.
+  The grid fetches no map tiles. It lists the reasons it cannot draw a geometry.
+- **Vector** runs an exact cosine scan. Choose **Label spelling** to hash labels.
+  This compares spelling, not meaning. Alternatively, load a JSON object keyed by
+  IRI or select a predicate containing comma-separated numbers or JSON arrays.
+  Choose a seed and `k`, then select a neighbour to use it as the next seed.
+  **Advanced SPARQL** supports `vec:nearest` and `vec:search`.
+
+Build the [GeoSPARQL](../crates/sparq-geo-wasm/README.md) and
+[vector](../crates/sparq-vectors-wasm/README.md) bundles with `npm run build:geo-wasm`
+and `npm run build:vectors-wasm` in `js/` before building the app.
 
 ## Shared TS client
 

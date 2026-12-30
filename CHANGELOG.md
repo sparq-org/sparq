@@ -7,7 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
 ### Added
+
+- **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
+  `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
+  EL property chain restrictions. It reports violations with source triple indices,
+  including the first missing range per chain. Profiles share bounded messages and
+  group repeated findings per axiom. Exhausting the EL range budget leaves membership
+  undecided unless a violation is known. The RDF mapping accepts OWL 1 data range
+  enumerations and distinguishes ontology property targets from ontology headers.
+  Both W3C profile tag directions use this check.
+  ALCH reasoner routing is unchanged.
+- **Indexed GeoSPARQL joins** use an installed spatial provider for common-point
+  relations and bounded metric distances between disconnected groups. The provider
+  bounds its tree walk by the target layer size. If the provider declines after
+  evaluation, the join reuses the groups it already scanned. Mandatory
+  filters can prune rows as soon as their variables are bound. The exact
+  spatial predicate checks surviving candidates, including pairs with
+  unindexed values.
+  `GeoIndex::build_with_predicates` lets layers keep their own serialization
+  predicates. Existing providers can decline the new operation by default (#2756).
+
+- **OWL 2 QL query rewriting** is available in workspace builds of `sparq-cli` with
+  `--features ql`. Use `query <file> <format> --reason ql '<sparql>'` for conjunctive
+  SELECT and ASK queries, including unions. The CLI checks consistency and runs the
+  rewriting over the asserted graph. Rust callers can use `rewrite_with_data` and
+  `DataFacts` to prune impossible or redundant disjuncts and inspect the counts.
+  QL requires another atom on each `owl:Thing` subject in its branch, ignores annotation-only
+  domain, range and subproperty axioms, and skips axioms using ambiguous restrictions.
+  A declared object or datatype subproperty of an annotation-only property now
+  counts as a skipped axiom and triggers the CLI note.
+  Rewriting stops at 100,000 distinct CQs per query. Indexed consistency checks apply
+  that limit separately to each violation query.
 
 - **sparq-server:** a CONSTRUCT or DESCRIBE result and a Graph Store read follow the
   `profile` of an `Accept: application/ld+json` range (`expanded`, `flattened`,
@@ -23,19 +56,111 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `serializeFramed` writes framed JSON-LD.
 - **sparq-jsonld:** `to_rdf::to_rdf_sink` hands each quad to a caller's `RdfSink`, and
   `rdf_text::TripleTermNesting` checks a document that arrives in chunks.
+- **sparq-fedclient:** `Select::stream` runs a planned SELECT over several endpoints. It
+  sends one query for each request group, pushes solutions as `VALUES` blocks where the
+  planner picks a bind join, and streams the joined solutions. The `federate` example adds
+  discovery, source selection and `sparq-engine` for the rest of the query (#3049).
 - **sparq-reason (N3):** a rule premise's own `@forAll` is supported in more places. Its
   atoms can be proved by separately quantified statements, its predicate can be a
   variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude
   none of the premise's predicates. The refusals that remain (builtin operands, quoted
   values, scoped clauses, blank constants) are unchanged. (#6882)
+- **sparq-core:** `Graph::load_jsonld_with_loader` loads JSON-LD whose contexts
+  are given by URL, from a caller's `DocumentLoader`.
+- **sparq-jsonld:** `JsonLdError::limit_message` names the processor limit that a document
+  passed.
+- **sparq-jsonld:** `to_rdf::to_rdf_sink_str` hands the quads of a document to an
+  `RdfSink` from its text, one item at a time of
+  a top-level array or of a `@graph` that has only a `@context` before it, and
+  `ToRdfLimits::for_input_len` gives limits that grow with the document. The new
+  `ToRdfLimits::max_memory` bounds what an item of the document and its expansion take.
+  A definition now counts four units of `max_context_work`, whose default is higher.
+  A sink that keeps each term once sets `RdfSink::INTERNS`, so that `max_bytes` does not count
+  the terms of every quad, and `RdfSink::stopped` ends a conversion early. A
+  conversion applies a context that many nodes share only once.
 
 - **Python:** the `%%sparq` notebook magic queries a graph in the notebook or a SPARQL
   endpoint, and `Term.n3()` returns a term in N-Triples syntax.
 
 ### Changed
 
+- **sparq-engine, sparq-server, sparq-mcp:** the triples of a `CONSTRUCT` or `DESCRIBE`
+  now count against the row and byte limits. `--max-results`, `--max-query-rows` and
+  `--max-query-bytes` can therefore refuse a graph result that passed before.
+
+- **sparq-solid:** an `.acr` in which a literal, such as an IRI in quotes, stands for an access
+  control, a policy, a matcher or a resource is refused, like the other terms the ACP view does
+  not evaluate.
+
+- **sparq-policy:** parsing refuses an ODRL policy it cannot hold as written: a rule without
+  an `odrl:action` (unless it states only its class), an `odrl:` property that ODRL does not
+  define for the policy, rule, duty or constraint it is on, a rule that no policy links to,
+  a constraint that is several kinds at once, a prohibition with several actions, targets
+  or assignees or one that no request can match, a duty with several actions, an action,
+  target, assignee or constraint stated for the whole policy, and an inherited policy that is
+  not in the document. State these on each rule.
+
+- **Workspace Rust callers** now use `p256` 0.14. The JOSE, SAML and SSI helpers
+  in `sparq-lws-authn` and its suites use `p256::PublicKey`. The ECDSA helpers in
+  `sparq-vc` and `sparq-zk-answers` use `p256::ecdsa::VerifyingKey` and
+  `p256::ecdsa::SigningKey` respectively. These crates are unpublished. Existing
+  keys, signatures and proofs keep their byte formats.
+  `sparq_lws_authn::jose::sign_es256` takes a `p256::ecdsa::SigningKey` and
+  produces the same deterministic signature as `EcKey::sign`.
+- **sparq-reason** now shares one id-level rules kernel across the opt-in
+  `compiled-rules`, `datalog` and `rif-core` features. RIF-Core evaluates ordinary
+  rules directly and reuses N3's fast path for transitive rules. Newly derived
+  facts can bind a function output for a value check, as in exported N3. IRIs
+  beginning with `=` pass through the N3 parser. Datalog `NOT` groups stop at
+  the first match for each distinct outer key. The public APIs and compiled N3
+  limits are unchanged.
+- **zk/sparql-evaluator:** the RISC Zero SDK moves to 3.2.0, with `risc0-build` 3.0.8 and the
+  matching circuit crates. Some of the versions used before are yanked from crates.io. The guest images
+  have new identities, the backend identifiers of the zkVM methods name 3.2.0, and `r0vm` 3.2.0 is
+  required. Receipts made with an earlier version no longer verify and have to be made again.
+- **Solid server and credentials:** `sparq-lws-core`, the `vc-api` feature of `sparq-vc` and the
+  `vc-bridge` feature of `sparq-zk` convert JSON-LD to RDF with `sparq-jsonld`, like every `Graph`
+  loader, instead of `oxjsonld`. Documents give the same RDF as before, except where that parser
+  departed from JSON-LD 1.1.
+  - **Signatures:** the RDF of some numbers changes, so a signature that sparq made over one no
+    longer verifies, while one made as the specification says now does. A number that is not whole,
+    is 10^21 or more or is typed `xsd:double` is now rounded to a 64-bit float and written with up to
+    15 digits after the point, as JSON-LD requires. That changes some short ones too: `8.2` becomes
+    `8.199999999999999E0`. Whole numbers from 10^20 up to 10^21 are written out in full, as an
+    `xsd:integer` unless they have another type. The members of a JSON literal are sorted by UTF-16
+    code units, which matters only for keys with characters above U+FFFF next to others from U+E000.
+    Issue such credentials again.
+  - **Solid access control: check stored access documents in JSON-LD before you upgrade**, and
+    the group documents that they name. An ACL that is refused now grants nothing, its owner's access
+    included, and a group document that is refused has no members. One that JSON-LD 1.1 reads
+    differently can grant more or less than before. In particular, `acl:origin` is no longer
+    `http://www.w3.org/ns/auth/acl#origin` when the context defines `acl` as an object without
+    `"@prefix": true`, and a rule without that property applies to every origin.
+  - **Solid documents, now refused:** an object with the same key twice, a node with two different
+    `@index` values, a term that maps to no IRI, a number too large for a 64-bit float, an
+    `@included` value that is not a node, a relative `@vocab` without a base, a `null` context after
+    a protected one, and some `@reverse` values. The nesting limit is about 125 levels instead of 128.
+  - **Solid documents, now read differently:** compact IRIs whose prefix is a term that is no prefix,
+    `.` and `..` segments in an `@base` or after `//`, `@type` maps with relative keys or scoped
+    contexts, an `@id` that is a term mapped to `null` or looks like a keyword, statements below a key
+    that maps to no IRI, and the numbers above. An invalid `@base` no
+    longer refuses the document, and an invalid blank node label no longer drops its statements.
+  - Reading a stored JSON-LD document in another format can list its statements in another order.
+- **sparq-jsonld:** the number `-0.0` typed as `xsd:double` becomes `0.0E0`, as the specification says.
+  `untrusted::check_unique_keys` refuses a JSON text with a repeated key, and `quads::to_quads`
+  (feature `oxrdf`, off by default) converts a document to `oxrdf` quads.
+- **sparq-server:** paused clients no longer keep superseded store generations in memory
+  indefinitely while the store is being written. Materialised results release their generation
+  before sending. A streamed JSON SELECT buffers a bounded remainder; if a larger one's client
+  accepts no bytes for `ServerConfig::stale_stream_timeout` (`--stale-stream-timeout`,
+  `SPARQ_STALE_STREAM_TIMEOUT`, default 60 seconds, `0` = off), it needs one of
+  `ServerConfig::max_stale_streams` permits (`--max-stale-streams`, `SPARQ_MAX_STALE_STREAMS`,
+  default 4) or is truncated with reason `snapshot-pressure`. A client that keeps accepting
+  bytes is not cut off by this, however slow.
+
 - **sparq-cli, sparq-server:** default builds read RDF/XML files. The streaming and external
   loaders of `sparq-core` read it too, where they took such a file for N-Triples.
+- **sparq-cli:** `--shapes` reads files named `.rdf` and `.owl` as RDF/XML.
 - **sparq-cli:** `dump` exits 2 for an unknown option, and for one without an
   effect on the chosen format. It ignored them.
 - **sparq-reason:** `MaterializedN3Graph` maintains stratified `log:notIncludes`
@@ -44,12 +169,182 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   maintained by delete-and-rederive, and recomputed only when a change takes out a
   large share of their facts. A rule that reads an unbound builtin input now runs in
   fallback mode. (#2895)
+- **JSON-LD loading (minor release):** every loader now uses sparq's own JSON-LD 1.1
+  processor: `Graph::load_str`, `load_file`, `load_dataset`, `load_reader`, `load_metered` and their variants with a base, and with them the CLI, the server, Python, MCP and wasm.
+  Valid documents that lost or misread statements, such as node objects in `@type`
+  maps, now load in full. Documents that are invalid JSON-LD and used to load can now
+  fail, for example those with an invalid term definition or conflicting indexes. So do
+  those nested about 128 or more levels deep, where a chain of term definitions that
+  each need the next counts as nesting, and those with a number beyond the range of a
+  double. A document reaches a work limit if its contexts or base IRI expand it to far
+  more text than it has, or if a large context, or the scoped contexts of its terms, apply
+  in very many different ways, and a large document one of memory if it is little else
+  than tiny values or named graphs. Error messages differ.
+  Also different: the last of two equal keys in a JSON object counts; an integer below
+  10^21 is an `xsd:integer` in any notation; an `xsd:double` keeps 15 fraction digits;
+  a term is a prefix only if its definition is simple and ends in a delimiter, or has
+  `@prefix`; and named graphs come in the order of the document.
+  Contexts with a keyword-like term, an `@import` that the caller's `DocumentLoader`
+  loads, and a list directly in a graph container are valid again. `sparq-core` no
+  longer depends on `oxjsonld`.
+
+- **sparq-solid:** on a directory-backed store, a request with several operations can
+  include a `DELETE`/`INSERT … WHERE` with a variable `GRAPH` target. It commits as one
+  journal frame, so a crash leaves all of it or none. It is still refused, before
+  anything is written, when the default graph is in memory over directory-backed named
+  graphs, or when the request drops a graph name the dataset stores more than once.
+
+- **sparq-core / sparq-engine:** while a committed journal frame is not fully applied,
+  `Graph::check_writable`, `commit_txn_ops` and the update entry points return an error
+  until the store is reopened, which recovers the frame. A caller that commits a frame
+  itself must call `finish_txn` before the next commit or update.
+
+- **sparq-core:** a journaled commit that creates named graphs is refused before it is
+  written when the store has almost no graph slot ids left; `save` renumbers them.
+
+- **sparq-solid:** `PodStore::new` over a directory-backed store that must be reopened
+  first keeps that store and refuses every request, instead of serving an in-memory fork.
 
 - **Python:** `repr()` of a triple term is now `Term(<<( s p o )>>)` instead of the bare
   `Term(s p o)`, and carriage returns in literals are escaped.
 
+- **sparq-wasm, @sparq-org/sparq:** `Store.parseShaclCompact` uses the strict parser of
+  `sparq-shaclc`, which is generated from a grammar. It also reads the RDF 1.2 additions
+  (triple terms, `@en--ltr`, `TripleTerm`, `reifierShape`) and predeclares `owl:`. Names
+  that the grammar does not allow, such as `ex:-a` or `ex:%2`, are now errors, and so is a
+  `base` that is not an absolute IRI. Blank nodes are labelled `b0`, `b1`, … in every result,
+  so the text of two results can no longer be joined into one document. A minimum count below
+  zero, or a zero written `+0` or `00`, states no `sh:minCount`. The point directly after an
+  integer ends the constraint and is no longer read as part of a decimal. An ill-formed language tag
+  such as `@e` is an error, where it used to give Turtle that could not be loaded. Error
+  messages differ and still name the line. (#3709)
+
+### Deprecated
+
+- **sparq-shacl:** `parse_scs` and `parse_scs_to_graph` (`scs::parse`,
+  `scs::parse_to_graph`; feature `scs`). Use `parse_strict` of `sparq-shaclc` and
+  `graph_from_triples`. They stay for one more release. (#3709)
+
 ### Fixed
 
+- **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
+  keys. Before, a limit was checked only after the whole group had been expanded, so a
+  short query over one very common value could use far more memory than its limit allows.
+
+- **sparq-engine:** a deadline or a cancelled query now also stops the loops of `FILTER`,
+  `BIND`, `ORDER BY` keys, aggregates, `VALUES`, `MINUS`, `OPTIONAL` conditions, update
+  templates and result writing.
+
+- **sparq-geo:** set operations and buffers of polygons whose sides nearly coincide and
+  cross each other are an ordinary error instead of running without an end.
+
+- **sparq-core, sparq-cli, sparq-wasm:** Turtle, TriG, N-Triples and N-Quads with triple
+  terms nested more than 128 deep are an ordinary error from every loader. Before, some
+  loaders overflowed the stack, which ended the process or broke the WebAssembly instance.
+
+- **sparq-solid, sparq-mcp:** a long variable name in a query no longer makes the rewritten
+  query many times larger.
+
+- **sparq-engine:** a deadline or a cancelled query also stops expressions with very many
+  operands, such as `IN` with a long list, patterns that are built for each row, and results
+  with thousands of columns.
+
+- **sparq-jsonld, sparq-server:** a deadline or a cancelled query also stops the writing of a
+  graph result as JSON-LD, with or without a context or a frame.
+
+- **sparq-engine, sparq-reason:** a query, update or rule set with a very long base IRI no longer
+  keeps room for the base in every relative IRI.
+
+- **sparq-engine:** the rows of all graphs that `GRAPH ?g` visits count together against the row
+  and byte limits, also when a `FILTER` selects the graphs by a prefix. `SERVICE` answers whose
+  variables differ between blocks of bindings are matched by name, and only the variables of the
+  pattern are kept.
+
+- **sparq-lws-core:** on the Solid surface, `DELETE` removes the access rules of a document or
+  container together with it, so they no longer apply to a resource created later at the same
+  name. With trash enabled they are kept, inactive, and come back with a restore. Rules left by
+  earlier deletes stay: the Solid skill has a query that lists them. Deleting the storage root
+  answers `405`. An application with its own `Store` or `SparqlClient` must implement
+  `delete_with_rules`.
+
+- **sparq-core, sparq-cli, sparq-py, sparq-wasm, sparq-mcp:** Turtle and TriG that use names of
+  more than 256 bytes, or reifiers and annotations, so often that their text would be far larger
+  than the document are an ordinary error when loaded from memory or a stream of chunks.
+
+- **sparq-jsonld:** a later context can no longer give a protected term another meaning by a
+  reverse property, or remove it with an `@id` or `@reverse` that looks like a keyword.
+
+- **sparq-forms, sparq-mcp:** a derived form has a limited number of parts and amount of text, and stops at the
+  deadline of the query limits around it. A form that hits a limit says so in its validation.
+  `describe_form` and `validate` run under the limits of the server.
+
+- **sparq-shacl, sparq-server:** a list that many shapes share is read a limited number of
+  times, and so are long texts, SPARQL queries and prefix declarations; a constraint past the limit
+  is recorded as ill-formed, and the report then never conforms (`POST /shacl/validate` answers 413, the MCP tool with an error). Long messages, paths and values in results count against a byte limit. `POST /shacl/validate` runs
+  under the time, row and byte limits of a query.
+
+- **sparq-engine:** a deadline or a cancelled query also stops `DISTINCT`, property path and
+  counting scans that read many rows and find few values. The limits also apply while a chain of
+  property paths is joined through a node with very many edges.
+
+- **sparq-engine, sparq-server:** one computed string has at most 64 MiB, and all that are in use at
+  one time at most 1 GiB. A byte limit (`--max-query-bytes`) replaces both. Before, a short query with
+  nested `REPLACE`, `CONCAT` or `GROUP_CONCAT` could use all memory. The copies that the templates of an
+  update make count too, and against its row and byte limits. Functions over long strings stop at the
+  query's deadline; only one single search inside one string still runs to its end.
+
+- **sparq-lws-core:** a query on the Solid surface holds back writes for at most half a second
+  by default, as in the LWS mode, and is then answered with `503` and `Retry-After`.
+  `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` changes the limit.
+
+- **sparq-solid:** a very long list of triple patterns in a pod query is answered instead of
+  overflowing the stack.
+
+- **sparq-solid (`trust-graph`):** a credential admitted for one resource grants access to that
+  resource only, from its issue time on.
+
+- **sparq-shacl (`sparql-rl`):** a rule set whose long declarations would be read again for very many IRIs or expressions is
+  refused with a limit error.
+
+- **Desktop app:** the preview of the Policy tool refuses `SERVICE`, so a pasted query cannot send data to another server.
+
+- **sparq-policy:** a request that says nothing about party collections leaves membership in a collection the policy declares
+  undecided: a prohibition on that collection applies, and a permission for it does not. `Request::with_party_memberships` with
+  no pairs says that the requester is in none. A node of class `odrl:Duty` linked as a rule is refused.
+
+- **sparq-engine:** `MIN` and `MAX` over very long values stop at the query's deadline.
+
+- **sparq-lws-core (`odrl-authz`):** an attached policy that prohibits reading a document also closes its old versions and its
+  trashed copy.
+
+- **sparq-zk-answers:** a sorted range opening that fixes or bounds the object now returns `Rejection::IndexedRangeObjectKeys`
+  before compilation, because its circuit can be too large to prove reliably (#7995).
+
+- **sparq-reason (N3):** `log:notEqualTo` no longer holds between a universal variable of
+  the document and a term that one of its values equals. A rule filtered by it could
+  conclude a universal statement that also covered the excluded value. Such a filter is
+  undecided, and no `log:notIncludes`, `log:forAllIn` or `log:collectAllIn` holds because
+  of it. (#7733)
+- **sparq-core:** saving or building a store over an earlier one removes its write-ahead
+  logs, so the next open does not replay old records over the new data.
+
+- **sparq-reason-ql** now returns answers that require two projected variables to
+  agree or a projected variable to equal a constant. Branch filters and VALUES see
+  the restored bindings. SELECT counts each projected tuple once. Inverse and range
+  rewrites preserve the RDF subject restriction on literals.
+- **sparq-server, sparq-cli:** XML and TSV results keep the base direction of a literal
+  (`its:dir` and `@en--rtl`). They dropped it.
+
+- **sparq-solid** keeps the full readable union as the default graph when a query
+  opts in alongside other dataset clauses. `FROM NAMED` limits only `GRAPH`
+  patterns. Even `GRAPH <g> { }` requires read access to `g` with the opt-in.
+  The union is visible to `EXISTS` in `BIND`, `ORDER BY` and aggregates, except
+  when its pattern has a blank node or a path sequence, which is a parse error.
+  With multiple variable `GRAPH` patterns the opt-in rewrite rejects more than
+  65,536 entries or 4 MiB of names across their filters, counting each distinct
+  `FROM NAMED` name once per pattern. The union IRI is still ignored in
+  `FROM NAMED`. With `legacy-union-default-graph`,
+  `PodStore` leaves the IRI uninterpreted.
 - **JSON-LD output:** the base direction of a literal is written, as `@direction`.
   Compaction no longer drops a direction that a `@language` container cannot hold, or
   writes a relative IRI that resolves to another IRI. `rdfDirection` no longer converts a
@@ -74,6 +369,140 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   statement. List cells that are used elsewhere, or that also name a graph, are written
   as nodes. The compacted
   `@context` declares only the prefixes that a JSON-LD processor resolves as written.
+
+- **sparq-server:** with the `brtpf` feature, a binding can hold a literal that contains
+  spaces, and the page links of a `GET /tpf` response keep its `values` parameter. Before,
+  the first was refused and every page after the first was unrestricted.
+
+- **sparq-fedclient:** a brTPF binding restricts the position its variable has in the
+  pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
+  once. `encode_bindings_text` takes the pattern as its first argument.
+
+### Merged changes
+
+- **BREAKING** feat(jsonld): read JSON\-LD in the Solid server and credential code with sparq\-jsonld \(\#7889\) (#7889)
+- **BREAKING** feat(core): load JSON\-LD with sparq's own processor (#7827)
+- **BREAKING** feat(vc): check method, purpose, period and issuer when verifying credentials (#7746)
+- fix(engine): count long text against the deadline, and update templates
+- fix(lws\-core): apply an attached policy to old versions and trashed documents
+- fix(engine): stop MIN and MAX over long values at the query's deadline
+- fix(gui): refuse SERVICE requests in the policy preview
+- fix(policy): apply a group's prohibition when memberships are not stated
+- fix(engine): bound the strings a query computes
+- fix(shacl): count how often a rule set's declarations are read
+- fix(engine): stop long distinct and path scans at the query's deadline
+- fix(policy): refuse an ODRL policy that can only be read in part
+- fix(solid): refuse an access control resource that links its parts by a literal
+- fix(solid): bound how long a query holds writes in the Solid mode by default
+- fix(shacl): read a list that many shapes share a limited number of times
+- fix(forms): limit the time and size of a derived form
+- fix(jsonld): let no later context change a protected term
+- fix(core): refuse long names and reified triples that repeat too much text
+- fix(engine): count the rows of all graphs together under GRAPH ?g
+- fix(parser): do not keep room for a long base IRI in every resolved IRI
+- fix(server): stop JSON\-LD output at the query's time limit
+- fix(solid): keep the added graph variables short
+- fix(engine): count rows by the size of their expression and width
+- fix(lws\-core): delete access rules together with their resource
+- fix(core): refuse deeply nested triple terms in every loader
+- fix(engine): share one row count across the folds of a parallel join
+- fix(core): keep the Turtle statement scan linear in long literal lists
+- feat(solid): bound trust grants to the admitted target and period
+- fix(geo): limit the splitting of nearly coincident segments
+- fix(engine): apply query limits inside row loops and graph output
+- fix(engine): check row and byte limits before a join expands a key group
+- feat(gui): policy comparison, lineage and federated planning tools (#7935)
+- perf(wasm): leave spatial joins out of the browser bundle (#7930)
+- feat(lws): run a server as a read replica of another (#7932)
+- feat(wasm): parse SHACL Compact Syntax with sparq\-shaclc (#7931)
+- perf(engine): send the first solutions of a large join while it runs (#7922)
+- feat(reason\-dl): check OWL 2 EL, QL and RL membership on the full model (#7934)
+- feat(gui): Credentials tool and workspace type (#7892)
+- feat(core): keep the write journal readable by a follower (#7912)
+- feat(kb): cover the whole repository in the project knowledge graph (#7925)
+- perf(core): store dictionary terms in 16\-byte slots (#7924)
+- perf(engine): join two sets of geometries through the spatial index (#7876)
+- perf(wasm): leave canonical answers out of the browser bundle (#7914)
+- fix(solid): honour an explicit union request with the legacy union feature (#7911)
+- fix(lws): leave native\-only lifecycle state out of the wasm build (#7920)
+- perf(core): answer the exact\-number questions while loading (#7808)
+- feat: vector search and GeoSPARQL in the browser and the app (#7907)
+- feat(canon): limit the depth of nested triple terms before parsing (#7901)
+- feat(lws): delay the deletion of replaced bodies (#7913)
+- perf(engine): join property paths from their bound ends (#7895)
+- perf(storage): open named\-graph slots on first access (#7562)
+- fix(reason): leave N3 filters on an uninstantiated universal undecided (#7904)
+- feat(solid): stored trust policy, ODRL rule provenance and party collections (#7741)
+- perf(solid): run a session's query as algebra instead of printed text (#7875)
+- fix(solid): journal multi\-operation updates with variable graphs (#7520)
+- feat(mpc): optional checked mode for the three\-party engine (#7881)
+- perf(engine): evaluate computed sort keys and aggregate arguments directly (#7863)
+- feat(zk\-exact): post\-quantum exact method \(Spartan \+ WHIR, ML\-DSA registry issuers\) \(\#7680\) (#7680)
+- perf(engine): run value joins under row caps and query budgets (#7824)
+- feat(engine): canonical answers for query evaluation (#7843)
+- feat(forms): check, repair and commit form edits, for people and agents (#7856)
+- fix(server): bound the completion workers that outlive their requests \(\#7846\) (#7846)
+- feat(release): a version PR that keeps itself current, and daily releases of what changed (#7853)
+- fix: updates resolve IRI\(\) against each operation's base, and five related corrections (#7825)
+- feat(site): evaluate ODRL policies live in the browser (#7748)
+- feat(shaclc): specify the extended SHACL Compact Syntax and correct the parsers (#7849)
+- perf(engine): keep fast plans under limits and pending changes (#7762)
+- feat(reason\-ql): complete certain answers and add query \-\-reason ql (#7834)
+- feat(zkrdf): add the compact matches method and faster curve arithmetic (#7698)
+- feat(e2ee): signed commit history, opaque broker and sync client for encrypted RDF repositories (#7795)
+- perf(core): sync a staged base once, remove the old one in the background and keep storage directories owner\-only (#7696)
+- perf(engine): evaluate string functions on stored text (#7770)
+- feat(solid): ODRL rules on part of a graph, for queries and updates (#7759)
+- fix(brtpf): one bindings grammar for the server and the federation client (#7803)
+- feat(zk): exact SPARQL answers over credentials with Groth16 \(sparq\-zk\-exact\) (#7571)
+- fix(js): let the full bundle through its package checks (#7839)
+- feat(text): complete IRIs and labels in the editor and over HTTP (#7838)
+- fix(server): keep a literal's base direction in XML and TSV results (#7837)
+- feat(site): run the federation planner live in the tab (#7831)
+- fix(reason\-dl): bound how far shared class expressions expand (#7832)
+- fix(geo): exact polygon overlays and single\-part results (#7458)
+- perf(jsonld): process a new frame's context once, in linear time (#7710)
+- feat(lws): rotate keys, look up blob references in one step and test encrypted storage end to end (#7556)
+- feat(specs): Solid vector search and MCP for Solid drafts, and the full union default graph (#7823)
+- feat(server): stop paused readers holding superseded store generations (#7721)
+- fix(jsonld): JSON\-LD output that every processor reads back unchanged (#7817)
+- feat(python): %%sparq notebook magic, graph\-explorer recipes (#7813)
+- feat(gui): Overview, Browse, query builder, graph lenses and background streams (#7815)
+- feat(solid): re\-derive only the origins an access\-control write affects (#7764)
+- feat(site): replay CLI and Python sessions, fix the nightly sweep (#7738)
+- fix(update): prologues before later operations, and no data loss in MOVE and COPY (#7810)
+- feat(trust,ci): let a preference forbid an assumption, and make the mutation sweep finish (#7744)
+- feat(jsonld): JSON\-LD forms on every surface, RDF\/XML by default, streaming wasm loads (#7697)
+- fix(lws): bound Solid query evaluation and make conditional writes atomic (#7737)
+- fix(engine): keep every variable of a GRAPH ?g pattern (#7751)
+- fix(lws): share one control\-document name rule on every create (#7714)
+- feat(mpc): DISTINCT and paths on shares only, noise without a dealer, and text search (#7806)
+- perf(reason\-dl): count at\-most successors and check for OWL 2 DL input (#7749)
+- feat(vectors): optional keyed tag over a whole \.spqv file (#7711)
+- feat(lws): drain writes before handing over the index lock (#7548)
+- fix(shacl): repair the build after two merges (#7805)
+- feat(shacl): query SHACL validation results through SERVICE (#7735)
+- feat(shacl): check constraint component parameters (#7755)
+- feat(n3): quantified premises in more places and incremental negation (#7796)
+- perf(engine): sort ORDER BY rows on integer keys (#7757)
+- fix(core): make the dictionary validator proofs finish (#7786)
+- feat(mpc): joins, comparisons and a three\-party engine without a dealer (#7752)
+- feat: rule costs, facets and ranked completion in the CLI, server and MCP (#7723)
+- feat(server): opt\-in slow\-query log with plans (#7720)
+- fix(engine): round a cast to xsd\:float once (#7724)
+- perf(engine): push down spatial relations in both operand orders (#7722)
+- fix(ci): repair the scheduled lanes that are red on main (#7685)
+- perf(engine): evaluate EXISTS filters for all solutions together (#7695)
+
+### Package plan
+
+- `@sparq-org/eyereasoner-compat` — ship v0.2.0
+- `@sparq-org/solid-server` — ship v0.2.0
+- `@sparq-org/sparq` — ship v0.2.0
+- `ghcr.io/sparq-org/sparq-server` — ship v0.2.0
+- `sparq-rdf` — ship v0.2.0
+
+The CLI and desktop archives follow the tag. See the [release notes](https://github.com/sparq-org/sparq/releases/tag/v0.2.0) for verified registry versions.
 
 ## [0.1.10] - 2026-12-28
 
@@ -2390,7 +2819,8 @@ reproduce):
   single-pattern/FILTER comparisons short-circuit via index range-counting and are excluded
   from the claims above.
 
-[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.10...HEAD
+[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/sparq-org/sparq/compare/v0.1.10...v0.2.0
 [0.1.10]: https://github.com/sparq-org/sparq/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/sparq-org/sparq/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/sparq-org/sparq/compare/v0.1.7...v0.1.8

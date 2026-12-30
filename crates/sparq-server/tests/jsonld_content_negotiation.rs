@@ -339,7 +339,6 @@ async fn gsp_put_over_deep_jsonld_is_400_and_the_server_keeps_serving() {
     let objects = |depth: usize| {
         format!("{}1{}", r#"{"http://ex/p":"#.repeat(depth), "}".repeat(depth))
     };
-    // Arrays reach the parser's own 65,536-level limit within the body size limit.
     let arrays = |depth: usize| format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
     let bodies = [(900, objects(900)), (1_000, objects(1_000)), (10_000, objects(10_000))]
         .into_iter()
@@ -359,7 +358,7 @@ async fn gsp_put_over_deep_jsonld_is_400_and_the_server_keeps_serving() {
             .unwrap();
         assert_eq!(put.status(), 400, "GSP PUT of size {depth}");
         let error = put.text().await.unwrap();
-        assert!(error.contains("nest too deeply") || error.contains("chain more than"), "{error}");
+        assert!(error.contains("too deeply"), "{error}");
     }
     let ask = client()
         .get(format!("{base}/sparql"))

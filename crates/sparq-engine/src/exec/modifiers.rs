@@ -21,7 +21,15 @@ pub(super) fn project_bindings(mut b: Bindings, vars: &[Variable]) -> Bindings {
     #[cfg(not(feature = "parallel"))]
     let projected = false;
     if !projected {
-        project_block(&mut b.rows, &cols, recycle);
+        const BLOCK: usize = 256;
+        for block in b.rows.chunks_mut(BLOCK) {
+            if budget::stop_after(block.len() * cols.len() / 32) {
+                // The query ends with an error, and rows of two widths must not get any further.
+                b.retain_rows(|_| false);
+                break;
+            }
+            project_block(block, &cols, recycle);
+        }
     }
     b.sorted_by = b.sorted_by.filter(|sv| vars.contains(sv));
     b.vars = vars.to_vec();
@@ -81,7 +89,16 @@ fn project_block(rows: &mut [Row], cols: &[Option<usize>], recycle: bool) {
 /// matches. Keep every shared key in its original order on both sides.
 /// Projection preserves row counts, including duplicate keys.
 #[cfg(feature = "dp-planner")]
+#[cfg(test)]
 pub(super) fn join_projected(left: Bindings, right: Bindings, vars: &[Variable]) -> Bindings {
+    join_projected_to(left, right, vars, None)
+}
+
+#[cfg(feature = "dp-planner")]
+pub(super) fn join_projected_to(
+    left: Bindings, right: Bindings, vars: &[Variable], sink: Option<&mut JoinSink>,
+) -> Bindings {
+    let join_bindings = |l, r| join_bindings_to(l, r, sink);
     let shared = left.vars.iter().filter(|v| right.vars.contains(v)).count();
     // Shared columns appear only once in the combined row.
     let limit = Row::new().inline_size() + shared;
@@ -134,7 +151,8 @@ pub(super) fn distinct_bindings(b: &mut Bindings) {
         return;
     }
     let mut seen = WorkSet::new();
-    b.retain_rows(|r| seen.insert(r.clone()));
+    let cost = budget::rows_for(b.vars.len());
+    b.retain_rows(|r| !budget::stop_after(cost) && seen.insert(r.clone()));
 }
 
 pub(super) fn slice_bindings(b: &mut Bindings, start: usize, length: Option<usize>) {
@@ -442,7 +460,7 @@ pub(super) fn cmp_sort_num(graph: &Graph, fa: f64, ia: Id, fb: f64, ib: Id) -> O
 /// f64's finite range collapsed onto ±INF) bounds every finite exact value directly.
 /// sq-wjl8i
 #[cold]
-pub(super) fn cmp_exact_lex_f64(lex: &str, f: f64) -> Ordering {
+pub(crate) fn cmp_exact_lex_f64(lex: &str, f: f64) -> Ordering {
     if f == f64::INFINITY {
         return Ordering::Less;
     }
@@ -683,6 +701,7 @@ pub(super) fn try_string_scan(
             local,
             &mut b,
             &[(desc, CompiledExpr::Var(Some(1)))],
+            1,
             Some(k),
         )?;
     } else {
@@ -738,6 +757,63 @@ pub(super) fn reorder_rows<K>(b: &mut Bindings, keyed: Vec<(K, usize)>) {
     b.sorted_by = None;
 }
 
+fn compile_order(
+    exprs: &[OrderExpression],
+    b: &Bindings,
+    local: &LocalVocab,
+) -> Vec<(bool, CompiledExpr)> {
+    exprs
+        .iter()
+        .map(|oe| match oe {
+            OrderExpression::Asc(e) => (false, compile_expr(e, b, local)),
+            OrderExpression::Desc(e) => (true, compile_expr(e, b, local)),
+        })
+        .collect()
+}
+
+/// Keep the original term for both ORDER BY and extrema.
+pub(super) fn canonical_sort_term(v: Value) -> Option<Term> {
+    match v {
+        Value::Term(term) => Some(term),
+        other => value_as_term(&other),
+    }
+}
+
+/// Evaluate keys before projection, retaining only the projected cells for ties.
+pub(super) fn order_canonical(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &mut Bindings,
+    exprs: &[OrderExpression],
+    projection: &[Variable],
+) -> Result<(), String> {
+    let compiled = compile_order(exprs, b, local);
+    let keys: Vec<_> = compiled.iter().enumerate().map(|(i, (desc, _))| (i, *desc)).collect();
+    let columns: Vec<_> = projection.iter().map(|v| b.col(v)).collect();
+    let mut keyed = Vec::with_capacity(b.rows.len());
+    for (i, row) in b.rows.iter().enumerate() {
+        if i % 1024 == 0 {
+            budget::check(0)?;
+        }
+        let _row = RowIndex::enter(i);
+        let mut cells = Vec::with_capacity(keys.len() + columns.len());
+        for (_, expr) in &compiled {
+            cells.push(canonical_sort_term(eval_compiled(graph, local, b, row, expr)?));
+        }
+        cells.extend(columns.iter().map(|c| c.and_then(|j| term_of(graph, local, row[j]))));
+        keyed.push((cells, i));
+    }
+    budget::check(0)?;
+    keyed.sort_by(|(a, _), (b, _)| {
+        crate::canonical::key_order(a, b, &keys).then_with(|| {
+            crate::canonical::row_order(&a[keys.len()..], &b[keys.len()..], None)
+        })
+    });
+    budget::check(0)?;
+    reorder_rows(b, keyed);
+    Ok(())
+}
+
 /// Sort or bounded-select the bindings according to `exprs`.
 ///
 /// When `row_budget` is `Some(k)` AND `k < b.rows.len()`, uses bounded selection
@@ -759,14 +835,7 @@ pub(super) fn order_bindings(
     exprs: &[OrderExpression],
     row_budget: Option<usize>,
 ) -> Result<(), String> {
-    // Pre-resolve Variable → column index once for each ORDER expression. sq-7d3dj.4.
-    let compiled_order: Vec<(bool, CompiledExpr)> = exprs
-        .iter()
-        .map(|oe| match oe {
-            OrderExpression::Asc(e) => (false, compile_expr(e, b, local)),
-            OrderExpression::Desc(e) => (true, compile_expr(e, b, local)),
-        })
-        .collect();
+    let compiled_order = compile_order(exprs, b, local);
 
     if row_budget == Some(0) {
         b.rows.clear();
@@ -792,7 +861,8 @@ pub(super) fn order_bindings(
         }
     }
 
-    order_compiled(graph, local, b, &compiled_order, row_budget)
+    let keys = exprs.iter().map(|(OrderExpression::Asc(e) | OrderExpression::Desc(e))| e);
+    order_compiled(graph, local, b, &compiled_order, budget::rows_for_expressions(keys), row_budget)
 }
 
 fn order_compiled(
@@ -800,13 +870,14 @@ fn order_compiled(
     local: &LocalVocab,
     b: &mut Bindings,
     compiled_order: &[(bool, CompiledExpr)],
+    cost: usize,
     row_budget: Option<usize>,
 ) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
-    if order_keys::try_order_ids(graph, local, b, compiled_order, row_budget)? {
+    if order_keys::try_order_ids(graph, local, b, compiled_order, cost, row_budget)? {
         return Ok(());
     }
-    order_general(graph, local, b, compiled_order, row_budget)
+    order_general(graph, local, b, compiled_order, cost, row_budget)
 }
 
 /// The sort key of a plain variable's value.
@@ -848,11 +919,13 @@ pub(super) fn id_sort_cell<'g>(graph: &'g Graph, local: &LocalVocab, id: Id) -> 
     sort_cell_val(Value::Term(term))
 }
 
+/// Each row counts as `cost` rows while its keys are computed.
 pub(super) fn order_general(
     graph: &Graph,
     local: &LocalVocab,
     b: &mut Bindings,
     compiled_order: &[(bool, CompiledExpr)],
+    cost: usize,
     row_budget: Option<usize>,
 ) -> Result<(), String> {
     let n = b.rows.len();
@@ -863,7 +936,8 @@ pub(super) fn order_general(
     // expressions fall back to identity-preserving evaluation. The plain-variable case is
     // unpacked here so the column lookup and the cache probes happen exactly once per row
     // (column index was pre-resolved above). sq-7d3dj.4 / sq-7d3dj.30.2 (Iri).
-    let cell_of = |row: &Row, e: &CompiledExpr| -> Result<SortCell, String> {
+    // Adds the counted bytes of a computed key to `kept`.
+    let cell_of = |row: &Row, e: &CompiledExpr, kept: &mut usize| -> Result<SortCell, String> {
         if budget::strict_numeric() {
             return Ok(sort_cell_val(eval_compiled(graph, local, b, row, e)?));
         }
@@ -879,15 +953,25 @@ pub(super) fn order_general(
         // integer/decimal division by zero (a type error, so an unbound key) into infinity.
         // The exact `Value` is ordered by `compare_values`, which already rechecks numeric
         // ties exactly — the same order `cmp_expr` and MIN/MAX give (#3198).
-        Ok(sort_cell_val(eval_compiled(graph, local, b, row, e)?))
+        let value = eval_compiled(graph, local, b, row, e)?;
+        // The cell keeps the value and its collation key.
+        *kept += 2 * match e {
+            CompiledExpr::Var(column) => local.strings.long_bytes(column.map_or(NO_ID, |c| row[c])),
+            _ => computed_strings::counted_value(&value),
+        };
+        Ok(sort_cell_val(value))
     };
+    let held = local.strings.mark();
     // Carry the input index with each key so both sorts can gather rows
     // and their BNODE(str) identities in the same order.
     let key_of = |(i, row): (usize, &Row)| -> Result<_, String> {
+        budget::check_rows(cost)?;
         let _row = RowIndex::enter(i);
         let mut key = Vec::with_capacity(compiled_order.len());
         for (desc, ce) in compiled_order {
-            key.push((*desc, cell_of(row, ce)?));
+            let mut kept = 0;
+            key.push((*desc, cell_of(row, ce, &mut kept)?));
+            local.strings.hold_bytes(kept)?;
         }
         Ok((key, i))
     };
@@ -940,6 +1024,7 @@ pub(super) fn order_general(
     }
 
     reorder_rows(b, keyed);
+    local.strings.reset(held);
     Ok(())
 }
 

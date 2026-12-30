@@ -1,3 +1,5 @@
+mod extended;
+
 use super::super::math::Stream;
 use super::super::run_in_process;
 use super::super::tests::refused_without_sending;
@@ -168,6 +170,7 @@ fn a_run_gives_the_solutions_of_the_query_on_all_graphs() {
     let pay = "GRAPH ?w { ?p :pay ?v }";
     let queries = [
         format!("SELECT (SUM(?v) AS ?t) WHERE {{ {REGISTER} {pay} }}"),
+        format!("SELECT (SUM(?v) AS ?t) WHERE {{ {REGISTER} {pay} FILTER(?v > 3) }}"),
         format!("SELECT (SUM(?v) > 40 AS ?ok) WHERE {{ {REGISTER} {pay} }}"),
         format!("SELECT (SUM(?v) >= 40 AS ?ok) WHERE {{ {REGISTER} {pay} }}"),
         format!("SELECT (SUM(?v) < 40 AS ?ok) WHERE {{ {pay} {REGISTER} }}"),
@@ -340,7 +343,6 @@ fn queries_with_another_meaning_are_refused() {
         format!("{sum} {{ {pay} GRAPH ?m {{ ?p :applies ?f FILTER(EXISTS {{ GRAPH ?n {{ ?p :b ?x }} }}) }} }}"),
         format!("{sum} {{ {pay} GRAPH ?m {{ SERVICE :s {{ ?p :applies ?f }} }} }}"),
         format!("{sum} {{ {pay} GRAPH ?m {{ ?p :applies ?f FILTER(:f(?p)) }} }}"),
-        format!("{sum} {{ {REGISTER} {pay} FILTER(?v > 3) }}"),
         format!("{sum} {{ {REGISTER} {pay} OPTIONAL {{ GRAPH ?m {{ ?p :b ?c }} }} }}"),
         format!("SELECT (SUM(?v) AS ?t) FROM :g WHERE {{ {REGISTER} {pay} }}"),
         "SELECT".into(),
@@ -472,6 +474,17 @@ fn the_base_of_the_query_holds_for_every_table() {
         .concat();
     let rows = query.rows(&load(&data), &limits).unwrap();
     assert_eq!((rows.registers[0].len(), rows.fact.len()), (1, 1));
+}
+
+#[test]
+fn filters_read_a_missing_time_zone_as_utc() {
+    let graph = load(
+        "<urn:a> <urn:x> \"2025-01-01T00:00:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime> <urn:g> .\n",
+    );
+    let text = "SELECT ?p WHERE { GRAPH ?m { ?p <urn:x> ?x FILTER(?x =
+        \"2024-12-31T19:00:00-05:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime>) } }";
+    let query = SparqlParser::new().parse_query(text).unwrap();
+    assert_eq!(evaluate(&graph, &query).unwrap().rows.len(), 1);
 }
 
 #[test]

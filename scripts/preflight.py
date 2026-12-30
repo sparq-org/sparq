@@ -771,9 +771,14 @@ DELEGATES = [
     Delegate("no-perf-numbers", ["python3", "scripts/check-no-perf-numbers.py", "--enforce",
                                  # #5396: same research/-bench/ exemptions as the CI gate
                                  "--honour-allowlist"],
-             path_filter=re.compile(r"\.(md|typ)$"), pass_changed_paths=True),
+             # Match the default prose sources, including the two data files.
+             path_filter=re.compile(r"\.md$|^site/(papers|specs)/.+\.typ$|"
+                                    r"^site/src/data/paper-evidence\.json$|^orchestration/start-here\.toml$"),
+             pass_changed_paths=True),
     Delegate("readme-template", ["python3", "scripts/check-readme-template.py", "--enforce"],
              path_filter=re.compile(r"^crates/[^/]+/README\.md$"), pass_changed_paths=True),
+    # Run the same whole-tree check as CI. The measurement exemption for
+    # research records does not apply to privacy or soundness claims (#6036).
     Delegate("privacy-claims", ["bash", "scripts/check-privacy-claims.sh"]),
 ]
 

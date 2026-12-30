@@ -88,19 +88,13 @@ mod serialize;
 // sq-quly (#796): the opt-in `Store::parseShaclCompact(text, base?)`
 // SHACL-Compact-Syntax parse binding. Behind the non-default `scs` feature (which
 // implies `shacl` + `serialize-rdf`) so the lean bundle carries zero SCS/serializer
-// code; the module adds a `#[wasm_bindgen] impl Store` method that parses SCS into a
-// shapes Graph via `sparq-shacl` and emits it through the existing `Store::serialize`
-// engine-writer path (no new serialiser).
+// code; the module adds a `#[wasm_bindgen] impl Store` method that parses SCS with
+// `sparq-shaclc` into a shapes Graph and emits it through the existing
+// `Store::serialize` engine-writer path (no new serialiser).
 #[cfg(feature = "scs")]
 mod scs;
 
-// sq-q4apb (#2396): the opt-in hosted-web
-// `Store.deriveForm(data, shapes, focus, format, optionsJson)` forms bridge.
-// Behind the non-default `forms` feature so the lean bundle carries zero
-// forms/serde code; the module adds a `#[wasm_bindgen] impl Store` method that
-// calls straight through to `sparq-forms`' SHACL-to-form derivation and returns
-// the FormDescription serde JSON verbatim (the same contract as the desktop
-// Tauri `derive_form` command — gui/app's forms-bridge.ts picks one host).
+// Stateless form derivation. The GUI loads its editing workspace separately.
 #[cfg(feature = "forms")]
 mod forms;
 
@@ -113,14 +107,7 @@ mod forms;
 #[cfg(feature = "canon")]
 mod canon;
 
-// sq-yz27r (#3251): the opt-in `Store.loadJsonLdWithContexts(text, contexts)`
-// binding — JSON-LD ingest for a document whose `@context` is given by URL (a Verifiable
-// Credential's `"@context": "https://www.w3.org/2018/credentials/v1"`), which the
-// no-callback `load(_, "jsonld")` path rejects. Behind the non-default `jsonld-contexts`
-// feature so the lean bundle is unchanged; the module adds a `#[wasm_bindgen] impl Store`
-// method that installs an `oxjsonld` LoadDocumentCallback over a caller-supplied context
-// map. Fail-closed, and it opens no socket — see the module docs for why the fetch has to
-// stay on the JS side.
+// Graph and dataset loaders share a caller-supplied map of JSON-LD context documents.
 #[cfg(feature = "jsonld-contexts")]
 mod jsonld_context;
 

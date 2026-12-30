@@ -1,6 +1,8 @@
 //! sparq-serve concurrent-serving-core micro-benchmark. sq-ncvq.12. Run:
 //!     cargo run -p sparq-serve --example bench --release
 //!
+//! Pass `-- --ci` for the checked snapshot and ring medians used by ci-bench.
+//!
 //! Measures the lock-free serving primitives that motivate the crate (the
 //! generation ring replacing the double-buffered snapshot scheme, §4.3/§4.4):
 //!   1. current() — the lock-free `ArcSwap::load` read every reader does on
@@ -24,6 +26,9 @@ use std::time::Instant;
 
 use sparq_serve::{Cost, GenerationRing, PodId, Scheduler};
 
+#[path = "bench/series.rs"]
+mod series;
+
 fn timed(label: &str, iters: u64, mut f: impl FnMut()) {
     // Best-of-5 over `iters` ops; report per-op nanoseconds.
     let mut best = f64::MAX;
@@ -40,6 +45,9 @@ fn timed(label: &str, iters: u64, mut f: impl FnMut()) {
 
 fn main() {
     let pods: Vec<PodId> = (0..8).map(|i| PodId::from(format!("pod{i}"))).collect();
+    if std::env::args().nth(1).as_deref() == Some("--ci") {
+        return series::run(&pods);
+    }
     let ring: Arc<GenerationRing<usize>> = Arc::new(GenerationRing::new(0usize));
 
     // 1. lock-free reader pin — the hot path.

@@ -25,7 +25,7 @@
 //! lives), so the default browser bundle carries zero serializer code — the lean
 //! `wasm_bundle_bytes` baseline is unchanged. The JSON-LD *serialise-out* path needs
 //! NO extra feature: the writers are pure Rust under `serialize-rdf` (the opt-in
-//! `jsonld` feature is INGEST-only — it pulls the `oxjsonld` *parser*, unrelated to
+//! `jsonld` feature is INGEST-only — it pulls the JSON-LD *parser*, unrelated to
 //! these writers). The site REPL bundle (`js` `build:wasm`, built
 //! `--features shacl,jsonld,serialize-rdf`) turns `serialize-rdf` on.
 //!

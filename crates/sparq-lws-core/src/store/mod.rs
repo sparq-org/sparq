@@ -39,7 +39,9 @@ pub mod embedded;
 #[cfg(all(feature = "http-sparq", not(target_arch = "wasm32")))]
 pub mod http;
 mod limits;
+mod reclaim;
 pub mod reconcile;
+mod replica;
 pub mod sparq;
 pub mod sparql;
 // SystemTime ↔ `xsd:dateTime` round-trip for the `pss:modified` index timestamp (jx3c). Kept in the
@@ -60,13 +62,26 @@ use oxrdf::NamedNode;
 /// its own beside the first. Within one process only.
 #[derive(Debug, Default)]
 pub struct Lifecycle {
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    pub(crate) crypt_job: Arc<tokio::sync::Mutex<()>>,
+    /// Set when a drain or shutdown begins. A re-encryption pass ends before its next body or reclaim.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    pub(crate) crypt_stop: std::sync::atomic::AtomicBool,
+    #[cfg(all(feature = "log-shipping", not(target_arch = "wasm32")))]
+    role: replica::Role,
     held: std::sync::atomic::AtomicBool,
+    /// The backend has stopped for good: every later operation fails until the process restarts.
+    #[cfg(not(target_arch = "wasm32"))]
+    stopped: std::sync::atomic::AtomicBool,
     /// Keys owned by an in-flight write or by the sweep, one at a time. A leaf
     /// lock: taken for one set operation, never across an await or with the
     /// snapshot pins' lock. Reservations are only tried, so none waits for another.
     reserved: Mutex<std::collections::HashSet<String>>,
     #[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
     snapshots: Option<embedded::Snapshots>,
+    /// One timer queue per backend, shared with the periodic orphan sweep.
+    #[cfg(not(target_arch = "wasm32"))]
+    reclaims: std::sync::OnceLock<reclaim::Queue>,
     /// Last reclaim attempted by the history worker, shared by all handles
     /// to this backend. Only the pending markers need to survive a restart.
     #[cfg(not(target_arch = "wasm32"))]
@@ -91,6 +106,30 @@ impl Drop for BlobReservation<'_> {
 }
 
 impl Lifecycle {
+    /// Wait for any running key maintenance to finish.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    pub async fn wait_for_crypt(&self) {
+        drop(self.crypt_job.lock().await);
+    }
+
+    /// End re-encryption before its next body or reclaim, or a rewrap before its next key, and
+    /// wait for it, once a drain or shutdown has begun. The next pass picks up the rest.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    pub async fn stop_crypt(&self) {
+        self.crypt_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.wait_for_crypt().await;
+    }
+
+    /// An error once [`Self::stop_crypt`] has been called: maintenance ends here.
+    fn check_stop(&self) -> ServerResult<()> {
+        #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+        if self.crypt_stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ServerError::Storage("stopped by shutdown".into()));
+        }
+        Ok(())
+    }
+
     /// Own `key` until the guard drops, also when its operation is cancelled. A
     /// commit such an operation had already queued runs before any later query,
     /// as the embedded actor is first in, first out: the sweep reserves a key,
@@ -115,21 +154,6 @@ impl Lifecycle {
         }
     }
 
-    /// A retained snapshot keeps the bytes even after the live reclaim completes.
-    async fn reclaim_bytes<B: BlobStore + ?Sized>(
-        &self,
-        blob: &B,
-        key: &str,
-    ) -> Result<(), BlobError> {
-        if self.pinned(key) {
-            return Ok(());
-        }
-        match blob.delete(key).await {
-            Ok(()) | Err(BlobError::NotFound) => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-
     /// Take the lease, unless it is held: the guard gives it back when dropped.
     #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn acquire(self: &std::sync::Arc<Self>) -> Option<LifecycleGuard> {
@@ -140,6 +164,20 @@ impl Lifecycle {
             .map(|_| LifecycleGuard {
                 lease: self.clone(),
             })
+    }
+
+    /// Records that the backend has stopped and will serve nothing more in this process.
+    #[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
+    pub(crate) fn stop(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the backend has stopped for good: readiness then reports 503, so an operator or
+    /// load balancer replaces the instance.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Wait until the stopped service has released its lease.
@@ -206,10 +244,11 @@ pub use embedded::EmbeddedSparqClient;
 #[cfg(all(feature = "http-sparq", not(target_arch = "wasm32")))]
 pub use http::{HttpSparqClient, SparqHttpError};
 pub use limits::{
-    in_service_pool, is_data_key_record, is_hold_record, is_pooled_blob_key, is_service_marker, InMemoryStoreLimits,
-    StoreUsage, DEFAULT_IN_MEMORY_MAX_POOL_BYTES, DEFAULT_IN_MEMORY_MAX_POOL_RESOURCE_COUNT,
-    DEFAULT_IN_MEMORY_MAX_RESOURCE_COUNT, DEFAULT_IN_MEMORY_MAX_TOTAL_BYTES, POOLED_BLOB_KEY_MARK,
-    SERVICE_MARKER_FRAGMENT, SERVICE_POOL_PATH, STORE_CALL_TIMEOUT,
+    in_service_pool, is_data_key_record, is_hold_record, is_pooled_blob_key, is_service_marker,
+    InMemoryStoreLimits, StoreUsage, DEFAULT_IN_MEMORY_MAX_POOL_BYTES,
+    DEFAULT_IN_MEMORY_MAX_POOL_RESOURCE_COUNT, DEFAULT_IN_MEMORY_MAX_RESOURCE_COUNT,
+    DEFAULT_IN_MEMORY_MAX_TOTAL_BYTES, POOLED_BLOB_KEY_MARK, SERVICE_MARKER_FRAGMENT,
+    SERVICE_POOL_PATH, STORE_CALL_TIMEOUT,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use reconcile::spawn_periodic;
@@ -316,6 +355,15 @@ impl ValidatedChildIri {
 /// used for an LWS server.
 #[async_trait]
 pub trait Store: Send + Sync {
+    /// Shared encrypted-store administration, absent on plaintext backends.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    fn crypt_admin(&self) -> Option<std::sync::Arc<dyn crate::store::blob_crypt::CryptAdmin>>
+    where
+        Self: 'static,
+    {
+        None
+    }
+
     /// Read a resource by IRI: its authoritative metadata (SPARQ) + its bytes (blob store).
     async fn read(&self, iri: &str) -> ServerResult<Resource>;
 
@@ -498,7 +546,8 @@ pub trait Store: Send + Sync {
     }
 
     /// Finish every reclaim a stop cut short: bytes the index names as being reclaimed (no record
-    /// can name them again) are deleted, and the name withdrawn. The default does nothing.
+    /// can name them again) are submitted for cleanup. A failed delete leaves the marker for
+    /// the next pass. The default does nothing.
     async fn finish_reclaims(&self) -> ServerResult<()> {
         Ok(())
     }
@@ -528,9 +577,9 @@ pub trait Store: Send + Sync {
     /// delete and be orphaned under a deleted container (the TOCTOU the separate `list_children` +
     /// `delete` had), NOR (b) a concurrent POST can recreate the child under the parent in a window
     /// between the graph delete and a separate parent-edge detach and then be orphaned by that stale
-    /// detach. Once that index delete has committed, the container's own bytes are reclaimed inline,
+    /// detach. Once that index delete has committed, the container's own bytes are submitted for reclaim,
     /// best effort (see [`CompositeStore`]'s `delete_container_if_empty`): blob keys are minted UNIQUE
-    /// per write, so a concurrent same-IRI recreate writes under a DIFFERENT key and the inline delete
+    /// per write, so a concurrent same-IRI recreate writes under a DIFFERENT key and the delete
     /// can never clobber it. If that blob delete fails, the bytes stay as an orphan for the
     /// reconciler's sweep — space only, never an observable inconsistency. Returns:
     /// - [`DeleteOutcome::Deleted`] — it existed, was empty, and is gone;
@@ -541,6 +590,24 @@ pub trait Store: Send + Sync {
         iri: &str,
         parent: Option<&str>,
     ) -> ServerResult<DeleteOutcome>;
+
+    /// Delete a document or an empty container together with its own access rules, stored at
+    /// `rules`, in ONE index operation ([`SparqClient::delete_with_rules`]): the Solid surface's
+    /// DELETE. Only the surface knows that a document of that name belongs to `iri` (on the LWS
+    /// surface it may be a resource of its own), so it names it.
+    ///
+    /// The default refuses: two separate deletes could leave the one without the other.
+    async fn delete_with_rules(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        rules: &str,
+    ) -> ServerResult<DeleteOutcome> {
+        let _ = (iri, parent, rules);
+        Err(ServerError::Storage(
+            "atomic delete with access rules unsupported".into(),
+        ))
+    }
 
     /// List the direct children of a container — the authoritative `ldp:contains` membership — each as a
     /// [`ValidatedChildIri`] (RFC-3987-validated at THIS boundary, so a malformed/injected row never
@@ -852,42 +919,11 @@ pub const HELD_CONTAINER: &str = "urn:x-sparq-lws:held/";
 /// The media type a hold's records are stored with.
 const HELD_TYPE: &str = "application/x-sparq-lws-held";
 
+const APPEND_ROOT: &str = "urn:x-sparq-lws:appends/";
+
 /// The internal directory of insert records belonging to one immutable blob key.
 pub fn append_dir(blob_key: &str) -> String {
-    format!("urn:x-sparq-lws:appends/{}/", sha_hex(blob_key))
-}
-
-async fn reclaim_append_records<S: SparqClient + ?Sized, B: BlobStore + ?Sized>(
-    sparq: &S,
-    blob: &B,
-    key: &str,
-) -> ServerResult<()> {
-    let dir = append_dir(key);
-    let lifecycle = sparq.lifecycle();
-    for name in sparq.list_children(&dir).await.map_err(map_sparq)? {
-        let record = match sparq.get_meta(&name).await {
-            Ok(record) => record,
-            Err(SparqError::NotFound) => continue,
-            Err(e) => return Err(map_sparq(e)),
-        };
-        // Remove bytes first here: the parent is already unreferenced and its
-        // reclaim marker makes the directory unreachable to a put-back. The
-        // record outlives its bytes, so cleanup cut short at any await is found
-        // again. A snapshot leaves out the inserts of a parent so marked.
-        lifecycle
-            .reclaim_bytes(blob, &record.blob_key)
-            .await
-            .map_err(|e| ServerError::Storage(e.to_string()))?;
-        sparq
-            .delete_resource(&name, Some(&dir))
-            .await
-            .map_err(map_sparq)?;
-    }
-    sparq
-        .delete_meta_if_empty(&dir, None)
-        .await
-        .map_err(map_sparq)?;
-    Ok(())
+    format!("{APPEND_ROOT}{}/", sha_hex(blob_key))
 }
 
 fn sha_hex(s: &str) -> String {
@@ -955,7 +991,12 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
     /// 1 → 0), never a decision — authorization has already run upstream of every caller (see
     /// [`body_cache`]'s no-bypass argument). `Ok(None)` means the blob is absent — see
     /// [`read_through`](Self::read_through) for why that is usually a benign race.
-    async fn try_fetch_body(&self, iri: &str, meta: &ResourceMeta) -> ServerResult<Option<Bytes>> {
+    async fn fetch_snapshot_bytes(
+        &self,
+        iri: &str,
+        meta: &ResourceMeta,
+    ) -> ServerResult<Option<Bytes>> {
+        self.check_decoder(&meta.blob_key)?;
         let scope = self.body_scope(iri).await?;
         let scoped = self.blob.requires_envelope();
         // Plaintext history can restore an immutable body at a new resource IRI.
@@ -1025,7 +1066,10 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
     }
 
     async fn maybe_fold_appends(&self, iri: &str, meta: &ResourceMeta, body: &Bytes) {
-        if meta.append_seq < APPEND_FOLD_THRESHOLD || !sparq::appendable(&meta.content_type) {
+        if self.lifecycle.is_replica()
+            || meta.append_seq < APPEND_FOLD_THRESHOLD
+            || !sparq::appendable(&meta.content_type)
+        {
             return;
         }
         let now = crate::clock::now();
@@ -1059,21 +1103,16 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
         {
             return;
         }
-        let error = match self.sparq.fold_appends(iri, meta, &blob_key).await {
-            Ok(true) => {
-                let pod = if self.blob.requires_envelope() {
-                    scope.0.as_str()
-                } else {
-                    ""
-                };
-                self.body_cache
-                    .insert_for_pod(pod, &blob_key, &meta.etag, body);
-                self.reclaim_blob(&meta.blob_key).await;
-                return;
-            }
-            Ok(false) => SparqError::NotFound,
-            Err(e) => e,
-        };
+        if self.replace_snapshot(iri, meta, &blob_key).await.is_ok() {
+            let pod = if self.blob.requires_envelope() {
+                scope.0.as_str()
+            } else {
+                ""
+            };
+            self.body_cache
+                .insert_for_pod(pod, &blob_key, &meta.etag, body);
+            return;
+        }
         {
             let mut failures = self.failed_folds.lock().unwrap_or_else(|e| e.into_inner());
             failures.retain(|failure| failure.iri != iri || failure.meta != *meta);
@@ -1086,12 +1125,36 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
                 at: crate::clock::now(),
             });
         }
-        self.reclaim_failed_write(&blob_key, &error).await;
+    }
+
+    // The conditional replace_meta path. A concurrent append, write or delete must
+    // win over maintenance, even if it preserves the same content-derived ETag.
+    // The loser reclaims its candidate and reports `ResourceChanged`.
+    async fn replace_snapshot(
+        &self,
+        iri: &str,
+        meta: &ResourceMeta,
+        blob_key: &str,
+    ) -> ServerResult<()> {
+        match self.sparq.fold_appends(iri, meta, blob_key).await {
+            Ok(true) => {
+                self.reclaim_blob(&meta.blob_key).await;
+                Ok(())
+            }
+            Ok(false) => {
+                self.reclaim_blob(blob_key).await;
+                Err(ServerError::ResourceChanged)
+            }
+            Err(error) => {
+                self.reclaim_failed_write(blob_key, &error).await;
+                Err(map_sparq(error))
+            }
+        }
     }
 
     /// Resolve `iri`'s bytes starting from a just-read metadata row, tolerating the reclaim race.
     ///
-    /// A rewrite or delete reclaims the superseded blob right after its index commit. A reader that
+    /// A rewrite or delete can reclaim the superseded blob after its index commit. A reader that
     /// read the metadata just BEFORE that commit can therefore find its blob gone. That is not an
     /// inconsistency: the index has moved on. So on a missing blob this re-reads the metadata and
     /// retries through the CURRENT pointer, at most [`READ_RACE_RETRIES`] times, and returns the
@@ -1110,6 +1173,7 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
                     self.maybe_fold_appends(iri, &meta, &body).await;
                     return Ok(Resource { body, meta });
                 }
+                Err(e) if self.lifecycle.is_replica() => return Err(e),
                 Ok(None) | Err(ServerError::ResourceChanged) => {}
                 Err(e) => return Err(e),
             }
@@ -1121,7 +1185,7 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
             let current = self.get_meta_mapped(iri).await?;
             if current.blob_key == meta.blob_key {
                 // The index still points at the missing blob: not a race, a real inconsistency.
-                return Err(ServerError::Storage("byte/index inconsistency".into()));
+                return Err(self.lifecycle.missing_object());
             }
             meta = current;
         }
@@ -1191,6 +1255,7 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
                 chunk
                     .iter()
                     .map(|record| async move {
+                        self.check_decoder(&record.blob_key)?;
                         self.blob
                             .get_scoped(scope, &record.blob_key)
                             .await
@@ -1216,12 +1281,6 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
         Ok(Bytes::from(merged))
     }
 
-    /// Remove an unreferenced document's insert records and bytes. The parent's
-    /// reclaim marker is retained until this finishes, so startup can retry it.
-    async fn reclaim_appends(&self, key: &str) -> ServerResult<()> {
-        reclaim_append_records(&*self.sparq, &*self.blob, key).await
-    }
-
     /// [`SparqClient::get_meta`] with the read path's error mapping (absent ⇒ [`ServerError::NotFound`]).
     async fn get_meta_mapped(&self, iri: &str) -> ServerResult<ResourceMeta> {
         if limits::is_data_key_record(iri) {
@@ -1243,7 +1302,7 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
     /// and only a holder, while its own hold's record names them, puts a record back on them; a
     /// hold is taken by committing its record, then checking that the resource still names the
     /// bytes. So once named, no record ever names them again: no hold can then find them current,
-    /// and none is left to put them back. Cleanup then deletes the bytes unless a snapshot pins
+    /// and none is left to put them back. After any delay, cleanup deletes the bytes unless a snapshot pins
     /// them, and withdraws the marker. A reclaim cut short in between is finished at start
     /// ([`Store::finish_reclaims`]). A count of
     /// the holds taken through this instance may say they are held without asking (never that
@@ -1252,15 +1311,7 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
         if self.holds_locally(key) {
             return;
         }
-        let has_appends = match self.sparq.begin_reclaim_with_appends(key).await {
-            Ok((true, has_appends)) => has_appends,
-            _ => return,
-        };
-        if self.lifecycle.reclaim_bytes(&*self.blob, key).await.is_ok()
-            && (!has_appends || self.reclaim_appends(key).await.is_ok())
-        {
-            let _ = self.sparq.end_reclaim(key).await;
-        }
+        let _ = reclaim::claim(&*self.sparq, &*self.blob, key, None).await;
     }
 
     async fn reclaim_blobs(&self, keys: impl IntoIterator<Item = String>) {
@@ -1460,6 +1511,7 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
     // Reserve before the backend can expose the key to a listing. The caller
     // retains the guard until the index operation has settled.
     fn reserve_blob_key(&self, iri: &str) -> ServerResult<(String, BlobReservation<'_>)> {
+        self.lifecycle.require_writer().map_err(map_sparq)?;
         let key = Self::mint_blob_key(iri, self.blob.requires_envelope())?;
         let guard = self
             .lifecycle
@@ -1488,9 +1540,9 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
     ///   objects and can never collide or interleave. The "latest committed" winner is decided solely by
     ///   which write's index `put_meta` commits last (SPARQ is authoritative); whichever metadata pointer
     ///   wins, a read resolves through it to that write's own bytes. The superseded key is reclaimed
-    ///   inline after the index commit (best effort; a concurrent loser's key the reclaim cannot see
+    ///   after the index commit (best effort; a concurrent loser's key the reclaim cannot see
     ///   stays as an orphan for the reconciler) — never a clobber of live bytes.
-    /// - **A delete's inline blob delete can no longer race a recreate.** A recreate mints a brand-new
+    /// - **A blob delete can no longer race a recreate.** A recreate mints a brand-new
     ///   key, so deleting the OLD key's bytes can never touch the recreate's bytes. (The collision the
     ///   `generation`-CAS existed to catch simply cannot arise once keys are never reused.)
     ///
@@ -1631,6 +1683,16 @@ fn refuse_marker(iris: &[Option<&str>]) -> ServerResult<()> {
 
 #[async_trait]
 impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
+    /// Shared encrypted-store administration, absent on plaintext backends.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    fn crypt_admin(&self) -> Option<std::sync::Arc<dyn crate::store::blob_crypt::CryptAdmin>>
+    where
+        Self: 'static,
+    {
+        self.blob.key_admin()?;
+        Some(Arc::new(self.clone()))
+    }
+
     async fn begin_epoch(&self, lease: &LifecycleGuard) -> ServerResult<u64> {
         self.sparq.begin_epoch(lease).await.map_err(map_sparq)
     }
@@ -1711,7 +1773,7 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
             .await
             .map_err(|e| match e {
                 SparqError::Backend(s) if s.starts_with("Conflict:") => ServerError::Conflict(
-                    "restore requires an absent target and an existing parent".into(),
+                    "restore requires an absent target without access rules of its own and an existing parent".into(),
                 ),
                 e => map_sparq(e),
             })
@@ -1729,9 +1791,13 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
             let tree = history::Subtree::retained(self, entry).await?;
             return self.change_subtree(&tree, history::SubtreeOp::Purge).await;
         }
-        self.delete(member, None).await
+        // With the rules kept beside it; an entry already gone took them along.
+        self.delete_with_rules(member, None, &crate::authz::mode::acl_of(member))
+            .await
+            .map(|_| ())
     }
     async fn sweep_history(&self, now: std::time::SystemTime, limit: usize) -> ServerResult<usize> {
+        self.lifecycle.require_writer().map_err(map_sparq)?;
         let versions_before = now
             .checked_sub(self.history.versions_retention)
             .unwrap_or(std::time::UNIX_EPOCH);
@@ -1819,7 +1885,7 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
         // "latest committed" winner is whichever write's `put_meta` commits last (SPARQ authoritative);
         // a read then resolves through that winner's pointer to ITS bytes (never a clobber of the live
         // bytes). A re-write of an existing resource likewise lands on a NEW key; the key it replaced is
-        // reclaimed inline AFTER the index commit below (best effort — on failure, or for a concurrent
+        // submitted for reclaim AFTER the index commit below (best effort — on failure, or for a concurrent
         // loser's key this commit never observed, the bytes stay as an orphan for the reconciler).
         //
         // Minting FAILS CLOSED if the OS RNG is unavailable (rather than minting a weak, possibly-colliding
@@ -2072,9 +2138,7 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
                 }
                 other => map_sparq(other),
             })?;
-        if origin.content_type != HELD_TYPE
-            || !origin.blob_key.is_empty()
-            || origin.etag.is_empty()
+        if origin.content_type != HELD_TYPE || !origin.blob_key.is_empty() || origin.etag.is_empty()
         {
             return Err(ServerError::Storage(
                 "held record has no recorded original IRI".into(),
@@ -2145,15 +2209,7 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
     }
 
     async fn finish_reclaims(&self) -> ServerResult<()> {
-        for key in self.sparq.reclaiming().await.map_err(map_sparq)? {
-            self.lifecycle
-                .reclaim_bytes(&*self.blob, &key)
-                .await
-                .map_err(|e| ServerError::Storage(e.to_string()))?;
-            self.reclaim_appends(&key).await?;
-            self.sparq.end_reclaim(&key).await.map_err(map_sparq)?;
-        }
-        Ok(())
+        reclaim::recover(&*self.sparq, &*self.blob).await
     }
 
     async fn delete(&self, iri: &str, parent: Option<&str>) -> ServerResult<()> {
@@ -2194,7 +2250,7 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
         // exploit to be orphaned by a stale detach.
         //
         // Bytes: the container's blob key is read from the index FIRST, and its bytes are reclaimed
-        // inline only AFTER the atomic index delete has committed (best effort — a failed delete, or a
+        // only AFTER the atomic index delete has committed (best effort — a failed delete, or a
         // crash in between, leaves an orphan for the reconciler's sweep, never an index row pointing at
         // missing bytes). The blob store's `delete` is unconditional, but keys are UNIQUE PER WRITE
         // (`mint_blob_key`): a concurrent same-IRI rewrite or recreate between the lookup and the index
@@ -2221,12 +2277,28 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
             .await
             .map_err(map_sparq)?;
         // NotEmpty / NotFound: nothing was deleted, so the bytes stay. Deleted: the record AND the parent
-        // edge are gone atomically (above), so the bytes are unreferenced — reclaim them now.
+        // edge are gone atomically (above), so the bytes are unreferenced — submit them for reclaim.
         if outcome == DeleteOutcome::Deleted {
             if let Some(key) = blob_key {
                 self.reclaim_blob(&key).await;
             }
         }
+        Ok(outcome)
+    }
+
+    async fn delete_with_rules(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        rules: &str,
+    ) -> ServerResult<DeleteOutcome> {
+        refuse_marker(&[Some(iri), parent, Some(rules)])?;
+        let (outcome, keys) = self
+            .sparq
+            .delete_with_rules(iri, parent, rules)
+            .await
+            .map_err(map_sparq)?;
+        self.reclaim_blobs(keys).await;
         Ok(outcome)
     }
 
@@ -2294,7 +2366,9 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
 
     async fn read_plan(&self, target: &str, acl_candidates: &[String]) -> ServerResult<ReadPlan> {
         if limits::is_data_key_record(target)
-            || acl_candidates.iter().any(|iri| limits::is_data_key_record(iri))
+            || acl_candidates
+                .iter()
+                .any(|iri| limits::is_data_key_record(iri))
         {
             return Err(ServerError::NotFound);
         }
@@ -2334,7 +2408,7 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
         let current = self.get_meta_mapped(iri).await?;
         if current.blob_key == meta.blob_key {
             // The index still points at the missing blob: not a race, a real inconsistency.
-            return Err(ServerError::Storage("byte/index inconsistency".into()));
+            return Err(self.lifecycle.missing_object());
         }
         Err(ServerError::ResourceChanged)
     }
@@ -2419,10 +2493,10 @@ fn fnv1a_chain<'a>(bytes: impl Iterator<Item = &'a u8>) -> u64 {
 #[cfg(test)]
 mod tests {
     #[cfg(not(target_arch = "wasm32"))]
+    mod blob_lifecycle;
+    #[cfg(not(target_arch = "wasm32"))]
     #[path = "../../../tests/common/mod.rs"]
     pub(super) mod common;
-    #[cfg(not(target_arch = "wasm32"))]
-    mod blob_lifecycle;
     use super::*;
     use crate::store::blob::InMemoryBlobStore;
     use crate::store::sparq::InMemorySparqClient;
@@ -3133,6 +3207,14 @@ mod tests {
         ) -> Result<DeleteOutcome, SparqError> {
             self.0.delete_meta_if_empty(iri, parent).await
         }
+        async fn delete_with_rules(
+            &self,
+            iri: &str,
+            parent: Option<&str>,
+            rules: &str,
+        ) -> Result<(DeleteOutcome, Vec<String>), SparqError> {
+            self.0.delete_with_rules(iri, parent, rules).await
+        }
         async fn create_child(
             &self,
             container: &str,
@@ -3646,6 +3728,9 @@ mod tests {
                 refused(client.delete_meta_if_empty(iri, parent).await.map(|_| ()));
                 refused(client.delete_resource(iri, parent).await.map(|_| ()));
             }
+            for (iri, rules) in [(&marker, &container), (&container, &marker)] {
+                refused(client.delete_with_rules(iri, None, rules).await.map(|_| ()));
+            }
             for (container, child) in [(&marker, &container), (&container, &marker)] {
                 refused(client.create_child(container, child, lower()).await);
                 refused(
@@ -3690,6 +3775,7 @@ mod tests {
                                     trashed_at: std::time::SystemTime::UNIX_EPOCH,
                                     deleted_by: None,
                                     deleter_could_read: false,
+                                    rules: None,
                                 },
                             )
                             .await,

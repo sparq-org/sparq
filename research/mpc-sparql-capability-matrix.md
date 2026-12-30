@@ -23,7 +23,7 @@
 
 **What this is.** The project owner's standing directive for the MPC track asks for *"the
 most performant ways of handling ALL queries at ALL configurations, the most
-privacy-preserving way, any other desirable MPC properties, and a deep understanding of
+privacy-preserving way, any other desirable MPC properties, and a deep understanding of <!-- privacy-claims-allow: quoted research objective -->
 exactly what can be achieved with MPC and SPARQL."* The existing records answer the
 *systems* question (security taxonomy, protocol families, benchmark methodology, the M4
 attestation verdict). They do **not** yet resolve it to a single **operator × configuration
@@ -172,9 +172,13 @@ cells on the loopback tier; the shaped LAN/WAN multiplier awaits the privileged/
   `DistributedRandomness` / `RandomnessModel`, current dealer reports
   `TrustedDealerSim`, `deployable() == false`). The PRSS generator has landed behind the seam
   (`prss.rs`, semi-honest, simulated seed setup, also `deployable() == false`), and so has a source
-  for any `n` without a setup (`coin_toss.rs`): checked sharing of a holder's own input with abort,
-  joint masks, and an unauthenticated distributed `r ≠ 0` test. It runs in one process and is also
-  `deployable() == false`. An authenticated `r ≠ 0` test is still OPEN.
+  without setup up to `MAX_VSS_PARTIES` (`coin_toss.rs`). It shares each holder's own inputs,
+  draws joint masks and makes an unauthenticated distributed `r ≠ 0` test. Checked sharing
+  takes two rounds for owner commitments and private rows, then receiver verdicts. For one
+  to `t` complaints a third round checks the published rows and salts. A receiver withholding
+  its verdict stops the run and is named. Secrecy and consistency also rely on SHA-256 as
+  a random oracle for hiding and binding. This is an in-process simulation with
+  `deployable() == false`.
 
 ### 1.3 The two-regime split (load-bearing; from architecture convention #4)
 
@@ -309,7 +313,7 @@ leaks the boolean) or needs P5 to keep the sum itself secret (OPEN — see §4.2
 |---|---|---|---|
 | SH, HM, any N | **BUILT** | equality-to-zero: `d=a−b`, mask `m=d·r`, open `m`; `m==0 ⇔ equal`. 1 mult + 1 open. Leaks only the match bit. | `secure_equal` (`join.rs:411`) |
 | Mal, HM, over-provisioned N | KNOWN→partial | same with checked open; full malicious needs IT-MAC | `reconstruct_degree` checks the 2t open where redundancy exists |
-| Mal, HM, **minimal N=2t+1** | partial → KNOWN | **IT-MAC** on the degree-2t product (NOT RS redundancy — there is none at degree 2t when n=2t+1) | the default join has the gap (seam **sq-6d6g**); the IT-MAC twin `auth_join` closes it in the trusted-dealer model, and no backend advertises it. Per coZK eprint 2025/1026 this is also a *confidentiality* hole, not just correctness |
+| Mal, HM, **minimal N=2t+1** | partial → KNOWN | **IT-MAC** on the degree-2t product (NOT RS redundancy — there is none at degree 2t when n=2t+1) | the default join has the gap (seam **sq-6d6g**); the IT-MAC twin `auth_join` closes it in the trusted-dealer model and, on a coin toss, without a dealer (`joint_mac`), and no backend advertises it. Per coZK eprint 2025/1026 this is also a *confidentiality* hole, not just correctness |
 | any, DM | KNOWN | SPDZ equality (MAC-checked) | no backend |
 
 #### Inner JOIN (hidden key) / cross-credential hidden join
@@ -385,7 +389,7 @@ there is no value/mask slack and the bound is the full `< 2^RABBIT_VALUE_BITS = 
 masked-open `< 2^20`). The IT-MAC twin `auth_disclose` uses the same Rabbit construction since
 `sq-km34.6`. (b) **malicious security** — partly closed: the IT-MAC twins `auth_compare` and
 `auth_disclose` verify both operands of every multiplication and every opened value before opening it,
-in the trusted-dealer model and without external review
+without external review, in the trusted-dealer model or without a dealer (`joint_mac.rs`)
 ([`mpc-malicious-security-design.md`](./mpc-malicious-security-design.md) §2.5).
 
 #### MIN / MAX
@@ -476,10 +480,11 @@ The directive asks the cost of hardening each operator. Per primitive:
 this lift is now realisable rather than hypothetical. **[RECONCILED 2026-12-24]** The IT-MAC
 machinery is built for the comparison and the threshold disclosure, in the trusted-dealer model
 (`shamir::MacSession`, `auth_compare.rs`, `auth_disclose.rs`), and for the equality join
-(`auth_join.rs`); the registry wiring remains (`sq-km34.*`). The IT-MAC route built here adds
-five rounds per check (one check for each fixed number of join pairs) and is not close to free in
-bytes: see `mpc-malicious-security-design.md` §5 and the
-`experimental-tamper-evident` cells of `bench::run_matrix`. The cost is in the
+(`auth_join.rs`). `joint_mac.rs` runs all of them without a dealer, in one process. The registry
+wiring remains (`sq-km34.*`). The checked join in `bench::run_matrix` takes seven batched
+rounds per nonempty chunk of at most `MAX_PENDING_OPERANDS / 2` pairs. These cover one
+reduction, five rounds for the MAC check and one opening round. See
+`mpc-malicious-security-design.md` §5 for the byte model. The cost is in the
 checked-open machinery (BUILT for degree-`t`/`2t`-with-redundancy) plus an IT-MAC for the one
 no-redundancy cell. At **dishonest majority** there is NO free lunch: every malicious cell
 pays the SPDZ preprocessing tax (Beaver triples + MACs), and — critically — **no published
@@ -488,7 +493,7 @@ system delivers dishonest-majority-malicious correctness for SPARQL/graph query 
 
 ---
 
-## 5. Most privacy-preserving handling per operator (leakage + how to minimise)
+## 5. Leakage per operator and how to minimise it
 
 Reusing the parent's seven-channel leakage taxonomy (§4.2 there), resolved per operator. For
 each operator we give the **leakiest (cheapest)** and the **most-private (costliest)** variant
@@ -687,8 +692,8 @@ LANDED on `main`** — see the per-item ✅ DONE notes.
    foundation (`authenticated.rs`, **`sq-km34.1` CLOSED**) has landed, and the work is decomposed
    into **`sq-km34.2–.9`**. **[RECONCILED 2026-12-24]** The MAC-carrying multiplication, the
    batched MAC check that verifies every gate, the checked comparison, threshold disclosure and
-   equality join, and their tamper tests are built, in the trusted-dealer model. The registry
-   wiring remains.
+   equality join, and their tamper tests are built, in the trusted-dealer model and, since
+   2026-12-28, without a dealer (`joint_mac.rs`). The registry wiring remains.
 6. **Distributed randomness (PRSS / dealer-less VSS).** Replace the single-dealer simulation so
    masks/correlated randomness are jointly generated — prerequisite for any real federation and
    for P4/P5 correlated randomness. **Design + seam DONE** (bead **sq-yyro**:
@@ -696,9 +701,10 @@ LANDED on `main`** — see the per-item ✅ DONE notes.
    PRSS-vs-coin-toss decision, dealer-less VSS, the `r = 0` threat; current dealer labelled
    `RandomnessModel::TrustedDealerSim`). The PRSS generator is built behind the
    `DistributedRandomness` trait (`prss.rs`, semi-honest, simulated seed setup), and so are mask
-   generation by coin toss, dealer-less VSS with abort and an unauthenticated `r ≠ 0` test
-   (`coin_toss.rs`, in one process). The authenticated `r ≠ 0` test, a wire format and a
-   deployment gate are OPEN.
+   generation by coin toss, dealer-less VSS with salted commitments and checked answers to
+   complaints (§1.2), and an unauthenticated `r ≠ 0` test
+   (`coin_toss.rs`, in one process). `joint_mac.rs` adds MACs to these masks and argues why no
+   party can steer one to zero. A wire format and a deployment gate are OPEN.
 7. **Network transport + round/byte instrumentation (tier-1 modelled, tier-2/3 real).** Make
    the round-count/comm cost — the dominant real-world cost — observable; prerequisite for ANY
    per-config performance verdict. **DONE (CLOSED):** tier-1 modelled counters

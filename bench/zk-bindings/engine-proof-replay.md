@@ -133,7 +133,7 @@ zk/sparql-evaluator/target/release/examples/engine_replay_proof real \
 
 Obtain the artifact with the existing `export_guest` example and accept its pin
 through a trusted channel; never derive the pin from the offered artifact. Real
-mode requires `RISC0_DEV_MODE` to be unset and `r0vm` to report 3.0.6. Every
+mode requires `RISC0_DEV_MODE` to be unset and `r0vm` to report 3.2.0. Every
 file read has an explicit adapter bound, including the native controller's
 record bound for retained files.
 

@@ -10,7 +10,7 @@
 //! knob — it changes WHEN bytes leave the socket, never the LDP/auth/WAC semantics of the request,
 //! so conformance is unaffected. The effect on wall-clock latency is ADVISORY per the perf-gate
 //! rule; the DETERMINISTIC assertion is the socket-option state (`TcpStream::nodelay()` reads back
-//! `true`), pinned by `tests/tcp_nodelay.rs` for each path.
+//! `true`), pinned by `tests/suite/tcp_nodelay.rs` for each path.
 //!
 //! ## Neither serve path sets it by default (the gap this closes)
 //! - **Plain `axum::serve`** does NOT set `TCP_NODELAY` on accepted connections — an operator must

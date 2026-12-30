@@ -29,6 +29,11 @@
 //! cargo run -p sparq-kb --features query --bin pkg-query -- \
 //!     --sparql 'PREFIX pkg: <https://sparq.dev/ns/pkg#> SELECT (COUNT(*) AS ?n) WHERE { ?s a pkg:Task }'
 //!
+//! # questions about the current tree need its graph, which takes seconds to make:
+//! python3 crates/sparq-kb/ingest/ingest_pkg.py --tree
+//! cargo run -p sparq-kb --features query --bin pkg-query -- \
+//!     --query crate-dependents --arg sparq-shacl
+//!
 //! # optionally materialise the RDFS/OWL-RL closure first (needs --features close):
 //! cargo run -p sparq-kb --features close --bin pkg-query -- --close owl-rl --query task-blocks --arg sq-8thu
 //!
@@ -43,7 +48,8 @@
 use oxrdf::Term;
 use sparq_core::Graph;
 use sparq_engine::QueryResult;
-use sparq_kb::query::{ask_pkg, canned, load_pkg_with_extra, nl_tool};
+use sparq_kb::query::{ask_pkg, canned, load_pkg_with_tree, nl_tool, tree};
+use std::path::PathBuf;
 
 fn usage() -> &'static str {
     "\
@@ -51,14 +57,18 @@ pkg-query — introspect → ground → ask over the ingested PKG (sq-2m6zm.3, s
 
 USAGE:
   pkg-query --list
-  pkg-query --query <name> [--arg <value>] [--extra-graph <path>]… [--close rdfs|owl-rl] [--sparql-only] [--json]
-  pkg-query --sparql '<SPARQL SELECT/ASK>' [--extra-graph <path>]… [--close rdfs|owl-rl] [--json]
+  pkg-query --query <name> [--arg <value>] [--tree <path> | --no-tree] [--extra-graph <path>]… [--close rdfs|owl-rl] [--sparql-only] [--json]
+  pkg-query --sparql '<SPARQL SELECT/ASK>' [--tree <path> | --no-tree] [--extra-graph <path>]… [--close rdfs|owl-rl] [--json]
 
 OPTIONS:
   --list             list the canned introspect/ground queries and exit
   --query <name>     run a canned query by name (see --list)
   --arg <value>      argument for a parameterised canned query ({ARG} substitution)
   --sparql <query>   run a raw SPARQL SELECT/ASK string
+  --tree <path>      the graph of the current tree: skills, research records, crates and
+                     conformance floors (default: target/sparq-kb/tree.ttl). Make it with
+                     python3 crates/sparq-kb/ingest/ingest_pkg.py --tree
+  --no-tree          leave that graph out: only the committed part of the PKG
   --extra-graph <p>  load an extra Turtle file alongside the PKG before querying
                      (repeatable; e.g. an FO overlay — epic sq-mztg8 Metric 1).
                      Its triples participate in --close.
@@ -98,6 +108,8 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut sparql_only = false;
     let mut json = false;
     let mut extra_paths: Vec<&str> = Vec::new();
+    let mut tree_path: Option<&str> = None;
+    let mut no_tree = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -122,6 +134,10 @@ fn run(args: &[String]) -> Result<(), String> {
             "--extra-graph" => {
                 extra_paths.push(next(args, &mut i, "--extra-graph")?);
             }
+            "--tree" => {
+                tree_path = Some(next(args, &mut i, "--tree")?);
+            }
+            "--no-tree" => no_tree = true,
             "--close" => {
                 close = Some(next(args, &mut i, "--close")?);
             }
@@ -130,6 +146,10 @@ fn run(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown argument `{other}`")),
         }
         i += 1;
+    }
+
+    if no_tree && tree_path.is_some() {
+        return Err("pass either --tree or --no-tree, not both".into());
     }
 
     // Resolve the SPARQL to run.
@@ -173,18 +193,40 @@ fn run(args: &[String]) -> Result<(), String> {
         );
     }
 
+    // The graph of the current tree. When it is absent or out of date, say so. A canned
+    // query about the tree stops then if there is no graph: it would answer "none".
+    let needs_tree = query_name.and_then(canned::by_name).is_some_and(|q| q.needs_tree());
+    let mut warnings = Vec::new();
+    let tree_graph = if no_tree {
+        tree::TreeGraph::Absent
+    } else {
+        let here = std::env::current_dir().map_err(|e| format!("no current directory: {e}"))?;
+        let root = tree::repository_root(&here);
+        let file = tree_path.map_or_else(|| root.join(tree::TREE_GRAPH), PathBuf::from);
+        let found = tree::load(&root, &file)?;
+        warnings.extend(found.message());
+        found
+    };
+    if tree_graph.turtle().is_none() && (needs_tree || tree_path.is_some()) {
+        return Err(tree::TreeGraph::Absent.message().unwrap_or_default());
+    }
+    for warning in &warnings {
+        eprintln!("--- WARNING: {warning} ---");
+    }
+
     // Load the store (optionally closed), with any extra graphs merged in first.
-    let graph = load_graph(close, &extra_docs)?;
+    let graph = load_graph(close, tree_graph.turtle(), &extra_docs)?;
 
     // --json: emit the NL-tool envelope (sq-ve5dy) — answer + executed SPARQL +
     // resolved IRIs + grounding confidence — the agent-flavor tool output. Canned
     // queries carry `Confidence::Canned`; a raw query's confidence is derived from its
     // dictionary grounding.
     if json {
-        let envelope = match query_name {
+        let mut envelope = match query_name {
             Some(name) => nl_tool::run_canned(&graph, name, arg)?,
             None => nl_tool::run_raw(&graph, &sparql)?,
         };
+        envelope.warnings = warnings;
         println!("{}", envelope.to_json());
         return Ok(());
     }
@@ -196,30 +238,34 @@ fn run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Load the PKG store (plus any `extra_docs`), optionally under an RDFS/OWL-RL closure.
+/// Load the PKG store (plus the tree graph and any `extra_docs`), optionally under an RDFS/OWL-RL closure.
 /// The closure path is only available when the crate is built with `--features close`.
 /// Shared by both the table output and the `--json` NL-tool envelope so the two cannot
 /// diverge on what data they answer over.
-fn load_graph(close: Option<&str>, extra_docs: &[String]) -> Result<Graph, String> {
+fn load_graph(
+    close: Option<&str>,
+    tree: Option<&str>,
+    extra_docs: &[String],
+) -> Result<Graph, String> {
     let extra: Vec<&str> = extra_docs.iter().map(String::as_str).collect();
     match close {
-        None => load_pkg_with_extra(&extra),
-        Some(profile) => load_closed(profile, &extra),
+        None => load_pkg_with_tree(tree, &extra),
+        Some(profile) => load_closed(profile, tree, &extra),
     }
 }
 
 #[cfg(feature = "close")]
-fn load_closed(profile: &str, extra: &[&str]) -> Result<Graph, String> {
-    use sparq_kb::query::close::{load_pkg_closed_with_extra, Profile};
+fn load_closed(profile: &str, tree: Option<&str>, extra: &[&str]) -> Result<Graph, String> {
+    use sparq_kb::query::close::{load_pkg_closed_with_tree, Profile};
     let profile = Profile::parse(profile)
         .ok_or_else(|| format!("unknown closure profile `{profile}` (use rdfs|owl-rl)"))?;
-    let (g, entailed) = load_pkg_closed_with_extra(profile, extra)?;
+    let (g, entailed) = load_pkg_closed_with_tree(profile, tree, extra)?;
     eprintln!("--- closure: {entailed} entailed triple(s) materialised ---");
     Ok(g)
 }
 
 #[cfg(not(feature = "close"))]
-fn load_closed(_profile: &str, _extra: &[&str]) -> Result<Graph, String> {
+fn load_closed(_profile: &str, _tree: Option<&str>, _extra: &[&str]) -> Result<Graph, String> {
     Err("--close needs the `close` feature: rebuild with --features close".into())
 }
 

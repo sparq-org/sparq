@@ -73,7 +73,7 @@ ex:social {
 
 // [OPUS-4.8] sq-ixc3.1 — JSON-LD: the same Alice/Bob graph as a `@context`-abbreviated node
 // array. Engine-side JSON-LD parsing is the site wasm bundle's opt-in `jsonld` feature
-// (oxjsonld). Compact-IRI keys (`foaf:name`) resolve via the `@context`, `@type` is the rdf:type
+// Compact-IRI keys (`foaf:name`) resolve via the `@context`, `@type` is the rdf:type
 // shorthand, and `@id` carries the node IRI — the linked-data structure the `@…`-keyword
 // highlighting makes legible.
 const JSONLD_SAMPLE = `{

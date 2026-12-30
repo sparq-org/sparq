@@ -262,7 +262,7 @@ impl Setup {
         let seed = parse_seed(&job.challenge_seed32).expect("challenge seed");
         let r0vm = PathBuf::from(
             std::env::var_os("RISC0_SERVER_PATH")
-                .expect("RISC0_SERVER_PATH must name the installed real r0vm 3.0.6"),
+                .expect("RISC0_SERVER_PATH must name the installed real r0vm 3.2.0"),
         );
         assert!(r0vm.is_absolute(), "RISC0_SERVER_PATH must be absolute");
         let r0vm = r0vm.canonicalize().expect("r0vm");

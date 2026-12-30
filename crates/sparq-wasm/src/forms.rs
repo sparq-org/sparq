@@ -1,102 +1,59 @@
-//! sq-q4apb (#2396): the opt-in hosted-web
-//! `Store.deriveForm(data, shapes, focus, format, optionsJson)` forms bridge.
-//!
-//! Exposes `sparq-forms`' existing SHACL-to-form derivation
-//! ([`sparq_forms::derive_form`]) to the hosted `/app` web workbench. The GUI's
-//! runtime adapter (`gui/app/src/lib/forms-bridge.ts`) selects exactly one host
-//! per request: desktop uses the Tauri `derive_form` command, hosted web
-//! feature-detects THIS method on the wasm `Store`. Both hosts return the
-//! [`sparq_forms::FormDescription`] serde JSON **verbatim** — the frontend never
-//! reconstructs keys, groups, or widgets — so this binding serialises with
-//! `serde_json` exactly as the desktop bridge does (`gui/src-tauri/src/forms.rs`),
-//! not with the crate's hand-rolled JSON helpers.
-//!
-//! The call is a stateless one-shot over serialized workspace snapshots (like
-//! the shacl-feature `Store::validate` — not linked: it is behind an independent
-//! feature): it does not consult the receiver's stored triples. `data`
-//! and `shapes` are RDF documents in `format` (the workbench sends N-Quads),
-//! parsed dataset-style so named graphs are preserved — identical to the desktop
-//! bridge's `Graph::load_dataset`. `focus` is a structured RDF-node string (an
-//! absolute IRI or a `_:`-prefixed blank-node label). `options_json` is the small
-//! snake_case object `forms-bridge.ts`'s `formOptionsJson` produces:
-//!
-//! ```json
-//! {"mode": "edit", "shape": "http://example.org/AuditShape"}
-//! ```
-//!
-//! `mode` is `"edit"` or `"view"` (absent defaults to edit, matching
-//! [`sparq_forms::FormOptions::default`]); `shape` optionally pins an explicit
-//! node shape (IRI or `_:` blank-node string) instead of the first applicable
-//! one. Unknown option keys are ignored (forward compatibility).
-//!
-//! This module compiles ONLY under the opt-in `forms` feature, so the default
-//! (lean) browser bundle carries zero forms/serde code.
+//! Stateless SHACL form derivation over serialized data and shapes.
+//! The separate `sparq-forms-wasm` workspace handles validation and editing.
 
-use oxrdf::Term;
-use sparq_core::Graph;
-use sparq_forms::{FormOptions, Mode};
+use sparq_forms::host::{self, HostOptions};
 use wasm_bindgen::prelude::*;
 
 use crate::Store;
 
-/// Parses a structured RDF-node string — an absolute IRI or a `_:`-prefixed
-/// blank-node label — exactly as the desktop Tauri bridge does, so the two hosts
-/// reject the same inputs with the same shape of error.
-fn parse_node(value: &str, field: &str) -> Result<Term, String> {
-    if let Some(label) = value.strip_prefix("_:") {
-        return oxrdf::BlankNode::new(label)
-            .map(Term::from)
-            .map_err(|error| format!("Invalid {} blank node {:?}: {}", field, value, error));
+// Use the browser's JSON reader for the few scalar options. This keeps a
+// second JSON deserializer out of the engine bundle.
+#[cfg(target_arch = "wasm32")]
+fn read_options(text: &str) -> Result<HostOptions, String> {
+    use js_sys::{Array, Object, Reflect, JSON};
+    let value = JSON::parse(text).map_err(|_| "Invalid deriveForm options JSON")?;
+    if !value.is_object() || Array::is_array(&value) {
+        return Err("Form options must be a JSON object.".into());
     }
-    oxrdf::NamedNode::new(value)
-        .map(Term::from)
-        .map_err(|error| format!("Invalid {} IRI {:?}: {}", field, value, error))
+    let object: &Object = value.unchecked_ref();
+    let member = |name: &str| -> Result<Option<JsValue>, String> {
+        let key = JsValue::from_str(name);
+        if !Object::has_own(object, &key) {
+            return Ok(None);
+        }
+        let field = Reflect::get(object, &key).map_err(|_| format!("Invalid {name} option"))?;
+        Ok((!field.is_null()).then_some(field))
+    };
+    let string = |name| {
+        member(name)?
+            .map(|v| {
+                v.as_string()
+                    .ok_or_else(|| format!("Invalid {name} option; expected a string."))
+            })
+            .transpose()
+    };
+    let validate = member("validate")?
+        .map(|v| {
+            v.as_bool()
+                .ok_or("Invalid validate option; expected a boolean.")
+        })
+        .transpose()?
+        .unwrap_or(false);
+    HostOptions::from_fields(
+        string("mode")?.as_deref(),
+        string("shape")?.as_deref(),
+        string("blank_nodes")?.as_deref(),
+        validate,
+    )
 }
 
-/// Parses the snake_case options JSON (`{"mode": …, "shape"?: …}`) into
-/// [`FormOptions`]. Fail-closed on malformed input: a document that is not a JSON
-/// object, an unsupported `mode`, or a non-string `shape` is an `Err` — never a
-/// silent default derivation.
-fn parse_options(options_json: &str) -> Result<FormOptions, String> {
-    let value: serde_json::Value = serde_json::from_str(options_json)
-        .map_err(|error| format!("Invalid deriveForm options JSON: {}", error))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| "deriveForm options must be a JSON object.".to_string())?;
-
-    let mode = match object.get("mode") {
-        None | Some(serde_json::Value::Null) => Mode::Edit,
-        Some(serde_json::Value::String(mode)) if mode == "edit" => Mode::Edit,
-        Some(serde_json::Value::String(mode)) if mode == "view" => Mode::View,
-        Some(other) => {
-            return Err(format!(
-                "Unsupported form mode {}; expected \"edit\" or \"view\".",
-                other
-            ));
-        }
-    };
-    let shape = match object.get("shape") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(shape)) => Some(parse_node(shape, "shape")?),
-        Some(other) => {
-            return Err(format!(
-                "Invalid shape option {}; expected an IRI or _:label string.",
-                other
-            ));
-        }
-    };
-    Ok(FormOptions {
-        mode,
-        shape,
-        ..FormOptions::default()
-    })
+#[cfg(not(target_arch = "wasm32"))]
+fn read_options(text: &str) -> Result<HostOptions, String> {
+    let options = serde_json::from_str(text)
+        .map_err(|error| format!("Invalid deriveForm options JSON: {error}"))?;
+    HostOptions::from_json(&options)
 }
 
-/// The whole bridge as a plain function (the `#[wasm_bindgen]` export is one
-/// `.map_err` away), so the contract is testable on the native target: parse the
-/// two snapshots dataset-style, derive, and return the FormDescription serde JSON
-/// verbatim — byte-identical to what the desktop Tauri bridge returns for the
-/// same inputs.
 pub(crate) fn derive_form_json(
     data: &str,
     shapes: &str,
@@ -104,41 +61,24 @@ pub(crate) fn derive_form_json(
     format: &str,
     options_json: &str,
 ) -> Result<String, String> {
-    let data = Graph::load_dataset(data, format).map_err(|error| {
-        format!(
-            "Could not parse the workspace data graph as {}: {}",
-            format, error
-        )
-    })?;
-    let shapes = Graph::load_dataset(shapes, format).map_err(|error| {
-        format!(
-            "Could not parse the workspace shapes graph as {}: {}",
-            format, error
-        )
-    })?;
-    let focus = parse_node(focus, "focus")?;
-    let options = parse_options(options_json)?;
-    let description = sparq_forms::derive_form(&data, &shapes, &focus, &options);
-    serde_json::to_string(&description).map_err(|error| {
-        format!(
-            "Could not serialize the derived form description: {}",
-            error
-        )
-    })
+    let options = read_options(options_json)?;
+    // Other workspace members can enable review through Cargo feature unification.
+    if options.validate {
+        return Err("Form validation requires FormWorkspace from sparq-forms-wasm.".into());
+    }
+    host::derive(data, shapes, focus, format, &options)
 }
 
 #[wasm_bindgen]
 impl Store {
-    /// sq-q4apb (#2396): derives one complete `FormDescription`
-    /// (SHACL-to-form, DASH widget scoring) from serialized workspace snapshots —
-    /// the hosted-web half of the GUI forms bridge (desktop uses the Tauri
-    /// `derive_form` command; `forms-bridge.ts` feature-detects this method).
+    /// Derives a `FormDescription` from serialized data and shapes.
+    /// Validation requires the separate forms workspace.
     ///
     /// `data` / `shapes` are RDF documents in `format` (the syntaxes
     /// [`Store::load`] accepts; named graphs are preserved dataset-style).
     /// `focus` is an absolute IRI or a `_:`-prefixed blank-node label.
     /// `options_json` is the snake_case `{"mode": "edit"|"view", "shape"?: …}`
-    /// object described in the module docs. Stateless one-shot: the receiver's
+    /// object. Stateless one-shot: the receiver's
     /// stored triples are not consulted.
     ///
     /// Returns the derived `FormDescription` as its serde JSON string, verbatim
@@ -146,10 +86,7 @@ impl Store {
     /// groups, or widgets). Errors — an unparseable graph, focus, shape, or
     /// options document — throw a `JsError`; there is no demo-data fallback.
     ///
-    /// Available only when the crate is built with the OPT-IN `forms` feature —
-    /// the hosted `/app` + site bundle (js `build:wasm`) enables it; the lean
-    /// default bundle does not, and there this method is simply absent (which is
-    /// exactly what `forms-bridge.ts` feature-detects).
+    /// Available with the `forms` feature.
     #[wasm_bindgen(js_name = deriveForm)]
     pub fn derive_form(
         &self,
@@ -169,7 +106,8 @@ mod tests {
     // exactly as the shacl/policy/explain modules do — these native tests exercise
     // the `derive_form_json` function the export is one `.map_err` away from.
 
-    use super::{derive_form_json, parse_options};
+    use super::derive_form_json;
+    use sparq_forms::host::HostOptions;
 
     // The same workspace fixtures the desktop Tauri bridge tests use
     // (gui/src-tauri/src/forms.rs), so the two hosts are pinned to one contract.
@@ -325,22 +263,39 @@ mod tests {
             .contains("shapes graph"));
     }
 
+    fn parse_options(json: &str) -> Result<HostOptions, String> {
+        HostOptions::from_json(&serde_json::from_str(json).expect("options fixture"))
+    }
+
     /// A `_:`-prefixed shape option parses as a blank node (the desktop bridge's
     /// structured-node contract), and unknown option keys are ignored.
     #[test]
     fn blank_node_shape_and_unknown_keys_accepted() {
         let options = parse_options("{\"mode\":\"view\",\"shape\":\"_:b0\",\"role\":\"x\"}")
             .expect("blank-node shape parses");
-        assert_eq!(options.mode, sparq_forms::Mode::View);
-        assert!(matches!(options.shape, Some(oxrdf::Term::BlankNode(_))));
+        assert_eq!(options.form.mode, sparq_forms::Mode::View);
+        assert!(matches!(options.form.shape, Some(oxrdf::Term::BlankNode(_))));
     }
 
     /// `parse_options` on the exact document `formOptionsJson` emits.
     #[test]
     fn parses_bridge_emitted_options() {
         let options = parse_options("{\"mode\":\"edit\"}").expect("bridge options parse");
-        assert_eq!(options.mode, sparq_forms::Mode::Edit);
-        assert!(options.shape.is_none());
-        assert_eq!(options.max_depth, sparq_forms::FormOptions::default().max_depth);
+        assert_eq!(options.form.mode, sparq_forms::Mode::Edit);
+        assert!(options.form.shape.is_none());
+        assert_eq!(options.form.max_depth, sparq_forms::FormOptions::default().max_depth);
+    }
+
+    #[test]
+    fn validation_requires_the_forms_workspace() {
+        let error = derive_form_json(
+            DATA,
+            SHAPES,
+            "http://example.org/alice",
+            "turtle",
+            r#"{"validate":true}"#,
+        )
+        .unwrap_err();
+        assert!(error.contains("FormWorkspace"), "{error}");
     }
 }

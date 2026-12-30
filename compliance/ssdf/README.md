@@ -30,7 +30,7 @@ deploying organization can lift into its own attestation — not a pending exter
 
 **In scope (the producer = sparq project):**
 - The secure-SDLC *gates* — clippy `-D warnings`, CodeQL SAST, `cargo test`/conformance
-  ratchets, Miri, fuzz, the unsafe-count ratchet, cargo-deny advisories/bans/sources/
+  ratchets, Miri, fuzz, the unsafe register check, cargo-deny advisories/bans/sources/
   licenses and cargo-vet (post-merge/nightly, not PR-gating), the CycloneDX SBOM + VEX, SLSA
   build provenance, and the single required `ci-fast` check (core crates).
 - The secure-coding standard (`CONTRIBUTING.md`), the threat model

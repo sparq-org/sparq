@@ -233,3 +233,5 @@ pub fn bind_journal(journal: &Journal, expected: &Request) -> Result<(), Rejecte
 pub(crate) use evaluate::evaluate_prepared;
 #[cfg(all(feature = "authenticated-rdf", not(target_os = "zkvm")))]
 pub(crate) use request_shape::classify;
+#[cfg(feature = "authenticated-rdf")]
+pub(crate) use result::credential;

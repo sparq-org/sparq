@@ -3,6 +3,11 @@
 Date: 2026-07-14  
 Scope: every file supplied under `sparq/` and `registry/`.
 
+> This review describes the July 14 proposal. Its references to a private registry and
+> metered setup runs reflect that proposal. The registry is public. Handles, limits,
+> usage probes and selection rules are visible. Token values and personal details stay
+> out of public records. See the [worker design](orchestration-private-registry-worker.md).
+
 ## Executive verdict
 
 **Do not enable autonomous dispatch or place real provider credentials in the public repository yet.** The design has useful foundations, but the supplied implementation is still Phase 0/1 scaffolding and several of its claimed safety properties do not hold:
@@ -60,7 +65,7 @@ GitHub's own documentation says repository secrets are available to all workflow
 
 The design equates “can push code” with “safe for a model to read” and says approval is the only path by which third-party input reaches a model (`sparq/design-record.md:111-119`). This is an authorization policy, not prompt-injection containment:
 
-- A write collaborator can push repository code but normally cannot read provider tokens, private registry data, or every secret. Letting their text control a secret-bearing agent grants materially more authority than ordinary write access.
+- A write collaborator can push repository code but normally cannot read provider tokens, personal account details, or every secret. Letting their text control a secret-bearing agent grants materially more authority than ordinary write access.
 - A promoted third-party body remains adversarial text. A thumbs-up means a maintainer chose to process it; it does not make instructions embedded in it benign.
 - Event-author gating does not cover nested/transitive content. A trusted maintainer comment can ask the model to review an external PR, after which the model reads the untrusted PR title/body/diff, comments, CI logs, linked issues, web pages, or files. Each may contain instructions.
 - Unconditionally trusting configured bot authors (`sparq/trust-gate.py:33-35`) permits provenance laundering when a bot quotes, summarizes, or copies third-party content.
@@ -85,17 +90,17 @@ GitHub-hosted VMs are ephemeral and are decommissioned after the job, which is u
 
 The job runs `actions/checkout@v4`, latest unpinned npm packages, and an unverified curl-to-shell fallback (`registry/set-up-account.yml:29`, `registry/set-up-account.yml:47-53`). A malicious install can leave a background process on the shared runner and steal both the freshly generated provider credential and a later step's admin environment, even though `ADMIN` is scoped to that later step. `|| true` also converts installation failure into a delayed, confusing login failure.
 
-The trigger checks the *issue author* but not the actor applying the label (`registry/set-up-account.yml:19-23`). A collaborator who can label an old owner-authored issue can start a login. The sign-in URL/code is posted to an issue visible to every reader of the private registry (`registry/set-up-account.yml:63-67`); a reader can race the maintainer and authorize a different account. No post-login check proves which provider account was authorized.
+The trigger checks the *issue author* but not the actor applying the label (`registry/set-up-account.yml:19-23`). A collaborator who can label an old owner-authored issue can start a login. The sign-in URL/code is posted to an issue visible to every reader of the registry (`registry/set-up-account.yml:63-67`); a reader can race the maintainer and authorize a different account. No post-login check proves which provider account was authorized.
 
 **Fix:** pin every action to a full commit SHA, pin CLI versions and verify signed/checksummed artifacts, remove curl-to-shell, and fail immediately if installation fails. Require both `github.actor` and the issue author to be an authorized admin, use a protected environment with an explicit maintainer approval for account enrollment, serialize setup runs, deliver the device code out of band or restrict it to a dedicated private broker, and verify the resulting provider account identity against the enrollment request before registration.
 
 ### S6 — High: cross-repository GitHub credentials are underspecified and overpowered
 
-The design says a public worker reads/writes the private registry with an “automation token” (`sparq/design-record.md:37-39`, `sparq/design-record.md:104-110`) but never defines where that token lives, its lifetime, or its permissions. The public repo's `GITHUB_TOKEN` cannot access the private registry. Storing a PAT or App private key in the public repo recreates the public-secret problem and makes compromise expose private account metadata and lock manipulation.
+The original proposal assumed a private registry that a public worker would read and write with an “automation token” (`sparq/design-record.md:37-39`, `sparq/design-record.md:104-110`) but never defines where that token lives, its lifetime, or its permissions. The target repo's `GITHUB_TOKEN` cannot write to the registry. Storing a PAT or App private key in the target repo risks exposing the authority to change locks.
 
 The setup workflow specifically requests one fine-grained PAT for secret write on `sparq-org/sparq` and issue write on this registry (`registry/set-up-account.yml:4-7`). GitHub fine-grained PATs are limited to resources owned by one selected user or organization, while the named owners are `jeswr` and `sparq-org`. Lines 83-87 then use `ADMIN` for registry issue creation, which will fail for a target-only token. Lines 88-90 invoke `gh` without setting `GH_TOKEN` at all in that step, so comment/close normally fail (and are hidden by `|| true`). See [GitHub's fine-grained PAT limitations](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens).
 
-**Fix:** use `${{ github.token }}` only for operations on the registry in the registry workflow. Mint a distinct, short-lived App installation token for the target repository and use it only for `gh secret set`. For runtime claims, have a private broker authenticate the public job with GitHub OIDC and return a narrowly scoped claim capability; do not put a long-lived private-registry credential or App private key in the public repository.
+**Fix:** use `${{ github.token }}` only for operations on the registry in the registry workflow. Mint a distinct, short-lived App installation token for the target repository and use it only for `gh secret set`. For runtime claims, have a private broker authenticate the public job with GitHub OIDC and return a narrowly scoped claim capability; do not put a long-lived registry credential or App private key in the public repository.
 
 ## 2. Correctness review
 
@@ -159,7 +164,7 @@ The workflow comment says missing `REGISTRY_ADMIN_TOKEN` “no-ops” (`registry
 `ubuntu-latest` in a public repository is currently a free, unlimited standard runner with the stated 16 GB RAM (`sparq/design-record.md:31-39`); larger runners remain billable. See [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions) and [runner specifications](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). The plan still has costs and limits omitted from its model:
 
 - Provider/model subscriptions or API usage are the dominant variable cost.
-- The private `set-up-account` workflow itself runs for up to 20 minutes on `ubuntu-latest` (`registry/set-up-account.yml:17-24`), consuming private-repository included/billable minutes. That is rare, not zero.
+- In the proposed private deployment, `set-up-account` runs for up to 20 minutes on `ubuntu-latest` (`registry/set-up-account.yml:17-24`), consuming private-repository included/billable minutes. That is rare, not zero.
 - Artifact/cache/log storage can be billed, and public jobs remain subject to concurrency, job, API-rate, availability, and abuse controls. “Unlimited minutes” is not a capacity/SLA guarantee.
 - The public runner has only 14 GB SSD as currently documented, which may be a tighter Rust workspace constraint than RAM. No preflight estimates disk/RAM or bounds worker fan-out.
 
@@ -192,14 +197,14 @@ Debouncing main CI for 30-60 minutes can starve forever under steady merges and 
 
 ### D4 — Critical: cross-repo token flow has no viable least-privilege implementation as written
 
-GitHub's secrets API can set/list metadata but cannot return a stored secret's plaintext. Therefore the public worker cannot retrieve the selected token from the private registry by API; option A necessarily duplicates the plaintext into the public repo, and option B requires a live broker. The current design sits between those choices: selection happens privately, `secret_ref` crosses to the public worker, and `toJSON(secrets)` exposes all public-repo secrets (`sparq/design-record.md:68-102`; `registry/README.md:75-80`).
+GitHub's secrets API can set/list metadata but cannot return a stored secret's plaintext. Therefore the public worker cannot retrieve the selected token from the registry by API; option A necessarily duplicates the plaintext into the public repo, and option B requires a live broker. The current design sits between those choices: the registry selects an account, `secret_ref` crosses to the public worker, and `toJSON(secrets)` exposes all public-repo secrets (`sparq/design-record.md:68-102`; `registry/README.md:75-80`).
 
 The operator documentation is contradictory about the source of truth: the design's maintainer checklist says to put account tokens in private-repo secrets (`sparq/design-record.md:149-153`), the registry README says token values live only in its repository/organization secrets (`registry/README.md:29-30`), but the setup workflow explicitly stores them in the public target repository (`registry/set-up-account.yml:25-27`, `registry/set-up-account.yml:81-82`). Following the wrong instruction either leaves workers unable to retrieve plaintext or puts credentials in the higher-risk public boundary without informed sign-off.
 
 At least four distinct authorities are being conflated:
 
 1. public repo issue/branch/PR write;
-2. private registry metadata/claim read-write;
+2. registry metadata/claim read-write;
 3. target repository secret administration during rare enrollment; and
 4. provider model invocation.
 
@@ -209,7 +214,7 @@ A stable PAT/App token spanning them creates a high-value, long-lived credential
 
 ## 4. Additional implementation gaps
 
-- The private `select-and-claim`, stale groomer, worker, trust workflows, batcher, debounce logic, and auto-close path are future prose rather than reviewable code (`sparq/design-record.md:139-147`; `registry/README.md:51-67`). None of their safety claims should be treated as implemented controls.
+- The proposed `select-and-claim`, stale groomer, worker, trust workflows, batcher, debounce logic, and auto-close path are future prose rather than reviewable code (`sparq/design-record.md:139-147`; `registry/README.md:51-67`). None of their safety claims should be treated as implemented controls.
 - The readiness and trust self-tests exercise only happy-path pure functions (`sparq/ready-issues.py:92-127`; `sparq/trust-gate.py:58-80`). Add adversarial integration tests for concurrent dispatch, edited approvals, nested untrusted PR content, API truncation/failure, multiple labels/partitions, native dependencies, cancellation, lease expiry, and secret-bearing job isolation.
 - `fetch_permission()` discards all error detail (`sparq/trust-gate.py:47-55`). Failing closed is correct, but emit a non-sensitive reason/metric so an outage is distinguishable from a genuine untrusted user and cannot silently stall the fleet.
 - The setup provider parser defaults to Anthropic on missing/ambiguous text (`registry/set-up-account.yml:37-45`). Require a structured issue form value and reject ambiguity; silent defaulting can enroll the wrong credential type.

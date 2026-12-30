@@ -76,6 +76,11 @@ impl<'a> ExactTimeline<'a> {
         })
     }
 
+    /// The digits after the decimal point of the seconds, without trailing zeros.
+    pub fn fraction(self) -> &'a str {
+        self.fraction
+    }
+
     /// The value in microseconds on the UTC timeline, rounded towards the past.
     ///
     /// Never decreases along [`compare_total`](Self::compare_total), so it can abbreviate
@@ -118,6 +123,13 @@ impl<'a> ExactTimeline<'a> {
     pub fn compare_total(self, other: Self) -> Ordering {
         self.compare_instant(other)
             .then(self.has_timezone.cmp(&other.has_timezone))
+    }
+
+    /// Equality key within one temporal family. The fields are timezone
+    /// presence, whole seconds adjusted for any offset, and fractional digits
+    /// without trailing zeros. Use `ExactTemporal::kind` to distinguish families.
+    pub fn equality_key(self) -> (bool, i128, &'a str) {
+        (self.has_timezone, self.seconds, self.fraction)
     }
 
     fn compare_instant(self, other: Self) -> Ordering {

@@ -41,18 +41,21 @@ images. See the crate README for the toolchains.
 Construct a trusted `Request` with the original query, issuer keys and verification
 method IRIs, modes and the allowed `ProofMethod::declaration()` entries.
 [VCQ-REQ-14](../../site/specs/zksparql-answers.typ) permits each method IRI
-only once per request. To follow the spec, offer `FullDisclosure` and
-`FullDisclosureEcdsa` in separate requests because both use `full-disclosure:v1`.
+only once per request, and `Request::digest` refuses a repeated IRI with
+`Rejection::InvalidRequest`. Offer `FullDisclosure` and
+`FullDisclosureEcdsa` in separate requests because both use `full-disclosure:v4`.
+A request with an agreed `commitment` may offer only `ResultKind::Exact`
+methods and is refused the same way otherwise.
 
-Selecting by (method IRI, cryptosuite) pair is a local extension. The comparison
-allows the same IRI for different suites and rejects duplicate pairs.
 Choose the trusted adapter matching both `method` and `suite` in the local presentation.
 
 Write the query in SPARQL 1.2. A `VERSION` other than `"1.2"`, or
 `MINUS` inside `EXISTS` or `NOT EXISTS`, returns `Rejection::UnsupportedQuery`.
+So does `EXISTS` together with `GRAPH` in the zkVM, re-evaluation and TEE methods;
+`MINUS` or full disclosure covers such a query.
 
 Generate a fresh random challenge, set the audience, set the byte and SELECT row
-limits and use a half-open validity window in Unix seconds. This bearer profile
+limits and use a validity window in Unix seconds, both ends included. This bearer profile
 rejects a nonempty `required_checks`. Store the request before giving it to a holder.
 
 ```rust
@@ -84,18 +87,32 @@ its expected audience and one durable atomic `ChallengeStore` shared across meth
 and instances. Use `Options::salt` only to reopen an agreed commitment. The
 evidence hooks on the trait alone do not implement the protocol checks.
 
+Full disclosure, disclosed re-evaluation, TEE and zkVM share
+[canonical SELECT answers](../zk-query-proofs/references/authenticated-rdf-model.md#select-results).
+An absent time zone means UTC. Bags sort by projected terms and use bounded
+RDFC-1.0 for blank-node ties that the positions of the nodes leave open. Read
+`_:b0`, `_:b1`, … as first occurrences in final row and column order. With `ORDER BY` in the underlying evaluator,
+rows tied on every key and differing only in blank nodes reveal the order of
+the credential's own labels. `verify` rejects malformed tables with
+`Rejection::ResultForm`. The exact method and compact zkRDF matches use the same row
+order, but the exact method has its own sequence for `ORDER BY`, which its
+verifier checks. Ordered and typed zkRDF matches show the sequence of their
+proofs. The circuit keeps its own row order and blank numbering.
+
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
-  RDF triples with a `sparq_vc::SigningKey`. `GRAPH` reads the
-  credential graphs, whose names are blank nodes, and `vcq:verifiedIssuers`.
-  `ZkVm::development()` uses public evidence for replay.
-- `DisclosedReevaluation` (`disclosed-reevaluation:v1`) and `TeeAttestation`
-  (`tee-attestation:v1`) default to `Wallet::ed25519`. Like `ZkVm`, both
+   RDF triples with a `sparq_vc::SigningKey`. Full disclosure needs at least one
+   `cred:credentialSubject` on the credential root for every suite. `GRAPH`
+   reads the credential graphs, whose names are blank nodes, and
+   `vcq:verifiedIssuers`. `ZkVm::development()` uses public evidence for replay.
+- `DisclosedReevaluation` (`disclosed-reevaluation:v2`) and `TeeAttestation`
+  (`tee-attestation:v2`) default to `Wallet::ed25519`. Like `ZkVm`, both
   support all seven V5 suites and use `request.digest()?` as the V5 nonce.
   Use `DisclosedReevaluation.with_suite(suite)` for public evidence and
   `TeeAttestation::confidential_space(policy)?.with_suite(suite)` or
   `TeeAttestation::nitro(root, pcr0, max_age_ms)?.with_suite(suite)` for
   private evaluation. Both constructors return `Err(Rejection::InvalidRequest)`
-  for a `maxAge` outside `MAX_AGE_RANGE_MS` (1 to 600000 ms). The prover also
+  for a `maxAge` outside `MAX_AGE_RANGE_MS` (1 to 600000 ms). On Confidential
+  Space, a launch that overrides the command or the environment is refused. The prover also
   needs `.with_enclave(Box::new(enclave))`, an `Enclave` that runs one
   `EnclaveRequest` and returns its `EnclaveResponse`. Without one, `prove`
   returns `Rejection::BackendUnavailable`. Use the common `verify` above
@@ -110,6 +127,8 @@ evidence hooks on the trait alone do not implement the protocol checks.
   pin for this journal format. These methods use bearer credentials.
 - For P-256 `ecdsa-rdfc-2019`, put `sign_p256(&triples, method, &key)?` in
   `Wallet::ecdsa` and pin the compressed SEC1 bytes with `Key::P256Rdfc`.
+  Use a `p256::ecdsa::SigningKey` from `p256` 0.14 for `sign_p256`, `sign_vc_jwt`
+  and `sd::issue`. Get the point with `key.verifying_key().to_sec1_point(true)`.
   Offer `FullDisclosureEcdsa` or configure the receipt or replay adapter with
   `.with_suite(VmSuite::EcdsaRdfc2019)`. The verifier pins the suite per key.
 - For compact ES256 use `Key::Es256` with a compressed P-256 key. Import
@@ -152,6 +171,25 @@ evidence hooks on the trait alone do not implement the protocol checks.
   at least one `cred:credentialSubject`. Omit `vcq:verifiedIssuer` throughout.
   Repeating the issuer IRI and canonical document yields `Rejection::Credential`
   even with a fresh Merkle salt or a different ECDSA proof creation time.
+- For the indexed Merkle member, use
+  `Circuit::prepare_with_profile(compiler, query, bounds, mode, OpeningProfile::Indexed { run, presence })`.
+  Issue with `sparq_merkle_suite::indexed::issue`, store the credentials in
+  `Wallet::indexed` and authorize the issuer with `Key::IndexedSchnorr`.
+  Its method offer uses `sparq_zk_query::request::INDEXED_METHOD`.
+  A sorted range (`presence: false`) that fixes the object or bounds it by an
+  interval returns `Rejection::IndexedRangeObjectKeys` before compilation,
+  because its circuit can be too large to prove reliably. Ranges over a
+  predicate alone and presence openings are available. A filter outside the
+  range repeats the key check for each row, so keep `rows_per_table` small.
+  Use `Circuit::prepare` otherwise.
+  Opened scans admit one credential per issuer and map a repeated issuer to
+  `Rejection::InvalidProof`. Even in hidden mode an accepted opened proof shows
+  that the credentials have different issuers and that no scan selected more than
+  `run` statements of one credential. The declaration says so with
+  `Disclosure::OpenedScans` (revealed mode: `SignaturesAndOpenedScans`). Show
+  this to the holder before asking for consent. Full indexed openings map duplicate pairs of issuer
+  and unsalted content to `Rejection::Credential` regardless of tree salt. See the
+  [query skill](../zk-query-proofs/SKILL.md) for profile and run selection.
 - `SelectiveDisclosure` reads `Wallet::selective`. Use `sd::issue` with a P-256 key
   and pin its compressed SEC1 public key as `Key::P256`. Keep the base proof private. For
   each base proof, present at most one view. The holder and verifier check the
@@ -187,7 +225,7 @@ evidence hooks on the trait alone do not implement the protocol checks.
   mandatory indexes, which can include other statements.
 - `ZkRdf` requires its own BBS term slots by construction and reads `Wallet::zkrdf`. Use [`sparq_zkrdf::issue`](../zkrdf/SKILL.md)
   for ground N-Triples. Pin each issuer's validated G2 key with `Key::Bbs`,
-  offer `ZkRdf.declaration()` and allow `Mode::Disclosed`. Use the same
+  offer `ZkRdf.declaration()` and allow `Mode::Hidden`. Use the same
   `exchange` function with `&ZkRdf`. The adapter passes the request digest as
   the inner challenge. Use distinct keys. Present one to four contributing
   credentials, at most one per issuer IRI. Unused wallet entries do not count.
@@ -210,6 +248,12 @@ A false ASK yields `Rejection::RequiresCompleteDataset` for selective disclosure
 and `Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable)` for zkRDF, the
 specification's `RESULT_NOT_PROVABLE_ERROR`. Treat each refusal as a failure
 to establish the answer.
+
+## zkRDF answers
+
+`ZkRdf` accepts one basic graph pattern with optional integer or date bounds.
+The verifier sees the masked statements and tested bounds. The lender demo's
+positive ASK hides the amount.
 
 Offer `ZkRdf.declaration()` for true ASK and check `ResultKind::Contained`.
 Both ASK profiles require a basic graph pattern with optional integer or
@@ -244,6 +288,12 @@ Query-only integer inputs use the constant rules, including subtype
 checks. The result retains each original RDF spelling.
 Its credentials, key entries and proofs are separate from `ZkRdfMatches`.
 Regenerate requests and presentations when changing the offer.
+
+For filters and BIND expressions over terms that the answer shows, issue with
+`sparq_zkrdf::Profile::CompactMatches`, authorize `Key::BbsCompactMatches` and
+use `ZkRdfCompactMatches` in the same way. It accepts the queries of the typed
+method too and replaces their range proofs by one shorter proof. See
+[expressions over shown terms](../zkrdf/SKILL.md#expressions-over-shown-terms).
 
 By default the holder refuses rows missing an OPTIONAL witness or a
 provable comparison operand. To allow the holder to omit these rows,
@@ -367,3 +417,196 @@ Reissue older matches credentials to change their order. Views reveal
 graph sizes and stable positions can link presentations. Without DISTINCT,
 witness count and shape are visible. Multiplicities are lower bounds. The
 verifier relies on issuers deduplicating triples before signing.
+
+## Exact bounded answers
+
+**Answers cover only the credentials the holder presents.** The holder can omit other eligible credentials, changing counts, rankings and absence. Set `min_credentials` to at least one for non-monotone plans. Admission conservatively requires this for negation, MINUS, OPTIONAL, groups, aggregates, slicing (including ORDER BY with LIMIT), IF and existence or compound Boolean values. For completeness use an issuer-certified collection or an agreed dataset. Include a credential count in the query if the verifier needs to see it.
+
+Upgrade both endpoints together to experimental, externally unaudited `algebra-bn254-v16` for every exact shape, including age and linkable answers. Regenerate pre-v16 setup, pin the compiler revision with the full artifact and verifier key digests in trusted configuration and recreate requests. Method identifiers stay unchanged.
+In [exact comparisons](references/exact-queries.md), a missing dateTime zone means UTC.
+Different recognized literal classes compare unequal. ORDER BY, MIN and MAX
+keep the [exact method’s tie rules](references/exact-order.md#ordering-and-aggregates).
+The setup header omits the compiler revision. Your application must check trusted revision metadata before calling `ReleaseSlot::receive`, which rejects earlier profiles before download and validates the key. `Incoming` takes only the verifier key pin. When pinning the full artifact, compare its SHA-256 with the trusted digest inside `fetch` before returning the bytes.
+Local matrix validation checks the actual order. For stored requests call `StoredRequest::check_profile(bytes)?` before setup retrieval or `HolderCache::prefetch`. It checks the size limit, exact compact JSON round trip, `QueryRequest` type and a single exact proof method with the current profile. Duplicate members fail this check.
+Use compact JSON with object keys recursively sorted as in RFC 8785 (by UTF-16 code units), including inside arrays. Sorting by code point gives a different order for supplementary characters. The profile screen follows the active JSON number backend. Only the full reader checks the typed request. Keep array order and duplicates in result rows. This rule also covers RDF JSON parameters, SELECT statement inputs and presentations, even with `serde_json/preserve_order`.
+Recreate any insertion-ordered requests with `StoredRequest::create` and produce fresh presentations. Reordering an old request by hand can leave a stale digest. After approval, always use `read` or `read_pinned` on the same bytes. `ReleaseSlot::receive` already screens incoming requests. Direct `prove_many` timing can reveal cache reuse.
+On a cache miss, `HolderCache::prefetch` checks the supplied verifier pin against the compressed verifier key after parsing the setup header and before decoding points. A mismatch returns `Error::Key`. A match still requires full decoding, a pin check on the decoded key and local validation. The cache lookup and `VerifierKey::register_own` use the digest of the entire setup.
+
+For the experimental `exact-g16` row, generate the verifier's own `sparq_zk_exact::Setup`, obtain `owner = setup.verifier()?` and call `HolderCache::prefetch` with the requested VK digest and encoded setup before accessing the wallet. Fetch unconditionally, including on cache hits.
+The adapter forwards its default `fast-prover` feature to `sparq-zk-exact`. [Run either backend](references/exact-prover.md) with defaults for portable Rust or `--no-default-features` for stock arkworks.
+Check `sparq_zk_exact::PROVER` and the routing row's `prover` field (`portable` or `arkworks`). Both are [variable-time](../../crates/sparq-zk-exact/README.md#holder-prover-and-timing).
+Both use the same setup decoder and key checks. Local approval and registration report inconsistent key vector lengths as `Error::Key` and consistent dimensions that disagree with the local template as `Error::Plan`.
+Use `ExactG16::new(owner, approved, origin, select, consent)?` with an independently authenticated peer origin. At wallet import push the result of `sparq_zk_exact::Imported::import(&credential)?` into `Wallet::columns`. Use only the method declaration and `Key::Columns` issuers sharing the driving licence schema. The declaration pins the singleton allowed type list.
+Selection receives `&sparq_zk_exact::Request` before wallet access. Return `Some(index)` for local processing or `None` to decline. Consent receives `(&Request, &Evidence)` from `sparq_zk_exact` after self-verification. Return true only to authorize the actual disclosure.
+The comparison adapter returns `Rejection::Refused` on failure and has no send scheduler. Use the scheduled draft carrier for exchanges. Keep the challenge tied to the originating session and credit only that session. Offer the method's own declaration and use `AnswerPresentation::encode` for its fixed-width multibase fields. The exact ASK can return false.
+The exact comparison adapter writes compact JSON with object keys sorted
+recursively, including when a dependency enables `serde_json/preserve_order`.
+SELECT columns, row order and duplicate rows stay intact. Recreate older
+insertion-ordered presentations with a fresh challenge. The decoder rejects
+duplicate keys and requires byte-for-byte agreement with the encoder.
+The comparison adapter supports listed keys and one bearer credential. It uses the local half-open window. The nested draft measurement uses a separate stored request with `allowed_types: vec![columns::LICENCE.into()]` and inclusive clock checks. Call `stored.present(&approved, origin, &wallet.columns, slot, select)`.
+See the [exact crate](../../crates/sparq-zk-exact/README.md) for designated trust,
+issuer assertions and the unaudited disclosure target.
+
+For checked exact ASK, SELECT or CONSTRUCT use the draft carrier directly. Set the credential
+minimum and maximum (up to four), `checks: Checks::default()` with the
+desired `validity_time`, `earliest_created` (Unix milliseconds),
+`holder_binding` (IRIs of listed issuers, empty means all) and `status` overrides.
+Construct a `StatusPolicy` with the digests of independently validated
+`Snapshot` values and explicitly set `allow_missing`. Keep `trust_list` and
+`input_commitment` absent unless requested. For a pinned list use
+`TrustList::pin(url, &issuers)?` and preload its exact bytes. For agreement
+use `Agreement::create` on the ordered imported entries and send only the
+commitment to the requester. Reuse of that commitment is linkable.
+
+For [per-verifier pseudonyms](references/exact-pseudonym.md), set `checks.pseudonym = Some(Pseudonym { label: "vote-2027-03".into(), uses: 1 })`, leave `holder_binding` absent and generate a separate setup. Use a positive minimum and the same signed holder key throughout. Supply `Inputs.keys` and `choose_use: Some(&choose)`. Show the authenticated domain, label and limit before choosing a private index. Repeated indices disclose the same value in that scope. Implement `AcceptOnce::accept_once_with_pseudonym` to consume both values atomically. Read `Acceptance::pseudonym` after verification. Local `Evidence::pseudonym` alone consumes nothing.
+
+For [issuer-signed status](references/exact-status.md), set
+`checks.signed_status = Some(SignedStatus { max_age_seconds, lists })`.
+Supply revocation for every issuer and both summaries for issuers signing both purposes.
+Keep `checks.status` and `input_commitment` absent. Use hidden keys.
+Show all named lists to the holder. Everyone learns that each selected credential belongs to a named list with a clear entry at its signed instant.
+The proof keeps the index and the choice among lists and issuers private. Naming a single list can identify it.
+The holder hides only among issued clear entries. `snapshot.clear()` is an upper bound. Refuse summaries that `conflicts`.
+Supply whole lists to all holders alike through `Inputs.snapshots`, without per-index retrieval.
+Later revocation counts from the next summary. Reuse the same revocation-only setup across list layouts for a fixed query shape. Adding suspension selects a separate setup.
+
+Generate `Setup::generate_for(&request)?`, retain its owner key and validate
+the full artifact as above. Call `StoredRequest::create(request, &owner, session)?`.
+For an incoming artifact use `slot.receive(incoming, fetch, &wallet.columns, &inputs, select)`.
+Build `service::Incoming { request: bytes, origin, pin: owner.digest(), issuers }`
+with `service::IssuerSource::Resolved(issuers)` or `service::IssuerSource::Pinned(list_bytes)`.
+Public checks on the request, origin, pin and release window precede retrieval.
+The `fetch` closure returns `Result<Vec<u8>>`. Budget for cold validation on each call.
+For previously approved local keys use `StoredRequest::read_pinned(bytes, list_bytes, &approved)?` or
+`StoredRequest::read(bytes, issuers, &approved)?`. Call
+`present_many(&approved, origin, &wallet.columns, &inputs, slot, select)`
+with local `Inputs { keys, snapshots, agreement, ..Default::default() }`.
+Each approval keeps the last public request, its admitted plan and the local matrix digest together.
+Only the same complete request and digest reuse that plan. Otherwise the holder admits the new request and uses its own plan.
+Each proof checks the assignment and verifies locally.
+Selection returns `Some(vec![0, 1])` for two entries or `None` to decline.
+Before fetching the artifact choose `at`, an absolute UTC second inside
+the window. Allow time for cold validation, proof creation, approval and delivery.
+Use `service::ReleaseSlot { at, clock: &service::UtcClock, consent: &confirm }`.
+For another trusted clock implement `service::ReleaseClock` with `now()` and
+`wait_until(second)` in Unix seconds. The blocking service calls `confirm`
+only after validating the candidate and checking the encoded size. Finish
+approval before `at`. The service waits for the agreed second even after a
+local decline. An early wakeup or missed second refuses. Do not send local
+errors or progress. For local evidence only use `approved.prove(&request,
+origin, &wallet.columns, select, confirm)` or `prove_many` with `&inputs`
+before the selection callback. Verify on the original
+stored request. Evidence verification alone never consumes a challenge.
+Use `IssuerKey::Hidden(public_key)` for this method. Regenerate artifacts for
+holder binding. `Snapshot::new` accepts up to `Snapshot::MAX_BITS` bits.
+The routing driver records checked draft cases in separate `age-*` rows.
+
+### Linkable exact answers
+
+Only use the experimental draft method `urn:sparq:vcq:method:exact-g16-linkable:compact:v3`
+with explicit consent. The sole additional disclosures are each credential's
+stable digest and signature. **Any verifier, observer or the issuer can link
+all presentations of that credential.** ML-DSA-44 makes only the issuer
+signature post-quantum. Groth16 soundness remains classical.
+
+1. Use [native column issuance](../merkle-credentials/SKILL.md#revealed-column-signatures).
+   Pin exactly one issuer with `IssuerKey::Linkable(key)`, no trust list and
+   equal positive minimum and maximum. Inspect `request.method()`, `request.suite()`
+   and `request.link_key()`. The wire mode is `revealed`.
+2. Use `Setup::generate_for` and the full holder check for this shape. The
+   two native schemes share the matrix. Read with `StoredRequest::read` and
+   your independently resolved issuer. Call `Imported::import_linkable(&credential)?`.
+3. Use `Inputs { allow_linkable: true, ..Default::default() }` with `present_many`
+   or `prove_many` only after authorizing this disclosure. Default inputs
+   refuse it. Agreements and presentations sort the slots by digest. Verification
+   uses the original stored request. There is no fallback between methods.
+
+The routing driver includes both native schemes alongside hidden age,
+join-absence, payment-bag and group-count. `Approved::constraints()` reports
+the matrix size. Linkable proof bytes include all digest and signature pairs.
+
+### Joint exact answers
+
+Several holders can answer one request without showing each other their credentials. Three computing parties make the proof on secret shares with `Approved::joint`, `joint::Session::contribute`, `joint::Session::compute` and `StoredRequest::present_joint`. The verifier's code and the presentation are the ordinary ones.
+Soundness does not depend on the parties. Privacy needs at least two honest parties and a third that follows the protocol. Read [how to run it, what it covers and who learns what](references/exact-joint.md).
+
+### Post-quantum exact answers
+
+Use `urn:sparq:vcq:method:exact-whir:v1` directly through `sparq_zk_exact`.
+The zero knowledge of masked WHIR has no published proof.
+
+1. [Issue registry credentials](../merkle-credentials/SKILL.md#registry-credentials).
+   Each issuer signs private credential messages and a public registry root separately.
+2. List only `IssuerKey::Registry { key, root }` entries with a common schema.
+   Set `max_bytes` to at least `Request::explain().encoded_bytes` within the 1 MiB
+   presentation cap. Save `StoredRequest::create_pq(request, session)?`.
+3. The holder resolves current roots independently and calls `StoredRequest::read_pq`.
+   Use `Imported::import_registry(&credential, &root, &membership)?` for wallet import.
+   Set a positive `Inputs::min_registry` for **every listed root**. Zero refuses
+   before selection. The signed leaf count is an issuer claim. For binding supply
+   the private preimages in `Inputs::holder_secrets`, never derived from a classic key.
+4. Call `present_pq(origin, &wallet, &inputs, slot, select)` with an authenticated
+   origin. Consent follows self-verification. Timing can reveal cached queries.
+   `pq::prove` gives the holder `Error::TooManyRows` when the answer exceeds
+   `max_results`. Keep it local. `present_pq` reports only a refusal.
+   Call `pq::forget_keys()` after all concurrent requests finish to clear the cache.
+5. Call `verify_pq(bytes, domain, store)` on the verifier's original request with a
+   durable shared `AcceptOnce` store. Credit only the accepted session. After restart
+   use `StoredRequest::restore_pq` with the verifier's own saved bytes, issuers and session.
+   Never restore a carrier that a holder returned.
+
+For compact `LICENCE3` trust lists, pin each epoch with `TrustList::pin` and use
+`read_pinned_pq` and `restore_pinned_pq` with the exact list bytes. The presentation
+includes the list. For an ordered dataset use `Agreement::create_pq`, send its
+commitment as `input_commitment` and supply the agreement in `Inputs::agreement`.
+Keep the opening private. Reuse links presentations. Linkable suites are refused under
+this method.
+
+### Post-quantum answers in JavaScript
+
+The unpublished [`sparq-zk-exact-wasm`](../../crates/sparq-zk-exact-wasm/README.md) crate
+runs the same verifier and holder on wasm32, in a browser worker or Node. Proofs cross
+between it and native builds. Build the bindings from source.
+
+- As verifier, call `VerifierRequest.create(JSON.stringify(template), session)`. Save `carrier()`, the issuer JSON and
+  the 32-byte session, then `VerifierRequest.restore(carrier, issuers, session)` and
+  `await verify(presentation, domain, acceptOnce)`. The callback must check the window and
+  record the challenge in one durable transaction. Only `"accepted"` accepts.
+  Parse the returned JSON for `session`, `answer` and any `select` or `graph` result.
+- As holder, call `HolderRequest.read(carrier, issuers)`, `explain()`, then
+  `present(origin, wallet, selection, minRegistry, at, clock, consent)` with a `Wallet`
+  filled by `importCredential`, `addHolderSecret` and `addStatusSnapshot`.
+  Pass wallet indices as a `Uint32Array` in dataset order. Use Rust for presenting
+  against an input commitment. JavaScript supports verification of these requests.
+- The template is JSON with `query`, `domain`, `from`, `until`, `maxBytes`, `maxResults`,
+  `minCredentials`, `maxCredentials`, `allowedTypes` and either `issuers` or
+  `trustList: {url, content}`. Optional members are `inputCommitment` and `checks`
+  (`validityTime` and `earliestCreated` in milliseconds, `holderBinding` as a list of
+  issuers where an empty list binds all, `status: {accepted, allowMissing}`). `from` and
+  `until` are seconds. Set `allowedTypes` to `["https://licensing.example/vocab#DrivingLicence"]`.
+  Parse `explainTemplate(JSON.stringify(template))` for `encodedBytes`, `firstFailure`
+  and `publicTail`, which is true if the verifier evaluates the final expressions itself.
+- JSON binary members use multibase `u`. Encode the bytes from `pinIssuers` for
+  `trustList.content`. Pass the raw bytes to `readPinned` and `restorePinned`.
+  Native issuers encode keys, credentials and registrations with `wire::encode_*`.
+- To sign data in JavaScript, call `issueCredentials(schema, method, seed, documents)` with a
+  tag such as `LICENCE3`, a random 32-byte seed and N-Triples documents of one issuer in the
+  [signed-table profile](../merkle-credentials/SKILL.md#signed-tables). Each document needs one
+  root with the types `cred:VerifiableCredential` and `DrivingLicence`. Parse the result for
+  `issuers` and `credentials`. Every call starts a new registry, so sign all documents of a
+  registry together. `minRegistry` counts them.
+- `Refused` is the holder's only error for a request. Keep verifier diagnostics local.
+
+### General exact queries
+
+Use the [setup, credential and result guide](references/exact-queries.md) for each schema. Set the credential and result bounds before `Setup::generate_for(&request)?`. The statement covers the full answer, including every occurrence up to the requested limit. Keep `Error::TooManyRows` local.
+
+A presentation shows that the data met the listed conditions, and a refusal can mean that it did not. The verifier must therefore name the conditions in the request, and the consent callback receives the proved list in `Evidence::conditions`.
+
+Read `Plan::conditions()` or `Plan::explain(query, slots, max_results, schema).conditions`. Set `request.checks.conditions` to exactly that list. The canonical order is `few-rows`, `no-blank-key`, `short-iri`, `short-text`, `total-range`. An empty list omits `dataConditions`. See [which rows each condition checks](references/exact-queries.md#data-conditions).
+Use `Inputs { allow_conditions: true, ..Default::default() }` with `prove_many` or `present_many` only after authorizing the conditions. Keep `Error::OutsideConditions(condition)` private. It precedes consent and the scheduled service reports only a refusal. The comparison adapter uses `Wallet::allow_conditions` and returns the list in `AnswerPresentation::conditions`.
+
+### Query profile
+
+See [operators and bounds](references/exact-queries.md#query-profile), [ordering and aggregates](references/exact-order.md#ordering-and-aggregates), [final projections](references/exact-order.md#final-projections) and [closed SELECTs](references/exact-order.md#closed-public-patterns). A condition cannot resolve an ambiguous private choice, increase a resource limit or extend the encodings.

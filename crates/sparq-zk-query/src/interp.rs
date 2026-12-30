@@ -121,10 +121,31 @@ impl Trace {
     }
 }
 
-/// A complete credential's cells, supplied in full to the opening contract.
+/// A complete credential's cells. Signed cells retain the member for graph
+/// assembly and, for indexed openings, the issuer and unsalted content.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialCells {
     pub quads: Vec<[Cell; 4]>,
+    pub(crate) source: CellSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CellSource {
+    Supplied,
+    Poseidon,
+    Indexed(oxrdf::NamedNode, Word),
+    #[cfg(not(target_arch = "wasm32"))]
+    Ecdsa,
+}
+
+impl CredentialCells {
+    /// Construct an unauthenticated operator fixture. Signed inputs use `Credential::cells`.
+    pub fn supplied(quads: Vec<[Cell; 4]>) -> Self {
+        Self {
+            quads,
+            source: CellSource::Supplied,
+        }
+    }
 }
 
 /// Complete default and named views. Counts refer to signed input quads.
@@ -227,7 +248,8 @@ pub fn evaluate_dataset(
         dataset.push(*quad);
     }
     let mut tables: Vec<Table> = vec![];
-    for node in &plan.nodes {
+    let access = plan.validated_access()?;
+    for (node_id, node) in plan.nodes.iter().enumerate() {
         let input = |id: NodeId| &tables[id as usize].rows;
         let schema = |id: NodeId| &plan.nodes[id as usize].output.variables;
         let mut rows = match &node.operator {
@@ -235,13 +257,23 @@ pub fn evaluate_dataset(
                 closed::evaluate(op, node, plan, &tables, &dataset, input_dataset, &params)?
             }
             Operator::Unit => vec![vec![]],
-            Operator::Scan(pattern) => scan_rows(
-                pattern,
-                &node.output.variables,
-                dataset.iter(),
-                &params,
-                None,
-            ),
+            Operator::Scan(pattern) => {
+                let mut selected = Vec::new();
+                let rows = if let Some(scan) = access.scans.iter().find(|s| s.node == node_id) {
+                    let mut rest = dataset.as_slice();
+                    for &count in &input_dataset.counts {
+                        let (rows, tail) = rest.split_at(count);
+                        rest = tail;
+                        for offset in access.select(plan, scan, rows, &params)? {
+                            selected.push(rows[offset]);
+                        }
+                    }
+                    &selected
+                } else {
+                    &dataset
+                };
+                scan_rows(pattern, &node.output.variables, rows.iter(), &params, None)
+            }
             Operator::Join(a, b) => {
                 let mut rows = vec![];
                 for left in input(*a) {
@@ -351,6 +383,9 @@ pub fn evaluate_dataset(
         if let ResultValue::Select { rows, .. } = plan.circuit_result(&result)? {
             tables[plan.result as usize].rows = rows;
         }
+    }
+    if access.presence && result != ResultValue::Ask(true) {
+        return Err(Error::Invalid("presence requires true ASK".into()));
     }
     Ok(Trace {
         tables,

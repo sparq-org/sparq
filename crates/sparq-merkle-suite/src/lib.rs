@@ -4,8 +4,10 @@
 //! original SHA-256 implementation; the parity test exercises the existing vectors.
 
 mod canonical;
+pub mod columns;
 /// Member signed with the stateful hash-based signature.
 pub mod hbs;
+pub mod indexed;
 pub mod keys;
 pub mod metadata;
 /// Member whose message is signed with ML-DSA-44 and checked outside the proof.

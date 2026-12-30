@@ -126,7 +126,8 @@ class TestHeavyWorkflowLabels(unittest.TestCase):
         def group(github):
             return re.sub(r"\$\{\{(.*?)\}\}", lambda m: str(evaluate(m[1], github)),
                           self.bench["concurrency"]["group"], flags=re.S)
-        self.assertIs(self.bench["concurrency"]["cancel-in-progress"], True)
+        cancel = self.bench["concurrency"]["cancel-in-progress"]
+        self.assertIs(evaluate(cancel.removeprefix("${{").removesuffix("}}"), payload()), True)
         real = {group(payload()), group(payload(action="synchronize"))}
         for labels in (("review:queued",), ("review:queued", "bench")):
             ignored = {group(payload(label="review:queued", labels=labels, run_id=run_id))

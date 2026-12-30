@@ -84,6 +84,12 @@
   features: "datalog"
   test: true
 
+# The three-way comparison also needs both front ends in one test binary.
+- name: "sparq-reason (compiled-rules+datalog)"
+  crate: "sparq-reason"
+  features: "compiled-rules,datalog"
+  test: true
+
 # [Kern] kern/quoted-triple-infer (first increment): the opt-in quoted-triple
 # (RDF 1.2 reifier) RL rules — reif-dtr destructure / reif-ctr construct with the
 # finite-Herbrand-base restrictions (src/reify.rs docs). This leg builds + tests +

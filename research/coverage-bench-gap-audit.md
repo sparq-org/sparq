@@ -47,7 +47,7 @@ comprehensive. The headline is "substantially covered; one genuine new gap."
 - **Feature-matrix lane** `.github/workflows/feature-matrix.yml` (one CI leg per opt-in
   feature group — the ONLY place feature-gated code/tests are compiled, since the main
   `cargo nextest archive --workspace --all-targets` job runs with **no `--all-features`**).
-- **Benchmark registry** `bench/benchmarks.toml` (every `[[benchmark]]`) + the G1 new-crate
+- **Benchmark registry** `bench/benchmarks.d/` (every `[[benchmark]]`) + the G1 new-crate
   gate `scripts/gate-new-crate.py` (a new crate must register a bench or be `publish=false`).
 - In-code `#[ignore]` / `TODO test` markers; `bd` epic/child status for sq-bif + sq-5o5.
 

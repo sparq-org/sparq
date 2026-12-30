@@ -1,7 +1,7 @@
 // AUTHORED-BY Claude Sonnet 4.6
 //! The OPT-IN ODRL policy gate seam on the read/query path (`odrl-authz`, sq-elg47).
 //!
-//! `tests/odrl_query_enforcement.rs` pinned the graph-granularity enforcement contract with an
+//! `tests/suite/odrl_query_enforcement.rs` pinned the graph-granularity enforcement contract with an
 //! honest scope note: this crate had NO reach to the ODRL bridge — its only shipped decide surface
 //! was the WAC authorizer ([`super::wac`]), while the ODRL estate (`sparq-policy`,
 //! `sparq-solid`'s odrl-bridge, `sparq-server`'s `/authz/*` lane) lived elsewhere. This module is
@@ -200,6 +200,23 @@ mod tests {
 "#
         ))
         .expect("admissible policy")
+    }
+
+    /// The gate has no membership evidence, so a prohibition on a group covers whoever asks.
+    #[test]
+    fn a_prohibition_on_a_group_is_enforced() {
+        for group in ["<https://agents.example/team>", "odrl:AllAuthenticated"] {
+            let gate = PolicyOdrlGate::from_turtle(&format!(
+                r#"@prefix odrl: <http://www.w3.org/ns/odrl/2/> .
+<https://agents.example/team> a odrl:PartyCollection .
+<urn:pol> a odrl:Set ;
+  odrl:permission [ odrl:action odrl:read ; odrl:target <{DOC}> ] ;
+  odrl:prohibition [ odrl:action odrl:read ; odrl:target <{DOC}> ; odrl:assignee {group} ] .
+"#
+            ))
+            .expect("admissible policy");
+            assert_eq!(gate.decide_read(DOC, Some(ALICE)), OdrlVerdict::Deny, "{group}");
+        }
     }
 
     #[test]

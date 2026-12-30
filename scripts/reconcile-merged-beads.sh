@@ -83,13 +83,13 @@ bead_token_matches() {
   local esc
   esc="$(printf '%s' "$id" | sed -e 's/[][\\.^$*+?(){}|/]/\\&/g')"
   # grep -P (PCRE) for precise look-behind / look-ahead boundaries.
-  if printf '%s' "$hay" | grep -qzP "(?<![A-Za-z0-9.])${esc}(?![A-Za-z0-9.])" 2>/dev/null; then
+  if grep -qzP "(?<![A-Za-z0-9.])${esc}(?![A-Za-z0-9.])" <<< "$hay" 2>/dev/null; then
     return 0
   fi
   # POSIX-ERE fallback (no look-around): require the token to be preceded by start/non-id
   # and followed by end/non-id — emulated by wrapping the haystack in spaces so a match at
   # either end still sees a non-id boundary char.
-  printf '%s' " $hay " | grep -qE "(^|[^A-Za-z0-9.])${esc}([^A-Za-z0-9.]|$)"
+  grep -qE "(^|[^A-Za-z0-9.])${esc}([^A-Za-z0-9.]|$)" <<< " $hay "
 }
 
 # is_gated_kind <issue_type> <labels-csv>: return 0 (TRUE => do NOT auto-close, report for

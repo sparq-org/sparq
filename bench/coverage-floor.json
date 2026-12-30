@@ -30,6 +30,10 @@
       "floor": 0,
       "note": "test-driver crate: the W3C suites run as the BINARIES (cargo run), so `cargo llvm-cov --package` (which runs cargo test) sees only a few unit tests. Low % is expected; floor 0."
     },
+    "sparq-codec": {
+      "floor": 98,
+      "note": "The compressed-file readers and writers of sparq-cli and sparq-hdt, measured with default features (`zlib-ng` only swaps the gzip backend). Measured line% 100.00 (114/114) from tests/codec.rs; floor = floor(measured) - 2 margin. Local seed; CI's --check-robust is the ratchet of record."
+    },
     "sparq-conformance-floors": {
       "floor": 98
     },
@@ -53,6 +57,12 @@
     "sparq-e2ee-ng": {
       "floor": 92
     },
+    "sparq-e2ee-ng-broker": {
+      "floor": 92
+    },
+    "sparq-e2ee-sync": {
+      "floor": 92
+    },
     "sparq-engine-serialize": {
       "floor": 90,
       "note": "[OPUS-4.8] sq-qcnn.33: raised floor 88->90. Added DIRECT, value-asserting unit tests for previously-uncovered public functions and code paths in serialize.rs, compact.rs, and frame.rs: write_iri keep-existing-best arm (bns.len()>=ns.len() guard), escape_iri control-char/special-char branch, write_term_full lang-tagged and non-xsd:string typed-literal arms + Triple arm (quoted-triple), write_trig_pretty abbreviate=false named-graph path + blank-node named-graph arm, graph_to_trig_pretty direct call; parse_context_json trailing-chars guard; JsonParser::parse_number + parse_array comma arm + parse_string escape sequences (quote, backslash, forward-slash, \\uXXXX, multi-byte UTF-8, control escapes); Embed::parse Json::Raw(true/false) arms; Flags::updated_by top-level @omitDefault; match_type wildcard @type:{} + match-none @type:[] + array @type:[T1,T2]. Measured line% 92.99 (4601/4948) WITH --features serialize-rdf,streaming-serialization; floor = floor(92.99) - 2 margin = 90. Conservative work-box seed; CI's --check-robust is the ratchet of record. [SONNET-4.6] sq-qcnn.33"
@@ -71,6 +81,10 @@
       "floor": 90,
       "note": "[OPUS-4.8] sq-bif.1 / sq-qcnn.22: OPT-IN streaming federation CLIENT. Measured WITH its whole-surface features on (--features fedclient,fedclient-adaptive — see scripts/coverage.sh measure() case; a default-feature build is an empty crate). Measured line% 91.71 (4361/4753) → raised 89→90 via sq-qcnn.22 micro-coverage increase: DIRECT unit tests on public fns (group_vars, push_group edge cases in pushdown.rs; pattern_vars, lower_leaf all-positions in planner.rs; Solution/SolutionStream edge cases in stream.rs), asserting exact values to kill mutations (variable dedup/projection/fragment, zero capacity, clone-emit); floor = floor(measured) - 2 margin. Conservative seed measured on a non-canonical work box; the floor is the CI-enforced ratchet of record."
     },
+    "sparq-fedclient-wasm": {
+      "floor": 0,
+      "seed_pending": true
+    },
     "sparq-fedplan": {
       "floor": 94,
       "note": "[OPUS-4.8] sq-bif.1: OPT-IN cost-based federated planner. Measured WITH --features fedplan,adaptive-replan (its surface is entirely feature-gated). Measured line% 96.04 (2307/2402); floor = floor(measured) - 2 margin. Conservative work-box seed; CI is the ratchet of record."
@@ -78,13 +92,25 @@
     "sparq-fedplan-mpc": {
       "floor": 95
     },
+    "sparq-fedplan-wasm": {
+      "floor": 0,
+      "seed_pending": true
+    },
     "sparq-forms": {
       "floor": 93,
       "note": "[GPT-5.6] sq-ncrhx: opt-in headless SHACL-to-form derivation crate. The crate defines no Cargo features, so its whole surface is measured in the default feature state. Measured line% 95.39 (1345/1410) via COVERAGE_CRATES=sparq-forms scripts/coverage.sh; floor = floor(measured) - 2 margin = 93. Conservative work-box seed; CI's --check-robust is the ratchet of record."
     },
+    "sparq-forms-wasm": {
+      "floor": 0,
+      "seed_pending": true
+    },
     "sparq-geo": {
       "floor": 90,
       "note": "[OPUS-4.8] sq-qcnn.17: raised from 87 to 90. Added tests/coverage_direct.rs (30 tests) covering: GeoGeometry::new, Crs::from_iri Other branch, parse_geometry_literal unsupported-datatype, euclidean_distance dispatch for MultiPolygon/MultiPoint/Rect/Triangle/GeometryCollection as first arg, distance_meters empty-geometry error path, point_to_geometry_meters Indeterminate branch (empty GeometryCollection), boundary on bare Line/MultiLineString/MultiPolygon/Rect/Triangle, polygonal() Rect/Triangle arms via intersection, sym_difference (None,None) path, union (None,_)/(_, None) empty-operand arms and mixed-dimension GEOMETRYCOLLECTION, buffer at-pole kx<=0 error, empty_of_dimension via intersection/difference set-ops, within_distance_literals, bbox_candidate_literals (incl. non-geographic CRS guard), ball_windows pole-covering window, topological_dimension for empty MultiLineString and non-empty MultiPolygon, is_simple for MultiLineString, lex::spatial_dimension. Measured line% 90.27 (1873/2075); floor = 90 (target from bead sq-qcnn.17). Conservative work-box seed; CI's --check-robust is the ratchet of record."
+    },
+    "sparq-geo-wasm": {
+      "floor": 0,
+      "seed_pending": true
     },
     "sparq-gpu": {
       "floor": 0,
@@ -155,6 +181,10 @@
       "floor": 90,
       "note": "[OPUS-4.8] sq-qcnn.26: mutation-directed DIRECT unit tests on the Shamir share/reconstruct algebra (enumerated via cargo mutants -p sparq-mpc -f shamir.rs -f robust.rs). Added value-asserting tests for the robust Berlekamp-Welch helpers (eval_poly / trim_trailing_zeros / poly_mul_linear / poly_divmod / lagrange_at_zero(_poly) / solve_linear_system / for_each_combination / check_distinct_points / disagreeing_points / berlekamp_welch) and for the degree-reduce fail-closed precondition (deficient n<2t+1 via with_unchecked_threshold), the degree-2t equality-open per-operator security boundary and the malicious_security no-redundancy (n<=t+1) arm, dealer accessors, ShamirDealer/MacSession Debug redaction, and extract_single_integer shape guards — killing surviving comparison-flip / numeric-arithmetic / &&-||-guard-flip / default-body mutants the end-to-end round-trips missed. Measured line% 94.42 (default features, cargo llvm-cov -p sparq-mpc); floor 88->90 per the bead (conservative, >2 margin). Provably-equivalent survivors LEFT (no test can distinguish; documented, not gamed): (1) reconstruct_robust_attributed 'n==degree+1' -> 'n==degree' is unreachable given the earlier n>=degree+1 guard, and the BW e=0 path returns the identical secret/cheaters; (2) any arithmetic mutation of the e_max bound (n-degree-1)/2 that enlarges the correction budget (the -degree, -1 and /2 variants) is masked because berlekamp_welch returns None for every e where n<degree+2e+1, so the enlarged budget is never usable; (3) the berlekamp_welch rem-exactness check == flip is masked by the authoritative downstream disagreeing_points all-points re-verification (and vacuous on the empty-rem exact-division path); (4) the best_effort_suspects '<'->'<=' tie-break only reorders equally-good reference subsets on the best-effort (documented non-sound) abort-path attribution, and in the one guaranteed regime (the first abort band, which IS tested) all minimum-disagreement subsets are all-honest and yield the identical cheater set; (5) the MacSession Drop alpha-zeroize is memory hygiene with no observable in safe Rust. Semi-honest scope only; NO MPC security/soundness claim (sq-qhy4 gates that)."
     },
+    "sparq-n3-patch": {
+      "floor": 0,
+      "seed_pending": true
+    },
     "sparq-nlq": {
       "floor": 91,
       "note": "[OPUS-4.8] sq-1jte: behavioural tests for the lowest-covered module (constrain.rs algebra walk — UNION/MINUS/OPTIONAL/FILTER-EXISTS/BIND/IF/COALESCE/property-path variants/GRAPH/SERVICE/VALUES/CONSTRUCT/ASK/quoted-triple descent + dedup + suggestion ranking) lifted constrain.rs line% 69.31 -> 93.65 and the crate 88.52 -> 93.44; floor = floor(measured) - 2 margin."
@@ -166,9 +196,17 @@
       "floor": 90,
       "note": "[OPUS-4.8] sq-bif.7: OPT-IN ODRL usage-control policy. The stateless evaluator (parse/eval/compare/hierarchy) is default-on; measured WITH --features count-enforcement (the stateful odrl:count counter-store modules count/count_file/count_backend + their #![cfg(feature)] integration tests — see scripts/coverage.sh measure() case; a default build compiles that surface out). Measured line% 92.79 (1429/1540); floor = floor(measured) - 2 margin. Conservative work-box seed; CI's --check-robust is the ratchet of record."
     },
+    "sparq-policy-wasm": {
+      "floor": 0,
+      "note": "wasm bundle (cdylib+rlib). Its #[wasm_bindgen] API is tested by `wasm-pack test --node`, which native llvm-cov does not see. Floor 0, presence-gated; not measured by scripts/coverage.sh."
+    },
     "sparq-prov": {
       "floor": 98,
       "note": "[OPUS-4.8] sq-qcnn.20: OPT-IN W3C PROV-O lineage. CONSTRUCT/UPDATE lineage core is default-on; measured WITH --features reason. sq-qcnn.20 raised line% from 96.70 to 100.00 (all lines hit in both feature states); floor = floor(100) - 2 = 98. Mutations killed: fnv1a XOR-fold (^= -> |= in lib.rs) killed by minted_iri_has_exact_known_value; civil_from_days century-correction (+ doe/36524 -> - doe/36524) killed by year_2100_first_century_correction_date; reason.rs hash mix killed by exact_content_addressed_iris_for_dog_setup_proof. Provably-equivalent survivors (~53): all is_multi_op/has_top_level_semicolon guard mutations (two-pass design — any is_multi_op mis-track causes early has_top_level_semicolon call which independently re-scans to the correct answer); strip_prologue loop-bound guard (i <= rest.len() is always true, unreachable branch); pre-epoch civil_from_days branches (era < 0 paths only reachable for dates before 0000-01-01, no SPARQL xsd:dateTime uses those); year-2400+ civil_from_days branch (doe/146096 term only changes for Gregorian era >= 2, i.e. after ~2800-03-01). Conservative work-box seed; CI is the ratchet of record."
+    },
+    "sparq-prov-wasm": {
+      "floor": 0,
+      "seed_pending": true
     },
     "sparq-query-protocol": {
       "floor": 85
@@ -255,11 +293,19 @@
       "floor": 91,
       "note": "per-commit floor is measured with the two *_recall_at_10_vs_brute_force_on_50k tests SKIPPED; the nightly tier measures the full set."
     },
+    "sparq-vectors-wasm": {
+      "floor": 0,
+      "seed_pending": true
+    },
     "sparq-wac-oracle": {
       "floor": 87
     },
     "sparq-wasm": {
       "floor": 93
+    },
+    "sparq-whir": {
+      "floor": 0,
+      "note": "No line coverage has been measured yet. ci-fast runs the crate's tests on crate changes and the bindings job of zk-exact-engine runs them in release mode. The test count is checked separately."
     },
     "sparq-wrapper": {
       "floor": 89
@@ -273,6 +319,14 @@
     },
     "sparq-zk-compose": {
       "floor": 85
+    },
+    "sparq-zk-exact": {
+      "floor": 0,
+      "note": "The full exact proof suites run in zk-exact-engine. A short suite runs in ci-fast on crate changes and when the planner falls back to everything. The shared coverage shards do not repeat the proof suites serially. The test count and required test names are checked separately."
+    },
+    "sparq-zk-exact-wasm": {
+      "floor": 0,
+      "note": "The bindings job of zk-exact-engine builds the package and tests it natively, in Node and in Chromium. The shared coverage shards do not see code that runs as WebAssembly. The test count is checked separately."
     },
     "sparq-zk-query": {
       "floor": 84

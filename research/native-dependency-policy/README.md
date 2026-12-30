@@ -52,11 +52,11 @@ explanatory comment.
 
 The existing bincode exception concerns maintenance status. The reviewed SDK
 scope includes HDT's qwt dependency and the detached evaluator host's
-`risc0-zkvm 3.0.6/client` dependency. Its nested guest omits bincode. The host's
+`risc0-zkvm 3.2.0/client` dependency. Its nested guest omits bincode. The host's
 ordinary `ExternalProver` response uses protobuf, while other SDK RPC, asset and
 storage paths use bincode. These observations do not establish an exploitability
-verdict or general code unreachability. The exact reviewed SDK registry release
-names VCS commit `8c215e2f4ccdd935f0517bf05d90f1ae032840a9`; this explanation
+verdict or general code unreachability. The SDK source was reviewed at the 3.0.6
+registry release, which names VCS commit `8c215e2f4ccdd935f0517bf05d90f1ae032840a9`; this explanation
 does not assert that the SDK runtime is introduced by the native policy change.
 
 ## Original reconciliation validation and failures

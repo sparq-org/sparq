@@ -53,8 +53,9 @@
 //!   depth tracking, and the profile-first mandate wants the benchmark
 //!   (sq-6tykl.4) before a nonrecursive-stratum fast path is added.
 
-use super::eval::{run_rule, run_stratum, EvalStats};
-use super::{stratify, FactStore, Program, Rule, Stratification};
+use super::eval::{lower, run_stratum, unbounded, EvalStats};
+use super::{stratify, Program, Rule, Stratification};
+use crate::n3::kernel::{FactStore, Kernel};
 use rustc_hash::FxHashSet;
 use sparq_core::dict::{Dict, Id};
 
@@ -534,7 +535,7 @@ impl MaterializedProgram {
     #[allow(clippy::too_many_arguments)]
     fn dred_stratum(
         &self,
-        dict: &Dict,
+        dict: &mut Dict,
         s: usize,
         below_old: &FxHashSet<[Id; 3]>,
         below_new: &FxHashSet<[Id; 3]>,
@@ -556,24 +557,13 @@ impl MaterializedProgram {
         for f in below_old.iter().chain(derived_old) {
             v_old.insert(*f);
         }
+        let run = unbounded();
+        let (syms, rules) = lower(dict, &rules, &v_old, &run, false);
+        let mut kernel = Kernel::datalog(&syms, &run, &mut stats.eval);
         let mut over: FxHashSet<[Id; 3]> = rems.iter().copied().collect();
         let mut delta: Vec<[Id; 3]> = rems.to_vec();
         while !delta.is_empty() {
-            let mut produced: Vec<[Id; 3]> = Vec::new();
-            for r in &rules {
-                for k in 0..r.positive.len() {
-                    run_rule(
-                        dict,
-                        r,
-                        &[],
-                        &v_old,
-                        Some((&delta, k)),
-                        &mut stats.eval,
-                        &mut produced,
-                        true,
-                    );
-                }
-            }
+            let produced = kernel.fire(dict, &v_old, rules.iter(), Some(&delta), true);
             delta = produced
                 .into_iter()
                 .filter(|h| derived_old.contains(h) && over.insert(*h))
@@ -601,19 +591,7 @@ impl MaterializedProgram {
         // wasted work.
         let mut delta: Vec<[Id; 3]> = Vec::new();
         if !over.is_empty() {
-            let mut produced: Vec<[Id; 3]> = Vec::new();
-            for r in &rules {
-                run_rule(
-                    dict,
-                    r,
-                    &[],
-                    &store,
-                    None,
-                    &mut stats.eval,
-                    &mut produced,
-                    false,
-                );
-            }
+            let produced = kernel.fire(dict, &store, rules.iter(), None, false);
             for h in produced {
                 if over.contains(&h) && store.insert(h) {
                     derived_new.insert(h);
@@ -622,21 +600,7 @@ impl MaterializedProgram {
             }
         }
         while !delta.is_empty() {
-            let mut produced: Vec<[Id; 3]> = Vec::new();
-            for r in &rules {
-                for k in 0..r.positive.len() {
-                    run_rule(
-                        dict,
-                        r,
-                        &[],
-                        &store,
-                        Some((&delta, k)),
-                        &mut stats.eval,
-                        &mut produced,
-                        false,
-                    );
-                }
-            }
+            let produced = kernel.fire(dict, &store, rules.iter(), Some(&delta), false);
             delta = produced
                 .into_iter()
                 .filter(|h| {
@@ -655,21 +619,7 @@ impl MaterializedProgram {
         // `below_new`; consequences chain through later rounds).
         let mut delta: Vec<[Id; 3]> = adds.to_vec();
         while !delta.is_empty() {
-            let mut produced: Vec<[Id; 3]> = Vec::new();
-            for r in &rules {
-                for k in 0..r.positive.len() {
-                    run_rule(
-                        dict,
-                        r,
-                        &[],
-                        &store,
-                        Some((&delta, k)),
-                        &mut stats.eval,
-                        &mut produced,
-                        false,
-                    );
-                }
-            }
+            let produced = kernel.fire(dict, &store, rules.iter(), Some(&delta), false);
             delta = produced
                 .into_iter()
                 .filter(|h| {

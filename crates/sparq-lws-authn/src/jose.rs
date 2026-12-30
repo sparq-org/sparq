@@ -8,11 +8,13 @@
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
-use p256::ecdsa::signature::{Signer, Verifier};
+use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
-use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
-use p256::{EncodedPoint, PublicKey, SecretKey};
+use p256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
+use p256::{PublicKey, Sec1Point, SecretKey};
 use serde_json::{json, Map, Value};
+
+pub use crate::es256::sign as sign_es256;
 
 /// base64url without padding (RFC 7515 section 2).
 pub fn b64url(bytes: &[u8]) -> String {
@@ -141,7 +143,7 @@ impl EcKey {
     /// A raw ES256 signature (r || s, 64 bytes) over `message`.
     pub fn sign(&self, message: &[u8]) -> Vec<u8> {
         let key = SigningKey::from(&self.secret);
-        let sig: Signature = key.sign(message);
+        let sig = sign_es256(&key, message);
         sig.to_bytes().to_vec()
     }
 
@@ -217,7 +219,7 @@ impl From<&EcKey> for VerifyKey {
 
 /// The public JWK of a P-256 key, without `kid`.
 pub fn public_jwk_of(key: &PublicKey) -> Value {
-    let point = key.to_encoded_point(false);
+    let point = key.to_sec1_point(false);
     json!({
         "kty": "EC",
         "crv": "P-256",
@@ -279,12 +281,12 @@ pub fn ec_public_from_jwk(jwk: &Value) -> Option<PublicKey> {
     }
     let x = b64url_decode(jwk.get("x")?.as_str()?)?;
     let y = b64url_decode(jwk.get("y")?.as_str()?)?;
-    if x.len() != 32 || y.len() != 32 {
-        return None;
-    }
-    let point =
-        EncodedPoint::from_affine_coordinates(x.as_slice().into(), y.as_slice().into(), false);
-    Option::from(PublicKey::from_encoded_point(&point))
+    let point = Sec1Point::from_affine_coordinates(
+        x.as_slice().try_into().ok()?,
+        y.as_slice().try_into().ok()?,
+        false,
+    );
+    Option::from(PublicKey::from_sec1_point(&point))
 }
 
 /// A P-256 public key from its SEC1 encoding (compressed or not), as did:key carries it.

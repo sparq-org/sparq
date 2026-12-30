@@ -79,7 +79,12 @@ pub fn from_configuration_with_key(
     )?;
     let created = checked.created.map(Term::Literal);
     let method = Term::NamedNode(checked.method);
-    let digest = digest(created.as_ref(), &key, &method)?;
+    let digest = digest_with_timezone(
+        created.as_ref(),
+        &key,
+        &method,
+        suite != crate::indexed::NAME,
+    )?;
     Ok(Metadata {
         created,
         verification_key: key,
@@ -89,8 +94,17 @@ pub fn from_configuration_with_key(
 }
 /// Signed metadata commitment; an absent creation time contributes zero.
 pub fn digest(created: Option<&Term>, key: &p::TermCell, method: &Term) -> Result<Fr, Error> {
+    digest_with_timezone(created, key, method, true)
+}
+
+fn digest_with_timezone(
+    created: Option<&Term>,
+    key: &p::TermCell,
+    method: &Term,
+    legacy_timezone: bool,
+) -> Result<Fr, Error> {
     let created = created.map_or(Ok(Fr::from(0u64)), |term| {
-        p::term_cell(term, 0).map(|cell| cell.enc)
+        p::term_cell_with(term, 0, legacy_timezone).map(|cell| cell.enc)
     })?;
     let method = p::term_cell(method, 0)?.enc;
     Ok(poseidon2::hash(&[

@@ -884,7 +884,7 @@ mod tests {
         let suite = VcCryptosuite::EcdsaRdfc2019;
         let cred = credential();
         let sk = SigningKey::from_slice(&[11; 32]).unwrap();
-        let pk = sk.verifying_key().to_encoded_point(true);
+        let pk = sk.verifying_key().to_sec1_point(true);
         let check_rejected = |cfg: Vec<Triple>| {
             let hd = hash_data_from_triples(&cred, &cfg).unwrap();
             let sig: Signature = sk.sign(&hd);
@@ -968,7 +968,7 @@ mod tests {
         let vk = sk.verifying_key();
         let sig: Signature = sk.sign(&hd);
         // SEC1 compressed public-key bytes (the DI ECDSA verification-key form).
-        let pk_sec1 = vk.to_encoded_point(true).as_bytes().to_vec();
+        let pk_sec1 = vk.to_sec1_point(true).as_bytes().to_vec();
 
         verify_source_proof(
             &cred,
@@ -1012,7 +1012,7 @@ mod tests {
                 &tampered,
                 &cfg,
                 VcCryptosuite::EcdsaRdfc2019,
-                vk.to_encoded_point(true).as_bytes(),
+                vk.to_sec1_point(true).as_bytes(),
                 &sig.to_bytes(),
             ),
             Err(VcBridgeError::VerificationFailed)
@@ -1060,7 +1060,7 @@ mod tests {
         let sig: Signature = sk.sign(&hd);
         assert_eq!(sig.to_bytes().len(), 96, "P-384 r||s is 48+48 bytes");
         // SEC1 compressed public-key bytes (the DI ECDSA verification-key form).
-        let pk_sec1 = vk.to_encoded_point(true).as_bytes().to_vec();
+        let pk_sec1 = vk.to_sec1_point(true).as_bytes().to_vec();
         assert_eq!(pk_sec1.len(), 49);
 
         verify_source_proof(
@@ -1108,7 +1108,7 @@ mod tests {
                 &cred,
                 &cfg,
                 VcCryptosuite::EcdsaRdfc2019,
-                sk.verifying_key().to_encoded_point(true).as_bytes(),
+                sk.verifying_key().to_sec1_point(true).as_bytes(),
                 &sig.to_bytes(),
             ),
             Err(VcBridgeError::VerificationFailed)
@@ -1131,7 +1131,7 @@ mod tests {
                 &tampered,
                 &cfg,
                 VcCryptosuite::EcdsaRdfc2019,
-                sk.verifying_key().to_encoded_point(true).as_bytes(),
+                sk.verifying_key().to_sec1_point(true).as_bytes(),
                 &sig.to_bytes(),
             ),
             Err(VcBridgeError::VerificationFailed)
@@ -1142,7 +1142,7 @@ mod tests {
                 &cred,
                 &cfg,
                 VcCryptosuite::EcdsaRdfc2019,
-                sk.verifying_key().to_encoded_point(true).as_bytes(),
+                sk.verifying_key().to_sec1_point(true).as_bytes(),
                 &[0u8; 64],
             ),
             Err(VcBridgeError::MalformedSignature)

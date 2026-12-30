@@ -20,7 +20,7 @@
 //! bench is to fix the baseline so Phase 2's decode-to-contiguous-`Vec<f64>` primitive and
 //! the Phase 3/4 columnar operators show up as a measurable delta against it. No number
 //! from this bench is canonical (work-box timings are non-canonical) — it is a relative
-//! micro-measurement, run on a quiet host per `bench/benchmarks.toml`.
+//! micro-measurement, run on a quiet host per `bench/benchmarks.d/vectorized-eval-micro.toml`.
 //!
 //! Run: `cargo run -p sparq-engine --release --example bench_vectorized --features
 //! vectorized -- [N_ROWS] [ITERS]` — two optional POSITIONAL numeric args (not `key=value`);

@@ -140,8 +140,8 @@ audit-gated and two steps out, not the M4 starting point.
   prover + off-the-shelf malicious compiler) has two pitfalls; proving on an
   **invalid/inconsistent witness leaks honest provers' inputs**, and "state-of-the-art
   malicious compilers as-is are insecure, in general." Patched guidance:
-  honest-majority semi-honest-prover ≈ malicious-secure **only if the extended witness
-  is validated *before* proving** — does NOT rescue dishonest-majority. (ii) TACEO
+  the honest-majority construction requires **validation of the extended witness
+  before proving**. This does not establish security for sparq. (ii) TACEO
   `co-snarks` (closest usable stack, coNoir⇄Barretenberg matches sparq) is
   **explicitly unaudited** and its docs don't reference 2025/1026. (iii) Covert/PVC
   (~354-byte cheating cert, 20–40% overhead) is **detection/deterrence, not soundness** —

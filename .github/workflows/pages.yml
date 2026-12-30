@@ -60,23 +60,16 @@ name: pages
 
 on:
   push:
-    # sq-gdhy — rebuild on TWO sources so the paper factory's live numbers
-    # stay current. (1) `main`: the site source itself changes (pages, papers, the
-    # COMMITTED site/src/data/benchmarks.generated.json). (2) `benchmark-data`: bench.yml
-    # pushes a fresh benchmark point THERE (not to main), and the paper/showcase numbers
-    # are synced FROM that branch at build time (site/scripts/sync-benchmarks.mjs reads
-    # origin/benchmark-data:dev/bench/data.js). Before this, a new benchmark point only
-    # reached the published papers on the NEXT unrelated main push — the data-branch
-    # change alone did not re-publish. A benchmark-data-triggered run still builds the
-    # `main` site source (the benchmark-data branch is an orphan dashboard branch with no
-    # site/), so it rebuilds main's site against the freshly-pushed data.
+    # post-merge.yml rebuilds the site from main, including every paper's bound sources.
+    # A benchmark-data push also rebuilds main to refresh the separate benchmark
+    # widgets via sync-benchmarks.mjs. The paper evidence comes from main in both cases.
     #
     # NO double-fire: bench.yml writes benchmark-data in TWO separate pushes — (a) the
     # github-action-benchmark data.js push (the one carrying the new numbers; NO [skip ci],
     # so it triggers this rebuild) and (b) the "Seed Pages dashboard" push, whose commit
     # message carries [skip ci] (so it never re-triggers). The `concurrency: pages` group
     # below already serialises any overlapping main+benchmark-data runs into one live deploy.
-    branches: [main, benchmark-data]
+    branches: [benchmark-data]
   workflow_dispatch:
 
 # Least-privilege (Scorecard TokenPermissions): read by default; the deploy job
@@ -93,12 +86,10 @@ concurrency:
 jobs:
   build:
     # Gate the publish to the two first-party branches CI writes (PRs build nothing here).
-    # sq-gdhy — `benchmark-data` joins `main` so a fresh benchmark point
-    # re-publishes the paper factory; both are CI-written branches, never PR refs.
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/benchmark-data'
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-build', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-3' || format('{0}-build', github.run_id) }}
       queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -147,6 +138,40 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: text
+      - name: Provide the GUI forms wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: forms
+      - name: Provide the GeoSPARQL wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: geo
+      - name: Provide the vector search wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: vectors
+      - name: Provide the prov wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: prov
+      - name: Provide the fedclient wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: fedclient
+
+      # Build the federated query planner bundle (crates/sparq-fedplan-wasm) that the federation
+      # demo on /capabilities loads when it opens. Handled like the W-text bundle above.
+      - name: Provide the federation planner wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: fedplan
+
+      # The ODRL evaluator bundle (crates/sparq-policy-wasm) behind the usage-control demo on
+      # /capabilities. sync-wasm copies it into public/wasm/policy/; the demo loads it when opened.
+      - name: Build policy wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: policy
 
       # sq-gum8 — install the Typst CLI so the paper-factory build step
       # (site/scripts/build-papers.mjs, run by `prebuild`) can compile site/papers/*.typ
@@ -442,7 +467,7 @@ jobs:
           # dev/bench-ec2 may not exist on the branch yet — hard-failing on its absence would
           # brick every deploy and regress sq-iigf. But once the EC2 lane HAS pushed, a missing
           # out/dev/bench-ec2/index.html means the overlay dropped a subtree → hard fail.
-          if git -C "$GITHUB_WORKSPACE" ls-tree -d --name-only origin/benchmark-data dev/bench-ec2 2>/dev/null | grep -q .; then
+          if git -C "$GITHUB_WORKSPACE" ls-tree -d --name-only origin/benchmark-data dev/bench-ec2 2>/dev/null | grep . >/dev/null; then
             if [ -f out/dev/bench-ec2/index.html ]; then
               echo "OK present: dev/bench-ec2/index.html (EC2 dashboard folded)"
             else

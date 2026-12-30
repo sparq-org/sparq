@@ -29,6 +29,9 @@ use sparq_core::Graph;
 use sparq_server::{router, AppState, ServerConfig};
 use tokio::net::TcpListener;
 
+#[path = "support/released.rs"]
+mod released;
+
 /// A unique scratch directory under the system temp dir, removed on drop so the test leaves
 /// no persist-dir cruft behind (repo hygiene + the `df` watchdog). No `tempfile` dep in the
 /// workspace, so this mirrors the existing `std::env::temp_dir()` + manual-cleanup pattern.
@@ -61,6 +64,7 @@ impl Drop for ScratchDir {
 /// happens when the last `AppState`/`Writer` Arc drops) before reopening the same persist dir.
 struct Server {
     base: String,
+    persist_dir: Option<std::path::PathBuf>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -72,6 +76,7 @@ impl Server {
     async fn start(config: ServerConfig) -> Self {
         // Empty seed; an existing persist dir is opened (seed ignored), an empty one is created.
         let graph = Graph::load_str("", "turtle").unwrap();
+        let persist_dir = config.persist_dir.clone();
         let state = AppState::try_with_config(graph, config).expect("durable open");
         let app = router(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -85,7 +90,7 @@ impl Server {
                 .await
                 .unwrap();
         });
-        Server { base: format!("http://{addr}"), shutdown: Some(tx), task: Some(task) }
+        Server { base: format!("http://{addr}"), persist_dir, shutdown: Some(tx), task: Some(task) }
     }
 
     /// Signals graceful shutdown and waits for the serve task to finish, so the `AppState`
@@ -101,6 +106,9 @@ impl Server {
         }
         if let Some(task) = self.task.take() {
             task.await.expect("server serve task panicked / failed");
+        }
+        if let Some(dir) = &self.persist_dir {
+            released::released(dir).await;
         }
     }
 }
@@ -509,6 +517,7 @@ async fn start_with_transient_failures(config: ServerConfig, n_fail: usize) -> S
             None
         }
     });
+    let persist_dir = config.persist_dir.clone();
     let state = AppState::with_config_inject_durable_failure(graph, config, hook)
         .expect("durable open with injected failure seam");
     let app = router(state);
@@ -523,7 +532,7 @@ async fn start_with_transient_failures(config: ServerConfig, n_fail: usize) -> S
             .await
             .unwrap();
     });
-    Server { base: format!("http://{addr}"), shutdown: Some(tx), task: Some(task) }
+    Server { base: format!("http://{addr}"), persist_dir, shutdown: Some(tx), task: Some(task) }
 }
 
 /// A TRANSIENT durable-write error → the in-flight write gets HTTP 503, the writer thread
@@ -636,6 +645,7 @@ async fn start_with_failures_at(config: ServerConfig, fail_on: &'static [usize])
             None
         }
     });
+    let persist_dir = config.persist_dir.clone();
     let state = AppState::with_config_inject_durable_failure(graph, config, hook)
         .expect("durable open with injected failure seam");
     let app = router(state);
@@ -650,7 +660,7 @@ async fn start_with_failures_at(config: ServerConfig, fail_on: &'static [usize])
             .await
             .unwrap();
     });
-    Server { base: format!("http://{}", addr), shutdown: Some(tx), task: Some(task) }
+    Server { base: format!("http://{}", addr), persist_dir, shutdown: Some(tx), task: Some(task) }
 }
 
 /// A SEQUENCED outage: durable writes succeed, then a seal fails, then writes recover, then a seal
@@ -854,5 +864,80 @@ async fn admin_compact_on_in_memory_server_is_409() {
     // Default config = no persist dir = in-memory.
     let s = Server::start(ServerConfig::default()).await;
     assert_eq!(post_compact(&cl, &s.base, None).await, 409, "in-memory server has nothing to compact");
+    s.stop().await;
+}
+
+/// An acknowledged N3 patch, here one that reaches a blank node, is there after a restart; a
+/// refused one is not.
+#[cfg(feature = "n3-patch")]
+#[tokio::test]
+async fn an_n3_patch_is_durable() {
+    let scratch = ScratchDir::new();
+    let config = || ServerConfig {
+        n3_patch: true,
+        ..persist_config(scratch.path())
+    };
+    let cl = reqwest::Client::new();
+    let s1 = Server::start(config()).await;
+    let seed = "INSERT DATA { GRAPH <http://ex/g> { <http://ex/s> <http://ex/at> _:x . _:x <http://ex/city> \"Ghent\" } }";
+    assert_eq!(post_update(&cl, &s1.base, seed).await, 204);
+    // The second one no longer finds its city.
+    for (city, status) in [("Leuven", 204), ("Brugge", 409)] {
+        let resp = cl
+            .patch(format!("{}/sparql/graph?graph=http://ex/g", s1.base))
+            .header("content-type", "text/n3")
+            .body(format!(
+                "@prefix solid: <http://www.w3.org/ns/solid/terms#>. @prefix ex: <http://ex/>.
+                 _:p a solid:InsertDeletePatch; solid:where {{ ex:s ex:at ?x. ?x ex:city \"Ghent\" }};
+                 solid:deletes {{ ?x ex:city \"Ghent\" }}; solid:inserts {{ ?x ex:city \"{city}\" }}."
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status);
+    }
+    s1.stop().await;
+    let s2 = Server::start(config()).await;
+    let city = "SELECT ?c { GRAPH <http://ex/g> { <http://ex/s> <http://ex/at> ?x . ?x <http://ex/city> ?c } }";
+    assert_eq!(single_value(&cl, &s2.base, city, "c").await, "Leuven");
+    s2.stop().await;
+}
+
+/// A named graph whose files do not open is a startup error naming its directory, not a panic,
+/// and the persist dir is left as it was: once the files are readable again the server boots
+/// with every graph.
+#[tokio::test]
+async fn a_damaged_named_graph_is_a_startup_error() {
+    let scratch = ScratchDir::new();
+    let cl = reqwest::Client::new();
+    let s = Server::start(persist_config(scratch.path())).await;
+    for i in 0..3 {
+        let ins = format!(
+            "INSERT DATA {{ GRAPH <http://ex/g{i}> {{ <http://ex/s> <http://ex/p> {i} }} }}"
+        );
+        assert_eq!(post_update(&cl, &s.base, &ins).await, 204);
+    }
+    s.stop().await;
+
+    let slot = scratch.path().join("named").join("1");
+    let moved = scratch.path().with_extension("moved-slot");
+    std::fs::rename(&slot, &moved).unwrap();
+    std::fs::create_dir(&slot).unwrap();
+    let err = match AppState::try_with_config(Graph::new(), persist_config(scratch.path())) {
+        Ok(_) => panic!("a store with a damaged named graph must not boot"),
+        Err(e) => e,
+    };
+    assert!(
+        err.contains("opening persist dir") && err.contains(&slot.display().to_string()),
+        "{err}"
+    );
+
+    std::fs::remove_dir_all(&slot).unwrap();
+    std::fs::rename(&moved, &slot).unwrap();
+    let s = Server::start(persist_config(scratch.path())).await;
+    assert_eq!(
+        count_rows(&cl, &s.base, "SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }").await,
+        3
+    );
     s.stop().await;
 }

@@ -1,0 +1,14 @@
+[[benchmark]]
+id          = "retrieval-allocations"
+crates      = ["sparq-introspect", "sparq-sim", "sparq-vectors", "sparq-nlq"]
+name        = "Schema discovery, similarity, vector search and question answering"
+category    = "query"
+measures    = "Allocation calls per workload (introspect_build_allocs, sim_most_similar_allocs, vectors_diskann_build_allocs, vectors_diskann_query_allocs, nlq_ask_allocs). The offline question includes a repair and query execution. Each workload checks its answer."
+invoke      = "RAYON_NUM_THREADS=1 SPARQ_STORE_PROFILE=raw cargo run --locked --release --manifest-path bench/alloc-track/Cargo.toml --example retrieval"
+source      = "bench/alloc-track/examples/retrieval.rs, bench/alloc-track/src/lib.rs, scripts/lib/bench_series.py"
+dataset     = "Generated graph, seeded vectors and fixed model replies in the example"
+quiet_box_sensitive = false
+pinning     = "One worker, fixed seeds, warmup outside each measurement"
+records_to  = "stdout TSV consumed by scripts/ci-bench.sh and gated against bench/perf-baseline.json"
+featured    = false
+status      = "ok"

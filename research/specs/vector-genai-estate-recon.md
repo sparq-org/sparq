@@ -48,7 +48,7 @@ designed-but-unbuilt.
   `src/filter.rs`; BGP-to-`IdMask` derivation over the join-connected connected-component
   (transitive/cyclic), engine-evaluated mask `rewrite.rs:768–825`,
   `connected_component 943–979`; pre/post-filter `CostModel` `src/cost.rs`; cross-prepare mask
-  cache keyed by (sub-BGP, graph `Fingerprint`) with soundness proof + adversarial
+  cache keyed by (sub-BGP, graph `Fingerprint`) with a cache correctness argument and adversarial
   invalidation tests `rewrite.rs:849–1211`.
 
 - **Iterative over-fetch filtered path + pluggable `AnnBackend`** (`ExactBackend` answer-exact,

@@ -17,7 +17,7 @@
 # (2) run the PREBUILT binary to a FILE, and (3) echo back ONLY the compact final table. Use
 # per-dataset sub-markers `=== SPARQ_BENCH_RESULT <ds> ===` / `=== END SPARQ_BENCH_RESULT <ds> ===`
 # (NOTE the trailing `<ds> ===`, not a bare `===`, so they do NOT close the outer harness range
-# below). See the `kge-ablation` entry in benchmarks.toml for the canonical pattern.
+# below). See bench/benchmarks.d/kge-ablation.toml for the canonical pattern.
 #
 # ORPHAN-SAFETY (paramount — a prior session orphaned a billing instance), BOTH ways:
 #   (a) every instance launches with --instance-initiated-shutdown-behavior terminate;
@@ -37,8 +37,8 @@
 #   bench/ec2-bench.sh orphan-check                                       # list any live purpose=sparq-bench
 #   bench/ec2-bench.sh sweep                                              # terminate ALL purpose=sparq-bench
 #
-# <benchmark-id> is an `id` from bench/benchmarks.toml; its `invoke` line is run verbatim
-# (trailing `# ...` comment stripped, literal \n expanded to real newlines).
+# <benchmark-id> is an `id` from bench/benchmarks.d/; its `invoke` command is run verbatim
+# (scripts/lib/bench_registry.py reads it; `list` shows the ids).
 #
 # PARALLEL USE — launch one box per quiet-box-sensitive benchmark, all at once:
 #   SHA=$(git rev-parse HEAD)
@@ -57,53 +57,18 @@ REGION="${AWS_REGION:-eu-west-2}"
 WATCHDOG_SECS="${WATCHDOG_SECS:-2700}"            # 45 min absolute self-terminate cap
 VOLUME_GB="${VOLUME_GB:-40}"
 REPO="https://github.com/sparq-org/sparq.git"
-TOML="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/benchmarks.toml"
+REGISTRY="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/lib/bench_registry.py"
 TAGSPEC='ResourceType=instance,Tags=[{Key=purpose,Value=sparq-bench},{Key=Name,Value=sparq-bench-run}]'
 AWS="aws --profile $PROFILE --region $REGION"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
-
-# Extract the `invoke` command for a benchmark id from benchmarks.toml.
-# Finds the [[benchmark]] block whose id == $1, returns its invoke string with the
-# trailing "  # ..." comment stripped and literal \n turned into real newlines.
-extract_invoke() {
-  local id="$1"
-  [ -f "$TOML" ] || die "benchmarks.toml not found at $TOML"
-  awk -v want="$id" '
-    /^\[\[benchmark\]\]/ { inblk=1; cur=""; inv=""; next }
-    inblk && /^id[[:space:]]*=/ {
-      line=$0; sub(/^id[[:space:]]*=[[:space:]]*"/,"",line); sub(/".*/,"",line); cur=line
-    }
-    inblk && /^invoke[[:space:]]*=/ {
-      # Parse the TOML basic string EXPLICITLY: walk to the first UNESCAPED closing
-      # quote, preserving escaped chars (\" \\ \n) verbatim, then ignore anything after
-      # (a trailing inline comment). A regex cannot distinguish \" from a real close or
-      # an in-string # from a comment, which kept truncating valid values
-      # (roborev #2264/#2277/#2278), so a regex is not used here.
-      line=$0; sub(/^invoke[[:space:]]*=[[:space:]]*"/,"",line)
-      out=""; n=length(line); i=1
-      while (i<=n) {
-        c=substr(line,i,1)
-        if (c=="\\" && i<n) { out=out c substr(line,i+1,1); i+=2; continue }
-        if (c=="\"") break
-        out=out c; i++
-      }
-      inv=out
-    }
-    inblk && cur==want && inv!="" && /^invoke[[:space:]]*=/ {
-      print inv; found=1; exit
-    }
-    END { if(!found) exit 3 }
-  ' "$TOML" \
-    | sed -E 's/\\n/\n/g'
-}
 
 cmd_launch() {
   local id="${1:-}" sha="${2:-}" itype="${3:-${INSTANCE_TYPE:-c7g.large}}"
   [ -n "$id" ] && [ -n "$sha" ] || die "usage: launch <benchmark-id> <repo-sha> [instance-type]"
 
   local invoke
-  invoke="$(extract_invoke "$id")" || die "benchmark id '$id' not found in benchmarks.toml"
+  invoke="$(python3 "$REGISTRY" invoke "$id")" || die "no command for benchmark id '$id'"
   [ -n "$invoke" ] || die "benchmark id '$id' has an empty invoke"
 
   echo "[ec2-bench] id=$id sha=$sha type=$itype watchdog=${WATCHDOG_SECS}s" >&2
@@ -197,7 +162,7 @@ cmd_wait_result() {
   local deadline=$(( $(date +%s) + maxmin*60 )) out
   while [ "$(date +%s)" -lt "$deadline" ]; do
     out="$($AWS ec2 get-console-output --instance-id "$iid" --output text 2>&1 || true)"
-    if echo "$out" | grep -q 'END SPARQ_BENCH_RESULT'; then
+    if grep -q 'END SPARQ_BENCH_RESULT' <<< "$out"; then
       echo "$out" | sed -n '/=== SPARQ_BENCH_RESULT/,/=== END SPARQ_BENCH_RESULT ===/p'
       return 0
     fi

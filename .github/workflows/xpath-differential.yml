@@ -27,21 +27,9 @@
 # See zk/xpath/differential/README.md.
 name: xpath-differential
 
+# On main, post-merge.yml starts it after merges that touch its inputs (ci/post-merge.toml).
 on:
-  schedule:
-    # Nightly safety net, offset from ci.yml (03:17) and zk-toolchain.yml (04:23) so the
-    # heavy nightly lanes do not contend for the same runner window.
-    - cron: "41 5 * * *"
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - "zk/xpath/**"
-      # The oracle IS the engine's scalar evaluator, so an engine change can move an
-      # expected value. The drift guard below turns that into a RED check on main, which
-      # nightly-alerts files, rather than a silent divergence found a month later.
-      - "crates/sparq-engine/**"
-      - ".github/workflows/xpath-differential.yml"
 
 # Least-privilege: this lane only reads the repo + runs tests.
 permissions:
@@ -78,7 +66,7 @@ jobs:
     name: xpath differential oracle (nargo)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-differential-xpath', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-3' || format('{0}-differential-xpath', github.run_id) }}
       queue: max
     # Building the engine + installing the Noir toolchain + nargo test; generous headroom.
     timeout-minutes: 45

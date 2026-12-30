@@ -1,0 +1,20 @@
+# sq-31fza (parent sq-6tykl.4; sq-hmd7l deletion-workload axis) — the SELF-ASSERTING
+# deletion-ratio sibling of inference-incremental: same driver example, but on a
+# deterministic committed-generator corpus with HARD closure fixtures, so it runs hermetically
+# (no gitignored olympics.nt fetch) and correctness regressions fail LOUDLY.
+[[benchmark]]
+id          = "reason-deletion"
+crates      = ["sparq-reason"]
+name        = "Deletion-workload incremental reasoning (FBF/DRed-style retraction) correctness + timing"
+category    = "inference"
+measures    = "per tier (small+medium per-commit; large nightly/EC2): randomized ABox insert/delete batch times at several deletion ratios (delta {1,100,10000} / ABox size) for RDFS + OWL-RL CountingMono/Fixpoint, vs from-scratch re-materialization. HARD gates: the driver's built-in differential asserts (incremental closure set-equal to from-scratch after the randomized sequence; full_rebuilds()==0 on ABox deltas) panic->red, AND expected.tsv pins every tier's ABox + closure triple-counts (deterministic; catches silent under/over-derivation + generator drift)"
+invoke      = "bash bench/reason-deletion/run.sh   # REASONDEL_TIERS=\"small medium large\" adds the nightly tier"
+source      = "bench/reason-deletion/{run.sh,gen.sh,gen_reason_deletion.py,parse_and_assert.py,expected.tsv,README.md}; crates/sparq-reason/examples/incremental_olympics_bench.rs"
+dataset     = "deterministic LUBM-class synthetic ABox over the driver's TBox vocabulary (gen_reason_deletion.py, fixed-seed LCG, 8 triples/unit; cached under /tmp/reason-deletion, never committed); tier unit counts pinned in expected.tsv. The sampler probes the reasoner's rebuild counter outside each timed deletion batch."
+quiet_box_sensitive = true  # delta timings are single-shot wall-clock trend-only, NOT perf-gated; the differential asserts + closure fixtures ARE a hard deterministic correctness gate (load-robust)
+pinning     = "generator is a pure function of the units column; driver delta seeds fixed in-source (0xBEEF_0001/0xBEEF_0002); expected.tsv re-validated whenever driver or generator changes"
+records_to  = "stdout (metric TSV lines) + JSON results envelope (default /tmp/reason-deletion/reason-deletion-<UTC>.json; host block marks work-box timings NON-canonical)"
+# Correctness+measurement half only (bead sq-31fza); the RDFox-FBF/GraphDB-smooth-delete
+# competitor comparison + any incremental.rs optimization are follow-up beads under sq-6tykl.4.
+featured    = false
+status      = "ok"

@@ -233,3 +233,6 @@ pub(super) fn check_output(
     )
     .map_err(|_| Rejected("V3 serialized result byte capacity"))
 }
+
+#[cfg(feature = "authenticated-rdf")]
+pub(crate) mod credential;

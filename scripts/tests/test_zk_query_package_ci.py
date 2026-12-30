@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import re
 
+from _workflow_trigger_paths import suite_paths
 from _yaml_seam import yaml_or_local_skip
 
 yaml = yaml_or_local_skip()
@@ -80,9 +81,9 @@ class PackageExecution(unittest.TestCase):
     def test_package_paths_and_catalogue_cache_survive_workflow_merges(self):
         events = self.doc.get("on", self.doc.get(True))
         required = {"crates/sparq-zk-query-wasm/**", "js/zk-query/**", "js/zk-shared/**"}
-        # query-package is post-merge, so the push leg is the one that must list its inputs;
+        # query-package is post-merge, so ci/post-merge.toml must list its inputs;
         # the narrower pull_request leg starts forge-suite alone and must NOT list them.
-        self.assertLessEqual(required, set(events["push"]["paths"]))
+        self.assertLessEqual(required, set(suite_paths("zk-toolchain.yml")))
         self.assertEqual(required & set(events["pull_request"]["paths"]),
                          {"crates/sparq-zk-query-wasm/**"})
         detection = next(s for s in self.doc["jobs"]["forge-suite"]["steps"] if s.get("id") == "changes")["run"]

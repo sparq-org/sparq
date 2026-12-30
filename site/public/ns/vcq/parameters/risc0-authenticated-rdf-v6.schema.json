@@ -8,7 +8,7 @@
   "additionalProperties": false,
   "properties": {
     "backend": {
-      "enum": ["urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct", "urn:sparq:vcq:backend:risc0-zkvm:3.0.6:groth16"]
+      "enum": ["urn:sparq:vcq:backend:risc0-zkvm:3.2.0:succinct", "urn:sparq:vcq:backend:risc0-zkvm:3.2.0:groth16"]
     },
     "artifactDigest": {
       "type": "string",

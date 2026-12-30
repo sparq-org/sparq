@@ -1,7 +1,7 @@
 //! Verifier-side envelope policy words. Request normalization stays on the host.
 //! Research grade and not externally audited; generated-layout wiring is separate.
 
-use crate::{credential::field, interp::Word, statement::number, Error};
+use crate::{capacity::OpeningProfile, credential::field, interp::Word, statement::number, Error};
 use oxrdf::{NamedNode, Term};
 use sparq_merkle_suite::{poseidon as suite, Fr};
 use sparq_zk::{field::field_to_be_bytes_32, poseidon2, sig};
@@ -178,10 +178,30 @@ pub fn issuer_encoding(issuer: &NamedNode) -> Result<Word, Error> {
 
 /// Match the envelope's identity/method/suite/assertion/key leaf exactly.
 pub fn trust_member_digest(member: &TrustMember) -> Result<Word, Error> {
+    member_digest(member, suite::suite_id())
+}
+
+/// The trust leaf of `member` for the credential member that `profile` opens.
+/// Indexed and ordinary authorizations of one key have different leaves.
+pub fn trust_member_digest_for(
+    member: &TrustMember,
+    profile: OpeningProfile,
+) -> Result<Word, Error> {
+    member_digest(member, profile_suite(profile))
+}
+
+pub(crate) fn profile_suite(profile: OpeningProfile) -> Fr {
+    match profile {
+        OpeningProfile::Indexed { .. } => sparq_merkle_suite::indexed::suite_id(),
+        _ => suite::suite_id(),
+    }
+}
+
+pub(crate) fn member_digest(member: &TrustMember, suite_id: Fr) -> Result<Word, Error> {
     if !member.key.is_prime_order() {
         return Err(Error::Invalid("issuer key".into()));
     }
-    let key = poseidon2::hash(&[suite::suite_id(), member.key.0.x, member.key.0.y]);
+    let key = poseidon2::hash(&[suite_id, member.key.0.x, member.key.0.y]);
     trust_leaf(&member.issuer, &member.verification_method, key)
 }
 
@@ -242,11 +262,17 @@ impl PublicPolicy {
 
 /// Derive roots, depths, flags and canonical zero values from stored policy input.
 /// This function does not accept roots or flags chosen by a presentation.
+/// It authorizes the keys for the ordinary member. See [`derive_for`].
 pub fn derive(input: &PolicyInput) -> Result<PublicPolicy, Error> {
+    derive_for(input, OpeningProfile::default())
+}
+
+/// As [`derive`], for the credential member that the verifier's `profile` opens.
+pub fn derive_for(input: &PolicyInput, profile: OpeningProfile) -> Result<PublicPolicy, Error> {
     let trust = input
         .trust_members
         .iter()
-        .map(trust_member_digest)
+        .map(|member| trust_member_digest_for(member, profile))
         .collect::<Result<Vec<_>, _>>()?;
     let issuer = canonical_set_root(&trust)?;
     derive_with_root(input, issuer.root, issuer.depth)
@@ -409,6 +435,31 @@ mod tests {
         ] {
             assert!(snapshot_digest(list, purpose, 4, 2, root).is_err());
         }
+    }
+
+    #[test]
+    fn trust_roots_name_the_opened_credential_member() {
+        let member = |method: &str| TrustMember {
+            issuer: NamedNode::new_unchecked("urn:issuer"),
+            verification_method: NamedNode::new_unchecked(method),
+            key: sig::SecretKey::from_seed(7).public_key(),
+        };
+        let input = PolicyInput {
+            trust_members: vec![member("urn:issuer#key")],
+            ..PolicyInput::default()
+        };
+        let root = |profile| derive_for(&input, profile).unwrap().issuer_root;
+        let ordinary = derive(&input).unwrap().issuer_root;
+        let indexed = |presence| root(OpeningProfile::Indexed { run: 1, presence });
+        for profile in [
+            OpeningProfile::Solid,
+            OpeningProfile::LongObjects,
+            OpeningProfile::Extended,
+        ] {
+            assert_eq!(root(profile), ordinary);
+        }
+        assert_ne!(indexed(false), ordinary);
+        assert_eq!(indexed(false), indexed(true));
     }
 
     fn root_from_path(leaf: Word, index: u32, siblings: &[Word], depth: u32) -> Word {

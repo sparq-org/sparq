@@ -81,15 +81,19 @@ impl PublicVerifyingKey {
         self.inner.to_bytes()
     }
 
-    /// Parse a 32-byte public key, rejecting non-canonical / small-order points.
+    /// Parse a 32-byte public key. Fails if it is not a point of the curve. A point
+    /// of small order is only refused by [`Self::verify`].
     pub fn from_bytes(b: &[u8; PUBLIC_KEY_LEN]) -> Result<Self> {
         VerifyingKey::from_bytes(b)
             .map(|inner| PublicVerifyingKey { inner })
             .map_err(|_| Error::BadKey("invalid ed25519 public key"))
     }
 
-    /// Verify a detached signature over `msg`. Uses `verify_strict` to reject the
-    /// small-order / malleable edge cases.
+    /// Verify a detached signature `R || S` over `msg`. All members have to agree on
+    /// which signatures are valid, and RFC 8032 leaves some cases open, so this is
+    /// exact: `S` is below the group order, neither `R` nor the public key is a
+    /// point of small order, and `[S]B - [k]A` encodes to `R`. The equation is not
+    /// multiplied by the cofactor.
     pub fn verify(&self, msg: &[u8], sig: &[u8; SIGNATURE_LEN]) -> Result<()> {
         let signature = Signature::from_bytes(sig);
         self.inner

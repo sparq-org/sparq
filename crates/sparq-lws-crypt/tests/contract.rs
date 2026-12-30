@@ -233,6 +233,53 @@ async fn unwrap_binds_both_context_fields() {
 }
 
 #[tokio::test]
+async fn rewrap_authenticates_context_and_preserves_only_the_dek() {
+    let (previous, old) = provider(&[1; 32]);
+    let (active, new) = provider(&[2; 32]);
+    // Shared ownership, as in the server: the wrapper must forward every method.
+    let both: Arc<dyn KeyProvider> = Arc::new(
+        LocalKeyProvider::from_file(active.path())
+            .unwrap()
+            .with_previous_file(previous.path())
+            .unwrap(),
+    );
+    let ctx = context();
+    let (key, wrapped) = old.generate_data_key(&ctx).await.unwrap();
+    let (_stranger, foreign) = provider(&[3; 32]);
+    let (_, unknown) = foreign.generate_data_key(&ctx).await.unwrap();
+    assert_eq!(both.check_kek(&unknown), Err(Error::WrongKek));
+    both.check_kek(&wrapped).unwrap();
+    let rotated = both.rewrap(&wrapped, &ctx).await.unwrap();
+    assert_ne!(rotated.bytes, wrapped.bytes);
+    assert_eq!(
+        new.unwrap(&rotated, &ctx).await.unwrap().as_bytes(),
+        key.as_bytes()
+    );
+    assert_eq!(
+        old.unwrap(&rotated, &ctx).await.unwrap_err(),
+        Error::WrongKek
+    );
+    assert_eq!(both.rewrap(&rotated, &ctx).await.unwrap(), rotated);
+    let (_, fresh) = both.generate_data_key(&ctx).await.unwrap();
+    assert_eq!(fresh.kek_id, rotated.kek_id);
+    let wrong = KeyContext {
+        pod: "other".into(),
+        ..context()
+    };
+    for mut record in [wrapped, rotated] {
+        assert_eq!(
+            both.rewrap(&record, &wrong).await,
+            Err(Error::AuthenticationFailed)
+        );
+        record.bytes[0] ^= 1;
+        assert_eq!(
+            both.rewrap(&record, &ctx).await,
+            Err(Error::AuthenticationFailed)
+        );
+    }
+}
+
+#[tokio::test]
 async fn wrong_kek_is_reported_before_unwrap() {
     let (_first_file, first) = provider(&[0x41; 32]);
     let (_other_file, other) = provider(&[0x42; 32]);

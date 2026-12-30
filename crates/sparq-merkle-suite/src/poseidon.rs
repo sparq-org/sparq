@@ -75,16 +75,24 @@ pub fn issue_deterministic(
     key: &sig::SecretKey,
     salt_seed: &[u8; 32],
 ) -> Result<Credential, Error> {
-    let (document, _) = canonical_document(
+    issue_deterministic_for(
         document,
-        SCHNORR_POSEIDON2_MERKLE_2026,
-        &CANONICALIZATION_LIMITS,
-    )?;
-    let proof_config = canonical_config(
         proof_config,
+        key,
+        salt_seed,
         SCHNORR_POSEIDON2_MERKLE_2026,
-        &CANONICALIZATION_LIMITS,
-    )?;
+    )
+}
+
+pub(crate) fn issue_deterministic_for(
+    document: &str,
+    proof_config: &str,
+    key: &sig::SecretKey,
+    salt_seed: &[u8; 32],
+    member: &str,
+) -> Result<Credential, Error> {
+    let (document, _) = canonical_document(document, member, &CANONICALIZATION_LIMITS)?;
+    let proof_config = canonical_config(proof_config, member, &CANONICALIZATION_LIMITS)?;
     let (x, y) = key
         .public_key()
         .coords()
@@ -99,7 +107,7 @@ pub fn issue_deterministic(
         hash.update(bytes);
     }
     let salt = Fr::from_be_bytes_mod_order(&hash.finalize());
-    issue(&document, &proof_config, key, salt)
+    issue_for(&document, &proof_config, key, salt, member)
 }
 
 /// A validated RDF term and its bound cell components for the Noir host.
@@ -130,6 +138,17 @@ pub struct TermCell {
 /// The field encoding of a term. Triple terms are outside this member.
 /// Blank-node scope belongs to the dataset cell, not the issuer's RDF encoding.
 pub fn term_cell(term: &Term, credential: u32) -> Result<TermCell, Error> {
+    term_cell_with(term, credential, true)
+}
+
+/// `legacy_timezone` selects the timezone reading of the literal's comparison
+/// key. The legacy reading belongs to the two older suite identifiers; a member
+/// outside them reads a timezone as the current key relation does.
+pub(crate) fn term_cell_with(
+    term: &Term,
+    credential: u32,
+    legacy_timezone: bool,
+) -> Result<TermCell, Error> {
     if matches!(term, Term::Triple(_)) {
         return Err(Error("triple terms are not admitted"));
     }
@@ -138,7 +157,11 @@ pub fn term_cell(term: &Term, credential: u32) -> Result<TermCell, Error> {
     let (key, dt, lang) = if let Term::Literal(literal) = term {
         bytes.truncate(bytes.len() - KEY_BYTES);
         (
-            comparison_key(literal),
+            if legacy_timezone {
+                comparison_key(literal)
+            } else {
+                crate::keys::current_timezone_comparison_key(literal)
+            },
             hash_bytes(DATATYPE_DOMAIN, literal.datatype().as_str().as_bytes()),
             hash_bytes(LANGUAGE_DOMAIN, literal.language().unwrap_or("").as_bytes()),
         )
@@ -250,19 +273,27 @@ pub fn root(quads: &[Fr], salt: Fr) -> Result<Fr, Error> {
             "quad hashes must be nonempty and strictly increasing",
         ));
     }
+    Ok(tree(quads, salt).last().unwrap()[0])
+}
+
+pub(crate) fn tree(quads: &[Fr], salt: Fr) -> Vec<Vec<Fr>> {
     let mut row: Vec<_> = quads
         .iter()
         .enumerate()
         .map(|(i, q)| leaf(*q, salt, i as u32))
         .collect();
     row.resize(row.len().next_power_of_two(), Fr::from(0u64));
-    while row.len() > 1 {
-        row = row
+    let mut levels = vec![row];
+    while levels.last().unwrap().len() > 1 {
+        let next = levels
+            .last()
+            .unwrap()
             .chunks_exact(2)
             .map(|p| poseidon2::hash(&[Fr::from(NODE_DOMAIN), p[0], p[1]]))
             .collect();
+        levels.push(next);
     }
-    Ok(row[0])
+    levels
 }
 
 /// Signed message, binding suite, private salt, exact count, salted root, and
@@ -324,13 +355,38 @@ pub fn issue(
     key: &sig::SecretKey,
     salt: Fr,
 ) -> Result<Credential, Error> {
-    let tree = prepare(document, proof_config, SCHNORR_POSEIDON2_MERKLE_2026, salt)?;
-    let digest: [u8; 32] = Sha256::digest(tree.proof_config.as_bytes()).into();
-    let metadata = crate::metadata::from_configuration(&tree.proof_config, &key.public_key())?;
-    let signature = sig::sign_deterministic(
+    issue_for(
+        document,
+        proof_config,
         key,
-        &signed_message(salt, tree.count, tree.root, &digest, metadata.digest),
-    );
+        salt,
+        SCHNORR_POSEIDON2_MERKLE_2026,
+    )
+}
+
+pub(crate) fn issue_for(
+    document: &str,
+    proof_config: &str,
+    key: &sig::SecretKey,
+    salt: Fr,
+    member: &str,
+) -> Result<Credential, Error> {
+    let tree = prepare(document, proof_config, member, salt)?;
+    let message = if member == crate::indexed::NAME {
+        crate::indexed::message_for(
+            &tree.document,
+            &tree.proof_config,
+            &key.public_key(),
+            salt,
+            tree.count,
+            tree.root,
+        )?
+    } else {
+        let digest: [u8; 32] = Sha256::digest(tree.proof_config.as_bytes()).into();
+        let metadata = crate::metadata::from_configuration(&tree.proof_config, &key.public_key())?;
+        signed_message(salt, tree.count, tree.root, &digest, metadata.digest)
+    };
+    let signature = sig::sign_deterministic(key, &message);
     Ok(Credential {
         document: tree.document,
         proof_config: tree.proof_config,
@@ -398,15 +454,22 @@ pub(crate) fn check_tree(
 /// Verify a whole credential held with its private salt, recomputing every quad,
 /// canonical label, key, order, tree, count, configuration, and signed message.
 pub fn verify(credential: &Credential, key: &sig::PublicKey) -> bool {
+    verify_for(credential, key, SCHNORR_POSEIDON2_MERKLE_2026)
+}
+
+pub(crate) fn verify_for(credential: &Credential, key: &sig::PublicKey, member: &str) -> bool {
     let check = || -> Result<Fr, Error> {
         let digest = check_tree(
             &credential.document,
             &credential.proof_config,
-            SCHNORR_POSEIDON2_MERKLE_2026,
+            member,
             credential.salt,
             credential.count,
             credential.root,
         )?;
+        if member == crate::indexed::NAME {
+            return crate::indexed::signed_message(credential, key);
+        }
         Ok(signed_message(
             credential.salt,
             credential.count,

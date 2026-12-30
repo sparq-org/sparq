@@ -35,7 +35,7 @@ fn q(s: &str) -> Query {
 fn reject_reason(query: &str) -> String {
     match as_ucq(&q(query)) {
         Err(CqError::OutOfScope(r)) => r,
-        Ok(_) => panic!("expected OutOfScope rejection for: {}", query),
+        _ => panic!("expected OutOfScope rejection for: {}", query),
     }
 }
 

@@ -171,27 +171,46 @@ mod complete {
         assert_eq!((found(&out).len(), &out["truncated"]), (2, &json!(true)));
     }
 
-    #[test]
-    fn a_new_label_between_known_terms_is_found() {
+    fn writable_server() -> McpServer {
         let config = ServerConfig {
             allow_update: true,
             ..ServerConfig::default()
         };
-        let mut server = McpServer::with_config(Graph::load_str(DATA, "turtle").unwrap(), config);
+        McpServer::with_config(Graph::load_str(DATA, "turtle").unwrap(), config)
+    }
+
+    fn update(server: &mut McpServer, sparql: &str) {
+        let request = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "update", "arguments": {"sparql": sparql}}
+        });
+        let reply = server.handle_message(&request.to_string()).unwrap();
+        assert!(reply.contains("\"isError\":false"), "{reply}");
+    }
+
+    #[test]
+    fn a_new_label_between_known_terms_is_found() {
+        let mut server = writable_server();
         let by_red = json!({"prefix": "red"});
         let before = tool(&mut server, "complete", by_red.clone()).unwrap();
         assert!(found(&before).is_empty());
         // Both terms exist already, so the dictionary does not grow.
-        let update = "INSERT DATA { <http://ex/robot> \
+        let insert = "INSERT DATA { <http://ex/robot> \
                       <http://www.w3.org/2000/01/rdf-schema#label> \"red\" }";
-        let request = json!({
-            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": "update", "arguments": {"sparql": update}}
-        });
-        let reply = server.handle_message(&request.to_string()).unwrap();
-        assert!(reply.contains("\"isError\":false"), "{reply}");
+        update(&mut server, insert);
         let after = tool(&mut server, "complete", by_red).unwrap();
         assert_eq!(found(&after), [("http://ex/robot", "label")]);
+    }
+
+    #[test]
+    fn deleting_the_last_triple_removes_the_iri() {
+        let mut server = writable_server();
+        let args = json!({"prefix": "robot"});
+        let before = tool(&mut server, "complete", args.clone()).unwrap();
+        assert!(found(&before).contains(&("http://ex/robot", "localName")));
+        update(&mut server, "DELETE WHERE { <http://ex/robot> ?p ?o }");
+        let after = tool(&mut server, "complete", args).unwrap();
+        assert!(found(&after).is_empty());
     }
 
     #[test]

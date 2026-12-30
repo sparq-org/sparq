@@ -16,8 +16,15 @@ const OUT = path.resolve(process.argv[2] ?? path.join(HERE, "envelope.json"));
 const BUNDLES = [
   ["sparq-rsp-wasm", "sparq_rsp_wasm_bg.wasm"],
   ["sparq-text-wasm", "sparq_text_wasm_bg.wasm"],
+  ["sparq-fedplan-wasm", "sparq_fedplan_wasm_bg.wasm"],
+  ["sparq-fedclient-wasm", "sparq_fedclient_wasm_bg.wasm"],
+  ["sparq-prov-wasm", "sparq_prov_wasm_bg.wasm"],
+  ["sparq-forms-wasm", "sparq_forms_wasm_bg.wasm"],
+  ["sparq-geo-wasm", "sparq_geo_wasm_bg.wasm"],
+  ["sparq-vectors-wasm", "sparq_vectors_wasm_bg.wasm"],
   ["sparq-reason-wasm", "sparq_reason_wasm_bg.wasm"],
   ["sparq-shacl-wasm", "sparq_shacl_wasm_bg.wasm"],
+  ["sparq-policy-wasm", "sparq_policy_wasm_bg.wasm"],
 ];
 
 function commandVersion(command, args = ["--version"]) {

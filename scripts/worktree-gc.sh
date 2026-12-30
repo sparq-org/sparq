@@ -191,7 +191,7 @@ wt_head_reachable_from_remote() {
   head="$(wt_head "$wt")" || return 1
   [ -n "$head" ] || return 1
   git -C "$wt" for-each-ref --contains "$head" --format='%(refname)' refs/remotes 2>/dev/null \
-    | grep -q .
+    | grep . >/dev/null
 }
 
 # wt_in_use <wt> : 0 (IN USE) iff a live process appears to be using the worktree. This is the

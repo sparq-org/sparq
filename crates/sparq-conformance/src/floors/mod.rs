@@ -1,6 +1,6 @@
 //! sq-oy1f.40 — the LIB-SIDE single source of truth for the JSON-LD API
-//! and Graph ingest ratchet FLOORS (`toRdf`, `fromRdf`, `expand`, `compact`,
-//! `flatten`, `frame`, `html`, `remote-doc`, `toRdf-ingest`).
+//! ratchet FLOORS (`toRdf`, `fromRdf`, `expand`, `compact`,
+//! `flatten`, `frame`, `html`, `remote-doc`).
 //!
 //! ## Why the floors live in the LIBRARY, not the test binary
 //!
@@ -38,7 +38,6 @@ pub mod flatten;
 pub mod frame;
 pub mod from_rdf;
 pub mod to_rdf;
-pub mod to_rdf_ingest;
 
 pub mod rdf12;
 

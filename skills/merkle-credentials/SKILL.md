@@ -31,7 +31,7 @@ graph, and refuse any other, including an expiry or a proof value:
   time zone (`Z` or an offset, including `-00:00`)
 
 Issuance canonicalizes an equivalent configuration. Verification requires the
-canonical text. Issuance and verification of every member also refuse a document literal that
+canonical text. Only the original Ed25519/SHA-256 and Schnorr/Poseidon2 members apply MRK-62. They refuse a document literal that
 contains U+0000 to U+0009, U+000B, U+000C, U+000E to U+001F, U+007F, U+FFFE or U+FFFF.
 
 For blank-node hashing and canonical output every member uses
@@ -150,6 +150,118 @@ vectors cross-checked by `crates/sparq-zk/tests/hbs_noir_vectors.rs`) and
 `zk/noir-query/core/src/suite_pq.nr` (member openings and holder binding).
 Poseidon2 is not an approved LMS hash: the construction is LMS-shaped, not a
 conforming RFC 8554 implementation.
+
+## The indexed member
+
+`indexed::{issue, issue_deterministic, verify, signed_message, metadata, matches,
+suite_id}` is the indexed revision `schnorr-poseidon2-merkle-pos-2026`
+(`indexed::NAME`). See the PI member in the
+[Merkle cryptosuite specification](../../site/specs/zk-merkle-cryptosuite.typ).
+
+Build the complete proof configuration with
+`sparq_merkle_suite::configuration(indexed::NAME, &method, created)`.
+The ordinary and indexed members each require their own suite name, both when
+issuing a credential and when verifying it. Reissue credentials signed with
+a shorter configuration.
+
+**Suite identifier.** `indexed::suite_id()` is the member's own name hashed under
+the shared length-bound byte hash of the Poseidon2 member,
+`hash_bytes(SUITE_DOMAIN, "schnorr-poseidon2-merkle-pos-2026")`, mirrored in Noir
+as the pinned `INDEXED_SUITE_ID` and checked against the Rust value by
+`crates/sparq-merkle-suite/tests/noir_pin.rs`.
+
+Below, `P(..)` is the member's Poseidon2 field hash over the listed field
+elements, in that order.
+
+**Trees.** The primary tree is the Poseidon2 member's, unchanged: the strictly
+increasing private quad hashes of the canonical document. The index tree is a
+second tree over the **same** quad hashes in the P-O-S index-key order
+
+```text
+(identity(p), key(o), identity(o), identity(s), identity(g))
+```
+
+compared as unsigned 32-byte big-endian field integers. Both trees use the same
+`leaf(quad_hash, salt, position) = P(LEAF_DOMAIN, quad_hash, P(SALT_DOMAIN, salt,
+position))`, the same `P(NODE_DOMAIN, left, right)` node hash and the same minimal
+tree with zero padding. There is **no tree discriminator in the leaf salt**: the
+two trees are distinguished by their place in the signed message, not by their
+leaves, and the same quad at the same position in both trees has the same leaf.
+
+**Signed message.** One Schnorr signature over
+
+```text
+P(MESSAGE_DOMAIN, suite_id, salt, count,
+  P(primary_root, index_root, issuer_digest),
+  config_high, config_low, metadata_digest)
+```
+
+where `config_high`/`config_low` are the two 16-byte halves of the SHA-256 digest
+of the canonical proof configuration, high half first, `metadata_digest` is the
+Poseidon2 member's proof-metadata frame, and `issuer_digest` is the framed
+resource digest of the single `cred:issuer` IRI. The two roots are **folded
+together with the issuer digest** rather than signed as two separate message
+fields, so their order is part of the member: a holder cannot present the index
+root for the primary root.
+
+**Issuance refusals**, by design and not by capacity: a quad outside the default
+graph; a missing or repeated `VerifiableCredential` root; a missing or repeated
+`cred:issuer` IRI on that root; a credential root with no
+`cred:credentialSubject`; the reserved `vcq:verifiedIssuer` predicate; and an
+object literal of the unrepresentable or floating-point comparison class. The
+first of those two classes has no side of an interval; the second sorts outside
+every exact class while the query language still compares it against them, so an
+interval over an exact class could pass over it. A repeated index key is refused
+too, though it cannot arise while two distinct terms have distinct identities.
+Verification refuses a credential root with no `cred:credentialSubject` as well,
+because it rebuilds the index tree to recompute the signed message.
+
+**Timezone reading.** The legacy timezone reading of the comparison key is
+reserved for the two older suite identifiers. This member admits an object
+literal only where the current reading gives it the same key
+(`indexed timezone reading`), so the two readings agree on everything it signs
+and the index order never depends on the legacy one.
+
+**Creation time.** Where the proof configuration carries
+`dcterms:created`, its object is an `xsd:dateTime` literal whose comparison key
+under the current reading carries the zoned date-time class `0x03`; anything
+else is `indexed creation time`. `indexed::metadata` computes that key with the
+current reading, and it is the one helper issuance and message reconstruction
+take the proof metadata from. The admitted set is again one on which the two
+readings agree, so the signed metadata digest does not depend on which of them a
+caller applies. `metadata::from_configuration` keeps the legacy reading for the
+two older identifiers.
+
+**Interval rule.** A query interval over the index order is admitted only within
+one comparison class, and only for the decimal (`0x01`) and calendar-day (`0x08`)
+classes. Everything else keeps the whole predicate group as the opened run.
+
+**Issuer assumptions.** A verifier of an opening relies on the issuer for the
+index tree being sorted by that key over the **whole** signed set, exactly as it
+already relies on the issuer for the signed count. The circuit checks strict
+ascent only between adjacent *opened* leaves. A plan that opens its scans by
+index also admits one credential per issuer across its occupied slots; a full
+opening under the same profile admits two credentials only when their issuers or
+their content values (the quad count and the sorted unsalted quad hashes, MRK-35)
+differ, so the same quads issued twice under different tree salts are one
+credential.
+
+**Test vector.** `crates/sparq-merkle-suite/tests/indexed-vector.json` pins one
+complete issuance: the canonical document and configuration, the key and issuance
+seed bytes, the suite identifier, salt, count, both roots, issuer digest,
+metadata digest, the signed message, and one leaf with its position and sibling
+path. `the_signed_message_binds_both_roots_and_the_issuer_digest` in
+`crates/sparq-merkle-suite/tests/indexed.rs` reconstructs every one of those
+values from the document, configuration and seeds and compares them against that file, so the vector
+cannot drift from the implementation.
+
+`indexed::Index::build(&document, salt)` is private holder material. `root()` is
+the index root, `issuer_digest()` the signed issuer digest, `offsets()` maps each
+index position to its offset in the credential's quad-hash-ordered document, and
+`path(position)` returns that leaf's siblings. Positions and paths stay in the
+witness. The leaves are salted. The query method's openings over these trees, and what they do and
+do not establish, are in the
+[zk-query-proofs skill](../zk-query-proofs/SKILL.md).
 
 ## Comparison keys
 
@@ -341,3 +453,194 @@ Resource-only openings may use empty datatype and language backing capacities
 when assembled from ABI-safe raw witnesses inside constrained code. Empty
 datatype capacity excludes literals; the constructor still checks metadata and
 canonical backing padding. Term identifiers and the byte encoding remain pinned.
+
+## Experimental column companion
+
+For the experimental exact profile call `columns::issue(nquads, method_iri,
+&issuer_secret, salt)` with a dedicated issuer key and fresh random 32-byte
+salt. Keep the entire `columns::Credential` private. For exact proving use
+`sparq_zk_exact::Imported::import(&credential)?` once at wallet import. This
+calls `columns::open` and retains the checked projection and signature inputs.
+The VC root must also have type `columns::LICENCE`. The issuer signs
+the selected schema and both limbs of `columns::schema_digest(columns::LICENCE)`.
+The column suite uses `sparq_zk::sig::columns::{sign, verify, witness}` with
+nonce tag `EXACTSN1` and challenge tag `EXACTSC1`. Reissue earlier experimental
+column signatures. Other suites keep their original domains. The issuer asserts exhaustive partitioning of one default graph into
+timezone-free positive four-digit xsd:date birth dates and residual claims.
+See [the exact method](../../crates/sparq-zk-exact/README.md) for trust assumptions.
+
+Use `columns::issue_with_times(nquads, method, &secret, salt, times)` to sign
+`ProofTimes { created, expires }` as optional signed Unix milliseconds.
+The projection also signs a separate unsalted graph digest, root validity
+endpoints, the usable holder key or absence, and every status entry. Use
+zoned `xsd:dateTime` endpoints with up to three fractional digits.
+For binding, give the sole subject one `cred:confidenceMethod` of type
+`sec:Multikey` with one `sec:publicKeyMultibase` typed `sec:multibase`.
+Use `metadata::multikey` and `columns::parse_multikey` for the canonical codec.
+Use at most four BitstringStatusListEntry nodes on the root. Each needs
+an HTTP(S) list IRI, a decimal string index fitting u32, a revocation or
+suspension string and optional integer size one. Reissue prior column credentials.
+For local comparisons `columns::dataset(&[&credential], &request_digest, entry_iri)`
+materializes the merged default graph, scoped credential graphs and issuer graph.
+
+For Groth16 use `sparq_zk::sig::columns_holder::{sign,
+verify, witness}` only for holder binding. The nonce and challenge domains
+are `EXACTHN1` and `EXACTHC1`. The witness helper computes challenge inputs.
+Check the signature separately. Regenerate holder-binding setup artifacts.
+
+## Revealed column signatures
+
+For the experimental, externally unaudited linkable method use
+`columns::link::SigningKey::ed25519(seed)` or `SigningKey::ml_dsa44(seed)`
+with an independent random secret seed. Pin `key.public_key()` separately.
+Call `columns::link::issue(nquads, method, &key, salt, times)?` with fresh
+secret random salt. `link::open(&credential)?` verifies and returns the
+rebuilt opening and digest. Keep both private until consent.
+
+The key words hash framed suite and raw key bytes with SHA-256. The native
+signature covers SHA-256 of the suite name followed by the canonical
+big-endian digest under `LINKMSG1`. Use strict Ed25519 or pure ML-DSA-44
+with empty context. Each signature and digest is a stable handle. Every
+presentation from that credential is linkable by any verifier and the
+issuer. These are the only additional disclosures intended beyond the
+[hidden method](../zk-answers/SKILL.md#exact-bounded-answers). Only the
+ML-DSA-44 issuer signature is post-quantum. Groth16 soundness remains classical.
+
+## Registry credentials
+
+For experimental, externally unaudited `mldsa44-registry-columns-v1`, call
+`columns::registry::issue(schema, nquads, method, &key, salt, times)?` with an
+ML-DSA-44 `registry::SigningKey` and fresh secret 32-byte salt. It returns a
+signed credential and its private `REGMSG01` message. `registry::open` rebuilds
+the projection and checks the message signature.
+
+Build a four-way Poseidon2 tree with `Registry::new(leaves)?` over up to 2^20
+distinct nonzero messages. Append in order and increase the epoch below 2^53.
+`registry.sign(&key, method, schema, epoch)` signs the root, size, suite, method,
+schema and epoch. Give the holder the credential, signed root and
+`registry.membership(message)`. Refresh the path for each new root.
+`Imported::import_registry` checks both signatures and the path.
+
+For holder binding use `registry::holder_multikey(&secret)` with a dedicated
+`registry::HolderSecret::from_seed(seed)` per issuer. Keep the seed separate
+from curve keys. See [post-quantum exact answers](../zk-answers/SKILL.md#post-quantum-exact-answers).
+
+## Signed tables
+
+Use the experimental, externally unaudited `LICENCE3` schema with
+`schnorr-poseidon2-columns-v3`, `ed25519-columns-link-v3` or
+`mldsa44-columns-link-v3`. The hidden and native message domains are
+`EXACTMS5` and `LINKMSG2`. The table domain remains `EXACTTB2`.
+Reissue companions and regenerate exact setup artifacts. Use
+`columns::issue_for(columns::WIDE_SCHEMA, input, method, &key, salt, times)?`
+for the larger `LICWIDE3` hidden profile. Keep `Opening::table`, `dates`,
+`date_digest()` and `subject_date` private. `columns::open` rebuilds each
+projection. The signed `subject_date` is zero unless there is exactly one
+root subject and that subject has exactly one date. All birth dates
+remain in the general date column.
+
+`columns::capacity(schema)` gives 64 triples for compact and 256 for wide.
+Use `columns::table::page_capacity(index, schema)` with `PAGES` for per-page
+bounds. Under `urn:payments:`, account, amount, returned, p, q and next
+allow eight triples each. Category and `https://schema.org/name` allow
+sixteen each. RDF first and rest each allow eight. All triples appear on
+page zero. The issuer rejects overflow and opaque literals including
+custom, RDF XMLLiteral and RDF JSON datatypes. A canonical holder key on
+the public key predicate has a dedicated exception.
+
+Allow 256 bytes per IRI and 128 UTF-8 bytes each for text and language
+tags. Use plain strings for the name predicate. For compact credentials
+`text_limit(predicate)` further limits names and the original four
+payment pages to twelve bytes. These payment pages also require IRIs of
+at most thirty bytes and exclude durations. Use ground subjects and
+objects for amount, returned and category under either schema.
+Integers and decimals at scale eighteen must have magnitude below
+`2^96` for compact or `2^123` for wide. Use at most eighteen written
+fractional digits. DateTimes allow up to three fractional digits and
+timezones through fourteen hours in either direction.
+
+Every issuer must validate these rules before signing. The exact circuit
+checks the numeric range and type restrictions on opened predicate pages.
+The issuer still attests the RDF spellings behind hashed terms, the
+correspondence between identifiers and values, and completeness of all
+projections. Rebuild them from the document when importing a credential.
+The issuer must enforce UTF-8 byte limits in every triple position and the
+timestamp profile before signing. For the wide schemas run the shared
+boundary fixtures with `cargo test -p sparq-zk-exact wide_issuers_and_importers`.
+
+Four further issuer schemas retain the wide table and lexical capacities.
+Pass the chosen schema word to `issue_for` and require that exact word
+in the request. Use direct hidden keys. A credential issued for one
+profile cannot be opened as another.
+
+- `TEXT_SCHEMA` (`TEXTMAP1`) signs complete private name views in
+  `Table::text`. Use `columns::issue_for` and reissue to opt in.
+  `columns::text::VIEWS` gives the order of the additional roots.
+  Each `View::map` unary result binds its complete RDF spelling through
+  `text::identity`. A failed cast or an invalid absolute IRI yields zero.
+  The other two views use `text::pack` with right and left padding to
+  `WIDE_TEXT_BYTES`. The issuer attests the correspondence of every
+  entry to the original page in canonical triple order. Issuance and
+  import require Unicode 17.0.0. Use Rust 1.97.1 with oxrdf 0.3.3 and
+  sparq-core 0.1.8. Indices 0 through 11 denote upper, lower, scalar
+  length, integer, boolean, decimal, double, float, dateTime, absolute
+  IRI, right-padded bytes and left-padded bytes in that order.
+  Casts trim XML whitespace. Integer uses i64, Boolean accepts true,
+  false, 1 and 0. Decimal requires an i128 mantissa before trimming
+  zeros and keeps a decimal point and at least one fractional digit.
+  Float and double retain i64 spellings. Otherwise they use XSD parsing,
+  direct rounding to the target precision, uppercase exponent formatting,
+  `INF`, `-INF` or `NaN`. DateTime validates with `ExactTimeline` and
+  keeps its trimmed spelling. Absolute IRI uses the untrimmed input.
+  Run `cargo test -p sparq-merkle-suite pinned_name_view` for fixed vectors.
+  Keep the data, counts, roots and any intermediate results private.
+  See [query limits](../zk-answers/references/exact-order.md#signed-name-views).
+- `REFERENCE_SCHEMA` (`IRIPATH2`) signs three additional roots for
+  `Table::references` over the wide name page. Issue separately for
+  [BASE resolution](../zk-answers/references/exact-order.md#relative-iris).
+  Reissue provisional `IRIPATH1` credentials. Each view uses the `IRIREF02`
+  root domain. Each root commits to prefix selectors and suffix digests.
+  The request supplies BASE, so the same signed row can yield different
+  IRIs. Issuance, parsed references, BASE prefix generation and resolution
+  use `sparq_core::resolve_iri_reference` with oxiri 0.2.11.
+  Literal dot segments in a relative path are removed after merging, even
+  when the reference supplies its own authority. Keep escaped dots intact.
+  `columns::reference::Resolver::new` validates the verifier's base.
+  Use `Resolver::resolve` for the native result and `candidates` for
+  the public result words. Import recomputes all three views.
+  `Table::roots_only` copies all schema roots without private rows.
+- `NUMERIC_SCHEMA` (`NUMERIC4`) admits two rows each on the account,
+  amount, p and q payment pages. Each needs an IRI subject. Accounts
+  have IRI objects. The other three have integer or decimal objects.
+  `table::quantity` and `table::account_iri` expose these guarantees.
+  `table::ordered_subject` identifies pages whose roots also bind full
+  IRI sort keys. For a validated `oxrdf::NamedNode`, use
+  `table::subject_key(&iri)` to obtain the same big-endian, zero-padded
+  words. It returns `None` beyond `WIDE_IRI_BYTES`.
+  Amount, p and q also bind `Table::quantity_keys` for
+  [numeric windows and tied ranks](../zk-answers/SKILL.md#query-profile).
+  Keep both arrays private. `table::quantity_key(&literal)` returns the
+  fixed `NUMERIC4` spelling key, or `None` outside the quantity domain.
+  Canonical integers from zero to 1073741823 follow every other spelling
+  in value order. Each key occupies `table::QUANTITY_WORDS` fields. Reissue
+  earlier numeric companions and regenerate their setup artifacts.
+- `INDEXED_SCHEMA` (`INDEXED3`) admits up to eight rows per subject
+  and eight per predicate outside the fixed pages. `Table::signed_roots`
+  appends two directory roots. The issuer attests complete consecutive
+  key intervals in both indexes. A private `Directory::lookup` returns
+  a `Window` with the whole predecessor group and authentication path.
+  The caller proves interval containment and checks the original scan
+  against every row. Keep these openings and paths private.
+
+Every signed page covers its index, length and zero-padded rows. The issuer
+asserts exhaustive coverage, comparison keys, canonical graph identity and
+set semantics. `columns::table::encode` separates RDF identity, type class
+and comparison value. It uses a domain-separated truncated SHA-256 of framed
+N-Triples terms or reversible identities for canonical fixed-point numbers,
+short text and IRIs, supported dateTimes and canonical timezone durations.
+`iri_base()` starts the short IRI range. `text_id(value, tag)` joins the packed
+text and language fields. Each uses up to twelve nine-bit units, one plus each
+UTF-8 byte with zero padding. Use `duration(minutes)` for the timezone offset
+and `columns::table::number` for computed numeric results. Keep original lexical
+forms for scanned values. Local blank identities receive distinct slot scopes
+during evaluation. See the [query limits](../zk-answers/SKILL.md#exact-bounded-answers).

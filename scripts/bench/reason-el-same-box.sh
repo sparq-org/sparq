@@ -48,6 +48,9 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 cd "$ROOT"
+# shellcheck source=scripts/lib/same-box.sh
+source "$HERE/../lib/same-box.sh"
+sb_init reason-el-same-box
 
 ONLY="${ONLY:-sparq elk}"
 OUT_DIR="${OUT_DIR:-/tmp/reason-el-same-box-results}"
@@ -59,9 +62,6 @@ JENA_VERSION="${JENA_VERSION:-5.4.0}"
 JENA_HOME="${JENA_HOME:-/tmp/jena-riot/apache-jena-$JENA_VERSION}"
 GO_OWL_URL="${GO_OWL_URL:-http://purl.obolibrary.org/obo/go/go-basic.owl}"
 OPENGALEN_OWL_URL="${OPENGALEN_OWL_URL:-https://www.opengalen.org/download/OpenGALEN8-OWL.zip}"
-
-log() { printf '[reason-el-same-box] %s\n' "$*" >&2; }
-want() { [[ " $ONLY " == *" $1 "* ]]; }
 
 # ---- --smoke: the hermetic, sparq-only acceptance path -----------------------
 if [[ "${1:-}" == "--smoke" ]]; then
@@ -75,6 +75,7 @@ fi
 mkdir -p "$OUT_DIR"
 GATHER="/tmp/reason-el-gather"
 mkdir -p "$GATHER"
+sb_scratch reason-el-same-box 1 "$GATHER"
 GIT_COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 
 # ---- 0. engines --------------------------------------------------------------
@@ -104,7 +105,7 @@ if want elk; then
   if [ ! -f "$ELK_JAR" ]; then
     log "ELK jar unavailable ($ELK_JAR) — ELK columns will record an honest ERROR"
   else
-    ELK_VER="$(java -jar "$ELK_JAR" --version 2>/dev/null | head -1 || echo "elk-$ELK_VERSION")"
+    ELK_VER="$(java -jar "$ELK_JAR" --version 2>/dev/null | sed -n '1p' || echo "elk-$ELK_VERSION")"
     log "ELK: $ELK_VER"
   fi
 fi
@@ -140,7 +141,7 @@ for ONT in $REASON_EL_ONTOLOGIES; do
     if [[ "$URL" == *.zip ]]; then
       curl -sSL -o "$GATHER/$ONT.zip" "$URL"
       (cd "$GATHER" && unzip -oq "$ONT.zip" && \
-        find . -maxdepth 2 -iname '*.owl' | head -1 | xargs -I{} cp {} "$OWL")
+        find . -maxdepth 2 -iname '*.owl' | sed -n '1p' | xargs -I{} cp {} "$OWL")
     else
       curl -sSL -o "$OWL" "$URL"
     fi
@@ -150,7 +151,7 @@ for ONT in $REASON_EL_ONTOLOGIES; do
 
   if want sparq && [ ! -f "$NT" ]; then
     log "riot: converting $ONT OWL → N-Triples"
-    "$RIOT" --output=ntriples "$OWL" > "$NT" 2>"$GATHER/$ONT.riot.err" || {
+    sb_cached_nt "$OWL" "$NT" "$GATHER/$ONT.riot.err" || {
       log "riot conversion failed (see $GATHER/$ONT.riot.err) — skipping $ONT"; continue; }
   fi
 
@@ -158,7 +159,7 @@ for ONT in $REASON_EL_ONTOLOGIES; do
   SPARQ_ROW=""; SPARQ_COUNT=""; SPARQ_S=""
   if want sparq; then
     log "sparq: classify $ONT (cap ${TIMEOUT_S}s)"
-    if timeout "$TIMEOUT_S" "$SPARQ_BIN" "$NT" ntriples > "$GATHER/$ONT.sparq.out" 2>&1; then
+    if sb_timed "$TIMEOUT_S" "$SPARQ_BIN" "$NT" ntriples > "$GATHER/$ONT.sparq.out" 2>&1; then
       SPARQ_ROW="$(cat "$GATHER/$ONT.sparq.out")"
       SPARQ_COUNT="$(sed -n 's/.*subsumptions=\([0-9]*\).*/\1/p' "$GATHER/$ONT.sparq.out")"
       SPARQ_S="$(sed -n 's/.*classify_s=\([0-9.]*\).*/\1/p' "$GATHER/$ONT.sparq.out")"
@@ -173,7 +174,7 @@ for ONT in $REASON_EL_ONTOLOGIES; do
     log "elk: classify $ONT (cap ${TIMEOUT_S}s)"
     ELK_OUT="$GATHER/$ONT.elk-taxonomy.owl"
     START="$(python3 -c 'import time;print(f"{time.time():.6f}")')"
-    if timeout "$TIMEOUT_S" java -jar "$ELK_JAR" \
+    if sb_timed "$TIMEOUT_S" java -jar "$ELK_JAR" \
         --input "$OWL" --output "$ELK_OUT" classify 2>"$GATHER/$ONT.elk.err"; then
       END="$(python3 -c 'import time;print(f"{time.time():.6f}")')"
       ELK_S="$(python3 -c "print(f'{$END-$START:.6f}')")"

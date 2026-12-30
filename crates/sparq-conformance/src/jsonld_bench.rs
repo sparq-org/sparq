@@ -248,8 +248,71 @@ pub fn nquads_to_canonical_dataset(text: &str) -> Result<Dataset, String> {
     Ok(ds)
 }
 
-/// Parse a JSON-LD document (through `oxjsonld`, the real ingest parser) into a
-/// canonicalized oxrdf `Dataset`.
+/// A native quad in the `oxrdf` model. Fails for a generalized RDF predicate.
+pub fn as_ox_quad(
+    q: sparq_jsonld::from_rdf::RdfQuad,
+) -> Result<oxrdf::Quad, sparq_jsonld::JsonLdError> {
+    use sparq_jsonld::from_rdf::RdfTerm;
+    fn term(t: RdfTerm) -> oxrdf::Term {
+        match t {
+            RdfTerm::Iri(iri) => oxrdf::NamedNode::new_unchecked(iri).into(),
+            RdfTerm::BlankNode(id) => oxrdf::BlankNode::new_unchecked(id).into(),
+            RdfTerm::Literal {
+                lexical,
+                datatype,
+                language,
+            } => {
+                if let Some(lang) = language {
+                    oxrdf::Literal::new_language_tagged_literal_unchecked(lexical, lang).into()
+                } else if let Some(datatype) = datatype {
+                    oxrdf::Literal::new_typed_literal(
+                        lexical,
+                        oxrdf::NamedNode::new_unchecked(datatype),
+                    )
+                    .into()
+                } else {
+                    oxrdf::Literal::new_simple_literal(lexical).into()
+                }
+            }
+        }
+    }
+    let subject = match term(q.subject) {
+        oxrdf::Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n),
+        oxrdf::Term::BlankNode(b) => oxrdf::NamedOrBlankNode::BlankNode(b),
+        _ => unreachable!(),
+    };
+    let oxrdf::Term::NamedNode(predicate) = term(q.predicate) else {
+        return Err(sparq_jsonld::JsonLdError::with_detail(
+            sparq_jsonld::JsonLdErrorCode::LoadingDocumentFailed,
+            "generalized RDF has no oxrdf dataset representation",
+        ));
+    };
+    let graph = match q.graph.map(term) {
+        None => oxrdf::GraphName::DefaultGraph,
+        Some(oxrdf::Term::NamedNode(n)) => oxrdf::GraphName::NamedNode(n),
+        Some(oxrdf::Term::BlankNode(b)) => oxrdf::GraphName::BlankNode(b),
+        _ => unreachable!(),
+    };
+    Ok(oxrdf::Quad::new(subject, predicate, term(q.object), graph))
+}
+
+/// Convert the native RDF model to the canonical dataset used by the W3C oracle.
+pub fn native_dataset(
+    input: &sparq_jsonld::Json,
+    options: &sparq_jsonld::JsonLdOptions,
+    loader: &dyn sparq_jsonld::DocumentLoader,
+) -> Result<oxrdf::Dataset, sparq_jsonld::JsonLdError> {
+    let quads = sparq_jsonld::to_rdf::to_rdf(input, options, loader)?;
+    let mut dataset = oxrdf::Dataset::new();
+    for q in quads {
+        dataset.insert(&as_ox_quad(q)?);
+    }
+    dataset.canonicalize(CanonicalizationAlgorithm::Unstable);
+    Ok(dataset)
+}
+
+/// Parse a JSON-LD document through `oxjsonld`, a parser independent of the native processor,
+/// into a canonicalized oxrdf `Dataset`.
 pub fn jsonld_to_canonical_dataset(doc: &str, base: &str) -> Result<Dataset, String> {
     let mut ds = Dataset::new();
     let parser = oxjsonld::JsonLdParser::new()
@@ -633,7 +696,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// JSON-LD → canonical dataset drives the REAL oxjsonld ingest parser and
+    /// JSON-LD → canonical dataset drives the oxjsonld parser and
     /// round-trips through `dataset_to_nquads` to the same canonical dataset.
     #[test]
     fn jsonld_to_dataset_and_nquads_roundtrip() {

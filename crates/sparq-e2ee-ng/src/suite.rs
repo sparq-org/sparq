@@ -44,6 +44,10 @@ pub fn check_suite(id: &str) -> Result<()> {
 /// AEAD-seal (v0 = XChaCha20-Poly1305). `aad` is authenticated but not
 /// encrypted; it is how the envelope binds version/suite/repo/branch/epoch/
 /// object/block/chunk (§8.3). Returns ciphertext-and-tag.
+///
+/// This is the plain cipher. The commitment to the key is made one level up:
+/// [`crate::envelope`] and [`crate::wrap`] store it next to the ciphertext and
+/// check it before they call [`aead_open`] ([`crate::keyschedule`]).
 pub fn aead_seal(
     key: &[u8; AEAD_KEY_LEN],
     nonce: &[u8; AEAD_NONCE_LEN],

@@ -88,32 +88,25 @@ link rules): given `C ⊑ ∃r.D`, a derived `D' ∈ S(D)`, and an existential-L
 monotone in filler/property; **none introduces or reasons through a fresh existential
 successor.**
 
-### 1.3 Concrete counterexample (mechanism verified; ontology is an illustration)
+### 1.3 A conjunction that separates EL from RL
 
 ```text
-ax1:  A      ⊑  ∃r.B          # A SubClassOf ObjectSomeValuesFrom(r, B)
-ax2:  B      ⊑  C             # B SubClassOf C
-ax3:  ∃r.C   ⊑  D             # ObjectSomeValuesFrom(r, C) SubClassOf D
+B ⊑ C
+B ⊑ E
+C ⊓ E ⊑ D
 ```
 
-**EL entails `A ⊑ D`.** Trace: `R⁻∃`/CR3 gives the link `A →ʳ B`; CR1 gives `C ∈ S(B)`;
-**CR4** (`(A,B)∈R(r)`, `C∈S(B)`, `∃r.C ⊑ D`) gives `D ∈ S(A)`, i.e. `A ⊑ D`.
+**EL derives `B ⊑ D`.** Both `C` and `E` belong to `S(B)`, so CR2 adds `D`.
+**RL misses `B ⊑ D`.** The rule `scm-int` makes the intersection a subclass of
+each member. It cannot infer that `B` is a subclass of the intersection.
+`cls-int1` combines `rdf:type` assertions about an individual, not subclass axioms.
 
-**OWL 2 RL forward-chaining does NOT derive `A rdfs:subClassOf D`.** `∃r.C` (ax3) and `∃r.B`
-(ax1) are *different* restriction nodes; `scm-svf*` only relate restrictions of the same
-property where one named filler subsumes the other, and there is no RL rule that says "an
-A-instance has an r-successor of type C, hence `A ⊑ D`." The existential successor is never
-materialised, so the bridge `∃r.C ⊑ D` never fires for A.
-
-There is a **second, syntactic** reason: `ObjectSomeValuesFrom` in a *superclass* position
-(ax1's RHS) is **outside OWL 2 RL entirely** (RL forbids existentials on the RHS). So RL
-cannot even *express* ax1 losslessly. Two independent reasons RL ≠ EL on classification.
-
-**The honest one-line takeaway for users:** *Running `--reason owl` over an EL ontology like
-GO or SNOMED returns a sound but **incomplete** class hierarchy — it silently omits
-subsumptions that require existential reasoning. RL is not an approximation of EL you can
-"tune up" with more rules; EL needs a different algorithm.* This is the capability gap the
-spike exists to close.
+The existential example `A ⊑ ∃r.B`, `B ⊑ C`, `∃r.C ⊑ D` gives **the same answer**
+under both reasoners. EL derives `A ⊑ D` by CR3 and CR4 using `B ⊑ C`. Both
+restrictions occur in the RDF graph and use the same property. That lets
+`scm-svf1` derive `∃r.B ⊑ ∃r.C`. Subclass transitivity (`scm-sco`) then gives
+`A ⊑ D` without creating a successor. The restriction on the right of the first
+axiom is outside the RL grammar, but the RL/RDF rules still apply to the graph.
 
 ---
 
@@ -433,8 +426,8 @@ proves this: `default = ["parallel"]`, `explain` non-default, never in the lean 
 `research/feature-research-broad-sparql-vendors.md` (EL/QL feature scoring),
 `crates/sparq-vectors/src/rewrite.rs` (the spargebra rewrite seam a QL pass would reuse).
 
-**Verification flags:** the EL-vs-RL §1.3 counterexample's *mechanism* (CR4 absent from RL)
-is verified from primary sources; the specific 3-axiom ontology is my own minimal
-illustration. The exact PerfectRef applicability/reduce pseudocode is reported from
+**Verification flags:** `crates/sparq-cli/tests/el_cli.rs::el_derives_what_rl_cannot`
+checks the §1.3 conjunction with both profiles on the same input.
+The exact PerfectRef applicability/reduce pseudocode is reported from
 secondary expositions (the JAR'07 PDF did not text-extract cleanly) and must be re-read from
 the source before coding Q1. All §3 timings are external, on the stated 2011-era laptop.

@@ -3,15 +3,14 @@
 #
 # AGENTS.md house rule: benchmark figures MUST NOT be baked into markdown — they
 # drift, and the single source of truth is the generated perf dashboard + the bench
-# registry (`bench/benchmarks.toml` / `bench/CATALOG.md`). This script greps tracked
+# registry (`bench/benchmarks.d/` / `bench/CATALOG.md`). This script greps tracked
 # markdown for measured-throughput / latency / ratio / size-per-triple patterns and
 # reports them so reviewers can relocate the figure to bench/research and link it.
 #
-# STATUS: ADVISORY (run with --advisory in CI — never fails the build) because the
-# violation backlog is still widespread (tracked beads: sq-h1s7 / sq-q2em / sq-rt1t /
-# sq-puyy / sq-kuqa / sq-p3fk + the research/bench corpus). As crates are de-perf'd
-# their READMEs can be moved into --enforce scope. With --enforce it exits non-zero
-# on any finding outside the allowlist, so a clean directory can be ratcheted to HARD.
+# CI runs --enforce. The research/ and bench/ exemptions are intentional (#6036).
+# AGENTS.md names research/ as a home for measured verdicts. A record can include
+# measurements even though check-privacy-claims.sh checks its security claims.
+# Preflight passes --honour-allowlist so explicit paths follow the same policy.
 #
 # It is deliberately conservative: it allowlists legit, NON-perf numeric facts
 # (algorithm constants, platform/spec limits, dataset/fixture sizes, layout
@@ -56,7 +55,7 @@ ALLOW_LINE_SUBSTRINGS = [
     # platform / spec limits
     "wasm32", "4 GB", "2 GB", "4 GiB",
     # the canonical perf homes — a line that POINTS to them is fine
-    "sparq.jeswr.org/dev/bench", "benchmarks.toml", "bench/CATALOG.md",
+    "sparq.jeswr.org/dev/bench", "bench/benchmarks.d/", "bench/CATALOG.md",
     "perf-baseline.json", "perf dashboard",
     # explicit opt-out marker a reviewer can add on a justified line
     "<!-- perf-ok -->", "perf-ok:",

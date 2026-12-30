@@ -47,11 +47,12 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
   `crypto.getRandomValues` entropy) are compiled OUT of the lean default bundle,
   where they fail with an `"unsupported SPARQL function"` `JsError`. The published
   npm bundles enable all three.
-- **Opt-in JSON-LD, SHACL, lazy counts.** `"jsonld"` parsing links `oxjsonld` and is **OFF by default** to keep the
-  lean bundle small (`--features jsonld`). The `shacl` feature (also OFF) exposes the stateless
-  `Store.validate(data, shapes, format)` (a drop-in for `rdf-validate-shacl`) and the store-backed
-  `Store.validateStore(shapes, format)`, which validates the triples the store ALREADY holds (repeat validation
-  re-parses only the shapes). The `count()` family is **lazy** — counted from the sorted indexes, no per-row work.
+- **Opt-in JSON-LD and SHACL.** `jsonld` enables parsing. `jsonld-contexts` adds
+  `Store.loadDatasetWithContexts(text, [[url, contextText], …])`, and `loadJsonLdWithContexts` to fold named
+  graphs. `shacl` adds stateless `Store.validate(data, shapes, format)` and `Store.validateStore(shapes, format)`.
+  The `count()` family reads the sorted indexes lazily.
+- **[Forms](../../skills/shacl-forms/SKILL.md)** (`forms`, full npm bundles). `store.deriveForm` derives a description from snapshots.
+  `"validate": true` throws. Use [FormWorkspace](../sparq-forms-wasm/README.md) for validation and editing.
 - **Opt-in serialiser.** The `serialize-rdf` feature (OFF by default) exposes
   `Store.serialize(format, pretty, indent, abbreviate, prefixes?)` — the store's contents
   as a **Turtle** (default graph), **TriG** (whole dataset), or **JSON-LD** (whole dataset)
@@ -74,10 +75,10 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
   `shacl` + `serialize-rdf`) exposes `Store.parseShaclCompact(text, base?)` — parses a
   [SHACL Compact Syntax](https://www.w3.org/TR/shacl12-compact-syntax/) document into the
   equivalent SHACL **shapes graph** and returns it as a pretty **Turtle** string (the SCS
-  *input* direction for the playground's "Compact → shapes" mode). It REUSES the
-  `Store.serialize` engine writer above (no second serialiser), so the bytes match
-  `serialize("turtle", true, "  ", true)`; the parsed shapes validate data identically to
-  the equivalent Turtle shapes. A malformed document throws a `JsError` with the source line.
+  *input* direction for the playground's "Compact → shapes" mode). It uses the strict parser
+  of [`sparq-shaclc`](../sparq-shaclc/README.md) and the `Store.serialize` writer above:
+  the bytes match `serialize("turtle", true, "  ", true)`. A malformed document throws a
+  `JsError` with the source line; a `base` that is not an absolute IRI throws too.
 - **Opt-in ODRL policy probe** (`policy`, OFF by default; EXPERIMENTAL, unpublished): exposes
   `policyEvaluate` / `policyConflicts` over `sparq-policy`'s fail-closed evaluator (sq-586sh).
 - **Persistence is native-only** — the native `Graph::save` / `open` /
@@ -104,8 +105,7 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
 ## 📚 Learn more
 
 - **How-to** — [`skills/javascript-wasm/SKILL.md`](../../skills/javascript-wasm/SKILL.md).
-- **SHACL binding** — [`skills/shacl-validation/SKILL.md`](../../skills/shacl-validation/SKILL.md)
-  and the standalone showcase bundle [`sparq-shacl-wasm`](../sparq-shacl-wasm/README.md).
+- **SHACL binding** — [usage](../../skills/shacl-validation/SKILL.md) and [standalone bundle](../sparq-shacl-wasm/README.md).
 - **Performance** — bundle size (`wasm_bundle_*`) and store/dict footprint
   (`store_bytes_per_triple` / `dict_bytes_per_term`) are tracked per-commit on the
   [benchmarks dashboard](https://sparq.jeswr.org/dev/bench), not in docs.

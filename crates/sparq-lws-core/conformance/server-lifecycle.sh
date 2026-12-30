@@ -5,9 +5,46 @@
 SERVER_PID=""
 DATA_DIR=""
 SERVER_BIN=${SERVER_BIN:?caller must set SERVER_BIN}
+# `local` encrypts the durable byte plane under a key generated for this run.
+CRYPT_PROVIDER=${SOLID_SERVER_CRYPT_PROVIDER:-none}
+CRYPT_DIR=""
+
+check_crypt_provider() {
+  case "$CRYPT_PROVIDER" in
+    none) ;;
+    local)
+      if [ "$SPARQ_BACKEND" != durable ]; then
+        echo "ERROR: encrypted conformance requires the durable backend" >&2
+        return 1
+      fi ;;
+    *) echo "ERROR: expected SOLID_SERVER_CRYPT_PROVIDER none or local" >&2; return 1 ;;
+  esac
+}
 
 make_data_dir() {
   DATA_DIR=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/sparq-conformance.XXXXXX")
+  if [ "$CRYPT_PROVIDER" = local ]; then
+    # Outside DATA_DIR, as in a deployment: the key must not travel with the volume.
+    CRYPT_DIR=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/sparq-conformance-key.XXXXXX")
+    (umask 077; head -c 32 /dev/urandom > "$CRYPT_DIR/kek")
+  fi
+}
+
+# Called inside server_env's subshell. Never inherit a caller's key, scope or cache settings.
+crypt_env() {
+  unset SOLID_SERVER_CRYPT_PROVIDER SOLID_SERVER_CRYPT_LOCAL_KEK_FILE
+  unset SOLID_SERVER_CRYPT_DEK_TTL_SECS SOLID_SERVER_CRYPT_POD_SCOPE
+  if [ "$CRYPT_PROVIDER" = local ]; then
+    export SOLID_SERVER_CRYPT_PROVIDER=local SOLID_SERVER_CRYPT_LOCAL_KEK_FILE="$CRYPT_DIR/kek"
+  fi
+}
+
+# With the server stopped, prove that the suites ran over ciphertext.
+check_encrypted_store() {
+  if [ "$CRYPT_PROVIDER" = local ]; then
+    python3 "$1/durable-check.py" encrypted --data-dir "$DATA_DIR" \
+      --kek "$CRYPT_DIR/kek" --manifest "$2"
+  fi
 }
 
 start_server() {
@@ -62,4 +99,5 @@ cleanup_server() {
     }
   fi
   if [ -n "$DATA_DIR" ]; then rm -rf -- "$DATA_DIR"; fi
+  if [ -n "$CRYPT_DIR" ]; then rm -rf -- "$CRYPT_DIR"; fi
 }

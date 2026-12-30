@@ -40,8 +40,8 @@
 //! # Honest scope
 //! This is host-side arithmetic over the query text and the public encoders. It
 //! asserts no soundness or privacy property. V2 lanes are research-grade and
-//! not externally audited (sq-qhy4). The INV-VL issuer-honesty assumption is a
-//! V1 legacy assumption; V1 value members remain refused.
+//! not externally audited (sq-qhy4). Like V1, they trust the issuer to commit a
+//! value that matches the lexical form (INV-VL). V1 value members remain refused.
 
 use crate::manifest::{CircuitId, FieldHex, FilterOp, ProofInputs, ProofManifest};
 use crate::method_auth::{AuthenticatedMethod, AuthenticatedMethods};

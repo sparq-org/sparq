@@ -313,7 +313,9 @@ fn collect_bgps(pattern: &GraphPattern) -> Result<Vec<Vec<TriplePattern>>, &'sta
         }
         GraphPattern::Filter { .. } => Err("FILTER"),
         GraphPattern::Values { .. } => Err("VALUES"),
-        GraphPattern::Project { inner, .. }
+        // A generated answer BIND adds a column without constraining the witness.
+        GraphPattern::Extend { inner, .. }
+        | GraphPattern::Project { inner, .. }
         | GraphPattern::Distinct { inner }
         | GraphPattern::Reduced { inner }
         | GraphPattern::Slice { inner, .. } => collect_bgps(inner),

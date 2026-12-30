@@ -898,7 +898,7 @@ Digest, Validate, Admit, Policy, Build, Create, Result, Records and Verify denot
 
 #rid("VCQ-ALG-10") AP results MUST be canonical per @sec-canonical-result. V MUST run `Result(request,entry,presentation,limits)`. Steps 1–2 fail with `RESULT_FORM_ERROR`.
 
-+ For SELECT or ASK require `result` and forbid `resultGraph`. Check canonical members, variables, term encodings and blank-node labels. Check row order when Q has no `ORDER BY` or every `ORDER BY` condition is a variable in `vars`. Otherwise S3 establishes the order.
++ For SELECT or ASK require `result` and forbid `resultGraph`. Check canonical members, variables, term encodings and blank-node labels. Check row order when Q has no `ORDER BY`, or when every `ORDER BY` condition is a variable in `vars` and M declares no order of its own (@sec-canonical-result). Otherwise S3 establishes the order.
 + For CONSTRUCT forbid `result` and require `resultGraph` satisfying #rref("VCQ-PRE-3") and a named graph linked by `vcq:resultGraph`.
 + If the result exceeds `maxResultSize`, raise `RESULT_SIZE_ERROR`.
 + Run ResultKind for the selected mode. Raise `SIGNATURE_MODE_ERROR` for an unsupported mode and `RESULT_KIND_ERROR` for a contained result failing #rref("VCQ-ANS-2").
@@ -1226,7 +1226,7 @@ In `bindings`, give one #cite("SPARQL12-RESULTS-JSON") object per solution with 
 
 Compare triple terms recursively by value order (subject, predicate, object), breaking ties by canonical term order. Value order agrees with every pair ordered by #cite("SPARQL12-QUERY").
 
-For #dfn[canonical row order], compare successive `ORDER BY` values by value order in each condition’s direction. On ties or without `ORDER BY`, compare cells in `vars` order by canonical term order, unbound first. Remaining ties differ only in blank nodes and permit any order.
+For #dfn[canonical row order], compare successive `ORDER BY` values by value order in each condition’s direction. On ties or without `ORDER BY`, compare cells in `vars` order by canonical term order, unbound first. Remaining ties differ only in blank nodes and permit any order. For queries with `ORDER BY`, M MAY declare another order under #rref("VCQ-ANS-4"), which MUST agree with every pair of solutions that #cite("SPARQL12-QUERY") orders.
 
 #dfn[CanonicalResult] returns JCS bytes for canonical SELECT and ASK results. For CONSTRUCT, the canonical form is `resultGraph`. CanonicalResult lowercases its language tags, treats it as the default graph and returns RDFC-1.0 canonical N-Quads in UTF-8.
 

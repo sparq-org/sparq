@@ -40,6 +40,12 @@ const DATA: &str = "<http://ex/a> a <http://ex/P> ; <http://ex/name> \"A\" .
 <http://ex/b> a <http://ex/P> ; <http://ex/team> <http://ex/red> .\n";
 const SHAPES: &str = "@prefix sh: <http://www.w3.org/ns/shacl#> .
 <http://ex/S> sh:targetClass <http://ex/P> ; sh:property [ sh:path <http://ex/name> ; sh:minCount 1 ] .\n";
+#[cfg(feature = "rdfxml")]
+const SHAPES_XML: &str = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:sh="http://www.w3.org/ns/shacl#">
+<rdf:Description rdf:about="http://ex/S"><sh:targetClass rdf:resource="http://ex/P"/>
+<sh:property rdf:parseType="Resource"><sh:path rdf:resource="http://ex/name"/>
+<sh:minCount rdf:datatype="http://www.w3.org/2001/XMLSchema#integer">1</sh:minCount></sh:property>
+</rdf:Description></rdf:RDF>"#;
 const QUERY: &str = "PREFIX sh: <http://www.w3.org/ns/shacl#> SELECT ?f ?t WHERE {
     SERVICE <urn:sparq:shacl:validate> { ?v sh:focusNode ?f ; sh:resultSeverity ?s }
     ?f <http://ex/team> ?t FILTER(?s = sh:Violation) }";
@@ -52,6 +58,14 @@ fn shapes_file_gives_violations_that_join_with_the_data() {
     let expected = "?f\t?t\n<http://ex/b>\t<http://ex/red>\n";
     let (code, out, err) = run(&["query", &data, "turtle", QUERY, "--shapes", &shapes, "--format", "tsv"]);
     assert_eq!((code, out.as_str()), (0, expected), "{err}");
+
+    // `.rdf` and `.owl` are the usual names of RDF/XML files.
+    #[cfg(feature = "rdfxml")]
+    for name in ["shapes.rdf", "shapes.owl", "shapes.rdfxml"] {
+        let shapes = dir.file(name, SHAPES_XML);
+        let (code, out, err) = run(&["query", &data, "turtle", QUERY, "--shapes", &shapes, "--format", "tsv"]);
+        assert_eq!((code, out.as_str()), (0, expected), "{name}: {err}");
+    }
 
     let index = dir.0.join("index");
     let index = index.to_str().unwrap();

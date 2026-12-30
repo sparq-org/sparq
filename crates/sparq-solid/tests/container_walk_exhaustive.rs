@@ -1,10 +1,10 @@
 //! sq-sqtk2.1 (epic sq-sqtk2; research/mechanized-proof-program.md §3.1 property
 //! A-2, §5 bead 1) — EXHAUSTIVELY TESTED (bounded domain): container-default ACL
 //! discovery. Kani string costs make a symbolic-IRI proof of the nearest-ancestor
-//! SELECTION intractable, and no Kani proof of the walk (selection or termination) exists
-//! yet (pending, sq-sqtk2.7), so this test enumerates a finite resource/control-doc domain
-//! COMPLETELY and checks `PodStore::resolve_acl` against an independent reference on every
-//! single case. It is a bounded test, not a proof.
+//! SELECTION intractable, and a harness for its termination did not finish either, so this
+//! file enumerates two finite domains COMPLETELY: resources and control documents, on which
+//! `PodStore::resolve_acl` is checked against an independent reference in every single case,
+//! and short strings, on which each step of the walk is. These are bounded tests, not proofs.
 //!
 //! THE DOMAIN (complete, and pinned by an explicit case count so a generator bug cannot
 //! silently shrink it): every container and every document under `https://pod.ex/` whose
@@ -197,4 +197,51 @@ fn own_acl_beats_own_acr_deterministically() {
     let eff = store.resolve_acl("https://pod.ex/d").expect("own control doc");
     assert_eq!(eff.acl.as_str(), "https://pod.ex/d.acl");
     assert_eq!(eff.scope, AclScope::AccessTo);
+}
+
+/// Termination of the walk (A-2): over every string of at most ten characters from the
+/// alphabet {`a`, `:`, `/`}, `parent_container` is a strictly shorter prefix, and is exactly
+/// the longest one that ends in a slash after the authority. The reference splits the string
+/// into its scheme, authority and segments. Longer strings and other characters (which the
+/// walk does not distinguish from `a`) are outside this domain.
+#[test]
+fn every_step_of_the_walk_shortens_exhaustively() {
+    const MAX_LEN: u32 = 10;
+    let (mut cases, mut deepest) = (0usize, 0);
+    for len in 0..=MAX_LEN {
+        for n in 0..3usize.pow(len) {
+            let iri: String = (0..len)
+                .map(|i| ['a', ':', '/'][n / 3usize.pow(i) % 3])
+                .collect();
+            let expected = iri.split_once("://").and_then(|(scheme, rest)| {
+                let (authority, path) = rest.split_once('/')?;
+                let mut segments: Vec<&str> = path.split('/').collect();
+                // A container ends in an empty segment, which goes with its own name.
+                if segments.last() == Some(&"") && segments.len() > 1 {
+                    segments.pop();
+                } else if path.is_empty() {
+                    return None;
+                }
+                segments.pop();
+                let parent: String = segments.iter().map(|s| format!("{s}/")).collect();
+                Some(format!("{scheme}://{authority}/{parent}"))
+            });
+            let parent = sparq_solid::parent_container(&iri);
+            assert_eq!(parent, expected.as_deref(), "{iri:?}");
+            let mut steps = 0;
+            let mut cur = iri.as_str();
+            while let Some(p) = sparq_solid::parent_container(cur) {
+                assert!(
+                    p.len() < cur.len() && cur.starts_with(p),
+                    "{cur:?} -> {p:?}"
+                );
+                cur = p;
+                steps += 1;
+            }
+            deepest = deepest.max(steps);
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, (3usize.pow(MAX_LEN + 1) - 1) / 2);
+    assert_eq!(deepest, 6);
 }

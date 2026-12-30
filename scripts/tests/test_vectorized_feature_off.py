@@ -258,6 +258,8 @@ def test_leg2_accepts_ordinary_and_gated_changes() -> bool:
         "ordinary module": {**_edit(_LIB, "pub mod plain;", "pub mod plain;\npub mod more;"),
                             f"{_SRC}/more.rs": "pub fn more() {}\n"},
         "gated code": _edit(_REDUCE, "{ 1 }", "{ 9 }"),
+        "a gate over several lines": _edit(
+            _LIB, f"{_GATE}pub mod chunk;", '#[cfg(\n    feature = "vectorized"\n)]\npub mod chunk;'),
         "a module for builds without the feature": {
             **_add(_LIB, '#[cfg(not(feature = "vectorized"))]\npub mod scalar_only;\n'),
             f"{_SRC}/scalar_only.rs":
@@ -304,8 +306,9 @@ def test_leg2_fails_when_the_files_cannot_be_listed() -> bool:
             _add(_REDUCE, 'include!("more.rs");\n'), "`include!` cannot be read"),
         "a gated module has no file": (
             {k: v for k, v in _TREE.items() if k != _REDUCE}, "module `reduce` cannot be found"),
-        "a gate over several lines": (
-            _edit(_LIB, f"{_GATE}pub mod chunk;", '#[cfg(\n    feature = "vectorized"\n)]\npub mod chunk;'),
+        "a gate with a block comment": (
+            _edit(_LIB, f"{_GATE}pub mod chunk;",
+                  '#[cfg( /* why */\n    feature = "vectorized"\n)]\npub mod chunk;'),
             "module `chunk` cannot be found"),
         "a module inside a gated block": (
             _add(_LIB, f"{_GATE}mod block {{\n    mod deep;\n}}\n"), "may belong to the feature"),

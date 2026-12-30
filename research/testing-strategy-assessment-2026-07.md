@@ -101,7 +101,7 @@ different failure modes, and no surface's guarantee rests on line coverage alone
 | Fuzz | cargo-fuzz, auto-discovered targets | 6 targets: `parse_rdf_str`, `load_reader_parallel`, `graph_open`, `parse_sparql`, `validate_shacl`, `jsonld_pipeline` | per-PR corpus replay (`-runs=0`) **blocking**; main-push 120 s/target; nightly 600 s/target + corpus cache | `fuzz.yml` |
 | Property-based | — | **none** | — | §1.1 |
 | Concurrency (model) | — | **none** (no loom; no lost-update test on the OCC txn path) | — | §1.1 |
-| UB detection | Miri (tree-borrows), 12 shards + doctests | sparq-core, `parallel` feature (mmap/dict-spill excluded by tool limitation) | nightly, non-blocking; watched by `formal-alarm.yml` no-verdict alarm | `miri.yml` |
+| UB detection | Miri (tree-borrows), 4 shards + doctests | sparq-core, `parallel` feature (mmap/dict-spill excluded by tool limitation) | nightly, non-blocking; watched by `formal-alarm.yml` no-verdict alarm | `miri.yml` |
 | Sanitizers | ASan (`-Zbuild-std`) | mmap-corruption corpus (`sparq-core`) + `sparq-vectors` store/diskann | nightly, informational | `asan.yml` |
 | Formal (bounded proof) | Kani/CBMC, 5 matrix suites, drift-checked manifest, change-coupled PR gating for healthy suites | §3 | nightly + `fv-select` on touching PRs | `kani.yml`, `formal-verification.yml`, `ci/formal-verification.toml` |
 | Lane-health meta | `formal_lane_alarm.py`: a lane with no successful verdict on main for > N hours becomes a loud issue (the miri-cancelled-22-nights lesson) | kani/miri/asan/differential | scheduled | `formal-alarm.yml` |
@@ -114,7 +114,7 @@ Verified per-suite (`grep "#\[kani::proof\]"`; harness semantics read in-file):
 |---|---|---|---|
 | `sparq-substrate/src/compare.rs` | 26 | `compare_terms` total-order laws (reflexivity, antisymmetry-consistency, within-class totality, transitivity incl. the 2^53 collapse tiers, triple-term recursion) — **over an in-harness model `CompareTerm` type**, bounded | The engine's real `Value` impl is explicitly NOT covered (ledgered in the proof program §6) — closed by bead 3, §9 |
 | `sparq-core/src/dict.rs` | 7 | inline-id round-trip bijection + 4-region id-partition disjointness (complete-domain); dict-file validator totality never-panics (bounded, `unwind(28)`) + domain self-checks | mmap-validator totality suites `pr_gate=false` pending bound-tightening |
-| `sparq-engine/src/reduce.rs` | 6 | columnar reducers ≡ independent scalar fold (bounded slice ≤8, complete over values); `narrow_sum_to_i64` iff-in-range; adversarial-domain self-check | |
+| `sparq-engine/src/reduce.rs` | 8 | columnar reducers ≡ independent scalar fold (bounded slice ≤8, any ids, including the slices that they must decline); `narrow_sum_to_i64` iff-in-range; adversarial-domain self-checks | |
 | `sparq-vectors/src/store.rs` | 2 | `.spqv` open-never-panics on hostile bytes — harnesses exist but the claim is **not currently re-established by CI** (nightly budget/unsupported-construct failures; sq-otpxg) | Tier of record meanwhile: unit/exhaustive tests incl. the concrete accept-path pin |
 
 Everything else is **tested, not proven** — and for most of it that is the right call. The
@@ -125,7 +125,7 @@ velocity; conformance + differential + property layers are the honest guarantee 
 
 The **anti-vacuity program is load-bearing and must bind every new harness**: every future
 Kani bead in §9 inherits `research/mechanized-proof-program.md` §5.1–§5.2 verbatim (mandatory
-domain-coverage self-check: exact-image/domain pinning + `kani::cover!` witness survival or
+domain-coverage self-check: exact-image/domain pinning + `should_panic` witness survival or
 the sanctioned SPLIT form) — a mutation spot-check alone does not catch an
 `assume(false)`-pruned domain (the sq-sqtk2.1 vacuity hole).
 

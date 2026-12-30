@@ -3,8 +3,10 @@
 <!-- [OPUS-4.8] sq-gum8 follow-up: design-for-review record extending the CI honesty
      gates to cover the paper-factory's authored surface (.typ sources + evidence JSON). -->
 
-> 🤖 **SPARQ agent** design record. **DOC-ONLY** — no script/site/CI code is written here;
-> the build comes after maintainer review. The phased plan in §6 enumerates each future bead.
+> **Historical design record.**
+>
+> This record describes the gap before the fix. Both gates now check the paper sources
+> and evidence prose. The privacy check also covers research records.
 
 ## 0. Brief correction (read first)
 
@@ -47,9 +49,7 @@ deterministic CI honesty gate:
 1. **`scripts/check-privacy-claims.sh` scans only `*.md *.mdx *.tsx *.ts`.** Its file list is
    built with `git ls-files '*.md' '*.mdx' '*.tsx' '*.ts' …`. Paper sources are `*.typ` and
    the evidence file is `*.json` — **neither extension is in that list**. A ZK/MPC paper
-   authored as a `.typ` could write an unqualified "the verifier is sound" / "privacy-
-   preserving" headline and the privacy-claims gate would not see it. (This gate runs in
-   `.github/workflows/docs-quality.yml`.)
+   could previously claim "the verifier is sound" in a headline without detection. <!-- privacy-claims-allow: example of a rejected headline -->
 2. **`scripts/check-no-perf-numbers.py` scans only `*.md`** (`SCAN_GLOBS = ["*.md"]`). A
    wall-clock / speedup / throughput literal typed directly into a `.typ` prose sentence or
    table — the exact thing the project's non-canonical-work-box rule exists to stop — trips
@@ -231,8 +231,8 @@ callout, not only in fixtures.
 **Should the `.typ` perf-number scan treat free-typed deterministic *experiment parameters*
 (dataset sizes, dimensions, k, mask selectivity — the legitimate literals already in the
 pilot `.typ` tables) as allowed by default, or require each to carry an inline allow-marker?**
-The privacy-claims gate fails-closed (a hit needs a marker); the no-perf-numbers gate is more
-permissive (it allow-lists `bench/`+`research/` wholesale and skips code fences). For `.typ`
+The privacy check recognizes direct negations and citations. Other exceptions need a marker.
+The number check exempts `bench/` and `research/` and skips Markdown code fences. For `.typ`
 papers, *results* numbers must come through `headline()`/`ev()` (already gated), but *setup*
 numbers (dataset size, k) are legitimately free-typed prose. Two honest options: (a)
 **fail-closed** — every free literal in a `.typ` needs either an accessor or an allow-marker

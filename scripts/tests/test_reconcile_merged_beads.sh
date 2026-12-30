@@ -34,8 +34,8 @@ SRC="${ROOT}/scripts/reconcile-merged-beads.sh"
 pass=0; fail=0
 note_pass() { pass=$((pass + 1)); }
 note_fail() { fail=$((fail + 1)); printf 'CASE FAILED: %s\n' "$1"; }
-want_contains()  { if printf '%s' "$2" | grep -qF -- "$3"; then note_pass; else note_fail "$1 (expected to CONTAIN '$3')"; fi; }
-want_absent()    { if printf '%s' "$2" | grep -qF -- "$3"; then note_fail "$1 (expected NOT to contain '$3')"; else note_pass; fi; }
+want_contains()  { if grep -qF -- "$3" <<< "$2"; then note_pass; else note_fail "$1 (expected to CONTAIN '$3')"; fi; }
+want_absent()    { if grep -qF -- "$3" <<< "$2"; then note_fail "$1 (expected NOT to contain '$3')"; else note_pass; fi; }
 
 # --------------------------------------------------------------------------- #
 # Sandbox with stub bd / gh / git on PATH.
@@ -181,7 +181,9 @@ run() {  # run <args...> ; captures combined stdout+stderr into $out
 run --dry-run
 
 # 1. merged-PR-title match IS flagged as a close-candidate.
-want_contains "sq-merged1 flagged (merged PR title)"     "$out" "sq-merged1"
+# Leave more than a pipe buffer after the match, even with a small fixture.
+printf -v long_report '%s\n%*s' "$out" "$((1 << 20))" ''
+want_contains "sq-merged1 flagged (merged PR title)"     "$long_report" "sq-merged1"
 # 1b. commit-subject-only match IS flagged (no PR, only an origin/main commit).
 want_contains "sq-commitonly flagged (commit subject)"   "$out" "sq-commitonly"
 
@@ -191,7 +193,7 @@ want_absent "unrelated NOT flagged"     "$out" "sq-unrelated"
 
 # 3. dotted-id false-match avoided: a merged sq-ixc3.11 must NOT flag the OPEN sq-ixc3.1.
 #    (sq-ixc3.1 is the open bead; sq-ixc3.11 is the merged one. The .1 must not appear.)
-if printf '%s' "$out" | grep -qE 'sq-ixc3\.1([^0-9]|$)'; then
+if grep -qE 'sq-ixc3\.1([^0-9]|$)' <<< "$out"; then
   note_fail "sq-ixc3.1 wrongly flagged by merged sq-ixc3.11 (.1 vs .11 false-match)"
 else
   note_pass

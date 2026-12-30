@@ -1,0 +1,16 @@
+[[benchmark]]
+id          = "gpu-bench"
+name        = "CPU vs GPU hot-path kernels (T24d experiment)"
+category    = "query"
+measures    = "best-of-N interleaved latency: cpu1 / cpuN / gpu-resident / gpu-e2e per kernel x column size (1M/10M/100M); host->device transfer charged honestly; checksums asserted equal"
+invoke      = "cargo run --release -p sparq-gpu --example gpu_bench"
+source      = "crates/sparq-gpu/examples/gpu_bench.rs"
+dataset     = "synthetic column data generated in-example"
+quiet_box_sensitive = true
+pinning     = "column sizes fixed; GPU backend availability"
+records_to  = "stdout"
+# sq-5o5.2: trend-only CPU-vs-GPU kernel experiment, not a head-to-head competitor
+# card — featured = false is a dashboard DISPOSITION (no perf claim). Promotion (esp. as a GPU
+# differentiator) deferred to a maintainer.
+featured    = false
+status      = "ok"

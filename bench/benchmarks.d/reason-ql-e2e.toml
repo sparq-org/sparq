@@ -1,0 +1,12 @@
+[[benchmark]]
+id          = "reason-ql-e2e"
+name        = "OWL 2 QL end-to-end query answering — sparq vs Ontop"
+category    = "inference"
+measures    = "per case: complete answer count, sparq rewriter-phase milliseconds, sparq rewrite+execute end-to-end milliseconds, and optional gathered Ontop end-to-end milliseconds; no timing row is emitted until answer counts match expected.tsv"
+invoke      = "bash bench/reason-ql-e2e/run.sh --smoke   # omit --smoke for release; set ONTOP_RESULTS=/path/to/ontop.tsv for the competitor column"
+source      = "bench/reason-ql-e2e/{run.sh,expected.tsv,README.md}; crates/sparq-reason-ql/examples/ql_endtoend_bench.rs"
+dataset     = "deterministic embedded NPD/Requiem-shaped TBox, ABox, and conjunctive-query fixtures in ql_endtoend_bench.rs; no redistributed upstream corpus"
+quiet_box_sensitive = true
+pinning     = "committed expected.tsv answer counts + embedded fixtures; Ontop input schema is case/answers/end_to_end_ms and must pass the same answer gate"
+records_to  = "stdout TSV: case/answers/sparq_rewriter_phase_ms/sparq_end_to_end_ms/ontop_end_to_end_ms"
+status      = "ok"

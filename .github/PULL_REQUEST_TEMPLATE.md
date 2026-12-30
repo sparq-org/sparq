@@ -3,6 +3,15 @@
 
 <!-- What does this change do, and why? Link any related bead id(s), e.g. sq-xxxx. -->
 
+## Issues
+
+<!--
+Write `Closes #N` for each full fix. GitHub closes it on merge into `main`.
+For partial work, write `Addresses #N` and say what remains. Never close an epic,
+an issue with open sub-issues, or one waiting for a person. The same rule applies
+to commit messages.
+-->
+
 ## Base gate (always required)
 
 - [ ] `cargo build --workspace` succeeds.

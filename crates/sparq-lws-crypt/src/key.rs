@@ -120,6 +120,19 @@ pub trait KeyProvider: Send + Sync {
 
     /// Unwrap a data key only under the same pod and scheme.
     async fn unwrap(&self, wrapped: &WrappedKey, context: &KeyContext) -> Result<SecretKey>;
+
+    /// Refuse a record that names another provider, or a KEK this one is not configured
+    /// with, by comparing identifiers only. A caller that unwraps records on first use
+    /// relies on this to notice a wrong key at start-up, so there is no default.
+    fn check_kek(&self, wrapped: &WrappedKey) -> Result<()>;
+
+    /// Authenticate a record and return one holding the same data key under the active
+    /// KEK version: the record itself when that is what it names already. The result
+    /// replaces the caller's only copy, so a provider returns a new record only when it
+    /// knows that it can be unwrapped. Providers without rotation support refuse.
+    async fn rewrap(&self, _wrapped: &WrappedKey, _context: &KeyContext) -> Result<WrappedKey> {
+        Err(crate::Error::ProviderUnavailable)
+    }
 }
 
 /// Shared ownership forwards unchanged, so a runtime can select one of several
@@ -136,5 +149,14 @@ impl<P: KeyProvider + ?Sized> KeyProvider for std::sync::Arc<P> {
 
     async fn unwrap(&self, wrapped: &WrappedKey, context: &KeyContext) -> Result<SecretKey> {
         (**self).unwrap(wrapped, context).await
+    }
+
+    fn check_kek(&self, wrapped: &WrappedKey) -> Result<()> {
+        (**self).check_kek(wrapped)
+    }
+
+    // Without this, a shared provider would silently use the trait's refusal.
+    async fn rewrap(&self, wrapped: &WrappedKey, context: &KeyContext) -> Result<WrappedKey> {
+        (**self).rewrap(wrapped, context).await
     }
 }

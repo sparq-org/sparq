@@ -4,7 +4,7 @@
 Measures what wiring `sparq-server`'s CONSTRUCT / DESCRIBE response body through a chunk sink
 (`stream_graph_result`, `crates/sparq-server/src/http.rs`) actually buys, against the real
 buffered path — **peak RSS** and **time-to-first-byte**. Registered as `construct-stream` in
-[`bench/benchmarks.toml`](../benchmarks.toml).
+[`bench/benchmarks.d/construct-stream.toml`](../benchmarks.d/construct-stream.toml).
 
 ```bash
 cargo build --release -p sparq-server

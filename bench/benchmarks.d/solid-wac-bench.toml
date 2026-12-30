@@ -1,0 +1,16 @@
+[[benchmark]]
+id          = "solid-wac-bench"
+name        = "sparq-solid WAC/ACP auth-view materialization"
+category    = "inference"
+measures    = "auth-view materialization + re-materialization-after-ACL-change time; per-query cost (zero-copy dataset-view vs FROM-NAMED rewrite vs direct); session graph-set cold vs cached"
+invoke      = "cargo run -p sparq-solid --example bench --release"
+source      = "crates/sparq-solid/examples/bench.rs"
+dataset     = "~1.1k-graph WAC fixture (+ ACP variant), built in-crate (sparq_solid::fixture)"
+quiet_box_sensitive = true
+pinning     = "in-crate fixture is deterministic"
+records_to  = "stdout; cross-checked in bench/inference/incremental-bench.md (0.84s WAC re-run baseline)"
+# sq-5o5.2: trend-only Solid WAC/ACP auth-view coverage, not a head-to-head competitor
+# card — featured = false is a dashboard DISPOSITION (no perf claim). Promotion (esp. as a Solid
+# differentiator) deferred to a maintainer.
+featured    = false
+status      = "ok"

@@ -96,34 +96,34 @@ SIGMOD multi-round) → target submit-when-ready, not one annual crunch.
 
 ## Stage 2 — Evidence capture (the honesty boundary)
 
-Paper-bound numbers live in a **dedicated evidence file, `site/src/data/paper-evidence.json`**
-— distinct from `site/src/data/benchmarks.generated.json`. The two MUST NOT be conflated:
+Edit the records in `site/src/data/paper-evidence.json`. Give each a traceable `source`
+and an `environment` of `canonical` or `indicative`. Keep the source and note descriptive
+so they stay accurate as the metric changes.
 
-- **`paper-evidence.json`** — the *canonical-only* paper evidence. Every record is a
-  deterministic, machine-INDEPENDENT metric (a recall floor, an answer-safety invariant, a
-  cost-model crossover) lifted from a named test, so each is `environment: "canonical"` and
-  carries a `source` field tracing it to that test/dataset. (As-built, PR #336.)
-- **`benchmarks.generated.json`** — per-commit *timing* on the dev work-box, **all
-  `environment: "indicative"`** (folded in by `site/scripts/sync-benchmarks.mjs` from the
-  `benchmark-data` branch). It feeds the site's benchmark widgets, **never** a paper headline.
+- A live record has a `binding` and omits `value`. Change the underlying source when a
+  metric moves. Re-read the paper sentences that use the key.
+- For a dated result set `"frozen": true`, record the date and keep `value`. A binding
+  on a frozen result still has to resolve and agree. A measurement with no machine
+  source needs its own `value` and belongs in a clearly labelled indicative callout.
+- `site/src/data/benchmarks.generated.json` feeds the site's benchmark widgets.
+  Its work-box timings cannot supply paper headlines.
 
-A paper-evidence record (a `binding` upgrades its `source` from asserted to machine-verified —
-see gate 4):
+A live record looks like this.
 
 ```json
-{ "value": 98, "unit": "passing-assertions", "environment": "canonical",
+{ "unit": "passing-assertions", "environment": "canonical",
   "kind": "conformance-ratchet-floor",
   "source": "crates/sparq-conformance-floors/src/lib.rs::shacl::CORE_FLOOR (enforced by sparq-shacl/tests/w3c_core.rs)",
   "binding": { "kind": "rust-anchor", "file": "crates/sparq-conformance-floors/src/lib.rs", "anchor": "CORE_FLOOR" },
-  "note": "machine-independent: a const a CI test asserts, not a timing." }
+  "note": "CI asserts this deterministic floor." }
 ```
 
-**The honesty gate (as-built; PR #336 landed layers 1–3, sq-gum8.13 added the binding layer 4):**
+**Checks at the paper build boundary**
 
-1. **Data layer — `site/scripts/build-papers.mjs::runHonestyGate()` runs FIRST**, before any
-   compile: it schema-checks `paper-evidence.json` (every record needs a valid `environment`
-   ∈ {canonical, indicative}, a `source`, and a `value`) so a malformed/untraceable record is
-   a clear early build failure, not a Typst stack trace.
+1. **Data layer** — `site/scripts/build-papers.mjs` runs `scripts/verify-paper-evidence.py
+   --strict --output site/src/generated/paper-evidence.json` from the repository root.
+   The resolver checks each record and supplies a number or boolean for each binding.
+   The site and both Typst builds use this same ignored file. Never edit it.
 2. **Compile layer — `headline(key)` in `site/papers/_lib/bench.typ` panics the Typst
    compile** if a record's `environment != "canonical"`. `headline()` is the ONLY accessor
    allowed inside a headline result table/figure; the ungated `ev(key)` is for
@@ -134,7 +134,7 @@ evidence. Indicative and canonical numbers are never in the same table and never
 aggregate. Until the canonical *latency* runner exists (`research/ci-ec2-design.md`, blocked
 on one IAM step), publish **only the deterministic metrics** (conformance counts, recall
 floors, byte-identity / answer-safety invariants, gate/round/byte counts) — those are
-canonical today and are exactly what `paper-evidence.json` holds.
+eligible for canonical records.
 
 3. **Coarse phrase/number gate over the paper surface — `check-no-perf-numbers.py` +
    `check-privacy-claims.sh`** (beads sq-mkza / sq-4hga / sq-mraf). Both CI gates also scan
@@ -147,37 +147,30 @@ canonical today and are exactly what `paper-evidence.json` holds.
    (`scripts/honesty-phrases.json`), and `build-papers.mjs` re-runs both at the build
    boundary. This is a **COARSE** class only — see Stage 5 for what it does and does **not**
    catch; do not read its green as a semantic-correctness guarantee.
-4. **Value↔source binding gate — `scripts/verify-paper-evidence.py`** (bead sq-gum8.13, F1).
-   Layer 1 checks a `source` is *present*; this layer checks the value still *matches* it.
-   Each canonical record carries a machine-checkable `binding`. Prefer the kinds near the top:
-   - `json-pointer` `{file, pointer}` — the value must EQUAL the pointed scalar in a committed
-     JSON. RFC 6901, but an array element is picked by a field, not by index:
-     `/suites/[label=W3C SHACL core]/ratchet_floor`;
-   - `json-count` `{file, pointer, where? | keys?}`, `rust-enum` `{file, anchor}`, `text-count`
-     `{file, pattern}`, `path-count` `{file}` — the value must EQUAL the number of array rows or
-     object keys, enum variants, regex matches (distinct captures if there is a group), or files
-     matching a glob;
-   - `rust-anchor` `{file, anchor, match?}` — a `const` must be initialised to the value. For a
-     test fn, `match` marks the literal that counts: `"recall >= {value}"`. A match that is part
-     of a longer name or of arithmetic does not count;
-   - `rust-tests` `{file, tests}` — for a boolean invariant: every named test exists, has no
-     `ignore` (conditional or not) and asserts something. It does not run them; CI does. `cfg` is
-     not evaluated, so check that a CI job enables the test's features;
-   - `doc-anchor` `{file, quote}` — the quote must be present and carry the value as its only
-     number. Weakest: the doc is hand-written, so its number can itself be stale.
+4. **Source resolution** — every canonical record needs a binding. The strict check
+   requires an empty `scripts/paper-evidence-binding-allowlist.json`. Each binding
+   names a repository file and must produce exactly one value. Missing, ambiguous or
+   malformed sources fail both the check and the build.
+   - `json-pointer` reads a scalar. Select an array row by a unique field, for example
+     `/suites/[label=W3C SHACL core]/ratchet_floor`.
+   - `json-count` counts selected rows or keys. `rust-enum` counts variants,
+     `text-count` counts regex matches or distinct captures, and `path-count` counts
+     glob matches.
+   - `scoreboard` sums `ratchet_floor` (`metric: "floor-sum"`) or counts suites
+     (`"suite-count"`), excluding extensions. `unsafe-register` counts registered
+     `"sites"` (optionally for one `crate`) or `"crates"`.
+   - `rust-anchor` reads a literal initializer or a unique match in a function,
+     such as `"match": "recall >= {value}"`.
+   - `rust-tests` checks that all named tests are present, assert something and are
+     not ignored. It yields true, or the number of tests with `"count": true`.
+     Check that CI actually runs them with the required features.
+   - `doc-anchor` reads one number in a unique quote. Put `{value}` at the number's
+     position to follow changes. Check the document's own provenance during review.
 
-   Every file, const, fn, test, JSON key and row label a binding names must also be named in the
-   record's `source`, which is the text a paper prints. Files outside the repository are refused. When a floor or count moves, this gate fails until the
-   record is updated; then re-read every paper sentence that uses the key.
-
-   **Fail-closed:** a canonical record without a passing binding aborts the paper build unless
-   it is on the shrink-only allowlist (`scripts/paper-evidence-binding-allowlist.json`), which
-   cannot grow; `--strict` also requires it to be empty, and `--self-test` applies `--strict` to
-   the real file, so CI keeps it empty. Do not add to it: bind the record, or
-   withdraw the claim if its evidence is gone. Wired into
-   `build-papers.mjs`; `--self-test` is the CI gate (a value-DRIFT fixture and a missing-anchor
-   fixture each exit non-zero). Like gate 3 it is **MECHANICAL** — value↔source match only; a
-   *semantic* overclaim (a true number framed misleadingly) stays the Stage-5 human review.
+   Name the files, items, tests, JSON keys and row labels from the binding in the
+   record's `source`. Run `python3 scripts/verify-paper-evidence.py --self-test`
+   for the fixtures and the strict check on the real registry. Stage 5 still checks
+   the meaning of the claim.
 
 ---
 
@@ -208,7 +201,7 @@ canonical today and are exactly what `paper-evidence.json` holds.
   neat things you wanted to do but didn't").
 
 **The live-data recipe (the load-bearing factory mechanism).** Author one `.typ`; the build
-injects `paper-evidence.json` via `--input data=...`. Numbers are read through the shared
+injects `site/src/generated/paper-evidence.json` via `--input data=...`. Numbers are read through the shared
 `site/papers/_lib/bench.typ` helpers, **never** hard-coded:
 
 ```typ
@@ -248,20 +241,22 @@ Run the self-check before handing off to review:
 
 `site/scripts/build-papers.mjs` (wired into `prebuild` + `dev`) drives both artifacts for
 every paper in `papers.ts`, injecting the SAME `paper-evidence.json` so they cannot diverge.
-The two compile invocations it runs (paths relative to `site/`, `--root site`):
+For a manual compile from `site/`, resolve the evidence first.
 
 ```bash
+python3 ../scripts/verify-paper-evidence.py --strict --output src/generated/paper-evidence.json
+
 # PDF (the download — static asset under public/papers/, served by the Next.js export):
 typst compile papers/<source>.typ public/papers/<slug>.pdf \
-  --root . --input data="$(cat src/data/paper-evidence.json)"
+  --root . --input data="$(cat src/generated/paper-evidence.json)"
 
 # In-site HTML — Typst NATIVE HTML export (NOT typst.ts):
 typst compile papers/<source>.typ src/generated/papers/<slug>.html \
-  --root . --format html --features html --input data="$(cat src/data/paper-evidence.json)"
+  --root . --format html --features html --input data="$(cat src/generated/paper-evidence.json)"
 
 # anonymized build for a double-blind venue (the .typ's authors()/anon honour this):
 typst compile papers/<source>.typ /tmp/<slug>-anon.pdf \
-  --root . --input data="$(cat src/data/paper-evidence.json)" --input anon=true
+  --root . --input data="$(cat src/generated/paper-evidence.json)" --input anon=true
 ```
 
 (As-built, PR #336.) The **in-site HTML** page at `/papers/<slug>` uses **Typst's
@@ -275,8 +270,7 @@ expected `--features html` "experimental feature" + page-rule warnings on stderr
 those constructs are **preserved in the PDF**. Author for both: rely on semantic structure
 (headings, tables, paragraphs) for meaning, treat alignment as PDF-only polish. If Typst is
 not on `PATH`, the script emits an honest placeholder fragment and warns (CI installs Typst so
-real artifacts always build). A `benchmark-data`/evidence change re-triggers `next build` and
-both artifacts regenerate. For a venue that rejects Typst→LaTeX, the camera-ready fallback is
+real artifacts always build). Each build reads the current sources for both artifacts. For a venue that rejects Typst→LaTeX, the camera-ready fallback is
 Pandoc/LaTeX via Tectonic against `acmart`/`IEEEtran`/`lipics`. **Do not** author the PDF with
 `@react-pdf/renderer` — it duplicates the numbers (breaks single-source).
 
@@ -320,8 +314,8 @@ every headline number is canonical.
 ## Stage 6 — Publish & auto-update
 
 Merge → `next build` serves `/papers/<slug>` + `/papers/<slug>.pdf` (static export, under the
-`/sparq` basePath). A `paper-evidence.json` refresh re-runs the build → both artifacts
-regenerate with current numbers. Each headline number carries its **provenance** inline (the
+`/sparq` basePath). The build resolves the registry against the current checkout
+and regenerates both artifacts. Each headline number carries its **provenance** inline (the
 `provenance(key)` helper prints the record's `source` test + `environment`). A venue
 camera-ready triggers the optional Typst→LaTeX export. To **register a new paper**, add an
 entry to `site/src/data/papers.ts` (`slug` + `source`) and a `site/papers/<source>.typ` (e.g.

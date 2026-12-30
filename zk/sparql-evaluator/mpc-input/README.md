@@ -3,7 +3,9 @@
 Each holder in the [three-party engine](../../../research/mpc-three-party-engine.md)
 commits to the shares it sends. This proof connects one holder's commitments in one run
 to credentials signed by keys the verifier accepts. The shares encode exactly the rows
-that the plan's queries return on those credentials.
+that the plan's queries return on those credentials. The queries use the
+[V5 SELECT rules](../../../skills/zk-query-proofs/references/authenticated-rdf-model.md#select-results),
+including UTC for a missing time zone and term order for unordered rows.
 
 The journal contains the statement, the request digest, the table commitments and a
 salted commitment to the credentials. The credentials, rows, shares and fact placement

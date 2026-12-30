@@ -143,13 +143,18 @@ impl SelectiveDisclosureVerifier for Bbs2023<'_> {
 
 fn verify(p: &SdPresentation<'_>, presentation_header: &[u8]) -> Outcome<()> {
     check_config(p.proof_config, BBS_SUITE)?;
-    shared::verify_bbs_view(
-        p.disclosed_credential,
-        &Sha256::digest(canonical(p.proof_config)?).into(),
-        p.derived_proof_value,
-        public(p.issuer_pk)?,
-        presentation_header,
-        false,
-    )
+    let hash = Sha256::digest(canonical(p.proof_config)?).into();
+    let key = public(p.issuer_pk)?;
+    shared::check(|pairings| {
+        shared::verify_bbs_view(
+            p.disclosed_credential,
+            &hash,
+            p.derived_proof_value,
+            key,
+            presentation_header,
+            false,
+            pairings,
+        )
+    })
     .map_err(|_| INVALID)
 }

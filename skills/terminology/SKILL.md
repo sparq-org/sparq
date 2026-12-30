@@ -13,8 +13,8 @@ standardised** wording from the W3C specifications — not the older community-g
 names that pre-date standardisation.
 
 When you write or edit any doc that mentions an RDF or SPARQL feature, check the
-preferred term here first. A `scripts/check-terminology.py` gate (the `terminology`
-step of the `quick-gates` job in `docs-quality.yml`, run on every PR) fails that check on
+preferred term here first. A `scripts/check-terminology.py` gate (run on every PR by
+the `quick-gates` job in `docs-quality.yml`) fails that check on
 the banned spellings — fix the wording or, for a *legitimate*
 historical / proper-noun mention, carry the inline `terminology-allow: <why>` marker
 (see [§ Allowed exceptions](#allowed-exceptions)).

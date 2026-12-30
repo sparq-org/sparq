@@ -415,6 +415,311 @@ fn set_operations_on_polygons() {
 }
 
 #[test]
+fn polygon_boundary_preserves_the_ring_and_handles_empty_input() {
+    let polygon = "POLYGON((4 3,0 3,0 0,4 0,4 3))";
+    assert_eq!(
+        lex::boundary(polygon).unwrap(),
+        "LINESTRING(4 3,0 3,0 0,4 0,4 3)"
+    );
+    assert_eq!(
+        lex::boundary("MULTIPOLYGON(((4 3,0 3,0 0,4 0,4 3)))").unwrap(),
+        "LINESTRING(4 3,0 3,0 0,4 0,4 3)"
+    );
+    assert_eq!(
+        lex::boundary("POLYGON EMPTY").unwrap(),
+        "MULTILINESTRING EMPTY"
+    );
+}
+
+#[test]
+fn polygon_overlay_returns_operand_ordinates_unchanged() {
+    use geo::Winding;
+    use geo_types::Geometry;
+
+    let a = "POLYGON((2.1 1.3,6.8 1.3,6.8 5.2,2.1 5.2,2.1 1.3))";
+    // Shares three of its edges' lines with `a`; clockwise on purpose.
+    let b = "POLYGON((2.1 1.3,2.1 3.5,3.4 3.5,3.4 1.3,2.1 1.3))";
+    // The result keeps the vertices at which the operands' boundaries meet.
+    let union = [
+        (2.1, 1.3),
+        (3.4, 1.3),
+        (6.8, 1.3),
+        (6.8, 5.2),
+        (2.1, 5.2),
+        (2.1, 3.5),
+    ];
+    let difference = [
+        (3.4, 1.3),
+        (6.8, 1.3),
+        (6.8, 5.2),
+        (2.1, 5.2),
+        (2.1, 3.5),
+        (3.4, 3.5),
+    ];
+    let intersection = [(2.1, 1.3), (3.4, 1.3), (3.4, 3.5), (2.1, 3.5)];
+    for (result, expected) in [
+        (lex::intersection(a, b), &intersection[..]),
+        (lex::union(a, b), &union),
+        (lex::difference(a, b), &difference),
+        (lex::sym_difference(a, b), &difference),
+    ] {
+        let result = result.unwrap();
+        let Geometry::Polygon(polygon) = parse_wkt_literal(&result).unwrap().geometry else {
+            panic!("expected one polygon, got {result}");
+        };
+        // Simple Features and GeoJSON wind shells counter-clockwise.
+        assert!(polygon.exterior().is_ccw(), "{result}");
+        let sorted = |mut points: Vec<(f64, f64)>| {
+            points.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            points
+        };
+        let ring = &polygon.exterior().0[1..];
+        assert_eq!(
+            sorted(ring.iter().map(|c| (c.x, c.y)).collect()),
+            sorted(expected.to_vec()),
+            "{result}"
+        );
+    }
+}
+
+/// The overlay `POLYGON`s of `a` and `b` for all four operations, each checked
+/// for validity and for shells counter-clockwise and holes clockwise.
+fn valid_overlays(a: &str, b: &str) -> Vec<(String, geo_types::MultiPolygon<f64>)> {
+    use geo::{Validation, Winding};
+    use geo_types::{Geometry, MultiPolygon};
+
+    [lex::intersection, lex::union, lex::difference, lex::sym_difference]
+        .into_iter()
+        .map(|operation| {
+            let result = operation(a, b).unwrap();
+            let polygons = match parse_wkt_literal(&result).unwrap().geometry {
+                Geometry::Polygon(polygon) => MultiPolygon(vec![polygon]),
+                Geometry::MultiPolygon(polygons) => polygons,
+                _ => panic!("expected polygons, got {result}"),
+            };
+            if let Err(error) = polygons.check_validation() {
+                panic!("{error}: {a} {b} {result}");
+            }
+            for polygon in &polygons {
+                assert!(polygon.exterior().is_ccw(), "{result}");
+                assert!(polygon.interiors().iter().all(Winding::is_cw), "{result}");
+            }
+            (result, polygons)
+        })
+        .collect()
+}
+
+#[test]
+fn rectangle_overlays_return_only_operand_ordinates() {
+    use geo::CoordsIter;
+    use rand::prelude::*;
+
+    let mut rng = StdRng::seed_from_u64(7338);
+    let mut check = |centre: f64, extent: f64, decimals: usize| {
+        let mut ordinates = Vec::new();
+        let mut rectangle = || {
+            let mut side = || {
+                let [low, high] = [(); 2].map(|()| {
+                    let offset = rng.random_range(-extent..extent);
+                    format!("{:.decimals$}", centre + offset)
+                });
+                ordinates.extend([&low, &high].map(|v| v.parse::<f64>().unwrap()));
+                (low, high)
+            };
+            let ((x0, x1), (y0, y1)) = (side(), side());
+            format!("POLYGON(({x0} {y0},{x1} {y0},{x1} {y1},{x0} {y1},{x0} {y0}))")
+        };
+        let (a, b) = (rectangle(), rectangle());
+        for (result, polygons) in valid_overlays(&a, &b) {
+            for c in polygons.coords_iter() {
+                assert!(ordinates.contains(&c.x) && ordinates.contains(&c.y), "{a} {b} {result}");
+            }
+        }
+    };
+    for _ in 0..50 {
+        for decimals in [2, 4, 6] {
+            check(5.0, 5.0, decimals);
+            check(0.0, 180.0, decimals);
+            check(500_000.0, 1000.0, decimals);
+        }
+        // Close to 2^31 units of the last decimal place.
+        check(0.0, 9.0, 8);
+    }
+}
+
+#[test]
+fn overlays_of_touching_polygons_are_valid() {
+    for (a, b) in [
+        // A vertex on the other operand's sloping edge, exact in decimal only.
+        ("POLYGON((1 0.7,0.4 1.6,1.3 -0.2,1 0.7))", "POLYGON((0.8 0.8,-0.1 1.3,-0.3 -1,0.8 0.8))"),
+        // The union's hole touches its shell at a vertex.
+        (
+            "POLYGON((1 1.1,0 0.7,0 0.3,-0.4 0.1,0 -0.1,1.5 -0.4,0.8 0.1,1 1.1))",
+            "POLYGON((-0.1 0.5,0.3 1.3,-1.3 0,-0.2 0,0.4 -0.4,0.3 0.1,0.6 0,-0.1 0.5))",
+        ),
+        // Vertices on the other operand's edges up to `f64` rounding.
+        (
+            "POLYGON((0.66 0.97,-0.08 -0.03,0.29 -0.17,0.1 -0.97,0.66 0.97))",
+            "POLYGON((0.4133333333333334 0.6366666666666667,0.04333333333333332 -0.07666666666666666,0.22666666666666666 -0.43666666666666665,0.4133333333333334 0.6366666666666667))",
+        ),
+    ] {
+        valid_overlays(a, b);
+    }
+}
+
+/// A thin polygon along another's edge, with vertices on that edge up to rounding,
+/// gives edges that almost coincide. The overlay stays about as large as its operands.
+#[test]
+fn overlay_of_a_sliver_along_an_edge_stays_compact() {
+    use geo::{CoordsIter, Validation};
+    use rand::prelude::*;
+
+    let mut rng = StdRng::seed_from_u64(7458);
+    let mut overlaid = 0;
+    for round in 0..6000 {
+        let decimals = [11, 12, 17][round % 3];
+        let mut point = || [(); 2].map(|()| rng.random_range(-50.0..50.0));
+        let [p, q, r]: [[f64; 2]; 3] = [(); 3].map(|()| point());
+        let mut along: Vec<f64> = (0..rng.random_range(4..10)).map(|_| rng.random()).collect();
+        along.sort_by(f64::total_cmp);
+        let on_edge = |t: &f64| [0, 1].map(|i| p[i] + t * (q[i] - p[i]));
+        // Out along every other vertex and back along the rest.
+        let there = along.iter().step_by(2);
+        let back = along.iter().skip(1).step_by(2).rev();
+        let sliver: Vec<[f64; 2]> = there.chain(back).map(on_edge).collect();
+        let wkt = |ring: &[[f64; 2]]| {
+            let vertices = ring.iter().chain(&ring[..1]);
+            let vertices: Vec<String> =
+                vertices.map(|[x, y]| format!("{x:.decimals$} {y:.decimals$}")).collect();
+            format!("POLYGON(({}))", vertices.join(","))
+        };
+        let (a, b) = (wkt(&[p, q, r]), wkt(&sliver));
+        if !parse_wkt_literal(&b).unwrap().geometry.is_valid() {
+            continue;
+        }
+        overlaid += 1;
+        for (_, polygons) in valid_overlays(&a, &b) {
+            let count = polygons.coords_count();
+            assert!(count <= 20 * (sliver.len() + 3), "{count} vertices: {a} {b}");
+        }
+    }
+    assert!(overlaid > 200, "{overlaid}");
+}
+
+#[test]
+fn overlay_of_operands_with_full_precision_stays_within_a_cell() {
+    let (_, union) = &valid_overlays(
+        "POLYGON((0.12345678901234567 0,1 0,1 1,0.12345678901234567 1,0.12345678901234567 0))",
+        "POLYGON((99 99,100 99,100 100,99 100,99 99))",
+    )[1];
+    let x = union.0.iter().flat_map(|p| &p.exterior().0).map(|c| c.x).fold(f64::MAX, f64::min);
+    let cell = 100.0 / 2f64.powi(30);
+    assert!((x - 0.12345678901234567).abs() <= cell, "{x}");
+}
+
+#[test]
+fn overlay_handles_extreme_ordinates() {
+    use geo::Area;
+
+    let square = |low: &str, high: &str| {
+        format!("POLYGON(({low} {low},{high} {low},{high} {high},{low} {high},{low} {low}))")
+    };
+    // The last has a small extent far from the origin.
+    for (low, high) in [("0", "1e49"), ("0", "1e-49"), ("1e49", "1.0000001e49")] {
+        let side = high.parse::<f64>().unwrap() - low.parse::<f64>().unwrap();
+        let operand = square(low, high);
+        for (result, polygons) in &valid_overlays(&operand, &operand)[..2] {
+            let relative = polygons.unsigned_area() / side / side;
+            assert!((relative - 1.0).abs() < 1e-7, "{result}");
+        }
+    }
+    for empty in ["POLYGON EMPTY", "POLYGON((1 1))"] {
+        assert_eq!(lex::union(empty, empty).unwrap(), "MULTIPOLYGON EMPTY");
+    }
+}
+
+#[test]
+fn overlay_keeps_a_hole_that_touches_the_shell_at_one_point() {
+    use geo::Validation;
+    use geo_types::Geometry;
+
+    let outer = "POLYGON((0 0,6 0,6 6,0 6,0 0))";
+    let inside = "POLYGON((2 3,3 1,4 3,3 6,2 3))";
+    let difference = lex::difference(outer, inside).unwrap();
+    let actual = parse_wkt_literal(&difference).unwrap();
+    assert!(actual.geometry.is_valid(), "{difference}");
+    let Geometry::Polygon(poly) = actual.geometry else {
+        panic!("expected one polygon, got {difference}");
+    };
+    assert_eq!(poly.interiors().len(), 1, "{difference}");
+    assert_geo_eq(
+        &difference,
+        "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 3,3 1,4 3,3 6,2 3))",
+    );
+}
+
+#[test]
+fn polygon_union_recovers_from_a_collapsed_interior_ring() {
+    use geo::Validation;
+    use geo_types::Geometry;
+
+    let a = "POLYGON((0.5 -0.4,0.8 -0.2,-0.6 -0.9,1.2 -1.2,0.5 -0.4))";
+    let b = "POLYGON((0.3 -0.1,1.1 -1.3,1.1 -0.1,0.3 -0.1))";
+    for operand in [a, b] {
+        let operand = parse_wkt_literal(operand).unwrap();
+        operand.geometry.check_validation().unwrap();
+    }
+
+    let union = lex::union(a, b).unwrap();
+    let actual = parse_wkt_literal(&union).unwrap();
+    if let Err(error) = actual.geometry.check_validation() {
+        panic!("invalid union: {error:?}: {union}");
+    }
+    let Geometry::Polygon(poly) = actual.geometry else {
+        panic!("expected one polygon, got {union}");
+    };
+    assert!(poly.interiors().is_empty(), "{union}");
+}
+
+fn polygons_near_a_collapsed_intersection() -> (sparq_geo::GeoGeometry, sparq_geo::GeoGeometry) {
+    use geo::Validation;
+
+    let a = "POLYGON((-1 -1.1,-0.3 0.8,-1 0.6,-1.2 0.3,-1 -1.1))";
+    let b = "POLYGON((0.7 -0.9,0.3 -0.7,-0.2 -0.7,-1.2 -1.2,0.7 -0.9))";
+    let a = parse_wkt_literal(a).unwrap();
+    let b = parse_wkt_literal(b).unwrap();
+    a.geometry.check_validation().unwrap();
+    b.geometry.check_validation().unwrap();
+    (a, b)
+}
+
+#[test]
+fn polygon_intersection_recovers_an_empty_surface() {
+    let (a, b) = polygons_near_a_collapsed_intersection();
+    let result = geof::intersection(&a, &b).unwrap();
+    assert_eq!(result.to_wkt_literal(), "MULTIPOLYGON EMPTY");
+}
+
+#[test]
+fn polygon_union_recovers_both_surfaces() {
+    use geo::{Area, Validation};
+    use geo_types::Geometry;
+
+    let (a, b) = polygons_near_a_collapsed_intersection();
+    let result = geof::union(&a, &b).unwrap();
+    result.geometry.check_validation().unwrap();
+    let Geometry::MultiPolygon(polygons) = &result.geometry else {
+        panic!("expected a multipolygon, got {result:?}");
+    };
+    assert_eq!(polygons.0.len(), 2);
+    let input_area = a.geometry.unsigned_area() + b.geometry.unsigned_area();
+    assert!((polygons.unsigned_area() - input_area).abs() < 1e-8);
+    for point in ["POINT(-0.8 0.3)", "POINT(0.25 -0.85)"] {
+        assert!(geof::sf_contains(&result, &parse_wkt_literal(point).unwrap()).unwrap());
+    }
+}
+
+#[test]
 fn set_operations_crs_mismatch_still_errors() {
     let poly = "POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))";
     let bng = "<http://www.opengis.net/def/crs/EPSG/0/27700> POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))";

@@ -1,0 +1,12 @@
+[[benchmark]]
+id          = "ci-bench-ec2"
+name        = "CI heavy benchmark on EC2 spot (cost-capped)"
+category    = "scaling"
+measures    = "same metric set as ci-bench at ~10x scale on real hardware (c7g.4xlarge, 16 vCPU)"
+invoke      = "bash scripts/ec2-bench.sh   # CI: .github/workflows/bench-ec2.yml, weekly cron + manual dispatch only"
+source      = "scripts/ec2-bench.sh; .github/workflows/bench-ec2.yml"
+dataset     = "sparq-bench dump at BENCH_SCALE=2000000 (~16M triples)"
+quiet_box_sensitive = true
+pinning     = "GITHUB_SHA; c7g.4xlarge spot; NOT LIVE until vars.AWS_BENCH_ROLE_ARN is set (fails harmlessly at OIDC, no instance, no cost)"
+records_to  = "benchmark-data branch (dev/bench-ec2)"
+status      = "ok"

@@ -1,73 +1,42 @@
 #!/usr/bin/env python3
-# sq-gum8.13 (epic sq-gum8, paper factory F1) — the fail-closed
-# EVIDENCE-BINDING verifier for the academic paper factory.
-#
-# WHAT (design record research/paper-factory-2026-07.md §3.1, option (c) tiered bindings):
-# every record in site/src/data/paper-evidence.json carries a `value` a paper may headline
-# and a free-text `source`. Before this gate the `source` was UNCHECKED — a rename orphaned
-# the record silently, and a ratchet/floor rise republished a STALE hand-transcribed number.
-# This verifier upgrades that trace from ASSERTED to MACHINE-VERIFIED by resolving a per-record
-# `binding` object and checking the recorded `value` against the committed source:
-#
-#   json-pointer  {file, pointer}   the value MUST EQUAL the pointed scalar. The pointer is RFC
-#                                   6901, except that an array element is picked by a field
-#                                   (`/suites/[label=W3C SHACL core]/ratchet_floor`), never by
-#                                   index: inserting a row must not move a binding to a neighbour.
-#   json-count    {file, pointer,   the value MUST EQUAL the number of entries of the pointed
-#                  where?, keys?}   container: array elements whose fields equal `where`, or
-#                                   object keys matching the regex `keys`.
-#   rust-anchor   {file, anchor,    `anchor` names ONE const/static/fn. A const's initialiser MUST
-#                  match?}          be the value's literal. For a fn, `match` is a snippet of its
-#                                   body with `{value}` where the number stands (for example
-#                                   `recall >= {value}`); every occurrence MUST carry the value,
-#                                   and none may be part of a longer name or of arithmetic.
-#   rust-enum     {file, anchor}    the value MUST EQUAL the number of variants of that enum.
-#   rust-tests    {file, tests}     every named fn is a `#[test]` with an assertion in it and no `ignore`,
-#                                   conditional or not. The value MUST be `true`, or the number of
-#                                   tests listed. Shows the tests EXIST; CI is what passes them.
-#                                   `cfg` is NOT evaluated: a test behind a feature or platform
-#                                   that no CI job enables still counts as existing.
-#   text-count    {file, pattern}   the value MUST EQUAL the number of regex matches; with a
-#                                   capture group, the number of DISTINCT captures.
-#   path-count    {file}            the value MUST EQUAL the number of files matching the glob.
-#   doc-anchor    {file, quote}     the quote MUST be in the doc verbatim, and the value MUST be
-#                                   the only number in it. The weakest tier: the doc itself is
-#                                   hand-written, so prefer any other kind.
-#
-# Comments and string contents are blanked before Rust is searched, so prose cannot satisfy a
-# binding. Every `file`, `anchor`, test name, JSON pointer segment (for `[field=value]`, the value)
-# and `where` field MUST also appear in the record's `source`: that text is what a paper prints as
-# provenance, so it has to name what was actually checked. Files outside the repository are refused.
-#
-# FAIL-CLOSED (the invariant): any environment=canonical record WITHOUT a passing binding FAILS
-# the paper build, UNLESS its key is on the shrink-only allowlist
-# (scripts/paper-evidence-binding-allowlist.json), which may not grow past its seed_count.
-# `--strict` also requires that list to be empty; `--self-test` holds the real file to that.
-#
-# HONEST SCOPE (do NOT oversell): this gate is MECHANICAL — it checks value<->source EQUALITY /
-# EXISTENCE only. A *semantic* overclaim (a true number framed misleadingly) is NOT caught here;
-# that remains the human claims<->evidence review in skills/academic-paper/SKILL.md (sq-dxi3).
-# This gate does NOT touch the ZK/MPC posture
-# (external cryptographer audit pending, sq-qhy4).
-#
-# USAGE:
-#   python3 scripts/verify-paper-evidence.py                 # verify the real evidence file
-#   python3 scripts/verify-paper-evidence.py --strict        # ... and require an empty allowlist
-#   python3 scripts/verify-paper-evidence.py --self-test     # run the fixture suite (CI gate)
-#   python3 scripts/verify-paper-evidence.py --evidence P \
-#       --allowlist Q --root R                                # verify an explicit triple
-#
-# Stdlib-only, no third-party deps, no network — mirrors the other scripts/check-*.py gates.
+"""Resolve and verify paper evidence from repository sources, without building Rust.
+
+Both the check and the build use the same pass. By default only check. With
+--output PATH, also emit the resolved records for the site and both Typst targets.
+Bound values are derived. Only explicitly frozen measurements keep a value alongside
+a binding, and it must still agree. Unbound canonical records need a shrink-only
+allowlist entry. --strict requires the list to be empty.
+
+Bindings name their sources in the printed provenance. For JSON arrays, select
+one row by [field=value], never by position. Rust snippets use {value} for a
+single literal inside the named function. A rust-tests binding establishes the
+presence of active assertions, or counts the named tests with count=true. It
+does not run the tests or evaluate cfg. CI and review still check the claims.
+
+Run --self-test for the fixtures, and --strict for the real evidence.
+"""
 
 from __future__ import annotations
 
 import argparse
 import glob
 import json
+import math
 import os
 import re
 import sys
+import tempfile
+from pathlib import Path
 from typing import Any, Callable
+
+if __spec__ and __spec__.parent:
+    from .lib import unsafe_register
+else:
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    try:
+        from lib import unsafe_register
+    finally:
+        sys.path.pop(0)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_EVIDENCE = os.path.join("site", "src", "data", "paper-evidence.json")
@@ -90,12 +59,14 @@ def _same_value(value: Any, found: Any) -> bool:
     return isinstance(value, bool) == isinstance(found, bool) and value == found
 
 
-def _number(token: str) -> float:
-    return float(token.replace("_", ""))
+def _number(token: str) -> int | float:
+    # Preserve integer types and precision, including Rust literals like 20_000usize.
+    token = token.replace("_", "")
+    return int(token) if token.lstrip("+-").isdigit() else float(token)
 
 
-def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+def is_value(value: Any) -> bool:
+    return isinstance(value, (bool, int)) or (isinstance(value, float) and math.isfinite(value))
 
 
 # --------------------------------------------------------------------------------------------
@@ -164,10 +135,14 @@ def find_rust_item(masked: str, name: str, kinds: str, file_rel: str) -> re.Matc
 
 def rust_body(masked: str, item: re.Match[str]) -> tuple[int, int]:
     """Extent of the `{...}` that follows a fn/enum name."""
-    open_at = masked.find("{", item.end())
-    if open_at < 0:
-        raise VerifyError("item has no body")
-    return open_at, _matching_brace(masked, open_at)
+    # A declaration ending in ';' must never borrow the next item's body.
+    # Skip parameter lists and array types, which can contain their own ';'.
+    i = item.end()
+    while i < len(masked) and masked[i] != ";":
+        if masked[i] == "{":
+            return i, _matching_brace(masked, i)
+        i = _matching_brace(masked, i) if masked[i] in "([" else i + 1
+    raise VerifyError("item has no body")
 
 
 def count_enum_variants(body: str) -> int:
@@ -233,10 +208,12 @@ def resolve_json_pointer(doc: Any, pointer: str) -> Any:
 
 
 # --------------------------------------------------------------------------------------------
-# the binding verifiers — each returns None on success, raises VerifyError on failure.
+# Each binding returns one value or raises VerifyError.
 # --------------------------------------------------------------------------------------------
 def path_in_root(root: str, file_rel: str) -> str:
     """`file_rel` under `root`, refusing an absolute path, `..` or a symlink that leaves it."""
+    if os.path.isabs(file_rel) or ".." in Path(file_rel).parts:
+        raise VerifyError("source is outside the repository: {}".format(file_rel))
     path = os.path.join(root, file_rel)
     base = os.path.realpath(root)
     if os.path.commonpath([base, os.path.realpath(path)]) != base:
@@ -269,33 +246,33 @@ def compile_pattern(pattern: str) -> re.Pattern[str]:
         raise VerifyError("invalid regex {!r}: {}".format(pattern, e)) from e
 
 
-def check_count(value: Any, count: int, what: str) -> None:
-    # Zero is refused: a pattern that stopped matching must not verify a recorded 0.
+def nonempty_count(count: int, what: str) -> int:
+    # A stale pattern must not silently publish a zero.
     if count == 0:
         raise VerifyError("{} matched nothing".format(what))
-    if not isinstance(value, int) or not _same_value(value, count):
-        raise VerifyError("DRIFT — recorded value {} != counted {} ({})".format(value, count, what))
+    return count
 
 
-def verify_json_pointer(value: Any, binding: dict, root: str) -> None:
+def resolve_json_value(binding: dict, root: str) -> Any:
     where = binding["file"] + binding["pointer"]
     pointed = resolve_json_pointer(read_json_source(root, binding["file"]), binding["pointer"])
     if pointed is None or isinstance(pointed, (dict, list)):
         raise VerifyError("{} is not a scalar".format(where))
-    if not _same_value(value, pointed):
-        raise VerifyError("DRIFT — recorded value {} != pointed value {} at {}".format(value, pointed, where))
+    return pointed
 
 
-def verify_json_count(value: Any, binding: dict, root: str) -> None:
+def resolve_json_count(binding: dict, root: str) -> int:
     pointed = resolve_json_pointer(read_json_source(root, binding["file"]), binding["pointer"])
     where, keys = binding.get("where"), binding.get("keys")
+    if "keys" in binding and not isinstance(keys, str):
+        raise VerifyError("json-count 'keys' must be a regex string")
+    if "where" in binding and not isinstance(where, dict):
+        raise VerifyError("json-count 'where' must be an object")
     if isinstance(pointed, dict) and where is None:
         pattern = compile_pattern("" if keys is None else keys)
         count = sum(1 for k in pointed if pattern.search(k))
     elif isinstance(pointed, list) and keys is None:
         wanted = {} if where is None else where
-        if not isinstance(wanted, dict):
-            raise VerifyError("json-count 'where' must be an object")
         missing = object()
         count = sum(
             1
@@ -305,7 +282,7 @@ def verify_json_count(value: Any, binding: dict, root: str) -> None:
         )
     else:
         raise VerifyError("json-count takes 'where' on an array and 'keys' on an object: {}".format(binding["pointer"]))
-    check_count(value, count, binding["file"] + binding["pointer"])
+    return nonempty_count(count, binding["file"] + binding["pointer"])
 
 
 # An operator next to a matched snippet means its number is not the whole threshold. A `*` with no
@@ -314,7 +291,7 @@ _OPERATOR_BEFORE = re.compile(r"(?:[-+/%^]|[\w)\]]\s*\*)\s*\Z")
 _OPERATOR_AFTER = re.compile(r"\s*(?:[-+*/%^]|&(?!&)|\|(?!\|)|<<|>>|\.(?!\.))")
 
 
-def verify_rust_anchor(value: Any, binding: dict, root: str) -> None:
+def resolve_rust_anchor(binding: dict, root: str) -> int | float | bool:
     file_rel, anchor, snippet = binding["file"], binding["anchor"], binding.get("match")
     masked = mask_rust(read_source(root, file_rel))
     item = find_rust_item(masked, anchor, "const|static|fn", file_rel)
@@ -326,18 +303,13 @@ def verify_rust_anchor(value: Any, binding: dict, root: str) -> None:
             raise VerifyError("rust-anchor '{}' has no simple initialiser in {}".format(anchor, file_rel))
         literal = init.group(1)
         number = re.fullmatch("(" + _NUMBER + ")" + _RUST_SUFFIX, literal)
-        if (
-            (_is_number(value) and number is not None and _number(number.group(1)) == value)
-            or (isinstance(value, bool) and literal == str(value).lower())
-        ):
-            return
-        raise VerifyError(
-            "rust-anchor DRIFT — value {} but '{}' is initialised to `{}` in {}".format(value, anchor, literal, file_rel)
-        )
-    # A function body holds many literals (sizes, seeds, other thresholds), so the binding has to
-    # say which one it means.
-    if not _is_number(value):
-        raise VerifyError("rust-anchor on a fn pins a number, not {!r} — use rust-tests".format(value))
+        if number is not None:
+            return _number(number.group(1))
+        if literal in ("true", "false"):
+            return literal == "true"
+        raise VerifyError(f"rust-anchor '{anchor}' is initialised to `{literal}` in {file_rel}, expected a literal")
+
+    # A function can have many literals. Select just one by its surrounding code.
     if not isinstance(snippet, str) or snippet.count("{value}") != 1 or not snippet.split("{value}")[0].strip():
         raise VerifyError("rust-anchor on fn '{}' needs 'match': code containing one '{{value}}'".format(anchor))
 
@@ -357,27 +329,26 @@ def verify_rust_anchor(value: Any, binding: dict, root: str) -> None:
                 "`{}` in fn '{}' of {} is part of a larger expression".format(m.group(), anchor, file_rel)
             )
         found.append(_number(m.group(1)))
-    if not found or any(n != value for n in found):
-        raise VerifyError(
-            "rust-anchor DRIFT — value {} but `{}` in fn '{}' of {} gives {}".format(
-                value, snippet, anchor, file_rel, found or "no match"
-            )
-        )
+    if len(found) != 1:
+        reason = f"{len(found)} matches" if found else "no match"
+        raise VerifyError(f"rust-anchor `{snippet}` in fn '{anchor}' of {file_rel}: {reason}, expected 1")
+    return found[0]
 
 
-def verify_rust_enum(value: Any, binding: dict, root: str) -> None:
+def resolve_rust_enum(binding: dict, root: str) -> int:
     file_rel, anchor = binding["file"], binding["anchor"]
     masked = mask_rust(read_source(root, file_rel))
     start, end = rust_body(masked, find_rust_item(masked, anchor, "enum", file_rel))
-    check_count(value, count_enum_variants(masked[start + 1 : end - 1]), "variants of {} in {}".format(anchor, file_rel))
+    return nonempty_count(count_enum_variants(masked[start + 1 : end - 1]), f"variants of {anchor} in {file_rel}")
 
 
-def verify_rust_tests(value: Any, binding: dict, root: str) -> None:
+def resolve_rust_tests(binding: dict, root: str) -> int | bool:
     file_rel, tests = binding["file"], binding.get("tests")
-    if not isinstance(tests, list) or not tests or len(set(tests)) != len(tests):
+    if (not isinstance(tests, list) or not tests or not all(isinstance(t, str) and t for t in tests)
+            or len(set(tests)) != len(tests)):
         raise VerifyError("rust-tests needs a non-empty 'tests' array without duplicates")
-    if value is not True and not _same_value(value, len(tests)):
-        raise VerifyError("rust-tests value must be true or {} (the tests listed), not {}".format(len(tests), value))
+    if not isinstance(binding.get("count", False), bool):
+        raise VerifyError("rust-tests 'count' must be a boolean")
     masked = mask_rust(read_source(root, file_rel))
     for name in tests:
         item = find_rust_item(masked, name, "fn", file_rel)
@@ -390,47 +361,116 @@ def verify_rust_tests(value: Any, binding: dict, root: str) -> None:
         start, end = rust_body(masked, item)
         if re.search(r"\bassert(?:_eq|_ne)?!", masked[start:end]) is None:
             raise VerifyError("test '{}' in {} asserts nothing".format(name, file_rel))
+    return len(tests) if binding.get("count") else True
 
 
-def verify_text_count(value: Any, binding: dict, root: str) -> None:
+def resolve_text_count(binding: dict, root: str) -> int:
     pattern = compile_pattern(binding["pattern"])
     if pattern.groups > 1:
         raise VerifyError("text-count takes at most one capture group: {!r}".format(binding["pattern"]))
     found = pattern.findall(read_source(root, binding["file"]))
     count = len(set(found)) if pattern.groups else len(found)
-    check_count(value, count, "{!r} in {}".format(binding["pattern"], binding["file"]))
+    return nonempty_count(count, "{!r} in {}".format(binding["pattern"], binding["file"]))
 
 
-def verify_path_count(value: Any, binding: dict, root: str) -> None:
+def resolve_path_count(binding: dict, root: str) -> int:
     paths = glob.glob(path_in_root(root, binding["file"]), recursive=True)
     files = [p for p in paths if os.path.isfile(path_in_root(root, os.path.relpath(p, root)))]
-    check_count(value, len(files), binding["file"])
+    return nonempty_count(len(files), binding["file"])
 
 
-def verify_doc_anchor(value: Any, binding: dict, root: str) -> None:
+def resolve_doc_anchor(binding: dict, root: str) -> int | float:
+    """A unique literal quote or a quote with a single numeric slot."""
     file_rel, quote = binding["file"], binding["quote"]
-    if quote not in read_source(root, file_rel):
-        raise VerifyError("doc-anchor QUOTE not found verbatim in {} (edited/removed?): {!r}".format(file_rel, quote[:80]))
-    if not _is_number(value) or [_number(n) for n in re.findall(_NUMBER, quote)] != [value]:
-        raise VerifyError("doc-anchor quote must contain the value {} and no other number: {!r}".format(value, quote[:80]))
+    text = read_source(root, file_rel)
+    if "{value}" in quote:
+        if quote.count("{value}") != 1 or not quote.replace("{value}", "").strip():
+            raise VerifyError("doc-anchor needs one {value} with context")
+        before, after = quote.split("{value}")
+        pattern = re.escape(before) + r"[+-]?" + _NUMBER + re.escape(after)
+    else:
+        pattern = re.escape(quote)
+    hits = list(re.finditer(pattern, text))
+    if not hits:
+        raise VerifyError(f"doc-anchor quote not found verbatim in {file_rel}: {quote!r}")
+    if len(hits) != 1:
+        raise VerifyError(f"doc-anchor quote in {file_rel} matches {len(hits)} times, expected 1")
+    hit = hits[0]
+    numbers = list(re.finditer(r"[+-]?" + _NUMBER, hit.group()))
+    if len(numbers) != 1:
+        raise VerifyError(f"doc-anchor quote must contain exactly one number: {quote!r}")
+    number = numbers[0]
+    # A literal quote ending in "3" can also be a prefix of "30" or "3.5".
+    left = text[: hit.start() + number.start()]
+    right = text[hit.start() + number.end() :]
+    if re.search(r"[\d+.-]$", left) or re.match(r"\d|[.,_]\d|[eE][+-]?\d", right):
+        raise VerifyError(f"doc-anchor matched only part of a number in {file_rel}")
+    return _number(number.group())
 
 
-# kind -> (verifier, required string fields, optional fields)
-BINDING_KINDS: dict[str, tuple[Callable[[Any, dict, str], None], tuple[str, ...], tuple[str, ...]]] = {
-    "json-pointer": (verify_json_pointer, ("file", "pointer"), ()),
-    "json-count": (verify_json_count, ("file", "pointer"), ("where", "keys")),
-    "rust-anchor": (verify_rust_anchor, ("file", "anchor"), ("match",)),
-    "rust-enum": (verify_rust_enum, ("file", "anchor"), ()),
-    "rust-tests": (verify_rust_tests, ("file",), ("tests",)),
-    "text-count": (verify_text_count, ("file", "pattern"), ()),
-    "path-count": (verify_path_count, ("file",), ()),
-    "doc-anchor": (verify_doc_anchor, ("file", "quote"), ()),
+def resolve_scoreboard(binding: dict, root: str) -> int:
+    """Follow the Rust report's split. Missing flags must never discard a suite."""
+    suites = resolve_json_pointer(read_json_source(root, binding["file"]), "/suites")
+    if not isinstance(suites, list):
+        raise VerifyError("scoreboard needs a suites array")
+    labels = set()
+    floors = []
+    for row in suites:
+        if not isinstance(row, dict) or not isinstance(row.get("label"), str) or not row["label"]:
+            raise VerifyError("scoreboard suite needs a label")
+        label = row["label"]
+        if label in labels:
+            raise VerifyError(f"duplicate scoreboard suite: {label}")
+        labels.add(label)
+        extension, floor = row.get("is_extension"), row.get("ratchet_floor")
+        if not isinstance(extension, bool) or type(floor) is not int or floor < 0:
+            raise VerifyError(f"invalid is_extension or ratchet_floor for suite '{label}'")
+        if not extension:
+            floors.append(floor)
+    nonempty_count(len(floors), "standards suites")
+    if binding["metric"] == "suite-count":
+        return len(floors)
+    if binding["metric"] == "floor-sum":
+        return sum(floors)
+    raise VerifyError("scoreboard metric must be suite-count or floor-sum")
+
+
+def resolve_unsafe_register(binding: dict, root: str) -> int:
+    rows, problems = unsafe_register.parse_register(read_source(root, binding["file"]))
+    if problems:
+        raise VerifyError("; ".join(problems))
+    counts = unsafe_register.per_crate_counts(rows)
+    nonempty_count(len(counts), "unsafe register")
+    if binding["metric"] == "crates" and "crate" not in binding:
+        return len(counts)
+    if binding["metric"] != "sites":
+        raise VerifyError("unsafe-register needs metric crates or sites (optionally for one crate)")
+    if "crate" in binding:
+        crate = binding["crate"]
+        if not isinstance(crate, str) or crate not in counts:
+            raise VerifyError(f"no register rows for crate '{crate}'")
+        return counts[crate]
+    return sum(counts.values())
+
+
+# kind -> (resolver, required string fields, optional fields)
+BINDING_KINDS: dict[str, tuple[Callable[[dict, str], Any], tuple[str, ...], tuple[str, ...]]] = {
+    "json-pointer": (resolve_json_value, ("file", "pointer"), ()),
+    "json-count": (resolve_json_count, ("file", "pointer"), ("where", "keys")),
+    "rust-anchor": (resolve_rust_anchor, ("file", "anchor"), ("match",)),
+    "rust-enum": (resolve_rust_enum, ("file", "anchor"), ()),
+    "rust-tests": (resolve_rust_tests, ("file",), ("tests", "count")),
+    "text-count": (resolve_text_count, ("file", "pattern"), ()),
+    "path-count": (resolve_path_count, ("file",), ()),
+    "doc-anchor": (resolve_doc_anchor, ("file", "quote"), ()),
+    "scoreboard": (resolve_scoreboard, ("file", "metric"), ()),
+    "unsafe-register": (resolve_unsafe_register, ("file", "metric"), ("crate",)),
 }
 
 
 def names_in(binding: dict) -> list[str]:
     """Everything a binding points at, which the record's `source` must therefore name."""
-    names = [binding["file"], binding.get("anchor", "")]
+    names = [binding["file"], binding.get("anchor", ""), binding.get("crate", "")]
     for token in pointer_tokens(binding.get("pointer", "")):
         sel = _SELECTOR.fullmatch(token)
         names.append(sel.group(2) if sel else token)
@@ -439,16 +479,16 @@ def names_in(binding: dict) -> list[str]:
     return [str(n) for n in names if n != ""]
 
 
-def verify_binding(key: str, record: dict, root: str) -> None:
-    """Check one record's binding. Raises VerifyError on any failure (fail-closed)."""
+def resolve_binding(key: str, record: dict, root: str) -> Any:
+    """Resolve one binding. A supplied reference value must still match exactly."""
     binding = record["binding"]
     kind = binding.get("kind")
     try:
-        if kind not in BINDING_KINDS:
+        if not isinstance(kind, str) or kind not in BINDING_KINDS:
             raise VerifyError(
                 "binding.kind '{}' invalid — must be one of {}".format(kind, ", ".join(sorted(BINDING_KINDS)))
             )
-        verifier, required, optional = BINDING_KINDS[kind]
+        resolver, required, optional = BINDING_KINDS[kind]
         for field in required:
             if not isinstance(binding.get(field), str) or not binding[field]:
                 raise VerifyError("{} binding needs a non-empty string '{}'".format(kind, field))
@@ -461,7 +501,12 @@ def verify_binding(key: str, record: dict, root: str) -> None:
             # Whole names only: `scan_k1` is not named by `scan_k16`.
             if re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", str(record.get("source"))) is None:
                 raise VerifyError("binding names '{}' but the record's source does not".format(name))
-        verifier(record.get("value"), binding, root)
+        value = resolver(binding, root)
+        if not is_value(value):
+            raise VerifyError(f"binding must yield a finite number or boolean, got {value!r}")
+        if "value" in record and not _same_value(record["value"], value):
+            raise VerifyError(f"DRIFT — recorded value {record['value']!r} != resolved value {value!r}")
+        return value
     except VerifyError as e:
         raise VerifyError("record '{}': {}".format(key, e)) from e
 
@@ -484,30 +529,26 @@ def load_json(path: str, what: str) -> Any:
         raise VerifyError("{} not found: {}".format(what, path))
     try:
         with open(path, encoding="utf-8") as fh:
-            return json.load(fh, object_pairs_hook=_no_duplicate_keys)
-    except (OSError, json.JSONDecodeError) as e:
+            data = json.load(fh, object_pairs_hook=_no_duplicate_keys)
+        if not isinstance(data, dict):
+            raise VerifyError(f"{what} must be a JSON object: {path}")
+        return data
+    except (OSError, ValueError) as e:
         raise VerifyError("{}: cannot read/parse {}: {}".format(what, path, e)) from e
 
 
-def verify_evidence(evidence_path: str, allowlist_path: str, root: str, strict: bool = False) -> list[str]:
-    """Verify one evidence file against one allowlist, resolving sources under `root`.
-
-    With `strict`, the allowlist must also be empty.
-
-    Returns a list of human-readable problem strings; an empty list means PASS. Raises
-    VerifyError only for a structural problem that prevents inspection at all (unparseable
-    file), which the caller treats as a hard failure too.
-    """
+def resolve_evidence(evidence_path: str, allowlist_path: str, root: str, strict: bool = False) -> tuple[dict, list[str]]:
+    """Resolve records and collect all errors. Only publish the result if the list is empty."""
     problems: list[str] = []
     data = load_json(evidence_path, "evidence file")
     records = data.get("records")
-    if not isinstance(records, dict):
+    if not isinstance(records, dict) or not records:
         raise VerifyError("evidence file {}: 'records' object missing".format(evidence_path))
 
     allow_raw = load_json(allowlist_path, "allowlist")
     allow_seed = allow_raw.get("seed_count")
     allow_keys_list = allow_raw.get("keys")
-    if not isinstance(allow_keys_list, list):
+    if not isinstance(allow_keys_list, list) or not all(isinstance(k, str) for k in allow_keys_list):
         raise VerifyError("allowlist {}: 'keys' array missing".format(allowlist_path))
     allow_keys = set(allow_keys_list)
     if len(allow_keys) != len(allow_keys_list):
@@ -542,80 +583,75 @@ def verify_evidence(evidence_path: str, allowlist_path: str, root: str, strict: 
         if not isinstance(rec, dict):
             problems.append("record '{}' is not an object".format(key))
             continue
-        is_canonical = rec.get("environment") == "canonical"
-        binding = rec.get("binding")
+        if rec.get("environment") not in ("canonical", "indicative"):
+            problems.append(f"record '{key}': environment must be canonical or indicative")
+        if not isinstance(rec.get("source"), str) or not rec["source"].strip():
+            problems.append(f"record '{key}': missing source")
 
-        if binding is None:
-            # Fail-closed applies ONLY to canonical records (indicative ones are never
-            # headline-cited, so an unbound indicative record is fine).
-            if is_canonical and key not in allow_keys:
-                problems.append(
-                    "canonical record '{}' has NO binding and is NOT allowlisted — fail-closed. "
-                    "Add a machine-verified binding (see the header of "
-                    "scripts/verify-paper-evidence.py).".format(key)
-                )
-            continue
+        frozen = rec.get("frozen", False)
+        if not isinstance(frozen, bool):
+            problems.append(f"record '{key}': frozen must be a boolean")
+        if frozen or "binding" not in rec:
+            if not is_value(rec.get("value")):
+                problems.append(f"record '{key}': a frozen or unbound record needs a value")
+        elif "value" in rec:
+            problems.append(f"record '{key}': remove value from a live binding, or mark a dated result frozen")
 
-        if not isinstance(binding, dict):
-            problems.append("record '{}': binding must be an object".format(key))
+        if "binding" not in rec:
+            if key in canonical_keys and key not in allow_keys:
+                problems.append(f"canonical record '{key}' has NO binding and is NOT allowlisted")
             continue
-        # A record WITH a binding is verified regardless of environment — if you bother to bind
-        # an indicative record too, the binding must still resolve + match (defence-in-depth).
+        if not isinstance(rec["binding"], dict):
+            problems.append(f"record '{key}': binding must be an object")
+            continue
+        # Frozen and indicative records with bindings must still resolve and agree.
         try:
-            verify_binding(key, rec, root)
+            value = resolve_binding(key, rec, root)
         except VerifyError as e:
             problems.append(str(e))
         else:
+            if not frozen:
+                rec["value"] = value
             if key in allow_keys:
-                problems.append(
-                    "record '{}' has a PASSING binding but is still on the allowlist — prune it "
-                    "(the allowlist is only for un-migrated records)".format(key)
-                )
+                problems.append(f"record '{key}' has a PASSING binding but is still on the allowlist — prune it")
 
-    return problems
+    return data, problems
+
+
+def write_resolved(data: dict, path: Path) -> None:
+    """Publish a complete file, even when two builds run concurrently."""
+    text = json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+        tmp = Path(staging) / path.name
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
 
 
 def run_verify(
-    evidence_path: str, allowlist_path: str, root: str, quiet: bool = False, silent: bool = False, strict: bool = False
+    evidence_path: str, allowlist_path: str, root: str, quiet: bool = False, silent: bool = False,
+    strict: bool = False, output: Path | None = None,
 ) -> int:
-    """Verify one (evidence, allowlist) pair. quiet=True suppresses the PASS summary; silent=True
-    additionally suppresses the FAILURE detail (used by the self-test's expected-FAIL cases,
-    which assert the exit code, not the message)."""
+    """Check and optionally write the same in-memory result. Never fall back to old output."""
     try:
-        problems = verify_evidence(evidence_path, allowlist_path, root, strict)
-    except VerifyError as e:
-        if not silent:
-            print("[paper-evidence] VERIFY FAILED (structural): {}".format(e), file=sys.stderr)
-        return 1
+        data, problems = resolve_evidence(evidence_path, allowlist_path, root, strict)
+        if not problems and output is not None:
+            if output.resolve() in (Path(evidence_path).resolve(), Path(allowlist_path).resolve()):
+                raise VerifyError("resolved output must be separate from the input files")
+            write_resolved(data, output)
+    except (VerifyError, OSError, ValueError) as e:
+        problems = [str(e)]
     if problems:
         if not silent:
             print("\n[paper-evidence] EVIDENCE-BINDING VERIFY FAILED:", file=sys.stderr)
-            for p in problems:
-                print("  - {}".format(p), file=sys.stderr)
-            print(
-                "\n  A canonical paper-evidence value no longer matches its committed source, or a\n"
-                "  bound source was renamed/removed, or the shrink-only allowlist grew. Fix the value\n"
-                "  at its source-of-truth (do not hand-edit the paper number), re-point the binding,\n"
-                "  or shrink the allowlist. This gate is MECHANICAL (value<->source match only);\n"
-                "  semantic framing stays the human review in skills/academic-paper/SKILL.md.\n",
-                file=sys.stderr,
-            )
+            for problem in problems:
+                print(f"  - {problem}", file=sys.stderr)
         return 1
     if not quiet:
-        data = load_json(evidence_path, "evidence file")
-        recs = data.get("records", {})
-        n_canon = sum(1 for r in recs.values() if isinstance(r, dict) and r.get("environment") == "canonical")
-        n_bound = sum(
-            1
-            for r in recs.values()
-            if isinstance(r, dict) and r.get("environment") == "canonical" and isinstance(r.get("binding"), dict)
-        )
-        allow = load_json(allowlist_path, "allowlist")
-        n_allow = len(set(allow.get("keys", [])))
-        print(
-            "[paper-evidence] verify passed: {} canonical records — {} machine-bound, "
-            "{} on the shrink-only allowlist.".format(n_canon, n_bound, n_allow)
-        )
+        canonical = [r for r in data["records"].values() if r["environment"] == "canonical"]
+        bound = sum("binding" in r for r in canonical)
+        print(f"[paper-evidence] verify passed: {len(canonical)} canonical records — "
+              f"{bound} machine-bound, {len(canonical) - bound} on the shrink-only allowlist.")
     return 0
 
 
@@ -628,7 +664,7 @@ def self_test_bindings(cases_path: str, root: str) -> int:
     failures = 0
     for case in load_json(cases_path, "binding cases")["cases"]:
         try:
-            verify_binding(case["label"], case["record"], root)
+            resolve_binding(case["label"], case["record"], root)
             got = None
         except VerifyError as e:
             got = str(e)
@@ -687,20 +723,28 @@ def run_self_test() -> int:
     print("[self-test] {} strict/non-empty-allowlist: expected FAIL".format("OK " if strict_ok else "FAIL"))
     failures += not strict_ok
 
-    # Also verify the REAL committed evidence file (must PASS, with an empty allowlist).
-    real_ev = os.path.join(REPO_ROOT, DEFAULT_EVIDENCE)
-    real_al = os.path.join(REPO_ROOT, DEFAULT_ALLOWLIST)
-    rc_real = run_verify(real_ev, real_al, REPO_ROOT, quiet=True, strict=True)
-    if rc_real == 0:
-        print("[self-test] OK  real-evidence-file: the committed paper-evidence.json passes.")
-    else:
-        print("[self-test] FAIL real-evidence-file: the committed paper-evidence.json FAILED verify.")
-        failures += 1
+    # Exercise publication as well as verification. A check that never fills in
+    # the live values would otherwise appear to pass.
+    expected = {
+        "demo.sparql_floor": 1229, "demo.prefilter_invariant": True,
+        "demo.shacl_floor": 98, "demo.recall_floor": 0.9, "demo.document_count": 3,
+        "demo.unmigrated_floor": 42, "demo.indicative_timing": 1234,
+    }
+    with tempfile.TemporaryDirectory() as directory:
+        output = Path(directory, "generated", "evidence.json")
+        status = run_verify(pass_ev, pass_al, src_root, quiet=True, output=output)
+        rows = load_json(output, "resolved fixture")["records"] if status == 0 and output.is_file() else {}
+        values_ok = rows.keys() == expected.keys() and all(
+            type(rows[key].get("value")) is type(want) and rows[key]["value"] == want
+            for key, want in expected.items()
+        )
+        print(f"[self-test] {'OK ' if values_ok else 'FAIL'} resolved fixture values and types")
+        failures += not values_ok
 
     if failures:
         print("\n[self-test] {} case(s) FAILED — the verifier is not sound.".format(failures), file=sys.stderr)
         return 1
-    print("\n[self-test] all cases behaved as expected (drift + missing-anchor fixtures FAIL; real evidence PASSES).")
+    print("\n[self-test] all cases behaved as expected (drift + missing-anchor fixtures FAIL).")
     return 0
 
 
@@ -708,6 +752,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Fail-closed evidence-binding verifier for the paper factory.")
     ap.add_argument("--self-test", action="store_true", help="run the fixture suite (CI gate); non-vacuous.")
     ap.add_argument("--strict", action="store_true", help="also fail unless the allowlist is empty.")
+    ap.add_argument("--output", type=Path, help="write resolved JSON here only after all checks pass")
     ap.add_argument("--evidence", default=None, help="path to the evidence JSON (default: the committed file).")
     ap.add_argument("--allowlist", default=None, help="path to the binding allowlist JSON (default: committed).")
     ap.add_argument("--root", default=None, help="root under which binding source paths resolve (default: repo root).")
@@ -719,7 +764,7 @@ def main() -> int:
     root = args.root if args.root is not None else REPO_ROOT
     evidence = args.evidence if args.evidence is not None else os.path.join(REPO_ROOT, DEFAULT_EVIDENCE)
     allowlist = args.allowlist if args.allowlist is not None else os.path.join(REPO_ROOT, DEFAULT_ALLOWLIST)
-    return run_verify(evidence, allowlist, root, strict=args.strict)
+    return run_verify(evidence, allowlist, root, strict=args.strict, output=args.output)
 
 
 if __name__ == "__main__":

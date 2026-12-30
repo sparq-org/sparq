@@ -36,6 +36,12 @@ fn two_gates() {
     assert!(low >= 4);
 }
 
+#[test]
+fn repeated_gate() {
+    assert!(boundary >= 3);
+    assert!(boundary >= 3);
+}
+
 /// Not a test, although this comment says #[test].
 fn helper() {
     assert!(true);

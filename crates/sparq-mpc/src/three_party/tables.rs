@@ -353,8 +353,9 @@ impl ZeroTests {
         round.from_previous += second.len().div_ceil(64);
     }
 
-    /// Ends the third round.
-    pub(crate) fn finish(&mut self, heard: &mut Heard) {
+    /// Ends the third round. For absence both sides complement the masked
+    /// result of the lookup. Its mask and every later formula stay the same.
+    pub(crate) fn finish(&mut self, heard: &mut Heard, absent: bool) {
         let [first, second] = &mut self.hidden;
         let others = [
             heard.next(first.len().div_ceil(64)),
@@ -362,7 +363,7 @@ impl ZeroTests {
         ];
         for (bits, others) in [first, second].into_iter().zip(&others) {
             for (row, bit) in bits.iter_mut().enumerate() {
-                *bit ^= others[row / 64] >> (row % 64) & 1;
+                *bit ^= (others[row / 64] >> (row % 64) & 1) ^ u64::from(absent);
             }
         }
     }
@@ -1060,7 +1061,7 @@ pub(crate) struct Amounts {
     sides: [AmountSide; 2],
 }
 
-fn digit(words: &[u64], at: usize, width: usize) -> u64 {
+pub(super) fn digit(words: &[u64], at: usize, width: usize) -> u64 {
     let (word, shift) = (at / 64, at % 64);
     let mut value = words[word] >> shift;
     if shift + width > 64 {
@@ -1071,7 +1072,7 @@ fn digit(words: &[u64], at: usize, width: usize) -> u64 {
 
 /// Replace each random digit r by the corresponding bit of s minus r.
 /// Flip just the changed bits so adjacent digits stay intact.
-fn share_digits(words: &mut [u64], s: u64, bits: usize) {
+pub(super) fn share_digits(words: &mut [u64], s: u64, bits: usize) {
     let mut at = 0;
     for j in 0..bits {
         let width = bits + 1 - j;
@@ -1166,7 +1167,7 @@ impl Party {
 
 /// h*x + (1−2h)*y for a bit h.
 #[inline]
-fn select(h: u64, x: u64, y: u64) -> u64 {
+pub(super) fn select(h: u64, x: u64, y: u64) -> u64 {
     if h == 1 {
         sub(x, y)
     } else {

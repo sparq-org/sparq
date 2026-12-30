@@ -18,7 +18,7 @@
 //!
 //! A holder's folder has tab-separated files without a header. A missing file is an empty table.
 //!
-//! - `fact.tsv`: one key for each join, the group number, the value.
+//! - `fact.tsv`: one key per join, an identity key for `distinct facts`, the group number, the value.
 //! - `register-0.tsv`, `register-1.tsv`, …: the key and the amount.
 //!
 //! A key is an RDF term as N-Triples writes it. For `local`, `FOLDER` has one folder `holder-H` for
@@ -31,7 +31,11 @@
 //! and `DATA` is a file with the N-Quads of one holder. `LIMITS` has lines like those of a plan:
 //! `fact 10 10`, one line `register 5 5` for each other table, `max-value 1000`, and for a query with
 //! groups one line `group TERM` for each group, with an IRI or a string in N-Triples.
+//! Use one register line per explicit block in text order, then one per EXISTS or NOT EXISTS.
+//! The identity step takes no extra register limits or file.
 //! One optional line `layout columns` or `layout rows` forces the layout.
+//! Use `security checked` in PLAN or in the SPARQL LIMITS to request
+//! the experimental, externally unreviewed checks before opening.
 //! Holders and parties compare the query and the ordered group list through the plan.
 //! Use identical query bytes, including white space.
 
@@ -73,9 +77,13 @@ fn command(args: &[&str]) -> Result<()> {
         ["local", plan, folder] => local(plan, Path::new(folder)),
         ["sparql-plan", query, limits] => sparql_plan(query, limits),
         ["sparql-holder", holder, plan, query, limits, data, p0, p1, p2] => {
-            let (query, limits) = (read_query(query)?, read_limits(limits)?);
+            let (query, (limits, checked)) = (read_query(query)?, read_limits(limits)?);
+            let plan = read_plan(plan)?;
+            if checked && !plan.is_checked() {
+                return Err("the holder requires security checked".into());
+            }
             let rows = query.rows(&read_graph(data)?, &limits)?;
-            send(holder, &read_plan(plan)?, rows, [p0, p1, p2])
+            send(holder, &plan, rows, [p0, p1, p2])
         }
         ["sparql", query, limits, ref data @ ..] => sparql(query, limits, data),
         _ => Err("see the comment at the top of the source for the arguments".into()),
@@ -210,11 +218,12 @@ fn read_table<T: Send>(
 
 fn read_rows(folder: &Path, plan: &Plan) -> Result<HolderRows> {
     let joins = plan.query().joins.len();
-    let fact = read_table(folder, "fact.tsv", joins + 2, |cells| {
+    let keys = joins + usize::from(plan.query().distinct);
+    let fact = read_table(folder, "fact.tsv", keys + 2, |cells| {
         Ok(FactRow {
-            keys: cells[..joins].iter().map(|k| JoinKey::of_term(k)).collect(),
-            group: cells[joins].parse()?,
-            value: cells[joins + 1].parse()?,
+            keys: cells[..keys].iter().map(|k| JoinKey::of_term(k)).collect(),
+            group: cells[keys].parse()?,
+            value: cells[keys + 1].parse()?,
         })
     })?;
     let mut registers = vec![];
@@ -312,7 +321,8 @@ fn read_graph(path: &str) -> Result<Graph> {
     )?)
 }
 
-fn read_limits(path: &str) -> Result<Limits> {
+fn read_limits(path: &str) -> Result<(Limits, bool)> {
+    let mut checked = false;
     let mut limits = Limits {
         layout: Layout::Cheapest,
         fact_rows: vec![],
@@ -346,26 +356,29 @@ fn read_limits(path: &str) -> Result<Limits> {
                     _ => return Err(format!("unknown layout: {values}").into()),
                 };
             }
+            "security" if values.trim() == "checked" && !checked => checked = true,
+            "security" => return Err("expected a single security checked line".into()),
             "layout" => return Err("two layout lines".into()),
             _ => return Err(format!("an unknown limit: {line}").into()),
         }
     }
-    Ok(limits)
+    Ok((limits, checked))
+}
+
+fn query_plan(query: &SumQuery, limits: &Limits, checked: bool) -> Result<Plan> {
+    let plan = query.plan(limits, random_id()?)?;
+    Ok(if checked { plan.with_checks()? } else { plan })
 }
 
 fn sparql_plan(query: &str, limits: &str) -> Result<()> {
-    print!(
-        "{}",
-        read_query(query)?
-            .plan(&read_limits(limits)?, random_id()?)?
-            .to_text()
-    );
+    let (limits, checked) = read_limits(limits)?;
+    print!("{}", query_plan(&read_query(query)?, &limits, checked)?.to_text());
     Ok(())
 }
 
 fn sparql(query: &str, limits: &str, data: &[&str]) -> Result<()> {
-    let (query, limits) = (read_query(query)?, read_limits(limits)?);
-    let plan = query.plan(&limits, random_id()?)?;
+    let (query, (limits, checked)) = (read_query(query)?, read_limits(limits)?);
+    let plan = query_plan(&query, &limits, checked)?;
     let mut holders = vec![];
     for path in data {
         holders.push(query.rows(&read_graph(path)?, &limits)?);
@@ -427,6 +440,12 @@ fn tsv_preserves_order_and_reports_the_first_bad_line() {
     fs::write(&fact, "").unwrap();
     fs::write(&register, "a\t1\nb\nc\tbad\n").unwrap();
     assert_eq!(error(), "register-0.tsv, line 2: not 2 columns");
+    let distinct = Plan::from_text(&plan.to_text().replace("register once", "distinct facts\nregister absent")).unwrap();
+    fs::write(&fact, "<urn:k>\t<urn:id>\t0\t9\n").unwrap();
+    fs::write(&register, "<urn:k>\t0\n").unwrap();
+    let rows = read_rows(&folder, &distinct).unwrap();
+    assert!(rows.fact[0].keys == [JoinKey::of_term("<urn:k>"), JoinKey::of_term("<urn:id>")]);
+    assert_eq!((rows.fact[0].value, rows.registers.len()), (9, 1));
     fs::remove_file(fact).unwrap();
     fs::remove_file(register).unwrap();
     fs::remove_dir(folder).unwrap();
@@ -460,10 +479,14 @@ fn limits_read_one_optional_layout() {
         std::fs::write(&path, format!("fact 2\nregister 2\n{line}")).unwrap();
         read_limits(path.to_str().unwrap())
     };
-    assert_eq!(read("").unwrap().layout, Layout::Cheapest);
-    assert_eq!(read("layout rows").unwrap().layout, Layout::Rows);
-    assert_eq!(read("layout columns").unwrap().layout, Layout::Columns);
+    assert_eq!(read("").unwrap().0.layout, Layout::Cheapest);
+    assert_eq!(read("layout rows").unwrap().0.layout, Layout::Rows);
+    assert_eq!(read("layout columns").unwrap().0.layout, Layout::Columns);
     assert!(read("layout rows\nlayout columns").is_err());
     assert!(read("layout unknown").is_err());
+    assert!(!read("").unwrap().1);
+    assert!(read("security checked").unwrap().1);
+    assert!(read("security checked\nsecurity checked").is_err());
+    assert!(read("security unknown").is_err());
     std::fs::remove_file(path).unwrap();
 }

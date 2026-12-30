@@ -273,7 +273,7 @@ At sparq revision `941bc2de2`:
   configuration with that suite.
 - Test coverage of `EncodeResult` and the normal-form test remains unestablished.
 
-Version 6 of the method is implemented at `ae013b892` (pull request 7565, not merged). Main implements the default graph of version 5. In `zk/sparql-evaluator/` at that revision:
+Version 6 of the method is implemented since `d25cf5604`. In `zk/sparql-evaluator/` at that revision:
 
 - `model/src/authenticated_rdf/dataset.rs` builds the input dataset of #link("../zksparql-zkvm-method/#sec-zkvm-dataset")[the dataset section] with the names of #link("../zksparql-zkvm-method/#req-zkvm-20")[ZKVM-20] and the labels of #link("../zksparql-zkvm-method/#req-zkvm-30")[ZKVM-30]. The tests `credential_graphs_can_be_named_and_enumerated`, `graph_names_are_not_nodes_of_a_credential`, `issuer_statements_inside_a_credential_are_not_issuer_links`, `duplicates_reject_and_shared_triples_collapse_in_the_default_graph` and `issuer_graph_does_not_use_the_credential_capacity` in `model/tests/authenticated_rdf_dataset.rs` cover it.
 - `check_dataset_query` refuses `DESCRIBE`, any `VERSION` other than `"1.2"`, `FROM`, `FROM NAMED`, `MINUS` inside `EXISTS` and `GRAPH` together with `EXISTS` from the query alone (#link("../zksparql-zkvm-method/#req-zkvm-4")[ZKVM-4]). Evaluation applies cases 2 and 10 of #link("../zksparql-zkvm-method/#req-zkvm-7")[ZKVM-7]. The tests `exists_is_admitted_only_when_no_blank_node_can_reach_it`, `minus_is_admitted_outside_exists_only` and `concatenation_never_uses_a_dataset_label` cover these rules.

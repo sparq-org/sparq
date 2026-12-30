@@ -126,14 +126,15 @@ def check(path):
     # Without this arm a new crate is never gated and the file drifts silently (#5140).
     untracked = [crate for crate in cur if crate not in floors]
     for o in oks:   print(f"  ok   {o}")
-    for fl in fails: print(f"  FAIL {fl}")
+    # One line for each fault, and no count: scripts/ci-new-failure.sh compares these lines with
+    # those of the base commit.
+    for fl in fails: print(f"  - {fl}")
     if fails:
-        ratchet.error(f"test-presence gate: {len(fails)} crate(s) regressed. Put the tests "
+        ratchet.error("test-presence gate: a crate regressed. Put the tests "
                       "back or, if they went for a reason, edit that crate's row in "
                       "bench/coverage-presence.json and give the reason in its note")
-    if untracked:
-        ratchet.error(f"no test-presence floor for {', '.join(untracked)}; "
-                      "run scripts/coverage-presence.py --seed")
+    for crate in untracked:
+        ratchet.error(f"no test-presence floor for {crate}; run scripts/coverage-presence.py --seed")
     print(f"\npresence gate: {len(oks)} ok / {len(fails)} fail")
     return 1 if fails or untracked else 0
 

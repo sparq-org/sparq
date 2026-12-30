@@ -168,6 +168,24 @@ fn cases() -> Vec<Case> {
         limits: limits(4, &[]),
         claims: vec![applies("ann") + &applies("bob"), paid],
     });
+    // A dateTime without a time zone is in UTC, so the first one is not after the bound.
+    let when = |who: &str, time: &str| {
+        format!(
+            "<urn:{who}> <urn:when> \"{time}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n"
+        )
+    };
+    let paid = pay("ann", "10")
+        + &when("ann", "2025-01-01T00:00:00")
+        + &pay("bob", "12")
+        + &when("bob", "2025-01-01T06:00:00");
+    out.push(Case {
+        query: format!(
+            "{above} WHERE {{ {once} GRAPH ?w {{ ?p <urn:pay> ?v ; <urn:when> ?n FILTER(?n >
+             \"2024-12-31T20:00:00-05:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime>) }} }}"
+        ),
+        limits: limits(4, &[]),
+        claims: vec![applies("ann") + &applies("bob"), paid],
+    });
     // The plan of a list with one group has two.
     out.push(Case {
         query: format!("SELECT ?g (SUM(?v) AS ?t) WHERE {{ {once} {grouped} }} GROUP BY ?g"),
@@ -846,6 +864,41 @@ fn a_plan_without_the_source_of_the_query_is_refused() {
     for (query, plan) in [(&query, &bare), (&spaced, &plan)] {
         let refused = statement(query, &limits, plan, 1).unwrap_err();
         assert_eq!(refused.0, "the plan is not the plan of this query");
+    }
+}
+
+#[test]
+fn new_plans_cannot_become_input_statements() {
+    for (pattern, reason) in [
+        (
+            format!("{{ SELECT DISTINCT ?p ?v WHERE {{ {PAY} }} }} {APPLIES}"),
+            "distinct facts",
+        ),
+        (format!("{PAY} MINUS {{ {APPLIES} }}"), "absent weights"),
+        (
+            format!("{PAY} FILTER NOT EXISTS {{ {APPLIES} }}"),
+            "absent weights",
+        ),
+        (
+            format!("{PAY} FILTER EXISTS {{ {APPLIES} }}"),
+            "top-level FILTER",
+        ),
+        (
+            format!("{PAY} {APPLIES} FILTER(?v > 1)"),
+            "top-level FILTER",
+        ),
+    ] {
+        let text = format!("SELECT (SUM(?v) AS ?t) WHERE {{ {pattern} }}");
+        let query = SumQuery::parse(&text).unwrap();
+        for facts in [vec![4, 0, 0, 0], vec![4; 4]] {
+            let mut limits = limits(4, &[]);
+            limits.fact_rows = facts;
+            let plan = query.plan(&limits, [9; 32]).unwrap();
+            for holder in [0, 1] {
+                let err = statement(&query, &limits, &plan, holder).unwrap_err();
+                assert_eq!(err.0, format!("the input proof does not cover {reason}"));
+            }
+        }
     }
 }
 

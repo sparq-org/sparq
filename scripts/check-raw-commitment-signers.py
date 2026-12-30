@@ -22,6 +22,7 @@ RAW = {
     "sign_commitment", "sign_commitment_with_salt",
     "sign_commitment_with_status", "sign_commitment_with_holder",
 }
+RAW_NAME = re.compile("|".join(sorted(RAW)))
 RAW_QUOTE = re.compile(r'(?:[bc])?r(\#*)"')
 
 # Path relative to crates/, signer, argument tokens, expected occurrences, reason.
@@ -173,9 +174,17 @@ def audit(root: Path) -> list[str]:
     crates = root / "crates"
     scans = {}
     test_files = set()
-    for path in rust_files(crates):
+    # Every file is read. Tokenizing is the slow part, and only two kinds of file can change
+    # the result: one that spells a signer name, and one that can declare such a file as a
+    # test-only module (`x.rs` from its own directory, `x/mod.rs` from the directory above).
+    sources = {path: path.read_text(encoding="utf-8") for path in rust_files(crates)}
+    naming = {path for path, source in sources.items() if RAW_NAME.search(source)}
+    declaring = {d for path in naming for d in (path.parent, path.parent.parent)}
+    for path, source in sources.items():
+        if path not in naming and path.parent not in declaring:
+            continue
         try:
-            scanned = scan(path.read_text(encoding="utf-8"))
+            scanned = scan(source)
         except ValueError as exc:
             raise ValueError(f"{path.relative_to(root)}: {exc}") from exc
         for module in scanned.test_modules:

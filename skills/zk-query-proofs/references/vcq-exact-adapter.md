@@ -40,7 +40,7 @@ cargo test --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evalua
 - Descriptor: `urn:sparq:vcq:method:risc0-exact` version 3, parameter set
   `urn:sparq:vcq:params:risc0-exact:v3-default-policy` with `parameter_digest()`,
   `ZkvmGuest { artifact_digest: pin.sha256, image_id }` (each image-id word little-endian), backend
-  `urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct`.
+  `urn:sparq:vcq:backend:risc0-zkvm:3.2.0:succinct`.
 - Six whole tuples: `SelectBag`, `AskBoolean`, `GraphRdfc10` (CONSTRUCT only), each under
   `VerifierAgreedAnchor` and `HolderDeclared`; `ExactBounded`; profile
   `urn:sparq:vcq:dialect:sparq-sparql11-graph-results:v3` / `urn:sparq:vcq:fragment:v3-static-admission`;
@@ -96,7 +96,8 @@ which must be rejected without touching the store.
 
 <!-- Records an independently certified run; this page re-executed nothing. -->
 The genuine-receipt tests below were run once and independently certified at source
-`872c219ca18c6cc978d2f5c705f020e8c69748a6`. The record:
+`872c219ca18c6cc978d2f5c705f020e8c69748a6`. This run used SDK 3.0.6. Its receipts do not verify
+with the current SDK 3.2.0. The record:
 
 - Seven genuine receipts, each `InnerReceipt::Succinct` with `ExitCode::Halted(0)`.
 - Six were protocol-accepted: SELECT bag, ASK and CONSTRUCT, each under holder-declared and

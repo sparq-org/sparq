@@ -28,7 +28,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 BENCH_YML = REPO_ROOT / ".github/workflows/bench.yml"
 REAL_GIT = shutil.which("git")
 ASSETS = ("index.html", "dashboard.js", "dashboard.css", "metric-labels.json",
-          "competitors.json", "vendor/Chart.min.js")
+          "vendor/Chart.min.js")
+LOADER = "scripts/lib/bench_registry.py"
+SHARED = {"schema_version": 1, "gathered_at_utc": "", "gathered_by": "", "engines": [],
+          "oxigraph_compare_note": ""}
 
 # This wrapper alters only the fixture's on-disk repository, then runs real Git.
 # Failed-transport cases deliberately provide no porcelain non-fast-forward record.
@@ -129,6 +132,14 @@ class TestBenchDashboardPublish(unittest.TestCase):
             f = self.src / name
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text('source: ' + name + '\n')
+        loader = self.workspace / LOADER
+        loader.parent.mkdir(parents=True)
+        shutil.copyfile(REPO_ROOT / LOADER, loader)
+        data = self.src / 'competitors.d'
+        data.mkdir()
+        (data / 'shared.json').write_text(json.dumps(SHARED))
+        (data / 'one.json').write_text('{"suite": "one", "values": {"one_a": {"x": 1}}}')
+        (data / 'two.same-box.json').write_text('{"suite": "two", "rows": []}')
         bindir = self.root / 'bin'
         bindir.mkdir()
         wrapper = bindir / 'git'
@@ -162,6 +173,9 @@ class TestBenchDashboardPublish(unittest.TestCase):
         for name in ASSETS:
             self.assertEqual(self.remote('dev/bench/' + name), 'source: ' + name)
         self.assertEqual(self.remote('index.html'), 'source: root-redirect.html')
+        self.assertEqual(json.loads(self.remote('dev/bench/competitors.json')), {
+            **SHARED, "values": {"one_a": {"x": 1}},
+            "same_box_comparisons": [{"suite": "two", "rows": []}], "references": []})
 
     def test_first_push_publishes_only_dashboard_assets(self):
         r = self.run_step()
@@ -170,6 +184,13 @@ class TestBenchDashboardPublish(unittest.TestCase):
         self.assert_assets()
         self.assertEqual(self.remote('data.js'), 'initial')
         self.assertEqual(self.remote('unrelated.txt'), 'initial')
+
+    def test_broken_comparison_data_publishes_nothing(self):
+        (self.src / 'competitors.d/one.json').write_text('{"suite": "other"}')
+        r = self.run_step()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('one.json', r.stderr)
+        self.assertFalse(self.events.exists())
 
     def test_concurrent_history_advance_recovers_without_lost_data(self):
         r = self.run_step(collisions=1)

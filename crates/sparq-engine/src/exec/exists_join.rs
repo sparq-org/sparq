@@ -62,6 +62,7 @@ pub(super) fn try_filter(
         // than an evaluation per solution would.
         || budget::working_set_limited()
         || budget::evaluation_capacity_active()
+        || budget::canonical_answers()
         || !all_expr(expr, &mut Repeatable)
     {
         return Ok(false);
@@ -447,6 +448,7 @@ fn pair(
         return Ok(None);
     }
     let layout = Bindings::unsorted(vars, Vec::new());
+    let cost = budget::rows_for_expressions(conditions.iter().copied());
     let conditions: Vec<CompiledExpr> = conditions
         .iter()
         .map(|e| compile_expr(e, &layout, local))
@@ -482,9 +484,11 @@ fn pair(
 
     // The cause goes back to the thread that owns the limits.
     type Stop = (Option<crate::BudgetExceeded>, String);
+    const PAIRS_PER_CHECK: usize = 1024;
     let limits = budget::snapshot();
     let test = |rows: &[Row]| -> Result<Vec<bool>, Stop> {
-        let pairs = std::cell::Cell::new(0usize);
+        // The first pair looks at the limits.
+        let pairs = std::cell::Cell::new(PAIRS_PER_CHECK);
         let poll = || -> Result<(), Stop> {
             #[cfg(test)]
             {
@@ -495,8 +499,12 @@ fn pair(
                     }
                 });
             }
-            let done = pairs.replace(pairs.get() + 1);
-            match done.is_multiple_of(1024).then(|| limits.why(0)).flatten() {
+            if pairs.get() < PAIRS_PER_CHECK {
+                pairs.set(pairs.get() + cost);
+                return Ok(());
+            }
+            pairs.set(cost);
+            match limits.why(0) {
                 Some(why) => Err((Some(why), format!("query budget exceeded ({why})"))),
                 None => Ok(()),
             }

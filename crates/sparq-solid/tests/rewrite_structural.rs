@@ -10,7 +10,8 @@
 //! not vacuous line-touchers.
 
 use oxrdf::NamedNode;
-use sparq_solid::{rewrite_for, wrap_for_view};
+use sparq_solid::{rewrite_for, wrap_for_view, wrap_for_view_opt_in, UNION_DEFAULT_GRAPH_IRI};
+use std::fmt::Write;
 
 const G: &str = "https://pod.ex/notes/n1.ttl";
 
@@ -249,19 +250,102 @@ fn rewrite_for_drops_default_graph_clause() {
     assert_reparses(&out);
 }
 
-/// The graph-variable prefix lengthens until it cannot collide with ANY user variable —
-/// including the lengthened `?__sgx…` forms.
+// The explicit opt-in API interprets the IRI even on a legacy PodStore build.
+fn union_query(names: impl IntoIterator<Item = usize>, body: &str) -> String {
+    let mut q = format!("ASK FROM <{UNION_DEFAULT_GRAPH_IRI}>");
+    for i in names {
+        write!(q, " FROM NAMED <urn:g{i}>").unwrap();
+    }
+    write!(q, " WHERE {{ {body} }}").unwrap();
+    q
+}
+
 #[test]
-fn prefix_lengthens_past_nested_collisions() {
-    // user already uses ?__sg AND ?__sgx — the prefix must grow to ?__sgxx
-    let q = "SELECT ?__sg ?__sgx WHERE { ?__sg <urn:p> ?__sgx . ?a <urn:q> ?b }";
+fn union_filters_keep_first_occurrences_and_allow_exactly_65536_entries() {
+    let q = union_query([2, 1, 2, 0, 1], "GRAPH ?g {}");
+    let out = wrap_for_view_opt_in(&q).unwrap();
+    assert!(out.contains("IN (<urn:g2>, <urn:g1>, <urn:g0>)"), "{out}");
+
+    let q = union_query((0..2048).chain([0, 1]), &"GRAPH ?g {} ".repeat(32));
+    let out = wrap_for_view_opt_in(&q).unwrap();
+    assert_eq!(out.matches("<urn:g").count(), 65_536);
+}
+
+#[test]
+fn union_rejects_one_entry_above_the_limit() {
+    let q = union_query([0], &"GRAPH ?g {} ".repeat(65_537));
+    assert_eq!(
+        wrap_for_view_opt_in(&q).err().as_deref(),
+        Some("FROM NAMED expansion exceeds limit of 65536 names or 4194304 bytes (distinct names=1, bytes=6, variable GRAPH patterns=65537)")
+    );
+}
+
+#[test]
+fn union_counts_graph_patterns_in_exists_and_subqueries() {
+    let q = union_query(
+        0..32_769,
+        "{ SELECT ?g WHERE { GRAPH ?g {} } } FILTER EXISTS { GRAPH ?h {} }",
+    );
+    let error = wrap_for_view_opt_in(&q).unwrap_err();
+    assert!(error.contains("distinct names=32769"), "{error}");
+    assert!(error.ends_with("variable GRAPH patterns=2)"), "{error}");
+}
+
+#[test]
+fn union_limits_the_bytes_of_long_names_too() {
+    let query = |length: usize, patterns: usize| {
+        let name = format!("urn:{}", "x".repeat(length - 4));
+        let body = "GRAPH ?g {} ".repeat(patterns);
+        format!("ASK FROM <{UNION_DEFAULT_GRAPH_IRI}> FROM NAMED <{name}> {{ {body} }}")
+    };
+    assert!(wrap_for_view_opt_in(&query(1 << 20, 4)).is_ok());
+    let error = wrap_for_view_opt_in(&query((1 << 20) + 1, 4)).unwrap_err();
+    assert!(error.contains("bytes=1048577"), "{error}");
+    // One pattern copies the list once.
+    assert!(wrap_for_view_opt_in(&query(5 << 20, 1)).is_ok());
+}
+
+#[test]
+fn union_allows_one_variable_graph_with_more_than_65536_names() {
+    let q = union_query(0..65_537, "GRAPH ?g {}");
+    let out = wrap_for_view_opt_in(&q).unwrap();
+    assert_eq!(out.matches("<urn:g").count(), 65_537);
+}
+
+#[test]
+fn union_fixed_graphs_do_not_copy_the_list() {
+    let q = union_query(
+        0..2048,
+        &"GRAPH <urn:g1> {} GRAPH <urn:other> {} ".repeat(64),
+    );
+    let out = wrap_for_view_opt_in(&q).unwrap();
+    assert!(out.len() < q.len());
+    assert_eq!(out.matches("FILTER(").count(), 64);
+    assert_eq!(out.matches("false").count(), 64);
+    assert_reparses(&out);
+}
+
+#[test]
+fn reserved_name_alone_restricts_no_graph_pattern() {
+    for from in [String::new(), format!("FROM <{UNION_DEFAULT_GRAPH_IRI}>")] {
+        let q = format!("ASK {from} FROM NAMED <{UNION_DEFAULT_GRAPH_IRI}> {{ GRAPH ?g {{ ?s ?p ?o }} }}");
+        let out = wrap_for_view_opt_in(&q).unwrap();
+        assert!(!out.contains("FROM") && !out.contains("FILTER"), "{out}");
+        assert_reparses(&out);
+    }
+}
+
+/// The graph-variable prefix gets a number that no variable of the user has.
+#[test]
+fn prefix_is_numbered_past_collisions() {
+    // The user's variables hold the plain prefix and the first numbered one.
+    let q = "SELECT ?__sg ?__sg0_0 WHERE { ?__sg <urn:p> ?__sg0_0 . ?a <urn:q> ?b }";
     let out = wrap_for_view(q).unwrap();
     assert!(
-        out.contains("GRAPH ?__sgxx"),
-        "prefix grew past collisions: {out}"
+        out.contains("GRAPH ?__sg1_0 ") && out.contains("GRAPH ?__sg1_1 "),
+        "{out}"
     );
-    assert!(!out.contains("GRAPH ?__sg0"), "{out}");
-    assert!(!out.contains("GRAPH ?__sgx0"), "{out}");
+    assert_eq!(out.matches("GRAPH ").count(), 2, "{out}");
     assert_reparses(&out);
 }
 

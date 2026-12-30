@@ -1,0 +1,12 @@
+[[benchmark]]
+id          = "rsp-throughput"
+name        = "sparq-rsp continuous-query throughput"
+category    = "query"
+measures    = "triples/s + windows/s pushing synthetic sensor readings through a registered continuous query, per EvalMode"
+invoke      = "cargo run --release -p sparq-rsp --example throughput"
+source      = "crates/sparq-rsp/examples/throughput.rs"
+dataset     = "synthetic sensor readings generated in-example"
+quiet_box_sensitive = true
+pinning     = "in-example generator"
+records_to  = "stdout; sparq-rsp README"
+status      = "ok"

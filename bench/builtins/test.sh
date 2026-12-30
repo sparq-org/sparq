@@ -110,7 +110,7 @@ wait "$first_pid"
 wait "$second_pid"
 grep -q 'NON-CANONICAL' "$TMP/concurrent-a.out"
 grep -q 'NON-CANONICAL' "$TMP/concurrent-b.out"
-if find "$TMP/cache-concurrent" -maxdepth 1 -name 'results.*.tsv' -print -quit | grep -q .; then
+if find "$TMP/cache-concurrent" -maxdepth 1 -name 'results.*.tsv' -print -quit | grep . >/dev/null; then
   echo "ERROR: concurrent runners left a raw result file behind" >&2
   exit 1
 fi

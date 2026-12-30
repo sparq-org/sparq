@@ -1,5 +1,8 @@
 use super::*;
+use computed_strings::Positions;
+use rustc_hash::FxBuildHasher;
 use std::borrow::Cow;
+use std::hash::BuildHasher;
 
 // ---- Aggregation --------------------------------------------------------------
 
@@ -12,24 +15,33 @@ use std::borrow::Cow;
 /// serial first-seen order, so output stays byte-identical.
 /// `key_cols[i]` is the bindings column for the i-th GROUP BY variable, or `None` when that
 /// variable is never bound (no column) — its key id is then `NO_ID` (unbound) for every row.
-pub(super) fn build_groups(b: &Bindings, key_cols: &[Option<usize>]) -> (Vec<Key>, Vec<Vec<usize>>) {
+pub(super) fn build_groups(b: &Bindings, key_cols: &[Option<usize>]) -> Result<(Vec<Key>, Vec<Vec<usize>>), String> {
+    let cost = budget::rows_for(key_cols.len());
     #[cfg(feature = "parallel")]
     if b.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
         use std::hash::{Hash, Hasher};
         const P: usize = 64;
+        let limits = budget::snapshot();
+        let rows_per_check = (4096 / cost).max(1);
+        let stopped = |cause| budget::worker_failed(crate::QueryFailure::Budget(cause));
         // Pass 1 (parallel): partition tag per row.
         let parts: Vec<u8> = b
             .rows
             .par_iter()
-            .map(|row| {
+            .enumerate()
+            .map(|(ri, row)| {
+                if ri % rows_per_check == 0 {
+                    limits.worker_check(0)?;
+                }
                 let mut h = rustc_hash::FxHasher::default();
                 for &c in key_cols {
                     c.map(|i| row[i]).unwrap_or(NO_ID).hash(&mut h);
                 }
-                (h.finish() % P as u64) as u8
+                Ok((h.finish() % P as u64) as u8)
             })
-            .collect();
+            .collect::<Result<_, _>>()
+            .map_err(stopped)?;
         // Pass 2 (parallel over partitions): private per-partition group builds. Each partition
         // scans the cheap tag vector and only constructs keys for its own rows.
         let per: Vec<Vec<(Key, usize, Vec<usize>)>> = (0..P)
@@ -38,6 +50,9 @@ pub(super) fn build_groups(b: &Bindings, key_cols: &[Option<usize>]) -> (Vec<Key
                 let mut idx: FxHashMap<Key, usize> = FxHashMap::default();
                 let mut out: Vec<(Key, usize, Vec<usize>)> = Vec::new(); // (key, min_ri, members)
                 for (ri, row) in b.rows.iter().enumerate() {
+                    if ri % rows_per_check == 0 {
+                        limits.worker_check(0)?;
+                    }
                     if parts[ri] as usize != p {
                         continue;
                     }
@@ -50,18 +65,20 @@ pub(super) fn build_groups(b: &Bindings, key_cols: &[Option<usize>]) -> (Vec<Key
                         }
                     }
                 }
-                out
+                Ok(out)
             })
-            .collect();
+            .collect::<Result<_, _>>()
+            .map_err(stopped)?;
         // Pass 3: merge + re-impose the global first-seen order via min row index.
         let mut all: Vec<(Key, usize, Vec<usize>)> = per.into_iter().flatten().collect();
         all.par_sort_unstable_by_key(|&(_, min_ri, _)| min_ri);
-        return all.into_iter().map(|(k, _, m)| (k, m)).unzip();
+        return Ok(all.into_iter().map(|(k, _, m)| (k, m)).unzip());
     }
     let mut idx: FxHashMap<Key, usize> = FxHashMap::default();
     let mut order: Vec<Key> = Vec::new();
     let mut members: Vec<Vec<usize>> = Vec::new();
     for (ri, row) in b.rows.iter().enumerate() {
+        budget::check_rows(cost)?;
         let key: Key = key_cols.iter().map(|&c| c.map(|i| row[i]).unwrap_or(NO_ID)).collect();
         match idx.get(&key) {
             Some(&i) => members[i].push(ri),
@@ -72,7 +89,7 @@ pub(super) fn build_groups(b: &Bindings, key_cols: &[Option<usize>]) -> (Vec<Key
             }
         }
     }
-    (order, members)
+    Ok((order, members))
 }
 
 pub(super) fn group_aggregate(
@@ -107,7 +124,7 @@ pub(super) fn group_aggregate_general(
     let key_cols: Vec<Option<usize>> = group_vars.iter().map(|v| b.col(v)).collect();
 
     // Group rows by the group-key id tuple, preserving first-seen order (parallel ≥ threshold).
-    let (mut order, mut members) = build_groups(&b, &key_cols);
+    let (mut order, mut members) = build_groups(&b, &key_cols)?;
     // Whole-dataset aggregate with no GROUP BY: one (empty) group, even if input is empty.
     if group_vars.is_empty() && order.is_empty() {
         order.push(Key::new());
@@ -134,6 +151,7 @@ pub(super) fn group_aggregate_general(
     // Interning needs `&mut LocalVocab` and so stays SERIAL and in order, making the ids
     // byte-identical regardless of how evaluation is scheduled.
     let mut rows: Vec<Row> = Vec::with_capacity(order.len());
+    let cost = budget::rows_for(group_vars.len());
 
     // roborev 1429 (Med): bound peak memory. The previous implementation
     // materialised the aggregate `Value`s (and then their resolved ids) for EVERY group at
@@ -149,23 +167,27 @@ pub(super) fn group_aggregate_general(
     #[cfg(feature = "parallel")]
     if parallel_eval {
         use rayon::prelude::*;
-        // Process `members`/`order` in PAR_THRESHOLD-sized batches: evaluate + read-only
+        // Process `members`/`order` in batches of about PAR_THRESHOLD aggregates: evaluate + read-only
         // resolve each batch in parallel, then serially intern only that batch's genuinely
         // new terms and emit its rows. Peak `Value` footprint is one batch, not all groups.
-        for (key_chunk, member_chunk) in order.chunks(PAR_THRESHOLD).zip(members.chunks(PAR_THRESHOLD)) {
+        let batch = (PAR_THRESHOLD / aggregates.len().max(1)).max(1024);
+        for (key_chunk, member_chunk) in order.chunks(batch).zip(members.chunks(batch)) {
             let lv: &LocalVocab = local; // immutable reborrow for the read-only parallel phase
             let bref = &b;
+            let held = lv.strings.mark();
             let state = WorkerState::capture();
             let resolved = member_chunk
                 .par_iter()
                 .map_init(|| state.enter(), |_, members| {
+                    budget::check_rows(cost)?;
                     aggregates
                         .iter()
-                        .map(|(_, agg)| eval_aggregate(graph, lv, bref, members, agg).map(|v| value_to_id_readonly(graph, lv, &v)))
+                        .map(|(_, agg)| resolve_held(graph, lv, &eval_aggregate(graph, lv, bref, members, agg)?))
                         .collect::<Result<Vec<_>, String>>()
                 })
                 .collect::<Result<Vec<_>, String>>();
             let resolved: Vec<Vec<Result<Id, Term>>> = state.finish(resolved)?;
+            local.strings.reset(held);
             for (key, res) in key_chunk.iter().zip(resolved) {
                 let mut row = Row::from_slice(key);
                 for r in res {
@@ -176,6 +198,7 @@ pub(super) fn group_aggregate_general(
                 }
                 rows.push(row);
             }
+            local.strings.check_held()?;
         }
     }
 
@@ -183,10 +206,12 @@ pub(super) fn group_aggregate_general(
         // Sequential STREAMING path: eval + intern + push per group, dropping each group's
         // `Value`s before moving to the next, so peak memory is a single group's aggregates.
         for (key, members) in order.iter().zip(&members) {
+            budget::check_rows(cost)?;
             let mut row = Row::from_slice(key);
             for (_, agg) in aggregates {
                 let v = eval_aggregate(graph, local, &b, members, agg)?;
                 let id = value_to_id(graph, local, &v);
+                local.strings.check_held()?;
                 row.push(id);
             }
             rows.push(row);
@@ -248,6 +273,9 @@ pub(super) fn group_multiplicities(b: &Bindings, members: &[usize], expr: &Expre
     let mut indices = FxHashMap::default();
     let mut counts: Vec<(usize, u64)> = Vec::new();
     for &ri in members {
+        if budget::stop_after(1) {
+            break;
+        }
         let index = indices
             .entry(solution_key(&b.rows[ri], columns.as_deref()))
             .or_insert(counts.len());
@@ -304,7 +332,7 @@ pub(super) fn eval_aggregate(graph: &Graph, local: &LocalVocab, b: &Bindings, me
                 let mut seen = WorkSet::new();
                 members
                     .iter()
-                    .filter(|&&ri| seen.insert(solution_key(&b.rows[ri], columns.as_deref())))
+                    .filter(|&&ri| !budget::stop_after(1) && seen.insert(solution_key(&b.rows[ri], columns.as_deref())))
                     .count()
             } else {
                 members.len()
@@ -337,52 +365,108 @@ pub(super) fn eval_aggregate(graph: &Graph, local: &LocalVocab, b: &Bindings, me
             // matching SPARQL "aggregate over the bound values": SUM/AVG over an OPTIONAL column
             // must still sum the rows that do have a value, not collapse to unbound. Only a
             // genuine expression ERROR (`Value::Error`, e.g. a type error inside `expr`) is fatal
-            // for SUM/AVG. A BOUND but non-numeric member is pushed into `vals` and turns SUM/AVG
+            // for SUM/AVG/GROUP_CONCAT. A BOUND but non-numeric member is pushed into `vals` and turns SUM/AVG
             // into a type error downstream (`as_numeric` -> None), per agg-err-01.
             let mut vals: Vec<Value> = Vec::with_capacity(members.len());
             let mut errored = false;
+            // Stop collecting before the kept members, or the GROUP_CONCAT result they
+            // make up, outgrow the bounds on computed strings.
+            let held = local.strings.scoped();
+            let column = match expr {
+                Expression::Variable(v) => Some(b.col(v)),
+                _ => None,
+            };
+            let separator = match name {
+                AggregateFunction::GroupConcat { separator } => Some(separator.as_deref().unwrap_or(" ")),
+                _ => None,
+            };
+            let mut concat_len: Option<usize> = None;
+            // GROUP_CONCAT has no answer once one member has failed or has no string form, so
+            // no text needs to fit then.
+            let mut no_form = false;
+            // DISTINCT compares RDF terms, including datatype and original spelling. A computed
+            // number or Boolean can denote the very same term as a scan. A repeated term is
+            // found among the kept ones, so no copy of them is held.
+            let mut terms = Positions::default();
+            let mut keep = |vals: &mut Vec<Value>, ri: usize, v: Value, errored: bool| -> Result<(), String> {
+                if *distinct {
+                    let short;
+                    let term = match &v {
+                        Value::Term(t) => Some(t),
+                        _ => {
+                            short = value_as_term(&v);
+                            short.as_ref()
+                        }
+                    };
+                    let new = terms.insert(FxBuildHasher.hash_one(term), |i| match &vals[i] {
+                        Value::Term(kept) => Some(kept) == term,
+                        kept => value_as_term(kept).as_ref() == term,
+                    });
+                    if !new {
+                        return Ok(());
+                    }
+                }
+                if let Some(separator) = separator.filter(|_| !errored && !no_form) {
+                    match value_text(&v).filter(|_| !matches!(v, Value::Term(Term::BlankNode(_)))) {
+                        Some(piece) => {
+                            let len = concat_len.map_or(0, |n| n.saturating_add(separator.len()));
+                            let len = len.saturating_add(piece.len());
+                            local.strings.check_len(len)?;
+                            concat_len = Some(len);
+                        }
+                        None => no_form = true,
+                    }
+                }
+                match column {
+                    Some(column) => held.add_id(column.map_or(NO_ID, |c| b.rows[ri][c]))?,
+                    None => held.add_value(&v)?,
+                }
+                vals.push(v);
+                Ok(())
+            };
             // (sq-v411r, §B2) Only build the multiplicity table when the argument
             // actually calls `MULTIPLICITY()` — the overwhelmingly common aggregate pays
             // nothing (no table, no thread-local write) and folds the full bag below. When
             // present, fold the DISTINCT solutions instead, each weighted by its bag
             // cardinality via the thread-local, per the Set-Function algebra (see
             // `group_multiplicities`).
+            let cost = budget::rows_for_expressions([expr]);
             match group_multiplicities(b, members, expr) {
                 None => {
                     for &ri in members {
+                        budget::check_rows(cost)?;
                         let _row = RowIndex::enter(ri);
                         let v = eval_expr(graph, local, b, &b.rows[ri], expr)?;
                         match v {
                             Value::Unbound => {}             // skip: aggregate ignores unbound rows
-                            Value::Error => errored = true,  // fatal for SUM/AVG (-> unbound aggregate)
-                            _ => vals.push(v),
+                            Value::Error => errored = true,
+                            _ => keep(&mut vals, ri, v, errored)?,
                         }
                     }
                 }
                 Some(distinct) => {
                     for (ri, card) in distinct {
+                        budget::check_rows(cost)?;
                         let _mg = multiplicity::set(card);
                         let _row = RowIndex::enter(ri);
                         let v = eval_expr(graph, local, b, &b.rows[ri], expr)?;
                         match v {
                             Value::Unbound => {}
                             Value::Error => errored = true,
-                            _ => vals.push(v),
+                            _ => keep(&mut vals, ri, v, errored)?,
                         }
                     }
                 }
-            }
-            if *distinct {
-                dedup_values(&mut vals);
             }
             match name {
                 AggregateFunction::Count => Ok(Value::Num(Num::Int(vals.len() as i64))),
                 // SUM/AVG with operand-type promotion: int+int stays integer, decimals
                 // stay decimal (exact), floats/doubles promote. Any non-numeric or
-                // errored member makes the whole aggregate a type error (-> unbound).
+                // errored member invalidates the sum. AVG returns integer zero
+                // when COUNT is zero, before inspecting the sum (SPARQL 18.5.1.4).
                 AggregateFunction::Sum => Ok(sum_values(&vals, errored).map(num_canonical_term).unwrap_or(Value::Error)),
                 AggregateFunction::Avg => {
-                    if vals.is_empty() && !errored {
+                    if vals.is_empty() {
                         return Ok(Value::Num(Num::Int(0))); // AVG({}) = 0 per SPARQL
                     }
                     Ok(sum_values(&vals, errored)
@@ -394,9 +478,20 @@ pub(super) fn eval_aggregate(graph: &Graph, local: &LocalVocab, b: &Bindings, me
                 // must not replace its lexical form or datatype with a new term.
                 AggregateFunction::Min => Ok(minmax_values(vals, Ordering::Less)),
                 AggregateFunction::Max => Ok(minmax_values(vals, Ordering::Greater)),
-                AggregateFunction::GroupConcat { separator } => {
-                    let sep = separator.clone().unwrap_or_else(|| " ".to_string());
-                    let joined = vals.iter().filter_map(value_str).collect::<Vec<_>>().join(&sep);
+                AggregateFunction::GroupConcat { .. } => {
+                    if errored || no_form {
+                        return Ok(Value::Error);
+                    }
+                    let mut joined = String::with_capacity(concat_len.unwrap_or(0));
+                    for (i, piece) in vals.iter().filter_map(value_text).enumerate() {
+                        if budget::stop_after(1) {
+                            break;
+                        }
+                        if i > 0 {
+                            joined.push_str(separator.unwrap_or(" "));
+                        }
+                        joined.push_str(&piece);
+                    }
                     Ok(Value::Term(Term::Literal(Literal::new_simple_literal(joined))))
                 }
                 AggregateFunction::Sample => Ok(vals.into_iter().next().unwrap_or(Value::Unbound)),
@@ -427,6 +522,7 @@ pub(super) fn eval_custom_aggregate(
         return Err(format!("unsupported SPARQL function: no custom aggregate registered for <{iri}>"));
     };
     let mut args: Vec<Option<Term>> = Vec::with_capacity(members.len());
+    let held = local.strings.scoped();
     // (sq-v411r) `MULTIPLICITY()` works inside a custom aggregate's argument too:
     // when it appears, fold the DISTINCT solutions weighted by each one's bag cardinality
     // (same algebra as the builtins); otherwise fold the full bag exactly as before.
@@ -435,7 +531,9 @@ pub(super) fn eval_custom_aggregate(
         None => members.iter().map(|&ri| (ri, None)).collect(),
         Some(distinct) => distinct.iter().map(|&(ri, card)| (ri, Some(card))).collect(),
     };
+    let cost = budget::rows_for_expressions([expr]);
     for (ri, card) in iter {
+        budget::check_rows(cost)?;
         let _mg = card.map(multiplicity::set);
         let _row = RowIndex::enter(ri);
         let v = eval_expr(graph, local, b, &b.rows[ri], expr)?;
@@ -445,14 +543,26 @@ pub(super) fn eval_custom_aggregate(
         if matches!(v, Value::Error) {
             return Ok(Value::Error);
         }
+        match expr {
+            Expression::Variable(v) => held.add_id(b.col(v).map_or(NO_ID, |c| b.rows[ri][c]))?,
+            _ => held.add_value(&v)?,
+        }
         args.push(value_as_term(&v));
     }
     if distinct {
-        let mut seen: FxHashSet<Option<Term>> = FxHashSet::default();
-        args.retain(|t| seen.insert(t.clone()));
+        let mut seen = FxHashSet::default();
+        let mut new = args
+            .iter()
+            .map(|t| !budget::stop_after(1) && seen.insert(t.as_ref()))
+            .collect::<Vec<_>>()
+            .into_iter();
+        args.retain(|_| new.next() == Some(true));
     }
     match f(&args) {
-        Ok(Some(t)) => Ok(Value::Term(t)),
+        Ok(Some(t)) => {
+            local.strings.check_len(computed_strings::term_bytes(&t))?;
+            Ok(Value::Term(t))
+        }
         Ok(None) => Ok(Value::Unbound),
         Err(_) => Ok(Value::Error), // expression error → unbound aggregate (builtin discipline)
     }
@@ -466,6 +576,9 @@ pub(super) fn sum_values(vals: &[Value], errored: bool) -> Option<Num> {
     }
     let mut acc = Num::Int(0);
     for v in vals {
+        if budget::stop_after(1) {
+            return None;
+        }
         acc = numeric_capacity::binop(acc, as_numeric(v)?, ArithOp::Add)?;
     }
     Some(acc)
@@ -491,9 +604,24 @@ pub(super) fn minmax_values(mut vals: Vec<Value>, keep: Ordering) -> Value {
     if vals.is_empty() {
         return Value::Unbound;
     }
+    if budget::canonical_answers() {
+        if budget::strict_numeric() {
+            for v in &vals {
+                let _ = as_numeric(v);
+            }
+        }
+        let terms = vals.into_iter().filter_map(canonical_sort_term);
+        let result = if keep == Ordering::Less {
+            terms.min_by(crate::canonical::minmax_order)
+        } else {
+            terms.max_by(crate::canonical::minmax_order)
+        };
+        return result.map_or(Value::Unbound, Value::Term);
+    }
     // MIN keeps the FIRST of equal members and MAX the LAST (`Iterator::min_by`/`max_by`).
     // Reading each member as a number also records a strict-budget capacity failure.
-    let nums: Vec<Option<Num>> = vals.iter().map(as_numeric).collect();
+    let nums: Vec<Option<Num>> =
+        vals.iter().map(|v| if budget::stop_after(1) { None } else { as_numeric(v) }).collect();
     let decs: Vec<_> = if budget::strict_numeric() {
         Vec::new()
     } else {
@@ -502,6 +630,9 @@ pub(super) fn minmax_values(mut vals: Vec<Value>, keep: Ordering) -> Value {
     let exact = |i: usize| decs.get(i).copied().flatten();
     let mut best = 0;
     for i in 1..vals.len() {
+        if budget::stop_after(1) {
+            break;
+        }
         let o = minmax_order(&vals[i], exact(i), &vals[best], exact(best));
         if if keep == Ordering::Less { o == Ordering::Less } else { o != Ordering::Less } {
             best = i;
@@ -523,7 +654,7 @@ pub(super) fn minmax_values(mut vals: Vec<Value>, keep: Ordering) -> Value {
 /// equal members (`Iterator::min_by`) and MAX the LAST (`Iterator::max_by`); DISTINCT
 /// drops later duplicate terms first (same term ⇔ same id for graph terms), which can
 /// change which of two equal-VALUED but distinct terms MAX returns, exactly as the
-/// general path's `dedup_values` does.
+/// general path does.
 pub(super) fn minmax_temporal(
     graph: &Graph,
     local: &LocalVocab,
@@ -533,11 +664,17 @@ pub(super) fn minmax_temporal(
     distinct: bool,
     is_min: bool,
 ) -> Option<Value> {
+    if budget::canonical_answers() {
+        return None;
+    }
     let Expression::Variable(v) = expr else { return None };
     let col = b.col(v)?;
     let mut seen: FxHashSet<Id> = FxHashSet::default();
     let mut best: Option<(ExactTemporal<'_>, Id)> = None;
     for &ri in members {
+        if budget::stop_after(1) {
+            return None; // the general path stops too
+        }
         let id = b.rows[ri][col];
         if id == NO_ID {
             continue; // unbound member: MIN/MAX skips it
@@ -608,11 +745,7 @@ pub(super) fn f32_promotion_may_tie(x: f64, y: f64) -> bool {
     a == b || key(a).abs_diff(key(b)) <= 1
 }
 
-pub(super) fn dedup_values(vals: &mut Vec<Value>) {
-    let mut seen = WorkSet::new();
-    vals.retain(|v| seen.insert(value_key(v)));
-}
-
+#[cfg(test)]
 pub(super) fn value_key(v: &Value) -> String {
     match v {
         Value::Term(t) => format!("T{t}"),

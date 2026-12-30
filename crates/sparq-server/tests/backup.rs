@@ -18,6 +18,9 @@ use sparq_core::Graph;
 use sparq_server::{router, AppState, ServerConfig};
 use tokio::net::TcpListener;
 
+#[path = "support/released.rs"]
+mod released;
+
 /// Boots the real server over `graph` on an ephemeral port; returns its base URL.
 async fn spawn_with(graph: Graph, config: ServerConfig) -> String {
     let app = router(AppState::with_config(graph, config));
@@ -603,6 +606,7 @@ async fn make_artifact(cl: &reqwest::Client) -> Vec<u8> {
 /// releases — modelling a clean process restart.
 struct Server {
     base: String,
+    persist_dir: Option<std::path::PathBuf>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -611,6 +615,7 @@ impl Server {
     async fn start(config: ServerConfig) -> Self {
         // Empty seed; an existing persist dir is opened (seed ignored), an empty one created.
         let graph = Graph::load_str("", "turtle").unwrap();
+        let persist_dir = config.persist_dir.clone();
         let state = AppState::try_with_config(graph, config).expect("durable open");
         let app = router(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -624,7 +629,7 @@ impl Server {
                 .await
                 .unwrap();
         });
-        Server { base: format!("http://{addr}"), shutdown: Some(tx), task: Some(task) }
+        Server { base: format!("http://{addr}"), persist_dir, shutdown: Some(tx), task: Some(task) }
     }
 
     async fn stop(mut self) {
@@ -633,6 +638,9 @@ impl Server {
         }
         if let Some(task) = self.task.take() {
             task.await.expect("server serve task panicked / failed");
+        }
+        if let Some(dir) = &self.persist_dir {
+            released::released(dir).await;
         }
     }
 }

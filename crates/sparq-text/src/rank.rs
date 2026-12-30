@@ -1,12 +1,11 @@
 //! Importance scores that order completion candidates (opt-in `rank` feature).
 
-use rustc_hash::FxHashMap;
 use sparq_algos::{pagerank, NodeGraph, PageRankConfig};
-use sparq_core::{dict::Id, Graph};
+use sparq_core::Graph;
 
 /// Scores by dictionary id, as [`CompletionIndex::complete`](crate::CompletionIndex::complete)
 /// takes them. A term without an entry scores zero.
-pub type Scores = FxHashMap<Id, f64>;
+pub type Scores = crate::CompletionScores;
 
 /// The PageRank of every IRI and blank node that is a subject or object in the default graph.
 ///

@@ -115,7 +115,7 @@ if try_launch 1 c7i.48xlarge 1 "$DEADMAN" "$SUBNET1"; then LAUNCHED=1
 else
   # spot capacity errors are AZ-specific — give the other default subnets one shot each
   LASTERR=$(tail -3 "$ERRLOG")
-  if echo "$LASTERR" | grep -qi 'InsufficientInstanceCapacity\|capacity-not-available\|Unsupported'; then
+  if grep -qi 'InsufficientInstanceCapacity\|capacity-not-available\|Unsupported' <<< "$LASTERR"; then
     for s in $SUBNETS; do
       [ "$s" = "$SUBNET1" ] && continue
       if try_launch "1-alt($s)" c7i.48xlarge 1 "$DEADMAN" "$s"; then LAUNCHED=1; break; fi

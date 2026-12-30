@@ -3,7 +3,7 @@ use super::*;
 use oxrdf::{Term, Triple, Variable};
 use spargebra::{
     Query, SparqlParser,
-    algebra::{Expression as E, GraphPattern as G},
+    algebra::{Expression as E, GraphPattern as G, OrderExpression},
     term::{NamedNodePattern, TermPattern, TriplePattern},
 };
 use sparq_proved_evaluator_model::authenticated_rdf as auth;
@@ -29,15 +29,33 @@ pub(crate) fn check(
     method: &Declaration,
     result: Option<&Answer>,
 ) -> Outcome<Vec<TriplePattern>> {
+    let exact =
+        method.iri == sparq_zk_exact::METHOD && method.suite == sparq_merkle_suite::columns::SUITE;
     // Original ASK also passed the carrier's positive algebra checks at
     // both endpoints. In particular, they exclude unary sign expressions.
     let profile = zkrdf::extended_profile(method);
     let extended = profile.is_some();
-    if extended && req.max_result_size == 0 {
-        return Err(Rejection::ResultSize);
-    }
-    let query = if let Some(profile) = profile {
+    if exact {
+        // The shared rules come first, so a refused query is not a size error.
+        auth::check_query(&req.query).map_err(|_| Rejection::UnsupportedQuery)?;
+        let plan = sparq_zk_exact::Plan::bounded(&req.query, 1, req.max_result_size).map_err(
+            |e| match e {
+                sparq_zk_exact::Error::Capacity => Rejection::Capacity,
+                _ => Rejection::UnsupportedQuery,
+            },
+        )?;
+        if method.parameters.get("dataConditions") != exact::parameter(plan.conditions()).as_ref() {
+            return Err(Rejection::NeededConditions(
+                sparq_zk_exact::ConditionSet::new(plan.conditions()),
+            ));
+        }
+    } else if let Some(profile) = profile {
+        if req.max_result_size == 0 {
+            return Err(Rejection::ResultSize);
+        }
         zkrdf::admit(profile, &req.query)?;
+    }
+    let query = if exact || extended {
         algebra(&req.query)?
     } else {
         parse(&req.query)?
@@ -54,11 +72,23 @@ pub(crate) fn check(
         }
     } else {
         let pattern = admitted_pattern(method, &query)?;
-        collect(pattern, method, &mut patterns)?;
+        if matches!(query, Query::Select { .. }) && !projected_order(pattern) {
+            return Err(Rejection::UnsupportedQuery);
+        }
+        if !exact {
+            collect(pattern, method, &mut patterns)?;
+        }
         pattern
     };
     if let Some(answer) = result {
         match (&query, answer) {
+            (Query::Construct { .. }, Answer::Construct { nquads }) if exact => {
+                let g = sparq_zk_exact::Construct::from_nquads(nquads)
+                    .map_err(|_| Rejection::ResultForm)?;
+                if g.len() > req.max_result_size as usize {
+                    return Err(Rejection::ResultSize);
+                }
+            }
             (Query::Ask { .. }, Answer::Ask(value)) => {
                 if method.result_kind == ResultKind::Contained && !value {
                     return Err(Rejection::RequiresCompleteDataset);
@@ -81,17 +111,36 @@ pub(crate) fn check(
                 {
                     return Err(Rejection::ResultForm);
                 }
-                let pattern = match pattern {
-                    G::Slice {
-                        inner,
-                        length: Some(n),
-                        ..
-                    } if extended && *n == rows.len() => inner.as_ref(),
-                    other => other,
-                };
+                // Authenticated matches fill the limit or refuse.
+                if extended
+                    && matches!(pattern, G::Slice { length, .. } if *length != Some(rows.len()))
+                {
+                    return Err(Rejection::ResultForm);
+                }
+                // The circuit numbers blanks before its public sort. The ordered
+                // and typed matches keep the row sequence of their proofs.
+                let own_form = [
+                    sparq_zk_query::request::METHOD,
+                    sparq_zkrdf::matches_iri(),
+                    sparq_zkrdf::typed_matches_iri(),
+                ];
+                if !own_form.contains(&method.iri) {
+                    // The exact method declares its own ORDER BY sequence.
+                    let check = if exact {
+                        auth::check_select_with_method_order
+                    } else {
+                        auth::check_select
+                    };
+                    check(&query, variables, rows).map_err(|_| Rejection::ResultForm)?;
+                    return Ok(patterns);
+                }
                 let inner = match pattern {
-                    G::Distinct { inner } => inner.as_ref(),
+                    G::Slice { inner, .. } if extended => inner.as_ref(),
                     _ => pattern,
+                };
+                let inner = match inner {
+                    G::Distinct { inner } => inner.as_ref(),
+                    _ => inner,
                 };
                 let G::Project {
                     variables: expected,
@@ -106,9 +155,9 @@ pub(crate) fn check(
                     .eq(variables.iter().map(String::as_str))
                     || rows.iter().any(|row| {
                         row.len() != variables.len()
-                            || row.iter().flatten().any(|s| match s.parse::<Term>() {
-                                Ok(Term::Triple(_)) | Err(_) => true,
-                                Ok(t) => t.to_string() != *s,
+                            || row.iter().flatten().any(|s| {
+                                s.trim_start().starts_with("<<")
+                                    || !s.parse::<Term>().is_ok_and(|t| t.to_string() == *s)
                             })
                     })
                 {
@@ -119,6 +168,27 @@ pub(crate) fn check(
         }
     }
     Ok(patterns)
+}
+
+// An outermost DISTINCT or REDUCED can order only by its result variables.
+// Any other key could give the copies of one row different positions.
+fn projected_order(mut pattern: &G) -> bool {
+    while let G::Slice { inner, .. } = pattern {
+        pattern = inner;
+    }
+    let (G::Distinct { inner } | G::Reduced { inner }) = pattern else {
+        return true;
+    };
+    let G::Project { inner, variables } = inner.as_ref() else {
+        return true;
+    };
+    let G::OrderBy { expression, .. } = inner.as_ref() else {
+        return true;
+    };
+    expression.iter().all(|key| {
+        let (OrderExpression::Asc(key) | OrderExpression::Desc(key)) = key;
+        matches!(key, E::Variable(v) if variables.contains(v))
+    })
 }
 
 fn admitted_pattern<'a>(method: &Declaration, query: &'a Query) -> Outcome<&'a G> {
@@ -134,6 +204,11 @@ fn admitted_pattern<'a>(method: &Declaration, query: &'a Query) -> Outcome<&'a G
         }
         (true, ResultKind::Contained, Query::Select { .. }) => {
             return Err(Rejection::RequiresCompleteDataset);
+        }
+        (false, ResultKind::Exact, Query::Construct { pattern, .. })
+            if method.iri == sparq_zk_exact::METHOD =>
+        {
+            pattern
         }
         (false, ResultKind::Exact, Query::Ask { pattern, .. } | Query::Select { pattern, .. }) => {
             pattern
@@ -159,9 +234,6 @@ fn collect(g: &G, method: &Declaration, out: &mut Vec<TriplePattern>) -> Outcome
             return Err(Rejection::UnsupportedQuery);
         }
         G::Project { .. } | G::Distinct { .. } if method.result_kind == ResultKind::Contained => {
-            return Err(Rejection::UnsupportedQuery);
-        }
-        G::Graph { .. } if method.profile == QueryProfile::DefaultGraph => {
             return Err(Rejection::UnsupportedQuery);
         }
         // Only the verifier supplies this graph. Its patterns (even wildcards)
@@ -290,5 +362,71 @@ mod tests {
                 Err(Rejection::UnsupportedQuery)
             );
         }
+    }
+}
+
+#[test]
+fn exact_answers_follow_the_shared_query_rules() {
+    let mut method = ZkRdf.declaration();
+    method.iri = sparq_zk_exact::METHOD;
+    method.suite = sparq_merkle_suite::columns::SUITE;
+    method.result_kind = ResultKind::Exact;
+    method.disclosure = Disclosure::OnlyResult;
+    let checked = |query: &str| {
+        let request = Request {
+            query: query.into(),
+            challenge: [0; 32],
+            audience: "urn:audience".into(),
+            valid_from: 0,
+            valid_until: 1,
+            max_presentation_bytes: 1 << 20,
+            max_result_size: 4,
+            keys: Vec::new(),
+            modes: Vec::new(),
+            methods: Vec::new(),
+            commitment: None,
+            required_checks: Vec::new(),
+        };
+        check(&request, &method, None).map(drop)
+    };
+    for query in [
+        "ASK { ?s <urn:p> ?o MINUS { ?s <urn:q> ?z } }",
+        "ASK { ?s <urn:p> ?o FILTER EXISTS { ?s <urn:q> ?z } }",
+        "VERSION '1.2' ASK { ?s <urn:p> ?o }",
+    ] {
+        assert_eq!(checked(query), Ok(()), "{query}");
+    }
+    for query in [
+        "ASK { ?s <urn:p> ?o FILTER EXISTS { ?s <urn:q> ?z MINUS { ?s <urn:r> ?z } } }",
+        "ASK { ?s <urn:p> ?o FILTER NOT EXISTS { ?s <urn:q> ?z MINUS { ?s <urn:r> ?z } } }",
+        "VERSION '1.1' ASK { ?s <urn:p> ?o }",
+    ] {
+        assert_eq!(checked(query), Err(Rejection::UnsupportedQuery), "{query}");
+    }
+}
+
+#[test]
+fn distinct_orders_only_by_result_variables() {
+    let admitted = |query: &str| match SparqlParser::new().parse_query(query).unwrap() {
+        Query::Select { pattern, .. } => projected_order(&pattern),
+        _ => unreachable!(),
+    };
+    for query in [
+        "SELECT DISTINCT ?x { ?x <urn:p> ?y } ORDER BY ?x LIMIT 1",
+        "SELECT DISTINCT * { ?x <urn:p> ?y } ORDER BY DESC(?y) ?x",
+        "SELECT DISTINCT (STR(?y) AS ?z) { ?x <urn:p> ?y } ORDER BY ASC(?z)",
+        "SELECT ?x { ?x <urn:p> ?y } ORDER BY STR(?y) LIMIT 1",
+        "SELECT DISTINCT ?x { ?x <urn:p> ?y } LIMIT 1 OFFSET 1",
+        "SELECT ?x { { SELECT DISTINCT ?x { ?x <urn:p> ?y } ORDER BY ?y } }",
+    ] {
+        assert!(admitted(query), "{query}");
+    }
+    for query in [
+        "SELECT DISTINCT ?x { ?x <urn:p> ?y } ORDER BY ?y LIMIT 1",
+        "SELECT DISTINCT ?x { ?x <urn:p> ?y } ORDER BY ?x ?y",
+        "SELECT REDUCED ?x { ?x <urn:p> ?y } ORDER BY DESC(?y)",
+        "SELECT DISTINCT ?x { ?x <urn:p> ?y } ORDER BY STR(?x)",
+    ] {
+        assert!(!admitted(query), "{query}");
     }
 }

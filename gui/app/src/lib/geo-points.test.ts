@@ -7,6 +7,8 @@ import assert from "node:assert/strict";
 import type { SparqlBinding } from "@sparq/client";
 import {
   collectPlaces,
+  collectShapes,
+  pathData,
   fitView,
   formatDegrees,
   gridLines,
@@ -98,4 +100,84 @@ test("gridLines and formatDegrees: round numbers with a hemisphere", () => {
   assert.equal(formatDegrees(-0.125, "long"), "0.125°W");
   assert.equal(formatDegrees(51.5, "lat"), "51.5°N");
   assert.equal(formatDegrees(0, "lat"), "0°");
+});
+
+const literal = (value: string) => ({
+  type: "literal" as const, value, datatype: "http://www.opengis.net/ont/geosparql#wktLiteral",
+});
+
+test("the grid groups a row's literals, draws polygon holes and fits every vertex", () => {
+  const rows: SparqlBinding[] = [
+    { p: literal("point"), label: { type: "literal", value: "untyped" } },
+    { area: literal("polygon"), route: literal("line") },
+    { name: { type: "uri", value: "urn:1" } },
+  ];
+  const { marks, skipped } = collectShapes(rows, 25, (value, datatype) => {
+    assert.equal(datatype, literal("").datatype);
+    if (value === "point") return { type: "Point", coordinates: [12, 5] };
+    if (value === "line") return { type: "LineString", coordinates: [[0, 0], [1, 2]] };
+    assert.equal(value, "polygon");
+    return {
+      type: "Polygon",
+      coordinates: [
+        [[0, 0], [10, 0], [0, 10], [0, 0]],
+        [[1, 1], [1, 2], [2, 1], [1, 1]],
+      ],
+    };
+  });
+  assert.deepEqual(skipped, []);
+  assert.deepEqual(marks.map(({ key, label }) => [key, label]), [
+    ["1", "Row 27, ?area, ?route"], ["0", "Row 26, ?p"],
+  ]);
+  assert.deepEqual(marks[1].parts[0].paths, [[{ long: 12, lat: 5 }]]);
+  const [polygon, line] = marks[0].parts;
+  assert.equal(pathData(polygon.paths, true, WORLD_VIEW, 360, 180),
+    "M180 90L190 90L180 80L180 90ZM181 89L181 88L182 89L181 89Z");
+  assert.equal(pathData(line.paths, false, WORLD_VIEW, 360, 180), "M180 90L181 88");
+  const view = fitView(marks.flatMap((m) => m.parts.flatMap(({ paths }) => paths.flat())), 2);
+  assert.ok(view.east >= 12 && view.north >= 10 && view.south <= 0 && view.west <= 0);
+});
+
+test("collections draw each member and a rejected literal names its row and column", () => {
+  const { marks, skipped } = collectShapes(
+    [{ a: literal("collection"), b: literal("crs") }, { c: literal("empty") }, { d: literal("bad") }],
+    0,
+    (v) => {
+      if (v === "crs") throw new Error("Unknown CRS");
+      if (v === "empty") return { type: "GeometryCollection", geometries: [] };
+      if (v === "bad") return { type: "Point", coordinates: [NaN, 0] };
+      return {
+        type: "GeometryCollection",
+        geometries: [
+          { type: "MultiPoint", coordinates: [[0, 0], [1, 1]] },
+          { type: "MultiLineString", coordinates: [[[2, 2], [3, 4]]] },
+          { type: "GeometryCollection", geometries: [
+            { type: "MultiPolygon", coordinates: [[[[0, 0], [1, 0], [0, 1], [0, 0]]]] },
+          ] },
+        ],
+      };
+    },
+  );
+  assert.deepEqual(marks[0].parts.map((p) => p.kind), ["polygon", "line", "point"]);
+  assert.deepEqual(skipped, [
+    "Row 1, ?b — Unknown CRS", "Row 2, ?c — Empty geometry.", "Row 3, ?d — Invalid longitude or latitude.",
+  ]);
+});
+
+test("a whole geometry is omitted at the page budget and wide results limit wasm calls", () => {
+  const { marks, skipped } = collectShapes(
+    [{ a: literal("a"), b: literal("b"), c: literal("c") }], 0,
+    () => ({ type: "MultiPoint", coordinates: Array(10000).fill([0, 0]) }),
+  );
+  assert.equal(marks[0].parts.length, 2);
+  assert.match(skipped[0], /Row 1, \?c.*points per page/);
+  let calls = 0;
+  const wide = Object.fromEntries(Array.from({ length: 105 }, (_, i) => [String(i), literal("a")]));
+  const result = collectShapes([wide], 0, () => {
+    calls++;
+    return { type: "Point", coordinates: [0, 0] };
+  });
+  assert.equal(calls, 100);
+  assert.match(result.skipped[0], /^5 more geometries/);
+  assert.equal(fitView(Array(300000).fill({ lat: 0, long: 1 }), 2).north, 0.01);
 });

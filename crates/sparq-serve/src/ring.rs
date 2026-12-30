@@ -14,7 +14,8 @@
 //! streaming waves (C/D) — A1 ships the substrate: K bounds the ring's own
 //! references, and [`live_generations`](GenerationRing::live_generations) /
 //! [`oldest_retained`](GenerationRing::oldest_retained) expose exactly the counts
-//! those waves (and the metrics endpoint) will gate on.
+//! those waves (and the metrics endpoint) will gate on. `sparq-server` bounds the pins of
+//! its streamed responses itself, through [`at`](GenerationRing::at).
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};

@@ -51,6 +51,7 @@ vocab! {
     rdfs_see_also = RDFS: "seeAlso",
     rdfs_is_defined_by = RDFS: "isDefinedBy",
     // owl entities
+    owl_data_range = OWL: "DataRange",
     owl_class = OWL: "Class",
     thing = OWL: "Thing",
     nothing = OWL: "Nothing",

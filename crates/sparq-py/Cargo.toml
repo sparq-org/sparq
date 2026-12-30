@@ -87,12 +87,12 @@ arrow-schema = { workspace = true, features = ["ffi"], optional = true }
 # directed exception to sparq's opt-in-by-default principle for the user-prioritised
 # JSON-LD epic (sq-oy1f), mirroring the native CLI + server (sq-oy1f.4). The Python
 # wheel has no bundle-size floor (unlike the lean wasm bundle, where JSON-LD stays
-# opt-in), so wiring `oxjsonld` in by default costs nothing the wheel cares about while
+# opt-in), so wiring the parser in by default costs nothing the wheel cares about while
 # making `Graph.load(..., format="jsonld")` and a `.jsonld` path work out of the box.
-# LEAN INVARIANT PRESERVED: this only enables `oxjsonld` via THIS leaf crate's edge —
+# LEAN INVARIANT PRESERVED: this only enables the parser via THIS leaf crate's edge —
 # the sparq-core / sparq-engine LIBRARY defaults stay lean, so the engine/wasm graphs
 # are untouched. Toggleable: `cargo build -p sparq-py --no-default-features` (and a
-# `--no-default-features` wheel) drops the oxjsonld parser; then `format="jsonld"`
+# `--no-default-features` wheel) drops the JSON-LD parser; then `format="jsonld"`
 # fails closed (sparq-core rejects the unknown format rather than mis-parsing it).
 # sq-11664: the three planner/optimizer features the CLI ships are now
 # DEFAULT-ON for the wheel too (leaf/binary-crate rationale — sparq-engine LIBRARY

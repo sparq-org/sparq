@@ -43,9 +43,11 @@
 # sq-lsp7k.9.3: the default-OFF prefix-completion endpoint (`GET /complete`). The
 # route, config/env flag, AppState generation cache, pure-index sparq-text dependency, direct
 # config tests, and `tests/complete.rs` stale-generation end-to-end witness are all cfg-gated.
+# `solid-authz` and `backup` are here because the suite
+# checks that completion is refused under per-user permissions and follows a restore.
 - name: "sparq-server (complete — GET /complete prefix completion)"
   crate: "sparq-server"
-  features: "complete"
+  features: "complete,solid-authz,backup"
   test: true
 
 # The default-OFF `rank=importance` parameter of the same route.
@@ -280,8 +282,9 @@
   features: "odrl-authz,solid-authz-trust,backup"
   test: true
 
-# Executor for src/n3_patch.rs, tests/gsp_patch.rs and tests/shacl_validate.rs.
+# Executor for src/n3_patch.rs, tests/gsp_patch.rs (the corpus sparq-lws-core also answers) and
+# tests/shacl_validate.rs. `query-registry` is on so the running-query text of a patch compiles too.
 - name: "sparq-server (n3-patch, shacl)"
   crate: "sparq-server"
-  features: "n3-patch,shacl"
+  features: "n3-patch,shacl,query-registry"
   test: true

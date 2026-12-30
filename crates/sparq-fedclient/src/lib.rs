@@ -221,6 +221,9 @@ pub use discovery::{
 /// patterns / endpoint adapters (Phase 3). The client does NOT write a new planner.
 #[cfg(feature = "fedclient")]
 pub mod planner;
+
+#[cfg(feature = "fedclient")]
+pub mod select;
 // sq-j27p: re-export the Phase-3 planner-bridge surface at the crate root.
 // sq-yzca: `lower_leaf_fragment` lowers a leaf to a `FragPattern` for a TPF/brTPF
 // source (the fragment-source twin of `lower_leaf`'s SPARQL `SubQuery`).
@@ -273,6 +276,10 @@ pub mod stream;
 // sq-vtba: re-export the Phase-5 `SolutionStream` boundary surface at the crate root.
 #[cfg(feature = "fedclient")]
 pub use stream::{Solution, SolutionSink, SolutionStream, StreamItem};
+
+/// Send the requests of one [`select::Select`], with bind joins between its request groups.
+#[cfg(feature = "fedclient")]
+pub mod execute;
 
 /// §4.5 — **adaptive re-planning** (Phase 7, bead sq-ij5x, the FINAL phase of epic sq-dnko):
 /// the opt-in ANAPSID feedback loop. As streaming execution proceeds, each completed operator

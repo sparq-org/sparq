@@ -80,7 +80,11 @@ impl RevealedSignature {
             .map(|c| {
                 let member = c.trust_member()?;
                 let mut identifiers = RecordIdentifiers::merkle(
-                    IssuerSuite::Schnorr.name(),
+                    if c.is_indexed() {
+                        sparq_merkle_suite::indexed::NAME
+                    } else {
+                        IssuerSuite::Schnorr.name()
+                    },
                     member.verification_method,
                 );
                 if issuers == &IssuerPolicy::Open {
@@ -106,11 +110,28 @@ impl RevealedInputs {
         issuers: &IssuerPolicy,
         members: &[crate::envelope_policy::TrustMember],
     ) -> Result<Self, Error> {
+        Self::verify_for_profile(Default::default(), signatures, issuers, members)
+    }
+
+    /// The verifier's opening profile fixes the expected member of every record.
+    pub(crate) fn verify_for_profile(
+        profile: crate::capacity::OpeningProfile,
+        signatures: &[RevealedSignature],
+        issuers: &IssuerPolicy,
+        members: &[crate::envelope_policy::TrustMember],
+    ) -> Result<Self, Error> {
+        let suite = match profile {
+            crate::capacity::OpeningProfile::Indexed { .. } => sparq_merkle_suite::indexed::NAME,
+            crate::capacity::OpeningProfile::EcdsaRdfc2019(_) => {
+                return Err(Error::Invalid("credential suite mismatch".into()))
+            }
+            _ => IssuerSuite::Schnorr.name(),
+        };
         check_count(signatures.len())?;
         let records: Vec<_> = signatures.iter().map(|s| (&s.identifiers, s.key)).collect();
         let resolved = resolve_issuers(
             &records,
-            (MERKLE_ROOT, IssuerSuite::Schnorr.name()),
+            (MERKLE_ROOT, suite),
             if issuers == &IssuerPolicy::Open {
                 Source::Record
             } else {

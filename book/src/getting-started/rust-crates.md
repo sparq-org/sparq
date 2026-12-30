@@ -18,6 +18,7 @@ crates.io publication is still pending; until then, build from source.
 | [`sparq-jsonld`](https://crates.io/crates/sparq-jsonld) | JSON-LD processing | [JSON-LD](https://github.com/sparq-org/sparq/blob/main/skills/jsonld/SKILL.md) |
 | [`sparq-reason`](https://crates.io/crates/sparq-reason) | RDFS / OWL RL / N3 inference | [Inference](https://github.com/sparq-org/sparq/blob/main/skills/inference/SKILL.md) |
 | [`sparq-shacl`](https://crates.io/crates/sparq-shacl) | SHACL Core + SPARQL validation | [SHACL validation](https://github.com/sparq-org/sparq/blob/main/skills/shacl-validation/SKILL.md) |
+| [`sparq-codec`](https://crates.io/crates/sparq-codec) | gzip, bzip2 and zstd files, used by the CLI and HDT loader | [Data formats](https://github.com/sparq-org/sparq/blob/main/skills/data-formats/SKILL.md) |
 | [`sparq-hdt`](https://crates.io/crates/sparq-hdt) | HDT archive loading | [Data formats](https://github.com/sparq-org/sparq/blob/main/skills/data-formats/SKILL.md) |
 | [`sparq-serve`](https://crates.io/crates/sparq-serve) | Serving layer under the HTTP server | [HTTP server](https://github.com/sparq-org/sparq/blob/main/skills/http-server/SKILL.md) |
 | [`sparq-server`](https://crates.io/crates/sparq-server) | SPARQL 1.1 Protocol / Graph Store HTTP server | [HTTP server](https://github.com/sparq-org/sparq/blob/main/skills/http-server/SKILL.md) |

@@ -88,7 +88,8 @@
 //! for `DualLeafV2` commitments. Opaque scan/join ids are refused for that method.
 //! Value-lane FILTER members have no explicit band assertion: out-of-band values
 //! are refused only through u64 decomposition (plus `{0, 1}` for boolean).
-//! Value-lane FILTER verification remains refused at stage 0; no value gate opens.
+//! Flat verification accepts these members only through the query-derived value
+//! obligations. Extended verification refuses them.
 //!
 //! The §14.1 **`LANG_NONE` separation** is enforced on the HOST side, not by
 //! construction: the no-language slot still folds the V1

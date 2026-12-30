@@ -1,0 +1,14 @@
+[[benchmark]]
+id          = "jsonld-context"
+crates      = ["sparq-jsonld"]
+name        = "JSON-LD context-processing stage micro-benchmark"
+category    = "parse"
+measures    = "term-count correctness oracles plus context-process/inverse-context elapsed nanoseconds and contexts/s for flat, deep-import, and many-term-vocab shapes"
+invoke      = "bench/jsonld-context/run.sh --smoke   # omit --smoke for the release measurement tier"
+source      = "bench/jsonld-context/{run.sh,Cargo.toml,Cargo.lock,src/main.rs}; crates/sparq-jsonld context implementation"
+dataset     = "deterministic in-process JSON contexts and an in-memory document loader; no network or external corpus"
+quiet_box_sensitive = true
+pinning     = "fixture shapes and expected term counts are fixed in src/main.rs; standalone Cargo.lock pins the build"
+records_to  = "stdout oracle and timing lines; timings are explicitly non-canonical"
+status      = "ok"
+featured    = false  # internal parser-stage micro-benchmark, not the external JSON-LD comparison panel

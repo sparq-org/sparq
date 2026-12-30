@@ -1,13 +1,13 @@
 // (#2701) Points for the Browse map: which statements carry a position, how a WKT point literal
 // is read, and the flat longitude/latitude projection the panel draws. Pure and DOM-free.
 
-import type { SparqlBinding, SparqlTerm } from "@sparq/client";
+import type { GeoShape, Position, SparqlBinding, SparqlTerm } from "@sparq/client";
 
 import { resourcePattern, type Selection } from "./browse-query.js";
 import { countOf, iriToken, triplePattern, valuesClause } from "./explore-query.js";
 
 const WGS84 = "http://www.w3.org/2003/01/geo/wgs84_pos#";
-const GEO = "http://www.opengis.net/ont/geosparql#";
+export const GEO = "http://www.opengis.net/ont/geosparql#";
 const XSD_DOUBLE = iriToken("http://www.w3.org/2001/XMLSchema#double");
 
 /**
@@ -149,12 +149,17 @@ const MIN_SPAN = 0.02;
 /** The view that holds every place with a margin, at the drawing's `aspect` (width / height). */
 export function fitView(places: readonly LatLong[], aspect: number): MapView {
   if (places.length === 0) return WORLD_VIEW;
-  const lats = places.map((p) => p.lat);
-  const longs = places.map((p) => p.long);
-  const midLat = (Math.min(...lats) + Math.max(...lats)) / 2;
-  const midLong = (Math.min(...longs) + Math.max(...longs)) / 2;
-  let height = Math.max((Math.max(...lats) - Math.min(...lats)) * 1.25, MIN_SPAN);
-  let width = Math.max((Math.max(...longs) - Math.min(...longs)) * 1.25, MIN_SPAN);
+  let minLat = Infinity, maxLat = -Infinity, minLong = Infinity, maxLong = -Infinity;
+  for (const { lat, long } of places) {
+    minLat = Math.min(minLat, lat);
+    maxLat = Math.max(maxLat, lat);
+    minLong = Math.min(minLong, long);
+    maxLong = Math.max(maxLong, long);
+  }
+  const midLat = (minLat + maxLat) / 2;
+  const midLong = (minLong + maxLong) / 2;
+  let height = Math.max((maxLat - minLat) * 1.25, MIN_SPAN);
+  let width = Math.max((maxLong - minLong) * 1.25, MIN_SPAN);
   if (width / height < aspect) width = height * aspect;
   else height = width / aspect;
   if (width >= 360 || height >= 180) return WORLD_VIEW;
@@ -195,4 +200,99 @@ export function formatDegrees(value: number, axis: "lat" | "long"): string {
   const size = Number(Math.abs(value).toFixed(4));
   if (size === 0) return "0°";
   return `${size}°${axis === "lat" ? (value > 0 ? "N" : "S") : value > 0 ? "E" : "W"}`;
+}
+
+export interface GridPart {
+  kind: "point" | "line" | "polygon";
+  paths: LatLong[][];
+}
+
+export interface GridMark {
+  key: string;
+  label: string;
+  parts: GridPart[];
+}
+
+export function pathData(paths: LatLong[][], closed: boolean, view: MapView, width: number, height: number) {
+  return paths.map((path) => path.map((p, i) => {
+    const { x, y } = project(p, view, width, height);
+    return `${i ? "L" : "M"}${x} ${y}`;
+  }).join("") + (closed ? "Z" : "")).join("");
+}
+
+// A page can have many geometry columns. Refuse an entire literal instead of drawing half a ring.
+const PAGE_POINTS = 20_000;
+const PAGE_LITERALS = 100;
+
+function partsOf(shape: GeoShape, remaining: number) {
+  const parts: GridPart[] = [];
+  let count = 0;
+  const point = ([long, lat]: Position) => {
+    if (++count > remaining) throw new Error(`The map can show ${PAGE_POINTS} points per page.`);
+    const p = position(lat, long);
+    if (p === "invalid") throw new Error("Invalid longitude or latitude.");
+    return p;
+  };
+  const line = (points: Position[]) => points.map(point);
+  const polygon = (rings: Position[][]) => {
+    parts.push({ kind: "polygon", paths: rings.map(line) });
+  };
+  const pending = [shape];
+  while (pending.length) {
+    const part = pending.pop()!;
+    switch (part.type) {
+      case "Point": parts.push({ kind: "point", paths: [[point(part.coordinates)]] }); break;
+      case "MultiPoint": parts.push({ kind: "point", paths: [line(part.coordinates)] }); break;
+      case "LineString": parts.push({ kind: "line", paths: [line(part.coordinates)] }); break;
+      case "MultiLineString": parts.push({ kind: "line", paths: part.coordinates.map(line) }); break;
+      case "Polygon": polygon(part.coordinates); break;
+      case "MultiPolygon": part.coordinates.forEach(polygon); break;
+      case "GeometryCollection":
+        for (const child of part.geometries) pending.push(child);
+        break;
+    }
+  }
+  if (!count) throw new Error("Empty geometry.");
+  return { count, parts };
+}
+
+const paintOrder = { polygon: 0, line: 1, point: 2 };
+
+/** One selectable mark per result row, including all of its geometry variables. */
+export function collectShapes(
+  rows: readonly SparqlBinding[],
+  offset: number,
+  shape: (value: string, datatype: string) => GeoShape,
+) {
+  const marks: GridMark[] = [];
+  const skipped: string[] = [];
+  let remaining = PAGE_POINTS;
+  let literals = 0;
+  for (const [i, row] of rows.entries()) {
+    const parts: GridPart[] = [];
+    const names: string[] = [];
+    const label = `Row ${offset + i + 1}`;
+    for (const [name, term] of Object.entries(row)) {
+      if (term.type !== "literal" || !term.datatype?.startsWith(GEO) || !term.datatype.endsWith("Literal")) continue;
+      if (++literals > PAGE_LITERALS) continue;
+      try {
+        const geometry = partsOf(shape(term.value, term.datatype), remaining);
+        remaining -= geometry.count;
+        for (const part of geometry.parts) parts.push(part);
+        names.push(`?${name}`);
+      } catch (e) {
+        skipped.push(`${label}, ?${name} — ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    if (parts.length) {
+      parts.sort((a, b) => paintOrder[a.kind] - paintOrder[b.kind]);
+      marks.push({ key: String(i), label: `${label}, ${names.join(", ")}`, parts });
+    }
+  }
+  if (literals > PAGE_LITERALS) {
+    skipped.push(`${literals - PAGE_LITERALS} more geometries exceed the limit of ${PAGE_LITERALS} per page.`);
+  }
+  // Give small targets priority over a polygon beneath them.
+  marks.sort((a, b) => paintOrder[a.parts[0].kind] - paintOrder[b.parts[0].kind]);
+  return { marks, skipped };
 }

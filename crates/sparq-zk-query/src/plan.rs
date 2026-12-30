@@ -348,6 +348,22 @@ impl Plan {
     pub fn opening_profile(&self) -> OpeningProfile {
         self.opening_profile
     }
+    /// Whether the selected opening profile opens this plan's scans by Merkle
+    /// path or sorted range over the signed index tree, instead of recomputing
+    /// every signed quad. Part of the plan hash, so the verifier sees the choice.
+    pub fn opens_scans_by_index(&self) -> bool {
+        !self.indexed().scans.is_empty()
+    }
+    /// Whether a sorted range of this plan fixes an object or bounds it by an
+    /// interval. The circuit then checks the comparison key of every leaf that
+    /// it opens, neighbours included, against the lexical form. That check is
+    /// not specialized to one datatype and dominates the program's size. A
+    /// filter that stays outside the range repeats it for every row of its
+    /// input under any indexed profile, and is not reported here.
+    pub fn ranges_check_object_keys(&self) -> bool {
+        let access = self.indexed();
+        !access.presence && access.scans.iter().any(|scan| scan.reads_object_key())
+    }
     /// Choose the dataset commitment hash before deriving the plan hash or key.
     pub fn with_commitment_hash(mut self, hash: CommitmentHash) -> Self {
         self.commitment_hash = hash;
@@ -613,6 +629,7 @@ impl Plan {
                 }
             }
         }
+        self.indexed().encode(&mut w.0);
         // Uniform buckets previously shared an identity even when their
         // public ceilings selected different bound checks. Keep the exact
         // bucket identity, and tag the independent check for uniform buckets.

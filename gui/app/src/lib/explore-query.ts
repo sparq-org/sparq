@@ -135,12 +135,13 @@ export function labelsQuery(scope: Scope, iris: readonly string[], limit: number
 }
 
 /**
- * One label per IRI from `?s ?lp ?l` rows: the best {@link LABEL_PREDICATES} entry, then a value
- * in `language` or without a language tag, then alphabetical order, so the choice is stable.
+ * Choose the highest-priority predicate, then a label in `language` or without a tag,
+ * then alphabetical order. Pass null for the first label in scan order.
  */
 export function chooseLabels(
   rows: readonly SparqlBinding[],
-  language = "en",
+  language: string | null = "en",
+  predicates: readonly string[] = LABEL_PREDICATES,
 ): ReadonlyMap<string, string> {
   const best = new Map<string, { rank: number; text: string }>();
   for (const row of rows) {
@@ -152,10 +153,10 @@ export function chooseLabels(
     if (text === "") continue;
     const tag = label["xml:lang"]?.toLowerCase();
     const languageRank =
-      tag === undefined || tag === language || tag.startsWith(`${language}-`) ? 0 : 1;
-    const rank = LABEL_PREDICATES.indexOf(predicate) * 2 + languageRank;
+      language === null || tag === undefined || tag === language || tag.startsWith(`${language}-`) ? 0 : 1;
+    const rank = predicates.indexOf(predicate) * 2 + languageRank;
     const current = best.get(iri);
-    if (!current || rank < current.rank || (rank === current.rank && text < current.text)) {
+    if (!current || rank < current.rank || (language !== null && rank === current.rank && text < current.text)) {
       best.set(iri, { rank, text });
     }
   }

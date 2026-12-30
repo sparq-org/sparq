@@ -1,0 +1,12 @@
+[[benchmark]]
+id          = "shacl-wasm"
+name        = "Browser SHACL same-runtime comparison — sparq-shacl-wasm vs rdf-validate-shacl"
+category    = "query"
+measures    = "per-workload violations/conforms agreement before end-to-end microsecond timing for both engines in one Node process; peer validate-only timing; deterministic wasm/js artifact and gzip-9 byte sizes per toolchain"
+invoke      = "bash bench/shacl-wasm/run.sh --smoke   # gather-only peer npm packages install under /tmp; omit --smoke for best-of-ITERS"
+source      = "bench/shacl-wasm/{run.sh,harness.mjs,README.md,expected.tsv,data/abox.ttl}; bench/shacl/shapes*/; crates/sparq-shacl-wasm"
+dataset     = "vendored hand-countable micro-ABox x the committed bench/shacl Core and SHACL-SPARQL shape workloads"
+quiet_box_sensitive = true
+pinning     = "expected.tsv violation/conforms oracle; wasm-pack and peer package versions recorded in each envelope; both engines execute in the same Node process"
+records_to  = "git-ignored bench/shacl-wasm/results/*.json canonical-competitor-shaped envelope + gated stdout rows"
+status      = "ok"

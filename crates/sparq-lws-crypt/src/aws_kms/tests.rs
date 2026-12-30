@@ -11,22 +11,28 @@ use super::*;
 use crate::http::{tests::Script, HttpResponse};
 
 const KEY_ARN: &str = "arn:aws:kms:eu-west-2:123456789012:key/2b8f1d2e-4a2c-4d9f-9d2b-7c1a0f5e6d30";
+const NEW_ARN: &str = "arn:aws:kms:eu-west-2:123456789012:key/9d1c7a40-0b6e-4a53-8f1e-5b2d3c4e6f70";
 const FIXED_TIME: u64 = 1_765_843_200; // 2025-12-16T00:00:00Z
 const KEK: [u8; 32] = [0x5a; 32];
 
 /// Test-only stand-in for the KMS key: the fake wraps the data key with
-/// AES-256-GCM, authenticating the canonical encryption context.
+/// AES-256-GCM, authenticating the key's name and the canonical encryption context.
 struct FakeKms {
     requests: Mutex<Vec<HttpRequest>>,
-    key_arn: String,
+    keys: Vec<String>,
 }
 
 impl FakeKms {
     fn new() -> Self {
         Self {
             requests: Mutex::new(Vec::new()),
-            key_arn: KEY_ARN.to_owned(),
+            keys: vec![KEY_ARN.to_owned(), NEW_ARN.to_owned()],
         }
+    }
+
+    fn targets(&self) -> Vec<String> {
+        let target = |request: &HttpRequest| request.header("x-amz-target").unwrap().to_owned();
+        self.requests().iter().map(target).collect()
     }
 
     fn requests(&self) -> Vec<HttpRequest> {
@@ -39,7 +45,7 @@ impl FakeKms {
 
     /// The exact bytes KMS treats as additional authenticated data: the
     /// encryption context's entries sorted by key.
-    fn aad(context: &serde_json::Value) -> Vec<u8> {
+    fn aad(key: &str, context: &serde_json::Value) -> Vec<u8> {
         let mut entries: Vec<_> = context
             .as_object()
             .expect("EncryptionContext must be an object")
@@ -50,7 +56,36 @@ impl FakeKms {
         entries
             .into_iter()
             .flat_map(|(key, value)| format!("{}\u{1}{}\u{1}", key, value).into_bytes())
+            .chain(key.bytes())
             .collect()
+    }
+
+    fn seal(aad: &[u8], plaintext: &[u8]) -> String {
+        let mut sealed = plaintext.to_vec();
+        Self::aead()
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key([7; 12]),
+                Aad::from(aad),
+                &mut sealed,
+            )
+            .unwrap();
+        BASE64.encode(&sealed)
+    }
+
+    fn open(aad: &[u8], blob: &serde_json::Value) -> Option<Vec<u8>> {
+        let mut sealed = BASE64.decode(blob.as_str().unwrap()).unwrap();
+        let nonce = Nonce::assume_unique_for_key([7; 12]);
+        Self::aead()
+            .open_in_place(nonce, Aad::from(aad), &mut sealed)
+            .ok()
+            .map(|plaintext| plaintext.to_vec())
+    }
+
+    fn answer(body: serde_json::Value) -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            body: serde_json::to_vec(&body).unwrap().into(),
+        }
     }
 
     fn error(code: &str) -> HttpResponse {
@@ -74,54 +109,48 @@ impl HttpTransport for FakeKms {
             .to_owned();
         let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         self.requests.lock().unwrap().push(request);
-        if body["KeyId"].as_str() != Some(self.key_arn.as_str()) {
-            return Ok(Self::error("NotFoundException"));
+        let named = |field: &str| {
+            let key = body[field].as_str()?;
+            self.keys.iter().find(|known| *known == key)
+        };
+        let blob = &body["CiphertextBlob"];
+        if target == "TrentService.ReEncrypt" {
+            let (Some(source), Some(destination)) =
+                (named("SourceKeyId"), named("DestinationKeyId"))
+            else {
+                return Ok(Self::error("NotFoundException"));
+            };
+            let from = Self::aad(source, &body["SourceEncryptionContext"]);
+            let to = Self::aad(destination, &body["DestinationEncryptionContext"]);
+            return Ok(match Self::open(&from, blob) {
+                Some(plaintext) => Self::answer(serde_json::json!({
+                    "KeyId": destination,
+                    "SourceKeyId": source,
+                    "CiphertextBlob": Self::seal(&to, &plaintext),
+                })),
+                None => Self::error("InvalidCiphertextException"),
+            });
         }
-        let aad = Self::aad(&body["EncryptionContext"]);
+        let Some(key) = named("KeyId") else {
+            return Ok(Self::error("NotFoundException"));
+        };
+        let aad = Self::aad(key, &body["EncryptionContext"]);
         match target.as_str() {
             "TrentService.GenerateDataKey" => {
                 assert_eq!(body["KeySpec"], "AES_256");
-                let plaintext = [0x11_u8; 32];
-                let mut sealed = plaintext.to_vec();
-                Self::aead()
-                    .seal_in_place_append_tag(
-                        Nonce::assume_unique_for_key([7; 12]),
-                        Aad::from(&aad),
-                        &mut sealed,
-                    )
-                    .unwrap();
-                Ok(HttpResponse {
-                    status: 200,
-                    body: serde_json::to_vec(&serde_json::json!({
-                        "KeyId": self.key_arn,
-                        "CiphertextBlob": BASE64.encode(&sealed),
-                        "Plaintext": BASE64.encode(plaintext),
-                    }))
-                    .unwrap()
-                    .into(),
-                })
+                Ok(Self::answer(serde_json::json!({
+                    "KeyId": key,
+                    "CiphertextBlob": Self::seal(&aad, &[0x11; 32]),
+                    "Plaintext": BASE64.encode([0x11; 32]),
+                })))
             }
-            "TrentService.Decrypt" => {
-                let mut sealed = BASE64
-                    .decode(body["CiphertextBlob"].as_str().unwrap())
-                    .unwrap();
-                match Self::aead().open_in_place(
-                    Nonce::assume_unique_for_key([7; 12]),
-                    Aad::from(&aad),
-                    &mut sealed,
-                ) {
-                    Ok(plaintext) => Ok(HttpResponse {
-                        status: 200,
-                        body: serde_json::to_vec(&serde_json::json!({
-                            "KeyId": self.key_arn,
-                            "Plaintext": BASE64.encode(plaintext),
-                        }))
-                        .unwrap()
-                        .into(),
-                    }),
-                    Err(_) => Ok(Self::error("InvalidCiphertextException")),
-                }
-            }
+            "TrentService.Decrypt" => Ok(match Self::open(&aad, blob) {
+                Some(plaintext) => Self::answer(serde_json::json!({
+                    "KeyId": key,
+                    "Plaintext": BASE64.encode(plaintext),
+                })),
+                None => Self::error("InvalidCiphertextException"),
+            }),
             other => panic!("unexpected KMS target {}", other),
         }
     }
@@ -153,8 +182,14 @@ fn static_credentials() -> AwsCredentials {
 }
 
 fn provider(kms: Arc<FakeKms>) -> AwsKmsKeyProvider {
+    over(kms, KEY_ARN, None)
+}
+
+fn over(kms: Arc<FakeKms>, key: &str, previous: Option<&str>) -> AwsKmsKeyProvider {
+    let mut options = AwsKmsOptions::new(key, "eu-west-2");
+    options.previous_key_id = previous.map(str::to_owned);
     AwsKmsKeyProvider::with_transports(
-        AwsKmsOptions::new(KEY_ARN, "eu-west-2"),
+        options,
         AwsCredentialSource::Container {
             url: "http://169.254.170.2/v2/credentials/token".to_owned(),
             token: None,
@@ -689,6 +724,28 @@ async fn a_transient_service_failure_is_retried() {
     }
 }
 
+/// The credential endpoint can refuse connections while a container starts.
+#[tokio::test(start_paused = true)]
+async fn a_lost_connection_to_the_credential_endpoint_is_retried() {
+    let answer = r#"{"Plaintext":"ERERERERERERERERERERERERERERERERERERERERERE="}"#;
+    let alice = context("https://pods.example/alice/");
+    let service = Script::new(&[(200, answer)]);
+    let metadata = Script::slow(vec![Err(unavailable()), Ok(CREDENTIALS)], Duration::ZERO);
+    let provider = scripted(service.clone(), metadata.clone());
+    let key = provider.unwrap(&stored(), &alice).await.unwrap();
+    assert_eq!(key.as_bytes(), &[0x11; 32]);
+    assert_eq!((service.calls(), metadata.calls()), (1, 2));
+
+    let service = Script::new(&[(200, answer)]);
+    let metadata = Script::slow(vec![Err(unavailable())], Duration::ZERO);
+    let provider = scripted(service.clone(), metadata.clone());
+    assert_eq!(
+        provider.unwrap(&stored(), &alice).await.unwrap_err(),
+        Error::CredentialsUnavailable
+    );
+    assert_eq!((service.calls(), metadata.calls()), (0, 4));
+}
+
 fn unavailable() -> Error {
     Error::ProviderUnavailable
 }
@@ -846,4 +903,110 @@ async fn localstack_round_trip() {
             .unwrap_err(),
         Error::AuthenticationFailed
     );
+}
+
+/// KMS keeps the earlier material of a rotated key, so a record under the configured key
+/// is checked and kept. That needs no grant beyond the two the server always has.
+#[tokio::test]
+async fn rewrap_checks_and_keeps_a_record_of_the_configured_key() {
+    let kms = Arc::new(FakeKms::new());
+    let provider = provider(kms.clone());
+    let alice = context("https://pods.example/alice/");
+    let (_, wrapped) = provider.generate_data_key(&alice).await.unwrap();
+    assert_eq!(provider.rewrap(&wrapped, &alice).await.unwrap(), wrapped);
+    assert_eq!(
+        kms.targets(),
+        ["TrentService.GenerateDataKey", "TrentService.Decrypt"]
+    );
+    let bob = context("https://pods.example/bob/");
+    assert_eq!(
+        provider.rewrap(&wrapped, &bob).await,
+        Err(Error::AuthenticationFailed)
+    );
+}
+
+#[tokio::test]
+async fn rewrap_moves_a_record_from_the_previous_key() {
+    let kms = Arc::new(FakeKms::new());
+    let alice = context("https://pods.example/alice/");
+    let old = provider(kms.clone());
+    let (key, record) = old.generate_data_key(&alice).await.unwrap();
+
+    let new = over(kms.clone(), NEW_ARN, None);
+    assert_eq!(new.check_kek(&record), Err(Error::WrongKek));
+    assert_eq!(new.rewrap(&record, &alice).await, Err(Error::WrongKek));
+    assert_eq!(kms.requests().len(), 1);
+
+    let both = over(kms.clone(), NEW_ARN, Some(KEY_ARN));
+    both.check_kek(&record).unwrap();
+    assert_eq!(
+        both.unwrap(&record, &alice).await.unwrap().as_bytes(),
+        key.as_bytes()
+    );
+    let moved = both.rewrap(&record, &alice).await.unwrap();
+    assert_eq!(moved.kek_id, NEW_ARN);
+    assert_eq!(
+        kms.targets()[2..],
+        ["TrentService.ReEncrypt", "TrentService.Decrypt"]
+    );
+    let body: serde_json::Value = serde_json::from_slice(&kms.requests()[2].body).unwrap();
+    let pair = serde_json::json!({ "pod": "https://pods.example/alice/", "scheme": "solid" });
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "CiphertextBlob": BASE64.encode(&record.bytes),
+            "SourceKeyId": KEY_ARN,
+            "SourceEncryptionAlgorithm": "SYMMETRIC_DEFAULT",
+            "SourceEncryptionContext": pair,
+            "DestinationKeyId": NEW_ARN,
+            "DestinationEncryptionAlgorithm": "SYMMETRIC_DEFAULT",
+            "DestinationEncryptionContext": pair,
+        })
+    );
+    assert_eq!(
+        new.unwrap(&moved, &alice).await.unwrap().as_bytes(),
+        key.as_bytes()
+    );
+    assert_eq!(
+        old.unwrap(&moved, &alice).await.unwrap_err(),
+        Error::WrongKek
+    );
+    // New data keys use the configured key while the previous one is still named.
+    let (_, fresh) = both.generate_data_key(&alice).await.unwrap();
+    assert_eq!(fresh.kek_id, NEW_ARN);
+    let bob = context("https://pods.example/bob/");
+    assert_eq!(
+        both.rewrap(&record, &bob).await,
+        Err(Error::AuthenticationFailed)
+    );
+}
+
+/// A record is replaced only by one that `Decrypt` accepts: a workload that may write
+/// under the new key but not read under it must not lose its only readable copy.
+#[tokio::test]
+async fn rewrap_refuses_a_replacement_that_cannot_be_read() {
+    let service = Script::new(&[
+        (200, r#"{"CiphertextBlob":"AAAA"}"#),
+        (400, r#"{"__type":"AccessDeniedException"}"#),
+    ]);
+    let mut options = AwsKmsOptions::new(NEW_ARN, "eu-west-2");
+    options.previous_key_id = Some(KEY_ARN.to_owned());
+    let provider = AwsKmsKeyProvider::with_transports(
+        options,
+        AwsCredentialSource::Container {
+            url: "http://169.254.170.2/v2/credentials/token".to_owned(),
+            token: None,
+        },
+        Box::new(service.clone()),
+        Box::new(StaticCredentialEndpoint),
+    )
+    .unwrap()
+    .with_fixed_time(FIXED_TIME);
+    assert_eq!(
+        provider
+            .rewrap(&stored(), &context("https://pods.example/alice/"))
+            .await,
+        Err(Error::ProviderUnavailable)
+    );
+    assert_eq!(service.calls(), 2);
 }

@@ -111,13 +111,13 @@ def scan_file(
             lines = fh.readlines()
     except (OSError, UnicodeDecodeError):
         return findings
+    if honor_exempt_paths:
+        terms = [term for term in terms if not term.exempt_path(path)]
     for n, line in enumerate(lines, 1):
         for term in terms:
-            if honor_exempt_paths and term.exempt_path(path):
-                continue
-            if term.line_allowed(line):
-                continue
-            if term.matches(line):
+            # The banned patterns go first: almost no line has one, and an escape can only
+            # matter on a line that does.
+            if term.matches(line) and not term.line_allowed(line):
                 findings.append((n, term.label, line.rstrip("\n")))
                 break
     return findings

@@ -607,6 +607,15 @@ fn malicious_trees_fail_closed() {
     let (got, _, bytes) = open_logged(&root, |id| Ok(blocks.get(id).cloned()));
     assert!(matches!(got, Err(Error::Integrity(_))), "got {got:?}");
     assert!(bytes.is_empty());
+
+    // An inner node without children, in a tree that is complete otherwise.
+    let l = leaf(1, 1, 4);
+    let full = bad_node(&o, (2, 2, 4), 1, &[link(&l)], 4);
+    let empty = bad_node(&o, (3, 3, 4), 1, &[], 0);
+    let root = bad_node(&o, (0xEE, 0, 4), 2, &[link(&full), link(&empty)], 4);
+    let set = [root.clone(), l, full, empty];
+    let got = open_object(&key(), &ctx(), &root, &set, ObjectLimits::default());
+    assert!(matches!(got, Err(Error::Schema(_))), "got {got:?}");
 }
 
 // ============================================================================
@@ -662,8 +671,21 @@ fn object_limits_are_enforced() {
         Err(Error::LimitExceeded(_))
     ));
 
+    // The padding classes of all blocks, in total.
+    let size = sealed.padded_len();
+    let sized = |max_padded_len| {
+        let limits = ObjectLimits { max_padded_len, ..ObjectLimits::default() };
+        open_object(&k, &c, root, &sealed.blocks, limits)
+    };
+    assert_eq!(size, sealed.blocks.iter().map(|b| b.pad_class).sum::<u64>());
+    assert!(sized(size).is_ok());
+    for max in [size - 1, root.pad_class, root.pad_class - 1] {
+        assert!(matches!(sized(max), Err(Error::LimitExceeded(_))));
+    }
+
     // The same limits hold against a store, before anything is fetched.
-    for limits in [few_blocks, short, shallow] {
+    let small = ObjectLimits { max_padded_len: root.pad_class - 1, ..ObjectLimits::default() };
+    for limits in [few_blocks, short, shallow, small] {
         let mut store = |_: &BlockId| -> Result<Option<BlockEnvelope>, Error> {
             panic!("fetched despite an over-limit root")
         };

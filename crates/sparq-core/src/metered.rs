@@ -1,11 +1,13 @@
 //! Bounded RDF ingestion with streaming or bulk admission before exposing a graph.
-use crate::dict::Dict;
+use crate::dict::{Dict, Id, NO_ID};
 use crate::meter::{Dim, Ledger, LoadError, TermRef};
 #[cfg(any(feature = "jsonld", feature = "untrusted-rdf"))]
 use sparq_jsonld::rdf_text::TextBudget;
 use crate::Graph;
 use oxrdf::{GraphName, Term};
 use oxttl::{NQuadsParser, NTriplesParser, TriGParser, TurtleParser};
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 /// Never made: without the features there is no check to ask for one.
@@ -25,7 +27,8 @@ impl Graph {
     /// each row on the serial path. Larger source-bounded N-Quads use the ordinary
     /// parallel loader followed by bulk admission before the graph is exposed.
     /// Tighter limits retain streaming refusal behavior. No graph is returned on failure.
-    /// Formats and aliases match [`Self::load_dataset`].
+    /// Formats and aliases match [`Self::load_dataset`], but only `ledger` limits how many
+    /// named graphs a JSON-LD document may have for its size.
     pub fn load_metered(text: &str, format: &str, ledger: &mut Ledger) -> Result<Self, LoadError> {
         load(text, format, None, true, true, ledger)
     }
@@ -45,10 +48,13 @@ impl Graph {
     /// Project an already admitted dataset into one metered union graph.
     /// Charges retained terms and auxiliary rows, without charging source bytes or
     /// facts already admitted during ingestion. Named graph labels are omitted, as for a folded load.
+    ///
+    /// # Panics
+    /// When a store's named graph cannot be opened ([`Self::open_all_named`] reports that).
     pub fn union_metered(&self, ledger: &mut Ledger) -> Result<Self, LoadError> {
         let mut dict = Dict::new();
         let mut rows = Vec::new();
-        for graph in std::iter::once(self).chain(self.named().iter().map(|(_, graph)| graph)) {
+        for graph in std::iter::once(self).chain(self.named().iter().map(|(_, graph)| &**graph)) {
             for row in graph.iter_ids() {
                 for id in row {
                     ledger.stored_term(graph.dict(), id)?;
@@ -100,25 +106,22 @@ fn load(
         .map_err(|e| LoadError::Parse(e.to_owned()))?;
     #[cfg(not(feature = "untrusted-rdf"))]
     let budget: Option<TextBudget> = None;
-    #[cfg(feature = "jsonld")]
-    if crate::is_jsonld_format(format) {
-        crate::check_untrusted_jsonld(text.as_bytes(), base.map_or(0, str::len))
-            .map_err(LoadError::Parse)?;
+    #[cfg(not(feature = "untrusted-rdf"))]
+    if crate::is_turtle_format(format)
+        || crate::is_dataset_format(format)
+        || matches!(format, "ntriples" | "n-triples" | "nt" | "application/n-triples")
+    {
+        crate::nesting::check(text.as_bytes()).map_err(LoadError::Parse)?;
     }
     #[cfg(feature = "rdfxml")]
     if crate::is_rdfxml_format(format) {
         crate::untrusted::rdfxml::check_rdfxml(text.as_bytes(), base.map_or(0, str::len))
             .map_err(|e| LoadError::Parse(e.to_owned()))?;
     }
-    #[cfg(any(feature = "jsonld", feature = "rdfxml"))]
-    let budget = budget.or_else(|| {
-        let compact = false;
-        #[cfg(feature = "jsonld")]
-        let compact = compact || crate::is_jsonld_format(format);
-        #[cfg(feature = "rdfxml")]
-        let compact = compact || crate::is_rdfxml_format(format);
-        compact.then(|| TextBudget::for_document(text.len()))
-    });
+    // The JSON-LD loader has limits of its own, and counts the text of what it reads.
+    #[cfg(feature = "rdfxml")]
+    let budget = budget
+        .or_else(|| crate::is_rdfxml_format(format).then(|| TextBudget::for_document(text.len())));
     #[cfg(feature = "parallel")]
     if dataset && crate::is_nquads_format(format) && parallel_budget_covers(text, ledger) {
         let source_rows = text
@@ -136,7 +139,7 @@ fn load(
     load_counted(text, format, base, dataset, ledger, budget)
 }
 
-#[cfg(any(test, feature = "parallel"))]
+#[cfg(feature = "parallel")]
 fn load_serial(
     text: &str,
     format: &str,
@@ -163,6 +166,37 @@ fn load_counted(
     });
     let (groups, _) = load_serial_parts(text, 0, format, base, dataset, ledger, HashMap::new(), budget)?;
     finish_serial(groups, ledger)
+}
+
+/// A term that several quads can share. It remembers where it was stored last, so that a long
+/// one is hashed once.
+pub(crate) struct SharedTerm {
+    term: Term,
+    /// The group whose dictionary it is in, and its id there.
+    id: Cell<Option<(usize, Id)>>,
+    /// The group that it names.
+    #[cfg_attr(not(feature = "jsonld"), allow(dead_code))]
+    group: Cell<Option<usize>>,
+}
+
+impl SharedTerm {
+    pub(crate) fn new(term: Term) -> Self {
+        Self { term, id: Cell::new(None), group: Cell::new(None) }
+    }
+
+    /// Its id in the dictionary of group `slot`, which `find` looks up unless it is known.
+    fn id_in(&self, slot: usize, find: impl FnOnce(&Term) -> Id) -> Id {
+        match self.id.get() {
+            Some((stored, id)) if stored == slot => id,
+            _ => {
+                let id = find(&self.term);
+                if id != NO_ID {
+                    self.id.set(Some((slot, id)));
+                }
+                id
+            }
+        }
+    }
 }
 
 type Groups = Vec<(Option<Term>, Dict, Vec<[crate::dict::Id; 3]>)>;
@@ -254,45 +288,59 @@ fn load_serial_parts(
     STREAMED_BYTES.with(|bytes| bytes.set(text.len()));
     let mut groups: Groups = Vec::new();
     let mut document_rows = HashSet::new();
-    let mut push = |(terms, name): Row| -> Result<(), LoadError> {
+    // A shared `name` comes with where to remember its group.
+    let mut push_ref = |terms: [&SharedTerm; 3],
+                        name: Option<Cow<'_, Term>>,
+                        group: Option<&Cell<Option<usize>>>|
+     -> Result<(), LoadError> {
         if !dataset {
             if let Some((_, dict, _)) = groups.first() {
-                let ids = terms.each_ref().map(|term| dict.lookup(term));
+                let ids = terms.map(|term| term.id_in(0, |term| dict.lookup(term)));
                 if document_rows.contains(&ids) {
                     return Ok(());
                 }
             }
         }
-        for term in &terms {
-            ledger.term(TermRef::from(term))?;
+        for term in terms {
+            ledger.term(TermRef::from(&term.term))?;
         }
         let name = name.filter(|_| dataset);
-        if let Some(term) = &name {
-            ledger.term(TermRef::from(term))?;
+        if let Some(name) = &name {
+            ledger.term(TermRef::from(&**name))?;
         }
         ledger.charge(Dim::Facts, 1)?;
-        let slot = match index.get(&name) {
-            Some(&slot) if slot != usize::MAX => slot,
-            previous => {
-                if previous.is_none() {
-                    ledger.reserve(&mut groups, 1, Dim::Nodes)?;
-                } else {
-                    groups.try_reserve(1).map_err(|_| {
-                        LoadError::Ledger(crate::meter::Exceeded::new(Dim::Alloc, usize::MAX, 1))
-                    })?;
-                }
-                index.try_reserve(1).map_err(|_| {
+        let group = group.filter(|_| dataset);
+        let find = || -> Result<usize, LoadError> {
+            let name = name.map(Cow::into_owned);
+            let previous = index.get(&name).copied();
+            if let Some(slot) = previous.filter(|&slot| slot != usize::MAX) {
+                return Ok(slot);
+            }
+            if previous.is_none() {
+                ledger.reserve(&mut groups, 1, Dim::Nodes)?;
+            } else {
+                groups.try_reserve(1).map_err(|_| {
                     LoadError::Ledger(crate::meter::Exceeded::new(Dim::Alloc, usize::MAX, 1))
                 })?;
-                let slot = groups.len();
-                index.insert(name.clone(), slot);
-                groups.push((name, Dict::new(), Vec::new()));
-                slot
             }
+            index.try_reserve(1).map_err(|_| {
+                LoadError::Ledger(crate::meter::Exceeded::new(Dim::Alloc, usize::MAX, 1))
+            })?;
+            let slot = groups.len();
+            index.insert(name.clone(), slot);
+            groups.push((name, Dict::new(), Vec::new()));
+            Ok(slot)
         };
+        let slot = match group.and_then(Cell::get) {
+            Some(slot) => slot,
+            None => find()?,
+        };
+        if let Some(group) = group {
+            group.set(Some(slot));
+        }
         let (_, dict, rows) = &mut groups[slot];
         ledger.reserve(rows, 1, Dim::Nodes)?;
-        let row = terms.each_ref().map(|term| dict.intern(term));
+        let row = terms.map(|term| term.id_in(slot, |term| dict.intern(term)));
         if !dataset {
             document_rows.try_reserve(1).map_err(|_| {
                 LoadError::Ledger(crate::meter::Exceeded::new(Dim::Alloc, usize::MAX, 1))
@@ -301,6 +349,9 @@ fn load_serial_parts(
         }
         rows.push(row);
         Ok(())
+    };
+    let mut push = |(terms, name): Row| {
+        push_ref(terms.map(SharedTerm::new).each_ref(), name.map(Cow::Owned), None)
     };
     macro_rules! with_base {
         ($parser:expr) => {
@@ -397,7 +448,10 @@ fn load_serial_parts(
         _ if crate::is_turtle_format(format) => triples!(with_base!(TurtleParser::new())),
         #[cfg(feature = "jsonld")]
         _ if crate::is_jsonld_format(format) => {
-            quads!(with_base!(oxjsonld::JsonLdParser::new()))
+            crate::jsonld::for_each_quad(text, base, |terms, name| {
+                push_ref(terms, name.map(|name| Cow::Borrowed(&name.term)), name.map(|name| &name.group))
+            })?
+                .map_err(LoadError::Parse)?
         }
         #[cfg(feature = "rdfxml")]
         _ if crate::is_rdfxml_format(format) => {
@@ -449,7 +503,7 @@ fn finish_serial(groups: Groups, ledger: &mut Ledger) -> Result<Graph, LoadError
         let part = Graph::from_parts(dict, rows);
         if let Some(name) = name {
             ledger.reserve(&mut named, 1, Dim::Nodes)?;
-            named.push((name, part));
+            named.push((name, part.into()));
         } else {
             graph = Some(part);
         }
@@ -677,8 +731,78 @@ mod tests {
         rows
     }
 
+    #[cfg(feature = "jsonld")]
+    #[test]
+    fn json_ld_reads_as_in_the_ordinary_loader() {
+        let doc = r#"{"@context":{"@version":1.1,"l":{"@id":"urn:l","@container":"@list"},
+            "t":{"@id":"urn:t","@container":"@type"}},"@id":"s","l":[1,2.5,"x"],"t":{"urn:T":{"@id":"o"}},
+            "urn:p":[{"@value":"y","@language":"EN-gb"},true,{"@id":"_:b"},{"@id":"_:not a label"}],
+            "@graph":[{"@id":"_:b","urn:q":{"@id":"_:not a label"}}]}"#;
+        let shape = |graph: &Graph| {
+            let blank = |row: String| {
+                let mut parts = row.split("BlankNode(");
+                let first = parts.next().unwrap().to_string();
+                parts.fold(first, |row, part| row + "_" + part.split_once(')').map_or("", |p| p.1))
+            };
+            let mut rows: Vec<_> = snapshot(graph).into_iter().map(blank).collect();
+            rows.sort();
+            rows
+        };
+        let ordinary = Graph::load_str_with_base(doc, "jsonld", "http://e/d").unwrap();
+        let mut ledger = Ledger::new(Limits::default());
+        let metered = Graph::load_metered_with_base(doc, "jsonld", "http://e/d", &mut ledger).unwrap();
+        assert_eq!(shape(&metered), shape(&ordinary));
+        assert_eq!(ledger.spent(Dim::Facts), ordinary.len());
+
+        let doc = doc.replace("\"s\"", "\"urn:s\"").replace("\"o\"", "\"urn:o\"");
+        let metered = Graph::load_metered(&doc, "jsonld", &mut Ledger::new(Limits::default())).unwrap();
+        assert_eq!(metered.named().len(), 1);
+        assert_eq!(metered.len(), Graph::load_dataset(&doc, "jsonld").unwrap().len());
+
+        let error = |doc: &str| Graph::load_metered(doc, "jsonld", &mut Ledger::new(Limits::default())).err();
+        let ordinary = Graph::load_dataset("{", "jsonld").err().unwrap();
+        assert!(matches!(error("{"), Some(LoadError::Parse(e)) if e == ordinary));
+        for facts in [0, 3] {
+            let mut ledger = Ledger::new(Limits { facts, ..Limits::default() });
+            let refused = Graph::load_metered(&doc, "jsonld", &mut ledger);
+            assert!(matches!(refused, Err(LoadError::Ledger(e)) if e.dim == Dim::Facts));
+            assert_eq!(ledger.spent(Dim::Facts), facts);
+        }
+    }
+
+    #[test]
+    fn a_shared_term_is_looked_up_once_in_each_dictionary() {
+        let term = SharedTerm::new(oxrdf::NamedNode::new_unchecked("urn:x").into());
+        assert_eq!(term.id_in(0, |_| NO_ID), NO_ID);
+        assert_eq!(term.id_in(0, |_| 7), 7);
+        assert_eq!(term.id_in(0, |_| unreachable!()), 7);
+        assert_eq!(term.id_in(1, |_| 3), 3);
+        assert_eq!(term.id_in(0, |_| 7), 7);
+    }
+
+    /// A long subject counts in the ledger for each of its facts, but takes no memory for each.
+    #[cfg(feature = "jsonld")]
+    #[test]
+    fn json_ld_facts_share_their_subject() {
+        let (long, n) = ("x".repeat(15_000), 1_000);
+        let values = (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let doc = format!(r#"{{"@id":"urn:{long}","urn:p":[{values}]}}"#);
+        let mut quads = 0;
+        let read = crate::jsonld::for_each_quad(&doc, None, |_, _| -> Result<(), ()> {
+            quads += 1;
+            Ok(())
+        });
+        assert_eq!((read, quads), (Ok(Ok(())), n));
+
+        let mut ledger = Ledger::new(Limits { bytes: 10 * long.len(), ..Limits::default() });
+        let refused = Graph::load_metered(&doc, "jsonld", &mut ledger);
+        assert!(matches!(refused, Err(LoadError::Ledger(e)) if e.dim == Dim::Bytes));
+        assert!(ledger.spent(Dim::Facts) < 10);
+    }
+
     #[cfg(feature = "parallel")]
     #[test]
+    #[cfg_attr(miri, ignore = "`bulk_term_sizes_and_depth_refusals_match_streaming` loads as many rows")]
     fn dataset_loader_uses_the_existing_row_cutoff() {
         for (n, paths) in [(3071, (1, 0)), (3072, (0, 1))] {
             let source = (0..n)
@@ -720,6 +844,7 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
+    #[cfg_attr(miri, ignore = "`bulk_term_sizes_and_depth_refusals_match_streaming` loads as many rows")]
     fn parallel_admission_keeps_streaming_boundaries_and_duplicates() {
         for duplicates in [false, true] {
             let source = (0..3200)
@@ -767,6 +892,7 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
+    #[cfg_attr(miri, ignore = "`bulk_term_sizes_and_depth_refusals_match_streaming` loads as many rows")]
     fn parallel_occurrences_and_error_suffix_match_streaming_without_reparse() {
         for newline in ["\n", "\r\n", "\r"] {
             let prefix = (0..3200)
@@ -829,7 +955,9 @@ mod tests {
             "<urn:s> <http://ex/%zz> _:b _:g .",
             "VERSION \"1.2\"",
         ];
-        for n in [4, 3200] {
+        // Under Miri, `bulk_term_sizes_and_depth_refusals_match_streaming` covers the parallel side.
+        let sizes: &[usize] = if cfg!(miri) { &[4] } else { &[4, 3200] };
+        for &n in sizes {
             for newline in ["\n", "\r\n", "\r"] {
                 let mut lines: Vec<_> = (0..n).map(row).collect();
                 for (i, line) in native_only.iter().enumerate() {
@@ -934,6 +1062,9 @@ mod tests {
         for (first, second) in lines
             .iter()
             .flat_map(|first| lines.iter().map(move |second| (first, second)))
+            // Under Miri, each step moves the first line by two and the second by one, so the
+            // second lines come from the start of the list, where the accepted ones are.
+            .step_by(if cfg!(miri) { 2 * lines.len() + 1 } else { 1 })
         {
             for newline in ["\n", "\r\n", "\r"] {
                 let source = format!("{first}{newline}{second}{newline}<urn:z> <urn:p> <urn:o> .");
@@ -1060,10 +1191,12 @@ mod tests {
     #[cfg(feature = "parallel")]
     #[test]
     fn bulk_term_sizes_and_depth_refusals_match_streaming() {
+        // Under Miri, as many rows but few distinct ones.
+        let subjects = if cfg!(miri) { 7 } else { 3200 };
         let prefix = (0..3200)
-            .map(|i| format!("<urn:s{i}> <urn:p> <urn:o> <urn:g> .\n"))
+            .map(|i| format!("<urn:s{}> <urn:p> <urn:o> <urn:g> .\n", i % subjects))
             .collect::<String>();
-        for depth in [3, 65] {
+        for depth in [3, 65].into_iter().take(if cfg!(miri) { 1 } else { 2 }) {
             let mut object = "\"bonjour\"@fr".to_owned();
             for _ in 0..depth {
                 object = format!("<<( <urn:a> <urn:b> {object} )>>");

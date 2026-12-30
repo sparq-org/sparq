@@ -67,6 +67,9 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 cd "$ROOT"
+# shellcheck source=scripts/lib/same-box.sh
+source "$HERE/../lib/same-box.sh"
+sb_init reason-ql-same-box
 
 ONLY="${ONLY:-sparq ontop}"
 OUT_DIR="${OUT_DIR:-/tmp/reason-ql-same-box-results}"
@@ -80,9 +83,6 @@ ONTOP_VERSION="${ONTOP_VERSION:-5.3.0}"
 ONTOP_DIR="${ONTOP_DIR:-/tmp/ontop-cli}"
 JENA_VERSION="${JENA_VERSION:-5.4.0}"
 JENA_HOME="${JENA_HOME:-/tmp/jena-riot/apache-jena-$JENA_VERSION}"
-
-log() { printf '[reason-ql-same-box] %s\n' "$*" >&2; }
-want() { [[ " $ONLY " == *" $1 "* ]]; }
 
 SPARQ_BIN="$ROOT/target/release/examples/ql_npd_requiem_bench"
 
@@ -98,6 +98,7 @@ fi
 mkdir -p "$OUT_DIR"
 GATHER="/tmp/reason-ql-gather"
 mkdir -p "$GATHER"
+sb_scratch reason-ql-same-box 1 "$GATHER"
 GIT_COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 
 # ---- 0. engines --------------------------------------------------------------
@@ -112,7 +113,9 @@ if want ontop && [ ! -x "$ONTOP_BIN" ]; then
   log "downloading Ontop CLI $ONTOP_VERSION to $ONTOP_DIR (Apache-2.0, gather-only)"
   curl -sSL -o "$ONTOP_DIR/ontop-cli.zip" \
     "https://github.com/ontop/ontop/releases/download/ontop-$ONTOP_VERSION/ontop-cli-$ONTOP_VERSION.zip" || true
-  [ -f "$ONTOP_DIR/ontop-cli.zip" ] && unzip -oq "$ONTOP_DIR/ontop-cli.zip" -d "$ONTOP_DIR" || true
+  if [ -f "$ONTOP_DIR/ontop-cli.zip" ]; then
+    unzip -oq "$ONTOP_DIR/ontop-cli.zip" -d "$ONTOP_DIR" || true
+  fi
   [ -x "$ONTOP_BIN" ] || log "Ontop CLI unavailable — Ontop columns will record an honest ERROR"
 fi
 
@@ -199,7 +202,7 @@ run_ontop_endtoend() { # $1=owl $2=mapping $3=properties $4=queries-dir $5=out-t
     [ -e "$q" ] || continue
     id="$(basename "$q" .rq)"
     start="$(python3 -c 'import time;print(f"{time.time():.6f}")')"
-    if timeout "$TIMEOUT_S" "$ONTOP_BIN" query -t "$owl" -m "$mapping" -p "$props" \
+    if sb_timed "$TIMEOUT_S" "$ONTOP_BIN" query -t "$owl" -m "$mapping" -p "$props" \
         -q "$q" -o "$GATHER/ontop-ans-$id.csv" >/dev/null 2>"$GATHER/ontop-$id.err"; then
       end="$(python3 -c 'import time;print(f"{time.time():.6f}")')"
       elapsed="$(python3 -c "print(f'{($end-$start)*1000:.3f}')")"
@@ -340,7 +343,7 @@ for SUITE in $REASON_QL_SUITES; do
     [ -z "$NPD_OWL" ] && NPD_OWL="$(find "$NPD_DIR" -iname '*.owl' | head -1 || true)"
     [ -z "$NPD_OWL" ] && { log "no .owl in npd-benchmark clone — suite npd SKIPPED"; continue; }
     NPD_NT="$GATHER/npd.nt"
-    [ -f "$NPD_NT" ] || "$RIOT" --output=ntriples "$NPD_OWL" > "$NPD_NT" 2>"$GATHER/npd.riot.err" || {
+    sb_cached_nt "$NPD_OWL" "$NPD_NT" "$GATHER/npd.riot.err" || {
       log "riot OWL→NT failed for $NPD_OWL — suite npd SKIPPED"; continue; }
     NPD_QUERIES="$GATHER/npd-queries"
     mkdir -p "$NPD_QUERIES"
@@ -356,7 +359,7 @@ for SUITE in $REASON_QL_SUITES; do
     if [ -z "$NPD_ABOX" ] && [ -n "${NPD_JDBC_PROPERTIES:-}" ] && [ -x "$ONTOP_BIN" ] && [ -n "$NPD_MAPPING" ]; then
       log "ontop materialize: NPD OBDA instance → RDF (same-data leg)"
       NPD_ABOX="$GATHER/npd-data.nt"
-      timeout "$TIMEOUT_S" "$ONTOP_BIN" materialize -t "$NPD_OWL" -m "$NPD_MAPPING" \
+      sb_timed "$TIMEOUT_S" "$ONTOP_BIN" materialize -t "$NPD_OWL" -m "$NPD_MAPPING" \
         -p "$NPD_JDBC_PROPERTIES" -f ntriples -o "$NPD_ABOX" 2>"$GATHER/npd-materialize.err" \
         || { log "ontop materialize failed — sparq runs witness-ABox equivalence only"; NPD_ABOX=""; }
     fi
@@ -403,9 +406,9 @@ for SUITE in $REASON_QL_SUITES; do
       OWL="$(find "$REQ_DIR" -iname "$ONT.owl" | head -1 || true)"
       [ -z "$OWL" ] && { log "requiem/$ONT: ontology not found in zip — skipping"; continue; }
       NT="$GATHER/requiem-$ONT.nt"
-      [ -f "$NT" ] || "$RIOT" --output=ntriples "$OWL" > "$NT" 2>"$GATHER/requiem-$ONT.riot.err" || {
+      sb_cached_nt "$OWL" "$NT" "$GATHER/requiem-$ONT.riot.err" || {
         log "riot OWL→NT failed for $OWL — skipping $ONT"; continue; }
-      QSRC="$(grep -rl -- '<-' "$REQ_DIR" 2>/dev/null | grep -i "/$ONT[._-]" | head -1 || true)"
+      QSRC="$(grep -rl -- '<-' "$REQ_DIR" 2>/dev/null | grep -i "/${ONT}[._-]" | head -1 || true)"
       [ -z "$QSRC" ] && QSRC="$(find "$REQ_DIR" -iname "$ONT*.txt" | head -1 || true)"
       [ -z "$QSRC" ] && { log "requiem/$ONT: no datalog query file found — skipping"; continue; }
       QDIR="$GATHER/requiem-$ONT-queries"

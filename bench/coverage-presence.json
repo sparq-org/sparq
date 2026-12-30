@@ -31,6 +31,10 @@
       "had_integration_dir": true,
       "min_tests": 2
     },
+    "sparq-codec": {
+      "had_integration_dir": true,
+      "min_tests": 9
+    },
     "sparq-conformance": {
       "had_integration_dir": true,
       "min_tests": 10
@@ -61,7 +65,15 @@
     },
     "sparq-e2ee-ng": {
       "had_integration_dir": true,
-      "min_tests": 90
+      "min_tests": 257
+    },
+    "sparq-e2ee-ng-broker": {
+      "had_integration_dir": true,
+      "min_tests": 62
+    },
+    "sparq-e2ee-sync": {
+      "had_integration_dir": true,
+      "min_tests": 67
     },
     "sparq-engine": {
       "had_integration_dir": true,
@@ -81,6 +93,10 @@
       "had_integration_dir": true,
       "min_tests": 150
     },
+    "sparq-fedclient-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 4
+    },
     "sparq-fedplan": {
       "had_integration_dir": true,
       "min_tests": 50
@@ -89,14 +105,26 @@
       "had_integration_dir": false,
       "min_tests": 115
     },
+    "sparq-fedplan-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 6
+    },
     "sparq-forms": {
       "had_integration_dir": true,
       "min_tests": 44,
       "note": "[GPT-5.6] sq-ncrhx: current source scan counts 44 #[test] attributes across src/ and tests/; the crate keeps its tests/ integration directory."
     },
+    "sparq-forms-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 3
+    },
     "sparq-geo": {
       "had_integration_dir": true,
       "min_tests": 85
+    },
+    "sparq-geo-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 9
     },
     "sparq-gpu": {
       "had_integration_dir": true,
@@ -186,6 +214,10 @@
       "had_integration_dir": false,
       "min_tests": 61
     },
+    "sparq-n3-patch": {
+      "had_integration_dir": true,
+      "min_tests": 14
+    },
     "sparq-nlq": {
       "had_integration_dir": true,
       "min_tests": 9
@@ -198,9 +230,17 @@
       "had_integration_dir": true,
       "min_tests": 130
     },
+    "sparq-policy-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 2
+    },
     "sparq-prov": {
       "had_integration_dir": true,
       "min_tests": 30
+    },
+    "sparq-prov-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 3
     },
     "sparq-py": {
       "had_integration_dir": true,
@@ -306,6 +346,10 @@
       "had_integration_dir": true,
       "min_tests": 55
     },
+    "sparq-vectors-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 9
+    },
     "sparq-wac-oracle": {
       "had_integration_dir": true,
       "min_tests": 30
@@ -313,6 +357,10 @@
     "sparq-wasm": {
       "had_integration_dir": false,
       "min_tests": 14
+    },
+    "sparq-whir": {
+      "had_integration_dir": true,
+      "min_tests": 34
     },
     "sparq-wrapper": {
       "had_integration_dir": true,
@@ -329,6 +377,14 @@
     "sparq-zk-compose": {
       "had_integration_dir": true,
       "min_tests": 147
+    },
+    "sparq-zk-exact": {
+      "had_integration_dir": true,
+      "min_tests": 443
+    },
+    "sparq-zk-exact-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 4
     },
     "sparq-zk-query": {
       "had_integration_dir": true,

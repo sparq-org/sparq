@@ -956,9 +956,11 @@ fn formula_equality_is_the_same_after_a_round_trip() {
     };
     let original = closure(src);
     // The comparisons really ran, both ways, including against the parsed formulae.
-    for want in ["f1\"), Iri(\"http://ex/eq\"), Iri(\"http://ex/f2", "f1\"), Iri(\"http://ex/ne\"), Iri(\"http://ex/f3", "f8\"), Iri(\"http://ex/eq\"), Iri(\"http://ex/parsed\")", "f3\"), Iri(\"http://ex/eq\"), Iri(\"http://ex/parsedVar\")"] {
+    for want in ["f1\"), Iri(\"http://ex/eq\"), Iri(\"http://ex/f2", "f1\"), Iri(\"http://ex/ne\"), Iri(\"http://ex/f8", "f8\"), Iri(\"http://ex/eq\"), Iri(\"http://ex/parsed\")", "f3\"), Iri(\"http://ex/eq\"), Iri(\"http://ex/parsedVar\")"] {
         assert!(original.iter().any(|f| f.contains(want)), "{want}: {original:#?}");
     }
+    // The free universals of `:f1` and `:f3` can be given one value (GH #7733).
+    assert!(!original.iter().any(|f| f.contains("f1\"), Iri(\"http://ex/ne\"), Iri(\"http://ex/f3")), "{original:#?}");
     let doc = reason_n3_pass_all(src, RuleVars::N3).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(closure(&doc), original, "{doc}");
 }

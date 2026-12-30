@@ -74,7 +74,9 @@ run_gc() {  # run_gc <args...>
   set -e
 }
 # helper assertions over the last run's output
-out_has()    { printf '%s\n' "$GC_OUT" | grep -qF "$1"; }
+# No `printf | grep -q`: grep stops at its first match, and with `pipefail` the write that is then
+# cut off turns a match into a failure.
+out_has()    { grep -qF "$1" <<< "$GC_OUT"; }
 wt_exists()  { [ -d "${WTROOT}/$1" ]; }
 
 # --------------------------------------------------------------------------- #
@@ -115,26 +117,26 @@ run_gc --dry-run
 if out_has "not-merged-not-gone" && out_has "$WTROOT/completed-wf"; then note_pass; else
   note_fail "default (no flag): completed-wf should be KEPT as not-merged-not-gone"; fi
 # and it must NOT appear as a safe COMPLETED-PUSHED removal.
-if printf '%s\n' "$GC_OUT" | grep -q 'COMPLETED-PUSHED'; then
+if grep -q 'COMPLETED-PUSHED' <<< "$GC_OUT"; then
   note_fail "default (no flag): COMPLETED-PUSHED leaked without --reclaim-completed"; else note_pass; fi
 
 # --------------------------------------------------------------------------- #
 # 2. WITH --reclaim-completed (dry-run): completed-wf is COMPLETED-PUSHED (safe to remove)…
 # --------------------------------------------------------------------------- #
 run_gc --dry-run --reclaim-completed
-if printf '%s\n' "$GC_OUT" | grep -F "$WTROOT/completed-wf" | grep -q 'COMPLETED-PUSHED'; then note_pass; else
+if grep -F "$WTROOT/completed-wf" <<< "$GC_OUT" | grep 'COMPLETED-PUSHED' > /dev/null; then note_pass; else
   note_fail "reclaim-completed: completed-wf should be COMPLETED-PUSHED"; fi
 # …the human-named completed worktree is NOT (workflow-named only)…
 if out_has "not-merged-not-workflow" && out_has "$WTROOT/completed-human"; then note_pass; else
   note_fail "reclaim-completed: feat/-named completed worktree should be not-merged-not-workflow (KEEP)"; fi
 # …dirty-wf is KEPT (dirty)…
-if printf '%s\n' "$GC_OUT" | grep -F "$WTROOT/dirty-wf" | grep -q 'dirty'; then note_pass; else
+if grep -F "$WTROOT/dirty-wf" <<< "$GC_OUT" | grep 'dirty' > /dev/null; then note_pass; else
   note_fail "reclaim-completed: dirty-wf should be KEPT (dirty)"; fi
 # …unpushed-wf is KEPT (unpushed)…
-if printf '%s\n' "$GC_OUT" | grep -F "$WTROOT/unpushed-wf" | grep -q 'unpushed='; then note_pass; else
+if grep -F "$WTROOT/unpushed-wf" <<< "$GC_OUT" | grep 'unpushed=' > /dev/null; then note_pass; else
   note_fail "reclaim-completed: unpushed-wf should be KEPT (unpushed=…)"; fi
 # …merged-wf is MERGED (always safe, flag-independent).
-if printf '%s\n' "$GC_OUT" | grep -F "$WTROOT/merged-wf" | grep -q 'MERGED'; then note_pass; else
+if grep -F "$WTROOT/merged-wf" <<< "$GC_OUT" | grep 'MERGED' > /dev/null; then note_pass; else
   note_fail "reclaim-completed: merged-wf should be MERGED"; fi
 
 # --------------------------------------------------------------------------- #
@@ -152,7 +154,7 @@ run_gc --apply --reclaim-completed
 # completed-wf still exists (kept: in use) …
 if wt_exists completed-wf; then note_pass; else note_fail "IN-USE: completed-wf removed despite a live process inside it"; fi
 # … and the broom logged it as in-use somewhere (SKIP or in-use keep).
-if printf '%s\n' "$GC_OUT" | grep -qiE 'in.?use'; then note_pass; else
+if grep -qiE 'in.?use' <<< "$GC_OUT"; then note_pass; else
   note_fail "IN-USE: broom did not report completed-wf as in-use"; fi
 kill "$INUSE_PID" 2>/dev/null || true; wait "$INUSE_PID" 2>/dev/null || true; INUSE_PID=""
 

@@ -35,7 +35,7 @@
 //! RDF 1.2 triple term) plus an **engine-driven random battery** (random graphs
 //! queried through the real engine — the same generator style as the engine's exec tests).
 
-use oxrdf::{BlankNode, Literal, NamedNode, Term, Triple, Variable};
+use oxrdf::{BaseDirection, BlankNode, Literal, NamedNode, Term, Triple, Variable};
 use sparesults::{QueryResultsFormat, QueryResultsParser, ReaderQueryResultsParserOutput};
 use sparq_engine::{query, QueryResult};
 use sparq_server::results::{ask_to_json, ask_to_xml, select_to_csv, select_to_tsv, select_to_xml};
@@ -342,6 +342,28 @@ fn oracle_multi_var_with_unbound_cells_roundtrip() {
         ],
     };
     check_all_formats("multi-var-unbound", &r, true); // ordered: rows must keep sequence
+}
+
+/// A base direction is part of the term, so every lossless format carries it.
+#[test]
+fn oracle_directional_literals_roundtrip() {
+    let directional = |value: &str, tag: &str, direction| {
+        Term::Literal(Literal::new_directional_language_tagged_literal(value, tag, direction).unwrap())
+    };
+    let r = QueryResult {
+        vars: vars(&["o"]),
+        rows: vec![
+            vec![Some(directional("\u{645}\u{631}\u{62d}\u{628}\u{627}", "ar", BaseDirection::Rtl))],
+            vec![Some(directional("a <b> & \"c\"\t", "en-GB", BaseDirection::Ltr))],
+            vec![Some(lang("same", "en"))],
+            vec![Some(Term::Triple(Box::new(Triple::new(
+                NamedNode::new_unchecked("http://ex/s"),
+                NamedNode::new_unchecked("http://ex/p"),
+                directional("nested", "he", BaseDirection::Rtl),
+            ))))],
+        ],
+    };
+    check_all_formats("directional", &r, true);
 }
 
 #[test]

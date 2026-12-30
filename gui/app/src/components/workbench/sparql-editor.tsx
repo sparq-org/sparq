@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button";
 import { EDITOR_LAYER_CLASS, HighlightLayer } from "@/components/workbench/highlight-layer";
 import { cn } from "@/lib/utils";
 import { handleEditorKeyDown } from "@/lib/editor-keys";
+import { useSparqlCompletion } from "@/components/workbench/sparql-completion";
 import {
   tokenizeSparql,
   missingCommonPrefixes,
@@ -63,6 +64,8 @@ export function WorkbenchSparqlEditor({
   tabIndents = true,
 }: SparqlEditorProps) {
   const preRef = React.useRef<HTMLPreElement>(null);
+  const textareaRef = React.useRef<HTMLTextAreaElement>(null);
+  const completion = useSparqlCompletion({ value, onChange, textareaRef, mirrorRef: preRef });
 
   // Keep the highlight layer's scroll offset in lockstep with the textarea (long queries that
   // overflow vertically/horizontally must scroll both layers together).
@@ -73,16 +76,13 @@ export function WorkbenchSparqlEditor({
     }
   }, []);
 
-  // (sq-rcuvq) Merge editor hotkeys (Ctrl+/, Tab, Shift+Tab) with any parent-provided handler.
-  // The hotkeys handler calls e.preventDefault() for its keys; the parent handler (e.g.
-  // Ctrl+Enter → run query) is always called after so its own keys still fire.
-  const mergedKeyDown = React.useCallback(
-    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      if (tabIndents || e.key !== "Tab") handleEditorKeyDown(e, "#", onChange);
-      onKeyDown?.(e);
-    },
-    [onChange, onKeyDown, tabIndents],
-  );
+  // The completion popup sees a key first, then the editor hotkeys (Ctrl+/, Tab, Shift+Tab),
+  // then the parent (e.g. Ctrl+Enter → run query). (sq-rcuvq)
+  const mergedKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (completion.onKeyDown(e)) return;
+    if (tabIndents || e.key !== "Tab") handleEditorKeyDown(e, "#", onChange);
+    onKeyDown?.(e);
+  };
 
   // The well-known prefixes the query USES but does not DECLARE — the one-click "add prefixes"
   // affordance. Empty (hidden) when the query already declares everything it uses.
@@ -103,21 +103,30 @@ export function WorkbenchSparqlEditor({
             tauri-driver e2e (gui/e2e/run-e2e.mjs) keeps finding the editor. */}
         <textarea
           {...textareaData}
+          ref={textareaRef}
           id={id}
           aria-label={ariaLabel}
           value={value}
           spellCheck={false}
           autoCapitalize="off"
           autoCorrect="off"
-          onChange={(e) => onChange(e.target.value)}
+          {...completion.textareaProps}
+          onChange={(e) => {
+            onChange(e.target.value);
+            completion.onInput(e.target);
+          }}
           onKeyDown={mergedKeyDown}
-          onScroll={(e) => syncScroll(e.currentTarget)}
+          onScroll={(e) => {
+            syncScroll(e.currentTarget);
+            completion.onScroll();
+          }}
           className={cn(
             "absolute inset-0 block h-full w-full resize-none bg-transparent text-transparent caret-foreground outline-none",
             "selection:bg-primary/30",
             EDITOR_LAYER_CLASS,
           )}
         />
+        {completion.popup}
       </div>
 
       {missing.length > 0 && (

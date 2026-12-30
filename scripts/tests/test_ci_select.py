@@ -400,6 +400,17 @@ class FailClosedMainTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(obj["mode"], "full")
 
+    def test_empty_or_unresolved_workspace_members_fail_full(self):
+        meta = _synthetic_meta()
+        changed = self._write("crates/app/src/lib.rs\n", suffix=".txt")
+        for ids in ([], [*meta["workspace_members"], "crates/*"]):
+            with self.subTest(ids=ids):
+                path = self._write(json.dumps(dict(meta, workspace_members=ids)))
+                _, obj = self._run_main(["--metadata-file", path, "--changed-file", changed,
+                                         "--repo-root", ROOT])
+                self.assertEqual(obj["mode"], "full")
+                self.assertIn("workspace_members", obj["reason"])
+
     def test_nonexistent_metadata_file_fails_full(self):
         changed = self._write("crates/app/src/lib.rs\n", suffix=".txt")
         code, obj = self._run_main(["--metadata-file", "/no/such/meta.json",
@@ -735,16 +746,13 @@ class MapSafeChangeClassTests(unittest.TestCase):
         self.assertEqual(cs.classify_change(["site/index.tsx"], []), "engine")
 
     def test_first_match_wins_keeps_the_zk_anchor_engine(self):
-        # sq-1s2.4 attributes two site/ files to sparq-zk-compose with entries that
-        # sit BEFORE the `site/**` safe entry. A `crates = [...]` first match is not
-        # a safe verdict, so the anchor edit still classifies engine and re-runs the
-        # drift guard.
+        # The entry for the site's age encodings sits BEFORE the `site/**` safe entry. A
+        # `crates = [...]` first match is not a safe verdict, so a change of the file
+        # still classifies engine and re-runs sparq-zk-compose's drift test.
+        anchor = "site/src/data/zk-age-operand-enc.generated.json"
+        self.assertEqual(cs.classify_change([anchor], self.real_map), "engine")
         self.assertEqual(
-            cs.classify_change(["site/src/lib/zk-prover.ts"], self.real_map), "engine"
-        )
-        self.assertEqual(
-            cs.classify_change(["site/scripts/capture-zk-manifest.mjs"], self.real_map),
-            "engine",
+            cs.classify_change(["site/src/lib/zk-prover.ts"], self.real_map), "map-safe"
         )
 
     def test_a_safe_entry_cannot_rescue_a_full_run_trigger(self):
@@ -1210,16 +1218,52 @@ class RealMetadataShapeTests(unittest.TestCase):
                 self.assertIn(seed, ws.members,
                               f"{lane} seed {seed!r} is not a workspace member")
 
-    def test_geo_only_pr_skips_fuzz_and_wasm(self):
-        # ACCEPTANCE: a geo-only PR skips the sparq-core fuzz smoke + wasm builds.
-        # sparq-geo is a reverse-graph leaf; none of the fuzz/wasm seeds depend on
-        # it, so neither lane is affected (skipped-green).
-        sel = cs.select(["crates/sparq-geo/src/lib.rs"], self.meta)
+    def test_exact_bindings_select_wasm_directly_and_through_whir(self):
+        import tomllib
+        seeds = cs._LANE_SEEDS["wasm"]
+        self.assertEqual(tomllib.loads(MAP_FILE.read_text())["lanes"]["wasm"], seeds)
+        for crate in ("sparq-zk-exact-wasm", "sparq-zk-exact", "sparq-whir"):
+            with self.subTest(crate=crate):
+                sel = cs.select([f"crates/{crate}/src/lib.rs"], self.meta)
+                self.assertEqual(sel.mode, "selected")
+                self.assertIn("sparq-zk-exact-wasm", sel.affected)
+                self.assertTrue(cs.lane_runs(sel, seeds))
+
+    def test_policy_bundle_runs_wasm(self):
+        for crate in ("sparq-policy-wasm", "sparq-policy"):
+            with self.subTest(crate=crate):
+                sel = cs.select([f"crates/{crate}/src/lib.rs"], self.meta)
+                self.assertEqual(sel.mode, "selected")
+                self.assertIn("sparq-policy-wasm", sel.affected)
+                self.assertTrue(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]))
+
+    def test_geo_and_vector_prs_run_their_wasm_bundles_without_core_fuzz(self):
+        for crate in ("sparq-geo", "sparq-vectors"):
+            with self.subTest(crate=crate):
+                sel = cs.select([f"crates/{crate}/src/lib.rs"], self.meta)
+                self.assertEqual(sel.mode, "selected")
+                self.assertFalse(cs.lane_runs(sel, cs._LANE_SEEDS["fuzz"]))
+                self.assertIn(f"{crate}-wasm", sel.affected)
+                self.assertIn(f"{crate}-wasm", cs._LANE_SEEDS["wasm"])
+                self.assertTrue(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]))
+
+    def test_workbench_plans_and_lineage_run_their_wasm_bundles(self):
+        for name in ("fedclient", "prov"):
+            bundle = f"sparq-{name}-wasm"
+            for crate in (f"sparq-{name}", bundle):
+                with self.subTest(crate=crate):
+                    sel = cs.select([f"crates/{crate}/src/lib.rs"], self.meta)
+                    self.assertEqual(sel.mode, "selected")
+                    self.assertIn(bundle, sel.affected)
+                    self.assertIn(bundle, cs._LANE_SEEDS["wasm"])
+                    self.assertTrue(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]))
+
+    def test_hdt_only_pr_skips_fuzz_and_wasm(self):
+        # Neither the fuzz seeds nor the browser bundles depend on HDT.
+        sel = cs.select(["crates/sparq-hdt/src/lib.rs"], self.meta)
         self.assertEqual(sel.mode, "selected")
-        self.assertFalse(cs.lane_runs(sel, cs._LANE_SEEDS["fuzz"]),
-                         "geo-only PR must SKIP the fuzz lane")
-        self.assertFalse(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]),
-                         "geo-only PR must SKIP the wasm lane")
+        self.assertFalse(cs.lane_runs(sel, cs._LANE_SEEDS["fuzz"]))
+        self.assertFalse(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]))
 
     def test_core_pr_runs_fuzz_and_wasm(self):
         # ACCEPTANCE: a sparq-core PR still runs both — every fuzz seed and every

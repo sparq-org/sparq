@@ -27,7 +27,7 @@
 # NO NUMBERS ARE BAKED IN. This script measures and prints; it asserts no thresholds and
 # carries no expected values. Readings taken on a shared/work box are NON-CANONICAL by
 # construction — a canonical reading needs the quiet-box protocol (see bench/ec2-bench.sh and
-# the `quiet_box_sensitive` flag on this benchmark in bench/benchmarks.toml).
+# the `quiet_box_sensitive` flag on this benchmark in bench/benchmarks.d/construct-stream.toml).
 #
 # GATES BEFORE STOPWATCH (repo convention). Before any timing is reported the run proves the
 # two arms agree: the streamed GET body must be byte-length-identical to the `Content-Length`

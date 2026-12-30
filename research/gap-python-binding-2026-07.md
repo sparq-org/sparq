@@ -7,7 +7,7 @@ matched-config deltas are the robust reads; absolute wall-clock is indicative. -
 **Status:** first read complete; binding layer measured THIN, but a structural
 **feature-parity gap in the shipped wheel** was found and root-caused → **P1 bead
 `sq-11664`**. **Bead:** sq-hmd7l.18. **Epic:** sq-hmd7l. **Registry suite:**
-`python-bindings-bench` (bench/benchmarks.toml).
+`python-bindings-bench` (bench/benchmarks.d/).
 **Box:** shared work box — EC2 **r7g.2xlarge** (Graviton, aarch64, 8 vCPU, 61 GiB),
 NOT a quiet bench box; numbers are **non-canonical**.
 

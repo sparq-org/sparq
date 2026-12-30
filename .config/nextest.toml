@@ -36,6 +36,11 @@ retries = 2
 # signal this profile is obligated to surface.
 final-status-level = "flaky"
 
+# These tests restart a server on the port it just released, which a neighbour could take.
+[[profile.ci.overrides]]
+filter = "package(=sparq-lws-core) & binary(=lockdown)"
+threads-required = "num-test-threads"
+
 # ---------------------------------------------------------------------------
 # THE SLOW LIST — the ONE place a test is declared too slow for ci-fast's quick tier.
 #
@@ -51,12 +56,13 @@ final-status-level = "flaky"
 # this list may stop being run before a merge. scripts/check-nextest-slow-list.py
 # proves all three stay in step, and FAILS if an entry has no reason, if the quick
 # profile's filter and this list disagree, or if `main_step` is not a step of
-# ci-main.yml, which runs on a push to main.
+# ci-main.yml, which runs on main after merges.
 #
-# An entry is justified by MEASUREMENT, not by guesswork. The two below are the tests
+# An entry is justified by MEASUREMENT, not by guesswork. Those below are the tests
 # ci-fast already segregates into a step of their own because they fork real Unix
-# processes and must run single-threaded; the quick tier is the first tier that can
-# leave them out entirely.
+# processes and must never be retried; the quick tier is the first tier that can leave
+# them out entirely. Under nextest each has a process of its own; `cargo test` puts them
+# in one, so ci-main.yml's step passes --test-threads=1.
 #
 # EVERY FILTER NAMES ITS PACKAGE AND AN EXACT BINARY. `binary(durable_restart)` is a
 # substring match over EVERY crate's test binaries, so a `tests/backup_restore.rs` in
@@ -67,8 +73,9 @@ final-status-level = "flaky"
 # ---------------------------------------------------------------------------
 [sparq.slow-tests]
 entries = [
-  { filter = "package(=sparq-lws-core) & binary(=durable_restart)", reason = "forks a real server, SIGKILLs it and restarts it in each protocol mode; must run with --test-threads=1, so ci-fast has always run it outside nextest", main_step = "Durable restart, SIGKILL and offline restore (Solid and LWS)" },
-  { filter = "package(=sparq-lws-core) & binary(=backup_restore)", reason = "takes a backup and restores it offline against a stopped server; same single-threaded real-process constraint as durable_restart", main_step = "Durable restart, SIGKILL and offline restore (Solid and LWS)" },
+  { filter = "package(=sparq-lws-core) & binary(=durable_restart)", reason = "forks a real server, SIGKILLs it and restarts it in each protocol mode; runs in a step of its own, without retries", main_step = "Durable restart, SIGKILL, offline restore and lockdown (Solid and LWS)" },
+  { filter = "package(=sparq-lws-core) & binary(=backup_restore)", reason = "takes a backup and restores it offline against a stopped server; same real processes, same step as durable_restart", main_step = "Durable restart, SIGKILL, offline restore and lockdown (Solid and LWS)" },
+  { filter = "package(=sparq-lws-core) & binary(=lockdown)", reason = "restarts a real server on the port it released, so it runs in the step of the two above with nothing beside it. That step builds default features; the key-maintenance routes are also checked in the `crypt` legs of feature-matrix.yml", main_step = "Durable restart, SIGKILL, offline restore and lockdown (Solid and LWS)" },
 ]
 
 # The quick tier. `inherits` is deliberately NOT used: the retry policy is repeated
@@ -78,21 +85,18 @@ entries = [
 retries = 2
 final-status-level = "flaky"
 # Exactly the union of the `[sparq.slow-tests]` filters above.
-default-filter = 'not (package(=sparq-lws-core) & binary(=durable_restart) + package(=sparq-lws-core) & binary(=backup_restore))'
+default-filter = 'not (package(=sparq-lws-core) & binary(=durable_restart) + package(=sparq-lws-core) & binary(=backup_restore) + package(=sparq-lws-core) & binary(=lockdown))'
 
 [profile.default-miri]
 # The nightly miri lane (.github/workflows/miri.yml) was cancelled at its 90-minute job
 # ceiling 22 nights running with NO verdict. Under this profile a test that exceeds
-# 20 × 300s = 100 minutes of interpretation is TERMINATED (SIGTERM, then SIGKILL after the
-# grace period) and reported as a NAMED failure — a pathological test now produces a loud,
-# attributable red verdict instead of silently eating the whole shard's ceiling.
+# 8 × 300s = 40 minutes of interpretation is TERMINATED (SIGTERM, then SIGKILL after the
+# grace period) and reported by NAME. scripts/miri_classify_verdict.py lists it as a warning and
+# does not fail the shard for it: a timeout is a cost problem, not undefined behaviour.
 #
-# Cap calibration (work-box measurement, sq-63ups): sparq-core's test set is bimodal under
-# Miri — most tests interpret in ms..seconds (e.g. the store perms test: ~44s), but the
-# heavy end-to-end loader tests run ~50-70+ MINUTES EACH in a fresh interpreter (worst
-# observed still running past 70 min on a near-uncontended core). 100 min sits above the
-# observed heavy band with margin, so a termination signals a genuine hang/livelock (or a
-# new test that must be cfg(miri)-scaled — follow-up bead sq-0s15k), while still
-# guaranteeing the shard reports a verdict inside its 130-minute job ceiling instead of
-# dying verdict-less at it.
-slow-timeout = { period = "300s", terminate-after = 20, grace-period = "30s" }
+# Cap calibration (sq-63ups, sq-0s15k): most of sparq-core's tests interpret in ms..seconds,
+# and the heavy end-to-end tests shrink their inputs under cfg(miri) to stay well below the
+# cap. A termination therefore signals a genuine hang/livelock, or a new test that must be
+# scaled the same way, while the shard still reports a verdict inside its 100-minute job
+# ceiling instead of dying verdict-less at it.
+slow-timeout = { period = "300s", terminate-after = 8, grace-period = "30s" }

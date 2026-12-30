@@ -56,19 +56,19 @@
 //! V2 scan/join dispatch uses dedicated component-witnessed members, legal
 //! only under `DualLeafV2`. Opaque scan/join ids are legal under string-canonical
 //! and legacy `DualLeafV1`, and refused under V2. Neither family is method-independent.
-//! This leaves stage 0's value-lane refusals and the value-FILTER gates closed.
+//! Stage 0 still refuses V1 value members.
 //!
 //! The LANE↔MEMBER check is different in exactly this respect: it needs no method
 //! input, because it decides from the `ProofInputs` alone. It therefore DOES run
 //! verifier-side today, as stage 0 of `prefilter_manifest_structure`. That is a
-//! structural refusal, not a value-lane gate: the value-lane binding edges and
-//! `filter_edge_true` stay closed (sq-j506), which is also why the same stage
-//! refuses a value-lane sub-proof no query edge binds.
+//! structural refusal, not a value-lane gate. Flat verification binds V2 value
+//! members through the query-derived value obligations and refuses a value-lane
+//! sub-proof that no query edge binds.
 //!
 //! # Honesty (load-bearing)
 //!
 //! The whole ZK estate is remediated + internally re-audited but **NOT externally
-//! audited** (sq-qhy4, P0). The `DualLeafV1` method carries the documented INV-VL
+//! audited** (sq-qhy4, P0). Both dual-leaf methods carry the documented INV-VL
 //! downgrade — value↔lexical agreement on the value-FILTER lane is
 //! trusted-issuer-honesty, not machine-enforced (#769 accepted; gap CR-G8). This
 //! resolver enforces the STRUCTURAL legality (no value member against a method

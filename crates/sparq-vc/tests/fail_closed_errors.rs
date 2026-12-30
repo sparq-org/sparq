@@ -130,7 +130,7 @@ fn ecdsa_requires_the_suite_and_the_complete_hash_pair() {
     use sparq_vc::{verify_ecdsa, verify_ecdsa_hash_data};
 
     let signing = p256::ecdsa::SigningKey::from_slice(&[17; 32]).unwrap();
-    let point = signing.verifying_key().to_encoded_point(true);
+    let point = signing.verifying_key().to_sec1_point(true);
     let key = p256_key(point.as_bytes()).unwrap();
     let (triples, ed_proof) = signed_fixture();
     assert!(matches!(
@@ -168,7 +168,7 @@ fn compressed_p256_key_distinguishes_encodings_of_the_same_point() {
     let mut bytes =
         hex::decode("0360fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6").unwrap();
     let key = compressed_p256_key(&bytes).unwrap();
-    let uncompressed = key.to_encoded_point(false);
+    let uncompressed = key.to_sec1_point(false);
     assert_eq!(p256_key(uncompressed.as_bytes()).unwrap(), key);
     assert_eq!(
         compressed_p256_key(uncompressed.as_bytes()),

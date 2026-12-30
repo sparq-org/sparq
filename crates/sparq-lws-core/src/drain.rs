@@ -160,7 +160,8 @@ impl Drain {
         self.wait_for(|phase| phase == Phase::Stopping).await;
     }
 
-    pub(crate) async fn draining(&self) {
+    /// Wait until a drain or shutdown begins, for work that must end before the checkpoint.
+    pub async fn draining(&self) {
         self.wait_for(|phase| matches!(phase, Phase::Draining | Phase::Stopping))
             .await;
     }

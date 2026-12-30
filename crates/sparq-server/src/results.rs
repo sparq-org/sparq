@@ -161,6 +161,11 @@ fn term_to_xml<W: Write + ?Sized>(w: &mut W, t: &Term) -> Res {
             if let Some(lang) = l.language() {
                 w.write_all(b"<literal xml:lang=\"")?;
                 xml_attr_escape(w, lang)?;
+                if let Some(direction) = l.direction() {
+                    // Declared here, not on the root: the head is written before any row
+                    // is seen, and most results have no direction.
+                    write!(w, "\" xmlns:its=\"http://www.w3.org/2005/11/its\" its:version=\"2.0\" its:dir=\"{direction}")?;
+                }
                 w.write_all(b"\">")?;
             } else {
                 let dt = l.datatype();
@@ -399,7 +404,11 @@ fn term_to_tsv<W: Write + ?Sized>(w: &mut W, t: &Term) -> Res {
             w.write_all(b"\"")?;
             if let Some(lang) = l.language() {
                 w.write_all(b"@")?;
-                w.write_all(lang.as_bytes())
+                w.write_all(lang.as_bytes())?;
+                if let Some(direction) = l.direction() {
+                    write!(w, "--{direction}")?;
+                }
+                Ok(())
             } else {
                 let dt = l.datatype();
                 if dt.as_str() != XSD_STRING {

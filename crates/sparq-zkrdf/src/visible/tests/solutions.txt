@@ -1,0 +1,3860 @@
+# Solutions from an evaluator that shares no code with this repository. It was
+# written from the SPARQL and XPath specifications, for a review of the crate.
+# It reads a time without a timezone as UTC and finds different kinds unequal.
+# D: a statement. Q: a query over the statements before it. Then its solutions,
+# R: one row, where `?` is a computed number that is not an integer.
+# I: the objects of the statements with these numbers, for a query with ?x only.
+D :n0 :p "INF"^^xsd:double .
+D :n1 :p "-INF"^^xsd:double .
+D :n2 :p "NaN"^^xsd:double .
+D :n3 :p "-0"^^xsd:double .
+D :n4 :p "0e0"^^xsd:double .
+D :n5 :p "1e400"^^xsd:double .
+D :n6 :p "-1e999"^^xsd:double .
+D :n7 :p "1e-400"^^xsd:double .
+D :n8 :p "4.9e-324"^^xsd:double .
+D :n9 :p "1.5"^^xsd:double .
+D :n10 :p "-2.5"^^xsd:double .
+D :n11 :p "-0.4"^^xsd:double .
+D :n12 :p "0.1"^^xsd:double .
+D :n13 :p "INF"^^xsd:float .
+D :n14 :p "-INF"^^xsd:float .
+D :n15 :p "NaN"^^xsd:float .
+D :n16 :p "-0.0"^^xsd:float .
+D :n17 :p "1e39"^^xsd:float .
+D :n18 :p "-1e39"^^xsd:float .
+D :n19 :p "1e-46"^^xsd:float .
+D :n20 :p "0.1"^^xsd:float .
+D :n21 :p "16777217"^^xsd:float .
+D :n22 :p "2.5"^^xsd:float .
+D :n23 :p "0"^^xsd:integer .
+D :n24 :p "01"^^xsd:integer .
+D :n25 :p "-7"^^xsd:integer .
+D :n26 :p "5"^^xsd:byte .
+D :n27 :p "16777217"^^xsd:integer .
+D :n28 :p "0.0"^^xsd:decimal .
+D :n29 :p "-0.5"^^xsd:decimal .
+D :n30 :p "0.1"^^xsd:decimal .
+D :n31 :p "true"^^xsd:boolean .
+D :n32 :p "0"^^xsd:boolean .
+D :n33 :p "INF" .
+D :n34 :p "-INF" .
+D :n35 :p "+INF" .
+D :n36 :p "inf" .
+D :n37 :p "NaN" .
+D :n38 :p "nan" .
+D :n39 :p "-0" .
+D :n40 :p "-0.0" .
+D :n41 :p "1e999" .
+D :n42 :p "-1e999" .
+D :n43 :p "1e39" .
+D :n44 :p "1e-999" .
+D :n45 :p " 1.5 " .
+D :n46 :p "0x1" .
+D :n47 :p "Infinity" .
+D :n48 :p "01" .
+D :n49 :p "true" .
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(xsd:float(?x))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 37 39 40 41 42 43 44 45 48
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric(xsd:float(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float(?x) = ?x)) }
+I 0 1 3 4 5 6 7 9 10 13 14 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!(xsd:float(?x) = ?x))) }
+I 2 8 11 12 15 31 32 33 34 35 37 39 40 41 42 43 44 45 48
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(xsd:float(?x))) }
+I 0 1 5 6 9 10 11 12 13 14 17 18 20 21 22 24 25 26 27 29 30 31 33 34 35 41 42 43 45 48
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:float(?x))) }
+I 2 3 4 7 8 15 16 19 23 28 32 37 39 40 44
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float(?x) > "0"^^xsd:integer)) }
+I 0 5 9 12 13 17 20 21 22 24 26 27 30 31 33 35 41 43 45 48
+Q SELECT ?x { ?s :p ?x . FILTER((!(xsd:float(?x) > "0"^^xsd:integer))) }
+I 1 2 3 4 6 7 8 10 11 14 15 16 18 19 23 25 28 29 32 34 37 39 40 42 44
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float(?x) = xsd:float(?x))) }
+I 0 1 3 4 5 6 7 8 9 10 11 12 13 14 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 39 40 41 42 43 44 45 48
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float(?x) != xsd:float(?x))) }
+I 2 15 37
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(xsd:float(STR(?x)))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 32 33 34 35 37 39 40 41 42 43 44 45 48
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric(xsd:float(STR(?x))))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float(STR(?x)) = ?x)) }
+I 0 1 3 4 5 6 7 9 10 13 14 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!(xsd:float(STR(?x)) = ?x))) }
+I 2 8 11 12 15 32 33 34 35 37 39 40 41 42 43 44 45 48
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(xsd:float(STR(?x)))) }
+I 0 1 5 6 9 10 11 12 13 14 17 18 20 21 22 24 25 26 27 29 30 33 34 35 41 42 43 45 48
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:float(STR(?x)))) }
+I 2 3 4 7 8 15 16 19 23 28 32 37 39 40 44
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float(STR(?x)) > "0"^^xsd:integer)) }
+I 0 5 9 12 13 17 20 21 22 24 26 27 30 33 35 41 43 45 48
+Q SELECT ?x { ?s :p ?x . FILTER((!(xsd:float(STR(?x)) > "0"^^xsd:integer))) }
+I 1 2 3 4 6 7 8 10 11 14 15 16 18 19 23 25 28 29 32 34 37 39 40 42 44
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float(STR(?x)) = xsd:float(STR(?x)))) }
+I 0 1 3 4 5 6 7 8 9 10 11 12 13 14 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 32 33 34 35 39 40 41 42 43 44 45 48
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float(STR(?x)) != xsd:float(STR(?x)))) }
+I 2 15 37
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float("INF") = ?x)) }
+I 0 5 13 17
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float("-INF") = ?x)) }
+I 1 6 14 18
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float("NaN") = ?x)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float("-0") = ?x)) }
+I 3 4 7 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float("1e999") = ?x)) }
+I 0 5 13 17
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float("1e39") = ?x)) }
+I 0 5 13 17
+Q SELECT ?x { ?s :p ?x . FILTER(IF(isNumeric(xsd:float(?x)), "false"^^xsd:boolean, "true"^^xsd:boolean)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(xsd:double(?x))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 37 39 40 41 42 43 44 45 48
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric(xsd:double(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double(?x) = ?x)) }
+I 0 1 3 4 5 6 7 8 9 10 11 12 13 14 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!(xsd:double(?x) = ?x))) }
+I 2 15 31 32 33 34 35 37 39 40 41 42 43 44 45 48
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(xsd:double(?x))) }
+I 0 1 5 6 8 9 10 11 12 13 14 17 18 20 21 22 24 25 26 27 29 30 31 33 34 35 41 42 43 45 48
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:double(?x))) }
+I 2 3 4 7 15 16 19 23 28 32 37 39 40 44
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double(?x) > "0"^^xsd:integer)) }
+I 0 5 8 9 12 13 17 20 21 22 24 26 27 30 31 33 35 41 43 45 48
+Q SELECT ?x { ?s :p ?x . FILTER((!(xsd:double(?x) > "0"^^xsd:integer))) }
+I 1 2 3 4 6 7 10 11 14 15 16 18 19 23 25 28 29 32 34 37 39 40 42 44
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double(?x) = xsd:double(?x))) }
+I 0 1 3 4 5 6 7 8 9 10 11 12 13 14 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 39 40 41 42 43 44 45 48
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double(?x) != xsd:double(?x))) }
+I 2 15 37
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(xsd:double(STR(?x)))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 32 33 34 35 37 39 40 41 42 43 44 45 48
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric(xsd:double(STR(?x))))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double(STR(?x)) = ?x)) }
+I 0 1 3 4 5 6 7 8 9 10 11 12 13 14 16 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!(xsd:double(STR(?x)) = ?x))) }
+I 2 15 17 18 19 20 21 32 33 34 35 37 39 40 41 42 43 44 45 48
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(xsd:double(STR(?x)))) }
+I 0 1 5 6 8 9 10 11 12 13 14 17 18 19 20 21 22 24 25 26 27 29 30 33 34 35 41 42 43 45 48
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:double(STR(?x)))) }
+I 2 3 4 7 15 16 23 28 32 37 39 40 44
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double(STR(?x)) > "0"^^xsd:integer)) }
+I 0 5 8 9 12 13 17 19 20 21 22 24 26 27 30 33 35 41 43 45 48
+Q SELECT ?x { ?s :p ?x . FILTER((!(xsd:double(STR(?x)) > "0"^^xsd:integer))) }
+I 1 2 3 4 6 7 10 11 14 15 16 18 23 25 28 29 32 34 37 39 40 42 44
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double(STR(?x)) = xsd:double(STR(?x)))) }
+I 0 1 3 4 5 6 7 8 9 10 11 12 13 14 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 32 33 34 35 39 40 41 42 43 44 45 48
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double(STR(?x)) != xsd:double(STR(?x)))) }
+I 2 15 37
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double("INF") = ?x)) }
+I 0 5 13 17
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double("-INF") = ?x)) }
+I 1 6 14 18
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double("NaN") = ?x)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double("-0") = ?x)) }
+I 3 4 7 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double("1e999") = ?x)) }
+I 0 5 13 17
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double("1e39") = ?x)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(IF(isNumeric(xsd:double(?x)), "false"^^xsd:boolean, "true"^^xsd:boolean)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric((?x * "1e308"^^xsd:double))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric((?x * "1e308"^^xsd:double)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean((?x * "1e308"^^xsd:double))) }
+I 0 1 5 6 8 9 10 11 12 13 14 17 18 20 21 22 24 25 26 27 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!(?x * "1e308"^^xsd:double))) }
+I 2 3 4 7 15 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean((?x * "1e308"^^xsd:double)))) }
+I 2 3 4 7 15 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "1e308"^^xsd:double) = ?x)) }
+I 0 1 3 4 5 6 7 13 14 16 17 18 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "1e308"^^xsd:double) != ?x)) }
+I 2 8 9 10 11 12 15 20 21 22 24 25 26 27 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "1e308"^^xsd:double) = "0"^^xsd:integer)) }
+I 3 4 7 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "1e308"^^xsd:double) < "0"^^xsd:integer)) }
+I 1 6 10 11 14 18 25 29
+Q SELECT ?x { ?s :p ?x . FILTER((!((?x * "1e308"^^xsd:double) < "0"^^xsd:integer))) }
+I 0 2 3 4 5 7 8 9 12 13 15 16 17 19 20 21 22 23 24 26 27 28 30
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "1e308"^^xsd:double) = "INF"^^xsd:double)) }
+I 0 5 13 17 21 22 26 27
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "1e308"^^xsd:double) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I 1 3 4 6 7 10 14 16 18 19 23 25 28
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "1e308"^^xsd:double) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 2 8 9 11 12 15 20 24 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric((?x * "0"^^xsd:integer))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric((?x * "0"^^xsd:integer)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean((?x * "0"^^xsd:integer))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!(?x * "0"^^xsd:integer))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean((?x * "0"^^xsd:integer)))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "0"^^xsd:integer) = ?x)) }
+I 3 4 7 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "0"^^xsd:integer) != ?x)) }
+I 0 1 2 5 6 8 9 10 11 12 13 14 15 17 18 20 21 22 24 25 26 27 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "0"^^xsd:integer) = "0"^^xsd:integer)) }
+I 3 4 7 8 9 10 11 12 16 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "0"^^xsd:integer) < "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!((?x * "0"^^xsd:integer) < "0"^^xsd:integer))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "0"^^xsd:integer) = "INF"^^xsd:double)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "0"^^xsd:integer) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I 3 4 7 8 9 10 11 12 16 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "0"^^xsd:integer) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 0 1 2 5 6 13 14 15 17 18
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric((?x - ?x))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric((?x - ?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean((?x - ?x))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!(?x - ?x))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean((?x - ?x)))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(((?x - ?x) = ?x)) }
+I 3 4 7 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER(((?x - ?x) != ?x)) }
+I 0 1 2 5 6 8 9 10 11 12 13 14 15 17 18 20 21 22 24 25 26 27 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(((?x - ?x) = "0"^^xsd:integer)) }
+I 3 4 7 8 9 10 11 12 16 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(((?x - ?x) < "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!((?x - ?x) < "0"^^xsd:integer))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(((?x - ?x) = "INF"^^xsd:double)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((?x - ?x) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I 3 4 7 8 9 10 11 12 16 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(((?x - ?x) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 0 1 2 5 6 13 14 15 17 18
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric((?x + "INF"^^xsd:double))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric((?x + "INF"^^xsd:double)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean((?x + "INF"^^xsd:double))) }
+I 0 3 4 5 7 8 9 10 11 12 13 16 17 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!(?x + "INF"^^xsd:double))) }
+I 1 2 6 14 15 18
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean((?x + "INF"^^xsd:double)))) }
+I 1 2 6 14 15 18
+Q SELECT ?x { ?s :p ?x . FILTER(((?x + "INF"^^xsd:double) = ?x)) }
+I 0 5 13 17
+Q SELECT ?x { ?s :p ?x . FILTER(((?x + "INF"^^xsd:double) != ?x)) }
+I 1 2 3 4 6 7 8 9 10 11 12 14 15 16 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(((?x + "INF"^^xsd:double) = "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((?x + "INF"^^xsd:double) < "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!((?x + "INF"^^xsd:double) < "0"^^xsd:integer))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(((?x + "INF"^^xsd:double) = "INF"^^xsd:double)) }
+I 0 3 4 5 7 8 9 10 11 12 13 16 17 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(((?x + "INF"^^xsd:double) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((?x + "INF"^^xsd:double) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 1 2 6 14 15 18
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric((- ?x))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric((- ?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean((- ?x))) }
+I 0 1 5 6 8 9 10 11 12 13 14 17 18 20 21 22 24 25 26 27 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!(- ?x))) }
+I 2 3 4 7 15 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean((- ?x)))) }
+I 2 3 4 7 15 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER(((- ?x) = ?x)) }
+I 3 4 7 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER(((- ?x) != ?x)) }
+I 0 1 2 5 6 8 9 10 11 12 13 14 15 17 18 20 21 22 24 25 26 27 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(((- ?x) = "0"^^xsd:integer)) }
+I 3 4 7 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER(((- ?x) < "0"^^xsd:integer)) }
+I 0 5 8 9 12 13 17 20 21 22 24 26 27 30
+Q SELECT ?x { ?s :p ?x . FILTER((!((- ?x) < "0"^^xsd:integer))) }
+I 1 2 3 4 6 7 10 11 14 15 16 18 19 23 25 28 29
+Q SELECT ?x { ?s :p ?x . FILTER(((- ?x) = "INF"^^xsd:double)) }
+I 1 6 14 18
+Q SELECT ?x { ?s :p ?x . FILTER(((- ?x) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I 0 3 4 5 7 13 16 17 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER(((- ?x) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 2 8 9 10 11 12 15 20 21 22 24 25 26 27 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric((+ ?x))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric((+ ?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean((+ ?x))) }
+I 0 1 5 6 8 9 10 11 12 13 14 17 18 20 21 22 24 25 26 27 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!(+ ?x))) }
+I 2 3 4 7 15 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean((+ ?x)))) }
+I 2 3 4 7 15 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER(((+ ?x) = ?x)) }
+I 0 1 3 4 5 6 7 8 9 10 11 12 13 14 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(((+ ?x) != ?x)) }
+I 2 15
+Q SELECT ?x { ?s :p ?x . FILTER(((+ ?x) = "0"^^xsd:integer)) }
+I 3 4 7 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER(((+ ?x) < "0"^^xsd:integer)) }
+I 1 6 10 11 14 18 25 29
+Q SELECT ?x { ?s :p ?x . FILTER((!((+ ?x) < "0"^^xsd:integer))) }
+I 0 2 3 4 5 7 8 9 12 13 15 16 17 19 20 21 22 23 24 26 27 28 30
+Q SELECT ?x { ?s :p ?x . FILTER(((+ ?x) = "INF"^^xsd:double)) }
+I 0 5 13 17
+Q SELECT ?x { ?s :p ?x . FILTER(((+ ?x) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I 1 3 4 6 7 14 16 18 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER(((+ ?x) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 2 8 9 10 11 12 15 20 21 22 24 25 26 27 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(ABS(?x))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric(ABS(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(ABS(?x))) }
+I 0 1 5 6 8 9 10 11 12 13 14 17 18 20 21 22 24 25 26 27 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!ABS(?x))) }
+I 2 3 4 7 15 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean(ABS(?x)))) }
+I 2 3 4 7 15 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER((ABS(?x) = ?x)) }
+I 0 3 4 5 7 8 9 12 13 16 17 19 20 21 22 23 24 26 27 28 30
+Q SELECT ?x { ?s :p ?x . FILTER((ABS(?x) != ?x)) }
+I 1 2 6 10 11 14 15 18 25 29
+Q SELECT ?x { ?s :p ?x . FILTER((ABS(?x) = "0"^^xsd:integer)) }
+I 3 4 7 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER((ABS(?x) < "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!(ABS(?x) < "0"^^xsd:integer))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((ABS(?x) = "INF"^^xsd:double)) }
+I 0 1 5 6 13 14 17 18
+Q SELECT ?x { ?s :p ?x . FILTER((ABS(?x) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I 3 4 7 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER((ABS(?x) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 2 8 9 10 11 12 15 20 21 22 24 25 26 27 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(CEIL(?x))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric(CEIL(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(CEIL(?x))) }
+I 0 1 5 6 8 9 10 12 13 14 17 18 20 21 22 24 25 26 27 30
+Q SELECT ?x { ?s :p ?x . FILTER((!CEIL(?x))) }
+I 2 3 4 7 11 15 16 19 23 28 29
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean(CEIL(?x)))) }
+I 2 3 4 7 11 15 16 19 23 28 29
+Q SELECT ?x { ?s :p ?x . FILTER((CEIL(?x) = ?x)) }
+I 0 1 3 4 5 6 7 13 14 16 17 18 19 21 23 24 25 26 27 28
+Q SELECT ?x { ?s :p ?x . FILTER((CEIL(?x) != ?x)) }
+I 2 8 9 10 11 12 15 20 22 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((CEIL(?x) = "0"^^xsd:integer)) }
+I 3 4 7 11 16 19 23 28 29
+Q SELECT ?x { ?s :p ?x . FILTER((CEIL(?x) < "0"^^xsd:integer)) }
+I 1 6 10 14 18 25
+Q SELECT ?x { ?s :p ?x . FILTER((!(CEIL(?x) < "0"^^xsd:integer))) }
+I 0 2 3 4 5 7 8 9 11 12 13 15 16 17 19 20 21 22 23 24 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((CEIL(?x) = "INF"^^xsd:double)) }
+I 0 5 13 17
+Q SELECT ?x { ?s :p ?x . FILTER((CEIL(?x) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I 1 3 4 6 7 11 14 16 18 19 23 28 29
+Q SELECT ?x { ?s :p ?x . FILTER((CEIL(?x) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 2 8 9 10 12 15 20 21 22 24 25 26 27 30
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(FLOOR(?x))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric(FLOOR(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(FLOOR(?x))) }
+I 0 1 5 6 9 10 11 13 14 17 18 21 22 24 25 26 27 29
+Q SELECT ?x { ?s :p ?x . FILTER((!FLOOR(?x))) }
+I 2 3 4 7 8 12 15 16 19 20 23 28 30
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean(FLOOR(?x)))) }
+I 2 3 4 7 8 12 15 16 19 20 23 28 30
+Q SELECT ?x { ?s :p ?x . FILTER((FLOOR(?x) = ?x)) }
+I 0 1 3 4 5 6 7 13 14 16 17 18 19 21 23 24 25 26 27 28
+Q SELECT ?x { ?s :p ?x . FILTER((FLOOR(?x) != ?x)) }
+I 2 8 9 10 11 12 15 20 22 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((FLOOR(?x) = "0"^^xsd:integer)) }
+I 3 4 7 8 12 16 19 20 23 28 30
+Q SELECT ?x { ?s :p ?x . FILTER((FLOOR(?x) < "0"^^xsd:integer)) }
+I 1 6 10 11 14 18 25 29
+Q SELECT ?x { ?s :p ?x . FILTER((!(FLOOR(?x) < "0"^^xsd:integer))) }
+I 0 2 3 4 5 7 8 9 12 13 15 16 17 19 20 21 22 23 24 26 27 28 30
+Q SELECT ?x { ?s :p ?x . FILTER((FLOOR(?x) = "INF"^^xsd:double)) }
+I 0 5 13 17
+Q SELECT ?x { ?s :p ?x . FILTER((FLOOR(?x) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I 1 3 4 6 7 8 12 14 16 18 19 20 23 28 30
+Q SELECT ?x { ?s :p ?x . FILTER((FLOOR(?x) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 2 9 10 11 15 21 22 24 25 26 27 29
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(ROUND(?x))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric(ROUND(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(ROUND(?x))) }
+I 0 1 5 6 9 10 13 14 17 18 21 22 24 25 26 27
+Q SELECT ?x { ?s :p ?x . FILTER((!ROUND(?x))) }
+I 2 3 4 7 8 11 12 15 16 19 20 23 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean(ROUND(?x)))) }
+I 2 3 4 7 8 11 12 15 16 19 20 23 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((ROUND(?x) = ?x)) }
+I 0 1 3 4 5 6 7 13 14 16 17 18 19 21 23 24 25 26 27 28
+Q SELECT ?x { ?s :p ?x . FILTER((ROUND(?x) != ?x)) }
+I 2 8 9 10 11 12 15 20 22 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((ROUND(?x) = "0"^^xsd:integer)) }
+I 3 4 7 8 11 12 16 19 20 23 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((ROUND(?x) < "0"^^xsd:integer)) }
+I 1 6 10 14 18 25
+Q SELECT ?x { ?s :p ?x . FILTER((!(ROUND(?x) < "0"^^xsd:integer))) }
+I 0 2 3 4 5 7 8 9 11 12 13 15 16 17 19 20 21 22 23 24 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((ROUND(?x) = "INF"^^xsd:double)) }
+I 0 5 13 17
+Q SELECT ?x { ?s :p ?x . FILTER((ROUND(?x) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I 1 3 4 6 7 8 11 12 14 16 18 19 20 23 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((ROUND(?x) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 2 9 10 15 21 22 24 25 26 27
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric((?x * "3e38"^^xsd:float))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric((?x * "3e38"^^xsd:float)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean((?x * "3e38"^^xsd:float))) }
+I 0 1 5 6 8 9 10 11 12 13 14 17 18 20 21 22 24 25 26 27 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!(?x * "3e38"^^xsd:float))) }
+I 2 3 4 7 15 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean((?x * "3e38"^^xsd:float)))) }
+I 2 3 4 7 15 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "3e38"^^xsd:float) = ?x)) }
+I 0 1 3 4 5 6 7 13 14 16 17 18 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "3e38"^^xsd:float) != ?x)) }
+I 2 8 9 10 11 12 15 20 21 22 24 25 26 27 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "3e38"^^xsd:float) = "0"^^xsd:integer)) }
+I 3 4 7 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "3e38"^^xsd:float) < "0"^^xsd:integer)) }
+I 1 6 10 11 14 18 25 29
+Q SELECT ?x { ?s :p ?x . FILTER((!((?x * "3e38"^^xsd:float) < "0"^^xsd:integer))) }
+I 0 2 3 4 5 7 8 9 12 13 15 16 17 19 20 21 22 23 24 26 27 28 30
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "3e38"^^xsd:float) = "INF"^^xsd:double)) }
+I 0 5 13 17 21 22 26 27
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "3e38"^^xsd:float) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I 1 3 4 6 7 14 16 18 19 23 25 28
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "3e38"^^xsd:float) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 2 8 9 10 11 12 15 20 24 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(IF((?x > "0"^^xsd:integer), ?x, (- ?x)))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric(IF((?x > "0"^^xsd:integer), ?x, (- ?x))))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(IF((?x > "0"^^xsd:integer), ?x, (- ?x)))) }
+I 0 1 5 6 8 9 10 11 12 13 14 17 18 20 21 22 24 25 26 27 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((!IF((?x > "0"^^xsd:integer), ?x, (- ?x)))) }
+I 2 3 4 7 15 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean(IF((?x > "0"^^xsd:integer), ?x, (- ?x))))) }
+I 2 3 4 7 15 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER((IF((?x > "0"^^xsd:integer), ?x, (- ?x)) = ?x)) }
+I 0 3 4 5 7 8 9 12 13 16 17 19 20 21 22 23 24 26 27 28 30
+Q SELECT ?x { ?s :p ?x . FILTER((IF((?x > "0"^^xsd:integer), ?x, (- ?x)) != ?x)) }
+I 1 2 6 10 11 14 15 18 25 29
+Q SELECT ?x { ?s :p ?x . FILTER((IF((?x > "0"^^xsd:integer), ?x, (- ?x)) = "0"^^xsd:integer)) }
+I 3 4 7 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER((IF((?x > "0"^^xsd:integer), ?x, (- ?x)) < "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!(IF((?x > "0"^^xsd:integer), ?x, (- ?x)) < "0"^^xsd:integer))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((IF((?x > "0"^^xsd:integer), ?x, (- ?x)) = "INF"^^xsd:double)) }
+I 0 1 5 6 13 14 17 18
+Q SELECT ?x { ?s :p ?x . FILTER((IF((?x > "0"^^xsd:integer), ?x, (- ?x)) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I 3 4 7 16 19 23 28
+Q SELECT ?x { ?s :p ?x . FILTER((IF((?x > "0"^^xsd:integer), ?x, (- ?x)) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 2 8 9 10 11 12 15 20 21 22 24 25 26 27 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(sameTerm(?x, "INF"^^xsd:double)) }
+I 0
+Q SELECT ?x { ?s :p ?x . FILTER(sameTerm(?x, "-0"^^xsd:double)) }
+I 3
+Q SELECT ?x { ?s :p ?x . FILTER((STR(?x) = "INF")) }
+I 0 13 33
+Q SELECT ?x { ?s :p ?x . FILTER((STR(?x) IN ("-0", "NaN"))) }
+I 2 3 15 37 39
+Q SELECT ?x { ?s :p ?x . FILTER((?x = ?x)) }
+I 0 1 3 4 5 6 7 8 9 10 11 12 13 14 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49
+Q SELECT ?x { ?s :p ?x . FILTER((?x != ?x)) }
+I 2 15
+Q SELECT ?x { ?s :p ?x . FILTER((STRLEN(STR(?x)) = "3"^^xsd:integer)) }
+I 0 2 4 9 12 13 15 20 22 28 30 33 36 37 38 46
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(?x)) }
+I 0 1 5 6 8 9 10 11 12 13 14 17 18 20 21 22 24 25 26 27 29 30 31 49
+Q SELECT ?x { ?s :p ?x . FILTER(?x) }
+I 0 1 5 6 8 9 10 11 12 13 14 17 18 20 21 22 24 25 26 27 29 30 31 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49
+Q SELECT ?x { ?s :p ?x . FILTER((!?x)) }
+I 2 3 4 7 15 16 19 23 28 32
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:integer(?x) = "0"^^xsd:integer)) }
+I 3 4 7 8 11 12 16 19 20 23 28 29 30 32 39
+Q SELECT ?x { ?s :p ?x . FILTER((!(xsd:integer(?x) = "0"^^xsd:integer))) }
+I 9 10 21 22 24 25 26 27 31 48
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:integer(ABS(?x)) < "3"^^xsd:integer)) }
+I 3 4 7 8 9 10 11 12 16 19 20 22 23 24 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(xsd:integer(?x))) }
+I 3 4 7 8 9 10 11 12 16 19 20 21 22 23 24 25 26 27 28 29 30 31 32 39 48
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(xsd:integer(?x))) }
+I 9 10 21 22 24 25 26 27 31 48
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:integer(ROUND(?x)) = xsd:integer(?x))) }
+I 3 4 7 8 10 11 12 16 19 20 21 23 24 25 26 27 28 29 30
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:integer((?x * "2"^^xsd:integer)) = "3"^^xsd:integer)) }
+I 9
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:integer(CEIL(?x)) <= "0"^^xsd:integer)) }
+I 3 4 7 10 11 16 19 23 25 28 29
+Q SELECT ?x { ?s :p ?x . FILTER(((xsd:integer(?x) < "3"^^xsd:integer) || isNumeric(?x))) }
+I 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 39 48
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(xsd:integer(xsd:double(STR(?x))))) }
+I 3 4 7 8 9 10 11 12 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 32 39 40 43 44 45 48
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:integer(xsd:float(STR(?x))) = "0"^^xsd:integer)) }
+I 3 4 7 8 11 12 16 19 20 23 28 29 30 32 39 40 44
+Q SELECT ?x ?z { ?s :p ?x . BIND(xsd:integer(?x) AS ?z) }
+R "-0"	"0"^^xsd:integer
+R "-0"^^xsd:double	"0"^^xsd:integer
+R "-0.0"^^xsd:float	"0"^^xsd:integer
+R "-0.4"^^xsd:double	"0"^^xsd:integer
+R "-0.5"^^xsd:decimal	"0"^^xsd:integer
+R "-2.5"^^xsd:double	"-2"^^xsd:integer
+R "-7"^^xsd:integer	"-7"^^xsd:integer
+R "0"^^xsd:boolean	"0"^^xsd:integer
+R "0"^^xsd:integer	"0"^^xsd:integer
+R "0.0"^^xsd:decimal	"0"^^xsd:integer
+R "0.1"^^xsd:decimal	"0"^^xsd:integer
+R "0.1"^^xsd:double	"0"^^xsd:integer
+R "0.1"^^xsd:float	"0"^^xsd:integer
+R "01"	"1"^^xsd:integer
+R "01"^^xsd:integer	"1"^^xsd:integer
+R "0e0"^^xsd:double	"0"^^xsd:integer
+R "1.5"^^xsd:double	"1"^^xsd:integer
+R "16777217"^^xsd:float	"16777216"^^xsd:integer
+R "16777217"^^xsd:integer	"16777217"^^xsd:integer
+R "1e-400"^^xsd:double	"0"^^xsd:integer
+R "1e-46"^^xsd:float	"0"^^xsd:integer
+R "2.5"^^xsd:float	"2"^^xsd:integer
+R "4.9e-324"^^xsd:double	"0"^^xsd:integer
+R "5"^^xsd:byte	"5"^^xsd:integer
+R "true"^^xsd:boolean	"1"^^xsd:integer
+Q SELECT ?x ?z { ?s :p ?x . BIND(xsd:boolean(?x) AS ?z) }
+R "-0"^^xsd:double	"false"^^xsd:boolean
+R "-0.0"^^xsd:float	"false"^^xsd:boolean
+R "-0.4"^^xsd:double	"true"^^xsd:boolean
+R "-0.5"^^xsd:decimal	"true"^^xsd:boolean
+R "-1e39"^^xsd:float	"true"^^xsd:boolean
+R "-1e999"^^xsd:double	"true"^^xsd:boolean
+R "-2.5"^^xsd:double	"true"^^xsd:boolean
+R "-7"^^xsd:integer	"true"^^xsd:boolean
+R "-INF"^^xsd:double	"true"^^xsd:boolean
+R "-INF"^^xsd:float	"true"^^xsd:boolean
+R "0"^^xsd:boolean	"false"^^xsd:boolean
+R "0"^^xsd:integer	"false"^^xsd:boolean
+R "0.0"^^xsd:decimal	"false"^^xsd:boolean
+R "0.1"^^xsd:decimal	"true"^^xsd:boolean
+R "0.1"^^xsd:double	"true"^^xsd:boolean
+R "0.1"^^xsd:float	"true"^^xsd:boolean
+R "01"^^xsd:integer	"true"^^xsd:boolean
+R "0e0"^^xsd:double	"false"^^xsd:boolean
+R "1.5"^^xsd:double	"true"^^xsd:boolean
+R "16777217"^^xsd:float	"true"^^xsd:boolean
+R "16777217"^^xsd:integer	"true"^^xsd:boolean
+R "1e-400"^^xsd:double	"false"^^xsd:boolean
+R "1e-46"^^xsd:float	"false"^^xsd:boolean
+R "1e39"^^xsd:float	"true"^^xsd:boolean
+R "1e400"^^xsd:double	"true"^^xsd:boolean
+R "2.5"^^xsd:float	"true"^^xsd:boolean
+R "4.9e-324"^^xsd:double	"true"^^xsd:boolean
+R "5"^^xsd:byte	"true"^^xsd:boolean
+R "INF"^^xsd:double	"true"^^xsd:boolean
+R "INF"^^xsd:float	"true"^^xsd:boolean
+R "NaN"^^xsd:double	"false"^^xsd:boolean
+R "NaN"^^xsd:float	"false"^^xsd:boolean
+R "true"	"true"^^xsd:boolean
+R "true"^^xsd:boolean	"true"^^xsd:boolean
+Q SELECT ?x ?z { ?s :p ?x . BIND(isNumeric(xsd:double(?x)) AS ?z) }
+R " 1.5 "	"true"^^xsd:boolean
+R "+INF"	"true"^^xsd:boolean
+R "-0"	"true"^^xsd:boolean
+R "-0"^^xsd:double	"true"^^xsd:boolean
+R "-0.0"	"true"^^xsd:boolean
+R "-0.0"^^xsd:float	"true"^^xsd:boolean
+R "-0.4"^^xsd:double	"true"^^xsd:boolean
+R "-0.5"^^xsd:decimal	"true"^^xsd:boolean
+R "-1e39"^^xsd:float	"true"^^xsd:boolean
+R "-1e999"	"true"^^xsd:boolean
+R "-1e999"^^xsd:double	"true"^^xsd:boolean
+R "-2.5"^^xsd:double	"true"^^xsd:boolean
+R "-7"^^xsd:integer	"true"^^xsd:boolean
+R "-INF"	"true"^^xsd:boolean
+R "-INF"^^xsd:double	"true"^^xsd:boolean
+R "-INF"^^xsd:float	"true"^^xsd:boolean
+R "0"^^xsd:boolean	"true"^^xsd:boolean
+R "0"^^xsd:integer	"true"^^xsd:boolean
+R "0.0"^^xsd:decimal	"true"^^xsd:boolean
+R "0.1"^^xsd:decimal	"true"^^xsd:boolean
+R "0.1"^^xsd:double	"true"^^xsd:boolean
+R "0.1"^^xsd:float	"true"^^xsd:boolean
+R "01"	"true"^^xsd:boolean
+R "01"^^xsd:integer	"true"^^xsd:boolean
+R "0e0"^^xsd:double	"true"^^xsd:boolean
+R "1.5"^^xsd:double	"true"^^xsd:boolean
+R "16777217"^^xsd:float	"true"^^xsd:boolean
+R "16777217"^^xsd:integer	"true"^^xsd:boolean
+R "1e-400"^^xsd:double	"true"^^xsd:boolean
+R "1e-46"^^xsd:float	"true"^^xsd:boolean
+R "1e-999"	"true"^^xsd:boolean
+R "1e39"	"true"^^xsd:boolean
+R "1e39"^^xsd:float	"true"^^xsd:boolean
+R "1e400"^^xsd:double	"true"^^xsd:boolean
+R "1e999"	"true"^^xsd:boolean
+R "2.5"^^xsd:float	"true"^^xsd:boolean
+R "4.9e-324"^^xsd:double	"true"^^xsd:boolean
+R "5"^^xsd:byte	"true"^^xsd:boolean
+R "INF"	"true"^^xsd:boolean
+R "INF"^^xsd:double	"true"^^xsd:boolean
+R "INF"^^xsd:float	"true"^^xsd:boolean
+R "NaN"	"true"^^xsd:boolean
+R "NaN"^^xsd:double	"true"^^xsd:boolean
+R "NaN"^^xsd:float	"true"^^xsd:boolean
+R "true"^^xsd:boolean	"true"^^xsd:boolean
+Q SELECT ?x ?z { ?s :p ?x . BIND(isNumeric(xsd:float(STR(?x))) AS ?z) }
+R " 1.5 "	"true"^^xsd:boolean
+R "+INF"	"true"^^xsd:boolean
+R "-0"	"true"^^xsd:boolean
+R "-0"^^xsd:double	"true"^^xsd:boolean
+R "-0.0"	"true"^^xsd:boolean
+R "-0.0"^^xsd:float	"true"^^xsd:boolean
+R "-0.4"^^xsd:double	"true"^^xsd:boolean
+R "-0.5"^^xsd:decimal	"true"^^xsd:boolean
+R "-1e39"^^xsd:float	"true"^^xsd:boolean
+R "-1e999"	"true"^^xsd:boolean
+R "-1e999"^^xsd:double	"true"^^xsd:boolean
+R "-2.5"^^xsd:double	"true"^^xsd:boolean
+R "-7"^^xsd:integer	"true"^^xsd:boolean
+R "-INF"	"true"^^xsd:boolean
+R "-INF"^^xsd:double	"true"^^xsd:boolean
+R "-INF"^^xsd:float	"true"^^xsd:boolean
+R "0"^^xsd:boolean	"true"^^xsd:boolean
+R "0"^^xsd:integer	"true"^^xsd:boolean
+R "0.0"^^xsd:decimal	"true"^^xsd:boolean
+R "0.1"^^xsd:decimal	"true"^^xsd:boolean
+R "0.1"^^xsd:double	"true"^^xsd:boolean
+R "0.1"^^xsd:float	"true"^^xsd:boolean
+R "01"	"true"^^xsd:boolean
+R "01"^^xsd:integer	"true"^^xsd:boolean
+R "0e0"^^xsd:double	"true"^^xsd:boolean
+R "1.5"^^xsd:double	"true"^^xsd:boolean
+R "16777217"^^xsd:float	"true"^^xsd:boolean
+R "16777217"^^xsd:integer	"true"^^xsd:boolean
+R "1e-400"^^xsd:double	"true"^^xsd:boolean
+R "1e-46"^^xsd:float	"true"^^xsd:boolean
+R "1e-999"	"true"^^xsd:boolean
+R "1e39"	"true"^^xsd:boolean
+R "1e39"^^xsd:float	"true"^^xsd:boolean
+R "1e400"^^xsd:double	"true"^^xsd:boolean
+R "1e999"	"true"^^xsd:boolean
+R "2.5"^^xsd:float	"true"^^xsd:boolean
+R "4.9e-324"^^xsd:double	"true"^^xsd:boolean
+R "5"^^xsd:byte	"true"^^xsd:boolean
+R "INF"	"true"^^xsd:boolean
+R "INF"^^xsd:double	"true"^^xsd:boolean
+R "INF"^^xsd:float	"true"^^xsd:boolean
+R "NaN"	"true"^^xsd:boolean
+R "NaN"^^xsd:double	"true"^^xsd:boolean
+R "NaN"^^xsd:float	"true"^^xsd:boolean
+Q SELECT ?x ?z { ?s :p ?x . BIND(IF((?x * "0"^^xsd:integer), "1"^^xsd:integer, "2"^^xsd:integer) AS ?z) }
+R "-0"^^xsd:double	"2"^^xsd:integer
+R "-0.0"^^xsd:float	"2"^^xsd:integer
+R "-0.4"^^xsd:double	"2"^^xsd:integer
+R "-0.5"^^xsd:decimal	"2"^^xsd:integer
+R "-1e39"^^xsd:float	"2"^^xsd:integer
+R "-1e999"^^xsd:double	"2"^^xsd:integer
+R "-2.5"^^xsd:double	"2"^^xsd:integer
+R "-7"^^xsd:integer	"2"^^xsd:integer
+R "-INF"^^xsd:double	"2"^^xsd:integer
+R "-INF"^^xsd:float	"2"^^xsd:integer
+R "0"^^xsd:integer	"2"^^xsd:integer
+R "0.0"^^xsd:decimal	"2"^^xsd:integer
+R "0.1"^^xsd:decimal	"2"^^xsd:integer
+R "0.1"^^xsd:double	"2"^^xsd:integer
+R "0.1"^^xsd:float	"2"^^xsd:integer
+R "01"^^xsd:integer	"2"^^xsd:integer
+R "0e0"^^xsd:double	"2"^^xsd:integer
+R "1.5"^^xsd:double	"2"^^xsd:integer
+R "16777217"^^xsd:float	"2"^^xsd:integer
+R "16777217"^^xsd:integer	"2"^^xsd:integer
+R "1e-400"^^xsd:double	"2"^^xsd:integer
+R "1e-46"^^xsd:float	"2"^^xsd:integer
+R "1e39"^^xsd:float	"2"^^xsd:integer
+R "1e400"^^xsd:double	"2"^^xsd:integer
+R "2.5"^^xsd:float	"2"^^xsd:integer
+R "4.9e-324"^^xsd:double	"2"^^xsd:integer
+R "5"^^xsd:byte	"2"^^xsd:integer
+R "INF"^^xsd:double	"2"^^xsd:integer
+R "INF"^^xsd:float	"2"^^xsd:integer
+R "NaN"^^xsd:double	"2"^^xsd:integer
+R "NaN"^^xsd:float	"2"^^xsd:integer
+Q SELECT ?x ?z { ?s :p ?x . BIND(IF(isNumeric(?x), STR(?x), "none") AS ?z) }
+R " 1.5 "	"none"
+R "+INF"	"none"
+R "-0"	"none"
+R "-0"^^xsd:double	"-0"
+R "-0.0"	"none"
+R "-0.0"^^xsd:float	"-0.0"
+R "-0.4"^^xsd:double	"-0.4"
+R "-0.5"^^xsd:decimal	"-0.5"
+R "-1e39"^^xsd:float	"-1e39"
+R "-1e999"	"none"
+R "-1e999"^^xsd:double	"-1e999"
+R "-2.5"^^xsd:double	"-2.5"
+R "-7"^^xsd:integer	"-7"
+R "-INF"	"none"
+R "-INF"^^xsd:double	"-INF"
+R "-INF"^^xsd:float	"-INF"
+R "0"^^xsd:boolean	"none"
+R "0"^^xsd:integer	"0"
+R "0.0"^^xsd:decimal	"0.0"
+R "0.1"^^xsd:decimal	"0.1"
+R "0.1"^^xsd:double	"0.1"
+R "0.1"^^xsd:float	"0.1"
+R "01"	"none"
+R "01"^^xsd:integer	"01"
+R "0e0"^^xsd:double	"0e0"
+R "0x1"	"none"
+R "1.5"^^xsd:double	"1.5"
+R "16777217"^^xsd:float	"16777217"
+R "16777217"^^xsd:integer	"16777217"
+R "1e-400"^^xsd:double	"1e-400"
+R "1e-46"^^xsd:float	"1e-46"
+R "1e-999"	"none"
+R "1e39"	"none"
+R "1e39"^^xsd:float	"1e39"
+R "1e400"^^xsd:double	"1e400"
+R "1e999"	"none"
+R "2.5"^^xsd:float	"2.5"
+R "4.9e-324"^^xsd:double	"4.9e-324"
+R "5"^^xsd:byte	"5"
+R "INF"	"none"
+R "INF"^^xsd:double	"INF"
+R "INF"^^xsd:float	"INF"
+R "Infinity"	"none"
+R "NaN"	"none"
+R "NaN"^^xsd:double	"NaN"
+R "NaN"^^xsd:float	"NaN"
+R "inf"	"none"
+R "nan"	"none"
+R "true"	"none"
+R "true"^^xsd:boolean	"none"
+Q SELECT ?x ?z { ?s :p ?x . BIND(xsd:integer(ROUND(?x)) AS ?z) }
+R "-0"^^xsd:double	"0"^^xsd:integer
+R "-0.0"^^xsd:float	"0"^^xsd:integer
+R "-0.4"^^xsd:double	"0"^^xsd:integer
+R "-0.5"^^xsd:decimal	"0"^^xsd:integer
+R "-2.5"^^xsd:double	"-2"^^xsd:integer
+R "-7"^^xsd:integer	"-7"^^xsd:integer
+R "0"^^xsd:integer	"0"^^xsd:integer
+R "0.0"^^xsd:decimal	"0"^^xsd:integer
+R "0.1"^^xsd:decimal	"0"^^xsd:integer
+R "0.1"^^xsd:double	"0"^^xsd:integer
+R "0.1"^^xsd:float	"0"^^xsd:integer
+R "01"^^xsd:integer	"1"^^xsd:integer
+R "0e0"^^xsd:double	"0"^^xsd:integer
+R "1.5"^^xsd:double	"2"^^xsd:integer
+R "16777217"^^xsd:float	"16777216"^^xsd:integer
+R "16777217"^^xsd:integer	"16777217"^^xsd:integer
+R "1e-400"^^xsd:double	"0"^^xsd:integer
+R "1e-46"^^xsd:float	"0"^^xsd:integer
+R "2.5"^^xsd:float	"3"^^xsd:integer
+R "4.9e-324"^^xsd:double	"0"^^xsd:integer
+R "5"^^xsd:byte	"5"^^xsd:integer
+Q SELECT ?x ?z { ?s :p ?x . BIND((+ ?x) AS ?z) }
+R "-0"^^xsd:double	?
+R "-0.0"^^xsd:float	?
+R "-0.4"^^xsd:double	?
+R "-0.5"^^xsd:decimal	?
+R "-1e39"^^xsd:float	?
+R "-1e999"^^xsd:double	?
+R "-2.5"^^xsd:double	?
+R "-7"^^xsd:integer	"-7"^^xsd:integer
+R "-INF"^^xsd:double	?
+R "-INF"^^xsd:float	?
+R "0"^^xsd:integer	"0"^^xsd:integer
+R "0.0"^^xsd:decimal	?
+R "0.1"^^xsd:decimal	?
+R "0.1"^^xsd:double	?
+R "0.1"^^xsd:float	?
+R "01"^^xsd:integer	"1"^^xsd:integer
+R "0e0"^^xsd:double	?
+R "1.5"^^xsd:double	?
+R "16777217"^^xsd:float	?
+R "16777217"^^xsd:integer	"16777217"^^xsd:integer
+R "1e-400"^^xsd:double	?
+R "1e-46"^^xsd:float	?
+R "1e39"^^xsd:float	?
+R "1e400"^^xsd:double	?
+R "2.5"^^xsd:float	?
+R "4.9e-324"^^xsd:double	?
+R "5"^^xsd:byte	"5"^^xsd:integer
+R "INF"^^xsd:double	?
+R "INF"^^xsd:float	?
+R "NaN"^^xsd:double	?
+R "NaN"^^xsd:float	?
+Q SELECT ?x ?z { ?s :p ?x . BIND(IF(isNumeric(?x), (+ ?x), "0"^^xsd:integer) AS ?z) }
+R " 1.5 "	"0"^^xsd:integer
+R "+INF"	"0"^^xsd:integer
+R "-0"	"0"^^xsd:integer
+R "-0"^^xsd:double	?
+R "-0.0"	"0"^^xsd:integer
+R "-0.0"^^xsd:float	?
+R "-0.4"^^xsd:double	?
+R "-0.5"^^xsd:decimal	?
+R "-1e39"^^xsd:float	?
+R "-1e999"	"0"^^xsd:integer
+R "-1e999"^^xsd:double	?
+R "-2.5"^^xsd:double	?
+R "-7"^^xsd:integer	"-7"^^xsd:integer
+R "-INF"	"0"^^xsd:integer
+R "-INF"^^xsd:double	?
+R "-INF"^^xsd:float	?
+R "0"^^xsd:boolean	"0"^^xsd:integer
+R "0"^^xsd:integer	"0"^^xsd:integer
+R "0.0"^^xsd:decimal	?
+R "0.1"^^xsd:decimal	?
+R "0.1"^^xsd:double	?
+R "0.1"^^xsd:float	?
+R "01"	"0"^^xsd:integer
+R "01"^^xsd:integer	"1"^^xsd:integer
+R "0e0"^^xsd:double	?
+R "0x1"	"0"^^xsd:integer
+R "1.5"^^xsd:double	?
+R "16777217"^^xsd:float	?
+R "16777217"^^xsd:integer	"16777217"^^xsd:integer
+R "1e-400"^^xsd:double	?
+R "1e-46"^^xsd:float	?
+R "1e-999"	"0"^^xsd:integer
+R "1e39"	"0"^^xsd:integer
+R "1e39"^^xsd:float	?
+R "1e400"^^xsd:double	?
+R "1e999"	"0"^^xsd:integer
+R "2.5"^^xsd:float	?
+R "4.9e-324"^^xsd:double	?
+R "5"^^xsd:byte	"5"^^xsd:integer
+R "INF"	"0"^^xsd:integer
+R "INF"^^xsd:double	?
+R "INF"^^xsd:float	?
+R "Infinity"	"0"^^xsd:integer
+R "NaN"	"0"^^xsd:integer
+R "NaN"^^xsd:double	?
+R "NaN"^^xsd:float	?
+R "inf"	"0"^^xsd:integer
+R "nan"	"0"^^xsd:integer
+R "true"	"0"^^xsd:integer
+R "true"^^xsd:boolean	"0"^^xsd:integer
+Q SELECT ?x ?z { ?s :p ?x . BIND((xsd:double(STR(?x)) = ?x) AS ?z) }
+R " 1.5 "	"false"^^xsd:boolean
+R "+INF"	"false"^^xsd:boolean
+R "-0"	"false"^^xsd:boolean
+R "-0"^^xsd:double	"true"^^xsd:boolean
+R "-0.0"	"false"^^xsd:boolean
+R "-0.0"^^xsd:float	"true"^^xsd:boolean
+R "-0.4"^^xsd:double	"true"^^xsd:boolean
+R "-0.5"^^xsd:decimal	"true"^^xsd:boolean
+R "-1e39"^^xsd:float	"false"^^xsd:boolean
+R "-1e999"	"false"^^xsd:boolean
+R "-1e999"^^xsd:double	"true"^^xsd:boolean
+R "-2.5"^^xsd:double	"true"^^xsd:boolean
+R "-7"^^xsd:integer	"true"^^xsd:boolean
+R "-INF"	"false"^^xsd:boolean
+R "-INF"^^xsd:double	"true"^^xsd:boolean
+R "-INF"^^xsd:float	"true"^^xsd:boolean
+R "0"^^xsd:boolean	"false"^^xsd:boolean
+R "0"^^xsd:integer	"true"^^xsd:boolean
+R "0.0"^^xsd:decimal	"true"^^xsd:boolean
+R "0.1"^^xsd:decimal	"true"^^xsd:boolean
+R "0.1"^^xsd:double	"true"^^xsd:boolean
+R "0.1"^^xsd:float	"false"^^xsd:boolean
+R "01"	"false"^^xsd:boolean
+R "01"^^xsd:integer	"true"^^xsd:boolean
+R "0e0"^^xsd:double	"true"^^xsd:boolean
+R "1.5"^^xsd:double	"true"^^xsd:boolean
+R "16777217"^^xsd:float	"false"^^xsd:boolean
+R "16777217"^^xsd:integer	"true"^^xsd:boolean
+R "1e-400"^^xsd:double	"true"^^xsd:boolean
+R "1e-46"^^xsd:float	"false"^^xsd:boolean
+R "1e-999"	"false"^^xsd:boolean
+R "1e39"	"false"^^xsd:boolean
+R "1e39"^^xsd:float	"false"^^xsd:boolean
+R "1e400"^^xsd:double	"true"^^xsd:boolean
+R "1e999"	"false"^^xsd:boolean
+R "2.5"^^xsd:float	"true"^^xsd:boolean
+R "4.9e-324"^^xsd:double	"true"^^xsd:boolean
+R "5"^^xsd:byte	"true"^^xsd:boolean
+R "INF"	"false"^^xsd:boolean
+R "INF"^^xsd:double	"true"^^xsd:boolean
+R "INF"^^xsd:float	"true"^^xsd:boolean
+R "NaN"	"false"^^xsd:boolean
+R "NaN"^^xsd:double	"false"^^xsd:boolean
+R "NaN"^^xsd:float	"false"^^xsd:boolean
+Q SELECT ?x ?z { ?s :p ?x . BIND(MD5(STR(?x)) AS ?z) }
+R " 1.5 "	"17fd14662e32b83bf8bc8cb602193ef6"
+R "+INF"	"6fffac3e3734b31887b92e4ef532af00"
+R "-0"	"f35e6e6dab145b6a7bb05238e3494a6b"
+R "-0"^^xsd:double	"f35e6e6dab145b6a7bb05238e3494a6b"
+R "-0.0"	"e80c77464a0cfaf2c46a5574f6bc76b9"
+R "-0.0"^^xsd:float	"e80c77464a0cfaf2c46a5574f6bc76b9"
+R "-0.4"^^xsd:double	"d1ab6103a7baf2fcf7a1611ac2299261"
+R "-0.5"^^xsd:decimal	"bb38512d63b1741fa867795676b85dff"
+R "-1e39"^^xsd:float	"091182964b935370b6efc1ff61782582"
+R "-1e999"	"67ac38bc998af481e83c03097ef13a68"
+R "-1e999"^^xsd:double	"67ac38bc998af481e83c03097ef13a68"
+R "-2.5"^^xsd:double	"3e8f96b7ad1d2d9790105b6c132bd41b"
+R "-7"^^xsd:integer	"74687a12d3915d3c4d83f1af7b3683d5"
+R "-INF"	"446d834473dd1c77e7af8922a39e51c6"
+R "-INF"^^xsd:double	"446d834473dd1c77e7af8922a39e51c6"
+R "-INF"^^xsd:float	"446d834473dd1c77e7af8922a39e51c6"
+R "0"^^xsd:boolean	"cfcd208495d565ef66e7dff9f98764da"
+R "0"^^xsd:integer	"cfcd208495d565ef66e7dff9f98764da"
+R "0.0"^^xsd:decimal	"30565a8911a6bb487e3745c0ea3c8224"
+R "0.1"^^xsd:decimal	"cb5ae17636e975f9bf71ddf5bc542075"
+R "0.1"^^xsd:double	"cb5ae17636e975f9bf71ddf5bc542075"
+R "0.1"^^xsd:float	"cb5ae17636e975f9bf71ddf5bc542075"
+R "01"	"96a3be3cf272e017046d1b2674a52bd3"
+R "01"^^xsd:integer	"96a3be3cf272e017046d1b2674a52bd3"
+R "0e0"^^xsd:double	"a3a712177c927380abc58cb92a104fd5"
+R "0x1"	"0138b5d63d66121d8a6e680d23720fa7"
+R "1.5"^^xsd:double	"6008647277c4454cecd97d33c069f0ca"
+R "16777217"^^xsd:float	"093a297094eb07ad006700eca8c27e97"
+R "16777217"^^xsd:integer	"093a297094eb07ad006700eca8c27e97"
+R "1e-400"^^xsd:double	"1f35dc0be87cb37a84240865854ce1f9"
+R "1e-46"^^xsd:float	"7dabca0fd3766479849775cd58f1a2ed"
+R "1e-999"	"52f5252123e947e0717f73a6ec30d4f9"
+R "1e39"	"b9e43c872d53dd998ce7144f824043be"
+R "1e39"^^xsd:float	"b9e43c872d53dd998ce7144f824043be"
+R "1e400"^^xsd:double	"9840f40f503415b1f930928eb2326d5b"
+R "1e999"	"b904dad4eef75b661fc4e76406df0d07"
+R "2.5"^^xsd:float	"8221435bcce913b5c2dc22eaf6cb6590"
+R "4.9e-324"^^xsd:double	"8025b96c5751bd4614b990d1a05cc9aa"
+R "5"^^xsd:byte	"e4da3b7fbbce2345d7772b0674a318d5"
+R "INF"	"9517fd0bf8faa655990a4dffe358e13e"
+R "INF"^^xsd:double	"9517fd0bf8faa655990a4dffe358e13e"
+R "INF"^^xsd:float	"9517fd0bf8faa655990a4dffe358e13e"
+R "Infinity"	"eb2ac5b04180d8d6011a016aeb8f75b3"
+R "NaN"	"7ecfb3bf076a6a9635f975fe96ac97fd"
+R "NaN"^^xsd:double	"7ecfb3bf076a6a9635f975fe96ac97fd"
+R "NaN"^^xsd:float	"7ecfb3bf076a6a9635f975fe96ac97fd"
+R "inf"	"ee7b630995e7a36b6420696989441e2d"
+R "nan"	"a3d2de7675556553a5f08e4c88d2c228"
+R "true"	"b326b5062b2f0e69046810717534cb09"
+R "true"^^xsd:boolean	"b326b5062b2f0e69046810717534cb09"
+Q SELECT ?x ?z { ?s :p ?x . BIND(CONCAT(STR(?x), "!") AS ?z) }
+R " 1.5 "	" 1.5 !"
+R "+INF"	"+INF!"
+R "-0"	"-0!"
+R "-0"^^xsd:double	"-0!"
+R "-0.0"	"-0.0!"
+R "-0.0"^^xsd:float	"-0.0!"
+R "-0.4"^^xsd:double	"-0.4!"
+R "-0.5"^^xsd:decimal	"-0.5!"
+R "-1e39"^^xsd:float	"-1e39!"
+R "-1e999"	"-1e999!"
+R "-1e999"^^xsd:double	"-1e999!"
+R "-2.5"^^xsd:double	"-2.5!"
+R "-7"^^xsd:integer	"-7!"
+R "-INF"	"-INF!"
+R "-INF"^^xsd:double	"-INF!"
+R "-INF"^^xsd:float	"-INF!"
+R "0"^^xsd:boolean	"0!"
+R "0"^^xsd:integer	"0!"
+R "0.0"^^xsd:decimal	"0.0!"
+R "0.1"^^xsd:decimal	"0.1!"
+R "0.1"^^xsd:double	"0.1!"
+R "0.1"^^xsd:float	"0.1!"
+R "01"	"01!"
+R "01"^^xsd:integer	"01!"
+R "0e0"^^xsd:double	"0e0!"
+R "0x1"	"0x1!"
+R "1.5"^^xsd:double	"1.5!"
+R "16777217"^^xsd:float	"16777217!"
+R "16777217"^^xsd:integer	"16777217!"
+R "1e-400"^^xsd:double	"1e-400!"
+R "1e-46"^^xsd:float	"1e-46!"
+R "1e-999"	"1e-999!"
+R "1e39"	"1e39!"
+R "1e39"^^xsd:float	"1e39!"
+R "1e400"^^xsd:double	"1e400!"
+R "1e999"	"1e999!"
+R "2.5"^^xsd:float	"2.5!"
+R "4.9e-324"^^xsd:double	"4.9e-324!"
+R "5"^^xsd:byte	"5!"
+R "INF"	"INF!"
+R "INF"^^xsd:double	"INF!"
+R "INF"^^xsd:float	"INF!"
+R "Infinity"	"Infinity!"
+R "NaN"	"NaN!"
+R "NaN"^^xsd:double	"NaN!"
+R "NaN"^^xsd:float	"NaN!"
+R "inf"	"inf!"
+R "nan"	"nan!"
+R "true"	"true!"
+R "true"^^xsd:boolean	"true!"
+D :n0 :p "1.7976931348623157e308"^^xsd:double .
+D :n1 :p "-1.7976931348623157e308"^^xsd:double .
+D :n2 :p "1e308"^^xsd:double .
+D :n3 :p "3.4028235e38"^^xsd:float .
+D :n4 :p "-3.4028235e38"^^xsd:float .
+D :n5 :p "3.4028236e38"^^xsd:float .
+D :n6 :p "INF"^^xsd:float .
+D :n7 :p "9007199254740993"^^xsd:integer .
+D :n8 :p "9007199254740993"^^xsd:double .
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(xsd:float(?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric(xsd:float(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float(?x) = ?x)) }
+I 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!(xsd:float(?x) = ?x))) }
+I 0 1 2
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(xsd:float(?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:float(?x))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float(?x) > "0"^^xsd:integer)) }
+I 0 2 3 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!(xsd:float(?x) > "0"^^xsd:integer))) }
+I 1 4
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float(?x) = xsd:float(?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float(?x) != xsd:float(?x))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(xsd:float(STR(?x)))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric(xsd:float(STR(?x))))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float(STR(?x)) = ?x)) }
+I 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!(xsd:float(STR(?x)) = ?x))) }
+I 0 1 2
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(xsd:float(STR(?x)))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:float(STR(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float(STR(?x)) > "0"^^xsd:integer)) }
+I 0 2 3 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!(xsd:float(STR(?x)) > "0"^^xsd:integer))) }
+I 1 4
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float(STR(?x)) = xsd:float(STR(?x)))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float(STR(?x)) != xsd:float(STR(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float("INF") = ?x)) }
+I 5 6
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float("-INF") = ?x)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float("NaN") = ?x)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float("-0") = ?x)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float("1e999") = ?x)) }
+I 5 6
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:float("1e39") = ?x)) }
+I 5 6
+Q SELECT ?x { ?s :p ?x . FILTER(IF(isNumeric(xsd:float(?x)), "false"^^xsd:boolean, "true"^^xsd:boolean)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(xsd:double(?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric(xsd:double(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double(?x) = ?x)) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!(xsd:double(?x) = ?x))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(xsd:double(?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:double(?x))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double(?x) > "0"^^xsd:integer)) }
+I 0 2 3 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!(xsd:double(?x) > "0"^^xsd:integer))) }
+I 1 4
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double(?x) = xsd:double(?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double(?x) != xsd:double(?x))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(xsd:double(STR(?x)))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric(xsd:double(STR(?x))))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double(STR(?x)) = ?x)) }
+I 0 1 2 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!(xsd:double(STR(?x)) = ?x))) }
+I 3 4 5
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(xsd:double(STR(?x)))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:double(STR(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double(STR(?x)) > "0"^^xsd:integer)) }
+I 0 2 3 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!(xsd:double(STR(?x)) > "0"^^xsd:integer))) }
+I 1 4
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double(STR(?x)) = xsd:double(STR(?x)))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double(STR(?x)) != xsd:double(STR(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double("INF") = ?x)) }
+I 5 6
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double("-INF") = ?x)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double("NaN") = ?x)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double("-0") = ?x)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double("1e999") = ?x)) }
+I 5 6
+Q SELECT ?x { ?s :p ?x . FILTER((xsd:double("1e39") = ?x)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(IF(isNumeric(xsd:double(?x)), "false"^^xsd:boolean, "true"^^xsd:boolean)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric((?x * "1e308"^^xsd:double))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric((?x * "1e308"^^xsd:double)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean((?x * "1e308"^^xsd:double))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!(?x * "1e308"^^xsd:double))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean((?x * "1e308"^^xsd:double)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "1e308"^^xsd:double) = ?x)) }
+I 5 6
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "1e308"^^xsd:double) != ?x)) }
+I 0 1 2 3 4 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "1e308"^^xsd:double) = "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "1e308"^^xsd:double) < "0"^^xsd:integer)) }
+I 1 4
+Q SELECT ?x { ?s :p ?x . FILTER((!((?x * "1e308"^^xsd:double) < "0"^^xsd:integer))) }
+I 0 2 3 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "1e308"^^xsd:double) = "INF"^^xsd:double)) }
+I 0 2 3 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "1e308"^^xsd:double) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I 1 4
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "1e308"^^xsd:double) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric((?x * "0"^^xsd:integer))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric((?x * "0"^^xsd:integer)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean((?x * "0"^^xsd:integer))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!(?x * "0"^^xsd:integer))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean((?x * "0"^^xsd:integer)))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "0"^^xsd:integer) = ?x)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "0"^^xsd:integer) != ?x)) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "0"^^xsd:integer) = "0"^^xsd:integer)) }
+I 0 1 2 3 4 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "0"^^xsd:integer) < "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!((?x * "0"^^xsd:integer) < "0"^^xsd:integer))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "0"^^xsd:integer) = "INF"^^xsd:double)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "0"^^xsd:integer) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I 0 1 2 3 4 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "0"^^xsd:integer) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 5 6
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric((?x - ?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric((?x - ?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean((?x - ?x))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!(?x - ?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean((?x - ?x)))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((?x - ?x) = ?x)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((?x - ?x) != ?x)) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((?x - ?x) = "0"^^xsd:integer)) }
+I 0 1 2 3 4 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((?x - ?x) < "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!((?x - ?x) < "0"^^xsd:integer))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((?x - ?x) = "INF"^^xsd:double)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((?x - ?x) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I 0 1 2 3 4 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((?x - ?x) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 5 6
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric((?x + "INF"^^xsd:double))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric((?x + "INF"^^xsd:double)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean((?x + "INF"^^xsd:double))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!(?x + "INF"^^xsd:double))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean((?x + "INF"^^xsd:double)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((?x + "INF"^^xsd:double) = ?x)) }
+I 5 6
+Q SELECT ?x { ?s :p ?x . FILTER(((?x + "INF"^^xsd:double) != ?x)) }
+I 0 1 2 3 4 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((?x + "INF"^^xsd:double) = "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((?x + "INF"^^xsd:double) < "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!((?x + "INF"^^xsd:double) < "0"^^xsd:integer))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((?x + "INF"^^xsd:double) = "INF"^^xsd:double)) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((?x + "INF"^^xsd:double) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((?x + "INF"^^xsd:double) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric((- ?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric((- ?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean((- ?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!(- ?x))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean((- ?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((- ?x) = ?x)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((- ?x) != ?x)) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((- ?x) = "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((- ?x) < "0"^^xsd:integer)) }
+I 0 2 3 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!((- ?x) < "0"^^xsd:integer))) }
+I 1 4
+Q SELECT ?x { ?s :p ?x . FILTER(((- ?x) = "INF"^^xsd:double)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((- ?x) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I 5 6
+Q SELECT ?x { ?s :p ?x . FILTER(((- ?x) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 0 1 2 3 4 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric((+ ?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric((+ ?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean((+ ?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!(+ ?x))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean((+ ?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((+ ?x) = ?x)) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((+ ?x) != ?x)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((+ ?x) = "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((+ ?x) < "0"^^xsd:integer)) }
+I 1 4
+Q SELECT ?x { ?s :p ?x . FILTER((!((+ ?x) < "0"^^xsd:integer))) }
+I 0 2 3 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((+ ?x) = "INF"^^xsd:double)) }
+I 5 6
+Q SELECT ?x { ?s :p ?x . FILTER(((+ ?x) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((+ ?x) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 0 1 2 3 4 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(ABS(?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric(ABS(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(ABS(?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!ABS(?x))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean(ABS(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((ABS(?x) = ?x)) }
+I 0 2 3 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((ABS(?x) != ?x)) }
+I 1 4
+Q SELECT ?x { ?s :p ?x . FILTER((ABS(?x) = "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((ABS(?x) < "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!(ABS(?x) < "0"^^xsd:integer))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((ABS(?x) = "INF"^^xsd:double)) }
+I 5 6
+Q SELECT ?x { ?s :p ?x . FILTER((ABS(?x) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((ABS(?x) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 0 1 2 3 4 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(CEIL(?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric(CEIL(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(CEIL(?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!CEIL(?x))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean(CEIL(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((CEIL(?x) = ?x)) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((CEIL(?x) != ?x)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((CEIL(?x) = "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((CEIL(?x) < "0"^^xsd:integer)) }
+I 1 4
+Q SELECT ?x { ?s :p ?x . FILTER((!(CEIL(?x) < "0"^^xsd:integer))) }
+I 0 2 3 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((CEIL(?x) = "INF"^^xsd:double)) }
+I 5 6
+Q SELECT ?x { ?s :p ?x . FILTER((CEIL(?x) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((CEIL(?x) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 0 1 2 3 4 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(FLOOR(?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric(FLOOR(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(FLOOR(?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!FLOOR(?x))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean(FLOOR(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((FLOOR(?x) = ?x)) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((FLOOR(?x) != ?x)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((FLOOR(?x) = "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((FLOOR(?x) < "0"^^xsd:integer)) }
+I 1 4
+Q SELECT ?x { ?s :p ?x . FILTER((!(FLOOR(?x) < "0"^^xsd:integer))) }
+I 0 2 3 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((FLOOR(?x) = "INF"^^xsd:double)) }
+I 5 6
+Q SELECT ?x { ?s :p ?x . FILTER((FLOOR(?x) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((FLOOR(?x) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 0 1 2 3 4 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(ROUND(?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric(ROUND(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(ROUND(?x))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!ROUND(?x))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean(ROUND(?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((ROUND(?x) = ?x)) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((ROUND(?x) != ?x)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((ROUND(?x) = "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((ROUND(?x) < "0"^^xsd:integer)) }
+I 1 4
+Q SELECT ?x { ?s :p ?x . FILTER((!(ROUND(?x) < "0"^^xsd:integer))) }
+I 0 2 3 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((ROUND(?x) = "INF"^^xsd:double)) }
+I 5 6
+Q SELECT ?x { ?s :p ?x . FILTER((ROUND(?x) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((ROUND(?x) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 0 1 2 3 4 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric((?x * "3e38"^^xsd:float))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric((?x * "3e38"^^xsd:float)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean((?x * "3e38"^^xsd:float))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!(?x * "3e38"^^xsd:float))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean((?x * "3e38"^^xsd:float)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "3e38"^^xsd:float) = ?x)) }
+I 5 6
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "3e38"^^xsd:float) != ?x)) }
+I 0 1 2 3 4 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "3e38"^^xsd:float) = "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "3e38"^^xsd:float) < "0"^^xsd:integer)) }
+I 1 4
+Q SELECT ?x { ?s :p ?x . FILTER((!((?x * "3e38"^^xsd:float) < "0"^^xsd:integer))) }
+I 0 2 3 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "3e38"^^xsd:float) = "INF"^^xsd:double)) }
+I 0 2 3 5 6 7
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "3e38"^^xsd:float) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I 1 4
+Q SELECT ?x { ?s :p ?x . FILTER(((?x * "3e38"^^xsd:float) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 8
+Q SELECT ?x { ?s :p ?x . FILTER(isNumeric(IF((?x > "0"^^xsd:integer), ?x, (- ?x)))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!isNumeric(IF((?x > "0"^^xsd:integer), ?x, (- ?x))))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(IF((?x > "0"^^xsd:integer), ?x, (- ?x)))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!IF((?x > "0"^^xsd:integer), ?x, (- ?x)))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!xsd:boolean(IF((?x > "0"^^xsd:integer), ?x, (- ?x))))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((IF((?x > "0"^^xsd:integer), ?x, (- ?x)) = ?x)) }
+I 0 2 3 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((IF((?x > "0"^^xsd:integer), ?x, (- ?x)) != ?x)) }
+I 1 4
+Q SELECT ?x { ?s :p ?x . FILTER((IF((?x > "0"^^xsd:integer), ?x, (- ?x)) = "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((IF((?x > "0"^^xsd:integer), ?x, (- ?x)) < "0"^^xsd:integer)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((!(IF((?x > "0"^^xsd:integer), ?x, (- ?x)) < "0"^^xsd:integer))) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((IF((?x > "0"^^xsd:integer), ?x, (- ?x)) = "INF"^^xsd:double)) }
+I 5 6
+Q SELECT ?x { ?s :p ?x . FILTER((IF((?x > "0"^^xsd:integer), ?x, (- ?x)) IN ("NaN"^^xsd:double, "-INF"^^xsd:float, "-0"^^xsd:double))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((IF((?x > "0"^^xsd:integer), ?x, (- ?x)) NOT IN ("INF"^^xsd:double, "-INF"^^xsd:double, "0"^^xsd:float))) }
+I 0 1 2 3 4 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(sameTerm(?x, "INF"^^xsd:double)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER(sameTerm(?x, "-0"^^xsd:double)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((STR(?x) = "INF")) }
+I 6
+Q SELECT ?x { ?s :p ?x . FILTER((STR(?x) IN ("-0", "NaN"))) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((?x = ?x)) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((?x != ?x)) }
+I
+Q SELECT ?x { ?s :p ?x . FILTER((STRLEN(STR(?x)) = "3"^^xsd:integer)) }
+I 6
+Q SELECT ?x { ?s :p ?x . FILTER(xsd:boolean(?x)) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER(?x) }
+I 0 1 2 3 4 5 6 7 8
+Q SELECT ?x { ?s :p ?x . FILTER((!?x)) }
+I
+Q SELECT ?x ?z { ?s :p ?x . BIND(xsd:boolean(?x) AS ?z) }
+R "-1.7976931348623157e308"^^xsd:double	"true"^^xsd:boolean
+R "-3.4028235e38"^^xsd:float	"true"^^xsd:boolean
+R "1.7976931348623157e308"^^xsd:double	"true"^^xsd:boolean
+R "1e308"^^xsd:double	"true"^^xsd:boolean
+R "3.4028235e38"^^xsd:float	"true"^^xsd:boolean
+R "3.4028236e38"^^xsd:float	"true"^^xsd:boolean
+R "9007199254740993"^^xsd:double	"true"^^xsd:boolean
+R "9007199254740993"^^xsd:integer	"true"^^xsd:boolean
+R "INF"^^xsd:float	"true"^^xsd:boolean
+Q SELECT ?x ?z { ?s :p ?x . BIND(isNumeric(xsd:double(?x)) AS ?z) }
+R "-1.7976931348623157e308"^^xsd:double	"true"^^xsd:boolean
+R "-3.4028235e38"^^xsd:float	"true"^^xsd:boolean
+R "1.7976931348623157e308"^^xsd:double	"true"^^xsd:boolean
+R "1e308"^^xsd:double	"true"^^xsd:boolean
+R "3.4028235e38"^^xsd:float	"true"^^xsd:boolean
+R "3.4028236e38"^^xsd:float	"true"^^xsd:boolean
+R "9007199254740993"^^xsd:double	"true"^^xsd:boolean
+R "9007199254740993"^^xsd:integer	"true"^^xsd:boolean
+R "INF"^^xsd:float	"true"^^xsd:boolean
+Q SELECT ?x ?z { ?s :p ?x . BIND(isNumeric(xsd:float(STR(?x))) AS ?z) }
+R "-1.7976931348623157e308"^^xsd:double	"true"^^xsd:boolean
+R "-3.4028235e38"^^xsd:float	"true"^^xsd:boolean
+R "1.7976931348623157e308"^^xsd:double	"true"^^xsd:boolean
+R "1e308"^^xsd:double	"true"^^xsd:boolean
+R "3.4028235e38"^^xsd:float	"true"^^xsd:boolean
+R "3.4028236e38"^^xsd:float	"true"^^xsd:boolean
+R "9007199254740993"^^xsd:double	"true"^^xsd:boolean
+R "9007199254740993"^^xsd:integer	"true"^^xsd:boolean
+R "INF"^^xsd:float	"true"^^xsd:boolean
+Q SELECT ?x ?z { ?s :p ?x . BIND(IF((?x * "0"^^xsd:integer), "1"^^xsd:integer, "2"^^xsd:integer) AS ?z) }
+R "-1.7976931348623157e308"^^xsd:double	"2"^^xsd:integer
+R "-3.4028235e38"^^xsd:float	"2"^^xsd:integer
+R "1.7976931348623157e308"^^xsd:double	"2"^^xsd:integer
+R "1e308"^^xsd:double	"2"^^xsd:integer
+R "3.4028235e38"^^xsd:float	"2"^^xsd:integer
+R "3.4028236e38"^^xsd:float	"2"^^xsd:integer
+R "9007199254740993"^^xsd:double	"2"^^xsd:integer
+R "9007199254740993"^^xsd:integer	"2"^^xsd:integer
+R "INF"^^xsd:float	"2"^^xsd:integer
+Q SELECT ?x ?z { ?s :p ?x . BIND(IF(isNumeric(?x), STR(?x), "none") AS ?z) }
+R "-1.7976931348623157e308"^^xsd:double	"-1.7976931348623157e308"
+R "-3.4028235e38"^^xsd:float	"-3.4028235e38"
+R "1.7976931348623157e308"^^xsd:double	"1.7976931348623157e308"
+R "1e308"^^xsd:double	"1e308"
+R "3.4028235e38"^^xsd:float	"3.4028235e38"
+R "3.4028236e38"^^xsd:float	"3.4028236e38"
+R "9007199254740993"^^xsd:double	"9007199254740993"
+R "9007199254740993"^^xsd:integer	"9007199254740993"
+R "INF"^^xsd:float	"INF"
+Q SELECT ?x ?z { ?s :p ?x . BIND((+ ?x) AS ?z) }
+R "-1.7976931348623157e308"^^xsd:double	?
+R "-3.4028235e38"^^xsd:float	?
+R "1.7976931348623157e308"^^xsd:double	?
+R "1e308"^^xsd:double	?
+R "3.4028235e38"^^xsd:float	?
+R "3.4028236e38"^^xsd:float	?
+R "9007199254740993"^^xsd:double	?
+R "9007199254740993"^^xsd:integer	"9007199254740993"^^xsd:integer
+R "INF"^^xsd:float	?
+Q SELECT ?x ?z { ?s :p ?x . BIND(IF(isNumeric(?x), (+ ?x), "0"^^xsd:integer) AS ?z) }
+R "-1.7976931348623157e308"^^xsd:double	?
+R "-3.4028235e38"^^xsd:float	?
+R "1.7976931348623157e308"^^xsd:double	?
+R "1e308"^^xsd:double	?
+R "3.4028235e38"^^xsd:float	?
+R "3.4028236e38"^^xsd:float	?
+R "9007199254740993"^^xsd:double	?
+R "9007199254740993"^^xsd:integer	"9007199254740993"^^xsd:integer
+R "INF"^^xsd:float	?
+Q SELECT ?x ?z { ?s :p ?x . BIND((xsd:double(STR(?x)) = ?x) AS ?z) }
+R "-1.7976931348623157e308"^^xsd:double	"true"^^xsd:boolean
+R "-3.4028235e38"^^xsd:float	"false"^^xsd:boolean
+R "1.7976931348623157e308"^^xsd:double	"true"^^xsd:boolean
+R "1e308"^^xsd:double	"true"^^xsd:boolean
+R "3.4028235e38"^^xsd:float	"false"^^xsd:boolean
+R "3.4028236e38"^^xsd:float	"false"^^xsd:boolean
+R "9007199254740993"^^xsd:double	"true"^^xsd:boolean
+R "9007199254740993"^^xsd:integer	"true"^^xsd:boolean
+R "INF"^^xsd:float	"true"^^xsd:boolean
+Q SELECT ?x ?z { ?s :p ?x . BIND(MD5(STR(?x)) AS ?z) }
+R "-1.7976931348623157e308"^^xsd:double	"29faf4c7693a4e2c987d5d635f792604"
+R "-3.4028235e38"^^xsd:float	"23ad3c185ec715d0df8186457042215a"
+R "1.7976931348623157e308"^^xsd:double	"e521e00c61cb6405bccf8793b50e3322"
+R "1e308"^^xsd:double	"a977d76bc2191e46d753b000b372e6ca"
+R "3.4028235e38"^^xsd:float	"33ce5fd243a8f7e7ca68a3da9c41adc2"
+R "3.4028236e38"^^xsd:float	"f8bdf1063f19b98019cf8393fc53b7ae"
+R "9007199254740993"^^xsd:double	"322d1e02970a2deaaf671adaf4e026c7"
+R "9007199254740993"^^xsd:integer	"322d1e02970a2deaaf671adaf4e026c7"
+R "INF"^^xsd:float	"9517fd0bf8faa655990a4dffe358e13e"
+Q SELECT ?x ?z { ?s :p ?x . BIND(CONCAT(STR(?x), "!") AS ?z) }
+R "-1.7976931348623157e308"^^xsd:double	"-1.7976931348623157e308!"
+R "-3.4028235e38"^^xsd:float	"-3.4028235e38!"
+R "1.7976931348623157e308"^^xsd:double	"1.7976931348623157e308!"
+R "1e308"^^xsd:double	"1e308!"
+R "3.4028235e38"^^xsd:float	"3.4028235e38!"
+R "3.4028236e38"^^xsd:float	"3.4028236e38!"
+R "9007199254740993"^^xsd:double	"9007199254740993!"
+R "9007199254740993"^^xsd:integer	"9007199254740993!"
+R "INF"^^xsd:float	"INF!"
+D :n0 :q "01"^^xsd:integer .
+D :n0 :p "0.30000000000000004"^^xsd:decimal .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "Ab c" .
+D :n1 :q ".5"^^xsd:decimal .
+D :n1 :q "12024-01-01T00:00:00Z"^^xsd:dateTime .
+D :n1 :h "0"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :h ?h . ?t :q ?y . FILTER(((?h >= "0"^^xsd:integer) && ?y)) }
+R "0.30000000000000004"^^xsd:decimal	"01"^^xsd:integer
+R "0.30000000000000004"^^xsd:decimal	".5"^^xsd:decimal
+R "Ab c"	"01"^^xsd:integer
+R "Ab c"	".5"^^xsd:decimal
+D :n0 :q "A~!*'()" .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :q "a"@en-us .
+D :n1 :p "0x1" .
+D :n1 :q "inf" .
+D :n1 :k :n1 .
+D :n2 :p "1e1" .
+D :n2 :q "en" .
+D :n2 :q "b" .
+D :n2 :h "2"^^xsd:integer .
+D :n2 :k :n1 .
+Q SELECT ?x ?y ?z { ?s :p ?x . BIND((LCASE(?x) <= MD5(?x)) AS ?z) ?t :q ?y . FILTER(?y) }
+R "0x1"	"A~!*'()"	"false"^^xsd:boolean
+R "0x1"	"inf"	"false"^^xsd:boolean
+R "0x1"	"en"	"false"^^xsd:boolean
+R "0x1"	"b"	"false"^^xsd:boolean
+R "1e1"	"A~!*'()"	"true"^^xsd:boolean
+R "1e1"	"inf"	"true"^^xsd:boolean
+R "1e1"	"en"	"true"^^xsd:boolean
+R "1e1"	"b"	"true"^^xsd:boolean
+D :n0 :p "2023-02-29"^^xsd:date .
+D :n0 :q :n0 .
+D :n0 :p "a"@en-us .
+D :n0 :q "ǅ" .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER(?y) }
+R "2023-02-29"^^xsd:date	"ǅ"
+R "a"@en-us	"ǅ"
+D :n0 :q "0000-01-01T00:00:00Z"^^xsd:dateTime .
+D :n0 :p "2024-03-01"^^xsd:date .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { VALUES (?y) { ("2024-02-28T21:00:00-14:00"^^xsd:dateTime) ("3."^^xsd:decimal) ("2024-02-29T24:00:00Z"^^xsd:dateTime) } ?s :p ?x . FILTER((?y NOT IN ("2024-02-29T13:00:00+01:00"^^xsd:dateTime))) }
+R "2024-03-01"^^xsd:date	"2024-02-28T21:00:00-14:00"^^xsd:dateTime
+R "2024-03-01"^^xsd:date	"3."^^xsd:decimal
+R "2024-03-01"^^xsd:date	"2024-02-29T24:00:00Z"^^xsd:dateTime
+D :n0 :p "a\nb" .
+D :n0 :q "NaN"^^xsd:float .
+D :n0 :p "-INF"^^xsd:double .
+D :n0 :q ".5"^^xsd:decimal .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?z { { ?s :p ?x . BIND(DATATYPE(?x) AS ?z) } UNION { ?s :q ?x . BIND(?x AS ?z) } FILTER((FLOOR(xsd:double("7"^^xsd:byte)) >= ?z)) }
+R ".5"^^xsd:decimal	".5"^^xsd:decimal
+D :n0 :p "😀x" .
+D :n0 :q "x@y.org" .
+D :n0 :p "1.0"^^xsd:decimal .
+D :n0 :q "a"@en .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((?x >= ?y)) }
+R "😀x"	"x@y.org"
+D :n0 :p "-0" .
+D :n0 :q "Ab c" .
+D :n0 :p "café" .
+D :n0 :q "-0" .
+D :n0 :k :n0 .
+D :n1 :q "a" .
+D :n1 :p "1" .
+D :n1 :q "" .
+D :n1 :h "4"^^xsd:integer .
+D :n1 :k :n2 .
+D :n2 :p "Ab c" .
+D :n2 :q "b"@en .
+D :n2 :p "a" .
+D :n2 :q "ab"@en .
+D :n2 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . ?s :q ?y . BIND(?x AS ?z) } LIMIT 3
+R "-0"	"Ab c"	"-0"
+R "-0"	"-0"	"-0"
+R "café"	"Ab c"	"café"
+R "café"	"-0"	"café"
+R "1"	"a"	"1"
+R "1"	""	"1"
+R "Ab c"	"b"@en	"Ab c"
+R "Ab c"	"ab"@en	"Ab c"
+R "a"	"b"@en	"a"
+R "a"	"ab"@en	"a"
+D :n0 :p "+1"^^xsd:integer .
+D :n0 :q "4611686293305294849"^^xsd:float .
+D :n0 :p "0"^^xsd:integer .
+D :n0 :q "-0"^^xsd:float .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . ?s :q ?y . BIND(STR((?y = ?x)) AS ?z) FILTER((DAY("2024-03-01T00:00:00Z"^^xsd:dateTime) < "9007199254740993"^^xsd:integer)) }
+R "+1"^^xsd:integer	"4611686293305294849"^^xsd:float	"false"
+R "+1"^^xsd:integer	"-0"^^xsd:float	"false"
+R "0"^^xsd:integer	"4611686293305294849"^^xsd:float	"false"
+R "0"^^xsd:integer	"-0"^^xsd:float	"true"
+D :n0 :p "-0" .
+D :n0 :q "a"@en-us .
+D :n0 :p " 7 " .
+D :n0 :q "١" .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { { ?s :p ?x . FILTER(?x) } { ?s :q ?y . } }
+R "-0"	"a"@en-us
+R "-0"	"١"
+R " 7 "	"a"@en-us
+R " 7 "	"١"
+D :n0 :p "2.5" .
+D :n0 :q "true"^^xsd:boolean .
+D :n0 :q "x@y.org" .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z ?w { ?s :p ?x . ?s :q ?y . BIND(?x AS ?z) BIND(DATATYPE(?x) AS ?w) FILTER(?x) }
+R "2.5"	"true"^^xsd:boolean	"2.5"	xsd:string
+R "2.5"	"x@y.org"	"2.5"	xsd:string
+D :n0 :p "2024-02-29+14:00"^^xsd:date .
+D :n0 :q "2024-03-01T00:00:00Z"^^xsd:dateTime .
+D :n0 :q "2024-02-29+14:00"^^xsd:date .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { VALUES (?y) { ("2024-02-29T12:00:00Z"^^xsd:dateTime) ("0.1"^^xsd:float) ("2024-02-29T12:00:00-00:00"^^xsd:dateTime) } ?s :p ?x . FILTER(?y) }
+R "2024-02-29+14:00"^^xsd:date	"0.1"^^xsd:float
+D :n0 :p "0"^^xsd:boolean .
+D :n0 :p "2.5"^^xsd:decimal .
+D :n0 :q :a .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :q "true"^^xsd:boolean .
+D :n1 :q "1"^^xsd:float .
+D :n1 :k :n0 .
+D :n2 :p " 7 " .
+D :n2 :q " 7 " .
+D :n2 :h "4"^^xsd:integer .
+D :n2 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER(CONTAINS(UCASE(?x), UCASE(?x))) }
+R " 7 "	" 7 "
+D :n0 :p "3."^^xsd:decimal .
+D :n0 :q "-0.0e0"^^xsd:double .
+D :n0 :p "-0"^^xsd:float .
+D :n0 :q "á" .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?z { { ?s :p ?x . BIND(xsd:boolean(xsd:integer(?x)) AS ?z) } UNION { ?s :q ?x . BIND(?x AS ?z) } FILTER("1"^^xsd:boolean) }
+R "3."^^xsd:decimal	"true"^^xsd:boolean
+R "-0"^^xsd:float	"false"^^xsd:boolean
+R "-0.0e0"^^xsd:double	"-0.0e0"^^xsd:double
+R "á"	"á"
+D :n0 :p "1"^^xsd:boolean .
+D :n0 :q "4611686293305294848.1"^^xsd:decimal .
+D :n0 :q "true"^^xsd:boolean .
+D :n0 :k :n0 .
+Q SELECT ?y { VALUES (?m) { ("1e-46"^^xsd:float) ("-INF"^^xsd:double) ("2.5"^^xsd:decimal) } ?t :q ?y . BIND(SHA256(SHA256(STR(?m))) AS ?z) FILTER(?m) }
+R "4611686293305294848.1"^^xsd:decimal
+R "true"^^xsd:boolean
+R "4611686293305294848.1"^^xsd:decimal
+R "true"^^xsd:boolean
+D :n0 :p "-0"^^xsd:integer .
+D :n0 :q "1e1" .
+D :n0 :p "ab"@en .
+D :n0 :q "1" .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p ""@de .
+D :n1 :q "true"^^xsd:boolean .
+D :n1 :p "300"^^xsd:byte .
+D :n1 :q "2024-02-29T12:00:00Z" .
+D :n1 :k :n1 .
+Q SELECT ?x ?y { ?s :p ?x . OPTIONAL { ?s :q ?y . ?s :h ?h . FILTER((?h >= "1"^^xsd:integer)) } FILTER((?y != ""@de)) } LIMIT 2
+R "-0"^^xsd:integer	"1e1"
+R "-0"^^xsd:integer	"1"
+R "ab"@en	"1e1"
+R "ab"@en	"1"
+D :n0 :p "0.0"^^xsd:decimal .
+D :n0 :q "16777216"^^xsd:float .
+D :n0 :p "1"^^xsd:boolean .
+D :n0 :q "4611686293305294848.1"^^xsd:decimal .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . BIND(?y AS ?z) FILTER((xsd:double(?x) != ?y)) } }
+R "0.0"^^xsd:decimal	"16777216"^^xsd:float	"16777216"^^xsd:float
+R "0.0"^^xsd:decimal	"4611686293305294848.1"^^xsd:decimal	"4611686293305294848.1"^^xsd:decimal
+R "1"^^xsd:boolean	"16777216"^^xsd:float	"16777216"^^xsd:float
+R "1"^^xsd:boolean	"4611686293305294848.1"^^xsd:decimal	"4611686293305294848.1"^^xsd:decimal
+D :n0 :p "4611686293305294848.1"^^xsd:decimal .
+D :n0 :q "4611686293305294849"^^xsd:float .
+D :n0 :p "9007199254740993.0"^^xsd:decimal .
+D :n0 :q "0"^^xsd:integer .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x { ?s :p ?x . FILTER((?x > "2"^^xsd:integer)) FILTER((isIRI(?x) < ("9007199254740992"^^xsd:double <= ?x))) }
+R "4611686293305294848.1"^^xsd:decimal
+R "9007199254740993.0"^^xsd:decimal
+D :n0 :p "١"^^xsd:integer .
+D :n0 :q "café" .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "1" .
+D :n1 :q "2024-03-01"^^xsd:date .
+D :n1 :h "3"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?x ?z { { ?s :p ?x . BIND(CONTAINS(STRBEFORE(LCASE(?x), LCASE(?x)), STRAFTER(MD5("1e1"), SUBSTR(?x, ?x))) AS ?z) } UNION { ?s :q ?x . BIND("1"^^xsd:boolean AS ?z) } FILTER(?x) }
+R "café"	"1"^^xsd:boolean
+D :n0 :p "-1"^^xsd:negativeInteger .
+D :n0 :q "0.1"^^xsd:float .
+D :n0 :q ".5"^^xsd:decimal .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "١" .
+D :n1 :p "9007199254740993.0"^^xsd:decimal .
+D :n1 :q "x@y.org" .
+D :n1 :k :n1 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :h ?h . ?t :q ?y . FILTER(((?h <= "1"^^xsd:integer) && ("true"^^xsd:boolean && ?y))) } LIMIT 1
+R "-1"^^xsd:negativeInteger	"0.1"^^xsd:float
+R "-1"^^xsd:negativeInteger	".5"^^xsd:decimal
+R "-1"^^xsd:negativeInteger	"x@y.org"
+D :n0 :p "-1"^^xsd:negativeInteger .
+D :n0 :q "١" .
+D :n0 :p "INF"^^xsd:float .
+D :n0 :q "Ab c" .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { { ?s :p ?x . FILTER((!LANGMATCHES(LANG(?x), "e"))) } { ?s :q ?y . } }
+R "-1"^^xsd:negativeInteger	"١"
+R "-1"^^xsd:negativeInteger	"Ab c"
+R "INF"^^xsd:float	"١"
+R "INF"^^xsd:float	"Ab c"
+D :n0 :p "0x1" .
+D :n0 :q "2024-02-29T12:00:00Z"^^xsd:dateTime .
+D :n0 :q "2024-12-31T24:00:00"^^xsd:dateTime .
+D :n0 :k :n0 .
+D :n1 :p "inf" .
+D :n1 :q "4294967295"^^xsd:unsignedInt .
+D :n1 :h "0"^^xsd:integer .
+D :n1 :k :n2 .
+D :n2 :q "2024-03-01T02:00:00.5"^^xsd:dateTime .
+D :n2 :q "0"^^xsd:boolean .
+D :n2 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . OPTIONAL { ?s :q ?y . FILTER(?y) } }
+R "inf"	"4294967295"^^xsd:unsignedInt
+D :n0 :q "2024-02-29T12:00:00Z" .
+D :n0 :p "2024-02-29T12:00:00Z" .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :q "a+b$" .
+D :n1 :h "1"^^xsd:integer .
+D :n1 :k :n1 .
+D :n2 :p "a" .
+D :n2 :q "ab"@en .
+D :n2 :p "😀x" .
+D :n2 :q "b" .
+D :n2 :h "4"^^xsd:integer .
+D :n2 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . BIND(SHA384(" 7 ") AS ?z) ?t :q ?y . FILTER(?z) }
+R "2024-02-29T12:00:00Z"	"2024-02-29T12:00:00Z"	"62ef55e47e24eafb0575c3f369851ce84431e307a4d9fc87b12fb83958e9b59552467008b242af5daf7e12f832feb3ad"
+R "2024-02-29T12:00:00Z"	"a+b$"	"62ef55e47e24eafb0575c3f369851ce84431e307a4d9fc87b12fb83958e9b59552467008b242af5daf7e12f832feb3ad"
+R "2024-02-29T12:00:00Z"	"ab"@en	"62ef55e47e24eafb0575c3f369851ce84431e307a4d9fc87b12fb83958e9b59552467008b242af5daf7e12f832feb3ad"
+R "2024-02-29T12:00:00Z"	"b"	"62ef55e47e24eafb0575c3f369851ce84431e307a4d9fc87b12fb83958e9b59552467008b242af5daf7e12f832feb3ad"
+R "a"	"2024-02-29T12:00:00Z"	"62ef55e47e24eafb0575c3f369851ce84431e307a4d9fc87b12fb83958e9b59552467008b242af5daf7e12f832feb3ad"
+R "a"	"a+b$"	"62ef55e47e24eafb0575c3f369851ce84431e307a4d9fc87b12fb83958e9b59552467008b242af5daf7e12f832feb3ad"
+R "a"	"ab"@en	"62ef55e47e24eafb0575c3f369851ce84431e307a4d9fc87b12fb83958e9b59552467008b242af5daf7e12f832feb3ad"
+R "a"	"b"	"62ef55e47e24eafb0575c3f369851ce84431e307a4d9fc87b12fb83958e9b59552467008b242af5daf7e12f832feb3ad"
+R "😀x"	"2024-02-29T12:00:00Z"	"62ef55e47e24eafb0575c3f369851ce84431e307a4d9fc87b12fb83958e9b59552467008b242af5daf7e12f832feb3ad"
+R "😀x"	"a+b$"	"62ef55e47e24eafb0575c3f369851ce84431e307a4d9fc87b12fb83958e9b59552467008b242af5daf7e12f832feb3ad"
+R "😀x"	"ab"@en	"62ef55e47e24eafb0575c3f369851ce84431e307a4d9fc87b12fb83958e9b59552467008b242af5daf7e12f832feb3ad"
+R "😀x"	"b"	"62ef55e47e24eafb0575c3f369851ce84431e307a4d9fc87b12fb83958e9b59552467008b242af5daf7e12f832feb3ad"
+D :n0 :p "01"^^xsd:integer .
+D :n0 :q "café" .
+D :n0 :p "7"^^xsd:byte .
+D :n0 :q "0"^^xsd:boolean .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . } BIND(DATATYPE(?y) AS ?z) }
+R "01"^^xsd:integer	"café"	xsd:string
+R "01"^^xsd:integer	"0"^^xsd:boolean	xsd:boolean
+R "7"^^xsd:byte	"café"	xsd:string
+R "7"^^xsd:byte	"0"^^xsd:boolean	xsd:boolean
+D :n0 :p "1"^^xsd:boolean .
+D :n0 :p "0"^^xsd:boolean .
+D :n0 :q "0"^^xsd:boolean .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?z { { ?s :p ?x . BIND(?x AS ?z) } UNION { ?s :q ?x . BIND(DATATYPE(?x) AS ?z) } FILTER(?x) }
+R "1"^^xsd:boolean	"1"^^xsd:boolean
+D :n0 :p "inf" .
+D :n0 :q "en" .
+D :n0 :p "ǅ" .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :q "a\nb" .
+D :n1 :p "ab"@en .
+D :n1 :h "3"^^xsd:integer .
+D :n1 :k :n1 .
+D :n2 :q "2.5" .
+D :n2 :p "a" .
+D :n2 :q ""@de .
+D :n2 :h "4"^^xsd:integer .
+D :n2 :k :n2 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER(isLiteral(?y)) }
+R "inf"	"en"
+R "ǅ"	"en"
+R "ab"@en	"a\nb"
+R "a"	"2.5"
+R "a"	""@de
+D :n0 :p ".5"^^xsd:decimal .
+D :n0 :q "9007199254740993"^^xsd:integer .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "4611686293305294848.1"^^xsd:decimal .
+D :n1 :q "-3"^^xsd:integer .
+D :n1 :p "a\rb" .
+D :n1 :q "-2.5"^^xsd:decimal .
+D :n1 :h "1"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER(?x) } LIMIT 1
+R ".5"^^xsd:decimal	"9007199254740993"^^xsd:integer
+R "4611686293305294848.1"^^xsd:decimal	"-3"^^xsd:integer
+R "4611686293305294848.1"^^xsd:decimal	"-2.5"^^xsd:decimal
+R "a\rb"	"-3"^^xsd:integer
+R "a\rb"	"-2.5"^^xsd:decimal
+D :n0 :p "a" .
+D :n0 :q "inf" .
+D :n0 :p "ab"@en .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . OPTIONAL { ?s :q ?y . FILTER((?y || ?x)) } }
+R "a"	"inf"
+R "ab"@en	"inf"
+D :n0 :p "1e400"^^xsd:double .
+D :n0 :q "0x1" .
+D :n0 :p "ǅ" .
+D :n0 :q "en" .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :h ?h . ?t :q ?y . FILTER(((?h <= "1"^^xsd:integer) && ?x)) }
+R "1e400"^^xsd:double	"0x1"
+R "1e400"^^xsd:double	"en"
+R "ǅ"	"0x1"
+R "ǅ"	"en"
+D :n0 :q "2024-02-29+14:00"^^xsd:date .
+D :n0 :p "en" .
+D :n0 :q "INF" .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :q "a"@en .
+D :n1 :h "4"^^xsd:integer .
+D :n1 :k :n1 .
+Q SELECT ?x ?y { { ?s :p ?x . FILTER(xsd:boolean((?x <= ?x))) } { ?s :q ?y . } }
+R "en"	"2024-02-29+14:00"^^xsd:date
+R "en"	"INF"
+D :n0 :p :n1 .
+D :n0 :q "0.1"^^xsd:decimal .
+D :n0 :p "2024-02-29T12:00:00Z" .
+D :n0 :q "0000-02-29"^^xsd:date .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?y { { ?s :p ?x . FILTER(IF(?x, STRENDS("a"@en-us, STRBEFORE(?x, ?x)), xsd:boolean((+ ?x)))) } { ?s :q ?y . } }
+R "2024-02-29T12:00:00Z"	"0.1"^^xsd:decimal
+R "2024-02-29T12:00:00Z"	"0000-02-29"^^xsd:date
+D :n0 :q ".5"^^xsd:decimal .
+D :n0 :p "4611686293305294848.1"^^xsd:decimal .
+D :n0 :q "a.b" .
+D :n0 :k :n1 .
+D :n1 :p "café"@fr .
+D :n1 :q "3.5E0"^^xsd:float .
+D :n1 :p "NaN" .
+D :n1 :q "-0.0e0"^^xsd:double .
+D :n1 :h "3"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER(?y) } LIMIT 3
+R "4611686293305294848.1"^^xsd:decimal	".5"^^xsd:decimal
+R "4611686293305294848.1"^^xsd:decimal	"a.b"
+R "café"@fr	"3.5E0"^^xsd:float
+R "NaN"	"3.5E0"^^xsd:float
+D :n0 :p "true"^^xsd:boolean .
+D :n0 :q "1"^^xsd:float .
+D :n0 :p "0"^^xsd:boolean .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER(sameTerm(?y, ?y)) }
+R "true"^^xsd:boolean	"1"^^xsd:float
+R "0"^^xsd:boolean	"1"^^xsd:float
+D :n0 :p "2024-02-29T12:00:00Z" .
+D :n0 :p "ǅ" .
+D :n0 :q "4611686293305294849"^^xsd:float .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . BIND("0"^^xsd:boolean AS ?z) FILTER((STRAFTER("", ?x) < ?x)) } }
+R "2024-02-29T12:00:00Z"	"4611686293305294849"^^xsd:float	"0"^^xsd:boolean
+R "ǅ"	"4611686293305294849"^^xsd:float	"0"^^xsd:boolean
+D :n0 :p "-0" .
+D :n0 :q "4611686293305294848.1"^^xsd:decimal .
+D :n0 :q "-" .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p ".5"^^xsd:decimal .
+D :n1 :p "a+b$" .
+D :n1 :q "4611686293305294848.1"^^xsd:decimal .
+D :n1 :k :n0 .
+Q SELECT DISTINCT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER((?x IN ("2024-02-29Z"^^xsd:date, ?x))) } UNION { ?s :q ?x . ?s :p ?y . } FILTER(?x) }
+R "-0"	"4611686293305294848.1"^^xsd:decimal
+R "-0"	"-"
+R ".5"^^xsd:decimal	"4611686293305294848.1"^^xsd:decimal
+R "a+b$"	"4611686293305294848.1"^^xsd:decimal
+R "4611686293305294848.1"^^xsd:decimal	"-0"
+R "-"	"-0"
+R "4611686293305294848.1"^^xsd:decimal	".5"^^xsd:decimal
+R "4611686293305294848.1"^^xsd:decimal	"a+b$"
+D :n0 :p "true"^^xsd:boolean .
+D :n0 :q "0"^^xsd:integer .
+D :n0 :p "-1.000000059604644775390625"^^xsd:double .
+D :n0 :q "false"^^xsd:boolean .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . BIND((xsd:boolean(?y) != ("9223372036854775807"^^xsd:integer > ?y)) AS ?z) FILTER((?z = ?z)) } }
+R "true"^^xsd:boolean	"0"^^xsd:integer	"true"^^xsd:boolean
+R "-1.000000059604644775390625"^^xsd:double	"0"^^xsd:integer	"true"^^xsd:boolean
+D :n0 :p "2"^^xsd:integer .
+D :n0 :q "ab"@en .
+D :n0 :p "a" .
+D :n0 :q "INF" .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . OPTIONAL { ?s :q ?y . FILTER(?y) } }
+R "2"^^xsd:integer	"INF"
+R "a"	"INF"
+D :n0 :p "NaN"^^xsd:float .
+D :n0 :p "9007199254740993"^^xsd:integer .
+D :n0 :q "-1"^^xsd:negativeInteger .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((?x && (isLiteral((?x || ?y)) || LANGMATCHES(LANG(?y), "e")))) }
+R "9007199254740993"^^xsd:integer	"-1"^^xsd:negativeInteger
+D :n0 :p "a" .
+D :n0 :q "ab" .
+D :n0 :p "a"@en-us .
+D :n0 :q "a\rb" .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "-" .
+D :n1 :q "" .
+D :n1 :q "1_0" .
+D :n1 :h "0"^^xsd:integer .
+D :n1 :k :n2 .
+D :n2 :p "café" .
+D :n2 :q "á" .
+D :n2 :k :n0 .
+Q SELECT DISTINCT ?x ?y { ?s :p ?x . ?s :h ?h . ?t :q ?y . FILTER(((?h < "3"^^xsd:integer) && ?y)) }
+R "a"	"ab"
+R "a"	"a\rb"
+R "a"	"1_0"
+R "a"	"á"
+R "a"@en-us	"ab"
+R "a"@en-us	"a\rb"
+R "a"@en-us	"1_0"
+R "a"@en-us	"á"
+R "-"	"ab"
+R "-"	"a\rb"
+R "-"	"1_0"
+R "-"	"á"
+D :n0 :p "inf" .
+D :n0 :q :n0 .
+D :n0 :p "b" .
+D :n0 :q "a\nb" .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . BIND(SHA256(?x) AS ?z) ?t :q ?y . FILTER((?z >= ?y)) } LIMIT 1
+R "inf"	"a\nb"	"e99270c4fa9f6ea70486c8a763d7519b57ce1a4a9a0c6e0ca3bec74a82e38c24"
+D :n0 :p "1.0"^^xsd:decimal .
+D :n0 :q "true"^^xsd:boolean .
+D :n0 :q "0"^^xsd:boolean .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . ?s :q ?y . BIND(LANGMATCHES(LANG(?x), "en-us") AS ?z) FILTER(IF("1"^^xsd:boolean, ?x, ?y)) }
+R "1.0"^^xsd:decimal	"true"^^xsd:boolean	"false"^^xsd:boolean
+R "1.0"^^xsd:decimal	"0"^^xsd:boolean	"false"^^xsd:boolean
+D :n0 :p "NaN"^^xsd:float .
+D :n0 :q "2"^^xsd:integer .
+D :n0 :p "0"^^xsd:boolean .
+D :n0 :q "false"^^xsd:boolean .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER(?y) } UNION { ?s :q ?x . ?s :p ?y . } FILTER("1"^^xsd:boolean) }
+R "NaN"^^xsd:float	"2"^^xsd:integer
+R "0"^^xsd:boolean	"2"^^xsd:integer
+R "2"^^xsd:integer	"NaN"^^xsd:float
+R "2"^^xsd:integer	"0"^^xsd:boolean
+R "false"^^xsd:boolean	"NaN"^^xsd:float
+R "false"^^xsd:boolean	"0"^^xsd:boolean
+D :n0 :p "" .
+D :n0 :q "-0" .
+D :n0 :p "١" .
+D :n0 :k :n0 .
+D :n1 :p ""@de .
+D :n1 :q "inf" .
+D :n1 :p "😀x" .
+D :n1 :q "1" .
+D :n1 :h "3"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT DISTINCT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER((!?y)) } UNION { ?s :q ?x . ?s :p ?y . } FILTER(IF(?y, ?y, ?x)) }
+R "-0"	""
+R "-0"	"١"
+R "inf"	"😀x"
+R "1"	"😀x"
+D :n0 :p "2024-02-29" .
+D :n0 :q "0x1" .
+D :n0 :p "0x1" .
+D :n0 :q "-0" .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((isLiteral(?y) && ((xsd:dateTime(?y) < xsd:date(?y)) || ?x))) } LIMIT 2
+R "2024-02-29"	"0x1"
+R "2024-02-29"	"-0"
+R "0x1"	"0x1"
+R "0x1"	"-0"
+D :n0 :q "á" .
+D :n0 :p "x@y.org" .
+D :n0 :q "café"@fr .
+D :n0 :k :n1 .
+D :n1 :p "a\nb" .
+D :n1 :q " 7 " .
+D :n1 :p "a.b" .
+D :n1 :q "a"@en .
+D :n1 :h "1"^^xsd:integer .
+D :n1 :k :n1 .
+D :n2 :q "0x1" .
+D :n2 :p "2024-02-29T12:00:00Z" .
+D :n2 :q "-0" .
+D :n2 :h "2"^^xsd:integer .
+D :n2 :k :n2 .
+Q SELECT ?x ?y { ?s :p ?x . OPTIONAL { ?s :q ?y . FILTER(xsd:boolean("2.5e0"^^xsd:double)) } }
+R "x@y.org"	"á"
+R "x@y.org"	"café"@fr
+R "a\nb"	" 7 "
+R "a\nb"	"a"@en
+R "a.b"	" 7 "
+R "a.b"	"a"@en
+R "2024-02-29T12:00:00Z"	"0x1"
+R "2024-02-29T12:00:00Z"	"-0"
+D :n0 :p "-0" .
+D :n0 :p "a"@en-us .
+D :n0 :q "café" .
+D :n0 :k :n2 .
+D :n1 :p "1"^^xsd:boolean .
+D :n1 :p "NaN"^^xsd:double .
+D :n1 :q "A~!*'()" .
+D :n1 :h "4"^^xsd:integer .
+D :n1 :k :n2 .
+D :n2 :p "" .
+D :n2 :q "1e1" .
+D :n2 :q "NaN" .
+D :n2 :h "4"^^xsd:integer .
+D :n2 :k :n2 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . } BIND(IF((?y <= ?x), STRAFTER(?y, ?y), REPLACE(?x, "é", "x-y")) AS ?z) }
+R "-0"	"café"	"-0"
+R ""	"1e1"	""
+R ""	"NaN"	""
+D :n0 :p "-1.000000059604644775390625"^^xsd:double .
+D :n0 :q "NaN"^^xsd:float .
+D :n0 :q "café"@fr .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . ?s :q ?y . BIND(?x AS ?z) } LIMIT 1
+R "-1.000000059604644775390625"^^xsd:double	"NaN"^^xsd:float	"-1.000000059604644775390625"^^xsd:double
+R "-1.000000059604644775390625"^^xsd:double	"café"@fr	"-1.000000059604644775390625"^^xsd:double
+D :n0 :p :n2 .
+D :n0 :q "q"^^:dt .
+D :n0 :p <http://ex.org/café> .
+D :n0 :q "true"^^xsd:boolean .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . BIND(?x AS ?z) ?t :q ?y . FILTER(("2024-02-29T12:00:00Z" || ?z)) }
+R :n2	"q"^^:dt	:n2
+R :n2	"true"^^xsd:boolean	:n2
+R <http://ex.org/café>	"q"^^:dt	<http://ex.org/café>
+R <http://ex.org/café>	"true"^^xsd:boolean	<http://ex.org/café>
+D :n0 :p "2024-02-28T21:00:00-14:00"^^xsd:dateTime .
+D :n0 :q "2024-03-01T02:00:00"^^xsd:dateTime .
+D :n0 :p "2024-02-29+12:00"^^xsd:date .
+D :n0 :q "2024-02-29+14:00"^^xsd:date .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?z { { ?s :p ?x . BIND(?x AS ?z) } UNION { ?s :q ?x . BIND(HOURS(xsd:dateTime(xsd:date(?x))) AS ?z) } FILTER((?z = ?x)) }
+R "2024-02-28T21:00:00-14:00"^^xsd:dateTime	"2024-02-28T21:00:00-14:00"^^xsd:dateTime
+R "2024-02-29+12:00"^^xsd:date	"2024-02-29+12:00"^^xsd:date
+D :n0 :q "2.5e0"^^xsd:double .
+D :n0 :p "INF"^^xsd:float .
+D :n0 :q "0.1000000014901161193847656"^^xsd:double .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { VALUES (?y) { ("inf") ("16777216"^^xsd:float) ("NaN"^^xsd:float) } ?s :p ?x . FILTER(?x) }
+R "INF"^^xsd:float	"inf"
+R "INF"^^xsd:float	"16777216"^^xsd:float
+R "INF"^^xsd:float	"NaN"^^xsd:float
+D :n0 :p " 7 " .
+D :n0 :q "a"@en-us .
+D :n0 :p "INF" .
+D :n0 :q "ab" .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z ?w { ?s :p ?x . ?s :q ?y . BIND(DATATYPE(?y) AS ?z) BIND(?z AS ?w) FILTER((SHA512(MD5(?x)) > ?x)) }
+R " 7 "	"a"@en-us	<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>	<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>
+R " 7 "	"ab"	xsd:string	xsd:string
+R "INF"	"a"@en-us	<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>	<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>
+R "INF"	"ab"	xsd:string	xsd:string
+D :n0 :p "false"^^xsd:boolean .
+D :n0 :q "0"^^xsd:boolean .
+D :n0 :q "false"^^xsd:boolean .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?y { { ?s :p ?x . FILTER(sameTerm(?x, ?x)) } { ?s :q ?y . } }
+R "false"^^xsd:boolean	"0"^^xsd:boolean
+R "false"^^xsd:boolean	"false"^^xsd:boolean
+D :n0 :q "ab"@en .
+D :n0 :p :a .
+D :n0 :q "2024-03-01T02:00:00"^^xsd:dateTime .
+D :n0 :k :n0 .
+D :n1 :p "urn:a" .
+D :n1 :p "ab" .
+D :n1 :q "café" .
+D :n1 :h "0"^^xsd:integer .
+D :n1 :k :n1 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . BIND(REGEX(SHA1(?y), "()") AS ?z) FILTER(?y) } }
+R "urn:a"	"café"	"true"^^xsd:boolean
+R "ab"	"café"	"true"^^xsd:boolean
+D :n0 :p "2024-02-29" .
+D :n0 :q "-0" .
+D :n0 :p "ǅ" .
+D :n0 :q "2024-02-29T12:00:00Z" .
+D :n0 :k :n0 .
+D :n1 :p "NaN" .
+D :n1 :q "a+b$" .
+D :n1 :p "urn:a" .
+D :n1 :q "a.b" .
+D :n1 :h "4"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :k ?t . ?t :q ?y . FILTER((!REGEX(?x, "a.b"))) }
+R "2024-02-29"	"-0"
+R "2024-02-29"	"2024-02-29T12:00:00Z"
+R "ǅ"	"-0"
+R "ǅ"	"2024-02-29T12:00:00Z"
+R "NaN"	"-0"
+R "NaN"	"2024-02-29T12:00:00Z"
+R "urn:a"	"-0"
+R "urn:a"	"2024-02-29T12:00:00Z"
+D :n0 :p "a.b" .
+D :n0 :q "2024-03-01T02:00:00"^^xsd:dateTime .
+D :n0 :p "q"^^:dt .
+D :n0 :q "a" .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((SHA512(?y) != LANG(?y))) }
+R "a.b"	"a"
+R "q"^^:dt	"a"
+D :n0 :p "b" .
+D :n0 :q "urn:a" .
+D :n0 :p "Ab c" .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((isLiteral(?x) && (((xsd:integer("true"^^xsd:boolean) - xsd:integer(?x)) IN (((+ ?x) - (?y != ?x)))) || ?y))) } LIMIT 2
+R "b"	"urn:a"
+R "Ab c"	"urn:a"
+D :n0 :p "a.b" .
+D :n0 :q "en" .
+D :n0 :p "1_0" .
+D :n0 :q "a.b" .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :k ?t . ?t :q ?y . FILTER(CONTAINS(CONCAT(?x), ?x)) }
+R "a.b"	"en"
+R "a.b"	"a.b"
+R "1_0"	"en"
+R "1_0"	"a.b"
+D :n0 :p "x@y.org" .
+D :n0 :q "0x1" .
+D :n0 :q "inf"^^xsd:double .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "café"@fr .
+D :n1 :q "a\nb" .
+D :n1 :p " 7 " .
+D :n1 :q "2024-02-29T12:00:00Z" .
+D :n1 :h "4"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . OPTIONAL { ?s :q ?y . ?s :h ?h . FILTER((?h >= "2"^^xsd:integer)) } FILTER(isIRI(DATATYPE(?y))) }
+R "x@y.org"	"0x1"
+R "x@y.org"	"inf"^^xsd:double
+R "café"@fr	"a\nb"
+R "café"@fr	"2024-02-29T12:00:00Z"
+R " 7 "	"a\nb"
+R " 7 "	"2024-02-29T12:00:00Z"
+D :n0 :p "2024-02-29Z"^^xsd:date .
+D :n0 :q "a\nb" .
+D :n0 :p "2024-02-29T12:00:00-00:00"^^xsd:dateTime .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?y { VALUES (?m) { ("16777217"^^xsd:integer) ("0.1"^^xsd:double) ("1e-46"^^xsd:float) } ?t :q ?y . BIND(DATATYPE(?m) AS ?z) FILTER(?y) }
+R "a\nb"
+D :n0 :p "2.5" .
+D :n0 :q "café" .
+D :n0 :p :n1 .
+D :n0 :q "a.b" .
+D :n0 :k :n0 .
+D :n1 :q "-" .
+D :n1 :p "-0"^^xsd:integer .
+D :n1 :q "NaN" .
+D :n1 :h "1"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT DISTINCT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER((?y != ?y)) } UNION { ?s :q ?x . ?s :p ?y . } FILTER(((?x && ?y) && sameTerm(?x, ?x))) }
+R "café"	"2.5"
+R "a.b"	"2.5"
+D :n0 :q "1"^^xsd:boolean .
+D :n0 :p "0"^^xsd:boolean .
+D :n0 :q "true"^^xsd:boolean .
+D :n0 :k :n2 .
+D :n1 :p "4.9e-324"^^xsd:double .
+D :n1 :h "1"^^xsd:integer .
+D :n1 :k :n2 .
+D :n2 :q "0.0"^^xsd:decimal .
+D :n2 :h "0"^^xsd:integer .
+D :n2 :k :n1 .
+Q SELECT DISTINCT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((!isIRI(?y))) }
+R "0"^^xsd:boolean	"1"^^xsd:boolean
+R "0"^^xsd:boolean	"true"^^xsd:boolean
+D :n0 :p "A~!*'()" .
+D :n0 :q "0"^^xsd:boolean .
+D :n0 :p "a\nb" .
+D :n0 :q "2024-03-01"^^xsd:date .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "2024-02-29T12:00:00"^^xsd:dateTime .
+D :n1 :q "-0" .
+D :n1 :p ""@de .
+D :n1 :k :n0 .
+Q SELECT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER(SHA256(MD5(SHA512(?y)))) } UNION { ?s :q ?x . ?s :p ?y . } FILTER((?x && ?x)) }
+R "-0"	"2024-02-29T12:00:00"^^xsd:dateTime
+R "-0"	""@de
+D :n0 :p "-1"^^xsd:negativeInteger .
+D :n0 :q "1"^^xsd:integer .
+D :n0 :p "1" .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p :n1 .
+D :n1 :q "2"^^xsd:integer .
+D :n1 :p "16777217"^^xsd:integer .
+D :n1 :q "true"^^xsd:boolean .
+D :n1 :h "0"^^xsd:integer .
+D :n1 :k :n1 .
+Q SELECT ?x ?y { ?s :p ?x . OPTIONAL { ?s :q ?y . FILTER(isNumeric(?y)) } } LIMIT 3
+R "-1"^^xsd:negativeInteger	"1"^^xsd:integer
+R "1"	"1"^^xsd:integer
+R :n1	"2"^^xsd:integer
+R "16777217"^^xsd:integer	"2"^^xsd:integer
+D :n0 :p "1.0"^^xsd:decimal .
+D :n0 :q "4294967295"^^xsd:unsignedInt .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :q "-3"^^xsd:integer .
+D :n1 :p "1.5"^^xsd:double .
+D :n1 :q "urn:a" .
+D :n1 :k :n1 .
+Q SELECT DISTINCT ?x ?y ?z { ?s :p ?x . ?s :q ?y . BIND(?y AS ?z) }
+R "1.0"^^xsd:decimal	"4294967295"^^xsd:unsignedInt	"4294967295"^^xsd:unsignedInt
+R "1.5"^^xsd:double	"-3"^^xsd:integer	"-3"^^xsd:integer
+R "1.5"^^xsd:double	"urn:a"	"urn:a"
+D :n0 :q "1.000000059604644775390625"^^xsd:decimal .
+D :n0 :p "0"^^xsd:boolean .
+D :n0 :q "0"^^xsd:boolean .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { VALUES (?y) { ("1"^^xsd:boolean) ("2024-02-29T12:00:00-00:00"^^xsd:dateTime) ("0.1"^^xsd:decimal) } ?s :p ?x . FILTER("true"^^xsd:boolean) }
+R "0"^^xsd:boolean	"1"^^xsd:boolean
+R "0"^^xsd:boolean	"2024-02-29T12:00:00-00:00"^^xsd:dateTime
+R "0"^^xsd:boolean	"0.1"^^xsd:decimal
+D :n0 :q "2.5e0"^^xsd:double .
+D :n0 :p "a+b$" .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((?x && (isLiteral(xsd:integer(ABS(?y))) || (!(?y < ?y))))) }
+R "a+b$"	"2.5e0"^^xsd:double
+D :n0 :p "ab" .
+D :n0 :q "NaN"^^xsd:float .
+D :n0 :p "a.b" .
+D :n0 :q "-1"^^xsd:negativeInteger .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?y { VALUES (?y) { ("ab") ("7"^^xsd:byte) ("2024-02-29T24:00:00Z"^^xsd:dateTime) } ?s :p ?x . FILTER((?y = ?x)) }
+R "ab"	"ab"
+D :n0 :p :n1 .
+D :n0 :q "0.1"^^xsd:double .
+D :n0 :p "Ab c" .
+D :n0 :q <http://ex.org/café> .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?y { ?s :p ?x . OPTIONAL { ?s :q ?y . FILTER(?y) } }
+R :n1	"0.1"^^xsd:double
+R "Ab c"	"0.1"^^xsd:double
+D :n0 :p "2024-02-29T12:00:00.000000001Z"^^xsd:dateTime .
+D :n0 :q "2024-02-29+14:00"^^xsd:date .
+D :n0 :p "2024-12-31T24:00:00"^^xsd:dateTime .
+D :n0 :q "0000-02-29"^^xsd:date .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . } BIND(LANGMATCHES(LANG(?x), "en") AS ?z) }
+R "2024-02-29T12:00:00.000000001Z"^^xsd:dateTime	"2024-02-29+14:00"^^xsd:date	"false"^^xsd:boolean
+R "2024-02-29T12:00:00.000000001Z"^^xsd:dateTime	"0000-02-29"^^xsd:date	"false"^^xsd:boolean
+R "2024-12-31T24:00:00"^^xsd:dateTime	"2024-02-29+14:00"^^xsd:date	"false"^^xsd:boolean
+R "2024-12-31T24:00:00"^^xsd:dateTime	"0000-02-29"^^xsd:date	"false"^^xsd:boolean
+D :n0 :p "3."^^xsd:decimal .
+D :n0 :q "2024-03-01-10:00"^^xsd:date .
+D :n0 :p "false"^^xsd:boolean .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { VALUES (?y) { ("2024-02-29T12:00:00.0"^^xsd:dateTime) ("urn:a") ("2024-02-29T13:00:00+01:00"^^xsd:dateTimeStamp) } ?s :p ?x . FILTER((?x || ?y)) } LIMIT 1
+R "3."^^xsd:decimal	"2024-02-29T12:00:00.0"^^xsd:dateTime
+R "3."^^xsd:decimal	"urn:a"
+R "false"^^xsd:boolean	"urn:a"
+R "3."^^xsd:decimal	"2024-02-29T13:00:00+01:00"^^xsd:dateTimeStamp
+D :n0 :p "-3"^^xsd:integer .
+D :n0 :q "+1"^^xsd:integer .
+D :n0 :p "4611686293305294849"^^xsd:integer .
+D :n0 :q "-0" .
+D :n0 :k :n0 .
+D :n1 :p "2.5" .
+D :n1 :q "9007199254740993.0"^^xsd:decimal .
+D :n1 :p "x@y.org" .
+D :n1 :q "1e-46"^^xsd:float .
+D :n1 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((?y && ((STRLEN(?x) > (?x - ?x)) || ?x))) }
+R "-3"^^xsd:integer	"+1"^^xsd:integer
+R "-3"^^xsd:integer	"-0"
+R "4611686293305294849"^^xsd:integer	"+1"^^xsd:integer
+R "4611686293305294849"^^xsd:integer	"-0"
+R "2.5"	"9007199254740993.0"^^xsd:decimal
+R "x@y.org"	"9007199254740993.0"^^xsd:decimal
+D :n0 :p "4.9e-324"^^xsd:double .
+D :n0 :q "9007199254740993.0"^^xsd:decimal .
+D :n0 :k :n1 .
+D :n1 :p "0"^^xsd:boolean .
+D :n1 :q "0"^^xsd:boolean .
+D :n1 :k :n1 .
+Q SELECT ?x ?z { { ?s :p ?x . BIND((?x != ?x) AS ?z) } UNION { ?s :q ?x . BIND(xsd:date(?x) AS ?z) } FILTER(?x) }
+R "4.9e-324"^^xsd:double	"false"^^xsd:boolean
+D :n0 :p "-0.0e0"^^xsd:double .
+D :n0 :p "-0.5"^^xsd:decimal .
+D :n0 :q "1e1" .
+D :n0 :k :n1 .
+D :n1 :p "-0"^^xsd:float .
+D :n1 :q "ǅ" .
+D :n1 :p "a.b" .
+D :n1 :q "1e-46"^^xsd:float .
+D :n1 :h "4"^^xsd:integer .
+D :n1 :k :n1 .
+Q SELECT ?x ?y ?z { ?s :p ?x . ?s :q ?y . BIND(FLOOR(STRLEN(?x)) AS ?z) FILTER(xsd:boolean(?z)) }
+R "a.b"	"ǅ"	"3"^^xsd:integer
+R "a.b"	"1e-46"^^xsd:float	"3"^^xsd:integer
+D :n0 :p "-3"^^xsd:integer .
+D :n0 :q "0.30000000000000004"^^xsd:decimal .
+D :n0 :p "16777217.0"^^xsd:decimal .
+D :n0 :q "9007199254740993"^^xsd:integer .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :h ?h . ?t :q ?y . FILTER(((?h > "0"^^xsd:integer) && (xsd:boolean((+ ?y)) || (?x != xsd:dateTime(?x))))) }
+R "-3"^^xsd:integer	"0.30000000000000004"^^xsd:decimal
+R "-3"^^xsd:integer	"9007199254740993"^^xsd:integer
+R "16777217.0"^^xsd:decimal	"0.30000000000000004"^^xsd:decimal
+R "16777217.0"^^xsd:decimal	"9007199254740993"^^xsd:integer
+D :n0 :p "0.1"^^xsd:double .
+D :n0 :q "0.0"^^xsd:decimal .
+D :n0 :p "A~!*'()" .
+D :n0 :q "2.5e0"^^xsd:double .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :k ?t . ?t :q ?y . FILTER(REPLACE(ENCODE_FOR_URI(?x), "-", "a")) }
+R "A~!*'()"	"0.0"^^xsd:decimal
+R "A~!*'()"	"2.5e0"^^xsd:double
+D :n0 :q "b" .
+D :n0 :p "ab"@en .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "INF" .
+D :n1 :p "1" .
+D :n1 :q "" .
+D :n1 :h "3"^^xsd:integer .
+D :n1 :k :n1 .
+Q SELECT DISTINCT ?x ?y ?z { ?s :p ?x . BIND(?x AS ?z) ?t :q ?y . FILTER(xsd:boolean(IF("true"^^xsd:boolean, ?z, ?z))) }
+R "1"	"b"	"1"
+R "1"	""	"1"
+D :n0 :p ""@de .
+D :n0 :q "2"^^xsd:integer .
+D :n0 :p "١" .
+D :n0 :q "-0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . ?s :q ?y . BIND(?y AS ?z) FILTER(("a"@en NOT IN (CONCAT(), UCASE(?x)))) }
+R ""@de	"2"^^xsd:integer	"2"^^xsd:integer
+R ""@de	"-0"^^xsd:integer	"-0"^^xsd:integer
+R "١"	"2"^^xsd:integer	"2"^^xsd:integer
+R "١"	"-0"^^xsd:integer	"-0"^^xsd:integer
+D :n0 :p "4611686293305294849"^^xsd:float .
+D :n0 :q "0"^^xsd:boolean .
+D :n0 :p "-0.5"^^xsd:decimal .
+D :n0 :q "0.1"^^xsd:decimal .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { VALUES (?y) { ("A~!*'()") ("-0") ("2024-02-29T12:00:00Z"^^xsd:dateTimeStamp) } ?s :p ?x . FILTER(?y) }
+R "4611686293305294849"^^xsd:float	"A~!*'()"
+R "-0.5"^^xsd:decimal	"A~!*'()"
+R "4611686293305294849"^^xsd:float	"-0"
+R "-0.5"^^xsd:decimal	"-0"
+D :n0 :q ""@de .
+D :n0 :p "true" .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "a\rb" .
+D :n1 :q "café"@fr .
+D :n1 :q "NaN" .
+D :n1 :h "3"^^xsd:integer .
+D :n1 :k :n1 .
+Q SELECT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER((?x <= (?y + ?y))) } UNION { ?s :q ?x . ?s :p ?y . } FILTER("true"^^xsd:boolean) }
+R ""@de	"true"
+R "café"@fr	"a\rb"
+R "NaN"	"a\rb"
+D :n0 :p "0x1" .
+D :n0 :q "ab" .
+D :n0 :k :n0 .
+D :n1 :p "-" .
+D :n1 :q "a.b" .
+D :n1 :p "ab"@en .
+D :n1 :q "NaN" .
+D :n1 :h "4"^^xsd:integer .
+D :n1 :k :n1 .
+D :n2 :p "١" .
+D :n2 :p "a"@en .
+D :n2 :q "ab" .
+D :n2 :h "1"^^xsd:integer .
+D :n2 :k :n2 .
+Q SELECT DISTINCT ?x ?y ?z { ?s :p ?x . ?s :q ?y . BIND(isNumeric(?y) AS ?z) }
+R "0x1"	"ab"	"false"^^xsd:boolean
+R "-"	"a.b"	"false"^^xsd:boolean
+R "-"	"NaN"	"false"^^xsd:boolean
+R "ab"@en	"a.b"	"false"^^xsd:boolean
+R "ab"@en	"NaN"	"false"^^xsd:boolean
+R "١"	"ab"	"false"^^xsd:boolean
+R "a"@en	"ab"	"false"^^xsd:boolean
+D :n0 :p "-0" .
+D :n0 :q "true" .
+D :n0 :p "2"^^xsd:integer .
+D :n0 :q "a\rb" .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . BIND("2024-03-01T00:00:00Z"^^xsd:dateTime AS ?z) FILTER(LCASE(SHA384("a\nb"))) } }
+R "-0"	"true"	"2024-03-01T00:00:00Z"^^xsd:dateTime
+R "-0"	"a\rb"	"2024-03-01T00:00:00Z"^^xsd:dateTime
+R "2"^^xsd:integer	"true"	"2024-03-01T00:00:00Z"^^xsd:dateTime
+R "2"^^xsd:integer	"a\rb"	"2024-03-01T00:00:00Z"^^xsd:dateTime
+D :n0 :q "b"@en .
+D :n0 :p "2.5e0"^^xsd:double .
+D :n0 :q "2024-02-29T12:00:00Z" .
+D :n0 :k :n0 .
+Q SELECT ?y { VALUES (?m) { ("2.5"^^xsd:decimal) ("4.9e-324"^^xsd:double) ("INF"^^xsd:float) } ?t :q ?y . BIND((MINUTES("2024-02-29T12:00:00.000000001Z"^^xsd:dateTime) > (+ "INF"^^xsd:double)) AS ?z) FILTER((?z != ?y)) }
+R "b"@en
+R "2024-02-29T12:00:00Z"
+R "b"@en
+R "2024-02-29T12:00:00Z"
+R "b"@en
+R "2024-02-29T12:00:00Z"
+D :n0 :p "1"^^xsd:boolean .
+D :n0 :q "Ab c" .
+D :n0 :q "0"^^xsd:integer .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "1e-46"^^xsd:float .
+D :n1 :q "1"^^xsd:boolean .
+D :n1 :p "9007199254740992"^^xsd:double .
+D :n1 :q :a .
+D :n1 :h "4"^^xsd:integer .
+D :n1 :k :n1 .
+Q SELECT DISTINCT ?x ?y ?z { ?s :p ?x . ?s :q ?y . BIND(?y AS ?z) }
+R "1"^^xsd:boolean	"Ab c"	"Ab c"
+R "1"^^xsd:boolean	"0"^^xsd:integer	"0"^^xsd:integer
+R "1e-46"^^xsd:float	"1"^^xsd:boolean	"1"^^xsd:boolean
+R "1e-46"^^xsd:float	:a	:a
+R "9007199254740992"^^xsd:double	"1"^^xsd:boolean	"1"^^xsd:boolean
+R "9007199254740992"^^xsd:double	:a	:a
+D :n0 :p "ab"@en .
+D :n0 :p "á" .
+D :n0 :q "a\rb" .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . } BIND((STRLEN(?x) > DAY("2024-02-28T21:00:00-14:00"^^xsd:dateTime)) AS ?z) }
+R "ab"@en	"a\rb"	"false"^^xsd:boolean
+R "á"	"a\rb"	"false"^^xsd:boolean
+D :n0 :p "" .
+D :n0 :q :n3 .
+D :n0 :p "a\rb" .
+D :n0 :q "en" .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { { ?s :p ?x . FILTER(("A~!*'()" != REPLACE(?x, "é", "é"))) } { ?s :q ?y . } }
+R ""	:n3
+R ""	"en"
+R "a\rb"	:n3
+R "a\rb"	"en"
+D :n0 :p "16777217.0"^^xsd:decimal .
+D :n0 :p "false"^^xsd:boolean .
+D :n0 :q "false"^^xsd:boolean .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . OPTIONAL { ?s :q ?y . FILTER(xsd:boolean(ABS(xsd:decimal("true"^^xsd:boolean)))) } } LIMIT 1
+R "16777217.0"^^xsd:decimal	"false"^^xsd:boolean
+R "false"^^xsd:boolean	"false"^^xsd:boolean
+D :n0 :p "4294967295"^^xsd:unsignedInt .
+D :n0 :p "4611686293305294849"^^xsd:float .
+D :n0 :q "16777216"^^xsd:float .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?y { ?s :p ?x . OPTIONAL { ?s :q ?y . FILTER(?y) } }
+R "4294967295"^^xsd:unsignedInt	"16777216"^^xsd:float
+R "4611686293305294849"^^xsd:float	"16777216"^^xsd:float
+D :n0 :p "ǅ" .
+D :n0 :q "ab" .
+D :n0 :p "0x1" .
+D :n0 :q "1_0" .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n2 .
+D :n1 :p "INF" .
+D :n1 :q "1e1" .
+D :n1 :p " 7 " .
+D :n1 :h "2"^^xsd:integer .
+D :n1 :k :n1 .
+D :n2 :p "ǅ" .
+D :n2 :q "2024-02-29T12:00:00Z" .
+D :n2 :p "ab"@en .
+D :n2 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER(((?x && ?x) && ((?y <= ?x) || sameTerm(DATATYPE(?x), DATATYPE(?x))))) } LIMIT 1
+R "ǅ"	"ab"
+R "ǅ"	"1_0"
+R "0x1"	"ab"
+R "0x1"	"1_0"
+R "INF"	"1e1"
+R " 7 "	"1e1"
+R "ǅ"	"2024-02-29T12:00:00Z"
+D :n0 :p "01"^^xsd:integer .
+D :n0 :q "-0.0e0"^^xsd:double .
+D :n0 :p "-" .
+D :n0 :q "16777216"^^xsd:float .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?z { { ?s :p ?x . BIND(?x AS ?z) } UNION { ?s :q ?x . BIND(xsd:dateTime("a.b") AS ?z) } FILTER(?z) }
+R "01"^^xsd:integer	"01"^^xsd:integer
+R "-"	"-"
+D :n0 :p "true"^^xsd:boolean .
+D :n0 :q "1"^^xsd:boolean .
+D :n0 :p "9223372036854775807"^^xsd:integer .
+D :n0 :q "-0"^^xsd:double .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . } BIND(?x AS ?z) } LIMIT 1
+R "true"^^xsd:boolean	"1"^^xsd:boolean	"true"^^xsd:boolean
+R "true"^^xsd:boolean	"-0"^^xsd:double	"true"^^xsd:boolean
+R "9223372036854775807"^^xsd:integer	"1"^^xsd:boolean	"9223372036854775807"^^xsd:integer
+R "9223372036854775807"^^xsd:integer	"-0"^^xsd:double	"9223372036854775807"^^xsd:integer
+D :n0 :p "-1"^^xsd:negativeInteger .
+D :n0 :q "1e400"^^xsd:double .
+D :n0 :p "NaN"^^xsd:float .
+D :n0 :q "0.0"^^xsd:decimal .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((CONTAINS(?x, SHA384(?y)) || isNumeric(ROUND(?x)))) }
+R "-1"^^xsd:negativeInteger	"1e400"^^xsd:double
+R "-1"^^xsd:negativeInteger	"0.0"^^xsd:decimal
+R "NaN"^^xsd:float	"1e400"^^xsd:double
+R "NaN"^^xsd:float	"0.0"^^xsd:decimal
+D :n0 :q "ǅ" .
+D :n0 :p "4611686293305294849"^^xsd:float .
+D :n0 :q "b"@en .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "+1"^^xsd:integer .
+D :n1 :q "4611686293305294848.1"^^xsd:decimal .
+D :n1 :q "١" .
+D :n1 :h "1"^^xsd:integer .
+D :n1 :k :n1 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((?y && (STRSTARTS(?x, ?y) || (isLiteral(?x) && xsd:boolean(?y))))) }
+R "+1"^^xsd:integer	"4611686293305294848.1"^^xsd:decimal
+D :n0 :p "9007199254740993"^^xsd:integer .
+D :n0 :q "1e0"^^xsd:double .
+D :n0 :p "0.0"^^xsd:decimal .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?z { { ?s :p ?x . BIND(DATATYPE(?x) AS ?z) } UNION { ?s :q ?x . BIND(?x AS ?z) } FILTER(?x) } LIMIT 1
+R "9007199254740993"^^xsd:integer	xsd:integer
+R "1e0"^^xsd:double	"1e0"^^xsd:double
+D :n0 :p "0"^^xsd:boolean .
+D :n0 :q "2024-02-29T12:00:00.0"^^xsd:dateTime .
+D :n0 :p "0.0"^^xsd:decimal .
+D :n0 :q "" .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . BIND(DATATYPE(?y) AS ?z) FILTER((?x != ?z)) } } LIMIT 2
+R "0"^^xsd:boolean	"2024-02-29T12:00:00.0"^^xsd:dateTime	xsd:dateTime
+R "0"^^xsd:boolean	""	xsd:string
+R "0.0"^^xsd:decimal	"2024-02-29T12:00:00.0"^^xsd:dateTime	xsd:dateTime
+R "0.0"^^xsd:decimal	""	xsd:string
+D :n0 :p "true"^^xsd:boolean .
+D :n0 :q "-1.000000059604644775390625"^^xsd:double .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?z { { ?s :p ?x . BIND(xsd:integer(?x) AS ?z) } UNION { ?s :q ?x . BIND(DATATYPE(?x) AS ?z) } FILTER(?z) }
+R "true"^^xsd:boolean	"1"^^xsd:integer
+D :n0 :p "ǅ" .
+D :n0 :q "2024-02-29" .
+D :n0 :k :n1 .
+D :n1 :p "a"@en .
+D :n1 :q "x@y.org" .
+D :n1 :p "" .
+D :n1 :q "a+b$" .
+D :n1 :h "0"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?y { VALUES (?m) { ("-3"^^xsd:integer) ("9223372036854775807"^^xsd:integer) ("1.5"^^xsd:double) } ?t :q ?y . BIND(STR(?m) AS ?z) FILTER(IF("0"^^xsd:boolean, ?m, ?m)) }
+R "2024-02-29"
+R "x@y.org"
+R "a+b$"
+R "2024-02-29"
+R "x@y.org"
+R "a+b$"
+R "2024-02-29"
+R "x@y.org"
+R "a+b$"
+D :n0 :p "ab" .
+D :n0 :q "0"^^xsd:boolean .
+D :n0 :q "1_0" .
+D :n0 :k :n1 .
+D :n1 :p "0.1000000014901161193847656"^^xsd:double .
+D :n1 :q "0"^^xsd:boolean .
+D :n1 :p "ǅ" .
+D :n1 :q "2024-03-01T02:00:00"^^xsd:dateTime .
+D :n1 :h "1"^^xsd:integer .
+D :n1 :k :n1 .
+Q SELECT ?x ?y ?z { ?s :p ?x . BIND(IF(?x, ?x, ?x) AS ?z) ?t :q ?y . FILTER(REGEX(CONCAT(?y, "1"), "[^a]")) }
+R "ab"	"1_0"	"ab"
+R "0.1000000014901161193847656"^^xsd:double	"1_0"	"0.1000000014901161193847656"^^xsd:double
+R "ǅ"	"1_0"	"ǅ"
+D :n0 :p "1.0"^^xsd:decimal .
+D :n0 :q "0"^^xsd:boolean .
+D :n0 :p "true"^^xsd:boolean .
+D :n0 :q "-3"^^xsd:integer .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER(IF((?x = ?x), ?x, "false"^^xsd:boolean)) } UNION { ?s :q ?x . ?s :p ?y . } FILTER(?x) }
+R "1.0"^^xsd:decimal	"0"^^xsd:boolean
+R "1.0"^^xsd:decimal	"-3"^^xsd:integer
+R "true"^^xsd:boolean	"0"^^xsd:boolean
+R "true"^^xsd:boolean	"-3"^^xsd:integer
+R "-3"^^xsd:integer	"1.0"^^xsd:decimal
+R "-3"^^xsd:integer	"true"^^xsd:boolean
+D :n0 :p "0"^^xsd:boolean .
+D :n0 :p "true"^^xsd:boolean .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "01"^^xsd:integer .
+D :n1 :q "1e1" .
+D :n1 :p "2024-02-29T12:00:00Z"^^xsd:dateTime .
+D :n1 :h "1"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT DISTINCT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . } BIND(?x AS ?z) }
+R "01"^^xsd:integer	"1e1"	"01"^^xsd:integer
+R "2024-02-29T12:00:00Z"^^xsd:dateTime	"1e1"	"2024-02-29T12:00:00Z"^^xsd:dateTime
+D :n0 :p "1"^^xsd:boolean .
+D :n0 :q "0.1"^^xsd:double .
+D :n0 :p "0"^^xsd:boolean .
+D :n0 :q "false"^^xsd:boolean .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { VALUES (?y) { ("2"^^xsd:integer) ("ǅ") ("false"^^xsd:boolean) } ?s :p ?x . FILTER(("4611686293305294848.1"^^xsd:decimal NOT IN ("1"^^xsd:integer))) }
+R "1"^^xsd:boolean	"2"^^xsd:integer
+R "0"^^xsd:boolean	"2"^^xsd:integer
+R "1"^^xsd:boolean	"ǅ"
+R "0"^^xsd:boolean	"ǅ"
+R "1"^^xsd:boolean	"false"^^xsd:boolean
+R "0"^^xsd:boolean	"false"^^xsd:boolean
+D :n0 :p "a\rb" .
+D :n0 :q "a"@en .
+D :n0 :p "😀x" .
+D :n0 :q " 2024-02-29T12:00:00Z"^^xsd:dateTime .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . } BIND(CONTAINS(?y, "en") AS ?z) }
+R "a\rb"	"a"@en	"false"^^xsd:boolean
+R "😀x"	"a"@en	"false"^^xsd:boolean
+D :n0 :p "2024-03-01-10:00"^^xsd:date .
+D :n0 :q "ab"@en .
+D :n0 :p "7"^^xsd:byte .
+D :n0 :q <http://ex.org/café> .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . } BIND((ROUND(?x) < (- ?x)) AS ?z) }
+R "7"^^xsd:byte	"ab"@en	"false"^^xsd:boolean
+R "7"^^xsd:byte	<http://ex.org/café>	"false"^^xsd:boolean
+D :n0 :p "1"^^xsd:float .
+D :n0 :q "false"^^xsd:boolean .
+D :n0 :p "2.5"^^xsd:decimal .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "a" .
+D :n1 :q "2024-02-29T12:00:00Z" .
+D :n1 :p "1e1" .
+D :n1 :q "true"^^xsd:boolean .
+D :n1 :k :n1 .
+Q SELECT ?x ?y { ?s :p ?x . OPTIONAL { ?s :q ?y . FILTER(REGEX(?y, "a||b")) } }
+R "a"	"2024-02-29T12:00:00Z"
+R "1e1"	"2024-02-29T12:00:00Z"
+D :n0 :p "-0001-12-31T24:00:00Z"^^xsd:dateTime .
+D :n0 :p "2024-02-29+12:00"^^xsd:date .
+D :n0 :q "x@y.org" .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . ?s :q ?y . BIND(?y AS ?z) } LIMIT 2
+R "-0001-12-31T24:00:00Z"^^xsd:dateTime	"x@y.org"	"x@y.org"
+R "2024-02-29+12:00"^^xsd:date	"x@y.org"	"x@y.org"
+D :n0 :p "-0.5"^^xsd:decimal .
+D :n0 :q "0.1"^^xsd:decimal .
+D :n0 :p "-0"^^xsd:integer .
+D :n0 :q "-0.0e0"^^xsd:double .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?y { VALUES (?m) { ("2.5"^^xsd:decimal) ("0"^^xsd:integer) ("-0.5"^^xsd:decimal) } ?t :q ?y . BIND(LCASE("b"@en) AS ?z) FILTER(?m) }
+R "0.1"^^xsd:decimal
+R "-0.0e0"^^xsd:double
+R "0.1"^^xsd:decimal
+R "-0.0e0"^^xsd:double
+D :n0 :p ""@de .
+D :n0 :q "urn:a" .
+D :n0 :p "INF"^^xsd:float .
+D :n0 :q "INF"^^xsd:float .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . ?s :q ?y . BIND(?y AS ?z) FILTER(isNumeric(?y)) }
+R ""@de	"INF"^^xsd:float	"INF"^^xsd:float
+R "INF"^^xsd:float	"INF"^^xsd:float	"INF"^^xsd:float
+D :n0 :p "9223372036854775807"^^xsd:integer .
+D :n0 :q "INF"^^xsd:float .
+D :n0 :p "NaN" .
+D :n0 :q "2024-02-29" .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "4.9e-324"^^xsd:double .
+D :n1 :p "0"^^xsd:boolean .
+D :n1 :h "0"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT DISTINCT ?x ?y { VALUES (?y) { ("a+b$") ("-") (:a) } ?s :p ?x . FILTER(?x) }
+R "9223372036854775807"^^xsd:integer	"a+b$"
+R "NaN"	"a+b$"
+R "4.9e-324"^^xsd:double	"a+b$"
+R "9223372036854775807"^^xsd:integer	"-"
+R "NaN"	"-"
+R "4.9e-324"^^xsd:double	"-"
+R "9223372036854775807"^^xsd:integer	:a
+R "NaN"	:a
+R "4.9e-324"^^xsd:double	:a
+D :n0 :p "café" .
+D :n0 :q "2024-02-29" .
+D :n0 :p "INF" .
+D :n0 :k :n1 .
+D :n1 :p "b"@en .
+D :n1 :q "2.5" .
+D :n1 :p "A~!*'()" .
+D :n1 :h "3"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :h ?h . ?t :q ?y . FILTER(((?h <= "3"^^xsd:integer) && (STRENDS(?x, ?x) || STRSTARTS(?x, ?x)))) }
+R "b"@en	"2024-02-29"
+R "b"@en	"2.5"
+R "A~!*'()"	"2024-02-29"
+R "A~!*'()"	"2.5"
+D :n0 :p "1.5"^^xsd:double .
+D :n0 :q "1"^^xsd:float .
+D :n0 :p "true" .
+D :n0 :q "-" .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((isLiteral(?y) && ((?y || ?y) || xsd:boolean(CONCAT(?x, "x@y.org", ?x))))) } LIMIT 4
+R "1.5"^^xsd:double	"1"^^xsd:float
+R "1.5"^^xsd:double	"-"
+R "true"	"1"^^xsd:float
+R "true"	"-"
+D :n0 :p "NaN"^^xsd:float .
+D :n0 :q "true"^^xsd:boolean .
+D :n0 :q "-0.5"^^xsd:decimal .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?y { VALUES (?m) { ("NaN"^^xsd:double) ("-2.5"^^xsd:decimal) ("4611686293305294848.1"^^xsd:decimal) } ?t :q ?y . BIND(?m AS ?z) FILTER(isLiteral(LANGMATCHES(LANG(?z), "*"))) }
+R "true"^^xsd:boolean
+R "-0.5"^^xsd:decimal
+R "true"^^xsd:boolean
+R "-0.5"^^xsd:decimal
+R "true"^^xsd:boolean
+R "-0.5"^^xsd:decimal
+D :n0 :p "true"^^xsd:boolean .
+D :n0 :q "16777217.0"^^xsd:decimal .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . BIND(DATATYPE(?y) AS ?z) FILTER(isLiteral(?x)) } } LIMIT 1
+R "true"^^xsd:boolean	"16777217.0"^^xsd:decimal	xsd:decimal
+D :n0 :q "1_0" .
+D :n0 :p "a" .
+D :n0 :q "1" .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n2 .
+D :n1 :p "2024-02-29" .
+D :n1 :q "b"@en .
+D :n1 :p "2024-02-29T12:00:00Z" .
+D :n1 :q ""@de .
+D :n1 :h "3"^^xsd:integer .
+D :n1 :k :n0 .
+D :n2 :p "😀x" .
+D :n2 :q "2024-02-29" .
+D :n2 :p "1" .
+D :n2 :q "a.b" .
+D :n2 :h "0"^^xsd:integer .
+D :n2 :k :n1 .
+Q SELECT DISTINCT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . } BIND(DATATYPE(?y) AS ?z) }
+R "a"	"1_0"	xsd:string
+R "a"	"1"	xsd:string
+R "2024-02-29"	"b"@en	<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>
+R "2024-02-29"	""@de	<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>
+R "2024-02-29T12:00:00Z"	"b"@en	<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>
+R "2024-02-29T12:00:00Z"	""@de	<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>
+R "😀x"	"2024-02-29"	xsd:string
+R "😀x"	"a.b"	xsd:string
+R "1"	"2024-02-29"	xsd:string
+R "1"	"a.b"	xsd:string
+D :n0 :p "A~!*'()" .
+D :n0 :p "1_0" .
+D :n0 :q "01"^^xsd:integer .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . ?s :q ?y . BIND(UCASE(ENCODE_FOR_URI("café"@fr)) AS ?z) }
+R "A~!*'()"	"01"^^xsd:integer	"CAF%C3%A9"
+R "1_0"	"01"^^xsd:integer	"CAF%C3%A9"
+D :n0 :p "en" .
+D :n0 :p "á" .
+D :n0 :q "a" .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "a\nb" .
+D :n1 :q "😀x" .
+D :n1 :q "١" .
+D :n1 :h "3"^^xsd:integer .
+D :n1 :k :n2 .
+D :n2 :p "a"@en .
+D :n2 :p "NaN" .
+D :n2 :q "😀x" .
+D :n2 :h "4"^^xsd:integer .
+D :n2 :k :n2 .
+Q SELECT ?x ?y { ?s :p ?x . OPTIONAL { ?s :q ?y . FILTER(?y) } } LIMIT 3
+R "en"	"a"
+R "á"	"a"
+R "a\nb"	"😀x"
+R "a\nb"	"١"
+R "a"@en	"😀x"
+R "NaN"	"😀x"
+D :n0 :p " 7 " .
+D :n0 :q "INF"^^xsd:double .
+D :n0 :q "2024-02-29T12:00:00Z"^^xsd:dateTime .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . } BIND(isIRI(?y) AS ?z) }
+R " 7 "	"INF"^^xsd:double	"false"^^xsd:boolean
+R " 7 "	"2024-02-29T12:00:00Z"^^xsd:dateTime	"false"^^xsd:boolean
+D :n0 :p "" .
+D :n0 :q "" .
+D :n0 :p "true" .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER(((?y = ?x) < STRENDS(?y, ?y))) }
+R "true"	""
+D :n0 :p "ab"@en .
+D :n0 :q "x@y.org" .
+D :n0 :p "a.b" .
+D :n0 :q "NaN" .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :q "a" .
+D :n1 :p "2024-02-29" .
+D :n1 :q "-0" .
+D :n1 :h "2"^^xsd:integer .
+D :n1 :k :n1 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . } BIND(REPLACE(?x, "1", "é") AS ?z) }
+R "ab"@en	"x@y.org"	"ab"@en
+R "ab"@en	"NaN"	"ab"@en
+R "a.b"	"x@y.org"	"a.b"
+R "a.b"	"NaN"	"a.b"
+R "2024-02-29"	"a"	"2024-02-29"
+R "2024-02-29"	"-0"	"2024-02-29"
+D :n0 :p "1e1" .
+D :n0 :q "2024-02-29T12:00:00Z" .
+D :n0 :p "0x1" .
+D :n0 :q "2024-02-29" .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "a+b$" .
+D :n1 :q "ab" .
+D :n1 :p "inf" .
+D :n1 :h "4"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER(isNumeric((ROUND(?y) + SECONDS(?y)))) } UNION { ?s :q ?x . ?s :p ?y . } FILTER(STR(CONCAT(?x, ?x, "urn:a"))) }
+R "2024-02-29T12:00:00Z"	"1e1"
+R "2024-02-29T12:00:00Z"	"0x1"
+R "2024-02-29"	"1e1"
+R "2024-02-29"	"0x1"
+R "ab"	"a+b$"
+R "ab"	"inf"
+D :n0 :q "" .
+D :n0 :p "ab"@en .
+D :n0 :q "INF"^^xsd:float .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "16777216"^^xsd:float .
+D :n1 :q " 7 " .
+D :n1 :k :n1 .
+Q SELECT DISTINCT ?x ?z { { ?s :p ?x . BIND(?x AS ?z) } UNION { ?s :q ?x . BIND(SHA512(IF("false"^^xsd:boolean, "café"@fr, ?x)) AS ?z) } FILTER(IF(?z, ?z, LANGMATCHES(LANG(?z), "*"))) }
+R "16777216"^^xsd:float	"16777216"^^xsd:float
+R ""	"cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+R " 7 "	"a385d5c8e44e67c0cb11648b26f0a10d485806e74bde7f36f412b47cb8482ecb65eff5d747aff9397bf6137f86f925b1a74d04fbf31ccd63795462c51f593ced"
+D :n0 :p "ab" .
+D :n0 :q "1.5"^^xsd:double .
+D :n0 :q "café"@fr .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?z { { ?s :p ?x . BIND(?x AS ?z) } UNION { ?s :q ?x . BIND(SHA256(?x) AS ?z) } FILTER(isIRI(DATATYPE(?z))) }
+R "ab"	"ab"
+D :n0 :p "16777216"^^xsd:float .
+D :n0 :q "1"^^xsd:boolean .
+D :n0 :p "0"^^xsd:boolean .
+D :n0 :q "0.1"^^xsd:float .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . BIND(((?y > ?y) && (?y NOT IN (?y, ?y, ?y))) AS ?z) FILTER((?x <= ?z)) } }
+R "0"^^xsd:boolean	"1"^^xsd:boolean	"false"^^xsd:boolean
+R "0"^^xsd:boolean	"0.1"^^xsd:float	"false"^^xsd:boolean
+D :n0 :p "x@y.org" .
+D :n0 :p "b" .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "café" .
+D :n1 :q "NaN" .
+D :n1 :p "a+b$" .
+D :n1 :q "١" .
+D :n1 :h "0"^^xsd:integer .
+D :n1 :k :n1 .
+Q SELECT DISTINCT ?x ?y { ?s :p ?x . OPTIONAL { ?s :q ?y . FILTER(isLiteral(?x)) } }
+R "café"	"NaN"
+R "café"	"١"
+R "a+b$"	"NaN"
+R "a+b$"	"١"
+D :n0 :q "-" .
+D :n0 :p "urn:a" .
+D :n0 :q "true"^^xsd:boolean .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . } BIND(REGEX(SHA384(STRAFTER("-", ?y)), "a.b") AS ?z) }
+R "urn:a"	"-"	"false"^^xsd:boolean
+D :n0 :p "16777217"^^xsd:integer .
+D :n0 :q "1"^^xsd:float .
+D :n0 :p "255"^^xsd:unsignedByte .
+D :n0 :q "2.5"^^xsd:decimal .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER((SECONDS("-0004-02-29"^^xsd:date) = ?x)) } UNION { ?s :q ?x . ?s :p ?y . } FILTER(((?y && "1"^^xsd:boolean) && ?x)) }
+R "1"^^xsd:float	"16777217"^^xsd:integer
+R "1"^^xsd:float	"255"^^xsd:unsignedByte
+R "2.5"^^xsd:decimal	"16777217"^^xsd:integer
+R "2.5"^^xsd:decimal	"255"^^xsd:unsignedByte
+D :n0 :q "24:00:00"^^xsd:time .
+D :n0 :p "255"^^xsd:unsignedByte .
+D :n0 :q "1e1" .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "0"^^xsd:boolean .
+D :n1 :q "café"@fr .
+D :n1 :p "TRUE"^^xsd:boolean .
+D :n1 :q "0000-02-29"^^xsd:date .
+D :n1 :h "1"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . ?s :q ?y . BIND(LCASE(STRBEFORE(?y, ?y)) AS ?z) }
+R "255"^^xsd:unsignedByte	"1e1"	""
+R "0"^^xsd:boolean	"café"@fr	""@fr
+R "TRUE"^^xsd:boolean	"café"@fr	""@fr
+D :n0 :p "0"^^xsd:integer .
+D :n0 :q "-INF"^^xsd:double .
+D :n0 :p "INF" .
+D :n0 :q "1"^^xsd:float .
+D :n0 :k :n0 .
+D :n1 :p "0x1" .
+D :n1 :p "a.b" .
+D :n1 :q "NaN" .
+D :n1 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((isIRI(DATATYPE(?x)) && ((?x < ?y) || (ABS(?x) != ?y)))) }
+R "0"^^xsd:integer	"-INF"^^xsd:double
+R "0"^^xsd:integer	"1"^^xsd:float
+R "0x1"	"NaN"
+D :n0 :q "1"^^xsd:boolean .
+D :n0 :p "2024-02-28T21:00:00-14:00"^^xsd:dateTime .
+D :n0 :q "2024-02-29T12:00:00Z"^^xsd:dateTime .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?z { { ?s :p ?x . BIND(DAY(?x) AS ?z) } UNION { ?s :q ?x . BIND(?x AS ?z) } FILTER(?x) }
+R "1"^^xsd:boolean	"1"^^xsd:boolean
+D :n0 :p "" .
+D :n0 :p "en" .
+D :n0 :q "1" .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((STRENDS(?y, ?y) && ("2024-03-01"^^xsd:date || ?x))) }
+R "en"	"1"
+D :n0 :p "-1"^^xsd:negativeInteger .
+D :n0 :p "7"^^xsd:byte .
+D :n0 :q "2024-02-29T12:00:00-00:00"^^xsd:dateTime .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER((xsd:double(?y) < ("-0.0e0"^^xsd:double * ?x))) } UNION { ?s :q ?x . ?s :p ?y . } FILTER(?y) }
+R "2024-02-29T12:00:00-00:00"^^xsd:dateTime	"-1"^^xsd:negativeInteger
+R "2024-02-29T12:00:00-00:00"^^xsd:dateTime	"7"^^xsd:byte
+D :n0 :p :a .
+D :n0 :q "x@y.org" .
+D :n0 :p :n0 .
+D :n0 :q "ab"@en .
+D :n0 :k :n1 .
+D :n1 :p "true" .
+D :n1 :h "4"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . } BIND(?x AS ?z) } LIMIT 3
+R :a	"x@y.org"	:a
+R :a	"ab"@en	:a
+R :n0	"x@y.org"	:n0
+R :n0	"ab"@en	:n0
+D :n0 :p "" .
+D :n0 :q "A~!*'()" .
+D :n0 :p "-" .
+D :n0 :q "" .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z ?w { ?s :p ?x . ?s :q ?y . BIND((+ STRLEN(?x)) AS ?z) BIND(?x AS ?w) FILTER((!?z)) }
+R ""	"A~!*'()"	"0"^^xsd:integer	""
+R ""	""	"0"^^xsd:integer	""
+D :n0 :p "2024-03-01T02:00:00.5"^^xsd:dateTime .
+D :n0 :p "-0" .
+D :n0 :q "a"@en .
+D :n0 :k :n0 .
+D :n1 :p "Ab c" .
+D :n1 :p "a.b" .
+D :n1 :q "1.5"^^xsd:double .
+D :n1 :h "3"^^xsd:integer .
+D :n1 :k :n1 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((?y && (?x || STRENDS(UCASE(?x), CONCAT(?y, ?y, ""@de))))) }
+R "Ab c"	"1.5"^^xsd:double
+R "a.b"	"1.5"^^xsd:double
+D :n0 :p "Ab c" .
+D :n0 :q "ab"@en .
+D :n0 :p "á" .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "á" .
+D :n1 :q "" .
+D :n1 :q "inf" .
+D :n1 :k :n2 .
+D :n2 :p "b"@en .
+D :n2 :q "a" .
+D :n2 :p "-0" .
+D :n2 :q "0x1" .
+D :n2 :h "4"^^xsd:integer .
+D :n2 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . } BIND(STRSTARTS(?x, "a") AS ?z) } LIMIT 1
+R "Ab c"	"ab"@en	"false"^^xsd:boolean
+R "á"	"ab"@en	"true"^^xsd:boolean
+R "á"	""	"true"^^xsd:boolean
+R "á"	"inf"	"true"^^xsd:boolean
+R "b"@en	"a"	"false"^^xsd:boolean
+R "b"@en	"0x1"	"false"^^xsd:boolean
+R "-0"	"a"	"false"^^xsd:boolean
+R "-0"	"0x1"	"false"^^xsd:boolean
+D :n0 :p "2"^^xsd:integer .
+D :n0 :q "1.000000059604644775390625"^^xsd:decimal .
+D :n0 :q "false"^^xsd:boolean .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?z { { ?s :p ?x . BIND(?x AS ?z) } UNION { ?s :q ?x . BIND(xsd:date("2024-02-28-12:00"^^xsd:date) AS ?z) } FILTER(isLiteral(?x)) }
+R "2"^^xsd:integer	"2"^^xsd:integer
+R "1.000000059604644775390625"^^xsd:decimal	"2024-02-28-12:00"^^xsd:date
+R "false"^^xsd:boolean	"2024-02-28-12:00"^^xsd:date
+D :n0 :p "-0.5"^^xsd:decimal .
+D :n0 :q "en" .
+D :n0 :p "" .
+D :n0 :q "3."^^xsd:decimal .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER((xsd:dateTime("😀x") > xsd:date(?x))) } UNION { ?s :q ?x . ?s :p ?y . } FILTER("1"^^xsd:boolean) } LIMIT 3
+R "en"	"-0.5"^^xsd:decimal
+R "en"	""
+R "3."^^xsd:decimal	"-0.5"^^xsd:decimal
+R "3."^^xsd:decimal	""
+D :n0 :p "ǅ" .
+D :n0 :q "café"@fr .
+D :n0 :p "a\nb" .
+D :n0 :q "1e1" .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((CONTAINS(STRBEFORE(?y, ?x), STRBEFORE(?x, ?x)) && "1"^^xsd:boolean)) }
+R "ǅ"	"café"@fr
+R "ǅ"	"1e1"
+R "a\nb"	"café"@fr
+R "a\nb"	"1e1"
+D :n0 :p "a\nb" .
+D :n0 :p " 7 " .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "a"@en .
+D :n1 :q "2.5" .
+D :n1 :p "١" .
+D :n1 :q "café" .
+D :n1 :h "1"^^xsd:integer .
+D :n1 :k :n2 .
+D :n2 :q ""@de .
+D :n2 :p "2024-02-29" .
+D :n2 :q "-0" .
+D :n2 :h "2"^^xsd:integer .
+D :n2 :k :n2 .
+Q SELECT ?x ?z { { ?s :p ?x . BIND(ENCODE_FOR_URI(SHA384("2024-02-29")) AS ?z) } UNION { ?s :q ?x . BIND(STRBEFORE(LANG(?x), STR(?x)) AS ?z) } FILTER(STRSTARTS(?x, ?x)) }
+R "a\nb"	"38a8bdad72e8b43410fea757bffca06f3b715b01eaa725c6c3f07e4356e9afbf755b09070a934fd828e5aaf0c8fc34e4"
+R " 7 "	"38a8bdad72e8b43410fea757bffca06f3b715b01eaa725c6c3f07e4356e9afbf755b09070a934fd828e5aaf0c8fc34e4"
+R "a"@en	"38a8bdad72e8b43410fea757bffca06f3b715b01eaa725c6c3f07e4356e9afbf755b09070a934fd828e5aaf0c8fc34e4"
+R "١"	"38a8bdad72e8b43410fea757bffca06f3b715b01eaa725c6c3f07e4356e9afbf755b09070a934fd828e5aaf0c8fc34e4"
+R "2024-02-29"	"38a8bdad72e8b43410fea757bffca06f3b715b01eaa725c6c3f07e4356e9afbf755b09070a934fd828e5aaf0c8fc34e4"
+R "2.5"	""
+R "café"	""
+R ""@de	""
+R "-0"	""
+D :n0 :p "INF" .
+D :n0 :q "0.1"^^xsd:float .
+D :n0 :p "-0"^^xsd:double .
+D :n0 :q "0.1"^^xsd:double .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . ?s :q ?y . BIND(SHA1(MD5(?x)) AS ?z) }
+R "INF"	"0.1"^^xsd:float	"7d0ef6698ce6d2be90db0cf9e51ab8f72d632e81"
+R "INF"	"0.1"^^xsd:double	"7d0ef6698ce6d2be90db0cf9e51ab8f72d632e81"
+D :n0 :p "7"^^xsd:byte .
+D :n0 :q "false"^^xsd:boolean .
+D :n0 :q "true" .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((ENCODE_FOR_URI(REPLACE("a+b$", "1", "")) NOT IN (SHA384(SHA1(?y)), ENCODE_FOR_URI(IF(?x, ?y, ?x)), SHA384(SHA384(?y))))) }
+R "7"^^xsd:byte	"true"
+D :n0 :p "a"@en-us .
+D :n0 :q "2024-02-29T13:00:00+01:00"^^xsd:dateTimeStamp .
+D :n0 :p "á" .
+D :n0 :q "café" .
+D :n0 :k :n1 .
+D :n1 :p "café" .
+D :n1 :q "2.5" .
+D :n1 :q "INF" .
+D :n1 :k :n1 .
+D :n2 :p "1e1" .
+D :n2 :q :a .
+D :n2 :p " 7 " .
+D :n2 :q "1" .
+D :n2 :h "0"^^xsd:integer .
+D :n2 :k :n2 .
+Q SELECT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER(sameTerm(SHA512(CONCAT("0x1", ?x)), STRAFTER(SUBSTR(?x, ?y), ?x))) } UNION { ?s :q ?x . ?s :p ?y . } FILTER((?y = ?y)) }
+R "2024-02-29T13:00:00+01:00"^^xsd:dateTimeStamp	"a"@en-us
+R "2024-02-29T13:00:00+01:00"^^xsd:dateTimeStamp	"á"
+R "café"	"a"@en-us
+R "café"	"á"
+R "2.5"	"café"
+R "INF"	"café"
+R :a	"1e1"
+R :a	" 7 "
+R "1"	"1e1"
+R "1"	" 7 "
+D :n0 :p ""@de .
+D :n0 :p "5"^^xsd:positiveInteger .
+D :n0 :q "NaN"^^xsd:float .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER(isLiteral(ROUND(?y))) }
+R ""@de	"NaN"^^xsd:float
+R "5"^^xsd:positiveInteger	"NaN"^^xsd:float
+D :n0 :q "á" .
+D :n0 :p "a"@en .
+D :n0 :q "true" .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "-0" .
+D :n1 :q "urn:a" .
+D :n1 :p "á" .
+D :n1 :q "a"@en-us .
+D :n1 :h "1"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT DISTINCT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER((xsd:double(STR("true"^^xsd:boolean)) = MONTH(xsd:dateTime(?x)))) } UNION { ?s :q ?x . ?s :p ?y . } FILTER(?y) }
+R "urn:a"	"-0"
+R "urn:a"	"á"
+R "a"@en-us	"-0"
+R "a"@en-us	"á"
+D :n0 :p "2024-02-29T12:00:00Z"^^xsd:dateTimeStamp .
+D :n0 :q "a"@en .
+D :n0 :p "-0004-02-29"^^xsd:date .
+D :n0 :q "a.b" .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?y { VALUES (?m) { ("-0"^^xsd:integer) ("16777217.0"^^xsd:decimal) ("NaN"^^xsd:double) } ?t :q ?y . BIND(DATATYPE(?m) AS ?z) FILTER(((?m >= ?m) || REGEX(?z, "^[a-c]+$"))) } LIMIT 1
+R "a"@en
+R "a.b"
+R "a"@en
+R "a.b"
+D :n0 :p "1e1" .
+D :n0 :p "ǅ" .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n2 .
+D :n1 :p " 7 " .
+D :n1 :q "a"@en-us .
+D :n1 :k :n1 .
+D :n2 :p "INF" .
+D :n2 :p "1_0" .
+D :n2 :q "a+b$" .
+D :n2 :k :n2 .
+Q SELECT ?x ?y ?z ?w { ?s :p ?x . ?s :q ?y . BIND(?x AS ?z) BIND(SHA1(STRAFTER(CONCAT(?z, ?x, "a\rb"), REPLACE("true", "-", "a"))) AS ?w) FILTER(IF(?x, ?x, ?x)) }
+R " 7 "	"a"@en-us	" 7 "	"da39a3ee5e6b4b0d3255bfef95601890afd80709"
+R "INF"	"a+b$"	"INF"	"da39a3ee5e6b4b0d3255bfef95601890afd80709"
+R "1_0"	"a+b$"	"1_0"	"da39a3ee5e6b4b0d3255bfef95601890afd80709"
+D :n0 :p "a\nb" .
+D :n0 :q "-0" .
+D :n0 :p "ǅ" .
+D :n0 :q "1e1" .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :q " 7 " .
+D :n1 :p "en" .
+D :n1 :q "2024-02-29T12:00:00Z" .
+D :n1 :k :n0 .
+Q SELECT ?x ?z { { ?s :p ?x . BIND(IF(isNumeric(?x), "a"@en, STR("1"^^xsd:boolean)) AS ?z) } UNION { ?s :q ?x . BIND(isIRI(?x) AS ?z) } FILTER(IF(?x, ?x, ?z)) } LIMIT 2
+R "a\nb"	"1"
+R "ǅ"	"1"
+R "en"	"1"
+R "-0"	"false"^^xsd:boolean
+R "1e1"	"false"^^xsd:boolean
+R " 7 "	"false"^^xsd:boolean
+R "2024-02-29T12:00:00Z"	"false"^^xsd:boolean
+D :n0 :p "b" .
+D :n0 :q "0x1" .
+D :n0 :p "a\nb" .
+D :n0 :q "ǅ" .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((?x && (?y || (xsd:integer((?y = ?y)) <= ABS(?y))))) }
+R "b"	"0x1"
+R "b"	"ǅ"
+R "a\nb"	"0x1"
+R "a\nb"	"ǅ"
+D :n0 :p "1.5"^^xsd:double .
+D :n0 :q "-1"^^xsd:negativeInteger .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . OPTIONAL { ?s :q ?y . ?s :h ?h . FILTER((?h >= "2"^^xsd:integer)) } FILTER((+ CEIL(FLOOR(?x)))) }
+R "1.5"^^xsd:double	"-1"^^xsd:negativeInteger
+D :n0 :p "0.0"^^xsd:decimal .
+D :n0 :q "1_0" .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?y { ?s :p ?x . ?s :h ?h . ?t :q ?y . FILTER(((?h >= "2"^^xsd:integer) && (xsd:float(?x) < ABS("7"^^xsd:byte)))) }
+R "0.0"^^xsd:decimal	"1_0"
+D :n0 :q "-0"^^xsd:integer .
+D :n0 :p "2024-02-29Z"^^xsd:date .
+D :n0 :q :n1 .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "2024-12-31T24:00:00"^^xsd:dateTime .
+D :n1 :q "-0"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT DISTINCT ?x ?y { VALUES (?y) { (<http://ex.org/café>) ("2024-02-29T12:00:59.999Z"^^xsd:dateTime) ("á") } ?s :p ?x . FILTER("1"^^xsd:boolean) }
+R "2024-02-29Z"^^xsd:date	<http://ex.org/café>
+R "2024-12-31T24:00:00"^^xsd:dateTime	<http://ex.org/café>
+R "2024-02-29Z"^^xsd:date	"2024-02-29T12:00:59.999Z"^^xsd:dateTime
+R "2024-12-31T24:00:00"^^xsd:dateTime	"2024-02-29T12:00:59.999Z"^^xsd:dateTime
+R "2024-02-29Z"^^xsd:date	"á"
+R "2024-12-31T24:00:00"^^xsd:dateTime	"á"
+D :n0 :p "2024-03-01T02:00:00.5"^^xsd:dateTime .
+D :n0 :q "١"^^xsd:integer .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "2024-02-29T12:00:00Z" .
+D :n1 :q "-0"^^xsd:double .
+D :n1 :p "١" .
+D :n1 :h "4"^^xsd:integer .
+D :n1 :k :n1 .
+Q SELECT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER((FLOOR(?x) >= ?y)) } UNION { ?s :q ?x . ?s :p ?y . } FILTER((xsd:date(?y) >= xsd:date(?y))) }
+R "١"^^xsd:integer	"2024-03-01T02:00:00.5"^^xsd:dateTime
+D :n0 :p "inf" .
+D :n0 :q "" .
+D :n0 :p "café"@fr .
+D :n0 :q "a\nb" .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?x ?y { ?s :p ?x . OPTIONAL { ?s :q ?y . FILTER(?y) } }
+R "inf"	"a\nb"
+R "café"@fr	"a\nb"
+D :n0 :p "NaN"^^xsd:float .
+D :n0 :p "1"^^xsd:float .
+D :n0 :q "-" .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "9007199254740992"^^xsd:double .
+D :n1 :p "b" .
+D :n1 :q "Ab c" .
+D :n1 :h "1"^^xsd:integer .
+D :n1 :k :n1 .
+Q SELECT ?x ?y { VALUES (?y) { (:n0) ("4611686293305294849"^^xsd:integer) (:n3) } ?s :p ?x . FILTER(xsd:boolean((?x <= ?x))) } LIMIT 3
+R "1"^^xsd:float	:n0
+R "9007199254740992"^^xsd:double	:n0
+R "b"	:n0
+R "1"^^xsd:float	"4611686293305294849"^^xsd:integer
+R "9007199254740992"^^xsd:double	"4611686293305294849"^^xsd:integer
+R "b"	"4611686293305294849"^^xsd:integer
+R "1"^^xsd:float	:n3
+R "9007199254740992"^^xsd:double	:n3
+R "b"	:n3
+D :n0 :p "2.5" .
+D :n0 :p "1e1" .
+D :n0 :q "0x1" .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "café"@fr .
+D :n1 :q "ab" .
+D :n1 :p "2024-02-29T12:00:00Z" .
+D :n1 :q "x@y.org" .
+D :n1 :k :n0 .
+Q SELECT DISTINCT ?x ?y { VALUES (?y) { ("2024-12-31T24:00:00"^^xsd:dateTime) ("NaN"^^xsd:double) ("2024-12-31T24:00:00"^^xsd:dateTime) } ?s :p ?x . FILTER(STRENDS(?x, ?x)) }
+R "2.5"	"2024-12-31T24:00:00"^^xsd:dateTime
+R "1e1"	"2024-12-31T24:00:00"^^xsd:dateTime
+R "café"@fr	"2024-12-31T24:00:00"^^xsd:dateTime
+R "2024-02-29T12:00:00Z"	"2024-12-31T24:00:00"^^xsd:dateTime
+R "2.5"	"NaN"^^xsd:double
+R "1e1"	"NaN"^^xsd:double
+R "café"@fr	"NaN"^^xsd:double
+R "2024-02-29T12:00:00Z"	"NaN"^^xsd:double
+D :n0 :p "true" .
+D :n0 :q "01"^^xsd:integer .
+D :n0 :p "ǅ" .
+D :n0 :q "-0"^^xsd:double .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p ".5"^^xsd:decimal .
+D :n1 :q "2.5e0"^^xsd:double .
+D :n1 :p "b"@en .
+D :n1 :k :n1 .
+Q SELECT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER(isNumeric(?y)) } UNION { ?s :q ?x . ?s :p ?y . } FILTER("1"^^xsd:boolean) } LIMIT 3
+R "true"	"01"^^xsd:integer
+R "true"	"-0"^^xsd:double
+R "ǅ"	"01"^^xsd:integer
+R "ǅ"	"-0"^^xsd:double
+R ".5"^^xsd:decimal	"2.5e0"^^xsd:double
+R "b"@en	"2.5e0"^^xsd:double
+R "01"^^xsd:integer	"true"
+R "01"^^xsd:integer	"ǅ"
+R "-0"^^xsd:double	"true"
+R "-0"^^xsd:double	"ǅ"
+R "2.5e0"^^xsd:double	".5"^^xsd:decimal
+R "2.5e0"^^xsd:double	"b"@en
+D :n0 :q :n1 .
+D :n0 :p "1_0" .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "2024-02-29T24:00:00Z"^^xsd:dateTime .
+D :n1 :q "2024-02-29" .
+D :n1 :p "1.5"^^xsd:double .
+D :n1 :h "4"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . OPTIONAL { ?s :q ?y . FILTER(xsd:boolean(HOURS("2024-03-01T02:00:00"^^xsd:dateTime))) } } LIMIT 2
+R "1_0"	:n1
+R "2024-02-29T24:00:00Z"^^xsd:dateTime	"2024-02-29"
+R "1.5"^^xsd:double	"2024-02-29"
+D :n0 :p "2024-02-29T12:00:00-00:00"^^xsd:dateTime .
+D :n0 :q "2024-02-29T24:00:00Z"^^xsd:dateTime .
+D :n0 :p "1"^^xsd:integer .
+D :n0 :q "INF"^^xsd:float .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER(?x) } UNION { ?s :q ?x . ?s :p ?y . } FILTER(HOURS(xsd:dateTime("2024-02-29T12:00:00.000000001Z"^^xsd:dateTime))) }
+R "1"^^xsd:integer	"2024-02-29T24:00:00Z"^^xsd:dateTime
+R "1"^^xsd:integer	"INF"^^xsd:float
+R "2024-02-29T24:00:00Z"^^xsd:dateTime	"2024-02-29T12:00:00-00:00"^^xsd:dateTime
+R "2024-02-29T24:00:00Z"^^xsd:dateTime	"1"^^xsd:integer
+R "INF"^^xsd:float	"2024-02-29T12:00:00-00:00"^^xsd:dateTime
+R "INF"^^xsd:float	"1"^^xsd:integer
+D :n0 :p "2024-02-29T12:00:00Z" .
+D :n0 :q "Ab c" .
+D :n0 :p "7"^^xsd:byte .
+D :n0 :q "a" .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { VALUES (?y) { ("255"^^xsd:unsignedByte) ("2024-02-29T13:00:00+01:00"^^xsd:dateTime) (:n3) } ?s :p ?x . FILTER(?y) } LIMIT 1
+R "2024-02-29T12:00:00Z"	"255"^^xsd:unsignedByte
+R "7"^^xsd:byte	"255"^^xsd:unsignedByte
+D :n0 :p "4611686293305294849"^^xsd:float .
+D :n0 :p "false"^^xsd:boolean .
+D :n0 :q "+1"^^xsd:integer .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER(IF("false"^^xsd:boolean, ?x, "a")) } UNION { ?s :q ?x . ?s :p ?y . } FILTER((!LANGMATCHES(LANG(?y), "*"))) } LIMIT 3
+R "4611686293305294849"^^xsd:float	"+1"^^xsd:integer
+R "false"^^xsd:boolean	"+1"^^xsd:integer
+R "+1"^^xsd:integer	"4611686293305294849"^^xsd:float
+R "+1"^^xsd:integer	"false"^^xsd:boolean
+D :n0 :p "-0004-02-29"^^xsd:date .
+D :n0 :q "a\nb" .
+D :n0 :p "2024-02-29T12:00:00+15:00"^^xsd:dateTime .
+D :n0 :q "2024-03-01T02:00:00"^^xsd:dateTime .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER(STRSTARTS(CONCAT(STR(?x), SUBSTR(?x, ?y, ?y), STRAFTER(?x, ?x)), LANG(?x))) } UNION { ?s :q ?x . ?s :p ?y . } FILTER((!((?y != "-0") && isIRI(?y)))) }
+R "a\nb"	"-0004-02-29"^^xsd:date
+R "a\nb"	"2024-02-29T12:00:00+15:00"^^xsd:dateTime
+R "2024-03-01T02:00:00"^^xsd:dateTime	"-0004-02-29"^^xsd:date
+R "2024-03-01T02:00:00"^^xsd:dateTime	"2024-02-29T12:00:00+15:00"^^xsd:dateTime
+D :n0 :p "7"^^xsd:byte .
+D :n0 :q "urn:a" .
+D :n0 :p "2024-02-29" .
+D :n0 :q "2024-03-01T02:00:00"^^xsd:dateTime .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :k ?t . ?t :q ?y . FILTER(YEAR(?y)) } LIMIT 1
+R "7"^^xsd:byte	"2024-03-01T02:00:00"^^xsd:dateTime
+R "2024-02-29"	"2024-03-01T02:00:00"^^xsd:dateTime
+D :n0 :p :n0 .
+D :n0 :q "2024-02-28-12:00"^^xsd:date .
+D :n0 :p "urn:a" .
+D :n0 :q "a\nb" .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "1e1" .
+D :n1 :q "24:00:00"^^xsd:time .
+D :n1 :p "10:00:00"^^xsd:time .
+D :n1 :q "-0001-12-31T24:00:00Z"^^xsd:dateTime .
+D :n1 :h "2"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . } BIND(DAY(?y) AS ?z) }
+R "1e1"	"-0001-12-31T24:00:00Z"^^xsd:dateTime	"1"^^xsd:integer
+R "10:00:00"^^xsd:time	"-0001-12-31T24:00:00Z"^^xsd:dateTime	"1"^^xsd:integer
+D :n0 :p "2.5"^^xsd:decimal .
+D :n0 :q "١" .
+D :n0 :p "2024-02-29T24:00:00Z"^^xsd:dateTime .
+D :n0 :q "3."^^xsd:decimal .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { VALUES (?y) { ("true") ("a"@en) ("2024-02-29T13:00:00+01:00"^^xsd:dateTimeStamp) } ?s :p ?x . FILTER((?x = ?x)) } LIMIT 4
+R "2.5"^^xsd:decimal	"true"
+R "2024-02-29T24:00:00Z"^^xsd:dateTime	"true"
+R "2.5"^^xsd:decimal	"a"@en
+R "2024-02-29T24:00:00Z"^^xsd:dateTime	"a"@en
+R "2.5"^^xsd:decimal	"2024-02-29T13:00:00+01:00"^^xsd:dateTimeStamp
+R "2024-02-29T24:00:00Z"^^xsd:dateTime	"2024-02-29T13:00:00+01:00"^^xsd:dateTimeStamp
+D :n0 :p "١" .
+D :n0 :q "Ab c" .
+D :n0 :q "a+b$" .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER(isLiteral(?y)) } UNION { ?s :q ?x . ?s :p ?y . } FILTER(?x) } LIMIT 4
+R "١"	"Ab c"
+R "١"	"a+b$"
+R "Ab c"	"١"
+R "a+b$"	"١"
+D :n0 :p "café" .
+D :n0 :q "ab"@en .
+D :n0 :p "NaN" .
+D :n0 :q "a\rb" .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "2024-02-29" .
+D :n1 :q "ab"@en .
+D :n1 :p "2024-03-01T00:00:00Z"^^xsd:dateTime .
+D :n1 :h "0"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . ?s :q ?y . BIND(MONTH(xsd:dateTime(?x)) AS ?z) }
+R "2024-03-01T00:00:00Z"^^xsd:dateTime	"ab"@en	"3"^^xsd:integer
+D :n0 :p "b" .
+D :n0 :q "inf" .
+D :n0 :p "😀x" .
+D :n0 :q "2024-02-29T12:00:00Z" .
+D :n0 :k :n0 .
+D :n1 :p "true" .
+D :n1 :q "a"@en-us .
+D :n1 :p "en" .
+D :n1 :q "1_0" .
+D :n1 :h "0"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT DISTINCT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((?x && (isIRI((?x > xsd:decimal(?y))) || ?x))) }
+R "b"	"inf"
+R "b"	"2024-02-29T12:00:00Z"
+R "😀x"	"inf"
+R "😀x"	"2024-02-29T12:00:00Z"
+R "true"	"a"@en-us
+R "true"	"1_0"
+R "en"	"a"@en-us
+R "en"	"1_0"
+D :n0 :p "2024-02-29+14:00"^^xsd:date .
+D :n0 :q " 7 " .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?z { { ?s :p ?x . BIND(?x AS ?z) } UNION { ?s :q ?x . BIND(isLiteral(xsd:float(?x)) AS ?z) } FILTER(IF(?z, ?z, ?x)) }
+R " 7 "	"true"^^xsd:boolean
+D :n0 :p "1"^^xsd:boolean .
+D :n0 :q "1.5"^^xsd:double .
+D :n0 :p "😀x" .
+D :n0 :q "-0004-02-29"^^xsd:date .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((xsd:boolean(REGEX("a.b", "a||b")) && (STRENDS(STRAFTER(SHA384(?y), LCASE(?y)), SHA512(SUBSTR(?y, ?x, ?y))) || (xsd:date(?y) IN (xsd:dateTime(?x), ?y))))) }
+R "1"^^xsd:boolean	"-0004-02-29"^^xsd:date
+R "😀x"	"-0004-02-29"^^xsd:date
+D :n0 :p "café"@fr .
+D :n0 :p ""@de .
+D :n0 :q "NaN" .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . OPTIONAL { ?s :q ?y . FILTER((SECONDS("2024-02-29T12:00:00-00:00"^^xsd:dateTime) >= "-2.5"^^xsd:decimal)) } }
+R "café"@fr	"NaN"
+R ""@de	"NaN"
+D :n0 :p "2024-02-29T12:00:00-00:00"^^xsd:dateTime .
+D :n0 :p "2024-02-29Z"^^xsd:date .
+D :n0 :q "2024-02-29T12:00:00.0"^^xsd:dateTime .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?y { VALUES (?m) { ("01"^^xsd:integer) ("2.5"^^xsd:decimal) ("0.1"^^xsd:decimal) } ?t :q ?y . BIND(DATATYPE(?m) AS ?z) FILTER(?m) } LIMIT 1
+R "2024-02-29T12:00:00.0"^^xsd:dateTime
+R "2024-02-29T12:00:00.0"^^xsd:dateTime
+R "2024-02-29T12:00:00.0"^^xsd:dateTime
+D :n0 :p "3.5E0"^^xsd:float .
+D :n0 :q "false"^^xsd:boolean .
+D :n0 :p "0"^^xsd:integer .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . BIND(("0.0"^^xsd:decimal || ?x) AS ?z) ?t :q ?y . FILTER((?z IN (xsd:decimal(?z), ?z))) }
+R "3.5E0"^^xsd:float	"false"^^xsd:boolean	"true"^^xsd:boolean
+R "0"^^xsd:integer	"false"^^xsd:boolean	"false"^^xsd:boolean
+D :n0 :p "3.5E0"^^xsd:float .
+D :n0 :q "2024-02-29Z"^^xsd:date .
+D :n0 :p "2024-02-29T12:00:00-00:00"^^xsd:dateTime .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "á" .
+D :n1 :q "Ab c" .
+D :n1 :p " 2024-02-29T12:00:00Z"^^xsd:dateTime .
+D :n1 :h "0"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . OPTIONAL { ?s :q ?y . } BIND(MINUTES(?x) AS ?z) }
+R "2024-02-29T12:00:00-00:00"^^xsd:dateTime	"2024-02-29Z"^^xsd:date	"0"^^xsd:integer
+D :n0 :q "a"@en .
+D :n0 :p :a .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :q "x"^^xsd:integer .
+D :n1 :p :n2 .
+D :n1 :q "0.1"^^xsd:float .
+D :n1 :h "0"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?y { VALUES (?m) { ("4.9e-324"^^xsd:double) ("16777217.0"^^xsd:decimal) ("-INF"^^xsd:double) } ?t :q ?y . BIND(?m AS ?z) FILTER("1"^^xsd:boolean) } LIMIT 2
+R "a"@en
+R "x"^^xsd:integer
+R "0.1"^^xsd:float
+R "a"@en
+R "x"^^xsd:integer
+R "0.1"^^xsd:float
+R "a"@en
+R "x"^^xsd:integer
+R "0.1"^^xsd:float
+D :n0 :p "0"^^xsd:boolean .
+D :n0 :q "1"^^xsd:boolean .
+D :n0 :q "-0"^^xsd:integer .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER((isLiteral(?x) && ((MONTH("2024-02-29+12:00"^^xsd:date) != xsd:dateTime(?x)) || ((?y NOT IN (?x, "true", ?x)) || (?y <= ?y))))) }
+R "0"^^xsd:boolean	"1"^^xsd:boolean
+R "0"^^xsd:boolean	"-0"^^xsd:integer
+D :n0 :p "ab" .
+D :n0 :q "2024-02-29T12:00:00"^^xsd:dateTime .
+D :n0 :p "inf" .
+D :n0 :q "café" .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "INF" .
+D :n1 :q "1_0" .
+D :n1 :p "😀x" .
+D :n1 :h "3"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?x ?z { { ?s :p ?x . BIND(?x AS ?z) } UNION { ?s :q ?x . BIND((IF(LANGMATCHES(LANG(?x), "e"), (?x - ?x), ABS(?x)) * YEAR(?x)) AS ?z) } FILTER((CONCAT() < STR(?x))) }
+R "ab"	"ab"
+R "inf"	"inf"
+R "INF"	"INF"
+R "😀x"	"😀x"
+D :n0 :p "١" .
+D :n0 :q "q"^^:dt .
+D :n0 :p "2024-02-29" .
+D :n0 :q "😀x" .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "a+b$" .
+D :n1 :q "1.5"^^xsd:double .
+D :n1 :q "false"^^xsd:boolean .
+D :n1 :h "4"^^xsd:integer .
+D :n1 :k :n1 .
+Q SELECT DISTINCT ?x ?y ?z { ?s :p ?x . ?s :q ?y . BIND(YEAR(xsd:dateTime("2024-02-29T12:00:00.0"^^xsd:dateTime)) AS ?z) }
+R "١"	"q"^^:dt	"2024"^^xsd:integer
+R "١"	"😀x"	"2024"^^xsd:integer
+R "2024-02-29"	"q"^^:dt	"2024"^^xsd:integer
+R "2024-02-29"	"😀x"	"2024"^^xsd:integer
+R "a+b$"	"1.5"^^xsd:double	"2024"^^xsd:integer
+R "a+b$"	"false"^^xsd:boolean	"2024"^^xsd:integer
+D :n0 :p "-1"^^xsd:negativeInteger .
+D :n0 :q "INF"^^xsd:float .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "0"^^xsd:boolean .
+D :n1 :q "01"^^xsd:integer .
+D :n1 :p "1"^^xsd:boolean .
+D :n1 :q "1"^^xsd:boolean .
+D :n1 :k :n1 .
+Q SELECT ?x ?z { { ?s :p ?x . BIND(?x AS ?z) } UNION { ?s :q ?x . BIND(STR(isIRI(?x)) AS ?z) } FILTER((?x <= (?x = ?z))) } LIMIT 2
+R "0"^^xsd:boolean	"0"^^xsd:boolean
+R "1"^^xsd:boolean	"1"^^xsd:boolean
+D :n0 :p " 7 " .
+D :n0 :q "A~!*'()" .
+D :n0 :p "a\rb" .
+D :n0 :q "café"@fr .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "INF" .
+D :n1 :q "1_0" .
+D :n1 :p "a.b" .
+D :n1 :q "-0" .
+D :n1 :h "1"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT DISTINCT ?y { VALUES (?m) { ("7"^^xsd:byte) ("0.1"^^xsd:float) (".5"^^xsd:decimal) } ?t :q ?y . BIND(LANG(?m) AS ?z) FILTER("1"^^xsd:boolean) }
+R "A~!*'()"
+R "café"@fr
+R "1_0"
+R "-0"
+D :n0 :p "false"^^xsd:boolean .
+D :n0 :q "false"^^xsd:boolean .
+D :n0 :p "1.5"^^xsd:double .
+D :n0 :q "1"^^xsd:boolean .
+D :n0 :k :n0 .
+Q SELECT ?x ?z { { ?s :p ?x . BIND(isIRI("NaN") AS ?z) } UNION { ?s :q ?x . BIND(xsd:dateTime(?x) AS ?z) } FILTER(?x) } LIMIT 1
+R "1.5"^^xsd:double	"false"^^xsd:boolean
+D :n0 :p "-3"^^xsd:integer .
+D :n0 :q "1.0"^^xsd:decimal .
+D :n0 :p "-0.0e0"^^xsd:double .
+D :n0 :q "-2.5"^^xsd:decimal .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . ?s :q ?y . BIND(CEIL((- ?x)) AS ?z) FILTER((+ ?x)) }
+R "-3"^^xsd:integer	"1.0"^^xsd:decimal	"3"^^xsd:integer
+R "-3"^^xsd:integer	"-2.5"^^xsd:decimal	"3"^^xsd:integer
+D :n0 :p "a.b" .
+D :n0 :q "2024-02-29T12:00:00Z" .
+D :n0 :h "4"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p "A~!*'()" .
+D :n1 :q "a\nb" .
+D :n1 :p "INF" .
+D :n1 :q "😀x" .
+D :n1 :h "0"^^xsd:integer .
+D :n1 :k :n1 .
+Q SELECT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER((ROUND(MINUTES(?x)) > STR(?x))) } UNION { ?s :q ?x . ?s :p ?y . } FILTER(?x) }
+R "2024-02-29T12:00:00Z"	"a.b"
+R "a\nb"	"A~!*'()"
+R "a\nb"	"INF"
+R "😀x"	"A~!*'()"
+R "😀x"	"INF"
+D :n0 :p "7"^^xsd:byte .
+D :n0 :q "2024-02-28-12:00"^^xsd:date .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER(isNumeric(SHA512(?y))) } UNION { ?s :q ?x . ?s :p ?y . } FILTER((CEIL("9223372036854775807"^^xsd:integer) != "4611686293305294849"^^xsd:integer)) }
+R "2024-02-28-12:00"^^xsd:date	"7"^^xsd:byte
+D :n0 :p "true"^^xsd:boolean .
+D :n0 :q "1"^^xsd:boolean .
+D :n0 :p "0"^^xsd:integer .
+D :n0 :q "0"^^xsd:boolean .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER(isLiteral(xsd:float(?y))) } LIMIT 3
+R "true"^^xsd:boolean	"1"^^xsd:boolean
+R "true"^^xsd:boolean	"0"^^xsd:boolean
+R "0"^^xsd:integer	"1"^^xsd:boolean
+R "0"^^xsd:integer	"0"^^xsd:boolean
+D :n0 :q "1" .
+D :n0 :p "+1"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "ab" .
+D :n1 :q "ab" .
+D :n1 :q "255"^^xsd:unsignedByte .
+D :n1 :k :n0 .
+Q SELECT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER(xsd:float(ENCODE_FOR_URI(?x))) } UNION { ?s :q ?x . ?s :p ?y . } FILTER((ENCODE_FOR_URI(STRBEFORE(?y, ?y)) < SHA256(STR(?y)))) }
+R "ab"	"ab"
+R "255"^^xsd:unsignedByte	"ab"
+D :n0 :p "a"@en-us .
+D :n0 :q "false"^^xsd:boolean .
+D :n0 :p "-" .
+D :n0 :q "a.b" .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?z { { ?s :p ?x . BIND(LANGMATCHES(LANG(?x), "en") AS ?z) } UNION { ?s :q ?x . BIND(ABS(YEAR(?x)) AS ?z) } FILTER(isLiteral("1"^^xsd:boolean)) }
+R "a"@en-us	"true"^^xsd:boolean
+R "-"	"false"^^xsd:boolean
+D :n0 :p "true"^^xsd:boolean .
+D :n0 :q "😀x" .
+D :n0 :p "2024-03-01T02:00:00.5"^^xsd:dateTime .
+D :n0 :q "4611686293305294849"^^xsd:integer .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?y { VALUES (?m) { ("-0"^^xsd:float) ("4611686293305294849"^^xsd:float) ("5"^^xsd:positiveInteger) } ?t :q ?y . BIND(REGEX(REPLACE("b", " ", "aa"), "[0-9]+") AS ?z) FILTER("true"^^xsd:boolean) } LIMIT 3
+R "😀x"
+R "4611686293305294849"^^xsd:integer
+R "😀x"
+R "4611686293305294849"^^xsd:integer
+R "😀x"
+R "4611686293305294849"^^xsd:integer
+D :n0 :p "1e1" .
+D :n0 :q "16777217"^^xsd:integer .
+D :n0 :q "a\nb" .
+D :n0 :h "2"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "2.5" .
+D :n1 :q "1e1" .
+D :n1 :q "2.5" .
+D :n1 :h "3"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?x ?y { { ?s :p ?x . ?s :q ?y . FILTER(STRENDS(SHA384(?x), MONTH(?x))) } UNION { ?s :q ?x . ?s :p ?y . } FILTER(xsd:boolean(?x)) }
+R "16777217"^^xsd:integer	"1e1"
+D :n0 :p "1e1" .
+D :n0 :q "0x1" .
+D :n0 :p " 7 " .
+D :n0 :q "1" .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+D :n1 :p "false"^^xsd:boolean .
+D :n1 :p "café" .
+D :n1 :q "7"^^xsd:byte .
+D :n1 :k :n0 .
+Q SELECT DISTINCT ?x ?z { { ?s :p ?x . BIND(DATATYPE(?x) AS ?z) } UNION { ?s :q ?x . BIND((?x - ?x) AS ?z) } FILTER(((?x * ?z) < CEIL(?x))) }
+R "7"^^xsd:byte	"0"^^xsd:integer
+D :n0 :p "2024-03-01-10:00"^^xsd:date .
+D :n0 :q "0x1" .
+D :n0 :p "0x1" .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?y { VALUES (?m) { ("16777216"^^xsd:float) ("255"^^xsd:unsignedByte) ("-0"^^xsd:float) } ?t :q ?y . BIND(((- ROUND(?m)) = xsd:decimal(?m)) AS ?z) FILTER(?y) }
+R "0x1"
+R "0x1"
+R "0x1"
+D :n0 :p "2024-02-29T12:00:00Z"^^xsd:dateTime .
+D :n0 :q "-0001-12-31T24:00:00Z"^^xsd:dateTime .
+D :n0 :p "2024-02-28T21:00:00-14:00"^^xsd:dateTime .
+D :n0 :q "2024-02-29T12:00:00"^^xsd:dateTime .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . BIND(HOURS(xsd:dateTime(?x)) AS ?z) ?t :q ?y . FILTER(isLiteral(?z)) } LIMIT 2
+R "2024-02-29T12:00:00Z"^^xsd:dateTime	"-0001-12-31T24:00:00Z"^^xsd:dateTime	"12"^^xsd:integer
+R "2024-02-29T12:00:00Z"^^xsd:dateTime	"2024-02-29T12:00:00"^^xsd:dateTime	"12"^^xsd:integer
+R "2024-02-28T21:00:00-14:00"^^xsd:dateTime	"-0001-12-31T24:00:00Z"^^xsd:dateTime	"21"^^xsd:integer
+R "2024-02-28T21:00:00-14:00"^^xsd:dateTime	"2024-02-29T12:00:00"^^xsd:dateTime	"21"^^xsd:integer
+D :n0 :p "true" .
+D :n0 :q "a\nb" .
+D :n0 :h "1"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :q :n1 .
+D :n1 :p "true"^^xsd:boolean .
+D :n1 :q "1" .
+D :n1 :h "0"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?x ?y ?z { ?s :p ?x . ?s :q ?y . BIND(xsd:boolean(SECONDS("-0001-12-31T24:00:00Z"^^xsd:dateTime)) AS ?z) }
+R "true"	"a\nb"	"false"^^xsd:boolean
+R "true"^^xsd:boolean	:n1	"false"^^xsd:boolean
+R "true"^^xsd:boolean	"1"	"false"^^xsd:boolean
+D :n0 :p "4611686293305294849"^^xsd:integer .
+D :n0 :q "16777216"^^xsd:float .
+D :n0 :q "9007199254740993"^^xsd:integer .
+D :n0 :h "0"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?y { VALUES (?m) { ("255"^^xsd:unsignedByte) ("16777217.0"^^xsd:decimal) ("0"^^xsd:integer) } ?t :q ?y . BIND(STR(isNumeric(?m)) AS ?z) FILTER((STR(?m) || LANGMATCHES(LANG(?m), "en"))) }
+R "16777216"^^xsd:float
+R "9007199254740993"^^xsd:integer
+D :n0 :p "1"^^xsd:float .
+D :n0 :q "a" .
+D :n0 :p "-0001-12-31T24:00:00Z"^^xsd:dateTime .
+D :n0 :q "2024-02-29T12:00:00Z"^^xsd:dateTime .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n1 .
+D :n1 :p ""@de .
+D :n1 :q "١" .
+D :n1 :h "4"^^xsd:integer .
+D :n1 :k :n0 .
+Q SELECT ?x ?y { ?s :p ?x . ?s :q ?y . FILTER(isLiteral(MINUTES(?y))) }
+R "1"^^xsd:float	"2024-02-29T12:00:00Z"^^xsd:dateTime
+R "-0001-12-31T24:00:00Z"^^xsd:dateTime	"2024-02-29T12:00:00Z"^^xsd:dateTime
+D :n0 :p "true"^^xsd:boolean .
+D :n0 :q "16777216"^^xsd:float .
+D :n0 :p "5"^^xsd:positiveInteger .
+D :n0 :q "false"^^xsd:boolean .
+D :n0 :h "3"^^xsd:integer .
+D :n0 :k :n0 .
+Q SELECT DISTINCT ?y { VALUES (?m) { (".5"^^xsd:decimal) ("-3"^^xsd:integer) ("-1.000000059604644775390625"^^xsd:double) } ?t :q ?y . BIND(?m AS ?z) FILTER(isLiteral(SHA384("0x1"))) }
+R "16777216"^^xsd:float
+R "false"^^xsd:boolean

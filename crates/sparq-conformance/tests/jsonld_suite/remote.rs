@@ -172,7 +172,7 @@ pub fn run(root: &Path, category: &str) -> Score {
         let input = Json::Str(resolve_iri(SUITE_BASE, &entry.input));
         let outcome = (|| {
             if entry.types.iter().any(|t| t.ends_with(":ToRDFTest")) {
-                return super::to_rdf::native_dataset(&input, &options, &loader)
+                return native_dataset(&input, &options, &loader)
                     .map(|dataset| Output::Rdf(Box::new(dataset)));
             }
             let context = entry

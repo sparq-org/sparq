@@ -1,0 +1,22 @@
+# sq-x6pzo (GH #1083) — pkg-query token A/B harness (epic sq-2m6zm, Phases 2-4).
+# Sibling of fo-km: an agent-token RESEARCH SPIKE, NOT a head-to-head perf series. It emits a
+# verdict.json (cache-discounted effective-token A/B with quality gates), not the canonical metric
+# feed the capability dashboard consumes — so a FEATURED_SUITES card would be empty/misleading.
+# `featured = false` is the documented escape hatch (the same disposition the flow-on issue offers
+# for a research spike); every figure it prints is runtime-only / NON-CANONICAL (RESULTS.md).
+[[benchmark]]
+id          = "pkg-dogfood"
+name        = "PKG-query token A/B (introspect → ground → ask vs doc-read)"
+category    = "inference"
+measures    = "whether answering a project-knowledge lookup via the pkg-query skill costs fewer cache-discounted effective input tokens than reading the source document(s), at no loss of answer quality (blind paired grade). Real-transcript 3-arm A/B (N=30). NOT a perf/throughput claim — the token figures are runtime-only / NON-CANONICAL"
+invoke      = "bench/pkg-dogfood/run.sh   # build → drive → grade → verdict (char-proxy PoC); the real measurement is the committed RESULTS.md (tokens_real.py + analyze3.py, N=30)"
+source      = "bench/pkg-dogfood/{README.md,PREREG.md,RESULTS.md,run.py,run.sh,stats.py,grade.py,tokens.py,tokens_real.py,analyze3.py,corpus-manifest.json,tasks/tasks.jsonl}; crates/sparq-kb (pkg-query: introspect → ground → ask)"
+dataset     = "the pinned project corpus (corpus-manifest.json sha256-gated) — AGENTS.md sections + the bd backlog + skills; 30 stratified point-lookup / multi-hop / synthesis / negative tasks each with a gold key"
+quiet_box_sensitive = false  # token-cost + answer-quality A/B, not wall-clock
+pinning     = "PREREG.md + tasks.jsonl frozen before any run; corpus pinned by sha256 (driver aborts on drift)"
+records_to  = "bench/pkg-dogfood/RESULTS.md (PR #1078)"
+# featured = false: agent-token research spike; emits a verdict.json A/B, not a dashboard metric
+# feed — a FEATURED_SUITES card would render empty. Dashboard promotion is a DISPOSITION deferred
+# to a maintainer (no perf claim). Closes the flow-on disposition of GH #1083.
+featured    = false
+status      = "ok"

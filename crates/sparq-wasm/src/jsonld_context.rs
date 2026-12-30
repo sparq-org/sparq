@@ -1,28 +1,27 @@
-//! sq-yz27r (#3251): the opt-in `Store.loadJsonLdWithContexts(text, contexts)`
-//! binding — JSON-LD ingest for a document that references its `@context` **by URL**.
+//! JSON-LD ingest with caller-supplied contexts. [`Store::load_jsonld_with_contexts`]
+//! folds graphs into the default graph. [`Store::load_dataset_with_contexts`] keeps
+//! named graphs. Both methods resolve URLs only through the supplied documents.
 //!
 //! ## The gap this closes
 //!
-//! The lean wasm JSON-LD ingest path ([`Store::load`] with `"jsonld"`, sq-dvyi) drives
-//! `oxjsonld` with **no** `LoadDocumentCallback`. A document whose `@context` is a URL
-//! rather than an inline object — which is how essentially every real Verifiable
-//! Credential is written (`"@context": "https://www.w3.org/2018/credentials/v1"`) —
-//! therefore fails to parse with `No LoadDocumentCallback has been set to load remote
-//! contexts`. That is what the site's VC import surface hit (sq-3p0z / PR #1091) and
-//! worked around with an inline-`@context` sample plus an import-as-Turtle path.
+//! The wasm JSON-LD ingest path ([`Store::load`] with `"jsonld"`, sq-dvyi) loads no remote
+//! documents. A document whose `@context` is a URL rather than an inline object — which is
+//! how essentially every real Verifiable Credential is written
+//! (`"@context": "https://www.w3.org/2018/credentials/v1"`) — therefore fails to load. That
+//! is what the site's VC import surface hit (sq-3p0z / PR #1091) and worked around with an
+//! inline-`@context` sample plus an import-as-Turtle path.
 //!
 //! ## What this module does — and, precisely, what it does not
 //!
-//! It installs a `LoadDocumentCallback` backed by a **caller-supplied map** of
+//! It installs a `DocumentLoader` backed by a **caller-supplied map** of
 //! `contextUrl -> contextDocumentText`. Resolution is **fail-closed**: a URL the caller
 //! did not supply is refused with an error naming that URL. The supplied map *is* the
 //! allowlist, so enabling this feature grants the wasm module **no ambient network** —
 //! it never opens a socket, and the bundle links no HTTP/fetch code. This matches the
 //! deny-by-default posture `sparq_jsonld::NoopLoader` documents for the native pipeline.
 //!
-//! **The fetching stays in JS, and that is a constraint, not a preference.** `oxjsonld`'s
-//! `LoadDocumentCallback` is a *synchronous* `Fn(&str, &_) -> Result<JsonLdRemoteDocument, _>`
-//! (`oxjsonld::SliceJsonLdParser::with_load_document_callback`). The browser's `fetch` is
+//! **The fetching stays in JS, and that is a constraint, not a preference.**
+//! [`DocumentLoader::load_document`] is *synchronous*. The browser's `fetch` is
 //! async and cannot be awaited from inside a synchronous Rust callback running on the wasm
 //! stack, so a "fetch-backed loader" cannot live on this side of the boundary at all
 //! (short of synchronous `XMLHttpRequest`, which blocks the main thread and is deprecated).
@@ -35,42 +34,15 @@
 //! lean default bundle links none of this and the `wasm_bundle_bytes` baseline is
 //! unchanged.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
-use oxjsonld::{JsonLdParser, JsonLdRemoteDocument};
-
-use sparq_core::dict::{Dict, Id};
 use sparq_core::Graph;
+use sparq_jsonld::{DocumentLoader, JsonLdError, JsonLdErrorCode, RemoteDocument};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 use crate::Store;
-
-/// Bound what `oxjsonld` can be made to do before it parses anything: the recursion (nesting and
-/// term-definition chains) of each of the document and the supplied contexts, on its own and all
-/// together, since remote contexts are processed inside the context that names them, and the memory
-/// and work that they take together. Returns the size of them all.
-fn check_untrusted(text: &str, contexts: &HashMap<String, String>) -> Result<usize, String> {
-    use sparq_jsonld::untrusted::{check_untrusted_jsonld, check_untrusted_jsonld_with_contexts};
-    let mut total = 0;
-    let mut remote = Vec::with_capacity(contexts.len());
-    for (url, document) in contexts {
-        total += check_untrusted_jsonld(document.as_bytes())
-            .map_err(|e| format!("remote @context <{url}> is refused: {e}"))?
-            .total();
-        remote.push((url.as_str(), document.as_bytes()));
-    }
-    total += check_untrusted_jsonld_with_contexts(text.as_bytes(), 0, &remote)
-        .map_err(|e| format!("invalid JSON-LD: {e}"))?
-        .total();
-    let budget = 2 * sparq_jsonld::json::MAX_UNTRUSTED_NESTING;
-    if total > budget {
-        return Err(format!(
-            "the document and its supplied contexts together nest or chain term definitions more than {budget} deep"
-        ));
-    }
-    Ok(remote.iter().fold(text.len(), |sum, (_, document)| sum + document.len()))
-}
 
 /// Turns the JS `contexts` argument — an ordered `[[url, documentText], …]` array, the same
 /// pair-array shape `Store::serialize`'s `prefixes` argument uses — into the lookup map the
@@ -100,57 +72,45 @@ fn contexts_from_pairs(contexts: &js_sys::Array) -> Result<HashMap<String, Strin
     Ok(map)
 }
 
+/// The supplied map IS the allowlist. An unknown URL is refused and kept, because not every error
+/// that follows from it (a scoped context, say) names it.
+struct Supplied {
+    contexts: HashMap<String, String>,
+    missing: OnceCell<String>,
+}
+
+impl DocumentLoader for Supplied {
+    fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+        match self.contexts.get(url) {
+            Some(document) => Ok(RemoteDocument::new(document.as_str(), url)),
+            None => {
+                let _ = self.missing.set(url.to_owned());
+                Err(JsonLdError::new(JsonLdErrorCode::LoadingRemoteContextFailed))
+            }
+        }
+    }
+}
+
 /// Parses `text` as JSON-LD, resolving remote `@context` references from `contexts` only.
 ///
-/// The pure, natively-testable core of [`Store::load_jsonld_with_contexts`]: it interns
-/// straight into a [`Dict`] + triple vector and hands them to [`Graph::from_parts`], which
-/// is the same shape `sparq_core::Graph::parse_to_triples` builds for the no-callback
-/// JSON-LD arm. Named graphs (a JSON-LD `@graph` with an outer `@id`) are **folded into the
-/// default graph**, matching [`Store::load`].
+/// The pure, natively-testable core of [`Store::load_jsonld_with_contexts`] (`dataset` false:
+/// named graphs fold into the default graph) and [`Store::load_dataset_with_contexts`].
 ///
 /// A referenced context URL absent from `contexts` makes the parse fail with a message
 /// naming that URL — the fail-closed allowlist behaviour, never a silent partial parse.
-pub(crate) fn parse_jsonld_with_contexts(
+fn parse_jsonld_with_contexts(
     text: &str,
     contexts: HashMap<String, String>,
+    dataset: bool,
 ) -> Result<Graph, String> {
-    let mut dict = Dict::new();
-    let mut triples: Vec<[Id; 3]> = Vec::new();
-
-    // `oxjsonld` recurses per nesting level and per term-definition link, so bound the document
-    // and every context (which the host fetched from a URL the document named) first.
-    let length = check_untrusted(text, &contexts)?;
-    let parser = JsonLdParser::new()
-        .for_slice(text.as_bytes())
-        .with_load_document_callback(move |url, _options| {
-            match contexts.get(url) {
-                Some(document) => Ok(JsonLdRemoteDocument {
-                    document: document.as_bytes().to_vec(),
-                    document_url: url.to_string(),
-                }),
-                // Fail-closed: the supplied map IS the allowlist. Name the URL so the
-                // caller knows exactly which context it still has to fetch and pass in.
-                None => Err(format!(
-                    "remote @context <{}> was not supplied to loadJsonLdWithContexts (no network is available to the wasm module; fetch it in JS and pass it in the `contexts` array)",
-                    url
-                )
-                .into()),
-            }
-        });
-
-    for quad in sparq_jsonld::untrusted::limited(length, parser) {
-        let quad = quad?;
-        let subject = match &quad.subject {
-            oxrdf::NamedOrBlankNode::NamedNode(n) => oxrdf::Term::NamedNode(n.clone()),
-            oxrdf::NamedOrBlankNode::BlankNode(b) => oxrdf::Term::BlankNode(b.clone()),
-        };
-        let s = dict.intern(&subject);
-        let p = dict.intern(&oxrdf::Term::NamedNode(quad.predicate.clone()));
-        let o = dict.intern(&quad.object);
-        triples.push([s, p, o]);
-    }
-
-    Ok(Graph::from_parts(dict, triples))
+    let load = if dataset { Graph::load_jsonld_dataset_with_loader } else { Graph::load_jsonld_with_loader };
+    let loader = Supplied { contexts, missing: OnceCell::new() };
+    load(text, None, &loader).map_err(|error| match loader.missing.get() {
+        Some(url) => format!(
+            "remote @context <{url}> was not supplied (no network is available to the wasm module; fetch it in JS and pass it in the `contexts` array)"
+        ),
+        None => error,
+    })
 }
 
 #[wasm_bindgen]
@@ -173,14 +133,13 @@ impl Store {
     /// carry is an `Err` (`JsError`) naming that URL — the module has no network, so it
     /// cannot and does not go and get it. The supplied map is the whole allowlist.
     /// Consequently this method never performs I/O; it is the *parse* half of a
-    /// fetch-then-parse split forced by `oxjsonld`'s synchronous `LoadDocumentCallback`
+    /// fetch-then-parse split forced by a synchronous `DocumentLoader`
     /// (see the module docs). A malformed `contexts` element (not a 2-string array) also
     /// throws rather than being skipped.
     ///
-    /// Named graphs are folded into the default graph, exactly as [`load`](Self::load)
-    /// does; there is no dataset-preserving variant of this method yet. For a document
-    /// whose `@context` is already inline, plain `Store.load(text, "jsonld")` is
-    /// unchanged and remains the cheaper path.
+    /// This folds named graphs into the default graph, like [`load`](Self::load).
+    /// Use [`loadDatasetWithContexts`](Self::load_dataset_with_contexts) to keep them.
+    /// Plain `Store.load(text, "jsonld")` accepts inline contexts.
     ///
     /// Compiled in only with the opt-in `jsonld-contexts` bundle feature; on a bundle
     /// without it this method is absent.
@@ -189,10 +148,26 @@ impl Store {
         text: &str,
         contexts: js_sys::Array,
     ) -> Result<Store, JsError> {
-        let map = contexts_from_pairs(&contexts)?;
-        let graph = parse_jsonld_with_contexts(text, map).map_err(|e| JsError::new(&e))?;
-        Ok(Store { graph })
+        load_with_contexts(text, &contexts, false)
     }
+
+    /// Load JSON-LD with named graphs preserved as in [`loadDataset`](Self::load_dataset).
+    /// Accepts the same `[url, documentText]` pairs and applies the same input limits as
+    /// [`loadJsonLdWithContexts`](Self::load_jsonld_with_contexts). A missing context throws
+    /// an error naming its URL. No network requests are made.
+    #[wasm_bindgen(js_name = loadDatasetWithContexts)]
+    pub fn load_dataset_with_contexts(
+        text: &str,
+        contexts: js_sys::Array,
+    ) -> Result<Store, JsError> {
+        load_with_contexts(text, &contexts, true)
+    }
+}
+
+fn load_with_contexts(text: &str, contexts: &js_sys::Array, dataset: bool) -> Result<Store, JsError> {
+    let graph = parse_jsonld_with_contexts(text, contexts_from_pairs(contexts)?, dataset)
+        .map_err(|e| JsError::new(&e))?;
+    Ok(Store { graph })
 }
 
 #[cfg(test)]
@@ -219,6 +194,35 @@ mod tests {
       }
     }"#;
 
+    #[test]
+    fn dataset_keeps_graph_names_and_reuses_their_dictionaries() {
+        let doc = r#"{
+          "@context":"https://www.w3.org/2018/credentials/v1",
+          "@graph":[
+            {"id":"urn:default","type":"VerifiableCredential"},
+            {"id":"urn:g","@graph":[{"id":"urn:a","type":"VerifiableCredential"}]},
+            {"id":"_:proof","@graph":[{"id":"urn:b","type":"VerifiableCredential"}]},
+            {"id":"urn:g","@graph":[{"id":"urn:c","type":"VerifiableCredential"}]}
+          ]
+        }"#;
+        let map = HashMap::from([(VC_CONTEXT_URL.to_owned(), VC_CONTEXT.to_owned())]);
+        let dataset = parse_jsonld_with_contexts(doc, map.clone(), true).unwrap();
+        assert_eq!(dataset.len(), 1);
+        assert_eq!(dataset.named().len(), 2);
+        assert_eq!(dataset.named()[0].1.len(), 2);
+        assert!(matches!(dataset.named()[1].0, oxrdf::Term::BlankNode(_)));
+        let flat = parse_jsonld_with_contexts(doc, map, false).unwrap();
+        assert_eq!(flat.len(), 4);
+        assert!(flat.named().is_empty());
+        let scoped = format!(r#"{{"@context":{{"t":{{"@id":"urn:t","@context":"{VC_CONTEXT_URL}"}}}}}}"#);
+        for text in [doc, &scoped] {
+            let Err(error) = parse_jsonld_with_contexts(text, HashMap::new(), true) else {
+                panic!("missing context");
+            };
+            assert!(error.contains(VC_CONTEXT_URL), "{error}");
+        }
+    }
+
     /// The shape that motivated the bead: a credential that names its `@context` only by
     /// URL. This is the load-bearing assertion — with the context supplied it parses and
     /// the terms resolve to the context's IRIs.
@@ -233,7 +237,7 @@ mod tests {
         let mut contexts = HashMap::new();
         contexts.insert(VC_CONTEXT_URL.to_string(), VC_CONTEXT.to_string());
 
-        let g = parse_jsonld_with_contexts(vc, contexts).unwrap();
+        let g = parse_jsonld_with_contexts(vc, contexts, false).unwrap();
         // rdf:type + credentialSubject.
         assert_eq!(g.len(), 2, "both statements of the credential are interned");
 
@@ -267,7 +271,7 @@ mod tests {
           "type": "VerifiableCredential"
         }"#;
         // `Graph` is not `Debug`, so unwrap the error arm by matching.
-        let Err(err) = parse_jsonld_with_contexts(vc, HashMap::new()) else {
+        let Err(err) = parse_jsonld_with_contexts(vc, HashMap::new(), false) else {
             panic!("an unsupplied remote @context must fail closed, not parse");
         };
         assert!(
@@ -284,7 +288,7 @@ mod tests {
         let vc = r#"{"@context": "https://example.org/a.jsonld", "type": "Thing"}"#;
         let mut contexts = HashMap::new();
         contexts.insert("https://example.org/b.jsonld".to_string(), VC_CONTEXT.to_string());
-        let Err(err) = parse_jsonld_with_contexts(vc, contexts) else {
+        let Err(err) = parse_jsonld_with_contexts(vc, contexts, false) else {
             panic!("an exact-match miss must fail closed");
         };
         assert!(err.contains("https://example.org/a.jsonld"), "{}", err);
@@ -299,16 +303,16 @@ mod tests {
           "@id": "http://example.org/alice",
           "name": "Alice"
         }"#;
-        let g = parse_jsonld_with_contexts(doc, HashMap::new()).unwrap();
+        let g = parse_jsonld_with_contexts(doc, HashMap::new(), false).unwrap();
         assert_eq!(g.len(), 1);
     }
 
     /// A nested/second-level remote context (a supplied context that itself references
-    /// another by URL) resolves through the SAME callback — the recursion is oxjsonld's,
-    /// which is precisely why this routes through its `LoadDocumentCallback` rather than
+    /// another by URL) resolves through the SAME loader — the recursion is the
+    /// processor's, which is precisely why this routes through a `DocumentLoader` rather than
     /// rewriting the document's `@context` before parsing.
     #[test]
-    fn nested_remote_context_resolves_through_the_same_callback() {
+    fn nested_remote_context_resolves_through_the_same_loader() {
         let outer = r#"{"@context": ["https://example.org/inner.jsonld", {"nick": "http://schema.org/alternateName"}]}"#;
         let doc = r#"{
           "@context": "https://example.org/outer.jsonld",
@@ -322,16 +326,16 @@ mod tests {
             "https://example.org/inner.jsonld".to_string(),
             r#"{"@context": {"name": "http://schema.org/name"}}"#.to_string(),
         );
-        let g = parse_jsonld_with_contexts(doc, contexts).unwrap();
+        let g = parse_jsonld_with_contexts(doc, contexts, false).unwrap();
         assert_eq!(g.len(), 2, "both the inner- and outer-defined terms resolved");
     }
 
-    /// Over-deep input is an `Err`, never a stack overflow: the parser recurses per nesting
-    /// level, so the document and every context the host fetched for it are bounded first.
+    /// Over-deep input is an `Err`, never a stack overflow, in the document and in every context
+    /// that the host fetched for it.
     #[test]
     fn over_deep_document_or_context_is_err() {
         let deep = format!("{}1{}", r#"{"http://e.example/p":"#.repeat(1_000), "}".repeat(1_000));
-        let Err(err) = parse_jsonld_with_contexts(&deep, HashMap::new()) else {
+        let Err(err) = parse_jsonld_with_contexts(&deep, HashMap::new(), false) else {
             panic!("an over-deep document must be refused");
         };
         assert!(err.contains("nest too deeply"), "{}", err);
@@ -343,7 +347,7 @@ mod tests {
             url.to_string(),
             format!(r#"{{"@context": {{"x": {}1{}}}}}"#, "[".repeat(1_000), "]".repeat(1_000)),
         );
-        let Err(err) = parse_jsonld_with_contexts(doc, contexts) else {
+        let Err(err) = parse_jsonld_with_contexts(doc, contexts, false) else {
             panic!("an over-deep context must be refused");
         };
         assert!(err.contains(url) && err.contains("too deeply"), "{}", err);
@@ -352,18 +356,18 @@ mod tests {
         // in a context.
         let chain: String = (0..2_000).map(|i| format!("\"t{i}\":\"t{}:x\",", i + 1)).collect();
         let chain = format!("{{\"@context\":{{{chain}\"t2000\":\"http://e.example/\"}}}}");
-        let Err(err) = parse_jsonld_with_contexts(&chain, HashMap::new()) else {
+        let Err(err) = parse_jsonld_with_contexts(&chain, HashMap::new(), false) else {
             panic!("a long term-definition chain must be refused");
         };
-        assert!(err.contains("chain"), "{}", err);
+        assert!(err.contains("too deeply"), "{}", err);
         let mut contexts = HashMap::new();
         contexts.insert(url.to_string(), chain);
-        let Err(err) = parse_jsonld_with_contexts(doc, contexts) else {
+        let Err(err) = parse_jsonld_with_contexts(doc, contexts, false) else {
             panic!("a long term-definition chain in a context must be refused");
         };
-        assert!(err.contains(url) && err.contains("chain"), "{}", err);
+        assert!(err.contains("too deeply"), "{}", err);
 
-        // Contexts that are each within the bound but add up past it are refused together.
+        // Contexts within the bound load, also several after one another.
         let mut contexts = HashMap::new();
         let links = sparq_jsonld::json::MAX_UNTRUSTED_NESTING - 10;
         for n in 0..3 {
@@ -373,16 +377,17 @@ mod tests {
                 format!("{{\"@context\":{{{terms}\"c{n}t{links}\":\"http://e.example/\"}}}}"),
             );
         }
-        let Err(err) = parse_jsonld_with_contexts(doc, contexts) else {
-            panic!("contexts adding up past the budget must be refused");
-        };
-        assert!(err.contains("together"), "{}", err);
+        let all = r#"{"@context": ["c0.jsonld", "c1.jsonld", "c2.jsonld"], "c0t0": 1, "c2t0": 2}"#
+            .replace("\"c0.", "\"https://example.org/c0.")
+            .replace("\"c1.", "\"https://example.org/c1.")
+            .replace("\"c2.", "\"https://example.org/c2.");
+        assert_eq!(parse_jsonld_with_contexts(&all, contexts, false).unwrap().len(), 2);
     }
 
     /// Malformed JSON is still an `Err` (the loader changes context resolution only, not
     /// the document's own syntax handling).
     #[test]
     fn malformed_document_is_err() {
-        assert!(parse_jsonld_with_contexts("{ not json", HashMap::new()).is_err());
+        assert!(parse_jsonld_with_contexts("{ not json", HashMap::new(), false).is_err());
     }
 }

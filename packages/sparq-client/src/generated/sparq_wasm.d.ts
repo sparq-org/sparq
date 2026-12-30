@@ -138,16 +138,14 @@ export class Store {
      */
     count(sparql: string): number;
     /**
-     * sq-q4apb (#2396): derives one complete `FormDescription`
-     * (SHACL-to-form, DASH widget scoring) from serialized workspace snapshots —
-     * the hosted-web half of the GUI forms bridge (desktop uses the Tauri
-     * `derive_form` command; `forms-bridge.ts` feature-detects this method).
+     * Derives a `FormDescription` from serialized data and shapes.
+     * Validation requires the separate forms workspace.
      *
      * `data` / `shapes` are RDF documents in `format` (the syntaxes
      * [`Store::load`] accepts; named graphs are preserved dataset-style).
      * `focus` is an absolute IRI or a `_:`-prefixed blank-node label.
      * `options_json` is the snake_case `{"mode": "edit"|"view", "shape"?: …}`
-     * object described in the module docs. Stateless one-shot: the receiver's
+     * object. Stateless one-shot: the receiver's
      * stored triples are not consulted.
      *
      * Returns the derived `FormDescription` as its serde JSON string, verbatim
@@ -155,10 +153,7 @@ export class Store {
      * groups, or widgets). Errors — an unparseable graph, focus, shape, or
      * options document — throw a `JsError`; there is no demo-data fallback.
      *
-     * Available only when the crate is built with the OPT-IN `forms` feature —
-     * the hosted `/app` + site bundle (js `build:wasm`) enables it; the lean
-     * default bundle does not, and there this method is simply absent (which is
-     * exactly what `forms-bridge.ts` feature-detects).
+     * Available with the `forms` feature.
      */
     deriveForm(data: string, shapes: string, focus: string, format: string, options_json: string): string;
     /**
@@ -274,6 +269,13 @@ export class Store {
      */
     static loadDataset(text: string, format: string): Store;
     /**
+     * Load JSON-LD with named graphs preserved as in [`loadDataset`](Self::load_dataset).
+     * Accepts the same `[url, documentText]` pairs and applies the same input limits as
+     * [`loadJsonLdWithContexts`](Self::load_jsonld_with_contexts). A missing context throws
+     * an error naming its URL. No network requests are made.
+     */
+    static loadDatasetWithContexts(text: string, contexts: Array<any>): Store;
+    /**
      * sq-yz27r (#3251): parses a JSON-LD document whose `@context` is given
      * **by URL**, resolving those URLs from a caller-supplied `contexts` map.
      *
@@ -292,14 +294,13 @@ export class Store {
      * carry is an `Err` (`JsError`) naming that URL — the module has no network, so it
      * cannot and does not go and get it. The supplied map is the whole allowlist.
      * Consequently this method never performs I/O; it is the *parse* half of a
-     * fetch-then-parse split forced by `oxjsonld`'s synchronous `LoadDocumentCallback`
+     * fetch-then-parse split forced by a synchronous `DocumentLoader`
      * (see the module docs). A malformed `contexts` element (not a 2-string array) also
      * throws rather than being skipped.
      *
-     * Named graphs are folded into the default graph, exactly as [`load`](Self::load)
-     * does; there is no dataset-preserving variant of this method yet. For a document
-     * whose `@context` is already inline, plain `Store.load(text, "jsonld")` is
-     * unchanged and remains the cheaper path.
+     * This folds named graphs into the default graph, like [`load`](Self::load).
+     * Use [`loadDatasetWithContexts`](Self::load_dataset_with_contexts) to keep them.
+     * Plain `Store.load(text, "jsonld")` accepts inline contexts.
      *
      * Compiled in only with the opt-in `jsonld-contexts` bundle feature; on a bundle
      * without it this method is absent.
@@ -350,9 +351,10 @@ export class Store {
      *
      * `text` is an SCS document (the W3C compact syntax — `shape`/`shapeClass`,
      * path expressions, `[min..max]`, `nodeKind`, `@`shape-refs, `param=value`,
-     * `!`/`|`, nested `{…}` and `[…]`, directives). `base` (optional) is the base
-     * IRI that relative IRIs and the `owl:Ontology` subject resolve against; pass
-     * `undefined`/`null` for the SCS no-`BASE` convention
+     * `!`/`|`, nested `{…}` and `[…]`, directives — and its RDF 1.2 additions, such
+     * as triple terms; the extended constructs of `sparq-shaclc` are refused). `base`
+     * (optional) is the absolute base IRI that relative IRIs and the `owl:Ontology`
+     * subject resolve against; pass `undefined`/`null` for the SCS no-`BASE` convention
      * (`urn:x-base:default`). A document-level `BASE` directive overrides it.
      *
      * The returned Turtle is byte-for-byte what [`serialize`](Self::serialize)
@@ -367,7 +369,8 @@ export class Store {
      * This is a **stateless** one-shot — it does not consult the receiver's stored
      * triples (build a throwaway store with `Store.load("", "turtle")` to call it).
      * Errors only when SCS parsing fails (a `JsError` carrying the parser's message
-     * + 1-based line); serialising the parsed graph is infallible. Available only
+     * + 1-based line) or `base` is not an absolute IRI; serialising the parsed graph
+     * is infallible. Available only
      * when the crate is built with the OPT-IN `scs` feature (which implies `shacl`
      * + `serialize-rdf`) — the site REPL bundle enables it; the lean default bundle
      * does not.
@@ -622,7 +625,9 @@ export class Store {
  * ```
  *
  * A chunk may end anywhere, also inside a token or a UTF-8 character: the store is the one
- * `Store.load` builds from the whole document.
+ * `Store.load` builds from the whole document. Triple terms may nest 128 deep. `Store.load`
+ * may refuse other nesting in Turtle, such as that of collections, where this does not. This
+ * refuses a `"""` or `'''` string inside a triple term, which `Store.load` may accept.
  */
 export class StoreLoader {
     free(): void;
@@ -698,6 +703,7 @@ export interface InitOutput {
     readonly store_loadBytesWithBase: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly store_loadCompressed: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly store_loadDataset: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly store_loadDatasetWithContexts: (a: number, b: number, c: any) => [number, number, number];
     readonly store_loadJsonLdWithContexts: (a: number, b: number, c: any) => [number, number, number];
     readonly store_loadWithBase: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly store_new: () => [number, number, number];

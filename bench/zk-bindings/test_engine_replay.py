@@ -10,6 +10,20 @@ from unittest import mock
 
 import engine_replay as replay
 
+FUZZ = replay.ROOT / "crates/sparq-bench/src/fuzz.rs"
+
+
+def generator_digest(source):
+    """Hash the code that turns a seed into a graph and a query, without its comments.
+
+    The comparators beside it can change without changing which cases a seed replays.
+    """
+    start = source.index("struct Rng(u64);")
+    end = source.index("enum Form {", start)
+    code = [line for line in source[start:end].splitlines()
+            if line.strip() and not line.lstrip().startswith("//")]
+    return hashlib.sha256("\n".join(code).encode()).hexdigest()
+
 
 class EngineReplayTests(unittest.TestCase):
     def setUp(self):
@@ -27,13 +41,21 @@ class EngineReplayTests(unittest.TestCase):
             "proof_bridge": {"status": "not-prepared", "backend": None, "authority": None,
                 "public_statement_sha256": None, "private_witness_sha256": None, "reuse_allowed": False}}
 
-    def test_exact_denominator_and_unchanged_original_generator(self):
+    def test_exact_denominator_and_unchanged_generator(self):
         self.assertEqual(len(self.plan), self.matrix["configured_native_cells"])
-        source = (replay.ROOT / "crates/sparq-bench/src/fuzz.rs").read_text()
-        addition = "\n// Structured replay reuses this generator and these independent comparators.\npub(crate) mod replay;\n"
-        self.assertEqual(source.count(addition), 1)
-        self.assertEqual(hashlib.sha256(source.replace(addition, "").encode()).hexdigest(), self.matrix["original_generator_sha256"])
-        self.assertEqual(replay.digest(self.registry), self.matrix["original_registry_sha256"])
+        self.assertEqual(generator_digest(FUZZ.read_text()), self.matrix["generator_code_sha256"])
+        self.assertEqual(replay.digest(self.registry), self.matrix["registry_sha256"])
+
+    def test_generator_digest_follows_code_and_not_comments(self):
+        source = FUZZ.read_text()
+        pinned = self.matrix["generator_code_sha256"]
+        for old, new in (("3 + rng.below(14)", "3 + rng.below(15)"), ("z ^ (z >> 31)", "z ^ (z >> 30)")):
+            self.assertEqual(source.count(old), 1)
+            self.assertNotEqual(generator_digest(source.replace(old, new)), pinned)
+        self.assertEqual(generator_digest(source.replace("/// A random graph.", "/// One random graph.")), pinned)
+        self.assertEqual(generator_digest(source + "fn unrelated() {}\n"), pinned)
+        with self.assertRaises(ValueError):
+            generator_digest(source.replace("struct Rng(u64);", "struct Random(u64);"))
 
     def test_absent_duplicate_and_missing_variant_fail(self):
         rows = [{"id": j["id"], "status": "agreement", "record": self.record(j)} for j in self.plan]

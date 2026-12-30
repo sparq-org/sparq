@@ -48,7 +48,7 @@
 
 ## Load-bearing data files (must NOT move regardless)
 
-`bench/dashboard/metric-labels.json` and `bench/dashboard/competitors.json` are read **directly**
+`bench/dashboard/metric-labels.json` and `bench/dashboard/competitors.d/` are read **directly**
 by `site/scripts/sync-benchmarks.mjs` at site build time. They are also referenced by
 `scripts/gen-metric-labels.py`, `scripts/drift-scan.py`, `scripts/dashboard-smoke.js`,
 `research/capability-benchmark-program.md`, and the per-suite READMEs. They are shared

@@ -9,7 +9,6 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import tomllib
 
 PUBLISHED = "2c349fdfc"
 CRATE = Path("crates/sparq-zkrdf")
@@ -20,21 +19,25 @@ def run(*args, **options):
     subprocess.run(args, check=True, **options)
 
 
-def dependencies():
+def dependencies(manifest):
+    selection = ["--manifest-path", manifest, "--locked"]
     records = subprocess.check_output(
-        ["cargo", "test", "--locked", "-p", "sparq-zkrdf", "--no-run",
+        ["cargo", "test", *selection, "-p", "sparq-zkrdf", "--lib", "--no-run",
          "--message-format=json-render-diagnostics", *sys.argv[1:]], text=True,
     )
     libs = {
-        msg["target"]["name"]: Path(filename)
+        msg["package_id"]: Path(filename)
         for msg in map(json.loads, records.splitlines())
         for filename in msg.get("filenames", []) if filename.endswith(".rlib")
     }
-    manifest = tomllib.loads((CRATE / "Cargo.toml").read_text())
-    args = ["rustc", "--edition=2021", "-L", f"dependency={libs['sparq_core'].parent}"]
-    for name in [*manifest["dependencies"], "hex"]:
-        name = name.replace("-", "_")
-        library = libs["sparq_spargebra"] if name == "spargebra" and name not in libs else libs[name]
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", *selection, "--format-version=1"], text=True,
+    ))
+    package = next(p["id"] for p in metadata["packages"] if p["name"] == "sparq-zkrdf")
+    node = next(n for n in metadata["resolve"]["nodes"] if n["id"] == package)
+    externs = {dep["name"]: libs[dep["pkg"]] for dep in node["deps"] if dep["pkg"] in libs}
+    args = ["rustc", "--edition=2021", "-L", f"dependency={externs['sparq_core'].parent}"]
+    for name, library in externs.items():
         args.extend(["--extern", f"{name}={library}"])
     return args
 
@@ -49,14 +52,19 @@ def build(args, root, version, src):
 
 def main():
     run("sha256sum", "--check", "fixtures/SHA256SUMS", cwd=FIXTURES.parent)
-    args = dependencies()
     with tempfile.TemporaryDirectory() as dirname:
         root = Path(dirname)
         src = CRATE / "src"
-        archive = subprocess.check_output(["git", "archive", PUBLISHED, src])
-        run("tar", "xf", "-", "-C", root, input=archive)
-        original = build(args, root, PUBLISHED, root / src)
-        current = build(args, root, "current", src)
+        # The published source needs its own locked curve and digest APIs.
+        with subprocess.Popen(
+            ["git", "archive", PUBLISHED, "Cargo.toml", "Cargo.lock", "crates", "vendor"],
+            stdout=subprocess.PIPE,
+        ) as archive:
+            run("tar", "xf", "-", "-C", root, stdin=archive.stdout)
+            if archive.wait():
+                raise subprocess.CalledProcessError(archive.returncode, archive.args)
+        original = build(dependencies(root / "Cargo.toml"), root, PUBLISHED, root / src)
+        current = build(dependencies("Cargo.toml"), root, "current", src)
         for verifier in [original, current]:
             run(verifier, "archive", cwd=FIXTURES.parent)
         for issuer, verifier in [(current, original), (original, current)]:

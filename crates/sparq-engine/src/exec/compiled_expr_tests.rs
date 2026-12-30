@@ -63,7 +63,7 @@ fn bnode_string_avoids_named_graph_terms_and_graph_names() {
     // Keep the row scope fixed and store each candidate in turn. This forces
     // collisions without predicting the scope or duplicating the label format.
     let mint = |dataset: &Graph| {
-        let active = view::named_graph(dataset, &name).unwrap();
+        let active = view::named_graph(dataset, &name).unwrap().unwrap();
         let local = LocalVocab::for_dataset(dataset);
         let result = eval_expr(active, &local, &b, &[], &expr).unwrap();
         let Value::Term(term @ Term::BlankNode(_)) = result else {
@@ -426,9 +426,9 @@ fn compile_expr_matches_eval_expr_for_all_variants() {
     // Compare all expression lanes with captured outer terms too.
     // Inner columns deliberately contain different values (and UNBOUND).
     let mut captured = LocalVocab::default();
-    captured.correlation.insert(va, Term::BlankNode(BlankNode::new_unchecked("outer")));
-    captured.correlation.insert(vb, Term::Literal(Literal::new_typed_literal("9007199254740993", xsd::INTEGER)));
-    captured.correlation.insert(vc, Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/outer")));
+    captured.correlation.insert(va, std::sync::Arc::new(Term::BlankNode(BlankNode::new_unchecked("outer"))));
+    captured.correlation.insert(vb, std::sync::Arc::new(Term::Literal(Literal::new_typed_literal("9007199254740993", xsd::INTEGER))));
+    captured.correlation.insert(vc, std::sync::Arc::new(Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/outer"))));
     for e in &exprs {
         assert_compiled_matches_original(&g, &captured, &b, e);
     }
@@ -444,6 +444,11 @@ pub(super) fn record_operand(expr: &CompiledExpr) {
     if matches!(expr, CompiledExpr::Var(Some(_))) {
         COLUMN_VISITS.set(COLUMN_VISITS.get() + 1);
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn take_column_visits() -> usize {
+    COLUMN_VISITS.take()
 }
 
 #[cfg(not(target_arch = "wasm32"))]

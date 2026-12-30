@@ -58,6 +58,8 @@ pub(in crate::exec) struct Limits {
     extra_bytes: usize,
     temporal_year_range: Option<(i64, i64)>,
     strict_numeric_capacity: bool,
+    canonical_answers: bool,
+    full_comparison: bool,
     ebv_semantics: crate::EbvSemantics,
     cancel: Option<CancelPtr>,
     /// The query can start over with its ordinary plan ([`with_query_budget`]).
@@ -76,6 +78,8 @@ const OFF: Limits = Limits {
     extra_bytes: 0,
     temporal_year_range: None,
     strict_numeric_capacity: false,
+    canonical_answers: false,
+    full_comparison: false,
     ebv_semantics: crate::EbvSemantics::Rec2013,
     cancel: None,
     restartable: false,
@@ -154,6 +158,8 @@ thread_local! {
     static EXCEEDED: Cell<Option<BudgetExceeded>> = const { Cell::new(None) };
     // Semantic capacity cannot be refunded by a SERVICE byte rollback.
     static CAPACITY_EXCEEDED: Cell<Option<EvaluationCapacity>> = const { Cell::new(None) };
+    // Set by `refuse_string`, which also applies without a budget.
+    static STRING_REFUSED: Cell<bool> = const { Cell::new(false) };
 }
 
 // Private: callers cannot forget or drop a frame out of order.
@@ -161,6 +167,7 @@ pub(in crate::exec) struct Guard<'a> {
     previous: Limits,
     exceeded: Option<BudgetExceeded>,
     capacity_exceeded: Option<EvaluationCapacity>,
+    string_refused: bool,
     _budget: std::marker::PhantomData<&'a QueryBudget>,
     _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -169,6 +176,7 @@ impl Drop for Guard<'_> {
         ACTIVE.with(|a| a.set(self.previous));
         EXCEEDED.with(|e| e.set(self.exceeded));
         CAPACITY_EXCEEDED.with(|e| e.set(self.capacity_exceeded));
+        STRING_REFUSED.set(self.string_refused);
     }
 }
 
@@ -197,6 +205,8 @@ fn install(b: &QueryBudget, ebv_semantics: crate::EbvSemantics, restartable: boo
             extra_bytes: 0,
             temporal_year_range: b.temporal_year_range,
             strict_numeric_capacity: b.strict_numeric_capacity,
+            canonical_answers: b.wants_canonical_answers(),
+            full_comparison: b.strict_numeric_capacity || b.wants_canonical_answers(),
             ebv_semantics,
             cancel,
             restartable,
@@ -205,10 +215,12 @@ fn install(b: &QueryBudget, ebv_semantics: crate::EbvSemantics, restartable: boo
     });
     let exceeded = EXCEEDED.with(|e| e.replace(None));
     let capacity_exceeded = CAPACITY_EXCEEDED.with(|e| e.replace(None));
+    let string_refused = STRING_REFUSED.replace(false);
     Guard {
         previous,
         exceeded,
         capacity_exceeded,
+        string_refused,
         _budget: std::marker::PhantomData,
         _not_send: std::marker::PhantomData,
     }
@@ -287,6 +299,11 @@ pub(crate) fn with_ordinary_plans<T>(f: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(ORDINARY_PLANS.with(|o| o.replace(true)));
     f()
+}
+
+#[inline]
+pub(crate) fn canonical_answers() -> bool {
+    cfg!(feature = "canonical-answers") && ACTIVE.with(|a| a.get().canonical_answers)
 }
 
 pub(super) fn ebv_semantics() -> crate::EbvSemantics {
@@ -425,22 +442,25 @@ pub(crate) fn remaining_timeout() -> Option<std::time::Duration> {
     })
 }
 
-/// A savepoint of the local-vocab byte accumulator + the sticky exhaustion flag,
-/// taken BEFORE a speculative interning burst — a streaming SERVICE block whose
-/// rows a SILENT error must discard. [`restore_bytes`] rewinds to it so the
-/// discarded interns leave the byte budget EXACTLY as if they never happened,
-/// keeping SILENT SERVICE behaviour-neutral with the pre-streaming
-/// collect-then-intern-on-success path (which charged nothing on a swallowed
-/// remote error). (sq-my8wd.4)
-#[cfg(any(feature = "service", feature = "service-local"))]
-#[derive(Clone, Copy)]
+/// A speculative fold or SILENT SERVICE block can discard its new terms.
+/// Saving the byte count and failure together preserves earlier charges.
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    feature = "service",
+    feature = "service-local"
+))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ByteSavepoint {
     extra_bytes: usize,
     exceeded: Option<BudgetExceeded>,
 }
 
-/// Capture the current byte accumulator + exhaustion flag. (sq-my8wd.4)
-#[cfg(any(feature = "service", feature = "service-local"))]
+/// Record the budget before the operator starts interning terms.
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    feature = "service",
+    feature = "service-local"
+))]
 #[inline]
 pub(crate) fn byte_savepoint() -> ByteSavepoint {
     ByteSavepoint {
@@ -449,18 +469,15 @@ pub(crate) fn byte_savepoint() -> ByteSavepoint {
     }
 }
 
-/// Rewind the byte accumulator + exhaustion flag to a [`ByteSavepoint`]. Only the
-/// bytes charged (and any max-bytes exhaustion tripped) SINCE the savepoint are
-/// undone; an exhaustion that fired for an independent reason before it is
-/// preserved. Sound because the interning burst it brackets is synchronous and
-/// single-threaded — the SERVICE sink is the only writer between the savepoint and
-/// here — so the pre-burst snapshot is exactly the current state minus this burst.
-/// A deadline that elapsed during the burst is not masked: the next `exhausted`
-/// re-derives it from the wall clock. (sq-my8wd.4)
-/// A synchronous nested with_budget may finish between capture
-/// and restore: it restores this frame verbatim first. Never apply a savepoint
-/// while a different budget frame is active.
-#[cfg(any(feature = "service", feature = "service-local"))]
+/// Restore only in the frame that took the savepoint, after all workers have joined.
+/// The caller must discard every term added in the meantime. Nested budget scopes
+/// restore their parent on exit, so only this operator's charges are undone.
+/// The next check still observes the original deadline and cancellation flag.
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    feature = "service",
+    feature = "service-local"
+))]
 #[inline]
 pub(crate) fn restore_bytes(sp: ByteSavepoint) {
     ACTIVE.with(|c| {
@@ -498,12 +515,22 @@ pub(crate) fn exhausted(rows: usize) -> bool {
         return true;
     }
     if let Some(cancel) = a.cancel {
+        #[cfg(test)]
+        let pulse = PULSE_ANY_POLL.get().then(worker_pulse).flatten();
+        #[cfg(test)]
+        if let Some(flag) = &pulse {
+            flag.store(true, Ordering::Relaxed);
+        }
         // SAFETY: `CancelPtr`'s nested-frame invariant keeps this pointer
         // owned by a live QueryBudget, also when restoring a parent frame.
         // Relaxed is sufficient because cancellation gates control flow only;
         // it never publishes or guards a shared query buffer. If that changes,
         // the load/store pair must become Acquire/Release.
         if unsafe { cancel.0.as_ref() }.load(Ordering::Relaxed) {
+            #[cfg(test)]
+            if let Some(flag) = pulse {
+                flag.store(false, Ordering::Relaxed);
+            }
             EXCEEDED.with(|e| e.set(Some(BudgetExceeded::Cancelled)));
             return true;
         }
@@ -522,6 +549,106 @@ pub(crate) fn check(rows: usize) -> Result<(), String> {
         return Err(format!("query budget exceeded ({why})"));
     }
     Ok(())
+}
+
+/// Rows that a loop handles between two looks at the limits.
+pub(super) const ROWS_PER_CHECK: usize = 256;
+
+thread_local! {
+    /// Rows handled on this thread since the last look.
+    static UNCHECKED_ROWS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts `n` rows of a loop whose output does not grow with its input, and is `true` once the
+/// query must stop. It looks at the limits every [`ROWS_PER_CHECK`] rows, whichever loop on this
+/// thread handled them, so the cost follows the number of rows and not what each row costs.
+///
+/// The caller may drop its result when this is `true`: the cause is recorded, and the next
+/// [`check`] (or `WorkerState::finish`) returns it.
+#[inline]
+pub(crate) fn stop_after(n: usize) -> bool {
+    let rows = UNCHECKED_ROWS.get() + n;
+    if rows < ROWS_PER_CHECK {
+        UNCHECKED_ROWS.set(rows);
+        return false;
+    }
+    stop_now()
+}
+
+#[cold]
+#[inline(never)]
+fn stop_now() -> bool {
+    let stop = exhausted(0);
+    // Once stopped, every later row looks again, and stops too.
+    UNCHECKED_ROWS.set(if stop { ROWS_PER_CHECK } else { 0 });
+    stop
+}
+
+/// [`stop_after`] for one row, with the error of [`check`].
+#[inline]
+pub(crate) fn check_row() -> Result<(), String> {
+    if stop_after(1) { check(0) } else { Ok(()) }
+}
+
+/// [`check_row`] for a row that counts as `n`.
+#[inline]
+pub(crate) fn check_rows(n: usize) -> Result<(), String> {
+    if stop_after(n) { check(0) } else { Ok(()) }
+}
+
+/// Text that takes as long to read as a cheap row.
+const TEXT_PER_ROW: usize = 4 << 10;
+
+/// [`stop_after`] for one row's text of `bytes` bytes, wherever it is read or built: a few long
+/// strings can take longer than many rows. Short text costs one comparison and is not counted.
+#[inline]
+pub(super) fn stop_after_text(bytes: usize) -> bool {
+    bytes >= TEXT_PER_ROW && stop_after(bytes / TEXT_PER_ROW)
+}
+
+/// [`stop_after_text`] with the error of [`check`].
+#[inline]
+pub(super) fn check_text(bytes: usize) -> Result<(), String> {
+    if stop_after_text(bytes) { check(0) } else { Ok(()) }
+}
+
+/// The number of rows that one row counts as when each has `parts` cells, or an expression of so
+/// many nodes: a long query makes each row cost more.
+pub(super) fn rows_for(parts: usize) -> usize {
+    1 + parts / 32
+}
+
+/// [`rows_for`] the nodes of `expressions`, which are evaluated for each row.
+pub(super) fn rows_for_expressions<'a>(expressions: impl IntoIterator<Item = &'a spargebra::algebra::Expression>) -> usize {
+    struct Nodes(usize);
+    impl crate::algebra_walk::Visitor for Nodes {
+        fn expression(&mut self, _: &spargebra::algebra::Expression) -> bool {
+            self.0 += 1;
+            true
+        }
+    }
+    let mut nodes = Nodes(0);
+    for e in expressions {
+        crate::algebra_walk::all_expr(e, &mut nodes);
+    }
+    rows_for(nodes.0)
+}
+
+/// Counts an item of a graph result or its text against the row and byte limits: `rows` items so
+/// far, and the bytes that this one adds. It does not look at the clock.
+#[inline]
+pub(crate) fn charge_output(rows: usize, bytes: impl FnOnce() -> usize) -> Result<(), String> {
+    let limits = ACTIVE.with(Cell::get);
+    if !limits.working_set_limited() {
+        return Ok(());
+    }
+    if limits.max_bytes != usize::MAX {
+        add_bytes(bytes());
+    }
+    if rows > limits.max_rows {
+        EXCEEDED.with(|e| e.set(e.get().or(Some(BudgetExceeded::Rows))));
+    }
+    if failure().is_some() { check(0) } else { Ok(()) }
 }
 
 /// A planner estimate must not trip the sticky budget before a scan runs.
@@ -555,11 +682,36 @@ pub(super) fn check_with_width(rows: usize, width_in_ids: usize) -> Result<(), S
     check(rows)
 }
 
+/// Prices every row count that `kernel` checks at the width of its output. The kernel must not
+/// evaluate expressions: a nested pattern would then count its own rows at this width.
+#[inline]
+pub(super) fn with_width<T>(width_in_ids: usize, kernel: impl FnOnce() -> T) -> T {
+    let previous = set_width(width_in_ids);
+    let result = kernel();
+    restore_width(previous);
+    result
+}
+
 // Read before Guard restores the parent frame. Only actual emitters
 // set these enums; arbitrary callback/evaluation error strings cannot do so.
 pub(crate) fn failure() -> Option<QueryFailure> {
     CAPACITY_EXCEEDED.with(Cell::get).map(QueryFailure::Capacity)
         .or_else(|| EXCEEDED.with(Cell::get).map(QueryFailure::Budget))
+        .or_else(|| STRING_REFUSED.get().then_some(QueryFailure::Budget(BudgetExceeded::Bytes)))
+}
+
+/// The explicit byte budget, which replaces the default bounds on computed strings.
+pub(in crate::exec) fn max_bytes() -> Option<usize> {
+    let max = ACTIVE.with(|a| a.get().max_bytes);
+    (max != usize::MAX).then_some(max)
+}
+
+/// Records that a computed string was refused for its size and returns the whole-query
+/// error, the same one an exceeded `max_bytes` raises.
+#[cold]
+pub(in crate::exec) fn refuse_string() -> String {
+    STRING_REFUSED.set(true);
+    QueryFailure::Budget(BudgetExceeded::Bytes).to_string()
 }
 
 /// Applies a [`snapshot`] on a worker thread until the guard drops, so that what the worker
@@ -574,6 +726,7 @@ pub(in crate::exec) fn worker_install(limits: &Limits, charged: usize) -> Guard<
         previous: ACTIVE.with(|a| a.replace(Limits { extra_bytes, ..*limits })),
         exceeded: EXCEEDED.with(Cell::take),
         capacity_exceeded: CAPACITY_EXCEEDED.with(Cell::take),
+        string_refused: STRING_REFUSED.take(),
         _budget: std::marker::PhantomData,
         _not_send: std::marker::PhantomData,
     }
@@ -600,6 +753,8 @@ pub(in crate::exec) fn record_worker_replan() {
 #[cfg(feature = "parallel")]
 pub(in crate::exec) fn worker_failed(failure: QueryFailure) -> String {
     match failure {
+        // Only the bounds on computed strings apply without a budget.
+        QueryFailure::Budget(_) if !ACTIVE.with(|a| a.get().on) => return refuse_string(),
         QueryFailure::Budget(cause) => record_worker_failure(cause),
         QueryFailure::Capacity(reason) => CAPACITY_EXCEEDED.with(|e| e.set(Some(reason))),
         QueryFailure::Evaluation(message) => return message,
@@ -634,6 +789,8 @@ pub(super) fn failed_worker_rows<T>(cause: BudgetExceeded) -> Vec<T> {
 #[cfg(test)]
 thread_local! {
     static WORKER_PULSE: Cell<Option<(usize, std::sync::Arc<AtomicBool>)>> = const { Cell::new(None) };
+    /// Count the polls of [`exhausted`] as well.
+    static PULSE_ANY_POLL: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -655,6 +812,17 @@ pub(super) fn with_worker_pulse(after: usize, run: impl FnOnce(&mut QueryBudget)
     assert!(WORKER_PULSE.take().is_none(), "no worker polled");
     assert!(!flag.load(Ordering::Relaxed));
     assert_eq!(failure(), None);
+}
+
+/// Cancel in any one poll, of a worker or of the caller. Returns whether there were that many.
+#[cfg(all(test, feature = "parallel"))]
+pub(crate) fn with_poll_pulse(after: usize, run: impl FnOnce(&mut QueryBudget)) -> bool {
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    WORKER_PULSE.set(Some((after, flag.clone())));
+    PULSE_ANY_POLL.set(true);
+    run(&mut QueryBudget::cancelled_by(flag.clone()));
+    PULSE_ANY_POLL.set(false);
+    WORKER_PULSE.take().is_none()
 }
 
 #[cfg(all(test, feature = "parallel"))]
@@ -721,28 +889,65 @@ mod worker_cancel_tests {
     }
 
     #[test]
-    fn hash_probe_checks_all_emitted_rows_before_a_later_interrupt() {
+    fn hash_probe_folds_share_one_row_count() {
         use BudgetExceeded::{Bytes, Cancelled, Rows};
 
-        // One worker splits this probe in two. Each match emits one row.
-        // Capped folds stop polling the flag, so the next poll is in fold two.
+        // One worker splits this probe in two. Each match emits one row, and
+        // neither half passes the last three caps alone.
         let half = PAR_THRESHOLD / 2;
-        for (max_rows, cells, after, want) in [
-            (64, PAR_THRESHOLD, 65, Rows),
-            (PAR_THRESHOLD, 64, 65, Bytes),
-            (half + 1, half, half + 2, Rows),
-            (half + 2, half + 2, half + 2, Cancelled),
-        ] {
-            pulse(after, |budget| {
-                budget.max_rows = Some(max_rows);
-                budget.max_bytes = Some(cells * BYTES_PER_ID);
-                with_budget(budget, || {
-                    let joined = hash_join(rows(1), rows(PAR_THRESHOLD));
-                    assert_eq!(failure(), Some(QueryFailure::Budget(want)));
-                    assert!(joined.rows.is_empty());
+        let join = |want| {
+            let joined = hash_join(rows(1), rows(PAR_THRESHOLD));
+            assert_eq!(failure(), Some(QueryFailure::Budget(want)));
+            assert!(joined.rows.is_empty());
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        pool.install(|| {
+            for (max_rows, cells, want) in [
+                (64, PAR_THRESHOLD, Rows),
+                (PAR_THRESHOLD, 64, Bytes),
+                (half + 2, half + 1, Bytes),
+                (half + 1, half + 1, Rows),
+            ] {
+                let budget = QueryBudget {
+                    max_rows: Some(max_rows),
+                    max_bytes: Some(cells * BYTES_PER_ID),
+                    ..QueryBudget::unlimited()
+                };
+                with_budget(&budget, || join(want));
+            }
+        });
+        // An interrupt in the second fold is not hidden by rows below the cap.
+        pulse(half + 2, |budget| {
+            budget.max_rows = Some(PAR_THRESHOLD);
+            with_budget(budget, || join(Cancelled));
+        });
+    }
+
+    #[test]
+    fn a_skewed_hash_probe_stops_at_the_cap_whatever_the_folds() {
+        // 100 build rows and 2,000 probe rows share a key: 200,000 pairs in
+        // a probe that Rayon cuts into many folds.
+        let mut build = rows(200);
+        build.rows[100..].iter_mut().enumerate().for_each(|(i, r)| r[0] = i as u32 + 10);
+        let mut probe = rows(PAR_THRESHOLD);
+        probe.rows[2_000..].iter_mut().for_each(|r| r[0] = 5);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        pool.install(|| {
+            let full = hash_join(rows_of(&build), rows_of(&probe)).rows.len();
+            assert_eq!(full, 200_000);
+            for (cap, fits) in [(200_000, true), (199_999, false), (20_000, false)] {
+                let budget = QueryBudget { max_rows: Some(cap), ..QueryBudget::unlimited() };
+                with_budget(&budget, || {
+                    let joined = hash_join(rows_of(&build), rows_of(&probe));
+                    assert_eq!(failure().is_none(), fits, "{cap}");
+                    assert_eq!(joined.rows.len(), if fits { full } else { 0 });
                 });
-            });
-        }
+            }
+        });
+    }
+
+    fn rows_of(b: &Bindings) -> Bindings {
+        Bindings::unsorted(b.vars.clone(), b.rows.clone())
     }
 
     #[test]
@@ -757,15 +962,17 @@ mod worker_cancel_tests {
             "SELECT ?x WHERE { <urn:s> <urn:p> ?x }",
             "SELECT ?x WHERE { <urn:s> <urn:p> ?x } ORDER BY ?x",
         ] {
-            pulse(0, |budget| {
-                assert_eq!(
-                    crate::query_json_with_budget(&g, q, budget)
-                        .err()
-                        .as_deref(),
-                    Some("query budget exceeded (cancelled)"),
-                    "{q}"
-                );
-            });
+            // The pool has four chunks, so the later poll is inside one.
+            for after in [0, 10] {
+                pulse(after, |budget| {
+                    let json = crate::query_json_with_budget(&g, q, budget).map(|json| json.len());
+                    assert_eq!(json.unwrap_err(), "query budget exceeded (cancelled)", "{q}");
+                });
+                pulse(after, |budget| {
+                    let rows = crate::query_with_budget(&g, q, budget).map(|result| result.rows.len());
+                    assert_eq!(rows.unwrap_err(), "query budget exceeded (cancelled)", "{q}");
+                });
+            }
         }
     }
 }
@@ -847,6 +1054,12 @@ pub(in crate::exec) fn working_set_limited() -> bool {
     })
 }
 
+/// These modes need both RDF operands, including their datatype and lexical form.
+#[inline]
+pub(super) fn full_comparison() -> bool {
+    ACTIVE.with(|a| a.get().full_comparison)
+}
+
 /// Repeating a SERVICE request or a caller's callback can have observable
 /// effects. Check the executed algebra once, including nested expressions.
 pub(crate) fn repeatable(b: &QueryBudget, query: &spargebra::Query) -> bool {
@@ -905,7 +1118,7 @@ pub(crate) fn repeatable_pattern(b: &QueryBudget, pattern: &spargebra::algebra::
 
 /// Avoid opening index ranges for a plan that cannot be used.
 /// This read leaves the choice of plan to the executor.
-#[cfg(any(feature = "dp-planner", feature = "value-join"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "dp-planner", feature = "value-join"))]
 pub(super) fn ordinary_plan_required() -> bool {
     ACTIVE.with(|a| {
         let limits = a.get();
@@ -937,11 +1150,65 @@ pub(in crate::exec) fn keep_ordinary_plan() -> bool {
             return false;
         }
         if limits.restartable && !limits.replanned {
+            // The ordinary plan has already failed. Do not repeat it.
+            if failure().is_some() {
+                return true;
+            }
             limits.replanned = true;
             a.set(limits);
         }
         !limits.restartable
     })
+}
+
+/// A computed sort or fold can retry on the same input. Restarting the whole query for
+/// its scratch space could lose an earlier index scan that was needed to meet the cap.
+/// The caller must leave the rows untouched on decline and discard any speculative terms.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn with_computed_scratch<T>(
+    computed: bool,
+    attempt: impl FnOnce() -> Result<Option<T>, String>,
+) -> Result<Option<T>, String> {
+    if !computed || !working_set_limited() {
+        return attempt();
+    }
+    check(0)?;
+    let previous = replanned();
+    if keep_ordinary_plan() {
+        return Ok(None);
+    }
+    let mark = byte_savepoint();
+    let refused = STRING_REFUSED.get();
+    let result = attempt();
+    // Later operators see the same plan choices and successful interns as on the ordinary path.
+    ACTIVE.with(|a| {
+        a.set(Limits {
+            replanned: previous,
+            ..a.get()
+        })
+    });
+    if matches!(
+        failure(),
+        Some(QueryFailure::Budget(
+            BudgetExceeded::Rows | BudgetExceeded::Bytes
+        ))
+    ) {
+        #[cfg(test)]
+        COMPUTED_FALLBACK.set(match failure() {
+            Some(QueryFailure::Budget(why)) => Some(why),
+            _ => None,
+        });
+        restore_bytes(mark);
+        STRING_REFUSED.set(refused);
+        check(0)?;
+        return Ok(None);
+    }
+    result
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    pub(super) static COMPUTED_FALLBACK: Cell<Option<BudgetExceeded>> = const { Cell::new(None) };
 }
 
 /// Charge an intermediate result as soon as it is complete, at its own width.
@@ -955,14 +1222,7 @@ pub(in crate::exec) fn charge_intermediate(rows: usize, width_in_ids: usize) {
 }
 
 /// Check a proposed lookup table before a probe commits to using it.
-#[cfg(any(
-    test,
-    feature = "value-join",
-    all(
-        not(target_arch = "wasm32"),
-        any(not(feature = "vectorized"), feature = "parallel")
-    )
-))]
+#[cfg(any(test, feature = "value-join", not(target_arch = "wasm32")))]
 #[inline]
 pub(super) fn scratch_fits(bytes: usize) -> bool {
     let limits = ACTIVE.with(Cell::get);
@@ -973,14 +1233,7 @@ pub(super) fn scratch_fits(bytes: usize) -> bool {
 /// does not build. It holds no rows, so it only counts towards the byte cap.
 /// The bitmaps in `compose` and `next_keys` are covered by their input
 /// charge, since each uses at most one row's size per input row.
-#[cfg(any(
-    test,
-    feature = "value-join",
-    all(
-        not(target_arch = "wasm32"),
-        any(not(feature = "vectorized"), feature = "parallel")
-    )
-))]
+#[cfg(any(test, feature = "value-join", not(target_arch = "wasm32")))]
 #[inline]
 pub(in crate::exec) fn charge_scratch(bytes: usize) {
     if replanned() && !scratch_fits(bytes) {
@@ -1064,6 +1317,23 @@ mod nested_budget_tests {
         with_budget(&parent, || assert!(check(0).is_ok()));
     }
 
+    #[test]
+    fn check_row_looks_at_the_limits_once_in_a_while_and_then_keeps_failing() {
+        let cancelled = QueryBudget {
+            cancel: Some(Arc::new(AtomicBool::new(true))),
+            ..QueryBudget::unlimited()
+        };
+        with_budget(&cancelled, || {
+            let first = (0..ROWS_PER_CHECK).position(|_| check_row().is_err());
+            assert!(first.is_some());
+            assert_eq!(check_row(), check(0));
+            assert_eq!(check_rows(0), check(0));
+        });
+        with_budget(&QueryBudget::unlimited(), || {
+            assert!((0..2 * ROWS_PER_CHECK).all(|_| check_row().is_ok()));
+        });
+    }
+
     #[cfg(any(feature = "service", feature = "service-local"))]
     #[test]
     fn service_byte_rollback_cannot_refund_evaluation_capacity() {
@@ -1138,6 +1408,16 @@ mod nested_budget_tests {
             assert!(result.is_err());
             assert_eq!((runs, EXCEEDED.with(Cell::get)), (1, None), "{failure:?}");
         }
+        // Nor does a plan that is chosen after the ordinary one has failed.
+        let mut runs = 0;
+        let result = with_query_budget(&rows(1), crate::EbvSemantics::Rec2013, true, || {
+            runs += 1;
+            assert!(check(2).is_err());
+            assert!(keep_ordinary_plan());
+            check(0)
+        });
+        assert!(result.is_err());
+        assert_eq!(runs, 1);
         // Updates and nested queries cannot start over.
         with_budget(&rows(1), || assert!(keep_ordinary_plan()));
         with_budget(&QueryBudget::unlimited(), || assert!(!keep_ordinary_plan()));

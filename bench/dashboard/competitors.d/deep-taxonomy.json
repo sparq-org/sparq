@@ -1,0 +1,44 @@
+{
+  "suite": "deep-taxonomy",
+  "references": [
+    {
+      "suite": "Deep Taxonomy",
+      "engine": "eye",
+      "version": "v11.24.4 (2026-05-12), SWI-Prolog 10.0.2",
+      "env": "Apple M1 (fanless), macOS 25.4.0, idle",
+      "scale": "dt1k — 1000-deep :sc chain",
+      "metric": "forward closure (parse → fixpoint → serialize), wall-clock",
+      "value": 4.19,
+      "unit": "s",
+      "regime": "least-contended run; same pipeline as `sparq-cli reason … n3`",
+      "source": "bench/inference/eye-comparison.md (idle-machine table)",
+      "caveat": "REASONING-CLOSURE task on an M1 — different task/machine/unit from any dashboard metric. Reference only."
+    },
+    {
+      "suite": "Deep Taxonomy",
+      "engine": "eye",
+      "version": "v11.24.4 (2026-05-12), SWI-Prolog 10.0.2",
+      "env": "Apple M1 (fanless), macOS 25.4.0, idle",
+      "scale": "dt10k — 10000-deep :sc chain",
+      "metric": "forward closure, wall-clock",
+      "value": 377.9,
+      "unit": "s",
+      "regime": "single run",
+      "source": "bench/inference/eye-comparison.md (idle-machine table)",
+      "caveat": "Reasoning closure on an M1; different task/machine/unit. Reference only."
+    },
+    {
+      "suite": "Deep Taxonomy",
+      "engine": "eye",
+      "version": "v11.24.4 (2026-05-12), SWI-Prolog 10.0.2",
+      "env": "Apple M1 (fanless), macOS 25.4.0, idle",
+      "scale": "dt100k — 100000-deep :sc chain",
+      "metric": "forward closure, wall-clock",
+      "value": null,
+      "unit": "s",
+      "regime": "not run (extrapolated ≈9h at EYE’s observed ≈N^1.95 DT scaling)",
+      "source": "bench/inference/eye-comparison.md",
+      "caveat": "n/a (not gathered) — EYE was not run at dt100k. NOT fabricated."
+    }
+  ]
+}

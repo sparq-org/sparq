@@ -1,4 +1,4 @@
-//! [OPUS-4.8] sq-7d3dj.5 (epic sq-7d3dj) — CANONICAL loopback HTTP-throughput harness for
+//! sq-7d3dj.5 (epic sq-7d3dj) — CANONICAL loopback HTTP-throughput harness for
 //! `sparq-server`.
 //!
 //! 🤖 SPARQ agent. Roadmap item 5 of `research/optimization-audit-2026-07.md`: the HTTP
@@ -37,13 +37,16 @@
 //! `scripts/serve-throughput-bench.sh`. `--json <path>` writes a strictly-additive,
 //! dependency-free results document (STDOUT is byte-for-byte unchanged with or without it).
 
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Barrier, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod corpus;
+
+use corpus::build_corpus;
 use sparq_core::Graph;
 use sparq_server::{router, serve, AppState};
 
@@ -147,38 +150,6 @@ fn large_select() -> String {
     "SELECT ?s ?p ?o WHERE { ?s ?p ?o }".to_string()
 }
 
-/// A small, deterministic synthetic corpus: `entities` subjects, four triples each
-/// (`rdf:type`, a name literal, an integer age, a `knows` edge to the next subject). So a
-/// bound-subject point query returns exactly four rows and the full scan returns every
-/// triple. `triples` is rounded down to a whole number of subjects.
-fn build_corpus(triples: usize) -> (Graph, usize) {
-    let entities = (triples / 4).max(1);
-    let mut nt = String::with_capacity(entities * 200);
-    for i in 0..entities {
-        let s = format!("http://sparq.example/s{}", i);
-        nt.push_str(&format!(
-            "<{}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://sparq.example/Person> .\n",
-            s
-        ));
-        nt.push_str(&format!(
-            "<{}> <http://xmlns.com/foaf/0.1/name> \"Person {}\" .\n",
-            s, i
-        ));
-        nt.push_str(&format!(
-            "<{}> <http://sparq.example/age> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
-            s,
-            20 + (i % 60)
-        ));
-        nt.push_str(&format!(
-            "<{}> <http://sparq.example/knows> <http://sparq.example/s{}> .\n",
-            s,
-            (i + 1) % entities
-        ));
-    }
-    let graph = Graph::load_str(&nt, "ntriples").expect("load synthetic corpus");
-    (graph, entities * 4)
-}
-
 // --------------------------------------------------------------------------- //
 // In-process loopback server (mirrors crates/sparq-conformance/src/service_loopback.rs):
 // a REAL sparq_server::serve endpoint on 127.0.0.1:0, torn down cleanly on drop.
@@ -224,7 +195,7 @@ impl LoopbackServer {
             })
             .expect("spawn loopback server thread");
         // recv_timeout (not recv) so a server thread that panics before binding fails the
-        // harness fast + deterministically instead of hanging forever. [OPUS-4.8]
+        // harness fast + deterministically instead of hanging forever.
         let addr = addr_rx
             .recv_timeout(Duration::from_secs(30))
             .expect("loopback reported bound address");
@@ -242,16 +213,19 @@ impl Drop for LoopbackServer {
             let _ = tx.send(());
         }
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            if let Err(panic) = handle.join() {
+                // Preserve the server panic without aborting during another unwind.
+                if !std::thread::panicking() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
         }
     }
 }
 
 // --------------------------------------------------------------------------- //
 // Dependency-free keep-alive HTTP/1.1 client (adapted from bench/serve/src/bin/loadgen.rs).
-// sparq-server always sets Content-Length (even on the streamed JSON path — see
-// http.rs::chunked_response), so a Content-Length reader frames every response and keeps
-// the keep-alive connection aligned.
+// Drain streamed SELECT replies before sending the next request on this connection.
 // --------------------------------------------------------------------------- //
 
 fn request_bytes(addr: &SocketAddr, query: &str) -> Vec<u8> {
@@ -272,52 +246,97 @@ fn request_bytes(addr: &SocketAddr, query: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Writes one request and reads exactly one response (Content-Length framed). Returns the
-/// HTTP status and time-to-first-byte in microseconds, or `None` on a socket error (the
-/// caller reconnects). TTFB is measured from request write to first read from socket.
-fn do_request(conn: &mut TcpStream, req: &[u8]) -> Option<(u16, u64)> {
-    conn.write_all(req).ok()?;
-    let ttfb_start = Instant::now();
-    let mut buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 16384];
-    let mut ttfb_us = 0u64;
-    let header_end = loop {
-        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
-            break pos + 4;
-        }
-        let n = conn.read(&mut tmp).ok()?;
-        if n == 0 {
-            return None;
-        }
-        // Record TTFB on first successful read [OPUS-4.8]
-        if ttfb_us == 0 {
-            ttfb_us = ttfb_start.elapsed().as_micros() as u64;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    };
-    let headers = std::str::from_utf8(&buf[..header_end]).ok()?;
-    let status: u16 = headers.split_whitespace().nth(1)?.parse().ok()?;
-    let clen: usize = headers
-        .lines()
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.eq_ignore_ascii_case("content-length")
-                .then(|| v.trim().parse().ok())?
-        })
-        .unwrap_or(0);
-    let mut have = buf.len() - header_end;
-    while have < clen {
-        let n = conn.read(&mut tmp).ok()?;
-        if n == 0 {
-            return None;
-        }
-        have += n;
-    }
-    Some((status, ttfb_us))
+// Keep read-ahead and the line buffer for the lifetime of the socket.
+struct Connection {
+    socket: BufReader<TcpStream>,
+    line: Vec<u8>,
 }
 
-fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
+impl Connection {
+    fn connect(addr: SocketAddr) -> io::Result<Self> {
+        let socket = TcpStream::connect(addr)?;
+        socket.set_nodelay(true).ok();
+        Ok(Self {
+            socket: BufReader::with_capacity(16 * 1024, socket),
+            line: Vec::with_capacity(4096),
+        })
+    }
+
+    /// Measure TTFB at the first read, even when the status line spans reads.
+    fn do_request(&mut self, req: &[u8]) -> Option<(u16, u64)> {
+        self.socket.get_mut().write_all(req).ok()?;
+        let start = Instant::now();
+        if self.socket.fill_buf().ok()?.is_empty() {
+            return None;
+        }
+        let ttfb_us = start.elapsed().as_micros() as u64;
+        let status = read_response(&mut self.socket, &mut self.line)?;
+        Some((status, ttfb_us))
+    }
+}
+
+// read_until advances past each fragment once, even for a split CRLF.
+fn read_crlf<'a>(reader: &mut impl BufRead, line: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+    line.clear();
+    reader.read_until(b'\n', line).ok()?;
+    line.strip_suffix(b"\r\n")
+}
+
+fn read_response(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Option<u16> {
+    let status = read_crlf(reader, line)?.split(|&b| b == b' ').nth(1)?;
+    let status = std::str::from_utf8(status).ok()?.parse().ok()?;
+    let mut chunked = false;
+    let mut length = None;
+    loop {
+        let header = read_crlf(reader, line)?;
+        if header.is_empty() {
+            break;
+        }
+        let colon = header.iter().position(|&b| b == b':')?;
+        let name = &header[..colon];
+        let value = header[colon + 1..].trim_ascii();
+        if name.eq_ignore_ascii_case(b"content-length") {
+            length = Some(std::str::from_utf8(value).ok()?.parse().ok()?);
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            chunked = value.eq_ignore_ascii_case(b"chunked");
+        }
+    }
+    if chunked {
+        drain_chunked(reader, line)?;
+    } else {
+        drain_bytes(reader, length?)?;
+    }
+    Some(status)
+}
+
+// Consume only this response's bytes, without copying the body into a second buffer.
+fn drain_bytes(reader: &mut impl BufRead, mut remaining: usize) -> Option<()> {
+    while remaining > 0 {
+        let n = reader.fill_buf().ok()?.len().min(remaining);
+        if n == 0 {
+            return None;
+        }
+        reader.consume(n);
+        remaining -= n;
+    }
+    Some(())
+}
+
+fn drain_chunked(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Option<()> {
+    loop {
+        let size = read_crlf(reader, line)?.split(|&b| b == b';').next()?;
+        let size = usize::from_str_radix(std::str::from_utf8(size).ok()?, 16).ok()?;
+        if size == 0 {
+            while !read_crlf(reader, line)?.is_empty() {}
+            return Some(());
+        }
+        drain_bytes(reader, size)?;
+        let mut end = [0; 2];
+        reader.read_exact(&mut end).ok()?;
+        if end != *b"\r\n" {
+            return None;
+        }
+    }
 }
 
 // --------------------------------------------------------------------------- //
@@ -339,32 +358,57 @@ struct Sample {
     p99_ttfb_ms: f64,
 }
 
+// All participants use the same instant, whichever thread leaves the barrier first.
+struct CellStart {
+    ready: Barrier,
+    clock: OnceLock<Instant>,
+}
+
+impl CellStart {
+    fn new(conns: usize) -> Self {
+        Self {
+            ready: Barrier::new(conns + 1),
+            clock: OnceLock::new(),
+        }
+    }
+
+    fn connect(&self, addr: SocketAddr) -> (Connection, Instant) {
+        let conn = Connection::connect(addr);
+        // Report a failed connect only after releasing the other participants.
+        let start = self.wait();
+        (conn.expect("client connect"), start)
+    }
+
+    fn wait(&self) -> Instant {
+        self.ready.wait();
+        *self.clock.get_or_init(Instant::now)
+    }
+}
+
 /// Drive `query` closed-loop from `conns` keep-alive connections for `duration`, collecting
 /// per-request latencies and TTFB. Closed-loop: each connection fires back-to-back, so this
 /// measures the server's saturation throughput at that concurrency (latency is interpreted
 /// relative to the level — the classic closed-loop caveat).
 fn run_cell(addr: SocketAddr, query: &str, conns: usize, duration: Duration) -> Sample {
     let req = Arc::new(request_bytes(&addr, query));
-    // Anchor the deadline AND the elapsed timer to one `start` instant so req/s and latency
-    // aren't skewed by requests completed during worker spawn-up. [OPUS-4.8]
-    let start = Instant::now();
-    let deadline = start + duration;
+    let start = Arc::new(CellStart::new(conns));
     let errors = Arc::new(AtomicU64::new(0));
     let non200 = Arc::new(AtomicU64::new(0));
 
     let workers: Vec<_> = (0..conns)
         .map(|_| {
             let req = req.clone();
+            let start = start.clone();
             let errors = errors.clone();
             let non200 = non200.clone();
             std::thread::spawn(move || {
                 let mut lat: Vec<u64> = Vec::with_capacity(1 << 16);
                 let mut ttfb: Vec<u64> = Vec::with_capacity(1 << 16);
-                let mut conn = TcpStream::connect(addr).expect("client connect");
-                conn.set_nodelay(true).ok();
+                let (mut conn, start) = start.connect(addr);
+                let deadline = start + duration;
                 while Instant::now() < deadline {
                     let t = Instant::now();
-                    match do_request(&mut conn, &req) {
+                    match conn.do_request(&req) {
                         Some((status, ttfb_us)) => {
                             lat.push(t.elapsed().as_micros() as u64);
                             ttfb.push(ttfb_us);
@@ -374,29 +418,29 @@ fn run_cell(addr: SocketAddr, query: &str, conns: usize, duration: Duration) -> 
                         }
                         None => {
                             errors.fetch_add(1, Ordering::Relaxed);
-                            match TcpStream::connect(addr) {
-                                Ok(c) => {
-                                    conn = c;
-                                    conn.set_nodelay(true).ok();
-                                }
+                            match Connection::connect(addr) {
+                                Ok(c) => conn = c,
                                 Err(_) => break,
                             }
                         }
                     }
                 }
-                (lat, ttfb)
+                (lat, ttfb, Instant::now())
             })
         })
         .collect();
 
+    let start = start.wait();
+    let mut end = start;
     let mut all: Vec<u64> = Vec::new();
     let mut all_ttfb: Vec<u64> = Vec::new();
     for w in workers {
-        let (lat, ttfb) = w.join().expect("client worker join");
+        let (lat, ttfb, finished) = w.join().expect("client worker join");
+        end = end.max(finished);
         all.extend(lat);
         all_ttfb.extend(ttfb);
     }
-    let elapsed_s = start.elapsed().as_secs_f64().max(1e-9);
+    let elapsed_s = end.duration_since(start).as_secs_f64().max(1e-9);
     all.sort_unstable();
     all_ttfb.sort_unstable();
     Sample {
@@ -418,7 +462,7 @@ fn run_cell(addr: SocketAddr, query: &str, conns: usize, duration: Duration) -> 
 /// NEAREST-RANK definition: the value at 1-based ordinal rank `⌈p·N⌉` (clamped to
 /// `[1, N]`), i.e. index `⌈p·N⌉ − 1`. So `p=0` is the min, `p=1` the max, and for a
 /// 4-sample slice `p=0.5` is the 2nd sample (not the 3rd, as a `⌊p·N⌋` index would give).
-/// Empty slice => 0.0. [OPUS-4.8]
+/// Empty slice => 0.0.
 fn percentile_ms(sorted_us: &[u64], p: f64) -> f64 {
     if sorted_us.is_empty() {
         return 0.0;
@@ -520,7 +564,7 @@ fn write_json(
     }
     s.push_str("  ]\n}\n");
     std::fs::write(path, s).unwrap_or_else(|e| panic!("write --json {}: {}", path, e));
-    // stderr, not stdout, so the promised "STDOUT byte-for-byte unchanged" holds. [OPUS-4.8]
+    // stderr, not stdout, so the promised "STDOUT byte-for-byte unchanged" holds.
     eprintln!("# wrote {}", path);
 }
 
@@ -576,6 +620,87 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_body_must_end_before_reuse() {
+        let mut body = &b"1\r\nx\r\na\r\n0123456789\r\n0\r\nTrailer: value\r\n\r\nnext"[..];
+        let mut line = Vec::new();
+        assert_eq!(drain_chunked(&mut body, &mut line), Some(()));
+        assert_eq!(body, b"next");
+        for broken in ["0\r\n", "2\r\nx", "1\r\nx!!0\r\n\r\n", "xyz\r\n"] {
+            assert_eq!(drain_chunked(&mut broken.as_bytes(), &mut line), None);
+        }
+    }
+
+    #[test]
+    fn split_headers_and_trailers_leave_the_next_response_intact() {
+        let mut replies = b"HTTP/1.1 200 OK\r\nX-Long: ".to_vec();
+        replies.extend([0xff; 8192]); // Opaque header bytes, larger than the initial line buffer.
+        replies.extend_from_slice(
+            b"\r\ncOnTeNt-LeNgTh: 4\r\n\r\nbody\
+              HTTP/1.1 503 Busy\r\nTransfer-Encoding: ChUnKeD\r\n\r\n\
+              3;ext=yes\r\nabc\r\n0\r\nX-Trailer: ok\r\n\r\n\
+              HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        );
+        for capacity in [1, 7, replies.len()] {
+            let mut reader = BufReader::with_capacity(capacity, &replies[..]);
+            let mut line = Vec::new();
+            assert_eq!(read_response(&mut reader, &mut line), Some(200));
+            let storage = line.as_ptr();
+            assert_eq!(read_response(&mut reader, &mut line), Some(503));
+            assert_eq!(read_response(&mut reader, &mut line), Some(200));
+            assert_eq!(line.as_ptr(), storage);
+            assert!(reader.fill_buf().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn incomplete_responses_cannot_be_reused() {
+        for broken in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx",
+            "HTTP/1.1 200 OK\r\nContent-Length: bad\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
+        ] {
+            assert_eq!(read_response(&mut broken.as_bytes(), &mut Vec::new()), None);
+        }
+    }
+
+    #[test]
+    fn workers_connect_before_the_shared_clock_starts() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let start = CellStart::new(2);
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            scope.spawn(move || {
+                let _a = listener.accept().unwrap();
+                let _b = listener.accept().unwrap();
+                tx.send(()).unwrap();
+            });
+            let a = scope.spawn(|| start.connect(addr).1);
+            let b = scope.spawn(|| start.connect(addr).1);
+            // Always release the barrier, including on an ordering regression.
+            let connected = rx.recv_timeout(Duration::from_secs(5));
+            let before_release = Instant::now();
+            let common = start.wait();
+            connected.expect("both sockets must be open before release");
+            assert!(common >= before_release);
+            assert_eq!(a.join().unwrap(), common);
+            assert_eq!(b.join().unwrap(), common);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "server panic sentinel")]
+    fn dropping_the_server_resumes_its_thread_panic() {
+        drop(LoopbackServer {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            shutdown: None,
+            handle: Some(std::thread::spawn(|| panic!("server panic sentinel"))),
+        });
+    }
 
     #[test]
     fn corpus_shape_is_four_triples_per_subject() {

@@ -260,7 +260,7 @@ def _map_safe_match(path: str, map_entries: list[dict]) -> bool:
     at call time.) This is the CLASS layer reading the same map the closure layer
     already reads, so the two share one notion of "inert". It is FIRST-MATCH-WINS via
     `apply_ownership_map`, so an earlier `crates = [...]` entry wins and returns False
-    — e.g. `site/src/lib/zk-prover.ts` (attributed to sparq-zk-compose by sq-1s2.4)
+    — e.g. `site/src/data/zk-age-operand-enc.generated.json` (sparq-zk-compose reads it)
     stays engine while the rest of `site/**` is inert.
 
     FAIL-CLOSED on every uncertainty (design §2 — absence of proof means run):
@@ -389,13 +389,24 @@ _LANE_SEEDS: dict[str, list[str]] = {
         "sparq-reason-wasm",
         "sparq-rsp-wasm",
         "sparq-text-wasm",
+        "sparq-fedplan-wasm",
+        "sparq-fedclient-wasm",
+        "sparq-prov-wasm",
+        "sparq-forms-wasm",
+        "sparq-geo-wasm",
+        "sparq-vectors-wasm",
         "sparq-shacl-wasm",
         "sparq-dl-wasm",
+        "sparq-zk-exact-wasm",
+        "sparq-policy-wasm",
         "sparq-introspect",
         "sparq-solid",
         # sq-98c: not a bundle crate — the wasm job build+clippy-gates that
         # sparq-vectors keeps compiling on wasm32 with memmap2 target-gated out.
         "sparq-vectors",
+        # Not a bundle crate either: the wasm job checks that the encrypted
+        # repository client keeps compiling for the browser.
+        "sparq-e2ee-sync",
     ],
     # sq-mel85: perf-gate bench closure (see the `bench` bullet above).
     "bench": [
@@ -503,7 +514,9 @@ def parse_workspace(meta: dict) -> Workspace:
                 inrepo_dirs[name] = rel
                 inrepo_deps[name] = pkg.get("dependencies", [])
 
-    members = {id_to_name[i] for i in member_ids if i in id_to_name}
+    if not member_ids or not member_ids <= id_to_name.keys():
+        raise SelectorError("cargo metadata has empty or unresolved workspace_members")
+    members = {id_to_name[i] for i in member_ids}
 
     # Reverse edges among in-repo packages only. A dependency is matched to an
     # in-repo package by NAME (our crate names are distinctive `sparq-*`); this

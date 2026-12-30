@@ -4,7 +4,7 @@
 HTTP **Graph Store Protocol** (SPARQL 1.1 GSP) PUT/GET/DELETE/PATCH
 round-trips, all engines on one box, **loopback only** (the driver hard-refuses
 any non-loopback URL — no bypass flag). Registered as `gsp-bench` in
-[`bench/benchmarks.toml`](../benchmarks.toml); lineage:
+[`bench/benchmarks.d/gsp-bench.toml`](../benchmarks.d/gsp-bench.toml); lineage:
 [`bench/serve-throughput`](../serve-throughput/) (loopback HTTP regime) +
 [`bench/pss-update-set`](../pss-update-set/) (the LDP-CRUD shapes).
 

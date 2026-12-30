@@ -6,7 +6,7 @@ generator (the WSDBM schema) plus 20 "Basic Testing" query templates grouped by 
 **Linear** (L1-L5), **Star** (S1-S7), **Snowflake** (F1-F5), **Complex** (C1-C3). Where
 SP2Bench stresses operators on a fixed DBLP corpus, WatDiv stresses *join structure* across a
 graph whose entity types and predicate distributions span a deliberately wide structurality
-range. Registry entry: `watdiv` in [`bench/benchmarks.toml`](../benchmarks.toml).
+range. Registry entry: `watdiv` in [`bench/benchmarks.d/watdiv.toml`](../benchmarks.d/watdiv.toml).
 
 > **Attribution.** Generator + query templates are from the University of Waterloo Data
 > Systems Group: Güneş Aluç, Olaf Hartig, M. Tamer Özsu, Khuzaima Daudjee,

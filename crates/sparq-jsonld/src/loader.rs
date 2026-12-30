@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Component, PathBuf};
+use std::sync::Arc;
 
 use crate::error::{JsonLdError, JsonLdErrorCode};
 
@@ -119,6 +120,21 @@ pub trait DocumentLoader {
     /// Loads the document at `url`, or fails with a JSON-LD error code. A loader that cannot
     /// (or will not) retrieve `url` returns [`JsonLdErrorCode::LoadingDocumentFailed`].
     fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError>;
+
+    /// The context in the document at `url`, or in one to `@import`. A conversion overrides
+    /// this to load each document once.
+    #[doc(hidden)]
+    fn load_context(&self, url: &str, import: bool) -> Result<LoadedContext, JsonLdError> {
+        crate::context::process::load_context(self, url, import)
+    }
+}
+
+/// The `@context` of a remote document, and the document's final URL.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct LoadedContext {
+    pub(crate) context: Arc<crate::Json>,
+    pub(crate) document_url: Arc<str>,
 }
 
 /// The default, **fail-closed** loader: every load is refused. This is what a surface gets

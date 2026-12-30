@@ -110,6 +110,16 @@
               }
             }
           ],
+          "instantiable": {
+            "classes": [
+              {
+                "class": {
+                  "kind": "iri",
+                  "value": "http://example.org/Person"
+                }
+              }
+            ]
+          },
           "constraints": {
             "class": [
               {

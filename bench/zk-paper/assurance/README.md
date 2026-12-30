@@ -80,7 +80,8 @@ paper's V6 guest, supply a directory of trusted observations with `--guest`.
 To create those observations, set `ARCHIVE` to the directory containing the
 original `guest.bin` and `guest-pin.json`. The exporter checks both file
 digests. It needs the freeze commit locally, Git, tar, the guest Rust toolchain
-under `RISC0_HOME` and `RISC0_SERVER_PATH` pointing to r0vm 3.0.6.
+under `RISC0_HOME` and `RISC0_SERVER_PATH` pointing to r0vm 3.0.6,
+the version of the archived host.
 
 ```sh
 python3 -B "$B/run.py" observe --image "$ARCHIVE/guest.bin" \

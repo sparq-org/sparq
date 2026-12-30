@@ -74,14 +74,14 @@ workspace crate → the project; vendored upstream → `crates.io`; otherwise om
 > **Operating-effectiveness caveat (release-gated rows PUB-1/PUB-2):** as in section D, these fire on
 > `v*` tags and have **never executed** (no releases yet, 2026-06-15) — config-verified, not
 > operating-verified. PUB-3 (checked-in VEX) and PUB-4 (per-push CI SBOM) are **not** release-gated:
-> they run on every push/PR and are fully operating-verified.
+> they run after merges to `main` and nightly and are fully operating-verified.
 
 | ID | Control | Status | Evidence | Owner |
 |---|---|---|---|---|
 | PUB-1 | An SBOM is generated on **every** release | **Audit-ready** (config-verified; operating-verification pending first release) | `release.yml#sbom` runs `scripts/gen-sbom-vex.sh` on tag `v*` (one SBOM per released binary). Wiring reviewed; **no release has produced one yet** (the per-push CI SBOM under PUB-4 *is* operating-verified). | SPARQ |
 | PUB-2 | SBOM + VEX **attached as release assets** | **Audit-ready** (config-verified; operating-verification pending first release) | `release.yml#release` (`softprops/action-gh-release`, SHA-pinned) attaches `*.sbom.cdx.json` + `*.vex.cdx.json`; release-notes template documents the asset names. Wiring reviewed; **no release assets exist yet**. | SPARQ |
 | PUB-3 | A checked-in **source-of-truth** for the VEX (not only a CI artifact) | **Implemented & verified** | `supply-chain/vex.cdx.json` is committed; the release stamps a per-version copy. (The SBOM itself is generated per release, not checked in — correct, since it is version-specific.) | SPARQ |
-| PUB-4 | CI also emits an SBOM artifact on every push/PR (continuous transparency) | **Implemented & verified** | `supply-chain.yml#sbom` ("generate CycloneDX SBOM") uploads `**/*.cdx.json` as artifact `sbom-cyclonedx`, `if-no-files-found: error`. Runs on every push/PR — operating-verified. | SPARQ |
+| PUB-4 | CI also emits an SBOM artifact after merges and nightly (continuous transparency) | **Implemented & verified** | `supply-chain.yml#sbom` ("generate CycloneDX SBOM") uploads `**/*.cdx.json` as artifact `sbom-cyclonedx`, `if-no-files-found: error`. Runs after merges to `main` and nightly — operating-verified. | SPARQ |
 
 ## F. Dependency transparency & gating
 
@@ -90,7 +90,7 @@ workspace crate → the project; vendored upstream → `crates.io`; otherwise om
 | DEP-1 | **No known-vulnerable / yanked** dependency at PR time | **Implemented & verified** | `supply-chain.yml#audit` "cargo-deny check (advisories) — GATING"; `deny.toml` `yanked="deny"` + advisories v2 fail-closed. GX-1 (degraded gate) is **resolved** (sq-toze.2 CLOSED). Defence-in-depth: `dependency-monitoring.yml` daily watchdog (cron `13 5 * * *`) opens a single `security:dependency-vuln` tracking issue. | SPARQ |
 | DEP-2 | **No banned / duplicate-version** crate | **Implemented & verified** | `supply-chain.yml#audit` "cargo-deny check (bans + sources + licenses) — GATING"; `deny.toml` `[bans]`. | SPARQ |
 | DEP-3 | Crates come **only from crates.io** (no rogue git/registry) | **Implemented & verified** | `deny.toml` `[sources]` `unknown-registry="deny"`, `unknown-git="deny"`; the vendored `spargebra` is a `[patch.crates-io]` PATH source (not a registry/git source). Gated in `supply-chain.yml#audit`. | SPARQ |
-| DEP-4 | Every dependency carries a **human audit attestation** (cargo-vet) | **Partial** | `supply-chain.yml` step "cargo-vet check — GATING" runs `cargo vet --locked` on push to `main` + nightly — **partial because** it no longer runs on PRs, so an unaudited dep is detected post-merge, not blocked; trusted import sets in `supply-chain/config.toml` `[imports.*]` (Mozilla, Google, Bytecode Alliance, ISRG, Embark); ratchet blocks unaudited new deps. (GX-7 / **sq-toze.8 CLOSED**; control is **wired**; post-merge/nightly since the lean-CI change.) | SPARQ |
+| DEP-4 | Every dependency carries a **human audit attestation** (cargo-vet) | **Partial** | `supply-chain.yml` step "cargo-vet check — GATING" runs `cargo vet --locked` after merges to `main` + nightly — **partial because** it no longer runs on PRs, so an unaudited dep is detected post-merge, not blocked; trusted import sets in `supply-chain/config.toml` `[imports.*]` (Mozilla, Google, Bytecode Alliance, ISRG, Embark); ratchet blocks unaudited new deps. (GX-7 / **sq-toze.8 CLOSED**; control is **wired**; post-merge/nightly since the lean-CI change.) | SPARQ |
 | DEP-5 | Shipped binaries **embed their dependency manifest** (cargo-auditable) | **Implemented & verified** (build step) — release-asset `cargo audit bin` verification pending first release | `release.yml#package` `cargo auditable build` (release.yml:L87) and `Dockerfile:L70` `cargo auditable build` are wired (GX-7 / **sq-toze.8 CLOSED**). The Docker image build path is exercised in CI; the **release-binary** `cargo audit bin <binary>` round-trip cannot be observed until the first `v*` release (0 releases, 2026-06-15). | SPARQ |
 | DEP-6 | Permissive-license-only policy (license transparency) | **Implemented & verified** | `deny.toml` `[licenses]` allowlist + per-crate scoped exceptions; gated `supply-chain.yml#audit`. | SPARQ |
 
@@ -116,7 +116,7 @@ workspace crate → the project; vendored upstream → `crates.io`; otherwise om
 **35 control rows**, classified by the honesty-contract status legend:
 
 - **Implemented & verified — 28:** N1–N7, CDX-1/2/3/4, VEX-1/2/3, PUB-3/4, DEP-1..6, INT-1/2/4,
-  JS-1/2/3. Each runs on every push/PR (or is a checked-in artifact) and cites a file path, CI job, or
+  JS-1/2/3. Each runs after merges to `main` and nightly (or is a checked-in artifact) and cites a file path, CI job, or
   a recorded probe. (N1 became Implemented & verified with sq-toze.26 — per-component supplier name
   now derived honestly + CI-gated. CDX-3 became Implemented & verified with sq-toze.28 — SBOM now
   CycloneDX 1.5. INT-4 added with sq-tmyw — purl-canonicality CI assertion. JS-1/2/3 added with

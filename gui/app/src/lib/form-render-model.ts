@@ -1,5 +1,5 @@
 // [GPT-5.6] sq-lsp7k.1.2 — renderer dispatch over F1's chosen DASH widget IRIs.
-import type { FormField, FormMode, TermRef, WidgetChoice } from "./form-description.js";
+import type { FormField, FormMode, TermRef, TextDirection, WidgetChoice } from "./form-description.js";
 
 export type EditorKind = "text" | "lang-text" | "textarea" | "lang-textarea" | "boolean" |
   "date" | "datetime" | "enum" | "iri-ref" | "nested" | "blank-node";
@@ -55,15 +55,69 @@ export function normalizeBooleanLexical(value: string): "true" | "false" | "" {
 }
 const XSD = "http://www.w3.org/2001/XMLSchema#";
 const RDF_LANG = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+const RDF_DIR_LANG = "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString";
+/** A class choice may accompany either a link editor or a nested form. */
+export function creationKind(field: FormField, editor: EditorKind): "iri" | "bnode" | undefined {
+  if (!isWritable(field) || !["iri-ref", "nested", "blank-node"].includes(editor)) return;
+  if (editor === "iri-ref" && !field.instantiable) return;
+  const kinds = field.constraints.node_kind ?? [];
+  if (!kinds.length || kinds.some((kind) => kind.includes("BlankNode"))) return "bnode";
+  if (field.instantiable && kinds.some((kind) => kind.includes("IRI"))) return "iri";
+}
+
 export function emptyTermFor(field: FormField, widgetIri = field.widget.editor): TermRef {
   switch (editorKind(widgetIri)) {
-    case "iri-ref": return { kind: "iri", value: "" };
-    case "blank-node": case "nested": return { kind: "bnode", value: "" };
-    case "boolean": return { kind: "literal", value: "false", datatype: `${XSD}boolean` };
+    case "iri-ref": {
+      const blankOnly = creationKind(field, "iri-ref") === "bnode"
+        && field.constraints.node_kind?.some((kind) => !kind.includes("IRI"));
+      return { kind: blankOnly ? "bnode" : "iri", value: "" };
+    }
+    case "blank-node": case "nested": {
+      // A part that must have an IRI is typed; any other is created as an unnamed node.
+      const kinds = field.constraints.node_kind ?? [];
+      const named = kinds.length > 0 && !kinds.some((kind) => kind.includes("BlankNode"));
+      return { kind: named ? "iri" : "bnode", value: "" };
+    }
+    case "boolean": return { kind: "literal", value: "", datatype: `${XSD}boolean` };
     case "date": return { kind: "literal", value: "", datatype: `${XSD}date` };
     case "datetime": return { kind: "literal", value: "", datatype: `${XSD}dateTime` };
     case "lang-text": case "lang-textarea": return { kind: "literal", value: "", datatype: RDF_LANG, language: field.constraints.language_in?.[0] ?? "" };
-    case "enum": return field.constraints.in_values?.[0] ?? { kind: "literal", value: "" };
+    case "enum": return { kind: "literal", value: "" };
     default: return { kind: "literal", value: "", datatype: field.constraints.datatype?.[0] };
   }
+}
+
+/**
+ * Whether an edit of this field can be written: it is editable and its path is one
+ * forward predicate. The host refuses edits to any other field, so it stays read-only.
+ */
+export function isWritable(field: FormField): boolean {
+  return field.editable && !field.inverse && /^<[^<>]+>$/.test(field.path);
+}
+
+/**
+ * The `xsd:dateTime` for a `datetime-local` control's value, which has no seconds and no
+ * time zone. Keep the components the control cannot edit.
+ */
+export function dateTimeLexical(control: string, previous: string): string {
+  if (control === "") return "";
+  const zone = /(Z|[+-]\d{2}:\d{2})$/.exec(previous)?.[1] ?? "";
+  const seconds = /T\d{2}:\d{2}(:\d{2}(?:\.\d+)?)(?:Z|[+-]\d{2}:\d{2})?$/.exec(previous)?.[1] ?? ":00";
+  return control + (/T\d{2}:\d{2}$/.test(control) ? seconds : "") + zone;
+}
+
+/** `term` with a language tag, or without one where the field also takes plain text. */
+export function withLanguage(term: TermRef, language: string, field: FormField): TermRef {
+  const plain = language === "" && field.constraints.datatype?.includes(`${XSD}string`);
+  return plain
+    ? { kind: "literal", value: term.value }
+    : withDirection({ kind: "literal", value: term.value, language }, language ? term.direction : undefined);
+}
+
+/** `term`, which has a language tag, with a base direction or without one. */
+export function withDirection(term: TermRef, direction: TextDirection | undefined): TermRef {
+  const { value, language } = term;
+  return direction
+    ? { kind: "literal", value, datatype: RDF_DIR_LANG, language, direction }
+    : { kind: "literal", value, datatype: RDF_LANG, language };
 }

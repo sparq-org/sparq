@@ -2,9 +2,9 @@
 //!
 //! A cap on the size of a document does not bound the memory it takes to read. One long prefix can
 //! be used thousands of times, XML entities and JSON-LD contexts multiply, and nested triple terms
-//! overflow the stack. The loaders always refuse JSON-LD and RDF/XML that would do any of these.
-//! For the other syntaxes, call [`check_untrusted`] before
-//! [`Graph::load_str`](crate::Graph::load_str).
+//! overflow the stack. The JSON-LD and RDF/XML loaders have limits of their own on all of these.
+//! The loaders for Turtle and TriG refuse only deep nesting and long names used many times, so a
+//! server calls [`check_untrusted`] before [`Graph::load_str`](crate::Graph::load_str).
 
 pub mod rdfxml;
 

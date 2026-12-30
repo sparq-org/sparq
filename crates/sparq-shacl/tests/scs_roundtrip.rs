@@ -24,6 +24,8 @@
 //!   * Feature gate — the whole file is `#[cfg(feature = "scs")]`; with the
 //!     feature off it is compiled out (the parser does not exist).
 #![cfg(feature = "scs")]
+// The parser under test is deprecated and stays for one more release (#3709).
+#![allow(deprecated)]
 
 use oxrdf::graph::CanonicalizationAlgorithm;
 use oxrdf::{Graph, Triple};

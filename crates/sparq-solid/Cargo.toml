@@ -27,22 +27,22 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io
 # (required to publish — crates.io strips `path`).
-sparq-core = { path = "../sparq-core", version = "0.1.10", default-features = false }
-sparq-engine = { path = "../sparq-engine", version = "0.1.10", default-features = false }
+sparq-core = { path = "../sparq-core", version = "0.2.0", default-features = false }
+sparq-engine = { path = "../sparq-engine", version = "0.2.0", default-features = false }
 # sq-zgbso.4 (epic sq-zgbso, issue #1582): the materializer evaluates the
 # WAC/ACP rules on the id-level COMPILED evaluator (`sparq_reason::n3::compiled`), so the
 # `compiled-rules` slice is REQUIRED, not optional — the rule text is lowered to the IR
 # once per process and the facts enter as `[Id; 3]` straight from the source `Graph`, with
 # no per-call N3 text round trip. It pulls only the `sparq-substrate` rows+join slices
 # (an in-tree path dep, no new external crate); `sparq-core`/`sparq-engine` are untouched.
-sparq-reason = { path = "../sparq-reason", version = "0.1.10", default-features = false, features = [
+sparq-reason = { path = "../sparq-reason", version = "0.2.0", default-features = false, features = [
     "compiled-rules",
 ] }
 # sq-h3uk: the ODRL→AUTH_GRAPH bridge. OPTIONAL + behind the `odrl-bridge`
 # feature (OFF by default), so the default sparq-solid build carries zero ODRL code,
 # deps, or runtime cost — sparq-policy is NOT forced onto the default build. Research
 # track (the single-node bridge of epic sq-3183), NOT a production cutover.
-sparq-policy = { path = "../sparq-policy", version = "0.1.10", default-features = false, optional = true }
+sparq-policy = { path = "../sparq-policy", version = "0.2.0", default-features = false, optional = true }
 # sq-pfae PoC (issue #940): the trust-graph admission gate. OPTIONAL +
 # behind the `trust-graph` feature (OFF by default), so the default sparq-solid build
 # carries ZERO trust-graph code, deps, or runtime cost — it behaves EXACTLY as WAC/ACP
@@ -50,11 +50,11 @@ sparq-policy = { path = "../sparq-policy", version = "0.1.10", default-features 
 # publish=false; the ZK estate it composes with is externally unaudited, sq-qhy4), NOT
 # a production cutover. Path-only (no crates.io version): the `trust-graph` feature is a
 # research-only feature and is not part of sparq-solid's published feature set.
-sparq-trust = { path = "../sparq-trust", version = "0.1.10", optional = true }
+sparq-trust = { path = "../sparq-trust", version = "0.2.0", optional = true }
 # Behind `trust-graph` only (already a transitive dep of sparq-trust, so it adds no crate to
-# that graph): gives tests/trust_graph.rs the ZK signing primitives without an unconditional
-# dev-dependency on the research estate. Path-only, like sparq-trust.
-sparq-zk = { path = "../sparq-zk", version = "0.1.10", optional = true }
+# that graph): the graph commitment a credential revocation matches on, and the signing
+# primitives of tests/trust_graph.rs without an unconditional dev-dependency. Path-only, like sparq-trust.
+sparq-zk = { path = "../sparq-zk", version = "0.2.0", optional = true }
 # sq-ysv3u (issue #2935): the TRUST-THE-ISSUER backend for ACP `acp:vc` —
 # W3C Data Integrity (`eddsa-rdfc-2022`) verification of a presented credential. OPTIONAL +
 # behind the `acp-vc` feature (OFF by default), so the default sparq-solid build carries ZERO
@@ -63,7 +63,7 @@ sparq-zk = { path = "../sparq-zk", version = "0.1.10", optional = true }
 # only provides the verification that populates the trusted channel. Path-only (no crates.io
 # version): `sparq-vc` is `publish = false`, so like `trust-graph` this is a research-only
 # feature and is not part of sparq-solid's published feature set.
-sparq-vc = { path = "../sparq-vc", version = "0.1.10", optional = true }
+sparq-vc = { path = "../sparq-vc", version = "0.2.0", optional = true }
 # The control-document name rule, shared with the LWS server.
 sparq-control-name = { path = "../sparq-control-name" }
 oxrdf.workspace = true
@@ -92,10 +92,11 @@ count-enforcement = ["odrl-bridge", "sparq-policy/count-enforcement"]
 # the `sparq-trust` admission gate over a presented credential and injects the
 # issuer-tagged admitted-fact-derived `auth:*` grants into `<urn:sparq:auth>` AHEAD of
 # (on top of) the unchanged materialiser — exactly the ODRL-bridge grant-injection
-# pattern. RESEARCH prototype, NOT a security guarantee; no privacy/unlinkability (the
+# pattern. `sparq-trust/store` is the policy side: `PodStore` holds a `TrustStore` and
+# admits under the rules it derives for the target. RESEARCH prototype, NOT a security guarantee; no privacy/unlinkability (the
 # ZK estate is externally unaudited, sq-qhy4). See the crate README + the access-control
 # SKILL for the honest scope.
-trust-graph = ["dep:sparq-trust", "dep:sparq-zk"]
+trust-graph = ["dep:sparq-trust", "dep:sparq-zk", "sparq-trust/store"]
 
 # sq-pfae.3 (issue #940): forward `sparq-trust`'s OPT-IN `did` feature so a
 # sparq-solid integrator can bind a trust rule's issuer key from a `trust:issuerDid`
@@ -107,7 +108,8 @@ trust-graph = ["dep:sparq-trust", "dep:sparq-zk"]
 trust-graph-did = ["trust-graph", "sparq-trust/did"]
 
 # sq-lrtc3.3 (epic sq-lrtc3): pattern-scoped (sub-named-graph) result masking —
-# an ODRL target as a set of allow/deny TRIPLE PATTERNS over a source graph, enforced by
+# a set of allow/deny TRIPLE PATTERNS over a source graph (with `odrl-bridge`, also the
+# target of an ODRL rule: `attach_odrl_policy_graph`, issue #2730), enforced by
 # MATERIALIZING the masked sub-graph replica so masked triples are physically absent from
 # the evaluated dataset (oracle-equivalent under OPTIONAL/EXISTS/MINUS/aggregates/COUNT by
 # construction — no per-scan filtering, no engine change). OFF by default; adds NO
@@ -131,7 +133,8 @@ pattern-scope = []
 # This feature is a CHEAP, OPT-IN migration escape hatch (OFF by default; adds NO dependency —
 # a pure query-rewrite change). With it ON, `wrap_read` reverts to the always-on per-pattern
 # GRAPH wrap (`wrap_for_view`) so a bare default-graph pattern once again ranges over the union
-# of the session's authorized named graphs — byte-identical to the pre-flip default. It exists
+# of the session's authorized named graphs, as before the flip. A query with the reserved IRI
+# gets the same answer with and without the feature, so clients can move first. It exists
 # only so a downstream deployment that relied on the old union-always idiom can migrate on its
 # own schedule instead of at once; new code should use `GRAPH ?g` or the spec-minted opt-in.
 # SECURITY: both variants stay STRICTLY within the session's authorized named graphs — the
@@ -205,7 +208,7 @@ required-features = ["pattern-scope"]
 # Directory-backed stores for the native update durability tests (`Graph::open`).
 # Keep mmap's filesystem dependencies out of wasm32 test and clippy targets.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-sparq-core = { path = "../sparq-core", version = "0.1.10", default-features = false, features = ["mmap", "parallel"] }
+sparq-core = { path = "../sparq-core", version = "0.2.0", default-features = false, features = ["mmap", "parallel"] }
 
 # sq-7agop: wasm32 build+smoke check (regression guard for the cfg-gated
 # `std::time::Instant` in `materialize_*`). `tests/wasm_materialize.rs` runs the REAL
@@ -221,3 +224,7 @@ sparq-core = { path = "../sparq-core", version = "0.1.10", default-features = fa
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 getrandom = { version = "0.3", features = ["wasm_js"] }
 wasm-bindgen-test = "0.3"
+
+# The `kani` cfg is set only by `cargo kani`, for the `#[cfg(kani)]` proof modules.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

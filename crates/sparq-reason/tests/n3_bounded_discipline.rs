@@ -41,6 +41,7 @@ use regex::Regex;
 const EVALUATORS: &[&str] = &[
     "src/n3/mod.rs",
     "src/n3/compiled.rs",
+    "src/n3/kernel.rs",
     "src/n3/strata.rs",
     "src/n3/parser.rs",
     "src/n3/model.rs",

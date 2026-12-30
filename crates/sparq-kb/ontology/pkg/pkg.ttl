@@ -22,7 +22,7 @@
 # net-new (`pkg:exploredStatus`, `pkg:followUpPriority`, `pkg:confidence`,
 # `pkg:couldBeMergedWith`) plus the single `pkg:dependsOn` owl:inverseOf
 # `pkg:blockedBy` pair, plus the bd-task / source / technique scaffolding the design
-# names. The DQV adoption (sq-2489d.3) adds NO net-new bespoke predicate: it reuses the
+# names, plus the few terms for crates and conformance suites. The DQV adoption (sq-2489d.3) adds NO net-new bespoke predicate: it reuses the
 # standard DQV classes/properties and a small set of NAMED DQV-instance individuals
 # (the quality dimension + per-axis metrics), and the technique-relation graph leans on
 # the established CiTO terms `cito:extends` / `cito:usesMethodIn` instead of minting
@@ -196,7 +196,7 @@ pkg:confidence a owl:DatatypeProperty ;
 
 pkg:assurance a owl:ObjectProperty , dqv:Metric ;
   rdfs:label "assurance"@en-GB ;
-  rdfs:comment "The epistemic basis of a Finding, reusing the sec-prop extension assurance axis secx:Proven / secx:Claimed / secx:Conjectured (research/security-properties-ontology-design.md §4.2.2, epic sq-0dksu). NOTE: those secx: IRIs are defined in that DESIGN record and are not yet shipped as a committed .ttl; they are referenced here by their stable w3id namespace so they unify when sq-0dksu ships. ALSO typed (sq-2489d.3) as a dqv:Metric in the pkg:EpistemicBasisDimension — the DQV-modelled home for the assurance axis. See PROVENANCE.md."@en-GB ;
+  rdfs:comment "The epistemic basis of a Finding, reusing the sec-prop extension assurance axis secx:Proven / secx:Claimed / secx:Conjectured (research/security-properties-ontology-design.md §4.2.2). The three are defined in crates/sparq-secprop-vocab/ontologies/secprop-ext.ttl. ALSO typed (sq-2489d.3) as a dqv:Metric in the pkg:EpistemicBasisDimension — the DQV-modelled home for the assurance axis. See PROVENANCE.md."@en-GB ;
   dqv:inDimension pkg:EpistemicBasisDimension ;
   rdfs:domain pkg:Finding .
 
@@ -268,6 +268,58 @@ pkg:couldBeMergedWith a owl:ObjectProperty , owl:SymmetricProperty ;
   rdfs:range pkg:Technique .
 
 # =============================================================================
+# The current tree — crates, their features and the conformance suites. The facts come from
+# `ingest_pkg.py --tree` and are not committed. Reused: dcterms:requires for a dependency
+# that is always there, dcterms:isPartOf, dcterms:references between records, cito:cites
+# from a record to a paper, schema:category for the family of a suite.
+# =============================================================================
+
+pkg:Crate a owl:Class ;
+  rdfs:label "Crate"@en-GB ;
+  rdfs:comment "NET-NEW. A member of the Cargo workspace. A subclass of schema:SoftwareSourceCode, so that the crates of this project can be told from other code. dcterms:requires points at the members it always needs, to run or to build."@en-GB ;
+  rdfs:subClassOf schema:SoftwareSourceCode .
+
+pkg:devDependsOn a owl:ObjectProperty ;
+  rdfs:label "depends on for development"@en-GB ;
+  rdfs:comment "NET-NEW. This crate needs the other one only for its tests, examples and benches. Not pkg:dependsOn, which is for tasks."@en-GB ;
+  rdfs:subPropertyOf dcterms:relation ;
+  rdfs:domain pkg:Crate ;
+  rdfs:range pkg:Crate .
+
+pkg:optionallyDependsOn a owl:ObjectProperty ;
+  rdfs:label "optionally depends on"@en-GB ;
+  rdfs:comment "NET-NEW. This crate needs the other one only when a cargo feature turns it on."@en-GB ;
+  rdfs:subPropertyOf dcterms:relation ;
+  rdfs:domain pkg:Crate ;
+  rdfs:range pkg:Crate .
+
+pkg:CrateFeature a owl:Class ;
+  rdfs:label "Crate feature"@en-GB ;
+  rdfs:comment "NET-NEW. A cargo feature of a crate (dcterms:isPartOf). dcterms:requires points at the features of the same crate that it turns on. Not pkg:Feature, which is a type of issue."@en-GB .
+
+pkg:ConformanceSuite a owl:Class ;
+  rdfs:label "Conformance suite"@en-GB ;
+  rdfs:comment "NET-NEW. A test suite with a floor that may only rise, from the central conformance registry. dcterms:isPartOf points at the crate that runs it."@en-GB .
+
+pkg:floor a owl:DatatypeProperty ;
+  rdfs:label "floor"@en-GB ;
+  rdfs:comment "NET-NEW. The count that the suite must reach. pkg:floorBasis says what is counted, so floors of different suites cannot be added up."@en-GB ;
+  rdfs:domain pkg:ConformanceSuite ;
+  rdfs:range xsd:integer .
+
+pkg:floorBasis a owl:DatatypeProperty ;
+  rdfs:label "floor basis"@en-GB ;
+  rdfs:comment "NET-NEW. What the floor of a suite counts, in the words of the registry."@en-GB ;
+  rdfs:domain pkg:ConformanceSuite ;
+  rdfs:range xsd:string .
+
+pkg:isExtension a owl:DatatypeProperty ;
+  rdfs:label "is an extension"@en-GB ;
+  rdfs:comment "NET-NEW. True when the suite tests behaviour of sparq that no standard defines. Such a suite says nothing about conformance to a standard."@en-GB ;
+  rdfs:domain pkg:ConformanceSuite ;
+  rdfs:range xsd:boolean .
+
+# =============================================================================
 # Task — the bd model -> RDF (schema.org status + DC structure); the SINGLE
 # dependency inverse pair, fixed once (§2.2)
 # =============================================================================
@@ -290,7 +342,7 @@ pkg:dependsOn a owl:ObjectProperty ;
 
 pkg:blockedBy a owl:ObjectProperty ;
   rdfs:label "blocked by"@en-GB ;
-  rdfs:comment "NET-NEW. The OWL inverse of pkg:dependsOn: this task is blocked by another. (?a pkg:blockedBy ?b) <=> (?b pkg:dependsOn ?a)."@en-GB ;
+  rdfs:comment "NET-NEW. The OWL inverse of pkg:dependsOn: (?a pkg:blockedBy ?b) <=> (?b pkg:dependsOn ?a). Mind the direction, because the name suggests the other one: the subject ?a is the blocker and the object ?b is the task that waits. To ask what a task waits on, use pkg:dependsOn."@en-GB ;
   rdfs:domain pkg:Task ;
   rdfs:range pkg:Task .
 

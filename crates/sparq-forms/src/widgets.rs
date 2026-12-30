@@ -48,7 +48,8 @@
 //!
 //! Ties break on the lexicographically smaller widget IRI so derivation is
 //! deterministic; every scored runner-up (then the manual-only widgets) lands
-//! in the alternatives list for the renderer's widget switcher.
+//! in the alternatives list for the renderer's widget switcher. `rdf:langString`
+//! stands for `rdf:dirLangString` as well.
 
 use crate::description::Constraints;
 use oxrdf::Term;
@@ -62,6 +63,7 @@ const XSD_DATE: &str = "http://www.w3.org/2001/XMLSchema#date";
 const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
 const XSD_ANYURI: &str = "http://www.w3.org/2001/XMLSchema#anyURI";
 const RDF_LANGSTRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+const RDF_DIR_LANGSTRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString";
 const RDF_HTML: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#HTML";
 const SH_IRI: &str = "http://www.w3.org/ns/shacl#IRI";
 const XSD_NS: &str = "http://www.w3.org/2001/XMLSchema#";
@@ -206,7 +208,7 @@ fn resolve(widgets: &[(String, Scorer)], ctx: &WidgetContext) -> Resolution {
         }
     }
     // Best score first; ties on the lexicographically smaller IRI (determinism).
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    crate::sort::sort_by(&mut scored, |a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
     manual.sort_unstable();
     let (selected, score) = match scored.first() {
         Some((s, iri)) => (Some((*iri).to_string()), Some(*s)),
@@ -252,6 +254,15 @@ fn permits(ctx: &WidgetContext, dt: &str) -> bool {
     ctx.constraints.datatype.iter().any(|d| d == dt)
 }
 
+/// `rdf:langString`, with or without a base direction.
+fn is_lang(datatype: &str) -> bool {
+    datatype == RDF_LANGSTRING || datatype == RDF_DIR_LANGSTRING
+}
+
+fn permits_lang(ctx: &WidgetContext) -> bool {
+    ctx.constraints.datatype.iter().any(|d| is_lang(d))
+}
+
 /// The field is shaped as an IRI field: `sh:class`, or `sh:nodeKind sh:IRI`.
 fn iri_shaped(ctx: &WidgetContext) -> bool {
     !ctx.constraints.class.is_empty() || ctx.constraints.node_kind.iter().any(|k| k == SH_IRI)
@@ -268,7 +279,7 @@ fn text_field(ctx: &WidgetContext) -> Suitability {
     if let Some(v) = ctx.value {
         return match v {
             Term::Literal(l)
-                if l.datatype().as_str() != RDF_LANGSTRING
+                if !is_lang(l.datatype().as_str())
                     && l.datatype().as_str() != XSD_BOOLEAN =>
             {
                 Suitability::Score(10)
@@ -280,7 +291,7 @@ fn text_field(ctx: &WidgetContext) -> Suitability {
         .constraints
         .datatype
         .iter()
-        .any(|d| d != RDF_LANGSTRING && d != XSD_BOOLEAN && d != RDF_HTML)
+        .any(|d| !is_lang(d) && d != XSD_BOOLEAN && d != RDF_HTML)
     {
         return Suitability::Score(10);
     }
@@ -298,12 +309,12 @@ fn text_field(ctx: &WidgetContext) -> Suitability {
 }
 
 fn text_field_with_lang(ctx: &WidgetContext) -> Suitability {
-    if value_datatype(ctx).as_deref() == Some(RDF_LANGSTRING)
-        || (ctx.value.is_none() && permits(ctx, RDF_LANGSTRING) && permits(ctx, XSD_STRING))
+    if value_datatype(ctx).as_deref().is_some_and(is_lang)
+        || (ctx.value.is_none() && permits_lang(ctx) && permits(ctx, XSD_STRING))
     {
         return Suitability::Score(11);
     }
-    if permits(ctx, RDF_LANGSTRING) && single_line(ctx) != Some(false) {
+    if permits_lang(ctx) && single_line(ctx) != Some(false) {
         return Suitability::Score(5);
     }
     Suitability::Unsuitable
@@ -340,11 +351,11 @@ fn text_area_with_lang(ctx: &WidgetContext) -> Suitability {
     if single_line(ctx) == Some(true) {
         return Suitability::Unsuitable;
     }
-    let lang_value = value_datatype(ctx).as_deref() == Some(RDF_LANGSTRING);
+    let lang_value = value_datatype(ctx).as_deref().is_some_and(is_lang);
     if lang_value && single_line(ctx) == Some(false) {
         return Suitability::Score(15);
     }
-    if lang_value || permits(ctx, RDF_LANGSTRING) {
+    if lang_value || permits_lang(ctx) {
         return Suitability::Score(5);
     }
     Suitability::Unsuitable
@@ -536,7 +547,7 @@ fn uri_viewer(ctx: &WidgetContext) -> Suitability {
 }
 
 fn lang_string_viewer(ctx: &WidgetContext) -> Suitability {
-    if value_datatype(ctx).as_deref() == Some(RDF_LANGSTRING) {
+    if value_datatype(ctx).as_deref().is_some_and(is_lang) {
         return Suitability::Score(10);
     }
     Suitability::Unsuitable

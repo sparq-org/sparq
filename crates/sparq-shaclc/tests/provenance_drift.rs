@@ -1,6 +1,6 @@
 //! sq-tonhr.6 drift check — pure-Rust, no Node in the loop:
 //!
-//! * the vendored grammar's SHA-256 must equal the pin recorded by
+//! * the grammar's SHA-256 must equal the pin recorded by
 //!   `scripts/regen-shuttle-parsers.sh` at generation time, so editing
 //!   `grammar/shaclc12ext.shuttle` without regenerating the artifacts (or
 //!   regenerating without re-vendoring) turns the suite red;
@@ -14,7 +14,7 @@ const STRICT_RS: &str = include_str!("../src/raw/shaclc12.rs");
 const EXT_RS: &str = include_str!("../src/raw/shaclc12ext.rs");
 
 #[test]
-fn vendored_grammar_matches_the_recorded_generation_pin() {
+fn the_grammar_matches_the_recorded_generation_pin() {
     let digest = Sha256::digest(GRAMMAR.as_bytes());
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(

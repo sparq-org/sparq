@@ -1,15 +1,14 @@
-# Private-registry worker — the self-maintenance orchestrator runs INSIDE the account registry
+# The worker runs in the public account registry
 
 > Status: design record for maintainer review, reflecting the **maintainer-locked decision of
-> 2026-07-16**: the autonomous worker runs as a GitHub Actions job **inside the private
+> 2026-07-16**: the autonomous worker runs as a GitHub Actions job **inside the public
 > `jeswr/agent-account-registry` repo**, next to the model-account secrets. `[FABLE-5]`
 >
 > This record **supersedes the token-placement sections** of
-> [`issue-native-orchestration.md`](issue-native-orchestration.md) (the "DECISION NEEDED —
-> model-token placement" section, options A/B) and of
+> [`issue-native-orchestration.md`](issue-native-orchestration.md) (options A/B) and of
 > [`orchestration-activation-runbook.md`](orchestration-activation-runbook.md) (step 0, "Token
-> boundary"), and **revises** the cost-model section of the former (workers no longer run on the
-> free public runner). Everything else in those records — the issue-native tracker, the trust
+> boundary"). Workers run in the registry instead of the target repository.
+> Everything else in those records — the issue-native tracker, the trust
 > containment, the readiness/routing/lease machinery — stands and is reused as-is (§5.2).
 
 ## 0. TL;DR — what was decided, and what this record adds
@@ -20,11 +19,11 @@ through the target repo's own CI. The manual/session version of this loop alread
 makes it autonomous, and makes it scale to the maintainer's **other repos** later.
 
 **Architecture (locked, chosen over a Lambda/API-gateway proxy AND over copying tokens into every
-target repo's secrets):** the worker job runs **in the private registry repo's GitHub Actions**.
+target repo's secrets):** the worker job runs **in the public registry repo's GitHub Actions**.
 
-- Model-account tokens stay in **one** private repo (`ACCT01_TOKEN`, `ACCT02_TOKEN`, … as
-  registry secrets) — never duplicated into public repos, so onboarding target repo N+1 adds
-  **zero** new credential copies.
+- The registry publishes pseudonymous handles, limits, usage probes and selection logic.
+  Token values and personal account details stay out of public records. The registry stores
+  tokens as encrypted secrets. An account record stores only the secret name in `secret_ref`.
 - No hosted proxy/broker service to build, deploy, patch, or keep alive.
 - The worker uses its claimed ACCT secret to run the model CLI, and a **GitHub-App installation
   token** (App `sparq-orchestrator`, App ID 4300853, owned by `sparq-org`; installed + verified —
@@ -32,10 +31,8 @@ target repo's secrets):** the worker job runs **in the private registry repo's G
   branch, and open the PR against the **target** public repo.
 - Each target repo keeps its **own** `ci-summary` + branch-protection + merge-queue gates — the
   correctness backstop is unchanged and stays in the target repo.
-- Accepted trade-off: private-repo Actions minutes are **metered** (public-repo standard runners
-  are free). This is modest next to model-API/subscription spend at current volume; **if** volume
-  later makes it material, the documented evolution is free public-runner workers plus a private
-  credential broker (§7) — noted, deliberately **not designed here**.
+- The registry is public. The metered private-runner premise of the broker option (§7)
+  does not apply to its standard runners.
 
 **What this record adds:** the end-to-end flow with trust boundaries (§2), the per-repo policy
 table (§3), the security model (§4), a concrete PR-by-PR implementation plan reusing the merged
@@ -43,7 +40,7 @@ Phase-0..2 estate (§5), and a canary + failure-mode plan (§6).
 
 ## 1. Corrections to the brief's premise (verified against the actual estate)
 
-Checked against the merged sparq tree and the live private registry on 2026-07-16:
+Checked against the merged sparq tree and the registry on 2026-07-16:
 
 1. **"Account-issue reaction-lock concurrency model" → it is a CAS lease ledger now.** The
    reaction-lock was disproven by the GPT-5.6 review (C3: GitHub allows one reaction per identity,
@@ -53,10 +50,10 @@ Checked against the merged sparq tree and the live private registry on 2026-07-1
    every 15 minutes. This design reuses the **lease ledger**; the *one-issue-per-account registry
    shape* (issues #1 `acct01`/OpenAI, #2 `acct02`/Anthropic) is reused exactly as the brief says.
 2. **The target repo cannot fire a `repository_dispatch` "authenticated via the App".** Minting an
-   App installation token requires the App **private key**, which must never sit in a public repo
+   App installation token requires the App **private key**, which must stay out of the target repo
    (it spans both repos and all App permissions). So the target-side doorbell needs either a
    separate narrow credential or no credential at all. §2.1 designs the dispatch trigger honestly:
-   a **registry-side cron poll is the floor** (zero public-repo credentials), with an optional
+   a **registry-side cron poll is the floor** (zero target-repo credentials), with an optional
    narrow-PAT doorbell as a later latency optimization.
 3. **App installation scope:** the verify-app log shows the App installed on **`sparq-org`**
    (organization, selected repositories) and successfully minting a `sparq-org/sparq` token. It is
@@ -74,7 +71,7 @@ Checked against the merged sparq tree and the live private registry on 2026-07-1
 ## 2. End-to-end flow and trust boundaries
 
 ```text
- TARGET repo (public, e.g. sparq-org/sparq)          REGISTRY repo (private, jeswr/agent-account-registry)
+ TARGET repo (public, e.g. sparq-org/sparq)          REGISTRY repo (public,  jeswr/agent-account-registry)
  ─────────────────────────────────────────           ──────────────────────────────────────────────────────
  issue opened/edited                                  dispatch.yml
    └► triage-issue.yml            ── B1 ──►             triggers: schedule (cron) | workflow_dispatch
@@ -131,23 +128,22 @@ Trust boundaries:
 - **B3 — untrusted code vs the privileged context.** The dispatcher's PLAN job executes
   target-repo scripts (`ready-issues.py` etc. — single-sourced from the target's protected main)
   but runs **unprivileged**: `permissions: {}`, no secrets; its output is a strictly-validated
-  JSON artifact. The privileged CLAIM job runs only registry-resident code. **No
-  `pull_request`-triggered workflow in the registry ever carries secrets** — the registry has no
-  fork PRs by construction (private), and the worker/dispatcher trigger set is exactly
-  `schedule | workflow_dispatch | repository_dispatch` (all of which execute default-branch code).
+  JSON artifact. The privileged CLAIM job runs only registry-resident code. The public
+  registry can receive fork PRs. The design keeps secrets out of PR jobs by restricting
+  worker and dispatcher triggers to `schedule`, `workflow_dispatch` and `repository_dispatch`.
 - **B4 — worker output vs target main.** The PR must pass the target's `ci-summary` aggregate +
   branch protection + merge queue like any human PR. The App is **not** on any branch-protection
   bypass list, so its contents:write cannot land anything on `main` outside the gates.
 
 ### 2.1 The dispatch trigger, honestly
 
-`repository_dispatch` against the private registry requires a caller credential with
+`repository_dispatch` against the public registry requires a caller credential with
 `contents: write` on the registry (GitHub's minimum for that endpoint) — and the App key can't
-live in the public repo (§1.2). Two mechanisms, layered:
+live in the target repo (§1.2). Two mechanisms, layered:
 
 - **Floor (build first): registry-side cron.** `dispatch.yml` on `schedule` (e.g. every 10
   minutes) polls each enabled target repo's ready frontier via the public API. Zero credentials in
-  any public repo; latency is bounded by the cron period, which is small next to a model run's
+  the target repo. Latency is bounded by the cron period, which is small next to a model run's
   duration. Also gives `workflow_dispatch` for manual ticks.
 - **Optional later: a narrow-PAT doorbell.** A target-repo workflow on
   `issues: [labeled]` (label = `status:ready`) fires `repository_dispatch` at the registry using a
@@ -155,21 +151,21 @@ live in the public repo (§1.2). Two mechanisms, layered:
   minimum), stored as a target-repo secret. Preconditions and blast-radius honesty: (a) the
   registry's default branch must be **protected (PR-only)** first, so a leaked doorbell PAT cannot
   alter the code the registry's privileged scheduled/dispatch workflows execute (they run
-  default-branch code); (b) residual exposure of a leaked doorbell PAT = read registry contents
-  (scripts + ledger + account **metadata**; tokens are secrets and unreadable) + write non-default
-  branches + ring the doorbell. (c) The dispatcher **ignores the dispatch payload entirely** — a
+  default-branch code). (b) The scripts, ledger and pseudonymous handles are public.
+  A leaked token could also write non-default branches and trigger dispatch.
+  (c) The dispatcher **ignores the dispatch payload entirely** — a
   doorbell is a wake-up, never a data channel; readiness is always recomputed from the API. Defer
   building this until cron latency is actually felt (§8 Q1).
 
 ## 3. The per-repo policy table
 
-Lives in the **registry** (private — it names account pools and spend posture):
+The public registry lists account pools and spending limits in
 `policy/repos.toml`, consumed by a small pure resolver (`scripts/policy-resolve.py`, self-tested
 like the other cores).
 
 ```toml
-# policy/repos.toml — which target repos the private worker serves, and how.
-# PRIVATE. No tokens here (tokens are secrets); this is the operational profile per target.
+# policy/repos.toml lists public routing rules and pseudonymous handles.
+# Keep token values and personal account details out of this file.
 
 [repos."sparq-org/sparq"]
 enabled                = true
@@ -192,8 +188,8 @@ Design points:
   (already merged, public, consumed by `route-resolve.py`) answers *"what model chain + which role
   agent for this kind of work?"* — that is knowledge about the work and carries no account
   information, so it belongs with the code it routes. The policy table answers *"which accounts,
-  how many at once, which gates, arm or not?"* — that is spend/credential posture and stays
-  private. The registry **filters** the target's model chain by the repo's `account_pool` (an
+  how many at once, which gates, arm or not?"* The table is public.
+  The registry **filters** the target's model chain by the repo's `account_pool` (an
   account serves a model only if it is both in the chain and in the pool).
 - **Role→agent routing is reused unchanged**: the plan row from `dispatch-plan.py` already carries
   `{number, priority, package, role, model_chain, agent, escalate}`. The worker maps `agent` to
@@ -289,7 +285,7 @@ tick, letting `select-and-claim` fall through the model chain to another account
 
 ### 5.1 New files, per repo
 
-**In `jeswr/agent-account-registry` (private):**
+**In `jeswr/agent-account-registry` (public):**
 
 | File | What it is |
 |---|---|
@@ -390,13 +386,9 @@ frees itself by expiry, and nothing merges anywhere except through the target re
 
 ## 7. The documented future option (not designed here)
 
-If sustained volume ever makes metered private-repo minutes material: move the model step to
-**free public-runner workers in each target repo**, fed short-lived credentials by a **private
-broker** (the OIDC-validating allocator shape sketched in the superseded token-placement section
-of [`issue-native-orchestration.md`](issue-native-orchestration.md)). That re-introduces a hosted
-component and a public-side credential surface, which is exactly what today's decision avoids —
-so it is recorded as the escape hatch, with the trigger being cost observed in practice, not
-designed speculatively.
+The original cost comparison assumed a private registry. Both repositories are public.
+The broker option in [the earlier design](issue-native-orchestration.md) would shift the
+worker to each target repo and issue short-lived credentials there.
 
 ## 8. Open questions for the maintainer
 

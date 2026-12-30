@@ -139,8 +139,8 @@ reviewers' `must_fix`.
 ### COLLAPSE (keep the content, change its form)
 
 - **14 dense `/surface/*` pages → 1 `/capabilities` gallery** of expand-in-place rows. The
-  11 walkthrough surfaces become rows whose *Demo ▸* disclosure mounts the EXISTING
-  interactive component inline (`geosparql-walkthrough.tsx`, `vector-walkthrough.tsx`,
+  demo surfaces become rows whose *Demo ▸* disclosure mounts the
+  interactive component inline (`geosparql-demo.tsx`, `vector-demo.tsx`,
   `mpc-demo.tsx`, `text-playground.tsx`, …). **`must_fix` (hard requirement): each
   disclosure MUST `next/dynamic` / `React.lazy` its component so the chunk loads ONLY on
   expand**, explicitly preserving the route-scoping `sidebar-nav.tsx` already enforces for

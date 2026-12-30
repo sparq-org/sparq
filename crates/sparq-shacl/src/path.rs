@@ -1,11 +1,13 @@
 //! SHACL property paths: the parsed form, evaluation by direct graph walks, and
 //! serialisation back to a Turtle path expression for validation reports.
 
-use crate::expansion::MAX_DEPTH;
 use crate::view::{dedup, dedup_ids, GraphView, PredicateRanges, RDF_FIRST};
 use oxrdf::Term;
 use rustc_hash::FxHashSet;
 use sparq_core::dict::Id;
+
+/// Maximum nesting of path operators accepted by [`Path::parse`].
+pub const MAX_DEPTH: usize = crate::expansion::MAX_DEPTH;
 
 const SH: &str = "http://www.w3.org/ns/shacl#";
 
@@ -38,6 +40,20 @@ impl Path {
     pub fn parse(g: &GraphView, node: &Term) -> Result<Path, String> {
         let mut seen = FxHashSet::default();
         crate::expansion::shared(g, || Self::parse_guarded(g, node, &mut seen))
+    }
+
+    /// The length of its IRIs.
+    #[cfg(feature = "query-budget")]
+    pub(crate) fn text_len(&self) -> usize {
+        match self {
+            Path::Predicate(iri) => iri.len(),
+            Path::Inverse(p) | Path::ZeroOrMore(p) | Path::OneOrMore(p) | Path::ZeroOrOne(p) => {
+                p.text_len()
+            }
+            Path::Sequence(parts) | Path::Alternative(parts) => {
+                parts.iter().map(Path::text_len).sum()
+            }
+        }
     }
 
     fn parse_guarded(

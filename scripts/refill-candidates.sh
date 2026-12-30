@@ -223,7 +223,7 @@ ALL_BRANCHES="$(printf '%s\n%s\n' "$CONTENTION_BRANCHES" "$WT_BRANCHES" | sed '/
 is_contended() {
   local surface="$1"
   [ -n "$surface" ] || return 1
-  printf '%s\n' "$ALL_BRANCHES" | grep -qiF -- "$surface"
+  grep -qiF -- "$surface" <<< "$ALL_BRANCHES"
 }
 
 # --- 2. read bd ready and group by inferred surface ------------------------------------

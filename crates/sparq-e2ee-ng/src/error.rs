@@ -37,10 +37,11 @@ pub enum Error {
     Decrypt,
     /// A signature (author, publisher, or admin) did not verify.
     BadSignature,
-    /// An authenticated structural link did not check out: a Merkle child's
-    /// digest, level, or bound position disagreed with what its encrypted parent
-    /// recorded. Distinguished from [`Error::Malformed`] because the bytes
-    /// parsed fine — they simply are not the bytes that were linked.
+    /// An authenticated link did not check out: a Merkle child's digest, level, or
+    /// bound position disagreed with what its encrypted parent recorded, or a read
+    /// secret is not the one an admin-signed record names. Distinguished from
+    /// [`Error::Malformed`] because the bytes parsed fine — they simply are not the
+    /// bytes that were linked.
     Integrity(&'static str),
     /// A cryptographic key or point encoding was invalid.
     BadKey(&'static str),

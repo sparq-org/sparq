@@ -367,7 +367,7 @@ Mohassel-Sadeghian PFE (eprint 2013/137); ORQ (eprint 2025/1657); Dutta (eprint 
 ## 5. Benchmark matrix (security × N × query class × data scale) + metrics + methodology
 
 **Current state:** sparq-mpc has NO benchmarks (no `benches/`, not in
-`bench/benchmarks.toml`, not in the dashboard). M6 is the empty milestone. All
+`bench/benchmarks.d/`, not in the dashboard). M6 is the empty milestone. All
 performance evidence is qualitative prose. The `insecure-test-rng` feature exists
 precisely for reproducible benches. CRITICAL HONESTY CONSTRAINT: the crate is an
 in-process simulation, so the dominant real-world cost (rounds × RTT, bytes) is NOT
@@ -474,7 +474,7 @@ orphan-proof self-terminate.
 - **Conclave (EuroSys'19):** N-party semi-honest hybrid MPC+cleartext; STP/hybrid
   annotations trade a *quantified* leak for ≥7× (often orders-of-magnitude); full TPC-H
   SF-10. Lesson: leakage-for-speed is real but must be a DECLARED bounded leak (RQ2a).
-- **Senate (USENIX'21):** N-party MALICIOUSLY secure (the standout); MPC-decomposition +
+- **Senate (USENIX'21):** N-party MPC with a malicious adversary. Decomposition +
   a planner that runs sub-circuits on party-subsets in parallel; up to 145× over prior
   malicious MPC. Lesson: malicious N-party relational analytics IS achievable, and
   decomposition+planning is what makes it tractable — directly relevant to sparq's
@@ -515,9 +515,8 @@ orphan-proof self-terminate.
 
 ### 6.3 The verdict (the realistic envelope of MPC+SPARQL)
 
-**Every published graph/SPARQL crypto system is semi-honest AND/OR confidentiality-only
-AND/OR conjunctive-only. Malicious-secure, attested-input, full-SPARQL federation has
-ZERO published instances.** The relational line (Senate/Secrecy/ORQ) shows malicious +
+**None of the graph/SPARQL systems reviewed here combines protection against malicious
+parties, attested inputs and full SPARQL federation.** The relational line (Senate/Secrecy/ORQ) shows malicious +
 multi-operator IS possible but at minutes-per-query on LAN with joins as the dominant
 cost, and it carries neither attestation (guarantee C) nor global-IRI keys. sparq's
 distinguishing bets — global IRIs as cross-credential join keys (vs node-local ids in
@@ -687,5 +686,5 @@ SNARKs (2025); S&S 2022 MPC survey; MP-SPDZ framework.
 **In-repo ground truth:** `crates/sparq-mpc/src/{backend,shamir,robust,join,proof,holder,
 partial,field,rng}.rs`, `crates/sparq-mpc/{PLAN.md,Cargo.toml}`;
 `research/mpc-zkp-research-and-architecture.md` §3–5;
-`research/mpc-m4-distributed-sig-feasibility.md`; `bench/{benchmarks.toml,ec2-bench.sh,
+`research/mpc-m4-distributed-sig-feasibility.md`; `bench/{benchmarks.d/,ec2-bench.sh,
 dashboard/}`; `crates/sparq-engine/src/exec.rs` (clear-text operator evaluators).

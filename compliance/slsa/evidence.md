@@ -125,13 +125,13 @@ permissions: { contents: read, packages: write, id-token: write, attestations: w
 | Two-person review (AR) | `CODEOWNERS` (catch-all `@jeswr` + high-risk path overrides); `docs/branch-protection.md` records zero required approving reviews, no required code-owner review, no stale-review dismissal, and an always-on repository-administrator bypass; the automated landing path does not use the bypass |
 | Protected branch (AR) | `docs/branch-protection.md` — linear history, block force-push, block deletion |
 | Single required gate (partial) | `.github/workflows/ci-fast.yml` (`ci-fast`: clippy `-D warnings` + nextest/doctests on the core crates + the W3C SPARQL conformance ratchet); required-check record in `docs/branch-protection.md`. The former `ci-summary / gate` aggregator is deleted, so no other status check blocks a merge (CodeQL alerts still block through the ruleset's code-scanning rule) |
-| Trusted dep sources (IV, post-merge) | `deny.toml [sources]` (`unknown-registry/unknown-git = "deny"`); checked by `supply-chain.yml` (`supply-chain-gates` job) step `cargo deny check … sources` on push to `main` + nightly |
-| Per-dep audit attest (IV, post-merge) | `supply-chain/{config.toml,audits.toml,imports.lock}`; checked by `supply-chain.yml` (`supply-chain-gates` job) step `cargo vet --locked` on push to `main` + nightly |
-| Vuln gate (IV, post-merge) | `supply-chain.yml` (`supply-chain-gates` job) step `cargo deny check advisories` on push to `main` + nightly; `dependency-monitoring.yml` daily watchdog |
+| Trusted dep sources (IV, post-merge) | `deny.toml [sources]` (`unknown-registry/unknown-git = "deny"`); checked by `supply-chain.yml` (`supply-chain-gates` job) step `cargo deny check … sources` after merges to `main` + nightly |
+| Per-dep audit attest (IV, post-merge) | `supply-chain/{config.toml,audits.toml,imports.lock}`; checked by `supply-chain.yml` (`supply-chain-gates` job) step `cargo vet --locked` after merges to `main` + nightly |
+| Vuln gate (IV, post-merge) | `supply-chain.yml` (`supply-chain-gates` job) step `cargo deny check advisories` after merges to `main` + nightly; `dependency-monitoring.yml` daily watchdog |
 | Least-privilege tokens (IV) | top-level `permissions: contents: read` in every workflow; `persist-credentials: false` on `scorecard.yml` checkout |
 | Disclosure channel (IV) | `.well-known/security.txt` (RFC 9116) + `SECURITY.md` |
 
-- **Verify (vet/deny):** the steps run on push to `main`, nightly and `workflow_dispatch` —
+- **Verify (vet/deny):** the steps run after merges to `main`, nightly and `workflow_dispatch` —
   **not** on pull requests, and they are not required checks (the only required check is
   `ci-fast`, `docs/branch-protection.md`). A new unaudited/banned dependency is therefore
   **detected post-merge** (red `main` run / nightly), not rejected before merge; to check a
@@ -141,7 +141,7 @@ permissions: { contents: read, packages: write, id-token: write, attestations: w
 
 **File:** `.github/workflows/scorecard.yml`.
 
-- `ossf/scorecard-action@4eaacf0…` with `publish_results: true` (push-to-main + weekly);
+- `ossf/scorecard-action@4eaacf0…` with `publish_results: true` (weekly);
   uploads SARIF to code-scanning + the public OpenSSF dashboard. Scorecard's own checks
   (`Pinned-Dependencies`, `Token-Permissions`, `Branch-Protection`, `Signed-Releases`,
   `SAST`) corroborate several rows above.

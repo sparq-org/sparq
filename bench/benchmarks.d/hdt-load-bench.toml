@@ -1,0 +1,12 @@
+[[benchmark]]
+id          = "hdt-load-bench"
+name        = "sparq-hdt load throughput (HDT vs gzipped N-Triples)"
+category    = "ingest"
+measures    = "load wall-clock: HDT archive vs gzipped N-Triples on ~1M synthetic triples"
+invoke      = "cargo run --release -p sparq-hdt --example bench_load"
+source      = "crates/sparq-hdt/examples/bench_load.rs"
+dataset     = "1M synthetic triples; generates crates/sparq-hdt/bench-data/ on first run (gitignored)"
+quiet_box_sensitive = true
+pinning     = "N_TRIPLES const = 1_000_000"
+records_to  = "stdout"
+status      = "ok"

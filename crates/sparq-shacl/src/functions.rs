@@ -66,14 +66,12 @@ fn with_context<T>(context: &Arc<Context>, f: impl FnOnce() -> T) -> T {
     }
     CONTEXT.with(|c| c.borrow_mut().push(context.clone()));
     let _guard = Guard;
-    f()
+    context.limits.scope(f)
 }
 
 /// The limits of the enclosing validation, also on an engine worker thread.
 pub(crate) fn limits() -> Limits {
-    CONTEXT
-        .with(|c| c.borrow().last().map(|ctx| ctx.limits.clone()))
-        .unwrap_or_else(Limits::current)
+    Limits::current()
 }
 
 pub(crate) fn with_validation<T>(
@@ -314,6 +312,42 @@ fn build_registry(context: Option<&Arc<Context>>, functions: Vec<Term>) -> Funct
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "query-budget")]
+    #[test]
+    fn worker_function_query_stops_the_callers_validation() {
+        let data = Graph::load_str("<urn:a> <urn:p> 1, 2 .", "turtle").unwrap();
+        let shapes = Graph::load_str(
+            r#"@prefix sh: <http://www.w3.org/ns/shacl#> .
+               <urn:read> a sh:ListParameterExpressionFunction ;
+                 sh:bodyExpression [ sh:select "SELECT ?x { ?s ?p ?x }" ] ."#,
+            "turtle",
+        )
+        .unwrap();
+        let budget = sparq_engine::QueryBudget {
+            max_rows: Some(1),
+            ..Default::default()
+        };
+        let result = crate::with_query_budget(budget, |_| {
+            with_validation(&data, &shapes, SeverityPolicy::Shacl12, || {
+                // Dispatch the registered function on a fresh thread, independent
+                // of how many workers the engine chooses for a small query.
+                let registry = CONTEXT
+                    .with_borrow(|stack| stack.last().unwrap().registry.get().unwrap().clone());
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let _ = sparq_engine::query_with_functions(
+                            &data,
+                            "SELECT (<urn:read>() AS ?x) WHERE {}",
+                            &registry,
+                        )
+                        .unwrap();
+                    });
+                });
+            });
+        });
+        assert_eq!(result.unwrap_err(), "query budget exceeded (max-rows)");
+    }
 
     #[test]
     #[cfg(feature = "shacl-af")]

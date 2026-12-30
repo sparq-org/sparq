@@ -57,7 +57,10 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${HERE}/../.." && pwd)"
-cd "${ROOT}"
+cd "$ROOT"
+# shellcheck source=scripts/lib/same-box.sh
+source "$HERE/../lib/same-box.sh"
+sb_init update-same-box
 
 ITERS="${ITERS:-200}"
 TIMEOUT_S="${TIMEOUT_S:-300}"
@@ -81,32 +84,8 @@ if [[ "${SMOKE}" == "1" ]]; then
   ITERS=5
 fi
 
-log() { printf '[update-same-box] %s\n' "$*" >&2; }
-want() { [[ " ${ONLY} " == *" $1 "* ]]; }
-docker_ok() { docker info >/dev/null 2>&1; }
-
-mkdir -p "${OUT_DIR}"
-TMP="$(mktemp -d /tmp/update-same-box.XXXXXX)"
-
-# --- Cleanup: stop servers on EXIT -------------------------------------------
-SPARQ_PID=""
-FUSEKI_PID=""
-OXI_CID=""
-
-cleanup() {
-  if [[ -n "${SPARQ_PID}" ]]; then
-    kill "${SPARQ_PID}" 2>/dev/null || true
-  fi
-  if [[ -n "${FUSEKI_PID}" ]]; then
-    kill "${FUSEKI_PID}" 2>/dev/null || true
-    wait "${FUSEKI_PID}" 2>/dev/null || true
-  fi
-  if [[ -n "${OXI_CID}" ]]; then
-    docker stop "${OXI_CID}" >/dev/null 2>&1 || true
-  fi
-  rm -rf "${TMP}"
-}
-trap 'cleanup' EXIT
+mkdir -p "$OUT_DIR"
+sb_scratch update-same-box
 
 GIT_COMMIT="$(git -C "${ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 
@@ -123,25 +102,15 @@ if want sparq; then
     "${SPARQ_BIN}" --addr "127.0.0.1:${SPARQ_PORT}" \
       > "${TMP}/sparq-server.log" 2>&1 &
     SPARQ_PID=$!
-    # probe until ready using sparq's built-in health-probe (up to 30 s)
-    _ready=0
-    for _i in $(seq 1 60); do
-      if "${SPARQ_BIN}" --health-probe \
-            --health-probe-addr "127.0.0.1:${SPARQ_PORT}" \
-            >/dev/null 2>&1; then
-        _ready=1
-        break
-      fi
-      sleep 0.5
-    done
-    if [[ "${_ready}" == "1" ]]; then
+    sb_defer sb_stop_pid "$SPARQ_PID"
+    if sb_wait_ready 30 0.5 sb_pid_alive "$SPARQ_PID" "$TMP/sparq-server.log" \
+        sb_timed "$SPARQ_BIN" --health-probe --health-probe-addr "127.0.0.1:${SPARQ_PORT}"; then
       SPARQ_STATUS=ok
       SPARQ_VERSION="${GIT_COMMIT}"
       log "sparq-server ready (pid ${SPARQ_PID})"
     else
       log "sparq-server did not become ready in 30 s; status=absent"
-      kill "${SPARQ_PID}" 2>/dev/null || true
-      SPARQ_PID=""
+      sb_release
     fi
   else
     log "sparq-server binary not found after build; status=absent"
@@ -172,26 +141,15 @@ if want fuseki; then
       --port="${FUSEKI_PORT}" --update --mem /ds \
       > "${TMP}/fuseki.log" 2>&1 &
     FUSEKI_PID=$!
-    # probe the Fuseki ping endpoint (up to 30 s)
-    _ready=0
-    for _i in $(seq 1 60); do
-      if curl -sf --max-time 1 \
-            "http://127.0.0.1:${FUSEKI_PORT}/\$/ping" \
-            >/dev/null 2>&1; then
-        _ready=1
-        break
-      fi
-      sleep 0.5
-    done
-    if [[ "${_ready}" == "1" ]]; then
+    sb_defer sb_stop_pid "$FUSEKI_PID"
+    if sb_wait_ready 30 0.5 sb_pid_alive "$FUSEKI_PID" "$TMP/fuseki.log" \
+        sb_timed curl -sf --max-time 1 "http://127.0.0.1:${FUSEKI_PORT}/\$/ping"; then
       FUSEKI_STATUS=ok
       FUSEKI_VER="apache-jena-fuseki-${FUSEKI_VERSION}"
       log "Fuseki ready (pid ${FUSEKI_PID})"
     else
-      log "Fuseki did not become ready in 30 s; status=absent. Log tail:"
-      tail -20 "${TMP}/fuseki.log" >&2 || true
-      kill "${FUSEKI_PID}" 2>/dev/null || true
-      FUSEKI_PID=""
+      log "Fuseki did not become ready in 30 s; status=absent"
+      sb_release
     fi
   else
     log "fuseki SKIP: ${FUSEKI_SKIP}; status=absent"
@@ -203,31 +161,21 @@ OXI_STATUS=absent
 OXI_VERSION=""
 OXI_IMAGE="oxigraph/oxigraph"
 if want oxigraph; then
-  if docker_ok; then
+  if sb_docker_up; then
     log "pulling ${OXI_IMAGE} (if not cached)..."
-    if timeout 120 docker pull "${OXI_IMAGE}" >/dev/null 2>&1; then
+    if sb_timed 120 docker pull "${OXI_IMAGE}" >/dev/null 2>&1; then
       log "starting Oxigraph on 127.0.0.1:${OXI_PORT}"
-      OXI_CID="$(docker run -d --rm \
+      sb_detach 120 stop --rm \
         -p "127.0.0.1:${OXI_PORT}:7878" \
-        "${OXI_IMAGE}" 2>/dev/null)"
-      # probe the root endpoint (up to 30 s)
-      _ready=0
-      for _i in $(seq 1 60); do
-        if curl -sf --max-time 1 "http://127.0.0.1:${OXI_PORT}/" \
-              >/dev/null 2>&1; then
-          _ready=1
-          break
-        fi
-        sleep 0.5
-      done
-      if [[ "${_ready}" == "1" ]]; then
+        "${OXI_IMAGE}" 2>/dev/null
+      if sb_wait_ready 30 0.5 sb_container_alive "$SB_CID" - \
+          sb_timed curl -sf --max-time 1 "http://127.0.0.1:${OXI_PORT}/"; then
         OXI_STATUS=ok
         OXI_VERSION="${OXI_IMAGE}"
-        log "Oxigraph ready (container ${OXI_CID})"
+        log "Oxigraph ready (container ${SB_CID})"
       else
         log "Oxigraph did not become ready in 30 s; status=absent"
-        docker stop "${OXI_CID}" >/dev/null 2>&1 || true
-        OXI_CID=""
+        sb_release
       fi
     else
       log "docker pull ${OXI_IMAGE} failed; oxigraph status=absent"
@@ -261,14 +209,11 @@ if [[ "${#COMPARE_ARGS[@]}" -gt 0 ]]; then
     COMPARE_ARGS+=(--sparq "")
   fi
   log "running compare.py: iters=${ITERS}, engines=[${COMPARE_ARGS[*]}]"
-  set +e
-  timeout "${TIMEOUT_S}" \
+  sb_timed "${TIMEOUT_S}" \
       python3 "${ROOT}/bench/pss-update-set/compare.py" \
       "${ITERS}" "${COMPARE_ARGS[@]}" \
       --json-out "${COMPARE_JSON}" \
-      > "${COMPARE_LOG}" 2>&1
-  COMPARE_EXIT=$?
-  set -e
+      > "${COMPARE_LOG}" 2>&1 || COMPARE_EXIT=$?
   if [[ "${COMPARE_EXIT}" -ne 0 ]]; then
     log "compare.py exited non-zero or timed out (see ${COMPARE_LOG})"
     # A parity-gate failure is measured output: compare.py writes its
@@ -288,19 +233,7 @@ else
 fi
 
 # ---- 6. Stop servers before assembling the envelope -------------------------
-if [[ -n "${SPARQ_PID}" ]]; then
-  kill "${SPARQ_PID}" 2>/dev/null || true
-  SPARQ_PID=""
-fi
-if [[ -n "${FUSEKI_PID}" ]]; then
-  kill "${FUSEKI_PID}" 2>/dev/null || true
-  wait "${FUSEKI_PID}" 2>/dev/null || true
-  FUSEKI_PID=""
-fi
-if [[ -n "${OXI_CID}" ]]; then
-  docker stop "${OXI_CID}" >/dev/null 2>&1 || true
-  OXI_CID=""
-fi
+sb_teardown
 
 # ---- 7. Assemble the envelope (canonical-competitor-results JSON shape) -----
 TS="$(date -u +%Y%m%dT%H%M%SZ)"

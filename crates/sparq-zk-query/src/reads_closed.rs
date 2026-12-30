@@ -17,9 +17,6 @@ impl ReadSite {
     pub fn name(&self, node: usize) -> String {
         format!("closed_reads_{node}_{}", self.input)
     }
-    pub fn profiled(&self) -> bool {
-        self.profiles.iter().any(|&p| p != READ_ALL)
-    }
 }
 fn profiles(p: &Predicate, plan: &Plan, out: &mut BTreeMap<Var, u32>) {
     match p {

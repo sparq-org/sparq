@@ -9,12 +9,7 @@
 #   and delete the index. The old same-box gather inlined a
 #   fragile version of this in gather-ec2-sparql.sh's user-data heredoc with NO server
 #   teardown and weak bounds, so a failed/slow index build or a server that never became
-#   ready left the gather hanging (~53 min observed) and could leak a running container.
-#
-#   This script is the SELF-CONTAINED, BOUNDED, ORPHAN-SAFE recipe. Every external process
-#   it starts (the QLever server container) and every byte of scratch it writes (the temp
-#   index dir) is removed by an EXIT trap — on success, on failure, on timeout, on SIGINT.
-#   Every wait is hard-bounded; there is no unbounded poll anywhere.
+#   ready left the gather hanging and could leak a running container.
 #
 # USAGE
 #   scripts/qlever-same-box.sh <corpus-file> <format> <queries-dir> <iters> <out-tsv>
@@ -39,6 +34,7 @@
 #   QLEVER_JOBS         ServerMain worker threads    (default 4)
 #   QLEVER_MIN_FREE_GB  abort index if free disk <   (default 10)
 #   QLEVER_NAME         container name               (default qlever-srv-$$)
+#   SAME_BOX_MEMORY_MAX Docker memory limit for index and server, no swap (default unset)
 #
 # OUTPUT TSV FORMAT (matches the harness's <name>\t<rows>\t<best_us>):
 #   q01<TAB>123<TAB>4567.8        — rows + best wall micros over <iters> runs
@@ -46,19 +42,13 @@
 # The caller (gather-ec2-sparql.sh) JSON-encodes this file into the same-box envelope's
 # "qlever_tsv" field and sets qlever_status from this script's exit code.
 #
-# ORPHAN-SAFETY / BOUNDEDNESS GUARANTEES (the bug this fixes):
-#   * trap-cleanup ALWAYS runs (EXIT) and: docker rm -f the server container (idempotent,
-#     never errors if absent) + rm -rf the temp index dir. No orphan server, no leaked disk.
-#   * docker pull / IndexBuilderMain / each HTTP query all run under `timeout` — no step can
-#     block forever. The readiness poll is a bounded for-loop, not `while :`.
-#   * df guard before the (disk-heavy) index build; refuses to start if free space is low.
 set -euo pipefail
 
-CORPUS="${1:?usage: qlever-same-box.sh <corpus> <ttl|nt> <queries-dir> <iters> <out-tsv>}"
-FORMAT="${2:?missing format (ttl|nt)}"
-QUERIES_DIR="${3:?missing queries dir}"
-ITERS="${4:?missing iters}"
-OUT_TSV="${5:?missing out-tsv}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/same-box.sh
+source "$SCRIPT_DIR/lib/same-box.sh"
+sb_init qlever
+sb_http_inputs 1 "$@"
 
 QLEVER_IMAGE="${QLEVER_IMAGE:-docker.io/adfreiburg/qlever:latest}"
 QLEVER_PORT="${QLEVER_PORT:-7001}"
@@ -69,24 +59,7 @@ QLEVER_QUERY_TIMEOUT="${QLEVER_QUERY_TIMEOUT:-60}"
 QLEVER_JOBS="${QLEVER_JOBS:-4}"
 QLEVER_MIN_FREE_GB="${QLEVER_MIN_FREE_GB:-10}"
 QLEVER_NAME="${QLEVER_NAME:-qlever-srv-$$}"
-HTTP_PROFILE="${HTTP_PROFILE:-0}"
 
-# sq-7d3dj.34: HTTP_PROFILE=1 routes the query loop through the SHARED
-# scripts/bench-adapters/http_sparql_adapter.py in --profile mode (6-col rows: keep-alive
-# + fresh-connect full-request latency AND TTFB). The default 3-col inline loop below is
-# byte-for-byte unchanged.
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ADAPTER="$SCRIPT_DIR/bench-adapters/http_sparql_adapter.py"
-
-log()  { printf '[qlever] %s\n' "$*" >&2; }
-die()  { printf '[qlever] ERROR: %s\n' "$*" >&2; exit 1; }
-have() { command -v "$1" >/dev/null 2>&1; }
-
-case "$FORMAT" in ttl|nt) ;; *) die "format must be 'ttl' or 'nt' (got '$FORMAT')" ;; esac
-case "$ITERS" in ''|*[!0-9]*) die "iters must be a positive integer (got '$ITERS')" ;; esac
-[ "$ITERS" -ge 1 ] || die "iters must be >= 1"
-[ -f "$CORPUS" ] || die "corpus file not found: $CORPUS"
-[ -d "$QUERIES_DIR" ] || die "queries dir not found: $QUERIES_DIR"
 have docker || die "docker not installed (required for the QLever image)"
 # sq-vw3ax.12.1 — DAEMON PREFLIGHT (fixes the Wave-0 fast-fail). Wave 0 apt-installed
 # docker.io but the daemon never came up (`systemctl start docker` swallowed by `|| true`), so
@@ -95,40 +68,18 @@ have docker || die "docker not installed (required for the QLever image)"
 # an opaque ~9s cascade recorded only as qlever_status:"failed". Probe the daemon ONCE, up front,
 # and die with an ACTIONABLE message instead. (gather-ec2-sparql.sh now also does
 # `systemctl enable --now docker` + a socket wait before invoking this recipe.)
-docker info >/dev/null 2>&1 || die "Docker daemon not reachable (start it: 'sudo systemctl enable --now docker' and wait for the socket) — refusing to run; this is the Wave-0 fast-fail (binary present, daemon down)"
-have python3 || die "python3 required (HTTP query client + TSV emit)"
+sb_docker_up || die "Docker daemon not reachable (start it: 'sudo systemctl enable --now docker' and wait for the socket) — refusing to run; this is the Wave-0 fast-fail (binary present, daemon down)"
 
-# ---- scratch index dir + ALWAYS-RUN teardown -------------------------------------------
-INDEX_DIR="$(mktemp -d "${TMPDIR:-/tmp}/qlever-idx.XXXXXX")"
-INDEX_BASE="$INDEX_DIR/idx"   # IndexBuilderMain -i base name (writes idx.* alongside)
-
-cleanup() {
-  set +e
-  # sq-52fo: tear the server container down UNCONDITIONALLY (rm -f is idempotent —
-  # exits 0 even if the container was never created or already gone), then drop the temp
-  # index. This is the fix for the leaked-server / leaked-disk bug: it fires on success,
-  # on `die`, on a `timeout` SIGTERM bubbling up, and on Ctrl-C.
-  docker rm -f "$QLEVER_NAME" >/dev/null 2>&1
-  rm -rf "$INDEX_DIR" >/dev/null 2>&1
-  log "teardown: removed container '$QLEVER_NAME' (if any) + index dir"
-}
-trap cleanup EXIT
-trap 'exit 130' INT TERM   # ensure the EXIT trap runs on signal
-
-# ---- df guard (index build is the disk-heavy step) -------------------------------------
-free_gb="$(df -BG --output=avail "$INDEX_DIR" 2>/dev/null | tail -1 | tr -dc '0-9' || true)"
-if [ -n "$free_gb" ]; then
-  log "disk: ${free_gb} GB free (floor ${QLEVER_MIN_FREE_GB} GB)"
-  [ "$free_gb" -ge "$QLEVER_MIN_FREE_GB" ] \
-    || die "free disk ${free_gb} GB < floor ${QLEVER_MIN_FREE_GB} GB — refusing QLever index build"
-else
-  log "could not read free disk space; skipping df guard"
-fi
+sb_scratch qlever-idx "$QLEVER_MIN_FREE_GB"
+INDEX_DIR="$TMP"
+INDEX_BASE="$INDEX_DIR/idx"
 
 # ---- 0. pull the image (bounded) -------------------------------------------------------
-log "pulling $QLEVER_IMAGE (<= ${QLEVER_PULL_TIMEOUT}s)"
-timeout "$QLEVER_PULL_TIMEOUT" docker pull -q "$QLEVER_IMAGE" \
-  || log "pull failed/slow — continuing with any locally cached image"
+if [ "${SAME_BOX_PREPULLED:-0}" != 1 ]; then
+  log "pulling $QLEVER_IMAGE (<= ${QLEVER_PULL_TIMEOUT}s)"
+  sb_timed "$QLEVER_PULL_TIMEOUT" docker pull -q "$QLEVER_IMAGE" \
+    || log "pull failed/slow — continuing with any locally cached image"
+fi
 
 # Resolve a host path the container can bind-mount. Both the corpus and the index dir are
 # mounted read-only/read-write respectively under /data.
@@ -151,7 +102,16 @@ CORPUS_FILE="$(basename "$CORPUS")"
 # index dir Just Work regardless of the host uid. The binaries live in /qlever (already on PATH).
 #   qlever-index -i <base> -F <fmt> -f <file>   (writes <base>.index.* files)
 log "building index (<= ${QLEVER_INDEX_TIMEOUT}s) from $CORPUS_FILE [$FORMAT]"
-if timeout "$QLEVER_INDEX_TIMEOUT" docker run --rm -u 0:0 --entrypoint qlever-index \
+memory_args=()
+if [ -n "${SAME_BOX_MEMORY_MAX:-}" ]; then
+  memory_args+=("--memory=$SAME_BOX_MEMORY_MAX" "--memory-swap=$SAME_BOX_MEMORY_MAX")
+fi
+index_args=("${memory_args[@]}")
+if [ -n "${QLEVER_INDEX_NAME:-}" ]; then
+  index_args+=(--name "$QLEVER_INDEX_NAME" --cidfile "$TMP/index.cid")
+  sb_defer _sb_stop_container "$TMP/index.cid" rm -f
+fi
+if sb_timed "$QLEVER_INDEX_TIMEOUT" docker run --rm "${index_args[@]}" -u 0:0 --entrypoint qlever-index \
       -v "$CORPUS_DIR":/in:ro -v "$INDEX_DIR":/data \
       "$QLEVER_IMAGE" \
       -i /data/idx -F "$FORMAT" -f "/in/$CORPUS_FILE" \
@@ -171,106 +131,22 @@ fi
 #   -p <port>   listen port
 #   -j <n>      simultaneous queries
 # Bypass the entrypoint + run as root (same reasons as the index build). Run detached (-d)
-# with a fixed --name so teardown can target it; publish the port.
+# with a fixed --name and publish the port.
 log "starting qlever-server on :$QLEVER_PORT (container '$QLEVER_NAME')"
-docker rm -f "$QLEVER_NAME" >/dev/null 2>&1 || true   # belt-and-braces: no stale same-name
-docker run -d --name "$QLEVER_NAME" -u 0:0 --entrypoint qlever-server \
+server_args=()
+if [ -n "${QLEVER_SERVER_TIMEOUT:-}" ]; then
+  server_args+=(--default-query-timeout "${QLEVER_SERVER_TIMEOUT}s")
+fi
+sb_detach "$QLEVER_PULL_TIMEOUT" rm --name "$QLEVER_NAME" "${memory_args[@]}" -u 0:0 --entrypoint qlever-server \
   -p "${QLEVER_PORT}:${QLEVER_PORT}" \
   -v "$INDEX_DIR":/data "$QLEVER_IMAGE" \
-  -i /data/idx -p "$QLEVER_PORT" -j "$QLEVER_JOBS" >/dev/null \
+  -i /data/idx -p "$QLEVER_PORT" -j "$QLEVER_JOBS" "${server_args[@]}" \
   || die "failed to start qlever-server container"
 
-# Bounded readiness poll — a FOR loop with a hard count, NOT `while :`. Probes a trivial
-# query; the server answers it once the index is mmapped and the HTTP listener is up.
-PROBE='SELECT * WHERE { ?s ?p ?o } LIMIT 1'
-ready=0
-poll_n=$(( QLEVER_READY_TIMEOUT / 2 ))
-[ "$poll_n" -ge 1 ] || poll_n=1
-for _ in $(seq 1 "$poll_n"); do
-  # If the container has already died, stop polling immediately (don't burn the budget).
-  if ! docker ps --filter "name=^${QLEVER_NAME}$" --filter status=running -q | grep -q .; then
-    log "server container exited during startup — dumping last logs:"
-    docker logs --tail 30 "$QLEVER_NAME" >&2 2>&1 || true
-    die "QLever server did not stay up"
-  fi
-  if curl -fsS --max-time 5 \
-      --data-urlencode "query=$PROBE" \
-      -H 'Accept: application/sparql-results+json' \
-      "http://localhost:${QLEVER_PORT}" >/dev/null 2>&1; then
-    ready=1; break
-  fi
-  sleep 2
-done
-[ "$ready" = 1 ] || die "server not ready within ${QLEVER_READY_TIMEOUT}s — aborting (no hang)"
+ENDPOINT="http://localhost:${QLEVER_PORT}"
+sb_client "http://127.0.0.1:${QLEVER_PORT}/" "$QLEVER_NAME"
+sb_wait_ready "$QLEVER_READY_TIMEOUT" 2 sb_container_alive "$SB_CID" - sb_sparql_probe "$ENDPOINT"
 log "server ready"
 
-# ---- 3. RUN QUERIES over HTTP, emit TSV ------------------------------------------------
-# One bounded HTTP request per (query, iter); min wall micros over <iters>. The Python
-# client uses urllib (always present) with a per-request timeout, so a single slow query
-# cannot exceed QLEVER_QUERY_TIMEOUT and the whole loop is bounded by
-# (#queries * iters * QLEVER_QUERY_TIMEOUT) in the absolute worst case.
-: > "$OUT_TSV"
-shopt -s nullglob
-any_ok=0
-for q in "$QUERIES_DIR"/*.rq; do
-  name="$(basename "$q" .rq)"
-  if [ "$HTTP_PROFILE" = "1" ]; then
-    # 6-col profile rows via the shared adapter (keep-alive/fresh + TTFB). brace-group
-    # `|| true` is LOAD-BEARING under set -euo pipefail (see fuseki-same-box.sh).
-    row="$({ timeout "$QLEVER_QUERY_TIMEOUT" python3 "$ADAPTER" \
-               --endpoint "http://localhost:${QLEVER_PORT}" --query-file "$q" \
-               --engine qlever --iters "$ITERS" --profile 2>/dev/null || true; } \
-           | awk -F'\t' -v n="$name" 'NR==1{$1=n; print}' OFS='\t')"
-    [ -n "$row" ] || row="$name	ERROR	qlever"
-    printf '%s\n' "$row" >> "$OUT_TSV"
-    case "$row" in *$'\tERROR\t'*) ;; *) any_ok=1 ;; esac
-    continue
-  fi
-  row="$(QLEVER_PORT="$QLEVER_PORT" QLEVER_QUERY_TIMEOUT="$QLEVER_QUERY_TIMEOUT" ITERS="$ITERS" \
-    python3 - "$q" "$name" <<'PY'
-import os, sys, time, json, urllib.parse, urllib.request
-qf, name = sys.argv[1], sys.argv[2]
-port = os.environ["QLEVER_PORT"]
-to   = float(os.environ["QLEVER_QUERY_TIMEOUT"])
-iters = int(os.environ["ITERS"])
-endpoint = f"http://localhost:{port}"
-query = open(qf, encoding="utf-8").read()
-best = None
-rows = "ERROR"
-for _ in range(iters):
-    data = urllib.parse.urlencode({"query": query}).encode()
-    req = urllib.request.Request(
-        endpoint, data=data,
-        headers={"Accept": "application/sparql-results+json"})
-    t = time.perf_counter()
-    try:
-        with urllib.request.urlopen(req, timeout=to) as r:
-            obj = json.loads(r.read())
-    except Exception:
-        rows = "ERROR"; best = None; break
-    res = obj.get("results")
-    if isinstance(res, dict) and "bindings" in res:
-        rows = len(res["bindings"])
-    elif "boolean" in obj:
-        rows = 1 if obj["boolean"] else 0
-    else:
-        rows = "ERROR"; best = None; break
-    us = (time.perf_counter() - t) * 1e6
-    best = us if best is None else min(best, us)
-if rows == "ERROR" or best is None:
-    print(f"{name}\tERROR\tqlever")
-else:
-    print(f"{name}\t{rows}\t{best:.1f}")
-PY
-)"
-  printf '%s\n' "$row" >> "$OUT_TSV"
-  case "$row" in *$'\tERROR\t'*) ;; *) any_ok=1 ;; esac
-done
-shopt -u nullglob
-
-log "wrote $OUT_TSV:"
-cat "$OUT_TSV" >&2 || true
-
-# trap cleanup tears down the server + index on the way out (any exit path).
-[ "$any_ok" = 1 ] || die "no query produced a non-ERROR row"
-log "done (>=1 query succeeded)"
+# Ordinary QLever rows use one decimal place. Profile rows use integers.
+sb_http_queries qlever "$QLEVER_QUERY_TIMEOUT" decimal

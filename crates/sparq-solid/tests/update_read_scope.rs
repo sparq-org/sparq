@@ -309,9 +309,8 @@ fn reopen(dir: &std::path::Path) -> PodStore {
     s
 }
 
-/// A variable-target update is durable, and so are later writes. On a directory-backed
-/// store a multi-operation request that includes one is refused and changes neither memory
-/// nor disk, while a multi-operation request with static targets still runs.
+/// A variable-target update and subsequent writes survive reopening. A denied
+/// variable target discards even a preceding graph removal.
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn variable_target_updates_stay_durable() {
@@ -337,18 +336,22 @@ fn variable_target_updates_stay_durable() {
     std::fs::remove_dir_all(&dir).ok();
 
     let (mut s, dir) = durable_store("refused");
-    let before = out(&s);
+    let before = snapshot(&s);
+    let journal = dir.join("txn.log");
+    let original = std::fs::read(&journal).unwrap();
     let e = s
         .update_as(
             &bob(),
-            "INSERT DATA { GRAPH <https://pod.ex/out> { <urn:m> <urn:p> \"multi\" } } ; \
-             INSERT { GRAPH ?g { <urn:f> <urn:p> \"var\" } } USING NAMED <https://pod.ex/out> WHERE { GRAPH ?g { } }",
+            "DROP GRAPH <https://pod.ex/wonly> ; \
+             INSERT DATA { GRAPH <https://pod.ex/out> { <urn:m> <urn:p> \"multi\" } } ; \
+             INSERT { GRAPH ?g { <urn:f> <urn:p> \"var\" } } WHERE { GRAPH ?g { } }",
         )
-        .expect_err("a variable target must be sent on its own");
-    assert!(e.contains("directory-backed store"), "{e}");
-    assert_eq!(out(&s), before, "memory changed");
+        .expect_err("pub is read-only");
+    assert!(e.contains("https://pod.ex/pub"), "{e}");
+    assert_eq!(snapshot(&s), before, "memory changed");
+    assert_eq!(std::fs::read(&journal).unwrap(), original);
     drop(s);
-    assert_eq!(out(&reopen(&dir)), before, "disk changed");
+    assert_eq!(snapshot(&reopen(&dir)), before, "disk changed");
     std::fs::remove_dir_all(&dir).ok();
 }
 

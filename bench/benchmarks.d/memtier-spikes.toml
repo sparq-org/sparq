@@ -1,0 +1,12 @@
+[[benchmark]]
+id          = "memtier-spikes"
+name        = "Memory-tiering research spikes"
+category    = "serve"
+measures    = "query battery latency + RSS + per-file page-cache residency (mincore); 6-perm vs 3-perm (--features compact); atomic-swap cost; madvise effects; mix/rebuild costs"
+invoke      = "cd bench/memtier && cargo build --release && ./target/release/<bin>   # bins: suite mix rebuild atomic_cost madvise; build twice (default 6-perm vs --features compact 3-perm) to compare"
+source      = "bench/memtier/{Cargo.toml,src/lib.rs,src/bin/*.rs}"
+dataset     = "synthetic, in-spike (mincore residency measured on the store's own perm files)"
+quiet_box_sensitive = true
+pinning     = "standalone cargo project; compact feature = wasm 3-perm {SPO,POS,OSP} config"
+records_to  = "stdout; research/memory-tiering.md"
+status      = "ok"  # research spikes, not a regression gate

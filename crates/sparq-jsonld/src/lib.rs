@@ -69,8 +69,11 @@ pub mod from_rdf;
 mod fx;
 mod cache;
 pub mod node_map;
+#[cfg(feature = "oxrdf")]
+pub mod quads;
 pub mod to_rdf;
 
+pub use context::budget::stop_when;
 pub use context::inverse::{compact_iri, InverseContext};
 pub use context::{ActiveContext, Direction, Override, TermDefinition};
 pub use error::{JsonLdError, JsonLdErrorCode};

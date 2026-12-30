@@ -113,6 +113,10 @@ pub struct NlToolResult {
     pub row_count: usize,
     /// The grounding confidence (see [`Confidence`]).
     pub confidence: Confidence,
+    /// What the caller should know about the data, such as a graph of the current tree that
+    /// is absent or out of date. Empty when there is nothing to say.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 impl NlToolResult {
@@ -207,6 +211,7 @@ fn finish(
         hints,
         row_count: result.len(),
         confidence,
+        warnings: Vec::new(),
     })
 }
 

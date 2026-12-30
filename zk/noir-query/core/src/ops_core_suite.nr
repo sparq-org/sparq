@@ -817,3 +817,31 @@ fn table_identity_ignores_the_authenticated_value_key() {
     assert(crate::table::same_term(table_cell(left),table_cell(right)));
     assert(!crate::table::equal_cell(table_cell(left),table_cell(right)));
 }
+
+/// The indexed header supplies the message for both path and full openings.
+/// Keep the same four revealed blocks as authenticate_profile_bounded_mode.
+/// The issuer word is checked after the membership proof.
+pub(crate) fn verify_indexed_mode<let N:u32>(proof:BoundedCredentialProof<N>,signature_mode:u8,
+    revealed:RevealedWords,message:Field,key:Field,method:Field) {
+    if signature_mode==1 {
+        assert_unrevealed(revealed);
+        compose::issuer::schnorr_verify(proof.pk,proof.r,proof.s,proof.e,proof.e_k,message);
+    } else {
+        assert(message==revealed[0],"revealed credential message");
+        assert(key==revealed[1],"revealed credential key");
+        assert(method==revealed[2],"revealed credential method");
+        assert((proof.r.x==0)&(proof.r.y==0)&(proof.s==0)&(proof.e==0)&(proof.e_k==0),"revealed signature witness padding");
+    }
+}
+
+pub(crate) fn check_bounded_proof_padding<let N:u32>(proof:BoundedCredentialProof<N>) {
+    crate::suite_entry::open_bounded_cell(proof.created,0).assert_padding();
+    crate::suite_entry::open_bounded_cell(crate::ops_core_profile::optional_resource(proof.method),0).assert_padding();
+    check_proof_padding(proof.salt,proof.salts,proof.config,proof.pk,proof.r,proof.s,proof.e,proof.e_k,
+        proof.issuer_index,proof.issuer_siblings);
+}
+/// A partial opening has no full dataset conversion to check the predicate.
+pub(crate) fn check_indexed_quad(quad:[crate::term::TermCell;4]) {
+    assert(quad[2].kind()>0,"object kind");
+    check_input_predicate(quad[1].identity());
+}

@@ -24,7 +24,7 @@ assert-equal in the example).
 
 There is **no competitor perf column**: no Solid peer engine computes a
 like-for-like WAC/ACP auth view, and this suite is `featured = false` in
-`bench/benchmarks.toml` (a dashboard disposition — a trend/coverage row, never a
+`bench/benchmarks.d/solid-wac-bench.toml` (a dashboard disposition — a trend/coverage row, never a
 head-to-head card).
 
 ## The gate: auth-view counts (deterministic)

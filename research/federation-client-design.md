@@ -66,10 +66,10 @@ logic and re-checked on every build (§5).
   mode, not part of this crate.
 - **Becoming a TPF/brTPF *server*.** sparq-server is a full-SPARQL endpoint, not an LDF
   server. (The client *consumes* fragment servers; it does not host one.)
-- **The pushed-down streaming bind-join.** A `JoinAlgo::Bind` / brTPF leaf currently runs as
-  a complete (unbound) scan that the interpreter hash-joins locally — the same multiset, a
-  different execution discipline. The per-block streaming bind-join feeder is a roadmap bead
-  under epic sq-3183 (§7), not shipped.
+- **The pushed-down streaming bind-join for brTPF.** A brTPF leaf runs as a complete
+  (unbound) scan that is joined locally — the same multiset, a different execution
+  discipline. SPARQL endpoints get `VALUES` blocks (`Select::stream` in `execute.rs`). The
+  brTPF side is a roadmap bead under epic sq-3183 (§7), not shipped.
 
 ---
 
@@ -200,7 +200,7 @@ Every claim here is traced to a file + symbol against the current tree.
   interleaving / any budget) is **test-asserted in-crate only**.
 - **Adaptive RE-planner** — `AdaptiveExecutor` (`fedplan` `adaptive` module, behind the
   `adaptive-replan` feature, bead `sq-7s4z`): the divergence trigger, hysteresis margin,
-  suffix re-ordering, latency weighting, and the commutativity soundness proof. The client
+  suffix re-ordering, latency weighting, and the proof of join commutativity. The client
   *drives* it; it does not re-implement it.
 
 **B. `crates/sparq-engine/src/service.rs` + `eval_service`/`try_bound_join_service` in
@@ -374,7 +374,7 @@ its **REAL observed row count**; an adaptive join-ordering phase then drives fed
 `AdaptiveExecutor` — at each operator boundary it re-invokes the planner on the **unjoined
 remainder** when an observation diverges past `divergence_factor`, adopting the cheaper suffix
 only when it clears the hysteresis margin, **at most once per boundary** (no thrash). The
-re-plan DECISION engine (trigger, hysteresis, suffix re-ordering, soundness proof) lives in
+re-plan DECISION engine (trigger, hysteresis, suffix re-ordering, commutativity argument) lives in
 `sparq-fedplan`'s `AdaptiveExecutor` (bead `sq-7s4z`); the client supplies real observed
 cardinalities and joins the re-ordered suffix with the same `natural_join`. **Re-planning
 changes the plan, never the answer** — the adaptive result is multiset-equal to the static plan
@@ -487,11 +487,11 @@ of the shipped code; verified against the crate source for this graduation, bead
   size; an under-sized block re-introduces request explosion (Comunica's documented #1196).
   Completeness itself is preserved by these interfaces (they return all matching triples for a
   pattern/binding), but *performance* completeness — finishing in acceptable time/bandwidth —
-  is workload-dependent and **must not be over-promised**. **Live note:** the pushed-down
-  *streaming* bind-join is not yet shipped — a `JoinAlgo::Bind`/brTPF leaf runs as a complete
-  scan the interpreter hash-joins locally (`operators.rs:344-365`); the per-block streaming
-  feeder is a roadmap bead. The result multiset is identical; the request/bandwidth
-  optimisation that brTPF's `maxMpR` exists to deliver is the part still ahead.
+  is workload-dependent and **must not be over-promised**. **Live note:** `Select::stream`
+  sends `VALUES` blocks to SPARQL endpoints while the left side is still streaming. A brTPF
+  leaf still runs as a complete scan that is joined locally (`fetch_leaf_relation` in
+  `operators.rs`). The result multiset is identical; the request/bandwidth optimisation that
+  brTPF's `maxMpR` exists to deliver is the part still ahead.
 
 - **The engine boundary is materialised; the client owns the stream.** `sparq-engine` returns a
   fully-materialised `QueryResult` and evaluates operators blocking (§3.1.D). This design does

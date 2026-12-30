@@ -116,7 +116,17 @@ regex-syntax = { version = "0.8", default-features = false }
 # annotation graph's dimension/level IRIs are pinned to the canonical
 # `secprop-ext.ttl` by a real crate edge rather than a copied string table. The
 # default build pulls nothing.
-sparq-secprop-vocab = { path = "../sparq-secprop-vocab", version = "0.1.10", optional = true }
+sparq-secprop-vocab = { path = "../sparq-secprop-vocab", version = "0.2.0", optional = true }
+
+# Batch-level PCLMULQDQ dispatch, keeping the portable path on other CPUs.
+# With PCLMULQDQ in the build target, use the safe static intrinsic directly.
+[target.'cfg(all(target_arch = "x86_64", not(target_feature = "pclmulqdq")))'.dependencies]
+multiversion = "0.9"
+# AVX-512 intrinsics are stable from Rust 1.89. Keep the 1.88 fallback.
+rustversion = "1"
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+safe_arch = "0.7"
 
 # Test-only: the SHARED N3 admissibility reasoner the per-protocol annotation graph
 # is meant to be discharged by (#6186). The end-to-end test runs a real ODRL
@@ -126,7 +136,7 @@ sparq-secprop-vocab = { path = "../sparq-secprop-vocab", version = "0.1.10", opt
 # sparq-mpc's shipping graph depends on sparq-trust, and the edge direction is
 # cycle-free (sparq-trust does not depend on sparq-mpc).
 [dev-dependencies]
-sparq-trust = { path = "../sparq-trust", version = "0.1.10", features = [
+sparq-trust = { path = "../sparq-trust", version = "0.2.0", features = [
     "secprop-admissibility",
 ] }
 # The reference for the automata of `text_regex`.

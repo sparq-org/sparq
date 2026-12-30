@@ -1,6 +1,6 @@
 ---
 name: inference
-description: Use when you need RDFS, OWL 2 RL, or Notation3/EYE-rule entailment over a sparq RDF graph — materialize the deductive closure (forward-chaining), query the entailed triples, maintain the closure incrementally under inserts/deletes, get derivation proof-trees (why()), or check OWL inconsistency; backed by the sparq-reason crate. For the COMPLETE OWL 2 EL class-subsumption lattice (which RL is sound-but-incomplete for), use the separate opt-in sparq-reason-el classifier (CR1-CR5 saturation). For OWL 2 QL certain-answer query rewriting (PerfectRef over DL-Lite_R, EXPERIMENTAL, fail-closed CQ-shape gate), use the separate opt-in sparq-reason-ql crate.
+description: Use when you need RDFS, OWL 2 RL, or Notation3/EYE-rule entailment over a sparq RDF graph — materialize the deductive closure (forward-chaining), query the entailed triples, maintain the closure incrementally under inserts/deletes, get derivation proof-trees (why()), or check OWL inconsistency; backed by the sparq-reason crate. For the COMPLETE OWL 2 EL class-subsumption lattice (which RL is sound-but-incomplete for), use the separate opt-in sparq-reason-el classifier (CR1-CR5 saturation). For OWL 2 QL certain-answer query rewriting (PerfectRef over DL-Lite_R, EXPERIMENTAL, fail-closed CQ-shape gate), use the separate opt-in sparq-reason-ql crate or query --reason ql in the CLI.
 ---
 
 # sparq-inference
@@ -47,6 +47,10 @@ cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT ...' --reason 
 # for E1+E2 only: the CLI omits `cdomain`, so concrete-domain axioms land in `skipped_axioms`.
 cargo run --release -p sparq-cli --features el -- classify ontology.ttl turtle lattice.nt
 cargo run --release -p sparq-cli --features el -- query ontology.ttl turtle 'SELECT ...' --reason el
+
+# OWL 2 QL uses the ontology and assertions in the same default graph.
+cargo run --release -p sparq-cli --features ql -- query data.ttl turtle --reason ql \
+  'PREFIX : <urn:ex:> SELECT ?x ?y { ?x :p ?z . ?y :p ?z }' --format tsv
 ```
 
 ## Key APIs
@@ -327,9 +331,8 @@ pub struct ExplainOpts { pub max_depth: usize, pub max_nodes: usize } // why_wit
 
 ```rust
 // `compiled-rules` feature only (`sparq_reason::n3::compiled`, sq-zgbso.3): id-level
-// COMPILED N3 evaluation for the access-control subset — no per-call text round-trip
-// (the rule IR pre-interns its constants into the caller's Dict; the fixpoint joins run
-// on the shared sparq-substrate kernels over [Id;3] facts).
+// Compile the access-control subset once and bind constants in each Dict.
+// The shared rules kernel evaluates [Id; 3] facts under N3 closure limits.
 pub fn compile(src: &str) -> Result<CompiledRuleSet, String>;   // parse + lower ONCE
 pub fn eval(dict: &mut Dict, facts: &[[Id;3]], rules: &CompiledRuleSet) -> Result<Vec<[Id;3]>, String>;
 pub fn eval_with_limits(dict: &mut Dict, facts: &[[Id;3]], rules: &CompiledRuleSet, limits: ClosureLimits)
@@ -424,7 +427,19 @@ error on expiry. Caller count and size caps still apply.
 
 ## RIF-Core rule front-end (opt-in `rif-core` feature, `sparq_reason::rif`)
 
-The W3C RIF **Core** dialect — the **monotone Horn-rule** common subset of RIF-BLD/PRD — as a `rif::Document` rule front-end *over the same N3 forward chainer* (a faithful in-engine model that `validate`s for safety then lowers to N3; the proven `reason_n3` fixpoint computes the closure). Build with `features = ["rif-core"]`; **OFF by default**, so the lean/wasm build links zero RIF code (no new `Profile` variant — no match-arm churn anywhere).
+Enable `features = ["rif-core"]` for the [W3C RIF-Core](https://www.w3.org/TR/rif-core/)
+Horn rule subset. `Document::closure` validates the document and lowers its rules to the
+same id-level kernel as Datalog and compiled N3. These features are independent and off
+by default. `Document::to_n3_source()` remains available for export.
+
+Builtin arguments and results can be lists. The N3 matcher evaluates builtin steps
+with its usual term-size checks. A new fact can bind a function output before the
+call, in which case the function checks its value. Intermediate list ids are local
+to the evaluation. The term chainer handles documents with transitive rules,
+list-valued facts, structural patterns, reserved predicates in frames or empty
+conclusions. Names that affect N3 tokenization and terms beyond
+the parser's nesting limit still pass through the N3 parser. Compare closure triples
+by term value across dictionaries, allowing fresh blank labels for list cells.
 
 ```rust
 # #[cfg(feature = "rif-core")] {
@@ -452,7 +467,7 @@ let _entailed: Vec<[sparq_core::dict::Id;3]> = doc.closure(&mut dict)?;  // mono
   3. **`?x = t` (one side a variable) is SUBSTITUTED** — `t` replaces `?x` throughout head+body at validate/lower time, so `?x` becomes **bound-by-substitution** (`?x # C :- ?x = <a>` collapses to the fact `<a> # C`). **`?x = ?y` (two distinct variables) is UNIFIED** — one name is renamed to the other everywhere, so the join requires the SAME node: same-node reflexivity fires *without* any `owl:sameAs` assertion (fixes V2), and an asserted `owl:sameAs` between DISTINCT nodes never over-derives the equality (fixes V1). Substitution runs to a fixpoint, so chained `?x=?y, ?y=t` collapse both to `t`.
   4. **Distinct GROUND constants — the NUMERIC half is DECIDED (sq-anyad), the rest fail closed.** When BOTH sides are well-formed numeric literals, the atom is decided by the shared substrate comparator `Num::cmp_relational` (sq-v5evr / #1646), across the XSD numeric tiers: value-EQUAL (`"1"^^xsd:integer = "1.0"^^xsd:decimal`) is eliminated like `t = t` so the rule fires, and value-UNEQUAL (`1 = 2`) makes the body unsatisfiable so the rule is **vacuous** — it validates, and derives nothing. The tower is exact only within an `i128` mantissa, so a well-formed `xsd:integer`/`xsd:decimal` beyond that range is classified out of it — such a pair is still DECIDED, not deferred: when both sides are exact-tier lexicals they are compared EXACTLY by `cmp_plain_decimal` string arithmetic (arbitrary precision, no `f64` promotion), so the same >`i128` value written with and without a leading `+` is equal and a pair differing by one below an f64 ulp is unequal. Everything else still returns `RifError::DistinctGroundEqual { left, right }`: the **non-numeric literal-equality half** (`pred:boolean-equal`, `pred:literal-not-identical` over strings/booleans/dates), an IRI or `List` operand (including a distinct ground *created* by substitution, e.g. `?x=<a>, ?y=<b>, ?x=?y`), an ill-formed numeric lexical — including one outside the value space of its declared **derived integer datatype**, so `"-1"^^xsd:positiveInteger` and `"128"^^xsd:byte` are refused rather than decided (the sign/bounds facets are checked at arbitrary precision, ahead of both the tower and the exact-lexical path) — a `NaN` operand (a comparator type error, not a verdict), and an out-of-tower exact-tier value paired with an `xsd:float`/`xsd:double` operand (which would need the float's exact decimal expansion). That half stays deferred — the front-end refuses rather than answering incorrectly. Vacuity never excuses an unsafe rule: range-restriction is checked even for an unsatisfiable body. No body `Equal` atom ever reaches N3 lowering — a stray one fails closed, never emits `owl:sameAs`.
 - **Builtins (`rif::Builtin`).** Numeric predicates (`NumericEqual`/`LessThan`/`GreaterThan`/`NotLessThan`/`NotGreaterThan`/`NumericNotEqual`) + functions (`NumericAdd`/`Subtract`/`Multiply`/`Divide`), string predicates (`StringContains`/`StartsWith`/`EndsWith`) + functions (`StringConcat`/`StringLength`/`StringUpperCase`/`StringLowerCase`/`StringEncodeForUri`), and list `ListContains`/`ListLength`/`ListConcatenate` (variadic — `is_variadic()` returns `true`; `arity()` is the minimum). `is_filter()` distinguishes a predicate (all args inputs) from a function (last arg = computed output). Each lowers to the equivalent `math:`/`string:`/`list:` N3 builtin. A **deferral ledger** (`rif::UNIMPLEMENTED`) records builtins that are NOT mapped because no sound N3 target exists today (e.g. `func:numeric-integer-divide` truncation semantics, `pred:matches` XSD-regex vs Rust-regex dialect gap, date/time builtins lacking a temporal tower); those entries are tracked, never silently dropped.
-- **Builtin SAFETY / range-restriction (enforced).** `Document::validate()` (also called by `to_n3_source`/`closure`) **rejects** an unsafe rule with a `RifError` rather than letting the chainer loop or over-derive: a head variable not bound by a positive body atom (`UnboundHeadVar`), a builtin *input* not range-restricted (`UnboundBuiltinInput`), a builtin in a head (`BuiltinInHead`), wrong arity (`BadBuiltinArity`), Equal in a head (`EqualInConclusion`), or distinct ground constants in a body Equal that numeric value-space equality cannot decide (`DistinctGroundEqual`).
+- **Builtin SAFETY / range-restriction (enforced).** The checks shared by `Document::validate()`, `to_n3_source` and `closure` **reject** an unsafe rule with a `RifError` rather than letting the chainer loop or over-derive: a head variable not bound by a positive body atom (`UnboundHeadVar`), a builtin *input* not range-restricted (`UnboundBuiltinInput`), a builtin in a head (`BuiltinInHead`), wrong arity (`BadBuiltinArity`), Equal in a head (`EqualInConclusion`), or distinct ground constants in a body Equal that numeric value-space equality cannot decide (`DistinctGroundEqual`).
 - **MONOTONE — NAF is EXCLUDED by design.** RIF-Core is monotone Horn; negation-as-failure / RIF-PRD actions / aggregation are **not in the dialect** and are not representable in the `Atom` model. Adding facts only ever *adds* conclusions. Larger-RIF surface (RIF-BLD function symbols, the SPARQL-RIF Core Entailment Regime) is documented out-of-scope in `rif::UNIMPLEMENTED` — tracked, never faked. The expressivity ratchet is `sparq-conformance`'s `rif_core_suite` (opt-in `rif-core` feature; `RIF_CORE_FLOOR`, a sparq-EXTENSION row in the central scoreboard).
 - **RIF/XML importer** (`rif-xml` feature, `rif_xml::import()` / `rif_xml::import_with_closure()`): parses the W3C RIF-Core XML
   presentation syntax into a `rif::Document`. Applies three sound desugarings at import: body
@@ -463,8 +478,7 @@ let _entailed: Vec<[sparq_core::dict::Id;3]> = doc.closure(&mut dict)?;  // mono
   and malformed XML each produce a named `ImportError` variant; any element whose resolved
   namespace is not RIF (#3360; checked per element, so a descendant `xmlns="…"` or a rebound
   prefix cannot leave RIF, and prefixed attributes are ignored) and element nesting deeper than 256 levels (#3359, stack-overflow guard) are
-  refused as `MalformedXml`. Parsing only — no new inference
-  beyond the existing `rif-core` forward chainer. Unblocks sq-pbz04.5.5 (W3C RIF WG test-suite arm).
+  refused as `MalformedXml`. Evaluate the resulting document with `Document::closure`.
   **Positional predicate atoms** (`<Atom><op>P</op><args>…</args></Atom>`, sq-n7y15): the dominant
   form in real W3C RIF Core test files. Arity-1 maps to `Atom::Member` (membership `a # C`),
   arity-2 maps to `Atom::Frame` (frame atom `a[P → b]`). Arity-0 and arity-3+ are rejected
@@ -499,10 +513,12 @@ rule dialect with single/grouped `NOT` (negation as failure),
 `COUNT(DISTINCT ?v)`), variable predicates, and numeric `FILTER` over exact,
 float, and double values. Its **stratification checker** rejects programs with a
 recursion cycle through NOT/AGGREGATE; dependencies are class-granular for
-`rdf:type`, while variable predicates conservatively couple to every relation. It has a
-semi-naive per-stratum evaluator on the shared substrate join kernels, and
-**incrementally maintained materialization** (`MaterializedProgram`: DRed for positive
-strata, stratum-boundary rederivation for `NOT`/`AGGREGATE` strata).
+`rdf:type`, while variable predicates conservatively couple to every relation.
+The shared rules kernel runs one semi-naive fixpoint per stratum without closure limits.
+It joins aggregate tables computed at stratum entry. Each `NOT` group searches once per
+distinct binding of its outer variables and stops at the first complete match.
+`MaterializedProgram` uses the same rule firing for DRed on positive
+strata and recomputes affected strata with `NOT` or `AGGREGATE`.
 
 ```rust
 use sparq_reason::datalog::{eval, parse_program, stratify, MaterializedProgram};
@@ -618,7 +634,9 @@ The loaders desugar every RDF 1.2 quotation form (`<< :s :p :o >>`, `:s :p :o ~ 
 
 ## OWL 2 EL classification (`sparq-reason-el`, separate opt-in crate)
 
-OWL 2 RL is **sound but silently incomplete for class classification**: it has no rule that reasons *through* an existential successor, so `--reason owl` over an EL ontology (GO/ChEBI/SNOMED-style) returns a `rdfs:subClassOf` hierarchy that **silently omits** subsumptions like `A ⊑ D` from `A ⊑ ∃r.B`, `B ⊑ C`, `∃r.C ⊑ D` (Krötzsch, ISWC 2012). **`sparq-reason-el`** closes that gap — a consequence-based classifier that normalizes the TBox (Baader–Brandt–Lutz forms) and saturates `S(C)`/`R(r)` under completion rules **CR1–CR5** to compute the **complete** subsumption lattice, then emits it into the **same** `(Dict, Vec<[Id;3]>)` seam as the RL `scm-*` rules (queryable by plain BGP eval).
+OWL 2 RL is **sound but incomplete for class classification**. For example,
+`--reason owl` misses `B ⊑ D` given `B ⊑ C`, `B ⊑ E` and `C ⊓ E ⊑ D`. EL applies
+CR2 to combine the two subclass facts. **`sparq-reason-el`** closes that gap — a consequence-based classifier that normalizes the TBox (Baader–Brandt–Lutz forms) and saturates `S(C)`/`R(r)` under completion rules **CR1–CR5** to compute the **complete** subsumption lattice, then emits it into the **same** `(Dict, Vec<[Id;3]>)` seam as the RL `scm-*` rules (queryable by plain BGP eval).
 
 ```rust,ignore
 // Cargo.toml (publish = false: take sparq-core from the SAME git source, or Dict types differ):
@@ -657,49 +675,154 @@ let _ = h.report().thing_unsatisfiable; // global owl:Thing ⊑ owl:Nothing clas
 
 ## OWL 2 QL query rewriting (`sparq-reason-ql`, EXPERIMENTAL, separate opt-in crate)
 
-OWL 2 QL (DL-Lite_R) is **FO-rewritable**: instead of materializing a closure, you **rewrite the query** into a **union of conjunctive queries** (UCQ) that, evaluated over the **unmodified data**, returns the **certain answers** under the schema (Calvanese et al., *PerfectRef*, JAR 2007). **`sparq-reason-ql`** is a query-rewriter (not a materializer): it reuses the engine's query path — it emits a rewritten `spargebra::Query` (a `Union`-folded UCQ) that the planner/executor run unchanged.
+Use QL for certain answers over a consistent DL-Lite_R knowledge base without storing
+a closure. PerfectRef rewrites a query into a union of conjunctive queries (UCQ) for
+the ordinary engine to evaluate over the asserted graph. If `:a a :A` and `A ⊑ ∃p`,
+the quickstart query returns `(:a, :a)` even if no `:p` edge was asserted. The shared
+successor can be anonymous. Both answer columns still have known values.
+
+**CLI.** Build from the workspace with `--features ql` (off by default) and use
+`query <file> <format> --reason ql '<sparql>'`. The CLI extracts and checks the loaded
+default graph, prunes using its indexes and runs the rewritten algebra with the usual
+`--format` and `--count` options. A violation exits 1 naming the axiom. An unknown verdict
+prints one note with capture counts and returns answers from the supported fragment.
+An unsupported or oversized query, missing feature or `reason <file> <format> ql` exits 2. QL produces
+no closure. The crates.io CLI excludes this unpublished dependency.
+
+**Rust.** In a sibling crate add `sparq-reason-ql = { path = "../sparq-reason-ql", features = ["ql-consistency"] }`.
+Use the workspace versions of `oxrdf` and `spargebra` (package `sparq-spargebra`).
+The `experimental` feature enables just rewriting. `ql-consistency` also enables the checker.
 
 ```rust,ignore
-// Cargo.toml (publish = false; take spargebra from the SAME git source so `Query` types match):
-//   sparq-reason-ql = { git = "https://github.com/sparq-org/sparq", features = ["experimental"] }
-//   spargebra       = { git = "https://github.com/sparq-org/sparq", package = "sparq-spargebra" }
-use sparq_reason_ql::{rewrite, rewrite_production, as_conjunctive_query, CqError};
-use spargebra::SparqlParser;
+use sparq_reason_ql::{check_consistency_with, rewrite_with_data, DataFacts, QlConsistency, TBox};
 
-let q = SparqlParser::new().parse_query("SELECT ?x WHERE { ?x a <http://ex/Employee> }")?;
-// `tbox`: &[oxrdf::Triple] carrying rdfs:subClassOf/subPropertyOf/domain/range, owl:inverseOf …
-let r = rewrite(&q, &tbox)?;            // baseline PerfectRef UCQ; r.report.disjuncts / .skipped_axioms
-// Production path: PerfectRef + tree-witness folding + UCQ-containment MINIMISATION (smaller UCQ,
-// SAME certain answers). r.report.disjuncts_before_minimisation - r.report.disjuncts = dropped.
-let p = rewrite_production(&q, &tbox)?;
-// The CQ-shape gate alone (no feature needed) classifies a query without rewriting:
-match as_conjunctive_query(&q) { Ok(_cq) => {}, Err(CqError::OutOfScope(why)) => { let _ = why; } }
+// Use the same asserted triples for extraction, verification, probes and evaluation.
+let tbox = TBox::extract(&triples);
+let consistent = match check_consistency_with(&tbox, &triples) {
+    QlConsistency::Inconsistent(v) => return Err(format!("Violated {}", v.axiom)),
+    QlConsistency::Unknown(gap) => {
+        eprintln!("Consistency unknown ({gap:?}). Answers may be incomplete.");
+        false
+    }
+    QlConsistency::Consistent => true,
+};
+struct Facts(bool);
+impl DataFacts for Facts {
+    fn is_consistent(&self) -> bool { self.0 }
+}
+let rewritten = rewrite_with_data(&query, &tbox, &Facts(consistent)).map_err(|e| e.to_string())?;
+let prepared = sparq_engine::PreparedQuery::from(rewritten.query);
+let rows = sparq_engine::query_prepared(&graph, &prepared)?;
 ```
 
-- **FAIL-CLOSED CQ-shape gate (the soundness keystone) with broadened sound fragment.** PerfectRef is sound + complete only for **conjunctive queries**. The gate is **fail-closed** and now accepts a BROADENED sound fragment: **(B1)** top-level UCQ (`UNION` of CQ branches, each rewriting independently; `as_ucq`); **(B2)** RDF literal constants in role-atom object position (rigid, never `_`-eligible — the applicability condition is unchanged); **(B3)** `FILTER` over **distinguished-only** variables (passed through, fail-closed for non-distinguished vars); **(B4)** constant-only `VALUES` over distinguished variables (re-applied as an inner join, fail-closed for UNDEF / non-distinguished); **(B3/B4 per-branch, sq-sg542)** in a MULTI-branch UCQ — a hand-written `{ … FILTER } UNION { … }`, or an alternation path whose `#1671` desugaring distributes a top-level `FILTER` into EACH branch — the emitter is **branch-aware** (`emit::ucq_to_pattern_per_branch`): each branch emits its OWN `FILTER`/`VALUES` over its OWN sub-union, so a branch's modifier constrains only that branch (never hoisted over the whole union, never silently dropped — the leak is differential-tested in BOTH directions in `tests/branch_aware_emit.rs`); this shape was previously rejected fail-closed; **(Bbnode, sq-pbz04.3.6)** body blank nodes in subject/object positions are lifted to fresh existential variables — each distinct blank-node LABEL in a CQ maps to one unique `Unbound` id (shared labels get the same id, so `is_bound_var` correctly treats the shared position as bound and blocks the existential applicability condition on it; distinct labels get distinct ids). The **emitter** completes the round-trip: a repeated `Unbound` id maps to ONE output variable, so a shared body blank node emits as a genuine **JOIN** (not a cartesian product over-approximation) — the load-bearing invariant that lets the shared-existential SELECT cases (`sparqldl-07`/`-08`) graduate rather than fall to `oracle-divergent`. **(B5, sq-pbz04.3.2)** non-recursive property paths — sequence `p1/p2` (fresh non-distinguished intermediate, shared → a JOIN), inverse `^p` (subject/object swap), alternation `p1|p2` (branch multiplication into the B1 UCQ machinery) — are desugared to an equivalent CQ/UCQ BEFORE the entailment rewrite, after which PerfectRef soundness applies (STEP-0-verified: the vendored spargebra parser already lowers a top-level sequence/inverse to a BGP, so only a surviving `Path` alternation is rewritten — no double-translation); `+`/`*`/`?` (recursion / zero-length) and negated property sets stay fail-closed. **(B6)** `rdfs:subClassOf`, `rdfs:subPropertyOf`, `rdfs:domain`, `rdfs:range`, and all `owl:` predicates used as **atom predicates** are **rejected** (intensional-atom guard — fail-closed); annotation predicates (`rdfs:label/comment/seeAlso/isDefinedBy`) are admitted. Everything outside this fragment — `OPTIONAL`/`MINUS`/**recursive-or-negated** property paths (`+`/`*`/`?`/`!p`)/aggregation/variable-predicate/non-distinguished FILTER or VALUES — is **rejected as `CqError::OutOfScope(reason)`**, never silently mis-answered. The applicability condition (an existential generator fires only on an UNBOUND, non-distinguished, non-shared variable) is enforced explicitly. The `reduce` MGU treats **distinguished (answer) variables as rigid** — it never identifies two answer columns.
-- **Scope (`experimental`):** the **positive** DL-Lite_R inclusions — `rdfs:subClassOf`/`subPropertyOf`, `rdfs:domain`/`range` (`∃R ⊑ A`, `∃R⁻ ⊑ A`), `owl:inverseOf`, `owl:equivalentClass`/`equivalentProperty` (decomposed to inclusion pairs, named operands only), and **unqualified** `∃R` `owl:someValuesFrom owl:Thing` restrictions. Non-QL axioms are counted in `RewriteReport::skipped_axioms`, never applied.
-- **TBox-capture accounting (`TBox` struct, `sq-pbz04.3.3`).** `TBox::extract(triples)` now tallies every `rdfs:`/`owl:` triple it sees: positive inclusions go to `concept_incl`/`exists_super`/`role_incl`; `skipped` counts non-QL constructs (unchanged); **`consistency_relevant`** counts QL-legal negative/disjointness axioms (`owl:disjointWith`/`propertyDisjointWith`/`complementOf`) — present but never applied for REWRITING; `owl:disjointWith`/`propertyDisjointWith` with resolvable operands are additionally captured STRUCTURALLY into **`neg_incl`** (input to the opt-in `ql-consistency` check, sq-p6yb7) with the residue counted in **`consistency_uncaptured`** (invariant: `consistency_relevant == neg_incl.len() + consistency_uncaptured`); so is the **subClassOf-complement** shape `A rdfs:subClassOf [ owl:complementOf B ]` (sq-fj8lj follow-up) — QL's `superClassExpression ::= ObjectComplementOf(subClassExpression)`, i.e. exactly the negative inclusion `A ⊑ ¬B`, so it is counted at the `rdfs:subClassOf` axiom (consistency-relevant, NOT `skipped`; the complement blank node's own `owl:complementOf` triple is then not tallied again) with `∃R` operands resolving on either side, while a **NAMED-subject** `A owl:complementOf B` still asserts the stronger biconditional `A ≡ ¬B` and stays uncaptured; **`unrecognised_schema`** counts OWL/RDFS constructs the extractor does not classify — either an `rdfs:`/`owl:`-predicate triple not handled above, or an `rdf:type` triple whose object is unmodelled schema vocabulary (e.g. `:p rdf:type owl:FunctionalProperty`); `fully_captured()` can therefore be `false` even when all *predicate* IRIs are outside the `rdfs:`/`owl:` namespace. **`TBox::fully_captured()`** returns `true` iff `skipped == 0 && unrecognised_schema == 0` — an accounting/honesty signal that no schema triple was silently dropped, not a DL-Lite_R completeness proof. A `consistency_relevant > 0` count does not block `fully_captured()`. The **built-in entities** keep their meaning: `owl:Nothing` and the bottom properties are empty, so a graph that mentions one gets a self-disjointness in `neg_incl`; a disjointness with `owl:Thing` or a top property makes the other side empty; and an axiom about every individual (`owl:Thing` or a top property on the left) counts as `skipped`, because no rewriting applies it. An individual with an **anonymous type** is `skipped` too, and a **datatype as a range** is `consistency_uncaptured`. The queries compare **literals** as terms, so the verdict is `Unknown` (`QlConsistencyGap::UncheckedLiterals`) if a literal may be ill-typed, or if some properties are disjoint and a subject has two literals that may be one value. An answer that needs two answer variables, or an answer variable and a constant, to be the same term is missing.
-- **Production path (`rewrite_production`):** baseline PerfectRef **augmented** with bounded **tree-witness** folding (existential witnesses captured with no unbounded chase) then **UCQ-containment minimisation** (drop disjuncts contained in a retained one). Same certain answers as `rewrite`, in a smaller UCQ. **Minimisation is FAIL-CLOSED:** containment is NP-complete, the homomorphism search is bounded, and an **undecided-within-budget** check **KEEPS** the disjunct — minimisation only ever removes a disjunct **proven contained**, so it removes no answers.
-- **Oracle-tested; the FORMAL DL-Lite_R suite GRADUATED to a pinned floor (sq-qo1a9).** Validated against a hand-checked DL-Lite_R oracle (`sparq-reason-ql/tests/oracle.rs`, incl. tree-witness + minimisation cases), because no Rust PerfectRef reference exists to diff against. **DL-Lite_R consistency checking is opt-in** (`ql-consistency` feature, sq-p6yb7): `check_consistency`/`check_consistency_with` compose a boolean violation query per captured negative inclusion, rewrite it through the SAME PerfectRef saturation, and evaluate it over the data — **INCONSISTENT** iff some violation query matches (sound at any capture level, by monotonicity); definitive **CONSISTENT** only when the TBox is `fully_captured()` AND `consistency_uncaptured == 0` (the Calvanese-et-al. cln(T) completeness argument, written out in `src/consistency.rs`); fail-closed **Unknown** otherwise — an inconsistent KB certain-answers EVERYTHING, so consumers must treat the verdict, not the positive UCQ answers, as definitive. Oracle-tested in `tests/consistency_oracle.rs` (hand-derived verdicts incl. anonymous-canonical-witness violations). On the **formal DL-Lite_R suite** — the hand-derived certain-answer oracle from `sq-g19x0`, every case a conjunctive query within sound rewriting — the rewrite is **sound AND complete case by case**: `rewrite_production`'s UCQ, evaluated over the **unmodified ABox** through the real engine, returns **exactly** the hand-derived certain answers. That is now a **pinned floor** (`sparq-conformance`'s `tests/ql_dllite_suite.rs`, opt-in `ql-experimental`; `QL_DLLITE_FLOOR = 11` sound-and-complete cases), registered as a **`sparq extension`** row in the central scoreboard (`scoreboard::SUITES`) and tallied **separately** — **NOT folded into the standards-conformance total**, and **NOT a full-OWL-2-QL-conformance claim** (there is no runnable normative W3C QL certain-answer suite; the W3C QL material is structural). Like the RIF-Core / RSP / BM25 extension rows, it pins a faithful sparq-OWN oracle. `QL_DLLITE_FLOOR` is read textually by `tests/scoreboard_floors.rs`, so the mirrored scoreboard value cannot drift.
-- **The `pr:QL` `sparql11/entailment` arm: the SOUND subset is GRADUATED to a pinned named-case floor (sq-pbz04.3.4); the rest stays held with an exhaustive reason taxonomy (sq-kuvu3; opt-in `sparq-conformance/ql-experimental`).** Every `sd:EntailmentProfile pr:QL` case runs through a **six-condition graduation predicate** (`inference::sparql_entail::run_ql_graduation`), each condition **checked in code, never assumed**: (1) the fail-closed CQ-shape gate accepts the query AND it carries no intensional schema-vocabulary atom (B6, sq-pbz04.3.1 — now built into the gate); (2) the TBox is **totally captured** (`fully_captured()`, sq-pbz04.3.3); (3) the **consistency condition** — zero consistency-relevant (negative/disjointness) axioms, OR (sq-p6yb7) the DL-Lite_R violation-query consistency check proves the KB **CONSISTENT** (a proven-INCONSISTENT KB holds at `inconsistent-kb` — entailment-regime behaviour on an inconsistent graph is implementation-defined, never a guessed everything-entailed pass — and an UNKNOWN verdict holds at `pending-consistency`); (4) default-graph dataset only; (5) the **regime-coincidence guard** — the crate computes CERTAIN ANSWERS while W3C entailment-regime solution mappings bind every variable to an RDF term; the semantics provably coincide iff all body terms are distinguished (a body blank node counts as a non-distinguished variable) OR the TBox has no existential-generating inclusion (`exists_super` empty) — the fail-closed §4 default, deliberately not widened; (6) the rewritten UCQ evaluated over the **unmodified data** is **result-equivalent to the W3C oracle**. The graduated cases form the **pinned named-case floor** `QL_ENTAILMENT_FLOOR_CASES` in `sparq-conformance`'s `tests/ql_entailment_floor.rs` (exact set equality: a regressing pinned case AND an unpinned newly-eligible case both fail — additions need an evidence-carrying PR; enforced in the `inference-conformance` CI job), mirrored as a **`sparq extension`** scoreboard row (`QL_ENTAILMENT_FLOOR`, read textually by `tests/scoreboard_floors.rs`) — **NEVER summed into the standards-conformance total, NOT a full-regime/full-profile OWL 2 QL conformance claim**. Every non-graduated case carries a specific taxonomy hold: **permanently-outside** (BIND / variable predicates / intensional schema queries / OPTIONAL–MINUS shapes — no sound rewriting in this design), **pending-gate** (B1/B2/B3/B4/B6 landed under sq-pbz04.3.1; **(B5)** non-recursive property-path desugaring — sequence/inverse/alternation — now landed under sq-pbz04.3.2, so a path-shaped CQ is no longer held at the gate; recursive/zero-length/negated paths stay fail-closed; **(Bbnode)** body blank nodes lifted to fresh existential variables so the applicability condition applies correctly — sq-pbz04.3.6), **pending-capture**, **pending-consistency** (now ONLY structurally-uncaptured negative axioms, e.g. a NAMED-subject `owl:complementOf` — the subClassOf-complement spelling `A rdfs:subClassOf [ owl:complementOf B ]` IS captured, sq-fj8lj follow-up; the bucket measured 0 BEFORE the sq-p6yb7 check landed, so the upgrade graduates no case at the current rdf-tests pin), **inconsistent-kb**, **pending-coincidence**, **oracle-divergent**, or **inconclusive** — plus a loud **unclassified-abstain** bucket the floor test asserts EMPTY, so no new abstain class can hide in a catch-all. In the inference BINARY every QL row (graduated or held) remains OutOfScope — no QL row can inflate the binary's conformance ratchet (the D-entailment precedent); `tests/ql_experimental_arm.rs` asserts exactly that plus the taxonomy invariants.
+- **Gate.** `as_conjunctive_query` and `as_ucq` are available without either feature.
+  Each SELECT or ASK branch must bind every projected variable. Named classes, constant
+  predicates, literal objects, shared blank nodes, `/`, `^` and `|` paths are supported.
+  QL does not enumerate individuals. The gate rejects `owl:Thing` unless its subject
+  also occurs as an individual in another class or role atom in the same branch.
+  It then drops the `owl:Thing` atom and keeps the nonliteral constraint.
+  Stable FILTERs can read locally bound projected variables. VALUES must bind only
+  projected variables to constants, with no UNDEF. Unsupported shapes return
+  `CqError::OutOfScope(reason)`, including OPTIONAL, MINUS, FROM, GRAPH, EXISTS, aggregation,
+  variable predicates, recursive or negated paths and schema predicates such as
+  `rdfs:subClassOf` and `owl:inverseOf`. Annotation predicates such as `rdfs:label` work.
+- **Answers.** `rewrite(&query, &triples)` applies positive class and role inclusions,
+  domain, range, inverse roles, named equivalences and unqualified existentials
+  (`owl:someValuesFrom owl:Thing`). A generator can consume only an unshared existential
+  outside the answer tuple. Reduction can equate projected columns or bind them to
+  constants. BIND restores each column before its branch's VALUES and FILTER. Original
+  subjects cannot become literals. SELECT deduplicates after projection.
+- **Size limit.** Each rewriting allows `MAX_REWRITING_CQS` (100,000 distinct CQs)
+  across all branches before minimisation or pruning. Branches with identical filters
+  and VALUES share saturation. An overflow returns `CqError::TooLarge` without answers.
+- **Minimisation.** After PerfectRef folds tree witnesses during saturation,
+  `rewrite_production(&query, &triples)` applies bounded containment. The homomorphism must respect the ordered answer tuple,
+  constants, repeated variables and subject restrictions. An undecided check keeps the
+  disjunct. Use `Rewritten::query` with the regular engine.
+- **Data dependencies.** `rewrite_with_data(&query, &tbox, &facts)` specialises the
+  production query to one snapshot. All `DataFacts` defaults decline to prune.
+  Return false from `may_match` only for a missing triple pattern (`None` is a wildcard,
+  class membership uses `rdf:type`). Return true from `concept_included` or
+  `role_included` only for inclusions verified on the asserted data. `Basic::Exists(r)`
+  denotes the first components of the oriented pairs of `r`. Ontology inclusions
+  alone give no such guarantee. The rewriter closes a copy of a body for containment,
+  keeping at least one of two equivalent alternatives. Set `is_consistent` only after
+  confirming consistency to permit pruning disjoint atoms. Recompute if the graph changes.
+  `RewriteReport` lists `disjuncts_before_minimisation`, final `disjuncts`, `pruned_empty`,
+  `pruned_inclusion`, `pruned_disjoint` and `skipped_axioms`.
+- **Extraction.** Ignore domain and range declarations on an `owl:AnnotationProperty`
+  and subproperty axioms with one on either side, unless the property also has an
+  object or datatype property declaration. If a declared object or datatype property
+  is a subproperty of an annotation-only property, the ignored axiom counts once
+  toward `skipped_axioms`. Multiple distinct `owl:onProperty` values
+  or fillers of the same kind make each axiom using the restriction a counted skip.
+- **Consistency.** `TBox::fully_captured()` checks `skipped == 0 && unrecognised_schema == 0`.
+  This covers classification of the schema triples, including unrecognised declarations
+  such as `owl:FunctionalProperty`. The checker also requires no unchecked literals or
+  uncaptured negative axioms. `consistency_relevant == neg_incl.len() + consistency_uncaptured`.
+  The captured negatives include class and property disjointness, subclass-of-complement
+  and the emptiness of `owl:Nothing` and bottom properties. A named subject of
+  `owl:complementOf` states a stronger equivalence and remains uncaptured. The checker
+  shares hash indexes across violation queries. Each has its own CQ limit. If one
+  exceeds it, expect `Unknown(QlConsistencyGap::RewritingTooLarge)` unless another
+  proves a violation. Stop on `Inconsistent` because every tuple would follow.
+- **Evidence.** Hand-derived cases, an independent bounded chase and an OWL 2 RL
+  differential cover the rewriting. The `sparq-conformance/ql-experimental` tests pin
+  separate sparq extension floors for DL-Lite_R (`QL_DLLITE_FLOOR`) and the eligible
+  W3C `pr:QL` cases (`QL_ENTAILMENT_FLOOR_CASES`). The latter require gate acceptance,
+  full capture, consistency, default graph, coincident solution semantics and agreement
+  with the oracle. Other cases retain their individual hold reasons. The inference
+  binary counts no QL row toward its standards total. See the [QL README](../../crates/sparq-reason-ql/README.md)
+  for scope and [CLI guide](../cli/SKILL.md) for invocation details.
 
-## OWL 2 Direct Semantics (`sparq-reason-dl`, separate opt-in crate — all five layers built: L1 model, L2 profile checker, L3 ALCH tableau, L4 dispatch, L5 conformance arm)
+## OWL 2 Direct Semantics (`sparq-reason-dl`)
 
-The three profile reasoners above (RL / EL / QL) each cover a *tractable* OWL fragment; **OWL 2 Direct Semantics** (the model-theoretic DL semantics) covers the boolean heart of DL — arbitrary `⊔` / `¬` / `∀` — that none of them can reach. `sparq-reason-dl` is a **separate opt-in crate** building a **layered, fail-closed Direct-Semantics checker**; **all five layers are built: L1 (structural model + extractor), L2 (syntactic EL/QL/RL profile checker), L3 (ALCH tableau — the first layer that does semantic reasoning), L4 (the fragment-dispatch `DirectChecker` + entailment-by-refutation, behind the crate's opt-in `dispatch` feature, bead sq-pbz04.4.4), and L5 (the `sparq-conformance` DIRECT-arm behind that crate's opt-in `dl-direct` feature, bead sq-pbz04.4.5)**. HONEST SCOPE: this is **not** full OWL 2 DL (SROIQ(D) satisfiability is 2NEXPTIME-complete and deliberately out of scope) — it is a scoped **ALCH-fragment** effort, sound/complete only within the argued fragment. L1 delivers:
+The opt-in crate provides the full OWL 2 structural model in `sparq_reason_dl::owl2dl`
+and a smaller ALCH model for fragment reasoning. For [OWL 2 EL, QL and RL membership](https://www.w3.org/TR/owl2-profiles/),
+use the full model. Given the dictionary and triples from `Graph::parse_to_triples`,
+run these checks together without any Cargo features.
+
+```rust
+use sparq_reason_dl::owl2dl;
+
+let onto = owl2dl::extract(&dict, &triples)?;
+let dl = owl2dl::check_dl(&dict, &onto);
+let report = owl2dl::check_profiles(&dict, &onto, &dl);
+for (name, profile) in [("EL", report.el), ("QL", report.ql), ("RL", report.rl)] {
+    println!("{name} {:?}", profile.verdict());
+    for v in profile.violations {
+        println!("{:?} {} at {:?}", v.kind, v.message, v.source);
+    }
+}
+```
+
+`ProfileReport` holds three `ProfileCheck` values. A DL or profile violation gives
+`Some(false)` even if another check remains open. With no violations, an empty
+`unchecked` list gives `Some(true)` and any open check gives `None`. Source indices
+refer to the original triples. Each grammar finding appears once per axiom, construct
+and entity. Profiles share matching `ProfileViolation.message` values as `Arc<str>`.
+An ellipsis marks shortened text. Use `source` to retrieve the full terms.
+
+EL checks that each range imposed on a chain head applies to its last property.
+Profiles §2.2.6 defines the relation through simple SubObjectPropertyOf axioms
+only, so the check ignores `owl:equivalentProperty`. Each failing chain gets one
+diagnostic for the first missing range in axiom order. It cites the chain triples
+and the first source index of the range axiom. If the check reaches
+`owl2dl::EL_CHAIN_RANGE_BUDGET`, EL keeps completed findings and records an
+`Unchecked` entry. An unloaded import can supply a missing range, so the checker
+leaves that rule open without fetching the import.
+
+**ALCH extraction (L1)**
 
 - **A structural OWL model** (`sparq_reason_dl::model`) — `Axiom` / `ClassExpression` / `ObjectPropertyExpression` typed enums for the ALCH fragment: named classes, `owl:Thing`/`owl:Nothing`, `owl:intersectionOf` (⊓), `owl:unionOf` (⊔), `owl:complementOf` (¬), `owl:someValuesFrom` (∃R.C) and `owl:allValuesFrom` (∀R.C) over **named object properties**; GCIs, `owl:equivalentClass`, `owl:disjointWith`, `rdfs:subPropertyOf`, `rdfs:domain`/`rdfs:range`, and a ground ABox. Purely structural — **no semantics attached at L1**.
-- **A FAIL-CLOSED reverse RDF mapping** — `extract(&Dict, &[[Id; 3]]) -> Result<Ontology, ExtractError>` maps the `(Dict, triples)` substrate into the model per the W3C *Mapping to RDF Graphs* tables restricted to ALCH. **A single out-of-fragment or malformed triple aborts the WHOLE extraction** with a typed `ExtractError`, rather than being silently dropped: the (future) checker must never reason over a graph it only *partially* understood — a dropped axiom can flip a consistency verdict. Understood in full, or refused. The rejection taxonomy has five arms — `OutOfFragment` (cardinality / nominals / inverses / `owl:sameAs` / property characteristics / chains / keys), `DataConstruct` (datatypes / data properties — no concrete domain in L1), `MalformedList`, `MalformedClassExpression`, `Unclassifiable` (an undeclared predicate that cannot be mapped soundly) — while annotations, declarations, and ontology headers are recognised and ignored.
+- **A FAIL-CLOSED reverse RDF mapping** — `extract(&Dict, &[[Id; 3]]) -> Result<Ontology, ExtractError>` maps the `(Dict, triples)` substrate into the model per the W3C *Mapping to RDF Graphs* tables restricted to ALCH. **A single out-of-fragment or malformed triple aborts the WHOLE extraction** with a typed `ExtractError`, rather than being silently dropped: the checker must never reason over a graph it only *partially* understood — a dropped axiom can flip a consistency verdict. Understood in full, or refused. The rejection taxonomy has five arms — `OutOfFragment` (cardinality / nominals / inverses / `owl:sameAs` / property characteristics / chains / keys), `DataConstruct` (datatypes / data properties — no concrete domain in L1), `MalformedList`, `MalformedClassExpression`, `Unclassifiable` (an undeclared predicate that cannot be mapped soundly) — while annotations, declarations, and ontology headers are recognised and ignored.
 - **Forward RDF renderer** (`render`, bead sq-pbz04.4.7) — `render_to_triples(&Ontology, &mut Dict) -> Vec<[Id; 3]>` maps the structural model BACK to OWL RDF triples (the inverse of `extract`), enabling full-fragment round-trip testing (`RDF → extract → render → extract` yields the same structural model; blank-node identity may differ but `Ontology: PartialEq` holds). `render_to_turtle(&Ontology, &mut Dict) -> String` serialises the same output to minimal Turtle for human-readable diagnostics. No extra dependencies; always compiled (not feature-gated). The round-trip invariant is checked at TWO tiers: the hand-written `render::tests` fragments (incl. two regression cases for the sq-pbz04.4.17 fix below), and — belt-and-suspenders — EVERY ontology document of the W3C DIRECT-arm corpus via `inference::dl_suite::run_render_roundtrip_arm` in `sparq-conformance` (opt-in `dl-direct` feature, bead sq-pbz04.4.17; `RenderRoundTripReport` with EXACT-pinned counts — `DL_RENDER_ROUNDTRIP_FLOOR` — and a hard EMPTY-violations assertion: a mis-render is a REAL fidelity bug, never a pinnable divergence). The corpus arm's first run CAUGHT and fixed one: a named-composite `EquivalentClasses(A, expr)` used to render as an INLINE backbone on `A`, which re-extracts differently whenever `A` is referenced elsewhere (14 corpus mismatches) and refuses outright on a self-referential definition (`WebOnt-someValuesFrom-003`); the renderer now always emits the explicit `A owl:equivalentClass _:b` shape, which round-trips both origins. sq-pbz04.4.18 completes the corpus sweep with `run_render_roundtrip_rdf_based_arm`, the same invariant over the DISJOINT **RDF-BASED-only** slice (`test:RDF-BASED` without `test:DIRECT`), pinned separately via `DL_RDF_BASED_ROUNDTRIP_FLOOR`. Admissible because the round trip is purely syntactic — it makes no semantics claim, so no reasoning verdict is ever attributed to an RDF-BASED test. MEASURED, correcting the bead's "several hundred more documents" estimate: **479 of the export's 493 cases are DUAL-tagged** and were already covered, so the slice is just **7 cases / 13 documents** (+1.9%); 10 round-trip, 3 are refused at L1, and violations are 0 — it found no new fidelity bug. Coverage is exhaustive over the ELIGIBLE slice — every non-`Rejected` case that carries a recognised check kind (consistency / inconsistency / positive- or negative-entailment / profile-identification) and is sanctioned `test:DIRECT` and/or `test:RDF-BASED` — NOT over the raw export: the 1 case tagged with NEITHER semantics, and any case carrying no recognised check kind, is selected by neither arm and its documents stay unmeasured.
 
-**L2 — syntactic EL/QL/RL profile-membership checker (`profile`, bead sq-pbz04.4.2):** NOW
-BUILT. `profile::profiles(onto: &Ontology) -> ProfileSet` runs a purely syntactic grammar walk
-(W3C OWL 2 Profiles §2/§3/§4) over the structural model and returns a `ProfileSet` with three
-fields — `el`, `ql`, `rl` — each a `Membership` enum: `Membership::In` (all axioms pass),
-`Membership::NotIn(reason)` (first violation, fail-fast), or `Membership::Unknown(err)`
-(extraction failure, only from `profile::profiles_from_extraction(&Result<Ontology, ExtractError>)`).
-Convenience methods: `Membership::is_in()` / `is_not_in()` / `is_unknown()`;
-`ProfileSet::in_all()` / `in_any()`. An empty ontology is `In` all three profiles. Terminating
-by construction — no semantic reasoning, just a grammar walk over the finite acyclic structural model.
+**ALCH routing (L2).** `profile::profiles(&onto)` checks the small model for
+`DirectChecker`. Its `ProfileSet` has `el`, `ql` and `rl` fields. `Membership::In` means
+the ALCH grammar matched. `Membership::NotIn(reason)` gives the first grammar mismatch.
+`profile::profiles_from_extraction` returns `Membership::Unknown` on extraction failure.
+Use `owl2dl::check_profiles` to include the OWL 2 DL prerequisites and profile restrictions.
 
 **L3 — terminating ALCH tableau (`nnf` + `tableau`, bead sq-pbz04.4.3):** NOW BUILT — the
 consistency / class-satisfiability core. `tableau::consistency(&Ontology, Budget)` and
@@ -791,31 +914,20 @@ one with RDF 1.2 triple terms. This holds for premise and conclusion, which must
 declarations are tolerated. **`owl:imports`** is never followed: an importing premise gets only `Inconsistent` and `Entailed`, an importing conclusion only
 `NotEntailed`, and the rest is `Unknown(ImportsNotLoaded)`.
 
-**L5 — the conformance DIRECT-arm (`sparq-conformance`, opt-in `dl-direct` feature, bead
-sq-pbz04.4.5):** NOW BUILT. `inference::dl_suite::run_direct_arm` runs the DIRECT-sanctioned
-arm of the OWL WG export (`tests/w3c/owl2/all.rdf`) with **tri-state accounting
-`{Pass, Fail, OutOfFragment(reason)}` — an abstention is NEVER a pass**: a
-profile-identification lane (the L2 checker vs the export's POSITIVE `test:profile` tags
-ONLY — the explicit-negative `owl:NegativePropertyAssertion` direction was MEASURED and not
-adopted, because L2's `In` is fragment-grammar membership and cannot refute full-profile
-membership (runner module docs); nothing inferred from a missing tag; the `test:species`
-DL/FULL check stays deferred) and a Direct
-consistency/inconsistency/entailment lane (the L4 `DirectChecker` under a PINNED
-deterministic count budget). Floors are EXACT-pinned in `tests/dl_suite.rs`
-(`DL_PROFILE_FLOOR` / `DL_DIRECT_FLOOR`, `==` not `>=`, so abstention-inflation and
-regression both fail), mirrored as **`sparq extension`** scoreboard rows labelled **scoped
-fragment — NOT full OWL 2 DL**, never folded into standards-conformance totals; the
-dual-tagged tests' RDF-Based runs stay in the RL `owl_suite` / `el-suite` lanes (separate
-semantics). Functional-syntax-only inputs (27 cases) and `owl:imports` are OutOfScope;
-`test:status test:Rejected` is excluded.
+**Conformance (L5).** With `sparq-conformance` feature `dl-direct`,
+`inference::dl_suite::run_direct_arm` checks the Direct arm of `tests/w3c/owl2/all.rdf`.
+Both positive `test:profile` tags and explicit negative property assertions use
+`owl2dl::check_profiles` on the input or premise. A missing tag implies nothing.
+The runner excludes imports and functional-syntax-only inputs. For an import-free
+input, malformed OWL structures or conflicting or missing property kinds exclude
+membership. Unparsed triples and unsupported constructs leave it undecided.
 
-**Scoped-fragment decision table — NOT full OWL 2 DL (grounded in code).** Deferral ledger
-(live source of truth): `sparq-conformance/tests/dl_suite.rs` — `DOCUMENTED_DIVERGENCES`
-(2 named rows; audited mechanisms M5/M6; M1–M4 FIXED and removed from the pin),
-abstention counters `DL_DIRECT_ABSTAINED` / `DL_PROFILE_ABSTAINED`, pass floors
-`DL_DIRECT_FLOOR` / `DL_PROFILE_FLOOR` — all EXACT-pinned (`==` not `>=`; both inflation and
-regression fail CI). Design record: `research/owl2-direct-semantics-scoping.md`.
-sq-pbz04.4.6
+The profile lanes count passes, disagreements or pipeline errors, abstentions and
+exclusions separately. Only a definite expected verdict passes. See
+`crates/sparq-conformance/tests/dl_suite.rs` for the exact counts and the positive
+case and rule table `PROFILE_DIVERGENCES`. Direct reasoning uses `DirectChecker`
+with a deterministic count budget and separate `DOCUMENTED_DIVERGENCES`.
+These measurements are sparq extensions in the scoreboard.
 
 **L1 extraction boundary** (`extract.rs` `ExtractError` — one out-of-fragment triple refuses
 the whole graph, never a partial extraction):
@@ -855,15 +967,8 @@ what it abstains on goes to `owl2dl::entails`):
 | A future axiom kind without an argued encoding (none expressible today) | Never | `UnencodedConclusion` |
 | Deterministic count budget exhausted mid-search | Never | `ResourceBudget` |
 
-Constructs outside the ALCH layers — inverse roles, cardinality/functionality, nominals,
-transitivity, `sameAs`/`differentFrom`, datatypes, keys — are each **rejected there, never
-mis-mapped**, and left to `owl2dl`. What still gets no verdict is in the deferral ledger: `sparq-conformance/tests/dl_suite.rs`
-(`DOCUMENTED_DIVERGENCES`, `DL_DIRECT_ABSTAINED`, `DL_PROFILE_ABSTAINED`) and the design
-record `research/owl2-direct-semantics-scoping.md`.
-
-**Full OWL 2 DL front end (`sparq_reason_dl::owl2dl`, issue #7031, in progress).** The
-ALCH layers above are being extended to OWL 2 DL (SROIQ(D)) by a hypertableau reasoner.
-Its first layer is built: `owl2dl::extract(&dict, &triples)` reads the whole OWL 2 RDF
+**Full OWL 2 front end (`sparq_reason_dl::owl2dl`).** The ALCH extraction boundary
+above applies to the small model. `owl2dl::extract(&dict, &triples)` reads the OWL 2 RDF
 mapping (inverses, cardinalities, nominals, `hasSelf`, chains, keys, datatypes and facets,
 `sameAs`/`differentFrom`, negative assertions, n-ary disjointness) into a typed
 `owl2dl::Ontology`, every axiom carrying the input triple indices it came from. It stays
@@ -1148,7 +1253,7 @@ the profile.
 ## Gotchas / feature flags / prerequisites
 
 - **Not in the *lean* wasm bundle, but wasm-portable.** `sparq-reason` pulls `regex` and (by default) `rayon`; it is never in the **lean** `sparq-wasm` triplestore bundle. For wasm or single-threaded builds use `default-features = false` (disables the `parallel`/rayon feature). The crate itself compiles to `wasm32-unknown-unknown` — `regex` (the N3 `string:matches` builtin) is pure-Rust and wasm-portable — and ships as the **tier-b `sparq-reason-wasm` ("W-reason") bundle** (sq-6qw3): a `Reasoner` exposing `materialize` / `entailed` / `materializeStats` / `reasonN3` (and, behind the bundle's opt-in `explain` feature, `why()` / `whyN3()` proof trees — the latter sq-ixc3.20: one witness derivation of an N3-derived triple under the same combined rules+facts document `reasonN3` consumes, powering the GUI's click-to-explain proof panel) for in-tab live inference, lazy-loaded on the showcase site's `/surface/inference` page and in the GUI workbench. There is no Noir/ZK toolchain requirement here — proofs are plain Rust structs.
-- **Features:** `parallel` (default, rayon-parallel fixpoint), `explain` (NON-default — enables `why()`/`why_with()` and the `explain` module; zero hot-path cost when off, and `why` methods don't exist without it), `d-entail` (NON-default — enables `Profile::D` + the `dtype` module; zero code when off — the lean default/wasm build is byte-identical, `sq-e5atd`), `rif-core` (NON-default — enables the `rif` module: the RIF-Core monotone-Horn rule front-end over the N3 chainer with range-restriction safety; zero code when off, no new `Profile` variant, `sq-rh4gu`), `substrate-join` (NON-default — the RDFS predicate join + the rdfs9 type join + the OWL-RL `Δ⋈full` delta adjacency (`sq-qonbz.2`) drive the SHARED `sparq-substrate::join` kernels; `sq-yk6or` + `sq-pbz04.1.1` + `sq-qonbz.2`, see next bullet), `substrate-compare` (NON-default — the `compare` module: the SHARED `sparq-substrate::compare` SPARQL term total order implemented for dictionary ids, so entailed-solution ordering is parity-identical to the engine's `ORDER BY`; zero code when off, `sq-pbz04.1.2`, see the bullet after next), `compiled-rules` (NON-default — the `n3::compiled` module: id-level COMPILED N3 evaluation for the access-control rule subset over the shared substrate join kernels; zero code when off, `sq-zgbso.3`, see the Key-APIs compiled block).
+- **Features:** `parallel` (default, rayon-parallel fixpoint), `explain` (NON-default — enables `why()`/`why_with()` and the `explain` module; zero hot-path cost when off, and `why` methods don't exist without it), `d-entail` (NON-default — enables `Profile::D` + the `dtype` module; zero code when off — the lean default/wasm build is byte-identical, `sq-e5atd`), `rif-core` (NON-default — enables the `rif` module: the RIF-Core Horn rule front end with range restriction and shared id-level evaluation; zero code when off, no new `Profile` variant, `sq-rh4gu`), `substrate-join` (NON-default — the RDFS predicate join + the rdfs9 type join + the OWL-RL `Δ⋈full` delta adjacency (`sq-qonbz.2`) drive the SHARED `sparq-substrate::join` kernels; `sq-yk6or` + `sq-pbz04.1.1` + `sq-qonbz.2`, see next bullet), `substrate-compare` (NON-default — the `compare` module: the SHARED `sparq-substrate::compare` SPARQL term total order implemented for dictionary ids, so entailed-solution ordering is parity-identical to the engine's `ORDER BY`; zero code when off, `sq-pbz04.1.2`, see the bullet after next), `compiled-rules` (NON-default — the `n3::compiled` module: id-level COMPILED N3 evaluation for the access-control rule subset over the shared substrate join kernels; zero code when off, `sq-zgbso.3`, see the Key-APIs compiled block).
 - **Shared join kernels (`substrate-join`, opt-in, `sq-yk6or`, epic `sq-pbz04`).** The RDFS single-pass predicate join — rdfs7 (subPropertyOf rewrite), rdfs2 (domain typing), rdfs3 (range typing), keyed on the asserted triple's predicate — and the rdfs9 subclass-typing join (`sq-pbz04.1.1`, keyed on the type-assertion's OBJECT column: the "orientation" is just a different `JoinKeys` probe-column index) drive the *same* `sparq_substrate::join::{build_table, probe_emit, hash_probe_serial}` hash-join body the SPARQL engine drives (epic `sq-qonbz` Phase 3, #1300). The reasoner supplies its OWN `JoinKeys` (predicate-keyed) + its OWN `Budget` (the unbounded `NoBudget`; materialisation runs to completion — a closure-level budget is a fixpoint concern, installed around the whole call, not per-join), monomorphically — no `Box<dyn>`/vtable on the probe loop. This is the end-to-end proof of "share join logic across the engine AND the reasoners" (`research/shared-eval-substrate.md` Phase 5). **Behaviour-neutral:** the materialised closure is byte-identical to the hand-rolled `FxHashMap` adjacency path (asserted per-branch by `rdfs::tests::substrate_join_emits_identical_plain_branch` / `substrate_join_emits_identical_type_branch`, and whole-closure by `closure_is_byte_identical_across_join_paths`, which runs in BOTH feature states); only the join machinery changes. **OFF by default** so the byte/bundle ratchets stay exactly the hand-rolled path; the only deps it pulls (`sparq-substrate` `rows`+`join`, `smallvec`) are already in the crate's tree. **Residual disposition (`sq-pbz04.1.1`):** the `PropExpand` inverseOf/Symmetric predicate-rewrite branch is RETAINED hand-rolled *permanently* — its per-match combine is data-dependent (the `swapped` flag picks the subject/object orientation per matched build row) and cascades into a second dom/rng join keyed on the DERIVED predicate, a variable-arity shape the kernel's one-fixed-row-per-match combine cannot express without rebuilding the rule structure around it (full rationale in `substrate_join.rs`; the oriented emission is pinned by `rdfs::tests::prop_expand_inverse_types_through_oriented_domain` so any future adoption attempt inherits a red/green harness). **OWL-RL delta adjacency (`sq-qonbz.2`, NOW SHIPPED under this same feature):** the semi-naive `Δ⋈full` adjacency for `prp-fp` (functional), `prp-ifp` (inverse-functional), and `prp-trp` (transitive) is also behind `substrate-join`. A persistent `DeltaAdj` struct (two `DeltaTable`s — forward `out_tbl` keyed on `[p,s]`, backward `inc_tbl` keyed on `[p,o]`) replaces the per-round nested `FxHashMap` probes; `extend_one` grows both tables incrementally as new delta triples commit, and `probe_out`/`probe_inc` emit results via a generic `FnMut(Id)` closure (monomorphised, no `Box<dyn>`, no vtable — `check-no-dyn-dispatch.py` is clean). **Behaviour-neutral:** the OWL-RL ratchet output is byte-identical in both feature states; the three probe paths (`prp-fp` forward, `prp-ifp` backward, `prp-trp` backward) are pinned by `tests/substrate_join_owl.rs` (8 required-feature tests: fp/ifp/trp alone and in combination, closure-length and no-chain guards). UnionFind (`sameAs` merge) is NOT touched by this change.
 - **Shared term total order (`substrate-compare`, opt-in, `sq-pbz04.1.2`, substrate seam 3).** The `compare` module implements the substrate's `CompareTerm` trait for the reasoner's term representation — a dictionary `Id` resolved against its `Dict` (`compare::IdTerm`) — so `compare::compare_ids` / `compare::sort_ids` order ids under the *same* `sparq_substrate::compare::compare_terms` total order the SPARQL engine's `ORDER BY` drives: error/unbound < blank < IRI < literal < RDF 1.2 triple term; literals numeric-aware (with the `exact_cmp` f64-collapse recheck for distinct integers past 2^53), then strict typed/temporal (`xsd:dateTime`/`xsd:date` by TIMELINE via the shared `sparq_core::temporal::ExactTimeline` — cross-timezone order, not lexical; booleans; same-tag language strings; same-other-XSD lexically), then lexical string fallback; triple terms component-wise through the dict's structural component ids. **Ordering parity is pinned byte-for-byte against a REAL engine `ORDER BY`** over the same materialised closure (`tests/compare_parity.rs`, a mixed IRI/bnode/literal/triple-term fixture whose entailed rows participate); the observation hooks reuse the shared machinery (`ExactTimeline`, the substrate `Num`/`Dec` tower, `parse_xsd_f64`) rather than reimplementing it, and the small `Num::of_literal` borrowed-parts mirror is anti-drift-pinned by a unit test against the substrate itself. Adopted MONOMORPHICALLY — `IdTerm` is a generic `CompareTerm` impl, no `Box<dyn>`/`&dyn` between the sort loop and the comparator (`scripts/check-no-dyn-dispatch.py` lists the module). **Purely additive:** no materialiser calls it — which triples are entailed and their emission order are byte-identical in both feature states; undecidable pairs (e.g. `NaN`) collapse to `Equal` exactly as the engine's sort does, and equal-comparing DISTINCT terms (equal values across datatypes, equal instants across timezones) keep stable-sort input order on both sides — the engine's own tie semantics, not a divergence.
 - **Two value levels.** RDFS/OWL APIs work on dictionary `Id`s (`materialize*`, `Materialized(Owl)Graph`); N3 batch APIs intern into a `Dict` (`reason_n3`), while term-level N3 (`reason_n3_terms`, `MaterializedN3Graph`) works on `n3::Term` and is **not interned** (formula `{ … }` terms have no dictionary id). Don't mix the two.
@@ -1263,6 +1368,14 @@ the profile.
   rule concludes, and the premise can hold no scoped clause; a backward rule with a
   variable predicate in its conclusion can meet any goal. These cases return a
   quantified-antecedent error.
+- **Filters on a universal without a value (GH #7733).** With
+  `@forAll :z. :z :k { :z :p :b }.`, the filter `?y log:notEqualTo :m` passes for every
+  `:z` but `:m`. It is undecided: the row is dropped, and `log:notIncludes`,
+  `log:forAllIn` and `log:collectAllIn` do not hold over a clause that lacks a row for
+  this reason. `log:equalTo` and `log:notEqualTo` are undecided when some values make
+  the two terms equal and they are not the same term already: `( ?y :a )` and
+  `( :m :b )` always differ. The `math:` and `string:` filters are undecided when an
+  operand is such a universal. The same holds for a rule variable that nothing bound.
 - **Quoted universals are rigid.** In a value or inline `log:includes`,
   `log:notIncludes` or `log:supports` pattern, the formula's own universal matches
   only itself. A ground instance cannot satisfy that pattern. A pattern blank can
@@ -1311,8 +1424,8 @@ full output-mode + builtins-coverage tables.
 - `noir-circuit-patterns`, `noir-optimisation`, `verifiable-credentials-zk`, `sparql-formal-semantics` — the single-prover ZK estate; the `explain` `ProofTree` is intentionally a flat, id-free, premises-before-conclusion DAG meant as a ZK-derivation witness.
 - `mpc-protocols` — multi-party layer over (federated) SPARQL.
 - `hdt-format`, `fused-decompress-parse`, `rust-parallel-parsing` — sibling ingest/storage skills for getting triples into the graph you then reason over.
-- `research/owl2-el-ql-reasoning-spike.md` — the EL/QL feasibility spike: why EL first, the RL-incompleteness proof (the CR4 counterexample), and the phased plan (E1–E6) `sparq-reason-el` implements.
-- `research/reasoner-suite-on-substrate.md` §2.5 — the QL track design: the PerfectRef applicability trap, the strict CQ-shape gate, and why the production path (tree-witness + UCQ-containment minimisation) is sequenced late by soundness risk (the phased plan `sparq-reason-ql` implements through phases Q1–Q3, and the sparq-extension conformance floors — the DL-Lite_R certain-answer floor `QL_DLLITE_FLOOR` and the sound-subset entailment-arm floor `QL_ENTAILMENT_FLOOR` — have both graduated, sq-qo1a9 / sq-pbz04.3.4).
+- `research/owl2-el-ql-reasoning-spike.md` — the EL/QL feasibility spike: why EL first, the conjunction that distinguishes EL from RL, and the phased plan (E1–E6) `sparq-reason-el` implements.
+- `research/reasoner-suite-on-substrate.md` §2.5 — the QL track design: the PerfectRef applicability trap, the strict CQ-shape gate, and why the production path (tree-witness + UCQ-containment minimisation) is sequenced late by soundness risk (the phased plan `sparq-reason-ql` implements through phases Q1–Q4, and the sparq-extension conformance floors — the DL-Lite_R certain-answer floor `QL_DLLITE_FLOOR` and the sound-subset entailment-arm floor `QL_ENTAILMENT_FLOOR` — have both graduated, sq-qo1a9 / sq-pbz04.3.4).
 - **N3 conformance — what is measured.** `sparq-inference-conformance` runs the w3c/N3 community-group manifests (reasoner / parser / extended / TurtleTests; results in `inference-conformance-report.md`). The community **notation3tests** suite (codeberg `phochste/notation3tests`, issue #6467) runs through `sparq-notation3tests` (`crates/sparq-conformance/src/notation3tests.rs`: cases are the `.n3` files under the checkout's `tests/`, scored by the suite's name-keyed expectation: `success-*` must derive `:result :has :<name>` or `:test :is true` (never `false`), negative `fail-*` must derive no verdict at all, `crash-*` input must be rejected (parse/reasoning error); buckets pass / nonconform / incomplete / crashed / timeout, plus unavailable for a `log:content`/`log:semantics` resource the offline runner cannot serve; one process per test, `--timeout`) in the ADVISORY weekly lane `.github/workflows/notation3tests.yml`. It has **no measured baseline yet** and no floor — do not cite an N3 pass rate from it until a run at a pinned suite SHA records one. Goal-directed `log:query` output is not implemented, so tests that only report through it fail.
 - `crates/sparq-conformance/tests/ufo_sn3/` — **UFO-SN3**: a finite-world, function-free, range-restricted N3 projection of representative UFO (Unified Foundational Ontology) concepts — rigidity, identity criteria, relators, events/participation, dispositions, commitments/norms, situations/worlds/accessibility — run as committed vocab + rules + fixture cases through plain `reason_n3` (`tests/ufo_sn3_suite.rs`, `UFO_SN3_FLOOR`, an UNGATED sparq-EXTENSION row in the central scoreboard). Demonstrates the reification-node projection for statement-level (triple-term-shaped) claims, since the N3 `Term` model has no triple-term variant (a tracked gap).
 

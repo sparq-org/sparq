@@ -208,6 +208,15 @@ impl<S> std::ops::Deref for Tracked<S> {
 
 #[async_trait]
 impl<S: Store> Store for Tracked<S> {
+    /// Shared encrypted-store administration, absent on plaintext backends.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    fn crypt_admin(&self) -> Option<std::sync::Arc<dyn crate::store::blob_crypt::CryptAdmin>>
+    where
+        Self: 'static,
+    {
+        self.inner.crypt_admin()
+    }
+
     async fn begin_epoch(&self, lease: &crate::store::LifecycleGuard) -> ServerResult<u64> {
         self.inner.begin_epoch(lease).await
     }
@@ -402,6 +411,20 @@ impl<S: Store> Store for Tracked<S> {
         self.change(async {
             let _m = self.gens.mutating(&keys);
             self.inner.delete_container_if_empty(iri, parent).await
+        })
+        .await?
+    }
+
+    async fn delete_with_rules(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        rules: &str,
+    ) -> ServerResult<DeleteOutcome> {
+        let keys: Vec<&str> = [iri, rules].into_iter().chain(parent).collect();
+        self.change(async {
+            let _m = self.gens.mutating(&keys);
+            self.inner.delete_with_rules(iri, parent, rules).await
         })
         .await?
     }

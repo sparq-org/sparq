@@ -73,9 +73,7 @@ Two distinct statuses must therefore never be conflated:
 underlying composition seam does not have.** Where this document says "proven
 today" it means *exactly* "wired and internally re-audited as sound-as-landed for
 that one binding check" — never "the ZK system proves this property end-to-end."
-The `scripts/check-privacy-claims.sh` gate exists precisely to keep this honesty
-in the outward-facing surface (`research/` is path-excluded so it can name the
-properties to argue about them — this document does so deliberately).
+`scripts/check-privacy-claims.sh` scans this research record for unqualified claims.
 
 **No production security claim is made anywhere in this record.**
 

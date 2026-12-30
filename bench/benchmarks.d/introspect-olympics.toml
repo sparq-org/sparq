@@ -1,0 +1,19 @@
+[[benchmark]]
+id          = "introspect-olympics"
+name        = "sparq-introspect build + output measurement"
+category    = "query"
+measures    = "load time, Introspection::build time, to_json/to_text_summary time + sizes; olympics (+ optional 8M synthetic)"
+invoke      = "cargo run -p sparq-introspect --example olympics_introspect --release"
+source      = "crates/sparq-introspect/examples/olympics_introspect.rs"
+dataset     = "bench/qlever-olympics/olympics.nt (SPARQ_OLYMPICS_NT); optional bench/qlever-synthetic/synthetic.nt (SPARQ_SYNTHETIC_NT)"
+quiet_box_sensitive = true
+pinning     = "dataset version"
+records_to  = "stdout; research/genai-design.md §4 gate"
+status      = "ok"
+# sq-5o5.6: trend-only DISPOSITION (featured = false). The introspect
+# metrics route to the GenAI capability family on the dashboard (familyOf:
+# `introspect_*` -> genai) as a trend row, but the suite is NOT a head-to-head
+# FEATURED_SUITES competitor card. Promote-to-card (which makes a perf claim +
+# needs a canonical-host gather) is deferred to the maintainer. `featured = false`
+# is the documented escape hatch honored by gate G3 and the drift scanner (§5.D).
+featured    = false

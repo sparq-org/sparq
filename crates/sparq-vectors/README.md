@@ -8,13 +8,13 @@
 **Opt-in embedding store + nearest-neighbour search** for the [sparq](../../README.md)
 RDF engine (GenAI phase 4).
 
-One f32 embedding per dictionary term id, in a flat memory-mapped `.spqv` file (sparse by
-design). Query top-`k` by cosine with an exact brute-force scan or a persistent on-disk
-DiskANN/Vamana graph by default, or an in-RAM HNSW index behind the opt-in `approx-ann`
-feature (the only third-party ANN dependency; **recall < 1.0**). Embeddings are produced
-**outside** the engine; the crate verbalizes entities to text, embeds via a provider-agnostic
-trait, and fuses with another ranked signal for hybrid search. It is a **separate crate** —
-only `sparq-terse` (optionally) depends on it; the wasm build does not.
+Store f32 embeddings by dictionary term id in a sparse memory-mapped `.spqv` file.
+Search by cosine with an exact scan, a persistent DiskANN/Vamana graph or opt-in
+in-memory HNSW (`approx-ann`). Approximate indexes can miss neighbours.
+
+The optional [`sparq-vectors-wasm`](../sparq-vectors-wasm/README.md) bundle keeps
+the store in memory and runs exact cosine scans and `vec:` queries in the browser.
+Supply vectors as JSON or use `HashEmbedder` on labels. This compares spelling, not meaning.
 
 ## 🚀 Quickstart
 

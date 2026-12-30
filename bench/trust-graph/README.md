@@ -34,7 +34,7 @@ The driver streams a TSV table
 (`lane<TAB>kind<TAB>anchors<TAB>certs<TAB>derived<TAB>expected<TAB>min_us<TAB>per_edge_ns<TAB>status`)
 and is **fail-closed**: any envelope or expected-count mismatch makes it exit non-zero,
 and `run.sh` propagates that exit. Registered as `trust-graph-closure` in
-`bench/benchmarks.toml`.
+`bench/benchmarks.d/trust-graph-closure.toml`.
 
 ## Lanes
 

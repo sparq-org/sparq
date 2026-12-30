@@ -227,6 +227,50 @@ async fn snapshot_between_an_insert_unlink_and_its_detach_restores() {
 }
 
 #[tokio::test]
+async fn inserts_of_a_document_deleted_as_the_snapshot_began_are_collectable_after_restore() {
+    let temp = tempfile::tempdir().unwrap();
+    let (index, blobs) = open(temp.path());
+    let counters = BackendCounters::new();
+    let store = CompositeStore::new(
+        CountingSparqClient::new(index.clone(), counters.clone()),
+        blobs.clone(),
+    );
+    let base = store.write(DOC, Bytes::new(), "text/turtle").await.unwrap();
+    store.append(DOC, Bytes::from_static(INSERT)).await.unwrap();
+    let kept = "https://pod.example/kept";
+    let live = store
+        .write(kept, Bytes::new(), "text/turtle")
+        .await
+        .unwrap();
+    store
+        .append(kept, Bytes::from_static(INSERT))
+        .await
+        .unwrap();
+    let before = store.read(kept).await.unwrap();
+    // The document's row is gone and nothing yet marks its bytes as being reclaimed.
+    let (claiming, claim) = counters.pause_next("index.begin_reclaim", &base.blob_key);
+    let task = tokio::spawn(async move { store.delete(DOC, None).await });
+    wait_for_pause(claiming).await;
+    let id = index.snapshot().await.unwrap();
+    claim.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(!blobs.exists(&base.blob_key).unwrap());
+    drop((index, blobs));
+
+    drop(restore(temp.path(), &id));
+    fs::remove_dir_all(temp.path().join("snapshots").join(&id)).unwrap();
+    let (index, blobs) = open(temp.path());
+    assert!(!index.exists(&append_dir(&base.blob_key)).await.unwrap());
+    let report = reconcile_orphans(&index, &blobs, &SWEEP_NOW).await.unwrap();
+    assert_eq!(report.deleted, 1);
+    assert_eq!(blobs.list().unwrap().blobs.len(), 2);
+    let store = CompositeStore::new(index.clone(), blobs);
+    let read = store.read(kept).await.unwrap();
+    assert_eq!((read.meta, read.body), (before.meta, before.body));
+    assert!(index.exists(&append_dir(&live.blob_key)).await.unwrap());
+}
+
+#[tokio::test]
 async fn paused_sweep_keeps_keys_made_live_or_pinned_since_it_began() {
     let temp = tempfile::tempdir().unwrap();
     let (index, blobs) = open(temp.path());
@@ -334,4 +378,37 @@ async fn sweep_sees_the_commit_a_cancelled_write_had_queued() {
     assert_eq!((report.deleted, report.skipped_revalidated), (0, 1));
     let store = CompositeStore::new(index, blobs);
     assert_eq!(store.read(DOC).await.unwrap().body, "kept");
+}
+
+#[tokio::test]
+async fn a_snapshot_keeps_the_rules_deleted_with_their_document() {
+    let temp = tempfile::tempdir().unwrap();
+    let (index, blobs) = open(temp.path());
+    let store = CompositeStore::new(index.clone(), blobs.clone());
+    let rules = format!("{DOC}.acl");
+    let mut keys = Vec::new();
+    for iri in [DOC, &rules] {
+        let body = Bytes::copy_from_slice(iri.as_bytes());
+        keys.push(
+            store
+                .write(iri, body, "text/turtle")
+                .await
+                .unwrap()
+                .blob_key,
+        );
+    }
+    let id = index.snapshot().await.unwrap();
+    store.delete_with_rules(DOC, None, &rules).await.unwrap();
+    let kept = || keys.iter().filter(|key| blobs.exists(key).unwrap()).count();
+    let sweep = |index: EmbeddedSparqClient| {
+        let blobs = blobs.clone();
+        async move { reconcile_orphans(&index, &blobs, &SWEEP_NOW).await.unwrap() }
+    };
+    assert_eq!((sweep(index.clone()).await.deleted, kept()), (0, 2));
+    drop((store, index));
+
+    // Without the snapshot nothing names them.
+    fs::remove_dir_all(temp.path().join("snapshots").join(&id)).unwrap();
+    let index = EmbeddedSparqClient::open_data_dir(temp.path()).unwrap();
+    assert_eq!((sweep(index).await.deleted, kept()), (2, 0));
 }

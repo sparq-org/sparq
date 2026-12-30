@@ -421,6 +421,30 @@ fn rewritten_filters_preserve_capacity_across_result_apis() {
 }
 
 #[test]
+fn optimizing_supplied_algebra_retains_versions_and_capacity_plan() {
+    let graph = load(
+        "<urn:s> <urn:p> \"9223372036854775808\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+    );
+    let text = "VERSION '1.2' SELECT ?s { ?s <urn:p> ?v FILTER(?v = <urn:missing>) }";
+    let (query, versions) = sparq_engine::parse_versioned_query(SparqlParser::new(), text).unwrap();
+    let raw = PreparedQuery::from_query_with_versions(query, versions).unwrap();
+    let parsed = PreparedQuery::parse(text).unwrap();
+    assert_ne!(raw.query(), parsed.query());
+    let optimized = raw.optimize();
+    assert_eq!(optimized.query(), parsed.query());
+    assert_eq!(optimized.versions(), ["1.2"]);
+    let budget = QueryBudget {
+        strict_numeric_capacity: true,
+        ..QueryBudget::unlimited()
+    };
+    assert_eq!(
+        sparq_engine::query_prepared_with_budget_detailed(&graph, &optimized.optimize(), &budget)
+            .unwrap_err(),
+        QueryFailure::Capacity(sparq_engine::EvaluationCapacity::NumericRepresentation)
+    );
+}
+
+#[test]
 fn transformed_preparation_keeps_capacity_plan_after_rewrite() {
     let g = load(
         "<http://ex/s> <http://ex/p> \"9223372036854775808\"^^<http://www.w3.org/2001/XMLSchema#integer> .",

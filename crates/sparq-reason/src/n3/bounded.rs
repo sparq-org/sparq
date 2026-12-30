@@ -1029,7 +1029,7 @@ impl JoinWork {
 
     /// The join kernel's view of the rows the round may still produce: whichever of the
     /// round's allowance and the closure's remaining total is smaller.
-    #[cfg(feature = "compiled-rules")]
+    #[cfg(any(feature = "compiled-rules", feature = "datalog", feature = "rif-core"))]
     pub(crate) fn kernel_view(&self) -> RowsLeft {
         // Unbounded: `rows > usize::MAX` never holds, so the kernel never stops.
         RowsLeft(if self.unbounded {
@@ -1167,10 +1167,10 @@ pub(crate) fn term_bytes_with(t: &Term, mut on_blank: impl FnMut()) -> usize {
 /// The compiled evaluator's join kernel's view of a round's [`JoinWork`]: the rows it may
 /// still emit. Past them the kernel stops at its next candidate, and the evaluator's
 /// charge of the rows it emitted refuses the run.
-#[cfg(feature = "compiled-rules")]
+#[cfg(any(feature = "compiled-rules", feature = "datalog", feature = "rif-core"))]
 pub(crate) struct RowsLeft(usize);
 
-#[cfg(feature = "compiled-rules")]
+#[cfg(any(feature = "compiled-rules", feature = "datalog", feature = "rif-core"))]
 impl sparq_substrate::join::Budget for RowsLeft {
     #[inline]
     fn exhausted(&self, rows: usize) -> bool {

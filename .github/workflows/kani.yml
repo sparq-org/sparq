@@ -94,13 +94,14 @@
 #   cargo kani -p <crate> [--features …] --harness H  (one bounded proof)
 # Kani injects the `kani` cfg + the `kani` crate itself during model checking, so the harness
 # needs no dependency entry; under a normal build the `#[cfg(kani)]` module is stripped (the
-# `kani` cfg is registered in sparq-vectors/Cargo.toml AND sparq-core/Cargo.toml [lints.rust]
-# so `-D warnings` is happy).
+# `kani` cfg is registered in each such crate's Cargo.toml [lints.rust] so `-D warnings` is
+# happy).
 #
 # TRIGGER (deliberately OFF the per-PR critical path — like miri.yml / asan.yml / the nightly
 # fuzz tier): Kani installs CBMC and does exponential symbolic exploration, so a cold run is
 # many minutes. This is a NIGHTLY formal-assurance safety net, not a per-PR tax.
-#   • schedule (nightly) — the standing bounded-proof safety net over the validators.
+#   • on main, once a day at most, when a crate changed since the last run (ci/post-merge.toml):
+#     the standing bounded-proof safety net over the validators.
 #   • workflow_dispatch  — on demand (used to smoke-test this lane on a branch).
 # There is intentionally NO pull_request / merge_group / push trigger, so this workflow creates
 # NO check-run on a PR head. This lane is INFORMATIONAL / NON-BLOCKING, exactly the nightly-safety-net posture
@@ -115,10 +116,6 @@ name: kani
 
 on:
   workflow_dispatch:
-  # Nightly safety net at 06:11 UTC — offset from ci.yml (03:17), fuzz/zk-toolchain (04:23),
-  # miri (05:11) and asan (05:41) so the heavy nightly lanes do not contend for one runner.
-  schedule:
-    - cron: "11 6 * * *"
 
 # Least-privilege: this lane only reads the repo + runs the model checker.
 permissions:
@@ -126,7 +123,7 @@ permissions:
 
 concurrency:
   group: kani-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -157,6 +154,9 @@ jobs:
   kani:
     name: kani ${{ matrix.suite.name }} (bounded proofs, informational)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-4' || format('{0}-kani-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     # Backstop only — the real control is the per-harness KANI_HARNESS_TIMEOUT above. Generous
     # so `cargo kani setup` (cold CBMC download) + per-harness codegen + the timeouts fit with
     # margin; a hung harness is cut by its own timeout long before this fires.
@@ -172,7 +172,7 @@ jobs:
       # two scheduled safety lanes together held most of the account's standard-runner
       # admissions while PR-head checks queued. Each suite keeps its own 90-minute backstop,
       # its per-harness KANI_HARNESS_TIMEOUT and its KANI_STEP_BUDGET, so verdict semantics
-      # are untouched; only the ADMISSION rate changes (worst case 3 waves x 90 min = 4.5 h,
+      # are untouched; only the ADMISSION rate changes (worst case 4 waves x 90 min = 6 h,
       # well inside the nightly cycle). The per-workflow and combined miri+kani ceilings are
       # machine-checked by scripts/tests/test_nightly_runner_reservation.py.
       max-parallel: 2
@@ -209,7 +209,7 @@ jobs:
           # sq-63ups: the two Phase-1 suites (sq-sqtk2.3 / sq-sqtk2.4) that ran
           # in no CI lane since merge. Local evidence (61 GB aarch64 work box, Kani 0.67,
           # suites run concurrently so wall times are upper bounds): every reducer harness
-          # PASSes (slowest ~10 min), every compare harness PASSes (most in seconds).
+          # PASSes, every compare harness PASSes (most in seconds).
           - name: "sparq-engine (vectorized reducer kernels)"
             crate: sparq-engine
             features: "--features vectorized"
@@ -219,7 +219,9 @@ jobs:
               reduce_min_id_equals_reference
               reduce_max_id_equals_reference
               narrow_sum_to_i64_iff_in_range
-              domain_reducer_slice_is_adversarial_and_survives_the_bound
+              domain_reducer_slice_is_adversarial
+              domain_reaches_a_full_inline_slice
+              domain_reaches_a_slice_with_only_a_late_non_inline_id
           - name: "sparq-substrate (compare ORDER laws)"
             crate: sparq-substrate
             features: "--features compare"
@@ -252,7 +254,7 @@ jobs:
               witness_nan_now_totalised_first
           # sq-39kps: domain-coverage self-check for the wac-oracle POST-Slug
           # `.acl` escalation corpus — pins that the static CORPUS genuinely contains a
-          # surviving escalation (exact-image asserts + a kani::cover! witness), so a
+          # surviving escalation (exact-image asserts), so a
           # future re-scope cannot empty the interesting inputs vacuously. Proof cone is
           # the corpus file itself (static data + pure classifier fns); solves in seconds.
           - name: "sparq-wac-oracle (.acl escalation corpus domain coverage)"
@@ -260,6 +262,14 @@ jobs:
             features: ""
             harnesses: >-
               domain_corpus_exhibits_a_surviving_escalation
+          # sq-sqtk2.1: the two decision-core harnesses that finish in seconds. The rest of
+          # the core is covered by bounded exhaustive tests in `cargo test -p sparq-solid`.
+          - name: "sparq-solid (fail-closed decision constructors)"
+            crate: sparq-solid
+            features: ""
+            harnesses: >-
+              deny_constructor_never_allows
+              a_window_without_a_clock_fails_closed
     # PINNED-TOOLCHAIN ESCAPE — REQUIRED here, not belt-and-braces. The repo root
     # carries a `rust-toolchain.toml` pinning STABLE, and rustup resolves that file
     # (precedence 4) ABOVE the `rustup default <toolchain>` that `dtolnay/rust-toolchain`

@@ -1,0 +1,13 @@
+[[benchmark]]
+id          = "hybrid-retrieval"
+name        = "Hybrid-retrieval weighted-RRF reference and ablation gate"
+category    = "query"
+measures    = "deterministic fused ranking, per-arm rank provenance, overlap@k, rank deltas, and relevant@k fused-vs-single-arm ablation verdict over pinned ranking lists"
+invoke      = "bash bench/hybrid-retrieval/run.sh"
+source      = "bench/hybrid-retrieval/{run.sh,analyze.py,README.md,fixtures/rankings.json,fixtures/expected.json}"
+dataset     = "committed synthetic dense/sparse/structural ranking lists with pinned relevance labels"
+quiet_box_sensitive = false
+pinning     = "fixtures/rankings.json inputs + fixtures/expected.json byte-meaning oracle; stable document-id tie-break"
+records_to  = "stdout PASS; analyze.py emits the checked JSON report when run directly"
+status      = "ok"
+featured    = false  # bench-only deterministic reference; no engine/model/network or dashboard performance series

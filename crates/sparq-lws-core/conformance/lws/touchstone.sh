@@ -31,6 +31,7 @@ if [ "$SPARQ_BACKEND" = durable ] && [ "$MODULE" != all ]; then
 fi
 # shellcheck source=crates/sparq-lws-core/conformance/server-lifecycle.sh
 source "$here/../server-lifecycle.sh"
+check_crypt_provider
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 key="$OUT/as-key.json"
@@ -39,7 +40,7 @@ if [ "$SPARQ_BACKEND" = durable ]; then
   rm -f "$OUT/persistence.json" "$OUT/server-term.log" "$OUT/server-kill.log"
   rm -rf -- "$OUT/post-term" "$OUT/post-kill"
 fi
-[ -x "$BIN" ] || cargo build -q -p sparq-lws-core --features authn-saml --manifest-path "$repo/Cargo.toml"
+[ -x "$BIN" ] || cargo build -q -p sparq-lws-core --features authn-saml,crypt --manifest-path "$repo/Cargo.toml"
 
 fixtures="http://localhost:$FIXTURES_PORT/"
 
@@ -76,6 +77,7 @@ server_env() {
   unset SOLID_SERVER_WAIT_FOR_LOCK_SECS SOLID_SERVER_ALLOW_INCONSISTENT_DURABILITY SOLID_SERVER_LWS_OPEN
   unset SOLID_SERVER_SEED_CONFORMANCE SOLID_SERVER_SEED_DEMO SOLID_SERVER_SEED_BENCH
   unset SOLID_SERVER_ALLOW_SEED_NONMEMORY
+  crypt_env
   if [ "$SPARQ_BACKEND" = durable ]; then
     export SOLID_SERVER_DATA_DIR="$DATA_DIR" SOLID_SERVER_WAIT_FOR_LOCK_SECS=10
   else
@@ -153,3 +155,4 @@ for phase in term kill; do
   previous_runs="$OUT/post-$phase/runs"
 done
 stop_server TERM
+check_encrypted_store "$here/.." "$OUT/persistence.json"

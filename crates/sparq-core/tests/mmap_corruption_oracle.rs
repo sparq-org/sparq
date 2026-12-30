@@ -45,10 +45,11 @@ use std::path::Path;
 
 /// A graph whose terms are deliberately ASCII so that flipping any blob byte to `0xFF`
 /// reliably produces INVALID UTF-8 (the exact sq-znld trigger), and whose size spans
-/// several compressed blocks / many dict records.
+/// several compressed blocks (`compress::BLOCK` rows each) / many dict records. No larger:
+/// every corruption case opens the whole store again.
 fn sample_graph() -> Graph {
     let mut nt = String::new();
-    for i in 0..400u32 {
+    for i in 0..100u32 {
         // IRIs, a plain literal, a lang-tagged literal, and a typed literal — every
         // `StoredRef` record variant the blob can hold.
         nt.push_str(&format!("<http://example.org/subject/{i}> <http://example.org/p> <http://example.org/object/{i}> .\n"));
@@ -59,7 +60,7 @@ fn sample_graph() -> Graph {
     Graph::load_str(&nt, "nt").expect("valid N-Triples")
 }
 
-/// Materialise and format every term of every triple, and check that the text is UTF-8.
+/// Materialise and format every term a triple names, once each, and check that the text is UTF-8.
 /// `Dict::term` copies each component out of the mmap'd blob, so a hostile offset or varint
 /// is dereferenced here. Copying does not decode, though: a loader that stopped validating
 /// the blob would go unnoticed without the check on the text.
@@ -68,8 +69,9 @@ fn sample_graph() -> Graph {
 /// decode is allowed), so they call this instead of `exercise` and skip building and sorting
 /// a dump they never compare.
 fn materialise(g: &Graph) {
+    let mut seen = std::collections::HashSet::new();
     for t in g.iter_ids() {
-        for &id in &t {
+        for &id in t.iter().filter(|&&id| seen.insert(id)) {
             let text = g.dict().term(id).to_string();
             let bytes = std::hint::black_box(text.as_bytes());
             assert!(std::str::from_utf8(bytes).is_ok(), "term {id} is not UTF-8");
@@ -111,6 +113,10 @@ enum SaveMode {
 /// (the consistency reference any successfully-reopened corrupt store must still match).
 fn build_store(dir: &Path, mode: SaveMode) -> Vec<[String; 3]> {
     let g = sample_graph();
+    assert!(
+        g.len() > 2 * sparq_core::compress::BLOCK,
+        "the sample must span several blocks"
+    );
     match mode {
         SaveMode::Raw => g.save(dir).expect("save"),
         SaveMode::CompressedV1 => g.save_compressed(dir).expect("save_compressed"),

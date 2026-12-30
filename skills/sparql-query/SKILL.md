@@ -35,6 +35,23 @@ SPARQL results as before: a scale-zero decimal sum can be `"6"^^xsd:decimal`,
 plain SELECT and STR, as do MIN/MAX/SAMPLE when selecting an input term.
 Result writers preserve those terms.
 
+With a query BASE, angle-bracket references, subsequent BASE and PREFIX
+declarations, `IRI()` and `URI()` resolve relative references using
+[the RFC 3986 algorithm](https://www.rfc-editor.org/rfc/rfc3986#section-5.2).
+For example, with `BASE <https://h/a/b>`, `<//other/a/../b>`, `IRI("//other/a/../b")` and
+`URI("//other/b")` produce `<https://other/b>`. Absolute operands retain
+their spelling, including literal dot segments. Resolution preserves percent
+escapes, queries and fragments. A path that would start with `//` after
+merging without an authority is invalid. Under `BASE <urn:/x>`, `<.//y>`
+fails to parse and `IRI(".//y")` or `URI(".//y")` leaves a projected cell
+unbound. Explicit `<//y>` and `<urn://y>` both name `<urn://y>`.
+UPDATE does the same with the BASE in force at each operation.
+For the same behavior in Rust, enable the default-off `sparq-core/iri-resolution`
+feature. It re-exports `spargebra::resolve_iri_reference` from the vendored
+SPARQL parser (`sparq-spargebra` starting with `0.4.7`).
+Call `sparq_core::resolve_iri_reference(&base, reference)` with
+an `oxiri::Iri<String>` base and a `&str` reference. Invalid inputs yield `None`.
+
 In EXISTS and NOT EXISTS, bound outer terms constrain subquery inputs before
 projection and both OPTIONAL operands before matching. Dependent nested tests
 inherit this substitution before MINUS compares solution domains, including
@@ -50,7 +67,8 @@ explicit contradictions reject evaluation; this is not full 1.2 conformance.
 With your own `SparqlParser`, keep them via
 `parse_versioned_query`/`parse_versioned_update` (stable upstream parser API).
 
-Read named members through `Graph::named()` or indexed `named_graph(&name)`;
+Read named members through `Graph::named()` (pairs of name and `NamedGraph`, which
+derefs to `Graph` and opens a store slot on first access) or indexed `named_graph(&name)`;
 `named_graph_index(&name)` returns the first matching Vec position for
 `apply_delta_to_named` (re-resolve it after membership changes; it is not a durable slot ID). Direct field access is unavailable. Build in-memory datasets with the fallible named graph
 methods documented in [data formats](../data-formats/named-accessors.md).
@@ -62,7 +80,7 @@ methods documented in [data formats](../data-formats/named-accessors.md).
 ```toml
 [dependencies]
 sparq-core = "0.1"
-sparq-engine = "0.1"   # default features: parallel, regex, digest
+sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers, spatial-join
 oxrdf = { version = "0.3", features = ["rdf-12"] }   # only if you build Terms yourself
 ```
 
@@ -165,35 +183,47 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
   are not limited. Each `OPTIONAL`, `MINUS`, `BIND` or `LATERAL` in a group counts as a level, and so
   does each computed column of a `SELECT`, each computed key of a `GROUP BY` and each join in a run
   that has a `SERVICE`.
-- `pub struct QueryBudget { pub deadline: Option<Instant> /*native only*/, pub max_rows: Option<usize>, pub max_bytes: Option<usize>, pub temporal_year_range: Option<(i64, i64)>, pub strict_numeric_capacity: bool, pub cancel: Option<Arc<AtomicBool>> }`
+- A blank node label belongs to one basic graph pattern. `BIND` and `VALUES` end the
+  pattern. A `FILTER` retains it, with a separate pattern inside `EXISTS` or `NOT EXISTS`.
+  This also applies to UPDATE, where separate `WHERE` clauses cannot share labels.
+- `pub struct QueryBudget { pub ebv_semantics: Option<EbvSemantics>, pub deadline: Option<Instant> /*native only*/, pub max_rows: Option<usize>, pub max_bytes: Option<usize>, pub temporal_year_range: Option<(i64, i64)>, pub strict_numeric_capacity: bool, pub canonical_answers: bool, pub cancel: Option<Arc<AtomicBool>> }`
   — `QueryBudget::unlimited()` is the no-op default. `max_rows` caps the working-set ROW count;
   `max_bytes` (`sq-s5is`) is the byte-accounted companion — it prices row WIDTH
   (`rows × vars × size_of::<Id>()`) plus the bytes of query-computed (BIND/aggregate/CONSTRUCT)
   literals, so a few very wide rows or a huge computed literal is bounded where the row cap is
-  blind. Both are coarse cooperative ceilings (checked at operator entry / per outer loop), a
+  blind. The triples of a CONSTRUCT or DESCRIBE also count against both, and the N-Triples text
+  of the `construct_ntriples*` functions against `max_bytes` on its own. Both are coarse
+  cooperative ceilings (checked at operator entry / per outer loop), a
   conservative LOWER bound on heap — not an exact RSS quota; whichever trips first aborts with
-  `query budget exceeded (max-rows|max-bytes)`. If a faster plan exceeds a cap, the engine
+  `query budget exceeded (max-rows|max-bytes)`. With `max_bytes: None`, computed strings are
+  still bounded (one to 64 MiB, a computed regex pattern to 16 KiB, all held at once to 1 GiB with
+  the first 128 bytes of each free) and fail with the same
+  `max-bytes` error before allocating; setting `max_bytes` replaces both.
+  If a faster plan exceeds a cap, the engine
   retries once with the ordinary plan and returns that outcome. The deadline and cancellation
   flag span both attempts. A limited query can do its work twice, so a query that once
   finished close to its deadline can time out. With the `zk` recorder armed, a limited
-  query uses the ordinary plan from the start and records a single attempt. The same
-  plan applies to SERVICE and registered functions or aggregates, even inside EXISTS.
+  query uses the ordinary plan from the start and records a single attempt.
+  SERVICE and registered functions or aggregates also run once, even inside EXISTS.
+  An installed spatial provider can still prune pairs in that attempt.
   Built-ins and unary XSD casts still allow retries. Streaming output ends the retry window.
   Tests can use `with_ordinary_plans(|| …)` to compare capped plans on the calling thread.
   `with_cancel(Arc<AtomicBool>)` adds a cross-thread
   cancellation handle; a `Relaxed` store of `true` aborts cooperatively at the next coarse poll with
-  `query budget exceeded (cancelled)`. `cancelled_by(flag)` creates an otherwise-unlimited budget.
+  `query budget exceeded (cancelled)`. Loops over rows poll the deadline and the flag every few
+  hundred rows on each thread; one row's expression is not interrupted. `cancelled_by(flag)` creates an otherwise-unlimited budget.
 
 `temporal_year_range: Some((minimum, maximum))` imposes an explicit
 inclusive year capacity when date/dateTime values are evaluated or constructed.
 Out-of-range values trigger sticky `query evaluation capacity exceeded (temporal-year)`;
 FILTER/BIND/COALESCE and SERVICE byte rollback cannot absorb this query failure.
-Malformed values retain ordinary SPARQL expression errors. `None` keeps native
-checked-range behavior. Budgeted expression work stays on the calling thread so
-rayon cannot lose this state; nested calls restore their parent's budget. This
-is not a dataset validator: a proof profile must also validate input/query terms.
+Malformed values retain ordinary SPARQL expression errors. With `None`, ordinary
+comparisons use the native checked range. Canonical comparisons also handle years
+beyond that range. An explicit year limit applies in both modes. Capacity-constrained
+expression work stays on the calling thread. Nested calls restore their parent's
+budget. A proof profile must also validate input and query terms.
 
-Temporal comparisons, ORDER BY and MIN/MAX use exact integer-second/borrowed-fraction
+By default, temporal comparisons, ORDER BY and MIN/MAX use exact integer-second/borrowed-fraction
 keys rather than the approximate epoch cache. Graph keys lazily memoize validated
 seconds/flags and borrow fraction slices; ORDER BY retains these keys without
 per-comparison reparsing. Forks start with an empty memo; dictionary appends extend
@@ -228,6 +258,18 @@ and `describe_prepared_with_budget_detailed` return `QueryFailure` with typed
 restored; never infer a category from the diagnostic. Ordinary expression errors
 retain SPARQL semantics. Existing String-returning entry points are unchanged.
 
+With the opt-in `zk` feature, `sparq_engine::zk::take_preparation_count()`
+returns and resets the thread-local count of algebra preparation attempts,
+including failed version checks. This hidden diagnostic is for tests.
+
+Starting with `sparq-spargebra` 0.4.8, `GROUP BY (?x AS ?k)` binds `?k`
+for projection and HAVING just like `BIND(?x AS ?k)` followed by `GROUP BY ?k`.
+Each alias must be fresh, including when the existing column is unbound.
+Use `GROUP BY ?x` to group on the original variable directly.
+The parser's default-off `sep-0002-algebra` feature exposes the ADJUST
+enum variant for visitors. Parsing that extension requires `sep-0002`,
+which is also off by default. The engine does not evaluate ADJUST.
+
 For incremental rule evaluation, `query_bgp_with_pattern_source(graph, patterns,
 (index, store), input, budget)` evaluates a basic graph pattern with one
 zero-based occurrence reading an alternate `TripleStore`. Build that store
@@ -251,22 +293,26 @@ SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` varia
   unit-row encoding: 0 vars, one empty row iff satisfiable).
 - `query_json(&Graph, &str) -> Result<String, String>` — SELECT/ASK as SPARQL-1.1 JSON.
 - `query_json_chunks_with_budget(&Graph, &str, &QueryBudget) -> Result<Vec<String>, String>` —
-  streamed JSON (concatenation is byte-identical to `query_json`; for HTTP bodies).
+  streamed JSON for HTTP bodies, with the order of solutions of `query_json_stream_with_budget`.
 - `query_json_stream_with_budget(&Graph, &str, &QueryBudget, sink)` (+ the
   `query_json_stream_prepared_with_budget` no-re-parse variant over a `PreparedQuery`) —
-  emits each JSON chunk to `sink` AS produced (TTFB streaming; the HTTP server's read path).
-  For bare exports such as `SELECT ?s ?p ?o WHERE { ?s ?p ?o }`, the engine scans
-  serially in index order and flushes after complete rows. Returning
-  `std::ops::ControlFlow::Break(())` stops further scanning and block decoding.
-  A budget that trips mid-stream returns `Err` after some chunks may already have reached `sink`,
-  and the document is left unclosed (never a well-formed truncated result).
+  passes each JSON chunk to `sink` as it becomes available. A bare export such as
+  `SELECT ?s ?p ?o WHERE { ?s ?p ?o }` emits complete rows in index order. A large
+  SELECT can emit solutions while its last hash, merge or index probe join runs.
+  Projection, row filters, DISTINCT, REDUCED, OFFSET and LIMIT can run across blocks
+  and UNION branches. The native engine preserves the chosen plan's solution order.
+  Use `ORDER BY` to specify the order across plans. Sorting and grouping stay buffered.
+  Returning `std::ops::ControlFlow::Break(())` stops delivery and further probe work.
+  A budget failure returns `Err` and leaves any partial document unclosed. A plan
+  that might be retried under a cap finishes evaluation before it sends a chunk.
 - `ask(&Graph, &str) -> Result<bool, String>` — requires an ASK query.
 - `count(&Graph, &str) -> Result<usize, String>` — solution count without materialising terms.
 
 Graph-valued forms (return `Vec<oxrdf::Triple>`; `*_ntriples` returns a serialised `String`):
 
 - `construct` / `describe` / `construct_or_describe` (form-agnostic) / `construct_ntriples`
-  / `triples_to_ntriples(&[Triple]) -> String`.
+  / `construct_ntriples_prepared_with_budget(&Graph, &PreparedQuery, &QueryBudget)` (CONSTRUCT or
+  DESCRIBE, with the serialisation under the budget) / `triples_to_ntriples(&[Triple]) -> String`.
   `DESCRIBE` follows outgoing triples in the active default graph. With
   `DefaultGraphMode::Empty` the description is empty unless a dataset clause
   such as `FROM <urn:g>` supplies a default graph from a visible named graph.
@@ -277,8 +323,12 @@ An operation can end with `;` followed by new `PREFIX` or `BASE` declarations.
 For example, `BASE <http://a/> CLEAR GRAPH <g> ; BASE <b/> CLEAR GRAPH <g>`
 addresses `http://a/g` then `http://a/b/g`. Declarations stay in force until
 replaced. A trailing prologue is valid. A leading `;` or a later `VERSION` is
-a syntax error. Use absolute strings in update expressions such as `IRI("urn:o")`
-and `URI("urn:o")`.
+a syntax error. In each operation, `IRI("x")` and `URI("x")` use the base in
+scope there, including in prepared updates and rendered templates. Absolute
+IRIs keep their dot segments. Use `update.base_of(index)` to inspect the
+parsed base. When editing the algebra, keep `operation_bases` aligned with
+`operations` or leave it empty when all operations use `base_iri`.
+An empty pair of templates prints as `INSERT { }` before `WHERE` or `USING`.
 
 - `update(&Graph, &str) -> Result<Graph, String>` — returns a NEW graph (O(n) rebuild).
 - `update_in_place(&mut Graph, &str) -> Result<(), String>` — incremental delta-overlay, O(batch);
@@ -308,19 +358,26 @@ and `URI("urn:o")`.
   replay it onto a second (e.g. durable mirror) graph WITHOUT re-executing the text. Use this when
   mirroring a sequence of updates so non-deterministic functions (`NOW()`/`RAND()`/`UUID()`/`BNODE()`)
   and `LOAD <remote>` are not re-rolled on the second graph (the server's `--persist` path uses it).
-  Durable application syncs one journal frame before materialization and calls `finish_txn()`;
+  Durable application syncs one journal frame, with graph creations and removals, before materialization and calls `finish_txn()`;
   WALs and named layout are flushed at checkpoint before retained frames are discarded.
   A failure after that commit point requires reopen and may recover the entire update.
 - `where_update_effects(&Graph, &spargebra::Update, reads, &QueryBudget) -> Result<Option<Vec<UpdateEffect>>, String>`
   — the effects of a request that is exactly one `DELETE`/`INSERT … WHERE`, computed read-only (the
   WHERE evaluated once, nothing applied), so a caller can authorize them and then `apply_effects`
-  them with no fork. `Ok(None)` for any other request.
+  them with no fork. `Ok(None)` for any other request. `where_update_effects_over(active, store, …)`
+  evaluates the WHERE over `active`, a dataset derived from `store` (one reader's part of it),
+  while `BNODE()` stays fresh in all of `store`, where the effects are to be committed.
 
 Prepared (parse/plan once, execute many):
 
 - `PreparedQuery::parse(&str) -> Result<PreparedQuery, String>` (also `FromStr`, and
   `From<spargebra::Query>` for programmatically built algebra); `query_prepared`, `ask_prepared`,
   `count_prepared`, `construct_prepared`, `describe_prepared` (+ `_with_budget`).
+- After rewriting parsed algebra, use `PreparedQuery::from_query_with_versions(query, versions)?.optimize()`
+  to validate VERSION labels and apply the same optional pass as `parse`. Numeric and temporal
+  capacity checks use the supplied algebra before optimization. Without `algebra-rewrite`,
+  `optimize()` leaves the query unchanged. For a restricted dataset, execute with
+  `with_view(&view, || query_prepared(view.base, &prepared))`.
 - `PreparedQuery::parse_with_transform(sparql, transform)` applies a caller-supplied
   `fn(Query) -> Query` to the parsed algebra before the opt-in `algebra-rewrite`
   pass and retains VERSION announcements. With `params` enabled, each `bind`
@@ -375,7 +432,8 @@ worse in either direction). `PlanNode::to_json()` emits a hand-written JSON proj
 `PlanNode::max_q_error()` is the whole-plan worst. `SlowQueryRing::new(n)` is a bounded ring keeping the
 N worst-by-wall-time analyzed plans (`record` / `push` / `slowest` / `to_json`) for an ops slow-query
 view; `slowest_with_time` adds when each was pushed. Honest boundaries: only BGP nodes carry an estimate (the only operators the planner sizes);
-q-error is `None` when either side is 0; `nanos` are always 0 on wasm32.
+q-error is `None` when either count is zero or a value join stopped at its cap.
+`nanos` are always zero on wasm32.
 
 Under the same `explain-json` feature, `plan.to_mermaid()` and `plan.to_dot()` return
 standalone Mermaid flowchart and Graphviz DOT source, respectively (no new dependencies).
@@ -390,6 +448,49 @@ value histograms. Load it without scanning indexes using `StatsCatalog::load(dir
 around queries with `with_stats_catalog(&Arc::new(catalog), || query(&graph, sparql))`. The catalog
 changes join estimates/order only; query results are unchanged. `AnalyzeMetrics` exposes stable
 triple/predicate/bucket/byte counts for operational checks.
+
+### Canonical answers
+
+Set `QueryBudget.canonical_answers` to `true` at evaluation time. It defaults to `false`.
+The setting and `sparq_engine::canonical` need the feature `canonical-answers`, which is on by
+default. With `default-features = false`, add it by name.
+Missing timezones mean UTC in comparisons of `xsd:dateTime` or `xsd:date` values.
+Dates start at local midnight. The terms, `TZ`, `TIMEZONE`, joins, grouping,
+`DISTINCT`, `MINUS` and `sameTerm` retain their usual behavior.
+
+The comparison operators recognize numbers, `xsd:string`, `xsd:boolean`,
+`xsd:dateTime`, `xsd:date` and language-tagged strings. Well-typed literals of two
+of these kinds are unequal, so `1 = "a"` is `false`. Comparing distinct literals
+is an error if either has another datatype or is ill-typed. `<` and `>` do not
+apply to language-tagged strings.
+
+```rust
+use sparq_engine::{canonical, query_with_budget, QueryBudget};
+let budget = QueryBudget { canonical_answers: true, ..Default::default() };
+let query = "SELECT ?s ?v { ?s <http://ex/age> ?v } ORDER BY DESC(?v)";
+let result = query_with_budget(&g, query, &budget).unwrap();
+let keys = [(1, true)]; // zero-based column and descending flag
+assert!(result.rows.windows(2).all(|w| {
+    canonical::row_order(&w[0], &w[1], Some(&keys)).is_le()
+}));
+```
+
+- `canonical::value_order(Option<&Term>, Option<&Term>)` compares unbound cells,
+  blank nodes, IRIs, literals and triple terms, in that order. Literal groups are
+  numbers by exact value, strings, booleans, dateTimes, dates, language strings
+  by text then lowercase tag, and remaining terms by term order. NaN, ill-typed
+  literals and `xsd:dateTimeStamp` fall in the last group. Triple terms compare
+  recursively, with term order resolving equal component values.
+- `canonical::term_order(&Term, &Term)` orders blank nodes, IRIs, literals and triple
+  terms by kind and canonical N-Triples spelling with empty blank node labels.
+  `MIN` takes the least term among equal values and `MAX` takes the greatest.
+- `canonical::row_order` applies the requested value keys, then ascending term order
+  over projected cells (unbound first), then blank node labels. Pass `None` to
+  sort by cells alone. The outer SELECT applies these ties before slicing when
+  it has an `ORDER BY`. Projection order follows SELECT, or variable names by
+  code point for `SELECT *`. Without `ORDER BY`, the engine leaves rows unsorted.
+  For inline windows, `query_over_with_budget` uses value keys for peers and
+  the same extrema rules.
 
 ## Common recipes
 
@@ -418,6 +519,10 @@ sparq_engine::query(&g,
 sparq_engine::query(&g,
     "SELECT ?s WHERE { { SELECT ?s WHERE { ?s <http://ex/age> ?a } ORDER BY DESC(?a) LIMIT 1 } }").unwrap();
 ```
+
+`GROUP_CONCAT` skips unbound members. An expression error or a bound blank node or
+triple term leaves the aggregate unbound, including with `DISTINCT`. IRIs and literals
+contribute their `STR` values. This applies with either setting of `canonical_answers`.
 
 *Aggregates over an EMPTY result* (SPARQL 1.1 §18.5.1, pinned by the engine's
 `aggregate_empty_semantics` tests and the W3C `agg-empty-group-*` conformance cases):
@@ -1152,8 +1257,8 @@ SPARQL Update `USING` identity behavior.
   extension, the optimizer keeps the original `OPTIONAL` to preserve callback order.
   Supported unary XSD constructors run before extension lookup and allow both strategies.
   The optimizer preserves the original `OPTIONAL` for captured bindings,
-  active `strict_numeric_capacity` or `temporal_year_range` limits, and conditions containing
-  `EXISTS`, volatile builtins, unknown functions or unsupported cast arities. The same applies
+  active `strict_numeric_capacity`, `temporal_year_range` or `canonical_answers`, and conditions
+  containing `EXISTS`, volatile builtins, unknown functions or unsupported cast arities. The same applies
   when a builtin is unavailable in the current build or the `zk` recorder is active.
   Each surviving row is emitted **once**
   (multiplicity preserved), and any shape/scope miss (e.g. `?nb` also bound on the left, or no seedable
@@ -1167,21 +1272,20 @@ SPARQL Update `USING` identity behavior.
   side (`tests/antijoin_static_decline_differential.rs`). The `antijoin-static-decline` feature that
   used to gate this check is kept for existing manifests and has no effect.
 - **Id-level term-identity FILTER fast path** is the non-default `id-filter-fastpath` cargo feature
-  (bead `sq-7d3dj.30.11`). Compiled `=` and `!=` filters can compare non-literal columns
-  and IRI constants by ID. Subject and predicate positions qualify. A possible literal
+  (bead `sq-7d3dj.30.11`). Compiled `=` and `!=` filters can compare IRIs and blank nodes
+  by ID. Subject and predicate positions qualify. A possible literal or triple term
   binding in any branch rules out this shortcut. Equal bound IDs can also short-circuit
   equality for literals, with exceptions such as NaN. Distinct IDs of possible literals
   still go through value comparison, including numeric promotion.
   **Predicate-range widening (`sq-1ivw7`)** also admits object variables of constant predicates
-  when `Graph::predicate_has_literal_object` finds no literal in the current snapshot.
+  when the current snapshot contains only IRI and blank node objects for that predicate.
   A basic graph pattern without residual filters skips classification, including under ASK.
   A FILTER outside a GRAPH block cannot use the outer graph's predicate ranges to classify
   objects bound inside the block. A FILTER inside the block uses that graph's own ranges.
   **Opt-in comparison limits.** The ID comparison resolves IRI constants in the graph dictionary.
   An IRI bound only in the query-local vocabulary, such as a graph name, can therefore
-  fail to match the same IRI in a filter. Distinct RDF 1.2 triple terms in literal-free
-  columns compare by ID even when their objects have equal numeric values. Leave the
-  feature off when these comparisons need value semantics.
+  fail to match the same IRI in a filter. RDF 1.2 triple terms compare their objects
+  by value, so `1` and `1.0` compare equal there.
   **Snapshot soundness:** a prepared query in sparq is parse-only (`PreparedQuery` carries
   algebra, no plan); each evaluation borrows an immutable `&Graph` snapshot (a server request pins a
   generation), so the check is re-run against the LIVE graph every eval — an UPDATE inserting a
@@ -1460,8 +1564,8 @@ SPARQL Update `USING` identity behavior.
   range. When a scan is cheaper, it walks both ranges in subject order without
   materialising the anchor subjects. Each matching object contributes a row
   even when only the subject is projected. Prepared execution under
-  `strict_numeric_capacity` or `temporal_year_range` uses the retained original algebra: a
-  bag-equivalent rewrite can otherwise hide a capacity failure by eliminating checked operands.
+  `strict_numeric_capacity`, `temporal_year_range` or `canonical_answers` uses the retained
+  original algebra to preserve operand checks and ordered ties.
   Prepared parameter binding retains both plans; `with_query` evaluates its replacement algebra
   as supplied. The prepared result cache keys and evaluates the plan selected for those limits;
   text EXPLAIN ANALYZE uses that plan too. Template rendering retains the original operands for
@@ -1471,6 +1575,22 @@ SPARQL Update `USING` identity behavior.
   The owning `rewrite::rewrite_query(Query) -> Query` remains available as a convenience wrapper.
   When off, zero rewrite code compiles, the
   default native + wasm builds are byte-identical, and no new dependencies are added (no `unsafe`).
+- **Spatial joins** (feature `spatial-join`, on by default and turned on by `sparq-geo`) use [the GeoSPARQL provider](../geosparql/SKILL.md) installed with
+  `with_spatial_index` and matching registered functions. For a mandatory filter such
+  as `geof:sfIntersects(?a, ?b)` between disconnected groups, the engine normally
+  batches the smaller set of distinct indexed IDs. For a few rows against a
+  large group it can check pairs directly if the product fits the budget. `SpatialProvider::join_candidates`
+  receives a `SpatialJoinQuery` and a probe range. For `0..0`, return `Some(vec![])`
+  to proceed or `None` (the default) to decline. The engine checks the dictionary
+  and relation with empty ID lists before scans and can check a sample pair for
+  distance. For each real probe return distinct IDs from the sorted target list
+  covering every possible match. If the provider declines after the scans, the
+  engine reuses the evaluated groups. Mandatory conjuncts can prune rows before
+  the spatial join. Each remaining unindexed value pairs with the entire opposite
+  input. The join charges candidates at their joined width before the exact
+  spatial FILTER. This can exceed a budget that admitted a cyclic multiway plan.
+  EXPLAIN shows a conditional plan. ANALYZE labels the join when the index supplied candidates.
+  A usable value join takes priority when both edges are present.
 - **Equality-FILTER → value join** is the `value-join` cargo feature (bead
   `sq-7d3dj.30.7`; the SP2Bench q05a/q12a star-intersection shape). It is off in the
   sparq-engine library default and on in the sparq-server default build. With it ON, a conjunctive group
@@ -1493,14 +1613,25 @@ SPARQL Update `USING` identity behavior.
   The original FILTER rechecks candidates, so decimals that round to the same floating-point
   value stay distinct. A projected variable retains its stored term, e.g.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
-  Both optimizations require mandatory equality conjuncts, filters without function calls or
-  EXISTS, no triple-term patterns, no strict numeric capacity or temporal year range, and no
-  proof trace. The join charges a row or byte budget and polls a deadline or cancellation
-  flag. Literal seeding declines correlated evaluation and constants
-  without a safe key, including floats and dates. ASK can probe from one anchor through a
-  shared endpoint to the other anchor before evaluating both components. A candidate
-  must pass SPARQL value comparison. A miss resumes the component plan because distinct
-  RDF terms can denote equal values. LIMIT retains the value join.
+  The value planner itself requires mandatory equality conjuncts, filters without function calls or
+  EXISTS, no triple-term patterns, no strict numeric capacity, temporal year range or
+  canonical answers, and no proof trace. Date and dateTime keys distinguish the family and timezone presence, adjust
+  for offsets and preserve every significant fractional digit. Float comparisons include
+  candidates from numeric promotion. The join polls deadlines and cancellation flags.
+  Row and byte limits apply to each component and the cumulative candidate pairs of each
+  join, including fallback comparisons and pairs rejected by filters. This can be stricter
+  than a product that checks separate blocks, so an eligible query that exceeds a limit
+  retries once with the original plan. Literal seeding declines correlated evaluation and
+  constants without a safe key, including floats and dates. ASK can probe
+  from one anchor through a shared endpoint to the other before evaluating both
+  components. A candidate must pass SPARQL value comparison. A miss resumes the
+  component plan because distinct RDF terms can denote equal values. ASK and LIMIT
+  can stop the join early, including below UNION, OPTIONAL and BIND. EXPLAIN shows
+  the cap (one for ASK, otherwise OFFSET plus LIMIT) and when the plan tries leading
+  blocks before reading full components.
+  Budgeted ANALYZE keeps that cap, even with only a deadline or cancellation flag.
+  Unbudgeted ANALYZE can count a direct join in full. A join marked `stopped at cap`
+  retains its estimate but contributes no q-error.
   With `dp-planner`, an unordered projection or ASK can reduce the rows materialized
   in filtered UNION arms. Two constant tests on one subject must supply a single key.
   Ordinary sideways information passing binds the IRI before the arm checks a mandatory
@@ -1513,7 +1644,8 @@ SPARQL Update `USING` identity behavior.
   The `value-join` test suite compares result bags with these optimizations disabled.
 - **Materialised-view / query-result cache** is the non-default `result-cache` cargo feature (bead
   `sq-a9cn`): `ResultCache::new(capacity)` is a bounded, version-aware LRU that stores a SELECT/ASK
-  `QueryResult` keyed by `(parsed query algebra, caller graph-version, resolved EBV semantics)`;
+  `QueryResult` keyed by algebra, graph version, EBV semantics, canonical answer rules
+  and numeric and temporal capacity settings. You can
   serve a prepared query through `cache.get_or_eval_prepared(&graph, &query, version, &budget)` (returns an `Arc<QueryResult>`). It re-serves
   the same read query against a slowly-changing graph without re-executing. **Soundness contract**:
   the engine evaluates against a borrowed `&Graph` and can't see mutations, so the **caller bumps the
@@ -1632,12 +1764,15 @@ SPARQL Update `USING` identity behavior.
   });
   # Ok::<(), String>(())
   ```
-- **Default cargo features** (`parallel`, `regex`, `digest`): `regex` powers REGEX/REPLACE; `digest`
+- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`, `spatial-join`):
+  `canonical-answers` adds [canonical answers](#canonical-answers); `spatial-join` joins geometries
+  through an installed spatial index; `regex` powers REGEX/REPLACE; `digest`
   powers MD5/SHA*; `parallel` enables rayon scan/join/sort/aggregate. The **wasm** crate
   (`sparq-wasm`) disables defaults, so on `wasm32-unknown-unknown` REGEX/hash builtins and
   `QueryBudget::deadline` are absent (`max_rows` still works) unless `sparq-wasm` forwards its
   `regex` / `digest` features. NOW()/RAND()/UUID()/STRUUID() need `wasm-volatile-builtins` on
-  wasm32 (js-sys clock, getrandom entropy); native always has them.
+  wasm32. Standalone browser builds can generate blank node identifiers without enabling
+  those functions. Native builds always include them.
 - **Composition**: `with_functions` and `with_view` install thread-locally (propagated into rayon
   workers), nest in either order, and uninstall on return/unwind. The registry is cheap to clone
   (`Arc`-shared) — build once, reuse across queries/threads.

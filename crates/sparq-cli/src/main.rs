@@ -388,7 +388,7 @@ fn main() {
         #[cfg(feature = "tabular")]
         Some("tabular") => tabular::cmd_tabular(&args),
         _ => {
-            eprintln!("usage:\n  sparq-cli query <data-file> <format> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>]\n  sparq-cli bench <data-file> <format> <queries-dir> [iters]\n  sparq-cli memstat <data-file> <format> [compressed]  # deterministic memory-composition breakdown (B/triple) + RSS\n  sparq-cli ingest <file[.gz|.bz2]> [parse|intern|full] [max_millions]\n  sparq-cli save <data-file> <format> <dir> [compressed]  # build + persist indexes to disk\n  sparq-cli recompress <src-dir> <dst-dir>          # re-persist with block-compressed indexes\n  sparq-cli compact <persist-dir>                   # WAL compact/vacuum: physically purge erased data (offline)\n  sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>]  # query with indexes MEMORY-MAPPED (out-of-core)\n\n  env SPARQ_STORE_PROFILE=raw|compressed selects the in-RAM store profile on the shared load path (query/bench/reason/scaling); unset=raw; unknown value is a hard error");
+            eprintln!("usage:\n  {QUERY_USAGE}\n  sparq-cli bench <data-file> <format> <queries-dir> [iters]\n  sparq-cli memstat <data-file> <format> [compressed]  # deterministic memory-composition breakdown (B/triple) + RSS\n  sparq-cli ingest <file[.gz|.bz2|.zst]> [parse|intern|full] [max_millions]\n  sparq-cli save <data-file> <format> <dir> [compressed]  # build + persist indexes to disk\n  sparq-cli recompress <src-dir> <dst-dir>          # re-persist with block-compressed indexes\n  sparq-cli compact <persist-dir>                   # WAL compact/vacuum: physically purge erased data (offline)\n  sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>]  # query with indexes MEMORY-MAPPED (out-of-core)\n\n  env SPARQ_STORE_PROFILE=raw|compressed selects the in-RAM store profile on the shared load path (query/bench/reason/scaling); unset=raw; unknown value is a hard error");
             std::process::exit(2);
         }
     }
@@ -528,7 +528,7 @@ fn cmd_scaling(args: &[String]) {
 }
 
 /// Streaming-ingest throughput experiment (for the Wikidata-vs-RDFox comparison).
-/// Decompresses (.gz/.bz2) and parses N-Triples from a stream, never holding the
+/// Decompresses (gzip/bzip2/zstd) and parses N-Triples from a stream, never holding the
 /// whole document on disk or in memory:
 ///   parse  — decompress + parse + count only (constant memory, unbounded): the
 ///            raw front-end ceiling.
@@ -539,39 +539,18 @@ fn cmd_ingest(args: &[String]) {
     let path = match args.get(2) {
         Some(p) => p.clone(),
         None => {
-            eprintln!("usage: sparq-cli ingest <file[.gz|.bz2]> [parse|intern|full] [max_millions]");
+            eprintln!("usage: sparq-cli ingest <file[.gz|.bz2|.zst]> [parse|intern|full] [max_millions]");
             std::process::exit(2);
         }
     };
     let mode = args.get(3).map(String::as_str).unwrap_or("parse");
     let cap: u64 = args.get(4).and_then(|s| s.parse::<u64>().ok()).map(|m| m * 1_000_000).unwrap_or(u64::MAX);
 
-    let file = std::fs::File::open(&path).unwrap_or_else(|e| {
+    let reader = open_reader(&path).unwrap_or_else(|e| {
         eprintln!("open {path}: {e}");
         std::process::exit(1);
     });
-    // `+ Send` so the build can run decompression on its own (overlapping) thread.
-    let decoded: Box<dyn Read + Send> = if path.ends_with(".bz2") {
-        Box::new(bzip2::read::MultiBzDecoder::new(file))
-    } else if path.ends_with(".gz") {
-        Box::new(flate2::read::MultiGzDecoder::new(file))
-    } else if path.ends_with(".zst") || path.ends_with(".zstd") {
-        // zstd decompresses ~12x faster than bzip2, so it stops being the ingestion
-        // bottleneck; recompress a .bz2 source once with `zstd -9 -T0` to use it.
-        // (sq-fo528) Accept frames produced with zstd's large-window mode.
-        let mut decoder = zstd::stream::read::Decoder::new(file).unwrap_or_else(|e| {
-            eprintln!("zstd decode {path}: {e}");
-            std::process::exit(1);
-        });
-        decoder.window_log_max(31).unwrap_or_else(|e| {
-            eprintln!("zstd decode {path}: {e}");
-            std::process::exit(1);
-        });
-        Box::new(decoder)
-    } else {
-        Box::new(file)
-    };
-    let reader = std::io::BufReader::with_capacity(1 << 22, decoded);
+    let reader = std::io::BufReader::with_capacity(1 << 22, reader);
 
     let mut dict = sparq_core::dict::Dict::new();
     let mut triples: Vec<[u32; 3]> = Vec::new();
@@ -795,10 +774,12 @@ fn cmd_recompress(args: &[String]) {
     }
     // Read-only: the source is only read (several readers may share it; a live server's
     // directory is refused).
-    let g = sparq_core::Graph::open_read_only(std::path::Path::new(src)).unwrap_or_else(|e| {
-        eprintln!("open error: {e}");
-        std::process::exit(1);
-    });
+    let g = sparq_core::Graph::open_read_only(std::path::Path::new(src))
+        .and_then(with_named_open)
+        .unwrap_or_else(|e| {
+            eprintln!("open error: {e}");
+            std::process::exit(1);
+        });
     let t = Instant::now();
     with_emit_v2(v2, || g.save_compressed(std::path::Path::new(dst))).unwrap_or_else(|e| {
         eprintln!("save error: {e}");
@@ -843,10 +824,12 @@ fn cmd_compact(args: &[String]) {
     };
     let path = std::path::Path::new(dir);
     // `open` replays the WAL into the live overlay (and heals any interrupted prior compaction).
-    let mut g = sparq_core::Graph::open(path).unwrap_or_else(|e| {
-        eprintln!("open error ({dir}): {e}");
-        std::process::exit(1);
-    });
+    let mut g = sparq_core::Graph::open(path)
+        .and_then(with_named_open)
+        .unwrap_or_else(|e| {
+            eprintln!("open error ({dir}): {e}");
+            std::process::exit(1);
+        });
     let before = g.len();
     let t = Instant::now();
     // (sq-x32t) ERASURE-GRADE vacuum: atomic, crash-safe rewrite of the on-disk store
@@ -871,7 +854,7 @@ fn cmd_compact(args: &[String]) {
 #[cfg(feature = "diff")]
 fn diff_format(path: &str) -> &'static str {
     let lower = path.to_ascii_lowercase();
-    let (uncompressed, _) = split_compression(&lower);
+    let (uncompressed, _) = sparq_codec::split_extension(&lower);
     match std::path::Path::new(uncompressed)
         .extension()
         .and_then(std::ffi::OsStr::to_str)
@@ -953,7 +936,7 @@ fn cmd_diff(args: &[String]) {
     }
 }
 
-/// `build <file[.gz|.bz2]> <format> <dir> [chunk_millions]` — EXTERNAL-MEMORY build:
+/// `build <file[.gz|.bz2|.zst]> <format> <dir> [chunk_millions]` — EXTERNAL-MEMORY build:
 /// stream the (optionally compressed) document straight to on-disk, memory-mapped indexes
 /// via disk-backed sort/merge, so a dataset whose indexes exceed RAM can be constructed on
 /// a small machine. `chunk_millions` (default 16) sets the in-memory run size (16M triples
@@ -970,7 +953,7 @@ fn cmd_build(args: &[String]) {
             // sq-vkz7: `SPARQ_BUILD_COMPRESSED=1` makes the external build emit
             // block-compressed (SPQCPRM1) perms in ONE pass — skipping a later `recompress`.
             eprintln!(
-                "usage: sparq-cli build <file[.gz|.bz2]> <format> <dir> [chunk_millions]\n  \
+                "usage: sparq-cli build <file[.gz|.bz2|.zst]> <format> <dir> [chunk_millions]\n  \
                  (set SPARQ_BUILD_COMPRESSED=1 to write block-compressed perms directly, no recompress pass)"
             );
             std::process::exit(2);
@@ -984,32 +967,11 @@ fn cmd_build(args: &[String]) {
     }
     let chunk = args.get(5).and_then(|s| s.parse::<usize>().ok()).unwrap_or(16) * 1_000_000;
 
-    let file = std::fs::File::open(path).unwrap_or_else(|e| {
+    let reader = open_reader(path).unwrap_or_else(|e| {
         eprintln!("open {path}: {e}");
         std::process::exit(1);
     });
-    // `+ Send` so the build can run decompression on its own (overlapping) thread.
-    let decoded: Box<dyn Read + Send> = if path.ends_with(".bz2") {
-        Box::new(bzip2::read::MultiBzDecoder::new(file))
-    } else if path.ends_with(".gz") {
-        Box::new(flate2::read::MultiGzDecoder::new(file))
-    } else if path.ends_with(".zst") || path.ends_with(".zstd") {
-        // zstd decompresses ~12x faster than bzip2, so it stops being the ingestion
-        // bottleneck; recompress a .bz2 source once with `zstd -9 -T0` to use it.
-        // (sq-fo528) Accept frames produced with zstd's large-window mode.
-        let mut decoder = zstd::stream::read::Decoder::new(file).unwrap_or_else(|e| {
-            eprintln!("zstd decode {path}: {e}");
-            std::process::exit(1);
-        });
-        decoder.window_log_max(31).unwrap_or_else(|e| {
-            eprintln!("zstd decode {path}: {e}");
-            std::process::exit(1);
-        });
-        Box::new(decoder)
-    } else {
-        Box::new(file)
-    };
-    let reader = std::io::BufReader::with_capacity(1 << 22, decoded);
+    let reader = std::io::BufReader::with_capacity(1 << 22, reader);
 
     let t = Instant::now();
     // (sq-5atq) Quad formats (N-Quads / TriG) build OUT-OF-CORE *with* their named
@@ -1129,7 +1091,8 @@ fn cmd_probe_compress(args: &[String]) {
     if map.len() <= 200_000_000 {
         use std::io::Write;
         let tg = Instant::now();
-        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut enc =
+            sparq_codec::Writer::new(Vec::new(), Some(sparq_codec::Codec::Gzip)).unwrap();
         enc.write_all(&map).unwrap();
         let gz = enc.finish().unwrap().len();
         println!(
@@ -1267,18 +1230,14 @@ fn load_reasoned(
     Closure { dict, triples }
 }
 
-/// Pull an optional `--reason <profile>` flag (`rdfs` | `owl` | `n3` | `el` |
-/// `datalog:<rules.dlog>`) out of the argument list.
-fn reason_flag(args: &[String]) -> Option<String> {
+/// The query-only QL profile never enters the closure loader.
+fn reason_flag(args: &[String]) -> Option<&str> {
     let i = args.iter().position(|a| a == "--reason")?;
-    Some(
-        args.get(i + 1)
-            .unwrap_or_else(|| {
-                eprintln!("--reason needs a profile (rdfs | owl | n3 | el | datalog:<rules.dlog>)");
-                std::process::exit(2);
-            })
-            .clone(),
-    )
+    let profile = args.get(i + 1).unwrap_or_else(|| {
+        eprintln!("--reason needs a profile (rdfs | owl | n3 | el | ql | datalog:<rules.dlog>)");
+        std::process::exit(2);
+    });
+    Some(profile)
 }
 
 /// Load the closure for the named reasoning profile. `rdfs`/`owl` materialize over the
@@ -1331,7 +1290,7 @@ fn load_with_reasoning(path: &str, format: &str, profile: &str) -> Closure {
     }
     let prof = sparq_reason::Profile::parse(profile).unwrap_or_else(|| {
         eprintln!(
-            "unknown reasoning profile '{profile}' (known: rdfs | owl | n3 | el | datalog:<rules.dlog>)"
+            "unknown reasoning profile '{profile}' (known: rdfs | owl | n3 | el | datalog:<rules.dlog>, plus ql for query)"
         );
         std::process::exit(2);
     });
@@ -1607,11 +1566,15 @@ fn cmd_reason(args: &[String]) {
         (Some(p), Some(f), Some(pr)) => (p.as_str(), f.as_str(), pr.as_str()),
         _ => {
             eprintln!(
-                "usage: sparq-cli reason <data-file> <format> <rdfs|owl|n3|el|datalog:<rules.dlog>> [out.nt] [--profile[=N]]"
+                "usage: sparq-cli reason <data-file> <format> <rdfs|owl|n3|el|datalog:<rules.dlog>> [out.nt] [--profile[=N]]\nFor OWL 2 QL use query --reason ql (no closure)."
             );
             std::process::exit(2);
         }
     };
+    if profile.eq_ignore_ascii_case("ql") {
+        eprintln!("OWL 2 QL rewrites queries and produces no closure. Use query --reason ql.");
+        std::process::exit(2);
+    }
     // N3 proof output (EYE --proof analogue): print each derivation step.
     if rule_costs.is_none()
         && profile.eq_ignore_ascii_case("n3")
@@ -1746,10 +1709,12 @@ fn cmd_query_mmap(args: &[String]) {
 
     let t = Instant::now();
     // Read-only (a shared lock): several readers may query one index side by side.
-    let g = sparq_core::Graph::open_read_only(std::path::Path::new(dir)).unwrap_or_else(|e| {
-        eprintln!("open error: {e}");
-        std::process::exit(1);
-    });
+    let g = sparq_core::Graph::open_read_only(std::path::Path::new(dir))
+        .and_then(with_named_open)
+        .unwrap_or_else(|e| {
+            eprintln!("open error: {e}");
+            std::process::exit(1);
+        });
     eprintln!(
         "opened {} triples (indexes MEMORY-MAPPED) in {:.3}s | store-heap ~{:.2} GB (mmap'd perms not counted), dict ~{:.2} GB",
         g.len(),
@@ -1769,7 +1734,7 @@ fn cmd_query_mmap(args: &[String]) {
 fn is_known_format(format: &str) -> bool {
     // (sq-oy1f.4) JSON-LD input is recognised in the DEFAULT build (the `jsonld`
     // feature is in the CLI default set — a maintainer-directed exception). Without the feature
-    // (`--no-default-features`) the `oxjsonld` parser is not linked, so the JSON-LD tokens are
+    // (`--no-default-features`) the JSON-LD parser is not linked, so the JSON-LD tokens are
     // NOT "known" and a `jsonld` input format errors (exit 2) rather than mis-parsing as Turtle.
     #[cfg(feature = "jsonld")]
     if matches!(format, "jsonld" | "json-ld" | "application/ld+json") {
@@ -1814,63 +1779,66 @@ fn die_unknown_format(format: &str) -> ! {
     std::process::exit(2);
 }
 
-enum Compression {
-    Gzip,
-    Bzip2,
-    Zstd,
+/// A store opened with all its named graphs, so that one that cannot be opened is an open error
+/// here rather than a failure part-way through the command.
+#[cfg(feature = "mmap")]
+fn with_named_open(graph: sparq_core::Graph) -> std::io::Result<sparq_core::Graph> {
+    graph.open_all_named().map(|()| graph)
 }
 
-// Opening these paths can start a new cursor at byte zero. Read the
-// original stream so a caller can consume a prefix before invoking us.
+/// Whether `path` names standard input. Opening it can start a new cursor at byte zero, so the
+/// original stream is read: a caller may have consumed a prefix before invoking us.
+#[cfg(unix)]
 fn is_stdin(path: &str) -> bool {
-    cfg!(unix) && matches!(path, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
+    matches!(path, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
 }
 
 /// Loads a large uncompressed file of N-Triples in chunks, several at a time. `None`
 /// leaves it to the reader, which also reports any error. With one rayon thread the
 /// reader is better, as it parses beside the reads and the merge.
 fn load_in_chunks(path: &str, format: &str) -> Option<sparq_core::Graph> {
-    // Opening and closing a pipe would disturb its writer.
-    let regular = || std::fs::metadata(path).is_ok_and(|meta| meta.is_file());
-    if is_stdin(path)
-        || rayon::current_num_threads() == 1
-        || split_compression(path).1.is_some()
-        || !regular()
-    {
+    // The reader warns about a file whose name promises compression, once.
+    let compressed = || sparq_codec::Codec::from_path(path).is_some();
+    if rayon::current_num_threads() == 1 || compressed() || !is_plain_file(path).ok()? {
         return None;
     }
     sparq_core::Graph::load_file_in_chunks(&std::fs::File::open(path).ok()?, format)
 }
 
-fn split_compression(path: &str) -> (&str, Option<Compression>) {
-    match path.rsplit_once('.') {
-        Some((stem, "gz")) => (stem, Some(Compression::Gzip)),
-        Some((stem, "bz2")) => (stem, Some(Compression::Bzip2)),
-        Some((stem, "zst" | "zstd")) => (stem, Some(Compression::Zstd)),
-        _ => (path, None),
-    }
-}
-
-/// Opens a (possibly compressed) RDF document as a streaming reader. `.gz`/`.bz2`/`.zst[d]` are
-/// decompressed transparently on the fly — the decompressed bytes are never all held at once.
-fn open_reader(path: &str) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+/// Opens a possibly compressed document as a streaming reader. gzip, bzip2 and zstd are
+/// recognised by content and decompressed on the fly: the decompressed bytes are never all held
+/// at once. `Send` lets the loaders run decompression on its own (overlapping) thread.
+fn open_reader(path: &str) -> std::io::Result<Box<dyn Read + Send>> {
     #[cfg(test)]
     post_load_tests::record(post_load_tests::Event::Reader);
+    Ok(Box::new(open_noting_plain(path)?))
+}
+
+/// Opens `path`, with a warning when its name says it is compressed and its content is not:
+/// a saved error page would otherwise pass for a small CSV.
+fn open_noting_plain(path: &str) -> std::io::Result<sparq_codec::Reader<std::fs::File>> {
+    #[cfg(unix)]
     if is_stdin(path) {
-        return Ok(Box::new(std::io::stdin()));
+        use std::os::fd::AsFd;
+        let stdin = std::io::stdin().as_fd().try_clone_to_owned()?;
+        return sparq_codec::from_open_file(stdin.into());
     }
-    let file = std::fs::File::open(path)?;
-    Ok(match split_compression(path).1 {
-        Some(Compression::Gzip) => Box::new(flate2::read::MultiGzDecoder::new(file)),
-        Some(Compression::Bzip2) => Box::new(bzip2::read::MultiBzDecoder::new(file)),
-        Some(Compression::Zstd) => {
-            // (sq-fo528) Accept frames produced with zstd's large-window mode.
-            let mut decoder = zstd::stream::read::Decoder::new(file)?;
-            decoder.window_log_max(31)?;
-            Box::new(decoder)
-        }
-        None => Box::new(file),
-    })
+    let reader = sparq_codec::open(path)?;
+    if reader.codec().is_none() && sparq_codec::Codec::from_path(path).is_some() {
+        eprintln!("warning: {path} is not compressed, although its name says so");
+    }
+    Ok(reader)
+}
+
+/// Whether `path` is a regular file holding uncompressed data. A pipe is left unread, and so is
+/// a descriptor path: on some systems `/dev/stdin` shares its position with every later open.
+fn is_plain_file(path: &str) -> std::io::Result<bool> {
+    let descriptor = path == "/dev/stdin"
+        || path.starts_with("/dev/fd/")
+        || path.starts_with("/proc/") && is_descriptor_or_device_path(std::path::Path::new(path));
+    Ok(!descriptor
+        && std::fs::metadata(path)?.is_file()
+        && open_noting_plain(path)?.codec().is_none())
 }
 
 #[cfg(test)]
@@ -2060,7 +2028,6 @@ fn load_quiet_raw(path: &str, format: &str) -> sparq_core::Graph {
         let reader = open_reader(path).unwrap_or_else(|e| die(e.to_string()));
         sparq_core::Graph::load_reader_parallel(reader, format).unwrap_or_else(|e| die(e))
     } else {
-        use std::io::Read;
         // N-Quads / TriG (and — sq-oy1f.4 — JSON-LD, whose `@graph` carries named
         // graphs) load as a DATASET so GRAPH queries and full-dataset re-serialisation (`dump …
         // jsonld`) see the named graphs instead of folding them into the default graph.
@@ -2074,14 +2041,16 @@ fn load_quiet_raw(path: &str, format: &str) -> sparq_core::Graph {
         let dataset = matches!(format, "nquads" | "n-quads" | "trig" | "application/trig");
         // Hand the core loader the file so it can read ranges in parallel and
         // release the input before merging dictionaries and building indexes.
-        if !dataset && !is_stdin(path) && split_compression(path).1.is_none() {
+        if !dataset && is_plain_file(path).unwrap_or_else(|e| die(e.to_string())) {
             return sparq_core::Graph::load_file(path, format)
                 .unwrap_or_else(|e| die(e.to_string()));
         }
-        let mut text = String::new();
+        let mut bytes = Vec::new();
         open_reader(path)
-            .and_then(|mut r| r.read_to_string(&mut text))
+            .and_then(|mut r| r.read_to_end(&mut bytes))
             .unwrap_or_else(|e| die(e.to_string()));
+        let text = String::from_utf8(bytes)
+            .unwrap_or_else(|_| die("stream did not contain valid UTF-8".to_owned()));
         if dataset {
             sparq_core::Graph::load_dataset(&text, format).unwrap_or_else(|e| die(e))
         } else {
@@ -2122,7 +2091,7 @@ fn load(path: &str, format: &str) -> sparq_core::Graph {
 /// `scripts/bench/bytes-per-triple.sh` (bench id `bytes-per-triple`).
 ///
 /// The trailing literal `compressed` (or `SPARQ_STORE_PROFILE=compressed`) re-encodes into the
-/// memory-bound in-RAM mode (block-compressed permutations + blob dictionary,
+/// memory-bound in-RAM mode (block-compressed permutations,
 /// `Graph::into_compressed`) before reporting — the same graph, the other end of the in-memory
 /// footprint/latency trade, so the two framings come from one instrument. The reported `mode`
 /// line says which. Resolve the profile once and include the shared post-load
@@ -2225,6 +2194,7 @@ mod post_load_tests {
         use std::io::Write;
         let base = std::env::temp_dir().join(format!("sparq-graph-{}.ttl", std::process::id()));
         let gzip = base.with_extension("ttl.gz");
+        let misnamed = base.with_extension("gzipped.ttl");
         let triples = "<urn:s> <urn:p> \"猫\" .\n<urn:s> <urn:p> <urn:o> .\n";
         let turtle = "@prefix : <http://ex/> .\n:s :p \"é\" ; :q :o, :o .\n";
         let quad = "<urn:s> <urn:p> <urn:o> <urn:g> .\n";
@@ -2248,18 +2218,19 @@ mod post_load_tests {
                 flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
             encoder.write_all(text.as_bytes()).unwrap();
             std::fs::write(&gzip, encoder.finish().unwrap()).unwrap();
+            std::fs::copy(&gzip, &misnamed).unwrap();
             let expected = if matches!(format, "nquads" | "n-quads" | "trig") {
                 sparq_core::Graph::load_dataset(text, format)
             } else {
                 sparq_core::Graph::load_str(text, format)
             }
             .unwrap();
-            for path in [&base, &gzip] {
+            for (path, compressed) in [(&base, false), (&gzip, true), (&misnamed, true)] {
                 let graph = load_quiet_raw(path.to_str().unwrap(), format);
                 let events = EVENTS.take();
                 assert_eq!(
                     events.contains(&Event::Reader),
-                    reader || path == &gzip,
+                    reader || compressed,
                     "{path:?} {format}"
                 );
                 assert_eq!(diff_triples(&graph), diff_triples(&expected));
@@ -2279,6 +2250,29 @@ mod post_load_tests {
         }
         std::fs::remove_file(base).unwrap();
         std::fs::remove_file(gzip).unwrap();
+        std::fs::remove_file(misnamed).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_descriptor_paths_and_other_non_files_skip_the_file_loader() {
+        use std::os::fd::AsRawFd;
+        // A regular file on the tmpfs below `/dev`.
+        let shm = format!("/dev/shm/sparq-plain-{}.ttl", std::process::id());
+        std::fs::write(&shm, "<urn:s> <urn:p> <urn:o> .\n").unwrap();
+        let file = std::fs::File::open(&shm).unwrap();
+        let fd = file.as_raw_fd();
+        let plain = is_plain_file(&shm);
+        let graph = load_quiet_raw(&shm, "turtle");
+        let events = EVENTS.take();
+        let by_descriptor = [format!("/proc/self/fd/{fd}"), format!("/dev/fd/{fd}")]
+            .map(|path| is_plain_file(&path).unwrap());
+        std::fs::remove_file(&shm).unwrap();
+        assert!(plain.unwrap());
+        assert_eq!(graph.len(), 1);
+        assert_eq!(events, [], "the streaming reader was used");
+        assert_eq!(by_descriptor, [false, false]);
+        assert!(!is_plain_file("/dev/null").unwrap());
     }
 
     /// Only a large file is worth chunks, and only with several threads. An error
@@ -2894,26 +2888,56 @@ fn select_to_table(r: &sparq_engine::QueryResult) -> String {
     out
 }
 
+#[cfg(feature = "ql")]
+mod ql;
+
+const QUERY_USAGE: &str = "sparq-cli query <data-file> <format> <sparql> \
+    [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>] \
+    [--reason <rdfs|owl|n3|el|ql|datalog:<rules.dlog>>]\n    \
+    --reason ql rewrites conjunctive SELECT/ASK queries (workspace build with --features ql)\n    \
+    QL requires another atom on each owl:Thing subject and permits up to 100,000 distinct CQs.";
+
 fn cmd_query(args: &[String]) {
-    let (path, format, sparql) = match (args.get(2), args.get(3), args.get(4)) {
-        (Some(p), Some(f), Some(q)) => (p, f, q),
-        _ => {
-            eprintln!(
-                "usage: sparq-cli query <data-file> <format> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>]"
-            );
-            std::process::exit(2);
-        }
-    };
-    // (sq-l4ki) `--count` preserves the historical count-only output; otherwise
-    // we emit real results. `--format` selects the SELECT/ASK serialisation (default table).
+    let profile = reason_flag(args);
     let count_only = args.iter().any(|a| a == "--count");
     let out_fmt = out_format_flag(args);
     let shapes = shapes_flag(args);
 
-    let g = match reason_flag(args) {
-        Some(profile) => {
-            load_with_reasoning(path, format, &profile).into_graph(store_profile_from_env())
+    // Query flags may precede or follow the SPARQL argument.
+    let mut pos = 4;
+    while let Some(flag) = args.get(pos) {
+        pos += match flag.as_str() {
+            "--reason" | "--format" | "--shapes" => 2,
+            "--count" => 1,
+            _ => break,
+        };
+    }
+    let (Some(path), Some(format), Some(sparql)) = (args.get(2), args.get(3), args.get(pos)) else {
+        eprintln!("usage: {QUERY_USAGE}");
+        std::process::exit(2);
+    };
+    let g = match profile {
+        Some(p) if p.eq_ignore_ascii_case("ql") => {
+            #[cfg(feature = "ql")]
+            {
+                if shapes.is_some() {
+                    eprintln!("--shapes has no effect with --reason ql, which rejects SERVICE");
+                    std::process::exit(2);
+                }
+                let g = load(path, format);
+                let prepared = ql::prepare(&g, sparql);
+                return emit_bindings(&g, &prepared, count_only, out_fmt);
+            }
+            #[cfg(not(feature = "ql"))]
+            {
+                eprintln!(
+                    "reasoning profile 'ql' needs the opt-in `ql` cargo feature \
+                     (cargo run -p sparq-cli --features ql -- query ... --reason ql)"
+                );
+                std::process::exit(2);
+            }
         }
+        Some(p) => load_with_reasoning(path, format, p).into_graph(store_profile_from_env()),
         None => load(path, format),
     };
 
@@ -2944,8 +2968,11 @@ fn with_query_services(g: sparq_core::Graph, shapes: Option<String>, f: impl FnO
     let mut service = sparq_shacl::service::ValidateService::new(g.clone());
     if let Some(path) = shapes {
         // The file name selects the format, as the data's format argument does not apply.
-        let format = split_compression(&path).0.rsplit('.').next().unwrap_or_default();
-        let format = if is_known_format(format) { format } else { "turtle" };
+        let format = match sparq_codec::split_extension(&path).0.rsplit('.').next() {
+            Some("rdf" | "owl") => "rdfxml",
+            Some(format) if is_known_format(format) => format,
+            _ => "turtle",
+        };
         service = service.with_shapes(Arc::new(load_quiet_raw(&path, format)));
     }
     let mut services = sparq_engine::LocalServiceRegistry::new();
@@ -2958,57 +2985,48 @@ fn with_query_services(g: sparq_core::Graph, _shapes: Option<String>, f: impl Fn
     f(&g);
 }
 
-/// (sq-iwyy) The shared result-emission core used by BOTH `query` and
-/// `query-mmap`, so the two stay at output PARITY by construction. Classifies the parsed
-/// query FORM (SELECT / ASK / CONSTRUCT / DESCRIBE) once and routes each to its executor —
-/// the engine's `query`/`query_json` run SELECT/ASK; the graph-valued forms go through
-/// `construct_or_describe`/`construct_ntriples` (the same path the `bench` runner uses).
-///
-/// `count_only` restores the historical count-only line; `out_fmt` selects the SELECT/ASK
-/// serialisation (CONSTRUCT/DESCRIBE always emit N-Triples). Takes `&Graph` by reference, so
-/// it is agnostic to whether the graph is in-RAM (`query`) or mmap-backed (`query-mmap`).
+/// Shared by in-memory and mmap queries. Graph forms keep the N-Triples path.
 fn emit_query_results(g: &sparq_core::Graph, sparql: &str, count_only: bool, out_fmt: OutFormat) {
-    // Parse once so we can classify the query FORM (SELECT / ASK / CONSTRUCT / DESCRIBE)
-    // and route it to the matching executor — the engine's `query`/`query_json` only run
-    // SELECT/ASK; the graph-valued forms go through `construct_or_describe` (the same path
-    // the `bench` runner already uses).
-    let prepared = sparq_engine::PreparedQuery::parse(sparql).unwrap_or_else(|e| {
-        eprintln!("query error: {e}");
-        std::process::exit(1);
-    });
-
-    let t = Instant::now();
-
-    // Backward-friendly count-only path (the pre-sq-l4ki behaviour).
-    if count_only {
-        if prepared.is_graph_form() {
-            match sparq_engine::construct_or_describe(g, sparql) {
-                Ok(ts) => println!("{} triples in {:.3}ms", ts.len(), t.elapsed().as_secs_f64() * 1e3),
-                Err(e) => die_query(e),
-            }
-        } else {
-            match sparq_engine::query(g, sparql) {
-                Ok(r) => println!("{} solutions in {:.3}ms", r.len(), t.elapsed().as_secs_f64() * 1e3),
-                Err(e) => die_query(e),
-            }
-        }
-        return;
+    let prepared = sparq_engine::PreparedQuery::parse(sparql).unwrap_or_else(|e| die_query(e));
+    if !prepared.is_graph_form() {
+        return emit_bindings(g, &prepared, count_only, out_fmt);
     }
+    if count_only {
+        let t = Instant::now();
+        let ts = sparq_engine::construct_or_describe(g, sparql).unwrap_or_else(|e| die_query(e));
+        println!(
+            "{} triples in {:.3}ms",
+            ts.len(),
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    } else {
+        let nt = sparq_engine::construct_ntriples(g, sparql).unwrap_or_else(|e| die_query(e));
+        print!("{nt}");
+    }
+}
 
-    // CONSTRUCT / DESCRIBE -> the resulting triples as N-Triples (always; `--format` is a
-    // SELECT/ASK results-format selector and does not apply to the graph forms).
-    if prepared.is_graph_form() {
-        match sparq_engine::construct_ntriples(g, sparql) {
-            Ok(nt) => print!("{nt}"),
-            Err(e) => die_query(e),
-        }
+/// Run SELECT and ASK directly from the parsed or rewritten algebra.
+fn emit_bindings(
+    g: &sparq_core::Graph,
+    prepared: &sparq_engine::PreparedQuery,
+    count_only: bool,
+    out_fmt: OutFormat,
+) {
+    if count_only {
+        let t = Instant::now();
+        let rows = sparq_engine::query_prepared(g, prepared).unwrap_or_else(|e| die_query(e));
+        println!(
+            "{} solutions in {:.3}ms",
+            rows.len(),
+            t.elapsed().as_secs_f64() * 1e3
+        );
         return;
     }
 
     // ASK -> a boolean. (`--format json`/`xml` emit the W3C boolean documents; the other
     // formats fall back to the bare `true`/`false` token.)
     if matches!(prepared.query(), spargebra::Query::Ask { .. }) {
-        let value = match sparq_engine::ask(g, sparql) {
+        let value = match sparq_engine::ask_prepared(g, prepared) {
             Ok(b) => b,
             Err(e) => die_query(e),
         };
@@ -3023,13 +3041,13 @@ fn emit_query_results(g: &sparq_core::Graph, sparql: &str, count_only: bool, out
     // SELECT -> the solution bindings. JSON reuses the engine's fast direct serialiser; the
     // other formats reuse sparq-server's W3C SELECT serialisers over the QueryResult.
     if out_fmt == OutFormat::Json {
-        match sparq_engine::query_json(g, sparql) {
+        match sparq_engine::query_json_prepared(g, prepared) {
             Ok(s) => println!("{s}"),
             Err(e) => die_query(e),
         }
         return;
     }
-    let r = match sparq_engine::query(g, sparql) {
+    let r = match sparq_engine::query_prepared(g, prepared) {
         Ok(r) => r,
         Err(e) => die_query(e),
     };
@@ -3119,10 +3137,12 @@ fn cmd_bench_mmap(args: &[String]) {
     let mode = args.get(5).map(String::as_str).unwrap_or("count");
     let t = Instant::now();
     // Read-only (a shared lock): several readers may bench one index side by side.
-    let mut g = sparq_core::Graph::open_read_only(std::path::Path::new(dir)).unwrap_or_else(|e| {
-        eprintln!("open error: {e}");
-        std::process::exit(1);
-    });
+    let mut g = sparq_core::Graph::open_read_only(std::path::Path::new(dir))
+        .and_then(with_named_open)
+        .unwrap_or_else(|e| {
+            eprintln!("open error: {e}");
+            std::process::exit(1);
+        });
     eprintln!("opened {} triples (mmap) in {:.3}s | committed heap ~{:.3} GB", g.len(), t.elapsed().as_secs_f64(), g.heap_bytes() as f64 / 1e9);
     // Load-time decompression mode: decode compressed perms to raw RAM before querying.
     if args.get(6).map(String::as_str) == Some("decompress") {

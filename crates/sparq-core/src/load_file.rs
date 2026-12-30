@@ -240,6 +240,44 @@ mod tests {
         assert_eq!(WHOLE_READS.get(), 0);
     }
 
+    /// What long names expand to is limited, also when no part of the file is read as a whole.
+    #[cfg(all(unix, feature = "parallel", not(feature = "native-ttl")))]
+    #[test]
+    fn long_names_used_many_times_leave_the_chunks() {
+        let dir = ScratchDir::create(&std::env::temp_dir(), "names").unwrap();
+        let path = dir.path().join("data");
+        let long = "x".repeat(40_000);
+        let header = "@prefix q: <http://q/> .\n";
+        let rows = format!("q:s q:p \"{}\" .\n", "some text ".repeat(5)).repeat(PARALLEL_MIN_BYTES / 60);
+        let list = "q:s,".repeat(20_000);
+        // Few bytes for each use of a name or a literal, or a name that is written out each time.
+        for (header, line, chunked, refused) in [
+            (header, format!("q:s <http://q/{long}> {list} q:s .\n"), false, true),
+            // A part is counted as if each of its names were as long as the longest one.
+            (header, format!("q:s <http://q/{}> q:s .\n", &long[..400]), true, false),
+            (header, format!("q:s <http://q/{long}> q:s .\n"), false, false),
+            (header, format!("q:s q:p \"{long}\"@en-abc .\n"), true, false),
+            (header, format!("q:s q:p \"{long}\" {} .\n", "~ _:r ".repeat(20_000)), false, true),
+            (header, "q:s q:p q:o ~ _:r .\n".to_owned(), true, false),
+            (&format!("@prefix q: <http://q/{long}> .\n"), String::new(), false, true),
+            (&format!("@prefix q: <http://q/{}> .\n", &long[..300]), String::new(), false, false),
+            (&format!("@prefix q: <http://q/{}> .\n", &long[..200]), String::new(), true, false),
+        ] {
+            let text = format!("{header}{rows}{line}q:s q:p q:o .\n");
+            std::fs::write(&path, &text).unwrap();
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build();
+            pool.unwrap().install(|| {
+                WHOLE_READS.set(0);
+                let actual = Graph::load_file(&path, "ttl").map(|g| g.len());
+                let line = &line[..line.len().min(20)];
+                assert_eq!(WHOLE_READS.get() == 0, chunked, "{line}");
+                let expected = Graph::load_str(&text, "ttl").map(|g| g.len());
+                assert_eq!(actual.map_err(|e| e.to_string()), expected, "{line}");
+                assert_eq!(expected.is_err(), refused, "{line}");
+            });
+        }
+    }
+
     #[cfg(all(unix, feature = "parallel"))]
     #[test]
     fn large_files_of_lines_load_in_chunks_with_the_same_graph_and_errors() {

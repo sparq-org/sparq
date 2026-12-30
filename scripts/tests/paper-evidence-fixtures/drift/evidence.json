@@ -3,6 +3,7 @@
   "schemaVersion": 2,
   "records": {
     "demo.sparql_floor": {
+      "frozen": true,
       "value": 1200,
       "unit": "passing-assertions",
       "environment": "canonical",

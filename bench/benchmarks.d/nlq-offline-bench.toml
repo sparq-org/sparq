@@ -1,0 +1,24 @@
+# sq-ncvq.12 (drift catch-up A) — sparq-nlq OFFLINE NL→SPARQL micro-bench.
+# Closes the bench-missing drift item for sparq-nlq. Pure offline: the LLM is an
+# in-example fixed-completion stub (no `live` feature, no network), so it measures
+# the crate's deterministic core — schema grounding, prompt construction, and the
+# extract→spargebra-validate→budgeted-execute loop — not an Anthropic round-trip.
+[[benchmark]]
+id          = "nlq-offline-bench"
+name        = "sparq-nlq offline NL→SPARQL loop (ground + prompt + ask)"
+category    = "query"
+measures    = "grounding (Introspection scan + token-budgeted summary render via Nlq::new), prompt_for construction (us), and one full ask loop (extract SPARQL → spargebra validate → budgeted execute) using a deterministic fixed-completion stub LLM; best-of-K"
+invoke      = "cargo run -p sparq-nlq --example bench --release [n-entities=2000]"
+source      = "crates/sparq-nlq/examples/bench.rs"
+dataset     = "synthetic typed graph generated in-example (N entities x {rdf:type, rdfs:label, ex:age}); deterministic; no external data, no network (offline stub LLM)"
+quiet_box_sensitive = true
+pinning     = "in-example synthetic graph is deterministic; pin N for comparable numbers; offline path (no `live` feature)"
+records_to  = "stdout (us per phase)"
+status      = "ok"
+# sq-5o5.7: trend-only DISPOSITION (featured = false). NL→SPARQL is part
+# of the GenAI estate; the nlq metrics route to the GenAI capability family on the
+# dashboard (familyOf: `nlq_*` -> genai) as a trend row. It is NOT a head-to-head
+# FEATURED_SUITES competitor card — the trend-only disposition makes NO perf claim.
+# HONESTY: LIVE exec-accuracy on a canonical host (sq-qidj / sq-g0lw, EC2-blocked) is
+# a SEPARATE concern and is NOT required to clear this dashboard-row drift.
+featured    = false

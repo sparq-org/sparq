@@ -353,6 +353,30 @@ async fn brtpf_post_body_carries_a_binding_set() {
 
 #[cfg(feature = "brtpf")]
 #[tokio::test]
+async fn brtpf_page_links_keep_the_binding_set_of_a_get() {
+    let base = spawn(true).await;
+    let values = "s=<http://ex/alice>\no=\"two words\"";
+    let link = "tpf?values=s%3D%3Chttp%3A%2F%2Fex%2Falice%3E%0Ao%3D%22two%20words%22&page=0>";
+    let get = client()
+        .get(format!("{base}/tpf"))
+        .query(&[("values", values)]);
+    // The links cannot repeat a body.
+    let post = client().post(format!("{base}/tpf")).body(values);
+    for (request, link) in [(get, link), (post, "tpf?page=0>")] {
+        let request = request.header("Accept", "application/n-triples");
+        let body = request.send().await.unwrap().text().await.unwrap();
+        for control in ["first", "last"] {
+            let mut lines = body.lines();
+            let line = lines
+                .find(|l| l.contains(&format!("hydra/core#{control}>")))
+                .unwrap();
+            assert!(line.trim_end_matches(" .").ends_with(link), "{line}");
+        }
+    }
+}
+
+#[cfg(feature = "brtpf")]
+#[tokio::test]
 async fn brtpf_empty_values_is_plain_tpf() {
     // An empty `values` ⇒ no restriction: identical to a plain TPF request (all knows triples).
     let base = spawn(true).await;

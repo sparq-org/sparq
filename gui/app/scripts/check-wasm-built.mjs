@@ -25,3 +25,15 @@ try {
   );
   process.exit(1);
 }
+
+// The desktop shell derives and reviews forms through Tauri.
+if (process.env.NEXT_PUBLIC_GUI_TARGET === "web") {
+  const pkg = join(here, "..", "..", "..", "crates", "sparq-forms-wasm", "pkg");
+  try {
+    await access(join(pkg, "sparq_forms_wasm.js"));
+    await access(join(pkg, "sparq_forms_wasm_bg.wasm"));
+  } catch {
+    console.error("[gui-app] Missing forms bundle. Run (cd ../../js && npm run build:forms-wasm)");
+    process.exit(1);
+  }
+}

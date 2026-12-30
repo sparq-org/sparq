@@ -223,6 +223,10 @@ fn every_noir_constant_equals_its_rust_source() {
     );
     expected.insert("SUITE_ID".to_owned(), p::suite_id());
     expected.insert(
+        "INDEXED_SUITE_ID".to_owned(),
+        sparq_merkle_suite::indexed::suite_id(),
+    );
+    expected.insert(
         "HBS_SUITE_ID".to_owned(),
         sparq_merkle_suite::hbs::suite_id(),
     );
@@ -231,6 +235,17 @@ fn every_noir_constant_equals_its_rust_source() {
         sparq_merkle_suite::mldsa::suite_id(),
     );
     assert_eq!(actual, expected);
+    let members = [
+        "SUITE_ID",
+        "INDEXED_SUITE_ID",
+        "HBS_SUITE_ID",
+        "MLDSA_SUITE_ID",
+    ];
+    for (i, a) in members.iter().enumerate() {
+        for b in &members[i + 1..] {
+            assert_ne!(actual[*a], actual[*b], "{a} and {b} share a suite word");
+        }
+    }
     let tags = [
         p::TERM_DOMAIN,
         p::QUAD_DOMAIN,
@@ -241,6 +256,7 @@ fn every_noir_constant_equals_its_rust_source() {
         p::DATATYPE_DOMAIN,
         p::LANGUAGE_DOMAIN,
         p::SUITE_DOMAIN,
+        p::CONTENT_DOMAIN,
         sparq_merkle_suite::metadata::METADATA_DOMAIN,
         sparq_merkle_suite::metadata::GRAPH_DOMAIN,
     ];

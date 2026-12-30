@@ -347,8 +347,7 @@ What each outcome licenses, stated narrowly:
   it goes red if a future compiler change stops emitting the bound. It does **not** go
   red if `BoundedVec::push` itself later drops, moves or reshapes the write that bound
   is supposed to dominate — pinning that is L2's job (§5.6 item 2), still unspecified.
-  Nor is it a soundness proof of `G` (one witness is not a quantifier); per `sq-qhy4`
-  this repo does not label it sound.
+  One witness cannot establish soundness for all of `G` (`sq-qhy4`).
 - **Run 3 accepts** — a witness violating the capacity bound is accepted by the
   constraint system. That is the under-constraining outcome §10.2 calls a soundness
   bug, and it blocks the flip outright.

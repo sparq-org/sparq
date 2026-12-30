@@ -95,7 +95,7 @@ The commitment covers the same hashes. The model places each
 canonical document in its own named graph, named by a blank node, with a
 per-credential blank-node scope, writes the `vcq:verifiedIssuers` graph linking each credential graph to
 its authenticated issuer, makes the default graph the merge of the credential
-graphs and evaluates the V3 query over that dataset.
+graphs and evaluates the query with canonical answers.
 
 This is a bounded canonical RDF profile, **not** a Data Integrity processor. It does no
 JSON-LD expansion or context handling, no `proofValue` multibase decoding and no DID or
@@ -108,7 +108,7 @@ field: an entry's `issuer` is the only issuer-to-key authorization.
 - Descriptor: `urn:sparq:vcq:method:risc0-authenticated-rdf` version 5, parameter set
   `urn:sparq:vcq:params:risc0-authenticated-rdf:v5-verifier-policy` with `parameter_digest(policy)`,
   `ZkvmGuest { artifact_digest: pin.sha256, image_id }` (each image-id word little-endian), backend
-  `urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct`. The backend string equals the V3 adapter's,
+  `urn:sparq:vcq:backend:risc0-zkvm:3.2.0:succinct`. The backend string equals the V3 adapter's,
   because both guests use the same SDK and receipt kind. Method, version, parameter set, parameter
   digest and artifact all differ from the V3 descriptor.
 - Twelve whole tuples: `SelectBag`, `AskBoolean` and `GraphRdfc10` (CONSTRUCT only), each under
@@ -225,7 +225,8 @@ authorization. `prepare` then requires the credentials to open an agreed anchor 
 7. journal decoding and `bind_journal`;
 8. anchor or provenance: `VerifierAgreedAuthenticated` plus an equal commitment, or
    `HolderSelectedAuthenticated`;
-9. the result contract and released-row bound;
+9. the result contract, the [canonical bag form](authenticated-rdf-model.md#select-results)
+   for SELECT and the released-row bound;
 10. the claim.
 
 Only then does the reused crate-private bridge consume the ORIGINAL challenge once through the
@@ -369,6 +370,8 @@ not a genuine receipt and not a full workspace gate, and it leaves the registry'
 or test defect; that review is not a security audit.
 
 ## Recorded genuine validation
+
+This run used SDK 3.0.6. Its receipt does not verify with the current SDK 3.2.0.
 
 Frozen adapter source `7fe88955` (`7fe889557afcf1497769c1360ef53348980a7bae`). One genuine job
 declared only `select-bag-verifier-agreed` over the public synthetic W3C `eddsa-rdfc-2022`

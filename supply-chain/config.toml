@@ -67,26 +67,56 @@ version = "1.1.5"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba. Substring automata underneath the evaluator's regex path; retain matching correctness, allocation and bounded-input review, rather than treating this as build-only code. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
+[[exemptions.android_system_properties]]
+version = "0.1.7"
+criteria = "safe-to-deploy"
+notes = "Android dependency of iana-time-zone in proof-methods. Exact-version exemption pending source review (#7756)."
+
 [[exemptions.anstream]]
 version = "1.0.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.anstream]]
+version = "1.0.1"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.anstyle]]
 version = "1.0.14"
 criteria = "safe-to-deploy"
 notes = "hdt 0.7.3 runtime dependency; no trusted audit available upstream [SONNET-4.6]"
 
+[[exemptions.anstyle]]
+version = "1.0.15"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
+
 [[exemptions.anstyle-parse]]
 version = "1.0.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.anstyle-parse]]
+version = "1.0.1"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.anstyle-query]]
 version = "1.1.5"
 criteria = "safe-to-deploy"
 
+[[exemptions.anstyle-query]]
+version = "1.1.6"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
+
 [[exemptions.anstyle-wincon]]
 version = "3.0.11"
 criteria = "safe-to-deploy"
+
+[[exemptions.anstyle-wincon]]
+version = "3.0.12"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.anyhow]]
 version = "1.0.104"
@@ -122,6 +152,11 @@ criteria = "safe-to-deploy"
 version = "0.5.0"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 1e0c292754729c8a190e50414fd1a37093c786c709899f29c9f7daccecfa855e. The selected snark/sponge/merlin/std surface remains cryptographic code. Optional derivative wiring is separately reviewed; neither that patch nor passing feature builds audits the upstream primitives. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+
+[[exemptions.ark-crypto-primitives]]
+version = "0.6.1"
+criteria = "safe-to-deploy"
+notes = "Pulled in by sparq-zk-exact's Groth16 constraint system. Accepted for the experimental proof method; not a source audit."
 
 [[exemptions.ark-crypto-primitives-macros]]
 version = "0.5.0"
@@ -173,6 +208,11 @@ version = "0.5.0"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 88f1d0f3a534bb54188b8dcc104307db6c56cdae574ddc3212aec0625740fc7e. Proof verification algorithms remain an upstream audit gap at this version. The evaluator's Succinct-only admission narrows its public route, but the resolved SDK closure must not be called fully audited. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
+[[exemptions.ark-groth16]]
+version = "0.6.0"
+criteria = "safe-to-deploy"
+notes = "Pulled in by sparq-zk-exact's Groth16 constraint system. Accepted for the experimental proof method; not a source audit."
+
 [[exemptions.ark-poly]]
 version = "0.5.0"
 criteria = "safe-to-deploy"
@@ -187,10 +227,20 @@ version = "0.5.0"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 941551ef1df4c7a401de7068758db6503598e6f01850bdb2cfdb614a1f9dbea1. Constraint gadgets are present in the all-target resolved closure. Metadata necessity is not a claim that every gadget executes in Sparq's Succinct verification path. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
+[[exemptions.ark-r1cs-std]]
+version = "0.6.0"
+criteria = "safe-to-deploy"
+notes = "Pulled in by sparq-zk-exact's Groth16 constraint system. Accepted for the experimental proof method; not a source audit."
+
 [[exemptions.ark-relations]]
 version = "0.5.1"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 ec46ddc93e7af44bcab5230937635b06fb5744464dd6a7e7b083e80ebd274384. Constraint-system semantics remain upstream review backlog. The tracing-subscriber compatibility patch changes instrumentation dependencies, with separate provenance; it does not certify constraint arithmetic. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+
+[[exemptions.ark-relations]]
+version = "0.6.0"
+criteria = "safe-to-deploy"
+notes = "Pulled in by sparq-zk-exact's Groth16 constraint system. Accepted for the experimental proof method; not a source audit."
 
 [[exemptions.ark-serialize]]
 version = "0.5.0"
@@ -214,6 +264,11 @@ criteria = "safe-to-deploy"
 version = "0.5.1"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 d368e2848c2d4c129ce7679a7d0d2d612b6a274d3ea6a13bad4445d61b381b88. SNARK traits define assumptions used across cryptographic implementations; the small interface scope is not evidence that consumers satisfy those assumptions. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+
+[[exemptions.ark-snark]]
+version = "0.6.0"
+criteria = "safe-to-deploy"
+notes = "Pulled in by sparq-zk-exact's Groth16 constraint system. Accepted for the experimental proof method; not a source audit."
 
 [[exemptions.ark-std]]
 version = "0.5.0"
@@ -377,6 +432,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "0.1.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.bitvec]]
+version = "1.1.1"
+criteria = "safe-to-deploy"
+notes = "Field element bit views used by the ff and pairing traits of blstrs in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
+
 [[exemptions.blake2]]
 version = "0.10.6"
 criteria = "safe-to-deploy"
@@ -401,9 +461,19 @@ criteria = "safe-to-deploy"
 notes = "BLS12-381 arithmetic of the zkVM guest backend in opt-in, unpublished sparq-zkrdf, and of its tests. The guest patches it to the RISC Zero fork. Exact-version research exemption pending source review. No matching imported audit."
 
 [[exemptions.bls12_381_plus]]
-version = "0.8.18"
+version = "0.10.1"
 criteria = "safe-to-deploy"
-notes = "BLS12-381 pairings and hash-to-curve for BBS, using the existing ff and elliptic-curve versions in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
+
+[[exemptions.blst]]
+version = "0.3.17"
+criteria = "safe-to-deploy"
+notes = "BLS12-381 curve and pairing arithmetic used by the native backend in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
+
+[[exemptions.blstrs]]
+version = "0.7.1"
+criteria = "safe-to-deploy"
+notes = "Field and group traits over blst used by the native backend in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
 
 [[exemptions.borsh]]
 version = "1.8.1"
@@ -423,6 +493,11 @@ criteria = "safe-to-deploy"
 version = "5.0.0"
 criteria = "safe-to-deploy"
 notes = "Existing proof-methods aggregate dependency, pending source review."
+
+[[exemptions.byte-slice-cast]]
+version = "1.2.3"
+criteria = "safe-to-deploy"
+notes = "Checked slice casts used by blstrs in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
 
 [[exemptions.bytemuck]]
 version = "1.25.2"
@@ -530,19 +605,39 @@ version = "4.6.1"
 criteria = "safe-to-deploy"
 notes = "hdt 0.7.3 runtime dependency; no trusted audit available upstream [SONNET-4.6]"
 
+[[exemptions.clap]]
+version = "4.6.7"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
+
 [[exemptions.clap_builder]]
 version = "4.6.0"
 criteria = "safe-to-deploy"
 notes = "hdt 0.7.3 runtime dependency; no trusted audit available upstream [SONNET-4.6]"
 
+[[exemptions.clap_builder]]
+version = "4.6.7"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
+
 [[exemptions.clap_derive]]
 version = "4.6.1"
 criteria = "safe-to-deploy"
+
+[[exemptions.clap_derive]]
+version = "4.6.7"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.clap_lex]]
 version = "1.1.0"
 criteria = "safe-to-deploy"
 notes = "hdt 0.7.3 runtime dependency; no trusted audit available upstream [SONNET-4.6]"
+
+[[exemptions.clap_lex]]
+version = "1.1.2"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.clear_on_drop]]
 version = "0.2.5"
@@ -565,6 +660,11 @@ criteria = "safe-to-deploy"
 [[exemptions.colorchoice]]
 version = "1.0.5"
 criteria = "safe-to-deploy"
+
+[[exemptions.colorchoice]]
+version = "1.0.6"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.combine]]
 version = "4.6.8"
@@ -614,6 +714,11 @@ criteria = "safe-to-deploy"
 [[exemptions.core-foundation]]
 version = "0.10.1"
 criteria = "safe-to-deploy"
+
+[[exemptions.cpubits]]
+version = "0.1.1"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.cpufeatures]]
 version = "0.2.17"
@@ -672,9 +777,9 @@ version = "0.5.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.crypto-bigint]]
-version = "0.5.5"
+version = "0.7.12"
 criteria = "safe-to-deploy"
-notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.crypto-common]]
 version = "0.1.7"
@@ -692,6 +797,11 @@ notes = "Exact-version exemption for the opt-in ML-DSA-44 research suite (#7384)
 [[exemptions.curve25519-dalek]]
 version = "4.1.3"
 criteria = "safe-to-deploy"
+
+[[exemptions.curve25519-dalek]]
+version = "4.1.4"
+criteria = "safe-to-deploy"
+notes = "The registry release carries the AVX-512 fix. This exemption covers the locked backport only. Exact-version exemption pending source review (#7756)."
 
 [[exemptions.curve25519-dalek-derive]]
 version = "0.1.1"
@@ -768,6 +878,21 @@ notes = "Detached proof-methods workspace (publish=false research crates: TEE at
 version = "0.5.8"
 criteria = "safe-to-deploy"
 
+[[exemptions.deranged]]
+version = "0.5.9"
+criteria = "safe-to-deploy"
+notes = "Dependency of time in proof-methods. Exact-version exemption pending source review (#7756)."
+
+[[exemptions.derivative]]
+version = "2.2.0"
+criteria = "safe-to-deploy"
+notes = "Pulled in by sparq-zk-exact's Groth16 constraint system. Accepted for the experimental proof method; not a source audit."
+
+[[exemptions.derive-where]]
+version = "1.7.0"
+criteria = "safe-to-deploy"
+notes = "Dependency of sparq-whir, the opt-in post-quantum proof backend. Screened for build scripts, network and process use; not a source audit."
+
 [[exemptions.derive_builder]]
 version = "0.20.2"
 criteria = "safe-to-deploy"
@@ -836,9 +961,9 @@ version = "0.4.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.ecdsa]]
-version = "0.16.9"
+version = "0.17.1"
 criteria = "safe-to-deploy"
-notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.ed25519]]
 version = "2.2.3"
@@ -858,9 +983,9 @@ criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 4445909572dbd556c457c849c4ca58623d84b27c8fff1e74b0b4227d8b90d17b. ELF parsing feeds method image construction/validation. Bounds, offsets, allocation and malformed executable handling are a concrete binary-input review surface outside the parser cohort. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
 [[exemptions.elliptic-curve]]
-version = "0.13.8"
+version = "0.14.3"
 criteria = "safe-to-deploy"
-notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.enum-ordinalize]]
 version = "4.3.2"
@@ -914,6 +1039,11 @@ version = "0.13.1"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
 
+[[exemptions.ff]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
+
 [[exemptions.find-msvc-tools]]
 version = "0.1.9"
 criteria = "safe-to-deploy"
@@ -962,6 +1092,11 @@ notes = "File locking for persisted graph directories."
 [[exemptions.fsum]]
 version = "0.1.3"
 criteria = "safe-to-deploy"
+
+[[exemptions.funty]]
+version = "2.0.0"
+criteria = "safe-to-deploy"
+notes = "Integer traits used by bitvec in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
 
 [[exemptions.futures-channel]]
 version = "0.3.34"
@@ -1051,6 +1186,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "0.14.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.glob]]
+version = "0.3.4"
+criteria = "safe-to-deploy"
+notes = "Source file discovery in the build script of blst in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
+
 [[exemptions.glow]]
 version = "0.17.0"
 criteria = "safe-to-deploy"
@@ -1063,6 +1203,11 @@ criteria = "safe-to-deploy"
 version = "0.13.0"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+
+[[exemptions.group]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.h2]]
 version = "0.4.21"
@@ -1084,6 +1229,11 @@ notes = "Detached proof-methods workspace (publish=false research crates: TEE at
 [[exemptions.half]]
 version = "2.7.1"
 criteria = "safe-to-deploy"
+
+[[exemptions.hash2curve]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.hash32]]
 version = "0.3.1"
@@ -1141,6 +1291,11 @@ version = "0.12.4"
 criteria = "safe-to-deploy"
 notes = "Detached proof-methods workspace (publish=false research crates: TEE attestation verifier, CBOR/COSE and X.509 parsing, Nitro Secure Module and vsock on the enclave side); no trusted-import audit available upstream."
 
+[[exemptions.hmac]]
+version = "0.13.0"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
+
 [[exemptions.html5ever]]
 version = "0.40.1"
 criteria = "safe-to-deploy"
@@ -1192,10 +1347,6 @@ criteria = "safe-to-deploy"
 version = "1.16.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.i_float]]
-version = "3.0.0"
-criteria = "safe-to-deploy"
-
 [[exemptions.i_key_sort]]
 version = "0.10.3"
 criteria = "safe-to-deploy"
@@ -1204,24 +1355,12 @@ criteria = "safe-to-deploy"
 version = "4.5.2"
 criteria = "safe-to-deploy"
 
-[[exemptions.i_overlay]]
-version = "7.0.2"
-criteria = "safe-to-deploy"
-
 [[exemptions.i_shape]]
 version = "1.18.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.i_shape]]
-version = "3.0.0"
-criteria = "safe-to-deploy"
-
 [[exemptions.i_tree]]
 version = "0.18.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.i_tree]]
-version = "0.19.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.iana-time-zone]]
@@ -1267,7 +1406,7 @@ criteria = "safe-to-deploy"
 [[exemptions.include_bytes_aligned]]
 version = "0.1.4"
 criteria = "safe-to-deploy"
-notes = "Dependency of risc0-bigint2 in the authenticated RDF and MPC input guests of the detached evaluator. The whole crate was read for this entry: one no_std macro that expands at compile time to include_bytes! in an aligned constant, with no unsafe code, build script, procedural macro or dependency. This is a short source read, not a recorded audit. No matching imported audit."
+notes = "Alignment helper that embeds the verifier programs of risc0-bigint2 in the authenticated RDF and MPC input guests of the detached evaluator. The whole crate was read for this entry: one no_std macro that expands at compile time to include_bytes! in an aligned constant, with no unsafe code, build script, procedural macro or dependency. This is a short source read, not a recorded audit. No matching imported audit."
 
 [[exemptions.indexmap]]
 version = "1.9.3"
@@ -1282,6 +1421,11 @@ criteria = "safe-to-deploy"
 version = "2.14.2"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855. Ordered map behavior and allocation matter to serializers/parsers. Both selected versions remain distinct units; 1.x also has a build script, so neither is purely compile-time metadata. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+
+[[exemptions.indexmap]]
+version = "2.15.0"
+criteria = "safe-to-deploy"
+notes = "Dependency of ark-relations and serde_with in proof-methods. Exact-version exemption pending source review (#7756)."
 
 [[exemptions.inout]]
 version = "0.1.4"
@@ -1326,25 +1470,70 @@ version = "0.2.35"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 668b7183bd07af9a4885f5c35b0cc5c83c4607a913c16b7e17291832910d2dcc. Date/time and system timezone handling under SDK configuration serializers can depend on host files/environment. Do not conflate this with the separately implemented deterministic SPARQL temporal relation. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
+[[exemptions.jiff]]
+version = "0.2.46"
+criteria = "safe-to-deploy"
+notes = "Lockfile entry for ark-serialize's optional serde support; not in any resolved build graph. Accepted for the experimental proof method; not a source audit."
+
+[[exemptions.jiff]]
+version = "1.1.1"
+criteria = "safe-to-deploy"
+notes = "Lockfile entry for ark-serialize's optional serde support; not in any resolved build graph. Accepted for the experimental proof method; not a source audit."
+
 [[exemptions.jiff-core]]
 version = "0.1.1"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 5e52fe76043ccecc9005d2305ebaadf7d7fc0cc89ca6baa10a94d6bc68c7128c. Low-level datetime primitives and timezone representation underpin Jiff; range/normalization/parser semantics remain source-review backlog in the host configuration closure. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+
+[[exemptions.jiff-core]]
+version = "0.1.8"
+criteria = "safe-to-deploy"
+notes = "Lockfile entry for ark-serialize's optional serde support; not in any resolved build graph. Accepted for the experimental proof method; not a source audit."
+
+[[exemptions.jiff-core]]
+version = "1.1.1"
+criteria = "safe-to-deploy"
+notes = "Lockfile entry for ark-serialize's optional serde support; not in any resolved build graph. Accepted for the experimental proof method; not a source audit."
 
 [[exemptions.jiff-static]]
 version = "0.2.35"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 3a69dcb3a21cfb32ce1cd056169337ca284af0766dd766e7878819b251a49204. Timezone construction macros run in the build host and emit embedded data; review compile-time parser behavior and generated timezone representation. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
+[[exemptions.jiff-static]]
+version = "0.2.46"
+criteria = "safe-to-deploy"
+notes = "Lockfile entry for ark-serialize's optional serde support; not in any resolved build graph. Accepted for the experimental proof method; not a source audit."
+
+[[exemptions.jiff-static]]
+version = "1.1.1"
+criteria = "safe-to-deploy"
+notes = "Lockfile entry for ark-serialize's optional serde support; not in any resolved build graph. Accepted for the experimental proof method; not a source audit."
+
 [[exemptions.jiff-tzdb]]
 version = "0.1.8"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 142bd39932ad231f10513df9ab62661fead8719872150b7ad02a2df79f4e141e. Bundled timezone data requires provenance/version and decoder review. Data presence is not proof that every timezone path executes in the evaluator. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
+[[exemptions.jiff-tzdb]]
+version = "0.1.10"
+criteria = "safe-to-deploy"
+notes = "Lockfile entry for ark-serialize's optional serde support; not in any resolved build graph. Accepted for the experimental proof method; not a source audit."
+
+[[exemptions.jiff-tzdb]]
+version = "1.0.0"
+criteria = "safe-to-deploy"
+notes = "Lockfile entry for ark-serialize's optional serde support; not in any resolved build graph. Accepted for the experimental proof method; not a source audit."
+
 [[exemptions.jiff-tzdb-platform]]
 version = "0.1.3"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 875a5a69ac2bab1a891711cf5eccbec1ce0341ea805560dcd90b7a2e925132e8. Target-dependent timezone bundle selection must retain platform conditions; this backlog disposition does not certify timezone freshness or host-independent behavior. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+
+[[exemptions.jiff-tzdb-platform]]
+version = "1.0.0"
+criteria = "safe-to-deploy"
+notes = "Lockfile entry for ark-serialize's optional serde support; not in any resolved build graph. Accepted for the experimental proof method; not a source audit."
 
 [[exemptions.jni]]
 version = "0.22.4"
@@ -1410,6 +1599,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "3.6.1"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 fd97232314824e6dbef1918a871bb93f51070455e3715bf26e19a6d01aa977a0. Compile-time regex parsing and emitted initialization execute at build/runtime boundaries; review pattern compilation behavior and host execution separately. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+
+[[exemptions.lazy_static]]
+version = "1.5.1"
+criteria = "safe-to-deploy"
+notes = "Dependency of sharded-slab in proof-methods. Exact-version exemption pending source review (#7756)."
 
 [[exemptions.libbz2-rs-sys]]
 version = "0.2.5"
@@ -1698,6 +1892,11 @@ criteria = "safe-to-deploy"
 version = "3.9.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.ordered-float]]
+version = "5.5.1"
+criteria = "safe-to-deploy"
+notes = "Dependency of sparq-whir, the opt-in post-quantum proof backend. Screened for build scripts, network and process use; not a source audit."
+
 [[exemptions.oxigraph]]
 version = "0.5.9"
 criteria = "safe-to-deploy"
@@ -1748,14 +1947,14 @@ version = "0.2.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.p256]]
-version = "0.13.2"
+version = "0.14.0"
 criteria = "safe-to-deploy"
-notes = "RustCrypto-org crate; direct dep of the OFF-by-default vc-bridge feature (needs safe-to-deploy — subsumes the solid-server-rs sq-gg0qq.1 DEV-ONLY ES256 test-token usage which only needs safe-to-run); no upstream audit covers this exact version [OPUS-4.8]"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.p384]]
-version = "0.13.1"
+version = "0.14.0"
 criteria = "safe-to-deploy"
-notes = "RustCrypto-org crate; direct dep of the OFF-by-default vc-bridge feature (the ecdsa-rdfc-2019 P-384/SHA-384 profile, sq-txg1y). Deliberately the 0.13 line so it shares the already-exempted ecdsa/elliptic-curve/primeorder/sha2 with p256 — it adds NO other package to the lockfile. No upstream audit covers this exact version [OPUS-5]"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.pairing]]
 version = "0.23.0"
@@ -1806,6 +2005,11 @@ criteria = "safe-to-deploy"
 [[exemptions.pem-rfc7468]]
 version = "0.7.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.pem-rfc7468]]
+version = "1.0.0"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.phf]]
 version = "0.14.0"
@@ -1899,6 +2103,11 @@ criteria = "safe-to-deploy"
 version = "0.2.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.powerfmt]]
+version = "0.2.1"
+criteria = "safe-to-deploy"
+notes = "Dependency of time in proof-methods. Exact-version exemption pending source review (#7756)."
+
 [[exemptions.ppv-lite86]]
 version = "0.2.21"
 criteria = "safe-to-deploy"
@@ -1916,10 +2125,15 @@ criteria = "safe-to-deploy"
 version = "0.2.37"
 criteria = "safe-to-deploy"
 
-[[exemptions.primeorder]]
-version = "0.13.6"
+[[exemptions.primefield]]
+version = "0.14.0"
 criteria = "safe-to-deploy"
-notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
+
+[[exemptions.primeorder]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.proc-macro-crate]]
 version = "3.5.0"
@@ -1957,6 +2171,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "0.13.5"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d. Generated protobuf codecs define runtime decoding behavior for SDK IPC. Review emitted bounds/error semantics as well as build-host macro execution. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+
+[[exemptions.provekit-whir]]
+version = "0.3.0"
+criteria = "safe-to-deploy"
+notes = "Dependency of sparq-whir, the opt-in post-quantum proof backend. Screened for build scripts, network and process use; not a source audit."
 
 [[exemptions.pyo3]]
 version = "0.30.1"
@@ -2018,6 +2237,11 @@ criteria = "safe-to-deploy"
 version = "0.8.10"
 criteria = "safe-to-deploy"
 notes = "solid-server-rs import pre-flight (sq-gg0qq.1): blocking connection pool for the opt-in redis-replay feature (distributed DPoP jti replay store); dedicated-OS-thread pattern, no async runtime features. [FABLE-5]"
+
+[[exemptions.radium]]
+version = "0.7.0"
+criteria = "safe-to-deploy"
+notes = "Cell and atomic abstraction used by bitvec in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
 
 [[exemptions.rand]]
 version = "0.8.8"
@@ -2131,6 +2355,11 @@ version = "0.4.0"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (ecdsa path); no upstream audit covers this exact version [OPUS-4.8]"
 
+[[exemptions.rfc6979]]
+version = "0.6.0"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
+
 [[exemptions.ring]]
 version = "0.17.14"
 criteria = "safe-to-deploy"
@@ -2138,32 +2367,32 @@ criteria = "safe-to-deploy"
 [[exemptions.risc0-bigint2]]
 version = "1.4.14"
 criteria = "safe-to-deploy"
-notes = "Guest wrapper for the zkVM big-integer accelerator, used by the pinned bls12_381 fork of the authenticated RDF and MPC input guests in the detached evaluator. The Rust source was read for this entry: unsafe code is limited to accelerator system calls with fixed-size buffers, and there is no build script, network, file or process access. The bundled accelerator programs (.blob files) are opaque and were not reviewed. Not an audit. No matching imported audit."
+notes = "Guest wrapper for the zkVM big-integer accelerator, used without default features by the zkVM guest backend of opt-in, unpublished sparq-zkrdf in the authenticated RDF and MPC input guests of the detached evaluator. The Rust source was read for this entry: unsafe code is limited to accelerator system calls with fixed-size buffers, and there is no build script, network, file or process access. The bundled accelerator programs (.blob files) are opaque and were not reviewed. They set the constraints on prover-supplied results and sit in the soundness boundary. Not an audit. No matching imported audit."
 
 [[exemptions.risc0-binfmt]]
-version = "3.0.5"
-criteria = "safe-to-deploy"
-notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 d836c6ad82f4ced7c61d5feedf905a17780312e393aa681d29cc0bbc5131672b. ELF/image parsing, encoding and image identity calculations affect what code a receipt authenticates. Build/source audits and prebuilt method artifact provenance must remain separate. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
-
-[[exemptions.risc0-build]]
 version = "3.0.6"
 criteria = "safe-to-deploy"
-notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 bd8216cdd9f573808a94769767480b06ad1e74ae60841c9582fdf51b8e29ba53. Cargo/toolchain discovery, subprocess/build behavior and artifact generation are trusted build inputs. Removed unused dirs and kernel defaults are separate local patches; this entry covers only the exact upstream audit gap. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 3.0.5 under the same policy. The Rust source is unchanged from 3.0.5; only manifests differ. This is not a recorded audit. Registry archive SHA256 6b93e36f8e78ea163b0f69c84a2f858ba1c1be27676c2f8c44fda463cac353d1. No matching imported audit."
+
+[[exemptions.risc0-build]]
+version = "3.0.8"
+criteria = "safe-to-deploy"
+notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 3.0.6 under the same policy. Used through the vendored copy in vendor/zk-sdk, whose patch was carried over and replayed against this archive. This is not a recorded audit. Registry archive SHA256 b784da63f264258c697bbeb46119a5a9f4910e60bd63f6ecc37d5a0fc6a313b1. No matching imported audit."
 
 [[exemptions.risc0-circuit-keccak]]
-version = "4.0.6"
+version = "4.2.0"
 criteria = "safe-to-deploy"
-notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 7c731e12429eb4457e1ddc69c56ee7343a1e10b86e4aa55bc8f4d2b13734abb9. Circuit definitions and build-time generated kernels influence proof semantics. Source archive review, native downloaded kernel provenance and external r0vm binary trust are separate obligations. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 4.0.6 under the same policy. The source difference was read. This is not a recorded audit. Registry archive SHA256 a440e2f46c4aaa8cc88257854548e575651a698aa0a6483d608973478ab90d3e. No matching imported audit."
 
 [[exemptions.risc0-circuit-recursion]]
-version = "4.0.5"
+version = "4.2.0"
 criteria = "safe-to-deploy"
-notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 40dd640122abcc67d4d4e4f055c68cbc3ad2efb8589c65c2b23d354632971b60. Recursive circuit/receipt compression code and source-pinned recursion artifacts are security-critical. Keep reviewed ZIP integrity and actual backend evidence separate from a crate audit or ZK assurance claim. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 4.0.5 under the same policy. The source difference was read except for the generated circuit code and control identifiers. The build script that downloaded the recursion programs is gone; they are now separate crates of the prover feature, which the locked graphs do not select. This is not a recorded audit. Registry archive SHA256 251c24206d03ed241cf81c07e270801af13b36451342fbd8d18bd33ca3481f15. No matching imported audit."
 
 [[exemptions.risc0-circuit-rv32im]]
-version = "4.0.5"
+version = "4.2.0"
 criteria = "safe-to-deploy"
-notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 cb11231aa4b74bcc0c8d16597893fbd7ea6f6a9ebbc35e16bfd06b467c7ee104. Instruction/circuit constraints sit in the proof-system trust boundary. Resolved features do not certify every HAL or establish complete upstream soundness/zero-knowledge assurance. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 4.0.5 under the same policy. The source difference was read except for the generated circuit code. This is not a recorded audit. Registry archive SHA256 d0050eb6efd3ddb4ddbfbc115e791d9aa22490a4182198a269992e80a651ecd4. No matching imported audit."
 
 [[exemptions.risc0-core]]
 version = "3.0.2"
@@ -2171,9 +2400,9 @@ criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 d6eb2d2b2c6cac0e43cbb2202daacee1a2f24d0dfa03fd08887a11dc6defdcc1. Shared proof-system primitives and word/field representations carry cross-crate invariants; upstream source review remains distinct from application relation tests. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
 [[exemptions.risc0-groth16]]
-version = "3.0.5"
+version = "3.0.7"
 criteria = "safe-to-deploy"
-notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 b0ca702ea7d0162766defe7ed6a79bda4a747ad9e2684000a6edd14df0a6d1f3. Groth16 receipt parsing/verifying and representation conversion are present in the resolved SDK closure. Succinct-only public admission does not justify deleting all-target review obligations or claiming all receipt modes tested. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 3.0.5 under the same policy. The source difference was read. This is not a recorded audit. Registry archive SHA256 b1086fd13cb9721108f2063f07d8e05dc1db5be927acf7958edf4f117d4f8e34. No matching imported audit."
 
 [[exemptions.risc0-zkos-v1compat]]
 version = "2.2.3"
@@ -2181,14 +2410,14 @@ criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 b8b0b598ba7946354b10ca5c56e382de801e6c7fce9fccad0396ec436bc5072b. The selected library embeds exact unchanged ELF bytes. Manifest edge removal does not remove code already compiled into that ELF or fix its security properties; the identical upstream/candidate binary E0004 limitation remains documented. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
 [[exemptions.risc0-zkp]]
-version = "3.0.5"
-criteria = "safe-to-deploy"
-notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 21c0c921e5e2d44197940d387a45e29c6165e318b5a168fdfdbd50f50ba03678. Proof-system core, hashing, field operations and build configuration require specialist source review. Scope-specific upstream audits may exist; this exact accepted cargo-vet criterion remains uncovered. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
-
-[[exemptions.risc0-zkvm]]
 version = "3.0.6"
 criteria = "safe-to-deploy"
-notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 a5d4f24ec767f71a1663a4d24cf9d02b6bfee44c64647cae677227817051007a. Receipt verification, guest APIs and client/prover selection define trust boundaries. Sparq uses explicit ExternalProver and rejects fake receipts; upstream and local feature-edge changes require separate reviews, and no full cryptographic assurance follows here. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 3.0.5 under the same policy. The source difference was read. This is not a recorded audit. Registry archive SHA256 34b077406ce8fcf21a28052958936aa8c8653cd7b00df59a62574811e39bd3ce. No matching imported audit."
+
+[[exemptions.risc0-zkvm]]
+version = "3.2.0"
+criteria = "safe-to-deploy"
+notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 3.0.6 under the same policy. The source difference was read. Used through the vendored copy in vendor/zk-sdk, whose patch was carried over and replayed against this archive. This is not a recorded audit. Registry archive SHA256 4be6cce26f6f4b2513dcfb3a682a56d2104fc184e161ba56680dce11476facb9. No matching imported audit."
 
 [[exemptions.risc0-zkvm-platform]]
 version = "2.2.3"
@@ -2237,6 +2466,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 [[exemptions.rustix]]
 version = "1.1.4"
 criteria = "safe-to-run"
+
+[[exemptions.rustix]]
+version = "1.1.6"
+criteria = "safe-to-deploy"
+notes = "File system dependency of the root, evaluator and proof-methods graphs. This release includes the extended attribute fix. Exact-version exemption pending source review (#7756)."
 
 [[exemptions.rustls]]
 version = "0.23.49"
@@ -2292,9 +2526,14 @@ criteria = "safe-to-deploy"
 notes = "ECMAScript number formatting used by the JSON-LD parser in the detached evaluator and its authenticated RDF and MPC input guests. The source difference from the exempted 1.0.2 was read for this entry: a corrected buffer index when to_fixed rounds up through every digit, leading zeros in to_fixed for small numbers, unsigned cursor indices, one removed dead statement in the 32-bit path, and pointer arithmetic rewritten without a change of meaning. No build script or new dependency. The 1.0.2 baseline stays exempted, so this is not a full audit. No matching imported audit."
 
 [[exemptions.rzup]]
-version = "0.5.2"
+version = "0.6.1"
 criteria = "safe-to-deploy"
-notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 96909a7ea8fdf7e18da727d7facbc43eea8a4f77635e7ec75a69794dede16fb6. The active feature-free discovery surface reads toolchain/configuration state. Install/publish signatures are separated by the reviewed local patch, but installed binary trust, path selection and upstream source coverage remain separate obligations. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 0.5.2 under the same policy. Used through the vendored copy in vendor/zk-sdk, whose patch was carried over by hand and replayed against this archive. This is not a recorded audit. Registry archive SHA256 01f82c8e0b93a6f1fc3be9b5668bbd8a39d73435514ee1fffbe2ae1332cd1e5e. No matching imported audit."
+
+[[exemptions.safe_arch]]
+version = "0.7.4"
+criteria = "safe-to-deploy"
+notes = "Safe wrappers around stable x86 intrinsics, used by the binary-field arithmetic of the three-party MPC proof. Read for this entry: Cargo.toml, the module gates in lib.rs, the carry-less multiplication module and the 128-bit integer conversions, shifts and unpack functions that sparq calls. Each module compiles only when the build target enables its instruction set, so an unsupported instruction is not reachable through it. No build script, procedural macro, required dependency, file or network access. The remaining SSE and AVX wrappers were not read, so this is not a full audit. No matching imported audit."
 
 [[exemptions.same-file]]
 version = "1.0.6"
@@ -2318,14 +2557,19 @@ version = "1.2.2"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 687274d293b6cdc6e73e0fee520bf2049650090d7164f87672d212a3c530cf4a. Both schema-generation versions run through SDK configuration support. Schema traversal/allocation and generated reference behavior remain backlog; schema generation is not payload validation assurance. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
+[[exemptions.schemars]]
+version = "1.2.3"
+criteria = "safe-to-deploy"
+notes = "Lockfile entry for ark-serialize's optional serde support; not in any resolved build graph. Accepted for the experimental proof method; not a source audit."
+
 [[exemptions.scopeguard]]
 version = "1.2.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.sec1]]
-version = "0.7.3"
+version = "0.8.1"
 criteria = "safe-to-deploy"
-notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.security-framework]]
 version = "3.7.0"
@@ -2413,6 +2657,11 @@ version = "3.23.0"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 935177bb8c0cd8ca1a4e6d1a2ac8988bea69cab4f9d3a31311e012ad27868ea4. Custom conversions widen the SDK configuration serialization surface. Exact enabled adapters and dependency paths matter; a derive helper's review does not audit these runtime conversions. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
+[[exemptions.serde_with]]
+version = "3.25.0"
+criteria = "safe-to-deploy"
+notes = "Lockfile entry for ark-serialize's optional serde support; not in any resolved build graph. Accepted for the experimental proof method; not a source audit."
+
 [[exemptions.serde_with_macros]]
 version = "3.23.0"
 criteria = "safe-to-deploy"
@@ -2422,6 +2671,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "0.2.0"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+
+[[exemptions.serdect]]
+version = "0.4.3"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.sha1]]
 version = "0.10.7"
@@ -2435,6 +2689,11 @@ criteria = "safe-to-deploy"
 [[exemptions.sha2]]
 version = "0.11.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.sha2-asm]]
+version = "0.6.4"
+criteria = "safe-to-deploy"
+notes = "Dependency of sparq-whir, the opt-in post-quantum proof backend. Its build script only compiles assembly. Screened for network and process use; not a source audit."
 
 [[exemptions.sha3]]
 version = "0.10.9"
@@ -2555,6 +2814,11 @@ version = "0.1.0"
 criteria = "safe-to-deploy"
 notes = "Exact-version exemption for the opt-in ML-DSA-44 research suite (#7384), sponge state. No imported source audit. Reassess on upgrade."
 
+[[exemptions.spongefish]]
+version = "0.9.0"
+criteria = "safe-to-deploy"
+notes = "Dependency of sparq-whir, the opt-in post-quantum proof backend. Screened for build scripts, network and process use; not a source audit."
+
 [[exemptions.stability]]
 version = "0.2.1"
 criteria = "safe-to-deploy"
@@ -2577,6 +2841,11 @@ notes = "Exact-version exemption for the opt-in sparq-jsonld/html feature (#7341
 [[exemptions.strsim]]
 version = "0.11.1"
 criteria = "safe-to-deploy"
+
+[[exemptions.syn]]
+version = "1.0.109"
+criteria = "safe-to-deploy"
+notes = "Pulled in by sparq-zk-exact's Groth16 constraint system. Accepted for the experimental proof method; not a source audit."
 
 [[exemptions.syn]]
 version = "2.0.117"
@@ -2611,6 +2880,11 @@ criteria = "safe-to-deploy"
 [[exemptions.tagptr]]
 version = "0.2.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.tap]]
+version = "1.0.1"
+criteria = "safe-to-deploy"
+notes = "Method-chaining helpers used by bitvec in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
 
 [[exemptions.target-lexicon]]
 version = "0.13.5"
@@ -2647,6 +2921,16 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 [[exemptions.thiserror-impl]]
 version = "2.0.24"
 criteria = "safe-to-deploy"
+
+[[exemptions.thread_local]]
+version = "1.1.10"
+criteria = "safe-to-deploy"
+notes = "Dependency of tracing-subscriber in proof-methods. Exact-version exemption pending source review (#7756)."
+
+[[exemptions.threadpool]]
+version = "1.8.1"
+criteria = "safe-to-deploy"
+notes = "Worker pool dependency of blst in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
 
 [[exemptions.time]]
 version = "0.3.53"
@@ -2804,6 +3088,16 @@ criteria = "safe-to-deploy"
 version = "0.1.36"
 criteria = "safe-to-deploy"
 
+[[exemptions.tracing-core]]
+version = "0.1.37"
+criteria = "safe-to-deploy"
+notes = "Dependency of tracing and tracing-subscriber in proof-methods. Exact-version exemption pending source review (#7756)."
+
+[[exemptions.tracing-log]]
+version = "0.2.0"
+criteria = "safe-to-deploy"
+notes = "Pulled in through ark-relations' tracing features. Accepted for the experimental proof method; not a source audit."
+
 [[exemptions.tracing-subscriber]]
 version = "0.3.23"
 criteria = "safe-to-deploy"
@@ -2815,6 +3109,11 @@ criteria = "safe-to-deploy"
 [[exemptions.tungstenite]]
 version = "0.29.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.turboshake]]
+version = "0.7.1"
+criteria = "safe-to-deploy"
+notes = "Dependency of sparq-whir, the opt-in post-quantum proof backend. Screened for build scripts, network and process use; not a source audit."
 
 [[exemptions.twox-hash]]
 version = "2.1.2"
@@ -2973,6 +3272,11 @@ criteria = "safe-to-deploy"
 [[exemptions.webpki-roots]]
 version = "1.0.11"
 criteria = "safe-to-deploy"
+
+[[exemptions.webpki-roots]]
+version = "1.0.12"
+criteria = "safe-to-deploy"
+notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.wgpu]]
 version = "30.0.0"
@@ -3174,9 +3478,19 @@ criteria = "safe-to-run"
 version = "0.15.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.wnaf]]
+version = "0.14.1"
+criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates, proof-methods and the zkVM evaluator. Exact-version exemption pending source review. No matching imported audit."
+
 [[exemptions.writeable]]
 version = "0.6.3"
 criteria = "safe-to-deploy"
+
+[[exemptions.wyz]]
+version = "0.5.1"
+criteria = "safe-to-deploy"
+notes = "Pointer and formatting helpers used by bitvec in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
 
 [[exemptions.x25519-dalek]]
 version = "2.0.1"

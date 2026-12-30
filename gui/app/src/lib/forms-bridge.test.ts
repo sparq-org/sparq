@@ -1,14 +1,17 @@
 // [GPT-5.6] sq-3eukz — focused host-routing tests for workspace-derived Forms descriptions.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createFormCache } from "./forms-wasm.js";
 
 import {
   deriveFormWith,
   FormsBridgeUnavailableError,
-  formOptionsJson,
+  formOptions,
   formWorkspaceSnapshot,
   type DeriveFormRequest,
+  reviewFormWith,
   type FormHostAdapters,
+  type ReviewFormRequest,
 } from "./forms-bridge.js";
 
 const DATASET =
@@ -78,12 +81,13 @@ function response(mode = "edit", shape = SHAPE.value): string {
   });
 }
 
-test("formOptionsJson emits the host's snake_case mode/shape options", () => {
-  assert.equal(formOptionsJson(REQUEST), '{"mode":"edit"}');
-  assert.equal(
-    formOptionsJson({ ...REQUEST, mode: "view", shape: SHAPE }),
-    '{"mode":"view","shape":"http://example.org/PersonShape"}',
-  );
+// The form has to come back with an edit, so every derivation asks for the graph's own labels.
+const EDIT_OPTIONS = { mode: "edit", validate: true, blank_nodes: "source" };
+const VIEW_OPTIONS = { ...EDIT_OPTIONS, mode: "view", shape: SHAPE.value };
+
+test("formOptions are the host's snake_case options", () => {
+  assert.deepEqual(formOptions(REQUEST), EDIT_OPTIONS);
+  assert.deepEqual(formOptions({ mode: "view", shape: SHAPE }), VIEW_OPTIONS);
 });
 
 test("desktop focus/mode/shape request invokes only Tauri with the expected workspace args", async () => {
@@ -109,8 +113,7 @@ test("desktop focus/mode/shape request invokes only Tauri with the expected work
     shapes: DATASET,
     format: "nquads",
     focus: FOCUS.value,
-    mode: "view",
-    shape: SHAPE.value,
+    options: VIEW_OPTIONS,
   });
   assert.equal(webCalls, 0);
   assert.equal(result.source, "desktop");
@@ -145,13 +148,9 @@ test("web mode/shape request invokes deriveForm with data, shapes, focus, format
     },
   );
 
-  assert.deepEqual(webArgs, [
-    DATASET,
-    DATASET,
-    FOCUS.value,
-    "nquads",
-    '{"mode":"view","shape":"http://example.org/PersonShape"}',
-  ]);
+  const options = webArgs?.pop();
+  assert.deepEqual(JSON.parse(String(options)), VIEW_OPTIONS);
+  assert.deepEqual(webArgs, [DATASET, DATASET, FOCUS.value, "nquads"]);
 });
 
 test("an absent web bridge is explicit and never supplies demo content", async () => {
@@ -164,4 +163,194 @@ test("an absent web bridge is explicit and never supplies demo content", async (
       }),
     FormsBridgeUnavailableError,
   );
+});
+
+const REVIEW = JSON.stringify({
+  description: JSON.parse(response()),
+  changes: { added: [], removed: [] },
+  outside: { added: [], removed: [] },
+});
+const REVIEW_REQUEST: ReviewFormRequest = {
+  data: DATASET,
+  focus: FOCUS,
+  patch: { added: [], removed: [] },
+  options: { guard: true },
+};
+
+test("a review goes to one host, and only the desktop one is sent the workspace", async () => {
+  const sent: Record<string, Record<string, unknown>> = {};
+  const review = (desktopAvailable: boolean) => reviewFormWith(REVIEW_REQUEST, {
+    desktopAvailable,
+    desktopReview: async (json) => {
+      sent.desktop = JSON.parse(json);
+      return REVIEW;
+    },
+    webReview: (json) => {
+      sent.web = JSON.parse(json);
+      return REVIEW;
+    },
+  });
+  await review(true);
+  assert.equal(sent.web, undefined);
+  const { data, format, ...common } = sent.desktop;
+  assert.deepEqual([data, format], [DATASET, "nquads"]);
+  await review(false);
+  assert.deepEqual(sent.web, common);
+  assert.deepEqual(common, {
+    focus: FOCUS.value,
+    form: EDIT_OPTIONS,
+    edit: { patch: { added: [], removed: [] } },
+    options: { guard: true },
+  });
+});
+
+test("a missing review bridge and a malformed review are errors", async () => {
+  const review = (json: string | null) => reviewFormWith(REVIEW_REQUEST, {
+    desktopAvailable: false,
+    desktopReview: async () => null,
+    webReview: () => json,
+  });
+  await assert.rejects(() => review(null), FormsBridgeUnavailableError);
+  await assert.rejects(() => review('{"description":{}}'), /Review\.description/);
+  await assert.rejects(
+    () => review(REVIEW.replace('"added":[]', '"added":[{}]')),
+    /Review\.changes\.added\[0\]/,
+  );
+});
+
+function fixture() {
+  const parsed: string[] = [];
+  const freed: string[] = [];
+  class Workspace {
+    data: string;
+    constructor(data: string) {
+      parsed.push(data);
+      this.data = data;
+    }
+    deriveForm(focus: string, options: string, shapes?: string) {
+      assert.equal(shapes, undefined);
+      assert.deepEqual(JSON.parse(options), EDIT_OPTIONS);
+      return focus;
+    }
+    reviewForm(request: string) { return this.data + request; }
+    free() { freed.push(this.data); }
+  }
+  return { parsed, freed, Workspace };
+}
+
+function derive(cache: ReturnType<typeof createFormCache>, data: string, focus = "urn:a") {
+  return cache.derive(data, data, focus, "nquads", JSON.stringify(EDIT_OPTIONS));
+}
+
+test("each snapshot is parsed once across focus changes and reviews", async () => {
+  const { parsed, Workspace } = fixture();
+  const cache = createFormCache(async () => Workspace);
+  await derive(cache, "first");
+  assert.equal(await derive(cache, "first", "urn:b"), "urn:b");
+  assert.equal(cache.review("edit", "first"), "firstedit");
+  assert.equal(cache.review("again", "first"), "firstagain");
+  await derive(cache, "second");
+  assert.deepEqual(parsed, ["first", "second"]);
+  assert.throws(() => cache.review("late", "first"), /workspace changed/);
+});
+
+test("replacing a snapshot frees the previous workspace and closing frees the last", async () => {
+  const { freed, Workspace } = fixture();
+  const cache = createFormCache(async () => Workspace);
+  await derive(cache, "first");
+  await derive(cache, "second");
+  assert.deepEqual(freed, ["first"]);
+  cache.free();
+  assert.deepEqual(freed, ["first", "second"]);
+});
+
+test("loading is lazy and a failed load can be retried", async () => {
+  const { Workspace } = fixture();
+  let attempts = 0;
+  const cache = createFormCache(async () => {
+    if (++attempts === 1) throw new Error("offline");
+    return Workspace;
+  });
+  assert.equal(attempts, 0);
+  await assert.rejects(derive(cache, "first"), /offline/);
+  assert.equal(await derive(cache, "first"), "urn:a");
+  assert.equal(attempts, 2);
+});
+
+test("a slow load drops superseded focus and workspace requests", async () => {
+  const { parsed, Workspace } = fixture();
+  let finish!: () => void;
+  const loading = new Promise<void>((resolve) => { finish = resolve; });
+  const cache = createFormCache(async () => {
+    await loading;
+    return Workspace;
+  });
+  const old = derive(cache, "old");
+  const earlier = derive(cache, "new");
+  const latest = derive(cache, "new", "urn:b");
+  finish();
+  await Promise.all([
+    assert.rejects(old, /superseded/),
+    assert.rejects(earlier, /superseded/),
+    latest.then((focus) => assert.equal(focus, "urn:b")),
+  ]);
+  assert.deepEqual(parsed, ["new"]);
+});
+
+test("a failed free releases the snapshot and reloads the module", async () => {
+  const { Workspace } = fixture();
+  let loads = 0;
+  class Broken extends Workspace {
+    free() { throw new Error("free failed"); }
+  }
+  const cache = createFormCache(async () => ++loads === 1 ? Broken : Workspace);
+  await derive(cache, "first");
+  assert.equal(await derive(cache, "second"), "urn:a");
+  assert.equal(loads, 2);
+  cache.free();
+});
+
+test("a wasm trap invalidates both the workspace and its module", async () => {
+  const { Workspace } = fixture();
+  for (const step of ["constructor", "derive", "review", "free"]) {
+    let loads = 0;
+    const trap = (at: string) => {
+      if (step === at) throw new WebAssembly.RuntimeError("trap");
+    };
+    class Broken extends Workspace {
+      constructor(data: string) { super(data); trap("constructor"); }
+      deriveForm() { trap("derive"); return ""; }
+      reviewForm() { trap("review"); return ""; }
+      free() { trap("free"); }
+    }
+    const cache = createFormCache(async () => ++loads === 1 ? Broken : Workspace);
+    if (step === "review" || step === "free") {
+      await derive(cache, "first");
+      if (step === "review") assert.throws(() => cache.review("", "first"), /trap/);
+      else cache.free();
+    } else {
+      await assert.rejects(derive(cache, "first"), /trap/);
+    }
+    assert.equal(await derive(cache, "first"), "urn:a", step);
+    assert.equal(loads, 2);
+  }
+});
+
+test("a review after a trap rebuilds the same snapshot without another derive", async () => {
+  const { parsed, Workspace } = fixture();
+  let loads = 0;
+  const cache = createFormCache(async () => {
+    const first = ++loads === 1;
+    return class extends Workspace {
+      reviewForm(request: string) {
+        if (first) throw new WebAssembly.RuntimeError("trap");
+        return super.reviewForm(request);
+      }
+    };
+  });
+  await derive(cache, "first");
+  await assert.rejects(async () => cache.review("edit", "first"), /trap/);
+  assert.equal(await cache.review("next", "first"), "firstnext");
+  assert.deepEqual(parsed, ["first", "first"]);
+  assert.equal(loads, 2);
 });

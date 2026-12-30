@@ -1,4 +1,4 @@
-//! TEE attestation: `urn:sparq:vcq:method:tee-attestation:v1`, platforms
+//! TEE attestation: `urn:sparq:vcq:method:tee-attestation:v2`, platforms
 //! `aws-nitro` (this page, [`verify`]) and `gcp-confidential-space`
 //! ([`confidential_space`]). Both run the same relation and bind the same
 //! statement digest and request nonce; they differ in who signs the evidence.
@@ -14,7 +14,7 @@
 //!
 //! The holder sends the request, its credentials and the commitment salt to a
 //! program running in an AWS Nitro Enclave. The program runs the same relation
-//! as `disclosed-reevaluation` and the `risc0-authenticated-rdf` v5 guest
+//! as `disclosed-reevaluation` and the `risc0-authenticated-rdf` v6 guest
 //! ([`auth::evaluate`]): it checks every issuer proof against
 //! the request's key table, builds the input dataset and evaluates the query.
 //! It then asks the Nitro Secure Module for an attestation document whose
@@ -46,15 +46,16 @@ use sparq_proved_evaluator_model::authenticated_rdf::{self as auth, Journal, Req
 
 pub use sparq_proved_evaluator_model::Rejected;
 
+pub mod azure_vbs;
 pub mod confidential_space;
 pub mod http;
 pub mod nitro;
 pub mod protocol;
 
 /// Proof-method identifier, with its version.
-pub const METHOD_ID: &str = "urn:sparq:vcq:method:tee-attestation:v1";
+pub const METHOD_ID: &str = "urn:sparq:vcq:method:tee-attestation:v2";
 /// Proof-method version.
-pub const METHOD_VERSION: u32 = 1;
+pub const METHOD_VERSION: u32 = 2;
 /// Kind of evidence, as named in the answer specification.
 pub const EVIDENCE_KIND: &str = "attestation";
 /// The `parameters` platform [`verify`] implements; see
@@ -70,11 +71,11 @@ pub type Statement = Journal;
 pub struct TeeProof {
     /// [`METHOD_VERSION`].
     pub version: u32,
-    /// [`PLATFORM`] or [`confidential_space::PLATFORM`].
+    /// [`PLATFORM`], [`confidential_space::PLATFORM`] or [`azure_vbs::PLATFORM`].
     pub platform: String,
     /// On `aws-nitro`, the Nitro attestation document: a CBOR-encoded
-    /// COSE_Sign1. On `gcp-confidential-space`, the compact JWT attestation
-    /// token, as ASCII bytes.
+    /// COSE_Sign1. On `gcp-confidential-space` and `azure-vbs`, the compact
+    /// JWT attestation token, as ASCII bytes.
     pub attestation: Vec<u8>,
 }
 

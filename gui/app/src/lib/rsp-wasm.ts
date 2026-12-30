@@ -9,6 +9,7 @@
 // OPTIONAL: if it is not present in this build, loadRspModule() rejects and the streaming
 // tool degrades honestly to "unavailable" rather than crashing.
 
+import { initWasm } from "@sparq/client";
 import { basePath } from "@/lib/base-path";
 
 /**
@@ -62,9 +63,7 @@ export async function loadRspModule(): Promise<WasmRsp> {
       const base = basePath();
       const gluePath = `${base}/wasm/rsp/sparq_rsp_wasm.js`;
       const wasmPath = `${base}/wasm/rsp/sparq_rsp_wasm_bg.wasm`;
-      const mod = (await import(/* webpackIgnore: true */ gluePath)) as RspModule;
-      await mod.default({ module_or_path: new URL(wasmPath, window.location.origin) });
-      return mod;
+      return initWasm<RspModule>(gluePath, new URL(wasmPath, window.location.href));
     })();
     modulePromise.catch(() => {
       modulePromise = null; // allow retry on transient failure / a later synced build

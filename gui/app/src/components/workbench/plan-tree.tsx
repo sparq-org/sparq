@@ -56,7 +56,7 @@ export interface PlanTreeProps {
    * Where the plan came from — drives the wall-time honesty note: `wasm` ANALYZE times
    * read 0 (unmeasured), only `native` / `endpoint` measure real per-operator time.
    */
-  source?: "wasm" | "native" | "endpoint";
+  source?: "wasm" | "native" | "endpoint" | "federated";
 }
 
 export function PlanTree({ tree, analyzed, source }: PlanTreeProps) {
@@ -134,6 +134,7 @@ export function PlanTree({ tree, analyzed, source }: PlanTreeProps) {
       <ul role="tree" aria-label="Query plan operators" className="py-1">
         <PlanRow
           node={tree}
+          missingEstimate={source === "federated" ? "No statistics" : "—"}
           path={[]}
           depth={0}
           analyzed={analyzed}
@@ -147,6 +148,7 @@ export function PlanTree({ tree, analyzed, source }: PlanTreeProps) {
 }
 
 interface PlanRowProps {
+  missingEstimate: string;
   node: PlanNode;
   path: number[];
   depth: number;
@@ -156,14 +158,14 @@ interface PlanRowProps {
   onToggle: (id: string) => void;
 }
 
-function PlanRow({ node, path, depth, analyzed, collapsed, highlightId, onToggle }: PlanRowProps) {
+function PlanRow({ node, path, depth, analyzed, collapsed, highlightId, onToggle, missingEstimate }: PlanRowProps) {
   const id = planNodeId(path);
   const severity = qErrorSeverity(node.qError);
   const hasChildren = node.children.length > 0;
   const isCollapsed = collapsed.has(id);
 
   return (
-    <li role="treeitem" aria-expanded={hasChildren ? !isCollapsed : undefined}>
+    <li role="treeitem" aria-selected={highlightId === id} aria-expanded={hasChildren ? !isCollapsed : undefined}>
       <div
         className={cn(
           ROW_GRID,
@@ -200,7 +202,7 @@ function PlanRow({ node, path, depth, analyzed, collapsed, highlightId, onToggle
           </span>
         </span>
         <span className="text-right font-mono tabular-nums text-muted-foreground">
-          {formatCardinality(node.estimated)}
+          {node.estimated === null ? missingEstimate : formatCardinality(node.estimated)}
         </span>
         <span className="text-right font-mono tabular-nums">
           {analyzed ? formatCardinality(node.actual) : "—"}
@@ -218,6 +220,7 @@ function PlanRow({ node, path, depth, analyzed, collapsed, highlightId, onToggle
             <PlanRow
               key={planNodeId([...path, i])}
               node={child}
+              missingEstimate={missingEstimate}
               path={[...path, i]}
               depth={depth + 1}
               analyzed={analyzed}

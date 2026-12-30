@@ -2,7 +2,8 @@ use oxrdf::NamedNode;
 use sparq_core::Graph;
 use sparq_engine::{
     apply_effects, ask, parse_update_rec2013, query, update, update_graph_scope, update_in_place,
-    update_in_place_algebra_capturing, where_update_effects, QueryBudget,
+    update_in_place_algebra_capturing, where_update_effects, where_update_effects_over,
+    QueryBudget,
 };
 use std::sync::Arc;
 
@@ -95,6 +96,27 @@ fn bnode_read_view_keeps_patterns_restricted_and_reserves_destination() {
     let mut replay = base.fork();
     apply_effects(&mut replay, &effects).unwrap();
     check_templates(&base, &replay, true);
+}
+
+#[test]
+fn bnode_over_a_derived_dataset_reserves_the_store() {
+    let base = dataset("<urn:src>", "");
+    // What is left of the store for a reader who sees none of it.
+    let active = Graph::new();
+    for using in ["", "USING <urn:src>"] {
+        let parsed = parse_update_rec2013(&format!(
+            "INSERT {{ ?n <urn:new> <urn:v> }} {using} WHERE {{
+                FILTER NOT EXISTS {{ ?s <urn:existing> <urn:v> }} BIND(BNODE() AS ?n) }}"
+        ))
+        .unwrap();
+        let budget = QueryBudget::unlimited();
+        let effects = where_update_effects_over(&active, &base, &parsed, None, &budget)
+            .unwrap()
+            .unwrap();
+        let mut replay = base.fork();
+        apply_effects(&mut replay, &effects).unwrap();
+        check_templates(&base, &replay, true);
+    }
 }
 
 #[test]

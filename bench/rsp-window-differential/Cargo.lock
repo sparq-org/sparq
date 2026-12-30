@@ -188,9 +188,9 @@ checksum = "7011d97b484a5ebdc4b1fdb3b12d5e4bbbea56e9d22b688f2e79e04b65a7d8a6"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "ppv-lite86"
@@ -323,17 +323,20 @@ checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
 name = "sparq-core"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "hashbrown",
+ "oxiri",
  "oxrdf",
  "oxttl",
  "rustc-hash",
+ "sparq-jsonld",
+ "sparq-spargebra",
 ]
 
 [[package]]
 name = "sparq-engine"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxiri",
  "oxrdf",
@@ -346,8 +349,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-jsonld"
+version = "0.2.0"
+
+[[package]]
 name = "sparq-rsp"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf",
  "rustc-hash",
@@ -359,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-spargebra"
-version = "0.4.6"
+version = "0.4.8"
 dependencies = [
  "oxilangtag",
  "oxiri",
@@ -371,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "hashbrown",
  "oxrdf",

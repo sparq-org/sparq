@@ -21,7 +21,7 @@ NON-canonical (canonical:false) until a dedicated quiet EC2 run re-measures it. 
 `ql_rewrite_bench` (closed-form UCQ sizes on generated chains + the sq-pbz04.3.5 corpus
 profile — untouched by this bead) and `ql_endtoend_bench` (sq-mg1wx: NPD/Requiem-*shaped*
 embedded fixtures, rewrite-then-execute; its Ontop column is an externally-supplied TSV,
-see `research/gap-reason-ql-e2e-2026-07.md`). `bench/benchmarks.toml` carried the
+see `research/gap-reason-ql-e2e-2026-07.md`). `bench/benchmarks.d/` carried the
 `reason-ql-npd` registry stub (from sq-hmd7l.1) with every field `TBD`. This bead delivers
 the durable NPD + Requiem harness (`scripts/bench/reason-ql-same-box.sh` + the
 `ql_npd_requiem_bench` example) and fills the stub in.

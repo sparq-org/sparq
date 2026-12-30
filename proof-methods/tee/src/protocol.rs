@@ -99,15 +99,27 @@ pub fn attest(
 /// Draws a fresh commitment salt from the operating system's random number
 /// generator. A holder draws one for each presentation, so the dataset
 /// commitment reveals nothing about credentials it has committed to before.
+/// Commitments refuse the all-zero salt, so it draws again on that value.
 ///
 /// # Errors
 /// The operating system has no randomness to give.
 pub fn draw_salt() -> Result<[u8; 32], Rejected> {
     use ring::rand::{SecureRandom, SystemRandom};
-    let mut salt = [0u8; 32];
-    SystemRandom::new()
-        .fill(&mut salt)
-        .map_err(|_| Rejected("no operating-system randomness for the salt"))?;
+    let random = SystemRandom::new();
+    nonzero_salt(|salt| {
+        random
+            .fill(salt)
+            .map_err(|_| Rejected("no operating-system randomness for the salt"))
+    })
+}
+
+fn nonzero_salt(
+    mut fill: impl FnMut(&mut [u8; 32]) -> Result<(), Rejected>,
+) -> Result<[u8; 32], Rejected> {
+    let mut salt = [0; 32];
+    while salt == [0; 32] {
+        fill(&mut salt)?;
+    }
     Ok(salt)
 }
 
@@ -134,4 +146,25 @@ pub fn read_message(stream: &mut impl Read) -> std::io::Result<Vec<u8>> {
     let mut body = vec![0u8; length];
     stream.read_exact(&mut body)?;
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_all_zero_salt_is_drawn_again() {
+        let mut draws = [[0; 32], [0; 32], [7; 32], [8; 32]].into_iter();
+        let salt = nonzero_salt(|salt| {
+            *salt = draws.next().unwrap();
+            Ok(())
+        });
+        assert_eq!(salt.unwrap(), [7; 32]);
+        assert_eq!(draws.next(), Some([8; 32]));
+    }
+
+    #[test]
+    fn a_failed_draw_is_an_error() {
+        assert!(nonzero_salt(|_| Err(Rejected("no randomness"))).is_err());
+    }
 }

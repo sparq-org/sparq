@@ -517,8 +517,8 @@ fn invalid_token_dpop(message: impl Into<String>) -> VerifyError {
 mod tests {
     use super::*;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use p256::ecdsa::{signature::Signer, Signature, SigningKey};
-    use rand_core::OsRng;
+    use p256::ecdsa::SigningKey;
+    use p256::elliptic_curve::Generate;
     use solid_oidc_verifier::replay::InMemoryReplayStore;
     use std::time::Duration as StdDuration;
 
@@ -531,9 +531,9 @@ mod tests {
     }
 
     fn new_client_key() -> ClientKey {
-        let signing = SigningKey::random(&mut OsRng);
+        let signing = SigningKey::generate();
         let vk = signing.verifying_key();
-        let point = vk.to_encoded_point(false);
+        let point = vk.to_sec1_point(false);
         let x = URL_SAFE_NO_PAD.encode(point.x().unwrap());
         let y = URL_SAFE_NO_PAD.encode(point.y().unwrap());
         let jwk = serde_json::json!({"kty":"EC","crv":"P-256","x":x,"y":y});
@@ -555,7 +555,7 @@ mod tests {
             "jwk": key.jwk,
         });
         let signing_input = format!("{}.{}", b64url_json(&header), b64url_json(&claims));
-        let sig: Signature = key.signing.sign(signing_input.as_bytes());
+        let sig = sparq_lws_authn::jose::sign_es256(&key.signing, signing_input.as_bytes());
         let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
         format!("{signing_input}.{sig_b64}")
     }

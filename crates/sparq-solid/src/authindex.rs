@@ -1033,7 +1033,8 @@ fn parse_utc_instant(s: &str) -> Option<UtcInstant> {
         None => (s, None),
     };
     let (year, month, dom) = parse_ymd(date)?;
-    let epoch_day = days_from_civil(year, month, dom)?;
+    // An instant whose day number does not fit an i64 is rejected like any other bad date.
+    let epoch_day = i64::try_from(sparq_core::civil::days_from_civil(year, month, dom)).ok()?;
     let Some(rest) = rest else {
         return Some(UtcInstant { day: epoch_day, nanos_in_day: 0 });
     };
@@ -1045,7 +1046,7 @@ fn parse_utc_instant(s: &str) -> Option<UtcInstant> {
         + frac_nanos;
     let utc_nanos = local_nanos - (offset_min as i64) * 60_000_000_000;
     Some(UtcInstant {
-        day: epoch_day + utc_nanos.div_euclid(86_400_000_000_000),
+        day: epoch_day.checked_add(utc_nanos.div_euclid(86_400_000_000_000))?,
         nanos_in_day: utc_nanos.rem_euclid(86_400_000_000_000),
     })
 }
@@ -1141,18 +1142,6 @@ fn days_in_month(year: i64, month: u32) -> Option<u32> {
         2 => 28,
         _ => return None,
     })
-}
-
-/// Days since 1970-01-01 (Howard Hinnant's proleptic-Gregorian `days_from_civil`).
-#[cfg(any(not(feature = "odrl-bridge"), test))]
-fn days_from_civil(year: i64, month: u32, dom: u32) -> Option<i64> {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400; // [0, 399]
-    let m = month as i64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + dom as i64 - 1; // [0, 365]
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    Some(era * 146_097 + doe - 719_468)
 }
 
 #[cfg(test)]
@@ -1256,6 +1245,11 @@ mod window_tests {
         assert!(!window_admits(None, Some("not-a-date"), Some(T1)), "bad notAfter → deny");
         assert!(!window_admits(Some("garbage"), None, Some(T1)), "bad notBefore → deny");
         assert!(!window_admits(None, Some(T2), Some("???")), "bad clock → deny");
+        // The day number of these years does not fit an i64.
+        for far in ["30000000000000000-01-01", "-9223372036854775807-01-01T00:00:00Z"] {
+            assert!(!window_admits(Some(far), None, Some(T1)), "notBefore {far} → deny");
+            assert!(!window_admits(None, Some(far), Some(T1)), "notAfter {far} → deny");
+        }
     }
 
     /// sq-0q7n — the feature-off fallback comparator MUST agree with the
@@ -1270,6 +1264,8 @@ mod window_tests {
             ("2026-06-16T12:00:00Z", "2026-06-16T12:00:00Z"),      // equal
             ("2026-06-15T23:00:00-02:00", "2026-06-16T01:00:00Z"), // both 2026-06-16T01:00Z
             ("not-a-date", "2026-06-16T12:00:00Z"),                // None
+            ("30000000000000000-01-01T00:00:00Z", "2026-06-16T12:00:00Z"), // None
+            ("-9223372036854775807-01-01", "2026-06-16T12:00:00Z"), // None
         ] {
             assert_eq!(
                 super::cmp_datetime_instant_local(a, b),
@@ -1435,5 +1431,288 @@ mod bucket_eq_tests {
             forward.bucket_eq(&reversed, ORIGIN),
             "except order + grant order must stay canonical"
         );
+    }
+}
+
+#[cfg(test)]
+mod set_algebra_exhaustive_tests {
+    //! sq-sqtk2.1, property A-3 of research/mechanized-proof-program.md, EXHAUSTIVELY TESTED
+    //! over a bounded domain (a test, not a proof): `accessible` is the union of the
+    //! applicable allows minus the union of the applicable denies.
+    //!
+    //! THE DOMAIN: a grant is allow or deny, for the public, any authenticated agent or
+    //! Alice, for any or one client, for any or one issuer, on a graph of one of two
+    //! origins, written as a direct triple or as a conditional grant whose exception is
+    //! absent, accepts, rejects or is undecided. The indexes hold every multiset of at most
+    //! two such grants. Time windows and longer grant lists are outside it.
+    //!
+    //! THE REFERENCE decides one grant for one session from the grant's own fields, so it
+    //! mints no principal and reads no index.
+    use super::*;
+    use std::collections::BTreeSet;
+
+    const ALICE: &str = "https://alice.ex/card#me";
+    const APP: &str = "https://app.ex/id";
+    const IDP: &str = "https://idp.ex";
+    const GRAPHS: [&str; 2] = ["https://a.ex/r", "https://b.ex/r"];
+
+    #[derive(Clone, Copy, Debug)]
+    enum Form {
+        Direct,
+        Conditional(Option<Accepts>),
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Grant {
+        allow: bool,
+        agent: &'static str,
+        client: Option<&'static str>,
+        issuer: Option<&'static str>,
+        form: Form,
+        mode: Mode,
+        graph: &'static str,
+    }
+
+    fn grants(modes: &[Mode]) -> Vec<Grant> {
+        let exceptions = [
+            None,
+            Some(Accepts::Yes),
+            Some(Accepts::No),
+            Some(Accepts::Undecided),
+        ];
+        let mut out = Vec::new();
+        for form in std::iter::once(Form::Direct).chain(exceptions.map(Form::Conditional)) {
+            for allow in [true, false] {
+                for agent in [PUBLIC, AUTHENTICATED, ALICE] {
+                    for client in [None, Some(APP)] {
+                        for issuer in [None, Some(IDP)] {
+                            for &mode in modes {
+                                for graph in GRAPHS {
+                                    out.push(Grant {
+                                        allow,
+                                        agent,
+                                        client,
+                                        issuer,
+                                        form,
+                                        mode,
+                                        graph,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn sessions() -> Vec<Session<'static>> {
+        let mut out = Vec::new();
+        for agent in [None, Some(ALICE), Some("https://bob.ex/card#me")] {
+            for client in [None, Some(APP), Some("https://other.ex/id")] {
+                for issuer in [None, Some(IDP)] {
+                    out.push(Session {
+                        agent,
+                        client,
+                        issuer,
+                        now: None,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn index(grants: &[Grant]) -> AuthIndex {
+        let mut ix = AuthIndex::default();
+        // Every exception matcher is open in the client and issuer dimensions.
+        for name in ["Yes", "No", "Undecided"] {
+            let any = |top: &str| FxHashSet::from_iter([top.to_owned()]);
+            ix.matcher_clients.insert(name.to_owned(), any(ANY_CLIENT));
+            ix.matcher_issuers.insert(name.to_owned(), any(ANY_ISSUER));
+        }
+        ix.matcher_agents
+            .insert("Yes".into(), FxHashSet::from_iter([PUBLIC.to_owned()]));
+        ix.matcher_undecided.insert("Undecided".into());
+        for g in grants {
+            let node = NamedNode::new(g.graph).unwrap();
+            let origin = g.graph.strip_suffix("/r").unwrap().to_owned();
+            match g.form {
+                Form::Direct => {
+                    let principal = match (g.client, g.issuer) {
+                        (client, Some(i)) => {
+                            triple_principal(g.agent, client.unwrap_or(ANY_CLIENT), i)
+                        }
+                        (Some(c), None) => pair_principal(g.agent, c),
+                        (None, None) => g.agent.to_owned(),
+                    };
+                    let map = if g.allow { &mut ix.allow } else { &mut ix.deny };
+                    let buckets = map.entry((principal, g.mode)).or_default();
+                    buckets.entry(origin).or_default().push(node);
+                }
+                Form::Conditional(exception) => {
+                    ix.cond.entry(origin).or_default().push(ConditionalGrant {
+                        allow: g.allow,
+                        agent: g.agent.to_owned(),
+                        client: g.client.unwrap_or(ANY_CLIENT).to_owned(),
+                        issuer: g.issuer.unwrap_or(ANY_ISSUER).to_owned(),
+                        mode: Some(g.mode),
+                        graph: Some(node),
+                        except: exception.iter().map(|e| format!("{e:?}")).collect(),
+                        not_before: None,
+                        not_after: None,
+                    });
+                }
+            }
+        }
+        ix
+    }
+
+    /// Whether `g` is in force for `s`, asked for `mode`.
+    fn applies(g: &Grant, s: &Session, mode: Mode) -> bool {
+        let agent = match g.agent {
+            PUBLIC => true,
+            AUTHENTICATED => s.agent.is_some(),
+            who => s.agent == Some(who),
+        };
+        let exception_leaves_it = match g.form {
+            Form::Direct | Form::Conditional(None | Some(Accepts::No)) => true,
+            Form::Conditional(Some(Accepts::Yes)) => false,
+            // Unknown: a deny holds and an allow does not.
+            Form::Conditional(Some(Accepts::Undecided)) => !g.allow,
+        };
+        agent
+            && (g.client.is_none() || g.client == s.client)
+            && (g.issuer.is_none() || g.issuer == s.issuer)
+            && g.mode == mode
+            && exception_leaves_it
+    }
+
+    fn reference(grants: &[Grant], s: &Session, mode: Mode) -> BTreeSet<&'static str> {
+        let named = |allow: bool| -> BTreeSet<_> {
+            let chosen = grants
+                .iter()
+                .filter(|g| g.allow == allow && applies(g, s, mode));
+            chosen.map(|g| g.graph).collect()
+        };
+        &named(true) - &named(false)
+    }
+
+    /// `accessible`, checked against its per-origin form.
+    fn accessible(ix: &AuthIndex, s: &Session, mode: Mode) -> BTreeSet<&'static str> {
+        let known = |g: &NamedNode| *GRAPHS.iter().find(|k| **k == g.as_str()).unwrap();
+        let all: BTreeSet<_> = ix.accessible(s, mode).iter().map(known).collect();
+        for g in GRAPHS {
+            let own = ix.accessible_in_origin(s, mode, g.strip_suffix("/r").unwrap());
+            assert_eq!(
+                own.iter().map(known).collect::<Vec<_>>(),
+                all.get(g).copied().into_iter().collect::<Vec<_>>()
+            );
+        }
+        all
+    }
+
+    #[test]
+    fn accessible_is_allows_minus_denies_for_every_grant() {
+        let grants = grants(&[Mode::Read, Mode::Control]);
+        assert_eq!(grants.len(), 5 * 2 * 3 * 2 * 2 * 2 * 2);
+        let mut visible = 0;
+        for g in &grants {
+            // Beside an allow for everyone, so that a deny shows.
+            let public = Grant {
+                allow: true,
+                agent: PUBLIC,
+                client: None,
+                issuer: None,
+                form: Form::Direct,
+                ..*g
+            };
+            for set in [vec![*g], vec![*g, public]] {
+                let ix = index(&set);
+                for s in sessions() {
+                    for mode in [Mode::Read, Mode::Write, Mode::Append, Mode::Control] {
+                        let got = accessible(&ix, &s, mode);
+                        assert_eq!(got, reference(&set, &s, mode), "{set:?} {s:?} {mode:?}");
+                        visible += got.len();
+                    }
+                }
+                // A session value in the reserved principal encoding holds nothing.
+                for reserved in [
+                    pair_principal(ALICE, APP),
+                    triple_principal(PUBLIC, APP, IDP),
+                ] {
+                    let s = Session {
+                        agent: Some(&reserved),
+                        ..Session::default()
+                    };
+                    assert!(accessible(&ix, &s, g.mode).is_empty());
+                }
+            }
+        }
+        assert!(visible > 0);
+    }
+
+    /// Every pair of grants: the equation again, and with it that adding an allow takes
+    /// nothing away and adding a deny gives nothing.
+    #[test]
+    fn a_second_grant_moves_access_only_its_own_way() {
+        let grants = grants(&[Mode::Read]);
+        let sessions = [
+            Session::default(),
+            Session {
+                agent: Some(ALICE),
+                ..Session::default()
+            },
+            Session {
+                agent: Some(ALICE),
+                client: Some(APP),
+                issuer: Some(IDP),
+                now: None,
+            },
+        ];
+        let read = |set: &[Grant]| {
+            let ix = index(set);
+            sessions.each_ref().map(|s| accessible(&ix, s, Mode::Read))
+        };
+        let alone: Vec<_> = grants.iter().map(|g| read(&[*g])).collect();
+        let (mut gained, mut lost) = (0, 0);
+        for (i, first) in grants.iter().enumerate() {
+            for second in &grants[i..] {
+                let both = [*first, *second];
+                let after = read(&both);
+                for (k, s) in sessions.iter().enumerate() {
+                    assert_eq!(after[k], reference(&both, s, Mode::Read), "{both:?} {s:?}");
+                    let before = &alone[i][k];
+                    if second.allow {
+                        assert!(after[k].is_superset(before), "{both:?} {s:?}");
+                    } else {
+                        assert!(after[k].is_subset(before), "{both:?} {s:?}");
+                    }
+                    gained += usize::from(after[k].len() > before.len());
+                    lost += usize::from(after[k].len() < before.len());
+                }
+            }
+        }
+        assert!(gained > 0 && lost > 0);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    //! sq-sqtk2.1: the part of the index the solver finishes. A-3 itself is
+    //! `set_algebra_exhaustive_tests` above.
+    use super::*;
+
+    /// Complete over which bounds are present: with no clock, only a grant without a window
+    /// is in force. (No bound is read on that path, so their text does not matter.)
+    #[kani::proof]
+    fn a_window_without_a_clock_fails_closed() {
+        let bound = |present: bool| present.then_some("");
+        let (not_before, not_after): (bool, bool) = (kani::any(), kani::any());
+        let admitted = window_admits(bound(not_before), bound(not_after), None);
+        assert!(admitted == (!not_before && !not_after));
+        kani::cover!(admitted);
+        kani::cover!(not_before && not_after);
     }
 }

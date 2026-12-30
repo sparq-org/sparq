@@ -1,5 +1,5 @@
-//! The default-off `aws-kms` key provider: AWS KMS `GenerateDataKey` and
-//! `Decrypt` under an `EncryptionContext` of `{pod, scheme}`, signed with SigV4.
+//! The default-off `aws-kms` key provider: AWS KMS `GenerateDataKey`, `Decrypt`
+//! and, for a move to another key, `ReEncrypt` under an `EncryptionContext` of `{pod, scheme}`, signed with SigV4.
 
 use std::{
     fmt,
@@ -120,6 +120,10 @@ pub struct AwsKmsOptions {
     /// spelling is refused before any KMS call. Prefer the key ARN: pointing an
     /// alias at a new key makes KMS refuse every data key the old one wrapped.
     pub key_id: String,
+    /// The key being replaced, spelled as the stored records name it, or `None`.
+    /// Its records stay readable and [`KeyProvider::rewrap`] moves them to `key_id`;
+    /// it wraps nothing new. KMS re-encrypts within one region only.
+    pub previous_key_id: Option<String>,
     /// Signing region.
     pub region: String,
     /// Service endpoint, defaulting to the regional public KMS endpoint in the
@@ -137,6 +141,7 @@ impl AwsKmsOptions {
         let region = region.into();
         Self {
             key_id: key_id.into(),
+            previous_key_id: None,
             endpoint: format!("https://kms.{}.amazonaws.com", region),
             region,
             timeout: DEFAULT_TIMEOUT,
@@ -166,13 +171,19 @@ impl AwsKmsOptions {
 ///
 /// The encryption context is KMS's additional authenticated data, so a wrapped
 /// key generated for one pod cannot be decrypted under another pod's context.
-/// The configured key id is also sent on `Decrypt`, so KMS refuses a wrapped key
+/// The recorded key id is also sent on `Decrypt`, so KMS refuses a wrapped key
 /// that names a different key even when the caller's identity could decrypt it.
 ///
 /// A wrapped key records `provider_id` `aws-kms`, the configured key id as
 /// `kek_id`, and the `CiphertextBlob` KMS returned as its opaque payload. `unwrap`
-/// refuses another provider id with [`Error::WrongProvider`] and another key id
-/// with [`Error::WrongKek`], both before any request is sent.
+/// refuses another provider id with [`Error::WrongProvider`] and any key id that is
+/// neither the configured nor the previous one with [`Error::WrongKek`], both before
+/// any request is sent.
+///
+/// KMS keeps the earlier material of a rotated key and chooses it by itself, so
+/// `rewrap` only authenticates a record that already names `key_id`. A record under
+/// the previous key goes through `ReEncrypt`, which never shows the data key to this
+/// process, and is returned only once `Decrypt` accepts it under the new key.
 pub struct AwsKmsKeyProvider {
     options: AwsKmsOptions,
     source: AwsCredentialSource,
@@ -270,7 +281,7 @@ impl AwsKmsKeyProvider {
                 body: Zeroizing::default(),
             })
             .await
-            .map_err(|_| Error::CredentialsUnavailable)?;
+            .map_err(|_| Failure::Transient(Error::CredentialsUnavailable))?;
         let json = SecretJson::parse(&response.body);
         if response.status != 200 {
             let code = json.as_ref().ok().and_then(|json| json.text("code"));
@@ -336,6 +347,24 @@ impl AwsKmsKeyProvider {
         key.0.copy_from_slice(&plaintext);
         Ok(key)
     }
+
+    /// The opaque blob of an answer, recorded under the configured key.
+    fn wrapped(&self, json: &SecretJson) -> Result<WrappedKey> {
+        let blob = json
+            .text("CiphertextBlob")
+            .ok_or(Error::ProviderUnavailable)?;
+        let bytes = BASE64
+            .decode(blob)
+            .map_err(|_| Error::ProviderUnavailable)?;
+        if bytes.is_empty() {
+            return Err(Error::MalformedInput);
+        }
+        Ok(WrappedKey {
+            provider_id: PROVIDER_ID.to_owned(),
+            kek_id: self.options.key_id.clone(),
+            bytes,
+        })
+    }
 }
 
 #[async_trait]
@@ -352,37 +381,55 @@ impl KeyProvider for AwsKmsKeyProvider {
         }))
         .map_err(|_| Error::ProviderUnavailable)?;
         let json = self.call("TrentService.GenerateDataKey", payload).await?;
-        let blob = json
-            .text("CiphertextBlob")
-            .ok_or(Error::ProviderUnavailable)?;
-        let bytes = BASE64
-            .decode(blob)
-            .map_err(|_| Error::ProviderUnavailable)?;
-        if bytes.is_empty() {
-            return Err(Error::MalformedInput);
-        }
-        Ok((
-            Self::data_key(&json)?,
-            WrappedKey {
-                provider_id: PROVIDER_ID.to_owned(),
-                kek_id: self.options.key_id.clone(),
-                bytes,
-            },
-        ))
+        let wrapped = self.wrapped(&json)?;
+        Ok((Self::data_key(&json)?, wrapped))
     }
 
-    async fn unwrap(&self, wrapped: &WrappedKey, context: &KeyContext) -> Result<SecretKey> {
+    fn check_kek(&self, wrapped: &WrappedKey) -> Result<()> {
         if wrapped.provider_id != PROVIDER_ID {
             return Err(Error::WrongProvider);
         }
-        if wrapped.kek_id != self.options.key_id {
+        if wrapped.kek_id != self.options.key_id
+            && Some(&wrapped.kek_id) != self.options.previous_key_id.as_ref()
+        {
             return Err(Error::WrongKek);
+        }
+        Ok(())
+    }
+
+    async fn rewrap(&self, wrapped: &WrappedKey, context: &KeyContext) -> Result<WrappedKey> {
+        self.check_kek(wrapped)?;
+        if wrapped.kek_id == self.options.key_id {
+            self.unwrap(wrapped, context).await?;
+            return Ok(wrapped.clone());
         }
         if wrapped.bytes.is_empty() {
             return Err(Error::MalformedInput);
         }
         let payload = serde_json::to_vec(&serde_json::json!({
-            "KeyId": self.options.key_id,
+            "CiphertextBlob": BASE64.encode(&wrapped.bytes),
+            "SourceKeyId": wrapped.kek_id,
+            "SourceEncryptionAlgorithm": "SYMMETRIC_DEFAULT",
+            "SourceEncryptionContext": Self::encryption_context(context),
+            "DestinationKeyId": self.options.key_id,
+            "DestinationEncryptionAlgorithm": "SYMMETRIC_DEFAULT",
+            "DestinationEncryptionContext": Self::encryption_context(context),
+        }))
+        .map_err(|_| Error::ProviderUnavailable)?;
+        let json = self.call("TrentService.ReEncrypt", payload).await?;
+        let moved = self.wrapped(&json)?;
+        // The caller replaces the only record of this key, so it must be readable.
+        self.unwrap(&moved, context).await?;
+        Ok(moved)
+    }
+
+    async fn unwrap(&self, wrapped: &WrappedKey, context: &KeyContext) -> Result<SecretKey> {
+        self.check_kek(wrapped)?;
+        if wrapped.bytes.is_empty() {
+            return Err(Error::MalformedInput);
+        }
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "KeyId": wrapped.kek_id,
             "CiphertextBlob": BASE64.encode(&wrapped.bytes),
             "EncryptionAlgorithm": "SYMMETRIC_DEFAULT",
             "EncryptionContext": Self::encryption_context(context),

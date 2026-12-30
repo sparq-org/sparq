@@ -18,11 +18,7 @@ pub(crate) mod substrate_join;
 // gated behind `substrate-join` (same feature, no new dep).
 #[cfg(feature = "substrate-join")]
 mod owl_delta_adj;
-// sq-6tykl.3 (epic sq-6tykl) — opt-in STRATIFIED DATALOG rules (RDFox-parity
-// track): a small native rule dialect with NOT (negation as failure) + AGGREGATE
-// (COUNT) atoms, a stratification checker, and a non-incremental per-stratum
-// evaluator on the shared substrate join kernels. Behind the `datalog` feature; when
-// off the whole module is cfg'd out (the lean-core posture, like `compiled-rules`).
+// Datalog checks stratification, then lowers each stratum to the shared rules kernel.
 #[cfg(feature = "datalog")]
 pub mod datalog;
 #[cfg(feature = "d-entail")]
@@ -48,9 +44,7 @@ use trace::Trace;
 // variant (reif-dtr only; inference never mints a triple term).
 #[cfg(feature = "quoted-triples")]
 mod reify;
-// sq-rh4gu (epic sq-pbz04) — the opt-in RIF-Core (monotone Horn) rule
-// front-end over the N3 chainer. Behind the `rif-core` feature; when off the whole
-// module is cfg'd out (the lean-core posture, like `dtype` / `explain`).
+// RIF-Core shares the rules kernel and N3 builtin implementations.
 #[cfg(feature = "rif-core")]
 pub mod rif;
 // sq-pbz04.5.3 — OPT-IN RIF/XML importer: parse the W3C RIF-Core

@@ -195,7 +195,10 @@ use an index shortcut. These guards also run repeatedly under the observer.
 The example's additive `--set determinism` option selects these cases; its
 existing main and sweep selections and configuration filters are unchanged.
 
-Pins: RISC Zero SDK/build/server 3.0.6, guest Rust 1.97.0, host repository Rust
+Receipts made with an earlier SDK version do not verify with this one and have to be made
+again. The evidence files in this directory record the SDK version that they were made with.
+
+Pins: RISC Zero SDK and server 3.2.0, `risc0-build` 3.0.8, guest Rust 1.97.0, host repository Rust
 1.97.1. The workspace and guest Cargo lockfiles are checked in. The build uses the local toolchain
 selected by `RISC0_HOME` and requires an explicitly supplied local `r0vm` path.
 It never delegates private inputs to a hosted prover.
@@ -247,7 +250,7 @@ RISC0_BUILD_LOCKED=1 cargo test --locked \
 ```
 
 For the proof command, set `RISC0_HOME` to the installed guest toolchain directory
-and `RISC0_SERVER_PATH` to the real 3.0.6 server. The workflow demonstrates pinned,
+and `RISC0_SERVER_PATH` to the real 3.2.0 server. The workflow demonstrates pinned,
 checksum-verified installation. Library entry points are `prove(witness, r0vm)`
 and `verify(presentation, expected_request, nonce_store)`. The SDK's mock mode is
 disabled, fake receipts are explicitly rejected, and verifier context forbids it.
@@ -287,8 +290,8 @@ check). On a pull request it runs only for zk-specific inputs (`PR_PREFIXES` /
 `bench/zk-bindings`, `sparq-canon`, `sparq-query-protocol`, the vendored
 parser and SDK, three engine test fixtures, toolchain pins and the lane's own
 workflow and scripts). Engine crates and the root `Cargo.toml` / `Cargo.lock`
-do not start it on a pull request; they are checked on every push to `main`
-that touches any evaluator input, and in the merge queue when one is enabled.
+do not start it on a pull request; they are checked on `main` after merges
+that touch any evaluator input, and in the merge queue when one is enabled.
 It can also be run by hand. It exports the accepted executable, actual synthetic receipts
 and source/toolchain/HAL evidence using the [campaign evidence contract](../../skills/zk-query-proofs/references/evaluator-evidence.md). Partial uploads are not success records.
 
@@ -438,6 +441,15 @@ of the credential graphs. The mapping is part of the policy digest.
 authenticated provenance values. It makes no credential status, holder binding or
 wallet-completeness claim. See the
 [native model reference](../../skills/zk-query-proofs/references/authenticated-rdf-model.md).
+
+V5 uses [canonical SELECT results](../../skills/zk-query-proofs/references/authenticated-rdf-model.md#select-results)
+and interprets missing time zones as UTC. Bags keep duplicates, sort by
+projected terms and use the bounded RDFC-1.0 table for blank-node ties that
+the positions of the nodes leave open.
+With `ORDER BY`, rows tied on every key and differing only in blank nodes
+follow the credential's own label order. That order is visible. Numbering
+starts at `_:b0` on first use in the final rows and columns. The exact V3
+guest keeps its original string order and RDFC-1.0 result labels.
 
 zkp-14.5 adds source for a separately pinned V5 guest
 (`methods/guest-authrdf`, methods feature `authenticated-rdf`, off by default).

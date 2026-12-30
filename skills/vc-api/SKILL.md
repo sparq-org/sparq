@@ -86,6 +86,11 @@ the pinned suite's bare SHA-256 digest encoded with `u`. The optional
 the startup cache. The staged credentials-v2 fixture uses the GitHub context's
 exact bytes; the npm copy has identical JSON-LD content but different digest bytes.
 
+The service converts both the expanded credential and the proof configuration
+with `sparq_jsonld::quads::to_quads` before RDFC-1.0 canonicalization. This step
+loads no contexts. JSON numbers follow JSON-LD double rounding, which can affect
+verification of signatures made with a different number representation.
+
 Issuance and verification share a compatibility leniency beyond the JSON-LD 1.1
 context processing algorithm, matching jsonld.js 9.0.0. An inline context-array
 entry containing `@context` is replaced once by that key's object value;

@@ -1,0 +1,13 @@
+# sq-13i — WatDiv (Waterloo SPARQL Diversity) at CI scale; query-SHAPE diversity suite.
+[[benchmark]]
+id          = "watdiv"
+name        = "WatDiv (Waterloo SPARQL Diversity Benchmark) — query-shape diversity"
+category    = "query"
+measures    = "per-query min-of-iters latency (us) across count/materialize/json for the 16 per-commit Basic-Testing queries grouped by join topology — Linear (L1-L5), Star (S1-S7), Snowflake (F2/F3/F5), Complex (C3); stresses join STRUCTURE across a deliberately wide structurality range. Per-commit subset also carries a HARD expected-rows correctness diff (count mode) on the fixed corpus"
+invoke      = "cargo build --release -p sparq-cli && CORPUS=$(bench/watdiv/gen.sh 1) && ./target/release/sparq-cli bench \"$CORPUS\" ntriples bench/watdiv/queries 3 count   # also materialize|json; self-contained runner: bench/watdiv/run.sh; heavy tier: bench/watdiv/queries-heavy; CI runs the subset via scripts/ci-bench.sh -> watdiv_sf<SF>_<query>_<mode>_us"
+source      = "bench/watdiv/{gen.sh,run.sh,queries/*.rq,queries-heavy/*.rq,expected-rows.tsv,files/words.txt,README.md}; scripts/ci-bench.sh (watdiv hook); crates/sparq-cli/src/main.rs (run_query_suite)"
+dataset     = "REAL Waterloo DSG WatDiv v0.6 generator (research-use; fetched + built by gen.sh, sha256-pinned tarball fb8d930b…71d2, built g++ + Boost). Per-commit: SF=1 (~106k distinct N-Triples, deterministic byte-identical output via two seed patches -> seed 1u + a vendored ASCII wordlist). gitignored + regenerable (build-once-cache binary in /tmp/watdiv)"
+quiet_box_sensitive = true  # wall-clock latency trend-only, NOT in scripts/perf-gate.py; the expected-rows diff IS a hard correctness gate (deterministic, load-robust)
+pinning     = "watdiv tarball sha256 (gen.sh TARBALL_SHA256); generator RNG seed 1u (the PIN — query constants + expected-rows.tsv bind to the seed-1 SF=1 corpus); WATDIV_SF (1 per-commit); vendored files/words.txt (counts are wordlist-content-independent); queries are the published WatDiv Basic-Testing templates instantiated with fixed seed-1 constants"
+records_to  = "stdout (TSV); CI emits watdiv_sf<SF>_<query>_<mode>_us (the _sf<SF> scale-factor token keeps per-commit SF=1 + nightly SF=1000 as distinct series for the sq-viby scaling chart) into benchmark-data (dev/bench) via scripts/ci-bench.sh; expected sizes in bench/watdiv/expected-rows.tsv"
+status      = "ok"

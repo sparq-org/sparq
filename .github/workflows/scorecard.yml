@@ -21,16 +21,14 @@
 name: scorecard
 
 on:
-  # Re-score on every push to the default branch (posture can change with config)
-  push:
-    branches: [main]
-  # Weekly cadence so dormant repos still get a fresh score.
+  # Weekly. Most checks read settings and activity outside the tree. Merges do not start it: the
+  # action supports `push` and `schedule`, and calls `workflow_dispatch`, which is what
+  # post-merge.yml starts suites with, experimental.
   schedule:
     - cron: "27 6 * * 1" # Mondays 06:27 UTC
   workflow_dispatch:
 
-# A newer push to main supersedes a queued or running analysis of an older commit.
-# The event is in the key so a scheduled run and a push to main never cancel each other.
+# A newer run supersedes an older one of the same event.
 concurrency:
   group: scorecard-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
@@ -43,9 +41,6 @@ jobs:
   analysis:
     name: Scorecard analysis
     runs-on: ubuntu-latest
-    concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-analysis', github.run_id) }}
-      queue: max
     permissions:
       # Needed for GitHub OIDC token (Scorecard publishes the result to the public
       # OpenSSF dashboard, which backs the badge). No `security-events: write`: we no

@@ -4,18 +4,18 @@
 //
 // SURFACE: the full sparq-jsonld document pipeline —
 //   bytes → Json::parse → expand() → flatten_expanded()
-// PLUS the oxjsonld toRdf leg via sparq-core::Graph::load_str("jsonld"):
+// PLUS the toRdf load leg via sparq-core::Graph::load_str("jsonld"):
 //   bytes → Graph::load_str(text, "jsonld") → quads drained into Graph
 // (sparq-core is already a dependency here; enabling the `jsonld` feature adds
-// the oxjsonld parser on that code path without a new top-level dep.)
+// that code path without a new top-level dep.)
 //
 // The two legs exercise distinct code paths:
 //   * sparq-jsonld leg: the in-house AST parser + Expansion (§5) + Flattening (§7)
 //     + Node Map Generation (§7.2). Deeply nested @context chains, @list nesting,
 //     scoped contexts, @reverse, @included, and @json literals must NOT blow the
 //     stack; every invalid input must produce a JsonLdError, never a panic.
-//   * oxjsonld leg (via sparq-core `jsonld` feature): the Oxigraph JSON-LD-to-RDF
-//     parser that sparq-core dispatches attacker-controlled GSP PUT/POST bodies to
+//   * load leg (via sparq-core `jsonld` feature): the item-by-item expansion and
+//     toRdf conversion into a Graph that sparq-core dispatches attacker-controlled GSP PUT/POST bodies to
 //     when the server is built with JSON-LD support. Also default-on in sparq-py
 //     and sparq-cli. A panic here is a real fail-open in a default-on ingest path.
 //
@@ -24,7 +24,7 @@
 //
 //   data[0]: selector byte
 //     bit 0 = 0  → sparq-jsonld leg only
-//     bit 0 = 1  → BOTH legs (sparq-jsonld first, then oxjsonld via sparq-core)
+//     bit 0 = 1  → BOTH legs (sparq-jsonld first, then the load via sparq-core)
 //   data[1..]: the JSON-LD document payload (UTF-8 best-effort via lossy conv)
 //
 // INVARIANT (fail-closed): on ANY byte sequence the pipeline MUST return a
@@ -52,8 +52,7 @@ fuzz_target!(|data: &[u8]| {
 
     // Best-effort UTF-8 conversion: invalid bytes become the replacement char
     // (U+FFFD) so the parser still sees a &str and explores its deep paths.
-    // The real GSP ingest reads bytes directly (oxjsonld) or via a &str decoded
-    // at the HTTP-body boundary (sparq-jsonld) — both attacker-controlled.
+    // The real GSP ingest reads a &str decoded at the HTTP-body boundary.
     let text = String::from_utf8_lossy(payload);
 
     // --- sparq-jsonld leg: Json::parse → expand → flatten_expanded ---
@@ -76,21 +75,21 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // --- oxjsonld toRdf leg via sparq-core Graph::load_str ---
+    // --- toRdf load leg via sparq-core Graph::load_str ---
     //
     // Only runs when the selector bit is 1, so libFuzzer explores sparq-jsonld-
-    // only inputs on half the corpus and both legs on the other half. The oxjsonld
-    // parser is the SAME parser the server GSP PUT handler calls on production
+    // only inputs on half the corpus and both legs on the other half. The
+    // loader is the SAME one the server GSP PUT handler calls on production
     // traffic when the `jsonld` feature is active; a panic here is a real crash.
     //
     // sparq-core is always a dependency here (parse_rdf_str / graph_open already
-    // use it). The `jsonld` feature on sparq-core wires in oxjsonld; without it
+    // use it). The `jsonld` feature on sparq-core adds the loader; without it
     // Graph::load_str("jsonld") returns Err("unrecognised format") — still a
     // structured error, not a panic, so the invariant holds in both builds.
     if selector & 1 == 1 {
-        // Graph::load_str delegates to oxjsonld::JsonLdParser::new().for_slice()
-        // and folds quads into the default graph. Any parse error → Err(String).
-        // A panic inside oxjsonld is caught by libFuzzer as a crash.
+        // Graph::load_str converts through sparq_jsonld::to_rdf and folds quads
+        // into the default graph. Any parse error → Err(String).
+        // A panic is caught by libFuzzer as a crash.
         let _ = sparq_core::Graph::load_str(&text, "jsonld");
     }
 });

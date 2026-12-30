@@ -2,24 +2,9 @@
 # bead sq-mraf — end-to-end proof of the build-BOUNDARY honesty assertion in
 # site/scripts/build-papers.mjs.
 #
-# WHY: the data-layer runHonestyGate() validates the evidence-record envelope but never reads
-# PROSE (the .typ paper text or the human `note` fields). sq-mraf adds a build-boundary
-# assertion that RE-RUNS the two shared CI honesty gates over the exact paper sources + the
-# evidence file BEFORE any artifact is written, so the factory can never serve an un-scanned
-# or violating paper. Both gates + this boundary consume the SINGLE shared forbidden-phrase
-# list (scripts/honesty-phrases.json) — one source of truth, zero drift.
-#
-# This harness builds a self-contained throwaway "site" mirror (papers.ts + a paper .typ +
-# paper-evidence.json + the real gate scripts + the shared list + the evidence-BINDING verifier
-# and a shrink-only allowlist that tolerates the synthetic fixture record) and drives the REAL
-# build-papers.mjs against it, asserting:
-#   - CLEAN sources                       => the boundary scan PASSES (and the build proceeds;
-#                                            typst may be absent — we only assert the scan, so
-#                                            we stop the build at the placeholder branch).
-#   - a planted '12× faster' in the .typ  => the boundary scan FAILS (non-zero exit) and NO
-#                                            PDF/HTML artifact is written (fail-closed).
-#   - a planted 'verifier is sound' note  => the boundary scan FAILS (privacy half, via the
-#                                            git-tracked evidence file on the gate's surface).
+# Run the real builder with a small Rust source, a live binding and a paper. Check that
+# builds resolve fresh evidence, refuse an ambiguous source even after a successful build,
+# and scan the tracked paper and evidence prose before publishing any artifact.
 #
 # HONEST SCOPE: this pins the COARSE phrase/number boundary only — a subtle semantic overclaim
 # is NOT caught here (Stage-5 human review; skills/academic-paper/SKILL.md).
@@ -35,14 +20,6 @@ SCROLLERS="${ROOT}/site/scripts/scrollable-html.mjs"   # imported by the builder
 PERF_GATE="${ROOT}/scripts/check-no-perf-numbers.py"
 PRIV_GATE="${ROOT}/scripts/check-privacy-claims.sh"
 SHARED="${ROOT}/scripts/honesty-phrases.json"
-# sq-gum8.13: build-papers.mjs now runs the fail-closed evidence-BINDING verifier
-# (scripts/verify-paper-evidence.py) at the build boundary, resolving each canonical record's
-# `binding` against its committed source. The throwaway repo must therefore mirror that too —
-# copy the verifier and seed a shrink-only allowlist that TOLERATES this test's synthetic
-# fixture record (whose `source` is a fake path that cannot resolve in the throwaway repo),
-# exactly as the real repo's allowlist tolerates a real un-migrated record. This keeps BOTH
-# fail-closed gates real: the verifier still runs (it is not disabled), and the honesty-boundary
-# assertions (the actual thing under test) are untouched.
 VERIFIER="${ROOT}/scripts/verify-paper-evidence.py"
 
 for f in "$BUILDER" "$SCROLLERS" "$PERF_GATE" "$PRIV_GATE" "$SHARED" "$VERIFIER"; do
@@ -64,14 +41,14 @@ trap cleanup EXIT
 
 # ---- build a throwaway "site" repo mirroring the real layout build-papers.mjs expects ----
 REPO="${TMP}/repo"
-mkdir -p "${REPO}/scripts" "${REPO}/site/scripts" "${REPO}/site/papers/_lib" \
+mkdir -p "${REPO}/scripts/lib" "${REPO}/site/scripts" "${REPO}/site/papers/_lib" \
          "${REPO}/site/src/data"
 cp "$BUILDER"    "${REPO}/site/scripts/build-papers.mjs"
 cp "$SCROLLERS"  "${REPO}/site/scripts/scrollable-html.mjs"
 cp "$PERF_GATE"  "${REPO}/scripts/check-no-perf-numbers.py"
 cp "$PRIV_GATE"  "${REPO}/scripts/check-privacy-claims.sh"
 cp "$SHARED"     "${REPO}/scripts/honesty-phrases.json"
-# sq-gum8.13: the builder now invokes this verifier at the build boundary.
+cp "${ROOT}/scripts/lib/"{__init__,unsafe_register}.py "${REPO}/scripts/lib/"
 cp "$VERIFIER"   "${REPO}/scripts/verify-paper-evidence.py"
 
 # Minimal papers.ts the builder's regex registry parser understands (slug + source).
@@ -89,6 +66,7 @@ cat > "${REPO}/site/papers/_lib/bench.typ" <<'TYP'
 TYP
 
 write_clean_sources() {
+  echo 'const FLOOR: f64 = 0.9;' > "${REPO}/data.rs"
   cat > "${REPO}/site/papers/demo.typ" <<'TYP'
 #import "_lib/bench.typ": headline, ev, provenance
 = Demo
@@ -96,20 +74,12 @@ The recall floor is #headline("x.foo") over 20000 vectors.
 TYP
   cat > "${REPO}/site/src/data/paper-evidence.json" <<'JSON'
 { "records": { "x.foo": {
-  "value": 0.9, "environment": "canonical", "source": "crates/x/tests/y.rs::z",
+  "environment": "canonical", "source": "data.rs::FLOOR",
+  "binding": { "kind": "rust-anchor", "file": "data.rs", "anchor": "FLOOR" },
   "note": "Asserted recall floor on a 20000-vector synthetic set; machine-independent." } } }
 JSON
-  # sq-gum8.13: the fixture record above is canonical + UNBOUND (no `binding`), and
-  # its `source` is a fake path that does not resolve in this throwaway repo. The build-boundary
-  # evidence-BINDING verifier is fail-closed on exactly that. This record is incidental
-  # scaffolding — the thing under test is the .typ PERF / evidence-note PRIVACY phrase gate, not
-  # the binding. So we tolerate it via the verifier's OWN intended mechanism: seed the shrink-only
-  # allowlist with the key (seed_count matches), exactly as the real repo's allowlist tolerates a
-  # real not-yet-migrated record. This does NOT weaken the verifier (it still runs, resolves, and
-  # would still fail-closed on a drifted/renamed/grown-allowlist record — that behaviour is proven
-  # non-vacuously by `verify-paper-evidence.py --self-test`, a separate CI check).
   cat > "${REPO}/scripts/paper-evidence-binding-allowlist.json" <<'JSON'
-{ "seed_count": 1, "keys": ["x.foo"] }
+{ "seed_count": 0, "keys": [] }
 JSON
 }
 
@@ -117,9 +87,9 @@ JSON
 run_builder() {
   (
     cd "$REPO"
-    git add -A >/dev/null 2>&1
+    git add -- site/papers site/src/data data.rs
     set +e
-    node site/scripts/build-papers.mjs >/dev/null 2>&1
+    node site/scripts/build-papers.mjs > "$TMP/build.log" 2>&1
     echo $?
   )
 }
@@ -133,6 +103,21 @@ write_clean_sources
 code="$(run_builder)"
 expect 0 "clean .typ + clean evidence note => build-boundary scan passes" "$code"
 
+resolved="${REPO}/site/src/generated/paper-evidence.json"
+check_evidence() {
+  node -e 'const value = require(process.argv[1]).records["x.foo"].value;
+           if (value !== Number(process.argv[2])) process.exit(1)' "$resolved" "$1"
+}
+check_evidence 0.9
+echo 'const FLOOR: f64 = 0.8;' > "${REPO}/data.rs"
+code="$(run_builder)"
+expect 0 "a source-only change refreshes the value" "$code"
+check_evidence 0.8
+echo 'const FLOOR: f64 = 0.8;' >> "${REPO}/data.rs"
+code="$(run_builder)"
+expect 1 "ambiguous source fails even with a previous output" "$code"
+grep -q "FLOOR.*ambiguous" "$TMP/build.log"
+
 # ---- 2. planted '12× faster' in the .typ: boundary scan FAILS, NO artifact written ----
 # Clear any artifacts a prior (clean) build wrote, so a leftover does not mask a regression:
 # the boundary scan runs BEFORE the output dirs are (re)created, so a violating build must
@@ -142,7 +127,7 @@ write_clean_sources
 printf '\nOur engine is 12× faster than the baseline.\n' >> "${REPO}/site/papers/demo.typ"
 code="$(run_builder)"
 expect 1 "planted '12× faster' in .typ => build aborts (fail-closed)" "$code"
-if [ -e "${REPO}/site/public/papers/demo.pdf" ] || [ -e "${REPO}/site/src/generated/papers/demo.html" ]; then
+if [ -e "$resolved" ] || [ -e "${REPO}/site/public/papers/demo.pdf" ] || [ -e "${REPO}/site/src/generated/papers/demo.html" ]; then
   fail=$((fail + 1)); note "FAIL  [no artifact written on a violating build] artifact present"
 else
   pass=$((pass + 1)); note "PASS  [no artifact written on a violating build]"
@@ -150,11 +135,7 @@ fi
 
 # ---- 3. planted 'verifier is sound' in an evidence note: boundary scan FAILS ----
 write_clean_sources
-cat > "${REPO}/site/src/data/paper-evidence.json" <<'JSON'
-{ "records": { "x.foo": {
-  "value": 0.9, "environment": "canonical", "source": "crates/x/tests/y.rs::z",
-  "note": "The verifier is sound and the construction is privacy-preserving." } } }
-JSON
+sed -i 's/Asserted recall floor/The verifier is sound/' "${REPO}/site/src/data/paper-evidence.json"
 code="$(run_builder)"
 expect 1 "planted 'verifier is sound' in an evidence note => build aborts" "$code"
 

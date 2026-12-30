@@ -62,9 +62,9 @@ pub(crate) fn empty_graph() -> Graph {
     Graph::from_parts(Dict::new(), Vec::new())
 }
 
-/// The store's named graph called `name`, if it holds one.
-fn find_named<'a>(graph: &'a Graph, name: &NamedNode) -> Option<&'a Graph> {
-    graph.named_graph(&Term::NamedNode(name.clone()))
+/// The store's named graph called `name`, if it holds one the installed view shows.
+fn find_named<'a>(graph: &'a Graph, name: &NamedNode) -> Result<Option<&'a Graph>, String> {
+    crate::exec::view::named_graph(graph, &Term::NamedNode(name.clone()))
 }
 
 /// The ACTIVE dataset of a query that carries a dataset clause: the default
@@ -80,8 +80,8 @@ fn find_named<'a>(graph: &'a Graph, name: &NamedNode) -> Option<&'a Graph> {
 /// indistinguishable from an absent one.
 ///
 /// Only called when the query has a dataset clause; the common no-clause path
-/// never pays for this.
-pub(crate) fn build_active(graph: &Graph, ds: &QueryDataset) -> Graph {
+/// never pays for this. `Err` when a listed graph's store cannot open it.
+pub(crate) fn build_active(graph: &Graph, ds: &QueryDataset) -> Result<Graph, String> {
     let visible = |n: &NamedNode| crate::exec::view::allows(&Term::NamedNode(n.clone()));
     // Named graph identity is preserved; only FROM's RDF merge renames
     // source nodes. Inspect selected named graphs before choosing a disjoint prefix.
@@ -90,7 +90,9 @@ pub(crate) fn build_active(graph: &Graph, ds: &QueryDataset) -> Graph {
         if named.iter().any(|(name, _)| name == n) {
             continue;
         }
-        let triples = find_named(graph, n).filter(|_| visible(n)).map(decode_triples).unwrap_or_default();
+        let triples = find_named(graph, n)?
+            .map(decode_triples)
+            .unwrap_or_default();
         named.push((n.clone(), triples));
     }
     let namespace = merge::namespace(named.iter().map(|(_, triples)| triples));
@@ -100,7 +102,7 @@ pub(crate) fn build_active(graph: &Graph, ds: &QueryDataset) -> Graph {
         if !visible(n) || !seen.insert(n) {
             continue; // view: non-visible ≡ absent
         }
-        if let Some(g) = find_named(graph, n) {
+        if let Some(g) = find_named(graph, n)? {
             // One snapshot per distinct IRI; SPARQL 1.1 §13.2.3 does not
             // prescribe acquisition identity for repeated dataset-clause IRIs.
             let index = seen.len() - 1;
@@ -112,7 +114,7 @@ pub(crate) fn build_active(graph: &Graph, ds: &QueryDataset) -> Graph {
     let mut out = build(&default);
     out.extend_named(named.into_iter().map(|(n, triples)| (Term::NamedNode(n), build(&triples))))
         .expect("fresh in-memory graphs always take in-memory named graphs");
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -138,7 +140,7 @@ mod tests {
     #[test]
     fn from_merges_into_default_and_drops_store_graphs() {
         let g = store();
-        let active = build_active(&g, &ds(&["http://ex/g1", "http://ex/g2"], &[]));
+        let active = build_active(&g, &ds(&["http://ex/g1", "http://ex/g2"], &[])).unwrap();
         assert_eq!(active.len(), 3); // g1 ∪ g2; the store's default graph is gone
         assert!(active.named().is_empty()); // no FROM NAMED -> no named graphs
     }
@@ -146,7 +148,7 @@ mod tests {
     #[test]
     fn from_named_selects_exactly_those_graphs() {
         let g = store();
-        let active = build_active(&g, &ds(&[], &["http://ex/g2"]));
+        let active = build_active(&g, &ds(&[], &["http://ex/g2"])).unwrap();
         assert_eq!(active.len(), 0); // no FROM -> empty default graph
         assert_eq!(active.named().len(), 1);
         assert_eq!(active.named()[0].1.len(), 1);
@@ -155,8 +157,14 @@ mod tests {
     #[test]
     fn absent_graph_is_empty_and_repeats_dedup() {
         let g = store();
-        let active =
-            build_active(&g, &ds(&["http://ex/nope"], &["http://ex/g1", "http://ex/g1", "http://ex/nope"]));
+        let active = build_active(
+            &g,
+            &ds(
+                &["http://ex/nope"],
+                &["http://ex/g1", "http://ex/g1", "http://ex/nope"],
+            ),
+        )
+        .unwrap();
         assert_eq!(active.len(), 0); // FROM of an absent graph contributes nothing
         assert_eq!(active.named().len(), 2); // g1 once, plus the absent one as EMPTY
         assert_eq!(active.named()[0].1.len(), 2);

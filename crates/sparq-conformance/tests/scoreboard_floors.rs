@@ -369,6 +369,9 @@ const SHARED_CRATE_FLOORS: &[&str] = &[
     "OGC GeoSPARQL query-rewrite extension",
     "Solid WAC decision parity",
     "Solid ACP decision parity",
+    "Solid WAC upstream tests",
+    "Solid WAC upstream tests, as ACP",
+    "Solid ACP upstream examples",
     "Solid WAC differential oracle",
     "Solid ACP differential oracle",
     "Solid SPARQL query semantics",
@@ -386,13 +389,16 @@ const SHARED_CRATE_FLOORS: &[&str] = &[
 /// textual-guard floor is bumped, and exactly how `LIB_SOURCED_EXPECTED` pins the six
 /// JSON-LD lanes).
 const SHARED_CRATE_EXPECTED: &[(&str, usize)] = &[
-    ("GeoSPARQL Compliance Benchmark", 143),
+    ("GeoSPARQL Compliance Benchmark", 144),
     ("W3C SHACL core", 98),
     ("W3C SHACL-SPARQL", 5),
     ("OGC GeoSPARQL topology compliance", 197),
     ("OGC GeoSPARQL query-rewrite extension", 48),
     ("Solid WAC decision parity", 13),
     ("Solid ACP decision parity", 13),
+    ("Solid WAC upstream tests", 631),
+    ("Solid WAC upstream tests, as ACP", 607),
+    ("Solid ACP upstream examples", 126),
     // A divergence count, not a rising ratchet: the only acceptable value is 0.
     ("Solid WAC differential oracle", 0),
     ("Solid ACP differential oracle", 0),
@@ -419,7 +425,6 @@ const LIB_SOURCED_FLOORS: &[&str] = &[
     "W3C RDF 1.2 N-Quads syntax",
     "W3C RDF 1.2 N-Quads C14N",
     "W3C JSON-LD 1.1 toRdf",
-    "W3C JSON-LD toRdf-ingest (Graph / oxjsonld)",
     "W3C JSON-LD 1.1 fromRdf",
     "W3C JSON-LD 1.1 compact",
     "W3C JSON-LD 1.1 frame",
@@ -448,8 +453,7 @@ const LIB_SOURCED_EXPECTED: &[(&str, usize)] = &[
     ("W3C RDF 1.2 N-Triples C14N", 41),
     ("W3C RDF 1.2 N-Quads syntax", 31),
     ("W3C RDF 1.2 N-Quads C14N", 41),
-    ("W3C JSON-LD 1.1 toRdf", 454),
-    ("W3C JSON-LD toRdf-ingest (Graph / oxjsonld)", 429),
+    ("W3C JSON-LD 1.1 toRdf", 460),
     // sq-oy1f.28 — raised 51 → 52: the lane flipped from the engine-writer
     // round-trip oracle to the native document-level `sparq_jsonld::from_rdf` (§8.1)
     // oracle (normative expected-doc comparison + scoped round-trip + REAL negative
@@ -545,6 +549,18 @@ fn shared_crate_floors_are_pinned() {
         (
             "Solid ACP decision parity",
             floors::solid::ACP_SCENARIO_FLOOR,
+        ),
+        (
+            "Solid WAC upstream tests",
+            floors::solid::UPSTREAM_WAC_FLOOR,
+        ),
+        (
+            "Solid WAC upstream tests, as ACP",
+            floors::solid::UPSTREAM_WAC_AS_ACP_FLOOR,
+        ),
+        (
+            "Solid ACP upstream examples",
+            floors::solid::UPSTREAM_ACP_FLOOR,
         ),
         (
             "Solid WAC differential oracle",

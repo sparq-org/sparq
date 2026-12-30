@@ -9,7 +9,7 @@
 # `FILE_FLAG_BACKUP_SEMANTICS`. Every other lane that runs these tests is Linux.
 #
 # Not a required check (the only required PR check is ci-fast, docs/branch-protection.md), and
-# POST-MERGE: it runs on pushes to main that touch sparq-core or this file, and on dispatch. A
+# POST-MERGE: it runs on main after merges that touch its inputs (ci/post-merge.toml). A
 # Windows host is one of the slowest runner claims here, and a break on main opens this lane's
 # issue through .github/workflows/nightly-alerts.yml. Dispatch it on a branch before merging a
 # store change.
@@ -19,13 +19,6 @@
 name: windows-store
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "crates/sparq-core/**"
-      - ".github/workflows/windows-store.yml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
   workflow_dispatch:
 
 permissions:
@@ -44,7 +37,7 @@ jobs:
     name: sparq-core store tests (Windows)
     runs-on: windows-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-store-tests', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-5' || format('{0}-store-tests', github.run_id) }}
       queue: max
     timeout-minutes: 45
     steps:

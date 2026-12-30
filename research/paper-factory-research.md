@@ -238,7 +238,7 @@ Co-authorship/supervision likely routes through Oxford (Shadbolt/Zhao).
 | Venue | Fit | Format / bar (verify) | Notes |
 |---|---|---|---|
 | **PETS / PoPETs** | **BEST "real" target (once sound)** | PoPETs is a **journal with 4 rolling deadlines/yr**; privacy focus; artifact badging | Natural privacy venue for ZK/MPC-over-SPARQL; rolling deadlines + privacy scope. <https://petsymposium.org/> |
-| **IEEE S&P (Oakland)** / **USENIX Security** / **ACM CCS** | ASPIRATIONAL (not yet) | top-tier, need soundness proofs + evaluated system | Only once the ZK system is sound. USENIX has strong AE culture (good later). |
+| **IEEE S&P (Oakland)** / **USENIX Security** / **ACM CCS** | ASPIRATIONAL (not yet) | top-tier, requires evidence of soundness and a system evaluation | Requires external review of the ZK system. USENIX has strong AE culture (good later). |
 | **arXiv + workshops** | **BEST FIT NOW** | preprint / WIP tracks | The honest venue for not-yet-sound crypto **today** (see §2.3). |
 
 ### 2.3 Honest WIP track for the crypto work (now-appropriate)

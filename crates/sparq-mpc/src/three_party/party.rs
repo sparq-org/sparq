@@ -81,6 +81,10 @@ pub(crate) struct Heard {
 }
 
 impl Heard {
+    pub(super) fn messages(&self) -> (&[u64], &[u64]) {
+        (self.next.as_slice(), self.previous.as_slice())
+    }
+
     pub(crate) fn next(&mut self, len: usize) -> Vec<u64> {
         self.next.by_ref().take(len).collect()
     }
@@ -229,6 +233,10 @@ impl Party {
         self.comparison = Some((super::plan::words(&hash.finalize()), otherwise));
     }
 
+    pub(super) fn comparison_hash(&self) -> Option<[u64; 4]> {
+        self.comparison.map(|(hash, _)| hash)
+    }
+
     pub(crate) fn roles(&self, ranges: [Range<usize>; 3]) -> Roles {
         let [dealer, second, first] = [0, 1, 2].map(|k| ranges[(self.id + k) % 3].clone());
         Roles {
@@ -300,6 +308,10 @@ pub(crate) fn finish_open(summand: Vec<u64>, heard: &mut Heard) -> Vec<u64> {
 }
 
 pub(crate) fn random_seed() -> Result<[u64; 4], MpcError> {
+    #[cfg(test)]
+    if let Some(seed) = super::tests::fixed_seed() {
+        return Ok(seed);
+    }
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes)
         .map_err(|e| MpcError::Protocol(format!("no randomness from the system: {e}")))?;

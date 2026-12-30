@@ -102,7 +102,7 @@ fn envelope_binds(method: &dyn ProofMethod) -> (Request, AnswerPresentation, Wal
         verify(method, &req, &bytes, &elsewhere),
         Err(Rejection::Audience)
     );
-    let late = || req.valid_until;
+    let late = || req.valid_until + 1;
     let early = || req.valid_from - 1;
     for clock in [&late as &dyn Fn() -> u64, &early] {
         let outside = Verifier {
@@ -196,7 +196,7 @@ fn nitro_attestation_is_bound_to_the_request_envelope() {
     let (method, module) = nitro();
     assert_eq!(
         method.declaration().iri,
-        "urn:sparq:vcq:method:tee-attestation:v1"
+        "urn:sparq:vcq:method:tee-attestation:v2"
     );
     assert_eq!(method.declaration().verification_key, PCR0.to_vec());
     attestation_binds_the_request_digest(&method, &mut |user_data, nonce| {
@@ -298,11 +298,45 @@ fn tee_evidence_older_than_max_age_is_refused() {
 }
 
 #[test]
+fn relation_adapters_read_the_credential_and_issuer_graphs() {
+    let (nitro, _) = nitro();
+    let space = confidential_space();
+    let methods: [&dyn ProofMethod; 3] = [&nitro, &space, &DisclosedReevaluation];
+    let (wallet, keys) = bank();
+    for method in methods {
+        for (issuer, expected) in [(ISSUER, true), ("https://other.example/", false)] {
+            let query = format!(
+                "PREFIX vcq: <https://w3id.org/sparq/vcq#> ASK {{ GRAPH ?g {{ ?s ?p ?o }} \
+                 GRAPH vcq:verifiedIssuers {{ ?g vcq:verifiedIssuer <{issuer}> }} }}"
+            );
+            let req = request(&query, &keys, &[method]);
+            let p = prove(method, &req, &wallet, &options()).unwrap();
+            let p = verify(method, &req, &p.encode(), &verifier(&Store::default())).unwrap();
+            assert_eq!(
+                p.result,
+                Answer::Ask(expected),
+                "{}",
+                method.declaration().iri
+            );
+        }
+        // Graph names are blank nodes, which the relation keeps out of EXISTS.
+        let query = "ASK { GRAPH ?g { ?s ?p ?o } FILTER NOT EXISTS { ?s <urn:absent> ?z } }";
+        let req = request(query, &keys, &[method]);
+        assert_eq!(
+            prove(method, &req, &wallet, &options()),
+            Err(Rejection::UnsupportedQuery),
+            "{}",
+            method.declaration().iri
+        );
+    }
+}
+
+#[test]
 fn disclosed_reevaluation_is_bound_to_the_request_envelope() {
     let method = DisclosedReevaluation;
     assert_eq!(
         method.declaration().iri,
-        "urn:sparq:vcq:method:disclosed-reevaluation:v1"
+        "urn:sparq:vcq:method:disclosed-reevaluation:v2"
     );
     let (first, p, _) = envelope_binds(&method);
     // The evidence is the credentials, which answer any request: a second
@@ -328,4 +362,81 @@ fn disclosed_reevaluation_is_bound_to_the_request_envelope() {
         verify(&method, &third, &changed.encode(), &verifier(&store)),
         Err(Rejection::Commitment)
     );
+}
+
+#[test]
+fn credential_methods_agree_on_the_complete_select_table() {
+    let key = sparq_vc::SigningKey::generate();
+    let keys = [IssuerKey {
+        issuer: ISSUER.into(),
+        verification_method: "urn:key".into(),
+        key: Key::Ed25519(key.verifying_key().to_bytes()),
+    }];
+    let claims = r#"<urn:account> <urn:q> _:one .
+<urn:account> <urn:p> _:one .
+<urn:account> <urn:p> <urn:z> .
+<urn:account> <urn:p> "a"@EN .
+<urn:account> <urn:p> "a" .
+<urn:account> <urn:p> "10"^^<http://www.w3.org/2001/XMLSchema#integer> .
+"#;
+    let doc = format!("{DOCUMENT}{claims}");
+    let triples = oxttl::NTriplesParser::new()
+        .for_slice(doc.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let wallet = Wallet {
+        ed25519: vec![sign_ed25519(&triples, "urn:key", &key).unwrap()],
+        ..Default::default()
+    };
+    let query = r#"PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+        SELECT ?v ?other ?g {
+            GRAPH ?g { { ?s <urn:p> ?v } UNION { ?s <urn:q> ?other } }
+            FILTER ("2025-01-01"^^xsd:date = "2025-01-01Z"^^xsd:date)
+        }"#;
+    let tee = nitro().0;
+    let vm = ZkVm::development();
+    let methods: [&dyn ProofMethod; 4] = [&FullDisclosure, &DisclosedReevaluation, &tee, &vm];
+    let mut req = request(query, &keys, &methods);
+    req.max_result_size = 6;
+    let cell = |s: &str| Some(s.to_owned());
+    let expected = Answer::Select {
+        variables: vec!["v".into(), "other".into(), "g".into()],
+        rows: vec![
+            vec![None, cell("_:b0"), cell("_:b1")],
+            vec![cell("_:b0"), None, cell("_:b1")],
+            vec![cell("<urn:z>"), None, cell("_:b1")],
+            vec![
+                cell("\"10\"^^<http://www.w3.org/2001/XMLSchema#integer>"),
+                None,
+                cell("_:b1"),
+            ],
+            vec![cell("\"a\""), None, cell("_:b1")],
+            vec![cell("\"a\"@en"), None, cell("_:b1")],
+        ],
+    };
+    for method in methods {
+        let name = method.declaration().iri;
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        assert_eq!(p.result, expected, "{name}");
+        let store = Store::default();
+        // The envelope rejects both edits before checking evidence or using the challenge.
+        for change_order in [true, false] {
+            let mut wrong = p.clone();
+            let Answer::Select { rows, .. } = &mut wrong.result else {
+                unreachable!()
+            };
+            if change_order {
+                rows.swap(2, 3);
+            } else {
+                rows[0][1] = cell("_:b7");
+            }
+            assert_eq!(
+                verify(method, &req, &wrong.encode(), &verifier(&store)),
+                Err(Rejection::ResultForm),
+                "{name}"
+            );
+        }
+        let accepted = verify(method, &req, &p.encode(), &verifier(&store)).unwrap();
+        assert_eq!(accepted.result, expected, "{name}");
+    }
 }

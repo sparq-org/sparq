@@ -1,6 +1,6 @@
 ---
 name: ast-grep
-description: Understand code STRUCTURE without reading whole files — outline a large file to its signatures, structural-grep every impl of a trait, and find call sites — using ast-grep (tree-sitter structural matching) and the editor outline/LSP, and knowing WHEN to reach for ast-grep vs Grep vs LSP vs a full Read. Use on the 37-crate / ~568-file Rust workspace when a question is about code SHAPE (impls / call patterns / signatures / codemods) rather than an exact string. MANDATORY: install + verify ast-grep first, and never invoke it as `sg` (the `sg` name collides with `newgrp` on this box).
+description: Understand code STRUCTURE without reading whole files — outline a large file to its signatures, structural-grep every impl of a trait, and find call sites — using ast-grep (tree-sitter structural matching) and the editor outline/LSP, and knowing WHEN to reach for ast-grep vs Grep vs LSP vs a full Read. Use on the Rust workspace when a question is about code SHAPE (impls / call patterns / signatures / codemods) rather than an exact string. MANDATORY: install + verify ast-grep first, and never invoke it as `sg` (the `sg` name collides with `newgrp` on this box).
 ---
 
 # ast-grep + outline: read STRUCTURE, not whole files
@@ -10,7 +10,7 @@ Internal agent skill. Design basis:
 the shared A/B protocol in `research/dogfooding-sparq-knowledge-graph.md` §5.
 
 The single load-bearing idea: a "where / how is X done" question over a big file
-or a 37-crate workspace usually does **not** need the file's bytes — it needs the
+or a multi-crate workspace usually does **not** need the file's bytes — it needs the
 file's **skeleton** (signatures) or a **structural** match (all impls of a trait,
 all call sites of a function). Reading the whole file to answer it spends tokens
 proportional to the *file*, not the *answer*. ast-grep gives you the answer-sized

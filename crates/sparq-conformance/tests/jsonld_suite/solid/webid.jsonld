@@ -1,0 +1,12 @@
+{
+  "@context": {
+    "@base": "https://id.example/profile/card",
+    "@vocab": "http://xmlns.com/foaf/0.1/",
+    "name": {"@container": "@language"},
+    "pim": "http://www.w3.org/ns/pim/space#"
+  },
+  "@id": "#me", "@type": "Person",
+  "name": {"en": "Alice", "fr": ["Alice", "Alix"]},
+  "pim:storage": {"@id": "../../"},
+  "@reverse": {"primaryTopic": {"@id": ""}}
+}

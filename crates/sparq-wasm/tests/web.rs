@@ -935,6 +935,33 @@ shapeClass ex:Person {
         // An unterminated shape block is a parse error.
         let bad = store.parse_shacl_compact("shape <#S> {\n", None);
         assert!(bad.is_err(), "a malformed SCS document must return Err, not panic");
+
+        let message = |text: &str, base: Option<&str>| {
+            let result = store.parse_shacl_compact(text, base.map(str::to_string));
+            let error = wasm_bindgen::JsValue::from(result.err().expect("must throw"));
+            String::from(js_sys::Error::from(error).message())
+        };
+        let syntax = message("shape <#S> {\n\n<p> [1..] .\n}\n", None);
+        assert!(syntax.contains("line 3"), "{syntax}");
+        let base = message("shape <#S> {\n}\n", Some("not an IRI"));
+        assert!(base.contains("invalid base IRI <not an IRI>"), "{base}");
+    }
+
+    /// The stack of the wasm build is smaller than the native one: documents at the bound
+    /// of `sparq_shaclc::MAX_NESTING` parse, and far deeper ones are errors, not traps.
+    #[wasm_bindgen_test]
+    fn deeply_nested_scs_does_not_trap() {
+        let store = Store::load("", "turtle").unwrap();
+        let bodies = |n: usize| format!("shape <s> {}{}", "{ <p> ".repeat(n), ". }".repeat(n));
+        let paths = |n: usize| {
+            format!("shape <s> {{ {}<p>{} . }}", "^(".repeat(n - 1), ")".repeat(n - 1))
+        };
+        for doc in [bodies(64), paths(64)] {
+            assert!(store.parse_shacl_compact(&doc, None).is_ok());
+        }
+        for doc in [bodies(100_000), paths(100_000)] {
+            assert!(store.parse_shacl_compact(&doc, None).is_err());
+        }
     }
 }
 
@@ -1100,15 +1127,7 @@ mod bytes_ingest {
     }
 }
 
-// ---- sq-q4apb (#2644): the opt-in hosted-web forms bridge, in real wasm ----
-//
-// Drives the REAL exported `Store::deriveForm(data, shapes, focus, format, optionsJson)`
-// in a genuine wasm32 runtime — the surface `gui/app`'s `forms-bridge.ts` feature-detects
-// on the hosted `/app` bundle. The load-bearing assertion is the SAME one the native
-// `src/forms.rs` tests make, but through the wasm binding: the returned string must be
-// byte-identical to serialising `sparq_forms::derive_form`'s `FormDescription` directly,
-// so the bridge is provably a pass-through and never a reconstruction. Also covers the
-// `JsError` Err arm, which the native tests cannot reach (`JsError::new` panics off-wasm).
+// Check the stateless binding against native derivation and exercise JavaScript errors.
 #[cfg(feature = "forms")]
 mod forms {
     use super::*;
@@ -1234,10 +1253,7 @@ mod forms {
         assert_eq!(parsed["groups"][0]["fields"][0]["label"], "Name");
     }
 
-    /// Malformed inputs surface as the `JsError` Err arm across the boundary — the
-    /// `try { … } catch` surface `forms-bridge.ts` relies on — never a trap, and never a
-    /// silently-defaulted derivation. (This arm constructs `JsError`, so only wasm can
-    /// exercise it.)
+    /// Malformed options throw a JavaScript error before derivation.
     #[wasm_bindgen_test]
     fn derive_form_malformed_inputs_are_err_not_trap() {
         let store = Store::load("", "turtle").unwrap();
@@ -1245,6 +1261,17 @@ mod forms {
             store.derive_form(data, shapes, focus, "turtle", options)
         };
         let alice = "http://example.org/alice";
+        let error: wasm_bindgen::JsValue =
+            derive(FORM_DATA, FORM_SHAPES, alice, r#"{"validate":true}"#)
+                .unwrap_err()
+                .into();
+        assert!(format!("{error:?}").contains("FormWorkspace"));
+        for json in [r#"{"validate":1}"#, r#"{"blank_nodes":false}"#, "null"] {
+            assert!(
+                derive(FORM_DATA, FORM_SHAPES, alice, json).is_err(),
+                "{json}"
+            );
+        }
         assert!(
             derive(FORM_DATA, FORM_SHAPES, alice, "not json").is_err(),
             "unparseable options document"
@@ -1317,6 +1344,17 @@ mod jsonld_contexts {
             out.push(&pair);
         }
         out
+    }
+
+    #[wasm_bindgen_test]
+    fn dataset_with_contexts_keeps_named_graphs() {
+        let doc = r#"{"@context":"https://www.w3.org/2018/credentials/v1","id":"urn:g",
+                      "@graph":[{"id":"urn:pass","type":"VerifiableCredential"}]}"#;
+        let store =
+            Store::load_dataset_with_contexts(doc, pairs(&[(VC_CONTEXT_URL, VC_CONTEXT)])).unwrap();
+        assert!(store.ask("ASK { GRAPH <urn:g> { <urn:pass> a ?t } }").unwrap());
+        assert!(!store.ask("ASK { <urn:pass> a ?t }").unwrap());
+        assert!(Store::load_dataset_with_contexts(doc, js_sys::Array::new()).is_err());
     }
 
     /// The bead's motivating case, end to end in wasm: a credential naming its `@context`

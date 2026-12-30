@@ -2,9 +2,9 @@
 
 === From Appendix B (Implementation status)
 
-The table lists the local entry points at sparq revision `8a2cd2a91`, which has not merged, for the five methods in Table 2 of the
-#link("../zksparql-zkrdf-method/#sec-zkrdf-config")[specification]. The main branch has ASK v1, ASK v3 and ordered matches since
-`73fa7e891`, typed matches since `ef5fde405`, and no compact matches.
+The table lists the local entry points at sparq revision `ad50012f4` for the five methods in Table 2 of the
+#link("../zksparql-zkrdf-method/#sec-zkrdf-config")[specification]. ASK v1, ASK v3 and ordered matches exist since
+`73fa7e891`, typed matches since `ef5fde405` and compact matches since `ad50012f4`.
 
 #table(
   columns: (1.3fr, 3.6fr),

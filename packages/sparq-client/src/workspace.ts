@@ -133,6 +133,9 @@ export interface WorkspaceEditorState {
  * for a freshly-created empty workspace.
  */
 export interface Workspace {
+  /** Opens Credentials on entry. Ordinary workspaces omit it. */
+  type?: "credentials";
+  [unknownType]?: string;
   /** Stable opaque id (also the storage key / filename stem). */
   id: string;
   /** User-facing name. */
@@ -187,11 +190,19 @@ export interface Workspace {
   schema: number;
 }
 
+// Object spreads retain the opaque value without exposing a newer type as a known one.
+const unknownType = Symbol("workspace type");
+
+function serializeWorkspace(ws: Workspace): string {
+  return JSON.stringify({ ...ws, type: ws.type ?? ws[unknownType] });
+}
+
 /** The on-disk schema version. Bump + migrate (or drop) on a breaking shape change. */
 export const WORKSPACE_SCHEMA = 1;
 
 /** A workspace stripped to its identity, for a lightweight switcher list. */
 export interface WorkspaceSummary {
+  type?: Workspace["type"];
   id: string;
   name: string;
   updatedAt: number;
@@ -205,6 +216,7 @@ export function workspaceSummary(ws: Workspace): WorkspaceSummary {
   const snap = ws.dataSnapshot?.trim() ?? "";
   return {
     id: ws.id,
+    ...(ws.type === "credentials" ? { type: ws.type } : {}),
     name: ws.name,
     updatedAt: ws.updatedAt,
     approxTriples: snap === "" ? 0 : snap.split("\n").length,
@@ -213,10 +225,11 @@ export function workspaceSummary(ws: Workspace): WorkspaceSummary {
 }
 
 /** Create a new, empty workspace with a fresh id and the given starting editor text. */
-export function newWorkspace(name: string, query: string): Workspace {
+export function newWorkspace(name: string, query: string, type?: Workspace["type"]): Workspace {
   const now = Date.now();
   return {
     id: workspaceId(),
+    ...(type ? { type } : {}),
     name,
     createdAt: now,
     updatedAt: now,
@@ -261,6 +274,8 @@ export function parseWorkspace(value: unknown): Workspace | null {
     : [];
   return {
     id: v.id,
+    ...(v.type === "credentials" ? { type: v.type } :
+      typeof v.type === "string" ? { [unknownType]: v.type } : {}),
     name: v.name,
     createdAt: typeof v.createdAt === "number" ? v.createdAt : Date.now(),
     updatedAt: typeof v.updatedAt === "number" ? v.updatedAt : Date.now(),
@@ -448,7 +463,7 @@ export class WebWorkspaceStore implements WorkspaceStore {
 
   async save(ws: Workspace): Promise<void> {
     const record: Workspace = { ...ws, updatedAt: Date.now(), schema: WORKSPACE_SCHEMA };
-    this.kv.setItem(WEB_PREFIX + ws.id, JSON.stringify(record));
+    this.kv.setItem(WEB_PREFIX + ws.id, serializeWorkspace(record));
     const ids = this.ids();
     if (!ids.includes(ws.id)) this.writeIds([...ids, ws.id]);
   }
@@ -607,7 +622,7 @@ export class TauriWorkspaceStore implements WorkspaceStore {
   async save(ws: Workspace): Promise<void> {
     await this.ensureDir();
     const record: Workspace = { ...ws, updatedAt: Date.now(), schema: WORKSPACE_SCHEMA };
-    await this.fs.writeTextFile(this.path(ws.id), JSON.stringify(record), this.opts);
+    await this.fs.writeTextFile(this.path(ws.id), serializeWorkspace(record), this.opts);
     await this.mutateIds((ids) => (ids.includes(ws.id) ? null : [...ids, ws.id]));
   }
 

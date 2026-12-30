@@ -868,7 +868,7 @@ fn build_churn_steps(no: u32, np: u32, intents: &[IntentRow]) -> Vec<ChurnStep> 
     ];
 
     // N-Quads delta for the WAC grant.
-    let auth_id = format!("{project}#churn-wac-auth");
+    let auth_id = format!("{project}.acl#churn-wac-auth");
     let acl = "http://www.w3.org/ns/auth/acl#";
     let delta_add = vec![
         format!("<{auth_id}> <{acl}type> <{acl}Authorization> ."),

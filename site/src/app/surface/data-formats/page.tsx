@@ -37,7 +37,7 @@ export default function DataFormatsSurfacePage() {
         },
         {
           title: "JSON-LD 1.1",
-          body: "JSON for linked data — parsed via the opt-in jsonld feature (oxjsonld), which the site bundle enables.",
+          body: "JSON for linked data — parsed via the opt-in jsonld feature, which the site bundle enables.",
         },
         {
           title: "Compressed & streaming ingest",

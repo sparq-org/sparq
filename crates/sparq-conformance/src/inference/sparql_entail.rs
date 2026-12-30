@@ -921,6 +921,9 @@ fn ql_graduation_one(entry: &TestEntry) -> QlGraduationVerdict {
     // entry point runs). A rejection is classified into the taxonomy.
     let cq = match sparq_reason_ql::as_conjunctive_query(&query) {
         Ok(cq) => cq,
+        Err(e @ sparq_reason_ql::CqError::TooLarge) => {
+            return Held(QlHoldReason::Inconclusive(e.to_string()))
+        }
         Err(sparq_reason_ql::CqError::OutOfScope(reason)) => {
             return Held(classify_gate_rejection(&query, &reason));
         }
@@ -998,6 +1001,9 @@ fn ql_graduation_one(entry: &TestEntry) -> QlGraduationVerdict {
         // never a guessed answer.
         Ok(Ok(Err(sparq_reason_ql::CqError::OutOfScope(reason)))) => {
             return Held(classify_rewrite_abstain(&reason));
+        }
+        Ok(Ok(Err(e @ sparq_reason_ql::CqError::TooLarge))) => {
+            return Held(QlHoldReason::Inconclusive(e.to_string()))
         }
         Ok(Err(_)) => return Held(QlHoldReason::Inconclusive("rewriter panicked".into())),
         Err(_) => return Held(QlHoldReason::Inconclusive("rewriter timeout (20s)".into())),
@@ -2025,7 +2031,7 @@ mod ql_tests {
                 Err(sparq_reason_ql::CqError::OutOfScope(reason)) => {
                     classify_gate_rejection(&query, &reason)
                 }
-                Ok(_) => panic!("expected a gate rejection for: {}", q),
+                _ => panic!("expected a gate rejection for: {}", q),
             }
         };
         // B1 broadening shape → pending-gate. A UNION at the top level is a UCQ —

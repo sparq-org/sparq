@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use p384::ecdsa::SigningKey;
-use rand_core::OsRng;
+use p384::elliptic_curve::Generate;
 use sparq_proved_evaluator_model::DatasetAuthority;
 use sparq_proved_evaluator_model::authenticated_rdf::{self as auth, Request};
 use sparq_proved_evaluator_model::v3::CanonicalResult;
@@ -99,7 +99,7 @@ fn statement_digest_uses_the_journal_tag_of_the_method_specification() {
     assert_eq!(sparq_vcq_tee::statement_digest(&statement), expected);
     assert_eq!(
         sparq_vcq_tee::METHOD_ID,
-        "urn:sparq:vcq:method:tee-attestation:v1"
+        "urn:sparq:vcq:method:tee-attestation:v2"
     );
 }
 
@@ -241,12 +241,12 @@ fn rejections() {
     );
 
     // Version, platform and signature mode.
-    let v2 = TeeProof {
-        version: 2,
+    let previous = TeeProof {
+        version: sparq_vcq_tee::METHOD_VERSION - 1,
         ..proof.clone()
     };
     assert_eq!(
-        reject(&statement, &v2, &policy, now),
+        reject(&statement, &previous, &policy, now),
         "unsupported TEE proof version"
     );
     let sev = TeeProof {
@@ -267,6 +267,67 @@ fn rejections() {
             .0,
         "TEE attestation supports the hidden signature mode only"
     );
+}
+
+#[test]
+fn each_cbor_item_is_read_exactly_and_headers_name_only_the_algorithm() {
+    use ciborium::Value;
+    let mut nitro = TestNitro::new();
+    let policy = nitro.policy();
+    let request = fixtures::request(query("Q2"), DatasetAuthority::HolderDeclared, NONCE);
+    let (statement, proof) = present(&mut nitro, &request, 1);
+    let now = now_ms();
+    let check = |attestation: Vec<u8>| {
+        let proof = TeeProof {
+            attestation,
+            ..proof.clone()
+        };
+        verify(&request, &statement, &proof, &policy, now).map_err(|e| e.0)
+    };
+    let digest = sparq_vcq_tee::statement_digest(&statement);
+    let payload = encode(&nitro.payload(&digest, &NONCE));
+    let int = |n: i64| Value::Integer(n.into());
+    let header = |entries: &[(i64, i64)]| {
+        encode(&Value::Map(
+            entries.iter().map(|&(k, v)| (int(k), int(v))).collect(),
+        ))
+    };
+    let es384 = header(&[(1, -35)]);
+    let with_tail = |bytes: &[u8]| [bytes, &[0xf6]].concat();
+    let document = nitro.sign_parts(es384.clone(), vec![], payload.clone());
+
+    assert_eq!(check(document.clone()), Ok(statement.clone()));
+    // The tag 18 is optional: `d2` is its one-byte encoding.
+    assert_eq!(document[0], 0xd2);
+    assert_eq!(check(document[1..].to_vec()), Ok(statement.clone()));
+
+    let trailing = "attestation has bytes after a CBOR item";
+    assert_eq!(check(with_tail(&document)), Err(trailing));
+    assert_eq!(
+        check(nitro.sign_parts(with_tail(&es384), vec![], payload.clone())),
+        Err(trailing)
+    );
+    assert_eq!(
+        check(nitro.sign_parts(es384.clone(), vec![], with_tail(&payload))),
+        Err(trailing)
+    );
+    assert_eq!(
+        check(nitro.sign_parts(es384, vec![(int(4), int(0))], payload.clone())),
+        Err("attestation has an unprotected header")
+    );
+    for entries in [
+        &[][..],
+        &[(1, -35), (4, 0)],
+        &[(4, 0), (1, -35)],
+        &[(1, -35), (1, -35)],
+        &[(3, -35)],
+    ] {
+        assert_eq!(
+            check(nitro.sign_parts(header(entries), vec![], payload.clone())),
+            Err("attestation protected header is not the algorithm"),
+            "{entries:?}"
+        );
+    }
 }
 
 #[test]
@@ -344,10 +405,10 @@ fn chain_rejection(nitro: &mut TestNitro, now: u64) -> &'static str {
 
 #[test]
 fn certificate_path_constraints() {
-    let root_key = SigningKey::random(&mut OsRng);
-    let mid_key = SigningKey::random(&mut OsRng);
-    let extra_key = SigningKey::random(&mut OsRng);
-    let leaf_key = SigningKey::random(&mut OsRng);
+    let root_key = SigningKey::generate();
+    let mid_key = SigningKey::generate();
+    let extra_key = SigningKey::generate();
+    let leaf_key = SigningKey::generate();
     let root = cert(Profile::Root, "CN=test-root", &root_key, &root_key);
     // Ahead of the certificates built below, whose notBefore is truncated to
     // the whole second they are built in.
@@ -545,4 +606,56 @@ fn certificate_path_constraints() {
     let request = fixtures::request(query("Q1"), DatasetAuthority::HolderDeclared, NONCE);
     let (statement, proof) = present(&mut nitro, &request, 1);
     assert!(verify(&request, &statement, &proof, &policy, now).is_ok());
+}
+
+#[test]
+fn p384_certificate_and_cose_bytes() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use p384::pkcs8::{DecodePrivateKey, EncodePrivateKey};
+
+    let der = STANDARD
+        .decode(concat!(
+            "MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDAHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH",
+            "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwehZANiAASwG/xKLX/iCV5mJ8xcr5q9FT1bVR/n9tphXanRv9EB",
+            "6NGR6FkCwKNOqjoW5maIC3MFn2WMTWpuV8CVnegBCbD6a1a9Y9HVcBqT0VMi8iZ6FVJmQcYM0HyRKm31",
+            "iqmT2Js=",
+        ))
+        .unwrap();
+    let key = SigningKey::from_pkcs8_der(&der).unwrap();
+    assert_eq!(&key.to_bytes()[..], &[7; 48]);
+    assert_eq!(key.to_pkcs8_der().unwrap().as_bytes(), der);
+    assert!(SigningKey::from_pkcs8_der(&der[1..]).is_err());
+    let mut wrong_point = der;
+    *wrong_point.last_mut().unwrap() ^= 1;
+    assert!(SigningKey::from_pkcs8_der(&wrong_point).is_err());
+
+    let root = cert_with(
+        Profile::Root,
+        "CN=bytes",
+        &key,
+        &key,
+        window(1_700_000_000_000, 3600),
+        |_| {},
+    );
+    assert_eq!(
+        STANDARD.encode(&root),
+        concat!(
+            "MIIBjjCCARSgAwIBAgIBATAKBggqhkjOPQQDAzAQMQ4wDAYDVQQDDAVieXRlczAeFw0yMzExMTQyMjEz",
+            "MjBaFw0yMzExMTQyMzEzMjBaMBAxDjAMBgNVBAMMBWJ5dGVzMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE",
+            "sBv8Si1/4gleZifMXK+avRU9W1Uf5/baYV2p0b/RAejRkehZAsCjTqo6FuZmiAtzBZ9ljE1qblfAlZ3o",
+            "AQmw+mtWvWPR1XAak9FTIvImehVSZkHGDNB8kSpt9Yqpk9ibo0IwQDAdBgNVHQ4EFgQU/VDXXc6AYmtP",
+            "2/GfQ1Jrh82KK14wDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwMDaAAw",
+            "ZQIxAIrSvJdbQi0DO4GPVhRltwdlMb5fM4zqNbgzV+SwjPbZ9TgL9tjd/iwICz6t0BfUTAIwbLy7Bt5S",
+            "IXFOIBR9JQI4/O/Em+b4XWVIZ9s7eeAasXBLFwa9iCw5g3PYigzpNDEW",
+        )
+    );
+    let nitro = TestNitro::with_chain(root, vec![], vec![], key);
+    let cose = nitro.sign_parts(vec![0xa1, 1, 0x38, 34], vec![], b"payload".to_vec());
+    assert_eq!(
+        STANDARD.encode(cose),
+        concat!(
+            "0oREoQE4IqBHcGF5bG9hZFhg92IrsgGN7f+QM9bqbTeiVoa2ZX+sh70rNQjaSKLCncV+skDPKUopt440",
+            "iLkvNYoIMO47T70Fmh/6C5RPog9uFLERlG+8J6tJHEyE3AbX5ePleP+GuDbQRjAwxul+gvhW",
+        )
+    );
 }

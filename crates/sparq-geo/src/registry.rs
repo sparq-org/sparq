@@ -924,7 +924,7 @@ mod tests {
         let inter = reg.get(&format!("{GEOF_NS}intersection")).unwrap();
         let Term::Literal(l) = inter(&[a.clone(), b.clone()]).unwrap() else { panic!("literal") };
         assert_eq!(l.datatype().as_str(), WKT_LITERAL);
-        assert!(l.value().contains("MULTIPOLYGON"), "got {}", l.value());
+        assert!(l.value().starts_with("POLYGON("), "got {}", l.value());
         // Line/point operands are now supported (sq-gn3): a point inside the
         // polygon survives; a point outside clips to an empty MULTIPOINT.
         let Term::Literal(inside) = inter(&[wkt("POINT(2 2)"), b.clone()]).unwrap() else {

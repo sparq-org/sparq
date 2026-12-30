@@ -115,14 +115,14 @@ impl Stream {
     }
 
     /// A generator for chunk `chunk` of draw number `draw`. No two draws share output.
-    fn at(&self, draw: u32, chunk: usize) -> ChaCha20Rng {
+    pub(super) fn at(&self, draw: u32, chunk: usize) -> ChaCha20Rng {
         let chunk = u32::try_from(chunk).expect("a draw has fewer than 2^32 chunks");
         let mut rng = ChaCha20Rng::from_seed(self.seed);
         rng.set_stream(u64::from(draw) << 32 | u64::from(chunk));
         rng
     }
 
-    fn advance(&mut self) -> u32 {
+    pub(super) fn advance(&mut self) -> u32 {
         let draw = self.next;
         self.next = draw
             .checked_add(1)

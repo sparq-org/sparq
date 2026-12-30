@@ -33,7 +33,7 @@ lane (`ci.yml`, `supply-chain.yml`, …) runs post-merge/nightly and detects rat
 | `ci.yml#test` (sharded) | `cargo test --workspace` + doctests | PW.8.1, PW.8.2 |
 | `ci.yml#conformance` (SPARQL/SHACL/inference ratchets) | spec-conformance floors (never lowered) | PO.4.1, PW.8.2 |
 | `ci.yml#coverage` | per-crate coverage + test-presence ratchet | PO.4.1 |
-| `ci.yml#unsafe-register` | unsafe-count ratchet (`scripts/unsafe-gate.py`, `bench/unsafe-snapshot.json`) | PO.3.2, PO.4.1, RV.3.4 |
+| `ci.yml#unsafe-register` | unsafe register check (`scripts/unsafe-gate.py`, `compliance/memsafety/unsafe-register.md`) | PO.3.2, PO.4.1, RV.3.4 |
 | `codeql.yml` | CodeQL `security-and-quality` SAST | PO.3.2, PW.7.1, PW.7.2 |
 | `supply-chain.yml#audit` | `cargo deny check bans sources licenses` **and** `advisories` (all gating) | PO.3.2, PW.4.1, PW.4.4, RV.1.3 (sparq-local `RV.1.4`) |
 | `supply-chain.yml#vet` | `cargo vet --locked` (per-dependency audit attestations, gating) | PW.4.1 |
@@ -74,7 +74,7 @@ cargo vet --locked                     # per-dependency audit attestations
 cargo cyclonedx --all --format json    # CycloneDX SBOMs (**/*.cdx.json)
 
 # Memory-safety / unsafe attestation
-python3 scripts/unsafe-gate.py --check # the unsafe-count ratchet
+python3 scripts/unsafe-gate.py --check # the unsafe register check
 cargo +nightly miri test -p sparq-core # UB lane (needs nightly + miri component)
 
 # Provenance verification of a published release artifact

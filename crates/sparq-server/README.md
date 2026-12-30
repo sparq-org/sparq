@@ -28,18 +28,18 @@ curl -G http://127.0.0.1:3030/sparql --data-urlencode 'query=SELECT * WHERE { ?s
 ## ✨ Features
 
 - **SPARQL 1.1 Protocol** — `query` (GET / POST / HEAD / the query-only HTTP `QUERY` method, for
-  Oxigraph interop) and `update` (`application/sparql-update` → `204`, atomic) + dataset overrides. Updates accept `PREFIX` and `BASE` after an operation's `;`. Overrides preserve each operation's resolved IRIs.
+  Oxigraph interop) and `update` (`application/sparql-update` → `204`, atomic) + dataset overrides. Updates accept `PREFIX` and `BASE` after an operation's `;`. Overrides preserve each operation's base for `IRI()` and `URI()`, absolute IRIs and empty templates.
 - **Named graphs + Graph Store Protocol** — a full RDF dataset (`GRAPH` patterns, cross-graph
   joins, `FROM`/`FROM NAMED`, graph-scoped updates through the same writer) plus GSP `GET`/`HEAD`
   read and `PUT`/`POST`/`DELETE`/`PATCH` write (indirect `?graph=`/`?default` or direct request-URI).
   A `PATCH` applies an **atomic, graph-scoped in-place modify**: an always-on
   `application/sparql-update` body (executed atomically through the same writer, with its WHERE
-  dataset scoped to the addressed graph), and — behind the OPT-IN `n3-patch` feature + `--n3-patch`
-  flag — a Solid-style `text/n3` **N3-Patch** (`solid:InsertDeletePatch`).
+  dataset scoped to the addressed graph), and — behind the OPT-IN `n3-patch` feature + `--n3-patch` flag —
+  a `text/n3` [Solid N3 Patch](https://solidproject.org/TR/protocol#n3-patch): one `solid:where` solution and every delete present, else `409`.
 - **Content negotiation** — q-value aware; SELECT/ASK in JSON/XML/CSV/TSV, CONSTRUCT/DESCRIBE and
   GSP read in N-Triples / prefix-Turtle / RDF-XML / **JSON-LD** (`application/ld+json` — the
-  `jsonld` feature, **default-on**: both emit and accept — see "Default-on JSON-LD"); TTFB-streamed
-  SELECT-JSON bodies, with small joins answered inline when each step fits the row and byte limits. If a step exceeds a limit, the engine decides the request. An unsatisfiable `Accept` gets **406**. An absent header or `*/*`
+  `jsonld` feature accepts and emits it by default). Small joins can run inline within row and byte limits. JSON results can stream during the final hash, merge or index probe join.
+  Single-chunk responses retain `Content-Length`. An unsatisfiable `Accept` gets **406**. An absent header or `*/*`
   keeps the default. Plus **EXPLAIN / EXPLAIN ANALYZE**, Prometheus **`/metrics`**, **WebSocket + SSE**, and a **`Sparq-Generation`** header + **`?generation=N`** snapshot pin (default build, bounded to the ring's concurrency-retention window; aged-out → `410`). `--slow-query-ms N` (off by default) keeps the slowest queries and updates with their plans at the write-gated `GET /admin/slow-queries`; text is redacted unless `--log-full-requests`.
 - **Durable persistence** — `--persist <DIR>` makes the on-disk index the source of truth (off by
   default, in-memory). See "Durable persistence".
@@ -47,12 +47,12 @@ curl -G http://127.0.0.1:3030/sparql --data-urlencode 'query=SELECT * WHERE { ?s
   QLever's `-a`), plus an optional `--auth-token-read` gate for reads (also gates `/metrics` and the
   subscription streams). Off by default. See "Security posture".
 - **Hardening flags** — query/UPDATE-WHERE timeouts, body cap, concurrency load-shed, slow-loris
-  read timeouts, row/byte memory caps, gzip zip-bomb ratio cap, and the SERVICE egress allowlist,
+  read timeouts, a pause limit for clients that hold old store generations, row/byte memory caps, gzip zip-bomb ratio cap, and the SERVICE egress allowlist,
   each with a `SPARQ_*` env override (honest per-cap semantics in the SKILL's "Server hardening").
 - **Opt-in features** (a build without a feature carries zero code for it) — `time-travel`
   (EXTENDS `?generation=N` retention past the default concurrency window), `geo` (`geof:` functions), `service` (SERVICE federation,
   **default-deny** SSRF guard), `federation-descriptors` (VoID + Service Description discovery),
-  `facets` (`POST /facets` grouped counts, runtime-off until `--facets`; sq-lsp7k.5.2; `facets-numeric` adds numeric ranges), `complete` (`GET /complete` IRI/label prefix completion, runtime-off until `--complete`; sq-lsp7k.9.3; `complete-rank` adds `rank=importance`, PageRank order), `tpf`/`brtpf` (Triple Pattern Fragments / bind-restricted LDF source), `shacl` (`POST /shacl/validate` plus runtime-off `--shacl-guard --shacl-shapes FILE`, rejecting invalid write post-states with `422`; sq-lsp7k.2.4),
+  `facets` (`POST /facets` grouped counts, runtime-off until `--facets`; sq-lsp7k.5.2; `facets-numeric` adds numeric ranges), `complete` (`GET /complete` IRI and label completion over the default graph with `lang`, `fuzzy` and `distinct`, enabled by `--complete`, refused under `--solid-authz`; sq-lsp7k.9.3; `complete-rank` adds `rank=importance`, PageRank order), `tpf`/`brtpf` (Triple Pattern Fragments / bind-restricted LDF source), `shacl` (`POST /shacl/validate` plus runtime-off `--shacl-guard --shacl-shapes FILE`, rejecting invalid write post-states with `422`; sq-lsp7k.2.4),
   `terse` (`POST /terse/transpile` — the verifiable LLM-ergonomic `K:<name>`→canonical-SPARQL transpiler), `templates` (`/templates` — server-stored named parameterized query/UPDATE templates with typed fail-closed JSON binding; UPDATE invocations write-gated through the same sequenced-writer path, sq-lsp7k.10), `solid-authz` (Solid WAC/ACP `POST /authz/decide`+`/wac-allow`+`/query`, a fail-closed HTTP shell over [`sparq-solid`](../sparq-solid) — stateless over a body dataset by default, or `"source":"server"` to authorise over the server's OWN loaded store with the auth view cached per ring generation, sq-snopa.8), `odrl-authz` (the ODRL lane on all three `/authz/*` endpoints — dataset-carried ODRL policies gate the query AND the advisory decide/wac-allow surfaces via the `sparq-solid` bridge, fail-closed, read-scoped advertisement), `n3-patch` (Solid `text/n3` N3-Patch on GSP `PATCH`),
   `backup` (no-stop-the-world `/admin/backup` snapshot + PITR delta `/admin/backup/delta` +
   `/admin/restore` — single-flight: a second concurrent restore is an explicit `409`; on `--persist`,
@@ -62,7 +62,7 @@ curl -G http://127.0.0.1:3030/sparql --data-urlencode 'query=SELECT * WHERE { ?s
 - **HTTP/3 transport** (sq-oprna.3/.4) — `--features http3` + `--http3 --tls-cert cert.pem --tls-key key.pem` adds encrypted QUIC/UDP on the same router and advertises its live port with `Alt-Svc`; combine `http2,http3` to use the PEM pair for both TLS TCP and QUIC. Detail in the SKILL.
 - **Default-on JSON-LD** (sq-oy1f.4) — `jsonld` is in the **default** set: `application/ld+json`
   joins q-value RDF conneg both directions (`--no-default-features --features server` → 406 read / 415 write). A `profile` selects expanded, flattened, compacted or framed output; contexts and frames come only from `--jsonld-document IRI PATH`.
-- **Default-on engine optimisations** — `algebra-rewrite` (sq-7d3dj.30.13; the result-equivalent pre-execution rewrite of #1735 — `FILTER(?v = <iri>)` constant folding + `!bound` anti-join) and `dp-planner` (sq-7d3dj.30.15; sq-7d3dj.30.5's cost-optimal bushy DPccp join-order planner, applied to connected BGPs of 3+ patterns within the subgraph budget) are both in the default set, so the shipped binary runs the same plans the CLI/canonical benchmarks measure — sq-7d3dj.30.5 had lit the planner in `sparq-cli` alone, leaving the HTTP binary on greedy GOO and its numbers not comparable to the CLI-measured ones. Both are result-equivalent (`dp-planner` changes join ORDER only, never the answer). Drop both via `--no-default-features --features server,jsonld`. The same set includes `value-join`: `FILTER(?a = ?b)` across otherwise disconnected pattern groups runs as a hash join under the query deadline, for ASK and LIMIT too. It checks `--max-query-rows` and `--max-query-bytes` as it runs. The original FILTER rechecks every joined row.
+- **Default-on engine optimisations** — `algebra-rewrite` (sq-7d3dj.30.13; the result-equivalent pre-execution rewrite of #1735 — `FILTER(?v = <iri>)` constant folding + `!bound` anti-join) and `dp-planner` (sq-7d3dj.30.15; sq-7d3dj.30.5's cost-optimal bushy DPccp join-order planner, applied to connected BGPs of 3+ patterns within the subgraph budget) are both in the default set, so the shipped binary runs the same plans the CLI/canonical benchmarks measure — sq-7d3dj.30.5 had lit the planner in `sparq-cli` alone, leaving the HTTP binary on greedy GOO and its numbers not comparable to the CLI-measured ones. Both are result-equivalent (`dp-planner` changes join ORDER only, never the answer). Drop both via `--no-default-features --features server,jsonld`. The same set includes `value-join`. A `FILTER(?a = ?b)` across disconnected groups can use a hash join, including under ASK and LIMIT. The original FILTER rechecks candidates. Both `--max-query-rows` and `--max-query-bytes` apply to the inputs, the hash index and all pairs considered by each join, including rejected pairs. If they exceed a cap, eligible queries retry once with the original plan. ANALYZE respects the query deadline and marks counts that reach the cap.
 
 ## Security posture (essentials — full detail in the SKILL)
 
@@ -98,7 +98,7 @@ window, while concurrent load still batches — same FIFO/atomicity/durability, 
 `--persist <DIR>` makes the on-disk index the durable source of truth (QLever's `--persist-updates`):
 every update is WAL-fsync'd **before the `204` ack** (restart replays the WAL, no rebuild); a rejected update is never persisted, a durable-write failure refuses with a **retryable `503`** (fail-closed), and WAL compaction (`POST /admin/compact` / `sparq-cli compact`) purges deleted bytes for erasure-completeness but **cannot** reach off-box copies (snapshots/backups) — see the SKILL.
 
-**Restore into a live durable store** (`backup` feature): a `POST /admin/restore?persist=true` (or `--restore FILE --restore-persist` on start) REPLACES the durable store's contents with a backup artifact, written through to `DIR` so it survives a restart. The swap runs on the single writer thread, crash-safely (a two-rename directory swap healed deterministically on the next open), and is **fail-closed**: a corrupt artifact is rejected with the live store untouched. Without `?persist=true`, a `--persist` server refuses the restore (`409`) — an in-memory-only restore would be silently lost on restart.
+**Restore into a live durable store** (`backup` feature): a `POST /admin/restore?persist=true` (or `--restore FILE --restore-persist` on start) REPLACES the durable store's contents with a backup artifact, written through to `DIR` so it survives a restart. The swap runs on the single writer thread, crash-safely (a two-rename directory swap healed deterministically on the next open), and is **fail-closed**: a corrupt artifact is rejected with the live store untouched. If the swap succeeds but a restored named graph cannot be opened, the restore is a `503`: `DIR` holds the restored data, reads keep the data from before it, and writes are refused until a restore succeeds or a restart. Without `?persist=true`, a `--persist` server refuses the restore (`409`) — an in-memory-only restore would be silently lost on restart.
 
 ## 📚 Learn more
 

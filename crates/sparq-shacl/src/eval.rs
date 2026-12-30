@@ -171,6 +171,51 @@ pub(crate) fn validate_graph(
     (out, v.diagnostics)
 }
 
+/// Validates only `nodes`, against every shape that targets them, plus each
+/// `(shape id, node)` pair in `extra` whatever that shape's own targets are.
+/// A pair both routes reach is validated once.
+// preflight-allow: guard-untested — tested through `validate_focus_nodes`, its only caller
+pub(crate) fn validate_nodes(
+    data: &Graph,
+    shapes: &ShapesModel,
+    severity: SeverityPolicy,
+    nodes: &[Term],
+    extra: &[(usize, Term)],
+) -> (Vec<ValidationResult>, Vec<ShapeDiagnostic>) {
+    let mut v = Validator::new(data, shapes, severity);
+    let mut todo: Vec<(usize, Term)> = Vec::new();
+    let mut push = |pair: (usize, Term)| {
+        if !todo.contains(&pair) {
+            todo.push(pair);
+        }
+    };
+    for &sid in &shapes.targeted {
+        if v.limits.stopped(0) {
+            return (Vec::new(), v.diagnostics);
+        }
+        let foci = v.focus_nodes(sid);
+        for node in nodes.iter().filter(|n| foci.contains(n)) {
+            push((sid, node.clone()));
+        }
+    }
+    for node in nodes {
+        for shape in v.data.objects(node, &sh("shape")) {
+            if let Some(sid) = shapes.by_node(&shape) {
+                push((sid, node.clone()));
+            }
+        }
+    }
+    extra.iter().cloned().for_each(&mut push);
+    let mut out = Vec::new();
+    for (sid, node) in &todo {
+        v.validate_shape(*sid, node, &mut out);
+        if v.limits.stopped(out.len()) {
+            break;
+        }
+    }
+    (out, v.diagnostics)
+}
+
 /// (sq-rnkdh) The number of DISTINCT focus nodes the model's targets
 /// select over `data` — the deterministic target-selection statistic exposed as
 /// [`crate::count_focus_nodes`]. Built on the same [`Validator::focus_nodes`]
@@ -1583,6 +1628,10 @@ impl<'a> Validator<'a> {
             _ => self.eval_component(sid, Focus::Known(focus, fid), i, values, comp, out),
         }
         self.active_meta = None;
+        // A nested check such as sh:not can discard its results on return.
+        if i + 1 == shape.components.len() {
+            self.limits.stopped(out.len());
+        }
     }
 
     /// A result owned by shape `sid` for `focus`. (sq-pb0wm) When a
@@ -1612,7 +1661,7 @@ impl<'a> Validator<'a> {
             ),
             None => (shape.severity.clone(), shape.messages.clone()),
         };
-        ValidationResult {
+        self.limits.counted(ValidationResult {
             focus_node: focus.clone(),
             path: shape.path.clone(),
             value,
@@ -1624,7 +1673,7 @@ impl<'a> Validator<'a> {
             messages,
             default_message: message,
             details: Vec::new(),
-        }
+        })
     }
 
     /// (sq-0mjfd) The reifiers of the asserted triple
@@ -1843,68 +1892,12 @@ impl<'a> Validator<'a> {
                     }
                     return;
                 }
-                // sh:equals — both membership directions are exact-term checks,
-                // which over dictionary ids is id equality; only violating ids
-                // materialise. Result order mirrors the Term arm: path values
-                // missing from the comparand first, then comparand values
-                // missing from the path.
-                Component::Equals(p) => {
+                Component::Equals(_) | Component::Disjoint(_) | Component::SubsetOf(_) => {
                     tick_idfast_ext();
                     let others = self.comparand_values_ids(sid, comp_idx, fid);
-                    for &v in ids {
-                        if !others.contains(&v) {
-                            out.push(self.result(
-                                sid,
-                                focus(),
-                                Some(g.term_of(v)),
-                                "EqualsConstraintComponent",
-                                format!("Value missing from {}", p.to_turtle()),
-                            ));
-                        }
-                    }
-                    for &o in &others {
-                        if !ids.contains(&o) {
-                            out.push(self.result(
-                                sid,
-                                focus(),
-                                Some(g.term_of(o)),
-                                "EqualsConstraintComponent",
-                                format!("Value of {} missing from the path values", p.to_turtle()),
-                            ));
-                        }
-                    }
-                    return;
-                }
-                Component::Disjoint(p) => {
-                    tick_idfast_ext();
-                    let others = self.comparand_values_ids(sid, comp_idx, fid);
-                    for &v in ids {
-                        if others.contains(&v) {
-                            out.push(self.result(
-                                sid,
-                                focus(),
-                                Some(g.term_of(v)),
-                                "DisjointConstraintComponent",
-                                format!("Value shared with {}", p.to_turtle()),
-                            ));
-                        }
-                    }
-                    return;
-                }
-                Component::SubsetOf(p) => {
-                    tick_idfast_ext();
-                    let others = self.comparand_values_ids(sid, comp_idx, fid);
-                    for &v in ids {
-                        if !others.contains(&v) {
-                            out.push(self.result(
-                                sid,
-                                focus(),
-                                Some(g.term_of(v)),
-                                "SubsetOfConstraintComponent",
-                                format!("Value not in the value set of {}", p.to_turtle()),
-                            ));
-                        }
-                    }
+                    compare_sets(comp, ids, &others, |&v, kind, message| {
+                        out.push(self.result(sid, focus(), Some(g.term_of(v)), kind, message));
+                    });
                     return;
                 }
                 Component::HasValue(t) => {
@@ -2260,50 +2253,11 @@ impl<'a> Validator<'a> {
                     ));
                 }
             }
-            // (sq-sx15d) `sh:equals` — the comparand is a SHACL property
-            // PATH (SHACL 1.2; a bare predicate IRI is a trivial path). The value
-            // sets must be equal: one result per path value absent from the
-            // comparand set, and one per comparand value absent from the path set.
-            Component::Equals(p) => {
+            Component::Equals(p) | Component::Disjoint(p) | Component::SubsetOf(p) => {
                 let others = self.comparand_terms(sid, comp_idx, fid, p, focus);
-                for v in values {
-                    if !others.contains(v) {
-                        out.push(self.result(
-                            sid,
-                            focus,
-                            Some(v.clone()),
-                            "EqualsConstraintComponent",
-                            format!("Value missing from {}", p.to_turtle()),
-                        ));
-                    }
-                }
-                for o in &others {
-                    if !values.contains(o) {
-                        out.push(self.result(
-                            sid,
-                            focus,
-                            Some(o.clone()),
-                            "EqualsConstraintComponent",
-                            format!("Value of {} missing from the path values", p.to_turtle()),
-                        ));
-                    }
-                }
-            }
-            // (sq-sx15d) `sh:disjoint` — the comparand is a PATH (SHACL
-            // 1.2). A path value shared with the comparand value set is a result.
-            Component::Disjoint(p) => {
-                let others = self.comparand_terms(sid, comp_idx, fid, p, focus);
-                for v in values {
-                    if others.contains(v) {
-                        out.push(self.result(
-                            sid,
-                            focus,
-                            Some(v.clone()),
-                            "DisjointConstraintComponent",
-                            format!("Value shared with {}", p.to_turtle()),
-                        ));
-                    }
-                }
+                compare_sets(comp, values, &others, |v, kind, message| {
+                    out.push(self.result(sid, focus, Some(v.clone()), kind, message));
+                });
             }
             // One result per FAILING PAIR (value, other) — the suite expects e.g.
             // `1 < "a"` and `1 < "b"` to report `sh:value 1` twice.
@@ -2350,23 +2304,6 @@ impl<'a> Validator<'a> {
                                 ),
                             ));
                         }
-                    }
-                }
-            }
-            // (sq-sx15d) `sh:subsetOf` (SHACL 1.2) — the value set of the
-            // shape's path must be a SUBSET of the comparand path's value set. One
-            // result per path value absent from the comparand set.
-            Component::SubsetOf(p) => {
-                let others = self.comparand_terms(sid, comp_idx, fid, p, focus);
-                for v in values {
-                    if !others.contains(v) {
-                        out.push(self.result(
-                            sid,
-                            focus,
-                            Some(v.clone()),
-                            "SubsetOfConstraintComponent",
-                            format!("Value not in the value set of {}", p.to_turtle()),
-                        ));
                     }
                 }
             }
@@ -3022,7 +2959,7 @@ impl<'a> Validator<'a> {
             .severity
             .clone()
             .unwrap_or_else(|| shape.severity.clone());
-        ValidationResult {
+        crate::limits::Limits::current().counted(ValidationResult {
             focus_node: focus,
             // A bound ?path overrides the shape's path; otherwise inherit the
             // (property-shape) path, if any.
@@ -3041,7 +2978,7 @@ impl<'a> Validator<'a> {
             },
             default_message: fields.default_message,
             details: Vec::new(),
-        }
+        })
     }
 
     fn batch_query(constraint: &SparqlConstraint, foci: usize) -> Option<&PreparedSparql> {
@@ -3265,7 +3202,8 @@ impl<'a> Validator<'a> {
                 None => return, // no usable validator for this shape kind (lenient)
             },
         };
-        let messages = validator.messages.clone();
+        let messages = &validator.messages;
+        let limits = self.limits.clone();
         let component_iri = match &comp.node {
             Term::NamedNode(n) => n.as_str().to_string(),
             // A blank-node component has no IRI for sh:sourceConstraintComponent;
@@ -3295,17 +3233,20 @@ impl<'a> Validator<'a> {
                 // One ASK per value node; ASK=false (constraint not satisfied) is a
                 // violation reported on that value (SHACL §6.3).
                 for v in values {
+                    if limits.stopped(out.len()) {
+                        break;
+                    }
                     let mut bindings: Vec<(&str, &Term)> = vec![("this", focus), ("value", v)];
                     for (name, term) in param_bindings.clone() {
                         bindings.push((name, term));
                     }
                     if crate::sparql::ask_violates(query, data, &bindings) {
                         let result_messages =
-                            crate::sparql::substitute_message_bindings(&messages, &bindings);
+                            crate::sparql::substitute_message_bindings(messages, &bindings);
                         let default_message = format!(
                             "Value does not satisfy constraint component <{component_iri}>"
                         );
-                        out.push(ValidationResult {
+                        out.push(limits.counted(ValidationResult {
                             focus_node: focus.clone(),
                             path: shape_path.clone(),
                             value: Some(v.clone()),
@@ -3322,7 +3263,7 @@ impl<'a> Validator<'a> {
                             },
                             default_message,
                             details: Vec::new(),
-                        });
+                        }));
                     }
                 }
             }
@@ -3337,8 +3278,9 @@ impl<'a> Validator<'a> {
                     data,
                     focus,
                     &bindings,
-                    &messages,
-                    |fields| ValidationResult {
+                    messages,
+                    |fields| {
+                        limits.counted(ValidationResult {
                         focus_node: focus.clone(),
                         path: fields.path.or_else(|| shape_path.clone()),
                         value: fields.value,
@@ -3355,6 +3297,7 @@ impl<'a> Validator<'a> {
                         },
                         default_message: fields.default_message,
                         details: Vec::new(),
+                        })
                     },
                     out,
                 );
@@ -4216,7 +4159,7 @@ use sparq_core::civil::days_from_civil;
 
 /// Is the literal's lexical form in the lexical space of its (known XSD)
 /// datatype? Unknown datatypes are accepted (no lexical check possible).
-fn well_formed(l: &Literal) -> bool {
+pub(crate) fn well_formed(l: &Literal) -> bool {
     well_formed_parts(l.value(), l.datatype().as_str(), l.language().is_some())
 }
 
@@ -4299,9 +4242,94 @@ fn is_float(v: &str) -> bool {
     }
 }
 
+fn compare_sets<T: Eq + std::hash::Hash>(
+    comp: &Component,
+    values: &[T],
+    others: &[T],
+    mut report: impl FnMut(&T, &'static str, String),
+) {
+    fn membership<T: Eq + std::hash::Hash>(items: &[T]) -> impl Fn(&T) -> bool + '_ {
+        let set = (items.len() > 8).then(|| items.iter().collect::<FxHashSet<_>>());
+        move |item| match &set {
+            Some(set) => set.contains(item),
+            None => items.contains(item),
+        }
+    }
+
+    let contains = membership(others);
+    for v in values {
+        match comp {
+            Component::Equals(p) if !contains(v) => report(
+                v,
+                "EqualsConstraintComponent",
+                format!("Value missing from {}", p.to_turtle()),
+            ),
+            Component::Disjoint(p) if contains(v) => report(
+                v,
+                "DisjointConstraintComponent",
+                format!("Value shared with {}", p.to_turtle()),
+            ),
+            Component::SubsetOf(p) if !contains(v) => report(
+                v,
+                "SubsetOfConstraintComponent",
+                format!("Value not in the value set of {}", p.to_turtle()),
+            ),
+            _ => {}
+        }
+    }
+    if let Component::Equals(p) = comp {
+        let contains = membership(values);
+        for o in others {
+            if !contains(o) {
+                report(
+                    o,
+                    "EqualsConstraintComponent",
+                    format!("Value of {} missing from the path values", p.to_turtle()),
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_set_comparisons_preserve_order_and_avoid_pairwise_scans() {
+        thread_local! { static CHECKS: Cell<usize> = const { Cell::new(0) }; }
+        #[derive(Eq)]
+        struct Value(i32);
+        impl std::hash::Hash for Value {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                state.write_i32(self.0);
+            }
+        }
+        impl PartialEq for Value {
+            fn eq(&self, other: &Self) -> bool {
+                CHECKS.set(CHECKS.get() + 1);
+                self.0 == other.0
+            }
+        }
+
+        let path = Path::Predicate("urn:p".into());
+        let left: Vec<_> = (0..128).chain([1, 0]).map(Value).collect();
+        let right: Vec<_> = (2..130).rev().chain([129]).map(Value).collect();
+        for (component, expected) in [
+            (
+                Component::Equals(path.clone()),
+                vec![0, 1, 1, 0, 129, 128, 129],
+            ),
+            (Component::SubsetOf(path.clone()), vec![0, 1, 1, 0]),
+            (Component::Disjoint(path), (2..128).collect()),
+        ] {
+            let mut actual = Vec::new();
+            CHECKS.set(0);
+            compare_sets(&component, &left, &right, |v, _, _| actual.push(v.0));
+            assert_eq!(actual, expected);
+            assert!(CHECKS.get() < left.len() * right.len() / 4);
+        }
+    }
 
     fn ttl(body: &str) -> Graph {
         let prefixes = "@prefix ex: <urn:ex:> . @prefix sh: <http://www.w3.org/ns/shacl#> .";

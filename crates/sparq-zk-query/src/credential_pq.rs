@@ -185,10 +185,7 @@ impl PqCredential {
         Sha256::digest(self.proof_config.as_bytes()).into()
     }
     pub fn quads(&self) -> Result<Vec<Quad>, Error> {
-        oxttl::NQuadsParser::new()
-            .for_slice(self.document.as_bytes())
-            .map(|q| q.map_err(|e| Error::Invalid(e.to_string())))
-            .collect()
+        sparq_canon::parse_nquads(&self.document).map_err(|e| Error::Invalid(e.to_string()))
     }
     /// Verify before opening; the circuit or the verifier checks it again.
     pub fn cells(&self, credential_index: u32) -> Result<CredentialCells, Error> {
@@ -209,7 +206,10 @@ impl PqCredential {
         credential_index: u32,
         profile: OpeningProfile,
     ) -> Result<CredentialCells, Error> {
-        if profile.ecdsa_bounds().is_some() {
+        if matches!(
+            profile,
+            OpeningProfile::Indexed { .. } | OpeningProfile::EcdsaRdfc2019(_)
+        ) {
             return Err(Error::Invalid("credential suite mismatch".into()));
         }
         let cells = self.cells(credential_index)?;

@@ -26,6 +26,8 @@
 //!     VERIFIED: mutating the gate to inject a failed credential makes this test go red.
 //!   * PARTIAL-FAILURE BATCH — credential A (good sig) admits, credential B (bad sig) fails
 //!     => only A's facts are injected; B's failure does not block A's grant.
+//!   * `"source":"server"` — admitted facts decide the request that carried them, over the
+//!     server's own store, and reach no other request.
 //!
 //! HONEST SCOPE: the trust extension is a clear-path admission mechanism (anchored-not-proven);
 //! it is NOT a ZK/MPC or unlinkability claim (sq-qhy4 pending external audit).
@@ -45,8 +47,7 @@ use sparq_zk::commit::commit_triples;
 use sparq_zk::encode::salt_from_bytes;
 use sparq_zk::sig::{public_key_to_hex as sig_public_key_to_hex, SecretKey};
 
-/// A minimal boot graph — the `/authz/decide` endpoint NEVER reads it (it authorises over the
-/// dataset in the request body), but the server needs a graph to boot.
+/// A minimal boot graph for the tests that authorise over the dataset in the request body.
 const BOOT: &str = r#"
     @prefix ex: <http://example.org/> .
     ex:boot a ex:Graph .
@@ -1194,49 +1195,134 @@ async fn shape_scope_for_an_uncertified_predicate_derives_nothing_and_denies() {
 }
 
 // ---------------------------------------------------------------------------
-// sq-snopa.8 — the trust extension does NOT compose with the stateful lane.
-//
-// `trust_authz_decide` decides over its OWN store, built by injecting admitted facts into the
-// request-BODY dataset. `"source":"server"` supplies no such dataset, so combining the two
-// would silently authorise over a pod the caller did not name. Refused up front instead.
+// The trust block over the server's OWN store (`"source":"server"`): admitted facts live in a
+// per-request overlay, never in the store or in the view other requests share.
 // ---------------------------------------------------------------------------
 
-/// A `"source":"server"` decide body carrying a `"trust"` block — the unsupported combination.
-fn server_source_decide_body_with_trust(resource: &str) -> serde_json::Value {
-    serde_json::json!({
-        "source": "server",
-        "session": { "agent": "https://alice.ex/card#me" },
-        "resource": resource,
-        "mode": "read",
-        "view": "wac",
-        "trust": {
-            "agentIri": "https://alice.ex/card#me",
-            "nowUnixSecs": 1_720_000_000_i64,
-            "rules": [],
-            "certifications": [],
-            "credentials": []
-        }
-    })
+/// Boots a trust-enabled server whose own store is `nquads`.
+async fn spawn_trust_pod(nquads: &str) -> String {
+    let config = ServerConfig {
+        solid_authz: true,
+        solid_authz_trust: true,
+        ..ServerConfig::default()
+    };
+    let graph = Graph::load_dataset(nquads, "nquads").unwrap();
+    let app = router(AppState::with_config(graph, config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
 }
 
-/// FAIL-CLOSED: `"source":"server"` + a `"trust"` block is refused (400), never answered from
-/// whichever pod the server happened to pick.
-///
-/// MUTATION SPOT-CHECK: delete the `req.source == AuthzSource::Server` refusal in
-/// `decide_endpoint` and this test goes red (the request would fall into the trust lane over an
-/// EMPTY body dataset).
+/// `body` over the server's own store instead of its dataset.
+fn over_the_server_store(mut body: serde_json::Value) -> serde_json::Value {
+    let fields = body.as_object_mut().unwrap();
+    fields.remove("dataset");
+    fields.insert("source".to_owned(), "server".into());
+    body
+}
+
+/// Alice's signed membership credential, over the server's own store.
+fn server_membership_body(sig_hex: &str) -> serde_json::Value {
+    let cred = WireCred {
+        nquads: &triple_to_nquads_line(&alice_member_triple()),
+        sig_hex,
+        salt_hex: &test_salt_hex(),
+        issued_at: ISSUED_AT_SECS,
+        revoked: false,
+    };
+    over_the_server_store(decide_body_with_credentials(
+        "",
+        RESOURCE,
+        ALICE,
+        &[cred],
+        &test_pubkey_hex(),
+    ))
+}
+
+/// An admitted fact decides the request that carried it and nothing else: the same session
+/// without the credential is denied before and after, from the same cached view, and the fact
+/// is in no graph of the server's store.
 #[tokio::test]
-async fn trust_block_is_refused_with_the_stateful_source() {
-    let base = spawn_trust_on().await;
+async fn an_admitted_fact_decides_its_own_request_over_the_server_store_only() {
+    let base = spawn_trust_pod(WAC_NQUADS_GROUP).await;
+    let plain = over_the_server_store(decide_body_no_trust(Some(ALICE), RESOURCE));
+    let trusted = server_membership_body(&sign_test_graph(vec![alice_member_triple()]).0);
+    for round in 0..2 {
+        assert_eq!(post_decide(&base, &plain).await.0, 403, "round {round}");
+        let (status, body) = post_decide(&base, &trusted).await;
+        assert_eq!(status, 200, "round {round}: {body}");
+        assert_eq!(body["allow"], true);
+        assert_eq!(body["trustJustification"]["admittedCount"], 1);
+    }
+    assert_eq!(post_decide(&base, &plain).await.0, 403);
+
+    let ask = format!(
+        "ASK {{ {{ ?s <{VCARD_HAS_MEMBER}> ?o }} UNION {{ GRAPH ?g {{ ?s <{VCARD_HAS_MEMBER}> ?o }} }} }}"
+    );
+    let answer: serde_json::Value = client()
+        .post(format!("{base}/sparql"))
+        .header("content-type", "application/sparql-query")
+        .header("accept", "application/sparql-results+json")
+        .body(ask)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(answer["boolean"], false, "the store holds no admitted fact");
+}
+
+/// A credential that fails the gate leaves the server's own decision as it is, whichever way
+/// that goes.
+#[tokio::test]
+async fn a_refused_credential_changes_nothing_over_the_server_store() {
+    let bad = sign_test_graph(vec![Triple::new(
+        NamedNode::new(ALICE).unwrap(),
+        NamedNode::new("https://schema.org/age").unwrap(),
+        Term::NamedNode(NamedNode::new(ALICE).unwrap()),
+    )])
+    .0;
+    for (nquads, want) in [(WAC_NQUADS_GROUP, 403), (WAC_NQUADS, 200)] {
+        let base = spawn_trust_pod(nquads).await;
+        let (status, body) = post_decide(&base, &server_membership_body(&bad)).await;
+        assert_eq!(status, want, "{body}");
+        assert!(body.get("trustJustification").is_none(), "{body}");
+    }
+}
+
+/// The overlay is built over the generation in force: once the group no longer grants, the
+/// same credential no longer opens the resource.
+#[tokio::test]
+async fn the_overlay_follows_the_server_store() {
+    let base = spawn_trust_pod(WAC_NQUADS_GROUP).await;
+    let trusted = server_membership_body(&sign_test_graph(vec![alice_member_triple()]).0);
+    assert_eq!(post_decide(&base, &trusted).await.0, 200);
+    let update = "DELETE WHERE { GRAPH <https://pod.ex/notes/n1.acl> { \
+        ?a <http://www.w3.org/ns/auth/acl#agentGroup> ?group } }";
     let resp = client()
-        .post(format!("{}/authz/decide", base))
-        .json(&server_source_decide_body_with_trust("https://pod.ex/notes/n1"))
+        .post(format!("{base}/sparql"))
+        .header("content-type", "application/sparql-update")
+        .body(update)
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        resp.status(),
-        400,
-        "the trust extension must not silently combine with 'source':'server'"
+    assert_eq!(resp.status(), 204);
+    assert_eq!(post_decide(&base, &trusted).await.0, 403);
+}
+
+/// A server store that carries ODRL rules is refused with a trust block as it is without one:
+/// neither lane may answer as if the rules were absent.
+#[cfg(feature = "odrl-authz")]
+#[tokio::test]
+async fn an_odrl_carrying_server_store_is_refused_with_a_trust_block() {
+    let nquads = format!(
+        "{WAC_NQUADS_GROUP}<urn:pol> <http://www.w3.org/ns/odrl/2/prohibition> <urn:rule> <urn:policies> .\n"
     );
+    let base = spawn_trust_pod(&nquads).await;
+    let trusted = server_membership_body(&sign_test_graph(vec![alice_member_triple()]).0);
+    assert_eq!(post_decide(&base, &trusted).await.0, 400);
 }

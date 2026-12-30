@@ -34,12 +34,10 @@ pub fn quad(s: &Term, p: &Term, o: &Term) -> [Cell; 4] {
 }
 #[allow(dead_code)]
 pub fn fixture() -> Vec<CredentialCells> {
-    vec![CredentialCells {
-        quads: vec![
-            quad(&iri("urn:a"), &iri("urn:p"), &integer(1)),
-            quad(&iri("urn:b"), &iri("urn:p"), &integer(2)),
-        ],
-    }]
+    vec![CredentialCells::supplied(vec![
+        quad(&iri("urn:a"), &iri("urn:p"), &integer(1)),
+        quad(&iri("urn:b"), &iri("urn:p"), &integer(2)),
+    ])]
 }
 
 #[allow(dead_code)]
@@ -60,7 +58,7 @@ pub fn dataset(rdf: &str) -> (Vec<CredentialCells>, Vec<Term>) {
         quads.push(q);
         vocabulary.extend([s, p, o]);
     }
-    (vec![CredentialCells { quads }], vocabulary)
+    (vec![CredentialCells::supplied(quads)], vocabulary)
 }
 
 #[allow(dead_code)]
@@ -299,7 +297,9 @@ pub fn assert_result_refused(
                     .find(|cell| !cell.same_term(original))
                     .unwrap();
                 rows.sort_by_key(|row| {
-                    row.iter().map(|c| (c.bound, c.enc, c.kind, c.scope)).collect::<Vec<_>>()
+                    row.iter()
+                        .map(|c| (c.bound, c.enc, c.kind, c.scope))
+                        .collect::<Vec<_>>()
                 });
                 // Rebind each changed public answer with the honest operator tables.
                 let input = render(&changed);
@@ -321,7 +321,9 @@ pub fn assert_digest_refused(
     alternate: &str,
 ) {
     fn binding(toml: &str) -> &str {
-        toml.lines().find(|line| line.starts_with("statement_binding = ")).unwrap()
+        toml.lines()
+            .find(|line| line.starts_with("statement_binding = "))
+            .unwrap()
     }
     assert_ne!(binding(input), binding(alternate));
     // Keep the alternate request's derived graph names and reuse the original binding.

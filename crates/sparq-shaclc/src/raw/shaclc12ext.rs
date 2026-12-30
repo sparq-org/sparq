@@ -408,8 +408,11 @@ fn is_plain_absolute(rel: &str) -> bool {
     if i >= b.len() || b[i] != b':' {
         return false;
     }
-    // conservative: fall back to the full algorithm if any dot segment may exist
-    !rel[i..].contains("./") && !rel.ends_with("/.") && !rel.ends_with("/..")
+    // A dot segment can be the whole path or end just before a query or fragment.
+    // Leave possible matches to the full resolver, which also splits off the authority.
+    let rest = &rel[i + 1..];
+    let hier = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    !hier.contains("./") && !hier.ends_with('.')
 }
 
 fn rebuild(
@@ -570,19 +573,19 @@ const T_LIT_26: u16 = 40; // 'maxLength'
 const T_LIT_27: u16 = 41; // 'pattern'
 const T_LIT_28: u16 = 42; // 'flags'
 const T_LIT_29: u16 = 43; // 'languageIn'
-const T_LIT_30: u16 = 44; // 'uniqueLang'
-const T_LIT_31: u16 = 45; // 'equals'
-const T_LIT_32: u16 = 46; // 'disjoint'
-const T_LIT_33: u16 = 47; // 'lessThan'
-const T_LIT_34: u16 = 48; // 'lessThanOrEquals'
-const T_LIT_35: u16 = 49; // 'qualifiedValueShape'
-const T_LIT_36: u16 = 50; // 'qualifiedMinCount'
-const T_LIT_37: u16 = 51; // 'qualifiedMaxCount'
-const T_LIT_38: u16 = 52; // 'qualifiedValueShapesDisjoint'
-const T_LIT_39: u16 = 53; // 'closed'
-const T_LIT_40: u16 = 54; // 'ignoredProperties'
-const T_LIT_41: u16 = 55; // 'hasValue'
-const T_LIT_42: u16 = 56; // 'in'
+const T_LIT_30: u16 = 44; // 'equals'
+const T_LIT_31: u16 = 45; // 'disjoint'
+const T_LIT_32: u16 = 46; // 'closed'
+const T_LIT_33: u16 = 47; // 'ignoredProperties'
+const T_LIT_34: u16 = 48; // 'hasValue'
+const T_LIT_35: u16 = 49; // 'in'
+const T_LIT_36: u16 = 50; // 'uniqueLang'
+const T_LIT_37: u16 = 51; // 'lessThan'
+const T_LIT_38: u16 = 52; // 'lessThanOrEquals'
+const T_LIT_39: u16 = 53; // 'qualifiedValueShape'
+const T_LIT_40: u16 = 54; // 'qualifiedMinCount'
+const T_LIT_41: u16 = 55; // 'qualifiedMaxCount'
+const T_LIT_42: u16 = 56; // 'qualifiedValueShapesDisjoint'
 const T_LIT_43: u16 = 57; // 'reifierShape'
 const T_LIT_44: u16 = 58; // 'reificationRequired'
 const T_LIT_45: u16 = 59; // '['
@@ -612,22 +615,22 @@ const T_LIT_68: u16 = 82; // 'true'
 const T_LIT_69: u16 = 83; // 'false'
 const T_LIT_70: u16 = 84; // 'a'
 const T_LIT_71: u16 = 85; // ','
-static TOKEN_NAMES: [&str; 86] = ["<eof>", "IRIREF", "PNAME_NS", "PNAME_LN", "ATPNAME_NS", "ATPNAME_LN", "LANG_DIR", "INTEGER", "DECIMAL", "DOUBLE", "STRING_LITERAL_QUOTE", "STRING_LITERAL_SINGLE_QUOTE", "STRING_LITERAL_LONG_QUOTE", "STRING_LITERAL_LONG_SINGLE_QUOTE", "'BASE'", "'IMPORTS'", "'PREFIX'", "'shape'", "'shapeClass'", "'->'", "'{'", "'}'", "'.'", "'|'", "'!'", "'='", "'targetNode'", "'targetObjectsOf'", "'targetSubjectsOf'", "'deactivated'", "'severity'", "'message'", "'class'", "'datatype'", "'nodeKind'", "'minExclusive'", "'minInclusive'", "'maxExclusive'", "'maxInclusive'", "'minLength'", "'maxLength'", "'pattern'", "'flags'", "'languageIn'", "'uniqueLang'", "'equals'", "'disjoint'", "'lessThan'", "'lessThanOrEquals'", "'qualifiedValueShape'", "'qualifiedMinCount'", "'qualifiedMaxCount'", "'qualifiedValueShapesDisjoint'", "'closed'", "'ignoredProperties'", "'hasValue'", "'in'", "'reifierShape'", "'reificationRequired'", "'['", "'..'", "']'", "'*'", "'BlankNode'", "'IRI'", "'Literal'", "'BlankNodeOrIRI'", "'BlankNodeOrLiteral'", "'IRIOrLiteral'", "'TripleTerm'", "'@'", "'%'", "';'", "'/'", "'^'", "'?'", "'+'", "'('", "')'", "'<<('", "')>>'", "'^^'", "'true'", "'false'", "'a'", "','"];
+static TOKEN_NAMES: [&str; 86] = ["<eof>", "IRIREF", "PNAME_NS", "PNAME_LN", "ATPNAME_NS", "ATPNAME_LN", "LANG_DIR", "INTEGER", "DECIMAL", "DOUBLE", "STRING_LITERAL_QUOTE", "STRING_LITERAL_SINGLE_QUOTE", "STRING_LITERAL_LONG_QUOTE", "STRING_LITERAL_LONG_SINGLE_QUOTE", "'BASE'", "'IMPORTS'", "'PREFIX'", "'shape'", "'shapeClass'", "'->'", "'{'", "'}'", "'.'", "'|'", "'!'", "'='", "'targetNode'", "'targetObjectsOf'", "'targetSubjectsOf'", "'deactivated'", "'severity'", "'message'", "'class'", "'datatype'", "'nodeKind'", "'minExclusive'", "'minInclusive'", "'maxExclusive'", "'maxInclusive'", "'minLength'", "'maxLength'", "'pattern'", "'flags'", "'languageIn'", "'equals'", "'disjoint'", "'closed'", "'ignoredProperties'", "'hasValue'", "'in'", "'uniqueLang'", "'lessThan'", "'lessThanOrEquals'", "'qualifiedValueShape'", "'qualifiedMinCount'", "'qualifiedMaxCount'", "'qualifiedValueShapesDisjoint'", "'reifierShape'", "'reificationRequired'", "'['", "'..'", "']'", "'*'", "'BlankNode'", "'IRI'", "'Literal'", "'BlankNodeOrIRI'", "'BlankNodeOrLiteral'", "'IRIOrLiteral'", "'TripleTerm'", "'@'", "'%'", "';'", "'/'", "'^'", "'?'", "'+'", "'('", "')'", "'<<('", "')>>'", "'^^'", "'true'", "'false'", "'a'", "','"];
 
 /* ---- oracle decision sets (@oracle declarations) ---- */
-/// `@oracle xsdDatatype` — declared finite decision set (19 IRIs), compiled
+/// `@oracle xsdDatatype` — declared finite decision set (44 IRIs), compiled
 /// to a static match (parse-mode reading of spec §4.3 clause 7).
 fn or_xsdDatatype(t: &Term) -> bool {
     match t {
-        Term::NamedNode(v) => matches!(v.as_ref(), "http://www.w3.org/2001/XMLSchema#integer" | "http://www.w3.org/2001/XMLSchema#decimal" | "http://www.w3.org/2001/XMLSchema#float" | "http://www.w3.org/2001/XMLSchema#double" | "http://www.w3.org/2001/XMLSchema#string" | "http://www.w3.org/2001/XMLSchema#boolean" | "http://www.w3.org/2001/XMLSchema#dateTime" | "http://www.w3.org/2001/XMLSchema#nonPositiveInteger" | "http://www.w3.org/2001/XMLSchema#negativeInteger" | "http://www.w3.org/2001/XMLSchema#long" | "http://www.w3.org/2001/XMLSchema#int" | "http://www.w3.org/2001/XMLSchema#short" | "http://www.w3.org/2001/XMLSchema#byte" | "http://www.w3.org/2001/XMLSchema#nonNegativeInteger" | "http://www.w3.org/2001/XMLSchema#unsignedLong" | "http://www.w3.org/2001/XMLSchema#unsignedShort" | "http://www.w3.org/2001/XMLSchema#unsignedByte" | "http://www.w3.org/2001/XMLSchema#positiveInteger" | "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"),
+        Term::NamedNode(v) => matches!(v.as_ref(), "http://www.w3.org/2001/XMLSchema#string" | "http://www.w3.org/2001/XMLSchema#boolean" | "http://www.w3.org/2001/XMLSchema#decimal" | "http://www.w3.org/2001/XMLSchema#integer" | "http://www.w3.org/2001/XMLSchema#double" | "http://www.w3.org/2001/XMLSchema#float" | "http://www.w3.org/2001/XMLSchema#date" | "http://www.w3.org/2001/XMLSchema#time" | "http://www.w3.org/2001/XMLSchema#dateTime" | "http://www.w3.org/2001/XMLSchema#dateTimeStamp" | "http://www.w3.org/2001/XMLSchema#gYear" | "http://www.w3.org/2001/XMLSchema#gMonth" | "http://www.w3.org/2001/XMLSchema#gDay" | "http://www.w3.org/2001/XMLSchema#gYearMonth" | "http://www.w3.org/2001/XMLSchema#gMonthDay" | "http://www.w3.org/2001/XMLSchema#duration" | "http://www.w3.org/2001/XMLSchema#yearMonthDuration" | "http://www.w3.org/2001/XMLSchema#dayTimeDuration" | "http://www.w3.org/2001/XMLSchema#byte" | "http://www.w3.org/2001/XMLSchema#short" | "http://www.w3.org/2001/XMLSchema#int" | "http://www.w3.org/2001/XMLSchema#long" | "http://www.w3.org/2001/XMLSchema#unsignedByte" | "http://www.w3.org/2001/XMLSchema#unsignedShort" | "http://www.w3.org/2001/XMLSchema#unsignedInt" | "http://www.w3.org/2001/XMLSchema#unsignedLong" | "http://www.w3.org/2001/XMLSchema#positiveInteger" | "http://www.w3.org/2001/XMLSchema#nonNegativeInteger" | "http://www.w3.org/2001/XMLSchema#negativeInteger" | "http://www.w3.org/2001/XMLSchema#nonPositiveInteger" | "http://www.w3.org/2001/XMLSchema#hexBinary" | "http://www.w3.org/2001/XMLSchema#base64Binary" | "http://www.w3.org/2001/XMLSchema#anyURI" | "http://www.w3.org/2001/XMLSchema#language" | "http://www.w3.org/2001/XMLSchema#normalizedString" | "http://www.w3.org/2001/XMLSchema#token" | "http://www.w3.org/2001/XMLSchema#NMTOKEN" | "http://www.w3.org/2001/XMLSchema#Name" | "http://www.w3.org/2001/XMLSchema#NCName" | "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString" | "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString" | "http://www.w3.org/1999/02/22-rdf-syntax-ns#HTML" | "http://www.w3.org/1999/02/22-rdf-syntax-ns#XMLLiteral" | "http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON"),
         _ => false,
     }
 }
 
 /* ---- parser first-set masks ---- */
 const FS_0: u128 = 0x100000000000000000000e; // { T_IRIREF, T_LIT_70, T_PNAME_LN, T_PNAME_NS }
-const FS_1: u128 = 0x10240007fffffffd00000e; // { T_IRIREF, T_LIT_10, T_LIT_12, T_LIT_13, T_LIT_14, T_LIT_15, T_LIT_16, T_LIT_17, T_LIT_18, T_LIT_19, T_LIT_20, T_LIT_21, T_LIT_22, T_LIT_23, T_LIT_24, T_LIT_25, T_LIT_26, T_LIT_27, T_LIT_28, T_LIT_29, T_LIT_30, T_LIT_31, T_LIT_32, T_LIT_33, T_LIT_34, T_LIT_35, T_LIT_36, T_LIT_37, T_LIT_38, T_LIT_39, T_LIT_40, T_LIT_41, T_LIT_42, T_LIT_43, T_LIT_44, T_LIT_60, T_LIT_63, T_LIT_70, T_PNAME_LN, T_PNAME_NS }
-const FS_2: u128 = 0x7fffffffd000000; // { T_LIT_10, T_LIT_12, T_LIT_13, T_LIT_14, T_LIT_15, T_LIT_16, T_LIT_17, T_LIT_18, T_LIT_19, T_LIT_20, T_LIT_21, T_LIT_22, T_LIT_23, T_LIT_24, T_LIT_25, T_LIT_26, T_LIT_27, T_LIT_28, T_LIT_29, T_LIT_30, T_LIT_31, T_LIT_32, T_LIT_33, T_LIT_34, T_LIT_35, T_LIT_36, T_LIT_37, T_LIT_38, T_LIT_39, T_LIT_40, T_LIT_41, T_LIT_42, T_LIT_43, T_LIT_44 }
+const FS_1: u128 = 0x1024000003fffffd00000e; // { T_IRIREF, T_LIT_10, T_LIT_12, T_LIT_13, T_LIT_14, T_LIT_15, T_LIT_16, T_LIT_17, T_LIT_18, T_LIT_19, T_LIT_20, T_LIT_21, T_LIT_22, T_LIT_23, T_LIT_24, T_LIT_25, T_LIT_26, T_LIT_27, T_LIT_28, T_LIT_29, T_LIT_30, T_LIT_31, T_LIT_32, T_LIT_33, T_LIT_34, T_LIT_35, T_LIT_60, T_LIT_63, T_LIT_70, T_PNAME_LN, T_PNAME_NS }
+const FS_2: u128 = 0x3fffffd000000; // { T_LIT_10, T_LIT_12, T_LIT_13, T_LIT_14, T_LIT_15, T_LIT_16, T_LIT_17, T_LIT_18, T_LIT_19, T_LIT_20, T_LIT_21, T_LIT_22, T_LIT_23, T_LIT_24, T_LIT_25, T_LIT_26, T_LIT_27, T_LIT_28, T_LIT_29, T_LIT_30, T_LIT_31, T_LIT_32, T_LIT_33, T_LIT_34, T_LIT_35 }
 const FS_3: u128 = 0x10007f8fffffffe110003e; // { T_ATPNAME_LN, T_ATPNAME_NS, T_IRIREF, T_LIT_10, T_LIT_15, T_LIT_16, T_LIT_17, T_LIT_18, T_LIT_19, T_LIT_20, T_LIT_21, T_LIT_22, T_LIT_23, T_LIT_24, T_LIT_25, T_LIT_26, T_LIT_27, T_LIT_28, T_LIT_29, T_LIT_30, T_LIT_31, T_LIT_32, T_LIT_33, T_LIT_34, T_LIT_35, T_LIT_36, T_LIT_37, T_LIT_38, T_LIT_39, T_LIT_40, T_LIT_41, T_LIT_42, T_LIT_43, T_LIT_44, T_LIT_45, T_LIT_49, T_LIT_50, T_LIT_51, T_LIT_52, T_LIT_53, T_LIT_54, T_LIT_55, T_LIT_56, T_LIT_6, T_LIT_70, T_PNAME_LN, T_PNAME_NS }
 const FS_4: u128 = 0x1c80000000000000003f8e; // { T_DECIMAL, T_DOUBLE, T_INTEGER, T_IRIREF, T_LIT_65, T_LIT_68, T_LIT_69, T_LIT_70, T_PNAME_LN, T_PNAME_NS, T_STRING_LITERAL_LONG_QUOTE, T_STRING_LITERAL_LONG_SINGLE_QUOTE, T_STRING_LITERAL_QUOTE, T_STRING_LITERAL_SINGLE_QUOTE }
 const FS_5: u128 = 0x1ca0000800000000003f8e; // { T_DECIMAL, T_DOUBLE, T_INTEGER, T_IRIREF, T_LIT_45, T_LIT_63, T_LIT_65, T_LIT_68, T_LIT_69, T_LIT_70, T_PNAME_LN, T_PNAME_NS, T_STRING_LITERAL_LONG_QUOTE, T_STRING_LITERAL_LONG_SINGLE_QUOTE, T_STRING_LITERAL_QUOTE, T_STRING_LITERAL_SINGLE_QUOTE }
@@ -708,12 +711,12 @@ if p + 1 > len { fl.hit_end = true; fail = true; } else if inp[p] == 62 { p += 1
 
 #[inline]
 fn in_pn_chars_base1(c: u32) -> bool {
-    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 192 && c <= 214) || (c >= 216 && c <= 246) || (c >= 248 && c <= 767) || (c >= 880 && c <= 893) || (c >= 895 && c <= 8191) || (c >= 8204 && c <= 8205) || (c >= 8304 && c <= 8591) || (c >= 11264 && c <= 12271) || (c >= 12289 && c <= 64975) || (c >= 65008 && c <= 65533) || (c >= 65536 && c <= 983039)
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 192 && c <= 214) || (c >= 216 && c <= 246) || (c >= 248 && c <= 767) || (c >= 880 && c <= 893) || (c >= 895 && c <= 8191) || (c >= 8204 && c <= 8205) || (c >= 8304 && c <= 8591) || (c >= 11264 && c <= 12271) || (c >= 12289 && c <= 55295) || (c >= 63744 && c <= 64975) || (c >= 65008 && c <= 65533) || (c >= 65536 && c <= 983039)
 }
 
 #[inline]
 fn in_pn_chars2(c: u32) -> bool {
-    (c == 45) || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c == 95) || (c >= 97 && c <= 122) || (c == 183) || (c >= 192 && c <= 214) || (c >= 216 && c <= 246) || (c >= 248 && c <= 893) || (c >= 895 && c <= 8191) || (c >= 8204 && c <= 8205) || (c >= 8255 && c <= 8256) || (c >= 8304 && c <= 8591) || (c >= 11264 && c <= 12271) || (c >= 12289 && c <= 64975) || (c >= 65008 && c <= 65533) || (c >= 65536 && c <= 983039)
+    (c == 45) || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c == 95) || (c >= 97 && c <= 122) || (c == 183) || (c >= 192 && c <= 214) || (c >= 216 && c <= 246) || (c >= 248 && c <= 893) || (c >= 895 && c <= 8191) || (c >= 8204 && c <= 8205) || (c >= 8255 && c <= 8256) || (c >= 8304 && c <= 8591) || (c >= 11264 && c <= 12271) || (c >= 12289 && c <= 55295) || (c >= 63744 && c <= 64975) || (c >= 65008 && c <= 65533) || (c >= 65536 && c <= 983039)
 }
 
 fn f_PN_PREFIX(inp: &[u8], i: usize, fl: &mut Fl) -> isize {
@@ -750,7 +753,7 @@ if p + 1 > len { fl.hit_end = true; fail = true; } else if inp[p] == 58 { p += 1
 
 #[inline]
 fn in_pn_chars_u3(c: u32) -> bool {
-    (c >= 65 && c <= 90) || (c == 95) || (c >= 97 && c <= 122) || (c >= 192 && c <= 214) || (c >= 216 && c <= 246) || (c >= 248 && c <= 767) || (c >= 880 && c <= 893) || (c >= 895 && c <= 8191) || (c >= 8204 && c <= 8205) || (c >= 8304 && c <= 8591) || (c >= 11264 && c <= 12271) || (c >= 12289 && c <= 64975) || (c >= 65008 && c <= 65533) || (c >= 65536 && c <= 983039)
+    (c >= 65 && c <= 90) || (c == 95) || (c >= 97 && c <= 122) || (c >= 192 && c <= 214) || (c >= 216 && c <= 246) || (c >= 248 && c <= 767) || (c >= 880 && c <= 893) || (c >= 895 && c <= 8191) || (c >= 8204 && c <= 8205) || (c >= 8304 && c <= 8591) || (c >= 11264 && c <= 12271) || (c >= 12289 && c <= 55295) || (c >= 63744 && c <= 64975) || (c >= 65008 && c <= 65533) || (c >= 65536 && c <= 983039)
 }
 
 fn f_PERCENT(inp: &[u8], i: usize, fl: &mut Fl) -> isize {
@@ -1401,7 +1404,7 @@ fn m_LIT_30(inp: &[u8], i: usize, fl: &mut Fl) -> isize {
     let mut p = i;
     let mut fail = false;
     fl.m_esc = false;
-    if p + 10 > len { fl.hit_end = true; fail = true; } else if inp[p] == 117 && inp[p + 1] == 110 && inp[p + 2] == 105 && inp[p + 3] == 113 && inp[p + 4] == 117 && inp[p + 5] == 101 && inp[p + 6] == 76 && inp[p + 7] == 97 && inp[p + 8] == 110 && inp[p + 9] == 103 { p += 10; } else { fail = true; }
+    if p + 6 > len { fl.hit_end = true; fail = true; } else if inp[p] == 101 && inp[p + 1] == 113 && inp[p + 2] == 117 && inp[p + 3] == 97 && inp[p + 4] == 108 && inp[p + 5] == 115 { p += 6; } else { fail = true; }
     if fail { -1 } else { p as isize }
 }
 
@@ -1410,7 +1413,7 @@ fn m_LIT_31(inp: &[u8], i: usize, fl: &mut Fl) -> isize {
     let mut p = i;
     let mut fail = false;
     fl.m_esc = false;
-    if p + 6 > len { fl.hit_end = true; fail = true; } else if inp[p] == 101 && inp[p + 1] == 113 && inp[p + 2] == 117 && inp[p + 3] == 97 && inp[p + 4] == 108 && inp[p + 5] == 115 { p += 6; } else { fail = true; }
+    if p + 8 > len { fl.hit_end = true; fail = true; } else if inp[p] == 100 && inp[p + 1] == 105 && inp[p + 2] == 115 && inp[p + 3] == 106 && inp[p + 4] == 111 && inp[p + 5] == 105 && inp[p + 6] == 110 && inp[p + 7] == 116 { p += 8; } else { fail = true; }
     if fail { -1 } else { p as isize }
 }
 
@@ -1419,7 +1422,7 @@ fn m_LIT_32(inp: &[u8], i: usize, fl: &mut Fl) -> isize {
     let mut p = i;
     let mut fail = false;
     fl.m_esc = false;
-    if p + 8 > len { fl.hit_end = true; fail = true; } else if inp[p] == 100 && inp[p + 1] == 105 && inp[p + 2] == 115 && inp[p + 3] == 106 && inp[p + 4] == 111 && inp[p + 5] == 105 && inp[p + 6] == 110 && inp[p + 7] == 116 { p += 8; } else { fail = true; }
+    if p + 6 > len { fl.hit_end = true; fail = true; } else if inp[p] == 99 && inp[p + 1] == 108 && inp[p + 2] == 111 && inp[p + 3] == 115 && inp[p + 4] == 101 && inp[p + 5] == 100 { p += 6; } else { fail = true; }
     if fail { -1 } else { p as isize }
 }
 
@@ -1428,7 +1431,7 @@ fn m_LIT_33(inp: &[u8], i: usize, fl: &mut Fl) -> isize {
     let mut p = i;
     let mut fail = false;
     fl.m_esc = false;
-    if p + 8 > len { fl.hit_end = true; fail = true; } else if inp[p] == 108 && inp[p + 1] == 101 && inp[p + 2] == 115 && inp[p + 3] == 115 && inp[p + 4] == 84 && inp[p + 5] == 104 && inp[p + 6] == 97 && inp[p + 7] == 110 { p += 8; } else { fail = true; }
+    if p + 17 > len { fl.hit_end = true; fail = true; } else if inp[p] == 105 && inp[p + 1] == 103 && inp[p + 2] == 110 && inp[p + 3] == 111 && inp[p + 4] == 114 && inp[p + 5] == 101 && inp[p + 6] == 100 && inp[p + 7] == 80 && inp[p + 8] == 114 && inp[p + 9] == 111 && inp[p + 10] == 112 && inp[p + 11] == 101 && inp[p + 12] == 114 && inp[p + 13] == 116 && inp[p + 14] == 105 && inp[p + 15] == 101 && inp[p + 16] == 115 { p += 17; } else { fail = true; }
     if fail { -1 } else { p as isize }
 }
 
@@ -1437,7 +1440,7 @@ fn m_LIT_34(inp: &[u8], i: usize, fl: &mut Fl) -> isize {
     let mut p = i;
     let mut fail = false;
     fl.m_esc = false;
-    if p + 16 > len { fl.hit_end = true; fail = true; } else if inp[p] == 108 && inp[p + 1] == 101 && inp[p + 2] == 115 && inp[p + 3] == 115 && inp[p + 4] == 84 && inp[p + 5] == 104 && inp[p + 6] == 97 && inp[p + 7] == 110 && inp[p + 8] == 79 && inp[p + 9] == 114 && inp[p + 10] == 69 && inp[p + 11] == 113 && inp[p + 12] == 117 && inp[p + 13] == 97 && inp[p + 14] == 108 && inp[p + 15] == 115 { p += 16; } else { fail = true; }
+    if p + 8 > len { fl.hit_end = true; fail = true; } else if inp[p] == 104 && inp[p + 1] == 97 && inp[p + 2] == 115 && inp[p + 3] == 86 && inp[p + 4] == 97 && inp[p + 5] == 108 && inp[p + 6] == 117 && inp[p + 7] == 101 { p += 8; } else { fail = true; }
     if fail { -1 } else { p as isize }
 }
 
@@ -1446,7 +1449,7 @@ fn m_LIT_35(inp: &[u8], i: usize, fl: &mut Fl) -> isize {
     let mut p = i;
     let mut fail = false;
     fl.m_esc = false;
-    if p + 19 > len { fl.hit_end = true; fail = true; } else if inp[p] == 113 && inp[p + 1] == 117 && inp[p + 2] == 97 && inp[p + 3] == 108 && inp[p + 4] == 105 && inp[p + 5] == 102 && inp[p + 6] == 105 && inp[p + 7] == 101 && inp[p + 8] == 100 && inp[p + 9] == 86 && inp[p + 10] == 97 && inp[p + 11] == 108 && inp[p + 12] == 117 && inp[p + 13] == 101 && inp[p + 14] == 83 && inp[p + 15] == 104 && inp[p + 16] == 97 && inp[p + 17] == 112 && inp[p + 18] == 101 { p += 19; } else { fail = true; }
+    if p + 2 > len { fl.hit_end = true; fail = true; } else if inp[p] == 105 && inp[p + 1] == 110 { p += 2; } else { fail = true; }
     if fail { -1 } else { p as isize }
 }
 
@@ -1455,7 +1458,7 @@ fn m_LIT_36(inp: &[u8], i: usize, fl: &mut Fl) -> isize {
     let mut p = i;
     let mut fail = false;
     fl.m_esc = false;
-    if p + 17 > len { fl.hit_end = true; fail = true; } else if inp[p] == 113 && inp[p + 1] == 117 && inp[p + 2] == 97 && inp[p + 3] == 108 && inp[p + 4] == 105 && inp[p + 5] == 102 && inp[p + 6] == 105 && inp[p + 7] == 101 && inp[p + 8] == 100 && inp[p + 9] == 77 && inp[p + 10] == 105 && inp[p + 11] == 110 && inp[p + 12] == 67 && inp[p + 13] == 111 && inp[p + 14] == 117 && inp[p + 15] == 110 && inp[p + 16] == 116 { p += 17; } else { fail = true; }
+    if p + 10 > len { fl.hit_end = true; fail = true; } else if inp[p] == 117 && inp[p + 1] == 110 && inp[p + 2] == 105 && inp[p + 3] == 113 && inp[p + 4] == 117 && inp[p + 5] == 101 && inp[p + 6] == 76 && inp[p + 7] == 97 && inp[p + 8] == 110 && inp[p + 9] == 103 { p += 10; } else { fail = true; }
     if fail { -1 } else { p as isize }
 }
 
@@ -1464,7 +1467,7 @@ fn m_LIT_37(inp: &[u8], i: usize, fl: &mut Fl) -> isize {
     let mut p = i;
     let mut fail = false;
     fl.m_esc = false;
-    if p + 17 > len { fl.hit_end = true; fail = true; } else if inp[p] == 113 && inp[p + 1] == 117 && inp[p + 2] == 97 && inp[p + 3] == 108 && inp[p + 4] == 105 && inp[p + 5] == 102 && inp[p + 6] == 105 && inp[p + 7] == 101 && inp[p + 8] == 100 && inp[p + 9] == 77 && inp[p + 10] == 97 && inp[p + 11] == 120 && inp[p + 12] == 67 && inp[p + 13] == 111 && inp[p + 14] == 117 && inp[p + 15] == 110 && inp[p + 16] == 116 { p += 17; } else { fail = true; }
+    if p + 8 > len { fl.hit_end = true; fail = true; } else if inp[p] == 108 && inp[p + 1] == 101 && inp[p + 2] == 115 && inp[p + 3] == 115 && inp[p + 4] == 84 && inp[p + 5] == 104 && inp[p + 6] == 97 && inp[p + 7] == 110 { p += 8; } else { fail = true; }
     if fail { -1 } else { p as isize }
 }
 
@@ -1473,7 +1476,7 @@ fn m_LIT_38(inp: &[u8], i: usize, fl: &mut Fl) -> isize {
     let mut p = i;
     let mut fail = false;
     fl.m_esc = false;
-    if p + 28 > len { fl.hit_end = true; fail = true; } else if inp[p] == 113 && inp[p + 1] == 117 && inp[p + 2] == 97 && inp[p + 3] == 108 && inp[p + 4] == 105 && inp[p + 5] == 102 && inp[p + 6] == 105 && inp[p + 7] == 101 && inp[p + 8] == 100 && inp[p + 9] == 86 && inp[p + 10] == 97 && inp[p + 11] == 108 && inp[p + 12] == 117 && inp[p + 13] == 101 && inp[p + 14] == 83 && inp[p + 15] == 104 && inp[p + 16] == 97 && inp[p + 17] == 112 && inp[p + 18] == 101 && inp[p + 19] == 115 && inp[p + 20] == 68 && inp[p + 21] == 105 && inp[p + 22] == 115 && inp[p + 23] == 106 && inp[p + 24] == 111 && inp[p + 25] == 105 && inp[p + 26] == 110 && inp[p + 27] == 116 { p += 28; } else { fail = true; }
+    if p + 16 > len { fl.hit_end = true; fail = true; } else if inp[p] == 108 && inp[p + 1] == 101 && inp[p + 2] == 115 && inp[p + 3] == 115 && inp[p + 4] == 84 && inp[p + 5] == 104 && inp[p + 6] == 97 && inp[p + 7] == 110 && inp[p + 8] == 79 && inp[p + 9] == 114 && inp[p + 10] == 69 && inp[p + 11] == 113 && inp[p + 12] == 117 && inp[p + 13] == 97 && inp[p + 14] == 108 && inp[p + 15] == 115 { p += 16; } else { fail = true; }
     if fail { -1 } else { p as isize }
 }
 
@@ -1482,7 +1485,7 @@ fn m_LIT_39(inp: &[u8], i: usize, fl: &mut Fl) -> isize {
     let mut p = i;
     let mut fail = false;
     fl.m_esc = false;
-    if p + 6 > len { fl.hit_end = true; fail = true; } else if inp[p] == 99 && inp[p + 1] == 108 && inp[p + 2] == 111 && inp[p + 3] == 115 && inp[p + 4] == 101 && inp[p + 5] == 100 { p += 6; } else { fail = true; }
+    if p + 19 > len { fl.hit_end = true; fail = true; } else if inp[p] == 113 && inp[p + 1] == 117 && inp[p + 2] == 97 && inp[p + 3] == 108 && inp[p + 4] == 105 && inp[p + 5] == 102 && inp[p + 6] == 105 && inp[p + 7] == 101 && inp[p + 8] == 100 && inp[p + 9] == 86 && inp[p + 10] == 97 && inp[p + 11] == 108 && inp[p + 12] == 117 && inp[p + 13] == 101 && inp[p + 14] == 83 && inp[p + 15] == 104 && inp[p + 16] == 97 && inp[p + 17] == 112 && inp[p + 18] == 101 { p += 19; } else { fail = true; }
     if fail { -1 } else { p as isize }
 }
 
@@ -1491,7 +1494,7 @@ fn m_LIT_40(inp: &[u8], i: usize, fl: &mut Fl) -> isize {
     let mut p = i;
     let mut fail = false;
     fl.m_esc = false;
-    if p + 17 > len { fl.hit_end = true; fail = true; } else if inp[p] == 105 && inp[p + 1] == 103 && inp[p + 2] == 110 && inp[p + 3] == 111 && inp[p + 4] == 114 && inp[p + 5] == 101 && inp[p + 6] == 100 && inp[p + 7] == 80 && inp[p + 8] == 114 && inp[p + 9] == 111 && inp[p + 10] == 112 && inp[p + 11] == 101 && inp[p + 12] == 114 && inp[p + 13] == 116 && inp[p + 14] == 105 && inp[p + 15] == 101 && inp[p + 16] == 115 { p += 17; } else { fail = true; }
+    if p + 17 > len { fl.hit_end = true; fail = true; } else if inp[p] == 113 && inp[p + 1] == 117 && inp[p + 2] == 97 && inp[p + 3] == 108 && inp[p + 4] == 105 && inp[p + 5] == 102 && inp[p + 6] == 105 && inp[p + 7] == 101 && inp[p + 8] == 100 && inp[p + 9] == 77 && inp[p + 10] == 105 && inp[p + 11] == 110 && inp[p + 12] == 67 && inp[p + 13] == 111 && inp[p + 14] == 117 && inp[p + 15] == 110 && inp[p + 16] == 116 { p += 17; } else { fail = true; }
     if fail { -1 } else { p as isize }
 }
 
@@ -1500,7 +1503,7 @@ fn m_LIT_41(inp: &[u8], i: usize, fl: &mut Fl) -> isize {
     let mut p = i;
     let mut fail = false;
     fl.m_esc = false;
-    if p + 8 > len { fl.hit_end = true; fail = true; } else if inp[p] == 104 && inp[p + 1] == 97 && inp[p + 2] == 115 && inp[p + 3] == 86 && inp[p + 4] == 97 && inp[p + 5] == 108 && inp[p + 6] == 117 && inp[p + 7] == 101 { p += 8; } else { fail = true; }
+    if p + 17 > len { fl.hit_end = true; fail = true; } else if inp[p] == 113 && inp[p + 1] == 117 && inp[p + 2] == 97 && inp[p + 3] == 108 && inp[p + 4] == 105 && inp[p + 5] == 102 && inp[p + 6] == 105 && inp[p + 7] == 101 && inp[p + 8] == 100 && inp[p + 9] == 77 && inp[p + 10] == 97 && inp[p + 11] == 120 && inp[p + 12] == 67 && inp[p + 13] == 111 && inp[p + 14] == 117 && inp[p + 15] == 110 && inp[p + 16] == 116 { p += 17; } else { fail = true; }
     if fail { -1 } else { p as isize }
 }
 
@@ -1509,7 +1512,7 @@ fn m_LIT_42(inp: &[u8], i: usize, fl: &mut Fl) -> isize {
     let mut p = i;
     let mut fail = false;
     fl.m_esc = false;
-    if p + 2 > len { fl.hit_end = true; fail = true; } else if inp[p] == 105 && inp[p + 1] == 110 { p += 2; } else { fail = true; }
+    if p + 28 > len { fl.hit_end = true; fail = true; } else if inp[p] == 113 && inp[p + 1] == 117 && inp[p + 2] == 97 && inp[p + 3] == 108 && inp[p + 4] == 105 && inp[p + 5] == 102 && inp[p + 6] == 105 && inp[p + 7] == 101 && inp[p + 8] == 100 && inp[p + 9] == 86 && inp[p + 10] == 97 && inp[p + 11] == 108 && inp[p + 12] == 117 && inp[p + 13] == 101 && inp[p + 14] == 83 && inp[p + 15] == 104 && inp[p + 16] == 97 && inp[p + 17] == 112 && inp[p + 18] == 101 && inp[p + 19] == 115 && inp[p + 20] == 68 && inp[p + 21] == 105 && inp[p + 22] == 115 && inp[p + 23] == 106 && inp[p + 24] == 111 && inp[p + 25] == 105 && inp[p + 26] == 110 && inp[p + 27] == 116 { p += 28; } else { fail = true; }
     if fail { -1 } else { p as isize }
 }
 
@@ -1956,19 +1959,19 @@ impl<'i, F: FnMut(Triple)> Machine<'i, F> {
             kc26: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#pattern")),
             kc27: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#flags")),
             kc28: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#languageIn")),
-            kc29: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#uniqueLang")),
-            kc30: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#equals")),
-            kc31: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#disjoint")),
-            kc32: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#lessThan")),
-            kc33: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#lessThanOrEquals")),
-            kc34: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#qualifiedValueShape")),
-            kc35: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#qualifiedMinCount")),
-            kc36: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#qualifiedMaxCount")),
-            kc37: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#qualifiedValueShapesDisjoint")),
-            kc38: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#closed")),
-            kc39: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#ignoredProperties")),
-            kc40: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#hasValue")),
-            kc41: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#in")),
+            kc29: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#equals")),
+            kc30: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#disjoint")),
+            kc31: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#closed")),
+            kc32: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#ignoredProperties")),
+            kc33: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#hasValue")),
+            kc34: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#in")),
+            kc35: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#uniqueLang")),
+            kc36: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#lessThan")),
+            kc37: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#lessThanOrEquals")),
+            kc38: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#qualifiedValueShape")),
+            kc39: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#qualifiedMinCount")),
+            kc40: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#qualifiedMaxCount")),
+            kc41: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#qualifiedValueShapesDisjoint")),
             kc42: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#reifierShape")),
             kc43: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#reificationRequired")),
             kc44: Term::NamedNode(Rc::from("http://www.w3.org/ns/shacl#property")),
@@ -2218,19 +2221,19 @@ fn next_token(&mut self) -> Result<(), PErr> {
             e = m_PNAME_LN(inp, self.pos, &mut fl); if e > best { best = e; bk = T_PNAME_LN; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
             else if e < 0 && fl.m0 > best { best = fl.m0; bk = T_PNAME_NS; b_esc = false; b_m0 = -1; b_md = -1; }
             e = m_LIT_18(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_18; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
-            e = m_LIT_39(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_39; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
+            e = m_LIT_32(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_32; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
         }
         100 => {
             e = m_PNAME_LN(inp, self.pos, &mut fl); if e > best { best = e; bk = T_PNAME_LN; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
             else if e < 0 && fl.m0 > best { best = fl.m0; bk = T_PNAME_NS; b_esc = false; b_m0 = -1; b_md = -1; }
             e = m_LIT_15(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_15; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
             e = m_LIT_19(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_19; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
-            e = m_LIT_32(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_32; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
+            e = m_LIT_31(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_31; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
         }
         101 => {
             e = m_PNAME_LN(inp, self.pos, &mut fl); if e > best { best = e; bk = T_PNAME_LN; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
             else if e < 0 && fl.m0 > best { best = fl.m0; bk = T_PNAME_NS; b_esc = false; b_m0 = -1; b_md = -1; }
-            e = m_LIT_31(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_31; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
+            e = m_LIT_30(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_30; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
         }
         102 => {
             e = m_PNAME_LN(inp, self.pos, &mut fl); if e > best { best = e; bk = T_PNAME_LN; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
@@ -2241,20 +2244,20 @@ fn next_token(&mut self) -> Result<(), PErr> {
         104 => {
             e = m_PNAME_LN(inp, self.pos, &mut fl); if e > best { best = e; bk = T_PNAME_LN; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
             else if e < 0 && fl.m0 > best { best = fl.m0; bk = T_PNAME_NS; b_esc = false; b_m0 = -1; b_md = -1; }
-            e = m_LIT_41(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_41; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
+            e = m_LIT_34(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_34; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
         }
         105 => {
             e = m_PNAME_LN(inp, self.pos, &mut fl); if e > best { best = e; bk = T_PNAME_LN; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
             else if e < 0 && fl.m0 > best { best = fl.m0; bk = T_PNAME_NS; b_esc = false; b_m0 = -1; b_md = -1; }
-            e = m_LIT_40(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_40; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
-            e = m_LIT_42(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_42; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
+            e = m_LIT_33(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_33; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
+            e = m_LIT_35(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_35; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
         }
         108 => {
             e = m_PNAME_LN(inp, self.pos, &mut fl); if e > best { best = e; bk = T_PNAME_LN; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
             else if e < 0 && fl.m0 > best { best = fl.m0; bk = T_PNAME_NS; b_esc = false; b_m0 = -1; b_md = -1; }
             e = m_LIT_29(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_29; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
-            e = m_LIT_33(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_33; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
-            e = m_LIT_34(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_34; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
+            e = m_LIT_37(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_37; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
+            e = m_LIT_38(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_38; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
         }
         109 => {
             e = m_PNAME_LN(inp, self.pos, &mut fl); if e > best { best = e; bk = T_PNAME_LN; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
@@ -2280,10 +2283,10 @@ fn next_token(&mut self) -> Result<(), PErr> {
         113 => {
             e = m_PNAME_LN(inp, self.pos, &mut fl); if e > best { best = e; bk = T_PNAME_LN; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
             else if e < 0 && fl.m0 > best { best = fl.m0; bk = T_PNAME_NS; b_esc = false; b_m0 = -1; b_md = -1; }
-            e = m_LIT_35(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_35; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
-            e = m_LIT_36(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_36; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
-            e = m_LIT_37(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_37; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
-            e = m_LIT_38(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_38; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
+            e = m_LIT_39(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_39; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
+            e = m_LIT_40(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_40; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
+            e = m_LIT_41(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_41; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
+            e = m_LIT_42(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_42; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
         }
         114 => {
             e = m_PNAME_LN(inp, self.pos, &mut fl); if e > best { best = e; bk = T_PNAME_LN; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
@@ -2309,7 +2312,7 @@ fn next_token(&mut self) -> Result<(), PErr> {
         117 => {
             e = m_PNAME_LN(inp, self.pos, &mut fl); if e > best { best = e; bk = T_PNAME_LN; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
             else if e < 0 && fl.m0 > best { best = fl.m0; bk = T_PNAME_NS; b_esc = false; b_m0 = -1; b_md = -1; }
-            e = m_LIT_30(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_30; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
+            e = m_LIT_36(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_36; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
         }
         123 => {
             e = m_LIT_6(inp, self.pos, &mut fl); if e > best { best = e; bk = T_LIT_6; b_esc = fl.m_esc; b_m0 = fl.m0; b_md = fl.m_d; }
@@ -2401,7 +2404,7 @@ self.next_token()?;
 if self.tk != T_IRIREF { return Err(self.perr_exp(T_IRIREF)); }
 let i: Rc<str> = if self.t_esc { rc_from_string(unesc_u(&self.inp[self.ts + 1..self.te - 1]).map_err(|_| self.perr("INVALID_CODEPOINT"))?) } else { Rc::from(&self.inp[self.ts + 1..self.te - 1]) };
 self.next_token()?;
-self.emit_q(Term::NamedNode(Rc::from(self.env_base.as_str())), self.kc2.clone(), Term::NamedNode(i.clone()));
+self.emit_q(nn(resolve_iri(&self.env_base, "")), self.kc2.clone(), nn(resolve_iri(&self.env_base, i.as_ref())));
 Ok(())
 }
 
@@ -2487,7 +2490,7 @@ fn p_constraint(&mut self, n: Term) -> Result<(), PErr> {
 self.depth += 1;
 if self.depth > 512 { return Err(self.perr("MAXDEPTH")); }
 match self.tk {
-T_LIT_10 | T_LIT_12 | T_LIT_13 | T_LIT_14 | T_LIT_15 | T_LIT_16 | T_LIT_17 | T_LIT_18 | T_LIT_19 | T_LIT_20 | T_LIT_21 | T_LIT_22 | T_LIT_23 | T_LIT_24 | T_LIT_25 | T_LIT_26 | T_LIT_27 | T_LIT_28 | T_LIT_29 | T_LIT_30 | T_LIT_31 | T_LIT_32 | T_LIT_33 | T_LIT_34 | T_LIT_35 | T_LIT_36 | T_LIT_37 | T_LIT_38 | T_LIT_39 | T_LIT_40 | T_LIT_41 | T_LIT_42 | T_LIT_43 | T_LIT_44 => {
+T_LIT_10 | T_LIT_12 | T_LIT_13 | T_LIT_14 | T_LIT_15 | T_LIT_16 | T_LIT_17 | T_LIT_18 | T_LIT_19 | T_LIT_20 | T_LIT_21 | T_LIT_22 | T_LIT_23 | T_LIT_24 | T_LIT_25 | T_LIT_26 | T_LIT_27 | T_LIT_28 | T_LIT_29 | T_LIT_30 | T_LIT_31 | T_LIT_32 | T_LIT_33 | T_LIT_34 | T_LIT_35 => {
 loop {
 self.p_nodeOrEmit(n.clone())?;
 if !((FS_2 >> self.tk) & 1 != 0) { break; }
@@ -2501,7 +2504,7 @@ if self.tk != T_LIT_8 { return Err(self.perr_exp(T_LIT_8)); }
 self.next_token()?;
 }
 _ => {
-return Err(self.perr_alt(&[T_IRIREF, T_LIT_10, T_LIT_12, T_LIT_13, T_LIT_14, T_LIT_15, T_LIT_16, T_LIT_17, T_LIT_18, T_LIT_19, T_LIT_20, T_LIT_21, T_LIT_22, T_LIT_23, T_LIT_24, T_LIT_25, T_LIT_26, T_LIT_27, T_LIT_28, T_LIT_29, T_LIT_30, T_LIT_31, T_LIT_32, T_LIT_33, T_LIT_34, T_LIT_35, T_LIT_36, T_LIT_37, T_LIT_38, T_LIT_39, T_LIT_40, T_LIT_41, T_LIT_42, T_LIT_43, T_LIT_44, T_LIT_60, T_LIT_63, T_LIT_70, T_PNAME_LN, T_PNAME_NS]));
+return Err(self.perr_alt(&[T_IRIREF, T_LIT_10, T_LIT_12, T_LIT_13, T_LIT_14, T_LIT_15, T_LIT_16, T_LIT_17, T_LIT_18, T_LIT_19, T_LIT_20, T_LIT_21, T_LIT_22, T_LIT_23, T_LIT_24, T_LIT_25, T_LIT_26, T_LIT_27, T_LIT_28, T_LIT_29, T_LIT_30, T_LIT_31, T_LIT_32, T_LIT_33, T_LIT_34, T_LIT_35, T_LIT_60, T_LIT_63, T_LIT_70, T_PNAME_LN, T_PNAME_NS]));
 }
 }
 self.depth -= 1;
@@ -2561,7 +2564,7 @@ Ok(_v)
 fn p_nodeNot(&mut self) -> Result<(Term, Term), PErr> {
 let _v: (Term, Term);
 match self.tk {
-T_LIT_12 | T_LIT_13 | T_LIT_14 | T_LIT_15 | T_LIT_16 | T_LIT_17 | T_LIT_18 | T_LIT_19 | T_LIT_20 | T_LIT_21 | T_LIT_22 | T_LIT_23 | T_LIT_24 | T_LIT_25 | T_LIT_26 | T_LIT_27 | T_LIT_28 | T_LIT_29 | T_LIT_30 | T_LIT_31 | T_LIT_32 | T_LIT_33 | T_LIT_34 | T_LIT_35 | T_LIT_36 | T_LIT_37 | T_LIT_38 | T_LIT_39 | T_LIT_40 | T_LIT_41 | T_LIT_42 | T_LIT_43 | T_LIT_44 => {
+T_LIT_12 | T_LIT_13 | T_LIT_14 | T_LIT_15 | T_LIT_16 | T_LIT_17 | T_LIT_18 | T_LIT_19 | T_LIT_20 | T_LIT_21 | T_LIT_22 | T_LIT_23 | T_LIT_24 | T_LIT_25 | T_LIT_26 | T_LIT_27 | T_LIT_28 | T_LIT_29 | T_LIT_30 | T_LIT_31 | T_LIT_32 | T_LIT_33 | T_LIT_34 | T_LIT_35 => {
 let p = self.p_nodeValue()?;
 _v = p.clone();
 }
@@ -2573,7 +2576,7 @@ self.emit_q(b.clone(), q.0.clone(), q.1.clone());
 _v = (self.kc10.clone(), b.clone());
 }
 _ => {
-return Err(self.perr_alt(&[T_LIT_10, T_LIT_12, T_LIT_13, T_LIT_14, T_LIT_15, T_LIT_16, T_LIT_17, T_LIT_18, T_LIT_19, T_LIT_20, T_LIT_21, T_LIT_22, T_LIT_23, T_LIT_24, T_LIT_25, T_LIT_26, T_LIT_27, T_LIT_28, T_LIT_29, T_LIT_30, T_LIT_31, T_LIT_32, T_LIT_33, T_LIT_34, T_LIT_35, T_LIT_36, T_LIT_37, T_LIT_38, T_LIT_39, T_LIT_40, T_LIT_41, T_LIT_42, T_LIT_43, T_LIT_44]));
+return Err(self.perr_alt(&[T_LIT_10, T_LIT_12, T_LIT_13, T_LIT_14, T_LIT_15, T_LIT_16, T_LIT_17, T_LIT_18, T_LIT_19, T_LIT_20, T_LIT_21, T_LIT_22, T_LIT_23, T_LIT_24, T_LIT_25, T_LIT_26, T_LIT_27, T_LIT_28, T_LIT_29, T_LIT_30, T_LIT_31, T_LIT_32, T_LIT_33, T_LIT_34, T_LIT_35]));
 }
 }
 Ok(_v)
@@ -2596,12 +2599,12 @@ T_LIT_12 | T_LIT_13 | T_LIT_14 => {
 let t = self.p_targetName()?;
 _v = t.clone();
 }
-T_LIT_15 | T_LIT_16 | T_LIT_17 | T_LIT_18 | T_LIT_19 | T_LIT_20 | T_LIT_21 | T_LIT_22 | T_LIT_23 | T_LIT_24 | T_LIT_25 | T_LIT_26 | T_LIT_27 | T_LIT_28 | T_LIT_29 | T_LIT_30 | T_LIT_31 | T_LIT_32 | T_LIT_33 | T_LIT_34 | T_LIT_35 | T_LIT_36 | T_LIT_37 | T_LIT_38 | T_LIT_39 | T_LIT_40 | T_LIT_41 | T_LIT_42 | T_LIT_43 | T_LIT_44 => {
-let p = self.p_paramName()?;
+T_LIT_15 | T_LIT_16 | T_LIT_17 | T_LIT_18 | T_LIT_19 | T_LIT_20 | T_LIT_21 | T_LIT_22 | T_LIT_23 | T_LIT_24 | T_LIT_25 | T_LIT_26 | T_LIT_27 | T_LIT_28 | T_LIT_29 | T_LIT_30 | T_LIT_31 | T_LIT_32 | T_LIT_33 | T_LIT_34 | T_LIT_35 => {
+let p = self.p_nodeConstraint()?;
 _v = p.clone();
 }
 _ => {
-return Err(self.perr_alt(&[T_LIT_12, T_LIT_13, T_LIT_14, T_LIT_15, T_LIT_16, T_LIT_17, T_LIT_18, T_LIT_19, T_LIT_20, T_LIT_21, T_LIT_22, T_LIT_23, T_LIT_24, T_LIT_25, T_LIT_26, T_LIT_27, T_LIT_28, T_LIT_29, T_LIT_30, T_LIT_31, T_LIT_32, T_LIT_33, T_LIT_34, T_LIT_35, T_LIT_36, T_LIT_37, T_LIT_38, T_LIT_39, T_LIT_40, T_LIT_41, T_LIT_42, T_LIT_43, T_LIT_44]));
+return Err(self.perr_alt(&[T_LIT_12, T_LIT_13, T_LIT_14, T_LIT_15, T_LIT_16, T_LIT_17, T_LIT_18, T_LIT_19, T_LIT_20, T_LIT_21, T_LIT_22, T_LIT_23, T_LIT_24, T_LIT_25, T_LIT_26, T_LIT_27, T_LIT_28, T_LIT_29, T_LIT_30, T_LIT_31, T_LIT_32, T_LIT_33, T_LIT_34, T_LIT_35]));
 }
 }
 Ok(_v)
@@ -2629,7 +2632,7 @@ return Err(self.perr_alt(&[T_LIT_12, T_LIT_13, T_LIT_14]));
 Ok(_v)
 }
 
-fn p_paramName(&mut self) -> Result<Term, PErr> {
+fn p_nodeConstraint(&mut self) -> Result<Term, PErr> {
 let _v: Term;
 match self.tk {
 T_LIT_15 => {
@@ -2716,9 +2719,87 @@ T_LIT_35 => {
 self.next_token()?;
 _v = self.kc34.clone();
 }
+_ => {
+return Err(self.perr_alt(&[T_LIT_15, T_LIT_16, T_LIT_17, T_LIT_18, T_LIT_19, T_LIT_20, T_LIT_21, T_LIT_22, T_LIT_23, T_LIT_24, T_LIT_25, T_LIT_26, T_LIT_27, T_LIT_28, T_LIT_29, T_LIT_30, T_LIT_31, T_LIT_32, T_LIT_33, T_LIT_34, T_LIT_35]));
+}
+}
+Ok(_v)
+}
+
+fn p_paramName(&mut self) -> Result<Term, PErr> {
+let _v: Term;
+match self.tk {
+T_LIT_15 => {
+self.next_token()?;
+_v = self.kc14.clone();
+}
+T_LIT_16 => {
+self.next_token()?;
+_v = self.kc15.clone();
+}
+T_LIT_17 => {
+self.next_token()?;
+_v = self.kc16.clone();
+}
+T_LIT_18 => {
+self.next_token()?;
+_v = self.kc17.clone();
+}
+T_LIT_19 => {
+self.next_token()?;
+_v = self.kc18.clone();
+}
+T_LIT_20 => {
+self.next_token()?;
+_v = self.kc19.clone();
+}
+T_LIT_21 => {
+self.next_token()?;
+_v = self.kc20.clone();
+}
+T_LIT_22 => {
+self.next_token()?;
+_v = self.kc21.clone();
+}
+T_LIT_23 => {
+self.next_token()?;
+_v = self.kc22.clone();
+}
+T_LIT_24 => {
+self.next_token()?;
+_v = self.kc23.clone();
+}
+T_LIT_25 => {
+self.next_token()?;
+_v = self.kc24.clone();
+}
+T_LIT_26 => {
+self.next_token()?;
+_v = self.kc25.clone();
+}
+T_LIT_27 => {
+self.next_token()?;
+_v = self.kc26.clone();
+}
+T_LIT_28 => {
+self.next_token()?;
+_v = self.kc27.clone();
+}
+T_LIT_29 => {
+self.next_token()?;
+_v = self.kc28.clone();
+}
 T_LIT_36 => {
 self.next_token()?;
 _v = self.kc35.clone();
+}
+T_LIT_30 => {
+self.next_token()?;
+_v = self.kc29.clone();
+}
+T_LIT_31 => {
+self.next_token()?;
+_v = self.kc30.clone();
 }
 T_LIT_37 => {
 self.next_token()?;
@@ -2743,6 +2824,22 @@ _v = self.kc40.clone();
 T_LIT_42 => {
 self.next_token()?;
 _v = self.kc41.clone();
+}
+T_LIT_32 => {
+self.next_token()?;
+_v = self.kc31.clone();
+}
+T_LIT_33 => {
+self.next_token()?;
+_v = self.kc32.clone();
+}
+T_LIT_34 => {
+self.next_token()?;
+_v = self.kc33.clone();
+}
+T_LIT_35 => {
+self.next_token()?;
+_v = self.kc34.clone();
 }
 T_LIT_43 => {
 self.next_token()?;
@@ -3222,17 +3319,14 @@ _v = v.clone();
 }
 T_LIT_45 => {
 self.next_token()?;
-let h = self.fresh_bn();
-let mut b: Option<Term> = None;
+let mut inner: Option<Term> = None;
 if (FS_4 >> self.tk) & 1 != 0 {
-b = Some(self.p_arrayBody(h.clone())?);
+inner = Some(self.p_arrayBody()?);
 }
 if self.tk != T_LIT_47 { return Err(self.perr_exp(T_LIT_47)); }
 self.next_token()?;
-if b.is_none() {
-self.emit_q(h.clone(), self.kc8.clone(), self.kc9.clone());
-}
-_v = h.clone();
+let _t0: Term = match inner.clone() { Some(_x) => _x, None => self.kc9.clone() };
+_v = _t0.clone();
 }
 _ => {
 return Err(self.perr_alt(&[T_DECIMAL, T_DOUBLE, T_INTEGER, T_IRIREF, T_LIT_45, T_LIT_65, T_LIT_68, T_LIT_69, T_LIT_70, T_PNAME_LN, T_PNAME_NS, T_STRING_LITERAL_LONG_QUOTE, T_STRING_LITERAL_LONG_SINGLE_QUOTE, T_STRING_LITERAL_QUOTE, T_STRING_LITERAL_SINGLE_QUOTE]));
@@ -3241,9 +3335,10 @@ return Err(self.perr_alt(&[T_DECIMAL, T_DOUBLE, T_INTEGER, T_IRIREF, T_LIT_45, T
 Ok(_v)
 }
 
-fn p_arrayBody(&mut self, h: Term) -> Result<Term, PErr> {
+fn p_arrayBody(&mut self) -> Result<Term, PErr> {
 let _v: Term;
 let o = self.p_iriOrLiteral()?;
+let h = self.fresh_bn();
 self.emit_q(h.clone(), self.kc7.clone(), o.clone());
 let mut prev: Term = h.clone();
 'tl4: loop {
@@ -3765,11 +3860,11 @@ fn fm_LANG_DIR(s: &str) -> bool {
 }
 
 #[inline]
-fn pn_first(c: u32) -> bool { (c >= 48 && c <= 58) || (c >= 65 && c <= 90) || c == 95 || (c >= 97 && c <= 122) || (c >= 192 && c <= 214) || (c >= 216 && c <= 246) || (c >= 248 && c <= 767) || (c >= 880 && c <= 893) || (c >= 895 && c <= 8191) || (c >= 8204 && c <= 8205) || (c >= 8304 && c <= 8591) || (c >= 11264 && c <= 12271) || (c >= 12289 && c <= 64975) || (c >= 65008 && c <= 65533) || (c >= 65536 && c <= 983039) }
+fn pn_first(c: u32) -> bool { (c >= 48 && c <= 58) || (c >= 65 && c <= 90) || c == 95 || (c >= 97 && c <= 122) || (c >= 192 && c <= 214) || (c >= 216 && c <= 246) || (c >= 248 && c <= 767) || (c >= 880 && c <= 893) || (c >= 895 && c <= 8191) || (c >= 8204 && c <= 8205) || (c >= 8304 && c <= 8591) || (c >= 11264 && c <= 12271) || (c >= 12289 && c <= 55295) || (c >= 63744 && c <= 64975) || (c >= 65008 && c <= 65533) || (c >= 65536 && c <= 983039) }
 #[inline]
-fn pn_mid(c: u32) -> bool { (c >= 45 && c <= 46) || (c >= 48 && c <= 58) || (c >= 65 && c <= 90) || c == 95 || (c >= 97 && c <= 122) || c == 183 || (c >= 192 && c <= 214) || (c >= 216 && c <= 246) || (c >= 248 && c <= 893) || (c >= 895 && c <= 8191) || (c >= 8204 && c <= 8205) || (c >= 8255 && c <= 8256) || (c >= 8304 && c <= 8591) || (c >= 11264 && c <= 12271) || (c >= 12289 && c <= 64975) || (c >= 65008 && c <= 65533) || (c >= 65536 && c <= 983039) }
+fn pn_mid(c: u32) -> bool { (c >= 45 && c <= 46) || (c >= 48 && c <= 58) || (c >= 65 && c <= 90) || c == 95 || (c >= 97 && c <= 122) || c == 183 || (c >= 192 && c <= 214) || (c >= 216 && c <= 246) || (c >= 248 && c <= 893) || (c >= 895 && c <= 8191) || (c >= 8204 && c <= 8205) || (c >= 8255 && c <= 8256) || (c >= 8304 && c <= 8591) || (c >= 11264 && c <= 12271) || (c >= 12289 && c <= 55295) || (c >= 63744 && c <= 64975) || (c >= 65008 && c <= 65533) || (c >= 65536 && c <= 983039) }
 #[inline]
-fn pn_last(c: u32) -> bool { c == 45 || (c >= 48 && c <= 58) || (c >= 65 && c <= 90) || c == 95 || (c >= 97 && c <= 122) || c == 183 || (c >= 192 && c <= 214) || (c >= 216 && c <= 246) || (c >= 248 && c <= 893) || (c >= 895 && c <= 8191) || (c >= 8204 && c <= 8205) || (c >= 8255 && c <= 8256) || (c >= 8304 && c <= 8591) || (c >= 11264 && c <= 12271) || (c >= 12289 && c <= 64975) || (c >= 65008 && c <= 65533) || (c >= 65536 && c <= 983039) }
+fn pn_last(c: u32) -> bool { c == 45 || (c >= 48 && c <= 58) || (c >= 65 && c <= 90) || c == 95 || (c >= 97 && c <= 122) || c == 183 || (c >= 192 && c <= 214) || (c >= 216 && c <= 246) || (c >= 248 && c <= 893) || (c >= 895 && c <= 8191) || (c >= 8204 && c <= 8205) || (c >= 8255 && c <= 8256) || (c >= 8304 && c <= 8591) || (c >= 11264 && c <= 12271) || (c >= 12289 && c <= 55295) || (c >= 63744 && c <= 64975) || (c >= 65008 && c <= 65533) || (c >= 65536 && c <= 983039) }
 #[inline]
 fn pn_esc(c: u32) -> bool { c == 33 || (c >= 35 && c <= 47) || c == 59 || c == 61 || (c >= 63 && c <= 64) || c == 95 || c == 126 }
 
@@ -3796,7 +3891,7 @@ fn esc_local(s: &str) -> Option<String> {
 }
 
 /* ---- print-model constants (grammar-extracted) ---- */
-static RS_NODE_PARAM: &[(&str, &str)] = &[("http://www.w3.org/ns/shacl#targetNode", "targetNode"), ("http://www.w3.org/ns/shacl#targetObjectsOf", "targetObjectsOf"), ("http://www.w3.org/ns/shacl#targetSubjectsOf", "targetSubjectsOf"), ("http://www.w3.org/ns/shacl#deactivated", "deactivated"), ("http://www.w3.org/ns/shacl#severity", "severity"), ("http://www.w3.org/ns/shacl#message", "message"), ("http://www.w3.org/ns/shacl#class", "class"), ("http://www.w3.org/ns/shacl#datatype", "datatype"), ("http://www.w3.org/ns/shacl#nodeKind", "nodeKind"), ("http://www.w3.org/ns/shacl#minExclusive", "minExclusive"), ("http://www.w3.org/ns/shacl#minInclusive", "minInclusive"), ("http://www.w3.org/ns/shacl#maxExclusive", "maxExclusive"), ("http://www.w3.org/ns/shacl#maxInclusive", "maxInclusive"), ("http://www.w3.org/ns/shacl#minLength", "minLength"), ("http://www.w3.org/ns/shacl#maxLength", "maxLength"), ("http://www.w3.org/ns/shacl#pattern", "pattern"), ("http://www.w3.org/ns/shacl#flags", "flags"), ("http://www.w3.org/ns/shacl#languageIn", "languageIn"), ("http://www.w3.org/ns/shacl#uniqueLang", "uniqueLang"), ("http://www.w3.org/ns/shacl#equals", "equals"), ("http://www.w3.org/ns/shacl#disjoint", "disjoint"), ("http://www.w3.org/ns/shacl#lessThan", "lessThan"), ("http://www.w3.org/ns/shacl#lessThanOrEquals", "lessThanOrEquals"), ("http://www.w3.org/ns/shacl#qualifiedValueShape", "qualifiedValueShape"), ("http://www.w3.org/ns/shacl#qualifiedMinCount", "qualifiedMinCount"), ("http://www.w3.org/ns/shacl#qualifiedMaxCount", "qualifiedMaxCount"), ("http://www.w3.org/ns/shacl#qualifiedValueShapesDisjoint", "qualifiedValueShapesDisjoint"), ("http://www.w3.org/ns/shacl#closed", "closed"), ("http://www.w3.org/ns/shacl#ignoredProperties", "ignoredProperties"), ("http://www.w3.org/ns/shacl#hasValue", "hasValue"), ("http://www.w3.org/ns/shacl#in", "in"), ("http://www.w3.org/ns/shacl#reifierShape", "reifierShape"), ("http://www.w3.org/ns/shacl#reificationRequired", "reificationRequired")];
+static RS_NODE_PARAM: &[(&str, &str)] = &[("http://www.w3.org/ns/shacl#targetNode", "targetNode"), ("http://www.w3.org/ns/shacl#targetObjectsOf", "targetObjectsOf"), ("http://www.w3.org/ns/shacl#targetSubjectsOf", "targetSubjectsOf"), ("http://www.w3.org/ns/shacl#deactivated", "deactivated"), ("http://www.w3.org/ns/shacl#severity", "severity"), ("http://www.w3.org/ns/shacl#message", "message"), ("http://www.w3.org/ns/shacl#class", "class"), ("http://www.w3.org/ns/shacl#datatype", "datatype"), ("http://www.w3.org/ns/shacl#nodeKind", "nodeKind"), ("http://www.w3.org/ns/shacl#minExclusive", "minExclusive"), ("http://www.w3.org/ns/shacl#minInclusive", "minInclusive"), ("http://www.w3.org/ns/shacl#maxExclusive", "maxExclusive"), ("http://www.w3.org/ns/shacl#maxInclusive", "maxInclusive"), ("http://www.w3.org/ns/shacl#minLength", "minLength"), ("http://www.w3.org/ns/shacl#maxLength", "maxLength"), ("http://www.w3.org/ns/shacl#pattern", "pattern"), ("http://www.w3.org/ns/shacl#flags", "flags"), ("http://www.w3.org/ns/shacl#languageIn", "languageIn"), ("http://www.w3.org/ns/shacl#equals", "equals"), ("http://www.w3.org/ns/shacl#disjoint", "disjoint"), ("http://www.w3.org/ns/shacl#closed", "closed"), ("http://www.w3.org/ns/shacl#ignoredProperties", "ignoredProperties"), ("http://www.w3.org/ns/shacl#hasValue", "hasValue"), ("http://www.w3.org/ns/shacl#in", "in")];
 static RS_PROP_PARAM: &[(&str, &str)] = &[("http://www.w3.org/ns/shacl#deactivated", "deactivated"), ("http://www.w3.org/ns/shacl#severity", "severity"), ("http://www.w3.org/ns/shacl#message", "message"), ("http://www.w3.org/ns/shacl#class", "class"), ("http://www.w3.org/ns/shacl#datatype", "datatype"), ("http://www.w3.org/ns/shacl#nodeKind", "nodeKind"), ("http://www.w3.org/ns/shacl#minExclusive", "minExclusive"), ("http://www.w3.org/ns/shacl#minInclusive", "minInclusive"), ("http://www.w3.org/ns/shacl#maxExclusive", "maxExclusive"), ("http://www.w3.org/ns/shacl#maxInclusive", "maxInclusive"), ("http://www.w3.org/ns/shacl#minLength", "minLength"), ("http://www.w3.org/ns/shacl#maxLength", "maxLength"), ("http://www.w3.org/ns/shacl#pattern", "pattern"), ("http://www.w3.org/ns/shacl#flags", "flags"), ("http://www.w3.org/ns/shacl#languageIn", "languageIn"), ("http://www.w3.org/ns/shacl#uniqueLang", "uniqueLang"), ("http://www.w3.org/ns/shacl#equals", "equals"), ("http://www.w3.org/ns/shacl#disjoint", "disjoint"), ("http://www.w3.org/ns/shacl#lessThan", "lessThan"), ("http://www.w3.org/ns/shacl#lessThanOrEquals", "lessThanOrEquals"), ("http://www.w3.org/ns/shacl#qualifiedValueShape", "qualifiedValueShape"), ("http://www.w3.org/ns/shacl#qualifiedMinCount", "qualifiedMinCount"), ("http://www.w3.org/ns/shacl#qualifiedMaxCount", "qualifiedMaxCount"), ("http://www.w3.org/ns/shacl#qualifiedValueShapesDisjoint", "qualifiedValueShapesDisjoint"), ("http://www.w3.org/ns/shacl#closed", "closed"), ("http://www.w3.org/ns/shacl#ignoredProperties", "ignoredProperties"), ("http://www.w3.org/ns/shacl#hasValue", "hasValue"), ("http://www.w3.org/ns/shacl#in", "in"), ("http://www.w3.org/ns/shacl#reifierShape", "reifierShape"), ("http://www.w3.org/ns/shacl#reificationRequired", "reificationRequired")];
 static RS_NODEKIND: &[(&str, &str)] = &[("http://www.w3.org/ns/shacl#BlankNode", "BlankNode"), ("http://www.w3.org/ns/shacl#IRI", "IRI"), ("http://www.w3.org/ns/shacl#Literal", "Literal"), ("http://www.w3.org/ns/shacl#BlankNodeOrIRI", "BlankNodeOrIRI"), ("http://www.w3.org/ns/shacl#BlankNodeOrLiteral", "BlankNodeOrLiteral"), ("http://www.w3.org/ns/shacl#IRIOrLiteral", "IRIOrLiteral"), ("http://www.w3.org/ns/shacl#TripleTerm", "TripleTerm")];
 static RS_PATHMOD: &[(&str, &str)] = &[("http://www.w3.org/ns/shacl#zeroOrOnePath", "?"), ("http://www.w3.org/ns/shacl#zeroOrMorePath", "*"), ("http://www.w3.org/ns/shacl#oneOrMorePath", "+")];
@@ -3806,7 +3901,7 @@ const RS_EXT_PC: bool = true;
 const RS_EXT_TTL: bool = true;
 const RS_MIN_GUARDED: bool = true;
 const RS_HAS_TT: bool = true;
-const RS_EMPTY_ARRAY: bool = true;
+const RS_EMPTY_ARRAY: bool = false;
 
 const V_RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const V_ONTOLOGY: &str = "http://www.w3.org/2002/07/owl#Ontology";

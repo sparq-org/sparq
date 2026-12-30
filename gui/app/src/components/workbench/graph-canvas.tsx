@@ -330,7 +330,13 @@ export function GraphCanvas({
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div ref={measure} className="min-h-0 flex-1 overflow-auto" data-graph-scroller>
+      <div
+        ref={measure}
+        className="min-h-0 flex-1 overflow-auto"
+        data-graph-scroller
+        // A drawing without controls has nothing to focus, so the keyboard scrolls the box itself.
+        {...(!interactive && { tabIndex: 0, role: "group", "aria-label": "Graph drawing" })}
+      >
         <div ref={contentRef} className={cn("relative mx-auto min-h-full", !fit && "w-max")}>
           <svg
             viewBox={`${area.minX} ${area.minY} ${area.width} ${area.height}`}

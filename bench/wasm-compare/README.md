@@ -48,3 +48,26 @@ pinned command lives in `browser/compare-workload.mjs` (`INSTALL_HINT`) and
 Every latency number is ADVISORY / NON-CANONICAL (repo rule: no hard-coded
 performance numbers); envelopes land in git-ignored `results/` dirs.
 First-read gap record: `research/gap-wasm-2026-07.md`.
+
+## Cross-commit runtime timings
+
+A full `scripts/ci-bench.sh` run passes the freshly built, stripped
+`release-wasm` module from the bundle size measurement to [series.mjs](series.mjs).
+Node calls its synchronous store exports directly, before JS packaging or the
+unstripped SIMD probe. Module compilation and corpus generation happen once,
+outside the timers. Missing Node or a missing target skips these timings with
+a diagnostic.
+
+The probe reuses [the browser workloads](browser/workload.mjs) with 5,000
+entities for each load and runs the star and age-filter queries on the
+Turtle store. It checks every store size and result row count, including
+warmup. The median of five timed calls gives the cost per loaded triple or
+per query, including the return of the result string.
+
+Run from the repository root.
+
+```sh
+cargo build --locked --profile release-wasm -p sparq-wasm --target wasm32-unknown-unknown
+node bench/wasm-compare/series.mjs "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release-wasm/sparq_wasm.wasm"
+node --test bench/wasm-compare/series.test.mjs
+```

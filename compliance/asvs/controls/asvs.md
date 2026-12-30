@@ -22,7 +22,7 @@ or an in-module `#[test]` regresses, `.github/workflows/<wf>.yml` gates. Full re
 | V1.1.3 | Threat model exists, covers the boundaries | **PASS** | `research/threat-model.md` (STRIDE, boundaries B1–B5; B3 = no-auth server boundary, B5 = mmap) | sparq |
 | V1.2.x | Authentication architecture documented | **PASS (as B3 decision)** | `research/threat-model.md` B3; `crates/sparq-server/src/main.rs` usage banner; `README.md` (this dir) "B3 boundary" | sparq + operator |
 | V1.5.x | Input/output trust boundaries defined; untrusted input identified | **PASS** | `CONTRIBUTING.md#secure-coding` ("hardened surfaces": parser/engine/server); threat-model T-PARSE-FUZZ, T-MMAP-FUZZ | sparq |
-| V1.14.x | Segregation of components; the unsafe/crypto surfaces isolated | **PASS** | `#![forbid(unsafe_code)]` in 31 crates; ZK/MPC scaffolds isolated + caveated (`SECURITY.md`) | sparq |
+| V1.14.x | Segregation of components; the unsafe/crypto surfaces isolated | **PASS** | [MS-1](../../memsafety/evidence.md#ms-1--confined-unsafe-surface) documents where `#![forbid(unsafe_code)]` applies. `SECURITY.md` describes the limitations of the separate ZK/MPC scaffolds. | sparq |
 | V1.10 | Source control + signed commits / provenance | **AUDIT-READY** | SLSA `attest-build-provenance` on release (`release.yml`); commit-signing is a maintainer/org control | sparq + operator |
 
 ## V2 — Authentication (mostly N/A — operator; thin residual is the optional token gate)
@@ -94,7 +94,7 @@ or an in-module `#[test]` regresses, `.github/workflows/<wf>.yml` gates. Full re
 
 | ASVS | Control | Status | Evidence | Owner |
 |---|---|---|---|---|
-| V10.2.x | No malicious/back-doored code; dependency integrity | **PASS** | `cargo deny check advisories bans sources licenses` — all failing steps in `.github/workflows/supply-chain.yml` (push to `main` + nightly; **not** a PR gate — post-merge detection); cargo-vet step present; daily `dependency-monitoring.yml` advisory watchdog; SHA-pinned actions; CodeQL SAST (`codeql.yml`, `security-and-quality`). | sparq |
+| V10.2.x | No malicious/back-doored code; dependency integrity | **PASS** | `cargo deny check advisories bans sources licenses` — all failing steps in `.github/workflows/supply-chain.yml` (after merges to `main` + nightly; **not** a PR gate — post-merge detection); cargo-vet step present; daily `dependency-monitoring.yml` advisory watchdog; SHA-pinned actions; CodeQL SAST (`codeql.yml`, `security-and-quality`). | sparq |
 | V10.3.x | Integrity of the build/deployment pipeline | **PASS / AUDIT-READY** | SLSA build provenance + SHA256SUMS on release (`release.yml`); buildkit `provenance: mode=max`. SLSA *level* is honestly ≈L2 — assessed in `compliance/slsa/`. | sparq |
 | V10.3.2 | Application does not execute unverified code / has no time-bomb | **PASS** | No dynamic code loading; no `unsafe` in the parser/executor (`#![forbid(unsafe_code)]`, MS-13 in `compliance/memsafety/`); fuzz + Miri lanes. | sparq |
 

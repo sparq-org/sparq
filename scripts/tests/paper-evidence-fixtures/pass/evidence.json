@@ -1,17 +1,15 @@
 {
-  "_comment": "PASS fixture: one canonical record per binding tier (all resolve + match), one allowlisted-unbound canonical record, one indicative record (ignored by the gate).",
+  "_comment": "PASS fixture: live records to resolve, one allowlisted-unbound canonical record, one indicative record.",
   "schemaVersion": 2,
   "records": {
     "demo.sparql_floor": {
-      "value": 1229,
       "unit": "passing-assertions",
       "environment": "canonical",
       "source": "bench/results.json::conformance.sparql_floor",
       "binding": { "kind": "json-pointer", "file": "bench/results.json", "pointer": "/conformance/sparql_floor" },
-      "note": "json-pointer tier: recorded value equals the pointed scalar."
+      "note": "json-pointer tier: resolve the pointed scalar."
     },
     "demo.prefilter_invariant": {
-      "value": true,
       "unit": "boolean-invariant",
       "environment": "canonical",
       "source": "bench/results.json::flags.prefilter_equals_postfilter",
@@ -19,7 +17,6 @@
       "note": "json-pointer tier with a boolean value."
     },
     "demo.shacl_floor": {
-      "value": 98,
       "unit": "passing-assertions",
       "environment": "canonical",
       "source": "crates/demo/tests/floors.rs::DEMO_SHACL_FLOOR",
@@ -27,7 +24,6 @@
       "note": "rust-anchor tier: the literal the const is initialised to."
     },
     "demo.recall_floor": {
-      "value": 0.90,
       "unit": "recall@10",
       "environment": "canonical",
       "source": "crates/demo/tests/floors.rs::demo_recall_floor_holds",
@@ -35,12 +31,11 @@
       "note": "rust-anchor tier: the threshold at the marked place in the test body."
     },
     "demo.document_count": {
-      "value": 3,
       "unit": "documents",
       "environment": "canonical",
       "source": "research/notes.md",
-      "binding": { "kind": "doc-anchor", "file": "research/notes.md", "quote": "The demo corpus has **3** documents" },
-      "note": "doc-anchor tier: exact quote present, and it carries the value."
+      "binding": { "kind": "doc-anchor", "file": "research/notes.md", "quote": "The demo corpus has **{value}** documents" },
+      "note": "doc-anchor tier: a unique match supplies one number."
     },
     "demo.unmigrated_floor": {
       "value": 42,
@@ -54,7 +49,7 @@
       "unit": "microseconds",
       "environment": "indicative",
       "source": "work-box timing; non-canonical",
-      "note": "Indicative records are never headline-cited and are not gated."
+      "note": "Indicative records are never headline-cited and may be unbound."
     }
   }
 }

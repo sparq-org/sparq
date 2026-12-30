@@ -61,6 +61,11 @@
 //! Accordingly every method here returns [`MpcError::NotYetImplemented`] naming
 //! the gate. No method fakes a signature, a commitment opening, or a proof.
 //!
+//! `sparq-zk-exact::joint` takes that route for a different circuit: up to four
+//! small credentials, one Groth16 proof, one semi-honest party of three
+//! (`research/zk-joint-answers.md`, no external review). It does not use this
+//! crate's engines and does not lift the gate on the types below.
+//!
 //! ## The buildable M4-v1 interim vs the Q1 spike
 //!
 //! `research/mpc-m4-distributed-sig-feasibility.md` §2 separates the open

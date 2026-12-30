@@ -133,3 +133,24 @@ fn group_by_constant_over_empty_is_zero_rows() {
     let r = run("SELECT ?k (COUNT(*) AS ?v) WHERE { ?s ex:nomatch ?o } GROUP BY (1 AS ?k)");
     assert!(r.rows.is_empty());
 }
+
+#[test]
+fn group_concat_rejects_expression_errors_and_terms_without_strings() {
+    for expr in ["1 / ?n", "IF(?n = 0, BNODE(), 'ok')", "IF(?n = 0, TRIPLE(<urn:s>, <urn:p>, 1), 'ok')"] {
+        for distinct in ["", "DISTINCT "] {
+            let query = format!("SELECT (GROUP_CONCAT({distinct}{expr}) AS ?v) WHERE {{ VALUES ?n {{ 2 0 2 }} }}");
+            assert_eq!(one_cell(&query), None, "{query}");
+        }
+    }
+}
+
+#[test]
+fn group_concat_skips_only_unbound_and_keeps_empty_strings() {
+    let q = r#"SELECT (GROUP_CONCAT(?x; SEPARATOR="|") AS ?v)
+               WHERE { VALUES ?x { UNDEF "" <urn:a> UNDEF "b"@en 4 } }"#;
+    assert_eq!(one_cell(q), Some(Term::Literal(Literal::new_simple_literal("|urn:a|b|4"))));
+    assert_eq!(
+        one_cell("SELECT (GROUP_CONCAT(?x) AS ?v) WHERE { VALUES ?x { UNDEF UNDEF } }"),
+        Some(Term::Literal(Literal::new_simple_literal("")))
+    );
+}

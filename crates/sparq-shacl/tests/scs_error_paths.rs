@@ -20,6 +20,8 @@
 //! "both feature states" standard is met).
 
 #![cfg(feature = "scs")]
+// The parser under test is deprecated and stays for one more release (#3709).
+#![allow(deprecated)]
 
 use sparq_shacl::{parse_scs, parse_scs_to_graph, DEFAULT_BASE};
 
@@ -65,6 +67,17 @@ fn unterminated_iri_is_error() {
 fn unterminated_string_is_error() {
     let m = err(&format!("{PREFIX}shape ex:S {{ ex:p message=\"oops . }}"));
     assert!(m.contains("unterminated string literal"), "got: {m}");
+}
+
+#[test]
+fn line_break_in_a_short_string_is_error() {
+    for quote in ["\"", "'"] {
+        let shape = |quote: &str| {
+            format!("{PREFIX}shape ex:S {{ ex:p message={quote}one\ntwo{quote} . }}")
+        };
+        assert!(err(&shape(quote)).contains("line break"));
+        ok(&shape(&quote.repeat(3)));
+    }
 }
 
 #[test]

@@ -95,7 +95,7 @@ mapped as **implemented & verified**.
   cryptographic review is its own framework (`cryptoreview`); the privacy story is `privacy`. [OPUS-4.8]
 - **The full authentication / session / account lifecycle** (V2/V3/V4) — operator gateway
   responsibility per B3 (above).
-- **Memory-safety attestation** (the `unsafe` register, Miri, geiger ratchet) — its own
+- **Memory-safety attestation** (the `unsafe` register, Miri, site check) — its own
   framework (`compliance/memsafety/`). ASVS V10 references it as evidence but does not
   re-litigate it.
 - **Supply-chain attestation depth** (SBOM/VEX/SLSA/cargo-vet) — owned by `sbom` / `slsa` /

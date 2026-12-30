@@ -115,6 +115,7 @@ if [ "$SPARQ_BACKEND" = durable ] && [ "${CTH_ENFORCE_BASELINE:-1}" = 0 ]; then
 fi
 # shellcheck source=crates/sparq-lws-core/conformance/server-lifecycle.sh
 source "$HERE/server-lifecycle.sh"
+check_crypt_provider
 
 # --- pre-flight ---------------------------------------------------------------------------------
 [ -x "$SERVER_BIN" ] || { echo "ERROR: server binary not found: $SERVER_BIN (run: cargo build --release -p sparq-lws-core)" >&2; exit 1; }
@@ -175,6 +176,7 @@ server_env() {
   unset SOLID_SERVER_DATA_DIR SOLID_SERVER_SPARQ_DIR SOLID_SERVER_ALLOW_SEED_NONMEMORY
   unset SOLID_SERVER_WAIT_FOR_LOCK_SECS SOLID_SERVER_ALLOW_INCONSISTENT_DURABILITY
   unset SOLID_SERVER_SEED_CONFORMANCE SOLID_SERVER_SEED_DEMO SOLID_SERVER_SEED_BENCH
+  crypt_env
   if [ "$SPARQ_BACKEND" = durable ]; then
     unset PSS_SPARQ_BACKEND
     export SOLID_SERVER_DATA_DIR="$DATA_DIR" SOLID_SERVER_WAIT_FOR_LOCK_SECS=10
@@ -202,7 +204,7 @@ server_env() {
 # ALL harness traffic shares ONE source IP (the socat sidecar's Docker-VM gateway, or loopback on a
 # native-Linux host netns). The WAC suite's rapid parallel setup bursts would otherwise drain that
 # single IP's token bucket → 429s → false WAC failures. The CTH is a trusted single-source load
-# generator; the limiter itself is covered by the unit + tests/rate_limit_http.rs suites.
+# generator; the limiter itself is covered by the unit + tests/suite/rate_limit_http.rs suites.
 
 server_ready() {
   [ "$(curl -sk --max-time 2 -o /dev/null -w '%{http_code}' "$BASE_URL/alice/profile/card")" = 200 ]
@@ -381,3 +383,4 @@ if [ "$SPARQ_BACKEND" = durable ]; then
   done
 fi
 stop_server TERM
+check_encrypted_store "$HERE" "$REPORTS/persistence.json"

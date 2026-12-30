@@ -306,9 +306,9 @@ resolved here.
   reviewer must judge that this is a **strict trust-model regression for the
   value-FILTER lane** (value becomes sound *only* under an honest-issuer-for-value
   assumption), not "no new capability."
-- **Decide acceptability.** Is the value-FILTER lane acceptable as
-  honest-issuer-only? Or must it be gated on canonical-issuance conformance from the
-  start? Are there target deployments that trust an issuer for *identity* but not for
+- **Decide acceptability.** Can the deployment accept a value-FILTER lane
+  that requires issuer honesty even with canonical-issuance self-attestation?
+  Are there target deployments that trust an issuer for *identity* but not for
   *value*, or that worry about issuer-key compromise / insider risk? Those are exactly
   the models INV-VL protects and the dual-leaf weakens.
 - **Note the broadened attack surface.** The disclosed scan rows are PUBLIC, so a
@@ -319,9 +319,10 @@ resolved here.
 - **Confirm the proposed mitigations bound — but do not eliminate — the regression.**
   Host-side same-leaf co-binding at ingest makes *honest* sparq ingest desync-free and
   desync a detectable protocol violation, but **cannot** defend against a malicious
-  issuer running a patched committer (that is INV-VL's irreducible loss);
-  canonical-issuance conformance is the only mechanism that *recovers* value-to-lexical
-  agreement as an issuance invariant.
+  issuer running a patched committer. Canonical-issuance conformance is issuer
+  self-attestation. It identifies who claims to follow the rule. It gives no
+  independent check of value-to-lexical agreement and does not restore INV-VL
+  against a malicious or compromised issuer.
 
 ### 5.2 Holder-PoK / hidden-issuer in-circuit Schnorr
 
@@ -443,8 +444,8 @@ implementation work are **future beads under `sq-1s2`**, ordered:
    `value == parse(canonical(lexical))`, fail-closed; tested).
 3. Desync-detection + irreducibility tests (ingest rejects a desynced leaf; documented
    doc-test that the verifier cannot detect post-commit desync). Depends on 2.
-4. Elevate canonical-issuance conformance to a named value-lane precondition (the
-   value-FILTER lane is honest-issuer-only until a conformance mechanism exists).
+4. Document canonical-issuance self-attestation as a way to attribute the
+   value lane's continuing honest-issuer assumption (§5.1).
 
 All four are audit-gated behind `sq-qhy4` for any production reliance.
 

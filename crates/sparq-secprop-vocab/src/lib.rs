@@ -123,6 +123,9 @@ pub const SECX_SOURCE_LAYER_ONLY: &str = "https://w3id.org/zkp-sparql/sec-prop#S
 
 /// `secx:AssuranceLevel` — the assurance-axis class.
 pub const SECX_ASSURANCE_LEVEL: &str = "https://w3id.org/zkp-sparql/sec-prop#AssuranceLevel";
+/// `secx:AssuranceAxis` — the `skos:OrderedCollection` of the three levels below, from the
+/// strongest to the weakest.
+pub const SECX_ASSURANCE_AXIS: &str = "https://w3id.org/zkp-sparql/sec-prop#AssuranceAxis";
 /// `secx:Proven` — backed by a formal proof or an external audit (incl. a provable
 /// NEGATIVE result). **NOT applicable to a sparq ZK property while `sq-qhy4` is open.**
 pub const SECX_PROVEN: &str = "https://w3id.org/zkp-sparql/sec-prop#Proven";
@@ -400,6 +403,10 @@ pub const SECX_SINGLE_USE_ENFORCED: &str = "https://w3id.org/zkp-sparql/sec-prop
 /// `secx:Replayable`.
 pub const SECX_REPLAYABLE: &str = "https://w3id.org/zkp-sparql/sec-prop#Replayable";
 
+/// The published vocabulary, `ontologies/secprop-ext.ttl` (Turtle). A crate that repeats a
+/// part of it can compare its copy with this text.
+pub const SECPROP_EXT_TTL: &str = include_str!("../ontologies/secprop-ext.ttl");
+
 /// Every `secx:`/`sec-prop:` IRI this module declares, in declaration order. The
 /// single source of truth the `tests` drift-check iterates — keeping the published
 /// `secprop-ext.ttl` and these constants from diverging (the `sparq_trust::vocab`
@@ -426,6 +433,7 @@ pub const ALL_SECPROP_IRIS: &[&str] = &[
     SECX_SOURCE_LAYER_ONLY,
     // assurance axis
     SECX_ASSURANCE_LEVEL,
+    SECX_ASSURANCE_AXIS,
     SECX_PROVEN,
     SECX_CLAIMED,
     SECX_CONJECTURED,
@@ -543,7 +551,7 @@ mod tests {
 
     /// The machine-readable `secprop-ext.ttl` is the canonical form; keep it pinned
     /// to these constants so the two cannot drift (the `sparq_trust::vocab` discipline).
-    const TTL: &str = include_str!("../ontologies/secprop-ext.ttl");
+    const TTL: &str = SECPROP_EXT_TTL;
 
     /// Every constant is in the `sec-prop:` namespace.
     #[test]

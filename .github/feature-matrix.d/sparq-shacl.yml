@@ -68,6 +68,12 @@
   features: "shacl-af,sparql-rl"
   test: true
 
+# Forms use budgets without local services or SHACL-AF.
+- name: "sparq-shacl (query-budget)"
+  crate: "sparq-shacl"
+  features: "query-budget"
+  test: true
+
 # sq-lsp7k.2.3: validation results as query rows. src/service.rs and
 # tests/validate_service.rs compile only with the feature.
 - name: "sparq-shacl (validate-service)"

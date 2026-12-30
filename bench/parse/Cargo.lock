@@ -1159,20 +1159,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
+name = "sparq-codec"
+version = "0.2.0"
+dependencies = [
+ "bzip2 0.6.1",
+ "flate2",
+ "zstd",
+]
+
+[[package]]
 name = "sparq-core"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "hashbrown 0.17.1",
  "memchr",
+ "oxiri",
  "oxrdf",
  "oxttl",
  "rayon",
  "rustc-hash",
+ "sparq-jsonld",
+ "sparq-spargebra",
 ]
 
 [[package]]
 name = "sparq-engine"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "md-5",
  "oxiri",
@@ -1191,20 +1203,22 @@ dependencies = [
 
 [[package]]
 name = "sparq-hdt"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
- "bzip2 0.6.1",
  "crc",
- "flate2",
  "hdt",
  "rayon",
+ "sparq-codec",
  "sparq-core",
- "zstd",
 ]
 
 [[package]]
+name = "sparq-jsonld"
+version = "0.2.0"
+
+[[package]]
 name = "sparq-parse"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "rayon",
@@ -1213,7 +1227,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-spargebra"
-version = "0.4.6"
+version = "0.4.8"
 dependencies = [
  "oxilangtag",
  "oxiri",
@@ -1225,7 +1239,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "hashbrown 0.17.1",
  "oxrdf",

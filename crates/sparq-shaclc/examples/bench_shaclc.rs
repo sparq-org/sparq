@@ -1,6 +1,6 @@
 //! In-crate micro-bench for the generated SHACL-CS parsers +
-//! residual printer (gate G1 registration; see `bench/benchmarks.toml`
-//! `sparq-shaclc`). Deterministic synthetic corpus generated in-process;
+//! residual printer (gate G1 registration; see `bench/benchmarks.d/sparq-shaclc.toml`).
+//! Deterministic synthetic corpus generated in-process;
 //! prints `metric_us` lines (min-of-3), NOT a committed regression number.
 //!
 //! usage: cargo run -p sparq-shaclc --release --example bench_shaclc -- [shapes=2000]

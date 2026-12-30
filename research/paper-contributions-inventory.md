@@ -14,7 +14,7 @@ govern every verdict below and must never be softened in a paper:
    a v1 that was documented *NOT sound* — `research/zk-soundness-audit.md`), but no
    accredited external cryptographer has reviewed it; the crypto forge tests are
    toolchain-gated out of default CI; the collaborative/multi-prover path is explicitly
-   re-open (`research/mpc-cozk-reaudit.md`) and the malicious-secure MPC layer is a stub.
+   re-open (`research/mpc-cozk-reaudit.md`). MPC assumes an honest majority and semi-honest parties.
    Bead **sq-qhy4** (external cryptographer audit) is **open and externally gated**.
    *No ZK/MPC security, privacy, integrity, or attestation property may be claimed as
    proven in a paper.* A coZK/MPC paper today is an **honest design / limitations /
@@ -231,11 +231,11 @@ doc exists in-tree yet); RDF/semantic-web work targets **ISWC / ESWC**, systems 
 > Every candidate in this tier **must cite sq-qhy4** and be framed as design / limitations /
 > negative result. **No security, privacy, integrity, or attestation property is proven.**
 
-#### C1. The composition thesis: malicious-secure correctness + attested inputs + full SPARQL + global-IRI federation
+#### C1. Proposed federation with attested inputs and protection against malicious parties
 - **Working title (honest):** *"Toward Verifiable Federated SPARQL: A Design and a
   Feasibility Envelope for Composing ZK Query-Proofs with Multi-Party Computation."*
-- **Novel claim:** the *composition* is the contribution — no published system composes
-  malicious-secure correctness + attested inputs + full SPARQL + **global-IRI** federation
+- The design aims to combine correctness against malicious parties, attested inputs,
+  full SPARQL and **global-IRI** federation
   (the disqualifying feature vs node-local-id graph-MPC: GOOSE/SMPG/GORAM). Global IRIs as
   public join keys make disclosed-key federated join crypto-free.
 - **Target venue (honest framing):** a design/vision or SoK at PoPETs / a workshop; *not*
@@ -278,10 +278,9 @@ doc exists in-tree yet); RDF/semantic-web work targets **ISWC / ESWC**, systems 
   and the capability accounting are the contribution.
   (`research/mpc-sparql-capability-matrix.md`, `mpc-bounded-property-path-design.md`,
   `mpc-security-models-and-benchmarks.md`.)
-- **HONESTY / READINESS: NOT-YET-SOUND / NEEDS-EXTERNAL-AUDIT.** The malicious-secure layer
-  is a stub (every Shamir op reports `SemiHonest`); degree-reduction has no consistency
-  check. Publishable today only as an honest *capability map + negative results + design*,
-  explicitly semi-honest, citing sq-qhy4.
+- **External audit pending (`sq-qhy4`).** The Shamir backend reports checks per operator.
+  Those checks do not establish security against malicious parties for a whole query.
+  The capability map assumes an honest majority and semi-honest parties.
 
 ### Tier D — NOT actually novel / NOT publishable as contributions (stated plainly)
 

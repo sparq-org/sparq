@@ -23,7 +23,7 @@ published claims; any dimension where sparq is not clearly ahead gets an immedia
 triples) and WatDiv (SF=1, 111 856 triples), five engines, count cross-checked. (2) The
 merged RDFox claims inventory `research/rdfox-claims-inventory.md` (PR #1719). (3) The
 existing sparq bench catalog + CI trend series for the axes the SPARQL matrix does not
-cover (memory, SHACL, reasoning), from `bench/benchmarks.toml` and
+cover (memory, SHACL, reasoning), from `bench/benchmarks.d/` and
 `site/src/data/benchmarks.generated.json`.
 
 ## 0. Provenance and honesty scope (read before any number)

@@ -69,10 +69,11 @@
 //! Constructed over a FRESH in-memory graph ([`EmbeddedSparqClient::in_memory`]), or over a
 //! directory-backed graph loaded with [`Graph::open`] ([`EmbeddedSparqClient::open`]); the optional
 //! on-disk snapshot is taken with [`EmbeddedSparqClient::save`] — itself an actor job, so a snapshot
-//! is consistent by construction (it cannot interleave with a write). Directory-backed writes
-//! capture effects on a disposable fork and commit them to the authoritative graph through one
-//! journal group. Already-queued jobs share one sync; their replies, including reads,
-//! are withheld until it succeeds. Save and compaction jobs form queue barriers.
+//! is consistent by construction (it cannot interleave with a write). Writes capture their effects
+//! on a disposable fork of the graphs they name and apply them to the authoritative graph, through
+//! one journal group when it is directory-backed. Already-queued jobs share one sync; their
+//! replies, including reads, are withheld until it succeeds. Save and compaction jobs form queue
+//! barriers.
 //! An indeterminate commit stops the actor;
 //! callers must restart to recover before serving any further operations.
 
@@ -89,6 +90,11 @@ use super::sparq::{DeleteOutcome, ReadPlan, ResourceMeta, SparqClient, SparqErro
 use super::sparql;
 use super::timestamp;
 
+mod references;
+#[cfg(feature = "log-shipping")]
+mod replica_index;
+#[cfg(feature = "log-shipping")]
+pub use replica_index::ReplicaAccess;
 mod snapshot;
 pub(super) use snapshot::Snapshots;
 
@@ -181,6 +187,9 @@ struct ActorGraph {
     graph: Graph,
     // Only names are indexed. Read the metadata from the authoritative graphs.
     version_members: std::collections::BTreeSet<String>,
+    // Imports may repeat a name. Commits can remove slots but never add a duplicate.
+    repeated: std::collections::HashSet<oxrdf::Term>,
+    blob_references: references::BlobReferences,
     stopped: bool,
     stop_reason: Option<String>,
     #[cfg(test)]
@@ -190,6 +199,14 @@ struct ActorGraph {
 }
 
 impl ActorGraph {
+    /// Whether a record in any named graph names `key` as its bytes.
+    fn blob_referenced(&mut self, key: &str) -> Result<bool, SparqError> {
+        self.blob_references
+            .graphs(&self.graph, key)
+            .map(|mut graphs| graphs.next().is_some())
+            .map_err(|e| engine_err("blob_referenced", e.to_string()))
+    }
+
     // A saved dataset can have several slots for one name. A drop removes only
     // the first, so derive membership from the committed graph after each change.
     fn refresh_version_member(&mut self, member: &str) {
@@ -231,6 +248,7 @@ struct GraphActor {
     /// the number of in-flight requests, which the server's own concurrency limits already cap.
     tx: mpsc::UnboundedSender<Job>,
     thread: Option<std::thread::JoinHandle<()>>,
+    lifecycle: Arc<super::Lifecycle>,
 }
 
 impl GraphActor {
@@ -239,13 +257,15 @@ impl GraphActor {
     /// Dropping the last [`EmbeddedSparqClient`] clone drains queued jobs and joins the thread,
     /// dropping the graph and releasing its directory locks before returning, including when a
     /// child retains inherited descriptors. A spawn failure is a backend error.
-    fn spawn(graph: Graph) -> Result<Self, SparqError> {
+    /// `lifecycle` is told when the actor stops serving.
+    fn spawn(graph: Graph, lifecycle: Arc<super::Lifecycle>) -> Result<Self, SparqError> {
         let (tx, rx) = mpsc::unbounded_channel::<Job>();
+        let actor_lifecycle = lifecycle.clone();
         let thread = std::thread::Builder::new()
             .name(ACTOR_THREAD_NAME.to_string())
             // As on the other threads that evaluate requests: nested requests use much stack.
             .stack_size(8 << 20)
-            .spawn(move || actor_loop(graph, rx))
+            .spawn(move || actor_loop(graph, rx, &actor_lifecycle))
             .map_err(|e| {
                 SparqError::Backend(format!(
                     "fatal: embedded graph actor thread spawn failed: {}",
@@ -255,7 +275,15 @@ impl GraphActor {
         Ok(Self {
             tx,
             thread: Some(thread),
+            lifecycle,
         })
+    }
+
+    /// The error for a caller the actor can no longer answer. A panicking job drops its reply
+    /// sender before the actor records its stop, so that caller records it too.
+    fn stopped(&self) -> SparqError {
+        self.lifecycle.stop();
+        SparqError::Backend(ACTOR_STOPPED.into())
     }
 
     /// Send one engine closure to the actor and await its result off the reactor.
@@ -293,12 +321,8 @@ impl GraphActor {
             })),
             barrier,
         };
-        self.tx
-            .send(job)
-            .map_err(|_| SparqError::Backend(ACTOR_STOPPED.into()))?;
-        reply_rx
-            .await
-            .map_err(|_| SparqError::Backend(ACTOR_STOPPED.into()))?
+        self.tx.send(job).map_err(|_| self.stopped())?;
+        reply_rx.await.map_err(|_| self.stopped())?
     }
 }
 
@@ -317,6 +341,16 @@ impl Drop for GraphActor {
     }
 }
 
+/// A builder of owner-only storage directories: mode `0700` on Unix, the platform's default
+/// elsewhere. A directory that already exists keeps the mode its operator gave it.
+pub fn owner_only_dirs() -> std::fs::DirBuilder {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+}
+
 /// Directories this save created, removed when empty unless the snapshot uses them.
 #[derive(Default)]
 struct SaveDirectories(Vec<std::path::PathBuf>);
@@ -329,7 +363,7 @@ impl SaveDirectories {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             self.create(parent)?;
         }
-        match std::fs::create_dir(path) {
+        match owner_only_dirs().create(path) {
             Ok(()) => self.0.push(path.to_path_buf()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {}
             Err(e) => return Err(e),
@@ -346,6 +380,27 @@ impl Drop for SaveDirectories {
     }
 }
 
+#[cfg(all(test, feature = "log-shipping"))]
+thread_local! {
+    static VERSION_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Read only names. Lazy slots, including unrelated resources, stay closed.
+fn version_names(graph: &Graph) -> std::collections::BTreeSet<String> {
+    #[cfg(all(test, feature = "log-shipping"))]
+    VERSION_SCANS.with(|n| n.set(n.get() + 1));
+    graph
+        .named()
+        .iter()
+        .filter_map(|(name, _)| match name {
+            oxrdf::Term::NamedNode(n) if n.as_str().starts_with(super::history::VERSIONS) => {
+                Some(n.as_str().to_owned())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The actor thread's body: run jobs one at a time until the channel closes.
 ///
 /// A panicking job POISONS the actor — it is caught (so the panic never unwinds out of the thread
@@ -355,19 +410,21 @@ impl Drop for SaveDirectories {
 /// This deliberately reproduces the previous slice's `Mutex` poisoning: a panic mid-update may have
 /// left the `Graph` half-mutated, so the fail-closed posture is to serve nothing further rather than
 /// hand out reads of a torn index. An indeterminate commit stops the actor the same way.
-fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>) {
+/// The stop is recorded in `lifecycle` before any caller hears of it, so readiness fails with
+/// them ([`GraphActor::stopped`] covers the caller of the panicking job). So is a graph frozen
+/// by a failed directory swap: the actor goes on, but refuses every job ([`refuse_frozen`]).
+fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>, lifecycle: &super::Lifecycle) {
     let mut graph = ActorGraph {
-        version_members: graph
+        version_members: version_names(&graph),
+        repeated: graph
             .named()
             .iter()
-            .filter_map(|(name, _)| match name {
-                oxrdf::Term::NamedNode(n) if n.as_str().starts_with(super::history::VERSIONS) => {
-                    Some(n.as_str().to_owned())
-                }
-                _ => None,
-            })
+            .enumerate()
+            .filter(|(i, (name, _))| graph.named_graph_index(name) != Some(*i))
+            .map(|(_, (name, _))| name.clone())
             .collect(),
         graph,
+        blob_references: Default::default(),
         stopped: false,
         stop_reason: None,
         #[cfg(test)]
@@ -375,6 +432,9 @@ fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>) {
         #[cfg(test)]
         read_plan_query: None,
     };
+    if graph.is_frozen() {
+        lifecycle.stop();
+    }
     let mut pending = None;
     while let Some(first) = pending.take().or_else(|| rx.blocking_recv()) {
         let barrier = first.barrier;
@@ -392,7 +452,7 @@ fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>) {
             }
         }
         // A lone job uses the immediate journal writer: an implicit group of one.
-        let grouped = !barrier && !jobs.is_empty();
+        let grouped = !barrier && !jobs.is_empty() && !lifecycle.is_replica();
         let mut first_reply = None;
         let mut replies = Vec::new();
         // A panic discards every withheld result and stops the actor. Never commit
@@ -434,6 +494,9 @@ fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>) {
         if error.is_some() {
             graph.poison_txn();
         }
+        if error.is_some() || graph.stopped || graph.is_frozen() {
+            lifecycle.stop();
+        }
         for reply in first_reply.into_iter().chain(replies) {
             reply.send(error.as_ref().map(|e| SparqError::Backend(e.clone())));
         }
@@ -458,6 +521,8 @@ pub struct EmbeddedSparqClient {
     /// talking to the same actor, so there is exactly ONE `Graph` and ONE serialisation point per
     /// construction.
     actor: Arc<GraphActor>,
+    #[cfg(feature = "log-shipping")]
+    feed: Option<sparq_core::shipping::ShipReader>,
     lifecycle: Arc<super::Lifecycle>,
     /// The count of ENGINE ROUND-TRIPS this client has dispatched — one increment per
     /// [`Self::dispatch`], i.e. one per engine job sent to the actor. This is the embedded analogue
@@ -509,6 +574,7 @@ impl EmbeddedSparqClient {
     /// Returns a backend error on compaction failure or a stopped actor. The core retains the
     /// transaction journal on a refused compaction; dropping this client never removes that data.
     /// This maintenance job does not increment [`Self::engine_round_trips`].
+    /// Compaction on a replica preserves both its role and the applied position.
     pub async fn compact(&self) -> Result<(), SparqError> {
         self.actor
             .call_barrier(|graph| {
@@ -526,9 +592,17 @@ impl EmbeddedSparqClient {
     }
 
     fn with_lifecycle(graph: Graph, lifecycle: super::Lifecycle) -> Result<Self, SparqError> {
+        #[cfg(feature = "log-shipping")]
+        let lifecycle = super::Lifecycle {
+            role: super::replica::Role::of(&graph),
+            ..lifecycle
+        };
+        let lifecycle = Arc::new(lifecycle);
         Ok(Self {
-            actor: Arc::new(GraphActor::spawn(graph)?),
-            lifecycle: Arc::new(lifecycle),
+            #[cfg(feature = "log-shipping")]
+            feed: graph.ship_reader(),
+            actor: Arc::new(GraphActor::spawn(graph, lifecycle.clone())?),
+            lifecycle,
             round_trips: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -591,6 +665,7 @@ impl EmbeddedSparqClient {
     /// I/O fails, compaction is unavailable (including a missing outside lock or poisoned
     /// transaction journal), or the actor has stopped.
     pub async fn save(&self, dir: &Path) -> Result<(), SparqError> {
+        self.lifecycle.require_writer()?;
         let dir = dir.to_path_buf();
         self.actor
             .call_barrier(move |graph| {
@@ -647,15 +722,14 @@ fn graph_blob_keys(graph: &Graph) -> Result<std::collections::HashSet<String>, S
 /// hold on them: a snapshot between that job and the holder's own check then never names bytes
 /// already reclaimed. `dir` selects the hold directory, whose etag is the held resource. That
 /// resource answers in one lookup, and only once it moved on are all records asked.
-fn hold_names_live_bytes(graph: &Graph, dir: &str, key: &str) -> Result<bool, SparqError> {
+fn hold_names_live_bytes(graph: &mut ActorGraph, dir: &str, key: &str) -> Result<bool, SparqError> {
     let held = graph_meta(graph, dir)?.etag;
     match graph_meta(graph, &sparql::select_meta(&held)?) {
         Ok(now) if now.blob_key == key => return Ok(true),
         Ok(_) | Err(SparqError::NotFound) => {}
         Err(e) => return Err(e),
     }
-    sparq_engine::ask(graph, &sparql::ask_blob_referenced(key))
-        .map_err(|e| engine_err("create_child/held", e))
+    graph.blob_referenced(key)
 }
 
 /// Every key whose bytes are being reclaimed.
@@ -721,13 +795,32 @@ fn engine_err(context: &str, e: String) -> SparqError {
     SparqError::Backend(format!("fatal: embedded engine {context}: {e}"))
 }
 
+/// [`Graph::fork_scoped`], failing the operation when one of the graphs cannot be opened from
+/// its directory: a panic would stop the actor for every other resource too.
+fn fork_scoped(graph: &ActorGraph, names: &[oxrdf::Term], op: &str) -> Result<Graph, SparqError> {
+    let failure = |e: std::io::Error| engine_err(op, e.to_string());
+    for name in names {
+        if graph.repeated.contains(name) {
+            for (_, slot) in graph.named().iter().filter(|(other, _)| other == name) {
+                slot.try_graph().map_err(failure)?;
+            }
+        } else {
+            graph.try_named_graph(name).map_err(failure)?;
+        }
+    }
+    Ok(graph.fork_scoped(names))
+}
+
 #[cfg(test)]
 thread_local! {
     static NAMED_GRAPH_FORKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Commits applied to a directory-backed index.
+    static COMMITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Preserve atomic in-memory updates; journal captured effects for directory-backed graphs.
-/// Never publish a durable graph's fork: it carries neither WAL nor transaction journal.
+/// Evaluate a whole request on a fork of the graphs it names, then apply its captured effects
+/// to the graph itself (through the journal when directory-backed), so a failed request changes
+/// nothing. Never publish the fork: it carries neither WAL nor transaction journal.
 fn commit(graph: &mut ActorGraph, sparql: &str, op: &str) -> Result<(), SparqError> {
     commit_in(graph, sparql, op, None)
 }
@@ -743,10 +836,6 @@ fn commit_in(
     if graph.stopped {
         return Err(SparqError::Backend(ACTOR_STOPPED.into()));
     }
-    if !graph.is_directory_backed() {
-        return sparq_engine::update_in_place_atomic(&mut graph.graph, sparql)
-            .map_err(|e| engine_err(op, e));
-    }
     let budget = sparq_engine::QueryBudget::unlimited();
     let update = sparq_engine::parse_update_rec2013(sparql).map_err(|e| engine_err(op, e))?;
     let effects = match sparq_engine::where_update_effects(&graph.graph, &update, None, &budget)
@@ -755,15 +844,27 @@ fn commit_in(
         Some(effects) => effects,
         None => {
             let mut working = match sparq_engine::update_graph_scope(&update).or(scope) {
-                Some(names) => graph.graph.fork_scoped(&names),
-                None => graph.graph.fork(),
+                Some(names) => fork_scoped(graph, &names, op)?,
+                None => graph
+                    .graph
+                    .try_fork()
+                    .map_err(|e| engine_err(op, e.to_string()))?,
             };
             #[cfg(test)]
             NAMED_GRAPH_FORKS.with(|count| count.set(count.get() + working.named().len()));
-            sparq_engine::update_in_place_algebra_capturing(&mut working, &update, None, None, &budget)
-                .map_err(|e| engine_err(op, e))?
+            sparq_engine::update_in_place_algebra_capturing(
+                &mut working,
+                &update,
+                None,
+                None,
+                &budget,
+            )
+            .map_err(|e| engine_err(op, e))?
         }
     };
+    let changed = graph.blob_references.before(&graph.graph, &effects);
+    #[cfg(test)]
+    COMMITS.with(|count| count.set(count.get() + 1));
     #[cfg(test)]
     let result = match graph.apply_failure.take() {
         Some(error) => Err(error),
@@ -771,10 +872,16 @@ fn commit_in(
     };
     #[cfg(not(test))]
     let result = sparq_engine::apply_effects_checked(&mut graph.graph, &effects);
+    graph
+        .blob_references
+        .after(&graph.graph, changed.filter(|_| result.is_ok()));
     result.map_err(|error| {
         if error.applied {
             graph.stopped = true;
-            let reason = format!("indeterminate commit: {}; restart to recover", error.message);
+            let reason = format!(
+                "indeterminate commit: {}; restart to recover",
+                error.message
+            );
             graph.stop_reason = Some(reason.clone());
             engine_err(op, reason)
         } else {
@@ -856,23 +963,61 @@ fn meta_from_result(result: &sparq_engine::QueryResult) -> Result<ResourceMeta, 
     })
 }
 
+fn meta_update(member: &str, meta: &ResourceMeta) -> Result<String, SparqError> {
+    sparql::update_put_meta_with_append_seq(
+        member,
+        &meta.content_type,
+        &meta.blob_key,
+        &meta.etag,
+        meta.last_modified
+            .and_then(timestamp::to_xsd_datetime)
+            .as_deref(),
+        meta.append_seq,
+    )
+    .map_err(Into::into)
+}
+
 impl EmbeddedSparqClient {
     async fn put_meta_unchecked(&self, iri: &str, meta: ResourceMeta) -> Result<(), SparqError> {
         // The SAME `update_put_meta` builder — a single `;`-joined update (3 targeted deletes + one
         // insert). Capture the whole request before committing: the whole request commits
         // all-or-nothing, so a re-write never leaves a half-deleted record (the safe public default
         // for a direct library consumer, per the sparq-engine docs).
-        let modified = meta.last_modified.and_then(timestamp::to_xsd_datetime);
-        let u = sparql::update_put_meta_with_append_seq(
-            iri,
-            &meta.content_type,
-            &meta.blob_key,
-            &meta.etag,
-            modified.as_deref(),
-            meta.append_seq,
-        )?;
+        let u = meta_update(iri, &meta)?;
+        self.dispatch(move |graph| commit(graph, &u, "put_meta"))
+            .await
+    }
+
+    // A maintenance replacement also checks the entire previous snapshot and
+    // records its predecessor for in-flight appends, in the same actor job.
+    async fn replace_meta_checked(
+        &self,
+        iri: &str,
+        meta: ResourceMeta,
+        expected: Option<&ResourceMeta>,
+    ) -> Result<Option<ResourceMeta>, SparqError> {
+        self.lifecycle.require_writer()?;
+        super::limits::refuse_marker_operands(&[Some(iri)])?;
+        let q = sparql::select_meta(iri)?;
+        let mut update = meta_update(iri, &meta)?;
+        if let Some(old) = expected {
+            update.push_str("; ");
+            update.push_str(&sparql::insert_fold_predecessor(iri, &old.blob_key)?);
+        }
+        let expected = expected.cloned();
         self.dispatch(move |graph| {
-            commit(graph, &u, "put_meta")
+            let result =
+                sparq_engine::query(graph, &q).map_err(|e| engine_err("select_meta", e))?;
+            let previous = match meta_from_result(&result) {
+                Ok(m) => Some(m),
+                Err(SparqError::NotFound) => None,
+                Err(e) => return Err(e),
+            };
+            if expected.is_some() && previous != expected {
+                return Ok(None);
+            }
+            commit(graph, &update, "put_meta")?;
+            Ok(previous)
         })
         .await
     }
@@ -933,6 +1078,24 @@ impl EmbeddedSparqClient {
 
 #[async_trait]
 impl SparqClient for EmbeddedSparqClient {
+    /// Snapshot of every record IRI and the blob key it names, including retained bodies.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    async fn blob_records(&self) -> Result<Vec<(String, String)>, SparqError> {
+        self.dispatch(|graph| {
+            let result = sparq_engine::query(graph, &sparql::select_blob_records())
+                .map_err(|e| engine_err("blob_records", e))?;
+            let value =
+                |cell: Option<&Option<oxrdf::Term>>| term_value(cell.and_then(Option::as_ref));
+            result
+                .rows
+                .iter()
+                .map(|row| value(row.first()).zip(value(row.get(1))))
+                .collect::<Option<_>>()
+                .ok_or_else(|| SparqError::Backend("invalid blob record".into()))
+        })
+        .await
+    }
+
     fn lifecycle(&self) -> Arc<super::Lifecycle> {
         self.lifecycle.clone()
     }
@@ -943,6 +1106,11 @@ impl SparqClient for EmbeddedSparqClient {
         Ok(())
     }
 
+    async fn begin_epoch(&self, _lease: &super::LifecycleGuard) -> Result<u64, SparqError> {
+        self.lifecycle.require_writer()?;
+        Ok(0)
+    }
+
     async fn get_meta(&self, iri: &str) -> Result<ResourceMeta, SparqError> {
         // SAME query as the HTTP/in-mem paths — the injection-safe `select_meta` builder VERBATIM.
         let q = sparql::select_meta(iri)?;
@@ -950,6 +1118,7 @@ impl SparqClient for EmbeddedSparqClient {
     }
 
     async fn put_meta(&self, iri: &str, meta: ResourceMeta) -> Result<(), SparqError> {
+        self.lifecycle.require_writer()?;
         super::limits::refuse_marker_operands(&[Some(iri)])?;
         self.put_meta_unchecked(iri, meta).await
     }
@@ -960,6 +1129,7 @@ impl SparqClient for EmbeddedSparqClient {
         value: i64,
         lease: &super::LifecycleGuard,
     ) -> Result<(), SparqError> {
+        self.lifecycle.require_writer()?;
         if !lease.belongs_to(&self.lifecycle) {
             return Err(SparqError::Backend(
                 "marker reset requires this backend's lifecycle lease".into(),
@@ -974,31 +1144,7 @@ impl SparqClient for EmbeddedSparqClient {
         iri: &str,
         meta: ResourceMeta,
     ) -> Result<Option<ResourceMeta>, SparqError> {
-        super::limits::refuse_marker_operands(&[Some(iri)])?;
-        // The read of the previous record and the upsert run in ONE actor job, so no other index
-        // operation can interleave: the returned record is exactly the one this update replaced.
-        let q = sparql::select_meta(iri)?;
-        let modified = meta.last_modified.and_then(timestamp::to_xsd_datetime);
-        let u = sparql::update_put_meta_with_append_seq(
-            iri,
-            &meta.content_type,
-            &meta.blob_key,
-            &meta.etag,
-            modified.as_deref(),
-            meta.append_seq,
-        )?;
-        self.dispatch(move |graph| {
-            let result =
-                sparq_engine::query(graph, &q).map_err(|e| engine_err("select_meta", e))?;
-            let previous = match meta_from_result(&result) {
-                Ok(m) => Some(m),
-                Err(SparqError::NotFound) => None,
-                Err(e) => return Err(e),
-            };
-            commit(graph, &u, "put_meta")?;
-            Ok(previous)
-        })
-        .await
+        self.replace_meta_checked(iri, meta, None).await
     }
 
     async fn replace_meta_retaining(
@@ -1008,6 +1154,7 @@ impl SparqClient for EmbeddedSparqClient {
         member: &str,
         fields: super::history::VersionFields,
     ) -> Result<Vec<String>, SparqError> {
+        self.lifecycle.require_writer()?;
         super::limits::refuse_marker_operands(&[Some(iri), Some(member)])?;
         let (iri, member) = (iri.to_string(), member.to_string());
         self.dispatch(move |g| history_ops::replace(g, &iri, meta, &member, fields))
@@ -1020,7 +1167,9 @@ impl SparqClient for EmbeddedSparqClient {
         member: &str,
         fields: super::history::TrashFields,
     ) -> Result<(), SparqError> {
-        super::limits::refuse_marker_operands(&[Some(iri), parent, Some(member)])?;
+        self.lifecycle.require_writer()?;
+        let rules = fields.rules.as_deref();
+        super::limits::refuse_marker_operands(&[Some(iri), parent, Some(member), rules])?;
         let (iri, parent, member) = (
             iri.to_string(),
             parent.map(str::to_string),
@@ -1036,6 +1185,7 @@ impl SparqClient for EmbeddedSparqClient {
         tree: &super::history::Subtree,
         op: super::history::SubtreeOp,
     ) -> Result<Vec<String>, SparqError> {
+        self.lifecycle.require_writer()?;
         let tree = tree.clone();
         self.dispatch(move |g| history_ops::change_subtree(g, &tree, op))
             .await
@@ -1046,6 +1196,7 @@ impl SparqClient for EmbeddedSparqClient {
         target: &str,
         parent: &str,
     ) -> Result<(), SparqError> {
+        self.lifecycle.require_writer()?;
         super::limits::refuse_marker_operands(&[Some(member), Some(target), Some(parent)])?;
         let (member, target, parent) = (member.to_string(), target.to_string(), parent.to_string());
         self.dispatch(move |g| history_ops::restore(g, &member, &target, &parent))
@@ -1098,31 +1249,15 @@ impl SparqClient for EmbeddedSparqClient {
         expected: &ResourceMeta,
         blob_key: &str,
     ) -> Result<bool, SparqError> {
-        super::limits::refuse_marker_operands(&[Some(iri)])?;
-        let q = sparql::select_meta(iri)?;
-        let modified = expected.last_modified.and_then(timestamp::to_xsd_datetime);
-        let update = sparql::update_put_meta_with_append_seq(
-            iri,
-            &expected.content_type,
-            blob_key,
-            &expected.etag,
-            modified.as_deref(),
-            0,
-        )?;
-        let lineage = sparql::insert_fold_predecessor(iri, &expected.blob_key)?;
-        let update = format!("{update}; {lineage}");
-        let expected = expected.clone();
-        self.dispatch(move |graph| {
-            let result = sparq_engine::query(graph, &q).map_err(|e| engine_err("fold/read", e))?;
-            match meta_from_result(&result) {
-                Ok(current) if current == expected => {}
-                Ok(_) | Err(SparqError::NotFound) => return Ok(false),
-                Err(e) => return Err(e),
-            }
-            commit(graph, &update, "fold_appends")?;
-            Ok(true)
-        })
-        .await
+        let meta = ResourceMeta {
+            blob_key: blob_key.to_owned(),
+            append_seq: 0,
+            ..expected.clone()
+        };
+        Ok(self
+            .replace_meta_checked(iri, meta, Some(expected))
+            .await?
+            .is_some())
     }
 
     async fn fold_successor(
@@ -1147,9 +1282,11 @@ impl SparqClient for EmbeddedSparqClient {
     }
 
     async fn publish_append(&self, iri: &str, key: &str, blob_key: &str) -> Result<(), SparqError> {
+        self.lifecycle.require_writer()?;
         super::limits::refuse_marker_operands(&[Some(iri)])?;
         let q = sparql::select_meta(iri)?;
-        let directory_q = sparql::select_meta(&super::append_dir(key))?;
+        let dir = super::append_dir(key);
+        let directory_q = sparql::select_meta(&dir)?;
         let iri = iri.to_string();
         let key = key.to_string();
         let blob_key = blob_key.to_string();
@@ -1174,14 +1311,20 @@ impl SparqClient for EmbeddedSparqClient {
                 .and_then(timestamp::to_xsd_datetime)
                 .ok_or_else(|| SparqError::Backend("invalid append timestamp".into()))?;
             let u = sparql::update_publish_append(&iri, &key, &blob_key, &nonce, &modified, None)?;
-            let cleanup =
-                sparql::update_delete_resource(&format!("urn:x-sparq-lws:append-results/{nonce}"))?;
-            commit(graph, &format!("{u}; {cleanup}"), "publish_append")
+            let receipt = format!("urn:x-sparq-lws:append-results/{nonce}");
+            let cleanup = sparql::update_delete_resource(&receipt)?;
+            // The insert's own graph is the one it names by variable, and it only adds to that.
+            let scope = [&iri, &dir, &receipt]
+                .map(|name| oxrdf::NamedNode::new_unchecked(name).into())
+                .into();
+            let update = format!("{u}; {cleanup}");
+            commit_in(graph, &update, "publish_append", Some(scope))
         })
         .await
     }
 
     async fn raise_marker(&self, iri: &str, value: i64) -> Result<i64, SparqError> {
+        self.lifecycle.require_writer()?;
         // Read and written in ONE actor job, so no other index operation lands in between.
         let q = sparql::select_meta(iri)?;
         let iri = iri.to_string();
@@ -1220,14 +1363,13 @@ impl SparqClient for EmbeddedSparqClient {
     }
 
     async fn begin_reclaim_with_appends(&self, blob_key: &str) -> Result<(bool, bool), SparqError> {
-        let referenced = sparql::ask_blob_referenced(blob_key);
-        // The ask just found no reference, and nothing commits in between.
+        self.lifecycle.require_writer()?;
+        let key = blob_key.to_owned();
+        // The job has just found no reference, and nothing commits in between.
         let update = sparql::update_mark_reclaiming(blob_key);
         let appends = sparql::ask_exists(&super::append_dir(blob_key))?;
         self.dispatch(move |graph| {
-            if sparq_engine::ask(graph, &referenced)
-                .map_err(|e| engine_err("reclaim/referenced", e))?
-            {
+            if graph.blob_referenced(&key)? {
                 return Ok((false, false));
             }
             commit(graph, &update, "begin_reclaim")?;
@@ -1239,11 +1381,12 @@ impl SparqClient for EmbeddedSparqClient {
     }
 
     async fn begin_reclaim(&self, blob_key: &str) -> Result<bool, SparqError> {
+        self.lifecycle.require_writer()?;
         // Asked and named in ONE actor job: nothing commits in between.
-        let referenced = sparql::ask_blob_referenced(blob_key);
+        let key = blob_key.to_owned();
         let u = sparql::update_mark_reclaiming(blob_key);
         self.dispatch(move |graph| {
-            if sparq_engine::ask(graph, &referenced).map_err(|e| engine_err("referenced", e))? {
+            if graph.blob_referenced(&key)? {
                 return Ok(false);
             }
             commit(graph, &u, "begin_reclaim")?;
@@ -1253,11 +1396,10 @@ impl SparqClient for EmbeddedSparqClient {
     }
 
     async fn end_reclaim(&self, blob_key: &str) -> Result<(), SparqError> {
+        self.lifecycle.require_writer()?;
         let u = sparql::update_end_reclaim(blob_key);
-        self.dispatch(move |graph| {
-            commit(graph, &u, "end_reclaim")
-        })
-        .await
+        self.dispatch(move |graph| commit(graph, &u, "end_reclaim"))
+            .await
     }
 
     async fn reclaiming(&self) -> Result<Vec<String>, SparqError> {
@@ -1265,6 +1407,7 @@ impl SparqClient for EmbeddedSparqClient {
     }
 
     async fn delete_meta(&self, iri: &str) -> Result<(), SparqError> {
+        self.lifecycle.require_writer()?;
         super::limits::refuse_marker_operands(&[Some(iri)])?;
         // DROP SILENT the resource's whole named graph (idempotent on an absent graph) — the SAME
         // `update_delete_resource` builder. Atomic single-op.
@@ -1283,6 +1426,7 @@ impl SparqClient for EmbeddedSparqClient {
         iri: &str,
         parent: Option<&str>,
     ) -> Result<Option<String>, SparqError> {
+        self.lifecycle.require_writer()?;
         self.delete_resource_retiring(iri, parent)
             .await
             .map(|r| r.live_key)
@@ -1293,6 +1437,7 @@ impl SparqClient for EmbeddedSparqClient {
         iri: &str,
         parent: Option<&str>,
     ) -> Result<super::history::RetiredResource, SparqError> {
+        self.lifecycle.require_writer()?;
         super::limits::refuse_marker_operands(&[Some(iri), parent])?;
         let q = sparql::select_meta(iri)?;
         let mut u = sparql::update_delete_resource_with_parent(iri, parent)?;
@@ -1321,11 +1466,29 @@ impl SparqClient for EmbeddedSparqClient {
         .await
     }
 
+    async fn delete_with_rules(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        rules: &str,
+    ) -> Result<(DeleteOutcome, Vec<String>), SparqError> {
+        self.lifecycle.require_writer()?;
+        super::limits::refuse_marker_operands(&[Some(iri), parent, Some(rules)])?;
+        let (iri, parent, rules) = (
+            iri.to_string(),
+            parent.map(str::to_string),
+            rules.to_string(),
+        );
+        self.dispatch(move |g| history_ops::delete_with_rules(g, &iri, parent.as_deref(), &rules))
+            .await
+    }
+
     async fn delete_meta_if_empty(
         &self,
         iri: &str,
         parent: Option<&str>,
     ) -> Result<DeleteOutcome, SparqError> {
+        self.lifecycle.require_writer()?;
         super::limits::refuse_marker_operands(&[Some(iri), parent])?;
         // IN-PROCESS atomicity simplification (the documented difference from the HTTP impl): the
         // whole op is ONE indivisible actor job, so the existence + empty checks and the delete decide
@@ -1371,6 +1534,7 @@ impl SparqClient for EmbeddedSparqClient {
         child: &str,
         meta: ResourceMeta,
     ) -> Result<(), SparqError> {
+        self.lifecycle.require_writer()?;
         self.commit_child(container, child, meta, false)
             .await
             .map(|_| ())
@@ -1382,6 +1546,7 @@ impl SparqClient for EmbeddedSparqClient {
         child: &str,
         meta: ResourceMeta,
     ) -> Result<Option<ResourceMeta>, SparqError> {
+        self.lifecycle.require_writer()?;
         self.commit_child(container, child, meta, true).await
     }
 
@@ -1391,6 +1556,7 @@ impl SparqClient for EmbeddedSparqClient {
         child: &str,
         meta: ResourceMeta,
     ) -> Result<bool, SparqError> {
+        self.lifecycle.require_writer()?;
         super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
         let parent_q = sparql::ask_exists(container)?;
         let child_q = sparql::ask_exists(child)?;
@@ -1414,12 +1580,11 @@ impl SparqClient for EmbeddedSparqClient {
     }
 
     async fn remove_child(&self, container: &str, child: &str) -> Result<(), SparqError> {
+        self.lifecycle.require_writer()?;
         super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
         let u = sparql::update_remove_child(container, child)?;
-        self.dispatch(move |graph| {
-            commit(graph, &u, "remove_child")
-        })
-        .await
+        self.dispatch(move |graph| commit(graph, &u, "remove_child"))
+            .await
     }
 
     async fn list_children(&self, container: &str) -> Result<Vec<String>, SparqError> {
@@ -1440,7 +1605,10 @@ impl SparqClient for EmbeddedSparqClient {
         let name = oxrdf::NamedNode::new(container)
             .map_err(|e| SparqError::Backend(format!("container IRI: {e}")))?;
         self.dispatch(move |graph| {
-            let Some(g) = graph.named_graph(&oxrdf::Term::NamedNode(name)) else {
+            let container = graph
+                .try_named_graph(&oxrdf::Term::NamedNode(name))
+                .map_err(|e| engine_err("list_children", e.to_string()))?;
+            let Some(g) = container else {
                 return Ok(Some(Vec::new()));
             };
             let id = |iri: &str| {
@@ -1616,6 +1784,34 @@ mod tests {
         EmbeddedSparqClient::in_memory().expect("empty in-memory graph")
     }
 
+    #[cfg(feature = "log-shipping")]
+    #[test]
+    fn only_the_replica_role_refuses_local_index_changes() {
+        use crate::store::{replica::Role, Lifecycle};
+        for (role, writable) in [
+            (Role::Ordinary, true),
+            (Role::Writer, true),
+            (Role::Replica, false),
+        ] {
+            let lifecycle = Lifecycle {
+                role,
+                ..Lifecycle::default()
+            };
+            assert_eq!(lifecycle.require_writer().is_ok(), writable);
+        }
+    }
+
+    #[test]
+    fn plain_resource_store_requires_a_decoder_only_for_envelopes() {
+        use crate::store::{CompositeStore, InMemoryBlobStore};
+        let store = CompositeStore::new(client(), InMemoryBlobStore::new());
+        for pool in ["", "$pool$"] {
+            let key = |prefix: &str| format!("{pool}{prefix}-0123456789abcdef0123456789abcdef");
+            assert!(store.check_decoder(&key("b1")).is_ok());
+            assert!(store.check_decoder(&key("e1")).is_err());
+        }
+    }
+
     /// A graph a failed directory swap froze is reported as failed by every data-path call and
     /// by `save`, never served (what it still reads may be empty or older than its directory).
     #[test]
@@ -1636,7 +1832,10 @@ mod tests {
             let Err(SparqError::Backend(msg)) = read else {
                 panic!("a frozen graph was served: {read:?}");
             };
-            assert!(msg.contains("frozen") && msg.contains("injected swap failure"), "{msg}");
+            assert!(
+                msg.contains("frozen") && msg.contains("injected swap failure"),
+                "{msg}"
+            );
             let dir = std::env::temp_dir().join(format!("sparq-lws-frozen-{}", std::process::id()));
             assert!(c.save(&dir).await.is_err(), "a frozen graph was saved");
             assert!(!dir.exists(), "a refused save wrote {}", dir.display());

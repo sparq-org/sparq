@@ -61,8 +61,11 @@ jobs:
       contents: read
       actions: read # scripts/main_health.py reads this repository's workflow runs
       checks: read # ...and the annotations of their jobs
+      packages: read # compare the last published container tag
     outputs:
       version: ${{ steps.v.outputs.version }}
+      image: ${{ steps.container.outputs.publish }}
+      image-note: ${{ steps.container.outputs.note }}
     steps:
       - name: Resolve version
         id: v
@@ -138,6 +141,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/main_health.py --commit "${GITHUB_SHA}"
 
+      - name: Compare the server with its latest GHCR version
+        id: container
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_registry.py image
+
   # ---- 1. build + package per hardware tier ----
   # sq-v286.2: invoke the shared reusable matrix in `archive` mode. The 10-tier
   # runner-label matrix + build steps + the sq-zqq6 SLSA archive attestation all live in
@@ -187,11 +196,13 @@ jobs:
         run: (cd native-tarballs && sha256sum -- *.tgz) > subject-hashes-native.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: ${{ github.run_attempt != '1' }}
           name: subject-hashes-native
           path: subject-hashes-native.txt
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: ${{ github.run_attempt != '1' }}
           name: pkg-solid-server-native
           path: native-tarballs/*.tgz
           if-no-files-found: error
@@ -331,6 +342,7 @@ jobs:
           cat subject-hashes-sbom.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: ${{ github.run_attempt != '1' }}
           # `subject-hashes-*` is the collector's download pattern and is deliberately DISJOINT
           # from both `pkg-*` (published release assets) and `archive-hashes-*` (the archives'
           # own subjects) — the two provenance bundles must not silently attest each other's set.
@@ -339,6 +351,7 @@ jobs:
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: ${{ github.run_attempt != '1' }}
           name: sbom-vex
           path: sbom/*.json
           if-no-files-found: error
@@ -414,14 +427,68 @@ jobs:
           cat subject-hashes-conformance.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: ${{ github.run_attempt != '1' }}
           name: subject-hashes-conformance
           path: conformance/subject-hashes-conformance.txt
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: ${{ github.run_attempt != '1' }}
           name: served-conformance
           path: conformance/served-conformance-*.json
           if-no-files-found: error
+
+  # A stable name lets a retried desktop row reuse this run's successful build. Soft like the
+  # desktop rows: if it fails, they fail at the download and the release goes out without them.
+  gui-wasm:
+    name: Build desktop tool bundles
+    needs: setup
+    runs-on: ubuntu-latest
+    # swallow-ok: the installers that need these bundles are soft, as described above.
+    continue-on-error: true
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
+        with:
+          version: v0.15.0
+      - name: Build tool bundles from source
+        working-directory: js
+        run: |
+          npm run build:reason-wasm
+          npm run build:text-wasm
+          npm run build:forms-wasm
+          npm run build:rsp-wasm
+          npm run build:geo-wasm
+          npm run build:vectors-wasm
+          npm run build:policy-wasm
+          npm run build:prov-wasm
+          npm run build:fedclient-wasm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-tool-bundles
+          overwrite: ${{ github.run_attempt != '1' }}
+          if-no-files-found: error
+          path: |
+            crates/sparq-reason-wasm/pkg
+            crates/sparq-text-wasm/pkg
+            crates/sparq-forms-wasm/pkg
+            crates/sparq-rsp-wasm/pkg
+            crates/sparq-geo-wasm/pkg
+            crates/sparq-vectors-wasm/pkg
+            crates/sparq-policy-wasm/pkg
+            crates/sparq-prov-wasm/pkg
+            crates/sparq-fedclient-wasm/pkg
 
   # ---- 1d. Tauri desktop GUI bundles (UNSIGNED) ----
   # sq-8n1c: build the cross-platform Tauri 2 desktop INSTALLERS — .dmg (+ .app)
@@ -481,7 +548,7 @@ jobs:
   gui-bundle:
     name: "GUI desktop bundle ${{ matrix.label }} (unsigned)"
     # sq-gl3cf: the resolved version is the asset-name token for every bundle.
-    needs: setup
+    needs: [setup, gui-wasm]
     runs-on: ${{ matrix.os }}
     # sq-gl3cf — one platform's bundler MUST NOT fail the whole release. `continue-on-error` is
     # per row (matrix.soft), and every row is soft today. A soft row that fails reports `success`
@@ -564,6 +631,11 @@ jobs:
         working-directory: js
         run: npm run build:wasm
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-tool-bundles
+          path: crates/
+
       # sq-gl3cf — the GUI frontend (gui/app) is a repo-ROOT npm-workspace member
       # (root package.json `workspaces` lists `gui/app`, alongside `packages/*`, `site`, `js`).
       # A workspace-aware repo-root `npm install` installs gui/app's deps (next, cross-env, …)
@@ -594,6 +666,8 @@ jobs:
       # workspace install → `gui/app` `build:tauri` produces gui/app/out/index.html.
       - name: Build GUI frontend (static export -> gui/app/out)
         working-directory: gui/app
+        env:
+          SPARQ_REQUIRE_ALL_BUNDLES: "1"
         run: npm run build:tauri
 
       # tauri-cli (the `cargo tauri build` driver): upstream's release binary, checked against
@@ -827,12 +901,14 @@ jobs:
           cat "$OUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: ${{ github.run_attempt != '1' }}
           name: subject-hashes-gui-${{ matrix.label }}
           path: gui-subjects/subject-hashes-gui-${{ matrix.label }}.txt
           if-no-files-found: error
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: ${{ github.run_attempt != '1' }}
           name: pkg-gui-${{ matrix.label }}
           path: gui-bundles/*
           if-no-files-found: error
@@ -1130,6 +1206,8 @@ jobs:
 
             **The archives, GUI bundles, SBOMs/VEX and conformance report additionally** carry provenance generated by the isolated `slsa-github-generator` trusted builder, in a job no build step of ours can reach, split across two in-toto bundles: `sparq-cli-${{ needs.setup.outputs.version }}.intoto.jsonl` covers the CLI/server archives, and `sparq-artifacts-${{ needs.setup.outputs.version }}.intoto.jsonl` covers the GUI bundles, the SBOMs/VEX and the conformance report. Verify: `slsa-verifier verify-artifact <file> --provenance-path <the matching bundle> --source-uri github.com/${{ github.repository }}` (matching is by digest, so the version-stable alias copies — `sparq-cli-x64-linux.tar.gz` and friends — verify against the same bundle as the versioned originals they were copied from). **Read that precisely:** it means the *provenance* is unforgeable by the build (SLSA's L3 SL-B3-b property), not that the artifacts were built inside a trusted builder — the `cargo`/`tauri`/SBOM steps still run in this repo's own jobs, and the generator attests the digests those jobs reported. So this is **not** a blanket "sparq is SLSA Build L3" claim. **Not covered by either bundle:** `SHA256SUMS` and the two `.intoto.jsonl` bundles themselves (trivially), and the ghcr.io container image — which is not a Release asset and so gets its own lane, below.
 
+            **Image version** — ${{ needs.setup.outputs.image-note }}
+
             **Container image.** `ghcr.io/${{ github.repository_owner }}/sparq-server` carries provenance from the isolated `slsa-github-generator` **container** builder (`release.yml#provenance-container`), attached to the image in the registry rather than shipped as a Release asset — an image is not a file, so it takes an image digest, not the file-digest bundles above. Verify: `slsa-verifier verify-image ghcr.io/${{ github.repository_owner }}/sparq-server@<digest> --source-uri github.com/${{ github.repository }}` (`ghcr.io` requires `GH_TOKEN` to be exported). The buildkit in-band attestation (`provenance: mode=max` + `sbom: true`, read by `cosign verify-attestation`) is unchanged and still present — the image carries both. **One honest difference from the file lanes:** those are fail-closed (`release` `needs:` its provenance jobs, so an unprovenanced archive is never published), whereas an image must be pushed before it has a digest to attest — so publication precedes attestation here, and a failure of that lane reds the run over an image already in the registry. See `compliance/slsa/controls.md` for the audited per-artifact levels.
           fail_on_unmatched_files: true
 
@@ -1194,6 +1272,7 @@ jobs:
   # `tags:` empty and make the push meaningless.
   docker:
     name: build + push container (ghcr.io)
+    if: needs.setup.outputs.image == 'true'
     runs-on: ubuntu-latest
     # sq-w1dxx: the resolved version is the single source of the image tags on both paths.
     needs: setup
@@ -1403,3 +1482,38 @@ jobs:
       registry-username: ${{ github.actor }}
     secrets:
       registry-password: ${{ secrets.GITHUB_TOKEN }}
+
+
+  # Only the unchanged-image path may skip both container jobs. A failed
+  # build or missing provenance on a new image must stop the handoff.
+  publish:
+    name: Start registry publication at the verified release tag
+    needs: [setup, release, verify-provenance, docker, provenance-container]
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref_type == 'tag' &&
+      startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') && !contains(github.ref_name, '+') &&
+      needs.setup.result == 'success' && needs.release.result == 'success' && needs.verify-provenance.result == 'success' &&
+      ((needs.setup.outputs.image == 'true' && needs.docker.result == 'success' && needs.provenance-container.result == 'success') ||
+       (needs.setup.outputs.image == 'false' && needs.docker.result == 'skipped' && needs.provenance-container.result == 'skipped'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Reverify remote tag and dispatch the top-level trusted publisher
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.setup.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
+          python3 scripts/check-release-source.py --tag "$RELEASE_TAG" --remote-tag origin
+          gh workflow run publish.yml --ref "$RELEASE_TAG" \
+            -f publish_npm=true -f publish_solid_server=true -f publish_eyereasoner_compat=true \
+            -f publish_solid_server_native=false -f publish_pypi=true -f attest_crates=true \
+            -f publish_unchanged=false

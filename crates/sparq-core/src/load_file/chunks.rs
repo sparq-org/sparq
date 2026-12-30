@@ -2,7 +2,8 @@
 //! at offset zero. N-Triples can use any number of workers. Turtle needs
 //! one worker, the default parser (`native-ttl` off) and one statement
 //! per line after any leading directives. The first statement must end
-//! within the first 2 MiB. Uncertain cuts or scope force a full parse.
+//! within the first 2 MiB. Uncertain cuts or scope force a full parse, and
+//! so do long names that may expand to more text than a document may.
 //!
 //! Each worker reads its own chunk. Chunks end at a newline or EOF, so
 //! even a line as long as the file stays in memory in full. While one
@@ -179,6 +180,8 @@ impl<'a> FileText<'a> {
         if start == head.len() || std::str::from_utf8(&head[..start]).is_err() {
             return None;
         }
+        // A long name can stand for much more text than the file has.
+        let namespace = crate::expansion::short_namespaces(&directives)?;
         // A directive can share a line with the first statement. Recheck
         // that boundary against the header, including when it was a newline.
         let first = head[..start].last().copied().unwrap_or(b'\n');
@@ -186,6 +189,9 @@ impl<'a> FileText<'a> {
         let chunks = self.chunks(start).into_iter().map(|chunk| {
             let bytes = self.chunk(separator(chunk.start), &chunk, &mut buffer)?;
             let newlines = count_chunk(bytes)?;
+            if !crate::expansion::part_fits(bytes, namespace) {
+                return None;
+            }
             Some((chunk, newlines + usize::from(!bytes.ends_with(b"\n"))))
         });
         let chunks = chunks.collect::<Option<Vec<_>>>()?;

@@ -58,20 +58,18 @@ transcribed into committed markdown.
 
 MIT (workspace license; fixture documents are synthetic and carry no upstream text).
 
-## Comparing Graph ingest implementations
+## Comparing Graph ingest with a baseline
 
 On Linux with the wasm target and matching `wasm-bindgen` CLI installed, run
-`python3 bench/jsonld/ingest/run.py --nodes 1000000 > /tmp/ingest.json`.
-Keep this generated output outside the repository. Run from a clean baseline
-for the shipping reader. The script makes a temporary workspace copy, builds
-the current Graph reader and wasm exports, then replaces only the parser
-import and dependency there. The candidate uses the same quad conversion
-as the native conformance lane. Neither build installs a document loader.
+`python3 bench/jsonld/ingest/run.py --baseline origin/main --nodes 1000000 > /tmp/ingest.json`.
+Keep this generated output outside the repository. The script copies the tracked
+files of the baseline commit and of the working tree, and builds the Graph loader
+and wasm exports of each. Neither build installs a document loader.
 
 The probe checks every generated triple after timing. Small documents use
 warmed `Graph::load_str` batches in alternating paired processes. The latency
 decision uses a percentile bootstrap interval for the median paired
-native/oxjsonld ratio. Passing requires its upper endpoint to be at most one.
+current/baseline ratio. Passing requires its upper endpoint to be at most one.
 The file comparison times `Graph::load_reader` with a configurable number
 of distinct subjects and reports throughput and Linux peak resident memory.
 Timeouts and process failures are recorded separately. The address-space

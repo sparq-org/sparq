@@ -24,6 +24,7 @@ fn fractional_digits_and_large_epochs_remain_distinct() {
         assert_eq!(time(left).compare(time(right)), Some(Less), "{left}");
         assert_eq!(time(right).compare(time(left)), Some(Greater), "{left}");
         assert_eq!(time(left).compare_total(time(right)), Less);
+        assert_ne!(time(left).equality_key(), time(right).equality_key());
     }
 }
 
@@ -41,6 +42,7 @@ fn lexical_fraction_normalization_and_offsets_preserve_value_equality() {
     ] {
         assert_eq!(time(left).compare(time(right)), Some(Equal), "{left}");
         assert_eq!(time(left).compare_total(time(right)), Equal);
+        assert_eq!(time(left).equality_key(), time(right).equality_key());
     }
 }
 
@@ -55,6 +57,7 @@ fn fractional_uncertainty_boundaries_are_exact_and_total_order_is_transitive() {
     let values = [floating, boundary, outside, time("2024-01-01T00:00:00Z")];
     for a in values {
         for b in values {
+            assert_eq!(a.equality_key() == b.equality_key(), a.compare(b) == Some(Equal));
             for c in values {
                 if a.compare_total(b) != Greater && b.compare_total(c) != Greater {
                     assert_ne!(a.compare_total(c), Greater);
@@ -78,6 +81,8 @@ fn whole_micros_round_towards_the_past_and_follow_the_total_order() {
     for (lexical, micros) in values {
         assert_eq!(time(lexical).whole_micros(), micros, "{lexical}");
     }
+    assert_eq!(time("1970-01-01T00:00:01.2500Z").fraction(), "25");
+    assert_eq!(time("1970-01-01T00:00:01.0Z").fraction(), "");
     for pair in values.windows(2) {
         assert_eq!(time(pair[0].0).compare_total(time(pair[1].0)), Less);
     }

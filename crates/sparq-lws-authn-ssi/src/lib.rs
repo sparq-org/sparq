@@ -365,8 +365,7 @@ mod tests {
     }
 
     fn did_for(key: &jose::EcKey) -> String {
-        let point =
-            p256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(&key.public_key(), true);
+        let point = p256::elliptic_curve::sec1::ToSec1Point::to_sec1_point(&key.public_key(), true);
         let mut bytes = vec![0x80, 0x24];
         bytes.extend_from_slice(point.as_bytes());
         format!("did:key:z{}", bs58::encode(bytes).into_string())
@@ -387,6 +386,25 @@ mod tests {
     fn claims(did: &str, cfg: &LwsConfig) -> Value {
         let now = jose::now_secs();
         json!({"sub": did, "iss": did, "client_id": did, "aud": [cfg.issuer()], "iat": now, "exp": now + 300})
+    }
+
+    #[test]
+    fn p256_multikey_and_jws_bytes() {
+        let did = "did:key:zDnaejgmAHMLkBPMBWnkBxyGxpXx8LgE4WJAYDhwZzyoRAddF";
+        let key = did_key_public(did).unwrap();
+        let jws = Jws::parse(concat!(
+            "eyJhbGciOiJFUzI1NiJ9.e30.",
+            "4Tkp_hyIkx1clicT2g3ZLaJFhrPO0jnZIGe-hfiwWsDA07MvwSgfyK2l5n78Dgfsnc2Pe5k1e2tcpXGeGnUwLQ"
+        ))
+        .unwrap();
+        key.verify(&jws).unwrap();
+        // Compact SEC1 and an out-of-field coordinate are not compressed P-256 keys.
+        for bad in [
+            "zDnafL9PuGvqwmUpiexK2RKdZCyZAqfWhziJjBorDipexCY7o",
+            "zDnaeztbndBq4ufVXuVTKnDpZSCdL3nhRkCoWt47k1WHzSb3C",
+        ] {
+            assert!(decode_multikey(bad).is_err());
+        }
     }
 
     #[test]

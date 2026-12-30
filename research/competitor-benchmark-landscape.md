@@ -110,7 +110,7 @@ widening the gap.
 Scope: engines that can (a) bulk-load N-Triples/Turtle and (b) serve SPARQL 1.1, so they run
 sparq's existing suites (SP2Bench, WatDiv, BSBM, LUBM-extensional, DBPSB) **unmodified** over an
 HTTP-SPARQL adapter. The suites all consume standard NT/TTL + plain `.rq` queries
-(`bench/benchmarks.toml` confirms: sp2b=turtle; dbpsb/watdiv/bsbm/lubm=ntriples), so any such
+(`bench/benchmarks.d/` confirms: sp2b=turtle; dbpsb/watdiv/bsbm/lubm=ntriples), so any such
 engine needs only an endpoint URL + the adapter.
 
 **Already tracked by sparq** (`bench/competitors.json`): **QLever** (Docker; the speed target),
@@ -280,11 +280,11 @@ The methodology below extends the exact machinery already proven for the QLever 
 
 > Note on the two `competitors.json` files (don't update the wrong one): **`bench/competitors.json`**
 > is the gather **registry** (the `competitors` array) plus the optional seam for injected competitor
-> values, and is the source-of-record for `scripts/gather-competitors.sh`. **`bench/dashboard/competitors.json`**
-> is the canonical, human-reviewable **static dashboard snapshot**, mirrored byte-for-meaning into
-> `bench/dashboard/dashboard.js` as `COMPETITORS_DATA` (and read via `window.COMPETITORS`); its per-metric
+> values, and is the source-of-record for `scripts/gather-competitors.sh`. **`bench/dashboard/competitors.d/`**
+> is the canonical, human-reviewable **static dashboard snapshot**, one file per suite, joined into
+> `competitors.json` when the dashboard is published (and read via `window.COMPETITORS`); its per-metric
 > cells ship **empty by design** until gathered on a quiet box. New engines are registered in
-> `bench/competitors.json`; the dashboard's static numbers live in `bench/dashboard/competitors.json`.
+> `bench/competitors.json`; the dashboard's static numbers live in `bench/dashboard/competitors.d/`.
 
 ---
 
@@ -329,14 +329,14 @@ HTTP-SPARQL adapter in `scripts/gather-competitors.sh` (write once, both engines
 - `bench/competitors.json` — gather **registry** (`competitors` array) + optional seam for injected
   competitor values; source-of-record for `scripts/gather-competitors.sh`. Tracks Oxigraph, QLever,
   EYE today. **Add Fuseki + Virtuoso here.**
-- `bench/dashboard/competitors.json` — canonical, human-reviewable **static dashboard snapshot**
-  (mirrored into `bench/dashboard/dashboard.js` as `COMPETITORS_DATA`); per-metric cells empty by
+- `bench/dashboard/competitors.d/` — canonical, human-reviewable **static dashboard snapshot**
+  (joined into `competitors.json` when the dashboard is published); per-metric cells empty by
   design until gathered on a quiet box. **Update the dashboard's static competitor numbers here.**
 - `scripts/gather-competitors.sh` — gather orchestrator (dry-run by default; `--run --only`).
   **Add the HTTP-SPARQL adapter here.**
 - `bench/CATALOG.md` — QUIET-BOX note + cold/warm conventions (the discipline this plan extends).
 - `bench/qlever-baselines.md` — the existing "gathered-once, pinned reference" precedent to mirror.
-- `bench/benchmarks.toml` — machine-readable suite catalog (formats/dirs the adapter targets).
+- `bench/benchmarks.d/` — machine-readable suite catalog (formats/dirs the adapter targets).
 - `bench/inference/eye-comparison.md` — the EYE N3-closure head-to-head runner.
 - `research/inference-sota.md` — RDFox/VLog/Nemo/EYE reasoning SOTA.
 

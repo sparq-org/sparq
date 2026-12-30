@@ -80,7 +80,7 @@ const SOURCES: [&str; 12] = [
     "vendor/zk-sdk/ark-crypto-primitives-0.5.0",
     "vendor/zk-sdk/ark-relations-0.5.1",
     "vendor/zk-sdk/risc0-zkos-v1compat-2.2.3",
-    "vendor/zk-sdk/risc0-zkvm-3.0.6",
+    "vendor/zk-sdk/risc0-zkvm-3.2.0",
     "zk/sparql-evaluator/model",
     "zk/sparql-evaluator/methods/guest",
 ];
@@ -189,7 +189,7 @@ impl Build {
         ];
         let directory = self.methods.join(guest.dir);
         let mut command = risc0_build::cargo_command("build", &flags);
-        // SDK3.0.6 removes CARGO_* and otherwise inherits the host Clippy driver.
+        // SDK 3.2.0 removes CARGO_* and otherwise inherits the host Clippy driver.
         // Change only this child's environment; never process-global environment.
         command
             .env("CARGO_HOME", &self.cargo_home)

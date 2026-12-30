@@ -40,7 +40,8 @@ use sparq_control_name::is_control_document_name;
 
 use crate::acl_cache::AclCache;
 use crate::auth::VerifiedToken;
-use crate::authz::wac::{Decision, ReadDecision, WacAuthorizer};
+use crate::authz::mode::acl_of;
+use crate::authz::wac::{Decision, ReadDecision, ResolvedAcl, WacAuthorizer};
 use crate::authz::wac_allow::wac_allow_header;
 use crate::authz::{
     mode_for_operation, names_control_document, write_also_requires_control, AccessMode,
@@ -126,6 +127,8 @@ static HV_LINK_TYPE_PIM_STORAGE: LazyLock<HeaderValue> =
 // response. `Accept-Post` is emitted only on a container (unchanged). Byte-identical output.
 static HV_ALLOW: LazyLock<HeaderValue> =
     LazyLock::new(|| HeaderValue::from_static("OPTIONS, HEAD, GET, PUT, POST, DELETE, PATCH"));
+static HV_ALLOW_ROOT: LazyLock<HeaderValue> =
+    LazyLock::new(|| HeaderValue::from_static("OPTIONS, HEAD, GET, PUT, POST, PATCH"));
 static HV_ACCEPT_POST: LazyLock<HeaderValue> =
     LazyLock::new(|| HeaderValue::from_static("text/turtle, application/ld+json"));
 pub(crate) const ACCEPT_PATCH_TYPES: &str = "text/n3, application/sparql-update";
@@ -158,6 +161,9 @@ pub struct LdpState<S: Store> {
     #[cfg(not(target_arch = "wasm32"))]
     pub drain: Option<crate::drain::Drain>,
     /// Every change to a resource holds the gate from its precondition check to its commit.
+    #[cfg(all(feature = "log-shipping", not(target_arch = "wasm32")))]
+    pub(crate) writes: std::sync::Arc<WriteGate>,
+    #[cfg(not(all(feature = "log-shipping", not(target_arch = "wasm32"))))]
     pub(crate) writes: WriteGate,
     /// What one `/sparql` query may use (see [`set_sparql_limits`](Self::set_sparql_limits)).
     #[cfg(feature = "sparql-endpoint")]
@@ -271,7 +277,7 @@ impl<S: Store> LdpState<S> {
             crdt_limits: crate::crdt::limits_from_env().expect("valid CRDT limits"),
             store,
             drain: None,
-            writes: WriteGate::default(),
+            writes: Default::default(),
             #[cfg(feature = "sparql-endpoint")]
             sparql_limits: Default::default(),
             #[cfg(feature = "sparql-endpoint")]
@@ -346,7 +352,7 @@ impl<S: Store> LdpState<S> {
 
     /// Build the 401 `Unauthorized` error (with the cached challenge) for an anonymous request to a
     /// resource that requires authentication.
-    fn unauthenticated(&self) -> ServerError {
+    pub(crate) fn unauthenticated(&self) -> ServerError {
         ServerError::Unauthorized {
             status: 401,
             message: "Authentication required for this resource.".to_string(),
@@ -488,6 +494,19 @@ impl<S: Store> LdpState<S> {
         token: &VerifiedToken,
         origin: Option<&str>,
     ) -> Result<std::collections::BTreeSet<AccessMode>, ServerError> {
+        self.authorize_with_rules(target_iri, required, token, origin)
+            .await
+            .map(|(modes, _)| modes)
+    }
+
+    /// [`authorize_mode`](Self::authorize_mode), with the rules that decided.
+    async fn authorize_with_rules(
+        &self,
+        target_iri: &str,
+        required: AccessMode,
+        token: &VerifiedToken,
+        origin: Option<&str>,
+    ) -> Result<(std::collections::BTreeSet<AccessMode>, ResolvedAcl), ServerError> {
         // An `.acl` resource is governed by Control regardless of the operation/content.
         let required = if crate::authz::is_acl_resource(target_iri) {
             AccessMode::Control
@@ -498,9 +517,9 @@ impl<S: Store> LdpState<S> {
             .authorize_planned_iri(target_iri, required, token, origin)
             .await?
         {
-            Decision::Allow(modes) => Ok(modes),
-            Decision::Unauthenticated => Err(self.unauthenticated()),
-            Decision::Forbidden => Err(ServerError::Forbidden),
+            (Decision::Allow(modes), rules) => Ok((modes, rules)),
+            (Decision::Unauthenticated, _) => Err(self.unauthenticated()),
+            (Decision::Forbidden, _) => Err(ServerError::Forbidden),
         }
     }
 
@@ -542,6 +561,7 @@ impl<S: Store> LdpState<S> {
         match self
             .authorize_planned_iri(target_iri, required, token, origin)
             .await?
+            .0
         {
             Decision::Allow(_) => Ok(()),
             Decision::Unauthenticated => Err(self.unauthenticated()),
@@ -578,20 +598,19 @@ impl<S: Store> LdpState<S> {
         required: AccessMode,
         token: &VerifiedToken,
         origin: Option<&str>,
-    ) -> Result<Decision, ServerError> {
+    ) -> Result<(Decision, ResolvedAcl), ServerError> {
         let wac = WacAuthorizer::with_cache(&self.store, &self.base_url, &self.acl_cache);
         let candidates = wac.read_plan_candidates(target_iri);
         let acl_iris: Vec<String> = candidates.iter().map(|c| c.acl.clone()).collect();
         // candidates[0] always exists (the chain starts at the protected resource's own ACL).
         let plan = self.store.read_plan(&acl_iris[0], &acl_iris).await?;
-        wac.authorize_planned(
-            required,
-            token.web_id.as_deref(),
-            origin,
-            &candidates,
-            &plan.acls,
-        )
-        .await
+        let rules = wac
+            .resolve_effective_acl_planned(&candidates, &plan.acls)
+            .await?;
+        let decision = wac
+            .authorize_by(&rules, required, token.web_id.as_deref(), origin)
+            .await?;
+        Ok((decision, rules))
     }
 
     /// WAC container-modification authorization for a CREATE (the missing half of the WAC create rule).
@@ -986,7 +1005,7 @@ async fn serve_read_once<S: Store>(
     // asserts GET/HEAD responses carry `Allow` listing GET + HEAD) + `Accept-Post` (containers only)
     // + `Accept-Patch`. (OPTIONS itself is answered by the CORS layer, which short-circuits every
     // OPTIONS; the `options_handler` is the non-CORS fallback.)
-    add_method_advertisement(&mut out, target.is_container);
+    add_method_advertisement(&mut out, &target, &state.base_url);
     // Notification discovery: advertise the storage-description doc via `describedby` +
     // `solid:storageDescription` Link rels so a client can HEAD a resource and find the subscription
     // service. The values were PRECOMPUTED once from `base_url` at construction
@@ -1497,6 +1516,11 @@ pub async fn post_handler<S: Store>(
 /// children entry), and detaches it from its parent's containment. Recursive / cascade delete is
 /// intentionally NOT offered (an opt-in recursive delete is a possible future slice — file an issue
 /// if a client needs it).
+///
+/// The resource's own access rules (`<iri>.acl`) go with it in the same store operation, so a
+/// resource created at this name later starts from the rules it inherits. They are not a member of
+/// a container, so they never keep it from being empty.
+/// The storage root is refused with a **405 Method Not Allowed**.
 pub async fn delete_handler<S: Store>(
     State(state): State<Arc<LdpState<S>>>,
     Extension(token): Extension<VerifiedToken>,
@@ -1534,8 +1558,10 @@ pub(crate) async fn delete_resource<S: Store>(
         mode_for_operation("DELETE", &target.iri, false)
     };
     let origin = request_origin(&headers);
-    let granted = state
-        .authorize_mode(&target.iri, target_mode, &token, origin)
+    // Kept past the delete: the rules in force now decide who is told of it.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    let (granted, in_force) = state
+        .authorize_with_rules(&target.iri, target_mode, &token, origin)
         .await?;
     if !is_acl {
         let parent = state.nearest_existing_container(&target.iri).await?;
@@ -1563,6 +1589,19 @@ pub(crate) async fn delete_resource<S: Store>(
         } else {
             ServerError::Forbidden
         });
+    }
+
+    // The storage root is never deleted, however empty: its rules, which go with a container, are
+    // the ones everything else falls back to.
+    if is_root(&target.iri, &state.base_url) {
+        let mut response = ServerError::MethodNotAllowed.into_response();
+        // (A move to the trash is a POST to another resource.)
+        if !trash_post {
+            response
+                .headers_mut()
+                .insert(header::ALLOW, HV_ALLOW_ROOT.clone());
+        }
+        return Ok(response);
     }
 
     let current = state.store.meta(&target.iri).await?;
@@ -1603,6 +1642,7 @@ pub(crate) async fn delete_resource<S: Store>(
         parent_container(&target)
     };
 
+    let rules = acl_url_for(&target);
     if target.is_container {
         // A container DELETE goes through the ATOMIC empty-check+delete (no TOCTOU): the empty check
         // and the delete are ONE store operation, so a child POSTed concurrently can never slip in
@@ -1611,7 +1651,7 @@ pub(crate) async fn delete_resource<S: Store>(
         // target, but the atomic op is the authoritative existence+empty decision).
         let mut outcome = state
             .store
-            .delete_container_if_empty(&target.iri, parent.as_deref())
+            .delete_with_rules(&target.iri, parent.as_deref(), &rules)
             .await?;
         // A container whose only members are linkset records of the LWS surface (listed by a
         // legacy edge) is empty as the listing shows it: those records, which name nothing left in
@@ -1630,18 +1670,19 @@ pub(crate) async fn delete_resource<S: Store>(
                 }
                 outcome = state
                     .store
-                    .delete_container_if_empty(&target.iri, parent.as_deref())
+                    .delete_with_rules(&target.iri, parent.as_deref(), &rules)
                     .await?;
             }
         }
         match outcome {
             DeleteOutcome::Deleted => {
+                state.acl_cache.invalidate(&rules);
                 // EMIT only on an actual delete: Delete on the container + a derived Remove on its
                 // parent (membership shrank). NotEmpty/NotFound deleted nothing ⇒ no notification.
                 #[cfg(not(target_arch = "wasm32"))]
                 state
                     .notifications
-                    .notify(&target.iri, ActivityType::Delete, parent.as_deref())
+                    .notify_deleted(&target.iri, parent.as_deref(), in_force)
                     .await;
                 Ok(StatusCode::NO_CONTENT.into_response())
             }
@@ -1651,7 +1692,6 @@ pub(crate) async fn delete_resource<S: Store>(
             DeleteOutcome::NotFound => Err(ServerError::NotFound),
         }
     } else {
-        // A plain resource: the (non-atomic) removal is fine — there is no empty-check to race.
         let trashed = if state.store.history_config().trash
             && crate::store::history::data_resource(&target.iri)
         {
@@ -1666,23 +1706,35 @@ pub(crate) async fn delete_resource<S: Store>(
                             trashed_at: crate::clock::now(),
                             deleted_by: token.web_id.clone(),
                             deleter_could_read: may_read(&target.iri, &granted),
+                            rules: Some(rules.clone()),
                         },
                     )
                     .await?,
             )
         } else {
-            state.store.delete(&target.iri, parent.as_deref()).await?;
+            // One deleted since the read above is gone all the same.
+            let outcome = state
+                .store
+                .delete_with_rules(&target.iri, parent.as_deref(), &rules)
+                .await?;
+            if outcome == DeleteOutcome::NotEmpty {
+                return Err(ServerError::Conflict(
+                    "cannot delete a resource with members".into(),
+                ));
+            }
             None
         };
-        // A DELETE of an `.acl` removed the access rules (the resource now inherits): invalidate the
-        // cached parse so the NEXT read no longer sees the deleted ACL's grants (the `meta` probe will
-        // now report it absent and the walk inherits — invalidating frees the slot at once).
+        // A DELETE of an `.acl` removed the access rules (the resource now inherits), and one of any
+        // other document removed its own: invalidate the cached parse so the NEXT read no longer sees
+        // the deleted ACL's grants (the `meta` probe will now report it absent and the walk inherits —
+        // invalidating frees the slot at once).
         state.invalidate_acl_if_acl(&target.iri);
+        state.acl_cache.invalidate(&rules);
         // EMIT: Delete on the resource + a derived Remove on its parent container.
         #[cfg(not(target_arch = "wasm32"))]
         state
             .notifications
-            .notify(&target.iri, ActivityType::Delete, parent.as_deref())
+            .notify_deleted(&target.iri, parent.as_deref(), in_force)
             .await;
         let mut response = StatusCode::NO_CONTENT.into_response();
         if let Some(member) = trashed.filter(|_| trash_post) {
@@ -1999,7 +2051,8 @@ pub async fn patch_handler<S: Store>(
 /// the Solid Protocol `Accept-Post`/`Accept-Patch`).
 ///
 /// Returns **204 No Content** (an empty body) with:
-/// - `Allow`: the LDP verb set the server supports (`OPTIONS, HEAD, GET, PUT, POST, DELETE, PATCH`);
+/// - `Allow`: the LDP verb set the server supports (`OPTIONS, HEAD, GET, PUT, POST, DELETE, PATCH`),
+///   without DELETE for the storage root;
 /// - `Accept-Post`: the container POST media types (`text/turtle`, `application/ld+json`);
 /// - `Accept-Patch`: the PATCH media types (`text/n3`, `application/sparql-update`).
 ///
@@ -2013,22 +2066,27 @@ pub async fn options_handler<S: Store>(
     uri: axum::http::Uri,
 ) -> Result<Response, ServerError> {
     // What no other method may address is not advertised either (see [`parse_target`]).
-    let is_container = parse_target(&state.base_url, uri.path())?.is_container;
+    let target = parse_target(&state.base_url, uri.path())?;
     let mut out = HeaderMap::new();
-    add_method_advertisement(&mut out, is_container);
+    add_method_advertisement(&mut out, &target, &state.base_url);
     Ok((StatusCode::NO_CONTENT, out).into_response())
 }
 
 /// The LDP method-advertisement headers (`Allow` + `Accept-Post` on containers + `Accept-Patch`),
 /// shared by the OPTIONS handler and the GET/HEAD read response.
 ///
-/// - `Allow`: the full LDP verb set.
+/// - `Allow`: the full LDP verb set, without DELETE for the storage root.
 /// - `Accept-Post` (Solid Protocol — containers accept POST): the container POST media types. Only a
 ///   container advertises it (POST to a non-container is not a containment op).
 /// - `Accept-Patch`: the PATCH media types (`text/n3`, `application/sparql-update`).
-fn add_method_advertisement(headers: &mut HeaderMap, is_container: bool) {
-    headers.insert(header::ALLOW, HV_ALLOW.clone());
-    if is_container {
+fn add_method_advertisement(headers: &mut HeaderMap, target: &LdpTarget, base_url: &str) {
+    let allow = if is_root(&target.iri, base_url) {
+        &HV_ALLOW_ROOT
+    } else {
+        &HV_ALLOW
+    };
+    headers.insert(header::ALLOW, (*allow).clone());
+    if target.is_container {
         headers.insert(
             HeaderName::from_static("accept-post"),
             HV_ACCEPT_POST.clone(),
@@ -2730,7 +2788,12 @@ fn add_acl_link(headers: &mut HeaderMap, target: &LdpTarget) {
 /// `/`, so `{iri}.acl` is `…/c/.acl`), and `…/r.acl` for a resource `…/r`. The same `{iri}.acl`
 /// suffix yields both.
 fn acl_url_for(target: &LdpTarget) -> String {
-    format!("{}.acl", target.iri)
+    acl_of(&target.iri)
+}
+
+/// Whether `iri` is the root of the whole storage, the server base itself.
+fn is_root(iri: &str, base_url: &str) -> bool {
+    iri.strip_suffix('/') == Some(base_url.trim_end_matches('/'))
 }
 
 /// Whether `iri` is a storage-root container: a container that is a DIRECT child of the server base
@@ -3251,7 +3314,7 @@ mod tests {
         let patch_body = AxBytes::from(
             "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
              @prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
-             _:p solid:inserts { <https://pod.example/alice/data#me> foaf:name \"X\" . }.\n",
+             _:p a solid:InsertDeletePatch; solid:inserts { <https://pod.example/alice/data#me> foaf:name \"X\" . }.\n",
         );
         let err = patch_handler(State(state), Extension(token), uri, headers, patch_body)
             .await
@@ -3393,7 +3456,7 @@ mod tests {
         AxBytes::from(format!(
             "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
              @prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
-             _:p solid:inserts {{ <{subject}> foaf:name \"X\" . }}.\n",
+             _:p a solid:InsertDeletePatch; solid:inserts {{ <{subject}> foaf:name \"X\" . }}.\n",
         ))
     }
 
@@ -3671,7 +3734,7 @@ mod tests {
         let patch_body = AxBytes::from(format!(
             "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
              @prefix acl: <http://www.w3.org/ns/auth/acl#> .\n\
-             _:p solid:inserts {{ <#o> a acl:Authorization; acl:agent <{OWNER}>; \
+             _:p a solid:InsertDeletePatch; solid:inserts {{ <#o> a acl:Authorization; acl:agent <{OWNER}>; \
              acl:accessTo <https://pod.example/alice/doc2>; acl:mode acl:Read . }}.\n",
         ));
         let resp = patch_handler(
@@ -5569,7 +5632,7 @@ mod tests {
             headers.append(precondition.clone(), HeaderValue::from_bytes(line).unwrap());
         }
         let patch = "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
-                     _:p solid:inserts { <#it> <http://p> \"v\" . }.\n";
+                     _:p a solid:InsertDeletePatch; solid:inserts { <#it> <http://p> \"v\" . }.\n";
         match verb {
             "PUT" => put_handler(s, t, uri, headers, AxBytes::new()).await,
             "PATCH" => patch_handler(s, t, uri, headers, AxBytes::from(patch)).await,
@@ -7610,7 +7673,7 @@ mod tests {
         AxBytes::from(format!(
             "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
              @prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
-             _:p solid:where   {{ <{subject}> foaf:name ?n . }} ;\n\
+             _:p a solid:InsertDeletePatch; solid:where   {{ <{subject}> foaf:name ?n . }} ;\n\
                  solid:inserts {{ <{subject}> foaf:nick ?n . }} .\n",
         ))
     }

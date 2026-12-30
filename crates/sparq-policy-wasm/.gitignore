@@ -1,0 +1,3 @@
+# wasm-pack build artifacts: generated, never committed. CI and the site deploy rebuild them.
+/pkg
+/pkg-node

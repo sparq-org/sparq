@@ -1,7 +1,7 @@
 {
   "base_commit": "d34b709ea9c8140c66fd67305c02d79b4cc283a5",
   "base_lock_sha256": "67d4fc7ad7f2a52d75aec3e963f372f93dc901a646922954376322fb529d3f02",
-  "candidate_lock_sha256": "a4843de6adc91ae4d4f6c1d74533ad5749d3a881b798bb7b9d9062761e31b83e",
+  "candidate_lock_sha256": "61909f94e05d537a3dab060c32f88ba2676439e3be56ebb9ab06e5cbe93dcf24",
   "chain_root_lock_sha256": "9ecb9375da91831500a18d235817a46c6485d7477ee993223bfdcce94c237b22",
   "chain_root_note": "chain-root.Cargo.lock is the native lock as #6647 re-pinned it; earlier unrecorded re-pins after the Wasmer edit predate it. since_chain_root is the exact difference from it to the current lock, recomputed by verify.py.",
   "removed_registry_packages": [
@@ -64,6 +64,15 @@
     {
       "pr": 6712,
       "reason": "sparq-canon bumps base16ct 0.2 -> 1.0 (#6712); the native lock swaps base16ct 0.2.0 for 1.0.0 with no other edges moved."
+    },
+    {
+      "reason": "Require sparq-spargebra 0.4.7 for the shared IRI resolver. The native RDF feature uses the same local fork."
+    },
+    {
+      "reason": "Require sparq-spargebra 0.4.8 for GROUP BY variable aliases. The native RDF feature uses the same local fork."
+    },
+    {
+      "reason": "sparq-canon checks nesting before it parses text; the native lock gains the workspace crate sparq-jsonld 0.1.10, which has no dependencies, and its one edge."
     }
   ],
   "since_chain_root": {
@@ -85,7 +94,7 @@
       },
       {
         "name": "sparq-canon",
-        "version": "0.1.10",
+        "version": "0.2.0",
         "dependencies": [
           "base16ct",
           "digest",
@@ -96,17 +105,35 @@
           "oxttl 0.2.3",
           "sha2",
           "sparq-core",
+          "sparq-jsonld",
           "thiserror 2.0.20"
         ]
       },
       {
         "name": "sparq-core",
-        "version": "0.1.10",
+        "version": "0.2.0",
         "dependencies": [
           "hashbrown 0.17.1",
           "oxrdf 0.3.3",
           "oxttl 0.2.3",
-          "rustc-hash 2.1.3"
+          "rustc-hash 2.1.3",
+          "sparq-jsonld"
+        ]
+      },
+      {
+        "name": "sparq-jsonld",
+        "version": "0.2.0"
+      },
+      {
+        "name": "sparq-spargebra",
+        "version": "0.4.8",
+        "dependencies": [
+          "oxilangtag",
+          "oxiri",
+          "oxrdf 0.3.3",
+          "peg",
+          "rand 0.9.5",
+          "thiserror 2.0.20"
         ]
       }
     ],
@@ -142,6 +169,18 @@
           "oxttl 0.2.3",
           "rustc-hash 2.1.3"
         ]
+      },
+      {
+        "name": "sparq-spargebra",
+        "version": "0.4.6",
+        "dependencies": [
+          "oxilangtag",
+          "oxiri",
+          "oxrdf 0.3.3",
+          "peg",
+          "rand 0.9.5",
+          "thiserror 1.0.69"
+        ]
       }
     ],
     "changed_packages": [
@@ -163,31 +202,6 @@
           "dependencies": [
             "oxilangtag",
             "oxiri",
-            "rand 0.9.5",
-            "thiserror 2.0.20"
-          ]
-        }
-      },
-      {
-        "name": "sparq-spargebra",
-        "version": "0.4.6",
-        "source": "path",
-        "before": {
-          "dependencies": [
-            "oxilangtag",
-            "oxiri",
-            "oxrdf 0.3.3",
-            "peg",
-            "rand 0.9.5",
-            "thiserror 1.0.69"
-          ]
-        },
-        "after": {
-          "dependencies": [
-            "oxilangtag",
-            "oxiri",
-            "oxrdf 0.3.3",
-            "peg",
             "rand 0.9.5",
             "thiserror 2.0.20"
           ]

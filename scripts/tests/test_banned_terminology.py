@@ -24,18 +24,23 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 # #5820: local runs without PyYAML skip this module instead of erroring; CI still
 # hard-fails on a missing PyYAML (see scripts/tests/_yaml_seam.py).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _side_checks  # noqa: E402
 from _yaml_seam import yaml_or_local_skip  # noqa: E402
 
 yaml = yaml_or_local_skip()
@@ -133,12 +138,26 @@ class TestFixtureMutation(unittest.TestCase):
             with self.subTest(line=ok):
                 self.assertFalse(term.matches(ok), f"{ok!r} must NOT be caught")
 
-    def test_repo_wide_scan_is_clean(self):
-        res = run_gate()
-        self.assertEqual(
-            res.returncode, 0,
-            f"repo-wide terminology scan must be clean.\n{res.stdout}\n{res.stderr}",
-        )
+    def test_repo_wide_mode_reports_a_planted_term_and_only_that(self):
+        """The bare command is the gate step of this job; here its verdict goes both ways."""
+        banned = "pub struct TrustEnvelope;\n"
+        marker = GATE.load_config()[0]
+        for text, code in (
+            (banned, 1),
+            ("fn a() {}\n" + banned, 1),
+            (f"// TrustEnvelope {marker}: a recorded rename\n", 0),
+            (f"// {marker}: this line only\n" + banned, 1),
+            ("pub struct ContractRequest;\n", 0),
+        ):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                subprocess.run(["git", "init", "-q", tmp], check=True)
+                (Path(tmp) / "a.rs").write_text(text)
+                subprocess.run(["git", "-C", tmp, "add", "a.rs"], check=True)
+                out = io.StringIO()
+                with (mock.patch.object(GATE, "REPO_ROOT", Path(tmp)),
+                      contextlib.redirect_stdout(out), contextlib.redirect_stderr(out)):
+                    self.assertEqual(GATE.main([]), code, out.getvalue())
+                self.assertIn("a.rs:" if code else "clean", out.getvalue())
 
 
 class TestSurfaceCoverage(unittest.TestCase):
@@ -281,16 +300,14 @@ class TestWorkflowWiring(unittest.TestCase):
             "this named test must run in the gating job, or the fixtures prove nothing",
         )
 
-    def test_gating_steps_have_no_skip_condition(self):
-        """MUTANT: add `if:` to a gating step => RED."""
-        for step in self.steps:
-            run = step.get("run", "") if isinstance(step, dict) else ""
-            if "check-terminology.py" in run or "test_banned_terminology.py" in run:
-                with self.subTest(step=step.get("name")):
-                    self.assertNotIn(
-                        "if", step,
-                        f"terminology step {step.get('name')!r} must not be conditional",
-                    )
+    def test_gating_commands_have_no_skip_condition(self):
+        """MUTANT: an `if:` on their step, or a `# needs:` over them => RED."""
+        for command in ("python3 scripts/check-terminology.py",
+                        "python3 scripts/check-terminology.py --self-test",
+                        "python3 scripts/tests/test_banned_terminology.py"):
+            with self.subTest(command=command):
+                self.assertIsNone(_side_checks.needs_of(command, self.doc),
+                                  f"{command} must run on every change")
 
     def test_job_has_no_skip_condition(self):
         """MUTANT: add a job-level `if:` that can skip quick-gates => RED."""

@@ -1,5 +1,7 @@
-// Vector search on /capabilities replays captured engine output, so it needs no wasm bundle.
-import { expect, expectRows, openDemo, test } from "./support/surface-demo";
+import { capturedDemo, checkPhone } from "./support/dataset-demo";
+import { expect, expectRows, test } from "./support/surface-demo";
+
+test.use({ serviceWorkers: "block" });
 
 const DOUBLE = "^^<http://www.w3.org/2001/XMLSchema#double>";
 
@@ -21,7 +23,7 @@ const QUERIES = [
 ];
 
 test("label search ranks the neighbours of the seed by cosine", async ({ page }) => {
-  const demo = await openDemo(page, "vector");
+  const demo = await capturedDemo(page, "vector");
   await expectRows(demo.locator("[data-vec-neighbours]"), [
     ["bolt2", "0.8763"],
     ["blake", "0.1201"],
@@ -31,7 +33,7 @@ test("label search ranks the neighbours of the seed by cosine", async ({ page })
 });
 
 test("each vec: query shows its own rows, only after Run", async ({ page }) => {
-  const demo = await openDemo(page, "vector");
+  const demo = await capturedDemo(page, "vector");
   const result = demo.locator("[data-vec-result]");
   for (const { name, rows } of QUERIES) {
     await demo.getByRole("button", { name, exact: true }).click();
@@ -39,4 +41,5 @@ test("each vec: query shows its own rows, only after Run", async ({ page }) => {
     await demo.getByRole("button", { name: "Run", exact: true }).click();
     await expectRows(result, rows);
   }
+  await checkPhone(page, "vector");
 });

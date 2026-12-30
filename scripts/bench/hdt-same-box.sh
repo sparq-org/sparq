@@ -59,6 +59,9 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 cd "$ROOT"
+# shellcheck source=scripts/lib/same-box.sh
+source "$HERE/../lib/same-box.sh"
+sb_init hdt-same-box
 
 ONLY="${ONLY:-sparq hdt-cpp}"
 HDT_ITERS="${HDT_ITERS:-5}"
@@ -68,17 +71,10 @@ CANONICAL="${CANONICAL:-0}"
 HDT_ARCHIVE="${HDT_ARCHIVE:-$ROOT/crates/sparq-hdt/tests/fixtures/snikmeta.hdt}"
 BENCH_ORACLE="${BENCH_ORACLE:-$ROOT/target/release/examples/bench_oracle}"
 
-log() { printf '[hdt-same-box] %s\n' "$*" >&2; }
-want() { [[ " $ONLY " == *" $1 "* ]]; }
-
 mkdir -p "$OUT_DIR"
-TMP="$(mktemp -d /tmp/hdt-same-box.XXXXXX)"
-trap 'rm -rf "$TMP"' EXIT
+sb_scratch hdt-same-box
 
-if [ ! -f "$HDT_ARCHIVE" ]; then
-  log "ERROR: HDT_ARCHIVE not found: $HDT_ARCHIVE"
-  exit 1
-fi
+[ -f "$HDT_ARCHIVE" ] || die "HDT_ARCHIVE not found: $HDT_ARCHIVE"
 
 # ---- 0. engines --------------------------------------------------------------
 if want sparq && [ ! -x "$BENCH_ORACLE" ]; then
@@ -89,7 +85,7 @@ fi
 # Check if hdt-cpp can run (Docker available)
 HDT_CPP_AVAILABLE=0
 if want hdt-cpp; then
-  if command -v docker &> /dev/null && docker info &> /dev/null; then
+  if sb_docker_up; then
     # Try a quick docker pull to check if the image is available or can be pulled
     if docker pull rdfhdt/hdt-cpp:latest &> /dev/null || docker inspect rdfhdt/hdt-cpp:latest &> /dev/null; then
       HDT_CPP_AVAILABLE=1
@@ -114,7 +110,7 @@ mkdir -p "$SCALE_TMP"
 # -- sparq: bench_oracle emits <metric>\t<value>\t<unit> TSV
 if want sparq; then
   log "sparq-hdt: bench_oracle decode"
-  if ! timeout "$TIMEOUT_S" "$BENCH_ORACLE" "$HDT_ARCHIVE" \
+  if ! sb_timed "$TIMEOUT_S" "$BENCH_ORACLE" "$HDT_ARCHIVE" \
       > "$SCALE_TMP/sparq.tsv" 2> "$SCALE_TMP/sparq.err"; then
     log "sparq-hdt FAILED/timeout (see $SCALE_TMP/sparq.err)"; : > "$SCALE_TMP/sparq.tsv"
   fi
@@ -138,7 +134,8 @@ HDT_CPP_DECODE_US="n/a"
 if want hdt-cpp && [ "$HDT_CPP_AVAILABLE" -eq 1 ]; then
   log "hdt-cpp: hdt2rdf decode x$HDT_ITERS (in-container timing)"
   T0="$(date +%s.%N)"
-  if timeout "$TIMEOUT_S" docker run --rm -v "$HDT_ARCHIVE:$HDT_ARCHIVE:ro" \
+  # shellcheck disable=SC2016  # The container shell expands its own arguments.
+  if sb_timed "$TIMEOUT_S" docker run --rm -v "$HDT_ARCHIVE:$HDT_ARCHIVE:ro" \
       -v "$SCALE_TMP:/hdt-out" \
       rdfhdt/hdt-cpp:latest /bin/sh -c '
         set -e
@@ -170,7 +167,7 @@ if want hdt-cpp && [ "$HDT_CPP_AVAILABLE" -eq 1 ]; then
       log "hdt-cpp.err: $ln"
     done
     T0="$(date +%s.%N)"
-    if ! timeout "$TIMEOUT_S" docker run --rm -v "$HDT_ARCHIVE:$HDT_ARCHIVE:ro" \
+    if ! sb_timed "$TIMEOUT_S" docker run --rm -v "$HDT_ARCHIVE:$HDT_ARCHIVE:ro" \
         -v "$SCALE_TMP:/hdt-out" \
         rdfhdt/hdt-cpp:latest hdt2rdf "$HDT_ARCHIVE" /hdt-out/hdt-cpp.nt \
         > "$SCALE_TMP/hdt-cpp.out" 2> "$SCALE_TMP/hdt-cpp.err"; then

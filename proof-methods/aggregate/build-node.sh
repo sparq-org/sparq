@@ -25,6 +25,9 @@ cp -- "$crate_dir/wire.d.ts" "$1/wire.d.ts"
 cp -- "$crate_dir/index.mjs" "$1/index.mjs"
 cp -- "$crate_dir/README.md" "$1/README.md"
 cp -- "$crate_dir/../../LICENSE" "$1/LICENSE"
+# The notices are read offline, and cargo metadata also opens dependencies that
+# this target does not compile.
+cargo fetch --locked --manifest-path "$crate_dir/../Cargo.toml"
 python3 "$crate_dir/license-notices.py" "$crate_dir/Cargo.toml" "$1/THIRD_PARTY_LICENSES"
 cat >> "$1/aggregate.d.ts" <<'TYPES'
 export type * from './wire';

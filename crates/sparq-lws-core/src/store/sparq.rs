@@ -18,6 +18,7 @@ use async_trait::async_trait;
 
 use super::history::{TrashEntry, TrashFields, VersionEntry, VersionFields};
 use super::InMemoryStoreLimits;
+use crate::authz::mode::acl_of;
 
 /// The authoritative metadata SPARQ holds for a resource (the index record, not the bytes).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,6 +200,12 @@ impl From<super::sparql::BuildError> for SparqError {
 /// retains the WAC/ACP ACL-document graphs the (future) access-evaluation step reads.
 #[async_trait]
 pub trait SparqClient: Send + Sync {
+    /// Snapshot of every record IRI and the blob key it names, including retained bodies.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    async fn blob_records(&self) -> Result<Vec<(String, String)>, SparqError> {
+        Err(SparqError::Unsupported)
+    }
+
     /// The lifecycle lease retained by this backend. Clones share the same `Arc` and wrappers
     /// forward their inner client's lease, including when building a new composite store.
     fn lifecycle(&self) -> std::sync::Arc<super::Lifecycle>;
@@ -247,6 +254,8 @@ pub trait SparqClient: Send + Sync {
         Err(SparqError::Unsupported)
     }
     /// Atomically transfer a live record and detach containment, without reclaiming its bytes.
+    /// A record stored at `fields.rules` moves in the same step, to the `.acl` name of
+    /// `trash_member`.
     async fn move_to_trash(
         &self,
         iri: &str,
@@ -269,7 +278,10 @@ pub trait SparqClient: Send + Sync {
         let _ = (tree, op);
         Err(SparqError::Unsupported)
     }
-    /// Atomically restore to an absent target below an existing parent.
+    /// Atomically restore to an absent target below an existing parent, with the access rules
+    /// kept beside the entry. An entry that names where its rules were ([`TrashFields::rules`])
+    /// is refused as a conflict while the target has rules of its own: replacing them would lose
+    /// what somebody stored since, and keeping them could open the document wider than it was.
     async fn restore_from_trash(
         &self,
         trash_member: &str,
@@ -436,6 +448,24 @@ pub trait SparqClient: Send + Sync {
         iri: &str,
         parent: Option<&str>,
     ) -> Result<DeleteOutcome, SparqError>;
+
+    /// Delete `iri`, its edge in `parent`, its retained versions and the record stored at `rules`
+    /// (its own access rules) in ONE index operation, or change nothing: when `iri` is not indexed
+    /// ([`DeleteOutcome::NotFound`]) or still has members ([`DeleteOutcome::NotEmpty`]). Returns
+    /// the blob keys the deleted records named.
+    ///
+    /// Deleted apart, rules that outlive their resource would govern whatever is created there
+    /// next, and rules deleted first would leave the resource under those it inherits. So the
+    /// default refuses, and no caller falls back to separate deletes.
+    async fn delete_with_rules(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        rules: &str,
+    ) -> Result<(DeleteOutcome, Vec<String>), SparqError> {
+        let _ = (iri, parent, rules);
+        Err(SparqError::Unsupported)
+    }
 
     /// ATOMICALLY create a child resource record: in a SINGLE index operation, verify `container` is
     /// indexed (else [`SparqError::NotFound`]) and commit BOTH `child`'s metadata record AND the
@@ -797,7 +827,7 @@ impl Meta {
 }
 
 fn is_append_directory(iri: &str) -> bool {
-    iri.strip_prefix("urn:x-sparq-lws:appends/")
+    iri.strip_prefix(super::APPEND_ROOT)
         .and_then(|tail| tail.strip_suffix('/'))
         .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
@@ -861,6 +891,36 @@ impl Index {
         }
         self.replace_meta(&entry.member, entry.meta.clone());
         self.versions.insert(entry.member.clone(), entry);
+    }
+
+    /// Remove `iri`, its edge in `parent` and its retained versions.
+    fn retire(&mut self, iri: &str, parent: Option<&str>) -> super::history::RetiredResource {
+        let prefix = super::history::version_dir(iri);
+        let history: Vec<_> = self
+            .versions
+            .values()
+            .filter(|v| v.member.starts_with(&prefix))
+            .map(|v| (v.member.clone(), v.meta.blob_key.clone()))
+            .collect();
+        let mut version_keys = Vec::new();
+        for (member, key) in history {
+            self.remove_history(&member);
+            version_keys.push(key);
+        }
+        let live_key = self.meta.get(iri).map(|meta| meta.blob_key.clone());
+        self.remove_history(iri);
+        self.children.remove(iri);
+        self.detach(parent, iri);
+        super::history::RetiredResource {
+            live_key,
+            version_keys,
+        }
+    }
+
+    fn detach(&mut self, parent: Option<&str>, iri: &str) {
+        if let Some(children) = parent.and_then(|p| self.children.get_mut(p)) {
+            children.retain(|c| c != iri);
+        }
     }
 
     fn remove_history(&mut self, member: &str) {
@@ -1015,6 +1075,22 @@ impl InMemorySparqClient {
 
 #[async_trait]
 impl SparqClient for InMemorySparqClient {
+    /// Snapshot of every record IRI and the blob key it names, including retained bodies.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    async fn blob_records(&self) -> Result<Vec<(String, String)>, SparqError> {
+        let index = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        Ok(index
+            .meta
+            .map
+            .iter()
+            .filter(|(_, meta)| !meta.blob_key.is_empty())
+            .map(|(iri, meta)| (iri.clone(), meta.blob_key.clone()))
+            .collect())
+    }
+
     fn lifecycle(&self) -> std::sync::Arc<super::Lifecycle> {
         self.lifecycle.clone()
     }
@@ -1127,7 +1203,8 @@ impl SparqClient for InMemorySparqClient {
         member: &str,
         fields: TrashFields,
     ) -> Result<(), SparqError> {
-        super::limits::refuse_marker_operands(&[Some(iri), parent, Some(member)])?;
+        let rules = fields.rules.as_deref();
+        super::limits::refuse_marker_operands(&[Some(iri), parent, Some(member), rules])?;
         let mut index = self
             .inner
             .lock()
@@ -1135,10 +1212,14 @@ impl SparqClient for InMemorySparqClient {
         let meta = index.remove_meta(iri).ok_or(SparqError::NotFound)?;
         index.rekey_versions(iri, member);
         index.children.remove(iri);
-        if let Some(children) = parent.and_then(|p| index.children.get_mut(p)) {
-            children.retain(|c| c != iri);
-        }
+        index.detach(parent, iri);
         index.replace_meta(member, meta.clone());
+        if let Some(rules) = rules {
+            if let Some(kept) = index.remove_meta(rules) {
+                index.detach(parent, rules);
+                index.replace_meta(&acl_of(member), kept);
+            }
+        }
         index
             .trash_times
             .insert((fields.trashed_at, member.to_string()));
@@ -1233,6 +1314,11 @@ impl SparqClient for InMemorySparqClient {
                 "Conflict: restore target or parent".into(),
             ));
         }
+        let own_rules = acl_of(target);
+        let t = index.trash.get(member).ok_or(SparqError::NotFound)?;
+        if t.fields.rules.is_some() && index.meta.contains_key(&own_rules) {
+            return Err(SparqError::Backend("Conflict: restore rules".into()));
+        }
         let t = index.trash.remove(member).ok_or(SparqError::NotFound)?;
         index.rekey_versions(member, target);
         index
@@ -1240,6 +1326,9 @@ impl SparqClient for InMemorySparqClient {
             .remove(&(t.fields.trashed_at, member.to_string()));
         index.remove_meta(member);
         index.replace_meta(target, t.meta);
+        if let Some(kept) = index.remove_meta(&acl_of(member)) {
+            index.replace_meta(&own_rules, kept);
+        }
         let children = index.children.entry(parent.to_string()).or_default();
         if !children.iter().any(|c| c == target) {
             children.push(target.to_string());
@@ -1373,7 +1462,7 @@ impl SparqClient for InMemorySparqClient {
         if let Some(trash) = index.trash.get_mut(iri) {
             trash.meta = meta.clone();
         }
-        index.meta.insert(iri.to_owned(), meta);
+        index.replace_meta(iri, meta);
         index
             .fold_predecessors
             .insert(iri.to_owned(), expected.blob_key.clone());
@@ -1529,30 +1618,32 @@ impl SparqClient for InMemorySparqClient {
             .inner
             .lock()
             .map_err(|_| SparqError::Backend("poisoned".into()))?;
-        let prefix = super::history::version_dir(iri);
-        let history: Vec<_> = guard
-            .versions
-            .values()
-            .filter(|v| v.member.starts_with(&prefix))
-            .map(|v| (v.member.clone(), v.meta.blob_key.clone()))
-            .collect();
-        let mut version_keys = Vec::new();
-        for (member, key) in history {
-            guard.remove_history(&member);
-            version_keys.push(key);
+        Ok(guard.retire(iri, parent))
+    }
+
+    async fn delete_with_rules(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        rules: &str,
+    ) -> Result<(DeleteOutcome, Vec<String>), SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri), parent, Some(rules)])?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        if !guard.meta.contains_key(iri) {
+            return Ok((DeleteOutcome::NotFound, Vec::new()));
         }
-        let key = guard.meta.get(iri).map(|meta| meta.blob_key.clone());
-        guard.remove_history(iri);
-        guard.children.remove(iri);
-        if let Some(parent) = parent {
-            if let Some(children) = guard.children.get_mut(parent) {
-                children.retain(|child| child != iri);
-            }
+        if guard.children.get(iri).is_some_and(|kids| !kids.is_empty()) {
+            return Ok((DeleteOutcome::NotEmpty, Vec::new()));
         }
-        Ok(super::history::RetiredResource {
-            live_key: key,
-            version_keys,
-        })
+        let mut keys = Vec::new();
+        for gone in [iri, rules] {
+            let retired = guard.retire(gone, parent);
+            keys.extend(retired.live_key.into_iter().chain(retired.version_keys));
+        }
+        Ok((DeleteOutcome::Deleted, keys))
     }
 
     async fn delete_meta_if_empty(

@@ -38,6 +38,8 @@ const MAX_TRIPLE_TERM_NESTING: usize = 128;
 /// The error for a document whose terms expand too far. It quotes nothing from the document.
 pub const EXPANDS_TOO_FAR: &str =
     "the terms in the RDF document expand to too much text for its size";
+/// The error for a JSON-LD document whose values or graphs take too much memory for its size.
+pub const TOO_MUCH_MEMORY: &str = "the JSON-LD document takes too much memory to expand for its size";
 /// The error for a document whose triple terms nest too deeply.
 pub const NESTS_TOO_DEEPLY: &str = "the RDF document nests triple terms more than 128 deep";
 /// The error for N3 that this module cannot read as the parser would.
@@ -95,6 +97,11 @@ impl TextBudget {
     pub fn count(&mut self, statement: &impl fmt::Display) -> Result<(), &'static str> {
         fmt::Write::write_fmt(self, format_args!("{statement}")).map_err(|_| EXPANDS_TOO_FAR)
     }
+
+    /// Adds the budget of `bytes` more of a document that arrives in chunks.
+    pub fn extend(&mut self, bytes: usize) {
+        self.left = self.left.saturating_add(bytes.saturating_mul(EXPANSION_PER_BYTE));
+    }
 }
 
 impl fmt::Write for TextBudget {
@@ -128,6 +135,46 @@ pub struct TurtleShape {
 /// [`NESTS_TOO_DEEPLY`] or [`EXPANDS_TOO_FAR`].
 pub fn check_turtle(document: &[u8], base_length: usize) -> Result<TurtleShape, &'static str> {
     check(document, base_length, false)
+}
+
+/// [`check_turtle`] for whole statements out of a longer document, whose bases and namespaces have
+/// at most `namespace` bytes. The terms have to fit into the share that this part has of the
+/// document's [`expansion_limit`], so that those of all parts fit into the whole.
+///
+/// # Errors
+///
+/// As for [`check_turtle`].
+pub fn check_turtle_part(part: &[u8], namespace: usize) -> Result<TurtleShape, &'static str> {
+    let mut scan = Scan::new(part, namespace, false, false);
+    scan.limit = part_limit(part.len());
+    scan.run().map_err(|refused| match refused {
+        Refused::Names => EXPANDS_TOO_FAR,
+        Refused::For(limit) => limit,
+    })
+}
+
+/// The share that `length` bytes of a document have of its [`expansion_limit`].
+#[must_use]
+pub fn part_limit(length: usize) -> usize {
+    length.saturating_mul(EXPANSION_PER_BYTE)
+}
+
+/// At most the text that the reifiers and annotations of a Turtle or TriG document repeat, if no
+/// name in it is longer than `longest_name`. Each of them repeats its whole triple, with the literal
+/// and every triple term in it, whatever the length of those.
+///
+/// # Errors
+///
+/// As for [`check_turtle`].
+pub fn repeated_text(document: &[u8], longest_name: usize) -> Result<usize, &'static str> {
+    let mut scan = Scan::new(document, 0, false, false);
+    scan.tokens().map_err(|refused| match refused {
+        Refused::Names => EXPANDS_TOO_FAR,
+        Refused::For(limit) => limit,
+    })?;
+    // A graph name, and three names for each level, with the datatype of the literal.
+    let names = scan.most_nested.saturating_add(1).saturating_mul(4).saturating_mul(longest_name);
+    Ok(scan.reifiers.saturating_mul(names.saturating_add(scan.longest_string)))
 }
 
 /// [`check_turtle`] for N3.
@@ -198,6 +245,11 @@ struct Scan<'a> {
     open: usize,
     deepest: usize,
     triple_terms: usize,
+    /// The deepest that triple terms nest, and what [`repeated_text`] needs besides: how many
+    /// reifiers and annotations there are, and the longest string as written.
+    most_nested: usize,
+    reifiers: usize,
+    longest_string: usize,
     /// The bytes that can end a triple, and the tokens in collections.
     separators: usize,
     listed: usize,
@@ -228,6 +280,9 @@ impl<'a> Scan<'a> {
             open: 0,
             deepest: 0,
             triple_terms: 0,
+            most_nested: 0,
+            reifiers: 0,
+            longest_string: 0,
             separators: 0,
             listed: 0,
             collections: 0,
@@ -237,7 +292,8 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn run(mut self) -> Result<TurtleShape, Refused> {
+    /// Reads all tokens.
+    fn tokens(&mut self) -> Result<(), Refused> {
         let mut at = 0;
         while let Some(&byte) = self.document.get(at) {
             if self.collections > 0 && !byte.is_ascii_whitespace() {
@@ -245,13 +301,18 @@ impl<'a> Scan<'a> {
             }
             at = match byte {
                 b'#' => self.find(at, |b| matches!(b, b'\n' | b'\r')),
-                b'"' | b'\'' => self.string(at, byte),
+                b'"' | b'\'' => {
+                    let end = self.string(at, byte);
+                    self.longest_string = self.longest_string.max(end - at);
+                    end
+                }
                 b'<' if self.document.get(at + 1) == Some(&b'<') => {
                     self.triple_terms += 1;
                     self.unbounded = true;
                     if self.triple_terms > MAX_TRIPLE_TERM_NESTING {
                         return Err(Refused::For(NESTS_TOO_DEEPLY));
                     }
+                    self.most_nested = self.most_nested.max(self.triple_terms);
                     self.opened();
                     at + 2
                 }
@@ -262,7 +323,10 @@ impl<'a> Scan<'a> {
                     at + 2
                 }
                 b'[' | b'(' | b'{' => {
-                    self.unbounded |= self.document.get(at + 1) == Some(&b'|');
+                    if self.document.get(at + 1) == Some(&b'|') {
+                        self.unbounded = true;
+                        self.reifiers += 1;
+                    }
                     self.collections += usize::from(byte == b'(');
                     self.graphs |= byte == b'{';
                     self.opened();
@@ -282,12 +346,18 @@ impl<'a> Scan<'a> {
                 }
                 b'~' => {
                     self.unbounded = true;
+                    self.reifiers += 1;
                     at + 1
                 }
                 b if is_name(b) => self.name(at),
                 _ => at + 1,
             };
         }
+        Ok(())
+    }
+
+    fn run(mut self) -> Result<TurtleShape, Refused> {
+        self.tokens()?;
         let widest = self.widest_namespace.saturating_add(self.longest_name);
         // For every level open, the parser holds a subject and a predicate, or a graph name.
         let held = self.deepest.saturating_mul(widest).saturating_mul(2);
@@ -725,6 +795,21 @@ mod tests {
             })
             .collect::<String>();
         assert!(turtle(&joined).is_ok());
+    }
+
+    /// The floor is for a whole document, so a part does not get it.
+    #[test]
+    fn a_part_has_only_its_share_of_the_limit() {
+        let part = format!("<a:s> <a:{}> 1, 2, 3 .\n", "p".repeat(5_000)).repeat(20);
+        for (namespace, fits) in [(10, true), (40_000, false)] {
+            let whole = check_turtle(part.as_bytes(), namespace);
+            assert_eq!(whole.map(|shape| shape.may_expand_too_far), Ok(false));
+            let shape = check_turtle_part(part.as_bytes(), namespace);
+            assert_eq!(shape.is_ok_and(|shape| !shape.may_expand_too_far), fits);
+        }
+        assert!(part_limit(part.len()) < expansion_limit(part.len()));
+        let document = part.repeat(3);
+        assert!(3 * part_limit(part.len()) <= expansion_limit(document.len()));
     }
 
     #[test]

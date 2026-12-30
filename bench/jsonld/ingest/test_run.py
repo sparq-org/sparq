@@ -10,7 +10,7 @@ import run
 def measure_with(sample):
     with tempfile.TemporaryDirectory() as tmp, patch.object(run, "build"), \
             patch.object(run, "sample", sample):
-        return run.measure(Path(tmp), 5)
+        return run.measure(Path(tmp), 5, "HEAD")
 
 
 class IngestTest(unittest.TestCase):
@@ -20,14 +20,14 @@ class IngestTest(unittest.TestCase):
         # either end keep the sample range distinct from the interval.
         for upper, passed in [(5, False), (4, True)]:
             with self.subTest(upper=upper):
-                scales = {name: iter(range(1, 41)) for name in ("native", "oxjsonld")}
+                scales = {name: iter(range(1, 41)) for name in ("current", "baseline")}
 
                 def sample(exe, path, nodes, repeats):
                     if path.name == "large":
                         return {"ns_per_load": 1}
                     n = next(scales[exe.name])
-                    native = {1: 1, 40: 7}.get(n, 3 if n <= 21 else upper)
-                    return {"ns_per_load": n * (native if exe.name == "native" else 4)}
+                    current = {1: 1, 40: 7}.get(n, 3 if n <= 21 else upper)
+                    return {"ns_per_load": n * (current if exe.name == "current" else 4)}
 
                 result = measure_with(sample)
                 self.assertEqual(result["median_ratio_ci95"], [0.75, upper / 4])
@@ -37,14 +37,14 @@ class IngestTest(unittest.TestCase):
         order = []
 
         def sample(exe, path, nodes, repeats):
-            if path.name == "large" and exe.name == "native":
+            if path.name == "large" and exe.name == "current":
                 raise subprocess.TimeoutExpired("probe", 600)
             order.append(exe.name)
-            return {"ns_per_load": 2 if exe.name == "native" else 1}
+            return {"ns_per_load": 2 if exe.name == "current" else 1}
 
         result = measure_with(sample)
         self.assertGreaterEqual(len(result["small_pairs"]), 30)
-        self.assertEqual(order[:-1], ["oxjsonld", "native", "native", "oxjsonld"] * 20)
+        self.assertEqual(order[:-1], ["baseline", "current", "current", "baseline"] * 20)
         self.assertFalse(result["latency_pass"])
         self.assertFalse(result["reader_sample_pass"])
-        self.assertEqual(result["reader"]["native"], {"error": "timeout"})
+        self.assertEqual(result["reader"]["current"], {"error": "timeout"})

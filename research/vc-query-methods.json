@@ -348,7 +348,7 @@
           "parameter_set": "urn:sparq:vcq:params:risc0-exact:v3-default-policy",
           "parameter_digest": "sparq_proved_evaluator::vcq::parameter_digest() over the fixed default V3 policy and query bound",
           "artifact": "ArtifactIdentity::ZkvmGuest { artifact_digest: ArtifactPin.sha256, image_id } from verifier configuration",
-          "backend": "urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct"
+          "backend": "urn:sparq:vcq:backend:risc0-zkvm:3.2.0:succinct"
         },
         "query_profile": {"dialect": "urn:sparq:vcq:dialect:sparq-sparql11-graph-results:v3", "fragment": "urn:sparq:vcq:fragment:v3-static-admission"},
         "tuples": [
@@ -387,6 +387,7 @@
           "certification": "independently certified by the root run at that source; not re-executed to edit this file",
           "test": "host/tests/vcq_genuine.rs (ignored, --features vcq), public synthetic fixture",
           "genuine_receipts": 7,
+          "sdk": "risc0-zkvm 3.0.6; receipts made with it do not verify with 3.2.0",
           "receipt_form": "InnerReceipt::Succinct, ExitCode::Halted(0)",
           "protocol_accepted": ["select-bag-verifier-agreed", "select-bag-holder-declared", "ask-true-verifier-agreed", "ask-false-holder-declared", "construct-verifier-agreed", "construct-holder-declared"],
           "protocol_rejected": {"case": "select-bag-row-bound", "result": "valid V3 result with 2 rows against released_rows 1", "outcome": "capacity CapacityExceeded Backend vcq-released-rows (requested 2, ceiling 1), before challenge consumption"},
@@ -445,6 +446,7 @@
         "status": "implemented-experimental",
         "evidence": "native only: an independently verified, manually scoped native gate at source 7fe889557afcf1497769c1360ef53348980a7bae passed 44 distinct test functions (4 module unit, 15 vcq_authenticated integration, 3 non-ignored genuine-driver job-parser and valid-policy, 5 existing low-level V5, 17 existing V3 vcq; the 17 V3 functions also ran under vcq alone, 61 executions) and all-target Clippy in two feature scopes; 0 proofs, 0 direct guest executions, genuine driver not run; audit record vcq-authenticated-native-7fe88955/independently-verified-gates.json SHA-256 6a8fc2300f0463290859b0f8f4c0b9ef790382b0ef9401ec2a60a07645eab385. Not the CI campaign, not a full workspace gate; that gate created no genuine adapter receipt (see genuine_evidence for the separate run).",
         "genuine_evidence": {
+          "sdk": "risc0-zkvm 3.0.6; receipts made with it do not verify with 3.2.0",
           "authored_by": "[OPUS-5.5]",
           "source_commit": "7fe889557afcf1497769c1360ef53348980a7bae",
           "source_identity": "frozen: the independent audit found 7,085 source files and 30 lock files identical before and after the run and equal to a local archive of that commit; not re-executed to edit this file, and not regenerated at any later commit",
@@ -497,7 +499,7 @@
           "parameter_set": "urn:sparq:vcq:params:risc0-authenticated-rdf:v5-verifier-policy",
           "parameter_digest": "vcq_authenticated::parameter_digest(policy): the policy digest (model request_digest of a fixed sentinel request carrying the verifier policy), suite, mapping, linking and relation identifiers, and every fixed capacity",
           "artifact": "ArtifactIdentity::ZkvmGuest { artifact_digest: ArtifactPin.sha256, image_id } of the approved V5 guest",
-          "backend": "urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct"
+          "backend": "urn:sparq:vcq:backend:risc0-zkvm:3.2.0:succinct"
         },
         "query_profile": {"dialect": "urn:sparq:vcq:dialect:sparq-sparql12-graph-results:v5", "fragment": "urn:sparq:vcq:fragment:v5-static-admission"},
         "tuples": [

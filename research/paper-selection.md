@@ -147,11 +147,11 @@ toolchain-gated, sq-1gir).
 
 **In-repo evidence (verified).** M0–M3 built semi-honest (Shamir ops, disclosed-key
 join over global IRIs, bounded property paths, secure compare), the 3-axis fail-closed
-capability registry, ~30 design records; the malicious-secure layer is a stub; the
-attested-input join is an honest `NotYetImplemented` stub.
+capability registry and design records. Operator checks do not establish security
+against malicious participants. Collaborative proving returns `NotYetImplemented`.
 
 **Closest work (search-verified).** SQL line: SMCQL (PVLDB 2017), Conclave (EuroSys
-2019), Senate (USENIX Security 2021, maliciously secure), Secrecy (NSDI 2023),
+2019), Senate (USENIX Security 2021, malicious adversaries), Secrecy (NSDI 2023),
 SECYAN (SIGMOD 2021), SecretFlow-SCQL (PVLDB 2024). Graph line: GOOSE (DBSec 2020 —
 SPARQL but cloud-outsourcing, not multi-owner MPC), GORAM (PVLDB 18, 2025 —
 secret-shared federated graphs at billion-edge scale), and — closest — the
@@ -169,7 +169,7 @@ proven as an impossibility under stated constraints; (5) the designed-not-built
 attestation layer draws a "vaporware" note. The SoK already covers the
 systematization value. Today's delta is workshop-sized.
 
-**Revisit triggers:** malicious-secure layer real (not a stub) + canonical MPC
+**Revisit triggers:** evidence of security against malicious parties + canonical MPC
 benchmarks vs Secrecy/SECYAN/GORAM + the attested-input join built + the leakage
 profile formalized — then a PoPETs construction paper becomes credible.
 
@@ -185,7 +185,7 @@ bug in a third-party engine has been found or reported upstream (the records onl
 **Field bar (search-verified).** SQLancer (Rigger & Su): ~196 previously-unknown
 bugs across production DBMSs (PQS ≥121, NoREC 51, TLP 77). Datalog: QueryFuzz
 (ESEC/FSE 2021, 13 bugs), DLSmith (ISSTA 2023, 16). Graph DBs: Gremlin differential
-(ISSTA 2022), GDsmith (ISSTA 2023, 27, Cypher), Gamera (PVLDB 17, 2024, 39 logic
+(ISSTA 2022), [GDsmith](https://doi.org/10.1145/3597926.3598046) (ISSTA 2023, Table 5, 28 detected bugs in Cypher), Gamera (PVLDB 17, 2024, 39 logic
 bugs). Mechanized: HoTTSQL/Cosette/Q\*cert, Coq SQL semantics (CPP 2019), DBCert
 (OOPSLA 2022) — all *completed* proofs.
 
@@ -412,7 +412,7 @@ auto-arm.
 - Revisit triggers: sq-qhy4 closing (crypto claims can strengthen), sq-sqtk2
   delivering completed mechanized proofs (a real CAV-industrial candidate then),
   canonical runner landing (P3 unblocks), external harness adoption (§3.6 reframe),
-  M4+ malicious-secure MPC (§3.2 revives).
+  M4+ evidence against malicious parties (§3.2).
 
 ---
 

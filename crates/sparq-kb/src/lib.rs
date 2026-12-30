@@ -10,12 +10,12 @@
 //! - [`PKG_ONTOLOGY`] — the reuse-first PKG vocabulary (Turtle), generalising the
 //!   vendored `zkp-sparql` `sig-impl:Assertion` reified-claim pattern into
 //!   `pkg:Finding` and reusing PROV-O / SKOS / DCAT / FaBiO-FRBR-DC / CiTO /
-//!   schema.org / nanopublications. Only ~4 terms are net-new plus the single
-//!   `pkg:dependsOn owl:inverseOf pkg:blockedBy` pair (there is NO `pkg:blocks`).
+//!   schema.org / nanopublications. `ontology/pkg/PROVENANCE.md` lists the few net-new
+//!   terms (there is NO `pkg:blocks`).
 //! - [`PKG_SHAPES`] — the SHACL **write-time guardrails**: every `pkg:Finding` must
 //!   carry a source + a confidence value + an assurance basis + non-filler content,
 //!   and every `pkg:Task` must have a valid status / bounded priority / no stale
-//!   `pkg:blockedBy` edge.
+//!   dependency edge.
 //! - [`PKG_EXAMPLE`] — a tiny hand-written instance file (valid Findings/Tasks plus
 //!   deliberately invalid ones) used to dogfood the guardrails.
 //! - [`vocab`] — the `pkg:` IRIs as Rust constants, byte-pinned against the Turtle.
@@ -145,6 +145,9 @@ pub mod query {
     /// rows and reports citation-resolution-rate + fabricated-citation count.
     /// sq-2489d.11
     pub mod citations;
+    /// The graph of the current tree (`ingest_pkg.py --tree`): where it is, and whether it
+    /// is still current.
+    pub mod tree;
 
     /// Load the PKG ontology + the ingested instances (including the trust-graph
     /// provenance tier, [`crate::PKG_TRUST_GRAPH_FINDINGS`]) into one queryable
@@ -165,27 +168,36 @@ pub mod query {
     /// overlay's `rdfs:subClassOf` axioms then participate in `close`'s OWL-RL / RDFS
     /// closure so the FO-typed facts are entailed.
     pub fn load_pkg_with_extra(extra_docs: &[&str]) -> Result<Graph, String> {
-        let combined = combine_pkg_docs(extra_docs);
+        load_pkg_with_tree(None, extra_docs)
+    }
+
+    /// [`load_pkg_with_extra`] with the graph of the current tree, as [`tree::load`] returns
+    /// it. Where the committed tier and the tree graph both describe a skill or a record,
+    /// the words of the tree graph win.
+    pub fn load_pkg_with_tree(tree: Option<&str>, extra_docs: &[&str]) -> Result<Graph, String> {
+        let combined = combine_pkg_docs(tree, extra_docs)?;
         Graph::load_str(&combined, "turtle")
     }
 
     /// Concatenate the PKG ontology + instances + the trust-graph provenance tier
-    /// (`sq-7utko`) + any `extra_docs` into one Turtle source. Shared by the plain
-    /// and (under `close`) the closure loaders so both paths see exactly the same
+    /// (`sq-7utko`) + the tree graph + any `extra_docs` into one Turtle source. Shared by the
+    /// plain and (under `close`) the closure loaders so both paths see exactly the same
     /// document set. Each document declares its own `@prefix` lines, so the
     /// concatenation is prefix-safe.
-    fn combine_pkg_docs(extra_docs: &[&str]) -> String {
-        let mut combined = format!(
-            "{}\n{}\n{}",
-            super::PKG_ONTOLOGY,
-            super::PKG_INSTANCES,
-            super::PKG_TRUST_GRAPH_FINDINGS
-        );
+    fn combine_pkg_docs(tree: Option<&str>, extra_docs: &[&str]) -> Result<String, String> {
+        let committed = format!("{}\n{}", super::PKG_INSTANCES, super::PKG_TRUST_GRAPH_FINDINGS);
+        let mut combined = match tree {
+            None => format!("{}\n{committed}", super::PKG_ONTOLOGY),
+            Some(tree) => {
+                let committed = tree::without_superseded(&committed, tree)?;
+                format!("{}\n{committed}\n{tree}", super::PKG_ONTOLOGY)
+            }
+        };
         for doc in extra_docs {
             combined.push('\n');
             combined.push_str(doc);
         }
-        combined
+        Ok(combined)
     }
 
     /// Run a SPARQL `SELECT` over the ingested PKG graph and return the result set.
@@ -228,7 +240,17 @@ pub mod query {
             profile: Profile,
             extra_docs: &[&str],
         ) -> Result<(Graph, usize), String> {
-            let combined = super::combine_pkg_docs(extra_docs);
+            load_pkg_closed_with_tree(profile, None, extra_docs)
+        }
+
+        /// [`load_pkg_closed_with_extra`] with the graph of the current tree (see
+        /// [`super::load_pkg_with_tree`]).
+        pub fn load_pkg_closed_with_tree(
+            profile: Profile,
+            tree: Option<&str>,
+            extra_docs: &[&str],
+        ) -> Result<(Graph, usize), String> {
+            let combined = super::combine_pkg_docs(tree, extra_docs)?;
             let (mut dict, mut triples) = Graph::parse_to_triples(&combined, "turtle")?;
             let entailed = sparq_reason::materialize(profile, &mut dict, &mut triples);
             Ok((Graph::from_parts(dict, triples), entailed))

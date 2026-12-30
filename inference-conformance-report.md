@@ -2,7 +2,7 @@
 
 - rdf-tests commit: `f25dbc092c654d792974848e81bb519d7328f0e8`
 - w3c/N3 commit: `23ccf3d56b25cb60a68878a04aae0d52493080f0`
-- sparq commit: `e321ee200c915f6d677636aea07b6e89540c8f15`
+- sparq commit: `7b62a70e56c64c49ee5c7f94e18952fdd9e0df84`
 
 Every manifest entry lands in exactly one bucket — pass, fail, documented divergence, or out-of-scope WITH its reason (no silent skips). Pass rate is `(pass + divergence) / run`; out-of-scope entries are excluded from the rate but counted in coverage.
 
@@ -25,14 +25,14 @@ Method: premise → `sparq_reason::materialize_owl_rl` → `sparq_reason::incons
 
 | suite | pass | fail | divergence | out-of-scope | pass-rate (of run) |
 |---|---:|---:|---:|---:|---:|
-| owl2-rl/consistency | 52 | 0 | 0 | 24 | 100.0% |
+| owl2-rl/consistency | 53 | 0 | 0 | 21 | 100.0% |
 | owl2-rl/inconsistency | 11 | 0 | 0 | 3 | 100.0% |
-| owl2-rl/negative-entailment | 4 | 0 | 0 | 3 | 100.0% |
-| owl2-rl/positive-entailment | 11 | 0 | 13 | 5 | 100.0% |
+| owl2-rl/negative-entailment | 4 | 0 | 0 | 2 | 100.0% |
+| owl2-rl/positive-entailment | 11 | 0 | 14 | 3 | 100.0% |
 | owl2-rl/selection | 0 | 0 | 0 | 1 | — |
-| **total** | **78** | **0** | **13** | **36** | **100.0%** |
+| **total** | **79** | **0** | **14** | **30** | **100.0%** |
 
-**Overall (OWL 2 RL (W3C OWL WG test cases, RDF-based semantics)): 78 pass / 0 fail / 13 documented divergence / 36 out-of-scope — pass+divergence 100.0% of run, 71.7% of all in-scope tests.**
+**Overall (OWL 2 RL (W3C OWL WG test cases, RDF-based semantics)): 79 pass / 0 fail / 14 documented divergence / 30 out-of-scope — pass+divergence 100.0% of run, 75.6% of all in-scope tests.**
 
 ### Documented divergences
 
@@ -56,6 +56,8 @@ Method: premise → `sparq_reason::materialize_owl_rl` → `sparq_reason::incons
   *observed*: conclusion not entailed by the RL/RDF-rules closure
 - `owl2-rl/positive-entailment` — **owl2-rl-rules-ifp-differentFrom**: PERMANENT — the prp-ifp CONTRAPOSITIVE, symmetric to the fp case: were X1 = X2, prp-ifp would merge Y1/Y2 against their differentFrom; prp-ifp derives only sameAs, and differentFrom between individuals has no producing rule.
   *observed*: conclusion not entailed by the RL/RDF-rules closure
+- `owl2-rl/positive-entailment` — **WebOnt-I5.26-010**: PERMANENT — conclusion asserts only the EXISTENCE of an anonymous owl:Restriction (minCardinality 1 on p), a class expression in no axiom; no rule head in the scm-/cls- tables constructs a restriction, and PR1 is assertion-only.
+  *observed*: conclusion not entailed by the RL/RDF-rules closure
 - `owl2-rl/positive-entailment` — **WebOnt-I5.5-005**: PERMANENT — conclusion asserts the EXISTENCE of an anonymous class `[ owl:unionOf (a) ]`; no RL/RDF rule head emits owl:unionOf or rdf:first/rdf:rest list cells (cls-uni/scm-uni consume unionOf in bodies), so the closure can never contain the required structure.
   *observed*: conclusion not entailed by the RL/RDF-rules closure
 - `owl2-rl/positive-entailment` — **WebOnt-I5.8-008**: PERMANENT — a TBox rdfs:range conclusion needing value-space INTERSECTION (xsd:short ∩ xsd:unsignedInt ⊑ xsd:unsignedShort); scm-rng1 only propagates a range UP existing subClassOf edges, no dt-*/scm-* rule intersects datatype ranges, and PR1 is assertion-only.
@@ -67,7 +69,7 @@ Method: premise → `sparq_reason::materialize_owl_rl` → `sparq_reason::incons
 
 | reason | tests |
 |---|---:|
-| status absent (only Approved cases are conformance tests) | 22 |
+| status absent (only Approved cases are conformance tests) | 16 |
 | status Proposed (only Approved cases are conformance tests) | 8 |
 | premise only available in functional syntax | 3 |
 | uses owl:imports (no dereferencing in the harness) | 2 |
@@ -79,13 +81,13 @@ Source: w3c/N3 `tests/` (pinned clone). The reasoner manifest measures EYE/cwm p
 
 | suite | pass | fail | divergence | out-of-scope | pass-rate (of run) |
 |---|---:|---:|---:|---:|---:|
-| n3/extended | 871 | 0 | 0 | 107 | 100.0% |
-| n3/parser | 212 | 0 | 2 | 16 | 100.0% |
-| n3/reasoner | 83 | 0 | 3 | 3 | 100.0% |
+| n3/extended | 871 | 0 | 0 | 0 | 100.0% |
+| n3/parser | 212 | 0 | 2 | 0 | 100.0% |
+| n3/reasoner | 83 | 1 | 3 | 1 | 98.9% |
 | n3/turtle | 297 | 0 | 0 | 0 | 100.0% |
-| **total** | **1463** | **0** | **5** | **126** | **100.0%** |
+| **total** | **1463** | **1** | **5** | **1** | **99.9%** |
 
-**Overall (N3 (w3c/N3 community-group suite)): 1463 pass / 0 fail / 5 documented divergence / 126 out-of-scope — pass+divergence 100.0% of run, 92.1% of all in-scope tests.**
+**Overall (N3 (w3c/N3 community-group suite)): 1463 pass / 1 fail / 5 documented divergence / 1 out-of-scope — pass+divergence 99.9% of run, 99.9% of all in-scope tests.**
 
 ### Documented divergences
 
@@ -104,8 +106,13 @@ Source: w3c/N3 `tests/` (pinned clone). The reasoner manifest measures EYE/cwm p
 
 | reason | tests |
 |---|---:|
-| rdft:Rejected upstream | 125 |
 | log:outputString (test:strings) not implemented | 1 |
+
+<details><summary>All failures (1)</summary>
+
+- `n3/reasoner` — **cwm_includes_t4:cwm_includes_t6**: missing or nonlocal mf:action
+
+</details>
 
 ## SPARQL 1.1 entailment regimes (sparql11/entailment)
 
@@ -139,6 +146,4 @@ Source: w3c/rdf-tests `rdf/rdf11/rdf-turtle/manifest.ttl` (pinned clone). Runs T
 
 ## Overall (all inference suites)
 
-**1949 pass / 0 fail / 18 documented divergence / 185 out-of-scope — pass+divergence 100.0% of run, 91.4% of all in-scope tests.**
-
-Covers the four inference regime suites (rdf-mt, OWL 2 RL, N3, SPARQL 1.1 entailment) plus the W3C rdf-turtle Turtle parser suite (not an inference suite; shares the same `inference-conformance` CI ratchet job per the central scoreboard).
+**1950 pass / 1 fail / 19 documented divergence / 54 out-of-scope — pass+divergence 99.9% of run, 97.3% of all in-scope tests.**

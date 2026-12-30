@@ -34,6 +34,8 @@ store.delete(key)?;
   A missing key returns `false`. A non-file or an open failure returns an error.
 - Ordinary layout: `objects/<first hex pair>/<second hex pair>/<key>`; pooled
   layout: `pool/<first hex pair>/<key>`. Hex pairs come from the random key part.
+- On Unix, directories created by the store are owner-only (`0700`). Existing
+  directories keep their mode.
 - An exclusive temporary file is written and synced before hard-link publication
   without overwrite. Existing keys fail even when their bytes match. Fan-out
   directories and their parent entries are synced on first use per open store,
