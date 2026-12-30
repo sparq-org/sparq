@@ -1,0 +1,8 @@
+{
+  "id": "objects/sealing",
+  "requirements": ["CORE-2", "CORE-3"],
+  "why": "For each number of octets, seal one plaintext of that length twice. The two objects have no identifier, nonce, commitment or ciphertext in common. In each, every block has the smallest class that is large enough and is filled with zero octets, and the positions are 0 for the root, then the leaves, then the inner blocks level by level from below.",
+  "epochs": {"e0": {"epoch": 0, "publishers": ["alice"]}},
+  "seals": [0, 1, 252, 253, 70000, 3000000],
+  "cases": {}
+}
