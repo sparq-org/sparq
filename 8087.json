@@ -1,0 +1,14 @@
+{
+ "pr": 8087,
+ "sha": "2d11b1cb3ba6f13dda8ecdf1b53ebb14f512281d",
+ "title": "feat(cli): answer a question in plain language with ask",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
+ "joined": "2026-12-30T23:11:17.559357+00:00",
+ "hold_from": "2026-12-30T23:11:17.559357+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
