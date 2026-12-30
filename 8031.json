@@ -1,0 +1,14 @@
+{
+ "pr": 8031,
+ "sha": "dab385a770c61ea3b492b9ab78f2f82407fdd92c",
+ "title": "perf(shacl): compare each value with the least limit first",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
+ "joined": "2026-12-30T05:09:26.898970+00:00",
+ "hold_from": "2026-12-30T05:09:26.898970+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
