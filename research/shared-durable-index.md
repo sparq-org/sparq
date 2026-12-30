@@ -746,9 +746,10 @@ was cut off between the file and the object; one that arrives late; a damaged on
 **The shared log is the commit point.** For each group, the writer creates one object with
 create-only semantics. Its content is a segment of §6.3 with the lease epoch in its header. The
 writer publishes the position and releases replies only after the create succeeds. It has **at
-most one create outstanding**. A write to the local journal may happen in parallel, but the
-shared log wins: at start, an instance whose own position is not on the log's chain discards
-its index.
+most one create outstanding**. **The object comes first and the local journal second.** So an index
+never has an entry that the log lacks, whenever its process stops, and it can always go on from its
+own position. A write to both at once would save a local sync per group, which is small beside a
+request to an object store, and would make every index that stopped in between useless.
 
 **The lease only decides who tries.** One object holds an epoch, an owner and a renewal
 counter, and is changed only by ETag compare and swap. A candidate takes over after it has seen
@@ -771,6 +772,11 @@ log/<epoch, 20 digits>/<slot, 20 digits>    one group of entries, or one seal
 seal: magic "SPQSEAL1", this epoch, next epoch, checksum
 ```
 
+**The slot is the sequence number of the first entry in it** (§6.1), and the timeline of a writer has
+its epoch in the upper half. So the position of an index says where the log goes on after it, and
+nothing else has to be stored with an index. A seal uses up no number: the next stream begins in the
+slot where the last one ended.
+
 A writer creates only in its own epoch's stream, at the slot after its last one. A seal has no
 position and no entry; it says which epoch continues the log. The chain of streams joined by
 seals **is** the history. A paused writer finds either its own entry or the seal in its slot,
@@ -785,27 +791,25 @@ before deletion (safety would rest on clocks).
 
 1. Raise the epoch by compare and swap. Call it `e`. Then read the retained snapshots' key lists
    (§6.9), and stop if one cannot be read.
-2. Read the snapshot pointer: the image, and the epoch and slot from which the log continues.
-   If its epoch is above `e`, stop. The candidate's own index may take the place of the image
-   if the log still has its last entry, at or after the pointer.
-3. Read the chain from there, applying entries. At an empty slot, create a seal that names `e`,
+2. Go on from the own index. Without one, read the snapshot pointer: the image, and the epoch
+   and slot from which the log continues. If its epoch is above `e`, stop. Load the image.
+3. Read the log from there, applying entries. At an empty slot, create a seal that names `e`,
    and read the slot again.
 4. At a seal that names a higher epoch than `e`, **stop**: another candidate has the lease. At
-   any other seal, read the snapshot pointer **again, before following it**. If it has moved past
-   the seal, go back to step 2: retention may have emptied that slot before the seal came. The
-   useless seal harms nobody, because the pointer is already past it. Otherwise, if the seal names
-   a lower epoch, continue in that stream at slot zero with step 3. If it names `e`, the end is
-   sealed. Go to step 5.
-5. Start a timeline as slot zero of the stream for `e`, begin a lifecycle epoch, and retire the
-   encryption write keys. Create that slot like any other; if it is taken, stop.
+   any other seal, read the snapshot pointer, **before following it**. If it has moved past the
+   seal, retention may have emptied that slot before the seal came: load the image, as in step 2,
+   and go on with step 3. The useless seal harms nobody, because the pointer is already past it.
+   Otherwise, if the seal names a lower epoch, continue in that stream with step 3. If it
+   names `e`, the end is sealed. Go to step 5.
+5. Start a timeline as the first object of the stream for `e`, begin a lifecycle epoch, and retire
+   the encryption write keys. Create that object like any other; if the slot is taken, stop.
 6. Only now accept writes, answer head calls and start the reconciler.
 
 An earlier form of this record read the pointer again only at the seal that names `e`. A candidate
 could then follow a useless seal of somebody else, past entries that it never read. It noticed that at
-the end and started again, but its own index was wrong by then and had its last entry on the log. So
-step 2 accepted that index, and a confirmed write was lost. The model of §7.5 found this. With
-the pointer read at every seal, an index is right after every entry, so a process that stops in the
-middle can use its index later.
+the end and started again, but its own index was wrong by then. The model of §7.5 found that a
+confirmed write was lost this way. With the pointer read at every seal, an index is right after
+every entry, so a process that stops in the middle can use its index later.
 
 A candidate that stalls after step 1 can do nothing later: either its seal comes first and the
 next candidate reads its entries, or it finds a seal with a higher epoch.
@@ -838,7 +842,7 @@ must say so.
 
 | Failure | Result |
 |---|---|
-| Paused former writer resumes in a commit | Its slot holds the seal. The create fails, it answers no one, stops, and discards its state |
+| Paused former writer resumes in a commit | Its slot holds the seal. The create fails, it answers no one and stops. Its own journal never had the entry |
 | Create times out | Read the slot. Own entry: committed. Seal: stop. Empty: send the same create again. If the entry had been stored and then deleted by retention, it was committed, and the copy is garbage before the pointer |
 | Two candidates | One wins each seal. The one with the lower epoch stops, or its entries are read by the other |
 | Paused former writer answers a read or a head call | The lease check of §7.3 fails |
@@ -867,13 +871,14 @@ again with their own index, and the key lists of operator snapshots with the del
 In each state it checks that every confirmed write is in the history and in the index of the current
 writer, that no writer, image or follower has another history, that no answered position lacks a
 write confirmed before the call, and that no body is deleted that the current index or a confirmed
-snapshot names. It also checks that a process which nobody disturbs can always take over.
+snapshot names. It also checks that a process which nobody disturbs can always take over, and that a
+follower can always read the whole log.
 
 Each rule can be switched off, and a test shows that something breaks without it: seals that are
 never deleted, the pointer read at a seal, the stop at a higher epoch, the pointer replaced by
-version, deletion only behind a moved pointer, no answer before the entry is stored, the lease check
-and its start after the call, the two conditions on the own index, and the order of lease, key lists
-and answer for a snapshot.
+version, deletion only behind a moved pointer, no answer before the entry is stored, the object before
+the local journal, the lease check and its start after the call, and the order of lease, key lists and
+answer for a snapshot.
 
 **Not in the model:** clocks, because no rule depends on one, a store that breaks its contract, and
 turning stage 2 on. A change of the protocol starts in the model. Run its larger cases too, with

@@ -48,10 +48,10 @@ impl History {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Object {
-    /// Slot zero of a stream.
+    /// The first object of a stream.
     Start,
     Entry(u8),
-    /// The end of a stream. The log goes on in the stream of this epoch.
+    /// The end of a stream. The log goes on in the stream of this epoch, in the same slot.
     Seal(Epoch),
 }
 
@@ -75,11 +75,18 @@ pub enum Message {
     List(Set),
 }
 
-/// An index on the disk of a process, with the last log object in it.
+/// An index on the disk of a process, and where the log goes on after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Index {
     pub history: History,
-    pub last: (Place, Object),
+    pub next: Place,
+}
+
+impl Index {
+    pub fn push(&mut self, entry: u8) {
+        self.history.push(entry);
+        self.next = after(self.next);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -92,11 +99,8 @@ pub enum Snapshot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Writer {
-    pub epoch: Epoch,
-    pub history: History,
-    /// The slot of the next entry.
-    pub next: u8,
-    /// Sent to `next`. Nobody has an answer yet.
+    pub index: Index,
+    /// Sent to the next slot. Nobody has an answer yet.
     pub pending: Option<u8>,
     pub pointer: u8,
     pub moving: Option<Pointer>,
@@ -116,18 +120,12 @@ pub enum Phase {
     Raising(Epoch),
     ReadLists(Epoch),
     ReadPointer(Epoch),
-    /// Is the own index on the log?
-    ReadOwn(Epoch, Pointer),
     /// Read the log at this place. An empty slot is sealed.
-    Walk(Epoch, Place, History),
-    /// There is a seal that names this epoch. Has the pointer moved past it?
-    AtSeal(Epoch, Place, History, Epoch),
-    /// Slot zero of the own stream is on its way.
-    Starting {
-        epoch: Epoch,
-        pointer: u8,
-        history: History,
-    },
+    Walk(Epoch, Place),
+    /// There is a seal that names the last epoch. Has the pointer moved past it?
+    AtSeal(Epoch, Place, Epoch),
+    /// The first object of the own stream is on its way. The version of the pointer is known.
+    Starting(Place, u8),
     Writing(Writer),
 }
 
@@ -136,6 +134,16 @@ pub struct Process {
     pub phase: Phase,
     pub index: Option<Index>,
     pub pinned: Set,
+}
+
+impl Process {
+    /// Go on from the own index, or from an image.
+    pub fn begin(&self, epoch: Epoch) -> Phase {
+        match self.index {
+            Some(index) => Phase::Walk(epoch, index.next),
+            None => Phase::ReadPointer(epoch),
+        }
+    }
 }
 
 /// A replica that reads the log and is never the writer.
@@ -194,7 +202,12 @@ impl State {
             pinned: 0,
         };
         let mut processes = vec![off; processes];
-        processes[0].phase = Phase::Writing(Writer::new(1, History::default(), 0, 0));
+        let index = Index {
+            history: History::default(),
+            next: pointer.from,
+        };
+        processes[0].phase = Phase::Writing(Writer::new(index, 0, 0));
+        processes[0].index = Some(index);
         Self {
             lease: (1, 0),
             pointer,
@@ -248,7 +261,7 @@ impl State {
         let (mut history, mut at) = (History::default(), (1, 0));
         while let Some(object) = self.first.get(&at) {
             at = match object {
-                Object::Seal(next) => (*next, 0),
+                Object::Seal(next) => (*next, at.1),
                 Object::Start => after(at),
                 Object::Entry(entry) => {
                     history.push(*entry);
@@ -311,11 +324,9 @@ impl State {
     }
 }
 impl Writer {
-    pub fn new(epoch: Epoch, history: History, pointer: u8, pinned: Set) -> Self {
+    pub fn new(index: Index, pointer: u8, pinned: Set) -> Self {
         Self {
-            epoch,
-            history,
-            next: 1,
+            index,
             pending: None,
             pointer,
             moving: None,

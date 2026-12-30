@@ -40,8 +40,8 @@ struct Rules {
     check_lease: bool,
     /// That look begins after the call has arrived.
     check_after_call: bool,
-    /// The own index is used only if its last entry is on the log.
-    check_own_index: bool,
+    /// An entry reaches the own journal only after it was seen in the log.
+    log_before_journal: bool,
     /// A follower reads the pointer before it follows a seal.
     follower_reads_pointer: bool,
     /// Key lists are read after the lease was raised.
@@ -50,8 +50,6 @@ struct Rules {
     snapshot_checks_lease: bool,
     /// A body is deleted only after the entry that removes it was confirmed.
     delete_after_removal: bool,
-    /// The own index is used only from the pointer on.
-    own_index_reaches_pointer: bool,
 }
 
 const DESIGN: Rules = Rules {
@@ -64,12 +62,11 @@ const DESIGN: Rules = Rules {
     confirm_stored: true,
     check_lease: true,
     check_after_call: true,
-    check_own_index: true,
+    log_before_journal: true,
     follower_reads_pointer: true,
     lists_after_lease: true,
     snapshot_checks_lease: true,
     delete_after_removal: true,
-    own_index_reaches_pointer: true,
 };
 
 /// The writer of epoch 1 and one more process. The first may pause while the second takes over,
@@ -155,9 +152,8 @@ fn without_any_one_of_its_rules_the_protocol_breaks() {
         confirm_stored, two(1, 1, 1), "a confirmed write is not in the history";
         check_lease, two(1, 1, 0).calls(1), "an answered position lacks a confirmed write";
         check_after_call, two(1, 1, 0).calls(1), "an answered position lacks a confirmed write";
-        check_own_index, two(1, 1, 1), "a writer has another history";
-        own_index_reaches_pointer, two(1, 1, 1), "a takeover never ends";
-        follower_reads_pointer, two(2, 1, 1).follower(), "a follower has another history";
+        log_before_journal, two(1, 1, 1), "a writer has another history";
+        follower_reads_pointer, two(1, 1, 1).follower(), "a follower stands still";
         lists_after_lease, two(1, 1, 0).snapshots(1), "a snapshot lost a body";
         snapshot_checks_lease, two(1, 1, 0).snapshots(1), "a snapshot lost a body";
         delete_after_removal, two(1, 1, 0).snapshots(1), "the writer lacks a body";

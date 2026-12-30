@@ -36,16 +36,16 @@ pub fn check(state: &State) -> Result<(), &'static str> {
             continue;
         };
         ensure(
-            writer.history.is_prefix_of(history),
+            writer.index.history.is_prefix_of(history),
             "a writer has another history",
         )?;
-        if writer.epoch == state.lease.0 {
+        if writer.index.next.0 == state.lease.0 {
             ensure(
-                state.confirmed & !writer.history.set() == 0,
+                state.confirmed & !writer.index.history.set() == 0,
                 "the writer lacks a confirmed write",
             )?;
             ensure(
-                writer.history.bodies() & state.deleted == 0,
+                writer.index.history.bodies() & state.deleted == 0,
                 "the writer lacks a body",
             )?;
         }
@@ -54,7 +54,8 @@ pub fn check(state: &State) -> Result<(), &'static str> {
 }
 
 /// From here, a process that nobody disturbs ends as the writer, or stops because another one is
-/// ahead. A process that starts now becomes the writer, whatever index it has.
+/// ahead. A process that starts now becomes the writer, whatever index it has. A follower reads
+/// the whole log.
 pub fn check_progress(state: &State, rules: &Rules) -> Result<(), &'static str> {
     let mut state = state.clone();
     state.left = Limits {
@@ -64,6 +65,14 @@ pub fn check_progress(state: &State, rules: &Rules) -> Result<(), &'static str> 
     for p in 0..state.processes.len() {
         if state.processes[p].phase != Phase::Off {
             run_alone(state.clone(), p, rules)?;
+        }
+    }
+    if let Some(mut follower) = state.follower {
+        while let Some(next) = follower.step(&state, rules) {
+            follower = next;
+        }
+        if follower.history != state.history() {
+            return Err("a follower stands still");
         }
     }
     let indexes = state.processes.iter().filter_map(|process| process.index);
