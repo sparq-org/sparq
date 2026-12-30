@@ -5,19 +5,55 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 
 const FIRST: [&str; 20] = [
-    "Ana", "Ben", "Chloe", "Dario", "Emma", "Farid", "Greta", "Hugo", "Ines", "Jonas", "Kira",
+    "Ana", "Ben", "Chloe", "Dario", "Emma", "Farid", "Greta", "Hugo", "Irma", "Jonas", "Kira",
     "Liam", "Mina", "Noor", "Oscar", "Petra", "Quinn", "Rosa", "Sven", "Tara",
 ];
 const LAST: [&str; 5] = ["Costa", "Meyer", "Novak", "Okoro", "Rossi"];
 const CITIES: [&str; 6] = ["Lisbon", "Porto", "Ghent", "Leeds", "Turin", "Graz"];
 /// A topic, with sentences for notes.
 const TOPICS: [(&str, [&str; 2]); 6] = [
-    ("baking", ["The sourdough starter needs flour every second day.", "Bake the rye loaf for fifty minutes."]),
-    ("chess", ["We lost the endgame with one rook against two pawns.", "The club meets on Tuesday and brings its own boards."]),
-    ("climbing", ["The north wall is closed until the bolts are replaced.", "New rope, sixty metres, still unused."]),
-    ("gardening", ["Plant the tomatoes after the last frost.", "The compost is ready for the raised beds."]),
-    ("choir", ["Two tenors are missing for the spring concert.", "Rehearsal moved to the small hall."]),
-    ("cycling", ["The coast road has a new cycle path.", "Take spare tubes for the long tour."]),
+    (
+        "baking",
+        [
+            "The sourdough starter needs flour every second day.",
+            "Bake the rye loaf for fifty minutes.",
+        ],
+    ),
+    (
+        "chess",
+        [
+            "We lost the endgame with one rook against two pawns.",
+            "The club meets on Tuesday and brings its own boards.",
+        ],
+    ),
+    (
+        "climbing",
+        [
+            "The north wall is closed until the bolts are replaced.",
+            "New rope, sixty metres, still unused.",
+        ],
+    ),
+    (
+        "gardening",
+        [
+            "Plant the tomatoes after the last frost.",
+            "The compost is ready for the raised beds.",
+        ],
+    ),
+    (
+        "choir",
+        [
+            "Two tenors are missing for the spring concert.",
+            "Rehearsal moved to the small hall.",
+        ],
+    ),
+    (
+        "cycling",
+        [
+            "The coast road has a new cycle path.",
+            "Take spare tubes for the long tour.",
+        ],
+    ),
 ];
 
 const FOAF: &str = "http://xmlns.com/foaf/0.1/";
@@ -167,8 +203,11 @@ impl World {
             documents.push(out.document("profile", Readers::Everyone));
 
             for &other in &contacts {
-                out.iri(&me, &foaf("knows"), &person(other))
-                    .text(&person(other), &foaf("name"), &name(other));
+                out.iri(&me, &foaf("knows"), &person(other)).text(
+                    &person(other),
+                    &foaf("name"),
+                    &name(other),
+                );
                 // Some addresses are out of date.
                 if rng.below(8) == 0 {
                     let home = city(rng.below(CITIES.len()));
@@ -186,12 +225,27 @@ impl World {
                 documents.push(out.document(format!("note-{k}"), Readers::Contacts));
             }
 
-            out.typed(&me, &ns("salary"), &(3000 + rng.below(4000)).to_string(), "integer")
-                .iri(&me, &foaf("interest"), &format!("https://topics.example/secret-{i}"))
-                .text(&format!("https://notes.example/{i}/private"), &schema("text"),
-                    &format!("Secret {i}: sourdough, chess and the salary."));
+            out.typed(
+                &me,
+                &ns("salary"),
+                &(3000 + rng.below(4000)).to_string(),
+                "integer",
+            )
+            .iri(
+                &me,
+                &foaf("interest"),
+                &format!("https://topics.example/secret-{i}"),
+            )
+            .text(
+                &format!("https://notes.example/{i}/private"),
+                &schema("text"),
+                &format!("Secret {i}: sourdough, chess and the salary."),
+            );
             documents.push(out.document("private", Readers::Nobody));
-            world.pods.push(Pod { contacts, documents });
+            world.pods.push(Pod {
+                contacts,
+                documents,
+            });
         }
 
         // Every guest who comes says so in the own pod and notes the name and the place there.
@@ -200,12 +254,19 @@ impl World {
             let place = city(rng.below(CITIES.len()));
             let out = &mut Triples::default();
             let about = |out: &mut Triples| {
-                out.text(&event, &schema("name"), &event_name(k))
-                    .iri(&event, &schema("location"), &place);
+                out.text(&event, &schema("name"), &event_name(k)).iri(
+                    &event,
+                    &schema("location"),
+                    &place,
+                );
             };
             about(out);
-            out.iri(&event, &schema("organizer"), &person(host))
-                .typed(&event, &schema("startDate"), &date(rng), "date");
+            out.iri(&event, &schema("organizer"), &person(host)).typed(
+                &event,
+                &schema("startDate"),
+                &date(rng),
+                "date",
+            );
             let guests = world.pods[host].contacts.clone();
             for &guest in guests.iter().take(12) {
                 out.iri(&event, &ns("invited"), &person(guest));

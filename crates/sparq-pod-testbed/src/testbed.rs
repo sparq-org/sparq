@@ -12,9 +12,7 @@ use spargebra::SparqlParser;
 use sparq_core::percent;
 use sparq_fedclient::{EgressGuard, SignedHttp, Storage, UNION_DEFAULT_GRAPH};
 use sparq_lws_core::lws::{self, tokens, LwsConfig, LWS_CONTEXT};
-use sparq_lws_core::store::{
-    BodyCache, CompositeStore, InMemoryBlobStore, InMemorySparqClient,
-};
+use sparq_lws_core::store::{BodyCache, CompositeStore, InMemoryBlobStore, InMemorySparqClient};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -219,8 +217,7 @@ impl Server {
     /// The owner creates a document.
     async fn create(&self, document: &Document) {
         let body = document.triples.clone();
-        self.post("/", &document.name, "text/turtle", body)
-            .await;
+        self.post("/", &document.name, "text/turtle", body).await;
     }
 
     /// The owner lets the others read what [`Document::readers`] says.
@@ -229,10 +226,15 @@ impl Server {
         let mut policies = Vec::new();
         for (readers, assignees) in [
             (Readers::Everyone, vec![EVERYONE.to_owned()]),
-            (Readers::Contacts, contacts.iter().map(|&c| person(c)).collect()),
+            (
+                Readers::Contacts,
+                contacts.iter().map(|&c| person(c)).collect(),
+            ),
         ] {
             let documents = documents.iter().filter(|d| d.readers == readers);
-            let targets: Vec<_> = documents.map(|d| format!("\"{base}/{}\"", d.name)).collect();
+            let targets: Vec<_> = documents
+                .map(|d| format!("\"{base}/{}\"", d.name))
+                .collect();
             for assignee in assignees {
                 policies.push(format!(
                     r#"{{"type": "AccessPolicy", "assignee": "{assignee}", "action": ["read"],
@@ -253,7 +255,10 @@ impl Server {
     async fn post(&self, container: &str, slug: &str, content_type: &str, body: String) {
         let owner = self.cfg.owner.as_deref().expect("every pod has an owner");
         let request = Request::post(container)
-            .header(header::AUTHORIZATION, format!("Bearer {}", self.token(owner)))
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", self.token(owner)),
+            )
             .header(header::CONTENT_TYPE, content_type)
             .header("slug", slug)
             .body(Body::from(body))
@@ -269,7 +274,12 @@ impl Server {
 async fn record(State(wire): State<Arc<Wire>>, request: Request, next: Next) -> Response {
     let (head, body) = request.into_parts();
     let body = to_bytes(body, usize::MAX).await.unwrap_or_default();
-    let text = format!("{} {} {}", head.method, head.uri, String::from_utf8_lossy(&body));
+    let text = format!(
+        "{} {} {}",
+        head.method,
+        head.uri,
+        String::from_utf8_lossy(&body)
+    );
     let fault = *wire.fault.lock().unwrap();
     let answer = match fault {
         Some(Fault::Status(status)) => StatusCode::from_u16(status)

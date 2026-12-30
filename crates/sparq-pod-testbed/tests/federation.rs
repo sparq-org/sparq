@@ -1,13 +1,9 @@
 //! What `sparq-fedclient` guarantees over private pods: properties A to D in section 3 of
 //! `research/search-across-solid-pods.md`.
 
-#[path = "../../sparq-fedclient/examples/federate/answer.rs"]
-mod answer;
-
-use answer::{answer, Member};
 use sparq_fedclient::{
-    parse_srj, solutions_equal, BindJoin, Capability, FederatedSource, Relation, SignedHttp,
-    Transport,
+    parse_srj, solutions_equal, Answer, BindJoin, Capability, Federation, Member,
+    PatternProbeConfig, QueryError, Relation, SignedHttp, Transport,
 };
 use sparq_pod_testbed::{person, Fault, Testbed, World};
 use std::sync::Arc;
@@ -20,11 +16,11 @@ fn ask(
     http: &SignedHttp,
     bind_join: BindJoin,
     query: &str,
-) -> Result<Relation, String> {
+) -> Result<Relation, QueryError> {
     let endpoints = pods.endpoints().into_iter();
     let members: Vec<_> = endpoints
         .map(|url| Member {
-            source: Arc::new(http.endpoint(url.as_str())) as Arc<dyn FederatedSource + Send + Sync>,
+            source: Arc::new(http.endpoint(url.as_str())),
             url,
             capability: Capability {
                 bind_join,
@@ -33,8 +29,11 @@ fn ask(
             descriptor: None,
         })
         .collect();
-    let answer = answer(query, &members, http)?;
-    parse_srj(&answer).map_err(|e| e.to_string())
+    let federation = Federation::new(&members).probing(http, PatternProbeConfig::default());
+    match federation.query(query)? {
+        Answer::Solutions(solutions) => Ok(solutions),
+        answer => panic!("no solutions: {answer:?}"),
+    }
 }
 
 fn assert_same(context: &str, got: &Relation, want: &Relation) {
@@ -46,25 +45,41 @@ fn assert_same(context: &str, got: &Relation, want: &Relation) {
     );
 }
 
-/// Property B: exact where a query decides.
-#[test]
-fn the_answers_are_those_of_the_merged_readable_documents() {
+/// Property B: exact where a query decides. `empty` names the questions without an answer for
+/// `reader`, so that the others can't pass without one.
+fn assert_exact(reader: &str, empty: &[&str]) {
     let pods = Testbed::start(World::generate(1, 100));
-    for reader in [person(0), person(1), STRANGER.to_owned()] {
-        let view = pods.world().view(&reader);
-        let http = pods.client(&reader);
-        for question in pods.world().questions() {
-            let want = sparq_engine::query_json(&view, &question.sparql).unwrap();
-            let want = parse_srj(&want).unwrap();
-            let got = ask(&pods, &http, BindJoin::Values, &question.sparql).unwrap();
-            assert_same(&format!("{} for {reader}", question.name), &got, &want);
-            // Person 0 is a contact of everybody. The salary is that of person 1.
-            let salary = question.name == "not allowed";
-            if reader == person(0) || reader == person(1) && salary {
-                assert_eq!(want.rows.is_empty(), reader == person(0) && salary);
-            }
-        }
+    let view = pods.world().view(reader);
+    let http = pods.client(reader);
+    for question in pods.world().questions() {
+        let want = sparq_engine::query_json(&view, &question.sparql).unwrap();
+        let want = parse_srj(&want).unwrap();
+        assert_eq!(want.rows.is_empty(), empty.contains(&question.name));
+        let got = ask(&pods, &http, BindJoin::Values, &question.sparql).unwrap();
+        assert_same(question.name, &got, &want);
     }
+}
+
+#[test]
+fn a_contact_of_everybody_gets_exact_answers() {
+    assert_exact(&person(0), &["not allowed"]);
+}
+
+#[test]
+fn a_person_with_few_contacts_gets_exact_answers() {
+    // The host of the event is no contact. The salary is that of the reader.
+    assert_exact(&person(1), &["two pods", "who has not", "optional part"]);
+}
+
+#[test]
+fn a_stranger_gets_exact_answers() {
+    let empty: Vec<_> = World::generate(1, 100)
+        .questions()
+        .iter()
+        .map(|q| q.name)
+        .collect();
+    assert_exact(STRANGER, &empty[1..]);
+    assert_eq!(empty[0], "one pod", "a profile is public");
 }
 
 /// Property A: nothing beyond the view.
@@ -90,7 +105,9 @@ fn unreadable_documents_change_no_byte_of_an_answer() {
         answers
     };
     let before = answers(&pods);
-    assert!(before.iter().any(|answer| answer.as_ref().unwrap().contains("foaf")));
+    assert!(before
+        .iter()
+        .any(|answer| answer.as_ref().unwrap().contains("foaf")));
 
     // A copy of all that anybody wrote, and new values for each predicate.
     let all: String = (pods.world().pods.iter())
@@ -129,7 +146,7 @@ fn a_pod_that_fails_is_an_error() {
     .enumerate()
     {
         pods.set_fault(pod, Some(fault));
-        let error = ask().map(|answer| answer.rows).unwrap_err();
+        let error = ask().map(|answer| answer.rows).unwrap_err().to_string();
         assert!(error.contains(&pods.endpoint(pod)), "{fault:?}: {error}");
         pods.set_fault(pod, None);
     }

@@ -20,8 +20,5 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [dev-dependencies]
-# What the `federate` example of sparq-fedclient needs.
-oxrdf = { workspace = true }
-sparq-engine = { path = "../sparq-engine", features = ["service", "service-local"] }
-sparq-fedclient = { path = "../sparq-fedclient", features = ["pattern_probe"] }
-sparq-fedplan = { path = "../sparq-fedplan" }
+sparq-engine = { path = "../sparq-engine" }
+sparq-fedclient = { path = "../sparq-fedclient", features = ["federate"] }

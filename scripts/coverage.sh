@@ -432,9 +432,9 @@ SHARD_GROUPS=(
     sparq-wac-oracle
     sparq-wasm
   "
-  # shard 4 (#5139): the LWS server crate is as large as a shard by itself. The pod testbed
-  # runs that server and adds little. In the nightly
-  # tier this shard also measures sparq-engine (see the COVERAGE_SHARD arm below).
+  # shard 4 (#5139): the LWS server crate is as large as a shard by itself, and the pod
+  # testbed runs that server. In the nightly tier this shard also measures sparq-engine (see
+  # the COVERAGE_SHARD arm below).
   "
     sparq-lws-core
     sparq-pod-testbed

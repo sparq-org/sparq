@@ -6719,11 +6719,9 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "futures-util",
- "oxrdf 0.3.3",
  "sparq-core",
  "sparq-engine",
  "sparq-fedclient",
- "sparq-fedplan",
  "sparq-lws-core",
  "sparq-server",
  "sparq-spargebra",
