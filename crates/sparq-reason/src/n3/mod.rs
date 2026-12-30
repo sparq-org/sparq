@@ -105,6 +105,7 @@
 pub mod compiled;
 #[cfg(any(feature = "compiled-rules", feature = "datalog", feature = "rif-core"))]
 pub(crate) mod kernel;
+mod any_predicate;
 mod join_order;
 mod model;
 pub mod parser;
@@ -249,6 +250,10 @@ mod fact_set {
     impl<R> HashedFact<R> {
         pub(super) fn row(&self) -> &R {
             &self.row
+        }
+
+        pub(super) fn hash(&self) -> u64 {
+            self.hash
         }
     }
 
@@ -469,6 +474,20 @@ mod fact_set {
         pub(super) fn get(&self, row: [&Term; 3]) -> Option<&SharedFact> {
             let key = ProjectedFact::projected(row);
             self.0.get(&key as &dyn Terms).map(HashedFact::row)
+        }
+
+        /// The stored rows among `rows` in the order of [`Self::iter`]. Each comes with its
+        /// [`HashedFact::hash`].
+        pub(super) fn in_scan_order(
+            &self,
+            rows: impl Iterator<Item = (u64, SharedFact)>,
+        ) -> Vec<&SharedFact> {
+            let mut stored: Vec<_> = rows
+                .filter_map(|(hash, row)| self.0.get(&HashedFact { hash, row }))
+                .collect();
+            // The table keeps its rows in one block and scans it from the end.
+            stored.sort_unstable_by_key(|fact| std::cmp::Reverse(std::ptr::from_ref(*fact)));
+            stored.into_iter().map(HashedFact::row).collect()
         }
 
         pub(super) fn into_rows(self) -> Vec<[Term; 3]> {
@@ -940,6 +959,7 @@ type PredicateMap = HashMap<Term, PredicateFacts, tests::CountPredicateHashes>;
 struct FactIndex {
     all: FactSet,
     p: PredicateMap,
+    any: any_predicate::AnyPredicate,
 }
 
 fn is_atomic(t: &Term) -> bool {
@@ -1004,7 +1024,7 @@ impl FactIndex {
         s: &BoundTerm,
         p: &Term,
         o: &BoundTerm,
-        prepare: impl FnOnce(usize, &BoundTerm),
+        prepare: impl FnMut(usize, &BoundTerm),
         mut visit: impl FnMut(&'a SharedFact) -> bool,
     ) -> bool {
         self.visit_places(s, p, o, prepare, |_, fact| visit(fact))
@@ -1017,11 +1037,20 @@ impl FactIndex {
         s: &BoundTerm,
         p: &Term,
         o: &BoundTerm,
-        prepare: impl FnOnce(usize, &BoundTerm),
+        mut prepare: impl FnMut(usize, &BoundTerm),
         mut visit: impl FnMut(usize, &'a SharedFact) -> bool,
     ) -> bool {
         if !p.is_ground() {
-            return self.all.iter().all(|fact| visit(0, fact));
+            if !self.looks_up_any_predicate(s, o) {
+                return self.all.iter().all(|fact| visit(0, fact));
+            }
+            for (i, key) in [(0, s), (2, o)] {
+                if key.term().is_ground() {
+                    prepare(i, key);
+                }
+            }
+            let facts = self.of_any_predicate(s, o);
+            return facts.into_iter().all(|fact| visit(0, fact));
         }
         let Some(pred) = self.p.get(p) else {
             return true;
