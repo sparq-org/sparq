@@ -136,10 +136,12 @@ impl ComputedStrings {
         Ok(())
     }
 
-    /// Whether another copy of all held strings stays within the bound.
+    /// Whether one plan for all `rows` may copy their terms, where a plan for each row
+    /// shares them. Not for a few very long strings, nor if the copies could exceed the bound.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn can_double(&self) -> bool {
-        self.held().saturating_mul(2) <= self.max_held
+    pub(super) fn can_copy(&self, rows: usize) -> bool {
+        const EACH: usize = 4 << 10;
+        self.held() <= rows.saturating_mul(EACH).min(self.max_held / 2)
     }
 
     /// Counts a term that an operator keeps until it interns a batch of them, if it is not

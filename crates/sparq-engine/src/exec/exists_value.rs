@@ -73,7 +73,7 @@ fn resolve_for(
     if b.rows.is_empty()
         || b.rows.len() >= Id::MAX as usize
         || !exprs.iter().any(|e| has_exists(e))
-        || !exprs.iter().all(|e| admits(local, e))
+        || !exprs.iter().all(|e| admits(local, on.map_or(b.rows.len(), <[u32]>::len), e))
         || !exprs.iter().any(|e| applies(b, e))
     {
         return Ok(None);
@@ -147,7 +147,7 @@ pub(super) fn tests_pairs(
     condition: &Expression,
 ) -> Result<bool, String> {
     let rows = left.rows.len().max(right.rows.len());
-    if !has_exists(condition) || !admits(local, condition) || rows == 0 || rows >= Id::MAX as usize {
+    if !has_exists(condition) || !admits(local, rows, condition) || rows == 0 || rows >= Id::MAX as usize {
         return Ok(false);
     }
     let (vars, shared, _) = join_layout(left, right);
