@@ -1,0 +1,14 @@
+{
+ "pr": 7833,
+ "sha": "fc6369c48be40c75192f702785a3e5297c725e12",
+ "title": "perf(core): load large files in chunks and fix parallel Turtle and TriG cuts",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
+ "joined": "2026-12-30T18:04:47.168032+00:00",
+ "hold_from": "2026-12-30T18:04:47.168032+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
