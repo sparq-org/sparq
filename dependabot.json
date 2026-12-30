@@ -2,8 +2,12 @@
  "heads": {
   "7797": {
    "cargo": true,
+   "failed": {
+    "at": "2026-12-30T18:09:19.432957+00:00",
+    "note": "ci-fast ended as failure"
+   },
    "message": "This updates quick-xml.\n",
-   "note": "waiting for ci-fast to finish",
+   "note": "ci-fast ended as failure",
    "reason": "",
    "rules": "398a1fce254c2809e78fa8db8b9469a32aeb6c5063ef7baf839d4c406987d2de",
    "sha": "c10adab30552c49b06ded86e86c4196b8c45088f"
