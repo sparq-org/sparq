@@ -1,5 +1,6 @@
 //! History transactions executed as one embedded actor job and one journal commit.
 use super::*;
+use crate::authz::mode::acl_of;
 use crate::store::history::{self, TrashEntry, TrashFields, VersionEntry, VersionFields};
 use std::collections::HashSet;
 use std::time::SystemTime;
@@ -45,7 +46,7 @@ fn records(
         history::VERSIONS
     };
     let extra = if trash {
-        "?s <urn:pss:index#trashedAt> ?at ; <urn:pss:index#deleterCouldRead> ?read . OPTIONAL { ?s <urn:pss:index#deletedBy> ?by }"
+        "?s <urn:pss:index#trashedAt> ?at ; <urn:pss:index#deleterCouldRead> ?read . OPTIONAL { ?s <urn:pss:index#deletedBy> ?by } OPTIONAL { ?s <urn:pss:index#rules> ?rules }"
     } else {
         "?s <urn:pss:index#commitOrder> ?order ."
     };
@@ -57,7 +58,7 @@ fn records(
         .map(|m| sparql::iri(m).map(|iri| format!("BIND({iri} AS ?member)")))
         .transpose()?
         .unwrap_or_default();
-    let q = format!("SELECT ?member ?original ?ct ?bk ?etag ?mod ?appendSeq ?order ?at ?read ?by WHERE {{ {bind} GRAPH {named_graph} {{ ?s <urn:pss:index#original> ?original ; <urn:pss:index#contentType> ?ct ; <urn:pss:index#blobKey> ?bk ; <urn:pss:index#etag> ?etag . OPTIONAL {{ ?s <urn:pss:index#modified> ?mod }} OPTIONAL {{ ?s <urn:pss:index#appendSeq> ?appendSeq }} {extra} }} FILTER STRSTARTS(STR(?member), {}) }}", sparql::literal(prefix));
+    let q = format!("SELECT ?member ?original ?ct ?bk ?etag ?mod ?appendSeq ?order ?at ?read ?by ?rules WHERE {{ {bind} GRAPH {named_graph} {{ ?s <urn:pss:index#original> ?original ; <urn:pss:index#contentType> ?ct ; <urn:pss:index#blobKey> ?bk ; <urn:pss:index#etag> ?etag . OPTIONAL {{ ?s <urn:pss:index#modified> ?mod }} OPTIONAL {{ ?s <urn:pss:index#appendSeq> ?appendSeq }} {extra} }} FILTER STRSTARTS(STR(?member), {}) }}", sparql::literal(prefix));
     let mut q = q;
     if let Some(before) = before {
         let date = timestamp::to_xsd_datetime(before)
@@ -141,7 +142,7 @@ fn versions_for<'a>(
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    versions_selected(&graph.fork_scoped(&names), None)
+    versions_selected(&fork_scoped(graph, &names, "history/read")?, None)
 }
 pub(super) fn version_entry(
     graph: &sparq_core::Graph,
@@ -194,6 +195,7 @@ fn trash_selected(
                     .ok_or_else(|| SparqError::Backend("invalid trash date".into()))?,
                 deleted_by: cell(&r, row, "by").filter(|s| !s.is_empty()),
                 deleter_could_read: cell(&r, row, "read").as_deref() == Some("true"),
+                rules: cell(&r, row, "rules"),
             },
         });
     }
@@ -319,15 +321,65 @@ fn rekey_version(
 fn trash_fields(member: &str, fields: TrashFields) -> Result<String, SparqError> {
     let at = timestamp::to_xsd_datetime(fields.trashed_at)
         .ok_or_else(|| SparqError::Backend("invalid trash date".into()))?;
-    field_update(
-        member,
-        &[
-            ("original", fields.original),
-            ("trashedAt", at),
-            ("deletedBy", fields.deleted_by.unwrap_or_default()),
-            ("deleterCouldRead", fields.deleter_could_read.to_string()),
-        ],
-    )
+    let mut stored = vec![
+        ("original", fields.original),
+        ("trashedAt", at),
+        ("deletedBy", fields.deleted_by.unwrap_or_default()),
+        ("deleterCouldRead", fields.deleter_could_read.to_string()),
+    ];
+    stored.extend(fields.rules.map(|rules| ("rules", rules)));
+    field_update(member, &stored)
+}
+
+/// The updates that move the access rules stored at `from`, if any, to `to`.
+fn move_rules(
+    graph: &ActorGraph,
+    from: &str,
+    parent: Option<&str>,
+    to: &str,
+) -> Result<Vec<String>, SparqError> {
+    match graph_meta(graph, &sparql::select_meta(from)?) {
+        Ok(meta) => Ok(vec![
+            meta_update(to, &meta)?,
+            copy_body(from, to)?,
+            sparql::update_delete_resource_with_parent(from, parent)?,
+        ]),
+        Err(SparqError::NotFound) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn delete_with_rules(
+    graph: &mut ActorGraph,
+    iri: &str,
+    parent: Option<&str>,
+    rules: &str,
+) -> Result<(DeleteOutcome, Vec<String>), SparqError> {
+    let mut keys = Vec::new();
+    let mut updates = Vec::new();
+    for gone in [iri, rules] {
+        match graph_meta(graph, &sparql::select_meta(gone)?) {
+            Ok(meta) => keys.push(meta.blob_key),
+            Err(SparqError::NotFound) if gone == iri => {
+                return Ok((DeleteOutcome::NotFound, Vec::new()))
+            }
+            Err(SparqError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        updates.push(sparql::update_delete_resource_with_parent(gone, parent)?);
+    }
+    let children = sparq_engine::query(graph, &sparql::select_children(iri)?)
+        .map_err(|e| engine_err("delete_with_rules/children", e))?;
+    if !children.rows.is_empty() {
+        return Ok((DeleteOutcome::NotEmpty, Vec::new()));
+    }
+    let versions = versions(graph, Some(iri))?;
+    for version in &versions {
+        updates.push(sparql::update_delete_resource(&version.member)?);
+    }
+    commit(graph, &updates.join(";\n"), "delete_with_rules")?;
+    keys.extend(retire(graph, versions));
+    Ok((DeleteOutcome::Deleted, keys))
 }
 
 pub(super) fn move_to_trash(
@@ -340,12 +392,17 @@ pub(super) fn move_to_trash(
     let r = sparq_engine::query(graph, &sparql::select_meta(iri)?)
         .map_err(|e| engine_err("trash/current", e))?;
     let meta = meta_from_result(&r)?;
-    let updates = vec![
+    let kept = match &fields.rules {
+        Some(rules) => move_rules(graph, rules, parent, &acl_of(member))?,
+        None => Vec::new(),
+    };
+    let mut updates = vec![
         meta_update(member, &meta)?,
         trash_fields(member, fields)?,
         copy_body(iri, member)?,
         sparql::update_delete_resource_with_parent(iri, parent)?,
     ];
+    updates.extend(kept);
     commit_rekey(graph, iri, member, updates, "move_to_trash")
 }
 pub(super) fn restore(
@@ -364,12 +421,21 @@ pub(super) fn restore(
         ));
     }
     let t = trash_entry(graph, member)?.ok_or(SparqError::NotFound)?;
+    let own_rules = t.fields.rules_of(target);
+    if let Some(own_rules) = &own_rules {
+        if exists(own_rules)? {
+            return Err(SparqError::Backend("Conflict: restore rules".into()));
+        }
+    }
     let create = sparql::update_create_child_meta(parent, target, &t.meta, &next_nonce(), None)?;
-    let updates = vec![
+    let mut updates = vec![
         create,
         copy_body(member, target)?,
         sparql::update_delete_resource(member)?,
     ];
+    if let Some(own_rules) = own_rules {
+        updates.extend(move_rules(graph, &acl_of(member), None, &own_rules)?);
+    }
     commit_rekey(graph, member, target, updates, "restore_from_trash")
 }
 
@@ -478,7 +544,9 @@ fn reclaim_scope(
     };
     let mut referencing = Vec::new();
     for key in retired {
-        referencing.extend(graph.blob_references.graphs(&graph.graph, key).cloned());
+        let graphs = graph.blob_references.graphs(&graph.graph, key);
+        let graphs = graphs.map_err(|e| engine_err("subtree/scope", e.to_string()))?;
+        referencing.extend(graphs.cloned());
     }
     let reclaiming = oxrdf::NamedNode::new_unchecked(sparql::RECLAIMING).into();
     let mut seen = HashSet::new();

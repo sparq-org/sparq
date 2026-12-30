@@ -196,7 +196,7 @@ if want jena-text; then
         fi
       fi
     fi
-    JENA_VER="apache-jena-fuseki-$FUSEKI_VERSION ($(java -version 2>&1 | head -1))"
+    JENA_VER="apache-jena-fuseki-$FUSEKI_VERSION ($(java -version 2>&1 | sed -n '1p'))"
     JENA_MODE="HTTP keep-alive loopback (local Fuseki, mem dataset + mem Lucene index per bench/fts/queries-jena-text/fuseki-config.ttl; scripts/bench/jena-text-fts-driver.py)"
   elif [ -z "$JENA_SKIP" ]; then
     JENA_VER="external endpoint: $EP (version not probed)"

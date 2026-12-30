@@ -151,7 +151,7 @@ test(
       const patch = `\
 @prefix solid: <http://www.w3.org/ns/solid/terms#> .
 @prefix dc: <http://purl.org/dc/terms/> .
-_:p solid:inserts { <${base}/doc> dc:title "Smoke-doc" . } .
+_:p a solid:InsertDeletePatch; solid:inserts { <${base}/doc> dc:title "Smoke-doc" . } .
 `;
       const update = await fetch(`${base}/doc`, {
         method: 'PATCH',

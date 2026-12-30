@@ -1,3 +1,5 @@
+#![cfg(feature = "canonical-answers")]
+
 use oxrdf::vocab::xsd;
 use oxrdf::{Literal, NamedNode, NamedNodeRef, Term};
 use sparq_core::Graph;

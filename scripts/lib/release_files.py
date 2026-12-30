@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import tomllib
+from workspace_members import workspace_members
 
 guard = importlib.import_module("release-interval-guard")
 ROOT = Path(__file__).resolve().parents[2]
@@ -172,7 +173,7 @@ def discover(root: Path) -> Inputs:
         if "maturin" in manifest(root, p).get("tool", {})
     }
     crates = {}
-    for directory in set(workspace["members"]) | tauri:
+    for directory in set(workspace_members(root, workspace)) | tauri:
         package = manifests[directory]["package"]
         if package["version"] == {"workspace": True} or directory in published | tauri | python:
             crates[directory] = package["name"]

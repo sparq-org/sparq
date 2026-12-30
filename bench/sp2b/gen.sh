@@ -63,9 +63,9 @@ if [ ! -x "$BIN" ]; then
   cd "$SRC"
   # (a) missing <cstring>/<cstdlib> includes (idempotent: only prepend if absent)
   for f in namepoolfile.cpp missingcites.cpp namepoolmgr.cpp; do
-    head -1 "$f" | grep -q '<cstring>' || { printf '#include <cstring>\n%s' "$(cat "$f")" > "$f.t" && mv "$f.t" "$f"; }
+    head -1 "$f" | grep '<cstring>' >/dev/null || { printf '#include <cstring>\n%s' "$(cat "$f")" > "$f.t" && mv "$f.t" "$f"; }
   done
-  head -1 volumemgr.cpp | grep -q '<cstdlib>' || { printf '#include <cstdlib>\n%s' "$(cat volumemgr.cpp)" > volumemgr.t && mv volumemgr.t volumemgr.cpp; }
+  head -1 volumemgr.cpp | grep '<cstdlib>' >/dev/null || { printf '#include <cstdlib>\n%s' "$(cat volumemgr.cpp)" > volumemgr.t && mv volumemgr.t volumemgr.cpp; }
   # (b) unsigned-char EOF infinite loop (aarch64) — fgetc returns int.
   sed -i 's/^    char c;$/    int c; \/\/ [PORT] fgetc->int; EOF unrepresentable in unsigned char (aarch64)/' namepoolfile.cpp
   # (c) drop the hardcoded -m32 (the upstream Makefile targets 2008 x86); build native.

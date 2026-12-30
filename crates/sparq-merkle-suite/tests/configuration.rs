@@ -306,11 +306,7 @@ fn creation_times_outside_date_time_stamp_are_refused() {
 }
 
 #[test]
-fn two_members_refuse_literals_with_excluded_code_points() {
-    let restricted = [
-        sha256::EDDSA_SHA256_MERKLE_2026,
-        p::SCHNORR_POSEIDON2_MERKLE_2026,
-    ];
+fn all_but_the_salted_member_refuse_literals_with_excluded_code_points() {
     let excluded = (0..=0x1f)
         .filter(|c| ![0x0a, 0x0d].contains(c))
         .chain([0x7f, 0xfffe, 0xffff]);
@@ -322,7 +318,7 @@ fn two_members_refuse_literals_with_excluded_code_points() {
             assert!((m.issues)(&document, &config), "{} {allowed:x}", m.suite);
             assert!((m.verifies)(&document, &config), "{} {allowed:x}", m.suite);
         }
-        if !restricted.contains(&m.suite) {
+        if m.suite == "eddsa-sha256-merkle-salted-2026" {
             for c in [0x09, 0x7f, 0xffff] {
                 let document = appendix_a(&format!("<urn:a> <urn:p> \"x\\U{c:08X}\" .\n"));
                 assert!((m.issues)(&document, &config), "{} {c:x}", m.suite);

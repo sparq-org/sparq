@@ -397,7 +397,9 @@ async fn every_response_names_the_access_control_resource() {
         assert!(!links.contains(&typed), "{method} {path}");
     }
 
-    // An ACR is governed by itself, and says what it is.
+    // An ACR is governed by itself, and says what it is. The one of `/c/r` went with it.
+    world.put("/c/r", "").await;
+    world.put("/c/r.acr", "").await;
     for (method, headers, body) in [
         ("GET", &[][..], ""),
         ("HEAD", &[], ""),
@@ -661,6 +663,42 @@ async fn versions_are_listed_to_readers_only() {
     assert_ne!(world.status(None, "GET", &versions).await, 200);
 }
 
+/// A resource's `.acr` ends with it, straight or through the trash, and nothing else does: neither
+/// the resource when its `.acr` goes, nor that `.acr` when a document about it goes.
+#[tokio::test]
+async fn deleted_resources_take_their_acr() {
+    for trash in [false, true] {
+        let history = HistoryConfig {
+            trash,
+            ..Default::default()
+        };
+        let world = World::over(seeded(memory().with_history(history).unwrap()).await);
+        let bob = |path: &'static str| world.status(Some(BOB), "GET", path);
+        let owner = |method, path: &'static str| world.status(Some(OWNER), method, path);
+        for (path, acr) in [("/doc", "/doc.acr"), ("/box/", "/box/.acr")] {
+            world.put(path, "<#s> <#p> 1.").await;
+            assert_eq!(bob(path).await, 403, "{path}: inherited rules");
+            world.put(acr, &reads(BOB)).await;
+            assert_eq!(bob(path).await, 200, "{path}: its own rules");
+            assert_eq!(owner("DELETE", path).await, 204, "{path}");
+            assert_eq!(owner("GET", acr).await, 404, "{path}: its rules are gone");
+            world.put(path, "<#s> <#p> 2.").await;
+            assert_eq!(bob(path).await, 403, "{path}: inherited again");
+        }
+        world.put("/doc.acr", &reads(BOB)).await;
+        world.put("/doc.acl", "<#s> <#p> 1.").await;
+        assert_eq!(owner("DELETE", "/doc.acl").await, 204);
+        assert_eq!(
+            bob("/doc").await,
+            200,
+            "a leftover .acl takes no .acr along"
+        );
+        assert_eq!(owner("DELETE", "/doc.acr").await, 204);
+        assert_eq!(owner("GET", "/doc").await, 200);
+        assert_eq!(bob("/doc").await, 403);
+    }
+}
+
 /// What the deleter could read may have depended on the client, which the entry does not record.
 #[tokio::test]
 async fn trash_is_open_to_the_storage_controllers_only() {
@@ -705,6 +743,195 @@ async fn trash_is_open_to_the_storage_controllers_only() {
     for path in ["/.trash/", entry.as_str()] {
         let status = world.status(Some(OWNER), "GET", path).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+    }
+}
+
+/// A document's rules wait in the trash with it, readable to nobody, and come back with it.
+#[tokio::test]
+async fn an_acr_waits_in_the_trash() {
+    let history = HistoryConfig {
+        trash: true,
+        ..Default::default()
+    };
+    let world = World::over(seeded(memory().with_history(history).unwrap()).await);
+    world.put("/note", "<#a> <#b> 1.").await;
+    world.put("/note.acr", &reads(BOB)).await;
+    assert_eq!(world.status(Some(OWNER), "DELETE", "/note").await, 204);
+    let (_, _, listed) = world.call(Some(OWNER), "GET", "/.trash/", &[], "").await;
+    let entries = trash_entries(&listed);
+    let [entry] = &entries.iter().collect::<Vec<_>>()[..] else {
+        panic!("only the document is listed: {listed}")
+    };
+    for path in [
+        "/note.acr",
+        &format!("{entry}.acr"),
+        &format!("{entry}.acl"),
+    ] {
+        assert_eq!(world.status(Some(OWNER), "GET", path).await, 404, "{path}");
+    }
+
+    let restore = format!(r#"{{"restore":"{BASE_URL}{entry}"}}"#);
+    let json = [("content-type", "application/json")];
+    let (status, ..) = world
+        .call(Some(OWNER), "POST", "/.trash/", &json, &restore)
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(world.status(Some(BOB), "GET", "/note").await, 200);
+    assert_eq!(world.status(Some(CAROL), "GET", "/note").await, 403);
+}
+
+/// The paths of the entries a `/.trash/` listing names.
+fn trash_entries(listing: &str) -> std::collections::BTreeSet<String> {
+    let paths = listing
+        .split(['<', '>'])
+        .filter_map(|iri| iri.strip_prefix(BASE_URL));
+    paths
+        .filter(|path| path.starts_with("/.trash/") && *path != "/.trash/")
+        .map(str::to_string)
+        .collect()
+}
+
+/// What an attached ODRL policy closes stays closed in the version history and in the trash, to
+/// a storage controller too, who can still list, restore and purge. What it permits opens the
+/// document at most, and none of its old versions.
+#[cfg(feature = "odrl-authz")]
+#[tokio::test]
+async fn an_attached_policy_closes_versions_and_trash() {
+    use sparq_lws_core::authz::odrl::PolicyOdrlGate;
+    let rule = |kind: &str, name: &str, who: &str| {
+        format!(
+            "odrl:{kind} [ odrl:action odrl:read; odrl:target <{BASE_URL}{name}>; \
+             odrl:assignee <{who}> ]"
+        )
+    };
+    // Who a policy names no rule for may not read its targets either.
+    let rules = [
+        rule("prohibition", "/barred", BOB),
+        rule("permission", "/barred", OWNER),
+        rule("prohibition", "/sealed", OWNER),
+        rule("permission", "/sealed", BOB),
+        rule("permission", "/permitted", BOB),
+        rule("permission", "/permitted", OWNER),
+    ];
+    let odrl = format!(
+        "@prefix odrl: <http://www.w3.org/ns/odrl/2/>.\n<urn:p> a odrl:Set; {}.",
+        rules.join("; ")
+    );
+    for acp in [true, false] {
+        let history = HistoryConfig {
+            versions: true,
+            trash: true,
+            ..Default::default()
+        };
+        let store = seeded(memory().with_history(history).unwrap()).await;
+        let own = |target: &str| {
+            format!(
+                "@prefix acl: <http://www.w3.org/ns/auth/acl#>.\n\
+                 <#own> a acl:Authorization; acl:agent <{OWNER}>; acl:accessTo <{target}>;\n\
+                   acl:default <{target}>; acl:mode acl:Read, acl:Write, acl:Control.\n"
+            )
+        };
+        let root = format!("{BASE_URL}/");
+        let all = own(&root)
+            + &format!(
+                "<#all> a acl:Authorization; acl:agentClass acl:AuthenticatedAgent;\n\
+                 acl:accessTo <{root}>; acl:default <{root}>; acl:mode acl:Read, acl:Write."
+            );
+        for (iri, acl) in [
+            (format!("{root}.acl"), all),
+            (
+                format!("{root}permitted.acl"),
+                own(&format!("{root}permitted")),
+            ),
+        ] {
+            store
+                .write(&iri, Bytes::from(acl), "text/turtle")
+                .await
+                .unwrap();
+        }
+        let gate = Arc::new(PolicyOdrlGate::from_turtle(&odrl).unwrap());
+        let world = World::with(store, |ldp| {
+            ldp.set_odrl_gate(gate);
+            if !acp {
+                ldp.set_access_control(AccessControl::Wac);
+            }
+        });
+        for path in ["/open", "/barred", "/sealed", "/permitted"] {
+            world.put(path, "<#a> <#b> 1.").await;
+            world.put(path, "<#a> <#b> 2.").await;
+            if acp && path != "/permitted" {
+                let modes = "acl:Read, acl:Write";
+                let matcher = format!("acp:agent <{BOB}>");
+                let acr = policy("bob", "accessControl", modes, &matcher);
+                world.put(&format!("{path}.acr"), &acr).await;
+            }
+        }
+
+        let versions = |path: &str| format!("/.versions/?resource={BASE_URL}{path}");
+        for (who, path, now, before) in [
+            (BOB, "/open", 200, 200),
+            (BOB, "/barred", 403, 403),
+            (OWNER, "/barred", 200, 200),
+            (OWNER, "/sealed", 403, 403),
+            (BOB, "/permitted", if acp { 403 } else { 200 }, 403),
+        ] {
+            let at = format!("acp={acp} {who} {path}");
+            assert_eq!(world.status(Some(who), "GET", path).await, now, "{at}");
+            let listed = world.status(Some(who), "GET", &versions(path)).await;
+            assert_eq!(listed, before, "{at}: listing");
+            let reader = if path == "/sealed" { BOB } else { OWNER };
+            let (_, _, listing) = world
+                .call(Some(reader), "GET", &versions(path), &[], "")
+                .await;
+            let old = listing
+                .split(['<', '>'])
+                .filter_map(|iri| iri.strip_prefix(BASE_URL))
+                .find(|path| path.starts_with("/.versions/") && !path.contains('?'))
+                .unwrap_or_else(|| panic!("{at}: {listing}"));
+            for method in ["GET", "HEAD"] {
+                let status = world.status(Some(who), method, old).await;
+                assert_eq!(status, before, "{at}: {method}");
+            }
+        }
+        let anonymous = world.status(None, "GET", &versions("/barred")).await;
+        assert_eq!(anonymous, StatusCode::UNAUTHORIZED, "acp={acp}");
+
+        // Under WAC whoever could read a document reads what they deleted: not if it was barred.
+        let deleter = if acp { OWNER } else { BOB };
+        let trash = |who| {
+            let world = &world;
+            async move {
+                let (status, _, body) = world.call(Some(who), "GET", "/.trash/", &[], "").await;
+                assert_eq!(status, StatusCode::OK);
+                trash_entries(&body)
+            }
+        };
+        assert_eq!(world.status(Some(deleter), "DELETE", "/barred").await, 204);
+        let entries = trash(OWNER).await;
+        let entry = entries.first().expect("the owner sees the entry").as_str();
+        assert!(trash(BOB).await.is_empty(), "acp={acp}");
+        assert_eq!(world.status(Some(BOB), "GET", entry).await, 403);
+        assert_eq!(world.status(Some(OWNER), "GET", entry).await, 200);
+        assert_eq!(world.status(Some(OWNER), "DELETE", entry).await, 204);
+
+        assert_eq!(world.status(Some(OWNER), "DELETE", "/sealed").await, 204);
+        let entries = trash(OWNER).await;
+        let entry = entries.first().expect("a controller sees the entry");
+        for method in ["GET", "HEAD"] {
+            let status = world.status(Some(OWNER), method, entry).await;
+            assert_eq!(status, 403, "acp={acp} {method}");
+        }
+        let restore = format!(r#"{{"restore":"{BASE_URL}{entry}"}}"#);
+        let json = [("content-type", "application/json")];
+        let (status, ..) = world
+            .call(Some(OWNER), "POST", "/.trash/", &json, &restore)
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(world.status(Some(OWNER), "DELETE", "/sealed").await, 204);
+        let entries = trash(OWNER).await;
+        let entry = entries.first().unwrap();
+        assert_eq!(world.status(Some(OWNER), "DELETE", entry).await, 204);
+        assert!(trash(OWNER).await.is_empty());
     }
 }
 
@@ -978,6 +1205,14 @@ impl Store for Shared {
         parent: Option<&str>,
     ) -> ServerResult<DeleteOutcome> {
         self.0.delete_container_if_empty(iri, parent).await
+    }
+    async fn delete_with_rules(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        rules: &str,
+    ) -> ServerResult<DeleteOutcome> {
+        self.0.delete_with_rules(iri, parent, rules).await
     }
     async fn list_children(&self, iri: &str) -> ServerResult<Vec<ValidatedChildIri>> {
         self.0.list_children(iri).await

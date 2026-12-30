@@ -32,8 +32,8 @@
          #featured with one table per recognised public suite (LUBM / WatDiv / SP2Bench / Deep
          Taxonomy / BSBM / DBPSB / Synthetic (qlever-style)). The "sparq" column is the latest-commit
          value; COMPETITOR COLUMNS (QLever / Oxigraph / EYE / RDFox) show the pinned VERSION inline
-         and read from versioned STATIC data — embedded in dashboard.js (COMPETITORS_DATA), mirrored
-         in bench/dashboard/competitors.json — gathered ONCE, NOT per-CI. Per-metric cells show
+         and read from versioned STATIC data (bench/dashboard/competitors.d/, published as
+         competitors.json) — gathered ONCE, NOT per-CI. Per-metric cells show
          "n/a" where no number was gathered at this scale (never a fabricated figure); real cited
          numbers at their own scale/machine appear as per-suite EXTERNAL-REFERENCE baselines below
          each table. This is a promotion of existing labelled metrics — it does not change sq-ocuf's
@@ -43,7 +43,7 @@
       <p class="hint">Recognised public benchmark suites, latest commit. The <strong>sparq</strong>
          column is this run; competitor columns (<strong>QLever / Oxigraph / EYE / RDFox</strong>,
          with pinned versions) are <em>versioned static</em> data gathered once — not measured per
-         commit — from <code>bench/dashboard/competitors.json</code>. A cell shows <code>n/a</code>
+         commit — from <code>bench/dashboard/competitors.d/</code>. A cell shows <code>n/a</code>
          where no competitor number was gathered at this scale (no fabricated numbers); real cited
          numbers at their own scale/machine appear as <em>external reference baselines</em> beneath
          each suite. A <strong>tier badge</strong> shows whether these sparq numbers come from the

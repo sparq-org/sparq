@@ -97,6 +97,12 @@ jobs:
       - name: Build federation planner wasm bundle
         working-directory: js
         run: npm run build:fedplan-wasm
+      - name: Build GeoSPARQL wasm bundle
+        working-directory: js
+        run: npm run build:geo-wasm
+      - name: Build vector search wasm bundle
+        working-directory: js
+        run: npm run build:vectors-wasm
 
       - name: Build policy wasm bundle
         working-directory: js

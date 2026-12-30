@@ -42,7 +42,9 @@
 //! # Cost
 //!
 //! Replicas and assembled datasets are cached (`scope_cache`): sessions with the same
-//! scopes share them, and a write rebuilds only the replicas of the graphs it changed.
+//! scopes share them, and a write rebuilds only the replicas of the graphs it changed. A
+//! write that rebuilds the authorization view (an access-control or group document)
+//! rebuilds them all.
 //! A [`ScopedDataset`] itself is a snapshot: it never sees a later write, so ask the store
 //! for a new one after writing.
 
@@ -444,7 +446,7 @@ impl PodStore {
     #[cfg(feature = "odrl-bridge")]
     fn partial_sources(&self) -> impl Iterator<Item = NamedNode> + '_ {
         let names = self.odrl.pattern_sources().map(NamedNode::new_unchecked);
-        names.filter(|g| self.graph.named_graph(&Term::NamedNode(g.clone())).is_some())
+        names.filter(|g| self.graph.named_graph_index(&Term::NamedNode(g.clone())).is_some())
     }
 
     /// What grants give `s` of `graph` in `mode`, before any pattern prohibition: everything

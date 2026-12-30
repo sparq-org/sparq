@@ -92,6 +92,7 @@ async fn step(c: &EmbeddedSparqClient, rng: &mut Rng, i: usize) {
                 trashed_at: std::time::UNIX_EPOCH,
                 deleted_by: None,
                 deleter_could_read: true,
+                rules: None,
             };
             drop(c.move_to_trash(doc, Some(ROOT), &trash, fields).await);
         }
@@ -164,7 +165,7 @@ async fn the_index_answers_as_a_search_of_every_graph_does() {
                 .dispatch(move |graph| {
                     let (mut named, mut absent) = (0, 0);
                     for key in KEYS.into_iter().chain(["root", "k9", "7", "never"]) {
-                        let graphs = graph.blob_references.graphs(&graph.graph, key);
+                        let graphs = graph.blob_references.graphs(&graph.graph, key).unwrap();
                         let indexed: HashSet<Term> = graphs.cloned().collect();
                         let searched = searched(&graph.graph, key);
                         assert_eq!(indexed, searched, "seed {seed}, step {i}, {key}");

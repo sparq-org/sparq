@@ -318,22 +318,52 @@ fn empty_construct_is_still_a_derivation() {
     assert!(lines.iter().any(|l| l.contains("#Entity>")));
 }
 
-/// The activity carries the verbatim query text as a `prov:value` recipe and the kind as
-/// an `rdfs:label` — the human-facing annotations that make the lineage self-describing.
+pub(super) fn assert_plan(record: &str, activity: &NamedNode, query: &str) {
+    let graph = Graph::load_str(record, "ntriples").unwrap();
+    let ask = format!(
+        "PREFIX prov: <http://www.w3.org/ns/prov#>
+         ASK {{ {activity} prov:qualifiedAssociation ?association .
+                ?association a prov:Association ; prov:hadPlan ?plan .
+                ?plan a prov:Plan ; prov:value {} .
+                FILTER NOT EXISTS {{ {activity} prov:value ?text }} }}",
+        Literal::new_simple_literal(query)
+    );
+    assert!(sparq_engine::ask(&graph, &ask).unwrap(), "{record}");
+}
+
 #[test]
 fn activity_records_kind_label_and_query_recipe() {
     let q = "PREFIX ex: <http://ex/> CONSTRUCT { ?s ex:years ?a } WHERE { ?s ex:age ?a }";
     let d = derive_construct(&g(), q, cfg()).unwrap();
     let lines: HashSet<String> = d.prov_graph().iter().map(line).collect();
     let a = d.activity().as_str();
-    // CONSTRUCT kind as rdfs:label.
     assert!(lines.contains(&format!(
         "<{a}> <http://www.w3.org/2000/01/rdf-schema#label> \"CONSTRUCT\" ."
     )));
-    // The exact query text as prov:value.
-    assert!(lines.contains(&format!(
-        "<{a}> <http://www.w3.org/ns/prov#value> \"{q}\" ."
-    )));
+    assert_plan(&d.prov_ntriples(), d.activity(), q);
+}
+
+#[test]
+fn describe_label_uses_the_parsed_form_and_association_names_the_agent() {
+    let q = "# CONSTRUCT\nPREFIX ex: <http://ex/> dEsCrIbE ex:alice";
+    let config = ProvConfig {
+        agent: Some(NamedNode::new_unchecked("urn:agent")),
+        ..cfg()
+    };
+    let d = derive_construct(&g(), q, config).unwrap();
+    let graph = Graph::load_str(&d.prov_turtle(), "turtle").unwrap();
+    let ask = |pattern: &str| {
+        let text = format!(
+            "PREFIX prov: <http://www.w3.org/ns/prov#> ASK {{ {} {pattern} }}",
+            d.activity()
+        );
+        sparq_engine::ask(&graph, &text).unwrap()
+    };
+    assert!(ask(
+        r#"<http://www.w3.org/2000/01/rdf-schema#label> "DESCRIBE""#
+    ));
+    assert!(ask("prov:qualifiedAssociation/prov:agent <urn:agent>"));
+    assert_plan(&d.prov_ntriples(), d.activity(), q);
 }
 
 /// Every emitted `startedAtTime`/`endedAtTime` literal is typed `xsd:dateTime` — never an
@@ -423,8 +453,7 @@ fn minted_iri_has_exact_known_value() {
 // ── sq-qcnn.39: mutation-kill tests — exact prov_graph triple counts for CONSTRUCT.
 
 /// `Derivation::prov_graph()` for a CONSTRUCT with 1 used input and no agent must emit
-/// exactly 9 triples: 2 type, 2 timing, rdfs:label, prov:value, wasGeneratedBy, used,
-/// wasDerivedFrom. Pinning the count kills mutations that drop any `push()` call.
+/// exactly 13 triples including the association and plan.
 /// sq-qcnn.39
 #[test]
 fn construct_prov_graph_exact_triple_count() {
@@ -432,14 +461,13 @@ fn construct_prov_graph_exact_triple_count() {
     let d = derive_construct(&g(), q, cfg()).unwrap();
     assert_eq!(
         d.prov_graph().len(),
-        9,
-        "CONSTRUCT prov_graph with 1 input must emit exactly 9 triples; got {:?}",
+        13,
+        "CONSTRUCT prov_graph with 1 input must emit exactly 13 triples; got {:?}",
         d.prov_graph().len()
     );
 }
 
-/// With an agent configured, one extra `wasAssociatedWith` triple is added, so the
-/// count is 10 (9 + 1). Confirms the agent branch emits exactly one triple.
+/// An agent adds both wasAssociatedWith and the qualified association’s agent.
 /// sq-qcnn.39
 #[test]
 fn construct_prov_graph_with_agent_exact_triple_count() {
@@ -456,10 +484,9 @@ fn construct_prov_graph_with_agent_exact_triple_count() {
         config,
     )
     .unwrap();
-    // 9 base + 1 wasAssociatedWith = 10
     assert_eq!(
         d.prov_graph().len(),
-        10,
-        "CONSTRUCT prov_graph with agent must emit 10 triples"
+        15,
+        "CONSTRUCT prov_graph with agent must emit 15 triples"
     );
 }

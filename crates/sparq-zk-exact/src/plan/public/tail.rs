@@ -217,6 +217,95 @@ impl Tail {
         })
     }
 
+    // Evaluate the projected expressions and the ORDER BY operands under
+    // the same rules. An ORDER BY itself must never reach that evaluator.
+    fn before_order(mut query: Query) -> Result<sparq_engine::QueryResult> {
+        let Query::Select {
+            pattern: G::Project { inner, .. },
+            base_iri,
+            ..
+        } = &mut query
+        else {
+            unreachable!()
+        };
+        let versions = &["1.2".into()];
+        let G::OrderBy {
+            inner: child,
+            expression,
+        } = inner.as_mut()
+        else {
+            return evaluate(query, versions);
+        };
+        let order = std::mem::take(expression);
+        *inner = std::mem::take(child);
+        let base_iri = base_iri.clone();
+        let mut result = evaluate(query, versions)?;
+        let width = result.vars.len();
+        let ordinal = result.vars.last().ok_or(NO)?.clone();
+        let key = (0..)
+            .map(|i| Variable::new_unchecked(format!("__key{i}")))
+            .find(|v| !result.vars.contains(v))
+            .expect("finite projection");
+        let mut keys = Vec::with_capacity(order.len());
+        let mut next = width;
+        for item in order {
+            let desc = matches!(item, OrderExpression::Desc(_));
+            let (OrderExpression::Asc(expr) | OrderExpression::Desc(expr)) = item;
+            if let E::Variable(v) = &expr {
+                keys.push((result.vars.iter().position(|x| x == v).ok_or(NO)?, desc));
+                continue;
+            }
+
+            // ORDER BY can have many operands. Keep the algebra shallow and
+            // materialize only the columns each computed key actually reads.
+            let mut reads = BTreeSet::new();
+            classify::scalar_reads(&expr, 1, &mut |v| {
+                reads.insert(v.clone());
+                true
+            });
+            let inputs: Vec<_> = result
+                .vars
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| reads.contains(v).then_some(i))
+                .collect();
+            let mut variables: Vec<_> = inputs.iter().map(|&i| result.vars[i].clone()).collect();
+            variables.push(ordinal.clone());
+            let bindings = bindings(&result.rows, &inputs)?;
+            let query = Query::Select {
+                dataset: None,
+                base_iri: base_iri.clone(),
+                pattern: G::Project {
+                    inner: Box::new(G::Extend {
+                        inner: Box::new(G::Values {
+                            variables,
+                            bindings,
+                        }),
+                        variable: key.clone(),
+                        expression: expr,
+                    }),
+                    variables: vec![ordinal.clone(), key.clone()],
+                },
+            };
+            for mut row in evaluate(query, versions)?.rows {
+                let value = row.pop().ok_or(NO)?;
+                let at = pop_index(&mut row)?;
+                let target = result.rows.get_mut(at).ok_or(NO)?;
+                if target.len() != next || !row.is_empty() {
+                    return Err(Error::Encoding);
+                }
+                target.push(value);
+            }
+            keys.push((next, desc));
+            next += 1;
+        }
+        order::sort(&mut result.rows, &keys)?;
+        for row in &mut result.rows {
+            row.truncate(width);
+        }
+        Ok(result)
+    }
+
     pub(in crate::plan) fn run(&self, core: &Select) -> Result<Select> {
         if core.rows.is_empty() {
             return Ok(self.empty());
@@ -244,32 +333,18 @@ impl Tail {
         }
         let G::Values {
             variables,
-            bindings,
+            bindings: cells,
         } = table
         else {
             unreachable!()
         };
         variables.push(ordinal);
-        for (n, row) in core.rows.iter().enumerate() {
-            let mut binding = Vec::with_capacity(variables.len());
-            for &i in &self.inputs {
-                binding.push(match &row[i] {
-                    None => None,
-                    Some(Term::NamedNode(t)) => Some(GroundTerm::NamedNode(t.clone())),
-                    Some(Term::Literal(l)) if l.direction().is_none() => {
-                        Some(GroundTerm::Literal(l.clone()))
-                    }
-                    _ => return Err(Error::Encoding),
-                });
-            }
-            binding.push(Some(GroundTerm::Literal(oxrdf::Literal::from(n as i64))));
-            bindings.push(binding);
-        }
+        *cells = bindings(&core.rows, &self.inputs)?;
         // A presentation is untrusted. Recheck the actual widths before
         // preparing any expression, including branches that might be lazy.
         Budget::measure(pattern, base_iri.as_ref().map_or(0, |b| b.as_str().len()))
             .check(&mut ResourceReport::default())?;
-        let mut result = evaluate(&query, &["1.2".into()])?;
+        let mut result = Self::before_order(query)?;
         let mut output = self.empty();
         if result.rows.len() != core.rows.len()
             || !result
@@ -283,10 +358,7 @@ impl Tail {
         }
         let mut seen = vec![false; core.rows.len()];
         for mut row in result.rows.drain(..) {
-            let Some(Some(Term::Literal(at))) = row.pop() else {
-                return Err(Error::Encoding);
-            };
-            let index = at.value().parse::<usize>().map_err(|_| Error::Encoding)?;
+            let index = pop_index(&mut row)?;
             let used = seen.get_mut(index).ok_or(Error::Encoding)?;
             if std::mem::replace(used, true) || row.len() != output.variables.len() {
                 return Err(Error::Encoding);
@@ -298,4 +370,31 @@ impl Tail {
         }
         Ok(output)
     }
+}
+
+fn bindings(rows: &[Vec<Option<Term>>], inputs: &[usize]) -> Result<Vec<Vec<Option<GroundTerm>>>> {
+    let mut values = Vec::with_capacity(rows.len());
+    for (n, row) in rows.iter().enumerate() {
+        let mut binding = Vec::with_capacity(inputs.len() + 1);
+        for &i in inputs {
+            binding.push(match row.get(i).ok_or(Error::Encoding)? {
+                None => None,
+                Some(Term::NamedNode(t)) => Some(GroundTerm::NamedNode(t.clone())),
+                Some(Term::Literal(l)) if l.direction().is_none() => {
+                    Some(GroundTerm::Literal(l.clone()))
+                }
+                _ => return Err(Error::Encoding),
+            });
+        }
+        binding.push(Some(GroundTerm::Literal(oxrdf::Literal::from(n as i64))));
+        values.push(binding);
+    }
+    Ok(values)
+}
+
+fn pop_index(row: &mut Vec<Option<Term>>) -> Result<usize> {
+    let Some(Some(Term::Literal(at))) = row.pop() else {
+        return Err(Error::Encoding);
+    };
+    at.value().parse::<usize>().map_err(|_| Error::Encoding)
 }

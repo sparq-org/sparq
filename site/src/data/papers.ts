@@ -10,7 +10,8 @@
 // and must cite sq-qhy4; neither pilot is C-family. Numbers inside each paper are gated to
 // `environment: canonical` by papers/_lib/bench.typ + scripts/build-papers.mjs.
 
-import evidence from "@/generated/paper-evidence.json";
+// Playwright loads this file with Node, which wants the type written down.
+import evidence from "@/generated/paper-evidence.json" with { type: "json" };
 
 // The index cards use the same resolved values and headline rule as the papers.
 function headline(key: keyof typeof evidence.records) {

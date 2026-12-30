@@ -39,10 +39,11 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::auth::VerifiedToken;
+use crate::authz::system::InForce;
 use crate::authz::{AccessControl, AccessMode, Caller, Decision, Subscriber};
 use crate::ldp::handler::{request_origin, LdpState};
 use crate::notifications::activity::{AS2_CONTEXT, NOTIFICATIONS_CONTEXT};
-use crate::notifications::NotificationHub;
+use crate::notifications::{Notification, NotificationHub};
 use crate::store::Store;
 
 /// The WebSocketChannel2023 channel-type IRI (the spec's `type` value).
@@ -290,7 +291,7 @@ impl<S: Store> NotifyState<S> {
     /// chain ONLY — it never probes the topic resource — so the `403` is byte-identical whether the
     /// topic exists or not, and it adds no new existence oracle on the topic IRI.
     async fn deny_unless_may_read(&self, topic: &str, caller: &Caller<'_>) -> Option<Response> {
-        match self.read_access(topic, caller).await {
+        match self.read_access(topic, caller, None).await {
             ReadAccess::Allowed => None,
             ReadAccess::Denied => Some(topic_denied()),
             ReadAccess::Undecided => Some(match self.ldp.access_control() {
@@ -305,10 +306,20 @@ impl<S: Store> NotifyState<S> {
     }
 
     /// Whether `caller` may watch `topic` ([`NotifyState::deny_unless_may_read`]'s decision),
-    /// telling a decision that could not be made (a backend fault) apart from a denial.
-    async fn read_access(&self, topic: &str, caller: &Caller<'_>) -> ReadAccess {
+    /// telling a decision that could not be made (a backend fault) apart from a denial. Decided
+    /// by the rules stored now, or by `rules` where a notification carries its own.
+    async fn read_access(
+        &self,
+        topic: &str,
+        caller: &Caller<'_>,
+        rules: Option<Arc<InForce>>,
+    ) -> ReadAccess {
         let required = self.ldp.required_mode(topic, AccessMode::Read);
-        let allowed = match self.ldp.decide(topic, required, caller).await {
+        let decision = match rules {
+            Some(rules) => self.ldp.decide_by(&rules, required, caller).await,
+            None => self.ldp.decide(topic, required, caller).await,
+        };
+        let allowed = match decision {
             Ok(Decision::Allow(_)) => true,
             Ok(Decision::Forbidden | Decision::Unauthenticated) => false,
             // A backend fault resolving the ACL chain must never read as a grant.
@@ -698,13 +709,13 @@ enum Due {
     /// The access timer.
     Tick,
     /// A notification to send.
-    Event(Arc<str>),
+    Event(Notification),
     /// A backlog overflow, and how many notifications it skipped.
     Lag(u64),
 }
 
 /// No access check in progress, typed as one `start` would start.
-fn no_check<F>(_start: &impl Fn() -> F) -> Option<(F, Due)> {
+fn no_check<F>(_start: &impl Fn(Option<Arc<InForce>>) -> F) -> Option<(F, Due)> {
     None
 }
 
@@ -725,7 +736,9 @@ fn no_check<F>(_start: &impl Fn() -> F) -> Option<(F, Due)> {
 /// missed (each 1011): the receive token that opened it gates connecting only. What the
 /// subscriber learns follows its current access:
 /// - Every notification is checked (the WAC and ODRL gate) right before it is sent; one the
-///   subscriber may not read is dropped. A backlog overflow is checked the same way before it
+///   subscriber may not read is dropped. A Delete is checked against the rules in force when the
+///   resource went ([`NotificationHub::notify_deleted`]); one they left out gets the
+///   revocation close at the next point where it may read the topic, or on the timer. A backlog overflow is checked the same way before it
 ///   closes the socket (1011): while the subscriber may not read the topic, the overflow is
 ///   dropped as the events it stands for are.
 /// - The socket is closed for lost access (1008) only by the access timer ([`ACCESS_RECHECK`],
@@ -765,10 +778,10 @@ async fn stream_notifications<S: Store + 'static, W>(
     // Each check is given one timer period at most, and one that has not answered by then is
     // undecided: a store that never answers cannot hold the socket past the next tick.
     let caller = subscriber.caller(origin.as_deref());
-    let access = || {
+    let access = |rules| {
         Box::pin(tokio::time::timeout(
             every,
-            state.read_access(&topic, &caller),
+            state.read_access(&topic, &caller, rules),
         ))
     };
     // At most one check runs. A due tick drops an event/lag check and notes the gap,
@@ -776,6 +789,8 @@ async fn stream_notifications<S: Store + 'static, W>(
     let mut check = no_check(&access);
     // Whether a notification (or an overflow) was dropped since the socket opened.
     let mut missed = false;
+    // Whether the resource was deleted while its rules left the subscriber out.
+    let mut left_out = false;
     let mut preempted_lag = 0;
 
     loop {
@@ -793,7 +808,7 @@ async fn stream_notifications<S: Store + 'static, W>(
                     }
                     missed = true;
                 }
-                check = Some((access(), Due::Tick));
+                check = Some((access(None), Due::Tick));
             }
             decided = async {
                 match check.as_mut() {
@@ -806,6 +821,12 @@ async fn stream_notifications<S: Store + 'static, W>(
                 };
                 let decided = decided.unwrap_or(ReadAccess::Undecided);
                 match (due, decided) {
+                    // The rules inherited since may let it in; that it was left out ends the
+                    // socket as it would have with the rules still there.
+                    (Due::Tick | Due::Event(_), ReadAccess::Allowed) if left_out => {
+                        close(&mut socket, 1008, REVOKED, every).await;
+                        break;
+                    }
                     (Due::Tick, ReadAccess::Allowed) if missed => {
                         if preempted_lag > 0 {
                             state.count_lag_close(preempted_lag);
@@ -843,6 +864,9 @@ async fn stream_notifications<S: Store + 'static, W>(
                         close(&mut socket, 1011, OVERFLOW, every).await;
                         break;
                     }
+                    (Due::Event(delete), ReadAccess::Denied) if delete.rules.is_some() => {
+                        left_out = true;
+                    }
                     // Dropped, and noted: the next point where the subscriber may read the
                     // topic closes the socket for it to reconcile.
                     (Due::Event(_) | Due::Lag(_), ReadAccess::Denied | ReadAccess::Undecided) => {
@@ -863,14 +887,14 @@ async fn stream_notifications<S: Store + 'static, W>(
             // topic; dropped otherwise.
             received = rx.recv(), if check.is_none() => {
                 match received {
-                    Ok(body) => check = Some((access(), Due::Event(body))),
+                    Ok(body) => check = Some((access(body.rules.clone()), Due::Event(body))),
                     // The buffer overran for this slow client: frames were dropped. Tell the client
                     // to reconcile by closing — it should re-subscribe + re-read (missed-update
                     // safety) — once it is known that it may read what it missed.
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         #[cfg(test)]
                         state.lag_checks.fetch_add(1, Ordering::Relaxed);
-                        check = Some((access(), Due::Lag(skipped)));
+                        check = Some((access(None), Due::Lag(skipped)));
                     }
                     // The sender was dropped (the topic channel went away) — nothing more will arrive.
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -1847,11 +1871,175 @@ mod tests {
         s: &Arc<NotifyState<S>>,
         topic: &str,
     ) -> Socket {
-        let token = s.hub.mint_receive_token(BOB, topic).await;
+        open_for(s, topic, BOB).await
+    }
+
+    async fn open_for<S: crate::store::Store + 'static>(
+        s: &Arc<NotifyState<S>>,
+        topic: &str,
+        web_id: &str,
+    ) -> Socket {
+        let open = s.hub.subscriber_count(topic).await;
+        let token = s.hub.mint_receive_token(web_id, topic).await;
         let addr = serve_receive(s.clone()).await;
         let ws = connect(addr, topic, &token).await.expect("connects");
-        registered(s, topic, 1).await;
+        registered(s, topic, open + 1).await;
         ws
+    }
+
+    /// A Delete is told by the rules in force when the resource went, though they went with it:
+    /// to a subscriber who could read it only by its own rules, and not to one whom those rules
+    /// left out, though the rules inherited since would let it in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_is_told_by_the_rules_that_went_with_the_resource() {
+        const CAROL: &str = "https://carol.example/profile#me";
+        let within = std::time::Duration::from_secs(2);
+        for (path, trash) in [("/doc", false), ("/doc", true), ("/box/", false)] {
+            let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new())
+                .with_history(crate::store::history::HistoryConfig {
+                    trash,
+                    ..Default::default()
+                })
+                .unwrap();
+            let s = reader_state_over(store, BY_HAND).await;
+            let topic = format!("{BASE}{path}");
+            for iri in [format!("{BASE}/"), topic.clone()] {
+                let body = Bytes::new();
+                s.ldp.store.write(&iri, body, "text/turtle").await.unwrap();
+            }
+            // Bob reads by the inherited rules, until the resource gets rules of its own.
+            let mut bob = open_for_bob(&s, &topic).await;
+            let mut member = open_for_bob(&s, &format!("{BASE}/")).await;
+            let own = acl_with_reader(ALICE, Some(CAROL))
+                .replace(&format!("{BASE}/>"), &format!("{topic}>"));
+            s.ldp
+                .store
+                .write(&format!("{topic}.acl"), Bytes::from(own), "text/turtle")
+                .await
+                .unwrap();
+            let mut carol = open_for(&s, &topic, CAROL).await;
+
+            let gone = crate::ldp::handler::delete_handler(
+                State(s.ldp.clone()),
+                Extension(web_id_token(ALICE)),
+                path.parse().unwrap(),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(gone.status(), StatusCode::NO_CONTENT, "{path}");
+            let frame = next_frame(&mut carol, within).await;
+            let told = matches!(&frame, Some(Ok(t)) if t.contains("\"type\":\"Delete\""));
+            assert!(told, "{path} trash={trash}: {frame:?}");
+            assert_eq!(next_frame(&mut bob, QUIET).await, None, "{path}");
+            // The container's subscribers are told by the container's rules, which let Bob read.
+            let frame = next_frame(&mut member, within).await;
+            let told = matches!(&frame, Some(Ok(t)) if t.contains("\"type\":\"Remove\""));
+            assert!(told, "{path} trash={trash}: {frame:?}");
+            // The timer closes both: the inherited rules leave Carol out, and Bob is not told
+            // that anything happened while he could not read.
+            for ws in [&mut bob, &mut carol] {
+                // Each tick goes to one of the three open sockets.
+                let mut frame = None;
+                for _ in 0..40 {
+                    s.tick_now();
+                    frame = next_frame(ws, within / 40).await;
+                    if frame.is_some() {
+                        break;
+                    }
+                }
+                assert_eq!(frame, Some(Err((1008, REVOKED.to_string()))), "{path}");
+            }
+        }
+    }
+
+    /// The same under ACP: Carol read the document by its own ACR alone, which kept Bob out.
+    #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_is_told_by_the_acr_that_went_with_the_resource() {
+        const CAROL: &str = "https://carol.example/profile#me";
+        let within = std::time::Duration::from_secs(2);
+        let acr = |who: &str, modes: &str, bob: &str| {
+            format!(
+                "@prefix acp: <http://www.w3.org/ns/solid/acp#>.\n\
+                 @prefix acl: <http://www.w3.org/ns/auth/acl#>.\n\
+                 <> acp:accessControl <#c>, <#b>; acp:memberAccessControl <#c>, <#b>.\n\
+                 <#c> acp:apply [ acp:allow {modes}; acp:anyOf [ acp:agent <{who}> ] ].\n\
+                 <#b> acp:apply [ acp:{bob} acl:Read; acp:anyOf [ acp:agent <{BOB}> ] ]."
+            )
+        };
+        let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
+        let topic = format!("{BASE}/doc");
+        let all = "acl:Read, acl:Write, acl:Control";
+        for (iri, body) in [
+            (format!("{BASE}/"), String::new()),
+            (format!("{BASE}/.acr"), acr(ALICE, all, "allow")),
+            (topic.clone(), String::new()),
+        ] {
+            let body = Bytes::from(body);
+            store.write(&iri, body, "text/turtle").await.unwrap();
+        }
+        let mut ldp = LdpState::new(store, BASE);
+        ldp.set_access_control(AccessControl::from_setting("acp", 8, 300).unwrap());
+        let s = Arc::new(NotifyState::new(Arc::new(ldp)).rechecking_every(BY_HAND));
+        let mut bob = open_for_bob(&s, &topic).await;
+        let own = Bytes::from(acr(CAROL, "acl:Read", "deny"));
+        let iri = format!("{topic}.acr");
+        s.ldp.store.write(&iri, own, "text/turtle").await.unwrap();
+        let mut carol = open_for(&s, &topic, CAROL).await;
+
+        let gone = crate::ldp::handler::delete_handler(
+            State(s.ldp.clone()),
+            Extension(web_id_token(ALICE)),
+            "/doc".parse().unwrap(),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(gone.status(), StatusCode::NO_CONTENT);
+        let frame = next_frame(&mut carol, within).await;
+        let told = matches!(&frame, Some(Ok(t)) if t.contains("\"type\":\"Delete\""));
+        assert!(told, "{frame:?}");
+        assert_eq!(next_frame(&mut bob, QUIET).await, None);
+    }
+
+    /// The Delete of an access-control document is told to who had Control by its last rules, not to
+    /// who only had Read, and its `Debug` text names nobody those rules name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deleted_acl_is_told_to_who_had_control() {
+        const CAROL: &str = "https://carol.example/profile#me";
+        let within = std::time::Duration::from_secs(2);
+        let s = state_with_reader(BY_HAND).await;
+        let (doc, topic) = (format!("{BASE}/doc"), format!("{BASE}/doc.acl"));
+        let store = |iri: String, body: String| {
+            let s = s.clone();
+            async move { s.ldp.store.write(&iri, Bytes::from(body), "text/turtle").await.unwrap() }
+        };
+        let rules = |owner, reader| {
+            acl_with_reader(owner, reader).replace(&format!("{BASE}/>"), &format!("{doc}>"))
+        };
+        store(doc.clone(), String::new()).await;
+        store(topic.clone(), rules(CAROL, None)).await;
+        let mut carol = open_for(&s, &topic, CAROL).await;
+        store(topic.clone(), rules(ALICE, Some(CAROL))).await;
+        let mut alice = open_for(&s, &topic, ALICE).await;
+        let mut raw = s.hub.subscribe(&topic).await;
+
+        let gone = crate::ldp::handler::delete_handler(
+            State(s.ldp.clone()),
+            Extension(web_id_token(ALICE)),
+            "/doc.acl".parse().unwrap(),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(gone.status(), StatusCode::NO_CONTENT);
+        let frame = next_frame(&mut alice, within).await;
+        let told = matches!(&frame, Some(Ok(t)) if t.contains("\"type\":\"Delete\""));
+        assert!(told, "{frame:?}");
+        assert_eq!(next_frame(&mut carol, QUIET).await, None);
+        let printed = format!("{:?}", raw.recv().await.unwrap());
+        assert!(printed.contains("doc.acl") && !printed.contains("example/profile"), "{printed}");
     }
 
     /// An access check the timer cannot make is no denial: the socket is closed `1011`, not

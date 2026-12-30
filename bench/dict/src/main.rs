@@ -14,7 +14,7 @@
 //! path `sparq-cli ingest` uses), reads its footprint from the public
 //! `Dict::heap_bytes()` / `Dict::len()` (the same `B/term` the CLI load summary
 //! prints), and adds a per-term-class composition + IRI prefix/suffix split so each
-//! lever can be sized against the measured arena (not a quoted ratio).
+//! lever can be sized against the measured dictionary (not a quoted ratio).
 //!
 //! Subcommands (the angle-bracket placeholders are literal CLI args):
 //!
@@ -25,8 +25,8 @@
 //!                            most prefix-rich class — long purl.uniprot.org IRIs).
 //!                            Fixed-seed SplitMix64, so byte-for-byte reproducible.
 //! bench <file.nt>            load via the production parallel ingest path, then
-//!                            report a markdown table: bytes/term (arena +
-//!                            blob/browser mode), per-class composition, the IRI
+//!                            report a markdown table: bytes/term,
+//!                            per-class composition, the IRI
 //!                            prefix/suffix split that gates A1, and dict-build
 //!                            throughput (terms/s, MB/s over the input bytes).
 //! selftest                   tiny in-process invariant checks (CI-runnable; no
@@ -292,7 +292,7 @@ impl Composition {
 }
 
 /// Loads `path` via the production parallel ingest path and prints the dictionary
-/// baseline: bytes/term (arena + blob/browser mode), per-class composition, the IRI
+/// baseline: bytes/term, per-class composition, the IRI
 /// prefix/suffix split (which gates A1 prefix factoring), and dict-build throughput.
 fn bench(path: &str) {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
@@ -321,16 +321,8 @@ fn bench(path: &str) {
         .expect("dataset must load");
     let terms = g.dict().len();
     let triples = g.len();
-    let arena_bytes = g.dict().heap_bytes();
-
-    // Blob / browser storage mode: `into_blob` drops the per-`Stored` slot + per-term
-    // `Box<str>` for a single concatenated record blob + u32 offsets — the memory-bound
-    // (WASM) dictionary. Measuring both modes here gives the two bytes/term numbers the
-    // ARCHITECTURE.md storage modes care about.
+    let dict_bytes = g.dict().heap_bytes();
     let comp = Composition::of(&g);
-    let blob = g.into_dict().into_blob();
-    let blob_bytes = blob.heap_bytes();
-    assert_eq!(blob.len(), terms, "into_blob must preserve term count");
 
     let raw_utf8 = comp.raw_utf8();
     let avg_prefix = comp.iri_prefix_bytes as f64 / comp.iris.max(1) as f64;
@@ -349,17 +341,16 @@ fn bench(path: &str) {
     println!("`bytes/term = Dict::heap_bytes() / Dict::len()` — the same figure the CLI load");
     println!("summary prints. `naive whole-string/term` is the un-deduplicated UTF-8 of every");
     println!("term's components (IRI prefix+suffix, literal value+datatype-IRI+lang): the");
-    println!("denominator prior-art %-claims are quoted against. sparq's arena is ALREADY below");
+    println!("denominator prior-art %-claims are quoted against. sparq's dictionary is ALREADY below");
     println!("it (IRI namespaces + datatype IRIs are stored ONCE in side tables, not per term),");
     println!(
         "so `vs naive` < 100% reflects the single-storage + prefix-factoring already shipped."
     );
     println!();
-    println!("| storage mode | dict heap | bytes/term | naive whole-string/term | vs naive |");
+    println!("| storage | dict heap | bytes/term | naive whole-string/term | vs naive |");
     println!("|---|---|---|---|---|");
     let raw_per = raw_utf8 as f64 / terms.max(1) as f64;
-    row_bytes("arena (native, current)", arena_bytes, terms, raw_per);
-    row_bytes("blob (browser / compacted)", blob_bytes, terms, raw_per);
+    row_bytes("packed terms", dict_bytes, terms, raw_per);
     println!();
     println!(
         "### composition (per-class counts + naive UTF-8 bytes — size each lever against THIS)"
@@ -441,8 +432,8 @@ fn row_class(class: &str, count: usize, terms: usize, raw_bytes: usize) {
 // ---------------------------------------------------------------------------
 
 /// In-process sanity checks so CI can run `cargo run -- selftest` without a dataset
-/// and catch a harness regression (e.g. a composition miscount, or `into_blob`
-/// dropping terms). NOT a performance claim — purely structural.
+/// and catch a harness regression (e.g. a composition miscount, or a footprint
+/// omitting terms). NOT a performance claim — purely structural.
 fn selftest() {
     let nt = concat!(
         "<http://www.wikidata.org/entity/Q1> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q5> .\n",
@@ -488,16 +479,11 @@ fn selftest() {
         g.dict().len()
     );
 
-    // into_blob preserves the term count + footprint accounting stays positive.
+    // The accounting covers at least one slot per term.
     let terms = g.dict().len();
-    let arena = g.dict().heap_bytes();
-    let blob = g.into_dict().into_blob();
-    assert_eq!(blob.len(), terms, "into_blob preserves term count");
-    assert!(
-        blob.heap_bytes() > 0 && arena > 0,
-        "both footprints positive"
-    );
+    let heap = g.dict().heap_bytes();
+    assert!(heap > 16 * terms, "footprint {heap} B for {terms} terms");
 
-    println!("selftest OK: {} terms, {} IRIs, {} literals ({} lang), {} blanks, raw UTF-8 {} B; arena {} B, blob {} B",
-        terms, comp.iris, comp.literals, comp.lang_literals, comp.blanks, comp.raw_utf8(), arena, blob.heap_bytes());
+    println!("selftest OK: {} terms, {} IRIs, {} literals ({} lang), {} blanks, raw UTF-8 {} B; dictionary {} B",
+        terms, comp.iris, comp.literals, comp.lang_literals, comp.blanks, comp.raw_utf8(), heap);
 }

@@ -172,9 +172,13 @@ cells on the loopback tier; the shaped LAN/WAN multiplier awaits the privileged/
   `DistributedRandomness` / `RandomnessModel`, current dealer reports
   `TrustedDealerSim`, `deployable() == false`). The PRSS generator has landed behind the seam
   (`prss.rs`, semi-honest, simulated seed setup, also `deployable() == false`), and so has a source
-  for any `n` without a setup (`coin_toss.rs`): checked sharing of a holder's own input with abort,
-  joint masks, and an unauthenticated distributed `r ≠ 0` test. It runs in one process and is also
-  `deployable() == false`. An authenticated `r ≠ 0` test is still OPEN.
+  without setup up to `MAX_VSS_PARTIES` (`coin_toss.rs`). It shares each holder's own inputs,
+  draws joint masks and makes an unauthenticated distributed `r ≠ 0` test. Checked sharing
+  takes two rounds for owner commitments and private rows, then receiver verdicts. For one
+  to `t` complaints a third round checks the published rows and salts. A receiver withholding
+  its verdict stops the run and is named. Secrecy and consistency also rely on SHA-256 as
+  a random oracle for hiding and binding. This is an in-process simulation with
+  `deployable() == false`.
 
 ### 1.3 The two-regime split (load-bearing; from architecture convention #4)
 
@@ -477,10 +481,10 @@ this lift is now realisable rather than hypothetical. **[RECONCILED 2026-12-24]*
 machinery is built for the comparison and the threshold disclosure, in the trusted-dealer model
 (`shamir::MacSession`, `auth_compare.rs`, `auth_disclose.rs`), and for the equality join
 (`auth_join.rs`). `joint_mac.rs` runs all of them without a dealer, in one process. The registry
-wiring remains (`sq-km34.*`). The IT-MAC route built here adds
-five rounds per check (one check for each fixed number of join pairs) and is not close to free in
-bytes: see `mpc-malicious-security-design.md` §5 and the
-`experimental-tamper-evident` cells of `bench::run_matrix`. The cost is in the
+wiring remains (`sq-km34.*`). The checked join in `bench::run_matrix` takes seven batched
+rounds per nonempty chunk of at most `MAX_PENDING_OPERANDS / 2` pairs. These cover one
+reduction, five rounds for the MAC check and one opening round. See
+`mpc-malicious-security-design.md` §5 for the byte model. The cost is in the
 checked-open machinery (BUILT for degree-`t`/`2t`-with-redundancy) plus an IT-MAC for the one
 no-redundancy cell. At **dishonest majority** there is NO free lunch: every malicious cell
 pays the SPDZ preprocessing tax (Beaver triples + MACs), and — critically — **no published
@@ -697,7 +701,8 @@ LANDED on `main`** — see the per-item ✅ DONE notes.
    PRSS-vs-coin-toss decision, dealer-less VSS, the `r = 0` threat; current dealer labelled
    `RandomnessModel::TrustedDealerSim`). The PRSS generator is built behind the
    `DistributedRandomness` trait (`prss.rs`, semi-honest, simulated seed setup), and so are mask
-   generation by coin toss, dealer-less VSS with abort and an unauthenticated `r ≠ 0` test
+   generation by coin toss, dealer-less VSS with salted commitments and checked answers to
+   complaints (§1.2), and an unauthenticated `r ≠ 0` test
    (`coin_toss.rs`, in one process). `joint_mac.rs` adds MACs to these masks and argues why no
    party can steer one to zero. A wire format and a deployment gate are OPEN.
 7. **Network transport + round/byte instrumentation (tier-1 modelled, tier-2/3 real).** Make

@@ -268,7 +268,7 @@ pub(crate) fn load_dataset(
     let mut graph = build(default);
     graph.named = named
         .into_iter()
-        .map(|(name, triples)| -> (Term, Graph) { (dict.term(name), build(triples)) })
+        .map(|(name, triples)| (dict.term(name), build(triples).into()))
         .collect();
     graph.named_changed();
     Ok(graph)

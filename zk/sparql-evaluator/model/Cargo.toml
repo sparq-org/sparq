@@ -25,14 +25,14 @@ sparq-zkrdf = { path = "../../../crates/sparq-zkrdf", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sparq-engine = { path = "../../../crates/sparq-engine", default-features = false, features = ["regex", "digest"], optional = true }
+sparq-engine = { path = "../../../crates/sparq-engine", default-features = false, features = ["regex", "digest", "canonical-answers"], optional = true }
 sparq-core = { path = "../../../crates/sparq-core", default-features = false, optional = true }
 sparq-canon = { path = "../../../crates/sparq-canon", default-features = false, optional = true }
 spargebra = { version = "=0.4.6", features = ["sparql-12", "sep-0006", "sparq-deterministic-paths"], optional = true }
 oxrdf = { version = "0.3", features = ["rdf-12"], optional = true }
 oxttl = { version = "0.2", features = ["rdf-12"], optional = true }
 ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc"], optional = true }
-p256 = { version = "0.13", default-features = false, features = ["ecdsa"], optional = true }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["alloc"], optional = true }
 
 # Explicit native corpus adapter; no proof or default-feature claim.

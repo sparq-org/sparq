@@ -164,7 +164,7 @@ impl World {
 // ----- broker --------------------------------------------------------------
 
 pub type SharedBroker = Arc<Mutex<Broker>>;
-type Link = MemoryTransport<fn() -> u64>;
+pub type Link = MemoryTransport<fn() -> u64>;
 
 pub fn broker() -> SharedBroker {
     Arc::new(Mutex::new(Broker::new(BrokerConfig::default()).unwrap()))

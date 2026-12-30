@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import subprocess
 import sys
 import tempfile
@@ -72,14 +71,13 @@ class Repository(unittest.TestCase):
         self.repo = Path(scratch.name).resolve()
         self.git("init", "--quiet", "-b", "main")
         members = ["engine", "web", "extra", "builder", "dev", "sparq-py", "server"]
-        paths = ["crates/" + name for name in members]
         data = {
-            "Cargo.toml": f"""[workspace]
-members = {json.dumps(paths)}
+            "Cargo.toml": """[workspace]
+members = ["crates/*"]
 [workspace.package]
 version = "0.4.8" # preserve this 0.4.8 comment
 [workspace.dependencies]
-codec = {{ path = "vendor/codec", package = "codec-real" }}
+codec = { path = "vendor/codec", package = "codec-real" }
 [profile.release]
 lto = true
 [profile.release-wasm]

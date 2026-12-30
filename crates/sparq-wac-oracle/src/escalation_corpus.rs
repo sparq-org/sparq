@@ -493,10 +493,10 @@ mod tests {
 // ─── DOMAIN-COVERAGE SELF-CHECK (sq-og8u8 anti-vacuity, research §5.1) ────────────────
 //
 // A `#[cfg(kani)]` proof pinning that the corpus genuinely contains a surviving
-// escalation. The exact-image asserts over the static `CORPUS` use no symbolic loop that
-// could itself be pruned; the `kani::cover!` proves a symbolic index REACHES a genuine
-// escalation under the bound, so a future re-scope that empties the interesting inputs
-// (the sq-sqtk2.1 failure mode) goes RED instead of passing vacuously.
+// escalation. Every assertion reads the static `CORPUS`: nothing is symbolic, so no
+// `assume` or bound can prune an entry, and a re-scope that empties the interesting
+// inputs (the sq-sqtk2.1 failure mode) fails the final `assert!(found)`. There is no
+// `kani::cover!` here: an unsatisfied cover is only reported and never fails the proof.
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -566,14 +566,6 @@ mod kani_proofs {
         assert!(
             found,
             "the corpus MUST contain >=1 genuine escalation attempt (else it is vacuous)"
-        );
-
-        // Witness survival: a symbolic index reaches a genuine escalation under `unwind`.
-        let idx: usize = kani::any();
-        kani::assume(idx < CORPUS.len());
-        kani::cover!(
-            CORPUS[idx].raw_evades_naive_check,
-            "a genuine escalation index is reachable under the harness bound"
         );
     }
 }

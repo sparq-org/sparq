@@ -16,17 +16,17 @@
 # and update the other; the divergence is what sq-ncvq.10 exists to prevent.
 #
 # RULE (G3): when a PR introduces a NEW bench suite — either
-#   (T1) a NEW `[[benchmark]]` id in bench/benchmarks.toml (an id present at HEAD
+#   (T1) a NEW `[[benchmark]]` id in bench/benchmarks.d/ (an id present at HEAD
 #        but not at the base ref), OR
 #   (T2) a NEW `bench/<suite>/` directory (a file added under a suite dir that did
 #        not exist at the base ref),
 # then that suite must be
-#   (a) REGISTERED in bench/benchmarks.toml — a `[[benchmark]]` entry whose `id`
+#   (a) REGISTERED in bench/benchmarks.d/ — a `[[benchmark]]` entry whose `id`
 #       (T1, registered by construction) or whose `source`/`invoke`/`dataset`
 #       references `bench/<suite>/` (T2); AND
 #   (b) for a CAPABILITY suite, either PROMOTED on the dashboard — its id or family
 #       token appears in the FEATURED_SUITES block of bench/dashboard/dashboard.js —
-#       OR explicitly flagged `featured = false` in its bench/benchmarks.toml entry
+#       OR explicitly flagged `featured = false` in its bench/benchmarks.d/ entry
 #       (the design's documented escape hatch).
 #
 # ESCAPE HATCH (design §2.1): `featured = false` on the benchmark's TOML entry
@@ -45,9 +45,9 @@
 # false positive is a nag, not a block, until tuned. Run with --advisory for the
 # soft-launch (always exit 0, report only).
 #
-# DIFF SOURCE (CI): the PR's changed/added files + the base-ref toml content
+# DIFF SOURCE (CI): the PR's changed/added files + the ids registered at the base ref
 #   git diff --name-status origin/<base>...HEAD     (added bench/<suite>/ dirs)
-#   git show origin/<base>:bench/benchmarks.toml     (base ids, to diff vs HEAD)
+#   bench_registry.suite_ids_at(origin/<base>)      (base ids, to diff vs HEAD)
 # In tests / --dry-run every git/disk fact is injected via fixtures + overrides,
 # so the evaluate() core is fully hermetic (no live git, no network). stdlib-only.
 #
@@ -55,8 +55,8 @@
 #   check-new-bench-registered.py                     # CI: diff vs origin/<base>
 #   check-new-bench-registered.py --base main         # override base ref
 #   check-new-bench-registered.py --advisory          # soft-launch (never exit 1)
-#   check-new-bench-registered.py --dry-run --changed-files f.txt --base-toml b.toml
-#       # hermetic: added files from f.txt, base registry from b.toml
+#   check-new-bench-registered.py --dry-run --changed-files f.txt --base-ids ids.txt
+#       # hermetic: added files from f.txt, base ids from ids.txt
 
 from __future__ import annotations
 
@@ -69,16 +69,18 @@ import tomllib
 from pathlib import Path
 
 if __spec__ and __spec__.parent:
-    from .lib.bench_registry import package_info, registered_crates
+    from .lib.bench_registry import (
+        REGISTRY, RegistryError, load_registry, package_info, registered_crates, suite_ids_at)
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
-        from lib.bench_registry import package_info, registered_crates
+        from lib.bench_registry import (
+            REGISTRY, RegistryError, load_registry, package_info, registered_crates, suite_ids_at)
     finally:
         sys.path.pop(0)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-BENCH_REGISTRY = REPO_ROOT / "bench" / "benchmarks.toml"
+BENCH_REGISTRY = REPO_ROOT / REGISTRY
 DASHBOARD_JS = REPO_ROOT / "bench" / "dashboard" / "dashboard.js"
 
 # A line in a status-prefixed diff: "A\tpath", "M\tpath", "R100\told\tnew", etc.
@@ -169,21 +171,6 @@ def git_diff(base: str) -> tuple[list[str], list[str]]:
     return parse_status_lines(out.splitlines())
 
 
-def git_base_toml(base: str) -> str:
-    """The base ref's bench/benchmarks.toml content ('' if it did not exist)."""
-    ref = _normalize_base(base)
-    try:
-        return subprocess.run(
-            ["git", "show", f"{ref}:bench/benchmarks.toml"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-    except subprocess.CalledProcessError:  # pragma: no cover - CI-only path
-        return ""  # file absent at base => every HEAD id is new
-
-
 def git_base_bench_suites(base: str) -> set[str]:
     """The set of `bench/<suite>/` dirs that already existed at the base ref.
 
@@ -210,7 +197,7 @@ def git_base_bench_suites(base: str) -> set[str]:
 
 
 # --------------------------------------------------------------------------- #
-# Registry (benchmarks.toml) introspection.
+# Registry introspection.
 # --------------------------------------------------------------------------- #
 def _read(path: Path) -> str:
     try:
@@ -219,7 +206,7 @@ def _read(path: Path) -> str:
         return ""
 
 
-def crate_coverage(root: Path, registry: str) -> list[str]:
+def crate_coverage(root: Path, registry: dict) -> list[str]:
     """Check explicit ownership in both directions, independent of the diff."""
     workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
     paths = {p for pattern in workspace["members"] for p in root.glob(pattern)}
@@ -233,50 +220,35 @@ def crate_coverage(root: Path, registry: str) -> list[str]:
     return errors
 
 
-def registry_ids(text: str) -> list[str]:
-    """Every benchmark `id` declared in the registry text, in file order."""
-    return re.findall(r'^\s*id\s*=\s*"([^"]+)"', text, re.MULTILINE)
+def registry_blocks(registry: dict) -> list[dict[str, object]]:
+    """For each registered suite the fields we care about: its id, the joined text of
+    source/invoke/dataset/records_to (for dir↔entry mapping) and whether
+    `featured = false` is set.
 
-
-def registry_blocks(text: str) -> list[dict[str, object]]:
-    """Split the registry into per-`[[benchmark]]` blocks, returning for each a
-    dict of the fields we care about: id, the joined text of source/invoke/
-    dataset/records_to (for dir↔entry mapping) and whether `featured = false` is
-    set.
-
-    Keys: {'id': str, 'refs': str, 'featured_false': bool}. Robust to the
-    registry's aligned-`=` formatting and multi-line string values (it slices on
-    the `[[benchmark]]` header, not on field boundaries)."""
-    blocks: list[dict[str, object]] = []
-    # Split on the table-array header; the first chunk is the file preamble.
-    parts = re.split(r"(?m)^\s*\[\[benchmark\]\]\s*$", text)
-    for chunk in parts[1:]:
-        idm = re.search(r'^\s*id\s*=\s*"([^"]+)"', chunk, re.MULTILINE)
-        bid = idm.group(1) if idm else ""
-        # Collect every value text we use to map a bench/<suite>/ dir → entry.
-        refs = " ".join(
-            re.findall(
-                r"^\s*(?:source|invoke|dataset|records_to)\s*=\s*(.*)$",
-                chunk,
-                re.MULTILINE,
-            )
-        )
-        featured_false = (
-            re.search(r"^\s*featured\s*=\s*false\b", chunk, re.MULTILINE) is not None
-        )
-        blocks.append({"id": bid, "refs": refs, "featured_false": featured_false})
-    return blocks
+    Keys: {'id': str, 'refs': str, 'featured_false': bool}."""
+    return [
+        {
+            "id": suite["id"],
+            "refs": " ".join(
+                str(value)
+                for field, value in suite.items()
+                if field in ("source", "invoke", "dataset", "records_to")
+            ),
+            "featured_false": suite.get("featured") is False,
+        }
+        for suite in registry["benchmark"]
+    ]
 
 
 def block_for_suite(
     blocks: list[dict[str, object]], suite: str
 ) -> dict[str, object] | None:
-    """The first registry block whose refs reference `bench/<suite>/`, or None."""
+    """The registry block whose refs reference `bench/<suite>/`, or None. Several can:
+    one named after the directory comes before a suite that only reads from it."""
     needle = re.compile(rf"\bbench/{re.escape(suite)}/")
-    for b in blocks:
-        if needle.search(str(b["refs"])):
-            return b
-    return None
+    hits = [b for b in blocks if needle.search(str(b["refs"]))]
+    named = [b for b in hits if f"{b['id']}-".startswith(f"{suite}-")]
+    return next(iter(named or hits), None)
 
 
 def suite_for_block(block: dict[str, object]) -> str | None:
@@ -333,7 +305,8 @@ def suite_family(suite: str) -> str:
 
 def added_bench_suites(added: list[str], base_suites: set[str]) -> list[str]:
     """Suite dirs introduced by the diff: a file added under `bench/<suite>/`
-    whose `<suite>` dir did not exist at the base ref. Stable, de-duplicated."""
+    whose `<suite>` dir did not exist at the base ref. Stable, de-duplicated.
+    The registry's own directory is not a suite."""
     out: list[str] = []
     seen: set[str] = set()
     for p in added:
@@ -341,17 +314,16 @@ def added_bench_suites(added: list[str], base_suites: set[str]) -> list[str]:
         if not m:
             continue
         suite = m.group(1)
-        if suite in base_suites or suite in seen:
+        if suite in base_suites or suite in seen or f"bench/{suite}" == REGISTRY:
             continue
         seen.add(suite)
         out.append(suite)
     return out
 
 
-def new_registry_ids(head_toml: str, base_toml: str) -> list[str]:
+def new_registry_ids(registry: dict, base_ids: set[str]) -> list[str]:
     """Benchmark ids present at HEAD but not at the base ref (newly registered)."""
-    base = set(registry_ids(base_toml))
-    return [i for i in registry_ids(head_toml) if i not in base]
+    return [s["id"] for s in registry["benchmark"] if s["id"] not in base_ids]
 
 
 # --------------------------------------------------------------------------- #
@@ -360,20 +332,20 @@ def new_registry_ids(head_toml: str, base_toml: str) -> list[str]:
 def evaluate(
     added: list[str],
     *,
-    head_toml: str,
-    base_toml: str,
+    registry: dict,
+    base_ids: set[str],
     featured_text: str,
     base_suites: set[str] | None = None,
 ) -> list[tuple[str, list[str]]]:
     """Return [(suite-or-id, [missing-reasons])] for every new bench suite that
     violates G3. An empty list means the gate PASSES.
 
-    `added` is the diff's added-file list; `head_toml`/`base_toml` are the
-    registry at HEAD/base; `featured_text` is the lowercased FEATURED_SUITES
-    body; `base_suites` is the set of suite dirs that already existed at base
+    `added` is the diff's added-file list; `registry` is the loaded registry
+    at HEAD; `base_ids` are the ids at base; `featured_text` is the lowercased
+    FEATURED_SUITES body; `base_suites` is the set of suite dirs that already existed at base
     (so a file added to a pre-existing suite is not a 'new suite')."""
     base_suites = base_suites if base_suites is not None else set()
-    head_blocks = registry_blocks(head_toml)
+    head_blocks = registry_blocks(registry)
     violations: list[tuple[str, list[str]]] = []
 
     # De-dup so a suite reached via BOTH a new dir and a new id is reported once.
@@ -392,7 +364,7 @@ def evaluate(
         missing: list[str] = []
         if not registered:
             missing.append(
-                f"a registered [[benchmark]] entry in bench/benchmarks.toml whose "
+                f"a registered [[benchmark]] entry in bench/benchmarks.d/ whose "
                 f"source/invoke/dataset references bench/{label}/"
             )
         # Dashboard requirement only for capability suites.
@@ -403,7 +375,7 @@ def evaluate(
                 missing.append(
                     f"a FEATURED_SUITES row in bench/dashboard/dashboard.js for the "
                     f"`{family}` suite — OR `featured = false` in its "
-                    f"bench/benchmarks.toml entry if it is intentionally unfeatured"
+                    f"bench/benchmarks.d/ entry if it is intentionally unfeatured"
                 )
         if missing:
             violations.append((label, missing))
@@ -416,7 +388,7 @@ def evaluate(
     # (T1) New benchmark ids. A new id is registered by construction; we only
     # check the dashboard requirement. Key the report on the suite dir the id
     # references (so it de-dups against a T2 hit) when resolvable, else the id.
-    for bid in new_registry_ids(head_toml, base_toml):
+    for bid in new_registry_ids(registry, base_ids):
         block = block_for_id(head_blocks, bid)
         suite = suite_for_block(block) if block else None
         label = suite or bid
@@ -443,8 +415,8 @@ def main(argv: list[str] | None = None) -> int:
         help="hermetic input: a file of diff lines (status-prefixed or bare paths).",
     )
     ap.add_argument(
-        "--base-toml",
-        help="hermetic input: the base ref's bench/benchmarks.toml content.",
+        "--base-ids",
+        help="hermetic input: a file with the suite ids of the base ref, one per line.",
     )
     ap.add_argument(
         "--dry-run",
@@ -469,22 +441,27 @@ def main(argv: list[str] | None = None) -> int:
         _, added = git_diff(args.base)
         base_suites = git_base_bench_suites(args.base)
 
-    head_toml = _read(BENCH_REGISTRY)
-    if args.base_toml is not None:
-        base_toml = Path(args.base_toml).read_text(encoding="utf-8")
+    try:
+        registry = load_registry(BENCH_REGISTRY)
+    except RegistryError as exc:
+        print(f"G3 new-bench->registry+dashboard: FAIL — {REGISTRY}/ breaks its rules")
+        print(exc)
+        return 0 if args.advisory or args.dry_run else 1
+    if args.base_ids is not None:
+        base_ids = set(Path(args.base_ids).read_text(encoding="utf-8").split())
     else:
-        base_toml = git_base_toml(args.base)
+        base_ids = suite_ids_at(_normalize_base(args.base), REPO_ROOT)
     featured_text = dashboard_featured_text(_read(DASHBOARD_JS))
 
     violations = evaluate(
         added,
-        head_toml=head_toml,
-        base_toml=base_toml,
+        registry=registry,
+        base_ids=base_ids,
         featured_text=featured_text,
         base_suites=base_suites,
     )
 
-    coverage_errors = crate_coverage(REPO_ROOT, head_toml)
+    coverage_errors = crate_coverage(REPO_ROOT, registry)
     if not violations and not coverage_errors:
         print(
             "G3 new-bench->registry+dashboard: PASS — suites registered and published crates covered."
@@ -493,14 +470,14 @@ def main(argv: list[str] | None = None) -> int:
 
     print("G3 new-bench->registry+dashboard: FAIL")
     for error in coverage_errors:
-        print(f"  bench/benchmarks.toml: {error}")
+        print(f"  {REGISTRY}: {error}")
     for label, missing in violations:
         print(f"\n  new bench suite `{label}` is missing:")
         for m in missing:
             print(f"    - {m}")
     if violations:
         print(
-            "\nA new bench suite must be REGISTERED in bench/benchmarks.toml and "
+            "\nA new bench suite must be REGISTERED in bench/benchmarks.d/ and "
             "(if a capability suite) either added to FEATURED_SUITES in "
             "bench/dashboard/dashboard.js OR flagged `featured = false` in its toml "
             "entry (research/maintenance-flow-on-automation-design.md §2.1, gate G3)."

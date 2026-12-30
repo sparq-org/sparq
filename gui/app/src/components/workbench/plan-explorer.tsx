@@ -19,6 +19,7 @@
 // because it has no genuine mid-flight cancellation point.
 
 import * as React from "react";
+import dynamic from "next/dynamic";
 import { Activity, Network, OctagonX, Telescope } from "lucide-react";
 import {
   type PlanNode,
@@ -59,7 +60,34 @@ type PlanState =
   | { kind: "text"; plan: string; analyzed: boolean; source: PlanSource }
   | { kind: "error"; message: string };
 
+const FederatedPlanPanel = dynamic(() =>
+  import("./federated-plan").then((m) => m.FederatedPlanPanel),
+);
+
 export function PlanExplorer() {
+  const [federated, setFederated] = React.useState(false);
+  const [opened, setOpened] = React.useState(false);
+  return (
+    <div className="flex h-full flex-col" data-tool-panel="plan">
+      <div className="flex flex-wrap gap-2 border-b p-2">
+        <Button size="sm" variant={federated ? "outline" : "default"}
+          aria-pressed={!federated} onClick={() => setFederated(false)}>Query plan</Button>
+        <Button size="sm" variant={federated ? "default" : "outline"}
+          aria-pressed={federated} onClick={() => { setOpened(true); setFederated(true); }}>
+          Federated plan
+        </Button>
+      </div>
+      <div className="min-h-0 flex-1" hidden={federated}>
+        <QueryPlan active={!federated} />
+      </div>
+      {opened && (
+        <div className="min-h-0 flex-1" hidden={!federated}><FederatedPlanPanel /></div>
+      )}
+    </div>
+  );
+}
+
+function QueryPlan({ active }: { active: boolean }) {
   const { run, status } = useEngine();
   const [sparql, setSparql] = React.useState(DEFAULT_QUERY);
   const [state, setState] = React.useState<PlanState>({ kind: "idle" });
@@ -158,8 +186,10 @@ export function PlanExplorer() {
     [runLocal],
   );
 
+  // Keep the draft and plan, but stop the endpoint monitor in the offline panel.
+  if (!active) return null;
   return (
-    <div className="flex h-full flex-col" data-tool-panel="plan">
+    <div className="flex h-full flex-col">
       {/* Editor + source actions */}
       <div className="flex min-h-0 flex-[2] flex-col border-b border-border">
         <WorkbenchSparqlEditor

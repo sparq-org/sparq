@@ -27,9 +27,11 @@
 //! push parsing on the zero-dependency generated term model) stay public in
 //! [`raw`].
 //!
-//! COEXISTENCE (sq-tonhr.6): this crate does not replace `sparq-shacl`'s
-//! hand-rolled `scs` feature; the two are differential-tested against each
-//! other on every fixture both accept (`tests/differential_scs.rs`).
+//! This is the compact-syntax parser the products use (#3709): `sparq-wasm`'s
+//! `Store.parseShaclCompact` calls [`parse_strict`]. The hand-rolled parser in
+//! `sparq-shacl` (feature `scs`) is deprecated. It stays for one more release
+//! and as the oracle of `tests/differential_scs.rs`, which compares the two on
+//! every fixture both accept.
 //!
 //! Both directions ship: parsing (above) and the derived
 //! **residual-consumption printer** — [`write()`] starts with the whole graph
@@ -43,7 +45,7 @@
 pub mod provenance;
 pub mod raw;
 
-use oxrdf::{NamedOrBlankNode, Term, Triple};
+use oxrdf::{Literal, NamedOrBlankNode, Term, Triple};
 
 /// The default base IRI when an SCS document declares no `BASE` directive,
 /// matching the shaclc-js / W3C-corpus convention (and `sparq-shacl`'s
@@ -264,6 +266,12 @@ oxrdf_bridge!(crate::raw::shaclc12ext, bridge_ext);
 /// `BASE` directive overrides it for subsequent IRIs. Supply an absolute IRI
 /// for `base`. The parser checks only that its characters are allowed in an
 /// `IRIREF`. Resolution removes dot segments from reference paths.
+///
+/// A language tag that is not well-formed ([BCP 47], for example `@e` or
+/// `@en-b`) is an error with code `"INVALID_LANGUAGE_TAG"`, as in Turtle. The
+/// generated parsers in [`raw`] do not check this.
+///
+/// [BCP 47]: https://www.rfc-editor.org/rfc/rfc5646#section-2.2.9
 pub fn parse(text: &str, base: &str, profile: Profile) -> Result<(Vec<Triple>, Outcome), ShaclcError> {
     if base.contains(excluded_from_iris) {
         return Err(ShaclcError {
@@ -273,9 +281,14 @@ pub fn parse(text: &str, base: &str, profile: Profile) -> Result<(Vec<Triple>, O
             message: "the base IRI holds a character that IRIs exclude".into(),
         });
     }
-    match profile {
+    let parsed = match profile {
         Profile::Strict => bridge_strict::parse(text, base),
         Profile::Extended => bridge_ext::parse(text, base),
+    }?;
+    if parsed.0.iter().all(has_well_formed_tags) {
+        Ok(parsed)
+    } else {
+        Err(invalid_language_tag(text))
     }
 }
 
@@ -325,7 +338,8 @@ impl std::error::Error for ShaclcWriteError {}
 /// lossy document. A returned document re-parses to a graph isomorphic to
 /// `triples`.
 ///
-/// Both profiles refuse IRIs that would change on parsing (`http://e/a/../b`).
+/// Both profiles refuse IRIs that would change on parsing (`http://e/a/../b`) and
+/// language tags that are not well-formed.
 /// The writer may refuse a graph at triple depth 64 ([`MAX_NESTING`]) or
 /// greater. Count blank nodes on the path from an IRI to the triple's subject
 /// (one per list), then add the nested triple terms in its object.
@@ -367,7 +381,7 @@ pub fn write(
     );
     if !held.is_empty() {
         message += &format!(
-            ", {} of them with an unresolved IRI or a triple term nested deeper than {MAX_NESTING}",
+            ", {} of them with an unresolved IRI, an ill-formed language tag or a triple term nested deeper than {MAX_NESTING}",
             held.len()
         );
     }
@@ -426,6 +440,71 @@ fn iri_is_resolved(iri: &str) -> bool {
         && !path.split('/').any(|segment| matches!(segment, "." | ".."))
 }
 
+fn is_well_formed_tag(tag: &str) -> bool {
+    Literal::new_language_tagged_literal("", tag).is_ok()
+}
+
+fn has_well_formed_tags(t: &Triple) -> bool {
+    triple_terms(t).all(|t| match &t.object {
+        Term::Literal(l) => l.language().is_none_or(is_well_formed_tag),
+        _ => true,
+    })
+}
+
+/// The error for the first ill-formed language tag of `text`, a document that the
+/// generated parser accepted. That parser reports no position for a literal, so this
+/// reads the document again, only as far as needed to know what is a string.
+fn invalid_language_tag(text: &str) -> ShaclcError {
+    let bytes = text.as_bytes();
+    let run = |from: usize, belongs: fn(u8) -> bool| {
+        bytes[from..].iter().position(|&b| !belongs(b)).map_or(bytes.len(), |n| from + n)
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        match bytes[i] {
+            b'#' => i = run(i, |b| b != b'\n' && b != b'\r'),
+            quote @ (b'"' | b'\'') => {
+                let long = [quote; 3];
+                let end: &[u8] = if bytes[i..].starts_with(&long) { &long } else { &long[..1] };
+                i += end.len();
+                while i < bytes.len() && !bytes[i..].starts_with(end) {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += end.len();
+            }
+            // an escape in a name, such as `ex:a\#b`
+            b'\\' => i += 2,
+            b'<' => {
+                let end = run(i + 1, |b| !excluded_from_iris(char::from(b)));
+                i = if bytes.get(end) == Some(&b'>') { end + 1 } else { i + 1 };
+            }
+            b'@' => {
+                i = run(i + 1, |b| b.is_ascii_alphanumeric() || b == b'-');
+                let name_end = run(i, |b| b.is_ascii_alphanumeric() || b"-_.".contains(&b) || b >= 128);
+                let tag = text[start + 1..i].split("--").next().unwrap_or_default();
+                // `@en:S` and `@<IRI>` are references to a shape
+                if !tag.is_empty() && bytes.get(name_end) != Some(&b':') && !is_well_formed_tag(tag) {
+                    let line_start = text[..start].rfind('\n').map_or(0, |n| n + 1);
+                    return ShaclcError {
+                        line: text[..start].matches('\n').count() + 1,
+                        column: start - line_start + 1,
+                        code: Some("INVALID_LANGUAGE_TAG"),
+                        message: format!("the language tag '{tag}' is not well-formed"),
+                    };
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    ShaclcError {
+        line: 0,
+        column: 0,
+        code: Some("INVALID_LANGUAGE_TAG"),
+        message: "a language tag is not well-formed".into(),
+    }
+}
+
 /// `t`, the triple in its object, the one in that object, and so on.
 fn triple_terms(t: &Triple) -> impl Iterator<Item = &Triple> {
     std::iter::successors(Some(t), |t| match &t.object {
@@ -434,10 +513,10 @@ fn triple_terms(t: &Triple) -> impl Iterator<Item = &Triple> {
     })
 }
 
-/// Whether every IRI of `t` survives resolution and its triple terms nest no
-/// deeper than [`MAX_NESTING`].
+/// Whether every IRI of `t` survives resolution, its language tags are well-formed
+/// and its triple terms nest no deeper than [`MAX_NESTING`].
 fn survives_parsing(t: &Triple) -> bool {
-    triple_terms(t).enumerate().all(|(depth, t)| {
+    has_well_formed_tags(t) && triple_terms(t).enumerate().all(|(depth, t)| {
         depth <= MAX_NESTING
             && match &t.subject {
                 NamedOrBlankNode::NamedNode(n) => iri_is_resolved(n.as_str()),

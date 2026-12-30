@@ -1,56 +1,23 @@
-// [OPUS-4.8] sq-ndaz — pure, framework-free data + helpers for the /surface/geosparql
-// (GeoSPARQL) showcase. sparq-geo is an OPT-IN native crate: nothing in the engine
-// workspace's lean wasm bundle depends on it (the wasm build carries ZERO geometry
-// code), and `sparq-server` exposes it only behind its non-default `geo` cargo feature.
-// The static GitHub-Pages site has no backend, so this surface is the honest tier-e
-// "captured-output walkthrough" fallback the feature-showcase design names
-// (research/feature-showcase-site-design.md §0, surface (e)).
-//
-// =====================================================================================
-// HONESTY CONTRACT — read before editing. A sibling page (sq-rnwc) was caught fabricating
-// "captured" output (dropped datatypes, invented rows); the fix on the next pages (sq-3was
-// / sq-dwdm) pinned the serialization in a test so drift is impossible. We do the SAME
-// here. Every payload on this page is split into two clearly-labelled halves, and the test
-// (site/test/geosparql.test.mjs) pins the serialization of the live-captured half:
-//
-//   (A) GENUINELY LIVE-CAPTURED — every `GeoQuery` (the geof: SPARQL result tables: FILTER
-//       geof:distance, the geof:sfWithin spatial join, the geof:buffer chain, and the
-//       topology-PROPERTY-form geosparql_rewrite) and every `INDEX_RUN` row (the R-tree
-//       GeoIndex nearest / within_distance / intersects metres). These were produced by
-//       RUNNING THE REAL sparq-geo binary over the tiny DECLARED in-memory Turtle fixtures
-//       below — the SAME fixtures the crate's OWN COMMITTED tests assert against
-//       (crates/sparq-geo/tests/registry_sparql.rs + tests/e2e.rs + tests/query_rewrite.rs,
-//       runnable today with `cargo test -p sparq-geo --features engine`, which corroborate
-//       the spatial-join order, the ≈343.6 km London–Paris distance and the rewrite/index
-//       matches) — and PASTED VERBATIM. The capture was driven by a small `--features
-//       engine` example harness over those fixtures, re-run twice and diffed for byte
-//       stability. The result cells are the engine's
-//       exact `oxrdf::Term::Display` (N-Triples) serialization: an IRI is `<…>`, a typed
-//       literal is `"…"^^<datatype-iri>`. The geof:distance value is bound as an
-//       `xsd:double` literal, datatype INTACT. The GeoIndex distances are the index's exact
-//       great-circle f64 metres (the page rounds them for display, but the captured value
-//       is pinned). Everything in (A) is DETERMINISTIC (a fixed fixture, planar DE-9IM
-//       relations, haversine distance, ties broken by the R-tree order) — the same binary
-//       over the same fixture yields BYTE-IDENTICAL output (verified by re-running the
-//       harness twice and diffing). Re-CAPTURE (do not hand-edit) if a fixture or the
-//       pipeline changes — run the example again and paste.
-//
-//   (B) HONESTLY ILLUSTRATIVE / NON-CANONICAL — the small inline SVG map is a LEGIBILITY
-//       AID, not captured output: the city/region coordinates it draws are exactly the WKT
-//       longitudes/latitudes in the fixtures (so the dots ARE the real geometry), but the
-//       map projection, the coastline-free abstract background, and the "≈ km" annotations
-//       are illustrative chrome. No latency or throughput number is shown (hardware-
-//       dependent, non-canonical). The metric-distance caveat is real: geof:distance with
-//       metric units is exact haversine when an operand is a point, but a local
-//       equirectangular approximation between two extended geometries — accurate locally,
-//       distorted at continental scale or near the poles (see the crate's SKILL.md).
-//
-// Grounded in skills/geosparql/SKILL.md + crates/sparq-geo (README + the committed
-// tests/registry_sparql.rs + tests/e2e.rs + tests/query_rewrite.rs that corroborate every
-// captured value here).
+// The wasm crate checks the same samples and captured fallback against the engine.
+export const CITIES_TTL = `@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+@prefix ex: <http://ex/> .
+ex:london ex:loc "POINT(-0.1278 51.5074)"^^geo:wktLiteral .
+ex:paris ex:loc "POINT(2.3522 48.8566)"^^geo:wktLiteral .
+ex:lyon ex:loc "POINT(4.8357 45.7640)"^^geo:wktLiteral .
+ex:uk ex:area "POLYGON((-6 50, 2 50, 2 59, -6 59, -6 50))"^^geo:wktLiteral .
+ex:france ex:area "POLYGON((-1 42.5, 7 42.5, 7 51, -1 51, -1 42.5))"^^geo:wktLiteral .`;
 
-/** Whether the geof: result tables / GeoIndex metres come from the REAL binary (they do —
- *  captured verbatim from the answer-exact engine over a declared fixture, not illustrative). */
+export const FEATURES_TTL = `@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+@prefix ex: <http://example.org/> .
+ex:region geo:hasDefaultGeometry ex:regionGeom .
+ex:regionGeom geo:asWKT "POLYGON((-0.25 51.45, 0.05 51.45, 0.05 51.57, -0.25 51.57, -0.25 51.45))"^^geo:wktLiteral .
+ex:london geo:hasDefaultGeometry ex:londonGeom .
+ex:londonGeom geo:asWKT "POINT(-0.13 51.51)"^^geo:wktLiteral .
+ex:paris geo:hasDefaultGeometry ex:parisGeom .
+ex:parisGeom geo:asWKT "POINT(2.3522 48.8566)"^^geo:wktLiteral .
+ex:bigben geo:hasGeometry ex:bigbenGeom .
+ex:bigbenGeom geo:asWKT "POINT(-0.1246 51.5007)"^^geo:wktLiteral .`;
+
 export const IS_LIVE_CAPTURED = true as const;
 
 /** The `geof:` function vocabulary namespace (OGC GeoSPARQL). */
@@ -70,6 +37,8 @@ export interface MapFeature {
   id: string;
   /** A human label for the legend. */
   label: string;
+  /** Offset the labels of nearby points without moving their markers. */
+  labelOffset?: [number, number];
   /** "point" | "polygon" — drives the marker shape. */
   kind: "point" | "polygon";
   /**
@@ -204,7 +173,10 @@ SELECT ?city WHERE {
     caption: "Topology PROPERTY form — ?f geo:sfWithin ex:region (query rewrite)",
     sparql: `PREFIX geo: <http://www.opengis.net/ont/geosparql#>
 PREFIX ex:  <http://example.org/>
-SELECT ?f WHERE { ?f geo:sfWithin ex:region } ORDER BY ?f`,
+SELECT ?f WHERE {
+  ?f (geo:hasDefaultGeometry|geo:hasGeometry) ?geometry .
+  ?f geo:sfWithin ex:region
+} ORDER BY ?f`,
     vars: ["f"],
     rewrite: true,
     // NO asserted geo:sfWithin triple exists. The geosparql_rewrite extension resolves each
@@ -256,8 +228,8 @@ export const FEATURES: MapFeature[] = [
       [-0.25, 51.45],
     ],
   },
-  { id: "london", label: "London", kind: "point", coords: [[-0.13, 51.51]] },
-  { id: "bigben", label: "Big Ben", kind: "point", coords: [[-0.1246, 51.5007]] },
+  { id: "london", label: "London", kind: "point", coords: [[-0.13, 51.51]], labelOffset: [22, -10] },
+  { id: "bigben", label: "Big Ben", kind: "point", coords: [[-0.1246, 51.5007]], labelOffset: [22, 10] },
   { id: "paris", label: "Paris", kind: "point", coords: [[2.3522, 48.8566]] },
 ];
 
@@ -349,4 +321,56 @@ export function geoQueryById(id: string): GeoQuery | undefined {
 /** Lookup a captured GeoIndex run by id. */
 export function indexRunById(id: string): IndexRun | undefined {
   return INDEX_RUNS.find((r) => r.id === id);
+}
+
+const indexPrefix = `PREFIX geo: <${GEO_NS}>
+PREFIX geof: <${GEOF_NS}>
+PREFIX uom: <${UOM_NS}>`;
+const featureWkt = "?feature (geo:hasDefaultGeometry|geo:hasGeometry)/geo:asWKT ?wkt .";
+
+// Browser equivalents of the three native GeoIndex calls on this small sample.
+export function indexQuery(id: string): string {
+  if (id === "intersects") {
+    return `${indexPrefix}
+SELECT ?feature WHERE {
+  ${featureWkt}
+  FILTER(geof:sfIntersects(?wkt, "POLYGON((1 48, 3 48, 3 49.5, 1 49.5, 1 48))"^^geo:wktLiteral))
+} ORDER BY ?feature`;
+  }
+  const { lon, lat } = INDEX_CENTER;
+  return `${indexPrefix}
+SELECT ?feature ?metres WHERE {
+  ${featureWkt}
+  BIND(geof:distance(?wkt, "POINT(${lon} ${lat})"^^geo:wktLiteral, uom:metre) AS ?metres)${id === "within" ? "\n  FILTER(?metres <= 5000)" : ""}
+} ORDER BY ?metres ?feature${id === "nearest" ? " LIMIT 4" : ""}`;
+}
+
+export function highlightedFeatures(query: GeoQuery, rows: string[][], original: boolean) {
+  const names = new Set<string>();
+  const cells = new Set(rows.flat());
+  const base = query.rewrite ? "http://example.org/" : "http://ex/";
+  for (const { id } of query.rewrite ? FEATURES : CITIES) {
+    if (cells.has(`<${base}${id}>`)) names.add(id);
+  }
+  if (original && (query.id === "distance-400km" || query.id === "buffer-chain")) {
+    names.add("london");
+  }
+  return names;
+}
+
+/** Fit the sample in the grid with north up and the same scale on both axes. */
+export function fixtureProject(features: MapFeature[], width: number, height: number, pad: number) {
+  const coords = features.flatMap((f) => f.coords);
+  const lons = coords.map(([lon]) => lon);
+  const lats = coords.map(([, lat]) => lat);
+  const west = Math.min(...lons), east = Math.max(...lons);
+  const south = Math.min(...lats), north = Math.max(...lats);
+  const scale = Math.min(
+    (width - 2 * pad) / (east - west || 1),
+    (height - 2 * pad) / (north - south || 1),
+  );
+  return (lon: number, lat: number): [number, number] => [
+    width / 2 + (lon - (west + east) / 2) * scale,
+    height / 2 - (lat - (south + north) / 2) * scale,
+  ];
 }

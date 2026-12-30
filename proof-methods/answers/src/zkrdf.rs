@@ -230,6 +230,7 @@ impl<T: MaskedMethod> ProofMethod for T {
         if T::PROFILE == Profile::Ask {
             let p = sparq_zkrdf::prove(&request, &wallet.zkrdf).map_err(refusal)?;
             return Ok(Evidence {
+                conditions: Vec::new(),
                 proof: p.encode().map_err(refusal)?,
                 commitment: p.input_commitment,
                 result: answer(T::PROFILE, p.result),
@@ -245,6 +246,7 @@ impl<T: MaskedMethod> ProofMethod for T {
                 digest,
                 &declaration,
                 Evidence {
+                    conditions: Vec::new(),
                     commitment: [0; 32],
                     result: answer(T::PROFILE, candidate.clone()),
                     proof: Vec::new(),
@@ -262,6 +264,7 @@ impl<T: MaskedMethod> ProofMethod for T {
                 _ => HOLDER_REFUSAL,
             })?;
         Ok(Evidence {
+            conditions: Vec::new(),
             proof: p.encode().map_err(|_| HOLDER_REFUSAL)?,
             commitment: p.input_commitment,
             result: answer(T::PROFILE, p.result),

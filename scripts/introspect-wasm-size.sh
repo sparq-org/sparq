@@ -20,7 +20,7 @@ set -euo pipefail
 
 TARGET="wasm32-unknown-unknown"
 
-if ! rustup target list --installed 2>/dev/null | grep -q "$TARGET"; then
+if ! rustup target list --installed 2>/dev/null | grep "$TARGET" >/dev/null; then
   echo "introspect-wasm-size: $TARGET target not installed — skipping (informational)."
   exit 0
 fi
@@ -30,7 +30,7 @@ fi
 cargo build --release -q -p sparq-introspect --target "$TARGET" --tests
 
 WASM_BIN="$(find "target/$TARGET/release/deps" -name 'wasm-*.wasm' -printf '%s %p\n' 2>/dev/null \
-  | sort -rn | head -1 | cut -d' ' -f2-)"
+  | sort -rn | sed -n '1p' | cut -d' ' -f2-)"
 
 if [ -z "$WASM_BIN" ] || [ ! -f "$WASM_BIN" ]; then
   echo "introspect-wasm-size: no .wasm test image found — skipping (informational)."

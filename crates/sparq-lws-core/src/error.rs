@@ -110,6 +110,12 @@ pub enum ServerError {
     #[error("resource changed during read")]
     ResourceChanged,
 
+    /// A shipping server could not obtain or decode the indexed bytes.
+    /// Refuse this request without retrying a partial authorization or query.
+    #[cfg(all(feature = "log-shipping", not(target_arch = "wasm32")))]
+    #[error("resource bytes unavailable")]
+    BytesUnavailable,
+
     /// An access decision could not be made now (a store fault, or a policy evaluation that ran out
     /// of time). Neither a grant nor a denial: 503 + `Retry-After`.
     #[error("authorization unavailable: {0}")]
@@ -149,6 +155,8 @@ impl ServerError {
             ServerError::ResourceChanged | ServerError::AuthorizationUnavailable(_) => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
+            #[cfg(all(feature = "log-shipping", not(target_arch = "wasm32")))]
+            ServerError::BytesUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 }
@@ -186,11 +194,8 @@ impl IntoResponse for ServerError {
             _ => "bad request",
         };
         let mut resp = (status, public_body).into_response();
-        if matches!(
-            self,
-            ServerError::ResourceChanged | ServerError::AuthorizationUnavailable(_)
-        ) {
-            // The condition is expected to pass; an immediate retry will normally succeed.
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            // A new request can retry the full read, including authorization.
             resp.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,
                 axum::http::HeaderValue::from_static("1"),

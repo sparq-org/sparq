@@ -28,7 +28,8 @@
 //! deviate together in any way. An owner of inputs that is not one of the parties may be
 //! corrupted as well. The parties have private authenticated channels, an authenticated broadcast
 //! channel and synchronous rounds. The numbers come from ChaCha20 generators, one for each party,
-//! and the coin rests on SHA-512 commitments in the random-oracle model.
+//! and the public challenge rests on SHA-512 commitments. Checked sharing also relies
+//! on SHA-256 for hiding and binding. Both hashes are modelled as random oracles.
 //!
 //! With two parties, `t = 0`. Each party holds the key and all values in the clear.
 //! In this simulation all owners outside the party set draw from one generator. Real owners
@@ -44,11 +45,14 @@
 //!
 //! ## What a corrupted party can do at each step
 //!
-//! Every private value below is shared with the checked sharing of the `vss` module. If the
-//! parties accept it, the shares of all honest parties lie on one polynomial of degree `t`,
-//! whatever the owner did. If any party complains, all honest parties stop. So a corrupted party
-//! that sends a malformed or inconsistent message, or none, or that complains without a reason,
-//! ends the run. What is left is to share a *wrong value consistently*.
+//! Each owner uses the checked sharing of the `vss` module. It broadcasts commitments
+//! and sends private rows and salts in round one. Receivers broadcast verdicts in round
+//! two. For one to `t` complaints, a third round publishes the complainants' rows and
+//! salts for everyone to check. A complaint alone cannot stop an honest owner's sharing.
+//! An absent or wrongly sized commitment list, too many complaints or a missing or invalid
+//! answer implicates the owner. Each receiver withholding a verdict is named as well.
+//! On acceptance, the honest parties hold points of one polynomial of degree at most
+//! `t`. A corrupt owner can still share a wrong value consistently.
 //!
 //! | Step | What a corrupted party can still do | Why that does not help |
 //! |---|---|---|
@@ -71,7 +75,7 @@
 //! not help against a mask that was zero from the start. Here nobody can bring that about. An
 //! accepted sharing fixes the number of the party that made it. A corrupted party holds `t` shares
 //! of the honest numbers at that moment, and these are independent of the numbers. So `r` is
-//! uniform given all that the corrupted parties know and choose, and `r = 0` has probability `1/p`
+//! hidden under the sharing assumptions above, and `r = 0` has probability `1/p`
 //! for each mask, the size of the error that the check has anyway. That is why there is no zero
 //! test on the mask. After the toss, `r` is an operand of a gate, so changing it fails the check.
 //!
@@ -106,7 +110,8 @@
 //!
 //! - **No true inputs.** An owner can share any value. Binding inputs to signed data is a separate
 //!   problem.
-//! - **No blame and no completion.** One corrupted party can stop every run.
+//! - **No guaranteed completion.** One corrupted party can stop a run. Checked sharing
+//!   attributes its aborts, but a failed MAC check need not identify a culprit.
 //! - **No network.** All parties run in one process, which also stands in for the channels.
 //! - **No external review (sq-qhy4).** The randomness source is still refused by
 //!   [`crate::randomness::DistributedRandomness::require_deployable`], and the registry still
@@ -694,14 +699,10 @@ pub(crate) mod tests {
                 vec![Attack::NoReveal(c), Attack::WrongReveal(c)]
             }
             Event::Sharing(step, owner, values) => {
-                let mut messages = vec![
-                    WrongCheck(c, h),
-                    NoCheck(c, h),
-                    Complaint(c, h),
-                    NoVerdict(c),
-                ];
+                let mut messages = vec![Complaint(c), NoVerdict(c)];
                 if owner.is_none() || owner == Some(c) {
-                    messages.extend([WrongRow(h), LongRow(h), NoRow(h)]);
+                    messages.extend([WrongRow(h), LongRow(h), NoRow(h), WrongSalt(h)]);
+                    messages.extend([NoCommitments, WrongCommitment, NoAnswer(h), WrongAnswer(h)]);
                 }
                 let mut attacks: Vec<Attack> = messages.into_iter().map(Attack::Message).collect();
                 if step == Reshare && owner == Some(c) {
@@ -715,9 +716,10 @@ pub(crate) mod tests {
 
     /// One corrupted party deviates once. All messages of the equality test are tried, and a
     /// sample of those of the longer protocols, which repeat the same steps. Every deviation
-    /// ends the run, unless it changes only a number that nobody uses.
+    /// ends the run, unless the owner's answer repairs the sharing or it changes only a number
+    /// that nobody uses. The result is then the honest one.
     #[test]
-    fn a_deviation_at_any_message_aborts() {
+    fn a_deviation_at_any_message_aborts_or_is_repaired() {
         for n in [3, 4, 5] {
             for protocol in PROTOCOLS {
                 let (honest, log) = play(source(n, 1), &[], |s| protocol.run(s));
@@ -759,6 +761,10 @@ pub(crate) mod tests {
                         continue;
                     }
                     let (result, _) = play(source(n, 1), &[attack], |s| protocol.run(s));
+                    if matches!(attack.1, Attack::Message(d) if d.is_repaired()) {
+                        assert_eq!(result.unwrap(), honest, "n={n} {protocol:?} {attack:?}");
+                        continue;
+                    }
                     if !is_abort(&result) {
                         assert!(
                             matches!(attack.1, Attack::Shift(..)),
@@ -1402,7 +1408,7 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_step_ends_the_session() {
         // Events 0 to 2 make the key.
-        let bad_input = (3, Attack::Message(Deviation::WrongRow(1)));
+        let bad_input = (3, Attack::Message(Deviation::WrongAnswer(1)));
         let (result, log) = play(source(3, 13), &[bad_input], |s| {
             assert!(s.share_inputs(None, &[Fp::one()]).is_err());
             let one = s.auth_const_sharing(Fp::one());

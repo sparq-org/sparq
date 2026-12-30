@@ -1,0 +1,14 @@
+# sq-hmd7l.21 — Graph Store Protocol same-box panel (+ sq-hmd7l.36 PATCH dialects)
+[[benchmark]]
+id          = "gsp-bench"
+name        = "Graph Store Protocol same-box panel (sparq-server vs Fuseki GSP / Oxigraph GSP + CSS loose)"
+category    = "serve"
+measures    = "GSP PUT/GET/DELETE latency (p50/p99 ms per op) over a deterministic 1KB-10MB resource-size sweep + the PSS LDP-CRUD stream projected onto GSP verbs + a PATCH-dialect panel (application/sparql-update and text/n3 Solid N3-Patch: deterministic ground delete/insert patch stream, support probed per engine — 405/415/501 records honest n/a; Fuseki/Oxigraph GSP implement no PATCH dialect, sparq's text/n3 is double-opt-in via the n3-patch feature + GSP_N3_PATCH=1); HARD content-agreement gate BEFORE timing (returned triple SET must equal the PUT set exactly; CRUD + PATCH final state must match a client-side reference model); loopback-only (the driver refuses non-loopback URLs)"
+invoke      = "bash bench/gsp/run.sh --smoke   # acceptance: sparq loopback, exit 0 = gates green\n              GSP_FUSEKI_URL=http://127.0.0.1:3030/ds GSP_OXIGRAPH_URL=http://127.0.0.1:7878 GSP_CSS_URL=http://127.0.0.1:3000 bash bench/gsp/run.sh   # full panel (competitors already running)"
+source      = "bench/gsp/{run.sh,compare.py,README.md}; CRUD shapes mirror bench/pss-update-set (gh-47/gh-52)"
+dataset     = "none fetched — deterministic bnode-free ASCII N-Triples generated in-driver per size target; identical payload bytes fed to every engine in the same run"
+quiet_box_sensitive = true
+pinning     = "payloads + patch streams deterministic by construction (seed-free counter form); competitor versions (Fuseki distribution / Oxigraph release sha256 / @solid/community-server npm version) recorded in the results JSON at gather time; CSS rows labelled LOOSE (Solid/LDP overhead included; the ONLY Solid-PATCH peer) and never averaged with the like-for-like columns"
+records_to  = "bench/competitor-results/gsp-<UTC>.json via GSP_JSON_OUT (git-ignored); first-read record: research/gap-gsp-2026-07.md"
+featured    = false  # external-competitor differential harness, not a dashboard-promoted capability suite
+status      = "ok"  # smoke (sparq loopback) is self-contained; competitor columns are gather-time external cost

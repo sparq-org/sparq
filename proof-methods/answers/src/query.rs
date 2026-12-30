@@ -38,10 +38,17 @@ pub(crate) fn check(
     if exact {
         // The shared rules come first, so a refused query is not a size error.
         auth::check_query(&req.query).map_err(|_| Rejection::UnsupportedQuery)?;
-        sparq_zk_exact::Plan::bounded(&req.query, 1, req.max_result_size).map_err(|e| match e {
-            sparq_zk_exact::Error::Capacity => Rejection::Capacity,
-            _ => Rejection::UnsupportedQuery,
-        })?;
+        let plan = sparq_zk_exact::Plan::bounded(&req.query, 1, req.max_result_size).map_err(
+            |e| match e {
+                sparq_zk_exact::Error::Capacity => Rejection::Capacity,
+                _ => Rejection::UnsupportedQuery,
+            },
+        )?;
+        if method.parameters.get("dataConditions") != exact::parameter(plan.conditions()).as_ref() {
+            return Err(Rejection::NeededConditions(
+                sparq_zk_exact::ConditionSet::new(plan.conditions()),
+            ));
+        }
     } else if let Some(profile) = profile {
         if req.max_result_size == 0 {
             return Err(Rejection::ResultSize);

@@ -583,6 +583,20 @@ def test_open_missing_dir(tmp_path):
 # --- copy -------------------------------------------------------------------
 
 
+def test_copy_raises_when_a_named_graph_cannot_be_opened(tmp_path):
+    d = tmp_path / "db"
+    data = "<http://ex/s> <http://ex/p> <http://ex/o> <http://ex/g> .\n"
+    sparq.Graph.load(data, format="nquads").save(d)
+    a = sparq.Graph.open(d)
+    a.save(d)  # compacts: the named graph opens again on its next use
+    slot = d / "named" / "0"
+    slot.rename(tmp_path / "aside")
+    with pytest.raises(OSError, match="could not be opened"):
+        a.copy()
+    (tmp_path / "aside").rename(slot)
+    assert a.copy().ask("ASK { GRAPH <http://ex/g> { ?s ?p ?o } }")
+
+
 def test_copy_is_equal_but_independent():
     graph = g()
     c = graph.copy()

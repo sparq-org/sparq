@@ -90,7 +90,7 @@ jobs:
           } > body.md
 
           existing="$(gh api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" \
-            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n1)"
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | sed -n '1p')"
           if [ -z "$existing" ]; then
             gh api "repos/$REPO/issues/$PR/comments" -F body=@body.md > /dev/null
           else

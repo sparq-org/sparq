@@ -23,7 +23,7 @@ LGPL-3.0) and Openllet (its actively-maintained fork, Apache-2.0);
 `sparq-reason-dl` (`tableau.rs`, `profile.rs`) had **no benchmark at all** beyond
 `benches/tableau_micro.rs` — a **self-relative** Criterion probe over pinned synthetic
 concept expressions (`research/gap-reason-dl-micro-2026-07.md`) with no ontology-level
-run and no competitor column. `bench/benchmarks.toml` carried a `reason-dl-ore` registry
+run and no competitor column. `bench/benchmarks.d/` carried a `reason-dl-ore` registry
 stub (from sq-hmd7l.1) with every field `TBD`.
 
 **Honest framing (per the sq-hmd7l survey): this surface is LOWER priority than EL/QL.**

@@ -7,7 +7,7 @@ NAIVE forward chaining blows up (O(N²) — each new derived type re-joins the w
 a semi-naive, delta-indexed fixpoint is effectively linear. The reasoner under test is
 `sparq-reason` (the closure under RDFS/OWL-RL/N3); here it runs the **N3** profile
 (`sparq-cli reason … n3`). Registry entry: `deep-taxonomy` in
-[`bench/benchmarks.toml`](../benchmarks.toml).
+[`bench/benchmarks.d/deep-taxonomy.toml`](../benchmarks.d/deep-taxonomy.toml).
 
 > **Attribution.** DeepTaxonomy is a community N3-reasoner benchmark used by the EYE reasoner and
 > the RR-2023 literature. We **reuse** the existing in-repo generator
@@ -100,8 +100,7 @@ the `_d<DEPTH>` depth axis for the scaling chart), with readable labels generate
 EYE (the N3 reasoner reference) numbers are surfaced as **external-reference baselines** — real,
 cited measurements at EYE's OWN scale/machine, shown SEPARATELY from sparq's same-scale metrics so
 a mismatched figure is never aligned into a same-row comparison. They live in the dashboard's
-competitor data ([`bench/dashboard/competitors.json`](../dashboard/competitors.json) + its
-byte-mirror `COMPETITORS_DATA` in `dashboard.js`), cited from
+competitor data ([`competitors.d/deep-taxonomy.json`](../dashboard/competitors.d/deep-taxonomy.json)), cited from
 [`bench/inference/eye-comparison.md`](../inference/eye-comparison.md): **dt1k** and **dt10k** EYE
 forward-closure wall-clock numbers exist (idle-machine M1); **dt100k is `n/a` — EYE was not run at
-that depth** (extrapolated only; NOT fabricated). See the honesty note in `competitors.json`.
+that depth** (extrapolated only; NOT fabricated). See [`competitors.d/README.md`](../dashboard/competitors.d/README.md).

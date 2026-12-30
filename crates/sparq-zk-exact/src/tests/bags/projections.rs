@@ -161,16 +161,24 @@ fn encoded_images_are_canonical_and_only_apply_at_release() {
     }
     for q in [
         "SELECT (ENCODE_FOR_URI(?x) AS ?v) {?s :category ?x}",
-        "SELECT (STR(?s) AS ?v) {?s <https://schema.org/name> ?x}",
-        "SELECT (CONCAT(?x,?x) AS ?v) {?s <https://schema.org/name> ?x}",
         "SELECT (STRLANG(?x,'?') AS ?v) {?s <https://schema.org/name> ?x}",
         "SELECT (STRDT(?x,<urn:custom>) AS ?v) {?s <https://schema.org/name> ?x}",
+    ] {
+        assert!(
+            Plan::with_schema(q, 1, 64, columns::WIDE_SCHEMA).is_err(),
+            "{q}"
+        );
+    }
+    for q in [
+        "SELECT (STR(?s) AS ?v) {?s <https://schema.org/name> ?x}",
+        "SELECT (CONCAT(?x,?x) AS ?v) {?s <https://schema.org/name> ?x}",
         "SELECT (STRLEN(ENCODE_FOR_URI(?x)) AS ?v) {?s <https://schema.org/name> ?x}",
         "SELECT (ENCODE_FOR_URI(?x) AS ?v) {OPTIONAL {?s <https://schema.org/name> ?x}}",
         "SELECT ?v {?s <https://schema.org/name> ?x BIND(ENCODE_FOR_URI(?x) AS ?v) FILTER(BOUND(?v))}",
         "SELECT ?v {{ SELECT (ENCODE_FOR_URI(?x) AS ?v) {?s <https://schema.org/name> ?x} } FILTER(BOUND(?v))}",
     ] {
-        assert!(Plan::with_schema(q,1,64,columns::WIDE_SCHEMA).is_err(),"{q}");
+        let plan = Plan::with_schema(q,1,64,columns::WIDE_SCHEMA).unwrap_or_else(|e| panic!("{q} {e:?}"));
+        assert_eq!(plan.conditions(), [Condition::ShortText], "{q}");
     }
     let bound = projected("ENCODE_FOR_URI(?x)").explain();
     assert_eq!(bound.expressions.last().unwrap().lexical_bytes, 384);

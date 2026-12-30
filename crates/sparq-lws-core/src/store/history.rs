@@ -145,6 +145,19 @@ pub struct TrashFields {
     pub trashed_at: SystemTime,
     pub deleted_by: Option<String>,
     pub deleter_could_read: bool,
+    /// Where the document's own access rules are stored, when the surface has such a document.
+    /// They move with it: kept beside the entry ([`crate::authz`]'s `.acl` name of the member),
+    /// where they govern nothing, and back beside it on restore. `None` on the LWS surface, and
+    /// in an entry stored before rules moved with their document.
+    pub rules: Option<String>,
+}
+impl TrashFields {
+    /// Where the kept rules belong once the document is `target` again: under the name that the
+    /// access control system in force at the delete gives them.
+    pub(crate) fn rules_of(&self, target: &str) -> Option<String> {
+        let suffix = self.rules.as_deref()?.strip_prefix(&self.original)?;
+        Some(format!("{target}{suffix}"))
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrashEntry {
@@ -240,6 +253,7 @@ mod tests {
             trashed_at: crate::clock::now(),
             deleted_by: Some("https://alice.example/#me".into()),
             deleter_could_read: true,
+            rules: None,
         }
     }
     async fn race<S: SparqClient>(index: S) {
@@ -801,5 +815,203 @@ mod tests {
             .unwrap()
             .contains(&first.blob_key));
         assert!(!store.blob.exists(&first.blob_key).await.unwrap());
+    }
+
+    /// The document with rules of its own, stored as the Solid surface stores them.
+    async fn with_rules<S: SparqClient>(
+        index: S,
+        suffix: &str,
+    ) -> (CompositeStore<S, InMemoryBlobStore>, String) {
+        let mut policy = config();
+        policy.trash_retention = Duration::from_secs(20);
+        let store = CompositeStore::new(index, InMemoryBlobStore::new())
+            .with_history(policy)
+            .unwrap();
+        let rules = format!("{IRI}{suffix}");
+        store
+            .write(ROOT, Bytes::new(), "text/turtle")
+            .await
+            .unwrap();
+        store
+            .create_in_container(ROOT, IRI, Bytes::from_static(b"body"), "text/plain")
+            .await
+            .unwrap();
+        store
+            .write(&rules, Bytes::from_static(b"rules"), "text/turtle")
+            .await
+            .unwrap();
+        (store, rules)
+    }
+    fn rules_fields(rules: &str) -> TrashFields {
+        TrashFields {
+            rules: Some(rules.to_string()),
+            ..fields()
+        }
+    }
+
+    async fn rules_follow_their_document<S: SparqClient>(index: S, suffix: &str) {
+        let (store, rules) = with_rules(index, suffix).await;
+        for expire in [false, true] {
+            let original = store.meta(&rules).await.unwrap().unwrap();
+            let key = &original.blob_key;
+            let mut f = rules_fields(&rules);
+            f.trashed_at = crate::clock::now();
+            let at = f.trashed_at;
+            let member = store
+                .trash_resource(IRI, Some(ROOT), f.clone())
+                .await
+                .unwrap();
+            let entry = store.trash_entry(&member).await.unwrap().unwrap();
+            assert_eq!(entry.fields.rules, f.rules);
+            assert!(store.meta(&rules).await.unwrap().is_none());
+            let kept = crate::authz::mode::acl_of(&member);
+            assert_eq!(store.meta(&kept).await.unwrap().unwrap(), original);
+            assert_eq!(store.trash_entries().await.unwrap().len(), 1);
+
+            // Rules stored since are neither replaced nor given to the restored document.
+            store
+                .write(&rules, Bytes::from_static(b"since"), "text/turtle")
+                .await
+                .unwrap();
+            assert!(matches!(
+                store.restore_trash(&member, IRI, ROOT).await,
+                Err(crate::error::ServerError::Conflict(_))
+            ));
+            assert_eq!(store.read(&rules).await.unwrap().body, "since");
+            assert!(store.meta(IRI).await.unwrap().is_none());
+            assert!(store.trash_entry(&member).await.unwrap().is_some());
+            store.delete(&rules, None).await.unwrap();
+
+            store.restore_trash(&member, IRI, ROOT).await.unwrap();
+            assert_eq!(store.meta(&rules).await.unwrap().unwrap(), original);
+            assert!(store.meta(&kept).await.unwrap().is_none());
+
+            let member = store.trash_resource(IRI, Some(ROOT), f).await.unwrap();
+            assert!(
+                store.blob.exists(key).await.unwrap(),
+                "the entry names them"
+            );
+            if expire {
+                let end = at + Duration::from_secs(20);
+                assert_eq!(store.sweep_history(end, 1).await.unwrap(), 1);
+            } else {
+                store.purge_trash(&member).await.unwrap();
+            }
+            let kept = crate::authz::mode::acl_of(&member);
+            assert!(store.meta(&kept).await.unwrap().is_none());
+            assert!(!store.blob.exists(key).await.unwrap());
+            if !expire {
+                store
+                    .create_in_container(ROOT, IRI, Bytes::from_static(b"body"), "text/plain")
+                    .await
+                    .unwrap();
+                store
+                    .write(&rules, Bytes::from_static(b"rules"), "text/turtle")
+                    .await
+                    .unwrap();
+            }
+            assert!(store.sparq.reclaiming().await.unwrap().is_empty());
+        }
+        let left = store.sparq.referenced_blob_keys().await.unwrap();
+        assert_eq!(left.len(), 1, "only the root's: {left:?}");
+    }
+    #[tokio::test]
+    async fn rules_follow_their_document_memory() {
+        for suffix in [".acl", ".acr"] {
+            rules_follow_their_document(InMemorySparqClient::new(), suffix).await;
+        }
+    }
+    #[cfg(feature = "embedded-sparq")]
+    #[tokio::test]
+    async fn rules_follow_their_document_embedded() {
+        for suffix in [".acl", ".acr"] {
+            let index = crate::store::EmbeddedSparqClient::in_memory().unwrap();
+            rules_follow_their_document(index, suffix).await;
+        }
+    }
+
+    /// Entries that do not say where their rules were restore as they always did, whatever is
+    /// stored at the document's rules, and so does a document that had none.
+    async fn restores_without_kept_rules<S: SparqClient>(index: S) {
+        let (store, rules) = with_rules(index, ".acl").await;
+        let member = store
+            .trash_resource(IRI, Some(ROOT), fields())
+            .await
+            .unwrap();
+        assert_eq!(store.read(&rules).await.unwrap().body, "rules");
+        store.restore_trash(&member, IRI, ROOT).await.unwrap();
+        assert_eq!(store.read(&rules).await.unwrap().body, "rules");
+
+        store.delete(&rules, None).await.unwrap();
+        let member = store
+            .trash_resource(IRI, Some(ROOT), rules_fields(&rules))
+            .await
+            .unwrap();
+        // It inherited its rules: any stored since may be wider.
+        store
+            .write(&rules, Bytes::from_static(b"since"), "text/turtle")
+            .await
+            .unwrap();
+        assert!(store.restore_trash(&member, IRI, ROOT).await.is_err());
+        store.delete(&rules, None).await.unwrap();
+        store.restore_trash(&member, IRI, ROOT).await.unwrap();
+        assert!(store.meta(&rules).await.unwrap().is_none());
+        assert_eq!(store.read(IRI).await.unwrap().body, "body");
+    }
+    #[tokio::test]
+    async fn restores_without_kept_rules_memory() {
+        restores_without_kept_rules(InMemorySparqClient::new()).await;
+    }
+    #[cfg(feature = "embedded-sparq")]
+    #[tokio::test]
+    async fn restores_without_kept_rules_embedded() {
+        restores_without_kept_rules(crate::store::EmbeddedSparqClient::in_memory().unwrap()).await;
+    }
+
+    /// Bytes another record names outlive the rules, and go with the last of them.
+    async fn held_rules<S: SparqClient>(index: S) {
+        let (store, rules) = with_rules(index, ".acl").await;
+        let held = store.hold(&rules, "urn:holder").await.unwrap().unwrap();
+        let outcome = store
+            .delete_with_rules(IRI, Some(ROOT), &rules)
+            .await
+            .unwrap();
+        assert_eq!(outcome, crate::store::DeleteOutcome::Deleted);
+        assert!(store.meta(IRI).await.unwrap().is_none());
+        assert!(store.meta(&rules).await.unwrap().is_none());
+        assert!(store.list_children(ROOT).await.unwrap().is_empty());
+        assert!(store.blob.exists(&held.blob_key).await.unwrap());
+        store.release(&held, "urn:holder").await.unwrap();
+        assert!(!store.blob.exists(&held.blob_key).await.unwrap());
+    }
+    #[tokio::test]
+    async fn held_rules_memory() {
+        held_rules(InMemorySparqClient::new()).await;
+    }
+    #[cfg(feature = "embedded-sparq")]
+    #[tokio::test]
+    async fn held_rules_embedded() {
+        held_rules(crate::store::EmbeddedSparqClient::in_memory().unwrap()).await;
+    }
+
+    /// Moves use the slots their records had, and deletes give both back.
+    #[tokio::test]
+    async fn rules_keep_their_quota_slot() {
+        let index = InMemorySparqClient::with_limits(InMemoryStoreLimits::new(1024, 3));
+        let (store, rules) = with_rules(index, ".acl").await;
+        let used = store.usage().unwrap();
+        let member = store
+            .trash_resource(IRI, Some(ROOT), rules_fields(&rules))
+            .await
+            .unwrap();
+        assert_eq!(store.usage().unwrap(), used);
+        store.restore_trash(&member, IRI, ROOT).await.unwrap();
+        assert_eq!(store.usage().unwrap(), used);
+        store
+            .delete_with_rules(IRI, Some(ROOT), &rules)
+            .await
+            .unwrap();
+        assert_eq!(store.sparq.usage().unwrap(), 1);
+        assert_eq!(store.blob.list().await.unwrap().len(), 1);
     }
 }

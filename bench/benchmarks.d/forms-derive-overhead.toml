@@ -1,0 +1,22 @@
+# sq-lsp7k.1.1 — sparq-forms derivation micro-bench: the cost of one
+# shape→FormDescription derivation (shape selection + field enumeration + DASH
+# widget scoring + nested sh:node recursion) over a synthetic in-process
+# shapes+data graph. The committed STDOUT/JSON facts are the DETERMINISTIC
+# structural counts (switcher entries, fields, nested sub-forms); the per-form
+# µs are advisory + box-sensitive + NON-CANONICAL (never baked into docs/gates).
+[[benchmark]]
+id          = "forms-derive-overhead"
+name        = "sparq-forms shape-to-FormDescription derivation overhead"
+category    = "query"
+measures    = "per-derivation µs for a grouped/enum/nested person form (advisory, box-sensitive); deterministic structural counts"
+invoke      = "cargo run -p sparq-forms --example derive_form_bench --release"
+source      = "crates/sparq-forms/examples/derive_form_bench.rs"
+dataset     = "SYNTHETIC, generated in-process (200 focus nodes) — no external dataset"
+quiet_box_sensitive = true
+pinning     = "none (in-process synthetic graphs)"
+records_to  = "stdout (--json <path> for the deterministic structural counts)"
+status      = "ok"
+# trend-only DISPOSITION (featured = false): internal overhead
+# micro-bench, no head-to-head capability claim — the documented G3/drift-scan
+# escape hatch.
+featured    = false

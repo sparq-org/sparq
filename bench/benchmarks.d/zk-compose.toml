@@ -1,0 +1,33 @@
+# sq-5o5.1 — the `source` names crates/sparq-zk-compose/ explicitly: the
+# member set this bench gates is READ from that crate's regression snapshot
+# (gate_counts.sh derives MEMBERS from crates/sparq-zk-compose/tests/gate_count_snapshot.json,
+# the same source the in-crate gate_count_regression test baselines against), so this
+# bench is the registered gate-count coverage for the sparq-zk-compose prover crate.
+# That crate-under-test path is what makes it COUNT as sparq-zk-compose's coverage
+# (drift-scan.py::crate_has_registered_bench / gate-new-crate G1 match
+# `source = … crates/<crate>/`); without it sparq-zk-compose false-flagged bench-missing.
+[[benchmark]]
+id          = "zk-compose-gates"
+name        = "zk/compose circuit gate counts (bb gates)"
+category    = "zk"
+measures    = "ultra_honk circuit_size (gate count) per circuit-family member; ground-truth per noir-optimisation skill"
+invoke      = "bench/zk-compose/scripts/gate_counts.sh > bench/zk-compose/gate_counts_latest.json"
+source      = "bench/zk-compose/scripts/gate_counts.sh, README.md; circuits in zk/compose/; member set read from crates/sparq-zk-compose/tests/gate_count_snapshot.json (crate under test)"
+dataset     = "compiled Noir circuits (nargo compile --workspace); no external data"
+quiet_box_sensitive = false  # gate counts are deterministic given toolchain
+pinning     = "nargo 1.0.0-beta.21, bb 5.0.0-nightly.20260324; members list fixed in script"
+records_to  = "bench/zk-compose/gate_counts_latest.json"
+status      = "ok"
+
+[[benchmark]]
+id          = "zk-compose-prove-verify"
+name        = "zk/compose prove + verify wall-clock"
+category    = "zk"
+measures    = "prove (incl --write_vk) + verify seconds, proof bytes, vk bytes for one circuit member"
+invoke      = "bench/zk-compose/scripts/prove_verify.sh <member>   # e.g. filter_int_d1, scan_k1_n16_r4"
+source      = "bench/zk-compose/scripts/prove_verify.sh, README.md"
+dataset     = "witness from the member's Prover.toml (crate e2e tests leave real ones, or hand-write)"
+quiet_box_sensitive = true  # wall-clock; proof/vk bytes are deterministic
+pinning     = "nargo + bb versions; bb num_threads; member name"
+records_to  = "stdout; bench/zk-compose/prove_verify_timing.json"
+status      = "ok"

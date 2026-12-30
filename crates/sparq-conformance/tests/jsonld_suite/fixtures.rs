@@ -114,6 +114,30 @@ fn compare(rows: &mut Report, id: &str, text: &str, contexts: &Arc<Contexts>) {
             ds
         })
         .map_err(|e| e.to_string());
+    let quads = checked(text, Some(BASE), contexts.as_ref());
+    if let Some(case) = id.strip_prefix(VC) {
+        match case {
+            // JSON-LD API §4.2: the term definition must map to an IRI.
+            "/data-model.json/credential-type-mapped-nonurl-fail.json" => {
+                assert_eq!(quads.unwrap_err(), "invalid IRI mapping");
+                assert!(ox.is_ok());
+            }
+            // §5.1: unmapped url drops before value-object validation.
+            "/data-model.json/names-and-descriptions/credential-description-extra-prop-en-fail.json"
+            | "/data-model.json/names-and-descriptions/credential-name-extra-prop-en-fail.json"
+            | "/data-model.json/names-and-descriptions/issuer-description-extra-prop-en-fail.json"
+            | "/data-model.json/names-and-descriptions/issuer-name-extra-prop-en-fail.json"
+            // §§4.1–4.2: equivalent protected definitions may be repeated.
+            | "/presentations.json/presentation-vc-as-string-fail.json" => {
+                assert!(ox.is_err(), "{id}");
+                assert_eq!(quads.as_ref().unwrap(), got.as_ref().unwrap(), "{id}");
+            }
+            _ => parity(id, &quads, &ox),
+        }
+        credential(case, &serde_json::from_str(text).unwrap(), contexts);
+    } else {
+        parity(id, &quads, &ox);
+    }
     if id.starts_with(STORAGE) && !id.ends_with("-context.jsonld") {
         assert!(
             got.as_ref().is_ok_and(|ds| !ds.is_empty()),
@@ -156,7 +180,7 @@ fn repository_documents() {
                                 .unwrap();
                             compare(
                                 &mut rows,
-                                &format!("{id}/{}", case["name"]),
+                                &format!("{id}/{}", case["name"].as_str().unwrap()),
                                 &doc.to_string(),
                                 &contexts,
                             );
@@ -179,7 +203,7 @@ fn repository_documents() {
 #[test]
 fn solid_policy_graphs() {
     // These repository policies are stored as Turtle inside the Solid bridge
-    // vectors. Use the LWS writer and retain the original graph as an oracle.
+    // vectors. Use the reference writer and retain the original graph as an oracle.
     let path = Path::new(SOLID_VECTORS);
     let vectors: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     let mut rows = Report::default();
@@ -212,6 +236,9 @@ fn solid_policy_graphs() {
         let doc = String::from_utf8(writer.finish().unwrap()).unwrap();
         let got = native(&doc, &JsonLdOptions::default(), &NoopLoader);
         let ox = jsonld_to_canonical_dataset(&doc, BASE);
+        let quads = checked(&doc, Some(BASE), &NoopLoader).unwrap();
+        assert_eq!(quads, wanted, "policy/{index}");
+        assert_eq!(ox.as_ref().unwrap(), &quads, "policy/{index}");
         rows.record(
             &format!("policy/{index}"),
             got,
@@ -243,12 +270,24 @@ fn fuzz_corpus() {
             let text = String::from_utf8_lossy(payload);
             let mut options = JsonLdOptions::default();
             options.base = Some(BASE.into());
-            rows.record(
-                path.file_name().unwrap().to_str().unwrap(),
-                native(&text, &options, &NoopLoader),
-                jsonld_to_canonical_dataset(&text, BASE),
-                Oracle::None,
-            );
+            let id = path.file_name().unwrap().to_str().unwrap();
+            let quads = checked(&text, Some(BASE), &NoopLoader);
+            let ox = jsonld_to_canonical_dataset(&text, BASE);
+            if target == "jsonld_to_rdf" && id == "conflict" {
+                // JSON-LD API §7.2: one node cannot have conflicting indexes.
+                assert_eq!(quads.unwrap_err(), "conflicting indexes");
+                assert_eq!(
+                    ox.as_ref().unwrap(),
+                    &nquads_to_canonical_dataset(
+                        r#"<urn:s> <urn:p> "a" .
+                       <urn:s> <urn:p> "b" ."#
+                    )
+                    .unwrap()
+                );
+            } else {
+                parity(id, &quads, &ox);
+            }
+            rows.record(id, native(&text, &options, &NoopLoader), ox, Oracle::None);
         }
         rows.finish(target);
         assert!(rows.same > 0);
@@ -258,5 +297,129 @@ fn fuzz_corpus() {
                 [("conflict".into(), Verdict::LenientAcceptance)]
             );
         }
+    }
+}
+
+#[test]
+fn solid_documents() {
+    for (name, text) in [
+        ("wac-acl", include_str!("solid/wac-acl.jsonld")),
+        ("acp-acr", include_str!("solid/acp-acr.jsonld")),
+        ("webid", include_str!("solid/webid.jsonld")),
+        ("container", include_str!("solid/container.jsonld")),
+        ("storage", include_str!("solid/storage.jsonld")),
+    ] {
+        let base = "https://pod.example/docs/.acl?version=2#old";
+        let ox = jsonld_to_canonical_dataset(text, base);
+        let got = checked(text, Some(base), &NoopLoader);
+        let ds = got.unwrap();
+        assert!(!ds.is_empty(), "{name}");
+        assert_eq!(ds, ox.unwrap(), "{name}");
+    }
+}
+
+// Signatures cover two conversions with no base and no remote loader. Exercise
+// the complete document, its unsecured form, each proof and embedded credentials.
+fn credential(id: &str, value: &Value, contexts: &Contexts) {
+    let mut document = value.clone();
+    // The VC endpoint unwraps inline context documents before expansion.
+    if let Some(entries) = document.get_mut("@context").and_then(Value::as_array_mut) {
+        for entry in entries {
+            if let Some(inner) = entry.get("@context") {
+                *entry = inner.clone();
+            }
+        }
+    }
+    canonical(id, &document, contexts);
+    if let Some(proof) = document.as_object_mut().and_then(|o| o.remove("proof")) {
+        canonical(&format!("{id}/unsecured"), &document, contexts);
+        for (i, mut config) in items(proof).into_iter().enumerate() {
+            config.as_object_mut().unwrap().remove("proofValue");
+            config["@context"] = document["@context"].clone();
+            canonical(&format!("{id}/proof/{i}"), &config, contexts);
+        }
+    }
+    if let Some(nested) = document.get("verifiableCredential") {
+        for (i, vc) in items(nested.clone()).iter().enumerate() {
+            if vc.is_object() {
+                credential(&format!("{id}/vc/{i}"), vc, contexts);
+            }
+        }
+    }
+}
+
+fn items(value: Value) -> Vec<Value> {
+    match value {
+        Value::Array(items) => items,
+        other => vec![other],
+    }
+}
+
+fn canonical(id: &str, value: &Value, contexts: &Contexts) {
+    let json = Json::parse(&value.to_string()).unwrap();
+    let expanded = sparq_jsonld::expand(&json, &JsonLdOptions::default(), contexts);
+    let expanded = match expanded {
+        Ok(doc) => doc,
+        // These negative fixtures have no expanded document to canonicalize.
+        Err(e) => {
+            use sparq_jsonld::JsonLdErrorCode::*;
+            let expected = match id {
+                "/data-model.json/credential-context-combo3-fail.json" => {
+                    LoadingRemoteContextFailed
+                }
+                "/data-model.json/credential-context-combo4-fail.json" => InvalidLocalContext,
+                "/data-model.json/credential-id-multi-fail.json"
+                | "/data-model.json/credential-id-nonidentifier-fail.json"
+                | "/data-model.json/credential-id-subject-multi-fail.json"
+                | "/data-model.json/credential-issuer-object-id-null-fail.json"
+                | "/data-model.json/credential-status-multiple-id-fail.json" => InvalidIdValue,
+                "/data-model.json/credential-redef-type-fail.json"
+                | "/data-model.json/credential-redef-type2-fail.json" => ProtectedTermRedefinition,
+                "/data-model.json/credential-status-type-nonurl-fail.json" => InvalidTypeValue,
+                "/data-model.json/credential-type-mapped-nonurl-fail.json" => InvalidIriMapping,
+                _ => panic!("{id}: {e}"),
+            };
+            assert_eq!(e.code(), expected, "{id}");
+            return;
+        }
+    };
+    let mut expanded = sparq_json_to_serde(&expanded).unwrap();
+    // VC-API uses i18n datatypes for RDFC-1.0 (JSON-LD API §8.2).
+    fn i18n(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                if let Some(Value::String(dir)) = map.remove("@direction") {
+                    let lang = map
+                        .remove("@language")
+                        .and_then(|l| l.as_str().map(str::to_lowercase))
+                        .unwrap_or_default();
+                    map.insert(
+                        "@type".into(),
+                        json!(format!("https://www.w3.org/ns/i18n#{lang}_{dir}")),
+                    );
+                }
+                map.values_mut().for_each(i18n);
+            }
+            Value::Array(items) => items.iter_mut().for_each(i18n),
+            _ => (),
+        }
+    }
+    i18n(&mut expanded);
+    let text = expanded.to_string();
+    let ox = oxjsonld::JsonLdParser::new()
+        .for_slice(text.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let quads = to_quads(
+        &text,
+        None,
+        &NoopLoader,
+        ToRdfLimits::for_input_len(text.len()),
+    )
+    .unwrap();
+    let nq = sparq_canon::canonicalize_quads(&quads).unwrap();
+    assert_eq!(nq, sparq_canon::canonicalize_quads(&ox).unwrap(), "{id}");
+    if id.contains("/proof/") || id.ends_with("/unsecured") {
+        assert!(!nq.is_empty(), "{id}");
     }
 }

@@ -40,6 +40,8 @@ pub struct Width {
 /// the carrier, proof and any pinned trust-list content as well.
 #[derive(Default, Debug, Clone)]
 pub struct ResourceReport {
+    /// The plan's canonical list, also available when the request omitted it.
+    pub conditions: Vec<crate::Condition>,
     pub schema: u64,
     pub slots: u8,
     pub triples_per_slot: usize,

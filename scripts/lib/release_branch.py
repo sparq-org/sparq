@@ -1,9 +1,8 @@
 """Prove the contents and origin of a release proposal without executing its code.
 
-A refresh replaces the single commit on release-plz-main. The previous head is
-recorded in the replacement, so a review of a superseded commit can be checked
-all the way back to that exact SHA. A name on an immutable Actions artifact binds
-the tree (including the exported guest pin) and predecessor to a main-only build.
+A refresh replaces the single commit on release-plz-main. The immutable
+Actions artifact name binds the tree (including the exported guest pin)
+and previous head to a main-only build.
 """
 
 from __future__ import annotations

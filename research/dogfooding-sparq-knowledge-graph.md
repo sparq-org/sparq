@@ -694,6 +694,10 @@ This shape queries **only** the §2.2 `pkg:blockedBy` predicate (the OWL inverse
 `pkg:dependsOn`) — it does **not** reference an undefined `pkg:blocks`, so it will
 actually fire. [OPUS-4.8]
 
+> **Correction (2026-12-29).** The query below has the direction wrong: `?o pkg:blockedBy $this`
+> says that the closed task depends on the open one, which is not a stale edge. The shipped shape
+> reads `{ ?o pkg:dependsOn $this } UNION { $this pkg:blockedBy ?o }`.
+
 ```turtle
 pkg:TaskShape a sh:NodeShape ; sh:targetClass pkg:Task ;
   sh:property [ sh:path pkg:status ; sh:minCount 1 ; sh:maxCount 1 ;
@@ -921,7 +925,7 @@ the negative result and stop — this is the honest off-ramp.
 
 ### Phase 2 — full ingestion + the live-state graph (gated on Phase 1)
 
-- Extend ingestion to crate feature graph (`Cargo.toml` + README), research design
+- **(Built, see the summary below.)** Extend ingestion to crate feature graph (`Cargo.toml` + README), research design
   decisions + the citation graph (extract `[id]` refs → `pkg:Source`/`cito:`), and
   the conformance-suite floor matrix.
 - Build the **live-orchestration-state** named graph (open PRs from `gh`, worktree
@@ -991,6 +995,9 @@ the negative result and stop — this is the honest off-ramp.
   the `bench/pkg-dogfood/` A/B harness. The §5 falsification **has been RUN**; its
   pre-registered thresholds now have a result — [`bench/pkg-dogfood/RESULTS.md`](../bench/pkg-dogfood/RESULTS.md).
   Still Phase-2/3 beads, not built: the live-state graph and the research↔bead N3 rule.
+- **Built since (2026-12-29):** the first item of Phase 2. `ingest_pkg.py --tree` describes every
+  skill, research record, crate and conformance floor. It writes a build output, not a committed
+  file. See [`crates/sparq-kb/README.md`](../crates/sparq-kb/README.md).
 - **Read against `origin/main`:** the §2 ontology-reuse foundation, the §3
   structure-aware vector surfaces, and the §3.2 KGE-ablation verdict are on
   `origin/main` only — a behind local `main` lacks them; they are not fabricated.

@@ -308,7 +308,7 @@ Why it, over the others:
 
 The baseline that §1/§2 used to call missing **now exists** — the `bench/dict`
 harness ([OPUS-4.8] sq-9w0t; `bench/dict/README.md`, registered in
-`bench/benchmarks.toml` as `dict-baseline`) measures all three metrics below
+`bench/benchmarks.d/` as `dict-baseline`) measures all three metrics below
 on the two named shapes (Wikidata-shaped + the prefix-rich Uniprot-shaped vocab),
 via the production `Graph::load_reader_parallel` ingest path. It reports the
 bytes/term + composition figures as DETERMINISTIC, load-robust numbers and the

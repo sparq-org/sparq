@@ -11,6 +11,8 @@ mod https;
 #[cfg(windows)]
 mod maa;
 #[cfg(windows)]
+mod request_key;
+#[cfg(windows)]
 mod run;
 #[cfg(windows)]
 mod tpm;

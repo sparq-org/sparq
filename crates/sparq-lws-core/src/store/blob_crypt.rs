@@ -393,6 +393,11 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
                 this.cache_key(id, &mut *this.key_slot(id).await.lock().await, cached);
             }
         }
+        // Only the writer creates the key directory. A replica receives it
+        // and every wrapped-key record through the same index as the bodies.
+        if this.records.index.lifecycle().is_replica() {
+            return Ok(this);
+        }
         // A directory has no byte-plane object. Reopening preserves its child edges.
         this.records
             .index

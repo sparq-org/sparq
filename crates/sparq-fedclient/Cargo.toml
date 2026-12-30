@@ -73,9 +73,6 @@ pattern_probe = ["fedclient"]
 # REUSE: the cost-based planner + StreamJoin operator (planner-bridge §4.2, physical
 # exec §4.4). Optional + only enabled by `fedclient` so the default build pulls nothing.
 sparq-fedplan = { path = "../sparq-fedplan", optional = true }
-# REUSE: the SERVICE SRJ transport + VALUES bind-join + SSRF egress guard + local BGP
-# eval (source adapters §4.1, pushdown §4.3). The arrow points INTO the engine only.
-sparq-engine = { path = "../sparq-engine", optional = true }
 # Term model + SPARQL algebra (already in the tree) for the source/query surface.
 oxrdf = { workspace = true, optional = true }
 spargebra = { workspace = true, optional = true }
@@ -88,10 +85,17 @@ rustc-hash = { workspace = true, optional = true }
 # `fedclient` tree gains no new crate. Version pinned to match.
 serde_json = { version = "1", optional = true }
 sparq-core = { path = "../sparq-core", default-features = false, optional = true }
+# An offline plan needs no native thread pool.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+sparq-engine = { path = "../sparq-engine", default-features = false, optional = true }
+
 # sq-nfxl: the discovery client's blocking HTTP GET (SSRF-guarded). Native-only;
 # the discovery module gates it out of wasm. Mirrors sparq-engine's `service` ureq config so
 # the resolved dependency is the SAME crate/version (no new tree growth on a default build).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# REUSE: the SERVICE SRJ transport + VALUES bind-join + SSRF egress guard + local BGP
+# eval (source adapters §4.1, pushdown §4.3). The arrow points INTO the engine only.
+sparq-engine = { path = "../sparq-engine", optional = true }
 # sq-g2xs: ureq 3 (was 2) — drops the unmaintained `rustls-pemfile` (RUSTSEC-2025-0134).
 # `rustls,platform-verifier` is the faithful successor of ureq 2's `tls,native-certs` (rustls TLS +
 # OS-trust-store cert validation). Mirrors sparq-engine's `service` ureq config so the resolved

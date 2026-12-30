@@ -13,12 +13,40 @@
 //! ```
 #![forbid(unsafe_code)]
 
-use sparq_policy::{ValidatedPolicy, Value};
+use serde_json::json;
+use sparq_policy::{Containment, Overlap, PolicyPreview, Value, MAX_PREVIEW_BYTES};
 use wasm_bindgen::prelude::*;
+
+const MAX_FORMAT_BYTES: usize = 64;
+const MAX_QUERY_BYTES: usize = 64 * 1024;
+
+fn parse(rdf: &str, format: &str) -> Result<Policy, String> {
+    if format.len() > MAX_FORMAT_BYTES {
+        return Err(format!("Format exceeds {MAX_FORMAT_BYTES} bytes"));
+    }
+    // A longer text is refused below without a parse.
+    if rdf.len() <= MAX_PREVIEW_BYTES {
+        sparq_core::untrusted::check_untrusted(rdf.as_bytes(), format, None)?;
+    }
+    PolicyPreview::parse(rdf, format)
+        .map(Policy)
+        .map_err(|e| e.to_string())
+}
+
+/// Apply the desktop preview's default-graph semantics to a query on an already filtered store.
+#[wasm_bindgen(js_name = wrapForView)]
+pub fn wrap_for_view(query: &str) -> Result<String, JsError> {
+    if query.len() > MAX_QUERY_BYTES {
+        return Err(JsError::new(&format!(
+            "Query exceeds {MAX_QUERY_BYTES} bytes"
+        )));
+    }
+    sparq_solid::wrap_for_view_opt_in(query).map_err(|e| JsError::new(&e))
+}
 
 /// A parsed ODRL policy.
 #[wasm_bindgen]
-pub struct Policy(ValidatedPolicy);
+pub struct Policy(PolicyPreview);
 
 #[wasm_bindgen]
 impl Policy {
@@ -27,19 +55,86 @@ impl Policy {
     /// ambiguous or malformed. A document without ODRL rules is a policy that denies everything.
     #[wasm_bindgen(constructor)]
     pub fn new(rdf: &str, format: &str) -> Result<Policy, JsError> {
-        sparq_policy::parse_policy_str(rdf, format)
-            .map(Policy)
-            .map_err(|e| JsError::new(&e))
+        parse(rdf, format).map_err(|e| JsError::new(&e))
+    }
+
+    /// The IRI to which a new rule can be attached, if the policy has one.
+    #[wasm_bindgen(getter)]
+    pub fn iri(&self) -> Option<String> {
+        self.0.policy().iri.clone()
+    }
+
+    /// Rule summaries as JSON. The rule ids also identify the two sides of a conflict.
+    pub fn rules(&self) -> String {
+        let mut rows = Vec::new();
+        for (kind, rules) in [
+            ("permission", &self.0.policy().permissions),
+            ("prohibition", &self.0.policy().prohibitions),
+        ] {
+            for rule in rules {
+                rows.push(json!({
+                    "kind": kind, "id": rule.id, "action": rule.action.0,
+                    "target": rule.target, "assignee": rule.assignee, "assigner": rule.assigner,
+                    "constraints": rule.constraints.len() + rule.logical_constraints.len(),
+                    "duties": rule.duties.len(),
+                }));
+            }
+        }
+        serde_json::Value::Array(rows).to_string()
+    }
+
+    /// JSON pairs with their shared action, target and degree of overlap.
+    #[wasm_bindgen(js_name = detectConflicts)]
+    pub fn detect_conflicts(&self) -> String {
+        let conflicts = sparq_policy::detect_conflicts(self.0.policy())
+            .into_iter()
+            .map(|c| {
+                json!({
+                    "permission": c.permission_id, "prohibition": c.prohibition_id,
+                    "action": c.action, "target": c.target,
+                    "overlap": match c.overlap {
+                        Overlap::Certain => "certain",
+                        Overlap::Possible => "possible",
+                    },
+                })
+            })
+            .collect();
+        serde_json::Value::Array(conflicts).to_string()
+    }
+
+    /// The evaluator's refusal reason, or undefined for an admissible strategy.
+    #[wasm_bindgen(js_name = conflictAdmissibility)]
+    pub fn conflict_admissibility(&self) -> Option<String> {
+        sparq_policy::conflict_admissibility(self.0.policy()).err()
+    }
+
+    /// Does this policy allow everything the other allows?
+    pub fn contains(&self, other: &Policy) -> String {
+        match sparq_policy::contains(self.0.policy(), other.0.policy()) {
+            Containment::Contains => "contains",
+            Containment::NotContained => "notContained",
+            Containment::Unknown => "unknown",
+        }
+        .into()
     }
 
     /// Evaluates `request` against this policy.
     pub fn evaluate(&self, request: &Request) -> Decision {
-        let decision = sparq_policy::evaluate(&self.0, &request.0);
-        Decision {
-            allow: decision.allow,
-            matched_rules: decision.matched_rules,
-            unmet_constraints: decision.unmet_constraints,
-        }
+        sparq_policy::evaluate(self.0.policy(), &request.0).into()
+    }
+
+    /// Decides `action` on `target` for `party` with the collection memberships that the policy
+    /// document states. Denies where the outcome depends on an unknown membership of `party`,
+    /// and where the document has rules for part of a graph.
+    pub fn preview(&self, action: &str, target: &str, party: &str) -> Decision {
+        self.0.decide(action, target, party).into()
+    }
+
+    /// Decides whether `party` may see the named graph `graph`: as `preview` for `odrl:read`,
+    /// and no prohibition applies to another action that shows the graph.
+    #[wasm_bindgen(js_name = previewGraph)]
+    pub fn preview_graph(&self, graph: &str, party: &str) -> Decision {
+        self.0.decide_graph(graph, party).into()
     }
 }
 
@@ -115,6 +210,16 @@ pub struct Decision {
     pub unmet_constraints: Vec<String>,
 }
 
+impl From<sparq_policy::Decision> for Decision {
+    fn from(decision: sparq_policy::Decision) -> Decision {
+        Decision {
+            allow: decision.allow,
+            matched_rules: decision.matched_rules,
+            unmet_constraints: decision.unmet_constraints,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +251,73 @@ mod tests {
         assert_eq!(r.party.as_deref(), Some("urn:me"));
         assert!(r.discharged_duties.contains("urn:duty"));
         assert_eq!(r.context["urn:left"], Value::Num(1.0));
+    }
+
+    const BOTH: &str = r#"
+        @prefix odrl: <http://www.w3.org/ns/odrl/2/> .
+        <urn:p> a odrl:Set ; odrl:conflict odrl:invalid ;
+            odrl:permission <urn:may> ; odrl:prohibition <urn:no>, <urn:limited> .
+        <urn:may> odrl:action odrl:read ; odrl:target <urn:x> .
+        <urn:no> odrl:action odrl:read .
+        <urn:limited> odrl:action odrl:read ; odrl:assignee <urn:a> .
+    "#;
+
+    #[test]
+    fn rules_pairs_and_refusal_follow_the_evaluator() {
+        let policy = parse(BOTH, "turtle").unwrap();
+        let direct = sparq_policy::parse_policy_str(BOTH, "turtle").unwrap();
+        assert_eq!(policy.iri(), direct.iri);
+        let rows: serde_json::Value = serde_json::from_str(&policy.rules()).unwrap();
+        assert_eq!(rows[0]["id"], direct.permissions[0].id);
+        assert_eq!(rows[0]["kind"], "permission");
+        assert_eq!(rows[0]["target"], "urn:x");
+        assert_eq!(rows[1]["assignee"], "urn:a");
+        assert_eq!(rows[2]["kind"], "prohibition");
+        let pairs: Vec<serde_json::Value> =
+            serde_json::from_str(&policy.detect_conflicts()).unwrap();
+        let expected = sparq_policy::detect_conflicts(&direct);
+        assert_eq!(pairs.len(), expected.len());
+        assert_eq!(pairs.len(), 2);
+        for (pair, c) in pairs.iter().zip(expected) {
+            assert_eq!(pair["permission"], c.permission_id);
+            assert_eq!(pair["prohibition"], c.prohibition_id);
+            assert_eq!(pair["target"], c.target.unwrap());
+            assert_eq!(pair["action"], c.action.unwrap());
+        }
+        assert_eq!(pairs[0]["overlap"], "possible");
+        assert_eq!(pairs[1]["overlap"], "certain");
+        let reason = sparq_policy::conflict_admissibility(&direct).unwrap_err();
+        assert_eq!(policy.conflict_admissibility(), Some(reason));
+    }
+
+    #[test]
+    fn three_containment_answers() {
+        let broad = parse(
+            r#"@prefix odrl: <http://www.w3.org/ns/odrl/2/> .
+            <urn:p> odrl:permission [ odrl:action odrl:use ] ."#,
+            "turtle",
+        )
+        .unwrap();
+        let empty = parse("", "turtle").unwrap();
+        let refused = parse(BOTH, "turtle").unwrap();
+        assert_eq!(broad.contains(&empty), "contains");
+        assert_eq!(empty.contains(&broad), "notContained");
+        assert_eq!(broad.contains(&refused), "unknown");
+        assert_eq!(broad.conflict_admissibility(), None);
+    }
+
+    #[test]
+    fn refuses_oversized_inputs_before_comparing_rules() {
+        assert!(parse(&" ".repeat(262_145), "turtle").is_err());
+        assert!(parse("", &"x".repeat(65)).err().unwrap().contains("Format"));
+        let head = "@prefix odrl: <http://www.w3.org/ns/odrl/2/> .";
+        let many = "<urn:p> odrl:permission [ odrl:action odrl:read ] .".repeat(97);
+        assert!(parse(&format!("{head}{many}"), "turtle")
+            .err()
+            .unwrap()
+            .contains("rules"));
+        let term = "a".repeat(4096);
+        let long = format!("{head}<urn:p> odrl:permission [ odrl:action <urn:{term}> ] .");
+        assert!(parse(&long, "turtle").err().unwrap().contains("action"));
     }
 }

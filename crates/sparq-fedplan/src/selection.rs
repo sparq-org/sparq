@@ -9,9 +9,8 @@
 //! **impossible**. Three prune rules, each firing only on positive evidence:
 //!
 //! 1. **Bound-predicate prune** — when the pattern's predicate is a bound IRI and the
-//!    source's predicate capability set (its `void:propertyPartition`s, which *are* the
-//!    complete set of predicates it holds) does not contain it. A source with no triple
-//!    using predicate `p` cannot match `?s p ?o` — provably.
+//!    source's property partitions omit it. Class partitions also establish coverage of
+//!    `rdf:type`.
 //! 2. **Authority prune** (subject / object positions) — when a position is a bound IRI
 //!    whose authority is *not* in the source's authority capability set, AND that set is
 //!    declared **complete** ([`SourceDescriptor::authorities_complete`]). A
@@ -156,10 +155,11 @@ fn retrieval_rank(src: &SourceDescriptor) -> (bool, u64) {
 /// contribute. **Recall-safe**: returns `true` on any uncertainty; returns `false` only
 /// on positive evidence of non-contribution.
 fn can_contribute(tp: &TriplePattern, src: &SourceDescriptor) -> bool {
-    // Rule 1 — bound-predicate prune. The predicate partition set is the COMPLETE set
-    // of predicates the source holds, so a bound predicate absent from it ⇒ no match.
+    // A class partition is direct evidence for rdf:type triples, even when the property
+    // partitions omit rdf:type. Rule 3 still removes a bound class that is not declared.
     if let Some(p) = tp.predicate_iri() {
-        if !src.has_predicate(p) {
+        let typed = p == RDF_TYPE && src.declares_any_class();
+        if !src.has_predicate(p) && !typed {
             return false;
         }
     }
@@ -209,8 +209,7 @@ fn estimate_cardinality(tp: &TriplePattern, src: &SourceDescriptor) -> f64 {
         return src.total_triples.max(1) as f64;
     };
     let Some(part) = src.predicate(p) else {
-        // Prune kept it but predicate absent — only reachable for non-IRI predicate;
-        // be conservative.
+        // A matching class can keep a pattern without predicate statistics.
         return src.total_triples.max(1) as f64;
     };
     let triples = part.triples.max(1) as f64;
@@ -338,6 +337,35 @@ mod tests {
             var("o"),
         )]);
         assert!(!select_sources(&local, &srcs)[0].is_empty());
+    }
+
+    #[test]
+    fn declared_class_keeps_type_pattern_with_or_without_type_partition() {
+        let bgp = Bgp::new(vec![
+            TriplePattern::new(var("s"), iri(RDF_TYPE), iri("urn:D")),
+            TriplePattern::new(var("s"), iri(RDF_TYPE), iri("urn:other")),
+            TriplePattern::new(var("s"), iri("urn:missing"), iri("urn:D")),
+            TriplePattern::new(var("s"), iri(RDF_TYPE), var("class")),
+        ]);
+        for include_type in [true, false] {
+            let mut builder = SourceDescriptor::builder(SourceId::new("S"))
+                .predicate(pred("urn:p", 2, 1, 1))
+                .class(ClassPartition {
+                    class: "urn:D".into(),
+                    entities: 4,
+                });
+            if include_type {
+                builder = builder.predicate(pred(RDF_TYPE, 4, 4, 1));
+            }
+            let selected = select_sources(&bgp, &[builder.build()]);
+            assert_eq!(
+                selected[0].candidates.len(),
+                1,
+                "rdf:type listed: {include_type}"
+            );
+            assert!(selected[1].is_empty() && selected[2].is_empty());
+            assert!(!selected[3].is_empty(), "rdf:type listed: {include_type}");
+        }
     }
 
     #[test]

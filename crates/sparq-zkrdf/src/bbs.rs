@@ -3,7 +3,6 @@
 //! uses the same core operations under a separate identifier (section 3.8).
 use crate::curve::{self, scalar_bytes, text, Key, Point, Scalar, Term};
 use crate::{Error, Result};
-use elliptic_curve::hash2curve::{ExpandMsg, ExpandMsgXmd, Expander};
 use ff::Field;
 // The guest backend has methods of its own with these names.
 #[cfg_attr(target_os = "zkvm", allow(unused_imports))]
@@ -13,8 +12,8 @@ use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+use zeroize::Zeroizing;
 
-type Xmd = ExpandMsgXmd<Sha256>;
 const API: &[u8] = b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_H2G_HM2S_";
 pub(crate) const RDF: &[u8] = b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_V1_";
 const P1: &str = "a8ce256102840821a3e94ea9025e4662b205762f9776b3a766c872b948f1fd225e7c59698588e70d11406d161b4e28c9";
@@ -40,24 +39,33 @@ fn point(bytes: &[u8]) -> Result<Point> {
         .ok_or(Error::InvalidProof)
 }
 
-/// Issuer signing key. Keep this private.
-pub struct SecretKey(Scalar);
+/// Issuer signing key. Keep this private. Dropping it overwrites the stored key.
+// The scalars of the backends are copy types without a wipe, so keep the bytes.
+pub struct SecretKey(Zeroizing<[u8; 32]>);
 
 impl SecretKey {
     pub fn generate() -> Self {
-        Self(random())
+        Self::new(random())
     }
 
     pub fn from_bytes(bytes: &[u8; 32]) -> Result<Self> {
-        scalar(bytes).map(Self).map_err(|_| Error::InvalidKey)
+        scalar(bytes).map(Self::new).map_err(|_| Error::InvalidKey)
+    }
+
+    fn new(scalar: Scalar) -> Self {
+        Self(Zeroizing::new(scalar_bytes(&scalar)))
+    }
+
+    fn scalar(&self) -> Scalar {
+        curve::scalar_from_bytes(&self.0).expect("a checked scalar")
     }
 
     // Derive the issuer's order key once per issuance. Only this
     // profile-specific key is used to authenticate individual lines.
     pub(crate) fn statement_order(&self, header: &[u8]) -> impl Fn(&str) -> [u8; 32] {
-        use hmac::{Hmac, Mac};
-        let mut derive = Hmac::<Sha256>::new_from_slice(&scalar_bytes(&self.0))
-            .expect("HMAC accepts any key length");
+        use hmac::{Hmac, KeyInit, Mac};
+        let mut derive =
+            Hmac::<Sha256>::new_from_slice(self.0.as_slice()).expect("HMAC accepts any key length");
         derive.update(b"SPARQ_ZKRDF_LINE_ORDER_KEY_");
         derive.update(header);
         let mut mac = Hmac::<Sha256>::new_from_slice(&derive.finalize().into_bytes())
@@ -71,7 +79,7 @@ impl SecretKey {
     }
 
     pub fn public_key(&self) -> PublicKey {
-        PublicKey(Key::of(&self.0))
+        PublicKey(Key::of(&self.scalar()))
     }
 }
 
@@ -230,9 +238,7 @@ fn generators(api: &'static [u8], count: usize) -> Vec<Arc<Generator>> {
     let dst = [api, b"SIG_GENERATOR_DST_"].concat();
     let expand = |input: &[&[u8]]| {
         let mut out = [0; 48];
-        Xmd::expand_message(input, &[&seed_dst], 48)
-            .unwrap()
-            .fill_bytes(&mut out);
+        curve::expand_message(input, &seed_dst, &mut out);
         out
     };
     let mut sequence = found.unwrap_or_else(|| Sequence {
@@ -300,14 +306,16 @@ impl Parameters {
     }
 
     pub(crate) fn sign(&self, key: &SecretKey, messages: &[Scalar]) -> Result<Signature> {
-        let mut input = scalar_bytes(&key.0).to_vec();
+        // The whole capacity, so that growth leaves no copy of the key behind.
+        let mut input = Zeroizing::new(Vec::with_capacity(32 * (messages.len() + 2)));
+        input.extend(key.0.as_slice());
         for m in messages {
             input.extend(scalar_bytes(m));
         }
         input.extend(scalar_bytes(&self.domain));
         let e = h2s(self.api, &input);
         let inverse =
-            Option::<Scalar>::from((key.0 + e).invert()).ok_or(Error::InvalidSignature)?;
+            Option::<Scalar>::from((key.scalar() + e).invert()).ok_or(Error::InvalidSignature)?;
         let a = self.b(messages) * inverse;
         if e == curve::ZERO || a == Point::identity() {
             return Err(Error::InvalidSignature);

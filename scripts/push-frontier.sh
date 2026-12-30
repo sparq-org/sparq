@@ -473,7 +473,7 @@ done < <(git -C "$ROOT" worktree list --porcelain 2>/dev/null || true)
 is_inflight() {
   local id="$1"
   [ -n "$PR_BLOB" ] || return 1
-  printf '%s\n' "$PR_BLOB" | grep -qiF -- "$id"
+  grep -qiF -- "$id" <<< "$PR_BLOB"
 }
 
 # --- 1b. HELD-scope detection (sq-751l) ------------------------------------------------
@@ -493,7 +493,7 @@ if command -v gh >/dev/null 2>&1; then
   pr514_state="$(gh pr view 514 --json state -q .state 2>/dev/null || true)"
   if [ "$pr514_state" = "OPEN" ]; then
     HELD_ZK_VALUE_LANE=1
-  elif [ -z "$pr514_state" ] && printf '%s\n' "$PR_BLOB" | grep -qiF -- "$HELD_514_BRANCH"; then
+  elif [ -z "$pr514_state" ] && grep -qiF -- "$HELD_514_BRANCH" <<< "$PR_BLOB"; then
     # gh pr view failed (e.g. rate-limited) but the design branch is in the open-PR blob.
     HELD_ZK_VALUE_LANE=1
   fi

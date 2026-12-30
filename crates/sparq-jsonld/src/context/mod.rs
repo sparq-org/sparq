@@ -339,16 +339,36 @@ impl TermDefinition {
     /// True iff two definitions are equal ignoring only the `@protected` flag — the
     /// comparison the spec uses to decide whether a redefinition of a protected term is a
     /// no-op (allowed) or a `protected term redefinition` error.
+    ///
+    /// The order of the keys in a scoped context means nothing, and its base URL matters only if
+    /// it loads another context: two published contexts can state the same term in their own files.
     pub(crate) fn same_except_protected(&self, other: &TermDefinition) -> bool {
-        let a = TermDefinition {
-            protected: false,
-            ..self.clone()
+        let same_context = match (&self.context, &other.context) {
+            (Some(a), Some(b)) => {
+                a.json.same_value(&b.json)
+                    && (self.base_url == other.base_url || !loads_a_context(&a.json, true))
+            }
+            (a, b) => a.is_none() && b.is_none(),
         };
-        let b = TermDefinition {
+        let rest = |definition: &TermDefinition| TermDefinition {
             protected: false,
-            ..other.clone()
+            context: None,
+            base_url: None,
+            ..definition.clone()
         };
-        a == b
+        same_context && rest(self) == rest(other)
+    }
+}
+
+/// Whether a local context, or a value inside one, names another context by URL.
+fn loads_a_context(value: &Json, is_context: bool) -> bool {
+    match value {
+        Json::Str(_) => is_context,
+        Json::Arr(items) => items.iter().any(|item| loads_a_context(item, is_context)),
+        Json::Obj(members) => members
+            .iter()
+            .any(|(key, value)| loads_a_context(value, key == "@context" || key == "@import")),
+        Json::Raw(_) => false,
     }
 }
 

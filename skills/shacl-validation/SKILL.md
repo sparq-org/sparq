@@ -197,8 +197,13 @@ result breaks conformance, including nested results with custom severity IRIs.
 the RDF-1.2 reifiers of a value's asserted triple, and `sh:uniqueLang` keys on the
 `rdf:dirLangString` base direction (`@ar`, `@ar--ltr`, `@ar--rtl` are distinct keys).
 
-**SHACL Compact Syntax (SCS) parser** *(opt-in feature `scs`)* — the *parse*
-direction of the W3C SCS (`sparq_shacl::scs::…`, re-exported at the crate root):
+**SHACL Compact Syntax (SCS)** — parse it with the `sparq-shaclc` crate (`parse_strict`,
+[below](#generated-scs-parser)), then build the shapes graph with
+`sparq_shacl::graph_from_triples`.
+
+The hand-written parser in this crate *(opt-in feature `scs`)* is **deprecated**. It
+stays for one more release as a fallback (`sparq_shacl::scs::…`, re-exported at the
+crate root):
 
 ```rust
 // Parse SCS text -> SHACL shapes triples (relative IRIs + the owl:Ontology subject
@@ -219,10 +224,7 @@ corpus exercises (32/32 fixtures round-trip graph-isomorphically): directives,
 `shape`/`shapeClass`, full path expressions, `[min..max]`, `nodeKind`, bare-IRI
 `sh:datatype`-vs-`sh:class`, `@`shape-refs (`sh:node`), `param=value`, `!` (`sh:not`),
 `|` (`sh:or`), nested `{...}` shapes (`sh:node`), and `[ ... ]` arrays (`sh:in` /
-`sh:ignoredProperties`). The browser/JS surface exposes this as the opt-in
-`Store.parseShaclCompact(text, base?)` wasm binding (sq-quly) — SCS text → the shapes
-graph as a Turtle string, behind `sparq-wasm`'s non-default `scs` feature; see the
-`javascript-wasm` skill for the JS API.
+`sh:ignoredProperties`).
 
 **Shapes-graph assembly: `sh:shapesGraph` + `owl:imports`** *(opt-in feature
 `imports`, sq-uz0)* — W3C SHACL §§3.1/3.3 (shapes-graph) shapes-graph *discovery and union*, so
@@ -292,10 +294,14 @@ sparq_engine::with_local_services(&services, || sparq_engine::query_with_budget(
   view around it do not restrict it, so give it only data the query's author may read.
   `sparq-server` does not register it for that reason. `sparq-cli --features shacl` does.
 
-**Generated SCS 1.2 + extended parser — the `sparq-shaclc` crate** *(opt-in by
+<a id="generated-scs-parser"></a>
+**SCS 1.2 + extended parser — the `sparq-shaclc` crate** *(opt-in by
 being a separate crate; epic sq-tonhr)* — rdf-shuttle-generated strict/extended
-parsers from one Shuttle grammar, COEXISTING with (not replacing) the `scs`
-feature above and differential-tested against it:
+parsers from one Shuttle grammar. The browser/JS surface uses the strict one for
+`Store.parseShaclCompact(text, base?)` (SCS text → the shapes graph as a Turtle
+string, behind `sparq-wasm`'s non-default `scs` feature; see the `javascript-wasm`
+skill). It replaces the deprecated `scs` feature above and is differential-tested
+against it. The `shacl-compact-syntax` skill documents the crate:
 
 ```rust
 use sparq_shaclc::{parse, parse_strict, parse_extended, Profile, DEFAULT_BASE};
@@ -370,6 +376,13 @@ expression used in `sh:resultPath`. A path or node expression may nest up to
 A deeper one is an ill-formed construct, and so is one that refers to the same
 blank nodes so often that its parsed form is far larger than the shapes graph.
 References between shapes have no such limit.
+A list that very many shapes share, such as one `sh:in` list, is read a limited number of
+times. So are texts over 256 bytes and the queries of shapes, where each byte of a query counts
+16 times, so thousands of shapes that each use several components with long queries can be refused.
+A constraint beyond that is an ill-formed construct too, and `ShapesModel::is_incomplete` is
+true. `report.conforms` is then false, even without a result; `conforms_with_disallowed` and
+`conforms_violations_only` look at the results only, so check `is_incomplete` before you use them.
+`Inference::capped` is true when a rule was left out.
 
 ## Common recipes
 

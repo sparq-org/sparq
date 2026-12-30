@@ -103,7 +103,7 @@ if want jena-shacl; then
   fi
   log "compiling JenaShaclBench against $JENA_HOME/lib"
   javac -proc:none -cp "$JENA_HOME/lib/*" -d "$TMP/jena-classes" "$HERE/JenaShaclBench.java"
-  JENA_VER="$(java -cp "$JENA_HOME/lib/*" org.apache.jena.riot.riotcmd.riot --version 2>/dev/null | head -1 || echo "apache-jena-$JENA_VERSION")"
+  JENA_VER="$(java -cp "$JENA_HOME/lib/*" org.apache.jena.riot.riotcmd.riot --version 2>/dev/null | sed -n '1p' || echo "apache-jena-$JENA_VERSION")"
 fi
 
 # ---- 1. shared workload dir (gate shapes + the sparql-heavy set) -------------

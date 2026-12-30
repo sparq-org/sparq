@@ -143,6 +143,39 @@ fn empty_union_is_false_even_with_values() {
 }
 
 #[test]
+fn only_declared_logical_subproperties_of_annotations_count_as_skipped() {
+    for (declaration, value, skipped) in [
+        ("", ":v", 0),
+        (":myName a owl:AnnotationProperty .", ":v", 0),
+        (":myName a owl:ObjectProperty .", ":v", 1),
+        (":myName a owl:DatatypeProperty .", "\"name\"", 1),
+    ] {
+        let r = check(
+            &format!(
+                ":myName rdfs:subPropertyOf :pref . :pref a owl:AnnotationProperty .
+                 :a :myName {value} . :b :pref {value} . {declaration}"
+            ),
+            "SELECT ?x { ?x :pref ?value }",
+            None,
+            &["<urn:ex:b>"],
+        );
+        assert_eq!(r.skipped_axioms, skipped, "{declaration}");
+    }
+}
+
+#[test]
+fn unsupported_restriction_field_blocks_the_existential() {
+    let r = check(
+        "[ owl:onProperty :p ; owl:someValuesFrom owl:Thing ; owl:allValuesFrom :B ]
+         rdfs:subClassOf :A . :a :p :b .",
+        "SELECT ?x { ?x a :A }",
+        None,
+        &[],
+    );
+    assert_eq!(r.skipped_axioms, 1);
+}
+
+#[test]
 fn ontology_inclusion_is_not_a_store_dependency() {
     let r = check(
         ":A rdfs:subClassOf :B . :a a :A . :b a :B .",

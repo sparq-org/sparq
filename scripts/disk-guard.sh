@@ -147,7 +147,7 @@ main_target_build_busy() {
   local main="${1%/}"
   command -v pgrep >/dev/null 2>&1 || return 0   # cannot tell ⇒ assume busy ⇒ keep
   # Any cargo/rustc/rustdoc process at all, whose command line references the main path.
-  if pgrep -af 'cargo|rustc|rustdoc' 2>/dev/null | grep -qF -- "$main"; then
+  if pgrep -af 'cargo|rustc|rustdoc' 2>/dev/null | grep -F -- "$main" >/dev/null; then
     return 0   # busy
   fi
   return 1     # idle

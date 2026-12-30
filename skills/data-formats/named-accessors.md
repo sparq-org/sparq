@@ -35,11 +35,14 @@ until a later swap publishes the new base.
 
 Create and drop update only their own manifest entries. Removing an internal in-memory
 attachment does not remove its declaration on disk; use durable drop methods to update the
-persisted set. The public accessors refuse moving durable children. Writable opens load the
-complete declared tree, including nested named graphs, before cleaning undeclared slots under
-the exclusive directory lock. Cleanup preserves separate root stores, unmarked store images
+persisted set. The public accessors refuse moving durable children. A named graph opens on
+first access, so damage in one is reported there and not by the open; call `open_all_named()`
+to check them all. Undeclared slots are cleaned under the exclusive directory lock only once
+the complete declared tree, including nested named graphs, is open: by the open itself when it
+leaves none unopened, otherwise by a compaction or vacuum. Cleanup preserves separate root stores, unmarked store images
 and directories containing held locks. Read-only opens leave undeclared slots alone. A cleanup warning names any undeclared slot left in place.
-An invalid declared layout refuses the open before cleanup removes any slot. A linked `named/`
+An invalid manifest refuses the open. An invalid slot refuses access to that graph and stops
+cleanup before it removes any slot. A linked `named/`
 container is refused. Layout invalidation records accumulate between whole-tree rewrites;
 ordinary slot removals do not scan those records, and a whole-tree swap prunes them.
 

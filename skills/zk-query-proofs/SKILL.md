@@ -83,6 +83,11 @@ Omit `vcq:verifiedIssuer` everywhere. Both compilers return `Error::DuplicateCre
 for equal issuer IRIs and canonical quads, regardless of salt or signing key.
 Both signature modes enforce this in the proof. Verifying revealed Merkle signatures
 alone cannot detect reissuance with a different salt.
+
+Use one Merkle member across the input, matching the opening profile. Graph assembly
+checks the member before assigning names and returns `Error::Invalid("credential opening suite")`
+for a mismatch. Use `Credential::cells` for signed credentials and
+`interp::CredentialCells::supplied(quads)` for unauthenticated operator fixtures.
 Equality compares compatible values, including promoted numbers. Well-typed literals
 from disjoint supported families compare false, including a language string against
 a plain string or number. For two distinct literal terms, an ill-typed literal or
@@ -400,7 +405,82 @@ including final line feeds, raw P-256 signature and compressed SEC1 key.
 Use Appendix A escapes, including U+FFFE and U+FFFF. An optional `created` is
 an XSD 1.1 dateTime of up to 32 bytes. Keep its signed fractional seconds intact.
 The [profile](../../crates/sparq-zk-query/README.md#w3c-ecdsa-rdfc-2019)
-refuses excess bytes. Revealed mode publishes both unsalted SHA-256 hashes.
+sets the byte limits. Revealed mode publishes both unsalted SHA-256 hashes.
+
+`capacity::OpeningProfile::Indexed { run, presence }` selects only
+`schnorr-poseidon2-merkle-pos-2026`. Use the Noir compiler and set
+`accepted_suites` to `request::INDEXED_SUITE`. The
+[merkle-credentials skill](../merkle-credentials/SKILL.md) defines the P-O-S
+index key, signed message and issuer ordering rules. For both indexed profiles,
+including full openings, `request::method` selects the provisional
+`request::INDEXED_METHOD` in the descriptor, canonical RDF and answers offer.
+Other profiles, including P-256, use `request::METHOD`.
+
+The plan hash binds the opening choice. `Plan::opens_scans_by_index` reports
+whether the plan uses paths. Both path openings require at least one scan,
+issuer authorization alone (`envelopeFeatures` is zero) and a plan built from
+unit, scan, values, join, filter, projection, distinct and slice. For holder
+binding use `LongObjects` with the original Poseidon2 Merkle member.
+
+- **Sorted range** (`presence: false`) supports `SELECT` and `ASK`, including
+  slices. Every scan must have a constant predicate and variable subject, or
+  three constants. A direct filter on the object variable can narrow the
+  prefix by at most one lower and one upper comparison in the same decimal
+  or date class. Other filters apply to the complete prefix. The circuit
+  authenticates the contiguous run and its bracketing neighbours against the
+  signed root. It checks consecutive positions, strictly increasing keys,
+  membership inside the run and the lower and upper bounds at the neighbours
+  or at positions zero and the signed count. This gives exact scans for joins
+  and proves absence with an empty run. Other eligible indexed plans use
+  full recomputation under the same indexed profile. A range that fixes the
+  object or bounds it by an interval checks the key of every opened leaf
+  against its lexical form, which makes a very large program whose native
+  proofs are not reliable. `Plan::ranges_check_object_keys` reports such a
+  plan, and the answers adapter refuses it. Under both indexed profiles a
+  filter that is not part of a range repeats the check for each row of its
+  input. That case is not reported, so keep its row capacity small.
+- **Presence** (`presence: true`) requires a positive `ASK` without
+  `LIMIT` or `OFFSET`. No scan pattern may combine a constant subject with a
+  variable predicate or object. The circuit checks
+  the paths of the selected quads and requires a true result.
+
+`bounds.openedRun` publishes `run`, a capacity of 1 through 64 per scan per
+credential. The named capacity is `Error::Capacity("opened run")`.
+Range counts every matching quad before slicing. For presence with one scan,
+no `VALUES` and at most one pushed interval as the only filter, the holder
+selects the first qualifying quad per credential in primary-tree order
+(CIRC-40) before applying the capacity.
+
+Indexed plans require the canonical envelope. Both signature modes return
+`Error::Unsupported("indexed opening requires canonical envelope")` for suite fixtures.
+Presence and range openings admit one credential per issuer. A repeated issuer
+returns `Error::Invalid("indexed issuer repeated")` even with different claims.
+An accepted opened proof thus shows, also in hidden mode, that the issuers differ
+and that no scan selected more than `run` quads of one credential. Tell the
+holder before asking for consent.
+The issuer trust leaf names the member that the profile opens. Build the policy
+with `envelope_policy::derive_for(&policy, profile)`. A root from `derive`
+authorizes keys for the ordinary member only, and an indexed request refuses it
+with `issuer authorization set`.
+Whole indexed openings and graph assembly return `Error::DuplicateCredential`
+for the same issuer and content across salts. The content value consists of the quad count and the unsalted quad
+hashes in increasing order. The host applies `indexed::check_admission` before
+rendering. For full openings, `core::ops_core_statement::check_suite_dataset`
+compares the authorized issuer and the private content digest across occupied
+slots. The dataset commitment covers the signed messages in holder order.
+Both indexed paths bind the complete result digest. Revealed mode also binds each
+message, key, verification method and authorized issuer.
+
+Ordinary and closed filter reads through private openings admit `xsd:string`
+and comparison classes `0x01`, `0x03`, `0x05` and `0x08`. Integer subtypes
+share the decimal class. A literal equal to a query constant uses that
+constant. Selectors that fix an object or carry an interval recompute the
+comparison key from each literal's lexical form in the run and both neighbours,
+with no additional datatype rule. A predicate-only selector reads no object
+key. The object limit is 65 bytes and the datatype IRI limit is 41 bytes
+for all indexed term openings. For example, the datatype IRIs for
+`xsd:int` and `xsd:integer` fit within that limit. Longer integer subtype
+IRIs such as `xsd:unsignedInt` require a larger datatype backing.
 
 Generate a supplied-cell operator program directly from the lowered plan with
 `codegen::generate_operator_fixture(&plan)`. Use `Request::new_operator_fixture`
@@ -523,6 +603,7 @@ Stage 1 (`sparq-zk`):
 - `sig::IssuerSignatureScheme` (sq-1hsl, the **OFF-circuit signature seam** — an OPEN trait, distinct from the CLOSED in-circuit `CommitmentMethod` enum because signature verification is verifier-side): `cryptosuite_iri() -> &str`, `verify_message(pk_hex, &Fr m, sig_hex) -> bool` (fail-closed, never panics), `in_circuit() -> InCircuitVerifier::{None, Native{member_hint}}` (the honest discriminator: whether a scheme has a native in-circuit verifier). `SchnorrBjjScheme` is the first/default impl — byte-for-byte the existing `public_key_from_hex`+`signature_from_hex`+`verify` path (back-compat), reporting the `hidden_issuer` native member. `resolve_signature_scheme(cryptosuite_iri) -> Option<Box<dyn IssuerSignatureScheme>>` (fail-closed; in lock step with `SignatureScheme::from_cryptosuite_iri`) and `verify_commitment_with_scheme(cryptosuite_iri, pk_hex, &Fr m, sig_hex) -> bool` (resolve + verify; no default fallback) compose the seam — independent of the commitment-method axis. The trait is the additive extension point for a second verifier-side scheme (an EdDSA/ECDSA-over-a-VC ingest bridge); only the Schnorr scheme is implemented today, and the trait asserts **no** soundness/privacy property (estate NOT externally audited, sq-qhy4). <!-- privacy-claims-allow: open trait BOUNDARY + Schnorr impl moved behind it byte-unchanged; only the in-tree Schnorr scheme is implemented; explicitly asserts no soundness/privacy property; sq-qhy4 -->
 - `secprop::*` (sq-bevd3, behind the OFF-by-default **`secprop-annotations`** feature — the machine-readable form of `research/zk-configurable-commitment-security.md` §4, the per-method security posture): a STATIC annotation graph (`ontologies/secprop-methods.ttl`) keyed on the `zk:scheme`/`zk:cryptosuite` IRIs the registry records, parsed to a typed model via `parse_annotations() -> BTreeMap<String, MethodAnnotations>`. Each `MethodAnnotations { method, assertions }` holds `PropertyAssertion { property, level, assurance: Assurance::{Proven, Claimed, Conjectured}, audit_status, assumption, scope: Scope::{QueryProofLayer, SourceLayerOnly} }`. The three over-claim GUARDS are public: `audit_overclaim_violations(&ann)` (guard 1 — no `Proven` on a positive property while `audit_qhy4_open()` is `true`; only settled NEGATIVES `PQForgeable`/`Replayable`/`SchemeRevealed` may be `Proven`), `completeness_violations(&ann, &production_method_iris())` (guard 3 — every production-selectable `zk:scheme` is annotated), and `source_layer_transfer_violations(&ann, &constraints)` + `MethodAnnotations::admits_query_proof_property(property, level)` (guard 2 — a `SourceLayerOnly` property NEVER satisfies a query-proof constraint; `zk:sourceCryptosuite` is provenance, design §5.3). It RECORDS claims + their epistemic basis — it is **NOT** a proof; the dual-leaf soundness assertion carries an explicit `secx:IssuerHonesty` assumption (the #769-accepted INV-VL downgrade) and stays `Claimed`; `recorded_assumptions() -> BTreeMap<String, RecordedAssumptions { assumed, not_assumed }>` returns each method's `secx:assumption` and `secx:doesNotAssume` statements, the input to an ODRL `secx:forbidsAssumption` constraint (an assumption in neither set is simply not recorded); `value_only_posture()` returns the OFF-by-default research dial's prose posture (never a graph subject). The `secx:` vocabulary is single-sourced in the dependency-free `sparq-secprop-vocab` leaf crate ([#3705](https://github.com/sparq-org/sparq/issues/3705)), which owns the constants, the canonical `secprop-ext.ttl` and the one TTL drift test; this feature takes that (zero-dependency) edge, so the IRIs are imported, not redeclared. Before #3705 sparq-trust owned them and, because sparq-trust depends on sparq-zk, the reverse edge was a cycle — so they were copied here and pinned by a cross-package `include_str!` (which also broke `cargo package` for this crate). Both the copies and `LOCAL_SECX_IRIS` are gone; `SEC_PROP_NS` and `SECX_EXTERNAL_SIGN_OFF_PENDING` remain, re-exported from the leaf. Asserts NO soundness/privacy property (estate NOT externally audited, sq-qhy4); the assurance default is `Claimed` and no method is `Proven` on a positive property while sq-qhy4 is open. <!-- privacy-claims-allow: opt-in annotation graph that RECORDS claims + epistemic basis; the over-claim guards forbid Proven on a positive property while sq-qhy4 is open; explicitly asserts no soundness/privacy property; sq-qhy4 / CR-G8 -->
 - `vc_bridge::*` (sq-9c5e, behind the OFF-by-default `vc-bridge` feature — the **OFF-circuit W3C VC ingest bridge**, design §5): brings a W3C Data-Integrity VC into the commitment pipeline. `VcCryptosuite::{EddsaRdfc2022, EcdsaRdfc2019, Mldsa44Rdfc2024}` + `from_token`/`token` (fail-closed; `bbs-2023`/`ecdsa-sd-2023` never resolve HERE — they belong to the DELEGATING `vc_bridge_sd` seam below). `ecdsa-rdfc-2019` carries TWO curve profiles under one token and the token does not name the curve, so it is resolved from the issuer key by `EcdsaProfile::from_sec1_key(&[u8]) -> Result<EcdsaProfile, VcBridgeError>` (SEC1 33B/65B -> `P256`/SHA-256; 49B/97B -> `P384`/SHA-384; 67B/133B P-521 -> `UnsupportedKeyCurve`; anything else -> `MalformedPublicKey`) BEFORE the hash is taken (sq-txg1y). `verify_source_proof(credential: &[Triple], proof_config: &[Triple], suite, issuer_pk: &[u8], signature: &[u8]) -> Result<VerifiedProofOptions, VcBridgeError>` (and `verify_source_proof_by_token(.., cryptosuite_token: &str, ..)`, which resolves the W3C token fail-closed first) RDFC10-canonicalises the credential + proof-config, derives the suite's `hashData` (`proofConfigHash || documentHash`) via `hash_data_from_triples` (SHA-256, 64B — Ed25519 + ECDSA-P256) or `hash_data_from_triples_sha384` (SHA-384, 96B — ECDSA-P384), and verifies the source proof OFF-circuit with the REAL Ed25519 (`ed25519-dalek`) / ECDSA-P256 (`p256`) / ECDSA-P384 (`p384`) verify path — fail-closed (`VcBridgeError::{UnsupportedCryptosuite, UnsupportedKeyCurve, MalformedPublicKey, MalformedSignature, VerificationFailed, …}`) on a malformed/out-of-scope key/signature/cryptosuite or a non-verifying proof, never a panic. `VerifiedProofOptions { verification_method, purpose, created, expires, issuer }` holds what the signature covers; compare the method, purpose and issuer with the ones you authorize and the times with `sparq_vc::check_validity`. `ingest_verified_vc(document, credential, proof_config, suite, issuer_pk, signature, salt) -> Result<IngestedCredential, VcBridgeError>` verifies FIRST then re-commits (`commit_triples`) and returns the options as `proof_options`; `IngestedCredential::registry_entry()` records `zk:sourceCryptosuite` (the verbatim source W3C suite token) alongside `C(G)`. **Provenance only — NOT a re-verifiable in-proof property** (§5.3): the query proof binds to sparq's `Poseidon2SchnorrV1` commitment signature and does NOT re-check the VC's Data-Integrity proof in-circuit. The RDF-native surface above takes triples; the ADDITIVE `vc_bridge_json::*` layer (same `vc-bridge` feature, sq-txg1y) adds the JSON-LD **envelope** entry points — `parse_vc_json(vc_json: &str, contexts: &[(&str, &str)]) -> Result<VcEnvelope, VcBridgeError>` splits a DI-secured VC into `VcEnvelope { credential, proof_config, cryptosuite, verification_method, signature }` (strip `proof`; proof config = proof − `proofValue` with the document's `@context` per DI §3.2.2; `u`/base64url for ML-DSA-44 and `z`/base58-btc for Ed25519 and ECDSA; expand both halves with `sparq_vc::jsonld::expand` and convert them to RDF), and `verify_vc_json(vc_json, contexts, issuer_pk) -> Result<(VcEnvelope, VerifiedProofOptions), VcBridgeError>` runs the SAME off-circuit check on the result. A document with a member that JSON-LD expansion drops (an unmapped term, a `null` value) or over the limits of `sparq_vc::jsonld` is refused (`MalformedVcJson`). `contexts` IS the `@context` allowlist — NO network, an unlisted context URL is refused by name (`JsonLdExpansion`); named-graph expansion is refused, not flattened (`NamedGraphUnsupported`); a `proof` array (proof set/chain) is refused. No `did:` resolution anywhere (caller supplies resolved key bytes and must itself check `verification_method` names them). NOT externally audited (sq-qhy4); asserts no in-circuit / query-soundness property. <!-- privacy-claims-allow: opt-in OFF-circuit ingest-time DI verifier; explicitly provenance-only and NOT a re-verifiable in-proof property; asserts no in-circuit/query-soundness property; sq-qhy4 -->
+- `vc_bridge_json` converts the expanded credential and proof configuration with `sparq_jsonld::quads::to_quads` using `NoopLoader`. Named graphs are refused. JSON-LD rounding of double values can affect canonical N-Quads and signature verification.
 - `vc_bridge_sd::*` (opt-in `vc-bridge`) delegates verification of `SdPresentation` to a host `SelectiveDisclosureVerifier`. The default `UnavailableSdVerifier` refuses all suites. `verify_disclosed_proof` checks suite support before delegation. `ingest_disclosed_vc` checks the disclosure before committing its RDF subset and recording suite provenance. The detached [answer methods](../zk-answers/SKILL.md) provide `sparq_zk_answers::sd::EcdsaSd2023` for the P-256 RDF profile and `sd::Bbs2023` for baseline derived proofs with an independently supplied presentation header. The caller supplies decoded proof bytes and an authorized issuer key. This off-circuit check is research grade and externally unaudited.
 
 Stage 2 (`sparq-zk-compose`):

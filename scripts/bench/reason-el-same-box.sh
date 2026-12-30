@@ -105,7 +105,7 @@ if want elk; then
   if [ ! -f "$ELK_JAR" ]; then
     log "ELK jar unavailable ($ELK_JAR) — ELK columns will record an honest ERROR"
   else
-    ELK_VER="$(java -jar "$ELK_JAR" --version 2>/dev/null | head -1 || echo "elk-$ELK_VERSION")"
+    ELK_VER="$(java -jar "$ELK_JAR" --version 2>/dev/null | sed -n '1p' || echo "elk-$ELK_VERSION")"
     log "ELK: $ELK_VER"
   fi
 fi
@@ -141,7 +141,7 @@ for ONT in $REASON_EL_ONTOLOGIES; do
     if [[ "$URL" == *.zip ]]; then
       curl -sSL -o "$GATHER/$ONT.zip" "$URL"
       (cd "$GATHER" && unzip -oq "$ONT.zip" && \
-        find . -maxdepth 2 -iname '*.owl' | head -1 | xargs -I{} cp {} "$OWL")
+        find . -maxdepth 2 -iname '*.owl' | sed -n '1p' | xargs -I{} cp {} "$OWL")
     else
       curl -sSL -o "$OWL" "$URL"
     fi

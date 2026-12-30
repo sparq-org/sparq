@@ -2188,6 +2188,7 @@ async fn history_change_keeps_admission_through_selection(restore: bool, trash_p
                     trashed_at: crate::clock::now(),
                     deleted_by: Some(reader.into()),
                     deleter_could_read: true,
+                    rules: None,
                 },
             )
             .await

@@ -1,0 +1,41 @@
+{
+  "suite": "shacl",
+  "engines": [
+    {
+      "id": "pyshacl",
+      "label": "pySHACL",
+      "version": "0.31.0",
+      "env": "ephemeral AWS c7g.xlarge (4 vCPU arm64 Graviton), Ubuntu 24.04, quiet_box=true, commit f271b74; gathered 2026-06-16 (sq-ays7)",
+      "source": "live gather — scripts/gather-ec2.sh + report_cli_adapter.py"
+    },
+    {
+      "id": "jena-shacl",
+      "label": "Apache Jena SHACL",
+      "version": "5.2.0",
+      "env": "ephemeral AWS c7g.xlarge (4 vCPU arm64 Graviton), Ubuntu 24.04, OpenJDK (default-jdk), quiet_box=true, commit f271b74; gathered 2026-06-16 (sq-ays7)",
+      "source": "live gather — scripts/gather-ec2.sh + report_cli_adapter.py"
+    }
+  ],
+  "values": {
+    "shacl_cardinality_validate": {
+      "pyshacl": 2770805,
+      "jena-shacl": 1468099
+    },
+    "shacl_class_nodekind_validate": {
+      "pyshacl": 2774018,
+      "jena-shacl": 1482460
+    },
+    "shacl_datatype_range_validate": {
+      "pyshacl": 3600595,
+      "jena-shacl": 1666635
+    },
+    "shacl_node_paths_validate": {
+      "pyshacl": 4467148,
+      "jena-shacl": 1788495
+    },
+    "shacl_sparql_constraint_validate": {
+      "pyshacl": 27661760,
+      "jena-shacl": 2248361
+    }
+  }
+}

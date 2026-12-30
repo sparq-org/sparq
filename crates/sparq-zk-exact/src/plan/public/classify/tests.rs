@@ -352,6 +352,7 @@ fn engine_backstop_refuses_numeric_capacity_in_filters() {
     assert_eq!(budget.max_bytes, Some(16_777_216));
     assert_eq!(budget.ebv_semantics, Some(EbvSemantics::Rec2013));
     assert!(budget.strict_numeric_capacity);
+    assert!(budget.canonical_answers);
     let (query, labels) =
         parse_versioned_query(SparqlParser::new().with_preserved_path_sequences(), text).unwrap();
     let prepared = PreparedQuery::from_query_with_versions(query, labels).unwrap();

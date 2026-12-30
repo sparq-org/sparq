@@ -2,7 +2,7 @@
 # python-bindings-bench — sparq-py vs pyoxigraph vs rdflib
 
 Measures the cost of driving an RDF engine **from Python**. Registry entry:
-`python-bindings-bench` in [`bench/benchmarks.toml`](../benchmarks.toml); competitor
+`python-bindings-bench` in [`bench/benchmarks.d/python-bindings-bench.toml`](../benchmarks.d/python-bindings-bench.toml); competitor
 entries `pyoxigraph` / `rdflib` in [`bench/competitors.json`](../competitors.json).
 First-read results record: `research/gap-python-binding-2026-07.md`.
 

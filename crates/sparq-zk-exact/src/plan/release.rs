@@ -573,9 +573,14 @@ impl Program {
         let constants = constants.collect::<Vec<_>>();
         let factor = Wire::Constant(factor);
         if self.ask() {
-            return Ok((db.ask(self, &constants, &factor)?.value()?, self.blank()));
+            let answer = db
+                .ask(self, &constants, &factor)
+                .map_err(|e| db.evaluation_error(e))?;
+            return Ok((answer.value()?, self.blank()));
         }
-        let rows = db.run(self, &constants, &factor)?;
+        let rows = db
+            .run(self, &constants, &factor)
+            .map_err(|e| db.evaluation_error(e))?;
         let answer = db.any(&rows)?.value()?;
         let mut labels = std::collections::HashMap::new();
         let mut result = Select {

@@ -1927,6 +1927,37 @@ mod tests {
     }
 
     #[test]
+    fn p256_spki_and_signed_info_bytes() {
+        let pem =
+            |b64: &str| format!("-----BEGIN PUBLIC KEY-----\n{b64}\n-----END PUBLIC KEY-----");
+        let signature = STANDARD
+            .decode("ds5TY0c4RfyRd49pXltQD7btFjdgQQxPflFZ7xsW8ngzFtQNadPo/AZmxIxWa3Vzb1sqyvyFzdR6R7W6mgVRuA==")
+            .unwrap();
+        for spki in [
+            "MDkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDIgADHhhTL9R1TALzBB2cdc6zO4P/2BrHzk/ogsyxyYvFiW4=",
+            concat!(
+                "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEHhhTL9R1TALzBB2cdc6zO4P/2BrH",
+                "zk/ogsyxyYvFiW6kbDEcTi/0DdlqNlPm5FRF0y3+SG7O11x6kMahiIHAow=="
+            ),
+        ] {
+            let key = TrustKey::parse(&pem(spki)).unwrap();
+            let verify = |sig| {
+                key.verify(ECDSA_SHA256, b"<SignedInfo></SignedInfo>", sig)
+                    .unwrap()
+            };
+            assert!(verify(&signature));
+            assert!(!verify(&signature[1..]));
+            assert!(!verify(&[0; 64]));
+            let mut der = STANDARD.decode(spki).unwrap();
+            der[22] ^= 1; // Wrong named curve.
+            assert!(TrustKey::parse(&pem(&STANDARD.encode(&der))).is_err());
+            der[22] ^= 1;
+            der[27..].fill(0xff); // Coordinates outside the field.
+            assert!(TrustKey::parse(&pem(&STANDARD.encode(der))).is_err());
+        }
+    }
+
+    #[test]
     fn trust_keys_parse() {
         let key = jose::EcKey::generate("k");
         assert!(matches!(
@@ -1935,7 +1966,7 @@ mod tests {
         ));
         // A P-256 SubjectPublicKeyInfo.
         let point =
-            p256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(&key.public_key(), false);
+            p256::elliptic_curve::sec1::ToSec1Point::to_sec1_point(&key.public_key(), false);
         let mut spki = vec![0x30, 0x59, 0x30, 0x13, 0x06, 0x07];
         spki.extend_from_slice(EC_OID);
         spki.extend_from_slice(&[0x06, 0x08]);

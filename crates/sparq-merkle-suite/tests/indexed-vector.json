@@ -1,0 +1,21 @@
+{
+  "canonicalConfiguration": "_:c14n0 <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://w3id.org/security#DataIntegrityProof> .\n_:c14n0 <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-pos-2026\"^^<https://w3id.org/security#cryptosuiteString> .\n_:c14n0 <https://w3id.org/security#proofPurpose> <https://w3id.org/security#assertionMethod> .\n_:c14n0 <https://w3id.org/security#verificationMethod> <urn:method:1> .\n",
+  "canonicalDocument": "<urn:vc:1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc:1> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:1> .\n<urn:vc:1> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject:1> .\n<urn:s1> <urn:p> \"7\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+  "count": 4,
+  "indexRoot": "0x2c8da37ae34868d18b89044676e287f510ff1f7ed8fb74499305c9cf643ad6f9",
+  "issuanceSeedByte": 3,
+  "issuerDigest": "0x11a47815ef89502f32aac3a26e57dff108d0804a448e7d3dbe5e265bc7e4cc23",
+  "keySeedByte": 11,
+  "leaf": "0x01f787a108eac07820ea4f8dbd943fa49a059651ca644258a9ed5ea8de4d999e",
+  "message": "0x088de0a6468104c54954190d6b03594c8e0a61d08a96f523248ece218ba63e7f",
+  "metadata": "0x2b499eb6a807b90230c1275f09769c5339d6b6f8e1be6024865dc8b13c5a3444",
+  "position": 1,
+  "primaryRoot": "0x2b173d3628416533adfb4f59d64c1301294f08bf8fe58195d5520139c5722e81",
+  "quadHash": "0x2b1eb701f6431a6a2255005e5dd498768963de23e3940342d4de802efc0182fe",
+  "salt": "0x25e3d65263fd884de565d88789d1bb8b1afbc5a2eaab82bc180ab3d306f16cd5",
+  "siblings": [
+    "0x15026246cf071959d156eff43b51579b0d8ff402642cd6666a8814ce6ccc0e02",
+    "0x075b6e456f2e50ba2404a5b3286e1c0dc917f1e5253205feae55ea7ce5d70e28"
+  ],
+  "suiteId": "0x2649621dd24dd49c1e8131166b5457bb5d46ec7285b38c44c199936ad9c705c6"
+}

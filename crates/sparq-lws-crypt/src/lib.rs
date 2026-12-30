@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+#[cfg(feature = "attested")]
+pub mod attested;
 #[cfg(feature = "aws-kms")]
 pub mod aws_kms;
 #[cfg(feature = "azure-kv")]
@@ -18,6 +20,11 @@ mod key;
 mod local;
 mod wire;
 
+#[cfg(feature = "attested")]
+pub use attested::{
+    AttestedKeyProvider, AttestedOptions, AttestedRelease, Evidence, EvidenceRequest,
+    EvidenceSource, Grant,
+};
 #[cfg(feature = "aws-kms")]
 pub use aws_kms::{
     AwsCredentialSource, AwsCredentials, AwsKmsKeyProvider, AwsKmsOptions, ContainerToken,
@@ -33,7 +40,7 @@ pub use key::{KeyContext, KeyProvider, SecretKey, WrappedKey};
 pub use local::LocalKeyProvider;
 
 /// An error that carries no caller-supplied data or key material.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// Invalid framing, lengths, UTF-8, or key-file size.
     MalformedInput,
@@ -51,6 +58,12 @@ pub enum Error {
     ProviderUnavailable,
     /// The workload identity's credentials are missing or could not be fetched.
     CredentialsUnavailable,
+    /// The platform or its attestation service produced no usable evidence.
+    AttestationUnavailable,
+    /// The authority that guards the key refused to release it. Its answer often does not
+    /// say whether the identity or the measurement was the reason. This is not a sign of
+    /// tampering.
+    ReleaseDenied,
     /// A key-service endpoint is not a bare HTTPS (or loopback HTTP) origin.
     InvalidEndpoint,
     /// A Unix KEK file grants permissions to group or other users.
@@ -71,6 +84,8 @@ impl std::fmt::Display for Error {
             Self::AuthenticationFailed => "encryption authentication failed",
             Self::ProviderUnavailable => "key provider unavailable",
             Self::CredentialsUnavailable => "workload credentials unavailable",
+            Self::AttestationUnavailable => "attestation evidence unavailable",
+            Self::ReleaseDenied => "key release denied",
             Self::InvalidEndpoint => {
                 "key service endpoint must be an https origin with no path (http only for loopback)"
             }

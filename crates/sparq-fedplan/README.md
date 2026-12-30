@@ -46,6 +46,7 @@ let bgp = Bgp::new(vec![
     ),
 ]);
 let sources = [src];
+// Class partitions also cover rdf:type when it has no property partition.
 let selection = select_sources(&bgp, &sources);
 
 // 3. Plan the join (bind vs hash, greedy selectivity-first order).
@@ -77,7 +78,9 @@ All features are **off by default**. The crate is `forbid(unsafe_code)`.
 - `crates/sparq-fedclient` — the streaming federation client (epic sq-dnko) that
   discovers remote source capabilities, calls `select_sources` + `plan_bgp`, and
   streams results back over the HTTP transport.
-- `crates/sparq-fedplan-wasm` — the planner in the browser: JSON in, JSON out.
+- [`sparq-fedplan-wasm`](../sparq-fedplan-wasm/README.md) runs the planner in the browser.
+- [`sparq-fedclient-wasm`](../sparq-fedclient-wasm/README.md) adds SELECT parsing,
+  descriptor discovery and request planning for the workbench.
 - `AGENTS.md` — contributing guidelines.
 
 ## License

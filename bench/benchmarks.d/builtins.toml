@@ -1,0 +1,13 @@
+[[benchmark]]
+id          = "builtins"
+name        = "Scalar builtin-cost micro-benchmark"
+category    = "query"
+measures    = "materialized result rows, minimum microseconds, and derived rows/s for constant-pattern REGEX/REPLACE, RAND projection, and query-constant NOW probes; cardinality and timing fields are fail-closed"
+invoke      = "cargo build --release -p sparq-cli && bench/builtins/run.sh   # ROWS/ITERS/CLI/BUILTINS_CACHE are optional"
+source      = "bench/builtins/{run.sh,test.sh,README.md,queries/*.rq}; crates/sparq-cli/src/main.rs (query-suite bench runner)"
+dataset     = "deterministic generated N-Triples corpus under /tmp/sparq-builtin-cost; one string literal row per sequential subject"
+quiet_box_sensitive = true
+pinning     = "pin ROWS, ITERS, CLI revision, and query files; test.sh mutation-witnesses malformed/cardinality/timing output rejection"
+records_to  = "stdout Markdown table; generated corpus and raw scratch results remain outside the checkout"
+status      = "ok"
+featured    = false  # internal scalar-cost trend aid, not a comparative capability card

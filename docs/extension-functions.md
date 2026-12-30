@@ -84,5 +84,6 @@ BIND / aggregate evaluation sees it too.
   [`crates/sparq-server/README.md`](../crates/sparq-server/README.md). With
   the feature off the server carries no geometry code at all.
 
-The wasm bundle is unaffected by all of this: the registry plumbing adds no
-dependencies, and `sparq-wasm` does not depend on `sparq-geo`.
+The lean `sparq-wasm` bundle stays independent of `sparq-geo`. The optional
+[`sparq-geo-wasm`](../crates/sparq-geo-wasm/README.md) bundle installs the registry
+for each `GeoDataset` query in the browser.

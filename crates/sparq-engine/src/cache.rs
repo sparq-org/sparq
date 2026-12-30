@@ -217,7 +217,7 @@ impl ResultCache {
             version,
             query: query.clone(),
             ebv_semantics: budget.ebv_semantics.unwrap_or_default(),
-            canonical_answers: budget.canonical_answers,
+            canonical_answers: budget.wants_canonical_answers(),
             temporal_year_range: budget.temporal_year_range,
             strict_numeric_capacity: budget.strict_numeric_capacity,
         };
@@ -315,8 +315,8 @@ fn eval(
     query: &Query,
     budget: &QueryBudget,
 ) -> Result<QueryResult, String> {
-    let active = crate::active_dataset(graph, query);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = crate::active_dataset(graph, query)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = crate::view_scope(&active);
     exec::budget::with_budget(budget, || {
         let _query_base = exec::set_query_base(query.base_iri().map(|b| b.as_str()));

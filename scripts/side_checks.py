@@ -140,9 +140,11 @@ def make_plan(root: Path = ROOT) -> Plan:
     event = os.environ.get("GITHUB_EVENT_NAME", "")
     if event != "pull_request":
         return Plan(everything=f"the event is {event or 'not known'}, not a pull request")
+    # A repeated run made a new merge with main (scripts/ci-refresh-merge.sh).
+    merge = os.environ.get("REFRESHED_MERGE") or os.environ.get("GITHUB_SHA")
     try:
         commits = git("rev-list", "--parents", "-n", "1", "HEAD", root=root).split()
-        if len(commits) != 3 or commits[0] != os.environ.get("GITHUB_SHA"):
+        if len(commits) != 3 or commits[0] != merge:
             raise Unreadable("HEAD is not this run's merge of the pull request")
         return read_change(git("diff", "--raw", "-z", "--no-renames", "--no-abbrev",
                                commits[1], "HEAD", root=root))

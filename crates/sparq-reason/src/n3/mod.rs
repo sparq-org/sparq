@@ -1595,9 +1595,19 @@ struct BwCtx<'a> {
     /// the nested document's own formula key inside a `log:conclusion` closure, so two
     /// sibling nested closures at one nesting depth do not share a scope.
     scope_salt: u64,
+    /// How many builtin filters met operands that no single answer is right for
+    /// ([`Verdict::Undecided`], GH #7733). Such a row is dropped, so the solutions a
+    /// negation or aggregation reads may lack it: each compares this count around its
+    /// inner search ([`BwCtx::undecided_since`]).
+    undecided: std::cell::Cell<u64>,
 }
 
 impl BwCtx<'_> {
+    /// Whether a builtin filter was left undecided after the count read `before`.
+    fn undecided_since(&self, before: u64) -> bool {
+        self.undecided.get() != before
+    }
+
     /// The statements `parse` makes of the document parsed at run time from `text` (under
     /// `base`), with its blanks standardized apart through the run's table
     /// ([`run_shared::RunShared::parsed_formula`]). `None` when the text does not parse,
@@ -1686,6 +1696,7 @@ impl<'a> BwCtx<'a> {
             // number; `query_terms_in` makes a query's evaluation odd (see `BwPath`).
             scope: visited_depth * 2,
             scope_salt,
+            undecided: std::cell::Cell::new(0),
         }
     }
 
@@ -5468,6 +5479,7 @@ fn match_premise_admitted(
                     }
                     None => written.atoms,
                 };
+                let undecided = bw.undecided.get();
                 let matches: Vec<Binding> = match scope_term.as_ref() {
                     // log:supports searches the closure in place: no term is built.
                     Term::Formula(ts) if matches!(op, ScopeOp::Supports) => {
@@ -5512,9 +5524,13 @@ fn match_premise_admitted(
                             && (!in_backward || b.get(k).is_some() || !minted_var(k) || live_var(k, bw, path))
                     });
                 }
+                // One match settles the clause, whatever another row left undecided.
+                if !matches.is_empty() {
+                    bw.undecided.set(undecided);
+                }
                 // Every negation passes the gate, whatever it found.
                 if is_not {
-                    if negation_gate(bw) && matches.is_empty() {
+                    if negation_gate(bw) && matches.is_empty() && !bw.undecided_since(undecided) {
                         next.push(b);
                     }
                 } else {
@@ -5678,11 +5694,12 @@ fn match_premise_admitted(
                     subj
                 };
                 let Term::List(members) = &subj else { continue };
+                let undecided = bw.undecided.get();
                 match op {
                     CollectOp::CollectAll => {
                         let [template, clause, list_pat] = &members[..] else { continue };
                         let Some(sols) = solve(clause, &b, 1) else { continue };
-                        if !negation_gate(bw) {
+                        if !negation_gate(bw) || bw.undecided_since(undecided) {
                             continue;
                         }
                         // One copy of the template per solution, sized before it is built.
@@ -5710,10 +5727,15 @@ fn match_premise_admitted(
                     CollectOp::ForAll => {
                         let [ca, cb] = &members[..] else { continue };
                         let Some(sols_a) = solve(ca, &b, 0) else { continue };
-                        let holds = sols_a
-                            .iter()
-                            .all(|s| matches!(solve(cb, s, 1), Some(ss) if !ss.is_empty()));
-                        if negation_gate(bw) && holds {
+                        let holds = sols_a.iter().all(|s| {
+                            let before = bw.undecided.get();
+                            let found = matches!(solve(cb, s, 1), Some(ss) if !ss.is_empty());
+                            if found {
+                                bw.undecided.set(before);
+                            }
+                            found
+                        });
+                        if negation_gate(bw) && holds && !bw.undecided_since(undecided) {
                             next.push(b);
                         }
                     }
@@ -5800,7 +5822,16 @@ fn match_premise_admitted(
                 .filter(|nb| within_depth(nb, bw))
                 .collect();
         } else if let Some(op) = builtin(&pat[1]) {
-            bindings.retain(|b| bw.settle(eval_builtin(op, &pat[0], &pat[2], b, &bw.truncated)));
+            bindings.retain(|b| {
+                match bw.settle(eval_builtin(op, &pat[0], &pat[2], b, &bw.truncated)) {
+                    Verdict::Holds => true,
+                    Verdict::Fails => false,
+                    Verdict::Undecided => {
+                        bw.undecided.set(bw.undecided.get() + 1);
+                        false
+                    }
+                }
+            });
         } else if quantified_implication(pat) {
             bindings = join_implications(ai, pat, &bindings, bw);
         } else {
@@ -8455,9 +8486,97 @@ fn builtin(p: &Term) -> Option<Builtin> {
     None
 }
 
+/// The answer of a filter builtin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    Holds,
+    Fails,
+    /// An operand mentions a variable that no value was given to, and the answer depends on
+    /// that value (GH #7733). `∀z. z :k :v` gives `?y log:notEqualTo :m` the term `z`: it
+    /// holds for every value but `:m`, so a conclusion drawn from it would claim too much.
+    /// The row is dropped, and no negation or aggregation may read its absence.
+    Undecided,
+}
+
+impl From<bool> for Verdict {
+    fn from(holds: bool) -> Self {
+        if holds { Verdict::Holds } else { Verdict::Fails }
+    }
+}
+
+/// Whether giving values to the variables of the two different terms `a` and `b` could make
+/// them one term. A quoted formula's own universal is bound inside its formula: it is a
+/// constant here, and no value given from outside the formula can mention it.
+///
+/// `false` is exact and `true` is not: a repeated variable may be given two values, and the
+/// statements of a formula are paired without regard to each other. A search that runs out
+/// of steps answers `true`, and the cut is recorded on `run`.
+fn could_be_equal(a: &Term, b: &Term, run: &Truncation) -> bool {
+    fn all(
+        a: &[Term],
+        b: &[Term],
+        steps: &mut bounded::StepBudget,
+    ) -> Option<bool> {
+        if a.len() != b.len() {
+            return Some(false);
+        }
+        for (x, y) in a.iter().zip(b) {
+            if !go(x, y, steps)? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+    fn go(a: &Term, b: &Term, steps: &mut bounded::StepBudget) -> Option<bool> {
+        if !steps.take() {
+            return None;
+        }
+        Some(match (a, b) {
+            (Term::Var(x), Term::Var(y)) if x == y => true,
+            (Term::Var(v), t) | (t, Term::Var(v)) if !quoted_universal(v) => {
+                !frees_quoted_universal(t)
+            }
+            (Term::List(x), Term::List(y)) => all(x, y, steps)?,
+            (Term::Triple(x), Term::Triple(y)) => all(&x[..], &y[..], steps)?,
+            (Term::Formula(x), Term::Formula(y)) => {
+                // Two statements can become one, so the counts need not agree. Every
+                // statement of either side needs a possible partner on the other.
+                let mut paired = vec![false; y.len()];
+                for p in x {
+                    let mut found = false;
+                    for (q, seen) in y.iter().zip(&mut paired) {
+                        if (!found || !*seen) && all(&p[..], &q[..], steps)? {
+                            found = true;
+                            *seen = true;
+                        }
+                    }
+                    if !found {
+                        return Some(false);
+                    }
+                }
+                paired.into_iter().all(|seen| seen)
+            }
+            _ => a == b,
+        })
+    }
+    let open = |t: &Term| mentions_var(t, &|v: &str| !quoted_universal(v));
+    if !open(a) && !open(b) {
+        return false;
+    }
+    let mut steps = bounded::StepBudget::unification();
+    let answer = go(a, b, &mut steps);
+    if !run.search(steps.taken()) {
+        return true;
+    }
+    answer.unwrap_or_else(|| {
+        bounded::unification_exhausted(run);
+        true
+    })
+}
+
 /// Evaluate a filter builtin. Every fallible step inside settles into a local
 /// [`bounded::Pending`], so the caller gets a [`Bounded`] it must settle on the run.
-fn eval_builtin(op: Builtin, s: &Term, o: &Term, b: &Binding, run: &Truncation) -> Bounded<bool> {
+fn eval_builtin(op: Builtin, s: &Term, o: &Term, b: &Binding, run: &Truncation) -> Bounded<Verdict> {
     let pending = bounded::Pending::default();
     let v = eval_builtin_inner(op, s, o, b, run, &pending);
     pending.finish(v)
@@ -8470,13 +8589,25 @@ fn eval_builtin_inner(
     b: &Binding,
     run: &Truncation,
     pending: &bounded::Pending,
-) -> bool {
+) -> Verdict {
     let (Some(s), Some(o)) = (bounded::substitute(s, b, run), bounded::substitute(o, b, run)) else {
-        return false;
+        return Verdict::Fails;
     };
-    match op {
-        Builtin::LogEq => s == o,
-        Builtin::LogNe => s != o,
+    if matches!(op, Builtin::LogEq | Builtin::LogNe) {
+        return if s == o {
+            Verdict::from(op == Builtin::LogEq)
+        } else if could_be_equal(&s, &o, run) {
+            Verdict::Undecided
+        } else {
+            Verdict::from(op == Builtin::LogNe)
+        };
+    }
+    // A comparison of values has none to read in a variable.
+    if [&s, &o].into_iter().any(|t| matches!(t, Term::Var(v) if !quoted_universal(v))) {
+        return Verdict::Undecided;
+    }
+    Verdict::from(match op {
+        Builtin::LogEq | Builtin::LogNe => unreachable!("compared above"),
         Builtin::StrContains
         | Builtin::StrStarts
         | Builtin::StrEnds
@@ -8490,7 +8621,9 @@ fn eval_builtin_inner(
         | Builtin::StrEqIgnCase
         | Builtin::StrNeIgnCase
         | Builtin::StrContainsRoughly => {
-            let (Some(x), Some(y)) = (lex(&s), lex(&o)) else { return false };
+            let (Some(x), Some(y)) = (lex(&s), lex(&o)) else {
+                return Verdict::Fails;
+            };
             match op {
                 Builtin::StrContains => x.contains(y),
                 Builtin::StrStarts => x.starts_with(y),
@@ -8522,7 +8655,7 @@ fn eval_builtin_inner(
             // XPath numeric type promotion by datatype (GH #6745): exact for
             // integer/decimal pairs, IEEE in the float or double tier.
             let (Some(x), Some(y)) = (cmp_num(&s, false), cmp_num(&o, false)) else {
-                return false;
+                return Verdict::Fails;
             };
             let ord = cmp_promoted(x, y);
             use std::cmp::Ordering::{Equal, Greater, Less};
@@ -8536,7 +8669,7 @@ fn eval_builtin_inner(
                 _ => unreachable!(),
             }
         }
-    }
+    })
 }
 
 registry_enum! {

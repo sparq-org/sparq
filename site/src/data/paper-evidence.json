@@ -715,11 +715,11 @@
       "total": 14,
       "diff": 2,
       "competitors": ["Oxigraph", "QLever", "Virtuoso"],
-      "source": "bench/dashboard/competitors.json same_box_comparisons[suite='sp2b'] (git 0ab87b2a) — rows[].count_match (the per-query count_crosscheck.all_agree), copied by scripts/bench/ingest-canonical-competitors.mjs from the raw envelopes at bench/canonical-competitor-results/2026-07-07/",
+      "source": "bench/dashboard/competitors.d/sp2b.same-box.json (git 0ab87b2a) — rows[].count_match (the per-query count_crosscheck.all_agree), copied by scripts/bench/ingest-canonical-competitors.mjs from the raw envelopes at bench/canonical-competitor-results/2026-07-07/",
       "binding": {
         "kind": "json-count",
-        "file": "bench/dashboard/competitors.json",
-        "pointer": "/same_box_comparisons/[suite=sp2b]/rows",
+        "file": "bench/dashboard/competitors.d/sp2b.same-box.json",
+        "pointer": "/rows",
         "where": {"count_match": true}
       },
       "note": "SP2Bench queries whose solution count agreed with all responding engines and the expected-row oracle in this run. Report the disagreements on q08 and q12b. This compares counts only and supports no speed claim."
@@ -734,11 +734,11 @@
       "total": 16,
       "diff": 0,
       "competitors": ["Oxigraph", "QLever", "Virtuoso"],
-      "source": "bench/dashboard/competitors.json same_box_comparisons[suite='watdiv'] (git 0ab87b2a) — rows[].count_match (the per-query count_crosscheck.all_agree), copied by scripts/bench/ingest-canonical-competitors.mjs from the raw envelopes at bench/canonical-competitor-results/2026-07-07/",
+      "source": "bench/dashboard/competitors.d/watdiv.same-box.json (git 0ab87b2a) — rows[].count_match (the per-query count_crosscheck.all_agree), copied by scripts/bench/ingest-canonical-competitors.mjs from the raw envelopes at bench/canonical-competitor-results/2026-07-07/",
       "binding": {
         "kind": "json-count",
-        "file": "bench/dashboard/competitors.json",
-        "pointer": "/same_box_comparisons/[suite=watdiv]/rows",
+        "file": "bench/dashboard/competitors.d/watdiv.same-box.json",
+        "pointer": "/rows",
         "where": {"count_match": true}
       },
       "note": "WatDiv queries whose solution count agreed with all responding engines and the expected-row oracle in this run. This compares counts only and supports no speed claim."

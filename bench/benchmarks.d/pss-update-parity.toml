@@ -1,0 +1,17 @@
+# sq-b4lo / gh-52 — the WRITE-PATH companion to qlever-olympics (READ path):
+# asserts sparq's single sequenced writer is parity-or-better vs QLever-over-HTTP on the
+# PSS interactive LDP-CRUD update set (the documented N-readers/1-writer serving-contract
+# acceptance bar). Differential: fires the SAME updates at both live endpoints on one box.
+[[benchmark]]
+id          = "pss-update-parity"
+name        = "sparq vs QLever — PSS write-path parity (single-writer acceptance bar)"
+category    = "serve"
+measures    = "per-update HTTP commit latency p50/p99/max + sustained writes/s for sparq vs QLever over the SAME PSS LDP-CRUD update set; parity gate exits 1 iff sparq p99 > QLever p99 × tolerance (default 1.0 = parity-or-better, the gh-52 binding criterion)"
+invoke      = "cargo run -p sparq-server --release -- --addr 127.0.0.1:7020   # writable sparq\n              ../../.qlever-venv/bin/qlever start                            # writable QLever on :7019 (see bench/qlever-olympics/README.md)\n              python3 bench/pss-update-set/compare.py 200 --qlever-token <ACCESS_TOKEN>   # the differential gate"
+source      = "bench/pss-update-set/{compare.py,README.md}; update shapes mirror crates/sparq-server/tests/named_graphs.rs (gh-47) + bench/serve/src/bin/pss_update_throughput.rs"
+dataset     = "none — generated interactive LDP-CRUD updates (put_document / set_acl / delete_document), --iters count; NOT bulk ingest"
+quiet_box_sensitive = true
+pinning     = "both engines live on ONE box in ONE run (the only fair way to assert a RELATIVE bar); QLever numbers are machine-specific and intentionally NOT committed (repo hygiene: no hard-coded perf); record the QLever image DIGEST + host env when reporting"
+records_to  = "stdout; the parity verdict is the gate (exit 1 on regression)"
+status      = "ok"  # external-cost (needs a running QLever); the relative gate is the regression check, not a stored number
+featured    = false  # external-cost differential harness, not a dashboard-promoted capability suite

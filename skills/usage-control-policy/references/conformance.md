@@ -23,10 +23,12 @@ implementing — through the real `evaluate` path — `odrl:LogicalConstraint`
 `odrl:PartyCollection` / `odrl:AssetCollection` membership matching, and the
 `odrl:use` action hierarchy (`use` subsumes its sub-actions but **not** the
 ownership-`transfer` subtree — so a `use` permission is Active for `read`/`write` but
-Inactive for `sell`). The **1** remaining case is a documented **not-implemented**
-divergence — a duty whose discharge state is unknown (`report:NonSet`); sparq is
-fail-closed (a duty must be explicitly discharged) where SolidLab treats a
-not-violated duty as active. It does NOT count as a failure and does NOT gate. Fetch
+Inactive for `sell`). The **1** remaining case (059) is a documented divergence of
+the default evaluation — a duty whose discharge state is unknown (`report:NonSet`):
+`evaluate` is fail-closed (a duty must be explicitly discharged) where SolidLab treats
+a not-violated duty as active. It does NOT count as a failure and does NOT gate. The
+runner also decides every case with the opt-in `DutyMode::UnlessViolated`, under which
+all 68 must pass; the floor, EARL report and results table cover the default only. Fetch
 with `bash scripts/fetch-odrl-suite.sh` (the data is never committed); the runner
 self-skips cleanly when the fetched dir is absent. Run:
 `cargo test -p sparq-policy --test odrl_test_suite -- --nocapture`.

@@ -145,12 +145,12 @@ COUNT_LINE_RE = re.compile(
 )
 RATCHET_RE = re.compile(r"^\s*RATCHET=(\d+)\s*$", re.M)
 # The ratchet a job ADVERTISES in its own `name:` — `name: Inference conformance
-# (ratchet >= 1967 pass+divergence)`. Anchored on a JOB-level key: a step's
+# (ratchet >= 1969 pass+divergence)`. Anchored on a JOB-level key: a step's
 # `- name:` carries the leading dash and so cannot match.
 JOB_NAME_RATCHET_RE = re.compile(
     r"^[ \t]*name:[^\n]*\(ratchet >= (\d+) pass\+divergence\)[ \t]*$", re.M
 )
-# `/// * inference 1967 — `ci.yml` job `inference-conformance` (`RATCHET=1967`).`
+# `/// * inference 1969 — `ci.yml` job `inference-conformance` (`RATCHET=1969`).`
 DOC_FLOOR_RE = re.compile(
     r"^\s*///\s*\*\s*(?P<name>\S+)\s+(?P<floor>\d+)\s+\S+\s+`ci\.yml`\s+job\s+"
     r"`(?P<job>[^`]+)`\s+\(`RATCHET=(?P<ratchet>\d+)`\)",

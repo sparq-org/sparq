@@ -5,6 +5,7 @@ mod local;
 #[allow(dead_code)]
 pub mod routing;
 
+use p256::elliptic_curve::Generate;
 use rand_core::{OsRng, RngCore};
 use routing::{Authority, Method};
 use sparq_proved_evaluator_model::merkle_suite;
@@ -93,10 +94,10 @@ impl Issued {
                 Key::Ed25519Merkle(key.verifying_key().to_bytes())
             }
             VmSuite::EcdsaRdfc2019 | VmSuite::VcJwtEs256 => {
-                let key = p256::ecdsa::SigningKey::random(&mut OsRng);
+                let key = p256::ecdsa::SigningKey::generate();
                 let public = key
                     .verifying_key()
-                    .to_encoded_point(true)
+                    .to_sec1_point(true)
                     .as_bytes()
                     .try_into()
                     .unwrap();

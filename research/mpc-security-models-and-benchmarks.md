@@ -367,7 +367,7 @@ Mohassel-Sadeghian PFE (eprint 2013/137); ORQ (eprint 2025/1657); Dutta (eprint 
 ## 5. Benchmark matrix (security × N × query class × data scale) + metrics + methodology
 
 **Current state:** sparq-mpc has NO benchmarks (no `benches/`, not in
-`bench/benchmarks.toml`, not in the dashboard). M6 is the empty milestone. All
+`bench/benchmarks.d/`, not in the dashboard). M6 is the empty milestone. All
 performance evidence is qualitative prose. The `insecure-test-rng` feature exists
 precisely for reproducible benches. CRITICAL HONESTY CONSTRAINT: the crate is an
 in-process simulation, so the dominant real-world cost (rounds × RTT, bytes) is NOT
@@ -686,5 +686,5 @@ SNARKs (2025); S&S 2022 MPC survey; MP-SPDZ framework.
 **In-repo ground truth:** `crates/sparq-mpc/src/{backend,shamir,robust,join,proof,holder,
 partial,field,rng}.rs`, `crates/sparq-mpc/{PLAN.md,Cargo.toml}`;
 `research/mpc-zkp-research-and-architecture.md` §3–5;
-`research/mpc-m4-distributed-sig-feasibility.md`; `bench/{benchmarks.toml,ec2-bench.sh,
+`research/mpc-m4-distributed-sig-feasibility.md`; `bench/{benchmarks.d/,ec2-bench.sh,
 dashboard/}`; `crates/sparq-engine/src/exec.rs` (clear-text operator evaluators).

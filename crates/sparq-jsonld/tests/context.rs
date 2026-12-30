@@ -308,6 +308,92 @@ fn protected_term_redefinition_is_rejected_but_identical_is_allowed() {
     assert!(ok2.is_ok());
 }
 
+/// The order of the terms, `@reverse` and an ignored `@id` are no way around `@protected`.
+#[test]
+fn no_later_context_changes_a_protected_term() {
+    let then = |first: &str, second: &str| process(&format!("[{first},{second}]"));
+    let term = r#"{"@protected":true,"t":{"@id":"urn:t"}}"#;
+    let reverse = r#"{"@protected":true,"t":{"@reverse":"urn:t","@container":"@set"}}"#;
+    let refused = [
+        (term, r#"{"t":{"@reverse":"urn:evil"}}"#),
+        (term, r#"{"t":{"@reverse":"urn:t"}}"#),
+        (reverse, r#"{"t":{"@reverse":"urn:evil","@container":"@set"}}"#),
+        (reverse, r#"{"t":{"@reverse":"urn:t"}}"#),
+        (reverse, r#"{"t":"urn:t"}"#),
+        // Another term needs the prefix before its own turn.
+        (r#"{"@protected":true,"p:x":{"@type":"@id"},"p":"urn:p:"}"#, r#"{"p":"urn:evil:"}"#),
+        (r#"{"@protected":true,"a":{"@id":"p:x"},"p":"urn:p:"}"#, r#"{"p":"urn:evil:"}"#),
+        (r#"{"@protected":true,"a":{"@id":"urn:a","@type":"p:x"},"p":"urn:p:"}"#, r#"{"p":null}"#),
+        (r#"{"@protected":true,"p":"urn:p:"}"#, r#"{"a":"p:x","p":"urn:evil:"}"#),
+    ];
+    for (first, second) in refused {
+        let error = then(first, second).unwrap_err();
+        assert_eq!(error.code(), JsonLdErrorCode::ProtectedTermRedefinition, "{first} {second}");
+    }
+    let kept = [
+        (term, r#"{"t":{"@id":"@evil"}}"#),
+        (term, r#"{"t":{"@reverse":"@evil"}}"#),
+        (reverse, r#"{"t":{"@id":"@evil"}}"#),
+        (reverse, r#"{"t":{"@reverse":"urn:t","@container":"@set"}}"#),
+    ];
+    for (first, second) in kept {
+        let (before, after) = (ok(first), then(first, second).unwrap());
+        assert_eq!(before.term_definition("t"), after.term_definition("t"), "{first} {second}");
+        assert!(after.term_definition("t").unwrap().is_protected());
+    }
+    // An ignored definition still removes a term that is not protected, and a term says for itself
+    // that it is not.
+    assert!(then(r#"{"t":"urn:t"}"#, r#"{"t":{"@id":"@evil"}}"#).unwrap().term_definition("t").is_none());
+    let own = r#"{"@protected":true,"a":"p:x","p":{"@id":"urn:p:","@prefix":true,"@protected":false}}"#;
+    assert!(then(own, r#"{"p":"urn:q:"}"#).is_ok());
+}
+
+#[test]
+fn a_protected_term_may_be_stated_again_by_another_document() {
+    let base = ok(r#"{"@protected": true, "t": {"@id": "urn:t", "@context": {"a": "urn:a", "b": {"@id": "urn:b", "@type": "@id"}}}}"#);
+    let again = |scoped: &str| {
+        base.process(
+            &json(&format!(r#"{{"t": {{"@context": {scoped}, "@id": "urn:t"}}}}"#)),
+            Some("http://other.example/context"),
+            &NoopLoader,
+            &JsonLdOptions::default(),
+        )
+        .map_err(|e| e.code())
+    };
+    // The order of the keys and the file it comes from say nothing about its meaning.
+    assert!(again(r#"{"b": {"@type": "@id", "@id": "urn:b"}, "a": "urn:a"}"#).is_ok());
+    for other in [
+        r#"{"a": "urn:a", "b": {"@id": "urn:b", "@type": "@vocab"}}"#,
+        r#"{"a": "urn:a"}"#,
+        r#"{"a": "urn:a", "b": {"@id": "urn:b", "@type": "@id"}, "c": "urn:c"}"#,
+        r#"[{"a": "urn:a", "b": {"@id": "urn:b", "@type": "@id"}}]"#,
+    ] {
+        assert_eq!(again(other).unwrap_err(), JsonLdErrorCode::ProtectedTermRedefinition);
+    }
+}
+
+#[test]
+fn a_relative_context_in_a_protected_term_belongs_to_its_document() {
+    struct Any;
+    impl DocumentLoader for Any {
+        fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+            Ok(RemoteDocument::new(r#"{"@context": {"a": "urn:a"}}"#, url))
+        }
+    }
+    for scoped in [r#""rel""#, r#"{"@import": "rel"}"#, r#"[{"n": {"@id": "urn:n", "@context": "rel"}}]"#] {
+        let context = json(&format!(r#"{{"@protected": true, "t": {{"@id": "urn:t", "@context": {scoped}}}}}"#));
+        let load = |active: &ActiveContext, url: &str| {
+            active.process(&context, Some(url), &Any, &JsonLdOptions::default())
+        };
+        let first = load(&ActiveContext::new(None), "http://one.example/c").unwrap();
+        assert!(load(&first, "http://one.example/c").is_ok());
+        assert_eq!(
+            load(&first, "http://two.example/c").unwrap_err().code(),
+            JsonLdErrorCode::ProtectedTermRedefinition
+        );
+    }
+}
+
 #[test]
 fn nullifying_a_context_with_protected_terms_fails() {
     let base = ok(r#"{"@protected": true, "name": "http://schema.org/name"}"#);

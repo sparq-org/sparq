@@ -2,7 +2,7 @@
 //! public presentation test. Neither oracle reads a signed projection.
 mod generate;
 
-use crate::{Checks, Imported, Issuer, Plan, Request, Select};
+use crate::{Checks, Error, Imported, Issuer, Plan, Request, Select};
 use generate::{generate, FAMILIES};
 use oxrdf::Term;
 use sparq_core::Graph;
@@ -87,12 +87,18 @@ fn strings(rows: Vec<Vec<Option<Term>>>) -> Vec<Row> {
 }
 
 impl Answer {
-    fn native(graph: &Graph, query: &str, ask: bool) -> Self {
+    fn native(graph: &Graph, query: &str, ask: bool, ordered: bool) -> Self {
         let q = format!("VERSION '1.2' {query}");
+        // The generated order and slice cases exercise encounter order.
+        // The remaining families have no ORDER BY, MIN or MAX.
+        let budget = sparq_engine::QueryBudget {
+            canonical_answers: !ordered,
+            ..Default::default()
+        };
         if ask {
-            return Self::Ask(sparq_engine::ask(graph, &q).unwrap());
+            return Self::Ask(sparq_engine::ask_with_budget(graph, &q, &budget).unwrap());
         }
-        let result = sparq_engine::query(graph, &q).unwrap();
+        let result = sparq_engine::query_with_budget(graph, &q, &budget).unwrap();
         Self::Select(
             result.vars.iter().map(|v| v.as_str().to_owned()).collect(),
             strings(result.rows),
@@ -154,7 +160,7 @@ impl Answer {
 fn slice(graph: &Graph, query: &str, native: &Answer) -> Answer {
     let (full, page) = query.split_once(" OFFSET ").unwrap();
     let (start, limit) = page.split_once(" LIMIT ").unwrap();
-    let Answer::Select(vars, mut rows) = Answer::native(graph, full, false) else {
+    let Answer::Select(vars, mut rows) = Answer::native(graph, full, false, true) else {
         unreachable!()
     };
     let key = |row: &Row| {
@@ -218,7 +224,7 @@ fn order(exact: &Answer, native: Answer) -> Answer {
     native
 }
 
-/// `None` stands for a query that needs more rows than its circuit has.
+/// `None` stands for a local capacity or data-condition refusal.
 type Evaluate = fn(&Request, &Plan, &[Imported]) -> Option<(bool, Option<Select>)>;
 
 pub(super) fn run(default_count: u64, evaluate: Evaluate) {
@@ -238,15 +244,15 @@ pub(super) fn run(default_count: u64, evaluate: Evaluate) {
     };
     let mut mix = BTreeMap::new();
     for family in FAMILIES {
-        mix.insert(*family, (0, 0));
+        mix.insert(*family, (0u64, 0u64, 0u64));
     }
     for i in 0..count {
         if budget.is_some_and(|d| start.elapsed() >= d) {
             break;
         }
         let case = generate(first.unwrap_or(0).wrapping_add(i));
-        let req = case.request();
-        let (admitted, refused) = mix.get_mut(case.family).unwrap();
+        let mut req = case.request();
+        let (admitted, before, after) = mix.get_mut(case.family).unwrap();
         eprintln!(
             "seed={} slots={} {}",
             case.seed,
@@ -257,19 +263,41 @@ pub(super) fn run(default_count: u64, evaluate: Evaluate) {
             .parse_query(&case.query)
             .unwrap();
         let ask = matches!(parsed, spargebra::Query::Ask { .. });
-        let plan = match req.admit(req.verification_key) {
+        let mut admission = req.admit(req.verification_key);
+        if admission.is_err() {
+            *before += 1;
+        }
+        if let Err(Error::NeededConditions(needed)) = &admission {
+            let preview = Plan::with_schema(
+                &req.query,
+                req.max_credentials,
+                req.max_results,
+                case.schema,
+            )
+            .unwrap();
+            assert_eq!(preview.conditions(), needed.to_vec());
+            req.checks.conditions = preview.conditions().to_vec();
+            eprintln!("retry {needed:?}");
+            admission = req.admit(req.verification_key);
+            assert!(!matches!(admission, Err(Error::NeededConditions(_))));
+        }
+        let plan = match admission {
             Ok(plan) => plan,
             Err(e) => {
-                *refused += 1;
+                *after += 1;
                 eprintln!("admission refused: {e:?}");
                 continue;
             }
         };
         let (wallet, plain) = case.inputs();
         let graph = Graph::load_str(&plain, "ntriples").unwrap();
-        let mut native = Answer::native(&graph, &case.query, ask);
+        let ordered = case.query.contains("ORDER BY");
+        let mut native = Answer::native(&graph, &case.query, ask, ordered);
         let Some((bit, select)) = evaluate(&req, &plan, &wallet) else {
-            *refused += 1;
+            if req.checks.conditions.is_empty() {
+                *before += 1;
+            }
+            *after += 1;
             continue;
         };
         let mut exact = Answer::released(bit, select);
@@ -278,17 +306,19 @@ pub(super) fn run(default_count: u64, evaluate: Evaluate) {
         } else if case.family == "order" {
             native = order(&exact, native);
         }
-        let ordered = case.query.contains("ORDER BY");
         native.normalize(ordered);
         exact.normalize(ordered);
         assert_eq!(exact, native, "{case:?}");
         *admitted += 1;
     }
-    let mut checked = 0;
-    for (family, (admitted, refused)) in mix {
+    let (mut checked, mut without, mut with) = (0, 0, 0);
+    for (family, (admitted, before, after)) in mix {
         checked += admitted;
-        eprintln!("{family} admitted={admitted} refused={refused}");
+        without += before;
+        with += after;
+        eprintln!("{family} admitted={admitted} refused_without_retry={before} refused_with_retry={after}");
     }
+    eprintln!("total seeds={} checked={checked} refused_without_retry={without} refused_with_retry={with}", checked + with);
     if first.is_none() && budget.is_none() {
         assert!(checked > 0);
     }

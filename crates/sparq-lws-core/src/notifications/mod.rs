@@ -48,7 +48,8 @@
 //! an open socket lives until the client closes it, its subscriber loses read access (1008), or it
 //! is closed 1011 (its backlog overflows, its access cannot be checked on the timer, or a frame was
 //! dropped and the client is to reconnect and reconcile). The same check runs again before every
-//! frame on an open socket (a frame the subscriber may not read is dropped), and on a timer of the
+//! frame on an open socket (a frame the subscriber may not read is dropped; a Delete is checked
+//! against the rules in force when the resource went), and on a timer of the
 //! socket's own ([`ws::ACCESS_RECHECK`]), which closes it (1008) once the subscriber has lost read
 //! access. Within two timer periods of losing Read it closes: 1008 for a confirmed denial, or
 //! 1011 if the timer check is undecided. Each check has at most one period; a slower check
@@ -70,6 +71,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{broadcast, Mutex};
 
+use crate::authz::system::InForce;
 use crate::authz::Subscriber;
 
 pub use activity::{ActivityType, AS2_CONTEXT, NOTIFICATIONS_CONTEXT};
@@ -162,6 +164,34 @@ impl TokenExpiry {
 /// holding unbounded memory per topic.
 const TOPIC_BUFFER: usize = 64;
 
+/// A notification as a topic's subscribers receive it: its text, which it dereferences to.
+#[derive(Clone)]
+pub struct Notification {
+    body: Arc<str>,
+    /// The rules to decide by who may be told, when not those stored at the topic now.
+    rules: Option<Arc<InForce>>,
+}
+
+impl std::ops::Deref for Notification {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.body
+    }
+}
+
+/// The text alone: the rules name agents, who do not belong in a log.
+impl std::fmt::Debug for Notification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Notification").field(&self.body).finish()
+    }
+}
+
+impl std::fmt::Display for Notification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
 /// The in-process subscription registry + AS2.0 notification emitter.
 ///
 /// Cloning a [`NotificationHub`] shares the SAME underlying registry (it is an `Arc` inside), so the
@@ -171,7 +201,7 @@ pub struct NotificationHub {
     #[cfg(feature = "crdt-sync")]
     pub(crate) crdt_changes: sparq_lws_ysync::Changes,
     /// topic IRI -> the broadcast sender that fans a notification to that topic's subscribers.
-    topics: Arc<Mutex<HashMap<String, broadcast::Sender<Arc<str>>>>>,
+    topics: Arc<Mutex<HashMap<String, broadcast::Sender<Notification>>>>,
     /// receive token -> its `(topic, web_id, expiry)` binding. Minted by an authenticated subscribe,
     /// required (valid + topic-matching + unexpired) by the WS receive endpoint. The token string is
     /// the key; it is never placed in a value field and never logged.
@@ -186,7 +216,7 @@ impl NotificationHub {
 
     /// Subscribe to a topic IRI: returns a [`broadcast::Receiver`] that yields every notification
     /// emitted for `topic` from this point on. Creates the topic's channel on first subscription.
-    pub async fn subscribe(&self, topic: &str) -> broadcast::Receiver<Arc<str>> {
+    pub async fn subscribe(&self, topic: &str) -> broadcast::Receiver<Notification> {
         let mut topics = self.topics.lock().await;
         match topics.get(topic) {
             Some(tx) => tx.subscribe(),
@@ -322,6 +352,30 @@ impl NotificationHub {
     /// does not change membership, so no parent notification is emitted for it. (Make-the-call
     /// mapping, documented in [`activity`].)
     pub async fn notify(&self, resource: &str, activity: ActivityType, parent: Option<&str>) {
+        self.emit(resource, activity, parent, None).await;
+    }
+
+    /// [`notify`](Self::notify) that `resource` was deleted, telling its own subscribers by
+    /// `rules`, those in force when it went: its own went with it, so the rules now found for its
+    /// name could leave out a subscriber who could read it, or let in one who could not.
+    pub(crate) async fn notify_deleted(
+        &self,
+        resource: &str,
+        parent: Option<&str>,
+        rules: InForce,
+    ) {
+        let rules = Some(Arc::new(rules));
+        self.emit(resource, ActivityType::Delete, parent, rules)
+            .await;
+    }
+
+    async fn emit(
+        &self,
+        resource: &str,
+        activity: ActivityType,
+        parent: Option<&str>,
+        rules: Option<Arc<InForce>>,
+    ) {
         #[cfg(feature = "crdt-sync")]
         if activity == ActivityType::Create {
             if let Some(room) = parent {
@@ -329,10 +383,10 @@ impl NotificationHub {
             }
         }
         // 1. The resource's own subscribers: the resource-level activity, `object` = the resource.
-        let resource_body: Arc<str> = Arc::from(activity::build_notification_string(
+        let body = Arc::from(activity::build_notification_string(
             activity, resource, None,
         ));
-        self.fan_out(resource, resource_body).await;
+        self.fan_out(resource, Notification { body, rules }).await;
 
         // 2. The parent container's subscribers: a membership activity (Add/Remove) iff membership
         //    actually changed. An Update edits content without changing the container's `ldp:contains`
@@ -346,24 +400,25 @@ impl NotificationHub {
             };
             if let Some(member_activity) = membership {
                 // AS2 Add/Remove: the container is the `target` collection, the child is the `object`.
-                let body: Arc<str> = Arc::from(activity::build_notification_string(
+                let body = Arc::from(activity::build_notification_string(
                     member_activity,
                     resource,
                     Some(container),
                 ));
-                self.fan_out(container, body).await;
+                self.fan_out(container, Notification { body, rules: None })
+                    .await;
             }
         }
     }
 
     /// Send a pre-built notification frame to a topic's subscribers, pruning a dead (0-receiver)
     /// channel. Holds the lock only for the map lookup + the (lock-free) broadcast `send`.
-    async fn fan_out(&self, topic: &str, body: Arc<str>) {
+    async fn fan_out(&self, topic: &str, notification: Notification) {
         let mut topics = self.topics.lock().await;
         if let Some(tx) = topics.get(topic) {
             // `send` returns Err only when there are zero receivers — the subscription was torn down
             // (all sockets closed) without the entry being removed. Prune it so the map cannot leak.
-            if tx.send(body).is_err() {
+            if tx.send(notification).is_err() {
                 topics.remove(topic);
             }
         }

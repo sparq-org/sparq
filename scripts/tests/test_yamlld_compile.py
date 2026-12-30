@@ -183,6 +183,31 @@ class TestCompileEnd2End(unittest.TestCase):
         self.assertIn("prov:wasDerivedFrom kb:doc-x", ttl)
         self.assertIn('rdfs:label "A finding about topic x"@en-GB', ttl)
 
+    CONFIDENCE = (
+        '"@context":\n'
+        '  confidence: { "@id": "pkg:confidence", "@type": "xsd:decimal" }\n'
+        '"@graph":\n'
+        '  - "@id": kb:x\n'
+        '    "@type": %s\n'
+        '    confidence: %s\n'
+    )
+
+    def test_each_confidence_gets_a_quality_measurement(self):
+        for cls, metric in (("pkg:Finding", "pkg:ConfidenceMeasurement"),
+                            ("[pkg:Source, pkg:Document]", "pkg:SourceReliabilityMeasurement")):
+            ttl = yc.compile_yaml_ld(self.CONFIDENCE % (cls, "0.42"), echo=False)
+            self.assertIn("  pkg:confidence 0.42 ;\n  dqv:hasQualityMeasurement kb:quality-x .", ttl)
+            self.assertIn(
+                "kb:quality-x a dqv:QualityMeasurement ;\n"
+                f"  dqv:isMeasurementOf {metric} ;\n"
+                "  dqv:computedOn kb:x ;\n"
+                "  dqv:value 0.42 .", ttl)
+
+    def test_a_confidence_without_a_metric_is_hard_error(self):
+        for cls, value in (("skos:Concept", "0.4"), ("pkg:Finding", "[0.4, 0.5]")):
+            with self.assertRaises(yc.CompileError):
+                yc.compile_yaml_ld(self.CONFIDENCE % (cls, value), echo=False)
+
     def test_integer_confidence_forced_to_decimal(self):
         # SHACL FindingShape requires xsd:decimal; a bare `1` would be xsd:integer, so
         # the emitter forces `1.0`.

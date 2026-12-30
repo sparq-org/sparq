@@ -217,7 +217,7 @@ fn every_quantity_boundary_matches_the_dictionary() {
             );
         }
         // One subject makes each object a tie on a real row key.
-        let r = window(&format!("ORDER BY ?s OFFSET {index} LIMIT 1"), 4);
+        let r = short_iris(window(&format!("ORDER BY ?s OFFSET {index} LIMIT 1"), 4));
         let p = evaluate(&r, &entries);
         compare(&r, &graph, &p);
         assert_eq!(p.statement.answer, index != 8);
@@ -230,7 +230,10 @@ fn every_quantity_boundary_matches_the_dictionary() {
         "ORDER BY ?s OFFSET 4 LIMIT 3",
         "ORDER BY DESC(?x) LIMIT 1",
     ] {
-        let r = window(suffix, 4);
+        let mut r = window(suffix, 4);
+        if suffix.starts_with("ORDER BY ?s") {
+            r = short_iris(r);
+        }
         let plan = r.explain();
         assert!(plan.first_failure.is_none());
         assert_eq!(
@@ -340,7 +343,12 @@ fn prove_window(suffix: &str, other: &str, alternate: i64) {
     let original = StoredRequest::create(r.clone(), &owner, [3; 32]).unwrap();
     let local = StoredRequest::read(original.bytes(), r.issuers.clone(), &approved).unwrap();
     let current = std::str::from_utf8(original.bytes()).unwrap();
-    for old in ["algebra-bn254-v6", "algebra-bn254-v7"] {
+    for old in [
+        "algebra-bn254-v6",
+        "algebra-bn254-v7",
+        "algebra-bn254-v13",
+        "algebra-bn254-v14",
+    ] {
         let legacy = current.replace(crate::PROFILE, old);
         assert_ne!(legacy, current);
         assert!(matches!(

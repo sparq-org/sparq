@@ -1,0 +1,18 @@
+# sq-5o5.1 — the `source` names crates/sparq-zk/ explicitly because this
+# standalone criterion project links it as a path dependency (bench/zk/Cargo.toml:
+# `sparq-zk = { path = "../../crates/sparq-zk" }`) and measures its commitment
+# pipeline. That crate-under-test path is what makes this bench COUNT as sparq-zk's
+# registered coverage (drift-scan.py::crate_has_registered_bench / gate-new-crate G1
+# match `source = … crates/<crate>/`); without it sparq-zk false-flagged bench-missing.
+[[benchmark]]
+id          = "zk-commit-throughput"
+name        = "sparq-zk commitment-pipeline criterion bench"
+category    = "zk"
+measures    = "triples/s + mean time: RDFC10 canon (iri/bnode x 64/256/1024), end-to-end commit, leaves+fold, Poseidon2 permutation + hash40"
+invoke      = "cd bench/zk && cargo bench"
+source      = "bench/zk/{Cargo.toml,README.md}, benches/zk_throughput.rs (groups: canon, commit, poseidon2); crate under test crates/sparq-zk/ (linked via bench/zk/Cargo.toml path dep)"
+dataset     = "synthetic graph shapes generated in-bench (iri = all-ground; bnode = bnode chain)"
+quiet_box_sensitive = true
+pinning     = "standalone cargo project (own workspace), fat LTO release profile; baseline recorded 2026-06-13 fanless M1"
+records_to  = "criterion output; baseline table in bench/zk/README.md"
+status      = "ok"

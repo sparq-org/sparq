@@ -124,13 +124,16 @@ pub fn descriptors(graph: &Graph) -> Vec<Value> {
 /// IRI yield that graph's N-Triples, produced by the same budgeted engine CONSTRUCT the
 /// `construct` tool runs. Any other URI is [`ReadError::NotFound`].
 pub fn read(graph: &Graph, uri: &str, budget: &QueryBudget) -> Result<String, ReadError> {
+    let unopened = |e: std::io::Error| ReadError::Failed(e.to_string());
     if uri == DATASET_URI {
+        graph.open_all_named().map_err(unopened)?;
         return Ok(Introspection::build(graph).to_void(DATASET_URI));
     }
     let target = if uri == DEFAULT_GRAPH_URI {
         graph
     } else {
         named_graph(graph, uri)
+            .map_err(unopened)?
             .ok_or_else(|| ReadError::NotFound(format!("no resource is served at <{}>", uri)))?
     };
     sparq_engine::construct_ntriples_with_budget(target, DUMP_QUERY, budget)
@@ -144,8 +147,8 @@ fn is_reserved(uri: &str) -> bool {
 }
 
 /// The named graph of `graph` whose name is the IRI `iri`, if any.
-fn named_graph<'a>(graph: &'a Graph, iri: &str) -> Option<&'a Graph> {
-    graph.named_graph(&Term::NamedNode(oxrdf::NamedNode::new_unchecked(iri)))
+fn named_graph<'a>(graph: &'a Graph, iri: &str) -> std::io::Result<Option<&'a Graph>> {
+    graph.try_named_graph(&Term::NamedNode(oxrdf::NamedNode::new_unchecked(iri)))
 }
 
 #[cfg(test)]

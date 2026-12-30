@@ -1,0 +1,15 @@
+[[benchmark]]
+id          = "inference-eye-comparison"
+name        = "sparq-reason vs EYE — N3 forward closure"
+category    = "inference"
+measures    = "wall seconds parse->closure->serialize; sparq min-of-3, EYE min-of-3/single; closure-size correctness cross-check"
+invoke      = "EYE=$HOME/.local/bin/eye SPARQ_CLI=target/release/sparq-cli bench/inference/eye-comparison.sh   # NOTE: EYE dt100k is ~9h, skipped unless EYE_DT100K=1"
+source      = "bench/inference/eye-comparison.sh, eye-comparison.md, gen_deeptaxonomy.py"
+dataset     = "socrates (vendored), DeepTaxonomy dt1k/10k/100k (gen_deeptaxonomy.py), anc500 (transitive chain), grid30 (30x30 reachability) — generated in-script"
+quiet_box_sensitive = true
+pinning     = "EYE version (v11.24.4 / SWI-Prolog), pinned generators; use CLI engine-internal 'in Xs' timer for load-robust comparison"
+records_to  = "bench/inference/eye-comparison.md"
+# sq-5o5.2: trend-only inference-closure coverage, not a head-to-head competitor
+# card — featured = false is a dashboard DISPOSITION (no perf claim). Promotion deferred to a maintainer.
+featured    = false
+status      = "ok"

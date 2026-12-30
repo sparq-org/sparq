@@ -9,7 +9,7 @@ use axum::middleware::{from_fn, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use sparq_lws_core::operator::OperatorToken;
-use sparq_lws_core::store::{BlobStore, EmbeddedSparqClient};
+use sparq_lws_core::store::EmbeddedSparqClient;
 
 use super::{invalid, validate_format, StorageConfig, ENV_DATA_DIR};
 
@@ -39,6 +39,9 @@ impl StorageConfig {
     }
 
     pub(crate) async fn restore_snapshot(&self, id: &str) -> io::Result<()> {
+        if self.is_replica() {
+            return Err(invalid("a replica cannot restore a snapshot"));
+        }
         let data = self
             .data_dir
             .as_ref()
@@ -48,7 +51,19 @@ impl StorageConfig {
         let _major = validate_format(&marker, self.encryption_enabled(), self.blob_url.as_deref())?;
         // Refuse a live server immediately. Keep the same lock through blob
         // verification and the core's recoverable replacement of the index.
-        let mut live = sparq_core::Graph::open(&data.join("index"))?;
+        let index = data.join("index");
+        let live = sparq_core::Graph::open(&index);
+        // A writer must stay a writer until the restore has succeeded. Opening
+        // it as for a restart preserves continuity even if verification fails.
+        #[cfg(feature = "log-shipping")]
+        let live = match live {
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                let log = self.shipping.as_ref().map(|s| s.log).unwrap_or_default();
+                sparq_core::Graph::open_writer(&index, log)
+            }
+            other => other,
+        };
+        let mut live = live?;
         if marker != std::fs::read(data.join("format.json"))? {
             return Err(invalid(
                 "format.json changed while acquiring the index lock",
@@ -56,11 +71,7 @@ impl StorageConfig {
         }
         let (image, keys) = EmbeddedSparqClient::open_snapshot(data, id)?;
         let blobs = self.native_blobs(Some(&data.join("blobs")))?;
-        for key in keys {
-            if !blobs.exists(&key).await.map_err(io::Error::other)? {
-                return Err(invalid("snapshot references a missing blob"));
-            }
-        }
+        super::snapshot_objects::verify(&blobs, keys).await?;
         #[cfg(feature = "crypt")]
         if _major == 2 {
             // Apply the same wrapped-key checks as startup, against the saved

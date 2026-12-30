@@ -88,7 +88,7 @@ Run `cargo run -p sparq-shacl --example validate -- data.ttl shapes.ttl [--turtl
   `SubjectsOf`/`ObjectsOf` + implicit class targets, the SHACL-1.2 targets
   `sh:targetWhere`/`sh:shape`/`sh:ShapeClass` + SPARQL-valued targets & value nodes
   (`sh:select`/`sh:sparqlExpr`, sq-rnkdh), plus `sh:severity`/`sh:message`/`sh:deactivated`.
-- **SHACL Compact Syntax parser (opt-in `scs`)** — `parse_scs(text, base)` / `parse_scs_to_graph(text, base)` turn a
+- **SHACL Compact Syntax parser (opt-in `scs`, deprecated: use [`sparq-shaclc`](../sparq-shaclc/README.md))** — `parse_scs(text, base)` / `parse_scs_to_graph(text, base)` turn a
   [W3C SHACL Compact Syntax](https://w3c.github.io/shacl/shacl-compact-syntax/) document into shapes triples `validate` consumes;
   round-trips **32/32** vendored W3C fixtures graph-isomorphically; zero new deps. Off ⇒ none compiles.
 - **SPARQL-RL (opt-in `sparql-rl`, default off)** — `sparql_rl::{parse, check_well_formed, stratify, infer, infer_with_limits}` provide syntax, well-formedness checks, dependency stratification and delta-driven recursive inference over one incremental working graph. Earlier bindings restrict cyclic delta joins and matches inside triple terms. Deterministic XSD casts in FILTER preserve delta evaluation. IMPORTS is refused. See the usage skill and module docs for limits and pinned conformance.

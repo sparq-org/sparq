@@ -1,0 +1,140 @@
+{
+  "labels": "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n@prefix skos: <http://www.w3.org/2004/02/skos/core#> .\n@prefix ex: <http://example.org/> .\nex:bolt rdfs:label \"Usain Bolt\" ; a ex:Athlete .\nex:bolt2 rdfs:label \"Usain Bolt Junior\" ; a ex:Athlete .\nex:blake rdfs:label \"Yohan Blake\" ; a ex:Athlete .\nex:powell rdfs:label \"Asafa Powell\" ; a ex:Athlete .\nex:coubertin skos:prefLabel \"Pierre de Coubertin\" ; a ex:Founder .",
+  "bolt": {
+    "fixture": [
+      {
+        "iri": "http://example.org/bolt",
+        "label": "Usain Bolt"
+      },
+      {
+        "iri": "http://example.org/bolt2",
+        "label": "Usain Bolt Junior"
+      },
+      {
+        "iri": "http://example.org/blake",
+        "label": "Yohan Blake"
+      },
+      {
+        "iri": "http://example.org/powell",
+        "label": "Asafa Powell"
+      },
+      {
+        "iri": "http://example.org/coubertin",
+        "label": "Pierre de Coubertin"
+      }
+    ],
+    "embedded": 5,
+    "seed": "<http://example.org/bolt>",
+    "neighbours": [
+      {
+        "term": "<http://example.org/bolt2>",
+        "cosine": 0.8762895
+      },
+      {
+        "term": "<http://example.org/blake>",
+        "cosine": 0.12010295
+      },
+      {
+        "term": "<http://example.org/powell>",
+        "cosine": -0.022044001
+      },
+      {
+        "term": "<http://example.org/coubertin>",
+        "cosine": -0.08783152
+      }
+    ]
+  },
+  "data": "<http://ex/a> <http://ex/label> \"alpha\" .\n<http://ex/b> <http://ex/label> \"beta\" .\n<http://ex/c> <http://ex/label> \"gamma\" .\n<http://ex/d> <http://ex/label> \"delta\" .\n<http://ex/e> <http://ex/label> \"epsilon\" .",
+  "vectors": {
+    "http://ex/a": [
+      1,
+      0
+    ],
+    "http://ex/b": [
+      0,
+      1
+    ],
+    "http://ex/c": [
+      0.9,
+      0.1
+    ],
+    "http://ex/d": [
+      -1,
+      0
+    ],
+    "http://ex/e": [
+      0.2,
+      0.98
+    ]
+  },
+  "queries": [
+    {
+      "id": "nearest-by-vector",
+      "caption": "Nearest neighbours of a query vector",
+      "sparql": "PREFIX vec: <http://sparq.dev/vec#>\nSELECT ?node WHERE { ?node vec:nearest ( \"1,0\" 2 ) } ORDER BY ?node",
+      "vars": [
+        "node"
+      ],
+      "rows": [
+        [
+          "<http://ex/a>"
+        ],
+        [
+          "<http://ex/c>"
+        ]
+      ]
+    },
+    {
+      "id": "nearest-by-seed",
+      "caption": "Nearest neighbour of a seed IRI (seed excluded)",
+      "sparql": "PREFIX vec: <http://sparq.dev/vec#>\nSELECT ?node WHERE { ?node vec:nearest ( <http://ex/a> 1 ) }",
+      "vars": [
+        "node"
+      ],
+      "rows": [
+        [
+          "<http://ex/c>"
+        ]
+      ]
+    },
+    {
+      "id": "nearest-joined",
+      "caption": "Neighbours joined to ordinary triples (their labels)",
+      "sparql": "PREFIX vec: <http://sparq.dev/vec#>\nSELECT ?label WHERE {\n  ?node vec:nearest ( \"0,1\" 2 ) .\n  ?node <http://ex/label> ?label .\n} ORDER BY DESC(?label)",
+      "vars": [
+        "label"
+      ],
+      "rows": [
+        [
+          "\"epsilon\""
+        ],
+        [
+          "\"beta\""
+        ]
+      ]
+    },
+    {
+      "id": "search-score",
+      "caption": "vec:search binds the cosine score (ORDER BY DESC)",
+      "sparql": "PREFIX vec: <http://sparq.dev/vec#>\nSELECT ?node ?score WHERE {\n  ( ?node ?score ) vec:search ( \"1,0\" 3 )\n} ORDER BY DESC(?score)",
+      "vars": [
+        "node",
+        "score"
+      ],
+      "rows": [
+        [
+          "<http://ex/a>",
+          "\"1\"^^<http://www.w3.org/2001/XMLSchema#double>"
+        ],
+        [
+          "<http://ex/c>",
+          "\"0.9938837289810181\"^^<http://www.w3.org/2001/XMLSchema#double>"
+        ],
+        [
+          "<http://ex/e>",
+          "\"0.19996000826358795\"^^<http://www.w3.org/2001/XMLSchema#double>"
+        ]
+      ]
+    }
+  ]
+}

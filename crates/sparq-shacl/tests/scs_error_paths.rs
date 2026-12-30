@@ -20,6 +20,8 @@
 //! "both feature states" standard is met).
 
 #![cfg(feature = "scs")]
+// The parser under test is deprecated and stays for one more release (#3709).
+#![allow(deprecated)]
 
 use sparq_shacl::{parse_scs, parse_scs_to_graph, DEFAULT_BASE};
 

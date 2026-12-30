@@ -1,5 +1,5 @@
 use crate::plan::{ExactQuery, Program, ResourceReport};
-use crate::{Digest, Error, Result};
+use crate::{Condition, ConditionSet, Digest, Error, Result};
 use sha2::{Digest as _, Sha256};
 use spargebra::{
     algebra::{Expression as E, GraphPattern as G},
@@ -219,13 +219,20 @@ pub struct StatusPolicy {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Checks {
+    /// Exactly [Plan::conditions], in increasing wire-name order, without duplicates.
+    pub conditions: Vec<Condition>,
     /// Unix milliseconds. Independent of the service's seconds-based replay window.
     pub validity_time: Option<i64>,
     pub earliest_created: Option<i64>,
     /// None disables binding. An empty vector binds every issuer.
     /// Any other entry must name an issuer in the request.
     pub holder_binding: Option<Vec<String>>,
+    /// Prove the same signed holder key for all selected credentials and
+    /// disclose a scoped pseudonym. Mutually exclusive with holder_binding.
+    pub pseudonym: Option<crate::Pseudonym>,
     pub status: Option<StatusPolicy>,
+    /// Require issuer-signed lists in place of independently pinned digests.
+    pub signed_status: Option<crate::SignedStatus>,
 }
 impl Checks {
     pub(crate) fn binds(&self, issuer: &str) -> bool {
@@ -265,7 +272,10 @@ pub(crate) struct Shape {
     pub subject: bool,
     pub linkable: bool,
     pub holder: bool,
+    pub pseudonym: bool,
+    // Full entry check. With signed status off, this is the original digest policy.
     pub status: bool,
+    pub signed: bool,
     /// Registry issuers and the transparent hash-based proof system.
     pub pq: bool,
 }
@@ -296,20 +306,26 @@ impl Shape {
         linkable: false,
         program: None,
         holder: false,
+        pseudonym: false,
         status: false,
+        signed: false,
         pq: false,
     };
     pub fn check(self) -> Result<Self> {
         if (1..=MAX_SLOTS as u8).contains(&self.slots)
-            && !(self.pq && self.linkable)
+            && !(self.pq && (self.linkable || self.pseudonym || self.signed))
             && columns::capacity(self.schema).is_some()
-            && !(self.schema != columns::SCHEMA && self.linkable)
+            && !(self.pseudonym && (self.holder || self.linkable))
+            && !((self.signed || self.schema != columns::SCHEMA) && self.linkable)
             && self
                 .program
                 .as_ref()
-                .is_none_or(|p| p.profile == self.schema)
+                .is_none_or(|p| p.profile == self.schema && !(self.pq && !p.conditions.is_empty()))
             && (!self.subject
-                || (self.program.is_none() && self.holder && self.status && self.slots == 1))
+                || (self.program.is_none()
+                    && (self.holder || self.pseudonym)
+                    && (self.status || self.signed)
+                    && self.slots == 1))
         {
             Ok(self)
         } else {
@@ -334,6 +350,11 @@ pub(crate) enum View {
     Issuers(Option<String>),
 }
 impl Plan {
+    /// Conditions required by this plan. Preview before requesting consent.
+    pub fn conditions(&self) -> &[Condition] {
+        self.program.as_ref().map_or(&[], |p| &p.conditions)
+    }
+
     pub(crate) fn accepts(&self, iri: &str) -> bool {
         match &self.view {
             View::Empty => false,
@@ -399,7 +420,12 @@ impl Plan {
         }
         Ok(Self {
             program: Some(Arc::new(Program::compile_parsed(
-                parsed, slots, max, schema, report,
+                parsed,
+                slots,
+                max,
+                schema,
+                request.is_some_and(Request::is_pq),
+                report,
             )?)),
             cutoff: 10101,
             view: View::Default,
@@ -632,10 +658,36 @@ impl Request {
     /// A single checked licence with one credential subject and one date on that subject.
     /// The issuer attests this association. Key possession can be delegated.
     pub fn subject_age(
-        mut self,
+        self,
         cutoff: &str,
         validity_time: i64,
         accepted: Vec<Digest>,
+    ) -> Result<Self> {
+        self.subject_checks(cutoff, validity_time, |checks| {
+            checks.status = Some(StatusPolicy {
+                accepted,
+                allow_missing: false,
+            });
+        })
+    }
+
+    /// The same checked licence with issuer-signed status lists.
+    pub fn subject_age_signed(
+        self,
+        cutoff: &str,
+        validity_time: i64,
+        lists: crate::SignedStatus,
+    ) -> Result<Self> {
+        self.subject_checks(cutoff, validity_time, |checks| {
+            checks.signed_status = Some(lists);
+        })
+    }
+
+    fn subject_checks(
+        mut self,
+        cutoff: &str,
+        validity_time: i64,
+        status: impl FnOnce(&mut Checks),
     ) -> Result<Self> {
         let literal = oxrdf::Literal::new_typed_literal(cutoff, oxrdf::vocab::xsd::DATE);
         columns::date_code(&literal).map_err(|_| Error::InvalidRequest)?;
@@ -644,11 +696,12 @@ impl Request {
         self.max_credentials = 1;
         self.max_results = 1;
         self.checks.validity_time = Some(validity_time);
-        self.checks.status = Some(StatusPolicy {
-            accepted,
-            allow_missing: false,
-        });
-        self.checks.holder_binding = Some(vec![]);
+        self.checks.status = None;
+        self.checks.signed_status = None;
+        status(&mut self.checks);
+        if self.checks.pseudonym.is_none() {
+            self.checks.holder_binding = Some(vec![]);
+        }
         validate_keys(&self.issuers)?;
         self.shape()?;
         Ok(self)
@@ -714,7 +767,14 @@ impl Request {
             schema: self.schema(),
             linkable: self.link_key().is_some(),
             holder: self.checks.holder_binding.is_some(),
-            status: self.checks.status.is_some(),
+            pseudonym: self.checks.pseudonym.is_some(),
+            status: self.checks.status.is_some()
+                || self
+                    .checks
+                    .signed_status
+                    .as_ref()
+                    .is_some_and(crate::SignedStatus::requires_full_paths),
+            signed: self.checks.signed_status.is_some(),
             pq: self.is_pq(),
         }
     }
@@ -771,6 +831,9 @@ impl Request {
                 return Err(Error::Issuer);
             }
         }
+        if let Some(policy) = &self.checks.pseudonym {
+            policy.check(self)?;
+        }
         if let Some(scope) = &self.checks.holder_binding {
             // A name outside the trust list would bind nothing.
             if scope.len() > MAX_KEYS
@@ -780,6 +843,9 @@ impl Request {
             {
                 return Err(Error::UnsupportedChecks);
             }
+        }
+        if let Some(policy) = &self.checks.signed_status {
+            policy.check(self)?;
         }
         if let Some(status) = &self.checks.status {
             if !(1..=MAX_KEYS).contains(&status.accepted.len()) {
@@ -804,6 +870,9 @@ impl Request {
     // generation. It does not need a second blank synthesis for a preview.
     pub(crate) fn shape_for_generation(&self) -> Result<Shape> {
         check_issuer_width(&self.issuers)?;
+        if let Some(policy) = &self.checks.signed_status {
+            policy.check(self)?;
+        }
         self.compile_plan(&mut ResourceReport::default())
             .map(|(_, shape)| shape)
     }
@@ -862,6 +931,16 @@ impl Request {
         Ok(plan)
     }
     fn compile_plan(&self, report: &mut ResourceReport) -> Result<(Plan, Shape)> {
+        if let Some(policy) = &self.checks.pseudonym {
+            policy.check(self)?;
+        }
+        // The post-quantum method defines none of these checks.
+        let extra = self.checks.pseudonym.is_some()
+            || self.checks.signed_status.is_some()
+            || !self.checks.conditions.is_empty();
+        if self.is_pq() && extra {
+            return Err(Error::UnsupportedChecks);
+        }
         // Signature testing identifies the key and the number of live slots.
         // Both must already be fixed by the request.
         if self
@@ -882,12 +961,19 @@ impl Request {
             Some(self),
             report,
         )?;
+        if self.checks.conditions != plan.conditions() {
+            return Err(Error::NeededConditions(ConditionSet::new(
+                plan.conditions(),
+            )));
+        }
         if matches!(plan.view, View::Subject)
             && (self.min_credentials != 1
                 || self.max_credentials != 1
                 || self.checks.validity_time.is_none()
-                || self.checks.status.as_ref().is_none_or(|s| s.allow_missing)
-                || self.checks.holder_binding.as_deref() != Some(&[]))
+                || (self.checks.signed_status.is_none()
+                    && self.checks.status.as_ref().is_none_or(|s| s.allow_missing))
+                || (self.checks.pseudonym.is_none()
+                    && self.checks.holder_binding.as_deref() != Some(&[])))
         {
             return Err(Error::UnsupportedChecks);
         }

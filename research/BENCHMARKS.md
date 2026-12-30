@@ -8,7 +8,7 @@
 > - **Per-commit CI metrics** (deterministic: wasm bundle bytes, store B/triple,
 >   dict B/term) → the perf dashboard <https://sparq.jeswr.org/dev/bench>
 >   (orphan `benchmark-data` branch).
-> - **The benchmark registry + exact invocations** → `bench/benchmarks.toml`
+> - **The benchmark registry + exact invocations** → `bench/benchmarks.d/`
 >   and `bench/CATALOG.md`. Regenerate any figure by running the named harness.
 > - **The QLever comparison baselines** are single-sourced in
 >   `bench/qlever-baselines.md`; the **rung5 1B Wikidata ingest** result is

@@ -51,7 +51,7 @@ fn common_object_checks_each_probe_and_preserves_extra_keys() {
         (257, "b", 3, 65_792),
         (257, "a", 2, 256),
     ] {
-        let join = || join_dp_inputs(input("a", 256), input(name, n)).unwrap();
+        let join = || join_dp_inputs(input("a", 256), input(name, n), None).unwrap();
         let mut expected = join();
         assert_eq!(expected.rows.len(), count);
         assert!(expected.sorted_by.is_some());
@@ -120,7 +120,7 @@ fn merge_and_hash_poll_at_join_width() {
             Bindings::new(vars, rows, sorted.then(|| Variable::new("k").unwrap()))
         };
         check_four_column_join(8, 1, || {
-            join_dp_inputs(input(&["k", "a"]), input(&["k", "b", "c"])).unwrap()
+            join_dp_inputs(input(&["k", "a"]), input(&["k", "b", "c"]), None).unwrap()
         });
     }
 }
@@ -153,7 +153,7 @@ fn repeated_driver_sizes_the_whole_bind_run() {
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     let prepared = prepared_bgp(&g, "?s :p ?k . ?k :q ?v");
     let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
-    let run = || eval_plain_tree(&g, &prepared, &tree, BIND_PROBE_COST);
+    let run = || eval_plain_tree(&g, &prepared, &tree, BIND_PROBE_COST, None);
     let expected = run().unwrap();
     assert_eq!(expected.rows.len(), 384);
     for (limit, _) in limits(384, 384 * 3 * size_of::<Id>()) {
@@ -228,7 +228,7 @@ fn merged_leaves_charge_the_full_output_width() {
             ..Default::default()
         };
         let (out, error) = first_attempt(&limit, || {
-            eval_plain_tree(&g, &prepared, &tree, BIND_PROBE_COST)
+            eval_plain_tree(&g, &prepared, &tree, BIND_PROBE_COST, None)
         });
         assert_eq!(out.unwrap().rows.len(), 4);
         assert_eq!(
@@ -323,7 +323,7 @@ fn large_root_checks_keyed_driver_then_completed_join() {
     let tree = join(Leaf(3), join(Leaf(0), join(Leaf(2), Leaf(1))));
     let run = || {
         KEYED_STAR_STEPS.take();
-        let result = try_root_leaf(&g, &prepared, &tree, Some(&[]));
+        let result = try_root_leaf(&g, &prepared, &tree, Some(&[]), None);
         assert!(KEYED_STAR_STEPS.take().is_some());
         result
     };

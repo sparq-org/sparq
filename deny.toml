@@ -121,6 +121,7 @@ exceptions = [
   #     ureq 3's rustls feature adds `webpki-root-certs` (the DER-encoded variant) alongside
   #     `webpki-roots`; the stale `webpki-roots@0.26.11` exception was dropped (no longer in tree).
   { crate = "webpki-roots@1.0.11",      allow = ["CDLA-Permissive-2.0"] },
+  { crate = "webpki-roots@1.0.12",      allow = ["CDLA-Permissive-2.0"] },
   { crate = "webpki-root-certs@1.0.12", allow = ["CDLA-Permissive-2.0"] },
   # --- libbz2-rs-sys (bzip2-1.0.6 — the "bzip2 and libbzip2 License v1.0.6", a
   #     BSD-style permissive licence; FSF-Free, freely redistributable, no
@@ -236,6 +237,7 @@ allow-git = [
   # V5 guest pairing precompile. The guest manifest and lock pin the exact revision.
   "https://github.com/risc0/zkcrypto-bls12_381",
   # Ed25519 and SHA-256 with zkVM instructions in the MPC input guest. Exact revisions as above.
+  # The Ed25519 fork is the only user of the crypto-bigint fork.
   "https://github.com/risc0/curve25519-dalek",
   "https://github.com/risc0/RustCrypto-crypto-bigint",
   "https://github.com/risc0/RustCrypto-hashes",

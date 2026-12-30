@@ -45,7 +45,7 @@
     ],
     "dashboard_snapshot": "the top-level `engines` + `values` keys of THIS file (committed only deliberately, reviewed in-diff like bench/perf-baseline.json)"
   },
-  "sparq_suite_catalog": "bench/benchmarks.toml (machine-readable) + bench/CATALOG.md (human guide). Competitor `comparable_suites` below reference suite ids/dirs from that catalog.",
+  "sparq_suite_catalog": "bench/benchmarks.d/ (machine-readable) + bench/CATALOG.md (human guide). Competitor `comparable_suites` below reference suite ids/dirs from that catalog.",
   "competitors": [
     {
       "id": "oxigraph",

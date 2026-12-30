@@ -1,0 +1,69 @@
+{
+  "suite": "materialize-competitors-lubm100",
+  "scale": "LUBM(100) ABox+TBox, 13880276 input triples (/tmp/materialize-same-box.zyYOMT/combined-u100.nt)",
+  "iters": 3,
+  "git_commit": "e9e72412",
+  "canonical": true,
+  "combine": "best-of the 1 back-to-back canonical gather (?): per-engine per-query MIN best_us; solution COUNTS are cross-checked across the gathers. best-of = min-of-1×3, the least-contended estimate.",
+  "source": "canonical gather 'materialize-same-box-comparison' (materialize-competitor-baseline (sq-hmd7l.7)) — raw envelopes committed under bench/canonical-competitor-results/, ingested by scripts/bench/ingest-canonical-competitors.mjs",
+  "count_crosscheck_note": "per-profile closure size. same_ruleset_agree = the engines running the EXACT compared rule set — sparq PLUS VLog/Nemo with the validated encodings (bench/reason-encodings/, sq-hmd7l.30/.31) — agree on the closure count (the acceptance oracle pins univ=1: owl=150589, rdfs=126732; the validated encodings reproduce it SET-FOR-SET). A Jena column runs a DIFFERENT (OWL-subset/RDFS) rule set, recorded HONESTLY as a profile caveat, NEVER reconciled to sparq's. This is why COUNT is checked before any timing.",
+  "env": {
+    "quiet_box": false
+  },
+  "engines": [
+    {
+      "id": "sparq",
+      "label": "sparq",
+      "version": "e9e72412",
+      "mode": "CLI in-process (sparq-cli bench, COUNT mode)",
+      "status": "ok"
+    },
+    {
+      "id": "jena",
+      "label": "Apache Jena (rule reasoner)",
+      "version": "apache-jena-5.4.0",
+      "mode": "in-process (Jena InfModel materialisation — a profile-DIFFERENT rule set; see note)",
+      "status": "ok"
+    },
+    {
+      "id": "vlog",
+      "label": "VLog (Datalog)",
+      "version": "karmaresearch/vlog@10e23c7453b9 (source build)",
+      "mode": "VLog Datalog on the VALIDATED bench/reason-encodings program (closure set-identical to sparq's); timed = VLog's self-reported materialization (EDB load + store excluded)",
+      "status": "ok"
+    },
+    {
+      "id": "nemo",
+      "label": "Nemo (Datalog)",
+      "version": "knowsys/nemo v0.9.1 (source build)",
+      "mode": "Nemo Datalog on the VALIDATED bench/reason-encodings program (closure set-identical to sparq's); timed = Nemo's self-reported `Reasoning:` breakdown (import + export excluded)",
+      "status": "ok"
+    }
+  ],
+  "rows": [
+    {
+      "query": "owl",
+      "unit": "µs",
+      "rows": 19952524,
+      "values": {
+        "sparq": 13075000,
+        "jena": null,
+        "vlog": 28420013.1,
+        "nemo": 55088000
+      },
+      "count_match": true
+    },
+    {
+      "query": "rdfs",
+      "unit": "µs",
+      "rows": 16753096,
+      "values": {
+        "sparq": 1682000,
+        "jena": 94806506.6,
+        "vlog": 13372922.2,
+        "nemo": 10970000
+      },
+      "count_match": true
+    }
+  ]
+}

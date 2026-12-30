@@ -95,8 +95,9 @@ impl Moves {
 }
 
 impl<S: Store> Client<S> {
-    /// Insert and delete quads as one change. It is stored when this returns, and
-    /// [`Self::sync`] publishes it. `None` if there is nothing to insert or delete.
+    /// Insert and delete quads as one change. It is stored when this returns, or
+    /// [as soon as the store says so](Self::persisted), and [`Self::sync`] publishes it.
+    /// `None` if there is nothing to insert or delete.
     ///
     /// A quad in both lists ends up present. Blank nodes are refused, since their
     /// labels mean nothing to other members.
@@ -166,6 +167,7 @@ impl<S: Store> Client<S> {
         &mut self,
         prepare: impl FnOnce(&Self, &EnvelopeId, &Admission) -> Result<LocalDelta, Error>,
     ) -> Result<Option<CommitId>, Error> {
+        self.catch_up()?;
         self.check_writable()?;
         let replica = self.author_replica();
         // Not from the dataset, which can lose changes again.
@@ -530,6 +532,7 @@ impl<S: Store> Client<S> {
     /// For a shared replica id, give adds fresh dots and follow those moves in
     /// later removals, even after a restart. Returns the new commits.
     pub fn reissue_lost(&mut self) -> Result<Vec<CommitId>, Error> {
+        self.catch_up()?;
         self.check_writable()?;
         let (epoch, _) = self.current_topic().ok_or(Error::NotReady)?;
         let found = self.candidates()?;
@@ -613,7 +616,7 @@ impl<S: Store> Client<S> {
 
     /// Give up the [lost writes](Self::lost_writes).
     pub fn discard_lost(&mut self) -> Result<(), Error> {
-        self.check_usable()?;
+        self.catch_up()?;
         for (id, _) in self.lost()? {
             self.discard(&id)?;
         }
@@ -652,7 +655,7 @@ impl<S: Store> Client<S> {
         publishers: Vec<[u8; PUBLIC_KEY_LEN]>,
         policy: HistoryPolicy,
     ) -> Result<CommitId, Error> {
-        self.check_usable()?;
+        self.catch_up()?;
         let admin = self.admin.as_ref().ok_or(Error::ReadOnly)?;
         let admin = SecretSigningKey::from_seed(admin.to_seed());
         let (epoch, _) = self.current_topic().ok_or(Error::NotReady)?;

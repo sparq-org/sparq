@@ -68,7 +68,7 @@ sparq-reason = { path = "../sparq-reason", default-features = false }
 # API, so it only builds with the feature on. `required-features` keeps a default
 # `cargo build --all-targets` (which passes no features) from trying to compile it and failing on
 # the missing import — mirrors sparq-reason-el's `hasse_bench`. It is the crate's registered G1
-# benchmark (bench/benchmarks.toml: reason-ql-rewrite).
+# benchmark (bench/benchmarks.d/reason-ql-rewrite.toml).
 [[example]]
 name = "ql_rewrite_bench"
 required-features = ["experimental"]

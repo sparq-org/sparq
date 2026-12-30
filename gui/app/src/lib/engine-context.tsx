@@ -1253,12 +1253,15 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
           format = doc.format;
           loadedNatively = true;
         } else {
-          // In-tab WASM parse: build a store from the incoming doc, then serialise to N-Quads.
+          // Also recognise JWTs pasted with the default format selected.
+          const incoming = /^(?:[{[]|eyJ)/.test(text.trimStart())
+            ? (await import("./credential-import")).loadWithContexts(Store, text, req.format, req.preserveGraphs)
+            : null;
           const parse = (document: string) =>
             storeToNQuads(
-              req.preserveGraphs
+              incoming ?? (req.preserveGraphs
                 ? Store.loadDataset(document, req.format)
-                : Store.load(document, req.format),
+                : Store.load(document, req.format)),
             );
           incomingNQuads = isLineFormat(req.format)
             ? await parseLineDocument(text, parse, report)

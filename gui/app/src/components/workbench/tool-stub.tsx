@@ -23,8 +23,6 @@ import { applyToolOverride, toolById, TIER_META, type ToolOverride } from "@/dat
 const TOOL_BEAD: Record<string, string> = {
   "graph-view": "sq-lyp8",
   "full-text": "sq-zeai",
-  vector: "sq-zeai",
-  geosparql: "sq-zeai",
   streaming: "sq-zeai",
   zk: "sq-99dd",
   mpc: "sq-99dd",

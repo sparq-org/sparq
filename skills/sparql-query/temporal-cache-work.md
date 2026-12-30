@@ -31,7 +31,7 @@ Existing canonical benchmark coverage is available without inventing a new suite
 - `bench/bsbm/queries/query07.rq` and `query10.rq`: temporal validity predicates
   inside their published query workloads.
 
-`bench/benchmarks.toml` registers both suites; `scripts/bench/run-all-benchmarks.sh`
+`bench/benchmarks.d/` registers both suites; `scripts/bench/run-all-benchmarks.sh`
 selects them and `scripts/ci-bench.sh` includes the BSBM subset. BSBM timings are
 trend-only; its expected-result counts are checked separately. Query07's pinned
 small corpus has no matching DE vendor, so it is not by itself a discriminating

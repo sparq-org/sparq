@@ -25,7 +25,7 @@
 //!    ├─ multibase       → proofValue (`z` or `u` by suite) → raw signature bytes
 //!    ├─ expand (sparq-jsonld, caller-supplied contexts, NO network), refusing JSON
 //!    │  members that would not reach the signed RDF
-//!    ├─ expanded form (oxjsonld) → RDF triples
+//!    ├─ expanded form (sparq-jsonld) → RDF triples
 //!    └─ verify_source_proof_by_token(credential, proof_config, cryptosuite, pk, sig)
 //! ```
 //!
@@ -329,13 +329,16 @@ fn expand_to_triples(
     sparq_jsonld::untrusted::check_untrusted_jsonld(expanded.as_bytes()).map_err(|e| {
         VcBridgeError::JsonLdExpansion(format!("the expanded {what} is refused: {e}"))
     })?;
-    let parser = oxjsonld::JsonLdParser::new().for_slice(expanded.as_bytes());
+    let quads = sparq_jsonld::quads::to_quads(
+        &expanded,
+        None,
+        &sparq_jsonld::NoopLoader,
+        sparq_jsonld::to_rdf::ToRdfLimits::for_input_len(expanded.len()),
+    )
+    .map_err(|e| VcBridgeError::JsonLdExpansion(format!("expanding the {what}: {e}")))?;
 
-    let mut triples = Vec::new();
-    for quad in sparq_jsonld::untrusted::limited(expanded.len(), parser) {
-        let quad = quad.map_err(|e| {
-            VcBridgeError::JsonLdExpansion(format!("expanding the {}: {}", what, e))
-        })?;
+    let mut triples = Vec::with_capacity(quads.len());
+    for quad in quads {
         // Flattening a named graph into the default graph would change the very
         // N-Quads the DI hash covers, so refuse instead.
         if quad.graph_name != GraphName::DefaultGraph {
@@ -628,14 +631,14 @@ mod tests {
             check(
                 suite,
                 &multibase_z(&sig.to_bytes()),
-                p256.verifying_key().to_encoded_point(true).as_bytes(),
+                p256.verifying_key().to_sec1_point(true).as_bytes(),
             );
             let sig: p384::ecdsa::Signature =
                 p384.sign(&hash_data_from_triples_sha384(&doc, &config).unwrap());
             check(
                 suite,
                 &multibase_z(&sig.to_bytes()),
-                p384.verifying_key().to_encoded_point(true).as_bytes(),
+                p384.verifying_key().to_sec1_point(true).as_bytes(),
             );
         }
     }
@@ -699,11 +702,7 @@ mod tests {
 
         let sk = SigningKey::from_slice(&[13u8; 48]).unwrap();
         let sig: Signature = sk.sign(&hd);
-        let pk = sk
-            .verifying_key()
-            .to_encoded_point(true)
-            .as_bytes()
-            .to_vec();
+        let pk = sk.verifying_key().to_sec1_point(true).as_bytes().to_vec();
         let vc = vc_json(CONTEXT, "ecdsa-rdfc-2019", &multibase_z(&sig.to_bytes()));
 
         let (verified, _) = verify_vc_json(&vc, &[], &pk).expect("P-384 VC envelope must verify");
@@ -714,7 +713,7 @@ mod tests {
         let p256_pk = p256::ecdsa::SigningKey::from_slice(&[13u8; 32])
             .unwrap()
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec();
         assert!(matches!(
@@ -729,7 +728,7 @@ mod tests {
         use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 
         let sk = SigningKey::from_slice(&[11; 32]).unwrap();
-        let pk = sk.verifying_key().to_encoded_point(true);
+        let pk = sk.verifying_key().to_sec1_point(true);
         let suite = VcCryptosuite::EcdsaRdfc2019;
         let doc = parse_vc_json(&vc_json(CONTEXT, suite.token(), "z1"), &[])
             .unwrap()
@@ -773,7 +772,7 @@ mod tests {
             && matches!(&t.object, oxrdf::Term::Literal(l) if l.value() == "eddsa-rdfc-2022")));
         let hd = hash_data_from_triples(&env.credential, &env.proof_config).unwrap();
         let sk = SigningKey::from_slice(&[11; 32]).unwrap();
-        let pk = sk.verifying_key().to_encoded_point(true);
+        let pk = sk.verifying_key().to_sec1_point(true);
         let sig: Signature = sk.sign(&hd);
         vc["proof"]["proofValue"] = multibase_z(&sig.to_bytes()).into();
         let signed = vc.to_string();

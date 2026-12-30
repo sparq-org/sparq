@@ -142,6 +142,8 @@ or `Sha256` for P-256. The digest selects both RDFC blank-node labeling and
 the hashes over canonical bytes. `ecdsa::p256_key` accepts raw compressed
 or uncompressed SEC1. For Multikey payloads and the answer methods, use
 `ecdsa::compressed_p256_key` (prefix `02` or `03`) before `ecdsa::verify_p256`.
+Both key parsers return a `p256::ecdsa::VerifyingKey` from `p256` 0.14.
+Use `to_sec1_point(true)` to get the compressed point.
 
 For Ed25519, ML-DSA-44 and ECDSA, `rdfc_hash_data` applies RDFC-1.0 Appendix A
 to the document and proof configuration, including blank-node hashing.

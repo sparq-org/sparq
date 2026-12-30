@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
-import fcntl
+import json
 import os
 import subprocess
 import sys
@@ -13,23 +13,31 @@ from urllib.parse import quote
 
 import tomllib
 from merge_queue import (
+    DOCS,
     ERRORS,
+    FAST,
     HERE,
-    QUEUE,
+    MAIN_HOLD,
     REPO,
     RUNNING,
     SHA,
     STALE,
+    STALE_DOCS,
+    STALE_FILES,
+    STATE,
     WAITS,
+    Busy,
     GitHub,
+    Lease,
     crates,
     docs_check,
     entry_path,
     invalid,
-    load,
+    newest_docs,
     now,
     reviewed_link,
     side_check_reason,
+    tooling,
 )
 
 RELEASE_LIMIT = dt.timedelta(hours=3)
@@ -121,12 +129,8 @@ def main_status(gh: GitHub, fixes: bool) -> None:
     raise Refused("no completed ci-main verdict on main", WAITS)
 
 
-def main_hold() -> None:
-    try:
-        hold = (HERE / "main-hold.txt").read_text(encoding="utf-8").strip()
-    except FileNotFoundError:
-        return
-    if hold:
+def main_hold(files: dict) -> None:
+    if hold := files.get(MAIN_HOLD, "").strip():
         raise Refused(f"main is broken, waiting for {hold[:200]}", WAITS)
 
 
@@ -188,8 +192,8 @@ def release_version(gh: GitHub, main: str) -> None:
         release_wait(f"{tag} still needs suites on {commit[:12]}: {', '.join(sorted(required))}", when)
 
 
-def stale_crates(gh: GitHub, main: str, files: list[str], run: dict) -> set[str]:
-    mine = crates(files)
+def changed_since(gh: GitHub, main: str, mine: set[str], run: dict, check: str = FAST) -> set[str]:
+    """Which of these crates and files main changed since this run tested it."""
     if not mine:
         return set()
 
@@ -197,7 +201,8 @@ def stale_crates(gh: GitHub, main: str, files: list[str], run: dict) -> set[str]
         # Count reverted changes too, and both names of a rename.
         names = gh.output("log", "--first-parent", "--diff-merges=first-parent", "--no-renames",
                           "--format=", "--name-only", "-z", *history, "--")
-        return mine & crates(names.split("\0"))
+        names = names.split("\0")
+        return mine & (crates(names) | tooling(names))
 
     built = os.environ.get("BUILT_WITH")
     since_build = None
@@ -208,7 +213,7 @@ def stale_crates(gh: GitHub, main: str, files: list[str], run: dict) -> set[str]
         if not since_build:
             return set()
     # Only a verified refresh can supersede a stale local build.
-    if run["run_attempt"] > 1 and gh.refresh_step(run) == "success":
+    if run["run_attempt"] > 1 and gh.refresh_step(run, check) == "success":
         since = timestamp(run["run_started_at"])
     elif since_build is not None:
         return since_build
@@ -218,7 +223,7 @@ def stale_crates(gh: GitHub, main: str, files: list[str], run: dict) -> set[str]
         base = run["base_sha"]
         if base is not None and base != main:
             if not SHA.fullmatch(base) or gh.git("merge-base", "--is-ancestor", base, main).returncode:
-                raise Refused("cannot verify the base of the original ci-fast run")
+                raise Refused(f"cannot verify the base of the original {check} run")
             if earlier := changed(f"{base}..{main}"):
                 return earlier
     if gh.output("rev-parse", "--is-shallow-repository").strip() == "true":
@@ -226,6 +231,25 @@ def stale_crates(gh: GitHub, main: str, files: list[str], run: dict) -> set[str]
         if not gh.output("log", "-1", "--first-parent", "--format=%H", f"--until={before.isoformat()}", main):
             raise Refused("main history is too shallow to verify this check")
     return changed(f"--since={since.isoformat()}", main)
+
+
+def check_stale(gh: GitHub, main: str, files: list[str], run: dict, pull: dict) -> None:
+    mine = tooling(files)
+    changed = changed_since(gh, main, crates(files) | mine, run)
+    code = STALE_FILES if changed & mine else STALE
+    if mine and code == STALE:
+        # The two checks can have tested different states of main. A pending run is left to
+        # docs_check, and a branch whose docs-quality cannot refresh needs only ci-fast.
+        docs = newest_docs(gh.docs_runs(pull["head"]["sha"]), pull)
+        if docs and docs["status"] == "completed":
+            old = changed_since(gh, main, mine, docs, DOCS)
+            if old and gh.can_retest(docs, DOCS):
+                code = STALE_FILES if changed else STALE_DOCS
+                changed |= old
+    if changed:
+        raise Refused(f"main changed {' '.join(sorted(changed))} since the green run. "
+                      "Test with current main and pass BUILT_WITH=<that main sha>, "
+                      "or update and review the head.", code)
 
 
 def authorize(gh: GitHub, pr: int, sha: str, title: str, message: str) -> str:
@@ -238,25 +262,20 @@ def authorize(gh: GitHub, pr: int, sha: str, title: str, message: str) -> str:
     files = gh.files(pr, pull["changed_files"])
     fixes = os.environ.get("FIXES_MAIN") == "1"
     if not fixes:
-        main_hold()
+        main_hold(STATE.read())
     main_status(gh, fixes)
     release_version(gh, main)
     release_labels(gh)
     reviews(gh, pr)
-    shared = stale_crates(gh, main, files, run)
-    if shared:
-        raise Refused(f"main changed {' '.join(sorted(shared))} since the green run. "
-                      "Test with current main and pass BUILT_WITH=<that main sha>, "
-                      "or update and review the head.", STALE)
+    check_stale(gh, main, files, run, pull)
 
-    # The REST merge pins the head only. Serialize the last reads and the PUT
-    # independently of the drain lock, and refuse if either side has moved.
-    QUEUE.mkdir(exist_ok=True)
-    with (QUEUE / ".landing").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Refused("another merge is finishing, drain again", WAITS) from None
+    # The REST merge pins the head only. The lease keeps every other project out from
+    # the last reads until the squash is confirmed. A drain passes its own.
+    token = os.environ.get("QUEUE_LEASE", "")
+    lease = Lease(STATE, token)
+    try:
+        if not token:
+            lease.take()
         final = reviewed(gh, pr, sha)
         latest = final_checks(gh, final, fixes, reason)
         if (run["id"], run["run_attempt"]) != (latest["id"], latest["run_attempt"]):
@@ -266,8 +285,12 @@ def authorize(gh: GitHub, pr: int, sha: str, title: str, message: str) -> str:
             raise Refused("GitHub is still checking whether this merges", RUNNING)
         if state not in ("clean", "unstable", "has_hooks") or final["mergeable"] is not True:
             raise Refused(f"mergeable_state is {state}, inspect the PR")
+        shared = STATE.read()
+        lease.confirm(shared)
+        if not fixes:
+            main_hold(shared)
         if "QUEUE_MAIN" in os.environ:
-            queued = load(entry_path(pr))
+            queued = json.loads(shared.get(entry_path(pr), "null"))
             if (not queued or queued["sha"] != sha or queued["title"] != title
                     or queued["message"] != message or queued["fixes_main"] != os.environ["FIXES_MAIN"]
                     or queued.get("side_check_ok", "") != reason
@@ -283,6 +306,11 @@ def authorize(gh: GitHub, pr: int, sha: str, title: str, message: str) -> str:
         if reason:
             print(f"#{pr} docs-quality exception: {reason}")
         return result["sha"]
+    except Busy as busy:
+        raise Refused(f"another merge is finishing, drain again: {busy}", WAITS) from None
+    finally:
+        if lease.until:
+            lease.release()
 
 
 def main(args: list[str]) -> int:

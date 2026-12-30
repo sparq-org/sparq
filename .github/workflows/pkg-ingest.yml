@@ -37,6 +37,9 @@ jobs:
               --out crates/sparq-kb/ingest/pkg-instances.ttl
         shell: bash
 
+      - name: Describe the current tree
+        run: python3 crates/sparq-kb/ingest/ingest_pkg.py --tree
+
       - name: Rust (preinstalled stable)
         # CI-economy (2026-07-18 directive): the ubuntu runner image
         # ships a rustup stable toolchain; the SHA-pinned action's `rustup
@@ -59,6 +62,7 @@ jobs:
       - name: Validate ingest against SHACL shapes
         run: |
           ./target/release-fast/validate-pkg crates/sparq-kb/ingest/pkg-instances.ttl
+          ./target/release-fast/validate-pkg target/sparq-kb/tree.ttl
         shell: bash
 
       - name: Upload quarantine sidecar

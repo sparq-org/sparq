@@ -52,7 +52,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_MAINTAINER: ${{ vars.RELEASE_MAINTAINER }}
-          RELEASE_APPROVAL: ${{ vars.RELEASE_APPROVAL }}
           RELEASE_TRAIN: ${{ vars.RELEASE_TRAIN }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
           OVERRIDE: ${{ inputs.version }}
@@ -102,7 +101,7 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-  # Apply the landing label as soon as an approved PR needs a refresh,
+  # Apply the landing label when a due release needs a refresh,
   # including while the guest compiler is running. Retry tags with the
   # workflow token. Only the App may touch the proposal or merge it.
   merge:
@@ -140,7 +139,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE: ${{ needs.decide.outputs.base }}
           RELEASE_MAINTAINER: ${{ vars.RELEASE_MAINTAINER }}
-          RELEASE_APPROVAL: ${{ vars.RELEASE_APPROVAL }}
           RELEASE_TRAIN: ${{ vars.RELEASE_TRAIN }}
           TRAIN_TOKEN: ${{ steps.app-token.outputs.token || secrets.RELEASE_PLZ_TOKEN }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
@@ -159,7 +157,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-      issues: write
       pull-requests: read
     env:
       ORCHESTRATOR_APP_ID: ${{ secrets.ORCHESTRATOR_APP_ID }}
@@ -192,7 +189,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE: ${{ needs.decide.outputs.base }}
           RELEASE_MAINTAINER: ${{ vars.RELEASE_MAINTAINER }}
-          RELEASE_APPROVAL: ${{ vars.RELEASE_APPROVAL }}
           RELEASE_TRAIN: ${{ vars.RELEASE_TRAIN }}
           TRAIN_TOKEN: ${{ steps.app-token.outputs.token || secrets.RELEASE_PLZ_TOKEN }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}

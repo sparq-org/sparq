@@ -1,0 +1,145 @@
+{
+  "cities": "@prefix geo: <http://www.opengis.net/ont/geosparql#> .\n@prefix ex: <http://ex/> .\nex:london ex:loc \"POINT(-0.1278 51.5074)\"^^geo:wktLiteral .\nex:paris ex:loc \"POINT(2.3522 48.8566)\"^^geo:wktLiteral .\nex:lyon ex:loc \"POINT(4.8357 45.7640)\"^^geo:wktLiteral .\nex:uk ex:area \"POLYGON((-6 50, 2 50, 2 59, -6 59, -6 50))\"^^geo:wktLiteral .\nex:france ex:area \"POLYGON((-1 42.5, 7 42.5, 7 51, -1 51, -1 42.5))\"^^geo:wktLiteral .",
+  "features": "@prefix geo: <http://www.opengis.net/ont/geosparql#> .\n@prefix ex: <http://example.org/> .\nex:region geo:hasDefaultGeometry ex:regionGeom .\nex:regionGeom geo:asWKT \"POLYGON((-0.25 51.45, 0.05 51.45, 0.05 51.57, -0.25 51.57, -0.25 51.45))\"^^geo:wktLiteral .\nex:london geo:hasDefaultGeometry ex:londonGeom .\nex:londonGeom geo:asWKT \"POINT(-0.13 51.51)\"^^geo:wktLiteral .\nex:paris geo:hasDefaultGeometry ex:parisGeom .\nex:parisGeom geo:asWKT \"POINT(2.3522 48.8566)\"^^geo:wktLiteral .\nex:bigben geo:hasGeometry ex:bigbenGeom .\nex:bigbenGeom geo:asWKT \"POINT(-0.1246 51.5007)\"^^geo:wktLiteral .",
+  "queries": [
+    {
+      "id": "distance-400km",
+      "caption": "Cities within 400 km of London (geof:distance)",
+      "sparql": "PREFIX geo:  <http://www.opengis.net/ont/geosparql#>\nPREFIX geof: <http://www.opengis.net/def/function/geosparql/>\nPREFIX uom:  <http://www.opengis.net/def/uom/OGC/1.0/>\nPREFIX ex:   <http://ex/>\nSELECT ?city ?km WHERE {\n  ex:london ex:loc ?here . ?city ex:loc ?there .\n  BIND(geof:distance(?here, ?there, uom:kilometre) AS ?km)\n  FILTER(?city != ex:london && ?km < 400)\n} ORDER BY ?km",
+      "vars": [
+        "city",
+        "km"
+      ],
+      "rows": [
+        [
+          "<http://ex/paris>",
+          "\"343.55653488088325\"^^<http://www.w3.org/2001/XMLSchema#double>"
+        ]
+      ]
+    },
+    {
+      "id": "spatial-join",
+      "caption": "Which city is within which polygon (geof:sfWithin join)",
+      "sparql": "PREFIX geo:  <http://www.opengis.net/ont/geosparql#>\nPREFIX geof: <http://www.opengis.net/def/function/geosparql/>\nPREFIX ex:   <http://ex/>\nSELECT ?city ?region WHERE {\n  ?city ex:loc ?pt . ?region ex:area ?poly .\n  FILTER(geof:sfWithin(?pt, ?poly))\n} ORDER BY ?city",
+      "vars": [
+        "city",
+        "region"
+      ],
+      "rows": [
+        [
+          "<http://ex/london>",
+          "<http://ex/uk>"
+        ],
+        [
+          "<http://ex/lyon>",
+          "<http://ex/france>"
+        ],
+        [
+          "<http://ex/paris>",
+          "<http://ex/france>"
+        ]
+      ]
+    },
+    {
+      "id": "buffer-chain",
+      "caption": "Inside a 400 km buffer of London (geof:buffer ∘ geof:sfWithin)",
+      "sparql": "PREFIX geo:  <http://www.opengis.net/ont/geosparql#>\nPREFIX geof: <http://www.opengis.net/def/function/geosparql/>\nPREFIX uom:  <http://www.opengis.net/def/uom/OGC/1.0/>\nPREFIX ex:   <http://ex/>\nSELECT ?city WHERE {\n  ex:london ex:loc ?here . ?city ex:loc ?there .\n  FILTER(?city != ex:london &&\n         geof:sfWithin(?there, geof:buffer(?here, 400, uom:kilometre)))\n} ORDER BY ?city",
+      "vars": [
+        "city"
+      ],
+      "rows": [
+        [
+          "<http://ex/paris>"
+        ]
+      ]
+    },
+    {
+      "id": "rewrite-sfwithin",
+      "caption": "Topology PROPERTY form — ?f geo:sfWithin ex:region (query rewrite)",
+      "sparql": "PREFIX geo: <http://www.opengis.net/ont/geosparql#>\nPREFIX ex:  <http://example.org/>\nSELECT ?f WHERE {\n  ?f (geo:hasDefaultGeometry|geo:hasGeometry) ?geometry .\n  ?f geo:sfWithin ex:region\n} ORDER BY ?f",
+      "vars": [
+        "f"
+      ],
+      "rewrite": true,
+      "rows": [
+        [
+          "<http://example.org/bigben>"
+        ],
+        [
+          "<http://example.org/london>"
+        ],
+        [
+          "<http://example.org/region>"
+        ]
+      ]
+    }
+  ],
+  "index": [
+    {
+      "id": "nearest",
+      "caption": "k-nearest to central London (R-tree, k = 4)",
+      "call": "index.nearest(Point(-0.13, 51.51), 4)",
+      "hits": [
+        {
+          "term": "<http://example.org/london>",
+          "metres": 0
+        },
+        {
+          "term": "<http://example.org/region>",
+          "metres": 0
+        },
+        {
+          "term": "<http://example.org/bigben>",
+          "metres": 1099.5813838365123
+        },
+        {
+          "term": "<http://example.org/paris>",
+          "metres": 343882.44355547347
+        }
+      ]
+    },
+    {
+      "id": "within",
+      "caption": "Within 5 km of central London (radius query)",
+      "call": "index.within_distance(Point(-0.13, 51.51), 5_000.0, None)",
+      "hits": [
+        {
+          "term": "<http://example.org/london>",
+          "metres": 0
+        },
+        {
+          "term": "<http://example.org/region>",
+          "metres": 0
+        },
+        {
+          "term": "<http://example.org/bigben>",
+          "metres": 1099.5813838365123
+        }
+      ]
+    },
+    {
+      "id": "intersects",
+      "caption": "Intersects a box over the Channel + Paris",
+      "call": "index.intersects_wkt(\"POLYGON((1 48, 3 48, 3 49.5, 1 49.5, 1 48))\")",
+      "hits": [
+        {
+          "term": "<http://example.org/paris>",
+          "metres": null
+        }
+      ]
+    }
+  ],
+  "build": {
+    "len": 4,
+    "skipped": 0
+  },
+  "center": {
+    "lon": -0.13,
+    "lat": 51.51
+  },
+  "indexQueries": [
+    "PREFIX geo: <http://www.opengis.net/ont/geosparql#>\nPREFIX geof: <http://www.opengis.net/def/function/geosparql/>\nPREFIX uom: <http://www.opengis.net/def/uom/OGC/1.0/>\nSELECT ?feature ?metres WHERE {\n  ?feature (geo:hasDefaultGeometry|geo:hasGeometry)/geo:asWKT ?wkt .\n  BIND(geof:distance(?wkt, \"POINT(-0.13 51.51)\"^^geo:wktLiteral, uom:metre) AS ?metres)\n} ORDER BY ?metres ?feature LIMIT 4",
+    "PREFIX geo: <http://www.opengis.net/ont/geosparql#>\nPREFIX geof: <http://www.opengis.net/def/function/geosparql/>\nPREFIX uom: <http://www.opengis.net/def/uom/OGC/1.0/>\nSELECT ?feature ?metres WHERE {\n  ?feature (geo:hasDefaultGeometry|geo:hasGeometry)/geo:asWKT ?wkt .\n  BIND(geof:distance(?wkt, \"POINT(-0.13 51.51)\"^^geo:wktLiteral, uom:metre) AS ?metres)\n  FILTER(?metres <= 5000)\n} ORDER BY ?metres ?feature",
+    "PREFIX geo: <http://www.opengis.net/ont/geosparql#>\nPREFIX geof: <http://www.opengis.net/def/function/geosparql/>\nPREFIX uom: <http://www.opengis.net/def/uom/OGC/1.0/>\nSELECT ?feature WHERE {\n  ?feature (geo:hasDefaultGeometry|geo:hasGeometry)/geo:asWKT ?wkt .\n  FILTER(geof:sfIntersects(?wkt, \"POLYGON((1 48, 3 48, 3 49.5, 1 49.5, 1 48))\"^^geo:wktLiteral))\n} ORDER BY ?feature"
+  ]
+}

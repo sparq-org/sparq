@@ -123,7 +123,11 @@ and gzipped. Run `node --test test/wasm-budget.test.mjs` after `npm run build`
 to check just these files.
 
 The default builds optimise JSON-LD, SHACL and pattern parsing for size.
-`SparqStore.validate` and `Store.loadJsonLdWithContexts` work out of the box.
+They include `SparqStore.validate` and two raw wasm loaders for JSON-LD.
+Use `Store.loadDatasetWithContexts(text, [[url, documentText], …])` to keep
+named graphs or `Store.loadJsonLdWithContexts(text, contexts)` to fold them
+into the default graph. Both resolve context URLs only from the supplied pairs
+and throw an error naming any missing URL.
 For a smaller browser build, `npm run build:wasm:lean` omits these optional
 features. Calling `SparqStore.validate` then throws a clear error.
 

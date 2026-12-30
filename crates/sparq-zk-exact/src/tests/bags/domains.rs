@@ -1,7 +1,7 @@
 use super::*;
 
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
-fn signed(extra: &str) -> Credential {
+pub(super) fn signed(extra: &str) -> Credential {
     let doc = licence(1, &[], false).document + extra;
     columns::issue(
         &doc,
@@ -60,7 +60,7 @@ fn temporal_window_and_disjoint_types() {
             ),
             1,
         );
-        check_result(&r, &doc);
+        check_expressions(&r, &doc);
     }
     for stamp in [
         "2023-12-31T09:59:59Z",
@@ -77,7 +77,7 @@ fn temporal_window_and_disjoint_types() {
             ),
             1,
         );
-        let p = check_result(&r, &doc);
+        let p = check_expressions(&r, &doc);
         if stamp.ends_with("14:00:01Z") || stamp.ends_with("14:00:00Z") {
             constrained(&r, &p);
         }
@@ -142,8 +142,20 @@ fn public_domains_and_lazy_branches() {
         "ASK { ?s :amount ?v FILTER(?v IN (1,?v * ?v)) }",
         "ASK { ?s :amount ?v FILTER(STR(?v) = '') }",
         "ASK { ?s :amount ?v FILTER EXISTS { ?s :account ?a FILTER(?v * ?v > 0) } }",
-        "ASK { ?s <https://schema.org/name> ?n FILTER(CONCAT(?n,'x') = '') }",
         "ASK { ?s <https://schema.org/name> ?n FILTER(UCASE(?n) = 'X') }",
+    ] {
+        let r = req(q, 1);
+        for doc in &docs {
+            let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
+            sparq_engine::ask(&graph, &r.query).unwrap();
+            assert!(
+                matches!(r.admit(r.verification_key), Err(Error::UnsupportedQuery)),
+                "{q}"
+            );
+        }
+    }
+    for q in [
+        "ASK { ?s <https://schema.org/name> ?n FILTER(CONCAT(?n,'x') = '') }",
         "ASK { ?s <https://licensing.example/vocab#licenceNumber> ?n FILTER(STRLEN(?n) > 0) }",
         "ASK { ?s <urn:p> ?n BIND(?n AS ?a) FILTER(STRLEN(?a) > 0) }",
         "ASK { { SELECT ?n { ?s <urn:p> ?n } } FILTER(STRLEN(?n) > 0) }",
@@ -153,8 +165,11 @@ fn public_domains_and_lazy_branches() {
         for doc in &docs {
             let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
             sparq_engine::ask(&graph, &r.query).unwrap();
-            assert!(
-                matches!(r.admit(r.verification_key), Err(Error::UnsupportedQuery)),
+            assert_eq!(
+                r.admit(r.verification_key).err(),
+                Some(Error::NeededConditions(ConditionSet::new(&[
+                    Condition::ShortText
+                ]))),
                 "{q}"
             );
         }
@@ -483,7 +498,7 @@ fn fractional_instants_retain_lexical_identity() {
         "SELECT ?p { ?p :category ?d FILTER(?d < '2026-01-01T14:00:00.002Z'^^<http://www.w3.org/2001/XMLSchema#dateTime>) }",
     ] {
         let r=req(q,1);
-        let p=check_result(&r,&doc);
+        let p=check_expressions(&r,&doc);
         constrained(&r,&p);
     }
     let time = doc.document.replace("00:00:00Z", "00:00:00.001Z");
@@ -1279,7 +1294,7 @@ fn public_promotion_widths_and_setup_budget() {
     let strings = wide("SELECT ?x {?s :p ?x FILTER(?x < 'a')}");
     assert_eq!(
         strings.explain().first_failure.as_deref(),
-        Some("comparison left text bytes 128 > 12")
+        Some("NeededConditions([\"short-text\"])")
     );
     let sort = wide("SELECT ?v { ?s :category ?v } ORDER BY ABS(?v) LIMIT 2");
     let report = sort.explain();

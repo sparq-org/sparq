@@ -205,6 +205,23 @@ mod tests {
         .expect("admissible policy")
     }
 
+    /// The gate has no membership evidence, so a prohibition on a group covers whoever asks.
+    #[test]
+    fn a_prohibition_on_a_group_is_enforced() {
+        for group in ["<https://agents.example/team>", "odrl:AllAuthenticated"] {
+            let gate = PolicyOdrlGate::from_turtle(&format!(
+                r#"@prefix odrl: <http://www.w3.org/ns/odrl/2/> .
+<https://agents.example/team> a odrl:PartyCollection .
+<urn:pol> a odrl:Set ;
+  odrl:permission [ odrl:action odrl:read ; odrl:target <{DOC}> ] ;
+  odrl:prohibition [ odrl:action odrl:read ; odrl:target <{DOC}> ; odrl:assignee {group} ] .
+"#
+            ))
+            .expect("admissible policy");
+            assert_eq!(gate.decide_read(DOC, Some(ALICE)), OdrlVerdict::Deny, "{group}");
+        }
+    }
+
     #[test]
     fn from_turtle_refuses_unparseable_policy() {
         assert!(PolicyOdrlGate::from_turtle("@@@ not turtle").is_err());

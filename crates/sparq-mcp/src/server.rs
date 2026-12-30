@@ -170,6 +170,9 @@ impl McpServer {
     }
 
     /// Build a server over `graph` with an explicit [`ServerConfig`].
+    ///
+    /// Some tools read every named graph. For a directory-backed `graph`, call
+    /// [`Graph::open_all_named`] first: those tools panic on one that cannot be opened.
     pub fn with_config(graph: Graph, config: ServerConfig) -> Self {
         McpServer {
             graph,
@@ -752,11 +755,19 @@ impl McpServer {
             .unwrap_or("turtle");
         let shapes = load_shapes(source, format)?;
 
-        let report = sparq_shacl::validate(self.graph(), &shapes);
+        let (model, report) = sparq_shacl::with_query_budget(self.budget(), |_| {
+            let model = sparq_shacl::ShapesModel::parse(&shapes);
+            let report = sparq_shacl::validate_with_model(self.graph(), &model);
+            (model, report)
+        })?;
+        if model.is_incomplete() {
+            return Err("the shapes use the same lists, texts, paths or queries too often to \
+                        validate with all of them"
+                .into());
+        }
         // ValidationReport retains below-threshold results for diagnostics. The MCP
         // contract returns only results at severities that participate in this shapes
         // graph's conformance decision.
-        let model = sparq_shacl::ShapesModel::parse(&shapes);
         let disallowed: Vec<&str> = model
             .conformance_disallows()
             .map(|set| set.iter().map(String::as_str).collect())
@@ -821,18 +832,21 @@ impl McpServer {
             opts.shape = Some(parse_shape(shape)?);
         }
 
-        let form = if args.get("validate").and_then(Value::as_bool) == Some(true) {
-            sparq_forms::derive_form_validated(
-                self.graph(),
-                &shapes,
-                &sparq_shacl::ShapesModel::parse(&shapes),
-                &focus,
-                &opts,
-                &sparq_forms::WidgetRegistry::dash(),
-            )
-        } else {
-            sparq_forms::derive_form(self.graph(), &shapes, &focus, &opts)
-        };
+        let validate = args.get("validate").and_then(Value::as_bool) == Some(true);
+        let form = sparq_shacl::with_query_budget(self.budget(), |_| {
+            if validate {
+                sparq_forms::derive_form_validated(
+                    self.graph(),
+                    &shapes,
+                    &sparq_shacl::ShapesModel::parse(&shapes),
+                    &focus,
+                    &opts,
+                    &sparq_forms::WidgetRegistry::dash(),
+                )
+            } else {
+                sparq_forms::derive_form(self.graph(), &shapes, &focus, &opts)
+            }
+        })?;
         serde_json::to_string_pretty(&form)
             .map_err(|error| format!("form serialization failed: {}", error))
     }

@@ -12,9 +12,8 @@
 #      the manifests EYE and cwm run.
 #   3. OWL 2 test cases        — the W3C OWL WG test repository export (all.rdf,
 #      every test case incl. premise/conclusion ontologies as literals). The
-#      original wiki (owl.semanticweb.org) is offline; the canonical bulk export
-#      is preserved by the Internet Archive. The snapshot TIMESTAMP in the URL is
-#      the pin; the sha256 check makes any drift loud.
+#      original wiki (owl.semanticweb.org) is offline; the W3C hosts the export
+#      that was taken when OWL 2 became a Recommendation. The sha256 is the pin.
 #   4. W3C RIF WG test cases   — the RIF Working Group test cases, Core dialect
 #      (Core_v1.22.zip from www.w3.org/2005/rules/test/repository/zips/). Fetched,
 #      NOT vendored (no redistribution license — see step 4 below); the versioned
@@ -27,7 +26,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # lib so every conformance suite-fetch retries identically (sq-y5dz seeded this
 # resilience here; centralising it also covers the delegated fetch-conformance.sh
 # in step 1 below — the w3c/rdf-tests clone that was the remaining un-retried
-# network op in the inference lane). GitHub and the Internet Archive both reset CI
+# network op in the inference lane). GitHub and www.w3.org both reset CI
 # transfers occasionally; one blip should not red-gate every engine PR.
 # shellcheck source=scripts/lib/fetch-retry.sh
 . "$ROOT/scripts/lib/fetch-retry.sh"
@@ -43,15 +42,16 @@ N3_DEST="$ROOT/tests/w3c/n3"
 retry_git_clone_pinned "https://github.com/w3c/N3" "$N3_DEST" "$N3_PIN"
 echo "w3c/N3 pinned at $N3_PIN."
 
-# --- 3. OWL 2 test cases (W3C OWL WG export, archived) -------------------------
-# Pin = the Internet Archive snapshot timestamp (an immutable capture of
-# http://owl.semanticweb.org/exports/all.rdf, the full test-case export of the
-# OWL WG wiki referenced by the OWL 2 Conformance REC) + sha256 of the payload.
-# Use HTTPS for the archive transport; the captured origin remains HTTP.
-# Plain HTTP can fail from CI runners even when this same snapshot serves over HTTPS.
-OWL_SNAPSHOT="20160703034201"
-OWL_URL="https://web.archive.org/web/${OWL_SNAPSHOT}if_/http://owl.semanticweb.org/exports/all.rdf"
-OWL_SHA256="446e9eae0488e7eb58a8bd7db92b5fb358316c63e3cad1749103cd912664bee4"
+# --- 3. OWL 2 test cases (W3C OWL WG export) -----------------------------------
+# Pin = the sha256 of the W3C-hosted copy (November 2009) of the full test-case
+# export of the OWL WG wiki, http://owl.semanticweb.org/exports/all.rdf.
+#
+# This used to be a 2016 capture of the same export at web.archive.org. That host
+# refuses CI runners for hours at a time (HTTP 429), which left the lane red with
+# nothing measured. The two exports differ in a few cases and tags, so floors
+# measured on the 2016 capture don't carry over: re-measure when this pin changes.
+OWL_URL="https://www.w3.org/2009/11/owl-test/all.rdf"
+OWL_SHA256="5383f1ddf4cf2f03703a2f886f41d4e5bc375633a1cfa94a03254fd89330f8bb"
 OWL_DEST="$ROOT/tests/w3c/owl2/all.rdf"
 
 # #4935 — the sha256-gated fetch now lives in the shared lib as
@@ -60,12 +60,11 @@ OWL_DEST="$ROOT/tests/w3c/owl2/all.rdf"
 # the pinned digest costs ZERO network calls — directly testable, which is what
 # scripts/tests/test_inference_corpus_cache.py asserts and what makes the CI
 # Actions-cache restore of tests/w3c/owl2 genuinely decouple this GATING lane
-# from web.archive.org's availability.
+# from the availability of the host.
 if ! fetch_pinned_file "$OWL_URL" "$OWL_DEST" "$OWL_SHA256" \
-        "OWL 2 test cases (archived snapshot $OWL_SNAPSHOT)"; then
-    echo "  This is the Internet Archive snapshot of the (offline) OWL WG wiki" >&2
-    echo "  export; transient connection resets are common. Re-run the job, or" >&2
-    echo "  if the archive is persistently unreachable, see scripts/fetch-inference-suites.sh." >&2
+        "OWL 2 test cases (W3C OWL WG export)"; then
+    echo "  This is the W3C-hosted copy of the OWL WG wiki export. Transient 503s" >&2
+    echo "  and connection resets are common. Re-run the job." >&2
     exit 1
 fi
 

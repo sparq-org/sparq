@@ -10,7 +10,7 @@ job on measured data. -->
 **Feeds:** the sparq performance-dominance gap table (standing maintainer mandate: sparq must
 beat every open-source engine by order(s) of magnitude AND beat RDFox's published claims on
 every axis). **Companion:** `research/competitor-benchmark-landscape.md` (which frames RDFox
-as a *kernel reference*, not a SPARQL-surface peer), `bench/benchmarks.toml` (the sparq
+as a *kernel reference*, not a SPARQL-surface peer), `bench/benchmarks.d/` (the sparq
 instruments named below).
 
 ## 0. Honesty scope and caveats
@@ -123,10 +123,10 @@ efficiency (§2.2) is the transferable quantity; the absolute is a big-machine r
 
 ## 4. Mapping each dimension to the sparq instrument that measures the comparable number
 
-Instrument ids are rows in `bench/benchmarks.toml` (human guide `bench/CATALOG.md`). This
+Instrument ids are rows in `bench/benchmarks.d/` (human guide `bench/CATALOG.md`). This
 section maps *what to measure against each RDFox claim*; it records **no sparq value**.
 
-| RDFox dimension (§) | comparable sparq instrument(s) — `bench/benchmarks.toml` id | notes |
+| RDFox dimension (§) | comparable sparq instrument(s) — `bench/benchmarks.d/` id | notes |
 |---|---|---|
 | Bulk import / parse rate (§2.1) | `cli-ingest` (M t/s: parse \| intern \| full), `parse-baseline` (MB/s decode+parse), `dict-baseline` (dict-build t/s), `cli-scaling` (parallel scaling sweep), `wikidata-8b` (external build wall) | present, but tuned/reported for the **low-resource external-memory** build (the "Wikidata on a 16 GB box" claim) — a *different axis* from RDFox's 4 TB / 128-core in-memory parallel import (see gap G3) |
 | Materialisation / reasoning rate (§2.2) | `lubm` (OWL-RL closure time + expected-rows), `deep-taxonomy`, `owl-sameas`, `reason-el-classify`, `reason-ql-rewrite`, `inference-eye-comparison` (wall closure vs EYE), `inference-owl-bench` | emit `closure_s` + `closure_triples` (a t/s rate is derivable) but are **CI-scale + correctness-first** (LUBM(1); depths 1k–10k) — no billions-scale reasoning-*throughput* number (see gap G2) |

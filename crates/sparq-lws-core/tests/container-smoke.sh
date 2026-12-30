@@ -77,7 +77,7 @@ docker run -d \
   "${IMAGE}" >/dev/null
 
 # Ask the daemon for the live UID; the client may use a different PID namespace.
-runtime_uid="$(docker top "${NAME}" -eo pid,uid | awk 'NR == 2 { print $2; exit }')"
+runtime_uid="$(docker top "${NAME}" -eo pid,uid | awk 'NR == 2 { print $2 }')"
 case "${runtime_uid}" in
   ""|0|*[!0-9]*)
     echo "!! container process is running as uid ${runtime_uid:-<unknown>}" >&2
@@ -136,7 +136,7 @@ echo ">> SMOKE PASS: health reachable, anonymous mutation rejected, process non-
 # disposable instance for authenticated writes and the durable storage contract.
 docker rm -fv "${NAME}" >/dev/null
 docker image inspect --format '{{range $path, $_ := .Config.Volumes}}{{$path}}{{"\n"}}{{end}}' "${IMAGE}" \
-  | grep -Fxq /data
+  | grep -Fx /data >/dev/null
 
 # This fixture issuer serves only loopback. Its short-lived token is bound to a
 # fresh DPoP key; the production auth middleware still verifies the PUT. The seed

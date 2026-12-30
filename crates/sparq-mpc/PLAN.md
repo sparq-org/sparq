@@ -262,7 +262,8 @@ not a silent hole (architecture §4.2 guarantee (D), §5.2 Q2; sq-uu0u DESIGN
    `src/federated_binding.rs`: it is the *scoping + out-of-circuit binding* half
    only (a deterministic multi-source public-input byte layout and a fail-closed
    freshness/replay transcript), it closes **no** ZK-audit item, and `proof.rs`
-   remains an honest `NotYetImplemented`. Feasibility record (the
+   remains an honest `NotYetImplemented`. The federated and single-source scan tests
+   use the same expected words in `tests/data/scan-public-inputs.txt`. Feasibility record (the
    EdDSA-Poseidon / Schnorr-Baby-JubJub constraint sizing):
    `research/mpc-m4-distributed-sig-feasibility.md`.
 
@@ -310,7 +311,9 @@ disclosed (architecture §4.3 step 3).
 per-operator security read off `ShamirBackend::operator_descriptor`) + the
 runnable `examples/mpc_bench_matrix.rs`. The matrix reports modelled bytes per party, rounds
 and multiplications. The SUM aggregate and hidden equi-join also have cells with
-IT-MACs (`bench::Integrity`, sq-km34.9). For these two operations,
+IT-MACs (`bench::Integrity`, sq-km34.9). For public matches the checked join
+counts one reduction, one five-round check and one opening round per nonempty
+chunk of at most `MAX_PENDING_OPERANDS / 2` pairs. For these two operations,
 `MatrixCell::modelled_network_time` estimates time from the counters for each
 network profile. The example emits a table and JSON. With `insecure-test-rng`
 it also checks the aggregate, join, shuffle and sort unless run with `--json`.
@@ -352,6 +355,11 @@ credentialed host, so the measured envelope is not baked into any doc.
   re-sharing round is undetected. The checked protocols in `auth_compare`, `auth_disclose`
   and `auth_join` verify every multiplication gate. They run in the trusted-dealer model
   unless called through `joint_mac`, which runs all parties in one process without a dealer.
+  Its checked sharing and `coin_toss` use salted owner commitments and receiver verdicts
+  in two rounds. For one to `t` complaints, a third round checks the published rows.
+  A receiver can halt an honest owner's sharing by withholding its verdict and is then
+  named. Secrecy and consistency also rely on SHA-256 as a random oracle
+  ([design §3](../../research/mpc-distributed-randomness-design.md#3-checked-sharing-of-a-holders-own-input)).
   None has had external review, so the registry still reports `OperatorClass::Comparison` and
   the minimal-`n` `OperatorClass::EqualityJoin` as semi-honest-only. Remaining seams (no-redundancy
   points + dishonest majority via an IT-MAC backend; M4 attestation commitments)

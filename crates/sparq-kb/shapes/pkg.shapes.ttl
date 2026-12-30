@@ -6,7 +6,7 @@
 #
 # Implements research/dogfooding-sparq-knowledge-graph.md §2.4 (FindingShape /
 # SourceShape / SupersedesShape) and §4.4 (TaskShape stale-edge constraint over
-# pkg:blockedBy). These are the WRITE-TIME GUARDRAILS (the maintainer's goal 3):
+# pkg:dependsOn and pkg:blockedBy). These are the WRITE-TIME GUARDRAILS (the maintainer's goal 3):
 # no discovery is stored without its source + a confidence value + a non-filler
 # justification, and a task cannot carry an out-of-enum status / out-of-range
 # priority / stale dependency edge. Gate ingestion on
@@ -27,6 +27,7 @@
 @prefix sigimpl: <https://w3id.org/zkp-sparql/sig-impl#> .
 @prefix secx:    <https://w3id.org/zkp-sparql/sec-prop#> .
 @prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix dqv:     <http://www.w3.org/ns/dqv#> .
 @prefix rdf:     <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 @prefix rdfs:    <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix xsd:     <http://www.w3.org/2001/XMLSchema#> .
@@ -133,6 +134,58 @@ pkg:SourceShape a sh:NodeShape ;
     sh:minCount 1 ;
     sh:minLength 4 ;
     sh:message "every Source must carry a dcterms:title of >=4 chars"
+  ] ;
+
+  # A link between records must arrive. The tree readers report a dangling one instead.
+  sh:property [
+    sh:path dcterms:references ;
+    sh:class pkg:Source ;
+    sh:message "dcterms:references must point at an existing pkg:Source"
+  ] ;
+  sh:property [
+    sh:path cito:cites ;
+    sh:nodeKind sh:IRI ;
+    sh:message "cito:cites must point at the IRI of a paper"
+  ] .
+
+# =============================================================================
+# QualityMeasurementShape — the DQV form of pkg:confidence agrees with the shorthand
+# =============================================================================
+
+pkg:QualityMeasurementShape a sh:NodeShape ;
+  sh:targetClass dqv:QualityMeasurement ;
+  sh:property [
+    sh:path dqv:computedOn ;
+    sh:minCount 1 ;
+    sh:maxCount 1 ;
+    sh:nodeKind sh:IRI ;
+    sh:message "a quality measurement is computed on exactly one subject"
+  ] ;
+  sh:property [
+    sh:path dqv:isMeasurementOf ;
+    sh:minCount 1 ;
+    sh:maxCount 1 ;
+    sh:in ( pkg:ConfidenceMeasurement pkg:SourceReliabilityMeasurement ) ;
+    sh:message "a quality measurement names one of the two pkg: metrics"
+  ] ;
+  sh:property [
+    sh:path dqv:value ;
+    sh:minCount 1 ;
+    sh:maxCount 1 ;
+    sh:datatype xsd:decimal ;
+    sh:message "a quality measurement has exactly one decimal value"
+  ] ;
+  sh:sparql [
+    a sh:SPARQLConstraint ;
+    sh:message "the measurement must have the value of its subject's pkg:confidence" ;
+    sh:select """
+      PREFIX pkg: <https://sparq.dev/ns/pkg#>
+      PREFIX dqv: <http://www.w3.org/ns/dqv#>
+      SELECT $this WHERE {
+        $this dqv:computedOn ?s ; dqv:value ?v .
+        ?s pkg:confidence ?c .
+        FILTER(?v != ?c)
+      }"""
   ] .
 
 # =============================================================================
@@ -178,11 +231,12 @@ pkg:TaskShape a sh:NodeShape ;
     sh:message "pkg:priority must be an integer in [0, 4]"
   ] ;
 
-  # STALE-EDGE: a closed task must not still block an open one. Uses ONLY the
-  # §2.2 pkg:blockedBy predicate (the OWL inverse of pkg:dependsOn). This is the
+  # STALE-EDGE: a closed task must not still block an open one. This is the
   # exact bug autonomous-scheduler-design.md cites (beads left in_progress after PR
   # merge) expressed as a declarative constraint, not a CI script.
-  # (?o pkg:blockedBy $this) <=> ($this pkg:dependsOn ?o), owl:inverseOf §2.2.
+  # The validator does no inference, so the constraint names both forms of the edge:
+  # (?o pkg:dependsOn $this) <=> ($this pkg:blockedBy ?o), owl:inverseOf §2.2.
+  # The opposite case, a closed task that depends on an open one, is not stale.
   sh:sparql [
     a sh:SPARQLConstraint ;
     sh:message "a closed task must not still block an open one (stale edge)" ;
@@ -190,8 +244,70 @@ pkg:TaskShape a sh:NodeShape ;
       PREFIX pkg: <https://sparq.dev/ns/pkg#>
       SELECT $this WHERE {
         $this pkg:status pkg:Closed .
-        ?o pkg:blockedBy $this .
+        { ?o pkg:dependsOn $this } UNION { $this pkg:blockedBy ?o }
         ?o pkg:status ?os .
         FILTER(?os != pkg:Closed)
       }"""
+  ] .
+
+# =============================================================================
+# The current tree — crates, features and conformance suites (ingest_pkg.py --tree)
+# =============================================================================
+
+pkg:CrateShape a sh:NodeShape ;
+  sh:targetClass pkg:Crate ;
+  sh:property [
+    sh:path dcterms:title ;
+    sh:minCount 1 ;
+    sh:maxCount 1 ;
+    sh:message "a crate has exactly one name"
+  ] ;
+  sh:property [
+    sh:path [ sh:alternativePath ( dcterms:requires pkg:devDependsOn pkg:optionallyDependsOn ) ] ;
+    sh:class pkg:Crate ;
+    sh:message "a crate dependency must point at an existing pkg:Crate"
+  ] .
+
+pkg:CrateFeatureShape a sh:NodeShape ;
+  sh:targetClass pkg:CrateFeature ;
+  sh:property [
+    sh:path dcterms:isPartOf ;
+    sh:minCount 1 ;
+    sh:maxCount 1 ;
+    sh:class pkg:Crate ;
+    sh:message "a feature belongs to exactly one crate"
+  ] ;
+  sh:property [
+    sh:path dcterms:requires ;
+    sh:class pkg:CrateFeature ;
+    sh:message "a feature must turn on existing features"
+  ] .
+
+pkg:ConformanceSuiteShape a sh:NodeShape ;
+  sh:targetClass pkg:ConformanceSuite ;
+  sh:property [
+    sh:path dcterms:title ;
+    sh:minCount 1 ;
+    sh:maxCount 1 ;
+    sh:message "a suite has exactly one title"
+  ] ;
+  sh:property [
+    sh:path pkg:floor ;
+    sh:minCount 1 ;
+    sh:maxCount 1 ;
+    sh:datatype xsd:integer ;
+    sh:minInclusive 0 ;
+    sh:message "a suite has exactly one floor, a count"
+  ] ;
+  sh:property [
+    sh:path pkg:isExtension ;
+    sh:minCount 1 ;
+    sh:maxCount 1 ;
+    sh:datatype xsd:boolean ;
+    sh:message "a suite says whether it tests an extension"
+  ] ;
+  sh:property [
+    sh:path dcterms:isPartOf ;
+    sh:class pkg:Crate ;
+    sh:message "the crate that runs a suite must exist"
   ] .

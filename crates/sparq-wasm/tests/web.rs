@@ -935,6 +935,33 @@ shapeClass ex:Person {
         // An unterminated shape block is a parse error.
         let bad = store.parse_shacl_compact("shape <#S> {\n", None);
         assert!(bad.is_err(), "a malformed SCS document must return Err, not panic");
+
+        let message = |text: &str, base: Option<&str>| {
+            let result = store.parse_shacl_compact(text, base.map(str::to_string));
+            let error = wasm_bindgen::JsValue::from(result.err().expect("must throw"));
+            String::from(js_sys::Error::from(error).message())
+        };
+        let syntax = message("shape <#S> {\n\n<p> [1..] .\n}\n", None);
+        assert!(syntax.contains("line 3"), "{syntax}");
+        let base = message("shape <#S> {\n}\n", Some("not an IRI"));
+        assert!(base.contains("invalid base IRI <not an IRI>"), "{base}");
+    }
+
+    /// The stack of the wasm build is smaller than the native one: documents at the bound
+    /// of `sparq_shaclc::MAX_NESTING` parse, and far deeper ones are errors, not traps.
+    #[wasm_bindgen_test]
+    fn deeply_nested_scs_does_not_trap() {
+        let store = Store::load("", "turtle").unwrap();
+        let bodies = |n: usize| format!("shape <s> {}{}", "{ <p> ".repeat(n), ". }".repeat(n));
+        let paths = |n: usize| {
+            format!("shape <s> {{ {}<p>{} . }}", "^(".repeat(n - 1), ")".repeat(n - 1))
+        };
+        for doc in [bodies(64), paths(64)] {
+            assert!(store.parse_shacl_compact(&doc, None).is_ok());
+        }
+        for doc in [bodies(100_000), paths(100_000)] {
+            assert!(store.parse_shacl_compact(&doc, None).is_err());
+        }
     }
 }
 
@@ -1317,6 +1344,17 @@ mod jsonld_contexts {
             out.push(&pair);
         }
         out
+    }
+
+    #[wasm_bindgen_test]
+    fn dataset_with_contexts_keeps_named_graphs() {
+        let doc = r#"{"@context":"https://www.w3.org/2018/credentials/v1","id":"urn:g",
+                      "@graph":[{"id":"urn:pass","type":"VerifiableCredential"}]}"#;
+        let store =
+            Store::load_dataset_with_contexts(doc, pairs(&[(VC_CONTEXT_URL, VC_CONTEXT)])).unwrap();
+        assert!(store.ask("ASK { GRAPH <urn:g> { <urn:pass> a ?t } }").unwrap());
+        assert!(!store.ask("ASK { <urn:pass> a ?t }").unwrap());
+        assert!(Store::load_dataset_with_contexts(doc, js_sys::Array::new()).is_err());
     }
 
     /// The bead's motivating case, end to end in wasm: a credential naming its `@context`

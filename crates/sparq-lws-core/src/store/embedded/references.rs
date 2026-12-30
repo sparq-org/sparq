@@ -1,6 +1,7 @@
 //! Which graphs hold a record naming each blob key, so a reclaim need not search them all.
 
 use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::io;
 use std::sync::LazyLock;
 
 use oxrdf::Term;
@@ -36,7 +37,8 @@ pub(super) struct Read {
 /// every graph once, as each question would without it; from then on each commit re-reads, in
 /// place, only the graphs whose keys its effects can change. A commit it cannot follow discards
 /// it, so that it is read again and never guesses: a reference it missed would let live bytes be
-/// deleted.
+/// deleted. For the same reason a graph that cannot be opened is an error to the question, and
+/// discards the index of a commit.
 #[derive(Default)]
 pub(super) struct BlobReferences(Option<Index>);
 
@@ -54,13 +56,14 @@ struct Graphs {
 
 impl BlobReferences {
     /// The named graphs of `graph` holding a record that names `key` as its bytes.
-    pub fn graphs(&mut self, graph: &Graph, key: &str) -> impl Iterator<Item = &Term> {
-        self.0
-            .get_or_insert_with(|| Index::build(graph))
-            .graphs
-            .get(key)
+    pub fn graphs(&mut self, graph: &Graph, key: &str) -> io::Result<impl Iterator<Item = &Term>> {
+        if self.0.is_none() {
+            self.0 = Some(Index::build(graph)?);
+        }
+        let graphs = self.0.as_ref().and_then(|index| index.graphs.get(key));
+        Ok(graphs
             .into_iter()
-            .flat_map(|graphs| std::iter::once(&graphs.first).chain(&graphs.others))
+            .flat_map(|graphs| std::iter::once(&graphs.first).chain(&graphs.others)))
     }
 
     /// Before `effects` are applied: forget the keys of the graphs in which they can change one,
@@ -69,7 +72,11 @@ impl BlobReferences {
         let index = self.0.as_mut()?;
         let names = changed(effects)?;
         for name in &names {
-            for key in index.keys_of(graph, name) {
+            let Ok(keys) = index.keys_of(graph, name) else {
+                self.0 = None;
+                return None;
+            };
+            for key in keys {
                 index.unlink(key, name);
             }
         }
@@ -78,21 +85,24 @@ impl BlobReferences {
 
     /// After they were applied: read the `changed` graphs again. `None` discards the index.
     pub fn after(&mut self, graph: &Graph, changed: Option<HashSet<Term>>) {
-        match (&mut self.0, changed) {
-            (Some(index), Some(names)) => {
-                for name in &names {
-                    for key in index.keys_of(graph, name) {
-                        index.link(key, name);
-                    }
-                }
+        let (Some(index), Some(names)) = (&mut self.0, changed) else {
+            self.0 = None;
+            return;
+        };
+        for name in &names {
+            let Ok(keys) = index.keys_of(graph, name) else {
+                self.0 = None;
+                return;
+            };
+            for key in keys {
+                index.link(key, name);
             }
-            (index, _) => *index = None,
         }
     }
 }
 
 impl Index {
-    fn build(graph: &Graph) -> Self {
+    fn build(graph: &Graph) -> io::Result<Self> {
         let mut index = Self {
             graphs: HashMap::new(),
             repeated: HashSet::new(),
@@ -101,20 +111,23 @@ impl Index {
             if graph.named_graph_index(name) != Some(i) {
                 index.repeated.insert(name.clone());
             }
-            for key in keys(slot) {
+            for key in keys(slot.try_graph()?) {
                 index.link(key, name);
             }
         }
-        index
+        Ok(index)
     }
 
     /// The keys in every slot of `name`: a saved dataset can hold several.
-    fn keys_of(&self, graph: &Graph, name: &Term) -> Vec<String> {
+    fn keys_of(&self, graph: &Graph, name: &Term) -> io::Result<Vec<String>> {
         if self.repeated.contains(name) {
-            let slots = graph.named().iter().filter(|(other, _)| other == name);
-            return slots.flat_map(|(_, slot)| keys(slot)).collect();
+            let mut found = Vec::new();
+            for (_, slot) in graph.named().iter().filter(|(other, _)| other == name) {
+                found.extend(keys(slot.try_graph()?));
+            }
+            return Ok(found);
         }
-        graph.named_graph(name).map(keys).unwrap_or_default()
+        Ok(graph.try_named_graph(name)?.map(keys).unwrap_or_default())
     }
 
     fn link(&mut self, key: String, name: &Term) {

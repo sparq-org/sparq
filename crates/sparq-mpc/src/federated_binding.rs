@@ -62,6 +62,7 @@
 //! is one **32-byte big-endian word**; field elements are the word verbatim,
 //! `bool` is `{0,1}`, `u32`/`u64` is the integer value; arrays are flattened in
 //! index order (row-major); no header, no trailing length.
+//! Both encoders check the common words against `tests/data/scan-public-inputs.txt`.
 //!
 //! ```text
 //! challenge                     -- field 0, the VERIFIER's fresh challenge N (#4)
@@ -972,6 +973,57 @@ mod tests {
     }
 
     // ---- layout ----------------------------------------------------------
+
+    #[test]
+    fn holder_public_inputs_match_shared_vector() {
+        let (inputs, words) = include_str!("../tests/data/scan-public-inputs.txt")
+            .split_once("[words]\n")
+            .unwrap();
+        let input: std::collections::BTreeMap<_, _> = inputs
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .collect();
+        let fields = |name: &str| {
+            input[name]
+                .split_whitespace()
+                .map(|s| FieldWord::from_hex(s).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let holder = HolderSegment::new(
+            HolderId::new("alice"),
+            fields("commitments"),
+            ["row1", "row2"]
+                .map(|name| fields(name).try_into().unwrap())
+                .to_vec(),
+            input["capacity"].parse().unwrap(),
+            input["attribution"]
+                .split_whitespace()
+                .map(|s| s.parse().unwrap())
+                .collect(),
+        )
+        .unwrap();
+        let statement = FederatedStatement::new(
+            VerifierChallenge::from_word(FieldWord::from_hex(input["challenge"]).unwrap()),
+            word(0xc1),
+            word(0xc2),
+            ValidityWindow::new(100, 200).unwrap(),
+            vec![holder],
+        )
+        .unwrap();
+        let bytes = statement.reconstruct_public_inputs();
+        // Keep the challenge. Skip four federation words and the holder's tag, k and r.
+        let actual: Vec<_> = bytes[..32]
+            .chunks(32)
+            .chain(bytes[8 * 32..].chunks(32))
+            .map(|chunk| chunk.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .collect();
+        let expected: Vec<_> = words
+            .lines()
+            .map(|line| line.split_once(' ').unwrap())
+            .filter_map(|(kind, hex)| (kind != "pattern").then_some(hex))
+            .collect();
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn streamed_digests_match_original_slice_path() {

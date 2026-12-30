@@ -24,15 +24,14 @@ The dictionary lives in `crates/sparq-core/src/dict.rs`. The harness reads its
 footprint from the public `Dict::heap_bytes()` / `Dict::len()` and walks
 `Dict::iter()` once for the per-class composition. It reports:
 
-- **bytes/term**, in BOTH storage modes — `arena` (the native in-RAM `Vec<Stored>`)
-  and `blob` (the compacted browser/WASM mode, `into_blob`) — against a `naive
+- **bytes/term** of the packed in-RAM dictionary against a `naive
   whole-string/term` denominator (un-deduplicated UTF-8 of every term's
   components). `vs naive` < 100% reflects the single-storage interner +
   prefix-factoring already shipped (A0); where it is *above* 100% on tiny-suffix
-  vocab, that is the per-`Stored`-slot overhead A0's "remaining gap" calls out —
+  vocab, that is the per-term slot overhead A0's "remaining gap" calls out —
   exactly the kind of measured nuance this baseline exists to expose.
 - **per-class composition** — IRI / literal / language-tagged / blank / triple-term
-  counts and naive UTF-8 bytes, so each lever is sized against the measured arena.
+  counts and naive UTF-8 bytes, so each lever is sized against the measured dictionary.
 - **lever-sizing levers** — distinct IRI namespace prefixes + the prefix/suffix
   byte split (A1), the dictionary-resident literal count (A2's eviction pool),
   distinct datatype IRIs + language-tag bytes (A3).
@@ -78,14 +77,14 @@ Each prints a markdown block; numbers + analysis are recorded in
 ./target/release/dict-baseline selftest
 ```
 
-In-process invariant checks — every term is classified exactly once, `into_blob`
-preserves the term count, footprints are positive. Not a performance claim; purely
+In-process invariant checks — every term is classified exactly once and
+the footprint covers every term. Not a performance claim; purely
 structural, so it runs deterministically in CI without a dataset or a quiet box.
 
 Because this is a standalone cargo project (own `[workspace]` table), the root
 workspace's `cargo clippy --workspace` + nextest lanes never reach it. The CI
 `clippy (gate) + fmt` job (`.github/workflows/ci.yml`) therefore clippy-gates this
 crate and runs `dict-baseline selftest` directly (`--manifest-path
-bench/dict/Cargo.toml`), so a harness regression — a composition miscount, an
-`into_blob` that drops terms — fails CI rather than passing unobserved (bead
+bench/dict/Cargo.toml`), so a harness regression — a composition miscount, a
+footprint that omits terms — fails CI rather than passing unobserved (bead
 **sq-hqmm**).

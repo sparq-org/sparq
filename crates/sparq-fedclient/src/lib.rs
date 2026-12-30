@@ -221,6 +221,9 @@ pub use discovery::{
 /// patterns / endpoint adapters (Phase 3). The client does NOT write a new planner.
 #[cfg(feature = "fedclient")]
 pub mod planner;
+
+#[cfg(feature = "fedclient")]
+pub mod select;
 // sq-j27p: re-export the Phase-3 planner-bridge surface at the crate root.
 // sq-yzca: `lower_leaf_fragment` lowers a leaf to a `FragPattern` for a TPF/brTPF
 // source (the fragment-source twin of `lower_leaf`'s SPARQL `SubQuery`).

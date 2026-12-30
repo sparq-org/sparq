@@ -248,6 +248,7 @@ impl ProofMethod for ZkVm {
             serde_json::to_vec(&witness).map_err(|_| Rejection::Malformed)?
         };
         Ok(Evidence {
+            conditions: Vec::new(),
             result,
             commitment,
             proof,

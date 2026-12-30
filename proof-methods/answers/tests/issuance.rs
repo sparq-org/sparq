@@ -307,7 +307,7 @@ fn selective_coverage_and_presentation_header_are_enforced() {
 #[test]
 fn compact_jws_binds_original_bytes_issuer_and_offline_context() {
     let key = SigningKey::from_slice(&[37; 32]).unwrap();
-    let public = key.verifying_key().to_encoded_point(true);
+    let public = key.verifying_key().to_sec1_point(true);
     let policy = auth::Policy::new(vec![auth::AuthorizedKey {
         verification_method: "urn:key".into(),
         issuer: licence::ISSUER.into(),

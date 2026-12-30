@@ -7,6 +7,8 @@ import { test } from "node:test";
 const BUILD_SCRIPT = {
   "sparq_wasm_bg.wasm": "build:wasm",
   "fedplan/sparq_fedplan_wasm_bg.wasm": "build:fedplan-wasm",
+  "geo/sparq_geo_wasm_bg.wasm": "build:geo-wasm",
+  "vectors/sparq_vectors_wasm_bg.wasm": "build:vectors-wasm",
   "reason/sparq_reason_wasm_bg.wasm": "build:reason-wasm",
   "rsp/sparq_rsp_wasm_bg.wasm": "build:rsp-wasm",
   "text/sparq_text_wasm_bg.wasm": "build:text-wasm",

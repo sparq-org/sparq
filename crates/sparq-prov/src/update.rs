@@ -110,7 +110,8 @@ impl UpdateDerivation {
     /// Emits, for the update activity `A`, the generated entity `E` (the inserts), and
     /// each configured input `Iᵢ`:
     ///
-    /// - `A a prov:Activity`, `A rdfs:label "<kind>"`, `A prov:value "<sparql>"`
+    /// - `A a prov:Activity`, `A rdfs:label "<kind>"`
+    /// - `A prov:qualifiedAssociation/prov:hadPlan P`, `P a prov:Plan ; prov:value "<sparql>"`
     /// - `A prov:startedAtTime "…"^^xsd:dateTime`, `A prov:endedAtTime "…"^^xsd:dateTime`
     /// - `E a prov:Entity`, `E prov:wasGeneratedBy A` — **only when the update inserted
     ///   data** (no inserts ⇒ no generated entity, which is the correct PROV reading: a
@@ -127,7 +128,7 @@ impl UpdateDerivation {
     pub fn prov_graph(&self) -> Vec<Triple> {
         let a = NamedOrBlankNode::NamedNode(self.activity.clone());
         let e = NamedOrBlankNode::NamedNode(self.entity.clone());
-        let mut out: Vec<Triple> = Vec::new();
+        let mut out = crate::plan_record(&self.activity, &self.query, self.agent.as_ref());
         let mut push = |s: NamedOrBlankNode, p: NamedNode, o: Term| {
             out.push(Triple {
                 subject: s,
@@ -136,7 +137,7 @@ impl UpdateDerivation {
             });
         };
 
-        // Activity: type, kind label, the update recipe, timing.
+        // Activity type, operation label and timing.
         push(
             a.clone(),
             NamedNode::from(rdf::TYPE),
@@ -146,11 +147,6 @@ impl UpdateDerivation {
             a.clone(),
             NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#label"),
             Term::Literal(Literal::new_simple_literal(self.kind)),
-        );
-        push(
-            a.clone(),
-            prov("value"),
-            Term::Literal(Literal::new_simple_literal(&self.query)),
         );
         push(
             a.clone(),
@@ -992,8 +988,8 @@ mod tests {
     }
 
     /// `UpdateDerivation::prov_graph()` for an INSERT…WHERE update (inserts non-empty,
-    /// 1 used input, no agent) must emit exactly 9 triples (5 activity: type/label/value/
-    /// startedAt/endedAt; 3 entity: type/wasGeneratedBy/wasDerivedFrom; 1 used).
+    /// 1 used input, no agent) must emit exactly 13 triples across the activity,
+    /// association, plan, generated entity and input.
     /// Pinning the count kills mutations that drop any single `push()` call.
     #[test]
     fn insert_where_prov_graph_exact_triple_count() {
@@ -1004,17 +1000,17 @@ mod tests {
             cfg(),
         )
         .unwrap();
-        // 5 activity + 3 entity (inserts non-empty) + 1 used = 9
+        // 4 activity + 5 plan and association + 3 entity (inserts non-empty) + 1 used = 13
         assert_eq!(
             d.prov_graph().len(),
-            9,
-            "INSERT WHERE with 1 input emits 9 prov triples"
+            13,
+            "INSERT WHERE with 1 input emits 13 prov triples"
         );
     }
 
     /// For a pure-DELETE update (2 deleted triples, 1 used input, no agent), the exact
-    /// count is: 5 activity + 0 entity (inserts empty) + 1 used + 4 invalidation
-    /// (2 × entity-type + wasInvalidatedBy) = 10. sq-qcnn.39
+    /// count is: 4 activity + 5 plan and association + 0 entity (inserts empty) + 1 used + 4 invalidation
+    /// (2 × entity-type + wasInvalidatedBy) = 14. sq-qcnn.39
     #[test]
     fn pure_delete_prov_graph_exact_triple_count() {
         let mut graph = g();
@@ -1025,16 +1021,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.deleted().len(), 2, "two name triples deleted");
-        // 5 activity + 1 used + 4 invalidation (2 × rdf:type + wasInvalidatedBy) = 10
+        // 4 activity + 5 plan and association + 1 used + 4 invalidation (2 × rdf:type + wasInvalidatedBy) = 14
         assert_eq!(
             d.prov_graph().len(),
-            10,
-            "pure DELETE with 2 deletes + 1 input emits 10 prov triples"
+            14,
+            "pure DELETE with 2 deletes + 1 input emits 14 prov triples"
         );
     }
 
     /// For a DELETE/INSERT WHERE (2 inserts, 2 deletes, 1 used input), the exact count
-    /// is: 5 activity + 3 entity + 1 used + 4 invalidation = 13. sq-qcnn.39
+    /// is: 4 activity + 5 plan and association + 3 entity + 1 used + 4 invalidation = 17. sq-qcnn.39
     #[test]
     fn delete_insert_prov_graph_exact_triple_count() {
         let mut graph = g();
@@ -1047,33 +1043,21 @@ mod tests {
         .unwrap();
         assert_eq!(d.inserted().len(), 2, "two inserts");
         assert_eq!(d.deleted().len(), 2, "two deletes");
-        // 5 activity + 3 entity (wasGeneratedBy + type + wasDerivedFrom×1)
-        // + 1 used + 4 invalidation = 13
+        // 4 activity + 5 plan and association + 3 entity (wasGeneratedBy + type + wasDerivedFrom×1)
+        // + 1 used + 4 invalidation = 17
         assert_eq!(
             d.prov_graph().len(),
-            13,
-            "DELETE/INSERT WHERE with 2 inserts + 2 deletes + 1 input emits 13 prov triples"
+            17,
+            "DELETE/INSERT WHERE with 2 inserts + 2 deletes + 1 input emits 17 prov triples"
         );
     }
 
-    /// The update activity records the verbatim update text as a `prov:value` recipe —
-    /// the same annotation that `Derivation` (CONSTRUCT) emits for the query text.
-    /// No existing test checks for `prov:value` in `UpdateDerivation::prov_graph()`,
-    /// so this test kills the mutation that drops that push. sq-qcnn.39
     #[test]
     fn update_prov_graph_contains_query_recipe() {
         let q = "PREFIX ex: <http://ex/> INSERT { ?s ex:years ?a } WHERE { ?s ex:age ?a }";
         let mut graph = g();
         let d = derive_update(&mut graph, q, cfg()).unwrap();
-        let ls = lines(&d);
-        let a = d.activity().as_str();
-        // The verbatim update text is recorded on the activity as prov:value.
-        assert!(
-            ls.contains(&format!(
-                "<{a}> <http://www.w3.org/ns/prov#value> \"{q}\" ."
-            )),
-            "update prov_graph must carry the query text as prov:value; lines: {ls:?}"
-        );
+        crate::tests::assert_plan(&d.prov_ntriples(), d.activity(), q);
     }
 
     /// Pins the exact minted activity and entity IRIs for a known UPDATE derivation

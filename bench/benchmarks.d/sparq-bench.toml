@@ -1,0 +1,38 @@
+[[benchmark]]
+id          = "sparq-bench-compare"
+name        = "sparq vs Oxigraph differential + perf"
+category    = "query"
+measures    = "load time, per-query min-of-K warm latency, peak RSS (MiB); solution-count agreement"
+invoke      = "cargo run -p sparq-bench --release -- --scale 50000 --iters 4"
+source      = "crates/sparq-bench/src/main.rs (compare), src/dataset.rs"
+dataset     = "synthetic WatDiv-flavoured social graph, generated in-process by dataset::generate; --scale = entities (~8 triples/entity); 50k entities ~= 400k triples"
+quiet_box_sensitive = true
+pinning     = "dataset deterministic (fixed SplitMix64 seed 0x9E3779B97F4A7C15); pin --scale/--iters for comparable numbers"
+records_to  = "stdout; results table in research/BENCHMARKS.md"
+status      = "ok"
+
+[[benchmark]]
+id          = "sparq-bench-fuzz"
+name        = "Differential fuzzer vs Oxigraph"
+category    = "query"
+measures    = "correctness only: sparq query().len() == Oxigraph count AND == sparq count(), over N random (graph,query) cases; mismatch prints deterministic repro"
+invoke      = "cargo run -p sparq-bench --release -- fuzz <seed_start> <count> [all|bgp|filter|optional|union|minus|limit|distinct|order]"
+source      = "crates/sparq-bench/src/fuzz.rs, src/main.rs (fuzz dispatch)"
+dataset     = "random small graphs (3..=16 subjects), mixed-datatype ex:val column; generated per-seed in-process"
+quiet_box_sensitive = false
+pinning     = "seed_start fully determines the case set (deterministic SplitMix64); category shards the space"
+records_to  = "stdout (PASS summary or repro on mismatch)"
+status      = "ok"
+
+[[benchmark]]
+id          = "sparq-bench-diff"
+name        = "Single hand-crafted differential probe"
+category    = "query"
+measures    = "correctness: sparq query/count vs Oxigraph count on ONE (data,query); exit 1 on mismatch"
+invoke      = "cargo run -p sparq-bench --release -- diff <data.ttl> <query.rq|inline-sparql>"
+source      = "crates/sparq-bench/src/main.rs (diff)"
+dataset     = "user-supplied Turtle file + query (adversarial edge-case probe)"
+quiet_box_sensitive = false
+pinning     = "none (inputs are the pin)"
+records_to  = "stdout"
+status      = "ok"

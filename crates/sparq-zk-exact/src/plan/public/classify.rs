@@ -79,6 +79,7 @@ impl ClosedSelectPreview {
             max_rows: Some(MAX_ROWS),
             max_bytes: Some(16 * 1024 * 1024),
             strict_numeric_capacity: true,
+            canonical_answers: true,
             ..Default::default()
         }
     }
@@ -463,18 +464,6 @@ fn ordered_key(numeric: &mut Option<bool>, l: &oxrdf::Literal) -> bool {
         && numeric
             .replace(is_integer)
             .is_none_or(|prev| prev == is_integer)
-}
-
-// Only after check_order has proved a homogeneous domain. In particular
-// never compare two integer keys after conversion to a floating point type.
-pub(super) fn compare_key(a: &Option<Term>, b: &Option<Term>) -> std::cmp::Ordering {
-    match (a, b) {
-        (Some(Term::Literal(x)), Some(Term::Literal(y))) => match (integer(x), integer(y)) {
-            (Some(m), Some(n)) => m.cmp(&n),
-            _ => x.value().cmp(y.value()),
-        },
-        _ => a.is_some().cmp(&b.is_some()),
-    }
 }
 
 // A BIND or projection can hide the input domain. Validate the actual

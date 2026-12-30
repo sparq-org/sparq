@@ -17,10 +17,11 @@ sha2 = "0.10"
 base64 = "0.22.1"
 x509-cert = "0.2.5"
 der = "0.7"
-rsa = { version = "0.9", features = ["sha2"] }
-rand = "0.8"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_TpmBaseServices"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_TpmBaseServices", "Win32_Security_Cryptography"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+ring = "0.17.14"

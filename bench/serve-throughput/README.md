@@ -62,7 +62,7 @@ dependency-free document; STDOUT is unchanged), `--label TAG`, `--smoke` (fast g
 
 ## Registration
 
-Registered in `bench/benchmarks.toml` as `serve-throughput` (category `serve`,
+Registered in `bench/benchmarks.d/serve-throughput.toml` as `serve-throughput` (category `serve`,
 `quiet_box_sensitive = true`). The `serve` family is a non-capability family, so it is
 correctly exempt from a dashboard card (`scripts/check-new-bench-registered.py`).
 

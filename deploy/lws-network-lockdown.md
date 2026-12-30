@@ -19,16 +19,17 @@ key. Resource names, metadata and access-control documents are in that index.
 
 ## What the server guarantees
 
-- No operator route returns resource bytes or index rows. A snapshot answers with its
-  timestamp, and an accepted drain or key-maintenance call with a status alone. `/livez`
-  and `/readyz` report health only.
+- Unless you turn on the read-replica feed, no operator route returns resource bytes or
+  index rows. The feed is off by default and returns the whole index to whoever holds its
+  token: see below. A snapshot answers with its timestamp, and an accepted drain or
+  key-maintenance call with a status alone. `/livez` and `/readyz` report health only.
 - An operator credential is not a data credential. Neither `SOLID_SERVER_SNAPSHOT_TOKEN`
   nor `SOLID_SERVER_DRAIN_TOKEN` opens a resource, a query endpoint or a key-maintenance
   route.
 - `/sparql` in Solid mode and `/.lws/sparql` in LWS mode answer from the resources the
   caller may read. An operator route never widens that set.
-- Wrapped data keys are internal index records. They are not addressable over HTTP and
-  query results never contain them.
+- Wrapped data keys are internal index records. Only the read-replica feed
+  returns them over HTTP. No resource path addresses them and query results never contain them.
 
 `crates/sparq-lws-core/tests/lockdown.rs` checks the first two against the real executable
 in both protocols, for the operator and probe routes a default build serves and, in a build
@@ -44,6 +45,12 @@ private management path with TLS.
 - `/admin/snapshot` and `/admin/drain` have an operator token each and exist only while that
   token is set. Leave the token unset to remove the route. Inject each token from a secret
   manager and never reuse one for another purpose.
+- `/admin/ship` and `/admin/ship/head`, in builds with `log-shipping`, exist only while
+  `SOLID_SERVER_SHIP_TOKEN` is set. They hand a read replica the index: names, metadata,
+  access-control documents, RDF and, with encryption, wrapped data keys, but no stored
+  bodies. Leave the token unset without replicas. With them, allow the route only from the
+  replicas over TLS, and protect the token and each replica's data volume like the
+  writer's own index.
 - Key-maintenance routes below `/admin/crypt/`, in builds that serve them, have no operator
   token to unset. They accept a signed-in caller with Write access to the storage root
   (Modify in LWS mode), so grant that access only to administrators.

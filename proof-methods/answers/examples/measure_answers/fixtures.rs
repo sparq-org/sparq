@@ -4,6 +4,7 @@
 //! Public test data only; keys are generated per run.
 
 use oxrdf::Triple;
+use p256::elliptic_curve::Generate;
 use sparq_vcq_disclosed::fixtures as paper;
 use sparq_zk_answers::*;
 
@@ -201,7 +202,7 @@ impl Issuers {
             iris,
             ed25519: (0..n).map(|_| sparq_vc::SigningKey::generate()).collect(),
             p256: (0..n)
-                .map(|_| p256::ecdsa::SigningKey::random(&mut rand_core::OsRng))
+                .map(|_| p256::ecdsa::SigningKey::generate())
                 .collect(),
             bbs2023: (0..n)
                 .map(|_| sparq_zkrdf::bbs::SecretKey::generate())
@@ -246,7 +247,7 @@ impl Issuers {
                 .iter()
                 .enumerate()
                 .map(|(i, k)| {
-                    let point = k.verifying_key().to_encoded_point(true);
+                    let point = k.verifying_key().to_sec1_point(true);
                     let compressed = point.as_bytes().try_into().expect("33 bytes");
                     entry(i, "sd", Key::P256(compressed))
                 })

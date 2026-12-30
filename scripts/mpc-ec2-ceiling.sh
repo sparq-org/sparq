@@ -277,7 +277,7 @@ self_test() {
     else printf '  FAIL %s\n       got:  %q\n       want: %q\n' "$1" "$2" "$3"; fails=$((fails + 1)); fi
   }
   _grep() {
-    if printf '%s' "$2" | grep -qF -- "$3"; then printf '  ok   %s\n' "$1"
+    if grep -qF -- "$3" <<< "$2"; then printf '  ok   %s\n' "$1"
     else printf '  FAIL %s (missing: %q)\n' "$1" "$3"; fails=$((fails + 1)); fi
   }
   log "running --self-test (hermetic; no aws calls)"

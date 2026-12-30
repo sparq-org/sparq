@@ -7,10 +7,8 @@
 #     predicate IRIs keep LGD/GeoNames distinguishable.
 #   * COUNT-wrapped (counts-not-coordinates): only the result-set SIZE is
 #     cross-checked between engines before any timing is trusted.
-#   * the one LGD/GeoNames-only join in the suite: a ~21 990 x 12 097 cross
-#   *   product under a geof: FILTER — NEITHER engine has an indexed spatial-join
-#   *   path for it, so at the default per-workload cap this typically records
-#   *   honest ERROR(timeout) rows on BOTH sides (that IS the comparative result).
+# The sparq runner indexes the two layer predicates below. The R-tree
+# supplies candidate pairs and the original FILTER checks intersection.
 # Oracle: COUNT must equal expected-geographica.tsv before timing is trusted.
 PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
 SELECT (COUNT(*) AS ?n) WHERE {

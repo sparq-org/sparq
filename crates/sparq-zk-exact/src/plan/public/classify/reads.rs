@@ -255,6 +255,21 @@ pub(in crate::plan) fn extremum_page(
     let [triple] = patterns.as_slice() else {
         return Err(NO);
     };
+    // A short IRI or a plain string has a unique spelling for each
+    // order key. On these scans a conditional bound can establish that
+    // fact without relying on the issuer to break a private tie. Keep the
+    // stricter rule for mixed object columns and temporal or numeric ties.
+    if let N::NamedNode(p) = &triple.predicate {
+        let name = p.as_str();
+        let wide = profile != sparq_merkle_suite::columns::SCHEMA;
+        let subject =
+            matches!(&triple.subject, T::Variable(s) if s == v) && (wide || !table::ground(name));
+        let object = matches!(&triple.object, T::Variable(o) if o == v)
+            && (table::account_iri(name, profile) || (wide && name == table::NAME));
+        if subject || object {
+            return Ok(None);
+        }
+    }
     let (T::Variable(s), N::NamedNode(p), T::Variable(o)) =
         (&triple.subject, &triple.predicate, &triple.object)
     else {

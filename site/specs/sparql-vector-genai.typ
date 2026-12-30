@@ -881,11 +881,10 @@ is defined]; within a query, hybrid behaviour today is what you compose yourself
 #emph[This section is informative.] The `secx:` prefix is now pinned against the implementation
 (below), so the original blocker — a vocabulary term whose IRI is unknown cannot carry
 conformance language — is cleared. A different one has taken its place: the implementation
-recognises #emph[two] namespaces for the assurance classes and designates neither as canonical,
-and a normative section cannot require recognition of an alias set without saying which IRI a
-conforming producer writes. A future revision must designate one form canonical (retaining the
-other as a recognised-on-input alias, or dropping it) before this section can carry conformance
-language.
+recognises #emph[two] namespaces for the assurance classes. The published vocabulary now makes the
+`w3id.org` form the canonical one (below), and the other form is an alias on input. A future
+revision must decide whether a conforming reader has to accept that alias before this section can
+carry conformance language.
 
 Retrieval over a knowledge graph whose triples carry assurance metadata can weight candidates
 by how well-supported they are. The sparq implementation's reader recognises the following
@@ -913,8 +912,9 @@ one: the reader recognises each assurance class under both
 `https://sparq.dev/ns/secx#Proven` and `https://w3id.org/zkp-sparql/sec-prop#Proven` are treated
 alike, and correspondingly for `Claimed` and `Conjectured`. The first is a sparq vendor form
 carried by the project's own fixtures; the second is the `w3id.org` form of the sec-prop
-extension the vocabulary reuses for this axis. Neither is designated canonical, which is why
-this section stays informative.
+extension, whose published ontology defines the three classes and their order
+(`crates/sparq-secprop-vocab/ontologies/secprop-ext.ttl`). The second is the canonical form, and
+the one to write.
 
 The triple weight is computed as
 `w(t) = clamp(assurance_mult × confidence × source_reliability, floor, 1.0)` and the reader

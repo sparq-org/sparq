@@ -1,0 +1,14 @@
+# sq-hmd7l.6 — external parser competitor columns (serd/rapper/Jena riot)
+[[benchmark]]
+id          = "parse-competitors"
+name        = "Parse-throughput competitor comparison (serd / rapper / Jena riot)"
+category    = "parse"
+measures    = "MB/s parse throughput on a pinned N-Triples corpus for serd/serdi, raptor/rapper, and Jena riot vs sparq's custom NT parser; triple-count oracle before timing"
+invoke      = "TBD — implementing bead sq-hmd7l.6"
+source      = "TBD — bench/parse/ (extending the parse-baseline harness); scripts/bench-adapters/parse_cli_adapter.py"
+dataset     = "TBD — same pinned N-Triples corpus as parse-baseline; sha256-pinned"
+quiet_box_sensitive = true
+pinning     = "TBD — corpus sha256 + competitor pinned version at gather time"
+records_to  = "TBD — bench/competitor-results/<engine>-parse-<UTC>.json (git-ignored)"
+featured    = false  # registry stub — no perf claim; implementing bead sq-hmd7l.6 promotes
+status      = "planning"

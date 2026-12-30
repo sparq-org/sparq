@@ -473,7 +473,7 @@ pub(crate) fn predicate_value<const RELEASED: bool>(
 }
 
 fn complete_credentials(dataset: &Dataset) -> Result<Vec<CredentialCells>, Error> {
-    let mut credentials = vec![CredentialCells { quads: vec![] }; dataset.counts.len()];
+    let mut credentials = vec![CredentialCells::supplied(vec![]); dataset.counts.len()];
     let named = dataset.quads.iter().any(|q| q[3].bound);
     for q in &dataset.quads {
         if dataset.issuer_graph.is_some_and(|graph| q[3].same_term(graph)) {

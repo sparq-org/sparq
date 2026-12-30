@@ -444,6 +444,9 @@ fn a_legacy_store_without_markers_is_still_a_store() {
     assert_eq!(g.named().len(), 2);
     let marker = std::fs::read_to_string(dir.join("sparq-store")).unwrap();
     assert!(marker.starts_with("root "), "{marker}");
+    // A named graph's slot is marked when it opens, on first access.
+    assert!(!dir.join("named/0/sparq-store").exists());
+    g.named()[0].1.try_graph().unwrap();
     let marker = std::fs::read_to_string(dir.join("named/0/sparq-store")).unwrap();
     assert!(marker.starts_with("child "), "{marker}");
     std::fs::remove_dir_all(&root).ok();
@@ -1210,13 +1213,15 @@ fn a_save_keeps_the_permissions_of_the_files_it_replaces() {
     let root = scratch("modes");
     let dir = root.join("g");
     save_dataset(&dir);
-    let perm = dir.join("perm0.bin");
-    std::fs::set_permissions(&perm, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let files = ["perm0.bin", "numerics-v3.bin", "temporals-v4.bin"].map(|f| dir.join(f));
+    for file in &files {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
     save_dataset(&dir);
-    assert_eq!(
-        std::fs::metadata(&perm).unwrap().permissions().mode() & 0o777,
-        0o640
-    );
+    for file in &files {
+        let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "{}", file.display());
+    }
     std::fs::remove_dir_all(&root).ok();
 }
 

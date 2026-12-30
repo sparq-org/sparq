@@ -461,7 +461,7 @@ Field constructions of methods outside the specification set have no row.
   [`MS26META`],[`0x4d5332364d455441`],[`P`],[#mrk("MRK-22")],[Proof configuration digest],
   [`MS26MESG`],[`0x4d5332364d455347`],[`P`],[#mrk("MRK-22"), #mrk("MRK-53")],[Signed message],
   [`MS26MLDK`],[`0x4d5332364d4c444b`],[`B`],[#mrk("MRK-65")],[ML-DSA-44 key digest],
-  [`ZKSIG_C1`],[`0x5a4b5349475f4331`],[`P`],[#sig("SIG-1")],[Baby Jubjub Schnorr challenge],
+  [`ZKSIG_C1`],[`0x5a4b5349475f4331`],[`P`],[#sig("SIG-1"), EXACT-54],[Baby Jubjub Schnorr challenge],
   [`VCQDIGST`],[`0x5643514449475354`],[`B`],[#msec("sec-in-proof-hash"), #mreq("VCQ-HASH-1"), Circuit Table 2],[Poseidon2-BN254 in-proof byte hash],
   [`NQP2DSET`],[`0x4e51503244534554`],[`P`],[Circuit Table 2],[Poseidon2-BN254 dataset commitment],
   [`RDFCMSG1`],[`0x524446434d534731`],[`B`],[Circuit Table 2],[Message word for `ecdsa-rdfc-2019`],
@@ -482,20 +482,22 @@ Field constructions of methods outside the specification set have no row.
   [`IRIREF02`],[`0x4952495245463032`],[`P`],[COL-52, COL-53],[Root of a reference column],
   [`IRIPART1`],[`0x4952495041525431`],[`SHA-256`],[COL-52, EXACT-48],[Suffix of a resolved IRI],
   [`EXACTBD1`],[`0x4558414354424431`],[`P`],[COL-12, EXACT-24],[Date column digest],
-  [`EXACTSE1`],[`0x4558414354534531`],[`P`],[COL-14, EXACT-27],[Status entry digest],
+  [`EXACTSE1`],[`0x4558414354534531`],[`P`],[COL-14, EXACT-27, EXACT-54],[Status entry digest],
   [`EXACTSC1`],[`0x4558414354534331`],[`P`],[COL-17, EXACT-24],[Issuer Schnorr challenge],
   [`EXACTTM1`],[`0x4558414354544d31`],[`SHA-256`],[COL-9],[Hashed term identity],
   [`EXACTTY1`],[`0x4558414354545931`],[`SHA-256`],[COL-15, EXACT-42],[Type digest],
   [`EXACTID1`],[`0x4558414354494431`],[`SHA-256`],[COL-15, EXACT-41],[Digest of issuer and verification method],
   [`EXACTRS1`],[`0x4558414354525331`],[`SHA-256`],[COL-15],[Residual digest],
   [`EXACTHD1`],[`0x4558414354484431`],[`SHA-256`],[COL-15],[Schnorr header digest],
-  [`EXACTUR1`],[`0x4558414354555231`],[`SHA-256`],[COL-13, EXACT-27],[Status list URL digest],
+  [`EXACTUR1`],[`0x4558414354555231`],[`SHA-256`],[COL-13, EXACT-27, EXACT-54],[Status list URL digest],
   [`EXACTSN1`],[`0x4558414354534e31`],[`P`],[COL-17],[Issuer Schnorr nonce],
   [`EXACTGN1`],[`0x4558414354474e31`],[`SHA-256`],[EXACT-23],[Graph and blank-node scope],
   [`EXACTHL1`],[`0x4558414354484c31`],[`P`],[COL-41, EXACT-26],[Holder message for the request],
   [`EXACTHN1`],[`0x4558414354484e31`],[`P`],[COL-41, EXACT-26],[Holder Schnorr nonce],
   [`EXACTHC1`],[`0x4558414354484331`],[`P`],[COL-41, EXACT-26],[Holder Schnorr challenge],
-  [`EXACTSH3`],[`0x4558414354534833`],[`pi`, capacity word `label·2⁸+mask`],[EXACT-27],[Status snapshot digest],
+  [`EXACTSH3`],[`0x4558414354534833`],[`pi`, capacity word `label·2⁸+mask`],[EXACT-27, EXACT-54],[Status snapshot digest],
+  [`EXACTSM1`],[`0x4558414354534d31`],[`P`],[EXACT-54],[Message that signs a status snapshot],
+  [`EXACTNY1`],[`0x45584143544e5931`],[`P`],[EXACT-55],[Pseudonym],
   [`EXACTDS1`],[`0x4558414354445331`],[`P`],[COL-32, EXACT-28, PQX-25],[Dataset digest for the commitment],
   [`EXACTX02`],[`0x4558414354583032`],[`SHA-256`],[COL-47, EXACT-40, PQX-26],[Request and result context],
   [`EXACTAU2`],[`0x4558414354415532`],[`P`],[EXACT-41, PQX-26],[High bits of the first word of an issuer authorization row digest],
@@ -527,6 +529,7 @@ outside this registry.]
   table.header([Prefix],[Hash],[Construction]),
   [`sparq/exact-g16/commit/v1`],[`SHA-256`],[Commitment bases (EXACT-28)],
   [`sparq/exact-g16/matrices/v2`],[`SHA-256`],[Matrix digest (EXACT-18)],
+  [`sparq/exact-g16/pseudonym/scope/v1`],[`SHA-256`],[Pseudonym scope (EXACT-55)],
   [`sparq/exact-g16/blinding/v3`],[`SHAKE256`],[Prover-local randomness (EXACT-43)],
   [Every other prefix that starts with `sparq/exact-g16/`],[Any],[Reserved],
   [`sparq-whir/circuit/v2`],[`SHA-256`],[Circuit hash (PQX-16)],
@@ -725,6 +728,7 @@ remaining labels with the same prefixes. Exact method version 2 (24 December 202
 added `EXACTAU2`, `EXACTSH3`, `EXACTPI2` (replacing `EXACTPI1` on 28 December 2026) and the prefix `sparq/exact-g16/matrices/v2`.
 The labels and the prefix that only version 1 used became reserved on 28 December 2026.
 On that day the ML-DSA-44 Merkle member took the Poseidon2 profile and added `MS26MLDK`.
+Signed status and pseudonyms of the exact method then added `EXACTSM1`, `EXACTNY1` and the prefix `sparq/exact-g16/pseudonym/scope/v1`.
 
 = References <sec-enc-refs>
 

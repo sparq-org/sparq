@@ -4,7 +4,7 @@
 mod common;
 
 use common::{descriptions, dump, fixture_names, is_isomorphic, read_fixture};
-use oxrdf::{NamedNode, Term, Triple};
+use oxrdf::{Literal, NamedNode, Term, Triple};
 use sparq_shaclc::{parse, write, Profile, DEFAULT_BASE, MAX_NESTING};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -132,6 +132,66 @@ fn escapes_must_denote_scalars_and_respect_the_iri_character_class() {
         let doc = r"shape <u:\u003D> { hasValue='\u0020\U0000003E' . }";
         let (graph, _) = parse(doc, DEFAULT_BASE, profile).expect("allowed escapes");
         assert!(graph.contains(&turtle("<u:=> <http://www.w3.org/ns/shacl#hasValue> ' >' .")[0]));
+    }
+}
+
+/// SCE-DOC-4, and SCE-WRITE-1 for the writer.
+#[test]
+fn language_tags_must_be_well_formed() {
+    // the last `@` of the document starts the ill-formed tag
+    let refused = |doc: &str, tag: &str| {
+        let at = doc.rfind('@').expect("a tag");
+        let line_start = doc[..at].rfind('\n').map_or(0, |n| n + 1);
+        let position = (doc[..at].matches('\n').count() + 1, at - line_start + 1);
+        for profile in PROFILES {
+            let err = parse(doc, DEFAULT_BASE, profile).expect_err(doc);
+            assert_eq!(err.code, Some("INVALID_LANGUAGE_TAG"), "{err}\n{doc}");
+            assert_eq!((err.line, err.column), position, "{profile:?} {err}\n{doc}");
+            assert!(err.message.contains(&format!("'{tag}'")), "{err}\n{doc}");
+        }
+    };
+    for tag in ["e", "en-b", "abcdefghi", "en-abcdefghi", "x", "en-a-b"] {
+        refused(&format!("shape <u:S> {{\n  hasValue='x'@{tag} .\n}}"), tag);
+        refused(&format!("shape <u:S> {{\n  hasValue='x'@{tag}--rtl .\n}}"), tag);
+    }
+    // well-formed tags, and what only looks like a tag or a string
+    for before in [
+        "'@e' # '@e",
+        "\"\"\"a\"@e'''\"\"\" # x",
+        r"'\'@e\\' # x",
+        "<u:'x'@e#> # x",
+        r"p:a\'\#\'\@e",
+        "'x'@en #'\r'x'@en-GB-oed 'x'@i-klingon 'x'@x-y",
+        "'x' # @e",
+    ] {
+        refused(
+            &format!("PREFIX p: <u:>\nshape <u:S> {{ in=[ {before}\n'é' @e ] . }}"),
+            "e",
+        );
+    }
+    refused("PREFIX e: <u:> shape <u:S> { <u:p> hasValue='x' @e:T hasValue='x'@e . }", "e");
+    refused("shape <u:S> { <u:p> hasValue='x' @<u:T> hasValue='x'@e . }", "e");
+    refused("shape <u:S> { #\rhasValue='x'@e . }", "e");
+    refused("shape <u:S> { <u:p> hasValue=<<( <u:a> <u:b> 'x'@e )>> . }", "e");
+
+    let doc = "shape <u:S> { hasValue='x'@en . }";
+    let (graph, _) = parse(doc, DEFAULT_BASE, Profile::Strict).expect("a well-formed tag");
+    for tag in ["en", "e"] {
+        let mut graph = graph.clone();
+        for t in &mut graph {
+            if matches!(t.object, Term::Literal(_)) {
+                t.object = Literal::new_language_tagged_literal_unchecked("x", tag).into();
+            }
+        }
+        for profile in PROFILES {
+            match write(&graph, None, &[], profile) {
+                Ok(_) => assert_eq!(tag, "en"),
+                Err(e) => {
+                    assert_eq!((tag, e.residual.len()), ("e", 1), "{e}");
+                    assert!(e.message.contains("language tag"), "{e}");
+                }
+            }
+        }
     }
 }
 
@@ -476,10 +536,13 @@ fn the_printed_grammar_accepts_what_the_parsers_accept() {
     for doc in &docs {
         for (i, profile) in PROFILES.into_iter().enumerate() {
             let parsed = parse(doc, DEFAULT_BASE, profile);
-            // these codes stand for SCE-DOC-2 and SCE-DOC-3, not for the grammar
+            // these codes stand for SCE-DOC-2 to SCE-DOC-4, not for the grammar
             let grammatical = match &parsed {
                 Ok(_) => true,
-                Err(e) => matches!(e.code, Some("UNDECLARED_PREFIX" | "INVALID_CODEPOINT")),
+                Err(e) => matches!(
+                    e.code,
+                    Some("UNDECLARED_PREFIX" | "INVALID_CODEPOINT" | "INVALID_LANGUAGE_TAG")
+                ),
             };
             // after such an error the parser has not read the rest
             if grammatical && parsed.is_err() {

@@ -375,7 +375,7 @@ pub(super) fn try_root(
     if n == 0 {
         return Ok(Some(Bindings::unsorted(variables.clone(), vec![])));
     }
-    let prefix = eval_bgp_binary_capped(graph, local, patterns, &[], 1, prepared)?;
+    let prefix = eval_bgp_binary_capped(graph, local, patterns, &[], 1, prepared, None)?;
     // Nonempty ranges can still be disjoint. Neither arm can add a solution.
     if prefix.rows.is_empty() {
         return Ok(Some(Bindings::unsorted(variables.clone(), vec![])));

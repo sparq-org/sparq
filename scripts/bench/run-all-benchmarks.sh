@@ -8,7 +8,7 @@
 # finished is on disk for the next session.
 #
 # Catalog: every suite is enumerated in the CATALOG table below (--list prints it), each
-# mapped to its bench/benchmarks.toml registry id(s). Suites whose external dependency is
+# mapped to its bench/benchmarks.d/ registry id(s). Suites whose external dependency is
 # missing (QLever, EYE, nargo/bb, a GPU, an EC2 budget, an LLM agent) are SKIPPED with a
 # recorded reason, never silently dropped. One red suite never kills the run.
 #
@@ -60,7 +60,7 @@ export ROOT CLI GEN
 #   tier: fast (< ~2 min each once built) | standard | heavy | external
 #   external = cannot run unattended on this box; ALWAYS skipped with a recorded
 #   reason (the reason documents how to run it manually).
-# Registry ids reference bench/benchmarks.toml (the machine-readable catalog).
+# Registry ids reference bench/benchmarks.d/ (the machine-readable catalog).
 # ---------------------------------------------------------------------------
 CATALOG=(
   "build-core|fast|5400|8|-|release build of sparq-cli + sparq-bench (prerequisite for most suites)"
@@ -167,7 +167,7 @@ suite_skip_reason() {
     incremental-reason|sim-olympics|introspect-olympics)
       [ -f "$ROOT/bench/qlever-olympics/olympics.nt" ] || echo "bench/qlever-olympics/olympics.nt not fetched (see bench/qlever-olympics/README.md)" ;;
     wasm-bundle)
-      rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-unknown || echo "wasm32-unknown-unknown target not installed (rustup target add wasm32-unknown-unknown)" ;;
+      rustup target list --installed 2>/dev/null | grep wasm32-unknown-unknown >/dev/null || echo "wasm32-unknown-unknown target not installed (rustup target add wasm32-unknown-unknown)" ;;
     site-bundle) have npm || echo "npm missing (site build)" ;;
     zk-gate-counts|zk-prove-verify)
       have nargo || echo "nargo not on PATH (Noir toolchain; see skills/noir-circuit-patterns)"
@@ -399,7 +399,7 @@ run_suite() {
 
   # selection / dependency / disk gates -> skip with a recorded reason
   if [ -n "${SKIP_MAP[$id]:-}" ]; then reason="${SKIP_MAP[$id]}"
-  elif reason="$(suite_skip_reason "$id" | head -1)" && [ -n "$reason" ]; then :
+  elif reason="$(suite_skip_reason "$id" | sed -n '1p')" && [ -n "$reason" ]; then :
   elif [ -z "$cmd" ]; then reason="external/manual suite — see catalog description"
   else
     local free; free="$(free_gb /tmp)"
@@ -452,7 +452,7 @@ list_catalog() {
     [ "$registry" != "-" ] && printf '%-24s %-9s %8s %7s    registry: %s\n' "" "" "" "" "$registry"
   done
   echo
-  echo "catalog: ${#CATALOG[@]} suites; registry: bench/benchmarks.toml (75 entries); human guide: bench/CATALOG.md"
+  echo "catalog: ${#CATALOG[@]} suites; registry: bench/benchmarks.d/; human guide: bench/CATALOG.md"
 }
 
 # ---------------------------------------------------------------------------

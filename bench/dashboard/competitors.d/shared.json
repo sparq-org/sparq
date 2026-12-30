@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "gathered_at_utc": "2026-06-16",
+  "gathered_by": "STATIC in-repo references (qlever/eye) + a LIVE ephemeral-EC2 gather of the SHACL engines (sq-ays7, re-measuring the earlier sq-8dp3 gather at the current HEAD). The SHACL `values` below were measured on a one-shot ephemeral AWS c7g.xlarge (4 vCPU arm64 Graviton, Ubuntu 24.04), quiet_box=true, on repo commit f271b74, against the committed SHACL suite (bench/shacl/gen.sh 1 0 — the LUBM(1) ABox, ~103k triples, x the 5 hand-authored shape graphs in bench/shacl/shapes/). This is an EPHEMERAL GATHER POINT for cross-engine ordering, NOT the pinned reference band (the dashboard CI series runs on a GitHub-hosted runner; absolute µs across the two host classes are not directly comparable — the host class + quiet_box flag are recorded per datapoint). HONEST-N/A: oxigraph + qlever stay ABSENT from `values` — oxigraph WAS gathered live on the same box but only via the sparq-bench synthetic-compare path (a different dataset/scale/query-name set from any dashboard featured-suite metric; see oxigraph_compare_note), and qlever needs a multi-GB on-disk server that the gather does not auto-start (only the cross-machine M1 `references` numbers exist). Filling either would be apples-to-oranges, so both remain n/a.",
+  "engines": [
+    {
+      "id": "qlever",
+      "label": "QLever",
+      "version": "0.5.47",
+      "env": "2020 MacBook Air M1, 16GB, native",
+      "source": "bench/qlever-baselines.md"
+    },
+    {
+      "id": "oxigraph",
+      "label": "Oxigraph",
+      "version": "0.5.8",
+      "env": "embedded Rust dev-dep (Cargo.lock); gathered on ephemeral c7g.xlarge but on the in-process sparq-bench synthetic graph (50k entities) — a DIFFERENT dataset/regime/query-name set from any dashboard metric, so NO same-row value cell (would be apples-to-oranges); see oxigraph_compare_note",
+      "source": "crates/sparq-bench Cargo.toml + Cargo.lock"
+    },
+    {
+      "id": "eye",
+      "label": "EYE",
+      "version": "v11.24.4 (2026-05-12), SWI-Prolog 10.0.2",
+      "env": "Apple M1 (fanless), macOS 25.4.0",
+      "source": "bench/inference/eye-comparison.md"
+    },
+    {
+      "id": "rdfox",
+      "label": "RDFox",
+      "version": "not gathered (vendor/paper figures only — Oxford Semantic; AAAI-2014/ISWC-2015)",
+      "env": "n/a — no head-to-head run in-repo",
+      "source": "research/inference-sota.md §1.1"
+    }
+  ],
+  "oxigraph_compare_note": "Oxigraph 0.5.8 WAS gathered live on the ephemeral c7g.xlarge (commit f271b74, sq-ays7) via the sparq-bench compare path (--scale 50000 --iters 4, in-process synthetic social graph, ~0.4M triples). All 7 queries agreed with sparq on solution counts (correctness cross-check passed). Min-time results (sparq vs oxigraph): load 226.77ms vs 1.011s (4.46x); scan-type 5.17ms vs 33.15ms (6.41x); star-3 16.01ms vs 165.52ms (10.34x); chain-2 132.64ms vs 995.75ms (7.51x); triangle 258.43ms vs 1.260s (4.87x); filter-age 3.76ms vs 26.39ms (7.02x); count-edges 5.1µs vs 52.13ms; optional 13.71ms vs 103.09ms (7.52x). These are recorded here for transparency but deliberately NOT mapped into a `values` cell: the dashboard's synthetic-suite metric names (q03_star3/q04_follows_name/q10_optional_age) are the sparq-bench-compare CLI suite at CI scale on a gh-runner — a different dataset/scale/regime/query-name set from this in-process compare, so aligning them would be apples-to-oranges (forbidden by the HONESTY note)."
+}

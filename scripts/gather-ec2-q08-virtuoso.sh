@@ -69,7 +69,7 @@ aws sts get-caller-identity --query Account --output text >/dev/null \
 # SAFETY: never touch the prod/dev boxes
 for FORBIDDEN in i-090531b4ede8f2d3f i-00f76802f345b6b77; do
   if aws ec2 describe-instances --region "$REGION" --instance-ids "$FORBIDDEN" \
-       --query 'Reservations[0].Instances[0].State.Name' --output text 2>/dev/null | grep -q "running\|stopped\|pending"; then
+       --query 'Reservations[0].Instances[0].State.Name' --output text 2>/dev/null | grep "running\|stopped\|pending" >/dev/null; then
     log "WARNING: $FORBIDDEN exists — we will NEVER touch it (safety check passed)"
   fi
 done

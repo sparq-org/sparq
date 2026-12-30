@@ -823,6 +823,14 @@
       "mode": "query",
       "unit": "µs"
     },
+    "geo_join_exact_checks": {
+      "label": "GeoSPARQL indexed join — exact intersection checks",
+      "suite": "GeoSPARQL",
+      "dataset": "Synthetic points and diagonal lines",
+      "query": "geof:sfIntersects(?a, ?b)",
+      "mode": "count",
+      "unit": "checks"
+    },
     "geo_nearest_k10": {
       "label": "GeoSPARQL nearest_k10 — k=10 nearest entities to (0, 51) (nearest-k; count invariant = k), query",
       "suite": "GeoSPARQL",

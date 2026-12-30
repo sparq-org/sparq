@@ -3,6 +3,9 @@
 /bench/native-qlever/
 # Competitor gather output (scripts/gather-competitors.sh) — regenerable, never committed.
 /bench/competitor-results/
+# The dashboard's comparison data in one file, written from bench/dashboard/competitors.d/
+# when the dashboard is published (scripts/lib/bench_registry.py competitors).
+/bench/dashboard/competitors.json
 # MPC heavy/ceiling matrix output (scripts/mpc-ec2-ceiling.sh, sq-hoaj) — measured
 # Tier-3 wall-clock envelopes; regenerable, never committed (no-hard-coded-perf rule).
 /bench/mpc-ceiling-results/

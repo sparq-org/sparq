@@ -58,7 +58,7 @@ if [ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no)" ]; then
 fi
 
 # 1. The static binary.
-if ! rustup target list --installed | grep -qx "$TARGET"; then
+if ! rustup target list --installed | grep -x "$TARGET" >/dev/null; then
   rustup target add "$TARGET" >&2
 fi
 CC_x86_64_unknown_linux_musl=${CC_x86_64_unknown_linux_musl:-clang} \

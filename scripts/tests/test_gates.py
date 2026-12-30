@@ -10,7 +10,7 @@
 # tokens + documented-token sets) via the *_overrides kwargs, and main() is driven
 # with --changed-files fixtures + --dry-run so it never shells out.
 # (Caveat: the main() smoke tests call main() WITHOUT overrides, so they may still
-# consult the in-repo bench/benchmarks.toml or the crate READMEs/SKILL.md on disk —
+# consult the in-repo bench/benchmarks.d/ or the crate READMEs/SKILL.md on disk —
 # those are committed files, not git/network state, so the runs stay deterministic.)
 #
 # Run:  python3 scripts/tests/test_gates.py
@@ -84,7 +84,7 @@ class G1Test(unittest.TestCase):
 
     def test_new_crate_with_bench_readme_skill_passes(self):
         added = ["crates/sparq-foo/Cargo.toml", "crates/sparq-foo/README.md"]
-        modified = ["skills/sparq-foo/SKILL.md", "bench/benchmarks.toml"]
+        modified = ["skills/sparq-foo/SKILL.md", "bench/benchmarks.d/foo.toml"]
         changed, added_paths = g1.parse_status_lines(_statused(added, modified))
         violations = g1.evaluate(
             changed,
@@ -100,10 +100,12 @@ class G1Test(unittest.TestCase):
             manifest = root / "crates/sparq-foo/Cargo.toml"
             manifest.parent.mkdir(parents=True)
             manifest.write_text('[package]\nname = "actual-name"\n')
-            reg = root / "benchmarks.toml"
-            with patch.object(g1, "REPO_ROOT", root), patch.object(g1, "BENCH_REGISTRY", reg):
+            folder = root / "benchmarks.d"
+            folder.mkdir()
+            reg = folder / "actual-name.toml"
+            with patch.object(g1, "REPO_ROOT", root), patch.object(g1, "BENCH_REGISTRY", folder):
                 self.assertFalse(g1.crate_is_stub("sparq-foo", []))
-                reg.write_text('[[benchmark]]\nid = "shared"\nstatus = "ok"\n'
+                reg.write_text('[[benchmark]]\nid = "actual-name-suite"\nstatus = "ok"\n'
                                'crates = ["actual-name", "another"]')
                 self.assertTrue(g1.crate_has_registered_bench("sparq-foo"))
                 reg.write_text('[crate_exemptions]\nactual-name = "Covered through another"')

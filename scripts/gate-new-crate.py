@@ -15,7 +15,7 @@
 # RULE (G1): when a PR ADDS a new `crates/<x>/Cargo.toml`, fail unless the SAME
 # PR also provides, for that crate:
 #   (a) a benchmark naming the package in `crates` or a one-line exemption in
-#       bench/benchmarks.toml, checked with the same rules as G3;
+#       bench/benchmarks.d/, checked with the same rules as G3;
 #   (b) a README.md (crates/<x>/README.md) — the template content itself is
 #       separately enforced by check-readme-template.py; G1 only requires its
 #       PRESENCE so a new crate is never undocumented;
@@ -58,16 +58,16 @@ import sys
 from pathlib import Path
 
 if __spec__ and __spec__.parent:
-    from .lib.bench_registry import package_info, registered_crates
+    from .lib.bench_registry import load_registry, package_info, registered_crates
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
-        from lib.bench_registry import package_info, registered_crates
+        from lib.bench_registry import load_registry, package_info, registered_crates
     finally:
         sys.path.pop(0)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-BENCH_REGISTRY = REPO_ROOT / "bench" / "benchmarks.toml"
+BENCH_REGISTRY = REPO_ROOT / "bench" / "benchmarks.d"
 
 # A line in a status-prefixed diff: "A\tpath", "M\tpath", "R100\told\tnew", etc.
 _STATUS_RE = re.compile(r"^([A-Z])\d*\t(.*)$")
@@ -165,7 +165,7 @@ def crate_has_registered_bench(crate: str) -> bool:
     """G3 also checks the reverse direction, including deleted crates."""
     try:
         name, _ = package_info(REPO_ROOT / "crates" / crate / "Cargo.toml", REPO_ROOT)
-        covered, _ = registered_crates(BENCH_REGISTRY.read_text(encoding="utf-8"))
+        covered, _ = registered_crates(load_registry(BENCH_REGISTRY))
         return name in covered
     except OSError:
         return False
@@ -208,7 +208,7 @@ def evaluate(
                 has_bench = crate_has_registered_bench(crate)
             if not has_bench:
                 missing.append(
-                    "a registered benchmark in bench/benchmarks.toml "
+                    "a registered benchmark in bench/benchmarks.d/ "
                     "(name the package in `crates` or document it in [crate_exemptions]) "
                     "— or mark the crate `publish = false` if it is an intentional stub"
                 )

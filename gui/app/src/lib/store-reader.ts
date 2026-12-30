@@ -14,7 +14,7 @@ import { mustAskToRead, startTask, type StoreTask, type TaskResult } from "@/lib
 export interface StoreReader {
   epoch: number;
   /** Rows of a SELECT the caller has bounded. Rejects when the query fails or `signal` aborts. */
-  select: (query: string, signal: AbortSignal) => Promise<SparqlBinding[]>;
+  select: (query: string, signal: AbortSignal, rowCap?: number) => Promise<SparqlBinding[]>;
 }
 
 export interface StoreReaderState {
@@ -40,10 +40,10 @@ export function useStoreReader(): StoreReaderState {
     if (!ready || isLarge) return null;
     return {
       epoch: storeEpoch,
-      select: async (query, signal) => {
+      select: async (query, signal, rowCap) => {
         await nextTurn();
         signal.throwIfAborted();
-        const { outcome } = await run(query, { quiet: true, signal });
+        const { outcome } = await run(query, { quiet: true, signal, rowCap });
         signal.throwIfAborted();
         if (outcome.kind === "select") return outcome.results.results.bindings;
         throw new Error(outcome.kind === "error" ? outcome.message : "The query was stopped.");

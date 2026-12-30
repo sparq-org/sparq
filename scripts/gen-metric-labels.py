@@ -644,6 +644,12 @@ def build():
         "query": "deterministic compliance ratchet (mode:auto; coverage only tightens)",
         "mode": "deficit", "unit": "fixtures",
     }
+    labels["geo_join_exact_checks"] = {
+        "label": "GeoSPARQL indexed join — exact intersection checks",
+        "suite": "GeoSPARQL", "dataset": "Synthetic points and diagonal lines",
+        "query": "geof:sfIntersects(?a, ?b)",
+        "mode": "count", "unit": "checks",
+    }
 
     # 13.5) HDT load-and-decode suite (sq-lrp9, design §3.7). The ci-bench hook emits the
     # DETERMINISTIC load-and-decode counts (snikmeta_* , unit count — the HARD gate in
@@ -738,7 +744,7 @@ def build():
 
     # 14) ZERO-KNOWLEDGE family (sq dashboard-data-feed; ci-bench ZK hooks). EVERY ZK metric
     # name leads with the token `zk` so the dashboard's Zero-knowledge family prefix routing
-    # buckets it. Three feeds, each grounded in an EXISTING bench (bench/benchmarks.toml zk-*):
+    # buckets it. Three feeds, each grounded in an EXISTING bench (bench/benchmarks.d/zk-*):
     #   - zk_compose_<member>_gates : DETERMINISTIC ultra_honk circuit gate counts harvested
     #     from the committed bench/zk-compose/gate_counts_latest.json (members FIXED in
     #     bench/zk-compose/scripts/gate_counts.sh). The headline ZK measurement.

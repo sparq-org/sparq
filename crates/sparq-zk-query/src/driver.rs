@@ -1,5 +1,5 @@
 //! Query preparation and proof lifecycle over the shared native proving driver.
-//! Both credential profiles use the canonical issuer membership tree.
+//! All credential profiles use the canonical issuer membership tree.
 
 use crate::{
     answer::Answer,
@@ -310,6 +310,9 @@ impl Compiler {
             ));
         }
         let files = if self.backend.is_some() {
+            if matches!(plan.opening_profile(), OpeningProfile::Indexed { .. }) {
+                return Err(Error::Unsupported("indexed opening requires Noir".into()));
+            }
             BTreeMap::new()
         } else {
             library_files(&self.zk)?

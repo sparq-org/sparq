@@ -1,11 +1,13 @@
-<!-- [OPUS-4.8] Authored by Opus 4.8 (Fable unavailable; flag for re-review when Fable returns). -->
 # sparq benchmark catalog
 
 **What benchmarks exist + how to run them.** The machine-readable registry is
-[`benchmarks.toml`](./benchmarks.toml) (one `[[benchmark]]` per entry, with the
-exact invocation, dataset, and pinning). This file is the human guide:
-conventions first, then a per-category map that points at the registry, then a
-"replicate everything" quickstart.
+[`benchmarks.d/`](./benchmarks.d/README.md), one file per suite with the exact
+command, dataset, and pinning. This file is the human guide: conventions first,
+then notes on the suites that need care, then a "replicate everything" quickstart.
+
+A suite is described in its own registry file and in the README next to its harness.
+Add a note here only for something that both would miss: this file is shared, and
+two pull requests that add to it can conflict.
 
 > Companion: [`research/BENCHMARKS.md`](../research/BENCHMARKS.md) is **what we
 > measured** (results, findings, honesty notes). This catalog is **what exists +
@@ -54,27 +56,34 @@ conventions first, then a per-category map that points at the registry, then a
   commit precisely so a feature leaking into the browser bundle or growing memory
   shows up as a deterministic regression.
 
-## Categories (point at the registry for exact commands)
+## Categories
 
-| category | what it covers | registry ids |
-|---|---|---|
-| **query** | engine compute + differential correctness; aux-index harnesses; well-known suites | `sparq-bench-compare`, `sparq-bench-fuzz`, `sparq-bench-diff`, `cli-bench-suite`, `cli-bench-mmap`, `operator-coverage`, `sp2b`, `dbpsb`, `watdiv`, `bsbm`, `lubm`, `shacl-validate-bench`, `geo-bench`, `selective-bindjoin`, `u64-valueids`, `qlever-olympics`, `qlever-synthetic-10m`, `qlever-synthetic-100m`, `text-index-bench`, `vector-ann-bench`, `geo-index-bench`, `rsp-throughput`, `rsp-ql`, `vectors-throughput`, `kge-ablation`, `gpu-bench`, `sim-olympics-eval`, `introspect-olympics`, `federation-fedshop` |
-| **parse** | text-format parse throughput (MB/s) | `parse-baseline`, `parse-competitors`, `serialize-bench` |
-| **ingest** | load + dict + external-memory build throughput | `cli-ingest`, `cli-save-build`, `cli-bench-remap`, `dict-baseline`, `hdt-load-bench`, `hdt-stage-split`, `hdt-suite`, `wikidata-8b`, `tabular-import-smoke` |
-| **compression** | index / result-serialization footprint tradeoffs | `cli-probe-compress`, `cli-compare-compress`, `compress-bench` |
-| **scaling** | parallel thread sweep + cross-commit/hardware tracking | `cli-scaling`, `ci-bench`, `ci-bench-ec2`, `hw-bench`, `wasm-compare`, `graphalytics` |
-| **inference** | N3 / RDFS / OWL closure + incremental maintenance; access-control (WAC/ACP/ODRL) oracle; trust-graph closure | `inference-eye-comparison`, `inference-owl-bench`, `inference-incremental`, `deep-taxonomy`, `owl-sameas`, `solid-wac-bench`, `policy-odrl-eval`, `ac-oracle`, `ac-odrl-overhead`, `trust-graph-closure`, `reason-el-real`, `reason-ql-npd`, `reason-dl-ore`, `materialize-competitors` |
-| **zk** | commitment pipeline, trace seam, circuit gates, prove/verify | `zk-commit-throughput`, `zk-trace-overhead`, `zk-compose-gates`, `zk-compose-prove-verify` |
-| **serve** | canonical loopback HTTP throughput harness; concurrent-serving + memory-tiering research spikes; PSS write-path parity gate | `serve-throughput`, `serve-spikes`, `memtier-spikes`, `pss-update-parity`, `gsp-bench`, `python-bindings-bench`, `construct-stream` |
-| **conformance** | W3C SPARQL + reasoning suites (correctness, not perf) | `sparql-conformance`, `inference-conformance`, `jsonld-bench`, `canon-bench`, `rif-conformance` |
-| **competitors** | versioned external-engine comparison (Oxigraph / QLever / Fuseki+TDB2 / eye + the SHACL/geo/FTS/vector peers) + version+env capture | `competitor-gather` (registry: [`competitors.json`](./competitors.json)) |
+`python3 scripts/lib/bench_registry.py list` prints every suite by category, with its
+status. `... invoke <id>` prints the command of one suite.
+
+| category | what it covers |
+|---|---|
+| **query** | engine compute + differential correctness; aux-index harnesses; well-known suites |
+| **parse** | text-format parse throughput (MB/s) |
+| **ingest** | load + dict + external-memory build throughput |
+| **compression** | index / result-serialization footprint tradeoffs |
+| **scaling** | parallel thread sweep + cross-commit/hardware tracking |
+| **inference** | N3 / RDFS / OWL closure + incremental maintenance; access-control (WAC/ACP/ODRL) oracle; trust-graph closure |
+| **zk** | commitment pipeline, trace seam, circuit gates, prove/verify, method contracts |
+| **serve** | canonical loopback HTTP throughput harness; concurrent-serving + memory-tiering research spikes; PSS write-path parity gate |
+| **conformance** | W3C SPARQL + reasoning suites (correctness, not perf) |
+| **storage** | contracts of the LWS storage crates |
+
+The external engines (Oxigraph / QLever / Fuseki+TDB2 / eye + the SHACL/geo/FTS/vector
+peers) have their own registry, [`competitors.json`](./competitors.json), which the
+`competitor-gather` suite reads. The numbers that the dashboard shows for them are in
+[`dashboard/competitors.d/`](./dashboard/competitors.d/README.md).
 
 Notes on a few that need care:
 
 - **`lws-core-readpath` (`bench/lws-core-readpath`)** wraps the in-crate read-response
   allocation example and emits validated, git-ignored JSON envelopes; see its
-  [`README.md`](./lws-core-readpath/README.md). [GPT-5.6]
-
+  [`README.md`](./lws-core-readpath/README.md).
 - **`bench/serve` + `bench/memtier` are research SPIKES, not maintained
   regression benchmarks.** Their numbers calibrate research docs; re-run on the
   target hardware before trusting any absolute value.
@@ -356,18 +365,9 @@ Notes on a few that need care:
   a Docker EC2 box; cross-check result-set SIZE before timing), and **PostGIS** as a LOOSE non-SPARQL
   lower bound (relational `rstar`-style sub-component, NOT a `geof:`/graph-join competitor — match
   CRS/op semantics or omit).
-  **sq-hmd7l.1 (2026-07-07) added 24 new competitor entries** (registry-only, no
-  measured numbers, all `unverified_pin: true`): **serd / raptor / jena-riot** ↔
-  `parse-competitors` + `serialize-bench`; **cwm / jen3** ↔ `inference-eye-comparison`
-  (N3 reasoner columns 3+4); **vlog / nemo** ↔ `materialize-competitors` (Datalog
-  peers); **elk** ↔ `reason-el-real`; **ontop** ↔ `reason-ql-npd`; **hermit-openllet**
-  ↔ `reason-dl-ore`; **titanium-json-ld / jsonld-js** ↔ `jsonld-bench`; **rdf-canonize-js
-  / rdf-canon-rust** ↔ `canon-bench`; **comunica** ↔ `federation-fedshop`; **rsp4j-yasper**
-  ↔ `rsp-throughput` (bounded count-matched-replay per §5.2); **igraph / networkit** ↔
-  `graphalytics`; **pyoxigraph / rdflib** ↔ `python-bindings-bench`; **oxigraph-wasm /
-  n3js-quadstore** ↔ `wasm-compare`; **css-gsp** ↔ `gsp-bench` (GSP-LOOSE, reference
-  kind, not a dashboard column); **pykeen** ↔ `kge-ablation` (quality oracle, not
-  throughput). Versions to be pinned at first gather run.
+  `scripts/gather-competitors.sh --list` prints every engine with the suites it is comparable
+  on. The entries whose version is not pinned yet carry `unverified_pin: true`: pin them at the
+  first gather run.
   HONESTY NOTE (per parent `sq-i0nm`): a gh-runner gather is noisy and not
   comparable to the EC2/quiet-box reference band — the recorded `env.quiet_box`
   flag lets the dashboard label it distinctly (see the QUIET-BOX convention above).

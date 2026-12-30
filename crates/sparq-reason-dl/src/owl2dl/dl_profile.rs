@@ -1180,7 +1180,7 @@ fn is_language_range(s: &str) -> bool {
 
 /// `c` with the operands of every set-valued constructor sorted and de-duplicated, so two
 /// expressions are structurally equal exactly when their canonical forms are equal.
-fn canonical_class(c: &ClassExpression) -> ClassExpression {
+pub(super) fn canonical_class(c: &ClassExpression) -> ClassExpression {
     use ClassExpression as C;
     let set = |xs: &[ClassExpression]| {
         let mut v: Vec<ClassExpression> = xs.iter().map(canonical_class).collect();
@@ -1546,7 +1546,6 @@ pub(crate) fn for_each_literal_in_axiom(ax: &Axiom, f: &mut impl FnMut(&Literal)
 }
 
 /// The source triples of a set of axiom records (sorted, de-duplicated).
-#[allow(dead_code)]
 pub(crate) fn sources_of(records: &[&AxiomRecord]) -> Vec<usize> {
     let mut s: Vec<usize> = records
         .iter()

@@ -41,9 +41,9 @@ import { fileURLToPath } from "node:url";
  */
 export const HEAVY_MODULE_SUFFIXES = [
   // /capabilities gallery demos (lazy-demo.tsx).
-  "-> @/components/geosparql-walkthrough",
+  "-> @/components/geosparql-demo",
   "-> @/components/text-playground",
-  "-> @/components/vector-walkthrough",
+  "-> @/components/vector-demo",
   "-> @/components/genai-walkthrough",
   "-> @/components/http-server-walkthrough",
   "-> @/components/rsp-playground",

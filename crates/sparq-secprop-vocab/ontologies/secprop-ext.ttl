@@ -155,19 +155,38 @@ secx:SourceLayerOnly a secx:PropertyScope ;
 # Proven ⊐ Claimed ⊐ Conjectured. The SAME discharge machinery as a property
 # dimension: `requiresAssurance gteq Proven` mechanically removes every unaudited
 # sparq method. NO sparq ZK method is Proven while sq-qhy4 is open.
+#
+# The axis is not only for ZK properties: `pkg:assurance` of the project knowledge graph
+# uses the same three individuals. The definitions are therefore general, and what holds
+# for the sparq ZK estate stands in the comments.
 
 secx:AssuranceLevel a owl:Class, rdfs:Class ;
+  rdfs:subClassOf skos:Concept ;
   rdfs:label "Assurance level"@en-GB ;
-  rdfs:comment "The epistemic basis of a property assertion (orthogonal to every property)."@en-GB .
+  rdfs:comment "The epistemic basis of a property assertion (orthogonal to every property)."@en-GB ;
+  rdfs:isDefinedBy <https://w3id.org/zkp-sparql/sec-prop-ext> ;
+  rdfs:seeAlso <https://github.com/sparq-org/sparq/blob/main/research/security-properties-ontology-design.md> .
 
-secx:Proven a secx:AssuranceLevel ;
+secx:AssuranceAxis a skos:OrderedCollection ;
+  rdfs:label "Assurance axis"@en-GB ;
+  skos:definition "The three assurance levels, from the strongest basis to the weakest."@en-GB ;
+  skos:memberList ( secx:Proven secx:Claimed secx:Conjectured ) ;
+  rdfs:isDefinedBy <https://w3id.org/zkp-sparql/sec-prop-ext> .
+
+secx:Proven a secx:AssuranceLevel, skos:Concept ;
   rdfs:label "Proven"@en-GB ;
+  skos:definition "A formal proof or an external audit backs the assertion. A proof that a property does not hold counts too."@en-GB ;
+  rdfs:isDefinedBy <https://w3id.org/zkp-sparql/sec-prop-ext> ;
   rdfs:comment "Backed by a formal proof or an external audit (including a provable NEGATIVE result, e.g. 'not post-quantum secure'). NOT applicable to a sparq ZK property while sq-qhy4 is open (#1001)."@en-GB .
-secx:Claimed a secx:AssuranceLevel ;
+secx:Claimed a secx:AssuranceLevel, skos:Concept ;
   rdfs:label "Claimed"@en-GB ;
+  skos:definition "Its author asserts it. Nobody else has verified it."@en-GB ;
+  rdfs:isDefinedBy <https://w3id.org/zkp-sparql/sec-prop-ext> ;
   rdfs:comment "Asserted by the implementer, NOT independently verified. The DEFAULT for a sparq ZK property (#1001 Option A)."@en-GB .
-secx:Conjectured a secx:AssuranceLevel ;
+secx:Conjectured a secx:AssuranceLevel, skos:Concept ;
   rdfs:label "Conjectured"@en-GB ;
+  skos:definition "Believed to be plausible, but not established well enough to be claimed."@en-GB ;
+  rdfs:isDefinedBy <https://w3id.org/zkp-sparql/sec-prop-ext> ;
   rdfs:comment "Believed plausible but not yet established to the Claimed bar."@en-GB .
 
 secx:AuditStatus a owl:Class, rdfs:Class ;

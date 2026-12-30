@@ -1,0 +1,7 @@
+{
+  "@context": {"@base": null, "@vocab": "http://www.w3.org/ns/pim/space#"},
+  "@id": "https://pod.example/", "@type": "Storage",
+  "uriPrefix": "https://pod.example/",
+  "storage": [{"@id": "relative"}, {"@id": "https://other.example/"}],
+  "https://pod.example/enabled": true
+}

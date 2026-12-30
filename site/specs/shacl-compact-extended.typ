@@ -203,6 +203,9 @@ comes before its use.
 #req("SCE-DOC-3") The digits of a `UCHAR` MUST give the code point of a Unicode scalar value.
 In an `IRIREF` an escape MUST NOT denote a character that `IRIREF` excludes.
 
+#req("SCE-DOC-4") The language tag in a `LANG_DIR`, without a direction, MUST be well-formed as
+defined in #cite("RFC5646"), section 2.2.9. `@en` and `@i-klingon` are, `@e` and `@en-b` are not.
+
 #req("SCE-FILE-1") A document that is stored or sent MUST be encoded in UTF-8, without a byte
 order mark.
 
@@ -934,9 +937,11 @@ This section describes the sparq repository on 29 December 2026.
   [Strict and extended writer], [`write` in `crates/sparq-shaclc`],
     [covered by the tests below],
   [Strict parser], [feature `scs` of `crates/sparq-shacl`],
-    [covers only the W3C surface, with differences in detail; for example, it states a
-      negative minimum count, which SCE-MAP-12 omits],
+    [deprecated; covers only the W3C surface, with differences in detail; for example, it
+      states a negative minimum count, which SCE-MAP-12 omits],
 )
+
+The WebAssembly build of sparq uses `parse_strict` for its method `parseShaclCompact`.
 
 In `sparq-shaclc`, `MAX_NESTING` is 64. The parsers count entries to recursive productions,
 so some documents with more than 64 open brackets also parse. The `base` argument is
@@ -972,6 +977,8 @@ project is known to support the additions of @sec-rdf12, and no W3C group has ad
   ("RFC3986", [Berners-Lee, T.; Fielding, R.; Masinter, L. #emph[Uniform Resource Identifier
     (URI): Generic Syntax]. RFC 3986, IETF, January 2005.
     https://www.rfc-editor.org/rfc/rfc3986.]),
+  ("RFC5646", [Phillips, A.; Davis, M. (eds.) #emph[Tags for Identifying Languages]. RFC 5646,
+    IETF, September 2009. https://www.rfc-editor.org/rfc/rfc5646.]),
   ("RFC8174", [Leiba, B. #emph[Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words].
     RFC 8174, IETF, May 2017. https://www.rfc-editor.org/rfc/rfc8174.]),
   ("SHACL12-CORE", [Knublauch, H.; Bergwinkl, T.; Taghzouti, Y.; Wright, J. (eds.) #emph[SHACL

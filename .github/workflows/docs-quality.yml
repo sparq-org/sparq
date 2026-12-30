@@ -53,8 +53,18 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2 # the merge of the pull request and its two parents
+      # A repeated run checks out the original merge. The pull ref may lag main too. The merge
+      # queue knows by this name that a run can refresh, as in ci-fast.yml.
+      - name: A re-run tests main as it is now
+        id: refresh
+        if: github.event_name == 'pull_request' && github.run_attempt > 1
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: bash scripts/ci-refresh-merge.sh
       - name: What this change can affect
         id: scope
+        env:
+          REFRESHED_MERGE: ${{ steps.refresh.outputs.merge }}
         run: python3 scripts/side_checks.py plan
 
       # ---- Tools, each only for the checks that use it ----
@@ -150,6 +160,11 @@ jobs:
           python3 scripts/tests/test_banned_terminology.py
           python3 scripts/check-terminology.py --self-test
 
+          # Shell scripts and run steps, including composite actions outside .github.
+          # needs: tools **/*.sh **/action.y*ml
+          python3 scripts/check-pipefail.py
+          python3 scripts/tests/test_check_pipefail.py
+
           # THE MARKDOWN TOOLS. markdownlint judges the changed files (each of its rules reads
           # one file) and reads all of them on main or with new settings. The other two are
           # quick over the whole surface, and a deleted file breaks links in unchanged ones.
@@ -217,7 +232,7 @@ jobs:
           python3 scripts/release_pr_guard.py --self-test
           python3 scripts/release-interval-guard.py --self-test
 
-          # needs: tools Cargo.lock crates/** js/** packages/** vendor/**
+          # needs: tools Cargo.lock crates/** js/** packages/** vendor/** gui/app/scripts/**
           python3 scripts/tests/test_wasm_bundle.py
           python3 scripts/tests/test_js_wasm_pack_install.py
 
@@ -252,6 +267,11 @@ jobs:
           # needs: tools crates/sparq-kb/**
           python3 scripts/tests/test_yamlld_compile.py
 
+          # needs: tools Cargo.toml crates/sparq-kb/** crates/*/Cargo.toml crates/*/README.md
+          # needs: crates/sparq-conformance/src/scoreboard.rs vendor/*/Cargo.toml
+          # needs: bench/conformance-scoreboard.generated.json research/**/*.md skills/**/SKILL.md
+          python3 scripts/tests/test_ingest_pkg.py
+
           # needs: tools inference-conformance-report.md
           python3 scripts/check-inference-report-drift.py --self-test
 
@@ -267,6 +287,7 @@ jobs:
 
           # needs: tools bench/** book/** crates/** skills/** vendor/** zk/**
           python3 scripts/tests/test_gates.py
+          python3 scripts/tests/test_bench_registry.py
           python3 scripts/tests/test_check_new_bench_registered.py
           python3 scripts/tests/test_ratchet.py
           python3 scripts/tests/test_yaml_seam.py
@@ -314,6 +335,7 @@ jobs:
           python3 scripts/check-readme-template.py --self-test
           python3 scripts/preflight.py --self-test
           python3 scripts/mdbook-rewrite-links.py --self-test
+          shellcheck scripts/ci-refresh-merge.sh
           shellcheck scripts/ci-free-disk.sh scripts/tests/test_ci_free_disk.sh
           bash scripts/tests/test_ci_free_disk.sh
           shellcheck scripts/ci-fuzz-replay-guard.sh

@@ -63,7 +63,7 @@ SPARQL 1.0/1.1/1.2 query, update and syntax; the inference regimes (RDF-MT, OWL 
 SPARQL entailment); SHACL core and SHACL-SPARQL; OGC GeoSPARQL; Solid WAC/ACP; JSON-LD — and CI
 fails if any suite's pass count drops below its committed floor. The floors live in **one
 registry**, [`crates/sparq-conformance/src/scoreboard.rs`](crates/sparq-conformance/src/scoreboard.rs)
-(at the time of writing: SPARQL ≥ 1229, inference ≥ 1967, SHACL core ≥ 98 — the registry is the
+(at the time of writing: SPARQL ≥ 1229, inference ≥ 1969, SHACL core ≥ 98 — the registry is the
 source of truth as they ratchet up), and a guard test
 ([`tests/scoreboard_floors.rs`](crates/sparq-conformance/tests/scoreboard_floors.rs)) asserts
 the central board matches the constants each runner actually enforces, so it cannot silently

@@ -28,7 +28,7 @@ const OWNER: &str = "https://owner.example/#me";
 const WRITER: &str = "https://writer.example/#me";
 const TARGET: &str = "https://pod.example/doc";
 const INSERT: &str = "<https://e.example/s> <https://e.example/p> \"new\" .\n";
-const PATCH: &str = "@prefix solid: <http://www.w3.org/ns/solid/terms#>.\n_:p solid:inserts { <https://e.example/s> <https://e.example/p> \"new\" . }.";
+const PATCH: &str = "@prefix solid: <http://www.w3.org/ns/solid/terms#>.\n_:p a solid:InsertDeletePatch; solid:inserts { <https://e.example/s> <https://e.example/p> \"new\" . }.";
 
 type CountedStore<B> =
     CompositeStore<CountingSparqClient<InMemorySparqClient>, CountingBlobStore<B>>;

@@ -28,6 +28,7 @@ import { TabStrip, tabElementId } from "@/components/workbench/tab-strip";
 import { StatusBar } from "@/components/workbench/status-bar";
 import { ToolPanel } from "@/components/workbench/tool-panel";
 import { TOOLS, toolById } from "@/data/tools";
+import { useWorkspace } from "@/lib/workspace-context";
 import { useEngine } from "@/lib/engine-context";
 import { collectDroppedFiles, filesFromInput, hasDraggedFiles } from "@/lib/file-ingest";
 // [OPUS-4.8] sq-ixc3.10 — the keyboard-first spine: the Cmd-K palette provider + the shell's own
@@ -38,6 +39,7 @@ import {
   useRegisterPaletteCommands,
 } from "@/components/workbench/command-palette";
 import {
+  PanelVisible,
   WorkbenchProvider,
   type ToolHandoff,
   type WorkbenchActions,
@@ -79,7 +81,7 @@ export function Workbench() {
   const handoffSeq = React.useRef(0);
 
   /** Open a tool as a tab (focus it if already open). */
-  const openTool = React.useCallback((toolId: string) => {
+  const openTool = React.useCallback((toolId: string, activate = true) => {
     const tool = toolById(toolId);
     if (!tool) return;
     setTabs((prev) =>
@@ -87,8 +89,18 @@ export function Workbench() {
         ? prev
         : [...prev, { id: tool.id, label: tool.label }],
     );
-    setActiveId(toolId);
+    if (activate) setActiveId(toolId);
   }, []);
+
+  const { workspace } = useWorkspace();
+  const [opened, setOpened] = React.useState<string>();
+  if (workspace && workspace.id !== opened) {
+    setOpened(workspace.id);
+    // The first restore can finish after the person has already selected a tool.
+    if (workspace.type === "credentials") {
+      openTool("credentials", opened !== undefined || activeId === DEFAULT_TAB.id);
+    }
+  }
 
   const openWith = React.useCallback(
     (handoff: ToolHandoff) => {
@@ -187,7 +199,9 @@ export function Workbench() {
                     className="h-full"
                     data-tab={tab.id}
                   >
-                    <ToolPanel toolId={tab.id} />
+                    <PanelVisible.Provider value={tab.id === activeId}>
+                      <ToolPanel toolId={tab.id} />
+                    </PanelVisible.Provider>
                   </div>
                 ))}
               </div>

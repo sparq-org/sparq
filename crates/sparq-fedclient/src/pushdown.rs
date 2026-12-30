@@ -267,13 +267,21 @@ impl Filter {
             return false;
         }
         let mut vars = Vec::new();
-        expression_vars(&expr, &mut vars) && vars.iter().all(|v| self.vars.iter().any(|d| d == v))
+        // A constant has no owning group. Volatile calls must run at the original scope.
+        collect_vars(&expr, &mut vars, true)
+            && !vars.is_empty()
+            && vars.iter().all(|v| self.vars.iter().any(|d| d == v))
     }
 }
 
 /// Collect the variable names `e` references into `out`; `false` when `e` contains `EXISTS`.
-fn expression_vars(e: &spargebra::algebra::Expression, out: &mut Vec<String>) -> bool {
-    use spargebra::algebra::Expression as E;
+pub(crate) fn expression_vars(e: &spargebra::algebra::Expression, out: &mut Vec<String>) -> bool {
+    collect_vars(e, out, false)
+}
+
+fn collect_vars(e: &spargebra::algebra::Expression, out: &mut Vec<String>, pushing: bool) -> bool {
+    use spargebra::algebra::{Expression as E, Function as F};
+    let mut visit = |child: &spargebra::algebra::Expression| collect_vars(child, out, pushing);
     match e {
         E::NamedNode(_) | E::Literal(_) => true,
         E::Variable(v) | E::Bound(v) => {
@@ -291,11 +299,12 @@ fn expression_vars(e: &spargebra::algebra::Expression, out: &mut Vec<String>) ->
         | E::Add(a, b)
         | E::Subtract(a, b)
         | E::Multiply(a, b)
-        | E::Divide(a, b) => expression_vars(a, out) && expression_vars(b, out),
-        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => expression_vars(a, out),
-        E::In(a, list) => expression_vars(a, out) && list.iter().all(|x| expression_vars(x, out)),
-        E::If(a, b, c) => expression_vars(a, out) && expression_vars(b, out) && expression_vars(c, out),
-        E::Coalesce(list) | E::FunctionCall(_, list) => list.iter().all(|x| expression_vars(x, out)),
+        | E::Divide(a, b) => visit(a) && visit(b),
+        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => visit(a),
+        E::In(a, list) => visit(a) && list.iter().all(visit),
+        E::If(a, b, c) => visit(a) && visit(b) && visit(c),
+        E::FunctionCall(F::Rand | F::Uuid | F::StrUuid | F::BNode | F::Now, _) if pushing => false,
+        E::Coalesce(list) | E::FunctionCall(_, list) => list.iter().all(visit),
         E::Exists(_) => false,
     }
 }
@@ -469,7 +478,8 @@ pub struct PushedGroup {
 /// **iff** the source's [`Capability::pushable_filters`] class covers it AND it passes
 /// [`common_variable_check`] — otherwise it is recorded in `local_filters` for the residual.
 /// A conjunct whose expression is not exactly one SPARQL expression over its declared
-/// variables (see [`Filter::expr`]) is kept local too.
+/// variables (see [`Filter::expr`]) is kept local too. A constant or an expression using
+/// RAND, UUID, STRUUID, BNODE or NOW always stays local.
 /// `order_keys` and `limit` are pushed only when the capability's `order_limit` is set.
 ///
 /// The pushed shape depends on the interface:
@@ -766,7 +776,7 @@ mod tests {
             FilterClass::Full,
         );
         assert!(!common_variable_check(&f_mixed, &group_bound));
-        // A constant-only conjunct (no vars) is trivially pushable.
+        // A constant passes variable coverage alone. The expression check keeps it local.
         let f_const = Filter::new(vec![], "1 = 1", FilterClass::Equality);
         assert!(common_variable_check(&f_const, &group_bound));
     }

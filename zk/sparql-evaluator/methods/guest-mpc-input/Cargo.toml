@@ -15,6 +15,7 @@ sparq-mpc-input = { path = "../../mpc-input" }
 [patch.crates-io]
 # RISC Zero's versions of the same releases. They use the zkVM's instructions for 256-bit products and
 # SHA-256. The proof still covers every result: the field code checks a value's range before it compares it.
+# `curve25519-dalek` needs this release of `crypto-bigint`. P-256 uses a later one, which has no such version.
 crypto-bigint = { git = "https://github.com/risc0/RustCrypto-crypto-bigint", rev = "3ab63a6f1048833f7047d5a50532e4a4cc789384" }
 curve25519-dalek = { git = "https://github.com/risc0/curve25519-dalek", rev = "385adda1fa3b66d9aaa8b8fcc99ddc324d33ba32" }
 sha2 = { git = "https://github.com/risc0/RustCrypto-hashes", rev = "8631fabdea7bdffa97b11868e04e73491d8e5bcf" }

@@ -8,7 +8,7 @@
   "additionalProperties": false,
   "properties": {
     "profile": {
-      "const": "algebra-bn254-v14"
+      "const": "algebra-bn254-v15"
     },
     "schema": {
       "const": "https://licensing.example/vocab#DrivingLicence"
@@ -18,6 +18,27 @@
     },
     "allowedTypes": {
       "const": ["https://licensing.example/vocab#DrivingLicence"]
+    },
+    "dataConditions": {
+      "description": "The exact list required by the plan, in wire-name order. Omit when empty.",
+      "type": "array",
+      "enum": [
+        ["no-blank-key"],
+        ["short-iri"],
+        ["short-text"],
+        ["total-range"],
+        ["no-blank-key", "short-iri"],
+        ["no-blank-key", "short-text"],
+        ["no-blank-key", "total-range"],
+        ["short-iri", "short-text"],
+        ["short-iri", "total-range"],
+        ["short-text", "total-range"],
+        ["no-blank-key", "short-iri", "short-text"],
+        ["no-blank-key", "short-iri", "total-range"],
+        ["no-blank-key", "short-text", "total-range"],
+        ["short-iri", "short-text", "total-range"],
+        ["no-blank-key", "short-iri", "short-text", "total-range"]
+      ]
     },
     "maxCredentials": {
       "type": "integer",

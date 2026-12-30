@@ -93,6 +93,10 @@
       "had_integration_dir": true,
       "min_tests": 150
     },
+    "sparq-fedclient-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 4
+    },
     "sparq-fedplan": {
       "had_integration_dir": true,
       "min_tests": 50
@@ -117,6 +121,10 @@
     "sparq-geo": {
       "had_integration_dir": true,
       "min_tests": 85
+    },
+    "sparq-geo-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 9
     },
     "sparq-gpu": {
       "had_integration_dir": true,
@@ -206,6 +214,10 @@
       "had_integration_dir": false,
       "min_tests": 61
     },
+    "sparq-n3-patch": {
+      "had_integration_dir": true,
+      "min_tests": 14
+    },
     "sparq-nlq": {
       "had_integration_dir": true,
       "min_tests": 9
@@ -225,6 +237,10 @@
     "sparq-prov": {
       "had_integration_dir": true,
       "min_tests": 30
+    },
+    "sparq-prov-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 3
     },
     "sparq-py": {
       "had_integration_dir": true,
@@ -329,6 +345,10 @@
     "sparq-vectors": {
       "had_integration_dir": true,
       "min_tests": 55
+    },
+    "sparq-vectors-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 9
     },
     "sparq-wac-oracle": {
       "had_integration_dir": true,

@@ -95,7 +95,7 @@ mod tests {
     }
     fn tests() -> [Test; 3] {
         let var = |v| Expr::Term(Atom::Var(v));
-        let same = || Test::Compare(Comparison::Eq, var(0), var(1));
+        let same = || Test::Compare(Comparison::Eq, var(0), var(1), Default::default());
         [
             same(),
             Test::Not(Box::new(same())),

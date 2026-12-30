@@ -111,17 +111,7 @@ fn log_load_failure(context: &str, detail: &str) -> String {
     LOAD_FAILED_MESSAGE.to_string()
 }
 
-/// Parse an in-memory RDF document into a `Graph`, honouring the named-graph-preserving
-/// toggle. The ONE parse helper [`load_text`] / [`decode_file_to_graph`] share so the
-/// `preserve_graphs` routing (`load_dataset` for the quad-bearing formats vs the cheaper
-/// `load_str`) is decided in exactly one place.
-fn parse_graph(text: &str, format: &str, preserve_graphs: bool) -> Result<Graph, String> {
-    if preserve_graphs {
-        Graph::load_dataset(text, format)
-    } else {
-        Graph::load_str(text, format)
-    }
-}
+mod credentials;
 
 // ---------------------------------------------------------------------------
 // [OPUS-4.8] sq-ixc3.13 — the Import drawer's NATIVE loader.
@@ -223,7 +213,8 @@ pub fn load_text(
     format: String,
     preserve_graphs: bool,
 ) -> Result<LoadedDocument, String> {
-    let graph = parse_graph(&text, &format, preserve_graphs)?;
+    let graph = credentials::parse(&text, &format, preserve_graphs)
+        .map_err(credentials::ImportError::message)?;
     Ok(to_loaded_document(&graph, format))
 }
 
@@ -256,7 +247,8 @@ pub fn pick_rdf_files(
         .add_filter(
             "RDF (incl. compressed + HDT)",
             &[
-                "ttl", "nt", "nq", "trig", "jsonld", "json", "hdt", "gz", "bz2", "zst", "zstd",
+                "ttl", "nt", "nq", "trig", "jsonld", "json", "jwt", "sd-jwt", "hdt", "gz", "bz2",
+                "zst", "zstd",
             ],
         )
         .add_filter("All files", &["*"])
@@ -296,8 +288,8 @@ pub fn pick_rdf_files(
 /// SECURITY (sq-w2sod): this command is invokable by any webview script and is NOT bound by the
 /// `fs`-plugin capability allowlist. It is therefore GATED — `path` must be one the user picked
 /// through [`pick_rdf_files`] (recorded canonicalised in [`EngineState`]); any other path, and
-/// any open/read/parse failure, returns the single GENERIC [`LOAD_FAILED_MESSAGE`] (no OS detail,
-/// no path echo) so it cannot be used as a filesystem existence/permission oracle. Fails closed.
+/// open/read failures and ordinary parse errors return [`LOAD_FAILED_MESSAGE`] without OS or
+/// path details. Only approved files can report an unknown context or a JWT envelope.
 /// Nothing is sent to `on_progress` before the path has been authorised.
 ///
 /// `(async)` runs the load on a worker thread: on the main thread it would freeze the window, and
@@ -324,8 +316,7 @@ pub fn load_path<R: tauri::Runtime>(
 /// against a plain [`EngineState`] (no Tauri runtime / managed-state harness needed).
 ///
 /// The security contract lives here: `path` must be in the approved set (a path the user picked
-/// through [`pick_rdf_files`]); an un-approved path — and every open/read/parse failure — returns
-/// the single generic [`LOAD_FAILED_MESSAGE`], with the detailed cause logged server-side only.
+/// through [`pick_rdf_files`]). Other paths return [`LOAD_FAILED_MESSAGE`] without reading them.
 fn load_approved_path(
     state: &EngineState,
     path: &str,
@@ -401,9 +392,7 @@ fn decode_file_to_graph(
     preserve_graphs: bool,
     report: impl Fn(LoadProgress) + Clone + Send + 'static,
 ) -> Result<Graph, String> {
-    // Every failure edge below maps to the SAME generic error (the OS detail is logged
-    // server-side, not returned) so a caller cannot distinguish "does not exist" from
-    // "permission denied" from "not valid RDF" — closing the oracle (sq-w2sod).
+    // Keep filesystem and parser diagnostics on the native side.
     let mut reader =
         open_reader(path, report.clone()).map_err(|e| log_load_failure("open", &e.to_string()))?;
     if matches!(format, "ntriples" | "n-triples") {
@@ -420,7 +409,10 @@ fn decode_file_to_graph(
         done: 0,
         total: None,
     });
-    parse_graph(&text, format, preserve_graphs).map_err(|e| log_load_failure("parse", &e))
+    credentials::parse(&text, format, preserve_graphs).map_err(|e| match e {
+        credentials::ImportError::Refused(message) => message,
+        credentials::ImportError::Parse(detail) => log_load_failure("parse", &detail),
+    })
 }
 
 /// Load an HDT archive via the opt-in `sparq-hdt` crate. Compiled out when the `hdt` feature

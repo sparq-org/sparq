@@ -14,6 +14,8 @@ use sparq_merkle_suite::columns::{url_id, Entry, Purpose};
 use sparq_zk::poseidon2::{hash, permutation};
 use std::sync::LazyLock;
 
+pub(crate) mod signed;
+
 const HEADER: u64 = u64::from_be_bytes(*b"EXACTSH3");
 
 /// The capacity word of the one permutation that names a snapshot. Its low 64
@@ -33,6 +35,7 @@ pub(crate) fn field(d: &Digest) -> Option<Fr> {
 }
 
 pub struct Snapshot {
+    source: String,
     url: [Fr; 2],
     purposes: u8,
     len: u64,
@@ -80,6 +83,7 @@ impl Snapshot {
         {
             return Err(Error::Credential);
         }
+        let source = url.to_owned();
         let url = url_id(url).map_err(|_| Error::Credential)?;
         let mut mask = 0;
         for p in purposes {
@@ -111,6 +115,7 @@ impl Snapshot {
             .try_into()
             .expect("BN254");
         Ok(Self {
+            source,
             url,
             purposes: mask,
             len,
@@ -120,6 +125,16 @@ impl Snapshot {
     }
     pub fn digest(&self) -> Digest {
         self.digest
+    }
+    /// The number of clear entries. A presentation hides its holder among the
+    /// issued ones. The list does not show which entries were issued, so this
+    /// is an upper bound.
+    pub fn clear(&self) -> u64 {
+        let set = self.levels[0].iter().map(|leaf| {
+            let words = leaf.into_bigint().0;
+            u64::from(words.iter().map(|w| w.count_ones()).sum::<u32>())
+        });
+        (self.levels[0].len() * LEAF) as u64 - set.sum::<u64>()
     }
     pub(crate) fn path(&self, e: &Entry) -> Option<Path> {
         let index = e.index as usize;
@@ -166,6 +181,50 @@ impl Trit {
     }
 }
 
+fn digits(cs: &Cs, index: u32, depth: usize) -> Synthesis<(Wire, Vec<Trit>)> {
+    let mut digits = Vec::with_capacity(DIGITS + depth);
+    let mut weight = 1u32;
+    let mut position = constant(0);
+    for _ in 0..DIGITS + depth {
+        let digit = Trit::new(cs, index / weight % ARITY as u32)?;
+        position += digit.value() * Fr::from(weight);
+        weight *= ARITY as u32;
+        digits.push(digit);
+    }
+
+    Ok((position, digits))
+}
+
+fn open(cs: &Cs, digits: &[Trit], path: &Path, active: &Bit) -> Synthesis<Wire> {
+    let private = |v: Fr| Wire::new_witness(cs.clone(), || Ok(v));
+    let (select, climb) = digits.split_at(DIGITS);
+    let mut node: Option<Wire> = None;
+    for (digit, children) in climb.iter().zip(&path.nodes) {
+        let children = children.map(private);
+        let [x, y, z] = children;
+        let children = [x?, y?, z?];
+        let own = digit.select(children.each_ref());
+        if let Some(node) = node {
+            own.enforce_equal(&node)?;
+        } else {
+            // The leaf word is unique in 81 bits. The selected bit
+            // must be clear.
+            let (bits, _) = own.to_bits_le_with_top_bits_zero(LEAF)?;
+            let mut bits = bits.into_iter().map(Wire::from).collect::<Vec<_>>();
+            for digit in select {
+                bits = bits
+                    .chunks_exact(ARITY)
+                    .map(|c| digit.select([&c[0], &c[1], &c[2]]))
+                    .collect();
+            }
+            bits[0].conditional_enforce_equal(&constant(0), active)?;
+        }
+        node = Some(sponge(&children)?);
+    }
+
+    Ok(node.expect("fixed depth"))
+}
+
 /// Check up to four signed entries against the accepted digests and return
 /// the signed digest of the entry list.
 pub(crate) fn check(
@@ -175,9 +234,12 @@ pub(crate) fn check(
     live: &Bit,
     allow: &Bit,
     accepted: &[Wire],
+    issuer: Option<&Wire>,
 ) -> Synthesis<Wire> {
     let mut words = vec![constant(STATUS_DOMAIN), constant(0)];
     let mut prev = live.clone();
+    // One while no entry has the revocation purpose. Used with signed lists.
+    let mut unnamed = Wire::from(live.clone());
     let zero = constant(0);
     let private = |v: Fr| Wire::new_witness(cs.clone(), || Ok(v));
     let bit = |v: bool| Bit::new_witness(cs.clone(), || Ok(v));
@@ -203,6 +265,9 @@ pub(crate) fn check(
             let covered = bit(path.purposes & p != 0)?;
             own.conditional_enforce_equal(&covered, &own)?;
             purpose += Wire::from(own.clone()) * Fr::from(p);
+            if issuer.is_some() && p == Purpose::Revocation as u8 {
+                unnamed *= Wire::from(!&own);
+            }
             mask += Wire::from(covered) * Fr::from(p);
             named += Wire::from(own);
         }
@@ -212,44 +277,12 @@ pub(crate) fn check(
         // below the field size, so an index has one representation. Path
         // building refuses a larger signed index.
         let index = entry.map_or(0, |e| e.index);
-        let mut digits = Vec::with_capacity(DIGITS + LEVELS);
-        let mut weight = 1u32;
-        let mut position = constant(0);
-        for _ in 0..DIGITS + LEVELS {
-            let digit = Trit::new(&cs, index / weight % ARITY as u32)?;
-            position += digit.value() * Fr::from(weight);
-            weight *= ARITY as u32;
-            digits.push(digit);
-        }
+        let (position, digits) = digits(&cs, index, LEVELS)?;
         position.conditional_enforce_equal(&zero, &off)?;
         words[1] += Wire::from(active.clone());
         words.extend([a.clone(), b.clone(), purpose, position]);
 
-        let (select, climb) = digits.split_at(DIGITS);
-        let mut node: Option<Wire> = None;
-        for (digit, children) in climb.iter().zip(&path.nodes) {
-            let children = children.map(private);
-            let [x, y, z] = children;
-            let children = [x?, y?, z?];
-            let own = digit.select(children.each_ref());
-            if let Some(node) = node {
-                own.enforce_equal(&node)?;
-            } else {
-                // The leaf word is unique in 81 bits. The selected bit
-                // must be clear.
-                let (bits, _) = own.to_bits_le_with_top_bits_zero(LEAF)?;
-                let mut bits = bits.into_iter().map(Wire::from).collect::<Vec<_>>();
-                for digit in select {
-                    bits = bits
-                        .chunks_exact(ARITY)
-                        .map(|c| digit.select([&c[0], &c[1], &c[2]]))
-                        .collect();
-                }
-                bits[0].conditional_enforce_equal(&zero, &active)?;
-            }
-            node = Some(sponge(&children)?);
-        }
-        let root = node.expect("fixed depth");
+        let root = open(&cs, &digits, path, &active)?;
         // One permutation of the root and the list URL, keyed by the tag and
         // the purposes in the capacity word.
         let mut state = start(Wire::Constant(capacity(0)) + mask);
@@ -258,10 +291,46 @@ pub(crate) fn check(
         // Zero is padding in the accepted list and never a snapshot.
         digest.enforce_not_equal(&zero)?;
         let mut product = Wire::from(active);
-        for d in accepted {
-            product *= &digest - d;
+        if let Some(owner) = issuer {
+            // Signed summaries are single-purpose. The digest checks the
+            // entry's URL and purpose, the paired word checks the key.
+            for pair in accepted.chunks_exact(2) {
+                let same = owner.is_eq(&pair[0])?;
+                product *= same.select(&(&digest - &pair[1]), &constant(1))?;
+            }
+        } else {
+            for d in accepted {
+                product *= &digest - d;
+            }
         }
         product.enforce_equal(&zero)?;
     }
+    if issuer.is_some() {
+        unnamed.enforce_equal(&zero)?;
+    }
     sponge(&words)
+}
+
+// Build an honest path even for a set bit or an omitted all-set subtree.
+// Tests use it to exercise the relation independently of wallet refusals.
+#[cfg(test)]
+impl Snapshot {
+    pub(crate) fn unchecked_path(&self, index: u32) -> Path {
+        let mut node = index as usize / LEAF;
+        let mut fill = Fr::from((1u128 << LEAF) - 1);
+        Path {
+            purposes: self.purposes,
+            nodes: std::array::from_fn(|k| {
+                node /= ARITY;
+                let children = std::array::from_fn(|i| {
+                    self.levels[k]
+                        .get(node * ARITY + i)
+                        .copied()
+                        .unwrap_or(fill)
+                });
+                fill = hash(&[fill; ARITY]);
+                children
+            }),
+        }
+    }
 }

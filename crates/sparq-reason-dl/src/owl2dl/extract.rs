@@ -23,9 +23,9 @@
 //!
 //! # Scope
 //!
-//! Everything in the OWL 2 structural specification is read except: n-ary data restrictions
-//! (`owl:onProperties`), RDF 1.2 triple terms, and `owl:imports` targets (recorded, never
-//! dereferenced). Those are refused or reported, never guessed.
+//! Imports are recorded without dereferencing them. N-ary data restrictions,
+//! RDF 1.2 triple terms, implementation limits and unhandled combinations of
+//! mapping patterns return [`ExtractErrorKind::Unsupported`].
 
 use super::datatypes::DatatypeMap;
 use super::dl_profile::canonical_range;
@@ -66,15 +66,16 @@ pub const MAX_EXPANSION: usize = 8_000_000;
 pub enum ExtractErrorKind {
     /// A triple no OWL 2 mapping rule reads.
     Unparsed,
-    /// A structure that is recognisably OWL but ill-formed: a broken list, a restriction with
-    /// two fillers, a literal where an individual is required, and so on.
+    /// No OWL 2 ontology maps to this graph, apart from declarations that
+    /// missing imports could supply. An implementation limit or an unhandled
+    /// mapping pattern alone must never produce this result.
     Malformed,
     /// A property whose kind (object, data or annotation) cannot be settled: declared as two
     /// kinds, or undeclared with no use that decides it.
     Ambiguous,
-    /// Valid RDF that this mapping deliberately refuses (n-ary data restrictions, RDF 1.2
-    /// triple terms, cardinalities above [`MAX_CARDINALITY`] or not written as a literal
-    /// whose value is a non-negative integer).
+    /// An implementation limit or an unhandled mapping pattern, such as a
+    /// reification of an implicit declaration or a cardinality above [`MAX_CARDINALITY`].
+    /// This refusal alone cannot settle profile membership.
     Unsupported,
 }
 
@@ -288,6 +289,13 @@ impl<'a> Extractor<'a> {
         match ts.as_slice() {
             [] => Ok(None),
             [i] => Ok(Some((self.triples[*i][2], *i))),
+            // A second inverseOf may start an axiom about the inverse
+            // expression (Tables 11 and 16). We cannot choose its definition.
+            [i, ..] if p == self.v.inverse_of => Err(self.err(
+                ExtractErrorKind::Unsupported,
+                "multiple owl:inverseOf triples on an inverse expression",
+                &[*i, ts[1]],
+            )),
             [i, ..] => Err(self.err(
                 ExtractErrorKind::Malformed,
                 "a structural predicate has two values on the same node",
@@ -395,9 +403,9 @@ impl<'a> Extractor<'a> {
             if structural_preds.contains(&t[1]) && is_blank(self.dict, t[0]) {
                 structural.insert(t[0]);
             }
-            // `_:x a owl:Restriction` / `_:x a rdfs:Datatype` on a blank node.
+            // A restriction or data range can have a separate type triple.
             if t[1] == v.ty
-                && (t[2] == v.restriction || t[2] == v.rdfs_datatype)
+                && [v.restriction, v.rdfs_datatype, v.owl_data_range].contains(&t[2])
                 && is_blank(self.dict, t[0])
             {
                 structural.insert(t[0]);
@@ -449,9 +457,14 @@ impl<'a> Extractor<'a> {
             // Table 5 drops `rdfs:Class` only beside a typing that makes it redundant, on a
             // name or a blank node; alone it is not read.
             let redundant = o == v.rdfs_class
-                && [v.owl_class, v.rdfs_datatype, v.restriction]
-                    .iter()
-                    .any(|&class| self.has_type(s, class).is_some());
+                && [
+                    v.owl_class,
+                    v.rdfs_datatype,
+                    v.owl_data_range,
+                    v.restriction,
+                ]
+                .iter()
+                .any(|&class| self.has_type(s, class).is_some());
             if !redundant && !is_iri(self.dict, s) {
                 // Only names are declared, but the approved W3C case
                 // `owl2-rl-anonymous-individual` has this on a blank node. It says nothing.
@@ -586,6 +599,7 @@ impl<'a> Extractor<'a> {
         }
         let v = &self.v;
         if self.has_type(node, v.rdfs_datatype).is_some()
+            || self.has_type(node, v.owl_data_range).is_some()
             || !self.sp(node, v.on_datatype).is_empty()
             || !self.sp(node, v.datatype_complement_of).is_empty()
         {
@@ -1523,6 +1537,18 @@ impl<'a> Extractor<'a> {
                 &[at],
             ));
         };
+        // Table 14 gives owl:DataRange only the enumeration forms.
+        let legacy = self.has_type(node, v.owl_data_range);
+        if let Some(t) = legacy {
+            if tag != 3 || !used.is_empty() {
+                return Err(self.err(
+                    ExtractErrorKind::Malformed,
+                    "owl:DataRange requires owl:oneOf without a second datatype typing",
+                    &[t, i],
+                ));
+            }
+            used.push(t);
+        }
         used.push(i);
         let dr = match tag {
             0 | 1 => {
@@ -1572,12 +1598,16 @@ impl<'a> Extractor<'a> {
             3 => {
                 let (items, lu) = self.list(o)?;
                 used.extend(lu);
-                let mut lits = Vec::with_capacity(items.len());
-                self.arity(items.len(), 1, "DataOneOf", i)?;
-                for m in items {
-                    lits.push(self.literal(m, i)?);
+                if items.is_empty() && legacy.is_some() {
+                    DataRange::ComplementOf(Box::new(DataRange::TopLiteral))
+                } else {
+                    self.arity(items.len(), 1, "DataOneOf", i)?;
+                    let mut lits = Vec::with_capacity(items.len());
+                    for m in items {
+                        lits.push(self.literal(m, i)?);
+                    }
+                    DataRange::OneOf(lits)
                 }
-                DataRange::OneOf(lits)
             }
             _ => {
                 if !is_iri(self.dict, o) {
@@ -1600,6 +1630,15 @@ impl<'a> Extractor<'a> {
                 let mut facets = Vec::with_capacity(items.len());
                 for f in items {
                     let ts = self.by_subject.get(&f).cloned().unwrap_or_default();
+                    // Table 10 can consume annotations before Table 12
+                    // reads a facet. We only decode isolated facet nodes.
+                    if ts.len() > 1 && is_blank(self.dict, f) {
+                        return Err(self.err(
+                            ExtractErrorKind::Unsupported,
+                            "additional triples on a facet node",
+                            &[wi],
+                        ));
+                    }
                     if ts.len() != 1 || !is_blank(self.dict, f) {
                         return Err(self.err(
                             ExtractErrorKind::Malformed,
@@ -1635,29 +1674,52 @@ impl<'a> Extractor<'a> {
     // pass 3: axioms (Mapping §3.2.5–§3.2.7, Tables 16–18)
     // ---------------------------------------------------------------------------------
 
-    fn axioms(&mut self) -> Result<()> {
-        let v = self.v.clone();
-        // Ontology headers (Mapping §3.1.1): the typing, imports, the version IRI and
-        // annotations. Any other triple on the header node is read as an ordinary axiom.
-        let headers: Vec<Id> = self
+    // Table 4 tests the original typings, before Table 6 converts
+    // owl:OntologyProperty declarations to annotation properties.
+    fn ontology_header(&mut self) -> Result<Option<Id>> {
+        let v = &self.v;
+        let mut ontologies = FxHashSet::default();
+        let mut properties = FxHashSet::default();
+        for &[s, p, o] in &self.triples {
+            if p == v.ty && o == v.ontology {
+                ontologies.insert(s);
+            } else if p == v.ty && o == v.ontology_property {
+                properties.insert(s);
+            }
+        }
+        if ontologies.is_empty() {
+            return Ok(None);
+        }
+        let targets: FxHashSet<Id> = self
             .triples
             .iter()
-            .filter(|t| t[1] == v.ty && t[2] == v.ontology)
-            .map(|t| t[0])
+            .filter(|[u, w, _]| ontologies.contains(u) && properties.contains(w))
+            .map(|t| t[2])
             .collect();
-        // Mapping §3.1.1 / Structural Specification §3.1: at most one header, at most one
-        // version IRI, and a version IRI only on a named ontology.
-        if headers.len() > 1 {
-            let at: Vec<usize> = (0..self.triples.len())
+        let mut headers = ontologies.difference(&targets);
+        let header = headers.next().copied();
+        if header.is_none() || headers.next().is_some() {
+            let at: Vec<_> = (0..self.triples.len())
                 .filter(|&i| self.triples[i][1] == v.ty && self.triples[i][2] == v.ontology)
                 .collect();
             return Err(self.err(
                 ExtractErrorKind::Malformed,
-                "the graph has more than one ontology header",
+                "the owl:Ontology typings must identify exactly one ontology header",
                 &at,
             ));
         }
-        for h in headers {
+        // Table 5 removes the redundant typings only.
+        for (i, &[s, p, o]) in self.triples.iter().enumerate() {
+            if p == v.ty && o == v.ontology && targets.contains(&s) {
+                self.consumed[i] = true;
+            }
+        }
+        Ok(header)
+    }
+
+    fn axioms(&mut self) -> Result<()> {
+        let v = self.v.clone();
+        if let Some(h) = self.ontology_header()? {
             if is_iri(self.dict, h) {
                 self.out.iri = Some(h);
             }
@@ -1723,7 +1785,14 @@ impl<'a> Extractor<'a> {
             }
             let [s, p, o] = self.triples[i];
             let structural_part = self.structural_preds.contains(&p)
-                || (p == v.ty && (o == v.restriction || o == v.rdfs_datatype || o == v.owl_class));
+                || (p == v.ty
+                    && [
+                        v.restriction,
+                        v.rdfs_datatype,
+                        v.owl_data_range,
+                        v.owl_class,
+                    ]
+                    .contains(&o));
             if nested_nodes.contains(&s) {
                 // An `owl:Annotation` node: read with its target, after the axioms.
                 continue;
@@ -1810,8 +1879,14 @@ impl<'a> Extractor<'a> {
         }
         for (i, &[s, p, o]) in self.triples.iter().enumerate() {
             if all.contains(&o) && !(p == v.annotated_source && nested_ids.contains(&s)) {
+                // Table 10 rules this out for `owl:Annotation` nodes only.
+                let kind = if nested_ids.contains(&o) {
+                    ExtractErrorKind::Malformed
+                } else {
+                    ExtractErrorKind::Unsupported
+                };
                 return Err(self.err(
-                    ExtractErrorKind::Malformed,
+                    kind,
                     "a reification node is referenced outside its annotations",
                     &[i],
                 ));
@@ -1826,6 +1901,22 @@ impl<'a> Extractor<'a> {
                     .copied()
                     .find(|&j| self.triples[j] == [sv, pv, ov])
             }) else {
+                // Table 6 can supply a declaration absent from the input.
+                // We only track reifications against original triples.
+                if pv == v.ty
+                    && ((ov == v.annotation_property
+                        && self.has_type(sv, v.ontology_property).is_some())
+                        || (ov == v.object_property
+                            && [v.inverse_functional, v.transitive, v.symmetric]
+                                .iter()
+                                .any(|&ty| self.has_type(sv, ty).is_some())))
+                {
+                    return Err(self.err(
+                        ExtractErrorKind::Unsupported,
+                        "a reification names an implicit declaration",
+                        &[ti, si, pi, oi],
+                    ));
+                }
                 return Err(self.err(
                     ExtractErrorKind::Malformed,
                     "an owl:Axiom reification names a triple that is not in the graph",
@@ -2087,6 +2178,8 @@ impl<'a> Extractor<'a> {
     fn deprecated(&mut self, s: Id, i: usize) {
         let p = self.v.owl_deprecated;
         if p == NO_ID {
+            // Still the main triple of an axiom, so a reification may annotate it.
+            self.mains.insert(i);
             self.consume(i);
             let source = self.src(&[i]);
             self.out.unrepresented.push(ExtractNote {

@@ -109,7 +109,7 @@ jobs:
           FAIL=0
           for f in "${DUMP_DIR}"/*.ttl.gz; do
             echo "  checking: ${f}"
-            if zcat "${f}" | grep -qP "CORE_API_KEY|Bearer\s+[A-Za-z0-9_\-]{32,}"; then
+            if zcat "${f}" | grep -P "CORE_API_KEY|Bearer\s+[A-Za-z0-9_\-]{32,}" >/dev/null; then
               echo "::error::Forbidden content found in ${f} — aborting push."
               FAIL=1
             fi

@@ -1,19 +1,13 @@
-// [OPUS-4.8] sq-dwdm — unit tests for the /surface/vector (Vector / ANN) walkthrough.
-// This surface is tier-e (no backend behind the static site) so it replays REAL captured
-// output from the sparq-vectors binary (the capture harness
-// crates/sparq-vectors/examples/capture_surface_vector.rs, built with `--features
-// vec-predicate`) over a tiny declared in-memory fixture, with the answer-EXACT backend.
-// These tests pin the captured data's SHAPE *and SERIALIZATION* so the page can never
-// silently drift into a fabrication — the exact failure mode the sibling http-server page
-// (sq-rnwc) was caught in (dropped datatypes, invented rows). In particular: every result
-// cell is the engine's verbatim oxrdf::Term::Display string; the vec:search cosine carries
-// its xsd:double datatype EXACTLY; the BGP-joined labels are PLAIN string literals (no
-// invented datatype); and the captured Bolt cosines are pinned. Run via `npm run test:unit`.
+// Pin the Vector demo and its fallback to the Rust fixture.
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
   BOLT,
+  LABEL_TTL,
+  VECTOR_DATA,
+  VECTORS,
   IS_EXACT_BACKEND,
   IS_SEMANTIC_EMBEDDER,
   RECALL_NOTES,
@@ -174,4 +168,11 @@ test("the recall notes are labelled approximate (< 1.0) and point at a test", ()
 
 test("vecQueryById returns undefined for an unknown id", () => {
   assert.equal(vecQueryById("does-not-exist"), undefined);
+});
+
+test("both vector samples, queries and fallback match the VectorDataset fixture", () => {
+  const file = new URL("../../crates/sparq-vectors-wasm/tests/fixtures/surface-vector.json", import.meta.url);
+  assert.deepEqual({
+    labels: LABEL_TTL, bolt: BOLT, data: VECTOR_DATA, vectors: VECTORS, queries: VEC_QUERIES,
+  }, JSON.parse(readFileSync(file, "utf8")));
 });

@@ -749,7 +749,7 @@ fn p384_uses_sha384_for_blank_node_labels_in_both_verifiers() {
     let config = ProofConfig::new("urn:key:test");
     let cfg = config.to_triples(ECDSA_RDFC_2019).unwrap();
     let sk = SigningKey::from_slice(&[37; 48]).unwrap();
-    let pk = sk.verifying_key().to_encoded_point(true);
+    let pk = sk.verifying_key().to_sec1_point(true);
     for (doc_nq, expected) in [
         ("_:c14n0 <urn:p> \"2\" .\n_:c14n1 <urn:p> \"0\" .\n", true),
         ("_:c14n0 <urn:p> \"0\" .\n_:c14n1 <urn:p> \"2\" .\n", false),
@@ -789,7 +789,7 @@ fn escaped_literals_determine_blank_labels_and_signature_bytes_on_both_curves() 
     let sig: p256::ecdsa::Signature = sk.sign(&data);
     check_ecdsa_vector(
         &credential,
-        sk.verifying_key().to_encoded_point(true).as_bytes(),
+        sk.verifying_key().to_sec1_point(true).as_bytes(),
         &data,
         &sig.to_bytes(),
         true,
@@ -800,7 +800,7 @@ fn escaped_literals_determine_blank_labels_and_signature_bytes_on_both_curves() 
     let sig: p384::ecdsa::Signature = sk.sign(&data);
     check_ecdsa_vector(
         &credential,
-        sk.verifying_key().to_encoded_point(true).as_bytes(),
+        sk.verifying_key().to_sec1_point(true).as_bytes(),
         &data,
         &sig.to_bytes(),
         true,

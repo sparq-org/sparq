@@ -280,7 +280,7 @@ pub fn query_over_with_budget(
             frame: item.frame,
             new_var: var(&item.out)?,
         };
-        result = if budget.canonical_answers {
+        result = if budget.wants_canonical_answers() {
             crate::window::apply_window_ordered::<true>(&result, &spec)?
         } else {
             apply_window(&result, &spec)?

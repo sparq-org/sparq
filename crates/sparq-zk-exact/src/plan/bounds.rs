@@ -1,15 +1,24 @@
 //! Public range analysis. Join alternatives by union, including through
 //! aliases and correlated expressions. Filters never narrow a private domain.
-//! Any expression outside the guaranteed representation fails admission.
+//! A conditional plan can discharge specific bounds in the relation instead.
+//! The refined domain is valid only downstream of that check.
 use super::*;
 use ark_bn254::Fr;
 use ark_ff::{BigInteger, PrimeField};
 use table::{SCALE, TEXT_BYTES};
+use Condition::{NoBlankKey, ShortIri, ShortText, TotalRange};
 
 type Domains = BTreeMap<Var, Domain>;
 const UNIT: u128 = SCALE as u128;
 const INPUT: u128 = (1 << 96) - 1;
-const OUTPUT: u128 = (1 << 125) - 1;
+pub(super) const OUTPUT_BITS: u32 = 125;
+const OUTPUT: u128 = (1 << OUTPUT_BITS) - 1;
+
+// Even before the total check, every signed summand has magnitude at
+// most 2^125. A sum over all physical rows, shifted by the output bias,
+// stays strictly inside the signed interval of the field.
+const _: () =
+    assert!(OUTPUT_BITS + (MAX_ROWS + 1).next_power_of_two().ilog2() + 1 < Fr::MODULUS_BIT_SIZE);
 
 // Possible integer values in unscaled units. Decimal magnitude and
 // precision remain independent, including for a decimal aggregate
@@ -300,12 +309,14 @@ fn merge(mut a: Domains, b: &Domains) -> Domains {
     }
     a
 }
-struct Analysis<'a>(
-    &'a [Term],
-    &'a Node,
-    u64,
-    std::cell::RefCell<&'a mut ResourceReport>,
-);
+struct Analysis<'a> {
+    params: &'a [Term],
+    root: &'a Node,
+    profile: u64,
+    report: std::cell::RefCell<&'a mut ResourceReport>,
+    conditional: bool,
+    subject_condition: bool,
+}
 // What the consumer of this node needs. A projection can hide a sort
 // operand without erasing its rank. A predicate can observe its input
 // even if the final result is just a count.
@@ -379,6 +390,8 @@ pub(super) fn check(
     program: &mut Program,
     report: &mut ResourceReport,
     folded: bool,
+    conditional: bool,
+    subject_condition: bool,
 ) -> Result<(Vec<bool>, Option<usize>)> {
     let need = if program.names.is_none() && !program.construct() {
         Need::Cardinality
@@ -387,13 +400,15 @@ pub(super) fn check(
     } else {
         Need::Rows
     };
-    let analysis = Analysis(
-        &program.params,
-        &program.root,
-        program.profile,
-        std::cell::RefCell::new(report),
-    );
-    let vars = if folded {
+    let analysis = Analysis {
+        params: &program.params,
+        root: &program.root,
+        profile: program.profile,
+        report: std::cell::RefCell::new(report),
+        conditional,
+        subject_condition,
+    };
+    let mut vars = if folded {
         Domains::new()
     } else {
         analysis.node(&program.root, &Domains::new(), need)?
@@ -409,7 +424,15 @@ pub(super) fn check(
             })
             .collect::<Result<Vec<_>>>()?;
         program.requires_selection |=
-            tail.check(&columns, program.limit, &mut analysis.3.borrow_mut())?;
+            tail.check(&columns, program.limit, &mut analysis.report.borrow_mut())?;
+    }
+    if program.public_order.is_some() && program.private && program.limit > 1 {
+        analysis.ground_columns(
+            &program.root,
+            &program.output,
+            &mut vars,
+            "order key may distinguish blank nodes",
+        )?;
     }
     let tie = if program.ordered || program.public_order.is_some() {
         let (source, key) = match &program.root.op {
@@ -436,6 +459,37 @@ pub(super) fn check(
     ))
 }
 impl Analysis<'_> {
+    fn need(&self, condition: Condition) {
+        let mut report = self.report.borrow_mut();
+        if let Err(i) = report.conditions.binary_search(&condition) {
+            report.conditions.insert(i, condition);
+        }
+    }
+
+    // Mark the input, so the check precedes the cut even when it discards
+    // every offending row. The same rule covers a sort of released terms.
+    fn ground_columns(
+        &self,
+        input: &Node,
+        projection: &[Var],
+        vars: &mut Domains,
+        reason: &str,
+    ) -> Result<()> {
+        let mut check = Vec::new();
+        for v in projection {
+            if let Some(d) = vars.get_mut(v).filter(|d| d.blank) {
+                self.guard(self.conditional, reason)?;
+                check.push(*v);
+                d.blank = false;
+            }
+        }
+        if !check.is_empty() {
+            self.need(NoBlankKey);
+            input.ground_columns.set(check).map_err(|_| NO)?;
+        }
+        Ok(())
+    }
+
     // Every ordered release and every observable cut needs a complete
     // rank on distinct output tuples. A cut cannot consult hidden rows
     // on the verifier. Only a full release can use a visible object.
@@ -454,17 +508,9 @@ impl Analysis<'_> {
                 // query in full. Its public sort also checks key identity.
                 return Ok(None);
             }
-            if public_sort {
-                self.guard(
-                    projection
-                        .iter()
-                        .all(|v| !vars.get(v).is_some_and(|d| d.blank)),
-                    "order key may distinguish blank nodes",
-                )?;
-                if p.projection.is_some() || p.text.is_some() {
-                    // A reversible image ordered by that image alone.
-                    return Ok(None);
-                }
+            if public_sort && (p.projection.is_some() || p.text.is_some()) {
+                // A reversible image ordered by that image alone.
+                return Ok(None);
             }
         }
         if input.inline_window() || scan.is_some_and(|k| k.refine || release.is_none()) {
@@ -497,7 +543,7 @@ impl Analysis<'_> {
 
     fn bound(&self, name: &str, actual: u128, limit: u128) -> Result<()> {
         if actual > limit {
-            self.3
+            self.report
                 .borrow_mut()
                 .first_failure
                 .get_or_insert_with(|| format!("{name} {actual} > {limit}"));
@@ -507,7 +553,7 @@ impl Analysis<'_> {
     }
     fn guard(&self, allowed: bool, reason: &str) -> Result<()> {
         if !allowed {
-            self.3
+            self.report
                 .borrow_mut()
                 .first_failure
                 .get_or_insert_with(|| reason.to_owned());
@@ -515,23 +561,50 @@ impl Analysis<'_> {
         }
         Ok(())
     }
-    fn order(&self, x: Domain) -> Result<()> {
+    fn order(&self, mut x: Domain) -> Result<Domain> {
         let len = if x.iri == usize::MAX {
             sparq_merkle_suite::columns::WIDE_IRI_BYTES
         } else {
             x.iri
         };
-        self.bound("private IRI order bytes", len as u128, 30)?;
-        self.short("private text order bytes", x)?;
-        self.guard(!x.duration, "private order key may contain a duration")
+        if len > 30 {
+            if !self.conditional {
+                self.bound("private IRI order bytes", len as u128, 30)?;
+            }
+            self.need(ShortIri);
+            x.iri = 30;
+        }
+        let x = self.short("private text order bytes", x)?;
+        self.guard(!x.duration, "private order key may contain a duration")?;
+        Ok(x)
     }
     fn average_divisor(&self, count: usize) -> Result<()> {
         self.bound("AVG divisor", count as u128, MAX_AVG_COUNT as u128)
     }
-    fn short(&self, operand: &str, x: Domain) -> Result<()> {
-        let bytes = if x.text == usize::MAX { 128 } else { x.text };
-        self.bound(operand, bytes as u128, TEXT_BYTES as u128)?;
-        self.guard(!x.opaque, "text operand may contain an opaque literal")
+    fn choice(&self, agg: &Aggregate, mut x: Domain) -> Result<Domain> {
+        if x.blank {
+            self.guard(
+                self.conditional,
+                "aggregate choice may contain a blank node",
+            )?;
+            self.need(NoBlankKey);
+            agg.condition.set(NoBlankKey).map_err(|_| NO)?;
+            x.blank = false;
+        }
+        Ok(x)
+    }
+    fn short(&self, operand: &str, mut x: Domain) -> Result<Domain> {
+        if x.text > TEXT_BYTES || x.opaque {
+            if !self.conditional {
+                let bytes = if x.text == usize::MAX { 128 } else { x.text };
+                self.bound(operand, bytes as u128, TEXT_BYTES as u128)?;
+                self.guard(!x.opaque, "text operand may contain an opaque literal")?;
+            }
+            self.need(ShortText);
+            x.text = x.text.min(TEXT_BYTES);
+            x.opaque = false;
+        }
+        Ok(x)
     }
     fn signed(&self, name: &str, x: Integers) -> Result<()> {
         self.bound(
@@ -556,7 +629,7 @@ impl Analysis<'_> {
         Ok(d)
     }
     fn input(&self) -> Domain {
-        if self.2 == sparq_merkle_suite::columns::SCHEMA {
+        if self.profile == sparq_merkle_suite::columns::SCHEMA {
             Domain::any()
         } else {
             Domain {
@@ -572,7 +645,7 @@ impl Analysis<'_> {
     fn atom(&self, a: &Atom, vars: &Domains) -> Result<Domain> {
         match a {
             Atom::Var(v) => Ok(vars.get(v).copied().unwrap_or_default()),
-            Atom::Param(i) => Domain::term(&self.0[*i]),
+            Atom::Param(i) => Domain::term(&self.params[*i]),
         }
     }
     fn compatible(&self, left: Domain, right: Domain) -> Result<()> {
@@ -592,7 +665,7 @@ impl Analysis<'_> {
             Test::Exists(n) => {
                 self.node(n, vars, Need::Cardinality)?;
             }
-            Test::Compare(c, a, b) => {
+            Test::Compare(c, a, b, check_opaque) => {
                 let (left, right) = (self.expr(a, vars)?, self.expr(b, vars)?);
                 if !matches!(c, Comparison::Same) {
                     self.compatible(left, right)?;
@@ -601,6 +674,9 @@ impl Analysis<'_> {
                     if left.string && right.string {
                         self.short("comparison left text bytes", left)?;
                         self.short("comparison right text bytes", right)?;
+                        if left.opaque || right.opaque {
+                            check_opaque.set(()).map_err(|_| NO)?;
+                        }
                     }
                     self.guard(
                         !left.duration || !right.duration,
@@ -623,7 +699,7 @@ impl Analysis<'_> {
     }
     fn expr(&self, e: &Expr, vars: &Domains) -> Result<Domain> {
         let d = self.domain(e, vars)?;
-        self.3.borrow_mut().expressions.push(Width {
+        self.report.borrow_mut().expressions.push(Width {
             encoding: WidthEncoding::Term,
             magnitude_scaled: d.magnitude,
             fractional_digits: d.scale,
@@ -695,7 +771,7 @@ impl Analysis<'_> {
                 .try_fold(Domain::default(), |d, a| Ok(d.union(eval(a)?))),
             Expr::Call(f, args) => {
                 use Function::*;
-                let ds = args.iter().map(eval).collect::<Result<Vec<_>>>()?;
+                let mut ds = args.iter().map(eval).collect::<Result<Vec<_>>>()?;
                 let x = ds[0];
                 match f {
                     IsIri | IsLiteral | IsNumeric | IsBlank => Ok(Domain::boolean()),
@@ -751,9 +827,14 @@ impl Analysis<'_> {
                         Ok(Domain::text(if x.tagged { TEXT_BYTES } else { 0 }, false))
                     }
                     _ => {
-                        for (i, d) in ds.iter().enumerate() {
-                            self.short(&format!("{f:?} argument {} bytes", i + 1), *d)?;
+                        for (i, d) in ds.iter_mut().enumerate() {
+                            // SUBSTR reads its indices as integers only.
+                            if i != 0 && *f == SubStr {
+                                require(d.text <= TEXT_BYTES && !d.opaque)?;
+                            }
+                            *d = self.short(&format!("{f:?} argument {} bytes", i + 1), *d)?;
                         }
+                        let x = ds[0];
                         let mut text = Domain {
                             tagged: x.tagged,
                             ..Domain::text(x.text, x.unicode)
@@ -779,8 +860,7 @@ impl Analysis<'_> {
                             Replace | SubStr | StrBefore | StrAfter => (),
                             _ => return Err(NO),
                         }
-                        self.short(&format!("{f:?} result bytes"), text)?;
-                        Ok(text)
+                        self.short(&format!("{f:?} result bytes"), text)
                     }
                 }
             }
@@ -800,13 +880,14 @@ impl Analysis<'_> {
         match &n.op {
             Op::Scan(page, atoms) => {
                 let name = match atoms[1] {
-                    Atom::Param(i) => match &self.0[i] {
+                    Atom::Param(i) => match &self.params[i] {
                         Term::NamedNode(i) => i.as_str(),
                         _ => return Err(NO),
                     },
                     _ => "",
                 };
-                let (mut subject, mut object) = if self.2 != sparq_merkle_suite::columns::SCHEMA {
+                let wide = self.profile != sparq_merkle_suite::columns::SCHEMA;
+                let (mut subject, mut object) = if wide {
                     (
                         Domain::iri(256),
                         if name == table::NAME {
@@ -834,13 +915,13 @@ impl Analysis<'_> {
                 if name == sparq_merkle_suite::columns::DATE {
                     object = Domain::typed();
                 }
-                if table::quantity(name, self.2) {
+                if table::quantity(name, self.profile) {
                     object = Domain::numeric((1 << 123) - 1, 18)?;
                 }
-                if table::account_iri(name, self.2) {
+                if table::account_iri(name, self.profile) {
                     object = Domain::iri(256);
                 }
-                (subject.blank, object.blank) = scan_blanks(name, self.2);
+                (subject.blank, object.blank) = scan_blanks(name, self.profile);
                 for (a, d) in atoms.iter().zip([subject, Domain::iri(usize::MAX), object]) {
                     if let Atom::Var(v) = a {
                         out.insert(*v, d);
@@ -883,19 +964,36 @@ impl Analysis<'_> {
                 out = child(a)?;
                 let vars = merge(out.clone(), outer);
                 for (e, _) in keys {
-                    let value = self.expr(e, &vars)?;
+                    let mut value = self.expr(e, &vars)?;
                     // The circuit encodes the blank family but no private
                     // lexical labels. Check even keys hidden by projection.
-                    self.guard(
-                        need != Need::Ordered || a.live <= 1 || !value.blank,
-                        "order key may distinguish blank nodes",
-                    )?;
-                    if a.subject_page(e)
-                        .is_some_and(|page| table::ordered_subject(page, self.2))
+                    if need == Need::Ordered && a.live > 1 && value.blank {
+                        self.guard(self.conditional, "order key may distinguish blank nodes")?;
+                        self.need(NoBlankKey);
+                        a.ground_order.get_or_init(|| ());
+                        value.blank = false;
+                    }
+                    // Nothing to declare for these keys, see `compile_once`.
+                    if !self.subject_condition
+                        && a.subject_page(e)
+                            .is_some_and(|page| table::ordered_subject(page, self.profile))
                     {
                         continue;
                     }
-                    self.order(value)?;
+                    let checked = self.order(value)?;
+                    if self.conditional {
+                        if let Expr::Term(Atom::Var(v)) = e {
+                            for (&column, d) in &mut out {
+                                if !a.same_order_operand(*v, column) {
+                                    continue;
+                                }
+                                d.blank &= checked.blank;
+                                d.text = d.text.min(checked.text);
+                                d.iri = d.iri.min(checked.iri);
+                                d.opaque = false;
+                            }
+                        }
+                    }
                 }
             }
             Op::Graph(atom, a) => {
@@ -937,12 +1035,12 @@ impl Analysis<'_> {
                 if need != Need::Cardinality
                     && end > start
                     && (*start != 0 || *end < a.bound)
-                    && !(std::ptr::eq(n, self.1) && end - start == 1)
+                    && !(std::ptr::eq(n, self.root) && end - start == 1)
                 {
-                    self.guard(
-                        n.projection
-                            .iter()
-                            .all(|v| !out.get(v).is_some_and(|d| d.blank)),
+                    self.ground_columns(
+                        a,
+                        &n.projection,
+                        &mut out,
                         "slice key may contain a blank node",
                     )?;
                 }
@@ -960,7 +1058,7 @@ impl Analysis<'_> {
                             ..
                         }
                     ) {
-                        if let Err(reason) = a.row_order(self.0, self.2) {
+                        if let Err(reason) = a.row_order(self.params, self.profile) {
                             self.guard(false, reason)?;
                         }
                     }
@@ -1050,23 +1148,36 @@ impl Analysis<'_> {
                                 "aggregate may consume a promoted binary64",
                             )?;
                             // An empty (or wholly unbound) group contributes
-                            // integer zero, even for decimal inputs. All
-                            // intermediate integer sums must fit as well.
+                            // integer zero, even for decimal inputs.
                             let range = x.integer.unwrap_or(Integers::ZERO).union(Integers::ZERO);
+                            let mut integers = Integers {
+                                lo: range.lo * count as i128,
+                                hi: range.hi * count as i128,
+                            };
+                            let mut magnitude = x.magnitude.saturating_mul(count as u128);
+                            if self.conditional && (magnitude > OUTPUT || integers.outside()) {
+                                self.need(TotalRange);
+                                agg.condition.set(TotalRange).map_err(|_| NO)?;
+                                integers = integers.signed().ok_or(NO)?;
+                                magnitude = magnitude.min(OUTPUT);
+                                if x.decimal.is_none() {
+                                    magnitude = magnitude.min(
+                                        integers.lo.unsigned_abs().max(integers.hi.unsigned_abs())
+                                            * UNIT,
+                                    );
+                                }
+                            }
                             let sum = self.result(
                                 &format!("{:?} sum ({} rows × {})", agg.name, count, x.magnitude),
-                                x.magnitude.saturating_mul(count as u128),
+                                magnitude,
                                 x.scale,
-                                Some(Integers {
-                                    lo: range.lo * count as i128,
-                                    hi: range.hi * count as i128,
-                                }),
+                                Some(integers),
                             )?;
                             if agg.name == F::Avg {
                                 self.average_divisor(count)?;
                                 self.result("AVG", x.magnitude, 18, Some(Integers::ZERO))?
                             } else {
-                                sum.with_decimal(x.decimal.is_some())
+                                sum.with_decimal(x.decimal_tier())
                             }
                         }
                         F::Min | F::Max => {
@@ -1074,12 +1185,10 @@ impl Analysis<'_> {
                                 x.promoted == 0,
                                 "aggregate may consume a promoted binary64",
                             )?;
-                            self.order(x)?;
-                            self.guard(!x.blank, "aggregate choice may contain a blank node")?;
-                            x
+                            self.choice(agg, self.order(x)?)?
                         }
                         F::Sample => {
-                            self.guard(!x.blank, "aggregate choice may contain a blank node")?;
+                            let x = self.choice(agg, x)?;
                             self.guard(
                                 single_choice() || agg.public_sample,
                                 "SAMPLE may distinguish private members",
@@ -1087,23 +1196,22 @@ impl Analysis<'_> {
                             x
                         }
                         F::GroupConcat { separator } => {
-                            self.short("GROUP_CONCAT input bytes", x)?;
+                            let x = self.short("GROUP_CONCAT input bytes", x)?;
                             self.guard(
                                 !x.typed && x.iri == 0,
                                 "GROUP_CONCAT requires string arguments",
                             )?;
                             let sep = separator.as_deref().unwrap_or(" ");
                             let size = count * x.text + count.saturating_sub(1) * sep.len();
-                            self.bound(
+                            let result = self.short(
                                 "GROUP_CONCAT result bytes",
-                                size as u128,
-                                TEXT_BYTES as u128,
+                                Domain::text(size, x.unicode || !sep.is_ascii()),
                             )?;
                             self.guard(
                                 single_choice() || a.inline_order(),
                                 "GROUP_CONCAT input order is not determined",
                             )?;
-                            Domain::text(size, x.unicode || !sep.is_ascii())
+                            result
                         }
                         _ => return Err(NO),
                     };
@@ -1127,12 +1235,14 @@ fn divisor_at_the_remainder_boundary() {
         &mut report,
     )
     .unwrap();
-    let analysis = Analysis(
-        &program.params,
-        &program.root,
-        program.profile,
-        std::cell::RefCell::new(&mut report),
-    );
+    let analysis = Analysis {
+        params: &program.params,
+        root: &program.root,
+        profile: program.profile,
+        report: std::cell::RefCell::new(&mut report),
+        conditional: false,
+        subject_condition: false,
+    };
     assert!(analysis.average_divisor(8192).is_ok());
     assert!(analysis.average_divisor(8193).is_err());
     assert_eq!(
@@ -1152,12 +1262,14 @@ fn a_missing_domain_cannot_establish_tie_order() {
         &mut report,
     )
     .unwrap();
-    let analysis = Analysis(
-        &program.params,
-        &program.root,
-        program.profile,
-        std::cell::RefCell::new(&mut report),
-    );
+    let analysis = Analysis {
+        params: &program.params,
+        root: &program.root,
+        profile: program.profile,
+        report: std::cell::RefCell::new(&mut report),
+        conditional: false,
+        subject_condition: false,
+    };
     assert!(!program.output.is_empty());
     assert!(analysis
         .complete_order(&program.root, &Domains::new(), None, None, &program.output)

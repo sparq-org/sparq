@@ -26,10 +26,15 @@ def _run_with_stub_cargo(body: str) -> subprocess.CompletedProcess:
 
 class WasmDepsGuardLoud(unittest.TestCase):
     def test_cargo_tree_failure_is_reported(self):
-        r = _run_with_stub_cargo('echo "error: failed to load manifest" >&2\nexit 101\n')
+        r = _run_with_stub_cargo(
+            'echo "error: failed to load manifest" >&2\n'
+            'awk \'BEGIN { for (i = 0; i < 32768; ++i) print "more detail" }\' >&2\n'
+            'exit 101\n'
+        )
         self.assertEqual(r.returncode, 1)
         self.assertIn("::error::cargo tree failed for sparq-wasm", r.stdout)
         self.assertIn("failed to load manifest", r.stdout)
+        self.assertEqual(r.stdout.splitlines().count("  cargo tree: more detail"), 19)
 
     def test_clean_graph_passes(self):
         r = _run_with_stub_cargo('echo "sparq-wasm v0.1.0"\necho "└── serde v1.0.0"\n')
@@ -40,6 +45,18 @@ class WasmDepsGuardLoud(unittest.TestCase):
         r = _run_with_stub_cargo('echo "sparq-wasm v0.1.0"\necho "└── rayon v1.10.0"\n')
         self.assertEqual(r.returncode, 1)
         self.assertIn("::error::forbidden crate 'rayon'", r.stdout)
+
+    def test_long_tree_rejects_a_match_and_finishes_the_report(self):
+        # Both the first match and the diagnostic limit come before the end of the tree.
+        r = _run_with_stub_cargo(
+            'if [ "$3" = sparq-wasm ]; then\n'
+            '  awk \'BEGIN { for (i = 0; i < 32768; ++i) print "    rayon v1" }\'\n'
+            'fi\n'
+        )
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("::error::forbidden crate 'rayon' is in the sparq-wasm ", r.stdout)
+        self.assertEqual(r.stdout.splitlines().count("    rayon v1"), 3)
+        self.assertIn("wasm-deps-guard: FAILED", r.stdout)
 
 
 if __name__ == "__main__":

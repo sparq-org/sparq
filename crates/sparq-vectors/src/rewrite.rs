@@ -47,7 +47,7 @@
 //! joins those nodes to triples through the store's ordinary permutation
 //! indexes; the rewritten algebra runs through sparq-engine's prepared-query
 //! seam ([`PreparedQuery`]`: From<spargebra::Query>`), so the engine — planner,
-//! executor, wasm bundle — is completely unaware of vector search.
+//! executor, lean wasm bundle — is completely unaware of vector search.
 //!
 //! The argument lists `( … )` are ordinary SPARQL RDF collections — spargebra
 //! lowers them to `rdf:first`/`rdf:rest` blank-node chains in the same BGP, and

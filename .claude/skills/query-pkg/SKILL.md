@@ -1,6 +1,6 @@
 ---
 name: query-pkg
-description: Answer a "what does the repo say about X, where was Y decided, what is the status or provenance of Z, which sources are still unexplored, what depends on bead W" question by running a SPARQL query over the ingested Project-Knowledge-Graph (PKG) instead of reading whole documents. Use when an agent working on sparq needs a sourced, answer-sized fact from AGENTS.md, the skills, or the bd backlog and would otherwise Read or Grep a large doc. The mechanism is introspect then ground then ask via the pkg-query helper in crates/sparq-kb. DEFAULT path is to DELEGATE the round-trip to a model:haiku sub-agent as a natural-language tool call (measured cheaper at equal quality, sq-zbyo7; see bench/pkg-dogfood/RESULTS.md); plain in-context pkg-query is the fallback.
+description: Answer a "what does the repo say about X, where was Y decided, what is the status or provenance of Z, which sources are still unexplored, what depends on bead W, which crates depend on X, which research record cites paper Y, which skill covers Z, what is the conformance floor of suite S" question by running a SPARQL query over the ingested Project-Knowledge-Graph (PKG) instead of reading whole documents. Use when an agent working on sparq needs a sourced, answer-sized fact from AGENTS.md, the skills, the research records, the crate manifests, the conformance floors or the bd backlog and would otherwise Read or Grep a large doc. The mechanism is introspect then ground then ask via the pkg-query helper in crates/sparq-kb. DEFAULT path is to DELEGATE the round-trip to a model:haiku sub-agent as a natural-language tool call (measured cheaper at equal quality, sq-zbyo7; see bench/pkg-dogfood/RESULTS.md); plain in-context pkg-query is the fallback.
 ---
 
 # Query the PKG — introspect → ground → ask
@@ -12,7 +12,9 @@ questions). 🤖 SPARQ agent — dogfooding sparq as a project knowledge graph.
 The PKG is sparq's own knowledge stored as RDF triples: `pkg:Finding`s (sourced,
 confidence-tagged discoveries from AGENTS.md), `pkg:Source`s (skills / docs with an
 explored-status), `pkg:Technique`s (the surfaces), and `pkg:Task`s (the bd backlog
-projected to RDF with `pkg:dependsOn` edges). Instead of `Read`-ing a whole document to
+projected to RDF with `pkg:dependsOn` edges). A second part, built on demand, describes the
+current tree: every skill, research record, `pkg:Crate`, `pkg:CrateFeature` and
+`pkg:ConformanceSuite`. Instead of `Read`-ing a whole document to
 find one fact, run a SPARQL query and read the **answer-sized** result. The answer is
 computed by sparq's own engine over the ingested graph — within the store the agent
 cannot fabricate a fact the data does not contain (the engine bounds the result set), and
@@ -23,12 +25,23 @@ an empty result is the honest "I don't know / none outstanding" answer.
 > ≈ 30× cheaper in $ than read-docs at equal quality on PKG-answerable tasks); the full
 > table, method, and honest caveats live in `bench/pkg-dogfood/RESULTS.md` (the sanctioned
 > measurement record) — this file only points at the headline. The win is scoped to
-> **PKG-answerable** questions by construction. The PKG is a Phase-1 *head slice* (the
-> AGENTS.md finding set + a mechanical bd→Task projection + the heaviest skills'
-> front-matter + the trust-graph admission-program provenance tier of `sq-7utko` —
-> sourced, caveat-carrying findings from `research/trust-graph-authorisation-2026-07.md`,
-> e.g. "unlinkability is NOT a v1 guarantee, gated on `sq-qhy4`"), not the whole corpus —
-> a miss means "not in the head slice yet", so fall back to Read/Grep.
+> **PKG-answerable** questions by construction. The PKG holds the findings of AGENTS.md and
+> of the trust-graph programme (`sq-7utko`, each with its caveat, e.g. "unlinkability is NOT
+> a v1 guarantee, gated on `sq-qhy4`"), the bd backlog, and the structured facts of the
+> current tree. It does not hold what the documents say in prose, so on a miss fall back to
+> Read/Grep.
+
+## Build the graph of the current tree first
+
+```bash
+python3 crates/sparq-kb/ingest/ingest_pkg.py --tree    # Python 3.11 or later, takes seconds
+```
+
+It writes `target/sparq-kb/tree.ttl`, which is not committed. `pkg-query` loads it by itself.
+Do this once per checkout, and again when `pkg-query` says that the graph is out of date (it
+compares a checksum of every input). A question that needs the graph stops with the command
+above when there is none, because "0 rows" would be wrong. What the readers could not parse,
+and references that point nowhere, are in `target/sparq-kb/tree.ttl.report.tsv`.
 
 ## The helper
 
@@ -40,12 +53,12 @@ cargo run -p sparq-kb --features query --bin pkg-query -- <args>
 ```
 
 It loads `pkg.ttl` (the ontology) + `pkg-instances.ttl` (the ingested data) +
-`trust-graph-findings.ttl` (the `sq-7utko` provenance tier) into a sparq
+`trust-graph-findings.ttl` (the `sq-7utko` provenance tier) + the graph of the current tree
+(`--tree <path>` for another file, `--no-tree` to leave it out) into a sparq
 store, runs a **named canned query** or a **raw SPARQL string**, prints the executed
 SPARQL (always — for verification) and the result rows. Add `--features close` and
-`--close owl-rl` to materialise the RDFS/OWL-RL closure first (entails the `pkg:dependsOn
-owl:inverseOf pkg:blockedBy` pair and `pkg:couldBeMergedWith` symmetry — the design's
-"always close first" step).
+`--close owl-rl` to materialise the RDFS/OWL-RL closure first (entails the superclasses and the
+`pkg:couldBeMergedWith` symmetry — the design's "always close first" step).
 
 `--extra-graph <path>` (repeatable) loads extra Turtle file(s) alongside the PKG before
 querying — their triples become visible to the query and participate in `--close owl-rl`.
@@ -75,9 +88,9 @@ though its raw-token count is similar.)
 > Use the `query-pkg` skill. Answer this question over the PKG by `introspect → ground →
 > ask` via `pkg-query`. Question: «…». Return (1) a concise NL answer, (2) the **exact
 > executed SPARQL**, and (3) the **provenance + confidence** of each fact (the
-> `dcterms:source` section anchor and `pkg:confidence` each row carries). If the query
-> returns 0 rows, say so — an empty result is the honest "not in the head slice / none
-> outstanding" answer; do not invent rows.
+> `dcterms:source` section anchor and `pkg:confidence` each row carries). Pass on
+> any warning that `pkg-query` prints. If the query returns 0 rows, say so — an empty result
+> is the honest "not in the graph / none outstanding" answer; do not invent rows.
 
 **The verification echo (the guardrail).** Because the sub-agent returns the executed
 SPARQL + resolved IRIs + the per-row provenance/confidence, the caller can **verify**
@@ -85,10 +98,10 @@ the answer was computed from a real query over the data, not guessed — the sou
 echo. If the returned SPARQL does not match the question, re-ask or fall back; never
 accept a bare NL answer with no query behind it.
 
-**Abstain → fall back (the safe-default rule).** The PKG is a Phase-1 head
-slice, so it cannot answer every question — and the safe behaviour is to **abstain, not
+**Abstain → fall back (the safe-default rule).** The PKG cannot answer every question — and
+the safe behaviour is to **abstain, not
 guess**. An empty / 0-row result (or an explicit `NOT_IN_PKG` from the sub-agent) is the
-honest "not in the head slice / none outstanding" answer; the sub-agent brief above
+honest "not in the graph / none outstanding" answer; the sub-agent brief above
 already forbids inventing rows. **On an abstain, fall back to `Read`/`Grep` on the actual
 docs/code for that question** — the measured win in `bench/pkg-dogfood/RESULTS.md` is
 scoped to PKG-answerable questions *by construction*, so a miss is expected and is not a
@@ -119,15 +132,6 @@ query lists every `pkg:` class actually instantiated, with a count:
 cargo run -p sparq-kb --features query --bin pkg-query -- --query schema-classes
 ```
 
-```text
-class  |  instances
-Task  |  1255
-Finding  |  11
-Source  |  6
-Document  |  6
-Technique  |  5
-```
-
 `--query schema-properties` lists the predicates in use (label, type, title, identifier,
 priority, status, issueType, isPartOf, **dependsOn**, subject, source, …). List every
 canned query with:
@@ -154,8 +158,17 @@ an argument via `--arg`.
 | "What is blocked by bead W (downstream impact)?" | `task-blocks` | a bd id |
 | "Which sources should I read next (priority order)?" | `high-followup-priority` | — |
 | "How many beads are ready (§4.1 dependency frontier)?" | `ready-frontier` | — |
+| "Which crates depend on X, and how?" | `crate-dependents` | a crate name |
+| "Which research records cite paper Y?" | `records-citing` | `arXiv:…`, `ePrint:…` or `doi:…` |
+| "Which skill covers feature Z?" | `skills-covering` | a word or phrase |
+| "What is the conformance floor of S?" | `conformance-floors` | part of its title or family (default: all) |
 
-The topic IRIs in the current head slice are
+The last four need the graph of the current tree. `skills-covering` compares text, so try
+another word before you conclude that no skill covers it. `records-citing` knows a paper only
+by an identifier that the record gives. Do not add up floors: `basis` says what each one counts,
+and a suite with `extension` true says nothing about a standard.
+
+The topic IRIs of the AGENTS.md findings are
 `https://sparq.dev/ns/pkg/kb#topic-merge-discipline`,
 `…#topic-subagent-rules`, and `…#topic-zk-discipline`.
 
@@ -209,10 +222,10 @@ source  |  title  |  status  |  prio
 0 row(s).
 ```
 
-Over the Phase-1 ingest every source is `pkg:Explored`, so the targeted-follow-up list is
-**empty** — the honest "none outstanding" answer, computed by the engine rather than
-guessed. (As `Unexplored`/`Exploring` sources are ingested in later phases they appear
-here automatically.)
+Every source in the graph is a document of this repository, and `pkg:Explored`, so the
+targeted-follow-up list is **empty** — the honest "none outstanding" answer, computed by the
+engine rather than guessed. (A cited paper is not a `pkg:Source`: nothing records whether
+somebody read it.)
 
 ### Example C — "What is blocked by bead sq-8thu?" (a task-blocks GROUND query)
 
@@ -233,14 +246,10 @@ sq-13rg  |  Closed  |  ZK: bb.js in-browser UltraHonk proving wiring (WZK)
 22 row(s).
 ```
 
-The inverse direction (`?b pkg:blockedBy sq-8thu`) is never asserted in the data; under
-OWL-RL closure it is entailed, so this is equivalent — verify with:
-
-```bash
-cargo run -p sparq-kb --features close --bin pkg-query -- --close owl-rl \
-  --sparql 'PREFIX pkg: <https://sparq.dev/ns/pkg#> PREFIX dcterms: <http://purl.org/dc/terms/>
-            SELECT (COUNT(*) AS ?n) WHERE { ?b dcterms:identifier "sq-8thu" . ?b pkg:blockedBy ?d }'
-```
+The ingest writes the inverse, `pkg:blockedBy`, as well, so no closure is needed to ask in that
+direction. Its **subject is the blocker** and its object the task that waits, so
+`kb:task-sq-8thu pkg:blockedBy ?waiting` gives the rows above. For what a task waits on, use
+`pkg:dependsOn`.
 
 ## The natural-language tool (agent flavor) — `sq-ve5dy`
 
@@ -260,20 +269,22 @@ cargo run -q -p sparq-kb --features query --bin pkg-query -- --query schema-clas
 
 ```json
 {
-  "answer": "5 row(s). Columns: class, instances.\n- Task | 1255\n- Finding | 11 …",
+  "answer": "8 row(s). Columns: class, instances.\n- Task | …",
   "executed_sparql": "PREFIX pkg: <https://sparq.dev/ns/pkg#> SELECT ?class …",
   "resolved_iris": ["http://www.w3.org/1999/02/22-rdf-syntax-ns#type"],
   "ungrounded_iris": [],
   "hints": [],
-  "row_count": 5,
-  "confidence": "canned"
+  "row_count": 8,
+  "confidence": "canned",
+  "warnings": []
 }
 ```
 
 `confidence` is a **query-grounding** signal (NOT an answer-correctness claim): `canned` =
 a curated template; `grounded` = a raw query whose every term exists in the data;
 `ungrounded` = a raw query that used a term the data lacks (so it matched nothing — the
-`hints` give same-namespace repair candidates; re-ground and re-run before trusting it). The
+`hints` give same-namespace repair candidates; re-ground and re-run before trusting it).
+`warnings` says when the graph of the current tree is absent or out of date. The
 deterministic `answer` is the engine's computed rows; the cheap model rephrases it. The
 **PRODUCT flavor** (sparq calling a configurable cheap-model endpoint as a real GenAI
 integration) needs sparq's own API key (an external-credential dependency) and is a
@@ -352,8 +363,8 @@ Run: `cargo test -p sparq-kb --features literature,literature-live --test core_c
 
 ## When NOT to use this
 
-- The fact is **not in the head slice** (PKG is a Phase-1 subset) → an empty/partial
-  result means fall back to `Read`/`Grep`. An empty result is honest, not a failure.
+- The fact is **prose, not structure** (what a design record argues, how code works) → an
+  empty/partial result means fall back to `Read`/`Grep`. An empty result is honest, not a failure.
 - The document is **small** and you would read it once → loading it directly is fewer
   tokens and fewer round-trips (the design's §1.1 honest boundary).
 - For the **live** ready-frontier (git/gh/nproc-aware) use `scripts/push-frontier.sh`;
@@ -371,6 +382,9 @@ Run: `cargo test -p sparq-kb --features literature,literature-live --test core_c
   (`run_canned` / `run_raw` → `NlToolResult`).
 - Agent-flavor sub-agent (`model: haiku`): `.claude/agents/sparq-pkg-nl.md`.
 - Loader + optional closure: `crates/sparq-kb/src/lib.rs` (`query` / `query::close` modules).
+- Graph of the current tree: readers `crates/sparq-kb/ingest/tree_readers.py`, freshness check
+  `crates/sparq-kb/src/query/tree.rs`, tests `crates/sparq-kb/tests/tree_graph.rs` +
+  `scripts/tests/test_ingest_pkg.py`.
 - Rot-guard tests: `crates/sparq-kb/tests/query_canned.rs` and
   `crates/sparq-kb/tests/nl_tool.rs`
   (`cargo test -p sparq-kb --features query`; add `--features close` for the closure test).

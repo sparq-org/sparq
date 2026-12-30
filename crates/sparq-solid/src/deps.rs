@@ -897,7 +897,7 @@ mod tests {
                 ));
             }
             let name = Term::NamedNode(NamedNode::new_unchecked(doc.as_str()));
-            let stored = |g: &Graph| g.named_graph(&name).is_some();
+            let stored = |g: &Graph| g.named_graph_index(&name).is_some();
             let held = stored(&graph);
             for variant in &variants {
                 let after = slices(variant, system);

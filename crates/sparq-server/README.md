@@ -34,12 +34,12 @@ curl -G http://127.0.0.1:3030/sparql --data-urlencode 'query=SELECT * WHERE { ?s
   read and `PUT`/`POST`/`DELETE`/`PATCH` write (indirect `?graph=`/`?default` or direct request-URI).
   A `PATCH` applies an **atomic, graph-scoped in-place modify**: an always-on
   `application/sparql-update` body (executed atomically through the same writer, with its WHERE
-  dataset scoped to the addressed graph), and — behind the OPT-IN `n3-patch` feature + `--n3-patch`
-  flag — a Solid-style `text/n3` **N3-Patch** (`solid:InsertDeletePatch`).
+  dataset scoped to the addressed graph), and — behind the OPT-IN `n3-patch` feature + `--n3-patch` flag —
+  a `text/n3` [Solid N3 Patch](https://solidproject.org/TR/protocol#n3-patch): one `solid:where` solution and every delete present, else `409`.
 - **Content negotiation** — q-value aware; SELECT/ASK in JSON/XML/CSV/TSV, CONSTRUCT/DESCRIBE and
   GSP read in N-Triples / prefix-Turtle / RDF-XML / **JSON-LD** (`application/ld+json` — the
-  `jsonld` feature, **default-on**: both emit and accept — see "Default-on JSON-LD"); TTFB-streamed
-  SELECT-JSON bodies, with small joins answered inline when each step fits the row and byte limits. If a step exceeds a limit, the engine decides the request. An unsatisfiable `Accept` gets **406**. An absent header or `*/*`
+  `jsonld` feature accepts and emits it by default). Small joins can run inline within row and byte limits. JSON results can stream during the final hash, merge or index probe join.
+  Single-chunk responses retain `Content-Length`. An unsatisfiable `Accept` gets **406**. An absent header or `*/*`
   keeps the default. Plus **EXPLAIN / EXPLAIN ANALYZE**, Prometheus **`/metrics`**, **WebSocket + SSE**, and a **`Sparq-Generation`** header + **`?generation=N`** snapshot pin (default build, bounded to the ring's concurrency-retention window; aged-out → `410`). `--slow-query-ms N` (off by default) keeps the slowest queries and updates with their plans at the write-gated `GET /admin/slow-queries`; text is redacted unless `--log-full-requests`.
 - **Durable persistence** — `--persist <DIR>` makes the on-disk index the source of truth (off by
   default, in-memory). See "Durable persistence".
@@ -98,7 +98,7 @@ window, while concurrent load still batches — same FIFO/atomicity/durability, 
 `--persist <DIR>` makes the on-disk index the durable source of truth (QLever's `--persist-updates`):
 every update is WAL-fsync'd **before the `204` ack** (restart replays the WAL, no rebuild); a rejected update is never persisted, a durable-write failure refuses with a **retryable `503`** (fail-closed), and WAL compaction (`POST /admin/compact` / `sparq-cli compact`) purges deleted bytes for erasure-completeness but **cannot** reach off-box copies (snapshots/backups) — see the SKILL.
 
-**Restore into a live durable store** (`backup` feature): a `POST /admin/restore?persist=true` (or `--restore FILE --restore-persist` on start) REPLACES the durable store's contents with a backup artifact, written through to `DIR` so it survives a restart. The swap runs on the single writer thread, crash-safely (a two-rename directory swap healed deterministically on the next open), and is **fail-closed**: a corrupt artifact is rejected with the live store untouched. Without `?persist=true`, a `--persist` server refuses the restore (`409`) — an in-memory-only restore would be silently lost on restart.
+**Restore into a live durable store** (`backup` feature): a `POST /admin/restore?persist=true` (or `--restore FILE --restore-persist` on start) REPLACES the durable store's contents with a backup artifact, written through to `DIR` so it survives a restart. The swap runs on the single writer thread, crash-safely (a two-rename directory swap healed deterministically on the next open), and is **fail-closed**: a corrupt artifact is rejected with the live store untouched. If the swap succeeds but a restored named graph cannot be opened, the restore is a `503`: `DIR` holds the restored data, reads keep the data from before it, and writes are refused until a restore succeeds or a restart. Without `?persist=true`, a `--persist` server refuses the restore (`409`) — an in-memory-only restore would be silently lost on restart.
 
 ## 📚 Learn more
 

@@ -383,8 +383,10 @@ fn assert_equals_fresh(store: &PodStore, acp: bool, what: &str) {
     }
     .expect("materializes from scratch");
     let mut view = triples(&fresh, AUTH_GRAPH);
-    // The bridged grants are mirrored in their own graph, and replayed over the static view.
-    view.extend(triples(&store.graph, AUTH_BRIDGED_GRAPH));
+    // The bridged grants are mirrored in their own graph, next to records of the rules they
+    // came from, and replayed over the static view.
+    let bridged = triples(&store.graph, AUTH_BRIDGED_GRAPH).into_iter();
+    view.extend(bridged.filter(|t| !t.contains("<urn:sparq:odrl-origin?")));
     let installed = triples(&store.graph, AUTH_GRAPH);
     let (missing, extra): (Vec<_>, Vec<_>) = (
         view.difference(&installed).collect(),
@@ -575,9 +577,9 @@ fn node(iri: &str) -> Term {
 
 /// Run the sequences of `seeds`, and check that they rebuilt both ways, by every reason in
 /// `reasons`.
-fn sequences(acp: bool, seeds: std::ops::Range<u64>, steps: usize, reasons: &[&str]) {
+fn sequences(acp: bool, seeds: &[u64], steps: usize, reasons: &[&str]) {
     let mut ran: BTreeMap<String, usize> = BTreeMap::new();
-    for seed in seeds {
+    for &seed in seeds {
         let mut rng = Rng::new(seed);
         let mut run = Run::new(&mut rng, acp);
         for _ in 0..steps {
@@ -599,13 +601,17 @@ fn sequences(acp: bool, seeds: std::ops::Range<u64>, steps: usize, reasons: &[&s
 #[test]
 fn every_wac_write_leaves_what_a_fresh_materialization_gives() {
     let reasons = ["SharedDocument", "OpaqueOrigin", "RejectionMarks"];
-    sequences(false, 0..4, 60, &reasons);
+    sequences(false, &[0, 1, 2, 3], 60, &reasons);
 }
 
+/// Without `SPARQ_FULL_DIFFERENTIALS`, which the suites after a merge set, half of the sequences
+/// run. They meet the same reasons.
 #[test]
 fn every_acp_write_leaves_what_a_fresh_materialization_gives() {
     let reasons = ["SharedDocument", "OpaqueOrigin", "SharedMatcher"];
-    sequences(true, 0..4, 60, &reasons);
+    let full = std::env::var_os("SPARQ_FULL_DIFFERENTIALS").is_some_and(|v| !v.is_empty());
+    let seeds: &[u64] = if full { &[0, 1, 2, 3] } else { &[0, 2] };
+    sequences(true, seeds, 60, &reasons);
 }
 
 /// `pods` pods of one document, each granting an agent of its own through a root document,

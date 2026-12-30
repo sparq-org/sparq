@@ -524,6 +524,8 @@ jobs:
           src="$GITHUB_WORKSPACE/bench/dashboard"
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
+          # The comparison data is one file per suite in competitors.d/. The page reads one file.
+          python3 "$GITHUB_WORKSPACE/scripts/lib/bench_registry.py" competitors > "$src/competitors.json"
           git -C "$tmp" init -q
           git -C "$tmp" remote add origin \
             "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
@@ -539,8 +541,7 @@ jobs:
             # CDN dep is dropped — seed it (in its subdir) so the published Pages dashboard
             # doesn't 404. The path has a dirname, so mkdir -p before copying.
             # competitors.json (sq-kehk) is FETCHED by dashboard.js boot() (sq-rltn / #200)
-            # as the single competitor-data sink — copy it alongside metric-labels.json so the live
-            # fetch resolves instead of 404ing into the empty embedded COMPETITORS_DATA mirror.
+            # as the single source of competitor data. It is written above and never committed.
             for f in index.html dashboard.js dashboard.css metric-labels.json competitors.json vendor/Chart.min.js; do
               if [ ! -f "$tmp/dev/bench/$f" ] || ! cmp -s "$src/$f" "$tmp/dev/bench/$f"; then
                 mkdir -p "$(dirname "$tmp/dev/bench/$f")"

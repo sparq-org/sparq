@@ -67,6 +67,8 @@ assert!(answer.gaps.is_empty());            // nothing is known to be missing
 - **Query.** The sparq engine runs over the local dataset and never waits for a broker. Each
   answer names its epoch and frontier. `query` and `update` refuse `SERVICE` and `LOAD`, however the
   engine was built. Entry points that you call on `Client::graph` do not refuse `SERVICE`.
+- **Without blocking.** While `Client::sync_async` waits for an `AsyncTransport`, the client
+  answers queries and takes edits. It publishes nothing that a slow `Store` did not write yet.
 - **Edit.** A SPARQL Update is evaluated once, here, and becomes the quads it deletes and
   inserts. It is stored before it counts, and it counts before it is published.
 - **Epochs.** `begin_epoch` removes and admits members. `lost_writes` lists the latest attempt
@@ -105,10 +107,8 @@ assert!(answer.gaps.is_empty());            // nothing is known to be missing
   reading what is already here.
 - `sync` pins the topic it writes to. If somebody else opened the topic first, the broker
   refuses the grant, which `SyncReport::refused` reports.
-- It compiles for `wasm32-unknown-unknown` with the feature `browser`, which picks the
-  browser's random numbers and clock. There are no JavaScript bindings: `Store` and
-  `BrokerTransport` block, while WebSocket and IndexedDB do not, so a page would have to run
-  the client in a worker and wait on shared memory.
+- It compiles for `wasm32-unknown-unknown` with the feature `browser` (random numbers and
+  clock), but has no transport or store for a browser and no JavaScript bindings.
 
 ## 📚 Learn more
 

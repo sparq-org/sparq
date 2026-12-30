@@ -1,3 +1,5 @@
+#![cfg(feature = "canonical-answers")]
+
 use oxrdf::vocab::{rdf, xsd};
 use oxrdf::{BaseDirection, BlankNode, Literal, NamedNode, NamedNodeRef, Term, Triple};
 use sparq_engine::canonical::{row_order, term_order, value_order};

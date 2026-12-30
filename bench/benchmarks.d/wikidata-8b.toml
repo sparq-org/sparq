@@ -1,0 +1,12 @@
+[[benchmark]]
+id          = "wikidata-8b"
+name        = "Wikidata full-truthy (~8-9.4B) low-resource external build"
+category    = "ingest"
+measures    = "external-memory build wall (8-17h), peak RSS, peak swap, on-disk index bytes, validation COUNT queries; the 'Wikidata on a 16GB box' claim"
+invoke      = "cd bench/wikidata-8b/scripts && ./launch.sh (dry-run) ; EXECUTE=1 ./launch.sh && EXECUTE=1 ./run.sh && EXECUTE=1 ./collect.sh && EXECUTE=1 ./terminate.sh   # core build: SPARQ_DICT_SPILL=1 ... sparq-cli build ~/data/truthy.nt.zst ntriples ~/idx 32"
+source      = "bench/wikidata-8b/{RUNBOOK.md,STATUS.md}, scripts/ (config/launch/run/collect/terminate/remote-8b/mem-sampler)"
+dataset     = "Wikidata latest-truthy.nt.gz (~70.65GB, ~8-9.4B triples); external EC2 r8g.large + 2200GB gp3; gitignored"
+quiet_box_sensitive = true
+pinning     = "SPARQ_SHA pinned in config.sh (post dict-spill merge); dump rolls weekly so re-verify Content-Length; record exact line count = triple count"
+records_to  = "bench/wikidata-8b/results/ + STATUS.md; research/wikidata-lowresource-stage{1,2}.md"
+status      = "external-cost"  # HARD GATE: blocked on dict-spill merge to main + budget; ~$5-17 instance cost. See RUNBOOK §0.

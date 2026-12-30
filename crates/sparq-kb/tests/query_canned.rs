@@ -10,10 +10,12 @@
 //!  `cargo test -p sparq-kb --features close --test query_canned -- --nocapture`).
 #![cfg(feature = "query")]
 
+use std::collections::BTreeSet;
+
 use oxrdf::Term;
 use sparq_engine::QueryResult;
 use sparq_kb::query::canned::{self, CannedQuery};
-use sparq_kb::query::{ask_pkg, load_pkg, load_pkg_with_extra};
+use sparq_kb::query::{ask_pkg, load_pkg};
 
 /// Render + run a canned query (with an optional argument) over the loaded PKG.
 fn run(q: &CannedQuery, arg: Option<&str>) -> QueryResult {
@@ -74,6 +76,10 @@ fn registry_is_complete_and_named() {
         "task-blocks",
         "high-followup-priority",
         "ready-frontier",
+        "crate-dependents",
+        "records-citing",
+        "skills-covering",
+        "conformance-floors",
     ] {
         assert!(
             canned::by_name(name).is_some(),
@@ -204,64 +210,30 @@ fn ground_finding_provenance_is_sourced_and_confident() {
     }
 }
 
-/// The DQV-modelled quality axis (sq-2489d.3) answers AT LEAST what the `pkg:confidence`
-/// shorthand answers. Over a small DQV-bearing fixture (a Finding with both the
-/// `pkg:confidence` shorthand AND a reified `dqv:QualityMeasurement`), the
-/// `finding-quality-dqv` query surfaces the measurement and its `dqv:value` MATCHES the
-/// shorthand — proving the two never contradict and the modelled axis is queryable.
-/// The fixture is loaded via the `load_pkg_with_extra` seam so the canned query runs the
-/// REAL engine path over real DQV triples, not a mock.
+/// The DQV-modelled quality axis (sq-2489d.3) answers on the real data (issue #3232): one row
+/// for each `pkg:confidence` of a Finding or a Source, with the same value and the metric of
+/// that class.
 #[test]
-fn ground_finding_quality_dqv_agrees_with_confidence_shorthand() {
-    const DQV_FIXTURE: &str = r#"
-@prefix pkg:     <https://sparq.dev/ns/pkg#> .
-@prefix dqv:     <http://www.w3.org/ns/dqv#> .
-@prefix sigimpl: <https://w3id.org/zkp-sparql/sig-impl#> .
-@prefix secx:    <https://w3id.org/zkp-sparql/sec-prop#> .
-@prefix prov:    <http://www.w3.org/ns/prov#> .
-@prefix rdfs:    <http://www.w3.org/2000/01/rdf-schema#> .
-@prefix exq:     <https://sparq.dev/ns/pkg/dqv-fixture#> .
-
-exq:src a pkg:Source ; rdfs:label "fixture source"@en-GB ; pkg:confidence 0.7 .
-exq:find a pkg:Finding ;
-  rdfs:label "fixture finding"@en-GB ;
-  sigimpl:justification "a sufficiently long non-filler justification for the fixture"@en-GB ;
-  pkg:assurance secx:Claimed ;
-  prov:wasDerivedFrom exq:src ;
-  pkg:confidence 0.42 ;
-  dqv:hasQualityMeasurement exq:meas .
-exq:meas a dqv:QualityMeasurement ;
-  dqv:isMeasurementOf pkg:ConfidenceMeasurement ;
-  dqv:computedOn exq:find ;
-  dqv:value 0.42 .
-"#;
-
-    let g = load_pkg_with_extra(&[DQV_FIXTURE]).expect("PKG + DQV fixture loads");
-    let r = ask_pkg(&g, &canned::FINDING_QUALITY_DQV.render(None)).expect("dqv query runs");
-    // The measurement is surfaced with its subject + metric + value.
-    let mut found = false;
-    for row in &r.rows {
-        let subject = term_str(&row[0]);
-        let metric = term_str(&row[1]);
-        let value = match &row[2] {
-            Some(Term::Literal(l)) => l.value().to_string(),
-            _ => String::new(),
-        };
-        if subject == "find" {
-            assert_eq!(metric, "confidencemeasurement", "metric must be the DQV metric");
-            assert_eq!(
-                value.parse::<f64>().unwrap_or(-1.0),
-                0.42,
-                "the dqv:value must MATCH the pkg:confidence shorthand"
-            );
-            found = true;
-        }
+fn ground_finding_quality_dqv_covers_every_confidence() {
+    let rows = |r: QueryResult| -> BTreeSet<Vec<String>> {
+        r.rows.iter().map(|row| row.iter().map(term_str).collect()).collect()
+    };
+    let quality = rows(run(&canned::FINDING_QUALITY_DQV, None));
+    let shorthand = r#"
+PREFIX pkg: <https://sparq.dev/ns/pkg#>
+SELECT ?s ?metric ?c WHERE {
+  VALUES (?class ?metric) {
+    (pkg:Finding pkg:ConfidenceMeasurement)
+    (pkg:Source pkg:SourceReliabilityMeasurement)
+  }
+  ?s a ?class ; pkg:confidence ?c .
+}"#;
+    let g = load_pkg().expect("PKG loads");
+    let expected = rows(ask_pkg(&g, shorthand).expect("shorthand query runs"));
+    for metric in ["confidencemeasurement", "sourcereliabilitymeasurement"] {
+        assert!(quality.iter().any(|row| row[1] == metric), "no row for {metric}");
     }
-    assert!(
-        found,
-        "the DQV quality query must surface the fixture Finding's measurement; got {} rows",
-        r.rows.len()
-    );
+    assert_eq!(quality, expected);
 }
 
 #[test]
@@ -317,35 +289,39 @@ fn ground_ready_frontier_is_non_empty() {
     );
 }
 
-/// The optional closure step must materialise the `pkg:dependsOn owl:inverseOf
-/// pkg:blockedBy` pair, so a `pkg:blockedBy` query (the inverse direction, never
-/// asserted in the data) returns the same downstream set as the `pkg:dependsOn` query.
-/// Only built with `--features close`.
+/// The inverse direction is in the data (issue #3257), so it answers without a closure. The
+/// subject of `pkg:blockedBy` is the blocker.
+#[test]
+fn blocked_by_answers_without_closure() {
+    assert_eq!(blocked_by_sq_8thu(&load_pkg().expect("PKG loads")), task_blocks_sq_8thu());
+}
+
+/// The data agrees with the ontology: `pkg:dependsOn owl:inverseOf pkg:blockedBy` entails no
+/// edge that the ingest left out. Only built with `--features close`.
 #[cfg(feature = "close")]
 #[test]
-fn closure_materialises_the_blockedby_inverse() {
+fn closure_adds_no_blocked_by_edge() {
     use sparq_kb::query::close::{load_pkg_closed, Profile};
 
     let (g, entailed) = load_pkg_closed(Profile::OwlRl).expect("closed PKG loads");
     assert!(entailed > 0, "OWL-RL closure must add entailed triples");
+    assert_eq!(blocked_by_sq_8thu(&g), task_blocks_sq_8thu());
+}
 
-    // The inverse direction, asked only via pkg:blockedBy (never asserted as such):
-    let inverse = r#"
+fn blocked_by_sq_8thu(g: &sparq_core::Graph) -> BTreeSet<String> {
+    let q = r#"
 PREFIX pkg:     <https://sparq.dev/ns/pkg#>
 PREFIX dcterms: <http://purl.org/dc/terms/>
-SELECT (COUNT(*) AS ?n) WHERE {
-  ?blocker dcterms:identifier "sq-8thu" . ?blocker pkg:blockedBy ?d
+SELECT ?id WHERE {
+  ?blocker dcterms:identifier "sq-8thu" ; pkg:blockedBy ?waiting .
+  ?waiting dcterms:identifier ?id
 }"#;
-    let r = ask_pkg(&g, inverse).expect("inverse query runs");
-    let n = match r.rows.first().and_then(|row| row.first()) {
-        Some(Some(Term::Literal(l))) => l.value().parse::<i64>().unwrap_or(0),
-        _ => 0,
-    };
-    // Must match the asserted forward (dependsOn) count for the same blocker.
-    let forward = run(&canned::TASK_BLOCKS, Some("sq-8thu")).rows.len() as i64;
-    assert_eq!(
-        n, forward,
-        "blockedBy (entailed inverse) must match dependsOn (asserted) count"
-    );
-    assert!(n > 0, "the entailed inverse must be non-empty for sq-8thu");
+    let r = ask_pkg(g, q).expect("inverse query runs");
+    r.rows.iter().map(|row| term_str(&row[0])).collect()
+}
+
+fn task_blocks_sq_8thu() -> BTreeSet<String> {
+    let r = run(&canned::TASK_BLOCKS, Some("sq-8thu"));
+    assert!(!r.rows.is_empty(), "sq-8thu blocks tasks");
+    r.rows.iter().map(|row| term_str(&row[0])).collect()
 }

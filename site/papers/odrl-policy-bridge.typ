@@ -16,8 +16,7 @@
 //      strategy and cannot honour `perm`/`invalid` — now a first-class limitation (§4.2, §6).
 //      WAC/ACP are cited as Solid CG Editor's Drafts, not "specifications"/Recommendations.
 //  (5) WORKED EXAMPLE: §4.6 — a concrete ODRL policy, the exact compiled auth/provenance
-//      triples, and the SPARQL audit query with its result; plus the honest boundary that
-//      per-RULE provenance is not yet materialised as RDF (in-process only).
+//      triples, and the SPARQL audit queries (bridged versus static, and which rule).
 //  (6) The comparison table + references are verified against the cited artefacts; every
 //      "(to verify)" cell and draft note is resolved; the bibliography is completed.
 //  (7) REDUNDANCY: the italic thesis-teaser is gone; the contribution list appears once.
@@ -529,13 +528,24 @@ and returns exactly the two bridged decisions:
   ],
 )
 
-One honest boundary, surfaced by writing this example down: the provenance mirror
-distinguishes _bridged from static_, not _which rule_ produced a triple. Per-rule attribution
-exists at materialisation time (the evaluator reports the matched rules), and the bridge's
-refresh ledger keeps the policy and request behind each entry, but neither is currently
-materialised as RDF — so "which ODRL rule granted this right?" is answerable in-process but
-not yet by SPARQL alone. We record this as a limitation (§6) and tracked future work, not a
-delivered feature.
+The mirror itself distinguishes _bridged from static_. Beside each mirrored decision the
+bridge also records its origin, so "which ODRL rule granted this right?" is a query too:
+
+```sparql
+PREFIX auth: <https://sparq.dev/ns/auth#>
+PREFIX rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+SELECT ?rule ?policy WHERE {
+  GRAPH <urn:sparq:auth-bridged> {
+    ?origin rdf:subject   <https://alice.example/card#me> ;
+            rdf:predicate auth:read ;
+            rdf:object    <https://pod.example/notes/n1> ;
+            auth:odrlRule ?rule ; auth:odrlPolicy ?policy }
+}
+```
+
+The record names the rule the decision itself reports. A rule written as a blank node has no
+IRI to name, so it is recorded by its parse-local identifier, as a string: rules that are to
+be audited should be named (§6).
 
 == Evaluation <eval>
 
@@ -711,10 +721,10 @@ eager-grant/asymmetric-deny rule bounds the damage direction (staleness can pers
 should have dropped only until refresh; an ambiguous re-evaluation never drops a deny), but
 the window is real.
 
-Fifth, provenance is bridged-versus-static only: the provenance mirror marks _that_ a triple
-was compiled from ODRL, not _which rule_ compiled it (§4.6). Per-rule attribution lives in the
-in-process decision report, not in the RDF, so rule-level audit is not yet a SPARQL query.
-Materialising rule-level provenance is tracked future work.
+Fifth, rule-level provenance (§4.6) names the _deciding_ rule: when several rules of one
+policy would each have granted a right, or each have denied one requester, only the one the
+evaluator reports is recorded. A rule without an IRI is recorded by an identifier that means
+nothing outside the parse it came from.
 
 Sixth, this is a library-level, single-node surface: no HTTP wire conformance, no
 multi-server deployment, no users, and no claim that the view scales to adversarial policy

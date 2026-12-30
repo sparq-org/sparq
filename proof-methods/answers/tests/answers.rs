@@ -1,6 +1,7 @@
 #[path = "../examples/answers/scenario.rs"]
 mod scenario;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use p256::elliptic_curve::Generate;
 use scenario::*;
 use sparq_zk_answers::*;
 use sparq_zk_query::request::SignatureMode;
@@ -108,6 +109,87 @@ fn circuit_refuses_graph_answers_before_compilation() {
     }
 }
 
+/// Sorted ranges over predicates alone: one match, and an absence that a join of
+/// two scans proves. Each honest proof verifies once, and a changed answer or
+/// proof does not.
+fn native_sorted_ranges(
+    compiler: &sparq_zk_query::method::Compiler,
+    wallet: &Wallet,
+    keys: &[IssuerKey],
+) {
+    for query in [AMOUNTS, REFUND] {
+        let range = Circuit::prepare_with_profile(
+            compiler,
+            query,
+            BOUNDS,
+            SignatureMode::Hidden,
+            indexed_profile(query),
+        )
+        .unwrap();
+        assert_eq!(range.declaration().disclosure, Disclosure::OpenedScans);
+        let req = request(query, keys, &[&range]);
+        let p = prove(&range, &req, wallet, &options()).unwrap();
+        let full = request(query, keys, &[&FullDisclosure]);
+        let full = prove(&FullDisclosure, &full, wallet, &options()).unwrap();
+        assert_eq!(p.result, full.result);
+        let store = Store::default();
+        let check = |p: &AnswerPresentation| verify(&range, &req, &p.encode(), &verifier(&store));
+        let mut other = p.clone();
+        match &mut other.result {
+            Answer::Select { rows, .. } => {
+                assert_eq!(rows.len(), 1);
+                rows.clear();
+            }
+            Answer::Ask(found) => {
+                assert!(!*found);
+                *found = true;
+            }
+            Answer::Construct { .. } => unreachable!(),
+        }
+        assert_eq!(check(&other), Err(Rejection::InvalidProof));
+        let mut changed = p.clone();
+        edit_proof(&mut changed, |frame| {
+            let text = frame["proof"].as_str().unwrap();
+            let mut proof = URL_SAFE_NO_PAD.decode(&text[1..]).unwrap();
+            let middle = proof.len() / 2;
+            proof[middle] ^= 1;
+            frame["proof"] = format!("u{}", URL_SAFE_NO_PAD.encode(proof)).into();
+        });
+        assert_eq!(check(&changed), Err(Rejection::InvalidProof));
+        assert_eq!(check(&p).unwrap().result, p.result);
+        assert_eq!(check(&p), Err(Rejection::Replay));
+    }
+}
+
+#[test]
+fn circuit_refuses_ranges_over_object_keys_before_compilation() {
+    let dir = tempfile::tempdir().unwrap();
+    let compiler = sparq_zk_query::method::Compiler::new(dir.path(), dir.path()).unwrap();
+    let range = |query, run| {
+        Circuit::prepare_with_profile(
+            &compiler,
+            query,
+            BOUNDS,
+            SignatureMode::Hidden,
+            sparq_zk_query::capacity::OpeningProfile::Indexed {
+                run,
+                presence: false,
+            },
+        )
+        .err()
+    };
+    // Q1 fixes its objects and the filter bounds one. Neither reaches the compiler.
+    for query in [Q1, POSITIVE] {
+        for run in [1, 2] {
+            assert_eq!(range(query, run), Some(Rejection::IndexedRangeObjectKeys));
+        }
+    }
+    // Ranges over a predicate alone go on to the absent compiler library.
+    for query in [AMOUNTS, REFUND] {
+        assert_eq!(range(query, 1), Some(Rejection::BackendUnavailable));
+    }
+}
+
 #[test]
 #[ignore = "requires the pinned native Noir compiler, backend and CRS"]
 fn native_circuit_comparison() {
@@ -118,7 +200,28 @@ fn native_circuit_comparison() {
     for q in [Q1, POSITIVE] {
         let circuit = Circuit::prepare(&compiler, q, BOUNDS, SignatureMode::Hidden).unwrap();
         compare(q, &wallet, &keys, Some(&circuit));
+        let indexed = Circuit::prepare_with_profile(
+            &compiler,
+            q,
+            BOUNDS,
+            SignatureMode::Hidden,
+            indexed_profile(q),
+        );
+        if q == Q1 {
+            assert_eq!(indexed.err(), Some(Rejection::IndexedRangeObjectKeys));
+            continue;
+        }
+        let indexed = indexed.unwrap();
+        // The offer declares the method identifier of its opening profile, the
+        // same one the inner request descriptor and canonical RDF carry.
+        assert_eq!(circuit.declaration().iri, sparq_zk_query::request::METHOD);
+        assert_eq!(
+            indexed.declaration().iri,
+            sparq_zk_query::request::INDEXED_METHOD
+        );
+        compare(q, &wallet, &keys, Some(&indexed));
     }
+    native_sorted_ranges(&compiler, &wallet, &keys);
     let revealed = Circuit::prepare(&compiler, POSITIVE, BOUNDS, SignatureMode::Revealed).unwrap();
     let mut req = request(POSITIVE, &keys, &[&revealed]);
     req.modes = vec![Mode::Revealed];
@@ -1152,8 +1255,8 @@ fn full_disclosure_requires_a_subject_on_the_credential_root() {
         .collect();
     let ed = sparq_vc::SigningKey::generate();
     let bbs = sparq_zkrdf::bbs::SecretKey::generate();
-    let sd_key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
-    let point = sd_key.verifying_key().to_encoded_point(true);
+    let sd_key = p256::ecdsa::SigningKey::generate();
+    let point = sd_key.verifying_key().to_sec1_point(true);
     let key = |vm: &str, key| IssuerKey {
         issuer: ISSUER.into(),
         verification_method: vm.into(),
@@ -1316,7 +1419,7 @@ fn native_ecdsa_lender() {
     let crs = std::env::temp_dir().join("sparq_noir_query_crs");
     let compiler = compiler(dir.path(), &crs);
     use p256::ecdsa::{Signature, SigningKey, signature::Signer};
-    let signer = SigningKey::random(&mut rand_core::OsRng);
+    let signer = SigningKey::generate();
     let (wallet, keys) = bank_with_p256(&signer);
     for (q, expected) in [
         (Q1, Answer::Ask(false)),
@@ -1385,7 +1488,7 @@ fn native_ecdsa_lender() {
     let mut substituted = p.clone();
     edit_proof(&mut substituted, |frame| {
         let disclosure = &mut frame["signatures"][0];
-        let point = signer.verifying_key().to_encoded_point(true);
+        let point = signer.verifying_key().to_sec1_point(true);
         assert_eq!(
             disclosure["key"],
             format!("u{}", URL_SAFE_NO_PAD.encode(point))
@@ -1623,14 +1726,14 @@ fn mldsa44_disclosure_and_replay_share_the_issuer_policy() {
 
 #[test]
 fn selective_identity_follows_the_base_proof_across_views() {
-    let signing = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+    let signing = p256::ecdsa::SigningKey::generate();
     let keys = [IssuerKey {
         issuer: "urn:issuer".into(),
         verification_method: "urn:issuer:p256".into(),
         key: Key::P256(
             signing
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .try_into()
                 .unwrap(),
@@ -2119,6 +2222,7 @@ fn bbs_verifier_requires_distinct_issuers_across_disclosed_views() {
             "request_digest": digest, "dataset": {"credentials": views, "salt": salt}
         });
         let p = AnswerPresentation {
+            conditions: Vec::new(),
             method: method.declaration().iri.into(),
             suite: sd::BBS_SUITE.into(),
             request_digest: digest,
@@ -2211,14 +2315,14 @@ fn zkrdf_requires_the_listed_issuer_for_the_signing_key() {
 
 #[test]
 fn selective_limits_apply_across_the_whole_frame() {
-    let signing = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+    let signing = p256::ecdsa::SigningKey::generate();
     let keys = [IssuerKey {
         issuer: ISSUER.into(),
         verification_method: "urn:bank:sd".into(),
         key: Key::P256(
             signing
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .try_into()
                 .unwrap(),

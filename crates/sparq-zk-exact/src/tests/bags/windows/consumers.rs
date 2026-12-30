@@ -12,6 +12,18 @@ pub(super) fn refuse(r: &Request, reason: &str) {
     assert!(matches!(r.shape(), Err(Error::UnsupportedQuery)));
 }
 
+pub(super) fn require_ground(r: &mut Request) {
+    let list = [Condition::NoBlankKey];
+    assert_eq!(
+        r.admit(r.verification_key).err(),
+        Some(Error::NeededConditions(ConditionSet::new(&list))),
+        "{}",
+        r.query
+    );
+    r.checks.conditions = list.to_vec();
+    assert_eq!(r.admit(r.verification_key).unwrap().conditions(), list);
+}
+
 #[test]
 fn hidden_blank_order_does_not_choose_an_ask_witness() {
     let doc = columns::issue(
@@ -36,11 +48,10 @@ fn hidden_blank_order_does_not_choose_an_ask_witness() {
         };
         let hidden = ask("?b");
         assert_eq!(sparq_engine::ask(&graph, &hidden.query).unwrap(), truth);
-        refuse(&hidden, "order key may distinguish blank nodes");
-        refuse(
-            &ask("IF(true, ?b, ?k)"),
-            "order key may distinguish blank nodes",
-        );
+        for mut r in [hidden.clone(), ask("IF(true, ?b, ?k)")] {
+            require_ground(&mut r);
+            conditions::outside(&r, &[&doc], Condition::NoBlankKey);
+        }
         let mut r = ask("?k");
         let p = evaluate(&r, &[&wallet[0]]);
         compare(&r, &graph, &p);
@@ -200,8 +211,14 @@ fn public_sort_cannot_hide_the_order_of_unequal_blank_multiplicities() {
                 patterns.push(same_first);
             }
             assert_eq!(same_first, *patterns.last().unwrap());
-            refuse(&r, "order key may distinguish blank nodes");
+            require_ground(&mut r);
+            let plan = r.admit(r.verification_key).unwrap();
+            assert_eq!(
+                Relation::prepare(&r, &plan, &Imported::import(&doc).unwrap()).err(),
+                Some(Error::OutsideConditions(Condition::NoBlankKey))
+            );
             r.query.push_str(" LIMIT 8");
+            r.checks.conditions.clear();
             refuse(&r, "order key may distinguish blank nodes");
         }
     }

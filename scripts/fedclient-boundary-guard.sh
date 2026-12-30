@@ -44,27 +44,27 @@ tree="$(cargo tree --workspace -i "$CLIENT" --all-features -e no-dev 2>"$err_fil
 stderr="$(cat "$err_file")"
 
 # A `cyclic package dependency` involving a forbidden dependent IS a boundary violation.
-if printf '%s\n' "$stderr" | grep -qi 'cyclic package dependency'; then
+if grep -qi 'cyclic package dependency' <<< "$stderr"; then
   for crate in "${FORBIDDEN_DEPENDENTS[@]}"; do
-    if printf '%s\n' "$stderr" | grep -qE "\`${crate} v[0-9]"; then
+    if grep -qE "\`${crate} v[0-9]" <<< "$stderr"; then
       echo "::error::BOUNDARY VIOLATION: a dependency CYCLE involving '${crate}' and \
 '${CLIENT}' — the lean core gained an edge to the federation client (the dependency arrow \
 must point ONE WAY into the engine)."
-      printf '%s\n' "$stderr" | head -8
+      head -8 <<< "$stderr"
       echo "fedclient-boundary-guard: FAILED — cyclic edge from the lean core to ${CLIENT}."
       exit 1
     fi
   done
   # A cycle NOT involving the lean core is still a hard error worth failing on.
   echo "::error::fedclient-boundary-guard: \`cargo tree -i ${CLIENT}\` reported a dependency cycle:"
-  printf '%s\n' "$stderr" | head -8
+  head -8 <<< "$stderr"
   exit 1
 fi
 
 if [ -z "$tree" ]; then
   echo "::error::fedclient-boundary-guard: \`cargo tree -i ${CLIENT}\` produced no output \
 and no recognised error — is ${CLIENT} a registered workspace member?"
-  printf '%s\n' "$stderr" | head -8
+  head -8 <<< "$stderr"
   exit 1
 fi
 
@@ -73,11 +73,11 @@ for crate in "${FORBIDDEN_DEPENDENTS[@]}"; do
   # Match a tree line whose package name is exactly $crate (followed by a space+version
   # or end-of-line), ignoring the leading tree-drawing glyphs — same matcher style as
   # wasm-deps-guard.sh.
-  if printf '%s\n' "$tree" | grep -qE "[^[:alnum:]_-]${crate}( v[0-9]| |\$)"; then
+  if grep -qE "[^[:alnum:]_-]${crate}( v[0-9]| |\$)" <<< "$tree"; then
     echo "::error::BOUNDARY VIOLATION: '${crate}' depends on '${CLIENT}' — the lean core \
 must NEVER depend on the federation client (the dependency arrow points ONE WAY into the \
 engine)."
-    printf '%s\n' "$tree" | grep -E "[^[:alnum:]_-]${crate}( v[0-9]| |\$)" | head -3
+    grep -m3 -E "[^[:alnum:]_-]${crate}( v[0-9]| |\$)" <<< "$tree"
     fail=1
   fi
 done

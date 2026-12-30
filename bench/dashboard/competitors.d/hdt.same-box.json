@@ -1,0 +1,43 @@
+{
+  "suite": "hdt",
+  "scale": "snikmeta.hdt (328 triples, /root/sparq/crates/sparq-hdt/tests/fixtures/snikmeta.hdt)",
+  "iters": 1,
+  "git_commit": "e9e72412",
+  "canonical": true,
+  "combine": "single gather; counts cross-checked engine-vs-engine.",
+  "source": "canonical gather 'hdt-same-box-decode-only' (hdt-competitor-baseline (sq-hmd7l.4)) — raw envelope committed under bench/canonical-competitor-results/, ingested by scripts/bench/ingest-canonical-competitors.mjs",
+  "count_crosscheck_note": "HARD COMPARABILITY CAVEAT: load-and-decode-to-native is the ONLY like-for-like axis. sparq-hdt decodes HDT into sparq's own Dict/Graph (HDT as an ingest format) then queries its own permutation indexes. hdt-cpp/java query the compressed BitmapTriples IN PLACE (HDT as a queryable store). A query-over-HDT head-to-head (hdtSearch) is NOT like-for-like and is OUT OF SCOPE.",
+  "env": {
+    "host_class": "ip-172-31-15-13",
+    "quiet_box": false,
+    "note": "decode-only (load+decode wall-clock); query-over-HDT is OUT OF SCOPE (not like-for-like)"
+  },
+  "engines": [
+    {
+      "id": "sparq",
+      "label": "sparq",
+      "version": "e9e72412",
+      "mode": "CLI in-process (sparq-cli bench, COUNT mode)",
+      "status": "ok"
+    },
+    {
+      "id": "hdt-cpp",
+      "label": "hdt-cpp (rdfhdt)",
+      "version": "rdfhdt/hdt-cpp@sha256:36682e1d0202371ba06f50c187a5244f5cf8276c2be59286ec2ab07b9b63b073",
+      "mode": "in-container decode (Docker rdfhdt/hdt-cpp, hdt2rdf: decode .hdt → N-Triples; container spawn excluded, hdt2rdf process start included)",
+      "status": "ok"
+    }
+  ],
+  "rows": [
+    {
+      "query": "decode",
+      "unit": "µs",
+      "rows": 328,
+      "values": {
+        "sparq": 527,
+        "hdt-cpp": 10579
+      },
+      "count_match": true
+    }
+  ]
+}

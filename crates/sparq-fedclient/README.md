@@ -1,17 +1,16 @@
 <!-- sq-inzv: internal-stub README for a publish=false crate; full design lives in research/federation-client-design.md. -->
 # sparq-fedclient
 
-A streaming federation **client** over heterogeneous remote RDF sources (full
-SPARQL endpoints, bindings-restricted brTPF servers, plain TPF servers, and the
-local sparq engine) — the query *consumer* half of federation. It discovers each
-source's capability, reuses the `sparq-fedplan` cost-based planner, pushes the most
-precise sub-query each source can answer (FedX exclusive groups; an exact
-common-variable FILTER-pushdown safety check), and streams results through
-non-blocking operators behind a default-deny SSRF egress guard. The architecture
-(layered model + per-module map, the reuse seams, honest risks, and the load-bearing
-dependency boundary that keeps it out of `sparq-core`/`sparq-engine` and the wasm
-artifact) lives in
-[`research/federation-client-design.md`](../../research/federation-client-design.md).
+A streaming federation **client** for SPARQL endpoints, brTPF, TPF and the local engine.
+It discovers capabilities and uses `sparq-fedplan` to plan cost-based joins.
+It sends exclusive groups with filters on group variables and streams answers
+through non-blocking operators behind a default-deny SSRF egress guard.
+Variable-free filters and expressions using `RAND`, `UUID`, `STRUUID`, `BNODE` or
+`NOW` stay local so they run in the original query context.
+
+`select::Select::parse` lowers a SELECT basic graph pattern, FILTERs, ORDER BY and
+LIMIT. `select` and `requests` power the [workbench planner](../sparq-fedclient-wasm/README.md)
+with pasted descriptors. HTTP execution remains native.
 
 > **Internal crate — not published** to crates.io (`publish = false`). Opt-in and
 > OFF by default (`fedclient` / `fedclient-adaptive` / `pattern_probe` cargo features), native-only

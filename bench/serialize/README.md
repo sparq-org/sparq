@@ -6,7 +6,7 @@ Compares sparq's RDF writer matrix (`sparq_engine::serialize::*`, driven through
 the PUBLIC API via `crates/sparq-engine-serialize/examples/serialize_bench.rs`)
 against **serd** (`serdi`), **Redland Raptor** (`rapper`), **Apache Jena**
 (`riot`) and an **oxrdfio** scratch shim. Registered as `serialize-bench` in
-[`bench/benchmarks.toml`](../benchmarks.toml); first-read analysis in
+[`bench/benchmarks.d/serialize-bench.toml`](../benchmarks.d/serialize-bench.toml); first-read analysis in
 [`research/gap-serialize-2026-07.md`](../../research/gap-serialize-2026-07.md).
 
 No standard serialization suite exists, so the honest form is corpus-based

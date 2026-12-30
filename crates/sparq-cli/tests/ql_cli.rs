@@ -129,6 +129,18 @@ fn an_unknown_verdict_gives_one_note_with_counts_and_still_answers() {
             "incomplete ontology capture",
             "skipped_axioms=1, unrecognised_schema=1, consistency_uncaptured=1",
         ),
+        (
+            ":myName a owl:DatatypeProperty ; rdfs:subPropertyOf :pref .
+             :pref a owl:AnnotationProperty .",
+            "incomplete ontology capture",
+            "skipped_axioms=1, unrecognised_schema=0, consistency_uncaptured=0",
+        ),
+        (
+            "[ owl:onProperty :r ; owl:someValuesFrom owl:Thing ; owl:allValuesFrom :B ]
+             rdfs:subClassOf :A . :b :r :c .",
+            "incomplete ontology capture",
+            "skipped_axioms=1, unrecognised_schema=0, consistency_uncaptured=0",
+        ),
     ] {
         let (out, err) = query(extra, &[ASK, "--reason", "ql"], 0);
         assert_eq!(out.trim(), "true");

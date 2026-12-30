@@ -147,8 +147,8 @@ ex:task-sq-2m6zm-1 a pkg:Task ;
 #
 #  (a) ex:task-INVALID-closed-blocker: Closed (valid enum) but out-of-range
 #      priority 9 (fails sh:maxInclusive) AND it is the $this of the stale-edge
-#      sh:sparql constraint — it is Closed yet ex:task-open-waiter is still
-#      pkg:blockedBy it while open.
+#      sh:sparql constraint — it is Closed yet ex:task-open-waiter still
+#      depends on it while open.
 #  (b) ex:task-INVALID-bad-status: a status NOT in the enum (fails status sh:in).
 # =============================================================================
 
@@ -161,7 +161,7 @@ ex:task-open-waiter a pkg:Task ;
   dcterms:title "An open task still blocked by a closed task" ;
   pkg:status pkg:Open ;
   pkg:priority 1 ;
-  pkg:blockedBy ex:task-INVALID-closed-blocker .
+  pkg:dependsOn ex:task-INVALID-closed-blocker .
 
 ex:task-INVALID-bad-status a pkg:Task ;
   dcterms:title "A task with a status outside the enum" ;

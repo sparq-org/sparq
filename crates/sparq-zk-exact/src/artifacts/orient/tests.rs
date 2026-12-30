@@ -110,9 +110,48 @@ fn base_matrix_matches_the_ordered_profile() {
     assert_eq!(
         TEMPLATE.digest(),
         [
+            86, 190, 184, 135, 124, 52, 178, 226, 34, 51, 246, 50, 172, 168, 166, 22, 185, 228, 96,
+            144, 66, 58, 201, 64, 174, 81, 16, 120, 13, 217, 134, 69
+        ]
+    );
+}
+
+#[test]
+fn previous_profile_setup_is_refused_even_with_its_own_pins() {
+    use ark_ff::PrimeField;
+
+    // The specialized ASK has no expression changes. Undo just the profile
+    // factor in the last equality and check the previous published matrix.
+    let mut previous = template(compile(Shape::BASE));
+    let profile = Fr::from_be_bytes_mod_order(crate::PROFILE.as_bytes());
+    for matrix in &mut previous.matrices {
+        for (coefficient, _) in matrix.last_mut().unwrap() {
+            if *coefficient == profile {
+                *coefficient = Fr::from(1);
+            } else if *coefficient == -profile {
+                *coefficient = -Fr::from(1);
+            }
+        }
+    }
+    assert_eq!(
+        previous.digest(),
+        [
             197, 245, 249, 202, 5, 69, 3, 221, 220, 128, 187, 87, 207, 13, 49, 112, 140, 114, 12,
             157, 55, 201, 192, 234, 241, 226, 66, 59, 63, 193, 241, 51
         ]
+    );
+    let artifact = Artifact::generate(&previous).unwrap();
+    artifact.validate_queries(&previous).unwrap();
+    let pin = vk_digest(&artifact.pk.vk);
+    let bytes = Setup(artifact, Shape::BASE).encode();
+    let owner = artifact_digest(&bytes).unwrap();
+    assert_eq!(
+        HolderCache::default().prefetch(pin, &bytes).err(),
+        Some(Error::Plan)
+    );
+    assert_eq!(
+        VerifierKey::register_own(&bytes, owner).err(),
+        Some(Error::Plan)
     );
 }
 

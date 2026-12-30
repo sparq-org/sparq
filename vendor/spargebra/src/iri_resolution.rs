@@ -9,6 +9,13 @@ use oxiri::{Iri, IriRef};
 /// A path starting with `//` after merging without an authority is rejected
 /// because serializing it would introduce an authority.
 pub fn resolve_iri_reference(base: &Iri<String>, raw: &str) -> Option<Iri<String>> {
+    // The buffer has room for the base and the reference, however short the result is.
+    let mut iri = resolve(base, raw)?.into_inner();
+    iri.shrink_to_fit();
+    Some(Iri::parse_unchecked(iri))
+}
+
+fn resolve(base: &Iri<String>, raw: &str) -> Option<Iri<String>> {
     // A colon in the first segment requires a scheme (RFC 3986 section 4.2).
     // Validate the entire operand before consulting or reserving for BASE.
     if has_scheme(raw) {

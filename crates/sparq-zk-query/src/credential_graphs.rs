@@ -197,7 +197,10 @@ fn open_cells(credentials: &[Credential]) -> Result<Vec<CredentialCells>, Error>
                 }
                 quads.push(row);
             }
-            Ok(CredentialCells { quads })
+            Ok(CredentialCells {
+                quads,
+                source: crate::interp::CellSource::Poseidon,
+            })
         })
         .collect()
 }
@@ -347,6 +350,7 @@ pub fn evaluate_cells_for_request(
     encoder: &impl EncodeTerm,
     digest: [u8; 32],
 ) -> Result<crate::interp::Trace, Error> {
+    crate::credential::check_graph_sources(credentials)?;
     let mut quads = vec![];
     let mut counts = vec![];
     let issuer_graph = is_profile(plan)

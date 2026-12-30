@@ -4,8 +4,9 @@ The federated query planner, [`sparq-fedplan`](../sparq-fedplan/README.md), as a
 bundle with a **JSON in, JSON out** API. Give it what each endpoint declares about itself and a
 basic graph pattern; it answers which endpoints each pattern keeps or prunes, and the join plan.
 
-It plans only. It opens no connection and never executes a plan: SPARQL `SERVICE` and the
-streaming federation client stay in the native crates.
+It opens no connection and never executes a plan. For SELECT queries, RDF descriptors and
+request pushdown use the workbench's [federation bundle](../sparq-fedclient-wasm/README.md).
+HTTP execution remains native.
 
 > Not on crates.io (`publish = false`) and not a separate npm package. The site builds it with
 > `js/`'s `build:fedplan-wasm` and loads it when the federation demo on `/capabilities` opens.

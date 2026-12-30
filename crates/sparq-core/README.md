@@ -33,13 +33,13 @@ assert_eq!(count, 1);
 `numeric_literal_f64` gives a possibly rounded image within arithmetic capacity. `numeric_cache_value`
 also excludes NaN and decimals flagged by `decimal_needs_exact_comparison`. Check `Graph::has_decimal_needing_exact_comparison` before a cache-only scan to avoid dropping valid exact values.
 
-`temporal::ExactTimeline` / `Graph::exact_temporal_value` borrow exact fractional keys with checked calendar/timezone parsing; `ExactTimeline::whole_micros` abbreviates one to an integer sort key; initialized keys survive dictionary appends, which parse only new temporal IDs. Legacy epoch caches remain approximate.
+`temporal::ExactTimeline` / `Graph::exact_temporal_value` borrow exact fractional keys with checked calendar/timezone parsing; `ExactTimeline::whole_micros` abbreviates one to an integer sort key, and `ExactTimeline::fraction` gives its digits; initialized keys survive dictionary appends, which parse only new temporal IDs. Legacy epoch caches remain approximate.
 Raw lexicals preserve whitespace; dateTimeStamp requires a timezone. Malformed input returns `None`; [API details](../../skills/data-formats/SKILL.md) cover range and cost.
 Pair `ExactTimeline::equality_key()` with `ExactTemporal::kind` for exact equality.
 
 **Legacy mmap archives:** `Graph::open` ignores the old unversioned
 `numerics.bin`/`temporals.bin` and both v2 caches, rebuilding in memory while
-preserving RDF terms and triples. Writers use `numerics-v3.bin` (header `SPQNUM03`) and `temporals-v4.bin`.
+preserving RDF terms and triples. Writers use `numerics-v3.bin` (header `SPQNUM3a` to `SPQNUM3d`; earlier `SPQNUM03` files stay mapped) and `temporals-v4.bin`.
 Older numeric headers, missing files and wrong-sized caches trigger rebuilds.
 Legacy opens cost a dictionary scan and cache allocation until migrated with
 `Graph::open(old)?.save(new)?`. Current compatible caches remain memory-mapped.

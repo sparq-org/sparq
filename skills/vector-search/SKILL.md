@@ -13,6 +13,21 @@ cosine-identical so their scores are directly comparable. Embeddings are produce
 **out-of-process** (you supply the `Embedder`); the crate never runs a model and the
 default engine build does not even compile it.
 
+## Browser
+
+Build [`sparq-vectors-wasm`](../../crates/sparq-vectors-wasm/README.md) with
+`npm run build:vectors-wasm` in `js/`. After initialization, `new VectorDataset(data, "trig")`
+reads all graphs into one dataset. It keeps one in-memory vector set and runs exact
+cosine scans. `dataset.embedLabels(64)` uses `HashEmbedder`. This compares spelling, not meaning.
+Alternatively, pass the original JSON text to `dataset.loadVectors(json)` so duplicate
+keys can be detected. Use equally long, finite, nonzero vectors keyed by absolute
+IRI, up to 4,194,304 components in total. The return value counts unmatched IRIs in
+`notInData`. The workbench can also read vectors from a predicate.
+
+`dataset.nearest(iri, k)` excludes the seed and returns `{iri, label, score}` objects.
+`JSON.parse(dataset.query(sparql))` gives SELECT or ASK results including `vec:nearest`
+and `vec:search`. Call `dataset.free()` when finished.
+
 Query rewrites and pre-binding retain VERSION announcements and their
 [version-pinned EBV rules](../sparql-query/ebv-dialects.md). Unknown labels follow
 the surface's existing query/ill-formed-input error policy.
@@ -581,7 +596,7 @@ length and declared shape are bounded against the actual file size before any bo
 Express nearest-neighbour search in plain SPARQL, mirroring `sparq-text`'s `text:` predicate:
 the rewrite runs the k-NN, inlines the hit nodes as a `VALUES` table at the spargebra-algebra
 level, and evaluates through the engine's prepared-query seam — so the **engine, planner,
-executor and wasm bundle are unchanged**. This is the **only** SPARQL-level hook, and it is
+executor and lean wasm bundle are unchanged**. This is the **only** SPARQL-level hook, and it is
 **OFF by default**: the feature is the only thing that pulls `sparq-engine` into this crate, so
 without it `sparq-vectors` is a pure storage+ANN crate and the base query path carries zero
 `vec:` code (`cargo tree -p sparq-vectors` lists no `sparq-engine`/`spargebra`).
@@ -1717,8 +1732,8 @@ gate/threshold outside its range, an all-zero/non-finite/duplicate-id input.
   `cargo test -p sparq-vectors --test ref_lib_verify -- --ignored` (optionally
   `VECTOR_PY=<venv>/bin/python`). Recall numbers are work-box NON-CANONICAL and are recomputed off
   the ids, never baked.
-- **`HashEmbedder` is TEST-ONLY.** It is lexical n-gram hashing with **no semantics**
-  ("car" and "automobile" are unrelated). Use it to exercise the store/ANN/pipeline; bring
+- **`HashEmbedder` is for tests and label examples.** This compares spelling, not meaning.
+  "Car" and "automobile" are unrelated. Use it to exercise the store and bring
   a real `Embedder` for actual retrieval.
 - **Live embeddings — two opt-in tiers, default build is socket-free.** For a real
   OpenAI-compatible `/v1/embeddings` endpoint:
@@ -1731,8 +1746,7 @@ gate/threshold outside its range, an all-zero/non-finite/duplicate-id input.
     and `SPARQ_EMBEDDINGS_MODEL` (default `text-embedding-3-small`), then `embed_entities`
     works against the live endpoint. Mirrors `sparq-nlq`'s `live` feature; requests carry a
     hard timeout. `cargo build -p sparq-vectors --features embeddings`.
-  The **default build pulls no HTTP client** (no reqwest) and the crate never enters the wasm
-  bundle, so neither tier affects the default or wasm builds.
+  Both the default build and the optional browser bundle omit the HTTP client.
 - **Keys are dictionary term ids** (`sparq_core::dict::Id`, a `u32`). Resolve a `Term` with
   `graph.id_of(&term) -> Option<Id>` and an `Id` back with `graph.dict().term(id)`. Coverage
   is **sparse by design** — only entities get vectors, not every literal.

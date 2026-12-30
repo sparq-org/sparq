@@ -148,7 +148,7 @@ every built-in (`concat`/`count`/`sum`/`min`/`max`/`distinct`/`if`/`exists`/`lim
 `offset`/`flatMap`/`orderBy`/`findFirst`/`matchAll`/`remove`/`instancesOf`/
 `nodesMatching`/`var` + custom `sh:SPARQLFunction`) through the public
 `eval_node_expression` seam and asserts hand-derived result sets — so the operator
-semantics are gated even when the suite is absent. The SCS parser's fail-closed
+semantics are gated even when the suite is absent. The deprecated SCS parser's fail-closed
 error paths and the SHACL-SPARQL §5.2/§6 edge cases get the same treatment
 (`tests/scs_error_paths.rs` under `scs`, `tests/sparql_edge_cases.rs`). The
 pre-binding's deep-algebra arms (`push_values_down` over Group / Slice / Distinct /

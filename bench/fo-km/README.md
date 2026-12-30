@@ -29,6 +29,11 @@ rdfs11 transitive subclass).
 | **DOLCE-DUL** | `overlays/dolce-dul.ttl` | Task→`dul:Action`; Finding→`dul:Description`; Source→`dul:InformationObject`; Technique→`dul:Method` | ontologydesignpatterns.org DUL |
 | **schema.org-as-top** | `overlays/schema-org.ttl` | Task→`schema:Action`; Finding→`schema:Claim`; Source→`schema:DigitalDocument`; Technique→`schema:HowTo` | schema.org |
 
+`--no-tree` leaves out the graph of the current tree, which `pkg-query` otherwise loads when it has
+been built. The tasks are frozen against an earlier state of the committed graph, so the counts of
+a new run differ from `gold_count`. Since then the ingest also writes `pkg:blockedBy`, so task
+`er01` no longer needs a closure and does not tell a closed graph from an open one.
+
 Each overlay inlines only the **minimal** FO taxonomy fragment needed for closure (it
 does not import the whole FO) and cites its source in the file header.
 
@@ -36,12 +41,12 @@ does not import the whole FO) and cites its source in the file header.
 
 ```bash
 # FO arm (e.g. gUFO): load the overlay, close, ask the FO-typed query
-cargo run -p sparq-kb --features close --bin pkg-query -- \
+cargo run -p sparq-kb --features close --bin pkg-query -- --no-tree \
   --extra-graph bench/fo-km/overlays/gufo.ttl --close owl-rl \
   --sparql 'PREFIX gufo: <http://purl.org/nemo/gufo#> SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { ?x a gufo:Event }'
 
 # no-FO arm: the same question over the incumbent (no FO category → 0 rows / can't answer)
-cargo run -p sparq-kb --features close --bin pkg-query -- \
+cargo run -p sparq-kb --features close --bin pkg-query -- --no-tree \
   --extra-graph bench/fo-km/overlays/no-fo.ttl --close owl-rl \
   --sparql 'PREFIX gufo: <http://purl.org/nemo/gufo#> SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { ?x a gufo:Event }'
 ```
@@ -72,7 +77,7 @@ itself — **introspect → ground → ask**:
 
 ```bash
 # one (arm, task) sub-agent's tool invocation (it picks the SPARQL; this is the harness it drives)
-cargo run -q -p sparq-kb --features close --bin pkg-query -- \
+cargo run -q -p sparq-kb --features close --bin pkg-query -- --no-tree \
   --extra-graph bench/fo-km/overlays/<arm>.ttl --close owl-rl --json \
   --nl '<the task question>'
 ```

@@ -27,6 +27,10 @@ fn real_rows_match_arkworks() {
     for shape in [
         Shape::BASE,
         Shape {
+            pseudonym: true,
+            ..Shape::BASE
+        },
+        Shape {
             linkable: true,
             ..Shape::BASE
         },

@@ -198,9 +198,9 @@ the back-catalogue is clean (the same path `check-skill-frontmatter.py` took).
 
 | # | Gate (new check) | Trigger (diff predicate) | Required follow-on it enforces | Escape hatch |
 |---|---|---|---|---|
-| G1 | **new-crate-completeness** | a new `crates/<x>/Cargo.toml` appears | the crate must have a `README.md` (already template-checked) **and** either a registered bench in `bench/benchmarks.toml` (a `source = crates/<x>` or example-bench entry) **or** a `publish = false` stub-exempt marker; if it's a public surface (see surface map) also a `skills/<surface>/SKILL.md`. | `<!-- flow-on-exempt: reason -->` in the crate README, recorded as a bead. |
+| G1 | **new-crate-completeness** | a new `crates/<x>/Cargo.toml` appears | the crate must have a `README.md` (already template-checked) **and** either a registered bench in `bench/benchmarks.d/` (a `source = crates/<x>` or example-bench entry) **or** a `publish = false` stub-exempt marker; if it's a public surface (see surface map) also a `skills/<surface>/SKILL.md`. | `<!-- flow-on-exempt: reason -->` in the crate README, recorded as a bead. |
 | G2 | **public-api→skill** | a `pub` change in a published crate's surface / a `sparq-cli` flag / `sparq-server` route / `sparq-py`/`sparq-wasm` binding (path-heuristic: changed files under the crate's public modules) | the matching `skills/<surface>/SKILL.md` is also in the diff | per-PR label `skill-not-needed` (justified in PR body) |
-| G3 | **new-bench→registry+dashboard** | a new `bench/<suite>/` dir or a new `benchmarks.toml` id | the suite is registered in `bench/benchmarks.toml` **and** (if a capability suite) either added to `FEATURED_SUITES` in `bench/dashboard/dashboard.js` **or** flagged `featured = false` in its toml entry | `featured = false` toml flag |
+| G3 | **new-bench→registry+dashboard** | a new `bench/<suite>/` dir or a new `bench/benchmarks.d/` id | the suite is registered in `bench/benchmarks.d/` **and** (if a capability suite) either added to `FEATURED_SUITES` in `bench/dashboard/dashboard.js` **or** flagged `featured = false` in its toml entry | `featured = false` toml flag |
 | G4 | **new-unsafe→justification** | a net-new `unsafe` block/`unsafe fn` (diff adds `unsafe`) | a matching entry in an `unsafe-justifications.md` ledger (file + reason + invariant) **and** the crate is in the Miri lane allow-list (`miri.yml`) | none — unsafe always needs justification |
 | G5 | **zk-circuit-member→gate-count** | a new member dir under `zk/compose/` **or** any new `bin`-type Noir circuit elsewhere under `zk/` | a baseline row in `crates/sparq-zk-compose/tests/gate_count_snapshot.json` (or an `exempt_circuits` entry for a non-deployed `bin` such as a test harness). **Implemented (sq-ncvq.8):** `snapshot_covers_every_member` enforces the `zk/compose/` family; `snapshot_covers_top_level_circuits` extends coverage to every top-level `zk/` proving circuit. Both run without the toolchain. | re-baseline via `bench/zk-compose/scripts/gate_counts.sh` |
 | G6 | **new-config/flag→docs** | a new public config key / CLI flag / env var (`sparq-cli`, `sparq-server`) | the matching `SKILL.md` / crate README documents it (subset of G2, but covers config not just `pub`) | label `config-internal` |
@@ -243,7 +243,7 @@ create = [
 
 [[rule]]
 id = "new-bench-dashboard-row"
-when_paths = ["bench/*/benchmarks.toml", "bench/*/run.sh"]   # heuristic: a new suite
+when_paths = ["bench/benchmarks.d/*.toml", "bench/*/run.sh"]   # heuristic: a new suite
 create = [
   { type = "task", labels = ["docs","dashboard"], dedup_key = "dash-{suite}",
     title = "dashboard: add a FEATURED_SUITES row for {suite}",
@@ -326,7 +326,7 @@ Every rule grounded in the repo. "Enforce" column: **G** = proactive merge gate
 
 | Rule | Trigger | Required follow-on(s) | Enforce |
 |---|---|---|---|
-| New crate/module → benchmark presence | new `crates/<x>/Cargo.toml` | registered bench in `bench/benchmarks.toml` (or `publish=false` exempt) | **G1** (new) |
+| New crate/module → benchmark presence | new `crates/<x>/Cargo.toml` | registered bench in `bench/benchmarks.d/` (or `publish=false` exempt) | **G1** (new) |
 | New crate/module → README (template) | new `crates/<x>/` | `README.md` passing `check-readme-template.py` | G1 + **E** (advisory `check-readme-template.py`; flip to hard) |
 | New **public surface** → `SKILL.md` | new public crate/CLI/HTTP/Py/JS surface | `skills/<surface>/SKILL.md` exists + linked from README/llms.txt | **G1/G2** (new); today **N** (`AGENTS.md:53`) |
 | Changed **public API** → doc + SKILL.md (same PR) | `pub` change / CLI flag / HTTP route / Py·JS binding | matching `skills/<surface>/SKILL.md` updated in the same diff | **G2** (new); today **N** (`AGENTS.md:42-53`) |
@@ -336,7 +336,7 @@ Every rule grounded in the repo. "Enforce" column: **G** = proactive merge gate
 | New `unsafe` → Miri + justification | diff adds `unsafe` | ledger entry + crate in Miri lane | **G4** (new); today only informational `geiger` |
 | New **ZK circuit member** → gate-count snapshot | new member under `zk/compose/` (or new `zk/` `bin` circuit) | baseline row in `gate_count_snapshot.json` (or an `exempt_circuits` entry) | **E/G5** (`snapshot_covers_every_member` enforces compose members; `snapshot_covers_top_level_circuits` extends coverage to every top-level `zk/` proving circuit — sq-ncvq.8, done) |
 | ZK verifier / public-input change → re-anchor + soundness | change to `verifier.rs::reconstruct_public_inputs` / circuits | `forge_gates`+`differential_fuzz`+gate-count+soundness audit+zk-toolchain lane | **E/N** (`AGENTS.md:104-120`) |
-| New **bench suite** → registry + dashboard row | new `bench/<suite>/` | `benchmarks.toml` id + `FEATURED_SUITES` row (or `featured=false`) | **G3** (new) + **F** (dashboard-row bead) |
+| New **bench suite** → registry + dashboard row | new `bench/<suite>/` | `bench/benchmarks.d/` id + `FEATURED_SUITES` row (or `featured=false`) | **G3** (new) + **F** (dashboard-row bead) |
 | New competitor-relevant engine feature → **gather** follow-up | engine/store path change + `competitor-relevant` label | a `gather` bead (re-run `gather-competitors.sh`, refresh `competitors.json`) | **F** (un-gateable; out-of-band) |
 | Parser change → conformance + fuzz | parser path | SPARQL/turtle conformance ratchets + fuzz lane | **E/N** (`AGENTS.md:104`) |
 | Storage/encoding change → perf-gate + byte-diff + dict-spill cov + graph_open fuzz | store/dict/compress path | deterministic perf ratchet + differentials + fuzz | **E/N** (`AGENTS.md:104-120`) |
@@ -392,14 +392,14 @@ initial list.
 
 **A. Crates without benchmark coverage**
 - `crates/sparq-nlq` — **zero benchmark** anywhere (no example bench, no
-  `benchmarks.toml` entry) for the NL→SPARQL generate/repair loop.
+  `bench/benchmarks.d/` entry) for the NL→SPARQL generate/repair loop.
 - `crates/sparq-py` — **zero benchmark** for the PyO3 surface.
 - `crates/sparq-serve` — the crate is **unbenched**; `bench/serve` is a detached
   spike (CATALOG labels it "research SPIKE, not a maintained regression
   benchmark"), not wired to the crate.
 - `crates/sparq-mpc` — bench *examples* exist (`examples/mpc_bench_matrix.rs`,
   `mpc_net_bench.rs`, `mpc_party.rs`) but are **not registered in
-  `bench/benchmarks.toml`** → invisible to CATALOG/CI/dashboard.
+  `bench/benchmarks.d/`** → invisible to CATALOG/CI/dashboard.
 - `crates/sparq-wasm` — only the deterministic `wasm_bundle_bytes` metric;
   `js/bench/vs-oxigraph.mjs` exists but is **unregistered**.
 - (Covered, not gaps: `sparq-solid` via `solid-wac-bench`, `sparq-parse` via

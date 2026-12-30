@@ -89,8 +89,8 @@ smoke test (`tests/wasm_materialize.rs`, `wasm-pack test --node`) guards it. Den
 - **WAC + ACP conformance harnesses** (`sparq_solid::wac_conformance` / `conformance`) assert the
   engine against the [WAC](https://solidproject.org/TR/wac) / [ACP](https://solidproject.org/TR/acp)
   specs at the *library* level (data-declared `(agent, client, mode, resource) → allow|deny`). **Scope
-  (honest):** the realistic library-level oracle, **not** the Solid CTH-over-HTTP (no HTTP surface here)
-  — see `research/sparq-solid-scope.md` §4.
+  (honest):** the realistic library-level oracle, **not** the Solid CTH-over-HTTP (no HTTP surface here) — see `research/sparq-solid-scope.md` §4.
+  The access decisions under the **upstream Solid tests** are run too; status codes and headers are not. In-process callers: see the [embedding contract](../../skills/access-control/SKILL.md#embedding-contract).
 - **In-repo differential oracle** (`tests/differential_oracle.rs`) runs the shared corpus through THREE
   deciders — the engine (N3 rules), an **independent procedural reference evaluator** (`tests/reference/`,
   no shared code) and the hand `Expect` table — asserting **zero divergence**. A correctness oracle,

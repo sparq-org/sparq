@@ -6,8 +6,8 @@
 
 #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
 use super::acp;
-use super::mode::{is_acl_resource, ACL_SUFFIX};
-use super::wac::{acl_candidates, AclCandidate};
+use super::mode::{acl_of, is_acl_resource};
+use super::wac::{acl_candidates, AclCandidate, ResolvedAcl};
 use crate::auth::VerifiedToken;
 use crate::store::ReadPlan;
 
@@ -70,11 +70,22 @@ impl AccessControl {
         }
     }
 
+    /// The IRI a resource's own rules are stored at, which go with it when it is deleted. Unlike
+    /// [`control_document_of`](Self::control_document_of) it never names what `iri` is itself, or
+    /// what another document governs, so deleting a control document takes nothing else along.
+    pub(crate) fn own_rules(&self, iri: &str) -> String {
+        match self {
+            Self::Wac => acl_of(iri),
+            #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
+            Self::Acp(_) => format!("{iri}{}", acp::ACR_SUFFIX),
+        }
+    }
+
     /// The access control document advertised for `iri` (`Link: rel="acl"`). An `.acr` is
     /// governed by itself, so under ACP it is its own.
     pub fn control_document_of(&self, iri: &str) -> String {
         match self {
-            Self::Wac => format!("{iri}{ACL_SUFFIX}"),
+            Self::Wac => acl_of(iri),
             #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
             Self::Acp(_) => format!("{}{}", acp::protected_resource(iri), acp::ACR_SUFFIX),
         }
@@ -139,6 +150,14 @@ impl From<&str> for Subscriber {
             issuer: None,
         }
     }
+}
+
+/// The rules found for one resource. A notification of a delete keeps them, to decide who is told.
+pub(crate) enum InForce {
+    Wac(ResolvedAcl),
+    /// `None` when no ACR governs the resource.
+    #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
+    Acp(Option<acp::Standing>),
 }
 
 /// One combined metadata round-trip for a decision: the control documents that can govern a

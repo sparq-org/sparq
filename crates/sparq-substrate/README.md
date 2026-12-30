@@ -60,14 +60,14 @@ Validation scans lexicals on decode. Cached values avoid per-row parsing. [Numer
   core numeric cache, sq-9781x). `Num::f32`/`Dec::f32` are the `xs:float` promotion — ONE
   correctly-rounded conversion, never f64-then-narrow (#3796). `Num::cmp_relational` is the
   XPath relational compare (`<`/`>`; NaN → `None`), vs `cmp_total` (`ORDER BY`). sq-v5evr
-- **`join`** — the four id-tuple join kernels over `&[Row]` slices: `merge_join` (sorted, checks completed groups by default and retains only complete groups if `Budget::poll_within_group` enables extra cancellation checks),
+- **`join`** — the four id-tuple join kernels over `&[Row]` slices: `merge_join` (sorted, checks completed groups by default, retains only complete groups if `Budget::poll_within_group` enables extra cancellation checks, and asks `Budget::refuses` before it expands a large group of known size),
   `build_table` / `build_partitioned` / `probe_emit` / `probe_gather_indices` / `hash_probe_serial`
   (hash, `JoinTable` type alias backed by `hashbrown::HashMap<Key, Posting, FxBuildHasher>`,
   single-hash probe + batch-reserve), `bind_combine` (indexed groups) / `bind_combine_rows`
   (contiguous row slices; appends rows, preserves duplicates and existing output),
   `lftj_recurse` over `Trie` / `TrieIter` (WCOJ), plus `compatible` / `merge_rows` / `any_unbound`.
-  `build_table_from_indices` preserves the supplied row indices, order and duplicates.
-  `probe_matches` borrows postings (empty on a miss). `probe_gather_indices` appends them.
+  `build_table_from_indices` preserves row indices, order and duplicates. `merge_join_blocks` can drain or stop within a group.
+  `probe_matches` borrows postings (empty on a miss). `probe_gather_indices` appends them. `emit_matches` expands a slice in build order.
   `join::delta::DeltaTable` preserves insertion order across OWL-RL Δ⋈full rounds (sq-qonbz.1). Each
   kernel is generic over `JoinKeys` + `Budget`; `JoinKeys` fast-paths the single-column key to a
   direct push (result-identical, sq-4r8uy). Pulls `rustc-hash` + `hashbrown`; implies `rows`.

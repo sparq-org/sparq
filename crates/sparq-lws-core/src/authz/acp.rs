@@ -240,7 +240,7 @@ impl AcpViews {
 }
 
 /// A resource, or the stand-in for one, and what the ACRs in force decide for it.
-struct Standing {
+pub(crate) struct Standing {
     subject: String,
     view: Arc<View>,
 }
@@ -291,6 +291,25 @@ impl Standing {
     }
 }
 
+/// Whether `caller` holds `required` by `standing`, `None` where no ACR governs the resource.
+pub(crate) fn decide(
+    standing: Option<&Standing>,
+    required: AccessMode,
+    caller: &Caller<'_>,
+) -> Result<Decision, ServerError> {
+    let user = match standing {
+        Some(standing) => standing.modes(caller)?,
+        None => BTreeSet::new(),
+    };
+    Ok(if user.contains(&required) {
+        Decision::Allow(user)
+    } else if caller.web_id.is_none() {
+        Decision::Unauthenticated
+    } else {
+        Decision::Forbidden
+    })
+}
+
 /// A store fault while deciding is a 503, never an answer about access.
 pub(crate) fn unavailable(error: ServerError) -> ServerError {
     match error {
@@ -315,28 +334,7 @@ impl<'a, S: Store> AcpAuthorizer<'a, S> {
         }
     }
 
-    /// Whether `caller` holds `required`, by the `candidates` a read plan found (`rows`).
-    pub(crate) async fn authorize(
-        &self,
-        required: AccessMode,
-        caller: &Caller<'_>,
-        candidates: &[AclCandidate],
-        rows: &[(String, Option<String>)],
-    ) -> Result<Decision, ServerError> {
-        let user = match self.standing(candidates, rows).await? {
-            Some(standing) => standing.modes(caller)?,
-            None => BTreeSet::new(),
-        };
-        Ok(if user.contains(&required) {
-            Decision::Allow(user)
-        } else if caller.web_id.is_none() {
-            Decision::Unauthenticated
-        } else {
-            Decision::Forbidden
-        })
-    }
-
-    /// [`authorize`](Self::authorize) for a read, with both `WAC-Allow` audiences.
+    /// The decision for a read, with both `WAC-Allow` audiences.
     pub(crate) async fn authorize_read(
         &self,
         required: AccessMode,
@@ -360,7 +358,7 @@ impl<'a, S: Store> AcpAuthorizer<'a, S> {
 
     /// What the ACRs in force decide for the resource `candidates` starts at, or `None` when no
     /// ACR governs it.
-    async fn standing(
+    pub(crate) async fn standing(
         &self,
         candidates: &[AclCandidate],
         rows: &[(String, Option<String>)],
@@ -567,7 +565,10 @@ impl Loaded {
         let parsed = classify(Some(content_type)).and_then(|f| parse_to_triples(f, body, iri));
         match parsed {
             Ok(triples) => self.documents.push((iri.to_string(), triples)),
-            Err(_) => self.withheld = true,
+            Err(error) => {
+                super::report_unparsed(iri, &error);
+                self.withheld = true;
+            }
         }
     }
 

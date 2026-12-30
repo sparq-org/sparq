@@ -282,8 +282,9 @@
   features: "odrl-authz,solid-authz-trust,backup"
   test: true
 
-# Executor for src/n3_patch.rs, tests/gsp_patch.rs and tests/shacl_validate.rs.
+# Executor for src/n3_patch.rs, tests/gsp_patch.rs (the corpus sparq-lws-core also answers) and
+# tests/shacl_validate.rs. `query-registry` is on so the running-query text of a patch compiles too.
 - name: "sparq-server (n3-patch, shacl)"
   crate: "sparq-server"
-  features: "n3-patch,shacl"
+  features: "n3-patch,shacl,query-registry"
   test: true
