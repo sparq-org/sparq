@@ -133,6 +133,10 @@ topk-lazy-strkey = ["sparq-engine/topk-lazy-strkey"]
 # join), named-graph output (`rr:graphMap`/`rr:graph` → N-Quads + a dataset load) and
 # `--row-provenance`. Enable with `cargo build -p sparq-cli --features tabular`.
 tabular = ["dep:json-event-parser"]
+# `tabular-sqlite` lets `tabular` read SQLite files too. OFF by default and apart from `tabular`,
+# because it compiles the C library of SQLite.
+# Enable with `cargo build -p sparq-cli --features tabular-sqlite`.
+tabular-sqlite = ["tabular", "dep:rusqlite"]
 # (sq-lsp7k.28) `diff <file-a> <file-b> [--exact]` compares the two RDF
 # triple sets and emits a deterministic N-Triples patch. OFF by default: without this
 # feature the dispatch arm, implementation, and subprocess contract tests are absent.
@@ -243,6 +247,11 @@ oxrdf.workspace = true
 sparq-codec = { path = "../sparq-codec", version = "0.2.0" }
 # Behind the opt-in `tabular` feature only: reads JSON files as a stream of events.
 json-event-parser = { version = "0.2", optional = true }
+# Behind the opt-in `tabular-sqlite` feature only: reads SQLite files. `bundled` compiles the C
+# library that comes with the crate, so the result does not depend on one that is installed.
+# `hooks` (the authorizer) and `limits` restrict what a query of a mapping may do. 0.41 and later
+# need Rust 1.89, above the workspace's `rust-version`.
+rusqlite = { version = "0.40.2", default-features = false, features = ["bundled", "column_decltype", "hooks", "limits"], optional = true }
 # Direct mmap for the compression probe (measure-first sizing of permutation indexes).
 memmap2 = { workspace = true }
 

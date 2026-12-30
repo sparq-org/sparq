@@ -51,6 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--allow-remote-contexts HOSTS`.
 - **sparq-cli:** `tabular` (feature `tabular`) reads JSON and JSON Lines files with an RML mapping,
   in the current and the first RML vocabulary, and joins them with CSV files (#8091).
+- **sparq-cli:** the opt-in feature `tabular-sqlite` lets `tabular` read SQLite files: a direct
+  mapping of all tables with their keys and foreign keys, and tables, views and queries
+  (`rr:sqlQuery`) in R2RML and RML mappings (#8091).
 - **sparq-py:** `expand`, `compact`, `flatten` and `frame`, and `context`, `frame` and
   `options` for `Graph.serialize`.
 - **sparq-wasm, @sparq-org/sparq:** `SparqStore.fromStream` loads a document from the

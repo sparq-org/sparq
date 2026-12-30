@@ -66,6 +66,15 @@
   features: "tabular"
   test: true
 
+# `tabular-sqlite` adds SQLite files to `tabular` and compiles the C library of SQLite, so it is
+# a feature of its own. The leg above covers a build without it: `tabular/no_sqlite.rs` and the
+# message that names the missing feature. This one runs tests/tabular_sqlite_cli.rs and the unit
+# tests of `tabular/sqlite.rs`.
+- name: "sparq-cli (tabular-sqlite)"
+  crate: "sparq-cli"
+  features: "tabular-sqlite"
+  test: true
+
 # sq-lsp7k.28: the deterministic RDF triple-set `diff` subcommand and its
 # subprocess contract suite are compiled only when this default-OFF feature is enabled.
 - name: "sparq-cli (diff)"

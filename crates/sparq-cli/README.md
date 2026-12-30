@@ -80,16 +80,16 @@ cargo run --release -p sparq-cli --features ql -- query data.ttl turtle --reason
   rewritings exceeding 100,000 distinct CQs, a missing feature and `reason … ql` exit 2.
   Each consistency query gets a separate limit. Exceeding it leaves that axiom unchecked.
 - **`tabular <file[.gz|.zst|.bz2]> …`** *(opt-in `tabular` feature; sq-lsp7k.8)* —
-  **materializing import of CSV and JSON**: stream the records through a direct mapping (CSV:
-  subject IRI template `{col}`/`{_row}` via `--template`, per-column predicates, `xsd` datatype
-  inference, per-row `rdf:type`) or a mapping document (`--mapping <map.ttl>`) into a loaded graph
-  (`--query` runs SPARQL in the same shot) or a file (`--out out.nt[.gz|.zst|.bz2]`). Mappings are
-  **R2RML** over CSV (`rr:tableName` = file stem) or [**RML**](https://w3id.org/rml/core/spec) over
-  JSON and CSV (`rml:source` = file name, JSONPath iterators and references). Large files stream;
-  a mapping reads only files that are arguments. **Joins** between any two files run as a keyed
+  **materializing import of CSV and JSON, and with `tabular-sqlite` of SQLite files**: map the records
+  into a loaded graph (`--query` runs SPARQL in the same shot) or a file (`--out out.nt[.gz|.zst|.bz2]`).
+  The direct mapping needs no other input: a CSV row gets an IRI from `--template` and inferred `xsd`
+  datatypes, an SQLite row an IRI from its primary key, its declared types, and links for foreign keys.
+  A mapping (`--mapping <map.ttl>`) is **R2RML** over CSV files and SQLite tables, views and queries, or
+  [**RML**](https://w3id.org/rml/core/spec), also over JSON (JSONPath iterators and references). Large files
+  stream; a mapping reads only files that are arguments. **Joins** between any two files run as a keyed
   hash join over a one-pass parent index, **graph maps** give N-Quads and a dataset load, and
-  `--row-provenance` adds `prov:wasDerivedFrom` the source row. Every other construct is a loud
-  error. Queries on a live database (`rr:sqlQuery`) are out of scope: sparq materializes.
+  `--row-provenance` adds `prov:wasDerivedFrom` the source row. Every other construct is a loud error.
+  Queries on a database server are out of scope: sparq materializes.
 - **`terse <query | ->`** *(opt-in `terse` feature; sq-vczh2)* — transpile a terse query
   (the `K:<name>` keyword layer over canonical SPARQL) into the **canonical SPARQL** it expands to,
   printing the verifiable JSON `{ canonical_sparql, keywords, resolutions, warnings, legendVersion }`

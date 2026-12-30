@@ -1,6 +1,7 @@
 //! (sq-lsp7k.8, epic sq-lsp7k) MATERIALIZING tabular→RDF import — the `tabular`
-//! subcommand: CSV **direct mapping** + the **R2RML materializing subset** over CSV logical
-//! tables + **RML** over JSON and CSV files. sparq's counter-story to SQL virtualization platforms is *import fast, reload fast*:
+//! subcommand: the **direct mapping** of CSV and SQLite files + the **R2RML materializing
+//! subset** over the same files + **RML**, which adds JSON files. sparq's counter-story to SQL
+//! virtualization platforms is *import fast, reload fast*:
 //! CSV rows stream through a first-party RFC-4180 reader, are mapped row-by-row to N-Triples
 //! chunks, and feed the existing parallel N-Triples ingest (`Graph::load_reader_parallel`) —
 //! no whole-file buffering at any stage, and `.csv.gz`/`.csv.zst`/`.csv.bz2` reuse
@@ -17,8 +18,12 @@
 //! - each row gets `rdf:type <base><table>` (override with `--class <iri>`, drop with
 //!   `--class none`).
 //!
+//! An SQLite file has types and keys of its own, so its direct mapping differs: see `sqlite.rs`.
+//! That module needs the feature `tabular-sqlite`.
+//!
 //! **R2RML subset** (`--mapping <r2rml.ttl>`): logical tables are CSV files bound by
-//! `rr:tableName` = file stem (or an explicit `name=path` positional). Supported:
+//! `rr:tableName` = file stem (or an explicit `name=path` positional), and the tables, views and
+//! queries (`rr:sqlQuery`) of an SQLite file. Supported:
 //! `rr:logicalTable`/`rr:tableName`, `rr:subjectMap`/`rr:subject`, `rr:class`,
 //! `rr:predicateObjectMap`, `rr:predicateMap`/`rr:predicate`, `rr:objectMap`/`rr:object`,
 //! `rr:template` (IRI-safe percent-encoding of substituted values in IRI maps),
@@ -26,15 +31,15 @@
 //! `rr:language`, plus — (sq-u1z86) — **cross-CSV joins**
 //! (`rr:parentTriplesMap` + `rr:joinCondition`/`rr:child`/`rr:parent`) and **named-graph
 //! output** (`rr:graphMap`/`rr:graph`). Everything else in the `rr:` namespace — notably
-//! `rr:sqlQuery`, `rr:sqlVersion`, `rr:inverseExpression` — is a LOUD error (fail-closed),
-//! never a silent skip. An empty CSV cell is NULL per R2RML: the term map generates no term
+//! `rr:inverseExpression` — is a LOUD error (fail-closed), never a silent skip. An empty CSV
+//! cell is NULL per R2RML: the term map generates no term
 //! and the triple (or the whole row, for a subject map) is skipped. Column-valued literals
 //! stay plain strings (CSV's natural datatype) unless the mapping says
 //! `rr:datatype`/`rr:language` — datatype inference is a direct-mapping convenience only,
 //! never applied to R2RML output.
 //!
 //! **RML** (`--mapping` too): a triples map with an `rml:logicalSource` instead of an
-//! `rr:logicalTable` reads a JSON or CSV file, with the terms of the current vocabulary
+//! `rr:logicalTable` reads a JSON, CSV or SQLite file, with the terms of the current vocabulary
 //! (`http://w3id.org/rml/`) or of the first one (`http://semweb.mmlab.be/ns/rml#` next to `rr:`).
 //! Both map onto the same compiled form as R2RML, so everything here holds for them. What RML
 //! adds: a reference gives any number of values, and a term map then gives a term for each (a
@@ -64,9 +69,10 @@
 //! **Row provenance** (`--row-provenance`, both modes): every generated subject also gets
 //! `prov:wasDerivedFrom <base><table>/row/{_row}>` — the SAME row IRI the direct mapping's
 //! default subject template produces, so a custom-template or R2RML subject stays linked to
-//! the exact source row. Emitted into the row's graph(s), so it follows `rr:graphMap`.
+//! the exact source row. Emitted into the row's graph(s), so it follows `rr:graphMap`. For a
+//! table of an SQLite file it is the IRI that the direct mapping gives the row.
 //!
-//! SQL-connection R2RML (virtualization — a deliberate non-goal; sparq's counter-story is
+//! SQL-connection R2RML (queries on a live database, virtualization — a deliberate non-goal; sparq's counter-story is
 //! materializing import) and a GUI import wizard are explicitly OUT of scope (follow-ons
 //! live in the bead tree under epic sq-lsp7k / sq-ixc3).
 
@@ -75,6 +81,11 @@ use std::io::{Read, Write};
 use std::time::Instant;
 
 mod json;
+#[cfg(feature = "tabular-sqlite")]
+mod sqlite;
+#[cfg(not(feature = "tabular-sqlite"))]
+#[path = "tabular/no_sqlite.rs"]
+mod sqlite;
 
 const RR: &str = "http://www.w3.org/ns/r2rml#";
 /// The two vocabularies of RML: the current one, and the first one, which extends R2RML terms.
@@ -635,9 +646,8 @@ struct CompiledMap {
     /// `rr:graphMap`/`rr:graph` on the SUBJECT map: scopes the class + provenance triples and
     /// unions into every predicate-object map's graphs.
     graphs: Vec<TermSpec>,
-    /// `--row-provenance`: the row-IRI prefix (`<base><table>/row/`), completed with the
-    /// 1-based data-row number.
-    provenance: Option<String>,
+    /// `--row-provenance`: the IRI of the source row, `<base><table>/row/{_row}` for a file.
+    provenance: Option<TermSpec>,
     /// Resolve relative generated IRIs against this (simple prefix concatenation).
     base: Option<String>,
     /// Expected record width (= header width); a ragged row is a loud error. Set when the
@@ -673,7 +683,7 @@ fn resolve_col(name: &str, header: &[String]) -> Result<usize, String> {
             _ => {}
         }
     }
-    Err(format!("column {name:?} not found in CSV header {header:?}"))
+    Err(format!("column {name:?} not found, the columns are {header:?}"))
 }
 
 /// Finds the column that a reference in a mapping means.
@@ -1009,15 +1019,18 @@ fn emit_row(map: &CompiledMap, row: &Record, row_num: u64, out: &mut String) -> 
     // rule R2RML gives a NULL object, never a silent default-graph fallback that would put data
     // somewhere the mapping did not ask for).
     if !(s_graphs.labels.is_empty() && s_graphs.null_seen) {
-        let provenance = map
-            .provenance
-            .as_ref()
-            .map(|prefix| (format!("<{PROV_WAS_DERIVED_FROM}>"), format!("<{prefix}{row_num}>")));
+        let mut source_row = None;
+        if let Some(spec) = &map.provenance {
+            each_term(spec, row, row_num, base, &mut |t| {
+                source_row = Some((format!("<{PROV_WAS_DERIVED_FROM}>"), nt_term(&t)));
+                Ok(())
+            })?;
+        }
         for s_nt in &subjects {
             for cls in &map.classes {
                 push_stmt(out, s_nt, RDF_TYPE_NT, cls, &s_graphs.labels);
             }
-            if let Some((p_nt, o_nt)) = &provenance {
+            if let Some((p_nt, o_nt)) = &source_row {
                 push_stmt(out, s_nt, p_nt, o_nt, &s_graphs.labels);
             }
             too_much(out)?;
@@ -1095,6 +1108,7 @@ struct Source {
 enum Input {
     Csv { header: Vec<String>, rows: RowIter },
     Json(json::JsonSource),
+    Sqlite(sqlite::SqliteSource),
 }
 
 impl Source {
@@ -1109,6 +1123,7 @@ impl Source {
         match &mut self.input {
             Input::Csv { header, .. } => resolve_col(reference, header),
             Input::Json(source) => source.resolve(reference),
+            Input::Sqlite(source) => source.resolve(reference),
         }
     }
 
@@ -1116,6 +1131,7 @@ impl Source {
         match &self.input {
             Input::Csv { header, .. } => header.len(),
             Input::Json(source) => source.width(),
+            Input::Sqlite(source) => source.width(),
         }
     }
 
@@ -1123,6 +1139,7 @@ impl Source {
         let rows = match self.input {
             Input::Csv { rows, .. } => rows,
             Input::Json(source) => source.rows()?,
+            Input::Sqlite(source) => source.rows(),
         };
         Ok(without_nulls(rows, self.nulls))
     }
@@ -1253,7 +1270,7 @@ fn compile_direct(header: &[String], table: &str, opts: &DirectOpts) -> Result<C
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let provenance = opts.provenance.then(|| row_iri_prefix(&opts.base, table)).transpose()?;
+    let provenance = opts.provenance.then(|| row_term(&opts.base, table)).transpose()?;
     Ok(CompiledMap {
         subject,
         classes,
@@ -1265,12 +1282,15 @@ fn compile_direct(header: &[String], table: &str, opts: &DirectOpts) -> Result<C
     })
 }
 
-/// The `--row-provenance` row-IRI prefix for one table: `<base><table>/row/`, validated once
+/// The `--row-provenance` IRI of the rows of one file: `<base><table>/row/{_row}`, validated once
 /// at compile time (against row 1) so a bad `--base` fails before any row is emitted.
-fn row_iri_prefix(base: &str, table: &str) -> Result<String, String> {
+fn row_term(base: &str, table: &str) -> Result<TermSpec, String> {
     let prefix = format!("{base}{}/row/", iri_safe(table));
     check_iri(&format!("{prefix}1"))?;
-    Ok(prefix)
+    Ok(TermSpec {
+        value: ValueSpec::Template(vec![TplPart::Text(prefix), TplPart::Row]),
+        kind: TermKind::Iri(IriKind::Iri),
+    })
 }
 
 /// Header sanity: no empty and no duplicate column names (both would map ambiguously).
@@ -1300,8 +1320,8 @@ struct RrGraph {
 }
 
 /// The terms that R2RML and both versions of RML share. Any OTHER term of these vocabularies in
-/// a mapping is a loud error (fail-closed): `rr:sqlQuery`, `rr:inverseExpression`,
-/// `rml:logicalTarget`, … are all rejected, never silently skipped.
+/// a mapping is a loud error (fail-closed): `rr:inverseExpression`, `rml:logicalTarget`, … are
+/// all rejected, never silently skipped.
 const SHARED_TERMS: &[&str] = &[
     "subjectMap",
     "subject",
@@ -1325,7 +1345,7 @@ const SHARED_TERMS: &[&str] = &[
     "graph",
 ];
 /// The supported terms that only R2RML has.
-const RR_TERMS: &[&str] = &["logicalTable", "tableName", "column"];
+const RR_TERMS: &[&str] = &["logicalTable", "tableName", "sqlQuery", "sqlVersion", "column"];
 /// The supported terms that only RML has.
 const RML_TERMS: &[&str] = &[
     "logicalSource",
@@ -1360,8 +1380,8 @@ fn mapping_term(iri: &str) -> Result<Option<&str>, String> {
     }
     Err(if iri.starts_with(RR) {
         format!(
-            "unsupported R2RML construct rr:{local} — this materializing subset covers CSV logical tables only \
-             (no rr:sqlQuery / rr:sqlVersion / rr:inverseExpression: SQL-connection R2RML is out of scope)"
+            "unsupported R2RML construct rr:{local} — this materializing subset covers CSV and SQLite files only \
+             (no rr:inverseExpression, no live databases)"
         )
     } else {
         format!("unsupported RML construct rml:{local}")
@@ -1396,6 +1416,8 @@ impl RrGraph {
 enum Logical {
     /// `rr:logicalTable` with `rr:tableName`, without the `"` around a delimited name.
     Table(String),
+    /// `rr:logicalTable` with `rr:sqlQuery`.
+    Query(String),
     /// `rml:logicalSource` with a file.
     File { file: String, format: Format, nulls: Vec<String> },
 }
@@ -1404,12 +1426,17 @@ enum Logical {
 enum Format {
     Csv,
     Json { iterator: Option<String> },
+    /// `rml:SQL2008Table`: the name of a table.
+    SqlTable(String),
+    /// `rml:SQL2008Query`
+    SqlQuery(String),
 }
 
 impl std::fmt::Display for Logical {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Logical::Table(name) => write!(f, "table {name:?}"),
+            Logical::Query(sql) => write!(f, "query {sql:?}"),
             Logical::File { file, .. } => write!(f, "source {file:?}"),
         }
     }
@@ -1511,16 +1538,35 @@ fn parse_mapping(mapping_ttl: &str) -> Result<Mapping, String> {
 }
 
 fn logical_table(rr: &RrGraph, node: &str, lt: &str) -> Result<Logical, String> {
-    let name = rr
-        .text1(lt, "tableName")?
-        .ok_or_else(|| format!("logical table of {node} has no rr:tableName (CSV logical tables only)"))?;
-    Ok(Logical::Table(name.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(&name).to_owned()))
+    let version = rr.props(lt, "sqlVersion").next().is_some();
+    match (rr.text1(lt, "tableName")?, rr.text1(lt, "sqlQuery")?) {
+        // The version only says how the author wrote the query. It asks nothing of the reader.
+        (None, Some(sql)) => Ok(Logical::Query(sql)),
+        (Some(_), _) if version => Err(format!("rr:sqlVersion of {node} needs an rr:sqlQuery")),
+        (Some(name), None) => Ok(Logical::Table(undelimited(&name))),
+        (Some(_), Some(_)) => Err(format!("logical table of {node} has both rr:tableName and rr:sqlQuery")),
+        (None, None) => Err(format!("logical table of {node} has no rr:tableName or rr:sqlQuery")),
+    }
+}
+
+/// An SQL name without the `"` around it.
+fn undelimited(name: &str) -> String {
+    match name.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        Some(inner) => inner.replace("\"\"", "\""),
+        None => name.to_owned(),
+    }
 }
 
 /// An `rml:logicalSource`: `rml:source` is the name of a file, or a resource with an `rml:path`.
 fn logical_source(rr: &RrGraph, node: &str, ls: &str) -> Result<Logical, String> {
     let source =
         rr.prop1(ls, "source")?.ok_or_else(|| format!("logical source of {node} has no rml:source"))?;
+    if let Some(p) = ["tableName", "sqlQuery"].iter().find(|p| rr.props(ls, p).next().is_some()) {
+        return Err(format!(
+            "logical source of {node} has rr:{p}: give a table or query as rml:iterator, with \
+             rml:referenceFormulation rml:SQL2008Table or rml:SQL2008Query"
+        ));
+    }
     let mut nulls = Vec::new();
     let file = match source {
         oxrdf::Term::Literal(l) => l.value().to_owned(),
@@ -1557,8 +1603,20 @@ fn logical_source(rr: &RrGraph, node: &str, ls: &str) -> Result<Logical, String>
         "JSONPath" => Format::Json { iterator },
         "CSV" if iterator.is_none() => Format::Csv,
         "CSV" => return Err(format!("the CSV source of {node} must not have an rml:iterator")),
+        "SQL2008Table" | "SQL2008Query" => {
+            let sql = iterator.ok_or_else(|| {
+                format!("the rml:{formulation} source of {node} needs a table or query as its rml:iterator")
+            })?;
+            if formulation == "SQL2008Table" {
+                Format::SqlTable(undelimited(&sql))
+            } else {
+                Format::SqlQuery(sql)
+            }
+        }
         other => {
-            return Err(format!("unsupported rml:referenceFormulation {other} of {node} (CSV and JSONPath work)"))
+            return Err(format!(
+                "unsupported rml:referenceFormulation {other} of {node} (CSV, JSONPath, SQL2008Table and SQL2008Query work)"
+            ))
         }
     };
     Ok(Logical::File { file, format, nulls })
@@ -1769,13 +1827,13 @@ fn base_of(rr: &RrGraph, tm_key: &str, base: Option<&str>) -> Result<Option<Stri
 type SourceOpener<'a> = &'a mut dyn FnMut(&Logical) -> Result<Source, String>;
 
 /// Compile one triples map against its source. `provenance` is the `--row-provenance`
-/// row-IRI prefix for THIS source (`None` = off); `open` resolves parent sources for joins.
+/// row IRI for THIS source (`None` = off); `open` resolves parent sources for joins.
 fn compile_tm(
     m: &Mapping,
     tm_key: &str,
     src: &mut Source,
     base: Option<&str>,
-    provenance: Option<&str>,
+    provenance: Option<TermSpec>,
     open: SourceOpener,
 ) -> Result<CompiledMap, String> {
     let rr = &m.rr;
@@ -1819,7 +1877,7 @@ fn compile_tm(
         classes,
         poms,
         graphs,
-        provenance: provenance.map(str::to_owned),
+        provenance,
         base: base_of(rr, tm_key, base)?,
         width: src.width(),
     })
@@ -1945,17 +2003,19 @@ fn die(msg: impl std::fmt::Display) -> ! {
 fn usage() -> ! {
     eprintln!(
         "usage: sparq-cli tabular <file[.gz|.zst|.bz2]> [<name>=<file> ...] [flags]\n\
-         \n  direct mapping (default, CSV files only):\
+         \n  Reads CSV, JSON and (built with --features tabular-sqlite) SQLite files.\
+         \n  direct mapping (default; a JSON file needs a mapping):\
          \n    --base <iri>        vocabulary/subject base (default http://example.com/)\
-         \n    --template <tpl>    subject IRI template; {{col}} + {{_row}} placeholders\
+         \n    --template <tpl>    CSV: subject IRI template; {{col}} + {{_row}} placeholders\
          \n                        (default <base><table>/row/{{_row}})\
-         \n    --class <iri|none>  per-row rdf:type (default <base><table>)\
-         \n    --no-infer          disable datatype inference (all cells plain strings)\
+         \n    --class <iri|none>  per-row rdf:type (default <base><table>); SQLite: none only\
+         \n    --no-infer          no datatypes (all cells plain strings)\
+         \n    <table>=<file.db>   only this table of an SQLite file (default: all)\
          \n  R2RML and RML:\
-         \n    --mapping <map.ttl> execute the mapping (CSV logical tables bound by\
-         \n                        rr:tableName = file stem, or explicit <name>=<csv>;\
-         \n                        JSON and CSV files bound by rml:source = file name, or\
-         \n                        explicit <source>=<file>)\
+         \n    --mapping <map.ttl> execute the mapping (rr:tableName = CSV file stem, explicit\
+         \n                        <name>=<csv>, or a table or view of an SQLite file;\
+         \n                        rr:sqlQuery runs on the SQLite file; rml:source = file\
+         \n                        name, or explicit <source>=<file>)\
          \n                        joins (rr:parentTriplesMap + rr:joinCondition) and named\
          \n                        graphs (rr:graphMap/rr:graph -> N-Quads) are supported\
          \n  common:\
@@ -2095,6 +2155,44 @@ fn open_csv(path: &str, sep: u8) -> Result<(Vec<String>, FileRows), String> {
 
 type ChunkIter = Box<dyn Iterator<Item = Result<String, String>> + Send>;
 
+/// A file from the command line.
+struct InputFile {
+    /// The `<name>` of `<name>=<path>`.
+    name: Option<String>,
+    path: String,
+    /// Set for an SQLite file. All its tables and queries are read in one transaction.
+    database: Option<sqlite::Database>,
+}
+
+impl InputFile {
+    fn open((name, path): &(Option<String>, String)) -> Result<InputFile, String> {
+        let database = if is_sqlite(path)? { Some(sqlite::Database::open(path)?) } else { None };
+        Ok(InputFile { name: name.clone(), path: path.clone(), database })
+    }
+
+    /// The table that a CSV file stands for.
+    fn table(&self) -> String {
+        self.name.clone().unwrap_or_else(|| table_stem(&self.path))
+    }
+}
+
+/// Is this an SQLite file? That is decided by its first bytes, whatever its name is. A pipe or
+/// descriptor is left alone, because its start can be read only once.
+fn is_sqlite(path: &str) -> Result<bool, String> {
+    let regular = std::fs::metadata(path).is_ok_and(|m| m.is_file());
+    if !regular || crate::is_descriptor_or_device_path(std::path::Path::new(path)) {
+        return Ok(false);
+    }
+    // A file that can't be read is reported when it is opened for its content.
+    let Ok(mut reader) = sparq_codec::open(path) else { return Ok(false) };
+    let mut start = [0; 16];
+    let found = reader.read_exact(&mut start).is_ok() && &start == b"SQLite format 3\0";
+    if found && reader.codec().is_some() {
+        return Err(format!("{path} is a compressed SQLite file, decompress it first"));
+    }
+    Ok(found)
+}
+
 /// Which file an `rml:source` names: the one given as `<source>=<path>` or by the same path,
 /// else the only one with the same file name. A mapping never opens a file by itself.
 fn bind_source(files: &[(Option<String>, String)], source: &str) -> Result<usize, String> {
@@ -2121,19 +2219,49 @@ fn bind_source(files: &[(Option<String>, String)], source: &str) -> Result<usize
 }
 
 /// Opens the file behind a logical source.
-fn open_source(logical: &Logical, path: &str, sep: u8) -> Result<Source, String> {
+fn open_source(logical: &Logical, file: &InputFile, sep: u8) -> Result<Source, String> {
+    let path = &file.path;
     let (format, nulls) = match logical {
-        Logical::Table(_) => (&Format::Csv, Vec::new()),
-        Logical::File { format, nulls, .. } => (format, nulls.clone()),
+        Logical::Table(name) if file.database.is_some() => (Format::SqlTable(name.clone()), Vec::new()),
+        Logical::Table(_) => (Format::Csv, Vec::new()),
+        Logical::Query(sql) => (Format::SqlQuery(sql.clone()), Vec::new()),
+        Logical::File { format, nulls, .. } => (format.clone(), nulls.clone()),
     };
-    let input = match format {
-        Format::Csv => {
+    let input = match (format, &file.database) {
+        (Format::SqlTable(name), Some(database)) => Input::Sqlite(database.table(&name)?),
+        (Format::SqlQuery(sql), Some(database)) => Input::Sqlite(database.query(&sql)?),
+        (Format::SqlTable(_) | Format::SqlQuery(_), None) => {
+            return Err(format!("{path} is not an SQLite file, so it has no tables or queries"))
+        }
+        (Format::Csv | Format::Json { .. }, Some(_)) => {
+            return Err(format!(
+                "{path} is an SQLite file: its rml:referenceFormulation has to be rml:SQL2008Table or rml:SQL2008Query"
+            ))
+        }
+        (Format::Csv, None) => {
             let (header, rows) = open_csv(path, sep)?;
             Source::csv(header, rows)?.input
         }
-        Format::Json { iterator } => Input::Json(json::JsonSource::new(path, iterator.as_deref())?),
+        (Format::Json { iterator }, None) => Input::Json(json::JsonSource::new(path, iterator.as_deref())?),
     };
     Ok(Source { input, nulls })
+}
+
+/// The `--row-provenance` IRI of the records of a logical source.
+fn source_row(logical: &Logical, file: &InputFile, base: &str, src: &mut Source) -> Result<TermSpec, String> {
+    let (Input::Sqlite(rows), Some(database)) = (&mut src.input, &file.database) else {
+        let table = match logical {
+            Logical::Table(name) => name.clone(),
+            _ => file.table(),
+        };
+        return row_term(base, &table);
+    };
+    match logical {
+        Logical::Table(table) | Logical::File { format: Format::SqlTable(table), .. } => {
+            database.row_term(table, base, rows)
+        }
+        _ => Err("--row-provenance needs a table: the result of a query has no rows of its own".into()),
+    }
 }
 
 /// Drops the values that `rml:null` declares as NULL.
@@ -2154,23 +2282,48 @@ fn without_nulls(rows: RowIter, nulls: Vec<String>) -> RowIter {
     }))
 }
 
-/// Which CSV a logical table name binds to: exact file-stem (or `<name>=<path>`) match first,
-/// then a unique case-insensitive one; ambiguity and misses are loud.
-fn bind_table(bound: &[(String, String)], table: &str) -> Result<usize, String> {
-    let exact: Vec<usize> = (0..bound.len()).filter(|&i| bound[i].0 == table).collect();
-    match exact.len() {
-        1 => return Ok(exact[0]),
-        0 => {}
-        _ => return Err(format!("logical table {table:?} matches multiple CSV files")),
+/// Which file a logical table name binds to: a CSV file with that stem (or `<name>=<path>`), or
+/// an SQLite file with such a table. An exact match counts first, then a case-insensitive one;
+/// ambiguity and misses are loud.
+fn bind_table(files: &[InputFile], table: &str) -> Result<usize, String> {
+    let hits = |same: fn(&str, &str) -> bool| -> Vec<usize> {
+        let hit = |file: &InputFile| match &file.database {
+            // `people=shop.db` stands for that table alone.
+            Some(database) => {
+                file.name.as_deref().is_none_or(|name| same(name, table)) && database.has(table)
+            }
+            None => same(&file.table(), table),
+        };
+        (0..files.len()).filter(|&i| hit(&files[i])).collect()
+    };
+    let mut found = hits(|a, b| a == b);
+    if found.is_empty() {
+        found = hits(|a, b| a.eq_ignore_ascii_case(b));
     }
-    let ci: Vec<usize> = (0..bound.len()).filter(|&i| bound[i].0.eq_ignore_ascii_case(table)).collect();
-    match ci.len() {
-        1 => Ok(ci[0]),
-        0 => Err(format!(
-            "no CSV bound for logical table {table:?} (files: {:?}; bind explicitly with {table}=<path>)",
-            bound.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
-        )),
-        _ => Err(format!("logical table {table:?} matches multiple CSV files case-insensitively")),
+    match found[..] {
+        [i] => Ok(i),
+        [] => {
+            let mut known: Vec<String> = Vec::new();
+            for file in files {
+                match &file.database {
+                    Some(database) => known.extend(database.names().into_iter().map(str::to_owned)),
+                    None => known.push(file.table()),
+                }
+            }
+            Err(format!(
+                "no file has logical table {table:?} (tables: {known:?}; bind a CSV file explicitly with {table}=<path>)"
+            ))
+        }
+        _ => Err(format!("logical table {table:?} matches multiple files")),
+    }
+}
+
+/// Which file an `rr:sqlQuery` runs on: the only SQLite file.
+fn bind_query(files: &[InputFile]) -> Result<usize, String> {
+    match (0..files.len()).filter(|&i| files[i].database.is_some()).collect::<Vec<_>>()[..] {
+        [i] => Ok(i),
+        [] => Err("rr:sqlQuery needs an SQLite file as an argument; CSV files are read with rr:tableName".into()),
+        _ => Err("rr:sqlQuery needs exactly one SQLite file; with more, name the file in an rml:logicalSource".into()),
     }
 }
 
@@ -2193,12 +2346,19 @@ fn build_sources(f: &Flags) -> Result<(Vec<ChunkIter>, bool), String> {
                 infer: f.infer,
                 provenance: f.row_provenance,
             };
-            for (name, path) in &f.files {
-                if json::is_json(path) {
+            for file in &f.files {
+                let InputFile { name, path, database } = InputFile::open(file)?;
+                if let Some(database) = database {
+                    for (source, map) in database.direct(name.as_deref(), &opts)? {
+                        srcs.push(Box::new(MappedRows { rows: source.rows(), map, row_num: 0, failed: false }));
+                    }
+                    continue;
+                }
+                if json::is_json(&path) {
                     return Err(format!("{path}: a JSON file needs an RML mapping (--mapping <rml.ttl>)"));
                 }
-                let table = name.clone().unwrap_or_else(|| table_stem(path));
-                let (header, rows) = open_csv(path, f.sep)?;
+                let table = name.unwrap_or_else(|| table_stem(&path));
+                let (header, rows) = open_csv(&path, f.sep)?;
                 let map = compile_direct(&header, &table, &opts).map_err(|e| format!("{path}: {e}"))?;
                 let rows = Source::csv(header, rows)?.into_rows()?;
                 srcs.push(Box::new(MappedRows { rows, map, row_num: 0, failed: false }));
@@ -2210,43 +2370,43 @@ fn build_sources(f: &Flags) -> Result<(Vec<ChunkIter>, bool), String> {
                 .and_then(|mut r| r.read_to_string(&mut ttl))
                 .map_err(|e| format!("reading {mapping_path}: {e}"))?;
             let m = parse_mapping(&ttl)?;
-            // Bind each triples map's table name or source to a file.
-            let bound: Vec<(String, String)> = f
-                .files
-                .iter()
-                .map(|(name, path)| (name.clone().unwrap_or_else(|| table_stem(path)), path.clone()))
-                .collect();
+            // Bind each triples map's table, query or source to a file.
+            let files = f.files.iter().map(InputFile::open).collect::<Result<Vec<_>, _>>()?;
             let bind = |logical: &Logical| match logical {
-                Logical::Table(name) => bind_table(&bound, name),
+                Logical::Table(name) => bind_table(&files, name),
+                Logical::Query(_) => bind_query(&files),
                 Logical::File { file, .. } => bind_source(&f.files, file),
             };
-            let mut used = vec![false; bound.len()];
+            let mut used = vec![false; files.len()];
             {
                 // The opener the compiler also uses to PRE-SCAN a join's parent source — which
                 // is why a parent-only file counts as "used" and never warns.
                 let mut open = |logical: &Logical| -> Result<Source, String> {
                     let idx = bind(logical)?;
                     used[idx] = true;
-                    open_source(logical, &bound[idx].1, f.sep)
+                    open_source(logical, &files[idx], f.sep)
                 };
                 for (tm_key, logical) in &m.tms {
-                    let (table, path) = &bound[bind(logical)?];
-                    let table = match logical {
-                        Logical::Table(name) => name,
-                        Logical::File { .. } => table,
-                    };
+                    let file = &files[bind(logical)?];
                     let mut src = open(logical)?;
                     let provenance =
-                        f.row_provenance.then(|| row_iri_prefix(&base, table)).transpose()?;
-                    let map = compile_tm(&m, tm_key, &mut src, f.base.as_deref(), provenance.as_deref(), &mut open)
-                        .map_err(|e| format!("{path} ({logical}): {e}"))?;
+                        f.row_provenance.then(|| source_row(logical, file, &base, &mut src)).transpose()?;
+                    let map = compile_tm(&m, tm_key, &mut src, f.base.as_deref(), provenance, &mut open)
+                        .map_err(|e| format!("{} ({logical}): {e}", file.path))?;
                     quads |= map.uses_graphs();
                     srcs.push(Box::new(MappedRows { rows: src.into_rows()?, map, row_num: 0, failed: false }));
                 }
             }
-            for (i, (table, path)) in bound.iter().enumerate() {
-                if !used[i] {
-                    eprintln!("warning: {path} (table {table:?}) matched no triples map — it contributes nothing");
+            for (file, used) in files.iter().zip(used) {
+                if !used {
+                    let path = &file.path;
+                    match file.database {
+                        Some(_) => eprintln!("warning: {path} matched no triples map — it contributes nothing"),
+                        None => eprintln!(
+                            "warning: {path} (table {:?}) matched no triples map — it contributes nothing",
+                            file.table()
+                        ),
+                    }
                 }
             }
         }
@@ -2578,8 +2738,8 @@ mod tests {
             let mut src = open(logical)?;
             let Logical::Table(table) = logical else { unreachable!() };
             let prov =
-                provenance.then(|| row_iri_prefix("http://example.com/", table)).transpose()?;
-            let map = compile_tm(&m, tm_key, &mut src, None, prov.as_deref(), &mut open)?;
+                provenance.then(|| row_term("http://example.com/", table)).transpose()?;
+            let map = compile_tm(&m, tm_key, &mut src, None, prov, &mut open)?;
             for chunk in (MappedRows { rows: src.into_rows()?, map, row_num: 0, failed: false }) {
                 lines.extend(chunk?.lines().map(str::to_owned));
             }
@@ -2667,15 +2827,14 @@ mod tests {
         assert!(got.is_empty());
     }
 
-    /// SQL-connection R2RML stays a NON-GOAL: every construct that only makes sense against a
-    /// live SQL connection is still a loud, fail-closed error — never a silent skip.
+    /// What this subset leaves out is a loud, fail-closed error — never a silent skip.
     #[test]
     fn r2rml_unsupported_constructs_fail_closed() {
         for (frag, needle) in [
-            ("ex:TM rr:logicalTable [ rr:sqlQuery \"SELECT 1\" ] .", "rr:sqlQuery"),
+            ("ex:TM rr:logicalTable [ rr:sqlVersion rr:SQL2008 ] .", "no rr:tableName or rr:sqlQuery"),
             (
-                "ex:TM rr:logicalTable [ rr:tableName \"t\" ; rr:sqlVersion ex:SQL2008 ] .",
-                "rr:sqlVersion",
+                "ex:TM rr:logicalTable [ rr:tableName \"t\" ; rr:sqlVersion rr:SQL2008 ] .",
+                "needs an rr:sqlQuery",
             ),
             (
                 "ex:TM rr:logicalTable [ rr:tableName \"t\" ] ; rr:subjectMap [ rr:template \"http://e/{{x}}\" ; rr:inverseExpression \"{x} = 1\" ] .",
