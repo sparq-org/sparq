@@ -212,6 +212,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of it. (#7733)
 - **sparq-core:** saving or building a store over an earlier one removes its write-ahead
   logs, so the next open does not replay old records over the new data.
+- **sparq-vectors:** a filtered `vec:` query could use the filter of an earlier query after an
+  update that replaced triples without changing their number or the terms, and after a switch
+  to another dataset with the same terms. It then missed answers. Each query now derives its
+  filter from its own graph. `DiskAnnIndex::nearest_filtered` could return too few or wrong
+  neighbours when the matches lie away from the query; it now scans the matches in that case.
+  The default `FilterConfig::prefilter_floor` is 4,096 instead of 256. (#3194)
 
 - **sparq-reason-ql** now returns answers that require two projected variables to
   agree or a projected variable to equal a constant. Branch filters and VALUES see
