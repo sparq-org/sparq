@@ -636,7 +636,7 @@ jobs:
       # the fast lane is not what this lane needs).
       #
       # sq-5reoy: compiling zk/compose here now transitively fetches the
-      # released sparq_ieee754 git dependency (sparq-org/noir_IEEE754 @ v0.10.0) from
+      # released sparq_ieee754 git dependency (sparq-org/noir_IEEE754 @ v0.11.0) from
       # GitHub, exactly as it already fetches the poseidon v0.3.0 git dep — so this lane
       # needs network access to github.com on a cold ~/.nargo cache (the rust-cache above
       # does not cache ~/.nargo; nargo's own per-machine cache warms after the first fetch).
