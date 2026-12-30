@@ -110,7 +110,7 @@ the engine's FILTER / BIND / ORDER BY and join hot loops identical to pre-move c
 
 - `research/shared-eval-substrate.md` — the design record: what is shareable vs
   engine-private, the options considered, and the layered perf-neutrality proof.
-- `research/mechanized-proof-program.md` — the `compare` Kani harnesses' proof program (B-1).
+- `research/mechanized-proof-program.md` — the proof program of the `compare` (B-1) and merge-join (B-3) Kani harnesses.
 - `crates/sparq-core` — the storage substrate this crate's `Id` / dictionary types come from.
 - `crates/sparq-engine` — the consumer that keeps its planner private and calls the shared
   numeric + join kernels through a thin `Bindings`-side adapter.

@@ -278,48 +278,63 @@ pub fn merge_join_blocks<B: Budget>(
         if budget.exhausted(out.len()) {
             break;
         }
-        let (lv, rv) = (l[i][lk], r[j][rk]);
-        match lv.cmp(&rv) {
-            Ordering::Less => i += 1,
-            Ordering::Greater => j += 1,
-            Ordering::Equal => {
-                let mut i2 = i;
-                while i2 < l.len() && l[i2][lk] == lv {
-                    i2 += 1;
-                }
-                let mut j2 = j;
-                while j2 < r.len() && r[j2][rk] == rv {
-                    j2 += 1;
-                }
-                let start = out.len();
-                let mut until_poll = 1024;
-                for lrow in &l[i..i2] {
-                    for rrow in &r[j..j2] {
-                        // Count candidate pairs even if another shared column
-                        // rejects most of them. Keep the group boundary contract.
-                        if until_poll == 0 {
-                            if budget.poll_within_group() && budget.exhausted(start) {
-                                out.truncate(start);
-                                return;
-                            }
-                            until_poll = 1024;
+        let (i2, j2, equal) = merge_step(l, i, |row| row[lk], r, j, |row| row[rk]);
+        if equal {
+            let start = out.len();
+            let mut until_poll = 1024;
+            for lrow in &l[i..i2] {
+                for rrow in &r[j..j2] {
+                    // Count candidate pairs even if another shared column
+                    // rejects most of them. Keep the group boundary contract.
+                    if until_poll == 0 {
+                        if budget.poll_within_group() && budget.exhausted(start) {
+                            out.truncate(start);
+                            return;
                         }
-                        until_poll -= 1;
-                        if extra_shared.iter().all(|&(lc, rc)| lrow[lc] == rrow[rc]) {
-                            let mut row = lrow.clone();
-                            for &rc in right_only {
-                                row.push(rrow[rc]);
-                            }
-                            out.push(row);
-                            if drain(out) {
-                                return;
-                            }
+                        until_poll = 1024;
+                    }
+                    until_poll -= 1;
+                    if extra_shared.iter().all(|&(lc, rc)| lrow[lc] == rrow[rc]) {
+                        let mut row = lrow.clone();
+                        for &rc in right_only {
+                            row.push(rrow[rc]);
+                        }
+                        out.push(row);
+                        if drain(out) {
+                            return;
                         }
                     }
                 }
-                i = i2;
-                j = j2;
             }
+        }
+        (i, j) = (i2, j2);
+    }
+}
+
+/// Where a merge join continues after rows `i` and `j`, and whether the rows it passes on both
+/// sides all have the same key. If not, they have no match. Proved in `kani_proofs`.
+#[inline(always)]
+fn merge_step<R>(
+    left: &[R],
+    i: usize,
+    left_key: impl Fn(&R) -> Id,
+    right: &[R],
+    j: usize,
+    right_key: impl Fn(&R) -> Id,
+) -> (usize, usize, bool) {
+    let key = left_key(&left[i]);
+    match key.cmp(&right_key(&right[j])) {
+        Ordering::Less => (i + 1, j, false),
+        Ordering::Greater => (i, j + 1, false),
+        Ordering::Equal => {
+            let (mut i, mut j) = (i, j);
+            while i < left.len() && left_key(&left[i]) == key {
+                i += 1;
+            }
+            while j < right.len() && right_key(&right[j]) == key {
+                j += 1;
+            }
+            (i, j, true)
         }
     }
 }
@@ -1624,6 +1639,41 @@ mod tests {
         assert_eq!(lk, rk); // equal exactly when the join columns agree
     }
 
+    /// What `kani_proofs` leaves out: the loop around `merge_step` and the pairs of a block.
+    #[test]
+    fn merge_join_equals_a_nested_loop() {
+        // Every ascending list of up to four keys out of 0, 1 and 2.
+        let mut sides: Vec<Vec<Row>> = vec![vec![]];
+        for len in 0..4 {
+            let shorter: Vec<_> = sides
+                .iter()
+                .filter(|side| side.len() == len)
+                .cloned()
+                .collect();
+            for side in shorter {
+                for key in side.last().map_or(0, |last| last[0])..3 {
+                    let mut longer = side.clone();
+                    longer.push(row(&[key, len as Id % 2, 100 + len as Id]));
+                    sides.push(longer);
+                }
+            }
+        }
+        assert_eq!(sides.len(), 35);
+        for left in &sides {
+            for right in &sides {
+                let mut expected = Vec::new();
+                for l in left {
+                    for r in right.iter().filter(|r| l[..2] == r[..2]) {
+                        expected.push(row(&[l[0], l[1], l[2], r[2]]));
+                    }
+                }
+                let mut out = Vec::new();
+                merge_join(left, 0, right, 0, &[(1, 1)], &[2], &NoBudget, &mut out);
+                assert_eq!(out, expected, "{left:?} {right:?}");
+            }
+        }
+    }
+
     #[test]
     fn merge_join_greater_arm_advances_the_right_cursor() {
         // left's first key (3) EXCEEDS right's first key (1), so the Ordering::Greater arm
@@ -2268,5 +2318,54 @@ mod tests {
         dt.probe_emit(&probe, &keys, &NoBudget, &mut |b, _p| delta_out.push(b.clone()));
 
         assert_eq!(static_out, delta_out, "delta and static single-column joins must agree under the fast path");
+    }
+}
+
+// Run with `cargo kani -p sparq-substrate --features join`.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    const ROWS: usize = 8;
+
+    /// Up to `ROWS` keys in ascending order.
+    fn sorted(keys: &[Id; ROWS]) -> &[Id] {
+        let len = kani::any_where(|len| *len <= ROWS);
+        for i in 1..ROWS {
+            kani::assume(keys[i - 1] <= keys[i]);
+        }
+        &keys[..len]
+    }
+
+    /// Whether no row before `i` or `j` can match a row from `i` or `j` on.
+    fn clean(left: &[Id], i: usize, right: &[Id], j: usize) -> bool {
+        (i == 0 || j == right.len() || left[i - 1] < right[j])
+            && (j == 0 || i == left.len() || right[j - 1] < left[i])
+    }
+
+    /// The merge join finds each pair of rows with equal keys exactly once: it starts `clean`,
+    /// and from there each step moves forward, stays `clean`, and passes the matches of the
+    /// rows it leaves behind as one block.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn a_merge_step_misses_no_match() {
+        let (left, right) = (kani::any(), kani::any());
+        let (left, right) = (sorted(&left), sorted(&right));
+        let (i, j): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(i < left.len() && j < right.len() && clean(left, i, right, j));
+
+        let (i2, j2, equal) = merge_step(left, i, |k| *k, right, j, |k| *k);
+        assert!(i <= i2 && i2 <= left.len() && j <= j2 && j2 <= right.len() && i + j < i2 + j2);
+        assert!(clean(left, i2, right, j2));
+
+        let (x, y): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(i <= x && x < left.len() && j <= y && y < right.len());
+        let passed = x < i2 && y < j2;
+        if equal && passed {
+            assert!(left[x] == right[y]);
+        }
+        if left[x] == right[y] {
+            assert!(equal && passed || i2 <= x && j2 <= y);
+        }
     }
 }
