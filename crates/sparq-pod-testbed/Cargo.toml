@@ -1,0 +1,27 @@
+[package]
+name = "sparq-pod-testbed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+description = "Generated private Solid pods in one process, for tests of queries over many pods"
+
+[dependencies]
+axum = { version = "0.8", default-features = false }
+futures-util = { version = "0.3", default-features = false }
+spargebra = { workspace = true }
+sparq-core = { path = "../sparq-core" }
+sparq-fedclient = { path = "../sparq-fedclient", features = ["fedclient"] }
+sparq-lws-core = { path = "../sparq-lws-core", default-features = false, features = ["sparql-endpoint"] }
+sparq-server = { path = "../sparq-server", default-features = false, features = ["server"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+
+[dev-dependencies]
+# What the `federate` example of sparq-fedclient needs.
+oxrdf = { workspace = true }
+sparq-engine = { path = "../sparq-engine", features = ["service", "service-local"] }
+sparq-fedclient = { path = "../sparq-fedclient", features = ["pattern_probe"] }
+sparq-fedplan = { path = "../sparq-fedplan" }
