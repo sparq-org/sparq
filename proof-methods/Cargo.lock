@@ -2690,8 +2690,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-attest"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ciborium",
+ "const-oid 0.9.6",
+ "der 0.7.10",
+ "p384",
+ "ring",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "x509-cert",
+]
+
+[[package]]
 name = "sparq-canon"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "base16ct",
  "digest 0.10.7",
@@ -2708,7 +2726,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-core"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "hashbrown 0.17.1",
  "memchr",
@@ -2717,12 +2735,13 @@ dependencies = [
  "oxttl 0.2.3",
  "rayon",
  "rustc-hash",
+ "sparq-jsonld",
  "sparq-spargebra",
 ]
 
 [[package]]
 name = "sparq-engine"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "md-5",
  "oxiri",
@@ -2741,14 +2760,14 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
 ]
 
 [[package]]
 name = "sparq-merkle-suite"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "ark-ff",
  "ed25519-dalek",
@@ -2767,7 +2786,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-mpc"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "chacha20 0.10.2",
  "ed25519-dalek",
@@ -2840,7 +2859,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-query-protocol"
-version = "0.1.10"
+version = "0.2.0"
 
 [[package]]
 name = "sparq-spargebra"
@@ -2856,7 +2875,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "hashbrown 0.17.1",
  "oxrdf 0.3.3",
@@ -2867,7 +2886,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-vc"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "bs58",
@@ -2909,13 +2928,13 @@ dependencies = [
  "der 0.7.10",
  "p384",
  "ring",
- "rustls-pki-types",
  "rustls-webpki",
  "serde",
  "serde_bytes",
  "serde_json",
  "sha2 0.10.9",
  "signature 2.2.0",
+ "sparq-attest",
  "sparq-proved-evaluator-model",
  "sparq-vcq-disclosed",
  "sparq-vcq-tee-vbs-request",
@@ -2986,7 +3005,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-whir"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "ark-bn254",
  "ark-ff",
@@ -3003,7 +3022,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -3054,6 +3073,7 @@ dependencies = [
  "sha2 0.10.9",
  "signature 2.2.0",
  "spargebra",
+ "sparq-attest",
  "sparq-canon",
  "sparq-core",
  "sparq-engine",
@@ -3073,7 +3093,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-compose"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "libc",
@@ -3086,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-exact"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -3119,7 +3139,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-query"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3150,7 +3170,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zkrdf"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "bls12_381",
  "bls12_381_plus",

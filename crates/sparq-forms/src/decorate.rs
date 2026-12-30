@@ -2,7 +2,7 @@
 //! labels. Both follow from the data, so they are attached to a derived or an
 //! edited form afterwards, and never part of an edit.
 
-use crate::derive::{pick_literal, sh, target_of, RDFS_LABEL};
+use crate::derive::{pick_literal, sh, target_of, MAX_TEXT, RDFS_LABEL};
 use crate::description::{ComputedValues, FormDescription, FormValue, TermRef};
 use oxrdf::Term;
 use sparq_core::Graph;
@@ -38,6 +38,7 @@ pub(crate) fn attach(
     Decorator {
         graph: data,
         labels: Labels::new(GraphView::new(data), GraphView::new(shapes), model),
+        text: 0,
         shapes,
         expressions: None,
         evaluations: 0,
@@ -49,6 +50,8 @@ struct Decorator<'a> {
     graph: &'a Graph,
     shapes: &'a Graph,
     labels: Labels<'a>,
+    /// The bytes of the labels so far, against [`MAX_TEXT`].
+    text: usize,
     /// Parses the shapes graph, so only made for a form that needs it.
     expressions: Option<NodeExpressions<'a>>,
     evaluations: usize,
@@ -57,7 +60,7 @@ struct Decorator<'a> {
 impl Decorator<'_> {
     fn form(&mut self, form: &mut FormDescription) {
         let focus = form.focus.to_term().ok();
-        form.label = self.labels.of(&form.focus, form.shape.as_ref());
+        form.label = self.label(&form.focus, form.shape.as_ref());
         for field in form.groups.iter_mut().flat_map(|group| &mut group.fields) {
             let shape = field.property_shape.as_ref().map(TermRef::to_term);
             field.computed = match (&focus, shape) {
@@ -67,9 +70,19 @@ impl Decorator<'_> {
             for value in &mut field.values {
                 value.sub_forms_mut().for_each(|sub| self.form(sub));
                 let shape = value.nested.as_ref().and_then(|sub| sub.shape.as_ref());
-                value.label = self.labels.of(&value.term, shape);
+                value.label = self.label(&value.term, shape);
             }
         }
+    }
+
+    /// The label of `node`, or `None` once the labels are too much text or the time is up.
+    fn label(&mut self, node: &TermRef, shape: Option<&TermRef>) -> Option<String> {
+        if self.text > MAX_TEXT || sparq_shacl::with_query_budget(Default::default(), |_| ()).is_err() {
+            return None;
+        }
+        let label = self.labels.of(node, shape)?;
+        self.text = self.text.saturating_add(label.len());
+        (self.text <= MAX_TEXT).then_some(label)
     }
 
     fn computed(&mut self, focus: &Term, property: &Term) -> Option<ComputedValues> {
@@ -93,7 +106,7 @@ impl Decorator<'_> {
                     .map(|term| {
                         let term = TermRef::from_term(term);
                         FormValue {
-                            label: self.labels.of(&term, None),
+                            label: self.label(&term, None),
                             term,
                             ..Default::default()
                         }
@@ -177,5 +190,27 @@ impl<'a> Labels<'a> {
         paths
             .iter()
             .find_map(|path| pick_literal(path.values(&self.data, node)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_label_is_shown_a_limited_number_of_times() {
+        let graph = |ttl: &str| Graph::load_str(ttl, "turtle").unwrap();
+        let shapes = graph("@prefix sh: <http://www.w3.org/ns/shacl#> . <urn:S> sh:targetNode <urn:a> .");
+        let labels = |values: usize| {
+            let label = "x".repeat(160_000);
+            let values = (0..values).map(|i| format!("<urn:a> <urn:p> <urn:{i}> . <urn:{i}> <{RDFS_LABEL}> '{label}' . "));
+            let data = graph(&values.collect::<String>());
+            let focus = oxrdf::NamedNode::new_unchecked("urn:a").into();
+            let form = crate::derive_form(&data, &shapes, &focus, &Default::default());
+            let values = form.groups.iter().flat_map(|g| &g.fields).flat_map(|f| &f.values);
+            values.filter(|value| value.label.is_some()).count()
+        };
+        assert_eq!(labels(20), 20);
+        assert!((40..80).contains(&labels(80)));
     }
 }

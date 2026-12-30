@@ -99,3 +99,21 @@ fn minus_general_path_incompatible_bound_shared_var_keeps_row() {
     // ?s=a != ?s=b → incompatible ⇒ NOT removed.
     assert_eq!(result.rows.len(), 1, "incompatible bound ?s (a != b): left row must be kept");
 }
+
+/// Both paths stop when the query is cancelled. The caller's next check returns the cause.
+#[test]
+fn minus_stops_when_cancelled() {
+    let g = scratch();
+    let (a, b) = (id(&g, "http://ex/a"), id(&g, "http://ex/b"));
+    let cancelled = crate::QueryBudget::cancelled_by(std::sync::Arc::new(true.into()));
+    for key in [a, NO_ID] {
+        let rows = |cells: [Id; 2], n| {
+            Bindings::unsorted(vec![var("s"), var("t")], vec![Row::from_slice(&cells); n])
+        };
+        budget::with_budget(&cancelled, || {
+            minus_bindings(rows([b, key], 600), rows([a, key], 600));
+            assert_eq!(budget::failure(), Some(crate::QueryFailure::Budget(crate::BudgetExceeded::Cancelled)));
+        });
+        assert_eq!(minus_bindings(rows([b, key], 600), rows([a, key], 600)).rows.len(), 600);
+    }
+}

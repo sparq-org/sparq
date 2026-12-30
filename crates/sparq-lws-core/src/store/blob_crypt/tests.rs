@@ -499,6 +499,7 @@ async fn folding_trashed_inserts_uses_the_original_pod() {
                 trashed_at: crate::clock::now(),
                 deleted_by: None,
                 deleter_could_read: true,
+                rules: None,
             },
         )
         .await
@@ -2685,6 +2686,7 @@ async fn retained_bodies_keep_their_original_pod_after_encryption_and_cloning() 
                 trashed_at: crate::clock::now(),
                 deleted_by: None,
                 deleter_could_read: true,
+                rules: None,
             },
         )
         .await
@@ -2784,6 +2786,7 @@ async fn encrypted_subtree_records_keep_the_original_pod() {
             trashed_at: crate::clock::now(),
             deleted_by: None,
             deleter_could_read: true,
+            rules: None,
         },
     )
     .await

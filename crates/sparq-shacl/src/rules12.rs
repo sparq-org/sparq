@@ -12,6 +12,7 @@ use crate::view::GraphView;
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::Graph;
+use sparq_engine::PreparedQuery;
 use std::cmp::Ordering;
 
 use crate::rule_schedule::{clock, saturate};
@@ -218,6 +219,9 @@ fn parse(shapes: &Graph, model: &mut ShapesModel, nodes: Vec<Term>) -> Result<Ve
     Ok(rules)
 }
 
+/// Why [`sparql_kind`] refuses rules beyond the [`crate::expansion`] limits.
+const TOO_OFTEN: &str = "The rules use the same queries or values too often";
+
 fn sparql_kind(
     g: &GraphView,
     node: &Term,
@@ -234,6 +238,9 @@ fn sparql_kind(
     }
     let body = body.value();
     let prefixes = crate::model::collect_prefixes_from(g, &g.objects(template, &sh("prefixes")));
+    if !crate::expansion::take_query(g, node, "construct", prefixes.len(), body.len()) {
+        return Err(TOO_OFTEN.into());
+    }
     let query = spargebra::SparqlParser::new()
         .parse_query(&format!("{prefixes}\n{body}"))
         .map_err(|e| e.to_string())?;
@@ -257,6 +264,19 @@ fn sparql_kind(
                     return Err(format!("Missing parameter {path} on {node}"));
                 }
                 continue;
+            }
+            // Each combination of values is a run of the rule.
+            let long = |values: &[Term]| values.iter().map(crate::expansion::long_text).sum::<usize>();
+            let rows = params.len().saturating_mul(values.len());
+            let bytes = params.iter().fold(long(&values).saturating_mul(params.len()), |sum, row| {
+                let row = row.iter().map(|(_, v)| crate::expansion::long_text(v)).sum::<usize>();
+                sum.saturating_add(row.saturating_mul(values.len()))
+            });
+            let at = || (node.clone(), path.clone().into());
+            if !crate::expansion::take(rows.saturating_mul(names.len()))
+                || !crate::expansion::take_bytes(g, bytes, at)
+            {
+                return Err(TOO_OFTEN.into());
             }
             params = params
                 .into_iter()
@@ -303,7 +323,12 @@ pub(crate) fn execute(
     let mut model = ShapesModel::parse(shapes);
     let g = GraphView::new(shapes);
     check_processors(&g)?;
-    let mut rules = parse(shapes, &mut model, selected(&g, sets, all)?)?;
+    let nodes = selected(&g, sets, all)?;
+    let parse = || parse(shapes, &mut model, nodes);
+    let mut rules = crate::expansion::shared(&g, parse)?;
+    if crate::expansion::take_exceeded() || model.incomplete {
+        return Err(TOO_OFTEN.into());
+    }
     if model.has_unreliable_shapes() || model.components.iter().any(is_ambiguous) {
         return Err("Ill-formed rule shapes or condition query".into());
     }
@@ -361,6 +386,7 @@ pub(crate) fn execute(
         triples,
         iterations,
         capped: false,
+        failures: Vec::new(),
     })
 }
 
@@ -497,10 +523,10 @@ fn fire(
                 if let Some(f) = focus {
                     bindings.push(("this", f));
                 }
-                out.extend(
-                    crate::sparql::construct_bound(data, query, &bindings)
-                        .map_err(|e| format!("{}: {e}", rule.node))?,
-                );
+                let triples = crate::sparql::pre_bind_construct(query, &bindings)
+                    .and_then(|bound| PreparedQuery::from_query_with_versions(bound, Vec::new()))
+                    .and_then(|bound| crate::functions::limits().construct(data, &bound));
+                out.extend(triples.map_err(|e| format!("{}: {e}", rule.node))?);
             }
             Ok(out)
         }
@@ -803,8 +829,11 @@ fn expression(
     if g.object(expr, &sh("select")).is_some() || g.object(expr, &sh("sparqlExpr")).is_some() {
         let q =
             crate::sparql::expression_query(&g, expr).ok_or("Invalid SPARQL node expression")?;
-        let bindings: Vec<_> = focus.map(|f| ("this", f)).into_iter().collect();
-        return crate::sparql::expression_bindings(&q, data, &bindings);
+        if let Some(focus) = focus {
+            q.check(&["this"]).map_err(|v| v.message())?;
+            return crate::sparql::expression_bindings(&q, data, &[("this", focus)]);
+        }
+        return crate::sparql::expression_bindings(&q, data, &[]);
     }
     Err(format!("Unsupported node expression {expr}"))
 }
