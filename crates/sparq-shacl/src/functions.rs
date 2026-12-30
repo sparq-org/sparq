@@ -220,8 +220,8 @@ pub(crate) fn query(
     with_dataset(data, shapes_graph, |data| limits().query(data, query))
 }
 
-pub(crate) fn ask(data: &Graph, query: &PreparedQuery) -> Result<bool, String> {
-    with_dataset(data, false, |data| limits().ask(data, query))
+pub(crate) fn ask(data: &Graph, query: &PreparedQuery, shapes_graph: bool) -> Result<bool, String> {
+    with_dataset(data, shapes_graph, |data| limits().ask(data, query))
 }
 
 #[cfg(feature = "sparql-rl")]
