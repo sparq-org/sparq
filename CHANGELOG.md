@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **sparq-geo:** `geof:intersection` includes the edges and corners where the operands only
+  touch. Two parcels with a common border gave `MULTIPOLYGON EMPTY`, and now give the border.
+  The parts of a `GEOMETRYCOLLECTION` count in all four set operations, where they counted as
+  nothing. Lines clipped at a polygon keep their decimal ordinates. A point where two parts
+  of a `MULTILINESTRING` or a `MULTIPOLYGON` meet counts as part of it. `geof:convexHull`
+  returns a `POINT` or a `LINESTRING` instead of an invalid polygon (#2874).
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

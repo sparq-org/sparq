@@ -31,17 +31,12 @@
 //!
 //! `geof:aggBoundingCircle`, `geof:aggCentroid` and `geof:aggConcaveHull` are not implemented.
 
-use crate::crossings::{check_overlay, ring_lines};
-use crate::geof::{
-    collect_lines, collect_points, collect_polygons, convex_hull, ensure_compatible, envelope,
-    line_strings, point_coords, polygon_overlay, polygonal,
-};
+use crate::geof::{convex_hull, ensure_compatible, envelope, Layers};
 use crate::literal::{parse_geometry_literal, GeoGeometry};
 use crate::vocab::{GEOF_NS, WKT_LITERAL};
 use crate::GeoError;
-use geo::{BoundingRect, CoordsIter, HasDimensions, Intersects};
-use geo_types::{Geometry, GeometryCollection, MultiPoint, MultiPolygon, Point, Rect};
-use i_overlay::core::overlay_rule::OverlayRule;
+use geo::{BoundingRect, CoordsIter};
+use geo_types::{Geometry, MultiPoint, Point};
 use oxrdf::{Literal, NamedNode, Term};
 use sparq_engine::CustomAggregateRegistry;
 
@@ -99,42 +94,10 @@ pub fn agg_union(members: &[GeoGeometry]) -> Result<Option<GeoGeometry>, GeoErro
     if members.len() == 1 {
         return Ok(Some(first.clone()));
     }
-    let mut parts = Vec::new();
-    members
-        .iter()
-        .for_each(|m| flatten(&m.geometry, &mut parts));
-
-    let points: Vec<_> = parts.iter().flat_map(|g| point_coords(g)).collect();
-    let lines: Vec<_> = parts.iter().flat_map(|g| line_strings(g)).collect();
-    let surfaces: Vec<_> = parts
-        .iter()
-        .filter_map(|g| polygonal(g))
-        .filter_map(|surface| Some((surface.bounding_rect()?, surface)))
-        .collect();
-    if surfaces.len() > 1 {
-        check_overlay(
-            surfaces
-                .iter()
-                .flat_map(|(_, surface)| ring_lines(surface))
-                .collect(),
-        )?;
-    }
-
-    let mut kinds = Vec::new();
-    if !points.is_empty() {
-        kinds.push(collect_points(points));
-    }
-    if !lines.is_empty() {
-        kinds.push(collect_lines(lines));
-    }
-    if let Some((_, surface)) = dissolve(surfaces)? {
-        kinds.push(collect_polygons(surface));
-    }
-    let geometry = match kinds.len() {
-        0 => first.geometry.clone(),
-        1 => kinds.remove(0),
-        _ => Geometry::GeometryCollection(GeometryCollection(kinds)),
-    };
+    let union = Layers::of(members.iter().map(|m| &m.geometry))?;
+    let geometry = union
+        .into_geometry()
+        .unwrap_or_else(|| first.geometry.clone());
     Ok(Some(GeoGeometry {
         crs: first.crs.clone(),
         geometry,
@@ -150,53 +113,6 @@ fn compatible(members: &[GeoGeometry]) -> Result<Option<&GeoGeometry>, GeoError>
         .iter()
         .try_for_each(|m| ensure_compatible(first, m))?;
     Ok(Some(first))
-}
-
-/// The parts of `g` that are neither collections nor empty.
-fn flatten<'a>(g: &'a Geometry<f64>, out: &mut Vec<&'a Geometry<f64>>) {
-    match g {
-        Geometry::GeometryCollection(parts) => parts.iter().for_each(|part| flatten(part, out)),
-        part if part.is_empty() => {}
-        part => out.push(part),
-    }
-}
-
-type Surface = (Rect<f64>, MultiPolygon<f64>);
-
-/// The union of `surfaces`, each with its bounding box. It unites neighbours first, so that
-/// their shared edges are gone from the larger overlays.
-fn dissolve(mut surfaces: Vec<Surface>) -> Result<Option<Surface>, GeoError> {
-    if surfaces.len() < 2 {
-        return Ok(surfaces.pop());
-    }
-    let centers = surfaces.iter().map(|(rect, _)| Point(rect.center()));
-    let spread = centers.collect::<MultiPoint<f64>>().bounding_rect();
-    let wide = spread.is_some_and(|r| r.width() > r.height());
-    let key = |(rect, _): &Surface| {
-        if wide {
-            rect.center().x
-        } else {
-            rect.center().y
-        }
-    };
-    let middle = surfaces.len() / 2;
-    surfaces.select_nth_unstable_by(middle, |a, b| key(a).total_cmp(&key(b)));
-    let high = surfaces.split_off(middle);
-    Ok(match (dissolve(surfaces)?, dissolve(high)?) {
-        (Some((r, mut a)), Some((s, b))) => {
-            if r.intersects(&s) {
-                let both = polygon_overlay(&a, &b, OverlayRule::Union)?;
-                a = polygonal(&both).unwrap_or(a);
-            } else {
-                a.0.extend(b.0);
-            }
-            let corners = [r.min(), r.max(), s.min(), s.max()].map(Point);
-            MultiPoint(corners.to_vec())
-                .bounding_rect()
-                .map(|rect| (rect, a))
-        }
-        (a, b) => a.or(b),
-    })
 }
 
 type Aggregate = fn(&[GeoGeometry]) -> Result<Option<GeoGeometry>, GeoError>;
