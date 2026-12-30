@@ -692,7 +692,7 @@ fn finish_parallel(
         ));
     }
     drop(index);
-    Ok(Graph::from_nquads_chunks(
+    Ok(Graph::from_quad_chunks(
         chunks.into_iter().map(|(_, chunk)| chunk.buckets),
     ))
 }
