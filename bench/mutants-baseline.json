@@ -37,12 +37,12 @@
       "unviable": 73
     },
     "sparq-fedplan": {
-      "caught": 415,
-      "caught_pct": 89.14,
-      "ceiling": 54,
-      "measured_surviving": 52,
-      "timeout": 12,
-      "unviable": 55
+      "caught": 483,
+      "caught_pct": 99.8,
+      "ceiling": 3,
+      "measured_surviving": 1,
+      "timeout": 5,
+      "unviable": 61
     },
     "sparq-geo": {
       "caught": 499,
