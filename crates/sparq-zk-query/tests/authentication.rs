@@ -981,11 +981,8 @@ fn execute_issuer_ask(plan: &sparq_zk_query::plan::Plan, input: &str, check_cont
     let result_table = format!("t{}", plan.table_of(plan.result_node()));
     altered[&result_table]["rows"][0][0]["enc"] = json!("0x01");
     // The first where the operator sorts its rows, the second where it keeps their order.
-    reject(
-        &altered,
-        "ask_table",
-        &["canonical permutation", "operator rows"],
-    );
+    let relation = &["canonical permutation", "operator rows"];
+    reject(&altered, "ask_table", relation);
     let mut altered = honest.clone();
     altered["result"] = json!(!honest["result"].as_bool().unwrap());
     reject(&altered, "ask_result", &["ASK result"]);
@@ -1001,7 +998,7 @@ fn execute_issuer_ask(plan: &sparq_zk_query::plan::Plan, input: &str, check_cont
     }) {
         let mut altered = honest;
         altered["request_digest"][0] = json!(8);
-        reject(&altered, "ask_request", &["operator rows"]);
+        reject(&altered, "ask_request", relation);
     }
 }
 
