@@ -12,7 +12,8 @@ const POOL: &str = r#"
     "+3"^^xsd:integer, "0042"^^xsd:decimal, "-0.0"^^xsd:double, "NaN"^^xsd:float, "INF"^^xsd:double, "300"^^xsd:byte,
     340282366920938463463374607431768211456, 99999999999999999999, 0.1000000000000000000000000000000000000000001, -7, -9223372036854775808,
     "2020-01-01T00:00:00Z"^^xsd:dateTimeStamp, "a𝄞bc", "a\nbc", "42", "4.5", " 7 ",
-    <http://ex.org/a#b>, <http://ex.org/>, <urn:a>, <abc:>, _:b, <<( <urn:a> <urn:b> "abc" )>> .
+    <http://ex.org/a#b>, <http://ex.org/>, <urn:a>, <abc:>, _:b, <<( <urn:a> <urn:b> "abc" )>>,
+    <<( <urn:a> <urn:b> 1 )>>, <<( <urn:a> <urn:b> 1.0 )>> .
 "#;
 
 const UPPERCASE_BEFORE: &str = r#"UCASE(STRBEFORE(UCASE(?x), "B")) = "A""#;
@@ -293,14 +294,11 @@ fn nodes_are_compared_without_building_terms() {
         eval_compiled(&graph, &local, &b, &[x, y], &compiled).unwrap();
         #[cfg(feature = "scalar-program")]
         {
-            let tree = take_column_visits();
             let scalar = scalar_program::compile(&graph, &compiled, 2);
-            assert!(matches!(scalar, scalar_program::Scalar::Flat(_)));
+            // A list with a variable is the one that still loads its operands here.
+            assert_eq!(scalar.reads_no_column(), e != "?x IN (<urn:a>, ?y)", "{e}");
             eval_scalar(&graph, &local, &b, &[x, y], &scalar).unwrap();
-            assert_eq!(take_column_visits(), tree, "{e}");
-            tree
         }
-        #[cfg(not(feature = "scalar-program"))]
         take_column_visits()
     };
     for &e in NODES {
@@ -311,8 +309,8 @@ fn nodes_are_compared_without_building_terms() {
         }
     }
     // Two triple terms with different objects can be equal.
-    let triple = nodes.iter().copied().find(|&id| triple(id)).unwrap();
-    assert!(visits("?x = ?y", triple, triple) > 0);
+    let triples: Vec<Id> = nodes.iter().copied().filter(|&id| triple(id)).collect();
+    assert!(visits("?x = ?y", triples[0], triples[1]) > 0);
 }
 
 #[test]
@@ -577,6 +575,8 @@ fn evaluation_limits_keep_the_general_path() {
         "DATATYPE(?x)",
         "STRLEN(STR(?x))",
         r#"?x IN ("abc")"#,
+        "?x = <urn:p>",
+        "sameTerm(<urn:p>, ?x)",
     ] {
         let e = expression(text);
         let compiled = compile_expr(&e, &b, &local);

@@ -16,6 +16,14 @@ pub(super) enum Scalar<'a> {
     Flat(Program<'a>),
 }
 
+#[cfg(test)]
+impl Scalar<'_> {
+    /// Whether it is a program that loads no column, which would build a term.
+    pub(super) fn reads_no_column(&self) -> bool {
+        matches!(self, Self::Flat(p) if !p.code.iter().any(|(_, op)| matches!(op, Op::Column(_))))
+    }
+}
+
 pub(super) struct Program<'a> {
     code: Vec<(usize, Op<'a>)>,
 }
