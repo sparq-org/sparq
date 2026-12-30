@@ -297,6 +297,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by default, as in the LWS mode, and is then answered with `503` and `Retry-After`.
   `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` changes the limit.
 
+- **sparq-lws-core:** with the embedded index, the server looks up the record and the access rules of
+  a resource directly instead of through SPARQL queries. Reads, writes and pod queries take less time.
+
 - **sparq-solid:** a very long list of triple patterns in a pod query is answered instead of
   overflowing the stack.
 
