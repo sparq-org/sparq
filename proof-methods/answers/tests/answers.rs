@@ -166,6 +166,100 @@ fn native_sorted_ranges(
     }
 }
 
+/// A circuit lists rows by its own numbers of the terms. The answer has the
+/// canonical row order and blank node labels even if the two orders differ.
+fn native_blank_node_rows(compiler: &sparq_zk_query::method::Compiler) {
+    use sparq_merkle_suite::{configuration, indexed, poseidon};
+    use sparq_zk_query::credential::{Credential, SuiteEncoder};
+    use sparq_zk_query::interp::EncodeTerm;
+    let signer = sparq_zk::sig::SecretKey::generate().unwrap();
+    let credential = |document: &str, by_index: bool| {
+        let (suite, method) = if by_index {
+            (indexed::NAME, "urn:bank:pos")
+        } else {
+            (poseidon::SCHNORR_POSEIDON2_MERKLE_2026, "urn:bank:sn")
+        };
+        let config = configuration(suite, &oxrdf::NamedNode::new_unchecked(method), None);
+        let issue = if by_index {
+            indexed::issue_deterministic
+        } else {
+            poseidon::issue_deterministic
+        };
+        Credential {
+            credential: issue(document, &config, &signer, &[7; 32]).unwrap(),
+            issuer: signer.public_key(),
+            issuer_index: 0,
+            issuer_siblings: vec![],
+        }
+    };
+    let document = |last: u32| {
+        let text = format!(
+            "{}_:x <urn:name> \"a\" .\n_:y <urn:name> \"b{last}\" .\n",
+            DOCUMENT.split_inclusive('\n').take(3).collect::<String>()
+        );
+        let graph = oxttl::NTriplesParser::new().for_slice(text.as_bytes());
+        let graph = graph.collect::<Result<Vec<_>, _>>().unwrap();
+        sparq_canon::canonicalize_triples(&graph)
+            .unwrap()
+            .to_nquads()
+    };
+    // The node with the first name has the larger number.
+    let swapped = |credential: &Credential, last: u32| {
+        let quads = credential.cells(0).unwrap().quads;
+        let subject = |name: String| {
+            let name = oxrdf::Literal::new_simple_literal(name).into();
+            let name = SuiteEncoder.encode(&name).unwrap().enc;
+            quads.iter().find(|quad| quad[2].enc == name).unwrap()[0].enc
+        };
+        subject("a".into()) > subject(format!("b{last}"))
+    };
+    for by_index in [false, true] {
+        let (last, held) = (0..64)
+            .map(|last| (last, credential(&document(last), by_index)))
+            .find(|(last, credential)| swapped(credential, *last))
+            .unwrap();
+        let (mut wallet, mut keys) = bank();
+        let profile = if by_index {
+            wallet.indexed = vec![held];
+            indexed_profile(NAMES)
+        } else {
+            wallet.circuit = vec![held];
+            sparq_zk_query::capacity::OpeningProfile::Solid
+        };
+        for key in &mut keys {
+            match &mut key.key {
+                Key::Schnorr(key) | Key::IndexedSchnorr(key) => *key = signer.public_key(),
+                _ => {}
+            }
+        }
+        let circuit =
+            Circuit::prepare_with_profile(compiler, NAMES, BOUNDS, SignatureMode::Hidden, profile)
+                .unwrap();
+        let req = request(NAMES, &keys, &[&circuit]);
+        let p = prove(&circuit, &req, &wallet, &options()).unwrap();
+        let names = ["\"a\"".to_owned(), format!("\"b{last}\"")];
+        let rows = |labels: [&str; 2]| {
+            let rows = labels.iter().zip(&names);
+            rows.map(|(label, name)| vec![Some((*label).into()), Some(name.clone())])
+                .collect::<Vec<_>>()
+        };
+        let select = |rows| Answer::Select {
+            variables: vec!["s".into(), "name".into()],
+            rows,
+        };
+        assert_eq!(p.result, select(rows(["_:b0", "_:b1"])));
+        let store = Store::default();
+        let check = |p: &AnswerPresentation| verify(&circuit, &req, &p.encode(), &verifier(&store));
+        let reversed = rows(["_:b0", "_:b1"]).into_iter().rev().collect();
+        for other in [rows(["_:b1", "_:b0"]), reversed] {
+            let mut changed = p.clone();
+            changed.result = select(other);
+            assert_eq!(check(&changed), Err(Rejection::ResultForm));
+        }
+        assert_eq!(check(&p).unwrap().result, p.result);
+    }
+}
+
 #[test]
 #[ignore = "requires the pinned native Noir compiler, backend and CRS"]
 fn native_circuit_comparison() {
@@ -194,6 +288,7 @@ fn native_circuit_comparison() {
         compare(q, &wallet, &keys, Some(&indexed));
     }
     native_sorted_ranges(&compiler, &wallet, &keys);
+    native_blank_node_rows(&compiler);
     let revealed = Circuit::prepare(&compiler, POSITIVE, BOUNDS, SignatureMode::Revealed).unwrap();
     let mut req = request(POSITIVE, &keys, &[&revealed]);
     req.modes = vec![Mode::Revealed];
