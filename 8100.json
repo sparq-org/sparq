@@ -1,0 +1,14 @@
+{
+ "pr": 8100,
+ "sha": "b02ea063a199f3f1fba37119836952c1451c9df7",
+ "title": "feat(fedclient): sign in to private sources such as Solid pods",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXmLu8YNWAJzbD4GYDE3kNV",
+ "joined": "2026-12-30T23:32:14.784189+00:00",
+ "hold_from": "2026-12-30T23:32:14.784189+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
