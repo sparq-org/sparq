@@ -1,15 +1,14 @@
 {
  "pr": 7979,
- "sha": "78648e516ca2021da739a5e79bc51833496dbd45",
+ "sha": "a52c3dc23d07a2066c7eaf041e26ac3f9972a140",
  "title": "perf(engine): start a join operand from the keys of a small one",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
  "joined": "2026-12-30T00:19:24.217830+00:00",
- "hold_from": "2026-12-30T17:08:54.986077+00:00",
+ "hold_from": "2026-12-30T18:19:21.117040+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7945, which is before it: both change crates/sparq-engine/",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
