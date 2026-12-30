@@ -1972,7 +1972,8 @@ fn dp_looks_up_each_sorted_key_once() {
         return;
     }
     let mut ttl = String::from("@prefix : <urn:> . :hot :c 1 .\n");
-    for i in 0..5000 {
+    // Too few rows for the reducer of the `yannakakis` feature.
+    for i in 0..4000 {
         ttl.push_str(&format!(":s{i} :c {i} .\n"));
         if i < 32 {
             ttl.push_str(&format!(":hot :a {i} ; :b {i} .\n"));
