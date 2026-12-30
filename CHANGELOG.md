@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **sparq-lws-crypt:** `StreamSealer` and `StreamOpener` seal and open bytes of any length in
+  constant memory, for objects that are too large for one envelope (format `s1`).
 - **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
   `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
   EL property chain restrictions. It reports violations with source triple indices,
