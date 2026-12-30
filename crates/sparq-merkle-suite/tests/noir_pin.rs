@@ -54,7 +54,13 @@ fn signature_constants_equal_the_curve_and_the_signer() {
 
 /// Files whose globals are pinned above, or are table states and values derived
 /// in Noir, instead of constants shared with the holder.
-const WITH_OWN_GLOBALS: [&str; 3] = ["suite_signature.nr", "term_image.nr", "term_number.nr"];
+const WITH_OWN_GLOBALS: [&str; 5] = [
+    "suite_signature.nr",
+    "term_bytes.nr",
+    "term_calendar.nr",
+    "term_image.nr",
+    "term_number.nr",
+];
 
 const SOURCE: &str = include_str!("../../../zk/noir-query/core/src/suite_constants.nr");
 #[test]

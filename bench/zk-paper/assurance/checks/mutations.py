@@ -43,7 +43,9 @@ def edits(sources, smoke):
             changed = "", None
         eq(src.count(start), 1, "assertion site")
         index = src.index(start)
-        line = src.count("\n", 0, index) + 1
+        # The hint that uses the order reports a failure at its call.
+        reached = src.index("rise(equal,") if cond == ORDER else index
+        line = src.count("\n", 0, reached) + 1
         before = src[index : src.index(end, index) + len(end)]
         deleted, conditional = changed
         conditional = conditional or before.replace(cond, f"({cond}) | ({length}=={size})")
