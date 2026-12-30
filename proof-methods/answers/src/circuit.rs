@@ -72,6 +72,11 @@ impl<'a> Circuit<'a> {
     }
 
     /// Compile the method offer for the selected credential suite and opening.
+    ///
+    /// A sorted range that checks object keys returns
+    /// [`Rejection::IndexedRangeObjectKeys`] before compilation: the holder
+    /// would otherwise spend the whole proof on evidence that the verifier may
+    /// not accept. Ranges over a predicate alone are supported.
     pub fn prepare_with_profile(
         compiler: &'a Compiler,
         query: &str,
@@ -80,6 +85,20 @@ impl<'a> Circuit<'a> {
         profile: OpeningProfile,
     ) -> Outcome<Self> {
         query::parse(query)?;
+        if matches!(
+            profile,
+            OpeningProfile::Indexed {
+                presence: false,
+                ..
+            }
+        ) {
+            let plan = sparq_zk_query::lower::lower(query, bounds)
+                .map_err(refusal)?
+                .with_opening_profile(profile);
+            if plan.ranges_check_object_keys() {
+                return Err(Rejection::IndexedRangeObjectKeys);
+            }
+        }
         let prepared = compiler
             .prepare_with_opening_profile(query, bounds, None, profile)
             .map_err(refusal)?;

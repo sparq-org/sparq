@@ -109,6 +109,78 @@ fn circuit_refuses_graph_answers_before_compilation() {
     }
 }
 
+/// A sorted range over one predicate: the honest proof verifies once, and a
+/// changed answer or proof does not.
+fn native_sorted_range(
+    compiler: &sparq_zk_query::method::Compiler,
+    wallet: &Wallet,
+    keys: &[IssuerKey],
+) {
+    let range = Circuit::prepare_with_profile(
+        compiler,
+        AMOUNTS,
+        BOUNDS,
+        SignatureMode::Hidden,
+        indexed_profile(AMOUNTS),
+    )
+    .unwrap();
+    assert_eq!(range.declaration().disclosure, Disclosure::OpenedScans);
+    let req = request(AMOUNTS, keys, &[&range]);
+    let p = prove(&range, &req, wallet, &options()).unwrap();
+    let Answer::Select { rows, .. } = &p.result else {
+        panic!("SELECT answer");
+    };
+    assert_eq!(rows.len(), 1);
+    let store = Store::default();
+    let check = |p: &AnswerPresentation| verify(&range, &req, &p.encode(), &verifier(&store));
+    let mut dropped = p.clone();
+    let Answer::Select { rows, .. } = &mut dropped.result else {
+        unreachable!()
+    };
+    rows.clear();
+    assert!(check(&dropped).is_err());
+    let mut changed = p.clone();
+    edit_proof(&mut changed, |frame| {
+        let text = frame["proof"].as_str().unwrap();
+        let mut proof = URL_SAFE_NO_PAD.decode(&text[1..]).unwrap();
+        let middle = proof.len() / 2;
+        proof[middle] ^= 1;
+        frame["proof"] = format!("u{}", URL_SAFE_NO_PAD.encode(proof)).into();
+    });
+    assert!(check(&changed).is_err());
+    assert_eq!(check(&p).unwrap().result, p.result);
+    assert_eq!(check(&p), Err(Rejection::Replay));
+}
+
+#[test]
+fn circuit_refuses_ranges_over_object_keys_before_compilation() {
+    let dir = tempfile::tempdir().unwrap();
+    let compiler = sparq_zk_query::method::Compiler::new(dir.path(), dir.path()).unwrap();
+    let range = |query, run| {
+        Circuit::prepare_with_profile(
+            &compiler,
+            query,
+            BOUNDS,
+            SignatureMode::Hidden,
+            sparq_zk_query::capacity::OpeningProfile::Indexed {
+                run,
+                presence: false,
+            },
+        )
+        .err()
+    };
+    // Q1 fixes its objects and the filter bounds one. Neither reaches the compiler.
+    for query in [Q1, POSITIVE] {
+        for run in [1, 2] {
+            assert_eq!(range(query, run), Some(Rejection::IndexedRangeObjectKeys));
+        }
+    }
+    // A range over the predicate alone goes on to the absent compiler library.
+    let absent = range(AMOUNTS, 1);
+    assert!(absent.is_some());
+    assert_ne!(absent, Some(Rejection::IndexedRangeObjectKeys));
+}
+
 #[test]
 #[ignore = "requires the pinned native Noir compiler, backend and CRS"]
 fn native_circuit_comparison() {
@@ -125,8 +197,12 @@ fn native_circuit_comparison() {
             BOUNDS,
             SignatureMode::Hidden,
             indexed_profile(q),
-        )
-        .unwrap();
+        );
+        if q == Q1 {
+            assert_eq!(indexed.err(), Some(Rejection::IndexedRangeObjectKeys));
+            continue;
+        }
+        let indexed = indexed.unwrap();
         // The offer declares the method identifier of its opening profile, the
         // same one the inner request descriptor and canonical RDF carry.
         assert_eq!(circuit.declaration().iri, sparq_zk_query::request::METHOD);
@@ -136,6 +212,7 @@ fn native_circuit_comparison() {
         );
         compare(q, &wallet, &keys, Some(&indexed));
     }
+    native_sorted_range(&compiler, &wallet, &keys);
     let revealed = Circuit::prepare(&compiler, POSITIVE, BOUNDS, SignatureMode::Revealed).unwrap();
     let mut req = request(POSITIVE, &keys, &[&revealed]);
     req.modes = vec![Mode::Revealed];

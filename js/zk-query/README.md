@@ -141,7 +141,9 @@ catalogued combinations prove.
   constant predicate with a variable subject, or three constants, in a plan
   with no closed-graph operator and no envelope consumer beyond issuer
   authorization; `SELECT` and `LIMIT`/`OFFSET` are both eligible, and any other
-  plan or pattern falls back to full recomputation with the same answer.
+  plan or pattern falls back to full recomputation with the same answer. The
+  catalogue has no `'indexed'` entry that fixes or bounds the object: such a
+  program is very large and its native proofs are not reliable.
   `'indexed-presence'` opens every scan pattern except a constant subject with a
   variable predicate or object, but only in such a plan that is an `ASK` with no
   `LIMIT`/`OFFSET`, and refuses anything else with

@@ -354,6 +354,14 @@ impl Plan {
     pub fn opens_scans_by_index(&self) -> bool {
         !self.indexed().scans.is_empty()
     }
+    /// Whether a sorted range of this plan fixes an object or bounds it by an
+    /// interval. The circuit then checks the comparison key of every leaf that
+    /// it opens, neighbours included, against the lexical form. That check is
+    /// not specialized to one datatype and dominates the program's size.
+    pub fn ranges_check_object_keys(&self) -> bool {
+        let access = self.indexed();
+        !access.presence && access.scans.iter().any(|scan| scan.reads_object_key())
+    }
     /// Choose the dataset commitment hash before deriving the plan hash or key.
     pub fn with_commitment_hash(mut self, hash: CommitmentHash) -> Self {
         self.commitment_hash = hash;

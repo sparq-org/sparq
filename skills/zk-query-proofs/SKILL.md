@@ -432,7 +432,11 @@ binding use `LongObjects` with the original Poseidon2 Merkle member.
   membership inside the run and the lower and upper bounds at the neighbours
   or at positions zero and the signed count. This gives exact scans for joins
   and proves absence with an empty run. Other eligible indexed plans use
-  full recomputation under the same indexed profile.
+  full recomputation under the same indexed profile. A range that fixes the
+  object or bounds it by an interval checks the key of every opened leaf
+  against its lexical form, which makes a very large program whose native
+  proofs are not reliable. `Plan::ranges_check_object_keys` reports such a
+  plan, and the answers adapter refuses it.
 - **Presence** (`presence: true`) requires a positive `ASK` without
   `LIMIT` or `OFFSET`. No scan pattern may combine a constant subject with a
   variable predicate or object. The circuit checks
