@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
+ "note": "waits for #7945, which is before it: both change crates/sparq-engine/",
  "side_check_ok": "",
  "state": "waiting"
 }
