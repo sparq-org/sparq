@@ -1243,6 +1243,20 @@ impl Builder {
                 });
             }
         }
+        // Keys may not decide the equality of two hidden terms. Read each
+        // term once where it is bound, not once for every row of a join.
+        if matches!(e, E::Equal(a, b) if matches!((&**a, &**b), (E::Variable(_), E::Variable(_))))
+            && self.undecided(e, Access::Keys, |f, v| f.overlay(*table, None, v))
+        {
+            let (concatenated, mixed) = self.text_columns(*table)?;
+            if !uses_text(e, &|v| {
+                self.names(&concatenated, v) || self.names(&mixed, v)
+            }) {
+                if let Some(value) = self.value_predicate(e, *table) {
+                    return Ok(Some(value));
+                }
+            }
+        }
         if let Some(value) = self.private_leaf(e, *table, false)? {
             return self.boolean_value(table, value).map(Some);
         }

@@ -74,6 +74,7 @@ fn numeric_tree(
     e: &Expr,
     plan: &Plan,
     ids: &[u32],
+    words: usize,
     column: &impl Fn(Var) -> String,
 ) -> Result<String, Error> {
     if matches!(e, Expr::Term(Slot::Parameter(_)) | Expr::Call(..)) {
@@ -81,19 +82,14 @@ fn numeric_tree(
             return Ok(known);
         }
     }
-    let visit = |arg| numeric_tree(arg, plan, ids, column);
+    let visit = |arg| numeric_tree(arg, plan, ids, words, column);
     let term = |arg: &Expr| -> Result<String, Error> {
         match arg {
             Expr::Term(Slot::Parameter(_)) => Ok(format!(
-                "core::ops_value::constant({}[0])",
+                "core::ops_value::fixed::<_, _, _, {words}>({}[0])",
                 fixed_operand(arg, plan, ids, 1)?
             )),
-            Expr::Term(Slot::Variable(v)) => {
-                let name = column(*v);
-                Ok(format!(
-                    "core::ops_value::read(opened_{name}[r], number_{name}[r])"
-                ))
-            }
+            Expr::Term(Slot::Variable(v)) => Ok(format!("value_{}[r]", column(*v))),
             _ => unreachable!("direct term operand"),
         }
     };
@@ -164,6 +160,55 @@ fn numeric_tree(
         }
         Expr::InList { .. } => unreachable!("arithmetic IN has an expression list"),
     })
+}
+
+/// The terms that a predicate compares without arithmetic.
+fn compared<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    let mut pair = |a: &'a Expr, b: &'a Expr| {
+        if matches!((a, b), (Expr::Term(_), Expr::Term(_))) {
+            out.extend([a, b]);
+        }
+    };
+    match e {
+        Expr::Compare(_, a, b) => pair(a, b),
+        Expr::In(a, list) => list.iter().for_each(|b| pair(a, b)),
+        Expr::And(a, b) | Expr::Or(a, b) => {
+            compared(a, out);
+            compared(b, out);
+        }
+        Expr::Not(a) => compared(a, out),
+        _ => (),
+    }
+}
+
+/// The compared columns of the predicates in these bindings, and the number
+/// of field words that hold each operand (`ops_position` in the Noir core).
+fn compared_columns(
+    plan: &Plan,
+    input: NodeId,
+    bindings: &[(Var, Expr)],
+    width: impl Fn(Var) -> u32,
+) -> (Vec<Var>, usize) {
+    let mut operands = vec![];
+    for (_, e) in bindings {
+        if let Expr::Call(TermOp::NumericPredicate, _) = e {
+            if text_order(plan, input, e).is_none() {
+                compared(&e.extra_arguments()[0], &mut operands);
+            }
+        }
+    }
+    let mut columns = vec![];
+    let mut bytes = 1;
+    for operand in operands {
+        bytes = bytes.max(match operand {
+            Expr::Term(Slot::Variable(v)) => {
+                columns.push(*v);
+                width(*v) as usize
+            }
+            constant => crate::lexical::dimensions(crate::lexical::constant(constant, plan))[0],
+        });
+    }
+    (columns, bytes.div_ceil(31).max(2 * bytes.div_ceil(72)))
 }
 
 fn steps(e: &Expr, vars: &[Var], ids: &[u32], plan: &Plan) -> String {
@@ -314,7 +359,11 @@ fn lexical_columns(
         _ => &[],
     };
     let columns = crate::lexical::columns(op, &plan.nodes[input as usize].output.variables);
+    let (compared, words) = compared_columns(plan, input, bindings, |v| {
+        wiring.widths[input as usize].operand(columns[&v]).object
+    });
     for (&variable, column) in &columns {
+        let compared = compared.contains(&variable);
         let limits = wiring.widths[input as usize].operand(*column);
         let (source, col, side) = plan.lexical_source(input, *column);
         let rows = plan.nodes[source as usize].output.capacity;
@@ -352,6 +401,8 @@ fn lexical_columns(
                 }
             } else if !casts.is_empty() {
                 writeln!(out, "    let (opened_{i}_{column}, cast_{i}_{column}) = core::ops_cast::joined({open}, {gather});").unwrap();
+            } else if compared {
+                writeln!(out, "    let (opened_{i}_{column}, number_{i}_{column}, value_{i}_{column}) = core::ops_value::joined::<_, _, _, _, _, _, {words}>({open}, {gather});").unwrap();
             } else if numeric {
                 writeln!(out, "    let (opened_{i}_{column}, number_{i}_{column}) = core::ops_number::joined({open}, {gather});").unwrap();
             } else {
@@ -374,13 +425,15 @@ fn lexical_columns(
         // A cast reads its string operands without XML whitespace. The
         // same checked digits also serve arithmetic on the column.
         let reader = if casts.is_empty() { "number" } else { "cast" };
-        if (numeric || !casts.is_empty()) && side.is_none() {
-            let parsed = if captured_column(plan, input, variable) {
-                // The gather checks the entire captured cell at each
-                // occurrence and supplies empty values for padding.
-                format!(
-                    "joined([opened_{i}_{column}[0]], t{input}, {column}, [[0, 0]; {rows}], 0).1"
-                )
+        // The gather checks the entire captured cell at each
+        // occurrence and supplies empty values for padding.
+        let captured = side.is_none() && captured_column(plan, input, variable);
+        let capture = format!("[opened_{i}_{column}[0]], t{input}, {column}, [[0, 0]; {rows}], 0");
+        if compared && captured && casts.is_empty() {
+            writeln!(out, "    let (_row_{i}_{column}, number_{i}_{column}, value_{i}_{column}) = core::ops_value::joined::<_, _, _, _, _, _, {words}>({capture});").unwrap();
+        } else if (numeric || !casts.is_empty()) && side.is_none() {
+            let parsed = if captured {
+                format!("joined({capture}).1")
             } else {
                 format!("read(opened_{i}_{column})")
             };
@@ -406,6 +459,9 @@ fn lexical_columns(
             let count = casts.len();
             let ops = casts.iter().map(|&op| op as u8).collect::<Vec<_>>();
             writeln!(out, "    let casts_{i}_{column} = core::ops_cast::project::<{rows}, {width}, {count}, {text}>(cast_{i}_{column}, {ops:?}, scales);").unwrap();
+        }
+        if compared && (!casts.is_empty() || !(captured || side.is_some())) {
+            writeln!(out, "    let value_{i}_{column} = core::ops_value::operands::<_, _, _, _, {words}>(opened_{i}_{column}, number_{i}_{column});").unwrap();
         }
         if bindings.iter().any(|(_, e)| {
             e.lexical()
@@ -661,7 +717,12 @@ pub(super) fn generate(
                             let name = format!("{i}_{}", columns[&variable]);
                             format!("core::ops_value::ebv(core::ops_value::read(opened_{name}[r], number_{name}[r]))")
                         } else {
-                            numeric_tree(&args[0], plan, ids, &|v| format!("{i}_{}", columns[&v]))?
+                            let (_, words) = compared_columns(plan, *input, bindings, |v| {
+                                wiring.widths[*input as usize].operand(columns[&v]).object
+                            });
+                            numeric_tree(&args[0], plan, ids, words, &|v| {
+                                format!("{i}_{}", columns[&v])
+                            })?
                         };
                         let rows = plan.nodes[*input as usize].output.capacity;
                         let name = format!("predicate_{i}_{target}");

@@ -86,7 +86,20 @@ pub(crate) fn units(mantissa: Field, significant: u32, scale: u32) -> Units {
     let large = significant + 18 > FIELD_DIGITS + scale;
     let cut = scale > 18;
     let value = if large { 0 } else { mantissa } * power_of_ten(if cut { 0 } else { 18 - scale });
-    let dropped = if cut { scale - 18 } else { 0 };
+    let (count, rest, _) = divided(value, if cut { scale - 18 } else { 0 });
+    Units { count, large, rest: rest != 0 }
+}
+
+/// The whole part of mantissa / 10^scale, and the rest in units of 10^-72. Both
+/// are below 10^72, as the mantissa.
+pub(crate) fn split(mantissa: Field, scale: u32) -> (Field, Field) {
+    let (whole, rest, places) = divided(mantissa, scale);
+    (whole, rest * places)
+}
+
+// The quotient of a value below 10^72 and 10^dropped, the remainder, and
+// 10^(72 - dropped).
+fn divided(value: Field, dropped: u32) -> (Field, Field, Field) {
     let divisor = power_of_ten(dropped);
     let bound = power_of_ten(FIELD_DIGITS) / divisor;
     // Safety: the remainder is below the divisor, and the quotient below 10^72
@@ -98,7 +111,7 @@ pub(crate) fn units(mantissa: Field, significant: u32, scale: u32) -> Units {
     (divisor - 1 - rest).assert_max_bit_size::<240>();
     count.assert_max_bit_size::<240>();
     (bound - 1 - count).assert_max_bit_size::<240>();
-    Units { count, large, rest: rest != 0 }
+    (count, rest, bound)
 }
 
 unconstrained fn drop_digits(value: Field, dropped: u32) -> Field {

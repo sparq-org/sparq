@@ -379,7 +379,7 @@ fn opened_rows<
     input: Table<R,V>, parameters: [TermCell;P], indices: [u32;I], steps: [Step;E],
     raw: [[crate::suite_entry::BoundedTermOpening<L,D,G>; K]; R],
     reads: [(u8, u32, bool); E],
-    images: [[crate::ops_value::DecimalImages; K]; R],
+    images: [[crate::ops_value::DecimalImages<2 * (L / 72) + 2>; K]; R],
 ) -> [Value; R] {
     std::static_assert(E > 0, "expression root");
     check_steps::<P,I,E>(steps,indices);
@@ -479,7 +479,7 @@ fn opened_rows<
                         assert(i < K);
                         assert(j < K);
                         let equal = if u & v {
-                            crate::ops_value::decimal_equality(raw[r][i], raw[r][j])
+                            crate::ops_value::decimal_equality(images[r][i], images[r][j])
                         } else {
                             let image = if u { images[r][i] } else { images[r][j] };
                             let other = if u { b.term } else { a.term };

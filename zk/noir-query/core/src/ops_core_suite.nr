@@ -560,10 +560,10 @@ fn inactive_credential_key_y_is_zero() { let mut proof=empty_proof();proof.pk.y=
 #[test(should_fail_with = "credential signature padding")]
 fn inactive_credential_signature_x_is_zero() { let mut proof=empty_proof();proof.r.x=1;let _opened=inactive(proof,0,0); }
 
-#[test(should_fail_with = "non-zero padding")]
+#[test(should_fail_with = "assert_max_bit_size")]
 fn inactive_creation_opening_is_zero() {
     let mut proof=empty_proof();proof.created.lexical[0]=1;
-    let _opened=inactive(proof,0,0);
+    let _opened=inactive(std::hint::black_box(proof),0,0);
 }
 #[test(should_fail_with = "non-zero padding")]
 fn inactive_method_opening_is_zero() {

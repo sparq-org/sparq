@@ -44,12 +44,12 @@ pub(crate) fn ill_typed<let L: u32>(text: BoundedVec<u8, L>) -> bool {
     bad
 }
 
+// Neither text holds U+0000.
 pub(crate) fn relation<let L: u32, let M: u32>(
     x: BoundedVec<u8, L>, y: BoundedVec<u8, M>, op: u8,
 ) -> bool {
-    let left = term::text::<L + M, L>(x);
-    let right = term::text::<L + M, M>(y);
-    crate::expr_compare::string_compare(left.value, right.value, op)
+    let left: [Field; (L + M) / 31 + 1] = crate::ops_position::string(x);
+    crate::ops_position::compare(left, crate::ops_position::string(y), op)
 }
 
 // At least one column comes from a string producer. Only two simple strings
@@ -77,7 +77,7 @@ pub fn compare_literal<let R: u32, let L: u32, let D: u32, let G: u32, let M: u3
     let right = BoundedVec::<u8, M>::from_array(constant);
     for r in 0..R {
         let a = crate::expr_term_contract::read(input[r]);
-        if (a.cell.datatype() == DT_STRING) & !ill_typed(a.lexical) {
+        if (a.cell.datatype() == DT_STRING) & !ill_typed(a.lexical) & !ill_typed(right) {
             result[r] = boolean(relation(a.lexical, right, op));
         }
     }

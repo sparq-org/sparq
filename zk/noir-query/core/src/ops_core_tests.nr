@@ -56,6 +56,9 @@ fn scan_ground_ask_requires_a_live_empty_mapping() {
 }
 
 #[test(should_fail_with = "scan extra binding")]
+fn scan_row_of_another_predicate() { ops_core::scan([[iri(1),iri(9),iri(10)],[iri(2),iri(9),iri(10)],[iri(3),iri(8),iri(10)]],[true,true,true],[0,1,1],[unbound(),iri(9),iri(10)],Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:3}, [0,1,0], [0,1,2,0]); }
+
+#[test(should_fail_with = "scan first payload")]
 fn scan_extra() { ops_core::scan([[iri(1),iri(9),iri(10)],[iri(2),iri(9),iri(10)],[iri(1),iri(9),iri(10)]],[true,true,true],[0,1,1],[unbound(),iri(9),iri(10)],Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:3}, [0,1,0], [0,1,0,0]); }
 
 #[test(should_fail_with = "table order")]

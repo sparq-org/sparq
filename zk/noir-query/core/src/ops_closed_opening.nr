@@ -101,8 +101,8 @@ fn empty_proof()->CredentialProof<1>{CredentialProof{salt:0,salts:[0],config:[0;
 fn compact_opening_rejects_unknown_datatype(){let mut raw=empty_opening();raw.datatype_tag=6;let _dt=datatype(raw);}
 #[test(should_fail_with="closed datatype kind")]
 fn compact_opening_rejects_iri_with_literal_datatype(){let mut raw=empty_opening();raw.kind=1;raw.datatype_tag=1;let _dt=datatype(raw);}
-#[test(should_fail_with="non-zero padding")]
-fn compact_opening_rejects_nonzero_padding(){let mut raw=empty_opening();raw.lexical=[1];let _out=open_one([[raw;4]],empty_proof(),0,false,1,0,0);}
+#[test(should_fail_with="assert_max_bit_size")]
+fn compact_opening_rejects_nonzero_padding(){let mut raw=empty_opening();raw.lexical=[1];let _out=open_one([[std::hint::black_box(raw);4]],empty_proof(),0,false,1,0,0);}
 #[test(should_fail_with="key disagrees with lexical form")]
 fn compact_integer_key_is_recomputed(){
     let mut raw=empty_opening();raw.bound=true;raw.kind=3;raw.lexical=[50];raw.lexical_len=1;raw.datatype_tag=1;

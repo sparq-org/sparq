@@ -20,6 +20,7 @@ pub struct Parsed<let L: u32> {
     pub(crate) position: u8,
     pub(crate) number: fixed::Value,
     pub(crate) valid: bool,
+    pub(crate) digits: crate::term_float::Parts<L>,
     identity: bool,
 }
 
@@ -32,7 +33,7 @@ pub(crate) fn parse_float_parts<let L: u32>(parts: crate::term_float::Parts<L>, 
 pub(crate) fn empty<let L: u32>() -> Parsed<L> {
     Parsed {
         cell: unbound(), text: BoundedVec::new(), ieee: floating(DOUBLE, 0),
-        exact: false, number: fixed::zero(), valid: false, identity: false, position: 1,
+        digits: std::mem::zeroed(), exact: false, number: fixed::zero(), valid: false, identity: false, position: 1,
     }
 }
 
@@ -96,7 +97,7 @@ pub(crate) fn interpret<let L: u32, let D: u32, let G: u32>(
     if good & exact & (number.magnitude == 0) { ieee = floating(DOUBLE, 0); }
     let value = Parsed {
         cell: crate::ops_closed_extend::table_cell(a.cell),
-        text: a.lexical, number, ieee, exact, position, identity: source.identity_only,
+        text: a.lexical, number, ieee, exact, position, digits, identity: source.identity_only,
         valid: if exact { good } else { valid & ((dt == DT_FLOAT) | (dt == DT_DOUBLE)) },
     };
     Interpreted { value, digits, decimal: good, beyond: formed & !good, key, real: valid }
@@ -458,11 +459,12 @@ pub fn compare_literal<let R: u32, let L: u32, let D: u32, let G: u32, let M: u3
 ) -> [TermCell; R] {
     let inputs = read(source);
     let mut results = [unbound(); R];
-    let target = BoundedVec::<u8, M>::from_array(constant);
+    let limit = crate::ops_position::number(crate::term_float::parts(BoundedVec::<u8, M>::from_array(constant)), true);
     for r in 0..R {
         let x = inputs[r];
         if plain(x) {
-            results[r] = crate::ops_text::boolean(fixed::lexical_relation(x.text, target, op));
+            let value: [Field; (L + M) / 31 + 2] = crate::ops_position::number(x.digits, true);
+            results[r] = crate::ops_text::boolean(crate::ops_position::compare(value, limit, op));
         } else if x.valid & !x.exact {
             let y = if x.ieee.ty == FLOAT { floating(FLOAT, single) } else { floating(DOUBLE, double) };
             results[r] = predicate(crate::expr_compare::ieee_compare(x.ieee, y, op));
@@ -690,6 +692,7 @@ fn private_total_separates_missing_and_failed_members() {
         cell: crate::ops_lexical::integer(false, 1),
         text: BoundedVec::<u8, 1>::from_array([49]), ieee: floating(DOUBLE, 0x3ff0000000000000),
         exact: true, number: counter(1).number, valid: true, identity: false, position: 1,
+        digits: crate::term_float::parts(BoundedVec::<u8, 1>::from_array([49])),
     };
     let mut absent = one;
     absent.cell = unbound();
