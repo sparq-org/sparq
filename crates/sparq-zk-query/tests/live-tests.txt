@@ -88,6 +88,7 @@ live tests/indexed.rs::indexed_execution_and_controls
 live tests/indexed.rs::indexed_integer_boundaries_and_interval
 live tests/indexed.rs::indexed_fallback_executes_content_comparison
 live tests/indexed.rs::generated_indexed_programs_compile
+live tests/indexed.rs::programs_that_check_object_keys_stay_small
 structural tests/indexed.rs::indexed_holder_binding_is_refused_at_preparation
 structural tests/indexed.rs::a_native_backend_refuses_an_indexed_opening
 live tests/proofs.rs::released_checks_complete_the_native_proof
@@ -138,6 +139,7 @@ live tests/closed_capacity.rs::wide_join_executes_and_rejects_a_consistent_missi
 live tests/closed_operators.rs::generated_closed_circuits_execute_and_reject_altered_tables_and_results
 live tests/closed_operators.rs::credential_graphs_are_separate_and_default_merge_deduplicates
 live tests/closed_operators.rs::seeded_generated_closed_circuits_agree_and_reject_hidden_right_rows
+live tests/closed_operators.rs::circuits_for_merged_rows_reject_a_row_left_out_of_any_table
 live tests/closed_operators.rs::closed_positive_corpus_executes_with_expected_engine_result_and_controls
 live tests/closed_operators.rs::nested_select_distinct_slice_executes_with_the_core_slice_relation
 live tests/closed_operators.rs::named_graph_engine_interpreter_and_circuit_differential
@@ -199,6 +201,7 @@ live tests/value_controls.rs::quotients_are_canonical_or_refused
 live tests/value_controls.rs::casts_read_the_exact_value_of_their_sources
 live tests/value_controls.rs::calendar_functions_read_a_date_time
 live tests/value_controls.rs::string_functions_have_the_errors_of_sparql
+live tests/value_controls.rs::case_functions_map_every_kind_of_character
 live tests/value_controls.rs::a_string_member_cannot_be_claimed_to_be_no_string
 live tests/value_controls.rs::xpath_patterns_in_a_generated_program
 live tests/value_controls.rs::a_date_outside_the_timeline_cannot_fail_a_comparison

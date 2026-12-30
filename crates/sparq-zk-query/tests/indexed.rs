@@ -116,22 +116,6 @@ fn exact_runs_and_positive_only_admission() {
         .is_err());
 }
 
-#[test]
-fn only_ranges_that_fix_or_bound_an_object_check_its_key() {
-    let checks = |query, presence| {
-        lower(query, B)
-            .unwrap()
-            .with_opening_profile(profile(1, presence))
-            .ranges_check_object_keys()
-    };
-    for query in [RANGE, WIDE, EXACT, ASK] {
-        assert!(checks(query, false), "{query}");
-        assert!(!checks(query, true), "{query}");
-        assert!(!lower(query, B).unwrap().ranges_check_object_keys());
-    }
-    assert!(!checks("SELECT ?s ?o WHERE { ?s <urn:p> ?o }", false));
-}
-
 /// One TOML assignment, as the witness renderer emits it.
 fn assignment<'a>(toml: &'a str, name: &str) -> &'a str {
     let prefix = format!("{name} = ");
@@ -1237,6 +1221,45 @@ fn generated_indexed_programs_compile() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+    support::complete(gate);
+}
+
+/// A range that fixes or bounds an object checks the comparison key of every leaf
+/// that it opens, whatever its datatype. A filter that no range covers does so for
+/// each row of its input. Neither may make a program that is hard to prove.
+#[test]
+#[ignore = "live generated indexed programs with the pinned nargo and bb"]
+fn programs_that_check_object_keys_stay_small() {
+    let Some(gate) = support::gate(
+        "programs_that_check_object_keys_stay_small",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let joined = "ASK { ?s <urn:p> <urn:a> ; <urn:q> <urn:b> }";
+    let outside = "ASK { ?s <urn:p> ?v ; <urn:q> ?w FILTER(?v < ?w) }";
+    for query in [joined, RANGE, outside] {
+        let bounds = Bounds {
+            rows_per_table: 2,
+            ..B
+        };
+        let plan = lower(query, bounds)
+            .unwrap()
+            .with_opening_profile(profile(1, false));
+        assert_eq!(plan.opens_scans_by_index(), query != outside, "{query}");
+        let package = codegen::generate(&plan).unwrap();
+        let workspace = Workspace::new(&package);
+        let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+        let out = support::live_tool(&gate, "bb")
+            .args(["gates", "-s", "ultra_honk", "-t", "noir-recursive", "-b"])
+            .arg(driver.compile().unwrap())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{query}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let gates = report["functions"][0]["circuit_size"].as_u64().unwrap();
+        assert!(gates <= 1 << 17, "{gates} gates: {query}");
     }
     support::complete(gate);
 }

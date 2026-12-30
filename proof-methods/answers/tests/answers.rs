@@ -109,15 +109,15 @@ fn circuit_refuses_graph_answers_before_compilation() {
     }
 }
 
-/// Sorted ranges over predicates alone: one match, and an absence that a join of
-/// two scans proves. Each honest proof verifies once, and a changed answer or
-/// proof does not.
+/// Sorted ranges: one match, and an absence that a join of two scans proves, over
+/// predicates alone and over fixed objects. Each honest proof verifies once, and a
+/// changed answer or proof does not. New proofs of the same answer verify too.
 fn native_sorted_ranges(
     compiler: &sparq_zk_query::method::Compiler,
     wallet: &Wallet,
     keys: &[IssuerKey],
 ) {
-    for query in [AMOUNTS, REFUND] {
+    for query in [AMOUNTS, REFUND, Q1] {
         let range = Circuit::prepare_with_profile(
             compiler,
             query,
@@ -158,35 +158,11 @@ fn native_sorted_ranges(
         assert_eq!(check(&changed), Err(Rejection::InvalidProof));
         assert_eq!(check(&p).unwrap().result, p.result);
         assert_eq!(check(&p), Err(Rejection::Replay));
-    }
-}
-
-#[test]
-fn circuit_refuses_ranges_over_object_keys_before_compilation() {
-    let dir = tempfile::tempdir().unwrap();
-    let compiler = sparq_zk_query::method::Compiler::new(dir.path(), dir.path()).unwrap();
-    let range = |query, run| {
-        Circuit::prepare_with_profile(
-            &compiler,
-            query,
-            BOUNDS,
-            SignatureMode::Hidden,
-            sparq_zk_query::capacity::OpeningProfile::Indexed {
-                run,
-                presence: false,
-            },
-        )
-        .err()
-    };
-    // Q1 fixes its objects and the filter bounds one. Neither reaches the compiler.
-    for query in [Q1, POSITIVE] {
-        for run in [1, 2] {
-            assert_eq!(range(query, run), Some(Rejection::IndexedRangeObjectKeys));
+        for _ in 0..2 {
+            let again = prove(&range, &req, wallet, &options()).unwrap();
+            let checked = verify(&range, &req, &again.encode(), &verifier(&Store::default()));
+            assert_eq!(checked.unwrap().result, p.result, "{query}");
         }
-    }
-    // Ranges over a predicate alone go on to the absent compiler library.
-    for query in [AMOUNTS, REFUND] {
-        assert_eq!(range(query, 1), Some(Rejection::BackendUnavailable));
     }
 }
 
@@ -206,12 +182,8 @@ fn native_circuit_comparison() {
             BOUNDS,
             SignatureMode::Hidden,
             indexed_profile(q),
-        );
-        if q == Q1 {
-            assert_eq!(indexed.err(), Some(Rejection::IndexedRangeObjectKeys));
-            continue;
-        }
-        let indexed = indexed.unwrap();
+        )
+        .unwrap();
         // The offer declares the method identifier of its opening profile, the
         // same one the inner request descriptor and canonical RDF carry.
         assert_eq!(circuit.declaration().iri, sparq_zk_query::request::METHOD);
