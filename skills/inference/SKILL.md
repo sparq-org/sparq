@@ -994,8 +994,11 @@ unchecked rather than definite.
 `owl2dl::check(&dict, &onto, Budget::default())` is the reasoner: a hypertableau (Motik,
 Shearer and Horrocks) over DL-clauses, with pairwise anywhere blocking, merging and
 dependency-directed backjumping; an at-most restriction counts the neighbours it applies to
-rather than listing their subsets. `Budget` bounds the work deterministically: the same input
-and budget give the same answer, though the steps an input takes may change between versions.
+rather than listing their subsets. The tests of a classification go on from one growing model,
+and every model found rules out subsumptions. `Budget` bounds the work deterministically: the
+same input and budget give the same answer, though the steps an input takes may change between
+versions. An ontology that is too hard uses all of it: pass a smaller `max_steps` than the
+default where a quick `Unknown(ResourceBudget)` is worth more than a chance of an answer.
 It returns a `DlReport` with the profile report,
 `consistency` (`Consistent`, `Inconsistent`, or `Unknown(reason)`) and, when consistent, a
 `Classification` (unsatisfiable named classes, every entailed named subsumption, and the
