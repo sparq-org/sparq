@@ -761,3 +761,59 @@ fn a_part_needs_rows_and_a_select() {
         );
     }
 }
+
+/// A part is refused like the complete answer if it would copy too many long strings.
+#[test]
+fn long_computed_strings_are_refused() {
+    let g = Graph::load_str("<urn:s> <urn:p> 1 .", "turtle").unwrap();
+    let long = "x".repeat(20 << 20);
+    let rows = "0 ".repeat(60);
+    let q = prepared(&format!(
+        "SELECT ?x ?i {{ BIND('{long}' AS ?x) VALUES ?i {{ {rows} }} }}"
+    ));
+    let budget = QueryBudget::unlimited();
+    let sink = |_| ControlFlow::Continue(());
+    let refused = "query budget exceeded (max-bytes)";
+    let whole = query_json_stream_prepared_with_budget(&g, &q, &budget, sink);
+    assert_eq!(whole.unwrap_err(), refused);
+    let close = |_: &AnswerPart| END.into();
+    let part = query_json_part_prepared_with_budget(
+        &g,
+        &q,
+        &budget,
+        Position::default(),
+        None,
+        close,
+        sink,
+    );
+    assert_eq!(part.unwrap_err(), refused);
+}
+
+/// The matches of one key pass the row cap, but a part never holds them together.
+#[test]
+fn an_index_join_reads_a_large_key_in_parts() {
+    let mut nt = String::new();
+    for i in 0..40 {
+        let _ = writeln!(nt, "<http://e/n{i}> <http://e/p0> <http://e/hub> .");
+    }
+    for i in 0..30_000 {
+        let from = if i < 300 {
+            "hub".into()
+        } else {
+            format!("m{i}")
+        };
+        let _ = writeln!(nt, "<http://e/{from}> <http://e/p1> <http://e/o{i}> .");
+    }
+    let g = Graph::load_str(&nt, "ntriples").unwrap();
+    let q = prepared("SELECT ?a ?c WHERE { ?a :p0 ?b . ?b :p1 ?c }");
+    let _blocks = Blocks::of(16, 64, usize::MAX);
+    let budget = QueryBudget {
+        max_rows: Some(1_000),
+        ..QueryBudget::unlimited()
+    };
+    streaming::reset_stats();
+    let all = joined(&g, &q, &budget, || Some(5_000));
+    assert!(streaming::stats().0 > 0);
+    assert!(all.stuck.is_none());
+    assert_eq!(count(&all.text), 12_000);
+}

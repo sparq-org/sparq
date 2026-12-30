@@ -172,6 +172,10 @@ pub(crate) fn eval_select_json_part(
         .cloned()
         .collect();
     let (head, cols) = json_layout(&vars, |v| bindings.col(v));
+    let columns: Vec<_> = cols.iter().map(|(_, c)| Some(*c)).collect();
+    local
+        .strings
+        .check_output(bindings.rows.iter().map(|row| &row[..]), &columns)?;
     let mut doc = Document::new(head, false);
     let hash = |row: &Row, digest: &mut DefaultHasher| {
         for (_, c) in &cols {

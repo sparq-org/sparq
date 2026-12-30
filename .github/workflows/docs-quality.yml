@@ -2,8 +2,8 @@
 #
 # It holds every check that needs no compiler: the markdown tools, the gates that read the
 # tree (terminology, privacy claims, perf numbers, README template and so on), the suites of the CI
-# scripts, and actionlint. One job, because every job takes one of the organisation's runners
-# and pays for its own checkout.
+# scripts, actionlint, and the audit, licence and source checks of the Rust dependencies. One job,
+# because every job takes one of the organisation's runners and pays for its own checkout.
 #
 # WHAT RUNS. The `scope` step reads the changed paths, and a check runs when the change has a path
 # it reads. On main, in the merge queue, and whenever the change cannot be read or holds a path
@@ -278,6 +278,17 @@ jobs:
           # needs: tools zk/sparql-evaluator/**
           python3 scripts/tests/test_answer_pin_release_state.py
 
+          # The hold list of the merge queue, against the packages, crates and jobs there are.
+          # needs: tools deletions Cargo.lock **/Cargo.lock crates/*/Cargo.toml **/package-lock.json
+          python3 scripts/tests/test_dependabot_hold.py
+
+          # needs: tools deletions **/package-lock.json **/Dockerfile*
+          python3 scripts/tests/test_dependabot_coverage.py
+
+          # The checks of the Rust dependencies, against every lock.
+          # needs: tools deletions dependencies vendor/zk-sdk/UPSTREAM.json
+          python3 scripts/tests/test_rust_dependency_graphs.py
+
           # needs: tools compliance/slsa/**
           python3 scripts/tests/test_release_slsa_l3_provenance.py
 
@@ -429,6 +440,36 @@ jobs:
           findings=$(grep -cE '^\.github/workflows/[^:]+' "$output" || true) # swallow-ok: grep exits 1 for a count of 0
           printf '### actionlint: %s finding(s)\n\nFindings are reported, not failing.\n\n' \
             "$findings" >> "$GITHUB_STEP_SUMMARY"
+
+      # ---- Rust dependencies ----
+      # As in supply-chain.yml, which runs after the merge: without these, a new version with no
+      # audit record is green here and turns main red. A fault that main has too stops nobody
+      # (scripts/ci-new-failure.sh), and the base needs its own crates to be judged. New advisories
+      # are no fault of a change, so they stay in supply-chain.yml. The merge queue knows the last
+      # two steps by their names (scripts/merge/dependabot.py).
+      - name: Rust for the dependency checks (preinstalled)
+        if: ${{ !cancelled() && github.event_name != 'workflow_dispatch' && steps.scope.outputs.dependencies != 'false' }}
+        run: |
+          rustup default stable
+          rustup show active-toolchain
+      - name: Install cargo-deny + cargo-vet
+        if: ${{ !cancelled() && github.event_name != 'workflow_dispatch' && steps.scope.outputs.dependencies != 'false' }}
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: cargo-deny,cargo-vet@0.10.2
+      - name: Fetch the Rust dependencies
+        if: ${{ !cancelled() && github.event_name != 'workflow_dispatch' && steps.scope.outputs.dependencies != 'false' }}
+        run: scripts/ci-new-failure.sh python3 scripts/rust-dependency-graphs.py fetch
+      - name: Audit records of the Rust dependencies
+        if: ${{ !cancelled() && github.event_name != 'workflow_dispatch' && steps.scope.outputs.dependencies != 'false' }}
+        run: |
+          scripts/ci-new-failure.sh bash -c \
+            'python3 scripts/rust-dependency-graphs.py fetch && python3 scripts/rust-dependency-graphs.py vet'
+      - name: Licences and sources of the Rust dependencies
+        if: ${{ !cancelled() && github.event_name != 'workflow_dispatch' && steps.scope.outputs.dependencies != 'false' }}
+        run: |
+          scripts/ci-new-failure.sh bash -c \
+            'python3 scripts/rust-dependency-graphs.py fetch && python3 scripts/rust-dependency-graphs.py deny-integrity'
 
       # It reads the description as it is now, so after an edit a re-run of this job is enough.
       - name: Which issues the merge closes

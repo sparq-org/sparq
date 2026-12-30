@@ -6,7 +6,8 @@
 # request-COUNTING reverse proxy in front of each member, and executes the same
 # FedShop-shaped federated queries with three engines:
 #
-#   sparq    — sparq-server `--features service` (SERVICE eval + bound-join)
+#   sparq    — sparq-server `--features service` (SERVICE eval + bound-join), and for
+#              the virtual regime the `federate` example of sparq-fedclient
 #   comunica — @comunica/query-sparql (reference federated-SPARQL engine;
 #              gather-time npm install into bench/federation/node_modules,
 #              git-ignored — NEVER a committed dependency)
@@ -25,14 +26,17 @@
 #
 # TUNABLES (env; safe defaults):
 #   SPARQ_SERVER_BIN   server binary (default target/release/sparq-server; MUST be
-#                      built `--features service` — probed via --help)
+#                      built `--features service,federation-descriptors`)
+#   SPARQ_FEDCLIENT_BIN  federation client (default target/release/examples/federate)
+#   FED_DESCRIPTORS    0 = the members publish no statistics, so that every engine has
+#                      to probe them (default 1)
 #   FED_PORT_BASE      first port of the panel's loopback block (default 7141)
 #   FED_SCALE          products in the generated corpus (default 40 smoke / 500 full)
 #   FED_ITERS          timed iterations per engine per query (default 5)
 #   FED_JENA_ARQ       path to Jena `arq` -> enables the naive-baseline column
 #   FED_COMUNICA_SPEC  npm spec to install (default @comunica/query-sparql; the
 #                      RESOLVED version is recorded in the results JSON — pin here
-#                      for a canonical gather, e.g. @comunica/query-sparql@4.4.0)
+#                      for a canonical gather, e.g. @comunica/query-sparql@5.6.2)
 #   FED_JSON_OUT       results JSON path (default, full mode only:
 #                      bench/competitor-results/federation-fedshop-<UTC>.json, git-ignored)
 #   FED_WORKDIR        scratch dir for corpora + server logs (default /tmp/sparq-federation-bench)
@@ -56,7 +60,7 @@ done
 SPARQ_SERVER_BIN="${SPARQ_SERVER_BIN:-$ROOT/target/release/sparq-server}"
 # v4 major by default: v5 pulls undici@8 (Node >= 22.19) — v4 runs on Node 18/20.
 # The RESOLVED version is recorded in the results JSON at every gather.
-FED_COMUNICA_SPEC="${FED_COMUNICA_SPEC:-@comunica/query-sparql@^4}"
+FED_COMUNICA_SPEC="${FED_COMUNICA_SPEC:-@comunica/query-sparql@^5}"
 
 log() { printf '[federation] %s\n' "$*" >&2; }
 die() { printf '[federation] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -67,13 +71,15 @@ command -v npm >/dev/null 2>&1 || die "npm required (gather-time Comunica instal
 
 if [ ! -x "$SPARQ_SERVER_BIN" ]; then
   log "sparq-server not found at $SPARQ_SERVER_BIN"
-  die "build it first: cargo build --release -p sparq-server --features service (or set SPARQ_SERVER_BIN)"
+  die "build it first: cargo build --release -p sparq-server --features service,federation-descriptors (or set SPARQ_SERVER_BIN)"
 fi
 # The federator needs the engine's SERVICE eval compiled in; a stock (feature-off)
 # binary's --help carries no --service-allow flag — fail fast + loud, not at query time.
 if ! "$SPARQ_SERVER_BIN" --help 2>&1 | grep -- '--service-allow' >/dev/null; then
-  die "this sparq-server build has no SERVICE federation — rebuild: cargo build --release -p sparq-server --features service"
+  die "this sparq-server build has no SERVICE federation — rebuild: cargo build --release -p sparq-server --features service,federation-descriptors"
 fi
+SPARQ_FEDCLIENT_BIN="${SPARQ_FEDCLIENT_BIN:-$ROOT/target/release/examples/federate}"
+[ -x "$SPARQ_FEDCLIENT_BIN" ] || die "federation client not found at $SPARQ_FEDCLIENT_BIN — build it: cargo build --release -p sparq-fedclient --features pattern_probe --example federate"
 
 # ---- 1. hermetic self-test of the driver (no HTTP, no node; fails fast + loud) --------
 python3 "$ROOT/bench/federation/compare.py" --self-test || die "compare.py self-test failed"
@@ -87,7 +93,8 @@ if ! node -e "require.resolve('@comunica/query-sparql/package.json', {paths:['$R
 fi
 
 # ---- 3. drive the panel (oracle-before-timing lives in compare.py) --------------------
-ARGS=( --sparq-server-bin "$SPARQ_SERVER_BIN" )
+ARGS=( --sparq-server-bin "$SPARQ_SERVER_BIN" --fedclient-bin "$SPARQ_FEDCLIENT_BIN" )
+[ "${FED_DESCRIPTORS:-1}" = 0 ] && ARGS+=( --no-descriptors )
 [ "$SMOKE" = 1 ] && ARGS+=( --smoke )
 [ -n "${FED_SCALE:-}" ] && ARGS+=( --scale "$FED_SCALE" )
 [ -n "${FED_ITERS:-}" ] && ARGS+=( --iters "$FED_ITERS" )
