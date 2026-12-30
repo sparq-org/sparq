@@ -1,0 +1,14 @@
+{
+ "pr": 8008,
+ "sha": "3cd8d608a53d170a4db6abdf65718e3e0e4d94c8",
+ "title": "fix(jsonld): accept a protected term that is defined again with the same meaning",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
+ "joined": "2026-12-30T01:52:40.876565+00:00",
+ "hold_from": "2026-12-30T01:52:40.876565+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
