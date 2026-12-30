@@ -4141,6 +4141,17 @@ fn run_closure_in(
         })
         .collect();
 
+    // A rule that is evaluated against all facts gives the same rows again until a fact it
+    // reads is new, so a round that added none of those skips it. `None` for a rule that
+    // may read any fact, and for a rule that the deltas drive.
+    let full_reads: Vec<Option<strata::Reads>> = rules
+        .iter()
+        .zip(&rule_meta)
+        .map(|(r, &(_, needs_full))| {
+            needs_full.then(|| strata::Reads::of(&r.premise, &backward_rules)).flatten()
+        })
+        .collect();
+
     // Conclusion EXISTENTIALS: blank labels in each rule's conclusion (fresh
     // instance per firing), and the conclusion's variables (the firing key —
     // one instantiation per distinct conclusion-relevant binding, so re-runs
@@ -4356,6 +4367,16 @@ fn run_closure_in(
                 delta.len().min(facts.all.capacity() - facts.all.len())
             };
             let delta_seeds = DeltaSeeds::new(&delta);
+            let changed = OnceCell::new();
+            let unchanged = |ri: usize| {
+                // After a cut every negation must reach [`negation_gate`] again.
+                !naive_round
+                    && truncated.get().is_none()
+                    && full_reads[ri].as_ref().is_some_and(|reads| {
+                        let facts = || delta.iter().map(|f| &**f);
+                        !changed.get_or_init(|| strata::Changed::of(facts())).touches(reads)
+                    })
+            };
             let mut new_delta = RoundDelta::default();
             for (ri, rule) in rules.iter().enumerate() {
                 if strata
@@ -4363,6 +4384,9 @@ fn run_closure_in(
                     .as_ref()
                     .is_some_and(|rs| rs[ri] != stratum)
                 {
+                    continue;
+                }
+                if unchanged(ri) {
                     continue;
                 }
                 let (joins, needs_full) = &rule_meta[ri];
@@ -13497,6 +13521,36 @@ mod tests {
         let probe = BoundTerm::new(list("en"));
         let hash = BoundTerm::fingerprint(probe.term());
         assert_ne!(probe, collision(list("fr"), hash));
+    }
+
+    #[test]
+    fn a_full_rule_is_skipped_while_nothing_it_reads_changes() {
+        let bodies = [
+            "?y :args ?l . ?l list:length ?z",
+            "?y :args ?l . ?l rdf:first ?z",
+            "?s log:notIncludes { ?y :next ?z }",
+            "?s log:includes { ?y :next ?z }",
+            "( ?v { ?y :next ?v } ?z ) log:collectAllIn ?s",
+            "?y :prev ?z",
+        ];
+        let visits = |body: &str, n: usize| {
+            let next: String = (0..n).map(|i| format!(":s{i} :next :s{} .", i + 1)).collect();
+            let src = format!(
+                "@prefix : <urn:> . @prefix log: <{LOG}> . @prefix list: <{LIST}> . {next}
+                 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+                 :s0 :reached true . :s5 :args ( 1 2 ) .
+                 {{ ?a :prev ?b }} <= {{ ?b :next ?a }} .
+                 {{ ?x :reached true . ?x :next ?y }} => {{ ?y :reached true }} .
+                 {{ ?x :next ?y . {body} }} => {{ ?x :got ?z ; :step ?y }} ."
+            );
+            let before = JOIN_CANDIDATES.get();
+            reason_n3(&mut Dict::default(), &src).unwrap();
+            JOIN_CANDIDATES.get() - before
+        };
+        for body in bodies {
+            let (short, long) = (visits(body, 60), visits(body, 240));
+            assert!(long < 6 * short, "{short} and {long} candidates: {body}");
+        }
     }
 
     #[test]
