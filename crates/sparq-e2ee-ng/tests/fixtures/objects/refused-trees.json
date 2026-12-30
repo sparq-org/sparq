@@ -1,0 +1,200 @@
+{
+  "id": "objects/refused-trees",
+  "requirements": ["CORE-3"],
+  "why": "Somebody who holds the read secret has sealed each of these objects, so all blocks open, and unless the name of a case says otherwise the links match them. Each breaks one rule of Annex A and is no object, whatever else arrives.",
+  "epochs": {"e0": {"epoch": 0, "publishers": ["alice"]}},
+  "cases": {
+    "a root at position 1": {
+      "blocks": [
+        {"name": "root", "children": ["a"], "position": 1},
+        {"name": "a", "text": "a ", "position": 0}
+      ],
+      "expect": "invalid"
+    },
+    "a root at a position that is not below the number of blocks": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"], "position": 3},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "a root that is a leaf": {
+      "blocks": [{"name": "root", "text": "root"}, {"name": "a", "text": "a "}],
+      "expect": "invalid"
+    },
+    "a root that is alone": {
+      "blocks": [{"name": "root", "children": [], "level": 1}],
+      "expect": "invalid"
+    },
+    "a root without children": {
+      "blocks": [{"name": "root", "children": [], "level": 1}, {"name": "a", "text": "a "}],
+      "expect": "invalid"
+    },
+    "a node without children beside another": {
+      "blocks": [
+        {"name": "root", "children": ["node", "empty"]},
+        {"name": "node", "children": ["a"]},
+        {"name": "empty", "children": []},
+        {"name": "a", "text": "a "}
+      ],
+      "expect": "invalid"
+    },
+    "a block at the position of the root": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b ", "position": 0}
+      ],
+      "expect": "invalid"
+    },
+    "a block that is named twice": {
+      "blocks": [{"name": "root", "children": ["a", "a"]}, {"name": "a", "text": "a "}],
+      "expect": "invalid"
+    },
+    "two blocks at one position": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b ", "position": 1}
+      ],
+      "expect": "invalid"
+    },
+    "two blocks with one identifier": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "identifierOf": "b"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "a position that is not below the number of blocks": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b ", "position": 3}
+      ],
+      "expect": "invalid"
+    },
+    "fewer blocks than each of them says": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"], "count": 4},
+        {"name": "a", "text": "a ", "count": 4},
+        {"name": "b", "text": "b ", "count": 4}
+      ],
+      "expect": "invalid"
+    },
+    "a block that says another number of blocks": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b ", "count": 4}
+      ],
+      "expect": "invalid"
+    },
+    "a block that says it is of another object": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b ", "object": "another"}
+      ],
+      "expect": "invalid"
+    },
+    "a link with another position": {
+      "blocks": [
+        {"name": "root", "children": ["a", {"block": "b", "position": 3}], "count": 4},
+        {"name": "a", "text": "a ", "count": 4},
+        {"name": "b", "text": "b ", "count": 4},
+        {"name": "c", "text": "c ", "count": 4}
+      ],
+      "expect": "invalid"
+    },
+    "a link with another identifier": {
+      "blocks": [
+        {"name": "root", "children": ["a", {"block": "b", "identifier": "made up"}]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "a root of level 0": {
+      "blocks": [{"name": "root", "children": ["a"], "level": 0}, {"name": "a", "text": "a "}],
+      "expect": "invalid"
+    },
+    "a root of level 2 over a leaf": {
+      "blocks": [{"name": "root", "children": ["a"], "level": 2}, {"name": "a", "text": "a "}],
+      "expect": "invalid"
+    },
+    "a root of level 1 over a node": {
+      "blocks": [
+        {"name": "root", "children": ["node"], "level": 1},
+        {"name": "node", "children": ["a"]},
+        {"name": "a", "text": "a "}
+      ],
+      "expect": "invalid"
+    },
+    "a node that is two levels below its parent": {
+      "blocks": [
+        {"name": "root", "children": ["node"], "level": 3},
+        {"name": "node", "children": ["a"]},
+        {"name": "a", "text": "a "}
+      ],
+      "expect": "invalid"
+    },
+    "a node over a leaf that says it has level 2": {
+      "blocks": [
+        {"name": "root", "children": ["node"], "level": 2},
+        {"name": "node", "children": ["a"], "level": 2},
+        {"name": "a", "text": "a "}
+      ],
+      "expect": "invalid"
+    },
+    "more octets than there are below the root": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"], "octetsBelow": 5},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "fewer octets than there are below a node": {
+      "blocks": [
+        {"name": "root", "children": ["node"], "octetsBelow": 2},
+        {"name": "node", "children": ["a"], "octetsBelow": 1},
+        {"name": "a", "text": "a "}
+      ],
+      "expect": "invalid"
+    },
+    "another version of a node": {
+      "blocks": [
+        {"name": "root", "children": ["a"], "nodeVersion": 1},
+        {"name": "a", "text": "a "}
+      ],
+      "expect": "invalid"
+    },
+    "a length that does not fit into the padding": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "length": 253},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "a padded length that is no class": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "paddedTo": 512},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    },
+    "a class that is not the padded length": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "class": 1024},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "invalid"
+    }
+  }
+}

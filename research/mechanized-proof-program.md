@@ -133,7 +133,7 @@ guard) already covered by `vectorized_exec_differential.rs`.
 |----|----------|--------------|-------------|
 | B-1 | **`compare_terms` order laws**: reflexivity; antisymmetry-consistency (`cmp(x,y) == Some(o)` iff `cmp(y,x) == Some(o.reverse())`); transitivity on the defined domain; within-class totality. These are what `ORDER BY`'s `sort_by` validity rests on (an inconsistent comparator makes Rust's sort panic or produce garbage), and the f64-collapse recheck at 2^53 exists precisely because the naive collapse breaks them | Hand-curated units (incl. a 2^53+1 pin) | PROVED (bounded) over an in-harness model type implementing `CompareTerm`; the engine's `Value` instance stays unit/conformance-covered (§6) |
 | B-2 | **Columnar reducers ≡ scalar reference**: `reduce_sum/count/min/max` equal an independent scalar fold; `narrow_sum_to_i64` returns `Some` exactly on the representable range | DIFFERENTIALLY TESTED (`vectorized_exec_differential.rs`) | PROVED (bounded: slice length; complete over element values) — Kani |
-| B-3 | **Join-kernel result-equivalence** (merge/hash/bind/LFTJ ≡ nested-loop reference, multiset semantics) | DIFFERENTIALLY TESTED (yannakakis/semijoin differentials) | §6 ledger now; bounded merge-join harness is the plausible next wave |
+| B-3 | **Join-kernel result-equivalence** (merge/hash/bind/LFTJ ≡ nested-loop reference, multiset semantics) | Merge join: PROVED (bounded) that its cursor misses no match, `join.rs` `a_merge_step_misses_no_match`, and exhaustively tested against a nested loop at small sizes. Hash, bind and LFTJ: DIFFERENTIALLY TESTED (yannakakis/semijoin differentials) | §6 ledger for the others |
 | B-4 | **Optimizer rewrite soundness** (GOO/DPccp orders are result-equivalent — join commutativity/associativity as *used*; sargable filter pushdown) | DIFFERENTIALLY TESTED (`dp_planner_differential.rs`) + conformance | §6 ledger (plan-space proof intractable now; the differential is the honest floor) |
 | B-5 | **Solution-modifier semantics** (DISTINCT/ORDER/LIMIT/projection pipeline) | CONFORMANCE-PINNED (W3C suites) | Rides on B-1 (sort validity); otherwise stays conformance-pinned |
 | B-6 | **Aggregation semantics vs spec** (AVG/GROUP_CONCAT/error propagation on the scalar path) | CONFORMANCE-PINNED + differential | §6 ledger (interleaved with expression eval; no clean pure seam today) |
@@ -209,7 +209,7 @@ Effort tiers: S (≤1 agent-day), M (a few agent-days), L (weeks), R (research/e
 | A-4 spec parity | — (stays conformance) | — | Corpus fidelity to the Solid specs |
 | B-1 compare laws | Kani over a model `CompareTerm` impl | M | Kani/CBMC + **model fidelity to the trait's real impls** + bounds |
 | B-2 reducers ≡ reference | Kani | S | Kani/CBMC + slice-length bound + in-harness reference-as-spec |
-| B-3 join kernels | differential (now); bounded Kani merge-join (next wave) | M (next wave) | Oracle correctness (now) |
+| B-3 join kernels | Kani (merge-join step) + exhaustive `#[test]` (its rows); differential for the other kernels | M | Kani/CBMC + side-length bound (merge join); oracle correctness (the others) |
 | B-4 optimizer rewrites | differential | — | Baseline-plan correctness |
 | C-1 inline ids | Kani | S | Kani/CBMC only (complete domain) |
 | C-2 dict bijectivity | tests + structural argument | — | Test corpus |
@@ -336,7 +336,7 @@ them:
 | Deferred item | Why not now | Tier of record meanwhile |
 |---------------|-------------|--------------------------|
 | Full SPARQL-evaluation correctness vs W3C semantics (Lean/PAG-algebra formalization) | Expert-months before theorem one; the `sparql_noir` precedent already deferred it as not-cost-justified | Conformance suites + differentials |
-| Join-kernel equivalence proofs (B-3) | `SmallVec`/hashing state space; bounded merge-join-vs-nested-loop Kani at tiny sizes is *plausible next wave*, not Phase 1 | `yannakakis`/`semijoin` differentials |
+| Join-kernel equivalence proofs (B-3) beyond the merge-join step | `SmallVec`/hashing state space: a whole merge join over rows gives no verdict even at two or three rows a side (#4584), so only its cursor is proved, over keys alone | Exhaustive nested-loop test (merge join); `yannakakis`/`semijoin` differentials |
 | Optimizer rewrite soundness (B-4: GOO/DPccp, filter pushdown) | Plan-space equivalence proof intractable; rewrites are inlined, no pure rewrite seam to harness | `dp_planner_differential.rs` + conformance |
 | Aggregation full-path semantics (B-6) | Scalar path interleaved with expression eval; no clean pure seam | Conformance + `vectorized_exec_differential.rs` |
 | `compare_terms` laws for the engine's real `Value` impl | The Phase-1 proof covers the shared algorithm over a model; `Value` carries engine-private state — next wave once the model harness exists to copy | Unit tests + W3C ORDER BY conformance |
@@ -377,7 +377,8 @@ citable only when the bead's PR merges; everything unmarked is true today.
   rejection suite. TCB: Kani/CBMC + buffer-size bounds + the stubs in §5.1.
 - **Query evaluation at large (joins, optimizer, modifiers)** — DIFFERENTIALLY TESTED (DP vs
   greedy; WCOJ/semijoin vs baseline; vectorized vs scalar) + CONFORMANCE-PINNED (W3C suites)
-  (today). No proof claim. TCB: baseline/oracle correctness + suite coverage.
+  (today). No proof claim, except that the merge join's cursor misses no match (PROVED,
+  bounded; `sparq-substrate/join.rs`). TCB: baseline/oracle correctness + suite coverage.
 - **Parsers/loaders** — FUZZED (robustness) + Miri/ASan on the unsafe surface (today).
   No output-correctness proof claim.
 - **ZK/MPC estate** — NO security claim from this program. Functional tier: differential
