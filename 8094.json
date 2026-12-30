@@ -1,0 +1,14 @@
+{
+ "pr": 8094,
+ "sha": "d8e13b693ce1d9e4290e9cfaaf4c85e10e982948",
+ "title": "fix(core): read all of RDF 1.2 Turtle's reifiers and long strings (#8094)",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGC1w4MnhD8pu33AoSaq7Mke",
+ "joined": "2026-12-30T23:20:23.635608+00:00",
+ "hold_from": "2026-12-30T23:20:23.635608+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
