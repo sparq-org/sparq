@@ -1,4 +1,5 @@
-//! `sparq-e2ee-ng-brokerd`: the opaque broker on a TCP port.
+//! `sparq-e2ee-ng-brokerd`: the opaque broker on a TCP port, and on a second one for
+//! browsers.
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -13,6 +14,12 @@ const USAGE: &str = "\
 sparq-e2ee-ng-brokerd: opaque broker of the sparq E2EE-NG profile
 
   --listen ADDR              address to bind (default 127.0.0.1:9425)
+  --listen-ws ADDR           also serve WebSocket, for browsers, on this address. Only
+                             in builds with the feature `websocket`
+  --allow-origin ORIGIN      let pages of this origin, such as https://app.example,
+                             use --listen-ws (repeatable), or * for all pages. Without
+                             it, no page can; programs that send no origin always can.
+                             Not an access control: programs can send any origin
   --journal FILE             keep data across restarts; without it, memory only.
                              The file grows with every change, also repeated uploads
                              and pin changes, until a pass once a minute shrinks it if
@@ -55,6 +62,8 @@ not authenticated: run it behind a proxy that provides TLS.
 
 struct Args {
     listen: String,
+    listen_ws: Option<String>,
+    origins: BTreeSet<String>,
     journal: Option<PathBuf>,
     broker: BrokerConfig,
     server: ServerConfig,
@@ -72,10 +81,19 @@ fn parse_key(s: &str) -> Option<[u8; 32]> {
     Some(key)
 }
 
+/// Whether `s` is an origin as browsers send it. Another spelling would never match.
+fn is_origin(s: &str) -> bool {
+    let host = s.split_once("://").map_or("", |(_, host)| host);
+    let plain = |c: char| c.is_ascii_graphic() && !c.is_ascii_uppercase() && !"/?#@*".contains(c);
+    s == "*" || !host.is_empty() && host.chars().all(plain)
+}
+
 /// `Ok(None)` when only the usage was asked for.
 fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Option<Args>, String> {
     let mut a = Args {
         listen: "127.0.0.1:9425".into(),
+        listen_ws: None,
+        origins: BTreeSet::new(),
         journal: None,
         broker: BrokerConfig::default(),
         server: ServerConfig::default(),
@@ -102,6 +120,16 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Option<Args>, St
             || number().and_then(|n| usize::try_from(n).map_err(|_| format!("{flag}: too large")));
         match flag.as_str() {
             "--listen" => a.listen = value,
+            "--listen-ws" if cfg!(feature = "websocket") => a.listen_ws = Some(value),
+            "--listen-ws" => return Err(format!("{flag}: needs the feature `websocket`")),
+            "--allow-origin" if is_origin(&value) => {
+                a.origins.insert(value);
+            }
+            "--allow-origin" => {
+                return Err(format!(
+                    "{flag}: not an origin like https://app.example, without a path: {value}"
+                ))
+            }
             "--journal" => a.journal = Some(value.into()),
             "--admin-key" => {
                 let key = parse_key(&value).ok_or("--admin-key: not 64 hex digits")?;
@@ -124,7 +152,18 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Option<Args>, St
             _ => return Err(format!("unknown argument {flag}")),
         }
     }
+    if a.listen_ws.is_none() && !a.origins.is_empty() {
+        return Err("--allow-origin: only with --listen-ws".into());
+    }
     Ok(Some(a))
+}
+
+/// Tells the caller which port was chosen for `:0`.
+fn bind(addr: &str, scheme: &str) -> Result<TcpListener, String> {
+    let bound = TcpListener::bind(addr).and_then(|l| Ok((l.local_addr()?, l)));
+    let (at, listener) = bound.map_err(|e| format!("cannot bind {addr}: {e}"))?;
+    writeln!(std::io::stdout(), "listening {scheme}{at}").map_err(|e| e.to_string())?;
+    Ok(listener)
 }
 
 fn run(a: Args) -> Result<(), String> {
@@ -146,13 +185,13 @@ fn run(a: Args) -> Result<(), String> {
             let _ = writeln!(std::io::stderr(), "{r}");
         });
     }
-    let bound = TcpListener::bind(&a.listen).and_then(|l| Ok((l.local_addr()?, l)));
-    let (addr, listener) = bound.map_err(|e| format!("cannot bind {}: {e}", a.listen))?;
-    // Tells the caller which port was chosen for `:0`.
-    writeln!(std::io::stdout(), "listening {addr}").map_err(|e| e.to_string())?;
-    Server::new(listener, broker, a.server)
-        .run()
-        .map_err(|e| e.to_string())
+    let server = Server::new(bind(&a.listen, "")?, broker, a.server);
+    #[cfg(feature = "websocket")]
+    let server = match &a.listen_ws {
+        Some(addr) => server.with_websocket(bind(addr, "ws://")?, a.origins),
+        None => server,
+    };
+    server.run().map_err(|e| e.to_string())
 }
 
 fn main() -> ExitCode {

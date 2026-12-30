@@ -97,6 +97,11 @@ impl TextBudget {
     pub fn count(&mut self, statement: &impl fmt::Display) -> Result<(), &'static str> {
         fmt::Write::write_fmt(self, format_args!("{statement}")).map_err(|_| EXPANDS_TOO_FAR)
     }
+
+    /// Adds the budget of `bytes` more of a document that arrives in chunks.
+    pub fn extend(&mut self, bytes: usize) {
+        self.left = self.left.saturating_add(bytes.saturating_mul(EXPANSION_PER_BYTE));
+    }
 }
 
 impl fmt::Write for TextBudget {
@@ -130,6 +135,24 @@ pub struct TurtleShape {
 /// [`NESTS_TOO_DEEPLY`] or [`EXPANDS_TOO_FAR`].
 pub fn check_turtle(document: &[u8], base_length: usize) -> Result<TurtleShape, &'static str> {
     check(document, base_length, false)
+}
+
+/// At most the text that the reifiers and annotations of a Turtle or TriG document repeat, if no
+/// name in it is longer than `longest_name`. Each of them repeats its whole triple, with the literal
+/// and every triple term in it, whatever the length of those.
+///
+/// # Errors
+///
+/// As for [`check_turtle`].
+pub fn repeated_text(document: &[u8], longest_name: usize) -> Result<usize, &'static str> {
+    let mut scan = Scan::new(document, 0, false, false);
+    scan.tokens().map_err(|refused| match refused {
+        Refused::Names => EXPANDS_TOO_FAR,
+        Refused::For(limit) => limit,
+    })?;
+    // A graph name, and three names for each level, with the datatype of the literal.
+    let names = scan.most_nested.saturating_add(1).saturating_mul(4).saturating_mul(longest_name);
+    Ok(scan.reifiers.saturating_mul(names.saturating_add(scan.longest_string)))
 }
 
 /// [`check_turtle`] for N3.
@@ -200,6 +223,11 @@ struct Scan<'a> {
     open: usize,
     deepest: usize,
     triple_terms: usize,
+    /// The deepest that triple terms nest, and what [`repeated_text`] needs besides: how many
+    /// reifiers and annotations there are, and the longest string as written.
+    most_nested: usize,
+    reifiers: usize,
+    longest_string: usize,
     /// The bytes that can end a triple, and the tokens in collections.
     separators: usize,
     listed: usize,
@@ -230,6 +258,9 @@ impl<'a> Scan<'a> {
             open: 0,
             deepest: 0,
             triple_terms: 0,
+            most_nested: 0,
+            reifiers: 0,
+            longest_string: 0,
             separators: 0,
             listed: 0,
             collections: 0,
@@ -239,7 +270,8 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn run(mut self) -> Result<TurtleShape, Refused> {
+    /// Reads all tokens.
+    fn tokens(&mut self) -> Result<(), Refused> {
         let mut at = 0;
         while let Some(&byte) = self.document.get(at) {
             if self.collections > 0 && !byte.is_ascii_whitespace() {
@@ -247,13 +279,18 @@ impl<'a> Scan<'a> {
             }
             at = match byte {
                 b'#' => self.find(at, |b| matches!(b, b'\n' | b'\r')),
-                b'"' | b'\'' => self.string(at, byte),
+                b'"' | b'\'' => {
+                    let end = self.string(at, byte);
+                    self.longest_string = self.longest_string.max(end - at);
+                    end
+                }
                 b'<' if self.document.get(at + 1) == Some(&b'<') => {
                     self.triple_terms += 1;
                     self.unbounded = true;
                     if self.triple_terms > MAX_TRIPLE_TERM_NESTING {
                         return Err(Refused::For(NESTS_TOO_DEEPLY));
                     }
+                    self.most_nested = self.most_nested.max(self.triple_terms);
                     self.opened();
                     at + 2
                 }
@@ -264,7 +301,10 @@ impl<'a> Scan<'a> {
                     at + 2
                 }
                 b'[' | b'(' | b'{' => {
-                    self.unbounded |= self.document.get(at + 1) == Some(&b'|');
+                    if self.document.get(at + 1) == Some(&b'|') {
+                        self.unbounded = true;
+                        self.reifiers += 1;
+                    }
                     self.collections += usize::from(byte == b'(');
                     self.graphs |= byte == b'{';
                     self.opened();
@@ -284,12 +324,18 @@ impl<'a> Scan<'a> {
                 }
                 b'~' => {
                     self.unbounded = true;
+                    self.reifiers += 1;
                     at + 1
                 }
                 b if is_name(b) => self.name(at),
                 _ => at + 1,
             };
         }
+        Ok(())
+    }
+
+    fn run(mut self) -> Result<TurtleShape, Refused> {
+        self.tokens()?;
         let widest = self.widest_namespace.saturating_add(self.longest_name);
         // For every level open, the parser holds a subject and a predicate, or a graph name.
         let held = self.deepest.saturating_mul(widest).saturating_mul(2);

@@ -203,6 +203,15 @@ impl<T: SparqClient> SparqClient for SharedStore<T> {
         self.0.delete_resource(iri, parent).await
     }
 
+    async fn delete_with_rules(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        rules: &str,
+    ) -> Result<(DeleteOutcome, Vec<String>), SparqError> {
+        self.0.delete_with_rules(iri, parent, rules).await
+    }
+
     async fn delete_meta_if_empty(
         &self,
         iri: &str,

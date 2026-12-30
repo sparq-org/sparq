@@ -61,6 +61,11 @@ async fn apply_updates_version_members_without_opening_other_named_slots() {
     drain.ready(|| None);
     #[cfg(feature = "sparql-endpoint")]
     {
+        let unbounded = crate::SparqlLimits {
+            barrier_budget: None,
+            ..crate::SparqlLimits::default()
+        };
+        state.set_sparql_limits(unbounded).unwrap();
         assert!(ReplicaAccess::for_server(&state).is_err());
         state
             .set_sparql_limits(crate::SparqlLimits::replica())

@@ -158,6 +158,20 @@ cargo run -p sparq-e2ee-ng-broker -- --listen 127.0.0.1:9425 \
   --journal ./broker.journal --admin-key <64 hex digits>
 ```
 
+For browsers, build with `--features websocket` and add a second listener. It serves the same
+topics under the same limits, with one protocol frame in each binary message:
+
+```sh
+cargo run -p sparq-e2ee-ng-broker --features websocket -- --listen 127.0.0.1:9425 \
+  --listen-ws 127.0.0.1:9426 --allow-origin https://app.example
+```
+
+- No page can connect until `--allow-origin` names its origin; `*` lets all pages in. This keeps
+  strange pages from using a broker that only their visitor can reach. It is not an access control:
+  programs can send any origin, and those that send none are served.
+- Pages on `https:` can connect only to `wss:`, so the TLS proxy must also forward WebSocket.
+- In code: `Server::with_websocket(listener, origins)`.
+
 Without `--journal` it stores in memory only, and without `--admin-key` anyone who can connect
 can create topics. The journal is one append-only file; a change is acknowledged after it is
 synced to disk. The daemon writes the file anew at every start, before it serves anything, and

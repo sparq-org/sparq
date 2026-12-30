@@ -1,7 +1,11 @@
 //! Limits for parsing paths and node expressions into trees. A graph can
 //! refer to one node from many places, and each place gets its own copy.
 use crate::view::GraphView;
-use std::cell::Cell;
+use oxrdf::{NamedOrBlankNode, Term};
+use rustc_hash::FxHashMap;
+use sparq_core::dict::TermParts;
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 /// The deepest nesting of a path or node expression.
 pub(crate) const MAX_DEPTH: usize = 64;
@@ -9,7 +13,140 @@ pub(crate) const MAX_DEPTH: usize = 64;
 /// Copies allowed beyond one for each triple in the graph.
 const EXTRA: usize = 100_000;
 
+/// How many list triples the shapes of `g` may read. A list that one shape names is
+/// read twice, so only shapes that share lists can use this up.
+pub(crate) fn list_allowance(g: &GraphView) -> usize {
+    let extra = if cfg!(test) { 10_000 } else { 10 * EXTRA };
+    g.graph().len().saturating_mul(2).saturating_add(extra)
+}
+
+/// How many bytes of long terms may be read while parsing any graph. [`more_text`] adds to it.
+const TEXT: usize = if cfg!(test) { 1 << 20 } else { 1 << 28 };
+
+/// How many bytes of long terms may be read beyond [`TEXT`]. Each text of `g` can be read
+/// several times, but not once for each of the many shapes that share its node.
+fn more_text(g: &GraphView) -> usize {
+    let texts = g.graph().dict().iter().map(|(_, parts)| match parts {
+        TermParts::Iri { suffix, .. } => suffix.len(),
+        TermParts::Lit { value, .. } => value.len(),
+        TermParts::Blank(_) | TermParts::Triple(_) => 0,
+    });
+    texts.sum::<usize>().saturating_mul(16)
+}
+
+/// The texts that [`take_text`] counts. Shorter ones cost little more than their triples.
+pub(crate) const LONG_TEXT: usize = 256;
+
+/// How many bytes of [`TEXT`] each byte of a query costs, because its algebra is that much
+/// larger. Prefix declarations cost one byte each: they are only read.
+const PARSED: usize = 16;
+
+/// The length of `term`, or 0 if it is short.
+pub(crate) fn long_text(term: &Term) -> usize {
+    fn length(term: &Term) -> usize {
+        match term {
+            Term::NamedNode(n) => n.as_str().len(),
+            Term::BlankNode(n) => n.as_str().len(),
+            Term::Literal(l) => l.value().len() + l.datatype().as_str().len() + l.language().map_or(0, str::len),
+            Term::Triple(t) => {
+                let subject = match &t.subject {
+                    NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
+                    NamedOrBlankNode::BlankNode(n) => n.as_str().len(),
+                };
+                subject + t.predicate.as_str().len() + length(&t.object)
+            }
+        }
+    }
+    Some(length(term)).filter(|&n| n > LONG_TEXT).unwrap_or(0)
+}
+
+/// Whether an allowance is in force, so that [`take_text`] has to be called.
+pub(crate) fn counts_text() -> bool {
+    TEXT_LEFT.with(|t| t.get().is_some())
+}
+
+/// Counts the texts of a triple of `g` read while parsing, or returns false when they are
+/// too much.
+pub(crate) fn take_text(g: &GraphView, triple: &[Term; 3]) -> bool {
+    let bytes = triple.iter().map(long_text).sum::<usize>();
+    take_bytes(g, bytes, || (triple[0].clone(), triple[1].clone()))
+}
+
+/// Counts a query that `node` gives with the SHACL predicate `local`, with the length of
+/// its prefix declarations, like [`take_text`].
+pub(crate) fn take_query(
+    g: &GraphView,
+    node: &Term,
+    local: &str,
+    prefixes: usize,
+    query: usize,
+) -> bool {
+    let bytes = query.saturating_mul(PARSED).saturating_add(prefixes);
+    take_bytes(g, bytes, || {
+        let predicate = oxrdf::NamedNode::new_unchecked(crate::model::sh(local));
+        (node.clone(), predicate.into())
+    })
+}
+
+/// Counts `bytes` of text read or copied for the subject and predicate that `value` gives, like [`take_text`].
+pub(crate) fn take_bytes(g: &GraphView, bytes: usize, value: impl FnOnce() -> (Term, Term)) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    let Some((mut left, mut all)) = TEXT_LEFT.with(Cell::get) else {
+        return true;
+    };
+    if bytes > left && !all {
+        left = left.saturating_add(more_text(g));
+        all = true;
+    }
+    let fits = bytes <= left;
+    TEXT_LEFT.with(|t| t.set(Some((if fits { left - bytes } else { 0 }, all))));
+    if !fits {
+        exceed();
+        LEFT_OUT.with_borrow_mut(|at| {
+            at.get_or_insert_with(value);
+        });
+    }
+    fits
+}
+
+/// The prefix declarations of the resources `roots` of `g`, which `assemble` puts together.
+/// Within [`shared`] this happens once for each list of resources.
+pub(crate) fn prefixes(g: &GraphView, roots: &[Term], assemble: impl FnOnce() -> String) -> Arc<str> {
+    let graph = std::ptr::from_ref(g.graph()) as usize;
+    let known = PREFIXES.with_borrow(|p| {
+        let (of, blocks) = p.as_ref()?;
+        (*of == graph).then(|| blocks.get(roots).cloned())
+    });
+    if let Some(Some(block)) = known {
+        return block;
+    }
+    let block: Arc<str> = assemble().into();
+    if known.is_some() {
+        PREFIXES.with_borrow_mut(|p| {
+            if let Some((_, blocks)) = p {
+                blocks.insert(roots.to_vec(), block.clone());
+            }
+        });
+    }
+    block
+}
+
+/// The subject and predicate of the first value that [`take_text`] refused since the last call.
+pub(crate) fn take_left_out() -> Option<(Term, Term)> {
+    LEFT_OUT.take()
+}
+
+/// The prefix declarations for each list of resources.
+type PrefixBlocks = FxHashMap<Vec<Term>, Arc<str>>;
+
 thread_local! {
+    /// The bytes that [`take_text`] has left, and whether they include [`more_text`].
+    static TEXT_LEFT: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
+    /// The graph that [`shared`] runs for, and the results of [`prefixes`] for it.
+    static PREFIXES: RefCell<Option<(usize, PrefixBlocks)>> = const { RefCell::new(None) };
+    static LEFT_OUT: RefCell<Option<(Term, Term)>> = const { RefCell::new(None) };
     static REMAINING: Cell<Option<usize>> = const { Cell::new(None) };
     static EXCEEDED: Cell<bool> = const { Cell::new(false) };
 }
@@ -31,12 +168,16 @@ pub(crate) fn shared<T>(g: &GraphView, f: impl FnOnce() -> T) -> T {
     impl Drop for Reset {
         fn drop(&mut self) {
             REMAINING.with(|r| r.set(None));
+            TEXT_LEFT.with(|t| t.set(None));
+            PREFIXES.take();
         }
     }
     if REMAINING.with(Cell::get).is_some() {
         return f();
     }
     REMAINING.with(|r| r.set(Some(g.graph().len().saturating_add(EXTRA))));
+    TEXT_LEFT.with(|t| t.set(Some((TEXT, false))));
+    PREFIXES.set(Some((std::ptr::from_ref(g.graph()) as usize, FxHashMap::default())));
     let _reset = Reset;
     f()
 }
@@ -64,4 +205,170 @@ pub(crate) fn take(parts: usize) -> bool {
         }
         left.is_some()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::validate_strict;
+    use sparq_core::Graph;
+
+    /// `shapes` shapes that all name one list of `members` with `predicate`.
+    fn sharing(predicate: &str, member: &str, shapes: usize, members: usize) -> Graph {
+        let mut out = String::from(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://example.org/> .
+             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> . ex:c a sh:NodeShape . ",
+        );
+        for i in 0..shapes {
+            out += &format!("ex:s{i} a sh:NodeShape ; sh:closed false ; sh:{predicate} _:l0 . ");
+        }
+        for i in 0..members {
+            let rest = if i + 1 == members { "()".into() } else { format!("_:l{}", i + 1) };
+            out += &format!("_:l{i} rdf:first {member} ; rdf:rest {rest} . ");
+        }
+        Graph::load_str(&out, "turtle").unwrap()
+    }
+
+    #[test]
+    fn a_long_text_that_very_many_shapes_share_is_read_a_limited_number_of_times() {
+        let long = format!("\"{}\"", "x".repeat(50_000));
+        let few = sharing("in", &long, 5, 1);
+        assert!(validate_strict(&few, &few).is_ok());
+
+        let many = sharing("in", &long, 500, 1);
+        let failure = validate_strict(&many, &many).unwrap_err();
+        assert!(failure.ill_formed.iter().any(|i| i.message.contains("long texts")));
+        // The lenient report has no result, but it doesn't vouch for the data either.
+        let report = crate::validate(&many, &many);
+        assert!(!report.conforms && report.results.is_empty() && !report.diagnostics.is_empty());
+        assert!(crate::validate(&few, &few).conforms);
+
+        // Many long texts are no problem when each has its own shape.
+        let mut own = String::from("@prefix sh: <http://www.w3.org/ns/shacl#> . ");
+        let text = "x".repeat(50_000);
+        for i in 0..100 {
+            own += &format!("<http://example.org/{i}> a sh:NodeShape ; sh:in ( '{i}{text}' ) . ");
+        }
+        let own = Graph::load_str(&own, "turtle").unwrap();
+        assert!(validate_strict(&own, &own).is_ok());
+    }
+
+    const PREFIXES: &str = "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://example.org/> . \
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> . ";
+
+    /// Checks that `few` is read, and that `many` stops at the limit for texts and is on record.
+    fn only_many_are_too_much(few: &str, many: &str) {
+        let parse = |shapes: &str| Graph::load_str(&format!("{PREFIXES}{shapes}"), "turtle").unwrap();
+        let few = parse(few);
+        let failure = validate_strict(&few, &few).err().map(|f| f.ill_formed);
+        assert!(failure.is_none(), "{failure:?}");
+        let many = parse(many);
+        let failure = validate_strict(&many, &many).unwrap_err();
+        assert!(failure.ill_formed.iter().any(|i| i.message.contains("long texts")));
+    }
+
+    #[test]
+    fn queries_and_prefixes_that_very_many_shapes_share_are_parsed_a_limited_number_of_times() {
+        let long = "x".repeat(2_000);
+        // A constraint that shapes share.
+        let constraint = |shapes: usize| {
+            let shapes = (0..shapes).map(|i| format!("ex:s{i} a sh:NodeShape ; sh:sparql ex:c . "));
+            let select = format!("SELECT $this WHERE {{ $this ex:p '{long}' }}");
+            let prefix = "sh:declare [ sh:prefix 'ex' ; sh:namespace 'http://example.org/' ]";
+            shapes.collect::<String>()
+                + &format!("ex:c sh:select \"{select}\" ; sh:prefixes ex: . ex: {prefix} . ")
+        };
+        only_many_are_too_much(&constraint(5), &constraint(5_000));
+
+        // A component that property shapes with a path of their own use.
+        let component = |shapes: usize| {
+            let shapes = (0..shapes)
+                .map(|i| format!("ex:s{i} a sh:PropertyShape ; sh:path ex:p{i} ; ex:max {i} . "));
+            let select = format!("SELECT $this WHERE {{ $this $PATH '{long}' }}");
+            shapes.collect::<String>()
+                + "ex:c a sh:ConstraintComponent ; sh:parameter [ sh:path ex:max ] ; "
+                + &format!("sh:propertyValidator [ a sh:SPARQLSelectValidator ; sh:select \"{select}\" ] . ")
+        };
+        only_many_are_too_much(&component(5), &component(5_000));
+
+        // Many declarations that each constraint reads.
+        let declarations = |constraints: usize, own: bool| {
+            let mut out = String::new();
+            for i in 0..200 {
+                out += &format!("ex: sh:declare [ sh:prefix 'p{i}' ; sh:namespace 'http://example.org/{i}/' ] . ");
+            }
+            for i in 0..constraints {
+                let prefixes = if own { format!("ex:, ex:o{i}") } else { "ex:".into() };
+                out += &format!("ex:s{i} a sh:NodeShape ; sh:sparql [ sh:prefixes {prefixes} ; ");
+                out += "sh:select 'SELECT $this WHERE { $this p7:x p8:y }' ] . ";
+            }
+            out
+        };
+        only_many_are_too_much(&declarations(5, false), &declarations(5_000, false));
+        only_many_are_too_much(&declarations(5, true), &declarations(500, true));
+    }
+
+    #[test]
+    fn a_path_or_value_that_is_copied_very_often_is_copied_a_limited_number_of_times() {
+        // A query with very many `$PATH`.
+        let path = |times: usize| {
+            let long = "x".repeat(200);
+            let select = "$this $PATH ?v . ".repeat(times);
+            format!("ex:s a sh:PropertyShape ; sh:path ( ex:{long} ex:q ) ; ")
+                + &format!("sh:sparql [ sh:select 'SELECT $this ?v WHERE {{ {select} }}' ] . ")
+        };
+        only_many_are_too_much(&path(5), &path(20_000));
+
+        // One value for the parameter of many components.
+        let components = |components: usize| {
+            let long = "x".repeat(50_000);
+            let mut out = format!("ex:s a sh:NodeShape ; ex:p '{long}' . ");
+            for i in 0..components {
+                out += &format!("ex:c{i} a sh:ConstraintComponent ; sh:parameter [ sh:path ex:p ] ; ");
+                out += "sh:validator [ a sh:SPARQLAskValidator ; sh:ask 'ASK { }' ] . ";
+            }
+            out
+        };
+        only_many_are_too_much(&components(5), &components(100));
+    }
+
+    #[test]
+    fn a_validator_is_parsed_once_for_each_path() {
+        let mut out = String::from(PREFIXES);
+        for i in 0..100 {
+            out += &format!("ex:s{i} a sh:PropertyShape ; sh:path ex:p{} ; ex:max {i} . ", i % 3);
+        }
+        out += "ex:c a sh:ConstraintComponent ; sh:parameter [ sh:path ex:max ] ; sh:propertyValidator \
+            [ a sh:SPARQLSelectValidator ; sh:select 'SELECT $this WHERE { $this $PATH $max }' ] . ";
+        let shapes = Graph::load_str(&out, "turtle").unwrap();
+        assert_eq!(crate::ShapesModel::parse(&shapes).path_validators.len(), 3);
+    }
+
+    #[test]
+    fn a_list_that_very_many_shapes_share_is_read_a_limited_number_of_times() {
+        for (predicate, member) in [
+            ("in", "ex:c"),
+            ("languageIn", "\"en\""),
+            ("class", "ex:c"),
+            ("datatype", "ex:c"),
+            ("nodeKind", "sh:IRI"),
+            ("uniqueValuesFor", "ex:c"),
+            ("ignoredProperties", "ex:c"),
+            ("and", "ex:c"),
+            ("or", "ex:c"),
+            ("xone", "ex:c"),
+        ] {
+            let few = sharing(predicate, member, 20, 20);
+            assert!(validate_strict(&few, &few).is_ok(), "{predicate}");
+
+            let many = sharing(predicate, member, 500, 100);
+            let failure = validate_strict(&many, &many).unwrap_err();
+            // The first ones are read; each of the others is on record.
+            let left_out = failure.ill_formed.len();
+            assert!((400..500).contains(&left_out), "{predicate}: {left_out}");
+            for construct in &failure.ill_formed {
+                assert_eq!(construct.predicate, crate::model::sh(predicate));
+                assert!(construct.message.contains("too often"), "{}", construct.message);
+            }
+        }
+    }
 }

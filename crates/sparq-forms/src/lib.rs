@@ -102,6 +102,10 @@ impl Default for FormOptions {
 /// Parses the shapes graph on every call — use [`derive_form_with_model`] to
 /// amortise shape parsing (and/or supply a custom [`WidgetRegistry`]) across
 /// many focus nodes.
+///
+/// Deriving a form is limited in time and size. A form that hits a limit is incomplete
+/// and says so in its [`FormDescription::validation`], as a violation with the source
+/// component `urn:sparq:forms:QueryBudget`.
 pub fn derive_form(
     data: &Graph,
     shapes: &Graph,
@@ -125,8 +129,43 @@ pub fn derive_form_with_model(
     opts: &FormOptions,
     registry: &WidgetRegistry,
 ) -> FormDescription {
-    let mut form = derive_raw(data, shapes, model, focus, opts, registry);
-    decorate::attach(&mut form, data, shapes, model);
+    derive_with(data, shapes, model, focus, opts, registry, |form| {
+        decorate::attach(form, data, shapes, model);
+    })
+}
+
+/// Derives a form and lets `finish` complete it, all under the limits of one form.
+fn derive_with(
+    data: &Graph,
+    shapes: &Graph,
+    model: &ShapesModel,
+    focus: &Term,
+    opts: &FormOptions,
+    registry: &WidgetRegistry,
+    finish: impl FnOnce(&mut FormDescription),
+) -> FormDescription {
+    // Kept outside the scope, whose result is lost when a limit is hit.
+    let mut form = None;
+    let limited = sparq_shacl::with_query_budget(decorate::budget(), |_| {
+        let (derived, stopped) = derive_raw(data, shapes, model, focus, opts, registry);
+        let form = form.insert(derived);
+        if stopped.is_none() {
+            finish(form);
+        }
+        stopped
+    });
+    // An enclosing budget had already run out: the form without its fields.
+    let mut form =
+        form.unwrap_or_else(|| derive_raw(data, shapes, model, focus, opts, registry).0);
+    if let Some(message) = limited.unwrap_or_else(Some) {
+        form.validation.push(ValidationHint {
+            source_component: "urn:sparq:forms:QueryBudget".into(),
+            message,
+            severity: "http://www.w3.org/ns/shacl#Violation".into(),
+            value: None,
+            suggestions: Vec::new(),
+        });
+    }
     if opts.blank_nodes == BlankNodeLabels::Renamed {
         derive::rename_blank_nodes(&mut form);
     }
@@ -140,7 +179,7 @@ fn derive_raw(
     focus: &Term,
     opts: &FormOptions,
     registry: &WidgetRegistry,
-) -> FormDescription {
+) -> (FormDescription, Option<String>) {
     derive::derive(
         &GraphView::new(data),
         &GraphView::new(shapes),
@@ -156,7 +195,7 @@ fn derive_raw(
 /// without mutating `data`.
 ///
 /// Validation is additive and opt-in: [`derive_form`] and
-/// [`derive_form_with_model`] continue to return empty validation vectors.
+/// [`derive_form_with_model`] only report a form that hit a limit.
 /// `focus` is checked against every shape that targets it and against the form's
 /// selected shape, and each nested sub-form's node against that sub-form's shape.
 /// A result is attached to the declared, editable field with the same node and
@@ -170,23 +209,10 @@ pub fn derive_form_validated(
     opts: &FormOptions,
     registry: &WidgetRegistry,
 ) -> FormDescription {
-    let mut form = derive_raw(data, shapes, model, focus, opts, registry);
-    if let Err(message) = sparq_shacl::with_query_budget(decorate::budget(), |_| {
-        decorate::attach(&mut form, data, shapes, model);
-        validate::attach(&mut form, data, shapes, model);
-    }) {
-        form.validation.push(ValidationHint {
-            source_component: "urn:sparq:forms:QueryBudget".into(),
-            message,
-            severity: "http://www.w3.org/ns/shacl#Violation".into(),
-            value: None,
-            suggestions: Vec::new(),
-        });
-    }
-    if opts.blank_nodes == BlankNodeLabels::Renamed {
-        derive::rename_blank_nodes(&mut form);
-    }
-    form
+    derive_with(data, shapes, model, focus, opts, registry, |form| {
+        decorate::attach(form, data, shapes, model);
+        validate::attach(form, data, shapes, model);
+    })
 }
 
 /// The node shapes applicable to `focus` — the renderer's shape switcher,
