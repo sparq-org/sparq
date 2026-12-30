@@ -1211,7 +1211,7 @@ fn dp_merge_charges_completed_groups_at_the_next_boundary() {
     for i in 0..33 {
         ttl.push_str(&format!(":p :a {i} . :q :a {i} .\n"));
     }
-    for i in 0..60 {
+    for i in 0..200 {
         ttl.push_str(&format!(":r :d{i} 1 .\n"));
     }
     for next_group in [false, true] {
@@ -1607,7 +1607,8 @@ fn dp_sparse_chains_match_general_bags() {
         assert_eq!(query_bag(run()), query_bag(crate::with_ordinary_plans(run)));
         crate::dp::PAIR_WALKS.take();
         let actual = crate::query_with_budget(&g, &q, &live).unwrap();
-        assert_eq!(crate::dp::PAIR_WALKS.take(), 1, "{body}");
+        // Measured joins can lead to a second plan.
+        assert!(matches!(crate::dp::PAIR_WALKS.take(), 1 | 2), "{body}");
         assert_eq!(actual.vars, expected.vars);
         assert_eq!(query_bag(actual), query_bag(expected), "{q}");
     };

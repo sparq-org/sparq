@@ -1407,10 +1407,14 @@ SPARQL Update `USING` identity behavior.
   Moerkotte & Neumann, VLDB 2006; made default-on for `sparq-cli` by bead `sq-7d3dj.30.5`).
   The library leaves the feature off by default. When compiled, DP is active on
   eligible binary groups with at least three patterns. It minimizes the
-  estimated rows that all joins write, weighted by their width and by whether
-  the join needs a hash table. Reading a range costs nothing in this model,
-  because a join with few keys looks them up instead. The estimates come from
-  exact range sizes and distinct counts, before any join runs.
+  estimated time of all joins: reading ranges, merging, hashing or looking keys
+  up, and writing rows, weighted by their width. The first estimates come from
+  exact range sizes and distinct counts. These cannot see that patterns depend
+  on each other, so the planner then measures the joins of its plan. It draws a
+  few evenly spaced rows from the indexes and counts their matches in the next
+  pattern. If a join is much larger or smaller than estimated, it plans again.
+  These lookups are limited to a small share of the cost of the plan, so cheap
+  queries run without them. The same query on the same store gets the same plan.
   Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }

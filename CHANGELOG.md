@@ -75,12 +75,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Python:** the `%%sparq` notebook magic queries a graph in the notebook or a SPARQL
   endpoint, and `Term.n3()` returns a term in N-Triples syntax.
+- **sparq-core:** `TripleStore::row_at(pattern, n)` returns row `n` of a scan without reading
+  the rows before it, to draw samples. (#2931)
 
 ### Changed
 
 - **sparq-engine (`dp-planner`, on by default in `sparq-server` and `sparq-cli`):** one cost
   model now orders the joins of three or more connected patterns. It charges for the rows that
-  each join writes, so a pattern with few matches comes first more often. The special
+  each join reads and writes, so a pattern with few matches comes first more often. If a query
+  is expensive enough, the planner also measures its joins on a few rows from the indexes, and
+  plans again if patterns depend on each other more than their counts show. The special
   plans that the engine tried before are gone. Under a time, row or memory limit, joins look up
   a few keys instead of reading whole ranges, as they do without a limit. Answers are unchanged;
   the row order of a query without `ORDER BY` can differ. (#2931)

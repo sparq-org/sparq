@@ -636,6 +636,9 @@ use self::yannakakis::*;
 mod planning;
 pub(crate) use self::planning::*;
 
+#[cfg(feature = "dp-planner")]
+mod join_samples;
+
 #[cfg(feature = "parallel")]
 mod partition;
 

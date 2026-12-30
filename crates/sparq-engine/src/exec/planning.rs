@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "dp-planner")]
+use super::join_samples::Sampler;
 
 // ---- Shared GOO planning decisions (executor + T22 EXPLAIN dry run) -----------
 //
@@ -17,11 +19,11 @@ pub(crate) struct Prepared {
 }
 
 /// The cost of an index lookup, counted in rows of a scan.
-pub(super) const BIND_PROBE_COST: usize = 8;
+pub(crate) const BIND_PROBE_COST: usize = 8;
 
 /// A lookup in a compressed store also decodes blocks. In others the sorted keys share a walk.
 #[cfg(feature = "dp-planner")]
-fn bind_probe_cost(graph: &Graph) -> usize {
+pub(super) fn bind_probe_cost(graph: &Graph) -> usize {
     if graph.store().is_compressed() {
         sparq_core::compress::BLOCK / 4
     } else {
@@ -532,11 +534,28 @@ pub(super) fn plan_bgp_dp(
     if !(2..=crate::dp::MAX_PATTERNS).contains(&n) {
         return None;
     }
+    let (mut qg, vars) = query_graph(graph, prepared);
+    let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
+    let distinct = |p: &Prepared| distinct_pattern_vars(&p.pos_vars);
+    if n < 3 || !prepared.iter().all(|p| p.est > 0 && distinct(p)) {
+        return Some(tree);
+    }
+    Some(Sampler::new(graph, prepared, &vars).refine(&mut qg, tree, cfg))
+}
+
+/// The statistics for the planner, and the index of the variable at each position of each
+/// pattern.
+#[cfg(feature = "dp-planner")]
+pub(super) fn query_graph(
+    graph: &Graph,
+    prepared: &[Prepared],
+) -> (crate::dp::QueryGraph, Vec<[Option<usize>; 3]>) {
     // Dense-index every variable; record its pattern bitmask and per-pattern
     // distinct-value estimate (the join-selectivity input the greedy planner uses).
     let mut var_idx: FxHashMap<Variable, usize> = FxHashMap::default();
     let mut var_pats: Vec<u64> = Vec::new();
     let mut var_ndv: Vec<Vec<(usize, f64)>> = Vec::new();
+    let mut pos_vars = vec![[None; 3]; prepared.len()];
     for (p, prep) in prepared.iter().enumerate() {
         for (pos, ov) in prep.pos_vars.iter().enumerate() {
             if let Some(v) = ov {
@@ -546,6 +565,7 @@ pub(super) fn plan_bgp_dp(
                     var_ndv.push(Vec::new());
                     var_pats.len() - 1
                 });
+                pos_vars[p][pos] = Some(k);
                 var_pats[k] |= 1u64 << p;
                 // A variable can appear at several positions of one pattern — keep its
                 // most selective (smallest) per-pattern estimate.
@@ -558,10 +578,11 @@ pub(super) fn plan_bgp_dp(
         }
     }
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
-    let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv);
+    let mut qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv);
+    qg.probe = bind_probe_cost(graph) as f64;
     #[cfg(not(target_arch = "wasm32"))]
     let qg = qg.prefer_pairs(|i, j| ordered_scan_pair(graph, &prepared[i], &prepared[j]));
-    crate::dp::plan(&qg, cfg.max_subgraphs)
+    (qg, pos_vars)
 }
 
 // ---- (sq-7d3dj.30.14) membership-cluster pre-materialisation ---------

@@ -12,9 +12,11 @@
 //! Trees without Cross Products"*, VLDB 2006). It enumerates every connected
 //! subgraph of the BGP join graph and, for each, its connected complements, filling
 //! a DP table `best[S]` with the minimum cost and split for each pattern set `S`.
-//! It considers **bushy** trees without cross products and minimizes the rows written
-//! by all joins, weighted by their width and by whether a join needs a hash table.
-//! Reading a pattern is not charged: a join with a small input looks its keys up instead.
+//! It considers **bushy** trees without cross products and minimizes the estimated time
+//! of all joins: writing their rows, reading their patterns, and either merging sorted
+//! inputs, building a hash table, or looking the keys of a small input up in an index.
+//! `exec::join_samples` then measures the joins of the plan on a few rows and plans again
+//! if the sizes are a surprise.
 //!
 //! ## Bounded blow-up: greedy fallback above a budget
 //!
@@ -24,8 +26,8 @@
 //! (`DpConfig::max_subgraphs`), returns `None` so the caller transparently falls back
 //! to greedy GOO. Because the pair count grows *super-linearly* in the subgraph count
 //! (≈`#csg^1.585`), a second guard caps emitted csg/cmp pairs at `max_subgraphs`
-//! times `PAIR_BUDGET_FACTOR` — that is what actually bounds the `pairs` allocation
-//! and sort, even for a very large budget. It also bails (returns `None`) when the BGP
+//! times `PAIR_BUDGET_FACTOR` — that is what actually bounds the planning time, even
+//! for a very large budget. It also bails (returns `None`) when the BGP
 //! join graph is **disconnected** (a deliberate cross-product query, or an all-constant
 //! pattern with no variables) — those have no single connected plan, and the greedy
 //! path already handles cross products.
@@ -61,13 +63,16 @@ pub(crate) const MAX_PATTERNS: usize = 63;
 
 /// Multiplier that derives the csg/cmp **pair** budget from `max_subgraphs`. The
 /// connected-subgraph count (the DP-table size) bounds `max_subgraphs`, but the number
-/// of csg/cmp *pairs* the DP materialises grows super-linearly in it (≈`#csg^1.585` on
+/// of csg/cmp *pairs* the DP compares grows super-linearly in it (≈`#csg^1.585` on
 /// a clique, since `3ⁿ = (2ⁿ)^{log₂3}`), so the subgraph budget alone does *not* bound
-/// the `pairs` allocation + sort. Capping emitted pairs at `max_subgraphs *`
+/// the planning time. Capping emitted pairs at `max_subgraphs *`
 /// this factor makes `max_subgraphs` reliably bound planner resource usage while still
 /// admitting the documented dense-`~12`-pattern case (a 12-clique emits `261 625`
 /// unordered pairs `< 4096 * 128`); denser/larger graphs abort to greedy GOO.
 const PAIR_BUDGET_FACTOR: usize = 128;
+
+/// Up to this many patterns, the table has a place for every subset, connected or not.
+const DIRECT_TABLE: usize = 10;
 
 // ---- thread-local installation (mirrors cs::with_cs_table) --------------------
 
@@ -208,13 +213,20 @@ pub(crate) struct QueryGraph {
     est: Vec<f64>,
     /// Per-pattern adjacency mask (bit `j` set iff patterns `i`,`j` share a variable).
     neigh: Vec<u64>,
-    /// For each variable in two or more patterns, those patterns and its distinct-value
-    /// estimate in them, smallest first.
+    /// For each variable in two or more patterns, those patterns by its number of distinct
+    /// values in them, smallest first, and what a pattern does to the size of a join with
+    /// an earlier one.
     vars: Vec<Vec<(usize, f64)>>,
     /// The patterns of every variable, for the width of a result.
     var_pats: Vec<u64>,
     /// Per pattern, the neighbours whose range is in the same order, so that the two merge.
     ordered: Vec<u64>,
+    /// Sets with a known size, the largest first: known size / estimate.
+    known: Vec<(u64, f64)>,
+    /// How many rows of an index are read in the time of one lookup.
+    pub(crate) probe: f64,
+    /// The splits that the last plan compared.
+    pub(crate) splits: std::cell::Cell<usize>,
 }
 
 impl QueryGraph {
@@ -237,6 +249,11 @@ impl QueryGraph {
         for (pats, mut ndv) in var_pats.iter().copied().zip(var_ndv) {
             if pats.count_ones() >= 2 {
                 ndv.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+                let all = ndv.last().map_or(1.0, |&(_, d)| d.max(1.0));
+                for (_, d) in &mut ndv {
+                    let keys = d.max(1.0);
+                    *d = (keys / all).sqrt() / keys;
+                }
                 // Every pair of patterns sharing this variable is adjacent.
                 let mut m = pats;
                 while m != 0 {
@@ -254,10 +271,13 @@ impl QueryGraph {
             vars,
             var_pats,
             ordered: Vec::new(),
+            known: Vec::new(),
+            probe: crate::exec::BIND_PROBE_COST as f64,
+            splits: Default::default(),
         }
     }
 
-    /// Among splits of equal cost, start with two ranges that merge without a hash table.
+    /// Takes note of the pairs of ranges in the same order, which merge without a hash table.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn prefer_pairs(mut self, merges: impl Fn(usize, usize) -> bool) -> Self {
         self.ordered = (0..self.n)
@@ -319,8 +339,17 @@ impl QueryGraph {
     /// can also be missing from an input, as likely as its domain is small among all keys of
     /// the variable. The square root lies halfway between the two assumptions. It lets an
     /// input with few keys come before one that has them all.
-    fn card(&self, s: u64) -> f64 {
+    ///
+    /// Sets with a known size correct the estimate of every set that contains them.
+    pub(crate) fn card(&self, s: u64) -> f64 {
         let mut c = 1.0f64;
+        let mut open = s;
+        for &(known, factor) in &self.known {
+            if known & open == known {
+                open &= !known;
+                c *= factor;
+            }
+        }
         let mut m = s;
         while m != 0 {
             let p = m.trailing_zeros() as usize;
@@ -328,11 +357,13 @@ impl QueryGraph {
             c *= self.est[p];
         }
         for v in &self.vars {
-            let all = v.last().map_or(1.0, |&(_, d)| d.max(1.0));
-            // The first is the minimum in THIS subset.
-            for &(_, d) in v.iter().filter(|(p, _)| s & (1 << p) != 0).skip(1) {
-                let d = d.max(1.0);
-                c *= (d / all).sqrt() / d;
+            // The first is the minimum in THIS subset. Subsets come in no order, so there is
+            // no branch for the CPU to guess.
+            let mut joined = 0;
+            for &(p, factor) in v {
+                let here = s >> p & 1;
+                c *= [1.0, factor][(here & joined) as usize];
+                joined |= here;
             }
         }
         // Map an overflowed (+∞, the product of many large `est[p]`) or ill-defined
@@ -348,22 +379,80 @@ impl QueryGraph {
         }
     }
 
-    /// The cost of writing the rows of the set `s`. A hash table counts like the rows again.
-    /// Among equal sizes the width takes ranges without a new variable first: they can only
-    /// drop rows.
-    fn output_cost(&self, s: u64) -> f64 {
-        let width = self.var_pats.iter().filter(|&&pats| pats & s != 0).count();
-        let first = s.trailing_zeros() as usize;
-        let merges = self
-            .ordered
-            .get(first)
-            .is_some_and(|o| s == o & s | 1 << first);
-        let hash = if merges && s.count_ones() == 2 {
-            0.0
-        } else {
-            1.0
+    /// Corrects the estimate of the set `s`.
+    pub(crate) fn set_card(&mut self, s: u64, size: f64) {
+        self.known.retain(|(known, _)| *known != s);
+        let known = std::mem::take(&mut self.known);
+        let factor = size / self.card(s);
+        self.known = known;
+        if factor.is_finite() {
+            let larger = |(known, other): &(u64, f64)| {
+                (known.count_ones(), *other) > (s.count_ones(), factor)
+            };
+            let at = self.known.partition_point(larger);
+            self.known.insert(at, (s, factor));
+        }
+    }
+
+    /// All pairs of patterns that share a variable.
+    pub(crate) fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let near = move |a: usize| (a + 1..self.n).filter(move |b| self.neigh[a] & (1 << b) != 0);
+        (0..self.n).flat_map(move |a| near(a).map(move |b| (a, b)))
+    }
+
+    /// The pattern of `rest` that joins the set `s` with the fewest rows.
+    pub(crate) fn smallest_neighbour(&self, s: u64, rest: u64) -> Option<usize> {
+        let near = self.neighborhood(s) & rest;
+        (0..self.n)
+            .filter(|p| near & (1 << p) != 0)
+            .min_by(|&a, &b| self.card(s | 1 << a).total_cmp(&self.card(s | 1 << b)))
+    }
+
+    /// The cost of a plan.
+    pub(crate) fn cost(&self, tree: &JoinTree) -> f64 {
+        self.sum(tree, &mut |l, r| self.join_cost(l, r)).0
+    }
+
+    fn join_cost(&self, l: u64, r: u64) -> f64 {
+        let input = |s: u64| {
+            if s.is_power_of_two() {
+                return Entry::leaf(self.est[s.trailing_zeros() as usize]);
+            }
+            let rows = self.card(s);
+            Entry {
+                left: s,
+                rows,
+                input: EITHER.map(|either| either * rows),
+                ..Entry::NONE
+            }
         };
-        self.card(s) * (1.0 + hash + width as f64 / 8.0)
+        Entry::join(self, l | r, l).cost_of(self, &input(l), &input(r))
+    }
+
+    /// Adds up `f` over the inputs of each join.
+    fn sum(&self, tree: &JoinTree, f: &mut impl FnMut(u64, u64) -> f64) -> (f64, u64) {
+        match tree {
+            JoinTree::Leaf(i) => (0.0, 1 << i),
+            JoinTree::Join(l, r) => {
+                let ((a, l), (b, r)) = (self.sum(l, f), self.sum(r, f));
+                (a + b + f(l, r), l | r)
+            }
+        }
+    }
+
+    /// The cost of writing the rows of the set `s`. Among equal sizes the width takes ranges
+    /// without a new variable first: they can only drop rows.
+    fn output_cost(&self, s: u64, rows: f64) -> f64 {
+        let width = self.var_pats.iter().filter(|&&pats| pats & s != 0).count();
+        rows * (1.0 + width as f64 / 8.0)
+    }
+
+    /// Whether all ranges of `s` are in the same order.
+    fn merges(&self, s: u64) -> bool {
+        let first = s.trailing_zeros() as usize;
+        self.ordered
+            .get(first)
+            .is_some_and(|o| s == o & s | 1 << first)
     }
 
     // ---- connected-subgraph counting (budget pre-check) -----------------------
@@ -411,11 +500,12 @@ impl QueryGraph {
     // ---- the DPccp csg-cmp-pair enumeration -----------------------------------
 
     /// Enumerates every connected-subgraph / connected-complement pair `(s1, s2)`
-    /// (disjoint, each connected, joined by ≥1 edge) exactly once. The planner sorts
-    /// the pairs by union size before combining them.
+    /// (disjoint, each connected, joined by ≥1 edge) exactly once, and after every pair
+    /// whose union is `s1` or `s2`: complements only have nodes above the seed, whose turn
+    /// came before, and extensions grow in ascending order, a subset before its supersets.
     ///
     /// Returns `false` (aborting the walk) as soon as more than `cap` pairs have been
-    /// emitted, so the caller can bound the `pairs` allocation + sort even though the
+    /// emitted, so the caller can bound the planning time even though the
     /// pair count grows super-linearly in the connected-subgraph budget. Generic over
     /// `F: FnMut` (rather than `&mut dyn FnMut`) so the hot per-emission call inlines
     /// and carries no vtable indirection.
@@ -440,19 +530,19 @@ impl QueryGraph {
     /// `false` once `*count` exceeds `cap`.
     fn enumerate_csg_rec<F: FnMut(u64, u64)>(&self, s: u64, x: u64, cap: usize, count: &mut usize, emit: &mut F) -> bool {
         let n = self.neighborhood(s) & !x;
-        let mut sub = n;
+        let mut sub = n & n.wrapping_neg();
         while sub != 0 {
             if !self.emit_csg_cmp(s | sub, cap, count, emit) {
                 return false;
             }
-            sub = sub.wrapping_sub(1) & n;
+            sub = sub.wrapping_sub(n) & n;
         }
-        let mut sub = n;
+        let mut sub = n & n.wrapping_neg();
         while sub != 0 {
             if !self.enumerate_csg_rec(s | sub, x | n, cap, count, emit) {
                 return false;
             }
-            sub = sub.wrapping_sub(1) & n;
+            sub = sub.wrapping_sub(n) & n;
         }
         true
     }
@@ -492,61 +582,132 @@ impl QueryGraph {
     /// `false` once `*count` exceeds `cap`.
     fn enumerate_cmp_rec<F: FnMut(u64, u64)>(&self, s1: u64, s2: u64, x: u64, cap: usize, count: &mut usize, emit: &mut F) -> bool {
         let n = self.neighborhood(s2) & !x;
-        let mut sub = n;
+        let mut sub = n & n.wrapping_neg();
         while sub != 0 {
             emit(s1, s2 | sub);
             *count += 1;
             if *count > cap {
                 return false;
             }
-            sub = sub.wrapping_sub(1) & n;
+            sub = sub.wrapping_sub(n) & n;
         }
-        let mut sub = n;
+        let mut sub = n & n.wrapping_neg();
         while sub != 0 {
             if !self.enumerate_cmp_rec(s1, s2 | sub, x | n, cap, count, emit) {
                 return false;
             }
-            sub = sub.wrapping_sub(1) & n;
+            sub = sub.wrapping_sub(n) & n;
         }
         true
     }
 }
 
-/// The cheapest split of a subset. Each child is a smaller subset whose entry
-/// is final by the time we process the parent in increasing union-size order.
+// What a join does per row. One is about the time that it takes to write a row.
+const READ: f64 = 0.7;
+/// Of a merge of two sorted inputs, and of a hash join.
+const EITHER: [f64; 2] = [0.5, 0.8];
+/// Building a hash table costs this much more than looking it up.
+const BUILD: f64 = 2.7;
+/// Two ranges merge in place.
+const MERGE: f64 = 0.35;
+/// Looking a key up in an index, for each row that is read in the same time.
+const LOOK_UP: f64 = 0.375;
+
+/// The cheapest split of a subset, or one pattern. Each child is a smaller subset whose
+/// entry is final by the time we process the parent.
+#[derive(Clone, Copy)]
 struct Entry {
+    /// Left child mask, or zero for a pattern. The disjoint right child is
+    /// the rest of the parent mask.
+    left: u64,
+    rows: f64,
     cost: f64,
+    /// The cost with that of being an input of a merge and of a hash join.
+    input: [f64; 2],
     /// The cost of writing its rows. It depends only on the subset, so compute it once
     /// across all splits.
     output: f64,
-    /// Left child mask, or zero for a singleton. The disjoint right child is
-    /// the rest of the parent mask.
-    left: u64,
+    /// Whether its ranges are not all in the same order.
+    unsorted: bool,
 }
 
 impl Entry {
-    fn leaf() -> Self {
+    /// No split yet: the size of a subset without one is never needed.
+    const NONE: Self = Self {
+        left: 0,
+        rows: 0.0,
+        cost: f64::INFINITY,
+        input: [0.0; 2],
+        output: 0.0,
+        unsorted: false,
+    };
+
+    fn leaf(rows: f64) -> Self {
+        let input = EITHER.map(|either| (READ + either) * rows);
         Self {
+            rows,
             cost: 0.0,
-            output: 0.0,
-            left: 0,
+            input,
+            ..Self::NONE
         }
     }
 
     fn join(qg: &QueryGraph, s: u64, first_left: u64) -> Self {
+        let rows = qg.card(s);
         Self {
-            cost: f64::INFINITY,
-            output: qg.output_cost(s),
             left: first_left,
+            rows,
+            output: qg.output_cost(s, rows),
+            input: [f64::INFINITY; 2],
+            unsorted: !qg.merges(s),
+            ..Self::NONE
         }
     }
 
-    fn consider(&mut self, left: u64, inputs: f64) {
-        let cost = inputs + self.output;
+    /// Considers a split, the first one after the size of the subset.
+    fn split(&mut self, qg: &QueryGraph, (s1, l): (u64, &Entry), (s2, r): (u64, &Entry)) {
+        if self.left == 0 {
+            *self = Self::join(qg, s1 | s2, s1);
+        }
+        self.consider(qg, s1, (l, r));
+    }
+
+    #[inline]
+    fn consider(&mut self, qg: &QueryGraph, left: u64, (l, r): (&Entry, &Entry)) {
+        let cost = self.cost_of(qg, l, r);
         if cost < self.cost {
             self.cost = cost;
+            self.input = EITHER.map(|either| cost + either * self.rows);
             self.left = left;
         }
+    }
+
+    /// The cost of this set as a join of `l` and `r`.
+    #[inline]
+    fn cost_of(&self, qg: &QueryGraph, l: &Entry, r: &Entry) -> f64 {
+        let kind = usize::from(self.unsorted);
+        let build = [0.0, BUILD][kind] * l.rows.min(r.rows);
+        let mut cost = l.input[kind] + r.input[kind] + build;
+        if l.left == 0 || r.left == 0 {
+            cost = cost.min(self.cost_of_range(qg.probe, l, r));
+        }
+        cost + self.output
+    }
+
+    /// The same if a range is not read as a whole.
+    fn cost_of_range(&self, probe: f64, l: &Entry, r: &Entry) -> f64 {
+        if !self.unsorted && l.left == r.left {
+            let (few, many) = (l.rows.min(r.rows), l.rows.max(r.rows));
+            return MERGE * (few + many.min(probe * few));
+        }
+        let look_up = |keys: &Entry, range: &Entry| {
+            if range.left == 0 && range.rows > probe * keys.rows {
+                keys.input[0] + (LOOK_UP * probe - EITHER[0]) * keys.rows
+            } else {
+                f64::INFINITY
+            }
+        };
+        look_up(l, r).min(look_up(r, l))
     }
 }
 
@@ -574,7 +735,7 @@ fn materialize_tree(split: &impl Fn(u64) -> Option<u64>, s: u64) -> Option<JoinT
 /// * the connected-subgraph count exceeds `max_subgraphs` (DP-table budget guard); or
 /// * the csg/cmp pair count exceeds `max_subgraphs * PAIR_BUDGET_FACTOR` (a separate
 ///   guard: pairs grow super-linearly in the subgraph count, so this is what bounds the
-///   `pairs` allocation + sort even for a very large `max_subgraphs`).
+///   planning time even for a very large `max_subgraphs`).
 pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
     // Every nonempty subset of a clique is connected. Only index all
     // masks directly when the table fits the default subgraph bound.
@@ -598,39 +759,44 @@ fn plan_general(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
     if !qg.is_connected(full) {
         return None;
     }
+    if n <= DIRECT_TABLE && full as usize <= max_subgraphs {
+        let mut best = vec![Entry::NONE; full as usize + 1];
+        (0..n).for_each(|v| best[1 << v] = Entry::leaf(qg.est[v]));
+        fill(qg, max_subgraphs, |s1, s2| {
+            let (l, r) = (best[s1 as usize], best[s2 as usize]);
+            best[(s1 | s2) as usize].split(qg, (s1, &l), (s2, &r));
+        })?;
+        return materialize_tree(&|mask| Some(best[mask as usize].left), full);
+    }
+
     let subgraphs = qg.count_csg(max_subgraphs);
     if subgraphs > max_subgraphs {
         return None;
     }
-
-    // The pair count grows super-linearly in `count_csg` (≈`#csg^1.585` on a clique),
-    // so the DP-table budget above does not bound this allocation + sort; cap emitted
-    // pairs at `max_subgraphs * PAIR_BUDGET_FACTOR` and fall back to greedy on overflow.
-    let mut pairs = Vec::new();
-    let pair_cap = max_subgraphs.saturating_mul(PAIR_BUDGET_FACTOR);
-    if !qg.enumerate_csg_cmp_pairs(pair_cap, &mut |a, b| pairs.push((a, b))) {
-        return None;
-    }
-
-    // In increasing union size, both children are final before their parent.
-    pairs.sort_by_key(|&(a, b): &(u64, u64)| (a | b).count_ones());
     let mut best = FxHashMap::with_capacity_and_hasher(subgraphs, Default::default());
-    for v in 0..n {
-        best.insert(1u64 << v, Entry::leaf());
-    }
-    for (s1, s2) in pairs {
-        let s = s1 | s2;
-        let inputs = match (best.get(&s1), best.get(&s2)) {
-            (Some(a), Some(b)) => a.cost + b.cost,
-            _ => continue,
-        };
-        let entry = best.entry(s).or_insert_with(|| Entry::join(qg, s, s1));
-        entry.consider(s1, inputs);
-    }
+    best.extend((0..n).map(|v| (1u64 << v, Entry::leaf(qg.est[v]))));
+    fill(qg, max_subgraphs, |s1, s2| {
+        let (l, r) = (best[&s1], best[&s2]);
+        best.entry(s1 | s2)
+            .or_insert(Entry::NONE)
+            .split(qg, (s1, &l), (s2, &r));
+    })?;
     materialize_tree(&|mask| best.get(&mask).map(|entry| entry.left), full)
 }
 
-/// Score a complete join graph without collecting or sorting split pairs.
+/// Calls `split` for every pair, unless there are too many.
+fn fill(qg: &QueryGraph, max_subgraphs: usize, mut split: impl FnMut(u64, u64)) -> Option<()> {
+    let mut pairs = 0;
+    let cap = max_subgraphs.saturating_mul(PAIR_BUDGET_FACTOR);
+    let done = qg.enumerate_csg_cmp_pairs(cap, &mut |s1, s2| {
+        pairs += 1;
+        split(s1, s2);
+    });
+    qg.splits.set(pairs);
+    done.then_some(())
+}
+
+/// Score a complete join graph without walking its edges.
 /// Each child mask is strictly smaller than its parent, so numerical order
 /// finalizes both children before any split uses them.
 fn plan_clique(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
@@ -642,28 +808,24 @@ fn plan_clique(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
         return None;
     }
 
+    qg.splits.set(pairs);
     let mut best = Vec::with_capacity(full + 1);
-    best.push(Entry::leaf()); // mask zero is unused
+    best.push(Entry::NONE); // mask zero is unused
     for s in 1..=full {
         if s.is_power_of_two() {
-            best.push(Entry::leaf());
+            best.push(Entry::leaf(qg.est[s.trailing_zeros() as usize]));
             continue;
         }
-        // Preserve DPccp tie order within this union. The lowest bit
-        // starts alone on the left. Then its extensions occur in
-        // descending submask order, excluding the whole union.
+        // The same order as in `enumerate_csg_cmp_pairs`, so that ties end the same: the
+        // lowest pattern with each subset of the others in turn, except all of them.
         let first = s & s.wrapping_neg();
         let rest = s ^ first;
         let mut entry = Entry::join(qg, s as u64, first as u64);
-        let mut score = |left: usize| {
-            let inputs = best[left].cost + best[s ^ left].cost;
-            entry.consider(left as u64, inputs);
-        };
-        score(first);
-        let mut sub = (rest - 1) & rest;
-        while sub != 0 {
-            score(first | sub);
-            sub = (sub - 1) & rest;
+        let mut sub = 0;
+        while sub != rest {
+            let left = first | sub;
+            entry.consider(qg, left as u64, (&best[left], &best[s ^ left]));
+            sub = sub.wrapping_sub(rest) & rest;
         }
         best.push(entry);
     }
@@ -723,7 +885,7 @@ mod tests {
                     && qg.is_connected(comp)
                     && qg.neighborhood(sub) & comp != 0
                 {
-                    let c = cost[sub as usize] + cost[comp as usize] + qg.output_cost(s);
+                    let c = cost[sub as usize] + cost[comp as usize] + qg.join_cost(sub, comp);
                     if c < cost[s as usize] {
                         cost[s as usize] = c;
                     }
@@ -732,19 +894,6 @@ mod tests {
             }
         }
         Some(cost[full as usize])
-    }
-
-    /// The cost of an actual `JoinTree`.
-    fn tree_cost(qg: &QueryGraph, t: &JoinTree) -> (f64, u64) {
-        match t {
-            JoinTree::Leaf(i) => (0.0, 1u64 << i),
-            JoinTree::Join(l, r) => {
-                let (cl, sl) = tree_cost(qg, l);
-                let (cr, sr) = tree_cost(qg, r);
-                let s = sl | sr;
-                (cl + cr + qg.output_cost(s), s)
-            }
-        }
     }
 
     #[test]
@@ -759,6 +908,66 @@ mod tests {
         assert_eq!(g.card(0b101), 16.0);
         assert_eq!(g.card(0b110), 2.0);
         assert_eq!(g.card(0b111), 4.0);
+    }
+
+    #[test]
+    fn a_known_size_corrects_every_set_that_contains_it() {
+        let new = || {
+            qg(
+                &[100.0; 4],
+                &[(0b0011, 100.0), (0b0110, 50.0), (0b1100, 20.0)],
+            )
+        };
+        let (before, mut g) = (new(), new());
+        g.set_card(0b0011, 700.0);
+        assert_eq!(g.card(0b0011), 700.0);
+        assert_eq!(g.card(0b0111), 7.0 * before.card(0b0111));
+        assert_eq!(g.card(0b0110), before.card(0b0110));
+        // Two disjoint sets count both, a larger one replaces those that it contains.
+        g.set_card(0b1100, 1000.0);
+        assert_eq!(g.card(0b1111), 14.0 * before.card(0b1111));
+        g.set_card(0b0111, 30.0);
+        assert_eq!(g.card(0b0111), 30.0);
+        assert_eq!(g.card(0b0011), 700.0);
+        g.set_card(0b0111, 60.0);
+        assert_eq!(g.card(0b0111), 60.0);
+        assert_eq!(
+            g.card(0b1111),
+            before.card(0b1111) * 60.0 / before.card(0b0111)
+        );
+        // An estimate of zero has no factor.
+        let mut g = qg(&[0.0, 5.0], &[(0b11, 5.0)]);
+        g.set_card(0b11, 3.0);
+        assert_eq!(g.card(0b11), 0.0);
+    }
+
+    #[test]
+    fn a_join_without_a_finite_size_is_the_last_choice() {
+        use JoinTree::Leaf;
+        let mut g = qg(&[1e200, 1e200, 1.0], &[(0b111, 1.0)]);
+        g.set_card(0b111, 10.0);
+        let JoinTree::Join(l, r) = &plan(&g, 4096).unwrap() else {
+            panic!("three patterns join");
+        };
+        assert!(
+            [l, r].iter().all(|t| ***t != Leaf(2)),
+            "starts with the largest join"
+        );
+    }
+
+    #[test]
+    fn a_cheap_lookup_saves_reading_a_range() {
+        // A large range can join the ten rows by lookups, or a smaller one by reading it.
+        let plan_at = |probe: f64| {
+            let vars = vec![vec![(0, 10.0), (1, 2000.0)], vec![(0, 10.0), (2, 100.0)]];
+            let mut g = QueryGraph::build(vec![10.0, 2000.0, 100.0], vec![0b011, 0b101], vars);
+            g.probe = probe;
+            g.cost(&plan(&g, 4096).unwrap())
+        };
+        assert!(plan_at(8.0) < plan_at(32.0));
+        assert!(plan_at(32.0) < plan_at(400.0));
+        // Lookups that cost more than reading the ranges do not happen.
+        assert_eq!(plan_at(400.0), plan_at(800.0));
     }
 
     #[test]
@@ -820,7 +1029,7 @@ mod tests {
         // find, but here we assert the DP returns THE optimal cost.
         let g = qg(&[10.0, 100_000.0, 10.0], &[(0b011, 5.0), (0b110, 5.0)]);
         let tree = plan(&g, 4096).expect("connected 3-chain must plan");
-        let (cost, span) = tree_cost(&g, &tree);
+        let (cost, span) = g.sum(&tree, &mut |l, r| g.join_cost(l, r));
         assert_eq!(span, 0b111, "tree must span all patterns");
         assert_eq!(Some(cost), ref_opt_cost(&g, 3), "DP must match brute-force optimum");
     }
@@ -835,6 +1044,8 @@ mod tests {
             let actual = plan(g, budget).unwrap();
             assert_eq!(PAIR_WALKS.take(), usize::from(!clique));
             assert_eq!(actual, expected);
+            // A larger budget allows a table with a place for every subset.
+            assert_eq!(plan_general(g, 1 << g.n), Some(expected));
         };
 
         // Each edge can come from a different variable. Removing just
@@ -858,12 +1069,14 @@ mod tests {
                         _ => (next() % 100) as f64,
                     })
                     .collect();
-                let mut g = qg(&est, &[(full, 1.), (next() & full, 2.)]);
-                for (_, d) in &mut g.vars[0] {
-                    *d = (next() % 10 + 1) as f64;
-                }
-                g.vars[0].sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-                check(&g, true);
+                // Half of the graphs miss some edges of the last pattern.
+                let pats = [full >> (case / 2 % 2), next() & full | 1 | 1 << (n - 1)];
+                let ndv = pats.map(|pats| {
+                    let near = (0..n).filter(|p| pats >> p & 1 == 1);
+                    near.map(|p| (p, (next() % 10 + 1) as f64)).collect()
+                });
+                let g = QueryGraph::build(est, pats.into(), ndv.into());
+                check(&g, pats.contains(&full));
             }
         }
     }
@@ -873,7 +1086,7 @@ mod tests {
         // A 4-pattern star: patterns 1,2,3 each share the centre variable with 0.
         let g = qg(&[50.0, 20.0, 5.0, 100.0], &[(0b1111, 10.0)]);
         let tree = plan(&g, 4096).expect("connected star must plan");
-        let (cost, span) = tree_cost(&g, &tree);
+        let (cost, span) = g.sum(&tree, &mut |l, r| g.join_cost(l, r));
         assert_eq!(span, 0b1111);
         assert_eq!(Some(cost), ref_opt_cost(&g, 4));
     }
@@ -894,14 +1107,17 @@ mod tests {
         use JoinTree::Leaf;
         let join = |l, r| JoinTree::Join(Box::new(l), Box::new(r));
 
-        // Pin the original planner's child order for tied costs and for a
+        // Pin the planner's child order for tied costs and for a
         // skewed cycle where later splits improve on earlier candidates.
         let cases = [
             (
                 qg(&[10.0; 8], &[(0xff, 5.0)]),
                 join(
-                    join(join(Leaf(0), Leaf(7)), join(Leaf(5), Leaf(6))),
-                    join(join(Leaf(1), Leaf(4)), join(Leaf(2), Leaf(3))),
+                    join(Leaf(0), join(Leaf(1), Leaf(2))),
+                    join(
+                        join(Leaf(3), Leaf(4)),
+                        join(Leaf(5), join(Leaf(6), Leaf(7))),
+                    ),
                 ),
             ),
             (
@@ -922,10 +1138,10 @@ mod tests {
                 join(
                     join(
                         join(
-                            join(join(Leaf(0), Leaf(6)), Leaf(7)),
-                            join(join(Leaf(2), Leaf(4)), Leaf(3)),
+                            join(join(join(Leaf(0), Leaf(4)), Leaf(6)), Leaf(7)),
+                            Leaf(5),
                         ),
-                        Leaf(5),
+                        join(Leaf(2), Leaf(3)),
                     ),
                     Leaf(1),
                 ),
@@ -981,7 +1197,7 @@ mod tests {
         assert!(plan(&g, 8).is_none(), "clique above budget must fall back");
         // With a generous budget it plans and matches the optimum.
         let tree = plan(&g, 4096).expect("clique within budget plans");
-        let (cost, span) = tree_cost(&g, &tree);
+        let (cost, span) = g.sum(&tree, &mut |l, r| g.join_cost(l, r));
         assert_eq!(span, 0b11111);
         assert_eq!(Some(cost), ref_opt_cost(&g, 5));
     }
@@ -1045,7 +1261,7 @@ mod tests {
             let g = QueryGraph::build(est, var_pats, var_ndv);
             match (plan(&g, 1 << 20), ref_opt_cost(&g, n)) {
                 (Some(tree), Some(opt)) => {
-                    let (cost, span) = tree_cost(&g, &tree);
+                    let (cost, span) = g.sum(&tree, &mut |l, r| g.join_cost(l, r));
                     assert_eq!(span, (1u64 << n) - 1, "tree must span all patterns");
                     assert!(
                         (cost - opt).abs() <= 1e-6 * opt.max(1.0),

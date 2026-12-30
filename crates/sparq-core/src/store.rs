@@ -150,7 +150,14 @@ impl PermData {
             PermData::Compressed(c) => c.count_range(lo, hi),
             _ => {
                 let rows = self.as_slice();
-                upper_bound(rows, &hi) - lower_bound(rows, &lo)
+                let rows = &rows[lower_bound(rows, &lo)..];
+                // Most ranges are short, so start at the front.
+                let mut end = 1;
+                while end < rows.len() && rows[end - 1] <= hi {
+                    end *= 2;
+                }
+                let end = end.min(rows.len());
+                end / 2 + upper_bound(&rows[end / 2..end], &hi)
             }
         }
     }
@@ -2163,6 +2170,31 @@ impl TripleStore {
             }
         }
     }
+
+    /// Row `n` of [`Self::scan`] as subject, predicate, object, without reading the rows
+    /// before it. Pending changes shift the count: inserted rows come after the others, and
+    /// a deleted row can still be returned. This is for samples, not for answers.
+    pub fn row_at(&self, pattern: &Pattern, n: usize) -> Option<[Id; 3]> {
+        let (perm, lead) = self.choose(pattern);
+        let (lo, hi) = Self::bounds(pattern, perm, lead);
+        let base = &self.perms[perm as usize];
+        let row = match base {
+            PermData::Compressed(c) => c.row_after(lo, n),
+            _ => {
+                let rows = base.as_slice();
+                rows.get(lower_bound(rows, &lo).checked_add(n)?).copied()
+            }
+        };
+        let row = row.filter(|r| *r <= hi).or_else(|| {
+            let added = self.overlay.as_ref()?.added_rows(perm, lo, hi);
+            added.get(n.checked_sub(base.count_in(lo, hi))?).copied()
+        })?;
+        let mut out = [0; 3];
+        for (col, id) in perm.order().into_iter().zip(row) {
+            out[col] = id;
+        }
+        Some(out)
+    }
 }
 
 impl crate::Graph {
@@ -3499,6 +3531,24 @@ mod tests {
                     assert_eq!(dump(&rs), dump(&cs), "rows differ for pattern {pat:?}");
                     // estimate() must equal the true match count for both modes.
                     assert_eq!(cmp.estimate(&pat), dump(&rs).len(), "estimate wrong for {pat:?}");
+                    let n = rs.rows.len();
+                    assert_eq!(raw.estimate(&pat), n, "raw estimate wrong for {pat:?}");
+                    // One row of the scan, on both sides of a block border and past the end.
+                    for at in [
+                        0,
+                        1,
+                        127,
+                        128,
+                        n / 2,
+                        n.saturating_sub(1),
+                        n,
+                        n + 1,
+                        usize::MAX,
+                    ] {
+                        let row = rs.rows.get(at).map(|r| rs.to_spo(r));
+                        assert_eq!(raw.row_at(&pat, at), row, "raw row {at} of {pat:?}");
+                        assert_eq!(cmp.row_at(&pat, at), row, "compressed row {at} of {pat:?}");
+                    }
                 }
             }
         }
@@ -3506,6 +3556,43 @@ mod tests {
         for p in 1..=13 {
             assert_eq!(raw.pred_stat(p), cmp.pred_stat(p), "pred_stat differs for {p}");
         }
+    }
+
+    #[test]
+    fn a_single_row_can_be_pending() {
+        let base: Vec<_> = (1..300).map(|s| [s, 1, s % 7 + 1]).collect();
+        let added: Vec<_> = (300..310).map(|s| [s, 1, 1]).collect();
+        for mut store in [
+            TripleStore::from_triples(base.clone()),
+            TripleStore::from_triples_compressed(base.clone()),
+        ] {
+            store.apply_delta(&added, &base[5..9]);
+            for pattern in [[None, Some(1), None], [None; 3], [None, None, Some(1)]] {
+                let rows: Vec<_> = (0..).map_while(|n| store.row_at(&pattern, n)).collect();
+                let mut distinct = rows.clone();
+                distinct.sort_unstable();
+                distinct.dedup();
+                assert_eq!(rows.len(), distinct.len(), "a row came twice");
+                let scan = store.scan(&pattern);
+                let matches = scan.rows.iter().map(|r| scan.to_spo(r));
+                assert!(matches.clone().all(|r| distinct.binary_search(&r).is_ok()));
+                assert!(rows.len() >= store.estimate(&pattern));
+                // Only a deleted row can come in addition.
+                let old = |r: &[Id; 3]| base[5..9].contains(r);
+                assert_eq!(rows.iter().filter(|r| !old(r)).count(), matches.count());
+            }
+            assert_eq!(store.row_at(&[Some(305), None, None], 0), Some([305, 1, 1]));
+            assert_eq!(store.row_at(&[Some(305), None, None], 1), None);
+            assert_eq!(store.row_at(&[Some(400), None, None], 0), None);
+        }
+        assert_eq!(
+            TripleStore::from_triples(vec![]).row_at(&[None; 3], 0),
+            None
+        );
+        assert_eq!(
+            TripleStore::from_triples_compressed(vec![]).row_at(&[None; 3], 0),
+            None
+        );
     }
 
     /// sq-559dp — the IN-RAM compressed profile honours the SPQCPRM2 emit gate.
