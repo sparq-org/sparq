@@ -422,6 +422,9 @@ verified warm-up from `GET /dictionary/{dict-id}` for the *next* request.
   are compiled out of `build:wasm:lean` (the `regex`, `digest` and
   `volatile-builtins` cargo features); there they fail with "unsupported SPARQL
   function".
+- `build:wasm:lean` also omits two optimizer passes (the `optimizer` cargo
+  feature). There, a query whose parts only `FILTER(?a = ?b)` connects can run
+  out of memory.
 - A specific blank node in `match()` is matched by label via a post-filter
   (SPARQL itself cannot reference a particular bnode); `applyDelta` deletes
   also address bnodes by label (unlike SPARQL `DELETE DATA`).

@@ -204,6 +204,12 @@ compact = []
 # OFF by default, so the lean bundle is byte-identical; the published bundle (js
 # `build:wasm`) turns it on.
 stream-ingest = ["dep:oxttl", "dep:sparq-jsonld"]
+# Two optimizer passes that the server has by default: joins through `FILTER(?a = ?b)` by
+# hashing instead of a cross product, and constants from `FILTER(?p = <iri>)` moved into the
+# patterns. Without the first, such a join of two larger parts runs out of the 4 GB that a
+# wasm module can have. OFF by default because of the size of the lean bundle; the published
+# bundle (js `build:wasm`) turns it on. No new dependencies.
+optimizer = ["sparq-engine/value-join", "sparq-engine/algebra-rewrite"]
 
 [dev-dependencies]
 # sq-9qz6 pt2 — headless wasm test harness. Exercises the #[wasm_bindgen]

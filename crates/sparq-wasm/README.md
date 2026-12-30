@@ -47,6 +47,10 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
   `crypto.getRandomValues` entropy) are compiled OUT of the lean default bundle,
   where they fail with an `"unsupported SPARQL function"` `JsError`. The published
   npm bundles enable all three.
+- **Opt-in optimizer passes.** `optimizer` joins parts that only `FILTER(?a = ?b)`
+  connects by hashing, and moves the IRI of `FILTER(?p = <iri>)` into the patterns, as the
+  server does. Without it, such a join builds a cross product, which can exceed the memory
+  limit below. The published npm bundles enable it.
 - **Opt-in JSON-LD and SHACL.** `jsonld` enables parsing. `jsonld-contexts` adds
   `Store.loadDatasetWithContexts(text, [[url, contextText], …])`, and `loadJsonLdWithContexts` to fold named
   graphs. `shacl` adds stateless `Store.validate(data, shapes, format)` and `Store.validateStore(shapes, format)`.

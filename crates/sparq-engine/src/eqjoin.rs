@@ -390,12 +390,13 @@ fn execute_component_join(
     }
 
     // Smallest first, like the greedy plan, so an empty component spares the rest.
-    let est = |i: usize| prepared[i][goo_seed(&prepared[i])].est;
-    let mut order: Vec<usize> = (0..components.len()).collect();
-    order.sort_by_key(|&i| est(i));
+    // Pairs without a closure share their sorting code with other callers.
+    let mut order: Vec<(usize, usize)> =
+        prepared.iter().enumerate().map(|(i, p)| (p[goo_seed(p)].est, i)).collect();
+    order.sort_unstable();
     let mut parts: Vec<Option<Rc<Bindings>>> = vec![None; components.len()];
     for sampling in [true, false] {
-        for &i in &order {
+        for &(_, i) in &order {
             if parts[i].is_some()
                 || (sampling && uses_leading_block(&components[i], &prepared[i], cap))
             {

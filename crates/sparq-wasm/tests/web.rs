@@ -938,7 +938,7 @@ shapeClass ex:Person {
 
         let message = |text: &str, base: Option<&str>| {
             let result = store.parse_shacl_compact(text, base.map(str::to_string));
-            let error = wasm_bindgen::JsValue::from(result.err().expect("must throw"));
+            let error = wasm_bindgen::JsValue::from(result.expect_err("must throw"));
             String::from(js_sys::Error::from(error).message())
         };
         let syntax = message("shape <#S> {\n\n<p> [1..] .\n}\n", None);
