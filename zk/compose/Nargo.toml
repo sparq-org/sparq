@@ -54,17 +54,16 @@ members = [
     "filter_int_d4",
     # [OPUS-4.8] sq-1q9h: SIGNED xsd:integer + xsd:decimal FILTER coverage --
     # extends filter_int (canonical NON-negative integer only) to negative
-    # integers and decimal amounts (sound operand binding; verifier composability
-    # wiring is a follow-up, like the filter_f64 building-block precedent).
+    # integers and decimal amounts (sound operand binding). Composable: the
+    # manifest has a CircuitId for each, and the verifier rebuilds its public inputs.
     "filter_signed_int_d2",
     "filter_signed_int_d4",
     "filter_decimal_i3_f2",
     # [OPUS-4.8] sq-xojl: DUAL-LEAF value-lane FILTER member (VALUE_HOOK + lexical
     # leaf; no in-circuit blake3). Carries the documented INV-VL downgrade (#769
-    # accepted, CR-G8 / sq-qhy4). Opt-in / research-grade; verifier-composability
-    # wiring is a follow-up (gated on the host dual-leaf encoding sq-j506 + the
-    # (method x circuit) dispatch sq-cfmv), like the filter_f64 building-block
-    # precedent. NOT externally audited.
+    # accepted, CR-G8 / sq-qhy4). Opt-in / research-grade. Flat verification admits
+    # it over DualLeafV2 commitments through the query-derived value obligations.
+    # NOT externally audited.
     "filter_value_dl_int",
     # The DUAL-LEAF BIT-DOMAIN xsd:boolean value-lane member (the DualLeafV2 lane).
     # The dedicated boolean sibling of filter_value_dl_int with the same public
@@ -82,8 +81,7 @@ members = [
     # IN-CIRCUIT: f64 canonicalises the IEEE bits before the value bind; decimal
     # folds the canonical scale into the public datatype_const. Same OFF-by-default
     # `dual-leaf` feature, INV-VL downgrade (#769 accepted, CR-G8 / sq-qhy4),
-    # NOT externally audited. Verifier-composability wiring (verify_manifest
-    # dispatch) is the same follow-up as the integer member (design bead 6 / sq-j506).
+    # NOT externally audited. Admitted by the verifier like the integer member.
     "filter_value_dl_f64",
     "filter_value_dl_decimal",
     # [OPUS-5] sq-wz99x: the DUAL-LEAF value-lane FILTER member for the
@@ -128,8 +126,8 @@ members = [
     # research/zksparql-fragment-extension.md sec 4). The compile-time depth D
     # is each member's identity -- distinct D => distinct deterministic VK
     # (mechanism (a), maintainer-confirmed on #1591). NOT a soundness change:
-    # the verifier remains NOT-yet-sound (sq-qhy4); verifier-side path syntax
-    # acceptance + manifest dispatch are follow-ups (sq-3kd2g.3 / sq-3kd2g.6).
+    # the verifier remains NOT-yet-sound (sq-qhy4). Only the OFF-by-default
+    # `extended-fragment` verification accepts path queries and these members.
     "path_reach_d2_k1_n16",
     "path_reach_d4_k1_n16",
     "path_reach_d8_k1_n16",

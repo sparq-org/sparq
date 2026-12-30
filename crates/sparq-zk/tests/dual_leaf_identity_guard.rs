@@ -11,11 +11,11 @@
 //!
 //! Named prerequisite witness for the §13.6 offset-normalisation widening:
 //! any future widening that makes a hook many-to-one on the term MUST add its
-//! fixture pair here. (Boolean `"true"`/`"1"` and dateTime offset fixtures
-//! join this file once their host encoders — #2089 / #2104 — merge.)
+//! fixture pair here. (The boolean and dateTime/date encoders have no such pair:
+//! each accepts one canonical lexical form per value and refuses `"1"` or `+00:00`.)
 //!
-//! TEST-ONLY: no source change; the ingest-PIPELINE-level desync guard moves
-//! with sq-j506 (commit-pipeline integration). NO production-soundness claim —
+//! TEST-ONLY. The desync guard of the whole-graph commitment is tested beside the
+//! builders in `dual_leaf.rs` and `dual_leaf_v2.rs`. NO production-soundness claim —
 //! inherits the documented INV-VL downgrade (CR-G8 / sq-qhy4).
 #![cfg(feature = "dual-leaf")]
 
@@ -165,8 +165,8 @@ fn value_component_is_structurally_absent_from_the_identity_lane() {
 fn fail_closed_rejects_every_non_canonical_hookable_lexical() {
     // The §6 desync-detection guard at the encoder level: a lexical that is
     // hookable-datatyped but non-canonical must be REJECTED (never silently
-    // canonicalised, never a desynced leaf). Pipeline-level enforcement moves
-    // with sq-j506.
+    // canonicalised, never a desynced leaf). The whole-graph builders refuse the
+    // graph for the same reason; their own tests cover that.
     let rejected: Vec<Literal> = vec![
         // integer: leading zero, sign (slice is non-negative), overflow, junk
         lit("05", XSD_INTEGER),

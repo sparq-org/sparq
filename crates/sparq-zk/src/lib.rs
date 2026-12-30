@@ -2,10 +2,10 @@
 //!
 //! Engine-side half of the ZK derived-credentials design
 //! (`research/zkp-query-proofs-plan.md` v3): the **commitment pipeline** and
-//! the **zk-trace seam**. Circuits and proof composition are later
-//! deliverables; everything here is off-circuit Rust whose outputs (BN254
-//! field elements, leaf orderings, witness input sets) are what those
-//! circuits will consume.
+//! the **zk-trace seam**. Circuits and proof composition live in
+//! `zk/compose` and `sparq-zk-compose`; everything here is off-circuit Rust
+//! whose outputs (BN254 field elements, leaf orderings, witness input sets)
+//! are what those circuits consume.
 //!
 //! Modules:
 //! - [`field`] — BN254 scalar-field helpers (Noir `Field` compatible).
@@ -40,8 +40,8 @@
 //!   host-supplied verifier and fails closed without one — sparq implements no
 //!   selective-disclosure verifier and asserts no SD soundness.
 //!
-//! NOTHING in the sparq workspace depends on this crate; default builds and
-//! the wasm artifact are byte-identical with or without it.
+//! The engine, the CLI, the servers and the wasm package do not depend on this
+//! crate in their default builds.
 //!
 //! ## FIPS posture (CR-G4)
 //!

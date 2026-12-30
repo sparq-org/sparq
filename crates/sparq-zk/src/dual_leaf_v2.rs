@@ -53,7 +53,8 @@
 //! UNPINNED public input of those members, so that job falls to the out-of-band
 //! sentinel of §2 below (a degenerate handle is outside every member's
 //! range/bit constraint) plus the relying party's own pinning of
-//! `datatype_const` to the expected lane constant (the sq-j506 verifier wiring).
+//! `datatype_const` to the expected lane constant (`value_pin` in
+//! `sparq-zk-compose`, which its flat verifier applies).
 //! See [`lane_const`].
 //!
 //! ## 2. The out-of-band no-value sentinel (§14.1's reserved-tag requirement)
@@ -216,8 +217,8 @@ fn derive(context: &str, key_material: &[u8]) -> Fr {
 /// value-lane member's `u64` range decomposition — and `filter_value_dl_bool`'s
 /// `{0, 1}` constraint — rejects the handle it would have to witness. On top of
 /// that, a relying party must PIN `datatype_const` to the lane constant it
-/// expects; that verifier-side binding is the sq-j506 wiring, not a property of
-/// this constant.
+/// expects; that is a check of the verifier (`value_pin` in `sparq-zk-compose`),
+/// not a property of this constant.
 pub fn lane_const(datatype: &str, params: &str) -> Fr {
     derive(
         LANE_CONTEXT,

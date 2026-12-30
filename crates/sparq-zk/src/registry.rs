@@ -90,8 +90,9 @@ pub const ZK_FIELD: &str = "https://sparq.dev/ns/zk#field";
 pub const ZK_SCHEME_POSEIDON2_RDFC10_V1: &str = "https://sparq.dev/ns/zk#poseidon2-rdfc10-v1";
 /// The `dual-leaf` commitment scheme id (value handle AND lexical-identity hash)
 /// — [`crate::commit::CommitmentMethod::DualLeafV1`]. Selecting it records the
-/// #769-accepted INV-VL downgrade on the entry (config only here; the leaf
-/// encoding is the audit-gated `sq-j506` — NOT implemented in this crate yet).
+/// #769-accepted INV-VL downgrade on the entry. The leaf encoders and the graph
+/// commitment are in `dual_leaf` (feature `dual-leaf`, OFF by default). Superseded:
+/// a new issuance selects [`ZK_SCHEME_POSEIDON2_DUALLEAF_V2`].
 // sq-zzxt: configurable-commitment scheme IRIs (design
 // `research/zk-configurable-commitment-design.md` §2.1).
 pub const ZK_SCHEME_POSEIDON2_DUALLEAF_V1: &str = "https://sparq.dev/ns/zk#poseidon2-dualleaf-v1";

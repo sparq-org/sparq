@@ -521,12 +521,13 @@ pub(crate) fn refuse_lang_none(language: &str, c: Fr) -> Result<Fr, DualLeafErro
 /// whether [`encode_literal_dual`] routes it to a value-lane encoder (and so
 /// applies the §6 fail-closed rule) rather than to the degenerate string lane.
 ///
-/// SEAM (sq-vvfte): the `xsd:boolean` lane (`dual_leaf_boolean`) and the
+/// The `xsd:boolean` lane (`dual_leaf_boolean`) and the
 /// `xsd:dateTime`/`xsd:date` lanes (`dual_leaf_datetime`) are deliberately NOT
-/// joined here — joining them is a follow-on, because it narrows what a
-/// DualLeafV1 graph may CONTAIN (e.g. the XSD-legal but non-canonical
-/// `"1"^^xsd:boolean` becomes uncommittable) and re-bases those leaves. Until
-/// they join, those literals take the degenerate string lane, whose component
+/// joined here: joining them would narrow what a DualLeafV1 graph may CONTAIN
+/// (e.g. the XSD-legal but non-canonical `"1"^^xsd:boolean` would become
+/// uncommittable) and re-base the leaves of already-issued graphs. `DualLeafV2`
+/// routes all six lanes ([`crate::dual_leaf_v2::is_hookable_datatype`]). Under
+/// V1 those literals take the degenerate string lane, whose component
 /// folds `blake3(datatype IRI)`. A value-lane member range-checks the hook to
 /// `u64`, so a lane constant must never equal that fold for any datatype IRI.
 /// The boolean lane's constant
@@ -587,12 +588,11 @@ pub fn encode_literal_dual(literal: &Literal) -> Result<Fr, DualLeafError> {
         XSD_INTEGER => Some(encode_literal(literal)?),
         XSD_DECIMAL => Some(encode_decimal(literal)?),
         XSD_DOUBLE => Some(encode_double(literal)?),
-        // SEAM (sq-vvfte): the `xsd:boolean` (`dual_leaf_boolean`) and
-        // `xsd:dateTime`/`xsd:date` (`dual_leaf_datetime`) lanes join here as a
-        // follow-on — see `is_hookable_datatype` for why they are not routed yet
-        // and why the §3.2 no-collision property holds meanwhile. Adding an arm
-        // here MUST also extend `is_hookable_datatype` (a test pins the two
-        // together).
+        // V1 does not route the `xsd:boolean` (`dual_leaf_boolean`) and
+        // `xsd:dateTime`/`xsd:date` (`dual_leaf_datetime`) lanes — see
+        // `is_hookable_datatype` for the reason and for the §3.2 no-collision
+        // property. An arm here MUST also be in `is_hookable_datatype` (a test
+        // pins the two together).
         _ => None,
     };
     Ok(match components {

@@ -11,7 +11,7 @@
 //! `holder_pk_digest = Poseidon2([ZKSIG_HK, hpk.x, hpk.y])`
 //! ([`sparq_zk::sig::holder_key_digest`]) — WITHOUT disclosing `hsk` or `hpk`
 //! (only the digest is public). It is ONE Baby-JubJub scalar-mul + a Poseidon2
-//! digest, strictly cheaper than the hidden-issuer member's two scalar-muls.
+//! digest, strictly cheaper than the hidden-issuer member's four scalar-muls.
 //!
 //! # Single source of truth (SECURITY-critical, design §4.3)
 //! The witness ([`sparq_zk::sig::in_circuit_holder_witness`]) computes
@@ -26,7 +26,8 @@
 //! [`CircuitId::HolderPok`](crate::CircuitId::HolderPok) member is buildable and
 //! known. The verifier binding gate (`bind_holder_pok` — reconstruct + byte-equal
 //! the public inputs, bind `holder_pk_digest` to the issuer attestation, `bb
-//! verify`) is T6/sq-i1dt and is NOT implemented here.
+//! verify`; T6/sq-i1dt) is in [`crate::verifier`]. A relying party opts in with
+//! `HolderBindingPolicy::require_in_circuit_pok`.
 
 use sparq_zk::field::{field_to_hex, Fr};
 use sparq_zk::poseidon2;

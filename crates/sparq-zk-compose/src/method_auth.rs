@@ -57,10 +57,11 @@
 //! [`MethodPolicy::admit_unbound`].
 //!
 //! # Honest scope
-//! Authenticating the method does NOT open any value-lane gate. The stage-0
-//! value-lane refusal and the stage-2 operand match are unchanged; what this
-//! adds is the input those gates will need. Research-grade, NOT externally
-//! audited (sq-qhy4); no soundness or privacy property is claimed as achieved.
+//! Authenticating the method does NOT by itself admit a value-lane sub-proof. It
+//! is the input that flat verification computes its value obligations and pins
+//! against (`value_obligation` and `value_pin`, feature `dual-leaf`).
+//! Research-grade, NOT externally audited (sq-qhy4); no soundness or privacy
+//! property is claimed as achieved.
 
 use sparq_zk::commit::CommitmentMethod;
 use sparq_zk::field::Fr;
@@ -139,12 +140,11 @@ impl MethodPolicy {
     /// # The unbound default is fail-closed
     /// It used to accept an unbound attestation, so that every credential issued
     /// before the method-bound message shapes existed kept verifying. That was
-    /// the transitional setting, and it is the one no value-lane gate can be
-    /// opened over: a commitment whose method is not issuer-attested has no
+    /// the transitional setting, and no value-lane sub-proof can be admitted over
+    /// it: a commitment whose method is not issuer-attested has no
     /// authenticated leaf shape, so there is nothing to pin a lane constant or a
     /// pattern-slot encoding against. Refusing it by default is a PREREQUISITE
-    /// (sq-j506), not the gate itself — the Stage-0 value-lane refusals stay
-    /// closed regardless.
+    /// (sq-j506) of the value-lane checks, not one of them.
     ///
     /// A relying party that must keep accepting already-issued method-unbound
     /// material states so with [`Self::admit_unbound`]. That is a deliberate,

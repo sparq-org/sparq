@@ -53,18 +53,17 @@ pub mod manifest;
 // Verifier-side AUTHENTICATION of a commitment's commitment method from the
 // issuer signature (the method-bound `ZKSIG_M5`/`ZKSIG_M4` PRESENTATION message
 // family), plus the relying party's `MethodPolicy` over the result. Always
-// compiled: the method axis is not dual-leaf-specific. The default policy accepts a
-// method-UNBOUND attestation, so every already-issued credential authenticates
-// exactly as before. Opening a value-lane gate is NOT part of this; see
-// `value_pin`. Research-grade, NOT externally audited (sq-qhy4).
+// compiled: the method axis is not dual-leaf-specific. The default policy REFUSES a
+// method-UNBOUND attestation; `MethodPolicy::admit_unbound` opts into accepting
+// credentials issued before the method-bound messages. The value-lane checks are
+// separate; see `value_obligation`. Research-grade, NOT externally audited (sq-qhy4).
 pub mod method_auth;
 // The relying party's value-lane PIN functions: given an authenticated
 // `DualLeafV2` method and a typed query FILTER, what the value-lane public
-// inputs would have to be. Reporting only — the value-lane verifier gates stay
-// CLOSED (see the module docs).
+// inputs have to be. Flat verification applies them through `value_obligation`.
 #[cfg(feature = "dual-leaf")]
 pub mod value_pin;
-/// Diagnostic value-lane obligations; no accepting verifier calls this module.
+// The value-lane obligations that flat verification derives from the query text.
 #[cfg(feature = "dual-leaf")]
 pub mod value_obligation;
 // Research-grade disclosure obligations and PRIVATE successful-row witnesses.

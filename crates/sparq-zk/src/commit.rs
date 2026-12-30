@@ -26,12 +26,12 @@ use std::collections::HashMap;
 // HOW a graph was committed, recorded as a distinct `zk:scheme` IRI on the
 // registry entry, so a verifier can fail closed on an unknown/mismatched method.
 //
-// SCOPE: config ONLY. This module introduces NO circuit, NO leaf-shape change,
-// and NO dual-leaf/value-only encoding — those are separate, audit-gated beads
-// (`sq-j506` dual-leaf host encoding, `sq-cfmv` per-method circuit dispatch). The
-// existing `string-canonical` pipeline (`encode.rs`/`commit.rs`) is byte-unchanged
-// and stays the default. The method axis is the single source of truth that a
-// later `(method, circuit)` dispatch matrix (sq-cfmv) will consume.
+// SCOPE: config ONLY. This layer introduces NO circuit and NO leaf encoding. The
+// `string-canonical` pipeline (`encode.rs` and this file) is the default. The
+// dual-leaf encoders and graph commitments are in `dual_leaf*.rs` (feature
+// `dual-leaf`, OFF by default); `value-only` has no leaf encoder. The method axis
+// is the single source of truth for the fail-closed `(method, circuit)` matrix in
+// `sparq-zk-compose`'s `dispatch` module (sq-cfmv).
 //
 // HONESTY (load-bearing — `research/zk-configurable-commitment-design.md` §0/§7,
 // `research/zk-field-native-encoding.md` §5): the dual-leaf method carries the
