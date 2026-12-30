@@ -160,7 +160,8 @@ emitted as `ldp:contains`, never re-derived on a write.
    (`MaterializedGraph`, "T18") is **RDFS-only and does not know NAF**, and the ACP rules use
    *stratified negation-as-failure* (`log:notIncludes`, design doc §1.4 / §3.5). Counting under
    stratified NAF needs (de)derivation re-checks per stratum — a genuine open research problem,
-   not an engineering task.
+   not an engineering task. *Since then `MaterializedN3Graph` maintains stratified negation
+   (#2895), and `research/solid-pod-scoped-materializer-design.md` §12 has the comparison.*
 2. **Containment / `ldp:contains` derivation is absent.** A Solid server treats a container's
    `ldp:contains` listing as authoritative metadata that changes on *every* child create/delete.
    PSS maintains it explicitly in its UPDATE bodies (the `INSERT … GRAPH <parent> ldp:contains …`
@@ -201,7 +202,8 @@ emitted as `ldp:contains`, never re-derived on a write.
    under stratified NAF — survey counting/DRed/Differential-Dataflow approaches,
    partial-cache-invalidation via the `solidx:ancestor` dependency map, and whether either beats
    the measured ~1 s full rebuild at realistic pod scale. (Depends conceptually on sq-jwsp's
-   `reason_n3_stratified` work.)
+   `reason_n3_stratified` work.) *Done: `research/solid-pod-scoped-materializer-design.md` §12.
+   The rebuild scoped to one pod stays.*
 3. *(scoping only, no obligation — **sq-3jtd.4**)* Record the `ldp:contains` ownership decision
    (PSS-written vs sparq-derived) — captured in this doc; the bead tracks the decision and a
    structural-derivation spike *only if* PSS later wants sparq to own it.
