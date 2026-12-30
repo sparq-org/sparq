@@ -44,16 +44,12 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-/// Visit every entry below `image` in the order of the stream, with a file's length.
-fn walk(
-    image: &Path,
-    visit: &mut dyn FnMut(&str, &Path, Option<u64>) -> io::Result<()>,
-) -> io::Result<()> {
-    fn entry(
-        path: &Path,
-        name: &mut String,
-        visit: &mut dyn FnMut(&str, &Path, Option<u64>) -> io::Result<()>,
-    ) -> io::Result<()> {
+/// Takes a name, where that entry is, and the length of a file.
+type Visit<'a> = dyn FnMut(&str, &Path, Option<u64>) -> io::Result<()> + 'a;
+
+/// Visit every entry below `image` in the order of the stream.
+fn walk(image: &Path, visit: &mut Visit) -> io::Result<()> {
+    fn entry(path: &Path, name: &mut String, visit: &mut Visit) -> io::Result<()> {
         let meta = fs::symlink_metadata(path)?;
         if meta.is_file() {
             return visit(name, path, Some(meta.len()));

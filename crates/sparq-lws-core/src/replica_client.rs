@@ -122,7 +122,7 @@ impl Writer {
             offset,
         };
         let reply = self.request(wire::IMAGE).json(&ask).send().await?;
-        self.from_this_store(reply)
+        self.same_store(reply)
     }
 
     pub(super) async fn pull(&self, after: Position) -> Result<Option<Vec<u8>>, Failure> {
@@ -134,13 +134,13 @@ impl Writer {
         if reply.status() == StatusCode::NO_CONTENT {
             return Ok(None);
         }
-        let reply = self.from_this_store(reply)?;
+        let reply = self.same_store(reply)?;
         // The batching target is soft for one large journal entry. The
         // SPQSHIP1 length field bounds a single entry (including framing).
         limited(reply, u64::from(u32::MAX) + 20).await.map(Some)
     }
 
-    fn from_this_store(&self, reply: Response) -> Result<Response, Failure> {
+    fn same_store(&self, reply: Response) -> Result<Response, Failure> {
         if reply.status() != StatusCode::OK {
             return Err(status(reply.status()));
         }

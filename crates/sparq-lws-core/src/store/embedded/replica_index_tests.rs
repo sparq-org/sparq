@@ -145,7 +145,7 @@ async fn apply_updates_version_members_without_opening_other_named_slots() {
     writer.put_meta(ORIGINAL, meta("original")).await.unwrap();
     assert!(writer.replica_history().await.is_err());
     let copy = tempfile::tempdir().unwrap();
-    let (mut state, index, access) = replica(&image(&writer).await, copy.path());
+    let (state, index, access) = replica(&image(&writer).await, copy.path());
     let drain = state.drain.clone().unwrap();
     assert!(unopened(&index).await);
 
@@ -231,7 +231,7 @@ async fn apply_updates_version_members_without_opening_other_named_slots() {
     assert_eq!(index.replica_history().await.unwrap().position(), position);
 
     #[cfg(feature = "odrl-authz")]
-    {
+    let state = {
         use crate::authz::odrl::{OdrlGate, OdrlVerdict};
         struct Permit;
         impl OdrlGate for Permit {
@@ -239,9 +239,11 @@ async fn apply_updates_version_members_without_opening_other_named_slots() {
                 OdrlVerdict::Permit
             }
         }
+        let mut state = state;
         state.set_odrl_gate(Arc::new(Permit));
         assert!(ReplicaAccess::for_server(&state).is_err());
-    }
+        state
+    };
 
     drop(state);
     drop(access);
