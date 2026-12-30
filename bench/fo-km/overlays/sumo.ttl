@@ -1,0 +1,48 @@
+# sumo.ttl: the overlay for SUMO (Suggested Upper Merged Ontology), round 2.
+#
+# Source: https://github.com/ontologyportal/sumo at commit 4fa46c76, files Merge.kif and
+# Mid-level-ontology.kif. SUMO is written in SUO-KIF, so (subclass A B) becomes
+# rdfs:subClassOf here and the rest of its axioms is left out. The IRIs are those of the
+# project's own OWL export.
+#
+# Mapping. SUMO has a class for each of the four: a task is an IntentionalProcess, a finding
+# a Proposition, a source a Document, a technique a Procedure. A Procedure is a Proposition
+# too, and a Document is a physical object that carries content.
+
+@prefix pkg:   <https://sparq.dev/ns/pkg#> .
+@prefix pkgfo: <https://sparq.dev/ns/pkg/fo#> .
+@prefix owl:   <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix sumo:  <http://www.ontologyportal.org/SUMO.owl#> .
+
+pkgfo:sumo-overlay a owl:Ontology ;
+  rdfs:label "SUMO overlay for the PKG"@en-GB ;
+  rdfs:comment "Types the PKG classes under SUMO and holds the few SUMO axioms that the closure needs."@en-GB ;
+  rdfs:seeAlso <http://www.ontologyportal.org/> .
+
+sumo:Entity a owl:Class ; rdfs:label "entity"@en .
+sumo:Physical a owl:Class ; rdfs:label "physical"@en ;
+  rdfs:subClassOf sumo:Entity .
+sumo:Abstract a owl:Class ; rdfs:label "abstract"@en ;
+  rdfs:subClassOf sumo:Entity .
+sumo:Process a owl:Class ; rdfs:label "process"@en ;
+  rdfs:subClassOf sumo:Physical .
+sumo:IntentionalProcess a owl:Class ; rdfs:label "intentional process"@en ;
+  rdfs:subClassOf sumo:Process .
+sumo:ContentBearingPhysical a owl:Class ; rdfs:label "content bearing physical"@en ;
+  rdfs:subClassOf sumo:Physical .
+sumo:ContentBearingObject a owl:Class ; rdfs:label "content bearing object"@en ;
+  rdfs:subClassOf sumo:ContentBearingPhysical .
+sumo:Document a owl:Class ; rdfs:label "document"@en ;
+  rdfs:subClassOf sumo:ContentBearingObject .
+sumo:Proposition a owl:Class ; rdfs:label "proposition"@en ;
+  rdfs:subClassOf sumo:Abstract .
+sumo:PrescriptiveContent a owl:Class ; rdfs:label "prescriptive content"@en ;
+  rdfs:subClassOf sumo:Proposition .
+sumo:Procedure a owl:Class ; rdfs:label "procedure"@en ;
+  rdfs:subClassOf sumo:PrescriptiveContent .
+
+pkg:Task      rdfs:subClassOf sumo:IntentionalProcess .
+pkg:Finding   rdfs:subClassOf sumo:Proposition .
+pkg:Source    rdfs:subClassOf sumo:Document .
+pkg:Technique rdfs:subClassOf sumo:Procedure .

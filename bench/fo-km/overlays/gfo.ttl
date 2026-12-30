@@ -1,0 +1,42 @@
+# gfo.ttl: the overlay for GFO (General Formal Ontology, Onto-Med Leipzig), round 2.
+#
+# Source: https://github.com/Onto-Med/GFO at commit 233b38dc, file modules/gfo-base.owl,
+# 77 classes, release 2024-11-18, CC BY 4.0. Labels, subclass axioms and the disjointness
+# below are copied from it.
+#
+# Mapping. A task is an Action, an occurrent that an agent causes. GFO treats a text or a
+# proposition as a symbol structure, which is a category and not an individual. The base
+# module has nothing that tells findings, sources and techniques apart.
+
+@prefix pkg:   <https://sparq.dev/ns/pkg#> .
+@prefix pkgfo: <https://sparq.dev/ns/pkg/fo#> .
+@prefix owl:   <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix gfo:   <https://w3id.org/gfo/base/> .
+
+pkgfo:gfo-overlay a owl:Ontology ;
+  rdfs:label "GFO overlay for the PKG"@en-GB ;
+  rdfs:comment "Types the PKG classes under GFO and holds the few GFO axioms that the closure needs."@en-GB ;
+  rdfs:seeAlso <https://w3id.org/gfo> .
+
+gfo:Entity a owl:Class ; rdfs:label "Entity"@en .
+gfo:Item a owl:Class ; rdfs:label "Item"@en ;
+  rdfs:subClassOf gfo:Entity .
+gfo:Individual a owl:Class ; rdfs:label "Individual"@en ;
+  rdfs:subClassOf gfo:Item .
+gfo:Category a owl:Class ; rdfs:label "Category"@en ;
+  rdfs:subClassOf gfo:Item ;
+  owl:disjointWith gfo:Individual .
+gfo:Concrete a owl:Class ; rdfs:label "Concrete"@en ;
+  rdfs:subClassOf gfo:Individual .
+gfo:Occurrent a owl:Class ; rdfs:label "Occurrent"@en ;
+  rdfs:subClassOf gfo:Concrete .
+gfo:Action a owl:Class ; rdfs:label "Action"@en ;
+  rdfs:subClassOf gfo:Occurrent .
+gfo:Symbol_structure a owl:Class ; rdfs:label "Symbol structure"@en ;
+  rdfs:subClassOf gfo:Category .
+
+pkg:Task      rdfs:subClassOf gfo:Action .
+pkg:Finding   rdfs:subClassOf gfo:Symbol_structure .
+pkg:Source    rdfs:subClassOf gfo:Symbol_structure .
+pkg:Technique rdfs:subClassOf gfo:Symbol_structure .
