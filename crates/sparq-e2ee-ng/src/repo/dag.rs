@@ -465,6 +465,11 @@ impl Repo {
         self.ids.contains_key(id)
     }
 
+    /// Whether the epochs before the base snapshot lead through this transition.
+    pub fn is_before_base(&self, transition: &ContentId) -> bool {
+        self.base.closed.iter().any(|c| c.transition == *transition)
+    }
+
     /// The payloads of an unpruned commit, if they can be read, also of one that a transition
     /// superseded, so that its author can issue the change again.
     pub fn payloads(&self, id: &CommitId) -> Option<&[Vec<u8>]> {
@@ -911,6 +916,16 @@ impl Repo {
             return Placed::Settled(settled);
         }
         if !missing.is_empty() {
+            // Whatever counts here goes through the first epoch. A transition that closes
+            // another one with the same number does not, whatever its parents are.
+            let first = &self.epochs[&self.base.root].authority;
+            let elsewhere = body
+                .transition
+                .as_ref()
+                .is_some_and(|t| t.old_epoch == first.epoch && t.old_topic != first.topic);
+            if elsewhere {
+                return Placed::Settled(Settled::Superseded);
+            }
             return Placed::Waiting(entry, missing);
         }
         Placed::Settled(match self.judge(body, &parents) {

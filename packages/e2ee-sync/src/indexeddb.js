@@ -6,7 +6,7 @@ export class IndexedDbStore {
   /** What was written, also if it is not on disk yet. */
   #records;
   #release;
-  /** Not in a transaction yet. */
+  /** Not in a transaction yet. A record to delete has no bytes. */
   #waiting = new Map();
   #durable = false;
   /** Settles when all transactions so far have ended, and fails for good if one does. */
@@ -51,6 +51,17 @@ export class IndexedDbStore {
   }
 
   write(name, bytes, durable) {
+    this.#queue(name, bytes);
+    this.#records.set(name, bytes);
+    this.#durable ||= durable;
+  }
+
+  remove(name) {
+    this.#queue(name);
+    this.#records.delete(name);
+  }
+
+  #queue(name, bytes) {
     if (this.#failure) throw this.#failure;
     if (this.#waiting.size === 0) {
       // One transaction at a time, so that they reach the disk in order. What is written
@@ -60,9 +71,7 @@ export class IndexedDbStore {
         this.#failure ??= error;
       });
     }
-    this.#records.set(name, bytes);
     this.#waiting.set(name, bytes);
-    this.#durable ||= durable;
   }
 
   persisted() {
@@ -84,7 +93,7 @@ export class IndexedDbStore {
       transaction.oncomplete = () => resolve();
       transaction.onabort = () => reject(transaction.error ?? new Error("the write was aborted"));
       const store = transaction.objectStore(RECORDS);
-      for (const [name, bytes] of records) store.put(bytes, name);
+      for (const [name, bytes] of records) bytes ? store.put(bytes, name) : store.delete(name);
     });
   }
 }

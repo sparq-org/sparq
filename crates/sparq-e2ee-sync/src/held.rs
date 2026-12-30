@@ -99,8 +99,8 @@ impl HeldCommits {
         }
     }
 
-    pub(crate) fn clear(&mut self) {
-        *self = Self::default();
+    pub(crate) fn take_all(&mut self) -> Vec<Held> {
+        std::mem::take(self).commits.into_values().collect()
     }
 
     #[cfg(test)]

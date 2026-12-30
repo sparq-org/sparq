@@ -46,8 +46,9 @@ function show() {
 - **Members.** `keys.nextEpoch(writers, until)` with `replica.beginEpoch(keys)` removes and admits
   members. `lostWrites`, `reissueLost` and `discardLost` handle edits that came too late.
   `snapshots` tells whether new members start from the right data.
-- **Your own store or connection.** `store` can be an object with `names`, `read`, `write` and
-  `persisted`, and the broker a function that returns an object with `send` and `next`.
+- **Old history can go.** With `prune: true`, `Replica.open` drops what a checked snapshot replaces.
+- **Your own store or connection.** `store` can be an object with `names`, `read`, `write`, `remove`
+  and `persisted`, and the broker a function that returns an object with `send` and `next`.
 - **Types** for everything, with the errors' `code`s, in [`src/index.d.ts`](./src/index.d.ts).
 
 ### Limits

@@ -11,9 +11,12 @@ use sparq_e2ee_ng::object::SealedObject;
 use sparq_e2ee_ng::repo::{BranchTrust, SealedCommit};
 use sparq_e2ee_ng::sign::PublicVerifyingKey;
 use sparq_e2ee_ng::{Error, Result};
+use std::collections::BTreeSet;
 
 /// Name of the [`ClientRecord`].
 pub(crate) const CLIENT: &str = "client";
+/// Name of the [`BaseRecord`].
+pub(crate) const BASE: &str = "base";
 const OWN: &str = "own-";
 const OTHER: &str = "commit-";
 const COMPARED: &str = "compared-";
@@ -263,6 +266,76 @@ impl CommitRecord {
     }
 }
 
+/// Where the history in this store starts. Of what came before, only the own commits and
+/// the transitions are here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BaseRecord {
+    /// The transition whose snapshot replaces the rest. It is stored with it.
+    pub(crate) at: CommitId,
+    /// The transition whose snapshot this client took over without a check, if any.
+    pub(crate) unchecked: Option<CommitId>,
+    /// Own edits and transitions that are stored and do not count. What they build on is not
+    /// here any more, so this cannot be judged again.
+    pub(crate) lost: BTreeSet<CommitId>,
+    /// Own replica ids that another store used.
+    pub(crate) shared: BTreeSet<ReplicaId>,
+}
+
+impl BaseRecord {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let lost: Vec<u8> = self.lost.iter().flat_map(|id| id.0).collect();
+        let shared: Vec<_> = self
+            .shared
+            .iter()
+            .map(|r| enc_bytes(r.as_bytes()))
+            .collect();
+        let mut fields = vec![
+            (1, enc_uint(VERSION)),
+            (2, enc_bytes(self.at.as_bytes())),
+            (3, enc_bytes(&lost)),
+            (4, enc_array(&shared)),
+        ];
+        if let Some(id) = self.unchecked {
+            fields.push((5, enc_bytes(id.as_bytes())));
+        }
+        enc_map(fields)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
+        let (mut version, mut at, mut unchecked) = (None, None, None);
+        let (mut lost, mut shared) = (None, None);
+        let mut r = Reader::new(bytes, limits(bytes));
+        read_struct_map(&mut r, |r, key| {
+            match key {
+                1 => version = Some(r.uint()?),
+                2 => at = Some(CommitId(r.bytes_fixed()?)),
+                3 => {
+                    let (ids, rest) = r.bytes()?.as_chunks();
+                    if !rest.is_empty() {
+                        return Err(Error::Malformed("list of commits"));
+                    }
+                    lost = Some(ids.iter().map(|id| CommitId(*id)).collect());
+                }
+                4 => {
+                    let n = r.array_header()?;
+                    shared = Some((0..n).map(|_| read_replica(r)).collect::<Result<_>>()?);
+                }
+                5 => unchecked = Some(CommitId(r.bytes_fixed()?)),
+                _ => return Ok(false),
+            }
+            Ok(true)
+        })?;
+        r.finish()?;
+        check_version(version)?;
+        Ok(BaseRecord {
+            at: missing(at)?,
+            unchecked,
+            lost: missing(lost)?,
+            shared: missing(shared)?,
+        })
+    }
+}
+
 /// What became of comparing the snapshot of a transition with the history here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ComparisonRecord {
@@ -330,5 +403,36 @@ impl ComparisonRecord {
             check,
             blocks: missing(blocks)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_base_record_is_read_back_and_a_damaged_one_is_not() {
+        let id = |n| CommitId([n; 32]);
+        for (unchecked, lost) in [(None, vec![]), (Some(id(1)), vec![id(2), id(3)])] {
+            let base = BaseRecord {
+                at: id(1),
+                unchecked,
+                lost: lost.into_iter().collect(),
+                shared: [ReplicaId::new(vec![7; 16]).unwrap()].into_iter().collect(),
+            };
+            let bytes = base.encode();
+            let again = BaseRecord::decode(&bytes).unwrap();
+            assert_eq!((again.at, again.unchecked), (base.at, base.unchecked));
+            assert_eq!((again.lost, again.shared), (base.lost, base.shared));
+            assert!(BaseRecord::decode(&bytes[..bytes.len() - 1]).is_err());
+        }
+        // A part of a commit id.
+        let fields = vec![
+            (1, enc_uint(VERSION)),
+            (2, enc_bytes(&[1; 32])),
+            (3, enc_bytes(&[2; 33])),
+            (4, enc_array(&[])),
+        ];
+        assert!(BaseRecord::decode(&enc_map(fields)).is_err());
     }
 }

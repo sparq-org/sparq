@@ -733,6 +733,22 @@ since. If it reports a difference, the snapshot that it started from can be the 
 given one identity to two envelopes, such a client can also report a difference for which the administrator
 is not to blame.
 
+== Deleting history
+
+#req("ED-14", client)[
+  A client #mustnot delete a commit of an epoch as long as it knows no transition commit that counts and
+  closes this epoch. It #may delete the commits of the epochs before a transition commit that counts, if it
+  made the snapshot object that this commit names, or compared it (`ED-10`) and found no difference, and if
+  it knows of no transition commit that it could not judge yet. It #must first store that snapshot
+  object. It #must keep the transition commits, its own envelopes, and which of these count.
+]
+
+Until its epoch is closed, every commit can become the parent of another one, and none is certain to count,
+however many members have it. After it, the client has what a member has who joins at that transition
+commit. The client also knows that the snapshot is right, which the new member does not. If a competing
+transition commit wins later, `ED-8` applies: the client starts from the snapshot of that one or of one
+after it, and cannot compare it.
+
 == Padding and batching
 
 Padding hides the exact size of one delta, not the number of blocks or the time.

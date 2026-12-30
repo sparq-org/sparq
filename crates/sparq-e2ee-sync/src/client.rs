@@ -5,8 +5,8 @@ use crate::check::SnapshotCheck;
 use crate::dataset::Dataset;
 use crate::held::HeldCommits;
 use crate::record::{
-    commit_name, is_commit, is_comparison, ClientRecord, CommitRecord, ComparisonRecord, Used,
-    CLIENT,
+    commit_name, comparison_name, is_commit, is_comparison, BaseRecord, ClientRecord, CommitRecord,
+    ComparisonRecord, Used, BASE, CLIENT,
 };
 use crate::{Error, Store};
 use rand_core::{OsRng, RngCore};
@@ -20,7 +20,7 @@ use sparq_e2ee_ng::ids::{BlockId, CommitId, ContentId, Epoch, Secret32, TopicId}
 use sparq_e2ee_ng::object::ObjectLimits;
 use sparq_e2ee_ng::repo::{
     BranchTrust, CommitScope, EpochAuthority, FrontierLabel, Inbox, Materialized, OpenedCommit,
-    Rejection, Repo, RepoLimits, SealedCommit, Skipped, Status,
+    Rejection, Repo, RepoLimits, SealedCommit, Skipped, Snapshot, Status,
 };
 use sparq_e2ee_ng::sign::{SecretSigningKey, PUBLIC_KEY_LEN};
 use sparq_engine::{QueryBudget, QueryResult};
@@ -53,6 +53,9 @@ pub struct Settings {
     pub repo: RepoLimits,
     /// The largest snapshot to start from.
     pub snapshot: ObjectLimits,
+    /// Whether [`Client::sync`] drops the history before an epoch once the snapshot that the
+    /// epoch begins with turns out to say the same. See [`Client::pruned_to`].
+    pub prune: bool,
 }
 
 impl Default for Settings {
@@ -61,6 +64,7 @@ impl Default for Settings {
             max_inbox_bytes: 128 << 20,
             repo: RepoLimits::default(),
             snapshot: ObjectLimits::default(),
+            prune: false,
         }
     }
 }
@@ -187,6 +191,10 @@ pub(crate) struct Kept {
     /// Its clock and content id once it was admitted. It was not while its read
     /// secret is missing.
     pub(crate) content: Option<(u64, ContentId)>,
+    /// Whether it is a transition, as soon as `content` is known.
+    pub(crate) transition: bool,
+    /// Whether it is stored with a snapshot.
+    pub(crate) snapshot: bool,
 }
 
 /// A commit in memory. It is stored once it counts, and a transition also if it lost, as
@@ -204,7 +212,7 @@ impl Held {
     }
 
     /// Where its parents are.
-    fn parent_topic(&self) -> TopicKey {
+    pub(crate) fn parent_topic(&self) -> TopicKey {
         let transition = self.opened.transition();
         transition.map_or(self.topic, |t| (t.old_epoch, t.old_topic))
     }
@@ -226,7 +234,7 @@ pub(crate) struct Changes {
 /// to. Queries and edits are local; only [`Self::sync`] talks to a broker.
 pub struct Client<S> {
     pub(crate) store: S,
-    settings: Settings,
+    pub(crate) settings: Settings,
     pub(crate) branch: Branch,
     pub(crate) admin: Option<SecretSigningKey>,
     /// The epochs of this branch that the admin gave access to.
@@ -241,7 +249,7 @@ pub struct Client<S> {
     /// Blocks that need not be fetched again: those of `kept`, and of snapshots that were
     /// compared.
     pub(crate) kept_blocks: HashSet<BlockId>,
-    held: HeldCommits,
+    pub(crate) held: HeldCommits,
     /// Found no room in the quarantine; to be admitted again.
     pub(crate) evicted: BTreeMap<CommitId, TopicKey>,
     /// Whether a commit counts, if that is known. One that waits for a parent is not
@@ -260,6 +268,8 @@ pub struct Client<S> {
     pub(crate) entries: BTreeMap<CommitId, Held>,
     /// The transition that this client started from, if any.
     pub(crate) start: Option<CommitId>,
+    /// Where the history in the store begins, if something was dropped from it.
+    pub(crate) base: Option<BaseRecord>,
     /// The other transitions with a snapshot, unless this client made them.
     pub(crate) snapshots: BTreeMap<CommitId, SnapshotCheck>,
     pub(crate) replica: ReplicaId,
@@ -287,8 +297,14 @@ impl<S: Store> Client<S> {
         let mut used = BTreeMap::new();
         let mut known = false;
         let (mut snapshots, mut compared) = (BTreeMap::new(), HashSet::new());
+        let mut base = None;
         for name in store.names().map_err(Error::StoreIo)? {
             known |= name == CLIENT;
+            if name == BASE {
+                let bytes = store.read(BASE).map_err(Error::StoreIo)?;
+                let record = BaseRecord::decode(&bytes);
+                base = Some(record.map_err(|_| Error::Store("the base record is damaged"))?);
+            }
             if is_comparison(&name) {
                 let bytes = store.read(&name).map_err(Error::StoreIo)?;
                 // One that is damaged is made again.
@@ -334,6 +350,14 @@ impl<S: Store> Client<S> {
         } else {
             return Err(Error::Store("the client record is missing"));
         };
+        if base
+            .as_ref()
+            .is_some_and(|base| !kept.contains_key(&base.at))
+        {
+            return Err(Error::Store(
+                "the commit that the history starts with is damaged",
+            ));
+        }
         let dataset = Dataset::new(CrdtDataset::new(&trust.repo, &trust.branch));
         let mut client = Client {
             store,
@@ -356,10 +380,11 @@ impl<S: Store> Client<S> {
             verdicts: HashMap::new(),
             unstored: BTreeMap::new(),
             own_contents: HashSet::new(),
-            shared: BTreeSet::new(),
+            shared: base.iter().flat_map(|b| &b.shared).cloned().collect(),
             transitions: BTreeMap::new(),
             entries: BTreeMap::new(),
-            start: None,
+            start: base.as_ref().and_then(|b| b.unchecked),
+            base,
             snapshots,
             replica,
             used,
@@ -448,11 +473,28 @@ impl<S: Store> Client<S> {
         Ok(())
     }
 
-    fn new_inbox(&self, epoch: Epoch, k_read: &Secret32) -> Inbox {
+    pub(crate) fn new_inbox(&self, epoch: Epoch, k_read: &Secret32) -> Inbox {
         let BranchTrust { repo, branch, .. } = self.branch.trust;
         let mut inbox = Inbox::new(repo, branch, self.settings.max_inbox_bytes);
         inbox.add_read_secret(epoch, k_read.clone());
         inbox
+    }
+
+    /// Free what the topics of earlier epochs hold.
+    pub(crate) fn forget_topics_before(&mut self, epoch: Epoch) {
+        let old = self.topics.iter().filter(|(key, _)| key.0 < epoch);
+        let old = old.map(|(key, topic)| {
+            let inboxes = [(); 2].map(|()| self.new_inbox(key.0, &topic.k_read));
+            (*key, inboxes)
+        });
+        for (key, [inbox, snapshots]) in old.collect::<Vec<_>>() {
+            if let Some(topic) = self.topics.get_mut(&key) {
+                (topic.inbox, topic.snapshots) = (inbox, snapshots);
+                topic.wanted.clear();
+                topic.settled.clear();
+                topic.seen.clear();
+            }
+        }
     }
 
     /// Fetch everything again that was listed, because what came before could not be
@@ -495,6 +537,14 @@ impl<S: Store> Client<S> {
         written.map_err(Error::StoreIo)
     }
 
+    /// Remove a record. After a failure, what is stored is unknown.
+    pub(crate) fn remove(&mut self, name: &str) -> Result<(), Error> {
+        self.check_usable()?;
+        let removed = self.store.remove(name);
+        self.failed = removed.is_err();
+        removed.map_err(Error::StoreIo)
+    }
+
     // ----- what counts -----------------------------------------------------
 
     /// Admit the stored commits that can be opened and were not admitted yet.
@@ -526,13 +576,34 @@ impl<S: Store> Client<S> {
         // Parents first, so that none has to wait in quarantine without need.
         found.sort_by_key(|held| (held.content().map(|(clock, _)| clock), held.opened.id()));
         for held in &found {
-            let own = self.kept.get(&held.opened.id()).map(|k| k.own.is_some());
-            if let (Some(true), Some((_, content))) = (own, held.content()) {
-                self.own_contents.insert(content);
+            let (id, transition) = (held.opened.id(), held.opened.transition().is_some());
+            let (Some(kept), Some(content)) = (self.kept.get_mut(&id), held.content()) else {
+                continue;
+            };
+            kept.transition = transition;
+            if kept.own.is_some() {
+                self.own_contents.insert(content.1);
+            }
+            if let Some(counts) = self.judged(&id) {
+                if let Some(kept) = self.kept.get_mut(&id) {
+                    kept.content = Some(content);
+                }
+                self.verdicts.insert(content.1, counts);
+                self.transitions
+                    .extend(held.opened.transition().map(|t| (id, t.clone())));
             }
         }
+        found.retain(|held| self.judged(&held.opened.id()).is_none());
         if self.repo.is_none() {
-            if let Some(first) = &self.branch.first {
+            if let Some(at) = self.base.as_ref().map(|base| base.at) {
+                let Some(held) = found.iter().find(|held| held.opened.id() == at) else {
+                    // There is no access to its epoch yet.
+                    return Ok(());
+                };
+                let repo = self.join_at(held);
+                let repo = repo.ok_or(Error::Store("the history starts with a bad snapshot"))?;
+                self.start_at(held, repo);
+            } else if let Some(first) = &self.branch.first {
                 let repo = Repo::new(self.branch.trust, first.clone(), self.settings.repo)?;
                 self.repo = Some(repo);
             } else {
@@ -547,17 +618,34 @@ impl<S: Store> Client<S> {
         }
         if self.repo.is_some() {
             self.admit(found, &mut Changes::default())?;
+            self.drop_before_base()?;
         }
         self.refresh()
     }
 
-    /// Whether this is a transition that a client without epoch 0 can start from.
+    /// Follow the history from a transition on.
+    fn start_at(&mut self, held: &Held, repo: Repo) {
+        let id = held.opened.id();
+        self.repo = Some(repo);
+        self.transitions
+            .extend(held.opened.transition().map(|t| (id, t.clone())));
+        self.verdicts
+            .extend(held.content().map(|(_, content)| (content, true)));
+    }
+
+    /// Whether this is a transition that a client can start from that does not have the
+    /// history before it.
     pub(crate) fn is_entry(&self, held: &Held) -> bool {
         let (opened, admin) = (&held.opened, &self.branch.trust.admin);
         let Some(topic) = self.topics.get(&held.topic) else {
             return false;
         };
-        self.branch.first.is_none()
+        let may_start = match self.base {
+            // It starts where its history does, unless that lost.
+            Some(_) => self.repo.is_some(),
+            None => self.branch.first.is_none(),
+        };
+        may_start
             && opened.commit().is_some_and(|c| c.snapshot.is_some())
             && opened
                 .transition()
@@ -581,13 +669,9 @@ impl<S: Store> Client<S> {
             let Some(repo) = self.join_at(&held) else {
                 continue;
             };
-            self.repo = Some(repo);
+            self.start_at(&held, repo);
             self.start = Some(id);
             self.entries.clear();
-            self.transitions
-                .extend(held.opened.transition().map(|t| (id, t.clone())));
-            self.verdicts
-                .extend(held.content().map(|(_, content)| (content, true)));
             self.keep_start(held)?;
             // What is here already can be placed now.
             self.load()?;
@@ -596,15 +680,18 @@ impl<S: Store> Client<S> {
         Ok(false)
     }
 
-    /// `None` if the admin's snapshot is unusable.
-    fn join_at(&self, held: &Held) -> Option<Repo> {
+    /// The snapshot in a transition that is here with it. `None` if it is unusable.
+    pub(crate) fn open_snapshot(&self, held: &Held) -> Option<Snapshot> {
         let topic = self.topics.get(&held.topic)?;
         let object = held.sealed.snapshot.as_ref()?;
         let limits = self.settings.snapshot;
-        let snapshot = held
-            .opened
-            .open_snapshot(&topic.k_read, object, limits)
-            .ok()?;
+        let opened = held.opened.open_snapshot(&topic.k_read, object, limits);
+        opened.ok()
+    }
+
+    /// `None` if the admin's snapshot is unusable.
+    fn join_at(&self, held: &Held) -> Option<Repo> {
+        let snapshot = self.open_snapshot(held)?;
         let limits = self.settings.repo;
         Repo::join_transition(self.branch.trust, &held.opened, snapshot, limits).ok()
     }
@@ -620,13 +707,48 @@ impl<S: Store> Client<S> {
         self.recall(changes.settled > before, changes)?;
         self.want_missing();
         let rival = self.repo.as_ref().and_then(Repo::rebuild_required);
-        if let Some(id) = rival.filter(|id| !self.entries.contains_key(id)) {
+        if let Some(rival) = rival {
             // It takes the place of the transition this client started from.
-            if let Some(held) = self.find(&id)?.filter(|held| self.is_entry(held)) {
-                self.entries.insert(id, held);
+            let entry = self
+                .first_entry(rival)?
+                .map(|held| (held.opened.id(), held));
+            let known = |(id, _): &(CommitId, Held)| self.entries.contains_key(id);
+            if !entry.as_ref().is_some_and(known) {
+                self.entries = entry.into_iter().collect();
             }
         }
         Ok(())
+    }
+
+    /// `transition`, or the first one after it that this client can start from.
+    fn first_entry(&self, mut transition: CommitId) -> Result<Option<Held>, Error> {
+        let mut tried = BTreeSet::new();
+        while tried.insert(transition) {
+            let held = self.find(&transition)?;
+            if let Some(held) = held.filter(|held| self.is_entry(held)) {
+                return Ok(Some(held));
+            }
+            let Some(topic) = self.transitions.get(&transition).map(|t| t.new_topic) else {
+                break;
+            };
+            // Some may wait for ancestors that nobody has any more.
+            let held = self.held.iter();
+            let held = held.filter_map(|(id, held)| Some((id, held.opened.transition()?)));
+            let known = self.transitions.iter().chain(held);
+            let mut next = Vec::new();
+            for (id, _) in known.filter(|(_, t)| t.old_topic == topic) {
+                next.extend(
+                    self.find(id)?
+                        .and_then(|held| Some((held.content()?.1, *id))),
+                );
+            }
+            // Of competing ones, the smallest counts.
+            let Some((_, id)) = next.into_iter().min() else {
+                break;
+            };
+            transition = id;
+        }
+        Ok(None)
     }
 
     /// Admit again what the history lacks although it is here. It forgets commits that come
@@ -718,7 +840,13 @@ impl<S: Store> Client<S> {
             let is_transition = self.settle(id, false);
             changes.accepted.remove(&id);
             changes.superseded.insert(id);
-            if self.kept.contains_key(&id) || is_transition && !self.is_copy_of_stored(&id) {
+            let new = is_transition && !self.is_copy_of_stored(&id);
+            if self.base.is_some() && !self.is_in_history(&id) {
+                let kept = is_transition && self.kept.contains_key(&id);
+                if let Some(held) = self.held.get(&id).filter(|_| new || kept) {
+                    self.keep_lost(held.clone())?;
+                }
+            } else if new || self.kept.contains_key(&id) {
                 // Without its ancestors nobody could tell this again, and a transition may
                 // still win.
                 self.keep_with_parents(id)?;
@@ -732,8 +860,7 @@ impl<S: Store> Client<S> {
             self.keep_with_parents(id)?;
         }
         for id in report.before_base {
-            // If it has an effect, that is in the snapshot this client started from.
-            self.note_verdict(&id, false);
+            self.settle_before_base(&id);
             self.held.forget(&id);
         }
         for (id, why) in report.rejected {
@@ -829,6 +956,10 @@ impl<S: Store> Client<S> {
         known.peek().is_none() || known.any(|(_, publishes)| publishes)
     }
 
+    fn is_in_history(&self, id: &CommitId) -> bool {
+        self.repo.as_ref().is_some_and(|repo| repo.contains(id))
+    }
+
     /// Whether another sealing of the same commit is stored.
     fn is_copy_of_stored(&self, id: &CommitId) -> bool {
         let content = self.held.get(id).and_then(Held::content);
@@ -876,11 +1007,29 @@ impl<S: Store> Client<S> {
     }
 
     fn note_verdict(&mut self, id: &CommitId, counts: bool) {
-        let kept = || self.kept.get(id)?.content;
-        let content = self.held.get(id).and_then(Held::content).or_else(kept);
-        if let Some((_, content)) = content {
+        if let Some(content) = self.content_of(id) {
             self.verdicts.insert(content, counts);
         }
+    }
+
+    fn content_of(&self, id: &CommitId) -> Option<ContentId> {
+        let kept = || self.kept.get(id)?.content;
+        let content = self.held.get(id).and_then(Held::content).or_else(kept);
+        content.map(|(_, content)| content)
+    }
+
+    /// Note what is known about a commit from before the snapshot that the history starts
+    /// with. If an edit has an effect, that is in the snapshot.
+    fn settle_before_base(&mut self, id: &CommitId) {
+        let (Some(content), Some(repo)) = (self.content_of(id), &self.repo) else {
+            return;
+        };
+        let transition = self.held.get(id).and_then(|held| held.opened.transition());
+        if let Some(transition) = transition {
+            self.transitions.insert(*id, transition.clone());
+        }
+        let counts = repo.is_before_base(&content);
+        self.verdicts.entry(content).or_insert(counts);
     }
 
     /// Store a commit, and its ancestors that are only held: other sealings of commits
@@ -917,11 +1066,16 @@ impl<S: Store> Client<S> {
 
     /// Store a commit, unless it is.
     pub(crate) fn keep(&mut self, held: Held, own: Option<Used>) -> Result<(), Error> {
-        let id = held.opened.id();
-        if self.kept.contains_key(&id) {
+        if self.kept.contains_key(&held.opened.id()) {
             return Ok(());
         }
-        let content = held.content();
+        let durable = own.is_some();
+        self.store_commit(held, own, durable)
+    }
+
+    fn store_commit(&mut self, held: Held, own: Option<Used>, durable: bool) -> Result<(), Error> {
+        let id = held.opened.id();
+        let (content, transition) = (held.content(), held.opened.transition().is_some());
         let Held {
             topic: (epoch, topic),
             sealed,
@@ -937,9 +1091,10 @@ impl<S: Store> Client<S> {
         if let Some((_, content)) = content.filter(|_| own) {
             self.own_contents.insert(content);
         }
-        self.save(&commit_name(&id, own), &record.encode(), own)?;
+        self.save(&commit_name(&id, own), &record.encode(), durable)?;
         let kept = Kept {
             content,
+            transition,
             ..index(&record)
         };
         self.kept_blocks.extend(kept.blocks.iter().copied());
@@ -948,33 +1103,51 @@ impl<S: Store> Client<S> {
     }
 
     /// Store a transition with its snapshot. It may be stored without.
-    fn keep_start(&mut self, held: Held) -> Result<(), Error> {
+    pub(crate) fn keep_start(&mut self, held: Held) -> Result<(), Error> {
         let own = self.kept.remove(&held.opened.id()).and_then(|k| k.own);
-        self.keep(held, own)
+        self.store_commit(held, own, true)
     }
 
-    /// Start again at a transition that counts instead of the one this client
-    /// started from, once its snapshot is here. Returns whether it did.
+    /// Start again at a transition that counts, or one after it, instead of the one this
+    /// client started from, once its snapshot is here. Returns whether it did.
     pub(crate) fn replace_start(&mut self) -> Result<bool, Error> {
-        let rival = self.repo.as_ref().and_then(Repo::rebuild_required);
-        let ready = |held: &&Held| held.sealed.snapshot.is_some();
-        let Some(id) = rival.filter(|id| self.entries.get(id).filter(ready).is_some()) else {
+        if self
+            .repo
+            .as_ref()
+            .and_then(Repo::rebuild_required)
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let mut ready = self
+            .entries
+            .iter()
+            .filter(|(_, held)| held.sealed.snapshot.is_some());
+        let Some(id) = ready.next().map(|(id, _)| *id) else {
             return Ok(false);
         };
         if let Some(held) = self.entries.remove(&id) {
             self.keep_start(held)?;
         }
-        (self.repo, self.start) = (None, None);
-        self.entries.clear();
-        self.held.clear();
+        self.move_base(id)?;
+        for id in std::mem::take(&mut self.snapshots).into_keys() {
+            self.remove(&comparison_name(&id))?;
+        }
+        self.held.take_all();
         self.evicted.clear();
-        self.verdicts.clear();
         self.unstored.clear();
-        self.transitions.clear();
-        self.snapshots.clear();
-        self.kept.values_mut().for_each(|k| k.content = None);
-        self.load()?;
+        self.start_over()?;
         Ok(true)
+    }
+
+    /// Judge again what is stored.
+    pub(crate) fn start_over(&mut self) -> Result<(), Error> {
+        self.repo = None;
+        self.entries.clear();
+        self.verdicts.clear();
+        self.transitions.clear();
+        self.kept.values_mut().for_each(|k| k.content = None);
+        self.load()
     }
 
     /// Bring the dataset up to the history.
@@ -1159,6 +1332,8 @@ fn index(record: &CommitRecord) -> Kept {
         blocks: record.blocks().map(|b| b.block_id).collect(),
         own: record.own.clone(),
         content: None,
+        transition: false,
+        snapshot: record.sealed.snapshot.is_some(),
     }
 }
 

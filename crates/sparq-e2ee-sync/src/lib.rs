@@ -8,6 +8,7 @@ mod dataset;
 mod error;
 mod held;
 mod invite;
+mod prune;
 mod record;
 mod store;
 mod sync;

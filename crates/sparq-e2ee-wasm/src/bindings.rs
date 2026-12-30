@@ -29,6 +29,8 @@ export interface RecordStore {
   read(name: string): Uint8Array;
   /** Create or replace a record. It may reach the disk later, but in this order. */
   write(name: string, bytes: Uint8Array, durable: boolean): void;
+  /** Delete a record if there is one, in the same order as what is written. */
+  remove(name: string): void;
   /** Resolves once all durable writes so far are on disk. If one fails, all later ones must. */
   persisted(): Promise<void>;
 }
@@ -54,6 +56,9 @@ extern "C" {
 
     #[wasm_bindgen(method, structural, catch)]
     fn write(this: &RecordStore, name: &str, bytes: Uint8Array, durable: bool) -> Result<()>;
+
+    #[wasm_bindgen(method, structural, catch)]
+    fn remove(this: &RecordStore, name: &str) -> Result<()>;
 
     #[wasm_bindgen(method, structural, catch)]
     fn persisted(this: &RecordStore) -> Result<Promise>;
@@ -112,6 +117,10 @@ impl Store for PageStore {
     fn write(&mut self, name: &str, bytes: &[u8], durable: bool) -> io::Result<()> {
         let written = self.0.write(name, bytes.into(), durable);
         written.map_err(thrown)
+    }
+
+    fn remove(&mut self, name: &str) -> io::Result<()> {
+        self.0.remove(name).map_err(thrown)
     }
 
     fn persisted(&self) -> Pin<Box<dyn Future<Output = io::Result<()>>>> {
@@ -180,11 +189,14 @@ impl Client {
 #[wasm_bindgen]
 impl Client {
     #[wasm_bindgen(constructor)]
-    pub fn new(store: RecordStore, invitations: Vec<Uint8Array>) -> Result<Client> {
+    pub fn new(store: RecordStore, invitations: Vec<Uint8Array>, prune: bool) -> Result<Client> {
         let decoded: Result<Vec<_>> = invitations.iter().map(decode).collect();
         let Invitation { branch, access } = Invitation::join(decoded?).map_err(throw)?;
-        let store = PageStore(store);
-        let client = sync::Client::open(store, branch, &access, Settings::default());
+        let settings = Settings {
+            prune,
+            ..Settings::default()
+        };
+        let client = sync::Client::open(PageStore(store), branch, &access, settings);
         Ok(Client(RefCell::new(client.map_err(throw)?)))
     }
 

@@ -24,6 +24,10 @@ pub trait Store {
     /// fetches it again.
     fn write(&mut self, name: &str, bytes: &[u8], durable: bool) -> io::Result<()>;
 
+    /// Remove a record, if there is one. It may come back after a crash, but not without the
+    /// `durable` writes before it.
+    fn remove(&mut self, name: &str) -> io::Result<()>;
+
     /// For a store that cannot wait in [`Self::write`], such as a database in a browser.
     /// It has to read back what it was told to write, write to the disk in the same order,
     /// and be done here once all `durable` writes so far are on disk. When one fails, this
@@ -42,6 +46,9 @@ impl<S: Store + ?Sized> Store for &mut S {
     }
     fn write(&mut self, name: &str, bytes: &[u8], durable: bool) -> io::Result<()> {
         (**self).write(name, bytes, durable)
+    }
+    fn remove(&mut self, name: &str) -> io::Result<()> {
+        (**self).remove(name)
     }
     fn persisted(&self) -> Pin<Box<dyn Future<Output = io::Result<()>>>> {
         (**self).persisted()
@@ -64,6 +71,10 @@ impl Store for MemoryStore {
     }
     fn write(&mut self, name: &str, bytes: &[u8], _durable: bool) -> io::Result<()> {
         self.0.insert(name.to_owned(), bytes.to_vec());
+        Ok(())
+    }
+    fn remove(&mut self, name: &str) -> io::Result<()> {
+        self.0.remove(name);
         Ok(())
     }
 }
@@ -192,6 +203,13 @@ mod file {
             }
             Ok(())
         }
+
+        fn remove(&mut self, name: &str) -> io::Result<()> {
+            match fs::remove_file(self.path(name)?) {
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+                done => done,
+            }
+        }
     }
 
     #[cfg(test)]
@@ -211,11 +229,16 @@ mod file {
             drop(a);
             // As a crash in the middle of a write leaves it.
             fs::write(dir.join(PARTIAL), b"ha").unwrap();
-            let a = FileStore::open(&dir).unwrap();
+            let mut a = FileStore::open(&dir).unwrap();
             let mut names = a.names().unwrap();
             names.sort();
             assert_eq!(names, ["commit-2", "own-1"]);
             assert_eq!(a.read("own-1").unwrap(), b"new");
+            for _ in 0..2 {
+                a.remove("own-1").unwrap();
+                assert_eq!(a.names().unwrap(), ["commit-2"]);
+            }
+            assert!(a.remove(LOCK).is_err());
         }
 
         #[test]

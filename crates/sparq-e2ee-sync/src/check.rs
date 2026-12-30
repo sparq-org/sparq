@@ -61,7 +61,7 @@ impl<S: Store> Client<S> {
         self.start
     }
 
-    /// The commits whose snapshots are to be fetched and compared.
+    /// The commits whose snapshots are to be fetched and compared, the oldest first.
     pub(crate) fn pending_snapshots(&self) -> Result<Vec<(TopicKey, OpenedCommit)>, Error> {
         let mut pending = Vec::new();
         for (id, check) in self.snapshots() {
@@ -70,19 +70,20 @@ impl<S: Store> Client<S> {
                 pending.extend(held.map(|held| (held.topic, held.opened)));
             }
         }
+        pending.sort_by_key(|(topic, _)| *topic);
         Ok(pending)
     }
 
-    /// Compare a snapshot, or take note that it is unusable.
+    /// Compare a snapshot, or take note that it is unusable. Returns it if it is the same.
     pub(crate) fn compare(
         &mut self,
         id: &CommitId,
         found: sparq_e2ee_ng::Result<(SealedObject, Snapshot)>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<SealedObject>, Error> {
         let Ok((object, snapshot)) = found else {
             // That can be due to a local limit, so it is not kept.
             self.snapshots.insert(*id, SnapshotCheck::Unusable);
-            return Ok(());
+            return Ok(None);
         };
         let trust = &self.branch.trust;
         let [mut ours, mut theirs] = [(); 2].map(|()| CrdtDataset::new(&trust.repo, &trust.branch));
@@ -92,7 +93,7 @@ impl<S: Store> Client<S> {
             .and_then(|repo| repo.expected_snapshot(id, &mut ours).ok());
         let Some(expected) = expected else {
             // It stopped counting while the snapshot was fetched.
-            return Ok(());
+            return Ok(None);
         };
         let check = if expected? == snapshot {
             SnapshotCheck::Same
@@ -111,19 +112,23 @@ impl<S: Store> Client<S> {
             check,
             blocks: object.blocks.iter().map(|b| b.block_id).collect(),
         };
-        self.save(&comparison_name(id), &record.encode(), false)
+        self.save(&comparison_name(id), &record.encode(), false)?;
+        Ok((check == SnapshotCheck::Same).then_some(object))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::{Changes, Held};
     use crate::record::Used;
     use crate::{BranchKeys, Connection, Invitation, MemoryStore, Settings, SyncReport};
     use sparq_e2ee_ng::broker_protocol::{BrokerTransport, OpaqueBlock, Response, WireLimits};
     use sparq_e2ee_ng::capability::Validity;
+    use sparq_e2ee_ng::envelope::{BlockContext, ObjectKind};
     use sparq_e2ee_ng::epoch::HistoryPolicy::HistoryRekeyed;
-    use sparq_e2ee_ng::ids::BlockId;
+    use sparq_e2ee_ng::ids::{BlockId, ObjectId};
+    use sparq_e2ee_ng::object::seal_object;
     use sparq_e2ee_ng::repo::{CommitDraft, FrontierLabel, Materialized, ReplayCommit};
     use sparq_e2ee_ng::sign::SecretSigningKey;
     use sparq_e2ee_ng_broker::{Broker, BrokerConfig, MemoryTransport};
@@ -374,11 +379,12 @@ mod tests {
             let next = keys.next_epoch(["bob"], VALIDITY).unwrap();
             let id = unfounded(&mut admin, &next, |admin| update(admin, edit));
             sync(&mut admin, &broker);
+            bob.settings.prune = true;
             follow(&mut bob, &next);
             let wrong = BTreeMap::from([(id, Different { missing, added })]);
             assert_eq!(sync(&mut bob, &broker).wrong_snapshots, wrong, "{edit}");
             // Bob keeps what he has, and is told again.
-            assert_eq!(subjects(&bob), 2);
+            assert_eq!((subjects(&bob), bob.pruned_to()), (2, None));
             update(&mut bob, "INSERT DATA { <urn:c> <urn:p> 1 }");
             assert_eq!(sync(&mut bob, &broker).wrong_snapshots, wrong);
             let invitation = next.writer("bob").unwrap();
@@ -479,9 +485,11 @@ mod tests {
         let garbage = garbage.transition_snapshot(repo).unwrap().unwrap();
         let id = begin(&mut admin, &next, |draft| draft.snapshot = Some(garbage));
         sync(&mut admin, &broker);
+        bob.settings.prune = true;
         follow(&mut bob, &next);
         let wrong = BTreeMap::from([(id, Unusable)]);
         assert_eq!(sync(&mut bob, &broker).wrong_snapshots, wrong);
+        assert_eq!(bob.pruned_to(), None);
         let invitation = next.writer("bob").unwrap();
         let bob = open(bob.store.clone(), invitation, Settings::default());
         assert_eq!(bob.snapshots(), wrong);
@@ -502,6 +510,19 @@ mod tests {
         let mut bob = open(small.store, invitation(), Settings::default());
         sync(&mut bob, &broker);
         assert_eq!(bob.snapshots(), BTreeMap::from([(id, Same)]));
+
+        // It cannot be started from where it is too large, and nothing is dropped for it.
+        for (settings, pruned) in [(settings, None), (Settings::default(), Some(id))] {
+            for (keys, store) in [
+                (next.writer("bob"), &bob.store),
+                (next.admin(), &admin.store),
+            ] {
+                let mut client = open(store.clone(), keys.unwrap(), settings);
+                client.settings.prune = true;
+                sync(&mut client, &broker);
+                assert_eq!((client.pruned_to(), subjects(&client)), (pruned, 2));
+            }
+        }
     }
 
     #[test]
@@ -513,13 +534,82 @@ mod tests {
         let record = admin.record(&id).unwrap();
         let hidden = record.sealed.snapshot.unwrap().blocks[0].block_id;
         follow(&mut bob, &next);
-        for _ in 0..2 {
+        for prune in [false, true] {
+            bob.settings.prune = prune;
             let (report, _) = sync_without(&mut bob, &broker, Some(hidden));
             assert!(report.complete && report.wrong_snapshots.is_empty());
             assert_eq!(bob.snapshots(), BTreeMap::from([(id, Pending)]));
-            assert_eq!(subjects(&bob), 2);
+            assert_eq!((subjects(&bob), bob.pruned_to()), (2, None));
         }
-        sync(&mut bob, &broker);
+        // Only this block is fetched: what was compared is what is kept.
+        assert_eq!(sync_without(&mut bob, &broker, None).1, 1);
         assert_eq!(bob.snapshots(), BTreeMap::from([(id, Same)]));
+        assert_eq!((subjects(&bob), bob.pruned_to()), (2, Some(id)));
+    }
+
+    /// `id` sealed under another identifier, as anybody who can read it can do.
+    fn sealed_again(bob: &Replica, id: &CommitId) -> Held {
+        let record = bob.record(id).unwrap();
+        let topic = (record.epoch, record.topic);
+        let k_read = &bob.topics[&topic].k_read;
+        let scope = bob.scope(record.epoch);
+        let context = BlockContext {
+            repo: scope.repo,
+            branch: scope.branch,
+            epoch: scope.epoch,
+            kind: ObjectKind::Commit,
+        };
+        let mut sealed = record.sealed;
+        let opened = sealed.open(k_read, &scope).unwrap();
+        let plain = opened.commit().unwrap().encode();
+        sealed.commit = seal_object(k_read, &context, &ObjectId::random(), &plain).unwrap();
+        Held {
+            topic,
+            opened: sealed.open(k_read, &scope).unwrap(),
+            sealed,
+        }
+    }
+
+    #[test]
+    fn own_edits_stay_what_they_were_without_the_history() {
+        let (keys, broker, mut admin, mut bob) = members();
+        bob.settings.prune = true;
+        let edits = ["c", "d"].map(|name| {
+            let sparql = format!("INSERT DATA {{ <urn:{name}> <urn:p> 1 }}");
+            let id = bob.update(&sparql, &QueryBudget::unlimited()).unwrap();
+            if name == "c" {
+                sync(&mut bob, &broker);
+                sync(&mut admin, &broker);
+            }
+            (id.unwrap(), Some(name == "c"))
+        });
+        let next = keys.next_epoch(["bob"], VALIDITY).unwrap();
+        let start = next.begin(&mut admin, HistoryRekeyed).unwrap();
+        sync(&mut admin, &broker);
+        follow(&mut bob, &next);
+        assert!(bob.topics.values().any(|topic| !topic.seen.is_empty()));
+        // The broker does not have these any more.
+        let gone = [1, 2].map(|n| CommitId([n; 32]));
+        let old = *bob.topics.first_key_value().unwrap().0;
+        bob.evicted.insert(gone[0], old);
+        bob.unstored.insert(gone[1], old);
+        sync_without(&mut bob, &broker, None);
+        assert!(bob.evicted.is_empty() && bob.unstored.is_empty());
+        let stored = bob.kept.values().flat_map(|kept| &kept.blocks);
+        assert_eq!(bob.kept_blocks, stored.copied().collect());
+        assert_eq!(bob.pruned_to(), Some(start));
+        let old = &bob.topics.first_key_value().unwrap().1;
+        assert!(old.seen.is_empty() && old.settled.is_empty() && old.wanted.is_empty());
+
+        let judged = |bob: &Replica| edits.map(|(id, _)| (id, bob.verdict(&bob.kept[&id])));
+        assert_eq!(judged(&bob), edits);
+        for (id, _) in &edits {
+            let copy = sealed_again(&bob, id);
+            bob.admit(vec![copy], &mut Changes::default()).unwrap();
+        }
+        assert_eq!(judged(&bob), edits);
+        let invitation = next.writer("bob").unwrap();
+        let bob = open(bob.store.clone(), invitation, Settings::default());
+        assert_eq!(judged(&bob), edits);
     }
 }

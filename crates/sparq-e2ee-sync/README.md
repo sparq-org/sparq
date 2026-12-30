@@ -67,12 +67,14 @@ assert!(answer.gaps.is_empty());            // nothing is known to be missing
   `HistoryRekeyed` snapshot, which members with the history compare with it
   (`SyncReport::wrong_snapshots`). If two devices of the admin began competing epochs, members
   end up in the same epoch once they have access to both.
+- **Old history** goes if `Settings::prune` is set: once an epoch begins with a snapshot that this client
+  made or found right, it replaces what came before. Own edits stay.
 
 ### What is stored, and what is not
 
 - **On disk** (`FileStore`): the commits as they were sealed, the ids of the repository, the
   branch and this replica, the admin's public key, which of this client's commits replace
-  earlier ones, and in how many quads a snapshot is wrong. The directory also reveals the order of local writes and commit sizes and times.
+  earlier ones, in how many quads a snapshot is wrong, and where a pruned history starts. The directory also reveals the order of local writes and commit sizes and times.
 - **Never on disk: keys.** `Client::open` needs all access again each time, from wherever the
   application keeps it. An own commit whose epoch has no access is an error.
 - **In memory only:** the dataset in plaintext, and query results. Opening a store replays all
@@ -88,7 +90,8 @@ assert!(answer.gaps.is_empty());            // nothing is known to be missing
 
 - Access to an epoch closes the one before it. So give it out only after the transition was synced:
   if the transition is lost, open the other stores without that access, and begin the epoch again.
-- The whole history of the epochs a client has access to is kept. Nothing is pruned.
+- The history of an epoch that goes on is always kept. To end it, an admin can begin one with the
+  same members. A pruned store that learns late that another epoch won waits for a snapshot of that one.
 - A joining member relies on the admin's snapshot for what came before it. Only others can tell whether
   it is right: `Client::started_from` names the commit to ask them about.
 - A branch takes edits under at most 4096 replica ids. Each store has one, and gets another

@@ -346,6 +346,13 @@ println!("at {:?}, missing {:?}", answer.at, answer.gaps);
   `client.started_from()` names here, as `Same`. Let them compare it in person or on a channel of
   their own, not one of the admin or the broker. Why there is no better way:
   [design](../../research/e2ee-snapshot-verification.md).
+- To keep a store small, open it with `Settings { prune: true, ..Settings::default() }`. After a sync, the
+  history before an epoch is dropped if the epoch began with a snapshot that this client made or found
+  right; `client.pruned_to()` names it. Answers and lost writes stay the same, and own edits are kept. The epoch that goes
+  on is never pruned, so in a long one the admin can begin another with the same members and
+  `HistoryRekeyed`. If two devices of the admin began the same epoch and this client learns of the winner
+  late, it takes no edits until there is a snapshot of that one ([why](../../research/e2ee-history-pruning.md)).
+- Your own `Store` has a `remove`. It must not reach the disk before the `durable` writes that came before it.
 - `lost_writes()` lists only the latest attempt at an outstanding edit. If any attempt counts
   or still waits for parents, none is listed. Ask the user before calling `reissue_lost()` or
   `discard_lost()`. After an interrupted reissue, reopen the store and retry.
@@ -381,6 +388,8 @@ replica.follow("wss://broker.example/", { signal, onSync, onError });   // until
   and every script of the origin can get at them. Never put them in a URL that a server sees.
 - One tab or worker at a time can open a store; the others get an error. Share it from a
   `SharedWorker`, or give each tab a store of its own, which is another replica.
+- `Replica.open({ …, prune: true })` drops old history, as `Settings::prune` does
+  ([above](#sync-a-branch-and-query-it)).
 - Ask for `navigator.storage.persist()`. Otherwise the browser may delete the database, and with it
   edits that were not sent.
 - `onSync` runs after each sync: query again if `report.accepted` or `report.superseded` is not empty,
@@ -462,7 +471,8 @@ let sealed = draft.seal(&k_read, &publisher)?;
   snapshot first, and prune only what is known to have reached the admin; otherwise
   `rebuild_required()` can name a transition this replica cannot adopt. A snapshot lists
   the transitions before it, so this also works after `Repo::restore`, once the
-  transition is admitted again.
+  transition is admitted again. `sparq-e2ee-sync` prunes only at a transition that counts
+  ([design](../../research/e2ee-history-pruning.md)).
 - **A snapshot is a claim by its author.** Admission never looks at it. A replica that has the
   history can compare: `repo.expected_snapshot(&transition_id, &mut CrdtDataset::new(..))` is equal to
   the snapshot of an honest admin. Report a difference, and change nothing because of it.

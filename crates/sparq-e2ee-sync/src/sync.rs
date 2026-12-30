@@ -312,7 +312,8 @@ impl<C: Lend, T: AsyncTransport> Exchange<'_, C, T> {
         self.push().await?;
         self.advance().await?;
         self.subscribe().await?;
-        self.compare().await
+        let checked = self.compare().await?;
+        self.prune(checked).await
     }
 
     /// Open a topic, for uploads if possible. Returns whether it is open.
@@ -551,7 +552,10 @@ impl<C: Lend, T: AsyncTransport> Exchange<'_, C, T> {
                         return Ok(None);
                     };
                     match inbox(topic).snapshot(opened, limits) {
-                        Ok(Ok(found)) => return Ok(Some(Ok(found))),
+                        Ok(Ok(found)) => {
+                            inbox(topic).drop_snapshot(&found.0);
+                            return Ok(Some(Ok(found)));
+                        }
                         Ok(Err(missing)) => missing,
                         Err(e) => return Ok(Some(Err(e))),
                     }
@@ -566,15 +570,42 @@ impl<C: Lend, T: AsyncTransport> Exchange<'_, C, T> {
         Ok(None)
     }
 
-    /// Compare the snapshots that others will start from with the history here.
-    async fn compare(&mut self) -> Result<(), Error> {
+    /// Compare the snapshots that others will start from with the history here. Returns the
+    /// last one that is the same.
+    async fn compare(&mut self) -> Result<Option<(CommitId, SealedObject)>, Error> {
         let pending = self.client.lend().pending_snapshots()?;
+        let mut last = None;
         for (key, opened) in pending {
             if let Some(found) = self.fetch_snapshot(key, &opened).await? {
-                self.client.lend().compare(&opened.id(), found)?;
+                let same = self.client.lend().compare(&opened.id(), found)?;
+                last = same.map(|object| (opened.id(), object)).or(last);
             }
         }
-        Ok(())
+        Ok(last)
+    }
+
+    /// Drop the history that a snapshot replaces, if the user wants that.
+    async fn prune(&mut self, checked: Option<(CommitId, SealedObject)>) -> Result<(), Error> {
+        let Some(Held {
+            topic,
+            sealed,
+            opened,
+        }) = self.client.lend().prunable()?
+        else {
+            return Ok(());
+        };
+        let id = opened.id();
+        let checked = checked
+            .filter(|(at, _)| *at == id)
+            .map(|(_, object)| object);
+        let snapshot = match sealed.snapshot.or(checked) {
+            Some(object) => object,
+            None => match self.fetch_snapshot(topic, &opened).await? {
+                Some(Ok((object, _))) => object,
+                _ => return Ok(()),
+            },
+        };
+        self.client.lend().prune(id, snapshot)
     }
 
     /// Upload the commits of the current epoch that the broker does not have.

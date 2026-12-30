@@ -5,29 +5,11 @@ mod common;
 use common::*;
 use sparq_e2ee_ng::epoch::HistoryPolicy;
 use sparq_e2ee_ng::ids::CommitId;
-use sparq_e2ee_ng::repo::{FrontierLabel, RepoLimits};
-use sparq_e2ee_sync::{Access, Branch, Client, Error, LostWrite, Settings, Store};
+use sparq_e2ee_ng::repo::RepoLimits;
+use sparq_e2ee_sync::{Access, Branch, Client, Error, Settings, Store};
 use std::collections::BTreeSet;
 
 const FORWARD: HistoryPolicy = HistoryPolicy::ForwardOnly;
-
-/// Everything about a client that its store decides.
-type State = (
-    Option<FrontierLabel>,
-    Vec<String>,
-    Vec<LostWrite>,
-    BTreeSet<CommitId>,
-);
-
-fn state<S: Store>(client: &Client<S>) -> State {
-    let rows = client.frontier().map_or(Vec::new(), |_| rows(client));
-    (
-        client.frontier().cloned(),
-        rows,
-        client.lost_writes().unwrap(),
-        client.conflicting_transitions(),
-    )
-}
 
 /// One device adds edits before it begins the epoch that another one began, too.
 #[test]
@@ -132,12 +114,7 @@ fn a_new_member_stores_the_snapshot_it_starts_from() {
             continue; // The other one won, so both snapshots were fetched.
         }
         drop(b);
-        let hex: String = first
-            .as_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let name = disk.names().into_iter().find(|n| n.ends_with(&hex));
+        let name = disk.names().into_iter().find(|n| n.ends_with(&hex(first)));
         disk.clone().write(&name.unwrap(), b"", true).unwrap();
         // `other` has got the first one from this member.
         let third = broker();
@@ -148,6 +125,10 @@ fn a_new_member_stores_the_snapshot_it_starts_from() {
         assert_eq!(state(&open(&disk)), state(&b));
         checked += 1;
     }
+}
+
+fn hex(id: CommitId) -> String {
+    id.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A client and what it takes to open it.
@@ -216,8 +197,12 @@ fn random_schedule(seed: u64) {
     };
     let mut peers: Vec<Peer> = [(0, false), (0, false), (1, false), (2, false), (3, true)]
         .into_iter()
-        .map(|(member, joins)| {
-            let settings = [small, Settings::default()][rng.below(2) as usize];
+        .enumerate()
+        .map(|(at, (member, joins))| {
+            let settings = Settings {
+                prune: (seed + at as u64) % 2 == 1,
+                ..[small, Settings::default()][rng.below(2) as usize]
+            };
             Peer::new(&world, member, joins, settings)
         })
         .collect();
@@ -285,8 +270,12 @@ fn random_schedule(seed: u64) {
                 }
             }
             if round == 0 {
+                // Without the transition that its history starts with, a store is damaged.
+                let client = &peer.client;
+                let start = client.pruned_to().or(client.started_from()).map(hex);
                 for name in peer.disk.names() {
-                    if name.starts_with("commit-") && rng.percent(20) {
+                    let starts = start.as_ref().is_some_and(|id| name.ends_with(id));
+                    if name.starts_with("commit-") && !starts && rng.percent(20) {
                         peer.disk.clone().write(&name, b"", true).unwrap();
                     }
                 }

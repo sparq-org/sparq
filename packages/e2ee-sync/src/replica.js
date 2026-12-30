@@ -16,10 +16,10 @@ export class Replica {
   #waiting = new Set();
   #closed = new AbortController();
 
-  static async open({ store, invitations }) {
+  static async open({ store, invitations, prune = false }) {
     const records = typeof store === "string" ? await IndexedDbStore.open(store) : store;
     try {
-      const client = new Client(records, invitations);
+      const client = new Client(records, invitations, prune);
       await client.persisted();
       return new Replica(records, client);
     } catch (error) {

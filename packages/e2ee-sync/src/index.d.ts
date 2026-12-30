@@ -121,6 +121,11 @@ export interface ReplicaOptions {
    * The first one decides whose branch it is, so mind where it comes from.
    */
   invitations: Uint8Array[];
+  /**
+   * Whether to drop the history before an epoch once the snapshot that the epoch begins with
+   * turns out to be right (default `false`). Own edits are kept.
+   */
+  prune?: boolean;
 }
 
 /**
@@ -160,8 +165,11 @@ export class Replica {
    * `startedFrom` is the commit whose snapshot this replica started from, if it has not the whole
    * history. Whether that one is right, only others can tell: ask a member whom you trust whether
    * `compared` has this commit there, as `same`.
+   *
+   * `prunedTo` is the commit whose snapshot took the place of the history before it here, if
+   * the option `prune` is or was on.
    */
-  snapshots(): { startedFrom: string | null; compared: SnapshotCheck[] };
+  snapshots(): { startedFrom: string | null; prunedTo: string | null; compared: SnapshotCheck[] };
 
   /** Make the lost writes again in the current epoch. */
   reissueLost(): Promise<string[]>;
@@ -207,6 +215,7 @@ export class IndexedDbStore implements RecordStore {
   names(): string[];
   read(name: string): Uint8Array;
   write(name: string, bytes: Uint8Array, durable: boolean): void;
+  remove(name: string): void;
   persisted(): Promise<void>;
   close(): void;
 }

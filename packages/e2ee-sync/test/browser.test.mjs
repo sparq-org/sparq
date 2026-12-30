@@ -96,10 +96,17 @@ async function load(page) {
 
 /** Open the replica of a page, its `store` named after the test's member. */
 function open(page, ...invitations) {
-  return page.evaluate(async (invitations) => {
-    invitations = invitations.map((bytes) => new Uint8Array(bytes));
-    globalThis.replica = await e2ee.Replica.open({ store: "branch", invitations });
-  }, invitations);
+  return openWith(page, {}, ...invitations);
+}
+
+function openWith(page, options, ...invitations) {
+  return page.evaluate(
+    async ([options, invitations]) => {
+      invitations = invitations.map((bytes) => new Uint8Array(bytes));
+      globalThis.replica = await e2ee.Replica.open({ store: "branch", invitations, ...options });
+    },
+    [options, invitations],
+  );
 }
 
 /** The admin with a replica and `keys`, and a writer for each name with an invitation. */
@@ -318,14 +325,89 @@ test("the admin removes a member, and one who stays makes a lost edit again", as
   const known = (page) => page.evaluate(() => replica.snapshots());
   const { startedFrom, compared } = await known(dan);
   assert.deepEqual(compared, []);
-  const right = { startedFrom: null, compared: [{ commit: startedFrom, result: "same" }] };
-  assert.deepEqual(await known(carol), right);
+  const [checked] = (await known(carol)).compared;
+  assert.deepEqual(checked, { commit: startedFrom, result: "same" });
 
   // Carol's replica opens with all of its invitations only.
   await carol.evaluate(() => replica.close());
   await assert.rejects(open(carol, invitations[2]), /epoch without access/);
   await open(carol, invitations[2], next.carol);
   assert.equal(await names(carol), "Alice,Carol,Dan");
+});
+
+test("history that a checked snapshot replaces leaves the disk", async (t) => {
+  const { url } = await broker(t);
+  const { pages, invitations } = await group(t, "bob");
+  const [admin, bob] = pages;
+  for (let i = 0; i < 9; i++) await admin.evaluate((i) => add("a", `A${i}`), i);
+  for (const page of pages) await sync(page, url);
+  const begin = () =>
+    admin.evaluate(async (url) => {
+      globalThis.keys = keys.nextEpoch(["bob"], new Date(Date.now() + 3_600_000));
+      const commit = await replica.beginEpoch(keys);
+      await replica.sync(url);
+      return [commit, [...keys.writer("bob")]];
+    }, url);
+  // What is on the disk, not what the store remembers.
+  const reopen = async (options) => {
+    const records = await bob.evaluate(async () => {
+      await replica.close();
+      const store = await e2ee.IndexedDbStore.open("branch");
+      const names = store.names();
+      store.close();
+      return names.length;
+    });
+    await openWith(bob, options, ...invitations.slice(1));
+    return records;
+  };
+
+  const [first, access] = await begin();
+  invitations.push(access);
+  const before = await reopen({});
+  await sync(bob, url);
+  const kept = await reopen({ prune: true });
+  assert.ok(kept > before, `${kept} records after ${before}`);
+  assert.equal((await bob.evaluate(() => replica.snapshots())).prunedTo, null);
+  await sync(bob, url);
+  const right = { startedFrom: null, prunedTo: first, compared: [{ commit: first, result: "same" }] };
+  for (const options of [{ prune: true }, {}]) {
+    assert.deepEqual(await bob.evaluate(() => replica.snapshots()), right);
+    assert.equal(await names(bob), await names(admin));
+    assert.ok((await reopen(options)) < before - 5);
+  }
+
+  await bob.evaluate(() => add("b", "Bob"));
+  await sync(bob, url);
+  await sync(admin, url);
+  assert.equal(await names(admin), "A0,A1,A2,A3,A4,A5,A6,A7,A8,Bob");
+});
+
+test("a record can be removed and written again before either is on disk", async (t) => {
+  const page = await visitor(t);
+  const left = await page.evaluate(async () => {
+    const one = new Uint8Array(1);
+    let store = await e2ee.IndexedDbStore.open("records");
+    const reopen = async () => {
+      await store.persisted();
+      const now = store.names().sort().join();
+      store.close();
+      // The lock is free after this turn.
+      await null;
+      store = await e2ee.IndexedDbStore.open("records");
+      return [now, store.names().sort().join()];
+    };
+    for (const name of ["a", "b", "c"]) store.write(name, one, true);
+    store.remove("b");
+    const first = await reopen();
+    store.remove("a");
+    store.remove("missing");
+    store.write("b", one, false);
+    store.write("a", one, false);
+    store.remove("c");
+    const unknown = await failure(() => store.read("c"));
+    return [first, await reopen(), unknown];
+  });
+  assert.deepEqual(left, [["a,c", "a,c"], ["a,b", "a,b"], "there is no record c"]);
 });
 
 test("following goes on when the broker is back", async (t) => {

@@ -327,6 +327,72 @@ fn an_epoch_can_begin_between_two_steps() {
     }
 }
 
+/// The history before epoch 1 is to go, and epoch 2 begins while its snapshot is fetched.
+#[test]
+fn an_epoch_can_begin_while_history_is_dropped() {
+    let mut fetching = 0;
+    for at in 0.. {
+        let mut world = World::new(1);
+        let (broker, disk) = (broker(), Disk::default());
+        let keys = [world.add_epoch(1), world.add_epoch(2)];
+        let mut a = world.client(0);
+        let access = || {
+            [
+                world.publisher(0, 0),
+                world.administration(0),
+                world.publisher(keys[0], 0),
+                world.publisher(keys[1], 0),
+            ]
+        };
+        let open = |epochs: usize, prune| {
+            let settings = Settings {
+                prune,
+                ..Settings::default()
+            };
+            let access = &access()[..=epochs + 1];
+            Client::open(disk.clone(), world.branch(), access, settings).unwrap()
+        };
+        insert(&mut a, 1, 1);
+        sync(&mut a, &broker);
+        let policy = HistoryPolicy::HistoryRekeyed;
+        let start = world.begin(&mut a, keys[0], &[0], policy).unwrap();
+        sync(&mut a, &broker);
+        // Another device of the admin compared the snapshot, and does not have it any more.
+        sync(&mut open(1, false), &broker);
+
+        let b = RefCell::new(open(1, true));
+        let mut connection = connect_slowly(&broker);
+        let mut next = None;
+        sync_slowly(&b, &mut connection, |n| {
+            if n == at {
+                let mut b = b.borrow_mut();
+                fetching += usize::from(b.pruned_to().is_none());
+                next = Some(world.begin(&mut b, keys[1], &[0], policy).unwrap());
+            }
+            true
+        });
+        let Some(next) = next else {
+            assert_eq!(b.borrow().pruned_to(), Some(start));
+            assert!(fetching > 5, "{fetching}");
+            return;
+        };
+        sync_slowly(&b, &mut connection, |_| true);
+        assert_eq!(b.borrow().pruned_to(), Some(next), "step {at}");
+        drop(b);
+        for access in &access()[2..] {
+            a.import(access).unwrap();
+        }
+        sync(&mut a, &broker);
+        let mut b = open(2, true);
+        sync(&mut b, &broker);
+        assert_eq!(
+            (rows(&b), b.frontier()),
+            (rows(&a), a.frontier()),
+            "step {at}"
+        );
+    }
+}
+
 /// Sync a client at which an edit is lost, and `act` at one step.
 fn lose_an_edit(at: usize, act: impl Fn(&mut Client<MemoryStore>)) -> Option<usize> {
     let (mut world, broker) = (World::new(2), broker());
@@ -417,7 +483,8 @@ fn two_brokers_at_the_same_time() {
 
 #[derive(Default)]
 struct Queue {
-    waiting: Vec<(String, Vec<u8>)>,
+    /// `None` to remove a record.
+    waiting: Vec<(String, Option<Vec<u8>>)>,
     failed: bool,
 }
 
@@ -459,8 +526,14 @@ impl Store for LateStore {
         if queue.failed {
             return Err(io::Error::other("an earlier write failed"));
         }
-        queue.waiting.push((name.into(), bytes.into()));
+        queue.waiting.push((name.into(), Some(bytes.into())));
         self.memory.write(name, bytes, durable)
+    }
+
+    fn remove(&mut self, name: &str) -> io::Result<()> {
+        let mut queue = self.queue.borrow_mut();
+        queue.waiting.push((name.into(), None));
+        self.memory.remove(name)
     }
 
     fn persisted(&self) -> Pin<Box<dyn Future<Output = io::Result<()>>>> {
@@ -476,7 +549,10 @@ impl Store for LateStore {
                     return Ok(());
                 }
                 let (name, bytes) = queue.waiting.remove(0);
-                let written = disk.write(&name, &bytes, true);
+                let written = match bytes {
+                    Some(bytes) => disk.write(&name, &bytes, true),
+                    None => disk.remove(&name),
+                };
                 queue.failed = written.is_err();
                 written?;
             }

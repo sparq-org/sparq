@@ -6,12 +6,12 @@ use sparq_e2ee_ng::broker_protocol::{BrokerTransport, OpaqueBlock, Response, Wir
 use sparq_e2ee_ng::capability::{base_grant, PublicGrant, Validity};
 use sparq_e2ee_ng::epoch::HistoryPolicy;
 use sparq_e2ee_ng::ids::{BranchId, CommitId, Epoch, RepoId, Secret32, TopicId};
-use sparq_e2ee_ng::repo::{BranchTrust, EpochAuthority};
+use sparq_e2ee_ng::repo::{BranchTrust, EpochAuthority, FrontierLabel};
 use sparq_e2ee_ng::sign::SecretSigningKey;
 use sparq_e2ee_ng_broker::{Broker, BrokerConfig, MemoryTransport};
 use sparq_e2ee_sync::{
-    Access, Branch, Client, Connection, ConnectionLimits, Error, MemoryStore, Settings, Store,
-    SyncReport,
+    Access, Branch, Client, Connection, ConnectionLimits, Error, LostWrite, MemoryStore, Settings,
+    Store, SyncReport,
 };
 use sparq_engine::QueryBudget;
 use std::cell::{Cell, RefCell};
@@ -355,6 +355,8 @@ pub struct Disk {
     writes_left: Rc<Cell<Option<usize>>>,
     /// Whether the write that fails reaches the disk all the same.
     pub writes_through: Rc<Cell<bool>>,
+    /// What was written last without `durable`.
+    not_durable: Rc<RefCell<BTreeSet<String>>>,
 }
 
 impl Disk {
@@ -368,6 +370,13 @@ impl Disk {
         Disk {
             files: Rc::new(RefCell::new(self.files.borrow().clone())),
             ..Disk::default()
+        }
+    }
+
+    /// Damage every record that a crash can damage.
+    pub fn power_cut(&self) {
+        for name in std::mem::take(&mut *self.not_durable.borrow_mut()) {
+            self.files.borrow_mut().write(&name, b"", true).unwrap();
         }
     }
 
@@ -397,7 +406,23 @@ impl Store for Disk {
             }
             self.writes_left.set(Some(left - 1));
         }
+        let mut not_durable = self.not_durable.borrow_mut();
+        match durable {
+            true => not_durable.remove(name),
+            false => not_durable.insert(name.into()),
+        };
         self.files.borrow_mut().write(name, bytes, durable)
+    }
+
+    fn remove(&mut self, name: &str) -> io::Result<()> {
+        if let Some(left) = self.writes_left.get() {
+            if left == 0 {
+                return Err(io::Error::other("disk failure"));
+            }
+            self.writes_left.set(Some(left - 1));
+        }
+        self.not_durable.borrow_mut().remove(name);
+        self.files.borrow_mut().remove(name)
     }
 }
 
@@ -438,4 +463,22 @@ pub fn rows<S: Store>(client: &Client<S>) -> Vec<String> {
     let mut rows: Vec<String> = result.rows.iter().map(|row| format!("{row:?}")).collect();
     rows.sort();
     rows
+}
+
+/// Everything about a client that its store decides.
+pub type State = (
+    Option<FrontierLabel>,
+    Vec<String>,
+    Vec<LostWrite>,
+    BTreeSet<CommitId>,
+);
+
+pub fn state<S: Store>(client: &Client<S>) -> State {
+    let rows = client.frontier().map_or(Vec::new(), |_| rows(client));
+    (
+        client.frontier().cloned(),
+        rows,
+        client.lost_writes().unwrap(),
+        client.conflicting_transitions(),
+    )
 }

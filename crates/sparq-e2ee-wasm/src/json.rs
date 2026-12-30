@@ -59,10 +59,12 @@ fn checks(snapshots: &BTreeMap<CommitId, SnapshotCheck>) -> Value {
     Value::from_iter(checks)
 }
 
-/// Which snapshot the client started from, and what it found out about others.
+/// Which snapshots the client started from and has instead of older history, and what it found
+/// out about others.
 pub(crate) fn snapshots<S: Store>(client: &Client<S>) -> String {
     json!({
         "startedFrom": client.started_from().map(|id| hex(&id.0)),
+        "prunedTo": client.pruned_to().map(|id| hex(&id.0)),
         "compared": checks(&client.snapshots()),
     })
     .to_string()
@@ -158,7 +160,10 @@ mod tests {
 
     fn open(invitation: Invitation) -> Client<MemoryStore> {
         let Invitation { branch, access } = invitation;
-        let settings = Settings::default();
+        let settings = Settings {
+            prune: true,
+            ..Settings::default()
+        };
         Client::open(MemoryStore::default(), branch, &access, settings).unwrap()
     }
 
@@ -229,13 +234,14 @@ mod tests {
             serde_json::from_str(&snapshots(client)).unwrap()
         };
         let mut reader = open(next.reader(next.epoch()).unwrap());
-        let nothing = json!({ "startedFrom": null, "compared": [] });
+        let nothing = json!({ "startedFrom": null, "prunedTo": null, "compared": [] });
         assert_eq!(known(&reader), nothing);
         sync(&mut reader, &broker, 1);
-        let start = json!({ "startedFrom": begun, "compared": [] });
+        let start = json!({ "startedFrom": begun, "prunedTo": null, "compared": [] });
         assert_eq!(known(&reader), start);
         let compared = json!([{ "commit": begun, "result": "same" }]);
-        assert_eq!(known(&bob)["compared"], compared);
+        let checked = json!({ "startedFrom": null, "prunedTo": begun, "compared": compared });
+        assert_eq!(known(&bob), checked);
         let writes = lost_writes(&bob.lost_writes().unwrap());
         assert_eq!(
             serde_json::from_str::<Value>(&writes).unwrap(),

@@ -457,6 +457,19 @@ impl Inbox {
         }
     }
 
+    /// Drop the blocks of an object that [`Self::snapshot`] returned and that is not needed
+    /// here any more.
+    pub fn drop_snapshot(&mut self, object: &SealedObject) {
+        let parts = self.wanted.values().map(|wanted| &wanted.object);
+        let parts = parts.chain(self.operations.values().map(|o| &o.object));
+        // Its author can have named one of them elsewhere, too.
+        let named: HashSet<Digest> = parts.flat_map(|p| p.found()).copied().collect();
+        let blocks = object.blocks.iter().map(BlockEnvelope::digest);
+        for digest in blocks.filter(|d| !named.contains(d)) {
+            self.drop_block(&digest);
+        }
+    }
+
     fn block(&self, digest: &Digest) -> Option<&BlockEnvelope> {
         self.blocks.get(digest).map(|block| &block.envelope)
     }
@@ -933,6 +946,29 @@ mod tests {
             // Each of the 20 follows each link at most twice, and the operation has one.
             assert!(followed <= 2 * (20 * rest.len() + 1), "{followed}");
         }
+    }
+
+    /// Whoever made a snapshot can also have named a block of it in a commit.
+    #[test]
+    fn a_snapshot_takes_no_block_from_a_commit() {
+        let operation = seal(ObjectKind::Operation, &[7; 9], 1);
+        let commit = seal(ObjectKind::Commit, &record(&operation, 0), 4096);
+        let others = seal(ObjectKind::Snapshot, b"others", 1);
+        let mut inbox = inbox(1 << 30);
+        inbox.want(commit.commit_id().unwrap());
+        let (last, first) = operation.blocks.split_last().unwrap();
+        for block in commit.blocks.iter().chain(first).chain(&others.blocks) {
+            inbox.add_block(&block.encode()).unwrap();
+        }
+        let held = inbox.blocks.len();
+        for object in [&others, &others, &operation, &commit] {
+            inbox.drop_snapshot(object);
+            assert_eq!(inbox.blocks.len(), held - others.blocks.len());
+            assert_eq!(inbox.bytes, inbox.recount());
+        }
+        inbox.add_block(&last.encode()).unwrap();
+        let (_, opened) = inbox.take_ready().pop().unwrap();
+        assert!(opened.unreadable().is_none());
     }
 
     /// The blocks below an inner block take its place, whichever block arrives.

@@ -3392,6 +3392,9 @@ fn a_newcomer_joins_at_a_transition_or_a_published_snapshot() {
     // What is handed out can be stored and opened again: the exact signed blocks.
     let digests = |o: &SealedObject| -> Vec<_> { o.blocks.iter().map(|b| b.digest()).collect() };
     assert_eq!(digests(&sealed_snapshot), digests(object));
+    inbox.drop_snapshot(&sealed_snapshot);
+    let root = Missing::Object(ObjectRoot(object.merkle_root().unwrap()));
+    assert_eq!(inbox.snapshot(&t.open(), limits).unwrap(), Err(vec![root]));
     assert_eq!(
         t.open()
             .open_snapshot(&k, &sealed_snapshot, limits)
@@ -3537,6 +3540,14 @@ fn a_late_loser_or_its_descendant_asks_for_no_rebuild() {
     let below = rotations(&losing, 32);
     assert!(below.iter().any(|c| content(c) < content(&next)));
     for mut repo in restarts(&repo) {
+        for (c, leads) in [
+            (&win[1], true),
+            (&next, true),
+            (&lose[1], false),
+            (&a, false),
+        ] {
+            assert_eq!(repo.is_before_base(&content(c)), leads);
+        }
         for c in &below {
             assert_eq!(repo.admit(c.open()).status, Status::BeforeBase);
         }
@@ -3568,6 +3579,65 @@ fn a_late_loser_or_its_descendant_asks_for_no_rebuild() {
         assert_eq!(repo.rebuild_required(), None);
         assert!(repo.draft(vec![]).is_ok());
     }
+}
+
+/// A transition out of another epoch with the number of the base's does not count whatever
+/// its ancestors are, so nobody has to find them.
+#[test]
+fn a_transition_out_of_a_competing_epoch_does_not_wait_for_its_ancestors() {
+    let (a, [win, lose]) = rivals();
+    let sides = [&win, &lose].map(|side| {
+        let mut repo = new_repo();
+        admit_all(&mut repo, &[&a, &side[0], &side[1], &side[2]]);
+        repo
+    });
+    // One that every replica lacks, a transition that names it, and what builds on that.
+    let after = |mut repo: Repo| {
+        let publishes = |n: &u8| {
+            let key = publisher(*n).public().to_bytes();
+            repo.authority().publishers.contains(&key)
+        };
+        let n = [1, 2].into_iter().find(publishes).unwrap();
+        write(&mut repo, n, b"gone");
+        let next = rotate(&mut repo, &[n]);
+        let child = write(&mut repo, n, b"child");
+        [next, child]
+    };
+    let bases = restarts(&sides[0])
+        .into_iter()
+        .chain([restart(&sides[1], RepoLimits::default())]);
+    let bases: Vec<Repo> = bases.collect();
+    let [on_win, on_lose] = sides.map(after);
+    for (at, base) in bases.iter().enumerate() {
+        let (own, other) = if at < 2 {
+            (&on_win, &on_lose)
+        } else {
+            (&on_lose, &on_win)
+        };
+        for reverse in [false, true] {
+            let in_order = |line: &[Sealed; 2], repo: &mut Repo| {
+                let mut line = [&line[0], &line[1]];
+                if reverse {
+                    line.reverse();
+                }
+                admit_all(repo, &line);
+            };
+            let mut repo = restart(base, RepoLimits::default());
+            in_order(other, &mut repo);
+            assert_eq!((repo.quarantined(), repo.missing().count()), (0, 0));
+            assert!(repo.conflicting_transitions().is_empty());
+            assert_eq!(repo.label(), base.label());
+            assert!(repo.draft(vec![]).is_ok());
+            // One out of the base's epoch can count, so it waits.
+            in_order(own, &mut repo);
+            assert_eq!(repo.quarantined(), 2);
+            assert!(repo.draft(vec![]).is_err());
+        }
+    }
+    // As long as both epochs can count, it waits, too.
+    let mut repo = new_repo();
+    admit_all(&mut repo, &[&a, &win[0], &win[1], &win[2], &on_lose[0]]);
+    assert_eq!(repo.quarantined(), 1);
 }
 
 /// Whatever comes first, the rebuild is for the transition that all others follow.
