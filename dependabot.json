@@ -2,15 +2,11 @@
  "heads": {
   "7797": {
    "cargo": true,
-   "failed": {
-    "at": "2026-12-30T17:24:45.422190+00:00",
-    "note": "ci-fast ended as failure"
-   },
    "message": "This updates quick-xml.\n",
-   "note": "ci-fast ended as failure",
+   "note": "waiting for ci-fast to finish",
    "reason": "",
    "rules": "398a1fce254c2809e78fa8db8b9469a32aeb6c5063ef7baf839d4c406987d2de",
-   "sha": "cfcffac849cf3f7580e36d57597877e9b754df59"
+   "sha": "c10adab30552c49b06ded86e86c4196b8c45088f"
   },
   "7798": {
    "cargo": true,
@@ -38,7 +34,7 @@
    "note": "held for geo, i_overlay (an earlier update changed GeoSPARQL answers)",
    "reason": "held for geo, i_overlay (an earlier update changed GeoSPARQL answers)",
    "rules": "398a1fce254c2809e78fa8db8b9469a32aeb6c5063ef7baf839d4c406987d2de",
-   "sha": "059c002fe1f6f9d216fddc121b35a893b89eecfe"
+   "sha": "86970c6b0d01c59a5a896cb276a0cb9f68f43e42"
   },
   "7801": {
    "cargo": false,
