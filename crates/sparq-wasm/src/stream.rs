@@ -7,14 +7,17 @@
 //! line is carried over. Between two pushes the loader holds that unfinished token or line,
 //! at most three bytes of a split UTF-8 character, and the parsed terms and triples.
 //!
-//! Every format refuses triple terms nested more than 128 deep, as the N-Triples parser does.
+//! Every format refuses triple terms nested more than 128 deep, as the N-Triples parser does, and
+//! Turtle and TriG refuse long names and triple terms that repeat too much text for the size of the
+//! document.
 
 use std::collections::HashMap;
 
 use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term};
 use sparq_core::dict::{Dict, Id};
+use sparq_core::expansion::count_repeated;
 use sparq_core::Graph;
-use sparq_jsonld::rdf_text::{TripleTermNesting, NESTS_TOO_DEEPLY};
+use sparq_jsonld::rdf_text::{TextBudget, TripleTermNesting, EXPANDS_TOO_FAR, NESTS_TOO_DEEPLY};
 use wasm_bindgen::prelude::*;
 
 use crate::Store;
@@ -123,6 +126,8 @@ struct Ingest {
     partial_char: Vec<u8>,
     /// Bytes of the document handed to the parser so far.
     parsed: usize,
+    /// What Turtle and TriG may still repeat.
+    budget: TextBudget,
     graphs: Graphs,
 }
 
@@ -169,6 +174,7 @@ impl Ingest {
             nesting: TripleTermNesting::default(),
             partial_char: Vec::new(),
             parsed: 0,
+            budget: TextBudget::for_document(0),
             graphs: Graphs::new(dataset),
         })
     }
@@ -195,6 +201,7 @@ impl Ingest {
             text = text.strip_prefix("\u{feff}".as_bytes()).unwrap_or(text);
         }
         self.parsed += complete;
+        self.budget.extend(complete);
         if matches!(self.parser, Parser::NTriples(_)) {
             return self.parse(text);
         }
@@ -213,7 +220,7 @@ impl Ingest {
 
     /// Feeds valid UTF-8 to the parser and takes the statements it completes.
     fn parse(&mut self, text: &[u8]) -> Result<(), String> {
-        let graphs = &mut self.graphs;
+        let (graphs, budget) = (&mut self.graphs, &mut self.budget);
         match &mut self.parser {
             Parser::NTriples(line) => {
                 let Some(end) = text.iter().rposition(|&b| b == b'\n' || b == b'\r') else {
@@ -236,15 +243,22 @@ impl Ingest {
             Parser::Turtle(parser) => {
                 parser.extend_from_slice(text);
                 while let Some(triple) = parser.parse_next() {
-                    let triple = triple.map_err(|e| e.to_string())?;
-                    graphs.add(triple.in_graph(GraphName::DefaultGraph));
+                    let quad = triple
+                        .map_err(|e| e.to_string())?
+                        .in_graph(GraphName::DefaultGraph);
+                    count_repeated(budget, &quad)?;
+                    graphs.add(quad);
                 }
+                namespaces_fit(parser.base_iri(), parser.prefixes(), self.parsed)?;
             }
             Parser::TriG(parser) => {
                 parser.extend_from_slice(text);
                 while let Some(quad) = parser.parse_next() {
-                    graphs.add(quad.map_err(|e| e.to_string())?);
+                    let quad = quad.map_err(|e| e.to_string())?;
+                    count_repeated(budget, &quad)?;
+                    graphs.add(quad);
                 }
+                namespaces_fit(parser.base_iri(), parser.prefixes(), self.parsed)?;
             }
         }
         Ok(())
@@ -268,6 +282,20 @@ impl Ingest {
         }
         self.graphs.build()
     }
+}
+
+/// Refuses namespaces that the parser holds without a statement that uses them, once they are too
+/// long for `parsed` bytes.
+fn namespaces_fit<'a>(
+    base: Option<&str>,
+    prefixes: impl Iterator<Item = (&'a str, &'a str)>,
+    parsed: usize,
+) -> Result<(), String> {
+    let held = prefixes.map(|(_, iri)| iri.len()).sum::<usize>() + base.map_or(0, str::len);
+    if held > sparq_jsonld::rdf_text::expansion_limit(parsed) {
+        return Err(EXPANDS_TOO_FAR.to_owned());
+    }
+    Ok(())
 }
 
 fn invalid_utf8(at: usize) -> String {
@@ -651,5 +679,31 @@ mod tests {
             };
             assert!(carry.len() < line.len() && carry.capacity() < 2 * line.len());
         }
+    }
+
+    /// A long name used many times is refused as it arrives, and so are namespaces alone.
+    #[test]
+    fn long_names_used_many_times_are_refused() {
+        let long = "x".repeat(20_000);
+        let names = |unit: &str| {
+            (0..20_000)
+                .map(|i| unit.replace('N', &i.to_string()))
+                .collect::<String>()
+        };
+        for document in [
+            format!(
+                "@prefix q: <http://q/{long}> . <a:s> <a:p> {} 1 .",
+                names("q:N,")
+            ),
+            format!("@base <http://q/{long}/> . {}", names("@prefix pN: <N> . ")),
+            format!("<a:s> <a:p> \"{long}\" {} .", names("~ _:rN ")),
+        ] {
+            for format in ["turtle", "trig"] {
+                let error = load(document.as_bytes().chunks(4_096), format, None, true).err();
+                assert_eq!(error.as_deref(), Some(EXPANDS_TOO_FAR), "{format}");
+            }
+        }
+        let digits = format!("<http://ex/{long}> <a:p> ({}) .", "1 ".repeat(50_000));
+        assert!(load(digits.as_bytes().chunks(4_096), "turtle", None, true).is_ok());
     }
 }

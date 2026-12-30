@@ -176,6 +176,12 @@ proofs. The circuit keeps its own row order and blank numbering.
   Issue with `sparq_merkle_suite::indexed::issue`, store the credentials in
   `Wallet::indexed` and authorize the issuer with `Key::IndexedSchnorr`.
   Its method offer uses `sparq_zk_query::request::INDEXED_METHOD`.
+  A sorted range (`presence: false`) that fixes the object or bounds it by an
+  interval returns `Rejection::IndexedRangeObjectKeys` before compilation,
+  because its circuit can be too large to prove reliably. Ranges over a
+  predicate alone and presence openings are available. A filter outside the
+  range repeats the key check for each row, so keep `rows_per_table` small.
+  Use `Circuit::prepare` otherwise.
   Opened scans admit one credential per issuer and map a repeated issuer to
   `Rejection::InvalidProof`. Even in hidden mode an accepted opened proof shows
   that the credentials have different issuers and that no scan selected more than
@@ -601,6 +607,12 @@ between it and native builds. Build the bindings from source.
 - JSON binary members use multibase `u`. Encode the bytes from `pinIssuers` for
   `trustList.content`. Pass the raw bytes to `readPinned` and `restorePinned`.
   Native issuers encode keys, credentials and registrations with `wire::encode_*`.
+- To sign data in JavaScript, call `issueCredentials(schema, method, seed, documents)` with a
+  tag such as `LICENCE3`, a random 32-byte seed and N-Triples documents of one issuer in the
+  [signed-table profile](../merkle-credentials/SKILL.md#signed-tables). Each document needs one
+  root with the types `cred:VerifiableCredential` and `DrivingLicence`. Parse the result for
+  `issuers` and `credentials`. Every call starts a new registry, so sign all documents of a
+  registry together. `minRegistry` counts them.
 - `Refused` is the holder's only error for a request. Keep verifier diagnostics local.
 
 ### General exact queries

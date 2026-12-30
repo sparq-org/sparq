@@ -72,7 +72,8 @@ use sparq_policy::{default_policy_limits_for, parse_policy_metered};
 
 fn main() -> Result<(), String> {
     let graph = Graph::load_str(
-        "<urn:p> <http://www.w3.org/ns/odrl/2/permission> <urn:r> .",
+        "@prefix odrl: <http://www.w3.org/ns/odrl/2/> .
+         <urn:p> odrl:permission [ odrl:action odrl:read ] .",
         "turtle",
     )?;
     let limits = default_policy_limits_for(&graph, None);
