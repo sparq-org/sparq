@@ -124,7 +124,8 @@ impl<'a> PartialKeys<'a> {
         lookup.as_ref()
     }
 
-    /// Whether a row is compatible with `row` and binds one of its variables.
+    /// Whether a row is compatible with `row` and binds one of its variables. Also true once
+    /// the query must stop.
     pub(super) fn excludes(&mut self, row: &Row) -> bool {
         if let Some(lookup) = self.lookup(row) {
             return lookup
@@ -134,7 +135,7 @@ impl<'a> PartialKeys<'a> {
         }
         #[cfg(test)]
         count(1, 0);
-        self.rows.iter().any(|other| {
+        let excludes = |other: &Row| {
             let mut overlap = false;
             for &(c, d) in &self.shared {
                 let (a, b) = (other[c], row[d]);
@@ -146,7 +147,9 @@ impl<'a> PartialKeys<'a> {
                 }
             }
             overlap
-        })
+        };
+        let mut parts = self.rows.chunks(1024);
+        parts.any(|part| budget::stop_after(part.len()) || part.iter().any(excludes))
     }
 }
 

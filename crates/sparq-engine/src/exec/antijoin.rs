@@ -610,7 +610,9 @@ pub(super) fn antijoin_row_matches(
 ) -> Result<bool, String> {
     // Wide merged rows spill to the heap. Refill one buffer per probe.
     let mut combined = Row::from_elem(NO_ID, out_src.len());
+    let cost = budget::rows_for_expressions(checks);
     for &bi in cands {
+        budget::check_rows(cost)?;
         let rrow = &b.rows[bi];
         if !compatible(lrow, rrow, shared) {
             continue;
@@ -894,31 +896,31 @@ pub(super) fn minus_bindings(mut left: Bindings, right: Bindings) -> Bindings {
     if !any_unbound(&left.rows, &lcols) && !any_unbound(&right.rows, &rcols) {
         let mut table: FxHashMap<Key, ()> = FxHashMap::default();
         for row in &right.rows {
+            if budget::stop_after(1) {
+                break;
+            }
             table.insert(rcols.iter().map(|&c| row[c]).collect(), ());
         }
-        left.retain_rows(|row| !table.contains_key(&lcols.iter().map(|&c| row[c]).collect::<Key>()));
+        left.retain_rows(|row| !budget::stop_after(1) && !table.contains_key(&lcols.iter().map(|&c| row[c]).collect::<Key>()));
         return left;
     }
 
     // General path: per-row compatibility with a bound-domain-overlap check.
     let pairs = shared.iter().map(|&(lc, rc)| (rc, lc)).collect();
     let mut keys = partial_keys::PartialKeys::new(&right.rows, pairs);
-    let (mut seen, mut stopped) = (0usize, false);
-    left.retain_rows(|row| {
-        if seen % 64 == 0 {
-            stopped = stopped || budget::exhausted(0);
-        }
-        seen += 1;
-        stopped || !keys.excludes(row)
-    });
+    // A left row that is dropped because the query must stop is not missed: the caller's next
+    // budget check fails.
+    left.retain_rows(|row| !budget::stop_after(1) && !keys.excludes(row));
     left
 }
 
-pub(super) fn values_bindings(graph: &Graph, local: &mut LocalVocab, variables: &[Variable], bindings: &[Vec<Option<GroundTerm>>]) -> Bindings {
+pub(super) fn values_bindings(graph: &Graph, local: &mut LocalVocab, variables: &[Variable], bindings: &[Vec<Option<GroundTerm>>]) -> Result<Bindings, String> {
     let rows = bindings
         .iter()
         .map(|row| {
-            row.iter()
+            budget::check_row()?;
+            Ok(row
+                .iter()
                 .map(|cell| match cell {
                     None => NO_ID,
                     Some(gt) => {
@@ -929,20 +931,37 @@ pub(super) fn values_bindings(graph: &Graph, local: &mut LocalVocab, variables: 
                         graph.id_of(&t).unwrap_or_else(|| local.intern(t))
                     }
                 })
-                .collect()
+                .collect())
         })
-        .collect();
-    Bindings::unsorted(variables.to_vec(), rows)
+        .collect::<Result<_, String>>()?;
+    Ok(Bindings::unsorted(variables.to_vec(), rows))
+}
+
+/// Resolves a computed value like [`value_to_id_readonly`] and counts a term that has to be
+/// kept until it is interned.
+#[cfg(feature = "parallel")]
+pub(super) fn resolve_held(graph: &Graph, local: &LocalVocab, v: &Value) -> Result<Result<Id, Term>, String> {
+    hold_new(local, value_to_id_readonly(graph, local, v))
+}
+
+#[cfg(feature = "parallel")]
+#[inline(always)]
+fn hold_new(local: &LocalVocab, resolved: Result<Id, Term>) -> Result<Result<Id, Term>, String> {
+    if let Err(term) = &resolved {
+        local.strings.hold(term)?;
+    }
+    Ok(resolved)
 }
 
 pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bindings, var: &Variable, expr: &Expression) -> Result<Bindings, String> {
     // Pre-resolve Variable → column index once before the row loop. sq-7d3dj.4.
+    let cost = budget::rows_for_expressions([expr]);
     let tree = compile_expr(expr, &b, local);
     #[cfg(feature = "scalar-program")]
     let compiled = &scalar_program::compile(graph, &tree, b.rows.len());
     #[cfg(not(feature = "scalar-program"))]
     let compiled = &tree;
-    let resolve = |row: &Row| -> Result<_, String> {
+    let resolve = |local: &LocalVocab, row: &Row| -> Result<_, String> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(id) = borrowed::resolve(graph, local, row, &tree) {
             return Ok(id);
@@ -950,50 +969,61 @@ pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bind
         let v = eval_scalar(graph, local, &b, row, compiled)?;
         Ok(value_to_id_readonly(graph, local, &v))
     };
-    // BIND was fully serial because each row's computed value was interned immediately. Split it
-    // (T1.0b): a PARALLEL pass evaluates the expression (read-only) and resolves the value to an
-    // id read-only (inline / graph-dict / already-local); only genuinely new terms fall through to
-    // the serial intern below, applied in row order → ids byte-identical to the serial path.
+    budget::check(0)?;
+    let mut col: Vec<Id> = Vec::with_capacity(b.rows.len());
+    #[cfg(feature = "parallel")]
+    let parallel = b.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active();
+    #[cfg(not(feature = "parallel"))]
+    let parallel = false;
+    // Interning needs the vocabulary alone, so a PARALLEL pass (T1.0b) evaluates the expression
+    // (read-only) and resolves the value to an id read-only (inline / graph-dict / already-local);
+    // only genuinely new terms fall through to the serial intern, applied in row order → ids
+    // byte-identical to the serial path.
     // (Safe to parallelise: rows reference only ids created by EARLIER operators, never ids
     // created within this BIND loop.)
     #[cfg(feature = "parallel")]
-    let resolved: Vec<Result<Id, Term>> = if b.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
+    if parallel {
         use rayon::prelude::*;
-        let state = WorkerState::capture();
-        let resolved = b
-            .rows
-            .par_iter()
-            .enumerate()
-            .map_init(|| state.enter(), |_, (i, row)| {
-                let _row = RowIndex::enter(i);
-                resolve(row)
-            })
-            .collect::<Result<Vec<_>, String>>();
-        state.finish(resolved)?
-    } else {
-        let mut out = Vec::with_capacity(b.rows.len());
-        for (i, row) in b.rows.iter().enumerate() {
-            let _row = RowIndex::enter(i);
-            out.push(resolve(row)?);
+        // Batches keep few values waiting to be interned, and the bound on computed strings
+        // applies between them. They have equal sizes: a few rows left over would not go to
+        // the workers.
+        let batch_rows = b.rows.len().div_ceil(b.rows.len().div_ceil(PAR_THRESHOLD));
+        for (batch, rows) in b.rows.chunks(batch_rows).enumerate() {
+            let lv: &LocalVocab = local;
+            let held = lv.strings.mark();
+            let state = WorkerState::capture();
+            let resolved = rows
+                .par_iter()
+                .enumerate()
+                .map_init(|| state.enter(), |_, (i, row)| {
+                    budget::check_rows(cost)?;
+                    let _row = RowIndex::enter(batch * batch_rows + i);
+                    hold_new(lv, resolve(lv, row)?)
+                })
+                .collect::<Result<Vec<_>, String>>();
+            let resolved = state.finish(resolved)?;
+            // Interning moves the held terms into the vocabulary, which counts them itself.
+            local.strings.reset(held);
+            for r in resolved {
+                col.push(match r {
+                    Ok(id) => id,
+                    Err(term) => {
+                        budget::check_row()?;
+                        local.intern(term)
+                    }
+                });
+            }
+            local.strings.check_held()?;
         }
-        out
-    };
-    #[cfg(not(feature = "parallel"))]
-    let resolved: Vec<Result<Id, Term>> = {
-        let mut out = Vec::with_capacity(b.rows.len());
+    }
+    if !parallel {
         for (i, row) in b.rows.iter().enumerate() {
+            budget::check_rows(cost)?;
             let _row = RowIndex::enter(i);
-            out.push(resolve(row)?);
+            col.push(resolve(local, row)?.unwrap_or_else(|term| local.intern(term)));
+            local.strings.check_held()?;
         }
-        out
-    };
-    let col: Vec<Id> = resolved
-        .into_iter()
-        .map(|r| match r {
-            Ok(id) => id,
-            Err(term) => local.intern(term),
-        })
-        .collect();
+    }
     b.vars.push(var.clone());
     for (row, id) in b.rows.iter_mut().zip(col) {
         row.push(id);

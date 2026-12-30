@@ -38,7 +38,7 @@ fn scalar_oracle<'g>(
     aggregates: &[(Variable, AggregateExpression)],
 ) -> (Vec<Row>, LocalVocab<'g>) {
     let key_cols: Vec<Option<usize>> = group_vars.iter().map(|v| b.col(v)).collect();
-    let (mut order, mut members) = build_groups(b, &key_cols);
+    let (mut order, mut members) = build_groups(b, &key_cols).unwrap();
     if group_vars.is_empty() && order.is_empty() {
         order.push(Key::new());
         members.push(Vec::new());
@@ -121,7 +121,7 @@ fn t5_whole_dataset_agg_byte_identical_to_scalar() {
 
     // The key-cols list is empty (whole-dataset = no GROUP BY).
     let key_cols: Vec<Option<usize>> = vec![];
-    let (order, members) = build_groups(&b, &key_cols);
+    let (order, members) = build_groups(&b, &key_cols).unwrap();
 
     let mk_agg = |name: AggregateFunction| -> Vec<(Variable, AggregateExpression)> {
         vec![(
@@ -253,7 +253,7 @@ fn t5c_avg_byte_identical_to_scalar() {
     let rows: Vec<Row> = score.iter().map(|&s| Row::from_slice(&[s])).collect();
     let b = Bindings::unsorted(vec![score_var.clone()], rows);
     let key_cols: Vec<Option<usize>> = vec![];
-    let (order, members) = build_groups(&b, &key_cols);
+    let (order, members) = build_groups(&b, &key_cols).unwrap();
 
     let aggregates = vec![(
         var("avg"),
@@ -399,7 +399,7 @@ fn t7_non_inline_column_declines() {
     )];
     // Verify columnar_aggregate declines for the mixed (non-inline) column.
     let key_cols: Vec<Option<usize>> = vec![];
-    let (order, members) = build_groups(&b, &key_cols);
+    let (order, members) = build_groups(&b, &key_cols).unwrap();
     let mut local = LocalVocab::default();
     let out_vars = vec![var("s")];
     let result = columnar_aggregate(
@@ -425,7 +425,7 @@ fn t8_distinct_aggregate_declines() {
         },
     )];
     let key_cols: Vec<Option<usize>> = vec![];
-    let (order, members) = build_groups(&b, &key_cols);
+    let (order, members) = build_groups(&b, &key_cols).unwrap();
     let mut local = LocalVocab::default();
     let out_vars = vec![var("c")];
     let result = columnar_aggregate(
