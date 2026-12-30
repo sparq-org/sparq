@@ -17,6 +17,8 @@ pub const Q1: &str =
     include_str!("../../../../zk/sparql-evaluator/fixtures/paper/q1-ask-payment-returned.rq");
 pub const POSITIVE: &str = "PREFIX bank: <https://bank.example/vocab#> ASK { ?p bank:amount ?amount FILTER(?amount > 1300) }";
 pub const AMOUNTS: &str = "SELECT ?amount WHERE { ?p <https://bank.example/vocab#amount> ?amount }";
+/// Two scans over predicates alone. The record has no refund, so this is false.
+pub const REFUND: &str = "PREFIX bank: <https://bank.example/vocab#> ASK { ?p bank:amount ?amount ; bank:refund ?refund }";
 pub const BYTES: EcdsaBounds = EcdsaBounds {
     document_bytes: 800,
     config_bytes: 416,
@@ -224,7 +226,7 @@ pub fn indexed_profile(q: &str) -> OpeningProfile {
 
 pub fn compiler(root: &Path, crs: &Path) -> Compiler {
     let mut allowed = BucketPolicy::default();
-    for q in [Q1, POSITIVE, AMOUNTS] {
+    for q in [Q1, POSITIVE, AMOUNTS, REFUND] {
         let plan = sparq_zk_query::lower::lower(q, BOUNDS).unwrap();
         allowed.allow_plan(&plan);
         allowed.allow_plan(&plan.clone().with_opening_profile(indexed_profile(q)));
