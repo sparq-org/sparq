@@ -52,6 +52,8 @@ pub(crate) fn check_bytes<let L: u32>(bytes: BoundedVec<u8, L>) {
         partial += here * value;
         padding += after * value;
         after += here;
+        // As a sum of flags, it would make each product as wide as the chunks.
+        std::as_witness(after);
     }
     // Unused full chunks are nonnegative and their sum cannot wrap the field.
     padding.assert_max_bit_size::<0>();

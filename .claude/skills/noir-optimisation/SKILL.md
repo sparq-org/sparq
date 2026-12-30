@@ -677,6 +677,22 @@ fn widen(x: u64, y: u64, use_x: bool) -> u64 { convert(if use_x { x } else { y }
 Test such a function with a program that has private inputs. `nargo test` folds
 constants, so it does not show this fault.
 
+### A running sum that is multiplied in every step
+A sum of witnesses costs nothing until it is multiplied. The compiler then
+multiplies it out, one product per term, so a loop over `n` steps gives about
+`n * n / 2` products. Small capacities hide this. At several thousand bytes it
+costs many gates, and `nargo compile` spends most of its time on them.
+
+Give the sum its own witness in every step:
+
+```noir
+padding += after * value;
+after += here;
+std::as_witness(after);
+```
+
+Measure such loops at the largest capacity a program can have, not only at 64.
+
 ### Public-input layout drift
 
 `main`'s public-input layout is a contract; changing the order
