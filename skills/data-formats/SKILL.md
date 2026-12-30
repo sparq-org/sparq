@@ -57,7 +57,8 @@ use `temporal::ExactTimeline`, `ExactTemporal`, or `Graph::exact_temporal_value(
 These borrow the original fraction and compare integer seconds plus lexical digits,
 without allocation; work is linear in literal length. `ExactTimeline::whole_micros()`
 gives an integer that never contradicts `compare_total`, for abbreviated sort keys; values
-in the same microsecond still need the full comparison. Legacy `Timeline`/`Temporal`
+in the same microsecond still need the full comparison. `ExactTimeline::fraction()` is the
+borrowed digits, whose length bounds the cost of a comparison. Legacy `Timeline`/`Temporal`
 and `Graph::temporal_value` contain approximate floating values; vector/cache consumers
 retain them, but query equality/order must use the exact keys. `year_within_capacity`
 checks an explicit year range separately from ordinary datatype validity.
@@ -278,11 +279,12 @@ use sparq_core::Graph;
 //   namespace or value used many times) or that nests triple terms more than 128 or elements
 //   more than 2,048 deep, or has more than 1,000 attributes on an element or 1,000 namespace
 //   declarations in scope, is refused with an `Err`. Namespace entities such as `&owl;` are unaffected.
-//   Turtle, TriG, N-Triples and N-Quads loaders have no such limit, since bulk loads trust their
-//   input. For an untrusted document call `sparq_core::untrusted::check_untrusted(bytes, format,
-//   base)` first (feature `untrusted-rdf`, implied by `rdfxml`). Code that calls `oxttl` or
-//   `oxrdfxml` itself has the same checks in `sparq_jsonld::rdf_text` and
-//   `sparq_core::untrusted::rdfxml`.
+//   Turtle and TriG that a loader holds whole are refused in the same way when names of more than
+//   256 bytes, or triples with many reifiers or annotations, repeat too much text. `load_reader`
+//   and the disk builders have no such limit, since bulk loads trust their input. For documents
+//   that other people send to a server, call `sparq_core::untrusted::check_untrusted(bytes,
+//   format, base)` first (feature `untrusted-rdf`, implied by `rdfxml`). Code that calls `oxttl` or `oxrdfxml` itself has the same checks in
+//   `sparq_jsonld::rdf_text` and `sparq_core::untrusted::rdfxml`.
 let ttl = r#"@prefix ex: <http://ex/> .
 ex:alice ex:knows ex:bob ."#;
 let g = Graph::load_str(ttl, "turtle").expect("parse");
