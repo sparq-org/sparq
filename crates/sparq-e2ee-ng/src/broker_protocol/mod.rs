@@ -9,7 +9,8 @@
 //! * [`BrokerClient`] — negotiates, numbers requests, and checks every answer of
 //!   the untrusted broker against the request it belongs to;
 //! * [`BrokerTransport`], [`StreamTransport`], [`FrameBuffer`] — one framed
-//!   connection, over any byte stream or an in-memory broker.
+//!   connection, over any byte stream or an in-memory broker;
+//! * [`Bundle`], [`Retirement`] — what a relay keeps on a server that only stores files.
 //!
 //! ## What the broker learns
 //!
@@ -42,6 +43,7 @@
 mod auth;
 mod client;
 mod message;
+mod stored;
 mod transport;
 mod wire;
 
@@ -51,4 +53,5 @@ pub use message::{
     peek_asks_for_blocks, peek_request_id, Cursor, ErrorCode, HelloAck, OpaqueBlock, Request,
     Response, WireLimits, HEADER_MODE_OPAQUE, MAX_HANDSHAKE_BYTES, PROTOCOL_V0,
 };
+pub use stored::{Bundle, Retirement};
 pub use transport::{BrokerTransport, FrameBuffer, StreamTransport};

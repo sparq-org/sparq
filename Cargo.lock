@@ -6082,18 +6082,28 @@ dependencies = [
 name = "sparq-e2ee-sync"
 version = "0.1.10"
 dependencies = [
+ "axum",
+ "base64 0.22.1",
  "fs4",
+ "futures-util",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
  "oxrdf 0.3.3",
+ "p256",
  "rand_core 0.6.4",
+ "reqwest 0.12.28",
  "serde_json",
+ "sha2 0.10.9",
+ "solid-oidc-verifier",
  "sparq-core",
  "sparq-crdt",
  "sparq-e2ee-ng",
  "sparq-e2ee-ng-broker",
  "sparq-engine",
+ "sparq-lws-core",
  "tempfile",
+ "tokio",
+ "tokio-tungstenite",
  "zeroize",
 ]
 

@@ -9,6 +9,7 @@ mod error;
 mod held;
 mod invite;
 mod prune;
+mod pod;
 mod record;
 mod store;
 mod sync;
@@ -20,6 +21,7 @@ pub use client::{Answer, Branch, Client, Gaps, Settings};
 pub use connection::{AsyncTransport, Connection, ConnectionLimits};
 pub use error::Error;
 pub use invite::{BranchKeys, Invitation};
+pub use pod::{notification_socket, Pod, PodRelay, PodRequest, PodResponse};
 #[cfg(not(target_family = "wasm"))]
 pub use store::FileStore;
 pub use store::{MemoryStore, Store};

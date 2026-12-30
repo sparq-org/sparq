@@ -1,7 +1,7 @@
 # sparq-e2ee-sync
 
 The client of the E2EE-NG profile: it keeps a replica of one encrypted RDF branch, syncs it
-through an untrusted broker, and answers SPARQL queries locally. Internal to the sparq
+through an untrusted broker or a Solid pod, and answers SPARQL queries locally. Internal to the sparq
 workspace and opt-in (`publish = false`, not a default member, and no other crate depends on
 it).
 
@@ -109,8 +109,8 @@ assert!(answer.gaps.is_empty());            // nothing is known to be missing
 
 ## 📚 Learn more
 
-[`skills/e2ee-ng/SKILL.md`](../../skills/e2ee-ng/SKILL.md) for use, and the
-[design](../../research/e2ee-nextgraph-variant-gpt56-2026-07.md) (§6, §8.5).
+[`skills/e2ee-ng/SKILL.md`](../../skills/e2ee-ng/SKILL.md) for use,
+[a Solid pod in the place of the broker](../../skills/e2ee-ng/references/pod-relay.md), and the [design](../../research/e2ee-nextgraph-variant-gpt56-2026-07.md) (§6, §8.5).
 
 ## License
 
