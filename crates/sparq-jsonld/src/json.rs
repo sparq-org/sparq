@@ -46,7 +46,7 @@ impl Json {
             (Json::Obj(a), Json::Obj(b)) => {
                 let sorted = |members: &[(String, Json)]| {
                     let mut order: Vec<usize> = (0..members.len()).collect();
-                    order.sort_by(|&i, &j| members[i].0.cmp(&members[j].0));
+                    crate::sort::sort_by(&mut order, |&i, &j| members[i].0.cmp(&members[j].0));
                     order
                 };
                 a.len() == b.len()

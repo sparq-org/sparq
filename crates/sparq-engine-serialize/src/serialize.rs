@@ -50,6 +50,7 @@
 use oxrdf::{BlankNode, NamedOrBlankNode, Term, Triple};
 use sparq_core::Graph;
 use sparq_jsonld::json::write_string as json_str;
+use sparq_jsonld::sort::sort_by;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -68,7 +69,8 @@ pub type Prefixes = BTreeMap<String, String>;
 /// convenience wrappers use these). Covers the namespaces that dominate real data
 /// so the common case compacts without the caller declaring anything.
 pub fn default_prefixes() -> Prefixes {
-    [
+    let mut prefixes = Prefixes::new();
+    for (prefix, namespace) in [
         ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
         ("rdfs", "http://www.w3.org/2000/01/rdf-schema#"),
         ("xsd", "http://www.w3.org/2001/XMLSchema#"),
@@ -78,10 +80,10 @@ pub fn default_prefixes() -> Prefixes {
         ("dc", "http://purl.org/dc/terms/"),
         ("skos", "http://www.w3.org/2004/02/skos/core#"),
         ("sh", "http://www.w3.org/ns/shacl#"),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect()
+    ] {
+        prefixes.insert(prefix.to_string(), namespace.to_string());
+    }
+    prefixes
 }
 
 /// (sq-l5kr) Builds a [`Prefixes`] map from a caller-supplied list of
@@ -106,10 +108,11 @@ where
     P: Into<String>,
     N: Into<String>,
 {
-    pairs
-        .into_iter()
-        .map(|(p, n)| (p.into(), n.into()))
-        .collect()
+    let mut prefixes = Prefixes::new();
+    for (prefix, namespace) in pairs {
+        prefixes.insert(prefix.into(), namespace.into());
+    }
+    prefixes
 }
 
 // ---------------------------------------------------------------------------
@@ -245,7 +248,7 @@ impl<'a> PrefixTable<'a> {
     fn new(prefixes: &'a Prefixes) -> Self {
         let mut entries: Vec<(&str, &str)> =
             prefixes.iter().map(|(p, n)| (p.as_str(), n.as_str())).collect();
-        entries.sort_by_key(|e| std::cmp::Reverse(e.1.len()));
+        sort_by(&mut entries, |a, b| b.1.len().cmp(&a.1.len()));
         PrefixTable { entries }
     }
 
@@ -302,7 +305,7 @@ impl<'a> PrefixTable<'a> {
             .filter(|(_, u)| **u)
             .map(|(e, _)| *e)
             .collect();
-        labels.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        sort_by(&mut labels, |a, b| a.0.cmp(b.0));
         labels
     }
 
@@ -1096,7 +1099,7 @@ fn turtle_row_order(rows: Vec<[sparq_core::dict::Id; 3]>) -> Vec<[sparq_core::di
         return rows;
     }
     let mut idx: Vec<usize> = (0..rows.len()).collect();
-    idx.sort_by_key(|&i| keys[i]); // stable: objects keep input order
+    sort_by(&mut idx, |&a, &b| keys[a].cmp(&keys[b])); // stable: objects keep input order
     idx.into_iter().map(|i| rows[i]).collect()
 }
 

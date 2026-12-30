@@ -782,7 +782,7 @@ fn compact_element(
 
     let mut entries: Vec<(&str, &Json)> = members.iter().map(|(k, v)| (k.as_str(), v)).collect();
     if env.options.ordered {
-        entries.sort_by(|a, b| a.0.cmp(b.0));
+        crate::sort::sort_by(&mut entries, |a, b| a.0.cmp(b.0));
     }
 
     for (key, expanded_value) in entries {

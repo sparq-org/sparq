@@ -45,6 +45,7 @@ use crate::json::Json;
 use crate::loader::DocumentLoader;
 use crate::node_map::{try_generate_node_map, BlankNodeIssuer};
 use crate::options::{JsonLdOptions, ProcessingMode};
+use crate::sort::sort_by;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -802,7 +803,12 @@ fn references<'a>(value: &'a Json, found: &mut impl FnMut(&'a str)) {
 
 /// [`GraphMaps`] over `graphs`, adding `@merged` unless `frame_default`.
 fn finish_graph_maps(graphs: BTreeMap<String, Subjects>, frame_default: bool) -> GraphMaps {
-    let mut graphs: BTreeMap<String, Rc<Subjects>> = graphs.into_iter().map(|(name, nodes)| (name, Rc::new(nodes))).collect();
+    // Not collected: that compiles another sort.
+    let mut shared = BTreeMap::new();
+    for (name, nodes) in graphs {
+        shared.insert(name, Rc::new(nodes));
+    }
+    let mut graphs = shared;
     if !frame_default {
         // With only the default graph, merging changes nothing: share it.
         let merged = match graphs.len() {
@@ -1007,7 +1013,7 @@ fn match_frame(
         };
         st.emit(8 * subject_members.len())?;
         let mut props: Vec<&(String, Json)> = subject_members.iter().collect();
-        props.sort_by(|a, b| a.0.cmp(&b.0));
+        sort_by(&mut props, |a, b| a.0.cmp(&b.0));
         for (prop, objects) in props {
             if prop == "@id" {
                 continue;
@@ -1102,7 +1108,7 @@ fn match_frame(
         };
         st.emit(8 * frame_members.len())?;
         let mut fprops: Vec<&(String, Json)> = frame_members.iter().collect();
-        fprops.sort_by(|a, b| a.0.cmp(&b.0));
+        sort_by(&mut fprops, |a, b| a.0.cmp(&b.0));
         for (prop, pvalue) in fprops {
             let empty = Json::obj();
             let next = first_of(pvalue).unwrap_or(&empty);
@@ -1126,7 +1132,7 @@ fn match_frame(
         if let Some(Json::Obj(rev)) = frame_obj.get("@reverse") {
             st.emit(8 * rev.len())?;
             let mut rprops: Vec<&(String, Json)> = rev.iter().collect();
-            rprops.sort_by(|a, b| a.0.cmp(&b.0));
+            sort_by(&mut rprops, |a, b| a.0.cmp(&b.0));
             for (reverse_prop, subframe) in rprops {
                 let referrers = st.referrers(maps, reverse_prop, &id)?;
                 for sid in referrers {
@@ -1308,7 +1314,7 @@ fn filter_subjects(
     flags: &Flags,
 ) -> Result<Vec<String>, JsonLdError> {
     let mut sorted: Vec<&String> = subjects.iter().collect();
-    sorted.sort();
+    sort_by(&mut sorted, |a, b| a.cmp(b));
     let Some(graph_subjects) = maps.graphs.get(&st.graph) else {
         return Ok(Vec::new());
     };
