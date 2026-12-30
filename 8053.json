@@ -5,7 +5,7 @@
  "message": "Preparing a version compares the section of the last version with the\ntagged one and moves entries that landed there after the tag to the\nversion being prepared. Corrected entries stay where they are.\n",
  "thread": "",
  "joined": "2026-12-30T17:32:31.944281+00:00",
- "hold_from": "2026-12-30T17:32:31.944281+00:00",
+ "hold_from": "2026-12-30T18:56:12.625727+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
