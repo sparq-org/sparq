@@ -1,15 +1,14 @@
 {
  "pr": 8025,
- "sha": "13d3ab902458c83a8c9363d235f613cfab77eeca",
+ "sha": "22d09d78927e1f72ada4266d5d8d948cb00a5ec6",
  "title": "test(bench): round 2 of the ontology comparison, with eight ontologies and exact scoring",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
  "joined": "2026-12-30T03:38:08.734282+00:00",
- "hold_from": "2026-12-30T18:56:12.625727+00:00",
+ "hold_from": "2026-12-30T23:09:34.689900+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7958, which is before it: both change crates/sparq-kb/",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
