@@ -1,0 +1,14 @@
+{
+ "pr": 8044,
+ "sha": "5a5d4299cf04d130c99afebdf7dfed1920e6b071",
+ "title": "perf(engine): look up compatible rows with unbound cells",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
+ "joined": "2026-12-30T10:35:57.280186+00:00",
+ "hold_from": "2026-12-30T10:35:57.280186+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
