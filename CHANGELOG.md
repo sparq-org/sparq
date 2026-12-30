@@ -388,6 +388,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer waits for the answer of an execution that started before the write; it executes the query
   itself. When an execution is given up, one waiting request takes over instead of all of them.
 
+- **sparq-serve:** `Writer::restore` moves the epoch of every graph on. Before, answers that the
+  optional `result-cache` feature had stored under the epochs of single graphs still counted as
+  fresh after the whole store was replaced.
+
 ### Merged changes
 
 - **BREAKING** feat(jsonld): read JSON\-LD in the Solid server and credential code with sparq\-jsonld \(\#7889\) (#7889)
