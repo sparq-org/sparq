@@ -60,6 +60,8 @@ hex = "0.4"
 # through the two dalek crates above.
 curve25519-dalek = { version = "4", default-features = false }
 proptest = "1"
+# The conformance fixtures are JSON.
+serde_json = "1"
 # The durable CRDT replica in the `crdt` tests lives in a directory.
 tempfile = "3"
 

@@ -118,7 +118,7 @@ names = ["@aztec/bb.js", "@noir-lang/*"]
 reason = "the Noir toolchain, which moves by hand as a whole"
 
 [[always]]
-names = ["geo", "i_overlay", "proj4rs"]
+names = ["geo", "proj4rs"]
 reason = "an earlier update changed GeoSPARQL answers"
 
 # ---- Only a breaking version of these: a new major, or a new minor of 0.x ----

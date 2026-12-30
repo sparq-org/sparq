@@ -1,0 +1,825 @@
+{
+  "id": "replay/commit-records",
+  "requirements": ["BR-5", "BR-6", "CORE-1"],
+  "why": "Alice signed each of these records as it is, and each adds one quad. A record that breaks a rule of Annex A for commits, for encoding or for its size is invalid. What is under a negative key is ignored if it keeps to the rules, and the signature does not cover it. 1024 parents are the most that a commit may have. These do not exist, so that commit waits for them, and the one with 1025 is invalid without them.",
+  "epochs": {"e0": {"epoch": 0, "publishers": ["alice", "bob"]}},
+  "replicas": {"R": {"access": ["e0"]}},
+  "commits": {
+    "a1": {
+      "by": "alice",
+      "in": "e0",
+      "parents": [],
+      "clock": 1,
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "1",
+          "basis": {"clock": {}, "cloud": []},
+          "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+          "removes": []
+        }
+      ]
+    },
+    "b1": {
+      "by": "bob",
+      "in": "e0",
+      "parents": [],
+      "clock": 1,
+      "deltas": [
+        {
+          "origin": "Yg",
+          "sequence": "1",
+          "basis": {"clock": {}, "cloud": []},
+          "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["Yg", "1"]}],
+          "removes": []
+        }
+      ]
+    },
+    "another version": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "fields": {"1": 1},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "2",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c2> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}],
+          "removes": []
+        }
+      ]
+    },
+    "another repository": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "fields": {"2": {"octets": 32}},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "3",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c3> <http://e/p> \"1\" .", "dot": ["YQ", "3"]}],
+          "removes": []
+        }
+      ]
+    },
+    "another branch": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "fields": {"3": {"octets": 32}},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "4",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c4> <http://e/p> \"1\" .", "dot": ["YQ", "4"]}],
+          "removes": []
+        }
+      ]
+    },
+    "another epoch": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "fields": {"4": 1},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "5",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c5> <http://e/p> \"1\" .", "dot": ["YQ", "5"]}],
+          "removes": []
+        }
+      ]
+    },
+    "parents in another order": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "fields": {"5": {"identifiersOf": ["a1", "b1"], "order": "descending"}},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "6",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c6> <http://e/p> \"1\" .", "dot": ["YQ", "6"]}],
+          "removes": []
+        }
+      ]
+    },
+    "a parent twice": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "fields": {"5": {"identifiersOf": ["a1", "b1"], "order": "the first one twice"}},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "7",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c7> <http://e/p> \"1\" .", "dot": ["YQ", "7"]}],
+          "removes": []
+        }
+      ]
+    },
+    "1025 parents": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "fields": {"5": {"made-up identifiers": 1025}},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "8",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c8> <http://e/p> \"1\" .", "dot": ["YQ", "8"]}],
+          "removes": []
+        }
+      ]
+    },
+    "a short author": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "fields": {"6": {"octets": 31}},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "9",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c9> <http://e/p> \"1\" .", "dot": ["YQ", "9"]}],
+          "removes": []
+        }
+      ]
+    },
+    "no clock": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "fields": {"7": null},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "10",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c10> <http://e/p> \"1\" .", "dot": ["YQ", "10"]}],
+          "removes": []
+        }
+      ]
+    },
+    "a text as its clock": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "fields": {"7": "2"},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "11",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c11> <http://e/p> \"1\" .", "dot": ["YQ", "11"]}],
+          "removes": []
+        }
+      ]
+    },
+    "clock 0": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "fields": {"7": 0},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "12",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c12> <http://e/p> \"1\" .", "dot": ["YQ", "12"]}],
+          "removes": []
+        }
+      ]
+    },
+    "a short snapshot digest": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "fields": {"10": {"octets": 31}},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "13",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c13> <http://e/p> \"1\" .", "dot": ["YQ", "13"]}],
+          "removes": []
+        }
+      ]
+    },
+    "no signature": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "changedAfterwards": {"11": null},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "14",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c14> <http://e/p> \"1\" .", "dot": ["YQ", "14"]}],
+          "removes": []
+        }
+      ]
+    },
+    "another version, changed after it was signed": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "changedAfterwards": {"1": 1},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "15",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c15> <http://e/p> \"1\" .", "dot": ["YQ", "15"]}],
+          "removes": []
+        }
+      ]
+    },
+    "an empty string as its version, changed after it was signed": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "changedAfterwards": {"1": {"octets": 0}},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "16",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c16> <http://e/p> \"1\" .", "dot": ["YQ", "16"]}],
+          "removes": []
+        }
+      ]
+    },
+    "parents in another order, changed after it was signed": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "changedAfterwards": {"5": {"identifiersOf": ["a1", "b1"], "order": "descending"}},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "17",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c17> <http://e/p> \"1\" .", "dot": ["YQ", "17"]}],
+          "removes": []
+        }
+      ]
+    },
+    "changed after it was signed": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "changedAfterwards": {"7": 3},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "18",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c18> <http://e/p> \"1\" .", "dot": ["YQ", "18"]}],
+          "removes": []
+        }
+      ]
+    },
+    "a transition without a record": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "kind": "urn:jeswr:w3id:e2ee-ng:draft:2026-07#epoch-transition-v0"
+    },
+    "an integer in 2 octets": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "encoding": "an integer in 2 octets",
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "20",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c20> <http://e/p> \"1\" .", "dot": ["YQ", "20"]}],
+          "removes": []
+        }
+      ]
+    },
+    "an integer in 3 octets": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "encoding": "an integer in 3 octets",
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "21",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c21> <http://e/p> \"1\" .", "dot": ["YQ", "21"]}],
+          "removes": []
+        }
+      ]
+    },
+    "an integer in 5 octets": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "encoding": "an integer in 5 octets",
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "22",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c22> <http://e/p> \"1\" .", "dot": ["YQ", "22"]}],
+          "removes": []
+        }
+      ]
+    },
+    "an integer in 9 octets": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "encoding": "an integer in 9 octets",
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "23",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c23> <http://e/p> \"1\" .", "dot": ["YQ", "23"]}],
+          "removes": []
+        }
+      ]
+    },
+    "keys out of order": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "encoding": "keys out of order",
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "24",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c24> <http://e/p> \"1\" .", "dot": ["YQ", "24"]}],
+          "removes": []
+        }
+      ]
+    },
+    "a key twice": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "encoding": "a key twice",
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "25",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c25> <http://e/p> \"1\" .", "dot": ["YQ", "25"]}],
+          "removes": []
+        }
+      ]
+    },
+    "an unknown key": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "encoding": "an unknown key",
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "26",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c26> <http://e/p> \"1\" .", "dot": ["YQ", "26"]}],
+          "removes": []
+        }
+      ]
+    },
+    "an indefinite length": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "encoding": "an indefinite length",
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "27",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c27> <http://e/p> \"1\" .", "dot": ["YQ", "27"]}],
+          "removes": []
+        }
+      ]
+    },
+    "a trailing octet": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "encoding": "a trailing octet",
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "28",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c28> <http://e/p> \"1\" .", "dot": ["YQ", "28"]}],
+          "removes": []
+        }
+      ]
+    },
+    "the last octet is missing": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "encoding": "the last octet is missing",
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "29",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c29> <http://e/p> \"1\" .", "dot": ["YQ", "29"]}],
+          "removes": []
+        }
+      ]
+    },
+    "ignored: a text as a key": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "ignored": "a text as a key",
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "30",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c30> <http://e/p> \"1\" .", "dot": ["YQ", "30"]}],
+          "removes": []
+        }
+      ]
+    },
+    "ignored: keys out of order": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "ignored": "keys out of order",
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "31",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c31> <http://e/p> \"1\" .", "dot": ["YQ", "31"]}],
+          "removes": []
+        }
+      ]
+    },
+    "ignored: a key twice": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "ignored": "a key twice",
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "32",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c32> <http://e/p> \"1\" .", "dot": ["YQ", "32"]}],
+          "removes": []
+        }
+      ]
+    },
+    "ignored: an integer in 2 octets": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "ignored": "an integer in 2 octets",
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "33",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c33> <http://e/p> \"1\" .", "dot": ["YQ", "33"]}],
+          "removes": []
+        }
+      ]
+    },
+    "ignored: an indefinite length": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "ignored": "an indefinite length",
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "34",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c34> <http://e/p> \"1\" .", "dot": ["YQ", "34"]}],
+          "removes": []
+        }
+      ]
+    },
+    "ignored: a map of 65": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "ignored": {"map of": 65},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "35",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c35> <http://e/p> \"1\" .", "dot": ["YQ", "35"]}],
+          "removes": []
+        }
+      ]
+    },
+    "ignored: an array of 4097": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "ignored": {"array of": 4097},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "36",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c36> <http://e/p> \"1\" .", "dot": ["YQ", "36"]}],
+          "removes": []
+        }
+      ]
+    },
+    "ignored: levels: 17": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "ignored": {"levels": 17},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "37",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c37> <http://e/p> \"1\" .", "dot": ["YQ", "37"]}],
+          "removes": []
+        }
+      ]
+    },
+    "ignored: a nested value": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "ignored": "a nested value",
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "38",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c38> <http://e/p> \"1\" .", "dot": ["YQ", "38"]}],
+          "removes": []
+        }
+      ]
+    },
+    "ignored: a text that is not UTF-8": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "ignored": "a text that is not UTF-8",
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "39",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c39> <http://e/p> \"1\" .", "dot": ["YQ", "39"]}],
+          "removes": []
+        }
+      ]
+    },
+    "ignored: a map of 64": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "ignored": {"map of": 64},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "40",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c40> <http://e/p> \"1\" .", "dot": ["YQ", "40"]}],
+          "removes": []
+        }
+      ]
+    },
+    "ignored: an array of 4096": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "ignored": {"array of": 4096},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "41",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c41> <http://e/p> \"1\" .", "dot": ["YQ", "41"]}],
+          "removes": []
+        }
+      ]
+    },
+    "ignored: levels: 16": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "ignored": {"levels": 16},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "42",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c42> <http://e/p> \"1\" .", "dot": ["YQ", "42"]}],
+          "removes": []
+        }
+      ]
+    },
+    "1024 parents": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "fields": {"5": {"made-up identifiers": 1024}},
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "43",
+          "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/c43> <http://e/p> \"1\" .", "dot": ["YQ", "43"]}],
+          "removes": []
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "receive": {
+        "at": "R",
+        "commits": [
+          "a1",
+          "b1",
+          "another version",
+          "another repository",
+          "another branch",
+          "another epoch",
+          "parents in another order",
+          "a parent twice",
+          "1025 parents",
+          "a short author",
+          "no clock",
+          "a text as its clock",
+          "clock 0",
+          "a short snapshot digest",
+          "no signature",
+          "another version, changed after it was signed",
+          "an empty string as its version, changed after it was signed",
+          "parents in another order, changed after it was signed",
+          "changed after it was signed",
+          "a transition without a record",
+          "an integer in 2 octets",
+          "an integer in 3 octets",
+          "an integer in 5 octets",
+          "an integer in 9 octets",
+          "keys out of order",
+          "a key twice",
+          "an unknown key",
+          "an indefinite length",
+          "a trailing octet",
+          "the last octet is missing",
+          "ignored: a text as a key",
+          "ignored: keys out of order",
+          "ignored: a key twice",
+          "ignored: an integer in 2 octets",
+          "ignored: an indefinite length",
+          "ignored: a map of 65",
+          "ignored: an array of 4097",
+          "ignored: levels: 17",
+          "ignored: a nested value",
+          "ignored: a text that is not UTF-8",
+          "ignored: a map of 64",
+          "ignored: an array of 4096",
+          "ignored: levels: 16",
+          "1024 parents"
+        ]
+      }
+    },
+    {
+      "state": {
+        "at": ["R"],
+        "counts": [
+          "a1",
+          "b1",
+          "ignored: a nested value",
+          "ignored: a text that is not UTF-8",
+          "ignored: a map of 64",
+          "ignored: an array of 4096",
+          "ignored: levels: 16"
+        ],
+        "rejected": [
+          "another version",
+          "another repository",
+          "another branch",
+          "another epoch",
+          "parents in another order",
+          "a parent twice",
+          "1025 parents",
+          "a short author",
+          "no clock",
+          "a text as its clock",
+          "clock 0",
+          "a short snapshot digest",
+          "no signature",
+          "another version, changed after it was signed",
+          "an empty string as its version, changed after it was signed",
+          "parents in another order, changed after it was signed",
+          "changed after it was signed",
+          "a transition without a record",
+          "an integer in 2 octets",
+          "an integer in 3 octets",
+          "an integer in 5 octets",
+          "an integer in 9 octets",
+          "keys out of order",
+          "a key twice",
+          "an unknown key",
+          "an indefinite length",
+          "a trailing octet",
+          "the last octet is missing",
+          "ignored: a text as a key",
+          "ignored: keys out of order",
+          "ignored: a key twice",
+          "ignored: an integer in 2 octets",
+          "ignored: an indefinite length",
+          "ignored: a map of 65",
+          "ignored: an array of 4097",
+          "ignored: levels: 17"
+        ],
+        "waiting": ["1024 parents"],
+        "epoch": 0,
+        "frontier": [
+          "ignored: a nested value",
+          "ignored: a text that is not UTF-8",
+          "ignored: a map of 64",
+          "ignored: an array of 4096",
+          "ignored: levels: 16"
+        ],
+        "store": {
+          "<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]],
+          "<http://e/s2> <http://e/p> \"1\" .": [["Yg", "1"]],
+          "<http://e/c38> <http://e/p> \"1\" .": [["YQ", "38"]],
+          "<http://e/c39> <http://e/p> \"1\" .": [["YQ", "39"]],
+          "<http://e/c40> <http://e/p> \"1\" .": [["YQ", "40"]],
+          "<http://e/c41> <http://e/p> \"1\" .": [["YQ", "41"]],
+          "<http://e/c42> <http://e/p> \"1\" .": [["YQ", "42"]]
+        }
+      }
+    }
+  ]
+}

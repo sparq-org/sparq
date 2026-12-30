@@ -56,7 +56,8 @@ another session was faster, GitHub refuses the push and the script tries again f
   ten minutes. Nobody has to clear it: run the same command again.
 - **Hold.** If `main` is broken, run `merge_queue.py hold "<what is broken, and the PR that fixes it>"`.
   Every merge then waits, in every project. The fix merges with `FIXES_MAIN=1`. Afterwards run
-  `merge_queue.py resume`.
+  `merge_queue.py resume`. During a hold, a drain checks only the fix and the caller's own entry,
+  and no entry expires. `resume` starts each entry's time again but keeps its place.
 
 A session that cannot read or change this state cannot merge.
 
@@ -180,7 +181,7 @@ The full-tier list is: `crates/sparq-core`, `crates/sparq-substrate`; every
 authentication / authorisation / access-control / policy surface (`sparq-lws-authn*`,
 `sparq-policy`, `sparq-trust`, `sparq-wac-oracle`, `sparq-secprop-vocab`, and — **whole,
 with no carve-out** — `sparq-lws-core`, `sparq-solid`, `sparq-server`, every other
-`sparq-lws-*` crate, `sparq-lws-crypt`, `sparq-lws-blob-fs` and `sparq-e2ee-ng`); the
+`sparq-lws-*` crate, `sparq-lws-crypt`, `sparq-lws-blob-fs`, `sparq-attest` and `sparq-e2ee-ng`); the
 format decoders and network transports that parse untrusted bytes (`sparq-hdt`,
 `sparq-parse`, `sparq-jsonld`, `sparq-n3-patch`, `sparq-shaclc`, `sparq-terse`, `sparq-http3`,
 `sparq-fedclient`, `sparq-serve`, `sparq-mcp`); the ZK and proof estate
