@@ -205,6 +205,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-lws-core** builds with `embedded-sparq` and without `sparql-endpoint`. The first
+  feature did not enable a parser that it uses.
 - **sparq-reason (N3):** `log:notEqualTo` no longer holds between a universal variable of
   the document and a term that one of its values equals. A rule filtered by it could
   conclude a universal statement that also covered the excluded value. Such a filter is
