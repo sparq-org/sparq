@@ -126,17 +126,31 @@ pub(super) fn parallel_block<T: Send, V: Send>(
 /// Present each result once in row order. The consumer updates the bytes it retains and may
 /// stop before accepting a value with no key. A worker batch is live alongside earlier results
 /// until its values pass to the consumer, so account for both before starting another batch.
+/// Each row counts as `cost` rows against the limits. `strings` counts the pending values; the
+/// consumer counts what it retains.
 pub(super) fn evaluate<'a, T: Sync>(
     rows: &[T],
+    cost: usize,
     eval: impl Fn(&T) -> Result<borrowed::Computed<'a>, String> + Sync,
+    strings: &computed_strings::ComputedStrings,
     live: &mut Option<usize>,
-    mut accept: impl FnMut(borrowed::Computed<'a>, &mut Option<usize>) -> bool,
+    mut accept: impl FnMut(borrowed::Computed<'a>, &mut Option<usize>) -> Result<bool, String>,
 ) -> Result<bool, String> {
+    #[cfg(not(feature = "parallel"))]
+    let _ = strings;
+    let eval = |row: &T| {
+        budget::check_rows(cost)?;
+        eval(row)
+    };
     budget::check(0)?;
     for block in rows.chunks(BLOCK) {
         #[cfg(feature = "parallel")]
         if rows.len() >= PAR_THRESHOLD {
-            let values = parallel_block(block, &eval)?;
+            let values = parallel_block(block, |row| {
+                let value = eval(row)?;
+                strings.hold_bytes(value.counted_bytes())?;
+                Ok(value)
+            })?;
             let mut pending = 0;
             if let Some(bytes) = *live {
                 pending = std::mem::size_of_val(values.as_slice());
@@ -151,7 +165,8 @@ pub(super) fn evaluate<'a, T: Sync>(
                 if live.is_some() {
                     pending -= value.heap_bytes();
                 }
-                if !accept(value, live) {
+                strings.release(value.counted_bytes());
+                if !accept(value, live)? {
                     return Ok(false);
                 }
                 if let Some(bytes) = *live {
@@ -162,7 +177,7 @@ pub(super) fn evaluate<'a, T: Sync>(
             continue;
         }
         for row in block {
-            if !accept(eval(row)?, live) {
+            if !accept(eval(row)?, live)? {
                 return Ok(false);
             }
         }

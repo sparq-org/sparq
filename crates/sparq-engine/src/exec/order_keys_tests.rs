@@ -135,9 +135,9 @@ fn sorted_rows_match_the_general_path() {
                     })
                     .collect();
                 let mut got = Bindings::unsorted(vars.clone(), rows.clone());
-                assert!(try_order_ids(&graph, &local, &mut got, order, limit).unwrap());
+                assert!(try_order_ids(&graph, &local, &mut got, order, 1, limit).unwrap());
                 let mut want = Bindings::unsorted(vars.clone(), rows);
-                order_general(&graph, &local, &mut want, order, limit).unwrap();
+                order_general(&graph, &local, &mut want, order, 1, limit).unwrap();
                 assert!(got.rows == want.rows, "{n} {limit:?}");
             }
         }
@@ -227,11 +227,11 @@ fn computed_keys_match_the_general_path() {
             for limit in [None, Some(1), Some(40), Some(n as usize - 1)] {
                 let mut got = Bindings::unsorted(vars.clone(), rows.clone());
                 assert!(
-                    try_order_ids(&graph, &local, &mut got, &order, limit).unwrap(),
+                    try_order_ids(&graph, &local, &mut got, &order, 1, limit).unwrap(),
                     "{clause}"
                 );
                 let mut want = Bindings::unsorted(vars.clone(), rows.clone());
-                order_general(&graph, &local, &mut want, &order, limit).unwrap();
+                order_general(&graph, &local, &mut want, &order, 1, limit).unwrap();
                 assert!(got.rows == want.rows, "{clause} {n} {limit:?}");
             }
         }
@@ -256,7 +256,7 @@ fn computed_keys_require_stable_inputs_and_a_key_for_the_result() {
             .iter()
             .all(|(_, e)| matches!(e, CompiledExpr::Var(_)) || computed::order_key(e));
         assert_eq!(eligible, expected, "{clause}");
-        let taken = try_order_ids(&graph, &local, &mut b, &order, Some(1)).unwrap();
+        let taken = try_order_ids(&graph, &local, &mut b, &order, 1, Some(1)).unwrap();
         assert_eq!(taken, expected, "{clause}");
         assert!(taken || b.rows == rows, "{clause}");
     };
@@ -338,7 +338,7 @@ fn computed_keys_wait_for_the_stored_columns() {
         borrowed::CASE_CHANGES.set(0);
         let cancelled = crate::QueryBudget::cancelled_by(std::sync::Arc::new(true.into()));
         budget::with_budget(&cancelled, || {
-            assert!(try_order_ids(&graph, &local, &mut b, &order, None).is_err());
+            assert!(try_order_ids(&graph, &local, &mut b, &order, 1, None).is_err());
             assert_eq!(
                 budget::failure(),
                 Some(crate::QueryFailure::Budget(
@@ -346,10 +346,10 @@ fn computed_keys_wait_for_the_stored_columns() {
                 ))
             );
         });
-        assert!(!try_order_ids(&graph, &local, &mut b, &order, None).unwrap());
+        assert!(!try_order_ids(&graph, &local, &mut b, &order, 1, None).unwrap());
         assert_eq!(borrowed::CASE_CHANGES.take(), 0);
         b.rows.last_mut().unwrap()[1] = text;
-        assert!(try_order_ids(&graph, &local, &mut b, &order, Some(5)).unwrap());
+        assert!(try_order_ids(&graph, &local, &mut b, &order, 1, Some(5)).unwrap());
         assert_eq!(borrowed::CASE_CHANGES.take(), 300);
     }
 }
@@ -378,7 +378,7 @@ fn computed_tags_keep_their_rank_and_input_order() {
         .collect();
     let mut b = Bindings::unsorted(vec![Variable::new_unchecked("a")], rows);
     let order = order_by("UCASE(?a)", &b, &local);
-    assert!(try_order_ids(&graph, &local, &mut b, &order, Some(102)).unwrap());
+    assert!(try_order_ids(&graph, &local, &mut b, &order, 1, Some(102)).unwrap());
     let ids: Vec<_> = b.rows.iter().map(|row| row[0]).collect();
     assert_eq!(ids, [vec![plain; 100], vec![direction, language]].concat());
 }
@@ -409,8 +409,8 @@ fn computed_columns_on_workers_match_the_general_sort() {
             order_by(&clause, &want, &local)
         };
         let (computed, constant) = (keys("YEAR(NOW())"), keys("1970"));
-        assert!(try_order_ids(&graph, &local, &mut got, &computed, limit).unwrap());
-        order_general(&graph, &local, &mut want, &constant, limit).unwrap();
+        assert!(try_order_ids(&graph, &local, &mut got, &computed, 1, limit).unwrap());
+        order_general(&graph, &local, &mut want, &constant, 1, limit).unwrap();
         assert!(got.rows == want.rows);
     }
 }
@@ -442,9 +442,9 @@ fn large_sorts_match_the_general_path() {
     ] {
         for limit in [None, Some(60), Some(20_000), Some(PAR_THRESHOLD + 300)] {
             let mut got = Bindings::unsorted(b.vars.clone(), b.rows.clone());
-            assert!(try_order_ids(&graph, &local, &mut got, &order, limit).unwrap());
+            assert!(try_order_ids(&graph, &local, &mut got, &order, 1, limit).unwrap());
             let mut want = Bindings::unsorted(b.vars.clone(), b.rows.clone());
-            order_general(&graph, &local, &mut want, &order, limit).unwrap();
+            order_general(&graph, &local, &mut want, &order, 1, limit).unwrap();
             assert!(got.rows == want.rows, "{limit:?}");
         }
     }
@@ -458,7 +458,7 @@ fn expressions_small_inputs_and_strict_limits_decline() {
         Bindings::unsorted(vec![Variable::new_unchecked("a")], rows)
     };
     let var = || CompiledExpr::Var(Some(0));
-    let run = |b: &mut Bindings, order: &[(bool, CompiledExpr)], limit| try_order_ids(&graph, &local, b, order, limit).unwrap();
+    let run = |b: &mut Bindings, order: &[(bool, CompiledExpr)], limit| try_order_ids(&graph, &local, b, order, 1, limit).unwrap();
     assert!(run(&mut rows(300), &[(false, var())], None));
     assert!(!run(&mut rows(255), &[(false, var())], None));
     assert!(!run(&mut rows(300), &[(false, var())], Some(0)));
@@ -478,7 +478,7 @@ fn expressions_small_inputs_and_strict_limits_decline() {
     });
     let cancelled = crate::QueryBudget::cancelled_by(std::sync::Arc::new(true.into()));
     budget::with_query_budget(&cancelled, Default::default(), true, || {
-        assert!(try_order_ids(&graph, &local, &mut rows(300), &[(false, var())], None).is_err());
+        assert!(try_order_ids(&graph, &local, &mut rows(300), &[(false, var())], 1, None).is_err());
     });
 }
 
@@ -541,7 +541,7 @@ fn booleans_and_triple_terms_take_the_general_path() {
                         rows[at][0] = two;
                     }
                     let mut b = Bindings::unsorted(vars.clone(), rows.clone());
-                    let done = try_order_ids(&graph, &local, &mut b, &order, None).unwrap();
+                    let done = try_order_ids(&graph, &local, &mut b, &order, 1, None).unwrap();
                     assert!(done || b.rows == rows);
                     // A later column is checked before the first one is read.
                     assert!(col == 0 || READS.get() == 0);
@@ -596,13 +596,13 @@ fn values_behind_tied_keys_are_read_once() {
                 let mut got = Bindings::unsorted(vars.clone(), rows.clone());
                 COMPARISONS.set(0);
                 READS.set(0);
-                assert!(try_order_ids(&graph, &local, &mut got, &order, limit).unwrap());
+                assert!(try_order_ids(&graph, &local, &mut got, &order, 1, limit).unwrap());
                 assert!((n..5 * n).contains(&READS.get()), "{} reads", READS.get());
                 if limit == Some(12) {
                     assert!(COMPARISONS.get() < 10 * n, "{} comparisons", COMPARISONS.get());
                 }
                 let mut want = Bindings::unsorted(vars.clone(), rows.clone());
-                order_general(&graph, &local, &mut want, &order, limit).unwrap();
+                order_general(&graph, &local, &mut want, &order, 1, limit).unwrap();
                 assert!(got.rows == want.rows, "{limit:?} {:?}", term_of(&graph, &local, ids[1]));
             }
         }
@@ -623,7 +623,7 @@ fn many_tied_columns_need_no_stack() {
         let sort = || {
             let local = LocalVocab::for_dataset(&graph);
             let mut b = Bindings::unsorted(vars, rows);
-            assert!(try_order_ids(&graph, &local, &mut b, &order, None).unwrap());
+            assert!(try_order_ids(&graph, &local, &mut b, &order, 1, None).unwrap());
             assert_eq!(b.rows[n - 1][width - 1], id(2));
         };
         std::thread::Builder::new().stack_size(1 << 18).spawn_scoped(scope, sort).unwrap().join().unwrap();
@@ -702,9 +702,9 @@ fn workers_read_dates_under_the_limits_of_their_query() {
         }
         for order in &orders {
             let mut want = Bindings::unsorted(vars.clone(), rows.clone());
-            order_general(&graph, &local, &mut want, order, None).unwrap();
+            order_general(&graph, &local, &mut want, order, 1, None).unwrap();
             let mut got = Bindings::unsorted(vars.clone(), rows.clone());
-            assert!(try_order_ids(&graph, &local, &mut got, order, None).unwrap());
+            assert!(try_order_ids(&graph, &local, &mut got, order, 1, None).unwrap());
             assert!(got.rows == want.rows);
         }
     });
