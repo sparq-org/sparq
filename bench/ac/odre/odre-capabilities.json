@@ -21,7 +21,8 @@
     "constraint:dateTime": "supported",
     "constraint:purpose": "unsupported",
     "constraint:count": "unsupported",
-    "constraint:systemDevice": "unsupported"
+    "constraint:systemDevice": "unsupported",
+    "constraint:recipient": "unsupported"
   },
   "operators": {
     "eq": "supported",

@@ -34,6 +34,7 @@ use sparq_lws_core::app::{build_router, AppState};
 use sparq_lws_core::auth::AuthContext;
 use sparq_lws_core::authz::odrl::PolicyOdrlGate;
 use sparq_lws_core::ldp::handler::LdpState;
+use sparq_lws_core::store::history::HistoryConfig;
 use sparq_lws_core::store::{CompositeStore, InMemoryBlobStore, InMemorySparqClient, Store};
 use tower::ServiceExt;
 
@@ -113,15 +114,20 @@ impl Harness {
     /// Assemble the full router (auth → WAC → ODRL gate → LDP) over the in-memory store doubles.
     /// `gate` is the seam under test: `None` builds the feature-on-but-unattached configuration.
     async fn new(gate: Option<Arc<PolicyOdrlGate>>) -> Self {
+        let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
+        seed_fixtures(&store).await;
+        Self::over(store, gate)
+    }
+
+    fn over(
+        store: CompositeStore<InMemorySparqClient, InMemoryBlobStore>,
+        gate: Option<Arc<PolicyOdrlGate>>,
+    ) -> Self {
         let issuer_key = KeyKit::generate();
         let config = VerifierConfig::new(vec![ISSUER.to_string()], BASE_URL);
         let replay = InMemoryReplayStore::with_window(config.replay_ttl());
         let verifier = Verifier::new(config, jwks_provider(&issuer_key), replay).unwrap();
         let ctx = AuthContext::new(verifier, BASE_URL);
-
-        let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
-        seed_fixtures(&store).await;
-
         let mut ldp = LdpState::new(store, BASE_URL);
         if let Some(gate) = gate {
             ldp.set_odrl_gate(gate);
@@ -133,15 +139,26 @@ impl Harness {
     }
 
     async fn get_as(&self, who: &Requester, path: &str) -> axum::http::Response<Body> {
+        self.send(who, "GET", path, "").await
+    }
+
+    async fn send(
+        &self,
+        who: &Requester,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> axum::http::Response<Body> {
         let access = mint_access_token_for(&self.issuer_key, &who.key.thumbprint, who.webid);
-        let htu = format!("{BASE_URL}{path}");
-        let proof = mint_dpop_proof(&who.key, "GET", &htu, &access);
+        let htu = format!("{BASE_URL}{}", path.split('?').next().unwrap());
+        let proof = mint_dpop_proof(&who.key, method, &htu, &access);
         let req = Request::builder()
-            .method("GET")
+            .method(method)
             .uri(path)
             .header("authorization", format!("DPoP {access}"))
             .header("dpop", proof)
-            .body(Body::empty())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
             .unwrap();
         self.app.clone().oneshot(req).await.unwrap()
     }
@@ -276,7 +293,11 @@ async fn untargeted_graph_is_untouched() {
     assert!(body_text(resp_b).await.contains(SECRET_MARKER));
 
     let resp_anon = h.get_anon("/alice/pub/other").await;
-    assert_eq!(resp_anon.status(), StatusCode::OK, "public WAC grant stands");
+    assert_eq!(
+        resp_anon.status(),
+        StatusCode::OK,
+        "public WAC grant stands"
+    );
 }
 
 /// Feature-on-but-unattached: with no gate attached the behaviour is identical to the default
@@ -309,9 +330,135 @@ async fn collection_rules_govern_member_reads() {
     let req_b = Requester::new(REQ_B);
 
     let member = h.get_as(&req_b, "/alice/pub/doc").await;
-    assert_eq!(member.status(), StatusCode::FORBIDDEN, "the member is governed");
+    assert_eq!(
+        member.status(),
+        StatusCode::FORBIDDEN,
+        "the member is governed"
+    );
     assert!(!body_text(member).await.contains(SECRET_MARKER));
 
     let outside = h.get_as(&req_b, "/alice/pub/other").await;
-    assert_eq!(outside.status(), StatusCode::OK, "a doc outside the collection is untouched");
+    assert_eq!(
+        outside.status(),
+        StatusCode::OK,
+        "a doc outside the collection is untouched"
+    );
+}
+
+/// The policy governs what a document said before as well: its old versions, and what it leaves
+/// in the trash. Storage controllers are no exception, though they still list, restore and purge.
+/// A permission opens the document and none of its versions.
+#[tokio::test]
+async fn versions_and_trash_follow_the_policy() {
+    let history = HistoryConfig {
+        versions: true,
+        trash: true,
+        ..Default::default()
+    };
+    let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new())
+        .with_history(history)
+        .unwrap();
+    // B may write below `/alice/pub/`. Every document has one old version.
+    let writer = |iri: &str| {
+        format!(
+            r#"@prefix acl: <http://www.w3.org/ns/auth/acl#>.
+<#read> a acl:Authorization; acl:agentClass <http://xmlns.com/foaf/0.1/Agent>;
+  acl:accessTo <{iri}>; acl:mode acl:Read.
+<#write> a acl:Authorization; acl:agent <{OWNER}>, <{REQ_B}>; acl:accessTo <{iri}>;
+  acl:default <{iri}>; acl:mode acl:Write."#
+        )
+    };
+    let pub_container = "https://pod.example/alice/pub/";
+    let documents = [pub_container, PUB_DOC, PUB_OTHER].map(|iri| (iri, String::new()));
+    let suffix = |iri: &str| format!("{iri}.acl");
+    let rules = [pub_container, PUB_DOC, PUB_OTHER].map(|iri| (suffix(iri), writer(iri)));
+    for (iri, body) in documents {
+        store
+            .write(iri, Bytes::from(body), "text/turtle")
+            .await
+            .unwrap();
+    }
+    store
+        .write(PRIV_DOC, Bytes::new(), "text/turtle")
+        .await
+        .unwrap();
+    seed_fixtures(&store).await;
+    for (iri, body) in rules {
+        store
+            .write(&iri, Bytes::from(body), "text/turtle")
+            .await
+            .unwrap();
+    }
+    let h = Harness::over(store, Some(gate()));
+    let [owner, a, b] = [OWNER, REQ_A, REQ_B].map(Requester::new);
+    let paths = |listing: &str, below: &str| -> Vec<String> {
+        let mut found: Vec<_> = listing
+            .split(['<', '>'])
+            .filter_map(|iri| iri.strip_prefix(BASE_URL))
+            .filter(|path| path.len() > below.len() && path.starts_with(below))
+            .filter(|path| !path.contains('?'))
+            .map(str::to_string)
+            .collect();
+        found.sort();
+        found.dedup();
+        found
+    };
+
+    let versions = |iri: &str| format!("/.versions/?resource={iri}");
+    let listing = body_text(h.get_as(&a, &versions(PUB_DOC)).await).await;
+    let old = paths(&listing, "/.versions/");
+    assert!(!old.is_empty(), "{listing}");
+    for path in old.iter().chain([&versions(PUB_DOC)]) {
+        for method in ["GET", "HEAD"] {
+            for (who, expected) in [(&a, 200), (&b, 403), (&owner, 403)] {
+                let status = h.send(who, method, path, "").await.status();
+                assert_eq!(status, expected, "{method} {path} {}", who.webid);
+            }
+        }
+        let anonymous = h.get_anon(path).await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert!(anonymous.headers().contains_key(header::WWW_AUTHENTICATE));
+    }
+    assert_eq!(h.get_anon(&versions(PUB_OTHER)).await.status(), 200);
+    assert_eq!(h.get_as(&a, "/alice/priv/doc").await.status(), 200);
+    let listed = h.get_as(&a, &versions(PRIV_DOC)).await.status();
+    assert_eq!(listed, 403, "the permission is for the document");
+
+    // Who could read a document may read what they deleted: not if the policy closed it.
+    let trash = async |who| {
+        let answer = h.get_as(who, "/.trash/").await;
+        assert_eq!(answer.status(), 200);
+        paths(&body_text(answer).await, "/.trash/")
+    };
+    assert_eq!(
+        h.send(&b, "DELETE", "/alice/pub/doc", "").await.status(),
+        204
+    );
+    let [barred] = trash(&owner).await.try_into().expect("one entry");
+    assert!(trash(&b).await.is_empty());
+    assert_eq!(
+        h.send(&b, "DELETE", "/alice/pub/other", "").await.status(),
+        204
+    );
+    let [open] = trash(&b).await.try_into().expect("its own entry");
+    assert_eq!(h.get_as(&b, &open).await.status(), 200);
+    assert_eq!(h.get_as(&owner, &open).await.status(), 200);
+    for who in [&b, &owner] {
+        for method in ["GET", "HEAD"] {
+            let status = h.send(who, method, &barred, "").await.status();
+            assert_eq!(status, 403, "{method} {}", who.webid);
+        }
+    }
+    assert_eq!(h.send(&b, "DELETE", &barred, "").await.status(), 403);
+    let restore = format!(r#"{{"restore":"{BASE_URL}{barred}"}}"#);
+    let restored = h.send(&owner, "POST", "/.trash/", &restore).await;
+    assert_eq!(restored.status(), StatusCode::CREATED);
+    assert_eq!(
+        h.send(&b, "DELETE", "/alice/pub/doc", "").await.status(),
+        204
+    );
+    let entries = trash(&owner).await;
+    let barred = entries.iter().find(|entry| **entry != open).unwrap();
+    assert_eq!(h.send(&owner, "DELETE", barred, "").await.status(), 204);
+    assert_eq!(trash(&owner).await, [open]);
 }

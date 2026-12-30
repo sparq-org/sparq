@@ -29,7 +29,8 @@
 //!
 //! Recorded party memberships are known to hold; an agent may also have others nobody
 //! recorded. So when a policy names a party collection (one its document identifies as an
-//! `odrl:PartyCollection`, or one a membership was recorded in) a prohibition applies if it
+//! `odrl:PartyCollection`, one a membership was recorded in, or a group that ODRL defines,
+//! such as `odrl:AllConnections`) a prohibition applies if it
 //! applies under any membership the agent could have, and a permission grants only if it
 //! permits under every one: a prohibition on a collection applies to every authenticated
 //! agent, as the materializing bridge's denies do, one excluding a collection spares only

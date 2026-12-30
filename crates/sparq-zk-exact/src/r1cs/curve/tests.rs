@@ -44,6 +44,10 @@ fn residue(k: Fr) -> Scalar {
 // from the finalized matrices, so cached linear-combination values play
 // no part.
 pub(crate) fn each_witness_is_bound(cs: &Cs, from: usize) {
+    assert_eq!(free_witnesses(cs, from), [0usize; 0]);
+}
+// The witnesses from `from` on that no row fixes.
+pub(crate) fn free_witnesses(cs: &Cs, from: usize) -> Vec<usize> {
     use ark_relations::gr1cs::R1CS_PREDICATE_LABEL;
     assert!(cs.is_satisfied().unwrap());
     cs.finalize();
@@ -66,17 +70,16 @@ pub(crate) fn each_witness_is_bound(cs: &Cs, from: usize) {
     let dot = |row: &Vec<(Fr, usize)>, z: &[Fr]| row.iter().map(|(c, i)| *c * z[*i]).sum::<Fr>();
     let holds = |r: usize, z: &[Fr]| dot(&m[0][r], z) * dot(&m[1][r], z) == dot(&m[2][r], z);
     assert!((0..m[0].len()).all(|r| holds(r, &z)));
+    let mut free = vec![];
     for i in public + from..z.len() {
         let old = z[i];
         z[i] = old + Fr::from(3u64);
-        assert!(
-            touching[i].iter().any(|&r| !holds(r, &z)),
-            "witness {} of {} is free",
-            i - public,
-            z.len() - public
-        );
+        if touching[i].iter().all(|&r| holds(r, &z)) {
+            free.push(i - public);
+        }
         z[i] = old;
     }
+    free
 }
 
 #[test]
