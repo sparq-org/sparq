@@ -47,9 +47,9 @@ JavaScript/WASM.
 
 <!-- [GPT-6] Shared with the mdBook install page; keep this block link-portable. -->
 <!-- ANCHOR: release-install -->
-### v0.1.10 release install paths
+### v0.2.0 release install paths
 
-These are the install commands for the planned `v0.1.10` release. Use them only after
+These are the install commands for the planned `v0.2.0` release. Use them only after
 the tagged release and corresponding registry publications have succeeded. `v0.1.8`
 published the three npm packages and the PyPI wheels; the crates.io bootstrap is still
 pending, so until it lands the Cargo commands below do not resolve and Rust users build
@@ -57,22 +57,22 @@ from source.
 
 ```sh
 # Rust CLI and HTTP server
-cargo install sparq-cli --version 0.1.10
-cargo install sparq-server --version 0.1.10
+cargo install sparq-cli --version 0.2.0
+cargo install sparq-server --version 0.2.0
 
 # Rust libraries (run inside your Cargo project)
-cargo add sparq-core@0.1.10 sparq-engine@0.1.10
+cargo add sparq-core@0.2.0 sparq-engine@0.2.0
 
 # Python: distribution name sparq-rdf, import name sparq
-python -m pip install sparq-rdf==0.1.10
+python -m pip install sparq-rdf==0.2.0
 python -c 'import sparq'
 
 # JavaScript/WASM RDF store
-npm install @sparq-org/sparq@0.1.10
+npm install @sparq-org/sparq@0.2.0
 # Loopback-only Solid/LDP development host (not a production server)
-npm install @sparq-org/solid-server@0.1.10
+npm install @sparq-org/solid-server@0.2.0
 # eye-js / eyereasoner migration API backed by sparq's N3 reasoner
-npm install @sparq-org/eyereasoner-compat@0.1.10
+npm install @sparq-org/eyereasoner-compat@0.2.0
 ```
 <!-- ANCHOR_END: release-install -->
 
@@ -177,6 +177,9 @@ standard it implements.
   [RSP-QL](https://www.w3.org/community/rsp/) ([guide](skills/streaming-rsp/SKILL.md)).
 - **Solid access control** — enforce [Solid WAC](https://solidproject.org/TR/wac) and
   [ACP](https://solidproject.org/TR/acp) authorisation ([crate](crates/sparq-solid/)).
+- **[Workbench](gui/README.md)** — preview [ODRL policies](crates/sparq-policy-wasm/README.md),
+  record [PROV-O lineage](crates/sparq-prov-wasm/README.md) and inspect
+  [federated plans](crates/sparq-fedclient-wasm/README.md) in the browser or desktop app.
 - **RDF Dataset Canonicalization** — deterministic, blank-node-relabelled canonical form for
   hashing/signing/diffing with [RDFC-1.0](https://www.w3.org/TR/rdf-canon/)
   ([guide](skills/rdf-canon/SKILL.md)).

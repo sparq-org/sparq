@@ -80,7 +80,7 @@ methods documented in [data formats](../data-formats/named-accessors.md).
 ```toml
 [dependencies]
 sparq-core = "0.1"
-sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers
+sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers, spatial-join
 oxrdf = { version = "0.3", features = ["rdf-12"] }   # only if you build Terms yourself
 ```
 
@@ -191,9 +191,15 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
   `max_bytes` (`sq-s5is`) is the byte-accounted companion — it prices row WIDTH
   (`rows × vars × size_of::<Id>()`) plus the bytes of query-computed (BIND/aggregate/CONSTRUCT)
   literals, so a few very wide rows or a huge computed literal is bounded where the row cap is
-  blind. Both are coarse cooperative ceilings (checked at operator entry / per outer loop), a
+  blind. The triples of a CONSTRUCT or DESCRIBE also count against both, and the N-Triples text
+  of the `construct_ntriples*` functions against `max_bytes` on its own. Both are coarse
+  cooperative ceilings (checked at operator entry / per outer loop), a
   conservative LOWER bound on heap — not an exact RSS quota; whichever trips first aborts with
-  `query budget exceeded (max-rows|max-bytes)`. If a faster plan exceeds a cap, the engine
+  `query budget exceeded (max-rows|max-bytes)`. With `max_bytes: None`, computed strings are
+  still bounded (one to 64 MiB, a computed regex pattern to 16 KiB, all held at once to 1 GiB with
+  the first 128 bytes of each free) and fail with the same
+  `max-bytes` error before allocating; setting `max_bytes` replaces both.
+  If a faster plan exceeds a cap, the engine
   retries once with the ordinary plan and returns that outcome. The deadline and cancellation
   flag span both attempts. A limited query can do its work twice, so a query that once
   finished close to its deadline can time out. With the `zk` recorder armed, a limited
@@ -204,7 +210,8 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
   Tests can use `with_ordinary_plans(|| …)` to compare capped plans on the calling thread.
   `with_cancel(Arc<AtomicBool>)` adds a cross-thread
   cancellation handle; a `Relaxed` store of `true` aborts cooperatively at the next coarse poll with
-  `query budget exceeded (cancelled)`. `cancelled_by(flag)` creates an otherwise-unlimited budget.
+  `query budget exceeded (cancelled)`. Loops over rows poll the deadline and the flag every few
+  hundred rows on each thread; one row's expression is not interrupted. `cancelled_by(flag)` creates an otherwise-unlimited budget.
 
 `temporal_year_range: Some((minimum, maximum))` imposes an explicit
 inclusive year capacity when date/dateTime values are evaluated or constructed.
@@ -304,7 +311,8 @@ SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` varia
 Graph-valued forms (return `Vec<oxrdf::Triple>`; `*_ntriples` returns a serialised `String`):
 
 - `construct` / `describe` / `construct_or_describe` (form-agnostic) / `construct_ntriples`
-  / `triples_to_ntriples(&[Triple]) -> String`.
+  / `construct_ntriples_prepared_with_budget(&Graph, &PreparedQuery, &QueryBudget)` (CONSTRUCT or
+  DESCRIBE, with the serialisation under the budget) / `triples_to_ntriples(&[Triple]) -> String`.
   `DESCRIBE` follows outgoing triples in the active default graph. With
   `DefaultGraphMode::Empty` the description is empty unless a dataset clause
   such as `FROM <urn:g>` supplies a default graph from a visible named graph.
@@ -1567,7 +1575,7 @@ SPARQL Update `USING` identity behavior.
   The owning `rewrite::rewrite_query(Query) -> Query` remains available as a convenience wrapper.
   When off, zero rewrite code compiles, the
   default native + wasm builds are byte-identical, and no new dependencies are added (no `unsafe`).
-- **Spatial joins** use [the GeoSPARQL provider](../geosparql/SKILL.md) installed with
+- **Spatial joins** (feature `spatial-join`, on by default and turned on by `sparq-geo`) use [the GeoSPARQL provider](../geosparql/SKILL.md) installed with
   `with_spatial_index` and matching registered functions. For a mandatory filter such
   as `geof:sfIntersects(?a, ?b)` between disconnected groups, the engine normally
   batches the smaller set of distinct indexed IDs. For a few rows against a
@@ -1756,8 +1764,9 @@ SPARQL Update `USING` identity behavior.
   });
   # Ok::<(), String>(())
   ```
-- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`): `canonical-answers`
-  adds [canonical answers](#canonical-answers); `regex` powers REGEX/REPLACE; `digest`
+- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`, `spatial-join`):
+  `canonical-answers` adds [canonical answers](#canonical-answers); `spatial-join` joins geometries
+  through an installed spatial index; `regex` powers REGEX/REPLACE; `digest`
   powers MD5/SHA*; `parallel` enables rayon scan/join/sort/aggregate. The **wasm** crate
   (`sparq-wasm`) disables defaults, so on `wasm32-unknown-unknown` REGEX/hash builtins and
   `QueryBudget::deadline` are absent (`max_rows` still works) unless `sparq-wasm` forwards its

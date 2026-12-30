@@ -17,6 +17,9 @@ publish = false
 # are declared only for native targets, and the crate itself is `cfg`-empty on wasm.
 aws-kms = ["cloud"]
 azure-kv = ["cloud"]
+# Default-off wrapper for a KEK that is released only against platform evidence (#7191).
+# It adds no cloud backend by itself, and like the two above it never reaches wasm32.
+attested = ["dep:tokio", "dep:tracing", "tokio/rt"]
 # Internal: the HTTP/JSON/base64 edges the two cloud providers share. Not selected
 # directly — enabling it alone compiles the transport seam with no provider.
 cloud = ["dep:base64", "dep:reqwest", "dep:serde_json", "dep:tokio", "dep:tracing"]

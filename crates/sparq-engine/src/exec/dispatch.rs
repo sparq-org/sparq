@@ -797,37 +797,52 @@ pub(super) fn perm_for_order(order: [usize; 3]) -> Option<sparq_core::store::Per
 /// collect then `sort_unstable`. `None` declines under budget pressure so the caller
 /// falls back to the general path.
 pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_pos: usize) -> Option<Vec<Id>> {
-    // A permutation sorted by `target_pos` as its first UNBOUND column yields the join
-    // values already grouped and ascending — enumerate the distinct run heads directly.
-    let scan = graph.store().scan_sorted(id_pat, target_pos);
-    let order = scan.perm.order();
-    let k = order.iter().position(|&c| c == target_pos)?;
-    let rows = scan.rows.as_ref();
-    if order.into_iter().find(|&c| id_pat[c].is_none()) == Some(target_pos) {
-        let mut out: Vec<Id> = Vec::new();
+    // Batches keep a merged or decoded range out of memory. The store picks one
+    // order for all of them, sorted by `target_pos` where it has such an order.
+    let mut out: Vec<Id> = Vec::new();
+    let mut sorted = true;
+    let mut poll = RangePoll::default();
+    let flow = graph.store().scan_batches(id_pat, Some(target_pos), |scan| {
+        let order = scan.perm.order();
+        let Some(k) = order.iter().position(|&c| c == target_pos) else {
+            return ControlFlow::Break(());
+        };
+        let rows = scan.rows.as_ref();
+        sorted = order.into_iter().find(|&c| id_pat[c].is_none()) == Some(target_pos);
+        if !sorted {
+            out.reserve(rows.len());
+            for r in rows {
+                if out.len() & DISTINCT_POLL_MASK == 0 && budget::exhausted(out.len()) {
+                    return ControlFlow::Break(());
+                }
+                out.push(r[k]);
+            }
+            return ControlFlow::Continue(());
+        }
+        if poll.interrupted(rows.len()) {
+            return ControlFlow::Break(());
+        }
         let mut i = 0usize;
         while i < rows.len() {
-            if distinct_scan_exhausted(out.len()) {
-                return None;
-            }
             let v = rows[i][k];
-            out.push(v);
+            // A value can continue in the next batch.
+            if out.last() != Some(&v) {
+                if distinct_scan_exhausted(out.len()) {
+                    return ControlFlow::Break(());
+                }
+                out.push(v);
+            }
             i += equal_run_len(&rows[i..], |r| r[k] <= v);
         }
-        // `out` is strictly increasing by construction (each pushed value exceeds the
-        // previous block's) — already sorted + deduped.
-        return Some(out);
+        ControlFlow::Continue(())
+    });
+    if flow.is_break() {
+        return None;
     }
-    // Not sorted by `target_pos`: collect then sort+dedup.
-    let mut out: Vec<Id> = Vec::with_capacity(rows.len());
-    for (n, r) in rows.iter().enumerate() {
-        if n & DISTINCT_POLL_MASK == 0 && budget::exhausted(out.len()) {
-            return None;
-        }
-        out.push(r[k]);
+    if !sorted {
+        out.sort_unstable();
+        out.dedup();
     }
-    out.sort_unstable();
-    out.dedup();
     Some(out)
 }
 
@@ -893,6 +908,7 @@ pub(super) fn block_intersects_anchor(block: &[[Id; 3]], jk: usize, anchor: &Anc
 /// decline).
 pub(super) fn skipscan_distinct(graph: &Graph, id_pat: &IdPattern, target_pos: usize) -> Option<(Vec<Id>, usize)> {
     let mut out = Vec::new();
+    let mut poll = RangePoll::default();
     let k = id_pat.iter().flatten().count();
     let flow = graph
         .store()
@@ -900,6 +916,9 @@ pub(super) fn skipscan_distinct(graph: &Graph, id_pat: &IdPattern, target_pos: u
             #[cfg(all(test, not(target_arch = "wasm32")))]
             distinct_scan_tests::BATCHES.set(distinct_scan_tests::BATCHES.get() + 1);
             if scan.perm.order().get(k) != Some(&target_pos) {
+                return ControlFlow::Break(());
+            }
+            if poll.interrupted(scan.rows.len()) {
                 return ControlFlow::Break(());
             }
             skipscan_rows(&scan.rows, |r| r[k], &mut out)
@@ -1456,6 +1475,7 @@ pub(super) fn try_capped(
             if !bgp_uses_binary(&patterns) || !extract_quoted_constraints(&patterns).1.is_empty() {
                 return Ok(None); // Cycles and triple-term decomposition need a different plan.
             }
+            #[cfg(feature = "spatial-join")]
             if let Some(index) = spatial::active() {
                 if let Some(b) = spatial_join::try_join(
                     graph,
@@ -2475,12 +2495,17 @@ pub(super) fn eval_graph_named_pref(
             .map(|r| {
                 r.iter()
                     .map(|&id| match term_of(sub, &sub_local, id) {
+                        Some(t) if sub_local.strings.long_bytes(id) == 0 => {
+                            graph.id_of(&t).unwrap_or_else(|| local.intern_stored(t))
+                        }
                         Some(t) => value_to_id(graph, local, &Value::Term(t)),
                         None => NO_ID,
                     })
                     .collect()
             })
             .collect();
+        drop(sub_local);
+        local.strings.check_held()?;
         Ok(Bindings::unsorted(b.vars, rows))
     }
     let dataset = local.dataset.unwrap_or(graph);
@@ -2597,7 +2622,8 @@ pub(super) fn eval_graph_named_pref(
                             .collect(),
                     );
                 }
-                Ok(())
+                // The caller may filter these rows before anything else counts them.
+                budget::check_with_width(out_rows.len(), schema.len())
             };
             let captured = local.correlation.get(v).filter(|_| local.substitute_exists_domains);
             if let Some(target) = captured.cloned() {
@@ -2802,6 +2828,7 @@ pub(super) fn eval_pattern_to(
         if let Some(b) = eqjoin::try_eq_component_join(graph, local, &patterns, &filters)? {
             return Ok(b);
         }
+        #[cfg(feature = "spatial-join")]
         if let Some(index) = spatial::active() {
             if let Some(b) =
                 spatial_join::try_join(graph, local, &patterns, &filters, index.as_ref(), None)?
@@ -2855,6 +2882,7 @@ pub(super) fn eval_pattern_to(
             if let Some(b) = try_theta_antijoin(graph, local, expr, inner)? {
                 return Ok(b);
             }
+            #[cfg(feature = "spatial-join")]
             if let Some(index) = spatial::active() {
                 if let Some(b) = spatial_join::try_paths(graph, local, inner, expr, index.as_ref())?
                 {
@@ -2932,7 +2960,7 @@ pub(super) fn eval_pattern_to(
             let r = eval_graph_pattern_in_scope(graph, local, right, true)?;
             Ok(minus_bindings(l, r))
         }
-        GraphPattern::Values { variables, bindings } => Ok(values_bindings(graph, local, variables, bindings)),
+        GraphPattern::Values { variables, bindings } => values_bindings(graph, local, variables, bindings),
         GraphPattern::Path { subject, path, object } => {
             // zk-trace: property-path expansion scans the store without
             // per-pattern attribution — record an Op::Path marker so a
@@ -3229,7 +3257,10 @@ pub(super) fn eval_service(
         })
     });
     match fetched {
-        Ok(vars) => Ok(Bindings::unsorted(vars, id_rows)),
+        Ok(vars) => {
+            local.strings.check_held()?;
+            Ok(Bindings::unsorted(vars, id_rows))
+        }
         Err(e) if silent => {
             // SILENT: swallow the error, keep the surrounding bindings. Rows already
             // interned from a partially-parsed response are discarded with `id_rows` —
@@ -3340,7 +3371,7 @@ pub(super) fn try_local_service(
                 format!("local SERVICE <{}> returned an invalid relation: {}", iri.as_str(), e)
             })?;
         let id_rows: Vec<Row> =
-            rows.rows.iter().map(|r| intern_remote_row(graph, local, r)).collect();
+            rows.rows.iter().map(|r| budget::check_row().map(|()| intern_remote_row(graph, local, r))).collect::<Result<_, String>>()?;
         budget::check(id_rows.len())?;
         Ok(Bindings::unsorted(rows.vars, id_rows))
     });
@@ -3551,10 +3582,9 @@ pub(super) fn bound_join_to_endpoint(
 
     // Accumulate the union of the per-block remote relations, interning each row to the
     // id level AS IT ARRIVES from the streaming parser (sq-my8wd.4) — no
-    // block's relation is ever held as owned `Term` rows. All blocks share the remote
-    // `head.vars`, so we keep the first block's var list and concatenate rows
-    // positionally: the same accumulation, and the same row order, as the previous
-    // collect-then-intern path.
+    // block's relation is ever held as owned `Term` rows. The blocks normally share the
+    // remote `head.vars`, so rows are concatenated positionally: the same accumulation, and
+    // the same row order, as the previous collect-then-intern path.
     let mut acc_vars: Option<Vec<Variable>> = None;
     let mut acc_rows: Vec<Row> = Vec::new();
     // (sq-my8wd.4) Savepoint the local vocab + byte budget BEFORE the first
@@ -3566,6 +3596,7 @@ pub(super) fn bound_join_to_endpoint(
     let byte_mark = budget::byte_savepoint();
 
     for chunk in tuples.chunks(block) {
+        let first = acc_rows.len();
         let values = sparq_engine_service::service::render_values_block(&join_vars, chunk);
         // Inject the VALUES inside the SELECT * group, alongside the inner pattern, so
         // the remote inner-joins the pushed bindings with its pattern.
@@ -3579,11 +3610,22 @@ pub(super) fn bound_join_to_endpoint(
             })
         });
         match fetched {
-            Ok(vars) => {
-                if acc_vars.is_none() {
-                    acc_vars = Some(vars);
+            Ok(vars) => match &mut acc_vars {
+                None => acc_vars = Some(vars),
+                // An endpoint may name other variables, or the same in another order, for each
+                // block. From a changed head on, the rows keep the variables of the pattern, by
+                // name. Any others mean nothing, and there could be new ones in every block.
+                Some(known) if *known != vars => {
+                    let (earlier, block) = acc_rows.split_at_mut(first);
+                    if *known != inner_vars {
+                        map_columns(earlier, known, &inner_vars);
+                        known.clone_from(&inner_vars);
+                    }
+                    map_columns(block, &vars, &inner_vars);
+                    budget::check_with_width(acc_rows.len(), inner_vars.len())?;
                 }
-            }
+                Some(_) => {}
+            },
             // SILENT: a failed block means the SERVICE as a whole must behave EXACTLY
             // as the verbatim single-request SILENT path — which yields the JOIN
             // IDENTITY (a single empty solution) so the surrounding bindings are KEPT
@@ -3612,6 +3654,19 @@ pub(super) fn bound_join_to_endpoint(
     // keys, always exist on both sides).
     let vars = acc_vars.unwrap_or_else(|| join_vars.clone());
     Ok(Some(Bindings::unsorted(vars, acc_rows)))
+}
+
+/// Gives `rows` with the columns `from` the columns `to`, by name. New ones are unbound.
+#[cfg(feature = "service")]
+fn map_columns(rows: &mut [Row], from: &[Variable], to: &[Variable]) {
+    let mut columns: FxHashMap<&Variable, usize> = FxHashMap::default();
+    for (i, var) in from.iter().enumerate() {
+        columns.entry(var).or_insert(i);
+    }
+    let columns: Vec<_> = to.iter().map(|var| columns.get(var).copied()).collect();
+    for row in rows {
+        *row = columns.iter().map(|column| column.map_or(NO_ID, |i| row[i])).collect();
+    }
 }
 
 /// Evaluate `SERVICE ?ep { inner }` — a VARIABLE endpoint — against the `left`
@@ -3709,7 +3764,9 @@ pub(super) fn bound_join_variable_endpoint(
     }
 
     // Resolve the endpoint IRI strings once (id -> "http://…").
+    // Endpoints may name any variables, so the header is `?ep` and those of the pattern.
     let mut acc_vars: Vec<Variable> = vec![ep_var.clone()];
+    acc_vars.extend(in_scope_vars(inner).into_iter().filter(|v| v != ep_var));
     let mut acc_rows: Vec<Row> = Vec::new();
     // Whether at least one endpoint's bind-join actually applied. If EVERY endpoint
     // declined (e.g. no shared join var), there is no faithful pushdown — defer wholly
@@ -3723,7 +3780,7 @@ pub(super) fn bound_join_variable_endpoint(
             _ => continue, // unreachable: filtered above.
         };
         let sub_left = Bindings::unsorted(left.vars.clone(), sub_rows);
-        let Some(rel) = bound_join_to_endpoint(graph, local, &sub_left, &endpoint, inner, silent)?
+        let Some(mut rel) = bound_join_to_endpoint(graph, local, &sub_left, &endpoint, inner, silent)?
         else {
             // This endpoint's sub-join declined the pushdown (no shared join var, an
             // unbound/blank join key, …). For correctness we cannot mix a pushed
@@ -3732,46 +3789,17 @@ pub(super) fn bound_join_variable_endpoint(
             return Ok(None);
         };
         any_applied = true;
-        // Tag every remote row with `?ep = <endpoint>` (its first column) and align the
-        // remaining columns to the accumulated header, extending `acc_vars` with any new
-        // remote variable as it first appears.
-        for v in &rel.vars {
-            if !acc_vars.contains(v) {
-                acc_vars.push(v.clone());
-            }
-        }
-        // Column index of each accumulated var within THIS endpoint's relation (skip
-        // `?ep`, which the remote relation does not carry).
-        let src_col: Vec<Option<usize>> = acc_vars
-            .iter()
-            .map(|v| if v == ep_var { None } else { rel.col(v) })
-            .collect();
-        for r in &rel.rows {
-            let mut out: Row = SmallVec::with_capacity(acc_vars.len());
-            for (i, c) in src_col.iter().enumerate() {
-                if i == 0 {
-                    out.push(id); // the `?ep` column.
-                } else {
-                    out.push(c.map(|j| r[j]).unwrap_or(NO_ID));
-                }
-            }
-            acc_rows.push(out);
-        }
+        // Tag every remote row with `?ep = <endpoint>`, its first column.
+        map_columns(&mut rel.rows, &rel.vars, &acc_vars);
+        rel.rows.iter_mut().for_each(|row| row[0] = id);
+        acc_rows.append(&mut rel.rows);
+        budget::check_with_width(acc_rows.len(), acc_vars.len())?;
     }
 
     if !any_applied {
         return Ok(None);
     }
 
-    // Normalise every row to the final header width (a later endpoint may have added a
-    // variable absent from an earlier one; those earlier rows get `NO_ID` in the new
-    // column).
-    let width = acc_vars.len();
-    for r in &mut acc_rows {
-        while r.len() < width {
-            r.push(NO_ID);
-        }
-    }
     Ok(Some(Bindings::unsorted(acc_vars, acc_rows)))
 }
 
@@ -3996,7 +4024,25 @@ impl AnchorSet {
     }
 }
 
-const DISTINCT_POLL_MASK: usize = 4095;
+pub(super) const DISTINCT_POLL_MASK: usize = 4095;
+
+/// Checks for interrupts while a scan reads many rows without finding a new
+/// value. Batches can be small, so count their rows.
+#[derive(Default)]
+pub(super) struct RangePoll(usize);
+
+impl RangePoll {
+    /// Call with the rows of each batch. The first few thousand rows are free.
+    #[inline]
+    pub(super) fn interrupted(&mut self, rows: usize) -> bool {
+        self.0 += rows;
+        if self.0 <= DISTINCT_POLL_MASK {
+            return false;
+        }
+        self.0 = 0;
+        budget::exhausted(0)
+    }
+}
 
 /// Check a row or byte cap before each distinct value. Interrupts alone can be batched.
 #[inline]
@@ -4175,6 +4221,97 @@ mod distinct_scan_tests {
             assert!(hits.windows(2).all(|w| w[0] < w[1]));
             let (ids, _) = skipscan_distinct(pending, &[None; 3], 1).unwrap();
             assert!(ids.windows(2).all(|w| w[0] < w[1]));
+        }
+    }
+
+    #[test]
+    fn distinct_ids_match_a_rebuilt_store_in_every_order() {
+        use std::fmt::Write;
+        let mut data = String::from("<urn:s0> <urn:gone> <urn:o0> .\n");
+        for i in 0..3000 {
+            writeln!(data, "<urn:s{}> <urn:p{}> <urn:o{}> .", i % 700, i % 3, i % 11).unwrap();
+        }
+        let insert = "<urn:s1> <urn:p1> <urn:new> .\n<urn:new> <urn:p0> <urn:o3> .";
+        for g in [
+            Graph::load_str(&data, "ntriples").unwrap(),
+            Graph::load_str_compressed(&data, "ntriples").unwrap(),
+        ] {
+            for (pending, fresh, _) in pending_cases(&g, insert, "<urn:s0> <urn:gone> <urn:o0> .") {
+                let row = fresh.store().scan(&[None; 3]).rows[5];
+                for bound in 0..7usize {
+                    let pattern = std::array::from_fn(|c| (bound >> c & 1 == 1).then_some(row[c]));
+                    let scan = fresh.store().scan(&pattern);
+                    for c in (0..3).filter(|&c| pattern[c].is_none()) {
+                        let mut want: Vec<_> = scan.rows.iter().map(|r| scan.to_spo(r)[c]).collect();
+                        want.sort_unstable();
+                        want.dedup();
+                        for g in [&pending, &fresh] {
+                            assert_eq!(collect_var_ids_sorted(g, &pattern, c).as_ref(), Some(&want));
+                            if let Some((ids, _)) = skipscan_distinct(g, &pattern, c) {
+                                assert_eq!(ids, want);
+                            }
+                        }
+                    }
+                }
+                let predicate = |iri| oxrdf::NamedNode::new_unchecked(iri);
+                let ends = PathEnds::NONE;
+                for props in [&["urn:p0"][..], &["urn:p1", "urn:absent"], &["urn:gone"]] {
+                    let props: Vec<_> = props.iter().map(|p| predicate(*p)).collect();
+                    assert_eq!(
+                        negated_property_pairs(&pending, &props, ends).unwrap(),
+                        negated_property_pairs(&fresh, &props, ends).unwrap()
+                    );
+                    assert_eq!(
+                        predicate_pairs(&pending, &props[0], ends).unwrap(),
+                        predicate_pairs(&fresh, &props[0], ends).unwrap()
+                    );
+                }
+                let nodes = graph_nodes(&fresh).unwrap();
+                assert_eq!(graph_nodes(&pending).unwrap(), nodes);
+                for name in ["urn:s0", "urn:o0", "urn:new", "urn:gone", "urn:p0"] {
+                    let id = pending.id_of(&predicate(name).into());
+                    assert_eq!(
+                        id.is_some_and(|id| is_graph_node(&pending, id)),
+                        id.is_some_and(|id| nodes.contains(&id)),
+                        "{name}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// One value can cover the whole range, so the values found so far do not
+    /// change from one check to the next.
+    #[test]
+    fn a_long_run_of_one_value_can_be_cancelled() {
+        use std::fmt::Write;
+        let mut data = String::new();
+        for i in 0..40_000 {
+            writeln!(data, "<urn:s{i}> <urn:p> <urn:o{i}> .").unwrap();
+        }
+        let p = oxrdf::NamedNode::new_unchecked("urn:p");
+        let other = [oxrdf::NamedNode::new_unchecked("urn:q")];
+        let compressed = Graph::load_str_compressed(&data, "ntriples").unwrap();
+        let mut pending = Graph::load_str(&data, "ntriples").unwrap();
+        pending
+            .apply_delta_nquads("<urn:s7> <urn:p> <urn:o> .", "")
+            .unwrap();
+        let ends = PathEnds::NONE;
+        type Read<'a> = (&'a str, &'a dyn Fn(&Graph) -> bool);
+        let reads: [Read; 5] = [
+            ("anchor", &|g| collect_var_ids_sorted(g, &[None; 3], 1).is_some()),
+            ("distinct", &|g| skipscan_distinct(g, &[None; 3], 1).is_some()),
+            ("predicate", &|g| predicate_pairs(g, &p, ends).is_ok()),
+            ("negated", &|g| negated_property_pairs(g, &other, ends).is_ok()),
+            ("nodes", &|g| graph_nodes(g).is_ok()),
+        ];
+        for g in [&compressed, &pending] {
+            for (name, read) in reads {
+                assert!(read(g), "{name}");
+                bind_join_run_grouping::cancel_at(0..1, 1, |budget| {
+                    budget::with_budget(budget, || assert!(!read(g), "{name}"));
+                });
+            }
         }
     }
 

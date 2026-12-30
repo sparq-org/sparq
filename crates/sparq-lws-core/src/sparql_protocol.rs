@@ -328,25 +328,21 @@ pub(crate) fn evaluate(
             }
             (RESULTS_JSON, json)
         }
-        Query::Construct { .. } => {
-            require_acceptable(headers, N_TRIPLES)?;
-            let triples =
-                sparq_engine::construct_prepared_with_budget(&authorized.graph, &prepared, budget)
-                    .map_err(failure)?;
-            (N_TRIPLES, sparq_engine::triples_to_ntriples(&triples))
-        }
-        Query::Describe { .. } if describe => {
-            require_acceptable(headers, N_TRIPLES)?;
-            let triples =
-                sparq_engine::describe_prepared_with_budget(&authorized.graph, &prepared, budget)
-                    .map_err(failure)?;
-            (N_TRIPLES, sparq_engine::triples_to_ntriples(&triples))
-        }
-        Query::Describe { .. } => {
+        Query::Describe { .. } if !describe => {
             return Err(ServerError::BadRequest(
                 "the query-only v1 endpoint supports SELECT, ASK, and CONSTRUCT".to_owned(),
             )
             .into());
+        }
+        Query::Construct { .. } | Query::Describe { .. } => {
+            require_acceptable(headers, N_TRIPLES)?;
+            let ntriples = sparq_engine::construct_ntriples_prepared_with_budget(
+                &authorized.graph,
+                &prepared,
+                budget,
+            )
+            .map_err(failure)?;
+            (N_TRIPLES, ntriples)
         }
     };
 
@@ -386,6 +382,33 @@ impl ParsedQuery {
             let admitted: std::collections::BTreeSet<&str> =
                 graph_names.iter().map(String::as_str).collect();
             named.retain(|name| admitted.contains(name.as_str()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// N-Triples escapes make this literal's text larger than the terms the query builds.
+    #[test]
+    fn the_budget_covers_the_serialized_graph() {
+        let data = format!("<urn:s> <urn:p> \"{}\" .", "\\u0001".repeat(10_000));
+        let data = dataset(&data, Vec::new()).unwrap();
+        for query in ["CONSTRUCT WHERE { ?s ?p ?o }", "DESCRIBE <urn:s>"] {
+            let run = |max_bytes| {
+                let parsed = ParsedQuery {
+                    query: SparqlParser::new().parse_query(query).unwrap(),
+                    versions: Vec::new(),
+                };
+                let budget = sparq_engine::QueryBudget {
+                    max_bytes: Some(max_bytes),
+                    ..sparq_engine::QueryBudget::unlimited()
+                };
+                evaluate(parsed, &data, &HeaderMap::new(), &budget, true)
+            };
+            assert!(run(70_000).is_ok(), "{query}");
+            assert!(matches!(run(40_000), Err(QueryRefusal::TooMuchWork)), "{query}");
         }
     }
 }

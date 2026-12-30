@@ -361,8 +361,8 @@ impl Rewrite<'_> {
 }
 
 /// Apply the per-pattern GRAPH wrap to a parsed query, with a graph-variable prefix
-/// that cannot collide with any user variable: lengthen until it appears nowhere in
-/// the original query text.
+/// that cannot collide with any user variable, as it appears nowhere in the original
+/// query text.
 fn wrap_query(q: &mut Query, original: &str, output: Output) {
     let pattern = match q {
         Query::Select { pattern, .. }
@@ -370,12 +370,27 @@ fn wrap_query(q: &mut Query, original: &str, output: Output) {
         | Query::Describe { pattern, .. }
         | Query::Ask { pattern, .. } => pattern,
     };
-    let mut prefix = "__sg".to_owned();
-    while original.contains(&prefix) {
-        prefix.push('x');
-    }
-    let mut fresh = Fresh { prefix, n: 0, output };
+    let mut fresh = Fresh { prefix: unused_prefix(original), n: 0, output };
     wrap_in_graph(pattern, &mut fresh, false);
+}
+
+/// `__sg`, or `__sg<n>_` with the smallest `n` for which `query` does not contain it. The names
+/// stay short whatever the query holds, because every wrapped pattern repeats one.
+fn unused_prefix(query: &str) -> String {
+    const PREFIX: &str = "__sg";
+    if !query.contains(PREFIX) {
+        return PREFIX.to_owned();
+    }
+    let used: std::collections::HashSet<usize> = query
+        .split(PREFIX)
+        .skip(1)
+        .filter_map(|rest| {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            rest[..digits].parse().ok()
+        })
+        .collect();
+    let n = (0..).find(|n| !used.contains(n)).expect("fewer numbers are used than there are");
+    format!("{PREFIX}{n}_")
 }
 
 struct Fresh {
@@ -553,10 +568,31 @@ fn visit_exists(e: &mut Expression, f: &mut dyn FnMut(&mut GraphPattern)) {
 // `tests/union_default_graph.rs`; these pin the STRING-rewrite contract directly.
 #[cfg(test)]
 mod opt_in_tests {
-    use super::{wrap_for_view_opt_in, UNION_DEFAULT_GRAPH_IRI};
+    use super::{wrap_for_view, wrap_for_view_opt_in, UNION_DEFAULT_GRAPH_IRI};
 
     fn from_reserved(body: &str) -> String {
         format!("SELECT ?t FROM <{}> WHERE {{ {} }}", UNION_DEFAULT_GRAPH_IRI, body)
+    }
+
+    /// The names of the added variables are new to the query, and short whatever it holds.
+    #[test]
+    fn added_variables_are_new_and_short() {
+        for (query, name) in [
+            ("SELECT * { ?s ?p ?o }", "?__sg0 "),
+            ("SELECT * { ?__sg0 ?p ?o }", "?__sg1_0 "),
+            ("SELECT * { ?__sg0_0 ?__sg1 ?__sg3_0 }", "?__sg2_0 "),
+            ("SELECT * { ?__sg0__sg1_0 ?p ?o }", "?__sg2_0 "),
+        ] {
+            let out = wrap_for_view(query).unwrap();
+            assert!(out.contains(&format!("GRAPH {name}")), "{query}: {out}");
+        }
+        let long = format!("SELECT * {{ ?__sg{} ?p ?o . {} }}", "x".repeat(50_000), "?s ?p ?o . ".repeat(500));
+        assert!(wrap_for_view(&long).unwrap().len() < 4 * long.len());
+        // Many numbers in use cost one scan, not one for each number.
+        let many: String = (0..100_000).map(|i| format!(" ?__sg{i}_")).collect();
+        let start = std::time::Instant::now();
+        assert!(wrap_for_view(&format!("SELECT{many} {{ ?s ?p ?o }}")).unwrap().contains("?__sg100000_0"));
+        assert!(start.elapsed().as_secs() < 20);
     }
 
     #[test]

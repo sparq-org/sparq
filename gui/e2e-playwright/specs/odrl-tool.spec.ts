@@ -21,6 +21,7 @@
 // Determinism rules: NO waitForTimeout; web-first assertions only.
 
 import { test, expect, readIpcLog } from "../support/index.ts";
+import { policyChecks } from "../support/insights.ts";
 
 /** Set a React-controlled textarea via the native setter + input event. */
 async function setTextareaValue(
@@ -50,6 +51,10 @@ async function setTextareaValue(
 }
 
 test.describe("odrl tool", () => {
+  test("checks conflicts and compares both ways as the policy changes", async ({ page }) => {
+    await policyChecks(page);
+  });
+
   // The tauriMock auto-fixture navigates to "/" and waits for engine ready before each test.
 
   test("a prohibition flips a previously visible named graph to hidden in the preview pane", async ({

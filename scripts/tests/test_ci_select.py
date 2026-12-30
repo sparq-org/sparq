@@ -746,16 +746,13 @@ class MapSafeChangeClassTests(unittest.TestCase):
         self.assertEqual(cs.classify_change(["site/index.tsx"], []), "engine")
 
     def test_first_match_wins_keeps_the_zk_anchor_engine(self):
-        # sq-1s2.4 attributes two site/ files to sparq-zk-compose with entries that
-        # sit BEFORE the `site/**` safe entry. A `crates = [...]` first match is not
-        # a safe verdict, so the anchor edit still classifies engine and re-runs the
-        # drift guard.
+        # The entry for the site's age encodings sits BEFORE the `site/**` safe entry. A
+        # `crates = [...]` first match is not a safe verdict, so a change of the file
+        # still classifies engine and re-runs sparq-zk-compose's drift test.
+        anchor = "site/src/data/zk-age-operand-enc.generated.json"
+        self.assertEqual(cs.classify_change([anchor], self.real_map), "engine")
         self.assertEqual(
-            cs.classify_change(["site/src/lib/zk-prover.ts"], self.real_map), "engine"
-        )
-        self.assertEqual(
-            cs.classify_change(["site/scripts/capture-zk-manifest.mjs"], self.real_map),
-            "engine",
+            cs.classify_change(["site/src/lib/zk-prover.ts"], self.real_map), "map-safe"
         )
 
     def test_a_safe_entry_cannot_rescue_a_full_run_trigger(self):
@@ -1249,6 +1246,17 @@ class RealMetadataShapeTests(unittest.TestCase):
                 self.assertIn(f"{crate}-wasm", sel.affected)
                 self.assertIn(f"{crate}-wasm", cs._LANE_SEEDS["wasm"])
                 self.assertTrue(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]))
+
+    def test_workbench_plans_and_lineage_run_their_wasm_bundles(self):
+        for name in ("fedclient", "prov"):
+            bundle = f"sparq-{name}-wasm"
+            for crate in (f"sparq-{name}", bundle):
+                with self.subTest(crate=crate):
+                    sel = cs.select([f"crates/{crate}/src/lib.rs"], self.meta)
+                    self.assertEqual(sel.mode, "selected")
+                    self.assertIn(bundle, sel.affected)
+                    self.assertIn(bundle, cs._LANE_SEEDS["wasm"])
+                    self.assertTrue(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]))
 
     def test_hdt_only_pr_skips_fuzz_and_wasm(self):
         # Neither the fuzz seeds nor the browser bundles depend on HDT.

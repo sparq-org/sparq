@@ -377,6 +377,13 @@ expression used in `sh:resultPath`. A path or node expression may nest up to
 A deeper one is an ill-formed construct, and so is one that refers to the same
 blank nodes so often that its parsed form is far larger than the shapes graph.
 References between shapes have no such limit.
+A list that very many shapes share, such as one `sh:in` list, is read a limited number of
+times. So are texts over 256 bytes and the queries of shapes, where each byte of a query counts
+16 times, so thousands of shapes that each use several components with long queries can be refused.
+A constraint beyond that is an ill-formed construct too, and `ShapesModel::is_incomplete` is
+true. `report.conforms` is then false, even without a result; `conforms_with_disallowed` and
+`conforms_violations_only` look at the results only, so check `is_incomplete` before you use them.
+`Inference::capped` is true when a rule was left out.
 
 ## Common recipes
 

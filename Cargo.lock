@@ -2127,7 +2127,7 @@ dependencies = [
  "float_next_after",
  "geo-types",
  "geographiclib-rs",
- "i_overlay 4.5.2",
+ "i_overlay",
  "log",
  "num-traits",
  "rand 0.10.1",
@@ -2710,15 +2710,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "i_float"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "519b2780a1187eeed09145e5d168863c87f0d704abe84084206ebd897f99c6dc"
-dependencies = [
- "libm",
-]
-
-[[package]]
 name = "i_key_sort"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2731,23 +2722,11 @@ dependencies = [
 name = "i_overlay"
 version = "4.5.2"
 dependencies = [
- "i_float 1.16.0",
+ "i_float",
  "i_key_sort",
- "i_shape 1.18.0",
- "i_tree 0.18.0",
+ "i_shape",
+ "i_tree",
  "rayon",
-]
-
-[[package]]
-name = "i_overlay"
-version = "7.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf284de04038af713dad8b4a88d2bc97f1c8c0a87fc1f43e28e3b965d0136d9e"
-dependencies = [
- "i_float 3.0.0",
- "i_key_sort",
- "i_shape 3.0.0",
- "i_tree 0.19.0",
 ]
 
 [[package]]
@@ -2756,16 +2735,7 @@ version = "1.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bfa9eac533d7509a8ab87672b60ac610c17240f9ea4851d26227689fdfe349c8"
 dependencies = [
- "i_float 1.16.0",
-]
-
-[[package]]
-name = "i_shape"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90b2ee7bae072887c579a2f2fd2a7fa1c29cceecfae1998ef940061c5570afff"
-dependencies = [
- "i_float 3.0.0",
+ "i_float",
 ]
 
 [[package]]
@@ -2773,12 +2743,6 @@ name = "i_tree"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4804bdc1dc124eb7e1aa9e144ecc04096bcf787a10a15fa44af682b51f0f6cce"
-
-[[package]]
-name = "i_tree"
-version = "0.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e9d4a992a9fe83130f41ceacceac3bb116a4355dfc9c8d6ecea4f1e4b4c6caf"
 
 [[package]]
 name = "iana-time-zone"
@@ -5836,7 +5800,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-acbench"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "hex",
  "oxrdf 0.3.3",
@@ -5847,7 +5811,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-algos"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "proptest",
@@ -5857,7 +5821,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-arrow"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -5873,7 +5837,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-bench"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "libc",
  "oxigraph",
@@ -5887,7 +5851,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-canon"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "base16ct 1.0.0",
  "digest 0.10.7",
@@ -5908,7 +5872,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-cli"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "bzip2",
  "flate2",
@@ -5937,7 +5901,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-codec"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "bzip2",
  "flate2",
@@ -5947,7 +5911,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-conformance"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxjsonld",
  "oxrdf 0.3.3",
@@ -5974,7 +5938,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-conformance-floors"
-version = "0.1.10"
+version = "0.2.0"
 
 [[package]]
 name = "sparq-control-name"
@@ -5982,7 +5946,7 @@ version = "0.1.0"
 
 [[package]]
 name = "sparq-core"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "fs4",
  "hashbrown 0.17.2",
@@ -6007,7 +5971,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-crdt"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "fs4",
  "oxrdf 0.3.3",
@@ -6023,7 +5987,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-difftest"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "bigdecimal",
  "num-bigint 0.5.1",
@@ -6035,7 +5999,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-dl-wasm"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf 0.3.3",
@@ -6047,7 +6011,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-e2ee-ng"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "chacha20poly1305",
  "curve25519-dalek",
@@ -6066,18 +6030,19 @@ dependencies = [
 
 [[package]]
 name = "sparq-e2ee-ng-broker"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "fs4",
  "proptest",
  "sha2 0.10.9",
  "sparq-e2ee-ng",
  "tempfile",
+ "tungstenite",
 ]
 
 [[package]]
 name = "sparq-e2ee-sync"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "fs4",
  "getrandom 0.2.17",
@@ -6090,11 +6055,12 @@ dependencies = [
  "sparq-e2ee-ng-broker",
  "sparq-engine",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]
 name = "sparq-engine"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
@@ -6121,7 +6087,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine-serialize"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
@@ -6134,7 +6100,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine-service"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "proptest",
@@ -6147,7 +6113,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-fedclient"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
@@ -6163,8 +6129,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-fedclient-wasm"
+version = "0.2.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "oxiri",
+ "oxttl 0.2.3",
+ "serde",
+ "serde_json",
+ "sparq-core",
+ "sparq-fedclient",
+ "sparq-fedplan",
+ "wasm-bindgen",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "sparq-fedplan"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "foldhash 0.2.0",
@@ -6175,7 +6157,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-fedplan-mpc"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "sparq-fedplan",
@@ -6184,7 +6166,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-fedplan-wasm"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf 0.3.3",
@@ -6197,7 +6179,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-forms"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf 0.3.3",
@@ -6211,7 +6193,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-forms-wasm"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "sparq-forms",
@@ -6221,13 +6203,12 @@ dependencies = [
 
 [[package]]
 name = "sparq-geo"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "crs-definitions",
  "geo",
  "geo-types",
- "i_overlay 4.5.2",
- "i_overlay 7.0.2",
+ "i_overlay",
  "oxrdf 0.3.3",
  "proj4rs",
  "proptest",
@@ -6245,7 +6226,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-geo-wasm"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "geo",
  "getrandom 0.3.4",
@@ -6260,7 +6241,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-gpu"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "pollster",
@@ -6270,7 +6251,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-hdt"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "bzip2",
  "crc",
@@ -6288,7 +6269,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-http3"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "axum",
  "bytes",
@@ -6307,7 +6288,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-introspect"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf 0.3.3",
@@ -6322,7 +6303,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "html5ever",
  "oxiri",
@@ -6332,14 +6313,14 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld-registry"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "sparq-jsonld",
 ]
 
 [[package]]
 name = "sparq-kb"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
@@ -6535,7 +6516,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-lws-wasm"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -6567,7 +6548,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-mcp"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
@@ -6586,7 +6567,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-merkle-suite"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "ark-ff",
  "ed25519-dalek",
@@ -6608,7 +6589,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-metamorph"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "percent-encoding",
@@ -6622,7 +6603,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-mpc"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "chacha20 0.10.2",
  "ed25519-dalek",
@@ -6646,7 +6627,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-n3-patch"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
@@ -6655,7 +6636,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-nlq"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "proptest",
@@ -6671,7 +6652,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-parse"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "proptest",
@@ -6681,7 +6662,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-policy"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "sparq-conformance-floors",
@@ -6692,17 +6673,20 @@ dependencies = [
 
 [[package]]
 name = "sparq-policy-wasm"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
+ "serde_json",
+ "sparq-core",
  "sparq-policy",
+ "sparq-solid",
  "wasm-bindgen",
  "wasm-bindgen-test",
 ]
 
 [[package]]
 name = "sparq-prov"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
@@ -6714,8 +6698,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-prov-wasm"
+version = "0.2.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "js-sys",
+ "oxrdf 0.3.3",
+ "serde",
+ "serde_json",
+ "sparq-core",
+ "sparq-engine",
+ "sparq-prov",
+ "wasm-bindgen",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "sparq-py"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -6733,11 +6733,11 @@ dependencies = [
 
 [[package]]
 name = "sparq-query-protocol"
-version = "0.1.10"
+version = "0.2.0"
 
 [[package]]
 name = "sparq-reason"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxiri",
  "oxrdf 0.3.3",
@@ -6755,7 +6755,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-reason-diff"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "sparq-core",
  "sparq-reason",
@@ -6763,7 +6763,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-reason-dl"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "num-bigint 0.5.1",
@@ -6781,7 +6781,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-reason-el"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "rustc-hash 2.1.5",
@@ -6791,7 +6791,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-reason-ql"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
@@ -6804,7 +6804,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-reason-wasm"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf 0.3.3",
@@ -6817,7 +6817,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-rsp"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "proptest",
@@ -6832,7 +6832,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-rsp-wasm"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf 0.3.3",
@@ -6845,7 +6845,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-secprop-vocab"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
@@ -6853,7 +6853,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-serve"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "oxrdf 0.3.3",
@@ -6865,7 +6865,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-server"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "axum",
@@ -6912,7 +6912,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-shacl"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
@@ -6930,7 +6930,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-shacl-wasm"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf 0.3.3",
@@ -6942,7 +6942,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-shaclc"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
@@ -6952,7 +6952,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-sim"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "proptest",
@@ -6963,7 +6963,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-solid"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf 0.3.3",
@@ -6996,7 +6996,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "hashbrown 0.17.2",
@@ -7009,7 +7009,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-terse"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "proptest",
@@ -7021,7 +7021,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-text"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "icu_normalizer",
  "oxrdf 0.3.3",
@@ -7041,7 +7041,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-text-wasm"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf 0.3.3",
@@ -7054,7 +7054,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-trust"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "getrandom 0.4.2",
@@ -7073,7 +7073,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-vc"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -7100,7 +7100,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-vectors"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "getrandom 0.3.4",
@@ -7124,7 +7124,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-vectors-wasm"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
@@ -7140,7 +7140,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-wac-oracle"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "sparq-core",
  "sparq-policy",
@@ -7149,7 +7149,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-wasm"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.3.4",
@@ -7171,7 +7171,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-whir"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "ark-bn254",
  "ark-ff",
@@ -7189,7 +7189,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-wrapper"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "oxrdf 0.3.3",
  "sparq-core",
@@ -7197,7 +7197,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -7228,7 +7228,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-acir"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "ark-ec",
  "ark-ed-on-bn254",
@@ -7249,7 +7249,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-compose"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "libc",
@@ -7263,7 +7263,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-exact"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -7297,7 +7297,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-exact-wasm"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "ark-bn254",
  "ark-ff",
@@ -7319,7 +7319,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-query"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -7349,7 +7349,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-query-wasm"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.3.4",
@@ -7370,7 +7370,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-result-wasm"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.3.4",
@@ -7388,7 +7388,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zkrdf"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "bls12_381",
  "bls12_381_plus",
@@ -7414,6 +7414,7 @@ dependencies = [
  "sparq-jsonld",
  "sparq-spargebra",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]

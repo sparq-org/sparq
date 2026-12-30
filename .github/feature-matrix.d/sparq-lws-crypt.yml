@@ -17,3 +17,10 @@
   crate: "sparq-lws-crypt"
   features: "azure-kv"
   test: true
+
+# The attested wrapper's renewal, expiry, back-off and forwarding rules (issue #7191) run on
+# a paused clock, and only with this feature on.
+- name: "sparq-lws-crypt (attested)"
+  crate: "sparq-lws-crypt"
+  features: "attested"
+  test: true

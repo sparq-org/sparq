@@ -46,7 +46,8 @@ export const WEB_FEDERATION_MESSAGE =
  * native engine (which evaluates it identically), never to a wrong answer.
  */
 export function queryUsesService(sparql: string): boolean {
-  return /\bSERVICE\b/i.test(blankLiteralsCommentsAndIris(sparql));
+  // Not a variable or part of a prefixed name.
+  return /(?<![?$:\w-])SERVICE(?![:\w-])/i.test(blankLiteralsCommentsAndIris(sparql));
 }
 
 /**

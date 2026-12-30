@@ -1654,7 +1654,7 @@ impl<'a> Validator<'a> {
             ),
             None => (shape.severity.clone(), shape.messages.clone()),
         };
-        ValidationResult {
+        self.limits.counted(ValidationResult {
             focus_node: focus.clone(),
             path: shape.path.clone(),
             value,
@@ -1666,7 +1666,7 @@ impl<'a> Validator<'a> {
             messages,
             default_message: message,
             details: Vec::new(),
-        }
+        })
     }
 
     /// (sq-0mjfd) The reifiers of the asserted triple
@@ -2952,7 +2952,7 @@ impl<'a> Validator<'a> {
             .severity
             .clone()
             .unwrap_or_else(|| shape.severity.clone());
-        ValidationResult {
+        crate::limits::Limits::current().counted(ValidationResult {
             focus_node: focus,
             // A bound ?path overrides the shape's path; otherwise inherit the
             // (property-shape) path, if any.
@@ -2971,7 +2971,7 @@ impl<'a> Validator<'a> {
             },
             default_message: fields.default_message,
             details: Vec::new(),
-        }
+        })
     }
 
     fn batch_query(constraint: &SparqlConstraint, foci: usize) -> Option<&PreparedSparql> {
@@ -3195,7 +3195,8 @@ impl<'a> Validator<'a> {
                 None => return, // no usable validator for this shape kind (lenient)
             },
         };
-        let messages = validator.messages.clone();
+        let messages = &validator.messages;
+        let limits = self.limits.clone();
         let component_iri = match &comp.node {
             Term::NamedNode(n) => n.as_str().to_string(),
             // A blank-node component has no IRI for sh:sourceConstraintComponent;
@@ -3229,15 +3230,18 @@ impl<'a> Validator<'a> {
                 // One ASK per value node; ASK=false (constraint not satisfied) is a
                 // violation reported on that value (SHACL §6.3).
                 for v in values {
+                    if limits.stopped(out.len()) {
+                        break;
+                    }
                     let mut bindings: Vec<(&str, &Term)> = vec![("this", focus), ("value", v)];
                     bindings.extend(param_bindings.clone().chain(shape_bindings.clone()));
                     if crate::sparql::ask_violates(query, data, &bindings, variables.shapes_graph) {
                         let result_messages =
-                            crate::sparql::substitute_message_bindings(&messages, &bindings);
+                            crate::sparql::substitute_message_bindings(messages, &bindings);
                         let default_message = format!(
                             "Value does not satisfy constraint component <{component_iri}>"
                         );
-                        out.push(ValidationResult {
+                        out.push(limits.counted(ValidationResult {
                             focus_node: focus.clone(),
                             path: shape_path.clone(),
                             value: Some(v.clone()),
@@ -3254,7 +3258,7 @@ impl<'a> Validator<'a> {
                             },
                             default_message,
                             details: Vec::new(),
-                        });
+                        }));
                     }
                 }
             }
@@ -3268,8 +3272,9 @@ impl<'a> Validator<'a> {
                     focus,
                     &bindings,
                     variables.shapes_graph,
-                    &messages,
-                    |fields| ValidationResult {
+                    messages,
+                    |fields| {
+                        limits.counted(ValidationResult {
                         focus_node: focus.clone(),
                         path: fields.path.or_else(|| shape_path.clone()),
                         value: fields.value,
@@ -3286,6 +3291,7 @@ impl<'a> Validator<'a> {
                         },
                         default_message: fields.default_message,
                         details: Vec::new(),
+                        })
                     },
                     out,
                 );

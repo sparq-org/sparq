@@ -82,6 +82,7 @@ pub(crate) fn exit(idx: usize, rows: usize, nanos: u64) {
 
 /// Name the plan only after the provider has accepted it. Geometry paths
 /// can already have added child nodes below this FILTER.
+#[cfg(feature = "spatial-join")]
 pub(super) fn component_join(kind: &str) {
     if enabled() {
         let depth = DEPTH.with(Cell::get);

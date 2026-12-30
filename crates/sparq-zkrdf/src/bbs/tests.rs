@@ -94,7 +94,7 @@ fn the_guest_sum_equals_the_pairing_input_of_the_native_check() {
         let params = Parameters::new(API, sk.public_key(), b"header", n);
         let mut messages: Vec<_> = (0..n).map(|_| random()).collect();
         let sig = params.sign(&sk, &messages).unwrap();
-        assert_eq!(params.sum(&sig, &messages), sig.0 * sk.0);
+        assert_eq!(params.sum(&sig, &messages), sig.0 * sk.scalar());
         messages.reverse();
         let sig = Signature(sig.0, random());
         let expected = params.b(&messages) - sig.0 * sig.1;
@@ -108,7 +108,7 @@ fn collected_pairs_are_valid_only_if_each_pair_is() {
     let pair = |i: usize| {
         let key = &secrets[i];
         let a = Point::random(OsRng);
-        (key.public_key(), a, a * key.0)
+        (key.public_key(), a, a * key.scalar())
     };
     let check = |pairs: &[(PublicKey, Point, Point)]| {
         let mut pairings = Pairings::new();
@@ -143,7 +143,7 @@ fn collected_pairs_are_valid_only_if_each_pair_is() {
 #[test]
 fn the_weights_of_pairs_depend_on_every_input() {
     let pair = |i: u64| {
-        let key = SecretKey(Scalar::from(i));
+        let key = SecretKey::new(Scalar::from(i));
         let point = |j: u64| Point::generator() * Scalar::from(j);
         (key.public_key(), point(i + 1), point(i + 2))
     };

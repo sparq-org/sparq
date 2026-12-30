@@ -7,6 +7,45 @@ use sparq_e2ee_ng::broker_protocol::{
 use sparq_e2ee_ng::error::{Error as NgError, Result as NgResult};
 use sparq_e2ee_ng::ids::{BlockId, CommitId, LogId, TopicId};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::future::Future;
+use std::io;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+/// A framed connection to a broker for callers that must not block, such as a page in a
+/// browser. Every [`BrokerTransport`] is one, too.
+///
+/// A future may be dropped before it is done. No frame may get lost then that a later
+/// call could still have returned, and the connection must go on or fail.
+pub trait AsyncTransport {
+    /// Hand one frame to the transport, as [`BrokerTransport::send`] does.
+    fn send_frame(&mut self, frame: &[u8]) -> impl Future<Output = io::Result<()>>;
+
+    /// The next frame from the broker. `None` means that none arrived in the time this
+    /// transport waits; an error means that the connection is gone.
+    fn next_frame(&mut self) -> impl Future<Output = io::Result<Option<Vec<u8>>>>;
+}
+
+impl<T: BrokerTransport> AsyncTransport for T {
+    async fn send_frame(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.send(frame)
+    }
+    async fn next_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.recv()
+    }
+}
+
+/// Run a future over a [`BrokerTransport`]. That blocks instead of waiting, so the
+/// future is done when it was polled once, unless the store has to be waited for.
+pub(crate) fn finish<R>(future: impl Future<Output = Result<R, Error>>) -> Result<R, Error> {
+    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => output,
+        Poll::Pending => Err(Error::StoreIo(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "this store needs `sync_async`",
+        ))),
+    }
+}
 
 /// Patience with a broker and its transport.
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +113,20 @@ pub struct Connection<T> {
 impl<T: BrokerTransport> Connection<T> {
     /// Negotiate with the broker at the other end of `link`.
     pub fn open(link: T, limits: ConnectionLimits) -> Result<Self, Error> {
+        finish(Self::open_async(link, limits))
+    }
+
+    /// Wait for the transport once, and say whether something was announced or
+    /// retired since the last [`Client::sync`](crate::Client::sync), which is what
+    /// to call then. The broker may stay silent, so sync from time to time anyway.
+    pub fn wait(&mut self) -> Result<bool, Error> {
+        finish(self.wait_async())
+    }
+}
+
+impl<T: AsyncTransport> Connection<T> {
+    /// [`Self::open`] without blocking.
+    pub async fn open_async(link: T, limits: ConnectionLimits) -> Result<Self, Error> {
         let mut connection = Connection {
             link,
             client: BrokerClient::new(limits.max_frame_bytes),
@@ -82,18 +135,16 @@ impl<T: BrokerTransport> Connection<T> {
             requests_left: limits.max_requests_per_sync,
             news: false,
         };
-        match connection.ask(|c| Ok(c.hello()))? {
+        match connection.ask(|c| Ok(c.hello())).await? {
             Response::HelloAck(_) => Ok(connection),
             _ => Err(unexpected()),
         }
     }
 
-    /// Wait for the transport once, and say whether something was announced or
-    /// retired since the last [`Client::sync`](crate::Client::sync), which is what
-    /// to call then. The broker may stay silent, so sync from time to time anyway.
-    pub fn wait(&mut self) -> Result<bool, Error> {
+    /// [`Self::wait`] without blocking. The future may be dropped to do something else.
+    pub async fn wait_async(&mut self) -> Result<bool, Error> {
         if !self.news {
-            if let Some(frame) = self.link.recv().map_err(Error::Transport)? {
+            if let Some(frame) = self.link.next_frame().await.map_err(Error::Transport)? {
                 self.receive(&frame)?;
             }
         }
@@ -116,16 +167,18 @@ impl<T: BrokerTransport> Connection<T> {
     }
 
     /// Send a request until it is answered; every request may be repeated.
-    pub(crate) fn ask(
+    pub(crate) async fn ask(
         &mut self,
         make: impl Fn(&mut BrokerClient) -> NgResult<(u64, Vec<u8>)>,
     ) -> Result<Response, Error> {
         self.requests_left = self.requests_left.checked_sub(1).ok_or(Error::Paused)?;
         for _ in 0..self.limits.attempts {
             let (id, frame) = make(&mut self.client)?;
-            self.link.send(&frame).map_err(Error::Transport)?;
+            let sent = self.link.send_frame(&frame).await;
+            sent.map_err(Error::Transport)?;
             for _ in 0..self.limits.max_frames_per_answer {
-                let Some(frame) = self.link.recv().map_err(Error::Transport)? else {
+                let frame = self.link.next_frame().await;
+                let Some(frame) = frame.map_err(Error::Transport)? else {
                     break;
                 };
                 match self.receive(&frame)? {
@@ -143,18 +196,18 @@ impl<T: BrokerTransport> Connection<T> {
             }
             self.client.abandon(id);
         }
-        Err(Error::Transport(std::io::ErrorKind::TimedOut.into()))
+        Err(Error::Transport(io::ErrorKind::TimedOut.into()))
     }
 
-    pub(crate) fn request(&mut self, request: &Request) -> Result<Response, Error> {
-        self.ask(|c| c.request(request))
+    pub(crate) async fn request(&mut self, request: &Request) -> Result<Response, Error> {
+        self.ask(|c| c.request(request)).await
     }
 
     /// Make room for other topics.
-    pub(crate) fn close_topics(&mut self) -> Result<(), Error> {
+    pub(crate) async fn close_topics(&mut self) -> Result<(), Error> {
         let opened = self.remotes.iter().filter(|(_, remote)| remote.opened);
         for topic in opened.map(|(topic, _)| *topic).collect::<Vec<_>>() {
-            self.request(&Request::TopicUnsub { topic })?;
+            self.request(&Request::TopicUnsub { topic }).await?;
             if let Some(remote) = self.remotes.get_mut(&topic) {
                 (remote.opened, remote.subscribed) = (false, false);
             }
@@ -168,7 +221,7 @@ impl<T: BrokerTransport> Connection<T> {
     }
 
     /// Fetch blocks. Returns those the broker has.
-    pub(crate) fn blocks(
+    pub(crate) async fn blocks(
         &mut self,
         topic: TopicId,
         ids: Vec<BlockId>,
@@ -185,10 +238,11 @@ impl<T: BrokerTransport> Connection<T> {
                 _ => None,
             },
         )
+        .await
     }
 
     /// Fetch the blocks with these digests.
-    pub(crate) fn by_digest(
+    pub(crate) async fn by_digest(
         &mut self,
         topic: TopicId,
         digests: Vec<CommitId>,
@@ -201,9 +255,10 @@ impl<T: BrokerTransport> Connection<T> {
             } => Some((found, deferred)),
             _ => None,
         })
+        .await
     }
 
-    fn fetch<Id: Ord + Copy>(
+    async fn fetch<Id: Ord + Copy>(
         &mut self,
         ids: Vec<Id>,
         mut sink: impl FnMut(OpaqueBlock),
@@ -216,7 +271,8 @@ impl<T: BrokerTransport> Connection<T> {
             chunk.iter().for_each(|id| {
                 left.remove(id);
             });
-            let (found, deferred) = parts(self.request(&make(chunk))?).ok_or_else(unexpected)?;
+            let answer = self.request(&make(chunk)).await?;
+            let (found, deferred) = parts(answer).ok_or_else(unexpected)?;
             found.into_iter().for_each(&mut sink);
             left.extend(deferred);
         }
@@ -224,7 +280,11 @@ impl<T: BrokerTransport> Connection<T> {
     }
 
     /// Upload blocks in as few requests as the broker allows.
-    pub(crate) fn put(&mut self, topic: TopicId, blocks: Vec<OpaqueBlock>) -> Result<(), Error> {
+    pub(crate) async fn put(
+        &mut self,
+        topic: TopicId,
+        blocks: Vec<OpaqueBlock>,
+    ) -> Result<(), Error> {
         let session = self.client.session().ok_or_else(unexpected)?;
         let max_bytes = session.limits.max_message_bytes.saturating_sub(1024);
         let max_ids = self.max_ids();
@@ -239,10 +299,11 @@ impl<T: BrokerTransport> Connection<T> {
                 }
                 batch.extend(blocks.next());
             }
-            self.request(&Request::BlocksPut {
+            let request = Request::BlocksPut {
                 topic,
                 blocks: batch,
-            })?;
+            };
+            self.request(&request).await?;
         }
         Ok(())
     }

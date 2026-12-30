@@ -158,6 +158,20 @@ cargo run -p sparq-e2ee-ng-broker -- --listen 127.0.0.1:9425 \
   --journal ./broker.journal --admin-key <64 hex digits>
 ```
 
+For browsers, build with `--features websocket` and add a second listener. It serves the same
+topics under the same limits, with one protocol frame in each binary message:
+
+```sh
+cargo run -p sparq-e2ee-ng-broker --features websocket -- --listen 127.0.0.1:9425 \
+  --listen-ws 127.0.0.1:9426 --allow-origin https://app.example
+```
+
+- No page can connect until `--allow-origin` names its origin; `*` lets all pages in. This keeps
+  strange pages from using a broker that only their visitor can reach. It is not an access control:
+  programs can send any origin, and those that send none are served.
+- Pages on `https:` can connect only to `wss:`, so the TLS proxy must also forward WebSocket.
+- In code: `Server::with_websocket(listener, origins)`.
+
 Without `--journal` it stores in memory only, and without `--admin-key` anyone who can connect
 can create topics. The journal is one append-only file; a change is acknowledged after it is
 synced to disk. The daemon writes the file anew at every start, before it serves anything, and
@@ -265,12 +279,15 @@ sealed commits, a local dataset, and SPARQL over it. Its
 [README](../../crates/sparq-e2ee-sync/README.md) has a complete example and its limits.
 
 ```rust,ignore
-use sparq_e2ee_sync::{Access, Branch, Client, Connection, ConnectionLimits, FileStore, Settings};
+use sparq_e2ee_sync::{BranchKeys, Client, Connection, ConnectionLimits, FileStore, Invitation, Settings};
 
-// `branch` and the access of every epoch come from the admin and are yours to keep: the
-// store holds no keys. `first: None` if you have no access to epoch 0.
-let branch = Branch { trust, first: Some(epoch_0_authority) };
-let access = [Access { capability, admission: Some(admission_grant) }];
+// The admin. The keys open the admin's own client, too: `keys.admin()`.
+let keys = BranchKeys::generate(["alice"], validity)?;             // names are only for the admin
+keep(&keys.encode());                                              // secret, and the only copy
+let (alice, bob) = (keys.writer("alice")?.encode(), keys.reader(Epoch::ZERO)?.encode());
+
+// A member. Keep the invitation where you keep secrets: the store holds no keys.
+let Invitation { branch, access } = Invitation::decode(&alice)?;
 let mut client = Client::open(FileStore::open("./replica")?, branch, &access, Settings::default())?;
 
 client.update("INSERT DATA { <urn:a> <urn:p> 1 }", &budget)?;     // stored, not yet published
@@ -280,6 +297,9 @@ let answer = client.query("SELECT * { ?s ?p ?o }", &budget)?;      // local, nev
 println!("at {:?}, missing {:?}", answer.at, answer.gaps);
 ```
 
+- An invitation is a secret, and its recipient trusts the admin key in it. Hand it over on a channel
+  that nobody else can read, and where the recipient can tell that it comes from the admin.
+  `Invitation::join` puts those to several epochs together.
 - Show `gaps`. If they are empty, nothing is *known* to be missing; the broker can still have
   hidden a commit that nobody refers to.
 - `report.complete` is false if the broker refused or rate-limited something, or if an own commit is
@@ -289,11 +309,30 @@ println!("at {:?}, missing {:?}", answer.at, answer.gaps);
   `client.graph()` do not refuse `SERVICE`.
 - To follow a branch, call `connection.wait()` and `sync` when it returns true, and `sync` from
   time to time anyway.
-- To remove a member, `sync`, then `client.begin_epoch(&next_access, publishers, policy)` with a
-  fresh topic and read secret, `sync`, and give the others access to the new epoch, which they
-  `import`. Keep `next_access` first: without it the store does not open again. Do not give access
-  before the `sync`: members then wait for an epoch that nobody can fetch.
-- `EpochClosed` from `begin_epoch`: another device of the admin began that epoch. `sync` and follow it.
+- Where a thread must not block, put the client in a `RefCell`, implement `AsyncTransport`, and
+  await `Client::sync_async(&client, &mut connection, unix_now)`. Never hold a borrow of the client
+  across an `await` of your own. Between two steps, `query` answers from the dataset as it was before, and
+  `update`, `import` and `begin_epoch` work. If `report.complete` is false because of such an edit,
+  sync again. Dropping the future is safe, and the connection stays usable.
+- A `Store` that cannot write to disk at once implements `persisted`. An edit is saved once
+  `client.persisted().await` returns `Ok`; `sync_async` waits for that before it publishes.
+- To remove a member or to add a writer, make the keys of the next epoch, with the writers that it
+  has from then on. In this order:
+
+  ```rust
+  client.sync(&mut connection, unix_now)?;            // the admin's; edits it lacks will not count
+  let next = keys.next_epoch(["alice", "carol"], validity)?;
+  keep(&next.encode());                               // without it the store does not open again
+  next.begin(&mut client, HistoryPolicy::HistoryRekeyed)?;
+  client.sync(&mut connection, unix_now)?;            // before anybody is invited
+  let carol = next.writer("carol")?;                  // starts from a snapshot
+  ```
+
+  Members that stay `import` each `access` of their new invitation. Whoever gets none is removed.
+  `Client::begin_epoch` does the same with access that you issued yourself.
+- When `report.refused` has `NotAdmitted`, the validity may be over: invite again from
+  `keys.renew(validity)`.
+- `EpochClosed` from `begin`: another device of the admin began that epoch. `sync` and follow it.
 - If `conflicting_transitions()` is not empty, two devices began the same epoch, or somebody else has
   the admin key. Members agree once they have access to both epochs. Begin another
   epoch, since the losing one may have been meant to remove a member.

@@ -102,7 +102,8 @@ pub enum FactDomain {
 /// validation report. Constructs the shapes graph never declares (or declares
 /// ill-formed — e.g. an unparsable path) are skipped rather than failing; use
 /// [`validate_strict`] to report ill-formed constructs as a failure instead
-/// (the W3C test-suite `sht:Failure` outcome). (sq-11a)
+/// (the W3C test-suite `sht:Failure` outcome). (sq-11a) If a limit left out a part of the
+/// shapes graph ([`ShapesModel::is_incomplete`]), the report doesn't conform.
 ///
 /// SHACL queries use a validation-scoped function registry containing the shapes'
 /// custom functions. This temporarily replaces any ambient engine function registry;
@@ -223,12 +224,15 @@ fn validate_asserted_with_model(
         source_component: i.predicate.clone(),
         message: i.message.clone(),
     }));
-    ValidationReport::with_diagnostics(
+    let mut report = ValidationReport::with_diagnostics(
         results,
         diagnostics,
         severity,
         model.conformance_disallows(),
-    )
+    );
+    // What was left out could have failed.
+    report.conforms &= !model.incomplete;
+    report
 }
 
 fn pre_binding_diagnostics(
@@ -245,7 +249,8 @@ fn pre_binding_diagnostics(
 ///
 /// [`FactDomain::Asserted`] is identical to [`validate`].
 /// [`FactDomain::AssertedPlusInferred`] first computes the SHACL-AF rule
-/// fixpoint, then validates `data ∪ inferred`. The input graph is not mutated.
+/// fixpoint, then validates `data ∪ inferred`. The input graph is not mutated. The report
+/// doesn't conform if the rules were cut short ([`rules::Inference::capped`]).
 #[cfg(feature = "shacl-af")]
 pub fn validate_with_domain(data: &Graph, shapes: &Graph, domain: FactDomain) -> ValidationReport {
     let model = ShapesModel::parse(shapes);
@@ -270,6 +275,8 @@ pub fn validate_with_domain_and_model(
             let inference = rules::apply_rules_with_model(data, shapes, model);
             let expanded = rules::expand_graph(data, &inference.triples);
             let mut report = validate_with_model(&expanded, model);
+            // A triple that no rule inferred could have made it fail.
+            report.conforms &= !inference.capped;
             report
                 .diagnostics
                 .extend(pre_binding_diagnostics(&inference.failures));
@@ -467,14 +474,7 @@ pub fn sparql_constraint_executions() -> u64 {
 /// Loads a Turtle document into a [`Graph`], resolving relative IRIs against
 /// `base`.
 pub fn load_turtle_with_base(text: &str, base: &str) -> Result<Graph, String> {
-    let parser = oxttl::TurtleParser::new()
-        .with_base_iri(base)
-        .map_err(|e| e.to_string())?;
-    let mut triples = Vec::new();
-    for t in parser.for_slice(text.as_bytes()) {
-        triples.push(t.map_err(|e| e.to_string())?);
-    }
-    Ok(graph_from_triples(triples))
+    Graph::load_str_with_base(text, "turtle", base)
 }
 
 #[cfg(test)]

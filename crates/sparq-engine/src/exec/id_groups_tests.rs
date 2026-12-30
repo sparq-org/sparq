@@ -44,17 +44,8 @@ const POOL: &str = r#"
 const PREFIXES: &str = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> PREFIX : <urn:> ";
 
 /// The largest size at which the reduced grid still walks every member kind.
+/// Above it, one member kind per shape runs, rotated by `(shape + size) % kinds`.
 const SMALL: usize = 700;
-
-/// Whether the differentials of this crate walk every combination of their axes.
-///
-/// Set `SPARQ_FULL_DIFFERENTIALS` for that. The suites that run after a merge set it; the
-/// pull-request check does not. Unset, the cheap cases still run in full, and the expensive
-/// ones, which are nearly all of the cost, take turns. Here the sizes above `SMALL` run against
-/// ONE member kind per shape, rotated by `(shape + size) % kinds`.
-pub(super) fn full_differential_grid() -> bool {
-    std::env::var_os("SPARQ_FULL_DIFFERENTIALS").is_some_and(|v| !v.is_empty())
-}
 
 struct Rng(u64);
 
@@ -124,7 +115,7 @@ fn id_folds_match_the_general_path() {
     let vars = ["g", "h", "i", "v", "w"].map(Variable::new_unchecked).to_vec();
     let shapes = ["", "?g", "?g ?h", "?i ?h ?g", "?none", "?none ?h", "?h ?none ?g"];
     let sizes = [(0, 1), (1, 1), (40, 5), (700, 90), (2500, 3), (2500, 1500)];
-    let full = full_differential_grid();
+    let full = super::full_differential_grid();
     let mut rng = Rng(7);
     let mut checked = 0;
     let mut cases = 0;
@@ -799,6 +790,73 @@ fn long_members_reach_the_deadline_check() {
     }
 }
 
+/// Comparing counts too: twelve members can be read, but not also compared.
+#[test]
+fn long_comparisons_reach_the_deadline_check() {
+    let cancelled = crate::QueryBudget::cancelled_by(std::sync::Arc::new(true.into()));
+    let long = "x".repeat(20_000);
+    let mut ttl = String::from(PREFIXES);
+    for i in 10..22 {
+        ttl.push_str(&format!(":s :iri <urn:{long}{long}{i}> ; :tag \"{long}{i}\"@en ; :text \"{long}{long}{i}\" .\n"));
+        ttl.push_str(&format!(":s :time \"2020-01-01T00:00:00.{long}{i}\"^^xsd:dateTime .\n", long = "1".repeat(40_000)));
+        ttl.push_str(&format!(":s :tied \"1.{}\"^^xsd:decimal .\n", "0".repeat(i)));
+    }
+    ttl.push_str(&format!(":s :tie \"1.{}\"^^xsd:decimal .\n", "0".repeat(100_000)));
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let objects = |name: &str| -> Vec<Id> {
+        let p = graph.dict().lookup(&oxrdf::NamedNode::new_unchecked(format!("urn:{name}")).into());
+        graph.iter_ids().filter(|t| t[1] == p).map(|t| t[2]).collect()
+    };
+    let tied = [objects("tie"), objects("tied")].concat();
+    let local = LocalVocab::for_dataset(&graph);
+    let terms = Terms { graph: &graph, local: &local };
+    for (kind, ids) in [("iri", objects("iri")), ("tag", objects("tag")), ("text", objects("text")),
+                        ("time", objects("time")), ("tied", tied)] {
+        for fold in [Fold::Min, Fold::Max] {
+            let run = |ids: &[Id]| {
+                let mut work = Work { meter: Meter { limits: budget::snapshot(), read: 0 }, ids: Vec::new(), bits: Vec::new() };
+                work.group(&terms, &Plan { fold, col: Some(0), arg: None, distinct: false }, ids).is_ok()
+            };
+            budget::with_query_budget(&cancelled, Default::default(), false, || {
+                assert!(run(&ids[..2]), "{kind}");
+                // MAX moves on to the last of equal members, so the long number is compared once.
+                assert_eq!(run(&ids), kind == "tied" && fold == Fold::Max, "{kind}");
+            });
+        }
+    }
+}
+
+/// Folding looks at the deadline however little each group holds.
+#[test]
+fn small_groups_reach_the_deadline_check() {
+    let graph = Graph::load_str("<urn:a> <urn:b> 1.5 .", "turtle").unwrap();
+    let id = graph.iter_ids().next().unwrap()[2];
+    let mut local = LocalVocab::for_dataset(&graph);
+    let cancelled = crate::QueryBudget::cancelled_by(std::sync::Arc::new(true.into()));
+    for (groups, done) in [(9, true), (20_000, false)] {
+        budget::with_query_budget(&cancelled, Default::default(), false, || {
+            let result = resolve(&graph, &mut local, groups, false, |_, _, _| Ok(Answer::Member(id)));
+            assert_eq!(result.is_ok(), done, "{groups} groups folded in row order");
+        });
+    }
+    for fold in [Fold::Min, Fold::Max, Fold::Sum, Fold::CountDistinct, Fold::Concat(",")] {
+        let plan = Plan { fold, col: Some(0), arg: None, distinct: false };
+        // Counting takes less per member than the others.
+        let many = if fold == Fold::CountDistinct { 300_000 } else { 20_000 };
+        for (groups, members, done) in [(9, 1, true), (60_000, 1, false), (1, 9, true), (1, many, false)] {
+            let ids = vec![id; members];
+            for parallel in [false, true] {
+                budget::with_query_budget(&cancelled, Default::default(), false, || {
+                    let result = resolve(&graph, &mut local, groups, parallel, |work, local, _| {
+                        work.group(&Terms { graph: &graph, local }, &plan, &ids)
+                    });
+                    assert_eq!(result.is_ok(), done, "{groups} groups of {members}");
+                });
+            }
+        }
+    }
+}
+
 /// Rows that are already there are still read a few blocks at a time.
 #[test]
 fn reading_rows_reaches_the_deadline_check() {
@@ -839,7 +897,7 @@ fn correlated_and_traced_scans_decline() {
     local.substitute_exists_domains = true;
     assert_eq!(run(&mut local), (false, true));
     let mut local = LocalVocab::for_dataset(&graph);
-    local.correlation.insert(Variable::new_unchecked("s"), oxrdf::NamedNode::new_unchecked("urn:a").into());
+    local.correlation.insert(Variable::new_unchecked("s"), std::sync::Arc::new(oxrdf::NamedNode::new_unchecked("urn:a").into()));
     assert_eq!(run(&mut local), (false, false));
     let _trace = trace::install();
     assert_eq!(run(&mut LocalVocab::for_dataset(&graph)), (false, true));

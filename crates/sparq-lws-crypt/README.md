@@ -75,6 +75,7 @@ AES-256-GCM with a fresh random nonce and canonical context AAD, and its `kek_id
 
 `--features aws-kms` adds `AwsKmsKeyProvider`: KMS `GenerateDataKey`/`Decrypt` under an `EncryptionContext` of `{pod, scheme}`, signed with SigV4 from the workload identity's credentials. KMS rotation keeps the key id, so `rewrap` only checks such records; one under the previous key moves through `ReEncrypt`, which needs its own grants.
 `--features azure-kv` adds `AzureKeyVaultKeyProvider`: Key Vault / Managed HSM `wrapKey`/`unwrapKey` over a managed identity. Those operations take no additional authenticated data, so the provider wraps an unkeyed commitment to the `KeyContext` with the data key and compares it after unwrapping. A wrapped key it issued fails closed under any other pod or scheme, but only `A256KW` also shows who made one (see the threat model). `rewrap` unwraps and wraps again, so a record moves to the current key version or, from the previous key, to another key or vault.
+`--features attested` adds `AttestedKeyProvider`, for a KEK that a key service releases only against platform evidence and for a limited time. A backend implements `AttestedRelease`; none is included yet and the server has no setting for it ([design](../../research/lws-confidential-computing.md)). Without a first grant there is no provider, and a background task renews the grant before it ends. If that keeps failing, the grant is dropped at its end and every call fails with `AttestationUnavailable` or `ReleaseDenied`. Removing a measurement from the key policy does not reach a grant or data key that a process already holds.
 
 Each provider's `kek_id`, payload framing and refusal rules are on its type. Requests go through the `HttpTransport` seam; the default client follows no redirects and caps response bodies. A refused request logs its status and the service's error code through `tracing`, never its message, URL, credentials or key. Throttling, request timeouts, server errors and lost connections are tried again a few times after short jittered waits. The whole operation ends within twice the per-request `timeout`, and any other answer is final. These calls need a Tokio runtime with its timer enabled.
 
@@ -84,8 +85,7 @@ Each provider's `kek_id`, payload framing and refusal rules are on its type. Req
 ### Key lifecycle
 
 The hard limit is **2^32 seal attempts per DEK**, using random 96-bit nonces; rotate early.
-`Dek::seal_count()` includes failed attempts after reservation, and its atomic counter cannot wrap
-past the limit across callers sharing a `Dek`. Import a conservative lifetime count with `Dek::new`;
+`Dek::seal_count()` includes failed attempts after reservation, and its atomic counter cannot wrap past the limit across callers sharing a `Dek`. Import a conservative lifetime count with `Dek::new`;
 persist reservations before use or rotate on restart. Independently imported copies have separate counters, exhausted keys stay readable, and a heavily used KEK must be rotated too.
 
 ### Server integration and KEK rotation
@@ -111,7 +111,7 @@ is research tracked in [#2567](https://github.com/sparq-org/sparq/issues/2567). 
 ## 📚 Learn more
 
 [Solid/LWS server skill](../../skills/solid-lws-server/SKILL.md): server integration status.
-Run `cargo test -p sparq-lws-crypt` (add `--features aws-kms,azure-kv` for the provider contract
+Run `cargo test -p sparq-lws-crypt` (add `--features aws-kms,azure-kv,attested` for the provider contract
 tests) for vectors, tampering, parser properties, nonce uniqueness and key-file permissions.
 `tests/vectors/e1.json` holds public test-only keys and deterministic vectors checked through private nonce hooks and cross-checked with an independent AES-GCM implementation. Deterministic nonces are absent from the public API.
 

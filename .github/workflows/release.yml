@@ -471,6 +471,9 @@ jobs:
           npm run build:rsp-wasm
           npm run build:geo-wasm
           npm run build:vectors-wasm
+          npm run build:policy-wasm
+          npm run build:prov-wasm
+          npm run build:fedclient-wasm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-tool-bundles
@@ -483,6 +486,9 @@ jobs:
             crates/sparq-rsp-wasm/pkg
             crates/sparq-geo-wasm/pkg
             crates/sparq-vectors-wasm/pkg
+            crates/sparq-policy-wasm/pkg
+            crates/sparq-prov-wasm/pkg
+            crates/sparq-fedclient-wasm/pkg
 
   # ---- 1d. Tauri desktop GUI bundles (UNSIGNED) ----
   # sq-8n1c: build the cross-platform Tauri 2 desktop INSTALLERS — .dmg (+ .app)
