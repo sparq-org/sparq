@@ -42,8 +42,8 @@ pub fn table_cell(c:crate::expr_term_contract::TermCell)->TermCell {
 pub fn boolean<let A:u32,let VA:u32,let R:u32,let V:u32>(input:Table<A,VA>,columns:[u32;V],target:u32,predicates:[crate::ops_core::Boolean;A],out:Table<R,V>){
     check_table(input);assert(target<V,"BIND column");let mut rows=[[unbound();V];A];let mut take=[false;A];
     for i in 0..A {if i<input.len {
-        let (value,_error)=crate::expr_to_term::boolean::<SuiteEncoder>(crate::expr_core::truth(predicates[i].value,predicates[i].is_error));
-        assert(!value.capacity,"BIND capacity");let mut row=project_row(input.rows[i],columns);assert(!row[target].bound,"BIND target already bound");row[target]=table_cell(value.value);
+        let value=if predicates[i].is_error {unbound()} else {crate::ops_text::boolean(predicates[i].value)};
+        let mut row=project_row(input.rows[i],columns);assert(!row[target].bound,"BIND target already bound");row[target]=value;
         rows[i]=row;take[i]=true;
     }}
     assert_sorted(rows,take,out);

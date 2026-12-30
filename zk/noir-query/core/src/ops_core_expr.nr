@@ -113,22 +113,11 @@ fn ebv(value: Value) -> (Lane<bool>, bool) {
     if value.is_boolean { value.boolean } else { key_ebv(value.term) }
 }
 
-// Both possible literal encodings are public. Derive them with the suite
-// encoder once, then constrain the per-row choice and error padding.
-fn boolean_cell(value: bool) -> TermCell {
-    let (cell, _) = crate::expr_to_term::boolean::<crate::ops_closed_extend::SuiteEncoder>(
-        truth(value, false),
-    );
-    crate::ops_closed_extend::table_cell(cell.value)
-}
-
 fn as_cell(v: Value) -> TermCell {
     if v.is_boolean {
         let (value, err) = v.boolean;
         assert(!value.capacity, "computed Boolean capacity");
-        let yes = comptime { boolean_cell(true) };
-        let no = comptime { boolean_cell(false) };
-        if err { unbound() } else if value.value { yes } else { no }
+        if err { unbound() } else { crate::ops_text::boolean(value.value) }
     } else { v.term }
 }
 
@@ -523,14 +512,14 @@ fn opened_rows<
 fn scalar_boolean_terms_at_row_capacity() {
     let mut input = crate::table::empty::<64, 1>();
     input.len = 64;
-    input.rows[63][0] = boolean_cell(false);
+    input.rows[63][0] = crate::ops_text::boolean(false);
     let steps = [
         Step { op: 0, a: 0, b: 0, parameter: 0, comparison: 0 },
         Step { op: 9, a: 0, b: 0, parameter: 0, comparison: 0 },
     ];
     let cells = terms(input, [unbound()], [0], steps);
-    let yes = boolean_cell(true);
-    let no = boolean_cell(false);
+    let yes = crate::ops_text::boolean(true);
+    let no = crate::ops_text::boolean(false);
     for i in 0..64 {
         assert(crate::table::equal_cell(cells[i], if i == 63 { yes } else { no }));
     }
@@ -570,7 +559,7 @@ fn opened_stamp_compares_by_instant_in_both_directions_and_lists() {
     }
     let member = Step { op: 8, a: 0, b: 0, parameter: 0, comparison: 0 };
     let mut parameters = [target; 16];
-    parameters[0] = boolean_cell(true);
+    parameters[0] = crate::ops_text::boolean(true);
     let steps = [load, member];
     let reads = [none, (1, 0, false)];
     // A member of another kind differs. One without a value is an error,

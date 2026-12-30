@@ -7,9 +7,16 @@ use crate::suite_constants::{DT_LANGSTRING, DT_STRING};
 use crate::table::{TermCell, unbound};
 use std::collections::bounded_vec::BoundedVec;
 
-pub(crate) fn boolean(value: bool) -> TermCell {
+fn encoded(value: bool) -> TermCell {
     let (term, _) = crate::expr_to_term::boolean::<SuiteEncoder>(crate::expr_core::truth(value, false));
     table_cell(term.value)
+}
+
+// Both terms are public, so a row only selects one of them.
+pub(crate) fn boolean(value: bool) -> TermCell {
+    let yes = comptime { encoded(true) };
+    let no = comptime { encoded(false) };
+    if value { yes } else { no }
 }
 
 pub(crate) fn tagged<let L: u32, let G: u32>(
@@ -30,18 +37,20 @@ pub(crate) fn is_string(dt: Field) -> bool {
 }
 
 // A string that holds U+0000, U+FFFE or U+FFFF has no value: XML has none of
-// these characters. The spelling is well-formed UTF-8.
+// these characters. The spelling is well-formed UTF-8, with zero padding.
 pub(crate) fn ill_typed<let L: u32>(text: BoundedVec<u8, L>) -> bool {
-    let mut bad = false;
-    let mut last = [0; 2];
+    let mut filled: Field = 0;
+    // The product is zero if any three bytes are EF BF BE or EF BF BF.
+    let mut product: Field = 1;
+    let mut last = 0;
     for i in 0..L {
         let b = text.get_unchecked(i);
-        let used = i < text.len();
-        let end = (last == [0xef, 0xbf]) & ((b == 0xbe) | (b == 0xbf));
-        bad = bad | (used & ((b == 0) | end));
-        last = [last[1], b];
+        filled += (b != 0) as Field;
+        last = last * 256 + b as Field;
+        if i >= 3 { last -= text.get_unchecked(i - 3) as Field * 0x1000000; }
+        if i >= 2 { product *= (last - 0xefbfbe) * (last - 0xefbfbf); }
     }
-    bad
+    (filled != text.len() as Field) | (product == 0)
 }
 
 // Neither text holds U+0000.
@@ -361,4 +370,30 @@ pub fn change_case<let R: u32, let L: u32, let D: u32, let G: u32, let T: u32>(
         }
     }
     result
+}
+
+#[test]
+unconstrained fn strings_without_a_value() {
+    let check = |bytes: [u8; 5], len: u32| ill_typed(BoundedVec::from_parts_unchecked(bytes, len));
+    for bytes in [[0xef, 0xbf, 0xbd, 0, 0], [97, 0xef, 0xbf, 0xbd, 98], [0xef, 0xbf, 0xbc, 0xef, 0xbe], [97, 0, 0, 0, 0]] {
+        let mut len = 5;
+        while bytes[len - 1] == 0 { len = len - 1; }
+        assert(!check(bytes, len));
+        // The padding is not text, but U+0000 is.
+        if len < 5 { assert(check(bytes, len + 1)); }
+    }
+    assert(!check([0; 5], 0) & check([0; 5], 1) & check([0; 5], 5));
+    assert(check([97, 0, 98, 0, 0], 3) & check([0, 97, 0, 0, 0], 2));
+    for last in [0xbe, 0xbf] {
+        assert(check([0xef, 0xbf, last, 0, 0], 3) & check([97, 0xef, 0xbf, last, 98], 5));
+        assert(check([97, 98, 0xef, 0xbf, last], 5));
+    }
+    assert(!ill_typed(BoundedVec::<u8, 1>::from_array([97])));
+}
+
+#[test]
+fn boolean_terms_are_the_encoded_ones() {
+    for value in [false, true] {
+        assert(crate::table::equal_cell(boolean(std::hint::black_box(value)), encoded(value)));
+    }
 }
