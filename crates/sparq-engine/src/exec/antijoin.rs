@@ -941,10 +941,11 @@ pub(super) fn values_bindings(graph: &Graph, local: &mut LocalVocab, variables: 
     Bindings::unsorted(variables.to_vec(), rows)
 }
 
-pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bindings, var: &Variable, expr: &Expression) -> Result<Bindings, String> {
+pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, b: Bindings, var: &Variable, expr: &Expression) -> Result<Bindings, String> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(exists_value::Resolved { rows, exprs }) = exists_value::resolve(graph, local, &b, &[expr], &[])? {
         let values = extend_rows(graph, local, rows, var, &exprs[0])?;
+        let mut b = b;
         for (row, value) in b.rows.iter_mut().zip(values.rows) {
             row.extend(value.last().copied());
         }
