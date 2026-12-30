@@ -429,6 +429,24 @@ paths = [
   ".github/workflows/container-scan.yml",
 ]
 
+# The image of the Solid server: what it is built, started and scanned with.
+[[suite]]
+workflow = "lws-container.yml"
+hours = 3
+paths = [
+  "crates/sparq-lws-core/Dockerfile",
+  "crates/sparq-lws-core/tests/container-smoke.sh",
+  ".dockerignore",
+  ".trivyignore",
+  ".github/workflows/lws-container.yml",
+]
+
+# The server inside it. A library that the small base image lacks shows only when it starts there.
+[[suite]]
+workflow = "lws-container.yml"
+hours = 24
+paths = ["crates/sparq-lws-core/**", "Cargo.lock"]
+
 [[suite]]
 workflow = "pkg-ingest.yml"
 hours = 3
