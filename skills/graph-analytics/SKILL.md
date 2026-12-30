@@ -17,8 +17,8 @@ decomposition**,
 heuristic, plus feature-gated directed **strongly connected components** and
 boolean **acyclicity checks** and **topological sorting**. It consumes only sparq-core's
 public read API (the borrowing triple-id iterator + dict lookups), holds no graph state of
-its own, and nothing in the workspace depends on it — the default engine build does not
-even compile it.
+its own, and in the workspace only the optional `rank` feature of `sparq-text` uses it — the
+default engine build does not even compile it.
 
 These are **topology** algorithms: every triple `(s, p, o)` becomes one directed edge
 `s → o`, the predicate is **erased**, parallel edges are collapsed, and edges are
@@ -50,8 +50,8 @@ use sparq_algos::{
 };
 
 // Project the RDF graph onto a directed node graph.
-let g = NodeGraph::build(&graph);                          // entities only (literals dropped)
-let g = NodeGraph::build_with(&graph, NodeFilter::All);    // include literal objects as nodes
+let g = NodeGraph::build(&graph);                          // IRIs and blank nodes only
+let g = NodeGraph::build_with(&graph, NodeFilter::All);    // literals and triple terms too
 
 // --- PageRank: stationary distribution, sums to ~1.0, indexed by node index ---
 let ranks = pagerank(&g, PageRankConfig::default());       // d = 0.85, tol 1e-9
@@ -85,14 +85,14 @@ let order = topological_sort(&g)?;                         // canonical DAG orde
 
 | Item | What it gives you |
 | --- | --- |
-| `NodeGraph::build(&graph)` | the directed node view, entities only (literal objects dropped) |
-| `NodeGraph::build_with(&graph, NodeFilter::All)` | view that also makes literal objects nodes |
+| `NodeGraph::build(&graph)` | the directed node view, entities only (literal and triple-term objects dropped) |
+| `NodeGraph::build_with(&graph, NodeFilter::All)` | view that also makes literals and triple terms nodes |
 | `NodeGraph::{len, edge_count, is_empty}` | node / edge counts |
 | `NodeGraph::{out_neighbors, in_neighbors, out_degree, in_degree}(i)` | adjacency by node index |
 | `NodeGraph::{dict_id, index_of, term}` | node index ↔ sparq-core dict `Id` ↔ `oxrdf::Term` |
 | `pagerank(&g, PageRankConfig)` | `Vec<f64>` stationary distribution (sums to ~1.0) |
 | `degree_centrality(&g, Direction)` | `Vec<usize>` raw degree (`In` / `Out` / `Total`) |
-| `degree_centrality_normalized(&g, Direction)` | `Vec<f64>` in `[0,1]` (divided by `n-1`) |
+| `degree_centrality_normalized(&g, Direction)` | `Vec<f64>` in `[0,1]`: edges to other nodes, divided by `n-1` (`In` / `Out`) or `2(n-1)` (`Total`); self-loops don't count |
 | `top_k(&scores, k)` | top-`k` `(node_index, score)`, ties → ascending index |
 | `betweenness_centrality(&g)` | exact unnormalised Brandes score over unordered endpoint pairs; requires `centrality-extended` |
 | `closeness_centrality(&g)` | normalised harmonic mean inverse distance; requires `centrality-extended` |
@@ -110,15 +110,19 @@ let order = topological_sort(&g)?;                         // canonical DAG orde
 - **Topology only.** Predicates are erased and edges are unweighted; parallel edges
   collapse to one. For a per-predicate or weighted analysis, pre-filter the source graph.
 - **Literals are not nodes by default** (`NodeFilter::EntitiesOnly`) — analytics run over
-  the *entity* graph. Pass `NodeFilter::All` to include literal objects. Subjects remain
-  nodes even when their only objects are excluded literals, so data-only entities are
-  isolated nodes in the default projection.
+  the *entity* graph. Triple terms (the objects of `rdf:reifies`) are left out in the same
+  way. Pass `NodeFilter::All` to include both. Subjects remain nodes even when all their
+  objects are excluded, so data-only entities are isolated nodes in the default projection.
+- **One graph.** The view covers the default graph. For a named graph, build it from
+  `graph.named_graph(&name)`.
 - **Deterministic.** PageRank uses uniform init + fixed iteration order (no RNG); WCC is
   exact; `top_k` and `label_propagation` use ascending-index/label tie-breaks, so repeated
   runs on the same graph give identical results. Label propagation is still a *heuristic*
   (it does not optimise modularity and a connected component may split into several LP
   communities — or, on dense graphs, collapse into one); WCC is the exact answer to
-  "which entities are connected at all".
+  "which entities are connected at all". Blank nodes are ordered by label, and Turtle's
+  anonymous nodes (`[]`, collections) get new labels on every load, so tie-breaks between
+  them can differ from one load to the next.
 - **Extended centrality uses weak topology.** Betweenness, closeness, and k-core decomposition
   treat each directed edge as an undirected connection. Betweenness and closeness traverse each
   directed edge in either direction, like WCC and label propagation. A reciprocal edge is
@@ -135,7 +139,9 @@ let order = topological_sort(&g)?;                         // canonical DAG orde
   Both are deterministic, with ascending node indices fixing component ids and ready-node
   ties. Enable the default-OFF `topology` feature to compile them.
 - **PageRank** handles dangling (out-degree-0) nodes by redistributing their mass
-  uniformly each iteration, so the result is a proper probability distribution.
+  uniformly each iteration, so the result is a proper probability distribution. The default
+  cap of 200 iterations is enough for the default tolerance at `damping: 0.85`; raise
+  `max_iterations` with a higher damping factor.
 - **In-memory.** The `NodeGraph` is built from one pass over `Graph::iter_ids` and held in
   RAM (CSR forward + reverse adjacency keyed by dense `u32` node indices); it does not
   reference the source graph after building, except `term()` which needs the dict.
