@@ -263,6 +263,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
 
+- **sparq-reason:** the RIF/XML importer reads the superclass of a `<Subclass>` formula from
+  `<super>`, as the recommendation has it. Before, it refused such a document and wanted
+  `<sup>`. The strict Turtle reader no longer takes N3's `@true` and `@false`.
+
 ## [0.1.10] - 2026-12-28
 
 A patch release that limits what untrusted RDF, SPARQL, SHACL, N3 and geometry input can
