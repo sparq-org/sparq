@@ -287,6 +287,37 @@ fn a_shortened_list_says_so() {
 }
 
 #[test]
+fn a_very_long_list_is_counted_in_full() {
+    let trig: String = (0..12_000)
+        .map(|i| format!("doc:x {{ :m{i} :memberOf :team . }}\n"))
+        .collect();
+    let config = Config {
+        budget: 200,
+        ..Config::default()
+    };
+    let context = from(&corpus(&trig, Closure::None), &["team"], &config);
+    let group = &context.groups[0];
+    assert_eq!(group.facts.len() + group.hidden, 12_000);
+}
+
+#[test]
+fn types_follow_along_the_classes_under_rdfs() {
+    let c = corpus(
+        "doc:o { :Cat rdfs:subClassOf :Animal . :Animal rdfs:label \"animal\" . }
+         doc:x { :tom a :Cat ; :age 3 . }",
+        Closure::Rdfs,
+    );
+    let context = from(&c, &["tom"], &Config::default());
+    assert!(
+        context.text.contains("  type: Cat [1]; animal [1+2]\n"),
+        "{}",
+        context.text
+    );
+    assert!(context.text.contains("  age: 3 [1]\n"), "{}", context.text);
+    assert_eq!(c.sources().len(), 2);
+}
+
+#[test]
 fn a_fact_of_many_documents_names_a_few() {
     let trig: String = (0..500)
         .map(|i| format!("doc:d{i} {{ :a :knows :b . }}\n"))
@@ -342,6 +373,27 @@ fn made_up_citations_are_found() {
     let context = from(&c, &["a"], &Config::default());
     let check = context.check_citations("Yes [2], since [1+3] and [1, 9]; see [the page] and [x");
     assert_eq!((check.known, check.unknown), (vec![2, 1], vec![3, 9]));
+}
+
+#[test]
+fn the_json_has_the_evidence_of_each_fact() {
+    let c = corpus(
+        "doc:x { :a :knows :b . } doc:o { :knows a owl:SymmetricProperty . }",
+        Closure::OwlRl,
+    );
+    let context = from(&c, &["b"], &Config::default());
+    let json = context.to_json();
+    let facts = json["facts"].as_array().unwrap();
+    let by_subject = |s: &str| facts.iter().find(|f| f["subject"] == s).unwrap();
+    let (stated, inferred) = (by_subject("<http://ex/a>"), by_subject("<http://ex/b>"));
+    assert_eq!(stated["predicate"], "<http://ex/knows>");
+    assert!(stated["premises"].is_null());
+    assert_eq!(stated["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(inferred["premises"].as_array().unwrap().len(), 2);
+    assert_eq!(inferred["sources"], serde_json::json!([1, 2]));
+    assert_eq!(json["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(json["text"], context.text);
+    assert_eq!(json["seeds"][0]["entity"], "<http://ex/b>");
 }
 
 /// Knows that a car and an automobile are the same thing.

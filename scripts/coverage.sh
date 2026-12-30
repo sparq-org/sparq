@@ -272,6 +272,7 @@ PER_COMMIT_CRATES=(
   sparq-n3-patch
   sparq-prov-wasm
   sparq-query-protocol
+  sparq-rag
   sparq-reason-diff
   sparq-reason-dl
   sparq-secprop-vocab
@@ -374,6 +375,7 @@ SHARD_GROUPS=(
     sparq-hdt
     sparq-introspect
     sparq-merkle-suite
+    sparq-rag
     sparq-reason
     sparq-reason-el
     sparq-reason-ql
