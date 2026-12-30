@@ -1,0 +1,14 @@
+{
+ "pr": 8046,
+ "sha": "2336ec5c5de484e3802c4ef977de5a7993d27750",
+ "title": "perf(engine): compile shared parts of the engine once",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
+ "joined": "2026-12-30T11:12:07.507125+00:00",
+ "hold_from": "2026-12-30T11:12:07.507125+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
