@@ -194,6 +194,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   anything is written, when the default graph is in memory over directory-backed named
   graphs, or when the request drops a graph name the dataset stores more than once.
 
+- **sparq-core:** N-Quads and TriG with many small named graphs load much faster on
+  several threads. Each graph was merged through tables of its own for every thread.
 - **sparq-core / sparq-engine:** while a committed journal frame is not fully applied,
   `Graph::check_writable`, `commit_txn_ops` and the update entry points return an error
   until the store is reopened, which recovers the frame. A caller that commits a frame
