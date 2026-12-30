@@ -1,15 +1,14 @@
 {
  "pr": 8036,
- "sha": "8bc19771ee87319664ca3a02f71fa8adfce95641",
+ "sha": "eebf8259ef3a31c2f616b8b9056430512f698a40",
  "title": "feat(engine): measure joins on samples before running them",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
  "joined": "2026-12-30T11:18:38.215090+00:00",
- "hold_from": "2026-12-30T17:08:54.986077+00:00",
+ "hold_from": "2026-12-30T18:14:34.573291+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
