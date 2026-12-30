@@ -1,15 +1,14 @@
 {
  "pr": 8065,
- "sha": "9a931d8e8189ddedec8423acdce579cbf5d816a8",
+ "sha": "d2b2132785b1d26f6e62bf7a5e70bbaa3097150b",
  "title": "feat(blob-object): records that change only under a condition",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNHYNnUxLEctS3Hgm5rL7by",
  "joined": "2026-12-30T19:08:35.854801+00:00",
- "hold_from": "2026-12-30T19:08:35.854801+00:00",
+ "hold_from": "2026-12-30T20:52:40.383129+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7955, which is before it: both change crates/sparq-lws-blob-object/",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
