@@ -78,6 +78,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Indexed GeoSPARQL joins** also run when the filters call other registered `geof:`
+  functions, for example to keep one side within a fixed region, and when the group has a
+  `BIND`, for example for the intersection of the pair. Both used to switch the spatial
+  index off, and the query built the whole cross product (#3066).
 - **Workspace Rust callers** now use `p256` 0.14. The JOSE, SAML and SSI helpers
   in `sparq-lws-authn` and its suites use `p256::PublicKey`. The ECDSA helpers in
   `sparq-vc` and `sparq-zk-answers` use `p256::ecdsa::VerifyingKey` and

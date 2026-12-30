@@ -194,8 +194,11 @@ visit more nodes than there are distinct indexed targets.
 If the rows rule out the index, the engine reuses the evaluated groups.
 Mandatory conjuncts can eliminate rows before the spatial join. The exact
 spatial FILTER checks surviving candidates, including pairs with unindexed bindings.
-An absent function registration, a different dictionary or a filter whose
-evaluation order matters keeps the ordinary plan.
+Those conjuncts may call any registered `geof:` function, for example to keep
+one side within a fixed region. A `BIND` in the same group is evaluated after the
+join, for the pairs that are left.
+An absent function registration, a different dictionary, or a filter or `BIND`
+whose evaluation order matters keeps the ordinary plan.
 
 With `geosparql_rewrite`, write the topology relation as a triple pattern. The
 rewrite combines asserted matches with matches from the corresponding `geof:`

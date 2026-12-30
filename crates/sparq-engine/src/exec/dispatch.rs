@@ -2863,6 +2863,11 @@ pub(super) fn eval_pattern_to(
                 {
                     return Ok(b);
                 }
+                if let Some(b) =
+                    spatial_join::try_below_binds(graph, local, inner, expr, index.as_ref())?
+                {
+                    return Ok(b);
+                }
             }
             let mut b = eval_filter_input(graph, local, inner, expr)?;
             filter_solutions(graph, local, inner, &mut b, expr)?;
