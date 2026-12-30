@@ -84,9 +84,6 @@ mod named_slot_tests;
 pub mod net;
 mod nt;
 pub mod percent;
-// sq-jocpn: the opt-in native byte-level Turtle parser. OFF by default (it names
-// `oxiri` as a dep for byte-identical base resolution) so the lean default / wasm build never
-// links it and the incumbent oxttl Turtle path stays shipped until this drop-in is A/B-validated.
 #[cfg(feature = "native-ttl")]
 mod ttl;
 // sq-yj76l (gh #1121): the opt-in `SharedGraph` server-sharing handle. OFF by
@@ -1209,20 +1206,9 @@ impl Graph {
                 {
                     return parse_turtle_parallel(input);
                 }
-                // (sq-jocpn) The non-parallel build (e.g. wasm) also routes through the
-                // native parser under `native-ttl` — a whole-document parse with no base.
-                #[cfg(all(not(feature = "parallel"), feature = "native-ttl"))]
+                #[cfg(not(feature = "parallel"))]
                 {
-                    let ids = ttl::parse(bytes, None, &mut dict)?;
-                    triples.extend_from_slice(&ids);
-                }
-                #[cfg(all(not(feature = "parallel"), not(feature = "native-ttl")))]
-                {
-                    nesting::check(bytes)?;
-                    for t in TurtleParser::new().for_slice(bytes) {
-                        let t = t.map_err(|e| e.to_string())?;
-                        push_triple!(&t.subject, &t.predicate, &t.object);
-                    }
+                    triples = parse_turtle(bytes, None, &mut dict)?;
                 }
             }
             _ => return Err(unknown_format_err(format)),
@@ -1323,28 +1309,7 @@ impl Graph {
             // (sq-m2pc) Turtle is gated on its explicit alias set, mirroring
             // `parse_to_triples`; an unknown `format` errors instead of parsing as Turtle.
             _ if is_turtle_format(format) => {
-                // (sq-jocpn) Under `native-ttl`, the WITH-BASE serial Turtle path — the
-                // one the W3C TurtleTests conformance ratchet drives (`turtle_suite.rs` calls
-                // `parse_to_triples_with_base`) — runs through the native parser too, so the ratchet
-                // pins the native parser's accept/reject + resolved-term set against oxttl's on the
-                // whole W3C suite. Base resolution is delegated to the same `oxiri` automaton oxttl
-                // uses, so resolved IRIs are byte-identical.
-                #[cfg(feature = "native-ttl")]
-                {
-                    let ids = ttl::parse(bytes, Some(base), &mut dict)?;
-                    triples.extend_from_slice(&ids);
-                }
-                #[cfg(not(feature = "native-ttl"))]
-                {
-                    nesting::check(bytes)?;
-                    let parser = TurtleParser::new()
-                        .with_base_iri(base)
-                        .map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
-                    for t in parser.for_slice(bytes) {
-                        let t = t.map_err(|e| e.to_string())?;
-                        push_triple!(&t.subject, &t.predicate, &t.object);
-                    }
-                }
+                triples = parse_turtle(bytes, Some(base), &mut dict)?;
             }
             _ => return Err(unknown_format_err(format)),
         }
@@ -10467,7 +10432,6 @@ fn finish_sharded(sd: dict::ShardedDict, mut all: Vec<[Id; 3]>) -> (Dict, Vec<[I
 /// to immediately re-borrow `.as_str()` and dispatch right back to `intern_iri`/`intern_blank`.
 /// Here we dispatch on the borrowed component directly: the only allocation left is the one
 /// `intern_*` makes on a genuinely new term (copy into `Box<str>`), which is unavoidable.
-#[cfg(feature = "parallel")]
 #[inline]
 fn intern_subject_ref(dict: &mut Dict, s: &oxrdf::NamedOrBlankNode) -> Id {
     match s {
@@ -10481,7 +10445,6 @@ fn intern_subject_ref(dict: &mut Dict, s: &oxrdf::NamedOrBlankNode) -> Id {
 /// dispatch straight to the component interners with `&str` views; a nested triple term recurses
 /// (its s/p/o are interned first, then the triple is stored by component ids, matching
 /// `Dict::intern(&Term::Triple(_))`). No owned `Term` is built for the common non-triple-term case.
-#[cfg(feature = "parallel")]
 #[inline]
 fn intern_object_ref(dict: &mut Dict, o: &Term) -> Id {
     match o {
@@ -10496,49 +10459,41 @@ fn intern_object_ref(dict: &mut Dict, o: &Term) -> Id {
     }
 }
 
-/// Serial Turtle parse of `bytes` into `dict` — the fallback and the per-chunk worker.
-///
-/// (T1) Interns each S/P/O directly from oxttl's already-parsed BORROWED term views
-/// (`intern_subject_ref` / `intern_iri` / `intern_object_ref`) instead of first materializing an
-/// owned `oxrdf::Term` per component and re-borrowing it in `dict.intern`. oxttl still does all
-/// tokenization, grammar and prefixed-name expansion — this only removes the per-triple `Term`
-/// heap churn between oxttl's output and the dict.
-#[cfg(feature = "parallel")]
-fn parse_turtle_chunk(bytes: &[u8], dict: &mut Dict) -> Result<Vec<[Id; 3]>, String> {
-    // (sq-jocpn) When the opt-in `native-ttl` feature is on, parse this chunk with the
-    // native byte-level Turtle parser instead of oxttl. It is a byte-identical drop-in (same
-    // resolved terms — IRI resolution is delegated to the same `oxiri` automaton oxttl uses — same
-    // triple set, same accept/reject), pinned by the `native_ttl_matches_oxttl` differential and
-    // the W3C TurtleTests ratchet. Anonymous blank-node LABELS differ (as they already do between
-    // two oxttl runs), which the blank-node-isomorphic differential/merge accommodates. No base:
-    // the parallel loader only routes here for base-less documents (the with-base entry point is
-    // its own serial path below), and each chunk carries its own directive snapshot.
+/// Parses a Turtle document, or a chunk of one, on this thread. `dict` must be new.
+fn parse_turtle(bytes: &[u8], base: Option<&str>, dict: &mut Dict) -> Result<Vec<[Id; 3]>, String> {
+    nesting::check(bytes)?;
+    let mut rows = Vec::with_capacity(estimate_turtle_triples(bytes.len()));
     #[cfg(feature = "native-ttl")]
     {
-        ttl::parse(bytes, None, dict)
-    }
-    // (sq-wrn61) Pre-size the output triple Vec to a capacity HINT derived
-    // from the input size, so the append loop does not repeatedly `grow_amortized`
-    // (each growth is a realloc + memcpy of the whole Vec). Profiling the single-thread
-    // incumbent path with `perf` (60 MB / 2.56 M-triple corpus, work box, NON-CANONICAL)
-    // attributes ~53% to oxttl (tokenizer + prefixed-name expansion), ~30% to the dict
-    // intern (`find_iri` hashbrown lookup + key memcmp), and the rest to allocation churn,
-    // of which the un-pre-sized triple Vec's realloc/memcpy is a measurable slice. This is
-    // a PURE capacity hint: it never bounds the parsed count — the Vec still grows if the
-    // estimate is low — so the parse result is byte-for-byte identical.
-    #[cfg(not(feature = "native-ttl"))]
-    {
-        nesting::check(bytes)?;
-        let mut triples = Vec::with_capacity(estimate_turtle_triples(bytes.len()));
-        for t in TurtleParser::new().for_slice(bytes) {
-            let t = t.map_err(|e| e.to_string())?;
-            let s = intern_subject_ref(dict, &t.subject);
-            let p = dict.intern_iri(t.predicate.as_str());
-            let o = intern_object_ref(dict, &t.object);
-            triples.push([s, p, o]);
+        if ttl::parse(bytes, base, dict, &mut rows).is_some() {
+            return Ok(rows);
         }
-        Ok(triples)
+        rows.clear();
+        *dict = Dict::new();
     }
+    parse_turtle_with_oxttl(bytes, base, dict, &mut rows)?;
+    Ok(rows)
+}
+
+/// Interns the terms straight from what `oxttl` returns, without an owned `Term` for each of them.
+fn parse_turtle_with_oxttl(
+    bytes: &[u8],
+    base: Option<&str>,
+    dict: &mut Dict,
+    rows: &mut Vec<[Id; 3]>,
+) -> Result<(), String> {
+    let mut parser = TurtleParser::new();
+    if let Some(base) = base {
+        parser = parser.with_base_iri(base).map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
+    }
+    for triple in parser.for_slice(bytes) {
+        let triple = triple.map_err(|e| e.to_string())?;
+        let subject = intern_subject_ref(dict, &triple.subject);
+        let predicate = dict.intern_iri(triple.predicate.as_str());
+        let object = intern_object_ref(dict, &triple.object);
+        rows.push([subject, predicate, object]);
+    }
+    Ok(())
 }
 
 /// (sq-wrn61) Estimate the triple count of a Turtle document from its byte
@@ -10552,7 +10507,6 @@ fn parse_turtle_chunk(bytes: &[u8], dict: &mut Dict) -> Result<Vec<[Id; 3]>, Str
 /// conservative (large) divisor UNDER-estimates on compact input — still removing most of
 /// the early doublings — while never grossly over-allocating on verbose input. The `+ 1`
 /// keeps the hint non-zero for a pathologically small chunk.
-#[cfg(feature = "parallel")]
 #[inline]
 fn estimate_turtle_triples(byte_len: usize) -> usize {
     // Conservative: assume ~40 bytes per triple. On the compact bench corpus (~23 B/triple)
@@ -10924,7 +10878,7 @@ fn scan_turtle_block(bytes: &[u8], start: usize) -> Option<TurtleBlock> {
     Some(block)
 }
 
-#[cfg(all(test, feature = "parallel", not(feature = "native-ttl")))]
+#[cfg(all(test, feature = "parallel"))]
 thread_local! {
     static TURTLE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -10932,7 +10886,7 @@ thread_local! {
 #[cfg(feature = "parallel")]
 fn turtle_blocks(bytes: &[u8], target: usize) -> Option<Vec<TurtleBlock>> {
     use rayon::prelude::*;
-    #[cfg(all(test, not(feature = "native-ttl")))]
+    #[cfg(test)]
     TURTLE_SCANS.set(TURTLE_SCANS.get() + 1);
 
     // A newline is only a candidate cut. Each non-final block includes
@@ -10957,7 +10911,7 @@ fn turtle_blocks(bytes: &[u8], target: usize) -> Option<Vec<TurtleBlock>> {
     Some(vec![scan_turtle_block(bytes, 0)?])
 }
 
-#[cfg(all(feature = "parallel", not(feature = "native-ttl")))]
+#[cfg(feature = "parallel")]
 mod turtle_lines;
 
 // All partial dictionaries live through routing. Size them from the body
@@ -10984,7 +10938,6 @@ impl TurtleChunks<'_> {
     fn parse(&self, index: usize) -> Result<(Dict, Vec<[Id; 3]>), String> {
         let (end, body) = self.bodies[index];
         let directives = &self.directives[..end];
-        #[cfg(not(feature = "native-ttl"))]
         if let Some(partial) = turtle_lines::parse(directives, body, None) {
             return Ok(partial);
         }
@@ -11010,7 +10963,7 @@ fn turtle_chunk_input<'a>(directives: &[u8], body: &'a [u8]) -> std::borrow::Cow
 #[cfg(feature = "parallel")]
 fn parse_turtle_body(directives: &[u8], body: &[u8]) -> Result<(Dict, Vec<[Id; 3]>), String> {
     let mut dict = Dict::with_capacity(turtle_chunk_capacity(body));
-    parse_turtle_chunk(&turtle_chunk_input(directives, body), &mut dict).map(|rows| (dict, rows))
+    parse_turtle(&turtle_chunk_input(directives, body), None, &mut dict).map(|rows| (dict, rows))
 }
 
 /// Keep group boundaries independent of the scans used to count statements.
@@ -11138,7 +11091,7 @@ fn parse_turtle_parallel(input: impl AsRef<[u8]>) -> Result<(Dict, Vec<[Id; 3]>)
         // little, never wrong). Chunked callers merge into a ShardedDict, so this only
         // applies to the serial branch.
         let mut dict = Dict::with_capacity(estimate_turtle_triples(bytes.len()) / 2);
-        return parse_turtle_chunk(bytes, &mut dict).map(|t| (dict, t));
+        return parse_turtle(bytes, None, &mut dict).map(|t| (dict, t));
     }
     let target = (threads * 4).min(bytes.len() / 8192 + 1).max(1);
     parse_turtle_chunked(input, target)
@@ -11147,7 +11100,6 @@ fn parse_turtle_parallel(input: impl AsRef<[u8]>) -> Result<(Dict, Vec<[Id; 3]>)
 #[cfg(feature = "parallel")]
 fn turtle_partials(bytes: &[u8], target: usize) -> Option<ChunkPartials> {
     use rayon::prelude::*;
-    #[cfg(not(feature = "native-ttl"))]
     if let Some(partials) = turtle_lines::parse_document(bytes, target) {
         return Some(partials);
     }
@@ -11172,14 +11124,14 @@ fn parse_turtle_chunked(
     let bytes = input.as_ref();
     let Some(partials) = turtle_partials(bytes, target) else {
         let mut dict = Dict::new();
-        return parse_turtle_chunk(bytes, &mut dict).map(|t| (dict, t));
+        return parse_turtle(bytes, None, &mut dict).map(|t| (dict, t));
     };
     drop(input);
     // (sq-eq26, T4) Consolidate the per-chunk partial dicts through the SHARED
     // `merge_partials`: serial `merge_remap` on one thread (proven byte-reference the
     // differential oracles pin), but on ≥2 threads the SHARDED `ShardedDict` merge the
     // N-Triples loaders already use — the parallel dict consolidation that breaks the
-    // serial-`merge_remap` ceiling. Turtle's per-chunk parser ([`parse_turtle_chunk`])
+    // serial-`merge_remap` ceiling. Turtle's per-chunk parser ([`parse_turtle`])
     // resets prefix/base/blank-node scope at each chunk boundary and emits FULLY-RESOLVED
     // terms + per-chunk-unique blank-node labels into each partial `Dict` (turtle_chunks
     // only splits where directive snapshots are shared and blank labels can't collide), so
@@ -12708,7 +12660,7 @@ mod tests {
     fn assert_turtle_matches_serial(bytes: &[u8], target: usize) {
         let (dict, triples) = parse_turtle_chunked(bytes, target).unwrap();
         let mut serial = Dict::new();
-        let reference = parse_turtle_chunk(bytes, &mut serial).unwrap();
+        let reference = parse_turtle(bytes, None, &mut serial).unwrap();
         assert_eq!(
             canon_bnodes(&dict, &triples),
             canon_bnodes(&serial, &reference)
@@ -12829,7 +12781,7 @@ mod tests {
         );
         let bytes = doc.as_bytes();
         assert!(turtle_blocks(bytes, 2).unwrap().len() > 1);
-        let expected = parse_turtle_chunk(bytes, &mut Dict::new()).unwrap_err();
+        let expected = parse_turtle(bytes, None, &mut Dict::new()).unwrap_err();
         assert_eq!(parse_turtle_chunked(bytes, 2).err(), Some(expected));
     }
 
@@ -12859,7 +12811,7 @@ mod tests {
         assert!(turtle_chunks(ttl.as_bytes(), 32).is_some(), "blank-node-free doc should fan out");
         let (pd, pt) = parse_turtle_parallel(ttl.as_bytes()).unwrap();
         let mut sd = Dict::new();
-        let st = parse_turtle_chunk(ttl.as_bytes(), &mut sd).unwrap();
+        let st = parse_turtle(ttl.as_bytes(), None, &mut sd).unwrap();
         assert_eq!(decoded(&pd, &pt), decoded(&sd, &st), "parallel split must equal serial");
         assert!(pt.len() >= 3 * miri_n(500));
 
@@ -12958,7 +12910,7 @@ mod tests {
 
         // Pre-sized incumbent path.
         let mut dict = Dict::new();
-        let presized = parse_turtle_chunk(bytes, &mut dict).unwrap();
+        let presized = parse_turtle(bytes, None, &mut dict).unwrap();
 
         // Independent reference: oxttl directly, no capacity hint, interned the same way.
         let mut ref_dict = Dict::new();
@@ -13008,7 +12960,7 @@ mod tests {
             }
             let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), target).unwrap();
             let mut sd = Dict::new();
-            let st = parse_turtle_chunk(ttl.as_bytes(), &mut sd).unwrap();
+            let st = parse_turtle(ttl.as_bytes(), None, &mut sd).unwrap();
             assert_eq!(
                 canon_bnodes(&pd, &pt),
                 canon_bnodes(&sd, &st),
@@ -13185,7 +13137,7 @@ mod tests {
             assert!(chunks.len() > 1, "doc must split into multiple chunks");
             let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), target).unwrap();
             let mut sd = Dict::new();
-            let st = parse_turtle_chunk(ttl.as_bytes(), &mut sd).unwrap();
+            let st = parse_turtle(ttl.as_bytes(), None, &mut sd).unwrap();
             assert_eq!(
                 canon_bnodes(&pd, &pt),
                 canon_bnodes(&sd, &st),
@@ -13302,7 +13254,7 @@ mod tests {
 
         // Serial reference: the single-chunk parser, no sharding.
         let mut sd = Dict::new();
-        let st = parse_turtle_chunk(ttl.as_bytes(), &mut sd).unwrap();
+        let st = parse_turtle(ttl.as_bytes(), None, &mut sd).unwrap();
 
         assert_eq!(
             canon_bnodes(&pd, &pt),
@@ -13366,7 +13318,7 @@ mod tests {
         // …and parse identically to the serial parser.
         let (pd, pt) = parse_turtle_chunked(clean.as_bytes(), 32).unwrap();
         let mut sd = Dict::new();
-        let st = parse_turtle_chunk(clean.as_bytes(), &mut sd).unwrap();
+        let st = parse_turtle(clean.as_bytes(), None, &mut sd).unwrap();
         assert_eq!(canon_bnodes(&pd, &pt), canon_bnodes(&sd, &st), "escaped-# chunked parse must equal serial");
         assert_eq!(pt.len(), miri_n(400));
 
@@ -13394,7 +13346,7 @@ mod tests {
         assert!(chunks.len() > 1, "must fan out across the interspersed @base");
         let (pd, pt) = parse_turtle_chunked(interspersed.as_bytes(), 32).unwrap();
         let mut sd = Dict::new();
-        let st = parse_turtle_chunk(interspersed.as_bytes(), &mut sd).unwrap();
+        let st = parse_turtle(interspersed.as_bytes(), None, &mut sd).unwrap();
         assert_eq!(
             canon_bnodes(&pd, &pt),
             canon_bnodes(&sd, &st),
@@ -13418,7 +13370,7 @@ mod tests {
             }
             let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), target).unwrap();
             let mut sd = Dict::new();
-            let st = parse_turtle_chunk(ttl.as_bytes(), &mut sd).unwrap();
+            let st = parse_turtle(ttl.as_bytes(), None, &mut sd).unwrap();
             assert_eq!(
                 canon_bnodes(&pd, &pt),
                 canon_bnodes(&sd, &st),
@@ -14053,7 +14005,7 @@ mod tests {
             // Reference: the serial oxttl parser rejects it.
             let mut sd = Dict::new();
             assert!(
-                parse_turtle_chunk(src.as_bytes(), &mut sd).is_err(),
+                parse_turtle(src.as_bytes(), None, &mut sd).is_err(),
                 "case {k} should be invalid Turtle (serial oxttl)"
             );
             // The parallel path must reject it too (fan-out + chunk-fail-serial-redo, or a direct
@@ -14070,7 +14022,7 @@ mod tests {
     /// (B4 — sparq-turtle-path REJECTION ORACLE) The public `Graph::parse_to_triples`
     /// `"turtle"` path MUST reject malformed Turtle, and reject EXACTLY what the oxttl serial
     /// parser rejects (oxttl is the differential reference). This is the load-bearing gate for the
-    /// T1 borrowed-slice interner spike: T1 changes how `parse_turtle_chunk` interns oxttl's
+    /// T1 borrowed-slice interner spike: T1 changes how `parse_turtle_with_oxttl` interns oxttl's
     /// already-parsed terms, so it cannot itself accept invalid syntax — but the chunked-vs-serial
     /// byte-identity oracle (`parallel_turtle_bnodes_match_serial`) only proves chunked ≡ serial,
     /// NOT that either rejects what the spec/oxttl rejects. An over-eager accept would be a silent
@@ -14199,7 +14151,7 @@ mod tests {
             return trig_chunks(text.as_bytes(), target).is_some_and(|chunks| chunks.len() > 1);
         }
         let mut dict = Dict::new();
-        let serial = parse_turtle_chunk(text.as_bytes(), &mut dict).map(|rows| (dict, rows));
+        let serial = parse_turtle(text.as_bytes(), None, &mut dict).map(|rows| (dict, rows));
         let load =
             |parsed: Result<_, String>| parsed.map(|(d, rows)| decode(&Graph::build(d, rows)));
         let actual = load(parse_turtle_chunked(text.as_bytes(), target));
@@ -14551,8 +14503,6 @@ mod tests {
             "BASE<http://b/>",
             "base# note\n<http://b/>",
             "PREFIX# note\n: <http://b/>",
-            // The native parser wants whitespace after these keywords.
-            #[cfg(not(feature = "native-ttl"))]
             "@prefix:<http://b/>.@base<http://c/>.",
             ":s x:p :o .@prefix : <http://b/> .",
             ":s x:p <o>.@base <http://b/> .",
@@ -14567,7 +14517,7 @@ mod tests {
             let header = "@prefix : <http://a/> .\n@prefix x: <http://x/> .\n@base <http://z/> .\n";
             let text = format!("{header}{rows}{change}\n{rows}");
             let mut dict = Dict::new();
-            let expected = parse_turtle_chunk(text.as_bytes(), &mut dict).unwrap();
+            let expected = parse_turtle(text.as_bytes(), None, &mut dict).unwrap();
             let decode = |dict: &Dict, rows: &[[Id; 3]]| {
                 let terms = rows.iter().map(|row| row.map(|id| dict.term(id)));
                 terms.collect::<Vec<_>>()

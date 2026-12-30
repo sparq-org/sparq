@@ -160,6 +160,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **sparq-cli, sparq-server:** default builds read RDF/XML files. The streaming and external
   loaders of `sparq-core` read it too, where they took such a file for N-Triples.
+- **sparq-core and everything that loads Turtle:** the `native-ttl` parser is now part of the
+  `parallel` feature, so all default builds load Turtle several times faster on one thread. It
+  leaves a document that it does not read exactly as `oxttl` would to `oxttl`, which also reports
+  the errors (#2765).
 - **sparq-cli:** `--shapes` reads files named `.rdf` and `.owl` as RDF/XML.
 - **sparq-cli:** `dump` exits 2 for an unknown option, and for one without an
   effect on the chosen format. It ignored them.
@@ -299,6 +303,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **sparq-solid:** a very long list of triple patterns in a pod query is answered instead of
   overflowing the stack.
+
+- **@sparq-org/sparq:** the Turtle parser of the browser package accepts exactly what the other
+  builds accept. It took some documents that are not valid Turtle, and a comment that ended with a
+  carriage return hid the statement after it.
 
 - **sparq-solid (`trust-graph`):** a credential admitted for one resource grants access to that
   resource only, from its issue time on.

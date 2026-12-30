@@ -10,7 +10,7 @@ impl Graph {
     /// Loads one UTF-8 file with the same format names and default-graph semantics as
     /// [`load_str`](Self::load_str). Requires `mmap`. With `parallel` on Unix, regular files of
     /// at least 8 MiB can load in chunks. N-Triples works on any number of threads. Turtle
-    /// needs one thread, `native-ttl` off and one statement per line after any directives.
+    /// needs one thread and one statement per line after any directives.
     /// The first Turtle statement must end within the first 2 MiB.
     ///
     /// Each line stays in memory in full. Two batches of partial dictionaries and rows can
@@ -241,7 +241,7 @@ mod tests {
     }
 
     /// What long names expand to is limited, also when no part of the file is read as a whole.
-    #[cfg(all(unix, feature = "parallel", not(feature = "native-ttl")))]
+    #[cfg(all(unix, feature = "parallel"))]
     #[test]
     fn long_names_used_many_times_leave_the_chunks() {
         let dir = ScratchDir::create(&std::env::temp_dir(), "names").unwrap();
@@ -292,7 +292,6 @@ mod tests {
             rows += &format!("_:b{} <urn:q> <urn:o{}> .\n", i % 7, i % 11);
         }
         let header = "# note\n@prefix : <http://a/> .\nPREFIX x: <http://x/>\n";
-        let chunked = cfg!(not(feature = "native-ttl"));
         // (format, header, tail, whether the file is parsed in chunks)
         let cases = [
             ("nt", "# note\n\n", "", true),
@@ -305,9 +304,9 @@ mod tests {
                 false,
             ),
             ("nt", "", "<urn:s> <urn:p> \"unfinished", false),
-            ("ttl", header, "", chunked),
-            ("turtle", header, ":s x:p _:b3 .", chunked),
-            ("text/turtle", header, "_:b3 x:p \"a\"@en .\r\n", chunked),
+            ("ttl", header, "", true),
+            ("turtle", header, ":s x:p _:b3 .", true),
+            ("text/turtle", header, "_:b3 x:p \"a\"@en .\r\n", true),
             ("ttl", header, ":s x:p\n _:b3 .\n", false),
             (
                 "ttl",

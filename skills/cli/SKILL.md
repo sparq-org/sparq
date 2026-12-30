@@ -29,7 +29,7 @@ On Unix with `mmap` and `parallel`, `query` tries chunks for regular uncompresse
 `ntriples` or `n-triples` files of at least 8 MiB with several Rayon threads. If the
 attempt declines, the streaming reader reports any error. One thread, compressed files,
 pipes and `/dev/stdin` use the reader directly. Redirected input starts at the current offset.
-Plain Turtle files of the same size can load in chunks on one thread with `native-ttl` off.
+Plain Turtle files of the same size can load in chunks on one thread.
 After any directives, each statement must fit on a line and the first must finish within
 the first 2 MiB. If the loader cannot verify the cuts or scope, it buffers the whole file.
 A line can fill an entire chunk or file. Two batches of partial dictionaries and rows can

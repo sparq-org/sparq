@@ -555,8 +555,7 @@ mod tests {
     }
 
     /// Malformed input fails with the whole-document parser's own message, positions
-    /// included, wherever the chunks end. Under `native-ttl` another parser reads whole
-    /// Turtle documents, so there the message is compared with the one-chunk load.
+    /// included, wherever the chunks end.
     #[test]
     fn malformed_input_reports_the_whole_document_error() {
         let mut rng = Rng(42);
@@ -583,10 +582,7 @@ mod tests {
         ];
         for (format, tail) in bad {
             let doc = format!("{}{tail}", ok.repeat(3));
-            let mut whole = Graph::load_str(&doc, format).err().unwrap();
-            if cfg!(feature = "native-ttl") && format == "turtle" {
-                whole = load([doc.as_bytes()], format, None, false).err().unwrap();
-            }
+            let whole = Graph::load_str(&doc, format).err().unwrap();
             for _ in 0..60 {
                 let chunks = split(doc.as_bytes(), &mut rng);
                 let got = load(chunks.iter().copied(), format, None, false).err();

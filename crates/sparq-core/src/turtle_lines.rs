@@ -418,7 +418,7 @@ fn simple_name(name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        dict::IRI_SPLITS, parse_turtle_chunk, parse_turtle_chunked, turtle_chunks, turtle_partials,
+        dict::IRI_SPLITS, parse_turtle, parse_turtle_chunked, turtle_chunks, turtle_partials,
         TurtleChunks, TURTLE_SCANS,
     };
 
@@ -474,7 +474,7 @@ mod tests {
                     for (i, (dict, triples)) in partials.into_iter().enumerate() {
                         let mut reference = Dict::new();
                         let expected =
-                            parse_turtle_chunk(&scanned.input(i), &mut reference).unwrap();
+                            parse_turtle(&scanned.input(i), None, &mut reference).unwrap();
                         assert_eq!(triples, expected);
                         assert_same_terms(&dict, &reference);
                     }
@@ -526,7 +526,7 @@ mod tests {
                 let doc = format!("@prefix : <https://example.org/> .\n{rows}{tail}");
                 let mut serial = Dict::new();
                 IRI_SPLITS.set(0);
-                let expected = parse_turtle_chunk(doc.as_bytes(), &mut serial).unwrap();
+                let expected = parse_turtle(doc.as_bytes(), None, &mut serial).unwrap();
                 let once = IRI_SPLITS.replace(0);
                 assert!(once > 0);
                 TURTLE_SCANS.set(0);
@@ -566,7 +566,7 @@ mod tests {
             let doc = format!("{header}{rows}{tail}");
             let bytes = doc.as_bytes();
             let mut serial = Dict::new();
-            let expected = parse_turtle_chunk(bytes, &mut serial);
+            let expected = parse_turtle(bytes, None, &mut serial);
             for target in [2, 4, 12] {
                 TURTLE_SCANS.set(0);
                 let actual = parse_turtle_chunked(bytes, target);
@@ -601,7 +601,7 @@ mod tests {
         let scans = FIELD_SCANS.get();
         assert_eq!(direct.is_some(), fast, "{}", String::from_utf8_lossy(body));
         let mut reference = Dict::new();
-        let expected = parse_turtle_chunk(&chunks.input(0), &mut reference);
+        let expected = parse_turtle(&chunks.input(0), None, &mut reference);
         let actual = chunks.parse(0);
         match (expected, actual) {
             (Ok(rows), Ok(chunk)) => {

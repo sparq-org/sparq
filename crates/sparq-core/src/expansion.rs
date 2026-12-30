@@ -9,7 +9,7 @@
 use oxrdf::{GraphName, NamedNode, NamedOrBlankNode, Quad, Term};
 use oxttl::{TriGParser, TurtleParser};
 use sparq_jsonld::rdf_text::{check_turtle, expansion_limit, repeated_text, TextBudget};
-#[cfg(all(unix, feature = "mmap", feature = "parallel", not(feature = "native-ttl")))]
+#[cfg(all(unix, feature = "mmap", feature = "parallel"))]
 use sparq_jsonld::rdf_text::{check_turtle_part, part_limit};
 
 /// Names, blank node labels and language tags of up to this many bytes are not counted. A use of one
@@ -98,7 +98,7 @@ pub(crate) fn check(document: &[u8], format: &str, base: Option<&str>) -> Result
 
 /// At least the length of the longest base or namespace that `directives` declare, or `None` if it is
 /// not short.
-#[cfg(all(unix, feature = "mmap", feature = "parallel", not(feature = "native-ttl")))]
+#[cfg(all(unix, feature = "mmap", feature = "parallel"))]
 pub(crate) fn short_namespaces(directives: &[u8]) -> Option<usize> {
     let seen = quick_pass(directives, 0);
     (seen.longest_name.max(seen.longest_token) <= SHORT_NAME).then_some(seen.longest_name)
@@ -106,7 +106,7 @@ pub(crate) fn short_namespaces(directives: &[u8]) -> Option<usize> {
 
 /// Whether [`check`] passes a Turtle document if all its parts pass here. They consist of whole
 /// statements, after directives whose bases and namespaces have at most `namespace` bytes.
-#[cfg(all(unix, feature = "mmap", feature = "parallel", not(feature = "native-ttl")))]
+#[cfg(all(unix, feature = "mmap", feature = "parallel"))]
 pub(crate) fn part_fits(part: &[u8], namespace: usize) -> bool {
     let seen = quick_pass(part, namespace);
     if seen.longest_name.max(seen.longest_token) > SHORT_NAME {

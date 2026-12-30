@@ -307,9 +307,8 @@ mod tests {
             let after = &rest[at + 2..];
             // The label runs to the first character that cannot appear in an
             // N-Triples blank-node label (in this JSON, always the closing quote).
-            // `_`/`-`/`.` MUST be included: the `native-ttl` parser labels
-            // anonymous nodes `__ttl_anon_<n>_<m>`, so an alphanumeric-only scan
-            // would stop at the first `_` and mask nothing.
+            // `_`/`-`/`.` MUST be included, or the scan would stop inside of a
+            // label such as `a-b.c`.
             let end = after
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
                 .unwrap_or(after.len());
@@ -408,9 +407,9 @@ mod tests {
             r#"["_:b0","_:b1","_:b0","<http://x>"]"#
         );
         // A whole label is consumed, including the `_`/`-`/`.` an N-Triples label
-        // may carry (the `native-ttl` parser emits `__ttl_anon_<n>_<m>`).
+        // may carry.
         assert_eq!(
-            mask_bnode_labels(r#"["_:__ttl_anon_44_1","_:a-b.c"]"#),
+            mask_bnode_labels(r#"["_:__a_44_1","_:a-b.c"]"#),
             r#"["_:b0","_:b1"]"#
         );
         // Two labellings of the same structure mask to the same string; a report

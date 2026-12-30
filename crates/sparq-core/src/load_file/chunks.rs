@@ -1,7 +1,6 @@
 //! With `mmap` and `parallel` on Unix, try regular files of at least 8 MiB
 //! at offset zero. N-Triples can use any number of workers. Turtle needs
-//! one worker, the default parser (`native-ttl` off) and one statement
-//! per line after any leading directives. The first statement must end
+//! one worker and one statement per line after any leading directives. The first statement must end
 //! within the first 2 MiB. Uncertain cuts or scope force a full parse, and
 //! so do long names that may expand to more text than a document may.
 //!
@@ -153,16 +152,10 @@ impl<'a> FileText<'a> {
         })
     }
 
-    #[cfg(feature = "native-ttl")]
-    fn turtle(&self) -> Option<Merge> {
-        None
-    }
-
     /// Takes leading directives and then one statement per line. The first pass
     /// declines most other documents before any dictionary is built. The second
     /// one checks that each chunk ends at a statement boundary with unchanged
     /// scope. The caller scans every declined document as a whole.
-    #[cfg(not(feature = "native-ttl"))]
     fn turtle(&self) -> Option<Merge> {
         use crate::turtle_lines::{count_chunk, leading_directives, parse_group};
 
@@ -278,7 +271,7 @@ impl Merge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{merge_partials, parse_turtle_chunk, ScratchDir};
+    use crate::{merge_partials, parse_turtle, ScratchDir};
 
     fn in_pool(threads: usize, test: impl FnOnce() + Send) {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
@@ -510,7 +503,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "native-ttl"))]
     #[test]
     fn a_line_at_the_start_of_a_chunk_can_decline_the_file() {
         let dir = ScratchDir::create(&std::env::temp_dir(), "scope").unwrap();
@@ -633,7 +625,7 @@ mod tests {
                 if let Some(actual) = &actual {
                     chunked += 1;
                     let mut dict = Dict::new();
-                    let rows = parse_turtle_chunk(text.as_bytes(), &mut dict).unwrap();
+                    let rows = parse_turtle(text.as_bytes(), None, &mut dict).unwrap();
                     let expected = merge_partials(vec![(dict, rows)]);
                     if text.contains('[') {
                         assert_eq!(actual.1.len(), expected.1.len(), "{text}");
@@ -643,7 +635,6 @@ mod tests {
                 }
             });
         }
-        let expected = if cfg!(feature = "native-ttl") { 0 } else { 100 };
-        assert!(chunked >= expected, "{chunked}");
+        assert!(chunked >= 100, "{chunked}");
     }
 }

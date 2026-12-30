@@ -52,7 +52,7 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
 
 - **RDF parsing & ingest** — load Turtle, N-Triples, N-Quads and TriG from `&str` or `Read`. Opt into `jsonld` or `rdfxml` for JSON-LD or RDF/XML.
   With `mmap`, `Graph::load_file` folds named graphs into the default graph. On Unix with `parallel`, chunks require a regular file of at least 8 MiB at offset zero.
-  N-Triples works on any thread count. Turtle needs one thread, `native-ttl` off, one statement per line after any directives and the first statement within 2 MiB.
+  N-Triples works on any thread count. Turtle needs one thread, one statement per line after any directives and the first statement within 2 MiB.
   A line can fill a whole chunk or file. Two batches of dictionaries and rows can coexist with the graph. A failed row reservation is skipped.
   On failure `load_file` buffers the file. `Graph::load_file_in_chunks` returns `None` instead. Supply your own decoder to [stream compressed input](../../skills/data-formats/SKILL.md).
 - **Opt-in validated fast ingest** — the `iri-fast` feature (OFF by default) has the byte-level
@@ -60,13 +60,10 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
   path in front of `oxiri` — accepting *exactly* what `oxiri` accepts (a mandatory
   differential-fuzz equivalence gate), so the parallel loader reaches conformance parity with
   the serial oxttl path at fast-path cost. Zero new dependency (`oxiri` is already in-tree).
-- **Opt-in native Turtle parser** — the `native-ttl` feature (OFF by default) replaces the oxttl
-  Turtle path with a hand-rolled byte-level tokenizer/parser (full grammar: prefixes/base,
-  collections, blank-node property lists, predicate-object lists, numeric/boolean/triple-quoted
-  literals, RDF 1.2 reifiers/triple-terms/annotations). It is a byte-identical drop-in — IRI
-  resolution delegates to the same `oxiri` automaton oxttl uses, so resolved terms match, and the
-  full W3C rdf-turtle suite passes an *identical* pass/fail set (a differential + conformance
-  ratchet pin this). Only anonymous blank-node labels differ, as they do between two oxttl runs.
+- **Fast Turtle parser** — the `ttl` module interns each term straight from the document. It hands
+  every document that it can't read to `oxttl`, such as one with a syntax error. So the documents
+  that load, their triples and the error messages are those of `oxttl`. The `parallel` feature
+  turns it on. Builds without `parallel` use only `oxttl`, or both with the `native-ttl` feature.
 - **Triple-pattern scans** — query any pattern, including on reopened `compact-index` stores. `graph.store().has_perm(perm)` checks whether an order is available without reading rows. `scan_perm` and `scan_perm_batches` return `None` for unavailable orders or invalid prefixes. `graph.store().is_compressed()` reports whether any base index uses block compression. `graph.store().scan_batches` lends nonempty batches in index order. A miss produces no callbacks. Callers can stop before the next compressed block, even when deletions leave a partial batch. Native `Graph::scan_string_objects` can skip raw predicate blocks using lexical bounds learned on a complete scan. One scan per store can build bounds at a time. If the builder is busy or the index is full, scans of new predicates read every block. See the [scan contract](../../skills/data-formats/SKILL.md#plain-string-object-scans).
 - **Incremental updates** — start from `Graph::new()` / `Graph::default()` (an empty graph) and
   `insert_triple(s, p, o)` / `remove_triple(s, p, o)` a single triple from `oxrdf` terms, or apply
