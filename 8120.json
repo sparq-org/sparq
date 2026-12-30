@@ -1,0 +1,14 @@
+{
+ "pr": 8120,
+ "sha": "68cb8bec9cb5d9075771384f1cd1fccb85b37b4c",
+ "title": "fix(release): publish an SBOM for the Solid server binary",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGFcdXWassgvMbi3iYi4z9Ni",
+ "joined": "2026-12-30T23:53:01.900688+00:00",
+ "hold_from": "2026-12-30T23:53:01.900688+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
