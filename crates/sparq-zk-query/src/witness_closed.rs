@@ -83,7 +83,7 @@ pub(crate) fn append_reads(
         })
         .collect::<Result<Vec<_>, _>>()?;
     for (i, shape) in widths.iter().enumerate() {
-        for site in &shape.sites {
+        for site in shape.sites.iter().filter(|s| !s.columns.is_empty()) {
             let opening = widths[site.input as usize].limits(&site.columns);
             let mut rows = vec![];
             for r in 0..plan.nodes()[site.input as usize].output.capacity as usize {

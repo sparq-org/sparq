@@ -1455,6 +1455,11 @@ fn emit_reads(i: usize, wiring: &mut Wiring<'_>, out: &mut String) -> Result<(),
     let inputs = &mut wiring.inputs;
     for site in &wiring.widths[i].sites {
         let name = site.name(i);
+        let view = site.view(i);
+        out.push_str(&crate::codegen::flag_view(&view, site.input, &site.flags));
+        if site.columns.is_empty() {
+            continue;
+        }
         emit_read_input(
             inputs,
             &name,
@@ -1463,12 +1468,16 @@ fn emit_reads(i: usize, wiring: &mut Wiring<'_>, out: &mut String) -> Result<(),
             site.input,
             &site.columns,
         )?;
-        let (view, operands) = (site.view(i), operands(plan));
+        let operands = operands(plan);
+        let input = if site.flags.is_empty() {
+            format!("t{}", site.input)
+        } else {
+            view.clone()
+        };
         let columns = array(site.columns.iter().map(usize::to_string));
         writeln!(
             out,
-            "    let {view} = core::ops_core_reads::check_profiled(t{}, {name}, {columns}, {}, {operands});",
-            site.input,
+            "    let {view} = core::ops_core_reads::check_profiled({input}, {name}, {columns}, {}, {operands});",
             array(site.profiles.iter().map(u32::to_string))
         )
         .unwrap();

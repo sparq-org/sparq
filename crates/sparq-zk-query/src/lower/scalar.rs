@@ -495,6 +495,19 @@ impl Builder {
         Ok(variable)
     }
 
+    /// A comparison of arithmetic that has a numeric function as an operand.
+    fn calls_in_arithmetic(e: &E) -> bool {
+        fn operand(e: &E) -> bool {
+            let (E::Add(a, b) | E::Subtract(a, b) | E::Multiply(a, b) | E::Divide(a, b)) = e else {
+                return false;
+            };
+            [a, b].into_iter().any(|x| {
+                operand(x) || matches!(Builder::row_call(x), Some((op, _, [])) if op.number())
+            })
+        }
+        comparison(e).is_some_and(|(_, a, b)| operand(a) || operand(b))
+    }
+
     // Numeric predicates consume RDF terms or arithmetic subtrees. Open
     // scalar calls into hidden columns first, preserving failed calls as
     // unbound operands. Never specialize a captured variable as UNDEF.
@@ -1256,6 +1269,14 @@ impl Builder {
     ) -> Result<Option<NodeId>, Error> {
         let schema = self.schema(input);
         let mut table = input;
+        let mut opened;
+        let e = if Self::calls_in_arithmetic(e) && self.open_operand(input, e) {
+            opened = e.clone();
+            self.arithmetic_calls(&mut table, None, &mut opened)?;
+            &opened
+        } else {
+            e
+        };
         let leaf = match self.filter_leaf(&mut table, e, Site::Filter)? {
             Some(value) => Some(value),
             None => self.opened_leaf(&mut table, e, Consumer::Boolean, Site::Filter)?,

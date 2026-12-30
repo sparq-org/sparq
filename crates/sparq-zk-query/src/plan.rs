@@ -1057,6 +1057,25 @@ impl Plan {
         }
     }
 
+    /// Room for the pairs of a join before a filter drops some of them. With
+    /// more pairs than the largest table has rows, the prover refuses.
+    pub(crate) fn reserve_pairs(&mut self, join: NodeId) -> Result<(), crate::Error> {
+        let Operator::Join(left, right) = self.nodes[join as usize].operator else {
+            unreachable!("pairs of a join")
+        };
+        let capacity = |id: NodeId| self.nodes[id as usize].output.capacity;
+        let current = capacity(join);
+        let pairs = self
+            .join_member_bound(left, right, capacity(left), capacity(right), false)
+            .min(crate::capacity::MAX_ROWS);
+        if pairs > current {
+            let reserved = self.member_domains.entry(join as usize);
+            let rows = &mut reserved.or_insert((0, current)).0;
+            *rows = pairs.max(*rows);
+        }
+        self.apply_member_bounds()
+    }
+
     pub(crate) fn issuer_graph(&self, selector: &Slot) -> bool {
         matches!(selector, Slot::Parameter(p) if self.iri_parameter(*p, crate::credential::VERIFIED_ISSUERS))
     }
@@ -1993,12 +2012,12 @@ mod tests {
     }
 
     #[test]
-    fn optional_charges_each_append_and_the_canonical_sort() {
+    fn optional_charges_every_row_that_it_can_keep() {
         refused_before_input(
             "SELECT (COUNT(*) AS ?n) { ?a <urn:p> ?b OPTIONAL { ?c <urn:p> ?d } }",
             Bounds {
                 credentials: 1,
-                quads_per_credential: 128,
+                quads_per_credential: 256,
                 rows_per_table: 2,
             },
             OpeningProfile::Wide,

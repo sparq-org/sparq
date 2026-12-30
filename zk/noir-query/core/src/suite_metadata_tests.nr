@@ -204,8 +204,9 @@ fn non_zero_padding_salt() {
 fn non_zero_lexical_padding() {
     let _cell=crate::term::open_term(1,BoundedVec::<u8,2>::from_parts_unchecked([65,66],1),BoundedVec::<u8,1>::new(),BoundedVec::<u8,1>::new(),[0;31],0);
 }
-#[test(should_fail_with="non-zero padding")]
-fn non_zero_raw_padding() {let mut a=absent::<32>();a.lexical[0]=65;let _cell=crate::suite_entry::open_cell(a,0);}
+// The compiler would drop the checks of a constant that it knows to be unbound.
+#[test(should_fail_with="assert_max_bit_size")]
+fn non_zero_raw_padding() {let mut a=absent::<32>();a.lexical[0]=65;let _cell=crate::suite_entry::open_cell(std::hint::black_box(a),0);}
 #[test(should_fail_with="wrong count")]
 fn unbound_graph_in_counted_quad() {let mut a=crate::suite_entry::open_quads(quads(),1);a[0][3]=crate::term::padding();let _root=crate::suite::credential_root(a,[crate::suite::leaf_salt(7,0)],7,1);}
 #[test(should_fail_with="salt differs")]

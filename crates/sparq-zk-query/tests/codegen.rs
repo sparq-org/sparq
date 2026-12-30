@@ -179,7 +179,12 @@ fn join_values_membership_and_ask_are_gadget_calls() {
     .unwrap();
     let p = generate(&p).unwrap();
     let source = &p.files[&format!("{}/src/main.nr", p.name)];
-    assert_eq!(source.matches("core::ops_closed_join::join(").count(), 2);
+    // UNDEF leaves the VALUES column unbound, so that join compares its cells.
+    assert_eq!(source.matches("core::ops_closed_join::join(").count(), 1);
+    assert_eq!(
+        source.matches("core::ops_closed_join::join_bound(").count(),
+        1
+    );
     assert_eq!(source.matches("closed_pairs_").count(), 4);
     for op in ["values", "ask"] {
         assert!(source.contains(&format!("ops_core::{op}(")));

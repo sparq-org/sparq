@@ -92,7 +92,7 @@ pub(crate) fn pin_dimensions(plan: &mut Plan) {
             }
             Operator::Closed(op) => {
                 for site in crate::reads_closed::sites(plan, i, None) {
-                    read(site.input, site.columns);
+                    read(site.input, [site.columns, site.flags].concat());
                 }
                 if let C::Compute { input, .. } | C::Group { input, .. } = op {
                     read(*input, columns(op, schema(*input)).into_values().collect());

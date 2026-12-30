@@ -11,6 +11,8 @@ pub(crate) struct ReadSite {
     pub columns: Vec<usize>,
     /// One datatype profile per column (`codegen::READ_*` bits).
     pub profiles: Vec<u32>,
+    /// Boolean columns that need no opening (`codegen::flags`).
+    pub flags: Vec<usize>,
 }
 impl ReadSite {
     pub fn name(&self, node: usize) -> String {
@@ -59,6 +61,24 @@ fn identity_strings(p: &Predicate) -> bool {
         Predicate::Membership { .. } => true,
     }
 }
+fn flags(p: &Predicate, out: &mut BTreeMap<Var, bool>) {
+    match p {
+        Predicate::Expression(e) => crate::codegen::flags(e, out),
+        Predicate::Arithmetic(e) => {
+            let mut mark = |v| {
+                out.insert(v, false);
+            };
+            e.left.visit_variables(&mut mark);
+            e.right.visit_variables(&mut mark);
+        }
+        Predicate::Not(a) => flags(a, out),
+        Predicate::And(a, b) | Predicate::Or(a, b) => {
+            flags(a, out);
+            flags(b, out);
+        }
+        Predicate::Exists(_) | Predicate::SemiJoin(_) | Predicate::Membership { .. } => (),
+    }
+}
 pub(crate) fn sites(
     plan: &Plan,
     node: usize,
@@ -67,6 +87,7 @@ pub(crate) fn sites(
     let mut inputs = vec![];
     let mut identities = false;
     let mut typed = BTreeMap::new();
+    let mut flagged = BTreeMap::new();
     if let Some(filter) = text {
         inputs.push(filter.input);
         identities = !filter
@@ -95,6 +116,7 @@ pub(crate) fn sites(
                 },
             ) => {
                 profiles(p, plan, &mut typed);
+                flags(p, &mut flagged);
                 // BIND leaves its variable unbound after an error.
                 let binds = matches!(
                     &plan.nodes()[node].operator,
@@ -145,11 +167,17 @@ pub(crate) fn sites(
     inputs
         .into_iter()
         .filter_map(|input| {
-            let (columns, profiles): (Vec<_>, Vec<_>) = plan.nodes()[input as usize]
-                .output
-                .variables
+            let schema = &plan.nodes()[input as usize].output.variables;
+            let is_flag = |v| {
+                typed.contains_key(v)
+                    && flagged.get(v) == Some(&true)
+                    && plan.boolean_column(input, *v)
+            };
+            let flags: Vec<_> = (0..schema.len()).filter(|&i| is_flag(&schema[i])).collect();
+            let (columns, profiles): (Vec<_>, Vec<_>) = schema
                 .iter()
                 .enumerate()
+                .filter(|(i, _)| !flags.contains(i))
                 .filter_map(|(i, v)| {
                     let profile = *typed.get(v)?;
                     // As for an ordinary FILTER, a materialized predicate
@@ -160,10 +188,11 @@ pub(crate) fn sites(
                     Some((i, profile & !strip))
                 })
                 .unzip();
-            (!columns.is_empty()).then_some(ReadSite {
+            (!(columns.is_empty() && flags.is_empty())).then_some(ReadSite {
                 input,
                 columns,
                 profiles,
+                flags,
             })
         })
         .collect()
@@ -183,12 +212,12 @@ mod tests {
             quads_per_credential: 2,
             rows_per_table: 4,
         };
-        for (query, [ordinary, extrema, numbers], constants, closed_sites) in [
+        for (query, [ordinary, extrema, numbers], constants, [closed_sites, flags]) in [
             (
                 "ASK { <urn:s> <urn:p> ?n FILTER (?n + 1 = 4 || ?n = true) }",
                 [1, 0, 1],
                 2,
-                1,
+                [1, 1],
             ),
             (
                 "ASK { <urn:s> <urn:p> ?n FILTER EXISTS {
@@ -197,56 +226,51 @@ mod tests {
             } }",
                 [4, 0, 4],
                 8,
-                8,
+                [8, 4],
             ),
             (
                 "SELECT ?s (SUM(?n) AS ?sum) WHERE { ?s <urn:p> ?n } GROUP BY ?s",
                 [1, 0, 1],
                 0,
-                0,
+                [0, 0],
             ),
             (
                 "SELECT (SUM(?n) AS ?sum) (MIN(?n) AS ?lo) WHERE { ?s <urn:p> ?n }",
                 [1, 1, 1],
                 0,
-                0,
+                [0, 0],
             ),
             (
                 "SELECT (MAX(?n) AS ?hi) (MIN(?n) AS ?lo) WHERE { ?s <urn:p> ?n }",
                 [1, 1, 0],
                 0,
-                0,
+                [0, 0],
             ),
             (
                 "ASK { GRAPH ?g { ?s <urn:p> ?n } FILTER (?n + 1 > 3) }",
                 [1, 0, 1],
                 2,
-                0,
+                [0, 1],
             ),
         ] {
             let plan = lower(query, bounds).unwrap();
-            let mut names: Vec<_> = (0..plan.nodes().len())
+            let names: Vec<_> = (0..plan.nodes().len())
                 .flat_map(|i| {
                     sites(&plan, i, None)
                         .into_iter()
+                        .filter(|site| !site.columns.is_empty())
                         .map(move |site| site.name(i))
                 })
                 .collect();
             assert_eq!(names.len(), closed_sites, "{query}");
-            // The arithmetic predicate materializes a Boolean column.
-            // The following ordinary FILTER must authenticate that value.
-            if constants > 0 && names.is_empty() {
-                let filter = plan
-                    .nodes()
-                    .iter()
-                    .position(|node| matches!(node.operator, Operator::Filter(..)))
-                    .expect("filter over computed predicate");
-                names.push(format!("reads_{filter}"));
-            }
-            for (package, expected) in [
-                (generate(&plan).unwrap(), names.as_slice()),
-                (generate_suite_fixture(&plan).unwrap(), names.as_slice()),
-                (generate_operator_fixture(&plan).unwrap(), &[][..]),
+            for (package, expected, flags) in [
+                (generate(&plan).unwrap(), names.as_slice(), flags),
+                (
+                    generate_suite_fixture(&plan).unwrap(),
+                    names.as_slice(),
+                    flags,
+                ),
+                (generate_operator_fixture(&plan).unwrap(), &[][..], 0),
             ] {
                 let source = &package.files[&format!("{}/src/main.nr", package.name)];
                 // The numerical path authenticates the complete per-row
@@ -273,9 +297,16 @@ mod tests {
                 );
                 let calls: Vec<_> = source
                     .lines()
-                    .filter(|line| line.contains("ops_core_reads::"))
+                    .filter(|line| line.contains("ops_core_reads::check"))
                     .collect();
                 assert_eq!(calls.len(), expected.len(), "{query}: {calls:?}");
+                // The arithmetic predicate materializes a Boolean column. The
+                // FILTER that reads it checks its cells without an opening.
+                assert_eq!(
+                    source.matches("ops_core_reads::flags(").count(),
+                    flags,
+                    "{query}"
+                );
                 let closed = expected
                     .iter()
                     .filter(|s| s.starts_with("closed_reads_"))

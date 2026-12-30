@@ -917,8 +917,8 @@ fn render_slots(
             continue;
         }
         if let Operator::Filter(input, expr) = &node.operator {
+            let [columns, _] = crate::codegen::filter_columns(plan, *input, expr);
             let input = *input as usize;
-            let columns = crate::codegen::read_columns(expr, &plan.nodes()[input].output.variables);
             if columns.is_empty() {
                 continue;
             }

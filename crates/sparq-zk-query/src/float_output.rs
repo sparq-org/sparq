@@ -59,18 +59,83 @@ pub(crate) fn scales() -> &'static [[u64; 3]] {
     TABLE.get_or_init(|| (-1022..=1023).map(scale).collect())
 }
 
+/// The rounding interval of a power of two on the grid of its exponent, and
+/// twice its centre. `index` counts the exponents of binary64 from -1022. A
+/// subnormal significand has an even interval, so the first normal exponent
+/// of each precision does not occur here.
+#[derive(Clone, Copy)]
+struct PowerOfTwo {
+    low: u128,
+    high: u128,
+    twice: u128,
+}
+
+impl PowerOfTwo {
+    fn new(index: usize, single: bool) -> Option<Self> {
+        let exponents = if single { 897..1150 } else { 1..2046 };
+        if !exponents.contains(&index) {
+            return None;
+        }
+        let [p, q, tag] = scales()[index];
+        let step = if single { 1 << 29 } else { 1 };
+        let mul = |m: u64| {
+            let product = u128::from(m) * u128::from(p);
+            let divisor = u128::from(q);
+            (product / divisor, tag & 1 != 0 && product % divisor == 0)
+        };
+        let (low, exact) = mul((1 << 54) - step);
+        Some(Self {
+            low: low + u128::from(!exact),
+            high: mul((1 << 54) + 2 * step).0,
+            twice: mul(1 << 55).0,
+        })
+    }
+
+    /// Whether the nearest multiple of the power of ten is in the interval.
+    fn denotes(self, digits: u32) -> bool {
+        let unit = 10u128.pow(digits);
+        let near = (self.twice / unit).div_ceil(2) * unit;
+        (self.low..=self.high).contains(&near)
+    }
+
+    fn last_step(self) -> u32 {
+        let last = (0..20).rev().find(|&digits| self.denotes(digits));
+        last.expect("the grid has an integer in every rounding interval")
+    }
+
+    /// Whether any multiple of the power of ten is in the interval.
+    fn has_multiple(self, digits: u32) -> bool {
+        let unit = 10u128.pow(digits);
+        self.high / unit * unit >= self.low
+    }
+}
+
+/// An interval with a multiple of the step after the last one. The nearest
+/// multiple is then a different one, below the interval.
+fn uneven(index: usize) -> bool {
+    [false, true]
+        .into_iter()
+        .filter_map(|single| PowerOfTwo::new(index, single))
+        .any(|value| value.has_multiple(value.last_step() + 1))
+}
+
 /// The table of the circuit: the scales of two exponents in each field, with
-/// 62 bits for a numerator, 57 for a denominator and one for an exact scale.
-/// The circuit computes the decimal grid from the exponent.
-pub(crate) fn packed() -> Vec<BigUint> {
-    let one = |[p, q, tag]: [u64; 3]| {
-        assert!(p < 1 << 62 && q < 1 << 57);
-        BigUint::from(p) + ((BigUint::from(q) + (BigUint::from(tag & 1) << 57u32)) << 62u32)
-    };
-    let pairs = scales().chunks_exact(2);
-    pairs
-        .map(|pair| one(pair[0]) + (one(pair[1]) << 120u32))
-        .collect()
+/// 62 bits for a numerator, 57 for a denominator, one for an exact scale and
+/// one for an uneven interval. The circuit computes the decimal grid from the
+/// exponent.
+pub(crate) fn packed() -> &'static [BigUint] {
+    static TABLE: OnceLock<Vec<BigUint>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let one = |index: usize| {
+            let [p, q, tag] = scales()[index];
+            assert!(p < 1 << 62 && q < 1 << 57);
+            let flags = (tag & 1) + 2 * u64::from(uneven(index));
+            BigUint::from(p) + ((BigUint::from(q) + (BigUint::from(flags) << 57u32)) << 62u32)
+        };
+        (0..scales().len() / 2)
+            .map(|pair| one(2 * pair) + (one(2 * pair + 1) << 121u32))
+            .collect()
+    })
 }
 
 pub(crate) fn digest() -> [u8; 32] {
@@ -117,36 +182,37 @@ mod tests {
         panic!("no integer in the rounding interval");
     }
 
-    // The circuit checks that the last grid step succeeds and that the next
-    // one fails. This decides the fewest digits if the successful steps are
-    // the first ones, which only the uneven interval of a power of two could break.
+    // What `shortest` in ops_number_format.nr accepts for a power of two.
+    // Every other significand has an even interval, where a multiple of the
+    // next step in it is also the nearest one.
+    fn accepted(value: PowerOfTwo, uneven: bool, digits: u32) -> bool {
+        let next = 10u128.pow(digits + 1);
+        let below = (value.low - 1) / next * next;
+        value.denotes(digits)
+            && (below + next > value.high || (uneven && 2 * below + next > value.twice))
+    }
+
     #[test]
-    fn the_successful_steps_of_a_power_of_two_come_first() {
-        for (first, single) in [(2, false), (2 + 896, true)] {
-            let last = if single { 254 + 896 } else { 2046 };
-            for biased in first..=last {
-                let [p, q, tag] = scales()[biased - 1];
-                let step = if single { 1u64 << 29 } else { 1 };
-                let mul = |m: u64| {
-                    let product = u128::from(m) * u128::from(p);
-                    let divisor = u128::from(q);
-                    (product / divisor, tag & 1 != 0 && product % divisor == 0)
+    fn one_step_of_every_power_of_two_passes() {
+        let (mut flags, mut gaps) = (0, 0);
+        for index in 0..2046 {
+            let uneven = uneven(index);
+            flags += u32::from(uneven);
+            for single in [false, true] {
+                let Some(value) = PowerOfTwo::new(index, single) else {
+                    continue;
                 };
-                let (a, exact) = mul((1 << 54) - step);
-                let low = a + u128::from(!exact);
-                let high = mul((1 << 54) + 2 * step).0;
-                let twice = mul(1 << 55).0;
-                let works: Vec<bool> = (0..20)
-                    .map(|digits| {
-                        let unit = 10u128.pow(digits);
-                        let near = (twice / unit).div_ceil(2) * unit;
-                        (low..=high).contains(&near)
-                    })
+                let last = value.last_step();
+                let steps: Vec<u32> = (0..20)
+                    .filter(|&digits| accepted(value, uneven, digits))
                     .collect();
-                assert!(works[0] && !works[19]);
-                assert!(works.is_sorted_by(|a, b| a >= b), "exponent {biased}");
+                assert_eq!(steps, [last], "exponent {index}, single {single}");
+                gaps += u32::from((0..last).any(|digits| !value.denotes(digits)));
             }
         }
+        // Without the flag some exponents have no step. With it everywhere,
+        // the exponents with a gap before the last step have two.
+        assert!(flags > 0 && gaps > 0);
     }
 
     #[test]

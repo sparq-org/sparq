@@ -7,7 +7,8 @@ use sparq_zk_query::{
     credential::SuiteEncoder,
     credential_graphs as graphs,
     interp::{CredentialCells, EncodeTerm},
-    plan_closed::with_row_bounds,
+    plan::Operator,
+    plan_closed::{with_row_bounds, ClosedOperator},
     Error,
 };
 fn bounds(rows_per_table: u32) -> Bounds {
@@ -73,9 +74,11 @@ fn invalid_and_incomplete_bucket_choices_refuse() {
             Err(Error::Capacity(_))
         ));
     }
-    // Correlated: the body's FILTER reads ?x, which only the outer row binds.
+    // The FILTER of the body reads ?x, which an outer row can leave unbound,
+    // so the body is evaluated for every outer row.
     let p = graphs::lower(
-        "ASK { ?s <urn:p> ?x FILTER NOT EXISTS {?s <urn:q> ?y FILTER(?y = ?x)} }",
+        "ASK { ?s <urn:p> ?z OPTIONAL { ?s <urn:r> ?x }
+            FILTER NOT EXISTS {?s <urn:q> ?y FILTER(!BOUND(?x) || ?y = ?x)} }",
         bounds(4),
     )
     .unwrap();
@@ -129,18 +132,28 @@ fn exists_row_bounds_preserve_compiled_capture_inputs() {
 #[test]
 fn optional_exists_requires_a_branch_for_each_left_slot() {
     let plan = graphs::lower(
-        "SELECT ?s ?y { ?s <urn:p> ?x OPTIONAL {
+        "SELECT ?s ?y { ?s <urn:p> ?z OPTIONAL { ?s <urn:o> ?x } OPTIONAL {
             ?s <urn:q> ?y FILTER EXISTS { ?s <urn:r> ?x }
         } }",
         bounds(4),
     )
     .unwrap();
+    // An outer row can leave ?x unbound, so the condition is tested once for
+    // every row of the first OPTIONAL.
+    let left = plan
+        .nodes()
+        .iter()
+        .find_map(|n| match n.operator {
+            Operator::Closed(ClosedOperator::Capture { input, .. }) => Some(input as usize),
+            _ => None,
+        })
+        .unwrap();
     let mut rows = vec![4; plan.nodes().len()];
     with_row_bounds(plan.clone(), bounds(8), &rows).unwrap();
     // Widening only the left scan would leave its last occurrences unchecked.
     // Shrinking it would leave captures addressing nonexistent slots.
     for bound in [8, 2] {
-        rows[0] = bound;
+        rows[left] = bound;
         assert_eq!(
             with_row_bounds(plan.clone(), bounds(8), &rows).unwrap_err(),
             Error::Capacity("OPTIONAL row bucket requires matching capture skeleton".into())

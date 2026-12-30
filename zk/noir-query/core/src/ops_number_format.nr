@@ -5,17 +5,23 @@ use crate::term_number::{decimal_digits, FIELD_DIGITS};
 use std::collections::bounded_vec::BoundedVec;
 
 /// The scale of every binary64 exponent, two in each field. A scale has a
-/// numerator of 62 bits, a denominator of 57 bits and a flag for an exact one.
+/// numerator of 62 bits, a denominator of 57 bits, a flag for an exact one and a
+/// flag for an exponent whose power of two has a multiple of the next decimal
+/// step in its rounding interval that is not the nearest one.
 pub type Scales = [Field; 1023];
 
 global NUMERATOR: Field = 0x4000000000000000;
 global DENOMINATOR: Field = 0x200000000000000;
-global SCALE: Field = 0x1000000000000000000000000000000;
+global SCALE: Field = 0x2000000000000000000000000000000;
 
-struct Scale { numerator: u64, denominator: u64, exact: bool }
+struct Scale { numerator: u64, denominator: u64, exact: bool, uneven: bool }
 
 pub(crate) fn pack_scale(numerator: u64, denominator: u64, exact: bool) -> Field {
-    numerator as Field + NUMERATOR * (denominator as Field + DENOMINATOR * exact as Field)
+    packed(Scale { numerator, denominator, exact, uneven: false })
+}
+fn packed(s: Scale) -> Field {
+    s.numerator as Field + NUMERATOR
+        * (s.denominator as Field + DENOMINATOR * (s.exact as Field + 2 * s.uneven as Field))
 }
 
 unconstrained fn split_scale(pair: Field, second: bool) -> (Scale, Field) {
@@ -25,7 +31,8 @@ unconstrained fn split_scale(pair: Field, second: bool) -> (Scale, Field) {
     let rest = mine / NUMERATOR as u128;
     (Scale {
         numerator: (mine % NUMERATOR as u128) as u64, denominator: (rest % DENOMINATOR as u128) as u64,
-        exact: rest >= DENOMINATOR as u128,
+        exact: rest / DENOMINATOR as u128 % 2 == 1,
+        uneven: rest / DENOMINATOR as u128 >= 2,
     }, if second { low as Field } else { high })
 }
 
@@ -36,8 +43,8 @@ fn scale(scales: Scales, index: u32) -> Scale {
     let (mine, other) = unsafe { split_scale(pair, second) };
     (mine.numerator as Field).assert_max_bit_size::<62>();
     (mine.denominator as Field).assert_max_bit_size::<57>();
-    other.assert_max_bit_size::<120>();
-    let packed = pack_scale(mine.numerator, mine.denominator, mine.exact);
+    other.assert_max_bit_size::<121>();
+    let packed = packed(mine);
     assert(pair == if second { other + SCALE * packed } else { packed + SCALE * other }, "scale of a number");
     mine
 }
@@ -82,6 +89,11 @@ unconstrained fn nearest_hint(twice: Field, unit: Field) -> Field {
     ((twice as u128 / unit as u128 + 1) / 2) as Field
 }
 
+// The last multiple below the interval, and whether the next one is in it.
+unconstrained fn below_hint(low: Field, high: Field, unit: Field) -> (Field, bool) {
+    let below = (low as u128 - 1) / unit as u128;
+    (below as Field, (below + 1) * unit as u128 <= high as u128)
+}
 // The last grid step whose nearest multiple lies in the rounding interval.
 unconstrained fn last_step(low: Field, high: Field, twice: Field) -> u32 {
     let mut last = 0;
@@ -91,16 +103,20 @@ unconstrained fn last_step(low: Field, high: Field, twice: Field) -> u32 {
     }
     last
 }
-unconstrained fn is_below(a: Field, b: Field) -> bool { a.lt(b) }
 
 // The canonical digits of XSD 1.1: the exact value rounded half up at the
 // fewest digits that still denote the value. The last grid step whose nearest
 // multiple lies in the rounding interval has the fewest digits.
 //
-// The interval is symmetric unless the value is a power of two. If a step
-// has its nearest multiple in a symmetric interval, so has every finer step,
-// because its nearest multiple is no farther away. The host tests every power
-// of two. So the last step is the one whose successor fails.
+// No multiple of the next step may lie in the interval at all. A later step
+// would have one, and its multiples are multiples of the next step too. So
+// only the last step passes. It does pass: an interval around its centre that
+// has a multiple also has the nearest one.
+//
+// Only the interval of a power of two is uneven. Where it has a multiple of
+// the next step that is not the nearest one, the public flag of the exponent
+// also accepts that the nearest one lies below the interval. That says nothing
+// about later steps. The host tests that every flagged exponent has none.
 fn shortest(m: Field, even: bool, step: Field, small: bool, scale: Scale) -> (Field, Field) {
     let (a, exact_a) = product(m * 4 - if small { step } else { 2 * step }, scale);
     let (b, exact_b) = product(m * 4 + 2 * step, scale);
@@ -108,19 +124,30 @@ fn shortest(m: Field, even: bool, step: Field, small: bool, scale: Scale) -> (Fi
     // A tie at an endpoint rounds to this value iff its low bit is even.
     let low = a + (!even | !exact_a) as Field;
     let high = b - (!even & exact_b) as Field;
-    // Safety: the checks below fix the step.
+    // Safety: `at_step` accepts one step only.
     let index = unsafe { last_step(low, high, twice) };
+    (at_step(low, high, twice, scale.uneven, index), index as Field)
+}
+
+// The mantissa of the interval at the given step, which has to be the last one.
+fn at_step(low: Field, high: Field, twice: Field, uneven: bool, index: u32) -> Field {
     let unit = UNITS[index];
     let mantissa = nearest(twice, unit);
     let value = mantissa * unit;
     (value - low).assert_max_bit_size::<72>();
     (high - value).assert_max_bit_size::<72>();
-    let coarse = nearest(twice, 10 * unit) * 10 * unit;
-    // Safety: only one side can put the difference in range.
-    let below = unsafe { is_below(coarse, low) };
-    (if below { low - coarse - 1 } else { coarse - high - 1 }).assert_max_bit_size::<72>();
+    let next = 10 * unit;
+    // Safety: any two neighbours around the interval show that it has no
+    // multiple, and a flagged exponent accepts either proof.
+    let (below, centred) = unsafe { below_hint(low, high, next) };
+    let centred = centred & uneven;
+    below.assert_max_bit_size::<64>();
+    (low - 1 - below * next).assert_max_bit_size::<72>();
+    // The next multiple is above the interval, or farther from the centre.
+    let gap = (below + 1) * next - high - 1;
+    (gap + centred as Field * (below * next - twice + high)).assert_max_bit_size::<72>();
     assert(mantissa != 0, "shortest mantissa");
-    (mantissa, index as Field)
+    mantissa
 }
 
 /// A number as its text lists it: the digits of `value`, of which the last
@@ -311,6 +338,39 @@ pub(crate) fn floating<let L: u32>(bits: u64, single: bool, scales: Scales) -> B
 
 pub(crate) fn canonical<let L: u32>(value: Shortest) -> BoundedVec<u8, L> {
     name_special(spell(scientific(value.negative, value.mantissa, value.exponent)), value)
+}
+
+// 2^-645, whose nearest number with 16 digits lies below the rounding
+// interval, although those with 17 and with 15 digits lie in it.
+global GAP: [Field; 3] = [684940421565125912, 684940421565126025, 1369880843130251899];
+// 2^-1017. A number with 16 digits lies in the interval, but another is nearer.
+global UNEVEN: [Field; 3] = [712023634722304404, 712023634722304521, 1424047269444608885];
+
+#[test]
+fn a_power_of_two_has_the_fewest_digits() {
+    // Safety: the test checks the hint.
+    unsafe {
+        assert_eq(last_step(GAP[0], GAP[1], GAP[2]), 3);
+        assert_eq(last_step(UNEVEN[0], UNEVEN[1], UNEVEN[2]), 1);
+    }
+    assert_eq(at_step(GAP[0], GAP[1], GAP[2], false, 3), 684940421565126);
+    assert_eq(at_step(UNEVEN[0], UNEVEN[1], UNEVEN[2], true, 1), 71202363472230444);
+}
+#[test(should_fail_with = "assert_max_bit_size")]
+fn a_gap_does_not_hide_a_later_step() {
+    let _ = at_step(GAP[0], GAP[1], GAP[2], false, 1);
+}
+#[test(should_fail_with = "assert_max_bit_size")]
+fn a_step_needs_its_nearest_multiple() {
+    let _ = at_step(GAP[0], GAP[1], GAP[2], false, 2);
+}
+#[test(should_fail_with = "assert_max_bit_size")]
+fn a_later_step_needs_a_multiple() {
+    let _ = at_step(GAP[0], GAP[1], GAP[2], false, 4);
+}
+#[test(should_fail_with = "assert_max_bit_size")]
+fn an_uneven_interval_does_not_admit_an_earlier_step() {
+    let _ = at_step(UNEVEN[0], UNEVEN[1], UNEVEN[2], true, 0);
 }
 
 #[test]

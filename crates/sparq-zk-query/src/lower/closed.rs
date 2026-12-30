@@ -119,6 +119,77 @@ impl Builder {
             .collect();
         !shared.is_empty() && shared.iter().all(|v| certain.contains(v))
     }
+    /// Rows that come from public VALUES or an empty group. There are few, and
+    /// each one has bounds of its own, so tests on merged rows run once for each.
+    fn public_rows(&self, id: NodeId) -> bool {
+        let operator = &self.plan.nodes[id as usize].operator;
+        match super::row_bound_input(operator) {
+            Some(input) => self.public_rows(input),
+            None => matches!(
+                operator,
+                Operator::Values(_) | Operator::Unit | Operator::Closed(C::Unit { .. })
+            ),
+        }
+    }
+    /// The columns that decide which rows of `left` a test of merged rows keeps:
+    /// all that every row binds. None if the test, or the merge with a row
+    /// binding `right`, reads a column of `left` that a row can leave unbound.
+    fn deciding(&self, left: NodeId, right: &[Var], e: &Expression) -> Option<Vec<Var>> {
+        let schema = self.schema(left);
+        let certain = self.certain(left, true);
+        let mut reads = Vec::new();
+        expression_variables(e, &mut reads);
+        let decided = |v: &Var| {
+            certain.contains(v)
+                || !(has_exists(e)
+                    || right.contains(v)
+                    || reads.contains(&self.plan.variable_names[*v as usize]))
+        };
+        schema.iter().all(decided).then_some(certain)
+    }
+    /// Rows of `left` that a semijoin with this node finds are those with a
+    /// compatible row of `right` whose merge passes the test. Two rows of `left`
+    /// that agree on the `keys` have the same merges, except for columns that the
+    /// test does not read.
+    fn passing_keys(&mut self, passing: NodeId, keys: Vec<Var>) -> Result<NodeId, Error> {
+        if self.schema(passing) == keys {
+            return Ok(passing);
+        }
+        self.push(Operator::Project(passing), keys)
+    }
+    /// A body whose FILTER reads the outer row: test it once on the join of the
+    /// outer rows with the patterns, instead of once per outer row.
+    fn filtered_body(
+        &mut self,
+        body: &GraphPattern,
+        input: NodeId,
+    ) -> Result<Option<NodeId>, Error> {
+        let GraphPattern::Filter { expr, inner } = body else {
+            return Ok(None);
+        };
+        let mut bound = vec![];
+        if self.public_rows(input) || !uncorrelated_shape(inner, &mut bound) {
+            return Ok(None);
+        }
+        let shared: Vec<Var> = self
+            .schema(input)
+            .into_iter()
+            .filter(|&v| bound.contains(&self.plan.variable_names[v as usize]))
+            .collect();
+        let Some(keys) = self.deciding(input, &shared, expr) else {
+            return Ok(None);
+        };
+        let merged = if matches!(&**inner, GraphPattern::Bgp { patterns } if patterns.is_empty()) {
+            input
+        } else {
+            let right = self.closed_in(inner, None, None)?;
+            let merged = self.join(input, right)?;
+            self.plan.reserve_pairs(merged)?;
+            merged
+        };
+        let passing = self.closed_filter(merged, expr, None, None)?;
+        self.passing_keys(passing, keys).map(Some)
+    }
     /// Variables bound in every row of `id` (conservative: unknown forms bind
     /// none). The semijoin rule knows only the first forms, `every` more.
     fn certain(&self, id: NodeId, every: bool) -> Vec<Var> {
@@ -348,6 +419,9 @@ impl Builder {
                     if let Some(id) = self.optional_bgp(body, input)? {
                         return Ok(Predicate::SemiJoin(id));
                     }
+                    if let Some(id) = self.filtered_body(body, input)? {
+                        return Ok(Predicate::SemiJoin(id));
+                    }
                     // A single triple has at most one match per input quad.
                     // If the full scan fits, compatibility implements substitution
                     // even when some outer rows leave a variable unbound.
@@ -538,6 +612,36 @@ impl Builder {
         self.closed_push(C::Union { left, right }, self.merged_schema(left, right))
     }
 
+    /// The merges that pass, and the left rows without one. All merges are in
+    /// one table, so this needs left rows that the merges can name.
+    fn optional_pairs(
+        &mut self,
+        left: NodeId,
+        right: NodeId,
+        expr: &Expression,
+        context: Option<NodeId>,
+        graph: Option<u32>,
+    ) -> Result<Option<NodeId>, Error> {
+        if self.public_rows(left) {
+            return Ok(None);
+        }
+        let Some(keys) = self.deciding(left, &self.schema(right), expr) else {
+            return Ok(None);
+        };
+        let merged = self.join(left, right)?;
+        self.plan.reserve_pairs(merged)?;
+        let passing = self.closed_filter(merged, expr, context, graph)?;
+        let found = self.passing_keys(passing, keys)?;
+        let predicate = Predicate::Not(Box::new(Predicate::SemiJoin(found)));
+        let filter = C::Filter {
+            input: left,
+            predicate,
+            context: None,
+        };
+        let alone = self.closed_push(filter, self.schema(left))?;
+        self.union_branch(Some(passing), alone).map(Some)
+    }
+
     /// Filter compatible merges per left occurrence. Rejoining a surviving
     /// extension to its own singleton is the identity, and an empty selection
     /// produces exactly that singleton. A padded capture contributes nothing.
@@ -569,6 +673,9 @@ impl Builder {
                 let joined = self.left_join(prepared, right, Some(flag), context)?;
                 return self.push(Operator::Project(joined), self.merged_schema(left, right));
             }
+        }
+        if let Some(joined) = self.optional_pairs(left, right, expr, context, graph)? {
+            return Ok(joined);
         }
         let mut slots = match &self.plan.nodes[left as usize].operator {
             Operator::Unit | Operator::Closed(C::Unit { .. }) => 1,

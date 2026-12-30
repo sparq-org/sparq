@@ -50,6 +50,25 @@ pub fn check_profiled<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let D:u3
     view
 }
 
+/// The table with the full cells of Boolean columns that this circuit computed.
+/// Such a cell is one of two public terms, and its identity shows which one.
+pub fn flags<let R:u32,let V:u32,let K:u32>(input:Table<R,V>,columns:[u32;K]) -> Table<R,V> {
+    let yes=crate::ops_text::boolean(true);
+    let no=crate::ops_text::boolean(false);
+    let mut view=input;
+    for k in 0..K {
+        assert(columns[k]<V,"read column");
+        for r in 0..R {
+            let cell=input.rows[r][columns[k]];
+            let value=cell.enc==yes.enc;
+            let known=(cell.kind==3) & (value | (cell.enc==no.enc));
+            assert(!cell.bound | known,"computed Boolean");
+            view.rows[r][columns[k]]=if !cell.bound {crate::table::unbound()} else if value {yes} else {no};
+        }
+    }
+    view
+}
+
 pub(crate) fn integer(value:u8) -> BoundedTermOpening<65,41,1> {
     let mut raw=crate::ops_core_profile::empty::<65>();raw.bound=true;raw.kind=3;
     raw.lexical[0]=48+value;raw.lexical_len=1;
@@ -432,3 +451,25 @@ fn stamp_read_opens_a_parameter_match() { read_stamp(false); }
 
 #[test(should_fail_with="read opening differs from input cell")]
 fn stamp_read_rejects_a_substituted_year() { read_stamp(true); }
+fn flag_table() -> Table<3,2> {
+    let mut table=crate::table::empty::<3,2>();
+    table.len=3;
+    // Only the identity of a cell binds a claimed key or datatype.
+    table.rows[0][1]=crate::ops_text::boolean(true);
+    table.rows[0][1].key=7;
+    table.rows[1][1]=crate::ops_text::boolean(false);
+    table
+}
+#[test]
+fn flags_are_read_by_their_identity() {
+    let view=flags(std::hint::black_box(flag_table()),[1]);
+    assert(equal_cell(view.rows[0][1],crate::ops_text::boolean(true)));
+    assert(equal_cell(view.rows[1][1],crate::ops_text::boolean(false)));
+    assert(!view.rows[2][1].bound);
+}
+#[test(should_fail_with="computed Boolean")]
+fn flags_refuse_another_term() {
+    let mut table=flag_table();
+    table.rows[2][1]=cell(integer(1));
+    let _=flags(std::hint::black_box(table),[1]);
+}

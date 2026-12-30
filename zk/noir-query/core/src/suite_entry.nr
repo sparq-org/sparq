@@ -49,7 +49,8 @@ pub fn open_bounded_cell<let L: u32, let D: u32, let G: u32>(
 }
 
 // An unbound opening passes every check here, as the default graph does. So the
-// checks need not depend on the binding, which would add a product to each.
+// checks need not depend on the binding, which would add a product to each. They
+// hold for every witness: the bytes of an unbound opening have to be zero.
 #[no_predicates]
 fn open_present<let L: u32, let D: u32, let G: u32>(raw: BoundedTermOpening<L, D, G>, credential: u32) -> TermCell {
     open_term(raw.kind, BoundedVec::from_parts_unchecked(raw.lexical, raw.lexical_len),

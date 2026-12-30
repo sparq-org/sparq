@@ -296,12 +296,15 @@ fn optional_exists_polarity_and_correlation_determine_the_program() {
     assert_eq!(generate(&positive).unwrap(), generate(&renamed).unwrap());
     assert_ne!(positive.hash(), negative.hash());
     assert_ne!(generate(&positive).unwrap(), generate(&negative).unwrap());
-    // An outer-only filter requires substitution for each candidate. The
-    // resulting expansion exceeds this profile's public plan limit.
-    assert_eq!(
-        plan("EXISTS { FILTER (?x = ?z) }").unwrap_err(),
-        sparq_zk_query::Error::Capacity("plan structure".into())
-    );
+    // A condition on the merged row is one test of every pair, so this query
+    // fits the public plan limit.
+    let merged = plan("EXISTS { FILTER (?x = ?z) }").unwrap();
+    let joins = merged
+        .nodes()
+        .iter()
+        .filter(|n| matches!(n.operator, Operator::Join(..)))
+        .count();
+    assert_eq!(joins, 1);
     assert_eq!(
         plan("(EXISTS {} = true)").unwrap_err(),
         sparq_zk_query::Error::Unsupported("EXISTS in a value expression".into())
@@ -1029,6 +1032,11 @@ fn closed_positive_corpus_executes_with_expected_engine_result_and_controls() {
             }
             let changed =
                 prover_toml(&plan, &data, &FixtureEncoder, &changed, [7; 32], [3; 32]).unwrap();
+            // A projection to all columns shares the table of its input.
+            if plan.table_of(i as u32) != i as u32 {
+                assert_eq!(changed, input, "{id}: {i}");
+                continue;
+            }
             assert!(
                 driver.execute(&changed, "corpus_closed_changed").is_err(),
                 "{id}: {i}"
@@ -1084,8 +1092,10 @@ fn nested_select_distinct_slice_executes_with_the_core_slice_relation() {
     let driver = ProgramProver::new(workspace.0.path(), &package.name).unwrap();
     let input = prover_toml(&plan, &data, &FixtureEncoder, &trace, [7; 32], [3; 32]).unwrap();
     driver.execute(&input, "nested_slice").unwrap();
+    // The outer projection shares the table of the slice.
+    let slice = plan.table_of(plan.result_node());
     let mut changed = trace.clone();
-    changed.tables[plan.result_node() as usize].rows.clear();
+    changed.tables[slice as usize].rows.clear();
     let changed = prover_toml(&plan, &data, &FixtureEncoder, &changed, [7; 32], [3; 32]).unwrap();
     assert!(driver.execute(&changed, "nested_slice_missing").is_err());
     support::complete(gate);

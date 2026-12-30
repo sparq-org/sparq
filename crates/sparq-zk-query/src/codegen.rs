@@ -268,7 +268,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         }
         if authenticated && reads[i].text.is_none() {
             if let Operator::Filter(input, expr) = &node.operator {
-                let columns = read_columns(expr, &plan.nodes[*input as usize].output.variables);
+                let [columns, _] = filter_columns(plan, *input, expr);
                 if !columns.is_empty() {
                     emit_read_input(
                         &mut inputs,
@@ -560,19 +560,23 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 writeln!(source, "    ops_core::{gadget};").unwrap()
             }
             Operator::Filter(a, expr) => {
-                let read_columns = read_columns(expr, &plan.nodes[*a as usize].output.variables);
+                let [read_columns, flags] = filter_columns(plan, *a, expr);
                 let checked = authenticated && !read_columns.is_empty();
-                let view = if checked {
+                let view = if authenticated && !(read_columns.is_empty() && flags.is_empty()) {
                     format!("view_{i}")
                 } else {
                     format!("t{a}")
                 };
+                if authenticated {
+                    source.push_str(&flag_view(&view, *a, &flags));
+                }
                 if checked {
                     let profiles = filter_read_profiles(plan, *a, expr, &read_columns);
                     let columns = array(read_columns.iter().map(usize::to_string));
                     writeln!(
                         source,
-                        "    let {view} = core::ops_core_reads::check_profiled(t{a}, reads_{i}, {columns}, {}, {operands});",
+                        "    let {view} = core::ops_core_reads::check_profiled({}, reads_{i}, {columns}, {}, {operands});",
+                        if flags.is_empty() { format!("t{a}") } else { view.clone() },
                         array(profiles.iter().map(u32::to_string))
                     )
                     .unwrap();
@@ -780,6 +784,45 @@ pub(crate) fn read_columns(expr: &Expr, schema: &[Var]) -> Vec<usize> {
         .enumerate()
         .filter_map(|(i, v)| typed.contains_key(v).then_some(i))
         .collect()
+}
+
+/// Variables that an expression reads only as an operand of its AND, OR and NOT.
+/// A column that this method computed as a Boolean is no claim there: its cell
+/// is one of two public terms, so it needs no opening.
+pub(crate) fn flags(expr: &Expr, out: &mut BTreeMap<Var, bool>) {
+    match expr {
+        Expr::Term(Slot::Variable(v)) => {
+            out.entry(*v).or_insert(true);
+        }
+        Expr::And(a, b) | Expr::Or(a, b) => {
+            flags(a, out);
+            flags(b, out);
+        }
+        Expr::Not(a) => flags(a, out),
+        _ => expr.visit_variables(&mut |v| {
+            out.insert(v, false);
+        }),
+    }
+}
+
+/// The columns that a FILTER opens, and its Boolean ones that need no opening.
+pub(crate) fn filter_columns(plan: &Plan, input: NodeId, expr: &Expr) -> [Vec<usize>; 2] {
+    let mut flagged = BTreeMap::new();
+    flags(expr, &mut flagged);
+    let schema = &plan.nodes()[input as usize].output.variables;
+    let (known, opened) = read_columns(expr, schema).into_iter().partition(|&c| {
+        flagged.get(&schema[c]) == Some(&true) && plan.boolean_column(input, schema[c])
+    });
+    [opened, known]
+}
+
+/// The table in which the Boolean columns are known.
+pub(crate) fn flag_view(view: &str, input: NodeId, columns: &[usize]) -> String {
+    if columns.is_empty() {
+        return String::new();
+    }
+    let columns = array(columns.iter().map(usize::to_string));
+    format!("    let {view} = core::ops_core_reads::flags(t{input}, {columns});\n")
 }
 
 /// Value-read datatype profile bits, equal to `ops_core_suite::READ_*` in the Noir core.

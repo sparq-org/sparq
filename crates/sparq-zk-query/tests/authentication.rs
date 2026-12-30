@@ -3501,7 +3501,7 @@ fn optional_work_is_checked_before_cells_and_credentials() {
     let large = lower(
         OPTIONAL_COUNT,
         Bounds {
-            quads_per_credential: 128,
+            quads_per_credential: 256,
             ..SMALL_GROUP
         },
     )

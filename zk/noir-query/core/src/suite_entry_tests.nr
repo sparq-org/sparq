@@ -121,16 +121,21 @@ fn bounded_lexical_padding_is_rejected() { let mut a=integer();a.lexical[1]=1;le
 fn bounded_datatype_padding_is_rejected() { let mut a=integer();a.datatype[63]=1;let _cell=open_bounded_cell(a,5); }
 #[test(should_fail_with = "call to assert_max_bit_size")]
 fn bounded_language_padding_is_rejected() { let mut a=integer();a.language[7]=1;let _cell=open_bounded_cell(a,5); }
-#[test(should_fail_with = "non-zero padding")]
-fn absent_bounded_lexical_padding_is_rejected() { let mut a=absent();a.lexical[0]=1;let _cell=open_bounded_cell(a,5); }
-#[test(should_fail_with = "non-zero padding")]
-fn absent_bounded_datatype_padding_is_rejected() { let mut a=absent();a.datatype[0]=1;let _cell=open_bounded_cell(a,5); }
-#[test(should_fail_with = "non-zero padding")]
-fn absent_bounded_language_padding_is_rejected() { let mut a=absent();a.language[0]=1;let _cell=open_bounded_cell(a,5); }
-#[test(should_fail_with = "non-zero padding")]
-fn absent_bounded_key_padding_is_rejected() { let mut a=absent();a.key[1]=1;let _cell=open_bounded_cell(a,5); }
-#[test(should_fail_with = "non-zero padding")]
-fn absent_bounded_lengths_are_rejected() { let mut a=absent();a.datatype_len=1;let _cell=open_bounded_cell(a,5); }
+// An opening is a witness in every program. The compiler would drop the checks
+// of a constant that it knows to be unbound.
+fn open_witness(raw: BoundedTermOpening<32, 64, 8>) { let _cell = open_bounded_cell(std::hint::black_box(raw), 5); }
+#[test]
+fn absent_bounded_opening_is_padding() { open_witness(absent()); }
+#[test(should_fail_with = "assert_max_bit_size")]
+fn absent_bounded_lexical_padding_is_rejected() { let mut a=absent();a.lexical[0]=1;open_witness(a); }
+#[test(should_fail_with = "assert_max_bit_size")]
+fn absent_bounded_datatype_padding_is_rejected() { let mut a=absent();a.datatype[0]=1;open_witness(a); }
+#[test(should_fail_with = "assert_max_bit_size")]
+fn absent_bounded_language_padding_is_rejected() { let mut a=absent();a.language[0]=1;open_witness(a); }
+#[test(should_fail_with = "non-literal metadata")]
+fn absent_bounded_key_padding_is_rejected() { let mut a=absent();a.key[1]=1;open_witness(a); }
+#[test(should_fail_with = "non-literal metadata")]
+fn absent_bounded_lengths_are_rejected() { let mut a=absent();a.datatype_len=1;open_witness(a); }
 #[test(should_fail)]
 fn bounded_lexical_length_is_checked() { let mut a=integer();a.lexical_len=33;let _cell=open_bounded_cell(a,5); }
 #[test(should_fail)]
