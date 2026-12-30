@@ -1,0 +1,7 @@
+# The date functions
+PREFIX ex: <http://ex/>
+SELECT ?s ?v WHERE {
+  ?s ex:city ex:c5 ; ex:joined ?d
+  BIND(YEAR(?d) + MONTH(?d) + DAY(?d) + HOURS(?d) + MINUTES(?d) + SECONDS(?d) AS ?v)
+  FILTER(TZ(?d) = "Z" && STR(TIMEZONE(?d)) = "PT0S" && ?d < NOW())
+}

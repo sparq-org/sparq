@@ -1,0 +1,3 @@
+# GRAPH with a variable
+PREFIX ex: <http://ex/>
+SELECT ?g (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s ex:follows ?o } } GROUP BY ?g

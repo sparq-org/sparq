@@ -1,0 +1,6 @@
+# The operators and numeric functions
+PREFIX ex: <http://ex/>
+SELECT ?s ?v WHERE {
+  ?s ex:city ex:c5 ; ex:age ?a
+  BIND(ABS(-?a) + CEIL(?a / 7) * FLOOR(+?a / 7) - ROUND(?a / 3) AS ?v)
+}

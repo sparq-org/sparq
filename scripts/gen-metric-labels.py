@@ -14,6 +14,7 @@
 #   <q-stem>_<mode>_us       (mode in count|materialize|json) from bench/qlever-synthetic/queries
 #   op_<q-stem>_<mode>_us                                   from bench/operators/queries
 #   op_<q-stem>_{allocs,peak_heap_bytes}                     from bench/alloc-track
+#   sparql_<stem>_us                                        from bench/sparql-features
 #   sp2b_<q>_<mode>_us, watdiv_<q>_<mode>_us, bsbm_<q>_<mode>_us, dbpsb_<q>_<mode>_us
 #   lubm_<q>_count_us                                       (count-only; reasoning suite)
 #
@@ -445,6 +446,16 @@ def build():
                 "label": f"Operator — {desc}, {label}",
                 "suite": "Operators", "dataset": ALLOC_CORPUS, "query": desc, "unit": unit,
             }
+
+    # 3b) one query or update per further construct. The first line of the file describes it.
+    for sub, ext in (("queries", ".rq"), ("updates", ".ru")):
+        for s in stems("sparql-features/" + sub, ext):
+            with open(os.path.join(BENCH, "sparql-features", sub, s + ext), encoding="utf-8") as f:
+                desc = f.readline().removeprefix("#").strip()
+            labels["sparql_" + s] = {
+                "label": "SPARQL feature — " + desc, "suite": "SPARQL features",
+                "dataset": "synthetic social graph with named graphs, 2,000 entities",
+                "query": desc, "unit": "µs"}
 
     # 4) SP2Bench (per-commit + heavy) -> "SP2Bench <q> — <desc>, <mode>".
     for sub, heavy in (("sp2b/queries", False), ("sp2b/queries-heavy", True)):

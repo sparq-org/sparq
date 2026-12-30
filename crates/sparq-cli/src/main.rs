@@ -3105,7 +3105,8 @@ struct SuiteRow {
 }
 
 /// Runs every `*.rq` in `dir` (sorted) `iters` times in `mode`, printing one TSV line
-/// per query: `<name>\t<rows>\t<min_micros>`.
+/// per query: `<name>\t<rows>\t<min_micros>`. A `*.ru` file is an update: each run applies it
+/// in place to a fresh fork, in every mode, and its rows are the triples of all graphs after it.
 ///
 /// (sq-d7d) When `json_path` is `Some`, the SAME measured fields are ALSO written
 /// to that path as a machine-readable JSON document (the structured-benchmark-catalog pattern,
@@ -3119,7 +3120,7 @@ fn run_query_suite(g: &sparq_core::Graph, dir: &str, iters: usize, mode: &str, j
         })
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .filter(|p| p.extension().map(|x| x == "rq").unwrap_or(false))
+        .filter(|p| p.extension().is_some_and(|x| x == "rq" || x == "ru"))
         .collect();
     entries.sort();
 
@@ -3132,12 +3133,17 @@ fn run_query_suite(g: &sparq_core::Graph, dir: &str, iters: usize, mode: &str, j
         // This lets the operator-coverage suite (bench/operators/queries) exercise every
         // SPARQL query form through the same `bench` runner; "rows" = produced triples.
         let graph_form = sparq_engine::PreparedQuery::parse(&sparql).map(|p| p.is_graph_form()).unwrap_or(false);
+        let is_update = path.extension().is_some_and(|x| x == "ru");
         let mut best = f64::INFINITY;
         let mut rows = 0;
         let mut err = None;
         for _ in 0..iters {
+            // The first fork of a graph freezes its dictionary, outside the timed part.
+            let mut fork = is_update.then(|| g.fork());
             let t = Instant::now();
-            let r: Result<usize, String> = if graph_form {
+            let r: Result<usize, String> = if let Some(fork) = &mut fork {
+                sparq_engine::update_in_place(fork, &sparql).map(|()| 0)
+            } else if graph_form {
                 sparq_engine::construct_or_describe(g, &sparql).map(|ts| ts.len())
             } else {
                 match mode {
@@ -3150,10 +3156,14 @@ fn run_query_suite(g: &sparq_core::Graph, dir: &str, iters: usize, mode: &str, j
                     _ => sparq_engine::query(g, &sparql).map(|r| r.len()),
                 }
             };
+            let micros = t.elapsed().as_secs_f64() * 1e6;
             match r {
                 Ok(n) => {
-                    rows = n;
-                    best = best.min(t.elapsed().as_secs_f64() * 1e6);
+                    rows = match &fork {
+                        Some(g) => g.len() + g.named().iter().map(|(_, named)| named.len()).sum::<usize>(),
+                        None => n,
+                    };
+                    best = best.min(micros);
                 }
                 Err(e) => {
                     err = Some(e);

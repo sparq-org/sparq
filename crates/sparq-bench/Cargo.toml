@@ -49,6 +49,11 @@ oxrdf = { workspace = true }
 libc = "0.2"
 serde_json = "1"
 
+[dev-dependencies]
+# tests/sparql_features.rs lists the parser's algebra. `sep-0002` is on so that the list is the
+# same whether or not another workspace member turns it on.
+spargebra = { workspace = true, features = ["sep-0002"] }
+
 [[bin]]
 name = "sparq-bench"
 path = "src/main.rs"

@@ -1,0 +1,8 @@
+# Functions that make, read and test terms
+PREFIX ex: <http://ex/>
+SELECT ?s ?i WHERE {
+  ?s ex:city ex:c5 ; ex:name ?n
+  BIND(IRI(CONCAT("http://ex/", ?n)) AS ?i) BIND(BNODE() AS ?b) BIND(STRDT(?n, ex:type) AS ?t)
+  FILTER(isIRI(?i) && isBlank(?b) && isLiteral(?t) && DATATYPE(?t) = ex:type && isNumeric(1) && STR(?t) = ?n
+    && RAND() < 1 && STRLEN(STRUUID()) = 36 && isIRI(UUID()))
+}

@@ -1,0 +1,3 @@
+# OPTIONAL with a condition on both sides
+PREFIX ex: <http://ex/>
+SELECT ?s ?o WHERE { ?s ex:city ex:c5 ; ex:age ?a . OPTIONAL { ?s ex:follows ?o . ?o ex:age ?b FILTER(?b > ?a) } }

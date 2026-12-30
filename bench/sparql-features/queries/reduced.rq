@@ -1,0 +1,3 @@
+# REDUCED, inside a DISTINCT so that the number of rows is fixed
+PREFIX ex: <http://ex/>
+SELECT DISTINCT ?city WHERE { { SELECT REDUCED ?city WHERE { ?s ex:age 45 ; ex:city ?city } } }

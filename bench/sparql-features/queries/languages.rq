@@ -1,0 +1,7 @@
+# Language tags and base directions
+PREFIX ex: <http://ex/>
+SELECT ?s ?l WHERE {
+  ?s ex:city ex:c5 ; ex:label ?l
+  FILTER(LANG(?l) = "en" && LANGMATCHES(LANG(?l), "*") && hasLANG(?l) && !hasLANGDIR(?l)
+    && LANG(STRLANG("x", "de")) = "de" && LANGDIR(STRLANGDIR("x", "ar", "rtl")) = "rtl")
+}

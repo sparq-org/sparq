@@ -1,0 +1,3 @@
+# A sequence and an inverse inside a repeated path, in a named graph
+PREFIX ex: <http://ex/>
+SELECT ?s WHERE { GRAPH ex:g3 { ex:n13 (ex:follows/^ex:follows)+ ?s } }

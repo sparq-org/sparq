@@ -1,0 +1,3 @@
+# GRAPH with a name
+PREFIX ex: <http://ex/>
+SELECT ?s ?o WHERE { GRAPH ex:g3 { ?s ex:follows ?o } }

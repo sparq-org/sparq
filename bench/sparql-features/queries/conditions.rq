@@ -1,0 +1,7 @@
+# IF, COALESCE, BOUND, NOT IN, sameTerm and the comparisons
+PREFIX ex: <http://ex/>
+SELECT ?s ?v WHERE {
+  ?s ex:city ex:c5 ; ex:age ?a . OPTIONAL { ?s ex:none ?none }
+  BIND(IF(?a >= 50 || ?a < 30, "yes", "no") AS ?v)
+  FILTER(COALESCE(?none, ?a) != 0 && !BOUND(?none) && ?a <= 99 && ?a > 1 && ?s NOT IN (ex:n1, ex:n2) && !sameTerm(?s, ex:n5) && ?s = ?s)
+}

@@ -1,0 +1,6 @@
+# The hash functions
+PREFIX ex: <http://ex/>
+SELECT ?s ?v WHERE {
+  ?s ex:city ex:c5 ; ex:name ?n
+  BIND(CONCAT(MD5(?n), SHA1(?n), SHA256(?n), SHA384(?n), SHA512(?n)) AS ?v)
+}
