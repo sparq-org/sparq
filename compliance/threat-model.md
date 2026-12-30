@@ -26,7 +26,7 @@ at the relevant section. **Do not duplicate the STRIDE content here** — read t
 | STRIDE threat (in `research/threat-model.md`) | Privacy framing | Engine mitigation status (per the source + `privacy/evidence.md`) |
 |---|---|---|
 | **T-HTTP-EoP** (open read+write, no per-user auth) | Unauthorised access to / modification of personal data | **Mitigated to operator-config:** optional constant-time Bearer auth (sq-zcby, done) + bind-posture refusal (sq-o4qf, done) + WS gate (sq-cxk5); fine-grained authz via `sparq-solid` (fail-closed). The bare server's no-auth is the documented **B3 decision** ("front with a gateway / `sparq-solid`"), not a silent gap. |
-| **T-HTTP-INFO** (error-message disclosure) | Personal data / internals leaked in error responses | **Largely mitigated:** generic structured error bodies (`privacy/controls.md` P-12). Residual: `{:?}` algebra redaction (threat-model item 6, sq-ebii) + UPDATE parse-error fragment (`privacy` PR-G1, sq-toze.32). |
+| **T-HTTP-INFO** (error-message disclosure) | Personal data / internals leaked in error responses | **Mitigated for the error classes under test:** the body names a generic class and the detail goes to the server log (`privacy/controls.md` P-12). The two earlier residuals, `{:?}` algebra text (threat-model item 6) and the UPDATE parse-error fragment (PR-G1, `sq-cz89`), are closed. |
 | **T-SERVICE-SSRF** (SSRF / exfiltration via `SERVICE`) | Personal data exfiltrated to an attacker endpoint; internal pivot | **Mitigated:** `SERVICE` **deny-all by default** + explicit allowlist (`privacy/controls.md` P-13). |
 | **T-HTTP-DoS** (request flood / pathological query) | Availability denial of access to personal data | **Mitigated to operator-config:** `QueryBudget`, body-size + concurrency caps (`privacy/controls.md` P-14). |
 | **T-MMAP-*** (B5 mmap UB/DoS) | Memory-safety of the persisted personal dataset on reload | **Owned by `compliance/memsafety/`** — register + Miri + oracle + fuzz over B5. Not re-assessed here. |
@@ -37,8 +37,10 @@ The security threat model is about confidentiality/integrity/availability of the
 **privacy** lens adds two data-lifecycle threats the security model does not foreground — both
 tracked in `privacy/gap-register.md`:
 
-- **TP-1 — Incomplete erasure** (a `DELETE`d triple survives in the `--persist` WAL until
-  rotation). *Not a security breach* — a data-lifecycle/storage-limitation gap. → PR-G3 (sq-toze.33).
+- **TP-1 — Incomplete erasure** (a `DELETE`d triple survives in the `--persist` directory until
+  the operator compacts it, and in the generations kept for pinned reads until they age out).
+  *Not a security breach* — a data-lifecycle/storage-limitation matter. → PR-G3 (closed by
+  `sq-x32t`); the steps are in `privacy/retention-erasure-runbook.md` §7.
 - **TP-2 — Incidental over-collection in logs** (query text captured in the request log). →
   PR-G4 (sq-toze.34, closed). The log is off by default, and `--verbose` replaces the query
   string with a placeholder unless the operator passes `--log-full-requests`.

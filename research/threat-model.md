@@ -12,6 +12,10 @@ it is cited by test/gate; where it does not, the gap is stated plainly and mappe
 to a bead. Do not read a cited mitigation as more than what the cited test
 actually verifies.
 
+> **Reading this today.** The threats, line numbers and gaps describe the code when the model was
+> written. Several gaps have been closed since. Notes that start with "Today" say what the code does
+> now, and the table under "Residual risks" gives the current state of each gap.
+
 ## Scope
 
 **In scope (STABLE, production-candidate):**
@@ -55,7 +59,7 @@ What an attacker would target, in priority order:
    unbounded CPU).
 4. **Dataset confidentiality** — when the engine fronts private data, that data
    is not disclosed to a party that should not see it (relevant the moment the
-   server is exposed, because there is no auth — see T-HTTP-EoP).
+   server is exposed, because auth is off by default — see T-HTTP-EoP).
 5. **On-disk index files** (`perm*.bin`, `dict-*.bin`, the compressed `.spq`
    format) — integrity of the persisted store; a tampered store must not
    silently corrupt results or, worse, trigger UB on load.
@@ -92,12 +96,13 @@ What an attacker would target, in priority order:
   `→ spargebra::SparqlParser::parse_query` (`vendor/spargebra/src/parser.rs:121`)
   `→ algebra → planner → executor`.
 - **B3 — untrusted HTTP client → server.** Anyone who can reach the listening
-  port. There is **no authentication** (see T-HTTP-EoP), so this boundary is
-  wide open the instant the server binds a non-loopback address.
+  port. There is **no authentication by default** (see T-HTTP-EoP). The server refuses to
+  bind a non-loopback address unless reads and writes both need a token or the operator
+  passes `--allow-remote`.
 - **B4 — engine → remote SPARQL endpoint** (the `SERVICE` federation transport).
   Only present if the non-default `service` cargo feature is compiled in. When
-  present it is an outbound boundary with no egress filtering (see
-  T-SERVICE-SSRF).
+  present it is an outbound boundary, and an egress filter on the resolved address
+  guards it (see T-SERVICE-SSRF).
 - **B5 — hostile on-disk index file → mmap loader → `unsafe` code.** The
   load-bearing memory-safety boundary: the loader `mmap`s a file and
   reinterprets its bytes as typed values through `from_raw_parts` /
@@ -243,12 +248,12 @@ swallowing a syntax error).
   (16 malformed inputs; first asserts `oxttl` rejects so the corpus stays honest,
   then asserts sparq rejects; 5 positive controls prove non-vacuity).
 - **W3C conformance + CI ratchet**: `crates/sparq-conformance` runs the W3C
-  SPARQL/Turtle/TriG accept-reject-eval suites; CI ratchets pass+divergence
-  `>= 1229` (`.github/workflows/ci.yml:113-139`) — a drop fails the build. The
+  SPARQL/Turtle/TriG accept-reject-eval suites; CI holds pass+divergence at or above
+  the floor in `crates/sparq-conformance/src/scoreboard.rs` — a drop fails the build. The
   Turtle negative-syntax tests (`turtle_suite.rs:96,123-132`) require rejection.
 *GAP:* none of high severity for correctness. The parser is the best-defended
-boundary. Two residual notes: (i) the differential fuzzer is **not CI-gated**
-(see T-PARSE-FUZZ); (ii) `spargebra` is a *modified vendored fork* (patches in
+boundary. Two residual notes: (i) the differential fuzzer does not gate pull
+requests (see T-PARSE-FUZZ); (ii) `spargebra` is a *modified vendored fork* (patches in
 `vendor/spargebra/SPARQ-PATCHES.md`), so the posture is sparq's, not upstream
 oxigraph's — keep the upstream PRs live per the vendoring policy.
 
@@ -264,10 +269,11 @@ That bounds *peak RAM* but **not total CPU/IO or the resulting store size**.
 *GAP:* **no decompression-ratio cap and no output-size limit.** The only bound is
 an optional, default-off CLI triple-count cap (`max_millions`, `main.rs:208`,
 default `u64::MAX`), which limits parsed triples, not decompressed bytes.
-**Bead sq-ebii** (already exists) covers "decompression-ratio cap" within the
-server DoS policy doc. Note the bomb is **not network-reachable through the
-shipped server** (the server does not decompress request bodies — see
-T-HTTP-DoS), so this is primarily a CLI / operator-ingest risk today.
+**Bead sq-ebii** (closed) covered the "decompression-ratio cap" for the server.
+*Today:* the server accepts `Content-Encoding: gzip` on graph writes and stops
+inflating at `--max-decompress-ratio` times the compressed size or at the body-size
+cap, whichever is smaller. It then answers 413. The CLI ingest still has no such cap,
+so this stays a CLI / operator-ingest risk.
 
 **T-PARSE-FUZZ — no continuous parser-robustness fuzzing.**
 *Mechanism:* there is no fuzz target that throws random/hostile bytes at the
@@ -282,6 +288,11 @@ it is only incidentally a panic oracle.
 panic/hang), ideally CI-gated. This is in-family with the loader fuzzing of
 **sq-ky2a**; the parser-input variant is folded there (extend sq-ky2a's scope to
 the text parsers) rather than opening a duplicate.
+*Today:* closed with sq-ky2a. `fuzz/fuzz_targets/` has libFuzzer targets for the RDF
+text parsers (`parse_rdf_str.rs`, `load_reader_parallel.rs`), the SPARQL parser
+(`parse_sparql.rs`) and the store loader (`graph_open.rs`), among others.
+`.github/workflows/fuzz.yml` runs them on main, not on pull requests. The comparison
+with Oxigraph runs in the same workflow and in `differential.yml`.
 
 ### B2 — untrusted SPARQL string → spargebra → planner → executor
 
@@ -334,13 +345,17 @@ default; and there is **no query-complexity / cost-based rejection** anywhere (a
 query is bounded only by time and the optional row cap, never rejected up-front
 for cost). Tracked under **sq-ebii** (server-side timeout/memory caps) for the
 server, with the cost-bound noted as a residual recommendation below.
+*Today:* sq-ebii is closed. A budget can also cap the bytes a query holds
+(`QueryBudget::max_bytes`, `--max-query-bytes` on the server), and the strings that a
+query computes are bounded even without a budget. Nothing rejects a query for its
+estimated cost.
 
 ### B3 — untrusted HTTP client → server
 
 Routes (`crates/sparq-server/src/http.rs:480-501`): `/sparql` (GET/HEAD/POST —
 query, and `application/sparql-update` mutation), `/sparql/graph` &
-`/graphs/*` (Graph Store Protocol; writes return 501), `/subscriptions`
-(WebSocket), `/health`, `/metrics`.
+`/graphs/*` (Graph Store Protocol, reads and writes), `/subscriptions`
+(WebSocket), `/health`, `/metrics`, and the routes that cargo features add.
 
 **T-HTTP-EoP — Elevation of privilege / Information disclosure (open read+write
 without auth).**
@@ -369,10 +384,11 @@ base dir — `crates/sparq-engine/src/update.rs`; the server never calls
 reachable.
 *RESIDUAL GAP:* the gate is a single shared secret (no per-user identity / scopes
 / TLS of its own — deliver it over TLS via a proxy, and use a real authz layer
-such as `sparq-solid` for per-user authz), and the `/subscriptions` WebSocket
-(a read surface) is **not** gated by the token yet — **bead sq-cxk5** tracks
-gating it. Beads: **sq-zcby** (write gate, done), **sq-o4qf** (bind posture),
-**sq-cxk5** (subscriptions gate, open), **sq-ebii** (deploy-policy doc).
+such as `sparq-solid` for per-user authz). With `--auth-token-read` the
+`/subscriptions` WebSocket needs the token too (`ws_auth_gate`): in the `Authorization`
+header or, for browsers, as a `bearer.<token>` subprotocol. Beads, all closed:
+**sq-zcby** (write gate), **sq-o4qf** (bind posture), **sq-cxk5** (subscriptions
+gate), **sq-ebii** (deploy-policy doc).
 
 **T-HTTP-DoS — Denial of service (request flood / pathological query).**
 *Mechanism:* expensive queries, large bodies, connection floods.
@@ -385,16 +401,17 @@ gating it. Beads: **sq-zcby** (write gate, done), **sq-o4qf** (bind posture),
 - **Result-row cap**: opt-in `max_results` (`http.rs:113,918`); exceed → honest
   413, never silent truncation. (Not applied to ASK.)
 - Panic→500 via `CatchPanicLayer` (`http.rs:521-523`).
-- The server does **not** decompress request bodies (`tower-http` is built with
-  only `trace`+`catch-panic`; no `RequestDecompressionLayer`), so the
-  decompression bomb (T-PARSE-DoS-BOMB) is **not network-reachable** here.
+- **Decompression cap**: the gzip body of a graph write is inflated only up to
+  `--max-decompress-ratio` (20 by default) times its size and never beyond the body-size
+  cap (see T-PARSE-DoS-BOMB); over → 413. Other encodings are refused.
 *GAP:* (i) **no rate limit** — a flood of distinct expensive-but-under-timeout
 queries within the concurrency window is unthrottled; (ii) `max_results`
 **defaults to unlimited**; (iii) **no query-complexity bound**; (iv) the parser
 stack-overflow (T-PARSE-DoS) was reachable here — now bounded by the
 `MAX_RECURSION_DEPTH` cap (sq-v5dg), with the engine-seam / body-cap assertion
-under sq-1ukn. Items (i)–(iii) → **sq-ebii** + **sq-o4qf**; (iv) → **sq-v5dg**
-(done) + **sq-1ukn** (cert assertion).
+under sq-1ukn. Items (i)–(iii) went to **sq-ebii** + **sq-o4qf** and (iv) to
+**sq-v5dg** + **sq-1ukn**. All four beads are closed. (i)–(iii) still hold and are
+documented: put a rate limit in the gateway and set `--max-results`.
 
 **T-HTTP-INFO — Information disclosure (error messages).**
 *Mechanism:* an error response leaking filesystem paths, stack traces, or
@@ -410,6 +427,8 @@ error strings (`exec.rs`): they are SPARQL-semantic
 `{:?}`-debug-formatted algebra node back to the client (engine-internals
 disclosure, not host/FS disclosure). Worth a redaction pass but low risk. Folded
 into **sq-ebii** as a minor item (no separate bead).
+*Today:* closed. An execution error answers with a fixed text and the detail goes to the
+log (`crates/sparq-server/tests/hardening.rs`).
 
 ### B4 — engine → remote SPARQL endpoint (SERVICE federation)
 
@@ -434,6 +453,11 @@ only a 30s timeout. **Bead sq-2v6f** (new): default-deny private/loopback/
 link-local/metadata ranges via a config allowlist/denylist, documented in the
 SKILL. (sq-ebii tracks the broader server SSRF-policy doc; sq-2v6f is the
 engine-side egress guard.)
+*Today:* both are closed. `crates/sparq-engine-service/src/service.rs` checks the
+resolved address before it opens a connection and refuses loopback, RFC1918,
+link-local, unique-local and unspecified addresses unless the host is on an allowlist
+(`with_service_egress_allow`). The server goes further: with the `service` feature it
+refuses every host that `--service-allow` does not name.
 
 ### sparq-reason / sparq-shacl
 
@@ -458,20 +482,25 @@ materialization budget. *GAP — residual:* a materialization size/time budget f
 untrusted ontologies. This is only reachable if untrusted ontologies are loaded
 and reasoned over (not a default server path — the server does not reason). Folded
 into **sq-ebii** as a residual recommendation (no separate bead; low priority
-until reasoning is exposed to untrusted input).
+until reasoning is exposed to untrusted input). *Today:* N3 rule closures stop at the
+rounds, facts and term sizes in `ClosureLimits`, which every N3 entry point applies by
+default. RDFS and OWL-RL materialization has no budget.
 
 **T-SHACL-DoS — Denial of service.** SHACL `sh:pattern` regexes and SPARQL-based
 constraints could be expensive. *Existing mitigation:* the W3C SHACL conformance
-ratchet (core ≥98, sparql ≥5, `ci.yml:147-183`) gates correctness; the engine's
+ratchet (`crates/sparq-conformance/src/scoreboard.rs`) gates correctness; the engine's
 `regex` is the standard Rust `regex` crate (no catastrophic backtracking by
 construction). *GAP — residual:* no per-validation budget; same disposition as
-T-REASON-DoS.
+T-REASON-DoS. *Today:* with the opt-in `query-budget` feature,
+`sparq_shacl::with_query_budget` puts one deadline and one row and byte cap on the
+SPARQL queries of a validation.
 
 ---
 
 ## Residual risks & recommendations
 
-Ordered by severity. Every gap maps to a bead (existing or new).
+Ordered by severity. Every gap was mapped to a bead. "Done" means that the bead is closed; what is
+left of a row then stands under RESIDUAL.
 
 | # | Residual risk | Severity | Boundary | Recommendation | Bead |
 |---|---|---|---|---|---|
@@ -479,10 +508,10 @@ Ordered by severity. Every gap maps to a bead (existing or new).
 | 2 | mmap loader unfuzzed against hostile/truncated files (the whole B5 surface incl. dict-spill & raw-perm sortedness, plus parser-robustness) | **High** | B5 / B1 | Add a fuzz target: corrupt/truncated/hostile store + hostile RDF/SPARQL bytes → must error, never UB/panic-loop; run under `--features dict-spill` | **sq-ky2a** (done) |
 | 3 | Compressed-perm header arithmetic overflow + unchecked block offsets/varints → panic / OOB-read | **High** | B5 | `checked_mul`/`checked_add` header math; bounds-check directory offsets and varint reads | **sq-ed2i** (done) |
 | 4 | SPARQL parser stack-overflow on deeply-nested query → process abort | **High** → mitigated | B2 | Recursion-depth cap (`MAX_RECURSION_DEPTH = 128`) at the parse productions returning a clean `TooDeeplyNested` error; engine-seam + 1 MiB body-cap regression assertion; upstream the cap | **sq-v5dg** (cap, done) + **sq-1ukn** (cert assertion, done) |
-| 5 | Server auth: write surface now has a Bearer-token gate (`--auth-token`, sq-zcby) + bind-posture refusal (sq-o4qf); RESIDUAL — `/subscriptions` WS not yet token-gated, no per-user authz, `max-results` unlimited, no rate limit / query-complexity bound | **Medium** (was High) | B3 / B2 | Gate the subscriptions WS (sq-cxk5); default-on rate limit + sensible `max-results`; document gateway expectation | **sq-zcby** (write gate, done) + **sq-o4qf** (bind, done) + **sq-cxk5** (WS, new) + **sq-ebii** (exists, P2) |
-| 6 | No documented/enforced server timeout-memory-decompression-SSRF policy; minor 500-error engine-internal disclosure; reason/SHACL materialization budgets | **Medium** | B3 / B1 | Write+enforce the DoS/SSRF policy doc; redact `{:?}` algebra from 500s; add reasoning/validation budgets when exposed to untrusted input | **sq-ebii** (exists, P2) |
-| 7 | SERVICE federation has zero SSRF egress filtering **if** the `service` feature is enabled | **Medium** (gated off by default) | B4 | Default-deny loopback/RFC1918/link-local/metadata; config allowlist; document the sharp edge | **sq-2v6f** (new, P2) |
-| 8 | Decompression bomb on CLI/operator ingest (not network-reachable in the shipped server) | **Medium** | B1 | Decompression-ratio + output-size cap on the fused-decompress ingest | **sq-ebii** (exists, P2) |
+| 5 | Server auth: write surface now has a Bearer-token gate (`--auth-token`, sq-zcby) + bind-posture refusal (sq-o4qf); the read token covers `/subscriptions` (sq-cxk5); RESIDUAL — no per-user authz, `max-results` unlimited by default, no rate limit / query-complexity bound | **Medium** (was High) | B3 / B2 | Rate limit in the gateway, a `max-results` that fits the deployment; default-on versions of both remain open | **sq-zcby**, **sq-o4qf**, **sq-cxk5**, **sq-ebii** (all done) |
+| 6 | Server timeout-memory-decompression-SSRF policy and 500-error disclosure (both closed); RESIDUAL — no budget for RDFS/OWL-RL materialization, SHACL budget only with an opt-in feature | **Medium** | B3 / B1 | Add a materialization budget and turn on the validation budget where ontologies or shapes are untrusted | **sq-ebii** (done) |
+| 7 | SERVICE federation had zero SSRF egress filtering with the `service` feature enabled | **Medium** → mitigated (feature off by default) | B4 | Default-deny loopback/RFC1918/link-local/metadata; config allowlist; document the sharp edge | **sq-2v6f** (done) |
+| 8 | Decompression bomb on CLI/operator ingest (the server caps the graph writes it inflates) | **Medium** | B1 | Decompression-ratio + output-size cap on the fused-decompress ingest | none open; **sq-ebii** (done) covered the server |
 
 ### Cross-references
 
@@ -509,14 +538,15 @@ Ordered by severity. Every gap maps to a bead (existing or new).
 - The **parser correctness** boundary (B1) is genuinely well-defended:
   chunked-vs-serial differential + rejection oracles + a ratcheted W3C
   conformance suite. Credit where due.
-- The **server DoS** posture (B3) is decent (timeout, body cap, concurrency
-  shed, opt-in row cap) but **incomplete** (no rate limit, unlimited results by
-  default, no cost bound).
+- The **server DoS** posture (B3) is decent (timeout, body cap, decompression cap,
+  concurrency shed, opt-in row and byte caps) but **incomplete** (no rate limit,
+  unlimited results by default, no cost bound).
 - The two **sharpest edges** when this model was written were (a) the
   **memory-safety** boundary B5, whose loader was unfuzzed and trusted the file
   (sq-znld, sq-ed2i, sq-ky2a: all closed, see the note in the B5 section), and
   (b) the **unauthenticated server** B3, which was open for read and write the
   instant it bound a non-loopback address (sq-o4qf, sq-zcby: see row 5 above).
-- SERVICE-SSRF (B4) is the one place where the *default* (feature off) is the
-  mitigation — fine today, a trap for a deployer who flips the feature without
-  reading this (sq-2v6f).
+- SERVICE-SSRF (B4) was the one place where the *default* (feature off) was the only
+  mitigation. With the feature on, the egress filter now refuses internal addresses and
+  the server refuses every host that is not named (sq-2v6f). Library callers of the
+  engine still reach any public host unless they install the strict policy.

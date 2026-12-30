@@ -187,7 +187,7 @@ The deploying operator (the controller) owns the log-handling policy. Recommende
 - `crates/sparq-server/src/metrics.rs` — aggregate-only Prometheus metrics (no content).
 - [`controls.md`](./controls.md) — P-2 (minimisation), P-8 (auditability), P-12 (error/log
   hygiene).
-- [`gap-register.md`](./gap-register.md) — PR-G2 (no built-in structured audit log), PR-G4
+- [`gap-register.md`](./gap-register.md) — PR-G2 (structured access log, closed), PR-G4
   (request-log redaction, closed by bead sq-toze.34).
 - [`retention-erasure-runbook.md`](./retention-erasure-runbook.md) — §7d / §9 step 9: scrub logs
   as part of an Art. 17 erasure.
