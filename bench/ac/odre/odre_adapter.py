@@ -218,10 +218,9 @@ def encode_projected(policy_nt, request):
       `ODRE._action` takes an arbitrary first row from an unordered result set and would
       otherwise report a different action than the one under test.
 
-    Target binding is NOT performed: the acbench ODRL compiler attaches `odrl:target` at
-    the POLICY node, not per rule, and every rule in a case's policy is already scoped to
-    the requested resource by construction (the exporter selects the case's intents by
-    resource). Recorded as a declared scope limit, not silently assumed.
+    Target binding is NOT performed: every rule in a case's policy already targets the
+    requested resource or a container of it by construction (the exporter selects the
+    case's intents by resource). Recorded as a declared scope limit, not silently assumed.
 
     Binding runs BEFORE the `odre-native` normalisation, so a case whose only
     multi-constraint (hence `Unrepresentable`) rule does not bind to this request stays
