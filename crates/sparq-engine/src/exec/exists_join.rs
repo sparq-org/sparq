@@ -126,6 +126,8 @@ pub(super) fn admits(local: &LocalVocab, e: &Expression) -> bool {
         && !budget::working_set_limited()
         && !budget::evaluation_capacity_active()
         && !budget::canonical_answers()
+        // The groups may copy the computed terms of the outer solutions.
+        && local.strings.can_double()
         && all_expr(e, &mut Repeatable)
 }
 
