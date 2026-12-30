@@ -378,6 +378,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
 
+- **sparq-shacl:** `sh:datatype` checks dates, times and numbers against the exact XSD forms.
+  Integers of more than 38 digits are valid now. A time without seconds (`12:30`), a year
+  with a needless leading zero, and a date or time with spaces around it are invalid now.
+
 ### Merged changes
 
 - **BREAKING** feat(jsonld): read JSON\-LD in the Solid server and credential code with sparq\-jsonld \(\#7889\) (#7889)
