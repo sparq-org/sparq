@@ -20,6 +20,28 @@ fn wide_graph(rows: usize) -> Graph {
 
 // ---- (A) REGEX / REPLACE compile memo ---------------------------------------
 
+/// A pattern that counts as plain text finds the same as its regex.
+#[cfg(feature = "regex")]
+#[test]
+fn plain_text_patterns_match_like_their_regex() {
+    let parts = ["a", "é", "-", " ", "#", "&", "~", "/", "\n", "\"", "\\", ".", "+", "*", "?", "(", ")", "|", "[", "]", "{", "}", "^", "$"];
+    let texts: Vec<String> = parts.iter().flat_map(|a| parts.iter().map(move |b| format!("x{a}{b}a"))).collect();
+    let mut plain = 0;
+    for pattern in parts.iter().flat_map(|a| ["", "a", "x"].map(|b| format!("{b}{a}"))).chain([String::new()]) {
+        for flags in ["", "i", "s", "m", "x", "q"] {
+            if !regex_cache::is_plain_text(&pattern, flags) {
+                continue;
+            }
+            plain += 1;
+            let regex = build_regex(&pattern, flags).unwrap();
+            for text in &texts {
+                assert_eq!(text.contains(&pattern), regex.is_match(text), "{pattern:?} {flags:?} {text:?}");
+            }
+        }
+    }
+    assert_eq!(plain, 31);
+}
+
 /// Result-equivalence differential: over a mixed (pattern, flags) set — valid,
 /// invalid pattern, unknown flag, each of i/s/m/x/q — the memoised regex must
 /// behave IDENTICALLY to a fresh `build_regex` compile, on both the first

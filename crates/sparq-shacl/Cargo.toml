@@ -40,7 +40,7 @@ rustc-hash.workspace = true
 # sh:pattern / sh:flags. Pure Rust (wasm-compatible) and small; kept in the wasm
 # graph for full sh:pattern parity (it is NOT one of the wasm-deps-guard forbidden
 # native-only crates).
-regex = "1"
+regex.workspace = true
 
 # sq-yqi1 (#162): SHACL-SPARQL (sh:sparql, W3C SHACL §5.2) routes its
 # sh:select/sh:ask query and SHACL-AF rules through the SPARQL engine. On NATIVE the
@@ -52,6 +52,8 @@ regex = "1"
 sparq-engine = { path = "../sparq-engine", version = "0.1.10" }
 # Behind `validate-service`. Already in the engine's native dependency graph.
 rayon = { version = "1", optional = true }
+# Too large for a browser bundle, see the workspace manifest.
+regex = { workspace = true, features = ["perf-literal"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 sparq-engine = { path = "../sparq-engine", version = "0.1.10", default-features = false }

@@ -1853,6 +1853,10 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
                 _ => return Ok(Value::Error),
             };
             let flags = if nargs >= 3 { value_str(&ev(2)?).unwrap_or_default() } else { String::new() };
+            #[cfg(target_arch = "wasm32")]
+            if regex_cache::is_plain_text(&pat, &flags) {
+                return Ok(Value::Bool(text.contains(pat.as_str())));
+            }
             match regex_cache::get(&pat, &flags) {
                 Some(re) => Value::Bool(re.is_match(&text)),
                 None => Value::Error,
