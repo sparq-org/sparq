@@ -9,7 +9,7 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed ci/dependabot-hold.toml scripts/ci_fast_scope.py scripts/coverage.sh scripts/tests/test_ci_fast_scope.py since the green run, so ci-fast and docs-quality were started again.",
+ "note": "NOT MERGED #7982: main is broken, waiting for main is not broken: version 0.2.0 needs one more fix in the site first, wait for it",
  "side_check_ok": "",
  "requested": [
   52808634045,
