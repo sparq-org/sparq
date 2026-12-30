@@ -251,6 +251,10 @@
       "had_integration_dir": true,
       "min_tests": 32
     },
+    "sparq-rag": {
+      "had_integration_dir": true,
+      "min_tests": 20
+    },
     "sparq-reason": {
       "had_integration_dir": true,
       "min_tests": 127

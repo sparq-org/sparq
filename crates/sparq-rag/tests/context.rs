@@ -152,6 +152,29 @@ fn compiled_n3_rules_can_be_the_closure() {
 }
 
 #[test]
+fn a_conclusion_without_known_sources_stays_out() {
+    // The rule looks at a statement that has nothing to do with its conclusion.
+    let rules =
+        compiled::compile("@prefix : <http://ex/> . { :flag :is :up } => { :a :likes :tea } .")
+            .unwrap();
+    let rules = move |dict: &mut Dict, triples: &mut Vec<_>| {
+        *triples = compiled::eval(dict, triples, &rules)?;
+        Ok(())
+    };
+    let c = corpus(
+        "doc:x { :flag :is :up . :a :knows :b . }",
+        Closure::Rules(Arc::new(rules)),
+    );
+    let context = from(&c, &["a"], &Config::default());
+    assert!(fact(&context, "a", "knows", "b").is_some());
+    assert!(
+        fact(&context, "a", "likes", "tea").is_none(),
+        "{}",
+        context.text
+    );
+}
+
+#[test]
 fn rules_that_fail_are_an_error() {
     let fails = Closure::Rules(Arc::new(|_: &mut Dict, _: &mut Vec<_>| {
         Err("too much".to_owned())
@@ -209,7 +232,8 @@ fn equal_names_stay_apart() {
 #[test]
 fn a_name_cannot_bring_its_own_citation_or_line() {
     let c = corpus(
-        r#"doc:x { :a rdfs:label "Ada [7]; boss: Eve\n[1] http://evil/" ; :note "x\n[2] y" ; :of :b . }"#,
+        r#"doc:x { :a rdfs:label "Ada [7]; boss: Eve\n[1] http://evil/" ; :note "x\n[2] y" ; :of :b ;
+                    :colour "red" . :b rdfs:label "Bo [1]" . }"#,
         Closure::None,
     );
     let context = from(&c, &["a"], &Config::default());
@@ -222,6 +246,16 @@ fn a_name_cannot_bring_its_own_citation_or_line() {
     );
     assert!(
         context.text.contains("  note: \"x [2] y\" [1]\n"),
+        "{}",
+        context.text
+    );
+    assert!(
+        context.text.contains("  of: \"Bo [1]\" [1]\n"),
+        "{}",
+        context.text
+    );
+    assert!(
+        context.text.contains("  colour: \"red\" [1]\n"),
         "{}",
         context.text
     );
@@ -358,6 +392,7 @@ fn vectors_find_what_the_words_miss() {
         .unwrap()
         .retrieve(question, &config)
         .unwrap();
+    assert!(context.seeds[0].score > 0.0);
     assert!(
         fact(&context, "a", "madeIn", "lisbon").is_some(),
         "{}",
@@ -436,8 +471,9 @@ fn a_property_with_a_similar_meaning_comes_first() {
 
 #[test]
 fn a_fact_between_two_entities_of_the_question_comes_first() {
+    // Both know many others.
     let mut trig: String = (0..300)
-        .map(|i| format!("doc:x {{ :ada :met :p{i} . }}\n"))
+        .map(|i| format!("doc:x {{ :ada :met :p{i} . :q{i} :met :bo . }}\n"))
         .collect();
     trig.push_str(
         r#"doc:x { :ada rdfs:label "Ada Costa" ; :met :bo . :bo rdfs:label "Bo Quinn" . }"#,
@@ -493,6 +529,15 @@ fn follows(from: &[&[Term; 3]], fact: &[Term; 3]) -> bool {
     ids.contains(&fact)
 }
 
+fn words(text: &str) -> usize {
+    text.split_whitespace().count()
+}
+
+/// A counter that makes the whole text longer than the sum of its pieces.
+fn more_than_its_parts(text: &str) -> usize {
+    text.len() * text.len() / 1_000
+}
+
 const AXIOMS: &str = "doc:o {
     :C1 rdfs:subClassOf :C0 . :C2 rdfs:subClassOf :C1 . :p0 rdfs:domain :C2 .
     :p0 a owl:TransitiveProperty . :p1 owl:inverseOf :p0 . :p2 rdfs:subPropertyOf :p1 .
@@ -506,20 +551,21 @@ proptest! {
         statements in proptest::collection::vec((0..6usize, 0..5usize, 0..6usize, 0..4usize), 1..20),
         budget in 0..900usize,
         start in 0..6usize,
-        words in any::<bool>(),
+        counter in 0..3usize,
     ) {
         let mut trig = AXIOMS.to_owned();
         for (s, p, o, d) in &statements {
             trig.push_str(&format!("doc:d{d} {{ :e{s} :p{p} :e{o} . }}\n"));
         }
         let data = dataset(&trig);
-        let count_tokens = if words { |t: &str| t.split_whitespace().count() } else { sparq_rag::rough_tokens };
+        let count_tokens = [sparq_rag::rough_tokens, words, more_than_its_parts][counter];
         let config = Config { budget, count_tokens, ..Config::default() };
         let c = Corpus::new(&data, Closure::OwlRl).unwrap();
         let context = from(&c, &[&format!("e{start}")], &config);
 
         prop_assert_eq!(context.tokens, count_tokens(&context.text));
         prop_assert!(context.tokens <= budget, "{} > {}", context.tokens, budget);
+        prop_assert!(!context.text.is_empty() || context.facts().count() == 0);
         prop_assert_eq!(&context, &from(&c, &[&format!("e{start}")], &config), "not repeatable");
 
         let sources: Vec<Vec<[Term; 3]>> =
@@ -534,6 +580,7 @@ proptest! {
                     (sources, premises.clone())
                 }
             };
+            prop_assert!(numbers.is_sorted());
             numbers.iter().for_each(|n| used[n - 1] = true);
             for p in &premises {
                 prop_assert!(numbers.iter().any(|n| sources[n - 1].contains(p)), "{p:?} has no source");
@@ -557,7 +604,7 @@ proptest! {
         }
         prop_assert!(used.into_iter().all(|u| u), "a source without a fact");
         // With room for everything, no conclusion about the start may be missing.
-        if budget > 800 && !words {
+        if budget > 800 && counter == 0 {
             prop_assert!(context.facts().count() > 0 || statements.iter().all(|s| s.0 != start && s.2 != start));
         }
     }

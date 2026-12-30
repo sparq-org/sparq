@@ -1,0 +1,14 @@
+[[benchmark]]
+id          = "graphrag"
+crates      = ["sparq-rag"]
+name        = "Facts with sources for a question, without a language model"
+category    = "query"
+measures    = "share of questions whose context holds exactly the right answer, share of facts with right sources, tokens and facts per context, by budget; each part (vectors, graph walk, reasoning, citations) switched off in turn"
+invoke      = "bench/graphrag/run.sh"
+source      = "bench/graphrag/{README.md,run.sh,generate.py,ontology.ttl,embed.py,summarize.py}; crates/sparq-rag/examples/evaluate.rs"
+dataset     = "a made-up company of about 5,000 statements in 238 named graphs and 771 questions, from generate.py. The vectors need `pip install wordllama==0.4.0.post1 tokenizers==0.21.4` (19 MB, weights included); without them only the setting without vectors runs"
+quiet_box_sensitive = false
+pinning     = "the seed in generate.py and the versions of the two Python packages"
+records_to  = "standard output and target/graphrag/results.jsonl"
+featured    = false
+status      = "ok"

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **sparq-rag:** a new crate that finds the facts for a question in an RDF dataset and packs
+  them into a token budget for a language model. Each fact names the documents that state
+  it. Each conclusion of RDFS, OWL 2 RL or your own rules names the statements that it needs (#2788).
 - **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
   `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
   EL property chain restrictions. It reports violations with source triple indices,

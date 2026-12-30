@@ -15,6 +15,7 @@ import itertools
 import json
 from collections import defaultdict
 from math import comb
+from statistics import median, quantiles
 
 FULL = "all"
 
@@ -110,6 +111,8 @@ def main():
     parser.add_argument("results")
     parser.add_argument("--part", choices=("dev", "test"), default="test")
     parser.add_argument("--budget", type=int, default=1000, help="budget for the comparison")
+    parser.add_argument("--time", action="store_true",
+                        help="also print times per question, which mean little on a busy machine")
     args = parser.parse_args()
     with open(args.results, encoding="utf-8") as lines:
         rows = [row for row in map(json.loads, lines) if row["part"] == args.part]
@@ -124,6 +127,15 @@ def main():
     print("| --- | --- | --- | --- | --- |")
     for setting, gained, lost, like_these, other_kinds in compare(rows, args.budget):
         print(f"| {setting} | {gained} | {lost} | {p_value(like_these)} | {p_value(other_kinds)} |")
+    if args.time:
+        print("\nMilliseconds per question on this machine:\n")
+        print("| setting | median | 95th percentile |\n| --- | --- | --- |")
+        times = defaultdict(list)
+        for row in rows:
+            if row["budget"] == args.budget:
+                times[row["setting"]].append(row["microseconds"] / 1000)
+        for setting, values in times.items():
+            print(f"| {setting} | {median(values):.1f} | {quantiles(values, n=20)[-1]:.1f} |")
 
 
 if __name__ == "__main__":

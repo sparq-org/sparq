@@ -155,6 +155,20 @@ const IMPLEMENTED: {
     ),
   },
   {
+    capability: "Facts with their sources for a question (GraphRAG)",
+    where: <Code>sparq-rag</Code>,
+    what: (
+      <>
+        Finds the entities of a question by words and vectors, walks the graph around
+        them, and packs the facts into a token budget. A fact names the documents that
+        state it; a conclusion names the statements that it follows from.{" "}
+        <Artifact href={`${REPO}/tree/main/bench/graphrag`} label="bench/graphrag" />{" "}
+        measures this on a made-up company with each part switched off in turn. A run
+        with a language model is still open.
+      </>
+    ),
+  },
+  {
     capability: "Hybrid-fusion helpers (Rust API only)",
     where: (
       <>
@@ -217,17 +231,6 @@ const PROPOSED: {
         profile so a vector store survives re-parsing identical RDF — today the
         store is keyed by dictionary ids tied to the exact persisted graph
         generation. Co-design not yet frozen; no sparq implementation exists.
-      </>
-    ),
-  },
-  {
-    capability: "Provenance-carrying GraphRAG vertical slice",
-    bead: "sq-lhcot.3",
-    status: (
-      <>
-        An end-to-end, evaluated retrieval-augmented pipeline with provenance and
-        reasoning ablations. Today RDF-native GraphRAG is a composition{" "}
-        <em>vision</em> backed by the pieces above, not a measured artifact.
       </>
     ),
   },
