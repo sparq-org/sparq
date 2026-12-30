@@ -1,7 +1,6 @@
 //! Platform `gcp-confidential-space`: token requests, round trips and
-//! rejections against synthetic RS256 tokens. The two RSA keys in `fixtures/`
-//! were generated locally for these tests and sign nothing else. Real tokens
-//! are checked on a Confidential Space VM.
+//! rejections against synthetic RS256 tokens. Real tokens are checked on a
+//! Confidential Space VM.
 
 use serde_json::{Value, json};
 use sparq_proved_evaluator_model::DatasetAuthority;

@@ -123,7 +123,7 @@ export default function DogfoodingPage() {
           follows a reuse-first design: almost no net-new terms are minted. Standard
           vocabularies cover each concern.
         </p>
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           {[
             {
               vocab: "PROV-O",
@@ -194,7 +194,7 @@ export default function DogfoodingPage() {
           <BookOpen className="size-4 text-primary" aria-hidden />
           <h2 className="text-lg font-semibold">What gets captured</h2>
         </div>
-        <div className="grid gap-4 sm:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <Card>
             <CardHeader className="pb-2">
               <CardTitle className="text-base">Tasks &amp; backlog</CardTitle>
@@ -310,7 +310,7 @@ export default function DogfoodingPage() {
           <Search className="size-4 text-primary" aria-hidden />
           <h2 className="text-lg font-semibold">How it is queried</h2>
         </div>
-        <div className="grid gap-4 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div className="space-y-2 rounded-xl border bg-card p-4 text-sm">
             <p className="font-semibold text-foreground">sparq-pkg-nl (the NL tool)</p>
             <p className="text-muted-foreground">
@@ -424,24 +424,24 @@ export default function DogfoodingPage() {
           feature) ingests external papers. Each step is fail-closed.
         </p>
         <ol className="space-y-2 text-sm text-muted-foreground">
-          <li className="flex gap-2.5">
+          <li>
             <span className="font-semibold text-foreground">CORE connector.</span>{" "}
             Fetches papers via the CORE v3 API, capturing DOI, title, abstract, and
             license. Unknown license is treated as non-redistributable.
           </li>
-          <li className="flex gap-2.5">
+          <li>
             <span className="font-semibold text-foreground">Capped extractor.</span>{" "}
             A Haiku sub-agent extracts findings from each abstract. Machine-tier caps are
             enforced at the extractor boundary: confidence ≤ 0.7, assurance never{" "}
             <code className="font-mono text-xs text-foreground">secx:Proven</code>.
           </li>
-          <li className="flex gap-2.5">
+          <li>
             <span className="font-semibold text-foreground">Grounding gate.</span>{" "}
             Every extracted claim must be entailed by a span in the abstract, and cited
             DOIs must resolve within the batch. Un-groundable findings go to quarantine,
             never the store.
           </li>
-          <li className="flex gap-2.5">
+          <li>
             <span className="font-semibold text-foreground">Tiered emission.</span>{" "}
             Findings are stamped with{" "}
             <code className="font-mono text-xs text-foreground">prov:wasDerivedFrom</code>

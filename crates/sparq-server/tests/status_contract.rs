@@ -371,6 +371,54 @@ async fn result_byte_cap_is_permanent_413_honest_refusal() {
     );
 }
 
+/// Without any configured cap, a short query that doubles a string over and over is the same
+/// `413` on every form and result format, and the server keeps answering.
+#[tokio::test]
+async fn unbounded_computed_strings_are_a_413_by_default() {
+    let base = spawn_with(DATA, ServerConfig::default()).await;
+    let mut chain = String::from("BIND('0123456789abcdef' AS ?a0)");
+    for i in 0..30 {
+        chain.push_str(&format!(" BIND(CONCAT(?a{i}, ?a{i}) AS ?a{})", i + 1));
+    }
+    let concat = format!("<http://ex/f>({})", vec!["?a20"; 100].join(", "));
+    for (query, accept) in [
+        (format!("SELECT (STRLEN(?a30) AS ?n) {{ {chain} }}"), "application/sparql-results+json"),
+        (format!("SELECT ?a30 {{ {chain} }}"), "text/csv"),
+        (format!("ASK {{ {chain} FILTER(STRLEN(?a30) > 0) }}"), "application/sparql-results+xml"),
+        (format!("CONSTRUCT {{ <http://ex/s> <http://ex/p> ?a30 }} WHERE {{ {chain} }}"), "text/turtle"),
+        (format!("SELECT ?x {{ {} BIND({concat} AS ?x) }}", chain.split(" BIND(CONCAT(?a20").next().unwrap()), "text/csv"),
+    ] {
+        let resp = client()
+            .get(format!("{base}/sparql"))
+            .query(&[("query", &query)])
+            .header("accept", accept)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 413, "{query}");
+        let body = resp.text().await.unwrap();
+        assert_structured_error(&body);
+        assert!(body.contains("byte limit"), "{body}");
+    }
+    let update = format!("INSERT {{ <http://ex/s> <http://ex/p> ?a30 }} WHERE {{ {chain} }}");
+    let resp = client()
+        .post(format!("{base}/sparql"))
+        .header("content-type", "application/sparql-update")
+        .body(update)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 413);
+    let resp = client()
+        .get(format!("{base}/sparql"))
+        .query(&[("query", "ASK { <http://ex/s> ?p ?o }")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.text().await.unwrap().contains("false"), "the refused update left no triple");
+}
+
 /// (sq-s5is) Counterpart: a generous byte cap that the working set does NOT
 /// exceed must answer the query normally (200) — the cap refuses only genuine overflow.
 #[tokio::test]

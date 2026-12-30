@@ -328,7 +328,7 @@ function MpcResultPanels({
           </div>
 
           {/* what's shared vs what stays private */}
-          <div className="grid gap-3 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             <div className="space-y-2 rounded-xl bg-muted/50 p-4 ring-1 ring-foreground/10">
               <div className="flex items-center gap-1.5 text-sm font-semibold">
                 <Unlock className="size-4 text-[var(--success)]" aria-hidden="true" />
@@ -400,7 +400,7 @@ function ReceivedViewPanel({
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
           {result.received.map((column, j) => (
             <div
               key={j}

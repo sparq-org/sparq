@@ -857,7 +857,9 @@ impl<'a> Validator<'a> {
                     continue;
                 }
                 Target::Sparql(idx) => {
-                    out.extend(self.target_sparql_nodes(*idx));
+                    let expression = &self.shapes.select_exprs[*idx];
+                    let shape = &self.shapes.shapes[sid].node;
+                    out.extend(expression.eval(self.data.graph(), shape));
                     continue;
                 }
             };
@@ -888,15 +890,6 @@ impl<'a> Validator<'a> {
             .into_iter()
             .filter(|n| self.conforms(n, inner) == Conformance::Conforms)
             .collect()
-    }
-
-    /// (sq-rnkdh) The output nodes of a SPARQL-valued target node
-    /// expression (`sh:targetNode [ sh:select … ]`): the node expression is run
-    /// with no specific `$this` (there is no focus node yet — a target query
-    /// SELECTs the focus nodes), so `$this` is left unbound and the bindings of the
-    /// first result variable are the focus nodes.
-    fn target_sparql_nodes(&self, idx: usize) -> Vec<Term> {
-        self.shapes.select_exprs[idx].eval_target(self.data.graph())
     }
 
     /// (sq-rnkdh) SHACL 1.2 `sh:shape` data-graph targets: for every
@@ -1661,7 +1654,7 @@ impl<'a> Validator<'a> {
             ),
             None => (shape.severity.clone(), shape.messages.clone()),
         };
-        ValidationResult {
+        self.limits.counted(ValidationResult {
             focus_node: focus.clone(),
             path: shape.path.clone(),
             value,
@@ -1673,7 +1666,7 @@ impl<'a> Validator<'a> {
             messages,
             default_message: message,
             details: Vec::new(),
-        }
+        })
     }
 
     /// (sq-0mjfd) The reifiers of the asserted triple
@@ -2959,7 +2952,7 @@ impl<'a> Validator<'a> {
             .severity
             .clone()
             .unwrap_or_else(|| shape.severity.clone());
-        ValidationResult {
+        crate::limits::Limits::current().counted(ValidationResult {
             focus_node: focus,
             // A bound ?path overrides the shape's path; otherwise inherit the
             // (property-shape) path, if any.
@@ -2978,7 +2971,7 @@ impl<'a> Validator<'a> {
             },
             default_message: fields.default_message,
             details: Vec::new(),
-        }
+        })
     }
 
     fn batch_query(constraint: &SparqlConstraint, foci: usize) -> Option<&PreparedSparql> {
@@ -3202,7 +3195,8 @@ impl<'a> Validator<'a> {
                 None => return, // no usable validator for this shape kind (lenient)
             },
         };
-        let messages = validator.messages.clone();
+        let messages = &validator.messages;
+        let limits = self.limits.clone();
         let component_iri = match &comp.node {
             Term::NamedNode(n) => n.as_str().to_string(),
             // A blank-node component has no IRI for sh:sourceConstraintComponent;
@@ -3226,23 +3220,28 @@ impl<'a> Validator<'a> {
         let shape_messages = shape.messages.clone();
         let shape_node = shape.node.clone();
         let data = self.data.graph();
+        let variables = validator.shape_variables;
+        let graph_name = variables.graph_name();
+        // `$currentShape` and `$shapesGraph`, where the validator reads them.
+        let shape_bindings = variables.bindings(Some(&shape.node), graph_name.as_ref());
 
         match &validator.prepared {
             PreparedValidator::Ask(query) => {
                 // One ASK per value node; ASK=false (constraint not satisfied) is a
                 // violation reported on that value (SHACL §6.3).
                 for v in values {
-                    let mut bindings: Vec<(&str, &Term)> = vec![("this", focus), ("value", v)];
-                    for (name, term) in param_bindings.clone() {
-                        bindings.push((name, term));
+                    if limits.stopped(out.len()) {
+                        break;
                     }
-                    if crate::sparql::ask_violates(query, data, &bindings) {
+                    let mut bindings: Vec<(&str, &Term)> = vec![("this", focus), ("value", v)];
+                    bindings.extend(param_bindings.clone().chain(shape_bindings.clone()));
+                    if crate::sparql::ask_violates(query, data, &bindings, variables.shapes_graph) {
                         let result_messages =
-                            crate::sparql::substitute_message_bindings(&messages, &bindings);
+                            crate::sparql::substitute_message_bindings(messages, &bindings);
                         let default_message = format!(
                             "Value does not satisfy constraint component <{component_iri}>"
                         );
-                        out.push(ValidationResult {
+                        out.push(limits.counted(ValidationResult {
                             focus_node: focus.clone(),
                             path: shape_path.clone(),
                             value: Some(v.clone()),
@@ -3259,23 +3258,23 @@ impl<'a> Validator<'a> {
                             },
                             default_message,
                             details: Vec::new(),
-                        });
+                        }));
                     }
                 }
             }
             PreparedValidator::Select(query) => {
                 // One SELECT per focus node; each solution is a violation.
                 let mut bindings: Vec<(&str, &Term)> = vec![("this", focus)];
-                for (name, term) in param_bindings {
-                    bindings.push((name, term));
-                }
+                bindings.extend(param_bindings.chain(shape_bindings));
                 crate::sparql::select_validate(
                     query,
                     data,
                     focus,
                     &bindings,
-                    &messages,
-                    |fields| ValidationResult {
+                    variables.shapes_graph,
+                    messages,
+                    |fields| {
+                        limits.counted(ValidationResult {
                         focus_node: focus.clone(),
                         path: fields.path.or_else(|| shape_path.clone()),
                         value: fields.value,
@@ -3292,6 +3291,7 @@ impl<'a> Validator<'a> {
                         },
                         default_message: fields.default_message,
                         details: Vec::new(),
+                        })
                     },
                     out,
                 );

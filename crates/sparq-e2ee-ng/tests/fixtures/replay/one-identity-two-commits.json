@@ -1,0 +1,45 @@
+{
+  "id": "replay/one-identity-two-commits",
+  "requirements": ["ED-4", "ED-5"],
+  "why": "Alice and Bob each have a commit with the same envelope. That is one envelope, and neither is skipped. In reused, the identity (a,1) stands for another envelope, which CRDT-UPD-RETRY-1 forbids. It comes later in the replay order in every replica, since a1 is its parent, so it is the one to be skipped.",
+  "epochs": {"e0": {"epoch": 0, "publishers": ["alice", "bob"]}},
+  "commits": {
+    "a1": {
+      "by": "alice", "in": "e0", "parents": [], "clock": 1,
+      "deltas": [{
+        "origin": "YQ", "sequence": "1", "basis": {"clock": {}, "cloud": []},
+        "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+        "removes": []
+      }]
+    },
+    "b1": {
+      "by": "bob", "in": "e0", "parents": [], "clock": 1,
+      "deltas": [{
+        "origin": "YQ", "sequence": "1", "basis": {"clock": {}, "cloud": []},
+        "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+        "removes": []
+      }]
+    },
+    "reused": {
+      "by": "alice", "in": "e0", "parents": ["a1"], "clock": 2,
+      "deltas": [{
+        "origin": "YQ", "sequence": "1", "basis": {"clock": {}, "cloud": []},
+        "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}],
+        "removes": []
+      }]
+    }
+  },
+  "steps": [
+    {
+      "everyOrder": {
+        "access": ["e0"],
+        "of": ["a1", "b1", "reused"],
+        "counts": ["a1", "b1", "reused"],
+        "skipped": ["reused"],
+        "epoch": 0,
+        "frontier": ["b1", "reused"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]}
+      }
+    }
+  ]
+}
