@@ -978,25 +978,23 @@ pub(super) fn order_general(
         }
         Ordering::Equal
     };
-    if let Some(k) = row_budget.filter(|&k| k < n) {
-        // Partitioning is unstable, so break ties by input position even
-        // at the cutoff. LIMIT 0 was handled before key evaluation.
-        let total = |a: &_, c: &_| cmp(a, c).then_with(|| a.1.cmp(&c.1));
+    // Tied solutions keep their input order. Partitioning is unstable, so ties
+    // are broken by input position, and the full sort shares that code.
+    let total = |a: &_, c: &_| cmp(a, c).then_with(|| a.1.cmp(&c.1));
+    let limit = row_budget.filter(|&k| k < n);
+    #[cfg(feature = "parallel")]
+    if limit.is_none() && n >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
+        use rayon::prelude::*;
+        keyed.par_sort_by(cmp);
+        reorder_rows(b, keyed);
+        return Ok(());
+    }
+    if let Some(k) = limit {
+        // LIMIT 0 was handled before key evaluation.
         keyed.select_nth_unstable_by(k - 1, total);
         keyed.truncate(k);
-        keyed.sort_by(total);
-    } else {
-        // Stable sorting preserves the input order of tied solutions.
-        #[cfg(feature = "parallel")]
-        if n >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
-            use rayon::prelude::*;
-            keyed.par_sort_by(cmp);
-        } else {
-            keyed.sort_by(cmp);
-        }
-        #[cfg(not(feature = "parallel"))]
-        keyed.sort_by(cmp);
     }
+    keyed.sort_by(total);
 
     reorder_rows(b, keyed);
     Ok(())

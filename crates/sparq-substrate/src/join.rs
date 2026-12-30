@@ -645,7 +645,7 @@ struct Leapfrog {
 impl Leapfrog {
     fn init(iters: &mut [TrieIter], parts: &[usize]) -> Self {
         let mut lf = Leapfrog {
-            order: SmallVec::from_slice(parts),
+            order: SmallVec::new(),
             p: 0,
             ended: false,
             key: 0,
@@ -654,7 +654,12 @@ impl Leapfrog {
             lf.ended = true;
             return lf;
         }
-        lf.order.sort_by_key(|&i| iters[i].key());
+        // Inserting a few entries one by one needs no copy of the standard sort.
+        for &i in parts {
+            let key = iters[i].key();
+            let at = lf.order.partition_point(|&other| iters[other].key() <= key);
+            lf.order.insert(at, i);
+        }
         lf.search(iters);
         lf
     }

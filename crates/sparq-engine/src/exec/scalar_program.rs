@@ -341,11 +341,11 @@ pub(super) fn eval_scalar(
                 values_equal(&values[dst], &values[dst + 1]).map_or(Value::Error, Value::Bool)
             }
             Op::Compare(cmp) => {
-                relational_value(&values[dst], &values[dst + 1], false, |o| cmp.eval(o))
+                relational_value(&values[dst], &values[dst + 1], false, cmp)
             }
             Op::CachedCompare(CmpOp::Eq, a, c) => equal_compiled(graph, local, b, row, a, c)?,
             Op::CachedCompare(cmp, a, c) => {
-                cmp_compiled(graph, local, b, row, a, c, |o| cmp.eval(o))?
+                cmp_compiled(graph, local, b, row, a, c, cmp)?
             }
             #[cfg(feature = "id-filter-fastpath")]
             Op::IdEq(a, c) => equal_idfast(graph, row, a, c),

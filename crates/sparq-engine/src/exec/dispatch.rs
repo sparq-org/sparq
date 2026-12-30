@@ -2133,11 +2133,9 @@ fn capped_hash_join_to(
 /// Distinct (non-repeated) variable positions of a prepared pattern, or `None` if
 /// a variable repeats (e.g. `?x p ?x`), which would make range counts over-count.
 pub(crate) fn distinct_pattern_vars(pos_vars: &[Option<Variable>; 3]) -> bool {
-    let vars: Vec<&Variable> = pos_vars.iter().flatten().collect();
-    let mut sorted = vars.clone();
-    sorted.sort();
-    sorted.dedup();
-    sorted.len() == vars.len()
+    let [s, p, o] = pos_vars;
+    let same = |a: &Option<Variable>, b: &Option<Variable>| a.is_some() && a == b;
+    !(same(s, p) || same(s, o) || same(p, o))
 }
 
 /// A lazy stream of `(value, group-size)` pairs ascending by value, for the group

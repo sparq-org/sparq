@@ -318,10 +318,10 @@ pub(super) fn eval_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[
             let (x, y) = (eval_expr(graph, local, b, row, a)?, eval_expr(graph, local, b, row, c)?);
             Ok(same_term_value(&x, &y))
         }
-        Greater(a, c) => cmp_expr(graph, local, b, row, a, c, |o| o == Ordering::Greater),
-        GreaterOrEqual(a, c) => cmp_expr(graph, local, b, row, a, c, |o| o != Ordering::Less),
-        Less(a, c) => cmp_expr(graph, local, b, row, a, c, |o| o == Ordering::Less),
-        LessOrEqual(a, c) => cmp_expr(graph, local, b, row, a, c, |o| o != Ordering::Greater),
+        Greater(a, c) => cmp_expr(graph, local, b, row, a, c, CmpOp::Gt),
+        GreaterOrEqual(a, c) => cmp_expr(graph, local, b, row, a, c, CmpOp::Ge),
+        Less(a, c) => cmp_expr(graph, local, b, row, a, c, CmpOp::Lt),
+        LessOrEqual(a, c) => cmp_expr(graph, local, b, row, a, c, CmpOp::Le),
         Add(a, c) => arith(graph, local, b, row, a, c, ArithOp::Add),
         Subtract(a, c) => arith(graph, local, b, row, a, c, ArithOp::Sub),
         Multiply(a, c) => arith(graph, local, b, row, a, c, ArithOp::Mul),
@@ -883,10 +883,10 @@ pub(super) fn eval_dec(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[I
 /// same datatype); anything else is a TYPE ERROR (`Value::Error`), which a FILTER
 /// turns into "excluded". (Distinct from the lenient total order `compare_values`
 /// used by ORDER BY / MIN / MAX, which must order across every type.)
-pub(super) fn cmp_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], a: &Expression, c: &Expression, f: impl Fn(Ordering) -> bool) -> Result<Value, String> {
+pub(super) fn cmp_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], a: &Expression, c: &Expression, cmp: CmpOp) -> Result<Value, String> {
     if budget::full_comparison() {
         let (x, y) = (eval_expr(graph, local, b, row, a)?, eval_expr(graph, local, b, row, c)?);
-        return Ok(relational_value(&x, &y, false, f));
+        return Ok(relational_value(&x, &y, false, cmp));
     }
     // EXACT path: integer/decimal arithmetic (`+ - *`) must not round through f64, which
     // can flip an ordering (`0.1 + 0.2` < `0.3` in f64). Only attempted when arithmetic is
@@ -895,7 +895,7 @@ pub(super) fn cmp_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[I
     if arith {
         if let (Some(da), Some(db)) = (eval_dec(graph, local, b, row, a), eval_dec(graph, local, b, row, c)) {
             if let Some(o) = da.cmp(db) {
-                return Ok(Value::Bool(f(o)));
+                return Ok(Value::Bool(cmp.eval(o)));
             }
         }
     }
@@ -910,13 +910,13 @@ pub(super) fn cmp_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[I
         if x == y && tie_needs_exact_recheck(x) {
             if let (Some(la), Some(lb)) = (eval_exact_lexical(graph, local, b, row, a), eval_exact_lexical(graph, local, b, row, c)) {
                 if let Some(ord) = cmp_decimal_str(&la, &lb) {
-                    return Ok(Value::Bool(f(ord)));
+                    return Ok(Value::Bool(cmp.eval(ord)));
                 }
             }
         }
         // An unequal pair that `xs:float` promotion could tie takes the typed path below.
         if x == y || !f32_promotion_may_tie(x, y) {
-            return Ok(Value::Bool(x.partial_cmp(&y).map(&f).unwrap_or(false)));
+            return Ok(Value::Bool(x.partial_cmp(&y).map(|o| cmp.eval(o)).unwrap_or(false)));
         }
     }
     // Cached f64 instants decide same-family pairs that are far apart; anything
@@ -924,7 +924,7 @@ pub(super) fn cmp_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[I
     if let (Some(va), Some(vb)) = (eval_approx_temporal(graph, local, b, row, a), eval_approx_temporal(graph, local, b, row, c)) {
         if va.kind == vb.kind {
             if let Some(o) = approx_temporal_order(va, vb) {
-                return Ok(Value::Bool(f(o)));
+                return Ok(Value::Bool(cmp.eval(o)));
             }
         }
     }
@@ -933,12 +933,12 @@ pub(super) fn cmp_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[I
     // (cross-family dateTime vs date, or mixed timezone presence inside the ±14h window).
     if let (Some(ta), Some(tb)) = (eval_temporal(graph, local, b, row, a), eval_temporal(graph, local, b, row, c)) {
         return Ok(match ExactTemporal::compare(ta, tb) {
-            Some(o) => Value::Bool(f(o)),
+            Some(o) => Value::Bool(cmp.eval(o)),
             None => Value::Error,
         });
     }
     let (x, y) = (eval_expr(graph, local, b, row, a)?, eval_expr(graph, local, b, row, c)?);
-    Ok(relational_value(&x, &y, arith, f))
+    Ok(relational_value(&x, &y, arith, cmp))
 }
 
 /// The typed result of a relational operator (`<`, `<=`, `>`, `>=`) once both operands are
@@ -946,7 +946,7 @@ pub(super) fn cmp_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[I
 /// because one is NaN: XPath `op:numeric-less-than` / `-greater-than` return false there,
 /// whether the NaN is stored or computed. Other unordered numeric pairs are false only when
 /// `arith` sent the comparison here (an arithmetic operand the f64 fast path used to decide).
-pub(super) fn relational_value(x: &Value, y: &Value, arith: bool, f: impl Fn(Ordering) -> bool) -> Value {
+pub(super) fn relational_value(x: &Value, y: &Value, arith: bool, cmp: CmpOp) -> Value {
     check_comparison_capacity(x, y);
     // A NaN operand (stored NaN misses the numeric cache and lands here) is false, never a
     // type error, matching the strict-capacity path and XPath numeric comparisons.
@@ -956,7 +956,7 @@ pub(super) fn relational_value(x: &Value, y: &Value, arith: bool, f: impl Fn(Ord
         }
     }
     match value_compare_strict(x, y) {
-        Some(o) => Value::Bool(f(o)),
+        Some(o) => Value::Bool(cmp.eval(o)),
         None if arith && as_numeric(x).is_some() && as_numeric(y).is_some() => Value::Bool(false),
         None => Value::Error,
     }
@@ -2083,11 +2083,11 @@ pub(super) fn cmp_compiled(
     row: &[Id],
     a: &CompiledExpr,
     c: &CompiledExpr,
-    f: impl Fn(Ordering) -> bool,
+    cmp: CmpOp,
 ) -> Result<Value, String> {
     if budget::full_comparison() {
         let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
-        return Ok(relational_value(&x, &y, false, f));
+        return Ok(relational_value(&x, &y, false, cmp));
     }
     let arith = compiled_expr_has_arith(a) || compiled_expr_has_arith(c);
     if arith {
@@ -2095,7 +2095,7 @@ pub(super) fn cmp_compiled(
             (eval_compiled_dec(graph, local, row, a), eval_compiled_dec(graph, local, row, c))
         {
             if let Some(o) = da.cmp(db) {
-                return Ok(Value::Bool(f(o)));
+                return Ok(Value::Bool(cmp.eval(o)));
             }
         }
     }
@@ -2111,13 +2111,13 @@ pub(super) fn cmp_compiled(
                 eval_compiled_exact_lexical(graph, local, row, c),
             ) {
                 if let Some(ord) = cmp_decimal_str(&la, &lb) {
-                    return Ok(Value::Bool(f(ord)));
+                    return Ok(Value::Bool(cmp.eval(ord)));
                 }
             }
         }
         // An unequal pair that `xs:float` promotion could tie takes the typed path below.
         if x == y || !f32_promotion_may_tie(x, y) {
-            return Ok(Value::Bool(x.partial_cmp(&y).map(&f).unwrap_or(false)));
+            return Ok(Value::Bool(x.partial_cmp(&y).map(|o| cmp.eval(o)).unwrap_or(false)));
         }
     }
     // Mirrors `cmp_expr`: cached instants decide far-apart same-family pairs.
@@ -2126,7 +2126,7 @@ pub(super) fn cmp_compiled(
     {
         if va.kind == vb.kind {
             if let Some(o) = approx_temporal_order(va, vb) {
-                return Ok(Value::Bool(f(o)));
+                return Ok(Value::Bool(cmp.eval(o)));
             }
         }
     }
@@ -2134,16 +2134,16 @@ pub(super) fn cmp_compiled(
         (eval_compiled_temporal(graph, local, row, a), eval_compiled_temporal(graph, local, row, c))
     {
         return Ok(match ExactTemporal::compare(ta, tb) {
-            Some(o) => Value::Bool(f(o)),
+            Some(o) => Value::Bool(cmp.eval(o)),
             None => Value::Error,
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
     let (skip_left, numeric) = match borrowed::plain_strings(graph, row, a, c) {
-        Ok((left, right)) => return Ok(Value::Bool(f(left.cmp(right)))),
+        Ok((left, right)) => return Ok(Value::Bool(cmp.eval(left.cmp(right)))),
         Err(borrowed::Declined::NonLiteral) => (false, false),
         Err(_) => match borrowed::strings(graph, row, a, c) {
-            Ok((left, right)) => return Ok(Value::Bool(f(left.cmp(&right)))),
+            Ok((left, right)) => return Ok(Value::Bool(cmp.eval(left.cmp(&right)))),
             Err(reason) => (reason == borrowed::Declined::LeftRead, true),
         },
     };
@@ -2152,12 +2152,12 @@ pub(super) fn cmp_compiled(
     #[cfg(not(target_arch = "wasm32"))]
     if numeric {
         if let Some(order) = exact_pair(graph, local, row, a, c) {
-            return Ok(Value::Bool(f(order)));
+            return Ok(Value::Bool(cmp.eval(order)));
         }
     }
     let x = comparison_operand(graph, local, b, row, a, skip_left, numeric)?;
     let y = comparison_operand(graph, local, b, row, c, false, numeric)?;
-    Ok(relational_value(&x, &y, arith, f))
+    Ok(relational_value(&x, &y, arith, cmp))
 }
 
 /// (sq-7d3dj.30.11) The single RAW ID an operand resolves to, if it is a bound column
@@ -2467,10 +2467,10 @@ fn eval_compiled_inner(
             let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
             Ok(same_term_value(&x, &y))
         }
-        Greater(a, c) => cmp_compiled(graph, local, b, row, a, c, |o| o == Ordering::Greater),
-        GreaterOrEqual(a, c) => cmp_compiled(graph, local, b, row, a, c, |o| o != Ordering::Less),
-        Less(a, c) => cmp_compiled(graph, local, b, row, a, c, |o| o == Ordering::Less),
-        LessOrEqual(a, c) => cmp_compiled(graph, local, b, row, a, c, |o| o != Ordering::Greater),
+        Greater(a, c) => cmp_compiled(graph, local, b, row, a, c, CmpOp::Gt),
+        GreaterOrEqual(a, c) => cmp_compiled(graph, local, b, row, a, c, CmpOp::Ge),
+        Less(a, c) => cmp_compiled(graph, local, b, row, a, c, CmpOp::Lt),
+        LessOrEqual(a, c) => cmp_compiled(graph, local, b, row, a, c, CmpOp::Le),
         Add(a, c) => arith_compiled(graph, local, b, row, a, c, ArithOp::Add),
         Subtract(a, c) => arith_compiled(graph, local, b, row, a, c, ArithOp::Sub),
         Multiply(a, c) => arith_compiled(graph, local, b, row, a, c, ArithOp::Mul),

@@ -15,7 +15,7 @@ pub(crate) trait Visitor {
     }
 }
 
-pub(crate) fn all_pattern(p: &GraphPattern, visitor: &mut impl Visitor) -> bool {
+pub(crate) fn all_pattern(p: &GraphPattern, visitor: &mut dyn Visitor) -> bool {
     visitor.pattern(p)
         && match p {
             GraphPattern::Bgp { .. } | GraphPattern::Path { .. } | GraphPattern::Values { .. } => {
@@ -71,7 +71,7 @@ pub(crate) fn all_pattern(p: &GraphPattern, visitor: &mut impl Visitor) -> bool 
         }
 }
 
-fn all_aggregate(a: &AggregateExpression, visitor: &mut impl Visitor) -> bool {
+fn all_aggregate(a: &AggregateExpression, visitor: &mut dyn Visitor) -> bool {
     visitor.aggregate(a)
         && match a {
             AggregateExpression::CountSolutions { .. } => true,
@@ -79,7 +79,7 @@ fn all_aggregate(a: &AggregateExpression, visitor: &mut impl Visitor) -> bool {
         }
 }
 
-pub(crate) fn all_expr(e: &Expression, visitor: &mut impl Visitor) -> bool {
+pub(crate) fn all_expr(e: &Expression, visitor: &mut dyn Visitor) -> bool {
     visitor.expression(e)
         && match e {
             Expression::NamedNode(_)

@@ -572,3 +572,11 @@ boundary scans or copies earlier labels. UPDATE retains that map across
 `WHERE` clauses. Template labels are separate and `INSERT DATA` keeps its
 own request-wide check. The query and update cases are in
 `parser::blank_node_scope_tests`.
+
+## 25. One copy of each variable walk
+
+`lookup_used_variable`, `lookup_in_scope_variables`, `lookup_used_variables`
+and `lookup_triple_pattern_variables` take their callback as `&mut dyn FnMut`.
+With `impl FnMut` each caller compiled its own copy of the whole walk into the
+browser build. `Aggregates::into_list` places every aggregate at its recorded
+position, which needs no copy of the standard sort.

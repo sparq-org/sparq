@@ -1989,13 +1989,13 @@ impl TripleStore {
         &self,
         pattern: &Pattern,
         sort_col: Option<usize>,
-        visit: impl FnMut(Scan<'_>) -> ControlFlow<()>,
+        mut visit: impl FnMut(Scan<'_>) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let (perm, lead) = match sort_col {
             Some(c) => self.choose_sorted(pattern, c),
             None => self.choose(pattern),
         };
-        self.batches_with(pattern, perm, lead, visit)
+        self.batches_with(pattern, perm, lead, &mut visit)
     }
 
     /// Visit batches in exactly [`Self::scan_perm`] order. Returns `None`
@@ -2004,18 +2004,19 @@ impl TripleStore {
         &self,
         pattern: &Pattern,
         perm: Perm,
-        visit: impl FnMut(Scan<'_>) -> ControlFlow<()>,
+        mut visit: impl FnMut(Scan<'_>) -> ControlFlow<()>,
     ) -> Option<ControlFlow<()>> {
         let lead = self.prefix_len(pattern, perm)?;
-        Some(self.batches_with(pattern, perm, lead, visit))
+        Some(self.batches_with(pattern, perm, lead, &mut visit))
     }
 
+    /// One copy for all visitors. Each batch costs an indirect call.
     fn batches_with(
         &self,
         pattern: &Pattern,
         perm: Perm,
         lead: usize,
-        mut visit: impl FnMut(Scan<'_>) -> ControlFlow<()>,
+        visit: &mut dyn FnMut(Scan<'_>) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         use crate::compress::BLOCK;
 

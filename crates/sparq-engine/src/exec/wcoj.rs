@@ -28,28 +28,26 @@ pub(super) fn build_trie(
     pos_vars: &[Option<Variable>; 3],
     var_levels: &FxHashMap<Variable, usize>,
 ) -> (sjoin::Trie, Vec<usize>) {
-    let mut var_positions: Vec<(Variable, Vec<usize>)> = Vec::new();
-    for (pos, ov) in pos_vars.iter().enumerate() {
-        if let Some(v) = ov {
-            if let Some(e) = var_positions.iter_mut().find(|(x, _)| x == v) {
-                e.1.push(pos);
-            } else {
-                var_positions.push((v.clone(), vec![pos]));
-            }
+    // The positions of each variable, by its level in the global order.
+    let mut var_positions: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (pos, v) in pos_vars.iter().enumerate() {
+        let Some(level) = v.as_ref().map(|v| var_levels[v]) else { continue };
+        match var_positions.binary_search_by_key(&level, |(level, _)| *level) {
+            Ok(i) => var_positions[i].1.push(pos),
+            Err(i) => var_positions.insert(i, (level, vec![pos])),
         }
     }
-    var_positions.sort_by_key(|(v, _)| var_levels[v]);
-    let levels: Vec<usize> = var_positions.iter().map(|(v, _)| var_levels[v]).collect();
+    let levels: Vec<usize> = var_positions.iter().map(|(level, _)| *level).collect();
 
     let scan = store.scan(id_pat);
-    let mut tuples: Vec<Vec<Id>> = Vec::with_capacity(scan.rows.len());
+    let mut tuples: Vec<Row> = Vec::with_capacity(scan.rows.len());
     // zk-trace hook: the WCOJ path's per-pattern input set is the trie's
     // source scan (the consistency-passing rows), recorded pre-projection.
     #[cfg(feature = "zk")]
     let mut zk_matched: Vec<[Id; 3]> = Vec::new();
     for row in scan.rows.iter() {
         let spo = scan.to_spo(row);
-        let mut tup = Vec::with_capacity(var_positions.len());
+        let mut tup = Row::new();
         let mut ok = true;
         for (_, positions) in &var_positions {
             let v0 = spo[positions[0]];
@@ -74,10 +72,10 @@ pub(super) fn build_trie(
     (sorted_trie(tuples), levels)
 }
 
-fn sorted_trie(mut tuples: Vec<Vec<Id>>) -> sjoin::Trie {
-    tuples.sort_unstable();
+fn sorted_trie(mut tuples: Vec<Row>) -> sjoin::Trie {
+    sort_keys(&mut tuples);
     tuples.dedup();
-    sjoin::Trie { tuples }
+    sjoin::Trie { tuples: tuples.into_iter().map(|row| row.to_vec()).collect() }
 }
 
 /// Can the first connecting scan supply a strict subset of the input keys?
@@ -283,15 +281,20 @@ fn order_by_degree(
     prepared: &[(IdPattern, [Option<Variable>; 3])],
     estimates: &[usize],
 ) -> Vec<Variable> {
-    let rank = |v: &Variable| {
-        let mentions = || {
-            prepared.iter().zip(estimates).filter(|((_, pv), _)| pv.iter().flatten().any(|x| x == v))
-        };
-        (std::cmp::Reverse(mentions().count()), mentions().map(|(_, &e)| e).min().unwrap_or(usize::MAX))
+    let mut vars: Vec<Option<Variable>> = collect_vars(patterns).into_iter().map(Some).collect();
+    let mentions = |i: usize| {
+        let v: &Option<Variable> = &vars[i];
+        prepared.iter().zip(estimates).filter(move |((_, pv), _)| pv.contains(v))
     };
-    let mut order_vars = collect_vars(patterns);
-    order_vars.sort_by_key(rank);
-    order_vars
+    // Most mentions first, then the least estimate, then the first in the text.
+    // Two rounds over pairs share their sorting code with other callers.
+    let mut order: Vec<(usize, usize)> =
+        (0..vars.len()).map(|i| (mentions(i).map(|(_, &e)| e).min().unwrap_or(usize::MAX), i)).collect();
+    order.sort_unstable();
+    let mut ranks: Vec<(usize, usize)> =
+        order.iter().enumerate().map(|(rank, &(_, i))| (usize::MAX - mentions(i).count(), rank)).collect();
+    ranks.sort_unstable();
+    ranks.into_iter().filter_map(|(_, rank)| vars[order[rank].1].take()).collect()
 }
 
 /// α-acyclicity test via GYO reduction: repeatedly drop variables that occur in
@@ -1076,9 +1079,21 @@ fn collect_bind_runs(runs: &[(usize, usize)], rows: &[[Id; 3]], col: usize) -> O
 
 /// Sort rows by one column. Every join sorts through here: a sort in place at
 /// each join would add its own copy of the sorting code to the build.
-#[inline(never)]
 pub(super) fn sort_rows(rows: &mut [Row], col: usize) {
-    rows.sort_unstable_by_key(|row| row[col]);
+    sort_rows_by(rows, Some(col));
+}
+
+/// Sort rows by their columns from left to right.
+pub(super) fn sort_keys(rows: &mut [Row]) {
+    sort_rows_by(rows, None);
+}
+
+#[inline(never)]
+fn sort_rows_by(rows: &mut [Row], col: Option<usize>) {
+    rows.sort_unstable_by(|a, b| match col {
+        Some(col) => a[col].cmp(&b[col]),
+        None => a.cmp(b),
+    });
 }
 
 fn sort_bind_rows(rows: &mut [Row], rk: usize) {

@@ -1694,9 +1694,12 @@ impl Aggregates {
 
     /// The aggregates in the order they were read.
     fn into_list(self) -> Vec<(Variable, AggregateExpression)> {
-        let mut calls = self.calls.into_iter().collect::<Vec<_>>();
-        calls.sort_unstable_by_key(|a| a.position);
-        calls.into_iter().map(|a| (a.variable, a.call)).collect()
+        let mut calls = Vec::new();
+        calls.resize_with(self.calls.len(), || None);
+        for a in self.calls {
+            calls[a.position] = Some((a.variable, a.call));
+        }
+        calls.into_iter().flatten().collect()
     }
 }
 

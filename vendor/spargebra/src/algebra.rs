@@ -256,7 +256,7 @@ impl Expression {
         }
     }
 
-    fn lookup_used_variable<'a>(&'a self, callback: &mut impl FnMut(&'a Variable)) {
+    fn lookup_used_variable<'a>(&'a self, callback: &mut dyn FnMut(&'a Variable)) {
         self.walk(&mut |e| {
             if let Self::Variable(v) | Self::Bound(v) = e {
                 callback(v)
@@ -1007,7 +1007,7 @@ impl GraphPattern {
         self.lookup_in_scope_variables(&mut callback)
     }
 
-    fn lookup_in_scope_variables<'a>(&'a self, callback: &mut impl FnMut(&'a Variable)) {
+    fn lookup_in_scope_variables<'a>(&'a self, callback: &mut dyn FnMut(&'a Variable)) {
         match self {
             Self::Bgp { patterns } => {
                 for pattern in patterns {
@@ -1082,7 +1082,7 @@ impl GraphPattern {
         }
     }
 
-    fn lookup_used_variables<'a>(&'a self, callback: &mut impl FnMut(&'a Variable)) {
+    fn lookup_used_variables<'a>(&'a self, callback: &mut dyn FnMut(&'a Variable)) {
         match self {
             Self::Bgp { patterns } => {
                 for pattern in patterns {
@@ -1188,7 +1188,7 @@ impl GraphPattern {
 
 fn lookup_triple_pattern_variables<'a>(
     pattern: &'a TriplePattern,
-    callback: &mut impl FnMut(&'a Variable),
+    callback: &mut dyn FnMut(&'a Variable),
 ) {
     if let TermPattern::Variable(s) = &pattern.subject {
         callback(s);
@@ -1375,7 +1375,7 @@ impl AggregateExpression {
         }
     }
 
-    fn lookup_used_variables<'a>(&'a self, callback: &mut impl FnMut(&'a Variable)) {
+    fn lookup_used_variables<'a>(&'a self, callback: &mut dyn FnMut(&'a Variable)) {
         if let Self::FunctionCall { expr, .. } = self {
             expr.lookup_used_variable(callback);
         }
@@ -1510,7 +1510,7 @@ impl OrderExpression {
         }
     }
 
-    fn lookup_used_variables<'a>(&'a self, callback: &mut impl FnMut(&'a Variable)) {
+    fn lookup_used_variables<'a>(&'a self, callback: &mut dyn FnMut(&'a Variable)) {
         let (Self::Asc(e) | Self::Desc(e)) = self;
         e.lookup_used_variable(callback);
     }
