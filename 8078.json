@@ -1,0 +1,14 @@
+{
+ "pr": 8078,
+ "sha": "d8207af0335d268aeb4e91d2a6c22bfc1908063c",
+ "title": "test(geo): compare the benchmark's geometry answers as shapes (#8078)",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGC1w4MnhD8pu33AoSaq7Mke",
+ "joined": "2026-12-30T22:53:33.983665+00:00",
+ "hold_from": "2026-12-30T22:53:33.983665+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
