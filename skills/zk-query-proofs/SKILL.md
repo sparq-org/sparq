@@ -436,7 +436,9 @@ binding use `LongObjects` with the original Poseidon2 Merkle member.
   object or bounds it by an interval checks the key of every opened leaf
   against its lexical form, which makes a very large program whose native
   proofs are not reliable. `Plan::ranges_check_object_keys` reports such a
-  plan, and the answers adapter refuses it.
+  plan, and the answers adapter refuses it. Under both indexed profiles a
+  filter that is not part of a range repeats the check for each row of its
+  input. That case is not reported, so keep its row capacity small.
 - **Presence** (`presence: true`) requires a positive `ASK` without
   `LIMIT` or `OFFSET`. No scan pattern may combine a constant subject with a
   variable predicate or object. The circuit checks

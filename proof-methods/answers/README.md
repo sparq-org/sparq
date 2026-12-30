@@ -24,7 +24,7 @@ and pass both byte limits to `Circuit::prepare_ecdsa`. The adapter resolves the 
 and recovers Appendix A signing bytes from the same credential used by full
 disclosure and the guest. Revealed mode exposes unsalted hashes.
 For the indexed member the lender uses presence for the positive ASK and a sorted range for SELECT.
-A sorted range that fixes the object or bounds it by an interval, as Q1 needs, returns `Rejection::IndexedRangeObjectKeys` before compilation. Its circuit checks every opened object key against the lexical form and is too large to prove reliably. The original member answers Q1.
+A sorted range that fixes the object or bounds it by an interval, as Q1 needs, returns `Rejection::IndexedRangeObjectKeys` before compilation. Its circuit checks every opened object key against the lexical form and can be too large to prove reliably. A filter outside the range repeats that check for each row, so keep `rows_per_table` small there. The original member answers Q1.
 Both scan modes require one credential per issuer (`Rejection::InvalidProof` for a repeat). An accepted proof therefore also shows that the issuers differ and that each scan stayed within `run`, which the method declares as `Disclosure::OpenedScans`. Whole indexed openings require distinct pairs of issuer and unsalted content (`Rejection::Credential` for a repeat).
 Q1 asks whether **any** payment was returned. It yields false for June–August 2026.
 The bank asserts completeness separately. The numeric ASK yields true and SELECT returns the amount.

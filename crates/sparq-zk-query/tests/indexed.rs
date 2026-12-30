@@ -116,7 +116,6 @@ fn exact_runs_and_positive_only_admission() {
         .is_err());
 }
 
-/// One TOML assignment, as the witness renderer emits it.
 #[test]
 fn only_ranges_that_fix_or_bound_an_object_check_its_key() {
     let checks = |query, presence| {
@@ -133,6 +132,7 @@ fn only_ranges_that_fix_or_bound_an_object_check_its_key() {
     assert!(!checks("SELECT ?s ?o WHERE { ?s <urn:p> ?o }", false));
 }
 
+/// One TOML assignment, as the witness renderer emits it.
 fn assignment<'a>(toml: &'a str, name: &str) -> &'a str {
     let prefix = format!("{name} = ");
     toml.lines()

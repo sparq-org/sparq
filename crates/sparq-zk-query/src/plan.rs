@@ -357,7 +357,9 @@ impl Plan {
     /// Whether a sorted range of this plan fixes an object or bounds it by an
     /// interval. The circuit then checks the comparison key of every leaf that
     /// it opens, neighbours included, against the lexical form. That check is
-    /// not specialized to one datatype and dominates the program's size.
+    /// not specialized to one datatype and dominates the program's size. A
+    /// filter that stays outside the range repeats it for every row of its
+    /// input under any indexed profile, and is not reported here.
     pub fn ranges_check_object_keys(&self) -> bool {
         let access = self.indexed();
         !access.presence && access.scans.iter().any(|scan| scan.reads_object_key())

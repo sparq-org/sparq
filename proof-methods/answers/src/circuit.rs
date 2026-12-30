@@ -76,7 +76,9 @@ impl<'a> Circuit<'a> {
     /// A sorted range that checks object keys returns
     /// [`Rejection::IndexedRangeObjectKeys`] before compilation: the holder
     /// would otherwise spend the whole proof on evidence that the verifier may
-    /// not accept. Ranges over a predicate alone are supported.
+    /// not accept. Ranges over a predicate alone are supported. A filter that
+    /// stays outside the range repeats the same check for each row of its
+    /// input and is not refused, so keep the row capacity small there.
     pub fn prepare_with_profile(
         compiler: &'a Compiler,
         query: &str,

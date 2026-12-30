@@ -79,8 +79,8 @@ pub enum Rejection {
     Capacity,
     BackendUnavailable,
     /// The query needs a sorted range that fixes the object or bounds it by an
-    /// interval. Its circuit is too large for the native prover to prove
-    /// reliably, so [`Circuit::prepare_with_profile`] refuses it uncompiled.
+    /// interval. Such a circuit can be too large for the native prover to
+    /// prove reliably, so [`Circuit::prepare_with_profile`] refuses it uncompiled.
     /// Use the presence opening for a positive `ASK`, or another profile.
     IndexedRangeObjectKeys,
     /// The holder would need more than `limit` ([`sparq_zkrdf::MAX_SELECTIONS`])
