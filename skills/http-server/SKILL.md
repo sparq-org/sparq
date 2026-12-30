@@ -615,7 +615,8 @@ curl -G http://127.0.0.1:3030/sparql \
 > result-equivalent `FILTER(?v = <iri>)` IRI-constant folding + `FILTER(!bound)` anti-join applied
 > at parse time, so the shipped server executes the same plans the CLI and the canonical benchmarks
 > measure. IRI constants only (a literal equality is never rewritten — the `sq-lr2ii` avoidance
-> contract); zero new dependencies. Drop it with `--no-default-features --features server,jsonld`
+> contract). A condition also runs before an `OPTIONAL`, `UNION`, `MINUS` or `BIND` of its group that
+> does not change its value. Zero new dependencies. Drop it with `--no-default-features --features server,jsonld`
 > for an explicitly rewrite-dark build; the sparq-engine LIBRARY default remains OFF for lean
 > library consumers.
 
