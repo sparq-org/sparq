@@ -119,6 +119,7 @@ hours = 24
 paths = [
   "crates/sparq-zk-exact/**",
   "crates/sparq-zk-exact-wasm/**",
+  "js/zk-exact/**",
   "crates/sparq-whir/**",
   "crates/sparq-core/**",
   "crates/sparq-engine/**",

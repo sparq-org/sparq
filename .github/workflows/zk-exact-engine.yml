@@ -116,6 +116,14 @@ jobs:
           export NODE_PATH="$RUNNER_TEMP/browser/node_modules"
           "$NODE_PATH/.bin/playwright" install --with-deps chromium
           node tests/js/browser.mjs "$RUNNER_TEMP"
+      - name: JavaScript package in Node and Chromium
+        working-directory: js/zk-exact
+        env:
+          NODE_PATH: ${{ runner.temp }}/browser/node_modules
+        run: |
+          cp -r ../../crates/sparq-zk-exact-wasm/tests/js/pkg wasm
+          npm test
+          npm run test:browser
 
   compact:
     runs-on: ubuntu-latest

@@ -1,0 +1,29 @@
+{
+  "name": "@sparq-org/zk-exact",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Research-grade post-quantum proofs of SPARQL answers over signed credentials; not externally audited",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "browser": "./src/browser.js",
+      "default": "./src/node.js"
+    }
+  },
+  "files": [
+    "index.d.ts",
+    "src",
+    "wasm"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.js",
+    "test:browser": "node test/browser.mjs"
+  },
+  "engines": {
+    "node": ">=22.16"
+  },
+  "license": "MIT"
+}

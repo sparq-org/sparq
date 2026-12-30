@@ -1,0 +1,102 @@
+# @sparq-org/zk-exact
+
+Answer a SPARQL query over signed credentials and prove that the answer is right, from Node or a
+browser. The proof shows the answer and that a listed issuer signed the data. It does not show the
+other claims, who holds the credentials, or which entries of the issuer's list they are. It uses the
+[post-quantum exact method](../../crates/sparq-zk-exact/README.md#post-quantum-method), so there is no
+trusted setup and no list of permitted queries.
+
+Research grade and **not externally audited**. The zero knowledge of masked WHIR has no published
+proof. The package is private and not on npm.
+
+## 🚀 Usage
+
+```sh
+cd js/zk-exact
+npm run build  # needs Rust, the target wasm32-unknown-unknown and wasm-pack
+npm test
+```
+
+An issuer signs N-Triples documents in the
+[profile of signed tables](../../skills/merkle-credentials/SKILL.md#signed-tables):
+
+```js
+import { issue, openHolder, openReplayStore, openVerifier } from '@sparq-org/zk-exact';
+
+const { issuers, credentials } = await issue({ schema: 'LICENCE3', method, seed, documents });
+```
+
+A verifier creates a request, keeps it in the session of the person who gets it, and sends the
+`carrier`:
+
+```js
+const verifier = await openVerifier({ store: await openReplayStore('replay.db') });
+session.request = await verifier.request({
+  query: `PREFIX schema: <https://schema.org/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+    ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2008-12-30"^^xsd:date) }`,
+  domain: 'https://shop.example',
+  issuers,
+  maxResults: 1,
+  until: Math.floor(Date.now() / 1000) + 600,
+});
+send(session.request.carrier);
+```
+
+The holder picks the credentials, sees the exact answer and decides:
+
+```js
+const holder = await openHolder();
+const presentation = await holder.present(carrier, {
+  origin, // where the carrier came from
+  issuers: myIssuers, // the holder's own knowledge, not the verifier's
+  credentials: [credential],
+  minRegistry: 1000,
+  releaseAt: Math.floor(Date.now() / 1000) + 60,
+  consent: ({ request, answer }) => askThePerson(request.query, answer),
+});
+```
+
+The verifier accepts each request once. `verify` throws for everything that is not accepted:
+
+```js
+const { answer, select } = await verifier.verify(session.request, presentation);
+```
+
+[`index.d.ts`](index.d.ts) describes every option: pinned issuer lists, holder binding, status
+lists, data conditions and pseudonyms.
+
+## ✨ Features
+
+- **One worker per party.** Proving does not block the page or the server. `close()` ends the
+  worker. If the engine stops, for example without memory, open calls fail with the code `Engine`
+  and the next call starts a new worker.
+- **One second for every outcome.** `present` settles in the second `releaseAt`, whether the person
+  agrees, refuses or does not decide, and whether the credentials fit or not. The verifier then
+  learns nothing from the time. Choose the second before you look at the wallet and leave time to
+  prove. A computer that sleeps through the second refuses. Send the verifier the same message for
+  every refusal.
+- **Consent.** Only `true` before that second releases the answer. The code `Refused` is all that
+  the holder learns about a failure.
+- **Replay store.** `openReplayStore` keeps used challenges and pseudonyms in a SQLite file or in
+  IndexedDB. All processes that verify for one domain must share it. For another database, pass an
+  object with `accept`, which checks the window and records both values in one durable transaction.
+- **Anonymity floor.** `minRegistry` is the least number of credentials that each accepted issuer's
+  list must have. The issuer states this number, and the proof does not check it.
+
+A bundler must support `new Worker(new URL(…, import.meta.url), { type: 'module' })`. A page with a
+content security policy needs `'wasm-unsafe-eval'` in `script-src` and its own origin in `worker-src`.
+
+`npm run test:browser` runs both parties in Chromium and needs Playwright.
+
+## 📚 Limits
+
+A wrong or missing credential is not visible to the verifier: the proof covers the credentials that
+the holder chose. Repeated questions can reveal more through their answers. JavaScript keeps copies
+of seeds and credentials in memory. To answer a request with an input commitment, or to sign a status
+list, use [Rust](../../crates/sparq-zk-exact/README.md). Requests and answers are the same bytes in
+both, and the [skill](../../skills/zk-answers/SKILL.md#post-quantum-answers-in-javascript) lists the
+queries and formats.
+
+## License
+
+MIT.

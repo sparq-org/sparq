@@ -2,9 +2,10 @@
 
 Research grade and externally unaudited. This `publish = false` crate exposes the
 [post-quantum exact method](../sparq-zk-exact/README.md#post-quantum-method) to browsers
-and Node. A verifier creates a request and verifies one answer to it. A holder reads
-the request and proves the answer. Both compile the circuit locally. The zero knowledge
-of masked WHIR has no published proof.
+and Node. A verifier creates a request and verifies one answer to it. A holder reads the
+request and proves the answer. Both compile the circuit locally. The package
+[`js/zk-exact`](../../js/zk-exact/README.md) adds the worker, the clock and the replay store.
+The zero knowledge of masked WHIR has no published proof.
 
 ## 🚀 Usage
 
@@ -49,7 +50,6 @@ try {
 ```
 
 Tests run on both targets. The runner must match the pinned `wasm-bindgen` version.
-
 ```sh
 cargo test --release -p sparq-zk-exact-wasm
 (cd crates/sparq-zk-exact-wasm && wasm-pack test --node --release)

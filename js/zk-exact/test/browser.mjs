@@ -1,0 +1,95 @@
+// node test/browser.mjs, after `npm run build`. It needs a `playwright` module that Node can
+// resolve, and its Chromium. The page has no cross-origin isolation.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { extname } from 'node:path';
+
+const { chromium } = createRequire(import.meta.url)('playwright');
+const types = { '.js': 'text/javascript', '.wasm': 'application/wasm' };
+const server = createServer((request, response) => {
+  if (request.url === '/') {
+    response.setHeader('content-type', 'text/html');
+    return response.end('<!doctype html><title>sparq</title>');
+  }
+  if (!/^\/(src|test|wasm)\/[\w-]+\.\w+$/.test(request.url)) return response.writeHead(404).end();
+  response.setHeader('content-type', types[extname(request.url)] ?? 'text/plain');
+  response.end(readFileSync(new URL(`..${request.url}`, import.meta.url)));
+});
+await new Promise((ready) => server.listen(0, '127.0.0.1', ready));
+const browser = await chromium.launch();
+try {
+  const page = await browser.newPage();
+  const home = `http://127.0.0.1:${server.address().port}/`;
+  await page.goto(home);
+
+  const first = await page.evaluate(async () => {
+    const { issue, openHolder, openReplayStore, openVerifier } = await import('/src/browser.js');
+    const { IS_ADULT, ORIGIN, licence, now, seed } = await import('/test/licence.js');
+    const { issuers, credentials } = await issue({
+      schema: 'LICENCE3',
+      method: 'urn:key:1',
+      seed: seed(),
+      documents: [licence('adult', '1990-01-01'), licence('child', '2020-01-01')],
+    });
+    const verifier = await openVerifier({ store: await openReplayStore('replay') });
+    const holder = await openHolder();
+    const request = await verifier.request({
+      query: IS_ADULT,
+      domain: ORIGIN,
+      until: now() + 600,
+      maxResults: 1,
+      issuers,
+    });
+    const releaseAt = now() + 8;
+    const present = (consent) =>
+      holder.present(request.carrier, {
+        origin: ORIGIN,
+        issuers,
+        credentials: credentials.slice(0, 1),
+        minRegistry: 2,
+        releaseAt,
+        consent,
+      });
+    // The page stays free while the worker proves.
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 10);
+    const [presentation, code] = await Promise.all([
+      present(async ({ answer }) => answer.answer),
+      present(() => false).catch((error) => error.code),
+    ]);
+    clearInterval(timer);
+    const late = now() - releaseAt;
+    const accepted = await verifier.verify(request, presentation);
+    return { request, presentation, accepted, code, late, ticks };
+  });
+  assert.deepEqual(first.accepted, { answer: true });
+  assert.equal(first.code, 'Refused');
+  assert.equal(first.late, 0);
+  assert.ok(first.ticks > 100, `${first.ticks} ticks`);
+
+  // The store outlives the page.
+  await page.goto(home);
+  const code = await page.evaluate(async ({ request, presentation }) => {
+    const { openReplayStore, openVerifier } = await import('/src/browser.js');
+    const verifier = await openVerifier({ store: await openReplayStore('replay') });
+    return verifier.verify(request, presentation).catch((error) => error.code);
+  }, first);
+  assert.equal(code, 'Replay');
+
+  await page.evaluate(async () => {
+    const { openReplayStore } = await import('/src/browser.js');
+    const { rules } = await import('/test/store-rules.js');
+    let count = 0;
+    let checks = 0;
+    await rules(openReplayStore, () => `rules-${count++}`, (actual, expected) => {
+      checks++;
+      if (actual !== expected) throw new Error(`check ${checks}: ${actual}, not ${expected}`);
+    });
+  });
+  console.log(`passed in Chromium ${browser.version()}`);
+} finally {
+  await browser.close();
+  server.close();
+}

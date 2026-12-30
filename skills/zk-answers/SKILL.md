@@ -573,9 +573,24 @@ conditions from `Request::explain().conditions` and not from `Plan::with_schema`
 
 ### Post-quantum answers in JavaScript
 
-The unpublished [`sparq-zk-exact-wasm`](../../crates/sparq-zk-exact-wasm/README.md) crate
-runs the same verifier and holder on wasm32, in a browser worker or Node. Proofs cross
-between it and native builds. Build the bindings from source.
+The private package [`@sparq-org/zk-exact`](../../js/zk-exact/README.md) runs issuer, verifier and
+holder in Node and in browsers, each in a worker of its own. Proofs cross between it and native
+builds. Build it from source with `npm run build` in `js/zk-exact`.
+
+- As verifier, `openVerifier({ store })`, then `request(template)`. Keep the returned value in the
+  session of the person and send its `carrier`. `verify(request, presentation)` returns `answer`
+  and any `select`, `graph`, `conditions` and `pseudonym`, or throws. `openReplayStore(name)` is a
+  durable store in SQLite or IndexedDB. Your own store needs one method `accept`.
+- As holder, `openHolder()`, then `present(carrier, options)` with `origin`, `issuers` or
+  `trustList`, `credentials` in dataset order, `minRegistry`, `releaseAt` and an asynchronous
+  `consent({ request, answer })`. The promise settles in the second `releaseAt` in every case.
+  `allowConditions: true` and `pseudonymUse` opt in to data conditions and to a pseudonym.
+- `issue({ schema, method, seed, documents })` signs documents. Only `domain`, `query`, `until`,
+  `maxResults` and `issuers` or `trustList` are required in a template.
+
+The package uses the bindings of the unpublished
+[`sparq-zk-exact-wasm`](../../crates/sparq-zk-exact-wasm/README.md) crate. Call them directly only
+if you need another worker or clock:
 
 - As verifier, call `VerifierRequest.create(JSON.stringify(template), session)`. Save `carrier()`, the issuer JSON and
   the 32-byte session, then `VerifierRequest.restore(carrier, issuers, session)` and
