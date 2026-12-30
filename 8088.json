@@ -1,0 +1,14 @@
+{
+ "pr": 8088,
+ "sha": "e3e5fceb33e70b0edfa5c443568d5a29e9327511",
+ "title": "docs(lws): list every limit, timeout and cache setting of the Solid server",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGFcdXWassgvMbi3iYi4z9Ni",
+ "joined": "2026-12-30T23:14:54.056655+00:00",
+ "hold_from": "2026-12-30T23:14:54.056655+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
