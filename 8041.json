@@ -1,0 +1,14 @@
+{
+ "pr": 8041,
+ "sha": "3cce2b550694773587cc24b2997b78ed79373dc2",
+ "title": "chore(ci): stop new model tags, and a tool that takes out the old ones",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
+ "joined": "2026-12-30T07:07:43.646477+00:00",
+ "hold_from": "2026-12-30T07:07:43.646477+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
