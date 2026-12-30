@@ -75,6 +75,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Python:** the `%%sparq` notebook magic queries a graph in the notebook or a SPARQL
   endpoint, and `Term.n3()` returns a term in N-Triples syntax.
+- **`run_arms` in `sparq-vectors`** (feature `kge`) compares ways to place the classes of a graph
+  under an upper ontology by link prediction. With the closure of a class that holds nearly every
+  entity, training is also many times faster (#3247).
 
 ### Changed
 

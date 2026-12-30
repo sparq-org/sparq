@@ -5,7 +5,7 @@
 > NOT a perf claim — the actual A/B numbers live here (the `bench/` tree), never frozen
 > into markdown.
 
-**Round 2** has eight ontologies, 34 questions and exact scoring: see [`round2/`](round2/README.md). The rest of this file describes round 1, whose results are in `RESULTS.md`.
+**Round 2** has eight ontologies, 34 questions and exact scoring, and a second part about link prediction, where no ontology helped: see [`round2/`](round2/README.md). The rest of this file describes round 1, whose results are in `RESULTS.md`.
 
 ## What this measures
 
@@ -158,10 +158,8 @@ the committed 45-session table is re-derived from `metric3-sessions.jsonl`.
 - This is **Metric 1** (the AGENT). It is **MEASURED** — see `RESULTS.md` for the verdict
   (schema.org-as-top wins for the agent's KM tasks; gUFO scored *below* the no-FO
   incumbent; the driver is LLM fluency, not formal richness — confirming the PR #1106
-  hypothesis). Metric 2 (the KGE closure-prior MRR via `eval.rs`
-  `run_ablation_multiseed_paired`) needs a canonical/EC2 box and is a separate,
-  **EC2-deferred** phase (bead **sq-p5ro8**); a formal FO could rank differently there
-  (design §5.1). **Metric 3** (above) measures a third, independent construct —
+  hypothesis). Metric 2 (link prediction) is measured in [`round2/`](round2/README.md#link-prediction).
+  **Metric 3** (above) measures a third, independent construct —
   commitment *stability*, not task accuracy — and its pilot verdict does not read on the
   Metric-1 facade decision.
 - The closure-build CPU/wall cost is **non-canonical** and is never charged as a token

@@ -340,6 +340,9 @@ pub enum SamplingMode {
     Unconstrained,
     /// Krompass et al. 2015 type-constrained corruption: head corruptions restricted to the
     /// predicate's domain types, tail corruptions to its range types (the ablation **on** arm).
+    ///
+    /// The model then never learns that an entity of another type is a wrong answer, and may rank
+    /// it first. Use this mode where something else removes such candidates.
     TypeConstrained,
 }
 

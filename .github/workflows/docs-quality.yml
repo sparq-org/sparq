@@ -275,6 +275,9 @@ jobs:
           # needs: tools bench/fo-km/**
           python3 scripts/tests/test_fo_km_round2.py
 
+          # needs: tools bench/fo-km/** crates/sparq-kb/ontology/pkg/pkg.ttl
+          python3 scripts/tests/test_fo_km_links.py
+
           # needs: tools inference-conformance-report.md
           python3 scripts/check-inference-report-drift.py --self-test
 

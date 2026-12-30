@@ -121,6 +121,8 @@ class Placements(unittest.TestCase):
     def test_the_options_name_the_graph_in_full(self):
         options = links.graph_options()
         self.assertEqual(options.count("--relation"), len(GRAPH["relations"]))
+        files = [b for a, b in zip(options, options[1:]) if a == "--graph"]
+        self.assertEqual(files, [str(ROOT / name) for name in [*GRAPH["files"], "target/sparq-kb/tree.ttl"]])
         self.assertIn("https://sparq.dev/ns/pkg#dependsOn https://sparq.dev/ns/pkg#Task https://sparq.dev/ns/pkg#Task",
                       options)
         used = {name for relation in GRAPH["relations"] for name in relation}
@@ -246,6 +248,22 @@ class Runs(unittest.TestCase):
         with mock.patch.object(links, "rules", lambda: {**LIMITS, "gain": 0.001}):
             self.assertIn("has changed since this run", refused(lines))
 
+    def test_the_published_run_fits_the_plan_and_says_what_the_readme_says(self):
+        run = links.HERE / "links" / "run.jsonl"
+        code, text = quiet(links.score, run)
+        self.assertEqual(code, 0)
+        self.assertIn("K3: no ontology helps to predict links.\nDeclaring our own classes disjoint does not help.", text)
+        result = links.verdicts(links.read(run, LIMITS)[1], LIMITS)["arms"]
+        readme = (links.HERE / "README.md").read_text(encoding="utf-8")
+        self.assertIn("**No ontology helps.** With each of them the model does a little worse", readme)
+        gaps = {name: row["no-fo"] for name, row in result.items() if name != "no-fo"}
+        control = gaps.pop(links.CONTROL)
+        self.assertTrue(all(-0.03 < row["gap"] < 0 for row in gaps.values()))
+        self.assertEqual([name for name, row in gaps.items() if row["p"] < 0.05], ["schema-org"])
+        self.assertTrue(0 < control["gap"] < LIMITS["gain"] and control["p"] > 0.05)
+        self.assertEqual(sorted(name for name in gaps if result[name]["ruled_out"] > 0.45),
+                         ["bfo", "dolce-dul", "gfo", "gufo", "sumo"])
+
     def test_the_checksum_ignores_comments_and_nothing_else(self):
         before = links.digest()
         real = Path.read_text
@@ -258,6 +276,10 @@ class Runs(unittest.TestCase):
         with mock.patch.object(links.subprocess, "run", return_value=broken), self.assertRaises(links.PlanError) as e:
             links.choose("tool", LIMITS)
         self.assertIn("overlay 3 contradicts", str(e.exception))
+        short = mock.Mock(returncode=0, stdout='{"triples": 1}\n{"arm": "no-fo", "seed": 1001}\n')
+        with mock.patch.object(links.subprocess, "run", return_value=short), self.assertRaises(links.PlanError) as e:
+            links.choose("tool", LIMITS)
+        self.assertIn("1 results for 10 arms", str(e.exception))
 
 
 if __name__ == "__main__":
