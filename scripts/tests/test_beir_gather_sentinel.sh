@@ -142,8 +142,11 @@ run_gather() {  # run_gather <provision:yes|no> <cargo_rc> <gc_mode> <logfile> [
       BEIR_CUTS="${STUB_BEIR_CUTS:-scifact}" BEIR_K=100 \
       BENCH_RESULTS_S3_URI="${STUB_S3_URI:-}" AWS_STUB_LOG="${AWS_STUB_LOG:-/dev/null}" \
       STUB_GC_MODE="$mode" STUB_CARGO_RC="$cargo_rc" STUB_TOUCH_RC="${STUB_TOUCH_RC:-0}" \
-      bash "$REPO/scripts/bench/canonical-beir-gather-instance.sh" > "$logf" 2>&1
-  rc=$?
+      bash "$REPO/scripts/bench/canonical-beir-gather-instance.sh" 2>&1 | cat > "$logf"
+  # Where /dev/console is writable, the script logs through a background `tee` and can exit
+  # before that `tee` has written the last lines. `cat` ends only when every writer has closed
+  # the pipe, so the log is complete here.
+  rc="${PIPESTATUS[0]}"
   set -e
   echo "$rc"
 }
