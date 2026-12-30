@@ -560,16 +560,19 @@ pub(super) fn merge_join_to(
     // The sorted-merge probe loop lives in the shared substrate (sq-hknqs); the engine supplies
     // the `Bindings`-derived key columns + its thread-local query budget, monomorphically.
     let mut rows = Vec::new();
-    if let Some(sink) = sink {
-        let mut blocks = sink.begin(stream_pipeline::Join::Merge, &out_vars);
-        sjoin::merge_join_blocks(
-            &left.rows, lk, &right.rows, rk, &extra_shared, &right_only, &EngineBudget, &mut rows,
-            |rows| blocks.full(rows),
-        );
-        blocks.flush(&mut rows);
-    } else {
-        sjoin::merge_join(&left.rows, lk, &right.rows, rk, &extra_shared, &right_only, &EngineBudget, &mut rows);
-    }
+    // The residual filters of a sink hold no pattern, and there are none under a row or byte limit.
+    budget::with_width(out_vars.len(), || {
+        if let Some(sink) = sink {
+            let mut blocks = sink.begin(stream_pipeline::Join::Merge, &out_vars);
+            sjoin::merge_join_blocks(
+                &left.rows, lk, &right.rows, rk, &extra_shared, &right_only, &EngineBudget, &mut rows,
+                |rows| blocks.full(rows),
+            );
+            blocks.flush(&mut rows);
+        } else {
+            sjoin::merge_join(&left.rows, lk, &right.rows, rk, &extra_shared, &right_only, &EngineBudget, &mut rows);
+        }
+    });
     Bindings::new(out_vars, rows, Some(jv.clone()))
 }
 
@@ -708,12 +711,22 @@ pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
 pub(super) fn hash_join_with_parallelism(
     left: &Bindings,
     right: &Bindings,
-    _parallel: bool,
+    parallel: bool,
 ) -> Bindings {
-    hash_join_to(left, right, _parallel, None)
+    hash_join_to(left, right, parallel, None)
 }
 
 pub(super) fn hash_join_to(
+    left: &Bindings,
+    right: &Bindings,
+    parallel: bool,
+    sink: Option<&mut JoinSink>,
+) -> Bindings {
+    let width = left.vars.len() + right.vars.iter().filter(|v| !left.vars.contains(v)).count();
+    budget::with_width(width, || hash_join_at_width(left, right, parallel, sink))
+}
+
+fn hash_join_at_width(
     left: &Bindings,
     right: &Bindings,
     _parallel: bool,
@@ -866,47 +879,45 @@ pub(super) fn hash_join_to(
 
                 // Workers cannot see the installing thread's budget.
                 let limits = budget::snapshot();
+                // Rayon can start hundreds of folds, so a cap for each would
+                // bound nothing. They charge one count, a match list before
+                // it is expanded and small ones in batches.
+                let limited = limits.working_set_limited();
                 let produced = AtomicUsize::new(0);
                 probe
                     .rows
                     .par_iter()
-                    .try_fold(Vec::new, |mut acc, prow| {
-                        // Stop growing a capped fold, but keep its rows so the
-                        // combined check below can apply row-before-byte priority.
-                        use crate::BudgetExceeded::{Bytes, Rows};
-                        match limits.worker_check(acc.len()) {
-                            Err(Rows | Bytes) => return Ok(acc),
-                            Err(interrupt) => return Err((interrupt, acc.len())),
-                            Ok(()) => {}
-                        }
-                        sjoin::probe_emit(
-                            prow,
-                            &keys,
-                            &build.rows,
-                            &tables,
-                            &keys.right_only,
-                            &mut acc,
-                        );
-                        Ok(acc)
-                    })
-                    // try_reduce discards other folds on interruption. Count
-                    // each capped fold once, including the interrupted prefix.
-                    .inspect(|fold| {
-                        if limits.working_set_limited() {
-                            let len = fold.as_ref().map_or_else(|&(_, n)| n, Vec::len);
-                            produced.fetch_add(len, Ordering::Relaxed);
-                        }
+                    .try_fold(
+                        || (Vec::new(), 0),
+                        |(mut rows, mut uncounted), prow| {
+                            let matches = sjoin::probe_matches(prow, &keys, &tables);
+                            let mut total = 0;
+                            if limited {
+                                uncounted += matches.len();
+                                total = uncounted;
+                                if uncounted >= sjoin::GROUP_POLL {
+                                    total += produced.fetch_add(uncounted, Ordering::Relaxed);
+                                    uncounted = 0;
+                                } else {
+                                    total += produced.load(Ordering::Relaxed);
+                                }
+                            }
+                            limits.worker_check(total)?;
+                            sjoin::emit_matches(prow, matches, &build.rows, &keys.right_only, &mut rows);
+                            Ok((rows, uncounted))
+                        },
+                    )
+                    .map(|fold| {
+                        fold.map(|(rows, uncounted)| {
+                            produced.fetch_add(uncounted, Ordering::Relaxed);
+                            rows
+                        })
                     })
                     .try_reduce(Vec::new, |mut a, mut b| {
                         a.append(&mut b);
                         Ok(a)
                     })
-                    .unwrap_or_else(|(interrupt, _)| {
-                        if limits.working_set_limited() {
-                            budget::exhausted(produced.into_inner());
-                        }
-                        budget::failed_worker_rows(interrupt)
-                    })
+                    .unwrap_or_else(budget::failed_worker_rows)
             });
         let _ = budget::exhausted(rows.len()); // sticky gate on the combined size
         return Bindings::unsorted(out_vars, rows);
@@ -1196,7 +1207,8 @@ fn bind_join_inner<const TRIAL: bool>(
     // counter across keys, retaining per-run checks for point scans and
     // joins with working-set limits or a residual filter.
     const POLL_INTERVAL: usize = 1024;
-    let share_polls = TRIAL && filt.is_none() && !budget::working_set_limited();
+    let limited = budget::working_set_limited();
+    let share_polls = TRIAL && filt.is_none() && !limited;
     let mut until_poll = 0;
     'probe: for (i, run) in result.rows.chunk_by(|a, b| a[rk] == b[rk]).enumerate() {
         let run_start = out_rows.len();
@@ -1310,6 +1322,13 @@ fn bind_join_inner<const TRIAL: bool>(
                 continue;
             }
         }
+        // Without a test per match the size of the run is known. Refuse it
+        // before it is expanded, not after.
+        let exact = !TRIAL && filt.is_none();
+        let product = run.len().saturating_mul(scan.rows.len());
+        if limited && exact && product > POLL_INTERVAL {
+            budget::check_with_width(run_start.saturating_add(product), out_vars.len())?;
+        }
         // Bound both dimensions of the product, even for a single key.
         for prow in scan.rows.iter() {
             let pspo = scan.to_spo(prow);
@@ -1341,6 +1360,8 @@ fn bind_join_inner<const TRIAL: bool>(
                     take = take.min(b.room(out_rows.len()));
                 }
                 let (chunk, tail) = rest.split_at(take);
+                #[cfg(test)]
+                bind_join_run_grouping::EXPANDED.set(bind_join_run_grouping::EXPANDED.get() + chunk.len());
                 if let Some(slot) = reuse {
                     out_rows.extend(chunk.iter().map(|row| {
                         let mut out = row.clone();
@@ -1355,9 +1376,10 @@ fn bind_join_inner<const TRIAL: bool>(
                 }
                 until_poll -= chunk.len();
                 if until_poll == 0 {
-                    // A completed run's row or byte failure takes priority
-                    // over an interrupt first seen during its expansion.
-                    if sjoin::Budget::poll_within_group(&EngineBudget) {
+                    // Charge the rows so far if the run had no check of its own.
+                    if limited && !exact {
+                        budget::check_with_width(out_rows.len(), out_vars.len())?;
+                    } else {
                         budget::check(run_start)?;
                     }
                     until_poll = POLL_INTERVAL;
@@ -1389,17 +1411,19 @@ pub(super) fn cross_product_ref(left: &Bindings, right: &Bindings) -> Bindings {
     let mut out_vars = left.vars.clone();
     out_vars.extend(right.vars.iter().cloned());
     let mut rows = Vec::with_capacity(budget::cap_alloc(left.rows.len().saturating_mul(right.rows.len())));
-    for l in &left.rows {
-        // Coarse budget check once per left row.
-        if budget::exhausted(rows.len()) {
-            break;
+    budget::with_width(out_vars.len(), || {
+        for l in &left.rows {
+            // Coarse budget check once per left row.
+            if budget::exhausted(rows.len()) {
+                break;
+            }
+            for r in &right.rows {
+                let mut row = l.clone();
+                row.extend_from_slice(r);
+                rows.push(row);
+            }
         }
-        for r in &right.rows {
-            let mut row = l.clone();
-            row.extend_from_slice(r);
-            rows.push(row);
-        }
-    }
+    });
     Bindings::unsorted(out_vars, rows)
 }
 
@@ -4146,11 +4170,11 @@ pub(super) mod indexed_probe_tests {
 
         let build = repeated_key(1);
         let probe = repeated_key(PAR_THRESHOLD);
-        // Even a single worker splits the probe into folds. A fold can
-        // reach the byte cap first while the combined rows exceed both caps.
+        // The join stops at the first cap that its rows pass, like the
+        // serial probe, and gives no rows.
         pool(1).install(|| {
             for (max_rows, cells, cause) in [
-                (96, 64, BudgetExceeded::Rows),
+                (96, 64, BudgetExceeded::Bytes),
                 (PAR_THRESHOLD, 64, BudgetExceeded::Bytes),
                 (64, PAR_THRESHOLD, BudgetExceeded::Rows),
             ] {
@@ -4162,7 +4186,7 @@ pub(super) mod indexed_probe_tests {
                 budget::with_budget(&limits, || {
                     let joined = hash_join_ref(&build, &probe);
                     assert_eq!(budget::failure(), Some(QueryFailure::Budget(cause)));
-                    assert!(joined.rows.len() > 64 && joined.rows.len() < PAR_THRESHOLD);
+                    assert!(joined.rows.is_empty());
                 });
             }
         });

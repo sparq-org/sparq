@@ -84,6 +84,41 @@ struct GatedStore {
     gate: Arc<StorageGate>,
 }
 
+impl GatedStore {
+    /// Fail the delete of a snapshot as the gate says.
+    async fn gate_delete(&self, iri: &str, parent: Option<&str>) -> ServerResult<()> {
+        if self.gate.missing_snapshot_delete.load(Ordering::SeqCst)
+            && self
+                .inner
+                .read(iri)
+                .await
+                .is_ok_and(|r| r.body.starts_with(b"JYS1"))
+        {
+            self.inner.delete(iri, parent).await?;
+            self.gate
+                .missing_snapshot_delete
+                .store(false, Ordering::SeqCst);
+            // Prevent a later reload from masking failure of the first cleanup cycle.
+            self.gate.listing.store(true, Ordering::SeqCst);
+            self.gate.snapshot_delete_seen.notify_one();
+            return Err(sparq_lws_core::error::ServerError::NotFound);
+        }
+        if self.gate.snapshot_delete.load(Ordering::SeqCst)
+            && self
+                .inner
+                .read(iri)
+                .await
+                .is_ok_and(|r| r.body.starts_with(b"JYS1"))
+        {
+            self.gate.snapshot_delete_seen.notify_one();
+            return Err(sparq_lws_core::error::ServerError::Storage(
+                "fixture delete failure".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl Store for GatedStore {
     async fn append(&self, iri: &str, ntriples: Bytes) -> ServerResult<()> {
@@ -174,35 +209,17 @@ impl Store for GatedStore {
             .await
     }
     async fn delete(&self, iri: &str, parent: Option<&str>) -> ServerResult<()> {
-        if self.gate.missing_snapshot_delete.load(Ordering::SeqCst)
-            && self
-                .inner
-                .read(iri)
-                .await
-                .is_ok_and(|r| r.body.starts_with(b"JYS1"))
-        {
-            self.inner.delete(iri, parent).await?;
-            self.gate
-                .missing_snapshot_delete
-                .store(false, Ordering::SeqCst);
-            // Prevent a later reload from masking failure of the first cleanup cycle.
-            self.gate.listing.store(true, Ordering::SeqCst);
-            self.gate.snapshot_delete_seen.notify_one();
-            return Err(sparq_lws_core::error::ServerError::NotFound);
-        }
-        if self.gate.snapshot_delete.load(Ordering::SeqCst)
-            && self
-                .inner
-                .read(iri)
-                .await
-                .is_ok_and(|r| r.body.starts_with(b"JYS1"))
-        {
-            self.gate.snapshot_delete_seen.notify_one();
-            return Err(sparq_lws_core::error::ServerError::Storage(
-                "fixture delete failure".into(),
-            ));
-        }
+        self.gate_delete(iri, parent).await?;
         self.inner.delete(iri, parent).await
+    }
+    async fn delete_with_rules(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        rules: &str,
+    ) -> ServerResult<DeleteOutcome> {
+        self.gate_delete(iri, parent).await?;
+        self.inner.delete_with_rules(iri, parent, rules).await
     }
     async fn delete_container_if_empty(
         &self,

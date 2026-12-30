@@ -2343,7 +2343,7 @@ pub fn graph_to_jsonld_with(graph: &Graph, form: JsonLdForm, prefixes: &Prefixes
 // ===========================================================================
 mod compact;
 pub use compact::{
-    parse_context_json, write_jsonld_compact, write_jsonld_document, ActiveContext, DocumentLoader,
+    parse_context_json, stop_when as stop_jsonld_when, write_jsonld_compact, write_jsonld_document, ActiveContext, DocumentLoader,
     Json as JsonLdValue, JsonLdDocument, JsonLdError, JsonLdErrorCode, JsonLdOptions, NoopLoader,
     RdfDirection, RemoteDocument,
 };

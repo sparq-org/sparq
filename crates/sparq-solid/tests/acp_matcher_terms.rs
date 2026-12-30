@@ -190,6 +190,51 @@ fn an_unsupported_condition_never_widens_a_policy() {
     }
 }
 
+/// An access control, a policy, a matcher or a resource named by a literal, such as an IRI in
+/// quotes, is no node the rules could follow: the deny or the exception behind it would be lost.
+#[test]
+fn a_node_named_by_a_literal_withholds_the_document() {
+    let alice = format!("#x acp:agent {ALICE}");
+    // The deny that alice meets, once its document is read whole.
+    let deny = "#c acp:apply #deny\n#deny acp:deny acl:Read";
+    for (beside, subject, property, node) in [
+        ("", "#allow", "noneOf", "#x"),
+        (deny, "#deny", "anyOf", "#x"),
+        (deny, "#deny", "allOf", "#x"),
+        ("", "#c", "apply", "#deny"),
+        ("", ACR, "accessControl", "#c"),
+        // A control of its own: the reference gives each one scope.
+        ("#m acp:apply #allow", ACR, "memberAccessControl", "#m"),
+        ("", ACR, "access", "#allow"),
+        ("", ACR, "resource", R),
+    ] {
+        let iri = match node.starts_with('#') {
+            true => format!("{ACR}{node}"),
+            false => node.to_owned(),
+        };
+        let bob_and_alice_read = |object: &str| {
+            let nq = pod(&format!(
+                "{beside}\n{subject} acp:{property} {object}\n{alice}"
+            ));
+            let s = store(&nq);
+            assert!(reads(&nq, OTHER));
+            let bob = Session {
+                agent: Some(BOB),
+                ..Session::default()
+            };
+            (s.decide(&bob, R, Mode::Read).allow, reads(&nq, R))
+        };
+        // Refused as a whole, so that bob, whom nothing excludes, has no access either.
+        let literal = bob_and_alice_read(&format!("\"{iri}\""));
+        assert_eq!(literal, (false, false), "acp:{property}");
+        // Only for the literal: the same document with the node itself is read.
+        assert!(bob_and_alice_read(node).0, "acp:{property} {node}");
+    }
+    // Written as an IRI, the same links are read: this exception is alice.
+    assert!(!reads(&pod(&format!("{EXCEPT}\n{alice}")), R));
+    assert!(reads(&pod(&format!("{EXCEPT}\n#x acp:agent {BOB}")), R));
+}
+
 /// `acp:PublicIssuer` matches every context (ACP §4.4), as `acp:PublicClient` does.
 #[test]
 fn the_public_issuer_matches_every_context() {

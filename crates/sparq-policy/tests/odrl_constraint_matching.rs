@@ -10,7 +10,10 @@
 //! - **`odrl:LogicalConstraint` compound constraints (sq-a0zef).** `odrl:and`/`or`/
 //!   `xone` over a (possibly nested) operand set, fail-closed on unprovable operands.
 
-use sparq_policy::{evaluate, parse_policy_str, Request, Value};
+use sparq_policy::{
+    evaluate, matched_prohibition, parse_policy_str, prohibition_status, ProhibitionStatus, Request,
+    Value,
+};
 
 const ODRL: &str = "http://www.w3.org/ns/odrl/2/";
 
@@ -1142,4 +1145,117 @@ fn party_collections_is_empty_when_the_document_declares_none() {
         "a plain assignee IRI is never inferred to be a collection: {:?}",
         p.party_collections
     );
+}
+
+// ===========================================================================
+// A request that says nothing about party memberships. Whether its party is in a
+// collection the policy declares is Unknown: what forbids applies, what allows does not.
+// ===========================================================================
+
+/// `rules` beside the declaration of the collection `ex:team`.
+fn with_team(rules: &str) -> sparq_policy::ValidatedPolicy {
+    let ttl = format!(
+        "@prefix odrl: <http://www.w3.org/ns/odrl/2/> . @prefix ex: <http://example.org/> .
+         ex:team a odrl:PartyCollection . <urn:pol/t> a odrl:Set ; {rules} ."
+    );
+    parse_policy_str(&ttl, "turtle").expect(&ttl)
+}
+
+fn bob_reads() -> Request {
+    Request::new(left("read"))
+        .on("http://example.org/x")
+        .by("http://example.org/bob")
+}
+
+const BOB: &str = "http://example.org/bob";
+const TEAM: &str = "http://example.org/team";
+const NO_EDGES: [(&str, &str); 0] = [];
+
+#[test]
+fn a_prohibition_on_a_collection_applies_until_memberships_are_stated() {
+    let p = with_team(
+        "odrl:permission [ odrl:action odrl:read ] ;
+         odrl:prohibition [ odrl:action odrl:read ; odrl:assignee ex:team ]",
+    );
+    let unstated = bob_reads();
+    assert!(!evaluate(&p, &unstated).allow);
+    assert!(matched_prohibition(&p, &unstated).is_some());
+    assert_eq!(prohibition_status(&p, &unstated), ProhibitionStatus::Ambiguous);
+    // The caller looked and found bob in no collection, or in another one.
+    let elsewhere = bob_reads().with_party_membership(BOB, "http://example.org/other");
+    for outside in [bob_reads().with_party_memberships(NO_EDGES), elsewhere] {
+        assert!(evaluate(&p, &outside).allow);
+        assert_eq!(prohibition_status(&p, &outside), ProhibitionStatus::Withdrawn);
+    }
+    let member = bob_reads().with_party_membership(BOB, TEAM);
+    assert_eq!(prohibition_status(&p, &member), ProhibitionStatus::Applies);
+    // An anonymous requester is no party, so in no collection.
+    let anonymous = Request::new(left("read")).on("http://example.org/x");
+    assert!(evaluate(&p, &anonymous).allow);
+    // Another action is still no match.
+    let write = Request::new(left("write")).on("http://example.org/x").by(BOB);
+    assert!(matched_prohibition(&p, &write).is_none());
+    // A plain party is compared by name, whatever the policy declares beside it.
+    let p = with_team(
+        "odrl:permission [ odrl:action odrl:read ] ;
+         odrl:prohibition [ odrl:action odrl:read ; odrl:assignee ex:carol ]",
+    );
+    assert!(evaluate(&p, &bob_reads()).allow);
+}
+
+/// For every operator, what a permission and a prohibition with the recipient constraint
+/// decide lies on the safe side of what they decide for a member and for a non-member.
+#[test]
+fn a_recipient_in_an_unstated_collection_is_unknown() {
+    for (operator, bound) in [
+        ("eq", "ex:team"),
+        ("isA", "ex:team"),
+        ("neq", "ex:team"),
+        ("isPartOf", "ex:carol , ex:team"),
+        ("isAnyOf", "ex:carol , ex:team"),
+        ("isNoneOf", "ex:carol , ex:team"),
+    ] {
+        let recipient = format!(
+            "odrl:constraint [ odrl:leftOperand odrl:recipient ; odrl:operator odrl:{operator} ;
+                               odrl:rightOperand {bound} ]"
+        );
+        let permission =
+            with_team(&format!("odrl:permission [ odrl:action odrl:read ; {recipient} ]"));
+        let prohibition = with_team(&format!(
+            "odrl:permission [ odrl:action odrl:read ] ;
+             odrl:prohibition [ odrl:action odrl:read ; {recipient} ]"
+        ));
+        let member = bob_reads().with_party_membership(BOB, TEAM);
+        let outsider = bob_reads().with_party_memberships(NO_EDGES);
+        for p in [&permission, &prohibition] {
+            assert_ne!(
+                evaluate(p, &member).allow,
+                evaluate(p, &outsider).allow,
+                "{operator}: membership decides"
+            );
+            assert!(!evaluate(p, &bob_reads()).allow, "{operator}: unknown");
+        }
+    }
+    // Decided without the collection: named as one of the set, or not at all.
+    let any = |bound: &str| {
+        with_team(&format!(
+            "odrl:permission [ odrl:action odrl:read ; odrl:constraint [
+                odrl:leftOperand odrl:recipient ; odrl:operator odrl:isAnyOf ;
+                odrl:rightOperand {bound} ] ]"
+        ))
+    };
+    assert!(evaluate(&any("ex:bob , ex:team"), &bob_reads()).allow);
+    assert!(!evaluate(&any("ex:carol , ex:dave"), &bob_reads()).allow);
+}
+
+/// A later request that leaves memberships out does not undo what an earlier one stated.
+#[test]
+fn stated_memberships_carry_over_to_a_request_without_them() {
+    let p = with_team(
+        "odrl:permission [ odrl:action odrl:read ] ;
+         odrl:prohibition [ odrl:action odrl:read ; odrl:assignee ex:team ]",
+    );
+    let stated = bob_reads().with_party_memberships(NO_EDGES);
+    assert!(!bob_reads().states_same_evidence(&stated));
+    assert!(evaluate(&p, &bob_reads().with_unstated_evidence(&stated)).allow);
 }
