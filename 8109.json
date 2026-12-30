@@ -1,0 +1,14 @@
+{
+ "pr": 8109,
+ "sha": "d09dac798c68c97bf0ca8215c1902bae6924c10c",
+ "title": "test(scripts): let the script tests run on a machine with fewer tools",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2026-12-30T23:42:10.995473+00:00",
+ "hold_from": "2026-12-30T23:42:10.995473+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
