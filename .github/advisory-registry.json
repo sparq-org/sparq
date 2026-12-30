@@ -37,13 +37,6 @@
    "promotion_criteria": "not promotable; cargo-geiger is too heavy/flaky for per-PR gating; the HARD gate is unsafe-register (sq-toze.6 / cert gap GX-5)",
    "registered": "2026-07-06"
   },
-  "GUI build + clippy (${{ matrix.label }}${{ (matrix.label == 'arm64-darwin' || matrix.label == 'x64-darwin') && ', advisory' || '' }})": {
-   "workflow": "gui.yml",
-   "job_id": "tauri-build",
-   "owner_bead": "sq-pnnl",
-   "promotion_criteria": "sq-var9, NARROWED to the two macOS rows. This lane left pull requests, so an advisory row's failure is seen by nobody: continue-on-error leaves the run green and the health report reads the lane as passing. The x64-linux, arm64-linux and win-x64 rows passed every main run in which they reached a verdict over the surveyed window and are now GATING; the name and continue-on-error expressions name the remaining two by matrix.label. Promote arm64-darwin once the macos-15 move gives it verdicts at all - it produced none in the window, because the image it asked for was retired. Promote x64-darwin once it has a comparable clean window: its one observed failure was the toolchain-install step, not the build, so making that step retry would also settle it. A failure in either row is no longer silent - scripts/nightly_alert.py opens the lane's issue for it.",
-   "registered": "2026-07-06"
-  },
   "GUI tauri-driver e2e (Linux, advisory)": {
    "workflow": "gui.yml",
    "job_id": "tauri-e2e",

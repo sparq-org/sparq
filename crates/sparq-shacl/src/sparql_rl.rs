@@ -23,7 +23,8 @@
 //! Native inference shares one 30-second deadline across preparation and queries;
 //! wasm uses the deterministic limits. Exhaustion returns an error, never a
 //! successful partial inference. Input graphs remain immutable. Source admission
-//! retains the parser's 1 MiB and 64-level recursive grammar bounds.
+//! retains the parser's 1 MiB and 64-level recursive grammar bounds, and limits how
+//! often long declarations are read again.
 
 mod lexer;
 mod processor;
@@ -110,7 +111,7 @@ pub struct Aggregate<'a> {
 pub enum ErrorKind {
     /// Invalid lexical or grammatical input.
     Syntax,
-    /// Source size or recursive nesting exceeds the parser's bounds.
+    /// Source size, recursive nesting or the size of the declarations exceeds the parser's bounds.
     Limit,
 }
 
@@ -138,6 +139,70 @@ impl std::error::Error for ParseError {}
 
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MAX_NESTING: usize = 64;
+/// How much of the declarations all parts of one rule set may copy together, also into the
+/// IRIs that they resolve.
+const MAX_PROLOGUE_BYTES: usize = 1 << 30;
+/// What a prefix costs to copy besides its text.
+const PREFIX_BYTES: usize = 64;
+/// Resolved IRIs stay in the program, so they cost more than a copy that is dropped again.
+const RESOLVED: usize = 4;
+
+/// The declarations in force. Each part of a rule set is parsed on its own, with a copy
+/// of all of them, so many short parts after a long declaration are counted.
+struct Prologue {
+    parser: spargebra::SparqlParser,
+    size: usize,
+    /// The length of the longest IRI declared.
+    longest: usize,
+    copied: usize,
+}
+impl Prologue {
+    fn new(base: &str) -> std::result::Result<Self, String> {
+        let parser = spargebra::SparqlParser::new()
+            .with_base_iri(base)
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            parser,
+            size: base.len(),
+            longest: base.len(),
+            copied: 0,
+        })
+    }
+    fn query(&mut self, text: &str) -> std::result::Result<spargebra::Query, (ErrorKind, String)> {
+        // Each IRI and prefixed name in `text` can repeat a declared one.
+        let iris = text.bytes().filter(|b| matches!(b, b'<' | b':')).count();
+        let resolved = iris.saturating_mul(self.longest).saturating_mul(RESOLVED);
+        self.copied = self.copied.saturating_add(self.size).saturating_add(resolved);
+        if self.copied > MAX_PROLOGUE_BYTES {
+            let message = "The declarations are too long for this many IRIs and expressions";
+            return Err((ErrorKind::Limit, message.into()));
+        }
+        self.parser
+            .clone()
+            .parse_query(text)
+            .map_err(|e| (ErrorKind::Syntax, e.to_string()))
+    }
+    /// Applies `BASE iri`, or `PREFIX prefix iri` with the colon of the prefix.
+    fn declare(
+        &mut self,
+        prefix: Option<&str>,
+        iri: &str,
+    ) -> std::result::Result<(), (ErrorKind, String)> {
+        // A temporary BASE resolves the IRI against the current base without
+        // retaining/reparsing an ever-growing prologue for every later token.
+        let query = self.query(&format!("BASE {iri} SELECT * WHERE {{}}"))?;
+        let resolved = query.base_iri().expect("BASE declaration").as_str();
+        let parser = self.parser.clone();
+        self.longest = self.longest.max(resolved.len());
+        self.size += resolved.len() + prefix.map_or(0, |p| p.len() + PREFIX_BYTES);
+        self.parser = match prefix {
+            Some(prefix) => parser.with_prefix(&prefix[..prefix.len() - 1], resolved),
+            None => parser.with_base_iri(resolved),
+        }
+        .map_err(|e| (ErrorKind::Syntax, e.to_string()))?;
+        Ok(())
+    }
+}
 type Result<T> = std::result::Result<T, ParseError>;
 
 fn error(source: &str, offset: usize, kind: ErrorKind, message: impl Into<String>) -> ParseError {
@@ -182,22 +247,20 @@ pub fn parse<'a>(source: &'a str, base: &str) -> Result<Document<'a>> {
             "Source size limit exceeded",
         ));
     }
-    let iri_parser = spargebra::SparqlParser::new()
-        .with_base_iri(base)
-        .map_err(|e| {
-            error(
-                source,
-                0,
-                ErrorKind::Syntax,
-                format!("Invalid base IRI: {e}"),
-            )
-        })?;
+    let prologue = Prologue::new(base).map_err(|e| {
+        error(
+            source,
+            0,
+            ErrorKind::Syntax,
+            format!("Invalid base IRI: {e}"),
+        )
+    })?;
     Parser {
         source,
         tokens: lexer::lex(source)?,
         pos: 0,
         depth: 0,
-        iri_parser,
+        prologue,
         checked_iris: HashSet::new(),
     }
     .document()
@@ -221,7 +284,7 @@ struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     pos: usize,
     depth: usize,
-    iri_parser: spargebra::SparqlParser,
+    prologue: Prologue,
     checked_iris: HashSet<&'a str>,
 }
 
@@ -305,10 +368,9 @@ impl<'a> Parser<'a> {
         }
         let text = self.text();
         if !self.checked_iris.contains(text) {
-            self.iri_parser
-                .clone()
-                .parse_query(&format!("SELECT ({text} AS ?__srl) WHERE {{}}"))
-                .map_err(|e| error(self.source, self.offset(), ErrorKind::Syntax, e.to_string()))?;
+            self.prologue
+                .query(&format!("SELECT ({text} AS ?__srl) WHERE {{}}"))
+                .map_err(|(kind, e)| error(self.source, self.offset(), kind, e))?;
             self.checked_iris.insert(text);
         }
         self.pos += 1;
@@ -371,22 +433,9 @@ impl<'a> Parser<'a> {
         Ok(Document { statements })
     }
     fn declaration(&mut self, start: usize, iri: &str, prefix: Option<&str>) -> Result<()> {
-        // A temporary BASE resolves the IRI against the current base without
-        // retaining/reparsing an ever-growing prologue for every later token.
-        let query = self
-            .iri_parser
-            .clone()
-            .parse_query(&format!("BASE {iri} SELECT * WHERE {{}}"))
-            .map_err(|e| error(self.source, start, ErrorKind::Syntax, e.to_string()))?;
-        let resolved = query.base_iri().expect("BASE declaration").as_str();
-        self.iri_parser = if let Some(prefix) = prefix {
-            self.iri_parser
-                .clone()
-                .with_prefix(&prefix[..prefix.len() - 1], resolved)
-        } else {
-            self.iri_parser.clone().with_base_iri(resolved)
-        }
-        .map_err(|e| error(self.source, start, ErrorKind::Syntax, e.to_string()))?;
+        self.prologue
+            .declare(prefix, iri)
+            .map_err(|(kind, e)| error(self.source, start, kind, e))?;
         self.checked_iris.clear();
         Ok(())
     }

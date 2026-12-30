@@ -16,7 +16,7 @@ fn ledger(nodes: usize) -> Ledger {
 
 #[test]
 fn multiplying_fields_use_linear_query_rows() {
-    let mut rdf = format!("{PREFIX}<urn:p> o:permission <urn:r> . <urn:r> o:constraint <urn:c> . <urn:c> o:leftOperand o:purpose .\n");
+    let mut rdf = format!("{PREFIX}<urn:p> o:permission <urn:r> . <urn:r> o:action o:read ; o:constraint <urn:c> . <urn:c> o:leftOperand o:purpose .\n");
     for i in 0..200 {
         rdf.push_str(&format!("<urn:c> o:rightOperand <urn:v{i}> .\n"));
     }
@@ -45,7 +45,7 @@ fn repeated_compounds(rules: usize, width: usize) -> String {
     let mut rdf = format!("{PREFIX}<urn:p> a o:Set .\n");
     for i in 0..rules {
         rdf.push_str(&format!(
-            "<urn:p> o:permission <urn:r{i}> . <urn:r{i}> o:constraint <urn:lc> .\n"
+            "<urn:p> o:permission <urn:r{i}> . <urn:r{i}> o:action o:read ; o:constraint <urn:lc> .\n"
         ));
     }
     // Unknown atomic nodes retain main's unsatisfiable permission guards.
@@ -80,7 +80,7 @@ fn policy_wide_nodes_accept_legacy_compounds_and_refuse_total_before_assembly() 
 
 #[test]
 fn rows_bytes_and_depth_are_typed_and_share_one_ledger() {
-    let rdf = format!("{PREFIX}<urn:p> o:permission [ o:target <urn:collection>; o:constraint [ o:leftOperand o:purpose; o:operator o:eq; o:rightOperand <urn:v> ] ] . <urn:m> o:partOf <urn:collection> .");
+    let rdf = format!("{PREFIX}<urn:p> o:permission [ o:action o:read; o:target <urn:collection>; o:constraint [ o:leftOperand o:purpose; o:operator o:eq; o:rightOperand <urn:v> ] ] . <urn:m> o:partOf <urn:collection> .");
     let mut limits = Limits::default();
     limits.query_rows = 0;
     let err = parse_policy_str_metered(&rdf, "turtle", &mut Ledger::new(limits)).unwrap_err();
@@ -139,7 +139,7 @@ fn shared_compound(rules: usize) -> String {
     }
     for i in 0..rules {
         rdf.push_str(&format!(
-            "<urn:p> o:permission <urn:r{i}> . <urn:r{i}> o:constraint <urn:root> .\n"
+            "<urn:p> o:permission <urn:r{i}> . <urn:r{i}> o:action o:read ; o:constraint <urn:root> .\n"
         ));
     }
     rdf
@@ -212,7 +212,7 @@ fn shared_list_references_retain_one_folded_allocation() {
     // A named head lets every attached constraint use the same collection.
     rdf = rdf.replace("<urn:holder> o:rightOperand (", "<urn:list> <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> <urn:v0>; <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> (");
     for i in 0..4000 {
-        rdf.push_str(&format!("<urn:r> o:constraint <urn:c{i}> . <urn:c{i}> o:leftOperand o:purpose; o:operator o:isAnyOf; o:rightOperand <urn:list> .\n"));
+        rdf.push_str(&format!("<urn:r> o:action o:read ; o:constraint <urn:c{i}> . <urn:c{i}> o:leftOperand o:purpose; o:operator o:isAnyOf; o:rightOperand <urn:list> .\n"));
     }
     let graph = Graph::load_str(&rdf, "turtle").unwrap();
     let mut l = Ledger::new(default_policy_limits_for(&graph, Some(rdf.len())));
@@ -237,7 +237,8 @@ fn shared_list_references_retain_one_folded_allocation() {
         );
     }
     // Unattached fields are scanned, without constructing their atoms or resolving the list.
-    let unattached = rdf.replace("<urn:r> o:constraint", "<urn:unused> o:constraint");
+    let unattached = rdf.replace("<urn:r> o:action o:read ; o:constraint", "<urn:unused> <urn:note>")
+        + "<urn:r> o:action o:read .";
     let graph = Graph::load_str(&unattached, "turtle").unwrap();
     let mut l = Ledger::new(default_policy_limits_for(&graph, Some(unattached.len())));
     assert!(parse_policy_metered(&graph, &mut l).is_ok());
@@ -266,7 +267,7 @@ fn per_compound_cap_is_independent_of_padding_rules() {
 
 #[test]
 fn field_scans_charge_every_visited_triple() {
-    let mut rdf = format!("{PREFIX}<urn:p> o:permission <urn:r> . <urn:r> o:constraint <urn:c> . <urn:c> o:leftOperand o:purpose; o:operator o:isAnyOf .\n");
+    let mut rdf = format!("{PREFIX}<urn:p> o:permission <urn:r> . <urn:r> o:action o:read ; o:constraint <urn:c> . <urn:c> o:leftOperand o:purpose; o:operator o:isAnyOf .\n");
     for i in 0..200 {
         rdf.push_str(&format!("<urn:c> o:rightOperand <urn:v{i}> .\n"));
     }
@@ -283,7 +284,7 @@ fn field_scans_charge_every_visited_triple() {
 fn defaults_follow_parsed_graph_and_rule_counts() {
     use sparq_policy::default_policy_limits_for;
     let rdf =
-        format!("{PREFIX}<urn:p> o:permission <urn:r1>, <urn:r2> . <urn:r1> o:action o:read .");
+        format!("{PREFIX}<urn:p> o:permission <urn:r1>, <urn:r2> . <urn:r1> o:action o:read . <urn:r2> o:action o:read .");
     let graph = Graph::load_str(&rdf, "turtle").unwrap();
     let source = default_policy_limits_for(&graph, Some(rdf.len()));
     assert_eq!(source.nodes, 2 * 1024);
@@ -311,11 +312,11 @@ fn defaults_follow_parsed_graph_and_rule_counts() {
 #[test]
 fn generated_constraint_guards_consume_bytes() {
     for body in [
-        "<urn:r> o:constraint <urn:missing> .",
-        "<urn:r> o:constraint <urn:root> . <urn:root> o:and <urn:missing> .",
-        "<urn:r> o:constraint <urn:root> . <urn:root> o:and <urn:root> .",
-        "<urn:r> o:constraint <urn:c> . <urn:c> o:unit <urn:unit> .",
-        "<urn:r> o:duty <urn:d> . <urn:d> o:constraint <urn:missing> .",
+        "<urn:r> o:action o:read ; o:constraint <urn:missing> .",
+        "<urn:r> o:action o:read ; o:constraint <urn:root> . <urn:root> o:and <urn:missing> .",
+        "<urn:r> o:action o:read ; o:constraint <urn:root> . <urn:root> o:and <urn:root> .",
+        "<urn:r> o:action o:read ; o:constraint <urn:c> . <urn:c> o:unit <urn:unit> .",
+        "<urn:r> o:action o:read ; o:duty <urn:d> . <urn:d> o:constraint <urn:missing> .",
     ] {
         let rdf = format!("{PREFIX}<urn:p> o:permission <urn:r> . {body}");
         let mut limits = Limits::default();
@@ -345,7 +346,7 @@ fn singleton_lists_share_text_while_retaining_value_kinds() {
     ] {
         let mut rdf = format!("{PREFIX}<urn:p> o:permission <urn:r> . <urn:list> <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> {operand}; <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .\n");
         for i in 0..128 {
-            rdf.push_str(&format!("<urn:r> o:constraint <urn:c{i}> . <urn:c{i}> o:leftOperand o:purpose; o:operator o:eq; o:rightOperand <urn:list> .\n"));
+            rdf.push_str(&format!("<urn:r> o:action o:read ; o:constraint <urn:c{i}> . <urn:c{i}> o:leftOperand o:purpose; o:operator o:eq; o:rightOperand <urn:list> .\n"));
         }
         let graph = Graph::load_str(&rdf, "turtle").unwrap();
         let mut l = Ledger::new(default_policy_limits_for(&graph, Some(rdf.len())));
@@ -374,7 +375,7 @@ fn shared_right_values_do_not_charge_operand_references_twice() {
     use sparq_policy::default_policy_limits_for;
     for list in [false, true] {
         let mut rdf =
-            format!("{PREFIX}<urn:p> o:permission <urn:r> . <urn:r> o:constraint <urn:root> .\n");
+            format!("{PREFIX}<urn:p> o:permission <urn:r> . <urn:r> o:action o:read ; o:constraint <urn:root> .\n");
         if list {
             rdf.push_str("<urn:list> <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> <urn:value>; <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .\n");
         }
