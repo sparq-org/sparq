@@ -1,0 +1,14 @@
+{
+ "pr": 8035,
+ "sha": "d4e5097d044541e6ca6431418c7ff7dddf340ec2",
+ "title": "fix(lws): build the embedded store without the query endpoint",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNHYNnUxLEctS3Hgm5rL7by",
+ "joined": "2026-12-30T05:51:46.993437+00:00",
+ "hold_from": "2026-12-30T05:51:46.993437+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
