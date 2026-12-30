@@ -71,7 +71,7 @@ permissions:
   with: { subject-path: "sbom/*.sbom.cdx.json\nsbom/*.vex.cdx.json" }
 ```
 
-- `gen-sbom-vex.sh` emits one CycloneDX SBOM per released binary (`sparq-cli`, `sparq-server`)
+- `gen-sbom-vex.sh` emits one CycloneDX SBOM per released binary
   with the **NTIA minimum elements** (supplier, component, version, purl, dependency
   relationships, author, timestamp — see the script header) plus a version-stamped VEX derived
   from the checked-in `supply-chain/vex.cdx.json`, kept 1:1 with `deny.toml [advisories].ignore`.
@@ -150,13 +150,34 @@ permissions: { contents: read, packages: write, id-token: write, attestations: w
 
 ---
 
+## 8. What the published releases showed (SL-B3-b, GX-11)
+
+`release.yml#verify-provenance` runs after each Release. It downloads every published file again and
+checks it with `slsa-verifier` against one of the two isolated-builder bundles. The uploaded
+`provenance-verification.log` is the record.
+
+| Release | Run | Result |
+|---|---|---|
+| v0.1.10 | [52389835922](https://github.com/sparq-org/sparq/actions/runs/52389835922) | every file verified |
+| v0.1.8 | [41950046727](https://github.com/sparq-org/sparq/actions/runs/41950046727) | every file verified |
+| v0.1.7 | [41921130887](https://github.com/sparq-org/sparq/actions/runs/41921130887) | every file verified |
+| v0.1.6 | [38381489589](https://github.com/sparq-org/sparq/actions/runs/38381489589) | every file verified |
+| v0.1.5 | [38134886282](https://github.com/sparq-org/sparq/actions/runs/38134886282) | failed: `logo.svg` had no provenance |
+
+Earlier tags published no GitHub Release. In all five runs `provenance-container` attached its
+attestation to the image. **Nobody has verified that attestation yet.** **Verify (auditor):**
+`scripts/verify-release-provenance.sh --tag vX.Y.Z` for the files, and
+`slsa-verifier verify-image ghcr.io/sparq-org/sparq-server@<digest> --source-uri
+github.com/sparq-org/sparq` for the image.
+
+---
+
 ## What the evidence does NOT support (read alongside `gap-register.md`)
 
-- **`dist.yml` binaries are now attested** (GX-9 closed, sq-toze.23): `dist.yml#build` runs
-  `actions/attest-build-provenance` (+ cargo-auditable, `--locked`) with `id-token`/`attestations`
-  write, so `gh attestation verify dist/sparq-cli-<tier> --repo sparq-org/sparq` succeeds.
-- **Published-package provenance — PARTIAL (GX-10 / sq-toze.24, `publish.yml`):**
-  - **npm `@sparq-org/sparq` — provenance NOW EMITTED.** `publish.yml#npm` runs `npm publish
+- **`dist.yml` has never run.** `dist.yml#build` would attest its binaries (GX-9 closed, sq-toze.23:
+  `actions/attest-build-provenance`, cargo-auditable, `--locked`), but none has been published.
+- **Published-package provenance — PARTIAL (GX-10, `publish.yml`):** npm and PyPI have it, crates.io can't.
+  - **npm — provenance EMITTED** for the three `@sparq-org` packages. `publish.yml#npm` runs `npm publish
     --provenance --access public` in the GitHub-Actions OIDC context; the registry stores a
     Sigstore-signed SLSA provenance statement for the version, and the job's `npm audit signatures`
     step fails if it is absent. **Verify (consumer):** `npm audit signatures` in a project that has
@@ -166,39 +187,18 @@ permissions: { contents: read, packages: write, id-token: write, attestations: w
     <name>-<ver>.crate --repo sparq-org/sparq` against the downloaded crate. crates.io itself stores
     **no provenance link** (no upstream mechanism) — `gh attestation verify` against a crate fetched
     via `cargo` will only succeed if you point it at the attested `.crate` artifact; the registry
-    page carries no badge. This is the honest, expected boundary (external sub-gap), not a bug.
-  - **PyPI `sparq-rdf` — PEP-740 lane WIRED, awaiting maintainer PyPI config (sq-toze.37).**
+    page carries no badge. This is the honest, expected boundary (external sub-gap), not a bug. No
+    sparq crate is on crates.io yet.
+  - **PyPI `sparq-rdf` — provenance EMITTED (sq-toze.37)** since v0.1.6.
     `publish.yml#pypi-build` (maturin matrix) + `#pypi-sdist` build the wheels+sdist; `#pypi-publish`
     uploads them via PyPI **Trusted Publishing** with native **PEP-740 attestations**
-    (`pypa/gh-action-pypi-publish` `attestations: true`, OIDC `id-token: write`, GitHub `environment:
-    pypi`). PyPI then records an in-toto/Sigstore-signed provenance statement per file. **Verify
-    (consumer):** the "Provenance" panel on the PyPI release-files page, or `pypi-attestations verify`
-    / `gh attestation verify`. **NOT-yet-true caveat:** this lane only emits attestations once a
-    maintainer registers the Trusted Publisher on the `sparq-rdf` PyPI project (owner `sparq-org`, repo
-    `sparq`, workflow `publish.yml`, env `pypi`) — a PyPI-account act that cannot be a tracked repo
-    file. Until then the upload step fails to mint a token by design (no static API token is stored).
-    Do NOT claim PyPI provenance is *emitted* until that registration is confirmed live.
-- **No Build L3** evidence exists **yet**, and the L2 attestations must not be read as L3. The
-  *mechanism* now exists for every artifact the `release.yml`/`dist.yml` pipelines publish except the container image — `release.yml#provenance` (archives,
-  sq-toze.25), `release.yml#provenance-artifacts` (GUI bundles, SBOM/VEX, conformance report) and
-  `dist.yml#provenance` (tiered binaries), both of the latter added by #4570 — each calling the
-  isolated `slsa-github-generator` trusted builder in its own job. But `release.yml` is
-  tag/dispatch-triggered and `dist.yml` dispatch-only, so **no run has produced a
-  `sparq-cli-<version>.intoto.jsonl` / `sparq-artifacts-<version>.intoto.jsonl` /
-  `sparq-dist.intoto.jsonl`, and nobody has verified one**. Wiring is not evidence: this line stays
-  "no L3 evidence" until a `v*` tag emits bundles that `slsa-verifier verify-artifact <file>
-  --provenance-path <bundle> --source-uri github.com/sparq-org/sparq` accepts. **Where that evidence
-  will come from (#4571):** after cutting the Release, `release.yml`'s `verify-provenance` job
-  calls `.github/workflows/release-verify.yml`,
-  which runs `scripts/verify-release-provenance.sh` over the *published* assets — both bundles
-  attached and listed in `SHA256SUMS`, `SHA256SUMS` matching the published bytes, and every asset
-  accepted by `slsa-verifier` against one of the two bundles (an uncovered asset, an empty asset
-  set, or a bundle covering nothing it published all red the run). The uploaded
-  `provenance-verification.log` + its run URL are the evidence to cite here, and the flip is
-  bounded to the artifacts that actually verified. **Verify (auditor, any published tag):**
-  `scripts/verify-release-provenance.sh --tag vX.Y.Z` — same checks, run locally. The **ghcr container
-  image** is the one artifact with no isolated lane at all — still attested in-band and L2 by
-  construction (GX-11, narrowed twice).
+    (`pypa/gh-action-pypi-publish` `attestations: true`, OIDC, GitHub `environment: pypi`, no stored
+    token). PyPI records an in-toto/Sigstore-signed provenance statement per file. **Verify
+    (consumer):** `https://pypi.org/integrity/sparq-rdf/<version>/<file>/provenance`, the "Provenance"
+    panel on the PyPI release-files page, or `pypi-attestations verify`.
+- **No Build L3.** The verified provenance of §8 must not be read as L3. It says that an isolated
+  builder signed the digests that our build jobs reported. It does not say that the files were built
+  inside that builder. The image's attestation is not verified and `dist.yml` has never run (GX-11).
 - **Reproducible build — characterised, not yet bit-for-bit** (GX-8 / sq-toze.9):
   [`reproducible-build.md`](./reproducible-build.md) records a measured double-build of
   `sparq-cli` (`--release --locked`, same tier flags) → **identical size, byte-identical apart

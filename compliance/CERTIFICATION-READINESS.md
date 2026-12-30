@@ -19,9 +19,9 @@ which is itself recorded honestly rather than presented as an independent second
 | **Memory-safety** | Substantively **PASS** — auditor SIGN-OFF (`FINDINGS: 0`); unsafe register + one-to-one site check + Miri/oracle/fuzz coverage. A *defensible attestation, not a rubber stamp*. |
 | **ASVS L2** | Applicable controls **implemented & verified**; external L2 assessor + pentest is the AUDIT-READY ceiling. The one material engine leak (error-body info-leak) is **fixed (PR #241)**. |
 | **CIS** | **PASS / N/A(operator)**. The container-image scan and the Dockerfile linter (`sq-toze.31`) and the `HEALTHCHECK` (`sq-toze.36`) are in place; the scan runs nightly and after a merge that changes the Dockerfile, not on pull requests. |
-| **SBOM** | **Strong** — the only open gap is the reproducible build (GS-2 = GX-8, P2); publication/signing half is config-verified, operating-verification pending first `v*` release. |
+| **SBOM** | **Strong** — publication and signing are checked on the files of v0.1.10. Open: the reproducible build (GS-2 = GX-8, P2) and an SBOM for the Solid server binary `sparq-lws-core` (GS-8, P2, fixed by #8120). |
 | **SSDF** | **High coverage** — 28 implemented & verified / 13 audit-ready / 1 gap (reproducible build). Self-attestation framework; no external SSDF auditor exists by design. |
-| **SLSA** | **Build Level 2** for release archives + ghcr container + dist binaries + the `@sparq-org/sparq` npm package (honestly claimed; npm has native Sigstore provenance via `publish.yml`). **L3 NOT met** (in-band provenance ceiling); crates.io provenance is out-of-band only (no native registry link, external) and the PyPI `sparq-rdf` PEP-740 lane is CI-wired (`publish.yml#pypi-*`, Trusted Publishing + native attestations) but awaits a one-time maintainer PyPI Trusted-Publisher registration to go live (GX-10 partial, P1). |
+| **SLSA** | **Build Level 2** for release archives + ghcr container + npm packages + PyPI files (honestly claimed; npm and PyPI have native provenance via `publish.yml`). **L3 NOT met**, although the files of each Release also carry verified provenance from an isolated builder (GX-11); crates.io provenance is out-of-band only (no native registry link, external — GX-10 partial, P1). |
 | **OpenSSF** | **Strong** — every repo-level Scorecard check assertable from CI is verified; Best-Practices badge **answer-ready but not filed** (`sq-toze.5`). |
 | **ISO 27001** | **Zero open Annex-A *control* gaps**; remaining is the **ISMS/SoA organisational act** (GAP-ISO-1) — a readiness pack, never a self-issued certificate. |
 | **EU CRA** | Substance of the **Annex I vuln-handling process + most secure-by-default** essential requirements met; **CE-marking / DoC / Article-14 reporting** is the manufacturer org act. |
@@ -62,10 +62,10 @@ These are re-runnable, file-or-test-cited, and gating in CI — sparq can stand 
 | **ISMS / Statement-of-Applicability** sign-off + operating programme | iso27001 | GAP-ISO-1 (`soa-template.md` is the scaffold) |
 | **External penetration test** + accredited ASVS L2 assessor | asvs (cis) | AUDIT-READY |
 | **CE marking / EU Declaration of Conformity / Article-14 reporting** | cra | CRA-CA.2/CA.3 (org act) |
-| **SLSA Build L3** (isolated trusted builder) — L2 is the honest ceiling today; sq-toze.25 wired the isolated builder for the release **archives** and #4570 extended it to the GUI bundles, SBOM/VEX, conformance report and `dist.yml` binaries, but every lane is tag/dispatch-triggered and none has run yet, and the **ghcr container image** is still in-band | slsa | GX-11 / `sq-toze.25` + #4570 |
+| **SLSA Build L3** (isolated trusted builder) — L2 is the honest ceiling today. The isolated builders' provenance verifies for every file of a Release since v0.1.6. The attestation of the **ghcr container image** is not verified, `dist.yml` has never run, and the builders attest digests that our own jobs reported | slsa | GX-11 / `sq-toze.25` + #4570 + #4635 |
 | Accredited-body **certificates** (ISO 27001, SLSA-L3, SOC2/27701) | iso27001, slsa, privacy | external by definition |
 | Memory-safety **formal-methods** proof / accredited third-party B5 audit | memsafety | MS-G4 + external |
-| Human-owned filings: **OpenSSF Best-Practices badge** (`sq-toze.5`), first `v*` release + first Sigstore/SLSA attestation, registry-publish provenance (crates.io has no upstream mechanism) | openssf, sbom, slsa | `sq-toze.5` / `sq-toze.24` / `sq-jgt3` |
+| Human-owned filings: **OpenSSF Best-Practices badge** (`sq-toze.5`), registry-publish provenance on crates.io (no upstream mechanism) | openssf, slsa | `sq-toze.5` / `sq-toze.24` / `sq-jgt3` |
 
 ## This phase's concrete deliverables
 

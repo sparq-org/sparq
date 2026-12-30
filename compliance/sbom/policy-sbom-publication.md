@@ -10,14 +10,15 @@
 ## 1. Purpose & scope
 
 This policy governs how sparq produces, signs, and publishes a Software Bill of Materials (SBOM) and
-an accompanying VEX for each released artifact (`sparq-cli`, `sparq-server`, the ghcr.io container).
+an accompanying VEX for each released artifact (`sparq-cli`, `sparq-server`, `sparq-lws-core`, the desktop app,
+the ghcr.io container).
 It implements the SBOM-transparency obligations consumers in high-security settings rely on, and feeds
 the NIST SSDF (PS.3), EU CRA (Annex I), and OpenSSF certification evidence.
 
 ## 2. Policy statements
 
 1. **Per-release SBOM.** Every tagged release (`v*`) SHALL ship a CycloneDX SBOM per released binary,
-   generated from the **default feature set** against the committed `Cargo.lock`
+   generated from the **feature set of the release build** against the committed `Cargo.lock`
    (`scripts/gen-sbom-vex.sh`, `release.yml#sbom`).
 2. **NTIA minimum elements.** Each SBOM SHALL carry the NTIA minimum elements (supplier, component
    name, version, unique identifier/PURL, dependency relationship, SBOM author, timestamp).
@@ -53,7 +54,7 @@ can spot-check any release with the consumer-facing commands in `evidence.md §5
 
 ## 5. Open items (tracked)
 
-GS-2/GX-8 (reproducible build) — the one open item, now *characterised* (honest non-determinism
+GS-8 (no SBOM for `sparq-lws-core` in the releases so far, fixed by #8120) and GS-2/GX-8 (reproducible build), now *characterised* (honest non-determinism
 statement documented in [`../slsa/reproducible-build.md`](../slsa/reproducible-build.md); only the
 CI rebuild-and-diff enforcement is outstanding). RESOLVED: GS-1 (per-component supplier, sq-toze.26),
 GS-3 (JS SBOM), GS-4 (spec version), GS-5 (VEX drift-check CI), GS-6/GS-7 (purl canonicality) — see

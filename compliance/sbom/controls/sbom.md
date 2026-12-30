@@ -51,35 +51,29 @@ workspace crate → the project; vendored upstream → `crates.io`; otherwise om
 | VEX-1 | A VEX document exists | **Implemented & verified** | `supply-chain/vex.cdx.json` (CycloneDX 1.5). | SPARQ |
 | VEX-2 | VEX states exploitability for **every** ignored advisory | **Implemented & verified** | The VEX carries exactly one statement per `deny.toml [advisories].ignore` id (checked by `scripts/check-vex-deny-drift.py`, see VEX-3). Maintenance-only notices have a scope statement and no exploitability verdict; the `quick-xml` availability advisories are honestly `exploitable`. ([OPUS-5] sq-5ah3p dropped `RUSTSEC-2025-0134` `rustls-pemfile` from deny.toml, the VEX and the cargo-vet exemptions together, having migrated the mTLS PEM parse to `rustls-pki-types`' `PemObject`.) | SPARQ |
 | VEX-3 | VEX kept **1:1 in sync** with the dependency-policy ignore list | **Implemented & verified** | `deny.toml` `[advisories].ignore` = exactly the same RUSTSEC IDs; the VEX `_comment` mandates the 1:1 invariant. **Now CI-enforced (GS-5 RESOLVED, sq-toze.29):** `scripts/check-vex-deny-drift.py` set-equates the deny.toml ignore-id set (parsed via `tomllib`, robust to the `{id,reason}` form) with the VEX `vulnerabilities[].id` set and exits non-zero on unjustified drift; wired as the GATING job `.github/workflows/supply-chain.yml#vex-deny-sync`, which also runs the hermetic self-test `scripts/tests/test_vex_deny_drift.py`. Source of truth = deny.toml (the enforced gate). The check prints the number of matching ids; a negative test confirms removing any deny.toml ignore makes the check fail (exit 1). | SPARQ |
-| VEX-4 | Per-release VEX published with the version stamped | **Audit-ready** (config-verified; operating-verification pending first release) | `scripts/gen-sbom-vex.sh#L49-67` stamps the released version + timestamp into `sparq-<version>.vex.cdx.json`; attached to the Release by `release.yml#release`. The script + wiring are reviewed and the **checked-in** VEX is verified, but **no per-release VEX has been published yet** (0 releases, 2026-06-15). | SPARQ |
+| VEX-4 | Per-release VEX published with the version stamped | **Implemented & verified** | `scripts/gen-sbom-vex.sh` stamps the released version + timestamp into `sparq-<version>.vex.cdx.json`; attached to the Release by `release.yml#release`. Checked on v0.1.10 (`evidence.md §5`). | SPARQ |
 
 ## D. Signed / attested SBOM
 
-> **Operating-effectiveness caveat (release-gated rows SIG-1/2/3):** these controls fire only on
-> `push: tags: v*`, and **no `v*` tag, GitHub Release, or Sigstore attestation exists yet** (verified
-> 2026-06-15: `git tag -l 'v*'` → 0, `gh release list` → empty, `gh api .../attestations/...` → 404).
-> They are therefore **config-verified** (workflow wiring reviewed and correct), **not
-> operating-verified** — no attested SBOM/VEX artifact has yet been produced. Status reads
-> **"Audit-ready"** for the operating dimension; re-verify after the first `v*` release with the
-> `gh attestation verify` / cosign commands cited.
+> **Checked on a release:** these controls act only on `v*` tags. `evidence.md §5` records what the
+> published files of v0.1.10 showed. SIG-3 rests on the log of the image build, because the image was not
+> pulled for that check.
 
 | ID | Control | Status | Evidence | Owner |
 |---|---|---|---|---|
-| SIG-1 | SBOM + VEX are **SLSA build-provenance attested** (Sigstore-signed) | **Audit-ready** (config-verified; operating-verification pending first release) | `release.yml#sbom` → `actions/attest-build-provenance` (SHA-pinned `a2bbfa2…`) over `sbom/*.sbom.cdx.json` + `sbom/*.vex.cdx.json` — wiring reviewed. **Not yet executed** (0 releases/tags/attestations, 2026-06-15). Verify after first release: `gh attestation verify <file> --repo sparq-org/sparq`. | SPARQ |
-| SIG-2 | SBOM + VEX covered by a release checksum manifest | **Audit-ready** (config-verified; operating-verification pending first release) | `release.yml#release` "Generate SHA256SUMS" runs `sha256sum -- *` over **all** assets incl. SBOM+VEX; release notes: `shasum -a 256 -c SHA256SUMS`. Wiring reviewed; **no release has produced a SHA256SUMS yet**. | SPARQ |
-| SIG-3 | Container image carries an **embedded SBOM + SLSA provenance** | **Audit-ready** (config-verified; operating-verification pending first release) | `release.yml#docker` buildkit `provenance: mode=max` + `sbom: true` (release.yml:L250-251) → SBOM + max-mode provenance attached to the ghcr.io image; verifiable via cosign / `gh`. Wiring reviewed; **no image has been built/pushed by a release yet**. | SPARQ |
+| SIG-1 | SBOM + VEX are **SLSA build-provenance attested** (Sigstore-signed) | **Implemented & verified** | `release.yml#sbom` → `actions/attest-build-provenance` (SHA-pinned) over `sbom/*.sbom.cdx.json` + `sbom/*.vex.cdx.json`. GitHub stores an attestation for the SBOM and the VEX of v0.1.10, and `verify-provenance` accepted both files against the isolated builder's bundle too. Verify: `gh attestation verify <file> --repo sparq-org/sparq`. | SPARQ |
+| SIG-2 | SBOM + VEX covered by a release checksum manifest | **Implemented & verified** | `release.yml#release` "Generate SHA256SUMS" runs `sha256sum -- *` over **all** assets incl. SBOM+VEX; release notes: `shasum -a 256 -c SHA256SUMS`. The check passes for the SBOMs and the VEX of v0.1.10. | SPARQ |
+| SIG-3 | Container image carries an **embedded SBOM + SLSA provenance** | **Implemented & verified** (build log) | `release.yml#docker` buildkit `provenance: mode=max` + `sbom: true` → SBOM + max-mode provenance attached to the ghcr.io image; verifiable via cosign. The log of the v0.1.10 image build shows the SBOM scan and an attestation manifest for each platform. | SPARQ |
 
 ## E. Per-release publication
 
-> **Operating-effectiveness caveat (release-gated rows PUB-1/PUB-2):** as in section D, these fire on
-> `v*` tags and have **never executed** (no releases yet, 2026-06-15) — config-verified, not
-> operating-verified. PUB-3 (checked-in VEX) and PUB-4 (per-push CI SBOM) are **not** release-gated:
-> they run after merges to `main` and nightly and are fully operating-verified.
+> **Checked on a release:** PUB-1 and PUB-2 act on `v*` tags; `evidence.md §5` records what v0.1.10
+> showed. PUB-3 (checked-in VEX) and PUB-4 (per-push CI SBOM) run after merges to `main` and nightly.
 
 | ID | Control | Status | Evidence | Owner |
 |---|---|---|---|---|
-| PUB-1 | An SBOM is generated on **every** release | **Audit-ready** (config-verified; operating-verification pending first release) | `release.yml#sbom` runs `scripts/gen-sbom-vex.sh` on tag `v*` (one SBOM per released binary). Wiring reviewed; **no release has produced one yet** (the per-push CI SBOM under PUB-4 *is* operating-verified). | SPARQ |
-| PUB-2 | SBOM + VEX **attached as release assets** | **Audit-ready** (config-verified; operating-verification pending first release) | `release.yml#release` (`softprops/action-gh-release`, SHA-pinned) attaches `*.sbom.cdx.json` + `*.vex.cdx.json`; release-notes template documents the asset names. Wiring reviewed; **no release assets exist yet**. | SPARQ |
+| PUB-1 | An SBOM is generated on **every** release | **Partial** (GS-8) | `release.yml#sbom` runs `scripts/gen-sbom-vex.sh` on tag `v*`, one SBOM per released binary. In v0.1.10 the SBOMs of `sparq-cli` and `sparq-server` list exactly the packages that cargo-auditable embedded in the binaries. **Partial because** no release so far has an SBOM for `sparq-lws-core`, the Solid server in the same archives and in the native npm packages. #8120 adds it. | SPARQ |
+| PUB-2 | SBOM + VEX **attached as release assets** | **Implemented & verified** | `release.yml#release` (`softprops/action-gh-release`, SHA-pinned) attaches `*.sbom.cdx.json` + `*.vex.cdx.json`; the release notes name the assets. They are attached to v0.1.10. | SPARQ |
 | PUB-3 | A checked-in **source-of-truth** for the VEX (not only a CI artifact) | **Implemented & verified** | `supply-chain/vex.cdx.json` is committed; the release stamps a per-version copy. (The SBOM itself is generated per release, not checked in — correct, since it is version-specific.) | SPARQ |
 | PUB-4 | CI also emits an SBOM artifact after merges and nightly (continuous transparency) | **Implemented & verified** | `supply-chain.yml#sbom` ("generate CycloneDX SBOM") uploads `**/*.cdx.json` as artifact `sbom-cyclonedx`, `if-no-files-found: error`. Runs after merges to `main` and nightly — operating-verified. | SPARQ |
 
@@ -91,7 +85,7 @@ workspace crate → the project; vendored upstream → `crates.io`; otherwise om
 | DEP-2 | **No banned / duplicate-version** crate | **Implemented & verified** | `supply-chain.yml#audit` "cargo-deny check (bans + sources + licenses) — GATING"; `deny.toml` `[bans]`. | SPARQ |
 | DEP-3 | Crates come **only from crates.io** (no rogue git/registry) | **Implemented & verified** | `deny.toml` `[sources]` `unknown-registry="deny"`, `unknown-git="deny"`; the vendored `spargebra` is a `[patch.crates-io]` PATH source (not a registry/git source). Gated in `supply-chain.yml#audit`. | SPARQ |
 | DEP-4 | Every dependency carries a **human audit attestation** (cargo-vet) | **Partial** | `supply-chain.yml` step "cargo-vet check — GATING" runs `cargo vet --locked` after merges to `main` + nightly — **partial because** it no longer runs on PRs, so an unaudited dep is detected post-merge, not blocked; trusted import sets in `supply-chain/config.toml` `[imports.*]` (Mozilla, Google, Bytecode Alliance, ISRG, Embark); ratchet blocks unaudited new deps. (GX-7 / **sq-toze.8 CLOSED**; control is **wired**; post-merge/nightly since the lean-CI change.) | SPARQ |
-| DEP-5 | Shipped binaries **embed their dependency manifest** (cargo-auditable) | **Implemented & verified** (build step) — release-asset `cargo audit bin` verification pending first release | `release.yml#package` `cargo auditable build` (release.yml:L87) and `Dockerfile:L70` `cargo auditable build` are wired (GX-7 / **sq-toze.8 CLOSED**). The Docker image build path is exercised in CI; the **release-binary** `cargo audit bin <binary>` round-trip cannot be observed until the first `v*` release (0 releases, 2026-06-15). | SPARQ |
+| DEP-5 | Shipped binaries **embed their dependency manifest** (cargo-auditable) | **Implemented & verified** | `build-matrix.yml` and the `Dockerfile` build with `cargo auditable build` (GX-7 / **sq-toze.8 CLOSED**). The three binaries in the `x64-baseline` archive of v0.1.10 contain the manifest (`evidence.md §5`). Read it with `cargo audit bin <binary>`. | SPARQ |
 | DEP-6 | Permissive-license-only policy (license transparency) | **Implemented & verified** | `deny.toml` `[licenses]` allowlist + per-crate scoped exceptions; gated `supply-chain.yml#audit`. | SPARQ |
 
 ## G. SBOM-to-artifact integrity (binding the SBOM to what actually shipped)
@@ -115,24 +109,19 @@ workspace crate → the project; vendored upstream → `crates.io`; otherwise om
 
 **35 control rows**, classified by the honesty-contract status legend:
 
-- **Implemented & verified — 28:** N1–N7, CDX-1/2/3/4, VEX-1/2/3, PUB-3/4, DEP-1..6, INT-1/2/4,
-  JS-1/2/3. Each runs after merges to `main` and nightly (or is a checked-in artifact) and cites a file path, CI job, or
-  a recorded probe. (N1 became Implemented & verified with sq-toze.26 — per-component supplier name
+- **Implemented & verified — 33:** N1–N7, CDX-1/2/3/4, VEX-1/2/3/4, SIG-1/2/3, PUB-2/3/4, DEP-1..6,
+  INT-1/2/4, JS-1/2/3. Each cites a file path, a CI job, a recorded probe or the files of a release. (DEP-4 is
+  marked partial in its row, because it runs after the merge.) (N1 became Implemented & verified with sq-toze.26 — per-component supplier name
   now derived honestly + CI-gated. CDX-3 became Implemented & verified with sq-toze.28 — SBOM now
   CycloneDX 1.5. INT-4 added with sq-tmyw — purl-canonicality CI assertion. JS-1/2/3 added with
   sq-toze.27 — JS/npm SBOM for the published WASM client.)
-- **Audit-ready (config-verified; operating-verification pending first `v*` release) — 6:**
-  SIG-1/2/3, PUB-1/2, VEX-4. These are release-gated (`push: tags: v*`); the workflow wiring is
-  reviewed and correct, but **no release/tag/attestation exists yet** (verified 2026-06-15), so no
-  attested artifact has been produced. DEP-5 is a hybrid — the `cargo auditable build` step is wired
-  + the Docker path is CI-exercised, but the release-binary `cargo audit bin` round-trip awaits the
-  first release (it is counted under Implemented & verified for its build step, with the qualifier in
-  its row).
+- **Partial — 1:** PUB-1. No release so far has an SBOM for `sparq-lws-core` (GS-8, fixed by #8120).
 - **Gap (recorded + beaded) — 1 control row:** INT-3/GS-2 (reproducible build, GX-8, bead sq-toze.9).
   (N1/GS-1, per-component supplier name, is now RESOLVED — sq-toze.26 — supplier on every component.
   CDX-3/GS-4, spec version, is RESOLVED — sq-toze.28 — SBOM at CycloneDX 1.5.)
 
-**Tracked open gap *items* (gap-register.md) — 1 (GS-2):** GS-2/GX-8 (reproducible build, bead
+**Tracked open gap *items* (gap-register.md) — 2 (GS-2, GS-8):** GS-8 (no SBOM for `sparq-lws-core`, control
+row PUB-1) and GS-2/GX-8 (reproducible build, bead
 sq-toze.9 — maps to control row INT-3). Plus the **RESOLVED**
 GS-1 / sq-toze.26 (N1 per-component supplier name — now derived honestly via `scripts/sbom-normalize.jq`,
 CI-gated `supply-chain.yml#sbom-supplier`),
@@ -144,5 +133,4 @@ GS-5 / sq-toze.29 (VEX↔deny drift automation — now the GATING CI job
 `supply-chain.yml#vex-deny-sync`, so VEX-3 is fully Implemented & verified with no residual sub-gap).
 
 - **Overclaim audit:** none. Every "Implemented & verified" row cites a file path, CI job, or a
-  recorded probe; the release-gated rows are downgraded to **Audit-ready** rather than overclaiming
-  operating effectiveness on a repo with zero releases.
+  recorded probe; the release-gated rows cite the files of a published release (`evidence.md §5`).

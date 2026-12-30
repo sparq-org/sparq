@@ -176,10 +176,9 @@ names the standing requirements:
   and the ghcr image (`provenance: mode=max`, `sbom: true`). The tiered `dist.yml` binaries are
   provenance-attested too. Verify with `gh attestation verify <file> --repo sparq-org/sparq`.
 - **CI actions are SHA-pinned**; `cargo-auditable` embeds the dependency manifest in the binary.
-- **Published-package provenance:** npm `@sparq-org/sparq` publishes with native Sigstore provenance;
-  crates.io `.crate` bytes carry an out-of-band attestation (no native link upstream — external
-  sub-gap); the PyPI `sparq-rdf` PEP-740 lane is CI-wired awaiting a one-time maintainer
-  Trusted-Publisher registration (GX-10 partial — [`../cra/gap-register.md`](../cra/gap-register.md)).
+- **Published-package provenance:** the npm packages publish with native Sigstore provenance and the
+  PyPI `sparq-rdf` files with native PEP-740 attestations; crates.io `.crate` bytes carry an
+  out-of-band attestation (no native link upstream — external sub-gap) (GX-10 partial — [`../cra/gap-register.md`](../cra/gap-register.md)).
 - **Reproducibility:** a measured double-build is byte-identical apart from one named non-determinism
   source ([`../slsa/reproducible-build.md`](../slsa/reproducible-build.md)); bit-for-bit CI
   enforcement is the documented residual (GX-8).

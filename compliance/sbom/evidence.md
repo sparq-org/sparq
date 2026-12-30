@@ -218,22 +218,25 @@ the offending id. A genuinely-intended one-sided entry is recorded with a reason
 gh attestation verify sparq-cli-<ver>.sbom.cdx.json --repo sparq-org/sparq   # SLSA provenance on the SBOM
 shasum -a 256 -c SHA256SUMS                                              # release-asset integrity
 cargo audit bin sparq-server                                            # read the embedded manifest (cargo-auditable)
-cosign verify-attestation ghcr.io/sparq-org/sparq@<digest> ...              # image SBOM + provenance
+cosign verify-attestation ghcr.io/sparq-org/sparq-server@<digest> ...       # image SBOM + provenance
 ```
 
 These are the consumer-facing verification steps a downstream high-security integrator runs; they
 correspond to SIG-1/SIG-2, DEP-5, and SIG-3 respectively.
 
-> **Operating-effectiveness status (release-gated controls):** all four commands above are
-> **unrunnable today** — `release.yml` triggers only on `push: tags: v*`, and the repo has **no
-> `v*` tags, no GitHub Releases, and no Sigstore attestations yet** (verified `git tag -l 'v*'` → 0,
-> `gh release list` → empty, `gh api repos/sparq-org/sparq/attestations/...` → 404, 2026-06-15). The
-> SIG-*/PUB-*/VEX-4/DEP-5 controls are therefore **verified at the configuration level (workflow
-> wiring reviewed and correct), not at the operating level** — no attested SBOM/VEX artifact has ever
-> been produced. An external auditor must re-verify these by cutting (or observing) the first `v*`
-> release and re-running the commands above against its assets. The control rows in
-> `controls/sbom.md` are labelled **"Audit-ready (config-verified; operating-verification pending
-> first release)"** accordingly.
+**What the files of v0.1.10 showed** (checked 2026-12-30 against the published assets):
+
+| Checked | Result | Control |
+|---|---|---|
+| SBOMs of `sparq-cli`, `sparq-server`, `sparq-gui` and the JS packages, and the VEX, are attached | yes, stamped with the version, CycloneDX 1.5 | PUB-2, VEX-4 |
+| `sha256sum -c SHA256SUMS` over these files and an archive | all OK | SIG-2 |
+| GitHub's attestation store, asked by digest for the CLI SBOM, the VEX and an archive | one attestation each | SIG-1 |
+| Isolated-builder provenance of every file (`release.yml#verify-provenance`) | accepted, see [`../slsa/evidence.md`](../slsa/evidence.md) §8 | SIG-1 |
+| Packages that cargo-auditable embedded in the `sparq-cli` and `sparq-server` binaries, compared with their SBOMs | the same sets | DEP-5, INT-1/2 |
+| `check-sbom-purl-canonical.py` on the three Rust SBOMs | all purls canonical | INT-4 |
+| `check-sbom-supplier.py` on the three Rust SBOMs | CLI and server complete. In the GUI SBOM the app's own crate has no supplier (fixed by #8120) | N1 |
+| SBOM for `sparq-lws-core`, the third binary in the archive | **missing** (GS-8, fixed by #8120) | PUB-1 |
+| Log of the image build | SBOM scan and an attestation manifest for each platform; the image itself was not pulled | SIG-3 |
 
 ## 6. purl-canonicality assertion (GS-6/GS-7 backstop — [OPUS-4.8], sq-tmyw)
 
