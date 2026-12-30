@@ -115,9 +115,6 @@ impl Plan {
         if access.run.is_some() && self.issuer_suite().post_quantum() {
             return Err(Error::Invalid("credential suite mismatch".into()));
         }
-        if access.run.is_some() && self.commitment_hash() != CommitmentHash::Sha256 {
-            return Err(Error::Unsupported("indexed opening requires Noir".into()));
-        }
         if access.run.is_some() && self.envelope_features.holder {
             return Err(Error::Unsupported("indexed holder binding".into()));
         }

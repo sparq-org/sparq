@@ -339,6 +339,26 @@ mod tests {
             "CONSTRUCT is outside the Node catalogue"
         );
     }
+    #[test]
+    fn the_commitment_hash_is_part_of_the_plan() {
+        let plan = |hash: Option<&str>| {
+            let mut policy = serde_json::to_value(input().request.policy).unwrap();
+            if let Some(hash) = hash {
+                policy["commitmentHash"] = hash.into();
+            }
+            let input = value!({"query": "ASK { ?s <urn:p> ?o }", "policy": policy});
+            let plan = host_call("plan", &input.to_string())?;
+            Ok::<serde_json::Value, String>(serde_json::from_str(&plan).unwrap())
+        };
+        let default = plan(None).unwrap();
+        assert_eq!(plan(Some("sha256")).unwrap(), default);
+        let poseidon2 = plan(Some("poseidon2")).unwrap();
+        assert_ne!(poseidon2["planHash"], default["planHash"]);
+        assert!(plan(Some("sha512"))
+            .unwrap_err()
+            .contains("unknown variant"));
+    }
+
     // A stored request and its digest can be internally consistent and still
     // name the key of another program, such as one from an earlier release.
     #[test]

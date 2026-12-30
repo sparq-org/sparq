@@ -64,6 +64,11 @@ and end an hour later. `maxResultSize` defaults to the table bound and
 an agreed salted dataset commitment. Bounds and policy values come from the stored
 request and never from presentation structure.
 
+Set `policy.commitmentHash` to `'poseidon2'` to compute that commitment and the result
+digest with Poseidon2 instead of SHA-256. A small query then needs a far smaller
+circuit. The choice changes the plan, so it needs its own catalogue entry. The
+`bgp-poseidon2` example has one.
+
 Set `policy.signatureMode` to `'revealed'` when creating the verifier's request.
 The default is `'hidden'`. The issuer signature and per-slot signer key are
 private witnesses, and the circuit computes the signed digest and verifies

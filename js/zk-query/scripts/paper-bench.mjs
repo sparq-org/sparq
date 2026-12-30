@@ -166,8 +166,9 @@ function main() {
   const output = externalOutput(config.out);
   const table = JSON.parse(readFileSync(join(assets, 'catalogue.json')));
   const only = config.only === undefined ? null : new Set(config.only.split(','));
-  // The later released-bindings example is outside the paper fixture set.
-  const entries = table.entries.filter(({ example }) => example.name !== 'released-bindings' && (!only || only.has(example.name)));
+  // These later examples are outside the paper fixture set.
+  const later = ['released-bindings', 'bgp-poseidon2'];
+  const entries = table.entries.filter(({ example }) => !later.includes(example.name) && (!only || only.has(example.name)));
   if (!entries.length || (only && entries.length !== only.size)) throw new Error('--only contains an unknown catalogue entry');
   const bb = tool('bb'), nargo = tool('nargo');
   const env = {

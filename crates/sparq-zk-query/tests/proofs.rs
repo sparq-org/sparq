@@ -689,6 +689,85 @@ fn revealed_signatures_verify_natively_for_catalogued_and_validity_shapes() {
 
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
+fn poseidon2_commitment_proves_in_both_signature_modes() {
+    use sparq_zk_query::{credential::dataset_commitment_with, plan::CommitmentHash};
+    let Some(gate) = support::gate(
+        "poseidon2_commitment_proves_in_both_signature_modes",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let compiler = Compiler::new(root.path(), zk)
+        .unwrap()
+        .with_crs_path(std::env::temp_dir().join("sparq_noir_query_crs"))
+        .with_commitment_hash(CommitmentHash::Poseidon2);
+    let query = "SELECT ?s WHERE { ?s <urn:p> <urn:x> }";
+    let prepared = compiler.prepare(query, B).unwrap();
+    assert_eq!(prepared.plan.commitment_hash(), CommitmentHash::Poseidon2);
+    let mut buckets = BucketPolicy::default();
+    buckets.allow_plan(&prepared.plan);
+    let compiler = compiler.with_bucket_policy(buckets);
+    let audience = id("urn:verifier");
+    let data = [authenticated::canonical_sign(
+        "<urn:a> <urn:p> <urn:x> .",
+        0,
+    )];
+    let commitment =
+        |salt, hash: CommitmentHash| dataset_commitment_with(&data, [salt; 32], hash).unwrap();
+    let store = Store::default();
+    for (challenge, mode) in [(7, SignatureMode::Hidden), (8, SignatureMode::Revealed)] {
+        let request = authenticated_request(
+            stored(&prepared, query, challenge, audience.as_str(), None),
+            B,
+            prepared.verification_key.clone(),
+        )
+        .unwrap()
+        .with_signature_mode(mode)
+        .unwrap();
+        assert_eq!(request.commitment_hash(), CommitmentHash::Poseidon2);
+        assert!(request.canonical_rdf().contains("commitmentHash"));
+        let presentation = compiler
+            .prove(&request, &data, &[], &FixtureEncoder, [3; 32], || NOW)
+            .unwrap();
+        assert_eq!(
+            presentation.input_commitment,
+            commitment(3, CommitmentHash::Poseidon2)
+        );
+        let verify = |presentation: &_| {
+            compiler.verify(
+                &request,
+                presentation,
+                &FixtureEncoder,
+                &audience,
+                &store,
+                || NOW,
+            )
+        };
+        let consumed = store.0.lock().unwrap().len();
+        for other in [
+            commitment(3, CommitmentHash::Sha256),
+            commitment(4, CommitmentHash::Poseidon2),
+        ] {
+            let mut bad = presentation.clone();
+            bad.input_commitment = other;
+            assert_eq!(verify(&bad), Err(Error::Invalid("query proof".into())));
+        }
+        assert_eq!(store.0.lock().unwrap().len(), consumed);
+        assert_eq!(
+            verify(&presentation).unwrap(),
+            Answer::Select {
+                variables: vec!["s".into()],
+                rows: vec![vec![Some(iri("urn:a"))]],
+            }
+        );
+    }
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
 fn optional_exists_proves_matches_and_fallback_together() {
     let Some(gate) = support::gate(
         "optional_exists_proves_matches_and_fallback_together",

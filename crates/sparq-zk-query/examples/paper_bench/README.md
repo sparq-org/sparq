@@ -167,7 +167,7 @@ so the runner can compare the actual signed claims with `sparq-engine` outside
 the proving and verification timers. It looks under `CARGO_TARGET_DIR`
 (default `target`), first in `release/examples` and then in `debug/examples`.
 The paper suite keeps its original fixture set and excludes the later
-`released-bindings` catalogue entry.
+`released-bindings` and `bgp-poseidon2` catalogue entries.
 
 ```sh
 node js/zk-query/scripts/paper-bench.mjs --backend native --out /tmp/sparq-paper-node.jsonl

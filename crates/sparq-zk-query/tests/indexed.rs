@@ -1182,6 +1182,55 @@ fn indexed_fallback_executes_content_comparison() {
     support::complete(gate);
 }
 
+/// The Poseidon2 commitment in the relation path, range and full opening programs.
+#[test]
+#[ignore = "live generated programs with the pinned nargo and bb"]
+fn poseidon2_commitment_executes_in_every_opening() {
+    use sparq_zk_query::{credential::dataset_commitment, plan::CommitmentHash};
+    let Some(gate) = support::gate(
+        "poseidon2_commitment_executes_in_every_opening",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let credentials = [credential()];
+    let policy = authenticated::canonical_policy();
+    for (query, opening) in [
+        (ASK, profile(1, true)),
+        (RANGE, profile(3, false)),
+        ("ASK { <urn:s2> ?p ?v }", profile(1, false)),
+    ] {
+        let sha = lower(query, B).unwrap().with_opening_profile(opening);
+        let plan = sha.clone().with_commitment_hash(CommitmentHash::Poseidon2);
+        let mut trace =
+            evaluate(&plan, &[credentials[0].cells(0).unwrap()], &SuiteEncoder).unwrap();
+        let vocabulary = sparq_zk_query::driver::release_vocabulary(&credentials, &[]).unwrap();
+        trace.release(&plan, &vocabulary, &SuiteEncoder).unwrap();
+        let input = EnvelopeInput {
+            policy: &policy,
+            evidence: &EnvelopeWitness::default(),
+            revealed: None,
+        };
+        let honest =
+            prover_toml_enveloped(&plan, &credentials, &trace, [7; 32], [4; 32], input).unwrap();
+        let package = codegen::generate(&plan).unwrap();
+        let workspace = Workspace::new(&package);
+        let prover = ProgramProver::new(&workspace.0, &package.name).unwrap();
+        prover.execute(&honest, "honest").unwrap();
+        let other = dataset_commitment(&credentials, [4; 32]).unwrap();
+        for (tag, name, value) in [
+            ("sha256", "input_commitment", other),
+            ("salt", "presentation_salt", [5; 32]),
+        ] {
+            let changed =
+                honest.replacen(assignment(&honest, name), &format!("{name} = {value:?}"), 1);
+            assert_ne!(changed, honest);
+            assert_execution_refused(&prover, &changed, tag, "suite dataset commitment");
+        }
+    }
+    support::complete(gate);
+}
+
 /// Generated indexed programs compile under the pinned compiler: a range scan
 /// whose three positions are constants, whose free slots and missing bounds
 /// name `unbound` through the shared wiring, and a two-credential full fallback,

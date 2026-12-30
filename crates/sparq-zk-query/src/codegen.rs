@@ -87,6 +87,11 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     // No emitted comparison may depend on a spelling that it cannot read.
     plan.check_openings()?;
     let authenticated = mode != GenerationMode::Operator;
+    if !authenticated && plan.commitment_hash() != CommitmentHash::Sha256 {
+        return Err(Error::Unsupported(
+            "Poseidon2 commitment over supplied cells".into(),
+        ));
+    }
     let canonical_envelope = mode == GenerationMode::CanonicalEnvelope;
     let fixture_issuers = crate::credential_graphs::is_profile(plan);
     if canonical_envelope && fixture_issuers {
@@ -436,7 +441,8 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             }
         }));
         let contents = array((0..capacities.len()).map(|c| format!("opened_{c}.content()")));
-        writeln!(source,"    core::ops_core_statement::check_suite_dataset({messages}, {issuers}, {contents}, credential_count, presentation_salt, input_commitment);").unwrap();
+        let check = plan.commitment_hash().circuit_check();
+        writeln!(source,"    core::ops_core_statement::{check}({messages}, {issuers}, {contents}, credential_count, presentation_salt, input_commitment);").unwrap();
     } else {
         writeln!(source,"    let {dataset_name} = ops_core::open_dataset::<{}, {}, {}>(credentials, counts, credential_count, bounds);",cap.credentials,cap.quads_per_credential,cap.credentials*cap.quads_per_credential).unwrap();
         source.push_str("    ops_core_statement::check_dataset(credentials, counts, credential_count, presentation_salt, input_commitment, signature_mode);\n");

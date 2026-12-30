@@ -87,7 +87,9 @@ pub(crate) fn prepare(input: &str, on_capacity: impl FnOnce(&str)) -> Result<Val
         getrandom_latest::fill(&mut salt).map_err(err)?;
         salt
     };
-    let commitment = sparq_zk_query::credential::dataset_commitment(&data, salt).map_err(err)?;
+    let commitment =
+        sparq_zk_query::credential::dataset_commitment_with(&data, salt, plan.commitment_hash())
+            .map_err(err)?;
     request::agreement(&request, commitment)?;
     let presentation = Presentation {
         request_digest: request.digest(),

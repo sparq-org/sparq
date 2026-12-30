@@ -167,6 +167,8 @@ Request validity uses
 `notBefore` and `notAfter` in Unix seconds, defaulting to creation and an hour
 later. `maxResultSize` defaults to the table bound; `maxPresentationBytes` defaults
 to sixteen mebibytes. `inputCommitment` names an agreed salted dataset commitment.
+`commitmentHash: 'poseidon2'` replaces SHA-256 in that commitment and in the result
+digest. It selects a much smaller circuit, a different plan and its own catalogue entry.
 Optional envelope policy, each a distinct compiled program:
 `holderBinding: { issuers? }` (holder signs the request digest with the
 credential's `confidenceMethod` Multikey; needs `openingProfile: 'long-objects'`),

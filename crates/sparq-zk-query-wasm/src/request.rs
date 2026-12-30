@@ -7,7 +7,7 @@ use sparq_zk_query::{
     capacity::{Bounds, BucketPolicy, OpeningProfile},
     envelope_policy::{AcceptedSnapshots, HolderBinding, PolicyInput, TrustMember},
     lower::lower,
-    plan::{EnvelopeFeatures, Plan, ResultForm},
+    plan::{CommitmentHash, EnvelopeFeatures, Plan, ResultForm},
     request::{self, Request, SignatureMode},
 };
 
@@ -57,6 +57,12 @@ enum SignatureModeWire {
     Hidden,
     Revealed,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum CommitmentHashWire {
+    Sha256,
+    Poseidon2,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Policy {
@@ -67,6 +73,9 @@ pub(crate) struct Policy {
     pub audience: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signature_mode: Option<SignatureModeWire>,
+    /// The hash of the salted dataset commitment, a part of the plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_hash: Option<CommitmentHashWire>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_before: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,6 +109,9 @@ impl Policy {
         let mut p = self.clone();
         if p.signature_mode == Some(SignatureModeWire::Hidden) {
             p.signature_mode = None;
+        }
+        if p.commitment_hash == Some(CommitmentHashWire::Sha256) {
+            p.commitment_hash = None;
         }
         if p.opening_profile.as_deref() == Some(OpeningProfile::default().name()) {
             p.opening_profile = None;
@@ -254,7 +266,11 @@ impl Policy {
         let mut plan = lower(query, bounds)
             .map_err(err)?
             .with_opening_profile(self.profile()?)
-            .with_envelope_features(self.envelope_features());
+            .with_envelope_features(self.envelope_features())
+            .with_commitment_hash(match self.commitment_hash {
+                Some(CommitmentHashWire::Poseidon2) => CommitmentHash::Poseidon2,
+                _ => CommitmentHash::Sha256,
+            });
         if plan.form() == ResultForm::Construct {
             return Err("CONSTRUCT is outside the Node catalogue".into());
         }

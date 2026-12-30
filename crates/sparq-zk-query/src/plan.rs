@@ -590,8 +590,8 @@ impl IssuerSuite {
 }
 
 /// The hash of the salted dataset commitment. SHA-256 is the registered default.
-/// Poseidon2 reuses the suite's permutation and tag style and needs the direct ACIR
-/// backend. The choice is circuit structure and statement encoding, so it is in the plan.
+/// Poseidon2 reuses the suite's permutation and tag style and costs a circuit far less.
+/// The choice is circuit structure and statement encoding, so it is in the plan.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CommitmentHash {
     #[default]
@@ -605,6 +605,13 @@ impl CommitmentHash {
         match self {
             Self::Sha256 => "sha256",
             Self::Poseidon2 => "poseidon2",
+        }
+    }
+    /// The Noir library function that recomputes the commitment.
+    pub(crate) const fn circuit_check(self) -> &'static str {
+        match self {
+            Self::Sha256 => "check_suite_dataset",
+            Self::Poseidon2 => "check_suite_dataset_poseidon2",
         }
     }
     /// Commit to the ordered message words with the presentation salt.
@@ -814,6 +821,13 @@ impl Plan {
     // at every entry point before allocating tables or processing credentials.
     pub(crate) fn check_final_shape(&self) -> Result<(), crate::Error> {
         use crate::plan_closed::ClosedOperator as C;
+        if self.commitment_hash != CommitmentHash::Sha256
+            && (self.issuer_suite.post_quantum() || self.opening_profile.ecdsa_bounds().is_some())
+        {
+            return Err(crate::Error::Unsupported(
+                "Poseidon2 commitment outside the Merkle suite".into(),
+            ));
+        }
         self.check_path_capacity()?;
         self.read_capacities()?;
         self.check_graph_capacity()?;
@@ -2424,6 +2438,12 @@ mod tests {
         let expected =
             sparq_zk::poseidon2::hash(&[domain, salt_word, Fr::from(5u64), -Fr::from(1u64)]);
         assert_eq!(p2, field_bytes(expected));
+        // The Noir library checks the same vector.
+        #[rustfmt::skip]
+        assert_eq!(
+            CommitmentHash::Poseidon2.commit(&[], [0; 32]).unwrap(),
+            [26, 212, 10, 19, 120, 193, 158, 171, 171, 21, 48, 40, 152, 199, 128, 185, 243, 81, 152, 59, 108, 72, 115, 22, 21, 207, 139, 252, 151, 112, 202, 48]
+        );
         // The leading domain separates the commitment from the suite's own hashes.
         for other in [
             sparq_merkle_suite::poseidon::QUAD_DOMAIN,
@@ -2444,6 +2464,60 @@ mod tests {
         assert!(CommitmentHash::Poseidon2
             .commit(&[[0xff; 32]], salt)
             .is_err());
+    }
+
+    #[test]
+    fn poseidon2_commitment_is_generated_for_merkle_credentials_only() {
+        let bounds = Bounds {
+            credentials: 1,
+            quads_per_credential: 8,
+            rows_per_table: 2,
+        };
+        let main = |plan: &Plan| -> Result<String, crate::Error> {
+            let package = crate::codegen::generate(plan)?;
+            Ok(package.files[&format!("{}/src/main.nr", package.name)].clone())
+        };
+        let indexed = OpeningProfile::Indexed {
+            run: 1,
+            presence: false,
+        };
+        for opening in [OpeningProfile::Solid, indexed] {
+            let sha = lower("ASK { ?s <urn:p> ?o }", bounds)
+                .unwrap()
+                .with_opening_profile(opening);
+            let poseidon2 = sha.clone().with_commitment_hash(CommitmentHash::Poseidon2);
+            let [sha, poseidon2] = [sha, poseidon2].map(|plan| main(&plan).unwrap());
+            assert_eq!(
+                poseidon2,
+                sha.replace("::check_suite_dataset(", "::check_suite_dataset_poseidon2(")
+            );
+            assert_ne!(poseidon2, sha);
+        }
+        let plan = lower("ASK { ?s <urn:p> ?o }", bounds)
+            .unwrap()
+            .with_commitment_hash(CommitmentHash::Poseidon2);
+        let bytes = crate::capacity::EcdsaBounds {
+            document_bytes: 4096,
+            config_bytes: 1024,
+        };
+        for other in [
+            plan.clone().with_issuer_suite(IssuerSuite::HashBased),
+            plan.clone()
+                .with_opening_profile(OpeningProfile::EcdsaRdfc2019(bytes)),
+        ] {
+            assert_eq!(
+                main(&other),
+                Err(crate::Error::Unsupported(
+                    "Poseidon2 commitment outside the Merkle suite".into()
+                ))
+            );
+        }
+        assert_eq!(
+            crate::codegen::generate_operator_fixture(&plan),
+            Err(crate::Error::Unsupported(
+                "Poseidon2 commitment over supplied cells".into()
+            ))
+        );
     }
 
     // The buckets that lowering chose, before any private reservation.

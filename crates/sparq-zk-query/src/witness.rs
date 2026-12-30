@@ -670,7 +670,11 @@ fn prover_toml_authenticated_mode(
         .map(|(i, c)| c.cells_with_profile(i as u32, plan.opening_profile()))
         .collect::<Result<Vec<_>, _>>()?;
     plan.check_credential_counts(&cells.iter().map(|c| c.quads.len()).collect::<Vec<_>>())?;
-    let input_commitment = crate::credential::dataset_commitment(credentials, presentation_salt)?;
+    let input_commitment = crate::credential::dataset_commitment_with(
+        credentials,
+        presentation_salt,
+        plan.commitment_hash(),
+    )?;
     let capacities = plan.credential_quad_capacities();
     let access = plan.validated_access()?;
     let mut index_inputs = String::new();

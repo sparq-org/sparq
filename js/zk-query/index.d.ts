@@ -14,6 +14,11 @@ export interface Policy {
   bounds: Bounds; trustedIssuers: string[]; trustMembers: TrustMember[]; audience: string;
   /** Defaults to hidden. Revealed mode discloses linkable issuer signature evidence. */
   signatureMode?: SignatureMode;
+  /**
+   * The hash of the salted dataset commitment, default `sha256`. `poseidon2` needs a far
+   * smaller circuit. It selects another plan, which needs its own catalogue entry.
+   */
+  commitmentHash?: 'sha256' | 'poseidon2';
   notBefore?: number; notAfter?: number; credentialQuadBounds?: number[];
   inputCommitment?: string; maxPresentationBytes?: number; maxResultSize?: number;
   /** Holder binding: omit `issuers` to bind every credential; a present list is nonempty. */

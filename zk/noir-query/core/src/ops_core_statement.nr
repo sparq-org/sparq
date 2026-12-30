@@ -42,6 +42,24 @@ pub fn check_suite_dataset<let C: u32>(
     messages: [Field; C], issuers: [Field; C], contents: [[Field; 2]; C],
     count: u32, salt: [u8; 32], commitment: [u8; 32],
 ) {
+    check_slots(messages, issuers, contents, count);
+    let digest = dataset_digest(messages, count, salt);
+    for i in 0..8 { assert(digest[i] as Field == be_word(commitment, 4 * i), "suite dataset commitment"); }
+}
+
+/// The same checks for a plan with the Poseidon2 commitment.
+pub fn check_suite_dataset_poseidon2<let C: u32>(
+    messages: [Field; C], issuers: [Field; C], contents: [[Field; 2]; C],
+    count: u32, salt: [u8; 32], commitment: [u8; 32],
+) {
+    check_slots(messages, issuers, contents, count);
+    // The canonical halves leave one encoding of the digest.
+    let (low, high) = std::field::bn254::decompose(poseidon2_digest(messages, count, salt));
+    assert(high == be_half(commitment, 0), "suite dataset commitment");
+    assert(low == be_half(commitment, 16), "suite dataset commitment");
+}
+
+fn check_slots<let C: u32>(messages: [Field; C], issuers: [Field; C], contents: [[Field; 2]; C], count: u32) {
     assert(count <= C, "credential count");
     for c in 0..C {
         assert((c < count) | (messages[c] == 0), "message padding");
@@ -51,8 +69,35 @@ pub fn check_suite_dataset<let C: u32>(
                 "duplicate credential content");
         }
     }
-    let digest = dataset_digest(messages, count, salt);
-    for i in 0..8 { assert(digest[i] as Field == be_word(commitment, 4 * i), "suite dataset commitment"); }
+}
+
+// "NQP2DSET", the first word of the Poseidon2 commitment.
+global POSEIDON2_DATASET_DOMAIN: Field = 0x4e51503244534554;
+
+// Poseidon2 of the domain, the salt in the field and count messages. The
+// caller has checked that count is at most C and that every later message is
+// zero. The sponge fills a partial block with zeros too, and its length is in
+// the state from the start. So the digest is the state after the last block
+// that the length needs.
+fn poseidon2_digest<let C: u32>(messages: [Field; C], count: u32, salt: [u8; 32]) -> Field {
+    let mut words = [0; C + 4];
+    words[0] = POSEIDON2_DATASET_DOMAIN;
+    words[1] = be_half(salt, 0) * 0x100000000000000000000000000000000 + be_half(salt, 16);
+    for c in 0..C { words[2 + c] = messages[c]; }
+    let mut state = [0, 0, 0, (count as Field + 2) * 0x10000000000000000];
+    let mut digest = 0;
+    for block in 0..(C + 4) / 3 {
+        for i in 0..3 { state[i] += words[3 * block + i]; }
+        state = poseidon::poseidon2_permutation(state);
+        if count + 1 >= 3 * block { digest = state[0]; }
+    }
+    digest
+}
+
+fn be_half(bytes: [u8; 32], start: u32) -> Field {
+    let mut value: Field = 0;
+    for i in 0..16 { value = value * 256 + bytes[start + i] as Field; }
+    value
 }
 
 fn be_word<let N: u32>(bytes: [u8; N], start: u32) -> Field {
@@ -226,6 +271,53 @@ fn suite_dataset_message_padding_is_canonical() {
 }
 #[test(should_fail_with = "suite dataset commitment")]
 fn suite_dataset_commitment_is_bound() { check_suite_dataset([0],[0],[[0;2]],0,[0;32],[0;32]); }
+#[test]
+fn poseidon2_digest_matches_the_library() {
+    poseidon2_digests::<1>();
+    poseidon2_digests::<2>();
+    poseidon2_digests::<3>();
+    poseidon2_digests::<4>();
+    poseidon2_digests::<5>();
+}
+fn poseidon2_digests<let C: u32>() {
+    let salt = [255; 32];
+    for count in 0..C + 1 {
+        let mut messages = [0; C];
+        let mut words = [0; C + 2];
+        words[0] = POSEIDON2_DATASET_DOMAIN;
+        for _ in 0..32 { words[1] = words[1] * 256 + 255; }
+        for c in 0..C { if c < count {
+            messages[c] = -(c as Field * 0x123456789abcdef0123456789abcdef + 1);
+            words[2 + c] = messages[c];
+        } }
+        let expected = poseidon::poseidon2::Poseidon2::hash(words, count + 2);
+        assert(poseidon2_digest(messages, count, salt) == expected);
+        check_suite_dataset_poseidon2(messages, [1; C], messages.map(|m: Field| [m, 0]), count, salt,
+            expected.to_be_bytes());
+    }
+}
+// The digest of no credentials with a salt of zeros.
+global EMPTY_POSEIDON2: [u8; 32] = [26,212,10,19,120,193,158,171,171,21,48,40,152,199,128,185,243,81,152,59,108,72,115,22,21,207,139,252,151,112,202,48];
+#[test]
+fn suite_dataset_poseidon2_vectors_match_the_host() {
+    check_suite_dataset_poseidon2([0],[0],[[0;2]],0,[0;32],EMPTY_POSEIDON2);
+    check_suite_dataset_poseidon2([9,3,0,0],[1,2,0,0],[[5,0],[5,0],[0,0],[0,0]],2,[200;32],[39,188,19,243,92,151,183,164,141,90,183,77,23,78,30,215,31,189,130,85,234,160,135,140,74,233,108,160,194,246,199,234]);
+}
+#[test(should_fail_with = "suite dataset commitment")]
+fn suite_dataset_poseidon2_commitment_is_bound() { check_suite_dataset_poseidon2([0],[0],[[0;2]],0,[1;32],EMPTY_POSEIDON2); }
+// The same number with the modulus on top also fits in 32 bytes.
+#[test(should_fail_with = "suite dataset commitment")]
+fn suite_dataset_poseidon2_encoding_is_canonical() {
+    check_suite_dataset_poseidon2([0],[0],[[0;2]],0,[0;32],[75,56,88,134,89,243,62,213,99,101,117,223,26,72,217,23,27,133,128,131,230,1,227,167,89,177,129,144,135,112,202,49]);
+}
+#[test(should_fail_with = "message padding")]
+fn suite_dataset_poseidon2_message_padding_is_canonical() { check_suite_dataset_poseidon2([1],[0],[[0;2]],0,[0;32],EMPTY_POSEIDON2); }
+#[test(should_fail_with = "duplicate credential content")]
+fn suite_dataset_poseidon2_rejects_a_repeated_credential() {
+    check_suite_dataset_poseidon2([9,3],[1,1],[[5,0],[5,0]],2,[0;32],[0;32]);
+}
+#[test(should_fail_with = "credential count")]
+fn suite_dataset_poseidon2_count_is_bounded() { check_suite_dataset_poseidon2([9],[1],[[5,0]],2,[0;32],[0;32]); }
 #[test]
 fn absent_holder_scope_is_accepted() { check_policy(true,false,0,[0;4],false,false,0,0,false,0,false,0); }
 #[test(should_fail_with="empty holder issuer list")]

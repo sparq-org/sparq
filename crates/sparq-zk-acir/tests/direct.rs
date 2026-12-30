@@ -2136,27 +2136,6 @@ fn poseidon2_commitment_is_a_separate_configuration() {
 }
 
 #[test]
-fn noir_compiler_refuses_the_poseidon2_commitment() {
-    use sparq_zk_query::plan::CommitmentHash;
-    let root = tempfile::tempdir().unwrap();
-    let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
-    let x = catalogue("authenticated-smoke");
-    let noir = Compiler::new(root.path(), tree)
-        .unwrap()
-        .with_commitment_hash(CommitmentHash::Poseidon2);
-    assert_eq!(
-        noir.prepare(
-            x["query"].as_str().unwrap(),
-            fixture::plan(&x).unwrap().bounds()
-        )
-        .err(),
-        Some(Error::Unsupported(
-            "Poseidon2 commitment requires direct ACIR".into()
-        ))
-    );
-}
-
-#[test]
 #[ignore = "requires pinned bb and local CRS"]
 fn poseidon2_commitment_round_trip_through_the_request() {
     use sparq_zk_query::{capacity::BucketPolicy, plan::CommitmentHash};

@@ -474,7 +474,9 @@ pub(super) fn catalogue(root: &Path, suite: &str) -> AnyResult<Vec<Case>> {
                 name if name.starts_with("consumer-degree") => Kind::Degree,
                 _ => continue,
             }
-        } else if entry["wasmProving"] == true && name != "released-bindings" {
+        } else if entry["wasmProving"] == true
+            && !["released-bindings", "bgp-poseidon2"].contains(&name)
+        {
             // This suite covers the original N0 fixtures and the authenticated smoke case.
             if name == "authenticated-smoke" {
                 Kind::N0(vec![root_quads("urn:vc", "urn:issuer", "urn:subject")], 0)

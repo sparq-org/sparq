@@ -60,7 +60,8 @@ pub(super) fn open(
     let issuers = array((0..capacities.len()).map(|c| format!("issuer_{c}")));
     // A path does not expose the whole unsalted graph. Equal content words
     // require distinct authorized issuers for every occupied pair.
-    writeln!(source,"    core::ops_core_statement::check_suite_dataset({messages}, {issuers}, [[0;2];{}], credential_count, presentation_salt, input_commitment);",plan.capacity.credentials).unwrap();
+    let check = plan.commitment_hash().circuit_check();
+    writeln!(source,"    core::ops_core_statement::{check}({messages}, {issuers}, [[0;2];{}], credential_count, presentation_salt, input_commitment);",plan.capacity.credentials).unwrap();
     if access.presence {
         writeln!(source, "    core::indexed::positive(result);").unwrap();
     }

@@ -87,6 +87,7 @@ live tests/execution.rs::seeded_engine_interpreter_and_circuit_differential
 live tests/indexed.rs::indexed_execution_and_controls
 live tests/indexed.rs::indexed_integer_boundaries_and_interval
 live tests/indexed.rs::indexed_fallback_executes_content_comparison
+live tests/indexed.rs::poseidon2_commitment_executes_in_every_opening
 live tests/indexed.rs::generated_indexed_programs_compile
 live tests/indexed.rs::programs_that_check_object_keys_stay_small
 structural tests/indexed.rs::indexed_holder_binding_is_refused_at_preparation
@@ -95,6 +96,7 @@ live tests/proofs.rs::released_checks_complete_the_native_proof
 live tests/proofs.rs::construct_proof_binds_the_canonical_graph
 live tests/proofs.rs::native_proof_reconstructs_inputs_and_consumes_only_after_acceptance
 live tests/proofs.rs::optional_exists_proves_matches_and_fallback_together
+live tests/proofs.rs::poseidon2_commitment_proves_in_both_signature_modes
 live tests/proofs.rs::ecdsa_prepared_shape_and_signed_lexical_forms
 live tests/proofs.rs::holder_keeps_interpreter_capacity_details_local
 live tests/proofs.rs::minimum_row_bucket_retains_the_exact_native_key

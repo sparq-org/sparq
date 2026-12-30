@@ -143,6 +143,8 @@ issuer predicate throughout the signed graph. Each plan uses one suite.
 each occupied pair. Complete Merkle uses `credential_content::digest` over the
 count and ordered unsalted hashes. ECDSA uses two big-endian 128-bit halves of
 the document hash. The dataset commitment still uses the ordered messages.
+`check_suite_dataset_poseidon2` is the same check for a plan with the Poseidon2
+commitment. It accepts only the canonical encoding of the digest.
 
 The `ops_core_profile` adapter holds raw witness structs and normalization only.
 Its `QuadOpening` carries every term by digest: subjects and predicates as

@@ -305,11 +305,6 @@ impl Compiler {
         if self.backend.is_some() && plan.opening_profile().ecdsa_bounds().is_some() {
             return Err(Error::Unsupported("ecdsa-rdfc-2019 requires Noir".into()));
         }
-        if self.backend.is_none() && plan.commitment_hash() != CommitmentHash::Sha256 {
-            return Err(Error::Unsupported(
-                "Poseidon2 commitment requires direct ACIR".into(),
-            ));
-        }
         let files = if self.backend.is_some() {
             if matches!(plan.opening_profile(), OpeningProfile::Indexed { .. }) {
                 return Err(Error::Unsupported("indexed opening requires Noir".into()));

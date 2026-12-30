@@ -1059,8 +1059,8 @@ Generate the verification key with this compiler and bind it to the request.
 A Noir key and a direct key for the same plan are different. Backend selection
 is a local decision made before accepting a presentation.
 
-The direct compiler also offers a Poseidon2 dataset commitment. The verifier prepares
-with `compiler.with_commitment_hash(plan::CommitmentHash::Poseidon2)`, which changes the
+Both compilers also offer a Poseidon2 dataset commitment, which costs a circuit far less
+than SHA-256. The verifier prepares with `compiler.with_commitment_hash(plan::CommitmentHash::Poseidon2)`, which changes the
 plan hash and key. `Request` then finds the configuration from the stored descriptor
 (SHA-256 first), records `commitmentHash` in the request parameters and reports it with
 `Request::commitment_hash`. Holders approve the new plan hash in their bucket policy. The
@@ -1068,8 +1068,8 @@ commitment is `P(POSEIDON2_DATASET_DOMAIN, salt, m_0, ..., m_(n-1))`: the suite'
 hash, the salt read big-endian and reduced into the field, and the canonical message words,
 written as 32 big-endian bytes. Compute it with
 `credential::dataset_commitment_with(&credentials, salt, hash)`. Issuer signatures and
-the cells are unchanged. The Noir compiler and `ecdsa-rdfc-2019` refuse this choice with
-`Unsupported`. SHA-256 stays the default, with unchanged plan hashes, keys and statements.
+the cells are unchanged. `ecdsa-rdfc-2019` and the post-quantum suites refuse this choice
+with `Unsupported`. SHA-256 stays the default, with unchanged plan hashes, keys and statements.
 
 `sparq_zk_query::driver::Compiler::native` accepts a trusted `NativeBackend`.
 Its compile step receives only the plan. Its prover receives `BackendWitness`
