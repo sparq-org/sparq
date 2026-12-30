@@ -53,7 +53,7 @@ use geo::relate::IntersectionMatrix;
 use geo::{
     Area, BoundingRect, Buffer, Centroid, Closest, Contains, ConvexHull, CoordsIter,
     Distance, Euclidean, HasDimensions, Haversine, HaversineClosestPoint, Intersects, Length,
-    LineIntersection, MapCoords, Relate, Winding,
+    LineIntersection, MapCoords, Orient, Relate, Winding,
 };
 use geo_types::{
     Coord, Geometry, LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon,
@@ -907,6 +907,7 @@ fn boundary_geometry(g: &Geometry<f64>) -> Result<Geometry<f64>, GeoError> {
 
 use geo::coordinate_position::CoordPos;
 use geo::line_intersection::line_intersection;
+use geo::orient::Direction;
 use geo::CoordinatePosition;
 use geo_types::Line;
 
@@ -1058,13 +1059,17 @@ fn polygon_overlay(
 ) -> Result<Geometry<f64>, GeoError> {
     check_overlay(ring_lines(a).chain(ring_lines(b)).collect())?;
     let lattice = Lattice::new(a, b);
-    let mut operands = [a, b].map(|operand| -> GridRings {
-        let rings = operand.iter().flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()));
-        // Closing vertices are implicit.
-        rings.map(|ring| ring.0.iter().skip(1).map(|c| lattice.cell(*c)).collect()).collect()
-    });
+    let mut operands = [a, b].map(|operand| lattice.rings(operand));
     share_near_vertices(&mut operands)?;
+    Ok(overlay_rings(&lattice, &operands, rule, FillRule::EvenOdd))
+}
 
+fn overlay_rings(
+    lattice: &Lattice,
+    operands: &[GridRings; 2],
+    rule: OverlayRule,
+    fill: FillRule,
+) -> Geometry<f64> {
     let mut overlay = Overlay::new_custom(
         operands.iter().flatten().map(Vec::len).sum(),
         IntOverlayOptions {
@@ -1091,8 +1096,8 @@ fn polygon_overlay(
         polygon.interiors_mut(|holes| holes.iter_mut().for_each(Winding::make_cw_winding));
         polygon
     };
-    let shapes = overlay.overlay(rule, FillRule::EvenOdd);
-    Ok(collect_polygons(shapes.into_iter().map(polygon).collect()))
+    let shapes = overlay.overlay(rule, fill);
+    collect_polygons(shapes.into_iter().map(polygon).collect())
 }
 
 /// The integer grid of an overlay: `scale` cells per coordinate unit, and the cell in the
@@ -1147,6 +1152,12 @@ impl Lattice {
         let mut lattice = Lattice { scale, middle: Coord::zero() };
         lattice.middle = rect.map_or(Coord::zero(), |r| lattice.cell(r.center()));
         lattice
+    }
+
+    fn rings(&self, polygons: &MultiPolygon<f64>) -> GridRings {
+        let rings = polygons.iter().flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()));
+        // Closing vertices are implicit.
+        rings.map(|ring| ring.0.iter().skip(1).map(|c| self.cell(*c)).collect()).collect()
     }
 
     fn cell(&self, c: Coord<f64>) -> Coord<f64> {
@@ -1508,6 +1519,25 @@ fn union_geometry(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Geometry<f64>,
             b.clone(),
         ]))),
     }
+}
+
+/// The union of polygons that can share borders, such as the patches of a surface. They are
+/// overlaid all at once, so a vertex that several of them have stays the same.
+pub(crate) fn union_of_polygons(polygons: Vec<Polygon<f64>>) -> Result<Geometry<f64>, GeoError> {
+    let polygons = MultiPolygon(polygons);
+    if polygons.0.len() < 2 {
+        return Ok(collect_polygons(polygons));
+    }
+    check_overlay(ring_lines(&polygons).collect())?;
+    let lattice = Lattice::new(&polygons, &MultiPolygon(Vec::new()));
+    // Shells turn one way and holes the other, so a place counts as covered if any polygon
+    // covers it.
+    let rings = lattice.rings(&polygons.orient(Direction::Default));
+    // Only vertices near the other operand are shared, so the polygons are both operands.
+    let mut operands = [rings.clone(), rings];
+    share_near_vertices(&mut operands)?;
+    operands[1].clear();
+    Ok(overlay_rings(&lattice, &operands, OverlayRule::Subject, FillRule::NonZero))
 }
 
 // ---- difference / symDifference ---------------------------------------------------

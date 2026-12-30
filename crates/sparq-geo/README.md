@@ -67,7 +67,7 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
   `GeoGeometry::to_gml_literal` emits GML 3 Simple Features and preserves CRS axis order.
   The parser also converts `gml:Envelope` to a bounding polygon, approximates arcs
   (`gml:Arc`, `gml:ArcString`, and `gml:CircularArcByCenterPoint`) in `gml:Curve` and
-  `gml:Surface` with a fixed `5°` step, and projects 3-D coordinates onto XY.
+  `gml:Surface` with a fixed `5°` step, joins the patches of a surface, and projects 3-D coordinates onto XY.
   Tessellated patches (`gml:Triangle` and `gml:TIN`) return `GeoError::Unsupported`. Out-of-range or very complex input is an error too ([limits](../../skills/geosparql/SKILL.md)).
 - **CRS handling** — CRS84 (default) / EPSG:4326 (axis-order normalised); other CRS IRIs
   carried verbatim (relations valid within one CRS); opt-in CRS84 reprojection (pure-Rust

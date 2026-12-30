@@ -60,6 +60,7 @@
 //!   is replaced by line segments), so downstream topology/area are approximate to
 //!   that resolution. A `gml:Surface` is `gml:patches` of `gml:PolygonPatch`,
 //!   whose rings may themselves contain arc segments and are densified the same way.
+//!   Several patches become their union.
 //! * `gml:srsDimension="3"` — 3-D coordinates parse as XYZ; the crate's geometry
 //!   model is 2-D ([`geo_types::Coord<f64>`] has no Z), so **Z is parsed then
 //!   projected out** (dropped). XY-only literals are unaffected.
@@ -68,6 +69,7 @@
 //! `gml:Triangle` / `gml:PolygonPatch` tessellated `gml:TriangulatedSurface` /
 //! `gml:TIN`, and elliptic / non-circular-arc interpolations.
 
+use crate::geof::union_of_polygons;
 use crate::literal::{swap_xy, Crs, GeoGeometry};
 use crate::GeoError;
 use geo_types::{
@@ -793,7 +795,7 @@ fn build_geometry(node: &Node) -> Result<Geometry<f64>, GeoError> {
         // gml:Surface with arc segments -> arc densification.
         "envelope" => Ok(Geometry::Polygon(build_envelope(node)?)),
         "curve" => Ok(Geometry::LineString(build_curve(node)?)),
-        "surface" => Ok(Geometry::Polygon(build_surface(node)?)),
+        "surface" => build_surface(node),
         other => Err(GeoError::Parse(format!(
             "unrecognised GML geometry element <{other}>"
         ))),
@@ -1333,34 +1335,35 @@ fn densify_arc_by_center(seg: &Node) -> Result<Vec<Coord<f64>>, GeoError> {
     Ok(out)
 }
 
-/// `gml:Surface` -> a single [`Polygon`]. A surface is `gml:patches` of (in the
-/// near-SF case) ONE `gml:PolygonPatch`, whose `gml:exterior` / `gml:interior`
-/// boundaries are rings that may themselves contain arc segments (a `gml:Ring`
-/// wrapping curve members) and are densified the same way. Only the first patch
-/// is taken (a multi-patch surface is beyond a single `geo_types::Polygon`). Drawing
-/// refuses such a surface instead.
-fn build_surface(node: &Node) -> Result<Polygon<f64>, GeoError> {
+/// `gml:Surface` -> the union of its `gml:patches`: a [`Polygon`], or a [`MultiPolygon`] if
+/// the patches don't join up. Each is a `gml:PolygonPatch` or `gml:Rectangle`, whose
+/// `gml:exterior` / `gml:interior` boundaries are rings that may themselves contain arc
+/// segments (a `gml:Ring` wrapping curve members) and are densified the same way. A surface
+/// with a patch of another kind is refused, because it would lose a part.
+fn build_surface(node: &Node) -> Result<Geometry<f64>, GeoError> {
     let patches = node.sole_child("patches")?.ok_or_else(|| {
         GeoError::Parse("GML gml:Surface missing gml:patches".to_string())
     })?;
-    patches.drawn_whole()?;
-    let patch = patches
-        .child("polygonpatch")
-        .or_else(|| patches.child("rectangle"))
-        .ok_or_else(|| {
-            GeoError::Unsupported(
-                "GML gml:Surface: only gml:PolygonPatch patches supported".to_string(),
-            )
-        })?;
-    let ext_wrap = exterior(patch)?;
-    let exterior = build_surface_ring(ext_wrap)?;
-    let mut interiors = Vec::new();
-    for wrap in patch
+    if patches.children.is_empty() {
+        return Err(GeoError::Parse("GML gml:Surface without a patch".to_string()));
+    }
+    let polygons = patches.children.iter().map(build_patch).collect::<Result<Vec<_>, _>>()?;
+    union_of_polygons(polygons)
+}
+
+fn build_patch(patch: &Node) -> Result<Polygon<f64>, GeoError> {
+    if !matches!(patch.name.as_str(), "polygonpatch" | "rectangle") {
+        return Err(GeoError::Unsupported(format!(
+            "GML gml:Surface: only gml:PolygonPatch patches supported, not <{}>",
+            patch.name
+        )));
+    }
+    let exterior = build_surface_ring(exterior(patch)?)?;
+    let interiors = patch
         .children_named("interior")
         .chain(patch.children_named("innerboundaryis"))
-    {
-        interiors.push(build_surface_ring(wrap)?);
-    }
+        .map(build_surface_ring)
+        .collect::<Result<_, _>>()?;
     Ok(Polygon::new(exterior, interiors))
 }
 
