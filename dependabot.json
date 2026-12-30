@@ -27,7 +27,7 @@
   "7799": {
    "cargo": true,
    "message": "This updates axum-server.\n",
-   "note": "it could not be read: cannot verify the docs-quality job",
+   "note": "it could not be read: git merge-tree a079769e3f8de814d9a5bd514cc9f974dd8bb1d5 8b889fc6d9054654581f467916ce254c02322d0a: fatal: refusing to merge unrelated histories",
    "reason": "",
    "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
    "sha": "8b889fc6d9054654581f467916ce254c02322d0a"
