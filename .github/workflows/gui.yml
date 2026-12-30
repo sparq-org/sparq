@@ -21,21 +21,13 @@
 # the job NAME matching `\b(advisory|informational)\b`, which silently neutralised real gates
 # in THIS file). A job with no declaration GATES, whatever it is called. So:
 #   * the operational-GUI frontend job (with its grep gates and the mocked-IPC suite) has no
-#     registry entry and therefore GATES. This bit gui.yml once (PR #748): a per-platform job that is
-#     not declared advisory is GATING, and a macOS/Windows runner-image/webview flake would
-#     then show red on EVERY PR.
-#   * the per-platform Tauri "GUI build + clippy (…, advisory)" matrix and the
-#     "GUI tauri-driver e2e (Linux, advisory)" job ARE declared in the registry (and set
-#     `continue-on-error: true`), so a webview/runner-image flake on a platform we have not
-#     yet proven reliably green never fails the run. The Linux rows (ubuntu-latest
-#     x64 + ubuntu-24.04-arm) build green today; the macOS/Windows rows stay advisory until
-#     proven across the full matrix. sq-pnnl — the tauri-driver e2e is a REAL
-#     launch+run-a-query assertion (gui/e2e, not the old no-op scaffold), but the headless
-#     WebKitWebDriver + tauri-driver + xvfb webview session is environment-coupled, so it
-#     KEEPS its declaration + `continue-on-error` and is strictly non-gating. Bead sq-var9
-#     deletes the registry entries + `continue-on-error` (and the maintainer adds gui to the
-#     branch-protection required-contexts, a `needs:user` repo-settings action) to PROMOTE
-#     them to a hard gate once reliably green.
+#     registry entry and therefore GATES.
+#   * the per-platform Tauri "GUI build + clippy" matrix has no entry either and GATES on all
+#     five platforms. The release ships the desktop app for each of them.
+#   * the "GUI tauri-driver e2e (Linux, advisory)" job IS declared in the registry (and sets
+#     `continue-on-error: true`). It is a REAL launch+run-a-query assertion (gui/e2e), but the
+#     headless WebKitWebDriver + tauri-driver + xvfb webview session is environment-coupled, so
+#     it stays advisory for good (.github/E2E-GATING-POLICY.md §2).
 #   * HERMETIC checks (grep/find over checked-in files) must NOT live inside those advisory
 #     jobs: #3773 found the browserName tripwire + no-sleep-gate doing exactly that. They
 #     now open the gating `gui-app` job; the registry's `gate_script_waiver` fields record the one
@@ -224,20 +216,11 @@ jobs:
 
   # sq-bu69 — per-platform Tauri build + clippy matrix.
   #
-  # PART ADVISORY, BY ROW. The lane no longer runs on pull requests, so an advisory row's
-  # failure is seen by nobody: `continue-on-error` leaves the RUN green, and the health
-  # report the merge script reads calls the lane green with it. Which rows may still be
-  # advisory is therefore an evidence question, and ADVISORY_ROWS below is the answer, with
-  # the evidence in the pull request text. The two Linux rows have passed every main run in
-  # which they reached a verdict, as has the Windows row, and all three are now GATING;
-  # the two macOS rows stay advisory, each for a reason sq-var9's criterion ("proven stable
-  # across main") does not yet admit. A failure in a row that is still advisory is no longer silent either:
-  # scripts/nightly_alert.py now opens the lane's issue for it.
-  #
-  # Both expressions name the rows by `matrix.label`, NOT by `matrix.os`: the runner images
-  # move (macos-14 was retired), and keying on the image would silently promote a row the
-  # next time one is renamed. scripts/tests/test_advisory_rows.py keeps the two expressions,
-  # the job name and .github/advisory-registry.json in step with each other.
+  # EVERY ROW GATES. The lane does not run on pull requests, so a failure that the run swallows
+  # (`continue-on-error`) is seen by nobody: the run concludes `success`, and the health report
+  # that the merge script reads calls the lane green. The macOS rows were the last ones to
+  # swallow theirs. A row that gets no runner still gives no verdict, and main_health.py starts it
+  # again. scripts/tests/test_advisory_rows.py keeps it that way.
   #
   # Runner labels are the EXACT set proven in release.yml's desktop build matrix
   # (macos-15 = Apple silicon, macos-15-intel = Intel Mac, ubuntu-latest = x86_64 Linux,
@@ -245,16 +228,14 @@ jobs:
   # release matrix cannot drift. macOS/Windows ship their webview (WKWebView / WebView2) with
   # the OS, so only the Linux rows install the webkit2gtk system libraries.
   tauri-build:
-    name: "GUI build + clippy (${{ matrix.label }}${{ (matrix.label == 'arm64-darwin' || matrix.label == 'x64-darwin') && ', advisory' || '' }})"
+    name: "GUI build + clippy (${{ matrix.label }})"
     runs-on: ${{ matrix.os }}
     concurrency:
       group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && matrix.lane || format('{0}-tauri-build-{1}', github.run_id, strategy.job-index) }}
       queue: max
-    continue-on-error: ${{ matrix.label == 'arm64-darwin' || matrix.label == 'x64-darwin' }}
     timeout-minutes: 45
     strategy:
-      # Do not let one platform's failure cancel the others — each row is independent
-      # diagnostic signal while the leg is advisory.
+      # Do not let one platform's failure cancel the others: each row is its own signal.
       fail-fast: false
       # Every row runs on every start of this workflow. This lane no longer runs on pull
       # requests at all, so the former PR-only x64-Linux subset is gone with the trigger.

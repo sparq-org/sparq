@@ -587,17 +587,21 @@ _:c odrlx:atomicSat <urn:odrl-req> ."#;
 fn inj7_reserved_request_subject_facts_rejected() {
     // facts about <urn:odrl-req> would merge with the engine-serialized request
     // node and steer the rules (here: retargeting the request's assignee)
-    let evil = r#"@prefix odrl: <http://www.w3.org/ns/odrl/2/> .
+    for property in ["assignee", "partOf"] {
+        let evil = format!(
+            r#"@prefix odrl: <http://www.w3.org/ns/odrl/2/> .
 <urn:pol/inj7> a odrl:Set ; odrl:permission [
     odrl:action odrl:read ; odrl:target <urn:t/1> ; odrl:assignee <urn:mallory> ] .
-<urn:odrl-req> odrl:assignee <urn:mallory> ."#;
-    let req = Request::new(format!("{}read", ODRL)).on(TARGET).by("urn:alice");
-    let mut graph = Graph::new();
-    assert!(
-        materialize_odrl_n3(&mut graph, evil, &req).is_err(),
-        "INJ7: facts about the reserved request IRI must be rejected"
-    );
-    assert!(graph.named().is_empty(), "INJ7: nothing may be materialized");
+<urn:odrl-req> odrl:{property} <urn:mallory> ."#
+        );
+        let req = Request::new(format!("{}read", ODRL)).on(TARGET).by("urn:alice");
+        let mut graph = Graph::new();
+        assert!(
+            materialize_odrl_n3(&mut graph, &evil, &req).is_err(),
+            "INJ7: facts about the reserved request IRI must be rejected"
+        );
+        assert!(graph.named().is_empty(), "INJ7: nothing may be materialized");
+    }
 }
 
 #[test]

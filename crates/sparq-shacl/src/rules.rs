@@ -133,6 +133,8 @@ struct RuleSet {
     /// `(shape_id, rule)` pairs, sorted by `rule.order` ascending so the schedule
     /// is a single left-to-right pass over order groups.
     scheduled: Vec<(usize, Rc<Rule>)>,
+    /// Whether a limit left out a rule or a shape.
+    incomplete: bool,
 }
 
 impl RuleSet {
@@ -141,7 +143,10 @@ impl RuleSet {
     /// applies to its owning shape's focus nodes (its targets).
     fn parse(shapes: &Graph, model: &ShapesModel) -> RuleSet {
         let g = GraphView::new(shapes);
-        crate::expansion::shared(&g, || Self::parse_view(g, model))
+        crate::expansion::take_exceeded();
+        let mut rules = crate::expansion::shared(&g, || Self::parse_view(g, model));
+        rules.incomplete = crate::expansion::take_exceeded() || model.is_incomplete();
+        rules
     }
 
     fn parse_view(g: GraphView, model: &ShapesModel) -> RuleSet {
@@ -181,7 +186,7 @@ impl RuleSet {
                 .partial_cmp(&b.1.order)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        RuleSet { scheduled }
+        RuleSet { scheduled, incomplete: false }
     }
 }
 
@@ -216,6 +221,10 @@ fn parse_rule(g: &GraphView, model: &ShapesModel, node: &Term) -> Option<Rule> {
     // Rule kind: a sh:construct ⇒ SPARQLRule; sh:subject/predicate/object ⇒ TripleRule.
     let kind = if let Some(Term::Literal(l)) = g.object(node, &sh("construct")) {
         let prefixes = collect_rule_prefixes(g, node);
+        let query = prefixes.len() + l.value().len();
+        if !crate::expansion::take_query(g, node, "construct", query, 0) {
+            return None;
+        }
         let construct = format!("{prefixes}\n{}", l.value());
         RuleKind::Sparql { construct }
     } else {
@@ -273,7 +282,7 @@ fn parse_values_rule(
 /// model's shared prefix collector via a tiny re-walk here (the collector is
 /// crate-private to model.rs; we mirror the simple direct-declare case and the
 /// owl:imports chase by reusing GraphView).
-fn collect_rule_prefixes(g: &GraphView, node: &Term) -> String {
+fn collect_rule_prefixes(g: &GraphView, node: &Term) -> std::sync::Arc<str> {
     crate::model::collect_prefixes_for(g, &g.objects(node, &sh("prefixes")))
 }
 
@@ -286,8 +295,9 @@ pub struct Inference {
     /// Fixpoint iterations performed (1 = the schedule reached a fixpoint after a
     /// single pass; higher = later passes inferred more before settling).
     pub iterations: usize,
-    /// True iff the [`MAX_ITERATIONS`] cap was hit before a fixpoint (the inferred
-    /// set may be incomplete — an ill-behaved, non-terminating rule set).
+    /// True iff the inferred set may be incomplete: the [`MAX_ITERATIONS`] cap was hit
+    /// before a fixpoint (an ill-behaved, non-terminating rule set), or a limit left out
+    /// a part of the shapes graph ([`ShapesModel::is_incomplete`]).
     pub capped: bool,
 }
 
@@ -323,7 +333,7 @@ fn run_rules(
 ) -> Inference {
     let ruleset = RuleSet::parse(shapes, model);
     if ruleset.scheduled.is_empty() {
-        return Inference::default();
+        return Inference { capped: ruleset.incomplete, ..Inference::default() };
     }
 
     // The accumulated inferred-triple set (dedup + stable order).
@@ -331,7 +341,7 @@ fn run_rules(
     let mut inferred_set: FxHashSet<Triple> = FxHashSet::default();
 
     let mut iterations = 0;
-    let mut capped = false;
+    let mut capped = ruleset.incomplete;
     let severity = SeverityPolicy::Shacl10;
     loop {
         iterations += 1;
@@ -1119,6 +1129,33 @@ mod tests {
     }
 
     // ---- the bounded cap protects against a non-terminating rule ----
+    #[test]
+    fn a_rule_left_out_by_a_limit_is_reported() {
+        let graphs = |shapes: usize| {
+            let users: String = (0..shapes)
+                .map(|i| format!("ex:s{i} a sh:NodeShape ; sh:targetNode ex:a ; sh:rule ex:r . "))
+                .collect();
+            let long = "x".repeat(2_000);
+            (
+                g("@prefix ex: <http://ex/> . ex:a ex:p ex:b ."),
+                g(&format!(
+                    "@prefix ex: <http://ex/> . @prefix sh: <http://www.w3.org/ns/shacl#> . {users}
+                     ex:r a sh:SPARQLRule ; sh:construct
+                     \"CONSTRUCT {{ $this <http://ex/q> '{long}' }} WHERE {{ $this ?p ?o }}\" ."
+                )),
+            )
+        };
+        let domain = crate::FactDomain::AssertedPlusInferred;
+        let (data, shapes) = graphs(5);
+        let few = apply_rules(&data, &shapes);
+        assert_eq!((few.triples.len(), few.capped), (1, false));
+        assert!(crate::validate_with_domain(&data, &shapes, domain).conforms);
+        let (data, shapes) = graphs(5_000);
+        assert!(!ShapesModel::parse(&shapes).is_incomplete());
+        assert!(apply_rules(&data, &shapes).capped);
+        assert!(!crate::validate_with_domain(&data, &shapes, domain).conforms);
+    }
+
     #[test]
     fn nonterminating_rule_is_capped() {
         // A CONSTRUCT that mints a FRESH blank node each pass never reaches a
