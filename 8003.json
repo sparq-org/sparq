@@ -1,0 +1,14 @@
+{
+ "pr": 8003,
+ "sha": "509eb1458cf694b7b539e399c44d1ba04c028325",
+ "title": "docs(solid): measure incremental reasoning against the scoped rebuild",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG71WpuZrJZ52kpFLFf7DRoX",
+ "joined": "2026-12-30T01:36:58.336576+00:00",
+ "hold_from": "2026-12-30T01:36:58.336576+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
