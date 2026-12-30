@@ -248,10 +248,11 @@ fn limits_hold_for_partial_keys() {
             deadline: Some(std::time::Instant::now()),
             ..crate::QueryBudget::unlimited()
         };
-        for (join, rows) in [(join_bindings as Join, 0), (minus_bindings, 3000)] {
+        // MINUS looks at the deadline while it compares its first row.
+        for (join, compared) in [(join_bindings as Join, 0), (minus_bindings, 1)] {
             WORK.set((0, 0));
             let result = budget::with_budget(&late, || join(left(), right()));
-            assert_eq!((result.rows.len(), WORK.get()), (rows, (0, 0)));
+            assert_eq!((result.rows.len(), WORK.get()), (0, (compared, 0)));
         }
     }
     // Each pair of rows is a solution. The join stops soon after the limit.
