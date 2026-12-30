@@ -1,15 +1,14 @@
 {
  "pr": 8049,
- "sha": "8d8e2b0a4b03e67e17437a4695b7403aed8c6082",
+ "sha": "e7b7ef2cd3c014a9012abe01384451988691fcf6",
  "title": "perf(wasm): leave the literal search of regex out of browser packages",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
  "joined": "2026-12-30T13:15:27.193299+00:00",
- "hold_from": "2026-12-30T17:08:54.986077+00:00",
+ "hold_from": "2026-12-30T17:48:56.020559+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
