@@ -9,19 +9,19 @@
    "message": "This updates quick-xml.\n",
    "note": "ci-fast ended as failure",
    "reason": "",
-   "rules": "398a1fce254c2809e78fa8db8b9469a32aeb6c5063ef7baf839d4c406987d2de",
+   "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
    "sha": "c10adab30552c49b06ded86e86c4196b8c45088f"
   },
   "7798": {
    "cargo": true,
    "failed": {
-    "at": "2026-12-30T17:24:45.422190+00:00",
+    "at": "2026-12-30T18:31:10.631153+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates itertools.\n",
    "note": "ci-fast ended as failure",
    "reason": "",
-   "rules": "398a1fce254c2809e78fa8db8b9469a32aeb6c5063ef7baf839d4c406987d2de",
+   "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
    "sha": "6d2c4b66c2a3f14073371fb32064d0f552dfc562"
   },
   "7799": {
@@ -29,24 +29,24 @@
    "message": "This updates axum-server.\n",
    "note": "it could not be read: cannot verify the docs-quality job",
    "reason": "",
-   "rules": "398a1fce254c2809e78fa8db8b9469a32aeb6c5063ef7baf839d4c406987d2de",
+   "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
    "sha": "8b889fc6d9054654581f467916ce254c02322d0a"
   },
   "7800": {
    "cargo": false,
    "message": "",
-   "note": "held for geo, i_overlay (an earlier update changed GeoSPARQL answers)",
-   "reason": "held for geo, i_overlay (an earlier update changed GeoSPARQL answers)",
-   "rules": "398a1fce254c2809e78fa8db8b9469a32aeb6c5063ef7baf839d4c406987d2de",
+   "note": "held for geo (an earlier update changed GeoSPARQL answers)",
+   "reason": "held for geo (an earlier update changed GeoSPARQL answers)",
+   "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
    "sha": "86970c6b0d01c59a5a896cb276a0cb9f68f43e42"
   },
-  "7801": {
-   "cargo": false,
-   "message": "",
-   "note": "held for smallvec (it is on the hot path of queries)",
-   "reason": "held for smallvec (it is on the hot path of queries)",
-   "rules": "398a1fce254c2809e78fa8db8b9469a32aeb6c5063ef7baf839d4c406987d2de",
-   "sha": "27a42d1d9dd2502115344b8f1afe83772963dc1d"
+  "8062": {
+   "cargo": true,
+   "message": "This updates smallvec.\n",
+   "note": "waiting for ci-fast to finish",
+   "reason": "",
+   "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
+   "sha": "69b3e8914914cdda6511e012f55453fc503bcc1d"
   }
  },
  "left": {}
