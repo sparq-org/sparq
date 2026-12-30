@@ -143,6 +143,10 @@ fn epoch_bumps_only_for_touched_pods() {
     assert_eq!(g1.epochs().epoch(&b), 1);
     assert_eq!(g1.epochs().epoch(&c), 0, "untouched pod stays at 0");
     assert_eq!(g1.epochs().len(), 2);
+    assert!(!g1.epochs().is_empty());
+    let mut listed: Vec<_> = g1.epochs().iter().collect();
+    listed.sort();
+    assert_eq!(listed, [(&a, 1), (&b, 1)]);
 
     let g2 = ring.publish(MockSnapshot::new(2, &live), pods(&["pod:b"]));
     assert_eq!(

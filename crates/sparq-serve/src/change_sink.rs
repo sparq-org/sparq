@@ -791,7 +791,10 @@ impl<S: ChangeSink> BrokerRelay<S> {
         // Flush the prefix that WAS accepted, then commit the watermark. A flush failure means
         // nothing is confirmed, so the watermark does not move at all.
         if delivered > 0 {
-            self.sink.flush()?;
+            if let Err(e) = self.sink.flush() {
+                // After a failed delivery that error names the cause, this one a consequence.
+                return Err(deliver_err.unwrap_or(e));
+            }
             if last_ok != self.delivered_through {
                 if let Some(seq) = last_ok {
                     write_offset(&self.offset_path, seq)?;
@@ -1615,5 +1618,67 @@ mod tests {
         sink.flush().expect("flush");
         sink.flush().expect("nothing left to confirm");
         assert!(sink.stream().writes.ends_with(b"{}\r\nPING\r\n"));
+    }
+
+    /// The relay reports what broke the connection, stays where it was, and sends everything
+    /// again over the next connection.
+    #[test]
+    fn a_relay_goes_on_over_a_new_connection() {
+        let tmp = scratch("reconnect");
+        let _ = fs::remove_dir_all(&tmp);
+        let dir = seeded_log(&tmp, ChangeLogConfig::default());
+        let config = SinkConfig::new("sparq.changes");
+        let mut relay = BrokerRelay::open(&dir, "c", flaky_sink(&[]), config).expect("open");
+        let shown = format!("{relay:?}");
+        assert!(shown.starts_with("BrokerRelay { dir: "), "{shown}");
+        assert!(shown.ends_with("delivered_through: None, .. }"), "{shown}");
+        assert!(shown.contains("consumer: \"c\", config: SinkConfig { "), "{shown}");
+        // Room for the first message, but not for the second one.
+        relay.sink_mut().io.get_mut().room = 400;
+        let err = relay.pump().expect_err("no room");
+        assert!(matches!(&err, SinkError::Io(e) if e.kind() == io::ErrorKind::TimedOut), "{err}");
+        assert_eq!(relay.delivered_through_seq(), None);
+
+        *relay.sink_mut() = flaky_sink(&[Some("PONG\r\n")]);
+        let report = relay.pump().expect("pump");
+        assert_eq!((report.delivered, report.delivered_through_seq), (3, Some(2)));
+        let sent = String::from_utf8(relay.into_sink().stream().writes.clone()).expect("text");
+        assert_eq!(sent.matches("PUB sparq.changes ").count(), 3);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recording_sink_counts_and_hands_over() {
+        let mut sink = RecordingSink::new();
+        assert_eq!((sink.messages().len(), sink.flush_count()), (0, 0));
+        sink.deliver(&message("a")).expect("deliver");
+        sink.flush().expect("flush");
+        sink.flush().expect("flush");
+        assert_eq!((sink.messages(), sink.flush_count()), (&[message("a")][..], 2));
+        assert_eq!(sink.take(), [message("a")]);
+        assert_eq!((sink.messages().len(), sink.flush_count()), (0, 2));
+    }
+
+    /// Only a file that is not there means "nothing delivered yet".
+    #[test]
+    fn read_offset_reports_a_file_that_cannot_be_read() {
+        let tmp = scratch("offset-read");
+        fs::create_dir_all(&tmp).expect("create");
+        assert_eq!(read_offset(&tmp.join("missing")).expect("no file"), None);
+        assert!(matches!(read_offset(&tmp), Err(SinkError::Io(_))), "a directory");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A name is a part of a file name: 1 to 64 of the allowed characters.
+    #[test]
+    fn consumer_names_are_checked_exactly() {
+        let long = "x".repeat(64);
+        for name in ["a", "A-b_c.9", long.as_str()] {
+            validate_consumer_name(name).expect(name);
+        }
+        for name in ["", "a/b", "a b", "\u{e9}", &format!("{long}x")] {
+            let err = validate_consumer_name(name).expect_err(name);
+            assert!(matches!(err, SinkError::Config(_)), "{err}");
+        }
     }
 }
