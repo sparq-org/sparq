@@ -141,6 +141,11 @@ impl<T: AsyncTransport> Connection<T> {
         }
     }
 
+    /// The transport that this connection was opened with.
+    pub fn transport(&self) -> &T {
+        &self.link
+    }
+
     /// [`Self::wait`] without blocking. The future may be dropped to do something else.
     pub async fn wait_async(&mut self) -> Result<bool, Error> {
         if !self.news {

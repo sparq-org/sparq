@@ -101,6 +101,7 @@ the application. These labels are the implementation status of this document.
   table.header[Class][Must satisfy],
   [#dfn[CS client]], [`CORE`, `CS`, `SEC`, `PRIV` and `STMT` requirements],
   [#dfn[BR client]], [everything a CS client satisfies, `BR` and `ED` requirements, and Annex A],
+  [#dfn[BR client on a pod]], [everything a BR client satisfies, and `POD` requirements],
   [#dfn[Relay]], [`RL` requirements],
 )
 
@@ -521,8 +522,9 @@ digest, announce a commit on a topic, and subscribe to a topic from a cursor. It
     whether to delete the old ciphertext],
 )
 
-This draft does not fix the encoding of these records or a binding to Solid storage. A relay may
-answer anyone who knows a topic, so a topic identifier is shared only with members.
+This draft does not fix the encoding of these records. A relay may answer anyone who knows a topic, so a
+topic identifier is shared only with members. @sec-pod describes how a Solid pod can take the place of a
+relay.
 
 #req("RL-1", broker)[
   A relay #must store and return the exact octets of each block, #must treat a repeated store of the
@@ -550,6 +552,70 @@ answer anyone who knows a topic, so a topic identifier is shared only with membe
   A relay #mustnot offer a message that asks for a read secret, a private key or a query. It
   #mustnot claim that its answer to a synchronisation request is complete.
 ]
+
+== A Solid pod in the place of a relay <sec-pod>
+
+A pod stores files, lists them, and tells who may do so. It does not know topics, blocks or signatures.
+So the clients do the work of a relay themselves, and the pod needs no change: it can be any server that
+implements the Solid Protocol #cite("SOLID-PROTOCOL"). This section fixes which files there are, but not
+the encoding of what is in them.
+
+An #dfn[upload] is one file with any number of blocks, at most one announcement, or both.
+
+#req("POD-1", client)[
+  #strong[Files.] Each topic #must have a container of its own, whose name is the topic identifier in
+  hexadecimal. In it are
+
+  - `topic`, the admission record with which the administrator opened the topic;
+  - the container `log/` with the uploads; and
+  - `retired`, once the topic is retired, with the identifiers of the topic and of the transition commit.
+
+  A client #mustnot put a repository or branch identifier, or anything else that is inside a ciphertext,
+  into the name of a file or into a file in clear.
+]
+
+#req("POD-2", "proposal")[
+  #strong[Access.] The administrator #must give access to the container of a topic to members of its epoch
+  only. All of them may read everything in it. Publishers may also add files to `log/`, but #mustnot be
+  able to change or delete one. Only the administrator may write anything else. The administrator
+  #should keep others from listing the container that holds the containers of the topics, where they would
+  see the topics of later epochs.
+]
+
+The rules of the pod replace the check of `RL-2`, which keeps strangers from filling the store. They are an
+additional barrier and not a proof: the pod can ignore them, and a publisher can add any file.
+
+#req("POD-3", client)[
+  #strong[Reading.] A client #must read every upload that the pod lists, whatever its name, its date or its
+  place in the list. It #must skip a file that is no upload, and an announcement whose signature fails or that
+  is for another topic or epoch. It #mustnot take the place of a file as a sign that a publisher wrote it:
+  `BR-5` applies to every commit. Since nobody rejects a second block under an existing identifier
+  (`RL-1`), a client #must be able to get each of them, and #must identify a commit by its digest.
+]
+
+#req("POD-4", client)[
+  #strong[Adding.] A client #must add an upload as a new file, and #mustnot change or delete one, except as in
+  `POD-5`. If it does not learn whether the pod took an upload, it #should look for it before it sends it
+  again. If files are missing that it has seen before, it #must publish again as if they had never been
+  there.
+]
+
+#req("POD-5", client)[
+  #strong[End of a topic.] To retire a topic, the administrator writes `retired`, which #mustnot name the
+  new topic. A client #must look for this file whenever it synchronises, and #mustnot add uploads to a topic
+  that has it (`BR-9`). The pod does not do what `RL-3` asks of a relay, so the administrator #should also
+  withdraw the right to add files. Old ciphertext that is scheduled for deletion under `history-rekeyed`
+  stays until the administrator deletes the uploads.
+]
+
+#req("POD-6", client)[
+  #strong[News.] A client #may use the notifications of the pod to learn when to synchronise. It
+  #mustnot rely on hearing of every change, and #must look at the list again after it has begun to
+  listen. It #must send the login of its user only to the server on which the topics are.
+]
+
+The members of an epoch see each other's uploads, with their times, sizes and signatures of publishers. Under
+a relay they learn the same from the announcements and the blocks.
 
 = Encrypted SPARQL-CRDT deltas <sec-delta>
 
@@ -778,6 +844,12 @@ devices, and on authentic owner, administrator and recipient keys.
      connected devices; time and order of commits, and the number of objects, blocks and size classes of
      each; blocks fetched; publisher and administrator public keys; that two topics are consecutive epochs
      of one branch, and whether old ciphertext is to be deleted],
+  [Solid pod in the place of a relay (@sec-pod), its owner, and whoever runs the server],
+    [As above, with the WebID of everyone who has access, and the access rules],
+    [What a relay sees, and also: the WebID of every member, with the publisher key and all requests that
+     belong to it; the access rules, and so who may read and who may publish, whether or not they ever do;
+     which member reads which upload, and when; who listens for changes. The names of topics are in the
+     addresses of all requests, and so in the logs of the server],
   [Observer of the network, with TLS],
     [Endpoints, times and traffic volume], [As CS],
   [Authorised reader],
@@ -804,7 +876,7 @@ devices, and on authentic owner, administrator and recipient keys.
 == What a storage host or relay can still do
 
 Encryption and signatures do not make a server honest. A host or relay can delete or withhold data
-and can serve an old state. A client detects an older state than one it has already accepted
+and can serve an old state. All that is said here about a relay also holds for a pod in its place. A client detects an older state than one it has already accepted
 (`CS-KEY-4`, `CS-MAN-2`). A new client has nothing to compare with. A server can also show different
 clients different valid histories, which one client alone cannot detect.
 

@@ -25,6 +25,8 @@ sparq-engine = { path = "../sparq-engine" }
 oxrdf.workspace = true
 # Replica identifiers are random; the same version as in `sparq-e2ee-ng`.
 rand_core = { version = "0.6", features = ["getrandom"] }
+# The answer of a pod to a subscription.
+serde_json = "1"
 
 # The exclusive lock on a store directory; `FileStore` does not exist on wasm.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
@@ -33,6 +35,18 @@ fs4.workspace = true
 [dev-dependencies]
 sparq-e2ee-ng-broker = { path = "../sparq-e2ee-ng-broker" }
 tempfile = "3"
+# A real pod server, a user's login and a client for `tests/pod_server.rs`. Only tests
+# use them: the application brings its own HTTP.
+sparq-lws-core = { path = "../sparq-lws-core", default-features = false }
+solid-oidc-verifier = { git = "https://github.com/jeswr/solid-oidc-verifier", rev = "89c896249a726398b78302fd2f65eef0a82af681" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+p256 = { version = "0.14", features = ["ecdsa", "std"] }
+reqwest = { version = "0.12", default-features = false }
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "net", "rt", "time"] }
+tokio-tungstenite = "0.29"
 
 # The random numbers and the clock of a browser. There is no other source on
 # wasm32-unknown-unknown, but which one to use is up to whoever builds the bundle.
