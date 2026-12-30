@@ -1,0 +1,421 @@
+{
+  "id": "replay/snapshot-records",
+  "requirements": ["BR-7", "ED-10", "CORE-1"],
+  "why": "Each transition commit is valid and names a snapshot of a1. One replica for each tries to start there. If the snapshot record breaks a rule of Annex A or has no dataset, there is nothing to start from, and the replica waits. A replica that has a1 does not need the snapshot, so the same commit counts there, whatever the snapshot is.",
+  "epochs": {
+    "e0": {"epoch": 0, "publishers": ["alice", "bob"]},
+    "e1": {"epoch": 1, "publishers": ["alice"]}
+  },
+  "replicas": {
+    "another version": {"access": ["e1"], "startsAt": "another version"},
+    "another repository": {"access": ["e1"], "startsAt": "another repository"},
+    "another branch": {"access": ["e1"], "startsAt": "another branch"},
+    "another epoch": {"access": ["e1"], "startsAt": "another epoch"},
+    "a part of a parent": {"access": ["e1"], "startsAt": "a part of a parent"},
+    "parents in another order": {"access": ["e1"], "startsAt": "parents in another order"},
+    "a parent twice": {"access": ["e1"], "startsAt": "a parent twice"},
+    "covered commits": {"access": ["e1"], "startsAt": "covered commits"},
+    "a part of a covered commit": {"access": ["e1"], "startsAt": "a part of a covered commit"},
+    "no dataset": {"access": ["e1"], "startsAt": "no dataset"},
+    "a dataset that is none": {"access": ["e1"], "startsAt": "a dataset that is none"},
+    "a closed epoch that never was": {
+      "access": ["e1"],
+      "startsAt": "a closed epoch that never was"
+    },
+    "a part of a closed epoch": {"access": ["e1"], "startsAt": "a part of a closed epoch"},
+    "no closed epochs": {"access": ["e1"], "startsAt": "no closed epochs"},
+    "an integer in 2 octets": {"access": ["e1"], "startsAt": "an integer in 2 octets"},
+    "an integer in 3 octets": {"access": ["e1"], "startsAt": "an integer in 3 octets"},
+    "an integer in 5 octets": {"access": ["e1"], "startsAt": "an integer in 5 octets"},
+    "an integer in 9 octets": {"access": ["e1"], "startsAt": "an integer in 9 octets"},
+    "keys out of order": {"access": ["e1"], "startsAt": "keys out of order"},
+    "a key twice": {"access": ["e1"], "startsAt": "a key twice"},
+    "an unknown key": {"access": ["e1"], "startsAt": "an unknown key"},
+    "an indefinite length": {"access": ["e1"], "startsAt": "an indefinite length"},
+    "a trailing octet": {"access": ["e1"], "startsAt": "a trailing octet"},
+    "the last octet is missing": {"access": ["e1"], "startsAt": "the last octet is missing"},
+    "ignored: a text as a key": {"access": ["e1"], "startsAt": "ignored: a text as a key"},
+    "as it should be": {"access": ["e1"], "startsAt": "as it should be"},
+    "ignored: a nested value": {"access": ["e1"], "startsAt": "ignored: a nested value"}
+  },
+  "commits": {
+    "a1": {
+      "by": "alice",
+      "in": "e0",
+      "parents": [],
+      "clock": 1,
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "1",
+          "basis": {"clock": {}, "cloud": []},
+          "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+          "removes": []
+        }
+      ]
+    },
+    "b1": {
+      "by": "bob",
+      "in": "e0",
+      "parents": [],
+      "clock": 1,
+      "deltas": [
+        {
+          "origin": "Yg",
+          "sequence": "1",
+          "basis": {"clock": {}, "cloud": []},
+          "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["Yg", "1"]}],
+          "removes": []
+        }
+      ]
+    },
+    "another version": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"fields": {"1": 1}}
+    },
+    "another repository": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"fields": {"2": {"octets": 32}}}
+    },
+    "another branch": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"fields": {"3": {"octets": 32}}}
+    },
+    "another epoch": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"fields": {"4": 2}}
+    },
+    "a part of a parent": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"fields": {"5": {"octets": 31}}}
+    },
+    "parents in another order": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {
+        "fields": {"5": {"contentDigestsOf": ["a1", "b1"], "order": "descending"}}
+      }
+    },
+    "a parent twice": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1", "b1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {
+        "fields": {"5": {"contentDigestsOf": ["a1", "b1"], "order": "the first one twice"}}
+      }
+    },
+    "covered commits": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"fields": {"6": {"octets": 72}}}
+    },
+    "a part of a covered commit": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"fields": {"6": {"octets": 71}}}
+    },
+    "no dataset": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"fields": {"7": null}}
+    },
+    "a dataset that is none": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"fields": {"7": {"octets": 100}}}
+    },
+    "a closed epoch that never was": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"fields": {"8": {"octets": 72}}}
+    },
+    "a part of a closed epoch": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"fields": {"8": {"octets": 71}}}
+    },
+    "no closed epochs": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"fields": {"8": null}}
+    },
+    "an integer in 2 octets": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"encoding": "an integer in 2 octets"}
+    },
+    "an integer in 3 octets": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"encoding": "an integer in 3 octets"}
+    },
+    "an integer in 5 octets": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"encoding": "an integer in 5 octets"}
+    },
+    "an integer in 9 octets": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"encoding": "an integer in 9 octets"}
+    },
+    "keys out of order": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"encoding": "keys out of order"}
+    },
+    "a key twice": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"encoding": "a key twice"}
+    },
+    "an unknown key": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"encoding": "an unknown key"}
+    },
+    "an indefinite length": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"encoding": "an indefinite length"}
+    },
+    "a trailing octet": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"encoding": "a trailing octet"}
+    },
+    "the last octet is missing": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"encoding": "the last octet is missing"}
+    },
+    "ignored: a text as a key": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"ignored": "a text as a key"}
+    },
+    "as it should be": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"]
+    },
+    "ignored: a nested value": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "snapshotOf": ["a1"],
+      "snapshotRecord": {"ignored": "a nested value"}
+    }
+  },
+  "steps": [
+    {"receive": {"at": "another version", "commits": ["another version"]}},
+    {"receive": {"at": "another repository", "commits": ["another repository"]}},
+    {"receive": {"at": "another branch", "commits": ["another branch"]}},
+    {"receive": {"at": "another epoch", "commits": ["another epoch"]}},
+    {"receive": {"at": "a part of a parent", "commits": ["a part of a parent"]}},
+    {"receive": {"at": "parents in another order", "commits": ["parents in another order"]}},
+    {"receive": {"at": "a parent twice", "commits": ["a parent twice"]}},
+    {"receive": {"at": "covered commits", "commits": ["covered commits"]}},
+    {"receive": {"at": "a part of a covered commit", "commits": ["a part of a covered commit"]}},
+    {"receive": {"at": "no dataset", "commits": ["no dataset"]}},
+    {"receive": {"at": "a dataset that is none", "commits": ["a dataset that is none"]}},
+    {
+      "receive": {
+        "at": "a closed epoch that never was",
+        "commits": ["a closed epoch that never was"]
+      }
+    },
+    {"receive": {"at": "a part of a closed epoch", "commits": ["a part of a closed epoch"]}},
+    {"receive": {"at": "no closed epochs", "commits": ["no closed epochs"]}},
+    {"receive": {"at": "an integer in 2 octets", "commits": ["an integer in 2 octets"]}},
+    {"receive": {"at": "an integer in 3 octets", "commits": ["an integer in 3 octets"]}},
+    {"receive": {"at": "an integer in 5 octets", "commits": ["an integer in 5 octets"]}},
+    {"receive": {"at": "an integer in 9 octets", "commits": ["an integer in 9 octets"]}},
+    {"receive": {"at": "keys out of order", "commits": ["keys out of order"]}},
+    {"receive": {"at": "a key twice", "commits": ["a key twice"]}},
+    {"receive": {"at": "an unknown key", "commits": ["an unknown key"]}},
+    {"receive": {"at": "an indefinite length", "commits": ["an indefinite length"]}},
+    {"receive": {"at": "a trailing octet", "commits": ["a trailing octet"]}},
+    {"receive": {"at": "the last octet is missing", "commits": ["the last octet is missing"]}},
+    {"receive": {"at": "ignored: a text as a key", "commits": ["ignored: a text as a key"]}},
+    {"receive": {"at": "as it should be", "commits": ["as it should be"]}},
+    {"receive": {"at": "ignored: a nested value", "commits": ["ignored: a nested value"]}},
+    {"state": {"at": ["another version"], "waiting": ["another version"]}},
+    {"state": {"at": ["another repository"], "waiting": ["another repository"]}},
+    {"state": {"at": ["another branch"], "waiting": ["another branch"]}},
+    {"state": {"at": ["another epoch"], "waiting": ["another epoch"]}},
+    {"state": {"at": ["a part of a parent"], "waiting": ["a part of a parent"]}},
+    {"state": {"at": ["parents in another order"], "waiting": ["parents in another order"]}},
+    {"state": {"at": ["a parent twice"], "waiting": ["a parent twice"]}},
+    {"state": {"at": ["covered commits"], "waiting": ["covered commits"]}},
+    {"state": {"at": ["a part of a covered commit"], "waiting": ["a part of a covered commit"]}},
+    {"state": {"at": ["no dataset"], "waiting": ["no dataset"]}},
+    {"state": {"at": ["a dataset that is none"], "waiting": ["a dataset that is none"]}},
+    {
+      "state": {
+        "at": ["a closed epoch that never was"],
+        "waiting": ["a closed epoch that never was"]
+      }
+    },
+    {"state": {"at": ["a part of a closed epoch"], "waiting": ["a part of a closed epoch"]}},
+    {"state": {"at": ["no closed epochs"], "waiting": ["no closed epochs"]}},
+    {"state": {"at": ["an integer in 2 octets"], "waiting": ["an integer in 2 octets"]}},
+    {"state": {"at": ["an integer in 3 octets"], "waiting": ["an integer in 3 octets"]}},
+    {"state": {"at": ["an integer in 5 octets"], "waiting": ["an integer in 5 octets"]}},
+    {"state": {"at": ["an integer in 9 octets"], "waiting": ["an integer in 9 octets"]}},
+    {"state": {"at": ["keys out of order"], "waiting": ["keys out of order"]}},
+    {"state": {"at": ["a key twice"], "waiting": ["a key twice"]}},
+    {"state": {"at": ["an unknown key"], "waiting": ["an unknown key"]}},
+    {"state": {"at": ["an indefinite length"], "waiting": ["an indefinite length"]}},
+    {"state": {"at": ["a trailing octet"], "waiting": ["a trailing octet"]}},
+    {"state": {"at": ["the last octet is missing"], "waiting": ["the last octet is missing"]}},
+    {"state": {"at": ["ignored: a text as a key"], "waiting": ["ignored: a text as a key"]}},
+    {
+      "state": {
+        "at": ["as it should be"],
+        "counts": ["as it should be"],
+        "epoch": 1,
+        "frontier": ["as it should be"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]}
+      }
+    },
+    {
+      "state": {
+        "at": ["ignored: a nested value"],
+        "counts": ["ignored: a nested value"],
+        "epoch": 1,
+        "frontier": ["ignored: a nested value"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]}
+      }
+    },
+    {
+      "everyOrder": {
+        "access": ["e0", "e1"],
+        "of": ["a1", "another version"],
+        "counts": ["a1", "another version"],
+        "epoch": 1,
+        "frontier": ["another version"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]}
+      }
+    },
+    {
+      "everyOrder": {
+        "access": ["e0", "e1"],
+        "of": ["a1", "a dataset that is none"],
+        "counts": ["a1", "a dataset that is none"],
+        "epoch": 1,
+        "frontier": ["a dataset that is none"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]}
+      }
+    }
+  ]
+}

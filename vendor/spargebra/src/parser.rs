@@ -262,7 +262,7 @@ enum SparqlSyntaxErrorKind {
 }
 
 #[cfg(feature = "standard-unicode-escaping")]
-fn unescape_unicode_codepoints(input: &str) -> Cow<'_, str> {
+pub(super) fn unescape_unicode_codepoints(input: &str) -> Cow<'_, str> {
     if needs_unescape_unicode_codepoints(input) {
         UnescapeUnicodeCharIterator { rest: input }.collect()
     } else {
@@ -442,6 +442,8 @@ fn path_length(path: &PropertyPathExpression) -> usize {
 
 /// Levels of `path`, counting each operator and step as one.
 fn path_depth(path: &PropertyPathExpression) -> usize {
+    #[cfg(test)]
+    print_visit();
     1 + match path {
         PropertyPathExpression::NamedNode(_) | PropertyPathExpression::NegatedPropertySet(_) => 0,
         PropertyPathExpression::Reverse(p)
@@ -456,6 +458,16 @@ fn path_depth(path: &PropertyPathExpression) -> usize {
 
 /// Levels of `expression`, through the patterns of any `EXISTS` in it.
 fn expression_depth(expression: &Expression) -> usize {
+    expression_depth_with_groups(expression, &|_, _| {})
+}
+
+fn expression_depth_with_groups(
+    expression: &Expression,
+    group: &impl Fn(&GraphPattern, usize),
+) -> usize {
+    let expression_depth = |expr: &Expression| expression_depth_with_groups(expr, group);
+    #[cfg(test)]
+    print_visit();
     let deepest = |all: &[Expression]| all.iter().map(expression_depth).max().unwrap_or(0);
     1 + match expression {
         Expression::NamedNode(_)
@@ -482,12 +494,24 @@ fn expression_depth(expression: &Expression) -> usize {
         Expression::If(a, b, c) => {
             expression_depth(a).max(expression_depth(b)).max(expression_depth(c))
         }
-        Expression::Exists(pattern) => pattern_depth(pattern),
+        Expression::Exists(pattern) => pattern_depth_with_groups(pattern, group),
     }
 }
 
 /// Levels of `pattern`, through the expressions and paths in it.
 fn pattern_depth(pattern: &GraphPattern) -> usize {
+    pattern_depth_with_groups(pattern, &|_, _| {})
+}
+
+/// The printer also needs the depths below standalone Group nodes.
+pub(super) fn pattern_depth_with_groups(
+    pattern: &GraphPattern,
+    group: &impl Fn(&GraphPattern, usize),
+) -> usize {
+    let pattern_depth = |p: &GraphPattern| pattern_depth_with_groups(p, group);
+    let expression_depth = |expr: &Expression| expression_depth_with_groups(expr, group);
+    #[cfg(test)]
+    print_visit();
     1 + match pattern {
         GraphPattern::Bgp { .. } | GraphPattern::Values { .. } => 0,
         GraphPattern::Path { path, .. } => path_depth(path),
@@ -509,13 +533,17 @@ fn pattern_depth(pattern: &GraphPattern) -> usize {
                 OrderExpression::Asc(e) | OrderExpression::Desc(e) => expression_depth(e),
             })
             .fold(pattern_depth(inner), usize::max),
-        GraphPattern::Group { inner, aggregates, .. } => aggregates
-            .iter()
-            .map(|(_, aggregate)| match aggregate {
-                AggregateExpression::CountSolutions { .. } => 0,
-                AggregateExpression::FunctionCall { expr, .. } => expression_depth(expr),
-            })
-            .fold(pattern_depth(inner), usize::max),
+        GraphPattern::Group { inner, aggregates, .. } => {
+            let depth = pattern_depth(inner);
+            group(inner, depth);
+            aggregates
+                .iter()
+                .map(|(_, aggregate)| match aggregate {
+                    AggregateExpression::CountSolutions { .. } => 0,
+                    AggregateExpression::FunctionCall { expr, .. } => expression_depth(expr),
+                })
+                .fold(depth, usize::max)
+        }
         GraphPattern::Graph { inner, .. }
         | GraphPattern::Project { inner, .. }
         | GraphPattern::Distinct { inner }
@@ -972,10 +1000,7 @@ fn build_select(
     let mut pv = Vec::new();
     let with_project = match select.variables {
         SelectionVariables::Explicit(sel_items) => {
-            let mut visible = HashSet::new();
-            p.on_in_scope_variable(|v| {
-                visible.insert(v.clone());
-            });
+            let mut visible = projection_scope(&p);
             for sel_item in sel_items {
                 let v = match sel_item {
                     SelectionMember::Variable(v) => {
@@ -1076,7 +1101,17 @@ fn has_duplicates(variables: &[Variable]) -> bool {
     !sorted.is_sorted_by(|a, b| a < b)
 }
 
-fn are_variables_bound(expression: &Expression, variables: &HashSet<Variable>) -> bool {
+pub(super) fn projection_scope(pattern: &GraphPattern) -> HashSet<Variable> {
+    let mut visible = HashSet::new();
+    pattern.on_in_scope_variable(|v| {
+        visible.insert(v.clone());
+    });
+    visible
+}
+
+pub(super) fn are_variables_bound(expression: &Expression, variables: &HashSet<Variable>) -> bool {
+    #[cfg(test)]
+    print_visit();
     match expression {
         Expression::NamedNode(_)
         | Expression::Literal(_)
@@ -1335,7 +1370,7 @@ enum Either<L, R> {
 // query. Several recursion axes can stack additively (e.g. groups containing
 // filters containing bracketed expressions), so the single shared counter below
 // bounds *total* nesting, which is the quantity that actually consumes stack.
-const MAX_RECURSION_DEPTH: usize = 128;
+pub(super) const MAX_RECURSION_DEPTH: usize = 128;
 
 /// The most levels a parsed pattern, expression or path may have (SPARQ-PATCHES.md §17).
 ///
@@ -1348,7 +1383,7 @@ const MAX_TREE_DEPTH: usize = 512;
 const MAX_TREE_DEPTH: usize = 256;
 /// The longest chain of an associative operator (`||`, `&&`, `UNION`, `|`, a join) that is built
 /// to the left. A longer one is built as a balanced tree, so its length is not limited.
-const LONGEST_LEFT_CHAIN: usize = 64;
+pub(super) const LONGEST_LEFT_CHAIN: usize = 64;
 /// The same for joins, by the depth of the chain. It leaves levels for the operators around it.
 const LONGEST_LEFT_JOIN: usize = MAX_TREE_DEPTH / 2;
 
