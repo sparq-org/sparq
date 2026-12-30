@@ -135,7 +135,8 @@ These apply to every agent (and every sub-agent) changing this repo. The role pr
    lacks evidence, say so. Don't fabricate work, tests or numbers, and don't open a no-op PR.
    Capture follow-up work as beads (or list it for whoever owns the bead graph).
 5. **Commit attribution.** Credit the model that wrote a change with a `Co-Authored-By:` git
-   trailer. Do not stamp model names or tags into source, comments or docs.
+   trailer. Do not stamp model names or tags into source, comments or docs
+   (`scripts/model_tags.py --check`; `--fix PATH` takes them out).
 6. **Agent-authored issues/PRs/comments say so** in their first line (the maintainer runs more
    than one agent under one account).
 7. **A permission denial is final.** If the harness or a hook denies a tool call, do not retry
