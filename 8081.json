@@ -1,0 +1,14 @@
+{
+ "pr": 8081,
+ "sha": "dba6ad925027a4396b3397376038350244afa6e5",
+ "title": "test(zk): compare noir_XPath with the engine inside a circuit",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGUgFCYPSuFPKjt5TC4qePxg",
+ "joined": "2026-12-30T23:26:30.113056+00:00",
+ "hold_from": "2026-12-30T23:26:30.113056+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
