@@ -1,0 +1,14 @@
+{
+ "pr": 8049,
+ "sha": "8d8e2b0a4b03e67e17437a4695b7403aed8c6082",
+ "title": "perf(wasm): leave the literal search of regex out of browser packages",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
+ "joined": "2026-12-30T13:15:27.193299+00:00",
+ "hold_from": "2026-12-30T13:15:27.193299+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
