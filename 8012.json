@@ -1,0 +1,14 @@
+{
+ "pr": 8012,
+ "sha": "d2cf672efee0273e264681870c1d9b99457e0177",
+ "title": "feat(e2ee-sync): use a Solid pod in the place of the broker",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGWKrJjpdwEfL8jZHyRJ3CRG",
+ "joined": "2026-12-30T01:58:25.011096+00:00",
+ "hold_from": "2026-12-30T01:58:25.011096+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
