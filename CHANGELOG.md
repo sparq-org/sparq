@@ -227,6 +227,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Turtle and TriG:** the loaders read valid RDF 1.2 that they refused: an anonymous blank
+  node as a reifier (`~ []`) and long strings as the object of a triple term or a reified
+  triple. A second annotation block after one reifier gets a blank node of its own, as the
+  specification says; before, it was attached to the reifier of the first block. Blank node
+  labels may contain several dots in a row, and an escaped name may end the document (#4722).
+
 - **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
   keys. Before, a limit was checked only after the whole group had been expanded, so a
   short query over one very common value could use far more memory than its limit allows.

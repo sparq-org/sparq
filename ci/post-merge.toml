@@ -92,6 +92,7 @@ paths = [
   "crates/sparq-vc/**",
   "crates/sparq-zkrdf/**",
   "vendor/i_overlay/**",
+  "vendor/oxttl/**",
   "vendor/smallstr-shim/**",
   "vendor/spargebra/**",
   "vendor/spargebra-shim/**",

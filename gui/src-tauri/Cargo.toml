@@ -35,6 +35,10 @@ publish = false
 # Cargo.toml `exclude` as belt-and-suspenders.
 [workspace]
 
+# As in the root workspace, whose patch table does not reach this one.
+[patch.crates-io]
+oxttl = { path = "../../vendor/oxttl" }
+
 [lib]
 # The mobile-ready Tauri 2 shape: a `_lib` cdylib/staticlib plus the rlib for the binary.
 # Even though mobile is a later spike-gated track, scaffolding the lib/bin split now keeps

@@ -30,6 +30,7 @@ cargo-fuzz = true
 # As in the root workspace, whose patch table does not reach this one.
 [patch.crates-io]
 i_overlay = { path = "../vendor/i_overlay" }
+oxttl = { path = "../vendor/oxttl" }
 
 [dependencies]
 # libFuzzer bindings: provides the `fuzz_target!` macro and the libFuzzer main.
