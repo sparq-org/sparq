@@ -1459,15 +1459,25 @@ pub(super) fn join_bindings_to(
         return hash_join_to(&left, &right, true, sink);
     }
     let mut rows = Vec::new();
-    for lrow in &left.rows {
-        // Coarse budget check once per left row.
-        if budget::exhausted(rows.len()) {
-            break;
-        }
-        for rrow in &right.rows {
-            if compatible(lrow, rrow, &shared) {
-                rows.push(merge_rows(lrow, rrow, &shared, &right_only));
+    // Look up the rows of the smaller side.
+    let swap = left.rows.len() < right.rows.len();
+    let (own, other) = if swap { (&left, &right) } else { (&right, &left) };
+    let pairs = shared.iter().map(|&(lc, rc)| if swap { (lc, rc) } else { (rc, lc) });
+    let mut keys = partial_keys::PartialKeys::new(&own.rows, pairs.collect());
+    let mut found = Vec::new();
+    let mut work = usize::MAX;
+    for row in &other.rows {
+        if work >= 4096 {
+            work = 0;
+            if budget::exhausted(rows.len()) {
+                break;
             }
+        }
+        let listed = keys.find(row, &mut found);
+        work += if listed { 1 + found.len() } else { own.rows.len() };
+        for i in keys.matches(row, listed.then_some(&found)) {
+            let (lrow, rrow) = if swap { (&own.rows[i], row) } else { (row, &own.rows[i]) };
+            rows.push(merge_rows(lrow, rrow, &shared, &right_only));
         }
     }
     Bindings::unsorted(out_vars, rows)

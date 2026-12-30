@@ -901,22 +901,16 @@ pub(super) fn minus_bindings(mut left: Bindings, right: Bindings) -> Bindings {
     }
 
     // General path: per-row compatibility with a bound-domain-overlap check.
-    let keep = |lrow: &Row| -> bool {
-        !right.rows.iter().any(|rrow| {
-            let mut overlap = false;
-            for &(lc, rc) in &shared {
-                let (a, b) = (lrow[lc], rrow[rc]);
-                if a != NO_ID && b != NO_ID {
-                    if a != b {
-                        return false; // incompatible
-                    }
-                    overlap = true;
-                }
-            }
-            overlap
-        })
-    };
-    left.retain_rows(keep);
+    let pairs = shared.iter().map(|&(lc, rc)| (rc, lc)).collect();
+    let mut keys = partial_keys::PartialKeys::new(&right.rows, pairs);
+    let (mut seen, mut stopped) = (0usize, false);
+    left.retain_rows(|row| {
+        if seen % 64 == 0 {
+            stopped = stopped || budget::exhausted(0);
+        }
+        seen += 1;
+        stopped || !keys.excludes(row)
+    });
     left
 }
 

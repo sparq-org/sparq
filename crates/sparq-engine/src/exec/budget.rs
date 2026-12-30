@@ -1044,7 +1044,6 @@ pub(in crate::exec) fn charge_intermediate(rows: usize, width_in_ids: usize) {
 }
 
 /// Check a proposed lookup table before a probe commits to using it.
-#[cfg(any(test, feature = "value-join", not(target_arch = "wasm32")))]
 #[inline]
 pub(super) fn scratch_fits(bytes: usize) -> bool {
     let limits = ACTIVE.with(Cell::get);
