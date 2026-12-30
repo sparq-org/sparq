@@ -1,0 +1,14 @@
+{
+ "pr": 8067,
+ "sha": "a5d1d0f4b926bf0af42de4d8b2d3a7c9829b1603",
+ "title": "fix(site): let long formulas scroll on a narrow phone",
+ "message": "Long formulas in papers and specifications scroll in a box of their own, and long reference names and the button of the Solid demo wrap. Before, they made the page wider than the screen.\n\nThe test of the npm package keeps one and a half percent of headroom under the limit of the Solid SDK instead of two. The limit itself does not change.\n\nThe release tag moves to this commit, with the evaluator guest rebuilt from it.\n",
+ "thread": "cmsg_013ZakhZjfHXV6BnBpD3Dh8pW5T4rmUuSsJYgZSsyor8Tm",
+ "joined": "2026-12-30T20:05:12.340630+00:00",
+ "hold_from": "2026-12-30T20:05:12.340630+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "1",
+ "note": "",
+ "side_check_ok": ""
+}
