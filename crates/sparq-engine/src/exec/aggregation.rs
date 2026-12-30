@@ -332,13 +332,13 @@ pub(super) fn eval_aggregate(graph: &Graph, local: &LocalVocab, b: &Bindings, me
             if let AggregateFunction::Custom(iri) = name {
                 return eval_custom_aggregate(graph, local, b, members, expr, *distinct, iri.as_str());
             }
-            // Collect the per-member values of `expr`. An UNBOUND member (a variable
-            // with no binding in that row, e.g. an OPTIONAL one) is SKIPPED for every aggregate,
-            // matching SPARQL "aggregate over the bound values": SUM/AVG over an OPTIONAL column
-            // must still sum the rows that do have a value, not collapse to unbound. Only a
-            // genuine expression ERROR (`Value::Error`, e.g. a type error inside `expr`) is fatal
-            // for SUM/AVG/GROUP_CONCAT. A BOUND but non-numeric member is pushed into `vals` and turns SUM/AVG
-            // into a type error downstream (`as_numeric` -> None), per agg-err-01.
+            // Collect the per-member values of `expr`. A member without a value is an error,
+            // also when a variable is only unbound there (SPARQL 18.5.1, ListEval). SUM, AVG
+            // and GROUP_CONCAT use every member, so one error leaves them without a value.
+            // COUNT removes errors. MIN, MAX and SAMPLE choose among the members that have a
+            // value: errata-query-6, -16 and -23 leave the effect of an error on them open. A
+            // BOUND but non-numeric member is pushed into `vals` and turns SUM/AVG into a type
+            // error downstream (`as_numeric` -> None), per agg-err-01.
             let mut vals: Vec<Value> = Vec::with_capacity(members.len());
             let mut errored = false;
             // (sq-v411r, §B2) Only build the multiplicity table when the argument
@@ -353,8 +353,7 @@ pub(super) fn eval_aggregate(graph: &Graph, local: &LocalVocab, b: &Bindings, me
                         let _row = RowIndex::enter(ri);
                         let v = eval_expr(graph, local, b, &b.rows[ri], expr)?;
                         match v {
-                            Value::Unbound => {}             // skip: aggregate ignores unbound rows
-                            Value::Error => errored = true,
+                            Value::Unbound | Value::Error => errored = true,
                             _ => vals.push(v),
                         }
                     }
@@ -365,8 +364,7 @@ pub(super) fn eval_aggregate(graph: &Graph, local: &LocalVocab, b: &Bindings, me
                         let _row = RowIndex::enter(ri);
                         let v = eval_expr(graph, local, b, &b.rows[ri], expr)?;
                         match v {
-                            Value::Unbound => {}
-                            Value::Error => errored = true,
+                            Value::Unbound | Value::Error => errored = true,
                             _ => vals.push(v),
                         }
                     }

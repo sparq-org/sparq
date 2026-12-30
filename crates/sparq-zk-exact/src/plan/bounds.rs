@@ -1147,8 +1147,8 @@ impl Analysis<'_> {
                                 x.promoted == 0,
                                 "aggregate may consume a promoted binary64",
                             )?;
-                            // An empty (or wholly unbound) group contributes
-                            // integer zero, even for decimal inputs.
+                            // An empty group, and AVG over a wholly unbound one,
+                            // gives integer zero, even for decimal inputs.
                             let range = x.integer.unwrap_or(Integers::ZERO).union(Integers::ZERO);
                             let mut integers = Integers {
                                 lo: range.lo * count as i128,

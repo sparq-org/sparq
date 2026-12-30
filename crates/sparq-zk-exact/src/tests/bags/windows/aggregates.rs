@@ -54,7 +54,7 @@ fn errors_precede_distinct_and_only_poison_active_members() {
     let doc = issue(2, &[zero, one]);
     for (operand, sum, avg) in [
         ("IF(xsd:boolean(?v), ?missing, 1 / 0)", false, true),
-        ("IF(xsd:boolean(?v), 1, ?missing)", true, true),
+        ("IF(xsd:boolean(?v), 1, ?missing)", false, false),
         ("COALESCE(1 / 0, ?missing)", false, true),
         ("IF(1 / 0, 1, 2)", false, true),
         ("COALESCE(IF(xsd:boolean(?v), 1, 1 / 0), 2)", true, true),
@@ -269,36 +269,83 @@ fn exhausted_coalesce_retains_errors_in_aggregates_and_having() {
 }
 
 #[test]
-fn sum_and_avg_follow_the_engines_missing_variable_rule() {
-    // Match the engine's explicit OPTIONAL compatibility behavior. A
-    // missing variable and a failed expression differ in this mode.
+fn a_member_without_a_value_leaves_no_total() {
     let doc = issue(1, &[("a", "0", "integer"), ("b", "1", "integer")]);
     let int = |v: i64| Some(oxrdf::Literal::from(v).into());
-    let one = Some(oxrdf::Literal::new_typed_literal("1.0", oxrdf::vocab::xsd::DECIMAL).into());
-    for (body, expected, wrapped) in [
+    let decimal =
+        |v: &str| Some(oxrdf::Literal::new_typed_literal(v, oxrdf::vocab::xsd::DECIMAL).into());
+    // The columns are SUM, AVG and COUNT. AVG is zero where COUNT is.
+    for (body, expected) in [
         (
             "?s :p ?v OPTIONAL { VALUES (?v ?x) { (1 1) } }",
-            vec![int(1), one, int(1)],
-            vec![None, None, int(1)],
+            [None, None, int(1)],
         ),
         (
             "?s :p ?v OPTIONAL { VALUES (?v ?x) { (10 1) } }",
-            vec![int(0), int(0), int(0)],
-            vec![None, int(0), int(0)],
+            [None, int(0), int(0)],
+        ),
+        (
+            "?s :p ?v VALUES (?v ?x) { (0 1) (1 UNDEF) }",
+            [None, None, int(1)],
         ),
         (
             "?s :p ?v FILTER(?v > 10) BIND(1 AS ?x)",
-            vec![int(0), int(0), int(0)],
-            vec![int(0), int(0), int(0)],
+            [int(0), int(0), int(0)],
+        ),
+        (
+            "?s :p ?v FILTER(?v = 1) OPTIONAL { VALUES (?v ?x) { (1 1) } }",
+            [int(1), decimal("1.0"), int(1)],
         ),
     ] {
-        for (expr, expected) in [("?x", expected), ("COALESCE(?x)", wrapped)] {
-            let (_,p)=check(&format!("SELECT (SUM({expr}) AS ?s1) (AVG({expr}) AS ?a) (COUNT(?x) AS ?n) {{ {body} }}"),&doc);
+        for expr in ["?x", "COALESCE(?x)", "DISTINCT ?x"] {
+            let (r, p) = check(
+                &format!(
+                    "SELECT (SUM({expr}) AS ?s1) (AVG({expr}) AS ?a) (COUNT({expr}) AS ?n) \
+                     {{ {body} }}"
+                ),
+                &doc,
+            );
             assert_eq!(
-                p.statement.release.select.unwrap().rows,
-                [expected],
+                p.statement.release.select.as_ref().unwrap().rows,
+                [expected.to_vec()],
                 "{expr} {body}"
             );
+            for (i, cell) in expected.iter().enumerate() {
+                disagree(&r, &p, i, cell.is_none().then_some(1));
+            }
+        }
+    }
+    // The other group keeps its total.
+    let (_, p) = check(
+        "SELECT ?v (SUM(?x) AS ?n) { ?s :p ?v OPTIONAL { VALUES (?v ?x) { (1 1) } } } GROUP BY ?v",
+        &doc,
+    );
+    let mut rows = p.statement.release.select.unwrap().rows;
+    rows.sort_by_key(|row| row[0].as_ref().unwrap().to_string());
+    assert_eq!(rows, [vec![int(0), None], vec![int(1), int(1)]]);
+    // GROUP_CONCAT follows the same rule. The credential decides which rows are left.
+    for (values, expected) in [
+        ("(0 'a') (1 'b') (5 UNDEF)", Some("a b")),
+        ("(0 'a') (1 UNDEF) (5 'b')", None),
+        ("(0 UNDEF) (1 UNDEF) (5 'b')", None),
+        ("(5 UNDEF) (6 'b')", Some("")),
+    ] {
+        for distinct in ["", "DISTINCT "] {
+            let (r, p) = check(
+                &format!(
+                    "SELECT (GROUP_CONCAT({distinct}?x) AS ?t) \
+                     {{ VALUES (?v ?x) {{ {values} }} FILTER EXISTS {{ ?s :p ?v }} }}"
+                ),
+                &doc,
+            );
+            let expected = expected.map(|v| oxrdf::Literal::from(v).into());
+            let none = expected.is_none();
+            assert_eq!(
+                p.statement.release.select.as_ref().unwrap().rows,
+                [[expected]],
+                "{distinct}{values}"
+            );
+            disagree(&r, &p, 0, none.then_some(1));
         }
     }
 }

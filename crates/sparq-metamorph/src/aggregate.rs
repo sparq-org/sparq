@@ -25,13 +25,12 @@
 //! # The three per-row outcomes, and why they recombine
 //!
 //! For each solution `μ` in the group, the aggregated expression `e` evaluates to a
-//! value, to **unbound**, or to an **error**. SPARQL treats them differently, and — the
-//! load-bearing point — it treats each of them **row-locally**:
+//! value, to **unbound**, or to an **error**. The load-bearing point is that each of them
+//! is treated **row-locally**:
 //!
 //! * *value* — contributes to the fold.
-//! * *unbound* — the row is **removed** from the aggregation ("aggregate over the bound
-//!   values": `SUM(?x)` over a column that is unbound on some rows still sums the rows
-//!   that do have a value, rather than collapsing). Removal is per row.
+//! * *unbound* — an error to SPARQL 1.1 (§18.5.1, `ListEval`) and to sparq. Some engines
+//!   **remove** the row instead ("aggregate over the bound values"). Removal is per row.
 //! * *error* — this is where readings differ. Under the **fatal** reading an erroring
 //!   member makes the *whole* aggregate a type error, and an aggregate that errors leaves
 //!   its projected variable **unbound** for that row (an error in an `Extend` expression

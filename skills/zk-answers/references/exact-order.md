@@ -1,7 +1,7 @@
 # Exact ordering and projection rules
 
-Upgrade both endpoints to experimental, externally unaudited `algebra-bn254-v15`.
-Regenerate pre-v15 setup, pins and stored requests. Method identifiers
+Upgrade both endpoints to experimental, externally unaudited `algebra-bn254-v16`.
+Regenerate pre-v16 setup, pins and stored requests. Method identifiers
 and signed columns are unchanged. Mixed profiles fail
 before selection. See [IRIPATH2 migration](#relative-iris).
 
@@ -223,12 +223,10 @@ when a key is hidden. REDUCED preserves duplicates. Only outer ORDER BY
 controls release order.
 
 `COUNT(*)` preserves pattern occurrences. `COUNT(DISTINCT *)` compares the visible
-bindings and ignores internal pattern witnesses. The default engine and the exact
-profile both skip missing variable bindings in SUM and AVG, including from OPTIONAL.
-This compatibility rule diverges from [SPARQL ListEval](https://www.w3.org/TR/sparql11-query/#aggregateAlgebra),
-which retains a missing operand as an error.
-An exhausted COALESCE is an expression error. IF uses the selected branch.
-For SUM or AVG an active error makes the aggregate unbound even with DISTINCT,
+bindings and ignores internal pattern witnesses. A missing variable binding is an
+error, also from OPTIONAL, as in [SPARQL ListEval](https://www.w3.org/TR/sparql11-query/#aggregateAlgebra).
+So are a failed expression and an exhausted COALESCE. IF uses the selected branch.
+In SUM, AVG or GROUP_CONCAT one error makes the aggregate unbound even with DISTINCT,
 except that AVG returns integer zero when COUNT is zero. DISTINCT uses RDF
 term identity across stored and computed values. Use ground operands for
 SAMPLE, MIN and MAX. A grouping key has one RDF identity per group. Other

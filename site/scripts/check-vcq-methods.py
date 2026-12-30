@@ -927,7 +927,7 @@ def samples():
         yield name, ([good], [change(good, mode=other), change(good, resultKind="exact"),
                               change(good, suite="bbs-2023"), change(good, inProofHash=SHA256)])
     kind_iri = "https://licensing.example/vocab#DrivingLicence"
-    columns = {"profile": "algebra-bn254-v15", "schema": kind_iri, "columnSchema": list(b"LICENCE3"),
+    columns = {"profile": "algebra-bn254-v16", "schema": kind_iri, "columnSchema": list(b"LICENCE3"),
                "allowedTypes": [kind_iri], "maxCredentials": 2, "minCredentials": 1}
     common = [
         change(columns, maxCredentials=5),
@@ -939,6 +939,7 @@ def samples():
         change(columns, profile="algebra-bn254-v12"),
         change(columns, profile="algebra-bn254-v13"),
         change(columns, profile="algebra-bn254-v14"),
+        change(columns, profile="algebra-bn254-v15"),
         change(columns, inProofHash=SHA256),
         change(columns, pseudonym={"label": "", "uses": 1}),
         change(columns, signedStatus={"maxAgeSeconds": 60, "lists": []}),
@@ -968,7 +969,7 @@ def samples():
         common
         + [columns, change(columns, minCredentials=0), change(columns, maxCredentials=3, minCredentials=2)]
         + [change(columns, minCredentials=2, columnSchema=list(b"LICWIDE3")),
-           change(columns, minCredentials=2, profile="algebra-bn254-v14")],
+           change(columns, minCredentials=2, profile="algebra-bn254-v15")],
     )
 
 

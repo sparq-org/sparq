@@ -107,6 +107,8 @@ fn id_folds_match_the_general_path() {
     assert!(numeric.len() > 12);
     let one_kind: Vec<Vec<Id>> = vec![
         pool.clone(),
+        // One unbound member leaves a group without a sum.
+        numeric.iter().copied().filter(|&id| id != NO_ID).collect(),
         numeric,
         pool.iter().copied().filter(|&id| dict::is_inline(id)).collect(),
         pool.iter().copied().filter(|&id| !is_local(id) && temporal_of_id(&graph, id).is_some()).collect(),
@@ -286,10 +288,10 @@ fn computed_members_match_the_general_path() {
     check("?v * 3", "GROUP BY ?g", &[(51_000, 1), (51_000, 3000), (51_010, 0)]);
 }
 
-/// Unbound rows contribute nothing. An argument error invalidates SUM and AVG even among
-/// valid members, and the other folds still see the valid members in their original order.
+/// An unbound member and an argument error both leave SUM, AVG and GROUP_CONCAT without a
+/// value. The other folds still see the valid members in their original order.
 #[test]
-fn unbound_members_and_argument_errors_have_different_effects() {
+fn unbound_members_and_argument_errors_have_the_same_effect() {
     let graph = Graph::load_str("", "turtle").unwrap();
     let arg = "IF(BOUND(?d), IF(?d = 0, 1 / 0, ?n + ?d), ?missing)";
     let (_, vars, aggs) = group(&format!(
@@ -297,15 +299,15 @@ fn unbound_members_and_argument_errors_have_different_effects() {
          (GROUP_CONCAT({arg}; SEPARATOR='|') AS ?text) WHERE {{ ?n <urn:p> ?d }}"
     ));
     let int = |n| dict::INLINE_BASE + n;
-    for fail in [false, true] {
-        let rows = [
-            [int(1), NO_ID],
-            [int(4), int(1)],
-            [int(9), if fail { int(0) } else { NO_ID }],
-            [int(1), int(1)],
-        ]
-        .map(|r| Row::from_slice(&r))
-        .to_vec();
+    // A row with an unbound or a failing argument, or none.
+    for bad in [None, Some(NO_ID), Some(int(0))] {
+        let fail = bad.is_some();
+        let rows = bad
+            .map(|d| [int(9), d])
+            .into_iter()
+            .chain([[int(4), int(1)], [int(1), int(1)]])
+            .map(|r| Row::from_slice(&r))
+            .collect();
         let b = Bindings::unsorted(["n", "d"].map(Variable::new_unchecked).to_vec(), rows);
         let mut local = LocalVocab::for_dataset(&graph);
         let got = try_group_rows(&graph, &mut local, &b, &vars, &aggs)

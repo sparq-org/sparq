@@ -78,6 +78,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Aggregates over unbound values** follow the SPARQL specification: `SUM`, `AVG` and
+  `GROUP_CONCAT` are unbound for a group in which the argument has no value for some
+  solution, also with `DISTINCT`. They skipped such solutions before. **This changes the
+  results of queries** that aggregate a variable of an `OPTIONAL`. Say
+  what a missing value means with `SUM(COALESCE(?x, 0))`, or leave those solutions out, as
+  before, with `FILTER(BOUND(?x))`. `COUNT`, `MIN`, `MAX` and `SAMPLE` still use the values
+  that exist. `AVG` stays `0` where there is none at all. (#7683)
+  - The exact proof methods follow the same rule under the new profile
+    `algebra-bn254-v16`. Run their setup again and issue new requests: keys, requests
+    and presentations of the earlier profile are refused.
 - **Workspace Rust callers** now use `p256` 0.14. The JOSE, SAML and SSI helpers
   in `sparq-lws-authn` and its suites use `p256::PublicKey`. The ECDSA helpers in
   `sparq-vc` and `sparq-zk-answers` use `p256::ecdsa::VerifyingKey` and

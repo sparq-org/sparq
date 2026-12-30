@@ -416,7 +416,7 @@ verifier relies on issuers deduplicating triples before signing.
 
 **Answers cover only the credentials the holder presents.** The holder can omit other eligible credentials, changing counts, rankings and absence. Set `min_credentials` to at least one for non-monotone plans. Admission conservatively requires this for negation, MINUS, OPTIONAL, groups, aggregates, slicing (including ORDER BY with LIMIT), IF and existence or compound Boolean values. For completeness use an issuer-certified collection or an agreed dataset. Include a credential count in the query if the verifier needs to see it.
 
-Upgrade both endpoints together to experimental, externally unaudited `algebra-bn254-v15` for every exact shape, including age and linkable answers. Regenerate pre-v15 setup, pin the compiler revision with the full artifact and verifier key digests in trusted configuration and recreate requests. Method identifiers stay unchanged.
+Upgrade both endpoints together to experimental, externally unaudited `algebra-bn254-v16` for every exact shape, including age and linkable answers. Regenerate pre-v16 setup, pin the compiler revision with the full artifact and verifier key digests in trusted configuration and recreate requests. Method identifiers stay unchanged.
 In [exact comparisons](references/exact-queries.md), a missing dateTime zone means UTC.
 Different recognized literal classes compare unequal. ORDER BY, MIN and MAX
 keep the [exact method’s tie rules](references/exact-order.md#ordering-and-aggregates).

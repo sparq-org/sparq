@@ -5,7 +5,7 @@
 The prototype consists of the module `pq` of `sparq-zk-exact`, the module `columns::registry`
 of `sparq-merkle-suite` and the crate `sparq-whir`, since revision `bbd22bfb0`. The crate
 `sparq-zk-exact-wasm` binds holder and verifier to JavaScript.
-It is research grade and has no external audit. It builds on version 2 of the exact method (profile `algebra-bn254-v15`). `sparq-whir` builds on `provekit-whir` 0.3.0 and on parts of
+It is research grade and has no external audit. It builds on version 2 of the exact method (profile `algebra-bn254-v16`). `sparq-whir` builds on `provekit-whir` 0.3.0 and on parts of
 ProveKit 1.2.1. The prototype keeps up to eight compiled shapes in a process-wide cache. A request
 of a cached shape is answered faster, so its timing can show that the holder handled the shape
 before. `pq::forget_keys` empties the cache, which is the only one that holds these shapes. A

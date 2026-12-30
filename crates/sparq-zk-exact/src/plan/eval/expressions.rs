@@ -211,34 +211,6 @@ pub(super) fn wide_integer(x: &Cell, live: &Bit) -> Result<Bit> {
 }
 
 impl Database {
-    // A missing variable is skipped. An exhausted COALESCE raises an
-    // error. IF retains only the status of the branch it selected.
-    pub(super) fn aggregate_operand(
-        &self,
-        e: &Expr,
-        row: &Row,
-        graph: Option<usize>,
-    ) -> Result<(Cell, Bit)> {
-        if let Expr::If(t, a, b) = e {
-            let cond = self.test(t, row, graph)?;
-            let branch = |expr, on: Bit| {
-                let mut r = row.clone();
-                r.live &= on;
-                self.aggregate_operand(expr, &r, graph)
-            };
-            let (yes, error_yes) = branch(a, cond.yes())?;
-            let (no, error_no) = branch(b, cond.no())?;
-            let chosen = Cell::choose(&cond.1, &yes, &no)?;
-            let error = !&cond.0 | cond.1.select(&error_yes, &error_no)?;
-            return Ok((Cell::choose(&cond.0, &chosen, &Cell::empty())?, error));
-        }
-        let cell = self.expr(e, row, graph)?;
-        let error = match e {
-            Expr::Term(_) => Bit::FALSE,
-            _ => !cell.bound()?,
-        };
-        Ok((cell, error))
-    }
     pub(in crate::plan) fn expr(&self, e: &Expr, row: &Row, graph: Option<usize>) -> Result<Cell> {
         Ok(self.settle(self.value(e, row, graph)?))
     }
@@ -251,7 +223,17 @@ impl Database {
                 Cell::choose(&x.numeric()?, &x, &Cell::empty())
             }
             Expr::Truth(t) => Ok(self.literal(boolean(self.test(t, row, graph)?)?)),
-            Expr::If(..) => Ok(self.aggregate_operand(e, row, graph)?.0),
+            Expr::If(t, a, b) => {
+                let cond = self.test(t, row, graph)?;
+                let branch = |expr, on: Bit| {
+                    let mut r = row.clone();
+                    r.live &= on;
+                    self.expr(expr, &r, graph)
+                };
+                let (yes, no) = (branch(a, cond.yes())?, branch(b, cond.no())?);
+                let chosen = Cell::choose(&cond.1, &yes, &no)?;
+                Cell::choose(&cond.0, &chosen, &Cell::empty())
+            }
             Expr::Coalesce(args) => {
                 let mut x = Cell::empty();
                 let mut r = row.clone();

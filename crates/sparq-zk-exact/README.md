@@ -72,7 +72,7 @@ Issue with `columns::registry::issue`, build a `Registry`, sign its root and han
 
 ## Setup and trust model
 
-Upgrade both endpoints to `algebra-bn254-v15`. Regenerate pre-v15 setup, pins and stored requests. Method IDs, signed columns and issuer signatures are unchanged. The statement binds the profile, query, request bounds and full answer. Local validation checks the actual matrices, including the profile coefficient on the answer check.
+Upgrade both endpoints to `algebra-bn254-v16`. Regenerate pre-v16 setup, pins and stored requests. Method IDs, signed columns and issuer signatures are unchanged. The statement binds the profile, query, request bounds and full answer. Local validation checks the actual matrices, including the profile coefficient on the answer check.
 
 Run `Request::explain()` for each schema. Pin the compiler revision, artifact and verifier key in trusted configuration. Check the revision before `ReleaseSlot::receive` because setup omits it. This call rejects earlier profiles before download and validates the artifact. `Incoming` takes only the verifier key pin. Compare the artifact SHA-256 with its trusted digest inside `fetch` before returning bytes.
 Use `Setup::generate_for(&request)` per shape and retain `setup.verifier()?`. The artifact contains the public template query. Vary constants only within the same access plan. Publish only `setup.encode()`.

@@ -257,7 +257,9 @@ pub(super) enum Acc {
     Count(Vec<u32>),
     /// The distinct members so far, as long as each group's IDs never decrease.
     Rising { last: Vec<Id>, count: Vec<u32> },
+    /// Negative once a member has no value, see [`Acc::miss`].
     Sum(Vec<i64>),
+    /// The sum, as above, and the number of members that have a value.
     Avg(Vec<i64>, Vec<u32>),
     /// The chosen member, `NO_ID` before the first.
     Pick(Vec<Id>),
@@ -306,6 +308,14 @@ impl Acc {
         }
     }
 
+    /// Notes the groups of members without a value, which leave a sum without one. The sum of
+    /// fewer than 2^32 inline integers below 2^31 can't reach zero again from here.
+    fn miss(&mut self, groups: impl Iterator<Item = usize>) {
+        if let Acc::Sum(sum) | Acc::Avg(sum, _) = self {
+            groups.for_each(|g| sum[g] = i64::MIN);
+        }
+    }
+
     /// Folds one block of bound members. `false` if they need more than this holds, and the
     /// aggregate has to start again from each group's members.
     pub(super) fn fold(&mut self, fold: Fold, mut members: impl Iterator<Item = (usize, Id)>) -> bool {
@@ -349,7 +359,9 @@ impl Acc {
     fn finish(&self, g: usize) -> Answer {
         Answer::New(Value::Num(match self {
             Acc::Count(count) | Acc::Rising { count, .. } => Num::Int(count[g].into()),
+            Acc::Sum(sum) if sum[g] < 0 => return Answer::New(Value::Error),
             Acc::Sum(sum) => Num::Int(sum[g]),
+            Acc::Avg(sum, count) if sum[g] < 0 && count[g] > 0 => return Answer::New(Value::Error),
             Acc::Avg(sum, count) => return average(Num::Int(sum[g]), count[g]),
             Acc::Pick(best) => return Answer::Member(best[g]),
         }))
@@ -627,6 +639,10 @@ impl Work {
             members = ids;
         }
         let bound = members.iter().copied().filter(|&id| id != NO_ID);
+        // One member without a value leaves these folds without one. AVG looks at COUNT first.
+        if members.contains(&NO_ID) && (plan.fold != Fold::Avg || bound.clone().next().is_some()) {
+            return Ok(Answer::New(Value::Error));
+        }
         Ok(match plan.fold {
             Fold::Rows
             | Fold::Count
@@ -735,19 +751,15 @@ fn fold_values<'a>(
     let mut sum = Some(Num::Int(0));
     let mut best: Option<(Computed, Option<Dec>)> = None;
     let mut text: Option<String> = None;
-    // GROUP_CONCAT has no answer once one member has failed or has no string form.
+    // GROUP_CONCAT has no answer once one member has no value or no string form.
     let mut failed = false;
     let mut live = scratch;
     computed::evaluate(members, eval, &mut live, |value, live| {
-        match value {
-            Computed::Value(Value::Unbound) => return true,
-            Computed::Value(Value::Error) => {
-                sum = None;
-                failed = true;
-                text = None;
-                return true;
-            }
-            _ => {}
+        if let Computed::Value(Value::Unbound | Value::Error) = value {
+            sum = None;
+            failed = true;
+            text = None;
+            return true;
         }
         if plan.distinct || plan.fold == Fold::CountDistinct {
             let key = value.distinct_key();
@@ -899,9 +911,8 @@ fn resolve_arguments(
                 })?
             } else {
                 ids.clear();
-                if let Some(col) = plan.col {
-                    ids.extend(group.iter().map(|&r| b.rows[r as usize][col]));
-                }
+                let cell = |&r: &u32| plan.col.map_or(NO_ID, |col| b.rows[r as usize][col]);
+                ids.extend(group.iter().map(cell));
                 work.group(&Terms { graph, local }, plan, &ids)
                     .map_err(budget::worker_error)?
             };
@@ -958,7 +969,8 @@ fn unique(members: &[Id], out: &mut Vec<Id>) {
     }
 }
 
-/// A column's cells laid out group by group, and where each group's cells end.
+/// A column's cells laid out group by group, and where each group's cells end. A `None` column
+/// is never bound.
 fn members<R: IdRows + ?Sized>(
     rows: &R,
     col: Option<usize>,
@@ -966,7 +978,6 @@ fn members<R: IdRows + ?Sized>(
     total: usize,
 ) -> Result<(Vec<Id>, Vec<u32>), String> {
     let mut ends = vec![0u32; total];
-    let Some(col) = col else { return Ok((Vec::new(), ends)) };
     for block in groups.chunks(BLOCK) {
         budget::check(0)?;
         for &g in block {
@@ -982,7 +993,7 @@ fn members<R: IdRows + ?Sized>(
         }
     }
     let mut members = vec![NO_ID; rows.len()];
-    blocks(rows, &[Some(col)], |start, cols| {
+    blocks(rows, &[col], |start, cols| {
         for (&g, &id) in groups[start..].iter().zip(&cols[0]) {
             let slot = &mut ends[g as usize];
             members[*slot as usize] = id;
@@ -1094,9 +1105,9 @@ fn fold_rows<R: IdRows + ?Sized>(
     let mut first: Vec<u32> = Vec::new();
     // Laying out a group's members takes every row's group number.
     let keep = has_arguments
-        || folds
-            .iter()
-            .any(|p| p.col.is_some() && !matches!(p.fold, Fold::Count | Fold::Sample));
+        || folds.iter().zip(&accs).any(|(p, acc)| {
+            acc.is_none() || p.col.is_some() && !matches!(p.fold, Fold::Count | Fold::Sample)
+        });
     let number_count = if keep { rows.len() } else { 0 };
     let number_bytes = number_count * size_of::<u32>();
     let capacity = if charge_layout {
@@ -1139,6 +1150,10 @@ fn fold_rows<R: IdRows + ?Sized>(
                 block.iter().for_each(|&g| count[g as usize] += 1);
                 continue;
             }
+            if arg.contains(&NO_ID) {
+                let missing = block.iter().zip(arg).filter(|(_, &id)| id == NO_ID);
+                acc.miss(missing.map(|(&g, _)| g as usize));
+            }
             let members = block.iter().zip(arg).filter(|(_, &id)| id != NO_ID);
             if !acc.fold(plan.fold, members.map(|(&g, &id)| (g as usize, id))) {
                 *slot = None;
@@ -1178,7 +1193,7 @@ fn fold_rows<R: IdRows + ?Sized>(
                     if charge_layout {
                         // The column is laid out alongside its group numbers,
                         // with a start row and an end offset for each group.
-                        let cells = if plan.col.is_some() { rows.len() } else { 0 };
+                        let cells = rows.len();
                         budget::check_with_width(cells, 1)?;
                         let offsets = first.len() * 2 * size_of::<u32>();
                         budget::charge_scratch(number_bytes + cells * size_of::<Id>() + offsets);

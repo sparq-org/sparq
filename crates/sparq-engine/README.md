@@ -31,7 +31,7 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
 ## ✨ Features
 
 - **SPARQL query** — run [SPARQL 1.1](https://www.w3.org/TR/sparql11-query/) and [1.2](https://www.w3.org/TR/sparql12-query/) over your data (conformance tracked by the CI
-  ratchets), plus the *non-standard* `MULTIPLICITY()` aggregate extension — see the SKILL. `GROUP_CONCAT` skips unbound members. An expression error, blank node or triple term leaves the aggregate unbound.
+  ratchets), plus the *non-standard* `MULTIPLICITY()` aggregate extension — see the SKILL. An unbound member or a failed expression leaves `SUM`, `AVG` and `GROUP_CONCAT` unbound, and so does a blank node or triple term in `GROUP_CONCAT`.
 - **[Canonical answers](../../skills/sparql-query/SKILL.md#canonical-answers)** — Set `QueryBudget.canonical_answers` (default `false`) to use UTC for missing timezones in date and dateTime comparisons and deterministic tie rules for ordered SELECT rows and extrema. Compare RDF results with `canonical::term_order`, `canonical::value_order` and `canonical::row_order` independently of a query. Both need the default feature `canonical-answers`.
 - **Path multiplicity and correlation** — alternatives/sequences preserve bag counts;
   reachability retains endpoint sets. In `?s ex:p +1` the sign belongs to the literal. Write `?s ex:p+ 1` for one or more steps to `1`. EXISTS and NOT EXISTS carry captures through projection and OPTIONAL, including hidden BOUND reads in ordinary DISTINCT subqueries. [Scoped substitution](../../skills/sparql-query/exists-minus.md) covers nested tests after `UNDEF` and eligible distinct projections before MINUS.

@@ -398,6 +398,16 @@ crates = ["sparq-e2ee-ng"]
 pattern = "site/specs/sparql-crdt.typ"
 crates = ["sparq-crdt"]
 
+# sparq-zk-exact recomputes the test vectors of these two texts
+# (src/tests/specification.rs). Matched before the site/** safe entry (first match wins).
+[[map]]
+pattern = "site/specs/zksparql-exact-method.typ"
+crates = ["sparq-zk-exact"]
+
+[[map]]
+pattern = "site/specs/zksparql-exact-pq-method.typ"
+crates = ["sparq-zk-exact"]
+
 # sparq-shaclc runs this proposal's examples and grammar in tests/spec_examples.rs.
 [[map]]
 pattern = "site/specs/shacl-compact-extended.typ"

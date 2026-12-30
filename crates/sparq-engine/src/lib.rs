@@ -2258,27 +2258,35 @@ mod tests {
         assert!(r.rows[0][3].as_ref().unwrap().to_string().contains("35"));
     }
 
-    /// [OPUS-4.8] roborev 1610 (High): SUM/AVG over a column that is UNBOUND for some
-    /// rows (here via OPTIONAL) must still aggregate the rows that DO have a value — an
-    /// unbound member is skipped, not fatal. Previously any unbound member collapsed the
-    /// whole aggregate to unbound.
+    /// SPARQL 18.5.1 (ListEval) makes an unbound member an error. SUM and AVG over a column
+    /// that is unbound on some rows have no value, and the query has to say how to treat them.
     #[test]
-    fn sum_avg_skip_unbound_members() {
+    fn sum_and_avg_need_a_value_in_every_row() {
         // ex:a..ex:d all exist; only a (10) and c (30) carry ex:score.
         let data = r#"@prefix ex: <http://ex/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
             ex:a ex:t 1 . ex:b ex:t 1 . ex:c ex:t 1 . ex:d ex:t 1 .
             ex:a ex:score 10 . ex:c ex:score 30 ."#;
         let gg = Graph::load_str(data, "turtle").unwrap();
         let pfx = "PREFIX ex: <http://ex/> ";
-        let one = |q: &str| -> String {
-            let r = query(&gg, &format!("{pfx}{q}")).unwrap();
-            r.rows[0][0].as_ref().unwrap().to_string()
-        };
-        // SUM/AVG over the OPTIONAL ?score: two bound rows (10, 30) out of four solutions.
-        let s = one("SELECT (SUM(?score) AS ?v) WHERE { ?s ex:t ?t OPTIONAL { ?s ex:score ?score } }");
-        assert!(s.contains("40"), "SUM over OPTIONAL must sum bound rows only, got {s}");
-        let a = one("SELECT (AVG(?score) AS ?v) WHERE { ?s ex:t ?t OPTIONAL { ?s ex:score ?score } }");
-        assert!(a.contains("20"), "AVG over OPTIONAL must average bound rows only, got {a}");
+        // Two of the four solutions have a ?score (10 and 30).
+        for (aggregate, filter, want) in [
+            ("SUM(?score)", "", None),
+            ("AVG(?score)", "", None),
+            ("SUM(COALESCE(?score, 0))", "", Some("40")),
+            ("AVG(COALESCE(?score, 0))", "", Some("10.0")),
+            ("SUM(?score)", "FILTER(BOUND(?score))", Some("40")),
+            ("AVG(?score)", "FILTER(BOUND(?score))", Some("20.0")),
+        ] {
+            let q = format!(
+                "{pfx}SELECT ({aggregate} AS ?v) WHERE {{ ?s ex:t ?t OPTIONAL {{ ?s ex:score ?score }} {filter} }}"
+            );
+            let r = query(&gg, &q).unwrap();
+            let got = r.rows[0][0].as_ref().map(|t| match t {
+                Term::Literal(l) => l.value().to_owned(),
+                other => panic!("{other}"),
+            });
+            assert_eq!(got.as_deref(), want, "{q}");
+        }
     }
 
     /// [OPUS-4.8] roborev 1610 (High/Med): CEIL/FLOOR/ROUND on a decimal with a very

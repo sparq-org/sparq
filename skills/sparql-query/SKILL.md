@@ -507,13 +507,19 @@ Native controls: `crates/sparq-engine/tests/deterministic_blank_nodes.rs`.
 ```rust
 sparq_engine::query(&g,
     "SELECT ?p (COUNT(*) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?p HAVING (COUNT(*) >= 2)").unwrap();
-// COUNT/SUM/AVG/MIN/MAX/GROUP_CONCAT/SAMPLE; SUM/AVG skip unbound members.
+// COUNT/SUM/AVG/MIN/MAX/GROUP_CONCAT/SAMPLE.
 sparq_engine::query(&g,
     "SELECT ?s WHERE { { SELECT ?s WHERE { ?s <http://ex/age> ?a } ORDER BY DESC(?a) LIMIT 1 } }").unwrap();
 ```
 
-`GROUP_CONCAT` skips unbound members. An expression error or a bound blank node or
-triple term leaves the aggregate unbound, including with `DISTINCT`. IRIs and literals
+*An unbound member is an error* (SPARQL 1.1 §18.5.1, `ListEval`), the same as a failed
+expression. `SUM`, `AVG` and `GROUP_CONCAT` use every member, so one unbound member leaves
+the whole aggregate unbound, including with `DISTINCT`. To aggregate a column from an
+`OPTIONAL`, say what a missing value means: `SUM(COALESCE(?x, 0))`, or
+`FILTER(BOUND(?x))` to leave those rows out. `COUNT` ignores members without a value, and
+`MIN`, `MAX` and `SAMPLE` choose among the others. `AVG` is `0` where `COUNT` is `0`.
+
+A bound blank node or triple term also leaves `GROUP_CONCAT` unbound. IRIs and literals
 contribute their `STR` values. This applies with either setting of `canonical_answers`.
 
 *Aggregates over an EMPTY result* (SPARQL 1.1 §18.5.1, pinned by the engine's
