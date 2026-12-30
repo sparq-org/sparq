@@ -547,6 +547,24 @@ const store = Store.load('<a> <b> <c> .', 'ntriples');
 - **Bundle size.** `build:wasm` and `build:wasm:node` use the workspace `release-wasm` profile with `crates/sparq-wasm/npm.toml` to optimise the query engine, JSON-LD, SHACL and pattern parsing for size. Storage and join kernels keep their workspace settings. The `wasm-opt` level comes from `[package.metadata.wasm-pack.profile.custom]` in the crate's `Cargo.toml`; wasm-pack ignores the `release` block for `--profile release-wasm`. Run `node --test test/wasm-budget.test.mjs` from `js/` after `npm run build` to check both shipped engines against the Solid Suite SDK budget, raw and gzipped. The separate `wasm_bundle_bytes` ratchet measures the lean Cargo artifact before wasm-bindgen and wasm-opt.
 - **Benchmarking the bundle vs the JS/WASM ecosystem (sq-hmd7l.17).** `bench/wasm-compare/run.sh --bundle-only` is the DETERMINISTIC shipped-bundle-bytes comparison vs the pinned `oxigraph` npm artifact (the one wasm metric that can be canonical without a quiet box); `bench/wasm-compare/browser/` holds the per-phase browser harness (sq-3ul2n.1: Chromium/Firefox/WebKit + Node, shipped bundle only) and `compare.mjs`, the cross-library latency comparison (sparq vs oxigraph-npm vs N3.js+quadstore) on the same oracle-checked workload — no latency row without row-count agreement. Competitor packages are gather-only installs; first-read gap record `research/gap-wasm-2026-07.md`.
 
+## Replacing rdflib.js (`packages/rdflib-compat`)
+
+A package with the API of [rdflib.js](https://github.com/linkeddata/rdflib.js), for programs that are
+written against it. It is private: built and tested in this repository, not published on npm. Import it
+where the program imports `rdflib`; module paths (`lib/…`, `esm/…`) and types are the same.
+
+- **What sparq does.** Turtle and N-Triples are read by the bundle `crates/sparq-syntax-wasm` (the
+  native Turtle reader alone, without the query engine). The store, `query`/`querySync`, SPARQL
+  matching and the writers are rewritten in JavaScript for the same results. Fetching, updating,
+  RDF/XML, RDFa and Notation3 are rdflib.js as it is.
+- **The engine loads by itself**: at once in Node.js, when the first store is made in a browser. Until
+  it is there, or if the page forbids WebAssembly, rdflib.js's own parser reads the documents.
+  `await $rdf.ready()` tells whether it is there.
+- **Results differ only where rdflib.js loses or changes data**, for example `1E3`, booleans in lists or
+  blank nodes in a ring. The README has the whole list.
+- **Tests.** `npm run test:upstream` runs rdflib.js's own suite at a pinned commit, and `npm test`
+  compares random documents, stores and queries with rdflib.js.
+
 ## See also
 
 - `fused-decompress-parse`, `rust-parallel-parsing` — server/native ingest internals behind the codecs you feed `fromCompressed`.

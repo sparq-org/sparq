@@ -283,6 +283,9 @@
     "sparq-text": {
       "floor": 90
     },
+    "sparq-syntax-wasm": {
+      "floor": 91
+    },
     "sparq-text-wasm": {
       "floor": 0,
       "note": "[OPUS-4.8] sq-bif.1: tier-b WASM bundle (cdylib+rlib). #[wasm_bindgen] JS API exercised only by `wasm-pack test --node`; native llvm-cov reports a misleadingly-low ~80% (rlib helpers only) — measurement artifact (cf. sparq-cli). Floor 0 + PRESENCE-gated; not measured by scripts/coverage.sh."

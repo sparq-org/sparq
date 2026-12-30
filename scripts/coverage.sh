@@ -277,6 +277,7 @@ PER_COMMIT_CRATES=(
   sparq-reason-dl
   sparq-secprop-vocab
   sparq-shaclc
+  sparq-syntax-wasm
   sparq-terse
   sparq-trust
   sparq-vc
@@ -362,6 +363,7 @@ SHARD_GROUPS=(
     sparq-reason-dl
     sparq-secprop-vocab
     sparq-sim
+    sparq-syntax-wasm
     sparq-text
     sparq-wrapper
     sparq-zkrdf

@@ -1,0 +1,34 @@
+# Reading RDF text for JavaScript libraries that keep their own terms and their own store.
+#
+# A bundle of its own, because `sparq-wasm` always carries the query engine. Here is only the
+# native Turtle reader of `sparq-core` and the table that hands its result over in one piece.
+# `packages/rdflib-compat` is built on it.
+[package]
+name = "sparq-syntax-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "sparq's Turtle reader in WebAssembly for JavaScript libraries that keep their own terms and store."
+repository.workspace = true
+
+[lib]
+# cdylib for the wasm artifact; rlib so that the table can be tested natively.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sparq-core = { path = "../sparq-core", default-features = false, features = ["ttl-reader"] }
+rustc-hash.workspace = true
+wasm-bindgen = "0.2"
+
+# `sparq-core` reaches getrandom through oxrdf's random blank node labels. The matching
+# `--cfg getrandom_backend="wasm_js"` is set in the workspace .cargo/config.toml.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Oz"]
+
+[package.metadata.wasm-pack.profile.custom]
+# `--profile release-wasm` reads this block and not `release`; the level matches sparq-wasm.
+wasm-opt = ["-O"]

@@ -409,6 +409,15 @@ pub fn load_reader_parallel<R: std::io::Read + Send>(reader: R, format: &str) ->
 // oxttl before any thought of defaulting on; on a quiet box the native single-thread parse is
 // meaningfully faster (it removes oxttl's tokenizer/state-machine, ~53% of the incumbent parse per
 // the sq-wrn61 profile). Reproduce: `cargo test -p sparq-core --features native-ttl`.
+//
+// The feature `ttl-reader` (part of `native-ttl`) makes the parser available as `sparq_core::ttl`
+// and leaves the loaders of `Graph` alone. `parse_with` asks a `Host` for what the grammar doesn't
+// settle: `resolve`/`set_base`, `prefix` and `undeclared_prefix`, `number`, `boolean`, `language`,
+// `list` (with `LISTS = true` no rdf:first/rdf:rest triples are made) and `anonymous` (the name of
+// a `[]` at a byte offset). `OBJECTS_FIRST` reads all objects before the triples about them,
+// `RDF_12 = false` accepts Turtle 1.1 only. `crates/sparq-syntax-wasm/src/rdflib.rs` is an example.
+pub fn ttl::parse(bytes: &[u8], base: Option<&str>, dict: &mut Dict) -> Result<Vec<[Id; 3]>, String>
+pub fn ttl::parse_with<H: ttl::Host>(bytes: &[u8], host: &mut H, dict: &mut Dict) -> Result<Vec<[Id; 3]>, String>
 
 // Parse WITHOUT building indexes — the seam reasoning/transform hooks use.
 pub fn parse_to_triples(text: &str, format: &str) -> Result<(Dict, Vec<[Id; 3]>), String>

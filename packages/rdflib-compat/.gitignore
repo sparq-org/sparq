@@ -1,0 +1,8 @@
+# Built by `npm run build` from the sources of rdflib and src/.
+/lib/
+/esm/
+/dist/
+/wasm/
+/build/
+/upstream/
+node_modules/

@@ -87,8 +87,9 @@ pub mod percent;
 // sq-jocpn: the opt-in native byte-level Turtle parser. OFF by default (it names
 // `oxiri` as a dep for byte-identical base resolution) so the lean default / wasm build never
 // links it and the incumbent oxttl Turtle path stays shipped until this drop-in is A/B-validated.
-#[cfg(feature = "native-ttl")]
-mod ttl;
+// `ttl-reader` makes the parser available, `native-ttl` also makes the loaders of `Graph` use it.
+#[cfg(feature = "ttl-reader")]
+pub mod ttl;
 // sq-yj76l (gh #1121): the opt-in `SharedGraph` server-sharing handle. OFF by
 // default so the lean default / wasm build never links it (it is `std::sync` only — no new
 // dep — but the surface stays out of the default API).
