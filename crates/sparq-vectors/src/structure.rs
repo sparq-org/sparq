@@ -246,6 +246,28 @@ impl TypeConstraints {
         self.admissible(&self.predicate_range, predicate, entity)
     }
 
+    /// Replace the domains and ranges of the predicates that `wanted` accepts by those in `other`,
+    /// which was mined from `other_graph`. The ids that `wanted` gets are those of `other_graph`.
+    pub(crate) fn take_signatures(
+        &mut self,
+        graph: &Graph,
+        other: &TypeConstraints,
+        other_graph: &Graph,
+        wanted: impl Fn(Id) -> bool,
+    ) {
+        let here = |id: Id| graph.id_of(&other_graph.dict().term(id));
+        for (mine, theirs) in [
+            (&mut self.predicate_domain, &other.predicate_domain),
+            (&mut self.predicate_range, &other.predicate_range),
+        ] {
+            for (&p, classes) in theirs.iter().filter(|(&p, _)| wanted(p)) {
+                if let Some(p) = here(p) {
+                    mine.insert(p, classes.iter().filter_map(|&c| here(c)).collect());
+                }
+            }
+        }
+    }
+
     fn admissible(&self, side: &FxHashMap<Id, FxHashSet<Id>>, predicate: Id, entity: Id) -> bool {
         match side.get(&predicate) {
             // Unconstrained side (no declared/observed classes) → every entity is admissible.

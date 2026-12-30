@@ -1,0 +1,26 @@
+# The rest of the DOLCE-DUL arm for the link prediction. ../../overlays/dolce-dul.ttl has the
+# source and the other placements. The axioms below are from the same source.
+#
+# Texts and code are information objects. A feature is a parameter of its crate, and a test suite
+# is a collection of tests. Event and object are the only disjoint classes that matter here:
+# DOLCE-DUL allows one thing to be, say, a parameter and an information object.
+
+@prefix pkg:   <https://sparq.dev/ns/pkg#> .
+@prefix fabio: <http://purl.org/spar/fabio/> .
+@prefix dul:   <http://www.ontologydesignpatterns.org/ont/dul/DUL.owl#> .
+@prefix owl:   <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+
+dul:Concept a owl:Class ;
+  rdfs:subClassOf dul:SocialObject .
+dul:Parameter a owl:Class ;
+  rdfs:subClassOf dul:Concept .
+dul:Collection a owl:Class ;
+  rdfs:subClassOf dul:SocialObject .
+
+dul:Event owl:disjointWith dul:Object .
+
+fabio:Expression     rdfs:subClassOf dul:InformationObject .
+pkg:Crate            rdfs:subClassOf dul:InformationObject .
+pkg:CrateFeature     rdfs:subClassOf dul:Parameter .
+pkg:ConformanceSuite rdfs:subClassOf dul:Collection .

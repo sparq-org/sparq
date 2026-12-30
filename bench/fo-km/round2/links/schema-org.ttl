@@ -1,0 +1,24 @@
+# The rest of the schema.org arm for the link prediction. ../../overlays/schema-org.ttl has the
+# source and the other placements.
+#
+# pkg:Crate is a schema:SoftwareSourceCode in our own ontology already, but nothing there says that
+# this is a creative work. A test suite is a collection. For a feature, schema.org has nothing
+# closer than "intangible". It has no disjoint classes at all.
+
+@prefix pkg:    <https://sparq.dev/ns/pkg#> .
+@prefix fabio:  <http://purl.org/spar/fabio/> .
+@prefix schema: <http://schema.org/> .
+@prefix owl:    <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs:   <http://www.w3.org/2000/01/rdf-schema#> .
+
+schema:SoftwareSourceCode a owl:Class ;
+  rdfs:subClassOf schema:CreativeWork .
+schema:Collection a owl:Class ;
+  rdfs:subClassOf schema:CreativeWork .
+schema:Intangible a owl:Class ;
+  rdfs:subClassOf schema:Thing .
+
+fabio:Expression     rdfs:subClassOf schema:CreativeWork .
+pkg:Crate            rdfs:subClassOf schema:SoftwareSourceCode .
+pkg:CrateFeature     rdfs:subClassOf schema:Intangible .
+pkg:ConformanceSuite rdfs:subClassOf schema:Collection .

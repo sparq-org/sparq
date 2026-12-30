@@ -1,0 +1,33 @@
+# The rest of the gUFO arm for the link prediction. ../../overlays/gufo.ttl has the source and the
+# other placements. The axioms below are from the same source.
+#
+# A crate is a functional complex: its parts play different roles in it. A test suite is a
+# collection: its members all play the same role. A feature exists only as a feature of its crate,
+# which makes it an intrinsic mode. A text is an object, like the sources.
+
+@prefix pkg:   <https://sparq.dev/ns/pkg#> .
+@prefix fabio: <http://purl.org/spar/fabio/> .
+@prefix gufo:  <http://purl.org/nemo/gufo#> .
+@prefix owl:   <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+
+gufo:Aspect a owl:Class ;
+  rdfs:subClassOf gufo:Endurant .
+gufo:IntrinsicAspect a owl:Class ;
+  rdfs:subClassOf gufo:Aspect .
+gufo:IntrinsicMode a owl:Class ;
+  rdfs:subClassOf gufo:IntrinsicAspect .
+gufo:FunctionalComplex a owl:Class ;
+  rdfs:subClassOf gufo:Object .
+gufo:Collection a owl:Class ;
+  rdfs:subClassOf gufo:Object .
+
+gufo:AbstractIndividual owl:disjointWith gufo:ConcreteIndividual .
+gufo:Endurant owl:disjointWith gufo:Event .
+gufo:Object owl:disjointWith gufo:Aspect .
+gufo:Collection owl:disjointWith gufo:FunctionalComplex .
+
+fabio:Expression     rdfs:subClassOf gufo:Object .
+pkg:Crate            rdfs:subClassOf gufo:FunctionalComplex .
+pkg:CrateFeature     rdfs:subClassOf gufo:IntrinsicMode .
+pkg:ConformanceSuite rdfs:subClassOf gufo:Collection .

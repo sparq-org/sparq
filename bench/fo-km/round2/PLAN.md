@@ -50,12 +50,25 @@ If no arm is better, the result is "no upper ontology helps an agent on this gra
 
 ## The second measure: link prediction
 
-Metric 1 can't see what an ontology does for a program that learns from the graph. For that, the [KGE harness](../../../crates/sparq-vectors/src/eval.rs) hides triples and measures how well a trained model finds them again (filtered MRR). Its design for the wider set:
+Metric 1 can't see what an ontology does for a program that learns from the graph. For that, the [KGE harness](../../../crates/sparq-vectors/src/eval.rs) hides a part of the triples and measures how high a trained model ranks them among all others (filtered MRR). `links.py` runs it, with the numbers from this block:
 
-- **Data.** A real graph with typed entities, at least ten relations with a declared domain and range, and few enough top classes to place by hand under each ontology. The synthetic graphs of the harness don't count.
-- **Arms.** The same nine. An arm is the graph plus an overlay for the graph's classes, with the ontology's subclass and disjointness axioms.
-- **What an ontology can add.** Entailed types, which reach the model as training triples and as better negative samples, and disjoint classes, which remove impossible candidates from the ranking. An ontology whose fragment has no disjointness axiom can't do the second.
-- **Baseline.** The graph's own classes with the same closure and the same negative samples. Compared with no types at all, any ontology would look good.
-- **One test set for all arms.** Split the asserted triples first, take the closure of the training part only, and rank only the asserted entities. If the closure comes first, a hidden triple leaves traces in the training data: its inverse, or the types that a domain and a range give its two ends.
-- **Relations that are the inverse of another one** are left out, as FB15k-237 did for FB15k.
-- **Verdict.** ComplEx, at least ten seeds, the paired difference in MRR for each seed. An ontology helps if the mean difference is more than two standard errors above zero, with Holm's correction over the eight ontologies. Otherwise the rich ontologies have no use on that side either (K3).
+```toml
+seeds = 20                    # each has its own split, start values and negative samples
+tuning_seeds = 4              # others, for the choice of the settings
+dim = 128                     # the size of the vectors
+epochs = 50
+l2 = [0.0001, 0.001, 0.003]   # each arm takes the best one
+gain = 0.01                   # smallest difference in MRR that counts
+alpha = 0.05                  # after Holm's correction over the eight ontologies
+```
+
+- **Graph.** Our own, with the tree of crates, features and conformance suites that `ingest_pkg.py --tree` reads from the repository. The usual test graphs (FB15k-237, WN18RR) have no classes that an ontology could place, and the synthetic graphs of the harness don't count. [`links.toml`](links.toml) names the nine classes and the relations. Our graph uses some properties between several pairs of classes. Each pair is a relation of its own here, which gives all 16 a domain and a range.
+- **Left out.** Relations that are the inverse or a copy of another one, as FB15k-237 did for FB15k, and properties whose few values are only a label, such as the status of a task.
+- **Arms.** The same nine. An arm is the graph plus its overlay plus the file with the same name in [`links/`](links). That file places the four classes that the questions don't use, and has the axioms of the ontology that make two of the used classes disjoint.
+- **Control.** A tenth arm has no ontology. It declares our own classes disjoint, which takes 21 axioms.
+- **What an ontology can add.** Entailed types, which reach the model as training triples, and disjoint classes, which remove impossible candidates from the ranking. PROTON, gist and schema.org have no disjoint classes among those used here, so they can only do the first. The table shows the MRR without the second as well.
+- **Baseline.** The graph's own classes, with the same closure. Compared with no types at all, any ontology would look good.
+- **One test for all arms.** The asserted triples are split first. Only the training part is closed, and only asserted entities are ranked. If the closure came first, a hidden triple would leave traces in the training data: its inverse, or the types that a domain and a range give its two ends. The domain and range for the negative samples come from the graph's own classes in every arm. With the classes of an overlay everything would fit everywhere, because they share a root.
+- **Settings.** Each arm gets those that do best for it on the validation part: negative samples of the right type or of any type, and one of the `l2` values. This matters: with samples of the right type only, a model never learns that a crate can't be part of a task, and an arm that removes such candidates would win against a baseline that nobody would use. The other settings were fixed with the baseline alone, before any other arm ran.
+- **Verdict.** The paired difference in MRR for each seed. An ontology helps if the mean difference is at least `gain`, and p is below `alpha`. The test is the corrected resampled t-test of Nadeau and Bengio, since the splits of one graph overlap and an ordinary t-test would find a difference in anything with enough seeds.
+- **K3.** If no ontology helps, or none that helps is also better than the control by the same rule, the rich ontologies have no use on that side either. In the second case the graph should declare its own classes disjoint.

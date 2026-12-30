@@ -1,0 +1,16 @@
+# The rest of the PROTON arm for the link prediction. ../../overlays/proton.ttl has the source and
+# the other placements.
+#
+# Texts, code and test suites are information resources. A feature is only a name for something,
+# so it is abstract. PROTON has no disjoint classes.
+
+@prefix pkg:   <https://sparq.dev/ns/pkg#> .
+@prefix fabio: <http://purl.org/spar/fabio/> .
+@prefix ptop:  <http://www.ontotext.com/proton/protontop#> .
+@prefix owl:   <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+
+fabio:Expression     rdfs:subClassOf ptop:InformationResource .
+pkg:Crate            rdfs:subClassOf ptop:InformationResource .
+pkg:CrateFeature     rdfs:subClassOf ptop:Abstract .
+pkg:ConformanceSuite rdfs:subClassOf ptop:InformationResource .

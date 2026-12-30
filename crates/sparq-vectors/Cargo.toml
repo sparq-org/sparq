@@ -324,6 +324,12 @@ required-features = ["kge"]
 name = "kge_pin"
 required-features = ["kge"]
 
+# (#3247) Compares upper ontologies by link prediction. bench/fo-km/round2/links.py drives it.
+[[example]]
+name = "kge_arms"
+required-features = ["kge"]
+test = true
+
 # sq-0wo9e.2 (epic sq-0wo9e): the P1 typed-encoder ablation harness uses the
 # `structure`-gated `encode` module, so it needs the `structure` feature. Registering the
 # requirement keeps `cargo build --all-targets` (default features) green when the feature is out of

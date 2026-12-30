@@ -614,6 +614,41 @@ impl UfoMask {
             .iter()
             .any(|&q| cand_types.iter().any(|&t| self.oracle.is_disjoint(q, t)))
     }
+
+    /// The share of the candidates of all test queries that the mask rules out.
+    fn share_ruled_out(&self, splits: &Splits) -> f64 {
+        let (mut out, mut all) = (0usize, 0usize);
+        for &[_, r, _] in &splits.test {
+            for side in [Side::Head, Side::Tail] {
+                let ruled_out = |&&c: &&Id| self.provably_excluded(r, side, c);
+                out += splits.entities.iter().filter(ruled_out).count();
+                all += splits.entities.len();
+            }
+        }
+        out as f64 / all.max(1) as f64
+    }
+
+    /// A triple of `graph` that the disjoint classes forbid, if there is one: an entity in two
+    /// disjoint classes, or at an end of a relation where its class can't be.
+    fn contradiction(&self, graph: &Graph) -> Option<String> {
+        let show = |ids: &[Id]| {
+            let terms: Vec<String> = ids.iter().map(|&i| graph.dict().term(i).to_string()).collect();
+            terms.join(" ")
+        };
+        let two_classes = self.types_of.iter().find_map(|(&e, types)| {
+            let clash = |&a: &Id| types.iter().find(|&&b| self.oracle.is_disjoint(a, b));
+            types.iter().find_map(|a| clash(a).map(|&b| show(&[e, *a, b])))
+        });
+        two_classes.or_else(|| {
+            graph
+                .iter_ids()
+                .find(|&[s, p, o]| {
+                    self.provably_excluded(p, Side::Head, s)
+                        || self.provably_excluded(p, Side::Tail, o)
+                })
+                .map(|t| show(&t))
+        })
+    }
 }
 
 /// Run the full 2×2 P0 ablation matrix on `text` (RDF of `format`). For each cell:
@@ -1443,6 +1478,130 @@ fn restrict_to_train(graph: &Graph, splits: &Splits) -> Graph {
     Graph::from_parts(graph.dict().clone(), kept)
 }
 
+// ---- Upper ontologies as arms ------------------------------------------------------------
+
+/// The held-out part that [`run_arms`] ranks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RankedPart {
+    /// For choosing settings.
+    Valid,
+    /// For the result.
+    Test,
+}
+
+/// One arm of [`run_arms`] with one seed.
+#[derive(Clone, Debug)]
+pub struct ArmRun {
+    /// The seed of the split, the start values and the negative samples.
+    pub seed: u64,
+    /// Every wrong entity is a candidate. This shows what the entailed types do as training
+    /// triples.
+    pub all_candidates: Metrics,
+    /// Without the candidates that the disjoint classes of the arm rule out.
+    pub masked: Metrics,
+    /// The share of the candidates that they rule out.
+    pub ruled_out: f64,
+}
+
+/// Compare ways to place the classes of one graph under more general ones: does an upper ontology
+/// help a model to find missing links?
+///
+/// `overlays` has one Turtle document per arm. Only its `rdfs:subClassOf` and `owl:disjointWith`
+/// axioms between named classes are used, and the declarations of its classes; everything else
+/// is left out. An empty overlay is the baseline: the graph with its own classes.
+///
+/// For each seed, all arms share the split of the asserted triples, the entities to rank and the
+/// rule for the negative samples. They differ in two things. The model learns from the
+/// types that the overlay entails, and the disjoint classes rule out candidates as under
+/// [`EvalConfig::gufo_prior`]. That switch itself has no effect here: every arm is measured both
+/// ways.
+///
+/// The negative samples take the domain and range of a relation from the graph without the
+/// overlay. [`TypeConstraints::mine`] on the graph with it would add the new superclasses, and
+/// with a common root every entity would fit every relation.
+///
+/// Returns the runs of each arm, in the order of `overlays` and `seeds`. An overlay that
+/// contradicts the asserted triples is an error, because its mask would rule out right answers.
+pub fn run_arms(
+    base: &str,
+    format: &str,
+    overlays: &[&str],
+    cfg: EvalConfig,
+    seeds: &[u64],
+    part: RankedPart,
+) -> Result<Vec<Vec<ArmRun>>, String> {
+    let (dict, triples) = Graph::parse_to_triples(base, format)?;
+    let arms = overlays
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let mut dict = dict.clone();
+            let axioms = class_axioms(text, &mut dict).map_err(|e| format!("overlay {i}: {e}"))?;
+            let mut all = triples.clone();
+            all.extend(&axioms);
+            let closed = materialise_closure(dict.clone(), all, cfg.profile).graph;
+            match UfoMask::build(&closed, cfg.gufo_ns).contradiction(&closed) {
+                Some(why) => Err(format!("overlay {i} contradicts the graph: {why}")),
+                None => Ok((dict, axioms)),
+            }
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let mut runs = vec![Vec::with_capacity(seeds.len()); arms.len()];
+    for &seed in seeds {
+        let mut tcfg = cfg.train;
+        tcfg.seed = seed;
+        let mut held_out = HeldOut::new(&dict, &triples, &cfg, seed ^ 0xF00D);
+        if part == RankedPart::Valid {
+            held_out.splits.test = std::mem::take(&mut held_out.splits.valid);
+        }
+        let signatures = TypeConstraints::mine(&held_out.closed_train);
+        for ((dict, axioms), runs) in arms.iter().zip(&mut runs) {
+            let mut learn: Vec<[Id; 3]> = held_out.asserted_train.iter_ids().collect();
+            learn.extend(axioms);
+            let graph = materialise_closure(dict.clone(), learn, cfg.profile).graph;
+            let mut constraints = TypeConstraints::mine(&graph);
+            constraints.take_signatures(&graph, &signatures, &held_out.closed_train, |p| {
+                !held_out.splits.schema_preds.contains(&p)
+            });
+            let (model, _) = train(&graph, &constraints, tcfg);
+            let mask = UfoMask::build(&graph, cfg.gufo_ns);
+            let measure = |mask| evaluate(&model, &held_out.splits, cfg.long_tail_threshold, mask).0;
+            runs.push(ArmRun {
+                seed,
+                all_candidates: measure(None),
+                masked: measure(Some(&mask)),
+                ruled_out: mask.share_ruled_out(&held_out.splits),
+            });
+        }
+    }
+    Ok(runs)
+}
+
+/// The class axioms of a Turtle document, with their terms added to `dict`.
+fn class_axioms(text: &str, dict: &mut Dict) -> Result<Vec<[Id; 3]>, String> {
+    const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
+    const OWL: &str = "http://www.w3.org/2002/07/owl#";
+    let (from, triples) = Graph::parse_to_triples(text, "turtle")?;
+    let named = |id: Id| match from.term(id) {
+        oxrdf::Term::NamedNode(n) => Some(n.into_string()),
+        _ => None,
+    };
+    let mut axioms = Vec::new();
+    for [s, p, o] in triples {
+        let (Some(s), Some(p), Some(o)) = (named(s), named(p), named(o)) else {
+            continue;
+        };
+        let axiom = p.strip_prefix(RDFS) == Some("subClassOf")
+            || p.strip_prefix(OWL) == Some("disjointWith")
+            || (p == SCHEMA_PREDICATES[0] && o.strip_prefix(OWL) == Some("Class"));
+        if axiom {
+            axioms.push([dict.intern_iri(&s), dict.intern_iri(&p), dict.intern_iri(&o)]);
+        }
+    }
+    Ok(axioms)
+}
+
 // ---- Synthetic gUFO slice ---------------------------------------------------------------------
 
 /// Build a **small synthetic gUFO-typed graph** for the gUFO slice of the eval.
@@ -2099,6 +2258,143 @@ mod tests {
         let asserted: FxHashSet<[Id; 3]> = run.asserted_train.iter_ids().collect();
         assert_eq!(asserted.len(), splits.train.len() + 3);
         assert!(asserted.is_subset(&train));
+    }
+
+    /// Workers who know each other and own tools, with a declared signature for each relation.
+    fn workers_and_tools() -> String {
+        let mut ttl = String::from(
+            "@prefix ex: <http://ex/> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+             ex:knows rdfs:domain ex:Worker ; rdfs:range ex:Worker .\n\
+             ex:owns rdfs:domain ex:Worker ; rdfs:range ex:Tool .\n",
+        );
+        for i in 0..60 {
+            ttl += &format!("ex:w{i} a ex:Worker . ex:t{i} a ex:Tool .\n");
+            for step in [1, 2, 5] {
+                ttl += &format!("ex:w{i} ex:knows ex:w{} .\n", (i + step) % 60);
+            }
+            ttl += &format!("ex:w{i} ex:owns ex:t{i} , ex:t{} .\n", (i + 1) % 60);
+        }
+        ttl
+    }
+
+    const PREFIXES: &str = "@prefix ex: <http://ex/> . @prefix up: <http://up/> .\n\
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n";
+
+    /// Both classes under one root, and nothing else that a run may use.
+    fn one_root() -> String {
+        format!(
+            "{PREFIXES} up:overlay a owl:Ontology ; rdfs:seeAlso <http://up/> .\n\
+             up:Thing a owl:Class ; rdfs:label \"Thing\" .\n\
+             ex:Worker rdfs:subClassOf up:Thing . ex:Tool rdfs:subClassOf up:Thing ."
+        )
+    }
+
+    fn quick_arms(overlays: &[&str], part: RankedPart) -> Result<Vec<Vec<ArmRun>>, String> {
+        let mut cfg = EvalConfig::small(0);
+        cfg.train.epochs = 5;
+        run_arms(&workers_and_tools(), "turtle", overlays, cfg, &[1, 2], part)
+    }
+
+    #[test]
+    fn an_empty_overlay_is_the_closed_graph_with_its_own_classes() {
+        let arms = quick_arms(&["", PREFIXES], RankedPart::Test).unwrap();
+        let mut cfg = EvalConfig::small(0);
+        cfg.train.epochs = 5;
+        for (a, b) in arms[0].iter().zip(&arms[1]) {
+            // The fourth cell of the matrix: closure and type-constrained negatives.
+            cfg.train.seed = a.seed;
+            cfg.split_seed = a.seed ^ 0xF00D;
+            let cell = &run_ablation(&workers_and_tools(), "turtle", cfg).unwrap()[3];
+            assert_metrics_bit_equal(&a.all_candidates, &cell.metrics, "the matrix");
+            assert_metrics_bit_equal(&a.all_candidates, &b.all_candidates, "the other arm");
+            // Without disjoint classes there is nothing to rule out.
+            assert_metrics_bit_equal(&a.all_candidates, &a.masked, "the mask");
+            assert_eq!(a.ruled_out, 0.0);
+        }
+        assert_eq!(arms[0].iter().map(|r| r.seed).collect::<Vec<_>>(), [1, 2]);
+        // The two parts are different triples.
+        let valid = quick_arms(&[""], RankedPart::Valid).unwrap();
+        assert_ne!(valid[0][0].all_candidates.mrr, arms[0][0].all_candidates.mrr);
+    }
+
+    #[test]
+    fn disjoint_classes_of_an_overlay_rule_out_candidates() {
+        let above = format!(
+            "{PREFIXES} ex:Worker rdfs:subClassOf up:Agent . ex:Tool rdfs:subClassOf up:Hammer .\n\
+             up:Hammer rdfs:subClassOf up:Object . up:Agent owl:disjointWith up:Object ."
+        );
+        let root = one_root();
+        let arms = quick_arms(&["", &root, &above], RankedPart::Test).unwrap();
+        for ((none, root), above) in arms[0].iter().zip(&arms[1]).zip(&arms[2]) {
+            // All arms answer the same queries.
+            for run in [root, above] {
+                assert_eq!(run.all_candidates.queries, none.all_candidates.queries);
+                assert_eq!(run.masked.queries, none.masked.queries);
+            }
+            // The types of an upper ontology reach the model, with and without disjoint classes.
+            assert_ne!(root.all_candidates.mrr, none.all_candidates.mrr);
+            assert_eq!(root.ruled_out, 0.0);
+            // The candidates are 60 workers, 60 tools, two classes and two relations. Each query
+            // is for a worker or for a tool.
+            assert!((above.ruled_out - 60.0 / 124.0).abs() < 1e-9, "{}", above.ruled_out);
+            assert!(above.masked.mrr > above.all_candidates.mrr);
+        }
+    }
+
+    #[test]
+    fn an_overlay_gives_class_axioms_and_leaves_the_negative_samples_alone() {
+        let (dict, triples) = Graph::parse_to_triples(&workers_and_tools(), "turtle").unwrap();
+        let mut with = dict.clone();
+        let axioms = class_axioms(&one_root(), &mut with).unwrap();
+        // A class and two places. The header, the label and the link are left out.
+        assert_eq!(axioms.len(), 3);
+        assert!(class_axioms("no turtle", &mut with).is_err());
+
+        let plain = materialise_closure(dict, triples.clone(), Profile::Rdfs).graph;
+        let all = triples.into_iter().chain(axioms).collect();
+        let graph = materialise_closure(with, all, Profile::Rdfs).graph;
+        let id = |s: &str| graph.id_of(&iri(s)).unwrap();
+        let (knows, worker, tool) = (id("http://ex/knows"), id("http://ex/w3"), id("http://ex/t3"));
+        let a = id(SCHEMA_PREDICATES[0]);
+
+        let mut constraints = TypeConstraints::mine(&graph);
+        // With the common root, everything seems to fit.
+        assert!(constraints.admissible_object(knows, tool));
+        let signatures = TypeConstraints::mine(&plain);
+        constraints.take_signatures(&graph, &signatures, &plain, |p| {
+            plain.dict().term(p) != iri(SCHEMA_PREDICATES[0])
+        });
+        assert!(constraints.admissible_object(knows, worker));
+        assert!(constraints.admissible_subject(knows, worker));
+        assert!(!constraints.admissible_object(knows, tool));
+        assert!(!constraints.admissible_subject(knows, tool));
+        // The entailed types are new triples, so their own rule may know the new classes.
+        assert!(constraints.types_of(tool).unwrap().contains(&id("http://up/Thing")));
+        assert!(constraints.admissible_subject(a, tool));
+    }
+
+    #[test]
+    fn an_overlay_that_contradicts_the_graph_is_an_error() {
+        let clash = |axioms: &str| {
+            let overlay = format!("{PREFIXES} {axioms}");
+            quick_arms(&["", &overlay], RankedPart::Test).map(|_| ()).unwrap_err()
+        };
+        // Every worker is in both classes.
+        let two = clash(
+            "ex:Worker rdfs:subClassOf up:A , up:B . up:A owl:disjointWith up:B .",
+        );
+        assert!(two.starts_with("overlay 1 contradicts the graph: <http://ex/w"), "{two}");
+        // A relation whose range is no class of its objects. The closure adds the class, so this
+        // shows only in a graph that is not closed.
+        let ttl = format!(
+            "{PREFIXES} ex:a ex:p ex:b . ex:b a ex:B . ex:p rdfs:range ex:C . ex:B owl:disjointWith ex:C ."
+        );
+        let (dict, triples) = Graph::parse_to_triples(&ttl, "turtle").unwrap();
+        let graph = Graph::from_parts(dict, triples);
+        let found = UfoMask::build(&graph, crate::GUFO_NS).contradiction(&graph);
+        assert_eq!(found.as_deref(), Some("<http://ex/a> <http://ex/p> <http://ex/b>"));
+        assert!(clash("ex:Worker rdfs:subClassOf").starts_with("overlay 1: "));
     }
 
     #[test]

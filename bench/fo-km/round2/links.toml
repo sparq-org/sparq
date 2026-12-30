@@ -1,0 +1,66 @@
+# The graph for the link prediction: which things of our knowledge graph are in it, and which
+# relations the model has to predict. PLAN.md says why.
+
+files = [
+  "crates/sparq-kb/ontology/pkg/pkg.ttl",
+  "crates/sparq-kb/ingest/pkg-instances.ttl",
+  "crates/sparq-kb/ingest/agents-findings.ttl",
+  "crates/sparq-kb/ingest/trust-graph-findings.ttl",
+]
+
+# Things of these classes. Each stands under a class of every ontology, by itself or through its
+# superclass: fabio:Expression is that of pkg:Source and pkg:Document.
+classes = [
+  "pkg:Task",
+  "pkg:Finding",
+  "pkg:Technique",
+  "fabio:Expression",
+  "pkg:Source",
+  "pkg:Document",
+  "pkg:Crate",
+  "pkg:CrateFeature",
+  "pkg:ConformanceSuite",
+]
+
+# A property, the class of its subjects and that of its objects. A property between several pairs
+# of classes is one relation for each pair.
+relations = [
+  ["pkg:dependsOn", "pkg:Task", "pkg:Task"],
+  ["dcterms:isPartOf", "pkg:Task", "pkg:Task"],
+  ["pkg:discoveredFrom", "pkg:Task", "pkg:Task"],
+  ["skos:related", "pkg:Task", "pkg:Task"],
+  ["dcterms:relation", "pkg:Task", "pkg:Source"],
+  ["dcterms:references", "pkg:Source", "pkg:Source"],
+  ["cito:cites", "pkg:Source", "fabio:Expression"],
+  ["cito:citesAsEvidence", "pkg:Finding", "pkg:Source"],
+  ["dcterms:subject", "pkg:Source", "pkg:Technique"],
+  ["dcterms:subject", "pkg:Document", "pkg:Crate"],
+  ["dcterms:requires", "pkg:Crate", "pkg:Crate"],
+  ["pkg:optionallyDependsOn", "pkg:Crate", "pkg:Crate"],
+  ["pkg:devDependsOn", "pkg:Crate", "pkg:Crate"],
+  ["dcterms:isPartOf", "pkg:CrateFeature", "pkg:Crate"],
+  ["dcterms:requires", "pkg:CrateFeature", "pkg:CrateFeature"],
+  ["dcterms:isPartOf", "pkg:ConformanceSuite", "pkg:Crate"],
+]
+
+# Links between things that are left out: the inverse or a copy of a relation above, or a property
+# whose few values are a label and not a link.
+left_out = [
+  "pkg:blockedBy",
+  "dcterms:isReferencedBy",
+  "prov:wasDerivedFrom",
+  "pkg:about",
+  "pkg:status",
+  "pkg:issueType",
+  "pkg:exploredStatus",
+  "pkg:verdict",
+  "pkg:assurance",
+]
+
+[prefixes]
+pkg = "https://sparq.dev/ns/pkg#"
+fabio = "http://purl.org/spar/fabio/"
+dcterms = "http://purl.org/dc/terms/"
+cito = "http://purl.org/spar/cito/"
+skos = "http://www.w3.org/2004/02/skos/core#"
+prov = "http://www.w3.org/ns/prov#"
