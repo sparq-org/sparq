@@ -377,7 +377,7 @@ fn placed<let L: u32, let N: u32>(words: [Field; L], lengths: [Field; L]) -> Bou
     for i in 0..L {
         let window = windows[small_word(used)];
         let power = BYTE_POWERS[small_word(lengths[i])];
-        // Both parts are below 2^48, so this is the split at the length.
+        // Safety: both parts are below 2^48, so this is the split at the length.
         let rest = unsafe { rest_after(window, words[i], power) };
         rest.assert_max_bit_size::<48>();
         assert(window == words[i] + power * rest, "case mapping bytes");
