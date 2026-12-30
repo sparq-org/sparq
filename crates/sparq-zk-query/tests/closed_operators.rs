@@ -1280,6 +1280,8 @@ fn named_graph_engine_interpreter_and_circuit_differential() {
         "SELECT ?s WHERE {GRAPH <urn:sparq:credential:0> {?s <urn:p> ?x} MINUS {GRAPH <urn:sparq:credential:1> {?s <urn:p> ?y FILTER(?y > 1)}}}",
         "SELECT ?g ?v WHERE {GRAPH ?g {VALUES ?x {1} BIND(?x AS ?v)}}",
         "SELECT ?g WHERE {GRAPH ?g {{SELECT DISTINCT ?s WHERE {?s <urn:p> ?x}}}}",
+        "SELECT ?g ?x WHERE {GRAPH ?g {?s <urn:p> ?x FILTER EXISTS {?t <urn:p> ?y FILTER(?y > ?x)}}}",
+        "SELECT ?s ?x WHERE {?s <urn:p> ?x FILTER NOT EXISTS {GRAPH ?g {?t <urn:p> ?y FILTER(?y > ?x)}}}",
     ] {
         let plan=lower(query,B).unwrap();let trace=evaluate(&plan,&data,&FixtureEncoder).unwrap();
         let expected=sparq_engine::query(&engine,query).unwrap();

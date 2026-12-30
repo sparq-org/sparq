@@ -1106,6 +1106,13 @@ impl Plan {
         Ok(())
     }
 
+    pub(crate) fn reserve_every_test(&mut self) -> Result<(), crate::Error> {
+        for (join, passing) in self.tested_pairs.clone() {
+            self.reserve_tested(join, passing)?;
+        }
+        Ok(())
+    }
+
     /// The same room in the tables that a test derives from the pairs: in those
     /// that keep every row, and with `passing` also in those that keep some.
     pub(crate) fn reserve_tested(

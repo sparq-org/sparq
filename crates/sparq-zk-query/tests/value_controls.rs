@@ -266,9 +266,12 @@ fn columns_compare_by_the_operator_table() {
     );
     program.reads(&[&text("b"), &text("a")], Some(false));
     program.reads(&[&typed("1", "integer"), &text("a")], None);
-    let program =
-        Program::new(r#"SELECT ?r { ?s <urn:p> ?x VALUES ?y { "b\u0000" } BIND(?x < ?y AS ?r) }"#);
-    program.reads(&[&text("a")], None);
+    for query in [
+        r#"SELECT ?r { ?s <urn:p> ?x VALUES ?y { "b\u0000" } BIND(?x < ?y AS ?r) }"#,
+        r#"SELECT ?r { ?s <urn:p> ?x BIND(?x < "b\u0000" AS ?r) }"#,
+    ] {
+        Program::new(query).reads(&[&text("a")], None);
+    }
     support::complete(gate);
 }
 

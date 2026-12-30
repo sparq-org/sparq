@@ -354,6 +354,8 @@ impl Builder {
     }
 
     fn capture_rows(&mut self, id: NodeId) -> Result<u32, Error> {
+        // A table of pairs already has the room that a test of them needs.
+        self.plan.reserve_every_test()?;
         let rows = self.bound_public_rows(id)?;
         // ASK paths can already have a complete private member domain.
         // Install it before unrolling one capture per outer slot.
