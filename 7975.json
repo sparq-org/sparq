@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7959, which is before it: both change gui/app/ gui/e2e-playwright/",
+ "note": "waits for #7969, which is before it: both change crates/sparq-zk-exact-wasm/",
  "side_check_ok": "",
  "state": "waiting"
 }
