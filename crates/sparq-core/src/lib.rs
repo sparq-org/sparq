@@ -1170,6 +1170,13 @@ impl Graph {
             }
             "trig" | "application/trig" => {
                 nesting::check(bytes)?;
+                #[cfg(feature = "native-ttl")]
+                {
+                    if ttl::parse_trig_folded(bytes, None, &mut dict, &mut triples).is_some() {
+                        return Ok((dict, triples));
+                    }
+                    (dict, triples) = Default::default();
+                }
                 for q in TriGParser::new().for_slice(bytes) {
                     let q = q.map_err(|e| e.to_string())?;
                     push_triple!(&q.subject, &q.predicate, &q.object);
@@ -1279,6 +1286,13 @@ impl Graph {
             }
             "trig" | "application/trig" => {
                 nesting::check(bytes)?;
+                #[cfg(feature = "native-ttl")]
+                {
+                    if ttl::parse_trig_folded(bytes, Some(base), &mut dict, &mut triples).is_some() {
+                        return Ok((dict, triples));
+                    }
+                    (dict, triples) = Default::default();
+                }
                 let parser = TriGParser::new()
                     .with_base_iri(base)
                     .map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
@@ -1410,6 +1424,14 @@ impl Graph {
         use oxrdf::GraphName;
         use std::collections::HashMap;
         let bytes = text.as_bytes();
+        #[cfg(feature = "native-ttl")]
+        if is_trig_format(format) {
+            nesting::check(bytes)?;
+            if let Some(graphs) = ttl::parse_trig(bytes, base) {
+                let build = |(key, dict, ids)| (key, Self::build(dict, ids));
+                return Ok(Self::from_graphs(graphs.into_iter().map(build)));
+            }
+        }
         // `groups` is in first-occurrence order of graph keys; `index` maps a key to its slot so
         // repeated references to the same graph append to one bucket without re-ordering.
         let mut groups: Vec<(Option<Term>, Vec<[Term; 3]>)> = Vec::new();
@@ -1574,10 +1596,17 @@ impl Graph {
             .par_iter_mut()
             .map(|(_, partials)| (rows(partials) < SMALL_GRAPH).then(|| build(std::mem::take(partials))))
             .collect();
+        Self::from_graphs(per_graph.into_iter().zip(built).map(|((key, partials), sub)| {
+            (key, sub.unwrap_or_else(|| build(partials)))
+        }))
+    }
+
+    /// The dataset of these graphs. The one without a name is the default graph.
+    #[cfg(feature = "native-ttl")]
+    fn from_graphs(graphs: impl IntoIterator<Item = (Option<nt::GraphKey>, Graph)>) -> Graph {
         let mut main: Option<Graph> = None;
         let mut named: Vec<(Term, Graph)> = Vec::new();
-        for ((key, partials), sub) in per_graph.into_iter().zip(built) {
-            let sub = sub.unwrap_or_else(|| build(partials));
+        for (key, sub) in graphs {
             match key {
                 None => main = Some(sub),
                 Some(k) => named.push((k.to_term(), sub)),
@@ -10771,6 +10800,13 @@ fn has_triple_term(bytes: &[u8]) -> bool {
 /// closes a TriG block, and the last statement of a block may lack its dot.
 #[cfg(feature = "parallel")]
 fn is_one_statement(unit: &[u8]) -> bool {
+    statement_break(unit) == Some(unit.len())
+}
+
+/// The first dot with something after it that ends a statement, or the first brace that is not part
+/// of `{| |}`. The length if there is neither, and `None` if a string, an IRI or a comment is open.
+#[cfg(feature = "parallel")]
+fn statement_break(unit: &[u8]) -> Option<usize> {
     let find = |from: usize, needle: &[u8]| {
         let at = memchr::memmem::find(unit.get(from..)?, needle)?;
         Some(from + at + needle.len())
@@ -10802,22 +10838,19 @@ fn is_one_statement(unit: &[u8]) -> bool {
             }
             b'{' if rest.starts_with(b"{|") => Some(i + 2),
             b'|' if rest.starts_with(b"|}") => Some(i + 2),
-            b'{' | b'}' => None,
+            b'{' | b'}' => return Some(i),
             b'.' if matches!(
                 rest.get(1),
                 Some(b' ' | b'\t' | b'\n' | b'\r' | b'#' | b'@')
             ) || is_sparql_directive_start(unit, i + 1) =>
             {
-                None
+                return Some(i);
             }
             _ => Some(i + 1),
         };
-        match next {
-            Some(next) => i = next,
-            None => return false,
-        }
+        i = next?;
     }
-    i == unit.len()
+    (i == unit.len()).then_some(i)
 }
 
 #[cfg(feature = "parallel")]
@@ -11208,7 +11241,7 @@ fn scan_graph_label(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 /// (sq-ev37) A scanned TriG top-level unit: one statement's byte span `[start, end)`,
-/// the graph it belongs to (`None` = default graph; `Some((s, e))` = the verbatim label byte-span),
+/// the block it stands in (`None` = no block; `Some((s, e))` = the verbatim label byte-span),
 /// and how many directive spans precede it (its chunk's preamble = `dirs[..dirs_before]`).
 #[cfg(feature = "parallel")]
 struct TrigStmt {
@@ -11219,7 +11252,7 @@ struct TrigStmt {
 }
 
 /// (sq-ev37) Split a TriG dataset into independently-parseable chunks for the
-/// chunk-parallel in-memory loader, or `None` to fall back to the serial oxttl path. This is the
+/// chunk-parallel in-memory loader, or `None` to fall back to the serial path. This is the
 /// TriG twin of [`turtle_chunks`]: it reuses the SAME statement-terminator scanning
 /// ([`next_terminator`]) and directive-snapshot machinery (Turtle `@prefix`/`@base` and SPARQL
 /// `PREFIX`/`BASE` spans, replayed verbatim into each chunk), and adds the TriG-specific structure:
@@ -11227,13 +11260,13 @@ struct TrigStmt {
 /// 1. **Graph routing context per statement.** A top-level unit is a directive, a DEFAULT-graph
 ///    triple (`subj … .`), or a graph BLOCK — `{ … }` (default graph), `label { … }`, or
 ///    `GRAPH label { … }`. While inside a block every statement is routed to that block's graph;
-///    the closing `}` returns to the top level. Each statement records its graph as the verbatim
-///    label byte-span (or `None`).
+///    the closing `}` returns to the top level. Each statement records its block as the verbatim
+///    label byte-span, or `None` at the top level.
 /// 2. **Block-open/close + headers as units.** The `label {` / `GRAPH label {` header and the
-///    closing `}` are consumed as structural tokens (not statements). A chunk that carries a run of
-///    statements from graph `G` is re-wrapped as `label { … }` (the verbatim label), so oxttl
-///    re-parses it back into `G`. This lets a single large block split across many chunks while
-///    each chunk stays a self-contained, re-parseable TriG fragment.
+///    closing `}` are consumed as structural tokens (not statements). Each run of statements from
+///    graph `G` in a chunk is re-wrapped as `label { … }` (the verbatim label), so the parser puts
+///    it back into `G`. This lets a single large block split across many chunks, and a chunk hold
+///    many small blocks, while it stays a self-contained, re-parseable TriG fragment.
 ///
 /// Then [`parse_trig_chunk`] parses each chunk into per-graph buckets and the loader merges them
 /// with the SAME per-graph [`merge_partials`] the N-Quads fast path uses — so blank-node + prefix
@@ -11256,7 +11289,7 @@ fn trig_chunks(bytes: &[u8], base: Option<&str>, target: usize) -> Option<Vec<Ve
     }
     let n = bytes.len();
     let triple_terms = has_triple_term(bytes);
-    // The end of the statement at `start`. A brace in it closes its block without a dot.
+    // The end of the statement at `start` outside of the blocks.
     let statement_end = |start: usize| {
         let end = next_terminator(bytes, start)?;
         let unit = &bytes[start..end];
@@ -11264,11 +11297,29 @@ fn trig_chunks(bytes: &[u8], base: Option<&str>, target: usize) -> Option<Vec<Ve
             memchr::memchr2(b'{', b'}', unit).is_some() || (triple_terms && has_triple_term(unit));
         (!suspect || is_one_statement(unit)).then_some(end)
     };
+    // The end of the statement at `start` inside a block, whose last statement needs no dot.
+    let mut brace = None;
+    let mut end_in_block = |start: usize| {
+        // The scan stops at the next closing brace, so that it does not run on into other blocks.
+        if brace.is_none_or(|at| at < start) {
+            brace = Some(memchr::memchr(b'}', &bytes[start..]).map_or(n, |at| start + at));
+        }
+        if let Some(end) = next_terminator(&bytes[..brace?], start) {
+            if !(triple_terms && has_triple_term(&bytes[start..end])) {
+                return Some(end);
+            }
+        }
+        let end = start + statement_break(&bytes[start..])?;
+        match bytes.get(end)? {
+            b'.' => Some(end + 1),
+            b'}' => Some(end),
+            _ => None,
+        }
+    };
     let mut dirs: Vec<(usize, usize)> = Vec::new();
     let mut stmts: Vec<TrigStmt> = Vec::new();
-    // `None` at depth 0 (top level); `Some(label_span)` inside a block (label_span `None` ⇒ the
-    // anonymous `{ … }` default-graph block).
-    let mut cur_graph: Option<Option<(usize, usize)>> = None;
+    // `None` at depth 0 (top level), the span of the label inside a block.
+    let mut cur_graph: Option<(usize, usize)> = None;
     let mut j = skip_ws_comments(bytes, 0);
     while j < n {
         match cur_graph {
@@ -11276,7 +11327,7 @@ fn trig_chunks(bytes: &[u8], base: Option<&str>, target: usize) -> Option<Vec<Ve
             Some(label) => {
                 if bytes[j] == b'}' {
                     // No chunk would check the label of an empty block.
-                    if label.is_some() && stmts.last().is_none_or(|stmt| stmt.graph != label) {
+                    if label.0 < label.1 && stmts.last().is_none_or(|stmt| stmt.graph != Some(label)) {
                         return None;
                     }
                     cur_graph = None;
@@ -11287,8 +11338,8 @@ fn trig_chunks(bytes: &[u8], base: Option<&str>, target: usize) -> Option<Vec<Ve
                 if bytes[j] == b'@' || is_sparql_directive_start(bytes, j) {
                     return None;
                 }
-                let end = statement_end(j)?;
-                stmts.push(TrigStmt { start: j, end, graph: label, dirs_before: dirs.len() });
+                let end = end_in_block(j)?;
+                stmts.push(TrigStmt { start: j, end, graph: Some(label), dirs_before: dirs.len() });
                 j = skip_ws_comments(bytes, end);
             }
             // ── Top level: directive, graph block, or a default-graph triple. ─────────────────
@@ -11306,9 +11357,9 @@ fn trig_chunks(bytes: &[u8], base: Option<&str>, target: usize) -> Option<Vec<Ve
                         dirs.push((j, end));
                         j = skip_ws_comments(bytes, end);
                     }
-                    // Anonymous default-graph block `{ … }`.
+                    // Anonymous default-graph block `{ … }`, whose label is empty.
                     b'{' => {
-                        cur_graph = Some(None);
+                        cur_graph = Some((j, j));
                         j = skip_ws_comments(bytes, j + 1);
                     }
                     // A stray `}` at top level is malformed → serial.
@@ -11323,7 +11374,7 @@ fn trig_chunks(bytes: &[u8], base: Option<&str>, target: usize) -> Option<Vec<Ve
                         if bytes.get(at_brace) != Some(&b'{') {
                             return None; // `GRAPH` not followed by `label {` — malformed.
                         }
-                        cur_graph = Some(Some((after_kw, label_end)));
+                        cur_graph = Some((after_kw, label_end));
                         j = skip_ws_comments(bytes, at_brace + 1);
                     }
                     // `triplesOrGraph`: a leading SIMPLE label token. If the next significant byte
@@ -11334,7 +11385,7 @@ fn trig_chunks(bytes: &[u8], base: Option<&str>, target: usize) -> Option<Vec<Ve
                         if let Some(label_end) = scan_graph_label(bytes, j) {
                             let at = skip_ws_comments(bytes, label_end);
                             if bytes.get(at) == Some(&b'{') {
-                                cur_graph = Some(Some((j, label_end)));
+                                cur_graph = Some((j, label_end));
                                 j = skip_ws_comments(bytes, at + 1);
                                 continue;
                             }
@@ -11378,52 +11429,47 @@ fn trig_chunks(bytes: &[u8], base: Option<&str>, target: usize) -> Option<Vec<Ve
         pre
     };
 
-    // Partition statements into ~target contiguous groups. A group must share BOTH the directive
-    // snapshot AND the graph context (so the chunk's preamble and `label { … }` wrapper are well
-    // defined) — split a group at any change of either.
+    // Partition statements into ~target contiguous groups with the same directives. Each run of
+    // statements from one graph gets its own block again.
     let per = (stmts.len() / target.max(1)).max(1);
     let mut chunks: Vec<Vec<u8>> = Vec::new();
     let mut replayed = 0;
-    let mut idx = 0;
-    while idx < stmts.len() {
-        let dirs_before = stmts[idx].dirs_before;
-        let graph = stmts[idx].graph;
-        let group_start = stmts[idx].start;
-        let mut end_i = (idx + per).min(stmts.len());
-        for (k, stmt) in stmts.iter().enumerate().take(end_i).skip(idx + 1) {
-            if stmt.dirs_before != dirs_before || stmt.graph != graph {
-                end_i = k;
-                break;
-            }
-        }
-        let body_end = stmts[end_i - 1].end;
-        let mut chunk = snapshot(dirs_before);
+    let mut rest = &stmts[..];
+    while let Some(first) = rest.first() {
+        let group = &rest[..per.min(rest.len())];
+        let same = group.iter().take_while(|stmt| stmt.dirs_before == first.dirs_before);
+        let (group, after) = rest.split_at(same.count());
+        rest = after;
+        let mut chunk = snapshot(first.dirs_before);
         replayed += chunk.len();
         if replayed > replay_limit(bytes) {
             return None;
         }
-        match graph {
-            // Default-graph statements: emit them bare (a valid TriG document body).
-            None => {
-                chunk.extend_from_slice(&bytes[group_start..body_end]);
-                // At the end of its input the parser drops part of an escaped name that touches
-                // the dot. The serial parse does so at the end of the document only.
-                if body_end < n {
-                    chunk.push(b'\n');
+        for run in group.chunk_by(|a, b| a.graph == b.graph) {
+            let body_end = run[run.len() - 1].end;
+            let body = &bytes[run[0].start..body_end];
+            match run[0].graph {
+                // Default-graph statements: emit them bare (a valid TriG document body).
+                None => {
+                    chunk.extend_from_slice(body);
+                    // At the end of its input the parser drops part of an escaped name that touches
+                    // the dot. The serial parse does so at the end of the document only.
+                    if body_end < n {
+                        chunk.push(b'\n');
+                    }
                 }
-            }
-            // Block statements: re-wrap in `label { … }` so oxttl re-parses them back into the
-            // right graph. The label bytes are replayed VERBATIM (blank-node labels and prefixed
-            // names included), so graph identity is preserved across chunks.
-            Some((ls, le)) => {
-                chunk.extend_from_slice(&bytes[ls..le]);
-                chunk.extend_from_slice(b" {\n");
-                chunk.extend_from_slice(&bytes[group_start..body_end]);
-                chunk.extend_from_slice(b"\n}\n");
+                // Block statements: re-wrap in `label { … }` so the parser puts them back into the
+                // right graph. The label bytes are replayed VERBATIM (blank-node labels and prefixed
+                // names included), so graph identity is preserved across chunks.
+                Some((ls, le)) => {
+                    chunk.extend_from_slice(&bytes[ls..le]);
+                    chunk.extend_from_slice(b" {\n");
+                    chunk.extend_from_slice(body);
+                    chunk.extend_from_slice(b"\n}\n");
+                }
             }
         }
         chunks.push(chunk);
-        idx = end_i;
     }
     Some(chunks)
 }
@@ -11437,7 +11483,7 @@ fn is_graph_keyword(bytes: &[u8], k: usize) -> bool {
 }
 
 /// (sq-ev37) Parse one self-contained TriG chunk into per-graph buckets — the per-chunk
-/// worker for [`Graph::load_trig_chunked`], the oxttl analogue of [`nt::parse_quads_chunk`]. Routes
+/// worker for [`Graph::load_trig_chunked`], the analogue of [`nt::parse_quads_chunk`]. Routes
 /// each quad's triple to a bucket keyed by its graph name (`None` = default graph), interning S/P/O
 /// into that bucket's OWN partial dict (the graph NAME is the routing key, never interned), in
 /// first-occurrence order within the chunk — exactly the input shape the per-graph
@@ -11445,12 +11491,15 @@ fn is_graph_keyword(bytes: &[u8], k: usize) -> bool {
 /// the loader can redo the document serially.
 #[cfg(feature = "parallel")]
 #[allow(clippy::type_complexity)]
-fn parse_trig_chunk(bytes: &[u8]) -> Result<Vec<(Option<nt::GraphKey>, Dict, Vec<[Id; 3]>)>, String> {
+fn parse_trig_chunk(bytes: &[u8]) -> Result<nt::QuadBuckets, String> {
     use oxrdf::GraphName;
     use std::collections::HashMap;
-    let mut buckets: Vec<(Option<nt::GraphKey>, Dict, Vec<[Id; 3]>)> = Vec::new();
-    let mut index: HashMap<Option<nt::GraphKey>, usize> = HashMap::new();
     nesting::check(bytes)?;
+    if let Some(graphs) = ttl::parse_trig(bytes, None) {
+        return Ok(graphs);
+    }
+    let mut buckets = nt::QuadBuckets::new();
+    let mut index: HashMap<Option<nt::GraphKey>, usize> = HashMap::new();
     for q in TriGParser::new().for_slice(bytes) {
         let q = q.map_err(|e| e.to_string())?;
         let key = match q.graph_name {
@@ -13978,7 +14027,7 @@ mod tests {
             }
             let quads = graphs(&sizes);
             let loaded = pool.install(|| Graph::load_nquads_chunked(quads.as_bytes(), 8)).unwrap();
-            let serial = Graph::load_dataset_serial(&quads, "nquads").unwrap();
+            let serial = Graph::load_dataset_serial(&quads, "nquads", None).unwrap();
             let names = |graph: &Graph| -> Vec<_> { graph.named.iter().map(|(name, _)| name.clone()).collect() };
             assert_eq!(names(&loaded), names(&serial));
             assert_eq!(names(&loaded).len(), sizes.len() - 1);
@@ -14360,13 +14409,19 @@ mod tests {
         }
         let trig = [
             // The last statement of a block needs no dot.
-            (":g { :s :p :o }\n", "", false),
-            (
-                ":g { :s :p :o . :s :p :o2 }\n@prefix : <http://b/> .\n",
-                "",
-                false,
-            ),
-            ("{ :s :p :o }\n", "", false),
+            (":g { :s :p :o }\n", "", true),
+            (":g { :s :p :o . :s :p :o2 }\n@prefix : <http://b/> .\n", "", true),
+            ("{ :s :p :o }\n", "", true),
+            (":g{:s :p 1.}:h{:s :p 1.:s :p 2}{:s :p 1}\n", ":g { :s :p 1 }", true),
+            (":g { :s :p <http://a/{}>, \"}\", '''{'}''' # }\n}\n", "", true),
+            (":g { :s :p <<( :a :b \"x>y\" )>> } # \"\n", "", true),
+            (":g { :s :p :o ~ :r {| :q 1 |} } { << :s :p :o >> :q 1 }\n", "", true),
+            // An open block, or a brace that belongs nowhere.
+            ("", ":g { :s :p :o", false),
+            ("", ":g { :s :p :o . ", false),
+            (":g { :s :p { :o } }\n", "", false),
+            (":g { :s :p :o } }\n", "", false),
+            (":g { :s :p \"} }\n", "", false),
             (":g { :s :p \"}\", <http://a/{}> . # }\n}\n", "", true),
             (":g { :s :p :o {| :q \"|}\" |} . }\n", "", true),
             // Only the top level may have directives.
@@ -14413,6 +14468,33 @@ mod tests {
                 assert_eq!(chunks_match_serial(&text, true, target), split, "{text}");
             }
         }
+        // A cut in one of these comments would turn the rest of it into a statement.
+        let comments = ":s :p <<( :a :b \"x>y\" )>> . # \" a. :s :p :comment .\n".repeat(40);
+        for (text, split) in [
+            (format!("{comments}{rows}"), false),
+            (format!(":g {{ {comments} }}"), true),
+        ] {
+            let text = format!("{SCOPE_HEADER}{text}");
+            assert_eq!(chunks_match_serial(&text, true, 1000), split);
+        }
+    }
+
+    /// The fast parser stops in the middle of these documents. What it read until there must not
+    /// be loaded twice.
+    #[test]
+    fn a_document_that_the_fast_parser_leaves_is_read_from_its_start() {
+        let text = "@prefix : <http://a/> .\n:s :p :o .\n_:a..b :p 1 .\n";
+        assert!(Graph::parse_to_triples(text, "turtle").is_err());
+        let text = "@prefix : <http://a/> .\n:s :p :o .\nGRAPH[]{ :s :p 1 }\n";
+        for loaded in [
+            Graph::parse_to_triples(text, "trig"),
+            Graph::parse_to_triples_with_base(text, "trig", "http://b/"),
+        ] {
+            let (dict, triples) = loaded.unwrap();
+            assert_eq!((dict.len(), triples.len()), (3, 2));
+        }
+        let dataset = Graph::load_dataset(text, "trig").unwrap();
+        assert_eq!((dataset.len(), dataset.named.len(), dataset.named[0].1.len()), (1, 1, 1));
     }
 
     /// The parser drops part of such a name at the end of its input only.
@@ -14521,7 +14603,7 @@ mod tests {
                 if trig && random(6) == 0 {
                     // Sometimes the last statement of a block has no dot.
                     if open && random(4) == 0 {
-                        text += ":s :p :o";
+                        text += rows[random(kinds)].trim_end_matches([' ', '.']);
                     }
                     text += if open {
                         "} "

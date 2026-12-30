@@ -1,9 +1,9 @@
-//! The fast Turtle parser. It interns each term straight from the document, without the tokens and
-//! terms that `oxttl` builds on the way.
+//! The fast parser of Turtle and TriG. It interns each term straight from the document, without the
+//! tokens and terms that `oxttl` builds on the way.
 //!
 //! # `oxttl` has the last word
 //!
-//! [`parse`] either reads a whole document exactly as `oxttl` does or declines it, and then the
+//! It either reads a whole document exactly as `oxttl` does or declines it, and then the
 //! loader hands the document to `oxttl`. So this parser needs no error messages, and it can leave
 //! out what hardly any document contains. What it must never do is accept a document that `oxttl`
 //! refuses, or read it differently. Where `oxttl` departs from the Turtle grammar, as it does for
@@ -18,12 +18,14 @@
 //! terms can get other ids.
 
 use crate::dict::{Dict, Id};
+use crate::nt::{GraphKey, QuadBuckets};
 use memchr::{memchr, memchr2, memchr3};
 use oxiri::Iri;
 use oxrdf::vocab::{rdf, xsd};
 use oxrdf::{BlankNode, Literal};
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 /// How deep lists, property lists, reified triples and triple terms may nest. Each level uses stack.
 const MAX_NESTING: usize = 128;
@@ -36,25 +38,38 @@ pub(crate) fn parse(
     dict: &mut Dict,
     rows: &mut Vec<[Id; 3]>,
 ) -> Option<()> {
-    let text = std::str::from_utf8(document).ok()?;
-    let base = match base {
-        Some(base) => Some(Iri::parse(base.to_owned()).ok()?),
-        None => None,
-    };
-    let mut parser = Parser {
-        text,
-        bytes: text.as_bytes(),
-        at: 0,
-        base,
-        prefixes: FxHashMap::default(),
-        expanded: String::new(),
-        dict,
-        rows,
-    };
-    while parser.next().is_some() {
-        parser.statement()?;
-    }
-    Some(())
+    Parser::new(document, base, dict, rows)?.document()
+}
+
+/// [`parse`] for a TriG document, with the triples of all its graphs in `rows`.
+pub(crate) fn parse_trig_folded(
+    document: &[u8],
+    base: Option<&str>,
+    dict: &mut Dict,
+    rows: &mut Vec<[Id; 3]>,
+) -> Option<()> {
+    let mut parser = Parser::new(document, base, dict, rows)?;
+    parser.trig = true;
+    parser.document()
+}
+
+/// The graphs of a TriG document: the default graph, then each named graph with a triple in the
+/// order of their first triples. `None` leaves the document to `oxttl`.
+pub(crate) fn parse_trig(document: &[u8], base: Option<&str>) -> Option<QuadBuckets> {
+    let (mut dict, mut rows) = (Dict::new(), Vec::new());
+    let mut parser = Parser::new(document, base, &mut dict, &mut rows)?;
+    parser.trig = true;
+    parser.named = Some(Named::default());
+    parser.document()?;
+    let mut graphs = parser.named.take()?.graphs;
+    graphs.insert(0, (None, dict, rows));
+    Some(graphs)
+}
+
+#[derive(Default)]
+struct Named {
+    graphs: QuadBuckets,
+    index: HashMap<GraphKey, usize>,
 }
 
 /// The IRI of a prefix.
@@ -72,11 +87,47 @@ struct Parser<'a, 'd> {
     prefixes: FxHashMap<&'a str, Namespace>,
     /// The last IRI that had to be put together.
     expanded: String,
+    /// The graph that is read at the moment.
     dict: &'d mut Dict,
     rows: &'d mut Vec<[Id; 3]>,
+    trig: bool,
+    /// The other graphs of a TriG document, unless their triples go to the same place.
+    named: Option<Named>,
 }
 
-impl<'a> Parser<'a, '_> {
+impl<'a, 'd> Parser<'a, 'd> {
+    fn new(
+        document: &'a [u8],
+        base: Option<&str>,
+        dict: &'d mut Dict,
+        rows: &'d mut Vec<[Id; 3]>,
+    ) -> Option<Self> {
+        let text = std::str::from_utf8(document).ok()?;
+        let base = match base {
+            Some(base) => Some(Iri::parse(base.to_owned()).ok()?),
+            None => None,
+        };
+        Some(Self {
+            text,
+            bytes: text.as_bytes(),
+            at: 0,
+            base,
+            prefixes: FxHashMap::default(),
+            expanded: String::new(),
+            dict,
+            rows,
+            trig: false,
+            named: None,
+        })
+    }
+
+    fn document(&mut self) -> Option<()> {
+        while self.next().is_some() {
+            self.statement()?;
+        }
+        Some(())
+    }
+
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.at).copied()
     }
@@ -153,18 +204,101 @@ impl<'a> Parser<'a, '_> {
                 self.at += 7;
                 return self.version();
             }
+            b'G' | b'g' if self.trig && keyword(b"graph") => {
+                self.at += 5;
+                self.next()?;
+                let name = self.graph_name()?;
+                return self.graph(Some(name));
+            }
+            b'{' if self.trig => return self.graph(None),
+            _ if self.trig => {
+                let start = self.at;
+                let name = self.graph_name();
+                if name.is_some() && self.next()? == b'{' {
+                    return self.graph(name);
+                }
+                self.at = start;
+            }
             _ => {}
         }
-        let (subject, alone) = match self.peek()? {
-            b'[' => self.property_list(0)?,
-            b'(' => (self.collection(0)?, false),
-            b'<' if self.bytes[self.at..].starts_with(b"<<") => (self.reified_triple(0)?, true),
-            _ => (self.name_or_label()?, false),
-        };
-        if !(alone && self.next()? == b'.') {
-            self.predicates(subject, 0)?;
-        }
+        self.triples()?;
         self.expect(b".")
+    }
+
+    /// The triples of a subject.
+    fn triples(&mut self) -> Option<()> {
+        // What can follow a subject that says something by itself.
+        let (subject, ends): (_, &[u8]) = match self.peek()? {
+            b'[' => match self.property_list(0)? {
+                (node, true) => (node, b".}"),
+                (node, false) => (node, b""),
+            },
+            b'(' => (self.collection(0)?, b""),
+            b'<' if self.bytes[self.at..].starts_with(b"<<") => (self.reified_triple(0)?, b"."),
+            _ => (self.name_or_label()?, b""),
+        };
+        if ends.contains(&self.next()?) {
+            return Some(());
+        }
+        self.predicates(subject, 0)
+    }
+
+    // TriG
+
+    /// The name of a graph, or else a subject.
+    fn graph_name(&mut self) -> Option<GraphKey> {
+        match self.peek()? {
+            b'[' => {
+                self.at += 1;
+                self.expect(b"]")?;
+                Some(GraphKey::Blank(BlankNode::default().into_string()))
+            }
+            b'_' => Some(GraphKey::Blank(self.label()?.to_owned())),
+            _ => {
+                self.iri()?;
+                Some(GraphKey::Iri(self.expanded.clone()))
+            }
+        }
+    }
+
+    /// `{…}`, with the `name` in front of it.
+    fn graph(&mut self, name: Option<GraphKey>) -> Option<()> {
+        let slot = match (&mut self.named, name) {
+            (Some(Named { graphs, index }), Some(name)) => {
+                Some(*index.entry(name).or_insert_with_key(|name| {
+                    graphs.push((Some(name.clone()), Dict::new(), Vec::new()));
+                    graphs.len() - 1
+                }))
+            }
+            _ => None,
+        };
+        self.switch(slot);
+        self.expect(b"{")?;
+        while !self.eat(b"}") {
+            self.triples()?;
+            if !self.eat(b".") {
+                self.expect(b"}")?;
+                break;
+            }
+        }
+        self.switch(slot);
+        // A graph without triples is not there. One that had some before is not the last.
+        if let (Some(Named { graphs, index }), Some(slot)) = (&mut self.named, slot) {
+            if graphs[slot].2.is_empty() {
+                let (name, ..) = graphs.pop()?;
+                index.remove(&name?);
+            }
+        }
+        Some(())
+    }
+
+    /// Exchanges the current graph with the one in `slot`.
+    fn switch(&mut self, slot: Option<usize>) {
+        if let (Some(named), Some(slot)) = (&mut self.named, slot) {
+            let (_, dict, rows) = &mut named.graphs[slot];
+            std::mem::swap(self.dict, dict);
+            std::mem::swap(self.rows, rows);
+        }
     }
 
     fn prefix(&mut self) -> Option<()> {
@@ -207,7 +341,7 @@ impl<'a> Parser<'a, '_> {
                 return Some(());
             }
             while self.eat(b";") {}
-            if matches!(self.next()?, b'.' | b']' | b'|') {
+            if matches!(self.next()?, b'.' | b']' | b'|' | b'}') {
                 return Some(());
             }
         }
@@ -237,7 +371,8 @@ impl<'a> Parser<'a, '_> {
     /// An IRI, a name with a prefix or a blank node label.
     fn name_or_label(&mut self) -> Option<Id> {
         if self.peek()? == b'_' {
-            self.label()
+            let label = self.label()?;
+            Some(self.dict.intern_blank(label))
         } else {
             self.name()
         }
@@ -386,7 +521,7 @@ impl<'a> Parser<'a, '_> {
     /// What follows a `~`.
     fn reifier(&mut self) -> Option<Id> {
         match self.next()? {
-            b'~' | b'{' | b'>' | b',' | b';' | b'.' | b']' | b'|' => Some(self.anonymous()),
+            b'~' | b'{' | b'>' | b',' | b';' | b'.' | b']' | b'|' | b'}' => Some(self.anonymous()),
             _ => self.name_or_label(),
         }
     }
@@ -453,6 +588,18 @@ impl<'a> Parser<'a, '_> {
         }
         expand(&mut self.expanded, namespace, &local, check)?;
         Some(self.dict.intern_iri(&self.expanded))
+    }
+
+    /// Puts the IRI or the name with a prefix at the cursor into `expanded`.
+    fn iri(&mut self) -> Option<()> {
+        if self.peek()? == b'<' {
+            self.expanded = self.iri_ref()?.into_owned();
+            return Some(());
+        }
+        let prefix = self.prefix_name()?;
+        let (local, check) = self.local_name()?;
+        let namespace = self.prefixes.get(prefix)?;
+        expand(&mut self.expanded, namespace, &local, check)
     }
 
     /// `<…>`, resolved.
@@ -583,7 +730,7 @@ impl<'a> Parser<'a, '_> {
         Some((local, check))
     }
 
-    fn label(&mut self) -> Option<Id> {
+    fn label(&mut self) -> Option<&'a str> {
         self.expect(b"_:")?;
         let start = self.at;
         let first = self.char_at(start)?;
@@ -601,7 +748,7 @@ impl<'a> Parser<'a, '_> {
             }
             self.at += c.len_utf8();
         }
-        Some(self.dict.intern_blank(&self.text[start..self.at]))
+        Some(&self.text[start..self.at])
     }
 
     // Literals
@@ -690,18 +837,8 @@ impl<'a> Parser<'a, '_> {
             }
             b'^' => {
                 self.expect(b"^^")?;
-                if self.next()? == b'<' {
-                    self.expanded = self.iri_ref()?.into_owned();
-                } else {
-                    let prefix = self.prefix_name()?;
-                    let (local, check) = self.local_name()?;
-                    expand(
-                        &mut self.expanded,
-                        self.prefixes.get(prefix)?,
-                        &local,
-                        check,
-                    )?;
-                }
+                self.next()?;
+                self.iri()?;
                 if self.expanded == rdf::LANG_STRING.as_str()
                     || self.expanded == rdf::DIR_LANG_STRING.as_str()
                 {

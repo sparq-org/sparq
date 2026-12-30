@@ -123,10 +123,10 @@ shared = []
 iri-fast = ["dep:oxiri"]
 # Shared SPARQL IRI()/URI() resolution, independent of the RDF parser features.
 iri-resolution = ["dep:oxiri", "dep:spargebra"]
-# The fast Turtle parser of the `ttl` module. `parallel` turns it on, so native builds have it. A
-# document that it declines, such as one with a syntax error, goes to `oxttl` as before. Browser
-# builds leave it out, because it makes them larger. `oxiri` and `memchr` are there anyway, through
-# `oxttl`.
+# The fast parser of Turtle and TriG in the `ttl` module. `parallel` turns it on, so native builds
+# have it. A document that it declines, such as one with a syntax error, goes to `oxttl` as before.
+# Browser builds leave it out, because it makes them larger. `oxiri` and `memchr` are there anyway,
+# through `oxttl`.
 native-ttl = ["dep:oxiri", "dep:memchr"]
 
 [dependencies]

@@ -401,8 +401,8 @@ pub fn load_reader_parallel<R: std::io::Read + Send>(reader: R, format: &str) ->
 // deterministic generator, so a malformed IRI can never be wrong-accepted into the store.
 // The `oxiri` dep is already in-tree (via oxttl), so the feature adds zero new compilation.
 
-// Turtle is read by the parser of `sparq_core`'s `ttl` module, which interns each term straight
-// from the document. It hands every document that it can't read to `oxttl`, such as one with a
+// Turtle and TriG are read by the parser of `sparq_core`'s `ttl` module, which interns each term
+// straight from the document. It hands every document that it can't read to `oxttl`, such as one with a
 // syntax error. So the documents that load, their triples and the error messages are those of
 // `oxttl`. Anonymous blank nodes get random labels, as from `oxttl`. The `parallel` feature turns
 // the parser on. A build without it, such as one for the browser, uses only `oxttl` unless it has

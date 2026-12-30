@@ -2,13 +2,19 @@
 //! document and to read the same triples from it.
 
 use crate::dict::{Dict, Id};
-use oxrdf::{NamedOrBlankNode, Term};
+use crate::nt::GraphKey;
+use oxrdf::{GraphName, NamedOrBlankNode, Term};
 use std::collections::HashMap;
 
 /// The triples that this parser reads from `text`, unless it declines.
 fn fast(text: &[u8], base: Option<&str>) -> Option<Vec<[Term; 3]>> {
     let (mut dict, mut rows) = (Dict::new(), Vec::new());
     super::parse(text, base, &mut dict, &mut rows)?;
+    Some(terms(&dict, &rows))
+}
+
+/// The `rows` of a graph with their terms.
+fn terms(dict: &Dict, rows: &[[Id; 3]]) -> Vec<[Term; 3]> {
     // Triple terms are found through their parts.
     for id in 1..=dict.len() as Id {
         let term = dict.term(id);
@@ -17,7 +23,7 @@ fn fast(text: &[u8], base: Option<&str>) -> Option<Vec<[Term; 3]>> {
             "a query for {term} does not find it"
         );
     }
-    Some(rows.iter().map(|row| row.map(|id| dict.term(id))).collect())
+    rows.iter().map(|row| row.map(|id| dict.term(id))).collect()
 }
 
 /// The triples that `oxttl` reads from it, and which the loader stored before.
@@ -27,14 +33,58 @@ fn reference(text: &[u8], base: Option<&str>) -> Result<Vec<[Term; 3]>, String> 
     Ok(rows.iter().map(|row| row.map(|id| dict.term(id))).collect())
 }
 
+/// The graphs of a TriG document with their names, the default graph first.
+type Graphs = Vec<(Option<Term>, Vec<[Term; 3]>)>;
+
+/// The graphs that this parser reads from `text`, unless it declines.
+fn fast_trig(text: &[u8], base: Option<&str>) -> Option<Graphs> {
+    let (mut dict, mut rows) = (Dict::new(), Vec::new());
+    let folded = super::parse_trig_folded(text, base, &mut dict, &mut rows);
+    let graphs = super::parse_trig(text, base);
+    assert_eq!(folded.is_some(), graphs.is_some());
+    let graphs: Graphs = graphs?
+        .iter()
+        .map(|(name, dict, rows)| (name.as_ref().map(GraphKey::to_term), terms(dict, rows)))
+        .collect();
+    let all: Vec<_> = graphs.iter().flat_map(|graph| graph.1.clone()).collect();
+    assert_eq!(canonical(&terms(&dict, &rows)), canonical(&all));
+    Some(graphs)
+}
+
+/// The graphs that `oxttl` reads from it.
+fn reference_trig(text: &[u8], base: Option<&str>) -> Result<Graphs, String> {
+    let mut parser = oxttl::TriGParser::new();
+    if let Some(base) = base {
+        parser = parser.with_base_iri(base).map_err(|e| e.to_string())?;
+    }
+    let mut graphs = vec![(None, Vec::new())];
+    for quad in parser.for_slice(text) {
+        let quad = quad.map_err(|e| e.to_string())?;
+        let name = match quad.graph_name {
+            GraphName::DefaultGraph => None,
+            GraphName::NamedNode(node) => Some(Term::NamedNode(node)),
+            GraphName::BlankNode(node) => Some(Term::BlankNode(node)),
+        };
+        let slot = graphs.iter().position(|graph| graph.0 == name);
+        let slot = slot.unwrap_or_else(|| {
+            graphs.push((name, Vec::new()));
+            graphs.len() - 1
+        });
+        let row = [quad.subject.into(), quad.predicate.into(), quad.object];
+        graphs[slot].1.push(row);
+    }
+    Ok(graphs)
+}
+
+/// Random labels are long, and no document here has such a label itself.
+fn is_anonymous(label: &str) -> bool {
+    label.len() > 20 && label.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// The triples in an order and with names of anonymous nodes that do not depend on the parser. Such
 /// a node is named after the triples that it is the subject of. No node can be reached from itself
 /// this way: a node only leads to those inside its brackets and a reifier only to its triple.
 fn canonical(rows: &[[Term; 3]]) -> Vec<String> {
-    /// Random labels are long, and no document here has such a label itself.
-    fn is_anonymous(label: &str) -> bool {
-        label.len() > 20 && label.bytes().all(|byte| byte.is_ascii_hexdigit())
-    }
     fn name(term: &Term, rows: &HashMap<&str, Vec<&[Term; 3]>>) -> String {
         match term {
             Term::BlankNode(node) if is_anonymous(node.as_str()) => {
@@ -82,6 +132,34 @@ fn reads(text: &[u8], base: Option<&str>) -> bool {
     let shown = String::from_utf8_lossy(text);
     match reference(text, base) {
         Ok(expected) => assert_eq!(canonical(&rows), canonical(&expected), "{shown}"),
+        Err(error) => panic!("read a document that oxttl refuses with {error}: {shown}"),
+    }
+    true
+}
+
+/// [`reads`] for a TriG document.
+#[track_caller]
+fn reads_trig(text: &[u8], base: Option<&str>) -> bool {
+    let Some(graphs) = fast_trig(text, base) else {
+        return false;
+    };
+    let shown = String::from_utf8_lossy(text);
+    let canonical_graphs = |graphs: Graphs| -> Vec<_> {
+        let name = |name: Option<Term>| match name {
+            Some(Term::BlankNode(node)) if is_anonymous(node.as_str()) => "[]".to_owned(),
+            name => name.map_or_else(String::new, |name| name.to_string()),
+        };
+        let graphs = graphs.into_iter();
+        graphs
+            .map(|graph| (name(graph.0), canonical(&graph.1)))
+            .collect()
+    };
+    match reference_trig(text, base) {
+        Ok(expected) => assert_eq!(
+            canonical_graphs(graphs),
+            canonical_graphs(expected),
+            "{shown}"
+        ),
         Err(error) => panic!("read a document that oxttl refuses with {error}: {shown}"),
     }
     true
@@ -274,6 +352,115 @@ fn wrong_documents_are_left_to_oxttl() {
         .all(|text| !reads(text, None) && reference(text, None).is_err()));
 }
 
+#[test]
+fn graphs_are_read_here() {
+    for (statement, graphs) in [
+        ("", 1),
+        ("{ }", 1),
+        ("{ :s :p :o } { :s :p :o2 . }", 1),
+        (":s :p :o . { :s2 :p :o . :s3 :p :o } [ :p :o ] . [] :p :o . () :p :o .", 1),
+        (":g { :s :p :o }", 2),
+        ("GRAPH :g { :s :p :o } graph<urn:g>{:s :p :o} Graph\t_:g{:s :p :o.}GRAPH#{\n:g{:s2 a :o}", 4),
+        ("<urn:g>{:s :p :o}_:g{_:g :p _:s}:a.b {:s :p :o}:{:s :p :o}:\\#a{:s :p :o}", 6),
+        ("[] { :s :p :o } [ ]{:s :p :o} GRAPH [] { :s :p :o }", 4),
+        // The first triple decides the place of a graph, and one without triples is not there.
+        (":g { } GRAPH :h { :s :p :o } :g { :s :p :o } :h { } :i { }", 3),
+        (":g { :s :p :o } :h { :s :p :o } :g { :s2 :p :o } { :s3 :p :o }", 3),
+        (
+            ":g { :s :p 1, 1.0, true, \"a\"@en, [ :q :r ; ], ( 1 ), :o ~, :o ~ :r {| :q 1 |} ; }",
+            2,
+        ),
+        (":g { [ :p :o ] } :g { [ :p :o ] . } :g { [ :p :o ] :q :r } { [] :p :o ; ; }", 2),
+        (":g { << :s :p :o >> . } :g { << :s :p :o ~ >> :q :r } :g { ( 1 ) :p :o }", 2),
+        (":g { :s :p :o ~ } { :s :p :o, :o ~ :r ~}", 2),
+        (":g { :s :p 1. } @prefix : <urn:b> . :g { :s :p 1.}", 3),
+        ("prefix graph: <urn:g> graph:a { graph:b graph:c graph:d } graph:a a graph:e .", 2),
+        ("@prefix g: <urn:g> . g:a a g:b . g: { } G: a g:c .", 1),
+    ] {
+        let statement = statement.replace("\\t", "\t").replace("\\n", "\n");
+        let text = format!("{PREFIXES}PREFIX G: <urn:G> {statement}");
+        assert!(reads_trig(text.as_bytes(), None), "{statement}");
+        let read = fast_trig(text.as_bytes(), None).unwrap();
+        assert_eq!(read.len(), graphs, "{statement}");
+        assert!(read[0].0.is_none() && read[1..].iter().all(|graph| !graph.1.is_empty()));
+    }
+    let relative = b"<g> { <#s> <p> <../o> } GRAPH <g> { <> <p> <o> BASE <http://b/> }";
+    assert!(!reads_trig(relative, Some("http://base/x/y")));
+    let relative = b"<g> { <#s> <p> <../o> } BASE <http://b/> GRAPH <g> { <> <p> <o> }";
+    assert!(reads_trig(relative, Some("http://base/x/y")));
+    assert_eq!(
+        fast_trig(relative, Some("http://base/x/y")).unwrap().len(),
+        3
+    );
+}
+
+/// `oxttl` refuses all of these but the last.
+#[test]
+fn wrong_graphs_are_left_to_oxttl() {
+    for statement in [
+        "{",
+        "}",
+        "{ :s :p :o",
+        "{ :s :p :o ",
+        "{ :s :p :o . . }",
+        "{ . }",
+        "{ :s }",
+        "{ :s :p }",
+        "{ [] }",
+        "{ :s :p :o } .",
+        "{ :s :p :o ] }",
+        "{ :g { :s :p :o } }",
+        "{ GRAPH :g { :s :p :o } }",
+        "{ graph :p :o }",
+        "{ PREFIX a: <urn:a> }",
+        "{ @prefix a: <urn:a> . }",
+        "{ :s :p :o @base <urn:a> . }",
+        "{| :s :p :o |}",
+        ":g {| :s :p :o |}",
+        ":g { :s :p :o |}",
+        ":g :s :p :o .",
+        ":g . { :s :p :o }",
+        "unknown:g { :s :p :o }",
+        "<relative> { :s :p :o }",
+        "\"g\" { :s :p :o }",
+        "a { :s :p :o }",
+        "() { :s :p :o }",
+        "[ :p :o ] { :s :p :o }",
+        "<< :s :p :o >> { :s :p :o }",
+        "GRAPH { :s :p :o }",
+        "GRAPH :g",
+        "GRAPH :g :s :p :o .",
+        "GRAPH :g :s :p :o }",
+        "GRAPH [ :p :o ] { :s :p :o }",
+        "GRAPH ( 1 ) { :s :p :o }",
+        "GRAPH GRAPH :g { :s :p :o }",
+        "GRAPHS :g { :s :p :o }",
+        "@graph :g { :s :p :o }",
+        "[ :p :o ] }",
+        "[ :p :o } .",
+        ":s :p :o }",
+        ":s :p :o ; }",
+        ":s :p :o ~ }",
+        ":s :p ( 1 } ) .",
+        "{ << :s :p :o >> }",
+    ] {
+        let text = format!("{PREFIXES}{statement}");
+        assert!(!reads_trig(text.as_bytes(), None), "{statement}");
+        assert!(
+            reference_trig(text.as_bytes(), None).is_err(),
+            "{statement}"
+        );
+        assert!(!reads_statement(statement), "{statement}");
+    }
+    // A graph is not Turtle.
+    for statement in ["{ :s :p :o }", ":g { :s :p :o }", "GRAPH :g { }", "[] { }"] {
+        assert!(!reads_statement(statement), "{statement}");
+    }
+    let rare = format!("{PREFIXES}GRAPH[]{{ :s :p :o }}");
+    assert!(!reads_trig(rare.as_bytes(), None));
+    assert!(reference_trig(rare.as_bytes(), None).is_ok());
+}
+
 /// Documents that both the grammar and `oxttl` accept, but which are too rare to be read here, or
 /// where only one of them accepts.
 #[test]
@@ -419,6 +606,7 @@ impl Random {
 struct Writer {
     random: Random,
     text: String,
+    trig: bool,
 }
 
 impl Writer {
@@ -637,34 +825,68 @@ impl Writer {
                 "VERSION '1.2'",
                 "@version \"1.2\" .",
             ]),
-            1 => {
+            1..=4 if self.trig => self.graph(),
+            _ => {
+                self.triples();
+                self.token(".");
+            }
+        }
+    }
+
+    fn graph(&mut self) {
+        if self.random.below(3) == 0 {
+            self.any(&["GRAPH ", "graph\n", "Graph#\n"]);
+            self.graph_name();
+        } else if self.random.below(4) > 0 {
+            self.graph_name();
+        }
+        self.token("{");
+        for _ in 0..self.random.below(4) {
+            self.triples();
+            self.token(".");
+        }
+        if self.random.below(2) == 0 {
+            self.triples();
+        }
+        self.token("}");
+    }
+
+    fn graph_name(&mut self) {
+        match self.random.below(4) {
+            0 => self.iri(),
+            1 => self.label(),
+            _ => self.any(&[":g", "<urn:g>", "_:g"]),
+        }
+    }
+
+    /// The triples of a subject.
+    fn triples(&mut self) {
+        match self.random.below(11) {
+            0 => {
                 self.token("[");
                 self.predicates(2);
                 self.token("]");
                 if self.random.below(2) == 0 {
                     self.predicates(2);
                 }
-                self.token(".");
             }
-            2 => {
+            1 => {
                 self.reified(1);
                 if self.random.below(2) == 0 {
                     self.predicates(2);
                 }
-                self.token(".");
             }
             kind => {
                 match kind {
-                    3 => {
+                    2 => {
                         self.token("(");
                         self.term(1, false, true);
                         self.token(")");
                     }
-                    4 | 5 => self.label(),
+                    3 | 4 => self.label(),
                     _ => self.iri(),
                 }
                 self.predicates(2);
-                self.token(".");
             }
         }
     }
@@ -698,12 +920,30 @@ fn damage(random: &mut Random, text: &mut Vec<u8>) {
 
 #[test]
 fn random_documents_are_read_as_oxttl_reads_them() {
+    random_documents(false);
+}
+
+#[test]
+fn random_graphs_are_read_as_oxttl_reads_them() {
+    random_documents(true);
+}
+
+fn random_documents(trig: bool) {
+    let reads = if trig { reads_trig } else { reads };
+    let is_valid = |text: &[u8], base| {
+        if trig {
+            reference_trig(text, base).is_ok()
+        } else {
+            reference(text, base).is_ok()
+        }
+    };
     let runs = std::env::var("TTL_FUZZ_RUNS").map_or(20_000, |runs| runs.parse().unwrap());
     let runs = if cfg!(miri) { 20 } else { runs };
     let seed = std::env::var("TTL_FUZZ_SEED").map_or(1, |seed| seed.parse().unwrap());
     let mut writer = Writer {
         random: Random(seed),
         text: String::new(),
+        trig,
     };
     let (mut read, mut valid, mut damaged_read, mut damaged_valid) = (0, 0, 0, 0);
     for _ in 0..runs {
@@ -718,10 +958,10 @@ fn random_documents_are_read_as_oxttl_reads_them() {
         let base = (writer.random.below(4) > 0).then_some("http://base/a/b?c#d");
         let mut text = writer.text.clone().into_bytes();
         read += usize::from(reads(&text, base));
-        valid += usize::from(reference(&text, base).is_ok());
+        valid += usize::from(is_valid(&text, base));
         damage(&mut writer.random, &mut text);
         damaged_read += usize::from(reads(&text, base));
-        damaged_valid += usize::from(reference(&text, base).is_ok());
+        damaged_valid += usize::from(is_valid(&text, base));
     }
     println!(
         "{read} of {valid} valid documents, and {damaged_read} of {damaged_valid} after damage"
@@ -729,6 +969,7 @@ fn random_documents_are_read_as_oxttl_reads_them() {
     // Some are left to `oxttl`, but not many.
     assert!(read * 10 > valid * 9 && damaged_read * 10 >= damaged_valid * 9);
     assert!(
-        cfg!(miri) || valid > runs / 2 && damaged_valid > runs / 10 && damaged_valid < valid / 2
+        cfg!(miri)
+            || valid > runs * 2 / 5 && damaged_valid > runs / 12 && damaged_valid < valid / 2
     );
 }

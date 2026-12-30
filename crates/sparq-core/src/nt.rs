@@ -48,18 +48,18 @@ const MAX_TRIPLE_TERM_DEPTH: usize = 128;
 /// (sq-25r3) The identity of an N-Quads quad's GRAPH field (4th term): an absolute
 /// IRI or a blank-node label, decoded (escapes resolved) so two byte-different-but-equal graph
 /// references route to the SAME graph. `None` (the default graph) is represented by the absence
-/// of a key, not a variant here. Used purely as a routing key by the chunk-parallel N-Quads
-/// loader — the graph name itself never enters any per-graph dictionary; it becomes the
+/// of a key, not a variant here. Used purely as a routing key by the N-Quads
+/// and TriG loaders — the graph name itself never enters any per-graph dictionary; it becomes the
 /// `oxrdf::Term` stored in the parent graph's `named` vec. `Ord`/`Hash` give a deterministic
 /// per-graph grouping independent of parse order.
-#[cfg(feature = "parallel")]
+#[cfg(feature = "native-ttl")]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum GraphKey {
     Iri(String),
     Blank(String),
 }
 
-#[cfg(feature = "parallel")]
+#[cfg(feature = "native-ttl")]
 impl GraphKey {
     /// Rebuilds the `oxrdf::Term` for the parent graph's `named` entry. `new_unchecked` is sound:
     /// these strings came straight out of a successful parse (the same path the serial loader's
@@ -110,7 +110,8 @@ pub fn parse_quads_chunk(
     }
 }
 
-#[cfg(feature = "parallel")]
+/// The graphs of a document or of a part of it, each with its own dictionary.
+#[cfg(feature = "native-ttl")]
 pub(crate) type QuadBuckets = Vec<(Option<GraphKey>, Dict, Vec<[Id; 3]>)>;
 
 /// Raw source occurrences, before dictionary merging or row deduplication.
