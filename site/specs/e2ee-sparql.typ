@@ -44,6 +44,7 @@
 #let ng = "sparq-e2ee-ng"
 #let broker = "sparq-e2ee-ng-broker"
 #let client = "sparq-e2ee-sync"
+#let queryd = "sparq-e2ee-queryd"
 
 #spec-head()
 
@@ -52,7 +53,8 @@
   still be queried with SPARQL. Clients decrypt the data and evaluate SPARQL locally. Servers
   store and forward ciphertext. #strong[Profile CS] (mandatory) keeps encrypted resources on an
   ordinary HTTP or Solid server. #strong[Profile BR] (optional) lets several writers exchange
-  encrypted SPARQL-CRDT deltas through a relay. The document states what each party learns.
+  encrypted SPARQL-CRDT deltas through a relay. A server can answer queries for others only if it is
+  admitted as a reader. The document states what each party learns.
 ]
 
 #sotd()
@@ -63,7 +65,8 @@
   project (`sq-qhy4`), and production use should wait for it.
 
   No known practical construction evaluates general SPARQL on a server over end-to-end encrypted
-  data without leakage. This document does not claim one: queries run on the client.
+  data without leakage. This document does not claim one: queries run where a reader has decrypted
+  the data.
 ]
 
 = Introduction <sec-introduction>
@@ -82,7 +85,8 @@ his successor, Carol. Each profile below shows what this means for the reading.
 
 == Out of scope
 
-This document does not define server-side decryption, including inside trusted hardware; searchable,
+This document does not define decryption by a storage host or relay, including inside trusted hardware;
+searchable,
 deterministic, order-revealing or homomorphic encryption, or sealed literals in readable graphs (see
 @sec-rationale); or group key agreement.
 
@@ -103,6 +107,7 @@ the application. These labels are the implementation status of this document.
   [#dfn[BR client]], [everything a CS client satisfies, `BR` and `ED` requirements, and Annex A],
   [#dfn[BR client on a pod]], [everything a BR client satisfies, and `POD` requirements],
   [#dfn[Relay]], [`RL` requirements],
+  [#dfn[Query server]], [everything a client of its profile satisfies, and `QS` requirements],
 )
 
 The JSON files in
@@ -624,6 +629,57 @@ additional barrier and not a proof: the pod can ignore them, and a publisher can
 The members of an epoch see each other's uploads, with their times, sizes and signatures of publishers. Under
 a relay they learn the same from the announcements and the blocks.
 
+= A reader that answers queries for others <sec-query-server>
+
+Some programs cannot hold the data or the keys: a web page that shows one number, a device with little
+memory, a service that only speaks the SPARQL Protocol. A server can answer their queries if it can read
+the data. It is then a reader like Bob, and not a server that sees only ciphertext. NextGraph
+#cite("NEXTGRAPH") does the same when it lets a server run the part of the client that decrypts.
+
+End-to-end encryption then ends at this server. It still protects the data from the storage host or relay
+and from the network, as long as the query server is run by somebody else.
+
+#req("QS-1", queryd)[
+  A query server of Profile BR #must refuse a capability with which it could publish or administer the
+  branch.
+]
+
+#req("QS-2", "proposal")[
+  Before an administrator or owner admits a query server, the client #must show this text, or one that
+  discloses no less: "Whoever runs this server can read everything that it is given access to, every query
+  and every answer, and can see who asks and when. Encryption does not protect the data from them. Ending
+  the access of the server does not take back what it has read." The other members #should be told, because
+  nothing in the data shows them who can read it.
+]
+
+#req("QS-3", queryd)[
+  A query server #must answer only callers that present a credential for it, unless its operator chose to
+  let everyone who can connect read the data. It #must refuse requests that would change the data.
+]
+
+#req("QS-4", queryd)[
+  A query server of Profile BR #must stop answering when it learns that an epoch began to which it has no
+  access, and #must give no answers before it has synchronised for the first time after it started. An
+  answer #must name the epoch. It #should name the frontier, the time of the last complete
+  synchronisation, and how many commits are known to be missing or were skipped.
+]
+
+#req("QS-5", "proposal")[
+  In Profile CS a query server #must be a recipient, and #mustnot be the owner or an admitted writer. It
+  #must stop answering when the epoch in the key document is one that it cannot open. An answer #must name
+  the epoch, and #should name the sequence number of the manifest.
+]
+
+A caller has to believe the answers. The server can leave out, invent or delay data, and the caller has no
+signatures to check it with. A caller that needs to rely on an answer has to become a reader and query a
+replica of its own.
+
+To limit what the server can read, put what it is meant to answer from into a collection or branch of
+its own, and admit it only there. To end its access, begin an epoch without it.
+
+Bob's practice wants a web page that shows the readings as a chart. Alice can run a query server herself, or
+admit one that the practice runs. In the second case the practice can read the whole log, not only the chart.
+
 = Encrypted SPARQL-CRDT deltas <sec-delta>
 
 SPARQL-CRDT #cite("SPARQL-CRDT") defines the merge of replicated datasets and leaves authentication and
@@ -894,6 +950,8 @@ devices, and on authentic owner, administrator and recipient keys.
   [Authorised reader],
     [All current resources; under `forward-only`, all earlier versions still stored],
     [The whole branch in the epochs they hold; authors; replica pseudonyms and counters],
+  [Query server that was admitted as a reader (@sec-query-server), and whoever runs it],
+    [As an authorised reader; and all queries and answers, who asks, and when], [As CS],
   [Future joiner],
     [As an authorised reader, including resources written before joining],
     [The state at the snapshot or, with old capabilities, all history; pseudonyms and counters of
@@ -1009,7 +1067,8 @@ member's topics through the connection, account, administrator key and publisher
     keys it holds; a new epoch protects only content from members who know of it; and a read secret that
     leaks later opens all recorded ciphertext of its epoch;
   - for Profile BR, the text of `ED-12`, and that a relay learns more than a storage host does under
-    Profile CS; and
+    Profile CS;
+  - if it can admit a query server, the text of `QS-2`; and
   - the fact that no external cryptographic review exists, for as long as that is so.
 
   It #mustnot claim proven security, forward secrecy or recovery from compromise.
@@ -1027,6 +1086,9 @@ member's topics through the connection, account, administrator key and publisher
   structure. This is left out because the part that is ready to specify does not survive updates or a
   change of epoch, and readers could not check that results are complete and current. Sealed literals are
   also random terms, so two replicas that add the same value would add two different quads.
+- #strong[A server that answers queries is a reader.] The other known ways have the costs above, or ask for
+  trust in the maker of special hardware. That a server can read the data is simple to understand and to
+  consent to, and all of SPARQL works (@sec-query-server).
 - #strong[No new replica identifier for each epoch.] It would hide little, because the old identifiers stay in
   every causal context and commits still name their authors.
 - #strong[Random identifiers and keys.] Content-derived keys would allow deduplication but show the

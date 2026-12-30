@@ -362,6 +362,33 @@ not the systems problem**: key management, sharing, update, and multi-writer sem
 are all still Profile-CS-shaped around the outside. Disposition: two honest paragraphs
 in the spec's "considered and excluded" section, citations, done.
 
+### 3.g A server that is admitted as a reader
+
+*Added in December 2026 for issue #2548, which asked for a variant whose server answers queries, as in
+NextGraph, with its privacy cost.*
+
+**Mechanism.** The members give a server a read capability. It keeps a replica, decrypts it and answers
+SPARQL over HTTP. The storage host or relay still sees only ciphertext. This is how NextGraph does it:
+its [verifier](https://docs.nextgraph.org/en/verifier), the part that decrypts, normally runs in the app,
+and can run on a server that the user gives the capabilities to. "The verifier is the terminal point
+where the E2EE ends."
+
+**Query expressiveness: all of SPARQL**, because the evaluation is over plaintext.
+
+**Leakage profile.** Its operator learns everything that a reader learns, and also every query, every
+answer, who asks and when. That is more than in any option above, but it takes one sentence to say, it
+concerns one named party that the members chose, and the members can end it for new data by beginning an
+epoch without it. If the operator also runs the relay, end-to-end encryption protects nothing from them.
+
+**What it does not give.** Callers cannot check the answers. That needs a replica of their own, or
+proof-carrying answers (§3.e).
+
+**Verdict: specify and ship as an optional role**, not as a profile, and never call the result end-to-end
+encrypted between the members and the callers. The draft has it as "A reader that answers queries for
+others" (`QS-1` to `QS-5`), `sparq-e2ee-queryd` implements it for Profile BR. A trusted execution
+environment could reduce what the operator learns. It adds a hardware vendor to trust and side channels to
+disclose, and nothing here depends on one.
+
 ---
 
 ## 4. Trade-off matrix
@@ -378,6 +405,7 @@ access pattern + sizes/timing only; **T4** = volume/timing only.
 | **(d) DET/ORE** for FILTER/range | Equality/range/ORDER BY server-side | Server | **T0** — frequency+order; broken in practice [NKW15], [GSBNR17], [KKNO16] | Med | Nominally untrusted; effectively exposed | Deployed then broken (CryptDB lineage) | **REJECTED** |
 | **(e) ZK/MPC** over committed data | ZK: small BGP+eq-join+value-FILTER fragment; MPC: federated joins/compare/bounded paths | Prover/holders (**cleartext at owner**) | N/A for storage — **not E2EE**; adds verifiability / in-compute confidentiality | High (commitments, issuers, share lifecycle) | Varies; holders trust each other per model (semi-honest today) | Research-grade, fail-closed, **externally unaudited (sq-qhy4)** | Informative annex only |
 | **(f) FHE** | Notionally full; practically PIR-class | Server (oblivious circuit) | **T4** | High | Untrusted | Impractical for general query today [VJH21] | **REJECTED** (documented) |
+| **(g) Reader** that answers queries | **Full SPARQL** | A server that members admit | Everything a reader sees, plus queries, answers and callers; the relay or host learns no more than without it | Low (one more reader) | **Fully trusted for confidentiality**, and callers trust its answers | Deployed practice (NextGraph) | Shipped as `sparq-e2ee-queryd` |
 
 Reading the matrix honestly: **(a) is the only cell with full expressiveness and
 defensible leakage**; (c) is the only *server-side-query* cell whose leakage can be

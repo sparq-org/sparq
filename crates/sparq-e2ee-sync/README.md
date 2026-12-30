@@ -2,8 +2,7 @@
 
 The client of the E2EE-NG profile: it keeps a replica of one encrypted RDF branch, syncs it
 through an untrusted broker or a Solid pod, and answers SPARQL queries locally. Internal to the sparq
-workspace and opt-in (`publish = false`, not a default member, and no other crate depends on
-it).
+workspace and opt-in (`publish = false`, not a default member).
 
 > **No security guarantee: research-grade and externally unaudited (`sq-qhy4`).** What
 > follows is what the code is designed and tested to do, not a proof.

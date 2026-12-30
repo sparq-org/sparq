@@ -1,0 +1,41 @@
+[package]
+name = "sparq-e2ee-queryd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Opt-in server that the members of an E2EE-NG branch invite as a reader and that answers SPARQL queries over HTTP. Whoever runs it can read the branch. RESEARCH-GRADE, NOT externally audited — production use gated by sq-qhy4."
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+publish = false
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+sparq-e2ee-ng = { path = "../sparq-e2ee-ng" }
+sparq-e2ee-sync = { path = "../sparq-e2ee-sync" }
+# The stack of its worker threads.
+sparq-engine = { path = "../sparq-engine" }
+# The SPARQL Protocol, the result formats and the limits on requests.
+sparq-server = { path = "../sparq-server", default-features = false, features = ["server", "jsonld"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+# The comparison of the callers' token.
+subtle = "2"
+tokio = { version = "1", features = ["net", "rt-multi-thread", "signal", "sync"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+zeroize = "1"
+
+[dev-dependencies]
+sparq-e2ee-ng-broker = { path = "../sparq-e2ee-ng-broker" }
+futures-util = "0.3"
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[[bin]]
+name = "sparq-e2ee-queryd"
+path = "src/main.rs"

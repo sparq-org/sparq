@@ -240,6 +240,7 @@ class Plan(PlannerCase):
             "crates/sparq-crdt/src/lib.rs",
             "crates/sparq-e2ee-ng-broker/src/lib.rs",
             "crates/sparq-e2ee-ng/src/lib.rs",
+            "crates/sparq-e2ee-queryd/src/lib.rs",
             "crates/sparq-e2ee-sync/src/lib.rs",
             "crates/sparq-e2ee-wasm/src/lib.rs",
             "packages/e2ee-sync/src/indexeddb.js",

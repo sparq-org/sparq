@@ -71,6 +71,10 @@
       "had_integration_dir": true,
       "min_tests": 62
     },
+    "sparq-e2ee-queryd": {
+      "had_integration_dir": true,
+      "min_tests": 11
+    },
     "sparq-e2ee-sync": {
       "had_integration_dir": true,
       "min_tests": 75

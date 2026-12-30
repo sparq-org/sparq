@@ -6079,6 +6079,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-e2ee-queryd"
+version = "0.1.10"
+dependencies = [
+ "axum",
+ "futures-util",
+ "serde_json",
+ "sparq-e2ee-ng",
+ "sparq-e2ee-ng-broker",
+ "sparq-e2ee-sync",
+ "sparq-engine",
+ "sparq-server",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tower",
+ "zeroize",
+]
+
+[[package]]
 name = "sparq-e2ee-sync"
 version = "0.1.10"
 dependencies = [

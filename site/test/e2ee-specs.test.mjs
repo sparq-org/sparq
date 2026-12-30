@@ -26,7 +26,7 @@ test("requirement ids are unique, and every id the text mentions is defined", ()
   assert.ok(ids.length > 30);
   assert.equal(new Set(ids).size, ids.length);
   const mentioned = [
-    ...e2ee.matchAll(/`((?:CORE|CS-[A-Z]+|BR|RL|ED|SEC|PRIV|STMT)-\d+)`/g),
+    ...e2ee.matchAll(/`((?:CORE|CS-[A-Z]+|BR|RL|POD|QS|ED|SEC|PRIV|STMT)-\d+)`/g),
   ].map((m) => m[1]);
   assert.ok(mentioned.length > 5);
   for (const id of mentioned) assert.ok(ids.includes(id), `undefined requirement ${id}`);
@@ -37,6 +37,7 @@ test("an implemented requirement names an existing crate", () => {
     ng: "sparq-e2ee-ng",
     broker: "sparq-e2ee-ng-broker",
     client: "sparq-e2ee-sync",
+    queryd: "sparq-e2ee-queryd",
   };
   for (const [name, crate] of Object.entries(crates)) {
     assert.ok(e2ee.includes(`#let ${name} = "${crate}"`));

@@ -60,6 +60,9 @@
     "sparq-e2ee-ng-broker": {
       "floor": 92
     },
+    "sparq-e2ee-queryd": {
+      "floor": 90
+    },
     "sparq-e2ee-sync": {
       "floor": 92
     },
