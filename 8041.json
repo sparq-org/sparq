@@ -5,19 +5,19 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
  "joined": "2026-12-30T07:07:43.646477+00:00",
- "hold_from": "2026-12-30T18:56:12.625727+00:00",
- "reruns": 1,
+ "hold_from": "2026-12-30T18:56:19.476835+00:00",
+ "reruns": 2,
  "built_with": "",
  "fixes_main": "",
- "note": "NOT MERGED #8041: main is broken, waiting for main is not broken: a test for version 0.2.0 needs a fix first, wait for it",
+ "note": "main changed .github/workflows/docs-quality.yml since the green run, so ci-fast and docs-quality were started again.",
  "side_check_ok": "",
  "state": "waiting",
  "requested": [
   52700265328,
-  1
+  2
  ],
  "requested_docs": [
   52700265494,
-  1
+  2
  ]
 }
