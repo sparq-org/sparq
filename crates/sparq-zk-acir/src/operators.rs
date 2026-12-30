@@ -12,7 +12,7 @@ use sparq_merkle_suite::key_class;
 use sparq_zk::Fr;
 use sparq_zk_query::{
     interp::{Table, Trace},
-    plan::{Compare, Expr, Operator, Parameter, Plan, ResultForm, Slot, Var, IN_CAPACITY},
+    plan::{Compare, Expr, Operator, Parameter, Plan, ResultForm, Slot, TermOp, Var, IN_CAPACITY},
     plan_closed::{ClosedOperator as Closed, Predicate},
     Error,
 };
@@ -494,6 +494,9 @@ impl Context<'_> {
                 variable,
                 context: None,
             }) => self.filter(*input, predicate, Some(*variable), schema)?,
+            Operator::Closed(Closed::Compute { input, bindings }) => {
+                self.compute(*input, bindings, schema)?
+            }
             Operator::Closed(Closed::Extend {
                 input,
                 variable,
@@ -959,6 +962,55 @@ impl Context<'_> {
             _ => return Err(Error::Unsupported("ACIR correlated predicate".into())),
         })
     }
+    fn boolean(&self, v: Truth) -> TermWire {
+        let c = self.c;
+        let term = |v: bool| {
+            term::fixed(
+                c,
+                &sparq_merkle_suite::poseidon::term_cell(&oxrdf::Literal::from(v).into(), 0)
+                    .unwrap(),
+            )
+        };
+        let otherwise = choose(c, v.no, term(false), [c.zero(); 8]);
+        choose(c, v.yes, term(true), otherwise)
+    }
+    fn bind(&self, row: &Row, sa: &[Var], values: &[(Var, TermWire)], schema: &[Var]) -> Row {
+        let cell = |&v: &Var| {
+            let value = values.iter().find(|x| x.0 == v).map(|x| x.1);
+            value
+                .or_else(|| lookup(row, sa, v))
+                .unwrap_or([self.c.zero(); 8])
+        };
+        Row {
+            live: row.live,
+            cells: schema.iter().map(cell).collect(),
+        }
+    }
+    /// Columns that hold the equality of two variables. The Noir circuit opens
+    /// both terms, since their keys may not decide it. `compare` refuses a term
+    /// whose key does not decide it.
+    fn compute(&self, id: u32, bindings: &[(Var, Expr)], schema: &[Var]) -> Result<Rows, Error> {
+        let sa = self.schema(id);
+        let variable = |e: &Expr| matches!(e, Expr::Term(Slot::Variable(_)));
+        let row = |r: &Row| {
+            let mut values = Vec::with_capacity(bindings.len());
+            for (v, e) in bindings {
+                let equality = match e {
+                    Expr::Call(TermOp::NumericPredicate, args) => args.get(1),
+                    _ => None,
+                };
+                let Some(e @ Expr::Compare(Compare::Equal, a, b)) = equality else {
+                    return Err(Error::Unsupported("ACIR closed operator".into()));
+                };
+                if !variable(a) || !variable(b) {
+                    return Err(Error::Unsupported("ACIR closed operator".into()));
+                }
+                values.push((*v, self.boolean(self.expr(r, sa, e)?)));
+            }
+            Ok(self.bind(r, sa, &values, schema))
+        };
+        self.input(id).iter().map(row).collect()
+    }
     fn filter(
         &self,
         id: u32,
@@ -968,37 +1020,11 @@ impl Context<'_> {
     ) -> Result<Rows, Error> {
         let c = self.c;
         let sa = self.schema(id);
-        let boolean = |v: bool| {
-            term::fixed(
-                c,
-                &sparq_merkle_suite::poseidon::term_cell(&oxrdf::Literal::from(v).into(), 0)
-                    .unwrap(),
-            )
-        };
         let mut rows = vec![];
         for (index, r) in self.input(id).iter().enumerate() {
             let v = self.predicate(index, r, sa, e)?;
             if let Some(var) = bind {
-                let blank = [c.zero(); 8];
-                let value = choose(
-                    c,
-                    v.yes,
-                    boolean(true),
-                    choose(c, v.no, boolean(false), blank),
-                );
-                rows.push(Row {
-                    live: r.live,
-                    cells: schema
-                        .iter()
-                        .map(|&k| {
-                            if k == var {
-                                value
-                            } else {
-                                lookup(r, sa, k).unwrap_or(blank)
-                            }
-                        })
-                        .collect(),
-                });
+                rows.push(self.bind(r, sa, &[(var, self.boolean(v))], schema));
             } else {
                 rows.push(Row {
                     live: c.mul(r.live, v.yes),
