@@ -1,4 +1,5 @@
 //! Local dateTime accessors and constructors over checked RDF preimages.
+use crate::expr_arith::small_word;
 use crate::ops_lexical::{Opened, integer, literal, string};
 use crate::suite_constants::{DT_DATETIME, DT_DECIMAL, DT_STRING};
 use crate::table::{TermCell, unbound};
@@ -208,23 +209,35 @@ fn component(c: Calendar, op: u8) -> TermCell {
     integer((op == 40) & below, value)
 }
 
+// One or two digits, the point, and the fraction without its trailing zeros. A
+// decimal has at least one fractional digit.
 fn seconds<let L: u32>(date: Parsed<L>) -> TermCell {
+    std::static_assert(L >= 4, "seconds capacity");
     let c = date.parts;
-    let mut text: BoundedVec<u8, L> = BoundedVec::new();
-    if c.second >= 10 { text.push((c.second / 10) as u8 + 48); }
-    text.push((c.second % 10) as u8 + 48);
-    text.push(46);
-    let mut end = c.fraction;
-    for i in 0..L {
-        if (i >= c.fraction) & (i < c.zone) & (date.text.get_unchecked(i) != 48) {
-            end = i + 1;
-        }
+    // Zeros follow the last digit that is kept, so a read may pass the end.
+    let mut memory = [0; L + L];
+    let mut inside = false;
+    let mut end: Field = 0;
+    for j in 0..L {
+        let i = L - 1 - j;
+        let b = date.text.get_unchecked(i);
+        inside = inside | ((i >= c.fraction) & (i < c.zone) & (b != 48));
+        end += inside as Field;
+        memory[i] = if inside { b } else { 0 };
     }
-    // A decimal has at least one fractional digit.
-    if end == c.fraction { text.push(48); }
-    for i in 0..L {
-        if (i >= c.fraction) & (i < end) { text.push(date.text.get_unchecked(i)); }
-    }
+    let ten = (c.second / 10) as u8;
+    let one = (c.second % 10) as u8 + 48;
+    let two = ten != 0;
+    let prefix = 2 + two as u32;
+    let start = c.fraction - prefix;
+    let mut bytes = [0; L];
+    for i in 2..L { bytes[i] = memory[start + i]; }
+    if !inside { bytes[prefix] = 48; }
+    bytes[0] = if two { ten + 48 } else { one };
+    bytes[1] = if two { one } else { 46 };
+    if two { bytes[2] = 46; }
+    let places = if inside { small_word(end) - c.fraction } else { 1 };
+    let text = BoundedVec::from_parts_unchecked(bytes, prefix + places);
     let (_, key) = crate::term_key::decimal(text, DT_DECIMAL, false);
     literal(text, "http://www.w3.org/2001/XMLSchema#decimal".as_bytes(), key)
 }
@@ -307,4 +320,25 @@ fn canonical_date_times_have_any_year() {
     assert_canonical("-0000-06-30T24:00:00".as_bytes(), "0000-07-01T00:00:00".as_bytes());
     assert_canonical("-100000000000000000000-12-31T24:00:00".as_bytes(), "-99999999999999999999-01-01T00:00:00".as_bytes());
     assert_canonical("0044-03-15T09:08:07.12300+14:00".as_bytes(), "0044-03-15T09:08:07.123+14:00".as_bytes());
+}
+
+fn assert_seconds<let N: u32, let M: u32>(date: [u8; N], expected: [u8; M]) {
+    let text = BoundedVec::<u8, N>::from_array(date);
+    let parts = calendar(text, false);
+    assert(parts.class != 0, "test date");
+    let found = seconds(Parsed { text, parts, typed: true, valid: true, beyond: false });
+    let expected = BoundedVec::<u8, M>::from_array(expected);
+    let (_, key) = crate::term_key::decimal(expected, DT_DECIMAL, false);
+    let expected = literal(expected, "http://www.w3.org/2001/XMLSchema#decimal".as_bytes(), key);
+    assert(crate::table::equal_cell(found, expected), "seconds");
+}
+
+#[test]
+fn seconds_keep_every_digit_of_the_fraction() {
+    assert_seconds("2024-02-28T24:00:00".as_bytes(), "0.0".as_bytes());
+    assert_seconds("2024-02-28T12:34:07Z".as_bytes(), "7.0".as_bytes());
+    assert_seconds("2024-02-28T12:34:59.000+05:30".as_bytes(), "59.0".as_bytes());
+    assert_seconds("2024-02-28T12:34:09.0500".as_bytes(), "9.05".as_bytes());
+    assert_seconds("2024-02-28T12:34:10.123456789012345678901-14:00".as_bytes(), "10.123456789012345678901".as_bytes());
+    assert_seconds("-10000-02-28T12:34:30.9".as_bytes(), "30.9".as_bytes());
 }

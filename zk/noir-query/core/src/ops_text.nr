@@ -1,4 +1,5 @@
 //! String and term functions over independently authenticated RDF operands.
+use crate::expr_arith::small_word;
 use crate::expr_core::lane;
 use crate::expr_term as term;
 use crate::ops_closed_extend::{SuiteEncoder, table_cell};
@@ -291,76 +292,164 @@ fn private_search_prefix_fallback() {
     assert_eq(first_match(source, source), 0);
 }
 
-// The public table contains both Rust mappings and the final sigma state
-// transition for each scalar. Equal pages share storage. Page offsets and
-// byte counts are program constants selected by a constrained UTF-8 decode.
-fn lookup<let T: u32>(table: [u128; T], cp: u32) -> u128 {
-    assert(cp <= 0x10ffff);
-    let root = cp >> 10;
-    assert(root < T);
-    let mid = (table[root] as u32) + ((cp >> 5) & 31);
-    assert(mid < T);
-    let leaf = (table[mid] as u32) + (cp & 31);
-    assert(leaf < T);
-    table[leaf]
+// Whether a byte continues a scalar value, and the bits that it adds to one.
+global CONTINUES: [Field; 256] = {
+    let mut out = [0; 256];
+    for b in 128..192 { out[b] = 1; }
+    out
+};
+global SCALAR_BITS: [Field; 256] = {
+    let mut out = [0; 256];
+    for b in 0..256 {
+        let lead = if b < 128 { 0 } else if b < 192 { 128 } else if b < 224 { 192 } else if b < 240 { 224 } else { 240 };
+        out[b] = (b - lead) as Field;
+    }
+    out
+};
+// The bytes of up to six places.
+global BYTE_POWERS: [Field; 7] = [
+    1, 0x100, 0x10000, 0x1000000, 0x100000000, 0x10000000000, 0x1000000000000,
+];
+
+unconstrained fn split_scalar(cp: Field) -> (u32, u32, u32) {
+    let cp = cp as u32;
+    (cp >> 9, (cp >> 4) & 31, cp & 15)
 }
 
+// A public table has a root entry for every block of 512 scalar values below
+// 2^17, one for the block of plane 14 that has format characters, and one for
+// all others, which have no case. Equal pages of the two lower levels share
+// storage. The page offsets are program constants.
+fn case_entry<let T: u32>(table: [u64; T], cp: Field) -> Field {
+    // Safety: the ranges of the parts accept one split.
+    let (block, middle, low) = unsafe { split_scalar(cp) };
+    (block as Field).assert_max_bit_size::<12>();
+    (middle as Field).assert_max_bit_size::<5>();
+    (low as Field).assert_max_bit_size::<4>();
+    assert(cp == (block * 512 + middle * 16 + low) as Field, "scalar value");
+    let root = if block < 256 { block } else if block == 0x700 { 256 } else { 257 };
+    let page = table[root] as Field + middle as Field;
+    table[small_word(table[small_word(page)] as Field + low as Field)] as Field
+}
+
+struct CaseEntry { bytes: Field, length: Field, mode: Field }
+
+unconstrained fn split_entry(entry: Field) -> CaseEntry {
+    let entry = entry as u64;
+    CaseEntry {
+        bytes: (entry & 0xffffffffffff) as Field, length: ((entry >> 48) & 7) as Field, mode: (entry >> 51) as Field,
+    }
+}
+
+unconstrained fn placed_bytes<let L: u32, let N: u32>(words: [Field; L], lengths: [Field; L]) -> ([u8; N], [bool; N]) {
+    let mut out = [0; N];
+    let mut live = [false; N];
+    let mut used = 0;
+    for i in 0..L {
+        let bytes = words[i].to_le_bytes::<32>();
+        for j in 0..lengths[i] as u32 {
+            out[used] = bytes[j];
+            live[used] = true;
+            used = used + 1;
+        }
+    }
+    (out, live)
+}
+
+unconstrained fn rest_after(window: Field, word: Field, power: Field) -> Field {
+    ((window - word) as u128 / power as u128) as Field
+}
+
+// The words one after the other. Word i has lengths[i] <= 6 bytes, the first
+// one lowest, and is below 256^lengths[i].
+fn placed<let L: u32, let N: u32>(words: [Field; L], lengths: [Field; L]) -> BoundedVec<u8, N> {
+    // Safety: each word is compared with the bytes at its place, the places
+    // follow each other, and the bytes after the last one are zero.
+    let (bytes, live) = unsafe { placed_bytes::<L, N>(words, lengths) };
+    // The six bytes from each place.
+    let mut windows = [0; N + 1];
+    for j in 0..N {
+        let k = N - 1 - j;
+        let after = if k + 6 < N { bytes[k + 6] as Field } else { 0 };
+        windows[k] = bytes[k] as Field + 256 * windows[k + 1] - BYTE_POWERS[6] * after;
+    }
+    let mut used: Field = 0;
+    for i in 0..L {
+        let window = windows[small_word(used)];
+        let power = BYTE_POWERS[small_word(lengths[i])];
+        // Both parts are below 2^48, so this is the split at the length.
+        let rest = unsafe { rest_after(window, words[i], power) };
+        rest.assert_max_bit_size::<48>();
+        assert(window == words[i] + power * rest, "case mapping bytes");
+        used += lengths[i];
+    }
+    let mut count: Field = 0;
+    for k in 0..N {
+        if k > 0 { assert(live[k - 1] | !live[k], "case mapping length"); }
+        assert(live[k] | (bytes[k] == 0), "case mapping length");
+        count += live[k] as Field;
+    }
+    assert(count == used, "case mapping length");
+    BoundedVec::from_parts_unchecked(bytes, small_word(used))
+}
+
+// The text is valid UTF-8 with zero padding.
 fn mapped<let L: u32, let T: u32>(
-    input: BoundedVec<u8, L>, table: [u128; T], upper: bool,
+    input: BoundedVec<u8, L>, table: [u64; T], upper: bool,
 ) -> BoundedVec<u8, L * 3> {
-    let mut cp: u32 = 0;
-    let mut raw: u64 = 0;
-    let mut words: [u64; L] = [0; L];
-    let mut context: [u8; L] = [2; L];
+    let mut continues = [0; L + 1];
+    for i in 0..L { continues[i] = CONTINUES[input.get_unchecked(i) as u32]; }
+    let mut words = [0; L];
+    let mut lengths = [0; L];
+    let mut context = [2; L];
     let mut possible_final = [false; L];
     let mut cased = false;
+    // The scalar value so far, its bytes and their number.
+    let mut cp: Field = 0;
+    let mut raw: Field = 0;
+    let mut place: Field = 1;
+    let mut length: Field = 0;
     for i in 0..L {
         let b = input.get_unchecked(i);
-        cp = term::accumulate(cp, b);
-        raw = (raw >> 8) | ((b as u64) << 24);
-        let next = if i + 1 < L { input.get_unchecked(i + 1) } else { 0 };
-        let emit = (i < input.len()) & ((next & 192) != 128);
-        let data = lookup(table, if emit { cp } else { 0 });
-        let mode = if emit { (data >> 102) as u8 } else { 2 };
-        context[i] = mode;
-        possible_final[i] = !upper & emit & (cp == 0x3a3) & cased;
-        cased = if mode == 2 { cased } else { mode == 1 };
-        let mapped = if upper { data >> 51 } else { data };
-        let record = (mapped as u64) & 0x7ffffffffffff;
-        // The original UTF-8 is the suffix of the four-byte window.
-        let unchanged = if cp < 128 { (raw >> 24) | (1 << 48) }
-            else if cp < 2048 { (raw >> 16) | (2 << 48) }
-            else if cp < 65536 { (raw >> 8) | (3 << 48) }
-            else { raw | (4 << 48) };
-        words[i] = if !emit { 0 } else if record == 0 { unchanged } else { record };
+        let inner = continues[i];
+        cp = 64 * inner * cp + SCALAR_BITS[b as u32];
+        place = inner * (256 * place - 1) + 1;
+        raw = inner * raw + place * b as Field;
+        length = inner * length + 1;
+        let emit = (i < input.len()) & (continues[i + 1] == 0);
+        let entry = case_entry(table, if emit { cp } else { 0 });
+        // Safety: the ranges of the parts accept one split.
+        let parts = unsafe { split_entry(entry) };
+        parts.bytes.assert_max_bit_size::<48>();
+        parts.length.assert_max_bit_size::<3>();
+        parts.mode.assert_max_bit_size::<2>();
+        assert(entry == parts.bytes + BYTE_POWERS[6] * (parts.length + 8 * parts.mode), "case mapping entry");
+        // Without a mapping the bytes stay.
+        let same = parts.length == 0;
+        if emit {
+            words[i] = if same { raw } else { parts.bytes };
+            lengths[i] = if same { length } else { parts.length };
+            context[i] = parts.mode;
+        }
+        if !upper {
+            possible_final[i] = emit & (cp == 0x3a3) & cased;
+            cased = if context[i] == 2 { cased } else { context[i] == 1 };
+        }
     }
     if !upper {
         let mut following = false;
         for j in 0..L {
             let i = L - 1 - j;
-            if possible_final[i] & !following { words[i] = (2 << 48) | 0x82cf; }
+            if possible_final[i] & !following { words[i] = 0x82cf; lengths[i] = 2; }
             following = if context[i] == 2 { following } else { context[i] == 1 };
         }
     }
-    // Each replacement has at most six bytes and at most three times the
-    // source length. Zero bytes after a short mapping are overwritten.
-    let mut output = [0; L * 3 + 6];
-    let mut used: u32 = 0;
-    for i in 0..L {
-        let word = words[i];
-        let length = (word >> 48) as u32;
-        assert(length <= 6);
-        for j in 0..6 { output[used + j] = (word >> (j * 8) as u64) as u8; }
-        used = used + length;
-        assert(used <= L * 3);
-    }
-    let mut bytes = [0; L * 3];
-    for i in 0..L * 3 { bytes[i] = output[i]; }
-    BoundedVec::from_parts_unchecked(bytes, used)
+    // Each replacement has at most three times the bytes of its source.
+    placed(words, lengths)
 }
 
 pub fn change_case<let R: u32, let L: u32, let D: u32, let G: u32, let T: u32>(
-    opened: [Opened<L, D, G>; R], table: [u128; T], upper: bool,
+    opened: [Opened<L, D, G>; R], table: [u64; T], upper: bool,
 ) -> [TermCell; R] {
     let mut result = [unbound(); R];
     for i in 0..R {

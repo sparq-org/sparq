@@ -460,13 +460,19 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         .unwrap();
     }
     if let Some(mapping) = plan.unicode_mapping() {
-        writeln!(
-            source,
-            "    let case_table: [u128; {}] = {:?};",
-            mapping.data.len(),
-            mapping.data
-        )
-        .unwrap();
+        for (op, name, table) in [
+            (crate::plan::TermOp::LCase, "lower", &mapping.lower),
+            (crate::plan::TermOp::UCase, "upper", &mapping.upper),
+        ] {
+            if plan.uses_lexical(|used| used == op) {
+                writeln!(
+                    source,
+                    "    let {name}_table: [u64; {}] = {table:?};",
+                    table.len()
+                )
+                .unwrap();
+            }
+        }
     }
     for (i, node) in plan.nodes.iter().enumerate() {
         let schema = &node.output.variables;

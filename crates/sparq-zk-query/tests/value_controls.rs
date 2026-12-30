@@ -600,6 +600,50 @@ fn string_functions_have_the_errors_of_sparql() {
     support::complete(gate);
 }
 
+/// Every length that a mapping can have, the two forms of a final sigma, and
+/// the only format characters above the second plane.
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn case_functions_map_every_kind_of_character() {
+    let Some(gate) = support::gate(
+        "case_functions_map_every_kind_of_character",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let program =
+        Program::new("SELECT ?l ?u { ?a <urn:p> ?x BIND(LCASE(?x) AS ?l) BIND(UCASE(?x) AS ?u) }");
+    let texts = [
+        "ΑΣ ΑΣΑ Σ ΑΣ\u{301}.Α ΑΣ".to_owned(),
+        "Straße ŉ ΐ İ ǅ ﬃ 𐐀𐐨 aB".to_owned(),
+        "A\u{e0001}Σ B\u{e0100}Σ\u{e0020}c 𠀀Σ \u{10fffd}".to_owned(),
+        String::new(),
+        // The longest result.
+        "ΐ".repeat(32),
+        "Ⱥ".repeat(32),
+    ];
+    for pair in texts.chunks(2) {
+        let objects = [text(&pair[0]), text(&pair[1])];
+        let (credential, trace) = program.trace(&[&objects[0], &objects[1]]);
+        let ResultValue::Select { rows, .. } = &trace.result else {
+            panic!("SELECT program")
+        };
+        for text in pair {
+            let cell = |s: String| SuiteEncoder.encode(&Literal::from(s).into()).unwrap();
+            let expected = [cell(text.to_lowercase()), cell(text.to_uppercase())];
+            let row = |row: &Vec<Cell>| row.iter().zip(expected).all(|(a, b)| a.same_term(b));
+            assert!(rows.iter().any(row), "{text}");
+        }
+        program
+            .prover
+            .execute(&program.input(&credential, &trace), "honest")
+            .unwrap_or_else(|e| panic!("{pair:?}: {e}"));
+    }
+    program.exact(&[&text("aΣ")], &text("aς"), &text("aσ"));
+    program.exact(&[&text("ßa")], &text("SSA"), &text("SA"));
+    support::complete(gate);
+}
+
 /// A group with a member that is no string has no concatenation. The holder
 /// cannot reach that answer by a false claim of the datatype of a string.
 #[test]

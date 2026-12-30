@@ -763,8 +763,13 @@ pub(super) fn generate(
                     }
                     if op.case_mapping() {
                         values.push(format!(
-                            "core::ops_text::change_case({}, case_table, {})",
+                            "core::ops_text::change_case({}, {}_table, {})",
                             opened(variable),
+                            if op == TermOp::UCase {
+                                "upper"
+                            } else {
+                                "lower"
+                            },
                             op == TermOp::UCase
                         ));
                         continue;
