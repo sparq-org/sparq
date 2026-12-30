@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7948, which is before it: both change crates/sparq-core/",
+ "note": "NOT MERGED #7953: main is broken, waiting for main is not broken: version 0.2.0 is being prepared from bacc0d9b4, wait for it",
  "side_check_ok": "",
  "state": "waiting"
 }
