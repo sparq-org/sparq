@@ -2,7 +2,6 @@
 //! the parser knows, and sparq answers `bench/sparql-features` with as many rows as Oxigraph.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use oxigraph::io::RdfFormat;
@@ -66,9 +65,8 @@ fn constructs() -> impl Iterator<Item = &'static str> {
 
 /// The `.rq` and `.ru` files of a directory, by file name.
 fn files(dir: &str) -> BTreeMap<String, String> {
-    let dir = root().join("bench").join(dir);
-    let files: BTreeMap<_, _> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+    let files: BTreeMap<_, _> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{dir}: {e}"))
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|x| x == "rq" || x == "ru"))
         .map(|path| {
@@ -76,13 +74,16 @@ fn files(dir: &str) -> BTreeMap<String, String> {
             (name, std::fs::read_to_string(&path).unwrap())
         })
         .collect();
-    assert!(!files.is_empty(), "{}", dir.display());
+    assert!(!files.is_empty(), "{dir}");
     files
 }
 
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
+const OPERATORS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/operators/queries");
+const BUILTINS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/builtins/queries");
+const QUERIES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/sparql-features/queries");
+const UPDATES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/sparql-features/updates");
+const EXPECTED: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/sparql-features/expected-rows.tsv");
 
 /// The debug form of the parsed file, without the strings in it.
 fn algebra(name: &str, text: &str) -> String {
@@ -98,7 +99,7 @@ fn algebra(name: &str, text: &str) -> String {
 #[test]
 fn every_construct_of_the_parser_is_timed() {
     let algebras: Vec<String> =
-        ["operators/queries", "sparql-features/queries", "sparql-features/updates", "builtins/queries"]
+        [OPERATORS, QUERIES, UPDATES, BUILTINS]
             .into_iter()
             .flat_map(files)
             .map(|(name, text)| algebra(&name, &text))
@@ -121,7 +122,7 @@ fn every_construct_of_the_parser_is_timed() {
 
 /// The rows that each file gives on the fixed dataset, from `expected-rows.tsv`.
 fn expected() -> BTreeMap<String, usize> {
-    std::fs::read_to_string(root().join("bench/sparql-features/expected-rows.tsv"))
+    std::fs::read_to_string(EXPECTED)
         .unwrap()
         .lines()
         .filter(|line| !line.starts_with('#'))
@@ -152,14 +153,14 @@ fn sparq_and_oxigraph_give_the_expected_rows() {
 
     let mut sparq = BTreeMap::new();
     let mut oxigraph = BTreeMap::new();
-    for (name, text) in files("sparql-features/queries") {
+    for (name, text) in files(QUERIES) {
         let stem = name.trim_end_matches(".rq").to_owned();
         sparq.insert(stem.clone(), sparq_engine::count(&graph, &text).unwrap_or_else(|e| panic!("{name}: {e}")));
         let results = SparqlEvaluator::new().parse_query(&text).unwrap().on_store(&store).execute().unwrap();
         let QueryResults::Solutions(solutions) = results else { panic!("{name}: not a SELECT query") };
         oxigraph.insert(stem, solutions.map(Result::unwrap).count());
     }
-    for (name, text) in files("sparql-features/updates") {
+    for (name, text) in files(UPDATES) {
         let stem = name.trim_end_matches(".ru").to_owned();
         let mut fork = graph.fork();
         sparq_engine::update_in_place(&mut fork, &text).unwrap_or_else(|e| panic!("{name}: {e}"));
