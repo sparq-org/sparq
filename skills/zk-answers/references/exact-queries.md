@@ -117,12 +117,22 @@ The `conditions` field of `ResourceReport` exposes the same ordered list. With `
 
 | Condition | Checked property |
 |---|---|
+| `FewRows` (`few-rows`) | For each predicate that a pattern names and that has no signed table of its own, every credential of the proof has at most eight statements. |
 | `NoBlankKey` (`no-blank-key`) | A potentially distinguishing sort key, cut candidate or MIN, MAX or SAMPLE choice is free of blank nodes. A hidden key still counts. |
 | `ShortIri` (`short-iri`) | An IRI read by the private short-key comparison for ORDER BY, MIN or MAX fits 30 bytes. A full signed subject order and a verifier sort of released terms have separate rules. |
 | `ShortText` (`short-text`) | Character comparisons, private ordering, extrema, text functions and GROUP_CONCAT use strings or tagged strings up to 12 UTF-8 bytes and exclude opaque literals. Compact intermediate results also have to fit. Equality and sameTerm can compare long identities. |
 | `TotalRange` (`total-range`) | Each SUM or AVG total fits signed 64-bit range for all-`xsd:integer` inputs. Otherwise its absolute value scaled by `10^18` is strictly below `2^125`. Check the total after grouping and DISTINCT and before AVG division. |
 
-Only evaluated operands of live rows count. A prior filter removes a row from later checks. IF and COALESCE skip unselected branches. A cut checks its input before discarding rows. Numeric cancellation is allowed even if an intermediate sum exceeds the final range. The native engine can promote a partial integer overflow to binary64 and produce a different rounded answer. For instance, the exact sum of `9223372036854775807`, `1` and `-9223372036854775807` is one regardless of input order.
+`few-rows` is for queries that read a predicate such as `schema:birthDate` from the whole table of several credentials. The planner asks for it only if the query is refused without it, also with the other conditions, or if the setup would be too large. It counts the statements of every credential in the proof, even if the query makes no use of them, for example in an OPTIONAL. `ResourceReport::steps` has a `compaction` for each predicate. The formats with 256 rows take up to three credentials this way:
+
+```sparql
+PREFIX schema: <https://schema.org/>
+SELECT ?d { ?s schema:birthDate ?d }
+```
+
+The hashes of four such tables alone exceed the setup limit. Issue with `INDEXED_SCHEMA` (`INDEXED3`) to answer such queries over one to four credentials without a condition. A preview from `Plan::with_schema` measures the setup without the checks of a request, so read the list of a request with status, holder or pseudonym checks from `Error::NeededConditions`.
+
+For the other conditions only evaluated operands of live rows count. A prior filter removes a row from later checks. IF and COALESCE skip unselected branches. A cut checks its input before discarding rows. Numeric cancellation is allowed even if an intermediate sum exceeds the final range. The native engine can promote a partial integer overflow to binary64 and produce a different rounded answer. For instance, the exact sum of `9223372036854775807`, `1` and `-9223372036854775807` is one regardless of input order.
 
 The setup, request digest and statement bind the list. The JSON parameters of the request include `dataConditions` only for a nonempty list. The presentation doesn't repeat it. Inspect `VerifierKey::conditions()`, `Evidence::conditions` and the verified `Acceptance::conditions`. Use `Inputs::allow_conditions` for the exact carrier in addition to any separate linkability opt-in. On the comparison adapter, a nonempty list gives `Disclosure::ResultAndConditions` and the declaration's `dataConditions` parameter holds the JSON array as a string. The wallet opts in with `Wallet::allow_conditions`. Both flags default to false.
 

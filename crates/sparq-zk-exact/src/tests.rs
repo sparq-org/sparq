@@ -449,7 +449,7 @@ fn incoming(v: &VerifierKey, artifact: &[u8], stale: &Setup, c: &Imported) {
     let mut malformed: serde_json::Value = serde_json::from_slice(stored.bytes()).unwrap();
     assert_eq!(
         malformed["proofMethod"][0]["parameters"]["profile"],
-        "algebra-bn254-v16"
+        "algebra-bn254-v17"
     );
     malformed["query"] = "invalid query".into();
     let malformed = serde_json::to_vec(&malformed).unwrap();
@@ -457,7 +457,7 @@ fn incoming(v: &VerifierKey, artifact: &[u8], stale: &Setup, c: &Imported) {
     // other request fields and the verifier pin match.
     let current = std::str::from_utf8(stored.bytes()).unwrap();
     let legacy = current.replace(PROFILE, "algebra-bn254-v10");
-    let other = current.replace(PROFILE, "algebra-bn254-v15");
+    let other = current.replace(PROFILE, "algebra-bn254-v16");
     assert_ne!(current, legacy);
     assert_ne!(current, other);
     for case in [

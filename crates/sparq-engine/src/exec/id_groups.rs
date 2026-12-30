@@ -410,8 +410,8 @@ pub(super) struct Terms<'a> {
 struct Member<'a> {
     id: Id,
     key: MemberKey<'a>,
-    /// The term and its exact number, once a comparison has needed them.
-    value: Option<(Value, Option<Dec>)>,
+    /// The term, its length and its exact number, once a comparison has needed them.
+    value: Option<(Value, usize, Option<Dec>)>,
 }
 
 enum MemberKey<'a> {
@@ -432,19 +432,31 @@ impl MemberKey<'_> {
     }
 }
 
+/// The bytes a comparison of a term may look at.
+fn text_len(term: &Term) -> usize {
+    match term {
+        Term::Literal(l) => l.value().len() + l.language().map_or(0, str::len) + l.datatype().as_str().len(),
+        Term::NamedNode(n) => n.as_str().len(),
+        Term::BlankNode(b) => b.as_str().len(),
+        Term::Triple(t) => {
+            let subject = match &t.subject {
+                NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
+                NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
+            };
+            subject + t.predicate.as_str().len() + text_len(&t.object)
+        }
+    }
+}
+
 impl<'a> Terms<'a> {
-    fn value(&self, id: Id, meter: &mut Meter) -> Result<Value, crate::BudgetExceeded> {
+    /// A member's term and its length.
+    fn value(&self, id: Id, meter: &mut Meter) -> Result<(Value, usize), crate::BudgetExceeded> {
         let term = term_of(self.graph, self.local, id).expect("aggregate member id resolves");
-        meter.read(match &term {
-            Term::Literal(l) => l.value().len(),
-            Term::NamedNode(n) => n.as_str().len(),
-            Term::BlankNode(_) => 0,
-            // Anything may be nested in a triple term.
-            _ => 1 << 12,
-        })?;
+        let len = text_len(&term);
+        meter.read(len)?;
         #[cfg(test)]
         BUILT.set(BUILT.get() + 1);
-        Ok(Value::Term(term))
+        Ok((Value::Term(term), len))
     }
 
     fn number(&self, id: Id, meter: &mut Meter) -> Result<Option<Num>, crate::BudgetExceeded> {
@@ -519,17 +531,22 @@ impl<'a> Terms<'a> {
             }
             // Unequal numbers can still round to one float.
             (MemberKey::Number(x), MemberKey::Number(y)) if x != y => return Ok(x.total_cmp(y)),
-            (MemberKey::Time(x), MemberKey::Time(y)) => return Ok(ExactTemporal::compare_total(*x, *y)),
+            (MemberKey::Time(x), MemberKey::Time(y)) => {
+                meter.read(x.timeline.fraction().len().min(y.timeline.fraction().len()))?;
+                return Ok(ExactTemporal::compare_total(*x, *y));
+            }
             _ => {}
         }
         for member in [&mut *a, &mut *b] {
             if member.value.is_none() {
-                let value = self.value(member.id, meter)?;
+                let (value, len) = self.value(member.id, meter)?;
                 let exact = as_numeric(&value).and_then(Num::to_dec);
-                member.value = Some((value, exact));
+                member.value = Some((value, len, exact));
             }
         }
-        let ((x, dx), (y, dy)) = a.value.as_ref().zip(b.value.as_ref()).expect("both were just set");
+        let ((x, len_x, dx), (y, len_y, dy)) = a.value.as_ref().zip(b.value.as_ref()).expect("both were just set");
+        // Tied numbers are read again in full, so the shorter text is not a bound.
+        meter.read(len_x + len_y)?;
         Ok(minmax_order(x, *dx, y, *dy))
     }
 
@@ -577,7 +594,8 @@ impl<'a> Terms<'a> {
         Ok(Answer::Member(best.map_or(NO_ID, |best| best.id)))
     }
 
-    /// Returns false for a bound member without a string form.
+    /// Returns false for a bound member without a string form. A member that would take the text
+    /// beyond the bound on computed strings is refused.
     fn append(
         &self,
         id: Id,
@@ -587,7 +605,11 @@ impl<'a> Terms<'a> {
     ) -> Result<bool, crate::BudgetExceeded> {
         use std::fmt::Write;
         let before = text.as_ref().map_or(0, String::len);
-        let mut push = |parts: std::fmt::Arguments| {
+        let mut push = |len: usize, parts: std::fmt::Arguments| {
+            let grown = text.as_ref().map_or(0, |text| text.len() + sep.len()).saturating_add(len);
+            if !self.local.strings.fits(grown) {
+                return Err(crate::BudgetExceeded::Bytes);
+            }
             let text = match text {
                 Some(text) => {
                     text.push_str(sep);
@@ -596,15 +618,21 @@ impl<'a> Terms<'a> {
                 None => text.insert(String::new()),
             };
             text.write_fmt(parts).expect("writing to a string");
+            Ok(())
         };
         let parts = if is_local(id) { None } else { Some(self.graph.dict().term_parts(id)) };
         match parts {
-            _ if dict::is_inline(id) => push(format_args!("{}", id - dict::INLINE_BASE)),
-            Some(dict::TermParts::Lit { value, .. }) => push(format_args!("{value}")),
-            Some(dict::TermParts::Iri { prefix, suffix }) => push(format_args!("{prefix}{suffix}")),
+            _ if dict::is_inline(id) => {
+                let n = id - dict::INLINE_BASE;
+                push(n.checked_ilog10().unwrap_or(0) as usize + 1, format_args!("{n}"))?
+            }
+            Some(dict::TermParts::Lit { value, .. }) => push(value.len(), format_args!("{value}"))?,
+            Some(dict::TermParts::Iri { prefix, suffix }) => {
+                push(prefix.len() + suffix.len(), format_args!("{prefix}{suffix}"))?
+            }
             _ => {
-                let Some(value) = string_form(&self.value(id, meter)?) else { return Ok(false) };
-                push(format_args!("{value}"));
+                let Some(value) = string_form(&self.value(id, meter)?.0) else { return Ok(false) };
+                push(value.len(), format_args!("{value}"))?;
             }
         }
         meter.read(text.as_ref().map_or(0, String::len) - before)?;
@@ -624,18 +652,17 @@ impl Work {
     pub(super) fn group(&mut self, terms: &Terms, plan: &Plan, members: &[Id]) -> Result<Answer, crate::BudgetExceeded> {
         let Work { meter, ids, bits } = self;
         ids.clear();
+        meter.read(members.len())?;
         if matches!(plan.fold, Fold::Min | Fold::Max) {
             return terms.extreme(plan, members.iter().copied(), meter, None);
         }
         let mut members = members;
         if plan.fold == Fold::CountDistinct {
             ids.extend_from_slice(members);
-            meter.read(members.len())?;
             return Ok(Answer::New(Value::Num(Num::Int(distinct_ids(ids, bits).into()))));
         }
         if plan.distinct {
             unique(members, ids);
-            meter.read(members.len())?;
             members = ids;
         }
         let bound = members.iter().copied().filter(|&id| id != NO_ID);
@@ -655,6 +682,7 @@ impl Work {
                 // Consecutive members often repeat one value.
                 let mut last = (NO_ID, None);
                 for id in bound {
+                    meter.read(0)?;
                     if last.0 != id {
                         last = (id, terms.number(id, meter)?);
                     }
@@ -676,37 +704,37 @@ impl Work {
                         return Ok(Answer::New(Value::Error));
                     }
                 }
-                Answer::New(Value::Term(Term::Literal(Literal::new_simple_literal(text.unwrap_or_default()))))
+                let text = computed_strings::compact(text.unwrap_or_default());
+                Answer::New(Value::Term(Term::Literal(Literal::new_simple_literal(text))))
             }
         })
     }
 }
 
 impl Computed<'_> {
-    /// DISTINCT uses the same spelling for a borrowed result and an owned term, including
-    /// the language and base direction of a string that kept its tag.
+    /// Two values have the same key when they are the same RDF term, whether the text is
+    /// borrowed or in a term. The value comes last and unescaped, so a key is hardly longer
+    /// than the string. No language tag or datatype contains the quote that ends it.
     fn distinct_key(&self) -> String {
-        use oxrdf::{LiteralRef, NamedNodeRef};
-        match self {
-            Self::Value(v) => value_as_term(v).map_or_else(String::new, |t| t.to_string()),
-            Self::Iri(iri) => NamedNodeRef::new_unchecked(iri).to_string(),
-            Self::Text(s, lang) => {
-                let literal = match lang {
-                    None => LiteralRef::new_simple_literal(s),
-                    Some(slot) => {
-                        let (tag, dir) = dict::split_lang_dir(slot);
-                        match dir.and_then(dict::parse_base_direction) {
-                            Some(d) => {
-                                LiteralRef::new_directional_language_tagged_literal_unchecked(
-                                    s, tag, d,
-                                )
-                            }
-                            None => LiteralRef::new_language_tagged_literal_unchecked(s, tag),
-                        }
-                    }
-                };
-                literal.to_string()
+        fn of_term(t: &Term) -> String {
+            match t {
+                Term::NamedNode(n) => ["<", n.as_str()].concat(),
+                Term::BlankNode(b) => ["_", b.as_str()].concat(),
+                Term::Literal(l) => match (l.language(), l.direction()) {
+                    (Some(tag), Some(dir)) => format!("@{tag}--{dir}\"{}", l.value()),
+                    (Some(tag), None) => ["@", tag, "\"", l.value()].concat(),
+                    _ if l.datatype() == xsd::STRING => ["\"", l.value()].concat(),
+                    _ => ["^", l.datatype().as_str(), "\"", l.value()].concat(),
+                },
+                Term::Triple(t) => format!("T{t}"),
             }
+        }
+        match self {
+            Self::Value(Value::Term(t)) => of_term(t),
+            Self::Value(v) => value_as_term(v).as_ref().map_or_else(String::new, of_term),
+            Self::Iri(iri) => ["<", iri].concat(),
+            Self::Text(s, None) => ["\"", s].concat(),
+            Self::Text(s, Some(slot)) => ["@", slot, "\"", s].concat(),
         }
     }
 
@@ -739,12 +767,16 @@ impl Computed<'_> {
 
 /// Fold in member order, even when the expression can run on several workers. Only DISTINCT
 /// and GROUP_CONCAT retain more than one value after a block.
-fn fold_values<'a>(
+pub(super) fn fold_values<'a>(
     plan: &Plan,
     members: &[u32],
+    cost: usize,
     scratch: Option<usize>,
+    strings: &computed_strings::ComputedStrings,
     eval: impl Fn(&u32) -> Result<Computed<'a>, String> + Sync,
 ) -> Result<Answer, String> {
+    let held_keys = strings.scoped();
+    let mut held_text = strings.scoped();
     let mut seen = WorkSet::new();
     let mut key_bytes = 0usize;
     let mut count = 0;
@@ -754,19 +786,21 @@ fn fold_values<'a>(
     // GROUP_CONCAT has no answer once one member has no value or no string form.
     let mut failed = false;
     let mut live = scratch;
-    computed::evaluate(members, eval, &mut live, |value, live| {
+    computed::evaluate(members, cost, eval, strings, &mut live, |value, live| {
         if let Computed::Value(Value::Unbound | Value::Error) = value {
             sum = None;
             failed = true;
             text = None;
-            return true;
+            held_text = strings.scoped();
+            return Ok(true);
         }
         if plan.distinct || plan.fold == Fold::CountDistinct {
             let key = value.distinct_key();
             let bytes = key.capacity();
             if !seen.insert(key) {
-                return true;
+                return Ok(true);
             }
+            held_keys.add(computed_strings::counted(bytes))?;
             key_bytes += bytes;
         }
         count += 1;
@@ -801,17 +835,22 @@ fn fold_values<'a>(
                         owned.as_deref()
                     }
                 };
-                match (s, &mut text) {
-                    (None, _) => {
-                        failed = true;
-                        text = None;
-                    }
-                    (Some(s), Some(text)) => {
+                let Some(s) = s else {
+                    failed = true;
+                    text = None;
+                    held_text = strings.scoped();
+                    return Ok(true);
+                };
+                let before = text.as_ref().map_or(0, |text| text.len() + sep.len());
+                strings.check_len(before.saturating_add(s.len()))?;
+                match &mut text {
+                    Some(text) => {
                         text.push_str(sep);
                         text.push_str(s);
                     }
-                    (Some(s), None) => text = Some(s.to_owned()),
+                    None => text = Some(s.to_owned()),
                 }
+                held_text.grow_to(before + s.len())?;
             }
             _ => {}
         }
@@ -824,7 +863,7 @@ fn fold_values<'a>(
             let slots = seen.len();
             *live = Some(bytes + slots * size_of::<String>() + key_bytes + concat + kept);
         }
-        true
+        Ok(true)
     })?;
     Ok(match plan.fold {
         Fold::Rows => unreachable!("COUNT(*) reads no argument"),
@@ -838,7 +877,7 @@ fn fold_values<'a>(
         }
         Fold::Concat(_) if failed => Answer::New(Value::Error),
         Fold::Concat(_) => Answer::New(Value::Term(Term::Literal(Literal::new_simple_literal(
-            text.unwrap_or_default(),
+            computed_strings::compact(text.unwrap_or_default()),
         )))),
     })
 }
@@ -874,7 +913,7 @@ fn resolve_arguments(
     drop(numbers);
     let args: Vec<_> = plans
         .iter()
-        .map(|plan| plan.arg.map(|e| compile_expr(e, b, local)))
+        .map(|plan| plan.arg.map(|e| (compile_expr(e, b, local), budget::rows_for_expressions([e]))))
         .collect();
     let limits = budget::snapshot();
     let answers = |local: &LocalVocab, g: usize| {
@@ -891,8 +930,8 @@ fn resolve_arguments(
         for ((plan, arg), acc) in plans.iter().zip(&args).zip(accs) {
             let answer = if let Some(acc) = acc {
                 acc.finish(g)
-            } else if let Some(arg) = arg {
-                fold_values(plan, group, bytes, |&r| {
+            } else if let Some((arg, cost)) = arg {
+                fold_values(plan, group, *cost, bytes, &local.strings, |&r| {
                     eval_computed(graph, local, b, &b.rows[r as usize], arg)
                 })?
             } else if matches!(plan.fold, Fold::Min | Fold::Max) {
@@ -906,7 +945,7 @@ fn resolve_arguments(
             } else if bytes.is_some() {
                 // Mixed queries must charge the stored folds' DISTINCT sets and text too.
                 let arg = CompiledExpr::Var(plan.col);
-                fold_values(plan, group, bytes, |&r| {
+                fold_values(plan, group, 1, bytes, &local.strings, |&r| {
                     eval_computed(graph, local, b, &b.rows[r as usize], &arg)
                 })?
             } else {
@@ -921,6 +960,9 @@ fn resolve_arguments(
                 budget::charge_scratch(*bytes);
                 budget::check(0)?;
             }
+            if let Answer::New(value) = &answer {
+                local.strings.hold_bytes(computed_strings::counted_value(value))?;
+            }
             results.push(answer);
         }
         Ok::<_, String>(results)
@@ -930,9 +972,14 @@ fn resolve_arguments(
         for (col, answer) in columns.iter_mut().zip(answers) {
             col.push(match answer {
                 Answer::Member(id) => id,
-                Answer::New(value) => value_to_id(graph, local, &value),
+                Answer::New(value) => {
+                    // The vocabulary counts what it takes in.
+                    local.strings.release(computed_strings::counted_value(&value));
+                    value_to_id(graph, local, &value)
+                }
             });
         }
+        local.strings.check_held()
     };
     for start in (0..groups).step_by(BLOCK) {
         budget::check(0)?;
@@ -940,12 +987,12 @@ fn resolve_arguments(
         #[cfg(feature = "parallel")]
         if b.rows.len() >= PAR_THRESHOLD && groups > 1 && scratch.is_none() {
             for values in computed::parallel_block(range, |g| answers(local, g))? {
-                push(local, values);
+                push(local, values)?;
             }
             continue;
         }
         for g in range {
-            push(local, answers(local, g)?);
+            push(local, answers(local, g)?)?;
             if let Some(bytes) = scratch {
                 budget::charge_scratch(bytes);
                 budget::check(0)?;
@@ -1034,7 +1081,7 @@ pub(super) fn distinct_ids(ids: &mut [Id], bits: &mut Vec<u64>) -> u32 {
 
 /// Evaluates an aggregate for every group and finds or makes the ID of each result. At most
 /// one batch of new terms is held next to the vocabulary.
-fn resolve(
+pub(super) fn resolve(
     graph: &Graph,
     local: &mut LocalVocab,
     groups: usize,
@@ -1048,28 +1095,44 @@ fn resolve(
     if parallel {
         use rayon::prelude::*;
         for start in (0..groups).step_by(PAR_THRESHOLD) {
+            // Threads may each hold too few groups to look.
+            if start > 0 {
+                budget::check(0)?;
+            }
             let vocab: &LocalVocab = local;
+            let held = vocab.strings.mark();
             let batch: Vec<Result<Id, Term>> = (start..groups.min(start + PAR_THRESHOLD))
                 .into_par_iter()
                 .map_init(work, |work, g| {
+                    work.meter.read(0)?;
                     Ok(match answer(work, vocab, g)? {
                         Answer::Member(id) => Ok(id),
-                        Answer::New(value) => value_to_id_readonly(graph, vocab, &value),
+                        Answer::New(value) => {
+                            let id = value_to_id_readonly(graph, vocab, &value);
+                            if id.as_ref().is_err_and(|term| !vocab.strings.try_hold(term)) {
+                                return Err(crate::BudgetExceeded::Bytes);
+                            }
+                            id
+                        }
                     })
                 })
                 .collect::<Result<_, _>>()
                 .map_err(budget::worker_error)?;
+            local.strings.reset(held);
             ids.extend(batch.into_iter().map(|id| id.unwrap_or_else(|term| local.intern(term))));
+            local.strings.check_held()?;
         }
         return Ok(ids);
     }
     let _ = parallel;
     let mut work = work();
     for g in 0..groups {
+        work.meter.read(0).map_err(budget::worker_error)?;
         ids.push(match answer(&mut work, local, g).map_err(budget::worker_error)? {
             Answer::Member(id) => id,
             Answer::New(value) => value_to_id(graph, local, &value),
         });
+        local.strings.check_held()?;
     }
     Ok(ids)
 }
@@ -1252,20 +1315,27 @@ pub(super) fn try_group_rows(
     group_vars: &[Variable],
     aggregates: &[(Variable, AggregateExpression)],
 ) -> Result<Option<Vec<Row>>, String> {
-    if !allowed(local, b.rows.len()) {
+    if wide(group_vars) || !allowed(local, b.rows.len()) {
         return Ok(None);
     }
     let Some(plans) = plans(aggregates, |v| b.col(v)) else { return Ok(None) };
     let keys: Vec<Option<usize>> = group_vars.iter().map(|v| b.col(v)).collect();
     let computed = plans.iter().any(|p| p.arg.is_some());
     let mark = local.savepoint();
+    let held = local.strings.mark();
     let rows = budget::with_computed_scratch(computed, || {
         fold_rows(graph, local, b.rows.as_slice(), &keys, &plans, Some(b)).map(Some)
     })?;
     if rows.is_none() {
         local.rollback_to(mark);
+        local.strings.reset(held);
     }
     Ok(rows)
+}
+
+/// Keys so wide that a row costs more than the folds here count it as. The general path does.
+fn wide(group_vars: &[Variable]) -> bool {
+    budget::rows_for(group_vars.len()) > 1
 }
 
 /// Folds a single triple pattern from its index range, in the order the pattern's solutions
@@ -1287,6 +1357,7 @@ pub(super) fn try_group_scan(
         || trace::enabled()
         || view::default_is_empty()
         || has_quoted_triple_term(tp)
+        || wide(group_vars)
         || !allowed(local, 0)
     {
         return Ok(None);

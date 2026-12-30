@@ -11,7 +11,8 @@ passes signed announcements on. Internal to the sparq workspace and opt-in
   storage limits; expires unpinned blocks (owners should pin, or a topic can be
   taken over once it has expired); optionally keeps an append-only
   journal. `Broker` has no IO, `MemoryTransport` connects a client in the same
-  process, `sparq-e2ee-ng-brokerd` serves TCP.
+  process, `sparq-e2ee-ng-brokerd` serves TCP and, with the feature `websocket`,
+  also browsers.
 - **Does not:** receive keys, repository ids or query text; provide TLS (use a
   proxy); authenticate readers (a topic id is enough to fetch its ciphertext);
   replicate. Without `--journal`, a restart loses everything.

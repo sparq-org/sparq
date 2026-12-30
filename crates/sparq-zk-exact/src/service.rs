@@ -53,7 +53,7 @@ fn conditions(parent: &Value) -> Result<Vec<Condition>> {
         return Ok(vec![]);
     };
     list.as_array()
-        .filter(|items| (1..=4).contains(&items.len()))
+        .filter(|items| (1..=Condition::ALL.len()).contains(&items.len()))
         .ok_or(Error::Encoding)?
         .iter()
         .map(|v| Condition::parse(text(v)?).ok_or(Error::Encoding))
@@ -1133,6 +1133,26 @@ fn canonical_json_request_matches_the_default_profile() {
 }
 
 #[test]
+fn every_list_of_conditions_is_read_back() {
+    let mut req = crate::tests::request([1; 32]);
+    let parse = |b: &[u8]| StoredRequest::parse(b, req.issuers.clone(), None, [1; 32]);
+    let mut longest = 0;
+    for bits in 0..1 << 5 {
+        let list = crate::ConditionSet::from_bits(bits).to_vec();
+        longest = longest.max(list.len());
+        let mut req = req.clone();
+        req.checks.conditions.clone_from(&list);
+        let (bytes, _) = request_bytes(&req).unwrap();
+        assert_eq!(parse(&bytes).unwrap().request().checks.conditions, list);
+    }
+    assert_eq!(longest, 5);
+    // One more name than there are conditions repeats one.
+    req.checks.conditions = vec![Condition::ShortIri; longest + 1];
+    let (bytes, _) = request_bytes(&req).unwrap();
+    assert!(matches!(parse(&bytes), Err(Error::Encoding)));
+}
+
+#[test]
 fn canonical_json_select_preserves_row_order_and_multiplicity() {
     use ark_bn254::Fr;
     let mut req = crate::tests::request([1; 32]);
@@ -1194,6 +1214,7 @@ fn profile_screen_precedes_setup_and_requires_one_unambiguous_method() {
         "algebra-bn254-v13",
         "algebra-bn254-v14",
         "algebra-bn254-v15",
+        "algebra-bn254-v16",
     ] {
         wrong["proofMethod"][0]["parameters"]["profile"] = old.into();
         assert_eq!(screen(wrong.to_string().as_bytes()), Err(Error::Refused));

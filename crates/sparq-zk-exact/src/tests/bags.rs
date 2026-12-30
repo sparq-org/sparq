@@ -3,6 +3,7 @@ mod choices;
 mod comparisons;
 mod conditions;
 mod domains;
+mod few_rows;
 mod inputs;
 mod malformed;
 mod projections;

@@ -48,7 +48,7 @@ fn field(text: &str) -> Result<Fr> {
     Ok(value)
 }
 
-fn schema(tag: &str) -> Result<u64> {
+pub(crate) fn schema(tag: &str) -> Result<u64> {
     let bytes: [u8; 8] = tag.as_bytes().try_into().map_err(|_| Error::Encoding)?;
     Ok(u64::from_be_bytes(bytes))
 }

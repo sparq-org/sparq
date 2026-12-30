@@ -136,7 +136,8 @@ pub use versioned_parse::{parse_versioned_query, parse_versioned_update, Version
 #[cfg(feature = "zk")]
 pub mod zk;
 pub use construct::{
-    construct, construct_ntriples, construct_ntriples_with_budget, construct_or_describe,
+    construct, construct_ntriples, construct_ntriples_prepared_with_budget,
+    construct_ntriples_with_budget, construct_or_describe,
     construct_or_describe_with_budget, construct_prepared, construct_prepared_with_budget,
     construct_prepared_with_budget_detailed,
     construct_with_budget, describe, describe_prepared, describe_prepared_with_budget,
@@ -337,7 +338,8 @@ pub enum EbvSemantics {
 /// A cooperative resource budget for one query evaluation (T15 server hardening).
 ///
 /// The executor checks it at coarse sites only (operator entry, once per outer
-/// iteration of the big scan/join loops), so enforcement is approximate but cheap:
+/// iteration of the big scan/join loops, every few hundred rows of a loop that evaluates
+/// expressions or writes output), so enforcement is approximate but cheap:
 /// an unlimited budget (the default) costs nothing on the hot paths. When a limit
 /// trips, evaluation stops and the query fails with
 /// `"query budget exceeded (timeout)"` / `"query budget exceeded (max-rows)"` /
@@ -360,7 +362,8 @@ pub struct QueryBudget {
     pub deadline: Option<std::time::Instant>,
     /// Upper bound on the rows of any materialised (intermediate or final) result.
     /// This is a *working-set* bound: a query whose intermediate result exceeds it
-    /// is refused even if a later operator (e.g. LIMIT) would have shrunk it.
+    /// is refused even if a later operator (e.g. LIMIT) would have shrunk it. The triples of
+    /// a CONSTRUCT or DESCRIBE are such a result too.
     /// If a faster plan exceeds this or `max_bytes`, a repeatable query retries
     /// once with the ordinary plan before emitting output. Queries containing
     /// SERVICE or calls to registered functions or aggregates run only once.
@@ -374,13 +377,19 @@ pub struct QueryBudget {
     /// the estimated heap footprint of the id-level working set: `rows × width ×
     /// size_of::<Id>()` for each materialised intermediate, PLUS the bytes of any
     /// query-computed terms (BIND / aggregate / CONSTRUCT scratch) interned into the
-    /// per-query local vocabulary. Checked cooperatively at the same coarse sites as
+    /// per-query local vocabulary, and of the triples of a CONSTRUCT or DESCRIBE. Checked cooperatively at the same coarse sites as
     /// `max_rows` (operator entry / per outer-loop iteration); a query whose estimate
     /// crosses it aborts with `"query budget exceeded (max-bytes)"`. The estimate is a
     /// portable LOWER bound on real heap (it ignores allocator overhead and `SmallVec`
     /// inline storage), so it is conservative in the SAME direction `max_rows` is — a blunt
     /// anti-OOM ceiling, not an exact RSS quota. `None` (the default) disables it; it
     /// composes with `max_rows` (whichever trips first aborts).
+    ///
+    /// Computed strings are bounded even when this is `None`: one string to 64 MiB, a computed
+    /// regular expression to 16 KiB, and the strings held at once to 1 GiB (the first 128 bytes
+    /// of each are not counted; repeated constants of a CONSTRUCT template are). A function
+    /// that would cross a bound fails the query with the same `max-bytes` error before it
+    /// allocates the string. Setting `max_bytes` replaces both defaults, up or down.
     pub max_bytes: Option<usize>,
     /// Inclusive year range for temporal evaluation and construction.
     /// With `None`, canonical date comparisons also support years beyond the

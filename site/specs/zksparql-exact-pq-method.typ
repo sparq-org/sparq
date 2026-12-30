@@ -202,7 +202,7 @@ Under this suite #col("COL-13") step 2 and #col("COL-39") admit only this encodi
 
 == Proof method entry <sec-pqx-entry>
 
-#rid("PQX-11") The entry MUST carry the method IRI, the `parameters` of #exact("EXACT-3") with the profile `algebra-bn254-v16` and as `verificationKey` the 32-byte key digest of #rref("PQX-17") for the shape of the request. It MUST omit `pseudonym`, `signedStatus` and `dataConditions`. The method IRI distinguishes the relations.
+#rid("PQX-11") The entry MUST carry the method IRI, the `parameters` of #exact("EXACT-3") with the profile `algebra-bn254-v17` and as `verificationKey` the 32-byte key digest of #rref("PQX-17") for the shape of the request. It MUST omit `pseudonym`, `signedStatus` and `dataConditions`. The method IRI distinguishes the relations.
 
 == Issuer keys in requests <sec-pqx-keys>
 
@@ -654,7 +654,7 @@ This section is non-normative.
 
 This section is non-normative.
 
-The initial draft dates from 24 December 2026. On 28 December 2026 the method moved to version 2 of the exact method. On 29 December 2026 it took the profile `algebra-bn254-v14` with the sort keys and selections of EXACT, then `algebra-bn254-v15` with its comparisons, and then `algebra-bn254-v16` with its aggregates of unbound arguments.
+The initial draft dates from 24 December 2026. On 28 December 2026 the method moved to version 2 of the exact method. On 29 December 2026 it took the profile `algebra-bn254-v14` with the sort keys and selections of EXACT, then `algebra-bn254-v15` with its comparisons, `algebra-bn254-v16`, which changes no circuit beyond the profile itself, and `algebra-bn254-v17` with its aggregates of unbound arguments.
 
 = References <sec-pqx-refs>
 
