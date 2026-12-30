@@ -1,15 +1,14 @@
 {
  "pr": 7982,
- "sha": "a26c7b5a96bc99c5baeb12ce480f294b6240d6cd",
+ "sha": "459027b7c754d5f75ac93084297c16135235ae64",
  "title": "feat(mpc): run the three-party engine in a browser tab",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
  "joined": "2026-12-30T00:31:15.633019+00:00",
- "hold_from": "2026-12-30T17:41:52.703258+00:00",
+ "hold_from": "2026-12-30T18:02:43.642768+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
