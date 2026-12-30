@@ -1,0 +1,14 @@
+{
+ "pr": 8010,
+ "sha": "eb25aed322f48d6fe0f09874e3729e5cd0c588c5",
+ "title": "fix(gui): list only derived facts as inferred with N3 rules",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
+ "joined": "2026-12-30T01:54:38.711547+00:00",
+ "hold_from": "2026-12-30T01:54:38.711547+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
