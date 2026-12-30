@@ -9,7 +9,6 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7946, which is before it: both change crates/sparq-e2ee-ng-broker/",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
