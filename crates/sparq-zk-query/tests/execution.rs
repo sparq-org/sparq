@@ -663,7 +663,9 @@ fn public_large_predicates_bind_active_and_empty_results() {
     let query = "ASK {?s <urn:p> ?x FILTER((1000000000000000000 > 0) || false)}";
     let large = lower(query, bounds).unwrap();
     let opposite = lower(&query.replace("> 0", "< 0"), bounds).unwrap();
-    assert_ne!(large.hash(), opposite.hash());
+    // One program serves both. The public parameters state the truth value.
+    assert_eq!(large.hash(), opposite.hash());
+    assert_ne!(large.parameters(), opposite.parameters());
     let package = generate(&large).unwrap();
     let empty = evaluate(&large, &[], &FixtureEncoder).unwrap();
     assert_eq!(empty.result, ResultValue::Ask(false));
