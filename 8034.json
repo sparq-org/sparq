@@ -1,0 +1,14 @@
+{
+ "pr": 8034,
+ "sha": "affe9d0e205f899fce8c008af6018d46fe405785",
+ "title": "perf(reason): check the depth of a long N3 list once",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
+ "joined": "2026-12-30T05:44:55.733654+00:00",
+ "hold_from": "2026-12-30T05:44:55.733654+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
