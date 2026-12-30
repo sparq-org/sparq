@@ -81,6 +81,8 @@ fn whole_micros_round_towards_the_past_and_follow_the_total_order() {
     for (lexical, micros) in values {
         assert_eq!(time(lexical).whole_micros(), micros, "{lexical}");
     }
+    assert_eq!(time("1970-01-01T00:00:01.2500Z").fraction(), "25");
+    assert_eq!(time("1970-01-01T00:00:01.0Z").fraction(), "");
     for pair in values.windows(2) {
         assert_eq!(time(pair[0].0).compare_total(time(pair[1].0)), Less);
     }

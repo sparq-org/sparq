@@ -1,5 +1,5 @@
 //! Preparation and engine-backed SPARQL-RL inference.
-use super::{lexer, parse, Element, Statement};
+use super::{lexer, parse, Element, Prologue, Statement};
 use crate::{rule_schedule, view::GraphView};
 use oxrdf::{Literal, Term, Triple, Variable};
 use spargebra::{
@@ -60,6 +60,16 @@ fn syntax(e: impl ToString) -> RuleError {
 }
 fn limit(message: &str) -> RuleError {
     err(RuleErrorKind::Limit, message)
+}
+fn prologue_error((kind, message): (super::ErrorKind, String)) -> RuleError {
+    err(
+        if kind == super::ErrorKind::Limit {
+            RuleErrorKind::Limit
+        } else {
+            RuleErrorKind::Syntax
+        },
+        message,
+    )
 }
 
 /// Operational limits for preparation and inference. See the module defaults.
@@ -135,7 +145,7 @@ struct Program {
 }
 
 struct Compiler {
-    parser: SparqlParser,
+    prologue: Prologue,
     occupied: Vars,
     blanks: HashMap<String, Variable>,
     serial: usize,
@@ -158,10 +168,13 @@ impl Compiler {
         self.blanks.insert(name.into(), v.clone());
         v
     }
-    fn query(&self, text: &str) -> Result<Query> {
-        self.parser.clone().parse_query(text).map_err(syntax)
+    fn query(&mut self, text: &str) -> Result<Query> {
+        self.prologue.query(text).map_err(prologue_error)
     }
-    fn expression(&self, text: &str) -> Result<Expression> {
+    fn declare(&mut self, prefix: Option<&str>, iri: &str) -> Result<()> {
+        self.prologue.declare(prefix, iri).map_err(prologue_error)
+    }
+    fn expression(&mut self, text: &str) -> Result<Expression> {
         let Query::Select { pattern, .. } =
             self.query(&format!("SELECT ({text} AS ?__srl_result) WHERE {{}}"))?
         else {
@@ -175,7 +188,7 @@ impl Compiler {
         };
         Ok(expression)
     }
-    fn template(&self, text: &str) -> Result<Vec<TriplePattern>> {
+    fn template(&mut self, text: &str) -> Result<Vec<TriplePattern>> {
         let Query::Construct { template, .. } =
             self.query(&format!("CONSTRUCT {text} WHERE {{}}"))?
         else {
@@ -380,18 +393,9 @@ fn localized_blank_nodes<'a>(body: &[Element<'a>], seen: &mut HashSet<&'a str>) 
     Ok(true)
 }
 fn compile(source: &str, base: &str, limits: &Limits) -> Result<Program> {
-    let doc = parse(source, base).map_err(|e| {
-        err(
-            if e.kind == super::ErrorKind::Limit {
-                RuleErrorKind::Limit
-            } else {
-                RuleErrorKind::Syntax
-            },
-            e.to_string(),
-        )
-    })?;
+    let doc = parse(source, base).map_err(|e| prologue_error((e.kind, e.to_string())))?;
     let mut compiler = Compiler {
-        parser: SparqlParser::new().with_base_iri(base).map_err(syntax)?,
+        prologue: Prologue::new(base).map_err(syntax)?,
         occupied: variables(source)?,
         blanks: HashMap::new(),
         serial: 0,
@@ -403,18 +407,8 @@ fn compile(source: &str, base: &str, limits: &Limits) -> Result<Program> {
     };
     for statement in doc.statements {
         match statement {
-            Statement::Base(iri) | Statement::Prefix { iri, .. } => {
-                let query = compiler.query(&format!("BASE {iri} SELECT * WHERE {{}}"))?;
-                let resolved = query.base_iri().unwrap().as_str();
-                compiler.parser = if let Statement::Prefix { prefix, .. } = statement {
-                    compiler
-                        .parser
-                        .with_prefix(&prefix[..prefix.len() - 1], resolved)
-                        .map_err(syntax)?
-                } else {
-                    compiler.parser.with_base_iri(resolved).map_err(syntax)?
-                };
-            }
+            Statement::Base(iri) => compiler.declare(None, iri)?,
+            Statement::Prefix { prefix, iri } => compiler.declare(Some(prefix), iri)?,
             Statement::Version(text) => {
                 if !matches!(compiler.expression(text)?, Expression::Literal(l) if l.value() == "1.2")
                 {

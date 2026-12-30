@@ -954,17 +954,24 @@ fn a_dense_first_batch_can_only_switch_to_a_product_that_fits() {
 fn capped_join_checks_pending_rows_at_the_budget_boundary() {
     let g = layers(
         &[("POINT(0 0)", true); 2],
-        &[("POINT(1 1)", true), ("POINT(0 0)", true)],
+        &[
+            ("POINT(1 1)", true),
+            ("POINT(1 1)", true),
+            ("POINT(1 1)", true),
+            ("POINT(0 0)", true),
+        ],
     );
     let q = format!("{} LIMIT 1", select(INTERSECTS));
     let index = Observed::new(GeoIndex::build(&g), Action::Decline);
+    // The fourth pair matches, and the fifth is over the budget. Four rows also leave room for
+    // the two geometries that the filter holds.
     for limit in [
         QueryBudget {
-            max_rows: Some(2),
+            max_rows: Some(4),
             ..QueryBudget::unlimited()
         },
         QueryBudget {
-            max_bytes: Some(2 * size_of::<[Id; 4]>()),
+            max_bytes: Some(4 * size_of::<[Id; 4]>()),
             ..QueryBudget::unlimited()
         },
     ] {
@@ -974,7 +981,7 @@ fn capped_join_checks_pending_rows_at_the_budget_boundary() {
         .unwrap();
         assert_eq!(
             result.rows,
-            [vec![Some(iri("urn:left0")), Some(iri("urn:right1"))]]
+            [vec![Some(iri("urn:left0")), Some(iri("urn:right3"))]]
         );
         assert_eq!(index.batches().len(), 1);
     }

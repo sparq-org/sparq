@@ -4,7 +4,7 @@
 
 use serde_json::{json, Value};
 use sparq_core::Graph;
-use sparq_mcp::McpServer;
+use sparq_mcp::{McpServer, ServerConfig};
 
 const DATA_MISSING_NAME: &str = r#"@prefix ex: <http://example.com/> .
 ex:alice a ex:Person .
@@ -144,4 +144,46 @@ fn shapes_that_expand_far_beyond_their_size_are_refused() {
     };
     assert!(refused(&validate(&mut server, json!(shapes(20_000)))));
     assert!(!refused(&validate(&mut server, json!(shapes(10)))));
+}
+
+#[test]
+fn validation_and_forms_stop_at_the_deadline() {
+    let config = ServerConfig { query_timeout_ms: Some(0), ..ServerConfig::default() };
+    let graph = Graph::load_str(DATA_MISSING_NAME, "turtle").unwrap();
+    let mut server = McpServer::with_config(graph, config);
+    for (name, validate) in [("validate", None), ("describe_form", Some(false)), ("describe_form", Some(true))] {
+        let mut arguments = json!({ "shapes": PERSON_SHAPE });
+        if let Some(validate) = validate {
+            arguments["focus"] = json!("http://example.com/alice");
+            arguments["validate"] = json!(validate);
+        }
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        });
+        let result = &message(&mut server, request)["result"];
+        assert_eq!(result["isError"], true, "{name}: {result}");
+        assert_eq!(result["content"][0]["text"], "query budget exceeded (timeout)");
+    }
+}
+
+/// Shapes that all name one list with a long text.
+fn sharing_a_long_text(shapes: usize) -> String {
+    let long = "x".repeat(500_000);
+    let users: String = (0..shapes).map(|i| format!("ex:s{i} a sh:NodeShape ; sh:in ex:list . ")).collect();
+    format!(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://example.org/> .
+         @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+         {users} ex:list rdf:first '{long}' ; rdf:rest () ."
+    )
+}
+
+#[test]
+fn shapes_that_a_limit_cuts_are_an_error_and_not_a_verdict() {
+    let mut server = server(DATA_MISSING_NAME);
+    let result = &validate(&mut server, json!(sharing_a_long_text(3_000)))["result"];
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(result["content"][0]["text"].as_str().is_some_and(|text| text.contains("too often")));
+    let result = &validate(&mut server, json!(sharing_a_long_text(3)))["result"];
+    assert_ne!(result["isError"], true, "{result}");
 }
