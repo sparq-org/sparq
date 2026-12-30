@@ -354,6 +354,13 @@ crates = ["sparq-conformance"]
 pattern = "fuzz/seeds/**"
 crates = ["sparq-conformance", "sparq-canon", "sparq-reason"]
 
+# The captured proofs and keys of the car hire page, which sparq-zk-compose's
+# tests/capture_car_hire.rs checks against the circuits. Matched before the site/** safe
+# entry (first match wins).
+[[map]]
+pattern = "site/public/zk/car-hire-*.json"
+crates = ["sparq-zk-compose"]
+
 # The site's age encodings, which sparq-zk-compose's tests/site_age_enc_drift.rs checks
 # against the native encoder. Matched before the site/** safe entry (first match wins).
 [[map]]
