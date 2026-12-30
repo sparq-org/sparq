@@ -3,7 +3,7 @@
   "7797": {
    "cargo": true,
    "failed": {
-    "at": "2026-12-30T18:09:19.432957+00:00",
+    "at": "2026-12-30T19:34:46.884354+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates quick-xml.\n",
@@ -15,7 +15,7 @@
   "7798": {
    "cargo": true,
    "failed": {
-    "at": "2026-12-30T18:31:10.631153+00:00",
+    "at": "2026-12-30T19:34:46.884354+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates itertools.\n",
@@ -27,7 +27,7 @@
   "7799": {
    "cargo": true,
    "message": "This updates axum-server.\n",
-   "note": "it could not be read: git merge-tree a079769e3f8de814d9a5bd514cc9f974dd8bb1d5 8b889fc6d9054654581f467916ce254c02322d0a: fatal: refusing to merge unrelated histories",
+   "note": "it could not be read: cannot verify the docs-quality job",
    "reason": "",
    "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
    "sha": "8b889fc6d9054654581f467916ce254c02322d0a"
@@ -38,7 +38,7 @@
    "note": "held for geo (an earlier update changed GeoSPARQL answers)",
    "reason": "held for geo (an earlier update changed GeoSPARQL answers)",
    "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
-   "sha": "86970c6b0d01c59a5a896cb276a0cb9f68f43e42"
+   "sha": "2ce24726c8f17fbca76f37130f1b3a6a6f3f549c"
   },
   "8062": {
    "cargo": true,
