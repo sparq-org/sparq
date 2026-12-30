@@ -8,6 +8,7 @@ import {
   hintsOf,
   isDirty,
   latestOnly,
+  mirrorEdit,
   needsRederive,
   newAnnotation,
   NO_CHANGES,
@@ -77,6 +78,85 @@ test("a nested form does not survive the node it describes", () => {
   const value = { term: iri("urn:home"), nested: form("urn:home") };
   assert.ok(withTerm(value, iri("urn:home")).nested);
   assert.equal(withTerm(value, iri("urn:other")).nested, undefined);
+});
+
+/** `form` after its field `index` got other values, as the renderer makes an edit. */
+function edit(form: FormDescription, index: number, change: (values: FormValue[]) => FormValue[]) {
+  const fields = form.groups[0].fields.map((field, at) =>
+    (at === index ? { ...field, values: change(field.values) } : field));
+  return { ...form, groups: [{ ...form.groups[0], fields }] };
+}
+const valuesOf = (form: FormDescription) => form.groups[0].fields.map((field) =>
+  field.values.map((value) => (value.placeholder ? null : value.term.value)));
+
+test("an edit shows in every field with the same path", () => {
+  const shapes = { property_shape: iri("urn:other") };
+  let draft = form("urn:a",
+    field("<urn:p>", [{ term: text("one") }, { term: text("two") }]),
+    field("<urn:p>", [{ term: text("two") }, { term: text("one") }], shapes),
+    field("<urn:p>", [{ term: text("one") }], { editable: false }),
+    field("<urn:q>", [{ term: text("one") }]));
+  const make = (index: number, change: (values: FormValue[]) => FormValue[]) => {
+    const next = edit(draft, index, change);
+    draft = mirrorEdit(draft, next);
+    return valuesOf(draft);
+  };
+  const type = (row: number, value: string) => (values: FormValue[]) =>
+    values.map((old, at) => (at === row ? withTerm(old, text(value)) : old));
+  const untouched = [["one"], ["one"]];
+
+  assert.deepEqual(make(0, type(0, "uno")), [["uno", "two"], ["two", "uno"], ...untouched]);
+  // An edit in the other field replaces the value instead of adding a second one.
+  assert.deepEqual(make(1, type(1, "eins")), [["eins", "two"], ["two", "eins"], ...untouched]);
+  // While a control is empty, its place in the other field is kept.
+  assert.deepEqual(make(0, type(1, "")), [["eins", null], [null, "eins"], ...untouched]);
+  assert.deepEqual(make(0, type(1, "zwei")), [["eins", "zwei"], ["zwei", "eins"], ...untouched]);
+  // Two rows can hold the same text for a moment.
+  assert.deepEqual(make(0, type(1, "eins")), [["eins", "eins"], ["eins", "eins"], ...untouched]);
+  assert.deepEqual(make(0, type(1, "drei")).slice(0, 2).map((row) => [...row].sort()),
+    [["drei", "eins"], ["drei", "eins"]]);
+
+  // An added row is in the other field once it has a value.
+  const empty = { term: text(""), placeholder: true };
+  assert.deepEqual(make(0, (values) => [...values, empty])[1].length, 2);
+  assert.deepEqual(make(0, type(2, "vier"))[1].includes("vier"), true);
+  assert.deepEqual(make(0, (values) => values.slice(2)).slice(0, 2), [["vier"], ["vier"]]);
+  assert.deepEqual(make(1, () => []).slice(0, 2), [[], []]);
+});
+
+test("a mirrored edit keeps what belongs to the other field", () => {
+  const home = (label: string) => form("urn:home", field("<urn:city>", [{ term: text("Oslo") }], { label }));
+  const note = (reifier: string) => form(reifier, field("<urn:by>", [{ term: text("Bo") }]));
+  const value = (label: string): FormValue => ({
+    term: iri("urn:home"), nested: home(label), annotations: [note("urn:r1"), note("urn:r2")],
+  });
+  const stored = form("urn:a", field("<urn:p>", [value("City")]), field("<urn:p>", [value("Town")]),
+    field("<urn:work>", [{ term: iri("urn:home"), nested: home("Place") }]));
+  const first = (form: FormDescription) => form.groups[0].fields.map((field) => field.values[0]);
+
+  // The same node is a part in three places, each with the fields of its own shape.
+  const moved = mirrorEdit(stored, edit(stored, 0, ([old]) => [{
+    ...old, nested: edit(old.nested!, 0, ([city]) => [withTerm(city, text("Bergen"))]),
+  }]));
+  assert.deepEqual(first(moved).map((value) => value.nested && valuesOf(value.nested)),
+    [[["Bergen"]], [["Bergen"]], [["Bergen"]]]);
+  assert.deepEqual(first(moved).map((value) => value.nested?.groups[0].fields[0].label), ["City", "Town", "Place"]);
+
+  const signed = mirrorEdit(stored, edit(stored, 1, ([old]) => [{
+    ...old, annotations: old.annotations!.slice(1),
+  }]));
+  assert.deepEqual(first(signed).map((value) => value.annotations?.map(({ focus }) => focus.value)),
+    [["urn:r2"], ["urn:r2"], undefined]);
+
+  // A created node brings the class that the edited field offers, and no other field may offer it.
+  const node = { kind: "bnode", value: "new-1" } as const;
+  const created = mirrorEdit(stored, edit(stored, 0, ([old]) => [
+    { ...withTerm(old, node), instance_of: iri("urn:C"), nested: form("urn:x") },
+  ]));
+  const other = first(created)[1];
+  assert.deepEqual([other.term, other.instance_of, other.nested], [node, undefined, undefined]);
+  assert.equal(other.annotations?.length, 2, "annotations stay with a replaced value");
+  assert.equal(mirrorEdit(stored, stored), stored);
 });
 
 test("dirty compares values, not their order or empty rows", () => {

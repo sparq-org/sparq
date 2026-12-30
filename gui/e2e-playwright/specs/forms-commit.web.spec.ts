@@ -117,6 +117,26 @@ test("an existing unnamed part is edited in place, a new one created, and a remo
   await ask(page, "?a ex:city ?c . ?b ex:city ?d FILTER(?a != ?b)", false);
 });
 
+test("fields that share a path show the same values while one of them is edited", async ({ page }) => {
+  await runInEditor(page, `${PREFIXES} INSERT DATA {
+    ex:StaffShape sh:property ex:alsoNameShape .
+    ex:alsoNameShape sh:path ex:name ; sh:name "Also called" ; sh:order 9 . }`, "update");
+  const panel = await openForm(page, "nora");
+  const name = nameOf(panel);
+  const also = panel.getByRole("textbox", { name: "Also called", exact: true });
+  await expect(also).toHaveValue("Nora");
+
+  await name.fill("Nori");
+  await expect(also).toHaveValue("Nori");
+  await expect(name).toBeFocused();
+  await also.fill("Nele");
+  await expect(name).toHaveValue("Nele");
+  await expect(panel.locator("[data-form-draft-state]")).toHaveText("2 changed triples");
+  await panel.locator("[data-form-commit]").click();
+  await expect(panel.locator('[data-form-notice="done"]')).toContainText("1 added, 1 removed");
+  await ask(page, 'ex:nora ex:name "Nele" FILTER NOT EXISTS { ex:nora ex:name ?other FILTER(?other != "Nele") }', true);
+});
+
 test("a value that is no RDF term is refused at its field", async ({ page }) => {
   await runInEditor(page, `${PREFIXES} INSERT DATA {
     ex:StaffShape sh:property ex:siteShape .
