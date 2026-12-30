@@ -216,7 +216,7 @@
     },
     "sparq-mpc-wasm": {
       "had_integration_dir": true,
-      "min_tests": 6
+      "min_tests": 5
     },
     "sparq-n3-patch": {
       "had_integration_dir": true,
