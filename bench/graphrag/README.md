@@ -39,6 +39,6 @@ search finds, 60 instead of 8), the reasoning, the citations.
 
 ## What it can't show
 
-The company is made up and tidy, and its questions name things as the data does. That favours the
-search by words over the vectors. Whether a language model reads the answer out of a context, and
+The company is made up and tidy, and the names in its questions are the names in the data. That
+favours the search by words over the vectors. Whether a language model reads the answer out of a context, and
 cites it, needs a run with a model.
