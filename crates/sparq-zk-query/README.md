@@ -8,7 +8,7 @@ Public bounds select the smallest fitting credential, quad and table buckets. Th
 Separate public quad limits choose the ordered credential-slot buckets. `OpeningProfile` selects compact
 `Solid` bounds, `LongObjects` for holder Multikey lexicals, or `Extended` for larger resource identifiers.
 The request stores selected opening bounds and optional envelope consumers. The plan hash commits both.
-[Indexed openings](../../skills/zk-query-proofs/SKILL.md) use `OpeningProfile::Indexed { run, presence }` and the provisional `request::INDEXED_METHOD`. `Plan::opens_scans_by_index` reports whether the plan uses paths or sorted ranges. Other eligible plans open the whole credential.
+[Indexed openings](../../skills/zk-query-proofs/SKILL.md) use `OpeningProfile::Indexed { run, presence }` and the provisional `request::INDEXED_METHOD`. `Plan::opens_scans_by_index` reports whether the plan uses paths or sorted ranges. `Plan::ranges_check_object_keys` reports ranges that fix or bound the object: their programs are very large and their native proofs are not reliable. Other eligible plans open the whole credential.
 
 Constants are public parameters. The plan hash commits to wiring, schemas, row buckets,
 bound-check selection, the generation mode and expression constant datatype classes.

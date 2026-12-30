@@ -109,6 +109,87 @@ fn circuit_refuses_graph_answers_before_compilation() {
     }
 }
 
+/// Sorted ranges over predicates alone: one match, and an absence that a join of
+/// two scans proves. Each honest proof verifies once, and a changed answer or
+/// proof does not.
+fn native_sorted_ranges(
+    compiler: &sparq_zk_query::method::Compiler,
+    wallet: &Wallet,
+    keys: &[IssuerKey],
+) {
+    for query in [AMOUNTS, REFUND] {
+        let range = Circuit::prepare_with_profile(
+            compiler,
+            query,
+            BOUNDS,
+            SignatureMode::Hidden,
+            indexed_profile(query),
+        )
+        .unwrap();
+        assert_eq!(range.declaration().disclosure, Disclosure::OpenedScans);
+        let req = request(query, keys, &[&range]);
+        let p = prove(&range, &req, wallet, &options()).unwrap();
+        let full = request(query, keys, &[&FullDisclosure]);
+        let full = prove(&FullDisclosure, &full, wallet, &options()).unwrap();
+        assert_eq!(p.result, full.result);
+        let store = Store::default();
+        let check = |p: &AnswerPresentation| verify(&range, &req, &p.encode(), &verifier(&store));
+        let mut other = p.clone();
+        match &mut other.result {
+            Answer::Select { rows, .. } => {
+                assert_eq!(rows.len(), 1);
+                rows.clear();
+            }
+            Answer::Ask(found) => {
+                assert!(!*found);
+                *found = true;
+            }
+            Answer::Construct { .. } => unreachable!(),
+        }
+        assert_eq!(check(&other), Err(Rejection::InvalidProof));
+        let mut changed = p.clone();
+        edit_proof(&mut changed, |frame| {
+            let text = frame["proof"].as_str().unwrap();
+            let mut proof = URL_SAFE_NO_PAD.decode(&text[1..]).unwrap();
+            let middle = proof.len() / 2;
+            proof[middle] ^= 1;
+            frame["proof"] = format!("u{}", URL_SAFE_NO_PAD.encode(proof)).into();
+        });
+        assert_eq!(check(&changed), Err(Rejection::InvalidProof));
+        assert_eq!(check(&p).unwrap().result, p.result);
+        assert_eq!(check(&p), Err(Rejection::Replay));
+    }
+}
+
+#[test]
+fn circuit_refuses_ranges_over_object_keys_before_compilation() {
+    let dir = tempfile::tempdir().unwrap();
+    let compiler = sparq_zk_query::method::Compiler::new(dir.path(), dir.path()).unwrap();
+    let range = |query, run| {
+        Circuit::prepare_with_profile(
+            &compiler,
+            query,
+            BOUNDS,
+            SignatureMode::Hidden,
+            sparq_zk_query::capacity::OpeningProfile::Indexed {
+                run,
+                presence: false,
+            },
+        )
+        .err()
+    };
+    // Q1 fixes its objects and the filter bounds one. Neither reaches the compiler.
+    for query in [Q1, POSITIVE] {
+        for run in [1, 2] {
+            assert_eq!(range(query, run), Some(Rejection::IndexedRangeObjectKeys));
+        }
+    }
+    // Ranges over a predicate alone go on to the absent compiler library.
+    for query in [AMOUNTS, REFUND] {
+        assert_eq!(range(query, 1), Some(Rejection::BackendUnavailable));
+    }
+}
+
 #[test]
 #[ignore = "requires the pinned native Noir compiler, backend and CRS"]
 fn native_circuit_comparison() {
@@ -125,8 +206,12 @@ fn native_circuit_comparison() {
             BOUNDS,
             SignatureMode::Hidden,
             indexed_profile(q),
-        )
-        .unwrap();
+        );
+        if q == Q1 {
+            assert_eq!(indexed.err(), Some(Rejection::IndexedRangeObjectKeys));
+            continue;
+        }
+        let indexed = indexed.unwrap();
         // The offer declares the method identifier of its opening profile, the
         // same one the inner request descriptor and canonical RDF carry.
         assert_eq!(circuit.declaration().iri, sparq_zk_query::request::METHOD);
@@ -136,6 +221,7 @@ fn native_circuit_comparison() {
         );
         compare(q, &wallet, &keys, Some(&indexed));
     }
+    native_sorted_ranges(&compiler, &wallet, &keys);
     let revealed = Circuit::prepare(&compiler, POSITIVE, BOUNDS, SignatureMode::Revealed).unwrap();
     let mut req = request(POSITIVE, &keys, &[&revealed]);
     req.modes = vec![Mode::Revealed];
