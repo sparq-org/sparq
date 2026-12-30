@@ -1,0 +1,46 @@
+{
+  "id": "replay/refused-transitions",
+  "requirements": ["BR-4", "BR-5", "ED-6"],
+  "why": "A transition begins an epoch only if the administrator signed both the commit and the record in it. x1 is a commit by Alice, y1 a record signed by Mallory. Neither closes e0, so a2 still counts there.",
+  "epochs": {
+    "e0": {"epoch": 0, "publishers": ["alice"]},
+    "e1": {"epoch": 1, "publishers": ["alice"]},
+    "f1": {"epoch": 1, "publishers": ["alice"]}
+  },
+  "commits": {
+    "a1": {
+      "by": "alice", "in": "e0", "parents": [], "clock": 1,
+      "deltas": [{
+        "origin": "YQ", "sequence": "1", "basis": {"clock": {}, "cloud": []},
+        "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+        "removes": []
+      }]
+    },
+    "x1": {"by": "alice", "closes": "e0", "in": "e1", "parents": ["a1"], "clock": 2},
+    "y1": {"by": "admin", "record": {"signedBy": "mallory"}, "closes": "e0", "in": "f1", "parents": ["a1"], "clock": 2},
+    "a2": {
+      "by": "alice", "in": "e0", "parents": ["a1"], "clock": 2,
+      "deltas": [{
+        "origin": "YQ", "sequence": "2", "basis": {"clock": {"YQ": "1"}, "cloud": []},
+        "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}],
+        "removes": []
+      }]
+    }
+  },
+  "steps": [
+    {
+      "everyOrder": {
+        "access": ["e0", "e1", "f1"],
+        "of": ["a1", "x1", "y1", "a2"],
+        "counts": ["a1", "a2"],
+        "rejected": ["x1", "y1"],
+        "epoch": 0,
+        "frontier": ["a2"],
+        "store": {
+          "<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]],
+          "<http://e/s2> <http://e/p> \"1\" .": [["YQ", "2"]]
+        }
+      }
+    }
+  ]
+}

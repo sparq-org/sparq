@@ -1,0 +1,121 @@
+{
+  "id": "objects/layouts",
+  "requirements": ["CORE-3"],
+  "why": "Each object keeps to every rule of Annex A for a receiver. Most of them break a rule for the sender, which a receiver must not check. The plaintext is that of the leaves in the order of the links, whatever their positions are.",
+  "epochs": {"e0": {"epoch": 0, "publishers": ["alice"]}},
+  "cases": {
+    "one leaf": {
+      "blocks": [{"name": "root", "children": ["a"]}, {"name": "a", "text": "a "}],
+      "expect": "opens",
+      "plaintext": "a "
+    },
+    "no plaintext": {
+      "blocks": [{"name": "root", "children": ["a"]}, {"name": "a", "text": ""}],
+      "expect": "opens",
+      "plaintext": ""
+    },
+    "two levels": {
+      "blocks": [
+        {"name": "root", "children": ["left", "right"]},
+        {"name": "left", "children": ["a", "b"]},
+        {"name": "right", "children": ["c"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "},
+        {"name": "c", "text": "c "}
+      ],
+      "expect": "opens",
+      "plaintext": "a b c "
+    },
+    "links not in the order of the positions": {
+      "blocks": [
+        {"name": "root", "children": ["b", "a"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "opens",
+      "plaintext": "b a "
+    },
+    "a leaf without plaintext between two others": {
+      "blocks": [
+        {"name": "root", "children": ["a", "empty", "b"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "},
+        {"name": "empty", "text": ""}
+      ],
+      "expect": "opens",
+      "plaintext": "a b "
+    },
+    "a larger class than needed": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"], "paddedTo": 4096},
+        {"name": "a", "text": "a ", "paddedTo": 1024},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "opens",
+      "plaintext": "a b "
+    },
+    "filler that is not zero": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"], "filler": 255},
+        {"name": "a", "text": "a ", "filler": 1},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "opens",
+      "plaintext": "a b "
+    },
+    "a node over a single node": {
+      "blocks": [
+        {"name": "root", "children": ["node"]},
+        {"name": "node", "children": ["a"]},
+        {"name": "a", "text": "a "}
+      ],
+      "expect": "opens",
+      "plaintext": "a "
+    },
+    "an unknown negative key in a block": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "ignored": "a nested value"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "opens",
+      "plaintext": "a b "
+    },
+    "a block with a text that is not UTF-8 under a negative key": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "ignored": "a text that is not UTF-8"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "opens",
+      "plaintext": "a b "
+    },
+    "a block with a map of 64 under a negative key": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "ignored": {"map of": 64}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "opens",
+      "plaintext": "a b "
+    },
+    "a block with 16 levels under a negative key": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "ignored": {"levels": 16}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "opens",
+      "plaintext": "a b "
+    },
+    "a block with an array of 4096 under a negative key": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "ignored": {"array of": 4096}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "opens",
+      "plaintext": "a b "
+    }
+  }
+}

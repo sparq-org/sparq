@@ -1,0 +1,551 @@
+{
+  "id": "replay/transition-records",
+  "requirements": ["BR-4", "BR-5", "ED-6", "CORE-1"],
+  "why": "The administrator signed each transition record as it is, and the commit that carries it. If the record breaks a rule of Annex A, or does not fit the commit, its parents or the read secret, it closes nothing, and a2 still counts. Each of the last seven keeps to the rules, so it begins its epoch when it is the only one.",
+  "epochs": {
+    "e0": {"epoch": 0, "publishers": ["alice"]},
+    "e1": {"epoch": 1, "publishers": ["alice"]},
+    "e2": {"epoch": 2, "publishers": ["alice"]}
+  },
+  "replicas": {"R": {"access": ["e0", "e1", "e2"]}},
+  "commits": {
+    "a1": {
+      "by": "alice",
+      "in": "e0",
+      "parents": [],
+      "clock": 1,
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "1",
+          "basis": {"clock": {}, "cloud": []},
+          "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+          "removes": []
+        }
+      ]
+    },
+    "a2": {
+      "by": "alice",
+      "in": "e0",
+      "parents": ["a1"],
+      "clock": 2,
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "2",
+          "basis": {"clock": {"YQ": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}],
+          "removes": []
+        }
+      ]
+    },
+    "another version": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"fields": {"1": 1}}
+    },
+    "another repository": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"fields": {"2": {"octets": 32}}}
+    },
+    "another branch": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"fields": {"3": {"octets": 32}}}
+    },
+    "another old epoch": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e2",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"fields": {"4": 1}}
+    },
+    "another new epoch": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"fields": {"5": 2}}
+    },
+    "a new epoch that is not later": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e0",
+      "parents": ["a1"],
+      "clock": 2
+    },
+    "another old topic": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"fields": {"6": {"octets": 32}}}
+    },
+    "a short topic": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"fields": {"7": {"octets": 31}}}
+    },
+    "a short publisher key": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"fields": {"8": [{"octets": 31}]}}
+    },
+    "an unknown policy": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"fields": {"9": "history-kept"}}
+    },
+    "history-rekeyed without a snapshot": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"fields": {"9": "history-rekeyed"}}
+    },
+    "the digest of another read secret": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"fields": {"11": {"readSecretDigestOf": "e2"}}}
+    },
+    "no digest": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"fields": {"11": null}}
+    },
+    "no signature": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"changedAfterwards": {"10": null}}
+    },
+    "another version, changed after it was signed": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"changedAfterwards": {"1": 1}}
+    },
+    "changed after it was signed": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"changedAfterwards": {"9": "forward-only", "7": {"octets": 32}}}
+    },
+    "a second operation object": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "deltas": [
+        {
+          "origin": "YQ",
+          "sequence": "2",
+          "basis": {"clock": {"YQ": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/s3> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}],
+          "removes": []
+        }
+      ]
+    },
+    "an integer in 2 octets": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"encoding": "an integer in 2 octets"}
+    },
+    "an integer in 3 octets": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"encoding": "an integer in 3 octets"}
+    },
+    "an integer in 5 octets": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"encoding": "an integer in 5 octets"}
+    },
+    "an integer in 9 octets": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"encoding": "an integer in 9 octets"}
+    },
+    "keys out of order": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"encoding": "keys out of order"}
+    },
+    "a key twice": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"encoding": "a key twice"}
+    },
+    "an unknown key": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"encoding": "an unknown key"}
+    },
+    "an indefinite length": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"encoding": "an indefinite length"}
+    },
+    "a trailing octet": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"encoding": "a trailing octet"}
+    },
+    "the last octet is missing": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"encoding": "the last octet is missing"}
+    },
+    "ignored: a text as a key": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"ignored": "a text as a key"}
+    },
+    "ignored: keys out of order": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"ignored": "keys out of order"}
+    },
+    "ignored: a key twice": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"ignored": "a key twice"}
+    },
+    "ignored: an integer in 2 octets": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"ignored": "an integer in 2 octets"}
+    },
+    "ignored: an indefinite length": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"ignored": "an indefinite length"}
+    },
+    "ignored: a map of 65": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"ignored": {"map of": 65}}
+    },
+    "ignored: an array of 4097": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"ignored": {"array of": 4097}}
+    },
+    "ignored: levels: 17": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"ignored": {"levels": 17}}
+    },
+    "ignored: a nested value": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"ignored": "a nested value"}
+    },
+    "ignored: a text that is not UTF-8": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"ignored": "a text that is not UTF-8"}
+    },
+    "ignored: a map of 64": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"ignored": {"map of": 64}}
+    },
+    "ignored: an array of 4096": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"ignored": {"array of": 4096}}
+    },
+    "ignored: levels: 16": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"ignored": {"levels": 16}}
+    },
+    "a later epoch than the next": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e2",
+      "parents": ["a1"],
+      "clock": 2
+    },
+    "forward-only with a snapshot": {
+      "by": "admin",
+      "closes": "e0",
+      "in": "e1",
+      "parents": ["a1"],
+      "clock": 2,
+      "record": {"fields": {"9": "forward-only"}},
+      "snapshotOf": ["a1"]
+    }
+  },
+  "steps": [
+    {
+      "receive": {
+        "at": "R",
+        "commits": [
+          "a1",
+          "another version",
+          "another repository",
+          "another branch",
+          "another old epoch",
+          "another new epoch",
+          "a new epoch that is not later",
+          "another old topic",
+          "a short topic",
+          "a short publisher key",
+          "an unknown policy",
+          "history-rekeyed without a snapshot",
+          "the digest of another read secret",
+          "no digest",
+          "no signature",
+          "another version, changed after it was signed",
+          "changed after it was signed",
+          "a second operation object",
+          "an integer in 2 octets",
+          "an integer in 3 octets",
+          "an integer in 5 octets",
+          "an integer in 9 octets",
+          "keys out of order",
+          "a key twice",
+          "an unknown key",
+          "an indefinite length",
+          "a trailing octet",
+          "the last octet is missing",
+          "ignored: a text as a key",
+          "ignored: keys out of order",
+          "ignored: a key twice",
+          "ignored: an integer in 2 octets",
+          "ignored: an indefinite length",
+          "ignored: a map of 65",
+          "ignored: an array of 4097",
+          "ignored: levels: 17",
+          "a2"
+        ]
+      }
+    },
+    {
+      "state": {
+        "at": ["R"],
+        "counts": ["a1", "a2"],
+        "rejected": [
+          "another version",
+          "another repository",
+          "another branch",
+          "another old epoch",
+          "another new epoch",
+          "a new epoch that is not later",
+          "another old topic",
+          "a short topic",
+          "a short publisher key",
+          "an unknown policy",
+          "history-rekeyed without a snapshot",
+          "the digest of another read secret",
+          "no digest",
+          "no signature",
+          "another version, changed after it was signed",
+          "changed after it was signed",
+          "a second operation object",
+          "an integer in 2 octets",
+          "an integer in 3 octets",
+          "an integer in 5 octets",
+          "an integer in 9 octets",
+          "keys out of order",
+          "a key twice",
+          "an unknown key",
+          "an indefinite length",
+          "a trailing octet",
+          "the last octet is missing",
+          "ignored: a text as a key",
+          "ignored: keys out of order",
+          "ignored: a key twice",
+          "ignored: an integer in 2 octets",
+          "ignored: an indefinite length",
+          "ignored: a map of 65",
+          "ignored: an array of 4097",
+          "ignored: levels: 17"
+        ],
+        "epoch": 0,
+        "frontier": ["a2"],
+        "store": {
+          "<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]],
+          "<http://e/s2> <http://e/p> \"1\" .": [["YQ", "2"]]
+        }
+      }
+    },
+    {
+      "everyOrder": {
+        "access": ["e0", "e1", "e2"],
+        "of": ["a1", "ignored: a nested value"],
+        "counts": ["a1", "ignored: a nested value"],
+        "epoch": 1,
+        "frontier": ["ignored: a nested value"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]}
+      }
+    },
+    {
+      "everyOrder": {
+        "access": ["e0", "e1", "e2"],
+        "of": ["a1", "ignored: a text that is not UTF-8"],
+        "counts": ["a1", "ignored: a text that is not UTF-8"],
+        "epoch": 1,
+        "frontier": ["ignored: a text that is not UTF-8"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]}
+      }
+    },
+    {
+      "everyOrder": {
+        "access": ["e0", "e1", "e2"],
+        "of": ["a1", "ignored: a map of 64"],
+        "counts": ["a1", "ignored: a map of 64"],
+        "epoch": 1,
+        "frontier": ["ignored: a map of 64"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]}
+      }
+    },
+    {
+      "everyOrder": {
+        "access": ["e0", "e1", "e2"],
+        "of": ["a1", "ignored: an array of 4096"],
+        "counts": ["a1", "ignored: an array of 4096"],
+        "epoch": 1,
+        "frontier": ["ignored: an array of 4096"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]}
+      }
+    },
+    {
+      "everyOrder": {
+        "access": ["e0", "e1", "e2"],
+        "of": ["a1", "ignored: levels: 16"],
+        "counts": ["a1", "ignored: levels: 16"],
+        "epoch": 1,
+        "frontier": ["ignored: levels: 16"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]}
+      }
+    },
+    {
+      "everyOrder": {
+        "access": ["e0", "e1", "e2"],
+        "of": ["a1", "a later epoch than the next"],
+        "counts": ["a1", "a later epoch than the next"],
+        "epoch": 2,
+        "frontier": ["a later epoch than the next"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]}
+      }
+    },
+    {
+      "everyOrder": {
+        "access": ["e0", "e1", "e2"],
+        "of": ["a1", "forward-only with a snapshot"],
+        "counts": ["a1", "forward-only with a snapshot"],
+        "epoch": 1,
+        "frontier": ["forward-only with a snapshot"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]}
+      }
+    }
+  ]
+}

@@ -104,6 +104,13 @@ the application. These labels are the implementation status of this document.
   [#dfn[Relay]], [`RL` requirements],
 )
 
+The JSON files in
+#link("https://github.com/sparq-org/sparq/tree/main/crates/sparq-e2ee-ng/tests/fixtures")[`crates/sparq-e2ee-ng/tests/fixtures`]
+of the sparq repository are test cases for any implementation of Profile BR and Annex A. The `README.md` there
+defines their format, how the expected outcomes follow from this document, and which clauses have no case.
+If a case and this document disagree, this document prevails. Passing all cases is not a proof of
+conformance and says nothing about secrecy.
+
 A #dfn[storage host] is any HTTP server that stores the files of Profile CS. It has no
 requirements beyond #cite("RFC9110"); a server that implements the Solid Protocol
 #cite("SOLID-PROTOCOL") can be one without changes.

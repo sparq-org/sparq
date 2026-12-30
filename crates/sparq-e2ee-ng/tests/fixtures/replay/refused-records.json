@@ -1,0 +1,47 @@
+{
+  "id": "replay/refused-records",
+  "requirements": ["BR-5", "BR-6", "ED-2", "ED-6"],
+  "why": "Four commits that Alice signed and that break one rule each. The clock of jump is not one more than that of its parent. The kind of other is unknown. two names two operation objects. The record of moved says epoch 1, but the object is sealed for epoch 0. All are rejected, whatever is in them.",
+  "epochs": {"e0": {"epoch": 0, "publishers": ["alice"]}},
+  "commits": {
+    "a1": {
+      "by": "alice", "in": "e0", "parents": [], "clock": 1,
+      "deltas": [{
+        "origin": "YQ", "sequence": "1", "basis": {"clock": {}, "cloud": []},
+        "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+        "removes": []
+      }]
+    },
+    "jump": {"by": "alice", "in": "e0", "parents": ["a1"], "clock": 3},
+    "other": {"by": "alice", "in": "e0", "parents": ["a1"], "clock": 2, "kind": "sparq-crdt-delta/2"},
+    "two": {
+      "by": "alice", "in": "e0", "parents": ["a1"], "clock": 2,
+      "deltas": [
+        {
+          "origin": "YQ", "sequence": "2", "basis": {"clock": {"YQ": "1"}, "cloud": []},
+          "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}],
+          "removes": []
+        },
+        {
+          "origin": "YQ", "sequence": "3", "basis": {"clock": {"YQ": "2"}, "cloud": []},
+          "adds": [{"quad": "<http://e/s3> <http://e/p> \"1\" .", "dot": ["YQ", "3"]}],
+          "removes": []
+        }
+      ]
+    },
+    "moved": {"by": "alice", "in": "e0", "recordsEpoch": 1, "parents": ["a1"], "clock": 2}
+  },
+  "steps": [
+    {
+      "everyOrder": {
+        "access": ["e0"],
+        "of": ["a1", "jump", "other", "two", "moved"],
+        "counts": ["a1"],
+        "rejected": ["jump", "other", "two", "moved"],
+        "epoch": 0,
+        "frontier": ["a1"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]}
+      }
+    }
+  ]
+}

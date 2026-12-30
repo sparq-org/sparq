@@ -1,0 +1,29 @@
+{
+  "id": "objects/local-limits",
+  "requirements": ["CORE-4"],
+  "why": "Snapshot objects have no fixed limit. A client that reads at most as many octets as localLimit says reports that it has not processed this one. It does not call it invalid, because other clients accept it.",
+  "epochs": {"e0": {"epoch": 0, "publishers": ["alice"]}},
+  "cases": {
+    "at the limit": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "opens",
+      "plaintext": "a b ",
+      "kind": "snapshot",
+      "localLimit": 4
+    },
+    "above the limit": {
+      "kind": "snapshot",
+      "localLimit": 3,
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "not processed"
+    }
+  }
+}

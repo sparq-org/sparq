@@ -6056,6 +6056,7 @@ dependencies = [
  "hmac 0.12.1",
  "proptest",
  "rand_core 0.6.4",
+ "serde_json",
  "sha2 0.10.9",
  "sparq-crdt",
  "subtle",
@@ -6070,6 +6071,7 @@ version = "0.1.10"
 dependencies = [
  "fs4",
  "proptest",
+ "serde_json",
  "sha2 0.10.9",
  "sparq-e2ee-ng",
  "tempfile",
@@ -6084,6 +6086,7 @@ dependencies = [
  "getrandom 0.3.4",
  "oxrdf 0.3.3",
  "rand_core 0.6.4",
+ "serde_json",
  "sparq-core",
  "sparq-crdt",
  "sparq-e2ee-ng",

@@ -1,0 +1,44 @@
+{
+  "id": "replay/waits-for-parents-and-blocks",
+  "requirements": ["BR-6"],
+  "why": "a2 is here, but its parent a1 is not, then only the commit object of a1. A commit without all its blocks and parents changes nothing. When the operation object of a1 arrives, both count.",
+  "epochs": {"e0": {"epoch": 0, "publishers": ["alice"]}},
+  "replicas": {"R": {"access": ["e0"]}},
+  "commits": {
+    "a1": {
+      "by": "alice", "in": "e0", "parents": [], "clock": 1,
+      "deltas": [{
+        "origin": "YQ", "sequence": "1", "basis": {"clock": {}, "cloud": []},
+        "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+        "removes": []
+      }]
+    },
+    "a2": {
+      "by": "alice", "in": "e0", "parents": ["a1"], "clock": 2,
+      "deltas": [{
+        "origin": "YQ", "sequence": "2", "basis": {"clock": {"YQ": "1"}, "cloud": []},
+        "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}],
+        "removes": []
+      }]
+    }
+  },
+  "steps": [
+    {"receive": {"at": "R", "commits": ["a2"]}},
+    {"state": {"at": ["R"], "waiting": ["a2"], "epoch": 0, "frontier": [], "store": {}}},
+    {"receive": {"at": "R", "commits": ["a1"], "objects": ["commit"]}},
+    {"state": {"at": ["R"], "waiting": ["a1", "a2"], "epoch": 0, "frontier": [], "store": {}}},
+    {"receive": {"at": "R", "commits": ["a1"], "objects": ["operations"]}},
+    {
+      "state": {
+        "at": ["R"],
+        "counts": ["a1", "a2"],
+        "epoch": 0,
+        "frontier": ["a2"],
+        "store": {
+          "<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]],
+          "<http://e/s2> <http://e/p> \"1\" .": [["YQ", "2"]]
+        }
+      }
+    }
+  ]
+}

@@ -32,6 +32,8 @@ fs4.workspace = true
 
 [dev-dependencies]
 sparq-e2ee-ng-broker = { path = "../sparq-e2ee-ng-broker" }
+# The conformance fixtures of `sparq-e2ee-ng`.
+serde_json = "1"
 tempfile = "3"
 
 # The random numbers and the clock of a browser. There is no other source on

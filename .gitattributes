@@ -1,1 +1,3 @@
 crates/sparq-zk-exact/src/tests/select-numeric-vars.json text eol=lf
+# Made from the descriptions beside them, see the README there.
+crates/sparq-e2ee-ng/tests/fixtures/**/*.sealed.json linguist-generated=true

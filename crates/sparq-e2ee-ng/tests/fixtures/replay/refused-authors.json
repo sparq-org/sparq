@@ -1,0 +1,76 @@
+{
+  "id": "replay/refused-authors",
+  "requirements": ["BR-5", "ED-4"],
+  "why": "forged has Alice as its author and Mallory's signature. m1 is signed by Mallory, who is no publisher. Both are rejected, and so is a2, which builds on m1. Bob is no publisher in e1, so b1 is rejected there. A rejected commit changes nothing.",
+  "epochs": {
+    "e0": {"epoch": 0, "publishers": ["alice", "bob"]},
+    "e1": {"epoch": 1, "publishers": ["alice"]}
+  },
+  "commits": {
+    "a1": {
+      "by": "alice", "in": "e0", "parents": [], "clock": 1,
+      "deltas": [{
+        "origin": "YQ", "sequence": "1", "basis": {"clock": {}, "cloud": []},
+        "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+        "removes": []
+      }]
+    },
+    "forged": {
+      "by": "alice", "signedBy": "mallory", "in": "e0", "parents": ["a1"], "clock": 2,
+      "deltas": [{
+        "origin": "YQ", "sequence": "2", "basis": {"clock": {"YQ": "1"}, "cloud": []},
+        "adds": [],
+        "removes": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]}]
+      }]
+    },
+    "m1": {
+      "by": "mallory", "in": "e0", "parents": ["a1"], "clock": 2,
+      "deltas": [{
+        "origin": "bQ", "sequence": "1", "basis": {"clock": {"YQ": "1"}, "cloud": []},
+        "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["bQ", "1"]}],
+        "removes": []
+      }]
+    },
+    "a2": {
+      "by": "alice", "in": "e0", "parents": ["m1"], "clock": 3,
+      "deltas": [{
+        "origin": "YQ", "sequence": "2", "basis": {"clock": {"YQ": "1", "bQ": "1"}, "cloud": []},
+        "adds": [{"quad": "<http://e/s3> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}],
+        "removes": []
+      }]
+    },
+    "t1": {"by": "admin", "closes": "e0", "in": "e1", "parents": ["a1"], "clock": 2},
+    "b1": {
+      "by": "bob", "in": "e1", "parents": ["t1"], "clock": 3,
+      "deltas": [{
+        "origin": "Yg", "sequence": "1", "basis": {"clock": {"YQ": "1"}, "cloud": []},
+        "adds": [{"quad": "<http://e/s4> <http://e/p> \"1\" .", "dot": ["Yg", "1"]}],
+        "removes": []
+      }]
+    }
+  },
+  "steps": [
+    {
+      "everyOrder": {
+        "access": ["e0"],
+        "of": ["a1", "forged", "m1", "a2"],
+        "counts": ["a1"],
+        "rejected": ["forged", "m1", "a2"],
+        "epoch": 0,
+        "frontier": ["a1"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]}
+      }
+    },
+    {
+      "everyOrder": {
+        "access": ["e0", "e1"],
+        "of": ["a1", "t1", "b1"],
+        "counts": ["a1", "t1"],
+        "rejected": ["b1"],
+        "epoch": 1,
+        "frontier": ["t1"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]}
+      }
+    }
+  ]
+}

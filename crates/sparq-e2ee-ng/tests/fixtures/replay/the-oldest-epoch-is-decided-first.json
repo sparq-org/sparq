@@ -1,0 +1,34 @@
+{
+  "id": "replay/the-oldest-epoch-is-decided-first",
+  "requirements": ["ED-7"],
+  "why": "u1 has a smaller content digest than t1, so it closes epoch 0. t2 has the smallest digest of all, but it follows t1 and does not count. Of the two that follow u1, v2 has the smaller digest.",
+  "epochs": {
+    "e0": {"epoch": 0, "publishers": ["alice"]},
+    "e1": {"epoch": 1, "publishers": ["alice"]},
+    "f1": {"epoch": 1, "publishers": ["alice"]},
+    "e2": {"epoch": 2, "publishers": ["alice"]},
+    "f2": {"epoch": 2, "publishers": ["alice"]},
+    "g2": {"epoch": 2, "publishers": ["alice"]}
+  },
+  "commits": {
+    "t1": {"by": "admin", "closes": "e0", "in": "e1", "parents": [], "clock": 1},
+    "u1": {"by": "admin", "closes": "e0", "in": "f1", "parents": [], "clock": 1},
+    "t2": {"by": "admin", "closes": "e1", "in": "e2", "parents": ["t1"], "clock": 2},
+    "u2": {"by": "admin", "closes": "f1", "in": "f2", "parents": ["u1"], "clock": 2},
+    "v2": {"by": "admin", "closes": "f1", "in": "g2", "parents": ["u1"], "clock": 2}
+  },
+  "steps": [
+    {
+      "everyOrder": {
+        "access": ["e0", "e1", "f1", "e2", "f2", "g2"],
+        "of": ["t1", "u1", "t2", "u2", "v2"],
+        "counts": ["u1", "v2"],
+        "closedOut": ["t1", "t2", "u2"],
+        "competing": ["t1", "u2"],
+        "epoch": 2,
+        "frontier": ["v2"],
+        "store": {}
+      }
+    }
+  ]
+}

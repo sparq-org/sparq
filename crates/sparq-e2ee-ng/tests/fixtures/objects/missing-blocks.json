@@ -1,0 +1,69 @@
+{
+  "id": "objects/missing-blocks",
+  "requirements": ["CORE-3", "BR-6"],
+  "why": "Nothing is wrong with what is here, but the object cannot be used before the blocks that its links name have arrived. Octets that were changed on the way match no digest, so the block that was meant is still missing.",
+  "epochs": {"e0": {"epoch": 0, "publishers": ["alice"]}},
+  "cases": {
+    "all blocks": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "opens",
+      "plaintext": "a b ",
+      "received": ["b", "root", "a"]
+    },
+    "no leaf b": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete",
+      "received": ["root", "a"]
+    },
+    "no root": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete",
+      "received": ["a", "b"]
+    },
+    "no node": {
+      "blocks": [
+        {"name": "root", "children": ["node"]},
+        {"name": "node", "children": ["a"]},
+        {"name": "a", "text": "a "}
+      ],
+      "expect": "incomplete",
+      "received": ["root", "a"]
+    },
+    "a leaf that was changed on the way": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "changedOnTheWay": "ciphertext"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "a root that was changed on the way": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"], "changedOnTheWay": "nonce"},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "a link to a digest that no block has": {
+      "blocks": [
+        {"name": "root", "children": ["a", {"block": "b", "digest": "made up"}]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    }
+  }
+}

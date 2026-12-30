@@ -1,0 +1,26 @@
+{
+  "id": "objects/fixed-limits",
+  "requirements": ["CORE-4", "BR-6"],
+  "why": "An operation object has at most 512 blocks, and its root has a level of at most 64. A root says how many blocks there are, so a client does not wait for the others if there are too many.",
+  "epochs": {"e0": {"epoch": 0, "publishers": ["alice"]}},
+  "cases": {
+    "a root of level 64": {"levels": 64, "expect": "opens", "plaintext": "deep"},
+    "a root of level 65": {"levels": 65, "expect": "invalid", "plaintext": "deep"},
+    "the root of 512 blocks": {
+      "blocks": [
+        {"name": "root", "children": ["a"], "count": 512},
+        {"name": "a", "text": "a ", "count": 512}
+      ],
+      "expect": "incomplete",
+      "received": ["root"]
+    },
+    "the root of 513 blocks": {
+      "blocks": [
+        {"name": "root", "children": ["a"], "count": 513},
+        {"name": "a", "text": "a ", "count": 513}
+      ],
+      "expect": "invalid",
+      "received": ["root"]
+    }
+  }
+}

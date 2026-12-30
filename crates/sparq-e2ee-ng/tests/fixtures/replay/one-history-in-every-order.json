@@ -1,0 +1,47 @@
+{
+  "id": "replay/one-history-in-every-order",
+  "requirements": ["BR-2", "BR-6", "ED-1", "ED-2", "ED-3", "ED-4"],
+  "why": "a1 and b1 are concurrent, and a2 has seen both. a2 removes the only dot of s1 and adds s3. All three count in every order, and nothing depends on it.",
+  "epochs": {"e0": {"epoch": 0, "publishers": ["alice", "bob"]}},
+  "commits": {
+    "a1": {
+      "by": "alice", "in": "e0", "parents": [], "clock": 1,
+      "deltas": [{
+        "origin": "YQ", "sequence": "1", "basis": {"clock": {}, "cloud": []},
+        "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+        "removes": []
+      }]
+    },
+    "b1": {
+      "by": "bob", "in": "e0", "parents": [], "clock": 1,
+      "deltas": [{
+        "origin": "Yg", "sequence": "1", "basis": {"clock": {}, "cloud": []},
+        "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["Yg", "1"]}],
+        "removes": []
+      }]
+    },
+    "a2": {
+      "by": "alice", "in": "e0", "parents": ["a1", "b1"], "clock": 2,
+      "deltas": [{
+        "origin": "YQ", "sequence": "2", "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+        "adds": [{"quad": "<http://e/s3> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}],
+        "removes": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]}]
+      }]
+    }
+  },
+  "steps": [
+    {
+      "everyOrder": {
+        "access": ["e0"],
+        "of": ["a1", "b1", "a2"],
+        "counts": ["a1", "b1", "a2"],
+        "epoch": 0,
+        "frontier": ["a2"],
+        "store": {
+          "<http://e/s2> <http://e/p> \"1\" .": [["Yg", "1"]],
+          "<http://e/s3> <http://e/p> \"1\" .": [["YQ", "2"]]
+        }
+      }
+    }
+  ]
+}
