@@ -1,0 +1,14 @@
+{
+ "pr": 8033,
+ "sha": "4a5efbc386d16b3e46eb4bb0115d749c5c4f1ee6",
+ "title": "fix(fedclient): never join blank nodes of two answers by label",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
+ "joined": "2026-12-30T05:32:29.075242+00:00",
+ "hold_from": "2026-12-30T05:32:29.075242+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
