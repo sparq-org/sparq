@@ -681,7 +681,7 @@ pub(super) fn with_worker_pulse(after: usize, run: impl FnOnce(&mut QueryBudget)
 }
 
 /// Cancel in any one poll, of a worker or of the caller. Returns whether there were that many.
-#[cfg(all(test, feature = "parallel"))]
+#[cfg(all(test, feature = "parallel", feature = "stream-joins"))]
 pub(crate) fn with_poll_pulse(after: usize, run: impl FnOnce(&mut QueryBudget)) -> bool {
     let flag = std::sync::Arc::new(AtomicBool::new(false));
     WORKER_PULSE.set(Some((after, flag.clone())));

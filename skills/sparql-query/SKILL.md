@@ -80,7 +80,7 @@ methods documented in [data formats](../data-formats/named-accessors.md).
 ```toml
 [dependencies]
 sparq-core = "0.1"
-sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers, spatial-join
+sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers, spatial-join, stream-joins
 oxrdf = { version = "0.3", features = ["rdf-12"] }   # only if you build Terms yourself
 ```
 
@@ -291,7 +291,8 @@ SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` varia
   `query_json_stream_prepared_with_budget` no-re-parse variant over a `PreparedQuery`) —
   passes each JSON chunk to `sink` as it becomes available. A bare export such as
   `SELECT ?s ?p ?o WHERE { ?s ?p ?o }` emits complete rows in index order. A large
-  SELECT can emit solutions while its last hash, merge or index probe join runs.
+  SELECT can emit solutions while its last hash, merge or index probe join runs
+  (default feature `stream-joins`; without it, only a scan emits early).
   Projection, row filters, DISTINCT, REDUCED, OFFSET and LIMIT can run across blocks
   and UNION branches. The native engine preserves the chosen plan's solution order.
   Use `ORDER BY` to specify the order across plans. Sorting and grouping stay buffered.
@@ -1756,9 +1757,11 @@ SPARQL Update `USING` identity behavior.
   });
   # Ok::<(), String>(())
   ```
-- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`, `spatial-join`):
-  `canonical-answers` adds [canonical answers](#canonical-answers); `spatial-join` joins geometries
-  through an installed spatial index; `regex` powers REGEX/REPLACE; `digest`
+- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`, `spatial-join`,
+  `stream-joins`): `canonical-answers` adds [canonical answers](#canonical-answers); `spatial-join`
+  joins geometries through an installed spatial index; `stream-joins` lets
+  `query_json_stream_with_budget` send solutions while the last join runs; `regex` powers
+  REGEX/REPLACE; `digest`
   powers MD5/SHA*; `parallel` enables rayon scan/join/sort/aggregate. The **wasm** crate
   (`sparq-wasm`) disables defaults, so on `wasm32-unknown-unknown` REGEX/hash builtins and
   `QueryBudget::deadline` are absent (`max_rows` still works) unless `sparq-wasm` forwards its

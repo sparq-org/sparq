@@ -2,6 +2,7 @@
 //! Check the exact document for deterministic plans and also check the multiset
 //! and cardinality of slices against the unsliced answer. Tiny blocks force
 //! boundaries inside keys and across UNION branches.
+#![cfg(feature = "stream-joins")]
 
 use oxrdf::{NamedNode, Term};
 use sparq_core::dict::Id;
