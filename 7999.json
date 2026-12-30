@@ -1,15 +1,14 @@
 {
  "pr": 7999,
- "sha": "9b0a56203e626991dfece70903fef97ac3fb940f",
+ "sha": "64cf26f61f4125d5501ba78bf3986d03734aadf0",
  "title": "feat(zk-exact): data conditions, signed status and pseudonyms in the post-quantum method",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG3gh76gxji4gJ3bzArchZuB",
  "joined": "2026-12-30T01:30:43.661700+00:00",
- "hold_from": "2026-12-30T17:08:54.986077+00:00",
+ "hold_from": "2026-12-30T17:30:50.535004+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
