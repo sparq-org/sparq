@@ -9,9 +9,9 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed ci/path-ownership.toml crates/sparq-mpc/ scripts/ci_select.py scripts/tests/test_ci_select.py since the green run, so ci-fast and docs-quality were started again.",
+ "note": "ci-fast ended as failure, inspect the run and fix it. If main caused it and main is fixed, re-run the failed job, which tests current main.",
  "side_check_ok": "",
- "state": "waiting",
+ "state": "stuck",
  "requested": [
   52651037178,
   1
