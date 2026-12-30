@@ -44,6 +44,7 @@ Call `validate` with `{"shapes": "...Turtle..."}` and optionally `format` (defau
 graph, and returns `conforms` plus disallowed-severity results containing `focusNode`,
 `path`, `severity`, and `message`. It never mutates the served graph. A malformed shapes
 string returns an MCP tool result with `isError: true`, not a JSON-RPC protocol error.
+So does a validation, or a `describe_form` call, that exceeds the server's query limits.
 
 ### Shape-aware forms (feature `shacl`, OFF by default) — sq-lsp7k.1.6
 

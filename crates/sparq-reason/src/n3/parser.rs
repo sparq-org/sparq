@@ -1903,7 +1903,12 @@ pub(super) fn resolve_iri(base: &str, iri: &str) -> String {
     }
     oxiri::IriRef::parse(base)
         .and_then(|base| base.resolve(iri))
-        .map_or_else(|_| iri.to_string(), oxiri::IriRef::into_inner)
+        .map_or_else(|_| iri.to_string(), |resolved| {
+            // The buffer has room for the base and `iri`, however short the result is.
+            let mut resolved = resolved.into_inner();
+            resolved.shrink_to_fit();
+            resolved
+        })
 }
 
 /// The number of decimal digits `n` prints with.

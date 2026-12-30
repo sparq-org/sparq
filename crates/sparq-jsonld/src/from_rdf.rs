@@ -387,6 +387,8 @@ pub fn from_rdf(dataset: &[RdfQuad], options: &FromRdfOptions) -> Result<Json, J
     let mut nil_usages: BTreeMap<String, Vec<Usage>> = BTreeMap::new();
     let mut compound_subjects: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for quad in dataset {
+        // Adding a value looks for an equal one, so a quad can cost as much as its node is large.
+        crate::context::budget::poll()?;
         // Non-RDF shapes the term model permits but the data model cannot produce.
         let graph_key: Cow<'_, str> = match &quad.graph {
             None => Cow::Borrowed(DEFAULT_GRAPH),

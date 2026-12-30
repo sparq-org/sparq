@@ -3,6 +3,7 @@
 
   merge-clean.sh <PR> <reviewed head sha> <commit title> [commit message file]
   merge_queue.py list | drain | leave <PR> | hold <why> | resume
+  merge_queue.py dependabot [hold list]      what a drain would say now, changing nothing
 
 Call when the review of that exact head is clean, even while checks run, and
 again when they finish. Each drain attempts everybody's ready work.
@@ -15,6 +16,10 @@ A green ci-fast is stale once main changes a crate of the pull request, or a
 file under scripts/, .github/, ci/ or .config/ that the pull request changes
 too. For a file, docs-quality is repeated as well.
 
+Each drain also adds the Dependabot pull requests that may merge without a person
+(dependabot.py). They come after everything that a thread queued. `list` says why
+the others stay out. A thread can queue any of them itself.
+
 Entries, the lease and the hold live on GitHub (merge_state.py), so every
 project that merges into sparq sees the same queue. While main is broken, hold
 stops every merge but the fix (FIXES_MAIN=1), until resume. An entry that is
@@ -23,11 +28,13 @@ gone is no proof of a merge.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from merge_state import HOLD as MAIN_HOLD
@@ -50,6 +57,13 @@ JOBS = {FAST: "ci-fast", DOCS: "docs-quality quick-gates"}
 TOOLING = ("scripts/", ".github/", "ci/", ".config/")
 AFTER_MAIN = (" If main caused it and main is fixed, re-run the failed job, "
               "which tests current main.")
+# What the queue knows of the Dependabot pull requests, in the shared state.
+UPDATES = "dependabot.json"
+DAY = dt.timedelta(days=1)
+# A failed check of a Dependabot pull request is read again after this, for a repeat by hand.
+LOOK_AGAIN = dt.timedelta(hours=1)
+# Seconds that a drain spends on finding Dependabot pull requests, and on one request for it.
+FINDING, ONE_REQUEST = 120, 20
 SHA = re.compile(r"[0-9a-f]{40}")
 SOURCE = re.compile(r"\.(rs|toml|ts|tsx|js|nr)\Z")
 CRATE = re.compile(r"^(?:crates|vendor|gui|bindings|js|zk|proof-methods)/[^/]+/")
@@ -138,10 +152,11 @@ class GitHub:
         self.dir = os.environ.get("SPARQ_CLONE", ".")
         self.main = ""
         self.lease = ""
+        self.timeout = 60
 
     def api(self, path: str, *args: str):
         out = subprocess.run(["gh", "api", f"{REPO}/{path}", *args], check=True,
-                             capture_output=True, text=True, timeout=60).stdout
+                             capture_output=True, text=True, timeout=self.timeout).stdout
         return json.loads(out) if out.strip() else None
 
     def pages(self, path: str, key: str | None = None):
@@ -200,18 +215,21 @@ class GitHub:
     def rerun(self, run: int) -> None:
         self.api(f"actions/runs/{run}/rerun", "-X", "POST")
 
-    def refresh_step(self, run: dict, check: str = FAST) -> str | None:
-        # The attempt's own steps reveal whether its workflow knows how to refresh.
+    def steps(self, run: dict, check: str) -> list[dict]:
         jobs = list(self.pages(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs"))
         passed = run["conclusion"] == "success"
         if not jobs and not passed:
-            return None  # A run that never started has no job.
+            return []  # A run that never started has no job.
         if (len(jobs) != 1 or jobs[0]["name"] != JOBS[check]
                 or (jobs[0]["conclusion"] == "success") != passed):
             raise ValueError(f"cannot verify the {check} job")
         if jobs[0]["run_attempt"] != run["run_attempt"]:
             raise ValueError(f"wrong {check} attempt")
-        steps = [s for s in jobs[0]["steps"] if s["name"] == REFRESH]
+        return jobs[0]["steps"]
+
+    def refresh_step(self, run: dict, check: str = FAST) -> str | None:
+        # The attempt's own steps reveal whether its workflow knows how to refresh.
+        steps = [s for s in self.steps(run, check) if s["name"] == REFRESH]
         return steps[0]["conclusion"] if len(steps) == 1 else None
 
     def can_retest(self, run: dict, check: str = FAST) -> bool:
@@ -280,9 +298,9 @@ def load(name: str) -> dict | None:
     return json.loads(STATE.read().get(name, "null"))
 
 
-def read_queue() -> list[dict]:
+def read_queue(files: dict | None = None) -> list[dict]:
     entries = []
-    for name, text in STATE.read().items():
+    for name, text in (STATE.read() if files is None else files).items():
         if not re.fullmatch(r"\d+\.json", name):
             continue
         try:
@@ -311,24 +329,53 @@ def replace(before: dict, after: dict | None) -> None:
     STATE.change(edit)
 
 
-def add(gh, pr: int, sha: str, title: str, message: str, at: dt.datetime, pull=None) -> dict:
+def recall(files: dict) -> tuple[dict[str, str], dict[str, dict]]:
+    """By pull request: the head that somebody took out, and what is known of the newest head.
+    What cannot be read is found again."""
+    try:
+        data = json.loads(files.get(UPDATES, "{}"))
+        return ({n: sha for n, sha in data.get("left", {}).items() if SHA.fullmatch(sha)},
+                {n: known for n, known in data.get("heads", {}).items() if SHA.fullmatch(known["sha"])})
+    except ERRORS:
+        return {}, {}
+
+
+def recorded(left: dict, heads: dict) -> dict:
+    """The change of the shared state that stores this."""
+    text = json.dumps({"left": left, "heads": heads}, indent=1, sort_keys=True) + "\n"
+    return {UPDATES: text if left or heads else None}
+
+
+def add(gh, pr: int, sha: str, title: str, message: str, at: dt.datetime, pull=None,
+        update: dict | None = None) -> dict | None:
+    """`update` marks what the queue adds by itself, for Dependabot. That returns None when
+    somebody queued the pull request or took this head out in the meantime."""
     if pr < 1 or not SHA.fullmatch(sha) or not title.strip():
         sys.exit("NOT QUEUED: give a PR number, full reviewed head sha and title")
     if pull is None:
         pull = gh.pull(pr)
     if reason := invalid(pull, sha):
         sys.exit(f"NOT QUEUED #{pr}: {reason}")
-    thread = THREAD.search(pull["body"] or "")
+    thread = THREAD.search(pull["body"] or "") if update is None else None
     e = {"pr": pr, "sha": sha, "title": title, "message": message,
          "thread": thread[1] if thread else "", "joined": at.isoformat(),
-         "hold_from": at.isoformat(), "reruns": 0, "built_with": os.environ.get("BUILT_WITH", ""),
-         "fixes_main": os.environ.get("FIXES_MAIN", ""), "note": "",
-         "side_check_ok": side_check_reason()}
+         "hold_from": at.isoformat(), "reruns": 0, "built_with": "", "fixes_main": "",
+         "note": "", "side_check_ok": ""}
+    if update is None:
+        e.update(built_with=os.environ.get("BUILT_WITH", ""),
+                 fixes_main=os.environ.get("FIXES_MAIN", ""), side_check_ok=side_check_reason())
+    else:
+        # What the caller says in the environment is about its own pull request.
+        e["dependabot"] = update
     done = {}
 
     def edit(files: dict) -> dict:
         nonlocal done
         done, old = dict(e), json.loads(files.get(entry_path(pr), "null"))
+        if update is not None and ((old and "dependabot" not in old)
+                                   or recall(files)[0].get(str(pr)) == sha):
+            done = None
+            return {}
         if old and at - dt.datetime.fromisoformat(old["hold_from"]) <= FORGET:
             done["joined"] = old["joined"]
             if old["sha"] == sha:
@@ -343,7 +390,7 @@ def add(gh, pr: int, sha: str, title: str, message: str, at: dt.datetime, pull=N
 
 
 def describe(e: dict) -> str:
-    who = f" (thread {e.get('thread') or 'not listed'})"
+    who = " (Dependabot)" if "dependabot" in e else f" (thread {e.get('thread') or 'not listed'})"
     return f"#{e['pr']}{who} {e.get('state', 'queued')}: {e.get('note') or 'waiting for a drain'}"
 
 
@@ -353,9 +400,208 @@ def needs_attention() -> None:
             print(describe(entry))
 
 
+def dependabot():
+    """The rules. Loaded late, so that a copied queue without them still merges the rest."""
+    import dependabot as rules
+    return rules
+
+
+class Updates:
+    """The open Dependabot pull requests, and what each of them waits for."""
+
+    def __init__(self, gh, at: dt.datetime, trial: Path | None = None, dry: bool = False) -> None:
+        self.gh, self.at, self.trial, self.dry = gh, at, trial, dry
+        self.still_open: set[str] = set()
+        self.left: dict[str, str] = {}
+        self.saved = "{}"
+        #: What passed in this drain. An entry from an earlier one does not merge without it.
+        self.eligible: set[tuple[int, str]] = set()
+
+    def find(self) -> None:
+        """Never stops the drain: whatever goes wrong here is printed."""
+        usual = self.gh.timeout, STATE.timeout
+        self.gh.timeout = STATE.timeout = ONE_REQUEST
+        try:
+            self.look()
+        except Exception as error:  # noqa: BLE001
+            print(f"Could not look for Dependabot pull requests: {type(error).__name__} {error} "
+                  f"{getattr(error, 'stderr', '') or ''}"[:300], file=sys.stderr)
+        finally:
+            self.gh.timeout, STATE.timeout = usual
+
+    def look(self) -> None:
+        rules, end = dependabot(), time.monotonic() + FINDING
+        rows = sorted((r for r in self.gh.pages("pulls?state=open") if rules.ours(r)),
+                      key=lambda r: r["number"])
+        self.still_open = {str(r["number"]) for r in rows}
+        files = {} if self.dry else STATE.read()
+        self.left, known = recall(files)
+        self.saved = json.dumps(known, sort_keys=True)
+        memory = {n: about for n, about in known.items() if n in self.still_open}
+        try:
+            if rows:
+                self.each(rules, rows, files, memory, end)
+        finally:
+            self.remember(memory)
+
+    def remember(self, memory: dict) -> None:
+        """One commit for all of them, and none when nothing is new."""
+        text = json.dumps(memory, sort_keys=True)
+        if self.dry or text == self.saved:
+            return
+
+        def edit(files: dict) -> dict:
+            # Somebody can take one out during this drain.
+            left = {n: sha for n, sha in recall(files)[0].items() if n in self.still_open}
+            return recorded(left, memory)
+
+        STATE.change(edit)
+        self.saved = text
+
+    def each(self, rules, rows: list[dict], files: dict, memory: dict, end: float) -> None:
+        # Another project can know a head that this clone does not have.
+        self.gh.fetch([r["number"] for r in rows if self.gh.git(
+            "rev-parse", "-q", "--verify", f"{r['head']['sha']}^{{commit}}").returncode])
+        hold = (self.trial.read_text(encoding="utf-8") if self.trial
+                else self.gh.output("show", f"{self.gh.main}:{rules.HOLD}"))
+        version = hashlib.sha256((hold + Path(rules.__file__).read_text(encoding="utf-8"))
+                                 .encode()).hexdigest()
+        for row in rows:
+            if time.monotonic() > end:
+                print("Finding Dependabot pull requests takes too long, the next drain goes on.",
+                      file=sys.stderr)
+                break
+            number, sha = row["number"], row["head"]["sha"]
+            known = memory.get(str(number), {})
+            if known.get("sha") != sha:
+                known = memory[str(number)] = {"sha": sha}
+            entry, eligible = None, False
+            try:
+                entry = json.loads(files.get(entry_path(number), "null"))
+                if entry and "dependabot" not in entry:
+                    continue  # A thread queued it.
+                eligible = self.verdict(rules, row, known, hold, version)
+                if eligible and not (entry and entry["sha"] == sha):
+                    eligible = self.checks_allow(row, known, memory)
+            except ERRORS as error:
+                eligible = False
+                known["note"] = (f"it could not be read: {error} "
+                                 f"{getattr(error, 'stderr', '') or ''}").strip()[:300]
+                print(f"Dependabot #{number}: {known['note']}", file=sys.stderr)
+            if eligible:
+                self.eligible.add((number, sha))
+            elif entry:
+                replace(entry, None)
+            if self.dry:
+                print(f"#{number} {row['title']}: {known['note'] or 'eligible'}")
+
+    def verdict(self, rules, row: dict, known: dict, hold: str, version: str) -> bool:
+        """What holds for this head whatever its checks say. Read once, until the rules change."""
+        known["note"] = rules.outsider(row)
+        if not known["note"] and self.left.get(str(row["number"])) == row["head"]["sha"]:
+            known["note"] = "somebody took this head out of the queue"
+        if known["note"]:
+            return False
+        if known.get("rules") != version:
+            pull = self.gh.pull(row["number"])
+            if pull["head"]["sha"] != row["head"]["sha"]:
+                raise ValueError("the head moved")
+            known.update(rules.judge(self.gh, pull, hold), rules=version)
+        known["note"] = known["reason"]
+        return not known["note"]
+
+    def checks_allow(self, row: dict, known: dict, memory: dict) -> bool:
+        """Adds it when the checks are green and new enough. Repeats them when they are old."""
+        failed = known.get("failed")
+        if failed and self.at - dt.datetime.fromisoformat(failed["at"]) < LOOK_AGAIN:
+            known["note"] = failed["note"]
+            return False
+        known.pop("failed", None)
+        number, sha = row["number"], row["head"]["sha"]
+        if self.gh.merge(self.gh.main, sha) is None:
+            known["note"] = "it conflicts with main, Dependabot has to rebase it"
+            return False
+        pull = self.gh.pull(number)
+        if reason := invalid(pull, sha):
+            known["note"] = reason
+            return False
+        state, known["note"], old = self.checks(pull, known["cargo"])
+        if state == "old":
+            state = self.repeat(known, old, memory)
+        if state == "failed":
+            known["failed"] = {"at": self.at.isoformat(), "note": known["note"]}
+        if state != "green":
+            return False
+        if not self.dry:
+            if not add(self.gh, number, sha, row["title"], known["message"], self.at, pull,
+                       {"cargo": known["cargo"]}):
+                return False
+            print(f"#{number} (Dependabot) joined the queue: {row['title']}")
+        return True
+
+    def checks(self, pull: dict, cargo: bool) -> tuple[str, str, dict]:
+        """(green, waiting, failed or old; why; the runs to repeat)."""
+        sha = pull["head"]["sha"]
+        runs = {FAST: self.gh.newest_run(sha), DOCS: newest_docs(self.gh.docs_runs(sha), pull)}
+        # A failure needs somebody. A check that still runs only needs time.
+        for name, run in runs.items():
+            if run and run["status"] == "completed" and run["conclusion"] != "success":
+                why = [f"{name} ended as {run['conclusion']}"]
+                if name == DOCS:
+                    failed = {s["name"] for s in self.gh.steps(run, DOCS)
+                              if s["conclusion"] == "failure"}
+                    why += [text for gate, text in dependabot().GATES.items() if gate in failed]
+                return "failed", ", ".join(why), {}
+        for name, run in runs.items():
+            if not run:
+                return "waiting", f"there is no {name} run on this head", {}
+            if run["status"] != "completed" or run.get("busy"):
+                return "waiting", f"waiting for {name} to finish", {}
+        if cargo:
+            passed = {s["name"] for s in self.gh.steps(runs[DOCS], DOCS)
+                      if s["conclusion"] == "success"}
+            if not passed >= dependabot().GATES.keys():
+                # A repeat uses the workflow of the first run, so only a new head helps.
+                return "failed", ("its docs-quality run did not check the audit records and "
+                                  "licences, Dependabot has to rebase it"), {}
+        old = {name: run for name, run in runs.items() if self.at - self.tested(run, name) > DAY}
+        if old:
+            return "old", f"{' and '.join(old)} tested a main that is more than a day old", old
+        return "green", "", {}
+
+    def tested(self, run: dict, check: str) -> dt.datetime:
+        """When this run took the main that it tested. Only a verified refresh takes a new one."""
+        refreshed = run["run_attempt"] > 1 and self.gh.refresh_step(run, check) == "success"
+        when = dt.datetime.fromisoformat(run["run_started_at" if refreshed else "created_at"])
+        if when.tzinfo is None:
+            raise ValueError(f"{check} has no time zone")
+        return when
+
+    def repeat(self, known: dict, old: dict, memory: dict) -> str:
+        last = known.get("repeated")
+        if last and self.at - dt.datetime.fromisoformat(last) < DAY:
+            known["note"] += ", and they were repeated less than a day ago"
+            return "waiting"
+        if not all(self.gh.can_retest(run, name) for name, run in old.items()):
+            known["note"] += ", and this head cannot repeat it, Dependabot has to rebase it"
+            return "failed"
+        if self.dry:
+            known["note"] += ", so a drain would repeat it"
+            return "waiting"
+        known["note"] += ", so it was started again"
+        known["repeated"] = self.at.isoformat()
+        self.remember(memory)  # First, so that an interrupted drain does not repeat it twice.
+        for run in old.values():
+            self.gh.rerun(run["id"])
+        return "waiting"
+
+
 class Queue:
     def __init__(self, gh, at: dt.datetime) -> None:
         self.gh, self.at, self.say = gh, at, []
+        self.updates = Updates(gh, at)
+        self.cargo_landed = False
+        self.files: dict[tuple[int, str], list[str]] = {}
         self.reserved: dict[int, set[str]] = {}
         self.merged: set[tuple[int, str]] = set()
         self.lease = Lease(STATE)
@@ -368,6 +614,29 @@ class Queue:
         # Use the reviewed objects, never a mutable pull ref.
         if self.gh.merge(after, holder["sha"]) is None:
             return "they conflict"
+        return ""
+
+    def behind(self, e: dict, after: str) -> str:
+        """The entry of a thread that this Dependabot pull request has to wait for. Any entry
+        counts, also a stuck one: the update must not make the thread do its work again."""
+        def touched(pr: int, sha: str) -> set[str]:
+            if (pr, sha) not in self.files:
+                self.files[pr, sha] = self.gh.files(pr, self.gh.pull(pr)["changed_files"])
+            files = self.files[pr, sha]
+            return crates(files) | {f for f in files if dependabot().record(f)}
+
+        mine = touched(e["pr"], e["sha"])
+        for other in read_queue():
+            if "dependabot" in other or other["pr"] == e["pr"]:
+                continue
+            waits = f"waits for #{other['pr']}, which a thread queued: "
+            try:
+                if shared := mine & touched(other["pr"], other["sha"]):
+                    return waits + "both change " + " ".join(sorted(shared))
+                if self.gh.merge(after, other["sha"]) is None:
+                    return waits + "they conflict"
+            except ERRORS as error:
+                return waits + f"cannot compare them: {error}"[:200]
         return ""
 
     def after_main(self, run: dict, check: str) -> str:
@@ -464,7 +733,13 @@ class Queue:
             self.say.append(f"#{before['pr']} could not be updated in the queue: {error}")
 
     def one(self, e: dict, holders: list[dict]) -> str:
-        pr, sha = e["pr"], e["sha"]
+        pr, sha, update = e["pr"], e["sha"], e.get("dependabot")
+        if update and (pr, sha) not in self.updates.eligible:
+            e["note"] = "this drain could not check whether it may still merge by itself"
+            return "waiting"
+        if update and update["cargo"] and self.cargo_landed:
+            e["note"] = "one cargo update lands in a drain, and it made this lock old"
+            return "waiting"
         pull = self.gh.pull(pr)
         if pull["state"] == "closed":
             e["note"] = "already merged" if pull.get("merged") else "closed without merging"
@@ -479,7 +754,16 @@ class Queue:
         if after is None:
             e["note"] = "conflicts with main, resolve it and get the new head reviewed"
             return "stuck"
-        self.reserved[pr] = crates(self.gh.files(pr, pull["changed_files"]))
+        self.files[pr, sha] = self.gh.files(pr, pull["changed_files"])
+        self.reserved[pr] = crates(self.files[pr, sha])
+        if update:
+            state, e["note"], _ = self.updates.checks(pull, update["cargo"])
+            if state != "green":
+                # The next drain looks at it again, and repeats an old check.
+                return "waiting" if state == "waiting" else "gone"
+            if why := self.behind(e, after):
+                e["note"] = why
+                return "waiting"
         run = self.gh.newest_run(sha)
         if run and run["status"] == "completed" and run["conclusion"] != "success":
             e["note"] = self.fast_failed(run)
@@ -493,7 +777,7 @@ class Queue:
             e["note"] = "waiting for ci-fast to finish"
             return "waiting"
         if e["fixes_main"] != "1":
-            for holder in holders:
+            for holder in [] if update else holders:
                 if holder["pr"] == pr or holder["joined"] > e["joined"]:
                     continue
                 if why := self.in_the_way(e, after, holder):
@@ -513,6 +797,7 @@ class Queue:
         """Raises Busy when another drain has the lease, or took it over."""
         self.lease.take()
         try:
+            self.updates.find()
             self.drain_all()
         finally:
             self.lease.release()
@@ -522,6 +807,8 @@ class Queue:
         while True:
             # Pick up arrivals during this drain, without polling an unfinished check.
             entries = [e for e in read_queue() if (e["pr"], e["sha"]) not in seen]
+            # Dependabot comes last and one at a time: a thread can queue something meanwhile.
+            entries = [e for e in entries if "dependabot" not in e] or entries[:1]
             if not entries:
                 return
             seen.update((e["pr"], e["sha"]) for e in entries)
@@ -548,6 +835,7 @@ class Queue:
                 e["note"] = f"could not check it, try again: {error} {getattr(error, 'stderr', '') or ''}"[:300]
             if state == "merged":
                 self.merged.add((e["pr"], e["sha"]))
+                self.cargo_landed |= e.get("dependabot", {}).get("cargo", False)
                 print(e["note"])
                 refresh = True
             if state in ("merged", "gone"):
@@ -555,7 +843,7 @@ class Queue:
                 if state == "gone":
                     self.say.append(f"#{e['pr']} left the queue: {e['note']}")
                 continue
-            if (state == "waiting" and e["pr"] in self.reserved
+            if (state == "waiting" and e["pr"] in self.reserved and "dependabot" not in e
                     and self.at - dt.datetime.fromisoformat(e["hold_from"]) <= HOLD):
                 holders.append(e)
             e["state"] = state
@@ -564,17 +852,48 @@ class Queue:
             self.say.append(describe(e))
 
 
+def show() -> None:
+    """Reads only the shared state. What it says of Dependabot is from the last drain."""
+    files = STATE.read()
+    if why := files.get(MAIN_HOLD, "").strip():
+        print(f"Every merge waits, because main is broken: {why}")
+    entries = read_queue(files)
+    for e in entries:
+        print(describe(e))
+    queued = {str(e["pr"]) for e in entries}
+    for number, known in recall(files)[1].items():
+        if known.get("note") and number not in queued:
+            print(f"#{number} (Dependabot) not queued: {known['note']}")
+
+
+def leave(pr: int) -> None:
+    """Takes an entry out. The next drain must not add the same Dependabot head again."""
+    name = entry_path(pr)
+
+    def edit(files: dict) -> dict:
+        change = {name: None}
+        try:
+            entry = json.loads(files.get(name, "null"))
+            if entry and "dependabot" in entry:
+                left, heads = recall(files)
+                change |= recorded({**left, str(pr): entry["sha"]}, heads)
+        except ERRORS as error:
+            print(f"Cannot read {name}: {error}", file=sys.stderr)
+        return change
+
+    STATE.change(edit)
+
+
 def main(argv: list[str]) -> int:
     gh = GitHub()
+    if argv[:1] == ["dependabot"] and len(argv) in (1, 2):
+        Updates(gh, now(), Path(argv[1]) if len(argv) == 2 else None, dry=True).look()
+        return 0
     if argv == ["list"]:
-        if why := STATE.read().get(MAIN_HOLD, "").strip():
-            print(f"Every merge waits, because main is broken: {why}")
-        for e in read_queue():
-            print(describe(e))
+        show()
         return 0
     if argv[:1] == ["leave"] and len(argv) == 2:
-        name = entry_path(int(argv[1]))
-        STATE.change(lambda files: {name: None})
+        leave(int(argv[1]))
         return 0
     if argv == ["resume"] or (argv[:1] == ["hold"] and len(argv) == 2 and argv[1].strip()):
         text = " ".join(argv[1].split()) + "\n" if argv[0] == "hold" else None
