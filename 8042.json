@@ -1,0 +1,14 @@
+{
+ "pr": 8042,
+ "sha": "6e19ce2a493993d251a360b2b670fcc994145068",
+ "title": "perf(engine): compare stored nodes without building their terms",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
+ "joined": "2026-12-30T08:22:21.835402+00:00",
+ "hold_from": "2026-12-30T08:22:21.835402+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
