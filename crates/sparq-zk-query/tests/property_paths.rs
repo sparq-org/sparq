@@ -545,10 +545,8 @@ fn execute(plan: &Plan, data: &[CredentialCells], mut trace: Trace) {
     let input = render(&trace);
     prover.execute(&input, "path").unwrap();
     assert_result_refused(&prover, &trace, render);
-    assert!(trace.tables[plan.result_node() as usize]
-        .rows
-        .pop()
-        .is_some());
+    let table = plan.table_of(plan.result_node()) as usize;
+    assert!(trace.tables[table].rows.pop().is_some());
     assert_execution_refused(
         &prover,
         &render(&trace),
