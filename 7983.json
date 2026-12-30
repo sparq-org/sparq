@@ -1,0 +1,14 @@
+{
+ "pr": 7983,
+ "sha": "2710374a808e0c743fffd588891c857c3ff7870c",
+ "title": "fix(engine): an unbound member leaves SUM, AVG and GROUP_CONCAT unbound",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
+ "joined": "2026-12-30T00:34:20.703774+00:00",
+ "hold_from": "2026-12-30T00:34:20.703774+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
