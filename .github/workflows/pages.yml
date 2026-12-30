@@ -212,11 +212,11 @@ jobs:
           npm ci
           npm run build   # prebuild copies js/wasm → site/public/wasm + builds papers, then next build → out/ (root-relative, basePath '')
 
-      # #7031 — the self-hosted ESM entry out/wasm/sparq.js lazily imports the OWL 2 DL bundle
-      # (checkOwlDl) as a sibling; fail the deploy if that bundle is not beside it.
-      - name: Check the hosted OWL 2 DL bundle sits beside /wasm/sparq.js
+      # #7031, #1974 — the self-hosted ESM entry out/wasm/sparq.js lazily imports the bundles of
+      # checkOwlDl and openOdrlPolicy; fail the deploy if one of them is not deployed with it.
+      - name: Check the lazy bundles of /wasm/sparq.js are deployed with it
         working-directory: site
-        run: node scripts/check-hosted-dl.mjs out/wasm
+        run: node scripts/check-hosted-bundles.mjs out/wasm
 
       # sq-vnd0i — build the DISTINCT operational GUI frontend (gui/app) as its hosted
       # "Try the GUI live" web target and OVERLAY it at /app/ on the SAME Pages artifact.

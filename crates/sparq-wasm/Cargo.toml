@@ -49,20 +49,6 @@ sparq-canon = { path = "../sparq-canon", default-features = false, optional = tr
 sparq-forms = { path = "../sparq-forms", default-features = false, features = ["host"], optional = true }
 serde_json = { version = "1", optional = true }
 
-# sq-586sh (#890 ask A): the stateless ODRL usage-control evaluator
-# (`sparq-policy`) compiled to wasm32, OPT-IN behind the `policy` feature (OFF by
-# default). PROBE scope: proves wasm32 compat + gives the bundle-delta measurement a
-# reachable parse→evaluate→conflict path behind two EXPERIMENTAL free functions
-# (`policyEvaluate` / `policyConflicts`); the full JS API awaits a maintainer
-# public-contract decision, and the published `@sparq-org/sparq` bundle (js `build:wasm`)
-# does NOT enable it — the lean default bundle links zero policy code and stays
-# byte-identical. `default-features = false` keeps the stateful `count-enforcement`
-# store (Mutex/lockfile usage counters — meaningless in a single-threaded browser tab
-# with no POSIX filesystem) compiled OUT; `sparq-policy` itself deps only
-# sparq-core/sparq-engine (both already default-features = false here) + oxrdf, so no
-# new external dependency enters the wasm graph.
-sparq-policy = { path = "../sparq-policy", default-features = false, optional = true }
-
 # sq-yz27r (#3251): the `DocumentLoader` trait that the opt-in `jsonld-contexts` feature
 # implements, and the nesting check of `stream-ingest`. sparq-core's `jsonld` feature already
 # links this crate.
@@ -167,9 +153,6 @@ serialize-rdf = ["sparq-engine/serialize-rdf", "dep:js-sys"]
 # its oxrdf-0.2 bridge needs on wasm. OFF by default so the lean bundle is byte-identical;
 # the published `@sparq-org/sparq` bundle (js `build:wasm`) turns it on.
 canon = ["dep:sparq-canon", "dep:getrandom02"]
-# sq-586sh: the ODRL usage-control wasm32 probe (see the sparq-policy
-# dependency note above). OFF by default; NOT enabled by the published bundle build.
-policy = ["dep:sparq-policy"]
 # Store.deriveForm uses the host JSON reader on wasm and serde_json natively.
 forms = ["dep:sparq-forms", "dep:serde_json", "dep:js-sys"]
 # sq-3ul2n.11 (#2752): route the wasm SERIAL Turtle path through sparq-core's

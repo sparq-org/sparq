@@ -79,8 +79,6 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
   of [`sparq-shaclc`](../sparq-shaclc/README.md) and the `Store.serialize` writer above:
   the bytes match `serialize("turtle", true, "  ", true)`. A malformed document throws a
   `JsError` with the source line; a `base` that is not an absolute IRI throws too.
-- **Opt-in ODRL policy probe** (`policy`, OFF by default; EXPERIMENTAL, unpublished): exposes
-  `policyEvaluate` / `policyConflicts` over `sparq-policy`'s fail-closed evaluator (sq-586sh).
 - **Persistence is native-only** — the native `Graph::save` / `open` /
   `save_compressed` family and the mmap-backed map-in path are **deliberately not
   exported**: they need a POSIX filesystem and `mmap`, which a browser/edge wasm

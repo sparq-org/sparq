@@ -6,6 +6,8 @@ wasm/
 wasm-node/
 # The lazily-loaded OWL 2 DL reasoner bundle (crates/sparq-dl-wasm), built by `build:wasm:dl`.
 wasm-dl/
+# The lazily-loaded ODRL evaluator bundle (crates/sparq-policy-wasm), built by `build:policy-wasm`.
+wasm-policy/
 *.tgz
 # Agent-Skills usage docs copied in at prepack time (single-sourced at repo root:
 # ../skills, ../AGENTS.md) so they ship in the npm tarball. [OPUS-4.8]

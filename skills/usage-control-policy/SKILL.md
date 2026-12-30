@@ -221,8 +221,9 @@ Use `detect_conflicts(&policy)` and `contains(&outer, &inner)` on validated poli
 Check `conflict_admissibility(&policy)` for a refusal reason. See the
 [Rust example and comparison rules](references/comparison.md).
 
-- Build [`sparq-policy-wasm`](../../crates/sparq-policy-wasm/README.md) with `npm run build:policy-wasm` in `js/`. The site demo and the workbench load it on demand. Use `new Policy(rdf, format)`, `new Request(action)` (`on`, `by`, `with`, `discharge`) and `policy.evaluate(request)`. Free the decision, request and policy after use.
-- Parse `policy.rules()` and `policy.detectConflicts()` as JSON. Match each conflict's `permission` and `prohibition` to rule ids from the same policy. `possible` means overlap may occur for some requests. `policy.conflictAdmissibility()` returns a refusal reason or `undefined`. `policy.iri` names the policy when available.
+- **From JavaScript**, use `openOdrlPolicy` of `@sparq-org/sparq` ([reference](../javascript-wasm/references/odrl-policy.md)): `policy.evaluate(request)`, `audit`, `conflicts`, `contains`. It asks for the party memberships where a rule names a party collection, and adds the asset memberships that the document states.
+- That package wraps [`sparq-policy-wasm`](../../crates/sparq-policy-wasm/README.md) (`npm run build:policy-wasm` in `js/`), which the site demo and the workbench load directly: `new Policy(rdf, format)`, `new Request(action)` and `policy.evaluate(request)`. Free the decision, request and policy after use.
+- Match a conflict's `permission` and `prohibition` to rule ids from the same policy. `possible` means overlap may occur for some requests.
 - `a.contains(b)` asks whether A allows everything B allows. It returns `contains` for a proof, `notContained` for a counterexample and `unknown` if neither can be established. Call `b.contains(a)` for the reverse question.
 - The browser preview evaluates `read` per requester and named graph, then runs `wrapForView(query)` against only the granted graphs. The rewrite alone grants no access. Desktop previews use `odrl_preview`. Neither preview enforces access on a server.
 

@@ -4,11 +4,12 @@
 access request and get the fail-closed decision, in the tab.
 
 It is a separate bundle from the lean [`sparq-wasm`](../sparq-wasm/README.md) triplestore, which
-carries no policy code. Both the site's usage control demo and the workbench Policies tool
-load it on demand.
+carries no policy code. The npm package `@sparq-org/sparq`, the site's usage control demo and the
+workbench Policies tool load it on demand.
 
-> Not on crates.io (`publish = false`) and not an npm package: the site builds it with `js/`'s
-> `build:policy-wasm` and serves it.
+> **For applications, use `openOdrlPolicy` of [`@sparq-org/sparq`](../../js/README.md).** It wraps
+> the classes below, checks the request and frees the memory. This crate is not on crates.io
+> (`publish = false`); `npm run build:policy-wasm` in `js/` builds it for all three.
 
 ## 🚀 Quickstart
 
@@ -41,10 +42,18 @@ const { allow, matchedRules, unmetConstraints } = policy.evaluate(request);
 - **`new Policy(rdf, format)`** throws when the RDF does not parse or `sparq-policy` refuses the
   policy. `format` is `"turtle"`, `"ntriples"`, `"nquads"` or `"trig"`.
 - **`new Request(action)`** takes full IRIs, and so do its setters: `on(target)`, `by(party)`,
-  `with(leftOperand, kind, value)` and `discharge(dutyAction)`. `kind` is `"iri"`, `"string"`,
-  `"number"` or `"dateTime"`, and must be the kind the policy's right operand has.
+  `with(leftOperand, kind, value)`, `discharge(dutyAction)`, `partyMembership(party, collection)`,
+  `assetMembership(asset, collection)` and `subsumption(narrower, broader)` for purposes and
+  regions. `kind` is `"iri"`, `"string"`, `"number"` or `"dateTime"`. IRIs and strings compare by
+  their text; the other two only match a right operand of their own kind.
 - **`policy.evaluate(request)`** gives a `Decision` with `allow`, `matchedRules` and
-  `unmetConstraints`.
+  `unmetConstraints`. It adds the asset memberships that the document states.
+- **`policy.audit(request)`** gives JSON: whether a prohibition applies, and per rule the state of
+  its purpose, recipient, time and region constraints and of its duties.
+- **`policy.partyCollections`** lists the party collections that a rule names. `evaluate` reads a
+  membership that the request does not state as "not a member", so state those of the party.
+  **`policy.patternAssets`** is true if a rule is about part of a graph, which `evaluate` ignores
+  in its answer about the whole graph. `openOdrlPolicy` checks both.
 - **`policy.iri`** is the subject IRI if known. Parse `policy.rules()` and
   `policy.detectConflicts()` with `JSON.parse`. Each conflict names the permission and
   prohibition by rule id, the action, target and `certain` or `possible` overlap.
@@ -56,8 +65,8 @@ const { allow, matchedRules, unmetConstraints } = policy.evaluate(request);
 The bundle accepts up to 256 KiB of policy, 64 bytes for the format name, 96 rules,
 4096 bytes per rule id, action or target, and 64 KiB for the query rewrite.
 
-Collection membership, purpose taxonomies, usage counters and the security-property profile of
-`sparq-policy` are not exposed.
+Usage counters, `DutyMode::UnlessViolated` and the security-property profile of `sparq-policy`
+are not exposed.
 
 Call `free()` on each `Policy`, `Request` and `Decision` after use.
 

@@ -883,7 +883,7 @@ class ShippedBuildsPinTheirOptimizer(unittest.TestCase):
         manifests += sorted((REPO_ROOT / "packages").glob("*/package.json"))
         builds = [(m, *b) for m in manifests for b in _wasm_pack_builds(m)]
         self.assertTrue(
-            {"build:wasm", "build:wasm:node", "build:wasm:dl"} <= {b[1] for b in builds},
+            {"build:wasm", "build:wasm:node", "build:wasm:dl", "build:policy-wasm"} <= {b[1] for b in builds},
             "the published builds must be in the sample",
         )
         for package, script, crate, key in builds:
@@ -916,7 +916,10 @@ class PrepareHooks(unittest.TestCase):
 
     # {package directory: (the bundles its hook looks for, the script that builds the rest)}
     BUNDLES = {
-        "js": (("wasm/sparq_wasm", "wasm-node/sparq_wasm", "wasm-dl/sparq_dl_wasm"), "build:ts"),
+        "js": (
+            ("wasm/sparq_wasm", "wasm-node/sparq_wasm", "wasm-dl/sparq_dl_wasm", "wasm-policy/sparq_policy_wasm"),
+            "build:ts",
+        ),
         "packages/eyereasoner-compat": (("wasm/sparq_reason_wasm",), "build:js"),
     }
 

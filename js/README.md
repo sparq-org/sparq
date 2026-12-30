@@ -49,13 +49,16 @@ tracks the lean Cargo build separately.
 - OWL 2 DL reasoning: `checkOwlDl(tbox, abox?)` — consistency, the OWL 2 DL
   profile check, unsatisfiable classes and inferred subsumptions, from a
   **separate** wasm bundle that is loaded only on the first call.
+- ODRL 2.2 usage control: `openOdrlPolicy(policy)` — fail-closed decisions by
+  purpose, time, recipient, region and duties, with an audit per rule. Also a
+  separate wasm bundle.
 
 ## Install / build
 
 The package ships the wasm artifact; from a source checkout build it first:
 
 ```sh
-npm run build   # wasm-pack build ../crates/sparq-wasm (web + nodejs) and ../crates/sparq-dl-wasm, then tsc
+npm run build   # wasm-pack build of ../crates/sparq-wasm (web + nodejs), sparq-dl-wasm and sparq-policy-wasm, then tsc
 npm test        # node --test against the built dist/
 ```
 
@@ -382,6 +385,33 @@ N-Triples lines). A graph
 the OWL 2 RDF mapping cannot read also resolves `'unknown'` (reason `Malformed`,
 `Unsupported`, …); only a parse error rejects. Full result shape:
 [`skills/javascript-wasm/references/owl-dl.md`](../skills/javascript-wasm/references/owl-dl.md).
+
+### Usage control with ODRL policies: `openOdrlPolicy`
+
+```js
+import { openOdrlPolicy } from '@sparq-org/sparq';
+
+const policy = await openOdrlPolicy(policyTurtle);
+const request = {
+  action: 'odrl:read',
+  target: 'urn:asset/x',
+  party: 'https://alice.example/me',
+  purpose: 'urn:purpose/research',
+  requestTime: new Date(),
+};
+policy.evaluate(request); // { allow, matchedRules, unmetConstraints }
+policy.audit(request);    // per rule: which constraints hold, which duties are open
+policy.conflicts();       // permissions and prohibitions that overlap
+policy.contains(other);   // 'contains' | 'notContained' | 'unknown'
+policy.free();
+```
+
+The answer is a deny unless a permission surely grants the request and no prohibition may
+apply. Evidence you leave out is unknown, never a yes. If a rule names a party collection, the
+request has to state `partyMemberships`. The evaluator is a separate wasm bundle
+(`wasm-policy/`, from `crates/sparq-policy-wasm`), loaded on the first call. All request keys
+and what they mean:
+[`skills/javascript-wasm/references/odrl-policy.md`](../skills/javascript-wasm/references/odrl-policy.md).
 
 ### Talking to a sparq server: dictionary-fetch protocol
 

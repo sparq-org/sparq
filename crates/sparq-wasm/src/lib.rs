@@ -1100,29 +1100,12 @@ mod tests {
     }
 }
 
-// sq-586sh (#890 ask A): the opt-in ODRL usage-control PROBE binding —
-// `sparq-policy` compiled to wasm32 behind the non-default `policy` feature, so the
-// lean bundle carries zero policy code. Two EXPERIMENTAL free functions
-// (`policyEvaluate` / `policyConflicts`); the full JS API awaits a maintainer
-// public-contract decision. Declared at the END of the file (not beside the other
-// feature-gated `mod`s above) so a feature-OFF build's `line!()`/`Location` info for
-// everything in this file is unmoved — the lean wasm bundle stays BYTE-identical,
-// not merely size-identical (the cfg-gated-token line-drift trap).
-#[cfg(feature = "policy")]
-mod policy;
-
-// Re-export at the crate root (mirrors `canon`) so the exports are reachable from a
-// headless wasm test and any rlib consumer; `#[wasm_bindgen]` already registers them
-// in the generated JS surface.
-#[cfg(feature = "policy")]
-pub use policy::{policy_conflicts, policy_evaluate};
-
 // sq-ixc3.19: the opt-in STRUCTURED-explain bindings —
 // `Store::explainPlanJson` / `Store::explainPlanAnalyzeJson` return the engine's typed
 // plan tree (`sparq_engine::explain_json::PlanNode`, sq-u4lgr/#902) as camelCase JSON
 // for the GUI plan explorer, behind the non-default `explain-json` feature (zero new
-// dependencies). Declared at the END of the file (the `policy` pattern above) so a
-// feature-OFF build's `line!()`/`Location` info for everything in this file is
+// dependencies). Declared at the END of the file (not beside the other feature-gated
+// `mod`s above) so a feature-OFF build's `line!()`/`Location` info for everything in this file is
 // unmoved — the lean wasm bundle stays BYTE-identical, not merely size-identical
 // (the cfg-gated-token line-drift trap).
 #[cfg(feature = "explain-json")]
@@ -1133,7 +1116,7 @@ mod explain_plan;
 // copied ONCE into linear memory (no UTF-16 JS-string round-trip), validated as UTF-8
 // fail-closed, and fed the SAME parse path as `load`. Behind the non-default
 // `bytes-ingest` feature (zero new dependencies) so the lean bundle carries zero
-// byte-ingest code. Declared at the END of the file (the `policy` / `explain_plan`
+// byte-ingest code. Declared at the END of the file (the `explain_plan`
 // pattern above) so a feature-OFF build's `line!()`/`Location` info for everything in
 // this file is unmoved — the lean wasm bundle stays BYTE-identical, not merely
 // size-identical (the cfg-gated-token line-drift trap).

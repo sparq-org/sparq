@@ -28,7 +28,7 @@ import { readFile } from 'node:fs/promises';
 const DIST = new URL('../../dist/index.js', import.meta.url).href;
 
 /** The scenarios the parent test can ask for. Doubles as the entry guard, see the bottom. */
-const MODES = new Set(['ok', 'retry']);
+const MODES = new Set(['ok', 'retry', 'lazy']);
 
 /** Parsed back out of stdout by the parent test; keeps the payload separable from any
  * other chatter the loaded module tree prints. */
@@ -40,7 +40,7 @@ async function main(mode) {
 
   /** Every URL the module asked for, in order — a Node-arm `init()` would leave this empty. */
   const fetched = [];
-  let failNextFetch = mode === 'retry';
+  let failNextFetch = mode !== 'ok';
 
   globalThis.fetch = async (input) => {
     const url = new URL(String(input));
@@ -66,9 +66,18 @@ async function main(mode) {
     throw new Error('precondition failed: the `process` global survived deletion');
   }
 
-  const { SparqStore, init } = await import(DIST);
+  const { SparqStore, init, openOdrlPolicy } = await import(DIST);
 
   let firstInitError;
+  if (mode === 'lazy') {
+    // js/src/lazy-bundle.ts has the same fork and the same retry, for the bundles besides the main one.
+    await openOdrlPolicy('').catch((error) => {
+      firstInitError = String(error?.message ?? error);
+    });
+    const { allow } = (await openOdrlPolicy('')).evaluate({ action: 'odrl:read' });
+    write(RESULT_MARKER + JSON.stringify({ fetched, firstInitError, allow }) + '\n');
+    return;
+  }
   if (mode === 'retry') {
     try {
       await init();

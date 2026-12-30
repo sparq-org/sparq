@@ -34,14 +34,16 @@ const wasmArtifact = resolve(pkgDir, 'wasm', 'sparq_wasm_bg.wasm');
 // built": skipping there would hand a git-pin consumer a package whose
 // `./wasm-node` export resolves to nothing.
 const wasmNodeArtifact = resolve(pkgDir, 'wasm-node', 'sparq_wasm_bg.wasm');
-// #7031 — the lazily-loaded OWL 2 DL bundle is part of a complete build as well.
-const wasmDlArtifact = resolve(pkgDir, 'wasm-dl', 'sparq_dl_wasm_bg.wasm');
+// The lazily-loaded bundles (#7031, #1974) are part of a complete build as well.
+const lazyArtifacts = [
+  resolve(pkgDir, 'wasm-dl', 'sparq_dl_wasm_bg.wasm'),
+  resolve(pkgDir, 'wasm-policy', 'sparq_policy_wasm_bg.wasm'),
+];
 const distEntry = resolve(pkgDir, 'dist', 'index.js');
 const sourceCrate = resolve(pkgDir, '..', 'crates', 'sparq-wasm', 'Cargo.toml');
 
 // Already built (or shipping a built tree) — nothing to do.
-const wasmBuilt =
-  existsSync(wasmArtifact) && existsSync(wasmNodeArtifact) && existsSync(wasmDlArtifact);
+const wasmBuilt = [wasmArtifact, wasmNodeArtifact, ...lazyArtifacts].every((file) => existsSync(file));
 if (wasmBuilt && existsSync(distEntry)) {
   process.exit(0);
 }

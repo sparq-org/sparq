@@ -62,3 +62,12 @@ test('a failed fetch is retryable — init() does not memoise the rejection', ()
   assert.deepEqual(result.fetched, [WASM_ASSET, WASM_ASSET]);
   assert.deepEqual(result.objects, ['http://e/c']);
 });
+
+test('a lazily loaded bundle is fetched relative to its own glue, and a failed fetch is retryable', () => {
+  const asset = new URL('../wasm-policy/sparq_policy_wasm_bg.wasm', import.meta.url).href;
+  const result = runInBrowserEnv('lazy');
+
+  assert.match(result.firstInitError, /simulated transient network failure/);
+  assert.deepEqual(result.fetched, [asset, asset]);
+  assert.equal(result.allow, false);
+});

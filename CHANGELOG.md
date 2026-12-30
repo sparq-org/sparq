@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **ODRL usage control in the npm package:** `openOdrlPolicy` of `@sparq-org/sparq` parses an
+  ODRL 2.2 policy and decides, explains and analyses requests with `sparq-policy`. The
+  evaluator is a separate bundle, `wasm-policy/`, loaded on first use. The experimental
+  `policy` feature of `sparq-wasm` (`policyEvaluate`, `policyConflicts`) is removed. (#1974)
 - **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
   `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
   EL property chain restrictions. It reports violations with source triple indices,

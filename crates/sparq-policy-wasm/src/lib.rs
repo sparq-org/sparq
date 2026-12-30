@@ -2,6 +2,9 @@
 //! fail-closed decision. This crate only carries values across the boundary; every rule about what
 //! a policy means is in `sparq-policy`.
 //!
+//! The public JavaScript contract is `openOdrlPolicy` of the npm package `@sparq-org/sparq`
+//! (`js/src/odrl-policy.ts`), which wraps these classes.
+//!
 //! ```js
 //! import init, { Policy, Request } from "./sparq_policy_wasm.js";
 //! await init();
@@ -14,11 +17,19 @@
 #![forbid(unsafe_code)]
 
 use serde_json::json;
-use sparq_policy::{Containment, Overlap, PolicyPreview, Value, MAX_PREVIEW_BYTES};
+use sparq_core::{dict::NO_ID, Graph};
+use sparq_policy::{
+    Containment, DateTimeMatch, Overlap, PolicyPreview, ProhibitionStatus, PurposeMatch,
+    RecipientMatch, Rule, SpatialMatch, Value, MAX_PREVIEW_BYTES,
+};
+use std::collections::BTreeSet;
 use wasm_bindgen::prelude::*;
 
 const MAX_FORMAT_BYTES: usize = 64;
 const MAX_QUERY_BYTES: usize = 64 * 1024;
+/// The terms that make a node a pattern asset, a target that is part of a graph.
+const PATTERN_PROFILE: &str = "https://sparq.dev/ns/odrl-pattern-profile#";
+const PATTERN_ASSET_TERMS: [&str; 3] = ["PatternAsset", "sourceGraph", "pattern"];
 
 fn parse(rdf: &str, format: &str) -> Result<Policy, String> {
     if format.len() > MAX_FORMAT_BYTES {
@@ -28,9 +39,15 @@ fn parse(rdf: &str, format: &str) -> Result<Policy, String> {
     if rdf.len() <= MAX_PREVIEW_BYTES {
         sparq_core::untrusted::check_untrusted(rdf.as_bytes(), format, None)?;
     }
-    PolicyPreview::parse(rdf, format)
-        .map(Policy)
-        .map_err(|e| e.to_string())
+    let preview = PolicyPreview::parse(rdf, format).map_err(|e| e.to_string())?;
+    let graph = Graph::load_str(rdf, format)?;
+    Ok(Policy {
+        asset_memberships: sparq_policy::target_memberships(preview.policy(), &graph)?,
+        pattern_assets: PATTERN_ASSET_TERMS
+            .iter()
+            .any(|term| graph.dict().lookup_iri(&format!("{PATTERN_PROFILE}{term}")) != NO_ID),
+        preview,
+    })
 }
 
 /// Apply the desktop preview's default-graph semantics to a query on an already filtered store.
@@ -46,7 +63,12 @@ pub fn wrap_for_view(query: &str) -> Result<String, JsError> {
 
 /// A parsed ODRL policy.
 #[wasm_bindgen]
-pub struct Policy(PolicyPreview);
+pub struct Policy {
+    preview: PolicyPreview,
+    /// The `(asset, collection)` pairs that the document states about its targets.
+    asset_memberships: BTreeSet<(String, String)>,
+    pattern_assets: bool,
+}
 
 #[wasm_bindgen]
 impl Policy {
@@ -61,15 +83,33 @@ impl Policy {
     /// The IRI to which a new rule can be attached, if the policy has one.
     #[wasm_bindgen(getter)]
     pub fn iri(&self) -> Option<String> {
-        self.0.policy().iri.clone()
+        self.preview.policy().iri.clone()
+    }
+
+    /// The party collections that a rule names, as its assignee or as a recipient. `evaluate`
+    /// reads a membership that the request does not state as "not a member", so a caller has to
+    /// state those of the party.
+    #[wasm_bindgen(getter, js_name = partyCollections)]
+    pub fn party_collections(&self) -> Vec<String> {
+        let policy = self.preview.policy();
+        let named = |c: &&String| sparq_policy::names_party(policy, c);
+        let collections = policy.party_collections.iter();
+        collections.filter(named).cloned().collect()
+    }
+
+    /// Whether the document has a target that is part of a graph (`sparq:PatternAsset`).
+    /// `evaluate` compares IRIs, so its answer about the whole graph ignores such a target.
+    #[wasm_bindgen(getter, js_name = patternAssets)]
+    pub fn pattern_assets(&self) -> bool {
+        self.pattern_assets
     }
 
     /// Rule summaries as JSON. The rule ids also identify the two sides of a conflict.
     pub fn rules(&self) -> String {
         let mut rows = Vec::new();
         for (kind, rules) in [
-            ("permission", &self.0.policy().permissions),
-            ("prohibition", &self.0.policy().prohibitions),
+            ("permission", &self.preview.policy().permissions),
+            ("prohibition", &self.preview.policy().prohibitions),
         ] {
             for rule in rules {
                 rows.push(json!({
@@ -86,7 +126,7 @@ impl Policy {
     /// JSON pairs with their shared action, target and degree of overlap.
     #[wasm_bindgen(js_name = detectConflicts)]
     pub fn detect_conflicts(&self) -> String {
-        let conflicts = sparq_policy::detect_conflicts(self.0.policy())
+        let conflicts = sparq_policy::detect_conflicts(self.preview.policy())
             .into_iter()
             .map(|c| {
                 json!({
@@ -105,12 +145,12 @@ impl Policy {
     /// The evaluator's refusal reason, or undefined for an admissible strategy.
     #[wasm_bindgen(js_name = conflictAdmissibility)]
     pub fn conflict_admissibility(&self) -> Option<String> {
-        sparq_policy::conflict_admissibility(self.0.policy()).err()
+        sparq_policy::conflict_admissibility(self.preview.policy()).err()
     }
 
     /// Does this policy allow everything the other allows?
     pub fn contains(&self, other: &Policy) -> String {
-        match sparq_policy::contains(self.0.policy(), other.0.policy()) {
+        match sparq_policy::contains(self.preview.policy(), other.preview.policy()) {
             Containment::Contains => "contains",
             Containment::NotContained => "notContained",
             Containment::Unknown => "unknown",
@@ -118,24 +158,84 @@ impl Policy {
         .into()
     }
 
-    /// Evaluates `request` against this policy.
+    /// Evaluates `request` against this policy. The asset memberships that the document states
+    /// count as part of the request.
     pub fn evaluate(&self, request: &Request) -> Decision {
-        sparq_policy::evaluate(self.0.policy(), &request.0).into()
+        sparq_policy::evaluate(self.preview.policy(), &self.with_document(request)).into()
+    }
+
+    /// How `request` stands against each part of the policy, as JSON: whether a prohibition
+    /// applies, and per rule the state of the four dimensions `sparq-policy` reports on
+    /// (`null` where the rule does not constrain one) and of its duties.
+    pub fn audit(&self, request: &Request) -> String {
+        let policy = self.preview.policy();
+        let request = self.with_document(request);
+        let rules = policy.permissions.iter().map(|r| ("permission", r));
+        let rules = rules.chain(policy.prohibitions.iter().map(|r| ("prohibition", r)));
+        let rules: Vec<_> = rules
+            .map(|(kind, r)| audit_rule(kind, r, &request))
+            .collect();
+        json!({
+            "prohibition": match sparq_policy::prohibition_status(policy, &request) {
+                ProhibitionStatus::Applies => "applies",
+                ProhibitionStatus::Ambiguous => "unknown",
+                ProhibitionStatus::Withdrawn => "doesNotApply",
+            },
+            "rules": rules,
+        })
+        .to_string()
     }
 
     /// Decides `action` on `target` for `party` with the collection memberships that the policy
     /// document states. Denies where the outcome depends on an unknown membership of `party`,
     /// and where the document has rules for part of a graph.
     pub fn preview(&self, action: &str, target: &str, party: &str) -> Decision {
-        self.0.decide(action, target, party).into()
+        self.preview.decide(action, target, party).into()
     }
 
     /// Decides whether `party` may see the named graph `graph`: as `preview` for `odrl:read`,
     /// and no prohibition applies to another action that shows the graph.
     #[wasm_bindgen(js_name = previewGraph)]
     pub fn preview_graph(&self, graph: &str, party: &str) -> Decision {
-        self.0.decide_graph(graph, party).into()
+        self.preview.decide_graph(graph, party).into()
     }
+}
+
+impl Policy {
+    fn with_document(&self, request: &Request) -> sparq_policy::Request {
+        let stated = self.asset_memberships.iter().cloned();
+        request.0.clone().with_asset_memberships(stated)
+    }
+}
+
+/// The four status types of `sparq-policy` have the same variants.
+macro_rules! state {
+    ($kind:ident, $status:expr) => {
+        match $status {
+            $kind::NotConstrained => None,
+            $kind::Satisfied => Some("satisfied"),
+            $kind::Unprovable => Some("unknown"),
+            $kind::DefinitelyUnsatisfied => Some("unsatisfied"),
+        }
+    };
+}
+
+fn audit_rule(kind: &str, rule: &Rule, request: &sparq_policy::Request) -> serde_json::Value {
+    let duties: Vec<_> = rule
+        .duties
+        .iter()
+        .map(|d| json!({"action": d.action.0, "discharged": sparq_policy::duty_discharged(d, request)}))
+        .collect();
+    json!({
+        "kind": kind,
+        "id": rule.id,
+        "purpose": state!(PurposeMatch, sparq_policy::purpose_status(rule, request)),
+        "recipient": state!(RecipientMatch, sparq_policy::recipient_status(rule, request)),
+        "dateTime": state!(DateTimeMatch, sparq_policy::datetime_status(rule, request)),
+        "spatial": state!(SpatialMatch, sparq_policy::spatial_status(rule, request)),
+        "compound": rule.logical_constraints.len(),
+        "duties": duties,
+    })
 }
 
 /// An access request: who wants to do what, to what, and the evidence they bring.
@@ -172,6 +272,23 @@ impl Request {
     /// States that a duty, named by its action IRI, has been carried out.
     pub fn discharge(&mut self, duty_action: &str) {
         self.update(|r| r.discharge(duty_action));
+    }
+
+    /// States that `party` is a member of the party collection `collection`.
+    #[wasm_bindgen(js_name = partyMembership)]
+    pub fn party_membership(&mut self, party: &str, collection: &str) {
+        self.update(|r| r.with_party_membership(party, collection));
+    }
+
+    /// States that `asset` is a member of the asset collection `collection`.
+    #[wasm_bindgen(js_name = assetMembership)]
+    pub fn asset_membership(&mut self, asset: &str, collection: &str) {
+        self.update(|r| r.with_asset_membership(asset, collection));
+    }
+
+    /// States that one purpose or region falls under a broader one.
+    pub fn subsumption(&mut self, narrower: &str, broader: &str) {
+        self.update(|r| r.with_purpose_subsumption(narrower, broader));
     }
 }
 
@@ -304,6 +421,99 @@ mod tests {
         assert_eq!(empty.contains(&broad), "notContained");
         assert_eq!(broad.contains(&refused), "unknown");
         assert_eq!(broad.conflict_admissibility(), None);
+    }
+
+    #[test]
+    fn the_document_states_asset_memberships_and_pattern_assets() {
+        let doc = |body: &str| {
+            let head = "@prefix odrl: <http://www.w3.org/ns/odrl/2/> .
+                <urn:p> odrl:permission [ odrl:action odrl:read ] ; odrl:prohibition <urn:no> .
+                <urn:no> odrl:action odrl:read ; odrl:target <urn:set> .";
+            parse(&format!("{head}{body}"), "turtle").unwrap()
+        };
+        let read = |asset: &str| {
+            let mut request = Request::new("http://www.w3.org/ns/odrl/2/read");
+            request.on(asset);
+            request
+        };
+        let stated = doc("<urn:a> odrl:partOf <urn:set> .");
+        assert!(!stated.evaluate(&read("urn:a")).allow);
+        assert!(stated.evaluate(&read("urn:b")).allow);
+        let mut member = read("urn:b");
+        member.asset_membership("urn:b", "urn:set");
+        assert!(!stated.evaluate(&member).allow);
+
+        assert!(stated.party_collections().is_empty() && !stated.pattern_assets());
+        for term in PATTERN_ASSET_TERMS {
+            let body = format!("<urn:set> <{PATTERN_PROFILE}{term}> <urn:a> .");
+            assert!(doc(&body).pattern_assets(), "{term}");
+        }
+        let staff = "<urn:staff> a odrl:PartyCollection .";
+        assert!(doc(staff).party_collections().is_empty());
+        let assigned = doc(&format!("{staff} <urn:no> odrl:assignee <urn:staff> ."));
+        assert_eq!(assigned.party_collections(), ["urn:staff"]);
+    }
+
+    #[test]
+    fn audit_reports_every_dimension_and_duty() {
+        let policy = parse(
+            r#"@prefix odrl: <http://www.w3.org/ns/odrl/2/> .
+            <urn:p> odrl:permission <urn:may> ; odrl:prohibition <urn:no> .
+            <urn:may> odrl:action odrl:read ; odrl:duty [ odrl:action odrl:inform ] ;
+                odrl:constraint
+                    [ odrl:leftOperand odrl:purpose ; odrl:operator odrl:eq ; odrl:rightOperand <urn:research> ] ,
+                    [ odrl:leftOperand odrl:recipient ; odrl:operator odrl:eq ; odrl:rightOperand <urn:staff> ] ,
+                    [ odrl:leftOperand odrl:spatial ; odrl:operator odrl:eq ; odrl:rightOperand <urn:EU> ] .
+            <urn:no> odrl:action odrl:read ; odrl:assignee <urn:mallory> ; odrl:constraint
+                [ odrl:leftOperand odrl:dateTime ; odrl:operator odrl:lt ;
+                  odrl:rightOperand "2026-01-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> ] ,
+                [ odrl:or [ odrl:leftOperand odrl:count ; odrl:operator odrl:gt ; odrl:rightOperand 3 ] ,
+                          [ odrl:leftOperand odrl:count ; odrl:operator odrl:lt ; odrl:rightOperand 1 ] ] ."#,
+            "turtle",
+        )
+        .unwrap();
+        let audit = |request: &Request| -> serde_json::Value {
+            serde_json::from_str(&policy.audit(request)).unwrap()
+        };
+        let odrl = |name: &str| format!("http://www.w3.org/ns/odrl/2/{name}");
+        let mut request = Request::new(&odrl("read"));
+        request.by("urn:mallory");
+        let bare = audit(&request);
+        assert_eq!(bare["prohibition"], "unknown");
+        assert_eq!(
+            bare["rules"][0],
+            json!({
+                "kind": "permission", "id": "urn:may", "purpose": "unknown",
+                "recipient": "unsatisfied", "dateTime": null, "spatial": "unknown", "compound": 0,
+                "duties": [{"action": odrl("inform"), "discharged": false}],
+            })
+        );
+        assert_eq!(bare["rules"][1]["kind"], "prohibition");
+        assert_eq!(bare["rules"][1]["dateTime"], "unknown");
+        assert_eq!(bare["rules"][1]["compound"], 1);
+
+        request.party_membership("urn:mallory", "urn:staff");
+        request.subsumption("urn:trial", "urn:research");
+        request.discharge(&odrl("inform"));
+        let evidence = [
+            ("purpose", Value::Iri("urn:trial".into())),
+            ("spatial", Value::Iri("urn:US".into())),
+            ("dateTime", Value::DateTime("2025-01-01T00:00:00Z".into())),
+            ("count", Value::Num(5.0)),
+        ];
+        for (dimension, value) in evidence {
+            request.update(|r| r.with(odrl(dimension), value));
+        }
+        let full = audit(&request);
+        assert_eq!(full["prohibition"], "applies");
+        assert_eq!(full["rules"][0]["purpose"], "satisfied");
+        assert_eq!(full["rules"][0]["recipient"], "satisfied");
+        assert_eq!(full["rules"][0]["spatial"], "unsatisfied");
+        assert_eq!(full["rules"][0]["duties"][0]["discharged"], true);
+        assert_eq!(full["rules"][1]["dateTime"], "satisfied");
+
+        request.by("urn:alice");
+        assert_eq!(audit(&request)["prohibition"], "doesNotApply");
     }
 
     #[test]

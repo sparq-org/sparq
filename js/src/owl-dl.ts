@@ -13,6 +13,9 @@
  * says `"unknown"` with the reason and, where there are any, the offending input triples.
  */
 
+import { lazyBundle } from './lazy-bundle.js';
+import { plainObject } from './plain-object.js';
+
 /** An RDF triple rendered as one N-Triples line (`<s> <p> <o> .`). */
 export type OwlDlTriple = string;
 
@@ -147,30 +150,11 @@ export interface OwlDlOptions {
 
 type DlModule = typeof import('../wasm-dl/sparq_dl_wasm.js');
 
-declare const process: { versions?: { node?: string } } | undefined;
-
-let loading: Promise<DlModule> | undefined;
-
 /** Imports and initialises the DL bundle once (retried if an attempt fails). */
-function loadDl(): Promise<DlModule> {
-  if (!loading) {
-    loading = (async () => {
-      const mod = await import('../wasm-dl/sparq_dl_wasm.js');
-      if (typeof process !== 'undefined' && process?.versions?.node) {
-        const { readFile } = await import('node:fs/promises');
-        const bytes = await readFile(new URL('../wasm-dl/sparq_dl_wasm_bg.wasm', import.meta.url));
-        mod.initSync({ module: await WebAssembly.compile(bytes) }); // see ./wasm.ts
-      } else {
-        await mod.default();
-      }
-      return mod;
-    })();
-    loading.catch(() => {
-      loading = undefined;
-    });
-  }
-  return loading;
-}
+const loadDl = lazyBundle<DlModule>(
+  () => import('../wasm-dl/sparq_dl_wasm.js'),
+  () => new URL('../wasm-dl/sparq_dl_wasm_bg.wasm', import.meta.url),
+);
 
 function budgetLimit(name: string, value: unknown, max = Number.MAX_SAFE_INTEGER): number | undefined {
   if (value === undefined) return undefined;
@@ -186,31 +170,6 @@ const MAX_NODES = 2 ** 32 - 1;
 const FORMATS: readonly string[] = ['turtle', 'ntriples', 'nquads', 'trig'] satisfies OwlDlFormat[];
 
 /**
- * The own values of `value`, a plain object of this realm (prototype `Object.prototype` or
- * `null`) whose own properties are all enumerable string-keyed data properties named in
- * `allowed`; anything else is a TypeError. The values are taken from the property descriptors,
- * so no getter runs and nothing inherited is consulted.
- */
-function plainObject(value: unknown, allowed: readonly string[], what: string): Record<string, unknown> {
-  const proto = typeof value === 'object' && value !== null ? Object.getPrototypeOf(value) : undefined;
-  if (proto !== Object.prototype && proto !== null) {
-    throw new TypeError(`checkOwlDl: ${what} must be a plain object`);
-  }
-  const values: Record<string, unknown> = Object.create(null);
-  for (const key of Reflect.ownKeys(value as object)) {
-    const d = Object.getOwnPropertyDescriptor(value, key);
-    if (typeof key !== 'string' || !allowed.includes(key)) {
-      throw new TypeError(`checkOwlDl: unknown ${what} key ${String(key)} (expected ${allowed.join(', ')})`);
-    }
-    if (!d || !d.enumerable || !('value' in d)) {
-      throw new TypeError(`checkOwlDl: ${what}.${key} must be a plain enumerable value`);
-    }
-    values[key] = d.value;
-  }
-  return values;
-}
-
-/**
  * Validates `options` strictly (an object with only the `allowed` keys; a known `format`; a
  * `budget` object with only non-negative integer limits) and returns the JSON the bundle takes,
  * so a malformed configuration is a `TypeError`, never a silent fallback to the defaults.
@@ -223,7 +182,7 @@ export function normaliseOwlDlOptions(
   if (options === undefined) return { options: { format: 'turtle' }, optionsJson: undefined };
   const allowed = ['budget', 'inferred', 'datatypeMap', 'justifications'];
   if (withFormat) allowed.unshift('format');
-  const opts = plainObject(options, allowed, 'options');
+  const opts = plainObject('checkOwlDl', options, 'options', allowed);
   const format = opts.format === undefined ? 'turtle' : opts.format;
   if (typeof format !== 'string' || !FORMATS.includes(format)) {
     throw new TypeError(`checkOwlDl: options.format must be one of ${FORMATS.join(', ')}`);
@@ -240,7 +199,11 @@ export function normaliseOwlDlOptions(
   }
   let budget: OwlDlBudget | undefined;
   if (opts.budget !== undefined) {
-    const b = plainObject(opts.budget, ['maxSteps', 'maxNodes', 'maxJustificationChecks'], 'options.budget');
+    const b = plainObject('checkOwlDl', opts.budget, 'options.budget', [
+      'maxSteps',
+      'maxNodes',
+      'maxJustificationChecks',
+    ]);
     budget = {
       maxSteps: budgetLimit('maxSteps', b.maxSteps),
       maxNodes: budgetLimit('maxNodes', b.maxNodes, MAX_NODES),
