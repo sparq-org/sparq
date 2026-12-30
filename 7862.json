@@ -5,7 +5,7 @@
  "message": "Reverse the lowering of each query level once, so that solution modifiers, grouping, aggregates, HAVING, VALUES and blank node scope survive a round trip. Updates keep WITH, USING and an empty WHERE. SPARQ-PATCHES.md describes the change.\n",
  "thread": "cmsg_013ZakhZjfHXV6BnBpD3Dh8p1xCEw4a6DdCMtFLRdxbMxh",
  "joined": "2026-12-29T18:08:07.412710+00:00",
- "hold_from": "2026-12-30T15:02:47.742932+00:00",
+ "hold_from": "2026-12-30T17:08:54.986077+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
