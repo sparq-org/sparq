@@ -6,10 +6,9 @@ use std::process::Command;
 
 #[test]
 fn every_arm_gives_the_right_answers() {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/fo-km/round2/round2.py");
     let out = Command::new("python3")
-        .current_dir(root)
-        .arg("bench/fo-km/round2/round2.py")
+        .arg(script)
         .args(["--pkg-query", env!("CARGO_BIN_EXE_pkg-query"), "check"])
         .output()
         .expect("python3 runs");
