@@ -3030,6 +3030,7 @@ dependencies = [
  "ark-ff",
  "ark-serialize",
  "ark-std",
+ "base64 0.22.1",
  "blake3",
  "bs58",
  "ed25519-dalek",

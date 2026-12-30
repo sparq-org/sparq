@@ -178,7 +178,7 @@ impl IngestedGraph {
     /// signature is added by the issuer-attestation path, not here). Records
     /// `C(G)`, the scheme, and the minted salt under `<urn:sparq:zk>`.
     pub fn registry_entry(&self) -> RegistryEntry {
-        RegistryEntry::new(self.name.clone(), self.commitment.commitment, self.salt)
+        RegistryEntry::from_commitment(self.name.clone(), &self.commitment)
     }
 }
 

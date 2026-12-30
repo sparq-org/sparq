@@ -389,10 +389,12 @@ pub struct VerifiedProofOptions {
     pub issuer: Option<String>,
 }
 
-fn check_proof_config(
+/// Read the options of a proof configuration that is one `DataIntegrityProof` node
+/// naming the cryptosuite `suite`. Checks no signature.
+pub(crate) fn check_proof_config(
     credential: &[Triple],
     config: &[Triple],
-    suite: VcCryptosuite,
+    suite: &str,
 ) -> Result<VerifiedProofOptions, VcBridgeError> {
     use oxrdf::vocab::rdf;
     let proof = config.first().ok_or(VcBridgeError::VerificationFailed)?;
@@ -428,7 +430,7 @@ fn check_proof_config(
         (Some(Term::NamedNode(kind)), Some(Term::Literal(token)))
             if kind.as_str() == "https://w3id.org/security#DataIntegrityProof"
                 && token.datatype().as_str() == "https://w3id.org/security#cryptosuiteString"
-                && token.value() == suite.token() =>
+                && token.value() == suite =>
         {
             Ok(options)
         }
@@ -474,7 +476,7 @@ pub fn verify_source_proof(
     issuer_pk: &[u8],
     signature: &[u8],
 ) -> Result<VerifiedProofOptions, VcBridgeError> {
-    let options = check_proof_config(credential, proof_config, suite)?;
+    let options = check_proof_config(credential, proof_config, suite.token())?;
     match suite {
         VcCryptosuite::EddsaRdfc2022 => {
             let hd = hash_data_from_triples(credential, proof_config)?;
@@ -552,12 +554,8 @@ impl IngestedCredential {
     /// ([`RegistryEntry::issued`]), not here — the bridge attests the *source*
     /// proof, not sparq's commitment.
     pub fn registry_entry(&self) -> RegistryEntry {
-        RegistryEntry::new(
-            self.document.clone(),
-            self.commitment.commitment,
-            self.commitment.salt,
-        )
-        .with_source_cryptosuite(self.source_cryptosuite.token())
+        RegistryEntry::from_commitment(self.document.clone(), &self.commitment)
+            .with_source_cryptosuite(self.source_cryptosuite.token())
     }
 }
 

@@ -185,6 +185,8 @@ impl RegistryEntry {
     /// Minimal UNSIGNED entry for a freshly committed graph, recording the
     /// default `string-canonical` method
     /// ([`CommitmentMethod::StringCanonicalV1`](crate::commit::CommitmentMethod::StringCanonicalV1)).
+    /// With the [`GraphCommitment`](crate::commit::GraphCommitment) at hand, use
+    /// [`Self::from_commitment`], which takes the method from it.
     /// An entry under another method is built by [`Self::new_for_issuance`],
     /// [`Self::new_already_issued`], [`Self::issued`] or
     /// [`Self::issued_with_status`] — the method is chosen at construction and
@@ -195,6 +197,22 @@ impl RegistryEntry {
             commitment,
             salt,
             NamedNode::new_unchecked(ZK_SCHEME_POSEIDON2_RDFC10_V1),
+        )
+    }
+
+    /// Minimal UNSIGNED entry for a graph commitment. `C(G)`, the salt and the
+    /// method all come from `commitment`, so the recorded `zk:scheme` is the one
+    /// whose encoder produced the leaves. The ingest paths build their entries here.
+    pub fn from_commitment(
+        document: NamedNode,
+        commitment: &crate::commit::GraphCommitment,
+    ) -> Self {
+        let committed = commitment.method_commitment();
+        Self::with_scheme(
+            document,
+            committed.commitment,
+            commitment.salt,
+            committed.method.scheme_node(),
         )
     }
 
@@ -996,6 +1014,24 @@ mod tests {
         // The byte-unchanged default: a fresh entry records string-canonical.
         assert_eq!(e.scheme().as_str(), ZK_SCHEME_POSEIDON2_RDFC10_V1);
         assert_eq!(e.method(), Some(CommitmentMethod::StringCanonicalV1));
+    }
+
+    /// The entry takes the method from the commitment, and signing the same
+    /// commitment gives an entry with the same document, `C(G)`, salt and scheme.
+    #[test]
+    fn from_commitment_records_what_was_committed() {
+        let doc = NamedNode::new("https://dmv.example/vc/m-commitment").unwrap();
+        let triple = oxrdf::Triple::new(
+            NamedNode::new("https://people.example/alice").unwrap(),
+            NamedNode::new("http://schema.org/name").unwrap(),
+            oxrdf::Literal::new_simple_literal("Alice"),
+        );
+        let c = crate::commit::commit_triples(&[triple], salt_from_bytes(&[4u8; 32])).unwrap();
+        let e = RegistryEntry::from_commitment(doc.clone(), &c);
+        assert_eq!(e.method(), Some(c.method_commitment().method));
+        assert_eq!((&e.document, e.commitment, e.salt), (&doc, c.commitment, c.salt));
+        assert_eq!(e, RegistryEntry::new(doc, c.commitment, c.salt), "the default method");
+        assert!(e.commitment_signature.is_none());
     }
 
     #[test]
