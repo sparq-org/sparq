@@ -14393,6 +14393,12 @@ mod tests {
             (":s :VERSION x:version . # VERSION \"1.2\"\n", "", true),
             (":version :p \"\"\"\nVERSION \"1.2\"\n\"\"\" .\n", "", true),
             ("@prefix version: <http://v/> .\nversion:s :p :o .\n", "", true),
+            // Forms that only the fast parser reads.
+            (
+                ":s :p :o ~ [ ], <<( :a :b \"\"\"x\n. :y\"\"\" )>> .\n",
+                "",
+                true,
+            ),
             // Directives that no statement follows.
             ("", "@prefix nonsense .", false),
             ("", "@unknown .", false),
@@ -14416,6 +14422,7 @@ mod tests {
             (":g { :s :p <http://a/{}>, \"}\", '''{'}''' # }\n}\n", "", true),
             (":g { :s :p <<( :a :b \"x>y\" )>> } # \"\n", "", true),
             (":g { :s :p :o ~ :r {| :q 1 |} } { << :s :p :o >> :q 1 }\n", "", true),
+            (":g { :s :p :o ~ [ ], <<( :a :b \"\"\"}\"\"\" )>> }\n", "", true),
             // An open block, or a brace that belongs nowhere.
             ("", ":g { :s :p :o", false),
             ("", ":g { :s :p :o . ", false),

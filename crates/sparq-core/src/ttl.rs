@@ -7,8 +7,11 @@
 //! loader hands the document to `oxttl`. So this parser needs no error messages, and it can leave
 //! out what hardly any document contains. What it must never do is accept a document that `oxttl`
 //! refuses, or read it differently. Where `oxttl` departs from the Turtle grammar, as it does for
-//! the label `_:a..b` or the reifier `~ []`, it therefore declines as well. The tests compare the
-//! two on random documents.
+//! the label `_:a..b`, it therefore declines as well. The tests compare the two on random documents.
+//!
+//! There are two exceptions. The grammar allows the reifier `~ []` and a long string as the object
+//! of a triple term or a reified triple. `oxttl` refuses both, and this parser reads them. If it
+//! declines such a document because of something else, the document is still refused.
 //!
 //! IRIs are checked and resolved by [`oxiri`], as in `oxttl`, and language tags by `oxrdf`.
 //! Anonymous blank nodes get the same random labels as there, so they are distinct from each other
@@ -501,10 +504,7 @@ impl<'a, 'd> Parser<'a, 'd> {
             b'[' => self.empty_brackets()?,
             b'<' if self.bytes[self.at..].starts_with(b"<<") => self.quoted(reified, depth + 1)?,
             b'"' | b'\'' => {
-                let (value, long) = self.string()?;
-                if long {
-                    return None; // Only `oxttl` refuses these.
-                }
+                let (value, _) = self.string()?; // `oxttl` refuses a long one here.
                 self.literal(&value)?
             }
             _ => self.simple_object()?,
@@ -522,6 +522,7 @@ impl<'a, 'd> Parser<'a, 'd> {
     fn reifier(&mut self) -> Option<Id> {
         match self.next()? {
             b'~' | b'{' | b'>' | b',' | b';' | b'.' | b']' | b'|' | b'}' => Some(self.anonymous()),
+            b'[' => self.empty_brackets(), // `oxttl` refuses these.
             _ => self.name_or_label(),
         }
     }

@@ -173,8 +173,9 @@ policy = ["dep:sparq-policy"]
 # Store.deriveForm uses the host JSON reader on wasm and serde_json natively.
 forms = ["dep:sparq-forms", "dep:serde_json", "dep:js-sys"]
 # Read Turtle and TriG with the fast parser of `sparq-core`. It hands what it can't read to `oxttl`,
-# so the documents that load, their triples and the error messages stay the same. OFF by default,
-# because it makes the bundle larger. The published bundle (js `build:wasm`) turns it on.
+# so the documents that load, their triples and the error messages stay the same, except for two
+# valid forms that `oxttl` refuses. OFF by default, because it makes the bundle larger. The
+# published bundle (js `build:wasm`) turns it on.
 native-ttl = ["sparq-core/native-ttl"]
 # sq-ixc3.19: expose the engine's STRUCTURED query plan (sparq-engine's
 # `explain_json::PlanNode` — the sq-u4lgr/#902 typed EXPLAIN tree) as the
