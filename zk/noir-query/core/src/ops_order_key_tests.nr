@@ -1,6 +1,6 @@
 //! The orders of ORDER BY, MIN and MAX on lists of terms in their order.
 use crate::ops_core_suite::table_cell;
-use crate::ops_order_key::{canonical_words, compare, compare_at, CLASS, noncharacters, RANKS, spelling, Spelling, UNITS, valid_string, value};
+use crate::ops_order_key::{canonical_words, check_noncharacters, compare, compare_at, CLASS, noncharacters, RANKS, spelling, Spelling, UNITS, valid_string, value};
 use crate::ops_sequence::test_opening;
 use crate::suite_constants::{
     DT_BOOLEAN, DT_DATE, DT_DATETIME, DT_DECIMAL, DT_DOUBLE, DT_FLOAT, DT_INTEGER, DT_LANGSTRING, DT_STRING,
@@ -181,6 +181,13 @@ fn strings_without_xml_characters_are_not_valid() {
     assert(!valid_string([239, 191, 190], 3) & !valid_string([97, 239, 191, 191], 4));
     assert_eq(noncharacters([97, 239, 191, 191, 239, 191, 190, 239, 191]), [false, true, false, false, true, false, false, false, false]);
 }
+
+#[test(should_fail_with = "noncharacter")]
+fn a_noncharacter_cannot_be_kept_back() { check_noncharacters([239, 191, 190, 0], [false; 4]); }
+#[test(should_fail_with = "noncharacter")]
+fn a_character_is_no_noncharacter() { check_noncharacters([239, 191, 189, 0], [true, false, false, false]); }
+#[test(should_fail_with = "noncharacter")]
+fn no_noncharacter_starts_in_the_last_two_bytes() { check_noncharacters([97, 97, 239, 191], [false, false, true, false]); }
 
 fn typed<let L: u32, let D: u32, let M: u32>(
     text: [u8; M], datatype: [u8; D], dt: Field, absolute: bool,

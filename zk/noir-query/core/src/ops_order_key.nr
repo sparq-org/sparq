@@ -126,14 +126,35 @@ pub(crate) global RANKS: [Field; 256] = {
 
 /// Where U+FFFE or U+FFFF starts.
 pub(crate) fn noncharacters<let L: u32>(text: [u8; L]) -> [bool; L] {
-    let mut out = [false; L];
+    // Safety: the check accepts one claim for each text.
+    let claimed = unsafe { noncharacters_of(text) };
+    check_noncharacters(text, claimed);
+    claimed
+}
+
+// Three bytes hold one of two numbers. Each distance is short, so a product of
+// distances is zero only if one of them is.
+fn distance<let L: u32>(text: [u8; L], i: u32) -> Field {
+    if i + 2 < L {
+        let next = text[i] as Field * 0x10000 + text[i + 1] as Field * 0x100 + text[i + 2] as Field - 0xefbfbe;
+        next * (next - 1)
+    } else { 1 }
+}
+
+// The distance is zero at each claimed place, and at no other one.
+pub(crate) fn check_noncharacters<let L: u32>(text: [u8; L], claimed: [bool; L]) {
+    let mut others: Field = 1;
     for i in 0..L {
-        if i + 2 < L {
-            // Three bytes hold one of two numbers.
-            let next = text[i] as Field * 0x10000 + text[i + 1] as Field * 0x100 + text[i + 2] as Field - 0xefbfbe;
-            out[i] = next * (next - 1) == 0;
-        }
+        let gap = distance(text, i);
+        assert(claimed[i] as Field * gap == 0, "noncharacter");
+        others *= gap + claimed[i] as Field;
     }
+    assert(others != 0, "noncharacter");
+}
+
+unconstrained fn noncharacters_of<let L: u32>(text: [u8; L]) -> [bool; L] {
+    let mut out = [false; L];
+    for i in 0..L { out[i] = distance(text, i) == 0; }
     out
 }
 
