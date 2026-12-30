@@ -152,15 +152,16 @@ fn nested_exists_corpus_results_and_hidden_matches_are_bound() {
         .unwrap_or_else(|e| panic!("{id}: {e}"));
         // Hide a matching scan inside the nested EXISTS, including when
         // NOT EXISTS leaves the final result empty.
-        let inner = plan
-            .nodes()
-            .iter()
-            .enumerate()
-            .find_map(|(i, node)| {
-                matches!(node.operator, Operator::Closed(ClosedOperator::Scan { .. }))
-                    .then_some(i)
-                    .filter(|&i| !trace.tables[i].rows.is_empty())
-            })
+        let scans = plan.nodes().iter().enumerate().filter(|(_, node)| {
+            matches!(
+                node.operator,
+                Operator::Scan(_) | Operator::Closed(ClosedOperator::Scan { .. })
+            )
+        });
+        let inner = scans
+            .map(|(i, _)| i)
+            .skip(1)
+            .find(|&i| !trace.tables[i].rows.is_empty())
             .expect("matching nested scan");
         let mut hidden = trace.clone();
         hidden.tables[inner].rows.pop();
@@ -173,7 +174,7 @@ fn nested_exists_corpus_results_and_hidden_matches_are_bound() {
         )
         .unwrap_err();
         assert!(
-            error.contains("operator length") || error.contains("operator rows"),
+            error.contains("scan completeness or capacity"),
             "{id}: {error}"
         );
         let mut altered = trace.clone();
@@ -241,8 +242,10 @@ fn closed_string_reads_follow_the_shared_equality_contract() {
         let trace = graphs::evaluate(&plan, &credentials).unwrap();
         let package = codegen::generate_suite_fixture(&plan).unwrap();
         let source = &package.files[&format!("{}/src/main.nr", package.name)];
+        // A comparison of two columns reads them once each, others per row.
         assert!(
-            source.contains("core::ops_core_reads::check_profiled("),
+            source.contains("core::ops_core_reads::check_profiled(")
+                || source.contains("core::ops_lexical::open("),
             "{body}"
         );
         let witness = witness_closed::prover_toml(
@@ -254,9 +257,10 @@ fn closed_string_reads_follow_the_shared_equality_contract() {
             issuer_root(),
         )
         .unwrap();
+        let witness = witness.replace(' ', "");
         let reads: Vec<_> = witness
             .lines()
-            .filter(|line| line.starts_with("closed_reads_"))
+            .filter(|line| line.starts_with("closed_reads_") || line.starts_with("lexical_"))
             .collect();
         assert!(!reads.is_empty(), "{body}");
         let lengths: Vec<usize> = reads
