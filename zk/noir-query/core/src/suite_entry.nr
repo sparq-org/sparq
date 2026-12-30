@@ -1,7 +1,7 @@
 //! Raw ABI openings. Keep this witness type private at a query entry point.
 use crate::suite_constants::{DATATYPE_CAPACITY, LANGUAGE_CAPACITY, KEY_BYTES};
 use std::collections::bounded_vec::BoundedVec;
-use crate::term::{TermCell, open_term, padding};
+use crate::term::{TermCell, open_private_term, padding};
 
 pub struct TermOpening<let L: u32> {
     pub bound: bool,
@@ -53,7 +53,7 @@ pub fn open_bounded_cell<let L: u32, let D: u32, let G: u32>(
 // hold for every witness: the bytes of an unbound opening have to be zero.
 #[no_predicates]
 fn open_present<let L: u32, let D: u32, let G: u32>(raw: BoundedTermOpening<L, D, G>, credential: u32) -> TermCell {
-    open_term(raw.kind, BoundedVec::from_parts_unchecked(raw.lexical, raw.lexical_len),
+    open_private_term(raw.kind, BoundedVec::from_parts_unchecked(raw.lexical, raw.lexical_len),
         BoundedVec::from_parts_unchecked(raw.datatype, raw.datatype_len),
         BoundedVec::from_parts_unchecked(raw.language, raw.language_len), raw.key, credential)
 }

@@ -147,6 +147,10 @@ fn digest<let W: u32>(domain: Field, words: [Field; W], length: Field) -> Field 
 /// The digest of a string in its own domain.
 pub(crate) fn straight_hash<let L: u32>(domain: Field, bytes: BoundedVec<u8, L>) -> Field {
     check_bytes(bytes);
+    checked_hash(domain, bytes)
+}
+/// The same for a string whose storage the caller has checked.
+pub(crate) fn checked_hash<let L: u32>(domain: Field, bytes: BoundedVec<u8, L>) -> Field {
     digest(domain, fixed_words::<L, (L + 30) / WORD>(bytes, 0), bytes.len() as Field)
 }
 

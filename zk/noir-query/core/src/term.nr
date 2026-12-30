@@ -3,8 +3,8 @@
 //! constructor, and is shared when the same opening is used by key recomputation.
 use std::collections::bounded_vec::BoundedVec;
 use poseidon::poseidon2::Poseidon2;
-use crate::term_bytes::{check_bytes, frame_hash};
-use crate::suite_constants::{DT_LANGSTRING, KIND_DEFAULT_GRAPH, KIND_BLANK_NODE, KIND_LITERAL, DEFAULT_GRAPH_ENC, GRAPH_DOMAIN};
+use crate::term_bytes::{check_bytes, checked_hash, frame_hash};
+use crate::suite_constants::{DATATYPE_DOMAIN, DT_LANGSTRING, KIND_DEFAULT_GRAPH, KIND_BLANK_NODE, KIND_LITERAL, LANGUAGE_DOMAIN, DEFAULT_GRAPH_ENC, GRAPH_DOMAIN};
 
 pub struct TermCell {
     // Empty storage is valid internally and deliberately invalid in an ABI.
@@ -59,21 +59,28 @@ pub fn open_term<let L: u32, let D: u32, let G: u32>(
     if D == 0 {
         open_nonliteral_term::<L, D, G, 3>(kind, lexical, datatype, language, key, credential)
     } else {
-        open_metadata_term(kind, lexical, datatype, language, key, credential)
+        open_framed_term(kind, lexical, datatype, language, key, credential, false).0
     }
 }
 
-fn open_metadata_term<let L: u32, let D: u32, let G: u32>(
+/// The same cell for three strings that are all private.
+pub(crate) fn open_private_term<let L: u32, let D: u32, let G: u32>(
     kind: u8, lexical: BoundedVec<u8, L>, datatype: BoundedVec<u8, D>,
     language: BoundedVec<u8, G>, key: [u8; 31], credential: u32,
 ) -> TermCell {
-    open_framed_term(kind, lexical, datatype, language, key, credential).0
+    if D == 0 {
+        open_nonliteral_term::<L, D, G, 3>(kind, lexical, datatype, language, key, credential)
+    } else {
+        open_framed_term(kind, lexical, datatype, language, key, credential, true).0
+    }
 }
 
 /// A term cell with its framed term digest; the default graph has digest zero.
+/// `private` only says how to compute the identifiers of the datatype and the
+/// language. A list of known names helps where the name is a constant.
 pub(crate) fn open_framed_term<let L: u32, let D: u32, let G: u32>(
     kind: u8, lexical: BoundedVec<u8, L>, datatype: BoundedVec<u8, D>,
-    language: BoundedVec<u8, G>, key: [u8; 31], credential: u32,
+    language: BoundedVec<u8, G>, key: [u8; 31], credential: u32, private: bool,
 ) -> (TermCell, Field) {
     assert(kind <= KIND_LITERAL, "term kind");
     let literal = kind == KIND_LITERAL;
@@ -85,8 +92,13 @@ pub(crate) fn open_framed_term<let L: u32, let D: u32, let G: u32>(
     assert(!literal | (datatype.len() > 0), "literal datatype");
     // The frame checks the backing storage of all three strings.
     let framed = frame_hash(kind, lexical, datatype, language);
-    let dt = if literal { crate::term_ids::datatype(datatype) } else { 0 };
-    let lang = if literal { crate::term_ids::language(language) } else { 0 };
+    let (dt, lang) = if private {
+        (checked_hash(DATATYPE_DOMAIN, datatype), checked_hash(LANGUAGE_DOMAIN, language))
+    } else {
+        (crate::term_ids::datatype(datatype), crate::term_ids::language(language))
+    };
+    let dt = if literal { dt } else { 0 };
+    let lang = if literal { lang } else { 0 };
     assert(!literal | crate::term_key::class_matches(key[0], dt), "class disagrees with datatype");
     // A key of zeros has the shape of a class without a payload.
     crate::term_key::check_key_shape(key);

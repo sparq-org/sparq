@@ -44,7 +44,7 @@ pub fn object_digest<let L:u32,let D:u32,let G:u32>(raw:BoundedTermOpening<L,D,G
         let (cell,framed)=crate::term::open_framed_term(raw.kind,
             std::collections::bounded_vec::BoundedVec::from_parts_unchecked(raw.lexical,raw.lexical_len),
             std::collections::bounded_vec::BoundedVec::from_parts_unchecked(raw.datatype,raw.datatype_len),
-            std::collections::bounded_vec::BoundedVec::from_parts_unchecked(raw.language,raw.language_len),raw.key,0);
+            std::collections::bounded_vec::BoundedVec::from_parts_unchecked(raw.language,raw.language_len),raw.key,0,true);
         ObjectDigestOpening {kind:raw.kind,framed,key:cell.key(),key_class:cell.key_class(),
             datatype:cell.datatype(),language:cell.language()}
     } else {
