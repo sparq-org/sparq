@@ -22,10 +22,8 @@ readme = "README.md"
 # who don't need canonicalization never pull `rdf-canon`/arkworks-free this dep.
 #
 # The RDFC-1.0 ALGORITHM itself is the maintained zkp-ld `rdf-canon` crate
-# (W3C rdf-canon-test-suite validated). This crate is the clean PUBLIC SURFACE:
-# it owns the single oxrdf-0.3 <-> oxrdf-0.2 bridge that every sparq consumer
-# (the ZK layer, and now any caller) shares, so the bridge lives in exactly one
-# place. sq-0qip (ex-epic sq-3183).
+# (W3C rdf-canon-test-suite validated). This crate is the clean PUBLIC SURFACE
+# that every sparq consumer shares. sq-0qip (ex-epic sq-3183).
 
 [dependencies]
 # sparq term model (oxrdf 0.3 re-export) + store Graph.
@@ -46,25 +44,20 @@ sparq-jsonld = { path = "../sparq-jsonld", version = "0.1.10", default-features 
 # algorithm is vendored as the private `src/rdfc/` module with sparq's
 # label-independence patches (src/rdfc/SPARQ-PATCHES.md, sparq-org/sparq#6475), so
 # downstream and published builds get the patched code — a `[patch]` would not reach
-# them. It speaks oxrdf 0.2, so we bridge from sparq's oxrdf 0.3 via canonical
-# N-Quads text (the interchange form the RDFC10 spec is defined over — lossless by
-# construction, and exercised end-to-end by the W3C suite). The four deps below are
-# exactly upstream rdf-canon 0.15.3's non-optional runtime deps (plus digest/sha2).
+# them. It works on this workspace's oxrdf. Upstream's other runtime deps follow.
 base16ct = { version = "1.0", features = ["alloc"] }
 itertools = "0.15"
 thiserror = "2.0"
-oxrdf02 = { package = "oxrdf", version = "0.2.4" }
-oxttl01 = { package = "oxttl", version = "0.1.8" }
 # RDFC-1.0's hash-function trait, re-exported as `sparq_canon::Digest` so callers
 # of the `*_with` profile functions can name a hasher without a direct dep.
-# Pinned to 0.10 to match rdf-canon 0.15.3's `Digest` bound (see sha2 note below).
+# Kept at 0.10 because the ZK crates and their zkVM guests pass in a sha2 0.10 hasher,
+# the version whose compression function the zkVM accelerates.
 digest = "0.10"
 
 # SHA-256: the RDFC-1.0 default hash of the vendored `src/rdfc/` core (always on),
 # also backing the opt-in `rdf12-triple-terms` profile and the SHA-256/384/512 outer
 # digests of the opt-in `concept` verifier. sq-hslb.
-# Pinned to 0.10 alongside the suite's `sha2` dev-dep (rdf-canon 0.15.3 / digest
-# 0.10 — lift only when rdf-canon publishes a digest-0.11 release).
+# Kept at 0.10 with `digest` above.
 sha2 = "0.10"
 
 # sq-1dd5t: `parallel` is DEFAULT-ON so a plain `sparq-canon` (native)
@@ -76,9 +69,6 @@ sha2 = "0.10"
 # for native; a wasm consumer disables it via `default-features = false`.
 default = ["parallel"]
 parallel = ["sparq-core/parallel"]
-# sq-occip: reuse one N-Quads bridge buffer instead of allocating a
-# temporary String for every serialized quad. OFF by default; text is identical.
-bridge-lowcopy = []
 # NON-STANDARD, OFF BY DEFAULT. RDF-1.2 triple-term canonicalization: a native
 # RDFC-1.0 re-implementation over oxrdf-0.3 whose Hash-N-Degree-Quads descent
 # reaches blank nodes nested inside `Term::Triple` objects. This is NOT W3C
@@ -104,14 +94,15 @@ serde_json = "1"
 # not in the shipped or wasm build.
 proptest = "1"
 # SHA-384 parameterized-hash cases of the W3C rdf-canon suite (test075).
-# Pinned to 0.10 (NOT 0.11): rdf-canon 0.15.3 exposes a `Digest` bound
-# from digest 0.10, and the suite feeds `sha2::Sha384` straight into
-# canonicalize_quads_with::<D>. Lift only once rdf-canon publishes a digest-0.11
-# release. See sparq-zk's Cargo.toml note / Dependabot PR #17.
+# Kept at 0.10 with `digest` above; upstream `rdf-canon` below has the same bound.
+# See sparq-zk's Cargo.toml note / Dependabot PR #17.
 sha2 = "0.10"
 # Upstream (unpatched) rdf-canon, only for the `canon_compare` example's in-process
-# comparison column against this crate's patched `src/rdfc/` core.
+# comparison column against this crate's patched `src/rdfc/` core. It works on oxrdf 0.2,
+# so the example parses its input a second time with the matching parser.
 rdf-canon = "0.15.3"
+oxrdf02 = { package = "oxrdf", version = "0.2.4" }
+oxttl01 = { package = "oxttl", version = "0.1.8" }
 
 # The vendored `src/rdfc/` core keeps upstream's `log` / `earl-reporting` cfg blocks
 # verbatim so it stays diffable against rdf-canon 0.15.3; this crate defines neither

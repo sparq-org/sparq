@@ -562,17 +562,6 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
-version = "0.2.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
-dependencies = [
- "cfg-if",
- "libc",
- "wasi",
-]
-
-[[package]]
-name = "getrandom"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
@@ -812,18 +801,6 @@ checksum = "54b4ed3a7192fa19f5f48f99871f2755047fabefd7f222f12a1df1773796a102"
 
 [[package]]
 name = "oxrdf"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a04761319ef84de1f59782f189d072cbfc3a9a40c4e8bded8667202fbd35b02a"
-dependencies = [
- "oxilangtag",
- "oxiri",
- "rand 0.8.6",
- "thiserror",
-]
-
-[[package]]
-name = "oxrdf"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0afd5c28e4a399c57ee2bc3accd40c7b671fdc7b6537499f14e95b265af7d7e0"
@@ -836,19 +813,6 @@ dependencies = [
 
 [[package]]
 name = "oxttl"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d385f1776d7cace455ef6b7c54407838eff902ca897303d06eb12a26f4cf8a0"
-dependencies = [
- "memchr",
- "oxilangtag",
- "oxiri",
- "oxrdf 0.2.4",
- "thiserror",
-]
-
-[[package]]
-name = "oxttl"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f03fd471bd54c23d76631c0a2677aa4bb308d905f6e491ee35dcb0732b7c5c6c"
@@ -856,7 +820,7 @@ dependencies = [
  "memchr",
  "oxilangtag",
  "oxiri",
- "oxrdf 0.3.3",
+ "oxrdf",
  "thiserror",
 ]
 
@@ -976,7 +940,6 @@ version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ca0ecfa931c29007047d1bc58e623ab12e5590e8c7cc53200d5202b69266d8a"
 dependencies = [
- "libc",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
 ]
@@ -1016,9 +979,6 @@ name = "rand_core"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
-dependencies = [
- "getrandom 0.2.17",
-]
 
 [[package]]
 name = "rand_core"
@@ -1206,10 +1166,8 @@ dependencies = [
  "base16ct",
  "digest 0.10.7",
  "itertools 0.15.0",
- "oxrdf 0.2.4",
- "oxrdf 0.3.3",
- "oxttl 0.1.8",
- "oxttl 0.2.3",
+ "oxrdf",
+ "oxttl",
  "sha2 0.10.9",
  "sparq-core",
  "sparq-jsonld",
@@ -1223,8 +1181,8 @@ dependencies = [
  "hashbrown 0.17.1",
  "memchr",
  "oxiri",
- "oxrdf 0.3.3",
- "oxttl 0.2.3",
+ "oxrdf",
+ "oxttl",
  "rayon",
  "rustc-hash",
  "sparq-spargebra",
@@ -1236,7 +1194,7 @@ version = "0.1.10"
 dependencies = [
  "md-5",
  "oxiri",
- "oxrdf 0.3.3",
+ "oxrdf",
  "rayon",
  "regex",
  "rustc-hash",
@@ -1259,7 +1217,7 @@ version = "0.4.8"
 dependencies = [
  "oxilangtag",
  "oxiri",
- "oxrdf 0.3.3",
+ "oxrdf",
  "peg",
  "rand 0.9.4",
  "thiserror",
@@ -1270,7 +1228,7 @@ name = "sparq-substrate"
 version = "0.1.10"
 dependencies = [
  "hashbrown 0.17.1",
- "oxrdf 0.3.3",
+ "oxrdf",
  "rustc-hash",
  "smallvec",
  "sparq-core",
@@ -1288,7 +1246,7 @@ dependencies = [
  "ark-std",
  "blake3",
  "getrandom 0.4.2",
- "oxrdf 0.3.3",
+ "oxrdf",
  "sparq-canon",
  "sparq-core",
  "sparq-engine",
@@ -1399,12 +1357,6 @@ dependencies = [
  "same-file",
  "winapi-util",
 ]
-
-[[package]]
-name = "wasi"
-version = "0.11.1+wasi-snapshot-preview1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasip2"
@@ -1676,7 +1628,7 @@ name = "zk-bench"
 version = "0.0.0"
 dependencies = [
  "criterion",
- "oxrdf 0.3.3",
+ "oxrdf",
  "sparq-zk",
 ]
 

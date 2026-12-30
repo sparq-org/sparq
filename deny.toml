@@ -198,8 +198,8 @@ exceptions = [
 #      30.0.0 only, which is the newest wgpu. All 25 sparq crates are on 2.1.3.
 #  * oxrdf x2 (0.2.4 / 0.3.3) and oxttl x2 (0.1.8 / 0.2.3) — DELIBERATE and
 #      already documented in crates/sparq-canon/Cargo.toml. rdf-canon 0.15.3 (the
-#      newest release, and the validated RDFC-1.0 implementation) speaks oxrdf
-#      0.2, so sparq-canon carries the aliased `oxrdf02`/`oxttl01` bridge pair.
+#      newest release) speaks oxrdf 0.2. It is a test-only dependency: sparq-difftest
+#      uses it as an independent oracle and sparq-canon compares itself against it.
 #      The git-pinned `solid-oidc-verifier` (see [sources] below) independently
 #      pulls oxttl 0.1 -> oxrdf 0.2. BOTH must move before the pair collapses.
 #  * quick-xml x2 (0.37.5 / 0.41.0) — 0.37.5 <- oxrdfxml 0.2.3 and sparesults

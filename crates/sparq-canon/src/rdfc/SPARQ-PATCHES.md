@@ -15,8 +15,10 @@ Changes to the base, apart from the patches below:
   `issue_quads[_with]` and the private relabel helpers.
 - Dead code was removed: `serialize_graph`, `PerNodeHndqCallCounter`,
   `HndqCallCounter::sum`, `CanonicalizationError::Base16EncodingFailed`, and `logger.rs`.
-- `crate::` became `super::`, and `oxrdf` became `oxrdf02` (sparq's alias for
-  oxrdf 0.2).
+- `crate::` became `super::`.
+- The code moved from oxrdf 0.2 to the workspace's oxrdf 0.3 (`Subject` became
+  `NamedOrBlankNode`). `sparq_canon::rdf11` refuses RDF 1.2 terms and malformed names
+  before this module sees the quads.
 - The `#[cfg(feature = "log")]` blocks stay verbatim. `sparq-canon` defines no `log`
   feature, so they never compile (a `check-cfg` entry in its `Cargo.toml` allows them).
   `canon.rs` allows two clippy lints that fire only on upstream code.
@@ -161,5 +163,6 @@ permutation budgets as canonical output and the existing issuer entry point.
 
 The bounded N-Quads API applies RDFC-1.0 Appendix A serialization in first-degree
 hashing, structural ordering and final output. The RDF 1.1 literal formatter in
-oxrdf 0.3 writes the required escapes. The existing entry points keep the
-original formatter to preserve stored canonical bytes and commitments.
+oxrdf 0.3 writes the required escapes. The existing entry points write U+FFFE and
+U+FFFF without an escape, as the formatter in oxrdf 0.2 did, to preserve stored
+canonical bytes and commitments. Nothing else differs between the two forms.

@@ -10,8 +10,8 @@
 //! (the ZK commitment pipeline, the native `sparq-canon` API) produces.
 //!
 //! Behind the non-default `canon` Cargo feature: the lean default bundle links
-//! zero canonicalization code (and never pulls `rdf-canon` / its oxrdf-0.2
-//! bridge), so the `wasm_bundle_bytes` baseline is byte-identical. The published
+//! zero canonicalization code, so the `wasm_bundle_bytes` baseline is
+//! byte-identical. The published
 //! `@sparq-org/sparq` bundle (js `build:wasm`) turns it on.
 
 use wasm_bindgen::prelude::*;

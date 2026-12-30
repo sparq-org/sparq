@@ -30,9 +30,8 @@
   features: "concept"
   test: true
 
-# Executor for the RDF 1.2 triple-term canonicalisation suites (src/rdf12.rs, tests/rdf12_*.rs)
-# and the low-copy bridge test in src/lib.rs.
-- name: "sparq-canon (rdf12-triple-terms, bridge-lowcopy)"
+# Executor for the RDF 1.2 triple-term canonicalisation suites (src/rdf12.rs, tests/rdf12_*.rs).
+- name: "sparq-canon (rdf12-triple-terms)"
   crate: "sparq-canon"
-  features: "rdf12-triple-terms,bridge-lowcopy"
+  features: "rdf12-triple-terms"
   test: true

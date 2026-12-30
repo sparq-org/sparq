@@ -1124,18 +1124,6 @@ checksum = "54b4ed3a7192fa19f5f48f99871f2755047fabefd7f222f12a1df1773796a102"
 
 [[package]]
 name = "oxrdf"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a04761319ef84de1f59782f189d072cbfc3a9a40c4e8bded8667202fbd35b02a"
-dependencies = [
- "oxilangtag",
- "oxiri",
- "rand 0.8.6",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "oxrdf"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0afd5c28e4a399c57ee2bc3accd40c7b671fdc7b6537499f14e95b265af7d7e0"
@@ -1148,19 +1136,6 @@ dependencies = [
 
 [[package]]
 name = "oxttl"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d385f1776d7cace455ef6b7c54407838eff902ca897303d06eb12a26f4cf8a0"
-dependencies = [
- "memchr",
- "oxilangtag",
- "oxiri",
- "oxrdf 0.2.4",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "oxttl"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f03fd471bd54c23d76631c0a2677aa4bb308d905f6e491ee35dcb0732b7c5c6c"
@@ -1168,7 +1143,7 @@ dependencies = [
  "memchr",
  "oxilangtag",
  "oxiri",
- "oxrdf 0.3.3",
+ "oxrdf",
  "thiserror 2.0.18",
 ]
 
@@ -1768,10 +1743,8 @@ dependencies = [
  "base16ct",
  "digest 0.10.7",
  "itertools",
- "oxrdf 0.2.4",
- "oxrdf 0.3.3",
- "oxttl 0.1.8",
- "oxttl 0.2.3",
+ "oxrdf",
+ "oxttl",
  "sha2 0.10.9",
  "sparq-core",
  "sparq-jsonld",
@@ -1801,8 +1774,8 @@ dependencies = [
  "memchr",
  "memmap2",
  "oxiri",
- "oxrdf 0.3.3",
- "oxttl 0.2.3",
+ "oxrdf",
+ "oxttl",
  "rayon",
  "rustc-hash",
  "rustix",
@@ -1819,7 +1792,7 @@ version = "0.1.10"
 dependencies = [
  "md-5",
  "oxiri",
- "oxrdf 0.3.3",
+ "oxrdf",
  "rayon",
  "regex",
  "rustc-hash",
@@ -1836,7 +1809,7 @@ dependencies = [
 name = "sparq-engine-service"
 version = "0.1.10"
 dependencies = [
- "oxrdf 0.3.3",
+ "oxrdf",
  "quick-xml",
  "serde",
  "serde_json",
@@ -1849,7 +1822,7 @@ name = "sparq-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
- "oxrdf 0.3.3",
+ "oxrdf",
  "sparq-canon",
  "sparq-core",
  "sparq-engine",
@@ -1872,7 +1845,7 @@ dependencies = [
  "geo-types",
  "i_overlay 4.5.2",
  "i_overlay 7.0.2",
- "oxrdf 0.3.3",
+ "oxrdf",
  "quick-xml",
  "rstar 0.13.0",
  "rustc-hash",
@@ -1900,7 +1873,7 @@ name = "sparq-reason"
 version = "0.1.10"
 dependencies = [
  "oxiri",
- "oxrdf 0.3.3",
+ "oxrdf",
  "percent-encoding",
  "quick-xml",
  "rayon",
@@ -1916,8 +1889,8 @@ dependencies = [
 name = "sparq-shacl"
 version = "0.1.10"
 dependencies = [
- "oxrdf 0.3.3",
- "oxttl 0.2.3",
+ "oxrdf",
+ "oxttl",
  "regex",
  "rustc-hash",
  "sparq-core",
@@ -1930,7 +1903,7 @@ dependencies = [
 name = "sparq-solid"
 version = "0.1.10"
 dependencies = [
- "oxrdf 0.3.3",
+ "oxrdf",
  "rustc-hash",
  "sparq-control-name",
  "sparq-core",
@@ -1945,7 +1918,7 @@ version = "0.4.8"
 dependencies = [
  "oxilangtag",
  "oxiri",
- "oxrdf 0.3.3",
+ "oxrdf",
  "peg 0.8.6",
  "rand 0.9.4",
  "thiserror 2.0.18",
@@ -1956,7 +1929,7 @@ name = "sparq-substrate"
 version = "0.1.10"
 dependencies = [
  "hashbrown 0.17.1",
- "oxrdf 0.3.3",
+ "oxrdf",
  "rustc-hash",
  "smallvec",
  "sparq-core",

@@ -10,17 +10,17 @@
 //!    output; a graph that is NOT isomorphic must canonicalize differently. The suite
 //!    proves isomorphism transitively across its vectors; this pins the core property
 //!    directly with a hand-built pair.
-//! 2. **oxrdf-bridge error / edge paths** — the single oxrdf-0.3 -> text -> oxrdf-0.2
-//!    bridge is the seam every sparq consumer shares. We pin (a) the RDF-1.2 triple-term
+//! 2. **Refused input and edge paths.** We pin (a) the RDF-1.2 triple-term
 //!    rejection on BOTH the quad (`canonicalize`) and the single-graph
 //!    (`canonicalize_triples`) entry points (they reject via different code paths), (b)
-//!    that the `CanonError` `Display` is non-empty and distinct per variant, and (c) that
-//!    datatyped / language-tagged literals survive the text round-trip losslessly (the
-//!    bridge's most fragile case).
+//!    that the `CanonError` `Display` is non-empty and distinct per variant, (c) that
+//!    datatyped / language-tagged literals come back unchanged, and (d) that quads built
+//!    with oxrdf's unchecked constructors are refused when a name in them is malformed.
 
 use oxrdf::{BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term, Triple};
 use sparq_canon::{
-    canonicalize, canonicalize_triples, issued_identifiers, CanonError, CanonicalGraph,
+    canonicalize, canonicalize_quads_appendix_a_with, canonicalize_triples, issued_identifiers,
+    CanonError, CanonicalGraph,
 };
 
 fn iri(s: &str) -> NamedNode {
@@ -142,15 +142,15 @@ fn structurally_symmetric_bnodes_get_distinct_stable_canonical_labels() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. oxrdf-bridge error / edge paths.
+// 2. Refused input and edge paths.
 // ---------------------------------------------------------------------------
 
 /// The RDF-1.2 triple-term rejection on the QUAD entry point (`canonicalize`). This is a
 /// DISTINCT code path from the single-graph `canonicalize_triples` rejection (validated by
-/// the inline unit test): `bridge_to_02` inspects `q.object` directly, whereas
+/// the inline unit test): `rdf11` inspects `q.object` directly, whereas
 /// `canonicalize_triples` pre-scans with `contains_triple_term`. Both must fail closed.
 #[test]
-fn quad_with_triple_term_object_is_rejected_by_bridge() {
+fn quad_with_triple_term_object_is_rejected() {
     let inner = Triple::new(
         NamedOrBlankNode::NamedNode(iri("http://ex/s")),
         iri("http://ex/p"),
@@ -170,8 +170,7 @@ fn quad_with_triple_term_object_is_rejected_by_bridge() {
 
 /// `CanonError`'s `Display` must be non-empty and DISTINCT per variant (so a fail-closed
 /// caller surfaces a meaningful message, and the variants are not accidentally collapsed
-/// to one string). The `Bridge` variant is otherwise only reachable internally, so this is
-/// the focused coverage of its formatting path the suite never triggers.
+/// to one string).
 #[test]
 fn canon_error_display_is_distinct_and_nonempty_per_variant() {
     let tt = CanonError::TripleTerm.to_string();
@@ -205,14 +204,11 @@ fn canon_error_display_is_distinct_and_nonempty_per_variant() {
     assert_ne!(br, cz);
 }
 
-/// Bridge round-trip fidelity for the FRAGILE literal forms: a language-tagged literal and
-/// a datatyped literal must survive the oxrdf-0.3 -> canonical N-Quads text -> oxrdf-0.2
-/// seam losslessly (these are exactly where a naive `Display`/parse bridge silently drops
-/// the tag/datatype). Pin that the canonical output still carries both the language tag and
-/// the datatype IRI, and that the literal object is preserved byte-for-byte in the
-/// re-parsed canonical triple.
+/// A language-tagged literal and a datatyped literal must keep their tag and datatype. Pin
+/// that the canonical output still carries both, and that the literal object is preserved
+/// byte-for-byte in the re-parsed canonical triple.
 #[test]
-fn bridge_preserves_language_tag_and_datatype_through_text_roundtrip() {
+fn language_tag_and_datatype_are_preserved() {
     let lang = Literal::new_language_tagged_literal("chat", "fr").unwrap();
     let typed = Literal::new_typed_literal("42", iri("http://www.w3.org/2001/XMLSchema#integer"));
     let t_lang = Triple::new(
@@ -228,13 +224,10 @@ fn bridge_preserves_language_tag_and_datatype_through_text_roundtrip() {
 
     let c = canonicalize_triples(&[t_lang, t_typed]).unwrap();
     let doc = c.to_nquads();
-    assert!(
-        doc.contains("@fr"),
-        "language tag must survive the bridge: {doc}"
-    );
+    assert!(doc.contains("@fr"), "language tag must survive: {doc}");
     assert!(
         doc.contains("XMLSchema#integer"),
-        "datatype IRI must survive the bridge: {doc}"
+        "datatype IRI must survive: {doc}"
     );
     // The re-parsed canonical triples must carry back the EXACT literal terms.
     let objects: Vec<Term> = c.triples.iter().map(|t| t.object.clone()).collect();
@@ -257,4 +250,163 @@ fn empty_dataset_canonicalizes_to_empty_document() {
     assert!(c.lines.is_empty());
     assert!(c.triples.is_empty());
     assert_eq!(c.to_nquads(), "");
+}
+
+/// The unchecked constructors of oxrdf take any text. A name that N-Quads cannot carry is
+/// refused in every position, because written as text it could read as another dataset.
+#[test]
+fn malformed_names_are_refused() {
+    let bad_iri = || NamedNode::new_unchecked("http://ex/a> <http://ex/b");
+    let escaped_iri = || NamedNode::new_unchecked("http://ex/\\u0041");
+    let bad_label = || BlankNode::new_unchecked("a b");
+    let good = Quad::new(
+        iri("http://ex/s"),
+        iri("http://ex/p"),
+        iri("http://ex/o"),
+        iri("http://ex/g"),
+    );
+    assert!(canonicalize(std::slice::from_ref(&good)).is_ok());
+    let cases = [
+        (
+            "subject IRI",
+            Quad {
+                subject: bad_iri().into(),
+                ..good.clone()
+            },
+        ),
+        (
+            "subject IRI with an escape",
+            Quad {
+                subject: escaped_iri().into(),
+                ..good.clone()
+            },
+        ),
+        (
+            "subject label",
+            Quad {
+                subject: bad_label().into(),
+                ..good.clone()
+            },
+        ),
+        (
+            "predicate",
+            Quad {
+                predicate: bad_iri(),
+                ..good.clone()
+            },
+        ),
+        (
+            "object IRI",
+            Quad {
+                object: bad_iri().into(),
+                ..good.clone()
+            },
+        ),
+        (
+            "object label",
+            Quad {
+                object: bad_label().into(),
+                ..good.clone()
+            },
+        ),
+        (
+            "datatype",
+            Quad {
+                object: Literal::new_typed_literal("v", bad_iri()).into(),
+                ..good.clone()
+            },
+        ),
+        (
+            "language tag",
+            Quad {
+                object: Literal::new_language_tagged_literal_unchecked("v", "e n").into(),
+                ..good.clone()
+            },
+        ),
+        (
+            "graph IRI",
+            Quad {
+                graph_name: bad_iri().into(),
+                ..good.clone()
+            },
+        ),
+        (
+            "graph label",
+            Quad {
+                graph_name: bad_label().into(),
+                ..good.clone()
+            },
+        ),
+    ];
+    for (place, quad) in cases {
+        let dataset = [good.clone(), quad];
+        for refused in [
+            canonicalize(&dataset).err(),
+            issued_identifiers(&dataset).err(),
+            canonicalize_quads_appendix_a_with::<sha2::Sha256>(&dataset, None).err(),
+        ] {
+            assert!(
+                matches!(refused, Some(CanonError::Bridge(_))),
+                "a malformed {place} gave {refused:?}"
+            );
+        }
+    }
+}
+
+/// Language tags are compared without case, so an upper-case tag has the same canonical form.
+#[test]
+fn language_tags_are_written_in_lower_case() {
+    let quad = |tag: &str| {
+        Quad::new(
+            iri("http://ex/s"),
+            iri("http://ex/p"),
+            Literal::new_language_tagged_literal_unchecked("Chat", tag),
+            GraphName::DefaultGraph,
+        )
+    };
+    let lower = canonicalize(&[quad("fr-be")]).unwrap();
+    assert_eq!(lower, "<http://ex/s> <http://ex/p> \"Chat\"@fr-be .\n");
+    assert_eq!(canonicalize(&[quad("fr-BE")]).unwrap(), lower);
+    assert_eq!(
+        canonicalize(&[quad("fr-be"), quad("FR-be")]).unwrap(),
+        lower
+    );
+}
+
+/// U+FFFE and U+FFFF stay as they are on the entry points that existing commitments use, and are
+/// escaped by the Appendix A ones. All other escapes are the same in both.
+#[test]
+fn only_two_characters_differ_between_the_two_serializations() {
+    let value = "\u{FFFE}a\"\\\n\u{FFFF}\u{FFFE}\u{1}\u{7F}é";
+    let object = |literal: Literal| {
+        [Quad::new(
+            iri("http://ex/s"),
+            iri("http://ex/p"),
+            literal,
+            GraphName::DefaultGraph,
+        )]
+    };
+    let kept = "\u{FFFE}a\\\"\\\\\\n\u{FFFF}\u{FFFE}\\u0001\\u007Fé";
+    let escaped = "\\uFFFEa\\\"\\\\\\n\\uFFFF\\uFFFE\\u0001\\u007Fé";
+    for (literal, suffix) in [
+        (Literal::new_simple_literal(value), ""),
+        (
+            Literal::new_language_tagged_literal(value, "en").unwrap(),
+            "@en",
+        ),
+        (
+            Literal::new_typed_literal(value, iri("http://ex/t")),
+            "^^<http://ex/t>",
+        ),
+    ] {
+        let dataset = object(literal);
+        assert_eq!(
+            canonicalize(&dataset).unwrap(),
+            format!("<http://ex/s> <http://ex/p> \"{kept}\"{suffix} .\n")
+        );
+        assert_eq!(
+            canonicalize_quads_appendix_a_with::<sha2::Sha256>(&dataset, None).unwrap(),
+            format!("<http://ex/s> <http://ex/p> \"{escaped}\"{suffix} .\n")
+        );
+    }
 }

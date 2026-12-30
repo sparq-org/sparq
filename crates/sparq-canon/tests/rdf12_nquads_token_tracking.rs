@@ -80,10 +80,10 @@ use std::path::Path;
 const PINNED_OXRDF: &str = "0.3.3";
 /// The oxttl line the profile re-parses its own canonical lines with.
 const PINNED_OXTTL: &str = "0.2.3";
-/// The oxrdf line the rdf-canon bridge speaks (dep alias `oxrdf02`).
-const PINNED_OXRDF_BRIDGE: &str = "0.2.4";
-/// The oxttl line the rdf-canon bridge speaks (dep alias `oxttl01`).
-const PINNED_OXTTL_BRIDGE: &str = "0.1.8";
+/// The oxrdf line of upstream rdf-canon, which only `examples/canon_compare.rs` uses.
+const PINNED_OXRDF_UPSTREAM: &str = "0.2.4";
+/// The oxttl line that goes with it.
+const PINNED_OXTTL_UPSTREAM: &str = "0.1.8";
 
 fn iri(s: &str) -> NamedNode {
     NamedNode::new(s).unwrap()
@@ -203,20 +203,20 @@ fn sparq_canon_dep_versions(package: &str) -> Vec<String> {
 #[test]
 fn serializer_versions_pinned() {
     // The COMPLETE set of oxrdf/oxttl versions sparq-canon resolves — the
-    // serializer line the profile prints with plus the rdf-canon bridge line —
+    // serializer line this crate prints with plus the test-only upstream line —
     // with no prefix filtering, so a move to any other major/minor (e.g.
     // oxrdf 0.4) fails here even while another workspace crate still resolves
     // the previously-pinned line.
     assert_eq!(
         sparq_canon_dep_versions("oxrdf"),
-        vec![PINNED_OXRDF_BRIDGE.to_string(), PINNED_OXRDF.to_string()],
+        vec![PINNED_OXRDF_UPSTREAM.to_string(), PINNED_OXRDF.to_string()],
         "oxrdf versions resolved by sparq-canon changed: re-verify the \
          canonical-token edge cases in this file against upstream + W3C \
          rdf12-n-quads, then update the pin (sq-g6b6; see module docs)"
     );
     assert_eq!(
         sparq_canon_dep_versions("oxttl"),
-        vec![PINNED_OXTTL_BRIDGE.to_string(), PINNED_OXTTL.to_string()],
+        vec![PINNED_OXTTL_UPSTREAM.to_string(), PINNED_OXTTL.to_string()],
         "oxttl versions resolved by sparq-canon changed: re-verify the \
          canonical-token edge cases in this file against upstream + W3C \
          rdf12-n-quads, then update the pin (sq-g6b6; see module docs)"

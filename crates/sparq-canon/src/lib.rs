@@ -21,13 +21,11 @@
 //! the HNDQ recursion) is the zkp-ld [`rdf-canon`] 0.15.3 crate, vendored as a
 //! private module with sparq's label-independence patches (`src/rdfc/`, see
 //! `SPARQ-PATCHES.md` there) and validated against the [W3C rdf-canon test suite]
-//! (see `tests/rdf_canon_suite.rs`). That core speaks oxrdf 0.2 while sparq
-//! speaks oxrdf 0.3, so this crate
-//! owns the single **canonical N-Quads text bridge** that every sparq consumer
-//! shares: serialize 0.3 terms with their canonical `Display` form, parse with
-//! oxttl 0.1 into 0.2 quads, canonicalize, parse the canonical N-Quads back.
-//! N-Quads is the interchange form RDFC-1.0 is defined over, so the seam is
-//! lossless by construction.
+//! (see `tests/rdf_canon_suite.rs`). It reads the caller's oxrdf quads in
+//! place. Because the unchecked constructors of oxrdf accept any text, the
+//! entry points that take quads first check every IRI, blank-node label and
+//! language tag, and refuse what N-Quads could not carry with
+//! [`CanonError::Bridge`].
 //!
 //! [`rdf-canon`]: https://crates.io/crates/rdf-canon
 //! [W3C rdf-canon test suite]: https://github.com/w3c/rdf-canon
@@ -82,9 +80,13 @@
 
 #![forbid(unsafe_code)]
 
-use oxrdf::{GraphName, Quad, Triple};
+use oxrdf::{
+    BlankNode, BlankNodeRef, GraphName, Literal, NamedNode, NamedNodeRef, NamedOrBlankNode, Quad,
+    Term, Triple,
+};
 use oxttl::{NQuadsParser, NTriplesParser};
 use sparq_core::Graph;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 mod bounded;
@@ -245,14 +247,14 @@ pub enum CanonError {
     TripleTermDepthExceeded,
     /// An RDF 1.2 directional-language literal (`"…"@lang--ltr` / `--rtl`,
     /// [`oxrdf::BaseDirection`]) reached a **standard** (`rdf-canon`-backed)
-    /// entry point. RDFC-1.0 is defined over RDF 1.1, and the standard path's
-    /// oxrdf-0.2 bridge cannot represent a base direction, so these paths fail
-    /// closed with this typed error instead of a generic [`CanonError::Bridge`].
+    /// entry point. RDFC-1.0 is defined over RDF 1.1, which has no base
+    /// direction, so these paths fail closed with this typed error.
     /// The opt-in, non-standard `rdf12-triple-terms` profile (`canonicalize_rdf12`
     /// and siblings) canonicalizes directional literals natively. GitHub #5359.
     DirectionalLiteral,
-    /// Bridge serialization/parse failure (should not happen for RDFC-1.0-model
-    /// content; surfaced rather than swallowed).
+    /// The input is not RDF that N-Quads can carry: text that does not parse,
+    /// or a quad whose IRI, blank-node label or language tag is malformed. Only
+    /// the unchecked constructors of oxrdf can build such a quad.
     Bridge(String),
     /// The RDFC-1.0 core rejected the dataset (including the HNDQ poison-graph limit).
     Canonicalization(String),
@@ -291,7 +293,7 @@ impl std::fmt::Display for CanonError {
                      data model; enable the `rdf12-triple-terms` profile to canonicalize them"
                 )
             }
-            CanonError::Bridge(e) => write!(f, "oxrdf bridge error: {e}"),
+            CanonError::Bridge(e) => write!(f, "malformed RDF: {e}"),
             CanonError::Canonicalization(e) => write!(f, "RDFC-1.0 canonicalization failed: {e}"),
         }
     }
@@ -357,17 +359,17 @@ pub fn canonicalize(dataset: &[Quad]) -> Result<String, CanonError> {
 /// Alias of [`canonicalize`] for callers that prefer the explicit `_quads`
 /// name (mirrors upstream `rdf_canon::canonicalize_quads`).
 pub fn canonicalize_quads(dataset: &[Quad]) -> Result<String, CanonError> {
-    let quads02 = bridge_to_02(dataset)?;
-    rdfc::canonicalize_quads(&quads02).map_err(|e| CanonError::Canonicalization(e.to_string()))
+    let quads = rdf11(dataset)?;
+    rdfc::canonicalize_quads(&quads).map_err(|e| CanonError::Canonicalization(e.to_string()))
 }
 
 /// Like [`canonicalize_quads`] but parameterized over the RDFC-1.0 hash
 /// function `D` (the spec default is SHA-256; e.g. `sha2::Sha384` selects the
 /// SHA-384 profile). Uses the default HNDQ call limit.
 pub fn canonicalize_quads_with<D: Digest>(dataset: &[Quad]) -> Result<String, CanonError> {
-    let quads02 = bridge_to_02(dataset)?;
+    let quads = rdf11(dataset)?;
     let opts = rdfc::CanonicalizationOptions::default();
-    rdfc::canonicalize_quads_with::<D>(&quads02, &opts)
+    rdfc::canonicalize_quads_with::<D>(&quads, &opts)
         .map_err(|e| CanonError::Canonicalization(e.to_string()))
 }
 
@@ -411,7 +413,7 @@ fn issue_with_profile<D: Digest>(
         serialization,
         ..Default::default()
     };
-    let map = rdfc::issue_quads_with::<D>(&bridge_to_02(dataset)?, &opts)
+    let map = rdfc::issue_quads_with::<D>(&rdf11(dataset)?, &opts)
         .map_err(|e| CanonError::Canonicalization(e.to_string()))?;
     Ok(map.into_iter().collect())
 }
@@ -425,15 +427,15 @@ pub fn issued_identifiers(dataset: &[Quad]) -> Result<HashMap<String, String>, C
 
 /// Alias of [`issued_identifiers`] (mirrors upstream `rdf_canon::issue_quads`).
 pub fn issue_quads(dataset: &[Quad]) -> Result<HashMap<String, String>, CanonError> {
-    let quads02 = bridge_to_02(dataset)?;
+    let quads = rdf11(dataset)?;
     let map =
-        rdfc::issue_quads(&quads02).map_err(|e| CanonError::Canonicalization(e.to_string()))?;
+        rdfc::issue_quads(&quads).map_err(|e| CanonError::Canonicalization(e.to_string()))?;
     Ok(map.into_iter().collect())
 }
 
 // ---------------------------------------------------------------------------
 // Single-graph API (a default-graph-only dataset). What the ZK per-graph
-// commitment pipeline consumes; kept here so the bridge is single-sourced.
+// commitment pipeline consumes.
 // ---------------------------------------------------------------------------
 
 /// Canonicalizes a slice of triples (one graph's content, treated as the
@@ -444,8 +446,9 @@ pub fn canonicalize_triples(triples: &[Triple]) -> Result<CanonicalGraph, CanonE
             return Err(CanonError::TripleTerm);
         }
     }
-    let quads02 = bridge_triples_to_02(triples)?;
-    let canonical = rdfc::canonicalize_quads(&quads02)
+    let quads = default_graph(triples);
+    let quads = rdf11(&quads)?;
+    let canonical = rdfc::canonicalize_quads(&quads)
         .map_err(|e| CanonError::Canonicalization(e.to_string()))?;
     parse_canonical(&canonical)
 }
@@ -465,9 +468,10 @@ pub fn issue_triples(triples: &[Triple]) -> Result<HashMap<String, String>, Cano
             return Err(CanonError::TripleTerm);
         }
     }
-    let quads02 = bridge_triples_to_02(triples)?;
+    let quads = default_graph(triples);
+    let quads = rdf11(&quads)?;
     let map =
-        rdfc::issue_quads(&quads02).map_err(|e| CanonError::Canonicalization(e.to_string()))?;
+        rdfc::issue_quads(&quads).map_err(|e| CanonError::Canonicalization(e.to_string()))?;
     Ok(map.into_iter().collect())
 }
 
@@ -484,92 +488,70 @@ pub fn graph_triples(g: &Graph) -> Result<Vec<Triple>, CanonError> {
 }
 
 // ---------------------------------------------------------------------------
-// Bridge internals (the single oxrdf 0.3 -> text -> oxrdf 0.2 seam).
+// What the RDFC-1.0 core takes: RDF 1.1 quads whose parts are all well-formed.
 // ---------------------------------------------------------------------------
 
-/// Serialize oxrdf-0.3 quads to canonical N-Quads text and parse into oxrdf-0.2
-/// quads for the RDFC-1.0 core. `GraphName::Display` renders the default graph as the
-/// literal word `DEFAULT`, so the default graph is emitted explicitly as a
-/// 3-term line.
-fn bridge_to_02(dataset: &[Quad]) -> Result<Vec<oxrdf02::Quad>, CanonError> {
-    reject_unbridgeable(dataset.iter().map(|q| &q.object))?;
-    let doc = serialize_quads(dataset)?;
-    parse_02(&doc)
-}
-
-#[cfg(not(feature = "bridge-lowcopy"))]
-fn serialize_quads(dataset: &[Quad]) -> Result<String, CanonError> {
-    serialize_quads_default(dataset)
-}
-
-#[cfg(any(not(feature = "bridge-lowcopy"), test))]
-fn serialize_quads_default(dataset: &[Quad]) -> Result<String, CanonError> {
-    let mut doc = String::new();
-    for q in dataset {
-        if matches!(q.object, oxrdf::Term::Triple(_)) {
-            return Err(CanonError::TripleTerm);
+/// Checks that a dataset is RDF 1.1 and could be written as N-Quads, and gives it with
+/// language tags in lower case. The unchecked constructors of `oxrdf` accept any text, and a
+/// malformed name could make two different datasets have the same canonical form.
+fn rdf11(dataset: &[Quad]) -> Result<Cow<'_, [Quad]>, CanonError> {
+    reject_rdf12(dataset.iter().map(|q| &q.object))?;
+    let mut lower_case = true;
+    for quad in dataset {
+        match &quad.subject {
+            NamedOrBlankNode::NamedNode(n) => check_iri(n)?,
+            NamedOrBlankNode::BlankNode(b) => check_label(b)?,
         }
-        match &q.graph_name {
-            GraphName::DefaultGraph => {
-                doc.push_str(&format!("{} {} {} .\n", q.subject, q.predicate, q.object));
-            }
-            g => {
-                doc.push_str(&format!(
-                    "{} {} {} {} .\n",
-                    q.subject, q.predicate, q.object, g
-                ));
-            }
+        check_iri(&quad.predicate)?;
+        match &quad.object {
+            Term::NamedNode(n) => check_iri(n)?,
+            Term::BlankNode(b) => check_label(b)?,
+            Term::Literal(literal) => match literal.language() {
+                Some(tag) => {
+                    Literal::new_language_tagged_literal("", tag).map_err(malformed)?;
+                    lower_case &= !tag.contains(|c: char| c.is_ascii_uppercase());
+                }
+                None => check_iri(&literal.datatype().into_owned())?,
+            },
+            Term::Triple(_) => return Err(CanonError::TripleTerm),
+        }
+        match &quad.graph_name {
+            GraphName::NamedNode(n) => check_iri(n)?,
+            GraphName::BlankNode(b) => check_label(b)?,
+            GraphName::DefaultGraph => {}
         }
     }
-    Ok(doc)
-}
-
-/// sq-occip: serialize directly into one reusable buffer. `String`'s
-/// `fmt::Write` implementation is infallible, so the expectation cannot fire.
-#[cfg(feature = "bridge-lowcopy")]
-fn serialize_quads(dataset: &[Quad]) -> Result<String, CanonError> {
-    use std::fmt::Write as _;
-
-    let mut doc = String::new();
-    for q in dataset {
-        if matches!(q.object, oxrdf::Term::Triple(_)) {
-            return Err(CanonError::TripleTerm);
-        }
-        match &q.graph_name {
-            GraphName::DefaultGraph => {
-                writeln!(doc, "{} {} {} .", q.subject, q.predicate, q.object)
-                    .expect("writing to a String cannot fail");
-            }
-            g => {
-                writeln!(doc, "{} {} {} {} .", q.subject, q.predicate, q.object, g)
-                    .expect("writing to a String cannot fail");
+    if lower_case {
+        return Ok(Cow::Borrowed(dataset));
+    }
+    let mut dataset = dataset.to_vec();
+    for quad in &mut dataset {
+        if let Term::Literal(literal) = &quad.object {
+            if let Some(tag) = literal.language() {
+                quad.object = Literal::new_language_tagged_literal(literal.value(), tag)
+                    .map_err(malformed)?
+                    .into();
             }
         }
     }
-    Ok(doc)
+    Ok(Cow::Owned(dataset))
 }
 
-fn bridge_triples_to_02(triples: &[Triple]) -> Result<Vec<oxrdf02::Quad>, CanonError> {
-    reject_unbridgeable(triples.iter().map(|t| &t.object))?;
-    let mut doc = String::new();
-    #[cfg(feature = "bridge-lowcopy")]
-    use std::fmt::Write as _;
-    for t in triples {
-        #[cfg(not(feature = "bridge-lowcopy"))]
-        doc.push_str(&format!("{} {} {} .\n", t.subject, t.predicate, t.object));
-        #[cfg(feature = "bridge-lowcopy")]
-        writeln!(doc, "{} {} {} .", t.subject, t.predicate, t.object)
-            .expect("writing to a String cannot fail");
-    }
-    parse_02(&doc)
+fn check_iri(iri: &NamedNode) -> Result<(), CanonError> {
+    NamedNodeRef::new(iri.as_str()).map(|_| ()).map_err(malformed)
 }
 
-fn parse_02(doc: &str) -> Result<Vec<oxrdf02::Quad>, CanonError> {
-    let mut quads02 = Vec::new();
-    for item in oxttl01::NQuadsParser::new().for_reader(doc.as_bytes()) {
-        quads02.push(item.map_err(|e| CanonError::Bridge(e.to_string()))?);
-    }
-    Ok(quads02)
+fn check_label(node: &BlankNode) -> Result<(), CanonError> {
+    BlankNodeRef::new(node.as_str()).map(|_| ()).map_err(malformed)
+}
+
+fn malformed(error: impl std::fmt::Display) -> CanonError {
+    CanonError::Bridge(error.to_string())
+}
+
+/// The triples as quads of the default graph.
+fn default_graph(triples: &[Triple]) -> Vec<Quad> {
+    triples.iter().map(|t| t.clone().in_graph(GraphName::DefaultGraph)).collect()
 }
 
 fn terms_to_triple(s: oxrdf::Term, p: oxrdf::Term, o: oxrdf::Term) -> Result<Triple, CanonError> {
@@ -610,13 +592,12 @@ fn parse_canonical(canonical: &str) -> Result<CanonicalGraph, CanonError> {
     Ok(CanonicalGraph { lines, triples })
 }
 
-/// Fails closed on object terms the RDF-1.1 oxrdf-0.2 bridge cannot carry,
-/// before serialization: triple terms ([`CanonError::TripleTerm`], which takes
+/// Fails closed on object terms outside RDF 1.1: triple terms ([`CanonError::TripleTerm`], which takes
 /// precedence) and directional-language literals
 /// ([`CanonError::DirectionalLiteral`]). Literals only occur in object
 /// position, and triple terms are rejected outright, so the top-level objects
 /// are the only places a base direction can appear. GitHub #5359.
-fn reject_unbridgeable<'a>(
+fn reject_rdf12<'a>(
     objects: impl Iterator<Item = &'a oxrdf::Term>,
 ) -> Result<(), CanonError> {
     let mut directional = false;
@@ -644,36 +625,6 @@ mod tests {
 
     fn iri(s: &str) -> NamedNode {
         NamedNode::new(s).unwrap()
-    }
-
-    /// sq-occip: witnesses that the opt-in writer preserves every
-    /// interchange byte and therefore the canonical result, including blank
-    /// nodes, escaped literals, default graphs, and named graphs.
-    #[cfg(feature = "bridge-lowcopy")]
-    #[test]
-    fn lowcopy_bridge_is_byte_identical_to_default() {
-        let datasets = [
-            parse_nquads_03("<http://ex/s> <http://ex/p> \"plain\" .\n").unwrap(),
-            parse_nquads_03(
-                "_:a <http://ex/p> _:b .\n_:b <http://ex/q> \"line\\nquote\\\"\"@en .\n",
-            )
-            .unwrap(),
-            parse_nquads_03(
-                "_:a <http://ex/p> <http://ex/o> <http://ex/g> .\n\
-                 <http://ex/s> <http://ex/p> _:a <http://ex/g> .\n",
-            )
-            .unwrap(),
-        ];
-
-        for dataset in datasets {
-            let default_doc = serialize_quads_default(&dataset).unwrap();
-            let lowcopy_doc = serialize_quads(&dataset).unwrap();
-            assert_eq!(lowcopy_doc.as_bytes(), default_doc.as_bytes());
-
-            let default_quads = parse_02(&default_doc).unwrap();
-            let default_canonical = rdfc::canonicalize_quads(&default_quads).unwrap();
-            assert_eq!(canonicalize(&dataset).unwrap(), default_canonical);
-        }
     }
 
     // sq-qcnn.14 — direct unit tests per public fn, asserting exact values.
@@ -1060,7 +1011,7 @@ mod tests {
         );
     }
 
-    /// Dataset-level API: a named-graph quad round-trips through the bridge and
+    /// Dataset-level API: a named-graph quad keeps its graph name and
     /// the canonical form carries the graph name.
     #[test]
     fn dataset_named_graph() {
@@ -1123,7 +1074,7 @@ mod tests {
         assert_ne!(ca, canonicalize_nquads(c).unwrap());
     }
 
-    /// Named graphs round-trip through the text bridge (the graph term is carried).
+    /// Named graphs keep their graph term.
     #[test]
     fn canonicalize_nquads_named_graph() {
         let doc = "_:b0 <http://ex/p> \"v\" <http://ex/g> .\n";

@@ -1,4 +1,4 @@
-use oxrdf02::BlankNodeIdParseError;
+use oxrdf::BlankNodeIdParseError;
 use thiserror::Error;
 
 #[derive(Error, Debug, Clone)]

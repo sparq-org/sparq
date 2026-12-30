@@ -8,9 +8,8 @@
 //!
 //! As of sq-0qip the RDFC-1.0 implementation is single-sourced in the opt-in
 //! [`sparq_canon`] crate (the public canonicalization surface). This module is
-//! a thin re-export so the ZK pipeline's call sites are unchanged; the bridge
-//! (oxrdf 0.3 ↔ oxrdf 0.2 over canonical N-Quads text) and the W3C
-//! rdf-canon-test-suite validation live there.
+//! a thin re-export so the ZK pipeline's call sites are unchanged; the W3C
+//! rdf-canon-test-suite validation lives there.
 //!
 //! RDFC-1.0 has pathological-input blow-ups (plan §8): the HNDQ-call-limit
 //! guard is kept at `sparq_canon`'s default, and limit hits surface as
