@@ -1,0 +1,14 @@
+{
+ "pr": 8022,
+ "sha": "caf2a47b76c2f987d3f40d93f446004b1534efb5",
+ "title": "test(bench): wait for the whole log in the BEIR gather test",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
+ "joined": "2026-12-30T03:14:01.428932+00:00",
+ "hold_from": "2026-12-30T03:14:01.428932+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
