@@ -1,8 +1,10 @@
-//! Send the requests that [`Select::requests`] plans and join the answers as they arrive.
+//! Send the requests that [`Select::requests`](crate::select::Select::requests) plans and join
+//! the answers as they arrive.
 //!
 //! Each request group is one leaf of a left-deep join, in the order that
-//! [`plan_bgp`] chooses. Where the planner picks a bind join, the solutions found so far go
-//! to the sources as `VALUES` blocks. All other joins run in a [`StreamingJoin`].
+//! [`plan_bgp`](sparq_fedplan::plan_bgp) chooses. Where the planner picks a bind join, the
+//! solutions found so far go to the sources as `VALUES` blocks. All other joins run in a
+//! [`StreamingJoin`].
 
 use crate::operators::{bgp_vars, fetch_leaf_relation, natural_join, rel_row_project};
 use crate::planner::pattern_vars;
