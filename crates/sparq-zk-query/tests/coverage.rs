@@ -1558,16 +1558,22 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
             let altered = render(&plan, changed);
             if let Some(body) = query.strip_prefix("CONSTRUCT {}") {
                 // The host correctly rejects a nonempty result before rendering it.
-                // A one-slot template with an absent variable has the identical ABI
-                // and witness. Rebind the extra row and run the ORIGINAL circuit.
+                // A one-slot template with an absent variable has the same public inputs.
+                // Only its projection has a table of its own. Take the public answer
+                // with the extra row from there and run the ORIGINAL circuit.
                 assert!(matches!(altered, Err(sparq_zk_query::Error::Capacity(_))));
                 let query = format!("CONSTRUCT {{ ?absent ?absent ?absent }}{body}");
                 let slot = lower(&query, bounds(fixture).unwrap()).unwrap();
                 let mut substitute =
                     sparq_zk_query::interp::evaluate(&slot, &data, &FixtureEncoder).unwrap();
-                assert_eq!(render(&slot, &substitute).unwrap(), input);
+                let private = input.find("\ncredentials = ").unwrap();
+                let honest = render(&slot, &substitute).unwrap();
+                assert_eq!(honest.find("\ncredentials = "), Some(private));
+                assert_eq!(honest[..private], input[..private]);
                 substitute.result = changed.result.clone();
-                return render(&slot, &substitute).unwrap();
+                let answer = render(&slot, &substitute).unwrap();
+                let end = answer.find("\ncredentials = ").unwrap();
+                return answer[..end].to_owned() + &input[private..];
             }
             altered.unwrap()
         });
