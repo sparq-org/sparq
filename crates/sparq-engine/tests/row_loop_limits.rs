@@ -194,7 +194,9 @@ fn rows_of_many_graphs_count_together() {
         QueryBudget { max_bytes: Some(20_000), ..QueryBudget::unlimited() },
     ];
     let enough = QueryBudget { max_rows: Some(5_000), ..QueryBudget::unlimited() };
-    for filter in ["?o = \"1\"", "STRSTARTS(STR(?g), \"\") && ?o = \"1\"", "STRSTARTS(STR(?g), \"http://e/\") && ?o = \"1\""] {
+    // It reads the graph too, so no graph can test it alone.
+    const ONE: &str = "CONCAT(STR(?g), ?o) = \"http://e/g01\"";
+    for filter in [ONE, &format!("STRSTARTS(STR(?g), \"\") && {ONE}"), &format!("STRSTARTS(STR(?g), \"http://e/\") && {ONE}")] {
         let query = format!("SELECT * {{ GRAPH ?g {{ ?s <http://e/p> ?o }} FILTER({filter}) }}");
         for budget in &small {
             let error = query_with_budget(&graph, &query, budget).expect_err(filter);
