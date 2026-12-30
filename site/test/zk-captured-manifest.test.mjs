@@ -68,3 +68,13 @@ test("the consumer's age-gate selection resolves a sub-proof (fixture is verifia
   assert.ok(sp, "selection must resolve a sub-proof the in-tab verifier can run");
   assert.equal(sp.member, AGE_GATE_MEMBER, "the shipped fixture's verifiable member is the age-gate");
 });
+
+test("the captured proof is about the encoding that the page ships for its age", () => {
+  const ages = JSON.parse(
+    readFileSync(join(here, "..", "src", "data", "zk-age-operand-enc.generated.json"), "utf8"),
+  );
+  const script = readFileSync(join(here, "..", "scripts", "capture-zk-manifest.mjs"), "utf8");
+  const age = script.match(/^const CAPTURED_AGE = (\d+);$/m)?.[1];
+  // The circuit's public inputs in order: challenge, operand_enc, op, bound, expected.
+  assert.equal(loadFixture().subProofs[0].publicInputs[1], ages[age]);
+});
