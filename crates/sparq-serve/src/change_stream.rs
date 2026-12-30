@@ -279,6 +279,8 @@ pub struct ChangeLog {
     active_first_seq: u64,
     /// Current size of the active segment in bytes (avoids an fstat per append).
     active_bytes: u64,
+    /// A failed append may have left bytes after `active_bytes`.
+    torn: bool,
     /// The seq the NEXT recorded commit will get. `0` for a fresh, empty log.
     next_seq: u64,
     /// The earliest seq still retained on disk — `0` until retention drops a segment, then
@@ -301,6 +303,7 @@ impl ChangeLog {
     /// *recovered* rather than rejected: a trailing record whose framed length runs past the
     /// end of the file is treated as never-committed and the segment is truncated back to the
     /// last complete record, so the log resumes from the last durably-acknowledged commit.
+    /// In the same way a newest segment without a complete header is started again.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, BackupError> {
         Self::open_with_config(dir, ChangeLogConfig::default())
     }
@@ -340,6 +343,10 @@ impl ChangeLog {
 
         // No segment yet (fresh log): start a first segment keyed at seq 0.
         let (active, active_first_seq, active_bytes) = match active_path {
+            Some(path) if active_valid_bytes == 0 => {
+                let (f, bytes) = create_segment(&path)?;
+                (f, active_first_seq, bytes)
+            }
             Some(path) => {
                 // Truncate any torn tail back to the last valid record, then open for append.
                 let mut f = OpenOptions::new().read(true).write(true).open(&path)?;
@@ -360,6 +367,7 @@ impl ChangeLog {
             active,
             active_first_seq,
             active_bytes,
+            torn: false,
             next_seq,
             first_seq,
             last_generation,
@@ -649,6 +657,8 @@ impl ChangeLog {
         let frame_header = format!("record {} {:016x}\n", body_bytes.len(), digest);
         let frame_len = frame_header.len() as u64 + body_bytes.len() as u64 + 1;
 
+        self.discard_torn_append()?;
+
         // Roll to a new segment if the active one is at/over target AND already holds at least
         // one record (a single oversize record still lands in its own segment, never split).
         let holds_record = self.next_seq > self.active_first_seq;
@@ -656,14 +666,37 @@ impl ChangeLog {
             self.roll_segment()?;
         }
 
-        self.active.write_all(frame_header.as_bytes())?;
-        self.active.write_all(body_bytes)?;
+        self.torn = true;
+        if let Err(e) = self.write_frame(frame_header.as_bytes(), body_bytes) {
+            // At once, so that no reader sees a record that is about to be replaced. If
+            // this fails as well, the next append does it.
+            let _ = self.discard_torn_append();
+            return Err(e.into());
+        }
+        self.torn = false;
+        self.active_bytes += frame_len;
+        Ok(())
+    }
+
+    fn write_frame(&mut self, frame_header: &[u8], body: &[u8]) -> io::Result<()> {
+        self.active.write_all(frame_header)?;
+        self.active.write_all(body)?;
         self.active.write_all(b"\n")?;
         self.active.flush()?;
         if self.config.fsync {
             self.active.sync_data()?;
         }
-        self.active_bytes += frame_len;
+        Ok(())
+    }
+
+    /// Cuts the active segment back to its last complete record after a failed append.
+    /// Records after the rest of a failed one would be lost to every reader.
+    fn discard_torn_append(&mut self) -> io::Result<()> {
+        if self.torn {
+            self.active.set_len(self.active_bytes)?;
+            self.active.seek_end()?;
+            self.torn = false;
+        }
         Ok(())
     }
 
@@ -840,7 +873,8 @@ pub(crate) fn read_from(dir: &Path, from_seq: u64) -> Result<Vec<ChangeRecord>, 
 /// Fail-closed on a mid-stream corruption (bad magic/version, bad digest, or a seq that is
 /// not exactly `expected`); a torn TAIL (a frame header whose declared body length runs past
 /// EOF, or a missing body terminator) stops reading cleanly and is reported via `valid_bytes`
-/// so the caller can truncate it away on open.
+/// so the caller can truncate it away on open. A file with less than the header line holds no
+/// record and has 0 valid bytes: the process died while it created the segment.
 fn recover_segment(
     path: &Path,
     expected_first_seq: u64,
@@ -849,8 +883,11 @@ fn recover_segment(
     let mut reader = BufReader::new(file);
 
     // --- Magic + version line ---
-    let header = read_line_opt(&mut reader)?
-        .ok_or_else(|| BackupError::Format(format!("empty change-stream segment {:?}", path)))?;
+    let mut header = String::new();
+    io::BufRead::read_line(&mut reader, &mut header)?;
+    if is_unfinished_header(header.as_bytes()) {
+        return Ok((0, Vec::new()));
+    }
     let mut parts = header.splitn(2, ' ');
     let magic = parts.next().unwrap_or("");
     if magic != SEGMENT_MAGIC {
@@ -871,7 +908,7 @@ fn recover_segment(
     }
 
     // The byte offset just past the header line == the start of the first record frame.
-    let mut valid_bytes = header.len() as u64 + 1; // +1 for the '\n'
+    let mut valid_bytes = header.len() as u64;
     let mut records = Vec::new();
     let mut expected_seq = expected_first_seq;
 
@@ -1113,15 +1150,35 @@ fn segment_path(dir: &Path, first_seq: u64) -> PathBuf {
     ))
 }
 
+/// The first line of every segment file.
+fn segment_header() -> String {
+    format!("{SEGMENT_MAGIC} {SEGMENT_FORMAT_VERSION}\n")
+}
+
+/// Whether `start` is what an interrupted [`create_segment`] leaves: less than the header.
+fn is_unfinished_header(start: &[u8]) -> bool {
+    let header = segment_header();
+    start.len() < header.len() && header.as_bytes().starts_with(start)
+}
+
 /// Creates a new (empty) segment file, writing its magic+version header, and returns the
-/// open-for-append file plus its current byte length.
+/// open-for-append file plus its current byte length. An existing file is an error, unless
+/// an interrupted attempt left it.
 fn create_segment(path: &Path) -> Result<(File, u64), BackupError> {
     let mut f = OpenOptions::new()
         .read(true)
         .write(true)
-        .create_new(true)
+        .create(true)
+        .truncate(false)
         .open(path)?;
-    let header = format!("{} {}\n", SEGMENT_MAGIC, SEGMENT_FORMAT_VERSION);
+    let header = segment_header();
+    let mut found = Vec::new();
+    io::Read::by_ref(&mut f).take(header.len() as u64).read_to_end(&mut found)?;
+    if !is_unfinished_header(&found) {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+    }
+    f.set_len(0)?;
+    f.seek_end()?;
     f.write_all(header.as_bytes())?;
     f.flush()?;
     f.sync_data()?;
@@ -2511,6 +2568,126 @@ mod tests {
         let reopened = ChangeLog::open(&tmp).expect("reopen");
         assert_eq!(reopened.next_seq(), 4);
         assert_eq!(reopened.last_generation(), Some(1));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A commit that could not be written leaves part of its record in the file, or all of
+    /// it. The next append replaces those bytes, so the stream stays readable.
+    #[test]
+    fn append_after_a_failed_append_replaces_its_bytes() {
+        for left_over in ["", "record 9", "record 9 00\nseq 1\n", "whole record"] {
+            let tmp = scratch("failed-append");
+            let _ = fs::remove_dir_all(&tmp);
+            let ring: GenerationRing<Graph> = GenerationRing::new(graph_with(""));
+            let mut generations = vec![ring.current()];
+            for i in 1..=4 {
+                let nq = format!("<http://ex/s{i}> <http://ex/p> <http://ex/o> .\n");
+                generations.push(ring.publish(graph_with(&nq), []));
+            }
+            let mut log = ChangeLog::open(&tmp).expect("open");
+            log.record_commit(&generations[0], &generations[1]).expect("record");
+            let path = segment_path(&tmp, 0);
+
+            // A handle that cannot write stands for a full disk.
+            let writable = std::mem::replace(&mut log.active, File::open(&path).expect("open"));
+            err_of(log.record_commit(&generations[1], &generations[2]));
+            log.active = writable;
+            let mut bytes = left_over.as_bytes().to_vec();
+            if left_over == "whole record" {
+                bytes = fs::read(&path).expect("read");
+                let end_of_header = bytes.iter().position(|&b| b == b'\n').expect("a header") + 1;
+                bytes.drain(..end_of_header);
+            }
+            log.active.write_all(&bytes).expect("write");
+
+            err_of(log.record_commit(&generations[2], &generations[3]));
+            assert_eq!(log.rebase_to(3).expect("rebase").seq, 1);
+            log.record_commit(&generations[3], &generations[4]).expect("record");
+            let seen = |records: Vec<ChangeRecord>| {
+                records.iter().map(|r| (r.seq, r.generation, r.rebase)).collect::<Vec<_>>()
+            };
+            let expected = [(0, 1, false), (1, 3, true), (2, 4, false)];
+            assert_eq!(seen(log.poll(0).expect("poll")), expected, "{left_over:?}");
+            drop(log);
+            let log = ChangeLog::open(&tmp).expect("reopen");
+            assert_eq!((log.next_seq(), log.last_generation()), (3, Some(4)));
+            assert_eq!(seen(log.poll(0).expect("poll")), expected, "{left_over:?}");
+            let _ = fs::remove_dir_all(&tmp);
+        }
+    }
+
+    /// A crash while a segment is created leaves a file with none or a part of its header.
+    /// It holds no record, so the log opens, stays readable and goes on in that file.
+    #[test]
+    fn open_completes_a_segment_that_was_never_started() {
+        let header = format!("{SEGMENT_MAGIC} {SEGMENT_FORMAT_VERSION}\n");
+        for first_seq in [0, 1] {
+            for written in 0..header.len() {
+                let tmp = scratch("cut-header");
+                let _ = fs::remove_dir_all(&tmp);
+                let ring: GenerationRing<Graph> = GenerationRing::new(graph_with(""));
+                let g0 = ring.current();
+                let g1 = ring.publish(graph_with("<http://ex/a> <http://ex/p> <http://ex/b> .\n"), []);
+                let g2 = ring.publish(graph_with(""), []);
+                let mut generations = vec![(g0, g1.clone()), (g1, g2)];
+                fs::create_dir_all(&tmp).expect("create");
+                if first_seq == 1 {
+                    let (from, to) = generations.remove(0);
+                    let mut log = ChangeLog::open(&tmp).expect("open");
+                    log.record_commit(&from, &to).expect("record");
+                }
+                fs::write(segment_path(&tmp, first_seq), &header[..written]).expect("write");
+                assert_eq!(read_from(&tmp, 0).expect("poll").len() as u64, first_seq);
+
+                let mut log = ChangeLog::open(&tmp).expect("open");
+                assert_eq!(log.next_seq(), first_seq);
+                for (from, to) in &generations {
+                    log.record_commit(from, to).expect("record");
+                }
+                drop(log);
+                let log = ChangeLog::open(&tmp).expect("reopen");
+                assert_eq!((log.next_seq(), log.last_generation()), (2, Some(2)));
+                assert_eq!(log.poll(0).expect("poll").len(), 2);
+                let _ = fs::remove_dir_all(&tmp);
+            }
+        }
+    }
+
+    /// Only the newest segment can be unfinished. Records that are missing before another
+    /// segment are an error.
+    #[test]
+    fn an_unfinished_segment_before_another_one_is_corrupt() {
+        let tmp = scratch("cut-middle");
+        let ring = one_record_segments(&tmp, 3);
+        fs::write(segment_path(&tmp, 1), "").expect("write");
+        assert!(matches!(err_of(read_from(&tmp, 0)), BackupError::Corrupt(_)));
+        assert!(matches!(err_of(ChangeLog::open(&tmp)), BackupError::Corrupt(_)));
+        drop(ring);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Creating a segment takes over what an interrupted attempt left, and no other file.
+    #[test]
+    fn create_segment_does_not_replace_other_files() {
+        let tmp = scratch("create");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create");
+        let path = segment_path(&tmp, 0);
+        let header = format!("{SEGMENT_MAGIC} {SEGMENT_FORMAT_VERSION}\n");
+        for content in ["other", &header, &format!("{header}record")] {
+            fs::write(&path, content).expect("write");
+            err_of(create_segment(&path));
+            assert_eq!(fs::read_to_string(&path).expect("read"), content);
+        }
+        // A roll that failed half-way is repeated by the next append.
+        let (mut log, ring, last) = {
+            fs::remove_file(&path).expect("remove");
+            one_record_segments(&tmp, 1)
+        };
+        fs::write(segment_path(&tmp, 1), &header[..5]).expect("write");
+        let next = ring.publish(graph_with(""), []);
+        log.record_commit(&last, &next).expect("record");
+        assert_eq!(log.poll(0).expect("poll").len(), 2);
         let _ = fs::remove_dir_all(&tmp);
     }
 }
