@@ -1,0 +1,14 @@
+{
+ "pr": 8007,
+ "sha": "c767e111da5c7b565311e9c17fd3b559d7ce146f",
+ "title": "fix(geo): read a GML surface as the union of all its patches",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
+ "joined": "2026-12-30T01:50:56.693713+00:00",
+ "hold_from": "2026-12-30T01:50:56.693713+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
