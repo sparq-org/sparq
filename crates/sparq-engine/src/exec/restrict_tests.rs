@@ -247,7 +247,7 @@ fn some_modes_keep_the_ordinary_plan() {
     let captured = oxrdf::NamedNode::new_unchecked("http://ex/n1");
     local
         .correlation
-        .insert(Variable::new_unchecked("z"), captured.into());
+        .insert(Variable::new_unchecked("z"), Term::from(captured).into());
     assert!(operand(&g, &mut local, &p, &known).unwrap().is_none());
     ALWAYS.set(false);
 }
