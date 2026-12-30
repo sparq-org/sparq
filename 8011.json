@@ -1,0 +1,14 @@
+{
+ "pr": 8011,
+ "sha": "dd027cc6ea7626a02bd3afd54fdcc8e020e68c0a",
+ "title": "ci: check only the fix while the merge queue is on hold",
+ "message": "A drain read every waiting pull request even though none could merge. It now\nchecks only the fix and the entry of the caller. Time on hold no longer counts\nagainst an entry, and resume keeps the order.\n",
+ "thread": "cmsg_013ZakhZjfHXV6BnBpD3Dh8pW5T4rmUuSsJYgZSsyor8Tm",
+ "joined": "2026-12-30T02:00:10.350858+00:00",
+ "hold_from": "2026-12-30T02:00:10.350858+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
