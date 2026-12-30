@@ -1,6 +1,7 @@
 // [GPT-5.6] sq-3k4rp — mutation witness for present and absent bundle accounting.
 
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -35,7 +36,9 @@ try {
         sha256: "d05270b97c3ebfff4627da61d16ef5a480fab6f967cefebcac14b079aa01be10",
       },
     );
-    assert.ok(envelope.bundles.some((row) => row.status === "missing"));
+    for (const row of envelope.bundles) {
+      assert.equal(row.status, existsSync(path.join(REPO, row.artifact)) ? "present" : "missing", row.crate);
+    }
   } finally {
     if (original === null) await rm(artifact, { force: true });
     else await writeFile(artifact, original);
