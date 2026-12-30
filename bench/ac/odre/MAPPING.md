@@ -57,7 +57,9 @@ own pinned constants — the same ones the by-construction oracle assumes.
 | purpose | `Request::for_purpose(GRANTED_PURPOSE)` | left operand declared unsupported → out-of-scope |
 | count | `Request::with(odrl:count, 1)` | left operand declared unsupported → out-of-scope |
 | device/client | `Request::with(odrl:systemDevice, client)` | left operand declared unsupported → out-of-scope |
+| recipient | the requesting party | left operand declared unsupported → out-of-scope |
 | membership | `with_party_memberships(edges)` | applied by the harness in `projected` binding |
+| containment | `with_asset_memberships(edges)` for a subtree intent | not modelled (see §5, target binding) |
 
 **Membership evidence.** `sparq-policy` matches a `odrl:PartyCollection` assignee only
 against membership the request supplies — it never infers it. The harness therefore
@@ -91,7 +93,7 @@ Recorded per case in the report's `harness_interventions`, never left implicit.
 
 ## 5. What is NOT comparable, and why
 
-- **`odrl:purpose`, `odrl:count`, `odrl:systemDevice`** — declared unsupported by ODRE's
+- **`odrl:purpose`, `odrl:count`, `odrl:systemDevice`, `odrl:recipient`** — declared unsupported by ODRE's
   own capability table (`odre-capabilities.json`). Cases using them are reported
   out-of-scope-for-ODRE. That is a scope statement about the comparison, not a defect
   finding about ODRE.
@@ -110,9 +112,8 @@ Recorded per case in the report's `harness_interventions`, never left implicit.
     window as one constraint, but it reads `datetime.now()` directly and cannot be
     pinned, so the comparison would stop being deterministic. It is also an ODRE-specific
     vocabulary, not ODRL 2.2.
-- **Target binding** — not performed, because the acbench ODRL compiler attaches
-  `odrl:target` at the policy node rather than per rule, and each case's policy is
-  already scoped to the requested resource by construction.
+- **Target binding** — not performed, because every rule of a case's policy already
+  targets the requested resource or a container of it by construction.
 - **Timing** — out of scope for this lane entirely (design record §2.5: agreement first,
   timing second). No wall-clock number is produced.
 

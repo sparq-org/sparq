@@ -16,9 +16,20 @@ The native client executes those plans.
   inputs are exhausted. The load-bearing invariant — the streamed multiset is **multiset-equal**
   to the Phase-3 materialised result for **any** source-arrival interleaving (and both equal
   local eval) — is driven on the real engine path under injected per-leaf delays + a forced spill
-  in `tests/streaming_result_equals_phase3.rs`. The *pushed-down* bind-join (VALUES/`maxMpR`)
-  remains deferred; a bind-classified join runs as the same streaming symmetric hash join
-  (identical result multiset).
+  in `tests/streaming_result_equals_phase3.rs`. A bind-classified join runs here as the
+  same streaming symmetric hash join (identical result multiset).
+- **Pushed-down execution of a whole SELECT** (`execute`): `Select::stream` sends the
+  requests that `Select::requests` plans, so an exclusive group is one query with its
+  filters. Where `plan_bgp` picks a bind join and every source of the pattern takes `VALUES`,
+  the solutions found so far go to the sources in blocks of `bind_block_size` keys, several
+  requests at a time. `Select::residual` returns the filters that no request applied. The
+  caller applies them, and then ORDER BY, the projection and LIMIT. Joined groups
+  (`{ … } { … }`) count as one pattern as long as each FILTER reads variables of its own
+  group. Every answer gets its own blank node names, and a join on a blank node of two
+  answers is an error. The example `federate` combines this with discovery, pattern probes
+  and `sparq-engine` for the rest of the query, and prints the answer as JSON.
+  `tests/federate.rs` compares it with the engine over the merged data on random queries
+  and random partitions.
 - **Multi-source UNION-per-leaf fan-out** (`sq-7yf0`) — `materialize_multi_source` /
   `stream_multi_source` lift the single-source `InterpError::MultiSource` guard: a leaf the
   planner retained >1 source for is answered as the **bag-union** of every retained source's
@@ -120,6 +131,6 @@ The native client executes those plans.
 With Phase 7 the **8-phase streaming federation client is feature-complete** (Phases 0–7 all
 landed; epic **sq-dnko** closed). Multi-source UNION-per-leaf fan-out has since landed under
 epic sq-3183 (`sq-7yf0`, above; the ADAPTIVE loop's union-arm counterpart is `sq-xw8zz`,
-above). Still ahead as future beads under epic sq-3183: the pushed-down streaming bind-join,
-and the ANAPSID "adaptive operator" refinement (estimate a leaf's cardinality from a prefix
+above). Still ahead as future beads under epic sq-3183: the brTPF bind-join in the
+streaming operators, and the ANAPSID "adaptive operator" refinement (estimate a leaf's cardinality from a prefix
 of its rows while still streaming it). See `crates/sparq-fedclient/README.md`.

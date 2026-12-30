@@ -251,6 +251,10 @@ the wrong one is a soundness bug (the `sq-xc4y` static/dynamic split):
   installs an unconditional grant valid for *that* request only. Never use it to populate
   a long-lived view.
 
+All install access to `target` only, which the rule has to name by exactly that IRI. The
+snapshot path also installs an `auth:deny*` that the rule derives, on any resource, and refuses a
+rule that derives any other `auth:` property; the materialise-time paths install no denies.
+
 Feed `effective_rules` from the closure to `admit_trust_credential_static` or to the snapshot
 path as the `rules` argument. Derive them once per change of the rules or certifications: a
 derived rule's freshness bound shrinks with the clock, and rules that differ are admitted beside

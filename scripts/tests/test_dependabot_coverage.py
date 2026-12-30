@@ -231,6 +231,56 @@ class TestDependabotCoverage(unittest.TestCase):
         for action in sorted(actions):
             self.assertTrue(any(PurePosixPath(action).match(d) for d in covered), action)
 
+    # --- groups and limits ---------------------------------------------------------
+    def entry(self, ecosystem: str, directory: str = "/") -> str:
+        """The text of one entry without its comments."""
+        text = "\n".join(line for line in self.text.splitlines() if not line.lstrip().startswith("#"))
+        found = [part for part in text.split("\n  - package-ecosystem: ")[1:]
+                 if part.startswith(ecosystem + "\n") and directory in
+                 parse_update_entries("  - package-ecosystem: " + part)[0]["directories"]]
+        self.assertEqual(len(found), 1, (ecosystem, directory))
+        return found[0]
+
+    def groups(self, ecosystem: str, directory: str = "/") -> list[tuple[str, str]]:
+        block = re.search(r"\n    groups:\n((?:      .*\n)+)", self.entry(ecosystem, directory))
+        self.assertIsNotNone(block, ecosystem)
+        return re.findall(r"(?m)^      ([\w-]+):\n((?:        .*\n)+)", block[1])
+
+    def test_the_actions_come_in_two_groups_with_breaking_versions(self):
+        # Which actions the first one has is compared in test_dependabot_hold.py.
+        (_, first), (_, second) = self.groups("github-actions")
+        self.assertRegex(second, r'patterns:\n\s+- "\*"\n')
+        for group in (first, second):
+            self.assertNotRegex(group, "update-types|exclude-patterns|dependency-type")
+
+    def test_a_new_version_waits_a_week(self):
+        # Most releases that turn out to be malicious are withdrawn within days, and nobody
+        # looks at what merges by itself. Security updates do not wait.
+        for part in self.text.split("\n  - package-ecosystem: ")[1:]:
+            with self.subTest(part.split("\n")[0]):
+                self.assertIn("\n    cooldown:\n      default-days: 7\n", part)
+
+    def test_the_npm_development_group_comes_first_and_has_breaking_versions(self):
+        # A dependency goes to the first group that matches it.
+        (_, first), (_, second) = self.groups("npm")
+        self.assertIn("dependency-type: development", first)
+        self.assertNotRegex(first, "update-types|patterns")
+        self.assertRegex(second, r"update-types:\n\s+- minor\n\s+- patch\n")
+
+    def test_security_updates_stay_out_of_every_group(self):
+        for where in (("cargo",), ("github-actions",), ("npm",), ("pip", "/crates/sparq-py")):
+            for name, group in self.groups(*where):
+                self.assertIn("applies-to: version-updates\n", group, name)
+                self.assertRegex(name, r"^[A-Za-z](.*[A-Za-z])?$")
+
+    def test_cargo_is_limited_and_leaves_the_replaced_curve_crate_alone(self):
+        cargo = self.entry("cargo")
+        self.assertIn("\n    open-pull-requests-limit: 5\n", cargo)
+        # `versions` would stop security updates too.
+        self.assertIn('- dependency-name: "bls12_381"\n        update-types:\n'
+                      "          - version-update:semver-major\n"
+                      "          - version-update:semver-minor\n", cargo)
+
     # --- npm ---------------------------------------------------------------------
     def test_every_tracked_npm_lock_is_covered_or_excluded(self):
         # Both pathspecs are needed: git's `**/` requires a directory prefix, so it
