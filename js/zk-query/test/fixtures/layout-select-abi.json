@@ -1235,95 +1235,6 @@
           }
         },
         "visibility": "private"
-      },
-      {
-        "name": "t1",
-        "type": {
-          "kind": "struct",
-          "path": "core::table::Table",
-          "fields": [
-            {
-              "name": "rows",
-              "type": {
-                "kind": "array",
-                "length": 4,
-                "type": {
-                  "kind": "array",
-                  "length": 2,
-                  "type": {
-                    "kind": "struct",
-                    "path": "core::table::TermCell",
-                    "fields": [
-                      {
-                        "name": "bound",
-                        "type": {
-                          "kind": "boolean"
-                        }
-                      },
-                      {
-                        "name": "kind",
-                        "type": {
-                          "kind": "integer",
-                          "sign": "unsigned",
-                          "width": 8
-                        }
-                      },
-                      {
-                        "name": "enc",
-                        "type": {
-                          "kind": "field"
-                        }
-                      },
-                      {
-                        "name": "key_class",
-                        "type": {
-                          "kind": "integer",
-                          "sign": "unsigned",
-                          "width": 8
-                        }
-                      },
-                      {
-                        "name": "key",
-                        "type": {
-                          "kind": "field"
-                        }
-                      },
-                      {
-                        "name": "dt",
-                        "type": {
-                          "kind": "field"
-                        }
-                      },
-                      {
-                        "name": "lang",
-                        "type": {
-                          "kind": "field"
-                        }
-                      },
-                      {
-                        "name": "scope",
-                        "type": {
-                          "kind": "integer",
-                          "sign": "unsigned",
-                          "width": 32
-                        }
-                      }
-                    ]
-                  }
-                }
-              }
-            },
-            {
-              "name": "len",
-              "type": {
-                "kind": "integer",
-                "sign": "unsigned",
-                "width": 32
-              }
-            }
-          ]
-        },
-        "visibility": "private"
       }
     ],
     "return_type": null,
@@ -1347,10 +1258,6 @@
       "595537537255736568": {
         "error_kind": "string",
         "string": "credential proof padding"
-      },
-      "738138546909151295": {
-        "error_kind": "string",
-        "string": "scan source index"
       },
       "745233435529752958": {
         "error_kind": "string",
@@ -1424,10 +1331,6 @@
         "error_kind": "string",
         "string": "revealed credential method"
       },
-      "5421095327929394772": {
-        "error_kind": "string",
-        "string": "attempt to bit-shift with overflow"
-      },
       "5518442806234925027": {
         "error_kind": "string",
         "string": "credential padding count"
@@ -1439,10 +1342,6 @@
       "6430945733921947325": {
         "error_kind": "string",
         "string": "issuer identity kind"
-      },
-      "6793902366074650148": {
-        "error_kind": "string",
-        "string": "chunk split width"
       },
       "6954557700313815613": {
         "error_kind": "string",
@@ -1496,6 +1395,10 @@
         "error_kind": "string",
         "string": "credential verifiedIssuer assertion"
       },
+      "9395804461053827540": {
+        "error_kind": "string",
+        "string": "operator capacity"
+      },
       "9459240211206046829": {
         "error_kind": "string",
         "string": "canonical permutation"
@@ -1511,6 +1414,10 @@
       "10196830150746269029": {
         "error_kind": "string",
         "string": "verified issuer is an IRI"
+      },
+      "10395894484354675919": {
+        "error_kind": "string",
+        "string": "scan position"
       },
       "10535434732981984699": {
         "error_kind": "string",
@@ -1667,6 +1574,10 @@
       "17167839776400960283": {
         "error_kind": "string",
         "string": "row request capacity"
+      },
+      "17180980764733112785": {
+        "error_kind": "string",
+        "string": "parts of a field"
       },
       "17295857793337647986": {
         "error_kind": "string",

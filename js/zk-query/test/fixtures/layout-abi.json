@@ -1103,95 +1103,6 @@
           ]
         },
         "visibility": "private"
-      },
-      {
-        "name": "t1",
-        "type": {
-          "kind": "struct",
-          "path": "core::table::Table",
-          "fields": [
-            {
-              "name": "rows",
-              "type": {
-                "kind": "array",
-                "length": 2,
-                "type": {
-                  "kind": "array",
-                  "length": 1,
-                  "type": {
-                    "kind": "struct",
-                    "path": "core::table::TermCell",
-                    "fields": [
-                      {
-                        "name": "bound",
-                        "type": {
-                          "kind": "boolean"
-                        }
-                      },
-                      {
-                        "name": "kind",
-                        "type": {
-                          "kind": "integer",
-                          "sign": "unsigned",
-                          "width": 8
-                        }
-                      },
-                      {
-                        "name": "enc",
-                        "type": {
-                          "kind": "field"
-                        }
-                      },
-                      {
-                        "name": "key_class",
-                        "type": {
-                          "kind": "integer",
-                          "sign": "unsigned",
-                          "width": 8
-                        }
-                      },
-                      {
-                        "name": "key",
-                        "type": {
-                          "kind": "field"
-                        }
-                      },
-                      {
-                        "name": "dt",
-                        "type": {
-                          "kind": "field"
-                        }
-                      },
-                      {
-                        "name": "lang",
-                        "type": {
-                          "kind": "field"
-                        }
-                      },
-                      {
-                        "name": "scope",
-                        "type": {
-                          "kind": "integer",
-                          "sign": "unsigned",
-                          "width": 32
-                        }
-                      }
-                    ]
-                  }
-                }
-              }
-            },
-            {
-              "name": "len",
-              "type": {
-                "kind": "integer",
-                "sign": "unsigned",
-                "width": 32
-              }
-            }
-          ]
-        },
-        "visibility": "private"
       }
     ],
     "return_type": null,
@@ -1284,10 +1195,6 @@
         "error_kind": "string",
         "string": "revealed credential method"
       },
-      "5421095327929394772": {
-        "error_kind": "string",
-        "string": "attempt to bit-shift with overflow"
-      },
       "5518442806234925027": {
         "error_kind": "string",
         "string": "credential padding count"
@@ -1299,10 +1206,6 @@
       "6430945733921947325": {
         "error_kind": "string",
         "string": "issuer identity kind"
-      },
-      "6793902366074650148": {
-        "error_kind": "string",
-        "string": "chunk split width"
       },
       "6954557700313815613": {
         "error_kind": "string",
@@ -1363,10 +1266,6 @@
       "9230457233189587827": {
         "error_kind": "string",
         "string": "credential verifiedIssuer assertion"
-      },
-      "9459240211206046829": {
-        "error_kind": "string",
-        "string": "canonical permutation"
       },
       "9560167555061956828": {
         "error_kind": "string",
@@ -1492,10 +1391,6 @@
         "error_kind": "string",
         "string": "unbound padding"
       },
-      "16270386280290530395": {
-        "error_kind": "string",
-        "string": "canonical payload"
-      },
       "16431471497789672479": {
         "error_kind": "string",
         "string": "Index out of bounds"
@@ -1519,6 +1414,10 @@
       "16971163814709147110": {
         "error_kind": "string",
         "string": "public key not in prime-order subgroup (torsion / low-order key rejected)"
+      },
+      "17180980764733112785": {
+        "error_kind": "string",
+        "string": "parts of a field"
       },
       "17367058671652236164": {
         "error_kind": "string",
