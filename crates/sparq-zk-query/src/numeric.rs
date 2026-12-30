@@ -5,7 +5,7 @@ use crate::{
     plan::{Compare, Expr, Slot, TermOp as Op},
     value::{
         boolean, compare as direct, distinct_from_numbers, effective_boolean, logical, relation,
-        Source,
+        Images, Source,
     },
     Error,
 };
@@ -384,14 +384,18 @@ fn ordered(a: Operand<'_>, b: Operand<'_>) -> Option<Option<std::cmp::Ordering>>
     }
     // Scale alignment can overflow even though both promoted numbers
     // are exact. Their decimal spellings still determine a strict order.
-    if pair.is_some() || a.beyond.is_some() || b.beyond.is_some() {
-        let lexical = |v: Operand<'_>| match v.beyond {
-            Some(text) => Some(text.to_owned()),
-            None => exact(v).map(Dec::lexical),
-        };
-        return sparq_substrate::numeric::cmp_plain_decimal(&lexical(a)?, &lexical(b)?).map(Some);
+    let lexical = |v: Operand<'_>| match v.beyond {
+        Some(text) => Some(text.to_owned()),
+        None => exact(v).map(Dec::lexical),
+    };
+    if let Some((x, y)) = lexical(a).zip(lexical(b)) {
+        return sparq_substrate::numeric::cmp_plain_decimal(&x, &y).map(Some);
     }
-    Some(a.number?.num().cmp_relational(b.number?.num()))
+    let images = |v: Operand<'_>| match v.beyond {
+        Some(text) => Images::of_text(text),
+        None => Some(Images::of(v.number?.num())),
+    };
+    Some(images(a)?.compare(images(b)?))
 }
 
 pub(crate) fn predicate<'a>(
@@ -663,6 +667,59 @@ mod tests {
             Op::CastDouble,
         ] {
             assert!(matches!(cast(op, &text), Err(Error::Capacity(_))));
+        }
+    }
+
+    // A computed operand compares as its term does, also with a literal that
+    // the tower does not hold.
+    #[test]
+    fn a_wide_literal_compares_with_a_computed_number_as_with_its_term() {
+        fn source(term: &Term) -> Source<'_> {
+            Source {
+                term: Some(term),
+                blank: None,
+            }
+        }
+        let literal = |text: &str, ty| Term::from(Literal::new_typed_literal(text, ty));
+        let wide = ["", "-"].map(|sign| format!("{sign}1{}", "0".repeat(39)));
+        let zero = literal("0", xsd::INTEGER);
+        // It is above the range of a float and in that of a double.
+        let huge = format!("4{}", "0".repeat(38));
+        for (wide, near) in [(&wide[0], "1E39"), (&wide[1], "-1E39"), (&huge, "INF")] {
+            let wide = literal(wide, xsd::INTEGER);
+            for (text, ty) in [
+                ("2.0E0", xsd::DOUBLE),
+                (near, xsd::DOUBLE),
+                ("NaN", xsd::DOUBLE),
+                ("INF", xsd::FLOAT),
+                ("-INF", xsd::FLOAT),
+                ("0.0E0", xsd::FLOAT),
+                ("1.5", xsd::DECIMAL),
+            ] {
+                let term = literal(text, ty);
+                let computed =
+                    Operand::constant(&term).apply(Operand::constant(&zero), ArithOp::Add);
+                let sum = result(computed.number.unwrap());
+                for op in [
+                    Compare::Equal,
+                    Compare::Less,
+                    Compare::LessOrEqual,
+                    Compare::Greater,
+                    Compare::GreaterOrEqual,
+                ] {
+                    let constant = Operand::constant(&wide);
+                    assert_eq!(
+                        compare(op, constant, computed).unwrap(),
+                        direct(op, source(&wide), source(&sum)).unwrap(),
+                        "{wide} {op:?} {sum}"
+                    );
+                    assert_eq!(
+                        compare(op, computed, constant).unwrap(),
+                        direct(op, source(&sum), source(&wide)).unwrap(),
+                        "{sum} {op:?} {wide}"
+                    );
+                }
+            }
         }
     }
 }
