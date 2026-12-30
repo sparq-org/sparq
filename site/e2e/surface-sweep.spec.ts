@@ -21,7 +21,7 @@
 // DETERMINISM.  Uses the shared `test` from ./support which auto-wires the hermetic-network
 // fixture (blocks external fetches; fixture-routes the one external call this site makes)
 // and the determinism fixture (frozen clock, seeded random, animations-off). gotoAppReady
-// waits for the coi-serviceworker reload to settle and the app shell to hydrate.
+// waits for the app shell to hydrate (and for the prover page's one reload to settle).
 //
 // CONSOLE ERROR POLICY.  Every route must produce zero console.error / pageerror. The one
 // allowlisted pattern is the benign "Failed to load resource: 404" that arises when the

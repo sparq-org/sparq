@@ -36,6 +36,7 @@ import {
 import { toast } from "sonner";
 import { onTablistKeyDown, rovingTabIndex } from "@sparq/client";
 
+import { Link } from "@/components/link";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -45,7 +46,6 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
-import { withBasePath } from "@/lib/base-path";
 import { SparqlEditor } from "@/components/sparql-editor";
 import {
   loadSparq,
@@ -888,12 +888,12 @@ function HonestyNote() {
               inside a muted card paragraph where its --primary teal is only ~1.03:1 against the
               surrounding muted text, so axe's link-in-text-block (serious) requires a non-colour
               distinguisher. */}
-          <a
+          <Link
             className="text-primary underline underline-offset-4"
-            href={withBasePath("/showcase/zk-car-hire")}
+            href="/showcase/zk-car-hire"
           >
             ZK car-hire demo
-          </a>{" "}
+          </Link>{" "}
           for a real (research-grade) zero-knowledge proof over credential data.
         </p>
       </CardContent>

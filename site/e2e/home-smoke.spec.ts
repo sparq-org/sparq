@@ -17,7 +17,6 @@
 // It is a CORRECTNESS smoke test, not a benchmark: it asserts the DOM + console, never a
 // wall-clock threshold (timings on a work-box / CI runner are non-canonical).
 import { test, expect, type Page, type ConsoleMessage } from "@playwright/test";
-import { waitForCoiReload } from "./support";
 
 // Empty relative route → resolves to the baseURL's `/sparq/` basePath (the home page).
 const ROUTE = "";
@@ -51,17 +50,12 @@ function trackConsoleErrors(page: Page): string[] {
   return errors;
 }
 
-// The site ships the coi-serviceworker shim which reloads the tab ONCE on a fresh visit. That
-// one-time reload tears down a pending render, so wait until it is over before asserting.
-//
 // We deliberately do NOT wait for `networkidle` here (unlike the lighter site-nav specs): the
 // home route eagerly mounts the in-tab REPL, whose wasm pre-warm fetch RETRIES when the bundle is
 // absent, so the network never goes idle and a `networkidle` wait would hang
-// to the test timeout. That deterministic signal plus the explicit element waits in
-// the test body are sufficient — and `.catch` keeps it working if the SW never registers.
+// to the test timeout. The explicit element waits in the test body are sufficient.
 async function gotoSettled(page: Page, route: string): Promise<void> {
   await page.goto(route, { waitUntil: "domcontentloaded" });
-  await waitForCoiReload(page);
 }
 
 test("the home route renders the hero headline and the primary nav with no console errors", async ({
