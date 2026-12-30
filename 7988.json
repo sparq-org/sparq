@@ -1,0 +1,14 @@
+{
+ "pr": 7988,
+ "sha": "7f65398df901b5ac30ae7cc701d1e77cec6cefdf",
+ "title": "fix(reason): use an OWL list only when it is whole",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG71WpuZrJZ52kpFLFf7DRoX",
+ "joined": "2026-12-30T01:04:27.544373+00:00",
+ "hold_from": "2026-12-30T01:04:27.544373+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
