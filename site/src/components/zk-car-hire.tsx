@@ -265,10 +265,10 @@ export function ZkCarHire() {
       {/* ── The flow: private credentials → query → proof → verdict ── */}
       <FlowStrip />
 
-      <div className="grid gap-6 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {/* Private inputs */}
         <Card>
-          <CardHeader className="flex-row items-center justify-between gap-2 space-y-0">
+          <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 space-y-0">
             <CardTitle className="flex items-center gap-2 text-base">
               <FileLock2 className="size-4 text-primary" />
               Your credentials (private)
@@ -292,7 +292,7 @@ export function ZkCarHire() {
 
         {/* The query + the prove control */}
         <Card>
-          <CardHeader className="flex-row items-center justify-between gap-2 space-y-0">
+          <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 space-y-0">
             <CardTitle className="flex items-center gap-2 text-base">
               <ShieldCheck className="size-4 text-primary" />
               The desk’s eligibility query (public)
@@ -530,7 +530,7 @@ function CompositionPanel({
       : "Idle — run the composition to check eligibility";
   return (
     <Card data-zk-composition>
-      <CardHeader className="flex-row items-center justify-between gap-2 space-y-0">
+      <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 space-y-0">
         <CardTitle className="flex items-center gap-2 text-base">
           <Cpu className="size-4 text-primary" />
           The composed presentation — per-circuit progress
@@ -645,7 +645,7 @@ function VerifyVerdictPanel({ phase }: { phase: VerifyPhase }) {
   const r = phase.result;
   return (
     <Card data-verify-result data-verify-ok={r.verified ? "true" : "false"}>
-      <CardHeader className="flex-row items-center justify-between gap-2 space-y-0">
+      <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 space-y-0">
         <CardTitle className="flex items-center gap-2 text-base">
           {r.verified ? (
             <CircleCheck className="size-5 text-[var(--success)]" />
@@ -668,7 +668,7 @@ function VerifyVerdictPanel({ phase }: { phase: VerifyPhase }) {
           tampered byte would make it reject. It proves the same age-gate relation
           (<em>{r.relation}</em>). This demo path is not designed to keep the compared age confidential.
         </p>
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Stat label="Verified in your tab" value={r.verified ? "yes" : "no"} />
           <Stat
             label="Proof size"
@@ -732,7 +732,7 @@ function FlowStrip() {
     { icon: CircleCheck, label: "Desk sees “Eligible”", note: "+ the proof, nothing else" },
   ];
   return (
-    <ol className="grid gap-3 rounded-xl bg-muted/30 p-4 ring-1 ring-foreground/10 sm:grid-cols-7 sm:items-center">
+    <ol className="grid grid-cols-1 gap-3 rounded-xl bg-muted/30 p-4 ring-1 ring-foreground/10 sm:grid-cols-7 sm:items-center">
       {steps.map((s, i) => (
         <React.Fragment key={s.label}>
           <li className="flex items-center gap-3 sm:col-span-1 sm:flex-col sm:gap-1.5 sm:text-center">
@@ -784,7 +784,7 @@ function VerdictPanel({ phase, age }: { phase: Phase; age: number }) {
     // [OPUS-4.8] sq-5q63 — `data-proof-verified` lets the smoke test await the first
     // completed proof and assert it verified, without scraping copy.
     <Card data-proof-result data-proof-verified={r.verified ? "true" : "false"}>
-      <CardHeader className="flex-row items-center justify-between gap-2 space-y-0">
+      <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 space-y-0">
         <CardTitle className="flex items-center gap-2 text-base">
           {r.verified ? (
             <CircleCheck className="size-5 text-[var(--success)]" />
@@ -815,7 +815,7 @@ function VerdictPanel({ phase, age }: { phase: Phase; age: number }) {
           </p>
         </div>
 
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Stat label="Proof verified in your tab" value={r.verified ? "yes" : "no"} />
           {/* [OPUS-4.8] proofByteLength is BYTES (= fields × 32). Surface KB honestly
               and derive the field count, instead of mislabelling raw bytes as "fields". */}
@@ -983,7 +983,7 @@ function WhatThisProvesPanel() {
                   <StatusBadge status={f.status} />
                 </div>
                 <p className="mt-1.5 text-sm">{f.proves}</p>
-                <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
                     <Eye className="mt-0.5 size-3.5 shrink-0 text-[var(--success)]" />
                     <span>

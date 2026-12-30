@@ -42,7 +42,7 @@ $ grep -nE 'generator_(generic|container)_slsa3' .github/workflows/release.yml .
 `slsa-framework/slsa-github-generator*` covering all three `version-update:semver-*` types.
 
 - **Why ignore at all.** Dependabot's `github-actions` ecosystem tracks reusable-workflow `uses:`
-  references, so without the entry this pin is a candidate for the weekly `actions-minor-patch`
+  references, so without the entry this pin is a candidate for the weekly `actions`
   grouped PR — a batched, unreviewed bump of the trust anchor, exactly what the call-site comments
   warn against. The entry is deliberately **fail-safe**: if Dependabot turns out never to have
   proposed a bump here, the entry is inert and costs nothing; if it does, the entry is the only

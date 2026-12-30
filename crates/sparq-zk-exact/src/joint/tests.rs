@@ -314,7 +314,13 @@ fn unsupported_requests_are_refused_before_any_contribution() {
         issuer.schema = sparq_merkle_suite::columns::NUMERIC_SCHEMA;
     }
     fitting.checks.conditions = vec![crate::Condition::TotalRange];
-    for other in [bound, listed, named, linked, fitting] {
+    let mut few = req(
+        "ASK { { SELECT DISTINCT ?d { ?s <https://schema.org/birthDate> ?d } } FILTER(BOUND(?d)) }",
+        4,
+    );
+    few.issuers.clone_from(&r.issuers);
+    few.checks.conditions = vec![crate::Condition::FewRows];
+    for other in [bound, listed, named, linked, fitting, few] {
         let (r, key) = approve_request(other);
         assert_eq!(
             key.joint(&r, &r.domain).err(),
