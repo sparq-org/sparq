@@ -9,7 +9,7 @@
  "reruns": 2,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed .github/workflows/docs-quality.yml since the green run, so ci-fast and docs-quality were started again.",
+ "note": "NOT MERGED #8041: main is broken, waiting for main is not broken: version 0.2.0 needs one more fix in the site first, wait for it",
  "side_check_ok": "",
  "state": "waiting",
  "requested": [
