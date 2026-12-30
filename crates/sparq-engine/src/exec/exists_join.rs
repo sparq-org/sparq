@@ -783,7 +783,7 @@ pub(super) fn pair(
         return Ok(None);
     }
     let layout = Bindings::unsorted(vars, Vec::new());
-    let cost = budget::rows_for_expressions(conditions.iter().copied());
+    let cost = budget::rows_for_expressions(conditions.iter().map(|e| &**e));
     let conditions: Vec<CompiledExpr> = conditions
         .iter()
         .map(|e| compile_expr(e, &layout, local))
