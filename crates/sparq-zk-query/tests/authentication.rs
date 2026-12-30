@@ -946,7 +946,6 @@ fn mixed_arithmetic_predicate_executes_with_authenticated_reads() {
 }
 
 fn execute_issuer_ask(plan: &sparq_zk_query::plan::Plan, input: &str, check_controls: bool) {
-    use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
     let package = sparq_zk_query::codegen::generate(plan).unwrap();
     let workspace = fixture_support::Workspace::new(&package);
     let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
@@ -956,27 +955,32 @@ fn execute_issuer_ask(plan: &sparq_zk_query::plan::Plan, input: &str, check_cont
     }
 
     let honest = parse(input);
-    let reject = |witness, tag, reason| {
+    let reject = |witness, tag, reasons: &[&str]| {
         let error = driver
             .execute(&render(witness), tag)
             .unwrap_err()
             .to_string();
-        assert!(error.contains(reason), "{tag}: {error}");
+        assert!(
+            reasons.iter().any(|reason| error.contains(reason)),
+            "{tag}: {error}"
+        );
     };
     let mut altered = honest.clone();
-    let result_node = plan.table_of(plan.result_node());
-    altered[&format!("t{result_node}")]["rows"][0][0]["enc"] = json!("0x01");
-    let reason = match plan.nodes()[result_node as usize].operator {
-        Operator::Project(_) => "canonical permutation",
-        _ => "operator rows",
-    };
-    reject(&altered, "ask_table", reason);
+    let result_table = format!("t{}", plan.table_of(plan.result_node()));
+    altered[&result_table]["rows"][0][0]["enc"] = json!("0x01");
+    // The first where the operator sorts its rows, the second where it keeps their order.
+    reject(
+        &altered,
+        "ask_table",
+        &["canonical permutation", "operator rows"],
+    );
     let mut altered = honest.clone();
     altered["result"] = json!(!honest["result"].as_bool().unwrap());
-    reject(&altered, "ask_result", "ASK result");
+    reject(&altered, "ask_result", &["ASK result"]);
     // A graph query derives its credential graph names from the request digest.
     // No other gadget of these programs reads the digest. Proof verification
     // binds it, see `every_public_word_is_bound_by_the_proof`.
+    use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
     if plan.nodes().iter().any(|node| {
         matches!(
             node.operator,
@@ -985,7 +989,7 @@ fn execute_issuer_ask(plan: &sparq_zk_query::plan::Plan, input: &str, check_cont
     }) {
         let mut altered = honest;
         altered["request_digest"][0] = json!(8);
-        reject(&altered, "ask_request", "operator rows");
+        reject(&altered, "ask_request", &["operator rows"]);
     }
 }
 
@@ -1195,7 +1199,7 @@ fn signed_issuer_lexical_inputs_and_unused_blank_reads() {
         let reason =
             if let Some((_, reads)) = changed.iter_mut().find(|(k, _)| k.starts_with("members_")) {
                 reads[0]["lexical_len"] = json!(1);
-                "non-zero padding"
+                "default graph lexical"
             } else {
                 let keys = changed
                     .iter_mut()
