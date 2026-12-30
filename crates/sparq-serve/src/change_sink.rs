@@ -1647,6 +1647,54 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    /// The whole message, with several changes in one commit.
+    #[test]
+    fn a_message_has_exactly_this_form() {
+        let change = |op, quad: &str| crate::change_stream::Change { op, quad: quad.to_string() };
+        let mut record = ChangeRecord {
+            seq: 4,
+            generation: 9,
+            timestamp_unix_nanos: u128::MAX,
+            changes: vec![
+                change(ChangeOp::Insert, "<a:a> <a:p> \"x\" ."),
+                change(ChangeOp::Insert, "<a:b> <a:p> <a:o> <a:g> ."),
+                change(ChangeOp::Delete, "<a:c> <a:p> <a:o> ."),
+            ],
+            rebase: false,
+        };
+        let config = SinkConfig::new("sparq.changes").with_partition_key("key");
+        let message = encode_message(&record, &config);
+        assert_eq!((message.subject.as_str(), message.key.as_str()), ("sparq.changes", "key"));
+        let headers: Vec<_> = message.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        let expected = [
+            ("content-type", "application/json"),
+            ("sparq-change-seq", "4"),
+            ("sparq-change-generation", "9"),
+            ("sparq-change-rebase", "false"),
+        ];
+        assert_eq!(headers, expected);
+        assert_eq!(
+            payload_of(&message),
+            concat!(
+                r#"{"sequenceNumber":4,"generation":9,"#,
+                r#""commitTimestampNanos":"340282366920938463463374607431768211455","#,
+                r#""rebase":false,"records":["#,
+                r#"{"eventId":{"commitNum":4,"opNum":1},"op":"ADD","data":{"stmt":"<a:a> <a:p> \"x\" ."}},"#,
+                r#"{"eventId":{"commitNum":4,"opNum":2},"op":"ADD","data":{"stmt":"<a:b> <a:p> <a:o> <a:g> ."}},"#,
+                r#"{"eventId":{"commitNum":4,"opNum":3},"op":"REMOVE","data":{"stmt":"<a:c> <a:p> <a:o> ."}}]}"#,
+            )
+        );
+        (record.rebase, record.changes) = (true, Vec::new());
+        record.timestamp_unix_nanos = 0;
+        assert_eq!(
+            payload_of(&encode_message(&record, &config)),
+            concat!(
+                r#"{"sequenceNumber":4,"generation":9,"commitTimestampNanos":"0","rebase":true,"#,
+                r#""records":[{"eventId":{"commitNum":4,"opNum":1},"op":"REBASE"}]}"#,
+            )
+        );
+    }
+
     /// A sink has nothing to flush when it took no record, and a flush would cost a round trip.
     #[test]
     fn a_pump_without_a_new_record_does_not_flush() {
