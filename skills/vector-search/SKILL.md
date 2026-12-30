@@ -949,9 +949,10 @@ term's internal `(s, p, o)` remains opaque. `NegativeSampler::new` retains the d
 The `kge` feature (implies `structure`) is the **measurement foundation** for the epic: a **thin,
 CPU-only, deterministically-seeded shallow KGE** that *consumes* the P0 closure + type-constrained
 negatives to produce embeddings, plus the standard **filtered link-prediction** harness that measures
-them. It is the *instrument* — it makes **no accuracy claim**. Two scoring models behind the
+them. It is the *instrument* — it makes **no accuracy claim**. A model whose scores are not numbers
+ranks last; `TrainReport::epoch_loss` shows such a run. Two scoring models behind the
 `ModelKind` axis: **DistMult** (Yang 2015, symmetric) and **ComplEx** (Trouillon 2016, asymmetric).
-No new dependency (hand-rolled SGD, no ML crate).
+No new dependency (hand-rolled AdaGrad, no ML crate).
 
 ```rust,ignore
 # // cargo build -p sparq-vectors --features kge
@@ -1020,7 +1021,9 @@ intact. `examples/kge_ablation.rs` prints the paired delta + an LR sweep.
 **Filtered protocol (load-bearing).** Each ranking removes **every** known-true triple (train + valid +
 test) before scoring the held-out one — the established Bordes 2013 protocol; getting it wrong
 invalidates every number. Train/valid/test are a leakage-free partition (a triple is in exactly one
-split); the trainer sees **train only**. Only **non-schema relations** are prediction targets
+split); the trainer sees **train only**. The split comes before the closure, and only the training
+part is closed: otherwise a held-out triple leaves its inverse or the types of its ends in the
+training data. A triple that the closed training part entails is not tested. Only **non-schema relations** are prediction targets
 (`SCHEMA_PREDICATES` — `rdf:type`/`subClassOf`/domain/range are *structural context*, never targets,
 so the closure axis is not distorted by trivially-derivable entailed types). The runnable ablation is
 `examples/kge_ablation.rs` (runs BOTH models, multi-seed; a real dataset goes behind

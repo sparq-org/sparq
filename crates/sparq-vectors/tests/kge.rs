@@ -217,7 +217,7 @@ fn provenance_weight_changes_the_trained_model() {
     let (m_off, _) = train(&c.graph, &tc, off);
     let (m_on, _) = train(&c.graph, &tc, on);
     assert_eq!(m_off.dim, m_on.dim);
-    // The two models must not be identical — the provenance weight reached the SGD step.
+    // The two models must not be identical — the provenance weight reached the training step.
     let mut max_abs_diff = 0.0f32;
     for row in 0..m_off.num_entities() {
         for (a, b) in m_off.entity_vec(row).iter().zip(m_on.entity_vec(row).iter()) {

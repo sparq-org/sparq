@@ -205,6 +205,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Link prediction in `sparq-vectors`** (feature `kge`): the harness splits off the test triples
+  before it closes the graph, so a test triple no longer leaves its inverse or types in the training
+  data. The trainer uses AdaGrad; with a fixed step size most runs on a graph with a schema ended in
+  numbers that are not numbers, and the harness gave those a perfect score. Such a model now ranks
+  last. Results differ from earlier versions (#3247).
 - **sparq-reason (N3):** `log:notEqualTo` no longer holds between a universal variable of
   the document and a term that one of its values equals. A rule filtered by it could
   conclude a universal statement that also covered the excluded value. Such a filter is
