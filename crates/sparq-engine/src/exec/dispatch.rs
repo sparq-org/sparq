@@ -4408,7 +4408,7 @@ mod distinct_scan_tests {
                         want.dedup();
                         for g in [&pending, &fresh] {
                             assert_eq!(collect_var_ids_sorted(g, &pattern, c).as_ref(), Some(&want));
-                            if let Some((ids, _)) = skipscan_distinct(g, &pattern, c) {
+                            if let Some((ids, _)) = skipscan_distinct(g, &pattern, c, usize::MAX) {
                                 assert_eq!(ids, want);
                             }
                         }
@@ -4461,7 +4461,7 @@ mod distinct_scan_tests {
         type Read<'a> = (&'a str, &'a dyn Fn(&Graph) -> bool);
         let reads: [Read; 5] = [
             ("anchor", &|g| collect_var_ids_sorted(g, &[None; 3], 1).is_some()),
-            ("distinct", &|g| skipscan_distinct(g, &[None; 3], 1).is_some()),
+            ("distinct", &|g| skipscan_distinct(g, &[None; 3], 1, usize::MAX).is_some()),
             ("predicate", &|g| predicate_pairs(g, &p, ends).is_ok()),
             ("negated", &|g| negated_property_pairs(g, &other, ends).is_ok()),
             ("nodes", &|g| graph_nodes(g).is_ok()),
