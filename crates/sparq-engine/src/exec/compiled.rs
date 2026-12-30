@@ -1555,16 +1555,17 @@ pub(crate) fn compare_numeric_literals(a: &Literal, b: &Literal) -> Ordering {
 /// Unsupported functions return an error. SPARQL type errors map to
 /// `Value::Error` (EBV false, unbound on BIND).
 ///
-/// Inner body of SPARQL function evaluation, generic over the per-argument evaluator `ev`.
+/// Inner body of SPARQL function evaluation; `ev` evaluates one argument.
 /// Called both from [`eval_function`] (with `eval_expr` as evaluator) and from [`eval_compiled`]
-/// (with `eval_compiled` as evaluator). sq-7d3dj.4.
-pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
+/// (with `eval_compiled` as evaluator). sq-7d3dj.4. `ev` is a trait object because this is
+/// one of the largest functions of the engine: generic, each caller adds a copy to the build.
+pub(super) fn eval_function_inner(
     graph: &Graph,
     local: &LocalVocab,
     b: &Bindings,
     f: &spargebra::algebra::Function,
     nargs: usize,
-    ev: E,
+    ev: &dyn Fn(usize) -> Result<Value, String>,
 ) -> Result<Value, String> {
     use spargebra::algebra::Function as F;
     let simple = |s: String| Value::Term(Term::Literal(Literal::new_simple_literal(s)));
@@ -2026,7 +2027,7 @@ pub(super) fn eval_function(
     f: &spargebra::algebra::Function,
     args: &[Expression],
 ) -> Result<Value, String> {
-    eval_function_inner(graph, local, b, f, args.len(), |i| {
+    eval_function_inner(graph, local, b, f, args.len(), &|i| {
         eval_expr(graph, local, b, row, &args[i])
     })
 }
@@ -2523,7 +2524,7 @@ fn eval_compiled_inner(
             let skip_args = false;
             #[cfg(not(target_arch = "wasm32"))]
             let as_number = takes_a_number(f, row, args);
-            eval_function_inner(graph, local, b, f, args.len(), |i| {
+            eval_function_inner(graph, local, b, f, args.len(), &|i| {
                 #[cfg(not(target_arch = "wasm32"))]
                 if as_number {
                     if let Some(Some(n)) = stored_number(graph, row, &args[i]) {

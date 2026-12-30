@@ -271,18 +271,26 @@ pub(crate) fn wcoj_global_order<'a>(
     patterns: &[TriplePattern],
     prepared: &[(IdPattern, [Option<Variable>; 3])],
 ) -> Vec<Variable> {
-    let degree = |v: &Variable| prepared.iter().filter(|(_, pv)| pv.iter().flatten().any(|x| x == v)).count();
-    let min_est = |v: &Variable| {
-        prepared
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, pv))| pv.iter().flatten().any(|x| x == v))
-            .map(|(i, (ip, _))| store_for(i).estimate(ip))
-            .min()
-            .unwrap_or(usize::MAX)
+    let estimates: Vec<usize> =
+        prepared.iter().enumerate().map(|(i, (ip, _))| store_for(i).estimate(ip)).collect();
+    order_by_degree(patterns, prepared, &estimates)
+}
+
+/// [`wcoj_global_order`] with the estimate of each pattern, not generic so that
+/// its sort is compiled once.
+fn order_by_degree(
+    patterns: &[TriplePattern],
+    prepared: &[(IdPattern, [Option<Variable>; 3])],
+    estimates: &[usize],
+) -> Vec<Variable> {
+    let rank = |v: &Variable| {
+        let mentions = || {
+            prepared.iter().zip(estimates).filter(|((_, pv), _)| pv.iter().flatten().any(|x| x == v))
+        };
+        (std::cmp::Reverse(mentions().count()), mentions().map(|(_, &e)| e).min().unwrap_or(usize::MAX))
     };
     let mut order_vars = collect_vars(patterns);
-    order_vars.sort_by(|a, b| degree(b).cmp(&degree(a)).then(min_est(a).cmp(&min_est(b))));
+    order_vars.sort_by_key(rank);
     order_vars
 }
 
@@ -1066,8 +1074,15 @@ fn collect_bind_runs(runs: &[(usize, usize)], rows: &[[Id; 3]], col: usize) -> O
     })
 }
 
+/// Sort rows by one column. Every join sorts through here: a sort in place at
+/// each join would add its own copy of the sorting code to the build.
+#[inline(never)]
+pub(super) fn sort_rows(rows: &mut [Row], col: usize) {
+    rows.sort_unstable_by_key(|row| row[col]);
+}
+
 fn sort_bind_rows(rows: &mut [Row], rk: usize) {
-    rows.sort_unstable_by_key(|row| row[rk]);
+    sort_rows(rows, rk);
     #[cfg(test)]
     bind_join_run_grouping::observe_sort();
 }
