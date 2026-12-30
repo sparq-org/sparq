@@ -81,3 +81,11 @@ fn regex_functions() {
     assert_eq!(n("SELECT ?n WHERE { ?s <http://ex/name> ?n FILTER(REGEX(?n, \"[0-9]+\")) }"), 1); // Carol123
     assert_eq!(n("SELECT ?g WHERE { ?s <http://ex/name> ?n BIND(REPLACE(?n, \"[0-9]\", \"X\") AS ?g) }"), 3);
 }
+
+#[test]
+fn a_resolved_iri_keeps_no_room_for_its_base() {
+    let _base = super::set_query_base(Some(&format!("http://ex/{}", "x".repeat(10_000))));
+    let iri = super::resolve_iri("a").unwrap().into_string();
+    assert_eq!(iri, "http://ex/a");
+    assert!(iri.capacity() < 100, "{}", iri.capacity());
+}
