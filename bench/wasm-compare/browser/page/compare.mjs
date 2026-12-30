@@ -14,6 +14,7 @@
 // for compare.mjs to collect. All timings ADVISORY / NON-CANONICAL.
 
 import { runCompareWorkload } from "../compare-workload.mjs";
+import { oxigraphEngine, sparqEngine } from "../engines.mjs";
 
 const logEl = document.getElementById("log");
 const log = (msg) => {
@@ -25,28 +26,12 @@ async function makeBrowserAdapter(library) {
   if (library === "sparq") {
     const glue = await import("/js/wasm/sparq_wasm.js");
     await glue.default(); // fetch + instantiateStreaming of /js/wasm/sparq_wasm_bg.wasm
-    return {
-      library,
-      newStore: () => ({}),
-      load: (handle, text, format) => {
-        handle.store = glue.Store.load(text, format === "ntriples" ? "ntriples" : "turtle");
-      },
-      size: (handle) => handle.store.size,
-      queryCount: (handle, sparql) => JSON.parse(handle.store.query(sparql)).results.bindings.length,
-      free: (handle) => handle.store?.free?.(),
-    };
+    return sparqEngine(glue);
   }
   if (library === "oxigraph") {
     const oxigraph = await import("/nm/oxigraph/web.js");
     await oxigraph.default(); // fetches /nm/oxigraph/web_bg.wasm
-    const FORMATS = { ntriples: "application/n-triples", turtle: "text/turtle" };
-    return {
-      library,
-      newStore: () => new oxigraph.Store(),
-      load: (store, text, format) => store.load(text, { format: FORMATS[format] }),
-      size: (store) => store.size,
-      queryCount: (store, sparql) => store.query(sparql).length,
-    };
+    return oxigraphEngine(oxigraph);
   }
   throw new Error(`unsupported browser library '${library}'`);
 }
@@ -57,7 +42,14 @@ async function main() {
   const quick = params.get("quick") === "1";
   const adapter = await makeBrowserAdapter(library);
   log(`library ${library} instantiated`);
-  const { rows, skipped } = await runCompareWorkload({ adapter, quick, log });
+  // compare.mjs --corpus sets this before the page loads; the server has the file.
+  const corpus = window.__WASM_COMPARE_CORPUS__;
+  if (corpus) {
+    const response = await fetch(`/corpus/${corpus.file}`);
+    if (!response.ok) throw new Error(`corpus ${corpus.file}: HTTP ${response.status}`);
+    corpus.text = await response.text();
+  }
+  const { rows, skipped } = await runCompareWorkload({ adapter, quick, corpus, log });
   return { rows, skipped, library };
 }
 

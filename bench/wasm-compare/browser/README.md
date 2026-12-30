@@ -108,7 +108,14 @@ npm install --no-save oxigraph@0.5.9 n3@2.1.1 quadstore@15.4.1 quadstore-comunic
 node compare.mjs                       # node runtime, all libraries
 node compare.mjs --runtime chromium    # in-browser (headless Chrome)
 node compare.mjs --runtime all --quick # smoke tier
+node compare.mjs --corpus sp2b         # or watdiv
 ```
+
+`--corpus` replaces the generated data by the per-commit tier of a published
+suite (`corpora.mjs`): its `gen.sh` makes the data once and keeps it, and the
+queries and row counts are the files in `bench/sp2b/` and `bench/watdiv/`. The
+first run downloads the suite's generator and needs `g++`, for WatDiv also
+Boost.
 
 Same envelope/exit discipline as `run.mjs`, plus the bead invariant: **no
 latency row without row-count agreement** — per-library oracle checks before

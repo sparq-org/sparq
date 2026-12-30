@@ -1,14 +1,14 @@
 # sq-hmd7l.17 — browser/WASM comparison
 [[benchmark]]
 id          = "wasm-compare"
-name        = "Browser/WASM comparison (bundle bytes + in-browser latency vs @oxigraph/oxigraph)"
+name        = "Browser/WASM comparison (bundle bytes + in-browser latency vs oxigraph npm)"
 category    = "scaling"
-measures    = "WASM bundle bytes (deterministic, load-robust) vs @oxigraph/oxigraph npm WASM + N3.js+quadstore stack; in-browser query latency (quiet-box advisory); result-count oracle"
-invoke      = "TBD — implementing bead sq-hmd7l.17"
-source      = "TBD — bench/wasm-compare/; scripts/bench-adapters/wasm_compare_adapter.mjs"
-dataset     = "TBD — same synthetic corpus as sparq-bench-compare (in-process, no external download)"
-quiet_box_sensitive = true  # in-browser latency is wall-clock; bundle bytes comparison is load-robust
-pinning     = "TBD — competitor npm versions pinned at gather time; sparq WASM bundle sha256 from CI"
-records_to  = "TBD — bench/competitor-results/<engine>-wasm-<UTC>.json (git-ignored)"
-featured    = false  # registry stub; implementing bead sq-hmd7l.17
-status      = "planning"
+measures    = "WASM bundle bytes (deterministic) vs the oxigraph npm package; store load and query latency vs that package and N3.js+quadstore in Node and headless Chromium (advisory); result-count oracle"
+invoke      = "bash bench/wasm-compare/run.sh [--bundle-only] [--browser] [--quick] [--corpus sp2b|watdiv]"
+source      = "bench/wasm-compare/run.sh, bench/wasm-compare/bundle.mjs, bench/wasm-compare/browser/{compare.mjs,compare-workload.mjs,corpora.mjs,adapters.mjs}"
+dataset     = "Generated in-process (browser/workload.mjs), or with --corpus the per-commit tier of bench/sp2b or bench/watdiv, made by the suite's gen.sh and checked against its expected-rows.tsv"
+quiet_box_sensitive = true  # latency is wall-clock; the bundle bytes are not
+pinning     = "Competitor npm versions in bench/competitors.json and browser/compare-workload.mjs; every envelope records the sha256 of the sparq bundle"
+records_to  = "bench/wasm-compare/browser/results/ (git-ignored)"
+featured    = false
+status      = "ok"

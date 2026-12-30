@@ -75,12 +75,15 @@ function check(cond, msg) {
  *   newStore() → store handle
  *   load(store, text, format)   format ∈ "ntriples" | "turtle"
  *   size(store) → number        (may scan; called OUTSIDE timed sections)
- *   queryCount(store, sparql) → number of SELECT rows
+ *   queryCount(store, sparql) → number of SELECT rows, or 1/0 for ASK
  *   free?(store)
+ *
+ * With a `corpus` ({ name, format, text, queries: [{ name, sparql, rows }] }, see corpora.mjs)
+ * it loads that text and runs those queries instead, under the same row-count check.
  *
  * @returns {{ rows: object[], skipped: object[] }}
  */
-export async function runCompareWorkload({ adapter, quick = false, tier, log = () => {} }) {
+export async function runCompareWorkload({ adapter, quick = false, tier, corpus, log = () => {} }) {
   const rows = [];
   const skipped = [];
   const queryTier = tier ?? (quick ? DEFAULT_SIZES[0] : 100_000);
@@ -88,15 +91,18 @@ export async function runCompareWorkload({ adapter, quick = false, tier, log = (
   const qOpts = quick ? { warmup: 1, iters: 3 } : { warmup: 2, iters: 7 };
 
   // ---- Phase: store load (text → queryable store), fresh store per iter. ----
+  const inputs = corpus
+    ? [[corpus.format, () => ({ text: corpus.text })]]
+    : [
+        ["ntriples", () => genNTriples(roundTo(queryTier, 7))],
+        ["turtle", () => genTurtle(roundTo(queryTier, 5))],
+      ];
+  const queryFormat = inputs.at(-1)[0];
   let queryStore;
   let queryEntities = 0;
-  for (const [format, gen, mult] of [
-    ["ntriples", genNTriples, 7],
-    ["turtle", genTurtle, 5],
-  ]) {
-    const size = roundTo(queryTier, mult);
-    const { text, entities, triples } = gen(size);
-    log(`load ${format} ${triples} triples (${(text.length / 1e6).toFixed(1)} MB source)…`);
+  for (const [format, gen] of inputs) {
+    const { text, entities, triples } = gen();
+    log(`load ${corpus?.name ?? `${format} ${triples} triples`} (${(text.length / 1e6).toFixed(1)} MB source)…`);
     let store;
     const m = await measureAsync(
       async () => {
@@ -108,10 +114,13 @@ export async function runCompareWorkload({ adapter, quick = false, tier, log = (
       { warmup: 0, iters: loadIters, minSampleMs: 0 }, // loads are ms-heavy: no batching, rebuild per iter
     );
     const got = await adapter.size(store);
-    check(got === triples, `${adapter.library} ${format}@${triples}: store size=${got}`);
-    rows.push({ phase: "store_load", format, triples, entities, source_bytes: text.length, kind: "first", ms: m.first, iters: 1 });
-    rows.push({ phase: "store_load", format, triples, entities, source_bytes: text.length, kind: "warm", ms: m.warm, iters: loadIters });
-    if (format === "turtle") {
+    // A corpus states no size: compare.mjs checks that all libraries hold as many triples.
+    const input = corpus ? { corpus: corpus.name, rows: got } : { triples, entities };
+    check(corpus || got === triples, `${adapter.library} ${format}@${triples}: store size=${got}`);
+    const row = { phase: "store_load", format, ...input, source_bytes: text.length };
+    rows.push({ ...row, kind: "first", ms: m.first, iters: 1 });
+    rows.push({ ...row, kind: "warm", ms: m.warm, iters: loadIters });
+    if (format === queryFormat) {
       queryStore = store;
       queryEntities = entities;
     } else {
@@ -119,17 +128,17 @@ export async function runCompareWorkload({ adapter, quick = false, tier, log = (
     }
   }
   check(queryStore, "no query store captured");
-  log(`query phases on turtle store (n=${queryEntities})`);
+  log(`query phases on ${corpus ? corpus.name : `turtle store (n=${queryEntities})`}`);
 
   // ---- Phase: query shapes — oracle-checked BEFORE any timing row. ----
-  for (const q of QUERIES) {
-    const expected = q.expected(queryEntities);
+  const queries = corpus?.queries ?? QUERIES.map((q) => ({ ...q, rows: q.expected(queryEntities) }));
+  for (const q of queries) {
     let got = -1;
     const m = await measureAsync(async () => {
       got = await adapter.queryCount(queryStore, q.sparql);
       return got;
     }, qOpts);
-    check(got === expected, `${adapter.library} ${q.name}: rows=${got}, expected ${expected}`);
+    check(got === q.rows, `${adapter.library} ${q.name}: rows=${got}, expected ${q.rows}`);
     rows.push({ phase: "query", query: q.name, rows: got, kind: "first", ms: m.first, iters: 1 });
     rows.push({ phase: "query", query: q.name, rows: got, kind: "warm", ms: m.warm, iters: m.iters, batch: m.batch });
     log(`query ${q.name}: ${got} rows, first ${m.first.toFixed(2)}ms, warm ${m.warm.toFixed(3)}ms`);

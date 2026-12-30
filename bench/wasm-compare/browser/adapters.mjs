@@ -9,6 +9,7 @@ import path from "node:path";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { INSTALL_HINT } from "./compare-workload.mjs";
+import { oxigraphEngine, sparqEngine } from "./engines.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "..", "..", "..");
@@ -52,16 +53,8 @@ async function sparqAdapter() {
   const wasmBytes = await readFile(path.join(REPO, "js", "wasm", "sparq_wasm_bg.wasm"));
   await glue.default({ module_or_path: await WebAssembly.compile(wasmBytes) });
   return {
-    library: "sparq",
+    ...sparqEngine(glue),
     version: JSON.parse(await readFile(path.join(REPO, "js", "package.json"), "utf8")).version + " (local shipped bundle)",
-    // Store.load constructs the store: newStore is a no-op handle.
-    newStore: () => ({}),
-    load: (handle, text, format) => {
-      handle.store = glue.Store.load(text, format === "ntriples" ? "ntriples" : "turtle");
-    },
-    size: (handle) => handle.store.size,
-    queryCount: (handle, sparql) => JSON.parse(handle.store.query(sparql)).results.bindings.length,
-    free: (handle) => handle.store?.free?.(),
   };
 }
 
@@ -73,15 +66,7 @@ async function oxigraphAdapter() {
   } catch (err) {
     return missing("oxigraph", "oxigraph", err);
   }
-  const FORMATS = { ntriples: "application/n-triples", turtle: "text/turtle" };
-  return {
-    library: "oxigraph",
-    version: await pkgVersion("oxigraph"),
-    newStore: () => new oxigraph.Store(),
-    load: (store, text, format) => store.load(text, { format: FORMATS[format] }),
-    size: (store) => store.size,
-    queryCount: (store, sparql) => store.query(sparql).length,
-  };
+  return { ...oxigraphEngine(oxigraph), version: await pkgVersion("oxigraph") };
 }
 
 /** n3js-quadstore — N3.js parse + quadstore (memory-level) + quadstore-comunica SPARQL. */
@@ -119,7 +104,9 @@ async function n3QuadstoreAdapter() {
       return items.length;
     },
     queryCount: async ({ engine }, sparql) => {
-      const stream = await engine.queryBindings(sparql);
+      const answer = await engine.query(sparql);
+      if (answer.resultType === "boolean") return Number(await answer.execute());
+      const stream = await answer.execute();
       return await new Promise((resolve, reject) => {
         let count = 0;
         stream.on("data", () => count++);

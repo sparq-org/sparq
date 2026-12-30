@@ -206,6 +206,9 @@ jobs:
           # needs: tools bench/sp2b/**
           python3 scripts/tests/test_resource_paper.py
 
+          # needs: bench/wasm-compare/** bench/sp2b/** bench/watdiv/**
+          node --test bench/wasm-compare/series.test.mjs bench/wasm-compare/browser/corpora.test.mjs
+
           # needs: tools crates/*/Cargo.toml
           python3 scripts/tests/test_mutation_sweep.py
 
