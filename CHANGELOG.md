@@ -49,6 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-cli:** `dump` (feature `serialize-rdf`) takes `--frame`, `--jsonld-base` and
   `--rdf-direction`. The opt-in feature `remote-contexts` adds
   `--allow-remote-contexts HOSTS`.
+- **sparq-cli:** `tabular` (feature `tabular`) reads JSON and JSON Lines files with an RML mapping,
+  in the current and the first RML vocabulary, and joins them with CSV files (#8091).
 - **sparq-py:** `expand`, `compact`, `flatten` and `frame`, and `context`, `frame` and
   `options` for `Graph.serialize`.
 - **sparq-wasm, @sparq-org/sparq:** `SparqStore.fromStream` loads a document from the
@@ -158,6 +160,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default 4) or is truncated with reason `snapshot-pressure`. A client that keeps accepting
   bytes is not cut off by this, however slow.
 
+- **sparq-cli:** `tabular` refuses a mapping without any triples map instead of importing nothing.
+  A referencing object map without a join condition works if both sides read the same source.
+  With a mapping, `--out` writes the statements in the same order on every run.
 - **sparq-cli, sparq-server:** default builds read RDF/XML files. The streaming and external
   loaders of `sparq-core` read it too, where they took such a file for N-Triples.
 - **sparq-cli:** `--shapes` reads files named `.rdf` and `.owl` as RDF/XML.

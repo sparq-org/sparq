@@ -56,13 +56,11 @@
   test: true
 
 # sq-lsp7k.8: the `tabular` subcommand — materializing tabular→RDF import (CSV
-# direct mapping + the R2RML materializing subset over CSV logical tables). The module,
-# its inline unit tests, and tests/tabular_cli.rs (incl. the data-driven W3C-adapted R2RML
-# fixture suite under tests/fixtures/r2rml/) are all `#[cfg(feature = "tabular")]`, so the
-# default build never compiles or runs them — this leg is what keeps them lit in CI.
-# Zero new deps (first-party RFC-4180 reader; mappings parse via sparq-core's Turtle path).
-# Verified: `cargo test -p sparq-cli --features tabular -- --list` shows the 29 inline
-# tabular::tests + 9 tabular_cli tests.
+# direct mapping, the R2RML materializing subset over CSV logical tables, RML over JSON and
+# CSV files). The module, its inline unit tests, tests/tabular_cli.rs (incl. the data-driven
+# W3C-adapted R2RML fixture suite under tests/fixtures/r2rml/) and tests/tabular_rml_cli.rs are
+# all `#[cfg(feature = "tabular")]`, so the default build never compiles or runs them — this leg
+# is what keeps them lit in CI. JSON files are read with json-event-parser.
 - name: "sparq-cli (tabular)"
   crate: "sparq-cli"
   features: "tabular"
