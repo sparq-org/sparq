@@ -1,7 +1,7 @@
 {
  "pr": 8020,
  "sha": "59d54b180e8be1743b35bba7a4fc30b9c74b6660",
- "title": "bench: a program that measures whether finding confidences are calibrated",
+ "title": "test(bench): a program that measures whether finding confidences are calibrated",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
  "joined": "2026-12-30T02:54:41.554052+00:00",
@@ -9,7 +9,6 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "NOT MERGED #8020: main is broken, waiting for main is not broken: version 0.2.0 is being prepared from bacc0d9b4, wait for it",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
