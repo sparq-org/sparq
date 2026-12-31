@@ -38,7 +38,9 @@ default = ["parallel", "regex", "digest", "canonical-answers", "spatial-join"]
 canonical-answers = []
 spatial-join = []
 parallel = ["dep:rayon", "sparq-core/parallel"]
-regex = ["dep:regex", "sparq-substrate/xpath-regex"]
+regex = ["dep:regex", "xpath-regex"]
+# SHACL also needs the text translator when engine regex evaluation is disabled on wasm.
+xpath-regex = []
 digest = ["dep:md-5", "dep:sha1", "dep:sha2"]
 # NOW()/RAND()/UUID()/STRUUID() on wasm32. Native targets always have them (OS clock and
 # RNG); wasm32 has neither through std, so this feature reads the clock from js-sys `Date`

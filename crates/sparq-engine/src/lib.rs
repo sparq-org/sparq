@@ -7,6 +7,8 @@
 #[cfg(feature = "result-cache")]
 pub mod cache;
 pub mod brtpf;
+#[cfg(feature = "xpath-regex")]
+pub mod xpath_regex;
 #[cfg(feature = "canonical-answers")]
 pub mod canonical;
 // The executor still names these comparisons, on branches this build never takes.

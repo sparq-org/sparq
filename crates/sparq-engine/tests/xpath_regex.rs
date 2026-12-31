@@ -1,6 +1,6 @@
 //! `REGEX` and `REPLACE` take the regular expressions of XPath, not those of the regex crate.
 //! Most cases come from the W3C test suite for XPath (<https://github.com/w3c/qt3tests>, `fn-matches`
-//! and `fn-replace`). `sparq_substrate::xpath_regex` tests the translation itself.
+//! and `fn-replace`). `sparq_engine::xpath_regex` tests the translation itself.
 #![cfg(feature = "regex")]
 
 use sparq_core::Graph;

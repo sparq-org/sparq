@@ -3428,7 +3428,7 @@ impl<'a> Validator<'a> {
 /// (sq-lz99x) Compiles a `sh:pattern` / `sh:flags` pair, or says why that fails. Shared by
 /// [`Validator::regex_for`] (compile + match) and [`Validator::note_pattern_skipped`]
 /// (recompute the error). The pattern is one of XPath, as in SPARQL's `REGEX`
-/// ([`sparq_substrate::xpath_regex`]). The flags `i`/`m`/`s`/`U` become a leading inline
+/// ([`sparq_engine::xpath_regex`]). The flags `i`/`m`/`s`/`U` become a leading inline
 /// `(?...)` group.
 fn compile_pattern(source: &str, flags: Option<&str>) -> Result<regex::Regex, String> {
     let flags = flags.unwrap_or("");
@@ -3436,7 +3436,7 @@ fn compile_pattern(source: &str, flags: Option<&str>) -> Result<regex::Regex, St
     let (source, kept) = if flags.contains('q') {
         (regex::escape(source).into(), "i")
     } else {
-        (sparq_substrate::xpath_regex::pattern(source, flags)?, "imsU")
+        (sparq_engine::xpath_regex::pattern(source, flags)?, "imsU")
     };
     let inline: String = flags.chars().filter(|&f| kept.contains(f)).collect();
     let source = if inline.is_empty() {

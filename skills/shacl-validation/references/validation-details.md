@@ -63,7 +63,7 @@
   `sh:sparql` `REGEX(?str, "^\\s*(TODO|TBD)")` constraint (flag when it matches) instead.
 - **XPath-regex divergences are translated, not passed through (sq-8ro).** `sh:pattern`
   is matched by the Rust `regex` crate, but translated first by the function that SPARQL's
-  `REGEX` uses (`sparq_substrate::xpath_regex::pattern`): the `q` flag in `sh:flags` gives
+  `REGEX` uses (`sparq_engine::xpath_regex::pattern`): the `q` flag in `sh:flags` gives
   XPath F&O literal-pattern mode (only `i` combines with it), `\i` / `\I` / `\c` / `\C`
   (XML NameStartChar / NameChar classes and complements) work, also inside `[...]`,
   `[a-z-[aeiou]]` takes characters away, `\s` has the four characters of XPath, and the

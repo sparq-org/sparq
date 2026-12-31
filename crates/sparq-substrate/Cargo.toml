@@ -70,10 +70,6 @@ join = ["rows", "dep:rustc-hash", "dep:hashbrown"]
 # stay behind the trait the consumer implements), so this feature links NOTHING new; the lean
 # default build compiles none of it.
 compare = []
-# XPath's regular expressions rewritten for the `regex` crate (`xpath_regex::pattern` and
-# `replacement`), for SPARQL's REGEX and REPLACE and for `sh:pattern`. Text to text, so it links
-# nothing.
-xpath-regex = []
 # sq-atjue: the zero-overhead DELTA harness (the substrate half of the
 # sparq-engine-systems paper §8, `site/papers/sparq-engine-systems.typ`). Measures each shared
 # kernel against a hand-rolled pre-extraction equivalent and emits the
@@ -113,8 +109,6 @@ oxrdf = { workspace = true }
 # sq-3dyje.1: property-based tests for the term total-order and numeric tower.
 # Dev-dep ONLY — never reaches the shipped crate or any feature-OFF build.
 proptest = "1"
-# The tests of `xpath_regex` match with what it writes.
-regex = "1"
 
 # sq-qonbz.4: The micro-bench exercises merge_join + hash build/probe + Num
 # arithmetic. Feature-gated at bench time on `join` + `numeric` (which imply `rows`).

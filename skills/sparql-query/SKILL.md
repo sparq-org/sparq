@@ -1018,7 +1018,13 @@ SPARQL Update `USING` identity behavior.
   so a constant-pattern FILTER compiles once instead of per row; an invalid pattern/flag is still a
   per-row type error — the failure outcome is memoised, the semantics are unchanged.
 - **`REGEX` and `REPLACE` take XPath's regular expressions**, rewritten for the `regex` crate by
-  `sparq_substrate::xpath_regex`. `[a-z-[aeiou]]` takes the vowels away, `\s` is one of four
+  `sparq_engine::xpath_regex`. The engine's `regex` feature enables `xpath-regex`. With
+  defaults disabled, `xpath-regex` alone exposes the translator without enabling SPARQL regex
+  evaluation or pulling in the regex backend. `pattern(source, flags)` applies `x` and returns
+  the rewritten pattern. Pass `i`, `s` and `m` to the backend. For literal mode (`q`), escape
+  the pattern directly and double each dollar sign in the replacement. Otherwise use
+  `replacement(text, capture_count)` to translate the replacement, excluding the whole match
+  from the count. `[a-z-[aeiou]]` takes the vowels away, `\s` is one of four
   characters (no no-break space), the flag `x` removes white space outside `[…]` and `#` starts no
   comment. In a replacement, `$1` to `$N` are groups, `$0` is the match, and `\$` and `\\` are the
   two characters. Any other `$` or `\` is an error, also `${1}`. The rest differs from XPath:
