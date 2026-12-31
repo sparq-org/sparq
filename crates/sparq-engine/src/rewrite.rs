@@ -50,9 +50,9 @@ mod unused;
 
 /// The join of two patterns that a rewrite put side by side. As in the parser, triple
 /// patterns come into one list, which is what the fast ways of the executor look for.
-fn join(left: Box<GraphPattern>, right: Box<GraphPattern>) -> GraphPattern {
+fn join(left: GraphPattern, right: GraphPattern) -> GraphPattern {
     use GraphPattern as G;
-    match (*left, *right) {
+    match (left, right) {
         (G::Bgp { patterns }, other) | (other, G::Bgp { patterns }) if patterns.is_empty() => other,
         (G::Bgp { patterns: mut all }, G::Bgp { patterns }) => {
             all.extend(patterns);

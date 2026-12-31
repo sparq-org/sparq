@@ -142,7 +142,7 @@ impl Pass {
             G::Bgp { .. } | G::Path { .. } | G::Values { .. } | G::Service { .. } => None,
             G::Join { left, right } => self
                 .pair(left, joined, right, joined)
-                .map(|(left, right)| join(left, right)),
+                .map(|(left, right)| join(*left, *right)),
             G::Union { left, right } => self
                 .pair(left, joined, right, joined)
                 .map(|(left, right)| G::Union { left, right }),
