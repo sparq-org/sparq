@@ -63,6 +63,37 @@ const WITH_OWN_GLOBALS: [&str; 5] = [
 ];
 
 const SOURCE: &str = include_str!("../../../zk/noir-query/core/src/suite_constants.nr");
+
+/// Whether the global that this code begins with only groups constants of
+/// suite_constants, which are pinned there, and has no value of its own.
+fn lists_pinned_names(code: &str) -> bool {
+    let names = code.split_once('=').and_then(|(_, value)| {
+        let list = value
+            .split_once(';')?
+            .0
+            .trim()
+            .strip_prefix('[')?
+            .strip_suffix(']')?;
+        Some(list.split(',').map(str::trim).filter(|n| !n.is_empty()))
+    });
+    names.is_some_and(|mut names| names.all(|name| SOURCE.contains(&format!("pub global {name}:"))))
+}
+
+#[test]
+fn a_global_with_a_value_of_its_own_is_noticed() {
+    assert!(lists_pinned_names(
+        "A: [Field; 2] = [DT_INTEGER, DT_LONG]; fn"
+    ));
+    for own in [
+        "A: Field = 7;",
+        "A: [Field; 1] = [7];",
+        "A: [Field; 2] = [DT_INTEGER, 7];",
+        "A: [Field; 2] = [DT_INTEGER; 2];",
+    ] {
+        assert!(!lists_pinned_names(own), "{own}");
+    }
+}
+
 #[test]
 fn every_noir_constant_equals_its_rust_source() {
     let directory =
@@ -77,15 +108,15 @@ fn every_noir_constant_equals_its_rust_source() {
             && !WITH_OWN_GLOBALS.contains(&&*name)
         {
             let source = std::fs::read_to_string(&path).unwrap();
-            assert!(
-                !source
-                    .lines()
-                    .map(|line| line.split("//").next().unwrap())
-                    .flat_map(str::split_whitespace)
-                    .any(|word| word == "global"),
-                "declare every protocol constant in suite_constants: {}",
-                path.display()
-            );
+            let code = source.lines().map(|line| line.split("//").next().unwrap());
+            let words: Vec<_> = code.flat_map(str::split_whitespace).collect();
+            for declaration in words.join(" ").split("global ").skip(1) {
+                assert!(
+                    lists_pinned_names(declaration),
+                    "declare every protocol constant in suite_constants: {}",
+                    path.display()
+                );
+            }
         }
     }
     let mut actual = BTreeMap::new();
