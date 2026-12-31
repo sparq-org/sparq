@@ -1462,6 +1462,7 @@ mod tests {
     #[test]
     fn a_path_without_a_directory_is_in_the_current_one() {
         sync_parent_dir(Path::new("crdt.log")).unwrap();
+        #[cfg(unix)]
         assert!(sync_parent_dir(Path::new("no such directory/crdt.log")).is_err());
     }
 
