@@ -1,7 +1,7 @@
 {
  "pr": 8383,
  "sha": "84c81eb2141d132974a95f7dffb2322c28a5b602",
- "title": "perf(spargebra): read the data of an update without the grammar (#8383)",
+ "title": "perf(spargebra): read the data of an update without the grammar",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGC1w4MnhD8pu33AoSaq7Mke",
  "joined": "2026-12-31T04:54:50.330286+00:00",
@@ -9,7 +9,6 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
