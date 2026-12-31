@@ -2,7 +2,7 @@
 // Messages API, or the chat completions that OpenAI and most local servers (Ollama, LM Studio,
 // llama.cpp, vLLM) speak. Nothing here stores the key, and no error text contains it.
 
-import { isLoopbackHost, parseEndpointUrl } from "@sparq/client";
+import { isLoopbackHost, isTauriRuntime, parseEndpointUrl } from "@sparq/client";
 
 export type ServiceKind = "anthropic" | "openai" | "other";
 
@@ -140,7 +140,7 @@ async function request(
     text = await response.text();
   } catch (e) {
     if (init.signal?.aborted) throw e;
-    throw new Error(unreachable(service));
+    throw new Error(isTauriRuntime() && e instanceof Error ? e.message : unreachable(service));
   }
   const answer = parseJson(text);
   if (response.ok) {
@@ -167,7 +167,7 @@ function headers(service: ModelService, json: boolean): Record<string, string> {
   return key ? { ...type, authorization: `Bearer ${key}` } : type;
 }
 
-/** A browser hides why a request failed, so this names the usual causes. */
+/** A browser hides why a request failed, so this names the usual causes. The desktop app knows. */
 function unreachable(service: ModelService): string {
   const url = parseEndpointUrl(baseAddress(service));
   if (!url || !isLoopbackHost(url.hostname)) {

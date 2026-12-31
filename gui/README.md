@@ -173,6 +173,16 @@ CONSTRUCT and DESCRIBE take the same path, also from the Graph view tool. **Stop
 once (`cancel_service_query`); a request already sent cannot be recalled, so the native run ends
 when it returns or times out and the late answer is dropped.
 
+**Other servers (desktop).** The page itself can reach no other server: the CSP allows only the
+app's own files and IPC, and the window cannot leave the app. `lib/native-fetch.ts` hands every
+`fetch` to another server to the native `http_request` command (`src-tauri/src/network.rs`, also
+behind the `federation` feature). It asks once for each server (scheme, host and port), in a
+dialog of the operating system, and again when a redirect leads to a new one. `query_service` asks
+in the same way about the entries of its list. After a yes the app may read any answer of that
+server, so an import, an endpoint or a model works without CORS headers there. No cookies are
+kept. **Allowed connections…** in the ⌘K palette shows the list and can forget it. The browser build
+stays with the browser's own rules.
+
 **Policies (ODRL)** checks the Turtle policy as you type. It lists the rules, marks both
 sides of each certain or possible conflict and shows any refusal reason. Compare a second
 policy in both directions. An unknown answer means the evaluator could prove neither
@@ -214,7 +224,8 @@ The service gets your question and a summary of the data with sample values. **S
 sent** shows the exact text before anything leaves the app. A query with an unknown name or a
 syntax error goes back to the model, three requests at most. The query then replaces the text in
 the editor and runs. Read it first: a query can run and still answer another question.
-Ollama refuses web pages until you start it with `OLLAMA_ORIGINS` set to the page's origin.
+For the browser build, start Ollama with `OLLAMA_ORIGINS` set to the page's origin, because it
+refuses web pages otherwise. The desktop app needs no such setting.
 
 Build these tools' optional bundles from `js/` before building the GUI.
 

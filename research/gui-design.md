@@ -688,6 +688,11 @@ workspaces is a reviewable change" caveat is **resolved**: the adoption already 
   optionally the engine's native `save`/`open` for a snapshot cache (not yet wired). The GUI
   Rust crate inherits the workspace's `forbid(unsafe_code)` posture (see the
   `unsafe-rust-attestation` skill) and the clippy-`-D warnings` discipline.
+- **Network (desktop, SHIPPED, #1053)**: of the two options, a list of servers in the page's CSP or
+  requests made in Rust, the app has the second. The CSP then never changes, and the question to
+  the user sits where no script in the page can answer it (`src/network.rs`). What stays open: a
+  webview may look up or connect to the host of a link ahead of a click, which tells that host
+  nothing but its own name.
 - **Mobile** (later track): the same native library cross-compiled via NDK (Android) and an
   xcframework (iOS) — net-new `uniffi` / `cargo-ndk` work that does not exist in the repo
   yet; spike-gated, possibly with a reduced per-target feature set.

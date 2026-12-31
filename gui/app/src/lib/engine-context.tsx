@@ -34,6 +34,7 @@ import {
 
 import { basePath } from "@/lib/base-path";
 import { recordAppError } from "@/lib/app-errors";
+import { installNativeFetch } from "@/lib/native-fetch";
 import { SAMPLE_TURTLE, SAMPLE_FORMAT } from "@/data/sample-graph";
 import { type ExportFormat } from "@/lib/rdf-format";
 import {
@@ -83,6 +84,9 @@ import {
 import { isLineFormat, parseLineDocument } from "@/lib/parse-lines";
 import { newScope, scopeGeneratedNodes } from "@/lib/source-quads";
 import { nextPaint } from "@/lib/yield";
+
+// Before anything in the app makes a request.
+installNativeFetch();
 
 /**
  * Internal sentinel thrown out of the streaming loop when the caller's {@link AbortSignal} fires,
