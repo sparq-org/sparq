@@ -1,6 +1,6 @@
 ---
 name: agent-tools
-description: Use when an LLM/agent should access a sparq RDF dataset over the Model Context Protocol (MCP) as first-class tools — run SPARQL queries, mine the dataset schema, list class profiles or namespace prefixes, read stats or a VoID descriptor, count facets over a filtered set of subjects, complete an IRI from the start of its name or label, optionally SHACL-validate against caller-supplied shapes or inspect a form with describe_form, and (with writes enabled) review and commit a suggestion or a set of triples with apply_form_edit or run a SPARQL update. Covers the opt-in sparq-mcp crate — a JSON-RPC 2.0 MCP server (initialize, tools/list, tools/call, plus the default-build read-only resources/list, resources/read, prompts/list and prompts/get surfaces that expose the dataset VoID descriptor, the default graph and each named graph as N-Triples resources and serve four canned query prompts — explore-dataset, count-by-class, class-overview, predicate-usage — whose IRI arguments are RFC-3987-validated before they reach a SPARQL IRIREF) exposing query (SELECT/ASK to SPARQL-JSON), construct (CONSTRUCT/DESCRIBE to N-Triples), introspect (effective schema as JSON or token-budgeted text), stats, classes (class IRIs with instance and predicate counts), prefixes (namespace declarations and term counts), void (W3C VoID N-Triples), facets (type, predicate and value counts under a class and value filters), opt-in complete and text_search tools (feature text), opt-in validate and describe_form tools, and gated update and apply_form_edit tools that are OFF by default; the transport-agnostic handle_message dispatch core plus the optional stdio feature; and the honest trust model (a local agent-tool server with no built-in auth, read-only by default, queries bounded by a QueryBudget). Also covers the opt-in solid feature — SolidMcpServer, a pod-backed server over sparq-solid's PodStore with WAC/ACP-authorized session-scoped query plus LDP resource tools (resource_get, container_list from stored ldp:contains data, and gated resource_put/resource_delete/container_create with existence non-disclosure and atomic ACL write-through) and session-scoped introspect/shapes/stats mined only from the documents the session may read (closing the whole-graph aggregate leak the base server's versions would open in a multi-principal deployment), plus the MCP resources capability with subscribe:true — resources/list, resources/read, resources/subscribe and content-free notifications/resources/updated bound to Solid Notifications semantics, authorized at subscribe time and again at every delivery. Also covers the opt-in nlq feature's two natural-language tools — ask (NL to SPARQL, validated and executed server-side, returning the executed query plus its real result rows) and nl_query (the translate-only variant — the same grounding and validation, but the query is returned unexecuted with executed:false and no rows, for review before you run it with query). Complements genai-retrieval (sparq-nlq/sparq-introspect) — that is the NL-to-SPARQL loop; this is the MCP front door.
+description: Use when an LLM/agent should access a sparq RDF dataset over the Model Context Protocol (MCP) as first-class tools — run SPARQL queries, mine the dataset schema, list class profiles or namespace prefixes, read stats or a VoID descriptor, count facets over a filtered set of subjects, complete an IRI from the start of its name or label, optionally SHACL-validate against caller-supplied shapes or inspect a form with describe_form, and (with writes enabled) review and commit a suggestion or a set of triples with apply_form_edit or run a SPARQL update. Covers the opt-in sparq-mcp crate — a JSON-RPC 2.0 MCP server (initialize, tools/list, tools/call, plus the default-build read-only resources/list, resources/read, prompts/list and prompts/get surfaces that expose the dataset VoID descriptor, the default graph and each named graph as N-Triples resources and serve four canned query prompts — explore-dataset, count-by-class, class-overview, predicate-usage — whose IRI arguments are RFC-3987-validated before they reach a SPARQL IRIREF) exposing query (SELECT/ASK to SPARQL-JSON), construct (CONSTRUCT/DESCRIBE to N-Triples), introspect (effective schema as JSON or token-budgeted text), stats, classes (class IRIs with instance and predicate counts), prefixes (namespace declarations and term counts), void (W3C VoID N-Triples), facets (type, predicate and value counts under a class and value filters), opt-in complete and text_search tools (feature text), opt-in validate and describe_form tools, and gated update and apply_form_edit tools that are OFF by default; the transport-agnostic handle_message dispatch core plus the optional stdio feature; and the honest trust model (a local agent-tool server with no built-in auth, read-only by default, queries bounded by a QueryBudget). Also covers the opt-in solid feature — SolidMcpServer, a pod-backed server over sparq-solid's PodStore with WAC/ACP-authorized session-scoped query plus LDP resource tools (resource_get, container_list from stored ldp:contains data, and gated resource_put/resource_delete/container_create with existence non-disclosure and atomic ACL write-through) and session-scoped introspect/shapes/stats mined only from the documents the session may read (closing the whole-graph aggregate leak the base server's versions would open in a multi-principal deployment), plus the MCP resources capability with subscribe:true — resources/list, resources/read, resources/subscribe and content-free notifications/resources/updated bound to Solid Notifications semantics, authorized at subscribe time and again at every delivery. Also covers the opt-in nlq feature's two natural-language tools — ask (NL to SPARQL, validated and executed server-side, returning the executed query plus its real result rows) and nl_query (the translate-only variant — the same grounding and validation, but the query is returned unexecuted with executed:false and no rows, for review before you run it with query). Also covers the opt-in pods feature — PodsMcpServer and the --pods flag, six read-only tools (pods, reload, introspect, shapes, search, query) over a local copy of many Solid pods, each result with the resources it comes from and the pods that are missing. Complements genai-retrieval (sparq-nlq/sparq-introspect) — that is the NL-to-SPARQL loop; this is the MCP front door.
 ---
 
 # sparq agent-tools (MCP)
@@ -319,6 +319,69 @@ cryptographic hash, so a collision could suppress one signal (a missed update, n
 leak — the same class the Solid Notifications reconnect contract asks clients to
 reconcile by re-reading). v1 requires a subscribed topic to exist at subscribe time.
 
+### Many pods (feature `pods`, OFF by default)
+
+`PodsMcpServer` gives an agent the data of many Solid pods that one user may read, for example those
+of 100 friends and colleagues. It keeps a local copy (`Mirror` of `sparq-pod-mirror`), so the pods
+don't see the questions. Before a result leaves the server, the pods are asked again if the user may
+still read the resources behind it.
+
+```bash
+cargo run -p sparq-mcp --features stdio,pods -- --pods pods.json
+```
+
+```json
+{
+  "pods": [
+    {
+      "storage": "https://alice.example/",
+      "sparql": "https://alice.example/sparql",
+      "token_file": "alice.token"
+    }
+  ],
+  "allow_hosts": ["localhost:3000"],
+  "max_triples": 1000000,
+  "vocabularies": { "http://xmlns.com/foaf/0.1/": "foaf.ttl" }
+}
+```
+
+Only `pods` with `storage` and `sparql` is needed. Paths start at the folder of the file.
+
+- `sparql` is an endpoint that has each resource as a named graph and applies the user's rights.
+- `token_file` has the user's bearer token. It is read again for each request, so another program can
+  renew it. The token goes to that endpoint only, and only over HTTPS or to this machine.
+- `allow_hosts` names hosts that may have a private address. Without it, the server only connects
+  to public ones.
+- `max_triples` leaves out pods with more triples than that.
+- `vocabularies` turns on answers that follow from what classes and properties mean. Each file has the
+  statements about the terms of one namespace, in Turtle or N-Triples. Pods can then say what their own
+  terms mean, too.
+
+| tool | arguments | returns |
+| --- | --- | --- |
+| `pods` | | each pod with the number of its resources, or why it is missing |
+| `reload` | `pod` (optional) | the same list after a new copy, of one pod from the list or of all |
+| `introspect` | `format`, `budget_chars` | classes, properties and prefixes of all pods together |
+| `shapes` | `class` | what the instances of a class have |
+| `search` | `text`, `limit` | the best hits, each with its subject, resource, pod and properties |
+| `query` | `sparql` (SELECT or ASK) | SPARQL Query Results JSON with `sources` for each row, `missing`, and `axioms` with `vocabularies` |
+
+- **The first call** of a tool copies the pods. After that, a resource that is new or changed is
+  unknown until `reload`, unless it is behind a result.
+- **Missing pods** are in `missing`. If their data could do more than add rows, for example to a
+  count, `query` returns an error that names them.
+- **`introspect` and `shapes`** count what was there at the last copy, also what the user may not read
+  any more.
+- **Texts from pods go to the model** behind the client, and anybody who may write to a pod can put
+  instructions there. The server tells the model to treat them as data, which is no protection. Its
+  own tools can't write, send, or open a URL that isn't in the file. Take care which other tools the
+  same agent has.
+
+In a program, `PodsMcpServer::new(mirror, pods, config)` takes a `Mirror` that you set up, for example
+with an embedder for a search by meaning or with other credentials, and
+`PodsMcpServer::from_file` reads the file. See [`federated-planning`](../federated-planning/SKILL.md)
+for the mirror itself.
+
 Every tool ships a proper MCP `inputSchema` (JSON-Schema). `tools/list` returns
 `name` / `description` / `inputSchema` per tool. A `tools/call` result is the MCP
 `CallToolResult` shape (`content` text item + `isError`); a bad SPARQL string is an MCP
@@ -472,6 +535,8 @@ cargo run -p sparq-mcp --features stdio -- [--allow-update] [--format FMT] \
 - `--allow-update` is the write switch — **without it the process is read-only** and
   neither `update` nor `apply_form_edit` is advertised or callable. `--query-timeout 0` / `--max-rows 0`
   disable the corresponding bound.
+- `--pods FILE` serves [many pods](#many-pods-feature-pods-off-by-default) instead, with the feature
+  `pods`. It can't be used with `DATA_FILE`, `--format` or `--allow-update`.
 - Startup lines go to **stderr**; stdout carries nothing but JSON-RPC responses. A bad
   flag or an unreadable/malformed data file exits non-zero instead of serving.
 

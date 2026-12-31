@@ -143,6 +143,18 @@ impl Default for ServerConfig {
     }
 }
 
+impl ServerConfig {
+    /// The query budget for one tool call that starts now.
+    pub(crate) fn budget(&self) -> QueryBudget {
+        let mut b = QueryBudget::unlimited();
+        if let Some(d) = timeout_duration(self.query_timeout_secs, self.query_timeout_ms) {
+            b.deadline = Some(std::time::Instant::now() + d);
+        }
+        b.max_rows = self.max_rows;
+        b
+    }
+}
+
 /// An MCP server over an in-memory sparq [`Graph`].
 ///
 /// Construct it with a loaded graph and a [`ServerConfig`], then drive it either via
@@ -193,14 +205,7 @@ impl McpServer {
 
     /// The configured query budget for one tool call.
     fn budget(&self) -> QueryBudget {
-        let mut b = QueryBudget::unlimited();
-        if let Some(d) =
-            timeout_duration(self.config.query_timeout_secs, self.config.query_timeout_ms)
-        {
-            b.deadline = Some(std::time::Instant::now() + d);
-        }
-        b.max_rows = self.config.max_rows;
-        b
+        self.config.budget()
     }
 
     /// Read-only borrow of the served graph (for embedders / tests).

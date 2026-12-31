@@ -87,9 +87,9 @@ the triples) drained via `take_notifications()`, and read access is re-checked *
 delivery** — a revoked session silently stops receiving, since a revocation notice would
 itself disclose the change. <!-- sq-cmjmr -->
 
-Each tool ships a proper MCP `inputSchema` (JSON-Schema); `tools/call` wraps output in
-the MCP `CallToolResult` shape, and a bad query or an argument that does not fit the schema
-is an MCP tool error (`isError: true`), not a protocol error, so the agent can read it and retry.
+**Many pods** *(feature `pods`, OFF by default)*: `PodsMcpServer`, or `--pods FILE` of the binary, serves a local copy of all Solid pods that one user may read. Its tools `pods`, `reload`, `introspect`, `shapes`, `search` and `query` only read. Each result has the resources that it comes from, which the pods are asked for again first, and names the pods that are missing.
+
+Each tool ships a proper MCP `inputSchema` (JSON-Schema); `tools/call` wraps output in the MCP `CallToolResult` shape, and a bad query or an argument that does not fit the schema is an MCP tool error (`isError: true`), not a protocol error, so the agent can read it and retry.
 
 ## 🔒 Trust model — read this
 

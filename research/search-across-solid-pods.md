@@ -483,8 +483,21 @@ plans only. A result can change between two turns for the same reason.
 - The writer's model learns the evidence. Only a local model avoids that.
 
 **Not built yet:** remote pods in a turn, so no value ever needs permission; saying in the next turn that a
-late pod changed an answer; removing evidence that is not needed (§5.4); a tool in `sparq-mcp`; and any
-run with a live model. How good the plans and the sentences of a model are is therefore unknown.
+late pod changed an answer; removing evidence that is not needed (§5.4); and any run with a live
+model. How good the plans and the sentences of a model are is therefore unknown.
+
+### 8.5 The same data as tools for an agent
+
+`sparq-mcp` with the feature `pods` gives the mirror to an assistant that the user already has. There are
+tools for the list of pods, the schema, search, and SPARQL with the resources behind each row. They
+keep the promises of the mirror: the pods don't see the question, a right that has ended counts at
+once, and missing pods are named.
+
+The separation of §8.4 is lost, because the assistant's one model both reads the texts and decides what to
+do next. The server can only limit its own tools. None of them writes or sends anything, and none
+opens an address that isn't in the user's file. If the same assistant can also send mail or open web pages, an
+instruction in a pod could use that to carry data out. Whoever needs more safety takes
+`sparq-pod-chat`.
 
 ## 9. How to assess it
 

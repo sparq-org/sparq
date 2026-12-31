@@ -118,6 +118,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   about classes and properties, such as "each student is a person". A statement counts only
   from where its term is defined, or from the reader. `Schema::rewrite` does the same for
   queries to remote sources (#2948).
+- **sparq-mcp:** the feature `pods` adds `PodsMcpServer` and `--pods FILE`, tools for agents over
+  a local copy of all Solid pods that one user may read: search, SPARQL with the resources
+  behind each row, and the schema. All of them only read (#2948).
 - **sparq-fedclient:** `Federation::query_partial` goes on without the sources that fail or
   miss a deadline, and reports what came from each. It gives no answer where missing data
   could make a solution wrong, such as a count. Pattern probes now run at the same time, so

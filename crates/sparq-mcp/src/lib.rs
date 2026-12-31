@@ -60,6 +60,9 @@
 //!   form for one focus node against caller-supplied shapes via `sparq-forms`,
 //!   returning the `FormDescription` JSON verbatim. sq-lsp7k.1.6
 //!   With `allow_update`, `apply_form_edit` reviews a patch and commits its generated update.
+//! - `pods` (feature `pods`) — the server over a local copy of many Solid pods
+//!   (`PodsMcpServer`): `pods`, `reload`, `introspect`, `shapes`, `search`, and `query` with the
+//!   resources behind each row, over what one reader may read.
 
 pub mod jsonrpc;
 // sq-sjey1: the canned-query prompt catalog behind `prompts/list`/`prompts/get`.
@@ -97,6 +100,10 @@ pub mod solid;
 #[cfg(feature = "solid")]
 pub(crate) mod notifications;
 
+#[cfg(feature = "pods")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pods")))]
+pub mod pods;
+
 pub use server::{
     McpServer, ServerConfig, DEFAULT_MAX_REQUEST_BYTES, PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,
@@ -107,6 +114,11 @@ pub use tools::ToolSpec;
 #[cfg(feature = "solid")]
 #[cfg_attr(docsrs, doc(cfg(feature = "solid")))]
 pub use solid::{SolidMcpServer, SolidServerConfig};
+
+/// The MCP server over a local copy of many Solid pods (feature `pods`). See `pods`.
+#[cfg(feature = "pods")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pods")))]
+pub use pods::PodsMcpServer;
 
 /// Serve the MCP protocol over this process's stdin/stdout (the standard MCP stdio
 /// transport). Available with the `stdio` feature. See `transport::serve_stdio`.

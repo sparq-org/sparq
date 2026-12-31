@@ -87,3 +87,10 @@
   crate: "sparq-mcp"
   features: "shacl,text,solid"
   test: true
+
+# The server over a local copy of many Solid pods (`PodsMcpServer`, `--pods` of the binary):
+# tests/pods.rs runs it against small HTTP servers in the same process.
+- name: "sparq-mcp (stdio, pods — tools over a local copy of many Solid pods)"
+  crate: "sparq-mcp"
+  features: "stdio,pods"
+  test: true

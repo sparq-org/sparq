@@ -133,6 +133,9 @@ text = ["dep:sparq-text"]
 # parsing path, so ONE gate covers the whole SHACL tool surface (no second flag to
 # co-enable). `sparq-forms` is an in-workspace path dep (no supply-chain delta).
 shacl = ["dep:sparq-shacl", "dep:sparq-forms"]
+# The server over a local copy of many Solid pods (`PodsMcpServer`, and `--pods` of the binary).
+# OFF by default: it brings an HTTPS client.
+pods = ["dep:sparq-fedclient", "dep:sparq-pod-mirror"]
 
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io.
@@ -162,6 +165,9 @@ sparq-shacl = { path = "../sparq-shacl", features = ["query-budget"], version = 
 # sq-lsp7k.1.6: headless FormDescription derivation behind the SAME `shacl`
 # feature (the `describe_form` tool). OPTIONAL — the default build never compiles it.
 sparq-forms = { path = "../sparq-forms", version = "0.2.0", optional = true }
+# The copy of the pods, and the client that signs in to them, behind the `pods` feature.
+sparq-fedclient = { path = "../sparq-fedclient", optional = true }
+sparq-pod-mirror = { path = "../sparq-pod-mirror", optional = true }
 # sq-sjey1: UNCONDITIONAL, and deliberately so — the `resources/list`
 # surface must read `Graph::named`, whose keys are `oxrdf::Term`s, in the DEFAULT build.
 # This adds no compilation and no supply-chain delta: `oxrdf` is already an unconditional

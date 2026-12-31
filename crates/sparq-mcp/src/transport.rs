@@ -26,12 +26,18 @@ use crate::server::McpServer;
 /// [`max_request_bytes`](crate::ServerConfig::max_request_bytes) is answered with an
 /// `INVALID_REQUEST` error (id `null`) and skipped; its bytes are consumed as they
 /// arrive and never accumulated, so memory stays bounded by the cap. (gh #6051)
-pub fn serve<R: BufRead, W: Write>(
-    server: &mut McpServer,
-    mut reader: R,
-    mut writer: W,
-) -> io::Result<()> {
+pub fn serve<R: BufRead, W: Write>(server: &mut McpServer, reader: R, writer: W) -> io::Result<()> {
     let max = server.config().max_request_bytes;
+    serve_lines(max, reader, writer, |line| server.handle_message(line))
+}
+
+/// [`serve`] for any server: `answer` gets each line of at most `max` bytes.
+pub(crate) fn serve_lines(
+    max: Option<usize>,
+    mut reader: impl BufRead,
+    mut writer: impl Write,
+    mut answer: impl FnMut(&str) -> Option<String>,
+) -> io::Result<()> {
     let mut buf = Vec::new();
     loop {
         let response = match read_line_bounded(&mut reader, max, &mut buf)? {
@@ -44,7 +50,7 @@ pub fn serve<R: BufRead, W: Write>(
                 if line.is_empty() {
                     continue;
                 }
-                server.handle_message(line)
+                answer(line)
             }
         };
         if let Some(response) = response {

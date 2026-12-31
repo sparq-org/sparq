@@ -887,8 +887,8 @@ measure() {
       cargo_args+=(--features aws-kms,azure-kv)
       features+=("aws-kms" "azure-kv") ;;
     sparq-mcp)
-      cargo_args+=(--features stdio,nlq,solid,jsonld,templates,text,shacl)
-      features+=("stdio" "nlq" "solid" "jsonld" "templates" "text" "shacl") ;;
+      cargo_args+=(--features stdio,nlq,solid,jsonld,templates,text,shacl,pods)
+      features+=("stdio" "nlq" "solid" "jsonld" "templates" "text" "shacl" "pods") ;;
     sparq-merkle-suite)
       cargo_args+=(--features sha256-salted)
       features+=("sha256-salted") ;;

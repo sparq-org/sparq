@@ -222,3 +222,28 @@ fn initialized_request_returns_null_result() {
 
     assert!(response["result"].is_null());
 }
+
+#[test]
+fn a_query_stops_at_the_limits_of_the_server() {
+    let query = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":{"sparql":"SELECT * { ?s ?p ?o }"}}}"#;
+    let failed = |config| {
+        call(&mut McpServer::with_config(graph(), config), query)["result"]["isError"].clone()
+    };
+    assert_eq!(failed(ServerConfig::default()), false);
+    let max_rows = Some(0);
+    assert_eq!(
+        failed(ServerConfig {
+            max_rows,
+            ..ServerConfig::default()
+        }),
+        true
+    );
+    let query_timeout_ms = Some(0);
+    assert_eq!(
+        failed(ServerConfig {
+            query_timeout_ms,
+            ..ServerConfig::default()
+        }),
+        true
+    );
+}
