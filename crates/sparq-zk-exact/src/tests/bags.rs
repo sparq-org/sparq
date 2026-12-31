@@ -7,6 +7,7 @@ mod few_rows;
 mod inputs;
 mod malformed;
 mod projections;
+mod signed_coverage;
 mod tail;
 mod windows;
 use super::*;
