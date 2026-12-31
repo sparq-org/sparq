@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sparq-server` no longer fails on very large values for a timeout or for the number of
   requests at once. It refuses a change log, a template file or an audit file inside the
   `--persist` directory, because a compaction or a restore deleted them there. (#2874)
+- `sparq-server` stops while clients listen to `/subscriptions/sse`; it waited for them
+  without end. It closes its port at once, and ends after 30 seconds or on a second signal
+  even if a request is still running. A client that is refused with `429` or `413` while it
+  sends its request now gets that answer and not a broken connection. (#2874)
 
 ## [0.2.0] - 2026-12-30
 

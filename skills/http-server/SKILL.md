@@ -259,7 +259,10 @@ Library surface re-exported from `sparq_server` (behind the default `server` fea
   never installs a timer, so hyper's header-read deadline is inert there and a slow-loris client
   holds a connection (and a `concurrency_limit` slot) open indefinitely; and even with that fixed, a
   complete-header client can still dribble the BODY to hold the slot — `body_read_timeout` closes
-  that complementary hole. Pass `None` on either to opt back out of that guard. With the
+  that complementary hole. Pass `None` on either to opt back out of that guard. When `shutdown`
+  resolves it closes the port, ends event streams and returns after the other requests are answered.
+  If a request is answered before its body is read (`429`, `413`), it takes in the rest of an
+  HTTP/1 body for up to 5 seconds, so that the client gets the answer. With the
   default-off `http2` feature this same function uses hyper-util's h1+h2 auto builder (h2c on a
   plain listener) and retains the timer on the builder's HTTP/1 configuration.
 - `async fn serve_tls(listener: tokio::net::TcpListener, app: axum::Router, tls_config:
@@ -1748,6 +1751,10 @@ flag, a second data file, a value that it can't read, in a flag or in a variable
 `--auth-token-read` without `--auth-token`. It warns about a flag that has no effect without
 another one. An empty variable counts as not set. A switch in the environment is on for `1`, `true`, `yes` or `on` and
 off for `0`, `false`, `no` or `off`.
+
+On Ctrl-C or `SIGTERM` the server takes no new connections, ends `/subscriptions/sse` streams and
+answers the requests that are running. After 30 seconds, or on a second signal, it ends without
+waiting for the rest, with exit code 1.
 
 | Flag | Env | Default | Effect |
 | --- | --- | --- | --- |

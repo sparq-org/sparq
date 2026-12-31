@@ -233,6 +233,9 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// The default of 2 MiB is enough for that limit in a release build; this leaves a margin.
 const THREAD_STACK: usize = 8 << 20;
 
+/// How long requests may still run after the first signal to stop.
+const DRAIN_TIME: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn main() -> std::process::ExitCode {
     sparq_engine::set_worker_stack_size(THREAD_STACK);
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -240,7 +243,12 @@ fn main() -> std::process::ExitCode {
         .thread_stack_size(THREAD_STACK)
         .build();
     let result = match runtime {
-        Ok(runtime) => runtime.block_on(run()),
+        Ok(runtime) => {
+            let result = runtime.block_on(run());
+            // A query can still be running although its client is gone.
+            runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+            result
+        }
         Err(e) => Err(e.into()),
     };
     match result {
@@ -1580,8 +1588,23 @@ fn parse_flag<T: std::str::FromStr>(
 }
 
 /// Resolves on SIGINT (Ctrl-C) or SIGTERM (the signal init systems / container runtimes
-/// send), letting `axum::serve` drain in-flight requests before the process exits.
+/// send), letting `axum::serve` drain in-flight requests before the process exits. That takes at
+/// most [`DRAIN_TIME`], and another signal ends it at once.
 async fn shutdown_signal() {
+    stop_requested().await;
+    eprintln!("shutting down");
+    tokio::spawn(async {
+        tokio::select! {
+            () = tokio::time::sleep(DRAIN_TIME) => {}
+            () = stop_requested() => {}
+        }
+        eprintln!("stopped before every request was finished");
+        std::process::exit(1);
+    });
+}
+
+/// The next Ctrl-C or `SIGTERM`.
+async fn stop_requested() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -1600,5 +1623,4 @@ async fn shutdown_signal() {
         _ = ctrl_c => {}
         _ = terminate => {}
     }
-    eprintln!("shutting down");
 }

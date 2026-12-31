@@ -62,6 +62,7 @@ use crate::exec::{
 #[cfg(feature = "http2")]
 use crate::client_progress::SocketProgress;
 use crate::client_progress::{ClientProgress, ObservedStream};
+use crate::connection::{end_with_server, read_to_the_end};
 use crate::graph_reads::{audited, ReadAudit};
 use crate::negotiate::{
     negotiate_graph, negotiate_graph_or_406, negotiate_or_406, Format, GraphFormat,
@@ -5633,13 +5634,17 @@ where
 
         let (stream, socket) = ObservedStream::new(stream);
         let io = TokioIo::new(stream);
+        let stopping = signal_tx.clone();
         // sq-lodb: apply the (optional) slow-body read/idle deadline around this
         // connection's clone of the router, then hand the composed tower service to hyper.
         // sq-rejk9: expose the accepted TCP peer to every request, matching serve_h3.
         let service = ServiceBuilder::new()
             .layer(Extension(ConnectInfo(remote)))
+            .map_request(read_to_the_end)
             .layer(body_timeout_layer.clone())
-            .map_response(move |response| ClientProgress::attach(response, &socket))
+            .map_response(move |response| {
+                end_with_server(ClientProgress::attach(response, &socket), &stopping)
+            })
             .service(app.clone());
         let hyper_service = TowerToHyperService::new(service);
         let signal_tx = signal_tx.clone();
@@ -5686,6 +5691,8 @@ where
         });
     }
 
+    // A client that connects from now on is refused at once and doesn't wait in the queue.
+    drop(listener);
     // Drain: `close_tx.closed()` resolves once every connection task's `close_tx.subscribe()`
     // receiver has dropped — i.e. all in-flight connections have finished (mirrors axum's
     // own graceful-shutdown drain).
@@ -5846,6 +5853,7 @@ where
         });
     }
 
+    drop(listener);
     tracing::trace!(
         target: "sparq_server",
         tasks = close_tx.receiver_count(),
@@ -5884,11 +5892,15 @@ async fn serve_auto_connection<I>(
 
     let body_timeout_layer =
         tower::util::option_layer(body_read_timeout.map(RequestBodyTimeoutLayer::new));
+    let stopping = signal_tx.clone();
     let service = ServiceBuilder::new()
         .layer(Extension(ConnectInfo(remote)))
         .layer(Extension(transport))
+        .map_request(read_to_the_end)
         .layer(body_timeout_layer)
-        .map_response(move |response| ClientProgress::attach(response, &socket))
+        .map_response(move |response| {
+            end_with_server(ClientProgress::attach(response, &socket), &stopping)
+        })
         .service(app);
     let hyper_service = TowerToHyperService::new(service);
     let io = TokioIo::new(stream);
