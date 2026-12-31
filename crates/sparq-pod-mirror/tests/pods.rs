@@ -202,11 +202,11 @@ fn a_pod_that_fails_is_missing() {
             .all(|s| !s.as_str().starts_with(pod)));
         assert!(mirror.graph().len() < whole);
         assert!(mirror.query(count).unwrap().found.is_none(), "{fault:?}");
-        assert!(mirror
-            .query("ASK { ?s <urn:none> ?o }")
-            .unwrap()
-            .found
-            .is_none());
+        // An empty list says that nothing was found, but "no" says that there is nothing.
+        let mut found = |query| mirror.query(query).unwrap().found.map(|f| f.rows.len());
+        assert_eq!(found("SELECT ?s { ?s <urn:none> ?o }"), Some(0));
+        assert_eq!(found("ASK { ?s <urn:none> ?o }"), None);
+        assert_eq!(found("ASK { ?s ?p ?o }"), Some(1));
 
         load_again(&mut mirror, &pods);
         assert_eq!(mirror.missing().len(), 1);
