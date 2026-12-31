@@ -1,15 +1,14 @@
 {
  "pr": 8117,
- "sha": "6a7c1b0cb10df45cf745d6d3d9fb25ac65c3154a",
+ "sha": "3b3694215f5f87a8fa3df4c223f1f4f428d30bf9",
  "title": "feat(sparq-fedclient): answer whole queries over several sources",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8CkAPdXEJ9xkkGbFNHLbAq",
  "joined": "2026-12-30T23:48:25.953223+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2026-12-31T18:45:53.911113+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "head moved, get the new head reviewed and add it again",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
