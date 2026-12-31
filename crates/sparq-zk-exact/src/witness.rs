@@ -313,7 +313,8 @@ pub struct Agreement {
 }
 impl Agreement {
     fn distinct(selection: &[&Imported]) -> Result<()> {
-        if selection.len() > crate::admission::MAX_SLOTS {
+        let linkable = selection.first().is_some_and(|c| !c.native.is_empty());
+        if selection.len() > crate::admission::slot_limit(linkable) {
             return Err(Error::Capacity);
         }
         for (i, c) in selection.iter().enumerate() {

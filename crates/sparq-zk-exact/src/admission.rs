@@ -15,6 +15,16 @@ use std::sync::Arc;
 
 pub const MAX_KEYS: usize = 16;
 pub const MAX_SLOTS: usize = 4;
+
+// Larger shapes are explicit, fixed-count revealed-signature requests only.
+// Leave untyped plan previews and both hidden methods at their original cap.
+pub(crate) const fn slot_limit(linkable: bool) -> usize {
+    if linkable && cfg!(feature = "five-linkable-slots") {
+        5
+    } else {
+        MAX_SLOTS
+    }
+}
 pub const ISSUERS: &str = "https://w3id.org/sparq/vcq#verifiedIssuers";
 pub const VERIFIED: &str = "https://w3id.org/sparq/vcq#verifiedIssuer";
 
@@ -325,7 +335,7 @@ impl Shape {
         pq: false,
     };
     pub fn check(self) -> Result<Self> {
-        if (1..=MAX_SLOTS as u8).contains(&self.slots)
+        if (1..=slot_limit(self.linkable) as u8).contains(&self.slots)
             && !(self.pq && self.linkable)
             && columns::capacity(self.schema).is_some()
             && !(self.pseudonym && (self.holder || self.linkable))
@@ -417,8 +427,9 @@ impl Plan {
         report.profile(schema, slots)?;
         report.result_rows = 1;
         report.encoded_bytes = 27;
-        report.check("credential slots", slots as usize, MAX_SLOTS)?;
-        if !(1..=MAX_SLOTS as u8).contains(&slots) || max == 0 {
+        let limit = slot_limit(request.is_some_and(|(r, _)| r.link_key().is_some()));
+        report.check("credential slots", slots as usize, limit)?;
+        if !(1..=limit as u8).contains(&slots) || max == 0 {
             return Err(Error::Capacity);
         }
         let parsed = ExactQuery::parse_for(text, schema)?;
@@ -857,7 +868,7 @@ impl Request {
         {
             return Err(Error::InvalidRequest);
         }
-        if !(1..=MAX_SLOTS as u8).contains(&self.max_credentials) {
+        if !(1..=slot_limit(self.link_key().is_some()) as u8).contains(&self.max_credentials) {
             return Err(Error::Capacity);
         }
         if self.min_credentials > self.max_credentials {

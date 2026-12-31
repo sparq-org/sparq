@@ -10,6 +10,7 @@ description = "Experimental exact bounded SPARQL answers using Groth16"
 [features]
 default = ["fast-prover"]
 fast-prover = []
+five-linkable-slots = []
 
 [dependencies]
 rayon.workspace = true
