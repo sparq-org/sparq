@@ -5,15 +5,15 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
  "joined": "2026-12-31T04:21:30.518187+00:00",
- "hold_from": "2026-12-31T23:14:29.239934+00:00",
- "reruns": 1,
+ "hold_from": "2026-12-31T23:35:28.645109+00:00",
+ "reruns": 2,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #8206, which is before it: both change gui/app/",
+ "note": "main changed one of its crates, so ci-fast was started again.",
  "side_check_ok": "",
  "state": "waiting",
  "requested": [
   52900739805,
-  1
+  2
  ]
 }
