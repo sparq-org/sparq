@@ -124,7 +124,7 @@ pub const QUERY_CASES: &[Case] = &[
         Expect::Labels(&["1.2"]),
     ),
     split("escaped-keyword-letter", "\\u0056ERSION '1.2' ASK {}", Expect::Syntax, Expect::Labels(&["1.2"])),
-    split("plus-signed-escape", "\\u+056ERSION '1.2' ASK {}", Expect::Syntax, Expect::Labels(&["1.2"])),
+    same("plus-signed-escape", "\\u+056ERSION '1.2' ASK {}", Expect::Syntax),
     split(
         "escaped-comment-marker",
         "\\u0023 VERSION '1.2'\nVERSION '1.1' ASK {}",
