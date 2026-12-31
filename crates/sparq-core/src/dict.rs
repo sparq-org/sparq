@@ -2124,12 +2124,18 @@ impl Dict {
     /// half of `Graph::compact`. Non-forked dicts are returned unchanged (well,
     /// cloned); O(n) — call it from a compaction path only.
     pub fn compacted(&self) -> Dict {
-        if self.frozen.is_none() {
+        let Some(frozen) = &self.frozen else {
             return self.clone();
-        }
+        };
         let n = self.len();
-        let mut terms = TermArena::with_capacity(n);
-        for id in 1..=n as Id {
+        // Continue from a copy of the frozen base and its table. A mapped base has none.
+        let in_memory = frozen.table.len() == frozen.len();
+        let mut terms = if in_memory {
+            frozen.terms.copy_with_room(self.terms.len())
+        } else {
+            TermArena::with_capacity(n)
+        };
+        for id in terms.len() as Id + 1..=n as Id {
             terms.push(&self.record(id));
         }
         terms.shrink_to_fit();
@@ -2148,7 +2154,15 @@ impl Dict {
             base: 0,
             frozen: None,
         };
-        flat.build_table();
+        if in_memory {
+            flat.table = frozen.table.clone();
+            let hash = |&id: &Id| hash_tabled(id, 0, &flat.terms, &flat.prefixes, &flat.datatypes);
+            for id in frozen.len() as Id + 1..=n as Id {
+                flat.table.insert_unique(hash(&id), id, hash);
+            }
+        } else {
+            flat.build_table();
+        }
         Dict {
             prefixes: flat.prefixes.clone(),
             prefix_ids: flat.prefix_ids.clone(),
@@ -3320,6 +3334,45 @@ mod tests {
         assert_eq!(d.lookup(&outer), ids[0]);
         assert_eq!(d.lookup(&inner), ids[1]);
         assert_eq!(d.lookup(&triple("http://ex/x", "http://ex/p", int("7"))), NO_ID);
+    }
+
+    #[test]
+    fn a_folded_dictionary_keeps_every_id() {
+        let term = |i: usize| match i % 5 {
+            0 => Term::NamedNode(NamedNode::new_unchecked(format!("http://ex/{}/{i}", i / 7))),
+            1 => Term::Literal(Literal::new_simple_literal(format!("a longer text with the number {i}"))),
+            2 => Term::Literal(Literal::new_language_tagged_literal_unchecked("text", format!("en-x-{i}"))),
+            3 => Term::Literal(Literal::new_typed_literal("1", NamedNode::new_unchecked(format!("http://ex/type/{i}")))),
+            _ => triple(&format!("http://ex/s/{i}"), "http://ex/p", int(&(i % 9).to_string())),
+        };
+        let check = |dict: &Dict, terms: usize| {
+            for i in 0..terms {
+                let id = dict.lookup(&term(i));
+                assert_ne!(id, NO_ID, "{i}");
+                assert_eq!(dict.term(id), term(i));
+            }
+            assert_eq!(dict.lookup(&term(terms)), NO_ID);
+        };
+        let mut dict = Dict::new();
+        let mut terms = 0;
+        // Fold after fold, also of a dictionary without a term.
+        for more in [0, 1, 50, 3, 400] {
+            let mut next = dict.fork();
+            for i in terms..terms + more {
+                next.intern(&term(i));
+            }
+            let ids: Vec<Id> = (0..terms + more).map(|i| next.lookup(&term(i))).collect();
+            next = next.compacted();
+            check(&next, terms + more);
+            check(&dict, terms);
+            terms += more;
+            assert_eq!(next.appended_len(), 0);
+            assert_eq!(ids, (0..terms).map(|i| next.lookup(&term(i))).collect::<Vec<_>>());
+            let flat = next.frozen.as_ref().unwrap();
+            assert_eq!(flat.table.len(), flat.len());
+            assert_eq!(flat.terms.capacity(), flat.len(), "no spare room");
+            dict = next;
+        }
     }
 
     #[test]

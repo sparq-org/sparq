@@ -5277,25 +5277,15 @@ impl Graph {
             }
         }
         if self.store.has_overlay() {
-            let triples: Vec<[Id; 3]> = {
-                let scan = self.store.scan(&[None, None, None]);
-                scan.rows.iter().map(|r| scan.to_spo(r)).collect()
-            };
-            self.store = TripleStore::from_triples(triples);
-        } else {
-            // Nothing pending: for a directory-backed graph just discard the (no-op) log.
-            #[cfg(feature = "mmap")]
-            if let Some(w) = self.wal.log_mut() {
-                let result = w.truncate().map_err(|e| e.to_string());
-                self.freeze_on_err(result, "a WAL truncate")?;
-            }
+            self.store.fold();
             return Ok(());
         }
-        let triples: Vec<[Id; 3]> = {
-            let scan = self.store.scan(&[None, None, None]);
-            scan.rows.iter().map(|r| scan.to_spo(r)).collect()
-        };
-        self.store = TripleStore::from_triples(triples);
+        // Nothing pending: for a directory-backed graph just discard the (no-op) log.
+        #[cfg(feature = "mmap")]
+        if let Some(w) = self.wal.log_mut() {
+            let result = w.truncate().map_err(|e| e.to_string());
+            self.freeze_on_err(result, "a WAL truncate")?;
+        }
         Ok(())
     }
 

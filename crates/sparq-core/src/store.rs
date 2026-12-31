@@ -1877,6 +1877,68 @@ impl TripleStore {
         }
     }
 
+    /// Puts the pending changes into a new base. Each order of the base is sorted already, so
+    /// the sorted changes are merged into it, unless most of the triples are new.
+    pub(crate) fn fold(&mut self) {
+        let Some(overlay) = self.overlay.take() else { return };
+        let base = std::sync::Arc::clone(&self.perms);
+        let merged = |&perm: &Perm| -> Vec<[Id; 3]> {
+            let (all_from, all_to) = ([Id::MIN; 3], [Id::MAX; 3]);
+            let rows = base[perm as usize].rows_in(all_from, all_to);
+            overlay.merge(rows, perm, all_from, all_to).into_owned()
+        };
+        // The orders of an opened directory can lack rows of each other.
+        #[cfg(feature = "mmap")]
+        let trusted = !self.reopened;
+        #[cfg(not(feature = "mmap"))]
+        let trusted = true;
+        let old = base[Perm::Spo as usize].len();
+        if !trusted || overlay.added.len() > old {
+            *self = Self::from_triples(merged(&Perm::Spo));
+            return;
+        }
+        #[cfg(feature = "parallel")]
+        let orders: Vec<_> = if old < SERIAL_PERM_ROWS {
+            BUILT.iter().map(merged).collect()
+        } else {
+            use rayon::prelude::*;
+            BUILT.par_iter().with_max_len(1).map(merged).collect()
+        };
+        #[cfg(not(feature = "parallel"))]
+        let orders: Vec<_> = BUILT.iter().map(merged).collect();
+        let mut perms: [PermData; 6] = Default::default();
+        for (&perm, rows) in BUILT.iter().zip(orders) {
+            perms[perm as usize] = PermData::Owned(rows);
+        }
+
+        // The statistics of the other predicates stay as they are.
+        let mut pred_stats = FxHashMap::clone(&self.pred_stats);
+        let changed: FxHashSet<Id> = overlay.added.iter().chain(&overlay.deleted).map(|t| t[1]).collect();
+        for predicate in changed {
+            match Self::stat_of(&perms, predicate) {
+                Some(stat) => pred_stats.insert(predicate, stat),
+                None => pred_stats.remove(&predicate),
+            };
+        }
+        self.perms = std::sync::Arc::new(perms);
+        self.pred_stats = std::sync::Arc::new(pred_stats);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.string_blocks = Default::default();
+        }
+    }
+
+    /// The entry of [`compute_pred_stats`](Self::compute_pred_stats) for one predicate.
+    fn stat_of(perms: &[PermData; 6], predicate: Id) -> Option<PredStat> {
+        let distinct = |perm: Perm| {
+            let rows = perms[perm as usize].rows_in([predicate, Id::MIN, Id::MIN], [predicate, Id::MAX, Id::MAX]);
+            (rows.len(), rows.chunk_by(|a, b| a[1] == b[1]).count())
+        };
+        let (count, ndv_obj) = distinct(Perm::Pos);
+        let ndv_subj = if BUILT.contains(&Perm::Pso) { distinct(Perm::Pso).1 } else { count };
+        (count > 0).then_some(PredStat { count, ndv_subj, ndv_obj })
+    }
+
     /// Number of pending overlay entries (insertions + deletions) — the input to a
     /// compaction threshold policy (a fork costs O(this); folding it costs O(n)).
     pub fn overlay_len(&self) -> usize {
@@ -2218,6 +2280,10 @@ fn upper_bound(rows: &[[Id; 3]], key: &[Id; 3]) -> usize {
 #[cfg(test)]
 #[path = "store/overlay_deleted_tests.rs"]
 mod overlay_deleted_tests;
+
+#[cfg(test)]
+#[path = "store/fold_tests.rs"]
+mod fold_tests;
 
 #[cfg(test)]
 mod tests {
