@@ -22,10 +22,10 @@ use super::*;
 /// error instead, and [`Graph::open_all_named`] to find it out for every slot at once.
 pub struct NamedGraph(Slot);
 
-// The open graph stays inline: it is the common case, and boxing it would add a pointer hop.
-#[allow(clippy::large_enum_variant)]
+// Both graphs are boxed. Removing a named graph moves all that come after it in the list, and
+// must not move their contents: see `a_named_graph_is_small_to_move`.
 enum Slot {
-    Open(Graph),
+    Open(Box<Graph>),
     #[cfg(feature = "mmap")]
     Deferred(DeferredSlot),
 }
@@ -33,7 +33,7 @@ enum Slot {
 /// A store slot not yet opened through `&mut`.
 #[cfg(feature = "mmap")]
 struct DeferredSlot {
-    graph: std::sync::OnceLock<Graph>,
+    graph: std::sync::OnceLock<Box<Graph>>,
     pending: Box<PendingSlot>,
 }
 
@@ -66,11 +66,17 @@ pub(crate) mod slot_visits {
     }
 }
 
+// The named graphs that this thread has looked into, once for each time.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl NamedGraph {
     /// A named graph that is already open.
     #[inline]
     pub(crate) fn new(graph: Graph) -> Self {
-        Self(Slot::Open(graph))
+        Self(Slot::Open(Box::new(graph)))
     }
 
     /// A store slot that opens on first access.
@@ -100,6 +106,8 @@ impl NamedGraph {
     /// other graphs are unaffected.
     #[inline]
     pub fn try_graph(&self) -> std::io::Result<&Graph> {
+        #[cfg(test)]
+        LOOKS.set(LOOKS.get() + 1);
         match &self.0 {
             Slot::Open(graph) => Ok(graph),
             #[cfg(feature = "mmap")]
@@ -115,7 +123,7 @@ impl NamedGraph {
         if let Slot::Deferred(slot) = &mut self.0 {
             let graph = match slot.graph.take() {
                 Some(graph) => graph,
-                None => slot.pending.open()?,
+                None => Box::new(slot.pending.open()?),
             };
             self.0 = Slot::Open(graph);
         }
@@ -130,7 +138,7 @@ impl NamedGraph {
     pub(crate) fn try_into_graph(mut self) -> std::io::Result<Graph> {
         self.try_graph_mut()?;
         match self.0 {
-            Slot::Open(graph) => Ok(graph),
+            Slot::Open(graph) => Ok(*graph),
             #[cfg(feature = "mmap")]
             Slot::Deferred(_) => unreachable!("opened above"),
         }
@@ -139,10 +147,12 @@ impl NamedGraph {
     /// The graph when its slot is already open, without opening it.
     #[inline]
     pub(crate) fn opened(&self) -> Option<&Graph> {
+        #[cfg(test)]
+        LOOKS.set(LOOKS.get() + 1);
         match &self.0 {
             Slot::Open(graph) => Some(graph),
             #[cfg(feature = "mmap")]
-            Slot::Deferred(slot) => slot.graph.get(),
+            Slot::Deferred(slot) => slot.graph.get().map(|graph| &**graph),
         }
     }
 
@@ -205,7 +215,7 @@ impl DeferredSlot {
         if let Some(graph) = self.graph.get() {
             return Ok(graph);
         }
-        let graph = self.pending.open()?;
+        let graph = Box::new(self.pending.open()?);
         Ok(self.graph.get_or_init(|| graph))
     }
 }
