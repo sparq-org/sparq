@@ -2,7 +2,7 @@
 //! SPARQL scalar semantics come from the engine; custom argument scopes remain
 //! local to the expression call.
 
-use super::{Argument, EvalScope, NodeExpr};
+use super::{Argument, EvalScope, NodeExpr, SPARQL};
 use crate::model::{sh, ShapesModel};
 use crate::parameters::local_name;
 use crate::report::SeverityPolicy;
@@ -272,7 +272,7 @@ pub(super) fn parse(g: &GraphView, model: &ShapesModel, node: &Term) -> Option<F
 
     for (pred, object) in g.predicate_objects(node) {
         if let Term::NamedNode(iri) = &pred {
-            if let Some(name) = iri.as_str().strip_prefix("http://www.w3.org/ns/sparql#") {
+            if let Some(name) = iri.as_str().strip_prefix(SPARQL) {
                 let args = arguments(g, model, &object)?;
                 let expression = builtin_expression(name, args.len())?;
                 let query = crate::sparql::PreparedSelectExpr::build_expr("", &expression)?;
@@ -305,13 +305,7 @@ pub(super) fn parse(g: &GraphView, model: &ShapesModel, node: &Term) -> Option<F
         g.instances_of(&NamedNode::new_unchecked(sh("NamedParameterExpressionFunction")).into())
     {
         let params = g.objects(&function, &sh("parameter"));
-        let is_key = |p| {
-            op_object(g, p, "keyParameter")
-                .as_ref()
-                .and_then(parse_bool)
-                == Some(true)
-        };
-        let key_matches = params.iter().any(|p| is_key(p)
+        let key_matches = params.iter().any(|p| is_key(g, p)
             && matches!(g.object(p, &sh("path")), Some(Term::NamedNode(n)) if g.object(node, n.as_str()).is_some()));
         if key_matches {
             let body = g.object(&function, &sh("bodyExpression"))?;
@@ -433,15 +427,68 @@ fn parse_bool(term: &Term) -> Option<bool> {
     }
 }
 
-/// The value of an integer literal that is not negative.
+/// Validate the integer subtype before comparing with the size of a list.
+/// Any count larger than usize::MAX covers every possible input list.
 fn parse_count(term: &Term) -> Option<usize> {
-    match term {
-        Term::Literal(l) if sparq_core::is_integer_datatype(l.datatype().as_str()) => {
-            let count = u128::try_from(l.value().trim().parse::<i128>().ok()?).ok()?;
-            Some(usize::try_from(count).unwrap_or(usize::MAX))
-        }
-        _ => None,
+    let Term::Literal(l) = term else { return None };
+    let datatype = l.datatype();
+    let text = l.value();
+    if !sparq_core::is_integer_datatype(datatype.as_str())
+        || !sparq_core::numeric_literal_valid(text, datatype.as_str())
+    {
+        return None;
     }
+    if let Some(digits) = text.strip_prefix('-') {
+        return digits.bytes().all(|d| d == b'0').then_some(0);
+    }
+    Some(text.parse().unwrap_or(usize::MAX))
+}
+
+fn is_key(g: &GraphView, parameter: &Term) -> bool {
+    op_object(g, parameter, "keyParameter")
+        .as_ref()
+        .and_then(parse_bool)
+        == Some(true)
+}
+
+/// Check only predicates left over after recognizing the built-ins. Unknown
+/// predicates may annotate the call, but a declared function is another call.
+pub(super) fn conflicting_calls(
+    g: &GraphView,
+    properties: &rustc_hash::FxHashMap<&Term, usize>,
+    mut has_call: bool,
+) -> bool {
+    let list_class = NamedNode::new_unchecked(sh("ListParameterExpressionFunction")).into();
+    for (&predicate, &count) in properties {
+        if g.has_type(predicate, &sh("SPARQLFunction")) || g.is_instance_of(predicate, &list_class)
+        {
+            if has_call || count > 1 {
+                return true;
+            }
+            has_call = true;
+        }
+    }
+    // Multiple distinct key parameters may name the same function.
+    let named_class = NamedNode::new_unchecked(sh("NamedParameterExpressionFunction")).into();
+    for function in g.instances_of(&named_class) {
+        let mut matches = false;
+        let mut repeated = false;
+        for p in g.objects(&function, &sh("parameter")) {
+            if let Some(path) = g.object(&p, &sh("path")) {
+                if let Some(&count) = properties.get(&path) {
+                    matches |= is_key(g, &p);
+                    repeated |= count > 1;
+                }
+            }
+        }
+        if matches {
+            if has_call || repeated {
+                return true;
+            }
+            has_call = true;
+        }
+    }
+    false
 }
 
 /// Parses a custom `sh:SPARQLFunction` application `[ <funcIRI> ( args… ) ]`.

@@ -73,10 +73,14 @@ the focus; any other name resolves against a caller-supplied `Scope`, sq-u5rxj) 
 plus a custom `sh:SPARQLFunction` IRI applied to an RDF list of arguments
 (dispatched through the SPARQL engine with the ordered `sh:parameter` variables
 pre-bound). An unregistered function IRI is dropped (lenient), inferring nothing. So is an
-expression that names two functions (only `limit` and `offset` go together), gives a parameter
-two values, or has a `limit`, `offset` or `desc` of the wrong type. Queries in node
-expressions follow the pre-binding rules too: one that binds `$this`, a scope variable or a
-parameter itself is an error of `eval_node_expression_result`.
+expression that names two functions, gives a parameter two values, or has a
+`limit`, `offset` or `desc` of the wrong type. This includes conflicts between a
+built-in and a declared function. For compatibility, the engine accepts
+`limit` and `offset` together and accepts valid nonnegative values of integer
+subtypes. A limit larger than the input keeps the whole list, and an offset
+that large skips it. Queries in node expressions follow the pre-binding rules too.
+Binding `$this`, a scope variable or a parameter itself causes an error in
+`eval_node_expression_result`.
 
 **Caller-supplied variable scope (sq-u5rxj):** `eval_node_expression_with_scope(data,
 shapes, expr, focus, &Scope)` threads a `Scope` (`FxHashMap<String, Vec<Term>>`) of

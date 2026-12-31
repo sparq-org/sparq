@@ -958,3 +958,79 @@ fn an_expression_has_one_function_and_one_value_for_each_parameter() {
     let commented = "[shnex:count (4 5); rdfs:comment \"two\", \"deux\"]";
     assert_eq!(eval(commented).unwrap(), ints(&[2]));
 }
+
+#[test]
+fn slice_counts_respect_integer_facets_without_a_machine_word_limit() {
+    let nodes = "shnex:nodes (3 5 1)";
+    for parameter in ["shnex:limit", "shnex:offset"] {
+        for value in [
+            r#""2"^^xsd:negativeInteger"#,
+            r#""256"^^xsd:unsignedByte"#,
+            r#""0"^^xsd:positiveInteger"#,
+            r#""-2"^^xsd:integer"#,
+            r#"" 2"^^xsd:integer"#,
+        ] {
+            let expr = format!("[{nodes}; {parameter} {value}]");
+            assert!(eval(&expr).is_err(), "{expr}");
+        }
+    }
+    let huge = "1".repeat(50);
+    for (parameter, value, expected) in [
+        ("limit", huge.as_str(), vec![3, 5, 1]),
+        ("offset", huge.as_str(), vec![]),
+        ("limit", r#""+2"^^xsd:unsignedByte"#, vec![3, 5]),
+        ("offset", r#""-0"^^xsd:integer"#, vec![3, 5, 1]),
+    ] {
+        let expr = format!("[{nodes}; shnex:{parameter} {value}]");
+        assert_eq!(eval(&expr).unwrap(), ints(&expected), "{expr}");
+    }
+}
+
+#[test]
+fn ambiguous_function_calls_fail_across_namespaces() {
+    for expr in [
+        "shnex:count (1); sparql:bound (1)",
+        "sparql:bound (1); sparql:bound (2)",
+        "sparql:bound (1); sparql:abs (2)",
+        "sh:path ex:p; shnex:count (1)",
+        "sh:path ex:p, ex:q",
+        "sh:path ex:p; shnex:pathValues ex:q",
+        "shnex:pathValues ex:p; shnex:focusNode ex:a; sh:nodes ex:b",
+        r#"sh:select "SELECT (1 AS ?x) WHERE {}"; shnex:count (1)"#,
+        r#"sh:sparqlExpr "1"; shnex:count (1)"#,
+    ] {
+        assert!(eval(&format!("[{expr}]")).is_err(), "{expr}");
+    }
+    let commented = r#"[sparql:abs (-3); rdfs:comment "abs", "absolute"]"#;
+    assert_eq!(eval(commented).unwrap(), ints(&[3]));
+}
+
+#[test]
+fn declared_functions_cannot_compete_with_other_calls() {
+    let evaluate = |call| {
+        let shapes = graph(&format!(
+            r#"{FUNCTIONS}
+               ex:identity sh:parameter [sh:path ex:also; sh:keyParameter true],
+                                        [sh:path ex:optional] .
+               ex:double a sh:SPARQLFunction; sh:parameter [sh:path ex:arg];
+                   sh:select "SELECT ((?arg * 2) AS ?result) WHERE {{}}" .
+               ex:Decl ex:expr [{call}] ."#
+        ));
+        run(&graph(""), &shapes, &Scope::default())
+    };
+    for call in [
+        "ex:key 1; shnex:count (2)",
+        "ex:key 1, 2",
+        "ex:key 1; ex:optional 2, 3",
+        "ex:echo (1); ex:constant (2)",
+        "ex:double (1); sparql:abs (2)",
+        "ex:double (1), (2)",
+    ] {
+        assert!(evaluate(call).is_err(), "{call}");
+    }
+    assert_eq!(evaluate("ex:key 3; ex:also 4").unwrap(), ints(&[3]));
+    assert_eq!(
+        evaluate("ex:key 3; rdfs:comment 'one', 'two'").unwrap(),
+        ints(&[3])
+    );
+}

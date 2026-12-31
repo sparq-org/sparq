@@ -9,6 +9,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::Graph;
 #[cfg(feature = "query-budget")]
 use sparq_engine::QueryBudget;
+const SPARQL: &str = "http://www.w3.org/ns/sparql#";
 const SHNEX: &str = "http://www.w3.org/ns/shacl-node-expr#";
 #[path = "func.rs"]
 mod func;
@@ -273,7 +274,7 @@ fn parse_blank_node_expr(g: &GraphView, model: &ShapesModel, node: &Term) -> Opt
     if properties.is_empty() {
         return Some(NodeExpr::List(Vec::new()));
     }
-    if is_ambiguous(&properties) {
+    if properties.len() > 1 && is_ambiguous(g, &properties) {
         return None;
     }
     // Intersection / union: a SHACL list of member node expressions
@@ -353,24 +354,46 @@ const OTHER_PARAMETERS: [&str; 5] = ["desc", "else", "focusNode", "nodes", "then
 
 /// Whether an expression names two functions or gives a parameter two values, so that its
 /// meaning would depend on which one is read first. `limit` and `offset` go together.
-fn is_ambiguous(properties: &[(Term, Term)]) -> bool {
+fn is_ambiguous(g: &GraphView, properties: &[(Term, Term)]) -> bool {
     let mut seen = FxHashSet::default();
-    let names = properties
-        .iter()
-        .filter_map(|(predicate, _)| match predicate {
-            Term::NamedNode(p) => p
-                .as_str()
-                .strip_prefix(SHNEX)
-                .or_else(|| p.as_str().strip_prefix(crate::model::SH)),
-            _ => None,
-        });
-    for name in names {
-        if (KEYS.contains(&name) || OTHER_PARAMETERS.contains(&name)) && !seen.insert(name) {
-            return true;
+    let mut other = FxHashMap::default();
+    let mut calls = 0usize;
+    for (predicate, _) in properties {
+        let Term::NamedNode(p) = predicate else {
+            continue;
+        };
+        let iri = p.as_str();
+        let legacy = iri.strip_prefix(crate::model::SH);
+        if iri.starts_with(SPARQL) || matches!(legacy, Some("select" | "sparqlExpr")) {
+            calls += 1;
+            continue;
+        }
+        let name = match legacy {
+            Some("path") => "pathValues",
+            _ => iri.strip_prefix(SHNEX).or(legacy).unwrap_or_default(),
+        };
+        if KEYS.contains(&name) || OTHER_PARAMETERS.contains(&name) {
+            if !seen.insert(name) {
+                return true;
+            }
+            if KEYS.contains(&name) {
+                calls += 1;
+            }
+        } else {
+            *other.entry(predicate).or_default() += 1;
         }
     }
-    let functions = KEYS.iter().filter(|key| seen.contains(*key)).count();
-    functions > 1 + usize::from(seen.contains("limit") && seen.contains("offset"))
+    if seen.contains("limit") && seen.contains("offset") {
+        calls -= 1;
+    }
+    // parse_nodes_input accepts these two spellings for the same input.
+    if (seen.contains("pathValues") || seen.contains("filterShape"))
+        && seen.contains("nodes")
+        && seen.contains("focusNode")
+    {
+        return true;
+    }
+    calls > 1 || (!other.is_empty() && func::conflicting_calls(g, &other, calls == 1))
 }
 
 /// The input/start node expression of a path / filter expression, defaulting to
