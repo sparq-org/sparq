@@ -1,0 +1,14 @@
+{
+ "pr": 8342,
+ "sha": "cdf8b005a88d6feb6199963c765c0d66a1657a93",
+ "title": "fix(gui): links in the desktop app open in the system browser",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
+ "joined": "2026-12-31T04:13:15.995003+00:00",
+ "hold_from": "2026-12-31T04:13:15.995003+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
