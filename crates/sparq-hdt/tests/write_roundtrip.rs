@@ -450,18 +450,38 @@ fn count_scratch_nt() -> usize {
         .unwrap_or(0)
 }
 
-/// sq-ashy: the direct encoder's bytes equal what the upstream `hdt`
-/// crate's own builder + writer (`Hdt::read_nt` over the equivalent N-Triples, then
-/// `Hdt::write`) produces — proving the direct PFC + BitmapTriples encode is the
-/// SAME standard archive, not merely something our own reader happens to accept.
-///
-/// Two pieces are compared byte-for-byte: (1) the WHOLE FourSectDict section (the PFC
-/// dictionary — control info + four sections + every CRC), and (2) the BitmapTriples
-/// PAYLOAD (`bitmap_y` / `bitmap_z` / `sequence_y` / `sequence_z`). The global preamble
-/// and header are skipped (ours is file-path-independent; `read_nt`'s embeds a
-/// canonical `file://` IRI + size metadata). The triples CONTROL-INFO preamble is
-/// left out because the upstream `ControlInfo::bitmap_triples` stores its `order` /
-/// `numTriples` properties in a `HashMap`, which writes them in another order on every run.
+/// The dictionary and the triples are the bytes that hdt-java writes for the same data, so that
+/// it and hdt-cpp can read them. `books-hdt-java.hdt` comes from hdt-java 3.0.10. No term is a
+/// subject and an object here, so one section of the dictionary is empty.
+#[test]
+fn save_writes_the_bytes_of_hdt_java() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let nt = std::fs::read_to_string(fixtures.join("books.nt")).unwrap();
+    let graph = Graph::load_str(&nt, "ntriples").unwrap();
+    let java = std::fs::read(fixtures.join("books-hdt-java.hdt")).unwrap();
+    let loaded = sparq_hdt::load_reader(&java[..]).unwrap();
+    assert_eq!(triple_set(&loaded), triple_set(&graph));
+    assert_eq!(payloads(&saved(&graph)), payloads(&java));
+}
+
+/// These bytes too are those of hdt-java 3.0.10.
+#[test]
+fn save_writes_an_empty_graph_like_hdt_java() {
+    let bytes = saved(&Graph::load_str("", "ntriples").unwrap());
+    let section = [
+        2, 128, 128, 144, 104, 1, 0, 129, 229, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let bits = [1, 128, 156, 0, 0, 0, 0];
+    let ids = [1, 0, 128, 226, 0, 0, 0, 0];
+    let expected = [section.repeat(4), [bits.repeat(2), ids.repeat(2)].concat()];
+    assert_eq!(payloads(&bytes), expected);
+    assert!(sparq_hdt::load_reader(&bytes[..]).unwrap().is_empty());
+}
+
+/// sq-ashy: the direct encoder writes what the upstream `hdt` crate's own builder + writer
+/// (`Hdt::read_nt` over the equivalent N-Triples, then `Hdt::write`) produces, but for the
+/// two mistakes there that `UPSTREAM.md` lists as item 5. The first bitmap has one of them
+/// and is left out here. The other one needs an empty section, and these graphs have none.
 #[test]
 fn direct_encode_matches_upstream_builder() {
     assert_matches_upstream(ZOO);
@@ -515,52 +535,37 @@ fn assert_matches_upstream(nt: &str) {
         .write(&mut oracle_bytes)
         .expect("upstream Hdt::write");
 
-    // (1) The dictionary section (from its `$HDT`\x03 control info up to the triples
-    // `$HDT`\x04 control info) must be byte-for-byte identical.
-    let d_dict = section(&direct_bytes, 3, 4);
-    let o_dict = section(&oracle_bytes, 3, 4);
-    assert_eq!(
-        d_dict, o_dict,
-        "FourSectDict PFC bytes must match the upstream builder's exactly"
-    );
-
-    // (2) The triples PAYLOAD — everything after the (non-deterministically ordered)
-    // triples control-info preamble — must be byte-for-byte identical.
-    let d_tp = triples_payload(&direct_bytes);
-    let o_tp = triples_payload(&oracle_bytes);
-    assert_eq!(
-        d_tp, o_tp,
-        "BitmapTriples payload bytes must match the upstream builder's exactly"
-    );
+    let [direct_dictionary, direct_triples] = payloads(&direct_bytes);
+    let [oracle_dictionary, oracle_triples] = payloads(&oracle_bytes);
+    assert_eq!(direct_dictionary, oracle_dictionary);
+    assert_eq!(after_bitmap(&direct_triples), after_bitmap(&oracle_triples));
 }
 
-/// The bytes of the section whose control-info type is `start_type`, up to (but not
-/// including) the next `$HDT` cookie carrying control-info type `end_type`. Control
-/// types: 1 global, 2 header, 3 dictionary, 4 triples.
-fn section(bytes: &[u8], start_type: u8, end_type: u8) -> &[u8] {
-    let start = cookie_of_type(bytes, start_type, 0).expect("start control info");
-    let end = cookie_of_type(bytes, end_type, start + 4).expect("end control info");
-    &bytes[start..end]
+/// The bytes of the dictionary and of the triples, without the control info of either. What
+/// that says differs from one writer to the next.
+fn payloads(bytes: &[u8]) -> [Vec<u8>; 2] {
+    let dictionary = cookie_of_type(bytes, 3, 0).expect("dictionary control info");
+    let triples = cookie_of_type(bytes, 4, dictionary).expect("triples control info");
+    [&bytes[dictionary..triples], &bytes[triples..]].map(|part| {
+        // The cookie and the type, two texts that end with a zero, and a checksum.
+        let zeros = (5..part.len()).filter(|&i| part[i] == 0);
+        part[zeros.take(2).last().unwrap() + 3..].to_vec()
+    })
 }
 
-/// The BitmapTriples PAYLOAD: the bytes AFTER the triples (`$HDT`\x04) control-info
-/// preamble, which ends at the SECOND null terminator following the cookie (the
-/// `format` string's, then the properties string's). The preamble's property order is
-/// non-deterministic, but the payload (`bitmap_y` / `bitmap_z` / `sequence_y` /
-/// `sequence_z` + their CRCs) is fully determined by the sorted triple ids.
-fn triples_payload(bytes: &[u8]) -> &[u8] {
-    let start = cookie_of_type(bytes, 4, 0).expect("triples control info");
-    // Skip cookie (4) + type (1), then the two null-terminated strings (format, props).
-    let mut p = start + 5;
-    let mut nulls = 0;
-    while p < bytes.len() && nulls < 2 {
-        if bytes[p] == 0 {
-            nulls += 1;
+/// What follows the bitmap at the start of `bytes`.
+fn after_bitmap(bytes: &[u8]) -> &[u8] {
+    let mut bits = 0;
+    let mut at = 1;
+    loop {
+        bits |= usize::from(bytes[at] & 0x7f) << (7 * (at - 1));
+        at += 1;
+        if bytes[at - 1] & 0x80 != 0 {
+            break;
         }
-        p += 1;
     }
-    // After the second null comes the CRC16 (2 bytes) of the control info; skip it too.
-    &bytes[p + 2..]
+    // A checksum of one byte before the bits, and one of four bytes after them.
+    &bytes[at + 1 + bits.div_ceil(8) + 4..]
 }
 
 /// Position of the `$HDT` cookie at/after `from` whose following control-type byte is

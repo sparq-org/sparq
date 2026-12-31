@@ -223,7 +223,14 @@ fn build_dict_and_triples(graph: &Graph) -> Result<(FourSectDict, Vec<[u32; 3]>)
             ids[slot] = (before + count) as u32;
         }
         sorted.dedup_by_key(|&mut (term, _)| term);
-        DictSectPFC::compress_iter(sorted.iter().map(|&(term, _)| term), count, BLOCK_SIZE)
+        let terms = sorted.iter().map(|&(term, _)| term);
+        let mut section = DictSectPFC::compress_iter(terms, count, BLOCK_SIZE);
+        if count == 0 {
+            // The list of blocks ends with the end of the last one. hdt-cpp looks for that in an
+            // empty section too, and the `hdt` crate leaves it out there.
+            section.sequence = Sequence::new(&[0]);
+        }
+        section
     };
     let mut nodes = vec![0u32; slots.len()];
     let mut predicate_ids = vec![0u32; slots.len()];
@@ -389,10 +396,10 @@ impl BitmapTriples {
             }
             section.objects.push(o);
         }
-        section.last_predicate.push(true);
-        section.last_object.push(true);
-        // The `hdt` crate fills up the last word here, and only here.
-        section.last_predicate.len = section.last_predicate.len.next_multiple_of(64);
+        if !triples.is_empty() {
+            section.last_predicate.push(true);
+            section.last_object.push(true);
+        }
         section
     }
 

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **HDT files that other programs can read.** hdt-java refused every file that
+  `sparq_hdt::save` and `sparq-cli` wrote, and hdt-cpp refused those with an empty section in
+  the dictionary, for example without a term that is both a subject and an object. Two lengths
+  in the file were wrong. Dictionary and triples are now written the way hdt-java writes them.
+  sparq still reads the older files; to use one with another program, load it and save it again.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

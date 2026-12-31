@@ -1200,8 +1200,9 @@ Rules that follow:
   layouts are rejected with an error.
 - **Writing HDT is opt-in** (`sparq-hdt`'s `write` feature): `save(&graph, path)` emits the
   same standard v1.0 layout, encoded straight from the graph's dictionary and triple ids.
-  The same graph always gives the same bytes. HDT carries a single default graph, so `save`
-  ignores named graphs.
+  hdt-java and hdt-cpp read these files. Of those saved by sparq 0.2.0 or older hdt-java refuses
+  all and hdt-cpp some: load such a file with sparq and save it again. The same graph always gives the same bytes. HDT
+  carries a single default graph, so `save` ignores named graphs.
 - **`load_dataset` is in-memory only.** Numeric/temporal filter caches are built on load
   in all in-memory paths; `into_compressed()` / `load_str_compressed()` trade a small
   per-scan decode for ~2.5× more triples per byte of RAM (browser target).

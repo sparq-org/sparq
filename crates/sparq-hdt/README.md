@@ -72,12 +72,11 @@ export direction over `save` (sq-8ju74).
 - **Writing** (opt-in `write` feature): `save(&graph, path)` serialises a `Graph` to a
   standard-layout `.hdt` (or `.hdt.gz`/`.hdt.zst`/`.hdt.bz2`, chosen by the output
   extension), encoding the HDT sections **directly** from sparq's in-memory dictionary +
-  triple ids (`src/encode.rs`) — no temporary N-Triples file, no text re-parse. The bytes
-  are interoperable standard HDT v1.0; the PFC dictionary and the BitmapTriples payload are
-  byte-for-byte identical to the upstream builder's output (proven in
-  `tests/write_roundtrip.rs`). HDT carries a single default graph, so named graphs are
-  ignored. HDT can't hold a triple term or the character U+0000: `save` then returns
-  `Error::Term` and leaves an existing file as it was.
+  triple ids (`src/encode.rs`) — no temporary N-Triples file, no text re-parse. hdt-java
+  and hdt-cpp can read the files (hdt-cpp can't read an empty graph, whoever wrote it). Of
+  the files saved by sparq 0.2.0 or older hdt-java refuses all and hdt-cpp some: load such a
+  file with sparq and save it again. HDT carries a single default graph, so named graphs are ignored. HDT can't hold a triple term or
+  the character U+0000: `save` then returns `Error::Term` and leaves an existing file as it was.
 
 ## Validation
 
@@ -88,9 +87,8 @@ its N-Triples rendering loaded through sparq's own parser; and a term-zoo N-Trip
 literals) round-tripped through a generated HDT archive must match sparq's direct N-Triples
 load. `tests/write_roundtrip.rs` (the `write` feature): a saved-then-reloaded `Graph` must
 equal the original term set over the term zoo, a multi-block graph, the empty graph, all
-three compression containers, and the upstream-oracle load path — and one test asserts the
-encoder's FourSectDict PFC bytes and BitmapTriples payload are byte-for-byte identical to the
-upstream builder's output (`Hdt::read_nt` + `Hdt::write`).
+three compression containers, and the upstream-oracle load path. The dictionary and triples
+that `save` writes must also be the bytes of `books-hdt-java.hdt`, a file from hdt-java 3.0.10.
 
 ## Load throughput
 

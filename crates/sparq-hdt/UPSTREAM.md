@@ -16,6 +16,7 @@ their CURRENT status against `hdt` master / 0.7.x.
 > - **`read_nt` stores literal lexical forms N-Triples-ESCAPED (spec says raw) —
 >   DOCUMENTED LIMITATION (sq-qalqs).** See item 3.
 > - **Checksums with a slow table — NOT YET PROPOSED.** See item 4.
+> - **Files that hdt-java and hdt-cpp refuse — NOT YET PROPOSED.** See item 5.
 
 ---
 
@@ -175,3 +176,20 @@ that way in 0.8.0, and so are the writers.
 **Decision.** There is no `load_unchecked` in this crate. It would save about as much as the
 faster table does, and a damaged file would load as wrong data without an error. What is
 left to do is the change in `hdt`.
+
+---
+
+## Item 5 — hdt-java and hdt-cpp refuse the files that `Hdt::write` makes — NOT YET PROPOSED
+
+**Finding (`hdt` 0.7.3 against hdt-java 3.0.10 and hdt-cpp 1.3.3, 2026-12-31).** Two lengths are
+wrong:
+
+- `bitmap_y` gets the length of its last word, a multiple of 64, where it should get the number of
+  subject and predicate pairs. hdt-java compares that with the length of `sequence_y` and stops
+  with "Adjacency list bitmap and array should have the same size".
+- An empty section of the dictionary, for example without a term that is a subject and an object,
+  gets an empty list of blocks. The list should have one entry, the end of the last block.
+  hdt-cpp stops with "Trying to get an element bigger than the array".
+
+`encode.rs` had both, because it wrote the same bytes as `Hdt::write`. It now writes those of
+hdt-java. The files that `hdt` 0.8.0 writes are refused with the same two messages.
