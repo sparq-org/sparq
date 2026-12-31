@@ -2711,8 +2711,8 @@ fn derive_id(inputs: &ProofInputs) -> Option<CircuitId> {
         // public-input reconstruction + canonical-vk recompute pin, so declaring
         // another member (e.g. the integer member for boolean inputs, which share
         // a public layout but NOT a relation) cannot byte-match a real proof. The
-        // fail-closed `(method × circuit)` legality is `crate::dispatch` (sq-cfmv);
-        // the host wiring that gives the verifier the method is sq-j506.
+        // fail-closed `(method × circuit)` legality is `crate::dispatch` (sq-cfmv),
+        // against the method `crate::method_auth` authenticates.
         #[cfg(feature = "dual-leaf")]
         ProofInputs::FilterValueDl { .. }
         | ProofInputs::FilterValueDlF64 { .. }
@@ -3431,10 +3431,8 @@ enum HiddenOnlyMethod {
 /// the authenticated map — `prefilter_manifest_structure` calls it as its stage
 /// 2d, ahead of the stage-1 query-binding gates, and the `extended-fragment`
 /// routing calls it ahead of `bind_fragment_scans`. The value-lane pin REPORT
-/// ([`crate::value_pin::value_lane_pin_report`]) also uses it, because it needs
-/// the authenticated methods of a manifest the full pre-filter would refuse
-/// outright at stage 0 (a value-lane sub-proof is unconditionally refused there,
-/// and that refusal is unchanged).
+/// (`crate::value_pin::value_lane_pin_report`, tests only) also uses it, because it
+/// reports on a manifest without running the other stages.
 ///
 /// In particular, because no proof is verified here, a HIDDEN-ONLY commitment's
 /// entry is the method its declared hidden-issuer message SELECTS — the method a
@@ -10346,9 +10344,9 @@ fn reconstruct_public_inputs(
         // lexical_component, TYPE_CODE_LITERAL)`; the verifier reconstructs the
         // SAME public-input vector the prover serialized, so a `filter_value_dl_int`
         // sub-proof's bb verification runs. (Like the other FILTER members, this is
-        // the public-input SERIALIZATION; the `(method, circuit)` legality + the
-        // scan-binding gate are the dispatch matrix `crate::dispatch` (sq-cfmv) and
-        // the host-encoding wiring (sq-j506), gated behind sq-qhy4.)
+        // the public-input SERIALIZATION; the `(method, circuit)` legality is
+        // `crate::dispatch` (sq-cfmv), and the binding to a scan row and to the
+        // query is `crate::value_obligation`. NOT externally audited, sq-qhy4.)
         #[cfg(feature = "dual-leaf")]
         ProofInputs::FilterValueDl { operand_enc, op, bound, datatype_const, expected, .. } => {
             push_field(&mut out, operand_enc, proof, "operand_enc")?;

@@ -69,9 +69,9 @@
 //! lane rests on TRUSTED-ISSUER HONESTY, not machine enforcement; the §6
 //! co-binding here binds honest sparq ingest only. The §13 rule set is itself
 //! registered as an OPEN external-audit obligation (gap CR-G8 / sq-qhy4).
-//! Nothing here is a soundness or privacy guarantee. Host half ONLY — the
-//! `filter_value_dl_datetime` circuit member is the paired follow-on bead
-//! (sq-wz99x); no circuit/verifier change lands here.
+//! Nothing here is a soundness or privacy guarantee. Host half ONLY: the paired
+//! circuit member is `filter_value_dl_datetime` (`zk/compose`, sq-wz99x), and
+//! the verifier is in `sparq-zk-compose`.
 
 use crate::dual_leaf::{DualLeafComponents, DualLeafError};
 use crate::field::{field_from_hash_bytes, Fr};

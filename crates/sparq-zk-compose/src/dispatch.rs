@@ -503,7 +503,7 @@ fn lane_table() -> &'static [LaneRow] {
             // The decimal lanes carry the SCALE in the constant, and the member
             // id does not carry `fd` (`CircuitId::FilterValueDlDecimal` is a unit
             // variant), so every encodable scale is a row. The scale a relying
-            // party expects must still be PINNED verifier-side (sq-j506); this
+            // party expects is pinned separately, by `crate::value_pin`; this
             // table only decides lane-vs-member.
             for fd in 1..=DECIMAL_SCALE_MAX {
                 rows.push(LaneRow {
@@ -610,13 +610,14 @@ fn value_lane_field_hexes(
 ///
 /// PRECONDITION, stated plainly: this is a HOST-side boundary on what this crate
 /// builds, renders and proves, plus a structural pre-filter refusal verifier-side.
-/// The verifier now does AUTHENTICATE the commitment method from the issuer
-/// signature ([`crate::method_auth`]) and can compute the member, lane, scale and
-/// bound a value-lane sub-proof would need ([`crate::value_pin`]) — but the
-/// value-lane verifier GATES are still CLOSED: `verifier.rs` refuses every
-/// value-lane sub-proof unconditionally at stage 0, and its stage-2 binding edges
-/// and `filter_edge_true` are unchanged. Neither a check here nor a computed pin
-/// makes a value-lane proof verifier-enforced.
+/// It decides the lane against the member and nothing else, so passing it does not
+/// make a value-lane proof acceptable. For that, FLAT verification authenticates
+/// the commitment method from the issuer signature ([`crate::method_auth`]),
+/// derives from the query text which value obligations exist
+/// ([`crate::value_obligation`]), and requires the sub-proof to discharge one with
+/// the pinned member, lane, scale, operator and bound ([`crate::value_pin`]).
+/// Stage 0 refuses V1 value members, and under extended verification every value
+/// member.
 #[cfg(feature = "dual-leaf")]
 pub fn check_lane_const_for_member(
     circuit: &CircuitId,

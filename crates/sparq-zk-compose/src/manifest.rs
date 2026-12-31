@@ -1026,9 +1026,10 @@ pub enum CircuitId {
     /// slot_a, slot_b]` (see [`ProofInputs::JoinEq`]); the join VALUE, both graphs'
     /// contents, the two joined rows, and the blinder are PRIVATE.
     ///
-    /// This is SCHEMA ONLY (sq-fi03, step 3). The verifier gate `bind_joins`
-    /// (public-input reconstruction + canonical-vk + the `UnboundJoin` query
-    /// binding) is step 4 (sq-sfsi) and is NOT wired here.
+    /// This variant is the SCHEMA (sq-fi03, step 3). The gate is `bind_joins` in
+    /// [`crate::verifier`] (sq-sfsi): commitment matching and the slot binding to
+    /// the query. The sub-proof loop does the public-input reconstruction and the
+    /// canonical-vk check, as for every member.
     // sq-bwwl / sq-fi03 (step 3): hidden cross-credential JOIN member.
     JoinEq { n_a: u32, n_b: u32 },
     /// `path_reach_d{d}_k{k}_n{n}` — BOUNDED-DEPTH property-path reachability
@@ -1737,8 +1738,8 @@ impl ProofInputs {
 /// outside the reachable handle band and therefore outside this member's
 /// `{0, 1}` constraint (and outside the other value-lane members' `u64` range
 /// decomposition). A relying party must additionally PIN `datatype_const` to this
-/// constant for the lane it expects — that verifier-side binding is the sq-j506
-/// wiring, not a property of the constant.
+/// constant for the lane it expects — that is a check of the verifier
+/// ([`crate::value_pin`]), not a property of the constant.
 ///
 /// # Unlike the V1 boolean lane, this one has its OWN member
 ///
@@ -3113,8 +3114,9 @@ mod holder_binding_tests {
 
 /// sq-bwwl / sq-fi03 (step 3): schema tests for the hidden
 /// cross-credential JOIN manifest types — `CircuitId::JoinEq`,
-/// `ProofInputs::JoinEq`, and `JoinEdge`. SCHEMA ONLY: the `bind_joins` verifier
-/// gate (commitment binding + `UnboundJoin` query binding) is step 4 (sq-sfsi).
+/// `ProofInputs::JoinEq`, and `JoinEdge`. SCHEMA ONLY: the `bind_joins` gate
+/// (commitment binding + slot binding, sq-sfsi) is tested in
+/// `tests/join_gates.rs` and `tests/join_forge.rs`.
 #[cfg(test)]
 mod join_schema_tests {
     use super::*;
