@@ -19,8 +19,94 @@ pub(crate) struct Postings {
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Places {
     /// For each row, where its part of `offsets` ends.
-    ends: Vec<u32>,
+    ends: Ends,
     offsets: Vec<u32>,
+}
+
+/// Ascending numbers. While the last one fits into four bytes, each takes four.
+#[derive(Debug, Clone, PartialEq)]
+enum Ends {
+    Short(Vec<u32>),
+    // In a box, this one makes the lists of the other kind no larger.
+    #[allow(clippy::box_collection)]
+    Long(Box<Vec<usize>>),
+}
+
+impl Default for Ends {
+    fn default() -> Self {
+        Self::Short(Vec::new())
+    }
+}
+
+impl Ends {
+    /// An empty list with room for so many numbers up to `last`.
+    fn with_capacity(numbers: usize, last: usize) -> Self {
+        match u32::try_from(last) {
+            Ok(_) => Self::Short(Vec::with_capacity(numbers)),
+            Err(_) => Self::Long(Box::new(Vec::with_capacity(numbers))),
+        }
+    }
+
+    fn get(&self, at: usize) -> usize {
+        match self {
+            Self::Short(ends) => ends[at] as usize,
+            Self::Long(ends) => ends[at],
+        }
+    }
+
+    fn push(&mut self, end: usize) {
+        if u32::try_from(end).is_err() {
+            self.widen();
+        }
+        match self {
+            Self::Short(ends) => ends.push(end as u32),
+            Self::Long(ends) => ends.push(end),
+        }
+    }
+
+    fn pop(&mut self) {
+        match self {
+            Self::Short(ends) => _ = ends.pop(),
+            Self::Long(ends) => _ = ends.pop(),
+        }
+    }
+
+    /// Appends the numbers of another list, each with `more` added.
+    fn append(&mut self, later: &Self, more: usize) {
+        let Some(last) = later.len().checked_sub(1) else {
+            return;
+        };
+        let later = |at| later.get(at) + more;
+        if u32::try_from(later(last)).is_err() {
+            self.widen();
+        }
+        match self {
+            Self::Short(ends) => ends.extend((0..=last).map(|at| later(at) as u32)),
+            Self::Long(ends) => ends.extend((0..=last).map(later)),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Short(ends) => ends.len(),
+            Self::Long(ends) => ends.len(),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Short(ends) => ends.capacity() * std::mem::size_of::<u32>(),
+            Self::Long(ends) => {
+                std::mem::size_of::<Vec<usize>>() + ends.capacity() * std::mem::size_of::<usize>()
+            }
+        }
+    }
+
+    fn widen(&mut self) {
+        if let Self::Short(ends) = self {
+            *self = Self::Long(Box::new(ends.iter().map(|&end| end as usize).collect()));
+        }
+    }
 }
 
 impl Postings {
@@ -31,7 +117,7 @@ impl Postings {
     /// An empty list with room for so many rows and, if it is to record positions, offsets.
     fn with_capacity(rows: usize, offsets: Option<usize>) -> Self {
         let places = |offsets| Places {
-            ends: Vec::with_capacity(rows),
+            ends: Ends::with_capacity(rows, offsets),
             offsets: Vec::with_capacity(offsets),
         };
         Self {
@@ -51,12 +137,10 @@ impl Postings {
         self.rows[last].1 += 1;
         if let Some(Places { ends, offsets }) = self.places.as_deref_mut() {
             offsets.push(offset);
-            let end = offsets.len() as u32;
-            if new {
-                ends.push(end);
-            } else {
-                ends[last] = end;
+            if !new {
+                ends.pop();
             }
+            ends.push(offsets.len());
         }
     }
 
@@ -64,10 +148,7 @@ impl Postings {
     fn append(&mut self, other: Self) {
         self.rows.extend(other.rows);
         if let (Some(places), Some(other)) = (&mut self.places, other.places) {
-            let before = places.offsets.len() as u32;
-            places
-                .ends
-                .extend(other.ends.iter().map(|end| before + end));
+            places.ends.append(&other.ends, places.offsets.len());
             places.offsets.extend(other.offsets);
         }
     }
@@ -85,7 +166,7 @@ impl Postings {
             sorted.rows.push(self.rows[at]);
             if let Some(places) = &mut sorted.places {
                 places.offsets.extend(self.offsets(at));
-                places.ends.push(places.offsets.len() as u32);
+                places.ends.push(places.offsets.len());
             }
         }
         *self = sorted;
@@ -101,14 +182,15 @@ impl Postings {
         let Some(places) = &self.places else {
             return &[];
         };
-        let end = places.ends[at] as usize;
+        let end = places.ends.get(at);
         &places.offsets[end - self.rows[at].1 as usize..end]
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
         let places = self.places.as_ref().map_or(0, |places| {
             std::mem::size_of::<Places>()
-                + (places.ends.capacity() + places.offsets.capacity()) * std::mem::size_of::<u32>()
+                + places.ends.heap_bytes()
+                + places.offsets.capacity() * std::mem::size_of::<u32>()
         });
         self.rows.capacity() * std::mem::size_of::<Row>() + places
     }
@@ -354,6 +436,48 @@ mod tests {
                 let expected = 8 * rows + if positions { places } else { 0 };
                 assert_eq!(joined.heap_bytes(), expected, "{name} {positions}");
             }
+        }
+    }
+
+    /// The ends of lists that are too long for a test: up to the last number that fits into four
+    /// bytes, and past it.
+    #[test]
+    fn ends_can_be_large() {
+        let numbers = |ends: &Ends| (0..ends.len()).map(|at| ends.get(at)).collect::<Vec<_>>();
+        let most = u32::MAX as usize;
+        let short = Ends::Short(vec![7, u32::MAX - 1]);
+
+        let mut ends = Ends::Short(Vec::with_capacity(4));
+        for end in [3, most, most + 1, 2 * most] {
+            ends.push(7);
+            ends.pop();
+            assert_eq!(matches!(ends, Ends::Long(_)), end > most + 1);
+            ends.push(end);
+            assert_eq!(ends.get(ends.len() - 1), end);
+        }
+        assert_eq!(numbers(&ends), [3, most, most + 1, 2 * most]);
+        let Ends::Long(long) = &ends else {
+            unreachable!()
+        };
+        assert_eq!(ends.heap_bytes(), 24 + 8 * long.capacity());
+
+        for (before, last) in [(1, most), (2, most + 1), (most, 2 * most - 1)] {
+            let mut ends = Ends::with_capacity(4, last);
+            let capacity = ends.heap_bytes();
+            ends.append(&Ends::Short(vec![0, 1]), 0);
+            ends.append(&short, before);
+            ends.append(&Ends::default(), before);
+            assert_eq!(numbers(&ends), [0, 1, before + 7, last]);
+            assert_eq!(ends.heap_bytes(), capacity, "no spare memory");
+            assert_eq!(matches!(ends, Ends::Short(_)), last == most);
+
+            // The same without the right capacity.
+            let mut other = Ends::Short(vec![0, 1]);
+            other.append(&short, before);
+            assert_eq!(numbers(&other), numbers(&ends));
+            let mut twice = Ends::default();
+            twice.append(&other, 0);
+            assert_eq!(numbers(&twice), numbers(&ends));
         }
     }
 

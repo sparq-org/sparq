@@ -156,6 +156,14 @@ fn a_companion_needs_one_match_that_it_can_belong_to() {
             Err("?t has no text:matches"),
         ),
         (
+            format!("{ant} . {path} . VALUES ?x {{ 1 }} ?t text:score ?s"),
+            Err("?t has no text:matches"),
+        ),
+        (
+            format!("{ant} . VALUES ?x {{ 1 }} {bee} . {path} . ?t text:score ?s"),
+            Ok(1),
+        ),
+        (
             format!("{ant} . {path} . ?t text:scores ?s"),
             Err("unknown magic predicate"),
         ),

@@ -78,7 +78,8 @@ use crate::index::TextIndex;
 use crate::vocab;
 use oxrdf::{BlankNode, Literal};
 use spargebra::algebra::{
-    AggregateExpression, Expression, GraphPattern, OrderExpression, PropertyPathExpression,
+    AggregateExpression, Expression, Function, GraphPattern, OrderExpression,
+    PropertyPathExpression,
 };
 use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern, Variable};
 use spargebra::Query;
@@ -270,7 +271,12 @@ fn for_each_part(
                         part => joined.push(part),
                     }
                 }
-                unite(&mut joined)?;
+                // Anything but a path ends the block.
+                let in_block =
+                    |p: &&mut _| matches!(p, GraphPattern::Bgp { .. } | GraphPattern::Path { .. });
+                for block in joined.split_mut(|part| !in_block(part)) {
+                    unite(block)?;
+                }
                 patterns.extend(joined);
             }
             GraphPattern::Union { left, right }
@@ -320,10 +326,10 @@ fn for_each_part(
 }
 
 /// Moves each `text:score` and the like to the match that it is about, if that is in another of
-/// these parts of a join. A property path between the two ends the first basic graph pattern, so
-/// they can be in two although they are in one block of the query.
-fn unite(joined: &mut [&mut GraphPattern]) -> Result<(), String> {
-    let mut blocks: Vec<&mut Vec<TriplePattern>> = joined
+/// the basic graph patterns of this block of the query. A property path between the two ends the
+/// first basic graph pattern, so they can be in two of them.
+fn unite(block: &mut [&mut GraphPattern]) -> Result<(), String> {
+    let mut blocks: Vec<&mut Vec<TriplePattern>> = block
         .iter_mut()
         .filter_map(|part| match &mut **part {
             GraphPattern::Bgp { patterns } => Some(patterns),
@@ -652,11 +658,18 @@ fn split(patterns: Vec<TriplePattern>) -> Result<(Vec<TriplePattern>, Vec<MatchR
     Ok((rest, reqs))
 }
 
-/// A literal that a `text:` pattern matches, and its score unless it is a `text:phrase`.
-type Match = (Literal, Option<f32>);
+/// A literal that a `text:` pattern matches.
+struct Match {
+    literal: Literal,
+    /// None for a `text:phrase`.
+    score: Option<f32>,
+    /// Zero if the literal is the object of a triple, else in how many triple terms, one inside
+    /// the other, it stands at most.
+    depth: usize,
+}
 
 /// The ordinary patterns of a BGP, joined with a table of matches for each request. With `check`
-/// a match has to be an object in the graph.
+/// a match has to be in a triple of the graph.
 fn join(
     rest: Vec<TriplePattern>,
     tables: Vec<(MatchReq, Vec<Match>)>,
@@ -665,29 +678,24 @@ fn join(
     let mut out = GraphPattern::Bgp { patterns: rest };
     for (request, matches) in tables {
         let scored = request.score.is_some();
-        let row = |(literal, score): Match| {
-            let mut row = vec![Some(GroundTerm::Literal(literal))];
+        let depth = matches.iter().map(|found| found.depth).max();
+        let row = |found: Match| {
+            let mut row = vec![Some(GroundTerm::Literal(found.literal))];
             if scored {
-                let score = score.expect("text:score only attaches to scored match requests");
+                let score =
+                    (found.score).expect("text:score only attaches to scored match requests");
                 row.push(Some(GroundTerm::Literal(Literal::from(f64::from(score)))));
             }
             row
         };
-        let anywhere = TriplePattern {
-            subject: BlankNode::default().into(),
-            // A name that no query has.
-            predicate: Variable::new_unchecked(BlankNode::default().into_string()).into(),
-            object: request.var.clone().into(),
-        };
+        let anywhere = check.then(|| in_a_triple(&request.var, depth.unwrap_or(0)));
         let mut values = GraphPattern::Values {
             variables: std::iter::once(request.var).chain(request.score).collect(),
             bindings: matches.into_iter().map(row).collect(),
         };
-        if check {
+        if let Some(expr) = anywhere {
             values = GraphPattern::Filter {
-                expr: Expression::Exists(Box::new(GraphPattern::Bgp {
-                    patterns: vec![anywhere],
-                })),
+                expr,
                 inner: Box::new(values),
             };
         }
@@ -701,4 +709,44 @@ fn join(
         };
     }
     out
+}
+
+/// Whether the value of a variable is the object of a triple, or of a triple term in at most
+/// `depth` others.
+fn in_a_triple(literal: &Variable, depth: usize) -> Expression {
+    // Names that no query has.
+    let new = || Variable::new_unchecked(BlankNode::default().into_string());
+    let exists = |object: Variable, condition: Option<Expression>| {
+        let mut found = GraphPattern::Bgp {
+            patterns: vec![TriplePattern {
+                subject: BlankNode::default().into(),
+                predicate: new().into(),
+                object: object.into(),
+            }],
+        };
+        if let Some(expr) = condition {
+            found = GraphPattern::Filter {
+                expr,
+                inner: Box::new(found),
+            };
+        }
+        Expression::Exists(Box::new(found))
+    };
+    let or = |one, other| Expression::Or(Box::new(one), Box::new(other));
+
+    let direct = exists(literal.clone(), None);
+    let object = new();
+    let mut inside = Expression::Variable(object.clone());
+    let deeper = (0..depth).map(|_| {
+        inside = Expression::FunctionCall(Function::Object, vec![inside.clone()]);
+        Expression::SameTerm(
+            Box::new(inside.clone()),
+            Box::new(Expression::Variable(literal.clone())),
+        )
+    });
+    match deeper.reduce(or) {
+        None => direct,
+        // This reads the whole graph, so only if it is needed.
+        Some(condition) => or(direct, exists(object, Some(condition))),
+    }
 }

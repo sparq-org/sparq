@@ -4,7 +4,7 @@ use super::{for_each_part, is_magic, join, split, Indexes, Match, MatchReq, ReqK
 use crate::index::{search_in, Hit, TextIndex};
 use crate::rewrite::DEFAULT_SLOP;
 use oxrdf::{Literal, NamedNode, Term, Variable};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::algebra::{Expression, Function, GraphPattern, QueryDataset};
 use spargebra::term::{GroundTerm, NamedNodePattern};
 use sparq_core::dict::{is_inline, Id, TermParts};
@@ -236,6 +236,10 @@ impl<'a> Search<'a> {
 
     /// The graphs that `GRAPH ?g` goes through.
     fn named_places(&self) -> Result<Vec<(Cow<'a, Term>, Place<'a>)>, String> {
+        // Also if there is no graph to go through.
+        if let Indexes::Graph(_) = self.indexes {
+            return Err(ONE_INDEX.to_owned());
+        }
         match self.clause {
             None => {
                 let mut seen = FxHashSet::default();
@@ -309,15 +313,21 @@ impl<'a> Search<'a> {
             let mut present = Present::of(graph);
             let mut found = Vec::with_capacity(hits.len());
             for (id, score) in hits {
-                if present.has(id) {
-                    let Term::Literal(literal) = graph.dict().term(id) else {
-                        unreachable!("text index documents are literals");
-                    };
-                    if !in_language(&literal, request.language.as_deref()) {
-                        continue;
-                    }
+                let Some(depth) = present.depth(id) else {
+                    continue;
+                };
+                let Term::Literal(literal) = graph.dict().term(id) else {
+                    unreachable!("text index documents are literals");
+                };
+                if in_language(&literal, request.language.as_deref()) {
                     self.hold(1, literal.value().len())?;
-                    found.push((literal, score));
+                    found.push(Match {
+                        literal,
+                        score,
+                        depth,
+                    });
+                } else {
+                    self.hold(1, 0)?;
                 }
             }
             Ok(found)
@@ -373,8 +383,9 @@ const ONE_INDEX: &str = "text: this index has only the literals of the default g
 /// Says which literals are in a triple of a graph.
 struct Present<'a> {
     graph: &'a Graph,
-    /// The terms inside the triple terms of the graph. Made when a literal is no object.
-    inside: Option<FxHashSet<Id>>,
+    /// The terms inside the triple terms of the graph, each with its greatest depth. Made when a
+    /// literal is no object.
+    inside: Option<FxHashMap<Id, usize>>,
 }
 
 impl<'a> Present<'a> {
@@ -385,26 +396,35 @@ impl<'a> Present<'a> {
         }
     }
 
-    fn has(&mut self, id: Id) -> bool {
+    /// The [`Match::depth`] of a literal, `None` if it is in no triple.
+    fn depth(&mut self, id: Id) -> Option<usize> {
         let graph = self.graph;
         let is_object = |id| graph.store().estimate(&[None, None, Some(id)]) > 0;
-        is_object(id)
-            || (self.inside)
-                .get_or_insert_with(|| {
-                    let triples = graph.dict().iter().filter(|(id, parts)| {
-                        matches!(parts, TermParts::Triple(_)) && is_object(*id)
-                    });
-                    let mut open: Vec<Id> = triples.map(|(id, _)| id).collect();
-                    let mut inside = FxHashSet::default();
-                    while let Some(id) = open.pop() {
-                        if let TermParts::Triple(terms) = graph.dict().term_parts(id) {
-                            let terms = terms.into_iter().filter(|term| !is_inline(*term));
-                            open.extend(terms.filter(|term| inside.insert(*term)));
-                        }
+        if is_object(id) {
+            return Some(0);
+        }
+        let inside = self.inside.get_or_insert_with(|| {
+            let triples = graph
+                .dict()
+                .iter()
+                .filter(|(id, parts)| matches!(parts, TermParts::Triple(_)) && is_object(*id));
+            let mut open: FxHashSet<Id> = triples.map(|(id, _)| id).collect();
+            let mut inside = FxHashMap::default();
+            let mut depth = 0;
+            while !open.is_empty() {
+                depth += 1;
+                let mut next = FxHashSet::default();
+                for id in open {
+                    if let TermParts::Triple(terms) = graph.dict().term_parts(id) {
+                        next.extend(terms.into_iter().filter(|term| !is_inline(*term)));
                     }
-                    inside
-                })
-                .contains(&id)
+                }
+                inside.extend(next.iter().map(|&id| (id, depth)));
+                open = next;
+            }
+            inside
+        });
+        inside.get(&id).copied()
     }
 }
 
@@ -434,10 +454,16 @@ fn distinct(mut found: Vec<Vec<Match>>) -> Vec<Match> {
     if found.len() < 2 {
         return found.pop().unwrap_or_default();
     }
-    let mut seen: FxHashSet<Literal> = FxHashSet::default();
-    let all = found.into_iter().flatten();
-    all.filter(|(literal, _)| seen.insert(literal.clone()))
-        .collect()
+    let mut places: FxHashMap<Literal, usize> = FxHashMap::default();
+    let mut all: Vec<Match> = Vec::new();
+    for one in found.into_iter().flatten() {
+        let place = *places.entry(one.literal.clone()).or_insert(all.len());
+        match all.get_mut(place) {
+            Some(same) => same.depth = same.depth.max(one.depth),
+            None => all.push(one),
+        }
+    }
+    all
 }
 
 /// Whether a pattern has no solution, whatever is in the graph.
