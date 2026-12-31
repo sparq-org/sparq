@@ -111,10 +111,10 @@ impl LoadHttp {
             if !is_http(source) {
                 continue;
             }
-            let document = documents.entry(source.to_owned()).or_insert_with(|| {
+            let address = address(source);
+            let document = documents.entry(address.to_owned()).or_insert_with(|| {
                 let client =
                     client.get_or_insert_with(|| DocumentClient::new(self.strict, &self.hosts));
-                let (address, _) = source.split_once('#').unwrap_or((source, ""));
                 let time = end.saturating_duration_since(Instant::now());
                 if time.is_zero() {
                     return Err(DocumentError::TimedOut(format!(
@@ -211,7 +211,7 @@ pub(crate) fn with_document<R>(
     f: impl FnOnce(&Graph) -> Result<R, String>,
 ) -> Result<R, String> {
     SOURCE.with_borrow(|installed| match installed {
-        Some(Source::Documents(LoadedDocuments(documents))) => match documents.get(source) {
+        Some(Source::Documents(LoadedDocuments(documents))) => match documents.get(address(source)) {
             Some(Ok(document)) => f(document),
             Some(Err(error)) => Err(error.to_string()),
             None => Err(format!(
@@ -226,6 +226,11 @@ pub(crate) fn with_document<R>(
 pub(crate) fn is_http(source: &str) -> bool {
     let scheme = source.split_once("://").map_or("", |(scheme, _)| scheme);
     scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+}
+
+/// What is asked for: a fragment is a part of the document (RFC 9110 §7.1).
+fn address(source: &str) -> &str {
+    source.split_once('#').map_or(source, |(address, _)| address)
 }
 
 /// The URI of an IRI (RFC 3987 §3.1): other characters than ASCII as escaped UTF-8.
@@ -293,15 +298,7 @@ fn format_of(content_type: Option<&str>, address: &str) -> Option<&'static str> 
         .unwrap_or("");
     let name = path.rsplit('/').next().unwrap_or("");
     let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
-    Some(match extension.to_ascii_lowercase().as_str() {
-        "ttl" => "turtle",
-        "nt" => "ntriples",
-        "nq" => "nquads",
-        "trig" => "trig",
-        "rdf" | "owl" => "rdfxml",
-        "jsonld" => "jsonld",
-        _ => unknown,
-    })
+    Some(crate::update::format_of_extension(extension).unwrap_or(unknown))
 }
 
 fn parse(address: &str, document: &Document) -> Result<Graph, DocumentError> {

@@ -497,6 +497,19 @@ pub(crate) fn check_destination(
     }
 }
 
+/// The format of a document whose name ends in `.{extension}`.
+pub(crate) fn format_of_extension(extension: &str) -> Option<&'static str> {
+    Some(match extension.to_ascii_lowercase().as_str() {
+        "ttl" => "turtle",
+        "nt" => "ntriples",
+        "nq" => "nquads",
+        "trig" => "trig",
+        "rdf" | "owl" => "rdfxml",
+        "jsonld" => "jsonld",
+        _ => return None,
+    })
+}
+
 /// Reads and parses a `file://` document. `file://` is REJECTED unless an allowlisted base
 /// directory is installed (see [`with_load_base`]); when one is, the resolved path is
 /// canonicalised and must lie UNDER it. Every other scheme is an error.
@@ -525,12 +538,8 @@ fn load_file(source: &str) -> Result<Graph, String> {
         return Err(format!("LOAD of {source} refused: resolves outside the allowlisted base directory"));
     }
     let text = std::fs::read_to_string(&path).map_err(|e| format!("LOAD {source}: {e}"))?;
-    let format = match path.extension().and_then(|e| e.to_str()) {
-        Some("nt") => "ntriples",
-        Some("nq") => "nquads",
-        Some("trig") => "trig",
-        _ => "turtle",
-    };
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let format = format_of_extension(extension).unwrap_or("turtle");
     Graph::load_dataset(&text, format).map_err(|e| format!("LOAD {source}: {e}"))
 }
 
