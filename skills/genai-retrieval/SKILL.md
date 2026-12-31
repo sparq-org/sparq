@@ -202,6 +202,7 @@ RecordingLlm::new(inner: L)                               // wraps any Llm; .sav
 Nlq::new(graph: &Graph, llm: Box<dyn Llm>) -> Nlq
 Nlq::with_config(graph: &Graph, llm: Box<dyn Llm>, config: NlqConfig) -> Nlq
 Nlq::ask(&self, question: &str) -> Result<Answer, NlqError>
+Nlq::translate(&self, question: &str) -> Result<Translation, NlqError>  // same checks and repairs, runs nothing
 Nlq::prompt_for(&self, question: &str) -> String          // deterministic; for building fixtures
 Nlq::repair_prompt_for(&self, question, failed_sparql, error) -> String
 
@@ -238,7 +239,9 @@ EntityLinker::build(graph, expand_k, max_links).with_values()   // one object-so
 // prefix, not the whole store.
 
 // Answer { sparql: String, result: QueryResult, repairs: usize, transcript: Vec<Turn> }
+// Translation { sparql: String, repairs: usize, transcript: Vec<Turn> }  // last outcome: Ok { rows: 0 }
 // NlqError { message: String, transcript: Vec<Turn> }  (impls Error/Display)
+TurnOutcome::problem(&self) -> Option<String>            // why this turn's query was refused; None for Ok
 // QueryResult { vars: Vec<Variable>, rows: Vec<Vec<Option<Term>>> } — re-exported by sparq-nlq.
 ```
 
@@ -302,6 +305,8 @@ question, and no such claim is made. Public surface:
 `guard::forbidden_repair_message(&[Forbidden]) -> String`,
 `guard::{neutralize_fences, flatten_untrusted, sanitize_block}(&str) -> Cow<str>`,
 `guard::truncate_untrusted(&str, max) -> Cow<str>`,
+`guard::printable(&str) -> String` (a model's text for people to read: characters that could
+hide or reorder a part of it become escapes),
 `Forbidden::Federation { endpoint }` + `::message()`, `GuardError::QuestionTooLong { chars, max }`.
 
 `sparq_nlq::eval` — the **exec-accuracy harness** (the design doc's accuracy gate,
@@ -671,7 +676,14 @@ in `bench/compose/RESULTS.md` and `bench/compose/k4/` (work-box, NON-CANONICAL).
   bring their own cheap-model endpoint (Ollama / vLLM / llama.cpp / OpenAI / …). **Answer
   quality depends ENTIRELY on the user-chosen model** — this crate makes no accuracy claim.
   Unlike `live`, the loopback-stub tests exercise the real request/parse path **offline**
-  (no live network), so this lane gates in the feature matrix.
+  (no live network), so this lane gates in the feature matrix. On the command line it is
+  `sparq-cli ask` (opt-in feature `ask`, see the [`cli`](../cli/SKILL.md) skill).
+- **In a web page:** the [`sparq-nlq-wasm`](../../crates/sparq-nlq-wasm/README.md) bundle
+  (`npm run build:nlq-wasm` in `js/`) runs the same loop. `new Questions(data, format, graph?)`
+  holds one graph, `ask(question, complete)` hands each prompt to your function and resolves to
+  the checked query, and `prompt(question)` shows what would be sent first. Your page makes the
+  requests, so the key stays with it. The bundle runs no query. The workbench's
+  [Ask bar](../../gui/README.md) uses it.
 - **`citations` feature (sparq-nlq).** OFF by default — without it the `cite` /
   `provenance` modules and `Answer::citations` are not compiled, and the lean loop carries
   zero provenance machinery. The renderer is read-only and **never invents a citation**:

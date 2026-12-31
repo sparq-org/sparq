@@ -51,7 +51,8 @@ function DatasetsTree() {
   const { graphs, status, trackIngest, snapshotStore, refreshDiskUsage } = useEngine();
   // [OPUS-4.8] sq-ixc3.13 — the live Imports subgroup (WorkspaceSourceMeta) + the working
   // "+ Import" entry point that opens the Import drawer.
-  const { sources, importRdf, recordImport, rereadFile, forgetFile } = useWorkspace();
+  const { workspace, sources, importRdf, importQuads, recordImport, rereadFile, forgetFile } =
+    useWorkspace();
   const { setOpen } = useImportDrawer();
 
   // The row whose action is running (one at a time), and what the last action came to.
@@ -90,9 +91,18 @@ function DatasetsTree() {
    * the store is a set of quads, re-fetching unchanged data is a no-op and new/changed triples
    * merge in — but triples DELETED at the source are NOT removed. That is stated in the tooltip
    * rather than papered over.
+   *
+   * Documents of a pod are graphs of their own, so those are replaced.
    */
   const onRefetch = (source: WorkspaceSourceMeta, url: string) =>
     act(source, "Re-fetch failed", async () => {
+      if (source.pod) {
+        const { importFromPod } = await import("@/lib/solid/import");
+        const host = { trackIngest, importQuads, workspaceId: workspace?.id ?? null };
+        const { message } = await importFromPod([url], host);
+        refreshDiskUsage();
+        return message;
+      }
       const outcome = await importUrlDocument(
         url,
         { mode: "add", preserveGraphs: true },
@@ -210,6 +220,7 @@ interface RowOutcome {
 
 /** What the rail can truthfully say about getting a source's current contents. */
 function sourceTitle(source: WorkspaceSourceMeta): string {
+  if (source.pod) return `${source.url} — re-fetch replaces the graphs of its documents`;
   if (source.kind === "url" && source.url !== undefined) {
     return `${source.url} · ${source.format} — re-fetch merges the current document into the store (deletions at the source are not removed)`;
   }

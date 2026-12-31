@@ -162,6 +162,14 @@ indeterminate. A successful import records a `WorkspaceSourceMeta` + a workspace
 `sq-atb0` save/open cache). The full on-disk workspace persistence path activates once the shell
 grants the `fs` capability (`sq-ixc3.6`).
 
+**Solid pods.** The drawer's **Pod** tab opens a pod by a WebID or an address, on both hosts
+(`app/src/lib/solid/`, design in [`research/gui-design.md`](../research/gui-design.md) §2b). Each
+document becomes a graph named by its address, and **Re-fetch** in the rail replaces the graphs of
+that document or folder. For what is not public the user signs in at their identity provider: in a
+second window in the browser, in the system browser for the desktop app, which listens on
+`127.0.0.1` until the answer arrives (`src-tauri/src/sign_in.rs`). Keys and tokens stay in memory.
+In a browser the pod's server has to allow requests from other sites (CORS), as Solid servers do.
+
 For **federation** (`sq-ixc3.14`), a SERVICE-bearing SELECT/ASK in the Query tool routes to the
 native `query_service` command (behind the crate's opt-in `federation` feature, which forwards to
 `sparq-engine/service`): the live store's N-Quads snapshot is evaluated natively, joining remote
@@ -172,6 +180,16 @@ refused pre-HTTP. The browser build labels SERVICE **native-only** (CORS) instea
 CONSTRUCT and DESCRIBE take the same path, also from the Graph view tool. **Stop** ends the wait at
 once (`cancel_service_query`); a request already sent cannot be recalled, so the native run ends
 when it returns or times out and the late answer is dropped.
+
+**Other servers (desktop).** The page itself can reach no other server: the CSP allows only the
+app's own files and IPC, and the window cannot leave the app. `lib/native-fetch.ts` hands every
+`fetch` to another server to the native `http_request` command (`src-tauri/src/network.rs`, also
+behind the `federation` feature). It asks once for each server (scheme, host and port), in a
+dialog of the operating system, and again when a redirect leads to a new one. `query_service` asks
+in the same way about the entries of its list. After a yes the app may read any answer of that
+server, so an import, an endpoint or a model works without CORS headers there. No cookies are
+kept. **Allowed connections…** in the ⌘K palette shows the list and can forget it. The browser build
+stays with the browser's own rules.
 
 **Policies (ODRL)** checks the Turtle policy as you type. It lists the rules, marks both
 sides of each certain or possible conflict and shows any refusal reason. Compare a second
@@ -206,12 +224,24 @@ It shows kept and pruned sources, estimated rows and costs, and the requests and
 placement for each source. **No statistics** marks missing counts and any estimates that
 depend on them. It never executes the query.
 
+**Query → Ask** turns a question in plain language into SPARQL with a language model that you
+choose: Anthropic or OpenAI with your own key, or any server with OpenAI's chat completions,
+such as Ollama on your computer. The app comes with no model and no key. The key goes only to
+that service. It stays in the memory of the page and is never saved, so a reload forgets it.
+The service gets your question and a summary of the data with sample values. **Show what is
+sent** shows the exact text before anything leaves the app. A query with an unknown name or a
+syntax error goes back to the model, three requests at most. The query then replaces the text in
+the editor and runs. Read it first: a query can run and still answer another question.
+For the browser build, start Ollama with `OLLAMA_ORIGINS` set to the page's origin, because it
+refuses web pages otherwise. The desktop app needs no such setting.
+
 Build these tools' optional bundles from `js/` before building the GUI.
 
 ```sh
 npm run build:policy-wasm
 npm run build:prov-wasm
 npm run build:fedclient-wasm
+npm run build:nlq-wasm
 ```
 
 For **graph exploration**, the Graph view tool has two sides. *One query* draws a CONSTRUCT / DESCRIBE
@@ -227,9 +257,11 @@ that would be shared, for the user to edit, copy, or open as a prefilled GitHub 
 sends nothing itself. `lib/app-errors.ts` keeps the most recent errors in memory only, reduced to a
 vocabulary of common words and to the position phrases the engine writes: a new error text reads as
 `[removed]` until its words are added there. Ordinary words from the user's data can be in the
-vocabulary too, so the dialog asks for the text to be read before it is shared. On desktop,
-`open_project_page` hands the link to the system browser and refuses any address but this
-repository's issue form and `SECURITY.md`.
+vocabulary too, so the dialog asks for the text to be read before it is shared.
+
+For **links** out of the desktop app, `open_link` hands the address to the system browser. The
+project's own pages open at once. For any other site, such as a link in a form, the app asks once
+in a dialog of the operating system, because an address can carry data away.
 
 ## File ingest library (`lib/file-ingest.ts`, sq-vnh1v)
 

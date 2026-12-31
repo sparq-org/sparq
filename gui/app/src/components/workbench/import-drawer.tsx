@@ -39,11 +39,12 @@
 //   identically. A re-fetch UPSERTS its workspace source (lib/workspace-sources.ts) rather than
 //   appending a duplicate rail row.
 //
-// Three tabs:
+// Four tabs:
 //   * FILE  — web: browser File upload (incl. compressed .gz/.zip/.zst/.bz2); desktop: native
 //             loader (every format incl. HDT), off the main thread.
 //   * URL   — fetch a remote document, then load it.
 //   * PASTE — load a typed/pasted document.
+//   * POD   — documents and folders of a Solid pod (pod-pane.tsx).
 
 import * as React from "react";
 import { Dialog as DialogPrimitive } from "radix-ui";
@@ -58,7 +59,9 @@ import {
   CheckCircle2,
   AlertTriangle,
   FileWarning,
+  Globe,
 } from "lucide-react";
+import dynamic from "next/dynamic";
 
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -169,7 +172,9 @@ const WEB_RDF_ACCEPT = [
 
 // ── The drawer body ────────────────────────────────────────────────────────────────────────────
 
-type Tab = "file" | "url" | "paste";
+type Tab = "file" | "url" | "paste" | "pod";
+
+const PodPane = dynamic(() => import("@/components/workbench/pod-pane").then((m) => m.PodPane));
 
 interface FeedbackOk {
   kind: "ok";
@@ -582,7 +587,8 @@ function ImportDrawer({
           </div>
           <DialogPrimitive.Description className="sr-only">
             Load RDF from a disk file (compressed and HDT supported on the desktop app), from a
-            URL, or by pasting a document, into the active workspace&rsquo;s live store.
+            URL, by pasting a document, or from a Solid pod, into the active workspace&rsquo;s live
+            store.
           </DialogPrimitive.Description>
 
           {/* Tab strip. */}
@@ -596,9 +602,11 @@ function ImportDrawer({
               icon={ClipboardPaste}
               label="Paste"
             />
+            <DrawerTab id="pod" current={tab} onSelect={setTab} icon={Globe} label="Pod" />
           </div>
 
-          <div className="flex-1 overflow-y-auto p-4">
+          {tab === "pod" && <PodPane />}
+          <div className={cn("flex-1 overflow-y-auto p-4", tab === "pod" && "hidden")}>
             {tab === "file" && native && (
               <NativeFilePane
                 paths={nativePaths}
@@ -639,7 +647,7 @@ function ImportDrawer({
           </div>
 
           {/* Shared options + actions. */}
-          <div className="space-y-3 border-t p-4">
+          <div className={cn("space-y-3 border-t p-4", tab === "pod" && "hidden")}>
             <OptionsRow
               mode={mode}
               onMode={setMode}

@@ -19,7 +19,16 @@
 // system browser (the design's rule: the GUI never renders the site, it links to it).
 
 import * as React from "react";
-import { PanelsTopLeft, X, Layers, Upload, Download, AlertTriangle, FileUp } from "lucide-react";
+import {
+  PanelsTopLeft,
+  X,
+  Layers,
+  Upload,
+  Download,
+  AlertTriangle,
+  FileUp,
+  ShieldCheck,
+} from "lucide-react";
 
 import { LeftRail } from "@/components/workbench/left-rail";
 import { TitleBar } from "@/components/workbench/title-bar";
@@ -62,8 +71,10 @@ import { FederationBridge } from "@/components/workbench/federation-control";
 import { StreamFeedBridge } from "@/components/workbench/stream-feed";
 // [OPUS-4.8] sq-xvj9 — the Cmd-K counterpart to the rail's "Export data…": serialise + download the
 // whole store as pretty Turtle / TriG / JSON-LD from the keyboard-first spine.
+import { openLinksInBrowser } from "@/lib/desktop-links";
 import { downloadText } from "@/lib/download";
 import { EXPORT_FORMATS, exportFilename } from "@/lib/rdf-format";
+import { isTauriRuntime, reviewAllowedServers } from "@/lib/tauri-ipc";
 
 /** An open tab in the IDE tab strip — keyed by tool id (a tool opens at most once). */
 export interface OpenTab {
@@ -248,6 +259,7 @@ function ShellPaletteCommands({
     const id = window.setTimeout(() => setExportError(null), 6000);
     return () => window.clearTimeout(id);
   }, [exportError]);
+  React.useEffect(() => openLinksInBrowser(setExportError), []);
 
   const commands = React.useMemo<PaletteCommand[]>(() => {
     const cmds: PaletteCommand[] = [];
@@ -294,6 +306,21 @@ function ShellPaletteCommands({
           }
           setExportError(null);
           downloadText(exportFilename(f.value), text, f.mime);
+        },
+      });
+    }
+
+    if (isTauriRuntime()) {
+      cmds.push({
+        id: "action.allowed-connections",
+        group: "Actions",
+        title: "Allowed connections…",
+        blurb: "See which servers the app may connect to, or forget them.",
+        // Not "servers": a match among the actions comes before the Server tool.
+        keywords: ["network", "hosts", "permission", "privacy", "forget"],
+        icon: ShieldCheck,
+        run: () => {
+          reviewAllowedServers().catch((e) => setExportError(String(e)));
         },
       });
     }
@@ -380,7 +407,7 @@ function ShellPaletteCommands({
         <button
           type="button"
           onClick={() => setExportError(null)}
-          aria-label="Dismiss export error"
+          aria-label="Dismiss"
           className="ml-1 shrink-0 rounded-sm text-muted-foreground hover:text-foreground"
         >
           <X className="size-3.5" />

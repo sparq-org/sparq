@@ -154,6 +154,10 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: prov
+      - name: Provide the nlq wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: nlq
       - name: Provide the fedclient wasm bundle
         uses: ./.github/actions/wasm-bundle
         with:

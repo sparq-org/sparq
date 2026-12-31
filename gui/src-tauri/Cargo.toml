@@ -60,7 +60,9 @@ hdt = ["dep:sparq-hdt"]
 # desktop release build turns it ON (alongside `hdt`) so SERVICE-clause queries run over the
 # native engine — the browser build fundamentally cannot (no blocking cross-origin HTTP). Every
 # `query_service` call installs the engine's STRICT fail-closed egress allowlist (federation.rs).
-federation = ["sparq-engine/service"]
+# The same feature carries the requests that the page can't make itself (network.rs): opening an
+# address, talking to a SPARQL endpoint or to a language model.
+federation = ["sparq-engine/service", "dep:reqwest", "dep:rustls"]
 # [FABLE-5] sq-ixc3.15 — the ODRL policy tool's native backing: author/validate a Turtle ODRL
 # policy, evaluate a request, and preview the result set each requester may read by the
 # policy's own per-request verdict (sparq_policy::decide) next to the ungated results.
@@ -125,6 +127,11 @@ sparq-solid = { path = "../../crates/sparq-solid", optional = true }
 # calls sparq_forms::derive_form; neither dependency enters the default desktop build.
 oxrdf = { version = "0.3", features = ["rdf-12"], optional = true }
 sparq-forms = { path = "../../crates/sparq-forms", features = ["host"], optional = true }
+
+# The requests of network.rs. Asynchronous, so that stopping one closes its connection. TLS is
+# rustls with ring, as in the engine's SERVICE client, and trusts what the operating system trusts.
+reqwest = { version = "0.13", default-features = false, features = ["gzip", "rustls-no-provider", "system-proxy"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring"], optional = true }
 
 # [OPUS-4.8] sq-ixc3.13 — streaming decompression for the native disk loader: gzip + bzip2 +
 # zstd, the SAME codec matrix the CLI's `open_reader` handles (crates/sparq-codec).
