@@ -236,6 +236,34 @@ pub fn parse_rdfxml(bytes: &[u8], base: Option<&str>) -> Result<Vec<Triple>, Str
     Ok(triples)
 }
 
+/// Renames the blank nodes in the N-Triples of one document of several, so that joining the texts
+/// does not join blank nodes that happen to have the same label.
+#[cfg(feature = "server")]
+pub(crate) fn label_blank_nodes(ntriples: &str, document: usize) -> Result<String, String> {
+    use oxrdf::{BlankNode, NamedOrBlankNode, Term};
+    let rename = |b: &BlankNode| BlankNode::new_unchecked(format!("d{document}_{}", b.as_str()));
+    fn renamed(triple: Triple, rename: &impl Fn(&BlankNode) -> BlankNode) -> Triple {
+        Triple {
+            subject: match triple.subject {
+                NamedOrBlankNode::BlankNode(b) => rename(&b).into(),
+                iri => iri,
+            },
+            predicate: triple.predicate,
+            object: match triple.object {
+                Term::BlankNode(b) => rename(&b).into(),
+                Term::Triple(inner) => Term::Triple(Box::new(renamed(*inner, rename))),
+                term => term,
+            },
+        }
+    }
+    let triples = oxttl::NTriplesParser::new()
+        .for_slice(ntriples)
+        .map(|triple| triple.map(|triple| renamed(triple, &rename)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    triples_to_ntriples(&triples)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
