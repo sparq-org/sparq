@@ -183,6 +183,7 @@ mod with_the_feature {
             ("PT1S^dayTimeDuration / -INF^double", "PT0S^dayTimeDuration"),
             ("P1M^yearMonthDuration / INF^float", "P0M^yearMonthDuration"),
             ("PT0S^dayTimeDuration * 1e300", "PT0S^dayTimeDuration"),
+            ("PT0.000000001S^dayTimeDuration * 10000000000000000000", "P115740DT17H46M40S^dayTimeDuration"),
             ("PT0S^dayTimeDuration * INF^double", ERROR),
             ("PT1S^dayTimeDuration * 1e300", ERROR),
             ("PT1S^dayTimeDuration / 1e-300", ERROR),

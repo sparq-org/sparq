@@ -57,6 +57,10 @@ fn numeric_capacity_survives_expression_error_handling() {
         "1 + 2",
         "0.1 + 0.2",
         "1 / 3",
+        "1 + \"1.5\"^^xsd:float",
+        "\"1.5\"^^xsd:float + 1",
+        "-\"1.5\"^^xsd:float",
+        "ABS(-1.5e0)",
     ] {
         let q = query(expression);
         let ordinary = sparq_engine::query(&graph, &q).unwrap();
