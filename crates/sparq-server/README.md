@@ -52,7 +52,7 @@ curl -G http://127.0.0.1:3030/sparql --data-urlencode 'query=SELECT * WHERE { ?s
 - **Opt-in features** (a build without a feature carries zero code for it) — `time-travel`
   (EXTENDS `?generation=N` retention past the default concurrency window), `geo` (`geof:` functions), `service` (SERVICE federation,
   **default-deny** SSRF guard), `federation-descriptors` (VoID + Service Description discovery),
-  `facets` (`POST /facets` grouped counts, runtime-off until `--facets`; sq-lsp7k.5.2; `facets-numeric` adds numeric ranges), `complete` (`GET /complete` IRI and label completion over the default graph with `lang`, `fuzzy` and `distinct`, enabled by `--complete`, refused under `--solid-authz`; sq-lsp7k.9.3; `complete-rank` adds `rank=importance`, PageRank order), `tpf`/`brtpf` (Triple Pattern Fragments / bind-restricted LDF source), `shacl` (`POST /shacl/validate` plus runtime-off `--shacl-guard --shacl-shapes FILE`, rejecting invalid write post-states with `422`; sq-lsp7k.2.4),
+  `facets` (`POST /facets` grouped counts, runtime-off until `--facets`; sq-lsp7k.5.2; `facets-numeric` adds numeric ranges), `complete` (`GET /complete` IRI and label completion over the default graph or `graph=<iri>` with `lang`, `fuzzy` and `distinct`, enabled by `--complete`, refused under `--solid-authz`; sq-lsp7k.9.3; `complete-rank` adds `rank=importance`, PageRank order), `tpf`/`brtpf` (Triple Pattern Fragments / bind-restricted LDF source), `shacl` (`POST /shacl/validate` plus runtime-off `--shacl-guard --shacl-shapes FILE`, rejecting invalid write post-states with `422`; sq-lsp7k.2.4),
   `terse` (`POST /terse/transpile` — the verifiable LLM-ergonomic `K:<name>`→canonical-SPARQL transpiler), `templates` (`/templates` — server-stored named parameterized query/UPDATE templates with typed fail-closed JSON binding; UPDATE invocations write-gated through the same sequenced-writer path, sq-lsp7k.10), `solid-authz` (Solid WAC/ACP `POST /authz/decide`+`/wac-allow`+`/query`, a fail-closed HTTP shell over [`sparq-solid`](../sparq-solid) — stateless over a body dataset by default, or `"source":"server"` to authorise over the server's OWN loaded store with the auth view cached per ring generation, sq-snopa.8), `odrl-authz` (the ODRL lane on all three `/authz/*` endpoints — dataset-carried ODRL policies gate the query AND the advisory decide/wac-allow surfaces via the `sparq-solid` bridge, fail-closed, read-scoped advertisement), `n3-patch` (Solid `text/n3` N3-Patch on GSP `PATCH`),
   `backup` (no-stop-the-world `/admin/backup` snapshot + PITR delta `/admin/backup/delta` +
   `/admin/restore` — single-flight: a second concurrent restore is an explicit `409`; on `--persist`,
@@ -79,7 +79,7 @@ By default: **no auth, loopback-only.** Hardening is opt-in but honest where it 
   story (what a *remote party* learns from a *computation*) — purely operator-log hygiene. <!-- privacy-claims-allow: negated/historical mention — explicitly states this is NOT the ZK/MPC privacy story -->
 - Hardening headers (`nosniff`, CSP, `DENY`, `no-referrer`) are always on; **CORS is OFF by
   default** (opt-in exact first-party allowlist, never `*`); opt-in **access-audit** trails record
-  identities + resources by design but keep query content fingerprinted.
+  identities + resources (`--access-audit-graphs`: the graphs each query reads), with query content fingerprinted.
 
 ## Concurrency contract — N readers, 1 sequenced writer
 

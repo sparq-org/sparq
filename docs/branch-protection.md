@@ -392,6 +392,7 @@ table names changed (see "Suites on `main` run once for several merges"):
 | `nightly-full-sweep.yml` (site a11y / full-surface visual / cross-browser, tauri smoke) | daily + `workflow_dispatch`, which runs a short smoke mode unless you pass `-f mode=full` |
 | `datalog-souffle.yml` (stratified-Datalog differential against a pinned Soufflé binary, run with `SPARQ_DATALOG_SOUFFLE_REQUIRED=1` so a missing binary fails instead of skipping) | daily + `workflow_dispatch` |
 | `container-scan.yml`, `vectorized-feature-off.yml` | after merges to `main` that touch their inputs + `workflow_dispatch` (container-scan also nightly) |
+| `lws-container.yml` (the Solid server's image: build, start, scan) | after merges to `main` that touch it + version tags + `workflow_dispatch`. Only a tag, or a run on `main` with `-f publish=true`, publishes it |
 
 `nightly-alerts.yml` takes a runner only for a watched run on `main` that ends in
 `failure`, `timed_out` or `startup_failure`. A failing workflow gets one open
@@ -423,7 +424,7 @@ receipt verifier tests, `js`'s ZK package tests for a change to those packages, 
 the tree run in it on every change; the markdown tools, the suites of the CI scripts and
 `actionlint` only when the change has a path they read (`scripts/side_checks.py`). It also checks
 the title and which issues the merge would close; `pr-title` repeats these two after an edit of
-the pull request. (`codeql` and `lws-container` also still carry the trigger: see
+the pull request. (`codeql` also still carries the trigger: see
 `scripts/tests/test_pr_trigger_policy.py`, which holds the complete list with the reason for
 each entry and fails if any other workflow gains one.) Every other informational suite runs after
 merges to `main` and on `workflow_dispatch`, so an author can run one on a branch before
@@ -528,7 +529,8 @@ only runs on `main`: dispatch on `main` and let the run wait its turn.
 A pull request therefore no longer shows what only those suites catch: a crate change that
 breaks the receipt verifier, `proof-methods` or a JavaScript package it feeds, the Solid
 conformance scores, and the Windows, mapped and owned storage backings. Dispatch the suite on
-the branch when a change is likely to affect one.
+the branch when a change is likely to affect one. The `lint` job of `ci-main.yml` also compiles the
+released programs for Windows, on Linux, so that a tag is not the first to do it.
 
 **When main is red.** Branch protection requires only `ci-fast`. The full suites run after merging,
 so main can go red after a merge that passed every pre-merge check. The immediate alert and

@@ -76,3 +76,7 @@ test("the committed snapshot still fits the exact-display range", () => {
     `snapshot has ${total} metrics in total, past the ${METRIC_BADGE_MAX_COUNT} the pill displays exactly`,
   );
 });
+
+test("a fractional count cannot overflow the reserved label", () => {
+  assert.equal(metricBadgeLabel(123.456789), "soon");
+});

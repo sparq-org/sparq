@@ -1,7 +1,7 @@
 // sq-1rg2q M1: behavior witnesses over real sparq-core mutation paths.
 
 use oxrdf::vocab::xsd;
-use oxrdf::{Literal, NamedNode, Term};
+use oxrdf::{BaseDirection, Literal, NamedNode, Term, Triple};
 use sparq_core::Graph;
 use sparq_wrapper::{AccessError, Store, StoreError, TermKind};
 
@@ -211,6 +211,62 @@ fn borrowed_store_rejects_mutation_and_literal_subjects() {
             iri("o")
         ),
         Err(StoreError::LiteralSubject)
+    );
+}
+
+// #2874: a graph on disk refuses such a record and then every later write.
+#[test]
+fn a_triple_term_is_refused_as_a_subject_before_the_graph_sees_it() {
+    let mut store = Store::new();
+    let statement = Term::from(Triple::new(iri("s"), iri("p"), iri("o")));
+
+    assert_eq!(
+        store.insert(statement.clone(), iri("p"), iri("o")),
+        Err(StoreError::TripleSubject)
+    );
+    assert!(store.graph().is_empty());
+    assert_eq!(
+        store.remove(statement.clone(), iri("p"), iri("o")),
+        Err(StoreError::TripleSubject)
+    );
+    assert_eq!(
+        StoreError::TripleSubject.to_string(),
+        "an RDF triple term cannot be a triple subject"
+    );
+
+    // As an object it is as good as any other term.
+    store
+        .insert(iri("reifier"), iri("reifies"), statement.clone())
+        .unwrap();
+    let objects: Vec<_> = store.node(iri("reifier")).out(&iri("reifies")).collect();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].focus(), &statement);
+}
+
+// #2874: `as_str` refused them, and `as_typed_literal` lost the direction.
+#[test]
+fn language_tagged_strings_are_strings_with_and_without_a_base_direction() {
+    let store = Store::new();
+    let tagged = |direction: Option<BaseDirection>| match direction {
+        None => Literal::new_language_tagged_literal("salaam", "ar").unwrap(),
+        Some(direction) => {
+            Literal::new_directional_language_tagged_literal("salaam", "ar", direction).unwrap()
+        }
+    };
+    for direction in [None, Some(BaseDirection::Ltr), Some(BaseDirection::Rtl)] {
+        let node = store.node(tagged(direction));
+        assert_eq!(node.as_str(), Ok("salaam"));
+        let typed = node.as_typed_literal().unwrap();
+        assert_eq!(typed.lexical_form, "salaam");
+        assert_eq!(typed.language, Some("ar"));
+        assert_eq!(typed.direction, direction);
+    }
+
+    let number = store.node(Literal::new_typed_literal("1", xsd::INTEGER));
+    assert_eq!(
+        number.as_str().unwrap_err().to_string(),
+        "expected xsd:string, rdf:langString or rdf:dirLangString, found datatype \
+         <http://www.w3.org/2001/XMLSchema#integer>"
     );
 }
 

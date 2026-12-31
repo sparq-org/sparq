@@ -22,7 +22,7 @@ Distribute the expanded list and summary to all holders alike. A verifier uses `
 For a request with a single hidden issuer and a revocation list, use the following policy before generating setup.
 
 ```rust
-use sparq_zk_exact::{Inputs, SignedStatus, StatusList};
+use sparq_zk_exact::{Inputs, SignedSnapshot, SignedStatus, StatusList};
 
 let snapshot = SignedSnapshot::read(&issuer, &bytes)?;
 request.checks.signed_status = Some(SignedStatus {

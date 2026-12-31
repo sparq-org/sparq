@@ -1,11 +1,18 @@
 # GenAI design synthesis: one prioritized plan (T7)
 
-**Status:** design synthesis, 2026-06-10. Synthesizes the five research reports —
+**Status:** built. The four crates of §1 exist: [`sparq-sim`](../crates/sparq-sim/README.md),
+[`sparq-introspect`](../crates/sparq-introspect/README.md),
+[`sparq-nlq`](../crates/sparq-nlq/README.md) and
+[`sparq-vectors`](../crates/sparq-vectors/README.md). Their READMEs say what holds today. Decoding
+that is constrained by a grammar (phase 3) is not built in the strict sense; `constrain.rs` of
+`sparq-nlq` says why.
+
+This is the plan of 10 June 2026. It joins the five research reports —
 [`genai-iri-similarity.md`](genai-iri-similarity.md), [`genai-nl-to-sparql.md`](genai-nl-to-sparql.md),
 [`genai-ontology-introspection.md`](genai-ontology-introspection.md),
 [`genai-kg-embeddings-vectorindex.md`](genai-kg-embeddings-vectorindex.md),
 [`genai-benchmarks-and-synthesis.md`](genai-benchmarks-and-synthesis.md) — into ONE prioritized
-design. The reports remain the references; this document is the plan of record.
+design. The reports remain the references.
 
 ## 0. Invariants (inherited, non-negotiable)
 
