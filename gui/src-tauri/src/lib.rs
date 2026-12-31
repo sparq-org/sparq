@@ -109,9 +109,9 @@ pub fn run() {
             // that fails loudly with a rebuild hint (odrl.rs). Malformed policy ⇒ nothing
             // materializes ⇒ deny-everything with the parse error as the visible reason.
             odrl::odrl_preview,
-            // Hand one of the project's own GitHub pages to the system browser for the "Report a
-            // problem" dialog. Any other address is refused in Rust (links.rs).
-            links::open_project_page,
+            // Hand a link to the system browser. The user agrees once to every site but the
+            // project's own (links.rs).
+            links::open_link,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the sparq Tauri application");

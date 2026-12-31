@@ -22,7 +22,7 @@ import {
   SECURITY_POLICY_URL,
   type ReportKind,
 } from "@/lib/problem-report";
-import { isTauriRuntime, nativeOpenProjectPage } from "@/lib/tauri-ipc";
+import { isTauriRuntime, nativeOpenLink } from "@/lib/tauri-ipc";
 import { useDialogEscape } from "@/lib/use-dialog-escape";
 import { useWorkspace } from "@/lib/workspace-context";
 
@@ -129,7 +129,7 @@ function ReportForm({ activeTool }: { activeTool: string }) {
   const openOnDesktop = (e: React.MouseEvent<HTMLAnchorElement>) => {
     if (!desktop) return;
     e.preventDefault();
-    nativeOpenProjectPage(e.currentTarget.href).then(
+    nativeOpenLink(e.currentTarget.href).then(
       () => setNotice("Asked your browser to open the page. If nothing opened, use the link below."),
       () => setNotice("Could not start a browser from the app. Use the link below."),
     );

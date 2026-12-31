@@ -133,6 +133,36 @@ fn the_question_names_what_matters_about_the_connection() {
 }
 
 #[test]
+fn pages_in_the_browser_have_an_answer_of_their_own() {
+    let consent = Consent::default();
+    let page = url("https://example.org/a?b");
+    assert_eq!(
+        consent.permit_page(&page, &*User::who(false).ask()),
+        Ok(false)
+    );
+    let user = User::who(true);
+    for page in [&page, &url("https://example.org/c")] {
+        assert_eq!(consent.permit_page(page, &*user.ask()), Ok(true));
+    }
+    assert_eq!(user.questions().len(), 1);
+    assert!(user.questions()[0].contains("browser?\n\nhttps://example.org\n"));
+    // It does not let the app itself connect, nor the other way round.
+    consent.permit_url(&page, None, &*user.ask()).unwrap();
+    assert_eq!(user.questions().len(), 2);
+    consent
+        .permit_service(&list(&["example.org"]), &*user.ask())
+        .unwrap();
+    assert_eq!(
+        consent.list(),
+        [
+            "https://example.org (pages in your browser)",
+            "example.org (queries with SERVICE)",
+            "https://example.org",
+        ]
+    );
+}
+
+#[test]
 fn service_entries_are_asked_about_together_and_must_look_like_hosts() {
     let (consent, user) = (Consent::default(), User::who(true));
     let entries = list(&["dbpedia.org", " *.example.org ", "", "localhost:3030"]);

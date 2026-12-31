@@ -71,6 +71,7 @@ import { FederationBridge } from "@/components/workbench/federation-control";
 import { StreamFeedBridge } from "@/components/workbench/stream-feed";
 // [OPUS-4.8] sq-xvj9 — the Cmd-K counterpart to the rail's "Export data…": serialise + download the
 // whole store as pretty Turtle / TriG / JSON-LD from the keyboard-first spine.
+import { openLinksInBrowser } from "@/lib/desktop-links";
 import { downloadText } from "@/lib/download";
 import { EXPORT_FORMATS, exportFilename } from "@/lib/rdf-format";
 import { isTauriRuntime, reviewAllowedServers } from "@/lib/tauri-ipc";
@@ -258,6 +259,7 @@ function ShellPaletteCommands({
     const id = window.setTimeout(() => setExportError(null), 6000);
     return () => window.clearTimeout(id);
   }, [exportError]);
+  React.useEffect(() => openLinksInBrowser(setExportError), []);
 
   const commands = React.useMemo<PaletteCommand[]>(() => {
     const cmds: PaletteCommand[] = [];
@@ -405,7 +407,7 @@ function ShellPaletteCommands({
         <button
           type="button"
           onClick={() => setExportError(null)}
-          aria-label="Dismiss export error"
+          aria-label="Dismiss"
           className="ml-1 shrink-0 rounded-sm text-muted-foreground hover:text-foreground"
         >
           <X className="size-3.5" />

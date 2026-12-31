@@ -98,7 +98,7 @@ test.describe("report a problem", () => {
 
     const opened = async () =>
       (await readIpcLog(page))
-        .filter((e) => e.cmd === "open_project_page")
+        .filter((e) => e.cmd === "open_link")
         .map((e) => (e.args as { url: string }).url);
     await expect.poll(async () => (await opened()).length).toBe(3);
     const [bug, feature, security] = await opened();

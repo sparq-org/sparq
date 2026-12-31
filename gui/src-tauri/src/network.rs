@@ -23,6 +23,9 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 /// The file with the user's answers, in the app's local data directory.
 const ALLOWED_SERVERS: &str = "allowed-servers.json";
+/// What an answer is about, if not requests of the app to a server.
+const SERVICE: &str = "SERVICE ";
+const BROWSER: &str = "BROWSER ";
 /// How many entries of a SERVICE allowlist one dialog shows.
 const ENTRIES_PER_DIALOG: usize = 10;
 
@@ -69,13 +72,14 @@ impl Consent {
     }
 
     /// Make sure that the user agrees to all `servers`, with one question for those they were not
-    /// asked about before. Requests that wait for the same dialog share its answer.
+    /// asked about before. Requests that wait for the same dialog share its answer. Returns the
+    /// servers that they refused.
     fn permit(
         &self,
         servers: &[String],
         question: impl FnOnce(&[String]) -> String,
         ask: &Ask,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<String>, String> {
         let since = Instant::now();
         let unknown = || -> Vec<String> {
             let answers = lock(&self.answers);
@@ -83,33 +87,28 @@ impl Consent {
             servers.iter().filter(known).cloned().collect()
         };
         if unknown().is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let _one_dialog = lock(&self.asking);
         let new = unknown();
-        let refusal = || {
-            Err(format!(
-                "You did not allow a connection to {}.",
-                new.join(", ")
-            ))
-        };
         if new.is_empty() {
-            return Ok(());
+            return Ok(new);
         }
         let refused_meanwhile = |server| {
             let answers = lock(&self.answers);
             answers.refused.get(server).is_some_and(|at| *at >= since)
         };
         if new.iter().any(refused_meanwhile) {
-            return refusal();
+            return Ok(new);
         }
         if !ask(&question(&new)) {
             let now = Instant::now();
             let refused = new.iter().map(|server| (server.clone(), now));
             lock(&self.answers).refused.extend(refused);
-            return refusal();
+            return Ok(new);
         }
-        self.change(|allowed| allowed.extend(new))
+        self.change(|allowed| allowed.extend(new))?;
+        Ok(Vec::new())
     }
 
     /// Change the kept answers, in memory and on disk.
@@ -136,7 +135,7 @@ impl Consent {
                 // Anything else could make the dialog say something other than what is allowed.
                 let plain = |b: u8| b.is_ascii_alphanumeric() || b"*.:-_[]".contains(&b);
                 if entry.len() <= 260 && entry.bytes().all(plain) {
-                    Ok(format!("SERVICE {entry}"))
+                    Ok(format!("{SERVICE}{entry}"))
                 } else {
                     Err("The list of allowed SERVICE endpoints has an entry that is not a host name.")
                 }
@@ -144,14 +143,24 @@ impl Consent {
             .collect::<Result<_, _>>()?;
         entries.chunks(ENTRIES_PER_DIALOG).try_for_each(|entries| {
             let question = |new: &[String]| {
-                let hosts: Vec<&str> = new.iter().filter_map(|e| e.strip_prefix("SERVICE ")).collect();
+                let hosts: Vec<&str> = new.iter().filter_map(|e| e.strip_prefix(SERVICE)).collect();
                 format!(
                     "Let queries with SERVICE connect to these servers?\n\n{}\n\nParts of the query and of your data are sent there.",
                     hosts.join("\n")
                 )
             };
-            self.permit(entries, question, ask)
+            no_refusal(&self.permit(entries, question, ask)?)
         })
+    }
+
+    /// Ask whether pages of the site of `url` may open in the user's browser. Returns the answer.
+    pub fn permit_page(&self, url: &Url, ask: &Ask) -> Result<bool, String> {
+        let site = server_of(url);
+        let question = |_: &[String]| {
+            format!("Open pages of this site in your browser?\n\n{site}\n\nThe address of a page can contain some of your data.")
+        };
+        let refused = self.permit(&[format!("{BROWSER}{site}")], question, ask)?;
+        Ok(refused.is_empty())
     }
 
     /// Ask about the server of `url`. `sender` is the server that redirected the request there.
@@ -168,12 +177,33 @@ impl Consent {
             }
             text
         };
-        self.permit(&[server], question, ask)
+        no_refusal(&self.permit(&[server], question, ask)?)
+    }
+
+    /// The kept answers, in words.
+    fn list(&self) -> Vec<String> {
+        let in_words = |entry: &String| {
+            if let Some(host) = entry.strip_prefix(SERVICE) {
+                format!("{host} (queries with SERVICE)")
+            } else if let Some(site) = entry.strip_prefix(BROWSER) {
+                format!("{site} (pages in your browser)")
+            } else {
+                entry.clone()
+            }
+        };
+        lock(&self.answers).allowed.iter().map(in_words).collect()
     }
 }
 
+fn no_refusal(refused: &[String]) -> Result<(), String> {
+    if refused.is_empty() {
+        return Ok(());
+    }
+    let refused = refused.join(", ");
+    Err(format!("You did not allow a connection to {refused}."))
+}
+
 /// Scheme, host and port, with an international host name in its ASCII form.
-#[cfg_attr(not(feature = "federation"), allow(dead_code))]
 fn server_of(url: &Url) -> String {
     url.origin().ascii_serialization()
 }
@@ -189,15 +219,24 @@ fn is_loopback(url: &Url) -> bool {
             .is_ok_and(|ip: std::net::IpAddr| ip.is_loopback())
 }
 
-/// The dialog of the operating system, in front of `window`.
+/// A dialog of the operating system about a connection, in front of `window`.
 pub fn system_dialog<R: Runtime>(window: WebviewWindow<R>) -> Arc<Ask> {
+    dialog(window, "Connect to a server?", "Connect", "Don't connect")
+}
+
+/// The same with another title and other words on its buttons. Closing it means `no`.
+pub fn dialog<R: Runtime>(
+    window: WebviewWindow<R>,
+    title: &'static str,
+    yes: &'static str,
+    no: &'static str,
+) -> Arc<Ask> {
     Arc::new(move |question| {
-        let buttons =
-            MessageDialogButtons::OkCancelCustom("Connect".into(), "Don't connect".into());
+        let buttons = MessageDialogButtons::OkCancelCustom(yes.into(), no.into());
         window
             .dialog()
             .message(question)
-            .title("Connect to a server?")
+            .title(title)
             .kind(MessageDialogKind::Warning)
             .buttons(buttons)
             .parent(&window)
@@ -213,7 +252,7 @@ pub fn review_allowed_servers<R: Runtime>(
     consent: State<'_, Consent>,
 ) -> Result<(), String> {
     let _one_dialog = lock(&consent.asking);
-    let servers: Vec<String> = lock(&consent.answers).allowed.iter().cloned().collect();
+    let servers = consent.list();
     let dialog = app.dialog().message(match servers.as_slice() {
         [] => "You have not allowed a connection to any server yet.".to_string(),
         _ => format!("sparq may connect to:\n\n{}", servers.join("\n")),

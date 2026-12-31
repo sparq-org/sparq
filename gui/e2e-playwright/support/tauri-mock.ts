@@ -17,8 +17,8 @@
 //                      allow[] contains the endpoint's host; else resolves { kind, body } (joined SELECT
 //                      rows, or N-Triples for a CONSTRUCT). An endpoint on slow.example.org does
 //                      not answer until the test calls window.__TAURI_RELEASE_HELD__()
-//   open_project_page → null (handed to the system browser); rejects any address that is not one
-//                      of the project's GitHub pages, like the Rust command
+//   open_link        → null (handed to the system browser); rejects anything but a web address,
+//                      like the Rust command
 //   cancel_service_query → true (the run was in flight); like the real command, it does not make
 //                      the held run answer
 //   odrl_preview     → [FABLE-5] sq-ixc3.15: fail-closed mirror of the Rust command — a policy
@@ -161,10 +161,10 @@ export const tauriMockScript: string = `
         if (cmd === "http_request")      return httpAnswer(args);
         if (cmd === "cancel_http_request") return Promise.resolve(null);
         if (cmd === "review_allowed_servers") return Promise.resolve(null);
-        if (cmd === "open_project_page") {
-          return args.url.indexOf("https://github.com/sparq-org/sparq/") === 0
+        if (cmd === "open_link") {
+          return /^https?:/.test(args.url)
             ? Promise.resolve(null)
-            : Promise.reject("The app only opens its own GitHub pages.");
+            : Promise.reject("The app opens only web addresses.");
         }
         if (cmd === "odrl_preview") {
           var policyText = (args && args.policy) || "";

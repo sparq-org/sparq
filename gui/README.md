@@ -249,9 +249,11 @@ that would be shared, for the user to edit, copy, or open as a prefilled GitHub 
 sends nothing itself. `lib/app-errors.ts` keeps the most recent errors in memory only, reduced to a
 vocabulary of common words and to the position phrases the engine writes: a new error text reads as
 `[removed]` until its words are added there. Ordinary words from the user's data can be in the
-vocabulary too, so the dialog asks for the text to be read before it is shared. On desktop,
-`open_project_page` hands the link to the system browser and refuses any address but this
-repository's issue form and `SECURITY.md`.
+vocabulary too, so the dialog asks for the text to be read before it is shared.
+
+For **links** out of the desktop app, `open_link` hands the address to the system browser. The
+project's own pages open at once. For any other site, such as a link in a form, the app asks once
+in a dialog of the operating system, because an address can carry data away.
 
 ## File ingest library (`lib/file-ingest.ts`, sq-vnh1v)
 
