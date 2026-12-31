@@ -1,15 +1,14 @@
 {
  "pr": 8324,
- "sha": "01d06de6fee50a2a6b742af2890ed0fcbfd6086b",
+ "sha": "9c60bf0c5ad2c15c3ba21141f08768f765e7629c",
  "title": "fix(reason): read constants in Datalog rules as Turtle does",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG4qjSbLPtj38wduQjo8Kw4q",
  "joined": "2026-12-31T03:58:03.828705+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2026-12-31T22:32:17.681752+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
