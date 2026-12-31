@@ -1,0 +1,14 @@
+{
+ "pr": 8129,
+ "sha": "f2c310934b0124e54dabe59c9c51b2963166c2a4",
+ "title": "docs: describe the architecture that the code has",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGFcdXWassgvMbi3iYi4z9Ni",
+ "joined": "2026-12-31T00:04:11.356870+00:00",
+ "hold_from": "2026-12-31T00:04:11.356870+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
