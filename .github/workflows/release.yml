@@ -689,12 +689,15 @@ jobs:
           else
             echo "$SHA256  $ASSET" | shasum -a 256 -c -
           fi
-          mkdir -p tauri-cli
+          # The Windows runners have 7z but no unzip, and a runner may have no Cargo bin folder yet.
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          mkdir -p tauri-cli "$bin"
           case "$ASSET" in
+            *windows*.zip) 7z x -y -otauri-cli "$ASSET" ;;
             *.zip) unzip -q "$ASSET" -d tauri-cli ;;
             *)     tar -xzf "$ASSET" -C tauri-cli ;;
           esac
-          cp tauri-cli/cargo-tauri* "${CARGO_HOME:-$HOME/.cargo}/bin/"
+          cp tauri-cli/cargo-tauri* "$bin/"
           cargo tauri --version
 
       # sq-gl3cf — write a CI-ONLY config overlay that EMPTIES `beforeBuildCommand`.

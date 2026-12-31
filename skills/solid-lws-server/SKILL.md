@@ -232,7 +232,7 @@ Without a data directory, the native binary uses in-memory blobs.
 | `SOLID_SERVER_ALLOW_INCONSISTENT_DURABILITY` | `1` permits only the durable-blob/ephemeral-index mismatch (default unset). |
 
 See [native storage](references/native-storage.md) for the `format.json` contract,
-`EmbeddedSparqClient::open_or_create` / `compact`, lock ownership and shutdown.
+`EmbeddedSparqClient::open_or_create` / `compact` / `compact_graph`, lock ownership and shutdown.
 On Unix the server creates [owner-only storage directories](references/native-storage.md#owner-only-storage-directories)
 and logs a warning when an existing data directory is accessible by other users.
 Journal checkpoints can upgrade the index's named-graph manifest. With the outside
@@ -598,7 +598,7 @@ generation. A later independent request can retry after a failed call.
 | `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG` | `RSA-OAEP-256` | `RSA-OAEP-256` or `A256KW` (Managed HSM). Only `A256KW` authenticates wrapped keys; see the threat model below. Any other value aborts the boot. |
 | `SOLID_SERVER_CRYPT_DEK_TTL_SECS` | `600` | Non-negative integer seconds for every unwrapped DEK, including the current write key. `0` expires immediately; expiry re-unwraps and skips the unused reservation. |
 | `SOLID_SERVER_CRYPT_POD_SCOPE` | unset | Non-empty fixed Solid pod identity, otherwise the first path segment. LWS and subscription pools use the storage root and ignore this override. |
-| `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` | unset | Integer bytes across all index WALs. Unset or `0` runs no size check, and shutdown still compacts. With a positive value a directory-backed embedded server checks once per minute, independently of encryption, and compacts while running. Index requests wait meanwhile, for a time that grows with the number of resources and can exceed the request timeout. Compaction needs free space for a second copy of the index, on the same device as the index directory, which must not be a mount point itself, and is otherwise skipped with a warning. See [durability and shutdown](references/native-storage.md#durability-and-shutdown). |
+| `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` | `268435456` (256 MiB) | Integer bytes across all index WALs that start a compaction while the server runs, with or without encryption. A directory-backed embedded server checks once per minute and folds single graphs, the largest log first, until the logs are under half of the value. Requests are served between two graphs. `0` runs no check. Shutdown and online snapshots always rewrite the whole index. A fold needs free space for a second copy of that graph and otherwise leaves the graph's log and warns. See [durability and shutdown](references/native-storage.md#durability-and-shutdown). |
 
 Each provider reads only its own key variables. `aws-kms` signs `GenerateDataKey`/`Decrypt`
 (and `ReEncrypt` for a rewrap from the previous key) with SigV4 under a KMS `EncryptionContext` of `{pod, scheme}`, taking the workload
