@@ -154,3 +154,17 @@ test("cosine bars keep the zero line centered for positive and negative scores",
   assert.deepEqual(scoreBar(0.5), { left: "50%", width: "25%" });
   assert.deepEqual(scoreBar(-1.00001), { left: "0%", width: "50%" });
 });
+
+test("membership errors cannot silently leave loaded vectors out of the picker", () => {
+  const ds = dataset(() => json([]));
+  ds.loadVectors = () => ({ dimension: 1, loaded: 1, notInData: 1 });
+  ds.nearest = () => { throw new Error("lookup failed"); };
+  assert.throws(() => activateVectors(inspectVectors(ds), {
+    kind: "json", text: '{"urn:a":[1],"urn:b":[2]}',
+  }), /lookup failed/);
+});
+
+test("a neighbour count is written in digits, so no fraction is rounded away", () => {
+  for (const k of ["1.00000000000000001", "1e1"]) assert.throws(() => parseK(k), /whole number/, k);
+  assert.equal(parseK(" 10 "), 10);
+});

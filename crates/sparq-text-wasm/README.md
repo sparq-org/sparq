@@ -50,12 +50,12 @@ const { docs, tokens, heapBytes, hasPositions } =
   long-lived index handle. `format` is one of `"turtle"`, `"ntriples"`, `"nquads"`,
   `"trig"` (named graphs folded into the default graph, so the index covers every
   string literal in the document).
-- **Full `text:` vocabulary.** The index is **always built with positions**, so all of
-  `http://sparq.dev/text#` works: `text:matches` (AND of tokens, `foo*` is a prefix
+- **Supported `text:` predicates.** The index is **always built with positions**.
+  Use `http://sparq.dev/text#` for `text:matches` (AND of tokens, `foo*` is a prefix
   token), `text:matchesAny` (OR), `text:phrase` (adjacent and in order), `text:near`
   (+ optional `text:slop N`, proximity-ranked), and `text:score` (the relevance score
-  of a scored match). A query with **no** `text:` patterns runs unchanged — the bundle
-  is a superset of plain SPARQL querying.
+  of a scored match). The bundle omits `text:fuzzy` and `text:maxDistance`.
+  `query` accepts SELECT and ASK. A true ASK returns one empty row, a false ASK none.
 - **Reuses the lean engine.** The `text:` rewrite happens entirely inside
   `sparq-text` (it splices index hits into the query as inline `VALUES`); the SPARQL
   engine — planner, executor — is unaware of text search, which is exactly why this

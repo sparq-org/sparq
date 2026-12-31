@@ -705,6 +705,8 @@ use self::antijoin::*;
 /// Evaluation seeded from the keys of an already known operand.
 #[cfg(not(target_arch = "wasm32"))]
 mod restrict;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod restrict_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod path_walk;
 #[cfg(not(target_arch = "wasm32"))]
@@ -840,6 +842,8 @@ use self::terms::*;
 mod exact_decimal_tests;
 #[cfg(test)]
 mod wcoj_tests;
+#[cfg(test)]
+mod compressed_tests;
 #[cfg(test)]
 mod function_tests;
 /// sq-98w7z.1 — per-row builtin memoisation: (A) the REGEX/REPLACE

@@ -577,9 +577,17 @@ output (the silent-rewrite canary); echo IRI + score + runner-up + confidence + 
 `TerseError::Unresolved` with candidates — loud-fail beats silent-wrong, never auto-accept
 the uncertain); **lexical-first, vector-fallback** (the `sparq-nlq` lexical linker is
 primary; the staleness-guarded `sparq-vectors` search is the fuzzy fallback); and a
-**mandatory staleness guard** (a store built against a different graph generation is a hard
-`TerseError::StaleStore`). It reuses, not reinvents: `sparq-nlq::link::EntityLinker`
-(lexical) + `VectorStore::check_graph` + `ann::nearest_exact` (vector).
+**mandatory staleness guard**. A graph fingerprint mismatch returns `TerseError::StaleStore`.
+The check cannot detect reassigned term ids. Use the exact persisted graph the store was built
+from and rebuild the store after writes, imports or restores. The resolver uses
+`sparq-nlq::link::LabelIndex` for labels and `VectorStore::check_graph` and `ann::nearest_exact`
+for vector lookup.
+
+Two entities with the same label, or with the same phrase in their labels, are ambiguous: the
+error names both. For many queries over one graph keep a `ResolveIndex` (the labels, the store and
+the result of its check) and make each context with `ResolveCtx::with_index`. `phrases(src)` lists
+the phrases of a query, for example to embed them first. `sparq-server` and `sparq-cli` resolve
+phrases with the feature `terse-vectors` (see the `http-server` and `cli` skills).
 
 **Adoption verdict (MEASURED, non-sycophantic — bead `sq-bzign`, the adoption gate, PR #1174).**
 A pre-registered, falsifiable query-authoring A/B over the real PKG (30 frozen stratified tasks,

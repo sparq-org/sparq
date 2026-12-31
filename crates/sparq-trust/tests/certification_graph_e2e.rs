@@ -835,3 +835,115 @@ fn un_modelled_selection_predicate_cert_fails_closed() {
     );
     assert_no_derivation(std::slice::from_ref(&anchor_rule), std::slice::from_ref(&cert));
 }
+
+#[test]
+fn certification_includes_the_first_and_last_second() {
+    let (rule, cert, pk) = good_cert();
+    let anchors = [rule];
+    for edge in [
+        cert,
+        signed_cert(
+            GOV,
+            &keypair(1).0,
+            ISSUER,
+            pk,
+            CertScope::AnyService,
+            NOW,
+            NOW,
+        ),
+    ] {
+        let start = edge.valid_from_unix_secs;
+        let end = edge.valid_until_unix_secs;
+        let at = |time| explain_edge(&anchors, &edge, time, 1);
+        assert_eq!(at(start).unwrap().fresh_within_secs, FRESH.min(end - start));
+        assert_eq!(at(end).unwrap().fresh_within_secs, 0);
+        for time in [start - 1, end + 1] {
+            assert_eq!(at(time).unwrap_err(), EdgeRejection::OutOfWindow);
+        }
+    }
+}
+
+#[test]
+fn certified_identity_distinguishes_issuer_and_key() {
+    let (rule, mut cert, pk) = good_cert();
+    let old_key = anchor(ISSUER, keypair(3).1, predicate_shape(AGE), RES);
+    let derived = explain_edge(&[rule, old_key], &cert, NOW, 1).unwrap();
+    assert_eq!(derived.issuer_key, pk);
+    let message = certification_message(&cert);
+    cert.certified_issuer = iri("urn:another-issuer");
+    assert_ne!(message, certification_message(&cert));
+}
+
+#[test]
+fn a_shared_property_shape_must_match_the_same_node_on_both_paths() {
+    use sparq_trust::vocab::{SH_PATH, SH_PROPERTY};
+
+    fn shape(shared: bool) -> ShapeRef {
+        let root = BlankNode::default();
+        let age = BlankNode::default();
+        let parent = BlankNode::default();
+        let mut triples = vec![
+            Triple::new(root.clone(), iri(SH_PROPERTY), age.clone()),
+            Triple::new(age.clone(), iri(SH_PATH), iri(AGE)),
+            Triple::new(root.clone(), iri(SH_PROPERTY), parent.clone()),
+            Triple::new(parent.clone(), iri(SH_PATH), iri("urn:parent")),
+        ];
+        let nested = if shared {
+            age
+        } else {
+            let copy = BlankNode::default();
+            triples.push(Triple::new(copy.clone(), iri(SH_PATH), iri(AGE)));
+            copy
+        };
+        triples.push(Triple::new(parent, iri(SH_PROPERTY), nested));
+        ShapeRef {
+            root: root.into(),
+            triples,
+        }
+    }
+
+    let (sk, pk) = keypair(1);
+    let rules = [anchor(GOV, pk, shape(true), RES)];
+    let check = |shared| {
+        let cert = signed_cert(
+            GOV,
+            &sk,
+            ISSUER,
+            keypair(2).1,
+            CertScope::Shape(shape(shared)),
+            NOW - 1,
+            NOW + 1,
+        );
+        explain_edge(&rules, &cert, NOW, 1)
+    };
+    assert!(check(true).is_ok());
+    assert_eq!(check(false).unwrap_err(), EdgeRejection::Broadening);
+}
+
+#[test]
+fn a_certification_must_retain_the_root_class_constraint() {
+    let (sk, pk) = keypair(1);
+    let mut shape = predicate_shape(AGE);
+    let cert = signed_cert(
+        GOV,
+        &sk,
+        ISSUER,
+        keypair(2).1,
+        CertScope::Shape(shape.clone()),
+        NOW - 1,
+        NOW + 1,
+    );
+    let Term::BlankNode(root) = &shape.root else {
+        unreachable!()
+    };
+    shape.triples.push(Triple::new(
+        root.clone(),
+        iri("http://www.w3.org/ns/shacl#class"),
+        iri("urn:Person"),
+    ));
+    let rule = anchor(GOV, pk, shape, RES);
+    assert_eq!(
+        explain_edge(&[rule], &cert, NOW, 1).unwrap_err(),
+        EdgeRejection::Broadening
+    );
+}

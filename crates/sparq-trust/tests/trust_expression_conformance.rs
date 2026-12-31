@@ -298,3 +298,173 @@ fn a_response_replayed_under_another_cases_nonce_is_refused() {
         "a response minted under one challenge must be refused under another"
     );
 }
+
+#[test]
+fn repeated_issuer_triples_do_not_duplicate_select_rows() {
+    let case = load_manifest()
+        .into_iter()
+        .find(|c| c.case_class == 8)
+        .unwrap();
+    let (request, holder) = load_case(&case);
+    let mut triples = oxttl::TurtleParser::new()
+        .for_reader(read(&case.requirements).as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let issuer = triples
+        .iter()
+        .find(|t| t.predicate.as_str() == sparq_trust::framework_vocab::TRUSTX_TRUSTS_ISSUER)
+        .unwrap()
+        .clone();
+    triples.push(issuer);
+    let parsed = parse_request(&request.query, &triples, &request.nonce).unwrap();
+    assert_eq!(
+        evaluate_contract(&parsed, &holder, None).unwrap().answer,
+        evaluate_contract(&request, &holder, None).unwrap().answer,
+    );
+    assert_eq!(parsed.requirements, request.requirements);
+
+    triples.extend_from_within(..);
+    let repeated = parse_request(&request.query, &triples, &request.nonce).unwrap();
+    assert_eq!(repeated.requirements, request.requirements);
+}
+
+fn mode_one() -> Case {
+    load_manifest()
+        .into_iter()
+        .find(|c| c.case_class == 1)
+        .unwrap()
+}
+
+#[test]
+fn request_dates_respect_the_gregorian_calendar_and_utc_suffix() {
+    use sparq_trust::expression::ExpressionError;
+    let case = mode_one();
+    let (request, _) = load_case(&case);
+    let mut triples = oxttl::TurtleParser::new()
+        .for_reader(read(&case.requirements).as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let mut with_date = |date: &str| {
+        triples
+            .iter_mut()
+            .find(|t| {
+                t.predicate.as_str()
+                    == sparq_trust::framework_vocab::TRUSTX_REQUIRES_VALID_STATUS_AT
+            })
+            .unwrap()
+            .object = oxrdf::Literal::new_typed_literal(date, oxrdf::vocab::xsd::DATE_TIME).into();
+        parse_request(&request.query, &triples, &request.nonce)
+    };
+    for day in [
+        "0004-02-29",
+        "0040-02-29",
+        "0400-02-29",
+        "1996-02-29",
+        "2000-02-29",
+        "2012-02-29",
+        "2024-04-30",
+        "2024-12-31",
+    ] {
+        with_date(&format!("{day}T00:00:00Z")).unwrap();
+    }
+    for invalid in [
+        "1900-02-29T00:00:00Z",
+        "2100-02-29T00:00:00Z",
+        "1000-02-29T00:00:00Z",
+        "2024-04-31T00:00:00Z",
+        "2024-01-01T00:00:00X",
+    ] {
+        assert!(
+            matches!(with_date(invalid), Err(ExpressionError::BadDateTime(_))),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn scope_flag_requires_a_boolean_even_when_the_string_reads_false() {
+    use sparq_trust::expression::ExpressionError;
+    let case = mode_one();
+    let (request, _) = load_case(&case);
+    let mut triples = oxttl::TurtleParser::new()
+        .for_reader(read(&case.requirements).as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    triples.push(oxrdf::Triple::new(
+        triples[0].subject.clone(),
+        oxrdf::NamedNode::new(sparq_trust::framework_vocab::TRUSTX_REQUIRES_SCOPE_CONFORMANCE)
+            .unwrap(),
+        oxrdf::Literal::new_simple_literal("false"),
+    ));
+    let error = parse_request(&request.query, &triples, &request.nonce).unwrap_err();
+    assert!(matches!(error, ExpressionError::BadBoolean(_)));
+    assert!(error.to_string().contains("xsd:boolean"));
+}
+
+#[test]
+fn rewrite_reports_unsupported_query_features_and_invalid_issuer_iris() {
+    use sparq_trust::expression::{rewrite_query, ExpressionError};
+    let (mut request, _) = load_case(&mode_one());
+    for value in ["urn:a b", "urn:a<", "urn:a>"] {
+        request.requirements.trusted_issuers = vec![oxrdf::NamedNode::new_unchecked(value)];
+        assert!(matches!(
+            rewrite_query(&request),
+            Err(ExpressionError::UnsafeIri(_))
+        ));
+    }
+    let (mut request, _) = load_case(&mode_one());
+    for (query, reason) in [
+        ("ASK { _:b <urn:p> ?o }", "blank-node"),
+        ("ASK FROM <urn:g> WHERE { ?s ?p ?o }", "FROM"),
+    ] {
+        request.query = query.into();
+        let error = rewrite_query(&request).unwrap_err();
+        assert!(matches!(error, ExpressionError::UnsupportedQuery(_)));
+        assert!(error.to_string().contains(reason));
+    }
+}
+
+#[test]
+fn attestation_window_preserves_minutes_and_seconds() {
+    use sparq_trust::framework_vocab::{TRUSTX_VALID_FROM, TRUSTX_VALID_UNTIL};
+    use sparq_trust::{expression::mint_status_attestation, status_list::LiveStatus};
+    let att = oxrdf::NamedNode::new("urn:attestation").unwrap();
+    let triples = mint_status_attestation(
+        &oxrdf::NamedNode::new("urn:bundle").unwrap(),
+        &att,
+        LiveStatus::Live,
+        3723,
+        60,
+    )
+    .unwrap();
+    for (predicate, time) in [
+        (TRUSTX_VALID_FROM, "1970-01-01T01:02:03Z"),
+        (TRUSTX_VALID_UNTIL, "1970-01-01T01:03:03Z"),
+    ] {
+        assert!(triples.contains(&oxrdf::Triple::new(
+            att.clone(),
+            oxrdf::NamedNode::new(predicate).unwrap(),
+            oxrdf::Literal::new_typed_literal(time, oxrdf::vocab::xsd::DATE_TIME)
+        )));
+    }
+}
+
+#[test]
+fn literal_ask_returns_its_evidence_without_following_unrelated_links() {
+    let case = mode_one();
+    let (mut request, _) = load_case(&case);
+    request.query = "ASK { <urn:person:jesse> <http://xmlns.com/foaf/0.1/age> 25 }".into();
+    let data = format!(
+        "{}\n<urn:bundle:age> <urn:ref> <urn:other> . <urn:other> <urn:note> \"unrelated\" .",
+        read(&case.data)
+    );
+    let holder = Graph::load_dataset(&data, "trig").unwrap();
+    let outcome = evaluate_contract(&request, &holder, None).unwrap();
+    assert_eq!(outcome.answer, ContractAnswer::Boolean(true));
+    assert_eq!(outcome.response.contributing_statements, 1);
+    assert!(!outcome.response.dataset_form.contains("unrelated"));
+    assert_eq!(
+        verify_response(&request, &outcome.response).unwrap(),
+        outcome.answer
+    );
+}
