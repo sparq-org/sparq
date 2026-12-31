@@ -3,6 +3,8 @@ import { IndexedDbStore } from "./indexeddb.js";
 import { WebSocketTransport } from "./websocket.js";
 
 const FIRST_DELAY_MS = 1_000;
+/** A longer one ends at once. */
+const LONGEST_TIMEOUT_MS = 2 ** 31 - 1;
 
 /** This member's replica of one encrypted branch. The types say what each method does. */
 export class Replica {
@@ -144,21 +146,32 @@ export class Replica {
   }
 
   #sync(connection) {
-    const sync = async () => JSON.parse(await this.#client.sync(connection));
+    const sync = async () => {
+      const report = JSON.parse(await this.#client.sync(connection));
+      // A store that cannot write what came has failed, also if nobody edits here.
+      await this.#client.persisted();
+      return report;
+    };
     this.#turn = this.#turn.then(sync, sync);
     return this.#turn;
   }
 
   /** Wait until the broker announces something, or for an edit after the first `edits`. */
   async #news(connection, link, edits, interval) {
-    const end = Date.now() + interval;
+    let over = false;
     const wake = () => link.wake?.();
+    const end = () => {
+      over = true;
+      wake();
+    };
+    const timer = setTimeout(end, Math.min(interval, LONGEST_TIMEOUT_MS));
     this.#waiting.add(wake);
     try {
-      while (this.#edits === edits && Date.now() < end) {
+      while (this.#edits === edits && !over) {
         if (await connection.wait()) return;
       }
     } finally {
+      clearTimeout(timer);
       this.#waiting.delete(wake);
     }
   }

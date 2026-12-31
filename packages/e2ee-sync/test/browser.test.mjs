@@ -357,6 +357,46 @@ test("following goes on when the broker is back", async (t) => {
   });
 });
 
+test("following hears of a store that failed without an edit", async (t) => {
+  const { url } = await broker(t);
+  const { pages } = await group(t, "bob");
+  const [alice, bob] = pages;
+  await alice.evaluate(() => add("a", "Alice"));
+  await sync(alice, url);
+  const ended = await bob.evaluate((url) => {
+    const { put } = IDBObjectStore.prototype;
+    IDBObjectStore.prototype.put = function (...record) {
+      put.apply(this, record);
+      this.transaction.abort();
+    };
+    const late = new Promise((resolve) => setTimeout(resolve, 5_000, "nothing"));
+    return Promise.race([failure(() => replica.follow(url)), late]);
+  }, url);
+  assert.equal(ended, "store");
+});
+
+test("following syncs again after the interval", async (t) => {
+  const { url } = await broker(t);
+  const { pages } = await group(t);
+  // The transport waits for news much longer than this.
+  await pages[0].evaluate(async (url) => {
+    let syncs = 0;
+    const stop = new AbortController();
+    const onSync = () => (syncs += 1);
+    const following = replica.follow(url, { interval: 100, onSync, signal: stop.signal });
+    await until(() => syncs > 5);
+    stop.abort();
+    await following;
+    // The longest interval is not mistaken for none.
+    syncs = 0;
+    const again = replica.follow(url, { interval: Infinity, onSync });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    if (syncs !== 1) throw new Error(`${syncs} syncs`);
+    await replica.close();
+    await again;
+  }, url);
+});
+
 test("a worker can have the replica", async (t) => {
   const { url } = await broker(t);
   const page = await visitor(t);

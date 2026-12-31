@@ -259,6 +259,8 @@ pub struct Client<S> {
     pub(crate) acknowledged: HashSet<CommitId>,
     /// Topics that a broker called retired.
     pub(crate) retired: BTreeSet<TopicId>,
+    /// What syncs led to that no report told yet, because they failed or go on.
+    pub(crate) unreported: Changes,
     failed: bool,
 }
 
@@ -343,6 +345,7 @@ impl<S: Store> Client<S> {
             used,
             acknowledged: HashSet::new(),
             retired: BTreeSet::new(),
+            unreported: Changes::default(),
             failed: false,
         };
         for access in access {

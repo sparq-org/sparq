@@ -3,9 +3,13 @@
 mod common;
 
 use common::*;
+use sparq_e2ee_ng::broker_protocol::BrokerTransport;
 use sparq_e2ee_ng::epoch::HistoryPolicy;
 use sparq_e2ee_ng_broker::{Broker, BrokerConfig};
-use sparq_e2ee_sync::{Client, Error, MemoryStore, Settings, SKOLEM_BASE};
+use sparq_e2ee_sync::{
+    Client, Connection, ConnectionLimits, Error, MemoryStore, Settings, SKOLEM_BASE,
+};
+use std::io;
 use std::sync::{Arc, Mutex};
 
 #[test]
@@ -73,6 +77,44 @@ fn updates_run_once_and_blank_nodes_become_the_same_iris_everywhere() {
         b.update(&made_up, &unlimited()),
         Err(Error::Update(_))
     ));
+}
+
+/// A connection that ends after some frames.
+struct Ends<T>(T, usize);
+
+impl<T: BrokerTransport> BrokerTransport for Ends<T> {
+    fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.1 = self.1.checked_sub(1).ok_or(io::ErrorKind::BrokenPipe)?;
+        self.0.send(frame)
+    }
+
+    fn recv(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.0.recv()
+    }
+}
+
+#[test]
+fn what_came_before_an_error_is_in_the_next_report() {
+    let world = World::new(2);
+    let broker = broker();
+    let mut a = world.client(0);
+    let news = [1, 2, 3].map(|i| insert(&mut a, i, i));
+    sync(&mut a, &broker);
+    let mut early = 0;
+    for frames in 1.. {
+        let mut b = world.client(1);
+        let limits = ConnectionLimits::default();
+        let first = Connection::open(Ends(link(&broker), frames), limits)
+            .and_then(|mut connection| b.sync(&mut connection, NOW));
+        if let Ok(report) = first {
+            assert_eq!(report.accepted, news.into());
+            break;
+        }
+        early += usize::from(b.frontier().is_some_and(|label| !label.frontier.is_empty()));
+        assert_eq!(sync(&mut b, &broker).accepted, news.into());
+        assert_eq!(sync(&mut b, &broker).accepted, [].into());
+    }
+    assert!(early > 0);
 }
 
 #[test]

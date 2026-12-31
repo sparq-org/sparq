@@ -51,7 +51,10 @@ export interface Answer {
 }
 
 export interface SyncReport {
-  /** Commits that count now and did not before. Run your queries again if there are any. */
+  /**
+   * Commits that count now and did not before. Run your queries again if there are any. Those
+   * that came before the connection failed are in the next report.
+   */
   accepted: string[];
   /** Commits that do not count, or no longer. Own ones are in {@link Replica.lostWrites}. */
   superseded: string[];
@@ -80,7 +83,10 @@ export interface LostWrite {
 export type Broker = string | URL | ((signal: AbortSignal) => Promise<BrokerLink>);
 
 export interface BrokerLink extends Transport {
-  /** Let a pending `next` return at once. Without this, `follow` sends an edit later. */
+  /**
+   * Let a pending `next` return at once. Without this, `follow` sends an edit, or syncs after
+   * the interval, only when that returns.
+   */
   wake?(): void;
   close?(): void;
 }

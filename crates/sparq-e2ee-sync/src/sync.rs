@@ -17,7 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// What one [`Client::sync`] did.
 #[derive(Debug)]
 pub struct SyncReport {
-    /// Commits that count now and did not before.
+    /// Commits that count now and did not before. Those that came before an error are in the
+    /// next report.
     pub accepted: BTreeSet<CommitId>,
     /// Commits that do not count, or no longer: a transition closed their epoch
     /// without them. Own ones are in [`Client::lost_writes`].
@@ -42,7 +43,6 @@ pub struct SyncReport {
 #[derive(Default)]
 struct Run {
     now: u64,
-    changes: Changes,
     published: BTreeSet<CommitId>,
     refused: BTreeMap<TopicKey, ErrorCode>,
     /// More was announced than there is room to look for.
@@ -118,7 +118,7 @@ impl<S: Store> Client<S> {
     }
 
     /// Admit the commits that are complete. Returns whether there are any.
-    fn take_in(&mut self, key: TopicKey, changes: &mut Changes) -> Result<bool, Error> {
+    fn take_in(&mut self, key: TopicKey) -> Result<bool, Error> {
         let Some(topic) = self.topics.get_mut(&key) else {
             return Ok(false);
         };
@@ -138,7 +138,10 @@ impl<S: Store> Client<S> {
         }
         let any = !commits.is_empty();
         if self.repo.is_some() {
-            self.admit(commits, changes)?;
+            let mut changes = std::mem::take(&mut self.unreported);
+            let admitted = self.admit(commits, &mut changes);
+            self.unreported = changes;
+            admitted?;
         } else {
             let entries = commits.into_iter().filter(|held| self.is_entry(held));
             let entries: Vec<_> = entries.map(|held| (held.opened.id(), held)).collect();
@@ -225,7 +228,7 @@ async fn exchange<C: Lend, T: AsyncTransport>(
         superseded,
         rejected,
         ..
-    } = run.changes;
+    } = std::mem::take(&mut client.unreported);
     Ok(SyncReport {
         accepted,
         superseded,
@@ -252,6 +255,10 @@ impl<C: Lend, T: AsyncTransport> Exchange<'_, C, T> {
     async fn exchange(&mut self) -> Result<(), Error> {
         {
             let mut client = self.client.lend();
+            // A broker that ends each sync can send any number of these.
+            if client.unreported.rejected.len() > MAX_PENDING {
+                client.unreported.rejected.clear();
+            }
             if self.conn.remotes.is_empty() {
                 // Another broker may have what the last one did not, and lists it again.
                 client.drop_hearsay(MAX_PENDING);
@@ -261,11 +268,11 @@ impl<C: Lend, T: AsyncTransport> Exchange<'_, C, T> {
             }
         }
         loop {
-            let before = self.run.changes.settled;
-            let keys: Vec<TopicKey> = {
+            let (before, keys): (usize, Vec<TopicKey>) = {
                 let mut client = self.client.lend();
                 client.want_again();
-                client.topics.keys().copied().collect()
+                let keys = client.topics.keys().copied().collect();
+                (client.unreported.settled, keys)
             };
             for key in &keys {
                 let concerns = self.client.lend().concerns(key);
@@ -292,7 +299,7 @@ impl<C: Lend, T: AsyncTransport> Exchange<'_, C, T> {
                 continue;
             }
             // Of those that found no room, the oldest did now, and there is room for others.
-            let settled = client.evicted.is_empty() || self.run.changes.settled == before;
+            let settled = client.evicted.is_empty() || client.unreported.settled == before;
             self.run.topics = keys.len();
             if settled && client.topics.len() == keys.len() {
                 client.drop_hearsay(usize::MAX);
@@ -417,7 +424,7 @@ impl<C: Lend, T: AsyncTransport> Exchange<'_, C, T> {
                 fetch
             };
             self.fetch(key, main_inbox, fetch, Vec::new()).await?;
-            self.client.lend().take_in(key, &mut self.run.changes)?;
+            self.client.lend().take_in(key)?;
             if let Some(remote) = self.conn.remotes.get_mut(&key.1) {
                 remote.cursor = Some(cursor);
             }
@@ -475,7 +482,7 @@ impl<C: Lend, T: AsyncTransport> Exchange<'_, C, T> {
     /// place of what arrived, so the same block can be asked for more than once.
     async fn repair(&mut self, key: TopicKey) -> Result<bool, Error> {
         // All blocks of what was asked for last may have been here.
-        let mut any = self.client.lend().take_in(key, &mut self.run.changes)?;
+        let mut any = self.client.lend().take_in(key)?;
         loop {
             let missing = match self.client.lend().topics.get_mut(&key) {
                 Some(topic) => topic.inbox.missing(),
@@ -487,7 +494,7 @@ impl<C: Lend, T: AsyncTransport> Exchange<'_, C, T> {
             }
             let awaited = self.fetch_missing(key, main_inbox, missing).await?;
             let mut client = self.client.lend();
-            any |= client.take_in(key, &mut self.run.changes)?;
+            any |= client.take_in(key)?;
             let Some(topic) = client.topics.get_mut(&key) else {
                 break;
             };

@@ -207,14 +207,22 @@ fn a_sync_that_is_dropped_goes_on_over_the_same_connection() {
         let (world, broker) = (World::new(2), broker());
         let [mut a, b] = two_with_news(&world, &broker);
         let (b, mut connection) = (RefCell::new(b), connect_slowly(&broker));
-        let ended = sync_slowly(&b, &mut connection, |n| n < at).is_some();
+        let first = sync_slowly(&b, &mut connection, |n| n < at);
+        let ended = first.is_some();
+        let mut told: Vec<_> = first.into_iter().flat_map(|r| r.accepted).collect();
         // The next edit builds on whatever arrived.
         insert(&mut b.borrow_mut(), 5, 5);
         // Give up again and again, one step later each time.
         for more in 0..at {
-            sync_slowly(&b, &mut connection, |n| n < more);
+            if let Some(report) = sync_slowly(&b, &mut connection, |n| n < more) {
+                told.extend(report.accepted);
+            }
         }
-        assert!(sync_slowly(&b, &mut connection, |_| true).unwrap().complete);
+        let report = sync_slowly(&b, &mut connection, |_| true).unwrap();
+        assert!(report.complete);
+        // It says what came with the ones before.
+        told.extend(report.accepted);
+        assert_eq!(told.len(), 2, "step {at}");
         assert!(sync(&mut a, &broker).complete);
         let all = expected_rows(&world, &[1, 2, 3, 4, 5]);
         assert_eq!(
