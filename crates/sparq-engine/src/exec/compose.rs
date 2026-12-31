@@ -148,7 +148,22 @@ fn optional_right(
     if let Some(r) = try_bound_join_service(graph, local, _left, right)? {
         return Ok(r);
     }
-    eval_graph_pattern(graph, local, right)
+    eval_operand(graph, local, right, _left)
+}
+
+/// The solutions of `p` that can be compatible with a row of `_known`, and
+/// possibly others.
+pub(super) fn eval_operand(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    p: &GraphPattern,
+    _known: &Bindings,
+) -> Result<Bindings, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(b) = restrict::operand(graph, local, p, _known)? {
+        return Ok(b);
+    }
+    eval_graph_pattern(graph, local, p)
 }
 
 /// In L OPTIONAL (M OPTIONAL T), a bound T-only flag excludes every
