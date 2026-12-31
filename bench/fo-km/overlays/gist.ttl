@@ -1,0 +1,38 @@
+# gist.ttl: the overlay for gist (Semantic Arts), round 2.
+#
+# Source: https://github.com/semanticarts/gist at commit ac01557b, file
+# ontologies/gistCore.ttl, 96 classes, CC BY 4.0. gist defines Task, FormattedContent and
+# TaskTemplate as intersections with a restriction. The subclass axioms below are the part of
+# those definitions that names a class.
+#
+# Mapping. gist has no class for a claim, so a finding is plain Content. A technique is a
+# TaskTemplate: the scope note of gist:Specification says to use that class for "the how".
+# gist has no top class of its own.
+
+@prefix pkg:   <https://sparq.dev/ns/pkg#> .
+@prefix pkgfo: <https://sparq.dev/ns/pkg/fo#> .
+@prefix owl:   <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix gist:  <https://w3id.org/semanticarts/ns/ontology/gist/> .
+
+pkgfo:gist-overlay a owl:Ontology ;
+  rdfs:label "gist overlay for the PKG"@en-GB ;
+  rdfs:comment "Types the PKG classes under gist and holds the few gist axioms that the closure needs."@en-GB ;
+  rdfs:seeAlso <https://w3id.org/semanticarts/ontology/gistCore> .
+
+gist:Event a owl:Class ; rdfs:label "Event"@en .
+gist:Task a owl:Class ; rdfs:label "Task"@en ;
+  rdfs:subClassOf gist:Event .
+gist:Content a owl:Class ; rdfs:label "Content"@en .
+gist:ContentExpression a owl:Class ; rdfs:label "Content Expression"@en ;
+  rdfs:subClassOf gist:Content .
+gist:FormattedContent a owl:Class ; rdfs:label "Formatted Content"@en ;
+  rdfs:subClassOf gist:ContentExpression .
+gist:Template a owl:Class ; rdfs:label "Template"@en .
+gist:TaskTemplate a owl:Class ; rdfs:label "Task Template"@en ;
+  rdfs:subClassOf gist:Template .
+
+pkg:Task      rdfs:subClassOf gist:Task .
+pkg:Finding   rdfs:subClassOf gist:Content .
+pkg:Source    rdfs:subClassOf gist:FormattedContent .
+pkg:Technique rdfs:subClassOf gist:TaskTemplate .

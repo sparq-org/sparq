@@ -896,6 +896,8 @@ outside it) and serves no exact answer.
    ones, reading declared+observed domain/range from `sparq-introspect`. The `SamplingMode`
    (`Unconstrained` / `TypeConstrained`) is the **on/off ablation switch** (design §6.B) — a harness
    measures Hits@k/MRR both ways on the same seed. **No benchmark numbers exist; none are claimed.**
+   A model that saw only samples of the right type does not know that an entity of another type is
+   wrong, and may rank it first. Remove such candidates before ranking, or use `Unconstrained`.
 
 ```rust,ignore
 # // cargo build -p sparq-vectors --features structure
@@ -942,9 +944,10 @@ term's internal `(s, p, o)` remains opaque. `NegativeSampler::new` retains the d
 The `kge` feature (implies `structure`) is the **measurement foundation** for the epic: a **thin,
 CPU-only, deterministically-seeded shallow KGE** that *consumes* the P0 closure + type-constrained
 negatives to produce embeddings, plus the standard **filtered link-prediction** harness that measures
-them. It is the *instrument* — it makes **no accuracy claim**. Two scoring models behind the
+them. It is the *instrument* — it makes **no accuracy claim**. A model whose scores are not numbers
+ranks last; `TrainReport::epoch_loss` shows such a run. Two scoring models behind the
 `ModelKind` axis: **DistMult** (Yang 2015, symmetric) and **ComplEx** (Trouillon 2016, asymmetric).
-No new dependency (hand-rolled SGD, no ML crate).
+No new dependency (hand-rolled AdaGrad, no ML crate).
 
 ```rust,ignore
 # // cargo build -p sparq-vectors --features kge
@@ -1013,7 +1016,9 @@ intact. `examples/kge_ablation.rs` prints the paired delta + an LR sweep.
 **Filtered protocol (load-bearing).** Each ranking removes **every** known-true triple (train + valid +
 test) before scoring the held-out one — the established Bordes 2013 protocol; getting it wrong
 invalidates every number. Train/valid/test are a leakage-free partition (a triple is in exactly one
-split); the trainer sees **train only**. Only **non-schema relations** are prediction targets
+split); the trainer sees **train only**. The split comes before the closure, and only the training
+part is closed: otherwise a held-out triple leaves its inverse or the types of its ends in the
+training data. A triple that the closed training part entails is not tested. Only **non-schema relations** are prediction targets
 (`SCHEMA_PREDICATES` — `rdf:type`/`subClassOf`/domain/range are *structural context*, never targets,
 so the closure axis is not distorted by trivially-derivable entailed types). The runnable ablation is
 `examples/kge_ablation.rs` (runs BOTH models, multi-seed; a real dataset goes behind
@@ -1021,6 +1026,28 @@ so the closure axis is not distorted by trivially-derivable entailed types). The
 non-canonical) and are **never** baked into docs. **Adoption gate:** these synthetic runs
 cannot establish a prior. Adoption requires a **real dataset** (WN18RR/FB15k-237
 subset), on a **canonical machine**, under the **asymmetric model**, with **multi-seed** reporting.
+
+**Does an upper ontology help?** `run_arms` compares several ways to place the classes of one graph
+under more general ones. Each arm is a Turtle document with `rdfs:subClassOf` and
+`owl:disjointWith` axioms; an empty one is the baseline. All arms and seeds share the split, the
+entities to rank and the rule for the negative samples. An `ArmRun` has the metrics with all
+candidates, those without the candidates that the disjoint classes rule out, and the share that
+they rule out. `RankedPart::Valid` ranks the validation part, for choosing settings. An arm that
+contradicts the graph is an error.
+
+```rust,ignore
+# // cargo build -p sparq-vectors --features kge
+use sparq_vectors::{run_arms, EvalConfig, RankedPart};
+let seeds: Vec<u64> = (1..=20).collect();
+let arms = run_arms(graph, "turtle", &["", overlay], EvalConfig::small(0), &seeds, RankedPart::Test)?;
+for (none, with) in arms[0].iter().zip(&arms[1]) {
+    println!("seed {}: {:+.3}", none.seed, with.masked.mrr - none.masked.mrr);
+}
+# Ok::<(), String>(())
+```
+
+`examples/kge_arms.rs` runs it on Turtle files, and `bench/fo-km/round2/links.py` compares eight
+ontologies on the project's own knowledge graph.
 
 ### 14a. UFO/gUFO priors — answer-safe serve-time disjointness mask (opt-in, feature = `kge`)
 
@@ -1696,7 +1723,8 @@ gate/threshold outside its range, an all-zero/non-finite/duplicate-id input.
   `structure`** and adds **no new dependency** (a hand-rolled CPU-only trainer — no ML crate). With it
   OFF the default build compiles zero trainer/eval code; with it ON it exposes `train` / `TrainConfig`
   / `TrainedModel` / `ModelKind` (DistMult **or** the asymmetric ComplEx), the filtered
-  link-prediction harness (`run_ablation` / `run_ablation_multiseed` / `EvalConfig` / `Splits` /
+  link-prediction harness (`run_ablation` / `run_ablation_multiseed` / `run_arms` / `ArmRun` /
+  `RankedPart` / `EvalConfig` / `Splits` /
   `Metrics` / `LongTail` / `AblationCell` / `MultiSeedCell` / `CellStats` / `MeanStd`), the
   RDF 1.2 triple-term visibility surface (`TermScope`, `TrainConfig::term_scope`,
   `run_quoted_ablation`, `QuotedAblation`, `synthetic_rdf12_ttl`, `synthetic_rdf12_parts`), the

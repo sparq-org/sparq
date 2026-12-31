@@ -51,7 +51,7 @@ structure = ["dep:sparq-reason", "dep:sparq-introspect"]
 # {closure}×{type-neg vs uniform} ON/OFF ablation matrix, a long-tail frequency breakdown, and a
 # synthetic gUFO slice). OPT-IN and OFF by default; it IMPLIES `structure` (so it reuses the same
 # sparq-reason + sparq-introspect deps and adds NO new dependency — the trainer is hand-rolled
-# CPU-only SGD, no ML crate). With it OFF the default `sparq-vectors` build (and the core query path)
+# CPU-only AdaGrad, no ML crate). With it OFF the default `sparq-vectors` build (and the core query path)
 # carry ZERO trainer/eval code and gain no new deps. It TRAINS a research-grade model only to
 # MEASURE the priors — it makes no accuracy claim and serves no exact answer.
 kge = ["structure"]
@@ -323,6 +323,12 @@ required-features = ["kge"]
 [[example]]
 name = "kge_pin"
 required-features = ["kge"]
+
+# (#3247) Compares upper ontologies by link prediction. bench/fo-km/round2/links.py drives it.
+[[example]]
+name = "kge_arms"
+required-features = ["kge"]
+test = true
 
 # sq-0wo9e.2 (epic sq-0wo9e): the P1 typed-encoder ablation harness uses the
 # `structure`-gated `encode` module, so it needs the `structure` feature. Registering the

@@ -565,6 +565,12 @@ pkg:SupersedesShape a sh:NodeShape ; sh:targetClass pkg:Technique ;
   token-reduction win is from the schema/grounding machinery, **not** from
   measurably-better vectors. (Exact MRR/std figures are reported at the bead /
   bench source, never frozen into this doc per `check-no-perf-numbers.py`.)
+  **Correction, 2026-12-30:** the high MRR on the gUFO slice, and its large spread, came from
+  training runs that broke down: their scores were not numbers, and the harness ranked such answers
+  first. Without broken runs the closure makes no measurable difference on that slice, so this
+  ablation gives no reason for or against closing before vectorising. Type-constrained negatives
+  still do worse. The harness also closed the graph before it split off the test triples, which
+  matters under OWL rules; both are fixed (#3247).
 - **Wiring gap.** None of nlq / introspect / grounding / vector structure features
   are exposed via CLI or HTTP — today an agent dogfooding the KG embeds the Rust
   crates in-process or drives raw SPARQL over the HTTP endpoint. The

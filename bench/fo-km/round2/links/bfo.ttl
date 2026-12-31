@@ -1,0 +1,16 @@
+# The rest of the BFO arm for the link prediction. ../../overlays/bfo.ttl has the source, the
+# other placements and the disjointness of continuant and occurrent.
+#
+# The Information Artifact Ontology puts texts and software under "generically dependent
+# continuant". A feature and a test suite are parts of the code, so they go there too.
+
+@prefix pkg:   <https://sparq.dev/ns/pkg#> .
+@prefix fabio: <http://purl.org/spar/fabio/> .
+@prefix obo:   <http://purl.obolibrary.org/obo/> .
+@prefix owl:   <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+
+fabio:Expression     rdfs:subClassOf obo:BFO_0000031 .
+pkg:Crate            rdfs:subClassOf obo:BFO_0000031 .
+pkg:CrateFeature     rdfs:subClassOf obo:BFO_0000031 .
+pkg:ConformanceSuite rdfs:subClassOf obo:BFO_0000031 .

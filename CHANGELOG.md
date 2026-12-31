@@ -159,6 +159,9 @@ Only container images were published. Use 0.2.1.
 
 - **Python:** the `%%sparq` notebook magic queries a graph in the notebook or a SPARQL
   endpoint, and `Term.n3()` returns a term in N-Triples syntax.
+- **`run_arms` in `sparq-vectors`** (feature `kge`) compares ways to place the classes of a graph
+  under an upper ontology by link prediction. With the closure of a class that holds nearly every
+  entity, training is also many times faster (#3247).
 
 ### Changed
 
@@ -312,6 +315,11 @@ Only container images were published. Use 0.2.1.
 
 ### Fixed
 
+- **Link prediction in `sparq-vectors`** (feature `kge`): the harness splits off the test triples
+  before it closes the graph, so a test triple no longer leaves its inverse or types in the training
+  data. The trainer uses AdaGrad; with a fixed step size most runs on a graph with a schema ended in
+  numbers that are not numbers, and the harness gave those a perfect score. Such a model now ranks
+  last. Results differ from earlier versions (#3247).
 - **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
   keys. Before, a limit was checked only after the whole group had been expanded, so a
   short query over one very common value could use far more memory than its limit allows.

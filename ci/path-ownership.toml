@@ -159,6 +159,11 @@ crates = ["sparq-kb"]
 pattern = "skills/**"
 crates = ["sparq-kb"]
 
+# Questions, overlays and scoring of the ontology comparison, run by fo_km_round2.rs.
+[[map]]
+pattern = "bench/fo-km/**"
+crates = ["sparq-kb"]
+
 # W3C/RDF conformance corpus — FETCHED (gitignored) by scripts/fetch-conformance.sh
 # et al. into tests/w3c/. Read by sparq-conformance's suites via
 # env!("CARGO_MANIFEST_DIR")/../../tests/w3c/... (smoke/inference/jsonld/d-entail),

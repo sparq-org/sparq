@@ -113,12 +113,9 @@ lower accuracy than doing nothing, at a lower token cost that does not redeem it
   three strata, which the per-kind breakdown does not show.
 - **This is Metric 1 — the AGENT.** It measures how well an LLM agent *uses* each FO to
   answer KM questions. It does **not** measure a formal-reasoning quality the agent never
-  touches. **Metric 2** (the KGE closure-prior MRR via `eval.rs`
-  `run_ablation_multiseed_paired`) is **EC2-deferred** (bead **sq-p5ro8**): it needs a
-  canonical/quiet box and is a separate phase. A metaphysically richer FO (gUFO/DOLCE)
-  could rank *differently* on Metric 2 — where the prior is consumed by a learned model,
-  not authored into SPARQL by an LLM — so this Metric-1 verdict is **scoped to the agent
-  use-case** and must not be read as a global "schema.org is the best FO" claim.
+  touches. **Metric 2** (link prediction) was measured later, in
+  [round 2](round2/README.md#link-prediction): no ontology helps a learned model either.
+  The Metric-1 verdict is **scoped to the agent use-case**.
 - **Token cost is informational here, not the decision metric.** Unlike the cross-model
   cost study in `bench/pkg-dogfood/`, all four arms use the same Haiku NL-tool, so the
   $ differences reflect how much introspection each FO drove (richer overlays → more rows
@@ -262,8 +259,8 @@ round 2).
 - **N = 16, single run per subject**; point estimates carry run-to-run variance, and
   the grader is heuristic (see item 5 above — quantified here because the re-run made
   the style sensitivity visible).
-- **This is Metric 1 (the agent) only.** Metric 2 (KGE closure-prior MRR) remains
-  EC2-deferred (`sq-p5ro8`); nothing here reads on it.
+- **This is Metric 1 (the agent) only.** Metric 2 (link prediction) was measured later, in
+  [round 2](round2/README.md#link-prediction).
 - **All numbers runtime / NON-CANONICAL** (work-box transcripts, list-price
   approximations). Run artifacts are regenerable scratch; the committed artifact is
   this record.

@@ -239,6 +239,11 @@ committed markdown (the no-perf-numbers gate; the numbers live in `bench/pkg-dog
 
 #### Metric 2 — KGE closure-prior MRR (NEEDS A CANONICAL / EC2 BOX)
 
+The plan for round 2, [`bench/fo-km/round2/PLAN.md`](../bench/fo-km/round2/PLAN.md), has the
+current design of this metric for eight ontologies. It replaces the ablation described here. The
+[result](../bench/fo-km/round2/README.md#link-prediction): on our own knowledge graph, no ontology
+helps to predict missing links.
+
 **Machinery:** `crates/sparq-vectors/src/eval.rs` (`kge` feature) —
 `run_ablation_multiseed_paired` returns per-axis `PairedDelta { mean, std, se, n,
 significant_at(k) }` (mean − k·SE > 0), driven by `examples/kge_ablation.rs`. The

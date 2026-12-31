@@ -1,0 +1,43 @@
+# proton.ttl: the overlay for PROTON (Ontotext), round 2.
+#
+# Source: the top module http://www.ontotext.com/proton/protontop, version 3.0, 25 classes,
+# CC BY 3.0 ("Proton ontology, developed by Ontotext"), read from the copy that DBpedia
+# Archivo keeps of 2020-06-10. Labels and subclass axioms below are copied from it.
+#
+# Mapping. PROTON has a class for statements, and its documents are statements too. It has no
+# class for methods. A technique in this graph is a concept that findings and sources are
+# about, so it goes under Topic.
+
+@prefix pkg:   <https://sparq.dev/ns/pkg#> .
+@prefix pkgfo: <https://sparq.dev/ns/pkg/fo#> .
+@prefix owl:   <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix ptop:  <http://www.ontotext.com/proton/protontop#> .
+
+pkgfo:proton-overlay a owl:Ontology ;
+  rdfs:label "PROTON overlay for the PKG"@en-GB ;
+  rdfs:comment "Types the PKG classes under PROTON and holds the few PROTON axioms that the closure needs."@en-GB ;
+  rdfs:seeAlso <http://www.ontotext.com/proton/protontop> .
+
+ptop:Entity a owl:Class ; rdfs:label "Entity"@en .
+ptop:Abstract a owl:Class ; rdfs:label "Abstract"@en ;
+  rdfs:subClassOf ptop:Entity .
+ptop:Happening a owl:Class ; rdfs:label "Happening"@en ;
+  rdfs:subClassOf ptop:Entity .
+ptop:Object a owl:Class ; rdfs:label "Object"@en ;
+  rdfs:subClassOf ptop:Entity .
+ptop:Event a owl:Class ; rdfs:label "Event"@en ;
+  rdfs:subClassOf ptop:Happening .
+ptop:Statement a owl:Class ; rdfs:label "Statement"@en ;
+  rdfs:subClassOf ptop:Object .
+ptop:InformationResource a owl:Class ; rdfs:label "Information Resource"@en ;
+  rdfs:subClassOf ptop:Statement .
+ptop:Document a owl:Class ; rdfs:label "Document"@en ;
+  rdfs:subClassOf ptop:InformationResource .
+ptop:Topic a owl:Class ; rdfs:label "Topic"@en ;
+  rdfs:subClassOf ptop:Abstract .
+
+pkg:Task      rdfs:subClassOf ptop:Event .
+pkg:Finding   rdfs:subClassOf ptop:Statement .
+pkg:Source    rdfs:subClassOf ptop:Document .
+pkg:Technique rdfs:subClassOf ptop:Topic .

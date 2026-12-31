@@ -44,9 +44,11 @@
 //!
 //! Sigmoid + binary-cross-entropy over each positive triple and its sampled negatives
 //! (the standard "1-vs-N" / negative-sampling NLL, e.g. Trouillon et al. 2016): for a positive we
-//! push `σ(score) → 1`, for each negative `σ(score) → 0`. Gradients are the closed-form DistMult
-//! partials; we step with plain SGD plus a small L2 penalty (weight decay) to keep embeddings from
-//! diverging. All randomness (init + negative draws) is a deterministic SplitMix64 stream seeded
+//! push `σ(score) → 1`, for each negative `σ(score) → 0`. Gradients are the closed-form partials of
+//! the score plus a small L2 penalty, and AdaGrad sets the size of each step, as in Trouillon et al.:
+//! a parameter that many triples touch, such as the vector of a class, takes smaller and smaller
+//! steps. With one fixed step size such a vector grew without limit until it was no longer a number.
+//! All randomness (init + negative draws) is a deterministic SplitMix64 stream seeded
 //! from [`TrainConfig::seed`], so a fixed config reproduces bit-identical embeddings.
 //!
 //! # Does it actually learn?
@@ -144,7 +146,7 @@ pub struct TrainConfig {
     pub dim: usize,
     /// Number of full passes over the positive triples.
     pub epochs: usize,
-    /// SGD step size.
+    /// The longest step of a parameter (AdaGrad shortens it as the gradients add up).
     pub lr: f32,
     /// L2 weight-decay coefficient applied to the parameters touched each step (keeps embeddings
     /// bounded; the DistMult objective is otherwise unbounded below for collinear vectors).
@@ -156,7 +158,7 @@ pub struct TrainConfig {
     pub sampling: SamplingMode,
     /// sq-2489d.4 — the Phase-4 PROVENANCE-WEIGHTING ablation switch
     /// ([`WeightMode`](crate::provenance::WeightMode)). Under
-    /// [`WeightMode::Provenance`](crate::provenance::WeightMode::Provenance) each positive's SGD step
+    /// [`WeightMode::Provenance`](crate::provenance::WeightMode::Provenance) each positive's step
     /// is scaled by the design-§USE-1 provenance weight `w(t)` (the CKRL confidence-weighted-loss
     /// move — a high-assurance fact contributes a full-strength gradient, a low-assurance/low-source
     /// fact a down-weighted one); under
@@ -331,8 +333,8 @@ impl TrainedModel {
                         - h_im * r_im * t_re;
                     // Imaginary part of h·r·conj(t): Im((A + iB)(t_re − i·t_im)) = B·t_re − A·t_im
                     // with A = Re(h·r), B = Im(h·r).
-                    v[half + i] = (h_re * r_im + h_im * r_re) * t_re
-                        - (h_re * r_re - h_im * r_im) * t_im;
+                    v[half + i] =
+                        (h_re * r_im + h_im * r_re) * t_re - (h_re * r_re - h_im * r_im) * t_im;
                 }
                 v
             }
@@ -494,12 +496,12 @@ fn collect_positives(graph: &Graph, scope: TermScope) -> CollectedPositives {
 ///
 /// Returns the trained model and a [`TrainReport`] (the per-epoch loss curve). The loop:
 /// 1. init every entity/relation parameter from the seeded PRNG in `(-1, 1)`, scaled by `1/√dim`;
-/// 2. for each epoch, shuffle the positives (seeded), and for each positive take one SGD step over
+/// 2. for each epoch, shuffle the positives (seeded), and for each positive take one AdaGrad step over
 ///    the positive plus `negatives_per_positive` sampled negatives (half head-, half tail-corrupt);
 /// 3. accumulate the per-step BCE into the epoch's mean loss.
 ///
 /// CPU-only, single-threaded, allocation-light: the only large buffers are the two parameter
-/// matrices. Determinism: identical `(graph, constraints, config)` ⇒ identical model.
+/// matrices and, during the training, a sum of squared gradients for each parameter. Determinism: identical `(graph, constraints, config)` ⇒ identical model.
 pub fn train(
     graph: &Graph,
     constraints: &TypeConstraints,
@@ -519,14 +521,14 @@ pub fn train(
     // initial trilinear score near zero so the sigmoid starts in its linear regime).
     let scale = 1.0 / (dim as f32).sqrt();
     let mut init_state = config.seed ^ 0xA5A5_5A5A_F0F0_0F0F;
-    let mut entity_emb = vec![0.0f32; n_ent * dim];
-    for x in entity_emb.iter_mut() {
-        *x = next_unit(&mut init_state) * scale;
-    }
-    let mut rel_emb = vec![0.0f32; n_rel.max(1) * dim];
-    for x in rel_emb.iter_mut() {
-        *x = next_unit(&mut init_state) * scale;
-    }
+    let mut init = |rows: usize| Params {
+        values: (0..rows * dim)
+            .map(|_| next_unit(&mut init_state) * scale)
+            .collect(),
+        squares: vec![0.0; rows * dim],
+    };
+    let mut entities = init(n_ent);
+    let mut relations = init(n_rel.max(1));
 
     let sampler =
         NegativeSampler::new_scoped(graph, constraints, config.sampling, config.term_scope);
@@ -579,8 +581,8 @@ pub fn train(
             let w = prov_weights.weight_of([h, r, t], config.weight_mode);
             let (l, _) = step(
                 config.model,
-                &mut entity_emb,
-                &mut rel_emb,
+                &mut entities,
+                &mut relations,
                 dim,
                 hr,
                 rr,
@@ -597,8 +599,8 @@ pub fn train(
                 let ntr = entity_row[&neg[2]];
                 let (l, _) = step(
                     config.model,
-                    &mut entity_emb,
-                    &mut rel_emb,
+                    &mut entities,
+                    &mut relations,
                     dim,
                     hr,
                     rr,
@@ -620,8 +622,8 @@ pub fn train(
                 let nhr = entity_row[&neg[0]];
                 let (l, _) = step(
                     config.model,
-                    &mut entity_emb,
-                    &mut rel_emb,
+                    &mut entities,
+                    &mut relations,
                     dim,
                     nhr,
                     rr,
@@ -652,23 +654,38 @@ pub fn train(
     let model = TrainedModel {
         model: config.model,
         dim,
-        entity_emb,
-        rel_emb,
+        entity_emb: entities.values,
+        rel_emb: relations.values,
         entity_row,
         rel_row,
     };
     (model, report)
 }
 
-/// One SGD step on a single labelled triple (rows `h,r,t`, `label ∈ {0,1}`), dispatched on the
+/// A parameter matrix, and for each parameter the sum of its squared gradients so far.
+struct Params {
+    values: Vec<f32>,
+    squares: Vec<f32>,
+}
+
+impl Params {
+    /// One AdaGrad step (Duchi et al. 2011). No step is longer than `lr`.
+    #[inline]
+    fn descend(&mut self, i: usize, gradient: f32, lr: f32) {
+        self.squares[i] += gradient * gradient;
+        self.values[i] -= lr * gradient / (self.squares[i].sqrt() + 1e-10);
+    }
+}
+
+/// One AdaGrad step on a single labelled triple (rows `h,r,t`, `label ∈ {0,1}`), dispatched on the
 /// [`ModelKind`]. BCE loss `L = -[y·log σ(s) + (1-y)·log(1-σ(s))]` over the model score `s`; the
 /// gradient w.r.t. `s` is `σ(s) - y`; an L2 penalty `½·l2·‖θ‖²` (gradient `l2·θ`) is added to the
 /// touched rows. Returns `(loss, score)`.
 #[allow(clippy::too_many_arguments)]
 fn step(
     model: ModelKind,
-    entity_emb: &mut [f32],
-    rel_emb: &mut [f32],
+    entities: &mut Params,
+    relations: &mut Params,
     dim: usize,
     h_row: usize,
     r_row: usize,
@@ -679,21 +696,21 @@ fn step(
 ) -> (f32, f32) {
     match model {
         ModelKind::DistMult => {
-            step_distmult(entity_emb, rel_emb, dim, h_row, r_row, t_row, label, lr, l2)
+            step_distmult(entities, relations, dim, h_row, r_row, t_row, label, lr, l2)
         }
         ModelKind::ComplEx => {
-            step_complex(entity_emb, rel_emb, dim, h_row, r_row, t_row, label, lr, l2)
+            step_complex(entities, relations, dim, h_row, r_row, t_row, label, lr, l2)
         }
     }
 }
 
-/// DistMult SGD step. Score `s = Σ_i e_h[i]·w_r[i]·e_t[i]`; the parameter partials are the standard
+/// DistMult step. Score `s = Σ_i e_h[i]·w_r[i]·e_t[i]`; the parameter partials are the standard
 /// trilinear products: `dL/de_h[i] = g·w_r[i]·e_t[i]`, `dL/dw_r[i] = g·e_h[i]·e_t[i]`,
 /// `dL/de_t[i] = g·e_h[i]·w_r[i]` where `g = σ(s) - y`.
 #[allow(clippy::too_many_arguments)]
 fn step_distmult(
-    entity_emb: &mut [f32],
-    rel_emb: &mut [f32],
+    entities: &mut Params,
+    relations: &mut Params,
     dim: usize,
     h_row: usize,
     r_row: usize,
@@ -709,34 +726,32 @@ fn step_distmult(
     // Forward: score.
     let mut s = 0.0f32;
     for i in 0..dim {
-        s += entity_emb[hb + i] * rel_emb[rb + i] * entity_emb[tb + i];
+        s += entities.values[hb + i] * relations.values[rb + i] * entities.values[tb + i];
     }
     let (g, loss) = bce_grad(s, label);
 
     // Parameter gradients (note h_row could equal t_row for a self-loop; we read into locals
     // first so the simultaneous update is consistent, then write back).
     for i in 0..dim {
-        let eh = entity_emb[hb + i];
-        let et = entity_emb[tb + i];
-        let wr = rel_emb[rb + i];
+        let eh = entities.values[hb + i];
+        let et = entities.values[tb + i];
+        let wr = relations.values[rb + i];
 
         let gh = g * wr * et + l2 * eh;
         let gt = g * eh * wr + l2 * et;
         let gr = g * eh * et + l2 * wr;
 
-        entity_emb[hb + i] = eh - lr * gh;
-        // If h_row == t_row this second write must use the *updated* h slot's logical value, but
-        // because gh and gt are computed from the pre-update reads above, applying both as separate
-        // subtractions on the same cell yields eh - lr*gh - lr*gt, which is the correct combined
-        // gradient step for a shared parameter. So read-then-write per index is safe.
-        entity_emb[tb + i] -= lr * gt;
-        rel_emb[rb + i] = wr - lr * gr;
+        // All gradients come from the reads above, so if h_row == t_row the shared parameter takes
+        // the step of the head and then that of the tail.
+        entities.descend(hb + i, gh, lr);
+        entities.descend(tb + i, gt, lr);
+        relations.descend(rb + i, gr, lr);
     }
 
     (loss, s)
 }
 
-/// ComplEx SGD step. Each row holds `half = dim/2` complex components (real half `[0..half]`,
+/// ComplEx step. Each row holds `half = dim/2` complex components (real half `[0..half]`,
 /// imaginary half `[half..dim]`). Score `s = Re(⟨e_h, w_r, conj(e_t)⟩)` (see [`score_complex`]).
 /// With `g = σ(s) - y`, the closed-form partials of each component pair are derived directly from
 /// `s = Σ_i [ h_re·r_re·t_re + h_re·r_im·t_im + h_im·r_re·t_im − h_im·r_im·t_re ]`:
@@ -744,8 +759,8 @@ fn step_distmult(
 /// tail gradients are NOT interchangeable (unlike DistMult).
 #[allow(clippy::too_many_arguments)]
 fn step_complex(
-    entity_emb: &mut [f32],
-    rel_emb: &mut [f32],
+    entities: &mut Params,
+    relations: &mut Params,
     dim: usize,
     h_row: usize,
     r_row: usize,
@@ -762,23 +777,23 @@ fn step_complex(
     // Forward.
     let mut s = 0.0f32;
     for i in 0..half {
-        let (h_re, h_im) = (entity_emb[hb + i], entity_emb[hb + half + i]);
-        let (r_re, r_im) = (rel_emb[rb + i], rel_emb[rb + half + i]);
-        let (t_re, t_im) = (entity_emb[tb + i], entity_emb[tb + half + i]);
+        let (h_re, h_im) = (entities.values[hb + i], entities.values[hb + half + i]);
+        let (r_re, r_im) = (relations.values[rb + i], relations.values[rb + half + i]);
+        let (t_re, t_im) = (entities.values[tb + i], entities.values[tb + half + i]);
         s += h_re * r_re * t_re + h_re * r_im * t_im + h_im * r_re * t_im - h_im * r_im * t_re;
     }
     let (g, loss) = bce_grad(s, label);
 
     // Component-wise gradients. We read ALL six components into locals first (h and t may be the
     // same row — a self-loop — so a pre-read keeps the simultaneous update consistent; the separate
-    // subtractions then compose to the correct combined step exactly as in the DistMult case).
+    // subtractions then compose exactly as in the DistMult case).
     for i in 0..half {
-        let h_re = entity_emb[hb + i];
-        let h_im = entity_emb[hb + half + i];
-        let r_re = rel_emb[rb + i];
-        let r_im = rel_emb[rb + half + i];
-        let t_re = entity_emb[tb + i];
-        let t_im = entity_emb[tb + half + i];
+        let h_re = entities.values[hb + i];
+        let h_im = entities.values[hb + half + i];
+        let r_re = relations.values[rb + i];
+        let r_im = relations.values[rb + half + i];
+        let t_re = entities.values[tb + i];
+        let t_im = entities.values[tb + half + i];
 
         // ∂s/∂h_re = r_re·t_re + r_im·t_im ; ∂s/∂h_im = r_re·t_im − r_im·t_re
         let d_h_re = g * (r_re * t_re + r_im * t_im) + l2 * h_re;
@@ -790,14 +805,14 @@ fn step_complex(
         let d_t_re = g * (h_re * r_re - h_im * r_im) + l2 * t_re;
         let d_t_im = g * (h_re * r_im + h_im * r_re) + l2 * t_im;
 
-        entity_emb[hb + i] = h_re - lr * d_h_re;
-        entity_emb[hb + half + i] = h_im - lr * d_h_im;
-        rel_emb[rb + i] = r_re - lr * d_r_re;
-        rel_emb[rb + half + i] = r_im - lr * d_r_im;
-        // Read-then-write per index: if h_row == t_row these subtractions land on the same cell and
-        // compose to the correct combined head+tail gradient (the locals were read pre-update).
-        entity_emb[tb + i] -= lr * d_t_re;
-        entity_emb[tb + half + i] -= lr * d_t_im;
+        entities.descend(hb + i, d_h_re, lr);
+        entities.descend(hb + half + i, d_h_im, lr);
+        relations.descend(rb + i, d_r_re, lr);
+        relations.descend(rb + half + i, d_r_im, lr);
+        // If h_row == t_row the shared parameter takes the step of the head and then that of the
+        // tail (the locals were read before both).
+        entities.descend(tb + i, d_t_re, lr);
+        entities.descend(tb + half + i, d_t_im, lr);
     }
 
     (loss, s)

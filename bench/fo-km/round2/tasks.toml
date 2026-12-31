@@ -1,0 +1,260 @@
+# The 34 questions of round 2.
+#
+# kind   TH: needs the class tree. ER: needs the class tree and a property of the things.
+#        CC: relates two sides of the class tree.
+# answer count: a number. names: a list of local names. groups: a number for each key.
+# query  one query for all arms. {claim ?x} stands for "?x is in the group claim". For the
+#        right answer the groups are the graph's own classes; for an arm they are the arm's
+#        terms from arms.toml. So the right answers follow the graph and are not stored here.
+#
+# The questions describe the groups in plain words and use no class name of any arm
+# (`round2.py check` looks for them). Round 1 asked about "claims" and "documents", which are
+# also the names of two schema.org classes.
+
+# --- TH: the class tree alone ---------------------------------------------------------------
+
+[[task]]
+id       = "th01"
+kind     = "TH"
+question = "How many entries in the graph are pieces of work that somebody carries out over time?"
+answer   = "count"
+query    = "SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { {work ?x} }"
+
+[[task]]
+id       = "th02"
+kind     = "TH"
+question = "Take together everything the project holds to be true, every text and every technical approach that the graph describes. How many entries is that?"
+answer   = "count"
+query    = "SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { {content ?x} }"
+
+[[task]]
+id       = "th03"
+kind     = "TH"
+question = "Name everything that the project holds to be true."
+answer   = "names"
+query    = "SELECT DISTINCT ?x WHERE { {claim ?x} }"
+
+[[task]]
+id       = "th04"
+kind     = "TH"
+question = "Name every technical approach (a way of doing something) that the graph describes."
+answer   = "names"
+query    = "SELECT DISTINCT ?x WHERE { {method ?x} }"
+
+[[task]]
+id       = "th05"
+kind     = "TH"
+question = "How many texts (papers, guides, specifications, records) does the graph list?"
+answer   = "count"
+query    = "SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { {document ?x} }"
+
+[[task]]
+id       = "th06"
+kind     = "TH"
+question = "How many entries does the graph track in all, when you add up the pieces of work, what the project holds to be true, the texts and the technical approaches?"
+answer   = "count"
+query    = "SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { {all ?x} }"
+
+[[task]]
+id       = "th07"
+kind     = "TH"
+question = "The graph records knowledge: what the project holds to be true, texts, and technical approaches. Name all recorded knowledge that is not a text."
+answer   = "names"
+query    = "SELECT DISTINCT ?x WHERE { { {claim ?x} } UNION { {method ?x} } }"
+
+[[task]]
+id       = "th08"
+kind     = "TH"
+question = "Divide the graph into pieces of work, which take place over time, and recorded knowledge (what the project holds to be true, texts, and technical approaches). How many entries are on each side?"
+answer   = "groups"
+keys     = ["over-time", "knowledge"]
+query    = 'SELECT ?k (COUNT(DISTINCT ?x) AS ?n) WHERE { { {work ?x} BIND("over-time" AS ?k) } UNION { {content ?x} BIND("knowledge" AS ?k) } } GROUP BY ?k'
+
+[[task]]
+id       = "th09"
+kind     = "TH"
+question = "The graph records knowledge of three kinds: what the project holds to be true, texts, and technical approaches. How many entries are there of each?"
+answer   = "groups"
+keys     = ["held-true", "to-read", "approach"]
+query    = 'SELECT ?k (COUNT(DISTINCT ?x) AS ?n) WHERE { { {claim ?x} BIND("held-true" AS ?k) } UNION { {document ?x} BIND("to-read" AS ?k) } UNION { {method ?x} BIND("approach" AS ?k) } } GROUP BY ?k'
+
+[[task]]
+id       = "th10"
+kind     = "TH"
+question = "How many entries are texts or technical approaches, taken together?"
+answer   = "count"
+query    = "SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { { {document ?x} } UNION { {method ?x} } }"
+
+# --- ER: the class tree and a property ------------------------------------------------------
+
+[[task]]
+id       = "er01"
+kind     = "ER"
+question = "How many entries of any kind have a confidence value?"
+answer   = "count"
+query    = "SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { {all ?x} ?x pkg:confidence ?c }"
+
+[[task]]
+id       = "er02"
+kind     = "ER"
+question = "The graph records knowledge: what the project holds to be true, texts, and technical approaches. Name all of it with a confidence of 0.97 or more."
+answer   = "names"
+query    = "SELECT DISTINCT ?x WHERE { {content ?x} ?x pkg:confidence ?c FILTER(?c >= 0.97) }"
+
+[[task]]
+id       = "er03"
+kind     = "ER"
+question = "Pieces of work have a state of progress, and texts have a state that says how far they were read. How many entries have one of these two states?"
+answer   = "count"
+query    = "SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { {all ?x} ?x pkg:status|pkg:exploredStatus ?s }"
+
+[[task]]
+id       = "er04"
+kind     = "ER"
+question = "Name all pieces of work that are blocked or in progress."
+answer   = "names"
+query    = 'SELECT DISTINCT ?x WHERE { {work ?x} ?x pkg:status ?s FILTER(STRENDS(STR(?s), "Blocked") || STRENDS(STR(?s), "InProgress")) }'
+
+[[task]]
+id       = "er05"
+kind     = "ER"
+question = "Name all pieces of work with the most urgent priority (0)."
+answer   = "names"
+query    = "SELECT DISTINCT ?x WHERE { {work ?x} ?x pkg:priority 0 }"
+
+[[task]]
+id       = "er06"
+kind     = "ER"
+question = "The graph records knowledge: what the project holds to be true, texts, and technical approaches. How many of these entries say what subject they are on?"
+answer   = "count"
+query    = "SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { {content ?x} ?x dct:subject ?s }"
+
+[[task]]
+id       = "er07"
+kind     = "ER"
+question = "How many entries of any kind have a title?"
+answer   = "count"
+query    = "SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { {all ?x} ?x dct:title ?t }"
+
+[[task]]
+id       = "er08"
+kind     = "ER"
+question = "How many pieces of work are part of a larger piece of work?"
+answer   = "count"
+query    = "SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { {work ?x} {work ?y} ?x dct:isPartOf ?y }"
+
+[[task]]
+id       = "er09"
+kind     = "ER"
+question = "How many pieces of work depend on another one that is not closed yet?"
+answer   = "count"
+query    = 'SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { {work ?x} {work ?y} ?x pkg:dependsOn ?y . ?y pkg:status ?s FILTER(!STRENDS(STR(?s), "Closed")) }'
+
+[[task]]
+id       = "er10"
+kind     = "ER"
+question = "How many pieces of work are there for each priority from 0 to 4?"
+answer   = "groups"
+keys     = ["0", "1", "2", "3", "4"]
+query    = "SELECT ?k (COUNT(DISTINCT ?x) AS ?n) WHERE { {work ?x} ?x pkg:priority ?p BIND(STR(?p) AS ?k) } GROUP BY ?k"
+
+[[task]]
+id       = "er11"
+kind     = "ER"
+question = "Name everything the project holds to be true whose level of assurance is that it was proven."
+answer   = "names"
+query    = 'SELECT DISTINCT ?x WHERE { {claim ?x} ?x pkg:assurance ?a FILTER(STRENDS(STR(?a), "Proven")) }'
+
+[[task]]
+id       = "er12"
+kind     = "ER"
+question = "Name the texts that come with a summary."
+answer   = "names"
+query    = "SELECT DISTINCT ?x WHERE { {document ?x} ?x dct:abstract ?a }"
+
+# --- CC: across the two sides of the tree ----------------------------------------------------
+
+[[task]]
+id       = "cc01"
+kind     = "CC"
+question = "Name every text that serves as evidence for something the project holds to be true."
+answer   = "names"
+query    = "SELECT DISTINCT ?x WHERE { {claim ?c} {document ?x} ?c cito:citesAsEvidence ?x }"
+
+[[task]]
+id       = "cc02"
+kind     = "CC"
+question = "For each text that serves as evidence: how much of what the project holds to be true rests on it? Give the number of entries, with the local name of the text as the key."
+answer   = "groups"
+query    = 'SELECT ?k (COUNT(DISTINCT ?c) AS ?n) WHERE { {claim ?c} {document ?x} ?c cito:citesAsEvidence ?x BIND(REPLACE(STR(?x), "^.*[/#]", "") AS ?k) } GROUP BY ?k'
+
+[[task]]
+id       = "cc03"
+kind     = "CC"
+question = "Name every text whose subject is a technical approach."
+answer   = "names"
+query    = "SELECT DISTINCT ?x WHERE { {document ?x} {method ?m} ?x dct:subject ?m }"
+
+[[task]]
+id       = "cc04"
+kind     = "CC"
+question = "How many pieces of work refer to a text?"
+answer   = "count"
+query    = "SELECT (COUNT(DISTINCT ?w) AS ?n) WHERE { {work ?w} {document ?x} ?w dct:relation ?x }"
+
+[[task]]
+id       = "cc05"
+kind     = "CC"
+question = "How many different texts does at least one piece of work refer to?"
+answer   = "count"
+query    = "SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { {work ?w} {document ?x} ?w dct:relation ?x }"
+
+[[task]]
+id       = "cc06"
+kind     = "CC"
+question = "How many texts does no piece of work refer to?"
+answer   = "count"
+query    = "SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { {document ?x} FILTER NOT EXISTS { {work ?w} ?w dct:relation ?x } }"
+
+[[task]]
+id       = "cc07"
+kind     = "CC"
+question = "How many pieces of work that are not closed refer to a text?"
+answer   = "count"
+query    = 'SELECT (COUNT(DISTINCT ?w) AS ?n) WHERE { {work ?w} {document ?x} ?w dct:relation ?x ; pkg:status ?s FILTER(!STRENDS(STR(?s), "Closed")) }'
+
+[[task]]
+id       = "cc08"
+kind     = "CC"
+question = "How many pieces of work refer to two or more texts?"
+answer   = "count"
+query    = "SELECT (COUNT(DISTINCT ?w) AS ?n) WHERE { {work ?w} {document ?x} {document ?y} ?w dct:relation ?x , ?y FILTER(?x != ?y) }"
+
+[[task]]
+id       = "cc09"
+kind     = "CC"
+question = "Name every subject that both a text and something the project holds to be true are on."
+answer   = "names"
+query    = "SELECT DISTINCT ?s WHERE { {claim ?c} {document ?d} ?c dct:subject ?s . ?d dct:subject ?s }"
+
+[[task]]
+id       = "cc10"
+kind     = "CC"
+question = "Name everything the project holds to be true that shares a subject with the text that serves as its evidence."
+answer   = "names"
+query    = "SELECT DISTINCT ?c WHERE { {claim ?c} {document ?d} ?c dct:subject ?s ; cito:citesAsEvidence ?d . ?d dct:subject ?s }"
+
+[[task]]
+id       = "cc11"
+kind     = "CC"
+question = "How many pieces of work with priority 0 or 1 refer to a text?"
+answer   = "count"
+query    = "SELECT (COUNT(DISTINCT ?w) AS ?n) WHERE { {work ?w} {document ?x} ?w dct:relation ?x ; pkg:priority ?p FILTER(?p <= 1) }"
+
+[[task]]
+id       = "cc12"
+kind     = "CC"
+question = "Take the pieces of work that refer to a text. How many of them are closed, and how many are not?"
+answer   = "groups"
+keys     = ["closed", "not-closed"]
+query    = 'SELECT ?k (COUNT(DISTINCT ?w) AS ?n) WHERE { {work ?w} {document ?x} ?w dct:relation ?x ; pkg:status ?s BIND(IF(STRENDS(STR(?s), "Closed"), "closed", "not-closed") AS ?k) } GROUP BY ?k'

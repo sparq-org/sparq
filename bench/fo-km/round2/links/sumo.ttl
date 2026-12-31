@@ -1,0 +1,33 @@
+# The rest of the SUMO arm for the link prediction. ../../overlays/sumo.ttl has the source and the
+# other placements. The axioms below are from the same source: its partition of the entities, the
+# disjointness of object and process, and the disjoint kinds of abstract things.
+#
+# A crate is a computer program, which SUMO takes for a procedure and so for something abstract.
+# A test suite is a procedure too. A feature is an attribute of its crate. A text is a document,
+# like the sources.
+
+@prefix pkg:   <https://sparq.dev/ns/pkg#> .
+@prefix fabio: <http://purl.org/spar/fabio/> .
+@prefix sumo:  <http://www.ontologyportal.org/SUMO.owl#> .
+@prefix owl:   <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+
+sumo:Object a owl:Class ;
+  rdfs:subClassOf sumo:Physical .
+sumo:Artifact a owl:Class ;
+  rdfs:subClassOf sumo:Object .
+sumo:Document a owl:Class ;
+  rdfs:subClassOf sumo:Artifact .
+sumo:ComputerProgram a owl:Class ;
+  rdfs:subClassOf sumo:Procedure .
+sumo:Attribute a owl:Class ;
+  rdfs:subClassOf sumo:Abstract .
+
+sumo:Physical owl:disjointWith sumo:Abstract .
+sumo:Object owl:disjointWith sumo:Process .
+sumo:Attribute owl:disjointWith sumo:Proposition .
+
+fabio:Expression     rdfs:subClassOf sumo:Document .
+pkg:Crate            rdfs:subClassOf sumo:ComputerProgram .
+pkg:CrateFeature     rdfs:subClassOf sumo:Attribute .
+pkg:ConformanceSuite rdfs:subClassOf sumo:Procedure .

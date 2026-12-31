@@ -1,0 +1,22 @@
+# The rest of the gist arm for the link prediction. ../../overlays/gist.ttl has the source and the
+# other placements. The axioms below are from the same source.
+#
+# Texts and code are content expressions ("intellectual property reduced to text"). A feature is a
+# component, something that is part of a larger whole, and a test suite is a collection. gist
+# declares many classes disjoint, but no two of those that are used here.
+
+@prefix pkg:   <https://sparq.dev/ns/pkg#> .
+@prefix fabio: <http://purl.org/spar/fabio/> .
+@prefix gist:  <https://w3id.org/semanticarts/ns/ontology/gist/> .
+@prefix owl:   <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+
+gist:Component a owl:Class .
+gist:Composite a owl:Class .
+gist:Collection a owl:Class ;
+  rdfs:subClassOf gist:Composite .
+
+fabio:Expression     rdfs:subClassOf gist:ContentExpression .
+pkg:Crate            rdfs:subClassOf gist:ContentExpression .
+pkg:CrateFeature     rdfs:subClassOf gist:Component .
+pkg:ConformanceSuite rdfs:subClassOf gist:Collection .

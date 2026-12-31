@@ -1,0 +1,30 @@
+# The control arm of the link prediction: no upper ontology, but our own classes are declared
+# disjoint. An ontology that does no better than this is not worth its place. No thing in the graph
+# is in two of these classes. Sources and documents are both expressions and may overlap.
+
+@prefix pkg:   <https://sparq.dev/ns/pkg#> .
+@prefix fabio: <http://purl.org/spar/fabio/> .
+@prefix owl:   <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+
+pkg:Task owl:disjointWith pkg:Finding .
+pkg:Task owl:disjointWith pkg:Technique .
+pkg:Task owl:disjointWith fabio:Expression .
+pkg:Task owl:disjointWith pkg:Crate .
+pkg:Task owl:disjointWith pkg:CrateFeature .
+pkg:Task owl:disjointWith pkg:ConformanceSuite .
+pkg:Finding owl:disjointWith pkg:Technique .
+pkg:Finding owl:disjointWith fabio:Expression .
+pkg:Finding owl:disjointWith pkg:Crate .
+pkg:Finding owl:disjointWith pkg:CrateFeature .
+pkg:Finding owl:disjointWith pkg:ConformanceSuite .
+pkg:Technique owl:disjointWith fabio:Expression .
+pkg:Technique owl:disjointWith pkg:Crate .
+pkg:Technique owl:disjointWith pkg:CrateFeature .
+pkg:Technique owl:disjointWith pkg:ConformanceSuite .
+fabio:Expression owl:disjointWith pkg:Crate .
+fabio:Expression owl:disjointWith pkg:CrateFeature .
+fabio:Expression owl:disjointWith pkg:ConformanceSuite .
+pkg:Crate owl:disjointWith pkg:CrateFeature .
+pkg:Crate owl:disjointWith pkg:ConformanceSuite .
+pkg:CrateFeature owl:disjointWith pkg:ConformanceSuite .

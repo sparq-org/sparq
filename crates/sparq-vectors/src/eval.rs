@@ -28,6 +28,9 @@
 //! is the union of all three (that is correct and required — it is the set of known-true triples to
 //! exclude from a ranking, not training data).
 //!
+//! All runners split the **asserted** triples and then close the training part only. With a closure
+//! first, a held-out triple would leave its inverse or the types of its ends in the training data.
+//!
 //! # Ablation matrix
 //!
 //! [`run_ablation`] runs the 2×2 P0 prior matrix — `{closure on, off} × {type-constrained
@@ -92,14 +95,13 @@
 //! **multi-seed** reporting — never on these synthetic, work-box, single-seed figures.
 
 use crate::provenance::WeightMode;
-use crate::structure::{
-    is_embeddable, materialise_closure, ClosedGraph, TermScope, TypeConstraints,
-};
+use crate::structure::{is_embeddable, materialise_closure, TermScope, TypeConstraints};
 use crate::train::{train, TrainConfig, TrainReport, TrainedModel};
 use rustc_hash::{FxHashMap, FxHashSet};
-use sparq_core::dict::Id;
+use sparq_core::dict::{Dict, Id};
 use sparq_core::Graph;
 use sparq_reason::Profile;
+use std::cmp::Ordering;
 
 /// SplitMix64 step (local copy; deterministic split + tie-break).
 #[inline]
@@ -385,15 +387,19 @@ fn filtered_rank(
         let Some(cs) = model.score(cand[0], cand[1], cand[2]) else {
             continue; // candidate not scorable (no row) → cannot outrank
         };
-        if cs > true_score {
-            greater += 1;
-        } else if cs == true_score {
-            // Deterministic tie-break: half the equal-scoring candidates count as "above".
-            let mut hs = c as u64 ^ 0x5555_AAAA;
-            let ch = splitmix64(&mut hs);
-            if ch < answer_hash {
-                greater += 1;
+        match cs.partial_cmp(&true_score) {
+            // A score that is not a number comes from a training run that broke down. It must not
+            // look like a perfect answer, so the held-out one goes last.
+            None | Some(Ordering::Greater) => greater += 1,
+            Some(Ordering::Equal) => {
+                // Deterministic tie-break: half the equal-scoring candidates count as "above".
+                let mut hs = c as u64 ^ 0x5555_AAAA;
+                let ch = splitmix64(&mut hs);
+                if ch < answer_hash {
+                    greater += 1;
+                }
             }
+            Some(Ordering::Less) => {}
         }
     }
     Some(greater + 1)
@@ -608,19 +614,53 @@ impl UfoMask {
             .iter()
             .any(|&q| cand_types.iter().any(|&t| self.oracle.is_disjoint(q, t)))
     }
+
+    /// The share of the candidates of all test queries that the mask rules out.
+    fn share_ruled_out(&self, splits: &Splits) -> f64 {
+        let (mut out, mut all) = (0usize, 0usize);
+        for &[_, r, _] in &splits.test {
+            for side in [Side::Head, Side::Tail] {
+                let ruled_out = |&&c: &&Id| self.provably_excluded(r, side, c);
+                out += splits.entities.iter().filter(ruled_out).count();
+                all += splits.entities.len();
+            }
+        }
+        out as f64 / all.max(1) as f64
+    }
+
+    /// A triple of `graph` that the disjoint classes forbid, if there is one: an entity in two
+    /// disjoint classes, or at an end of a relation where its class can't be.
+    fn contradiction(&self, graph: &Graph) -> Option<String> {
+        let show = |ids: &[Id]| {
+            let terms: Vec<String> = ids.iter().map(|&i| graph.dict().term(i).to_string()).collect();
+            terms.join(" ")
+        };
+        let two_classes = self.types_of.iter().find_map(|(&e, types)| {
+            let clash = |&a: &Id| types.iter().find(|&&b| self.oracle.is_disjoint(a, b));
+            types.iter().find_map(|a| clash(a).map(|&b| show(&[e, *a, b])))
+        });
+        two_classes.or_else(|| {
+            graph
+                .iter_ids()
+                .find(|&[s, p, o]| {
+                    self.provably_excluded(p, Side::Head, s)
+                        || self.provably_excluded(p, Side::Tail, o)
+                })
+                .map(|t| show(&t))
+        })
+    }
 }
 
 /// Run the full 2×2 P0 ablation matrix on `text` (RDF of `format`). For each cell:
-/// 1. optionally materialise the closure (closure axis),
-/// 2. split the (closed or asserted) graph leakage-free,
-/// 3. mine type constraints, train on **train only** with the cell's negative-sampling mode,
+/// 1. take the training part of the **asserted** triples (one split for all cells),
+/// 2. optionally materialise its closure (closure axis),
+/// 3. mine type constraints, train on that graph with the cell's negative-sampling mode,
 /// 4. measure filtered metrics + the long-tail breakdown over **test**.
 ///
 /// Returns the four cells in a fixed order: `[(closure=F,tc=F), (F,T), (T,F), (T,T)]`.
 ///
-/// CRITICAL invariant (asserted in tests): the filter set is the union of all splits, and no triple
-/// is in more than one split — so the reported metrics are the established filtered protocol with no
-/// train/test leakage.
+/// The held-out triples leave no trace in the training graph: they are taken out before the
+/// closure, so it adds nothing that only they entail.
 pub fn run_ablation(
     text: &str,
     format: &str,
@@ -630,29 +670,24 @@ pub fn run_ablation(
     // facts are identical across the closure axis.
     let (base_dict, base_triples) = Graph::parse_to_triples(text, format)?;
 
+    // One split for all four cells: they are tested on the same triples.
+    let held_out = HeldOut::new(&base_dict, &base_triples, &cfg, cfg.split_seed);
+    let splits = &held_out.splits;
+
     let mut cells = Vec::with_capacity(4);
     for closure in [false, true] {
-        // Build the graph for this closure setting.
-        let closed: ClosedGraph = if closure {
-            materialise_closure(base_dict.clone(), base_triples.clone(), cfg.profile)
+        // The graph to train on for this closure setting.
+        let train_graph = if closure {
+            &held_out.closed_train
         } else {
-            // No closure: wrap the asserted triples unchanged (entailed_triples = 0).
-            let g = Graph::from_parts(base_dict.clone(), base_triples.clone());
-            ClosedGraph {
-                graph: g,
-                asserted_triples: base_triples.len(),
-                entailed_triples: 0,
-                profile: cfg.profile,
-            }
+            &held_out.asserted_train
         };
-        let graph = &closed.graph;
-        let splits = Splits::split(graph, cfg.train_frac, cfg.valid_frac, cfg.split_seed);
 
         // kern/ufo-priors: the gUFO serve-time mask, built ONCE per closure arm and
         // ONLY when the axis is explicitly on — with it off (the default) no UFO code runs and
         // the run is byte-identical to the pre-wiring baseline (asserted by tests).
         let ufo_mask = if cfg.gufo_prior {
-            Some(UfoMask::build(graph, cfg.gufo_ns))
+            Some(UfoMask::build(train_graph, cfg.gufo_ns))
         } else {
             None
         };
@@ -666,16 +701,13 @@ pub fn run_ablation(
             let mut tcfg = cfg.train;
             tcfg.sampling = mode;
 
-            // Train on TRAIN ONLY: a graph restricted to the train target relations plus the schema
-            // (so valid/test target triples are never seen by the trainer — no leakage into
-            // training), with its type constraints mined from THAT restricted graph.
-            let train_graph = restrict_to_train(graph, &splits);
-            let train_tc = TypeConstraints::mine(&train_graph);
-            let (model, report) = train(&train_graph, &train_tc, tcfg);
+            // The type constraints come from the training graph too.
+            let train_tc = TypeConstraints::mine(train_graph);
+            let (model, report) = train(train_graph, &train_tc, tcfg);
 
             // Rank over the FULL entity pool and filter against ALL splits (filtered protocol).
             let (metrics, long_tail) =
-                evaluate(&model, &splits, cfg.long_tail_threshold, ufo_mask.as_ref());
+                evaluate(&model, splits, cfg.long_tail_threshold, ufo_mask.as_ref());
 
             cells.push(AblationCell {
                 closure,
@@ -993,7 +1025,7 @@ impl WeightAblation {
 /// `weight_mode` axis is ablated, so the delta isolates the provenance-weighting effect.
 ///
 /// For each seed the two arms are produced from the **same** split, restricted train graph, and
-/// type constraints — they differ *only* in whether each positive's SGD step is scaled by `w(t)`
+/// type constraints — they differ *only* in whether each positive's step is scaled by `w(t)`
 /// — so the paired delta is the cleanest possible estimate of the weighting effect. The model is
 /// `template.train.model` (use [`ModelKind::ComplEx`](crate::train::ModelKind) — the directional
 /// slices are near-random under symmetric DistMult).
@@ -1017,19 +1049,12 @@ pub fn run_weight_ablation(
     let mut hits10_deltas: Vec<f64> = Vec::with_capacity(seeds.len());
 
     for &seed in seeds {
-        // Build the (optionally closed) graph for this seed, once — both arms share it.
-        let closed: ClosedGraph =
-            materialise_closure(base_dict.clone(), base_triples.clone(), template.profile);
-        let graph = &closed.graph;
-        let splits = Splits::split(
-            graph,
-            template.train_frac,
-            template.valid_frac,
-            seed ^ 0xF00D,
-        );
-
-        // Train graph + type constraints are shared across the two arms (no leakage either way).
-        let train_graph = restrict_to_train(graph, &splits);
+        // The split, the closed training graph and the type constraints are the same for both arms.
+        let HeldOut {
+            splits,
+            closed_train: train_graph,
+            ..
+        } = HeldOut::new(&base_dict, &base_triples, &template, seed ^ 0xF00D);
         let train_tc = TypeConstraints::mine(&train_graph);
 
         let metric_for = |mode: WeightMode| -> Metrics {
@@ -1132,7 +1157,10 @@ pub fn run_pooling_ablation(
 ) -> Result<PoolingAblation, String> {
     assert!(!seeds.is_empty(), "need at least one seed");
     if !blend.is_finite() || blend < 0.0 {
-        return Err(format!("run_pooling_ablation: blend must be finite and >= 0 (got {})", blend));
+        return Err(format!(
+            "run_pooling_ablation: blend must be finite and >= 0 (got {})",
+            blend
+        ));
     }
     let (base_dict, base_triples) = Graph::parse_to_triples(text, format)?;
 
@@ -1142,11 +1170,12 @@ pub fn run_pooling_ablation(
     let mut hits10_deltas: Vec<f64> = Vec::with_capacity(seeds.len());
 
     for &seed in seeds {
-        let closed: ClosedGraph =
-            materialise_closure(base_dict.clone(), base_triples.clone(), template.profile);
-        let graph = &closed.graph;
-        let splits = Splits::split(graph, template.train_frac, template.valid_frac, seed ^ 0xF00D);
-        let train_graph = restrict_to_train(graph, &splits);
+        // The split, the closed training graph and the type constraints are the same for both arms.
+        let HeldOut {
+            splits,
+            closed_train: train_graph,
+            ..
+        } = HeldOut::new(&base_dict, &base_triples, &template, seed ^ 0xF00D);
         let train_tc = TypeConstraints::mine(&train_graph);
 
         // ONE training run per seed: the pooling axis post-processes identical parameters, so the
@@ -1158,8 +1187,7 @@ pub fn run_pooling_ablation(
 
         let prov = crate::provenance::ProvenanceWeights::mine(&train_graph);
         let metric_for = |mode: WeightMode| -> Result<Metrics, String> {
-            let sketched =
-                sketch_augmented(&model, &train_graph, &splits, &prov, mode, blend)?;
+            let sketched = sketch_augmented(&model, &train_graph, &splits, &prov, mode, blend)?;
             let (metrics, _long_tail) =
                 evaluate(&sketched, &splits, template.long_tail_threshold, None);
             Ok(metrics)
@@ -1295,22 +1323,14 @@ pub fn run_quoted_ablation(
     let mut hits10_deltas: Vec<f64> = Vec::with_capacity(seeds.len());
 
     for &seed in seeds {
-        // Build the closed graph for this seed, once — both arms share it.
-        let closed: ClosedGraph =
-            materialise_closure(base_dict.clone(), base_triples.clone(), template.profile);
-        let graph = &closed.graph;
-        let splits = Splits::split(
-            graph,
-            template.train_frac,
-            template.valid_frac,
-            seed ^ 0xF00D,
-        );
-
-        // Train graph + type constraints are shared across the two arms. `restrict_to_train`
-        // keeps `rdf:reifies` triples as structural context under BOTH arms (their quoted-term
-        // object is not an atomic target), so the arms genuinely see the same graph and differ
-        // only in what the trainer is allowed to embed.
-        let train_graph = restrict_to_train(graph, &splits);
+        // The split, the closed training graph and the type constraints are the same for both arms.
+        // `rdf:reifies` triples are structural context (their quoted-term object is not an atomic
+        // target), so both arms see them, and differ only in what the trainer may embed.
+        let HeldOut {
+            splits,
+            closed_train: train_graph,
+            ..
+        } = HeldOut::new(&base_dict, &base_triples, &template, seed ^ 0xF00D);
         let train_tc = TypeConstraints::mine(&train_graph);
 
         let metric_for = |scope: TermScope| -> Metrics {
@@ -1385,6 +1405,53 @@ impl BucketSamples {
     }
 }
 
+/// The two sides of one run: what the model may learn from, and what it is tested on.
+///
+/// The asserted triples are split first, and only the training part is closed. The other order
+/// leaks: a held-out triple would entail its inverse, a super-relation or the types of its two
+/// ends, and those would stay in the training graph. The closure would then seem to help even on
+/// random edges.
+struct HeldOut {
+    /// The split of the asserted triples. A held-out triple that the closed training graph
+    /// already entails is in no test: there is nothing left to predict.
+    splits: Splits,
+    /// The training part as it was asserted.
+    asserted_train: Graph,
+    /// The training part and everything it entails.
+    closed_train: Graph,
+}
+
+impl HeldOut {
+    fn new(dict: &Dict, triples: &[[Id; 3]], cfg: &EvalConfig, seed: u64) -> HeldOut {
+        let asserted = Graph::from_parts(dict.clone(), triples.to_vec());
+        let mut splits = Splits::split(&asserted, cfg.train_frac, cfg.valid_frac, seed);
+        let asserted_train = restrict_to_train(&asserted, &splits);
+        let closed_train = materialise_closure(
+            dict.clone(),
+            asserted_train.iter_ids().collect(),
+            cfg.profile,
+        )
+        .graph;
+        let entailed: FxHashSet<[Id; 3]> = closed_train.iter_ids().collect();
+        splits.valid.retain(|t| !entailed.contains(t));
+        splits.test.retain(|t| !entailed.contains(t));
+
+        // The filter also has to know what the whole graph entails: such an answer is not wrong.
+        // Terms that the closure adds may have other ids here than in `closed_train`. No candidate
+        // has such an id, because the candidates come from the asserted triples.
+        let full = materialise_closure(dict.clone(), triples.to_vec(), cfg.profile).graph;
+        splits.all_true.extend(
+            full.iter_ids()
+                .filter(|[_, p, _]| !splits.schema_preds.contains(p)),
+        );
+        HeldOut {
+            splits,
+            asserted_train,
+            closed_train,
+        }
+    }
+}
+
 /// Build a graph the trainer can learn from WITHOUT seeing a held-out target relation: keep every
 /// **schema / structural** triple (`rdf:type`, `subClassOf`, domain/range — the priors depend on
 /// them), every **literal-valued** triple, and the **train** target relations; drop only the
@@ -1409,6 +1476,133 @@ fn restrict_to_train(graph: &Graph, splits: &Splits) -> Graph {
     }
     // Reuse the same dictionary (ids are stable); rebuild the store from the kept triples.
     Graph::from_parts(graph.dict().clone(), kept)
+}
+
+// ---- Upper ontologies as arms ------------------------------------------------------------
+
+/// The held-out part that [`run_arms`] ranks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RankedPart {
+    /// For choosing settings.
+    Valid,
+    /// For the result.
+    Test,
+}
+
+/// One arm of [`run_arms`] with one seed.
+#[derive(Clone, Debug)]
+pub struct ArmRun {
+    /// The seed of the split, the start values and the negative samples.
+    pub seed: u64,
+    /// Every wrong entity is a candidate. This shows what the entailed types do as training
+    /// triples.
+    pub all_candidates: Metrics,
+    /// Without the candidates that the disjoint classes of the arm rule out.
+    pub masked: Metrics,
+    /// The share of the candidates that they rule out.
+    pub ruled_out: f64,
+}
+
+/// Compare ways to place the classes of one graph under more general ones: does an upper ontology
+/// help a model to find missing links?
+///
+/// `overlays` has one Turtle document per arm. Only its `rdfs:subClassOf` and `owl:disjointWith`
+/// axioms between named classes are used. An empty overlay is the baseline: the graph with its own
+/// classes.
+///
+/// For each seed, all arms share the split of the asserted triples, the entities to rank and the
+/// rule for the negative samples. They differ in two things. The model learns from the
+/// types that the overlay entails, and the disjoint classes rule out candidates as under
+/// [`EvalConfig::gufo_prior`]. That switch itself has no effect here: every arm is measured both
+/// ways.
+///
+/// The negative samples take the domain and range of a relation from the graph without the
+/// overlay. [`TypeConstraints::mine`] on the graph with it would add the new superclasses, and
+/// with a common root every entity would fit every relation.
+///
+/// Returns the runs of each arm, in the order of `overlays` and `seeds`. An overlay that
+/// contradicts the asserted triples is an error, because its mask would rule out right answers.
+pub fn run_arms(
+    base: &str,
+    format: &str,
+    overlays: &[&str],
+    cfg: EvalConfig,
+    seeds: &[u64],
+    part: RankedPart,
+) -> Result<Vec<Vec<ArmRun>>, String> {
+    let (dict, triples) = Graph::parse_to_triples(base, format)?;
+    let arms = overlays
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let mut dict = dict.clone();
+            let axioms = class_axioms(text, &mut dict).map_err(|e| format!("overlay {i}: {e}"))?;
+            let mut all = triples.clone();
+            all.extend(&axioms);
+            let closed = materialise_closure(dict.clone(), all, cfg.profile).graph;
+            match UfoMask::build(&closed, cfg.gufo_ns).contradiction(&closed) {
+                Some(why) => Err(format!("overlay {i} contradicts the graph: {why}")),
+                None => Ok((dict, axioms)),
+            }
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let mut runs = vec![Vec::with_capacity(seeds.len()); arms.len()];
+    for &seed in seeds {
+        let mut tcfg = cfg.train;
+        tcfg.seed = seed;
+        let mut held_out = HeldOut::new(&dict, &triples, &cfg, seed ^ 0xF00D);
+        if part == RankedPart::Valid {
+            held_out.splits.test = std::mem::take(&mut held_out.splits.valid);
+        }
+        let signatures = TypeConstraints::mine(&held_out.closed_train);
+        for ((dict, axioms), runs) in arms.iter().zip(&mut runs) {
+            let mut learn: Vec<[Id; 3]> = held_out.asserted_train.iter_ids().collect();
+            learn.extend(axioms);
+            let graph = materialise_closure(dict.clone(), learn, cfg.profile).graph;
+            let constraints = constraints_of_arm(&graph, &signatures, &held_out);
+            let (model, _) = train(&graph, &constraints, tcfg);
+            let mask = UfoMask::build(&graph, cfg.gufo_ns);
+            let measure = |mask| evaluate(&model, &held_out.splits, cfg.long_tail_threshold, mask).0;
+            runs.push(ArmRun {
+                seed,
+                all_candidates: measure(None),
+                masked: measure(Some(&mask)),
+                ruled_out: mask.share_ruled_out(&held_out.splits),
+            });
+        }
+    }
+    Ok(runs)
+}
+
+/// The types of `graph`, with the domains and ranges that the graph without an overlay has.
+fn constraints_of_arm(graph: &Graph, own: &TypeConstraints, held_out: &HeldOut) -> TypeConstraints {
+    let mut constraints = TypeConstraints::mine(graph);
+    constraints.take_signatures(graph, own, &held_out.closed_train, |p| {
+        !held_out.splits.schema_preds.contains(&p)
+    });
+    constraints
+}
+
+/// The class axioms of a Turtle document, with their terms added to `dict`.
+fn class_axioms(text: &str, dict: &mut Dict) -> Result<Vec<[Id; 3]>, String> {
+    const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
+    const OWL: &str = "http://www.w3.org/2002/07/owl#";
+    let (from, triples) = Graph::parse_to_triples(text, "turtle")?;
+    let named = |id: Id| match from.term(id) {
+        oxrdf::Term::NamedNode(n) => Some(n.into_string()),
+        _ => None,
+    };
+    let mut axioms = Vec::new();
+    for [s, p, o] in triples {
+        let (Some(s), Some(p), Some(o)) = (named(s), named(p), named(o)) else {
+            continue;
+        };
+        if p.strip_prefix(RDFS) == Some("subClassOf") || p.strip_prefix(OWL) == Some("disjointWith") {
+            axioms.push([dict.intern_iri(&s), dict.intern_iri(&p), dict.intern_iri(&o)]);
+        }
+    }
+    Ok(axioms)
 }
 
 // ---- Synthetic gUFO slice ---------------------------------------------------------------------
@@ -1981,6 +2175,247 @@ mod tests {
             assert!(s.is_true(t), "every split triple must be in the filter set");
         }
         assert!(!s.test.is_empty(), "need a non-empty test split to measure");
+    }
+
+    #[test]
+    fn training_on_a_schema_does_not_break_down() {
+        // Hundreds of triples touch the vector of a class. With one fixed step size it grew until
+        // it was no longer a number, in most runs on this graph.
+        for density in [1, 3] {
+            let ttl = synthetic_gufo_ttl_sized(200, density, 9);
+            for seed in 0..3 {
+                for cell in run_ablation(&ttl, "turtle", EvalConfig::small(seed)).unwrap() {
+                    let loss = &cell.report.epoch_loss;
+                    assert!(
+                        loss.iter().all(|l| l.is_finite()),
+                        "density {density} seed {seed}: {loss:?}"
+                    );
+                    assert!(cell.report.loss_decreased());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_model_that_broke_down_ranks_last() {
+        let c = close_for_vectorise(&synthetic_gufo_ttl(60, 4), "turtle", Profile::Rdfs).unwrap();
+        let s = Splits::split(&c.graph, 0.8, 0.1, 1);
+        let tc = TypeConstraints::mine(&c.graph);
+        let cfg = TrainConfig::small(crate::structure::SamplingMode::Unconstrained, 2);
+        let (mut model, _) = train(&c.graph, &tc, cfg);
+        let last = |t: [Id; 3]| {
+            let wrong = |&&e: &&Id| e != t[2] && !s.is_true(&[t[0], t[1], e]);
+            s.entities.iter().filter(wrong).count() as u32 + 1
+        };
+        let rank = |m: &TrainedModel, t| filtered_rank(m, &s, t, Side::Tail, None).unwrap();
+        assert!(s.test.iter().any(|&t| rank(&model, t) < last(t)));
+        model.entity_emb.fill(f32::NAN);
+        assert!(s.test.iter().all(|&t| rank(&model, t) == last(t)));
+    }
+
+    #[test]
+    fn held_out_triples_leave_no_trace_in_the_training_graph() {
+        // Every edge entails its inverse, and the class of its object, which no other edge has.
+        // Some inverses are asserted as well.
+        let mut ttl = String::from(
+            "@prefix ex: <http://ex/> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+             ex:worksFor rdfs:range ex:Firm ; <http://www.w3.org/2002/07/owl#inverseOf> ex:employs .\n\
+             ex:other a ex:Firm .\n",
+        );
+        for i in 0..200 {
+            ttl += &format!("ex:p{i} ex:worksFor ex:f{i} .\n");
+            if i % 4 == 0 {
+                ttl += &format!("ex:f{i} ex:employs ex:p{i} .\n");
+            }
+        }
+        let (dict, triples) = Graph::parse_to_triples(&ttl, "turtle").unwrap();
+        let mut cfg = EvalConfig::small(1);
+        cfg.profile = Profile::OwlRl;
+        let run = HeldOut::new(&dict, &triples, &cfg, 5);
+
+        let id = |s: &str| dict.lookup(&iri(s));
+        let (works_for, employs) = (id("http://ex/worksFor"), id("http://ex/employs"));
+        let (a, firm) = (
+            id("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
+            id("http://ex/Firm"),
+        );
+        let train: FxHashSet<[Id; 3]> = run.closed_train.iter_ids().collect();
+        let inverse = |[s, p, o]: [Id; 3]| [o, if p == employs { works_for } else { employs }, s];
+
+        let splits = &run.splits;
+        assert!(splits.test.len() > 10 && splits.valid.len() > 10);
+        for &t in splits.test.iter().chain(&splits.valid) {
+            let object = if t[1] == works_for { t[2] } else { t[0] };
+            assert!(!train.contains(&t));
+            assert!(!train.contains(&inverse(t)));
+            assert!(!train.contains(&[object, a, firm]));
+            // The inverse is true all the same, so a ranking must not count it as a mistake.
+            assert!(splits.is_true(&t) && splits.is_true(&inverse(t)));
+        }
+        // What the training triples entail is there.
+        assert!(splits.train.len() > 100);
+        for &t in &splits.train {
+            assert!(train.contains(&t) && train.contains(&inverse(t)));
+        }
+        // Without the closure the model sees the asserted training triples and the schema.
+        let asserted: FxHashSet<[Id; 3]> = run.asserted_train.iter_ids().collect();
+        assert_eq!(asserted.len(), splits.train.len() + 3);
+        assert!(asserted.is_subset(&train));
+    }
+
+    /// Workers who know each other and own tools, with a declared signature for each relation.
+    fn workers_and_tools() -> String {
+        let mut ttl = String::from(
+            "@prefix ex: <http://ex/> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+             ex:knows rdfs:domain ex:Worker ; rdfs:range ex:Worker .\n\
+             ex:owns rdfs:domain ex:Worker ; rdfs:range ex:Tool .\n",
+        );
+        for i in 0..60 {
+            ttl += &format!("ex:w{i} a ex:Worker . ex:t{i} a ex:Tool .\n");
+            for step in [1, 2, 5] {
+                ttl += &format!("ex:w{i} ex:knows ex:w{} .\n", (i + step) % 60);
+            }
+            ttl += &format!("ex:w{i} ex:owns ex:t{i} , ex:t{} .\n", (i + 1) % 60);
+        }
+        ttl
+    }
+
+    const PREFIXES: &str = "@prefix ex: <http://ex/> . @prefix up: <http://up/> .\n\
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n";
+
+    /// Both classes under one root, and nothing else that a run may use.
+    fn one_root() -> String {
+        format!(
+            "{PREFIXES} up:overlay a owl:Ontology ; rdfs:seeAlso <http://up/> .\n\
+             up:Thing a owl:Class ; rdfs:label \"Thing\" .\n\
+             ex:Worker rdfs:subClassOf up:Thing . ex:Tool rdfs:subClassOf up:Thing ."
+        )
+    }
+
+    fn quick_arms(overlays: &[&str], part: RankedPart) -> Result<Vec<Vec<ArmRun>>, String> {
+        let mut cfg = EvalConfig::small(0);
+        cfg.train.epochs = 5;
+        run_arms(&workers_and_tools(), "turtle", overlays, cfg, &[1, 2], part)
+    }
+
+    #[test]
+    fn an_empty_overlay_is_the_closed_graph_with_its_own_classes() {
+        let arms = quick_arms(&["", PREFIXES], RankedPart::Test).unwrap();
+        let mut cfg = EvalConfig::small(0);
+        cfg.train.epochs = 5;
+        for (a, b) in arms[0].iter().zip(&arms[1]) {
+            // The fourth cell of the matrix: closure and type-constrained negatives.
+            cfg.train.seed = a.seed;
+            cfg.split_seed = a.seed ^ 0xF00D;
+            let cell = &run_ablation(&workers_and_tools(), "turtle", cfg).unwrap()[3];
+            assert_metrics_bit_equal(&a.all_candidates, &cell.metrics, "the matrix");
+            assert_metrics_bit_equal(&a.all_candidates, &b.all_candidates, "the other arm");
+            // Without disjoint classes there is nothing to rule out.
+            assert_metrics_bit_equal(&a.all_candidates, &a.masked, "the mask");
+            assert_eq!(a.ruled_out, 0.0);
+        }
+        assert_eq!(arms[0].iter().map(|r| r.seed).collect::<Vec<_>>(), [1, 2]);
+        // The two parts are different triples.
+        let valid = quick_arms(&[""], RankedPart::Valid).unwrap();
+        assert_ne!(valid[0][0].all_candidates.mrr, arms[0][0].all_candidates.mrr);
+    }
+
+    #[test]
+    fn disjoint_classes_of_an_overlay_rule_out_candidates() {
+        let above = format!(
+            "{PREFIXES} ex:Worker rdfs:subClassOf up:Agent . ex:Tool rdfs:subClassOf up:Hammer .\n\
+             up:Hammer rdfs:subClassOf up:Object . up:Agent owl:disjointWith up:Object ."
+        );
+        let root = one_root();
+        let arms = quick_arms(&["", &root, &above], RankedPart::Test).unwrap();
+        for ((none, root), above) in arms[0].iter().zip(&arms[1]).zip(&arms[2]) {
+            // All arms answer the same queries.
+            for run in [root, above] {
+                assert_eq!(run.all_candidates.queries, none.all_candidates.queries);
+                assert_eq!(run.masked.queries, none.masked.queries);
+            }
+            // The types of an upper ontology reach the model, with and without disjoint classes.
+            assert_ne!(root.all_candidates.mrr, none.all_candidates.mrr);
+            assert_eq!(root.ruled_out, 0.0);
+            // The candidates are 60 workers, 60 tools, two classes and two relations. Each query
+            // is for a worker or for a tool.
+            assert!((above.ruled_out - 60.0 / 124.0).abs() < 1e-9, "{}", above.ruled_out);
+            assert!(above.masked.mrr > above.all_candidates.mrr);
+        }
+    }
+
+    #[test]
+    fn the_share_ruled_out_counts_both_ends() {
+        // Tools can't own anything, and nothing is known about what can be owned.
+        let ttl = format!(
+            "{PREFIXES} ex:owns rdfs:domain ex:Worker . ex:Worker owl:disjointWith ex:Tool .\n\
+             ex:a a ex:Worker ; ex:owns ex:x . ex:b a ex:Worker ; ex:owns ex:y .\n\
+             ex:x a ex:Tool . ex:y a ex:Tool . ex:z a ex:Tool ."
+        );
+        let (dict, triples) = Graph::parse_to_triples(&ttl, "turtle").unwrap();
+        let mut held_out = HeldOut::new(&dict, &triples, &EvalConfig::small(0), 1);
+        let owns = |t: &&[Id; 3]| dict.term(t[1]) == iri("http://ex/owns");
+        held_out.splits.test = triples.iter().filter(owns).copied().collect();
+        let mask = UfoMask::build(&held_out.closed_train, crate::GUFO_NS);
+        let pool = held_out.splits.entities.len() as f64;
+        assert_eq!(mask.share_ruled_out(&held_out.splits), 3.0 / (2.0 * pool));
+    }
+
+    #[test]
+    fn an_overlay_gives_class_axioms_and_leaves_the_negative_samples_alone() {
+        let (dict, triples) = Graph::parse_to_triples(&workers_and_tools(), "turtle").unwrap();
+        let mut with = dict.clone();
+        let axioms = class_axioms(&one_root(), &mut with).unwrap();
+        // Two places. The header, the declaration, the label and the link are left out.
+        assert_eq!(axioms.len(), 2);
+        assert!(class_axioms("no turtle", &mut with).is_err());
+
+        let held_out = HeldOut::new(&dict, &triples, &EvalConfig::small(0), 1);
+        let all = triples.into_iter().chain(axioms).collect();
+        let graph = materialise_closure(with, all, Profile::Rdfs).graph;
+        let id = |s: &str| graph.id_of(&iri(s)).unwrap();
+        let (knows, worker, tool) = (id("http://ex/knows"), id("http://ex/w3"), id("http://ex/t3"));
+        let a = id(SCHEMA_PREDICATES[0]);
+
+        // With the common root, everything seems to fit.
+        assert!(TypeConstraints::mine(&graph).admissible_object(knows, tool));
+        let own = TypeConstraints::mine(&held_out.closed_train);
+        let constraints = constraints_of_arm(&graph, &own, &held_out);
+        assert!(constraints.admissible_object(knows, worker));
+        assert!(constraints.admissible_subject(knows, worker));
+        assert!(!constraints.admissible_object(knows, tool));
+        assert!(!constraints.admissible_subject(knows, tool));
+        // The entailed types are new triples, so their own rule may know the new classes.
+        assert!(constraints.types_of(tool).unwrap().contains(&id("http://up/Thing")));
+        assert!(constraints.admissible_subject(a, tool));
+    }
+
+    #[test]
+    fn an_overlay_that_contradicts_the_graph_is_an_error() {
+        let clash = |axioms: &str| {
+            let overlay = format!("{PREFIXES} {axioms}");
+            quick_arms(&["", &overlay], RankedPart::Test).map(|_| ()).unwrap_err()
+        };
+        // Every worker is in both classes.
+        let two = clash(
+            "ex:Worker rdfs:subClassOf up:A , up:B . up:A owl:disjointWith up:B .",
+        );
+        assert!(two.starts_with("overlay 1 contradicts the graph: <http://ex/w"), "{two}");
+        // It names the two classes, not a triple.
+        assert!(two.contains("<http://up/") && !two.contains("#type"), "{two}");
+        // A relation whose domain or range is no class of the things at that end. The closure adds
+        // the class, so this shows only in a graph that is not closed.
+        for end in ["ex:a a ex:B . ex:p rdfs:domain", "ex:b a ex:B . ex:p rdfs:range"] {
+            let ttl = format!(
+                "{PREFIXES} ex:a ex:p ex:b . {end} ex:C . ex:B owl:disjointWith ex:C ."
+            );
+            let (dict, triples) = Graph::parse_to_triples(&ttl, "turtle").unwrap();
+            let graph = Graph::from_parts(dict, triples);
+            let found = UfoMask::build(&graph, crate::GUFO_NS).contradiction(&graph);
+            assert_eq!(found.as_deref(), Some("<http://ex/a> <http://ex/p> <http://ex/b>"));
+        }
+        assert!(clash("ex:Worker rdfs:subClassOf").starts_with("overlay 1: "));
     }
 
     #[test]

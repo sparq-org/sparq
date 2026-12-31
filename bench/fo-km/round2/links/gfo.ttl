@@ -1,0 +1,15 @@
+# The rest of the GFO arm for the link prediction. ../../overlays/gfo.ttl has the source, the
+# other placements and the disjointness of category and individual.
+#
+# A text is a symbol structure. Code, the name of a feature and the files of a test suite are too.
+
+@prefix pkg:   <https://sparq.dev/ns/pkg#> .
+@prefix fabio: <http://purl.org/spar/fabio/> .
+@prefix gfo:   <https://w3id.org/gfo/base/> .
+@prefix owl:   <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+
+fabio:Expression     rdfs:subClassOf gfo:Symbol_structure .
+pkg:Crate            rdfs:subClassOf gfo:Symbol_structure .
+pkg:CrateFeature     rdfs:subClassOf gfo:Symbol_structure .
+pkg:ConformanceSuite rdfs:subClassOf gfo:Symbol_structure .
