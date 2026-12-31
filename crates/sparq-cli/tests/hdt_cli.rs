@@ -78,3 +78,30 @@ fn query_loads_gzipped_hdt() {
     assert!(ok, "stderr: {stderr}");
     assert!(stdout.contains(EXPECTED_FOOTER), "stdout: {stdout}");
 }
+
+/// A reasoner takes an archive too, named by its format or by its file name.
+#[test]
+fn reasoning_loads_hdt() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sparq-cli-hdt-reason");
+    std::fs::create_dir_all(&dir).unwrap();
+    let unnamed = dir.join("archive");
+    std::fs::copy(fixture(), &unnamed).unwrap();
+    let mut reports = [
+        (fixture(), "hdt"),
+        (fixture(), "ntriples"),
+        (unnamed, "hdt"),
+    ]
+    .map(|(path, format)| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sparq-cli"))
+            .args(["reason", path.to_str().unwrap(), format, "rdfs"])
+            .output()
+            .expect("spawning sparq-cli");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{format}: {stderr}");
+        assert!(stderr.contains("328 -> "), "{format}: {stderr}");
+        String::from_utf8(out.stdout).unwrap()
+    });
+    reports.sort();
+    assert!(reports[0].ends_with(" triples after rdfs reasoning\n"));
+    assert_eq!(reports[0], reports[2]);
+}

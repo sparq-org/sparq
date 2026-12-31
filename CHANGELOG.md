@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Reasoning over a dataset** keeps its graphs apart. `sparq_reason::dataset` has
+  `materialize_dataset`, which adds to each graph what follows from that graph, and
+  `reason_each_graph`, which does the same with any other reasoner. `Schema` names a graph
+  whose ontology all graphs share. In `sparq-cli`, `reason` and `query --reason` have
+  `--schema-graph <default|iri>` for that. (#3202)
+
+### Changed
+
+- **`sparq-cli reason`, `classify` and `query --reason`** on N-Quads, TriG and JSON-LD: each
+  graph is reasoned over by itself and stays a graph of its own, so `GRAPH` finds its
+  conclusions. They used to put the triples of all graphs into the default graph. An exported
+  closure has the graph names (N-Quads), and `classify` reports on each graph. Use
+  `--schema-graph` when the ontology is in one graph and the data in others. (#3202)
+
 ## [0.2.1] - 2026-12-31
 
 0.2.0 was tagged, but its release build stopped, because the native Solid server did not
@@ -278,6 +294,18 @@ Only container images were published. Use 0.2.1.
   `graph_from_triples`. They stay for one more release. (#3709)
 
 ### Fixed
+
+- **sparq-cli:** every name of a format now means the same in every command. `nq` and
+  `application/n-quads` lost the named graphs, and `build` read `nq`, `text/turtle` and
+  other names as N-Triples.
+- **sparq-cli:** relative IRIs resolve against the `file:` URL of the document. Before,
+  Turtle, TriG and RDF/XML were refused, JSON-LD lost those triples, and N3 rules wrote
+  relative IRIs into N-Triples. A byte order mark is skipped.
+- **sparq-cli:** `reason`, `classify` and `--reason` read compressed files and HDT.
+- **sparq-cli:** an unknown option, a surplus argument, an unknown mode and a count of
+  zero exit 2 instead of being ignored. `| head` no longer ends in a panic. `dump`
+  warns about named graphs that Turtle and N-Triples cannot hold, and the messages of
+  `query`, `save` and other commands count the triples of all graphs.
 
 - **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
   keys. Before, a limit was checked only after the whole group had been expanded, so a

@@ -29,7 +29,10 @@ pub enum Status {
 /// their own quads (TriG/N-Quads named graphs preserved, Turtle = default
 /// graph), `graph_data` files are triples poured into their labelled graph.
 /// Blank node labels are prefixed per-file so distinct files never share bnodes.
-fn build_nquads(data: &[PathBuf], graph_data: &[(String, PathBuf)]) -> Result<String, String> {
+pub(crate) fn build_nquads(
+    data: &[PathBuf],
+    graph_data: &[(String, PathBuf)],
+) -> Result<String, String> {
     let mut out = String::new();
     let mut file_idx = 0usize;
     for d in data {
@@ -129,7 +132,7 @@ fn load_dataset_with_graphs(
 /// assembles the active dataset from the store's named graphs. Loading each
 /// document separately keeps blank nodes distinct per document (RDF merge
 /// semantics) via the per-file prefixing in [`build_nquads`].
-fn add_dataset_clause_docs(
+pub(crate) fn add_dataset_clause_docs(
     dataset: Option<&spargebra::algebra::QueryDataset>,
     graph_data: &mut Vec<(String, PathBuf)>,
 ) {
