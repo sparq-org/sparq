@@ -253,15 +253,15 @@ fn an_equality_condition_narrows_the_candidates() {
         ("?x :q ?y FILTER(sameTerm(?a, ?y))", 300),
         ("?x :r ?y FILTER(sameTerm(?y, ?v))", 300),
         ("?a :p ?y . ?x :r ?y FILTER(?y = ?v)", 300),
-        // Literals can be equal without being the same term.
-        ("?x :r ?y FILTER(?y = ?v)", 0),
+        // Literals can be equal without being the same term, so they are sorted by
+        // their values after some tests.
+        ("?x :r ?y FILTER(?y = ?v)", 3000),
         // `?none` is unbound, which is an error in a comparison.
         ("?x :q ?y FILTER(?y = ?none)", 0),
         ("?x :r ?y FILTER(sameTerm(?y, ?none))", 0),
     ] {
         PAIRS.set(0);
         let q = format!("SELECT * {{ ?a :p ?v OPTIONAL {{ ?a :absent ?none }} FILTER NOT EXISTS {{ {inner} }} }}");
-        // Literals alone show before the evaluation that it would be useless.
         assert_eq!(check(&g, &q), usize::from(most > 0 || inner.contains("?none")), "{q}");
         assert!(PAIRS.get() <= most, "{} pairs for {inner}", PAIRS.get());
     }

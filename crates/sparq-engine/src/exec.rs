@@ -701,12 +701,16 @@ mod exists_join;
 mod exists_group;
 #[cfg(not(target_arch = "wasm32"))]
 mod exists_value;
+#[cfg(not(target_arch = "wasm32"))]
+mod exists_sorted;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod exists_join_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod exists_group_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod exists_value_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod exists_sorted_tests;
 
 #[cfg(feature = "parallel")]
 mod worker;

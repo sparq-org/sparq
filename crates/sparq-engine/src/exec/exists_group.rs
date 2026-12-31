@@ -13,7 +13,7 @@
 //! Each step holds at most the rows that the substituted evaluations hold
 //! together. If that is a lot, the group is evaluated per solution as before.
 
-use super::exists_join::{certain, compares_literals_only, pair, single_pass, Plan as Pass};
+use super::exists_join::{certain, compares_literals_only, pair, reads_once, single_pass, Plan as Pass};
 use super::*;
 use std::sync::Arc;
 use crate::algebra_walk::{all_pattern, Visitor};
@@ -751,7 +751,14 @@ fn any(
             binds: false,
         };
         let correlated = !planned.keys.is_empty();
-        if !correlated && compares_literals_only(graph, local, &keys, &pass) {
+        let core = match &planned.node {
+            Node::Leaf(p) => Some(p),
+            _ => None,
+        };
+        if !correlated
+            && compares_literals_only(graph, local, &keys, &pass)
+            && !reads_once(graph, keys.rows.len(), core, &pass.conditions)?
+        {
             return Ok(None);
         }
         let hits = match planned.node {

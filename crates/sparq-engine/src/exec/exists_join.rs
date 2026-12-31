@@ -4,11 +4,13 @@
 //! pattern only sees an outer solution through its shared columns and through
 //! conditions at its top level, one evaluation serves every solution: EXISTS
 //! is a semijoin, with those conditions checked on each candidate pair.
+//! `exists_sorted.rs` finds the pairs of a comparison if testing each takes long.
 //! A BIND that reads only the outer solution becomes one more column of it. A
 //! BIND at the top level that reads the inner one moves into the conditions.
 //! `exists_group.rs` plans groups where the position of an outer variable
 //! matters. Everything else keeps the substitution path in `compiled.rs`.
 
+use super::exists_sorted::{exceeded, Stop};
 use super::*;
 use crate::algebra_walk::{all_expr, all_pattern, Visitor};
 use std::borrow::Cow;
@@ -558,7 +560,9 @@ pub(super) fn matches(
     let Some(plan) = Plan::new(outer, pattern) else {
         return exists_group::matches(graph, local, outer, pattern);
     };
-    if compares_literals_only(graph, local, outer, &plan) {
+    if compares_literals_only(graph, local, outer, &plan)
+        && !reads_once(graph, outer.rows.len(), Some(&plan.core), &plan.conditions)?
+    {
         return Ok(None);
     }
     if plan.computed.is_empty() {
@@ -713,8 +717,36 @@ fn is_name(graph: &Graph, local: &LocalVocab, id: Id) -> bool {
     matches!(graph.dict().term_parts(id), TermParts::Iri { .. } | TermParts::Blank(_))
 }
 
-/// Is an equality with a literal the only link to the outer solutions? Then
-/// [`pair`] would decline, so do not evaluate the inner pattern for it.
+/// Is it cheaper to read the group once, and then find its values, than to read
+/// the values again for each solution? The answer is a guess. `core` is `None` if
+/// it is more than a pattern.
+pub(super) fn reads_once(
+    graph: &Graph,
+    solutions: usize,
+    core: Option<&GraphPattern>,
+    conditions: &[Cow<Expression>],
+) -> Result<bool, String> {
+    // To find a value costs about as much as reading it a few times.
+    const READS: usize = 4;
+    let Some(core) = core.filter(|core| is_conjunctive(core)) else {
+        return Ok(solutions >= 2 * READS);
+    };
+    let mut patterns = Vec::new();
+    flatten_conjunction(core, &mut patterns, &mut Vec::new());
+    if patterns.is_empty() {
+        return Ok(true);
+    }
+    let prepared = prepare_bgp(graph, &patterns)?;
+    let compared = |v: &Variable| conditions.iter().any(|e| expr_has_var(e, v));
+    // A constant in place of the outer value lets an evaluation skip the join, but
+    // not the values.
+    let values = prepared.iter().filter(|p| p.pos_vars.iter().flatten().any(compared)).map(|p| p.est).max();
+    let whole = prepared.iter().map(|p| p.est as f64).sum::<f64>() + estimate_block(graph, &prepared).0;
+    Ok(solutions as f64 * values.unwrap_or(0) as f64 >= READS as f64 * whole)
+}
+
+/// Is an equality with a literal the only link to the outer solutions? Then it
+/// becomes a constant of the group if there are few of them, see [`reads_once`].
 pub(super) fn compares_literals_only(graph: &Graph, local: &LocalVocab, outer: &Bindings, plan: &Plan) -> bool {
     if correlated(outer, &plan.core) || plan.computed.iter().any(|(v, _)| pattern_has_var(&plan.core, v)) {
         return false;
@@ -807,17 +839,19 @@ pub(super) fn pair(
             Err(()) => by_value |= !plan.computed.iter().any(|(v, _)| expr_has_var(condition, v)),
         }
     }
+    let layout = Bindings::unsorted(vars, Vec::new());
+    let own = &layout.vars[outer.vars.len()..];
+    let lookup = exists_sorted::Lookup::new(conditions.iter().map(|e| &**e), own, &layout, local);
     // Substitution turns an equality into a constant of the inner pattern,
-    // which is faster than testing every pair. A BIND inside the group is not
-    // substituted.
-    if by_value && outer_cols.is_empty() {
+    // which is faster than testing every pair without an order. A BIND inside
+    // the group is not substituted.
+    if by_value && outer_cols.is_empty() && lookup.is_none() {
         return Ok(None);
     }
     // An unbound inner cell is compatible with every key.
     if any_unbound(&inner.rows, &inner_cols) {
         return Ok(None);
     }
-    let layout = Bindings::unsorted(vars, Vec::new());
     let cost = budget::rows_for_expressions(conditions.iter().map(|e| &**e));
     let conditions: Vec<CompiledExpr> = conditions
         .iter()
@@ -855,8 +889,15 @@ pub(super) fn pair(
         }
     }
 
-    // The cause goes back to the thread that owns the limits.
-    type Stop = (Option<crate::BudgetExceeded>, String);
+    let orders: FxHashMap<&Key, exists_sorted::Order> = match &lookup {
+        Some(_) => groups
+            .iter()
+            .filter(|(_, group)| exists_sorted::Order::worthwhile(group.len()))
+            .map(|(key, _)| (key, exists_sorted::Order::default()))
+            .collect(),
+        None => FxHashMap::default(),
+    };
+
     const PAIRS_PER_CHECK: usize = 1024;
     let limits = budget::snapshot();
     let test = |rows: &[Row]| -> Result<Vec<bool>, Stop> {
@@ -871,10 +912,11 @@ pub(super) fn pair(
             }
             pairs.set(cost);
             match limits.why(0) {
-                Some(why) => Err((Some(why), format!("query budget exceeded ({why})"))),
+                Some(why) => Err(exceeded(why)),
                 None => Ok(()),
             }
         };
+        let mut reader = exists_sorted::Reader::new(graph, local, &layout, &extra, &poll);
         let mut merged = Row::new();
         let mut passes = |left: &Row, right: &Row| -> Result<bool, Stop> {
             if conditions.is_empty() {
@@ -903,7 +945,7 @@ pub(super) fn pair(
         for (i, row) in rows.iter().enumerate() {
             if i.is_multiple_of(1024) {
                 if let Some(why) = limits.why(0) {
-                    return Err((Some(why), format!("query budget exceeded ({why})")));
+                    return Err(exceeded(why));
                 }
             }
             let mut hit = false;
@@ -925,10 +967,16 @@ pub(super) fn pair(
                     }
                 }
                 Some(key) => {
-                    for &i in groups.get(&key).into_iter().flatten() {
-                        if passes(row, &inner.rows[i as usize])? {
-                            hit = true;
-                            break;
+                    let group = groups.get(&key).map(SmallVec::as_slice).unwrap_or_default();
+                    if let Some((lookup, order)) = lookup.as_ref().zip(orders.get(&key)) {
+                        let group = exists_sorted::Group { rows: &inner.rows, members: group };
+                        hit = order.find(lookup, &mut reader, group, row, &limits, &mut passes)?;
+                    } else {
+                        for &i in group {
+                            if passes(row, &inner.rows[i as usize])? {
+                                hit = true;
+                                break;
+                            }
                         }
                     }
                 }

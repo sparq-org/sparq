@@ -1260,7 +1260,7 @@ fn comparison_numeric(v: &Value) -> Option<Num> {
     }
 }
 
-fn comparison_num_cmp(a: Num, b: Num) -> Option<Ordering> {
+pub(super) fn comparison_num_cmp(a: Num, b: Num) -> Option<Ordering> {
     if let (Some(x), Some(y)) = (a.to_dec(), b.to_dec()) {
         return x.cmp(y)
             .or_else(|| cmp_decimal_str(&a.lexical(), &b.lexical()));
