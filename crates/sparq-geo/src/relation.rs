@@ -1,10 +1,10 @@
 //! The DE-9IM matrix of two geometries.
 //!
 //! `geo` computes it, except in two cases where its answer can be wrong. It rounds the
-//! point where two segments of one operand cross, so a segment of the other operand
-//! through the same point can seem to miss it. It also takes the parts of a collection
-//! one by one, although their surfaces can overlap. [`exact`] computes these matrices
-//! without rounding.
+//! points where segments cross. So if two segments of one operand meet other than at an end
+//! of both, and the other operand runs through the same place, it can take one point for
+//! several. It also takes the parts of a collection one by one, although their surfaces can
+//! overlap. [`exact`] computes these matrices without rounding.
 
 use crate::crossings::{
     any_through, check_relation_of, self_crossings, too_complex, touching_pairs, Operand,
@@ -45,7 +45,7 @@ impl Prepared {
         Ok(Self {
             geometry: PreparedGeometry::from(g.clone()),
             operand,
-            crossings: crossings(g)?,
+            crossings: crossings(g, None)?,
             ends_cancel: ends_cancel(g),
         })
     }
@@ -85,13 +85,13 @@ pub(crate) fn matrix(a: Side<'_>, b: Side<'_>) -> Result<IntersectionMatrix, Geo
     Ok(exact.unwrap_or(result))
 }
 
-/// Whether `b` passes a place where `a` crosses itself.
+/// Whether `b` runs through one of the [`crossings`] of `a`.
 fn meets_a_crossing((a, prepared): Side<'_>, b: Side<'_>) -> Result<bool, GeoError> {
     let of_a;
     let places = match prepared {
         Some(p) => &p.crossings,
         None => {
-            of_a = crossings(a)?;
+            of_a = crossings(a, b.0.bounding_rect())?;
             &of_a
         }
     };
@@ -109,22 +109,29 @@ fn meets_a_crossing((a, prepared): Side<'_>, b: Side<'_>) -> Result<bool, GeoErr
     any_through(places, lines)
 }
 
-/// The places where `geo` can be wrong about the lines of `g`: where two segments meet
-/// although neither of them ends there, and lines without a length.
-fn crossings(g: &Geometry<f64>) -> Result<Vec<Rect<f64>>, GeoError> {
-    let lines = match g {
-        Geometry::LineString(line) => std::slice::from_ref(line),
-        Geometry::MultiLineString(lines) => &lines.0,
-        _ => return Ok(Vec::new()),
-    };
-    let segments: Vec<_> = lines.iter().flat_map(LineString::lines).collect();
+/// The places in `within`, or all, where `geo` can be wrong about `g`: where two segments
+/// meet other than at an end of both, and lines without a length.
+fn crossings(g: &Geometry<f64>, within: Option<Rect<f64>>) -> Result<Vec<Rect<f64>>, GeoError> {
+    // One ring does not meet itself.
+    let is_ring = |p: &Polygon<f64>| p.interiors().is_empty();
+    match g {
+        Geometry::Point(_) | Geometry::MultiPoint(_) => return Ok(Vec::new()),
+        Geometry::Polygon(p) if is_ring(p) => return Ok(Vec::new()),
+        Geometry::MultiPolygon(p) if p.0.len() == 1 && is_ring(&p.0[0]) => return Ok(Vec::new()),
+        _ => {}
+    }
+    let mut segments = Operand::new(g).lines;
+    if let Some(within) = within {
+        segments.retain(|l| l.bounding_rect().intersects(&within));
+    }
     let mut places = self_crossings(&segments)?;
-    let points = lines.iter().filter_map(|line| {
-        let first = *line.0.first()?;
-        let is_point = line.0.iter().all(|c| *c == first);
-        is_point.then(|| Rect::new(first, first))
-    });
-    places.extend(points);
+    if let Geometry::MultiLineString(lines) = g {
+        places.extend(lines.iter().filter_map(|line| {
+            let first = *line.0.first()?;
+            let is_point = line.0.iter().all(|c| *c == first);
+            is_point.then(|| Rect::new(first, first))
+        }));
+    }
     Ok(places)
 }
 

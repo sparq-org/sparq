@@ -729,32 +729,40 @@ pub(crate) fn touching_pairs(
     sweep_up_to(max, Near::Boxes(NEAR_PAIR_RELATION_WORK), lines, visit).map(drop)
 }
 
-/// The places where two of `lines` meet although neither of them ends there. Each is a bit
-/// larger than the error of the intersection that `geo` computes.
+/// The places where two of `lines` meet other than at an end of both. Each is a bit larger
+/// than the error of the intersection that `geo` computes.
 pub(crate) fn self_crossings(lines: &[Line<f64>]) -> Result<Vec<Rect<f64>>, GeoError> {
     let mut found = Vec::new();
     touching_pairs(lines, |i, j| {
-        let before = found.len();
-        match line_intersection(lines[i], lines[j]) {
+        let (p, q) = (lines[i], lines[j]);
+        let (d, e) = (p.delta(), q.delta());
+        let squares = (d.x * d.x + d.y * d.y) * (e.x * e.x + e.y * e.y);
+        let area = cross(d, e);
+        // Neighbours on a path only meet at their common end, unless one runs back.
+        if (is_end(p, q.start) || is_end(p, q.end)) && area * area > 1e-18 * squares {
+            return false;
+        }
+        let place = match line_intersection(p, q) {
             Some(LineIntersection::SinglePoint {
-                intersection: c,
-                is_proper: true,
-            }) => {
+                intersection: c, ..
+            }) if !(is_end(p, c) && is_end(q, c)) => {
                 // The error grows as the directions of the segments come closer.
-                let [p, q] = [i, j].map(|k| lines[k].delta());
-                let sine = cross(p, q).abs() / (p.x.hypot(p.y) * q.x.hypot(q.y));
+                let sine = area.abs() / squares.sqrt();
                 let reach = c.x.abs().max(c.y.abs()) * (1e-10 + 1e-14 / sine);
                 let by = Coord { x: reach, y: reach };
-                found.push(Rect::new(c - by, c + by));
+                Rect::new(c - by, c + by)
             }
-            Some(LineIntersection::Collinear { intersection }) => {
-                found.push(intersection.bounding_rect());
-            }
-            _ => {}
-        }
-        found.len() > before
+            Some(LineIntersection::Collinear { intersection }) => intersection.bounding_rect(),
+            _ => return false,
+        };
+        found.push(place);
+        true
     })?;
     Ok(found)
+}
+
+fn is_end(l: Line<f64>, c: Coord<f64>) -> bool {
+    l.start == c || l.end == c
 }
 
 /// Whether one of `lines` runs through one of `places`.
@@ -783,7 +791,6 @@ fn count_nodes(lines: &[Line<f64>], of_a: usize) -> Result<usize, GeoError> {
     let near = Near::Boxes(NEAR_PAIR_RELATION_WORK);
     let (nodes, _) = sweep_up_to(max, near, lines, |i, j| {
         let (p, q) = (lines[i], lines[j]);
-        let ends = |l: Line<f64>, c| l.start == c || l.end == c;
         match line_intersection(p, q) {
             None => false,
             Some(LineIntersection::SinglePoint {
@@ -793,10 +800,10 @@ fn count_nodes(lines: &[Line<f64>], of_a: usize) -> Result<usize, GeoError> {
                 if is_proper {
                     (i < of_a) == (j < of_a)
                 } else {
-                    !(ends(p, intersection) && ends(q, intersection))
+                    !(is_end(p, intersection) && is_end(q, intersection))
                 }
             }
-            Some(LineIntersection::Collinear { .. }) => !(ends(p, q.start) && ends(p, q.end)),
+            Some(LineIntersection::Collinear { .. }) => !(is_end(p, q.start) && is_end(p, q.end)),
         }
     })?;
     Ok(nodes)

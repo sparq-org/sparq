@@ -43,6 +43,17 @@ fn examples() {
             "POLYGON((3 3,5 3,5 7,3 7,3 3))",
             "1010F0212",
         ),
+        // An end of a line on the line itself, and on the border.
+        (
+            "LINESTRING(3 2,5 0,4 3,5 3,1 1)",
+            "POLYGON((0 1,3 1,3 3,0 3,0 1))",
+            "1F1F0F212",
+        ),
+        (
+            "LINESTRING(5 1,5 3)",
+            "LINESTRING(5 3,0 2,5 2,1 3,5 1,5 3)",
+            "1FF0FF1F2",
+        ),
         // A line that runs over itself.
         (
             "LINESTRING(0 0,3 1)",
