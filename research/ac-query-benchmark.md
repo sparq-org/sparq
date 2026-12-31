@@ -143,15 +143,15 @@ defaults — that is its identity):
 
 - `seed: u64` — SplitMix64 throughout (repo convention); same seed ⇒ byte-identical
   corpus.
-- `sf: u32` — scale factor. SF=1 sizes each use case at roughly the repo's per-commit
-  tier (order 10⁴ resources / 10⁵ triples, comparable to `watdiv` SF=1 / `bsbm`
-  per-commit); SF∈{10, 100} are the EC2/nightly tiers. Resource, agent, and policy counts
+- `sf: u32` — scale factor. SF=1 sizes each use case for the tests of every commit (as
+  built: a few dozen resources, not the order of 10⁴ first planned here); SF∈{10, 100}
+  are the EC2/nightly tiers. Resource, agent, and policy counts
   scale linearly; shape knobs do not.
 - `container_depth: u8` (0–6) — LDP container-tree depth. Models pod folder hierarchies;
   drives the WAC nearest-ancestor vs ACP cumulative-ancestor inheritance divergence
   (§2.2).
-- `acl_coverage: f32` — fraction of resources carrying their OWN `.acl`/`.acr` vs
-  inheriting. Models "most resources inherit" reality; drives effective-ACL discovery
+- `acl_coverage: f32` — fraction of the private resources carrying their OWN
+  `.acl`/`.acr` vs inheriting. Models "most resources inherit" reality; drives effective-ACL discovery
   cost.
 - `group_nesting_depth: u8` (0–4) + `members_per_group: u32` — `vcard:Group` chains.
   Models org/team structure; drives group-closure cost and the ACP no-group-matcher
@@ -163,7 +163,10 @@ defaults — that is its identity):
 - `constraint_complexity: 0..=3` — ODRL: none / temporal (`dateTime` window) / purpose or
   count / compound `and`-of. Models usage-condition richness; levels 1–3 are ODRL-only by
   construction (§2.2).
-- `n_agents: u32` — request-population size.
+- `n_agents: u32` — agent-population size.
+
+Not every use case has a place for every knob. The table in the documentation of
+`GenParams` says which ones it reads, and `tests/corpus.rs` checks that.
 
 Four workload classes, each parameterized by (use case × model × SF):
 

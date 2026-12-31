@@ -1,0 +1,45 @@
+# feature-docs: the docs of every crate without its features, and with each feature alone.
+#
+# ci.yml builds the docs with the default features and with all of them, where a link to an item
+# behind a feature always resolves. scripts/feature_docs.py builds the other sets (#2454). It also
+# finds a feature that does not compile alone.
+#
+# WHEN: at most once a week, after a merge (ci/post-merge.toml), and on manual dispatch. To check
+# one crate before merging, run `python3 scripts/feature_docs.py -p <crate>`.
+
+name: feature-docs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer run may replace a waiting one: each run checks the whole tree.
+  group: feature-docs-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  feature-docs:
+    name: docs of each feature alone
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-feature-docs', github.run_id) }}
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free runner disk before build
+        run: ./scripts/ci-free-disk.sh
+      - name: Rust (preinstalled stable)
+        run: |
+          rustup default stable
+          rustup show active-toolchain
+      - name: Build the docs of each feature set
+        run: python3 scripts/feature_docs.py

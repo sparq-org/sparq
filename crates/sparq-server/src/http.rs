@@ -66,6 +66,7 @@ use crate::graph_reads::{audited, ReadAudit};
 use crate::negotiate::{
     negotiate_graph, negotiate_graph_or_406, negotiate_or_406, Format, GraphFormat,
 };
+use crate::partial::{Part, Partial};
 use crate::results;
 use crate::slow_query::{Held, Queued, SlowQueries, Timer};
 use crate::stream_pin::{PinnedSender, StalePins, StreamPin};
@@ -647,7 +648,7 @@ pub struct ServerConfig {
     /// `GET /sparql` with no `query` returns the historical `400 missing 'query'`.
     ///
     /// This field exists only with the `federation-descriptors` cargo feature (like
-    /// [`time_travel_generations`](Self::time_travel_generations) under `time-travel`); a
+    /// `time_travel_generations` under `time-travel`); a
     /// build without that feature compiles no descriptor code and pays zero cost. Set by the
     /// binary's `--federation-descriptors` flag / `SPARQ_FEDERATION_DESCRIPTORS=1` env.
     #[cfg(feature = "federation-descriptors")]
@@ -685,7 +686,7 @@ pub struct ServerConfig {
     /// default) leaves it off: `/tpf` is `404`.
     ///
     /// This field exists only with the `tpf` cargo feature (like
-    /// [`federation_descriptors`](Self::federation_descriptors) under
+    /// `federation_descriptors` under
     /// `federation-descriptors`); a build without that feature compiles no TPF code and pays
     /// zero cost. Set by the binary's `--tpf` flag / `SPARQ_TPF=1` env.
     #[cfg(feature = "tpf")]
@@ -721,7 +722,7 @@ pub struct ServerConfig {
     /// default) leaves it off: `/shacl/validate` is `404`.
     ///
     /// This field exists only with the `shacl` cargo feature (like
-    /// [`tpf`](Self::tpf) under `tpf`); a build without that feature compiles no SHACL code
+    /// `tpf` under `tpf`); a build without that feature compiles no SHACL code
     /// and pays zero cost. Set by the binary's `--shacl` flag / `SPARQ_SHACL=1` env. Validation
     /// is a READ over the store, so the endpoint is gated by the read auth like any GET.
     #[cfg(feature = "shacl")]
@@ -747,7 +748,7 @@ pub struct ServerConfig {
     /// default) leaves it off: a `text/n3` `PATCH` body is `415` (the always-on
     /// `application/sparql-update` `PATCH` dialect is unaffected — it never depends on this flag).
     ///
-    /// This field exists only with the `n3-patch` cargo feature (like [`tpf`](Self::tpf) under
+    /// This field exists only with the `n3-patch` cargo feature (like `tpf` under
     /// `tpf`); a build without that feature compiles no N3-Patch code and pays zero cost. Set by
     /// the binary's `--n3-patch` flag / `SPARQ_N3_PATCH=1` env. A `PATCH` is a WRITE, so it is
     /// gated by `--auth-token` exactly like an UPDATE.
@@ -762,7 +763,7 @@ pub struct ServerConfig {
     /// (the agent runs the returned `canonical_sparql` through the normal `/sparql` path). `false`
     /// (the default) leaves it off: `/terse/transpile` is `404`.
     ///
-    /// This field exists only with the `terse` cargo feature (like [`tpf`](Self::tpf) under
+    /// This field exists only with the `terse` cargo feature (like `tpf` under
     /// `tpf`); a build without that feature compiles no terse code and pays zero cost. Set by the
     /// binary's `--terse` flag / `SPARQ_TERSE=1` env. Transpiling neither reads nor mutates the
     /// store, but it is a query-shaped operation, so the endpoint is gated by the read auth like a
@@ -777,7 +778,7 @@ pub struct ServerConfig {
     /// "SPARQL templates" / Stardog "stored queries" parity surface. `false` (the default)
     /// leaves it off: every `/templates` path is `404`.
     ///
-    /// This field exists only with the `templates` cargo feature (like [`tpf`](Self::tpf)
+    /// This field exists only with the `templates` cargo feature (like `tpf`
     /// under `tpf`); a build without that feature compiles no template code and pays zero
     /// cost. Set by the binary's `--templates` flag / `SPARQ_TEMPLATES=1` env. Reading /
     /// invoking a QUERY template is read-gated; storing / deleting a template and invoking
@@ -3373,7 +3374,10 @@ impl AppState {
     /// The audit of what this query reads, if the operator asked for one.
     #[cfg(feature = "access-audit")]
     fn read_audit(&self, headers: &HeaderMap, sparql: &str) -> Option<ReadAudit> {
-        let sink = self.access_audit_sink.as_ref().filter(|_| self.audit_graph_reads)?;
+        let sink = self
+            .access_audit_sink
+            .as_ref()
+            .filter(|_| self.audit_graph_reads)?;
         Some(ReadAudit {
             sink: Arc::clone(sink),
             actor: crate::access_audit::Actor::from_session(
@@ -6010,19 +6014,36 @@ fn explain_mode(
 /// published but no longer retained → **410 Gone** (it aged out of the retention window —
 /// gone permanently, retrying that pin cannot help; re-read the current generation and
 /// restart pagination).
+///
+/// A `partial` token pins the generation that it was given out for, see [`Partial`].
 #[allow(clippy::result_large_err)] // Err is axum's Response; boxing would desync the call-site match
 fn resolve_pin(
     state: &AppState,
     url_params: &HashMap<String, String>,
     body_params: Option<&HashMap<String, String>>,
-) -> Result<PinnedGen, Response> {
-    let raw = match body_params
+) -> Result<Read, Response> {
+    let raw = body_params
         .and_then(|m| m.get("generation"))
-        .or_else(|| url_params.get("generation"))
-    {
-        Some(raw) => raw,
-        None => return Ok(state.current()),
+        .or_else(|| url_params.get("generation"));
+    let partial = Partial::requested(url_params, body_params)?;
+    if let Some(partial) = partial {
+        if let Some(number) = partial.generation(raw)? {
+            let gen = state.ring().at(number).filter(|gen| partial.fits(gen));
+            return Ok(Read {
+                gen: gen.ok_or_else(crate::partial::gone)?,
+                partial: Some(partial),
+            });
+        }
+    }
+    let gen = match raw {
+        Some(raw) => pinned_generation(state, raw)?,
+        None => state.current(),
     };
+    Ok(Read { gen, partial })
+}
+
+#[allow(clippy::result_large_err)]
+fn pinned_generation(state: &AppState, raw: &str) -> Result<PinnedGen, Response> {
     // (sq-ci2d6) Positional format args throughout (CodeQL `rust/unused-variable`
     // false-positive on inline captures — this path is now compiled into the DEFAULT build).
     let number: u64 = raw.parse().map_err(|_| {
@@ -6069,6 +6090,18 @@ fn resolve_pin(
             ),
         )
     })
+}
+
+/// The generation a query reads, and the part of the answer it asks for.
+struct Read {
+    gen: PinnedGen,
+    partial: Option<Partial>,
+}
+
+impl From<PinnedGen> for Read {
+    fn from(gen: PinnedGen) -> Self {
+        Self { gen, partial: None }
+    }
 }
 
 /// Stamps the `Sparq-Generation` response header: the generation number the response was
@@ -6927,11 +6960,11 @@ async fn run_query(
     headers: &HeaderMap,
     head_only: bool,
     explain: ExplainMode,
-    gen: PinnedGen,
+    read: Read,
     dataset: &DatasetOverride,
 ) -> Response {
-    let number = gen.number();
-    let resp = run_query_pinned(state, query, headers, head_only, explain, gen, dataset).await;
+    let number = read.gen.number();
+    let resp = run_query_pinned(state, query, headers, head_only, explain, read, dataset).await;
     with_generation_header(resp, number)
 }
 
@@ -6984,7 +7017,7 @@ async fn run_query_pinned(
     headers: &HeaderMap,
     head_only: bool,
     explain: ExplainMode,
-    gen: PinnedGen,
+    Read { gen, partial }: Read,
     // sq-z33x: the SPARQL 1.1 Protocol §2.1.4 dataset override
     // (`default-graph-uri` / `named-graph-uri`); empty for the common in-query / no-dataset case.
     dataset: &DatasetOverride,
@@ -7009,6 +7042,22 @@ async fn run_query_pinned(
         Err(PrepareError::BadGraphUri(msg)) => return bad_request(&msg),
     };
     let reads = state.read_audit(headers, sparql);
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let part = match partial {
+        None => None,
+        Some(partial) => {
+            if explain != ExplainMode::Off
+                || prepared.form != QueryForm::Select
+                || !matches!(negotiate_or_406(accept), Ok(Format::Json))
+            {
+                return bad_request("'partial' works only for SELECT with JSON results");
+            }
+            match partial.part(sparql, dataset, &gen) {
+                Ok(part) => Some(part),
+                Err(resp) => return resp,
+            }
+        }
+    };
     // The generation was pinned ONCE per request (the caller's `resolve_pin`: the
     // current generation, or — under the `time-travel` feature — the requested
     // retained one); every evaluation below (and the streamed JSON body) reads this
@@ -7099,7 +7148,9 @@ async fn run_query_pinned(
             // per-request override hook is installed).
             let r = with_engine_scope_allow(&allow, || {
                 if analyze {
-                    audited(reads, || sparq_engine::explain_analyze_with_budget(graph, &q, &budget))
+                    audited(reads, || {
+                        sparq_engine::explain_analyze_with_budget(graph, &q, &budget)
+                    })
                 } else {
                     sparq_engine::explain(graph, &q)
                 }
@@ -7116,7 +7167,6 @@ async fn run_query_pinned(
         });
         return await_worker(task, &config).await;
     }
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let config = state.config.clone();
     // sq-9xoh: the per-request SERVICE egress allowlist for this read (the static
     // `service_allow` unless a per-request override hook is installed). Resolved here while the
@@ -7162,14 +7212,19 @@ async fn run_query_pinned(
                     return stream_workers_exhausted();
                 };
                 let inline = reads.is_none();
-                let mut held = StreamHeld { qr_guard, slot, slow: None, reads };
+                let mut held = StreamHeld {
+                    qr_guard,
+                    slot,
+                    slow: None,
+                    reads,
+                };
                 if let Some(select) = select {
                     held.slow = slow.map(Timer::hand_off);
                     return stream_select_rendered(gen, select, fmt, budget, allow, held, &config)
                         .await;
                 }
                 // Only the engine knows what a query reads, so an audited one goes there.
-                let small = inline
+                let small = (inline && part.is_none())
                     .then(|| {
                         crate::small_query::select_json(gen.snapshot(), &prepared.query, &budget)
                     })
@@ -7180,6 +7235,7 @@ async fn run_query_pinned(
                 let shape = StreamShape {
                     head_only,
                     trailers_ok: client_accepts_trailers(headers),
+                    part,
                 };
                 let query = prepared.query;
                 held.slow = slow.map(Timer::hand_off);
@@ -7275,9 +7331,13 @@ async fn run_query_pinned(
                 let Some(slot) = state.try_stream_worker() else {
                     return stream_workers_exhausted();
                 };
-                let held = StreamHeld { qr_guard, slot, slow: slow.map(Timer::hand_off), reads };
-                return stream_graph_result(gen, query, output, budget, allow, held, &config)
-                    .await;
+                let held = StreamHeld {
+                    qr_guard,
+                    slot,
+                    slow: slow.map(Timer::hand_off),
+                    reads,
+                };
+                return stream_graph_result(gen, query, output, budget, allow, held, &config).await;
             }
             let cfg = config.clone();
             let queued = slow.map(Timer::hand_off);
@@ -7758,6 +7818,9 @@ pub(crate) enum StreamItem {
     Chunk(Bytes),
     /// The engine returned `Ok` — every chunk of the complete result has been handed over.
     Done,
+    /// Every chunk of a document that says itself that rows are missing (see
+    /// [`crate::partial`]), and the reason.
+    Partial(&'static str),
     /// The engine returned `Err` (budget row/byte cap, deadline, cancellation) — the chunks
     /// already handed over are a PREFIX of a result that will never be finished.
     Failed(String),
@@ -7911,7 +7974,7 @@ impl StreamingJsonBody {
     /// precede them, because the `]` that closes `results.bindings` is written exactly once,
     /// together with the two closing braces, at the end of the document.
     fn closes_document(chunk: &Bytes) -> bool {
-        chunk.ends_with(b"]}}")
+        chunk.ends_with(b"]}}") || crate::partial::closes(chunk)
     }
 
     /// Records a truncation: DROPS the withheld closing bytes (so the body can never be parsed
@@ -8022,9 +8085,12 @@ impl http_body::Body for StreamingJsonBody {
                             }
                             return Poll::Ready(Some(Ok(http_body::Frame::data(bytes))));
                         }
-                        StreamItem::Done => {
+                        StreamItem::Done | StreamItem::Partial(_) => {
                             this.rx = None;
-                            this.state = BodyState::Trailers(None);
+                            this.state = BodyState::Trailers(match item {
+                                StreamItem::Partial(reason) => Some(reason),
+                                _ => None,
+                            });
                             if let Some(closing) = this.held.take() {
                                 // Complete: the closing bytes are safe to put on the wire.
                                 return Poll::Ready(Some(Ok(http_body::Frame::data(closing))));
@@ -8052,6 +8118,8 @@ struct StreamShape {
     /// The client sent `TE: trailers` (see [`client_accepts_trailers`]), so the completeness
     /// verdict can travel as a trailer instead of an aborted chunked framing.
     trailers_ok: bool,
+    /// The part of the answer to send, if the request allows partial answers.
+    part: Option<Part>,
 }
 
 /// What a streamed-body worker holds until it exits: the running-query registry row (a
@@ -8101,7 +8169,7 @@ async fn stream_select_json(
     // (sq-7d3dj.34.1) The query PARSED ONCE in `prepare` — the engine runs it via
     // `query_json_stream_prepared_with_budget` without re-parsing (the HTTP floor win).
     query: sparq_engine::PreparedQuery,
-    budget: QueryBudget,
+    mut budget: QueryBudget,
     // (sq-7d3dj.26) `HEAD`-ness and `TE: trailers` negotiation, both read off the
     // request head by the caller — see [`StreamShape`].
     shape: StreamShape,
@@ -8111,8 +8179,23 @@ async fn stream_select_json(
     held: StreamHeld,
     config: &ServerConfig,
 ) -> Response {
-    let StreamShape { head_only, trailers_ok } = shape;
+    let StreamShape {
+        head_only,
+        trailers_ok,
+        part,
+    } = shape;
     let mut limits = SendLimits::for_budget(&budget);
+    // Whether --max-results limits the evaluation.
+    let mut results_cap = true;
+    if let Some(part) = &part {
+        part.limit(&mut budget, config);
+        results_cap = config.max_query_rows.is_none();
+    }
+    let max_results = config.max_results;
+    let refuse = |e: &str| match e {
+        crate::partial::MOVED => crate::partial::gone(),
+        e => engine_error_response(e, config, results_cap),
+    };
     let read_deadline = limits.deadline;
     let outcome = Arc::new(StreamOutcome::default());
     let worker_outcome = Arc::clone(&outcome);
@@ -8138,8 +8221,13 @@ async fn stream_select_json(
                     std::ops::ControlFlow::Break(())
                 }
             };
-            let result = audited(held.reads.take(), || {
-                sparq_engine::query_json_stream_prepared_with_budget(gen.snapshot(), &query, &budget, &mut sink)
+            let graph = gen.snapshot();
+            let result = audited(held.reads.take(), || match &part {
+                None => sparq_engine::query_json_stream_prepared_with_budget(
+                    graph, &query, &budget, &mut sink,
+                )
+                .map(|()| StreamItem::Done),
+                Some(part) => part.run(graph, &query, &budget, max_results, &mut sink),
             });
             // A stopped stream is missing chunks, so it must never claim completion: post no
             // marker and let the body report the closed channel with the recorded reason.
@@ -8163,7 +8251,7 @@ async fn stream_select_json(
             // ever come from the engine actually returning `Ok`. If the marker cannot be
             // delivered (cancelled, past the deadline), record the reason instead.
             let (item, failure) = match result {
-                Ok(()) => (StreamItem::Done, None),
+                Ok(end) => (end, None),
                 Err(e) => (StreamItem::Failed(e.clone()), Some(e)),
             };
             if let Err(stop) = limits.send(&tx, item) {
@@ -8179,14 +8267,14 @@ async fn stream_select_json(
     // pre-first-byte failure still maps to the right status.
     let first = match recv_first_chunk(&mut rx, config).await {
         Ok(Some(StreamItem::Chunk(bytes))) => bytes,
-        Ok(Some(StreamItem::Failed(e))) => return engine_error_response(&e, config, true),
+        Ok(Some(StreamItem::Failed(e))) => return refuse(&e),
         // The worker stopped before the first chunk and recorded why (cancel / deadline).
         Ok(None) if outcome.reason().is_some() => {
-            return engine_error_response(outcome.reason().unwrap_or_default(), config, true)
+            return refuse(outcome.reason().unwrap_or_default())
         }
         // The engine reported completion without emitting anything, or the worker died before
         // the first chunk. Nothing is committed, so this is still an honest 500.
-        Ok(Some(StreamItem::Done)) | Ok(None) => {
+        Ok(Some(StreamItem::Done | StreamItem::Partial(_))) | Ok(None) => {
             return stream_ended("query produced no result stream")
         }
         Err(()) => return timeout_response(config),
@@ -8199,19 +8287,22 @@ async fn stream_select_json(
         Err(()) => return timeout_response(config),
     };
     match second {
-        Some(StreamItem::Done) => {
+        Some(end @ (StreamItem::Done | StreamItem::Partial(_))) => {
             let len = first.len();
             let body = if head_only {
                 axum::body::Body::empty()
             } else {
                 axum::body::Body::from(first)
             };
-            Response::builder()
+            let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, ct)
-                .header(header::CONTENT_LENGTH, len)
-                .body(body)
-                .unwrap()
+                .header(header::CONTENT_LENGTH, len);
+            // A body with a length has no trailers.
+            if let StreamItem::Partial(reason) = end {
+                builder = builder.header(TRAILER_TRUNCATED, reason);
+            }
+            builder.body(body).unwrap()
         }
         // (sq-7d3dj.34.2) The engine produced the (only) chunk and THEN failed —
         // e.g. a row/byte cap that the single-pattern scan only confirms after emitting the
@@ -8220,13 +8311,13 @@ async fn stream_select_json(
         // the correct refusal (413 / 503), exactly like the buffered path — never a truncated
         // 200. (A cap tripped on a genuinely multi-chunk result — both peeked items are
         // chunks — cannot be un-committed and is truncated mid-stream; see below.)
-        Some(StreamItem::Failed(e)) => engine_error_response(&e, config, true),
+        Some(StreamItem::Failed(e)) => refuse(&e),
         // (sq-7d3dj.26) The worker vanished without a terminal marker (a panic in
         // the engine or the serialiser) having produced exactly one chunk. Nothing has been
         // flushed to the socket, so the status is NOT yet committed: answer with the honest
         // 500 rather than a truncated 200.
         None => match outcome.reason() {
-            Some(reason) => engine_error_response(reason, config, true),
+            Some(reason) => refuse(reason),
             None => stream_ended("streaming query worker ended before completing the result"),
         },
         Some(StreamItem::Chunk(second)) => {
@@ -9118,6 +9209,31 @@ mod truncation_safety_tests {
         let out = drain(items(StreamItem::Failed("query budget exceeded (timeout)".into())), true).await;
         assert!(out.body.len() > BODY_PIECE_BYTES, "the pieces before the last are sent");
         assert_eq!(out.text().trim_end(), HEAD, "no part of the closing chunk's rows is sent");
+    }
+
+    /// The end of a partial answer waits for the worker's verdict as well.
+    #[tokio::test]
+    async fn a_partial_document_is_closed_only_by_its_own_verdict() {
+        for tail in [
+            "]},\"partial\":{\"reason\":\"deadline\",\"next\":null,\"rows\":1}}",
+            "]},\"partial\":false}",
+        ] {
+            let document = format!("{HEAD}{tail}");
+            for (trailers_ok, trailer) in [(true, Some("deadline")), (false, None)] {
+                let out = drain(
+                    vec![chunk(HEAD), chunk(tail), StreamItem::Partial("deadline")],
+                    trailers_ok,
+                )
+                .await;
+                assert_eq!((out.text(), out.failed), (document.clone(), false));
+                assert_eq!(out.trailer(TRAILER_TRUNCATED).as_deref(), trailer);
+                assert_eq!(out.trailer(TRAILER_COMPLETE), None);
+            }
+            let failed = StreamItem::Failed("query budget exceeded (cancelled)".into());
+            let out = drain(vec![chunk(HEAD), chunk(tail), failed], true).await;
+            assert_eq!(out.text(), HEAD);
+            assert_eq!(out.trailer(TRAILER_TRUNCATED).as_deref(), Some("cancelled"));
+        }
     }
 
     /// THE LOAD-BEARING CASE. The engine's streaming scan appends `]}}` when its cooperative
@@ -12776,7 +12892,7 @@ mod inline_probe_tests {
                         &headers,
                         head_only,
                         ExplainMode::Off,
-                        raw.current(),
+                        raw.current().into(),
                         &dataset,
                     );
                     let got = check_inline(run).await;
@@ -12788,6 +12904,7 @@ mod inline_probe_tests {
                         StreamShape {
                             head_only,
                             trailers_ok: false,
+                            part: None,
                         },
                         raw.config.resolve_service_allow(&headers),
                         StreamHeld {
@@ -12898,7 +13015,7 @@ mod inline_probe_tests {
                 &headers,
                 false,
                 ExplainMode::Off,
-                s.current(),
+                s.current().into(),
                 &dataset,
             )
         };
@@ -12939,7 +13056,7 @@ mod inline_probe_tests {
                         &headers,
                         head,
                         ExplainMode::Off,
-                        state.current(),
+                        state.current().into(),
                         &dataset,
                     )
                 };
@@ -12997,7 +13114,7 @@ mod inline_probe_tests {
                         &headers,
                         head,
                         ExplainMode::Off,
-                        state.current(),
+                        state.current().into(),
                         &dataset,
                     )
                 };
@@ -13084,7 +13201,7 @@ mod inline_probe_tests {
             &HeaderMap::new(),
             false,
             ExplainMode::Off,
-            state.current(),
+            state.current().into(),
             &DatasetOverride::default(),
         )
         .now_or_never()
@@ -13439,7 +13556,7 @@ async fn sparql_builds_runnable_text_only_for_string_entry_points() {
                     &headers,
                     head,
                     ExplainMode::Off,
-                    state.current(),
+                    state.current().into(),
                     &dataset,
                 )
                 .await;

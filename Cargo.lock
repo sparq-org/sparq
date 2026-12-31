@@ -5832,9 +5832,9 @@ name = "sparq-acbench"
 version = "0.2.1"
 dependencies = [
  "hex",
+ "oxigraph",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
- "rand 0.8.6",
  "sha2 0.10.9",
 ]
 
@@ -6176,6 +6176,7 @@ dependencies = [
 name = "sparq-fedclient"
 version = "0.2.1"
 dependencies = [
+ "oxiri",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "rustc-hash 2.1.5",
@@ -6183,6 +6184,7 @@ dependencies = [
  "sparq-core",
  "sparq-engine",
  "sparq-fedplan",
+ "sparq-lws-core",
  "sparq-server",
  "sparq-spargebra",
  "tokio",
@@ -6376,6 +6378,7 @@ dependencies = [
 name = "sparq-jsonld-registry"
 version = "0.2.1"
 dependencies = [
+ "sha2 0.10.9",
  "sparq-jsonld",
 ]
 
@@ -6715,6 +6718,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-n3js-wasm"
+version = "0.2.1"
+dependencies = [
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "sparq-nlq"
 version = "0.2.1"
 dependencies = [
@@ -6866,6 +6876,7 @@ dependencies = [
  "oxrdf 0.3.3",
  "rustc-hash 2.1.5",
  "sparq-core",
+ "sparq-reason-dl",
  "sparq-substrate",
 ]
 
@@ -7285,6 +7296,7 @@ dependencies = [
  "ark-ff",
  "ark-serialize",
  "ark-std",
+ "base64 0.22.1",
  "blake3",
  "bs58",
  "ed25519-dalek",

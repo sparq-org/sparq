@@ -399,7 +399,7 @@ fn w2_over_share_fails() {
 fn w2_under_share_fails() {
     // Engine dropped an authorized row — an under-share MUST fail too.
     let check = W2QueryCheck {
-        class: QueryClass::Aggregate,
+        class: QueryClass::Join,
         model: AcModel::Odrl,
         candidate_rows: vec!["<r1> <p> <o1> .".to_string(), "<r2> <p> <o2> .".to_string()],
         authorized_rows: vec!["<r1> <p> <o1> .".to_string(), "<r2> <p> <o2> .".to_string()],
@@ -409,6 +409,30 @@ fn w2_under_share_fails() {
     let outcome = lane.run_oracle();
     assert!(outcome.is_failure());
     assert!(outcome.mismatch().unwrap().contains("missing"));
+}
+
+/// An aggregate is checked by its count: of the authorized rows, not of all.
+#[test]
+fn w2_count_covers_only_authorized_rows() {
+    let rows = |names: &[&str]| -> Vec<String> { names.iter().map(|n| format!("<{n}>")).collect() };
+    let outcome = |count: u8| {
+        let check = W2QueryCheck {
+            class: QueryClass::Aggregate,
+            model: AcModel::Wac,
+            candidate_rows: rows(&["r1", "r2", "r3"]),
+            authorized_rows: rows(&["r1", "r3"]),
+            produced_rows: vec![format!(
+                "\"{count}\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+            )],
+        };
+        W2QueryLane {
+            checks: vec![check],
+        }
+        .run_oracle()
+    };
+    assert!(outcome(2).is_pass());
+    assert!(outcome(3).is_failure());
+    assert!(outcome(1).is_failure());
 }
 
 // ── W3: ACL-write + invalidation churn ────────────────────────────────────────────────

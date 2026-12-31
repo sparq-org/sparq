@@ -208,6 +208,9 @@ jobs:
           # needs: tools bench/sp2b/**
           python3 scripts/tests/test_resource_paper.py
 
+          # needs: bench/wasm-compare/** bench/sp2b/** bench/watdiv/**
+          node --test bench/wasm-compare/series.test.mjs bench/wasm-compare/browser/*.test.mjs
+
           # needs: tools crates/*/Cargo.toml
           python3 scripts/tests/test_mutation_sweep.py
 
@@ -269,6 +272,9 @@ jobs:
           # The checker's own test also runs it over the npm packages here.
           # needs: tools **/package.json
           python3 scripts/tests/test_check_feature_test_execution.py
+
+          # needs: tools crates/**/Cargo.toml
+          python3 scripts/tests/test_feature_docs.py
 
           # needs: tools crates/sparq-kb/**
           python3 scripts/tests/test_yamlld_compile.py
@@ -370,6 +376,7 @@ jobs:
           python3 scripts/coverage-gate.py --self-test
           python3 scripts/tests/test_nightly_alerts.py
           python3 scripts/tests/test_retry_unstarted.py
+          python3 scripts/tests/test_release_clock.py
           python3 scripts/bench-triage.py --self-test
           python3 scripts/bench_hardzone.py --self-test
           python3 scripts/tests/test_bench_hardzone_wiring.py
