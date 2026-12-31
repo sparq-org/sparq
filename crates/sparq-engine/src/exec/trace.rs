@@ -132,9 +132,30 @@ pub(super) fn rename(index: usize, label: String) {
 }
 
 /// Discard the children of a path group when the written order takes over.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(feature = "lateral", not(target_arch = "wasm32")))]
 pub(super) fn checkpoint() -> usize {
     NODES.with_borrow(Vec::len)
+}
+
+/// Add the operators from `mark` on, which ran again for another row, to the ones that ran
+/// the first time, from `first` on. An operator that did not run then is left out.
+#[cfg(feature = "lateral")]
+pub(super) fn fold(first: usize, mark: usize) {
+    if first == mark {
+        return;
+    }
+    NODES.with_borrow_mut(|nodes| {
+        let mut from = first;
+        for node in nodes.split_off(mark) {
+            let same = |n: &Node| n.depth == node.depth && n.label == node.label;
+            if let Some(i) = nodes[from..].iter().position(same) {
+                from += i;
+                nodes[from].rows += node.rows;
+                nodes[from].nanos += node.nanos;
+                from += 1;
+            }
+        }
+    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]

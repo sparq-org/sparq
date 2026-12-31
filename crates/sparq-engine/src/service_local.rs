@@ -38,7 +38,8 @@
 //!
 //! * Only a CONCRETE `SERVICE <iri>` is dispatched locally. `SERVICE ?ep { … }`
 //!   (variable endpoint) is never routed to a handler even when `?ep` binds a
-//!   registered IRI; it keeps its existing behaviour exactly.
+//!   registered IRI; it keeps its existing behaviour exactly. In a `LATERAL` whose left
+//!   side binds `?ep`, the group names that IRI, so a registered handler gets it.
 //! * No bindings are pushed INTO the handler from the outer query. The SERVICE
 //!   bind-join (`VALUES` pushdown) explicitly DECLINES for a registered IRI, so the
 //!   handler is evaluated once, unbound, and the outer join happens locally — the same
