@@ -657,3 +657,17 @@ fn a_frame_that_loads_a_context_is_read_again() {
         assert_eq!(first, read("http://ex/two/"), "{frame_doc}");
     }
 }
+
+#[test]
+fn a_value_pattern_needs_a_value() {
+    let input = r#"[{"@id":"http://ex/a","http://ex/q":1},
+        {"@id":"http://ex/b","http://ex/p":{"@value":null,"@type":"@json"}},{"@id":"http://ex/c","http://ex/p":1}]"#;
+    let ids = |pattern: &str| {
+        let framed = text(&run(input, &format!(r#"{{"http://ex/p":{pattern}}}"#)));
+        ["a", "b", "c"].into_iter().filter(|id| framed.contains(&format!("http://ex/{id}\""))).collect::<String>()
+    };
+    assert_eq!(ids(r#"{"@value":[]}"#), "bc");
+    assert_eq!(ids(r#"{"@value":null,"@type":"@json"}"#), "b");
+    assert_eq!(ids(r#"{"@value":1}"#), "c");
+    assert_eq!(ids("[]"), "a");
+}

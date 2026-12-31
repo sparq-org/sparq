@@ -957,3 +957,19 @@ fn only_1_1_writes_values_without_a_key_in_a_map() {
     opts.processing_mode = ProcessingMode::JsonLd10;
     assert_eq!(written(&opts), r#"{"http://ex/i":"x","http://ex/l":"y"}"#);
 }
+
+/// The second list goes under the full IRI, which must then mean that IRI.
+#[test]
+fn a_second_list_needs_an_iri_that_reads_back() {
+    let parse = |s: &str| Json::parse(s).unwrap();
+    let input = r#"{"urn:p":[{"@list":[1]},{"@list":[2]}]}"#;
+    let list = r#"{"p":{"@id":"urn:p","@container":"@list"}}"#;
+    let compacted = |context: &str| {
+        compact(&parse(input), &parse(context), &JsonLdOptions::default(), &NoopLoader).map_err(|e| e.code())
+    };
+    let both = compacted(list).unwrap();
+    assert_eq!((both.get("p"), both.get("urn:p")), (Some(&parse("[1]")), Some(&parse(r#"{"@list":[2]}"#))));
+    for other in [r#"{"urn":"http://other.example/"}"#, r#"{"@protected":true,"urn:p":{"@type":"@id"}}"#] {
+        assert_eq!(compacted(&format!("[{list},{other}]")), Err(JsonLdErrorCode::InvalidSetOrListObject), "{other}");
+    }
+}

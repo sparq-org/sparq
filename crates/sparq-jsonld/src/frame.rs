@@ -1588,10 +1588,7 @@ fn value_match(pattern: &Json, value: &Json) -> bool {
 /// parent in place), expressed as a walk over the finished per-top-level-match tree.
 fn demote_all_but_last_embed(element: &mut Json, id: &str) {
     let total = count_embeds(element, id);
-    if total > 1 {
-        let mut seen = 0usize;
-        demote_embeds(element, id, total - 1, &mut seen);
-    }
+    demote_embeds(element, id, total.saturating_sub(1), &mut 0);
 }
 
 /// Count the full embeds of each of `ids` in `j` (node objects with that `@id` and
@@ -1906,45 +1903,45 @@ mod tests {
         const LEFT: usize = 1 << 20;
         let long = "x".repeat(1_000);
         let value = parse(r#"[{"@value":"abc"},{"@value":"de"}]"#);
-        let check = |step: &str, takes: usize, budget: &Budget| {
-            let charged = LEFT - budget.left();
-            assert!((takes..takes + 120).contains(&charged), "{step}: {charged} for {takes}");
+        // `more`: what a step charges beyond that, for items that only pass through an array.
+        let check = |step: &str, takes: usize, more: usize, budget: &Budget| {
+            assert_eq!(LEFT - budget.left(), takes + more, "{step}");
         };
         type Make<'a> = &'a dyn Fn(&mut Budget) -> Result<Out, JsonLdError>;
-        let makes: [(&str, Make<'_>); 7] = [
-            ("array", &|b| Out::array(b)),
-            ("node", &|b| Out::node(b, &long)),
-            ("list", &|b| Out::list(b)),
-            ("copy", &|b| Out::copy(b, &value)),
-            ("no default", &|b| Out::default_fill(b, None, false)),
-            ("default", &|b| Out::default_fill(b, Some(&value), false)),
-            ("default of @type", &|b| Out::default_fill(b, Some(&value), true)),
+        let makes: [(&str, usize, Make<'_>); 7] = [
+            ("array", 0, &|b| Out::array(b)),
+            ("node", 0, &|b| Out::node(b, &long)),
+            ("list", 0, &|b| Out::list(b)),
+            ("copy", 0, &|b| Out::copy(b, &value)),
+            ("no default", 3, &|b| Out::default_fill(b, None, false)),
+            ("default", 32, &|b| Out::default_fill(b, Some(&value), false)),
+            ("default of @type", 113, &|b| Out::default_fill(b, Some(&value), true)),
         ];
-        for (step, make) in makes {
+        for (step, more, make) in makes {
             let mut budget = Budget::new(LEFT);
             let made = make(&mut budget).unwrap().into_json();
-            check(step, json_bytes(&made), &budget);
+            check(step, json_bytes(&made), more, &budget);
         }
 
-        // Steps that add to an output: twice, as the second time the member is there.
+        // Steps that add to an output: twice, as the second time the member is there (setting one
+        // again takes nothing).
         type Change<'a> = &'a dyn Fn(&mut Out, &mut Budget, Out) -> Result<(), JsonLdError>;
-        let changes: [(&str, Make<'_>, Change<'_>); 4] = [
-            ("set", &|b| Out::node(b, "u:x"), &|out, b, value| out.set(b, &long, value)),
-            ("append", &|b| Out::node(b, "u:x"), &|out, b, value| out.append(b, Some(&long), value)),
-            ("append to an array", &|b| Out::array(b), &|out, b, value| out.append(b, None, value)),
-            ("append to @reverse", &|b| Out::node(b, "u:x"), &|out, b, value| out.append_reverse(b, &long, value)),
+        let changes: [(&str, &[usize], Make<'_>, Change<'_>); 4] = [
+            ("set", &[0], &|b| Out::node(b, "u:x"), &|out, b, value| out.set(b, &long, value)),
+            ("append", &[8, 8], &|b| Out::node(b, "u:x"), &|out, b, value| out.append(b, Some(&long), value)),
+            ("append to an array", &[8, 8], &|b| Out::array(b), &|out, b, value| out.append(b, None, value)),
+            ("append to @reverse", &[48, 16], &|b| Out::node(b, "u:x"), &|out, b, value| out.append_reverse(b, &long, value)),
         ];
-        for (step, make, change) in changes {
+        for (step, rounds, make, change) in changes {
             let free = &mut Budget::new(LEFT);
             let mut out = make(free).unwrap();
-            // Setting a member again takes nothing.
-            for round in 1..=if step == "set" { 1 } else { 2 } {
+            for &more in rounds {
                 let before = out.bytes();
                 let mut budget = Budget::new(LEFT);
                 change(&mut out, &mut budget, Out::copy(free, &value).unwrap()).unwrap();
                 // The value was charged when it was made.
                 let takes = (out.bytes() - before).saturating_sub(json_bytes(&value));
-                check(&format!("{step}, round {round}"), takes, &budget);
+                check(step, takes, more, &budget);
             }
         }
     }
@@ -1966,6 +1963,9 @@ mod tests {
         };
         let members = |value: &str| (0..100).map(|i| format!(r#","u:{i}":{value}"#)).collect::<String>();
         let few = charged("", "");
+        let reverse = |members: &str| format!(r#","@reverse":{{{}}}"#, members.trim_start_matches(','));
+        // An array in the output for each.
+        assert_eq!(charged("", &reverse(&members("[{}]"))) - charged("", &reverse("")), 800 + 800);
         assert_eq!(charged(&members(r#"[{"@value":2}]"#), "") - few, 800);
         assert_eq!(charged("", &members(r#"[{"@omitDefault":[{"@value":true}]}]"#)) - few, 800);
     }

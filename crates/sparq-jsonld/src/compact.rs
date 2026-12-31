@@ -1026,7 +1026,7 @@ fn compact_element(
             // property. A @list-container term's bare array, a @graph map's entries and a
             // bare @graph container's lone node are read as the property's values.
             let has = |k: &str| container.iter().any(|c| c == k);
-            let simple = item_is_graph && is_simple_graph(item);
+            let simple = is_simple_graph(item);
             // An empty graph only survives as an explicit graph object (see
             // `compact_graph_item`).
             let filled = !matches!(inner, Json::Arr(a) if a.is_empty());
@@ -1912,11 +1912,7 @@ fn term_container<'a>(active: &'a ActiveContext, term: Option<&str>) -> &'a [Str
 
 /// The string members of a `@type` value (a string or an array of strings).
 fn type_strings(j: &Json) -> Vec<&str> {
-    match j {
-        Json::Str(s) => vec![s.as_str()],
-        Json::Arr(a) => a.iter().filter_map(Json::as_str).collect(),
-        _ => Vec::new(),
-    }
+    j.items().iter().filter_map(Json::as_str).collect()
 }
 
 /// True iff `j` is a graph object: a map with `@graph` whose other entries are at most
@@ -1953,6 +1949,15 @@ fn context_is_empty(ctx: &Json) -> bool {
 mod tests {
     use super::*;
     use crate::NoopLoader;
+
+    #[test]
+    fn entries_are_the_same_in_any_order() {
+        let same = |a: &str, b: &str| same_entries(&Json::parse(a).unwrap(), &Json::parse(b).unwrap());
+        assert!(same(r#"{"a":[1,{"b":2,"c":3}],"d":4}"#, r#"{"d":4,"a":[1,{"c":3,"b":2}]}"#));
+        for (a, b) in [("[1]", "[1,2]"), ("[1,2]", "[2,1]"), (r#"{"a":1}"#, r#"{"a":1,"b":2}"#), (r#"{"a":1}"#, r#"{"b":1}"#)] {
+            assert!(!same(a, b) && !same(b, a), "{a} {b}");
+        }
+    }
 
     #[test]
     fn distinct_frames_reuse_cached_inverse_contexts() {

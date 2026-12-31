@@ -503,6 +503,19 @@ mod tests {
 
     /// What expansion makes counts as [`check_tree`] counts the result, without the array around
     /// it, although expansion counts each piece when it makes it.
+    /// Each reference takes a few bytes, and the time that its long base needs.
+    #[test]
+    fn building_on_a_long_iri_costs_work() {
+        let doc = format!(r#"{{"@id":"a","u:p":[{}]}}"#, vec![r#"{"@id":"b"}"#; 100].join(","));
+        let options = JsonLdOptions { base: Some(format!("u:{}/", "x".repeat(16_000))), ..Default::default() };
+        let convert = |max_context_work| {
+            let limits = ToRdfLimits { max_context_work, max_bytes: 1 << 24, ..Default::default() };
+            crate::to_rdf::to_rdf_with_limits(&Json::parse(&doc).unwrap(), &options, &NoopLoader, limits)
+        };
+        assert!(convert(100_000).unwrap_err().is_limit);
+        assert!(convert(1_000_000).is_ok());
+    }
+
     #[test]
     fn expansion_counts_what_it_makes() {
         let context = r#""@context":{"@vocab":"u:v#","@language":"en","long":"u:some/longer/property","id":"@id","nest":"@nest",
