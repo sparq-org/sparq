@@ -92,6 +92,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **sparq-engine (`window-functions`):** in `query_over`, an aggregate with `ORDER BY` and no frame reads the rows up to the
+  current one and those that tie with it, as in SQL, and no longer the whole partition. The order in a window is that of the
+  `ORDER BY` of a query, so dates and times compare by value. `apply_window` is as before.
+
 - **sparq-engine, sparq-server, sparq-mcp:** the triples of a `CONSTRUCT` or `DESCRIBE`
   now count against the row and byte limits. `--max-results`, `--max-query-rows` and
   `--max-query-bytes` can therefore refuse a graph result that passed before.
@@ -325,6 +329,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-engine (`window-functions`):** `SUM` and `AVG` over a window give the same answers as the plain aggregates. They added
   everything as `xsd:double`, so decimals and integers above 2^53 were not exact, and the string `"5"` counted as a number. A value
   that is no number now leaves the frame without an answer. A running total no longer adds all earlier rows again for each row.
+
+- **sparq-engine (`window-functions`):** `query_over` computes a window as a part of the query. Before, `LIMIT` cut the rows before
+  the window saw them, `ORDER BY` with the name of a window had no effect, `DISTINCT` left duplicates, and `FROM`, a prefixed name as
+  the default of `LAG`, and the word `OVER` in a string or a comment could break the query. New are windows in subqueries, `BIND`,
+  `ORDER BY` and expressions, after `GROUP BY` and in `GRAPH`, `COUNT(*) OVER (…)`, and expressions as arguments and in `PARTITION BY`.
 
 - **sparq-engine:** durations, `xsd:time` and the Gregorian datatypes such as `xsd:gYear` compare by value in filters, joins,
   `ORDER BY`, `MIN` and `MAX`. They compared by their text, so `"PT60M"^^xsd:duration` was not equal to `"PT1H"^^xsd:duration`

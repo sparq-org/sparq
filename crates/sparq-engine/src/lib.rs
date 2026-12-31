@@ -583,9 +583,7 @@ pub fn with_local_services<T>(reg: &LocalServiceRegistry, f: impl FnOnce() -> T)
 mod aggregate;
 #[cfg(feature = "window-functions")]
 pub mod window;
-// Inline `OVER(…)` window-clause SYNTAX (sq-h564) — a source-rewrite front end over
-// the programmatic `window` pass, on the dedicated `query_over` entry point only. It
-// does NOT touch the (conformance-tracking) vendored spargebra parser. [OPUS-4.8]
+// The `OVER` syntax, for `query_over` only. The vendored parser doesn't know it.
 #[cfg(feature = "window-functions")]
 mod window_syntax;
 #[cfg(feature = "window-functions")]

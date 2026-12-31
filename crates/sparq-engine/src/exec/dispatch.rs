@@ -2971,6 +2971,10 @@ pub(super) fn eval_pattern_to(
             eval_path(graph, local, subject, path, object)
         }
         GraphPattern::Graph { name, inner } => eval_graph_named(graph, local, name, inner),
+        #[cfg(feature = "window-functions")]
+        GraphPattern::Service { name, inner, .. } if over::is_window(name) => {
+            over::eval_over(graph, local, inner)
+        }
         // SPARQL 1.1 federated query. Behind the NON-DEFAULT `service` feature; when
         // off this falls through to the generic "unsupported" error below (and never
         // compiles the HTTP stack).
@@ -3476,6 +3480,10 @@ pub(super) fn try_bound_join_service(
     let GraphPattern::Service { name, inner, silent } = right else {
         return Ok(None);
     };
+    #[cfg(feature = "window-functions")]
+    if over::is_window(name) {
+        return Ok(None);
+    }
     let silent = *silent;
 
     // The endpoint is either a concrete IRI (the original bind-join) or a VARIABLE
