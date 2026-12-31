@@ -71,6 +71,41 @@ const REJECTED: [(&str, &str); 3] = [
     ("?y ex:v ?x BIND (ex:b AS ?this)", "BIND"),
 ];
 
+/// SHACL 1.0 allows no `VALUES` anywhere in a query. SHACL 1.2 allows it for other variables.
+#[test]
+fn shacl_1_0_finds_values_in_every_part_of_a_query() {
+    let values = "VALUES ?x { 1 }";
+    for (body, legacy) in [
+        ("$this ex:v ?x", true),
+        ("$this ex:v ?x FILTER EXISTS { PART }", false),
+        (
+            "$this ex:v ?x FILTER (EXISTS { PART } && EXISTS { ?y ex:v ?x })",
+            false,
+        ),
+        (
+            "$this ex:v ?x FILTER (EXISTS { ?y ex:v ?x } && EXISTS { PART })",
+            false,
+        ),
+        (
+            "$this ex:v ?x FILTER (EXISTS { PART } && EXISTS { PART })",
+            false,
+        ),
+        ("{ $this ex:v ?x PART } UNION { $this ex:v ?x }", false),
+        ("{ $this ex:v ?x } UNION { $this ex:v ?x PART }", false),
+        ("$this ex:v ?x OPTIONAL { PART }", false),
+        ("GRAPH ?g { $this ex:v ?x PART }", false),
+    ] {
+        let body = expand(&body.replace("PART", values));
+        let shapes = graph(&format!(
+            "ex:S a sh:NodeShape ; sh:targetNode ex:a ; sh:sparql [ sh:select \"SELECT $this {{ {body} }}\" ] ."
+        ));
+        let data = graph(DATA);
+        assert!(validate_strict(&data, &shapes).is_ok(), "{body}");
+        let strict = validate_strict_shacl10(&data, &shapes);
+        assert_eq!(strict.is_ok(), legacy, "{body}");
+    }
+}
+
 /// SPARQL text with the `ex:` names written out.
 fn expand(query: &str) -> String {
     let mut out = String::new();
@@ -129,7 +164,8 @@ fn node_expression_queries_follow_the_pre_binding_rules() {
     }
 }
 
-/// A blank node without a query is still a target, and one with a malformed query is not.
+/// A blank node in place of a target node is a node expression. One that cannot be read selects
+/// nothing and is reported.
 #[test]
 fn a_malformed_target_query_selects_nothing() {
     let shapes = |target: &str| {
@@ -137,13 +173,13 @@ fn a_malformed_target_query_selects_nothing() {
             "ex:S a sh:NodeShape ; sh:nodeKind sh:Literal ; sh:targetNode {target} ."
         ))
     };
-    let malformed = shapes(r#"[ sh:select "SELECT" ]"#);
-    let report = validate(&graph(DATA), &malformed);
-    assert!(report.conforms, "{:?}", report.results);
-    assert_eq!(report.diagnostics.len(), 1);
-    assert!(validate_strict(&graph(DATA), &malformed).is_err());
-    let report = validate(&graph(DATA), &shapes("[ ex:v 1 ]"));
-    assert_eq!(report.results.len(), 1);
+    for malformed in [r#"[ sh:select "SELECT" ]"#, "[ ex:v 1 ]"] {
+        let malformed = shapes(malformed);
+        let report = validate(&graph(DATA), &malformed);
+        assert!(report.conforms, "{:?}", report.results);
+        assert_eq!(report.diagnostics.len(), 1);
+        assert!(validate_strict(&graph(DATA), &malformed).is_err());
+    }
 }
 
 /// A component whose ASK or SELECT validator runs `query`, on `ex:a` with the value 1.
@@ -178,10 +214,8 @@ fn a_validator_reads_its_shape_and_the_shapes_graph() {
         ("EXISTS { $currentShape ex:mark ex:Mark }", false),
         ("EXISTS { GRAPH $shapesGraph { ?s ex:k $k } }", true),
     ] {
-        for slot in ["sh:validator", "sh:nodeValidator"] {
-            let shapes = component(slot, &format!("ASK {{ FILTER ({test}) }}"));
-            assert_eq!(report(DATA, &shapes).conforms, holds, "{slot} {test}");
-        }
+        let shapes = component("sh:validator", &format!("ASK {{ FILTER ({test}) }}"));
+        assert_eq!(report(DATA, &shapes).conforms, holds, "{test}");
         let shapes = component(
             "sh:nodeValidator",
             &format!("SELECT $this {{ FILTER ({test}) }}"),
