@@ -5,17 +5,17 @@
     "note": "Earlier GPT-6 local measurement over superseded Noir bytes (older compose_core/src/lib.nr, no version-4 files). Kept for history only; it is not the measurement bound to source_files."
   },
   "measured_source": {
-    "source_commit": "7b73188fa49121befd010b3e364246ae9cb1d756",
-    "source_tree": "d5c8388b1aa97a0dd92e6023ffa451b981b07ae1",
-    "observed_at_utc": "2026-12-31T02:35:07Z",
+    "source_commit": "af993908f50198fd011af7be0d8f29e18d3ba731",
+    "source_tree": "e8780540748bd7d923e04c4104ea0ac393abf0c7",
+    "observed_at_utc": "2026-12-31T02:44:32Z",
     "platform": "Linux x86_64",
     "canonical": false,
     "tool_executable_sha256": {
       "nargo": "0852cd5631ac5ca25f744f25c931e3cff16351d9bcdbfb03cebb48a4494a0fe3",
       "bb": "d7621dfb151f55c23fb04bf274f366a6a1e0516b85a3cf0ae9165a9952509793"
     },
-    "job_sha256": "5ce8d2d5792815c7be01d82b8b88e7c46075de3b3974b74e737a24f87362b3c6",
-    "independent_handoff_sha256": "47bd566ec002e241ddb6114c3902b046968f2e2b0ea310930cf250962d52f4fa"
+    "job_sha256": "40c439b8c4b1f74be378c7494a80beed59f41d834552fb2059ab9f9b1523c838",
+    "independent_handoff_sha256": "1280d636080f9ae532917b73be03a8b31d4361a7e0d10f3e8f09b5a6644a413e"
   },
   "measurement_method": "At measured_source, two independent runs from clean git archives of source_commit compiled every listed member with the pinned nargo, hashed the ACIR bytecode, ABI and artifact, measured `bb gates -s ultra_honk` and, for the v1 members, regenerated the noir-recursive verification key (bench/zk-compose/scripts/remeasure_result_evidence.py). The two runs agreed on every circuit size, ACIR, ABI, key and gate log hash; every v1 ACIR, ABI and key equalled its baseline record. The compiled artifact embeds its checkout path, so artifact_sha256 is kept as recorded. The two-run agreement was checked outside the repository and cannot be reproduced from it alone: job_sha256 and independent_handoff_sha256 identify the job manifest and the second run's output, which are retained outside the repository, and that output includes path-dependent artifact hashes, so a rerun will not reproduce its digest.",
   "limitations": "Non-canonical: measured on a shared work box, not a dedicated machine; future CI replays are still required. Static compile, circuit size and key identity only; no timing, soundness or external-audit claim. source_files, not source_commit, binds the Noir bytes.",
@@ -40,8 +40,9 @@
     "zk/compose/compose_core/src/holder.nr": "8a4df3d1d209a46d98a821f9736e141f7b57e039c84dbf9c66f52bac3de0b61f",
     "zk/compose/compose_core/src/issuer.nr": "526117da030c2be5b69d34aff7aa04d51081d7200cc35fb853d86ae961980e36",
     "zk/compose/compose_core/src/join.nr": "584777b6c74b0c1986dddb95ecf2c0a501993e9baf4f813ac9a04929a293d0b3",
-    "zk/compose/compose_core/src/lib.nr": "f4967ae017c5f38268d56d7b6a79611d06144c037dfb340c831d5c01eadfa301",
+    "zk/compose/compose_core/src/lib.nr": "d90c0dc67790e7a671ee09b5397a096ca5a0bb8022dcd9e7c90b469e62b25514",
     "zk/compose/compose_core/src/n3.nr": "7c1c394f03913fd9a11bec22fe17ce2afdd20fbd4c617b5363e39381de56eebd",
+    "zk/compose/compose_core/src/nullifier.nr": "e3ce83700886587fad478cdacb563090331a760ab1696f77342d104237afffdd",
     "zk/compose/compose_core/src/path.nr": "9c3d3bbf417e169e7b236eae9e40505200b832af4a59980577e3b8ab5f2e807d",
     "zk/compose/compose_core/src/result.nr": "540edf57f00568f8ab0c070f60570e2ba13f83fadf399140a939dd4e00be1cb6",
     "zk/compose/compose_core/src/result_date.nr": "f2bb399d21285b5148ce17554a4ad5051d48e15ed441a98c95d55537222e579b",
@@ -53,7 +54,7 @@
     "zk/compose/compose_core/src/revoke.nr": "46b78bfc9164a9b531b03a86f67508ded3f27989bcc0be9d29377d610cc12089",
     "zk/compose/compose_core/src/sameas.nr": "edbbd71380da84daa7c5e875312fa50c31881ade96fa1e2eba78df0f590fd56e",
     "zk/compose/compose_core/src/scan.nr": "98aa1352d6391b7a66093b5207ee2dfe20e2e63ecf399f5ca3cd5b57b3d84738",
-    "zk/compose/compose_core/src/tests.nr": "dbe57bdd7274f69f608eb48cd2e5070589d34fe9324bf820fa78df603e5dd464",
+    "zk/compose/compose_core/src/tests.nr": "10ad58a355bf48c6b58721fd7400cff056b8c899ee4392c3ccf138fb73658913",
     "zk/compose/compose_core/src/v2_dual_leaf_relations.nr": "34fa2a6b098fbcd3e7eeef130ca085421d7424ddb0d3814ae8423c5b27eed9f4",
     "zk/compose/derivation_k1_n16_m4/src/main.nr": "35c515e67c5edfddeedc10a807a0d3b451e1526d5cd2f18e557ce2d1b6926705",
     "zk/compose/derivation_k1_n16_m8/src/main.nr": "3553768127b8b8bd4a520f02fad78dd72434bcc62fcc573c2ceba16bdb2a651f",
@@ -78,6 +79,8 @@
     "zk/compose/hidden_issuer_d4/src/main.nr": "aaf7ff3ff2e5b20053e53c8f3902e32aa1233deb4613f559ab06cce3f36cd726",
     "zk/compose/holder_pok/src/main.nr": "292eed5de39f6db1b0493e7f09d05c86001bffa5f618f0f59b8f027b95eb65bf",
     "zk/compose/holder_set_d4/src/main.nr": "07387ec071019ca12d2e8555b87a1dd2cab05770976039fdc90e6d39d992fe65",
+    "zk/compose/holder_set_once_d10/src/main.nr": "95fe49707dcd3982bd60882693f9aec5679caa7f9802ad39d5af50e7fe6afbc2",
+    "zk/compose/holder_set_once_d4/src/main.nr": "f7089e8f9e876ce7dc9fe535f6fc1534ccb79ef68abc04c724b79aee33421948",
     "zk/compose/join_eq_na16_nb16/src/main.nr": "d94f09f44de264da96414979dccd00103e1002d953b58ffbf8b533782078e09b",
     "zk/compose/join_eq_na16_nb64/src/main.nr": "a8c74bd713a7bed51557a8e6133019de699bca5e8d2ba5730cc1ceb8206e2cea",
     "zk/compose/join_eq_na64_nb16/src/main.nr": "d442d69e52d991d177b78584a15739ee78e99ae6dccc76b45b60e99527248c30",
