@@ -37,10 +37,10 @@ import {
   prewarmProver,
   verifyCapturedManifest,
   PROVABLE_AGES,
-  AGE_THRESHOLD,
   type ProofResult,
   type VerifyResult,
 } from "@/lib/zk-prover";
+import { AGE_THRESHOLD, isFalseClaim } from "@/lib/age-claim";
 import {
   CREDENTIAL_TURTLE,
   ELIGIBILITY_QUERY,
@@ -139,8 +139,7 @@ export function ZkCarHire() {
       }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-      // The circuit is unsatisfiable for an under-age claim: witness solve fails.
-      if (/verdict mismatch|execution failed|unsatisfiable|assert/i.test(message)) {
+      if (isFalseClaim(message)) {
         setPhase({
           kind: "rejected",
           message:
@@ -257,7 +256,7 @@ export function ZkCarHire() {
   // age-gate proves", not a full-composition guarantee. The honesty panel says so.
   const liveVerified =
     mode === "prove"
-      ? phase.kind === "done" && phase.result.verified && phase.result.eligible
+      ? phase.kind === "done" && phase.result.verified
       : verifyPhase.kind === "done" && verifyPhase.result.verified;
 
   return (
@@ -801,7 +800,7 @@ function VerdictPanel({ phase, age }: { phase: Phase; age: number }) {
         <div
           className={cn(
             "rounded-lg p-4 text-center",
-            r.eligible
+            r.verified
               ? "bg-[color-mix(in_oklch,var(--success)_14%,transparent)] text-[var(--success)]"
               : "bg-muted text-muted-foreground",
           )}
@@ -811,7 +810,7 @@ function VerdictPanel({ phase, age }: { phase: Phase; age: number }) {
             Eligibility verdict
           </p>
           <p className="text-2xl font-semibold">
-            ELIGIBLE: {r.eligible ? "true" : "false"}
+            ELIGIBLE: {r.verified ? "true" : "false"}
           </p>
         </div>
 

@@ -52,7 +52,9 @@ executed separately for each focus. Blank nodes retain their identity through
 an internal term-valued extension function; ground triple terms use algebraic
 VALUES terms. Local VALUES and subqueries that hide a pre-bound variable are
 admitted under SHACL 1.2. MINUS, SERVICE, VALUES mentioning a potentially
-pre-bound variable, and AS rebinding one are rejected.
+pre-bound variable, and AS rebinding one are rejected. This holds for constraints,
+validators, targets, node expressions and `sh:SPARQLRule` queries. Validators read
+`$currentShape` and `$shapesGraph`, and a target query reads its shape as `$this`.
 
 The explicit `validate_strict_shacl10` entry point retains the SHACL 1.0
 Appendix A admission rules. Its suite therefore still checks the legacy
