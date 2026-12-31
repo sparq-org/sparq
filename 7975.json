@@ -5,19 +5,19 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
  "joined": "2026-12-29T23:58:40.990851+00:00",
- "hold_from": "2026-12-31T15:48:15.273690+00:00",
- "reruns": 1,
+ "hold_from": "2026-12-31T16:38:46.210786+00:00",
+ "reruns": 2,
  "built_with": "",
  "fixes_main": "",
- "note": "NOT MERGED #7975: could not verify the PR: Command '['gh', 'api', 'repos/sparq-org/sparq/pulls/7975/ccr/review_threads?per_page=100&page=1']' returned non-zero exit status 1. gh: Not Found (HTTP 404)",
+ "note": "main changed scripts/tests/test_wasm_bundle.py since the green run, so ci-fast and docs-quality were started again.",
  "side_check_ok": "",
  "requested": [
   52889441340,
-  1
+  2
  ],
  "requested_docs": [
   52889441344,
-  1
+  2
  ],
- "state": "stuck"
+ "state": "waiting"
 }
