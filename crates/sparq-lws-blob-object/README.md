@@ -57,6 +57,13 @@ No conditional-delete generation is advertised.
 The server adapter rejects `delete_if_unchanged` with a backend error; the
 reconciler calls `delete` for entries with no generation.
 
+`records()` gives small objects at `<prefix>/writer/<name>` that change only under a
+condition: `create` needs that there is none, and `replace` names the version it replaces.
+When an answer is lost, both read the object to find out what happened. No two writes of one
+name may have the same bytes. Call `check_conditions(<random id>)` once before relying on
+them. It returns `Error::Unconditional` for a store that ignores a condition, and for
+`file://`, which cannot replace under one. The server does not use records yet.
+
 ## 📚 Learn more
 
 The optional `sparq-lws-core/blob-object` adapter implements the server's

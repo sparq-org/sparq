@@ -13,6 +13,9 @@ use futures_util::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode};
 
+mod records;
+pub use records::{Record, Records, Version, Written};
+
 /// An opaque error: backend diagnostic strings can contain configuration and URLs.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
@@ -31,6 +34,9 @@ pub enum Error {
     /// An object-store operation failed.
     #[error("object-store operation failed")]
     Backend,
+    /// The object store cannot do a conditional write, or does not check the condition.
+    #[error("the object store does not support conditional writes")]
+    Unconditional,
 }
 
 fn opaque_error(error: object_store::Error) -> Error {
@@ -38,6 +44,9 @@ fn opaque_error(error: object_store::Error) -> Error {
         object_store::Error::NotFound { .. } => Error::NotFound,
         object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. } => {
             Error::AlreadyExists
+        }
+        object_store::Error::NotImplemented { .. } | object_store::Error::NotSupported { .. } => {
+            Error::Unconditional
         }
         _ => Error::Backend,
     }
@@ -273,7 +282,11 @@ impl ObjectBlobStore {
         let mut parts = meta.location.prefix_match(&self.prefix)?;
         let first = parts.next()?;
         let key = if first.as_ref() == "pool" {
-            format!("{}{}", sparq_lws_blob_key::POOL_MARK, parts.next()?.as_ref())
+            format!(
+                "{}{}",
+                sparq_lws_blob_key::POOL_MARK,
+                parts.next()?.as_ref()
+            )
         } else {
             first.as_ref().to_string()
         };
