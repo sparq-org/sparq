@@ -13,13 +13,24 @@ pub(super) enum Constructors {
     Literals,
 }
 
-/// Datatypes with a cast function: SPARQL 1.1 §17.5, and `xsd:date`.
-const CASTS: [&str; 8] = [
-    "string", "boolean", "dateTime", "date", "integer", "decimal", "float", "double",
+/// Datatypes with a cast function: SPARQL 1.1 §17.5, `xsd:date` and those of SEP-0002.
+const CASTS: [&str; 12] = [
+    "string",
+    "boolean",
+    "dateTime",
+    "date",
+    "integer",
+    "decimal",
+    "float",
+    "double",
+    "time",
+    "duration",
+    "dayTimeDuration",
+    "yearMonthDuration",
 ];
 
 /// Datatypes that are only written as literals.
-const LITERALS: [&str; 24] = [
+const LITERALS: [&str; 20] = [
     "int",
     "long",
     "short",
@@ -32,10 +43,6 @@ const LITERALS: [&str; 24] = [
     "negativeInteger",
     "nonNegativeInteger",
     "nonPositiveInteger",
-    "duration",
-    "dayTimeDuration",
-    "yearMonthDuration",
-    "time",
     "gYear",
     "gYearMonth",
     "gMonth",
@@ -47,7 +54,7 @@ const LITERALS: [&str; 24] = [
 ];
 
 /// XPath function, SPARQL function, and the numbers of arguments that both take.
-const FUNCTIONS: [(&str, &str, usize, usize); 23] = [
+const FUNCTIONS: [(&str, &str, usize, usize); 34] = [
     ("abs", "ABS", 1, 1),
     ("ceiling", "CEIL", 1, 1),
     ("floor", "FLOOR", 1, 1),
@@ -71,6 +78,17 @@ const FUNCTIONS: [(&str, &str, usize, usize); 23] = [
     ("minutes-from-dateTime", "MINUTES", 1, 1),
     ("seconds-from-dateTime", "SECONDS", 1, 1),
     ("timezone-from-dateTime", "TIMEZONE", 1, 1),
+    ("year-from-date", "YEAR", 1, 1),
+    ("month-from-date", "MONTH", 1, 1),
+    ("day-from-date", "DAY", 1, 1),
+    ("timezone-from-date", "TIMEZONE", 1, 1),
+    ("hours-from-time", "HOURS", 1, 1),
+    ("minutes-from-time", "MINUTES", 1, 1),
+    ("seconds-from-time", "SECONDS", 1, 1),
+    ("timezone-from-time", "TIMEZONE", 1, 1),
+    ("adjust-dateTime-to-timezone", "ADJUST", 2, 2),
+    ("adjust-date-to-timezone", "ADJUST", 2, 2),
+    ("adjust-time-to-timezone", "ADJUST", 2, 2),
 ];
 
 const AGGREGATES: [(&str, &str); 5] = [

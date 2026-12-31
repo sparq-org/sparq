@@ -1564,7 +1564,7 @@ pub const SUITES: &[Suite] = &[
         family: "sparq extension",
         runner: Runner::CrateTest { krate: "sparq-conformance", target: "xpath_suite" },
         ci_job: "conformance",
-        ratchet_floor: 6089,
+        ratchet_floor: 6543,
         floor_basis: "pass",
         note: "expressions of w3c/qt3tests that SPARQL can write, checked against the suite's \
                own assertions; `tests/xpath_suite/differences.txt` lists the tests that differ \

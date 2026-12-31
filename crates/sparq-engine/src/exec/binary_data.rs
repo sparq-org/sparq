@@ -17,7 +17,7 @@ impl<'a> Binary<'a> {
 
     pub(crate) fn of_lit(value: &'a str, datatype: &str) -> Option<Self> {
         if datatype == xsd::HEX_BINARY.as_str() {
-            let valid = value.len() % 2 == 0 && value.bytes().all(|b| b.is_ascii_hexdigit());
+            let valid = value.len().is_multiple_of(2) && value.bytes().all(|b| b.is_ascii_hexdigit());
             return valid.then_some(Self::Hex(value));
         }
         (datatype == xsd::BASE_64_BINARY.as_str() && is_base64(value)).then_some(Self::Base64(value))
