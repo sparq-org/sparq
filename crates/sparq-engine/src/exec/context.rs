@@ -399,7 +399,7 @@ fn path(
 /// compare in a part that uses no other, and the first rows of that part need not agree with it.
 /// Such captures lose their column, if they do outside of the LATERAL.
 #[inline(never)]
-fn restrict(graph: &Graph, local: &LocalVocab, mut b: Bindings) -> Bindings {
+pub(super) fn restrict(graph: &Graph, local: &LocalVocab, mut b: Bindings) -> Bindings {
     let checks: Vec<_> = b
         .vars
         .iter()
