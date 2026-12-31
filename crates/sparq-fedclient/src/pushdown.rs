@@ -72,6 +72,7 @@
 // bind-join block primitive. Phase 4 owns this module; Phase 5 owns operators.rs/stream.rs.
 // Flagged for Fable re-review when available.
 
+use crate::execute::Kept;
 use crate::planner::{is_varname, pattern_vars, render_pattern_clause, render_term, RenderError};
 use crate::source::{BindJoin, Capability, FilterClass, Interface, SubQuery};
 use spargebra::term::NamedNodePattern;
@@ -531,6 +532,12 @@ pub(crate) struct Scope {
     pub terms: BTreeSet<usize>,
     /// Gets the sources that send a triple term with a blank node.
     pub nested: Nested,
+    /// Gets the variables for which the solutions end with [`FedError::BlankNode`].
+    ///
+    /// [`FedError::BlankNode`]: crate::FedError::BlankNode
+    pub joined: Arc<Mutex<BTreeSet<String>>>,
+    /// The answers that are at hand, if they can be used again.
+    pub kept: Option<Arc<Kept>>,
 }
 
 /// Sources by their index.

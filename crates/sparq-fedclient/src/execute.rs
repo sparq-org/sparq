@@ -13,17 +13,17 @@ use crate::planner::pattern_vars;
 use crate::pushdown::{bind_block_size, render_values_block, Nested};
 use crate::select::{Request, Select};
 use crate::{
-    parse_srj, Capability, FedError, FederatedSource, Interface, InterpError, Relation,
+    group_vars, parse_srj, Capability, FedError, FederatedSource, Interface, InterpError, Relation,
     ScatterPool, Solution, SolutionSink, SolutionStream, SourceResolver, StreamOptions,
     StreamingJoin, SubQuery,
 };
 use oxrdf::Term as RdfTerm;
-use spargebra::algebra::Expression;
+use spargebra::algebra::{Expression, Function};
 use sparq_fedplan::{
     plan_bgp, JoinAlgo, JoinNode, PatternSources, PlanOptions, SourceDescriptor, Term,
     TriplePattern,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -101,8 +101,23 @@ impl Select {
             });
         }
 
+        // The variables that can't be blank nodes: a filter says so, or they are predicates.
+        let predicate = |t: &TriplePattern| match &t.predicate {
+            Term::Var(v) => Some(v.0.clone()),
+            _ => None,
+        };
+        let mut nameless: Vec<String> = self.expressions.iter().filter_map(name_test).collect();
+        nameless.extend(self.bgp.patterns.iter().filter_map(predicate));
+        let plain = self.without_name_tests(own, selection, caps)?;
         let mut leaves: Vec<Leaf> = Vec::new();
-        for request in requests {
+        for (i, request) in requests.into_iter().enumerate() {
+            // Its answer must have the variables of the filters, because they are applied here.
+            let vars = self.scope.and(group_vars(&request.group, &self.bgp));
+            let tested = nameless.iter().filter(|v| vars.contains(v));
+            let mut shown = request.pushed.sub.project.iter().chain(tested);
+            let plain = plain.get(i).map(|r| &r.pushed.sub);
+            let plain = plain.filter(|sub| shown.all(|v| sub.project.contains(v)));
+            let plain = plain.map(|sub| sub.sparql.clone());
             let patterns = request.group.patterns;
             let cap = &caps[request.group.source];
             let first = &self.bgp.patterns[patterns[0]];
@@ -117,6 +132,10 @@ impl Select {
                 named: false,
                 terms: self.scope.terms.contains(&index),
                 nested: Arc::clone(&self.scope.nested),
+                nameless: nameless.clone(),
+                met: Arc::clone(&self.scope.joined),
+                kept: self.scope.kept.clone(),
+                plain,
                 source: Arc::clone(&sources[index]),
                 joined: asked_too
                     .flat_map(|i| self.scope.and(pattern_vars(&self.bgp.patterns[i])))
@@ -140,6 +159,7 @@ impl Select {
                         vars,
                         rows: rows.fold(f64::INFINITY, f64::min),
                         algo: None,
+                        apart: false,
                         patterns,
                         arms: vec![arm],
                     })
@@ -162,22 +182,100 @@ impl Select {
         }
         Ok(join_leaves(seed, leaves, opts))
     }
+
+    /// The same requests without the filters that leave out blank nodes. There are none if that
+    /// makes no difference, or if no answer is kept.
+    fn without_name_tests(
+        &self,
+        own: Option<usize>,
+        selection: &[PatternSources],
+        caps: &[Capability],
+    ) -> Result<Vec<Request>, String> {
+        let tests: Vec<bool> =
+            self.expressions.iter().map(|e| name_test(e).is_some()).collect();
+        // With a LIMIT, the answers would have other solutions.
+        let none = self.scope.kept.is_none() || self.limit.is_some();
+        if none || own.is_none() && !tests.contains(&true) {
+            return Ok(Vec::new());
+        }
+        let mut plain = self.clone();
+        let mut test = tests.iter();
+        plain.filters.retain(|_| test.next() == Some(&false));
+        let mut test = tests.iter();
+        plain.expressions.retain(|_| test.next() == Some(&false));
+        plain.requests_beside(None, selection, caps)
+    }
+}
+
+/// The variable of a filter `!isBLANK(?v)`.
+fn name_test(e: &Expression) -> Option<String> {
+    let Expression::Not(e) = e else {
+        return None;
+    };
+    match &**e {
+        Expression::FunctionCall(Function::IsBlank, of) => match &of[..] {
+            [Expression::Variable(v)] => Some(v.as_str().to_owned()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The first answers of the sources in one query, up to a size. If it turns out that blank nodes
+/// have to be compared, parts of the query are evaluated again.
+#[derive(Debug, Default)]
+pub(crate) struct Kept(Mutex<Answered>);
+
+#[derive(Debug, Default)]
+struct Answered {
+    terms: usize,
+    answers: HashMap<(usize, String), Relation>,
+}
+
+/// The text without the dot after the last pattern, which not every request has.
+fn same(text: &str) -> String {
+    if text.contains(['"', '\'']) {
+        // This could be in a literal.
+        return text.to_owned();
+    }
+    text.replace(" . }", " }")
+}
+
+/// The number of terms to keep.
+const KEPT: usize = 1 << 16;
+
+impl Kept {
+    fn get(&self, source: usize, text: &str) -> Option<Relation> {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.answers.get(&(source, same(text))).cloned()
+    }
+
+    fn put(&self, source: usize, text: &str, answer: &Relation) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let terms = kept.terms + answer.rows.len() * answer.vars.len().max(1);
+        if terms <= KEPT {
+            kept.terms = terms;
+            kept.answers.insert((source, same(text)), answer.clone());
+        }
+    }
 }
 
 /// Ask each of these sources, given with its index, for the solutions of `sub`, joined with
 /// `seed` as in [`Select::stream_from`]. A solution that several sources give counts once. A
 /// `VALUES` block with keys goes into each `place` of the query. The blank nodes of the source
-/// `own` keep their names, and `nested` is as in [`Scope`].
+/// `own` keep their names, and `scope` says where to put what turns up. With `apart`, two sources
+/// never have the same solution.
 #[cfg(feature = "federate")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ask_each(
     seed: Option<Relation>,
     sources: &[(usize, &Source, &Capability)],
     own: Option<usize>,
-    nested: &Nested,
+    scope: &crate::pushdown::Scope,
     sub: SubQuery,
     place: String,
     rows: f64,
+    apart: bool,
     opts: &StreamOptions,
 ) -> Answers {
     let arm = |&(index, source, cap): &(usize, &Source, &Capability)| Arm {
@@ -185,7 +283,11 @@ pub(crate) fn ask_each(
         own: own == Some(index),
         named: false,
         terms: false,
-        nested: Arc::clone(nested),
+        nested: Arc::clone(&scope.nested),
+        nameless: Vec::new(),
+        met: Arc::clone(&scope.joined),
+        kept: scope.kept.clone(),
+        plain: None,
         source: Arc::clone(source),
         joined: Vec::new(),
         block: bind_block_size(cap),
@@ -196,6 +298,7 @@ pub(crate) fn ask_each(
         vars: sub.project.clone(),
         rows,
         algo: None,
+        apart,
         arms: sources.iter().map(arm).collect(),
     };
     join_leaves(seed, vec![leaf], opts)
@@ -271,6 +374,8 @@ struct Leaf {
     rows: f64,
     /// How the plan joins the leaf to those before it.
     algo: Option<JoinAlgo>,
+    /// Whether two arms never have the same solution.
+    apart: bool,
     arms: Vec<Arm>,
 }
 
@@ -283,6 +388,14 @@ struct Arm {
     /// Whether to leave out triples with triple terms then, too.
     terms: bool,
     nested: Nested,
+    /// The variables that are never blank nodes in a solution. Rows with one are left out.
+    nameless: Vec<String>,
+    /// Gets the variables in `joined` with a blank node.
+    met: Arc<Mutex<BTreeSet<String>>>,
+    kept: Option<Arc<Kept>>,
+    /// The request without the filters that leave out blank nodes. If this answer is at hand, it
+    /// will do, because the rows with blank nodes are left out here, too.
+    plain: Option<String>,
     source: Source,
     /// The variables of the patterns that this source gets in other requests.
     joined: Vec<String>,
@@ -300,29 +413,30 @@ enum Ask {
 
 impl Arm {
     fn fetch(&self, values: &str, vars: &[String]) -> Result<Relation, FedError> {
-        let source = Arc::clone(&self.source);
-        let mut answer = self.source.request(match &self.ask {
-            Ask::Fragment(tp) => {
-                let tp = tp.clone();
-                Box::new(move || fetch_leaf_relation(source.as_ref(), &tp).map_err(failure))
+        // Only variables come before the first brace.
+        let with_values = |text: &str| match values {
+            "" => text.to_owned(),
+            values => text.replacen('{', &format!("{{ {values}"), 1),
+        };
+        let text = match &self.ask {
+            Ask::Fragment(tp) => format!("{tp:?}"),
+            Ask::Sparql(sub, None) => with_values(&sub.sparql),
+            Ask::Sparql(sub, Some(place)) if place.is_empty() => sub.sparql.clone(),
+            Ask::Sparql(sub, Some(place)) => sub.sparql.replace(place, values),
+        };
+        let store = self.kept.as_ref().filter(|_| !self.own);
+        let kept = |text: &str| store?.get(self.index, text);
+        let at_hand = self.plain.as_deref().and_then(|plain| kept(&with_values(plain)));
+        let mut answer = match at_hand.or_else(|| kept(&text)) {
+            Some(answer) => answer,
+            None => {
+                let answer = self.ask(&text)?;
+                if let Some(store) = store {
+                    store.put(self.index, &text, &answer);
+                }
+                answer
             }
-            Ask::Sparql(sub, place) => {
-                let sparql = match place.as_deref() {
-                    // Only variables come before the first brace.
-                    None if !values.is_empty() => {
-                        sub.sparql.replacen('{', &format!("{{ {values}"), 1)
-                    }
-                    None | Some("") => sub.sparql.clone(),
-                    Some(place) => sub.sparql.replace(place, values),
-                };
-                let project = sub.project.clone();
-                let sub = SubQuery { sparql, project };
-                Box::new(move || {
-                    let body = source.execute(&sub)?;
-                    parse_srj(&body).map_err(|e| failure(InterpError::BadSrj(e)))
-                })
-            }
-        })?;
+        };
         if self.named {
             let blank = |term: &RdfTerm| match term {
                 RdfTerm::BlankNode(_) => true,
@@ -332,10 +446,23 @@ impl Arm {
             answer.rows.retain(|row| !row.iter().flatten().any(blank));
         }
         if !self.own {
+            let nameless = |v: &String| self.nameless.contains(v);
+            let columns: Vec<usize> =
+                (0..answer.vars.len()).filter(|&i| nameless(&answer.vars[i])).collect();
+            let blank = |row: &Vec<Option<RdfTerm>>, i: usize| {
+                matches!(row[i], Some(RdfTerm::BlankNode(_)))
+            };
+            answer.rows.retain(|row| !columns.iter().any(|&i| blank(row, i)));
             let mut terms = answer.rows.iter().flatten().flatten();
             if terms.any(|term| matches!(term, RdfTerm::Triple(_)) && has_blank(term)) {
                 let mut nested = self.nested.lock().unwrap_or_else(PoisonError::into_inner);
                 nested.insert(self.index);
+            }
+            for (i, var) in answer.vars.iter().enumerate() {
+                if self.joined.contains(var) && answer.rows.iter().any(|row| blank(row, i)) {
+                    let mut met = self.met.lock().unwrap_or_else(PoisonError::into_inner);
+                    met.insert(var.clone());
+                }
             }
             separate_blanks(&mut answer, self.index, &self.joined)?;
         }
@@ -344,6 +471,25 @@ impl Arm {
         Ok(Relation {
             vars: vars.to_vec(),
             rows,
+        })
+    }
+
+    /// Send a request with this text.
+    fn ask(&self, text: &str) -> Result<Relation, FedError> {
+        let source = Arc::clone(&self.source);
+        self.source.request(match &self.ask {
+            Ask::Fragment(tp) => {
+                let tp = tp.clone();
+                Box::new(move || fetch_leaf_relation(source.as_ref(), &tp).map_err(failure))
+            }
+            Ask::Sparql(sub, _) => {
+                let (sparql, project) = (text.to_owned(), sub.project.clone());
+                let sub = SubQuery { sparql, project };
+                Box::new(move || {
+                    let body = source.execute(&sub)?;
+                    parse_srj(&body).map_err(|e| failure(InterpError::BadSrj(e)))
+                })
+            }
         })
     }
 }
@@ -377,7 +523,7 @@ impl Merged {
 /// Ask every source of the leaf for all its solutions, one job for each source.
 fn scan(leaf: Leaf, pool: &ScatterPool, opts: &StreamOptions) -> SolutionStream {
     let (sink, stream) = SolutionStream::bounded(opts.channel_cap);
-    let merged = Arc::new(Merged::new(leaf.arms.len()));
+    let merged = Arc::new(Merged::new(if leaf.apart { 1 } else { leaf.arms.len() }));
     for arm in leaf.arms {
         let (sink, vars, merged) = (sink.clone(), leaf.vars.clone(), Arc::clone(&merged));
         pool.submit(move || {
@@ -419,7 +565,7 @@ fn bind_join(
 ) -> SolutionStream {
     let (sink, out) = SolutionStream::bounded(opts.channel_cap);
     let workers = opts.workers;
-    let all = leaf.arms.len();
+    let all = if leaf.apart { 1 } else { leaf.arms.len() };
     let own = leaf.arms.iter().position(|a| a.own);
     let own = own.map(|i| leaf.arms.remove(i));
     let leaf = Arc::new(leaf);

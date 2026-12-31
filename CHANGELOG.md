@@ -76,6 +76,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-fedclient:** `Federation::query` answers patterns with triple terms. A source
   whose service description names only versions of SPARQL without them isn't asked
   (`Capability::triple_terms`, #8075).
+- **sparq-fedclient:** where `Federation::query` joins on blank nodes, such as the address of
+  a person, each source now joins its own part. Before, each source sent all matching triples
+  with blank nodes. Endpoints that evaluate no FILTER can take part in such joins (#8075).
 - **sparq-reason (N3):** a rule premise's own `@forAll` is supported in more places. Its
   atoms can be proved by separately quantified statements, its predicate can be a
   variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude

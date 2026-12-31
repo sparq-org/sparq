@@ -30,10 +30,16 @@
 //!
 //! The data is merged as RDF defines it: a triple that several sources have counts once, and
 //! two sources never share a blank node. A blank node has a name only inside one answer of a
-//! source, so it can appear under several names in the solutions of a SELECT. If the query has
-//! to compare blank nodes of two answers, or puts them into one graph, it starts again: each
-//! source first gives all its triples with blank nodes that match a pattern of the query, in one
-//! answer. These form one more source in this process.
+//! source, so it can appear under several names in the solutions of a SELECT. Only one source has
+//! a given blank node, so it also has every triple with this node. For solutions that join on a
+//! blank node, each source therefore gets everything around that node as one request. The other
+//! solutions join on names, which mean the same at all sources.
+//!
+//! That doesn't work for a property path, a UNION, a DISTINCT over several answers, or a
+//! CONSTRUCT that puts such nodes into one graph. If one of these has to compare blank nodes of
+//! two answers, the query starts again: each source first gives all its triples with blank nodes
+//! that match a pattern of the query, in one answer. These form one more source in this process.
+//! Small answers from the first attempt are used again.
 //!
 //! A pattern with a triple term (`<<( ?s ?p ?o )>>`, `<< ?s ?p ?o >>` or `{| ?p ?o |}`) goes to
 //! each source that can have one, as a request of its own. A source whose service description
@@ -46,6 +52,7 @@
 //! address. A query can't send requests anywhere else.
 
 mod algebra;
+mod apart;
 mod blanks;
 mod graphs;
 mod partial;
@@ -55,9 +62,9 @@ mod rewrite;
 pub use partial::{Outcome, PartialAnswer};
 
 use crate::discovery::{discover, Fetcher};
-use crate::execute::{ask_each, Answers, Source};
+use crate::execute::{ask_each, Answers, Kept, Source};
 use crate::operators::has_blank;
-use crate::pushdown::Nested;
+use crate::pushdown::{Nested, Scope};
 use crate::select::Select;
 use crate::{
     select_sources_with_pattern_probes, BindJoin, Capability, FedError, FederatedSource,
@@ -69,10 +76,11 @@ use algebra::{
     portable, predicates, scope, set_time, split_terms, spread_graphs, walk, with_inner,
     with_parts, Vars,
 };
+use apart::modifiers;
 use blanks::{Blanks, Conflict, Origins};
 use graphs::{lift, needs, quads, uses, Place};
 use oxrdf::{BlankNode, Literal, NamedNode, Term, Triple, Variable};
-use rewrite::{filter_inside, limited, mentions, sink_right, Want};
+use rewrite::{conjuncts, filter, filter_inside, limited, mentions, movable, sink_right, Want};
 use spargebra::algebra::{Expression as E, Function, GraphPattern as G, QueryDataset};
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 use spargebra::{Query, SparqlParser};
@@ -128,8 +136,8 @@ pub enum QueryError {
     /// The query uses this part of SPARQL, which works over a single source only or not at all.
     Unsupported(String),
     /// The query compares blank nodes of two answers of one source, whose names mean nothing
-    /// outside an answer. This happens with fragment servers and with endpoints that evaluate no
-    /// FILTER.
+    /// outside an answer. This happens with fragment servers. It also happens with endpoints that
+    /// evaluate no FILTER, if they can't join the patterns themselves.
     BlankNode,
     /// A source failed.
     Source(FedError),
@@ -235,6 +243,7 @@ impl<'a> Federation<'a> {
                 facts: HashSet::new(),
                 named: HashSet::new(),
                 looked_up: HashMap::new(),
+                divided: 0,
             };
             run.answer()
         };
@@ -275,6 +284,7 @@ struct Sources {
     terms: BTreeSet<usize>,
     /// The second kind of these, as they are found.
     nested: Nested,
+    kept: Arc<Kept>,
     /// The graphs in the FROM clauses of the query.
     dataset: Option<QueryDataset>,
     own: Option<Own>,
@@ -377,6 +387,7 @@ impl Sources {
             fallback: session.config().fallback_cardinality,
             terms: BTreeSet::new(),
             nested: Nested::default(),
+            kept: Arc::default(),
             dataset,
             own: None,
         };
@@ -404,6 +415,15 @@ impl Sources {
         let known = known.flat_map(|p| &p.candidates).map(|c| c.source);
         sources.terms = known.filter(|i| sources.capabilities[*i].triple_terms).collect();
         sources
+    }
+
+    /// Where the answers go, and what turns up in them.
+    fn scope(&self) -> Scope {
+        Scope {
+            nested: Arc::clone(&self.nested),
+            kept: Some(Arc::clone(&self.kept)),
+            ..Scope::default()
+        }
     }
 
     /// The members that can have triples in this graph. A fragment server has no named graphs.
@@ -553,7 +573,7 @@ impl Sources {
                 let place = String::new();
                 let source = [(*source, from, can)];
                 let (rows, sub) = (f64::INFINITY, sub.clone());
-                ask_each(None, &source, None, &self.nested, sub, place, rows, options)
+                ask_each(None, &source, None, &self.scope(), sub, place, rows, false, options)
             };
             let answers: Vec<Answers> = some.iter().map(ask).collect();
             for answer in answers {
@@ -857,6 +877,8 @@ struct Run<'a> {
     named: HashSet<Term>,
     /// Where the blank nodes of those patterns come from.
     looked_up: HashMap<G, Origins>,
+    /// How many times the part that is evaluated at the moment is divided by its blank nodes.
+    divided: usize,
 }
 
 impl Run<'_> {
@@ -1004,14 +1026,24 @@ impl Run<'_> {
         select.scope.graph = graph.or_else(|| self.place());
         select.scope.from = self.sources.from();
         select.scope.terms = self.sources.terms.clone();
-        select.scope.nested = Arc::clone(&self.sources.nested);
+        let Scope { nested, kept, .. } = self.sources.scope();
+        (select.scope.nested, select.scope.kept) = (nested, kept);
         let keys = keys.filter(|_| !limited);
-        self.stream(&part, &select, keys).map(Some)
+        match self.stream(&part, &select, keys) {
+            Err(QueryError::BlankNode) => {
+                let met = select.scope.joined.lock().unwrap_or_else(PoisonError::into_inner);
+                let vars: Vec<_> = met.iter().map(Variable::new_unchecked).collect();
+                drop(met);
+                let solutions = self.apart(&part, &vars, keys)?;
+                solutions.ok_or(QueryError::BlankNode).map(Some)
+            }
+            solutions => solutions.map(Some),
+        }
     }
 
     /// The source that has every triple for `g` and can evaluate all of it.
     fn single_source(&self, g: &G) -> Option<usize> {
-        if !portable(g) || !anchored(g, &Vars::new()) {
+        if !anchored(g, &Vars::new()) {
             return None;
         }
         if self.graph.is_some() && needs(g).is_none() {
@@ -1021,6 +1053,15 @@ impl Run<'_> {
         quads(g, &self.place(), &mut |place, t| {
             sources.extend(self.sources.at(place, t).iter().map(|c| c.source));
         });
+        let mut sources = sources.into_iter();
+        let (Some(source), None) = (sources.next(), sources.next()) else {
+            return None;
+        };
+        self.able(source, g).then_some(source)
+    }
+
+    /// Whether the source evaluates everything that is in `g`.
+    fn able(&self, source: usize, g: &G) -> bool {
         let (mut path, mut aggregate, mut order, mut filter) = (false, false, false, false);
         let mut values = false;
         walk(g, &mut |g| {
@@ -1030,18 +1071,15 @@ impl Run<'_> {
             filter |= !expressions(g).is_empty();
             values |= matches!(g, G::Values { .. });
         });
-        let mut sources = sources.into_iter();
-        let (Some(source), None) = (sources.next(), sources.next()) else {
-            return None;
-        };
         let can = &self.sources.capabilities[source];
-        let able = !matches!(can.interface, Interface::BrTpf | Interface::Tpf)
+        !matches!(can.interface, Interface::BrTpf | Interface::Tpf)
             && (can.property_paths || !path)
             && (can.aggregates || !aggregate)
             && (can.order_limit || !order)
             && (can.pushable_filters == FilterClass::Full || !filter)
-            && (can.bind_join == BindJoin::Values || !values);
-        (able && unescaped(&g.to_string())).then_some(source)
+            && (can.bind_join == BindJoin::Values || !values)
+            && portable(g)
+            && unescaped(&g.to_string())
     }
 
     /// The solutions of a SERVICE. Only a member of the federation is asked, so a query can't
@@ -1065,7 +1103,7 @@ impl Run<'_> {
         let keys = keys.filter(|_| anchored(g, &Vars::new()));
         let keys = keys.and_then(|k| k.on(&certain(g, false))?.named());
         let part = want.of(g);
-        self.send(&[source], &part, None, None, f64::INFINITY, keys.as_ref())
+        self.send(&[source], &part, None, None, f64::INFINITY, keys.as_ref(), false)
     }
 
     /// Ask each of `sources` for the solutions of `g`, of which there are about `size`. A
@@ -1080,10 +1118,23 @@ impl Run<'_> {
         // The source in this process has nothing but the triples of these graphs.
         let own = sources.iter().any(|i| *i == self.sources.members());
         let dataset = self.sources.dataset.clone().filter(|_| !own);
-        self.send(sources, g, self.place(), dataset, size, keys)
+        self.send(sources, g, self.place(), dataset, size, keys, false)
+    }
+
+    /// The same if no two sources can give the same solution, because each has a blank node.
+    fn ask_apart(
+        &mut self,
+        sources: &[usize],
+        g: &G,
+        size: f64,
+        keys: Option<&Keys>,
+    ) -> Result<Relation, QueryError> {
+        let dataset = self.sources.dataset.clone();
+        self.send(sources, g, self.place(), dataset, size, keys, true)
     }
 
     /// The same in this graph of this dataset.
+    #[allow(clippy::too_many_arguments)]
     fn send(
         &mut self,
         sources: &[usize],
@@ -1092,6 +1143,7 @@ impl Run<'_> {
         dataset: Option<QueryDataset>,
         size: f64,
         keys: Option<&Keys>,
+        apart: bool,
     ) -> Result<Relation, QueryError> {
         let vars = scope(g);
         let mut pattern = g.clone();
@@ -1138,10 +1190,11 @@ impl Run<'_> {
             keys.map(|k| k.rows.clone()),
             &sources.collect::<Vec<_>>(),
             all.own.as_ref().map(|_| all.members()),
-            &all.nested,
+            &all.scope(),
             sub,
             block,
             size,
+            apart,
             self.options,
         );
         collect(answers)
@@ -1229,17 +1282,7 @@ impl Run<'_> {
             self.options,
         );
         let mut answers = answers.map_err(QueryError::Unsupported)?;
-        let mut modifiers = Vec::new();
-        let mut group = g;
-        while let G::Slice { inner, .. }
-        | G::Project { inner, .. }
-        | G::OrderBy { inner, .. }
-        | G::Distinct { inner }
-        | G::Reduced { inner } = group
-        {
-            modifiers.push(group);
-            group = inner;
-        }
+        let (modifiers, group) = modifiers(g);
         let ordered = modifiers.iter().any(|g| matches!(g, G::OrderBy { .. }));
         let solutions = match select.limit {
             Some(n) if !ordered && residual.is_none() => first(&mut answers, n as usize, select)?,
@@ -1276,6 +1319,11 @@ impl Run<'_> {
             if let Some(g) = filter_inside(expr, parts.as_ref().unwrap_or(inner)) {
                 return self.replace(want, &g, keys);
             }
+            if let G::Filter { expr: next, inner } = &**inner {
+                let mut both = conjuncts(expr);
+                both.extend(conjuncts(next));
+                return self.replace_inside(want, &filter((**inner).clone(), both), keys);
+            }
         }
         if let Some(solutions) = self.term_pattern(want, g, keys)? {
             return Ok(self.table(solutions));
@@ -1301,10 +1349,15 @@ impl Run<'_> {
                 right,
                 expression,
             } => {
+                let whole = want;
                 let mut want = want.and(expression.iter().flat_map(mentions));
                 want.set &= expression.iter().all(algebra::repeatable);
                 let solutions = self.solve_for(&want.and(scope(right)), left, keys)?;
                 if solutions.rows.is_empty() {
+                    return Ok(self.table(solutions));
+                }
+                let met = self.joined_blanks(&solutions, right);
+                if let Some(solutions) = self.apart(&whole.of(g), &met, keys)? {
                     return Ok(self.table(solutions));
                 }
                 let found = Keys::of(self.sources, &solutions, certain(left, true));
@@ -1324,6 +1377,10 @@ impl Run<'_> {
                 let vars = scope(right);
                 let shared = solutions.vars.iter().any(|v| vars.iter().any(|w| w.as_str() == v));
                 if solutions.rows.is_empty() || !shared {
+                    return Ok(self.table(solutions));
+                }
+                let met = self.joined_blanks(&solutions, right);
+                if let Some(solutions) = self.apart(&want.of(g), &met, keys)? {
                     return Ok(self.table(solutions));
                 }
                 let found = Keys::of(self.sources, &solutions, certain(left, true));
@@ -1352,12 +1409,26 @@ impl Run<'_> {
             | G::Distinct { inner }
             | G::Reduced { inner }
             | G::Group { inner, .. } => {
+                let whole = want;
                 let want = want.inside(g);
                 let lookups: Vec<&G> = expressions(g).into_iter().flat_map(exists).collect();
                 let inner = if lookups.is_empty() {
                     self.replace(&want, inner, keys)?
                 } else {
-                    let solutions = self.solve_for(&want, inner, keys)?;
+                    // The other conditions leave fewer solutions to look up.
+                    let mut first = (**inner).clone();
+                    if let G::Filter { expr, .. } = g {
+                        let tests = conjuncts(expr).into_iter().filter(movable);
+                        first = filter(first, tests.collect());
+                    }
+                    let solutions = self.solve_for(&want, &first, keys)?;
+                    if matches!(g, G::Filter { .. }) {
+                        let met = lookups.iter().flat_map(|g| self.joined_blanks(&solutions, g));
+                        let met: Vec<Variable> = met.collect();
+                        if let Some(solutions) = self.apart(&whole.of(g), &met, keys)? {
+                            return Ok(self.table(solutions));
+                        }
+                    }
                     let found = Keys::of(self.sources, &solutions, certain(inner, true));
                     for inner in lookups {
                         if !solutions.rows.is_empty() {
@@ -1401,6 +1472,7 @@ impl Run<'_> {
     /// Join the parts one after the other, the smallest first. Each asks only for what agrees
     /// with the solutions so far.
     fn join(&mut self, want: &Want, g: &G, keys: Option<&Keys>) -> Result<Relation, QueryError> {
+        let (whole, given) = (want, keys);
         let mut parts = self.parts(g);
         // A variable without a value must not get one from the keys.
         let keys = keys.and_then(|k| k.on(&certain(g, false)));
@@ -1422,6 +1494,13 @@ impl Run<'_> {
                 .enumerate()
                 .min_by(|(_, a), (_, b)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
                 .map_or(0, |(i, _)| i);
+            if let Some(solutions) = &solutions {
+                let met = parts.iter().flat_map(|part| self.joined_blanks(solutions, part));
+                let met: Vec<Variable> = met.collect();
+                if let Some(solutions) = self.apart(&whole.of(g), &met, given)? {
+                    return Ok(solutions);
+                }
+            }
             let part = parts.remove(first);
             let found = solutions.as_ref().and_then(|s| Keys::of(self.sources, s, nodes.clone()));
             let mut want = want.and(parts.iter().flat_map(scope));

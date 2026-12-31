@@ -17,6 +17,7 @@ use sparq_fedplan::{
 use std::collections::HashMap;
 
 /// A SELECT with one BGP. FILTER indices in requests refer to `filters` in this order.
+#[derive(Clone)]
 pub struct Select {
     /// The user's projected variables, without the leading question marks.
     pub projection: Vec<String>,

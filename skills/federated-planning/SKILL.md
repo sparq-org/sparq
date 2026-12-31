@@ -187,11 +187,14 @@ over your own `Transport`.
 - **Merge as in RDF:** a triple that several sources have counts once. Two sources never
   share a blank node.
 - **Blank nodes:** a source names its blank nodes anew in each answer. One node can therefore
-  appear under several names in the result. If a query compares blank nodes of two answers,
-  such as `?p :address ?a . ?a :city ?c` over several sources, it starts again and first reads
-  all matching triples with blank nodes from each source in one answer. Fragment servers and
-  endpoints without FILTER can't do that. The query then ends with `QueryError::BlankNode`,
-  never with a wrong answer.
+  appear under several names in the result. A join such as `?p :address ?a . ?a :city ?c` over
+  several sources works: where `?a` is a blank node, each source joins its own part. The same
+  goes for OPTIONAL, MINUS and EXISTS if each of their patterns has the blank node.
+- **Blank nodes in other parts:** if a path, a UNION or a DISTINCT has to compare blank nodes of
+  two answers, the query starts again and first reads all matching triples with blank nodes
+  from each source in one answer. Endpoints without FILTER can't do that. With them, and where
+  a fragment server would have to join, the query ends with `QueryError::BlankNode`, never with
+  a wrong answer.
 - **Failures:** if a source fails, so does the query. `query_partial` goes on without it.
 
 ### Go on without the sources that fail

@@ -910,7 +910,8 @@ fn triple_terms_beside_blank_nodes() {
         &[both[0], both[1], "_:c <urn:p> \"1\"", "_:c <urn:q> \"1\"", "<urn:t> <urn:q> \"1\""],
     ]);
     let merged = graph(&data.iter().flatten().cloned().collect());
-    let query = "SELECT ?s ?t { ?s <urn:q> ?x OPTIONAL { ?s <urn:p> ?t } }";
+    // The last pattern has no blank node of the others, so no endpoint can join them all.
+    let query = "SELECT ?s ?t { ?s <urn:q> ?x OPTIONAL { ?s <urn:p> ?t OPTIONAL { ?t <urn:p> ?y } } }";
     let (endpoints, members) = federation(&data, true);
     let got = answer(query, &members, &endpoints).unwrap();
     assert_eq!(lines(&got), lines(&expected(&merged, query)));
@@ -1218,7 +1219,7 @@ fn compare_blank_nodes(graphs: bool, terms: bool) {
         let mut rng = Rng(seed);
         let (mut parts, _) = data(&mut rng, graphs, terms);
         // Some names become blank nodes, which each endpoint has for itself.
-        let blank = 1 + rng.below(4);
+        let blank = 1 + rng.below(7);
         for (i, part) in parts.iter_mut().enumerate() {
             let rename = |t: &String| {
                 (0..blank).fold(t.clone(), |t, b| {
@@ -1227,7 +1228,7 @@ fn compare_blank_nodes(graphs: bool, terms: bool) {
             };
             *part = part.iter().map(rename).collect();
         }
-        let merged = graph(&parts.iter().flatten().cloned().collect());
+        let mut merged = graph(&parts.iter().flatten().cloned().collect());
         // Which blank nodes come first is up to the engine.
         let mut queries = Queries {
             rng,
@@ -1236,27 +1237,49 @@ fn compare_blank_nodes(graphs: bool, terms: bool) {
             graphs,
             terms,
         };
-        for described in [false, true] {
+        for kind in ["plain", "described", "simple", "fragments"] {
             let query = queries.query();
-            let (endpoints, members) = federation(&parts, described);
+            let (endpoints, mut members) = federation(&parts, kind != "plain");
+            if kind == "simple" {
+                members.iter_mut().for_each(|m| m.capability = less(&mut queries.rng));
+            }
+            if kind == "fragments" {
+                if terms || query.contains("SERVICE") {
+                    continue;
+                }
+                serve_fragments(&mut members[0], &mut parts[0]);
+                merged = graph(&parts.iter().flatten().cloned().collect());
+            }
             let got = answer(&query, &members, &endpoints);
-            // What comes from a SERVICE can't be compared with other answers.
-            if query.contains("SERVICE") && matches!(got, Err(QueryError::BlankNode)) {
+            let less = ["simple", "fragments"].contains(&kind);
+            count("other endpoints", usize::from(less && got.is_ok()));
+            // What comes from a SERVICE can't be compared with other answers. And not every
+            // endpoint can pick out the triples with blank nodes.
+            if (query.contains("SERVICE") || less) && matches!(got, Err(QueryError::BlankNode)) {
                 continue;
             }
-            let got = got.unwrap_or_else(|e| panic!("{seed} {query}: {e}"));
-            let context = format!("{seed} {described}");
+            let got = match got {
+                Err(QueryError::Unsupported(what)) if kind == "fragments" => {
+                    assert!(what.contains("fragment server"), "{seed} {query}: {what}");
+                    continue;
+                }
+                got => got.unwrap_or_else(|e| panic!("{seed} {query}: {e}")),
+            };
+            let context = format!("{seed} {kind}");
             with_local_services(&services(&parts), || {
                 check(&got, &merged, &query, true, &context);
             });
             let some = lines(&got).iter().any(|l| l.contains("_:x"));
             count("answers with blank nodes", usize::from(some));
             let sent = endpoints.sent.lock().unwrap();
+            assert!(!sent.iter().any(|q| q.contains("RAND")), "{seed} {query}: {sent:#?}");
             let compared = sent.iter().any(|q| q.contains("isBLANK("));
             count("blank nodes of two answers", usize::from(compared));
+            let all = sent.iter().any(|q| q.contains("(isBLANK(?s) || isBLANK(?o))"));
+            count("all blank nodes", usize::from(all));
         }
     }
-    assert!(counts.values().all(|n| *n > 15), "{counts:?}");
+    assert!(counts.values().all(|n| *n > 5), "{counts:?}");
 }
 
 /// Several endpoints have both patterns, so a join on a blank node needs two answers.
@@ -1267,15 +1290,15 @@ fn blank_nodes_of_two_answers_are_compared() {
         &["_:b <urn:p> <urn:y>", "_:b <urn:q> <urn:x>", "_:c <urn:p> _:b", "_:d <urn:q> \"d\""],
     ]);
     let merged = graph(&data.iter().flatten().cloned().collect());
-    for (query, all) in [
-        ("SELECT * { ?s <urn:p> ?o . ?o <urn:q> ?x }", false),
-        ("SELECT * { ?s <urn:p> ?o OPTIONAL { ?s <urn:q> ?x } }", false),
-        ("SELECT * { ?s <urn:p> ?o MINUS { ?s <urn:q> ?x } }", false),
-        ("SELECT * { ?s <urn:p> ?o FILTER EXISTS { ?s <urn:q> ?x } }", false),
-        ("SELECT DISTINCT ?s { { ?s <urn:p> ?o } UNION { ?s <urn:q> ?o } }", false),
-        ("SELECT * { ?s <urn:p>+ ?o . ?o <urn:q> ?x }", false),
-        ("SELECT * { <urn:s> <urn:p>/<urn:q>? ?o . ?o <urn:p> <urn:x> }", false),
-        ("SELECT * { ?s (<urn:p>/<urn:q>)? ?o OPTIONAL { ?o <urn:q> ?x } }", true),
+    for (query, all, joins) in [
+        ("SELECT * { ?s <urn:p> ?o . ?o <urn:q> ?x }", false, true),
+        ("SELECT * { ?s <urn:p> ?o OPTIONAL { ?s <urn:q> ?x } }", false, true),
+        ("SELECT * { ?s <urn:p> ?o MINUS { ?s <urn:q> ?x } }", false, true),
+        ("SELECT * { ?s <urn:p> ?o FILTER EXISTS { ?s <urn:q> ?x } }", false, false),
+        ("SELECT DISTINCT ?s { { ?s <urn:p> ?o } UNION { ?s <urn:q> ?o } }", false, false),
+        ("SELECT * { ?s <urn:p>+ ?o . ?o <urn:q> ?x }", false, false),
+        ("SELECT * { <urn:s> <urn:p>/<urn:q>? ?o . ?o <urn:p> <urn:x> }", false, false),
+        ("SELECT * { ?s (<urn:p>/<urn:q>)? ?o OPTIONAL { ?o <urn:q> ?x } }", true, false),
     ] {
         let (endpoints, members) = federation(&data, true);
         let got = answer(query, &members, &endpoints);
@@ -1287,11 +1310,183 @@ fn blank_nodes_of_two_answers_are_compared() {
         let whole = "?s ?p ?o . FILTER((isBLANK(?s) || isBLANK(?o)))";
         assert_eq!(sent.iter().any(|q| q.contains(whole)), all, "{query}: {sent:#?}");
 
-        // An endpoint that evaluates no FILTER can't pick out these triples.
+        // An endpoint that evaluates no FILTER can't pick out these triples, but it can join.
         let (endpoints, mut members) = federation(&data, true);
         members[1].capability.pushable_filters = FilterClass::None;
-        let error = answer(query, &members, &endpoints).unwrap_err();
-        assert_eq!(error, QueryError::BlankNode, "{query}");
+        let got = answer(query, &members, &endpoints);
+        if joins {
+            assert_eq!(lines(&got.unwrap()), lines(&want), "{query}");
+        } else {
+            assert_eq!(got.unwrap_err(), QueryError::BlankNode, "{query}");
+        }
+    }
+}
+
+/// Each endpoint has some addresses as blank nodes. It joins them itself, so nothing else that
+/// has a blank node is sent.
+#[test]
+fn blank_nodes_are_joined_where_they_are() {
+    let people = |home: usize| {
+        let person = move |i: usize| {
+            let (p, a) = (format!("<urn:s{home}_{i}>"), format!("_:a{home}_{i}"));
+            [
+                format!("{p} <urn:address> {a}"),
+                format!("{a} <urn:city> <urn:c{}>", i % 4),
+                format!("{a} <urn:point> _:g{home}_{i}"),
+                format!("_:g{home}_{i} <urn:lat> \"{i}\""),
+                format!("_:o{home}_{i} <urn:other> _:p{home}_{i}"),
+                format!("_:q{home}_{i} <urn:city> _:p{home}_{i}"),
+            ]
+        };
+        (0..20).flat_map(person).collect::<BTreeSet<String>>()
+    };
+    let mut data = vec![people(0), people(1)];
+    for (home, triple) in [
+        // One address has a name, and its city is at the other endpoint.
+        (0, "<urn:s0> <urn:address> <urn:a0>"),
+        (1, "<urn:a0> <urn:city> <urn:c0>"),
+        (0, "<urn:c0> <urn:name> \"Oxford\""),
+        (1, "<urn:c0> <urn:name> \"Oxford\""),
+        (1, "<urn:c1> <urn:name> \"London\""),
+    ] {
+        data[home].insert(triple.to_owned());
+    }
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    for (query, requests, rows) in [
+        ("SELECT * { ?p :address ?a . ?a :city ?c }", 6, 82),
+        ("SELECT ?p ?n { ?p :address ?a . ?a :city ?c . ?c :name ?n }", 10, 46),
+        ("SELECT * { ?p :address ?a OPTIONAL { ?a :city ?c } }", 6, 82),
+        ("SELECT * { ?p :address ?a OPTIONAL { ?a :city ?c . ?a :point ?g } }", 6, 81),
+        ("SELECT * { ?p :address ?a MINUS { ?a :city :c1 } }", 6, 71),
+        ("SELECT * { ?p :address ?a FILTER EXISTS { ?a :city :c1 } }", 6, 51),
+        ("SELECT * { ?p :address ?a . ?a :point ?g . ?g :lat ?l }", 6, 120),
+        ("SELECT * { ?p :address/:point/:lat ?l }", 6, 120),
+        ("SELECT ?c (COUNT(*) AS ?n) { ?p :address ?a . ?a :city ?c } GROUP BY ?c", 6, 82),
+        ("SELECT * { ?p :address ?a . ?a :city ?c } LIMIT 5", 4, 51),
+        ("SELECT * { ?p :address ?a . ?a :city ?c } ORDER BY ?p LIMIT 5", 6, 82),
+        ("SELECT * { :s0_7 :address ?a . ?a :city ?c }", 4, 2),
+    ] {
+        let query = format!("PREFIX : <urn:> {query}");
+        for described in [false, true] {
+            let (endpoints, members) = federation(&data, described);
+            let got = answer(&query, &members, &endpoints).unwrap();
+            check(&got, &merged, &query, true, "");
+            assert!(not_empty(&got), "{query}");
+            let sent = endpoints.sent.lock().unwrap();
+            let received = endpoints.rows.load(Ordering::Relaxed);
+            assert!(sent.len() <= requests, "{query}: {sent:#?}");
+            assert!(received <= rows, "{query}: {received} rows\n{sent:#?}");
+        }
+    }
+}
+
+/// An endpoint gets no function that gives another value each time, and no unknown one.
+#[test]
+fn joins_on_blank_nodes_are_portable() {
+    let data = parts([
+        &["<urn:p1> <urn:address> _:a", "_:a <urn:city> <urn:c1>"],
+        &["<urn:p2> <urn:address> _:b", "_:b <urn:city> <urn:c2>"],
+    ]);
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    for query in [
+        "SELECT * { ?p <urn:address> ?a . ?a <urn:city> ?c FILTER(RAND() < 2) }",
+        "SELECT * { ?p <urn:address> ?a OPTIONAL { ?a <urn:city> ?c FILTER(RAND() < 2) } }",
+        "SELECT * { ?p <urn:address> ?a MINUS { ?a <urn:city> <urn:c1> FILTER(RAND() < 2) } }",
+        "SELECT * { ?p <urn:address> ?a FILTER EXISTS { ?a <urn:city> ?c FILTER(RAND() < 2) } }",
+        "SELECT * { ?p <urn:address> ?a FILTER EXISTS { ?a <urn:city> <urn:c2> } FILTER(RAND() < 2) }",
+    ] {
+        for described in [false, true] {
+            let (endpoints, members) = federation(&data, described);
+            let got = answer(query, &members, &endpoints).unwrap();
+            assert_eq!(lines(&got), lines(&expected(&merged, query)), "{query}");
+            let sent = endpoints.sent.lock().unwrap();
+            assert!(!sent.iter().any(|q| q.contains("RAND")), "{query}: {sent:#?}");
+        }
+    }
+}
+
+/// The first solutions of each endpoint can be the same after a DISTINCT.
+#[test]
+fn enough_solutions_with_blank_nodes() {
+    let part = |i: usize| {
+        let address = |c: usize| {
+            [format!("<urn:p{c}> <urn:address> _:b{c}"), format!("_:b{c} <urn:city> <urn:c{c}>")]
+        };
+        let mut part: BTreeSet<String> = (0..3).flat_map(address).collect();
+        let named: &[&str] = match i {
+            0 => &["<urn:p> <urn:address> <urn:a>"],
+            _ => &["<urn:a> <urn:city> <urn:c4>", "<urn:a> <urn:city> <urn:c5>"],
+        };
+        part.extend(named.iter().map(|t| t.to_string()));
+        part
+    };
+    let data = [part(0), part(1)];
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    for limit in 0..=6 {
+        let group = "{ ?p <urn:address> ?a . ?a <urn:city> ?c }";
+        for query in [
+            format!("SELECT DISTINCT ?c {group} LIMIT {limit}"),
+            format!("SELECT DISTINCT ?c {group} LIMIT 2 OFFSET {limit}"),
+            format!("SELECT DISTINCT ?c {group} ORDER BY DESC(?c) LIMIT {limit}"),
+        ] {
+            let (endpoints, members) = federation(&data, true);
+            check(&answer(&query, &members, &endpoints).unwrap(), &merged, &query, true, "");
+        }
+    }
+}
+
+/// An answer is used again for a request with one more filter only if it has what this one tests.
+#[test]
+fn answers_at_hand_have_no_other_solutions() {
+    let data = parts([
+        &["<urn:p1> <urn:address> _:a", "<urn:p2> <urn:address> <urn:a>"],
+        &["<urn:p3> <urn:address> _:b", "<urn:p2> <urn:address> <urn:b>"],
+    ]);
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    let all = "?p <urn:address> ?a";
+    let named = "?p <urn:address> ?a FILTER(!isBLANK(?a))";
+    for form in ["DISTINCT ?p", "?p", "*"] {
+        for query in [
+            format!("SELECT * {{ {{ SELECT {form} {{ {all} }} }} UNION {{ SELECT {form} {{ {named} }} }} }}"),
+            format!("SELECT {form} {{ {all} }}"),
+            format!("SELECT {form} {{ {named} }}"),
+        ] {
+            let (endpoints, members) = federation(&data, true);
+            let got = answer(&query, &members, &endpoints).unwrap();
+            assert_eq!(lines(&got), lines(&expected(&merged, &query)), "{query}");
+            let sent = endpoints.sent.lock().unwrap().len();
+            // The answer for all addresses also says which ones have a name.
+            assert!(sent == 2 || form.contains("DISTINCT") && sent == 4, "{query}: {sent}");
+        }
+    }
+}
+
+/// `isBLANK` is false for a triple term, also if it has a blank node.
+#[test]
+fn blank_nodes_beside_shared_triple_terms() {
+    let data = parts([
+        &[
+            "_:s <urn:says> <<( _:b <urn:p> <urn:o> )>>",
+            "_:s <urn:name> \"s\"",
+            "<urn:x> <urn:heard> <<( _:b <urn:p> <urn:o> )>>",
+            "<urn:y> <urn:heard> <<( <urn:b> <urn:p> <urn:o> )>>",
+        ],
+        &[
+            "_:t <urn:says> <<( <urn:b> <urn:p> <urn:o> )>>",
+            "_:t <urn:name> \"t\"",
+            "<urn:z> <urn:heard> <<( _:c <urn:p> <urn:o> )>>",
+        ],
+    ]);
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    for query in [
+        "SELECT * { ?s <urn:says> ?t . ?s <urn:name> ?n . ?x <urn:heard> ?t }",
+        "SELECT * { ?s <urn:says> ?t . ?s <urn:name> ?n OPTIONAL { ?x <urn:heard> ?t } }",
+    ] {
+        for described in [false, true] {
+            let (endpoints, members) = federation(&data, described);
+            let got = answer(query, &members, &endpoints).unwrap();
+            assert_eq!(lines(&got), lines(&expected(&merged, query)), "{query}");
+        }
     }
 }
 

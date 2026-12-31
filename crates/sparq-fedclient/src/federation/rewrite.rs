@@ -118,7 +118,7 @@ pub(super) fn mentions(e: &E) -> Vars {
     vars
 }
 
-fn conjuncts(e: &E) -> Vec<E> {
+pub(super) fn conjuncts(e: &E) -> Vec<E> {
     match e {
         E::And(a, b) => [conjuncts(a), conjuncts(b)].concat(),
         e => vec![e.clone()],
@@ -126,7 +126,7 @@ fn conjuncts(e: &E) -> Vec<E> {
 }
 
 /// `g` with these filters around it.
-fn filter(g: G, filters: Vec<E>) -> G {
+pub(super) fn filter(g: G, filters: Vec<E>) -> G {
     let all = filters.into_iter().reduce(|a, b| E::And(Box::new(a), Box::new(b)));
     match all {
         Some(expr) => G::Filter {
@@ -147,7 +147,8 @@ fn fits<'a>(e: &E, part: &G, others: impl IntoIterator<Item = &'a G>) -> bool {
         && vars.iter().all(|v| bound.contains(v) || !elsewhere.contains(v))
 }
 
-fn movable(e: &E) -> bool {
+/// Whether the condition can be tested earlier, or more than once.
+pub(super) fn movable(e: &E) -> bool {
     repeatable(e) && exists(e).is_empty()
 }
 

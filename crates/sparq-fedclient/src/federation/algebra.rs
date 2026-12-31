@@ -456,18 +456,20 @@ pub(super) fn spread_graphs(g: &mut G) {
 
 /// Turn the blank nodes of paths, those that several patterns share, and those of patterns with
 /// triple terms into variables: the parser writes the middle of a path such as `:p/:q*` as a
-/// blank node. The patterns are evaluated separately, and only a variable can join them.
+/// blank node. The patterns can go to different sources, and only a variable can join them.
 /// COUNT(DISTINCT *) keeps ignoring these variables.
 pub(super) fn name_shared_blanks(g: &mut G) {
     let mut uses: HashMap<BlankNode, usize> = HashMap::new();
     walk(g, &mut |g| match g {
         G::Bgp { patterns } => {
-            let mut blanks: HashSet<&BlankNode> = HashSet::new();
-            let ends = patterns.iter().flat_map(|t| [&t.subject, &t.object]);
-            ends.for_each(|t| parts(t, &mut |t| blanks.extend(blank(t))));
-            let apart = patterns.iter().any(has_term);
-            for b in blanks {
-                *uses.entry(b.clone()).or_default() += if apart { 2 } else { 1 };
+            for t in patterns {
+                let mut blanks: HashSet<&BlankNode> = HashSet::new();
+                for end in [&t.subject, &t.object] {
+                    parts(end, &mut |t| blanks.extend(blank(t)));
+                }
+                for b in blanks {
+                    *uses.entry(b.clone()).or_default() += if has_term(t) { 2 } else { 1 };
+                }
             }
         }
         G::Path {
