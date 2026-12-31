@@ -338,7 +338,7 @@ checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
 name = "sparq-acbench"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "oxrdf",
  "oxttl",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hashbrown",
  "oxiri",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "oxiri",
  "oxrdf",
@@ -374,11 +374,11 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "sparq-policy"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "oxrdf",
  "sparq-core",
@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hashbrown",
  "oxrdf",
