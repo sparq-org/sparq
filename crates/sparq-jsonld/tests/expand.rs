@@ -945,6 +945,27 @@ fn container_string_is_still_valid_in_1_0_mode() {
 }
 
 #[test]
+fn language_maps_are_valid_in_1_0_mode() {
+    let mut opts = JsonLdOptions::default();
+    opts.processing_mode = ProcessingMode::JsonLd10;
+    let input = json(
+        r#"{"@context": {"label": {"@id": "http://example.com/label", "@container": "@language"}},
+            "label": {"en": "house"}}"#,
+    );
+    let got = expand(&input, &opts, &NoopLoader).expect("JSON-LD 1.0 has language maps");
+    assert_eq!(
+        canon(&got),
+        canon(&json(r#"[{"http://example.com/label": [{"@value": "house", "@language": "en"}]}]"#))
+    );
+    for container in ["@id", "@type", "@graph"] {
+        assert_error_1_0(
+            &format!(r#"{{"@context": {{"p": {{"@id": "http://example.com/p", "@container": "{container}"}}}}}}"#),
+            JsonLdErrorCode::InvalidContainerMapping,
+        );
+    }
+}
+
+#[test]
 fn relative_vocab_is_invalid_in_1_0_mode() {
     // §4.1.2 step 5.8 tests the RAW value: "if value is neither an IRI nor a blank node
     // identifier, an invalid vocab mapping error". Resolving a relative reference (the

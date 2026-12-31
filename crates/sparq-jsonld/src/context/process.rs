@@ -1032,7 +1032,7 @@ fn normalize_container(c: &Json) -> Option<Vec<String>> {
 
 /// Validates an `@container` mapping against the allowed keyword combinations (§4.2.2
 /// container-mapping rules), honouring the JSON-LD 1.0 restriction to a single
-/// `@list`/`@set`/`@index`.
+/// `@list`/`@set`/`@index`/`@language`.
 ///
 /// `raw_is_string` reports whether the `@container` entry was written as a bare string
 /// rather than an array. sq-gzsky — §4.2.2 step 21.2 rejects a container value
@@ -1048,7 +1048,7 @@ fn valid_container(members: &[String], mode: ProcessingMode, raw_is_string: bool
     if mode == ProcessingMode::JsonLd10 {
         return raw_is_string
             && members.len() == 1
-            && matches!(members[0].as_str(), "@list" | "@set" | "@index");
+            && matches!(members[0].as_str(), "@list" | "@set" | "@index" | "@language");
     }
     if members.len() == 1 {
         return matches!(
