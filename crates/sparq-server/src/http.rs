@@ -1109,8 +1109,20 @@ impl Default for ServerConfig {
     }
 }
 
+/// Longer than any time limit needs to be, and short enough to add to a clock.
+const MAX_TIMEOUT: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
+const MAX_PERMITS: usize = tokio::sync::Semaphore::MAX_PERMITS;
+
 impl ServerConfig {
-    fn finalize(self) -> Self {
+    fn finalize(mut self) -> Self {
+        for timeout in [
+            &mut self.query_timeout,
+            &mut self.update_where_timeout,
+            &mut self.stale_stream_timeout,
+        ] {
+            *timeout = timeout.map(|t| t.min(MAX_TIMEOUT));
+        }
+        self.max_concurrent = self.max_concurrent.min(MAX_PERMITS);
         #[cfg(feature = "solid-authz-trust")]
         {
             let mut config = self;
@@ -1198,101 +1210,97 @@ impl ServerConfig {
     /// sq-4w18). CLI flags override / widen these in `main` (the allowlist is
     /// additive: `--service-allow` / `--service-allow-file` UNION with the env baseline).
     ///
-    /// sq-4w18: returns `Err` (rather than panicking) on a malformed
-    /// `SPARQ_SERVICE_ALLOW` entry. `from_env` is public config API an embedder may
-    /// call, and a panic in a config constructor is a hostile surprise; a `Result`
-    /// (the crate's `Result<_, String>` error style, e.g. `from_sources` / nlq's
-    /// `from_env`) lets the caller surface a clean user-facing message. The valid
-    /// path is byte-for-byte unchanged.
+    /// An empty variable counts as unset. A value that can't be read is an `Err` that names the
+    /// variable: a limit or a gate that the operator asked for is never quietly missing.
     pub fn from_env() -> Result<Self, String> {
         let mut cfg = Self::default();
-        if let Some(secs) = env_parse::<u64>("SPARQ_QUERY_TIMEOUT") {
+        if let Some(secs) = env_parse::<u64>("SPARQ_QUERY_TIMEOUT")? {
             cfg.query_timeout = (secs > 0).then(|| Duration::from_secs(secs));
         }
         // sq-nulp: separate, typically-shorter writer-side WHERE deadline that
         // bounds writer-queue head-of-line blocking from a slow UPDATE; 0 / unset disables it
         // (the update WHERE budget is then the plain query_timeout, exactly as before).
-        if let Some(secs) = env_parse::<u64>("SPARQ_UPDATE_WHERE_TIMEOUT") {
+        if let Some(secs) = env_parse::<u64>("SPARQ_UPDATE_WHERE_TIMEOUT")? {
             cfg.update_where_timeout = (secs > 0).then(|| Duration::from_secs(secs));
         }
         // sq-p7kk5: adaptive group-commit (ON by default). SPARQ_ADAPTIVE_COMMIT=0
-        // restores the always-windowed writer; anything else (or unset) keeps it on.
-        if let Some(n) = env_parse::<u8>("SPARQ_ADAPTIVE_COMMIT") {
-            cfg.adaptive_commit = n != 0;
+        // restores the always-windowed writer.
+        if let Some(on) = env_switch("SPARQ_ADAPTIVE_COMMIT")? {
+            cfg.adaptive_commit = on;
         }
-        if let Some(n) = env_parse::<usize>("SPARQ_MAX_BODY_BYTES") {
+        if let Some(n) = env_parse::<usize>("SPARQ_MAX_BODY_BYTES")? {
             cfg.max_body_bytes = n;
         }
-        if let Some(n) = env_parse::<usize>("SPARQ_MAX_CONCURRENT") {
+        if let Some(n) = env_parse::<usize>("SPARQ_MAX_CONCURRENT")? {
             cfg.max_concurrent = n.max(1);
         }
-        if let Some(n) = env_parse::<usize>("SPARQ_MAX_STALE_STREAMS") {
+        if let Some(n) = env_parse::<usize>("SPARQ_MAX_STALE_STREAMS")? {
             cfg.max_stale_streams = n;
         }
-        if let Some(secs) = env_parse::<u64>("SPARQ_STALE_STREAM_TIMEOUT") {
+        if let Some(secs) = env_parse::<u64>("SPARQ_STALE_STREAM_TIMEOUT")? {
             cfg.stale_stream_timeout = (secs > 0).then(|| Duration::from_secs(secs));
         }
         // sq-2gqr: slow-loris header-read deadline (seconds); `0` disables it (an
         // unbounded header read, the pre-fix behaviour), anything else sets the deadline.
-        if let Some(secs) = env_parse::<u64>("SPARQ_HEADER_READ_TIMEOUT") {
+        if let Some(secs) = env_parse::<u64>("SPARQ_HEADER_READ_TIMEOUT")? {
             cfg.header_read_timeout = (secs > 0).then(|| Duration::from_secs(secs));
         }
         // sq-lodb: slow-body read/idle deadline (seconds); `0` disables it (an
         // unbounded body read — a slow body can hold the slot forever), anything else sets it.
-        if let Some(secs) = env_parse::<u64>("SPARQ_BODY_READ_TIMEOUT") {
+        if let Some(secs) = env_parse::<u64>("SPARQ_BODY_READ_TIMEOUT")? {
             cfg.body_read_timeout = (secs > 0).then(|| Duration::from_secs(secs));
         }
-        if let Some(n) = env_parse::<usize>("SPARQ_MAX_RESULTS") {
+        if let Some(n) = env_parse::<usize>("SPARQ_MAX_RESULTS")? {
             cfg.max_results = (n > 0).then_some(n);
         }
         // sq-ebii: memory cap (coarse working-set row ceiling on every form);
         // 0 / unset disables it.
-        if let Some(n) = env_parse::<usize>("SPARQ_MAX_QUERY_ROWS") {
+        if let Some(n) = env_parse::<usize>("SPARQ_MAX_QUERY_ROWS")? {
             cfg.max_query_rows = (n > 0).then_some(n);
         }
         // sq-s5is: byte-accounted memory cap (prices row width + computed
         // literals, on every form); 0 / unset disables it.
-        if let Some(n) = env_parse::<usize>("SPARQ_MAX_QUERY_BYTES") {
+        if let Some(n) = env_parse::<usize>("SPARQ_MAX_QUERY_BYTES")? {
             cfg.max_query_bytes = (n > 0).then_some(n);
         }
         // sq-ebii: decompression-ratio cap (zip-bomb guard); 0 disables
         // ratio-capped decompression (a Content-Encoding body is then refused outright).
-        if let Some(n) = env_parse::<usize>("SPARQ_MAX_DECOMPRESS_RATIO") {
+        if let Some(n) = env_parse::<usize>("SPARQ_MAX_DECOMPRESS_RATIO")? {
             cfg.max_decompress_ratio = n;
         }
-        if let Some(n) = env_parse::<usize>("SPARQ_MAX_SUBSCRIPTIONS_PER_CONN") {
+        if let Some(n) = env_parse::<usize>("SPARQ_MAX_SUBSCRIPTIONS_PER_CONN")? {
             cfg.max_subscriptions_per_conn = n;
         }
-        if let Some(n) = env_parse::<usize>("SPARQ_MAX_SUBSCRIPTIONS") {
+        if let Some(n) = env_parse::<usize>("SPARQ_MAX_SUBSCRIPTIONS")? {
             cfg.max_subscriptions = n;
         }
         #[cfg(feature = "time-travel")]
         {
-            if let Some(n) = env_parse::<usize>("SPARQ_TIME_TRAVEL_GENERATIONS") {
+            if let Some(n) = env_parse::<usize>("SPARQ_TIME_TRAVEL_GENERATIONS")? {
                 cfg.time_travel_generations = n;
             }
-            if let Some(secs) = env_parse::<u64>("SPARQ_TIME_TRAVEL_MAX_AGE") {
+            if let Some(secs) = env_parse::<u64>("SPARQ_TIME_TRAVEL_MAX_AGE")? {
                 cfg.time_travel_max_age = (secs > 0).then(|| Duration::from_secs(secs));
             }
         }
         // sq-0bxp: SPARQ_AUDIT_LOG truthy ("1"/"true"/"yes"/"on") turns the per-query
         // access audit log on at runtime (only when the `audit-log` feature is compiled in).
         #[cfg(feature = "audit-log")]
-        if let Ok(v) = std::env::var("SPARQ_AUDIT_LOG") {
-            cfg.audit_log = env_truthy(&v);
+        if let Some(on) = env_switch("SPARQ_AUDIT_LOG")? {
+            cfg.audit_log = on;
         }
         // sq-toze.34: SPARQ_LOG_FULL_REQUESTS truthy ("1"/"true"/"yes"/"on") OPTS OUT of
         // request-log redaction (logs full URIs/query text verbatim). Default (unset / falsey) keeps
         // redaction ON — the privacy-respecting posture. Only meaningful together with --verbose.
-        if let Ok(v) = std::env::var("SPARQ_LOG_FULL_REQUESTS") {
-            cfg.redact_logs = !env_truthy(&v);
+        if let Some(on) = env_switch("SPARQ_LOG_FULL_REQUESTS")? {
+            cfg.redact_logs = !on;
         }
         // sq-gos8: SPARQ_ACCESS_AUDIT=<file|stderr> installs the structured
         // access-audit sink (only when the `access-audit` feature is compiled in). An empty /
         // unset value leaves it off. The literal `stderr` selects the stderr sink; anything else
         // is a file path the default JSON-Lines sink appends to.
         #[cfg(feature = "access-audit")]
-        if let Ok(v) = std::env::var("SPARQ_ACCESS_AUDIT") {
+        if let Some(v) = env_text("SPARQ_ACCESS_AUDIT")? {
             let v = v.trim();
             if !v.is_empty() {
                 cfg.access_audit = Some(crate::access_audit::SinkTarget::parse(v));
@@ -1303,24 +1311,24 @@ impl ServerConfig {
         // sets it to the authenticated user's WebID, which the audit seam then records as
         // Actor::WebId. Empty / unset => trust no header (the local Bearer gate, unchanged).
         #[cfg(feature = "access-audit")]
-        if let Ok(v) = std::env::var("SPARQ_AUDIT_WEBID_HEADER") {
+        if let Some(v) = env_text("SPARQ_AUDIT_WEBID_HEADER")? {
             let v = v.trim();
             cfg.audit_webid_header = (!v.is_empty()).then(|| v.to_string());
         }
         // sq-o4qf: SPARQ_ALLOW_REMOTE truthy ("1"/"true"/"yes"/"on", case-insensitive)
         // opts in to a non-loopback bind. Anything else (incl. unset / "0" / "false") leaves the
         // safe default of refusing to expose the unauthenticated surface beyond loopback.
-        if let Ok(v) = std::env::var("SPARQ_ALLOW_REMOTE") {
-            cfg.allow_remote = env_truthy(&v);
+        if let Some(on) = env_switch("SPARQ_ALLOW_REMOTE")? {
+            cfg.allow_remote = on;
         }
         // sq-zcby: SPARQ_AUTH_TOKEN sets the write-gate token (an empty value is
         // treated as "unset" — an empty shared secret is a footgun, never a valid token);
         // SPARQ_AUTH_TOKEN_READ truthy ("1"/"true"/"yes"/"on") additionally gates reads.
-        if let Ok(v) = std::env::var("SPARQ_AUTH_TOKEN") {
+        if let Some(v) = env_text("SPARQ_AUTH_TOKEN")? {
             cfg.auth_token = (!v.is_empty()).then_some(v);
         }
-        if let Ok(v) = std::env::var("SPARQ_AUTH_TOKEN_READ") {
-            cfg.auth_token_read = env_truthy(&v);
+        if let Some(on) = env_switch("SPARQ_AUTH_TOKEN_READ")? {
+            cfg.auth_token_read = on;
         }
         // sq-4w18: SERVICE egress allowlist baseline from SPARQ_SERVICE_ALLOW
         // (comma/whitespace-separated). The binary then ADDS any `--service-allow` /
@@ -1328,7 +1336,7 @@ impl ServerConfig {
         // env entry is a hard startup error (propagated, not panicked) rather than a
         // silently-dropped host, so the operator's allowlist is never quietly narrower
         // than written.
-        if let Ok(v) = std::env::var("SPARQ_SERVICE_ALLOW") {
+        if let Some(v) = env_text("SPARQ_SERVICE_ALLOW")? {
             cfg.service_allow
                 .add_many(&v)
                 .map_err(|e| format!("SPARQ_SERVICE_ALLOW: {e}"))?;
@@ -1339,28 +1347,28 @@ impl ServerConfig {
         // ever widens). A malformed env origin is a hard startup error (propagated, not
         // panicked) rather than a silently-dropped origin, so the operator's allowlist is
         // never quietly narrower than written. Unset/empty => no CORS headers (the default).
-        if let Ok(v) = std::env::var("SPARQ_CORS_ALLOW_ORIGIN") {
+        if let Some(v) = env_text("SPARQ_CORS_ALLOW_ORIGIN")? {
             cfg.cors_allow
                 .add_many(&v)
                 .map_err(|e| format!("SPARQ_CORS_ALLOW_ORIGIN: {e}"))?;
         }
         // sq-7cxr: SPARQ_PERSIST_DIR enables durable persistence at the given
         // directory (the binary's --persist flag overrides it). An empty value is "unset".
-        if let Ok(v) = std::env::var("SPARQ_PERSIST_DIR") {
+        if let Some(v) = std::env::var_os("SPARQ_PERSIST_DIR") {
             cfg.persist_dir = (!v.is_empty()).then(|| std::path::PathBuf::from(v));
         }
         // sq-o5bi: SPARQ_RESTORE seeds the in-memory store from a backup artifact
         // at startup (the binary's --restore flag overrides it). An empty value is "unset".
         // Only present with the `backup` feature.
         #[cfg(feature = "backup")]
-        if let Ok(v) = std::env::var("SPARQ_RESTORE") {
+        if let Some(v) = std::env::var_os("SPARQ_RESTORE") {
             cfg.restore = (!v.is_empty()).then(|| std::path::PathBuf::from(v));
         }
         // sq-bu1a: SPARQ_RESTORE_DELTA is a platform-path-separator-delimited list of
         // incremental delta artifacts replayed forward onto the --restore base (PITR), oldest
         // first. Repeated --restore-delta flags override it. Only present with the `backup` feature.
         #[cfg(feature = "backup")]
-        if let Ok(v) = std::env::var("SPARQ_RESTORE_DELTA") {
+        if let Some(v) = std::env::var_os("SPARQ_RESTORE_DELTA") {
             cfg.restore_delta = std::env::split_paths(&v)
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect();
@@ -1370,67 +1378,67 @@ impl ServerConfig {
         // instead of the historical refusal of the --restore + --persist combination. Off by
         // default. Only present with the `backup` feature; the binary's --restore-persist overrides.
         #[cfg(feature = "backup")]
-        if let Ok(v) = std::env::var("SPARQ_RESTORE_PERSIST") {
-            cfg.restore_persist = env_truthy(&v);
+        if let Some(on) = env_switch("SPARQ_RESTORE_PERSIST")? {
+            cfg.restore_persist = on;
         }
         // sq-d3d8: SPARQ_FEDERATION_DESCRIPTORS truthy ("1"/"true"/"yes"/"on")
         // serves the VoID + Service-Description discovery endpoints. Off by default. Only
         // present with the `federation-descriptors` feature.
         #[cfg(feature = "federation-descriptors")]
-        if let Ok(v) = std::env::var("SPARQ_FEDERATION_DESCRIPTORS") {
-            cfg.federation_descriptors = env_truthy(&v);
+        if let Some(on) = env_switch("SPARQ_FEDERATION_DESCRIPTORS")? {
+            cfg.federation_descriptors = on;
         }
         // sq-lsp7k.5.2: SPARQ_FACETS truthy ("1"/"true"/"yes"/"on") serves the
         // grouped facet-count endpoint. Off by default. Only present with the `facets` feature.
         #[cfg(feature = "facets")]
-        if let Ok(v) = std::env::var("SPARQ_FACETS") {
-            cfg.facets = env_truthy(&v);
+        if let Some(on) = env_switch("SPARQ_FACETS")? {
+            cfg.facets = on;
         }
         // sq-lsp7k.9.3: SPARQ_COMPLETE truthy ("1"/"true"/"yes"/"on") serves the
         // prefix-completion endpoint. Off by default. Only present with the `complete` feature.
         #[cfg(feature = "complete")]
-        if let Ok(v) = std::env::var("SPARQ_COMPLETE") {
-            cfg.complete = env_truthy(&v);
+        if let Some(on) = env_switch("SPARQ_COMPLETE")? {
+            cfg.complete = on;
         }
         // sq-bzh1: SPARQ_TPF truthy ("1"/"true"/"yes"/"on") serves the Triple Pattern
         // Fragments / LDF source endpoint. Off by default. Only present with the `tpf` feature.
         #[cfg(feature = "tpf")]
-        if let Ok(v) = std::env::var("SPARQ_TPF") {
-            cfg.tpf = env_truthy(&v);
+        if let Some(on) = env_switch("SPARQ_TPF")? {
+            cfg.tpf = on;
         }
         // sq-r74h: brTPF binding-set DoS caps (mapping count + payload bytes); 0
         // disables that cap. Only present with the `brtpf` feature.
         #[cfg(feature = "brtpf")]
         {
-            if let Some(n) = env_parse::<usize>("SPARQ_BRTPF_MAX_BINDINGS") {
+            if let Some(n) = env_parse::<usize>("SPARQ_BRTPF_MAX_BINDINGS")? {
                 cfg.brtpf_max_bindings = n;
             }
-            if let Some(n) = env_parse::<usize>("SPARQ_BRTPF_MAX_VALUES_BYTES") {
+            if let Some(n) = env_parse::<usize>("SPARQ_BRTPF_MAX_VALUES_BYTES")? {
                 cfg.brtpf_max_values_bytes = n;
             }
         }
         // sq-r868: SPARQ_SHACL truthy ("1"/"true"/"yes"/"on") serves the SHACL
         // validate endpoint. Off by default. Only present with the `shacl` feature.
         #[cfg(feature = "shacl")]
-        if let Ok(v) = std::env::var("SPARQ_SHACL") {
-            cfg.shacl = env_truthy(&v);
+        if let Some(on) = env_switch("SPARQ_SHACL")? {
+            cfg.shacl = on;
         }
         #[cfg(feature = "shacl")]
-        if let Ok(v) = std::env::var("SPARQ_SHACL_GUARD") {
-            cfg.shacl_guard = env_truthy(&v);
+        if let Some(on) = env_switch("SPARQ_SHACL_GUARD")? {
+            cfg.shacl_guard = on;
         }
         // sq-hj4n: SPARQ_N3_PATCH truthy ("1"/"true"/"yes"/"on") enables the OPT-IN
         // Solid N3-Patch PATCH dialect (text/n3). Off by default. Only present with the
         // `n3-patch` feature.
         #[cfg(feature = "n3-patch")]
-        if let Ok(v) = std::env::var("SPARQ_N3_PATCH") {
-            cfg.n3_patch = env_truthy(&v);
+        if let Some(on) = env_switch("SPARQ_N3_PATCH")? {
+            cfg.n3_patch = on;
         }
         // sq-vczh2: SPARQ_TERSE truthy ("1"/"true"/"yes"/"on") serves the OPT-IN
         // terse-transpiler endpoint. Off by default. Only present with the `terse` feature.
         #[cfg(feature = "terse")]
-        if let Ok(v) = std::env::var("SPARQ_TERSE") {
-            cfg.terse = env_truthy(&v);
+        if let Some(on) = env_switch("SPARQ_TERSE")? {
+            cfg.terse = on;
         }
         // sq-lsp7k.10: SPARQ_TEMPLATES truthy ("1"/"true"/"yes"/"on") serves the
         // OPT-IN named-parameterized-template REST surface (/templates); SPARQ_TEMPLATES_FILE
@@ -1438,10 +1446,10 @@ impl ServerConfig {
         // present with the `templates` feature.
         #[cfg(feature = "templates")]
         {
-            if let Ok(v) = std::env::var("SPARQ_TEMPLATES") {
-                cfg.templates = env_truthy(&v);
+            if let Some(on) = env_switch("SPARQ_TEMPLATES")? {
+                cfg.templates = on;
             }
-            if let Ok(v) = std::env::var("SPARQ_TEMPLATES_FILE") {
+            if let Some(v) = std::env::var_os("SPARQ_TEMPLATES_FILE") {
                 cfg.templates_file = (!v.is_empty()).then(|| std::path::PathBuf::from(v));
             }
         }
@@ -1450,27 +1458,27 @@ impl ServerConfig {
         // binary's --change-stream flag overrides it). An empty value is "unset". Only present with
         // the `change-stream` feature.
         #[cfg(feature = "change-stream")]
-        if let Ok(v) = std::env::var("SPARQ_CHANGE_STREAM") {
+        if let Some(v) = std::env::var_os("SPARQ_CHANGE_STREAM") {
             cfg.change_stream_dir = (!v.is_empty()).then(|| std::path::PathBuf::from(v));
         }
         // sq-snopa.6: SPARQ_SOLID_AUTHZ truthy ("1"/"true"/"yes"/"on") serves the OPT-IN
         // Solid WAC/ACP HTTP authorization surface (POST /authz/*). Off by default. Only present
         // with the `solid-authz` feature.
         #[cfg(feature = "solid-authz")]
-        if let Ok(v) = std::env::var("SPARQ_SOLID_AUTHZ") {
-            cfg.solid_authz = env_truthy(&v);
+        if let Some(on) = env_switch("SPARQ_SOLID_AUTHZ")? {
+            cfg.solid_authz = on;
         }
         // sq-pfae.17: SPARQ_SOLID_AUTHZ_TRUST truthy ("1"/"true"/"yes"/"on") enables
         // the OPT-IN stateless trust-graph extension to POST /authz/decide. Off by default. Only
         // present with the `solid-authz-trust` feature.
         #[cfg(feature = "solid-authz-trust")]
-        if let Ok(v) = std::env::var("SPARQ_SOLID_AUTHZ_TRUST") {
-            cfg.solid_authz_trust = env_truthy(&v);
+        if let Some(on) = env_switch("SPARQ_SOLID_AUTHZ_TRUST")? {
+            cfg.solid_authz_trust = on;
         }
         #[cfg(feature = "solid-authz-trust")]
         {
-            let combined = env_parse::<usize>("SPARQ_SOLID_AUTHZ_TRUST_MAX_PAIRS");
-            let checks = env_parse::<usize>("SPARQ_SOLID_AUTHZ_TRUST_MAX_PAIR_CHECKS");
+            let combined = env_parse::<usize>("SPARQ_SOLID_AUTHZ_TRUST_MAX_PAIRS")?;
+            let checks = env_parse::<usize>("SPARQ_SOLID_AUTHZ_TRUST_MAX_PAIR_CHECKS")?;
             match (combined, checks) {
                 (Some(legacy), None) | (None, Some(legacy)) => {
                     cfg.solid_authz_trust_max_pair_checks = legacy;
@@ -1495,34 +1503,62 @@ impl ServerConfig {
                 &mut cfg.solid_authz_trust_max_validation_work,
             ),
         ] {
-            if let Ok(value) = std::env::var(name) {
-                if let Ok(n) = value.trim().parse::<usize>() {
-                    *limit = n;
-                }
+            if let Some(n) = env_parse(name)? {
+                *limit = n;
             }
         }
         // SPARQ_SOLID_AUTHZ_BUILD_CONCURRENCY caps how many authorization-view builds run at
-        // once on the blocking pool (default: the CPU count); 0 is read as 1. An unparseable
-        // value leaves the default in place, as for the other numeric knobs here.
+        // once on the blocking pool (default: the CPU count); 0 is read as 1.
         #[cfg(feature = "solid-authz")]
-        if let Ok(v) = std::env::var("SPARQ_SOLID_AUTHZ_BUILD_CONCURRENCY") {
-            if let Ok(n) = v.trim().parse::<usize>() {
-                cfg.solid_authz_build_concurrency = n.clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
-            }
+        if let Some(n) = env_parse::<usize>("SPARQ_SOLID_AUTHZ_BUILD_CONCURRENCY")? {
+            cfg.solid_authz_build_concurrency = n.clamp(1, MAX_PERMITS);
         }
         // SPARQ_SOLID_AUTHZ_BUILD_WAIT_MS is how long a request waits for a free build slot
         // before the fail-closed 503 (default 2000 ms; 0 refuses immediately when saturated).
         #[cfg(feature = "solid-authz")]
-        if let Ok(v) = std::env::var("SPARQ_SOLID_AUTHZ_BUILD_WAIT_MS") {
-            if let Ok(ms) = v.trim().parse::<u64>() {
-                cfg.solid_authz_build_wait = Duration::from_millis(ms);
-            }
+        if let Some(ms) = env_parse("SPARQ_SOLID_AUTHZ_BUILD_WAIT_MS")? {
+            cfg.solid_authz_build_wait = Duration::from_millis(ms);
         }
         Ok(cfg.finalize())
     }
 }
 
-/// sq-o4qf: parse a boolean-ish env value. Truthy: `1`, `true`, `yes`, `on`
+/// The value of an environment variable, `None` for an unset or empty one.
+fn env_text(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(value) => Ok((!value.is_empty()).then_some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name}: not valid UTF-8")),
+    }
+}
+
+/// A number from the environment, see [`env_text`].
+#[doc(hidden)]
+pub fn env_parse<T: std::str::FromStr>(name: &str) -> Result<Option<T>, String> {
+    let text = env_text(name)?;
+    let number = text.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    number
+        .map(|v| {
+            v.parse()
+                .map_err(|_| format!("{name}: invalid value '{v}', expected a whole number"))
+        })
+        .transpose()
+}
+
+/// A switch from the environment, see [`env_text`].
+#[doc(hidden)]
+pub fn env_switch(name: &str) -> Result<Option<bool>, String> {
+    let Some(value) = env_text(name)? else {
+        return Ok(None);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        on if env_truthy(on) => Ok(Some(true)),
+        "" | "0" | "false" | "no" | "off" => Ok(Some(false)),
+        _ => Err(format!("{name}: invalid value '{value}', expected 1 or 0")),
+    }
+}
+
+/// sq-o4qf: a boolean-ish value. Truthy: `1`, `true`, `yes`, `on`
 /// (case-insensitive, trimmed); everything else (including empty) is false.
 fn env_truthy(v: &str) -> bool {
     matches!(
@@ -1953,10 +1989,6 @@ fn audit_access_finish(
     sink.record(&event);
 }
 
-fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {
-    std::env::var(name).ok()?.trim().parse().ok()
-}
-
 /// Extra wall-clock allowance past the cooperative deadline before the server gives up
 /// awaiting the worker and answers 503 anyway (the detached worker still stops at its
 /// next budget check — it is not leaked indefinitely).
@@ -2110,6 +2142,46 @@ impl TouchedPods {
         }
         pods
     }
+}
+
+/// A compaction or a restore puts a new directory in the place of the `--persist` one, so whatever
+/// else the server keeps in there would be deleted.
+fn refuse_files_in_store(config: &ServerConfig) -> Result<(), String> {
+    let Some(store) = config.persist_dir.as_deref() else {
+        return Ok(());
+    };
+    let others: &[Option<(&str, &std::path::Path)>] = &[
+        #[cfg(feature = "change-stream")]
+        config.change_stream_dir.as_deref().map(|dir| ("--change-stream", dir)),
+        #[cfg(feature = "templates")]
+        config.templates_file.as_deref().map(|file| ("--templates-file", file)),
+        #[cfg(feature = "access-audit")]
+        match &config.access_audit {
+            Some(crate::access_audit::SinkTarget::File(file)) => Some(("--access-audit", file)),
+            _ => None,
+        },
+    ];
+    let real_store = real_path(store);
+    let mut others = others.iter().flatten();
+    match others.find(|(_, path)| real_path(path).starts_with(&real_store)) {
+        Some((option, path)) => Err(format!(
+            "{option} {} is inside the --persist directory {}, which a compaction or a restore \
+             replaces as a whole: give it a place outside",
+            path.display(),
+            store.display()
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The path without links, also when its end doesn't exist yet.
+fn real_path(path: &std::path::Path) -> std::path::PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let real = path.ancestors().find_map(|dir| {
+        let rest = path.strip_prefix(dir).ok()?;
+        Some(dir.canonicalize().ok()?.join(rest))
+    });
+    real.unwrap_or(path)
 }
 
 /// The sequenced writer's snapshot-production strategy: sparq-serve's [`GraphApplier`]
@@ -3179,6 +3251,12 @@ impl AppState {
         >,
     ) -> Result<Self, String> {
         let config = config.finalize();
+        #[cfg(feature = "access-audit")]
+        if let Some(name) = &config.audit_webid_header {
+            header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| format!("--audit-webid-header: '{name}' is not a header name"))?;
+        }
+        refuse_files_in_store(&config)?;
         // sq-7cxr: resolve the durable graph (open existing / create fresh) when a
         // persistence dir is configured. `seed` is what the ring starts from; `durable` is the
         // on-disk graph the writer mirrors committed batches to.
@@ -5390,7 +5468,7 @@ pub fn harden(routes: Router, config: &ServerConfig) -> Router {
                 }
             }))
             .load_shed()
-            .concurrency_limit(config.max_concurrent)
+            .concurrency_limit(config.max_concurrent.min(MAX_PERMITS))
             // Normalise plain-text error bodies (e.g. extractor rejections like the
             // body-size 413) into the structured JSON shape used everywhere else.
             .and_then(|resp| async move {
@@ -5573,7 +5651,9 @@ where
             // otherwise / silently no-ops on the auto builder), which is the bug in the stock
             // `axum::serve` path this whole function exists to fix.
             if let Some(t) = header_read_timeout {
-                builder.timer(TokioTimer::new()).header_read_timeout(t);
+                builder
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(t.min(MAX_TIMEOUT));
             }
             // `.with_upgrades()` keeps the HTTP/1 `Upgrade` working — the `/subscriptions`
             // WebSocket handshake depends on it.
@@ -5818,7 +5898,7 @@ async fn serve_auto_connection<I>(
         builder
             .http1()
             .timer(TokioTimer::new())
-            .header_read_timeout(timeout);
+            .header_read_timeout(timeout.min(MAX_TIMEOUT));
     }
     let conn = builder.serve_connection_with_upgrades(io, hyper_service);
     let mut conn = std::pin::pin!(conn);
@@ -14440,15 +14520,16 @@ mod from_env_tests {
                 _ => cfg.solid_authz_trust_max_validation_work,
             };
             for (value, expected) in [
-                (" 17 ", 17),
-                ("0", 0),
-                ("invalid", limit(&ServerConfig::default())),
-                ("-1", limit(&ServerConfig::default())),
+                (" 17 ", Some(17)),
+                ("0", Some(0)),
+                ("", Some(limit(&ServerConfig::default()))),
+                ("invalid", None),
+                ("-1", None),
             ] {
                 std::env::set_var(name, value);
                 let result = ServerConfig::from_env();
                 std::env::remove_var(name);
-                assert_eq!(limit(&result.unwrap()), expected, "{name}={value}");
+                assert_eq!(result.ok().as_ref().map(limit), expected, "{name}={value}");
             }
         }
     }
@@ -14492,8 +14573,8 @@ mod from_env_tests {
     fn env_parse_returns_none_for_an_unset_var() {
         // `env_parse` returns None when the named env var is not set.
         // Using an implausible key so we don't accidentally hit a real var.
-        let result: Option<u64> = env_parse("_SPARQ_QCNN19_NONEXISTENT_TEST_VAR_");
-        assert!(result.is_none(), "unset env var must yield None from env_parse");
+        let result: Result<Option<u64>, _> = env_parse("_SPARQ_QCNN19_NONEXISTENT_TEST_VAR_");
+        assert_eq!(result, Ok(None), "unset env var must yield None from env_parse");
     }
 
     #[test]
@@ -14502,20 +14583,19 @@ mod from_env_tests {
         let key = "_SPARQ_QCNN19_TEST_ENV_PARSE_U64_";
         let _env = env_guard();
         std::env::set_var(key, "123");
-        let result: Option<u64> = env_parse(key);
+        let result: Result<Option<u64>, _> = env_parse(key);
         std::env::remove_var(key);
-        assert_eq!(result, Some(123u64), "env var set to '123' must parse to Some(123)");
+        assert_eq!(result, Ok(Some(123)), "env var set to '123' must parse to Some(123)");
     }
 
     #[test]
-    fn env_parse_returns_none_when_var_has_unparseable_value() {
-        // `env_parse::<u64>("…")` returns None when the env var value cannot be parsed.
+    fn env_parse_refuses_an_unparseable_value() {
         let key = "_SPARQ_QCNN19_TEST_ENV_PARSE_BAD_";
         let _env = env_guard();
         std::env::set_var(key, "not-a-number");
-        let result: Option<u64> = env_parse(key);
+        let result: Result<Option<u64>, _> = env_parse(key);
         std::env::remove_var(key);
-        assert!(result.is_none(), "unparseable env var value must yield None from env_parse");
+        assert!(result.unwrap_err().starts_with(key));
     }
 
     // (sq-p7kk5) Adaptive group-commit: default ON, env toggle, and the
