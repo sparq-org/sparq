@@ -599,6 +599,15 @@ class Runners(unittest.TestCase):
                             HERMIT_JAR="hermit.jar", HERMIT_REPLY="logging=true\nfalse")
         self.assertEqual(doc["verdict_before_timing"]["verdicts_agree"], "false")
 
+    def test_fixture_dl_log_lines(self):
+        doc = self.envelope("reason-dl", offline=True, ONLY="sparq hermit openllet",
+                            HERMIT_JAR="hermit.jar", HERMIT_REPLY="previous run is consistent\nfalse",
+                            OPENLLET_JAR="openllet.jar", OPENLLET_REPLY="Loading inconsistent.owl\nConsistent: Yes")
+        verdicts = doc["verdict_before_timing"]
+        self.assertEqual((verdicts["hermit_verdict"], verdicts["openllet_verdict"]),
+                         ("inconsistent", "consistent"))
+        self.assertEqual(verdicts["verdicts_agree"], "false")
+
     def test_fixture_dl_checks_each_verdict(self):
         for reply, expected in (("Consistent: No", "false"), ("no verdict", "true"),
                                 ("Consistent: Yes", "true")):

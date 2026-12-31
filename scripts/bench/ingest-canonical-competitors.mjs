@@ -220,7 +220,8 @@ function buildEntry(gathers) {
           throw new Error(`COUNT MISMATCH ${suite} ${id} ${q}: TSV disagrees with crosscheck`);
         }
         if (!cell || oracle !== q) continue;
-        if (String(g.timings?.[q]?.[key + "_us"]).startsWith("WITHHELD")) {
+        if (check?.comparative_timing_ok === false ||
+            String(g.timings?.[q]?.[key + "_us"]).startsWith("WITHHELD")) {
           p[id][q] = null;
           continue;
         }
@@ -515,9 +516,9 @@ if (!fileCount) {
 // A minimum is meaningful only for repeated measurements of the same workload.
 function settings(g) {
   const { scale, iters, git_commit, canonical, engines, connection, tsv_format } = g;
-  const { host_class, cpu_model, nproc, machine, quiet_box } = g.env || {};
+  const { host, os, host_class, cpu_model, nproc, machine, quiet_box } = g.env || {};
   return { scale, iters, git_commit, canonical, engines, connection, tsv_format,
-    host_class, cpu_model, nproc, machine, quiet_box,
+    host, os, host_class, cpu_model, nproc, machine, quiet_box,
     queries: Object.keys(g.count_crosscheck || {}).sort() };
 }
 

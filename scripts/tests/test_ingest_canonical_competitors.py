@@ -18,6 +18,13 @@ def gather(row="q\t0\t4", **changes):
                  "sparq_tsv": row}, **changes)
 
 
+def fts(sparq, jena, eligible=True, host="one", os="linux"):
+    return gather(f"q\t1\t{sparq}", suite="fts", env=dict(host=host, os=os, machine="x86"),
+                  engines={"sparq": {}, "jena-text": {}}, statuses={"sparq": "ok", "jena-text": "ok"},
+                  jena_text_tsv=f"q\t1\t{jena}", count_crosscheck={"q": dict(
+                      sparq="1", jena_text="1", agree=True, comparative_timing_ok=eligible)})
+
+
 class Ingest(unittest.TestCase):
     def ingest(self, *docs, fails=False):
         with tempfile.TemporaryDirectory(prefix="test ingest ") as tmp:
@@ -54,6 +61,19 @@ class Ingest(unittest.TestCase):
         self.ingest(missing, gather(), gather("q\t1\t2"), fails=True)
         doc = self.ingest(missing, gather(), gather("q\t0\t5"))
         self.assertEqual(doc["rows"][0]["values"]["sparq"], 4)
+
+    def test_fts_eligibility(self):
+        drift = fts(1, 2, eligible=False)
+        for docs, expected in (((drift,), (None, None)), ((fts(10, 20), drift), (10, 20))):
+            with self.subTest(expected=expected):
+                row = self.ingest(*docs)["rows"][0]
+                self.assertTrue(row["count_match"])
+                self.assertEqual(row["values"], dict(zip(("sparq", "jena-text"), expected)))
+
+    def test_fts_host_and_os(self):
+        for env in (dict(host="two"), dict(os="other")):
+            with self.subTest(env=env):
+                self.ingest(fts(10, 20), fts(40, 5, **env), fails=True)
 
     def test_incompatible_runs(self):
         for changes in (dict(scale="big"), dict(iters=1), dict(canonical=False),

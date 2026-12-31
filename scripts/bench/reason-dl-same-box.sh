@@ -202,8 +202,8 @@ while IFS= read -r OWL; do
         > "$GATHER/$KEY.hermit.out" 2>&1; then
       END="$(now_s)"; HERMIT_S="$(python3 -c "print(f'{$END-$START:.6f}')")"
       HERMIT_ROW="$(cat "$GATHER/$KEY.hermit.out")"
-      if grep -Eqi '(^[[:space:]]*true|is consistent[.]?)[[:space:]]*$' "$GATHER/$KEY.hermit.out"; then HERMIT_VERDICT="consistent"
-      elif grep -Eqi '(^[[:space:]]*false|is inconsistent[.]?)[[:space:]]*$' "$GATHER/$KEY.hermit.out"; then HERMIT_VERDICT="inconsistent"
+      if grep -Exqi '[[:space:]]*(true|(the )?ontology is consistent[.]?)[[:space:]]*' "$GATHER/$KEY.hermit.out"; then HERMIT_VERDICT="consistent"
+      elif grep -Exqi '[[:space:]]*(false|(the )?ontology is inconsistent[.]?)[[:space:]]*' "$GATHER/$KEY.hermit.out"; then HERMIT_VERDICT="inconsistent"
       fi
     else
       log "hermit FAILED/timeout on $REL"; HERMIT_ROW="ERROR: timeout/failure"
@@ -221,8 +221,8 @@ while IFS= read -r OWL; do
         > "$GATHER/$KEY.openllet.out" 2>&1; then
       END="$(now_s)"; OPENLLET_S="$(python3 -c "print(f'{$END-$START:.6f}')")"
       OPENLLET_ROW="$(cat "$GATHER/$KEY.openllet.out")"
-      if grep -Eqi 'inconsistent|consistent:[[:space:]]*(no|false)\b' "$GATHER/$KEY.openllet.out"; then OPENLLET_VERDICT="inconsistent"
-      elif grep -Eqi '(^|is )consistent([.]|:[[:space:]]*(yes|true))?[[:space:]]*$' "$GATHER/$KEY.openllet.out"; then OPENLLET_VERDICT="consistent"
+      if grep -Exqi '[[:space:]]*(((the )?ontology is )?inconsistent[.]?|consistent:[[:space:]]*(no|false))[[:space:]]*' "$GATHER/$KEY.openllet.out"; then OPENLLET_VERDICT="inconsistent"
+      elif grep -Exqi '[[:space:]]*(((the )?ontology is )?consistent[.]?|consistent:[[:space:]]*(yes|true))[[:space:]]*' "$GATHER/$KEY.openllet.out"; then OPENLLET_VERDICT="consistent"
       fi
     else
       log "openllet FAILED/timeout on $REL"; OPENLLET_ROW="ERROR: timeout/failure"
