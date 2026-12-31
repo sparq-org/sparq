@@ -436,6 +436,12 @@ fn a_property_path_can_not_follow_a_magic_predicate() {
         assert!(error.contains("text#matches"), "{path}: {error}");
         assert!(error.contains("property path"), "{path}: {error}");
     }
+    // One step backwards is only another way to write a triple pattern.
+    let query = |pattern: &str| format!("{PREFIX} SELECT ?t WHERE {{ {pattern} }}");
+    let found = |pattern: &str| query_text(&g, &query(pattern), &idx).unwrap().rows;
+    let direct = found("?t text:matches \"fox\"");
+    assert!(!direct.is_empty());
+    assert_eq!(found("\"fox\" ^text:matches ?t"), direct);
     // Leaving out a predicate that no triple has changes nothing.
     assert_eq!(run("!text:matches").unwrap().rows.len(), 6);
     assert_eq!(

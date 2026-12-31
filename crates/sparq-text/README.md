@@ -72,7 +72,7 @@ let r = query_text(&graph, r#"
 
 - **`text:` magic predicates** — `text:matches` (AND), `text:matchesAny` (OR), `text:phrase` (adjacency), `text:near` (proximity/slop, relevance-ranked) with the
   `text:slop N` and `text:score ?s` companions. The query string must be a **constant**
-  literal, the match subject a variable, and an unknown `text:` IRI, or one in a property path, is a hard error. They also work inside `EXISTS` and `NOT EXISTS`,
+  literal, the match subject a variable, and an unknown `text:` IRI, or one in a property path other than `^`, is a hard error. They also work inside `EXISTS` and `NOT EXISTS`,
   and with a `DatasetIndex` in named graphs (`GRAPH <g>`, `GRAPH ?g`, `FROM`), with one ranking for all graphs of a search.
 - **Opt-in fuzzy search** — the default-OFF `fuzzy` feature adds `TextIndex::fuzzy(term, max_distance)` and `text:fuzzy`, backed by bounded deletion-neighbour candidates and exact Levenshtein verification (default one, hard cap two). sq-lsp7k.14
 - **BM25 ranking, exact-token semantics** — UAX #29 word segmentation + Unicode

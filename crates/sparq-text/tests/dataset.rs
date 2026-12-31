@@ -283,6 +283,31 @@ fn only_literals_of_present_triples_are_found() {
     assert!(index.default_graph().is_empty());
 }
 
+/// The same in graphs whose name is a blank node, which a query can't name one by one.
+#[test]
+fn a_literal_inside_a_triple_term_is_found_in_a_graph_without_a_name() {
+    let graph = load(
+        "<urn:s> <urn:p> <<( <urn:s> <urn:p> <<( <urn:s> <urn:q> \"ant one\" )>> )>> _:g .\n\
+         <urn:s> <urn:p> <<( <urn:s> <urn:q> \"ant two\" )>> _:h .\n\
+         <urn:s> <urn:p> \"ant three\" _:h .\n\
+         <urn:s> <urn:p> <<( <urn:s> <urn:q> \"ant two\" )>> <urn:g1> .\n",
+    );
+    let found = |word: &str| {
+        let query = format!(
+            "SELECT ?t (isBLANK(?g) AS ?b) {{ GRAPH ?g {{ ?t text:matches \"{word}\" }} }}"
+        );
+        search(&graph, &query)
+    };
+    let row = |text: &str, blank: bool| {
+        let texts = [Literal::from(text), Literal::from(blank)];
+        format!("{:?}", texts.map(|value| Some(Term::from(value))))
+    };
+    assert_eq!(found("one"), [row("ant one", true)]);
+    assert_eq!(found("two"), [row("ant two", false), row("ant two", true)]);
+    assert_eq!(found("three"), [row("ant three", true)]);
+    assert_eq!(found("ant").len(), 4);
+}
+
 /// What a `SERVICE` searches is for the other endpoint to say.
 #[test]
 fn the_pattern_of_a_service_stays_as_it_is() {
@@ -339,6 +364,12 @@ fn an_index_of_one_graph_does_not_search_others() {
             "{query}: {error}"
         );
     }
+    // Also if there is no other graph.
+    let lonely = load("<urn:s> <urn:p> \"ant\" .\n");
+    let query = "PREFIX text: <http://sparq.dev/text#> \
+                 SELECT * { GRAPH ?g { ?t text:matches \"ant\" } }";
+    let error = query_text(&lonely, query, &TextIndex::build(&lonely)).unwrap_err();
+    assert!(error.contains("pass a DatasetIndex"), "{error}");
     // Other patterns don't need it, also beside a search.
     let graph = load("<urn:s> <urn:p> \"ant\" .\n<urn:s> <urn:p> \"ant\" <urn:g1> .\n");
     let index = TextIndex::build(&graph);
@@ -445,6 +476,11 @@ fn the_budget_covers_the_search() {
     // Ten of "ant b1" and ten of "ant b10".
     assert_eq!(run(ants, &bytes(10 * 6 + 10 * 7)), Ok(()));
     assert_eq!(run(ants, &bytes(10 * 6 + 10 * 7 - 1)), error("max-bytes"));
+    // A text in another language is looked at too, but its bytes are not held.
+    let german = "?t text:matches \"ant\"@de";
+    assert_eq!(run(german, &rows(20)), Ok(()));
+    assert_eq!(run(german, &rows(19)), error("max-rows"));
+    assert_eq!(run(german, &bytes(0)), Ok(()));
     // One graph's copy for each of the others.
     let nested = "?t text:matches \"ant\" GRAPH ?h { ?u text:matches \"ant\" }";
     assert_eq!(run(nested, &rows(20 + 20 + 2 * 20)), Ok(()));
