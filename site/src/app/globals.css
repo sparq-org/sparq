@@ -521,6 +521,27 @@
     overflow-wrap: anywhere;
   }
 
+  /* These documents are far longer than a screen. On a first visit the browser lays out and paints
+     only the blocks near the screen, and reckons with a rough height for the others, until
+     components/scrolling-html.tsx has it do the rest. Links, the search in the page and printing find
+     every block as usual. When a block above the screen turns out taller or shorter, scroll anchoring
+     keeps the text in place, so this needs a browser that has it. The headings and the blocks of the
+     first screen always have their real height. */
+  @supports (overflow-anchor: auto) {
+    [data-late-layout] > :nth-child(n + 16):not(header, nav, section, h1, h2, h3, h4, h5, h6) {
+      content-visibility: auto;
+      contain-intrinsic-size: auto var(--rough-height, 6rem);
+      /* The focus ring of a link at the edge of a block. */
+      overflow-clip-margin: 0.5rem;
+    }
+    [data-late-layout] > :is(ul, ol) {
+      --rough-height: 18rem;
+    }
+    [data-late-layout] > :is(.table-scroll, figure, dl) {
+      --rough-height: 36rem;
+    }
+  }
+
   /* The document header: status line + title + metadata. */
   .spec-prose .spec-head {
     margin-bottom: 1.5rem;
