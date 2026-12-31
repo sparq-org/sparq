@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #8110, which is before it: they conflict",
+ "note": "conflicts with main, resolve it and get the new head reviewed",
  "side_check_ok": "",
- "state": "waiting"
+ "state": "stuck"
 }
