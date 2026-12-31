@@ -289,6 +289,9 @@ jobs:
           # needs: tools deletions **/package-lock.json **/Dockerfile*
           python3 scripts/tests/test_dependabot_coverage.py
 
+          # needs: tools deletions **/package-lock.json supply-chain/npm-advisories.md
+          python3 scripts/tests/test_npm_audit_scope.py
+
           # The checks of the Rust dependencies, against every lock.
           # needs: tools deletions dependencies vendor/zk-sdk/UPSTREAM.json
           python3 scripts/tests/test_rust_dependency_graphs.py
