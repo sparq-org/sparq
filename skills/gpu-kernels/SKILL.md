@@ -117,6 +117,7 @@ _(status: EXPERIMENTAL measurement prototype (roadmap T24d), `publish = false`, 
 per `research/gpu-verdict.md`. Verified against `crates/sparq-gpu/src/{lib,cpu}.rs` +
 README on branch `feat-skill-drift-catchup` (2026-06-16); workspace v0.1.0. Correctness is
 checked GPU-vs-CPU on random data + IEEE-754 edge cases (`tests/correctness.rs`, which
-skips when no adapter exists); `src/cpu.rs` holds the scalar oracles + single-thread
+skips when no adapter exists; on a machine without a GPU a software adapter such as Mesa's
+`mesa-vulkan-drivers` runs it); `src/cpu.rs` holds the scalar oracles + single-thread
 baselines. Nothing depends on this crate and it is NOT wired into the engine. Bench
 (`examples/gpu_bench.rs`) numbers are non-canonical and live in the verdict, not here.)_

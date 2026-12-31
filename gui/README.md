@@ -206,12 +206,23 @@ It shows kept and pruned sources, estimated rows and costs, and the requests and
 placement for each source. **No statistics** marks missing counts and any estimates that
 depend on them. It never executes the query.
 
+**ZK proofs** answers a SPARQL question with a proof instead of the data. The tab plays all
+three parts: it signs up to 60 facts from the workspace with a throwaway key, proves the
+answer, and checks the proof from what a verifier would receive. It shows what was sent, what
+stayed behind, and that an altered or repeated answer is refused. Facts that the credential
+cannot hold, such as doubles and geometries, are listed and left out. The method is the
+[post-quantum one](../crates/sparq-zk-exact-wasm/README.md). It supports part of SPARQL, and
+says when a question is unsupported or needs a proof that is too big. A worker does the
+computing, so **Stop** ends it at once. This is on the research track: it has had no
+external audit, and the zero knowledge of its proofs has no published proof.
+
 Build these tools' optional bundles from `js/` before building the GUI.
 
 ```sh
 npm run build:policy-wasm
 npm run build:prov-wasm
 npm run build:fedclient-wasm
+npm run build:zk-exact-wasm
 ```
 
 For **graph exploration**, the Graph view tool has two sides. *One query* draws a CONSTRUCT / DESCRIBE
@@ -239,7 +250,7 @@ The **file ingest library** is a shared zero-server multi-file upload harness fo
 
 **UI layer** — `<Dropzone>` (standalone dashed panel + keyboard-accessible button), `<DropTarget>` (wraps children as a drop surface with a hover overlay), and `useFileDrop` (raw drag/drop wiring for custom affordances). All three consume the same `IngestResult` contract, so callers surface accepted and rejected files identically.
 
-## Completion in the SPARQL editor
+## Completion and resource lookup
 
 `WorkbenchSparqlEditor` offers variables of the query, prefixes, and the dataset's IRIs, found by
 IRI, local name or label. This works in Query, Plan, Graph view, the query builder, lens editors
@@ -254,6 +265,14 @@ bundle, fetched by the first lookup. Both hosts use the same path, because both 
 in-tab store. The index covers the data as loaded: a term that occurs only in triples added by
 inference is not offered. Indexing runs on the page's own thread, so it is off above
 `MAX_INDEXED_QUADS`. Ctrl+Space and Alt+Down then say so.
+
+Two other places look up resources in the same index:
+
+- **Form fields that link to a resource** offer matches while a name or an IRI is typed, and Arrow
+  down lists them without typing. With `sh:class` or `dash:rootClass`, a field offers only what
+  `lib/term-choices.ts` selects for it, by the class hierarchy in the default graph. A new IRI can
+  still be typed.
+- **The Cmd-K palette** lists matching resources below its commands, and opens one in Browse.
 
 ## Reading an imported file again (`lib/local-files.ts`)
 
@@ -355,8 +374,7 @@ loaders, and the result-shaping helpers — the **same package the site uses** �
 
 No performance number is baked in — the status bar shows the **measured** latency of the query you
 just ran, labelled as such (this work box / CI runner is non-canonical). The ZK/MPC tools are
-**research-grade and not externally audited** (the v1 ZK verifier is internally re-audited only,
-external accredited-cryptographer sign-off is pending; `sparq-mpc` is honest-majority semi-honest
-only, and the site's MPC demo is an in-tab JS simulation, not live MPC) — the tool stubs carry
-those caveats verbatim and never present either as a settled cryptographic guarantee. A
+**research-grade and not externally audited** (`sparq-mpc` is honest-majority semi-honest
+only, and the site's MPC demo is an in-tab JS simulation, not live MPC) — the ZK tool and the MPC
+stub carry those caveats and never present either as a settled cryptographic guarantee. A
 `walkthrough`/`soon` tool is never silently dressed up as `live`.

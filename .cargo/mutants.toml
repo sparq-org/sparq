@@ -19,6 +19,9 @@
 #     they carry floor:0 there.
 #   • The *-wasm / sparq-py crates are excluded: wasm32 / pyo3 targets are not the host
 #     test profile cargo-mutants drives, and sparq-bench is a harness crate with no tests.
+#   • sparq-substrate's src/overhead.rs is a benchmark that happens to live in the crate: it
+#     times each kernel against a second copy of it, and only the example and its own feature
+#     compile it.
 # These are FILE globs (cargo-mutants matches globs containing a slash against the whole
 # path). Per-crate scoping in CI is done with `--package`; these globs are the belt-and-
 # braces so an accidental `--test-workspace` run still skips them.
@@ -29,6 +32,7 @@ exclude_globs = [
     "crates/sparq-py/**",
     "crates/sparq-bench/**",
     "crates/*-wasm/**",
+    "crates/sparq-substrate/src/overhead.rs",
 ]
 
 # EXCLUDE-BY-NAME (regex over the mutant descriptions `--list` shows): cargo-mutants
@@ -37,8 +41,14 @@ exclude_globs = [
 # but we additionally exclude mutations of the panic/invariant CONSTRUCTORS so a
 # defensive `assert!`/`debug_assert!` invariant arm is not counted as an "untested"
 # survivor. Matched against the names printed by `cargo mutants --list`.
+#
+# The `kani_proofs` modules are compiled only by `cargo kani`, so no test can notice a change
+# in them. The pattern matches functions. A module with constants that compute something
+# also carries `#[cfg_attr(test, mutants::skip)]`, which cargo-mutants reads by name; the
+# compiler never sees it, because no build sets `kani` and `test` together.
 exclude_re = [
     "replace .* with Default::default\\(\\) in .*unreachable",
+    "\\bkani_proofs::",
 ]
 
 # Generated / derive code: cargo-mutants does not mutate `#[derive(...)]` expansions

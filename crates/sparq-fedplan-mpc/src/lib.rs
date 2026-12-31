@@ -80,9 +80,11 @@ constraint C-A — and the authenticated-input attestation stay deferred and aud
   [`combination`]). It is selection plumbing — **not** a cryptographic guarantee; runs NO MPC,
   makes NO privacy/soundness claim. See [`combination`].
 * [`route_live_combinations`] (**Phase 6 into Phase 3**) — enumerates the combinations that the
-  prune does not prove dead, up to a limit, and routes the operators for those. Its
-  [`LiveRouting::live`] list is what an executor has to evaluate; `sparq-mpc`'s pipeline does not
-  take such a list yet. See [`live`].
+  prune does not prove dead, up to a limit, and routes the operators for those.
+  [`LiveRouting::holders_to_ask`] tells
+  [`run_federated_by_pattern`](sparq_mpc::run_federated_by_pattern) which holders to ask for each
+  pattern, so that nobody discloses rows that only a dead combination needs. The MPC part of that
+  pipeline costs the same as before. See [`live`].
 * [`commit_plan`] + [`revalidate_plan`] (**Phase 5a, implemented**, sq-1fo4) — `commit_plan`
   reduces the produced plan — the Phase-2 per-pattern source assignment, the Phase-3
   disclosed/hidden route with the predicates each operator reads, and the Phase-4 declared
