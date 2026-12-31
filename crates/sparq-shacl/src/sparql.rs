@@ -9,7 +9,7 @@
 //! Message precedence is solution, constraint/validator, component, then shape;
 //! literal metadata and result-variable template substitutions are retained.
 
-use crate::model::SparqlConstraint;
+use crate::model::{Shape, SparqlConstraint};
 use crate::report::ValidationResult;
 use crate::view::{GraphView, PredicateRanges, MIN_RANGE_PROBES, ROWS_PER_FOCUS};
 use oxrdf::{Term, Variable};
@@ -251,9 +251,8 @@ impl IndexedExists {
             return None;
         }
         let mut row = [Some(GraphView::new(ranges.data).term_of(fid))];
-        let fields = self
-            .columns
-            .fields(&mut row, None, constraint.message.as_deref());
+        let message = constraint.message.as_deref();
+        let fields = self.columns.fields(&mut row, message);
         Some((row[0].take().expect("bound ?this"), fields))
     }
 }
@@ -483,7 +482,7 @@ impl IndexedSelect {
             if self.columns.names.len() == 2 {
                 row[1] = Some(data.dict().term(object));
             }
-            if let Some(fields) = self.columns.focus_fields(&mut row, focus, constraint) {
+            if let Some(fields) = self.columns.focus_fields(&mut row, constraint) {
                 // Matches for one focus are adjacent. Move its binding into
                 // the last result so the next focus starts with an empty slot.
                 let node = if pairs.peek().is_none_or(|&(next, _)| next != fid) {
@@ -629,7 +628,7 @@ impl PreparedSparql {
         let messages = crate::functions::messages(&constraint.node);
         let columns = SolutionColumns::new(&result.vars, messages);
         for mut row in result.rows {
-            if let Some(fields) = columns.focus_fields(&mut row, Some(focus), constraint) {
+            if let Some(fields) = columns.focus_fields(&mut row, constraint) {
                 out.push(make_result(fields));
             }
         }
@@ -678,7 +677,7 @@ impl PreparedSparql {
                 // Templates can reference any binding. Move ?this into the map
                 // only after expanding them, and skip rows without a group key.
                 let fields = (!columns.failure(&row))
-                    .then(|| columns.fields(&mut row, None, constraint.message.as_deref()));
+                    .then(|| columns.fields(&mut row, constraint.message.as_deref()));
                 let Some(this) = row.get_mut(tpos).and_then(Option::take) else {
                     continue;
                 };
@@ -744,24 +743,17 @@ impl SolutionColumns {
     fn focus_fields(
         &self,
         row: &mut [Option<Term>],
-        focus: Option<&Term>,
         constraint: &SparqlConstraint,
     ) -> Option<ResultFields> {
         if self.failure(row) {
             crate::functions::record_failure(&constraint.node);
             return None;
         }
-        Some(self.fields(row, focus, constraint.message.as_deref()))
+        Some(self.fields(row, constraint.message.as_deref()))
     }
 
-    /// SHACL §5.2.2 and §6.3 share the same solution mapping. A single-focus
-    /// evaluation supplies the focus explicitly. Batches read it from ?this.
-    fn fields(
-        &self,
-        row: &mut [Option<Term>],
-        focus: Option<&Term>,
-        fallback: Option<&str>,
-    ) -> ResultFields {
+    /// SHACL §5.2.2 and §6.3 share the same solution mapping.
+    fn fields(&self, row: &mut [Option<Term>], fallback: Option<&str>) -> ResultFields {
         let limits = crate::limits::Limits::current();
         if !limits.count([], 0) {
             return ResultFields::default(); // The results are not used.
@@ -777,14 +769,8 @@ impl SolutionColumns {
             .or_else(|| fallback.map(|m| substitute(m, &self.names, row)))
             .unwrap_or_else(|| "Violates SPARQL-based constraint".into());
 
-        // Only an absent projection defaults to the focus. A projected but
-        // unbound ?value stays absent. Take bindings after all substitutions.
-        let value = match self.value {
-            Some(i) => row.get_mut(i).and_then(Option::take),
-            None => focus
-                .or_else(|| self.this.and_then(|i| row.get(i)?.as_ref()))
-                .cloned(),
-        };
+        // Take bindings after all substitutions.
+        let value = self.value.and_then(|i| row.get_mut(i)?.take());
         let path = match self.path.and_then(|i| row.get_mut(i)?.take()) {
             Some(Term::NamedNode(n)) => Some(crate::path::Path::Predicate(n.into_string())),
             _ => None,
@@ -940,10 +926,20 @@ fn expression_mentions(e: &Expression, name: &str) -> bool {
 /// the shape-owned fields (focus node, source shape/component, severity, messages).
 #[derive(Clone, Default)]
 pub(crate) struct ResultFields {
-    pub value: Option<Term>,
+    /// The binding of `?value`, see [`Self::take_value`].
+    value: Option<Term>,
     pub path: Option<crate::path::Path>,
     pub default_message: String,
     pub messages: Vec<Term>,
+}
+
+impl ResultFields {
+    /// `sh:value`: the binding of `?value`, else the value node. In a node shape
+    /// that is the focus node. In a property shape no single one is meant.
+    pub(crate) fn take_value(&mut self, shape: &Shape, focus: &Term) -> Option<Term> {
+        let value_node = || shape.path.is_none().then(|| focus.clone());
+        self.value.take().or_else(value_node)
+    }
 }
 
 /// (sq-rnkdh) A parsed SHACL 1.2 **SPARQL-based node expression**
@@ -2354,7 +2350,7 @@ pub(crate) fn select_validate(
             crate::functions::record_failure(focus);
             continue;
         }
-        let fields = columns.fields(&mut row, Some(focus), None);
+        let fields = columns.fields(&mut row, None);
         out.push(make_result(fields));
     }
 }
@@ -3172,7 +3168,7 @@ mod tests {
             };
             let templates = [iri("urn:ignored"), fallback.into()];
             let columns = SolutionColumns::new(&vars[..row.len()], templates);
-            let fields = columns.fields(&mut row, None, None);
+            let fields = columns.fields(&mut row, None);
             assert_eq!(fields.default_message, expected);
             assert_eq!(
                 fields.messages,
@@ -3180,12 +3176,7 @@ mod tests {
                     Literal::new_language_tagged_literal(expected, "fr").unwrap()
                 )]
             );
-            let expected_value = if project {
-                bound.then(|| iri("urn:v"))
-            } else {
-                Some(focus.clone())
-            };
-            assert_eq!(fields.value, expected_value);
+            assert_eq!(fields.value, (project && bound).then(|| iri("urn:v")));
             assert!(matches!(fields.path, Some(crate::path::Path::Predicate(p)) if p == "urn:p"));
             assert!(row[0].is_none() && row.get(3).is_none_or(Option::is_none));
             assert_eq!(row[1].as_ref(), Some(&focus));
@@ -3221,7 +3212,7 @@ mod tests {
         ] {
             let mut row = [other, Some(iri("urn:f"))];
             let expected = [&rtl, &typed].map(|l| substitute_literal(l, &columns.names, &row));
-            let fields = columns.fields(&mut row, None, None);
+            let fields = columns.fields(&mut row, None);
             assert_eq!(fields.messages, expected);
             let repeated = match &row[0] {
                 Some(t) => term_lexical(t).repeat(2),

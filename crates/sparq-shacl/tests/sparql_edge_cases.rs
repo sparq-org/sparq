@@ -9,6 +9,7 @@
 //! through the public `validate` API over real Turtle shapes — the real path, no
 //! mocks.
 
+use oxrdf::Term;
 use sparq_core::Graph;
 use sparq_shacl::validate;
 
@@ -74,35 +75,57 @@ fn sh_sparql_default_message_when_none_supplied() {
     );
 }
 
-/// A `sh:sparql` SELECT that projects `?value` but leaves it UNBOUND on the
-/// solution row reports NO sh:value (None), not the focus node — distinguishing
-/// "value projected but unbound" from "value not projected".
+/// `sh:value` is the binding of `?value`, else the value node (SHACL SPARQL
+/// Extensions, "Mapping of Solution Bindings to Result Properties"). A node shape
+/// has one value node, the focus node. For a property shape the text names none.
 #[test]
-fn sh_sparql_value_projected_but_unbound_is_none() {
-    let shapes = format!(
-        r#"{PREFIXES}
-        ex:S a sh:NodeShape ;
-          sh:targetNode ex:bob ;
-          sh:sparql [
-            sh:select """
-              SELECT $this ?value WHERE {{
-                $this <http://example.org/flag> ?x .
-                OPTIONAL {{ $this <http://example.org/missing> ?value }}
-              }}
-            """ ;
-          ] .
-    "#
-    );
-    let data = "@prefix ex: <http://example.org/> . ex:bob ex:flag \"on\" .";
-    let r = run(data, &shapes);
-    assert!(!r.conforms, "{}", r.to_text());
-    assert_eq!(r.results.len(), 1, "{}", r.to_text());
-    // ?value is projected but the OPTIONAL did not bind it -> no sh:value.
-    assert!(
-        r.results[0].value.is_none(),
-        "a projected-but-unbound ?value must yield None, got {:?}",
-        r.results[0].value
-    );
+fn a_result_without_a_binding_of_value_has_the_value_node() {
+    const P: &str = "$this <http://example.org/p> ?x";
+    let unbound = format!("OPTIONAL {{ $this <http://example.org/missing> ?value }} {P}");
+    // The last one is evaluated for each focus node, the others for all at once.
+    let selects = [
+        (format!("$this WHERE {{ {P} }}"), None),
+        (format!("$this ?value WHERE {{ {P} }}"), None),
+        (format!("$this ?value WHERE {{ {unbound} }}"), None),
+        (format!("$this (?x AS ?value) WHERE {{ {P} }}"), Some("1")),
+        (format!("$this WHERE {{ {P} }} LIMIT 1"), None),
+    ];
+    let names: Vec<String> = (0..12).map(|i| format!("ex:n{i}")).collect();
+    for (select, value) in &selects {
+        // The declarations of the shape, how it reads the query, and whether it is a node shape.
+        for (shape, component, node_shape) in [
+            ("a sh:NodeShape", false, true),
+            ("a sh:PropertyShape ; sh:path ex:p", false, false),
+            ("a sh:NodeShape", true, true),
+            ("a sh:PropertyShape ; sh:path ex:p", true, false),
+        ] {
+            let query = if component {
+                let kind = if node_shape { "node" } else { "property" };
+                format!(
+                    "ex:on true . ex:Component a sh:ConstraintComponent ; \
+                     sh:parameter [ sh:path ex:on ] ; \
+                     sh:{kind}Validator [ a sh:SPARQLSelectValidator ; sh:select \"SELECT {select}\" ] ."
+                )
+            } else {
+                format!("sh:sparql [ sh:select \"SELECT {select}\" ] .")
+            };
+            for foci in [&names[..1], &names] {
+                let targets = foci.join(", ");
+                let shapes = format!("{PREFIXES} ex:S {shape} ; sh:targetNode {targets} ; {query}");
+                let data: String = foci.iter().map(|n| format!("{n} ex:p 1 . ")).collect();
+                let r = run(&format!("{PREFIXES} {data}"), &shapes);
+                assert_eq!(r.results.len(), foci.len(), "{shapes}\n{}", r.to_text());
+                for result in &r.results {
+                    let actual = result.value.as_ref().map(|v| match v {
+                        Term::Literal(l) => l.value().to_owned(),
+                        other => other.to_string(),
+                    });
+                    let focus = node_shape.then(|| result.focus_node.to_string());
+                    assert_eq!(actual, value.map(str::to_owned).or(focus), "{shapes}");
+                }
+            }
+        }
+    }
 }
 
 /// A `?path` binding that is an IRI maps to `sh:resultPath` (a predicate path); a

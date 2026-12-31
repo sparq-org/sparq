@@ -2964,7 +2964,7 @@ impl<'a> Validator<'a> {
         sid: usize,
         idx: usize,
         focus: Term,
-        fields: crate::sparql::ResultFields,
+        mut fields: crate::sparql::ResultFields,
     ) -> ValidationResult {
         let shape = &shapes.shapes[sid];
         let constraint = &shapes.sparql[idx];
@@ -2976,11 +2976,11 @@ impl<'a> Validator<'a> {
             .clone()
             .unwrap_or_else(|| shape.severity.clone());
         crate::limits::Limits::current().counted(ValidationResult {
+            value: fields.take_value(shape, &focus),
             focus_node: focus,
             // A bound ?path overrides the shape's path; otherwise inherit the
             // (property-shape) path, if any.
             path: fields.path.or_else(|| shape.path.clone()),
-            value: fields.value,
             source_shape: shape.node.clone(),
             // (sq-mue75) stamp the originating `sh:SPARQLConstraint` node
             // onto each result as `sh:sourceConstraint` (SHACL §5.2.2).
@@ -3297,11 +3297,11 @@ impl<'a> Validator<'a> {
                     &bindings,
                     variables.shapes_graph,
                     messages,
-                    |fields| {
+                    |mut fields| {
                         limits.counted(ValidationResult {
                         focus_node: focus.clone(),
+                        value: fields.take_value(shape, focus),
                         path: fields.path.or_else(|| shape_path.clone()),
-                        value: fields.value,
                         source_shape: shape_node.clone(),
                         // A SPARQL-based constraint COMPONENT has no single
                         // `sh:SPARQLConstraint` node (sq-mue75).

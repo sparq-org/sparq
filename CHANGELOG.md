@@ -463,6 +463,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has other statements too, such as an `rdfs:comment`. Before, the order of the statements
   decided whether the call was read or refused as unsupported.
 
+- **sparq-shacl:** the result of a SPARQL-based constraint has the right `sh:value` when the
+  query gives none. In a node shape that is the focus node, also when `?value` is selected
+  but unbound. In a property shape the result has no `sh:value`; before, it was the focus node.
+
 - **sparq-server:** with the `brtpf` feature, a binding can hold a literal that contains
   spaces, and the page links of a `GET /tpf` response keep its `values` parameter. Before,
   the first was refused and every page after the first was unrestricted.

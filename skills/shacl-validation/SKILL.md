@@ -446,9 +446,9 @@ for r in &report.results {
 runs per focus node with `$this` pre-bound (and `$PATH` on property shapes), and EACH
 returned solution with `failure` other than boolean true is one violation. A true
 `failure` binding makes strict validation return `Err`; lenient validation records
-a diagnostic and omits that row. `?value`→`sh:value` (defaults to the focus node
-when unprojected), `?path`→`sh:resultPath`, `?message`→`sh:resultMessage`; `{?var}` /
-`{$var}` templating in messages. A bound `?message` takes priority over constraint
+a diagnostic and omits that row. `?value`→`sh:value` (unbound or not selected: the focus
+node in a node shape, no `sh:value` in a property shape), `?path`→`sh:resultPath`,
+`?message`→`sh:resultMessage`; `{?var}` / `{$var}` templating in messages. A bound `?message` takes priority over constraint
 or validator messages, then component messages, then shape messages. Language tags
 are retained. `$currentShape` and `$shapesGraph` are pre-bound for `sh:sparql` and for the
 validators of custom components, unless the component has a parameter of that name;
