@@ -619,27 +619,25 @@ mod output {
             Ok(())
         }
 
-        /// Adds one framed referrer to this node's `@reverse` map under `property`.
-        pub(super) fn append_reverse(&mut self, budget: &mut Budget, property: &str, item: Out) -> Result<(), JsonLdError> {
+        /// Adds the framed nodes of the array `framed` to this node's `@reverse` map under
+        /// `property`, which is there from then on, also when `framed` is empty.
+        pub(super) fn append_reverse(&mut self, budget: &mut Budget, property: &str, framed: Out) -> Result<(), JsonLdError> {
             if self.0.get("@reverse").is_none() {
                 budget.charge("@reverse".len() + 8 + NODE_BYTES)?;
                 self.0.set("@reverse", Json::obj());
             }
-            if let Some(rev) = self.0.get_mut("@reverse") {
-                let mut map = Out(std::mem::take(rev));
-                let added = map.append(budget, Some(property), item);
-                *rev = map.0;
-                added?;
+            let Some(reverse) = self.0.get_mut("@reverse") else {
+                return Ok(());
+            };
+            if reverse.get(property).is_none() {
+                budget.charge(property.len() + 8 + NODE_BYTES)?;
+                reverse.set(property, Json::Arr(Vec::new()));
+            }
+            if let (Some(Json::Arr(nodes)), Json::Arr(framed)) = (reverse.get_mut(property), framed.0) {
+                budget.charge(8 * framed.len())?;
+                nodes.extend(framed);
             }
             Ok(())
-        }
-
-        /// The items of this array.
-        pub(super) fn into_items(self) -> Vec<Out> {
-            match self.0 {
-                Json::Arr(items) => items.into_iter().map(Out).collect(),
-                _ => Vec::new(),
-            }
         }
 
         /// The finished output.
@@ -1134,19 +1132,17 @@ fn match_frame(
             for (reverse_prop, subframe) in rprops {
                 let referrers = st.referrers(maps, reverse_prop, &id)?;
                 for sid in referrers {
-                    let mut tmp = Out::array(&mut st.budget)?;
+                    let mut framed = Out::array(&mut st.budget)?;
                     match_frame(
                         maps,
                         st,
                         &[sid],
                         subframe,
-                        &mut tmp,
+                        &mut framed,
                         Some(reverse_prop),
-                        embedded,
+                        true,
                     )?;
-                    for item in tmp.into_items() {
-                        output.append_reverse(&mut st.budget, reverse_prop, item)?;
-                    }
+                    output.append_reverse(&mut st.budget, reverse_prop, framed)?;
                 }
             }
         }

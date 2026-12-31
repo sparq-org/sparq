@@ -466,13 +466,23 @@ impl Ctx {
         }
     }
 
-    /// Fails if `value` would be written under its full IRI while that is also a term, one whose
-    /// `@container` or `@json` type reads the value differently.
+    /// Fails if `value` would be written under its full IRI while that is also a term, one that
+    /// has no IRI, is a reverse property, or whose `@container` or `@json` type reads the value
+    /// differently.
     fn check_term_holds(&self, key: &str, compacted: &str, value: &Json) -> Result<(), JsonLdError> {
         if key != compacted || value.get("@preserve").is_some() {
             return Ok(());
         }
         match self.active.term_definition(key) {
+            // JSON-LD 1.0 has no such error (W3C frame/t0010).
+            Some(def)
+                if self.mode != ProcessingMode::JsonLd10 && (def.iri() != Some(key) || def.is_reverse()) =>
+            {
+                Err(JsonLdError::with_detail(
+                    E::IriConfusedWithPrefix,
+                    format!("{key} is a term that stands for something else"),
+                ))
+            }
             Some(def) if !term_holds(&self.active, def, value) => Err(JsonLdError::with_detail(
                 E::InvalidSetOrListObject,
                 format!("the term {key} would change a value of its IRI"),
@@ -1745,7 +1755,9 @@ fn value_compact(cur: &Ctx, active_property: Option<&str>, value: &Json, index_k
     };
     if let Some(v) = value.get("@value") {
         if !matches!(v, Json::Str(_)) {
-            return if index_ok && !coerces(false) { Some(v.clone()) } else { None };
+            // Nor could it say the direction. (The text drops it.)
+            let bare = index_ok && !coerces(false) && value.get("@direction").is_none();
+            return bare.then(|| v.clone());
         }
         if coerces(true) {
             return None;

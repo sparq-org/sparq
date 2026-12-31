@@ -15,6 +15,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   node (framing), index, id, type and language maps with many keys (compaction), many values of one
   property (`from_rdf`) and nodes with many properties. (#2874)
 
+### Fixed
+
+- **sparq-jsonld:** documents that the JSON-LD 1.1 specification reads or writes differently,
+  found by comparing random documents with jsonld.js. (#2874)
+  - A prefix may have a name that is no URI scheme, such as `my_terms:name`. Before, such names
+    were resolved against the base IRI or left out of the RDF.
+  - The definition of a `@reverse` term may have a scoped `@context`, which used to be ignored. An
+    unknown or invalid entry in it is now an error, as in other definitions.
+  - A value object with entries that are not allowed is an error also at the top level and in
+    `@graph`, where it used to be dropped.
+  - `@included` without items stays in the expanded document.
+  - Compaction keeps the `@direction` of numbers and booleans. It fails with
+    `IRI confused with prefix`, instead of losing the value, where a property would be written as an
+    IRI that the context defines as a term with another meaning.
+  - A frame with `@reverse` lists every node that refers to the framed one. Those already embedded
+    elsewhere, and the node itself, were left out, and `@embed` had no effect there.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
