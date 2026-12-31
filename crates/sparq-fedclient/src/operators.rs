@@ -2232,7 +2232,14 @@ mod tests {
             var("o"),
         )]);
         // A descriptor that does NOT declare ex/p ⇒ the source is NOT retained for the leaf.
-        let descriptors = [SourceDescriptor::builder(SourceId::new("A")).total_triples(10).build()];
+        let descriptors = [SourceDescriptor::builder(SourceId::new("A"))
+            .predicate(sparq_fedplan::PredPartition {
+                predicate: "http://ex/other".into(),
+                triples: 10,
+                distinct_subjects: 10,
+                distinct_objects: 10,
+            })
+            .build()];
         let sel = select_sources(&bgp, &descriptors);
         assert!(
             sel.first().map(|ps| ps.candidates.is_empty()).unwrap_or(true),

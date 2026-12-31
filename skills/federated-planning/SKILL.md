@@ -51,6 +51,10 @@ let src = SourceDescriptor::builder(SourceId::new("https://a.example/sparql"))
 let parsed = SourceDescriptor::from_void_nt(SourceId::new("https://b.example/sparql"), nt)?;
 ```
 
+`from_void_nt` takes the counts from the dataset's own partitions. Partitions of a class, of a
+`void:subset` or of a characteristic set count a part of the triples; they are read only for a
+property or class that the dataset's own partitions leave out. Nodes may be blank or have IRIs.
+
 Read the partitions back with `predicate(iri)` / `class(iri)`, or all of them with `predicates()` /
 `classes()`, which iterate in no particular order.
 
@@ -99,10 +103,11 @@ let selection = select_sources(&bgp, &sources);
 
 **Recall-safety invariant:** a source is pruned for a pattern *only when the descriptor
 proves it holds no matching triple*. A missing predicate partition prunes a bound
-predicate, except `rdf:type` when the source declares any class partition.
+predicate, except `rdf:type` when the source declares any class partition. A source
+without any predicate partition is kept: its properties are unknown.
 A declared class section excludes absent classes. An absent subject or object authority
 prunes *only* when the authority set is complete. On any uncertainty — open predicate, incomplete authority set, absent
-class section — the source is **kept**. The cardinality estimate never prunes (a source
+property or class section — the source is **kept**. The cardinality estimate never prunes (a source
 with a tiny or zero estimate is still retained). This is HiBISCuS's design goal: maximise
 pruning subject to never losing a result.
 

@@ -17,6 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
 
+### Fixed
+
+- **sparq-fedplan:** `SourceDescriptor::from_void_nt` reads the counts of a property and a class
+  from the partitions of the dataset. The statistics of characteristic sets, which
+  `sparq-server` writes into the same document, no longer replace them, nor do partitions of a
+  class or a subset. Partitions and datasets may have IRIs or be blank nodes.
+  `select_sources` keeps a source whose description lists no properties; it left such a source
+  out of every pattern with a property, and its answers were missing.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
