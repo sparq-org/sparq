@@ -1,0 +1,14 @@
+{
+ "pr": 8335,
+ "sha": "3ce9d066735ad1b55f6d0d81f5c599920dfb1149",
+ "title": "test(reason): notice planted faults in the OWL 2 DL modules, explanations and Datalog",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG4qjSbLPtj38wduQjo8Kw4q",
+ "joined": "2026-12-31T04:08:07.404740+00:00",
+ "hold_from": "2026-12-31T04:08:07.404740+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
