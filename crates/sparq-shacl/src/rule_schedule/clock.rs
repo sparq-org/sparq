@@ -53,4 +53,22 @@ mod tests {
         );
         assert!(rendered.matches("2001-01-01T00:00:00Z").count() >= 7);
     }
+
+    #[cfg(feature = "shacl-af")]
+    #[test]
+    fn a_clock_is_needed_only_for_queries_that_read_it() {
+        for (body, expected) in [
+            ("?s ?p ?o", false),
+            ("BIND('NOW()' AS ?o)", false),
+            ("BIND(NOW() AS ?o)", true),
+            (
+                "?s ?p ?o FILTER EXISTS { ?s ?p ?t FILTER(?t < NOW()) }",
+                true,
+            ),
+        ] {
+            let text = format!("CONSTRUCT {{ ?s ?p ?o }} WHERE {{ {body} }}");
+            let query = spargebra::SparqlParser::new().parse_query(&text).unwrap();
+            assert_eq!(needed(&query), expected, "{body}");
+        }
+    }
 }

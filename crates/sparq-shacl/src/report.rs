@@ -64,9 +64,10 @@ pub struct ValidationResult {
     /// (`sh:sourceConstraint`): the `sh:SPARQLConstraint` node (the object of
     /// `sh:sparql`). SHACL §5.2.2 stamps this on `sh:sparql` results so a report
     /// can point at the exact constraint, distinct from `sh:sourceShape` (the
-    /// shape) and `sh:sourceConstraintComponent`. `None` for every non-`sh:sparql`
+    /// shape) and `sh:sourceConstraintComponent`. For `sh:expression` it is the node
+    /// expression, and for `sh:nodeByExpression` the computed shape. `None` for every other
     /// component (Core constraints and SPARQL-based constraint COMPONENTS have no
-    /// single `sh:SPARQLConstraint` node, so the spec omits it there).
+    /// single constraint node, so the spec omits it there).
     pub source_constraint: Option<Term>,
     /// The constraint-component IRI (e.g. `sh:MinCountConstraintComponent`).
     pub source_component: String,
@@ -450,8 +451,8 @@ fn write_result_node(out: &mut String, r: &ValidationResult) {
     // A blank-node source shape has no graph-independent identity; emit its
     // label so the report stays self-consistent and parseable.
     let _ = writeln!(out, "    sh:sourceShape {} ;", r.source_shape);
-    // (sq-mue75) `sh:sourceConstraint` — the originating
-    // `sh:SPARQLConstraint` node, present only on `sh:sparql` results.
+    // (sq-mue75) `sh:sourceConstraint` — the originating `sh:SPARQLConstraint` node, or
+    // the node expression or computed shape of an expression constraint.
     if let Some(c) = &r.source_constraint {
         let _ = writeln!(out, "    sh:sourceConstraint {c} ;");
     }
@@ -642,6 +643,43 @@ mod tests {
                 "  ]\n",
                 "}"
             )
+        );
+    }
+
+    #[test]
+    fn json_separates_results_and_diagnostics() {
+        let one = |name: &str| {
+            result(
+                iri(&format!("{EX}{name}")),
+                None,
+                None,
+                "MinCountConstraintComponent",
+                "Violation",
+                vec![],
+            )
+        };
+        let note = |message: &str| ShapeDiagnostic {
+            source_shape: iri(&format!("{EX}Shape")),
+            source_component: format!("{EX}pattern"),
+            message: message.into(),
+        };
+        let report = ValidationReport::with_diagnostics(
+            vec![one("a"), one("b"), one("c")],
+            vec![note("first"), note("second"), note("third")],
+            SeverityPolicy::Shacl12,
+            None,
+        );
+        let json: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
+        let texts = |list: &str, key: &str| -> Vec<String> {
+            let items = json[list].as_array().unwrap().iter();
+            items
+                .map(|item| item[key].as_str().unwrap().replace(EX, ""))
+                .collect()
+        };
+        assert_eq!(texts("results", "focusNode"), ["a", "b", "c"]);
+        assert_eq!(
+            texts("diagnostics", "message"),
+            ["first", "second", "third"]
         );
     }
 

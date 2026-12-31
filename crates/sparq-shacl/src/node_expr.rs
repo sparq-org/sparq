@@ -53,6 +53,9 @@ pub(crate) enum NodeExpr {
 /// `focusNode` always denotes the current focus. An absent name has no output.
 pub type Scope = FxHashMap<String, Vec<Term>>;
 
+/// Why an expression that uses the focus node fails where there is none.
+pub(super) const NO_FOCUS: &str = "The expression needs a focus node";
+
 /// Internal scope retains RDF argument keys separately from string variable names.
 #[derive(Default)]
 pub(super) struct EvalScope {
@@ -78,6 +81,36 @@ thread_local! {
     static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// A node expression of a shape.
+#[derive(Debug, Clone)]
+pub(crate) enum Computed {
+    /// A SPARQL-based one, which can run for many focus nodes at once.
+    Query(Box<crate::sparql::PreparedSelectExpr>),
+    #[cfg(feature = "shacl-af")]
+    Expression(NodeExpr),
+}
+
+impl Computed {
+    /// The output nodes for `focus`. An evaluation failure gives none and is recorded.
+    #[cfg_attr(not(feature = "shacl-af"), allow(unused_variables))]
+    pub(crate) fn eval(
+        &self,
+        view: &GraphView,
+        model: &ShapesModel,
+        focus: &Term,
+        severity: SeverityPolicy,
+    ) -> Vec<Term> {
+        let graph = view.graph();
+        match self {
+            Self::Query(query) => query.eval(graph, focus),
+            #[cfg(feature = "shacl-af")]
+            Self::Expression(expr) => {
+                expr.eval(graph, view, model, focus, &Scope::default(), severity)
+            }
+        }
+    }
+}
+
 impl NodeExpr {
     #[cfg(feature = "shacl-af")]
     pub(crate) fn eval(
@@ -93,7 +126,7 @@ impl NodeExpr {
             graph,
             view,
             model,
-            focus,
+            Some(focus),
             &EvalScope {
                 variables: scope.clone(),
                 ..Default::default()
@@ -108,12 +141,26 @@ impl NodeExpr {
         }
     }
 
+    /// The output nodes, or why the evaluation failed. A global rule has no focus node.
+    #[cfg(feature = "shacl-af")]
+    pub(crate) fn output(
+        &self,
+        view: &GraphView,
+        model: &ShapesModel,
+        focus: Option<&Term>,
+        severity: SeverityPolicy,
+    ) -> Result<Vec<Term>, String> {
+        let scope = EvalScope::default();
+        self.try_eval(view.graph(), view, model, focus, &scope, severity)
+    }
+
+    /// Without a `focus`, an expression that uses it is a failure.
     pub(super) fn try_eval(
         &self,
         graph: &Graph,
         view: &GraphView,
         model: &ShapesModel,
-        focus: &Term,
+        focus: Option<&Term>,
         scope: &EvalScope,
         severity: SeverityPolicy,
     ) -> Result<Vec<Term>, String> {
@@ -129,7 +176,7 @@ impl NodeExpr {
         DEPTH.with(|d| d.set(d.get() + 1));
         let _guard = Guard;
         Ok(match self {
-            Self::This => vec![focus.clone()],
+            Self::This => vec![focus.ok_or(NO_FOCUS)?.clone()],
             Self::Constant(t) => vec![t.clone()],
             Self::Path {
                 nodes,
@@ -139,6 +186,15 @@ impl NodeExpr {
                 let starts = nodes.try_eval(graph, view, model, focus, scope, severity)?;
                 if *single && starts.len() > 1 {
                     return Err("Path focus must have at most one node".into());
+                }
+                #[cfg(feature = "shacl-af")]
+                if let (true, [start]) = (*single, &starts[..]) {
+                    let derived = crate::derived::Derived {
+                        view,
+                        model,
+                        severity,
+                    };
+                    return derived.path_values(path, start);
                 }
                 crate::view::dedup(starts.iter().flat_map(|s| path.values(view, s)))
             }
@@ -218,7 +274,8 @@ pub(crate) fn eval_function_body(
             })
             .collect(),
     };
-    expr.try_eval(data, &GraphView::new(data), model, focus, &scope, severity)
+    let view = GraphView::new(data);
+    expr.try_eval(data, &view, model, Some(focus), &scope, severity)
 }
 
 /// Parses a shared node expression value (see [`NodeExpr`]).
@@ -269,8 +326,12 @@ fn parse_blank_node_expr(g: &GraphView, model: &ShapesModel, node: &Term) -> Opt
         return Some(NodeExpr::List(members));
     }
     // An empty blank node `[]` (no predicates) is the EMPTY node expression.
-    if g.predicate_objects(node).is_empty() {
+    let properties = g.predicate_objects(node);
+    if properties.is_empty() {
         return Some(NodeExpr::List(Vec::new()));
+    }
+    if is_ambiguous(&properties) {
+        return None;
     }
     // Intersection / union: a SHACL list of member node expressions
     // (`shnex:`/`sh:` spelling, sq-mue75).
@@ -317,6 +378,58 @@ fn parse_blank_node_expr(g: &GraphView, model: &ShapesModel, node: &Term) -> Opt
     func::parse(g, model, node).map(|f| NodeExpr::Func(Box::new(f)))
 }
 
+/// The parameters of the named functions of this module and [`func`].
+/// The first ones each name their function.
+const KEYS: [&str; 24] = [
+    "arg",
+    "concat",
+    "conformsToShape",
+    "count",
+    "distinct",
+    "exists",
+    "filterShape",
+    "findFirst",
+    "flatMap",
+    "if",
+    "instancesOf",
+    "intersection",
+    "limit",
+    "matchAll",
+    "max",
+    "min",
+    "nodesMatching",
+    "offset",
+    "orderBy",
+    "pathValues",
+    "remove",
+    "sum",
+    "union",
+    "var",
+];
+const OTHER_PARAMETERS: [&str; 5] = ["desc", "else", "focusNode", "nodes", "then"];
+
+/// Whether an expression names two functions or gives a parameter two values, so that its
+/// meaning would depend on which one is read first. `limit` and `offset` go together.
+fn is_ambiguous(properties: &[(Term, Term)]) -> bool {
+    let mut seen = FxHashSet::default();
+    let names = properties
+        .iter()
+        .filter_map(|(predicate, _)| match predicate {
+            Term::NamedNode(p) => p
+                .as_str()
+                .strip_prefix(SHNEX)
+                .or_else(|| p.as_str().strip_prefix(crate::model::SH)),
+            _ => None,
+        });
+    for name in names {
+        if (KEYS.contains(&name) || OTHER_PARAMETERS.contains(&name)) && !seen.insert(name) {
+            return true;
+        }
+    }
+    let functions = KEYS.iter().filter(|key| seen.contains(*key)).count();
+    functions > 1 + usize::from(seen.contains("limit") && seen.contains("offset"))
+}
+
 /// The input/start node expression of a path / filter expression, defaulting to
 /// the focus-node expression (`sh:this`) when absent. Accepts the SHACL 1.2
 /// `shnex:nodes` (filter input) / `shnex:focusNode` (path start) and the SHACL-AF
@@ -332,7 +445,8 @@ fn parse_nodes_input(g: &GraphView, model: &ShapesModel, node: &Term) -> Option<
 /// Output order and duplicates are preserved, except for set-valued operators.
 /// Returns `None` for an unsupported/ill-formed expression or an evaluation
 /// failure. Use [`eval_node_expression_result`] to retain failure diagnostics.
-/// Available with or without `shacl-af`; rule execution still requires that feature.
+/// Available with or without `shacl-af`. Rule execution still requires that feature, and
+/// so do the values that `shnex:pathValues` takes from `sh:values` and `sh:defaultValue`.
 pub fn eval_node_expression(
     data: &Graph,
     shapes: &Graph,
@@ -416,7 +530,7 @@ impl<'a> NodeExpressions<'a> {
         let evaluate = || {
             crate::functions::with_validation(data, self.shapes, severity, || {
                 let view = GraphView::new(data);
-                parsed.try_eval(data, &view, &self.model, focus, &scope, severity)
+                parsed.try_eval(data, &view, &self.model, Some(focus), &scope, severity)
             })
             .0
         };
@@ -443,9 +557,8 @@ pub(crate) fn eval_parsed_expr(
     expr.eval(graph, &view, model, value, &Scope::default(), severity)
 }
 
-/// True iff a node-expression result set is exactly `{ xsd:boolean "true" }` — the
-/// SHACL-AF `sh:expression` "satisfied" condition.
-#[cfg(feature = "shacl-af")]
+/// Whether the output nodes are exactly `true`, as `sh:expression` and `shnex:if` ask.
+/// Nodes are compared as terms, so `"1"^^xsd:boolean` is not `true`.
 pub(crate) fn is_true_result(set: &[Term]) -> bool {
     set.len() == 1
         && matches!(&set[0], Term::Literal(l)
