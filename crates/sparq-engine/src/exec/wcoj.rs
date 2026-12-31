@@ -372,6 +372,10 @@ pub(super) fn prepare_pattern(graph: &Graph, tp: &TriplePattern) -> Result<(IdPa
         match tp {
             TermPattern::Variable(v) => pos_vars[slot] = Some(v.clone()),
             TermPattern::BlankNode(b) => pos_vars[slot] = Some(bnode_var(b)),
+            // See `extract_quoted_constraints`. A blank node inside is a variable too.
+            TermPattern::Triple(t) if quoted_has_var(t) => {
+                return Err("variable inside a triple term where a term was expected".into())
+            }
             other => match graph.id_of(&term_pattern_to_term(other)?) {
                 Some(id) => id_pat[slot] = Some(id),
                 None => unsat = true,
