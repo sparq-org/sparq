@@ -109,7 +109,7 @@ function rejectedReasonUnsupported(accept: string[]): string {
  * single-file cap second, then `File.text()` — a per-file read failure becomes a rejection,
  * never an exception and never a silent drop.
  */
-async function readFiles(picked: PickResult, opts: IngestOptions): Promise<IngestResult> {
+export async function readFiles(picked: PickResult, opts: IngestOptions): Promise<IngestResult> {
   const accepted: IngestedFile[] = [];
   const rejected: RejectedFile[] = [...picked.rejected];
   for (const { file } of picked.files) {
