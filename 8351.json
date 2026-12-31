@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7993, which is before it: both change crates/sparq-conformance/",
+ "note": "waits for #8089, which is before it: both change crates/sparq-conformance/ crates/sparq-engine-service/",
  "side_check_ok": "",
  "state": "waiting"
 }
