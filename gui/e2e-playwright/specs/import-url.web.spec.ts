@@ -29,7 +29,7 @@ for (const [name, type, body] of [
       const original = window.fetch;
       window.fetch = async (input, init) => {
         const response = await original(input, init);
-        return String(input).endsWith("/people/id")
+        return String(input).endsWith("/people/id#me")
           ? Object.defineProperty(response, "url", { value: "https://pod.example/people/card" })
           : response;
       };
