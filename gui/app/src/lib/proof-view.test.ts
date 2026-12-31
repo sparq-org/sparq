@@ -112,3 +112,18 @@ test("ntTermLabel: IRIs abbreviate, literals shorten, bnodes verbatim", () => {
   const long = `"${"x".repeat(40)}"`;
   assert.ok(ntTermLabel(long).endsWith('…"'));
 });
+
+test("proof captions keep triple terms intact", () => {
+  const triple = '<<( <http://ex/s> <http://ex/p> "hi" )>>';
+  assert.equal(ntTermLabel(triple), triple);
+});
+
+test("proof captions clip literals at character boundaries", () => {
+  const short = "x".repeat(22) + "🙂";
+  assert.equal(ntTermLabel(`"${short}yz"`), `"${short}…"`);
+  assert.equal(ntTermLabel(`"${short}y"`), `"${short}y"`);
+});
+
+test("a proof with an earlier step as root contradicts the summary", () => {
+  assert.throws(() => parseProofJson(JSON.stringify({ ...JSON.parse(PROOF), root: 1 })), /root/);
+});

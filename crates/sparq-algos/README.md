@@ -27,8 +27,9 @@ use sparq_algos::{
 let g = NodeGraph::build(&graph);                 // default: IRIs and blank nodes only
 let g = NodeGraph::build_with(&graph, NodeFilter::All); // literals and triple terms too
 
-// PageRank — stationary distribution, sums to ~1.0, indexed by node index.
+// PageRank — estimate of the stationary distribution, indexed by node index.
 let ranks = pagerank(&g, PageRankConfig::default());     // d = 0.85
+let best_index = (0..g.len()).max_by(|&a, &b| ranks[a].total_cmp(&ranks[b])).unwrap();
 let term  = g.term(&graph, best_index);                  // node index → oxrdf::Term
 
 // Degree centrality (In / Out / Total) and the top-k entities.
@@ -37,7 +38,7 @@ let top = top_k(&deg, 10);                               // Vec<(node_index, sco
 
 // Exact shortest-path centralities; requires feature `centrality-extended`.
 let between = betweenness_centrality(&g);                 // unnormalised Brandes scores
-let close   = closeness_centrality(&g);                   // harmonic mean in [0, 1]
+let close   = closeness_centrality(&g);                   // mean reciprocal distance
 
 // Community detection.
 let comp = weakly_connected_components(&g);              // exact, union-find
@@ -90,17 +91,13 @@ let order = topological_sort(&g)?;                         // Err(CycleError) on
 
 These are **topology** algorithms: edges are unweighted and predicate-erased. To analyse a
 sub-graph (e.g. only `foaf:knows` edges), filter the source graph first; predicate-weighted
-and predicate-projected views are tracked as follow-up beads. Extended centrality is exact,
-not sampled: both algorithms perform an all-pairs traversal and are intended for graphs where
-that cost is acceptable. SCC and topological sorting preserve edge direction; the community
-and extended-centrality algorithms intentionally use weak topology.
+and predicate-projected views are tracked as follow-up beads. Betweenness and harmonic
+closeness perform exact all-pairs traversals. SCC and topological sorting preserve edge
+direction. Community and extended-centrality algorithms use weak topology.
 
 ### Mutation-testing note (`bench/mutants-baseline.json`)
 
-The crate is on the cargo-mutants quality ratchet. The few mutants that still survive the
-suite are **equivalent mutants** — they cannot change any observable output, so no
-black-box test can kill them, and they are *expected* to sit under the committed ceiling
-rather than being chased:
+The crate is on the cargo-mutants quality ratchet.
 
 - **`UnionFind` union-by-size internals** (`community.rs`, the `size[ra] < size[rb]` swap
   and the `size[ra] += size[rb]` bookkeeping). Union by size is a *performance* heuristic:
@@ -108,12 +105,9 @@ rather than being chased:
   re-densifies the labelling by first-seen node order, so the chosen root is invisible in
   the result — mutating the size comparison or the size accumulator leaves every partition
   identical.
-- **PageRank's `delta < tolerance` → `<=`** (`pagerank.rs`). `delta` is a sum of
-  floating-point absolute differences; it never lands *exactly* on the tolerance, so `<`
-  and `<=` stop on the same iteration and return bit-identical ranks.
-
-Every *behaviour-changing* mutant on these files is covered by an assertion in the
-`#[test]` module of `src/lib.rs` (search `sq-lqty`).
+- **PageRank's `delta < tolerance` → `<=`** (`pagerank.rs`). On a single edge
+  `a → b` with damping 0.5, the first L1 change is exactly 0.25. At that tolerance,
+  `<` continues and `<=` stops with different ranks.
 
 ## License
 

@@ -21,7 +21,7 @@ with that report. [The example](src/owl2dl/mod.rs) checks all three profiles.
 only for confirmed DL and profile membership, including EL's chain and range rule.
 Any violation gives `Some(false)`. An incomplete check with no violations gives `None`.
 Each grammar finding appears once per axiom, construct and entity. Messages share
-`Arc<str>` storage and abbreviate long terms. Use `source` for the original triples.
+`Arc<str>` storage and abbreviate long terms. Use `source` for the original triple indices.
 EL cites the first missing range per chain in axiom order. Unloaded imports and
 exhaustion of `owl2dl::EL_CHAIN_RANGE_BUDGET` appear in `unchecked`.
 
@@ -84,9 +84,9 @@ completeness argument (Baader–Sattler 2001) is reproduced in the `tableau` mod
 supplies negation normal form and the finite subexpression closure the argument rests on.
 
 **Fragment dispatch (L4, bead sq-pbz04.4.4, feature `dispatch`):** consistency checking
-across guarded RL/EL/QL branches, the ALCH tableau and, for the rest of OWL 2 DL, `owl2dl`, plus
-entailment-by-refutation. Legally punned IRIs are decided, each use on its own; graphs that are not
-OWL 2 DL ontologies are `Unknown`. See the
+across guarded RL and EL branches, the ALCH tableau and the `owl2dl` hypertableau, plus
+entailment by refutation. Add `dispatch_ql` for the QL checker. Punned IRIs are handled per use. Graphs outside
+OWL 2 DL are `Unknown`. See the
 [crate-level rustdoc](src/lib.rs) for guards, fallback rules and entailment details. The optional reasoner
 dependencies stay **off by default**, so L1–L3 stay dependency-light.
 
