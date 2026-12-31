@@ -2,7 +2,7 @@
 # sparq-bench
 
 Internal benchmark and differential harness for [sparq](../../README.md).
-It compares query answers and reports timings and memory use for the
+It compares query answers (`diff <data.ttl> <query>` for one query) and reports timings and memory use for the
 [benchmarks dashboard](https://sparq.jeswr.org/dev/bench).
 
 `fuzz [seed_start] [count] [category] [--jena]` defaults to `0 1000 all` and

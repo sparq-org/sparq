@@ -6,6 +6,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+# `diff` reads the form, the order and the LIMIT of the query it is given.
+spargebra = { workspace = true }
 sparq-core = { path = "../sparq-core", features = ["mmap", "dict-spill"] }
 # (sq-7d3dj.30.13) `algebra-rewrite` ON: the nightly differential fuzzer
 # (sparq-vs-oxigraph value-level compare, .github/workflows/differential.yml) must fuzz the

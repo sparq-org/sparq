@@ -1,7 +1,7 @@
 //! Benchmark + differential harness: runs the same dataset and queries through
 //! `sparq` and through Oxigraph (a mature Rust SPARQL engine), checks that they
-//! return the same number of solutions (a correctness cross-check against an
-//! independent implementation), and reports load/query timings and memory.
+//! return the same solutions (a correctness cross-check against an independent
+//! implementation), and reports load/query timings and memory.
 //!
 //! Usage:
 //!   sparq-bench [--scale N] [--iters K]      # compare both engines (default)
@@ -19,6 +19,7 @@ mod fuzz;
 // sq-qcnn.5: the oxrdf → sparq-difftest neutral-term bridge the query differential's
 // value-level comparators run on (see its module docs for the independence constraint).
 mod neutral;
+mod probe;
 mod update_fuzz;
 
 /// The query workload. Each exercises a different plan shape.
@@ -54,14 +55,14 @@ fn main() {
         }
         return;
     }
-    let scale: u32 = arg_val(&args, "--scale").and_then(|s| s.parse().ok()).unwrap_or(20_000);
-    let iters: usize = arg_val(&args, "--iters").and_then(|s| s.parse().ok()).unwrap_or(5);
+    let scale: u32 = flag(&args, "--scale", 20_000);
+    let iters: usize = flag(&args, "--iters", 5);
 
     // `sparq-bench dump <scale> <out.nt>` — write the synthetic dataset for the
     // larger-scale QLever comparison. `dump-quads <scale> <out.nq>` writes the one with named
     // graphs that bench/sparql-features queries.
     if let Some(command @ ("dump" | "dump-quads")) = args.get(1).map(String::as_str) {
-        let scale: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(scale);
+        let scale: u32 = args.get(2).map_or(scale, |s| number(command, s));
         let (write, out): (fn(u32, &str) -> _, _) = match command {
             "dump" => (dataset::write_nt, "synthetic.nt"),
             _ => (dataset::write_nq, "synthetic.nq"),
@@ -89,40 +90,32 @@ fn main() {
     // differential vs Oxigraph (sq-3dyje.4): random ground-term update sequences
     // through both sparq update paths + Oxigraph, canonical per-step compare.
     if args.get(1).map(String::as_str) == Some("update-fuzz") {
-        let seed_start: u64 =
-            arg_val(&args, "--seed-start").and_then(|s| s.parse().ok()).unwrap_or(0);
-        let count: u64 =
-            arg_val(&args, "--seed-count").and_then(|s| s.parse().ok()).unwrap_or(1000);
+        let seed_start: u64 = flag(&args, "--seed-start", 0);
+        let count: u64 = flag(&args, "--seed-count", 1000);
         update_fuzz::run(seed_start, count);
         return;
     }
 
     // `sparq-bench diff <data.ttl> <query.rq|inline-sparql>` — run ONE hand-crafted
-    // (graph, query) through sparq and Oxigraph and print both solution counts.
-    // Lets an adversarial agent probe a specific edge case. Exit 1 on mismatch.
+    // (graph, query) through sparq and Oxigraph, print both solution counts and whether the
+    // answers are equal by value. Exit 1 if they differ or only one engine answers.
+    // SPARQL leaves some answers open (UUID, RAND, SAMPLE, the order in GROUP_CONCAT): those
+    // can differ without a fault.
     if args.get(1).map(String::as_str) == Some("diff") {
         let data_path = args.get(2).expect("usage: diff <data.ttl> <query>");
         let q_arg = args.get(3).expect("usage: diff <data.ttl> <query>");
         let ttl = std::fs::read_to_string(data_path).expect("read data file");
         let q = std::fs::read_to_string(q_arg).unwrap_or_else(|_| q_arg.clone());
-        let g = sparq_core::Graph::load_str(&ttl, "turtle").expect("sparq load");
-        let store = oxigraph::store::Store::new().unwrap();
-        store.load_from_reader(oxigraph::io::RdfFormat::Turtle, ttl.as_bytes()).expect("oxi load");
-        let oxi = oxi_count(&store, &q);
-        let sparq = match sparq_engine::query(&g, &q) {
-            Ok(r) => r.len() as i64,
-            Err(e) => {
-                println!("sparq=ERROR({e}) oxi={oxi}");
-                return;
+        match probe::diff(&ttl, &q) {
+            Ok((report, same)) => {
+                println!("{report}");
+                std::process::exit(i32::from(!same));
             }
-        };
-        let cnt = sparq_engine::count(&g, &q).map(|c| c as i64).unwrap_or(-1);
-        let ok = sparq == oxi as i64;
-        println!("sparq={sparq} sparq_count={cnt} oxi={oxi} match={ok}");
-        if !ok {
-            std::process::exit(1);
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            }
         }
-        return;
     }
 
     // sq-ays7 — `sparq-bench bench-corpus <corpus> <format> <queries-dir> [iters]`:
@@ -137,11 +130,15 @@ fn main() {
         let corpus = args.get(2).expect("usage: bench-corpus <corpus> <format> <queries-dir> [iters]");
         let format = args.get(3).expect("usage: bench-corpus <corpus> <format> <queries-dir> [iters]");
         let dir = args.get(4).expect("usage: bench-corpus <corpus> <format> <queries-dir> [iters]");
-        let q_iters: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(5);
+        let q_iters: usize = args.get(5).map_or(5, |s| number("iters", s));
         bench_corpus_oxigraph(corpus, format, dir, q_iters);
         return;
     }
 
+    if let Some(command) = args.get(1).filter(|a| !a.starts_with("--")) {
+        eprintln!("error: unknown command {command:?}");
+        std::process::exit(2);
+    }
     if let Some(engine) = arg_val(&args, "--mem") {
         mem_subprocess(&engine, scale);
         return;
@@ -153,22 +150,38 @@ fn arg_val(args: &[String], flag: &str) -> Option<String> {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
 }
 
+/// The number after `flag`, or `default` without the flag.
+fn flag<T: std::str::FromStr>(args: &[String], flag: &str, default: T) -> T {
+    if args.iter().any(|a| a == flag) {
+        number(flag, &arg_val(args, flag).unwrap_or_default())
+    } else {
+        default
+    }
+}
+
+/// A number that cannot be read ends the program: a run with another one would look valid.
+fn number<T: std::str::FromStr>(name: &str, text: &str) -> T {
+    text.parse().unwrap_or_else(|_| {
+        eprintln!("error: {name} needs a number, not {text:?}");
+        std::process::exit(2)
+    })
+}
+
 // ---- comparison --------------------------------------------------------------
 
 fn compare(scale: u32, iters: usize) {
     eprintln!("generating dataset (scale={scale} entities)…");
     let ttl = dataset::generate(scale);
-    let n_triples = ttl.lines().filter(|l| l.trim_end().ends_with('.')).count();
-    println!(
-        "# sparq vs oxigraph — {scale} entities, ~{:.1}M triples, {} bytes turtle, {iters} iters (min time)\n",
-        n_triples as f64 / 1e6,
-        ttl.len()
-    );
 
     // ---- load ----
     let t = Instant::now();
     let g = sparq_core::Graph::load_str(&ttl, "turtle").expect("sparq load");
     let sparq_load = t.elapsed();
+    println!(
+        "# sparq vs oxigraph — {scale} entities, {:.1}M triples, {} bytes turtle, {iters} iters (min time)\n",
+        g.len() as f64 / 1e6,
+        ttl.len()
+    );
 
     let t = Instant::now();
     let store = oxigraph::store::Store::new().expect("oxi store");
@@ -197,8 +210,12 @@ fn compare(scale: u32, iters: usize) {
     let mut mismatches = 0;
     for (name, q) in QUERIES {
         let (sd, srows) = time_min(iters, || sparq_engine::query(&g, q).expect("sparq query").len());
-        let (od, orows) = time_min(iters, || oxi_count(&store, q));
-        let ok = srows == orows;
+        let (od, orows) = time_min(iters, || oxi_count_checked(&store, q).expect("oxi query"));
+        let compared = probe::compare(&g, &store, q);
+        let ok = srows == orows && compared.is_ok();
+        if let Err(why) = compared {
+            eprintln!("{name}: {why}");
+        }
         if !ok {
             mismatches += 1;
         }
@@ -229,7 +246,7 @@ fn compare(scale: u32, iters: usize) {
     }
 
     if mismatches > 0 {
-        eprintln!("\nWARNING: {mismatches} query result-count mismatch(es) vs oxigraph");
+        eprintln!("\nWARNING: {mismatches} query mismatch(es) vs oxigraph");
         std::process::exit(1);
     } else {
         println!("\nall {} queries agree with oxigraph ✓", QUERIES.len());
@@ -308,8 +325,8 @@ fn bench_corpus_oxigraph(corpus: &str, format: &str, dir: &str, iters: usize) {
     }
 }
 
-// Non-panicking variant of oxi_count: returns the solution/row count or the engine error
-// string, so bench-corpus can record an ERROR line instead of aborting the whole suite.
+// The solution/row count or the engine error string, so bench-corpus can record an ERROR line
+// instead of aborting the whole suite.
 #[allow(deprecated)]
 fn oxi_count_checked(store: &oxigraph::store::Store, q: &str) -> Result<usize, String> {
     match store.query(q).map_err(|e| e.to_string())? {
@@ -322,7 +339,8 @@ fn oxi_count_checked(store: &oxigraph::store::Store, q: &str) -> Result<usize, S
             }
             Ok(n)
         }
-        oxigraph::sparql::QueryResults::Boolean(_) => Ok(1),
+        // As `sparq_engine::count` has it, so that both suites report the same for an ASK.
+        oxigraph::sparql::QueryResults::Boolean(b) => Ok(usize::from(b)),
         oxigraph::sparql::QueryResults::Graph(g) => {
             let mut n = 0usize;
             for r in g {
@@ -343,16 +361,6 @@ fn time_min(iters: usize, mut f: impl FnMut() -> usize) -> (Duration, usize) {
         best = best.min(t.elapsed());
     }
     (best, rows)
-}
-
-// clippy: differential oracle pins oxigraph's legacy Store::query semantics
-#[allow(deprecated)]
-fn oxi_count(store: &oxigraph::store::Store, q: &str) -> usize {
-    match store.query(q).expect("oxi query") {
-        oxigraph::sparql::QueryResults::Solutions(s) => s.count(),
-        oxigraph::sparql::QueryResults::Boolean(_) => 1,
-        oxigraph::sparql::QueryResults::Graph(g) => g.count(),
-    }
 }
 
 // ---- memory subprocess -------------------------------------------------------
@@ -400,6 +408,13 @@ fn measure_mem_subprocess(engine: &str, scale: u32) -> usize {
 }
 
 fn peak_rss_bytes() -> usize {
+    // Linux passes `ru_maxrss` on to the programs that a process starts, so there it would be the
+    // peak of the orchestrator, for both engines. `VmHWM` begins anew.
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        let peak = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+        let kib = peak.and_then(|p| p.trim().strip_suffix(" kB")?.parse::<usize>().ok());
+        return kib.unwrap_or(0) * 1024;
+    }
     // SAFETY: `rusage` is a plain C struct that is sound to zero-initialise, and
     // `getrusage(RUSAGE_SELF, &mut ru)` writes only into the valid `&mut ru`
     // out-param; the return is checked before any field is read.
