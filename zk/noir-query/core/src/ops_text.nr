@@ -183,14 +183,16 @@ fn search<let L: u32, let M: u32, let G: u32>(
         let first = first_match(text, pattern);
         if op == 52 {
             boolean(first <= L)
-        } else if first > L {
-            // No match returns an untagged empty string.
-            string(BoundedVec::<u8, 1>::new())
         } else {
+            // No match returns an untagged empty string. It takes the same path
+            // as a match, because compilers may differ on the hash of a constant.
+            let found = first <= L;
+            let tag = if found { tag } else { BoundedVec::new() };
+            let end = if found { first } else { 0 };
             let mut part = [0; L];
             let mut used: u32 = 0;
             for i in 0..L {
-                let wanted = if op == 53 { i < first } else { i >= first + pattern.len() };
+                let wanted = if op == 53 { i < end } else { i >= first + pattern.len() };
                 let take = wanted & (i < text.len());
                 part[used] = if take { text.get_unchecked(i) } else { 0 };
                 used = used + take as u32;
@@ -274,10 +276,11 @@ fn search_retains_language_only_on_match() {
     let after = search(a, b, tag, 54);
     let suffix = BoundedVec::<u8, 2>::from_array("ba".as_bytes());
     assert(crate::table::equal_cell(after, tagged(suffix, tag)));
-    assert_eq(search(a, absent, tag, 53).dt, DT_STRING);
+    let empty = string(BoundedVec::<u8, 1>::new());
+    assert(crate::table::equal_cell(search(a, absent, tag, 53), empty));
+    assert(crate::table::equal_cell(search(a, absent, tag, 54), empty));
     assert_eq(search(a, BoundedVec::<u8, 1>::new(), tag, 53).dt, DT_LANGSTRING);
 }
-
 
 #[test]
 fn private_search_prefix_fallback() {
