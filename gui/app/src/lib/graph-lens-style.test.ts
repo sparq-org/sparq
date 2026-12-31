@@ -10,6 +10,7 @@ import {
   mergeStyles,
   OTHER_MARK,
   rankRadius,
+  rankWidth,
   styledLabel,
   TYPE_MARKS,
   typeLegend,
@@ -65,4 +66,17 @@ test("mark area is in step with rank", () => {
   assert.ok(Math.abs(half - (none + full) / 2) < 1e-9);
   assert.equal(rankRadius(undefined, 10), rankRadius(0, 10));
   assert.equal(rankRadius(3, 0), rankRadius(0, 10));
+});
+
+test("filling an earlier missing type keeps the marks already on screen", () => {
+  const first = mergeStyles(new Map(), [row("a", { label: lit("A") }), row("b", { type: uri("B") })], "node");
+  const later = mergeStyles(first, [row("a", { type: uri("A") })], "node");
+  assert.deepEqual(typeLegend([term("b")], later), typeLegend([term("b")], first));
+});
+
+test("line widths grow with rank and saturate at the maximum", () => {
+  assert.equal(rankWidth(undefined, 1), 1.25);
+  assert.equal(rankWidth(1, 0), 1.25);
+  assert.equal(rankWidth(5, 10), 2.625);
+  assert.equal(rankWidth(20, 10), 4);
 });

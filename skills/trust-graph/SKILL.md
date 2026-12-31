@@ -335,11 +335,12 @@ contract calls:
    constant. Hardening only: nothing here can *detect* a reused nonce, and the ZK/trust
    estate remains externally unaudited (`sq-qhy4`).
 1. **`parse_request(query, tr_triples, &nonce)` → `ContractRequest`** — fail-closed on a
-   missing/duplicated requirements node, a missing `trustx:question` /
+   missing requirements node, multiple distinct requirements nodes, a missing `trustx:question` /
    `trustx:requiresValidStatusAt`, a non-UTC `xsd:dateTime`, a malformed `did:` issuer,
    or a `TR` naming **no trust mode** (neither `trustx:trustsIssuer` nor
    `trustx:trustsFramework` — such a document admits nothing and is refused up front,
-   never evaluated vacuously). `trustx:question` is an **opaque label** at this layer:
+   never evaluated vacuously). Repeated copies of one RDF triple count once.
+   `trustx:question` is an **opaque label** at this layer:
    it is parsed for presence and IRI-ness but never resolved or compared against the
    query, so the question↔query association is a caller-owned trust boundary (request
    authentication / trusted question resolution — see the module's honest-scope docs).

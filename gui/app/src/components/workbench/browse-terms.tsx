@@ -72,7 +72,8 @@ export function TermView({
   }
 }
 
-function literalNote(term: Extract<SparqlTerm, { type: "literal" | "uri" | "bnode" }>): string | null {
+/** The language and direction of a literal, or its datatype unless that is plain text. */
+export function literalNote(term: Extract<SparqlTerm, { type: "literal" | "uri" | "bnode" }>): string | null {
   const language = term["xml:lang"];
   if (language) return `@${language}${term["its:dir"] ? `--${term["its:dir"]}` : ""}`;
   return term.datatype && term.datatype !== XSD_STRING ? abbreviateIri(term.datatype) : null;

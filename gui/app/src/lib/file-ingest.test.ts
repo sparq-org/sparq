@@ -3,7 +3,7 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 
-import { collectDroppedFiles, pickFiles } from "./file-ingest.js";
+import { collectDroppedFiles, filesFromInput, pickFiles, pickTextFiles, readDroppedFiles } from "./file-ingest.js";
 
 const scope = globalThis as unknown as { window?: unknown; document?: unknown };
 afterEach(() => {
@@ -82,4 +82,37 @@ test("a dropped directory is rejected with a reason", async () => {
   const { files, rejected } = await collectDroppedFiles(dropped({ webkitGetAsEntry: () => entry }));
   assert.equal(files.length, 0);
   assert.match(rejected[0].reason, /directories cannot be ingested/);
+});
+
+test("one unreadable drop item does not lose the other files", async () => {
+  const transfer = { items: [
+    { kind: "file", getAsFile: () => { throw new Error("file unavailable"); } },
+    { kind: "file", getAsFile: () => file },
+  ] } as unknown as DataTransfer;
+  const { accepted, rejected } = await readDroppedFiles(transfer);
+  assert.deepEqual(accepted, [{ name: "a.nt", text: "x", bytes: 1 }]);
+  assert.equal(rejected.length, 1);
+  assert.match(rejected[0].reason, /file unavailable/);
+});
+
+test("a single-file drop takes the first readable match and explains every rejection", async () => {
+  const broken = Object.assign(new File([], "gone.ttl"), {
+    text: async () => { throw new Error("gone"); },
+  });
+  const transfer = { files: [file, broken, new File(["é"], "b.TTL"), new File([], "c.ttl")] };
+  const result = await readDroppedFiles(transfer as unknown as DataTransfer, {
+    accept: [".ttl"], multiple: false,
+  });
+  assert.deepEqual(result.accepted, [{ name: "b.TTL", text: "é", bytes: 2 }]);
+  assert.deepEqual(result.rejected.map((r) => r.name), ["a.nt", "gone.ttl", "c.ttl"]);
+  assert.match(result.rejected[0].reason, /unsupported.*\.ttl/);
+  assert.match(result.rejected[1].reason, /gone/);
+  assert.match(result.rejected[2].reason, /only one/);
+});
+
+test("input selections can be repeated and picking outside a browser is empty", async () => {
+  const input = { files: [file], value: "a.nt" } as unknown as HTMLInputElement;
+  assert.deepEqual(filesFromInput(input), { files: [{ file, handle: null }], rejected: [] });
+  assert.equal(input.value, "");
+  assert.deepEqual(await pickTextFiles(), { accepted: [], rejected: [] });
 });

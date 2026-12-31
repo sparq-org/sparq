@@ -699,6 +699,9 @@ mod bind_join_run_grouping;
 mod compose;
 use self::compose::*;
 
+/// Joins of rows that do not all bind the shared variables.
+mod partial_keys;
+
 mod antijoin;
 use self::antijoin::*;
 
@@ -843,6 +846,8 @@ mod exact_decimal_tests;
 #[cfg(test)]
 mod wcoj_tests;
 #[cfg(test)]
+mod compressed_tests;
+#[cfg(test)]
 mod function_tests;
 /// sq-98w7z.1 — per-row builtin memoisation: (A) the REGEX/REPLACE
 /// compile memo, (B) the RAND() thread-local PRNG, (C) NOW() query-constancy
@@ -979,6 +984,8 @@ mod columnar_filter_seam;
 /// shared variable triggering the compatibility scan with bound-domain-overlap check).
 #[cfg(test)]
 mod minus_bindings_unit;
+#[cfg(test)]
+mod partial_keys_tests;
 /// Direct unit tests for `effective_boolean` / `ebv`: the three-valued logic gate
 /// used by every FILTER application. Pins the SPARQL 3VL contract at the function
 /// level so a mutation that collapses error→false or error→true is caught here.

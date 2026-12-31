@@ -22,6 +22,9 @@
 //! - [`NotApplicable`](OdrlVerdict::NotApplicable) leaves the WAC decision untouched — a policy
 //!   governs ONLY the graphs it targets.
 //!
+//! Under Access Control Policy (`acp`) a deny works the same, but a permit adds nothing: a refusal
+//! there may be an `acp:deny`, which nothing overrides.
+//!
 //! ## Fail-closed scope (mirroring the server lane, sq-lrtc3.1)
 //! The shipped [`PolicyOdrlGate`] refuses AT CONSTRUCTION any policy it cannot faithfully enforce:
 //! an unparseable body, an `odrl:conflict` strategy other than deny-overrides

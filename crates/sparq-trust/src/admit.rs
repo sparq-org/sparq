@@ -1495,6 +1495,32 @@ mod precheck {
             )));
             assert!(!super::is_settled_negative_level(None));
         }
+
+        #[test]
+        fn assurance_requires_a_positive_claim_at_the_requested_level() {
+            // Public prechecks only see the fixed bundle. Vary one claim locally.
+            let mut method = parse_annotations().remove(METHOD).unwrap();
+            method.assertions.retain(|a| {
+                a.scope == Scope::QueryProofLayer && a.property == secx::SECX_SOUNDNESS
+            });
+            assert_eq!(method.assertions.len(), 1);
+            let meets = |method: &MethodAnnotations, level| {
+                let (ids, policy) = synthesise_policy(&[c(REQ_ASSUR, level)]).unwrap();
+                let annotations = annotations_n3_from_bundled(method);
+                admissible(METHOD, &[&ids[0]], &policy, &annotations).unwrap().admissible
+            };
+            method.assertions[0].assurance = Assurance::Conjectured;
+            assert!(meets(&method, secx::SECX_CONJECTURED));
+            assert!(!meets(&method, secx::SECX_CLAIMED));
+
+            let mut negative = parse_annotations().remove(METHOD).unwrap();
+            negative.assertions.retain(|a| {
+                a.scope == Scope::QueryProofLayer
+                    && a.level.as_deref() == Some(secx::SECX_REPLAYABLE)
+            });
+            assert!(!negative.assertions.is_empty());
+            assert!(!meets(&negative, secx::SECX_CONJECTURED));
+        }
     }
 }
 
