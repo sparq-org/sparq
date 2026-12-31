@@ -1618,7 +1618,23 @@ impl<'a> Validator<'a> {
             Component::Expression(_) | Component::NodeByExpression(_) => {
                 self.eval_expression(sid, focus, values.materialize(&self.data), comp, out);
             }
-            _ => self.eval_component(sid, Focus::Known(focus, fid), i, values, comp, out),
+            _ => {
+                let first = out.len();
+                self.eval_component(sid, Focus::Known(focus, fid), i, values, comp, out);
+                // The results of a query are not built by `result()`.
+                let query = matches!(comp, Component::Sparql(_) | Component::CustomSparql { .. });
+                if let (true, Some(meta)) = (query, &self.active_meta) {
+                    for result in &mut out[first..] {
+                        if let Some(severity) = &meta.severity {
+                            result.severity.clone_from(severity);
+                        }
+                        if !meta.messages.is_empty() {
+                            self.limits.count(&*meta.messages, 0);
+                            result.messages = meta.messages.to_vec();
+                        }
+                    }
+                }
+            }
         }
         self.active_meta = None;
         // A nested check such as sh:not can discard its results on return.
@@ -1649,7 +1665,7 @@ impl<'a> Validator<'a> {
                 if meta.messages.is_empty() {
                     shape.messages.clone()
                 } else {
-                    meta.messages.clone()
+                    meta.messages.to_vec()
                 },
             ),
             None => (shape.severity.clone(), shape.messages.clone()),
