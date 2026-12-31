@@ -9,6 +9,7 @@
 mod functions;
 mod jena;
 mod oracle;
+mod patterns;
 pub(crate) mod replay;
 mod review;
 mod run;
@@ -366,7 +367,7 @@ fn gen_query(rng: &mut Rng, category: &str) -> String {
     } else {
         category
     };
-    if let Some(query) = functions::query(rng, cat) {
+    if let Some(query) = functions::query(rng, cat).or_else(|| patterns::query(rng, cat)) {
         return format!("{pfx}{query}");
     }
 
@@ -1414,7 +1415,20 @@ ex:n4 ex:val "s2" .
     /// Seeds that share a stream of random numbers run into the same queries (see `case`).
     #[test]
     fn neighbouring_seeds_give_different_queries() {
-        for cat in ["strfn", "bind", "typed", "aggregate", "equality", "filter"] {
+        for cat in [
+            "strfn",
+            "bind",
+            "typed",
+            "aggregate",
+            "equality",
+            "filter",
+            "bgp",
+            "optional",
+            "union",
+            "minus",
+            "exists",
+            "subquery",
+        ] {
             let queries: std::collections::BTreeSet<_> =
                 (0..1000).map(|seed| case(seed, cat).1).collect();
             assert!(queries.len() > 300, "{cat}: {} queries", queries.len());
