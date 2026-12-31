@@ -486,6 +486,10 @@ Only container images were published. Use 0.2.1.
 - **sparq-server, sparq-cli:** XML and TSV results keep the base direction of a literal
   (`its:dir` and `@en--rtl`). They dropped it.
 
+- **VoID descriptions** from `sparq-introspect`, `sparq-server` and `sparq-mcp` now say how
+  many distinct objects each property has (`void:distinctObjects`). Without that number the
+  federated planner took a pattern with a fixed object, such as `?s :status "open"`, for as
+  large as the whole property, and often started a query with the wrong pattern. (#2874)
 - **sparq-solid** keeps the full readable union as the default graph when a query
   opts in alongside other dataset clauses. `FROM NAMED` limits only `GRAPH`
   patterns. Even `GRAPH <g> { }` requires read access to `g` with the opt-in.

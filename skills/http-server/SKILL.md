@@ -1225,7 +1225,8 @@ advertise itself as a discoverable federation node by serving two read-only RDF 
 
 - `GET /.well-known/void` — a [W3C VoID](https://www.w3.org/TR/void/) dataset description
   (`void:triples` / `void:entities` / `void:classes` / `void:properties` + one
-  `void:classPartition` per class and `void:propertyPartition` per predicate), **plus the
+  `void:classPartition` per class and `void:propertyPartition` per predicate, the latter with
+  exact `void:distinctSubjects` and `void:distinctObjects`), **plus the
   characteristic-set source statistics** (sq-mr32, federation A3/Z2): sparq already mines
   per-entity-type predicate co-occurrence + multiplicity (Neumann & Moerkotte characteristic
   sets), so the served VoID also emits them under a documented sparq extension vocab
