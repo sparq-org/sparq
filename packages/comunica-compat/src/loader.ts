@@ -4,7 +4,7 @@
  * The loader walks over the algebra. Within a join it starts at the pattern with the fewest
  * matches, and looks up or keeps only those quads of the next patterns that can still join.
  *
- * What keeps this correct is one rule for {@link Loader.load}: it is told which values some
+ * What keeps this correct is one rule for `Loader.#part`: it is told which values some
  * variables can take ("candidates"), and the loaded quads then give exactly the solutions of the
  * operation that agree with them. Candidates only pass through an operator where that rule holds
  * for the operator as a whole. For example, the right side of OPTIONAL only gets candidates that
@@ -12,12 +12,13 @@
  * then wrongly match something outside.
  */
 import type * as RDF from '@rdfjs/types';
-import { SparqStore } from '@sparq-org/sparq';
+import type { SparqStore } from '@sparq-org/sparq';
 import {
-  mapExpressionChildren, mapTerm, patternVariables, scopeOf, termVariables,
+  mapExpressionChildren, mapTerm, patternVariables, scopeOf, termVariables, visit,
   type Expression, type Operation, type Path, type Pattern,
 } from './algebra.js';
 import { canBeEmpty, PathWalk, type EdgeRequest, type Values } from './path.js';
+import { storeOfLines } from './rdf.js';
 import { patternKey, POSITIONS, type Position, type QuadPattern, type Source } from './sources/source.js';
 import { BlankNodes, BlankNodeScoped, parseSkolemIri, skolemIri, termKey, writeTerm, type TermFactory } from './terms.js';
 
@@ -44,6 +45,8 @@ interface FetchOptions {
   keep?: (quad: RDF.Quad, keys: Record<Position, string>) => boolean;
   constraints?: Constraint[];
   limit?: number | undefined;
+  /** Whether `keep` has to see the quads also if they were loaded before. */
+  again?: boolean;
 }
 
 /** More lookups than this are never tried: one scan is then cheaper. */
@@ -51,12 +54,17 @@ const MAX_LOOKUPS = 20_000;
 
 export class Loader {
   readonly blankNodes: BlankNodes;
-  /** The lines of the N-Quads document for the engine. */
-  readonly #lines: string[] = [];
+  /** What was loaded, as lines of N-Triples for the default graph and of N-Quads for the others. */
+  readonly #triples: string[] = [];
+  readonly #named: string[] = [];
   /** Patterns that are loaded in full already, so that their quads aren't written again. */
   readonly #complete = new Set<string>();
   /** Patterns that a source has nothing for. */
   readonly #nothing = new Set<string>();
+  /** How many quads the sources have for patterns that were counted already. */
+  readonly #counts = new Map<string, number | undefined | Promise<number | undefined>>();
+  /** In how many places that aren't loaded yet a variable is. Values of the others can't narrow anything. */
+  readonly #ahead = new Map<string, number>();
   readonly #defaultSlots: readonly (RDF.Term | undefined)[];
 
   /** @param pinned Skolem IRIs in the query, which have to stay IRIs for the engine. */
@@ -72,7 +80,17 @@ export class Loader {
 
   /** The store with everything that was loaded. */
   store(): Promise<SparqStore> {
-    return SparqStore.fromString(this.#lines.join('\n'), 'nquads', { dataset: true });
+    return storeOfLines(this.#triples, this.#named);
+  }
+
+  /** Loads what a query needs. */
+  async load(query: Operation): Promise<void> {
+    visit(query, (operation) => {
+      for (const part of operation.type === 'bgp' ? operation.patterns : [operation]) {
+        for (const name of narrowed(part)) this.#ahead.set(name, (this.#ahead.get(name) ?? 0) + 1);
+      }
+    });
+    await this.#part(query);
   }
 
   /**
@@ -81,7 +99,7 @@ export class Loader {
    *
    * @param limit How many solutions the caller reads at most, if any solutions will do.
    */
-  async load(operation: Operation, candidates: Candidates = new Map(), limit?: number): Promise<Candidates> {
+  async #part(operation: Operation, candidates: Candidates = new Map(), limit?: number): Promise<Candidates> {
     return only(await this.#load(operation, candidates, limit), scopeOf(operation).certain);
   }
 
@@ -107,13 +125,14 @@ export class Loader {
         return this.#conjunction(patterns, rest, candidates, limit);
       }
       case 'values':
+        this.#leave(operation);
         return new Map(operation.variables.map(({ value: name }) => {
           const terms = operation.bindings.flatMap((row) => row[name] ?? []);
           return [name, intersect(candidates.get(name), new Map(terms.map((term) => [this.key(term), term])))];
         }));
       case 'union': {
         const branches: Candidates[] = [];
-        for (const input of operation.input) branches.push(await this.load(input, candidates, limit));
+        for (const input of operation.input) branches.push(await this.#part(input, candidates, limit));
         const result = new Map<string, Values>();
         for (const name of branches[0]?.keys() ?? []) {
           if (branches.every((branch) => branch.has(name))) {
@@ -123,14 +142,14 @@ export class Loader {
         return result;
       }
       case 'leftjoin': {
-        const left = await this.load(operation.input[0], candidates, limit);
-        await this.load(operation.input[1], left);
+        const left = await this.#part(operation.input[0], candidates, limit);
+        await this.#part(operation.input[1], left);
         if (operation.expression) await this.#expression(operation.expression, left);
         return left;
       }
       case 'minus': {
-        const left = await this.load(operation.input[0], candidates);
-        await this.load(operation.input[1], left);
+        const left = await this.#part(operation.input[0], candidates);
+        await this.#part(operation.input[1], left);
         return left;
       }
       case 'filter': {
@@ -139,48 +158,48 @@ export class Loader {
         for (const [name, values] of this.#constants(operation.expression)) {
           if (possible.has(name)) narrowed.set(name, intersect(narrowed.get(name), values));
         }
-        const inner = await this.load(operation.input, narrowed);
+        const inner = await this.#part(operation.input, narrowed);
         await this.#expression(operation.expression, inner);
         return inner;
       }
       case 'extend': {
         const others = new Map(candidates);
         others.delete(operation.variable.value);
-        const inner = await this.load(operation.input, others, limit);
+        const inner = await this.#part(operation.input, others, limit);
         await this.#expression(operation.expression, inner);
         return inner;
       }
       case 'orderby': {
-        const inner = await this.load(operation.input, candidates);
+        const inner = await this.#part(operation.input, candidates);
         for (const expression of operation.expressions) await this.#expression(expression, inner);
         return inner;
       }
       case 'group': {
         // A group whose key is no candidate is left out as a whole, so the other groups stay complete.
         const keys = new Set(operation.variables.map((variable) => variable.value));
-        const inner = await this.load(operation.input, only(candidates, keys));
+        const inner = await this.#part(operation.input, only(candidates, keys));
         for (const aggregate of operation.aggregates) await this.#expression(aggregate, inner);
         return inner;
       }
       case 'project': {
         // A variable that the subquery doesn't select is another one than the variable outside.
         const names = new Set(operation.variables.map((variable) => variable.value));
-        return this.load(operation.input, only(candidates, names), limit);
+        return this.#part(operation.input, only(candidates, names), limit);
       }
       case 'distinct':
       case 'reduced':
-        return this.load(operation.input, candidates);
+        return this.#part(operation.input, candidates);
       case 'slice': {
         // Which rows a slice keeps depends on all rows, so no candidates.
         const rows = operation.length === undefined ? undefined : operation.start + operation.length;
-        return this.load(operation.input, new Map(), rows === undefined ? undefined : Math.min(rows, limit ?? rows));
+        return this.#part(operation.input, new Map(), rows === undefined ? undefined : Math.min(rows, limit ?? rows));
       }
       case 'ask':
-        return this.load(operation.input, new Map(), 1);
+        return this.#part(operation.input, new Map(), 1);
       case 'graph': {
         // Only an empty group is still a `graph` operation. It asks which graphs there are.
         await this.#showGraphs(operation.name);
-        return this.load(operation.input, new Map());
+        return this.#part(operation.input, new Map());
       }
       default:
         return new Map();
@@ -189,7 +208,7 @@ export class Loader {
 
   async #expression(expression: Expression, candidates: Candidates): Promise<void> {
     if (expression.subType === 'existence') {
-      await this.load(expression.input, candidates);
+      await this.#part(expression.input, candidates);
       return;
     }
     const inner: Expression[] = [];
@@ -231,7 +250,7 @@ export class Loader {
     let candidates = outer;
     const later: Operation[] = [];
     for (const operation of rest) {
-      if (operation.type === 'values') candidates = merge(candidates, await this.load(operation, candidates));
+      if (operation.type === 'values') candidates = merge(candidates, await this.#part(operation, candidates));
       else later.push(operation);
     }
 
@@ -246,6 +265,7 @@ export class Loader {
       const costs = [...waiting].map((pattern) => this.#cost(pattern, counts.get(pattern) ?? 0, candidates));
       const best = [...waiting][costs.indexOf(Math.min(...costs))]!;
       waiting.delete(best);
+      this.#leave(best);
       const found = best.type === 'path'
         ? await this.#path(best, candidates)
         : await this.#pattern(best, candidates, single);
@@ -257,9 +277,14 @@ export class Loader {
     // Subqueries can't be narrowed, but can narrow the others.
     const order = (operation: Operation): number => (operation.type === 'slice' ? 0 : 1);
     for (const operation of later.sort((a, b) => order(a) - order(b))) {
-      candidates = merge(candidates, await this.load(operation, candidates));
+      candidates = merge(candidates, await this.#part(operation, candidates));
     }
     return candidates;
+  }
+
+  /** Notes that the variables of an operation are no longer needed for it. */
+  #leave(operation: Operation): void {
+    for (const name of narrowed(operation)) this.#ahead.set(name, this.#ahead.get(name)! - 1);
   }
 
   /** About how many quads each pattern matches in all sources. */
@@ -276,7 +301,7 @@ export class Loader {
         const own = this.#ownPattern(slot.slots, source.id);
         return own ? [{ index: slot.index, own }] : [];
       });
-      const counts = await Promise.all(jobs.map(({ own }) => source.count(own)));
+      const counts = await Promise.all(jobs.map(({ own }) => this.#count(source, own)));
       const unknown = jobs.filter((_, job) => counts[job] === undefined);
       const exist = source.exist && unknown.length > 0 ? await source.exist(unknown.map(({ own }) => own)) : undefined;
       for (const [job, { index, own }] of jobs.entries()) {
@@ -314,17 +339,18 @@ export class Loader {
       return values ? [{ position, values }] : [];
     });
     const variables = POSITIONS.filter((position) => pattern[position].termType === 'Variable');
+    const useful = variables.filter((position) => this.#ahead.get(pattern[position].value));
     // Triple terms and repeated variables need a closer look at each quad.
     const simple = variables.length === names.size && POSITIONS.every((position) => pattern[position].termType !== 'Quad');
 
+    let any = false;
     const keep: FetchOptions['keep'] = (quad, keys) => {
       for (const { position, values } of constraints) {
         if (!values.has(keys[position])) return false;
       }
       if (simple) {
-        for (const position of variables) {
-          found.get(pattern[position].value)!.set(keys[position], quad[position]);
-        }
+        any = true;
+        for (const position of useful) found.get(pattern[position].value)!.set(keys[position], quad[position]);
         return true;
       }
       const bound = new Map<string, RDF.Term>();
@@ -334,6 +360,7 @@ export class Loader {
       const entries = [...bound].map(([name, term]) => [name, this.key(term), term] as const);
       if (entries.some(([name, key]) => candidates.get(name)?.has(key) === false)) return false;
       for (const [name, key, term] of entries) found.get(name)!.set(key, term);
+      any = true;
       return true;
     };
 
@@ -341,9 +368,12 @@ export class Loader {
     // The same triple can come from several graphs or sources. The engine then counts it once.
     const distinct = graphs.length === 1 && this.sources.length === 1 && !this.view.unionDefaultGraph;
     for (const graph of graphs) {
-      await this.#fetch(quadPattern(pattern, graph), target, { keep, constraints, limit: simple && distinct ? limit : undefined });
+      any = await this.#fetch(quadPattern(pattern, graph), target, {
+        keep, constraints, limit: simple && distinct ? limit : undefined, again: [...names].some((name) => this.#ahead.get(name)),
+      }) || any;
     }
-    return found;
+    // Without a match, every variable has no value. That is worth knowing for all of them.
+    return any ? new Map([...found].filter(([name]) => this.#ahead.get(name))) : found;
   }
 
   async #path(path: Path, candidates: Candidates): Promise<Candidates> {
@@ -430,8 +460,17 @@ export class Loader {
     for (const graph of graphs.values()) await this.#fetch({ ...everything, graph }, 'named', { limit: 1 });
   }
 
-  /** Copies the quads for a pattern from every source, by lookups or by a scan. */
-  async #fetch(slots: QuadPattern, target: Target, { keep, constraints = [], limit }: FetchOptions = {}): Promise<void> {
+  /**
+   * Copies the quads for a pattern from every source, by lookups or by a scan.
+   *
+   * @returns whether it left out a source, because everything in there was loaded before.
+   */
+  async #fetch(
+    slots: QuadPattern,
+    target: Target,
+    { keep, constraints = [], limit, again = true }: FetchOptions = {},
+  ): Promise<boolean> {
+    let known = false;
     let smallest: Constraint | undefined;
     for (const constraint of constraints) {
       if (slots[constraint.position] === undefined && !(smallest && smallest.values.size <= constraint.values.size)) {
@@ -443,17 +482,28 @@ export class Loader {
       if (!own || this.#nothing.has(`${source.id} ${patternKey(own)}`)) continue;
       const key = `${target} ${source.id} ${patternKey(slots)}`;
       const loaded = this.#complete.has(key);
+      if (loaded && !again) {
+        known = true;
+        continue;
+      }
       const write = this.blankNodes.writer(source.id);
       let copied = 0;
       let dropped = false;
+      // Quads with the same predicate often come one after the other, and share the term.
+      let predicate: RDF.Term | undefined;
+      let predicateText = '';
       /** Copies a batch, and says whether that is enough. */
       const copy = (quads: Iterable<RDF.Quad>): boolean => {
         for (const quad of quads) {
           // `GRAPH ?g` never finds the default graph.
           if (target === 'named' && quad.graph.termType === 'DefaultGraph') continue;
+          if (quad.predicate !== predicate) {
+            predicate = quad.predicate;
+            predicateText = writeTerm(predicate, write);
+          }
           const keys = {
             subject: writeTerm(quad.subject, write),
-            predicate: writeTerm(quad.predicate, write),
+            predicate: predicateText,
             object: writeTerm(quad.object, write),
             graph: quad.graph.termType === 'DefaultGraph' ? '' : writeTerm(quad.graph, write),
           };
@@ -462,8 +512,9 @@ export class Loader {
             continue;
           }
           if (!loaded) {
-            const graph = target === 'named' ? ` ${keys.graph}` : '';
-            this.#lines.push(`${keys.subject} ${keys.predicate} ${keys.object}${graph} .`);
+            const triple = `${keys.subject} ${keys.predicate} ${keys.object}`;
+            if (target === 'named') this.#named.push(`${triple} ${keys.graph} .`);
+            else this.#triples.push(`${triple} .`);
           }
           copied++;
           if (limit !== undefined && copied >= limit) return true;
@@ -493,11 +544,18 @@ export class Loader {
       }
       if (!stopped && !dropped) this.#complete.add(key);
     }
+    return known;
+  }
+
+  #count(source: Source, pattern: QuadPattern): number | undefined | Promise<number | undefined> {
+    const key = `${source.id} ${patternKey(pattern)}`;
+    if (!this.#counts.has(key)) this.#counts.set(key, source.count(pattern));
+    return this.#counts.get(key);
   }
 
   async #lookupsPay(source: Source, pattern: QuadPattern, lookups: number): Promise<boolean> {
     if (lookups > MAX_LOOKUPS || !Number.isFinite(source.lookupCost)) return false;
-    const count = await source.count(pattern);
+    const count = await this.#count(source, pattern);
     return count === undefined ? lookups <= 100 : lookups * source.lookupCost < count;
   }
 
@@ -591,6 +649,12 @@ function sameOrigin(a: RDF.Term, b: RDF.Term): boolean {
 function canStand(term: RDF.Term, position: Position): boolean {
   if (position === 'object') return true;
   return term.termType === 'NamedNode' || (position !== 'predicate' && term.termType === 'BlankNode');
+}
+
+/** The variables of an operation whose candidates make a difference to it. */
+function narrowed(operation: Operation): Iterable<string> {
+  if (operation.type === 'pattern' || operation.type === 'path') return patternVariables(operation);
+  return operation.type === 'values' ? operation.variables.map((variable) => variable.value) : [];
 }
 
 function intersect(a: Values | undefined, b: Values): Values {

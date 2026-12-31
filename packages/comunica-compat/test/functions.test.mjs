@@ -98,3 +98,25 @@ test('a JavaScript function can stand in for a service', async () => {
   assert.deepEqual(seen[0], [`${EX}service`, 'service']);
   assert.deepEqual(await select(engine, 'SELECT ?m ?o WHERE { { ?s :p ?m } UNION { SERVICE :service { ?m :q ?o } } }', context), ['m=:x', 'm=:x o="1"', 'm=:y o="2"']);
 });
+
+test('the data can name the service, if the context allows it', async () => {
+  const [one, two] = ['https://one.example/sparql', 'https://two.example/sparql'];
+  const { fetch } = web({ [one]: endpoint(await sparqStore(':x :q 1 .')), [two]: endpoint(await sparqStore(':x :q 2 .')) });
+  const context = { sources: [n3Store(`:a :at <${one}> . :b :at <${two}> . :c :at "no address" .`)], fetch };
+  const query = 'SELECT ?s ?o WHERE { ?s :at ?service SERVICE ?service { :x :q ?o } }';
+  await assert.rejects(select(engine, query, context), /SERVICE clauses with a variable target are not allowed by default/);
+  assert.deepEqual(await select(engine, query, { ...context, serviceAllowVariableTargets: true }), ['s=:a o="1"', 's=:b o="2"']);
+  await assert.rejects(select(engine, 'SELECT * WHERE { SERVICE ?service { :x :q ?o } }', { ...context, serviceAllowVariableTargets: true }), /unbound variable \?service/);
+  // A function can stand in for a service that a variable names.
+  const execute = async ({ name }) => (await engine.queryBindings(`SELECT ("${name.value}" AS ?o) {}`, { sources: [n3Store()] }));
+  const own = { ...context, serviceAllowVariableTargets: true, serviceExecutorCreator: ({ value }) => (value === two ? { execute } : undefined) };
+  assert.deepEqual(await select(engine, query, own), ['s=:a o="1"', `s=:b o="${two}"`]);
+});
+
+test('a single endpoint does not get a SERVICE that is a JavaScript function', async () => {
+  const { fetch, requests } = web({ [EP]: endpoint(await sparqStore(':a :p :x .')) });
+  const execute = async () => (await engine.queryBindings(`SELECT ?m (1 AS ?o) { VALUES ?m { <${EX}x> <${EX}y> } }`, { sources: [n3Store()] }));
+  const context = { sources: [EP], fetch, serviceExecutors: { [`${EX}service`]: { execute } } };
+  assert.deepEqual(await select(engine, 'SELECT ?s ?o WHERE { ?s :p ?m SERVICE :service { ?m :q ?o } }', context), ['s=:a o="1"']);
+  assert.ok(requests.every((request) => !queryOf(request).includes('SERVICE')));
+});

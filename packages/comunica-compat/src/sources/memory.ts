@@ -47,17 +47,17 @@ export class RdfJsSource implements Source {
     }
   }
 
-  match(pattern: QuadPattern): AsyncIterable<Iterable<RDF.Quad>> | Iterable<Iterable<RDF.Quad>> {
+  match(pattern: QuadPattern, limit?: number): AsyncIterable<Iterable<RDF.Quad>> | Iterable<Iterable<RDF.Quad>> {
     const { subject, predicate, object, graph } = pattern;
-    // Reading an array is several times faster than the events of a stream.
-    if (typeof this.#value.getQuads === 'function') {
-      const quads = this.#value.getQuads(subject ?? null, predicate ?? null, object ?? null, graph ?? null);
-      if (Array.isArray(quads)) return [quads];
-    }
+    /** All quads at once, which is the fastest way to read them all. */
+    const all = (): Iterable<Iterable<RDF.Quad>> | undefined => {
+      const quads = this.#value.getQuads?.(subject ?? null, predicate ?? null, object ?? null, graph ?? null);
+      return Array.isArray(quads) ? [quads] : undefined;
+    };
+    const quads = limit === undefined ? all() : undefined;
+    if (quads) return quads;
     const result = this.#value.match!(subject, predicate, object, graph);
-    if (typeof (result as Iterable<RDF.Quad>)[Symbol.iterator] === 'function') {
-      return [result as Iterable<RDF.Quad>];
-    }
+    if (typeof (result as Iterable<RDF.Quad>)[Symbol.iterator] === 'function') return [result as Iterable<RDF.Quad>];
     return readStream(result as RDF.Stream);
   }
 

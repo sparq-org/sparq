@@ -122,6 +122,20 @@ async function isomorphic(one, other) {
   return JSON.stringify(await canonical(one)) === JSON.stringify(await canonical(other));
 }
 
+test('Turtle and TriG are short where they can be', async () => {
+  const sources = [n3Store(':a a :C ; :p 1.5 ; :own "1"^^:own ; :q-r :b.c . :b :p true .')];
+  const written = await write('CONSTRUCT WHERE { ?s ?p ?o }', 'text/turtle', sources, { rdfSerializationPrefixes: { ex: EX } });
+  const [prefixes, body] = written.split('\n\n');
+  assert.equal(prefixes, '@prefix ex: <http://example.org/>.');
+  assert.deepEqual(body.split(/[;.]\n/).map((part) => part.trim()).sort(), [
+    '', 'ex:a a ex:C', 'ex:b ex:p true', 'ex:own "1"^^ex:own', 'ex:p 1.5', 'ex:q-r <http://example.org/b.c>',
+  ]);
+  const [type, text1, text2] = HARD;
+  const quads = [type, text2, quad(type.subject, type.predicate, type.object, namedNode(`${EX}g`)), quad(text1.subject, text1.predicate, blankNode('b'), namedNode(`${EX}g`))];
+  const { data } = await engine.resultToString({ resultType: 'quads', execute: async () => streamOf(quads) }, 'application/trig', { rdfSerializationPrefixes: { '': EX } });
+  assert.equal(await text(data), '@prefix : <http://example.org/>.\n\n:a a :C;\n    :p "x"@en-gb.\n:g {\n:a a :C;\n    :p _:b\n}\n');
+});
+
 test('blank nodes with labels that no document can hold', async () => {
   const store = new Store([quad(blankNode('a b'), namedNode(`${EX}p`), blankNode('-x:y')), quad(blankNode('a-b'), namedNode(`${EX}p`), blankNode('-x:y'))]);
   const written = await write('CONSTRUCT WHERE { ?s ?p ?o }', 'text/turtle', [store]);

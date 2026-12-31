@@ -45,6 +45,8 @@ test('a document is kept for as long as its server allows', async () => {
   const { fetch, requests } = web({
     [DATA]: () => ({ body: `<urn:a> <urn:p> ${++version} .`, headers: { 'cache-control': 'max-age=60' } }),
     [PAGE]: () => ({ body: `<urn:a> <urn:p> ${++version} .`, headers: { 'cache-control': 'no-store' } }),
+    'https://data.example/until': () => ({ body: `<urn:a> <urn:p> ${++version} .`, headers: { expires: new Date(Date.now() + 60_000).toUTCString() } }),
+    'https://data.example/old': () => ({ body: `<urn:a> <urn:p> ${++version} .`, headers: { 'cache-control': 'max-age=60', age: '60' } }),
   });
   const read = (url, options) => select(engine, 'SELECT ?o WHERE { ?s ?p ?o }', { sources: [url], fetch, ...options });
   assert.deepEqual(await read(DATA), ['o="1"']);
@@ -55,6 +57,9 @@ test('a document is kept for as long as its server allows', async () => {
   assert.deepEqual(await read(PAGE), ['o="4"']);
   assert.deepEqual(await read(PAGE), ['o="5"']);
   assert.equal(requests.length, 5);
+  for (const [name, expected] of [['until', [6, 6]], ['old', [7, 8]]]) {
+    for (const number of expected) assert.deepEqual(await read(`https://data.example/${name}`), [`o="${number}"`]);
+  }
 });
 
 test('what is kept of a document does not hold on to the options of an earlier query', async () => {
@@ -100,6 +105,34 @@ test('a single endpoint gets the query as it was written', async () => {
   assert.equal((await select(engine, long, { sources: [EP], fetch })).length, 2);
   assert.equal(requests.at(-1).method, 'POST');
   assert.equal(requests.length, 5);
+});
+
+test('the rows of an endpoint arrive while it is still sending', async () => {
+  const row = (number) => `{"o":{"type":"literal","value":"${number}"}}`;
+  const encoder = new TextEncoder();
+  let send;
+  const body = new ReadableStream({ start: (controller) => { send = (text) => controller.enqueue(encoder.encode(text)); send.close = () => controller.close(); } });
+  const fetch = async () => new Response(body, { headers: { 'content-type': 'application/sparql-results+json' } });
+  const stream = await new QueryEngine().queryBindings('SELECT ?o WHERE { ?s ?p ?o }', { sources: [EP], fetch });
+  const seen = [];
+  /** Reads without waiting for the event that there is something to read. */
+  const poll = async (count) => {
+    for (let turn = 0; turn < 200 && seen.length < count; turn++) {
+      const item = stream.read();
+      if (item) seen.push(item.get('o').value);
+      else await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+  };
+  send(`{"head":{"vars":["o"]},"results":{"bindings":[${row(1)},${row(2)}`);
+  await poll(2);
+  assert.deepEqual(seen, ['1', '2']);
+  send(`,${row(3)},`);
+  await poll(3);
+  send(`${row(4)}]}}`);
+  send.close();
+  await poll(5);
+  assert.deepEqual(seen, ['1', '2', '3', '4']);
+  assert.equal(stream.done, true);
 });
 
 test('an endpoint can answer in XML, and with an error', async () => {
@@ -180,6 +213,85 @@ test('a server that links a page to itself is read once', { timeout: 10_000 }, a
   assert.deepEqual(await select(new QueryEngine(), 'SELECT ?o WHERE { ?s ?p ?o }', { sources: [url], fetch }), ['o="1"']);
 });
 
+test('an ASK query can be answered in JSON or XML', async () => {
+  const xml = (value) => ({ type: 'application/sparql-results+xml', body: `<sparql xmlns="http://www.w3.org/2005/sparql-results#"><head/><boolean>${value}</boolean></sparql>` });
+  const json = (value) => ({ type: 'application/sparql-results+json', body: `{ "head": {}, "boolean": ${value} }` });
+  for (const write of [xml, json]) {
+    for (const value of [true, false]) {
+      const { fetch } = web({ [EP]: write(value) });
+      assert.equal(await new QueryEngine().queryBoolean('ASK { ?s ?p ?o }', { sources: [EP], fetch }), value);
+    }
+  }
+});
+
+test('an endpoint can have parameters in its address', async () => {
+  const url = 'https://ep.example/sparql?graph=one';
+  const { fetch, requests } = web({ 'https://ep.example/sparql': endpoint(await sparqStore(':a :p 1 .')) });
+  assert.equal((await select(new QueryEngine(), ALL, { sources: [{ type: 'sparql', value: url }], fetch })).length, 1);
+  assert.match(requests[0].url, /^https:\/\/ep\.example\/sparql\?graph=one&query=PREFIX/);
+});
+
+test('a service description names the endpoint, also with an address from inside the network of the server', async () => {
+  const answer = endpoint(await sparqStore(':a :p 1 .'));
+  for (const [named, asked] of [['https://other.example/query', 'https://other.example/query'], ['query', 'https://data.example/query'], ['http://localhost:3030/ds', 'https://data.example/ds']]) {
+    const { fetch, requests } = web({
+      'https://data.example/ds': (request) => (request.url.includes('query=')
+        ? answer(request)
+        : `<> <http://www.w3.org/ns/sparql-service-description#endpoint> <${named}> .`),
+      'https://other.example/query': answer,
+      'https://data.example/query': answer,
+    });
+    assert.deepEqual(await select(new QueryEngine(), ALL, { sources: ['https://data.example/ds'], fetch }), ['o="1" p=:p s=:a']);
+    assert.equal(requests.at(-1).url.split('?')[0], asked);
+  }
+});
+
+test('JSON-LD can have its context somewhere else', async () => {
+  const context = 'https://data.example/context';
+  const { fetch, requests } = web({
+    [context]: { type: 'application/ld+json', body: `{ "@context": { "@vocab": "${EX}" } }` },
+    'https://data.example/with': { type: 'application/ld+json', body: `{ "@context": "context", "@id": "${EX}a", "p": "1" }` },
+    'https://data.example/linked': {
+      type: 'application/json',
+      headers: { link: '<context>; rel="http://www.w3.org/ns/json-ld#context"; type="application/ld+json"' },
+      body: `{ "@id": "${EX}a", "p": "2" }`,
+    },
+    'https://data.example/none': { type: 'application/ld+json', body: '{ "@context": "https://data.example/page", "p": 1 }' },
+    'https://data.example/page': { type: 'application/ld+json', body: '{}' },
+  });
+  const engine = new QueryEngine();
+  const read = (name) => select(engine, 'SELECT ?p ?o WHERE { ?s ?p ?o }', { sources: [`https://data.example/${name}`], fetch });
+  assert.deepEqual(await read('with'), ['p=:p o="1"']);
+  assert.deepEqual(await read('linked'), ['p=:p o="2"']);
+  assert.equal(requests.filter(({ url }) => url === context).length, 1);
+  await assert.rejects(read('none'), /Missing @context in remote context at https:\/\/data\.example\/page/);
+});
+
+test('a server can ask to wait before the next try', async () => {
+  const waits = [];
+  let tries = 0;
+  const log = Object.fromEntries(['trace', 'debug', 'info', 'warn', 'error', 'fatal'].map((level) => [level, (_, data) => {
+    if (data?.delay !== undefined) waits.push([level, data.delay]);
+  }]));
+  const { fetch } = web({ [DATA]: () => (++tries === 1 ? { status: 429, body: '', headers: { 'retry-after': '0' } } : tries === 2 ? { status: 503, body: '' } : ':a :p 1 .') });
+  const context = { sources: [DATA], fetch, log, httpRetryDelayFallback: 7 };
+  assert.equal((await select(new QueryEngine(), ALL, { ...context, httpRetryCount: 2 })).length, 1);
+  assert.deepEqual(waits, [['debug', 0], ['debug', 7]]);
+
+  tries = 0;
+  const slow = web({ [DATA]: () => ({ status: 503, body: '', headers: { 'retry-after': String(++tries * 3600) } }) });
+  await assert.rejects(select(new QueryEngine(), ALL, { ...context, fetch: slow.fetch, httpRetryCount: 5, httpRetryDelayLimit: 1000 }), /HTTP status 503/);
+  assert.equal(tries, 1, 'an hour is over the limit');
+
+  tries = 0;
+  const wrong = web({ [DATA]: () => ({ status: ++tries < 3 ? 418 : 200, body: '' }) });
+  await assert.rejects(select(new QueryEngine(), ALL, { ...context, fetch: wrong.fetch, httpRetryCount: 5 }), /HTTP status 418/);
+  assert.equal(tries, 1);
+  tries = 0;
+  await select(new QueryEngine(), ALL, { ...context, fetch: wrong.fetch, httpRetryCount: 5, httpRetryStatusCodes: [418] });
+  assert.equal(tries, 3);
+});
+
 test('requests are repeated and stopped as the context says', async () => {
   let tries = 0;
   const { fetch } = web({ [DATA]: () => (++tries < 3 ? { status: 503, body: 'busy' } : ':a :p 1 .') });
@@ -192,15 +304,29 @@ test('requests are repeated and stopped as the context says', async () => {
   await assert.rejects(select(new QueryEngine(), ALL, { ...context, httpRetryCount: 0 }), /HTTP status 503\):\nbusy/);
   assert.equal(tries, 1);
 
+  tries = 0;
+  const broken = async () => {
+    tries++;
+    throw new TypeError('fetch failed');
+  };
+  await assert.rejects(select(new QueryEngine(), ALL, { ...context, fetch: broken }), /fetch failed/);
+  assert.equal(tries, 4);
+  tries = 0;
+  await assert.rejects(select(new QueryEngine(), ALL, { sources: [DATA], fetch: broken }), /fetch failed/);
+  assert.equal(tries, 1);
+
   // The timer stands for the open connection of a real request, which keeps the process alive.
+  tries = 0;
   const slow = (_, { signal }) => new Promise((resolve, reject) => {
+    tries++;
     const connection = setTimeout(() => reject(new Error('The request was not stopped')), 5000);
     signal.addEventListener('abort', () => {
       clearTimeout(connection);
       reject(signal.reason);
     });
   });
-  await assert.rejects(select(new QueryEngine(), ALL, { sources: [DATA], fetch: slow, httpTimeout: 20 }), /timed out|timeout/i);
+  await assert.rejects(select(new QueryEngine(), ALL, { sources: [DATA], fetch: slow, httpTimeout: 20, httpRetryCount: 2 }), /Fetch timed out for .* after 20 ms/);
+  assert.equal(tries, 1, 'what takes too long is not tried again');
   await assert.rejects(select(new QueryEngine(), ALL, { sources: [DATA], fetch: slow, httpAbortSignal: AbortSignal.timeout(20) }));
 });
 
@@ -225,6 +351,15 @@ test('FROM can name documents to read', async () => {
   const { fetch } = web({ [DATA]: ':a :p 1 .', [PAGE]: ':b :p 2 .' });
   const query = `SELECT * FROM <${DATA}> FROM NAMED <${PAGE}> WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }`;
   assert.deepEqual(await select(new QueryEngine(), query, { fetch, dereferenceFromNamed: true }), [`g=<${PAGE}> o="2" p=:p s=:b`, 'o="1" p=:p s=:a']);
+});
+
+test('a document in FROM NAMED can have named graphs itself', async () => {
+  const { fetch } = web({ [DATA]: { type: 'application/trig', body: `<${EX}a> <${EX}p> 1 . <${EX}own> { <${EX}b> <${EX}p> 2 }` } });
+  const query = `SELECT ?g ?s FROM NAMED <${DATA}> WHERE { GRAPH ?g { ?s ?p ?o } }`;
+  const read = (mode) => select(new QueryEngine(), query, { fetch, dereferenceFromNamed: true, ...(mode ? { dereferenceFromNamedConflictMode: () => mode } : {}) });
+  await assert.rejects(read(), /Detected an existing named graph 'http:\/\/example\.org\/own'/);
+  assert.deepEqual(await read('keepSource'), [`g=:own s=:b`, `g=<${DATA}> s=:a`]);
+  assert.deepEqual(await read('preferNamed'), [`g=<${DATA}> s=:a`, `g=<${DATA}> s=:b`]);
 });
 
 test('reading a format of an optional package says which package', async () => {

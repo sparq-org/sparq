@@ -44,9 +44,10 @@ In a checkout, build the engine's npm package first (`npm run build` in `js/`), 
 
 ### How a query runs
 
-A single `SparqStore` answers the query itself, and a single endpoint gets it as it was written. For
-everything else the engine loads the quads that the query can need into a store in memory, and runs the
-whole query there. To load little, it starts with the most selective pattern and looks up only what can
+A single `SparqStore` answers the query itself, and a single endpoint gets it as it was written. SELECT,
+ASK and updates for one endpoint don't use the WebAssembly part at all, so a page that only sends those
+never downloads it. For everything else the engine loads the quads that the query can need into a store in
+memory, and runs the whole query there. To load little, it starts with the most selective pattern and looks up only what can
 join with it.
 
 So the first result comes after the data has been read, not while it arrives. A `LIMIT` stops the reading

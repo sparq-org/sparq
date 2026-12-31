@@ -1,9 +1,9 @@
 /** Runs SPARQL updates, and changes that are given as quads. */
 import type * as RDF from '@rdfjs/types';
 import { mapTerm, visit, type Algebra, type Operation, type Update } from './algebra.js';
-import { EndpointDestination, StoreDestination, type Destination, type GraphChoice } from './destination.js';
+import { EndpointDestination, RdfJsDestination, StoreDestination, type Destination, type GraphChoice } from './destination.js';
 import { Evaluator, type Environment } from './evaluate.js';
-import { quadKey, splitQuery, Template } from './query.js';
+import { distinctQuads, splitQuery, Template } from './query.js';
 import type { Row } from './sources/source.js';
 import { encodeTerms, originalText, writeQuery } from './sparql.js';
 import { parseSkolemIri, type BlankNodeScoped } from './terms.js';
@@ -64,7 +64,7 @@ async function runOne(operation: Update, environment: UpdateEnvironment): Promis
     case 'deleteinsert': {
       const rows = operation.where ? await solutions(operation.where as Operation, environment) : [new Map()];
       const build = (patterns: Algebra.Pattern[] | undefined): RDF.Quad[] | undefined =>
-        patterns && distinct(new Template(patterns, factory).quads(rows), environment);
+        patterns && outgoing(new Template(patterns, factory).quads(rows), environment);
       return destination.apply(build(operation.delete), build(operation.insert));
     }
     case 'load': {
@@ -98,7 +98,7 @@ async function runOne(operation: Update, environment: UpdateEnvironment): Promis
       const pattern = (graph: RDF.Term): Algebra.Pattern =>
         ({ type: 'pattern', termType: 'Quad', value: '', subject: variables[0], predicate: variables[1], object: variables[2], graph }) as unknown as Algebra.Pattern;
       const rows = await solutions(pattern(source) as Operation, environment);
-      const quads = distinct(new Template([pattern(target)], factory).quads(rows), environment);
+      const quads = outgoing(new Template([pattern(target)], factory).quads(rows), environment);
       if (operation.type !== 'add') await destination.clear([target]);
       await destination.apply(undefined, quads);
       if (operation.type === 'move') await destination.clear([source]);
@@ -115,17 +115,24 @@ async function solutions(where: Operation, environment: UpdateEnvironment): Prom
   return new Evaluator(environment, unionDefaultGraph ? { ...view, unionDefaultGraph } : view).table(operation);
 }
 
-/** Leaves out repeated quads, and gives blank nodes of the destination the labels that they have there. */
-function distinct(quads: Iterable<RDF.Quad>, { destinationSource, factory }: UpdateEnvironment): RDF.Quad[] {
-  const result = new Map<string, RDF.Quad>();
+/** The quads for the destination. Blank nodes that come from there get the labels that they have there. */
+function outgoing(quads: Iterable<RDF.Quad>, { destination, destinationSource, factory }: UpdateEnvironment): RDF.Quad[] {
+  const own = (part: RDF.Term): RDF.Term => {
+    const iri = part.termType === 'NamedNode' ? part.value : (part as Partial<BlankNodeScoped>).skolemized?.value;
+    const origin = iri === undefined ? undefined : parseSkolemIri(iri);
+    return origin && origin.source === destinationSource ? factory.blankNode(origin.label) : part;
+  };
+  const result: RDF.Quad[] = [];
   for (const quad of quads) {
-    const own = mapTerm(quad as unknown as RDF.Term, factory, (term) => {
-      const origin = parseSkolemIri((term as Partial<BlankNodeScoped>).skolemized?.value ?? (term.termType === 'NamedNode' ? term.value : ''));
-      return origin && origin.source === destinationSource ? factory.blankNode(origin.label) : term;
-    }) as unknown as RDF.Quad;
-    result.set(quadKey(own), own);
+    const subject = mapTerm(quad.subject, factory, own) as RDF.Quad_Subject;
+    const object = mapTerm(quad.object, factory, own) as RDF.Quad_Object;
+    const graph = mapTerm(quad.graph, factory, own) as RDF.Quad_Graph;
+    result.push(subject === quad.subject && object === quad.object && graph === quad.graph
+      ? quad
+      : factory.quad(subject, quad.predicate, object, graph));
   }
-  return [...result.values()];
+  // A store in memory finds out by itself whether it has a quad already.
+  return destination instanceof RdfJsDestination ? result : [...distinctQuads()(result)];
 }
 
 /** Changes that are given as quads instead of as an update. */

@@ -52,6 +52,13 @@ test('solutions are immutable maps from variables to terms', async () => {
   assert.ok(row.equals(same));
   assert.equal(row.merge(factory.fromRecord({ s: namedNode('urn:other') })), undefined);
   assert.equal(row.merge(factory.fromRecord({ t: namedNode('urn:other') })).size, 3);
+  assert.ok(!row.equals(same.set('s', namedNode('urn:other'))));
+  assert.ok(!row.equals(same.delete('s').set('t', row.get('s'))));
+  assert.ok(!row.equals(undefined));
+  const merged = row.mergeWith((own, other) => literal(`${own.value} ${other.value}`), factory.fromRecord({ s: namedNode('urn:x'), age: row.get('age') }));
+  assert.deepEqual([...merged].map(([, term]) => term.value), [`${EX}bob urn:x`, '25']);
+  assert.deepEqual([...row.filter((_, { value }) => value === 's')].length, 1);
+  assert.equal(row.map((term) => literal(term.value)).get('s').termType, 'Literal');
 });
 
 test('a result can be read with events, and given up before its end', async () => {
@@ -202,4 +209,42 @@ test('the factory gives an engine, and warming up counts its queries', async () 
   assert.ok(made instanceof QueryEngine);
   assert.deepEqual(await made.warmup({ sources: [n3Store(PEOPLE)] }, { executions: 5 }), { executions: 5 });
   await assert.rejects(made.warmup({ sources: [n3Store(PEOPLE)] }, {}), /Warming up requires/);
+});
+
+test('CONSTRUCT leaves out what is not a quad', async () => {
+  const sources = [n3Store(':a :p "text", :b, _:c . :g { :a :p :d }')];
+  const quads = async (query, context = {}) => showQuads(await (await engine.queryQuads(PROLOGUE + query, { sources, ...context })).toArray());
+  assert.deepEqual(await quads('CONSTRUCT { ?o :of ?s } WHERE { ?s :p ?o FILTER(!isBlank(?o)) }'), [':b :of :a']);
+  assert.deepEqual(await quads('CONSTRUCT { ?s ?o :x } WHERE { ?s :p ?o }'), [':a :b :x']);
+  assert.deepEqual(await quads('CONSTRUCT { ?s :q ?none . ?s :r :x } WHERE { ?s :p :b OPTIONAL { ?s :none ?none } }'), [':a :r :x']);
+  assert.equal((await quads('CONSTRUCT { ?s :q :x } WHERE { ?s :p ?o }')).length, 3);
+  assert.equal((await quads('CONSTRUCT { ?s :q :x } WHERE { ?s :p ?o }', { distinctConstruct: true })).length, 1);
+});
+
+test('a text without a query has one empty solution', async () => {
+  for (const text of ['', 'PREFIX : <http://example.org/>', '# nothing']) assert.deepEqual(await select(engine, text, { sources: [n3Store(PEOPLE)] }), ['']);
+});
+
+test('a store in memory is not read more often than needed', async () => {
+  const store = n3Store(Array.from({ length: 200 }, (_, i) => `:n${i} :next :n${i + 1} ; :label "${i}" .`).join('\n'));
+  let read = 0;
+  let counted = 0;
+  /** Notes what is read and counted. */
+  const spy = {
+    *[Symbol.iterator]() { yield* store; },
+    countQuads: (...pattern) => { counted++; return store.countQuads(...pattern); },
+    match: (...pattern) => (function* match() { for (const found of store.match(...pattern)) { read++; yield found; } })(),
+  };
+  const run = async (query) => {
+    read = counted = 0;
+    return (await (await engine.queryBindings(`PREFIX : <${EX}> ${query}`, { sources: [spy] })).toArray()).length;
+  };
+  assert.equal(await run('SELECT * WHERE { ?s ?p ?o } LIMIT 7'), 7);
+  assert.equal(read, 7);
+  assert.equal(await run('SELECT ?x WHERE { :n0 :next+ ?x }'), 200);
+  assert.deepEqual([read, counted], [200, 1]);
+  assert.equal(await run('SELECT * WHERE { ?a :label ?x . ?a :next ?b . ?b :label ?y }'), 199);
+  assert.equal(read, 400);
+  assert.equal(await run('SELECT * WHERE { :n5 :next ?b . ?b :label ?y }'), 1);
+  assert.equal(read, 2);
 });

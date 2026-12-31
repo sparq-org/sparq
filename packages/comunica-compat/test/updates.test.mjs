@@ -166,3 +166,17 @@ test('quads can be changed without a query', async () => {
   await engine.updateQuads({ deleteGraphs: { graphs: defaultGraph(), requireExistence: false, dropGraphs: false } }, { destination: store });
   assert.deepEqual(showQuads(store), [':c :p "3" :g']);
 });
+
+test('an update can read from certain graphs, or from all of them', async () => {
+  const store = () => n3Store(':a :p 1 . :g { :b :p 2 } :h { :c :p 3 }');
+  const update = async (text, context = {}) => {
+    const target = store();
+    await engine.queryVoid(PROLOGUE + text, { sources: [target], ...context });
+    return showQuads(target.getQuads(null, `${EX}q`, null, null));
+  };
+  const insert = 'INSERT { ?s :q ?o }';
+  assert.deepEqual(await update(`${insert} WHERE { ?s :p ?o }`), [':a :q "1"']);
+  assert.deepEqual(await update(`${insert} USING :g WHERE { ?s :p ?o }`), [':b :q "2"']);
+  assert.deepEqual(await update(`WITH :h ${insert} WHERE { ?s :p ?o }`), [':c :q "3" :h']);
+  assert.deepEqual(await update(`${insert} WHERE { ?s :p ?o }`, { unionDefaultGraph: true }), [':a :q "1"', ':b :q "2"', ':c :q "3"']);
+});

@@ -69,6 +69,8 @@ export function parseQuery(query: string, options: ParseOptions = {}): ParsedQue
     blankToVariable: true,
     dataFactory: options.factory ?? defaultFactory,
   } as Parameters<typeof toAlgebra>[1]);
+  // A text without a query, such as an empty one, is an empty update. Comunica gives it one empty solution.
+  if ((operation as { type: string }).type === 'nop') return { operation: make.project(make.bgp([]), []) };
   // Without the base, the text alone would mean something else.
   if (options.baseIRI === undefined) texts.set(operation, query);
   return baseIRI === undefined ? { operation } : { operation, baseIRI };

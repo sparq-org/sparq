@@ -137,7 +137,8 @@ export async function readDocument(body: Body, mediaType: string | undefined, op
  * in two lists stands for two nodes.
  */
 export function storeOf(...documents: Iterable<RDF.Quad>[]): Promise<SparqStore> {
-  const lines: string[] = [];
+  const triples: string[] = [];
+  const named: string[] = [];
   for (const [index, quads] of documents.entries()) {
     const labels = new Map<string, string>();
     const blank = (label: string): string => {
@@ -146,11 +147,20 @@ export function storeOf(...documents: Iterable<RDF.Quad>[]): Promise<SparqStore>
       return text;
     };
     for (const { subject, predicate, object, graph } of quads) {
-      const terms = graph.termType === 'DefaultGraph' ? [subject, predicate, object] : [subject, predicate, object, graph];
-      lines.push(`${terms.map((term) => writeTerm(term, blank)).join(' ')} .`);
+      const triple = [subject, predicate, object].map((term) => writeTerm(term, blank)).join(' ');
+      if (graph.termType === 'DefaultGraph') triples.push(`${triple} .`);
+      else named.push(`${triple} ${writeTerm(graph, blank)} .`);
     }
   }
-  return SparqStore.fromString(lines.join('\n'), 'nquads', { dataset: true });
+  return storeOfLines(triples, named);
+}
+
+/** Puts lines of N-Triples and N-Quads in a store. */
+export function storeOfLines(triples: readonly string[], named: readonly string[]): Promise<SparqStore> {
+  // The engine reads N-Triples several times faster.
+  return named.length === 0
+    ? SparqStore.fromString(triples.join('\n'), 'ntriples')
+    : SparqStore.fromString([...triples, ...named].join('\n'), 'nquads', { dataset: true });
 }
 
 async function* chunksOf(body: Body): AsyncGenerator<Uint8Array> {

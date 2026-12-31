@@ -46,6 +46,8 @@ export class Template {
   }
 
   #fill(term: RDF.Term, row: Row, fresh: Map<string, RDF.BlankNode>): RDF.Term | undefined {
+    if (term.termType === 'Variable') return row.get(term.value);
+    if (term.termType !== 'BlankNode' && term.termType !== 'Quad') return term;
     let bound = true;
     const filled = mapTerm(term, this.factory, (part) => {
       if (part.termType === 'Variable') {
