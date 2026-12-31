@@ -1,0 +1,14 @@
+{
+ "pr": 8240,
+ "sha": "91d69677c8937f189de6515c76cb094f13c5ee87",
+ "title": "fix(js): load a document the same way in every form, and fetch dictionaries in browsers",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGX6rERL2sndo3byws5Axapj",
+ "joined": "2026-12-31T02:33:03.317003+00:00",
+ "hold_from": "2026-12-31T02:33:03.317003+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
