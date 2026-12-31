@@ -9,6 +9,8 @@ mod accept_specificity;
 pub mod baseenc;
 #[cfg(feature = "mmap")]
 mod backing;
+mod changes;
+pub use changes::GraphChanges;
 pub mod civil;
 pub mod compress;
 pub mod dict;

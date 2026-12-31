@@ -157,6 +157,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ServerConfig::max_stale_streams` permits (`--max-stale-streams`, `SPARQ_MAX_STALE_STREAMS`,
   default 4) or is truncated with reason `snapshot-pressure`. A client that keeps accepting
   bytes is not cut off by this, however slow.
+- **sparq-serve, sparq-server:** a commit with the change log on (feature `change-stream`), and an
+  incremental backup, no longer write both states of the dataset out as text to find what changed.
+  They compare the pending changes, or the triples as numbers after a compaction. In Rust,
+  `Graph::changes_since` of `sparq-core` gives the changes.
 
 - **sparq-cli, sparq-server:** default builds read RDF/XML files. The streaming and external
   loaders of `sparq-core` read it too, where they took such a file for N-Triples.
