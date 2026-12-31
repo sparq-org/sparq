@@ -732,6 +732,7 @@ let rows = sparq_engine::query_prepared(&graph, &prepared)?;
   outside the answer tuple. Reduction can equate projected columns or bind them to
   constants. BIND restores each column before its branch's VALUES and FILTER. Original
   subjects cannot become literals. SELECT deduplicates after projection.
+  With no visible variables, a matching `SELECT *` returns one empty row.
 - **Size limit.** Each rewriting allows `MAX_REWRITING_CQS` (100,000 distinct CQs)
   across all branches before minimisation or pruning. Branches with identical filters
   and VALUES share saturation. An overflow returns `CqError::TooLarge` without answers.
@@ -752,7 +753,8 @@ let rows = sparq_engine::query_prepared(&graph, &prepared)?;
   `pruned_inclusion`, `pruned_disjoint` and `skipped_axioms`.
 - **Extraction.** Ignore domain and range declarations on an `owl:AnnotationProperty`
   and subproperty axioms with one on either side, unless the property also has an
-  object or datatype property declaration. If a declared object or datatype property
+  object or datatype property declaration. Built-in annotations such as `rdfs:label`
+  need no declaration. If a declared object or datatype property
   is a subproperty of an annotation-only property, the ignored axiom counts once
   toward `skipped_axioms`. Multiple distinct `owl:onProperty` values
   or fillers of the same kind make each axiom using the restriction a counted skip.
@@ -761,7 +763,9 @@ let rows = sparq_engine::query_prepared(&graph, &prepared)?;
   such as `owl:FunctionalProperty`. The checker also requires no unchecked literals or
   uncaptured negative axioms. `consistency_relevant == neg_incl.len() + consistency_uncaptured`.
   The captured negatives include class and property disjointness, subclass-of-complement
-  and the emptiness of `owl:Nothing` and bottom properties. A named subject of
+  and the emptiness of `owl:Nothing` and bottom properties. The checker recognises
+  explicit `owl:Thing` and `owl:Nothing` assertions. Duplicate complement triples
+  on a blank node describe the same complement. A named subject of
   `owl:complementOf` states a stronger equivalence and remains uncaptured. The checker
   shares hash indexes across violation queries. Each has its own CQ limit. If one
   exceeds it, expect `Unknown(QlConsistencyGap::RewritingTooLarge)` unless another
