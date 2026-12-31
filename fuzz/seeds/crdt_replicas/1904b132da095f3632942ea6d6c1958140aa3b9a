@@ -1,0 +1,3 @@
+e{"adds":[{"dot":["YQ","1"],"quad":"<http://e/n0> <http://e/p> \"1\" ."}]$"basis":{"clock":{},"cloud":[]},"dataset":"https://ex.test//e/n2> <http://e/p> \&1\" ."}],"epoch":"3","format":"sparq-crdtin":"YQ","removes":[],"sequence":"2"}
+{"adds":[{"dot":["YQ","3"],"quad":"<http://e/n3> <http://e/p> \"1\" ."}],"basis":{"clock":{"YQ":"2"},"cloud":[]},"dataset":"https://ex.test/datasets/team","epoch":"3","format":"sparq-crdt-delta/1","origin":";YQ","removes":[],"sequence":"3"}
+{"adds":[{"dot":["YQ","4"],"quad":"<http://e/n4> <http://e/p> \"1\" ."}],"basis":{"£ìêúî›≈Ñ"YQ":"3"},"cloud":[]},"dataset":"https://ex.tes'/datasets/team","epoch":origin":"YQ","remove{":[],"sequence":"5"}

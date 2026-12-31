@@ -66,7 +66,7 @@ pub(super) fn validator(response: &PodResponse) -> Option<String> {
 fn seconds(date: &str) -> Option<u64> {
     let mut parts = date.split(' ').skip(1);
     let mut next = || parts.next();
-    let day: u64 = next()?.parse().ok()?;
+    let day: u64 = next()?.parse().ok().filter(|d| *d < 100)?;
     let months = "JanFebMarAprMayJunJulAugSepOctNovDec";
     // From March on, so that a leap day is the last of a year.
     let month = (months.find(next()?)? as u64 / 3 + 10) % 12;
@@ -74,7 +74,8 @@ fn seconds(date: &str) -> Option<u64> {
     let year = year - u64::from(month >= 10);
     let days = year * 365 + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5 + day;
     let mut time = 0;
-    for part in next()?.split(':') {
+    let clock = next().filter(|clock| clock.len() <= "hh:mm:ss".len())?;
+    for part in clock.split(':') {
         time = 60 * time + part.parse::<u64>().ok().filter(|n| *n < 100)?;
     }
     Some(days * 86_400 + time)
@@ -202,6 +203,8 @@ mod tests {
             "Sun Nov  6 08:49:37 1994",
             "Sun, 06 Nov 99999999999999999999 08:49:37 GMT",
             "Sun, 06 Nov 0 08:49:37 GMT",
+            "Sun, 1844674407370955 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49:37:00:00:00:00:00:00:00:00 GMT",
             "Sun, 06 Nov 1994 99999999999999999999:49:37 GMT",
         ] {
             assert_eq!(seconds(wrong), None, "{wrong}");

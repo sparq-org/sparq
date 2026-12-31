@@ -1,0 +1,2 @@
+e{"ades"[],"sequence":"3"}
+{"adds":[{"dot":["Yg","0"],"quad":"<http://e/s2> <http://e֏> \"1\" ."}],"basis":{"clock":{},"cloud":[]},"dataset":"https://ex.test/datasets/team","epoch":"3","format":"sparq-crdt-delta/1","origin":"Yg","removes":[],"sequence":"1"}

@@ -376,7 +376,7 @@ class PostMergeLanes(unittest.TestCase):
                          DAILY_CONDITIONS)
         # A person's dispatch of these does less, or other work.
         for name, job_id, step_id, person, started in (
-                ("fuzz.yml", "fuzz", "budget", "secs=120", "secs=240"),
+                ("fuzz.yml", "fuzz", "budget", "secs=120", "secs=180"),
                 ("nightly-full-sweep.yml", "config", "cfg", "mode=smoke", "mode=full")):
             [step] = [s for s in docs[name]["jobs"][job_id]["steps"] if s.get("id") == step_id]
             settings = {key: str(value) for key, value in docs[name].get("env", {}).items()}

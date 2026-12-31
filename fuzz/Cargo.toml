@@ -87,6 +87,13 @@ sparq-solid = { path = "../crates/sparq-solid" }
 # harvest candidate resource IRIs from the fuzzed dataset. Same 0.3 line the workspace
 # pins, so the standalone lockfile resolves to the one sparq-core/sparq-solid use. [FABLE-5]
 oxrdf = "0.3"
+# Encrypted sync and its CRDT: what members, brokers and pods send each other (#2625).
+sparq-crdt = { path = "../crates/sparq-crdt" }
+sparq-e2ee-ng = { path = "../crates/sparq-e2ee-ng", features = ["crdt"] }
+sparq-e2ee-ng-broker = { path = "../crates/sparq-e2ee-ng-broker" }
+sparq-e2ee-sync = { path = "../crates/sparq-e2ee-sync" }
+# The checksum around a CRDT snapshot, so that changed payloads get past it.
+sha2 = "0.10"
 
 # A fast-but-instrumentable profile: opt-level 3 keeps the fuzzer throughput high
 # while `debug-assertions = true` + `overflow-checks = true` turn latent UB / integer
@@ -245,6 +252,38 @@ bench = false
 [[bin]]
 name = "jsonld_to_rdf"
 path = "fuzz_targets/jsonld_to_rdf.rs"
+test = false
+doc = false
+bench = false
+
+# #2625: everything encrypted sync decodes from a broker, a pod or another member.
+[[bin]]
+name = "e2ee_decode"
+path = "fuzz_targets/e2ee_decode.rs"
+test = false
+doc = false
+bench = false
+
+# #2625: a broker of encrypted sync under any order of requests, with a restart at the end.
+[[bin]]
+name = "e2ee_broker"
+path = "fuzz_targets/e2ee_broker.rs"
+test = false
+doc = false
+bench = false
+
+# #2625: encrypted sync over a Solid pod that answers as it likes.
+[[bin]]
+name = "e2ee_pod"
+path = "fuzz_targets/e2ee_pod.rs"
+test = false
+doc = false
+bench = false
+
+# #2625: replicas of a SPARQL-CRDT dataset agree after the same envelopes in any order.
+[[bin]]
+name = "crdt_replicas"
+path = "fuzz_targets/crdt_replicas.rs"
 test = false
 doc = false
 bench = false

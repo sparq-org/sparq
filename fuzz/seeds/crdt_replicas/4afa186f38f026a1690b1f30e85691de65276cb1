@@ -1,0 +1,5 @@
+e{"adds":[{"dot":["YQ","1"],"quad":"<h
+{"t":["YQ","3"],"quad":"<http://e/s3> <http://e/p> \"1\" ."}]quence":"1"}
+{"adds":[{"dot":["Yw","2"],"quad":"<http://e/s2> <http://e/p> \"1\" ."}],"basis":{"clock":{},"cadds":[{"dot":["YQ","3"],"quad":"<http://e/s3> <http://e/p> \"1\" ."}]quence":"1"}
+{"adds":[{"dot":["Yw","1"],"quad":"<http://e/s2> <http://e/p> \"1\" ."}],"basis":{"clock":{},"cloud":[]},
+"dataset":"https://ex.test/datasets/team","ep","format":"sparq-crdt-delta/1","origin":"Yw","removes":[],"sequence":"1"}

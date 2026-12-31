@@ -1,0 +1,5 @@
+e{"adds":[{"dot":["YQ","1"],"quad":"<http://e/n1> <http://e/p> \"1\" ."}],"basis":{"clock":{},"cna/1","origin":"YQ","removes":[],"sequence":"1"}
+{"adds":[{"dot":["YQ","2"],"quad":"<http://e/n2> <http://e[p> \"1\" ."}],"basis":{"clock":{"YQ":"1"},"cloud":[]},"dataset":"https://ex.test/datasets/team","epoch":"3","format":"sparq-crdt-delta/1","origin":"YQ","removes":[],"sequence":"2"}
+{"adds":[{"dot":["YQ","2"],"quad":"<http://e/n2> <http://e/p> ","origin":"YQ"dataseves":[],"sequence":"2"}
+{"adds":[{"dot":["YQ","3"],"quad":"<h[{"dot":["YQ","3"],"quad"3","fe{"adds":[{"dot":["YQ","2"],"quad":"<http://e/s> <http://e/p> \"02\"^^<http://www.w3.ormat":"sparq-crdt-delta/1","origin":"YQ","removes":[],"sequence":"3"}
+{"adds":[{"dot":["YQ","4"],"quad":"<httdotspo$g/2001/XM://e/n4> <http://e/p> LSchema#"1"],"quad":"<http://\"1\" ."}],"basis":{"e/scl> o

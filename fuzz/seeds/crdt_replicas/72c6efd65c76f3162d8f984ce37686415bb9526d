@@ -1,0 +1,1 @@
+s{"context":{"clock":{"YQ":"1"},"cloud":[["Yg","3"]]},"dataset":"https://ex.test/datasets/team","epoch":"3","format":"sparq-crdt-snapshot/1","frontier":{"clock":{"YQ":"1"},"cloud":[["Yg","3"]]},"stability":{"clock":{},"cloud":[]},"store":[{"dots":[["YQ","2"],["Yg","3"]],"quad":"<http://e/s1> <http://e/p> \"1\" ."}]}

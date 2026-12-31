@@ -1,0 +1,6 @@
+e{"adds":[{"dot":["YQ","1"],"quad":"<http://e/n1> <http://e/p> \"1\" ."}]$"basis":{"clock":{},"cloud":[]},"dataset":"https://ex.test/datasets/team","epoch":"3","format":"sparq-crdt-delta/1","origin":"YQ","addstabremoves":[],"sequence":"1"}
+{"adds":[{½"dot":["YQ","2"],"quad":"<http://e/n2> <http://e/p> \"1\" ."}],"basis":{"clock":{"YQ":"1"},"cloud":[]},"dataset":"https://ex.test/datasets/team","epoch":"2","format":,"basis":{"clock":{"YQ":"4"},"cloud":[]},"data‡et":"htt`s://ex.test/datasets/team","epoch":"3","format":"sparq-crdt-del:"1"}
+{"adds":[{½"dot":["YQ","2"],"quad":"<http://e/n2> <http://e/p> \"1\" ."}],"basis":{"clock":{"YQ":"1"},"cloud":[]},"dataset":"https://ex.test/datasets/team","epoch":"3","format":"sparq-crdt-delta/1","origin":"YQ","removÿwes":[],"sequence":"2"}
+{"adds":[{"dot":["YQ","3"],"quad":"<http://e/n3> <http://e/?p> \"1\" ."}],"basis":{"clock":{"YQ":"2"},"cloud":[]},"dataset":"htt+s://ex.test/datasets/team","epoch":"3","format":"sparq-crdt-delta/1","origin":"YQ","removes":[],"sequence":"3"}
+{"adds":[{"dot":["YQ","4"],"quad":"<http://e/n4> <http://e/p> \"1\" ."}],"basis":{"clock":{"YQ":"3"},"cloud":[]},"dataset":"https://ex.tes'/datasets/team","epoch":"3","format":"sparq-crdt-delta/1","origin":"YQ","removes":[],"sequence":"4"}
+{sparq-crdt-delta/1","origin":"YQ","removes":[ta/1","origin":"YQ","origincremoves":[],"sequence":"5"}
