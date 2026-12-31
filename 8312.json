@@ -1,15 +1,14 @@
 {
  "pr": 8312,
- "sha": "1cfea4a13ef9c28ae3170a30b01f3fa71612d3f3",
+ "sha": "6fd3b7e661b8357fe5f010755c526d2a0ffc4dd4",
  "title": "fix(shaclc): write strings with four quotation marks, point at undeclared prefixes",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGB137HxFwUprtqttjJHRQ6W",
  "joined": "2026-12-31T03:37:30.240502+00:00",
- "hold_from": "2026-12-31T03:37:30.240502+00:00",
+ "hold_from": "2026-12-31T05:07:28.470881+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
