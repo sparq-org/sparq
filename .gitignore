@@ -139,3 +139,6 @@ metrics/runtime/
 
 # Instrumented test binaries spawned without LLVM_PROFILE_FILE write these beside the crate.
 *.profraw
+
+# Generated and downloaded documents of the JSON-LD comparison (bench/jsonld/corpus.py).
+/bench/jsonld/corpus/
