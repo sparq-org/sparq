@@ -45,9 +45,6 @@ async function open(page: Page) {
 }
 
 test.describe("policy playground", () => {
-  // Keep loading the bundle under the test's control.
-  test.use({ serviceWorkers: "block" });
-
   test("loads the bundle only when opened, and evaluates each edit", async ({ page }) => {
     let loads = 0;
     await page.route(GLUE, (route) => {
