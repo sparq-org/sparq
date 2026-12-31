@@ -1,0 +1,14 @@
+{
+ "pr": 8429,
+ "sha": "1ce1604b3241b1e6d27b2bdcd8502be0d1346638",
+ "title": "docs(zk): record that unblinded commitments and issuer salts are accepted",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG3gh76gxji4gJ3bzArchZuB",
+ "joined": "2026-12-31T17:05:16.965682+00:00",
+ "hold_from": "2026-12-31T17:05:16.965682+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
