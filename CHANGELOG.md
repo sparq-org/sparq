@@ -326,6 +326,12 @@ Only container images were published. Use 0.2.1.
   such as `@e` is an error, where it used to give Turtle that could not be loaded. Error
   messages differ and still name the line. (#3709)
 
+- **sparq-reason-dl, sparq-dl-wasm:** classification of an OWL 2 DL ontology goes on from one
+  growing model instead of starting afresh for every class, and `owl2dl::Budget::default()`
+  allows ten times as many steps. Ontologies such as the OWL guide's wine ontology and DOLCE,
+  which ended in `ResourceBudget`, are classified. An ontology that is still too hard takes
+  longer to say so: pass a smaller `max_steps` (`maxSteps`) to keep the old limit. (#7172)
+
 ### Deprecated
 
 - **sparq-shacl:** `parse_scs` and `parse_scs_to_graph` (`scs::parse`,
