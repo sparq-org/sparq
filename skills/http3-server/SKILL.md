@@ -86,6 +86,9 @@ connections are unaffected. The bridge clones the
 router per connection and request, streams request and response bodies, and inserts the Quinn peer
 address as `axum::extract::ConnectInfo<SocketAddr>`.
 That extension is load-bearing for request policies keyed by the remote socket address.
+The bridge forwards body trailers in both directions. It removes connection-specific
+fields from responses and resets streams with connection-specific request headers.
+The only allowed request `TE` value is `trailers`.
 Protocol failures are isolated to their connection or stream; resolving the shutdown
 future closes the endpoint and waits for its QUIC connections to drain.
 

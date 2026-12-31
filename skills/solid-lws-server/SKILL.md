@@ -525,7 +525,9 @@ rewritten or reused, even after deletion; composite writes mint opaque keys with
 no resource IRI embedded. Existing keys fail. The filesystem must support hard
 links and directory sync. Fan-out initialization is synced on first use per open
 store and shared across clones; reopening clears that record. The standalone
-`exists` checks for a readable regular file and errors on a non-file.
+`exists` checks for a readable regular file. Like `get` and `stat`, it rejects
+non-files and symbolic links at the blob key. Opening fails if a regular file
+occupies a required directory.
 `list()` returns `Listing { blobs, foreign }`, excluding `tmp/`. Invalid names,
 misplaced keys and non-files are reported as foreign entries. The async adapter
 warns once per listing and returns the valid blobs, so foreign entries do not
