@@ -223,3 +223,87 @@ fn a_segment_is_a_line_of_two_points() {
         .into()
     );
 }
+
+#[test]
+fn simple_curves_meet_only_at_their_ends() {
+    let simple = [
+        "LINESTRING(0 0,1 0,1 1,0 1,0 0)",
+        // The same place several times in a row is one vertex, and here only one place.
+        "LINESTRING(0 0,0 0,1 0,1 0,1 1,1 1)",
+        "LINESTRING(0 0,1 0,1 1,0 0,0 0)",
+        "LINESTRING(3 3,3 3)",
+        // Neighbours in a line may be close to each other, and their boxes may overlap.
+        "LINESTRING(0 0,4 1,0 2,4 3)",
+        "MULTILINESTRING((0 0,1 1),(1 1,2 0))",
+        "MULTILINESTRING((0 0,1 1),(2 0,1 1),(1 1,1 2))",
+        "MULTILINESTRING((0 0,1 0,1 1,0 0),(2 0,3 0,3 1,2 0))",
+        // A gap of 1e-13 between two places is a gap.
+        "LINESTRING(0 0,0.0000000000001 0,1 1)",
+        "MULTIPOINT((0 0),(0.0000000000001 0))",
+        "MULTIPOINT((0 1),(1 0))",
+    ];
+    let not_simple = [
+        // A touch in the middle of a segment, at either side.
+        "LINESTRING(0 0,4 0,4 2,2 0)",
+        "LINESTRING(2 0,4 2,4 0,0 0)",
+        // Back along the same way, and around twice.
+        "LINESTRING(0 0,4 0,2 0)",
+        "LINESTRING(0 0,1 0,1 1,0 0,1 0,1 1,0 0)",
+        // The end of the last segment is the start of the second one.
+        "LINESTRING(0 0,1 0,1 1,0 1,1 0)",
+        // Closed, with a second meeting besides the end.
+        "LINESTRING(0 0,2 2,2 0,0 2,0 0)",
+        // Two members share a point that is no end of one of them, or of none.
+        "MULTILINESTRING((0 0,2 0),(1 0,1 1))",
+        "MULTILINESTRING((1 1,1 0),(0 0,2 0))",
+        "MULTILINESTRING((0 0,1 1,2 2),(0 2,1 1,2 0))",
+        "MULTILINESTRING((0 0,2 0),(1 0,3 0))",
+        "MULTILINESTRING((0 0,1 1),(0 0,1 1))",
+        // A closed member has no ends, wherever it starts.
+        "MULTILINESTRING((0 0,1 0,1 1,0 0),(0 0,-1 0))",
+        "MULTILINESTRING((0 0,-1 0),(0 0,1 0,1 1,0 0))",
+        "MULTIPOINT((0 1),(1 0),(0 1))",
+        "MULTIPOINT((0 0),(-0.0 0))",
+        "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(0 0,4 0,4 2,2 0))",
+    ];
+    for (list, expected) in [(&simple[..], true), (&not_simple[..], false)] {
+        for wkt in list {
+            assert_eq!(read(wkt).metadata().is_simple, expected, "{wkt}");
+        }
+    }
+    let segment = Geometry::Line(Line::new((0.0, 0.0), (1.0, 0.0)));
+    assert!(GeoGeometry::new(segment).metadata().is_simple);
+}
+
+#[test]
+fn a_long_line_is_checked_quickly() {
+    // Comparing every segment with every other one would take minutes.
+    let zigzag: LineString = (0..50_000)
+        .map(|i| (f64::from(i), f64::from(i % 2)))
+        .collect();
+    let mut crossed = zigzag.clone();
+    crossed.0.push(Coord { x: 100.0, y: 0.5 });
+    for (line, expected) in [(zigzag, true), (crossed, false)] {
+        let geometry = GeoGeometry::new(Geometry::LineString(line));
+        assert_eq!(geometry.metadata().is_simple, expected);
+    }
+}
+
+#[test]
+fn very_small_numbers_are_zero_and_very_large_ones_an_error() {
+    for (x, expected) in [
+        ("1e-50", Some(1e-50)),
+        ("9e-51", Some(0.0)),
+        ("-9e-51", Some(0.0)),
+        ("-1e50", Some(-1e50)),
+        ("1.1e50", None),
+        ("-1.1e50", None),
+    ] {
+        let x_of = |g: GeoGeometry| match g.geometry {
+            Geometry::Point(p) => p.x(),
+            other => panic!("{other:?}"),
+        };
+        let found = parse_wkt_literal(&format!("POINT({x} 1)")).ok().map(x_of);
+        assert_eq!(found, expected, "{x}");
+    }
+}
