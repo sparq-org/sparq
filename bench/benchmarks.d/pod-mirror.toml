@@ -1,0 +1,14 @@
+[[benchmark]]
+id          = "pod-mirror"
+crates      = ["sparq-pod-mirror", "sparq-fedclient", "sparq-vectors"]
+name        = "Copy 100 Solid pods or ask them, and exact search by meaning"
+category    = "query"
+measures    = "pods: requests, kilobytes, and milliseconds without and with a delay of 100 ms before each answer, for the copy and for each question from the copy and from the pods. vectors: median milliseconds of an exact search"
+invoke      = "cargo run --release -p sparq-pod-mirror --example measure -- pods 100 0,100"
+source      = "crates/sparq-pod-mirror/examples/measure.rs, crates/sparq-pod-testbed/src/world.rs"
+dataset     = "Generated in the program: 100 people with a pod each, and more notes in each pod. The other mode is `vectors 384,1024 10000,100000`, with random vectors"
+quiet_box_sensitive = true
+pinning     = "The seeds in the source. Requests and solutions are the same in every run"
+records_to  = "stdout (Markdown tables)"
+featured    = false
+status      = "ok"

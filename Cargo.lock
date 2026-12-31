@@ -6176,6 +6176,7 @@ dependencies = [
 name = "sparq-fedclient"
 version = "0.2.1"
 dependencies = [
+ "oxiri",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "rustc-hash 2.1.5",
@@ -6183,6 +6184,7 @@ dependencies = [
  "sparq-core",
  "sparq-engine",
  "sparq-fedplan",
+ "sparq-lws-core",
  "sparq-server",
  "sparq-spargebra",
  "tokio",
@@ -6737,6 +6739,51 @@ dependencies = [
  "proptest",
  "rayon",
  "zstd",
+]
+
+[[package]]
+name = "sparq-pod-chat"
+version = "0.2.1"
+dependencies = [
+ "oxrdf 0.3.3",
+ "sparq-core",
+ "sparq-engine",
+ "sparq-fedclient",
+ "sparq-nlq",
+ "sparq-pod-mirror",
+ "sparq-pod-testbed",
+ "sparq-spargebra",
+]
+
+[[package]]
+name = "sparq-pod-mirror"
+version = "0.2.1"
+dependencies = [
+ "oxrdf 0.3.3",
+ "sparq-core",
+ "sparq-engine",
+ "sparq-fedclient",
+ "sparq-pod-testbed",
+ "sparq-reason",
+ "sparq-spargebra",
+ "sparq-text",
+ "sparq-vectors",
+]
+
+[[package]]
+name = "sparq-pod-testbed"
+version = "0.2.1"
+dependencies = [
+ "axum",
+ "futures-util",
+ "sparq-core",
+ "sparq-engine",
+ "sparq-fedclient",
+ "sparq-lws-core",
+ "sparq-server",
+ "sparq-spargebra",
+ "tokio",
+ "tower",
 ]
 
 [[package]]
