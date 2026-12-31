@@ -381,8 +381,8 @@ fn run_rules(
         augmented
             .extend_named(named.iter().map(|(n, g)| (n.clone(), g.fork())))
             .expect("fresh in-memory graphs take in-memory named graphs");
-        let view = GraphView::new(&augmented);
-        let pass_new = crate::functions::with_validation(&augmented, shapes, severity, || {
+        let view = model.view(&augmented);
+        let pass_new = crate::functions::with_validation(&augmented, model, severity, || {
             let limits = crate::functions::limits();
             let mut pass_new = false;
 
@@ -640,7 +640,7 @@ impl ConformanceCheck<'_> {
         match self.sid {
             Some(sid) if !self.model.incomplete => {
                 let severity = self.severity;
-                crate::functions::with_validation(self.data, &self.model.source, severity, || {
+                crate::functions::with_validation(self.data, &self.model, severity, || {
                     crate::eval::conforms_node(self.data, &self.model, sid, focus, severity)
                 })
                 .0

@@ -30,11 +30,19 @@ thread_local! {
 #[derive(Clone, Copy)]
 pub struct GraphView<'g> {
     g: &'g Graph,
+    /// A second graph whose `rdfs:subClassOf` triples count.
+    classes: Option<&'g Graph>,
 }
 
 impl<'g> GraphView<'g> {
     pub fn new(g: &'g Graph) -> Self {
-        GraphView { g }
+        GraphView { g, classes: None }
+    }
+
+    /// Lets the `rdfs:subClassOf` triples of `classes` count too, where this view looks for
+    /// the subclasses or superclasses of a class.
+    pub(crate) fn with_classes_of(self, classes: Option<&'g Graph>) -> Self {
+        GraphView { classes, ..self }
     }
 
     /// The underlying graph — the seam SHACL-SPARQL (`sh:sparql`) uses to run its
@@ -312,7 +320,7 @@ impl<'g> GraphView<'g> {
     }
 
     /// The SHACL instances of `class`: nodes whose `rdf:type` is `class` or any
-    /// `rdfs:subClassOf`-descendant of it (closure computed within this graph).
+    /// `rdfs:subClassOf`-descendant of it.
     pub fn instances_of(&self, class: &Term) -> Vec<Term> {
         let mut out = Vec::new();
         let mut seen: FxHashSet<Term> = FxHashSet::default();
@@ -328,18 +336,15 @@ impl<'g> GraphView<'g> {
 
     /// `class` plus all its `rdfs:subClassOf`-descendants (reflexive-transitive).
     pub fn subclass_closure(&self, class: &Term) -> Vec<Term> {
-        let mut out = vec![class.clone()];
-        let mut seen: rustc_hash::FxHashSet<Term> = std::iter::once(class.clone()).collect();
-        let mut i = 0;
-        while i < out.len() {
-            let c = out[i].clone();
-            for sub in self.subjects(RDFS_SUBCLASS_OF, &c) {
-                if seen.insert(sub.clone()) {
-                    out.push(sub);
-                }
-            }
-            i += 1;
-        }
+        let mut out = Vec::new();
+        self.walk_classes(
+            class,
+            |g, class| g.subjects(RDFS_SUBCLASS_OF, class),
+            |class| {
+                out.push(class.clone());
+                false
+            },
+        );
         out
     }
 
@@ -348,22 +353,43 @@ impl<'g> GraphView<'g> {
         if matches!(node, Term::Literal(_)) {
             return false;
         }
-        for ty in self.objects(node, RDF_TYPE) {
-            if &ty == class {
+        self.objects(node, RDF_TYPE).iter().any(|ty| {
+            let superclasses = |g: &GraphView, class: &Term| g.objects(class, RDFS_SUBCLASS_OF);
+            self.walk_classes(ty, superclasses, |c| c == class)
+        })
+    }
+
+    /// Calls `visit` for `start` and each class that repeated steps of `next` reach from
+    /// it, breadth-first, until `visit` returns `true`. Returns whether it did.
+    fn walk_classes(
+        &self,
+        start: &Term,
+        next: impl Fn(&GraphView, &Term) -> Vec<Term>,
+        mut visit: impl FnMut(&Term) -> bool,
+    ) -> bool {
+        let graphs = [Some(self.g), self.classes].map(|g| g.map(GraphView::new));
+        // A blank node stands for something in its own graph only, so it is kept with the
+        // graph's index. `visit` gets the nodes that this view's own graph can use.
+        let home = |class: &Term, graph| matches!(class, Term::BlankNode(_)).then_some(graph);
+        let mut classes = vec![(start.clone(), home(start, 0))];
+        let mut seen: FxHashSet<_> = classes.iter().cloned().collect();
+        let mut i = 0;
+        while i < classes.len() {
+            let (class, own) = classes[i].clone();
+            i += 1;
+            if own != Some(1) && visit(&class) {
                 return true;
             }
-            // Walk ty's superclasses looking for `class`.
-            let mut stack = vec![ty];
-            let mut seen: FxHashSet<Term> = FxHashSet::default();
-            while let Some(t) = stack.pop() {
-                if !seen.insert(t.clone()) {
+            for (graph, view) in graphs.iter().enumerate() {
+                let Some(view) = view.as_ref().filter(|_| own.is_none_or(|g| g == graph)) else {
                     continue;
-                }
-                for sup in self.objects(&t, RDFS_SUBCLASS_OF) {
-                    if &sup == class {
-                        return true;
+                };
+                for found in next(view, &class) {
+                    let own = home(&found, graph);
+                    let found = (found, own);
+                    if seen.insert(found.clone()) {
+                        classes.push(found);
                     }
-                    stack.push(sup);
                 }
             }
         }

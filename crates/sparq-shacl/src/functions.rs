@@ -15,6 +15,7 @@ const SHNEX: &str = "http://www.w3.org/ns/shacl-node-expr#";
 
 struct Context {
     source: Arc<Graph>,
+    sub_class_of_in_shapes_graph: bool,
     severity: SeverityPolicy,
     limits: Limits,
     graph_name: Term,
@@ -78,11 +79,11 @@ pub(crate) fn limits() -> Limits {
 
 pub(crate) fn with_validation<T>(
     data: &Graph,
-    source: &Graph,
+    shapes: &crate::ShapesModel,
     severity: SeverityPolicy,
     f: impl FnOnce() -> T,
 ) -> (T, Vec<Term>) {
-    let source = Arc::new(source.fork());
+    let source = Arc::new(shapes.source.fork());
     let functions = GraphView::new(&source)
         .instances_of(&NamedNode::new_unchecked(sh("ListParameterExpressionFunction")).into());
     let mut messages: rustc_hash::FxHashMap<Term, Vec<Term>> = Default::default();
@@ -91,6 +92,7 @@ pub(crate) fn with_validation<T>(
     }
     let context = Arc::new(Context {
         source,
+        sub_class_of_in_shapes_graph: shapes.sub_class_of_in_shapes_graph,
         severity,
         limits: limits(),
         messages,
@@ -298,7 +300,9 @@ fn build_registry(context: Option<&Arc<Context>>, functions: Vec<Term>) -> Funct
                 let body = shapes.object(&function, &sh("bodyExpression")).ok_or("Missing function body")?;
                 let result = with_context(&context, || {
                     let model = context.model.get_or_init(|| {
-                        Arc::new(crate::ShapesModel::parse_as(&context.source, context.severity))
+                        let model = crate::ShapesModel::parse_as(&context.source, context.severity);
+                        let more_classes = context.sub_class_of_in_shapes_graph;
+                        Arc::new(model.with_sub_class_of_in_shapes_graph(more_classes))
                     });
                     let parsed = parsed_body.get_or_init(|| crate::node_expr::parse_node_expr(&shapes, model, &body));
                     crate::node_expr::eval_function_body(
@@ -323,6 +327,7 @@ fn build_registry(context: Option<&Arc<Context>>, functions: Vec<Term>) -> Funct
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ShapesModel;
 
     #[cfg(feature = "query-budget")]
     #[test]
@@ -339,8 +344,9 @@ mod tests {
             max_rows: Some(1),
             ..Default::default()
         };
+        let model = ShapesModel::parse(&shapes);
         let result = crate::with_query_budget(budget, |_| {
-            with_validation(&data, &shapes, SeverityPolicy::Shacl12, || {
+            with_validation(&data, &model, SeverityPolicy::Shacl12, || {
                 // Dispatch the registered function on a fresh thread, independent
                 // of how many workers the engine chooses for a small query.
                 let registry = CONTEXT
@@ -365,10 +371,11 @@ mod tests {
         let data = Graph::new();
         let inside = || shapes_graph().is_some();
         assert!(!inside());
-        let ((), _) = with_validation(&data, &data, SeverityPolicy::Shacl12, || {
+        let model = ShapesModel::parse(&data);
+        let ((), _) = with_validation(&data, &model, SeverityPolicy::Shacl12, || {
             let outer = shapes_graph();
             assert!(outer.is_some());
-            let (inner, _) = with_validation(&data, &data, SeverityPolicy::Shacl12, shapes_graph);
+            let (inner, _) = with_validation(&data, &model, SeverityPolicy::Shacl12, shapes_graph);
             assert_ne!(inner, outer);
             assert_eq!(shapes_graph(), outer);
         });
@@ -414,7 +421,8 @@ mod tests {
     fn nested_expression_failures_can_be_handled_without_changing_validation_failures() {
         let data = Graph::new();
         let node = NamedNode::new_unchecked("urn:failure").into();
-        let (_, failures) = with_validation(&data, &data, SeverityPolicy::Shacl12, || {
+        let model = ShapesModel::parse(&data);
+        let (_, failures) = with_validation(&data, &model, SeverityPolicy::Shacl12, || {
             record_failure(&node);
             assert_eq!(check_failures(|| 7).unwrap(), 7);
             assert!(check_failures(|| record_failure(&node)).is_err());

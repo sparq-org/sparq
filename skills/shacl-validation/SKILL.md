@@ -120,6 +120,12 @@ pub fn validate(data: &Graph, shapes: &Graph) -> ValidationReport;
 // Validate against an ALREADY-parsed shapes model (amortise parsing across many graphs).
 pub fn validate_with_model(data: &Graph, model: &ShapesModel) -> ValidationReport;
 
+// SHACL 1.2's `subClassOfInShapesGraph`, off by default: with `true`, rdfs:subClassOf triples of
+// the SHAPES graph count too for targets, sh:class, sh:rootClass and shnex:instancesOf, wherever
+// this model is used (validation, `apply_rules_with_model`, `sh:entailment`). rdf:type triples,
+// property paths and SPARQL queries still read the data graph only.
+impl ShapesModel { pub fn with_sub_class_of_in_shapes_graph(self, on: bool) -> ShapesModel; }
+
 // Re-check only some focus nodes (e.g. one edited resource). `extra` holds (index into
 // model.shapes, node) pairs to check whatever that shape's targets are.
 pub fn validate_focus_nodes(data: &Graph, model: &ShapesModel, nodes: &[Term],
@@ -284,7 +290,8 @@ let mut services = sparq_engine::LocalServiceRegistry::new();
 ValidateService::new(data.clone())         // one per query: it validates once per shapes graph
     .with_shapes(std::sync::Arc::new(shapes)) // or `?v sh:shapesGraph <g>` in the query
     .with_budget(budget.clone())           // the engine does not pass its own budget on
-    .register(&mut services);              // `.with_domain(FactDomain::…)` with `shacl-af`
+    .register(&mut services);              // `.with_domain(FactDomain::…)` with `shacl-af`;
+                                           // `.with_sub_class_of_in_shapes_graph(true)`
 sparq_engine::with_local_services(&services, || sparq_engine::query_with_budget(&data, r#"
     PREFIX sh: <http://www.w3.org/ns/shacl#>
     SELECT ?team (COUNT(?v) AS ?n) WHERE {

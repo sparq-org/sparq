@@ -176,7 +176,8 @@ fn validate_scoped(
     #[cfg(feature = "shacl-af")]
     if model.rule_entailment {
         let (sets, all) = rules12::entailments(&model.source);
-        return match rules12::execute(data, &model.source, &sets, all) {
+        let more_classes = model.sub_class_of_in_shapes_graph;
+        return match rules12::execute(data, &model.source, more_classes, &sets, all) {
             Ok(inference) => validate_asserted_with_model(
                 &rules::expand_graph(data, &inference.triples),
                 model,
@@ -206,7 +207,7 @@ fn validate_asserted_with_model(
     scope: Option<FocusScope<'_>>,
 ) -> ValidationReport {
     let ((results, mut diagnostics), failures) =
-        functions::with_validation(data, &model.source, severity, || match scope {
+        functions::with_validation(data, model, severity, || match scope {
             None => eval::validate_graph(data, model, severity),
             Some((nodes, extra)) => eval::validate_nodes(data, model, severity, nodes, extra),
         });
@@ -444,7 +445,7 @@ pub fn graph_from_triples<I: IntoIterator<Item = Triple>>(triples: I) -> Graph {
 /// `sh:shape` data-graph link) that a pure shapes-graph scan cannot express.
 pub fn count_focus_nodes(data: &Graph, model: &ShapesModel) -> usize {
     let severity = report::SeverityPolicy::Shacl12;
-    functions::with_validation(data, &model.source, severity, || {
+    functions::with_validation(data, model, severity, || {
         eval::count_focus_nodes(data, model, severity)
     })
     .0

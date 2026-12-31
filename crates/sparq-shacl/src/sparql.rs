@@ -4286,7 +4286,7 @@ mod tests {
             let model = crate::ShapesModel::parse(&shapes);
             crate::functions::with_validation(
                 &data,
-                &shapes,
+                &model,
                 crate::report::SeverityPolicy::Shacl12,
                 || {
                     let constraint = &model.sparql[0];

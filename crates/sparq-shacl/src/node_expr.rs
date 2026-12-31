@@ -274,7 +274,7 @@ pub(crate) fn eval_function_body(
             })
             .collect(),
     };
-    let view = GraphView::new(data);
+    let view = model.view(data);
     expr.try_eval(data, &view, model, Some(focus), &scope, severity)
 }
 
@@ -528,8 +528,8 @@ impl<'a> NodeExpressions<'a> {
             ..Default::default()
         };
         let evaluate = || {
-            crate::functions::with_validation(data, self.shapes, severity, || {
-                let view = GraphView::new(data);
+            crate::functions::with_validation(data, &self.model, severity, || {
+                let view = self.model.view(data);
                 parsed.try_eval(data, &view, &self.model, Some(focus), &scope, severity)
             })
             .0
@@ -553,7 +553,7 @@ pub(crate) fn eval_parsed_expr(
     value: &Term,
     severity: SeverityPolicy,
 ) -> Vec<Term> {
-    let view = GraphView::new(graph);
+    let view = model.view(graph);
     expr.eval(graph, &view, model, value, &Scope::default(), severity)
 }
 

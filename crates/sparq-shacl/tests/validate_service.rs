@@ -426,6 +426,21 @@ fn a_deadline_interrupts_deeply_nested_shapes() {
     );
 }
 
+/// The parameter `subClassOfInShapesGraph` of SHACL 1.2 Core.
+#[test]
+fn classes_of_the_shapes_graph_count_on_request() {
+    let data = ttl("ex:a a ex:Sub . ex:b a ex:T .");
+    let shapes = ttl(
+        "ex:Sub <http://www.w3.org/2000/01/rdf-schema#subClassOf> ex:T .
+         ex:S sh:targetClass ex:T ; sh:property [ sh:path ex:p ; sh:minCount 1 ] .",
+    );
+    let select = "SELECT ?f { SERVICE <urn:sparq:shacl:validate> { ?v sh:focusNode ?f } }";
+    let service = || ValidateService::new(data.clone()).with_shapes(shapes.clone());
+    assert_eq!(run(&data, service(), select).unwrap(), ["<b>"]);
+    let service = service().with_sub_class_of_in_shapes_graph(true);
+    assert_eq!(run(&data, service, select).unwrap(), ["<a>", "<b>"]);
+}
+
 #[cfg(feature = "shacl-af")]
 #[test]
 fn rules_apply_in_the_inferred_domain_and_under_the_budget() {

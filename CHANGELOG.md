@@ -74,6 +74,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sends one query for each request group, pushes solutions as `VALUES` blocks where the
   planner picks a bind join, and streams the joined solutions. The `federate` example adds
   discovery, source selection and `sparq-engine` for the rest of the query (#3049).
+- **sparq-shacl:** `ShapesModel::with_sub_class_of_in_shapes_graph` is the parameter
+  `subClassOfInShapesGraph` of SHACL 1.2. With it the `rdfs:subClassOf` triples of the shapes
+  graph count too for class targets, `sh:class`, `sh:rootClass` and `shnex:instancesOf`, in
+  validation and in rules. It is off by default. `ValidateService` has the same option.
 - **sparq-reason (N3):** a rule premise's own `@forAll` is supported in more places. Its
   atoms can be proved by separately quantified statements, its predicate can be a
   variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude

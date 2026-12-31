@@ -752,7 +752,7 @@ impl<'a> Validator<'a> {
     /// caches and eagerly compiles every shape's `sh:path` to its id-level form
     /// (cheap — shapes graphs are small; the data graph never mutates under `'a`).
     fn new(data: &'a Graph, shapes: &'a ShapesModel, severity: SeverityPolicy) -> Self {
-        let view = GraphView::new(data);
+        let view = shapes.view(data);
         let compiled_paths = shapes
             .shapes
             .iter()
@@ -1035,7 +1035,12 @@ impl<'a> Validator<'a> {
         }
         let mut order = Vec::new();
         let mut set = FxHashSet::default();
-        if let Some(cid) = self.data.id_of(class) {
+        if self.shapes.sub_class_of_in_shapes_graph {
+            // Here a class that the data doesn't mention can have subclasses that it does.
+            let classes = self.data.subclass_closure(class);
+            order.extend(classes.iter().filter_map(|c| self.data.id_of(c)));
+            set.extend(&order);
+        } else if let Some(cid) = self.data.id_of(class) {
             order.push(cid);
             set.insert(cid);
             if let Some(sub_p) = self.subclass_of_id {

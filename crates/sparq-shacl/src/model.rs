@@ -729,6 +729,8 @@ pub struct ShapesModel {
     pub(crate) rule_entailment: bool,
     pub shapes: Vec<Shape>,
     pub(crate) source: Graph,
+    /// See [`Self::with_sub_class_of_in_shapes_graph`].
+    pub(crate) sub_class_of_in_shapes_graph: bool,
     by_node: FxHashMap<Term, usize>,
     /// Set while [`Self::shape_id`] parses a batch of shapes.
     records: Option<RecordOrder>,
@@ -848,6 +850,43 @@ impl ShapesModel {
         Self::parse_as(shapes_graph, SeverityPolicy::Shacl12)
     }
 
+    /// Whether the `rdfs:subClassOf` triples of the shapes graph count too when a node of the
+    /// data graph is checked for its class: the parameter `subClassOfInShapesGraph` of
+    /// SHACL 1.2 Core. Without it only those of the data graph count.
+    ///
+    /// This applies wherever SHACL itself looks at classes (`sh:targetClass`, implicit class
+    /// targets, `sh:class`, `sh:rootClass`, `shnex:instancesOf`), in validation and in the
+    /// rules that run with this model. The `rdf:type` triples always come from the data
+    /// graph, and a property path or a SPARQL query of a shape sees the data graph as it is.
+    ///
+    /// ```
+    /// use sparq_shacl::{validate_with_model, ShapesModel};
+    ///
+    /// let data = sparq_core::Graph::load_str("<urn:rex> a <urn:Dog> .", "turtle")?;
+    /// let shapes = sparq_core::Graph::load_str(
+    ///     "@prefix sh: <http://www.w3.org/ns/shacl#> .
+    ///      <urn:Dog> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:Animal> .
+    ///      <urn:S> sh:targetClass <urn:Animal> ;
+    ///        sh:property [ sh:path <urn:name> ; sh:minCount 1 ] .",
+    ///     "turtle")?;
+    /// let model = ShapesModel::parse(&shapes);
+    /// assert!(validate_with_model(&data, &model).conforms);
+    /// let model = model.with_sub_class_of_in_shapes_graph(true);
+    /// assert!(!validate_with_model(&data, &model).conforms);
+    /// # Ok::<(), String>(())
+    /// ```
+    #[must_use]
+    pub fn with_sub_class_of_in_shapes_graph(mut self, on: bool) -> ShapesModel {
+        self.sub_class_of_in_shapes_graph = on;
+        self
+    }
+
+    /// `data` as the shapes see it.
+    pub(crate) fn view<'g>(&'g self, data: &'g Graph) -> GraphView<'g> {
+        let shapes = self.sub_class_of_in_shapes_graph.then_some(&self.source);
+        GraphView::new(data).with_classes_of(shapes)
+    }
+
     /// [`Self::parse`] under the syntax rules of the given SHACL version.
     pub(crate) fn parse_as(shapes_graph: &Graph, version: SeverityPolicy) -> ShapesModel {
         let g = GraphView::new(shapes_graph);
@@ -884,6 +923,7 @@ impl ShapesModel {
         ShapesModel {
             shapes: Vec::new(),
             source,
+            sub_class_of_in_shapes_graph: false,
             #[cfg(feature = "shacl-af")]
             rule_entailment: false,
             by_node: FxHashMap::default(),

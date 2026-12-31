@@ -84,7 +84,7 @@ pub fn apply_rules(
     rule_set: Option<&Term>,
 ) -> Result<Inference, String> {
     let sets: Vec<Term> = rule_set.cloned().into_iter().collect();
-    execute(data, shapes, &sets, rule_set.is_none())
+    execute(data, shapes, false, &sets, rule_set.is_none())
 }
 
 pub(crate) fn entailments(shapes: &Graph) -> (Vec<Term>, bool) {
@@ -329,10 +329,11 @@ fn is_ambiguous(component: &ComponentDef) -> bool {
 pub(crate) fn execute(
     data: &Graph,
     shapes: &Graph,
+    more_classes: bool,
     sets: &[Term],
     all: bool,
 ) -> Result<Inference, String> {
-    let mut model = ShapesModel::parse(shapes);
+    let mut model = ShapesModel::parse(shapes).with_sub_class_of_in_shapes_graph(more_classes);
     let g = GraphView::new(shapes);
     check_processors(&g)?;
     let nodes = selected(&g, sets, all)?;
@@ -375,25 +376,16 @@ pub(crate) fn execute(
         let layer = &rules[start..end];
         let snapshot = expand_graph(data, &inferred.iter().cloned().collect::<Vec<_>>());
         let (derived, failures) =
-            crate::functions::with_validation(&snapshot, shapes, SeverityPolicy::Shacl12, || {
+            crate::functions::with_validation(&snapshot, &model, SeverityPolicy::Shacl12, || {
                 derive(&snapshot, &model, layer)
             });
         if !failures.is_empty() {
             return Err("Derived expression evaluation failed".into());
         }
         let derived = derived?;
-        iteration(
-            data,
-            shapes,
-            &model,
-            &base,
-            &derived,
-            &mut inferred,
-            layer,
-            true,
-        )?;
+        iteration(data, &model, &base, &derived, &mut inferred, layer, true)?;
         iterations += saturate(MAX_ITERATIONS, "SHACL 1.2 rule iteration limit exceeded", || {
-            iteration(data, shapes, &model, &base, &derived, &mut inferred, layer, false)
+            iteration(data, &model, &base, &derived, &mut inferred, layer, false)
         })?;
         let kept = |triple: &Triple| base.contains(triple) || inferred.contains(triple);
         let dropped: Vec<_> = derived.into_iter().filter(|triple| !kept(triple)).collect();
@@ -412,10 +404,8 @@ pub(crate) fn execute(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn iteration(
     data: &Graph,
-    shapes: &Graph,
     model: &ShapesModel,
     base: &FxHashSet<Triple>,
     derived: &[Triple],
@@ -438,8 +428,8 @@ fn iteration(
                 .chain(derived.iter().cloned())
                 .collect::<Vec<_>>(),
         );
-        let view = GraphView::new(&snapshot);
-        let (output, failures) = crate::functions::with_validation(&snapshot, shapes, severity, || {
+        let view = model.view(&snapshot);
+        let (output, failures) = crate::functions::with_validation(&snapshot, model, severity, || {
             let limits = crate::functions::limits();
             let mut output = Vec::new();
             let mut sparql_dataset = None;
@@ -490,7 +480,7 @@ fn iteration(
                     } else {
                         &snapshot
                     };
-                    let view = GraphView::new(rule_data);
+                    let view = model.view(rule_data);
                     output.extend(fire(&view, model, rule, focus.as_ref())?);
                 }
             }
@@ -563,7 +553,7 @@ fn fire(
 
 /// The triples that the rules expect `sh:values` and `sh:defaultValue` to add to `data`.
 fn derive(data: &Graph, model: &ShapesModel, rules: &[Rule]) -> Result<Vec<Triple>, String> {
-    let view = GraphView::new(data);
+    let view = model.view(data);
     let expected: FxHashSet<&Term> = rules.iter().flat_map(|r| &r.expected).collect();
     let limits = crate::functions::limits();
     let derived = Derived {

@@ -48,7 +48,7 @@ if report.conforms_violations_only() { /* fails on sh:Violation only */ }
 # Ok(()) }
 ```
 
-Reuse `ShapesModel::parse(&shapes)` across data graphs with `validate_with_model` or recheck specific nodes with `validate_focus_nodes`.
+Reuse `ShapesModel::parse(&shapes)` across data graphs with `validate_with_model` or recheck specific nodes with `validate_focus_nodes`. If the class hierarchy stands in the shapes graph, add `.with_sub_class_of_in_shapes_graph(true)` to the model.
 Run `cargo run -p sparq-shacl --example validate -- data.ttl shapes.ttl [--turtle]`.
 
 ## ✨ Features
