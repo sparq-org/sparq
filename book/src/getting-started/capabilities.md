@@ -38,7 +38,7 @@ deleting a reifying triple (`rdf:reifies <<( s p o )>>`) operates on that triple
 does **not** automatically assert or retract the asserted triple it refers to. sparq handles this:
 triple terms are stored and matched as structural object terms, so a reifying triple is added or
 removed as an exact term with no coupling to its asserted counterpart. This behaviour is exercised
-by the engine's write tests (`crates/sparq-engine/tests/rdfstar_write.rs`); it has not been checked
+by the engine's write tests (`crates/sparq-engine/tests/query_features/rdfstar_write.rs`); it has not been checked
 against a formal SPARQL 1.2 conformance suite.
 
 ## Research scaffolds (no security guarantee yet)

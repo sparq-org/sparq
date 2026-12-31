@@ -38,6 +38,8 @@ path = "src/main.rs"
 # THE ORACLE: sparq's own SPARQL 1.1 evaluator (scalar XSD/XPath function semantics).
 sparq-core = { path = "../../../crates/sparq-core" }
 sparq-engine = { path = "../../../crates/sparq-engine" }
+# Reads the test events of `nargo test --format json` in the fault self-test.
+serde_json = "1"
 
 [profile.release]
 opt-level = 3

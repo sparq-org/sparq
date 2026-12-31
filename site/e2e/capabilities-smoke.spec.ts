@@ -17,7 +17,6 @@
 // It is a CORRECTNESS smoke test, not a benchmark: it asserts the DOM + console, never a
 // wall-clock threshold (timings on a work-box / CI runner are non-canonical).
 import { test, expect, type Page, type ConsoleMessage } from "@playwright/test";
-import { waitForCoiReload } from "./support";
 
 // Relative (no leading slash) so it resolves UNDER the baseURL's `/sparq/` basePath.
 const ROUTE = "capabilities/";
@@ -85,7 +84,6 @@ function trackConsoleErrors(page: Page): string[] {
 async function gotoSettled(page: Page, route: string): Promise<void> {
   await page.goto(route, { waitUntil: "domcontentloaded" });
   await page.waitForLoadState("networkidle").catch(() => {});
-  await waitForCoiReload(page);
 }
 
 test("the showcase renders its hero, flagship band and all five theme sections with no console errors", async ({

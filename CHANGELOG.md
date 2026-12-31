@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **sparq-cli:** `tabular` refuses a mapping without any triples map instead of importing nothing.
+  A referencing object map without a join condition works if both sides read the same source.
+  With a mapping, `--out` writes the statements in the same order on every run.
+
+### Added
+
+- **sparq-cli:** `tabular` (feature `tabular`) reads JSON and JSON Lines files with an RML mapping,
+  in the current and the first RML vocabulary, and joins them with CSV files (#8091).
+
 ## [0.2.1] - 2026-12-31
 
 0.2.0 was tagged, but its release build stopped, because the native Solid server did not
@@ -29,9 +40,13 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
   document. Many small documents with a large context, such as the one of schema.org, load
   much faster. (#7991)
 
-- **sparq-cli:** `tabular` refuses a mapping without any triples map instead of importing nothing.
-  A referencing object map without a join condition works if both sides read the same source.
-  With a mapping, `--out` writes the statements in the same order on every run.
+- **sparq-shacl:** `sh:datatype` checks dates, times and numbers against the exact XSD forms.
+  Integers of more than 38 digits are valid now. A time without seconds (`12:30`), a year
+  with a needless leading zero, and a date or time with spaces around it are invalid now.
+
+- **Release cadence guard:** a maintainer-authorized exception for one release lets v0.2.1
+  follow the exact v0.2.0 tag directly, because the v0.2.0 release build failed. All other
+  versions keep the 24-hour minimum.
 
 ### Added
 
@@ -40,12 +55,10 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
   `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
   access-audit sink for each query on `/sparql` (#3376).
 
-- **sparq-cli:** `tabular` (feature `tabular`) reads JSON and JSON Lines files with an RML mapping,
-  in the current and the first RML vocabulary, and joins them with CSV files (#8091).
-
 ### Merged changes
 
 - fix(lws): compile on Windows
+- fix(shacl): check dates, times and numbers against their exact XSD forms
 - perf(shacl): compare each value with the least limit first (#8031)
 - perf(engine): evaluate EXISTS groups with OPTIONAL, MINUS and subqueries once (#7954)
 - perf(jsonld): reuse contexts given by URL for later documents (#8006)
@@ -301,6 +314,10 @@ Only container images were published. Use 0.2.1.
   terms nested more than 128 deep are an ordinary error from every loader. Before, some
   loaders overflowed the stack, which ended the process or broke the WebAssembly instance.
 
+- **sparq-spargebra:** `CONCAT`, `COALESCE` and `BNODE` may have a space, a line break or a
+  comment before the bracket, like all other functions. Queries with many function calls
+  parse faster, and the browser packages are smaller.
+
 - **sparq-solid, sparq-mcp:** a long variable name in a query no longer makes the rewritten
   query many times larger.
 
@@ -355,6 +372,10 @@ Only container images were published. Use 0.2.1.
 - **sparq-lws-core:** a query on the Solid surface holds back writes for at most half a second
   by default, as in the LWS mode, and is then answered with `503` and `Retry-After`.
   `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` changes the limit.
+- **Solid sign-in:** the end of validity of a key or a SAML assertion counts only if it is a real
+  date and time. 30 February was read as 2 March, and `24:30:00` as half past midnight.
+  A SAML assertion with a character reference that XML doesn't allow, such as `&#+65;` or `&#0;`,
+  is refused.
 
 - **sparq-solid:** a very long list of triple patterns in a pod query is answered instead of
   overflowing the stack.
@@ -437,6 +458,11 @@ Only container images were published. Use 0.2.1.
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
 
+- **sparq-fedclient:** the functions that run a join plan (`materialize_*`, `stream_*` and
+  `execute_adaptive_*`, for one source or several) no longer join blank nodes of different
+  answers because they have the same label. Nodes of different sources never join. A join on
+  a blank node between two answers of one source is refused with `FedError::Unsupported`
+  (#7985).
 ### Merged changes
 
 - **BREAKING** feat(jsonld): read JSON\-LD in the Solid server and credential code with sparq\-jsonld \(\#7889\) (#7889)

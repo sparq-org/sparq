@@ -3,29 +3,38 @@ import type { SparqlTerm } from "@/lib/sparq-wasm";
 
 import { XSD } from "./curie";
 
-const NUMERIC_XSD = new Set(
-  [
+const INTEGER = /^[+-]?\d+$/;
+const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
+const DOUBLE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/** How each XSD numeric datatype writes its finite values. */
+const NUMERIC_XSD = new Map([
+  [`${XSD}decimal`, DECIMAL],
+  [`${XSD}double`, DOUBLE],
+  [`${XSD}float`, DOUBLE],
+  ...[
     "integer",
-    "decimal",
-    "double",
-    "float",
+    "nonPositiveInteger",
+    "negativeInteger",
+    "nonNegativeInteger",
+    "positiveInteger",
     "long",
     "int",
     "short",
     "byte",
-    "nonNegativeInteger",
-    "positiveInteger",
-    "unsignedInt",
     "unsignedLong",
-  ].map((datatype) => XSD + datatype),
-);
+    "unsignedInt",
+    "unsignedShort",
+    "unsignedByte",
+  ].map((name): [string, RegExp] => [XSD + name, INTEGER]),
+]);
 
 /** Whether a bound SPARQL result term is a finite XSD numeric literal. */
 export function isNumericLiteral(term: SparqlTerm | undefined): boolean {
+  if (term?.type !== "literal" || term.datatype === undefined) return false;
+  const value = term.value.trim();
   return (
-    term?.type === "literal" &&
-    typeof term.datatype === "string" &&
-    NUMERIC_XSD.has(term.datatype) &&
-    Number.isFinite(Number(term.value))
+    NUMERIC_XSD.get(term.datatype)?.test(value) === true &&
+    Number.isFinite(Number(value))
   );
 }

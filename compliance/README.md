@@ -22,7 +22,7 @@ crypto estate consumed as a dependency in high-security settings). All **12** fr
   per-framework verdicts, **what is demonstrable from the codebase/CI vs what needs an external act**,
   the security fix shipped this phase (**PR #241**), and the bottom line.
 - **[`gap-register.md`](./gap-register.md)** — the **consolidated, deduplicated** cross-framework gap
-  register: every open gap with its bead id + severity, the recurring cross-cutting gaps collapsed to
+  register: every gap with its bead id + severity, the recurring cross-cutting gaps collapsed to
   one row each, and the **external-required residuals headlined**.
 
 ### The external-required residuals (the true self-certification ceiling)
@@ -45,9 +45,10 @@ filesystem paths on the B3 no-auth path) is now sanitized at the HTTP boundary, 
 no-echo tests. Refs `sq-cz89` / `sq-j9zs` / `sq-zg0u` — it closed the most material open engine gap
 shared by the Privacy + ASVS slices.
 
-**Opt-in-CI coverage gap (`sq-kzfi`):** the VoID/Service-Description catalogue surface is behind the
-default-OFF `federation-descriptors` feature (stock build 404s, no lane compiles it) — exactly why
-CDMC capability 2.1 sits at maturity 3, not 4. Now being addressed by a **feature-matrix CI lane**.
+**Opt-in-CI coverage (`sq-kzfi`):** the VoID/Service-Description catalogue surface is behind the
+default-OFF `federation-descriptors` feature (a stock build answers 404). The feature-matrix lane
+builds and tests it once a day on main, not before a merge, so CDMC capability 2.1 sits at maturity
+3, not 4.
 
 ## Status legend
 
@@ -67,7 +68,7 @@ honestly — single-model Opus 4.8 authorship, non-canonical timing).
 |---|---|---|---|---|
 | **Memory-safety** | [`memsafety/`](./memsafety/) | Justify every `unsafe` site; the B5 mmap loader surface | **Substantively PASS** (auditor SIGN-OFF, `FINDINGS: 0`) | Formal-methods proof / 3rd-party B5 audit (external) |
 | **OWASP ASVS L2** | [`asvs/`](./asvs/) | `sparq-server` HTTP query/update API + RDF/SPARQL parsers | Applicable controls **IMPLEMENTED & VERIFIED**; external = AUDIT-READY | External L2 assessor + pentest |
-| **CIS** | [`cis/`](./cis/) | CIS v8 safeguards + Docker Benchmark §4 image hardening | **PASS / N/A(operator)** except GX-12 (P1); GX-13 (P3) CLOSED by `sq-toze.36` (Dockerfile HEALTHCHECK via in-binary `--health-probe`) | Container CVE scan + Dockerfile linter (`sq-toze.31`) |
+| **CIS** | [`cis/`](./cis/) | CIS v8 safeguards + Docker Benchmark §4 image hardening | **PASS / N/A(operator)**; GX-12 closed by `sq-toze.31` (container-image scan + Dockerfile linter), GX-13 by `sq-toze.36` (Dockerfile HEALTHCHECK via in-binary `--health-probe`) | Host, daemon and runtime settings (operator) |
 | **SBOM + supply-chain** | [`sbom/`](./sbom/) | NTIA elements, CycloneDX, VEX, signed/attested per-release SBOM | **Strong** — 28 verified / 6 audit-ready / 1 gap (GS-2 reproducible-build, P2; GS-1/3/4/5/6 RESOLVED) | Publication/signing operating-verified on first `v*` release |
 | **NIST SSDF** | [`ssdf/`](./ssdf/) | SP 800-218 PO/PS/PW/RV → sparq control mapping | **28 verified / 13 audit-ready / 1 gap** | Reproducible-build (GX-8): honest non-determinism statement documented ([`slsa/reproducible-build.md`](./slsa/reproducible-build.md)); CI rebuild-and-diff enforcement remaining |
 | **SLSA** | [`slsa/`](./slsa/) | Build provenance / supply-chain integrity of released artifacts | **Build Level 2** (honestly claimed; **not L3**) | L3 in-band-provenance ceiling; npm package now attested (`publish.yml`), crates.io out-of-band only (no native link, external), PyPI `sparq-rdf` PEP-740 lane CI-wired (`publish.yml#pypi-*`) awaiting one-time maintainer PyPI Trusted-Publisher config (GX-10 partial) |
@@ -76,7 +77,7 @@ honestly — single-model Opus 4.8 authorship, non-canonical timing).
 | **EU CRA** | [`cra/`](./cra/) | Annex I essential requirements + vuln-handling for a product w/ digital elements | Vuln-handling **substance + secure-by-default** met | CE marking / DoC / Article-14 (org act) |
 | **Privacy** (GDPR + 27701 + SOC2-Privacy) | [`privacy/`](./privacy/) | Engine privacy capabilities under operator-controller / engine-processor split | Substantively **AUDIT-READY** (error-hygiene fixed, PR #241) | Operator PIMS + external auditor; ZK/MPC gated |
 | **Cryptoreview (ZK/MPC)** | [`cryptoreview/`](./cryptoreview/) | Assurance-split of the crypto estate (sound Tier-A vs research Tier-B) | **Readiness doc** — verifier remediated (`sq-1s2`) + **internally** re-audited "sound as landed" (`sq-gbp4`), but **not externally audited**; no production guarantee | **External cryptographer audit (`sq-qhy4`, P0)** |
-| **CDMC** | [`cdmc/`](./cdmc/) | EDM Council data-management maturity (6 components / 14 capabilities) | Engine-strong (two 4s), honest 3s, deliberate 2s | Lineage (CD-1) + access-audit (CD-2) P0 data-maturity |
+| **CDMC** | [`cdmc/`](./cdmc/) | EDM Council data-management maturity (6 components / 14 capabilities) | Engine-strong (two 4s), honest 3s, deliberate 2s | Lineage (CD-1) is partial, P0 data-maturity |
 
 ## CDMC maturity overview (the headline)
 
@@ -93,20 +94,20 @@ contract) — operator-owned governance *decisions* are capped at the maturity o
 
 **The honest 3s** (real, documented, tested capability — exercisable today, but not enforced/gated):
 1.1 data-control compliance · 1.3 sourcing & consumption · **2.1 catalogues** (VoID + Service-Description
-— held at 3, not 4, only because it's behind the default-OFF `federation-descriptors` feature with no
-CI lane: bead `sq-kzfi`) · 2.2 classification (SHACL/RDFS/OWL/N3) · 3.1 entitlements (WAC/ACP + token) ·
-5.1 lifecycle (SPARQL 1.1 UPDATE) · 5.2 data quality (SHACL validation).
+— held at 3, not 4, because its CI lane runs once a day on main and not before a merge: bead
+`sq-kzfi`) · 2.2 classification (SHACL/RDFS/OWL/N3) · 3.1 entitlements (WAC/ACP + token) · 3.2 access
+audit trail (opt-in `--audit-log` / `--access-audit`) · 5.1 lifecycle (SPARQL 1.1 UPDATE) · 5.2 data quality (SHACL validation).
 
 **The 2s** — deliberately low, where the capability is an operator governance *decision* or rests on
-crypto carrying no production assurance: 1.2 data ownership · 3.2 access audit trail (CD-2) · **4.2 privacy framework** (ZK/MPC
+crypto carrying no production assurance: 1.2 data ownership · **4.2 privacy framework** (ZK/MPC
 remediated + internally re-audited but **not externally audited / no production guarantee** — contributes **zero**) · **4.3 sensitive-data encryption** (at-rest/in-transit is
 operator-deployment; mmap files are plaintext) · 6.2 data lineage (CD-1).
 
 | Component | Avg maturity | Verdict |
 |---|---|---|
 | 1 — Governance & Accountability | ~2.7 | Engine governance strong; data-ownership/sourcing operator-accountable |
-| 2 — Cataloguing & Classification | ~3.0 | Real VoID/SD catalogue + SHACL hooks; catalogue held off 4 by not being CI-gated (`sq-kzfi`) |
-| 3 — Accessibility & Usage | ~2.5 | Access *control* real (WAC/ACP/token); access *audit* + ODRL are gaps |
+| 2 — Cataloguing & Classification | ~3.0 | Real VoID/SD catalogue + SHACL hooks; catalogue held off 4 because CI tests it after a merge, not before (`sq-kzfi`) |
+| 3 — Accessibility & Usage | ~3.0 | Access *control* real (WAC/ACP/token); access *audit* is an opt-in trail; ODRL is a gap |
 | 4 — Protection & Privacy | ~2.7 | Security **excellent (4)**; privacy/crypto **deliberately low (2)** — ZK/MPC not externally audited (no production guarantee) |
 | 5 — Data Lifecycle | ~3.0 | Solid lifecycle *mechanism*; lifecycle *policy* operator-owned |
 | 6 — Technical Architecture | ~3.0 | Architecture a strength **(4)**; lineage the weak axis (2) |

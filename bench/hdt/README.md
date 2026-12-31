@@ -51,11 +51,11 @@ rejection oracles already in
 byte-flip rejection); the bench pins the *shape* of a fixed load so a regression
 alerts on the dashboard.
 
-> **Write-path note.** Optionally the **bytes-on-disk of a `save`-produced
-> archive** could become a gate once the in-memory PFC+BitmapTriples encoder
-> (bead `sq-ashy`) is the production write path; until then write still goes
-> through a temp-NT round-trip, so **encode-perf parity is an explicit non-goal**
-> and no write metric is gated here.
+> **Write-path note.** `save` encodes the archive directly from the in-memory
+> graph (`crates/sparq-hdt/src/encode.rs`, bead `sq-ashy`), so the
+> **bytes-on-disk of a `save`-produced archive** could become a gate. This suite
+> measures reading only: **encode-perf parity is an explicit non-goal** and no
+> write metric is gated here.
 
 ## Advisory timing (trend-only, NOT a gate)
 

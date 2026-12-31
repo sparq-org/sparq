@@ -87,8 +87,8 @@ copy is the **single source of truth**, kept byte-identical to a fresh wasm buil
   server gate** (the SSE read surface is gated by `--auth-token-read` exactly as `/sparql` GET).
 - **Multiplexed WebSocket subscriptions** (`src/ws-subscriptions.ts`, `sq-140b`): the OTHER
   transport of the same server surface — ONE `/subscriptions` WebSocket carrying **many**
-  subscriptions via the server's `{"subscribe":{…}}` / `{"unsubscribe":{"id"}}` frames, so a GUI
-  holding several live views pays one connection. `openSubscriptionSocket(config, handlers?)`
+  subscriptions. Send `{"subscribe":{"query":"SELECT * WHERE { ?s ?p ?o }"}}` to start.
+  Use the returned ID to stop, for example `{"unsubscribe":{"id":1}}`. `openSubscriptionSocket(config, handlers?)`
   opens the socket (`buildSubscriptionSocketUrl`: `http`→`ws`, `https`→`wss`, `/sparql` →
   `/subscriptions`); its `subscribe(query, handlers, {alias?})` returns a per-subscription handle
   whose `close()` unsubscribes just that subscription. The bearer token is offered ONLY as the
@@ -112,10 +112,10 @@ copy is the **single source of truth**, kept byte-identical to a fresh wasm buil
   (HELP / TYPE / labelled samples, with histogram buckets grouped under their base family).
   `extractVoidSummary` / `extractServiceDescription` reshape the RDF descriptors (requested as
   `application/n-triples`, parsed via `parseNTriples`) into readable `VoidSummary` /
-  `ServiceDescriptionSummary` facts (dataset counts; endpoint, supported languages, features,
-  result/input formats, registered extension functions, named graphs). Crucially, a disabled
-  opt-in feature answers `404`, surfaced as `not-exposed` — an **honest "the operator turned this
-  off"**, never a fabricated metric or capability. Consumes the existing `sparq-server` API and
+  `ServiceDescriptionSummary` facts (dataset counts, endpoint, supported languages, features,
+  result/input formats, registered extension functions, named graphs). A disabled VoID endpoint
+  returns `404`. With Service Description disabled, `GET /sparql` without a query returns
+  `400`. Both appear as `not-exposed`. Consumes the existing `sparq-server` API and
   **bypasses no server gate**.
 - **Tab lists, option groups and command palettes** (`src/a11y.ts`): `onTablistKeyDown` or
   `onRadioGroupKeyDown` with `rovingTabIndex` gives a `role="tablist"` or `role="radiogroup"` the
@@ -146,9 +146,8 @@ and the browser's transport rules, as classified `SafetyWarning`s (each with a s
   depend on `site/src/lib/repl-dataset.ts` (which named-graph formats route through
   `loadDataset`, the all-quads serialisation query). Those stay in the site; this package
   takes no opinion on dataset formats.
-- **Any framework.** No React, no Next.js. The only browser globals touched are the two the
-  wasm-pack glue needs at load time (`window.location`, dynamic `import()`), both guarded so
-  the module is importable under `tsc` / Node type-checking.
+- **Any framework.** No React, no Next.js. The module can be imported in Node.
+  Endpoint queries use `fetch` and socket subscriptions use `WebSocket` when called.
 
 ## Workspace type
 
@@ -165,9 +164,8 @@ spanning `packages/*`, `site`, `js`, `gui/e2e`), so a root `npm install` symlink
 package's **TypeScript source** (`src/index.ts`) via a `tsconfig` path + a matching
 `next.config.ts` webpack alias — the site bundles from source rather than from a built `dist/`,
 and the alias keeps that resolution identical in both the workspace and a bare `site/`-only
-install. (Per-package `package-lock.json` files are retained so the existing `npm ci`-in-subdir
-CI lanes — `pages.yml`, `site-e2e.yml` — keep working unchanged; migrating those to install
-from the workspace root with the single root lock is a follow-up for the CI lane.)
+install. The site and client share the repo-root `package-lock.json`, including when CI
+runs `npm ci` from `site/`.
 
 ### Single-source-of-truth guard — the tracked generated d.ts
 
