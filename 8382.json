@@ -5,8 +5,8 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGX6rERL2sndo3byws5Axapj",
  "joined": "2026-12-31T04:53:10.418650+00:00",
- "hold_from": "2026-12-31T23:26:03.923745+00:00",
- "reruns": 1,
+ "hold_from": "2026-12-31T23:35:28.645109+00:00",
+ "reruns": 2,
  "built_with": "",
  "fixes_main": "",
  "note": "main changed one of its crates, so ci-fast was started again.",
@@ -14,6 +14,6 @@
  "state": "waiting",
  "requested": [
   52904483743,
-  1
+  2
  ]
 }
