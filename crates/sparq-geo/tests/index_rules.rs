@@ -204,3 +204,16 @@ fn a_shape_on_both_sides_of_the_antimeridian_is_found_once() {
         assert_eq!(index.within_distance_literals(center, 300_000.0).len(), 3);
     }
 }
+
+#[test]
+fn a_center_beyond_a_pole_is_a_place_on_the_other_side() {
+    let index = GeoIndex::build(&load(
+        "<urn:north> geo:asWKT \"POINT(-100 80)\"^^geo:wktLiteral .
+         <urn:south> geo:asWKT \"POINT(-100 -80)\"^^geo:wktLiteral .",
+    ));
+    for (y, name) in [(100.0, "<urn:north>"), (-100.0, "<urn:south>")] {
+        let found = index.within_distance(Point::new(80.0, y), 1_000.0, None);
+        let names: Vec<String> = found.iter().map(|(entity, _)| entity.to_string()).collect();
+        assert_eq!(names, [name]);
+    }
+}

@@ -1056,3 +1056,25 @@ fn geof_accessor_empty_geometry_is_a_per_row_expression_error() {
     .unwrap();
     assert_eq!(names(&r, 0), vec!["<http://ex/somewhere>"]);
 }
+
+#[test]
+fn a_string_is_no_geometry_even_if_it_reads_like_one() {
+    let registry = geof_registry();
+    let function = |name: &str| {
+        let iri = format!("http://www.opengis.net/def/function/geosparql/{name}");
+        registry.get(&iri).unwrap_or_else(|| panic!("{name}"))
+    };
+    let wkt = "POLYGON((0 0,1 0,1 1,0 0))";
+    let gml = "<gml:Point xmlns:gml=\"http://www.opengis.net/gml/3.2\"><gml:pos>1 1</gml:pos></gml:Point>";
+    for (text, datatype) in [(wkt, "wktLiteral"), (gml, "gmlLiteral")] {
+        let iri = format!("http://www.opengis.net/ont/geosparql#{datatype}");
+        let typed = Literal::new_typed_literal(text, oxrdf::NamedNode::new_unchecked(iri));
+        let (typed, plain) = (Term::from(typed), Term::from(Literal::from(text)));
+        for name in ["envelope", "sfIntersects"] {
+            let f = function(name);
+            let args = |t: &Term| vec![t.clone(); if name == "envelope" { 1 } else { 2 }];
+            assert!(f(&args(&typed)).is_ok(), "{name} {datatype}");
+            assert!(f(&args(&plain)).is_err(), "{name} {datatype}");
+        }
+    }
+}

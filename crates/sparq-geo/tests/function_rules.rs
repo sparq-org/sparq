@@ -2,7 +2,7 @@
 //! planting faults (#2625).
 
 use geo_types::{Coord, Geometry, Line, LineString, MultiLineString};
-use sparq_geo::{geof, parse_wkt_literal, GeoError, GeoGeometry};
+use sparq_geo::{geof, parse_wkt_literal, GeoError, GeoGeometry, Unit};
 
 type Operation = fn(&GeoGeometry, &GeoGeometry) -> Result<GeoGeometry, GeoError>;
 
@@ -240,7 +240,7 @@ fn simple_curves_meet_only_at_their_ends() {
         // A gap of 1e-13 between two places is a gap.
         "LINESTRING(0 0,0.0000000000001 0,1 1)",
         "MULTIPOINT((0 0),(0.0000000000001 0))",
-        "MULTIPOINT((0 1),(1 0))",
+        "MULTIPOINT((0 1),(1 0),(1 1))",
     ];
     let not_simple = [
         // A touch in the middle of a segment, at either side.
@@ -264,6 +264,7 @@ fn simple_curves_meet_only_at_their_ends() {
         "MULTILINESTRING((0 0,-1 0),(0 0,1 0,1 1,0 0))",
         "MULTIPOINT((0 1),(1 0),(0 1))",
         "MULTIPOINT((0 0),(-0.0 0))",
+        "MULTIPOINT((0 0),(0 -0.0))",
         "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(0 0,4 0,4 2,2 0))",
     ];
     for (list, expected) in [(&simple[..], true), (&not_simple[..], false)] {
@@ -306,4 +307,72 @@ fn very_small_numbers_are_zero_and_very_large_ones_an_error() {
         let found = parse_wkt_literal(&format!("POINT({x} 1)")).ok().map(x_of);
         assert_eq!(found, expected, "{x}");
     }
+}
+
+#[test]
+fn a_hole_of_one_point_is_no_hole() {
+    // WKT allows such a ring. The area around it stays an area.
+    let area = read("POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1))");
+    let point = read("POINT(3 2)");
+    assert_eq!(geof::distance(&area, &point, Unit::Degree).unwrap(), 0.0);
+    let grown = geof::buffer(&area, 1.0, Unit::Degree).unwrap();
+    assert!(geof::sf_contains(&grown, &point).unwrap());
+}
+
+#[test]
+fn a_line_that_goes_back_loses_nothing_to_another_line() {
+    let back = "LINESTRING(0 0,4 0,2 0)";
+    check(geof::difference, back, "LINESTRING(9 9,8 8)", back);
+    let rest = "MULTILINESTRING((0 0,2.5 0),(3 0,4 0,3 0),(2.5 0,2 0))";
+    check(geof::difference, back, "LINESTRING(2.5 0,3 0)", rest);
+}
+
+#[test]
+fn a_common_border_is_one_line_wherever_a_ring_begins() {
+    // The first edge is shorter than the grid of the overlay, and lies on the border.
+    let left = "POLYGON((0 5,0 5.000000000000001,0 9,-9 9,-9 0,0 0,0 5))";
+    let right = "POLYGON((0 0,9 0,9 9,0 9,0 5,0 0))";
+    for (a, b) in [(left, right), (right, left)] {
+        let border = geof::intersection(&read(a), &read(b)).unwrap();
+        match &border.geometry {
+            Geometry::LineString(line) => {
+                assert_eq!((line.0[0].x, line.0[line.0.len() - 1].x), (0.0, 0.0));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn many_points_are_collected_quickly() {
+    // Comparing every point with every other one would take minutes.
+    let points = |from: u32| {
+        let coords = (from..from + 100_000).map(|i| (f64::from(i % 400), f64::from(i / 400)));
+        GeoGeometry::new(Geometry::MultiPoint(coords.collect()))
+    };
+    match geof::union(&points(0), &points(50_000)).unwrap().geometry {
+        Geometry::MultiPoint(all) => assert_eq!(all.0.len(), 150_000),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn text_and_typed_functions_agree() {
+    let square = "POLYGON((0 0,1 0,1 1,0 1,0 0))";
+    let line = "LINESTRING(0 0,1 0.1,2 0,2 2)";
+    let (area, path) = (read(square), read(line));
+    let same = |text: Result<f64, GeoError>, typed: Result<f64, GeoError>| {
+        let value = text.unwrap();
+        assert_eq!(value, typed.unwrap());
+        // A degree is about 111 km.
+        assert!(value > 1e5, "{value}");
+    };
+    same(geof::lex::metric_area(square), geof::metric_area(&area));
+    same(
+        geof::lex::metric_perimeter(square),
+        geof::metric_perimeter(&area),
+    );
+    same(geof::lex::metric_length(line), geof::metric_length(&path));
+    let simple = geof::lex::simplify(line, 0.5).unwrap();
+    assert_eq!(simple, "LINESTRING(0 0,2 0,2 2)");
 }

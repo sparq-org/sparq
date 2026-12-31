@@ -367,6 +367,7 @@ fn blank_node_witnesses_preserve_aggregate_solution_identity() {
         @prefix geo: <http://www.opengis.net/ont/geosparql#> .
         @prefix ex: <http://example.org/> .
         ex:s geo:sfEquals ex:one, ex:two .
+        ex:t geo:sfEquals ex:one .
         "#,
         "turtle",
     )
@@ -471,6 +472,45 @@ fn nested_expressions_and_projections_reserve_their_variable_names() {
     for reserved in ["?__geo_g1", "?__geo_g2"] {
         assert_eq!(rendered.matches(reserved).count(), 1, "{rendered}");
     }
+}
+
+#[test]
+fn new_variables_avoid_names_of_predicates_and_graphs() {
+    let graph = default_geometry_fixture();
+    let names = |predicate: &str, scope: &str| {
+        let mut rows = Vec::new();
+        for (pattern, name) in [
+            (
+                format!("ex:a {predicate} ?x . ex:a geo:sfEquals ?b"),
+                predicate,
+            ),
+            (
+                format!("ex:a geo:sfEquals ?b OPTIONAL {{ GRAPH {scope} {{ ?b ?p ?o }} }}"),
+                "?b",
+            ),
+        ] {
+            let query = format!("{PREFIXES} SELECT ({name} AS ?name) WHERE {{ {pattern} }}");
+            let prepared = geosparql_rewrite(&query).unwrap();
+            rows.push(run_prepared(&graph, &prepared));
+        }
+        rows
+    };
+    let expected = names("?predicate", "?graph");
+    assert!(expected.iter().all(|rows| !rows.is_empty()));
+    for i in 0..3 {
+        let taken = format!("?__geo_g{i}");
+        assert_eq!(names(&taken, &taken), expected, "{taken}");
+    }
+}
+
+#[test]
+fn a_relation_to_a_literal_stays_as_it_is() {
+    let query = format!("{PREFIXES} SELECT ?a WHERE {{ ?a geo:sfEquals \"POINT(1 2)\" }}");
+    let before = PreparedQuery::parse(&query).unwrap().into_query();
+    assert_eq!(
+        rewrite_query(before.clone()).to_string(),
+        before.to_string()
+    );
 }
 
 #[test]

@@ -1027,6 +1027,202 @@ mod tests {
             1
         );
         assert_eq!(with(&[(1., 1e-12), (3., 1e-12)]), 1);
+        // An end on a side, from both directions.
+        for (side, inside, outside) in [
+            ((2., 0.), (2., 1.), (2., -1.)),
+            ((4., 2.), (3., 2.), (5., 2.)),
+            ((2., 4.), (2., 3.), (2., 5.)),
+            ((0., 2.), (1., 2.), (-1., 2.)),
+        ] {
+            assert_eq!(with(&[side, inside]), 1, "{side:?}");
+            assert_eq!(with(&[side, outside]), 1, "{side:?}");
+        }
+        // The grid begins at the lines, so their place does not matter.
+        let far = |lines: Vec<Line<f64>>| {
+            let by = Coord { x: 1e12, y: -3e12 };
+            crossings(
+                lines
+                    .iter()
+                    .map(|l| Line::new(l.start + by, l.end + by))
+                    .collect(),
+            )
+        };
+        let back = path(&[(0., 0.), (0., 4.), (4., 4.), (4., 0.), (0., 0.)]);
+        let across = path(&[(2., -1.), (2., 5.)]);
+        assert_eq!(far([square.clone(), back.clone()].concat()), 0);
+        assert_eq!(far([square.clone(), across, back].concat()), 2);
+    }
+
+    /// `n` horizontal lines and `m` vertical ones, which all cross.
+    fn grid(n: u32, m: u32) -> Vec<LineString<f64>> {
+        let (width, height) = (f64::from(m) + 1.0, f64::from(n) + 1.0);
+        let flat = (1..=n).map(|i| vec![(0.0, f64::from(i)), (width, f64::from(i))]);
+        let upright = (1..=m).map(|i| vec![(f64::from(i), 0.0), (f64::from(i), height)]);
+        flat.chain(upright).map(LineString::from).collect()
+    }
+
+    fn segments(lines: &[LineString<f64>]) -> Vec<Line<f64>> {
+        lines.iter().flat_map(LineString::lines).collect()
+    }
+
+    #[test]
+    fn an_overlay_may_have_100_000_crossings_and_one_per_segment() {
+        assert!(check_overlay(segments(&grid(316, 317))).is_ok());
+        assert!(check_overlay(segments(&grid(318, 318))).is_err());
+    }
+
+    #[test]
+    fn the_work_of_a_sweep_counts_boxes_and_shared_columns() {
+        for x in [0.0, 100.0, -100.0] {
+            // The boxes share 10 of the 20 units, so 5 of the 10 columns.
+            let lines = [
+                path(&[(x, 0.), (x + 10., 10.)]),
+                path(&[(x, 10.), (x + 10., 0.)]),
+                path(&[(x + 20., 50.), (x + 20., 60.)]),
+            ]
+            .concat();
+            let work = |near| sweep_up_to(9, near, &lines, |_, _| true).unwrap();
+            let far = work(Near::Boxes(0)).1;
+            assert_eq!(work(Near::Boxes(7)), (1, far + 7));
+            assert_eq!(work(Near::Within(1.0)), (1, far + 100));
+            assert_eq!(work(Near::Segments(0.0)), (1, far + 100));
+            assert_eq!(work(Near::Segments(10.0)), (1, far + 600));
+        }
+    }
+
+    #[test]
+    fn a_sweep_finds_touches_across_its_direction() {
+        // Places on one line across the sweep, which differ along it by rounding errors.
+        let place = |i: i32| Coord {
+            x: 309.0 * f64::from(i),
+            y: 500.0 * f64::from(1_000 - i),
+        };
+        for i in 1..1_000 {
+            let across = Line::new(place(i - 1), place(i + 1));
+            for side in [-1.0, 1.0] {
+                let end = Coord {
+                    x: 1_000.0 * side,
+                    y: 618.0 * side,
+                };
+                let lines = [across, Line::new(place(i), place(i) + end)];
+                let mut touches = 0;
+                sweep(&lines, |_, _| {
+                    touches += 1;
+                    true
+                })
+                .unwrap();
+                assert_eq!(touches, 1, "{i} {side}");
+            }
+        }
+    }
+
+    /// Whole numbers below `n`, from a fixed start.
+    fn random(seed: &mut u64, n: u64) -> f64 {
+        *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        ((*seed >> 33) % n) as f64
+    }
+
+    #[test]
+    fn column_pairs_are_the_parts_that_overlap() {
+        // The heights of a line between two places, or `None` where it isn't.
+        let heights = |l: &Line<f64>, from: f64, to: f64| {
+            let (min, max) = (l.start.x.min(l.end.x), l.start.x.max(l.end.x));
+            if max < from || min >= to {
+                return None;
+            }
+            let slope = l.dy() / l.dx();
+            let at = |x: f64| l.start.y + (x.clamp(min, max) - l.start.x) * slope;
+            let (y, z) = if min == max {
+                (l.start.y, l.end.y)
+            } else {
+                (at(from), at(to))
+            };
+            Some((y.min(z), y.max(z)))
+        };
+        let mut seed = 7;
+        let mut total = 0;
+        for round in 0..40 {
+            let left = f64::from(round) * 1_000.0 - 20_000.0;
+            let mut point = || Coord {
+                x: left + random(&mut seed, 101),
+                y: random(&mut seed, 1_000) / 7.0,
+            };
+            let mut lines: Vec<_> = (0..12).map(|_| Line::new(point(), point())).collect();
+            // Two upright lines, which also give the first and the last column.
+            lines.push(Line::new((left, 1.0), (left, 80.0)));
+            lines.push(Line::new((left + 100.0, 90.0), (left + 100.0, 20.0)));
+            let mut expected = 0;
+            for column in 0..=5 {
+                let from = left + f64::from(column) * 20.0;
+                let parts = lines.iter().filter_map(|l| heights(l, from, from + 20.0));
+                let parts: Vec<_> = parts.collect();
+                for (i, a) in parts.iter().enumerate() {
+                    let overlap = |b: &&(f64, f64)| a.0 <= b.1 && b.0 <= a.1;
+                    expected += parts[..i].iter().filter(overlap).count() as u64;
+                }
+            }
+            // The number of columns is rounded down.
+            assert_eq!(column_pairs(&lines, 5.9).unwrap(), expected, "{round}");
+            total += expected;
+        }
+        assert!(total > 1_000, "{total}");
+        let upright = path(&[(3., 0.), (3., 5.), (3., 1.)]);
+        assert_eq!(column_pairs(&upright, 5.0).unwrap(), 0);
+    }
+
+    #[test]
+    fn columns_have_limits() {
+        // Lines through all columns, but apart from each other.
+        let flat = |n: u32| {
+            grid(n, 10)[..n as usize]
+                .iter()
+                .flat_map(|l| l.lines())
+                .collect()
+        };
+        let flat: Vec<Line<f64>> = flat(2_300);
+        assert!(column_pairs(&flat, 2_100.0).is_ok());
+        assert!(column_pairs(&flat, 2_200.0).is_err());
+        // Lines beside each other in one of two columns.
+        let beside = |n: u32| -> Vec<Line<f64>> {
+            let uprights = (0..n).map(|i| f64::from(i) * 1e-6);
+            let uprights = uprights.map(|x| Line::new((x, 0.0), (x, 1.0)));
+            uprights
+                .chain([Line::new((0.0, 9.0), (1.0, 9.0))])
+                .collect()
+        };
+        assert_eq!(column_pairs(&beside(63_000), 2.0).unwrap(), 31_500 * 62_999);
+        assert!(column_pairs(&beside(63_500), 2.0).is_err());
+    }
+
+    #[test]
+    fn a_large_overlay_with_a_crossing_has_a_lower_limit() {
+        // From 16,000 segments, the pairs of one column count, but not without a crossing.
+        let check = |n: u32, crosses: bool| {
+            let uprights = (0..n).map(|i| f64::from(i) * 1e-6);
+            let mut lines: Vec<_> = uprights.map(|x| Line::new((x, 0.0), (x, 1.0))).collect();
+            lines.extend(path(&[(90., 0.), (99., 9.), (99., 0.), (90., 9.)]));
+            overlay_sweep(9, &lines, |_, _| crosses)
+        };
+        assert!(check(17_000, true).is_ok());
+        assert!(check(20_500, false).is_ok());
+        assert!(check(20_500, true).is_err());
+    }
+
+    #[test]
+    fn a_clip_has_a_limit_on_its_work() {
+        // A polygon whose rings cross 1,000 times.
+        let strips = |across: bool, n: u32| {
+            (0..n).map(move |i| {
+                let (x, y) = (f64::from(i) * 2.0 + 1.0, f64::from(i) * 2.0 + 2.0);
+                let corners = [(-1.0, x), (99.0, x), (99.0, y), (-1.0, y), (-1.0, x)];
+                let turned = corners.map(|(x, y)| if across { (y, x) } else { (x, y) });
+                Polygon::new(LineString::from(turned.to_vec()), vec![])
+            })
+        };
+        let polygons = MultiPolygon(strips(false, 10).chain(strips(true, 25)).collect());
+        let line = LineString::from(vec![(200.0, 0.0), (201.0, 0.0)]);
+        assert!(check_clip(&vec![line.clone(); 880], &polygons).is_ok());
+        assert!(check_clip(&vec![line; 940], &polygons).is_err());
     }
 
     #[test]
@@ -1088,6 +1284,97 @@ mod tests {
     }
 
     #[test]
+    fn only_edges_that_touch_the_other_operand_get_vertices() {
+        let ring = |coords: &[(f64, f64)]| -> Vec<Coord<f64>> {
+            coords.iter().map(|c| Coord::from(*c)).collect()
+        };
+        let share = |a: &[(f64, f64)], b: &[(f64, f64)]| {
+            let mut both = [vec![ring(a)], vec![ring(b)]];
+            share_near_vertices(&mut both, [true; 2]).unwrap();
+            both.map(|rings| rings.into_iter().flatten().collect::<Vec<_>>())
+        };
+        let thin = [(0., 0.), (9000., 0.), (4000., 1.)];
+        // An edge of the other operand goes through, but none of its vertices is near.
+        let through = [(8000., -500.), (8000., 500.), (8500., 500.)];
+        assert_eq!(share(&thin, &through), [ring(&thin), ring(&through)]);
+        // A vertex is near the lower edge only. That edge doesn't get the upper corner,
+        // because it belongs to edges that nothing touches.
+        let below = [(2000., -2.), (2500., -900.), (1500., -900.)];
+        let expected = [(0., 0.), (2000., -2.), (9000., 0.), (4000., 1.)];
+        assert_eq!(share(&thin, &below), [ring(&expected), ring(&below)]);
+    }
+
+    #[test]
+    fn a_relation_counts_crossings_only_if_the_boxes_meet() {
+        let lines = Geometry::MultiLineString(MultiLineString(grid(320, 320)));
+        let check = |place: Point<f64>| check_relation_of((&lines, None), (&place.into(), None));
+        assert!(check(Point::new(3.5, 3.5)).is_err());
+        assert!(check(Point::new(3.5, -3.5)).is_ok());
+        let square = Rect::new((0.0, 0.0), (1.0, 1.0)).into();
+        let operand = Operand::new(&square);
+        assert_eq!((operand.parts, operand.visit), (2, 13));
+    }
+
+    #[test]
+    fn one_geometry_is_inside_another() {
+        let large = Geometry::Rect(Rect::new((0.0, 0.0), (9.0, 9.0)));
+        let line = LineString::from(vec![(1.0, 1.0), (2.0, 3.0)]);
+        let ring = LineString::from(vec![(1.0, 1.0), (2.0, 1.0), (1.0, 2.0), (1.0, 1.0)]);
+        let polygon = Polygon::new(ring, vec![]);
+        let small: [Geometry<f64>; 10] = [
+            Point::new(1.0, 1.0).into(),
+            MultiPoint::from(vec![(1.0, 1.0), (2.0, 2.0)]).into(),
+            Line::new((1.0, 1.0), (2.0, 3.0)).into(),
+            line.clone().into(),
+            MultiLineString(vec![LineString(vec![]), line]).into(),
+            polygon.clone().into(),
+            MultiPolygon(vec![polygon.clone()]).into(),
+            Rect::new((1.0, 1.0), (2.0, 2.0)).into(),
+            geo_types::Triangle::from([(1.0, 1.0), (2.0, 1.0), (1.0, 2.0)]).into(),
+            Geometry::GeometryCollection(GeometryCollection(vec![polygon.into()])),
+        ];
+        for g in small {
+            assert!(meet(&large, &g).unwrap(), "{g:?}");
+            assert!(meet(&g, &large).unwrap(), "{g:?}");
+        }
+        // Many points, each to be located in a detailed ring that crosses their box.
+        let points = MultiPoint::from_iter((0..100_000).map(|i| (f64::from(i), 0.0)));
+        let ring = (0..=101_000).map(|i| (-1.0, f64::from(i % 2)));
+        let ring = Polygon::new(ring.chain([(9e5, 9.0)]).collect(), vec![]);
+        assert!(meet(&points.into(), &ring.into()).is_err());
+    }
+
+    #[test]
+    fn places_where_a_line_meets_itself() {
+        let of = |coords: &[(f64, f64)]| self_crossings(&path(coords)).unwrap();
+        assert_eq!(of(&[(0., 0.), (4., 0.), (4., 4.), (0., 0.)]), []);
+        // Back along the same way.
+        let back = Rect::new((2.0, 0.0), (4.0, 0.0));
+        assert_eq!(of(&[(0., 0.), (4., 0.), (2., 0.)]), [back]);
+        // The place is larger where the lines have nearly the same direction.
+        for (rise, reach) in [(4.0, 2e-10), (4e-5, 1.2e-9)] {
+            let x = [
+                (0., 0.),
+                (4., rise),
+                (4., 9.),
+                (0., 9.),
+                (0., rise),
+                (4., 0.),
+            ];
+            let found = of(&x);
+            assert_eq!(found.len(), 1, "{found:?}");
+            let (min, max) = (found[0].min(), found[0].max());
+            assert!((min.x + max.x - 4.0).abs() < 1e-9, "{found:?}");
+            assert!((min.y + max.y - rise).abs() < 1e-9, "{found:?}");
+            let width = max.x - min.x;
+            assert!(
+                (width / (2.0 * reach) - 1.0).abs() < 0.01,
+                "{width} {reach}"
+            );
+        }
+    }
+
+    #[test]
     fn relation_nodes_are_crossings_and_touches() {
         // Enough segments elsewhere that the pairs are counted.
         let far = path(&(0..600).map(|i| (f64::from(i), 99.)).collect::<Vec<_>>());
@@ -1105,6 +1392,9 @@ mod tests {
             // An end on a side, and an overlap.
             (&[(2., 1.), (2., 0.)], 1, 1),
             (&[(1., 0.), (3., 0.)], 1, 1),
+            // An overlap that begins at a common end, and a line that crosses itself.
+            (&[(4., 0.), (2., 0.)], 1, 1),
+            (&[(10., 0.), (14., 4.), (14., 0.), (10., 4.)], 1, 1),
         ] {
             assert_eq!(nodes(other, true), one_operand, "{other:?}");
             assert_eq!(nodes(other, false), two_operands, "{other:?}");
@@ -1169,5 +1459,117 @@ mod tests {
         assert!(out
             .iter()
             .all(|l| (l.start.x - 4.0).max(0.0).hypot(l.start.y.min(0.0)) < 1.0 + 1e-9));
+    }
+
+    /// The segments of `path` at a distance, which have to hold together.
+    fn copy(path: &[(f64, f64)], distance: f64, closed: bool) -> Vec<Line<f64>> {
+        let path: Vec<_> = path.iter().map(|c| Coord::from(*c)).collect();
+        let mut out = Vec::new();
+        offset(&path, distance, closed, &mut out).unwrap();
+        let next = out.iter().cycle().skip(1);
+        for (a, b) in out.iter().zip(next).take(out.len() - usize::from(!closed)) {
+            let gap = a.end - b.start;
+            let size = 1.0 + a.end.x.abs().max(a.end.y.abs());
+            assert!(gap.x.hypot(gap.y) < 1e-12 * size, "{a:?} {b:?}");
+        }
+        out
+    }
+
+    #[test]
+    fn a_copy_of_a_path_turns_at_each_corner() {
+        let square = [(5., 7.), (9., 7.), (9., 11.), (5., 11.), (5., 7.)];
+        // Outside, four sides and four arcs of seven segments.
+        let outside = copy(&square, 1.0, true);
+        assert_eq!(outside.len(), 4 + 4 * 7);
+        let body = Rect::new((5.0, 7.0), (9.0, 11.0)).to_polygon();
+        for l in &outside {
+            let apart = Euclidean.distance(&Point(l.start), &body);
+            assert!((apart - 1.0).abs() < 1e-12, "{l:?}");
+        }
+        // Inside, the copies of two sides are joined through the vertex.
+        let inside = copy(&square, -1.0, true);
+        assert_eq!(inside.len(), 4 + 4 * 2);
+        for corner in &square[..4] {
+            let corner = Coord::from(*corner);
+            assert!(inside.iter().any(|l| l.start == corner), "{corner:?}");
+        }
+        assert!(inside.iter().all(|l| body.intersects(&l.start)));
+        // The same at corners of less than half a right angle.
+        let round = |i: u32| {
+            let (sin, cos) = (f64::from(i % 12) * PI / 6.0).sin_cos();
+            (9.0 * cos, 9.0 * sin)
+        };
+        let twelve: Vec<_> = (0..=12).map(round).collect();
+        assert_eq!(copy(&twelve, -1.0, true).len(), 12 + 12 * 2);
+        // A vertex on a straight side is no corner, at any size.
+        for size in [1.0, 1e6] {
+            let ring = [(0., 0.), (2., 0.), (4., 0.), (4., 4.), (0., 4.), (0., 0.)];
+            let ring = ring.map(|(x, y)| (x * size, y * size));
+            assert_eq!(copy(&ring, -0.5, true).len(), 5 + 4 * 2 + 1);
+        }
+        let nearly = [
+            (0., 0.),
+            (2e6, 1e-6),
+            (4e6, 0.),
+            (4e6, 4e6),
+            (0., 4e6),
+            (0., 0.),
+        ];
+        assert_eq!(copy(&nearly, -0.5, true).len(), 5 + 4 * 2 + 1);
+        // An open path has a direct join on the inside, and half a circle where it turns back.
+        let bend = [(0., 0.), (4., 0.), (4., 4.)];
+        assert_eq!(copy(&bend, -1.0, false).len(), 2 + 1);
+        assert_eq!(copy(&bend, 1.0, false).len(), 2 + 7);
+        for distance in [1.0, -1.0] {
+            let back = copy(&[(0., 0.), (4., 0.), (2., 0.)], distance, false);
+            assert_eq!(back.len(), 2 + 15);
+            let far = back.iter().map(|l| l.start.x).fold(0.0, f64::max);
+            assert!((far - 5.0).abs() < 0.01, "{far}");
+        }
+    }
+
+    #[test]
+    fn a_buffer_grows_outwards_from_every_ring() {
+        for (x, y) in [(0.0, 0.0), (-50.0, 30.0), (70.0, 90.0)] {
+            let ring = |from: f64, to: f64| {
+                let corners = [(from, from), (to, from), (to, to), (from, to), (from, from)];
+                LineString::from(corners.map(|(a, b)| (a + x, b + y)).to_vec())
+            };
+            let turned = |ring: LineString<f64>| LineString::from_iter(ring.0.into_iter().rev());
+            let (shell, hole) = (ring(0.0, 9.0), ring(3.0, 6.0));
+            for (shell, hole) in [
+                (shell.clone(), hole.clone()),
+                (turned(shell.clone()), hole.clone()),
+                (shell.clone(), turned(hole.clone())),
+                (turned(shell), turned(hole)),
+            ] {
+                let mut out = Vec::new();
+                buffer_lines(&Polygon::new(shell, vec![hole]).into(), 1.0, &mut out).unwrap();
+                let xs: Vec<_> = out.iter().map(|l| l.start.x - x).collect();
+                // The shell grows to -1 and 10, and the hole shrinks to between 4 and 5.
+                let near = |place: f64| xs.iter().any(|x| (x - place).abs() < 1e-9);
+                assert!([-1.0, 10.0, 4.0, 5.0].into_iter().all(near), "{xs:?}");
+                assert!(![1.0, 2.0, 7.0, 8.0].into_iter().any(near), "{xs:?}");
+            }
+        }
+        // A line has a copy on each side.
+        let mut out = Vec::new();
+        buffer_lines(&Line::new((0.0, 0.0), (4.0, 0.0)).into(), 1.0, &mut out).unwrap();
+        for y in [-1.0, 1.0] {
+            assert!(out.contains(&Line::new((0.0, y), (4.0, y))), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn a_buffer_has_a_limit_on_its_crossings() {
+        // The two copies of each line cross those of the others: four times for each pair.
+        let check = |n: u32, radius: f64| {
+            let lines = MultiLineString(grid(n, n));
+            check_buffer(&lines.into(), radius)
+        };
+        assert!(check(196, 0.1).is_ok());
+        assert!(check(200, 0.1).is_err());
+        // Nothing is left of a line that shrinks.
+        assert!(check(200, -0.1).is_ok());
     }
 }

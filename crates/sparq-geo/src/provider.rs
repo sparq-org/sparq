@@ -337,6 +337,25 @@ mod tests {
         assert_eq!(got.len(), 1);
     }
 
+    #[cfg(feature = "topology_index")]
+    #[test]
+    fn exact_containment_needs_a_geographic_region() {
+        let p = GeoIndexProvider::new(index());
+        let within = |region_wkt| {
+            let query = sparq_engine::SpatialExactQuery::WithinRegion { region_wkt };
+            p.candidates_exact(&query).map(|found| found.len())
+        };
+        assert_eq!(within("POLYGON((-1 -1, 1 -1, 1 1, -1 1, -1 -1))"), Some(1));
+        assert_eq!(within("POLYGON((2 2, 3 2, 3 3, 2 2))"), Some(0));
+        for region in [
+            "<http://www.opengis.net/def/crs/EPSG/0/3857> POLYGON((-1 -1, 1 -1, 1 1, -1 -1))",
+            "POLYGON EMPTY",
+            "POLYGON((",
+        ] {
+            assert_eq!(within(region), None, "{region}");
+        }
+    }
+
     #[test]
     fn is_indexed_distinguishes_known_from_unknown_literals() {
         let p = GeoIndexProvider::new(index());
