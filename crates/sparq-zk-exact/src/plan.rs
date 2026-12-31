@@ -22,7 +22,7 @@ mod projection;
 mod promotion;
 mod public;
 pub(crate) use public::ExactQuery;
-pub use public::{ClosedSelectPreview, SelectClassification};
+pub use public::{ClosedSelectPreview, ReleasedOperation, SelectClassification};
 mod resources;
 mod sequence;
 use sequence::Demand;
