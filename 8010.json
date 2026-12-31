@@ -9,9 +9,9 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7975, which is before it: both change gui/app/ gui/e2e-playwright/",
+ "note": "conflicts with main, resolve it and get the new head reviewed",
  "side_check_ok": "",
- "state": "waiting",
+ "state": "stuck",
  "requested": [
   52658389532,
   1
