@@ -25,8 +25,9 @@ pub struct Snippet {
 /// Matching uses [`Analyzer::Unicode`], the default analyzer used by
 /// [`crate::TextIndex`]. The context budget is measured in bytes on each side
 /// of the outermost matches. A clipped leading or trailing word is removed,
-/// and UTF-8 code points are never split. The returned spans remain absolute
-/// ranges into `text`, rather than ranges relative to `rendered`.
+/// a word that fits in whole stays, and UTF-8 code points are never split. The
+/// returned spans remain absolute ranges into `text`, rather than ranges
+/// relative to `rendered`.
 ///
 /// Returns `None` when `text` is empty, when `query_token` does not analyze to
 /// exactly one token, or when the token does not occur.
@@ -55,10 +56,7 @@ pub fn snippet(text: &str, query_token: &str, context_chars: usize) -> Option<Sn
 
     let window_start = window_start(text, first_start, context_chars);
     let window_end = window_end(text, last_end, context_chars);
-    let marker_bytes = spans
-        .len()
-        .saturating_mul(OPEN_MARK.len() + CLOSE_MARK.len());
-    let mut rendered = String::with_capacity(window_end - window_start + marker_bytes);
+    let mut rendered = String::new();
     let mut cursor = window_start;
     for &(start, end) in &spans {
         rendered.push_str(&text[cursor..start]);
@@ -80,7 +78,7 @@ fn window_start(text: &str, first_start: usize, context_chars: usize) -> usize {
 
     text.unicode_word_indices()
         .map(|(start, _)| start)
-        .find(|&start| start > clipped && start <= first_start)
+        .find(|&start| start >= clipped)
         .unwrap_or(first_start)
 }
 
@@ -103,10 +101,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_exact_word_trimmed_context() {
-        let result = snippet("the quick fox jumps", "fox", 10).expect("fox matches");
-        assert_eq!(result.spans, [(10, 13)]);
-        assert_eq!(result.rendered, "quick <mark>fox</mark> jumps");
+    fn context_holds_the_words_that_fit_in_whole() {
+        for (context, rendered) in [
+            (0, "<mark>fox</mark>"),
+            (5, "<mark>fox</mark>"),
+            (6, "quick <mark>fox</mark> jumps"),
+            (9, "quick <mark>fox</mark> jumps"),
+            (10, "the quick <mark>fox</mark> jumps"),
+            (usize::MAX, "the quick <mark>fox</mark> jumps"),
+        ] {
+            let result = snippet("the quick fox jumps", "fox", context).expect("fox matches");
+            assert_eq!(result.spans, [(10, 13)]);
+            assert_eq!(result.rendered, rendered, "{context}");
+        }
+        // The window is as wide before the first match as after the last one.
+        for (context, rendered) in [
+            (3, "<mark>fox</mark> and <mark>fox</mark>"),
+            (4, "one <mark>fox</mark> and <mark>fox</mark> two"),
+        ] {
+            let result = snippet("one fox and fox two", "fox", context).expect("fox matches");
+            assert_eq!(result.rendered, rendered, "{context}");
+        }
     }
 
     #[test]
@@ -122,6 +137,18 @@ mod tests {
         assert_eq!(snippet("the quick fox", "wolf", 10), None);
         assert_eq!(snippet("the quick fox", "quick fox", 10), None);
         assert_eq!(snippet("the quick fox", "", 10), None);
+    }
+
+    #[test]
+    fn a_word_cut_inside_a_character_is_left_out() {
+        for (context, rendered) in [
+            (1, "<mark>fox</mark>"),
+            (2, "<mark>fox</mark>"),
+            (3, "é <mark>fox</mark> é"),
+        ] {
+            let result = snippet("é fox é", "fox", context).expect("fox matches");
+            assert_eq!(result.rendered, rendered, "{context}");
+        }
     }
 
     #[test]

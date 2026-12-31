@@ -346,12 +346,18 @@ fn typos_rank_after_exact_matches_and_need_enough_text() {
 #[test]
 fn ties_do_not_depend_on_load_order() {
     let mut lines: Vec<String> = (0..40)
-        .map(|i| format!("<http://example.com/{i}/same> rdfs:label \"Same\"@en , \"SAME\"@de ."))
+        .flat_map(|i| {
+            ["Same", "SAME", "same"]
+                .map(|label| format!("<http://example.com/{i}/same> rdfs:label \"{label}\"@en ."))
+        })
         .collect();
-    let query = CompletionQuery::new("same", 100);
+    let query = CompletionQuery::new("same", 200);
     let forward = found(&load(&lines.join("\n")), &query);
     lines.reverse();
-    assert_eq!(forward.len(), 100);
+    // Each IRI is found by its local name and by three labels, in code point order.
+    assert_eq!(forward.len(), 160);
+    let labels: Vec<Option<&str>> = forward[..4].iter().map(|(_, l)| l.as_deref()).collect();
+    assert_eq!(labels, [None, Some("SAME"), Some("Same"), Some("same")]);
     assert_eq!(found(&load(&lines.join("\n")), &query), forward);
 }
 

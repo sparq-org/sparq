@@ -237,6 +237,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such as `@e` is an error, where it used to give Turtle that could not be loaded. Error
   messages differ and still name the line. (#3709)
 
+- **sparq-text:** `TextIndex` is several times faster to build, most searches are faster, and an
+  index with positions takes less than half the memory. A token has one sorted list with the
+  offsets beside it, instead of a small table for every token in every document. Hits, scores
+  and their order stay the same. `heap_bytes` no longer depends on the number of threads.
+
 ### Deprecated
 
 - **sparq-shacl:** `parse_scs` and `parse_scs_to_graph` (`scs::parse`,
@@ -395,6 +400,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-fedclient:** a brTPF binding restricts the position its variable has in the
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
+
+- **sparq-text:** `text:` predicates work inside `EXISTS` and `NOT EXISTS`. Before, they matched
+  nothing there, so `EXISTS` was always false and `NOT EXISTS` always true. Inside a property path
+  they are now an error. `TextIndex::apply_delta` also indexes a literal that stands inside a
+  triple term, as a fresh build does. With the `highlight` feature, `snippet` keeps a leading
+  word that starts exactly where the context starts, such as the first word of the text.
+  `Analyzer::CjkNgram` makes no character pair over a space or a punctuation mark, so a query
+  for `東京 大阪` finds a text with both names.
 
 ### Merged changes
 

@@ -20,7 +20,7 @@
 //! ## The rewrite
 //!
 //! [`rewrite_query`] walks the parsed spargebra algebra; in every basic graph
-//! pattern, each magic triple pattern
+//! pattern, also inside `EXISTS` and `NOT EXISTS`, each magic triple pattern
 //!
 //! - `?lit text:matches "query"` — AND of tokens, `*`-suffix = prefix token;
 //! - `?lit text:matchesAny "query"` — OR of tokens;
@@ -56,14 +56,17 @@
 //! carry positions ([`TextIndex::build_with_positions`]) and rejects a
 //! `text:score` companion; `text:near` likewise requires positions, takes an
 //! optional `text:slop N` (a non-negative integer; at most one per `?lit`,
-//! valid only beside a `text:near`); any other IRI in the `text:` namespace is
-//! unknown. The index is per-graph (dictionary-local ids), so hits come from
-//! the index you pass — typically the default graph's.
+//! valid only beside a `text:near`); a property path can't follow a `text:`
+//! predicate; any other IRI in the `text:` namespace is unknown. The index is
+//! per-graph (dictionary-local ids), so hits come from the index you pass —
+//! typically the default graph's.
 
 use crate::index::TextIndex;
 use crate::vocab;
 use oxrdf::{Literal, Term};
-use spargebra::algebra::GraphPattern;
+use spargebra::algebra::{
+    AggregateExpression, Expression, GraphPattern, OrderExpression, PropertyPathExpression,
+};
 use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern, Variable};
 use spargebra::Query;
 use sparq_core::dict::Id;
@@ -123,25 +126,113 @@ fn rewrite_pattern(p: &mut GraphPattern, graph: &Graph, index: &TextIndex) -> Re
             *p = rewrite_bgp(patterns, graph, index)?;
         }
         GraphPattern::Join { left, right }
-        | GraphPattern::LeftJoin { left, right, .. }
         | GraphPattern::Union { left, right }
         | GraphPattern::Minus { left, right }
         | GraphPattern::Lateral { left, right } => {
             rewrite_pattern(left, graph, index)?;
             rewrite_pattern(right, graph, index)?;
         }
-        GraphPattern::Filter { inner, .. }
-        | GraphPattern::Graph { inner, .. }
-        | GraphPattern::Extend { inner, .. }
-        | GraphPattern::OrderBy { inner, .. }
+        GraphPattern::LeftJoin {
+            left,
+            right,
+            expression,
+        } => {
+            rewrite_pattern(left, graph, index)?;
+            rewrite_pattern(right, graph, index)?;
+            rewrite_expressions(expression, graph, index)?;
+        }
+        GraphPattern::Filter { expr, inner } => {
+            rewrite_pattern(inner, graph, index)?;
+            rewrite_expressions([expr], graph, index)?;
+        }
+        GraphPattern::Extend {
+            inner, expression, ..
+        } => {
+            rewrite_pattern(inner, graph, index)?;
+            rewrite_expressions([expression], graph, index)?;
+        }
+        GraphPattern::OrderBy { inner, expression } => {
+            rewrite_pattern(inner, graph, index)?;
+            let keys = expression.iter_mut().map(|key| match key {
+                OrderExpression::Asc(key) | OrderExpression::Desc(key) => key,
+            });
+            rewrite_expressions(keys, graph, index)?;
+        }
+        GraphPattern::Group {
+            inner, aggregates, ..
+        } => {
+            rewrite_pattern(inner, graph, index)?;
+            let arguments = aggregates.iter_mut().filter_map(|(_, call)| match call {
+                AggregateExpression::FunctionCall { expr, .. } => Some(expr),
+                AggregateExpression::CountSolutions { .. } => None,
+            });
+            rewrite_expressions(arguments, graph, index)?;
+        }
+        GraphPattern::Graph { inner, .. }
         | GraphPattern::Project { inner, .. }
         | GraphPattern::Distinct { inner }
         | GraphPattern::Reduced { inner }
         | GraphPattern::Slice { inner, .. }
-        | GraphPattern::Group { inner, .. }
         | GraphPattern::Service { inner, .. } => rewrite_pattern(inner, graph, index)?,
-        // No BGPs inside: property paths and inline VALUES pass through.
-        GraphPattern::Path { .. } | GraphPattern::Values { .. } => {}
+        GraphPattern::Path { path, .. } => check_path(path)?,
+        GraphPattern::Values { .. } => {}
+    }
+    Ok(())
+}
+
+/// Rewrites the patterns of every `EXISTS` in the expressions.
+fn rewrite_expressions<'a>(
+    expressions: impl IntoIterator<Item = &'a mut Expression>,
+    graph: &Graph,
+    index: &TextIndex,
+) -> Result<(), String> {
+    use Expression as E;
+    let mut open: Vec<&mut Expression> = expressions.into_iter().collect();
+    while let Some(expression) = open.pop() {
+        match expression {
+            E::Exists(pattern) => rewrite_pattern(pattern, graph, index)?,
+            E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => {}
+            E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => open.push(a),
+            E::Or(a, b)
+            | E::And(a, b)
+            | E::Equal(a, b)
+            | E::SameTerm(a, b)
+            | E::Greater(a, b)
+            | E::GreaterOrEqual(a, b)
+            | E::Less(a, b)
+            | E::LessOrEqual(a, b)
+            | E::Add(a, b)
+            | E::Subtract(a, b)
+            | E::Multiply(a, b)
+            | E::Divide(a, b) => open.extend([&mut **a, &mut **b]),
+            E::If(a, b, c) => open.extend([&mut **a, &mut **b, &mut **c]),
+            E::In(a, list) => {
+                open.push(a);
+                open.extend(list);
+            }
+            E::Coalesce(list) | E::FunctionCall(_, list) => open.extend(list),
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a path that follows a magic predicate, because it would match no triple. A negated
+/// property set only names predicates to leave out, so any IRI is fine there.
+fn check_path(path: &PropertyPathExpression) -> Result<(), String> {
+    use PropertyPathExpression as P;
+    let mut open = vec![path];
+    while let Some(path) = open.pop() {
+        match path {
+            P::NamedNode(predicate) if predicate.as_str().starts_with(vocab::TEXT_NS) => {
+                return Err(format!(
+                    "text: {predicate} can't be part of a property path; write it as a triple \
+                     pattern"
+                ));
+            }
+            P::NamedNode(_) | P::NegatedPropertySet(_) => {}
+            P::Reverse(a) | P::ZeroOrMore(a) | P::OneOrMore(a) | P::ZeroOrOne(a) => open.push(a),
+            P::Sequence(a, b) | P::Alternative(a, b) => open.extend([&**a, &**b]),
+        }
     }
     Ok(())
 }
@@ -152,16 +243,11 @@ fn rewrite_pattern(p: &mut GraphPattern, graph: &Graph, index: &TextIndex) -> Re
 /// it; an explicit budget is the common case.
 pub const DEFAULT_SLOP: u32 = 0;
 
-#[cfg(feature = "fuzzy")]
 fn is_match_predicate(iri: &str) -> bool {
-    matches!(
-        iri,
-        vocab::MATCHES | vocab::MATCHES_ANY | vocab::PHRASE | vocab::NEAR | vocab::FUZZY
-    )
-}
-
-#[cfg(not(feature = "fuzzy"))]
-fn is_match_predicate(iri: &str) -> bool {
+    #[cfg(feature = "fuzzy")]
+    if iri == vocab::FUZZY {
+        return true;
+    }
     matches!(
         iri,
         vocab::MATCHES | vocab::MATCHES_ANY | vocab::PHRASE | vocab::NEAR

@@ -8,6 +8,7 @@ pub mod complete;
 #[cfg(feature = "fuzzy")]
 pub mod fuzzy;
 pub mod index;
+mod postings;
 #[cfg(feature = "rank")]
 pub mod rank;
 #[cfg(feature = "engine")]
