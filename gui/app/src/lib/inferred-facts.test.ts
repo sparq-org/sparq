@@ -282,3 +282,21 @@ test("N3 rules: only derived facts count as inferred, not the ones that somebody
   assert.deepEqual(n3Closure(Reasoner, "", base).facts, []);
   assert.deepEqual(n3Closure(Reasoner, "", ""), { closure: "\n", keys: new Set(), facts: [] });
 });
+
+test("N3 list cells follow the list they belong to when a derived list sorts first", async () => {
+  const { Reasoner } = await wasm<{ Reasoner: Parameters<typeof n3Closure>[0] }>("reason");
+  const rules = `<urn:stated> <urn:list> (<urn:z>) .
+    { ?x <urn:p> ?y } => { ?x <urn:list> (?y) } .`;
+  const { closure, keys, facts } = n3Closure(Reasoner, rules, "<urn:derived> <urn:p> <urn:a> .");
+  const { statements } = parseNTriples(closure);
+  const head = (s: string) => statements.find((row) => row.s.nt === s && row.p.nt === "<urn:list>")!.o.nt;
+  const asserted = head("<urn:stated>");
+  const derived = head("<urn:derived>");
+  assert.notEqual(asserted, derived);
+  assert.deepEqual(facts.map((fact) => fact.ntriples).sort(), [
+    `<urn:derived> <urn:list> ${derived} .`,
+    `${derived} <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> <urn:a> .`,
+    `${derived} <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .`,
+  ].sort());
+  assert.equal(keys.size, 3);
+});

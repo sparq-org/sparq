@@ -3361,6 +3361,47 @@ pub struct N3Closure {
     pub warnings: Vec<String>,
 }
 
+impl N3Closure {
+    /// Intern the asserted and derived RDF triples, in that order, with one assignment
+    /// of blank nodes to list cells. A list shared by both sets is asserted, including
+    /// its nested lists. Only its new uses belong to the derived graph.
+    pub fn rdf_partition(&self, dict: &mut Dict) -> Result<[Vec<[Id; 3]>; 2], String> {
+        let exp = ListExpander::new(&self.facts);
+        let derived: FxHashSet<_> = self.derived.iter().collect();
+        let mut asserted_lists = Vec::new();
+        let mut stated = Vec::new();
+        let mut added = Vec::new();
+        for row in &self.facts {
+            let triple = exp.intern_row(dict, row)?;
+            if derived.contains(row) {
+                added.push(triple);
+            } else {
+                stated.push(triple);
+                for term in row {
+                    reachable_lists(term, &mut asserted_lists);
+                }
+            }
+        }
+
+        // append_structure writes two triples per member, in chains order.
+        let asserted: FxHashSet<_> = asserted_lists
+            .into_iter()
+            .filter_map(|term| match term {
+                Term::List(ms) => Some(ms.as_slice()),
+                _ => None,
+            })
+            .collect();
+        let mut cells = Vec::with_capacity(exp.cell_count * 2);
+        exp.append_structure(dict, &mut cells)?;
+        let mut cells = cells.into_iter();
+        for chain in exp.chains {
+            let dest = if asserted.contains(chain) { &mut stated } else { &mut added };
+            dest.extend(cells.by_ref().take(chain.len() * 2));
+        }
+        Ok([stated, added])
+    }
+}
+
 /// As [`reason_n3`], but returns the closure at the TERM level (no dictionary)
 /// and resolves relative IRIs against `base` when given — the entry point used
 /// by the W3C N3 conformance harness (cwm/EYE-style: `--think` then compare).
@@ -19032,6 +19073,28 @@ mod tests {
                 Some((format!("a{i:02}"), label))
             })
             .collect()
+    }
+
+    #[test]
+    fn rdf_partition_preserves_the_closure_with_competing_lists_and_a_label_collision() {
+        let src = "_:_l0_1 <urn:list> (<urn:z>) .
+            { ?x <urn:list> ?y } => { ?x <urn:copy> ?y . ?x <urn:new> (<urn:a> <urn:b>) } .";
+        let mut dict = Dict::new();
+        let [stated, added] = reason_n3_terms(src, None).unwrap().rdf_partition(&mut dict).unwrap();
+        let has = dict.intern_iri("urn:list");
+        let copy = dict.intern_iri("urn:copy");
+        let subject = dict.intern_blank("_l0_1");
+        let head = stated.iter().find(|row| row[1] == has).unwrap()[2];
+        assert_ne!(subject, head);
+        assert!(added.contains(&[subject, copy, head]));
+        assert_eq!(stated.len(), 3);
+        assert_eq!(added.len(), 6);
+        assert!(added.iter().all(|row| !stated.contains(row)));
+        let mut combined = [stated, added].concat();
+        let mut full = reason_n3(&mut dict, src).unwrap();
+        combined.sort_unstable();
+        full.sort_unstable();
+        assert_eq!(combined, full);
     }
 
     #[test]

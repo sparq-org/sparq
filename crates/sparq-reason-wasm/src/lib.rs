@@ -177,6 +177,18 @@ impl Reasoner {
         graph_to_ntriples(&graph)
     }
 
+    /// Asserted and derived N-Triples from one N3 run, sharing list cell identities.
+    #[wasm_bindgen(js_name = reasonN3Partition)]
+    pub fn reason_n3_partition(n3: &str) -> Result<Vec<String>, JsError> {
+        let mut dict = sparq_core::dict::Dict::default();
+        let closure = sparq_reason::reason_n3_terms(n3, None).map_err(|e| JsError::new(&e))?;
+        let [stated, added] = closure.rdf_partition(&mut dict).map_err(|e| JsError::new(&e))?;
+        let graph = Graph::from_parts(dict, stated);
+        let base = graph_to_ntriples(&graph)?;
+        let delta = Graph::from_parts(graph.into_dict(), added);
+        Ok(vec![base, graph_to_ntriples(&delta)?])
+    }
+
     /// sq-ohnj1 — the eye-js `--pass-only-new` **derivations** delta: the
     /// NEWLY-DERIVED ground triples only (closure minus the asserted base), as N-Triples. This
     /// backs `n3reasoner`'s DEFAULT `output` mode (`undefined` / `'derivations'`) in the
@@ -286,6 +298,22 @@ mod tests {
             nt.contains("<http://ex/Socrates>") && nt.contains("<http://ex/Mortal>"),
             "N3 rule conclusion (Socrates a Mortal) missing: {nt}"
         );
+    }
+
+    #[test]
+    fn n3_partition_keeps_shared_nested_cells_in_the_assertions() {
+        let src = "<urn:s> <urn:list> ((<urn:a> <urn:b>)) .
+            { ?x <urn:list> ?y } => { ?x <urn:copy> (<urn:a> <urn:b>) } .";
+        let parts = Reasoner::reason_n3_partition(src).unwrap();
+        let inner = parts[0]
+            .lines()
+            .find(|line| line.contains("#first> _:"))
+            .expect("outer list points to the inner list")
+            .split_whitespace()
+            .nth(2)
+            .unwrap();
+        assert_eq!(parts[1].trim(), format!("<urn:s> <urn:copy> {inner} ."));
+        assert_eq!(parts[0].lines().count(), 7);
     }
 
     /// The hand-rolled JSON escaper handles quotes, backslashes and control chars.

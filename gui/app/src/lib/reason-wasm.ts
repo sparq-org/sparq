@@ -36,8 +36,8 @@ export interface WasmReasoner {
    * of the document and what the rules derive from them.
    */
   reasonN3(n3: string): string;
-  /** As {@link reasonN3}, without the facts that the document states. */
-  reasonN3New(n3: string): string;
+  /** Asserted and derived N-Triples with consistent blank node identities. */
+  reasonN3Partition(n3: string): [string, string];
   /**
    * [FABLE-5] sq-ixc3.20 — ONE derivation of the triple `(s, p, o)` from the asserted base
    * of `data` under `profile` (`"rdfs"` | `"owl-rl"`), as `sparq-reason`'s proof-tree JSON —
@@ -90,7 +90,7 @@ export async function loadReasoner(): Promise<WasmReasoner> {
 
 /**
  * The reasoner PROFILE string for RDFS / OWL 2 RL modes. Narrowed to `"rdfs" | "owl-rl"` —
- * N3 mode calls `reasoner.reasonN3(...)` directly and never maps through this function. The
+ * N3 mode calls `reasoner.reasonN3Partition(...)` directly and never maps through this function. The
  * mode strings equal the reasoner's own profile names, so this is the identity — but keeping
  * it explicit documents the contract and gives one place to change if the two ever diverge.
  */

@@ -925,7 +925,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
   // [OPUS-4.8] sq-tp1m (#757) — build (or reuse) the reasoned CLOSURE store for `mode` over the
   // current base store. For RDFS / OWL-RL: serialise to N-Quads + materialize with the W-reason
   // bundle. For N3 (sq-glo5r): fold named graphs to N-Triples, concatenate with enabled rules docs,
-  // call reasonN3 for all ground triples, load them as the closure. Cached by a
+  // load both parts of reasonN3Partition as the closure. Cached by a
   // `mode:epoch[:rulesHash]` key — the materialisation cost is paid once per change.
   // Throws if the bundle is unavailable or the closure fails — the caller surfaces that honestly.
   const buildReasonedStore = React.useCallback(
@@ -937,7 +937,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       }
 
       // [sq-glo5r] — N3 rules mode: base is folded to N-Triples (same as RDFS/OWL-RL folding),
-      // concatenated with enabled rules texts, then reasonN3 forward-chains the custom rules.
+      // concatenated with enabled rules texts, then reasonN3Partition forward-chains the custom rules.
       // The cache key includes a content hash of the enabled rules so a rules change invalidates
       // the prior closure even if the store epoch is unchanged.
       if (mode === "n3") {
@@ -1122,7 +1122,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
           .filter((d) => d.enabled !== false)
           .map((d) => d.text)
           .join("\n");
-        // The SAME combined rules + folded-base document the closure build feeds reasonN3.
+        // The SAME combined rules + folded-base document the closure build feeds reasonN3Partition.
         return whyN3(rulesText + "\n" + storeToNTriples(base), s, p, o);
       }
       const why = (reasoner as Partial<WasmReasoner>).why;

@@ -249,28 +249,20 @@ export function entailedFactsFromClosure(
 
 /** The part of the reasoning bundle that {@link n3Closure} uses. */
 export interface N3Reasoner {
-  /** Every ground fact: the stated ones and the derived ones. */
-  reasonN3(n3: string): string;
-  /** Only the derived ones. */
-  reasonN3New(n3: string): string;
+  /** Asserted and derived N-Triples, sharing one set of list cell labels. */
+  reasonN3Partition(n3: string): [string, string];
 }
 
-/**
- * The closure of `base` (N-Triples) under the rule documents, and the facts that the rules
- * derived. A fact that a rule document states next to its rules is in the closure, but it is
- * not derived. Asking `reasonN3New` about the whole data would run the rules a second time, so
- * it is asked only about the rule documents, which are small.
- */
+/** Keep the original data alongside the ground facts emitted by the N3 reasoner. */
 export function n3Closure(
   reasoner: N3Reasoner, rules: string, base: string,
 ): EntailedFacts & { closure: string } {
-  const all = reasoner.reasonN3(`${rules}\n${base}`);
-  const stated = tripleKeysOfNTriples(base);
-  const derived = tripleKeysOfNTriples(reasoner.reasonN3New(rules));
-  for (const key of tripleKeysOfNTriples(reasoner.reasonN3(rules))) {
-    if (!derived.has(key)) stated.add(key);
-  }
-  return { closure: `${base}\n${all}`, ...entailedFactsFromClosure(all, stated) };
+  const [stated, derived] = reasoner.reasonN3Partition(`${rules}\n${base}`);
+  // A second run over rules alone can assign the same blank label to a different list.
+  // Compare only terms from this run, keeping the store's original RDF spellings too.
+  const asserted = `${base}\n${stated}`;
+  const closure = derived ? `${asserted}\n${derived}` : asserted;
+  return { closure, ...entailedFactsFromClosure(derived, tripleKeysOfNTriples(asserted)) };
 }
 
 /**
