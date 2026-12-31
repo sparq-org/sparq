@@ -320,7 +320,7 @@ sparq-jsonld = { path = "../sparq-jsonld", optional = true, default-features = f
 
 [dev-dependencies]
 # The W3C XPath tests cover arithmetic with dates, times and durations.
-sparq-engine = { path = "../sparq-engine", features = ["date-arithmetic"] }
+sparq-engine = { path = "../sparq-engine", features = ["sep-0002"] }
 
 # sq-hmd7l.15 — the bench/jsonld comparative-harness runner (expand /
 # flatten / compact / toRdf + the output-equality gate + advisory timing).
