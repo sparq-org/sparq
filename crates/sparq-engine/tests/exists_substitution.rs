@@ -146,7 +146,7 @@ impl Groups {
         if depth == 0 {
             return self.triple();
         }
-        match self.next(16) {
+        match self.next(18) {
             0..=2 => self.triple(),
             3..=6 => format!("MINUS {{ {} }} ", self.group(depth - 1)),
             7 => format!("OPTIONAL {{ {} }} ", self.group(depth - 1)),
@@ -179,6 +179,7 @@ impl Groups {
                     self.group(depth - 1)
                 )
             }
+            15 | 16 if cfg!(feature = "lateral") => format!("LATERAL {{ {} }} ", self.group(depth - 1)),
             _ => format!("{{ {} }} ", self.group(depth - 1)),
         }
     }
