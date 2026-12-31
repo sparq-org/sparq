@@ -7,8 +7,8 @@ use sparq_engine::{json::to_sparql_json, query};
 use sparq_fedclient::discovery::Fetcher;
 use sparq_fedclient::{
     materialize_multi_source, select_sources_with_pattern_probes, solutions_equal, Endpoint,
-    FederatedSource, PatternProbeConfig, PatternProbeSession, ProbeSource, Relation,
-    SourceResolver, Transport,
+    FederatedSource, PatternProbeConfig, PatternProbeOutcome, PatternProbeSession, ProbeSource,
+    Relation, SourceResolver, Transport,
 };
 use sparq_fedplan::{
     plan_bgp, Bgp, PatternSources, PlanOptions, PredPartition, SourceCandidate, SourceDescriptor,
@@ -41,7 +41,7 @@ impl Fetcher for ProbeFetcher {
         if url.contains("timeout.example") {
             return Err("simulated timeout".into());
         }
-        if url.contains("empty.example") || url.contains("8.8.8.8") {
+        if url.contains("//empty") || url.contains("8.8.8.8") {
             return Ok(r#"{"boolean":false}"#.into());
         }
         if url.contains("ASK%20") {
@@ -124,6 +124,7 @@ fn duplicate_pattern_is_cached_and_budget_counts_requests() {
     assert_eq!(selection[0].candidates[0].estimated_cardinality, 2.0);
     assert_eq!(selection[1].candidates[0].estimated_cardinality, 2.0);
     assert_eq!(session.stats().requests_issued, 2);
+    assert!(!session.stats().budget_exhausted, "it was just enough");
     assert_eq!(session.stats().cache_hits, 1);
     assert_eq!(
         fetcher.requests(),
@@ -143,6 +144,84 @@ fn duplicate_pattern_is_cached_and_budget_counts_requests() {
     assert_eq!(selected[0].candidates[0].estimated_cardinality, 777.0);
     assert_eq!(exhausted.stats().requests_issued, 1);
     assert!(exhausted.stats().budget_exhausted);
+}
+
+#[test]
+fn a_count_at_the_cap_is_a_lower_bound() {
+    let fetcher = ProbeFetcher::new();
+    for (cap, capped) in [(1, true), (2, true), (3, false)] {
+        let config = PatternProbeConfig {
+            cardinality_cap: cap,
+            ..config(8)
+        };
+        let mut session = PatternProbeSession::new(&fetcher, config);
+        let found = session.probe("https://live.example/sparql", &pattern());
+        let observed = 2;
+        assert_eq!(found, PatternProbeOutcome::Cardinality { observed, capped });
+    }
+}
+
+/// Says that there is a solution, and then gives none.
+struct Contradicting;
+
+impl Fetcher for Contradicting {
+    fn get(&self, url: &str, _accept: &str) -> Result<String, String> {
+        Ok(if url.contains("ASK%20") {
+            r#"{"boolean":true}"#
+        } else {
+            r#"{"head":{"vars":["s"]},"results":{"bindings":[]}}"#
+        }
+        .into())
+    }
+}
+
+#[test]
+fn a_contradicting_source_is_unknown() {
+    let mut session = PatternProbeSession::new(&Contradicting, config(8));
+    let found = session.probe("https://live.example/sparql", &pattern());
+    assert_eq!(found, PatternProbeOutcome::Unknown);
+}
+
+/// Counts the probes that run at the same time.
+#[derive(Default)]
+struct SlowFetcher {
+    running: AtomicUsize,
+    most: AtomicUsize,
+}
+
+impl Fetcher for SlowFetcher {
+    fn get(&self, url: &str, accept: &str) -> Result<String, String> {
+        let running = 1 + self.running.fetch_add(1, Ordering::SeqCst);
+        self.most.fetch_max(running, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        ProbeFetcher::new().get(url, accept)
+    }
+}
+
+#[test]
+fn probes_run_at_the_same_time_within_the_budget() {
+    let hosts = ["live", "empty", "live2", "timeout", "live3", "empty2"];
+    let urls = hosts.map(|host| format!("https://{host}.example/sparql"));
+    let sources = urls.each_ref().map(|endpoint| ProbeSource {
+        endpoint,
+        descriptor: None,
+    });
+    // Six ASKs, and SELECTs for two of the three live sources.
+    let budget = 8;
+    for workers in [0, 1, 3, 100] {
+        let fetcher = SlowFetcher::default();
+        let session = PatternProbeSession::new(&fetcher, config(budget));
+        let mut session = session.with_workers(workers);
+        let bgp = Bgp::new(vec![pattern()]);
+        let selection = select_sources_with_pattern_probes(&bgp, &sources, &mut session);
+        let found = selection[0].candidates.iter();
+        let found: Vec<_> = found.map(|c| (c.source, c.estimated_cardinality)).collect();
+        assert_eq!(found, [(0, 2.0), (2, 2.0), (3, 777.0), (4, 777.0)], "{workers}");
+        assert_eq!(session.stats().requests_issued, budget);
+        assert!(session.stats().budget_exhausted);
+        assert_eq!(fetcher.most.into_inner(), workers.clamp(1, hosts.len()));
+    }
 }
 
 #[test]
