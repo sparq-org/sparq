@@ -3,6 +3,7 @@
 
 use sparq_core::Graph;
 use sparq_shacl::{validate, validate_with_model, ShapesModel, ValidationReport};
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 const PREFIXES: &str = "@prefix sh: <http://www.w3.org/ns/shacl#> .
@@ -54,7 +55,11 @@ fn check_chain(name: &'static str, focus: &'static str, statement: &'static str)
     });
     assert_eq!(summary(&short), summary(&long), "{name}");
     assert_eq!(short.conforms, long.conforms, "{name}");
-    assert_eq!(short.diagnostics.len(), long.diagnostics.len(), "{name}");
+    let kinds = |report: &ValidationReport| {
+        let messages = report.diagnostics.iter().map(|d| d.message.clone());
+        messages.collect::<BTreeSet<_>>()
+    };
+    assert_eq!(kinds(&short), kinds(&long), "{name}");
 }
 
 macro_rules! chains {
@@ -161,7 +166,9 @@ fn records_follow_the_nesting_of_the_shapes() {
             "singleLine",
             "minCount",
             "uniqueLang",
-            "uniqueMembers"
+            "uniqueMembers",
+            // Only a complete model shows that `ex:t` is a property shape.
+            "node",
         ]
     );
 }

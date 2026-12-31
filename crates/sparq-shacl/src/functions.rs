@@ -15,6 +15,7 @@ const SHNEX: &str = "http://www.w3.org/ns/shacl-node-expr#";
 
 struct Context {
     source: Arc<Graph>,
+    sub_class_of_in_shapes_graph: bool,
     severity: SeverityPolicy,
     limits: Limits,
     graph_name: Term,
@@ -24,6 +25,8 @@ struct Context {
     registry: std::sync::OnceLock<FunctionRegistry>,
     failures: std::sync::Mutex<Vec<Term>>,
     model: std::sync::OnceLock<Arc<crate::ShapesModel>>,
+    #[cfg(feature = "shacl-af")]
+    derived: crate::derived::Memo,
 }
 thread_local! {
     static BINDING_TOKEN: String = oxrdf::BlankNode::default().as_str().to_string();
@@ -76,11 +79,11 @@ pub(crate) fn limits() -> Limits {
 
 pub(crate) fn with_validation<T>(
     data: &Graph,
-    source: &Graph,
+    shapes: &crate::ShapesModel,
     severity: SeverityPolicy,
     f: impl FnOnce() -> T,
 ) -> (T, Vec<Term>) {
-    let source = Arc::new(source.fork());
+    let source = Arc::new(shapes.source.fork());
     let functions = GraphView::new(&source)
         .instances_of(&NamedNode::new_unchecked(sh("ListParameterExpressionFunction")).into());
     let mut messages: rustc_hash::FxHashMap<Term, Vec<Term>> = Default::default();
@@ -89,6 +92,7 @@ pub(crate) fn with_validation<T>(
     }
     let context = Arc::new(Context {
         source,
+        sub_class_of_in_shapes_graph: shapes.sub_class_of_in_shapes_graph,
         severity,
         limits: limits(),
         messages,
@@ -98,6 +102,8 @@ pub(crate) fn with_validation<T>(
         registry: std::sync::OnceLock::new(),
         failures: std::sync::Mutex::new(Vec::new()),
         model: std::sync::OnceLock::new(),
+        #[cfg(feature = "shacl-af")]
+        derived: Default::default(),
     });
     let registry = build_registry(Some(&context), functions);
     context.registry.set(registry).ok().unwrap();
@@ -158,12 +164,15 @@ pub(crate) fn capture_failures<T>(f: impl FnOnce() -> T) -> (T, Vec<Term>) {
     (result, failures)
 }
 
+/// Why a computation fails that needs one of the recorded failures.
+pub(crate) const FAILED: &str = "Shape validation failed";
+
 pub(crate) fn check_failures<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     let (result, failures) = capture_failures(f);
     if failures.is_empty() {
         Ok(result)
     } else {
-        Err("Shape validation failed".into())
+        Err(FAILED.into())
     }
 }
 
@@ -174,6 +183,13 @@ pub(crate) fn messages(node: &Term) -> Vec<Term> {
             .and_then(|ctx| ctx.messages.get(node).cloned())
             .unwrap_or_default()
     })
+}
+
+/// Passes what the enclosing validation has derived so far.
+#[cfg(feature = "shacl-af")]
+pub(crate) fn with_derived<T>(f: impl FnOnce(&crate::derived::Memo) -> T) -> Option<T> {
+    let context = CONTEXT.with(|c| c.borrow().last().cloned());
+    context.map(|ctx| f(&ctx.derived))
 }
 
 pub(crate) fn shapes_graph() -> Option<Term> {
@@ -287,7 +303,9 @@ fn build_registry(context: Option<&Arc<Context>>, functions: Vec<Term>) -> Funct
                 let body = shapes.object(&function, &sh("bodyExpression")).ok_or("Missing function body")?;
                 let result = with_context(&context, || {
                     let model = context.model.get_or_init(|| {
-                        Arc::new(crate::ShapesModel::parse_as(&context.source, context.severity))
+                        let model = crate::ShapesModel::parse_as(&context.source, context.severity);
+                        let more_classes = context.sub_class_of_in_shapes_graph;
+                        Arc::new(model.with_sub_class_of_in_shapes_graph(more_classes))
                     });
                     let parsed = parsed_body.get_or_init(|| crate::node_expr::parse_node_expr(&shapes, model, &body));
                     crate::node_expr::eval_function_body(
@@ -312,6 +330,7 @@ fn build_registry(context: Option<&Arc<Context>>, functions: Vec<Term>) -> Funct
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ShapesModel;
 
     #[cfg(feature = "query-budget")]
     #[test]
@@ -328,8 +347,9 @@ mod tests {
             max_rows: Some(1),
             ..Default::default()
         };
+        let model = ShapesModel::parse(&shapes);
         let result = crate::with_query_budget(budget, |_| {
-            with_validation(&data, &shapes, SeverityPolicy::Shacl12, || {
+            with_validation(&data, &model, SeverityPolicy::Shacl12, || {
                 // Dispatch the registered function on a fresh thread, independent
                 // of how many workers the engine chooses for a small query.
                 let registry = CONTEXT
@@ -347,6 +367,32 @@ mod tests {
             });
         });
         assert_eq!(result.unwrap_err(), "query budget exceeded (max-rows)");
+    }
+
+    #[test]
+    fn a_context_ends_with_its_validation() {
+        let data = Graph::new();
+        let inside = || shapes_graph().is_some();
+        assert!(!inside());
+        let model = ShapesModel::parse(&data);
+        let ((), _) = with_validation(&data, &model, SeverityPolicy::Shacl12, || {
+            let outer = shapes_graph();
+            assert!(outer.is_some());
+            let (inner, _) = with_validation(&data, &model, SeverityPolicy::Shacl12, shapes_graph);
+            assert_ne!(inner, outer);
+            assert_eq!(shapes_graph(), outer);
+        });
+        assert!(!inside());
+    }
+
+    /// The function that binds blank nodes takes a key, which a query can't know.
+    #[test]
+    fn the_key_for_blank_nodes_is_different_on_every_thread() {
+        let here = binding_token();
+        assert_eq!(here, binding_token());
+        let there = std::thread::spawn(binding_token).join().unwrap();
+        assert_ne!(here, there);
+        assert!(here.len() > 8 && there.len() > 8);
     }
 
     #[test]
@@ -378,7 +424,8 @@ mod tests {
     fn nested_expression_failures_can_be_handled_without_changing_validation_failures() {
         let data = Graph::new();
         let node = NamedNode::new_unchecked("urn:failure").into();
-        let (_, failures) = with_validation(&data, &data, SeverityPolicy::Shacl12, || {
+        let model = ShapesModel::parse(&data);
+        let (_, failures) = with_validation(&data, &model, SeverityPolicy::Shacl12, || {
             record_failure(&node);
             assert_eq!(check_failures(|| 7).unwrap(), 7);
             assert!(check_failures(|| record_failure(&node)).is_err());

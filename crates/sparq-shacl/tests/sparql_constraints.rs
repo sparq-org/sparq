@@ -276,7 +276,7 @@ fn sparql_property_shape_path_pre_binding() {
     assert_eq!(res.path.as_ref().unwrap().to_turtle(), "<http://example.org/germanLabel>");
 }
 
-/// When the SELECT does not project `?value`, `sh:value` defaults to the focus
+/// When the SELECT of a node shape does not project `?value`, `sh:value` is the focus
 /// node (SHACL §5.2.2 / W3C suite node/sparql-003); a bound `?path` becomes
 /// sh:resultPath.
 #[test]

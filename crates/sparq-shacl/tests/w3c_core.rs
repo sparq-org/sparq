@@ -7,7 +7,7 @@
 //! are shared by all runners (`tests/support/`).
 //!
 //! Comparison policy per `sht:Validate` entry: every stated property of the
-//! expected report, except that `sh:sourceConstraint` is not compared.
+//! expected report.
 
 mod support;
 
@@ -49,5 +49,5 @@ fn run_entry(entry: &Entry) -> Result<Outcome, String> {
         data.as_ref().unwrap_or(entry.graph),
         shapes.as_ref().unwrap_or(entry.graph),
     );
-    compare_report(entry, &report, false)
+    compare_report(entry, &report)
 }

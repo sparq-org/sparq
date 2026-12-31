@@ -117,13 +117,13 @@
       "unviable": 61
     },
     "sparq-shacl": {
-      "_note": "[OPUS-4.8] sq-qcnn.29: 994 surviving mutants on a large crate (1629 viable). 36% catch rate reflects that many SHACL evaluation paths are exercised by W3C conformance tests run via subprocess (sparq-conformance), not in-process assertions inside sparq-shacl itself. Ceiling is the honest measured value; the sq-qcnn coverage-raise program targets adding in-process assertions to reduce survivors.",
-      "caught": 562,
-      "caught_pct": 36.32,
-      "ceiling": 996,
-      "measured_surviving": 994,
-      "timeout": 5,
-      "unviable": 68
+      "_note": "Measured with the features shacl-af, sparql-rl, scs, imports and validate-service on the list of cargo-mutants 25.3.1. The faults were planted in one build and switched on one at a time, and those that need a build of their own ran with cargo-mutants itself. 169 of the survivors are in scs.rs, which sparq-shaclc replaces. Most others are shortcuts that only save time, the exact boundaries of caps, and checks that other code repeats.",
+      "caught": 2815,
+      "caught_pct": 91.67,
+      "ceiling": 264,
+      "measured_surviving": 262,
+      "timeout": 67,
+      "unviable": 351
     },
     "sparq-sim": {
       "caught": 71,
