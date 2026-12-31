@@ -197,8 +197,9 @@ mod with {
                     }
                 }
                 (Op::IriString, [iri, text @ Term::Lit(..)]) => {
-                    // no-match: ill-typed (what is no string, or no IRI, names nothing)
+                    // no-match: ill-typed (what is no string names nothing)
                     if let Ok(Term::Lit(text, dt, None)) = canonical(text) {
+                        // no-match: ill-typed (what is no IRI names nothing)
                         let names = dt == XSD_STRING && oxiri::Iri::parse(text.as_str()).is_ok();
                         if names && self.admit(bounded::string_term_bytes(text.len())) {
                             extend(iri, &Term::Iri(text), out);

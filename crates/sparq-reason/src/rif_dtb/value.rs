@@ -162,7 +162,7 @@ impl<'a> Value<'a> {
                 }
                 None => Err(Miss::Undefined),
             },
-            // A blank node of the data stands for something unnamed, maybe for a literal.
+            // A blank node of the data stands for something unnamed, which may be anything.
             Term::Blank(_) | Term::Var(_) => Err(Miss::Undefined),
             Term::Iri(_) | Term::List(_) | Term::Formula(_) | Term::Triple(_) => Ok(None),
         }
@@ -369,8 +369,7 @@ impl<'a> Value<'a> {
         if d.admits_text("").is_some() {
             let xml = matches!(self, Value::Xml(_));
             defined((!xml || d == D::String).then_some(()))?;
-            let text = Value::Text(self.into_text()?);
-            return if d == D::String || d == D::PlainLiteral { Ok(text) } else { text.cast(d) };
+            return Value::Text(self.into_text()?).cast(d);
         }
         match (self, d) {
             (Value::Exact(n), _) if d == D::Decimal || d.is_integer() => number(n),
@@ -443,7 +442,7 @@ fn float_exact(f: f64) -> Step<Dec> {
 /// XPath's cast of a float to a string: plain digits between a millionth and a million.
 fn float_text(size: f64, n: Num) -> String {
     let size = size.abs();
-    if size == 0.0 || !size.is_finite() || !(1e-6..1e6).contains(&size) {
+    if !(1e-6..1e6).contains(&size) {
         return if size == 0.0 || !size.is_finite() { n.lexical() } else { n.canonical_lexical() };
     }
     match n {
@@ -471,8 +470,7 @@ pub(crate) fn same(a: &Term, b: &Term) -> Step<bool> {
             }
             Ok(true)
         }
-        // A blank node may stand for the other term.
-        (Term::Blank(_) | Term::Var(_), _) | (_, Term::Blank(_) | Term::Var(_)) => Err(Miss::Undefined),
+        // Formulas with other names for their variables may be one.
         (Term::Formula(_) | Term::Triple(_), _) | (_, Term::Formula(_) | Term::Triple(_)) => Err(Miss::Undefined),
         _ => match (Value::read(a)?, Value::read(b)?) {
             (Some(x), Some(y)) => Ok(x.same(&y)),
@@ -509,8 +507,14 @@ fn canonical_xml(s: &str) -> Option<bool> {
             // A CDATA section is never canonical; the others may be.
             return if tag.starts_with("![CDATA[") { Some(false) } else { None };
         }
-        let (tag, after) = tag.split_once('>')?;
-        rest = after;
+        // The value of an attribute may have a `>`.
+        let mut quoted = false;
+        let end = tag.find(|c| {
+            quoted ^= c == '"';
+            c == '>' && !quoted
+        })?;
+        rest = &tag[end + 1..];
+        let tag = &tag[..end];
         if let Some(name) = tag.strip_prefix('/') {
             if open.pop() != Some(name) {
                 return Some(false);

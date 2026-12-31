@@ -323,9 +323,8 @@ fn arithmetic(op: Builtin, a: Num, b: Num) -> Step<Value<'static>> {
     }
     let single = !matches!(a, Num::Double(_)) && !matches!(b, Num::Double(_));
     if op == B::NumericIntegerDivide {
-        let (x, y) = (a.f64(), b.f64());
-        defined((x.is_finite() && !y.is_nan() && y != 0.0).then_some(()))?;
-        let quotient = if single { f64::from(a.f32() / b.f32()) } else { x / y };
+        // No integer is infinite or NaN, so the cast refuses the quotients that have no value.
+        let quotient = if single { f64::from(a.f32() / b.f32()) } else { a.f64() / b.f64() };
         return Value::Double(quotient).cast(Datatype::Integer);
     }
     Ok(if single {

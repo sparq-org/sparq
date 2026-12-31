@@ -350,7 +350,7 @@ impl<'a> Translator<'a> {
                 ']' if !first => break None,
                 '-' if !first && self.peek() == Some('[') => {
                     self.next();
-                    let mut inner = Translator { rest: self.rest, out: String::new(), ..*self };
+                    let mut inner = Translator { out: String::new(), ..*self };
                     inner.bracket()?;
                     self.rest = inner.rest;
                     defined(self.eat("]").then_some(()))?;

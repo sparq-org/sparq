@@ -175,6 +175,7 @@ fn identity_and_iris() {
         ("( :a 1 ) pred:literal-not-identical", "false"),
         ("( :a :b ) pred:literal-not-identical", "false"),
         ("( \"x\"^^:unknown 1 ) pred:literal-not-identical", "-"),
+        ("( \"P1Y\"^^:unknown \"P1Y\"^^xs:yearMonthDuration ) pred:literal-not-identical", "-"),
         ("( <http://ex/a> \"http://ex/a\" ) pred:iri-string", "true"),
         ("( <http://ex/a> \"http://ex/b\" ) pred:iri-string", "false"),
         ("( \"http://ex/a\" \"http://ex/a\" ) pred:iri-string", "-"),
@@ -275,6 +276,7 @@ fn regular_expressions() {
         ("( \"darted\" \"^(.*?)d(.*)$\" \"$1c$2\" ) func:replace", "\"carted\""),
         ("( \"abcd\" \"(ab)|(a)\" \"[1=$1][2=$2]\" ) func:replace", "\"[1=ab][2=]cd\""),
         ("( \"abc\" \"(b)\" \"$12\" ) func:replace", "\"ab2c\""),
+        ("( \"abc\" \"(b)\" \"$10\" ) func:replace", "\"ab0c\""),
         ("( \"abc\" \"b\" \"\\\\$\\\\\\\\\" ) func:replace", "\"a$\\\\c\""),
         ("( \"abc\" \"b\" \"$x\" ) func:replace", "-"),
         ("( \"abc\" \"b\" \"\\\\x\" ) func:replace", "-"),
@@ -330,6 +332,8 @@ fn casts() {
         ("( \" a  b \" ) xs:token", "\"a b\""),
         ("( \"en-GB\" ) xs:language", "\"en-GB\""),
         ("( \"en_GB\" ) xs:language", "-"),
+        ("( \"en-x1\" ) xs:language", "\"en-x1\""),
+        ("( \"e1-x\" ) xs:language", "-"),
         ("( \"a:b\" ) xs:Name", "\"a:b\""),
         ("( \"a:b\" ) xs:NCName", "-"),
         ("( \"1a\" ) xs:NMTOKEN", "\"1a\""),
@@ -361,6 +365,215 @@ fn casts() {
         ("( \"http://ex/a\" ) xs:anyURI", "\"http://ex/a\"^^xs:anyURI"),
         ("( 1 2 ) xs:integer", "-"),
     ]);
+}
+
+/// Terms of the RIF-DTB datatypes with another way to write the same value, or without one.
+const SAME: &[(&str, &str)] = &[
+    (r#""1"^^xs:float"#, r#""1.0"^^xs:float"#),
+    (r#""1"^^xs:double"#, r#""0.1E1"^^xs:double"#),
+    (r#""a"@en"#, r#""a"@EN"#),
+    (r#""a"@en"#, r#""a@en"^^rdf:PlainLiteral"#),
+    (r#""a"@en"#, r#""a@EN"^^rdf:PlainLiteral"#),
+    (r#""0a"^^xs:hexBinary"#, r#""0A"^^xs:hexBinary"#),
+    (r#""AQI="^^xs:base64Binary"#, r#""A Q I ="^^xs:base64Binary"#),
+    (r#""2020-01-31T24:00:00"^^xs:dateTime"#, r#""2020-02-01T00:00:00.0"^^xs:dateTime"#),
+    (r#""2020-01-31Z"^^xs:date"#, r#""2020-01-31+00:00"^^xs:date"#),
+    (r#""01:02:03"^^xs:time"#, r#""01:02:03.00"^^xs:time"#),
+    (r#""P1D"^^xs:dayTimeDuration"#, r#""PT24H"^^xs:duration"#),
+    (r#""P1YT24H"^^xs:duration"#, r#""P12M1D"^^xs:duration"#),
+    ("( 1 ( 2 ) )", "( 1.0 ( \"02\"^^xs:byte ) )"),
+];
+
+#[test]
+fn identity_is_equality_of_values() {
+    // Terms of which no two are one value.
+    let different = [
+        "0", "1", "0.5", r#""0"^^xs:float"#, r#""-0"^^xs:float"#, r#""1"^^xs:float"#, r#""NaN"^^xs:float"#,
+        r#""0"^^xs:double"#, r#""-0"^^xs:double"#, r#""1"^^xs:double"#, r#""NaN"^^xs:double"#, "true", "false",
+        r#""a""#, r#""b""#, r#""a"@en"#, r#""b"@en"#, r#""a"@de"#, r#""a"^^xs:anyURI"#, r#""b"^^xs:anyURI"#,
+        r#""0A"^^xs:hexBinary"#, r#""0B"^^xs:hexBinary"#, r#""Cg=="^^xs:base64Binary"#, r#""Cw=="^^xs:base64Binary"#,
+        r#""2020-01-01T00:00:00"^^xs:dateTime"#, r#""2020-01-01T00:00:00Z"^^xs:dateTime"#,
+        r#""2020-01-01T01:00:00+01:00"^^xs:dateTime"#, r#""2020-01-01T00:00:01"^^xs:dateTime"#,
+        r#""2020-01-01"^^xs:date"#, r#""2020-01-01Z"^^xs:date"#, r#""00:00:00"^^xs:time"#, r#""00:00:00Z"^^xs:time"#,
+        r#""P1Y"^^xs:yearMonthDuration"#, r#""PT1S"^^xs:dayTimeDuration"#, r#""PT2S"^^xs:dayTimeDuration"#,
+        r#""P1YT1S"^^xs:duration"#, r#""P1YT2S"^^xs:duration"#, r#""a"^^rdf:XMLLiteral"#, r#""b"^^rdf:XMLLiteral"#,
+    ];
+    let mut calls = Vec::new();
+    for (i, a) in different.iter().enumerate() {
+        for (j, b) in different.iter().enumerate() {
+            calls.push((format!("( {a} {b} ) pred:literal-not-identical"), if i == j { "false" } else { "true" }));
+        }
+    }
+    for (a, b) in &SAME[..SAME.len() - 1] {
+        calls.push((format!("( {a} {b} ) pred:literal-not-identical"), "false"));
+    }
+    let cases: Vec<(&str, &str)> = calls.iter().map(|(c, r)| (c.as_str(), *r)).collect();
+    check(&cases);
+}
+
+/// A result that is written down already is compared as a value.
+#[test]
+fn a_known_result_is_compared_by_value() {
+    let get = |a: &str, b: &str| {
+        let got = conclusions("", &format!("( ( {a} ) 0 ) func:get {b}"), "true");
+        !got.is_empty()
+    };
+    for (a, b) in SAME {
+        assert!(get(a, b) && get(b, a), "{a} {b}");
+    }
+    for (a, b) in [("1", "2"), ("( 1 2 )", "( 1 )"), ("( 1 2 )", "( 1 3 )"), ("( 1 )", "1"), (":a", ":b"), (":a", "1")] {
+        assert!(!get(a, b) && !get(b, a), "{a} {b}");
+    }
+}
+
+#[test]
+fn a_datatype_test_for_each_kind_of_value() {
+    // One value of each primitive datatype and the datatypes that have it.
+    let values = [
+        ("7", "integer decimal nonNegativeInteger positiveInteger long int short byte unsignedLong unsignedInt unsignedShort unsignedByte"),
+        (r#""1"^^xs:float"#, "float"),
+        (r#""1"^^xs:double"#, "double"),
+        ("true", "boolean"),
+        (r#""a:b""#, "string normalizedString token Name NMTOKEN PlainLiteral"),
+        (r#""ab""#, "string normalizedString token language Name NCName NMTOKEN PlainLiteral"),
+        (r#""a b""#, "string normalizedString token PlainLiteral"),
+        (r#"" a""#, "string normalizedString PlainLiteral"),
+        (r#""a\tb""#, "string PlainLiteral"),
+        (r#""""#, "string normalizedString token PlainLiteral"),
+        (r#""a!""#, "string normalizedString token PlainLiteral"),
+        (r#""a"@en"#, "PlainLiteral"),
+        (r#""a"^^xs:anyURI"#, "anyURI"),
+        (r#""0A"^^xs:hexBinary"#, "hexBinary"),
+        (r#""Cg=="^^xs:base64Binary"#, "base64Binary"),
+        (r#""2020-01-01T00:00:00Z"^^xs:dateTime"#, "dateTime dateTimeStamp"),
+        (r#""2020-01-01T00:00:00Z"^^xs:dateTimeStamp"#, "dateTime dateTimeStamp"),
+        (r#""2020-01-01"^^xs:date"#, "date"),
+        (r#""00:00:00"^^xs:time"#, "time"),
+        (r#""P1Y"^^xs:yearMonthDuration"#, "yearMonthDuration"),
+        (r#""P1D"^^xs:dayTimeDuration"#, "dayTimeDuration"),
+        (r#""P1Y1D"^^xs:duration"#, ""),
+        (r#""a"^^rdf:XMLLiteral"#, "XMLLiteral"),
+    ];
+    let mut cases = Vec::new();
+    for (value, of) in values {
+        let of: Vec<&str> = of.split_whitespace().collect();
+        for &d in Datatype::ALL {
+            let name = d.iri();
+            let name = name.rsplit('#').next().unwrap();
+            let is = of.contains(&name);
+            cases.push((format!("( {value} ) pred:is-literal-{name}"), is));
+            cases.push((format!("( {value} ) pred:is-literal-not-{name}"), !is));
+        }
+    }
+    let cases: Vec<_> = cases.iter().map(|(c, is)| (c.as_str(), if *is { "true" } else { "false" })).collect();
+    check(&cases);
+}
+
+/// The casts that depend on both datatypes, with a value of each source.
+#[test]
+fn casts_between_the_primitive_datatypes() {
+    let numbers = [
+        // Value, then its casts to integer, decimal, float, double and boolean.
+        ("0", ["0", "0", "0.0E0", "0.0E0", "false"]),
+        ("2.5", ["2", "2.5", "2.5E0", "2.5E0", "true"]),
+        (r#""2.5"^^xs:float"#, ["2", "2.5", "2.5E0", "2.5E0", "true"]),
+        (r#""-2.5"^^xs:double"#, ["-2", "-2.5", "-2.5E0", "-2.5E0", "true"]),
+        (r#""0"^^xs:float"#, ["0", "0", "0.0E0", "0.0E0", "false"]),
+        (r#""0"^^xs:double"#, ["0", "0", "0.0E0", "0.0E0", "false"]),
+        (r#""NaN"^^xs:float"#, ["-", "-", "NaN", "NaN", "false"]),
+        (r#""NaN"^^xs:double"#, ["-", "-", "NaN", "NaN", "false"]),
+        (r#""-INF"^^xs:float"#, ["-", "-", "-INF", "-INF", "true"]),
+        (r#""INF"^^xs:double"#, ["-", "-", "INF", "INF", "true"]),
+        ("true", ["1", "1", "1.0E0", "1.0E0", "true"]),
+        ("false", ["0", "0", "0.0E0", "0.0E0", "false"]),
+    ];
+    let mut cases = Vec::new();
+    for (value, to) in numbers {
+        for (name, want) in ["integer", "decimal", "float", "double", "boolean"].iter().zip(to) {
+            let want = match *name {
+                "float" | "double" => format!("\"{want}\"^^xs:{name}"),
+                _ => want.to_string(),
+            };
+            cases.push((format!("( {value} ) xs:{name}"), want));
+        }
+    }
+    for (call, want) in [
+        // A double is rounded to the nearest float.
+        (r#"( "0.1"^^xs:double ) xs:float"#, r#""1.0E-1"^^xs:float"#),
+        (r#"( "0.1"^^xs:float ) xs:double"#, r#""1.0000000149011612E-1"^^xs:double"#),
+        (r#"( "1e300"^^xs:double ) xs:float"#, r#""INF"^^xs:float"#),
+        (r#"( "300"^^xs:float ) xs:byte"#, "-"),
+        (r#"( "1.0E6"^^xs:float ) xs:string"#, r#""1.0E6""#),
+        (r#"( "999999"^^xs:float ) xs:string"#, r#""999999""#),
+        (r#"( "INF"^^xs:float ) xs:string"#, r#""INF""#),
+        (r#"( "-0"^^xs:double ) xs:string"#, r#""-0""#),
+        (r#"( "0.000001"^^xs:double ) xs:string"#, r#""0.000001""#),
+        (r#"( "0.0000009"^^xs:double ) xs:string"#, r#""9.0E-7""#),
+        (r#"( "2020-02-29T10:00:00Z"^^xs:dateTime ) xs:dateTimeStamp"#, r#""2020-02-29T10:00:00Z"^^xs:dateTime"#),
+        (r#"( "2020-02-29Z"^^xs:date ) xs:dateTimeStamp"#, r#""2020-02-29T00:00:00Z"^^xs:dateTime"#),
+        (r#"( "2020-02-29T10:00:00Z" ) xs:dateTimeStamp"#, r#""2020-02-29T10:00:00Z"^^xs:dateTime"#),
+        (r#"( "10:00:00"^^xs:time ) xs:date"#, "-"),
+        (r#"( "10:00:00"^^xs:time ) xs:dateTime"#, "-"),
+        (r#"( "2020-02-29"^^xs:date ) xs:date"#, r#""2020-02-29"^^xs:date"#),
+        (r#"( "09:00:09.5"^^xs:time ) xs:string"#, r#""09:00:09.5""#),
+        (r#"( "09:00:10"^^xs:time ) xs:string"#, r#""09:00:10""#),
+        (r#"( "P1D"^^xs:dayTimeDuration ) xs:yearMonthDuration"#, r#""PT0S"^^xs:dayTimeDuration"#),
+        (r#"( "P1Y1D"^^xs:duration ) xs:yearMonthDuration"#, r#""P1Y"^^xs:yearMonthDuration"#),
+        (r#"( "P1Y1D"^^xs:duration ) xs:dayTimeDuration"#, r#""P1D"^^xs:dayTimeDuration"#),
+        (r#"( "a\tb\nc\rd  e" ) xs:normalizedString"#, r#""a b c d  e""#),
+        // Only a string becomes an XML literal, and an XML literal only a string.
+        (r#"( 1 ) rdf:XMLLiteral"#, "-"),
+        (r#"( "a"^^rdf:XMLLiteral ) xs:token"#, "-"),
+        (r#"( "a"^^rdf:XMLLiteral ) rdf:PlainLiteral"#, "-"),
+        (r#"( "a"^^rdf:XMLLiteral ) xs:anyURI"#, "-"),
+        (r#"( "a"^^xs:anyURI ) xs:NCName"#, r#""a""#),
+        (r#"( "a b"^^xs:anyURI ) xs:NCName"#, "-"),
+        (r#"( "A" ) xs:base64Binary"#, "-"),
+        (r#"( "AAAAA" ) xs:base64Binary"#, "-"),
+        (r#"( "A===" ) xs:base64Binary"#, "-"),
+        (r#"( "====" ) xs:base64Binary"#, "-"),
+        (r#"( "AA=" ) xs:base64Binary"#, "-"),
+        (r#"( "AA==" ) xs:base64Binary"#, r#""AA=="^^xs:base64Binary"#),
+        (r#"( "AAAA" ) xs:base64Binary"#, r#""AAAA"^^xs:base64Binary"#),
+        (r#"( "AAAAAA==" ) xs:base64Binary"#, r#""AAAAAA=="^^xs:base64Binary"#),
+        (r#"( "+/+/" ) xs:base64Binary"#, r#""+/+/"^^xs:base64Binary"#),
+        (r#"( "-_-_" ) xs:base64Binary"#, "-"),
+        (r#"( "+_+/" ) xs:base64Binary"#, "-"),
+        // A list of nothing takes nothing away, whatever the item is.
+        (r#"( ( "P999999999999999999999999999999999999999999Y"^^xs:duration ) () ) func:intersect"#, "()"),
+        (r#"( () "P999999999999999999999999999999999999999999Y"^^xs:duration ) pred:list-contains"#, "false"),
+    ] {
+        cases.push((call.to_string(), want.to_string()));
+    }
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(c, r)| (c.as_str(), r.as_str())).collect();
+    check(&cases);
+}
+
+/// XML content that is already in the canonical form, that is not, and that sparq leaves open.
+#[test]
+fn xml_literals_are_canonical() {
+    let cast = |s: &&str| format!("( {} ) rdf:XMLLiteral", quoted(s));
+    let good = [
+        "", "a", "a \" b", "a\tb\nc", "&amp;&lt;&gt;&#xD;", "a&amp;b", "<a></a>", "<a><b>c</b>d</a>",
+        "<a></a><b></b>", "<a b=\"c\"></a>", "<a b=\"&amp;&lt;&quot;&#x9;&#xA;&#xD;\"></a>", "<a b=\"c > d\"></a>",
+    ];
+    let bad = [
+        "a > b", "a &gt b", "&", "&#x9;", "&quot;", "a\rb", "\u{1}", "\u{FFFE}", "\u{FFFF}", "<a>", "</a>", "<a></b>", "<a><b></a></b>",
+        "<a/>", "<1></1>", "< a></ a>", "<a b=\"\t\"></a>", "<a b=\"\n\"></a>", "<a b=\"<\"></a>", "<a b=\"&gt;\"></a>",
+        "<a 1=\"c\"></a>", "<![CDATA[a]]>", "a > b & c", "<a>&nbsp;</a>",
+    ];
+    // Namespaces, several attributes, comments and instructions.
+    let open = [
+        "<a:b></a:b>", "<a xmlns=\"c\"></a>", "<a x:b=\"c\"></a>", "<a b=\"c\" d=\"e\"></a>", "<!-- a -->", "<?a b?>",
+        "<a b='c'></a>", "<a b=\"c></a>",
+    ];
+    let calls: Vec<String> = good.iter().chain(&bad).chain(&open).map(cast).collect();
+    let got = results(&calls.iter().map(String::as_str).collect::<Vec<_>>());
+    for (i, text) in good.iter().chain(&bad).chain(&open).enumerate() {
+        let want = (i < good.len())
+            .then(|| Term::Lit(text.to_string(), Datatype::XmlLiteral.iri(), None));
+        assert_eq!(got[i], want, "{text:?}");
+    }
 }
 
 #[test]
@@ -434,6 +647,9 @@ fn dates_and_times() {
         ("( \"-P5DT12H30M\"^^xs:dayTimeDuration ) func:minutes-from-duration", "-30"),
         ("( \"-PT256S\"^^xs:dayTimeDuration ) func:seconds-from-duration", "-16"),
         ("( \"P3DT10H12.5S\"^^xs:dayTimeDuration ) func:seconds-from-duration", "12.5"),
+        ("( \"PT59.5S\"^^xs:dayTimeDuration ) func:minutes-from-duration", "0"),
+        ("( \"-PT59.5S\"^^xs:dayTimeDuration ) func:minutes-from-duration", "0"),
+        ("( \"-PT59.5S\"^^xs:dayTimeDuration ) func:seconds-from-duration", "-59.5"),
         (
             "( \"2000-10-30T06:12:00-05:00\"^^xs:dateTime \"1999-11-28T09:00:00Z\"^^xs:dateTime ) func:subtract-dateTimes",
             "\"P337DT2H12M\"^^xs:dayTimeDuration",
@@ -646,6 +862,9 @@ fn lists() {
         ("( ( 3 1 3 ( 1 ) ( 1.0 ) ) ) func:distinct-values", "( 3 1 ( 1 ) )"),
         ("( ( 0 1 2 3 ) ( 3 1 1 ) ) func:intersect", "( 1 3 )"),
         ("( ( 1 2 ) ( 3 ) ) func:intersect", "()"),
+        ("( ( { :a :b :c } ) { :a :b :c } ) pred:list-contains", "true"),
+        ("( ( { :a :b :c } ) { :a :b :d } ) pred:list-contains", "-"),
+        ("( ( { :a :b :c } ) 1 ) pred:list-contains", "-"),
         // Whether both of the first list stay is not agreed on.
         ("( ( 0 1 1 2 3 ) ( 3 1 ) ) func:intersect", "-"),
         ("( ( 0 0 1 ) ( 1 ) ) func:except", "-"),
@@ -728,7 +947,8 @@ fn conclusions(data: &str, premise: &str, result: &str) -> BTreeSet<String> {
 /// Atoms written before those that bind their arguments.
 #[test]
 fn calls_wait_for_their_arguments() {
-    let data = ":s :has ( 1 2 ) ; :name \"http://ex/iri\" ; :other :iri .";
+    let data = ":s :has ( 1 2 ) ; :name \"http://ex/iri\" ; :other :iri ; :head :l .\n\
+        :l rdf:first 1 ; rdf:rest [ rdf:first 2 ; rdf:rest () ] .";
     for (premise, result, want) in [
         ("( ?l ?x ) pred:list-contains true . :s :has ?l .", "?x", &["1", "2"][..]),
         ("( ?x ?t ) pred:iri-string true . :s :name ?t .", "?x", &[":iri"]),
@@ -738,6 +958,9 @@ fn calls_wait_for_their_arguments() {
         // The item has to be found first, for nothing else binds it.
         ("( ?x 1 ) func:numeric-add 2 . ( ?l ?x ) pred:list-contains true . :s :has ?l .", "?x", &["1"]),
         ("?a func:concat \"ab\" . ( ( \"a\" \"b\" ) ?x ) pred:list-contains true . ( ?x ) func:make-list ?a .", "true", &[]),
+        ("( ?x ) pred:is-list ?b . ( ?x ?t ) pred:iri-string true . :s :name ?t .", "?b", &["false"]),
+        // A call that builds a list keeps the name of a stored one.
+        (":s :head ?l . ( ?l ) func:make-list ?x . ( ?l ) func:count 2 .", "?x", &["( :l )"]),
         ("( ?x ?y ) pred:iri-string true .", "true", &[]),
         ("( ?l 1 ) pred:list-contains true .", "true", &[]),
         ("?a func:numeric-add 2 .", "true", &[]),
@@ -898,7 +1121,9 @@ fn patterns_for_one_character() {
 /// The written forms of dates, times and durations, with the form results have.
 #[test]
 fn forms_of_dates_times_and_durations() {
-    let cases: &[(&str, &[(&str, &str)], &[&str])] = &[
+    // A datatype, valid forms with that of a result, and invalid forms.
+    type Forms<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
+    let cases: &[Forms] = &[
         (
             "time",
             &[
@@ -1021,6 +1246,9 @@ fn errors_and_open_calls_are_told_apart() {
         "( \"a\" \"(a\" ) pred:matches",
         "( \"a\" \"\\\\q\" ) pred:matches",
         "( \"a\" \"a\" \"q\" ) pred:matches",
+        "( \"a\" \"[]\" ) pred:matches",
+        "( \"aa\" \"a{+2}\" ) pred:matches",
+        "( \".\" ) xs:decimal",
         "( \"a\" \"a*\" \"b\" ) func:replace",
         "( 1 0 ) func:numeric-divide",
         "( 1 0 ) func:numeric-mod",
