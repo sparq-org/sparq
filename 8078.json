@@ -1,7 +1,7 @@
 {
  "pr": 8078,
  "sha": "d8207af0335d268aeb4e91d2a6c22bfc1908063c",
- "title": "test(geo): compare the benchmark's geometry answers as shapes (#8078)",
+ "title": "test(geo): compare the benchmark's geometry answers as shapes",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGC1w4MnhD8pu33AoSaq7Mke",
  "joined": "2026-12-30T22:53:33.983665+00:00",
@@ -9,7 +9,6 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
