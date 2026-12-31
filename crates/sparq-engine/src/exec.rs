@@ -617,6 +617,10 @@ use self::stream_pipeline::{JoinSink, Sink};
 
 mod dispatch;
 pub(crate) use self::dispatch::*;
+#[cfg(feature = "service")]
+mod service_join;
+#[cfg(feature = "service")]
+use self::service_join::*;
 // Test-only observations pin retained preparation work, not timing.
 #[cfg(test)]
 mod indexed_topk_preparation_tests;
