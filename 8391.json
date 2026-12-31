@@ -1,0 +1,14 @@
+{
+ "pr": 8391,
+ "sha": "f71214c017a89dd1c12704400916fe927a274b94",
+ "title": "fix(shaclc): indent nested shapes, escape control characters in long strings",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGB137HxFwUprtqttjJHRQ6W",
+ "joined": "2026-12-31T05:02:47.972904+00:00",
+ "hold_from": "2026-12-31T05:02:47.972904+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
