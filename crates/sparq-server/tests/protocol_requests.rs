@@ -258,6 +258,7 @@ async fn relative_iris_in_a_graph_resolve_against_its_name() {
     for (content_type, body) in [
         ("text/turtle", "<> <http://ex/q> <other> ."),
         ("application/trig", "{ <> <http://ex/q> <other> }"),
+        #[cfg(feature = "jsonld")]
         (
             "application/ld+json",
             r#"{"@id":"","http://ex/q":{"@id":"other"}}"#,
@@ -284,15 +285,19 @@ async fn relative_iris_in_a_graph_resolve_against_its_name() {
     let before = server.csv(OBJECTS).await;
     for (content_type, body) in [
         ("text/turtle", "<> <http://ex/q> 1 ."),
+        #[cfg(feature = "jsonld")]
         ("application/ld+json", r#"{"@id":"other","http://ex/q":1}"#),
+        #[cfg(feature = "jsonld")]
         (
             "application/ld+json",
             r#"{"@id":"http://ex/s","http://ex/q":{"@id":""}}"#,
         ),
+        #[cfg(feature = "jsonld")]
         (
             "application/ld+json",
             r#"{"http://ex/q":{"@value":"1","@type":"../type"}}"#,
         ),
+        #[cfg(feature = "jsonld")]
         ("application/ld+json", r#"{"@id":"//ex/s","http://ex/q":1}"#),
     ] {
         let put = server.request(Method::PUT, "/sparql/graph?default");
@@ -300,14 +305,17 @@ async fn relative_iris_in_a_graph_resolve_against_its_name() {
         assert_eq!(refused(put).await.0, StatusCode::BAD_REQUEST, "{body}");
     }
     assert_eq!(server.csv(OBJECTS).await, before);
-    let absolute = server.request(Method::PUT, "/sparql/graph?default");
-    let absolute = absolute.header("content-type", "application/ld+json");
-    text(absolute.body(r#"{"@id":"http://ex/s","http://ex/q":{"@id":"_:b","http://ex/q":"x"}}"#))
-        .await;
-    assert_eq!(
-        server.csv("SELECT (COUNT(*) AS ?n) { ?s ?p ?o }").await,
-        "n 2"
-    );
+    #[cfg(feature = "jsonld")]
+    {
+        let absolute = server.request(Method::PUT, "/sparql/graph?default");
+        let absolute = absolute.header("content-type", "application/ld+json");
+        text(absolute.body(r#"{"@id":"http://ex/s","http://ex/q":{"@id":"_:b","http://ex/q":"x"}}"#))
+            .await;
+        assert_eq!(
+            server.csv("SELECT (COUNT(*) AS ?n) { ?s ?p ?o }").await,
+            "n 2"
+        );
+    }
 }
 
 #[tokio::test]
