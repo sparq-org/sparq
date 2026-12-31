@@ -1,15 +1,14 @@
 {
  "pr": 8284,
- "sha": "a3bb602982626e2e15af9376f39be3922d8b3ca8",
+ "sha": "08f6a4a3ebfffcd6d3f6b29452af406a3f4be0c1",
  "title": "fix(acbench): generate the corpus that the parameters promise",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG3rdtuAK47n6BjZdeiKgfBc",
  "joined": "2026-12-31T03:03:08.961351+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2026-12-31T18:35:27.319164+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": "Identical docs-quality failure at test_rust_dependency_graphs.py:266 on unmodified main 495ab45c7 and PR 08f6a4a3, unrelated to corpus fixtures."
 }
