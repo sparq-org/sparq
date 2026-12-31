@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7975, which is before it: both change crates/sparq-zk-exact-wasm/",
+ "note": "waits for #7983, which is before it: both change crates/sparq-zk-exact/",
  "side_check_ok": "",
  "state": "waiting"
 }
