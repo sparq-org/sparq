@@ -1,0 +1,14 @@
+{
+ "pr": 8301,
+ "sha": "c11b6496166e4154610f2f238ed8ade5fb7cc18d",
+ "title": "feat(zk): let a delegate show claims for a hidden holder",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGHcYeSCgkLUr9C293LwnSnD",
+ "joined": "2026-12-31T03:28:58.636988+00:00",
+ "hold_from": "2026-12-31T03:28:58.636988+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
