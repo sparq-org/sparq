@@ -1,15 +1,14 @@
 {
  "pr": 8140,
- "sha": "662279d9c5bf8300bc559ed3dc9d6545dea8e7f4",
+ "sha": "ec7e29701c24ee74a3936790d06de3ae20908ee0",
  "title": "feat(reason): add the functions and predicates of RIF-DTB",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG71WpuZrJZ52kpFLFf7DRoX",
  "joined": "2026-12-31T00:14:11.840544+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T02:59:23.191551+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "head moved, get the new head reviewed and add it again",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
