@@ -138,8 +138,9 @@ let _ = (score, top10, by_sig, dice, overlap);
   no extra dependency is added.
 - `lexical_fallback` (default `true`, available with the default-off `lexical` Cargo
   feature) — when structural and profile-fallback candidate generation yield fewer than `k`
-  results, fill remaining slots with IRI local-name trigram-Jaccard similarity (a sorted
-  dictionary index over `TermParts::Iri { suffix }` built at `Sim::with_config` time).
+  results, fill remaining slots with IRI local-name trigram-Jaccard similarity. The first query
+  that gets there reads every IRI of the dictionary to build an index of trigrams; later ones
+  read only the names that share a trigram with theirs.
   Lexical candidates rank below every structurally-scored result. IRIs that the graph uses
   only as predicates are never returned.
 

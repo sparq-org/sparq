@@ -53,8 +53,8 @@ weighted_jaccard(&sig_a, &sig_b);        // for callers that cache signatures
   role-profile matches ranked below exact neighbor matches.
 - **T-box-aware signatures** (`tbox` + `SimConfig::tbox_aware`) — `rdfs:subClassOf` /
   `rdfs:subPropertyOf` closure; inferred elements at `0.5×` IDF weight; no new deps.
-- **Lexical fallback tier** (`lexical` + `SimConfig::lexical_fallback`) — sorted IRI
-  local-name trigram-Jaccard tertiary fallback; ranks below structural; no new deps.
+- **Lexical fallback tier** (`lexical` + `SimConfig::lexical_fallback`) — trigram-Jaccard
+  similarity of IRI local names, from an index of trigrams; ranks below structural; no new deps.
 - **Hybrid search with text vectors** — structural similarity knows how entities are
   *connected*, not what their labels *mean*. The opt-in [`sparq-vectors`](../sparq-vectors)
   crate covers the text side and ships dependency-free fusion helpers (no cross-dependency):

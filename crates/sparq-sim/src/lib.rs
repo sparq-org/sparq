@@ -11,7 +11,12 @@ use sparq_core::dict::{self, Id, NO_ID};
 use sparq_core::store::Pattern;
 use sparq_core::Graph;
 use std::ops::ControlFlow;
+#[cfg(feature = "lexical")]
+use std::sync::OnceLock;
 use std::sync::{PoisonError, RwLock};
+
+#[cfg(feature = "lexical")]
+mod lexical;
 
 /// What a signature element records about each adjacent triple.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -47,14 +52,6 @@ struct TboxExpander {
     /// SOUND candidate generation: entities entail an inferred `(dir, P, N)` element
     /// via triples under any subproperty of P.
     subprop_down: FxHashMap<Id, Vec<Id>>,
-}
-
-/// Sorted IRI local-name index for the lexical fallback tier (`lexical` feature).
-/// Holds `(local_name, id)` pairs sorted ascending by local name, covering the IRIs of the
-/// dictionary. Built once in [`Sim::with_config`]. sq-181
-#[cfg(feature = "lexical")]
-struct LexicalIndex {
-    sorted: Vec<(Box<str>, Id)>,
 }
 
 /// Configuration for a [`Sim`] instance.
@@ -196,7 +193,10 @@ pub struct Sim<'g> {
     #[cfg(feature = "tbox")]
     tbox: Option<TboxExpander>,
     #[cfg(feature = "lexical")]
-    lexical_idx: Option<LexicalIndex>,
+    lexical_fallback: bool,
+    /// Built when the first query reaches the lexical tier.
+    #[cfg(feature = "lexical")]
+    lexical_idx: OnceLock<lexical::LexicalIndex>,
     #[cfg(feature = "multi-hop")]
     depth: usize,
     /// |G| as f64, the IDF numerator.
@@ -232,7 +232,9 @@ impl<'g> Sim<'g> {
             #[cfg(feature = "tbox")]
             tbox: if cfg.tbox_aware { Some(build_tbox_expander(graph)) } else { None },
             #[cfg(feature = "lexical")]
-            lexical_idx: if cfg.lexical_fallback { Some(build_lexical_index(graph)) } else { None },
+            lexical_fallback: cfg.lexical_fallback,
+            #[cfg(feature = "lexical")]
+            lexical_idx: OnceLock::new(),
             #[cfg(feature = "multi-hop")]
             depth: cfg.depth.max(1),
             n_triples: graph.len().max(1) as f64,
@@ -494,13 +496,11 @@ impl<'g> Sim<'g> {
             self.fill_profile_fallback(sig, k, exclude, &mut scored);
         }
         // 4. Lexical fallback (opt-in `lexical` feature): after structural and profile
-        // fallbacks, fill remaining slots from the sorted IRI local-name index using
-        // trigram-Jaccard similarity. Only fires for `most_similar` (exclude.is_some()).
-        // `lexical_idx.is_some()` is equivalent to `cfg.lexical_fallback` at build time.
-        // sq-181
+        // fallbacks, fill remaining slots with IRIs whose local name shares trigrams.
+        // Only fires for `most_similar`, which knows the entity itself. sq-181
         #[cfg(feature = "lexical")]
-        if self.lexical_idx.is_some() && exclude.is_some() && scored.len() < k {
-            self.fill_lexical_fallback(k, exclude, &mut scored);
+        if let (true, Some(query)) = (self.lexical_fallback, exclude) {
+            self.fill_lexical_fallback(k, query, &mut scored);
         }
         scored.into_iter().map(|(c, s)| (self.graph.dict().term(c), s)).collect()
     }
@@ -853,41 +853,35 @@ impl<'g> Sim<'g> {
 
     /// Lexical fallback tier (`lexical` feature): fill remaining `k - scored.len()` slots
     /// with IRI entities whose local name has high trigram-Jaccard similarity to the query
-    /// entity's local name. Scans the FULL index — trigram overlap does not imply a shared
-    /// prefix (`xalice` shares `ali`/`lic`/`ice` with `alice`), so a prefix-bounded scan
-    /// would silently narrow the documented metric; the O(index) cost only arises when the
-    /// structural and profile tiers have already starved. Only fires when
-    /// `exclude = Some(query_id)`. sq-181
+    /// entity's local name, however far apart the names sort. sq-181
     #[cfg(feature = "lexical")]
-    fn fill_lexical_fallback(
-        &self,
-        k: usize,
-        exclude: Option<Id>,
-        scored: &mut Vec<(Id, f64)>,
-    ) {
-        let Some(lexical) = &self.lexical_idx else { return };
-        let Some(query_id) = exclude else { return };
-
-        let query_key: Option<String> = {
-            let parts = self.graph.dict().term_parts(query_id);
-            lexical_key_of(&parts)
-        };
-        let Some(query_key) = query_key else { return };
-
+    fn fill_lexical_fallback(&self, k: usize, query: Id, scored: &mut Vec<(Id, f64)>) {
+        if scored.len() >= k {
+            return;
+        }
+        let parts = self.graph.dict().term_parts(query);
+        let Some(name) = lexical::name_of(&parts) else { return };
+        let index = self.lexical_idx.get_or_init(|| lexical::LexicalIndex::new(self.graph));
         let have: FxHashSet<Id> = scored.iter().map(|&(c, _)| c).collect();
-        let remaining = k - scored.len();
-
-        let mut fb: Vec<(Id, f64)> = lexical
-            .sorted
-            .iter()
-            .filter(|(_, id)| *id != query_id && !have.contains(id))
-            .map(|(key, id)| (*id, trigram_jaccard(&query_key, key)))
-            .filter(|&(_, s)| s > 0.0)
-            .collect();
-        fb.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        // The dictionary also holds IRIs that are no entities of the graph: predicates,
-        // datatypes, and terms whose last triple was deleted.
-        scored.extend(fb.into_iter().filter(|&(id, _)| self.is_used_as_node(id)).take(remaining));
+        let mut found = index.similar_to(self.graph, name);
+        found.retain(|(id, _)| *id != query && !have.contains(id));
+        let best_first =
+            |a: &(Id, f64), b: &(Id, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        let mut batch = k - scored.len();
+        while scored.len() < k && !found.is_empty() {
+            let rest = found.len().saturating_sub(batch);
+            if rest > 0 {
+                found.select_nth_unstable_by(rest, |a, b| best_first(b, a));
+            }
+            let mut best = found.split_off(rest);
+            best.sort_unstable_by(best_first);
+            // The dictionary also holds IRIs that are no entities of the graph: predicates,
+            // datatypes, and terms whose last triple was deleted.
+            best.retain(|&(id, _)| self.is_used_as_node(id));
+            best.truncate(k - scored.len());
+            scored.append(&mut best);
+            batch = batch.saturating_mul(2);
+        }
     }
 
     /// Whether `id` is the subject or object of a triple.
@@ -1041,68 +1035,6 @@ fn tbox_transitive_closure(
         }
     }
     closure
-}
-
-// ---- Lexical-tier helpers (`lexical` feature) -------------------------------------
-
-/// Build the sorted `(local_name, id)` lexical index for all IRIs in the dictionary of
-/// `graph`. sq-181
-#[cfg(feature = "lexical")]
-fn build_lexical_index(graph: &Graph) -> LexicalIndex {
-    let mut entries: Vec<(Box<str>, Id)> = graph
-        .dict()
-        .iter()
-        .filter_map(|(id, parts)| {
-            if !matches!(parts, dict::TermParts::Iri { .. }) {
-                return None;
-            }
-            let key = lexical_key_of(&parts)?;
-            Some((key.into_boxed_str(), id))
-        })
-        .collect();
-    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    LexicalIndex { sorted: entries }
-}
-
-/// Extract the lexical sort key for a term: the IRI local name (suffix) for IRI
-/// terms, or the literal value string for literals. `None` for blank nodes, triple
-/// terms, or empty keys. sq-181
-#[cfg(feature = "lexical")]
-fn lexical_key_of(parts: &dict::TermParts<'_>) -> Option<String> {
-    match parts {
-        dict::TermParts::Iri { suffix, .. } if !suffix.is_empty() => Some((*suffix).to_owned()),
-        dict::TermParts::Iri { prefix, .. } if !prefix.is_empty() => Some((*prefix).to_owned()),
-        dict::TermParts::Lit { value, .. } if !value.is_empty() => Some((*value).to_owned()),
-        _ => None,
-    }
-}
-
-/// Character-trigram Jaccard similarity of two strings: `|tri(a) ∩ tri(b)| / |tri(a) ∪ tri(b)|`,
-/// with trigrams built over `char`s — a multi-byte character occupies ONE trigram
-/// position, never split across its UTF-8 bytes. Falls back to a longest-common-prefix
-/// ratio over characters for strings shorter than 3 characters. Returns `1.0` for two
-/// identical empty strings. sq-181 · char-trigram fix
-#[cfg(feature = "lexical")]
-fn trigram_jaccard(a: &str, b: &str) -> f64 {
-    if a.is_empty() && b.is_empty() {
-        return 1.0;
-    }
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    let ca: Vec<char> = a.chars().collect();
-    let cb: Vec<char> = b.chars().collect();
-    if ca.len().min(cb.len()) < 3 {
-        let lcp = ca.iter().zip(cb.iter()).take_while(|(x, y)| x == y).count();
-        return lcp as f64 / ca.len().max(cb.len()) as f64;
-    }
-    let ta: rustc_hash::FxHashSet<[char; 3]> =
-        ca.windows(3).map(|w| [w[0], w[1], w[2]]).collect();
-    let tb: rustc_hash::FxHashSet<[char; 3]> =
-        cb.windows(3).map(|w| [w[0], w[1], w[2]]).collect();
-    let inter = ta.iter().filter(|t| tb.contains(*t)).count();
-    let union = ta.len() + tb.len() - inter;
-    if union == 0 { 1.0 } else { inter as f64 / union as f64 }
 }
 
 /// Sorts weighted elements and keeps the largest weight of each.
@@ -2304,39 +2236,6 @@ mod tests {
 
     // ---- lexical feature tests ----------------------------------------------------
 
-    /// `trigram_jaccard` sanity: identical strings → 1, disjoint → 0, partial → (0,1).
-    /// sq-181
-    #[cfg(feature = "lexical")]
-    #[test]
-    fn trigram_jaccard_basic() {
-        assert_close(trigram_jaccard("alice", "alice"), 1.0);
-        assert_eq!(trigram_jaccard("abc", "xyz"), 0.0);
-        let partial = trigram_jaccard("alice_smith", "alice_jones");
-        assert!(partial > 0.0 && partial < 1.0, "partial overlap: {partial}");
-        assert!(partial > trigram_jaccard("alice_smith", "bob_jones"),
-                "alice_smith closer to alice_jones than to bob_jones");
-        // Short-string fallback
-        assert_close(trigram_jaccard("ab", "ab"), 1.0);
-        assert_eq!(trigram_jaccard("ab", "cd"), 0.0);
-    }
-
-    /// `trigram_jaccard` operates on CHARACTER trigrams, not UTF-8 bytes: a
-    /// multi-byte character is one trigram position, and the short-string gate
-    /// counts characters. Every expected value here differs from what byte-window
-    /// trigrams would produce.
-    #[cfg(feature = "lexical")]
-    #[test]
-    fn trigram_jaccard_uses_character_trigrams() {
-        // Char trigrams: {hél, éll, llo} vs {hal, all, llo} → 1/5. Byte windows
-        // would split the two-byte `é` into 4-vs-3 trigrams sharing one → 1/6.
-        assert_close(trigram_jaccard("héllo", "hallo"), 0.2);
-        // Two CHARACTERS (six bytes) take the short-string LCP path: 1 shared
-        // leading char / 2 → 0.5. Byte windows would score 1/7 via trigrams.
-        assert_close(trigram_jaccard("日本", "日中"), 0.5);
-        // Identical two-char non-ASCII strings → 1.0 via the char LCP path.
-        assert_close(trigram_jaccard("日本", "日本"), 1.0);
-    }
-
     /// Lexical fallback finds entities with similar IRI local names even when
     /// structural (and profile) candidate generation yields nothing. sq-181
     #[cfg(feature = "lexical")]
@@ -2435,6 +2334,29 @@ mod tests {
             !names.contains(&"<http://ex.org/zzz_unrelated>".to_string()),
             "zero-Jaccard key must not appear; got: {names:?}"
         );
+    }
+
+    /// The best names come first for every `k`, also when predicates, which are no entities,
+    /// have more similar names.
+    #[cfg(feature = "lexical")]
+    #[test]
+    fn lexical_fallback_returns_the_best_names_for_every_k() {
+        let mut triples = ":alice :uniq :x .\n".to_owned();
+        for i in 0..40 {
+            // The longer the rest of the name, the more trigrams that `alice` doesn't have.
+            let rest: String = ('一'..).take(40 - i).collect();
+            triples += &format!(":alice{rest} :alice{i} \"{i}\" .\n");
+        }
+        let g = graph(&triples);
+        let cfg = SimConfig { profile_fallback: false, ..SimConfig::default() };
+        let sim = Sim::with_config(&g, cfg);
+        let all = sim.most_similar(&iri("alice"), 1000);
+        assert_eq!(all.len(), 40);
+        assert!(all.windows(2).all(|pair| pair[0].1 > pair[1].1), "{all:?}");
+        assert_eq!(all[0].0, iri("alice一"));
+        for k in 0..41 {
+            assert_eq!(sim.most_similar(&iri("alice"), k), all[..k.min(40)], "k = {k}");
+        }
     }
 
     /// The lexical tier must not panic on non-ASCII local names. In `abécédaire`,

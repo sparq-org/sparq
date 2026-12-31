@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `sparq-sim` with the `lexical` feature finds similar names through an index of trigrams, built
+  by the first query that needs it. It read every IRI of the graph for each such query before.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
