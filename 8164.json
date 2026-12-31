@@ -1,0 +1,14 @@
+{
+ "pr": 8164,
+ "sha": "db4f9e99f3346f581d414d527d3b4d9d24b94389",
+ "title": "perf(engine): join rows in place and read the clock less often",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
+ "joined": "2026-12-31T01:28:55.916427+00:00",
+ "hold_from": "2026-12-31T01:28:55.916427+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
