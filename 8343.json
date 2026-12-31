@@ -1,15 +1,14 @@
 {
  "pr": 8343,
- "sha": "9f6f5d5fe97c0cdc4bae5761a5daf40e7496ed75",
+ "sha": "63fa2e0f4b9b2b7e7fe8a5d83af8f3424d94713f",
  "title": "feat(engine): compare values of two datatypes by the rule of SPARQL 1.2",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGYKgvZMFGGRm4EsQyYrRpTu",
  "joined": "2026-12-31T04:13:36.615642+00:00",
- "hold_from": "2026-12-31T04:13:36.615642+00:00",
+ "hold_from": "2026-12-31T05:56:39.110447+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
