@@ -1,0 +1,14 @@
+{
+ "pr": 8174,
+ "sha": "3d11e3bee50f79fd3a82af8f58598d684edf88fd",
+ "title": "feat(zk): make the inputs for a proof of inference from the reasoner's proof",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGHcYeSCgkLUr9C293LwnSnD",
+ "joined": "2026-12-31T01:12:18.119620+00:00",
+ "hold_from": "2026-12-31T01:12:18.119620+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
