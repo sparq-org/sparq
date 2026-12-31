@@ -9,7 +9,7 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
+ "note": "head moved, get the new head reviewed and add it again",
  "side_check_ok": "",
  "requested": [
   53051926384,
