@@ -1766,46 +1766,49 @@ impl Graph {
             }
             return;
         }
-        // Collect the matching `named` indices UNDER the lock, then drop the guard BEFORE
-        // invoking the caller-provided `f`. Holding the mutex across `f` would needlessly
-        // serialize concurrent readers and could deadlock if `f` (directly or indirectly)
-        // re-entered a path that locks the same mutex. The snapshot of matches is taken
-        // while the lock is held, so correctness is preserved.
-        let matches: Vec<u32> = {
-            let mut guard = self.graph_prefix_index.lock().unwrap_or_else(|e| e.into_inner());
-            let order: &Vec<u32> = match guard.as_ref() {
-                Some((len, idx)) if *len == n => idx,
-                _ => {
-                    // (Re)build: a permutation of `named` indices sorted by `STR(name)` bytes.
-                    let mut idx: Vec<u32> = (0..n as u32).collect();
-                    idx.sort_by(|&a, &b| {
-                        Self::graph_name_str(&self.named[a as usize].0)
-                            .cmp(Self::graph_name_str(&self.named[b as usize].0))
-                    });
-                    *guard = Some((n, idx));
-                    &guard.as_ref().unwrap().1
-                }
-            };
-            // Range scan: STRSTARTS(s, prefix) holds for a CONTIGUOUS block of the sorted order
-            // (all strings >= prefix and < the prefix's successor). `partition_point` gives the
-            // lower bound; we then walk while the name still starts with `prefix`.
-            let key = |i: u32| Self::graph_name_str(&self.named[i as usize].0);
-            let lo = order.partition_point(|&i| key(i) < prefix);
-            let mut matches = Vec::new();
-            for &i in &order[lo..] {
-                let s = key(i);
-                if !s.starts_with(prefix) {
-                    break; // sorted: once a name no longer starts with prefix, none after it does
-                }
-                matches.push(i);
-            }
-            matches
-            // `guard` dropped here, before `f` is invoked below.
-        };
-        for i in matches {
+        for i in self.graphs_with_prefix(prefix) {
             let (name, sub) = &self.named[i as usize];
             f(name, sub);
         }
+    }
+
+    /// The `named` indices behind [`for_named_graphs_with_prefix`](Self::for_named_graphs_with_prefix).
+    /// Not generic, so that the sort that builds the index is compiled once, not per caller.
+    fn graphs_with_prefix(&self, prefix: &str) -> Vec<u32> {
+        let n = self.named.len();
+        // Collect the matches UNDER the lock and drop the guard on return, BEFORE the caller
+        // invokes its `f`. Holding the mutex across `f` would needlessly
+        // serialize concurrent readers and could deadlock if `f` (directly or indirectly)
+        // re-entered a path that locks the same mutex. The snapshot of matches is taken
+        // while the lock is held, so correctness is preserved.
+        let mut guard = self.graph_prefix_index.lock().unwrap_or_else(|e| e.into_inner());
+        let order: &Vec<u32> = match guard.as_ref() {
+            Some((len, idx)) if *len == n => idx,
+            _ => {
+                // (Re)build: a permutation of `named` indices sorted by `STR(name)` bytes.
+                let mut idx: Vec<u32> = (0..n as u32).collect();
+                idx.sort_by(|&a, &b| {
+                    Self::graph_name_str(&self.named[a as usize].0)
+                        .cmp(Self::graph_name_str(&self.named[b as usize].0))
+                });
+                *guard = Some((n, idx));
+                &guard.as_ref().unwrap().1
+            }
+        };
+        // Range scan: STRSTARTS(s, prefix) holds for a CONTIGUOUS block of the sorted order
+        // (all strings >= prefix and < the prefix's successor). `partition_point` gives the
+        // lower bound; we then walk while the name still starts with `prefix`.
+        let key = |i: u32| Self::graph_name_str(&self.named[i as usize].0);
+        let lo = order.partition_point(|&i| key(i) < prefix);
+        let mut matches = Vec::new();
+        for &i in &order[lo..] {
+            let s = key(i);
+            if !s.starts_with(prefix) {
+                break; // sorted: once a name no longer starts with prefix, none after it does
+            }
+            matches.push(i);
+        }
+        matches
     }
 
     /// (sq-quuu) Returns the named graph whose name term is exactly `name`, or
