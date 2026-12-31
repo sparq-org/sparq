@@ -27,3 +27,40 @@ fn explain_n3_blank_node() {
         "{proof}"
     );
 }
+
+/// The three terms of each line of N-Triples, for data without spaces inside a term.
+fn terms(ntriples: &str) -> Vec<[&str; 3]> {
+    ntriples
+        .lines()
+        .map(|line| {
+            let mut terms = line.trim_end_matches(" .").splitn(3, ' ');
+            [(); 3].map(|()| terms.next().unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn explains_every_triple_with_an_unnamed_blank_node() {
+    // `_:anon1` is taken, and `_:named` stays as it is written.
+    let data = r#"
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        <urn:Dog> rdfs:subClassOf <urn:Animal> .
+        <urn:Animal> rdfs:subClassOf [ rdfs:label "living" ] , _:named .
+        _:anon1 a <urn:Dog> .
+        <urn:rex> a <urn:Dog> ; <urn:toys> ( [ a <urn:Dog> ] [] ) .
+        <urn:toys> rdfs:subPropertyOf <urn:things> ."#;
+    for profile in ["rdfs", "owl-rl"] {
+        let added = Reasoner::entailed(data, "turtle", profile).unwrap();
+        assert_eq!(added, Reasoner::entailed(data, "turtle", profile).unwrap());
+        assert!(added.contains("_:anon2") && added.contains("_:named"), "{added}");
+        let blank: Vec<_> = terms(&added)
+            .into_iter()
+            .filter(|triple| triple.iter().any(|term| term.starts_with("_:")))
+            .collect();
+        assert!(blank.len() >= 8, "{added}");
+        for [s, p, o] in blank {
+            let proof = Reasoner::why(data, "turtle", profile, s, p, o).unwrap();
+            assert_ne!(proof, "null", "{profile}: {s} {p} {o}");
+        }
+    }
+}

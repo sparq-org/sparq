@@ -12,7 +12,6 @@
 //! user click an entailed triple and ask "why?".
 
 use sparq_core::dict::{Dict, Id, NO_ID};
-use sparq_core::Graph;
 use sparq_reason::n3::parser as n3_parser;
 use sparq_reason::{
     why_n3_document, ExplainOpts, MaterializedGraph, MaterializedOwlGraph, ProofTree,
@@ -89,7 +88,7 @@ fn why_impl(
     p: &str,
     o: &str,
 ) -> Result<String, String> {
-    let (mut dict, base) = Graph::parse_to_triples(data, format)?;
+    let (mut dict, base) = crate::document::parse(data, format)?;
     // Materialization can add vocabulary such as rdf:type to the dictionary.
     let opts = ExplainOpts::default();
     let proof = match profile {
@@ -170,6 +169,7 @@ impl Reasoner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sparq_core::Graph;
     use sparq_reason::Profile;
 
     const SOCRATES_TTL: &str = r#"@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
