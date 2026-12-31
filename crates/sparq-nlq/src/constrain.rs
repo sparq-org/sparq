@@ -27,7 +27,9 @@
 //! (vocabulary) half.
 
 use oxrdf::{NamedNode, Term};
-use spargebra::algebra::{Expression, GraphPattern, PropertyPathExpression};
+use spargebra::algebra::{
+    AggregateExpression, Expression, GraphPattern, OrderExpression, PropertyPathExpression,
+};
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 use spargebra::Query;
 use sparq_core::dict::TermParts;
@@ -227,9 +229,24 @@ fn walk_pattern<F: FnMut(&str, TermRole)>(p: &GraphPattern, f: &mut F) {
         | GraphPattern::Distinct { inner }
         | GraphPattern::Reduced { inner }
         | GraphPattern::Slice { inner, .. }
-        | GraphPattern::OrderBy { inner, .. }
-        | GraphPattern::Project { inner, .. }
-        | GraphPattern::Group { inner, .. } => walk_pattern(inner, f),
+        | GraphPattern::Project { inner, .. } => walk_pattern(inner, f),
+        GraphPattern::OrderBy { inner, expression } => {
+            walk_pattern(inner, f);
+            for order in expression {
+                let (OrderExpression::Asc(expr) | OrderExpression::Desc(expr)) = order;
+                walk_expr(expr, f);
+            }
+        }
+        GraphPattern::Group {
+            inner, aggregates, ..
+        } => {
+            walk_pattern(inner, f);
+            for (_, agg) in aggregates {
+                if let AggregateExpression::FunctionCall { expr, .. } = agg {
+                    walk_expr(expr, f);
+                }
+            }
+        }
         GraphPattern::Extend {
             inner, expression, ..
         } => {

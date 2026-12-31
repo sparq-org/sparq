@@ -184,7 +184,7 @@ impl Llm for EndpointLlm {
         let status = resp.status();
         let v: serde_json::Value = resp
             .json()
-            .map_err(|e| format!("endpoint response was not JSON: {e}"))?;
+            .map_err(|e| format!("endpoint response was not JSON ({status}): {e}"))?;
         if !status.is_success() {
             // OpenAI-style error envelope is `{"error": {"message": ...}}`; fall back to
             // the raw status when the body is shaped differently.

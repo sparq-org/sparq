@@ -118,8 +118,8 @@ fn iri_is_embeddable(iri: &str) -> bool {
 /// Returns `None` when the IRI is not embeddable in a `<…>` SPARQL term (contains `>`,
 /// whitespace, or a control character — see the `iri_is_embeddable` guard).
 ///
-/// The query is a single OPTIONAL-guarded BGP, so every axis is independently optional:
-/// a subject with only `prov:wasDerivedFrom` and no `pkg:confidence` still resolves.
+/// Each axis is independently optional.
+/// A subject with only `prov:wasDerivedFrom` and no `pkg:confidence` still resolves.
 pub fn lookup_query(subject: &str) -> Option<String> {
     if !iri_is_embeddable(subject) {
         return None;
@@ -130,7 +130,7 @@ pub fn lookup_query(subject: &str) -> Option<String> {
          PREFIX pkg: <https://sparq.dev/ns/pkg#>\n\
          PREFIX cito: <http://purl.org/spar/cito/>\n\
          SELECT ?source ?anchor ?conf ?assurance ?evidence WHERE {{\n\
-         \u{20}\u{20}OPTIONAL {{ <{}> prov:wasDerivedFrom ?source }}\n\
+         \u{20}\u{20}OPTIONAL {{ <{}> (prov:wasDerivedFrom|pkg:discoveredFrom) ?source }}\n\
          \u{20}\u{20}OPTIONAL {{ <{}> dcterms:source ?anchor }}\n\
          \u{20}\u{20}OPTIONAL {{ <{}> pkg:confidence ?conf }}\n\
          \u{20}\u{20}OPTIONAL {{ <{}> pkg:assurance ?assurance }}\n\

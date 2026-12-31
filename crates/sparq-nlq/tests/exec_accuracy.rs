@@ -239,6 +239,7 @@ fn recorded_session_saves_and_replays_as_regression_set() {
     );
 
     let reloaded = ReplayLlm::from_file(&path).expect("saved session reloads as a fixture");
+    assert!(!reloaded.is_empty());
     assert_eq!(
         reloaded.len(),
         recorder.exchanges().len(),
@@ -441,4 +442,120 @@ fn live_exec_accuracy() {
         comparison.grounded_end_to_end.macro_f1,
         comparison.ungrounded_end_to_end.macro_f1
     );
+}
+
+#[test]
+fn failed_cases_count_completed_repairs() {
+    let report = run_config(
+        &tiny_graph(),
+        &cases()[..2],
+        Box::new(FnLlm(|_| Ok("no query".into()))),
+        NlqConfig::default(),
+        Linking::EndToEnd,
+    );
+    assert_eq!(report.validity, 0.0);
+    assert_eq!(report.total_repairs, 2);
+}
+
+#[test]
+fn extract_respects_fence_language_and_literal_backticks() {
+    use sparq_nlq::extract_sparql;
+    let query = r#"SELECT ("a```b" AS ?value) WHERE {}"#;
+    assert_eq!(
+        extract_sparql(&format!("```sparql\n{query}\n```")).as_deref(),
+        Some(query)
+    );
+    let text = format!("```json\n{{}}\n```\n```SPARQL\n{query}\n```");
+    assert_eq!(extract_sparql(&text).as_deref(), Some(query));
+}
+
+#[test]
+fn unrelated_blocks_and_prose_are_not_queries() {
+    use sparq_nlq::extract_sparql;
+    assert_eq!(extract_sparql("```json\n{}\n```"), None);
+}
+
+#[test]
+fn bare_query_needs_a_keyword() {
+    use sparq_nlq::extract_sparql;
+    assert_eq!(extract_sparql("Asking for more information."), None);
+}
+
+#[test]
+fn prompts_and_diagnostics_show_the_run_context() {
+    use sparq_nlq::Nlq;
+    let graph = tiny_graph();
+    let nlq = Nlq::new(&graph, Box::new(FnLlm(|_| Ok("ASK {}".into()))));
+    let answer = nlq.ask("Ready?").unwrap();
+    let (deck, _) = answer.transcript[0]
+        .prompt
+        .split_once("Question: How many entities")
+        .unwrap();
+    assert!(deck.ends_with("\n\n") && !deck.ends_with("\n\n\n"));
+    let debug = format!("{answer:?}");
+    assert!(
+        debug.contains("ASK {}") && debug.contains("result_rows: 1"),
+        "{debug}"
+    );
+
+    let failed = Nlq::new(&graph, Box::new(FnLlm(|_| Ok("no query".into()))));
+    let error = failed.ask("Ready?").unwrap_err().to_string();
+    assert!(
+        error.contains("no valid query") && error.contains("2 turn(s)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn partial_overlap_and_empty_gold_contribute_to_the_report() {
+    use sparq_nlq::eval::AnswerSet;
+    assert!(AnswerSet::default().is_empty());
+    let cases = [
+        EvalCase::new(
+            "Letters?",
+            r#"SELECT ?x WHERE { VALUES ?x { "a" "a" "d" } }"#,
+        ),
+        EvalCase::new("Nothing?", "ASK { FILTER(false) }"),
+    ];
+    let report = run_config(
+        &tiny_graph(),
+        &cases,
+        Box::new(FnLlm(|prompt| {
+            if prompt.contains("Letters?") && prompt.contains("Your previous query failed") {
+                Ok(r#"SELECT ?x WHERE { VALUES ?x { "a" "b" "c" "e" } }"#.into())
+            } else {
+                Ok("no query".into())
+            }
+        })),
+        NlqConfig::default(),
+        Linking::EndToEnd,
+    );
+    assert_eq!(report.case_count(), 2);
+    let partial = report.cases[0].outcome.as_ref().unwrap();
+    assert_eq!(partial.repairs, 1);
+    assert_eq!(partial.f1.intersection, 1);
+    assert_eq!(partial.f1.precision, 0.25);
+    assert!((report.cases[0].f1(false) - 2.0 / 7.0).abs() < 1e-12);
+    assert!(report.cases[1].outcome.is_err());
+    assert_eq!(report.cases[1].f1(true), 1.0);
+    assert_eq!(report.cases[1].f1(false), 0.0);
+    assert!((report.macro_f1 - 9.0 / 14.0).abs() < 1e-12);
+    assert_eq!(report.validity, 0.5);
+    assert_eq!(report.exact_match, 0.0);
+    assert_eq!(report.total_repairs, 2);
+}
+
+#[test]
+fn equal_scores_do_not_show_a_grounding_gain() {
+    let comparison = run_comparison(&tiny_graph(), &cases(), &NlqConfig::default(), |ground| {
+        Box::new(FnLlm(move |prompt| {
+            assert_eq!(prompt.contains("# Schema summary"), ground);
+            grounded_completion(prompt).ok_or_else(|| "unknown question".into())
+        }))
+    });
+    assert_eq!(comparison.grounded_end_to_end.macro_f1, 1.0);
+    assert_eq!(comparison.ungrounded_end_to_end.macro_f1, 1.0);
+    assert!(!comparison.headline_grounding_pays());
+    assert!(comparison.grounded_oracle.grounded);
+    assert!(!comparison.ungrounded_oracle.grounded);
 }

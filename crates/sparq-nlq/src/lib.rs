@@ -772,27 +772,40 @@ pub struct QualifiedAnswer {
 /// else the first anonymous ``` fenced block, else — if the text itself looks like a
 /// bare query — the whole trimmed completion.
 pub fn extract_sparql(completion: &str) -> Option<String> {
-    if let Some(q) = extract_fenced(completion, "```sparql") {
-        return Some(q);
+    let mut anonymous = None;
+    let mut lines = completion.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        let Some(language) = line.trim().strip_prefix("```") else {
+            continue;
+        };
+        let language = language.trim();
+        let mut body = String::new();
+        for line in lines.by_ref() {
+            if line.trim() == "```" {
+                let query = body.trim();
+                if query.is_empty() {
+                    break;
+                }
+                if language.eq_ignore_ascii_case("sparql") {
+                    return Some(query.to_string());
+                }
+                if language.is_empty() && anonymous.is_none() {
+                    anonymous = Some(query.to_string());
+                }
+                break;
+            }
+            body.push_str(line);
+        }
     }
-    if let Some(q) = extract_fenced(completion, "```") {
-        return Some(q);
-    }
-    let t = completion.trim();
-    let upper = t.to_ascii_uppercase();
-    if upper.starts_with("PREFIX") || upper.starts_with("SELECT") || upper.starts_with("ASK") {
-        return Some(t.to_string());
-    }
-    None
-}
-
-fn extract_fenced(text: &str, opener: &str) -> Option<String> {
-    let start = text.find(opener)? + opener.len();
-    // The fence opener runs to end-of-line (tolerates ```sparql\n and bare ```\n).
-    let body_start = text[start..].find('\n').map(|i| start + i + 1)?;
-    let body_end = text[body_start..].find("```").map(|i| body_start + i)?;
-    let q = text[body_start..body_end].trim();
-    (!q.is_empty()).then(|| q.to_string())
+    anonymous.or_else(|| {
+        let text = completion.trim();
+        let keyword = text.split(|c: char| !c.is_ascii_alphabetic()).next()?;
+        matches!(
+            keyword.to_ascii_uppercase().as_str(),
+            "PREFIX" | "SELECT" | "ASK"
+        )
+        .then(|| text.to_string())
+    })
 }
 
 // ---------------------------------------------------------------------------

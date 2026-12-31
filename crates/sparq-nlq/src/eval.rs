@@ -264,9 +264,18 @@ pub fn run_config(
     config: crate::NlqConfig,
     linking: Linking,
 ) -> Report {
-    let grounded = config.ground;
     let nlq = Nlq::with_config(graph, llm, config);
-    let budget = oracle_budget();
+    run_cases(nlq, cases, linking, oracle_budget)
+}
+
+fn run_cases(
+    nlq: Nlq<'_>,
+    cases: &[EvalCase],
+    linking: Linking,
+    mut make_budget: impl FnMut() -> QueryBudget,
+) -> Report {
+    let graph = nlq.graph;
+    let grounded = nlq.config.ground;
 
     let mut results = Vec::with_capacity(cases.len());
     let mut sum_f1 = 0.0;
@@ -276,7 +285,7 @@ pub fn run_config(
 
     for case in cases {
         // Gold answer set: execute the gold query on the same graph.
-        let gold_set = match query_with_budget(graph, &case.gold_sparql, &budget) {
+        let gold_set = match query_with_budget(graph, &case.gold_sparql, &make_budget()) {
             Ok(r) => AnswerSet::from_result(&r),
             // A gold query that does not execute is a harness authoring error, not a
             // model failure — surface it loudly rather than silently scoring 0.
@@ -293,7 +302,7 @@ pub fn run_config(
         let outcome: Result<CaseScore, String> = match linking {
             // Oracle linking: the correct query is given; run it through the same
             // validate→execute path the loop uses (proves the engine side end-to-end).
-            Linking::Oracle => match query_with_budget(graph, &case.gold_sparql, &budget) {
+            Linking::Oracle => match query_with_budget(graph, &case.gold_sparql, &make_budget()) {
                 Ok(r) => Ok(CaseScore {
                     f1: F1::score(&AnswerSet::from_result(&r), &gold_set),
                     sparql: case.gold_sparql.clone(),
@@ -308,7 +317,10 @@ pub fn run_config(
                     sparql: answer.sparql,
                     repairs: answer.repairs,
                 }),
-                Err(e) => Err(e.to_string()),
+                Err(e) => {
+                    total_repairs += e.transcript.len().saturating_sub(1);
+                    Err(e.to_string())
+                }
             },
         };
 
@@ -580,6 +592,39 @@ mod tests {
         assert_eq!(f1.intersection, 1, "one of the two duplicate rows matches");
         assert_eq!(f1.precision, 0.5);
         assert_eq!(f1.recall, 1.0);
+    }
+
+    #[test]
+    fn reference_queries_have_finite_limits() {
+        let budget = oracle_budget();
+        assert!(budget.max_rows.is_some());
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(budget
+            .deadline
+            .is_some_and(|end| end > std::time::Instant::now()));
+    }
+
+    #[test]
+    fn each_reference_execution_gets_a_fresh_budget() {
+        let graph = tiny_graph();
+        let nlq = Nlq::new(&graph, Box::new(NoLlm));
+        let cases = [
+            EvalCase::new("first", PEOPLE),
+            EvalCase::new("next", PEOPLE),
+        ];
+        // Only the first oracle execution has a row cap below the answer size.
+        let mut limits = [None, Some(1), None, None].into_iter();
+        let report = run_cases(nlq, &cases, Linking::Oracle, || {
+            let mut budget = oracle_budget();
+            budget.max_rows = limits.next().unwrap();
+            budget
+        });
+        let error = report.cases[0].outcome.as_ref().unwrap_err();
+        assert!(
+            error.contains("budget") && !error.contains("GOLD"),
+            "{error}"
+        );
+        assert!(report.cases[1].outcome.is_ok());
     }
 
     #[test]

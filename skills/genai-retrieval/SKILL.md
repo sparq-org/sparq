@@ -231,8 +231,10 @@ EntityLinker::build(graph, expand_k, max_links).with_values()   // one object-so
 //    Graph::id_of, so it binds exactly even when the entity carries NO label.
 // Rendered as its own "# Values from the question found in THIS dataset" prompt block, so
 // the IRI block stays byte-identical when nothing value-linked (fixtures keep replaying).
-// Values.is_empty() unless with_values() was called. A literal that is merely the label of
-// an already-linked entity is dropped (the IRI is strictly better than a label join).
+// Without with_values(), the value list stays empty.
+// Equal label scores for the same label favor the smaller IRI.
+// Enclose IRIs in angle brackets to preserve trailing punctuation.
+// A linked label also appears as a value if a non-label predicate uses it.
 // BOUNDED, on purpose: literals longer than 96 chars are not indexed and the index holds
 // at most 100_000 distinct literals in object-id order — beyond that, coverage is that
 // prefix, not the whole store.
@@ -330,6 +332,8 @@ eval::run_comparison(graph: &Graph, cases: &[EvalCase], base_config: &NlqConfig,
                      make_llm: impl FnMut(bool) -> Box<dyn Llm>) -> Comparison
 
 // Linking ∈ { EndToEnd, Oracle } — reported SEPARATELY, per the design doc.
+// Each gold and oracle execution gets a fresh budget.
+// total_repairs counts completed repair rounds even when a case fails.
 // Report { linking, grounded: bool, cases: Vec<CaseResult>, macro_f1, exact_match,
 //          validity, total_repairs }  // macro_f1 = QALD headline metric
 // CaseResult { question, outcome: Result<CaseScore, String> }  // Err = loop failure (F1=0 vs non-empty gold)
@@ -659,8 +663,8 @@ in `bench/compose/RESULTS.md` and `bench/compose/k4/` (work-box, NON-CANONICAL).
 - **`live` feature (sparq-nlq).** OFF by default — without it there is no
   `live::AnthropicLlm` and no network code. With it, `AnthropicLlm` reads
   `ANTHROPIC_API_KEY`, POSTs `https://api.anthropic.com/v1/messages` (blocking, 120 s
-  timeout), default model `claude-sonnet-4-6` (configurable via `with_model`). CI
-  only compile-checks this path; no test calls the network.
+  timeout), default model `claude-sonnet-4-6` (configurable via `with_model`).
+  Offline tests use a loopback stub.
 - **`nlq-endpoint` feature (sparq-nlq, PRODUCT flavor, sq-2m6zm.6).** OFF by default. With
   it, `endpoint::EndpointLlm` is a **provider-agnostic** OpenAI-compatible chat-completions
   client: the base URL, model id, and (optional) key are **entirely user-supplied** (args
@@ -675,13 +679,14 @@ in `bench/compose/RESULTS.md` and `bench/compose/k4/` (work-box, NON-CANONICAL).
 - **`citations` feature (sparq-nlq).** OFF by default — without it the `cite` /
   `provenance` modules and `Answer::citations` are not compiled, and the lean loop carries
   zero provenance machinery. The renderer is read-only and **never invents a citation**:
-  it emits only `prov:wasDerivedFrom` sources the graph actually asserts (so resolution
-  rate is 1.0 by construction), and reports un-sourced bindings as "no source recorded".
+  it reads sources from `prov:wasDerivedFrom` and `pkg:discoveredFrom`.
+  It reports unsourced bindings as "no source recorded".
   It works on any PROV-O-annotated graph; the PKG is the lowest-friction case.
 - **`citations` feature ALSO gates answer-qualification** (`qualify` module,
   `Nlq::ask_qualified`, `NlqConfig::qualify`). Reuses the SAME provenance join — no second
-  machinery. Weakest-link by design: `min` confidence + weakest assurance, so an extra
-  low/un-provenanced binding can only lower the qualification. The verbal band **reflects
+  machinery. Set `abstain_when_unprovenanced` to abstain when no binding
+  supplies confidence, including answers with no IRIs. The minimum confidence and
+  weakest assurance determine the qualification. The verbal band **reflects
   asserted assurance — it is NOT a calibrated confidence**; a "calibrated confidence" claim
   needs a reliability-diagram measurement on calibrated confidences, which does not exist
   yet (deferred, `research/provenance-driven-genai-kb.md` §5 Phase 2). Qualification is

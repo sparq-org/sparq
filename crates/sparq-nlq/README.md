@@ -69,7 +69,8 @@ fixtures; `--features nlq-endpoint` points `EndpointLlm` at **your own** base UR
   **full transcript**; `prompt_for`/`repair_prompt_for` are public + deterministic.
 - **Citations from provenance** ([`cite`](src/cite.rs) / [`provenance`](src/provenance.rs),
   opt-in via `--features citations`, default **off**) — `Answer::citations(&graph)` resolves
-  each answer-row binding to its `prov:wasDerivedFrom` source + `dcterms:source` anchor +
+  each answer-row binding to a `prov:wasDerivedFrom` or `pkg:discoveredFrom` source,
+  a `dcterms:source` anchor and
   `pkg:confidence`/`pkg:assurance` as numbered footnotes — **emitted from provenance, never
   generated** (rate 1.0, zero fabricated refs); unsourced ⇒ **"no source recorded"**.
 - **Answer-qualification — hedge + abstention** ([`qualify`](src/qualify.rs), opt-in via

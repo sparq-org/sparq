@@ -9,7 +9,7 @@
 //! ## The honesty win (citations are emitted, never generated)
 //!
 //! Citations are produced **from in-graph provenance**, not by a language model. A
-//! citation can therefore only point at a `prov:wasDerivedFrom` source that the graph
+//! citation can only point at a `prov:wasDerivedFrom` or `pkg:discoveredFrom` source the graph
 //! actually asserts — so the **citation-resolution rate is 1.0 by construction** (every
 //! emitted citation's `source` is a real in-graph IRI) and there are **zero fabricated
 //! citations**. This is the structural guarantee the design record contrasts with
@@ -34,8 +34,7 @@ pub struct Citation {
     pub number: usize,
     /// The subject this citation is for (the answer-row binding being cited).
     pub subject: NamedNode,
-    /// The `prov:wasDerivedFrom` source IRI. Always a **real in-graph IRI** — the
-    /// resolution guarantee.
+    /// The source IRI asserted by `prov:wasDerivedFrom` or `pkg:discoveredFrom`.
     pub source: NamedNode,
     /// The `dcterms:source` section / anchor within the source, when present.
     pub anchor: Option<String>,
@@ -71,7 +70,7 @@ impl Citation {
         if !quals.is_empty() {
             s.push_str(&format!(" ({})", quals.join(", ")));
         }
-        s
+        s.replace(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'], " ")
     }
 }
 
@@ -83,8 +82,7 @@ pub struct CitedAnswer {
     /// Numbered citations, in first-seen subject order. Every entry resolves to a real
     /// in-graph source.
     pub citations: Vec<Citation>,
-    /// Subjects that appeared in the result but carry no `prov:wasDerivedFrom` provenance
-    /// — the "no source recorded" set. **Never** turned into a citation.
+    /// Subjects in the result with no recorded source.
     pub no_source_recorded: Vec<NamedNode>,
 }
 
@@ -112,7 +110,7 @@ impl CitedAnswer {
 
     /// Citation-resolution rate over THIS answer: the fraction of rendered citations whose
     /// source is a real in-graph IRI. Because every [`Citation`] is built from an in-graph
-    /// `prov:wasDerivedFrom` edge, this is `1.0` whenever any citation was rendered and
+    /// source edge, this is `1.0` whenever any citation was rendered and
     /// `1.0` (vacuously) when none was — the structural guarantee, computed not assumed.
     /// The `graph` argument lets a caller re-verify each source resolves, closing the loop
     /// the acceptance bar measures.

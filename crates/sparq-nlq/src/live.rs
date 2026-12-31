@@ -3,8 +3,7 @@
 //! retries beyond reqwest's defaults — wrap it in [`crate::RecordingLlm`] to capture
 //! fixtures for offline replay.
 //!
-//! Never used by CI or the test suite; compile-checked with
-//! `cargo check -p sparq-nlq --features live`.
+//! Tests use a loopback stub.
 
 use crate::Llm;
 
@@ -15,6 +14,7 @@ const DEFAULT_MODEL: &str = "claude-sonnet-4-6";
 /// Calls the Anthropic Messages API (`POST /v1/messages`) with the prompt as a
 /// single user message. The API key comes from `ANTHROPIC_API_KEY`.
 pub struct AnthropicLlm {
+    api_url: String,
     api_key: String,
     /// Model id (exact string, no date suffix). Default: `claude-sonnet-4-6`.
     pub model: String,
@@ -42,6 +42,7 @@ impl AnthropicLlm {
             .build()
             .map_err(|e| format!("cannot build HTTP client: {e}"))?;
         Ok(Self {
+            api_url: API_URL.into(),
             api_key,
             model: model.into(),
             max_tokens: 2048,
@@ -59,7 +60,7 @@ impl Llm for AnthropicLlm {
         });
         let resp = self
             .client
-            .post(API_URL)
+            .post(&self.api_url)
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", API_VERSION)
             .json(&body)
@@ -68,7 +69,7 @@ impl Llm for AnthropicLlm {
         let status = resp.status();
         let v: serde_json::Value = resp
             .json()
-            .map_err(|e| format!("anthropic response was not JSON: {e}"))?;
+            .map_err(|e| format!("anthropic response was not JSON ({status}): {e}"))?;
         if !status.is_success() {
             return Err(format!(
                 "anthropic API error ({status}): {}",
@@ -90,5 +91,72 @@ impl Llm for AnthropicLlm {
             return Err("anthropic response carried no text content".to_string());
         }
         Ok(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    // The public client always targets the provider. Use a local response here.
+    fn complete(status: &'static str, body: &'static str) -> Result<String, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let llm = AnthropicLlm {
+            api_url: format!("http://{}/v1/messages", listener.local_addr().unwrap()),
+            api_key: "test".into(),
+            model: "test".into(),
+            max_tokens: 64,
+            client: reqwest::blocking::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap(),
+        };
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let len = reader
+                .by_ref()
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .filter_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")?
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                })
+                .last()
+                .unwrap();
+            reader.read_exact(&mut vec![0; len]).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        llm.complete("ping")
+    }
+
+    #[test]
+    fn only_text_blocks_form_the_completion() {
+        let body = r#"{"content":[{"type":"text","text":"ASK "},
+            {"type":"other","text":"ignore"},{"type":"text","text":"{}"}]}"#;
+        assert_eq!(complete("200 OK", body).unwrap(), "ASK {}");
+        let error =
+            complete("400 Bad Request", r#"{"error":{"message":"bad request"}}"#).unwrap_err();
+        assert!(
+            error.contains("400") && error.contains("bad request"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn non_json_error_keeps_http_status() {
+        let error = complete("503 Service Unavailable", "offline").unwrap_err();
+        assert!(error.contains("503"), "{error}");
     }
 }
