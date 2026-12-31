@@ -137,6 +137,7 @@ fn an_exported_closure_names_the_graph_of_each_triple() {
     }
 }
 
+/// The refusals of `SchemaGraph::take` and `SchemaGraph::refuse_for`, and of a missing graph.
 #[test]
 fn a_schema_graph_has_to_exist_and_to_have_a_use() {
     let dir = Dir::new("refused");
