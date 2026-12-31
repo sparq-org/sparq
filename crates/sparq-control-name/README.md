@@ -17,9 +17,9 @@ assert!(!is_control_document_name("note.ttl"));
 ## ✨ Features
 
 `is_control_document_name(&str)` looks at the last path segment and matches both suffixes in
-any case, percent-encoded any number of times, and with trailing slashes or dots.
-`percent_decode_once(&str)` is one decoding round and `DECODE_ROUNDS` the bound on them, for
-other name checks that must decode the same way.
+any case, including percent-encoded names and names with trailing slashes or dots.
+It calls `percent_decode_once(&str)` between checks. If all eight rounds
+(`DECODE_ROUNDS`) change the name, it returns `true` even without a suffix match.
 
 Pass a name or a path, not an absolute IRI without a path: a host is not a name.
 

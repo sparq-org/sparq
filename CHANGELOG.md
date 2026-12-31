@@ -446,6 +446,10 @@ Only container images were published. Use 0.2.1.
   and byte limits, also when a `FILTER` selects the graphs by a prefix. `SERVICE` answers whose
   variables differ between blocks of bindings are matched by name, and only the variables of the
   pattern are kept.
+- **sparq-engine (`service`):** an XML answer that ends early or holds no `<results>`, such as an
+  HTML page, now fails the `SERVICE` call; it used to count as a shorter or empty answer. So does a
+  variable, binding or literal with an unreadable attribute, which used to be ignored. A
+  self-closing `<result/>` counts as a solution.
 
 - **sparq-lws-core:** on the Solid surface, `DELETE` removes the access rules of a document or
   container together with it, so they no longer apply to a resource created later at the same
@@ -491,6 +495,9 @@ Only container images were published. Use 0.2.1.
   nested `REPLACE`, `CONCAT` or `GROUP_CONCAT` could use all memory. The copies that the templates of an
   update make count too, and against its row and byte limits. Functions over long strings stop at the
   query's deadline; only one single search inside one string still runs to its end.
+
+- **sparq-lws-core:** a stop signal that arrives as soon as the server is ready lets it finish its
+  requests, like a later one. Before, it could end the process at once.
 
 - **sparq-lws-core:** a query on the Solid surface holds back writes for at most half a second
   by default, as in the LWS mode, and is then answered with `503` and `Retry-After`.

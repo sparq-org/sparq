@@ -86,6 +86,7 @@ export function parseProofTree(value: unknown): ProofTreeJson {
     };
   });
   const root = asIndex(o.root, "root", nodes.length);
+  if (root !== nodes.length - 1) throw new Error("proof root must be the last node");
   return { root, nodes };
 }
 
@@ -195,6 +196,7 @@ export function proofSummary(tree: ProofTreeJson): ProofSummary {
  * available to the panel (shown on the row's detail toggle) — this is display, not identity.
  */
 export function ntTermLabel(term: string): string {
+  if (term.startsWith("<<")) return term;
   if (term.startsWith("<") && term.endsWith(">")) {
     return abbreviateIri(term.slice(1, -1));
   }
@@ -209,7 +211,8 @@ export function ntTermLabel(term: string): string {
       }
     }
     const lex = end > 0 ? term.slice(1, end) : term.slice(1);
-    return lex.length > 24 ? `"${lex.slice(0, 23)}…"` : `"${lex}"`;
+    const chars = Array.from(lex);
+    return chars.length > 24 ? `"${chars.slice(0, 23).join("")}…"` : `"${lex}"`;
   }
   return term; // blank node / anything else: verbatim
 }
