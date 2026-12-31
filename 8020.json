@@ -5,11 +5,19 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
  "joined": "2026-12-30T02:54:41.554052+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
- "reruns": 0,
+ "hold_from": "2026-12-31T15:48:15.273690+00:00",
+ "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7993, which is before it: they conflict",
+ "note": "main changed .github/workflows/docs-quality.yml since the green run, so ci-fast and docs-quality were started again.",
  "side_check_ok": "",
- "state": "waiting"
+ "state": "waiting",
+ "requested": [
+  52666579564,
+  1
+ ],
+ "requested_docs": [
+  52666579552,
+  1
+ ]
 }
