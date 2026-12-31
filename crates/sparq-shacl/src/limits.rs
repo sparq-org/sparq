@@ -308,6 +308,39 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// A text may be as long as the cap, and short texts are not counted at all.
+    #[test]
+    fn texts_are_counted_up_to_the_byte_cap() {
+        const SHORT: usize = crate::expansion::LONG_TEXT;
+        let long = |n: usize| Term::from(oxrdf::NamedNode::new_unchecked("x".repeat(n)));
+        let budget = QueryBudget {
+            max_bytes: Some(SHORT + 100),
+            ..QueryBudget::default()
+        };
+        let run = |f: &dyn Fn(&Limits)| {
+            with_query_budget(budget.clone(), |_| f(&Limits::current())).is_ok()
+        };
+        assert!(run(&|limits| {
+            assert!(limits.fits(SHORT + 100));
+            for _ in 0..10 {
+                assert!(limits.count([&long(SHORT)], SHORT));
+            }
+            assert!(limits.count([&long(SHORT + 100)], 0));
+            assert!(limits.count([], SHORT));
+        }));
+        assert!(!run(&|limits| assert!(!limits.fits(SHORT + 101))));
+        assert!(!run(&|limits| assert!(
+            !limits.count([&long(SHORT + 101)], 0)
+        )));
+        assert!(!run(&|limits| {
+            assert!(limits.count([], SHORT + 100));
+            assert!(!limits.count([], SHORT + 1));
+        }));
+        // Without a budget there is no cap.
+        assert!(Limits::current().fits(usize::MAX));
+        assert!(Limits::current().count([&long(SHORT + 101)], usize::MAX));
+    }
+
     #[test]
     fn only_exhausted_scopes_stop() {
         for reason in ["max-rows", "max-bytes"] {

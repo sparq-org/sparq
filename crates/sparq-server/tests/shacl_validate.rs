@@ -10,6 +10,7 @@
 //!     (`focusNode` / `path` / `value` / `sourceShape` / `sourceConstraintComponent` /
 //!     `severity` / `message`);
 //!   * content negotiation — JSON by default, the W3C report Turtle on `Accept: text/turtle`;
+//!   * a class hierarchy in the shapes graph counts with `subClassOfInShapesGraph=true`;
 //!   * a malformed shapes body is a 400, an unsupported media type a 415;
 //!   * the wrong HTTP method is a 405;
 //!   * read-auth gating (`--auth-token-read`) — 401 without the bearer token, 200 with it.
@@ -282,6 +283,40 @@ async fn turtle_report_on_accept_turtle() {
 // ---------------------------------------------------------------------------
 // Error handling.
 // ---------------------------------------------------------------------------
+
+/// The parameter `subClassOfInShapesGraph` of SHACL 1.2 Core.
+#[tokio::test]
+async fn the_class_hierarchy_can_stand_in_the_shapes_graph() {
+    let base = spawn(&VIOLATING_DATA.replace("ex:Person", "ex:Employee"), true).await;
+    let hierarchy = "ex:Employee <http://www.w3.org/2000/01/rdf-schema#subClassOf> ex:Person .";
+    let shapes = format!("{SHAPES} {hierarchy}");
+    let post = |query: &str| {
+        client()
+            .post(format!("{base}/shacl/validate{query}"))
+            .header("Content-Type", "text/turtle")
+            .body(shapes.clone())
+            .send()
+    };
+    for (query, conforms) in [
+        ("", true),
+        ("?subClassOfInShapesGraph=false", true),
+        ("?subClassOfInShapesGraph=true", false),
+    ] {
+        let resp = post(query).await.unwrap();
+        assert_eq!(resp.status(), 200, "{query}");
+        let body = resp.text().await.unwrap();
+        let verdict = format!("\"conforms\":{conforms}");
+        assert!(body.contains(&verdict), "{query}: {body}");
+        let named = body.contains("http://example.org/alice");
+        assert_eq!(named, !conforms, "{query}: {body}");
+    }
+    for query in ["?subClassOfInShapesGraph", "?subClassOfInShapesGraph=1"] {
+        let resp = post(query).await.unwrap();
+        assert_eq!(resp.status(), 400, "{query}");
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("subClassOfInShapesGraph"), "{query}: {body}");
+    }
+}
 
 #[tokio::test]
 async fn malformed_shapes_body_is_400() {

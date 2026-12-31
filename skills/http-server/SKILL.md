@@ -1422,6 +1422,9 @@ memory, so there is no per-request data parse, and the 100k-node case where the 
   `application/n-triples` / `application/n-quads` / `application/trig` / `application/rdf+xml`,
   classified by `Content-Type` like a GSP write body, and gzip-decoded under the same zip-bomb
   cap). The **data** graph is the server's pinned store snapshot.
+- `?subClassOfInShapesGraph=true` (SHACL 1.2 Core) lets the `rdfs:subClassOf` triples of the shapes
+  graph count too, for a class hierarchy that is not in the store. The default is `false`, and any
+  other value is a `400`. The transaction guard below reads the hierarchy from the store only.
 - **Response, content-negotiated from `Accept`:** the default is the JSON projection PSS / the
   wasm `shacl` binding consume — `{ "conforms": bool, "results": [{ "focusNode", "path", "value",
   "sourceShape", "sourceConstraintComponent", "severity", "message" }] }`; `Accept: text/turtle`
