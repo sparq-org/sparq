@@ -5924,6 +5924,7 @@ version = "0.2.1"
 dependencies = [
  "bzip2",
  "flate2",
+ "json-event-parser",
  "memmap2",
  "mimalloc",
  "oxiri",

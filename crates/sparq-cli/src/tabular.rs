@@ -1,6 +1,6 @@
 //! (sq-lsp7k.8, epic sq-lsp7k) MATERIALIZING tabular→RDF import — the `tabular`
 //! subcommand: CSV **direct mapping** + the **R2RML materializing subset** over CSV logical
-//! tables. sparq's counter-story to SQL virtualization platforms is *import fast, reload fast*:
+//! tables + **RML** over JSON and CSV files. sparq's counter-story to SQL virtualization platforms is *import fast, reload fast*:
 //! CSV rows stream through a first-party RFC-4180 reader, are mapped row-by-row to N-Triples
 //! chunks, and feed the existing parallel N-Triples ingest (`Graph::load_reader_parallel`) —
 //! no whole-file buffering at any stage, and `.csv.gz`/`.csv.zst`/`.csv.bz2` reuse
@@ -33,14 +33,23 @@
 //! `rr:datatype`/`rr:language` — datatype inference is a direct-mapping convenience only,
 //! never applied to R2RML output.
 //!
+//! **RML** (`--mapping` too): a triples map with an `rml:logicalSource` instead of an
+//! `rr:logicalTable` reads a JSON or CSV file, with the terms of the current vocabulary
+//! (`http://w3id.org/rml/`) or of the first one (`http://semweb.mmlab.be/ns/rml#` next to `rr:`).
+//! Both map onto the same compiled form as R2RML, so everything here holds for them. What RML
+//! adds: a reference gives any number of values, and a term map then gives a term for each (a
+//! template for each combination); JSON values have a natural datatype; and
+//! `rml:languageMap`/`rml:datatypeMap`/`rml:childMap`/`rml:parentMap`/`rml:baseIRI`. See [`json`]
+//! for how files are read. A mapping only names files: it never opens one that is not an argument.
+//!
 //! **Joins** (`rr:parentTriplesMap`): a referencing object map is executed as a KEYED HASH
 //! JOIN, not a nested scan — the parent CSV is pre-scanned ONCE into a
 //! `join-key tuple → parent subjects` index, then the child table streams past it as usual.
 //! Honest cost: the index is the one part of the pipeline that is NOT constant-memory (it
 //! holds one key tuple + subject IRI per parent row); the child side still streams. SQL join
-//! semantics on NULL: an empty join cell on either side matches nothing. At least one
-//! `rr:joinCondition` is REQUIRED — the join-condition-free (cross-join) form is a loud
-//! error rather than a guess.
+//! semantics on NULL: an empty join cell on either side matches nothing. Without an
+//! `rr:joinCondition`, the parent's subject map applies to the child's own row (R2RML §8.1);
+//! that is a loud error unless both read the same source.
 //!
 //! **Named graphs** (`rr:graphMap`/`rr:graph`): a graph map on the subject map scopes that
 //! triples map's class + predicate-object triples; a graph map on a predicate-object map
@@ -65,16 +74,94 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::time::Instant;
 
+mod json;
+
 const RR: &str = "http://www.w3.org/ns/r2rml#";
+/// The two vocabularies of RML: the current one, and the first one, which extends R2RML terms.
+const RML: &str = "http://w3id.org/rml/";
+const RML_V1: &str = "http://semweb.mmlab.be/ns/rml#";
+/// Names of reference formulations in mappings for the first version of RML.
+const QL: &str = "http://semweb.mmlab.be/ns/ql#";
 /// `rdf:type`, pre-serialised as an N-Triples predicate — the class statement is emitted per
 /// ROW, so its fixed terms are built once here, never per row.
 const RDF_TYPE_NT: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
 const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+const XSD_DOUBLE: &str = "http://www.w3.org/2001/XMLSchema#double";
+const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
 /// The R2RML constant naming the default graph — a MEMBER of the graph set like any other
 /// (next to a second graph map it adds the default graph, it does not cancel it).
 const RR_DEFAULT_GRAPH: &str = "http://www.w3.org/ns/r2rml#defaultGraph";
 /// Row-provenance predicate (`--row-provenance`) — W3C PROV-O, no invented vocabulary.
 const PROV_WAS_DERIVED_FROM: &str = "http://www.w3.org/ns/prov#wasDerivedFrom";
+/// Most bytes of statements that one record may generate. A few lists in one JSON record can
+/// multiply to far more than the file holds.
+const MAX_RECORD_OUTPUT: usize = 1 << 30;
+
+// ---------------------------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------------------------
+
+/// One value that a reference gives for a record.
+#[derive(Clone, Debug, PartialEq)]
+struct Value {
+    /// The value as the source writes it, for templates, joins and explicit datatypes.
+    text: String,
+    /// The natural datatype of the value and its canonical form. `None` is a plain string.
+    typed: Option<(&'static str, String)>,
+}
+
+impl Value {
+    fn plain(text: String) -> Value {
+        Value { text, typed: None }
+    }
+
+    fn typed(text: String, datatype: &'static str) -> Value {
+        Value { typed: Some((datatype, text.clone())), text }
+    }
+}
+
+/// One record of a source, with a column per reference that the mapping uses.
+#[derive(Clone, Debug)]
+enum Record {
+    /// A CSV row. An empty cell is NULL.
+    Text(Vec<String>),
+    /// Any number of values per column. None at all is NULL.
+    Values(Vec<Vec<Value>>),
+}
+
+impl Record {
+    fn width(&self) -> usize {
+        match self {
+            Record::Text(cells) => cells.len(),
+            Record::Values(columns) => columns.len(),
+        }
+    }
+
+    /// How many values column `i` has.
+    fn count(&self, i: usize) -> usize {
+        match self {
+            Record::Text(cells) => usize::from(!cells[i].is_empty()),
+            Record::Values(columns) => columns[i].len(),
+        }
+    }
+
+    /// The text of value `k` of column `i`.
+    fn text(&self, i: usize, k: usize) -> &str {
+        match self {
+            Record::Text(cells) => &cells[i],
+            Record::Values(columns) => &columns[i][k].text,
+        }
+    }
+
+    /// The natural datatype of value `k` of column `i`, with its canonical form.
+    fn typed(&self, i: usize, k: usize) -> Option<(&'static str, &str)> {
+        match self {
+            Record::Text(_) => None,
+            Record::Values(columns) => columns[i][k].typed.as_ref().map(|(dt, text)| (*dt, text.as_str())),
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Streaming RFC-4180 CSV reader
@@ -350,9 +437,16 @@ fn escape_literal(s: &str) -> String {
 /// R2RML "IRI-safe" percent-encoding of a template-substituted value: keep iunreserved
 /// (ALPHA / DIGIT / `-` `.` `_` `~` and non-ASCII), percent-encode every other byte.
 fn iri_safe(v: &str) -> String {
+    percent_encode(v, true)
+}
+
+/// Percent-encodes all but the unreserved characters. `keep_unicode` decides whether
+/// characters outside ASCII count as unreserved: they do in an IRI, and not in a URI.
+fn percent_encode(v: &str, keep_unicode: bool) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(v.len());
     for &b in v.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') || b >= 0x80 {
+        let kept = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
+        if kept || (keep_unicode && b >= 0x80) {
             out.push(b);
         } else {
             out.extend_from_slice(format!("%{b:02X}").as_bytes());
@@ -467,14 +561,33 @@ enum ValueSpec {
     Template(Vec<TplPart>),
 }
 
-/// What kind of term the value becomes.
-#[derive(Clone, Debug, PartialEq)]
-enum TermKind {
+/// How values are put into the IRI of a template, and which IRIs are allowed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum IriKind {
+    /// `rr:IRI`: percent-encoded, characters outside ASCII are kept.
     Iri,
+    /// `rml:URI`: percent-encoded, ASCII only.
+    Uri,
+    /// `rml:UnsafeIRI`: as they are.
+    UnsafeIri,
+    /// `rml:UnsafeURI`: as they are, ASCII only.
+    UnsafeUri,
+}
+
+/// What kind of term the value becomes.
+#[derive(Clone, Debug)]
+enum TermKind {
+    Iri(IriKind),
     Blank,
+    /// A literal with the natural datatype of its value. CSV cells and templates are strings.
+    LitNatural,
     LitPlain,
     LitTyped(String),
     LitLang(String),
+    /// `rml:datatypeMap`: the datatype comes from the record too.
+    LitDatatypeMap(Box<TermSpec>),
+    /// `rml:languageMap`: the language comes from the record too.
+    LitLanguageMap(Box<TermSpec>),
     /// Direct-mapping convenience: per-cell datatype inference. Never produced from R2RML.
     LitInfer,
 }
@@ -490,8 +603,8 @@ struct TermSpec {
 /// `join-key tuple → the parent subjects that key generates`, so the child table can stream.
 #[derive(Clone, Debug)]
 struct RefJoin {
-    /// Child-row column indices of the join conditions, in `rr:child`/`rr:parent` order.
-    child: Vec<usize>,
+    /// The child's side of the join conditions, in the order of the key tuple.
+    child: Vec<ValueSpec>,
     /// Shared so cloning a [`CompiledMap`] never re-scans or re-allocates the index.
     index: std::sync::Arc<HashMap<Vec<String>, Vec<GenTerm>>>,
 }
@@ -527,7 +640,8 @@ struct CompiledMap {
     provenance: Option<String>,
     /// Resolve relative generated IRIs against this (simple prefix concatenation).
     base: Option<String>,
-    /// Expected record width (= header width); a ragged row is a loud error.
+    /// Expected record width (= header width); a ragged row is a loud error. Set when the
+    /// whole map is compiled: a JSON source gets a column per reference.
     width: usize,
 }
 
@@ -562,10 +676,13 @@ fn resolve_col(name: &str, header: &[String]) -> Result<usize, String> {
     Err(format!("column {name:?} not found in CSV header {header:?}"))
 }
 
-/// Parse an R2RML-style string template: `{column}` references, `\{` `\}` `\\` escapes.
-/// `{_row}` (the 1-based data-row number) is only legal where `allow_row` is set (the
+/// Finds the column that a reference in a mapping means.
+type Resolver<'a> = &'a mut dyn FnMut(&str) -> Result<usize, String>;
+
+/// Parse an R2RML-style string template: `{column}` references, `\{` `\}` `\\` escapes, also
+/// inside a reference. `{_row}` (the 1-based data-row number) is only legal where `allow_row` is set (the
 /// direct-mapping subject template) — R2RML templates stay spec-clean.
-fn parse_template(t: &str, header: &[String], allow_row: bool) -> Result<Vec<TplPart>, String> {
+fn parse_template(t: &str, resolve: Resolver, allow_row: bool) -> Result<Vec<TplPart>, String> {
     let mut parts: Vec<TplPart> = Vec::new();
     let mut text = String::new();
     let mut chars = t.chars();
@@ -581,6 +698,11 @@ fn parse_template(t: &str, header: &[String], allow_row: bool) -> Result<Vec<Tpl
                 loop {
                     match chars.next() {
                         Some('}') => break,
+                        Some('\\') => match chars.next() {
+                            Some(e @ ('{' | '}' | '\\')) => name.push(e),
+                            Some(other) => name.extend(['\\', other]),
+                            None => return Err(format!("unclosed '{{' in template {t:?}")),
+                        },
                         Some(ch) => name.push(ch),
                         None => return Err(format!("unclosed '{{' in template {t:?}")),
                     }
@@ -594,7 +716,7 @@ fn parse_template(t: &str, header: &[String], allow_row: bool) -> Result<Vec<Tpl
                     }
                     parts.push(TplPart::Row);
                 } else {
-                    parts.push(TplPart::Col(resolve_col(&name, header)?));
+                    parts.push(TplPart::Col(resolve(&name)?));
                 }
             }
             '}' => return Err(format!("unbalanced '}}' in template {t:?}")),
@@ -610,67 +732,139 @@ fn parse_template(t: &str, header: &[String], allow_row: bool) -> Result<Vec<Tpl
     Ok(parts)
 }
 
-/// Generate the term a spec produces for one row. `Ok(None)` = NULL (an empty referenced
-/// cell): the triple — or the whole row, for a subject — is skipped, per R2RML.
-fn gen_term(
-    spec: &TermSpec,
-    row: &[String],
+/// Calls `emit` with every string that `value` gives for one record. A NULL in it gives none,
+/// and several values give one string per combination. Values are encoded for `iri`.
+fn each_text(
+    value: &ValueSpec,
+    row: &Record,
     row_num: u64,
-    base: Option<&str>,
-) -> Result<Option<GenTerm>, String> {
-    let raw = match &spec.value {
-        ValueSpec::Constant(t) => return Ok(Some(t.clone())),
-        ValueSpec::Column(i) => {
-            let v = &row[*i];
-            if v.is_empty() {
-                return Ok(None);
-            }
-            v.clone()
+    iri: Option<IriKind>,
+    emit: &mut dyn FnMut(String) -> Result<(), String>,
+) -> Result<(), String> {
+    let parts = match value {
+        ValueSpec::Constant(GenTerm::Iri(v) | GenTerm::Blank(v) | GenTerm::Lit { value: v, .. }) => {
+            return emit(v.clone())
         }
-        ValueSpec::Template(parts) => {
-            // IRI term maps percent-encode each SUBSTITUTED value (never the fixed text);
-            // literal/blank-node maps substitute raw values.
-            let encode = spec.kind == TermKind::Iri;
-            let mut out = String::new();
-            for p in parts {
-                match p {
-                    TplPart::Text(t) => out.push_str(t),
-                    TplPart::Row => out.push_str(&row_num.to_string()),
-                    TplPart::Col(i) => {
-                        let v = &row[*i];
-                        if v.is_empty() {
-                            return Ok(None);
-                        }
-                        if encode {
-                            out.push_str(&iri_safe(v));
-                        } else {
-                            out.push_str(v);
-                        }
+        ValueSpec::Column(i) => {
+            return (0..row.count(*i)).try_for_each(|k| emit(row.text(*i, k).to_owned()))
+        }
+        ValueSpec::Template(parts) => parts,
+    };
+    let mut combinations: usize = 1;
+    for p in parts {
+        if let TplPart::Col(i) = p {
+            combinations = combinations.saturating_mul(row.count(*i));
+        }
+    }
+    if combinations > json::MAX_VALUES {
+        return Err(format!("a template gives more than {} values for record {row_num}", json::MAX_VALUES));
+    }
+    for combination in 0..combinations {
+        // The number of the combination, read as one digit per reference; the last one turns fastest.
+        let mut left = combinations;
+        let mut rest = combination;
+        let mut out = String::new();
+        for p in parts {
+            match p {
+                TplPart::Text(t) => out.push_str(t),
+                TplPart::Row => out.push_str(&row_num.to_string()),
+                TplPart::Col(i) => {
+                    left /= row.count(*i);
+                    let v = row.text(*i, rest / left);
+                    rest %= left;
+                    // IRI term maps percent-encode each SUBSTITUTED value (never the fixed text);
+                    // literal/blank-node maps substitute raw values.
+                    match iri {
+                        Some(IriKind::Iri) => out.push_str(&iri_safe(v)),
+                        Some(IriKind::Uri) => out.push_str(&percent_encode(v, false)),
+                        _ => out.push_str(v),
                     }
                 }
             }
-            out
         }
-    };
-    Ok(Some(match &spec.kind {
-        TermKind::Iri => {
+        emit(out)?;
+    }
+    Ok(())
+}
+
+/// Calls `emit` with every term that a spec generates for one record. None at all is a NULL:
+/// the triple — or the whole record, for a subject — is skipped, per R2RML.
+fn each_term(
+    spec: &TermSpec,
+    row: &Record,
+    row_num: u64,
+    base: Option<&str>,
+    emit: &mut dyn FnMut(GenTerm) -> Result<(), String>,
+) -> Result<(), String> {
+    if let ValueSpec::Constant(t) = &spec.value {
+        return emit(t.clone());
+    }
+    let literal = |value, datatype, lang| GenTerm::Lit { value, datatype, lang };
+    match &spec.kind {
+        TermKind::Iri(kind) => each_text(&spec.value, row, row_num, Some(*kind), &mut |raw| {
             let iri = if raw.contains(':') || base.is_none() {
                 raw
             } else {
                 format!("{}{raw}", base.unwrap_or_default())
             };
             check_iri(&iri)?;
-            GenTerm::Iri(iri)
+            if matches!(kind, IriKind::Uri | IriKind::UnsafeUri) && !iri.is_ascii() {
+                return Err(format!("generated URI {iri:?} has characters outside ASCII"));
+            }
+            emit(GenTerm::Iri(iri))
+        }),
+        TermKind::Blank => {
+            each_text(&spec.value, row, row_num, None, &mut |raw| emit(GenTerm::Blank(blank_label(&raw))))
         }
-        TermKind::Blank => GenTerm::Blank(blank_label(&raw)),
-        TermKind::LitPlain => GenTerm::Lit { value: raw, datatype: None, lang: None },
-        TermKind::LitTyped(dt) => GenTerm::Lit { value: raw, datatype: Some(dt.clone()), lang: None },
-        TermKind::LitLang(l) => GenTerm::Lit { value: raw, datatype: None, lang: Some(l.clone()) },
-        TermKind::LitInfer => {
+        TermKind::LitNatural => match &spec.value {
+            ValueSpec::Column(i) => (0..row.count(*i)).try_for_each(|k| {
+                emit(match row.typed(*i, k) {
+                    Some((dt, text)) => literal(text.to_owned(), Some(dt.to_owned()), None),
+                    None => literal(row.text(*i, k).to_owned(), None, None),
+                })
+            }),
+            value => each_text(value, row, row_num, None, &mut |raw| emit(literal(raw, None, None))),
+        },
+        TermKind::LitPlain => {
+            each_text(&spec.value, row, row_num, None, &mut |raw| emit(literal(raw, None, None)))
+        }
+        TermKind::LitTyped(dt) => each_text(&spec.value, row, row_num, None, &mut |raw| {
+            emit(literal(raw, Some(dt.clone()), None))
+        }),
+        TermKind::LitLang(l) => each_text(&spec.value, row, row_num, None, &mut |raw| {
+            emit(literal(raw, None, Some(l.clone())))
+        }),
+        TermKind::LitDatatypeMap(map) => each_term(map, row, row_num, base, &mut |t| match t {
+            GenTerm::Iri(dt) => each_text(&spec.value, row, row_num, None, &mut |raw| {
+                emit(literal(raw, (dt != XSD_STRING).then(|| dt.clone()), None))
+            }),
+            other => Err(format!("datatype map generated a non-IRI term {other:?} on row {row_num}")),
+        }),
+        TermKind::LitLanguageMap(map) => {
+            each_text(&map.value, row, row_num, None, &mut |lang| {
+                check_language(&lang)?;
+                each_text(&spec.value, row, row_num, None, &mut |raw| {
+                    emit(literal(raw, None, Some(lang.clone())))
+                })
+            })
+        }
+        TermKind::LitInfer => each_text(&spec.value, row, row_num, None, &mut |raw| {
             let dt = infer_datatype(&raw).map(str::to_owned);
-            GenTerm::Lit { value: raw, datatype: dt, lang: None }
-        }
-    }))
+            emit(literal(raw, dt, None))
+        }),
+    }
+}
+
+/// A language tag as N-Triples writes it: letters, then parts of letters and digits.
+fn check_language(tag: &str) -> Result<(), String> {
+    let mut parts = tag.split('-');
+    let ok = parts.next().is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphabetic()))
+        && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric()));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("invalid language tag {tag:?}"))
+    }
 }
 
 /// What one scope's graph maps generated for one row.
@@ -690,27 +884,31 @@ struct GraphSet {
 /// graph a sibling map — or the other side of that union — generated.
 fn gen_graphs(
     specs: &[TermSpec],
-    row: &[String],
+    row: &Record,
     row_num: u64,
     base: Option<&str>,
 ) -> Result<GraphSet, String> {
     let mut labels: Vec<String> = Vec::with_capacity(specs.len());
     let mut null_seen = false;
     for spec in specs {
-        let Some(t) = gen_term(spec, row, row_num, base)? else {
-            null_seen = true;
-            continue;
-        };
-        let label = match t {
-            GenTerm::Iri(i) if i == RR_DEFAULT_GRAPH => String::new(),
-            GenTerm::Iri(i) => format!("<{i}>"),
-            other => {
-                return Err(format!("graph map generated a non-IRI term {other:?} on row {row_num}"))
+        let mut any = false;
+        each_term(spec, row, row_num, base, &mut |t| {
+            let label = match t {
+                GenTerm::Iri(i) if i == RR_DEFAULT_GRAPH || i.strip_prefix(RML) == Some("defaultGraph") => {
+                    String::new()
+                }
+                GenTerm::Iri(i) => format!("<{i}>"),
+                other => {
+                    return Err(format!("graph map generated a non-IRI term {other:?} on row {row_num}"))
+                }
+            };
+            any = true;
+            if !labels.contains(&label) {
+                labels.push(label);
             }
-        };
-        if !labels.contains(&label) {
-            labels.push(label);
-        }
+            Ok(())
+        })?;
+        null_seen |= !any;
     }
     Ok(GraphSet { labels, null_seen })
 }
@@ -754,24 +952,56 @@ fn push_stmt(out: &mut String, s: &str, p: &str, o: &str, graphs: &[String]) {
     }
 }
 
-/// Emit the N-Triples (or, with graph maps, N-Quads) lines one CSV row generates under a
+/// The key tuples that `values` give for one record. A NULL in any of them gives no tuple (SQL
+/// join semantics), and several values give one tuple per combination.
+fn join_keys(values: &[ValueSpec], row: &Record, row_num: u64) -> Result<Vec<Vec<String>>, String> {
+    let mut keys: Vec<Vec<String>> = vec![Vec::with_capacity(values.len())];
+    for value in values {
+        let mut next = Vec::new();
+        each_text(value, row, row_num, None, &mut |text| {
+            if next.len() + keys.len() > json::MAX_VALUES {
+                return Err(format!("a join gives more than {} keys for record {row_num}", json::MAX_VALUES));
+            }
+            for key in &keys {
+                let mut key = key.clone();
+                key.push(text.clone());
+                next.push(key);
+            }
+            Ok(())
+        })?;
+        keys = next;
+    }
+    Ok(keys)
+}
+
+/// Emit the N-Triples (or, with graph maps, N-Quads) lines one record generates under a
 /// compiled map.
-fn emit_row(map: &CompiledMap, row: &[String], row_num: u64, out: &mut String) -> Result<(), String> {
-    if row.len() != map.width {
+fn emit_row(map: &CompiledMap, row: &Record, row_num: u64, out: &mut String) -> Result<(), String> {
+    if row.width() != map.width {
         return Err(format!(
             "ragged CSV row {row_num}: {} field(s), header has {}",
-            row.len(),
+            row.width(),
             map.width
         ));
     }
     let base = map.base.as_deref();
-    let Some(subj) = gen_term(&map.subject, row, row_num, base)? else {
+    let mut subjects: Vec<String> = Vec::with_capacity(1);
+    each_term(&map.subject, row, row_num, base, &mut |t| {
+        if matches!(t, GenTerm::Lit { .. }) {
+            return Err(format!("subject map generated a literal on row {row_num}"));
+        }
+        subjects.push(nt_term(&t));
+        Ok(())
+    })?;
+    if subjects.is_empty() {
         return Ok(()); // NULL subject: the whole row generates nothing.
-    };
-    if matches!(subj, GenTerm::Lit { .. }) {
-        return Err(format!("subject map generated a literal on row {row_num}"));
     }
-    let s_nt = nt_term(&subj);
+    let too_much = |out: &String| {
+        if out.len() > MAX_RECORD_OUTPUT {
+            return Err(format!("record {row_num} generates more than {MAX_RECORD_OUTPUT} bytes of statements"));
+        }
+        Ok(())
+    };
     let s_graphs = gen_graphs(&map.graphs, row, row_num, base)?;
     // Class and provenance triples are scoped by the subject map's graph set alone. An empty
     // set means the default graph — UNLESS graph maps were declared and every one generated
@@ -779,17 +1009,18 @@ fn emit_row(map: &CompiledMap, row: &[String], row_num: u64, out: &mut String) -
     // rule R2RML gives a NULL object, never a silent default-graph fallback that would put data
     // somewhere the mapping did not ask for).
     if !(s_graphs.labels.is_empty() && s_graphs.null_seen) {
-        for cls in &map.classes {
-            push_stmt(out, &s_nt, RDF_TYPE_NT, cls, &s_graphs.labels);
-        }
-        if let Some(prefix) = &map.provenance {
-            push_stmt(
-                out,
-                &s_nt,
-                &format!("<{PROV_WAS_DERIVED_FROM}>"),
-                &format!("<{prefix}{row_num}>"),
-                &s_graphs.labels,
-            );
+        let provenance = map
+            .provenance
+            .as_ref()
+            .map(|prefix| (format!("<{PROV_WAS_DERIVED_FROM}>"), format!("<{prefix}{row_num}>")));
+        for s_nt in &subjects {
+            for cls in &map.classes {
+                push_stmt(out, s_nt, RDF_TYPE_NT, cls, &s_graphs.labels);
+            }
+            if let Some((p_nt, o_nt)) = &provenance {
+                push_stmt(out, s_nt, p_nt, o_nt, &s_graphs.labels);
+            }
+            too_much(out)?;
         }
     }
     for pom in &map.poms {
@@ -800,47 +1031,44 @@ fn emit_row(map: &CompiledMap, row: &[String], row_num: u64, out: &mut String) -
         }
         let mut preds: Vec<String> = Vec::with_capacity(pom.predicates.len());
         for p in &pom.predicates {
-            match gen_term(p, row, row_num, base)? {
-                None => {}
-                Some(GenTerm::Iri(i)) => preds.push(format!("<{i}>")),
-                Some(other) => {
-                    return Err(format!("predicate map generated a non-IRI term {other:?} on row {row_num}"))
+            each_term(p, row, row_num, base, &mut |t| match t {
+                GenTerm::Iri(i) => {
+                    preds.push(format!("<{i}>"));
+                    Ok(())
                 }
-            }
+                other => Err(format!("predicate map generated a non-IRI term {other:?} on row {row_num}")),
+            })?;
         }
         if preds.is_empty() {
             continue;
         }
+        // A NULL object skips its own triples only.
+        let mut push = |object: &GenTerm| {
+            let o_nt = nt_term(object);
+            for s_nt in &subjects {
+                for p_nt in &preds {
+                    push_stmt(out, s_nt, p_nt, &o_nt, &graphs);
+                }
+                too_much(out)?;
+            }
+            Ok(())
+        };
         for o in &pom.objects {
             match o {
-                ObjectSpec::Term(spec) => {
-                    let Some(obj) = gen_term(spec, row, row_num, base)? else {
-                        continue; // NULL object: skip this triple only.
-                    };
-                    let o_nt = nt_term(&obj);
-                    for p_nt in &preds {
-                        push_stmt(out, &s_nt, p_nt, &o_nt, &graphs);
-                    }
-                }
+                ObjectSpec::Term(spec) => each_term(spec, row, row_num, base, &mut |t| push(&t))?,
                 ObjectSpec::Ref(join) => {
-                    // SQL join semantics: a NULL (empty) child key cell matches no parent row.
-                    let mut key: Vec<String> = Vec::with_capacity(join.child.len());
-                    for &i in &join.child {
-                        if row[i].is_empty() {
-                            break;
-                        }
-                        key.push(row[i].clone());
-                    }
-                    if key.len() != join.child.len() {
-                        continue;
-                    }
-                    let Some(parents) = join.index.get(&key) else { continue };
-                    for parent in parents {
-                        let o_nt = nt_term(parent);
-                        for p_nt in &preds {
-                            push_stmt(out, &s_nt, p_nt, &o_nt, &graphs);
+                    let keys = join_keys(&join.child, row, row_num)?;
+                    let mut parents: Vec<&GenTerm> = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    for key in &keys {
+                        for parent in join.index.get(key).into_iter().flatten() {
+                            // Several keys of one record can lead to the same parent.
+                            if keys.len() == 1 || seen.insert(nt_term(parent)) {
+                                parents.push(parent);
+                            }
                         }
                     }
+                    parents.into_iter().try_for_each(&mut push)?;
                 }
             }
         }
@@ -852,11 +1080,55 @@ fn emit_row(map: &CompiledMap, row: &[String], row_num: u64, out: &mut String) -
 // Streaming: CSV rows → N-Triples chunks → `Read`
 // ---------------------------------------------------------------------------------------------
 
-/// A stream of already-parsed CSV records — the one row-source type the compiler and the
-/// emitter share, so a table can be pre-scanned (join index) and streamed (emission) alike.
-type RowIter = Box<dyn Iterator<Item = Result<Vec<String>, String>> + Send>;
+/// A stream of already-parsed records — the one row-source type the compiler and the
+/// emitter share, so a source can be pre-scanned (join index) and streamed (emission) alike.
+type RowIter = Box<dyn Iterator<Item = Result<Record, String>> + Send>;
 
-/// Iterator adapter: each CSV data row becomes one N-Triples/N-Quads chunk (possibly empty).
+/// An opened source whose references are still being resolved. Its records are read only after
+/// that, because a JSON record has one column per reference.
+struct Source {
+    input: Input,
+    /// Values that count as NULL (`rml:null`), next to the ones that the format has.
+    nulls: Vec<String>,
+}
+
+enum Input {
+    Csv { header: Vec<String>, rows: RowIter },
+    Json(json::JsonSource),
+}
+
+impl Source {
+    fn csv<R: Read + Send + 'static>(header: Vec<String>, rows: CsvRows<R>) -> Result<Source, String> {
+        check_header(&header)?;
+        let rows = Box::new(rows.map(|r| r.map(Record::Text)));
+        Ok(Source { input: Input::Csv { header, rows }, nulls: Vec::new() })
+    }
+
+    /// The column that a reference of the mapping means.
+    fn resolve(&mut self, reference: &str) -> Result<usize, String> {
+        match &mut self.input {
+            Input::Csv { header, .. } => resolve_col(reference, header),
+            Input::Json(source) => source.resolve(reference),
+        }
+    }
+
+    fn width(&self) -> usize {
+        match &self.input {
+            Input::Csv { header, .. } => header.len(),
+            Input::Json(source) => source.width(),
+        }
+    }
+
+    fn into_rows(self) -> Result<RowIter, String> {
+        let rows = match self.input {
+            Input::Csv { rows, .. } => rows,
+            Input::Json(source) => source.rows()?,
+        };
+        Ok(without_nulls(rows, self.nulls))
+    }
+}
+
+/// Iterator adapter: each record becomes one N-Triples/N-Quads chunk (possibly empty).
 struct MappedRows {
     rows: RowIter,
     map: CompiledMap,
@@ -945,13 +1217,17 @@ struct DirectOpts {
 
 /// Compile the direct mapping of one CSV header.
 fn compile_direct(header: &[String], table: &str, opts: &DirectOpts) -> Result<CompiledMap, String> {
+    let mut resolve = |name: &str| resolve_col(name, header);
     check_header(header)?;
     let t_enc = iri_safe(table);
     let tpl = match &opts.template {
         Some(t) => t.clone(),
         None => format!("{}{t_enc}/row/{{_row}}", opts.base),
     };
-    let subject = TermSpec { value: ValueSpec::Template(parse_template(&tpl, header, true)?), kind: TermKind::Iri };
+    let subject = TermSpec {
+        value: ValueSpec::Template(parse_template(&tpl, &mut resolve, true)?),
+        kind: TermKind::Iri(IriKind::Iri),
+    };
     let classes: Vec<String> = match &opts.class {
         None => vec![format!("{}{t_enc}", opts.base)],
         Some(None) => Vec::new(),
@@ -968,7 +1244,7 @@ fn compile_direct(header: &[String], table: &str, opts: &DirectOpts) -> Result<C
             let pred = format!("{}{t_enc}#{}", opts.base, iri_safe(col));
             check_iri(&pred)?;
             Ok(CompiledPom {
-                predicates: vec![TermSpec { value: ValueSpec::Constant(GenTerm::Iri(pred)), kind: TermKind::Iri }],
+                predicates: vec![constant_spec(GenTerm::Iri(pred))],
                 objects: vec![ObjectSpec::Term(TermSpec {
                     value: ValueSpec::Column(i),
                     kind: if opts.infer { TermKind::LitInfer } else { TermKind::LitPlain },
@@ -1013,27 +1289,25 @@ fn check_header(header: &[String]) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// R2RML (materializing subset over CSV logical tables)
+// Mappings: R2RML over CSV tables, and RML over CSV and JSON files
 // ---------------------------------------------------------------------------------------------
 
 /// The mapping document as a subject→(predicate, object) adjacency over full IRIs — small
-/// (a mapping file), so materialising it wholesale via one engine query is fine.
+/// (a mapping file), so materialising it wholesale via one engine query is fine. A term of
+/// either RML vocabulary is stored under the R2RML name with the same local part.
 struct RrGraph {
     adj: HashMap<String, Vec<(String, oxrdf::Term)>>,
 }
 
-/// The `rr:` local names this subset implements. Any OTHER `rr:` predicate in the mapping is
-/// a loud error (fail-closed): `rr:sqlQuery`, `rr:sqlVersion`, `rr:inverseExpression`, … are
-/// all rejected, never silently skipped.
-const RR_SUPPORTED: &[&str] = &[
-    "logicalTable",
-    "tableName",
+/// The terms that R2RML and both versions of RML share. Any OTHER term of these vocabularies in
+/// a mapping is a loud error (fail-closed): `rr:sqlQuery`, `rr:inverseExpression`,
+/// `rml:logicalTarget`, … are all rejected, never silently skipped.
+const SHARED_TERMS: &[&str] = &[
     "subjectMap",
     "subject",
     "class",
     "termType",
     "template",
-    "column",
     "constant",
     "predicateObjectMap",
     "predicateMap",
@@ -1050,6 +1324,49 @@ const RR_SUPPORTED: &[&str] = &[
     "graphMap",
     "graph",
 ];
+/// The supported terms that only R2RML has.
+const RR_TERMS: &[&str] = &["logicalTable", "tableName", "column"];
+/// The supported terms that only RML has.
+const RML_TERMS: &[&str] = &[
+    "logicalSource",
+    "source",
+    "path",
+    "root",
+    "null",
+    "encoding",
+    "compression",
+    "referenceFormulation",
+    "iterator",
+    "reference",
+    "baseIRI",
+    "datatypeMap",
+    "languageMap",
+    "childMap",
+    "parentMap",
+];
+
+/// The local name of a term of R2RML or RML, after checking that it is supported.
+fn mapping_term(iri: &str) -> Result<Option<&str>, String> {
+    let (local, own) = if let Some(local) = iri.strip_prefix(RR) {
+        (local, RR_TERMS)
+    } else if let Some(local) = iri.strip_prefix(RML).or_else(|| iri.strip_prefix(RML_V1)) {
+        (local, RML_TERMS)
+    } else {
+        return Ok(None);
+    };
+    // Terms of modules, such as `http://w3id.org/rml/star/…`, never match a local name.
+    if SHARED_TERMS.contains(&local) || own.contains(&local) {
+        return Ok(Some(local));
+    }
+    Err(if iri.starts_with(RR) {
+        format!(
+            "unsupported R2RML construct rr:{local} — this materializing subset covers CSV logical tables only \
+             (no rr:sqlQuery / rr:sqlVersion / rr:inverseExpression: SQL-connection R2RML is out of scope)"
+        )
+    } else {
+        format!("unsupported RML construct rml:{local}")
+    })
+}
 
 impl RrGraph {
     /// Values of `pred` on `node` (node key = the term's N-Triples-ish display form).
@@ -1067,13 +1384,41 @@ impl RrGraph {
         }
         Ok(first)
     }
+
+    /// [`RrGraph::prop1`] for a property whose value is a literal.
+    fn text1(&self, node: &str, pred: &str) -> Result<Option<String>, String> {
+        self.prop1(node, pred)?.map(|t| lit_value(t, &format!("rr:{pred}"))).transpose()
+    }
 }
 
-/// A parsed R2RML mapping: the adjacency + each triples map's node key and CSV table name.
-struct R2rmlMapping {
+/// Where the records of a triples map come from.
+#[derive(Clone, Debug, PartialEq)]
+enum Logical {
+    /// `rr:logicalTable` with `rr:tableName`, without the `"` around a delimited name.
+    Table(String),
+    /// `rml:logicalSource` with a file.
+    File { file: String, format: Format, nulls: Vec<String> },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Format {
+    Csv,
+    Json { iterator: Option<String> },
+}
+
+impl std::fmt::Display for Logical {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Logical::Table(name) => write!(f, "table {name:?}"),
+            Logical::File { file, .. } => write!(f, "source {file:?}"),
+        }
+    }
+}
+
+/// A parsed mapping: the adjacency + each triples map's node key and logical source.
+struct Mapping {
     rr: RrGraph,
-    /// (triples-map node key, logical table name — surrounding `"` stripped).
-    tms: Vec<(String, String)>,
+    tms: Vec<(String, Logical)>,
 }
 
 fn term_key(t: &oxrdf::Term) -> String {
@@ -1094,134 +1439,271 @@ fn iri_value(t: &oxrdf::Term, what: &str) -> Result<String, String> {
     }
 }
 
-/// Parse an R2RML mapping document (Turtle) into [`R2rmlMapping`], failing loudly on any
-/// `rr:` construct outside the supported materializing-CSV subset.
-fn parse_r2rml(mapping_ttl: &str) -> Result<R2rmlMapping, String> {
+/// The local name of a constant of the mapping vocabularies, such as `rr:IRI` or `ql:CSV`.
+fn vocabulary_value(t: &oxrdf::Term, what: &str) -> Result<String, String> {
+    let iri = iri_value(t, what)?;
+    [RR, RML, RML_V1, QL]
+        .iter()
+        .find_map(|ns| iri.strip_prefix(ns))
+        .map(str::to_owned)
+        .ok_or_else(|| format!("unsupported {what} {iri}"))
+}
+
+/// Parse an R2RML or RML mapping document (Turtle) into a [`Mapping`], failing loudly on any
+/// construct outside the supported subset.
+fn parse_mapping(mapping_ttl: &str) -> Result<Mapping, String> {
     // Resolve relative IRIs (the conventional `<#TriplesMap1>` style) against the same base
     // the W3C R2RML test suite uses; map-node identity is internal, so the exact base is
     // immaterial to the generated triples.
     let g = sparq_core::Graph::load_str_with_base(mapping_ttl, "turtle", "http://example.com/base/")
-        .map_err(|e| format!("parsing R2RML mapping: {e}"))?;
+        .map_err(|e| format!("parsing mapping: {e}"))?;
     let res = sparq_engine::query(&g, "SELECT ?s ?p ?o WHERE { ?s ?p ?o }")
-        .map_err(|e| format!("reading R2RML mapping graph: {e}"))?;
+        .map_err(|e| format!("reading mapping graph: {e}"))?;
+    // The parser labels blank nodes at random. Number them instead, so that one mapping always
+    // writes its statements in the same order.
+    let mut numbers: HashMap<oxrdf::BlankNode, usize> = HashMap::new();
+    let mut numbered = |term: &oxrdf::Term| match term {
+        oxrdf::Term::BlankNode(b) => {
+            let next = numbers.len();
+            let number = *numbers.entry(b.clone()).or_insert(next);
+            oxrdf::BlankNode::new_unchecked(format!("m{number:08}")).into()
+        }
+        other => other.clone(),
+    };
     let mut adj: HashMap<String, Vec<(String, oxrdf::Term)>> = HashMap::new();
     for row in &res.rows {
         let (Some(Some(s)), Some(Some(p)), Some(Some(o))) = (row.first(), row.get(1), row.get(2)) else {
             return Err("unexpected unbound value in mapping graph".into());
         };
         let p_iri = iri_value(p, "predicate")?;
-        if let Some(local) = p_iri.strip_prefix(RR) {
-            if !RR_SUPPORTED.contains(&local) {
-                return Err(format!(
-                    "unsupported R2RML construct rr:{local} — this materializing subset covers CSV logical tables only \
-                     (no rr:sqlQuery / rr:sqlVersion / rr:inverseExpression: SQL-connection R2RML is out of scope)"
-                ));
-            }
-        }
-        adj.entry(term_key(s)).or_default().push((p_iri, o.clone()));
+        let p_iri = mapping_term(&p_iri)?.map(|local| format!("{RR}{local}")).unwrap_or(p_iri);
+        adj.entry(term_key(&numbered(s))).or_default().push((p_iri, numbered(o)));
     }
     let rr = RrGraph { adj };
-    // A triples map is any resource with an rr:logicalTable (R2RML's structural definition).
-    let mut tms: Vec<(String, String)> = Vec::new();
+    // A triples map is any resource with an rr:logicalTable (R2RML's structural definition), or
+    // with an rml:logicalSource.
+    let mut tms: Vec<(String, Logical)> = Vec::new();
     let mut keys: Vec<&String> = rr.adj.keys().collect();
     keys.sort(); // deterministic emission order
     for node in keys {
-        let Some(lt) = rr.prop1(node, "logicalTable")? else { continue };
-        let lt_key = term_key(lt);
-        let name = rr
-            .prop1(&lt_key, "tableName")?
-            .ok_or_else(|| format!("logical table of {node} has no rr:tableName (CSV logical tables only)"))?;
-        let name = lit_value(name, "rr:tableName")?;
-        let name = name.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(&name).to_owned();
-        tms.push((node.clone(), name));
+        let logical = match (rr.prop1(node, "logicalTable")?, rr.prop1(node, "logicalSource")?) {
+            (Some(lt), None) => logical_table(&rr, node, &term_key(lt))?,
+            (None, Some(ls)) => logical_source(&rr, node, &term_key(ls))?,
+            (Some(_), Some(_)) => {
+                return Err(format!("triples map {node} has both rr:logicalTable and rml:logicalSource"))
+            }
+            (None, None) => {
+                if let Some(p) = ["subjectMap", "predicateObjectMap"].iter().find(|p| rr.props(node, p).next().is_some())
+                {
+                    return Err(format!("{node} has rr:{p}, but no rr:logicalTable or rml:logicalSource"));
+                }
+                continue;
+            }
+        };
+        tms.push((node.clone(), logical));
     }
-    Ok(R2rmlMapping { rr, tms })
+    // A mapping in a language that is not known here must not pass for one that generates nothing.
+    // An empty document does generate nothing (W3C test case R2RMLTC0000).
+    if tms.is_empty() && !res.rows.is_empty() {
+        return Err("the mapping has no triples map (nothing in it has rr:logicalTable or rml:logicalSource)".into());
+    }
+    Ok(Mapping { rr, tms })
 }
 
-/// Build the [`TermSpec`] of one term-map node. `pos`: 0 = subject, 1 = predicate, 2 = object,
-/// 3 = graph (drives the R2RML default term type + which properties are legal).
-fn term_spec(
-    rr: &RrGraph,
-    node: &str,
-    pos: u8,
-    header: &[String],
-) -> Result<TermSpec, String> {
-    let template = rr.prop1(node, "template")?.map(|t| lit_value(t, "rr:template")).transpose()?;
-    let column = rr.prop1(node, "column")?.map(|t| lit_value(t, "rr:column")).transpose()?;
-    let constant = rr.prop1(node, "constant")?.cloned();
-    let n_kinds = [template.is_some(), column.is_some(), constant.is_some()].iter().filter(|b| **b).count();
-    if n_kinds != 1 {
-        return Err(format!("term map {node} must have exactly one of rr:template / rr:column / rr:constant (found {n_kinds})"));
+fn logical_table(rr: &RrGraph, node: &str, lt: &str) -> Result<Logical, String> {
+    let name = rr
+        .text1(lt, "tableName")?
+        .ok_or_else(|| format!("logical table of {node} has no rr:tableName (CSV logical tables only)"))?;
+    Ok(Logical::Table(name.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(&name).to_owned()))
+}
+
+/// An `rml:logicalSource`: `rml:source` is the name of a file, or a resource with an `rml:path`.
+fn logical_source(rr: &RrGraph, node: &str, ls: &str) -> Result<Logical, String> {
+    let source =
+        rr.prop1(ls, "source")?.ok_or_else(|| format!("logical source of {node} has no rml:source"))?;
+    let mut nulls = Vec::new();
+    let file = match source {
+        oxrdf::Term::Literal(l) => l.value().to_owned(),
+        other => {
+            let source = term_key(other);
+            for null in rr.props(&source, "null") {
+                nulls.push(lit_value(null, "rml:null")?);
+            }
+            nulls.sort();
+            for (property, supported) in
+                [("encoding", &["UTF-8"] as &[&str]), ("compression", &["none", "gzip"])]
+            {
+                if let Some(value) = rr.prop1(&source, property)? {
+                    let value = vocabulary_value(value, &format!("rml:{property}"))?;
+                    if !supported.contains(&value.as_str()) {
+                        return Err(format!("unsupported rml:{property} rml:{value} of {node}"));
+                    }
+                }
+            }
+            // `rml:root` says where a relative path starts. Files are given on the command line,
+            // so the path only has to tell them apart.
+            rr.text1(&source, "path")?.ok_or_else(|| {
+                format!("rml:source of {node} has to be a file name, or a resource with an rml:path")
+            })?
+        }
+    };
+    let iterator = rr.text1(ls, "iterator")?;
+    let formulation = match rr.prop1(ls, "referenceFormulation")? {
+        Some(t) => vocabulary_value(t, "rml:referenceFormulation")?,
+        None if json::is_json(&file) => "JSONPath".to_owned(),
+        None => "CSV".to_owned(),
+    };
+    let format = match formulation.as_str() {
+        "JSONPath" => Format::Json { iterator },
+        "CSV" if iterator.is_none() => Format::Csv,
+        "CSV" => return Err(format!("the CSV source of {node} must not have an rml:iterator")),
+        other => {
+            return Err(format!("unsupported rml:referenceFormulation {other} of {node} (CSV and JSONPath work)"))
+        }
+    };
+    Ok(Logical::File { file, format, nulls })
+}
+
+/// Where a term map stands, which decides its default term type and which types it may have.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Position {
+    Subject,
+    Predicate,
+    Object,
+    Graph,
+    Datatype,
+    Language,
+}
+
+impl Position {
+    fn name(self) -> &'static str {
+        match self {
+            Position::Subject => "subject",
+            Position::Predicate => "predicate",
+            Position::Object => "object",
+            Position::Graph => "graph",
+            Position::Datatype => "datatype",
+            Position::Language => "language",
+        }
     }
+}
+
+/// Where the value of an expression comes from: exactly one of `rr:template`, `rr:column`
+/// (`rml:reference` in RML) and `rr:constant`.
+fn value_spec(rr: &RrGraph, node: &str, pos: Position, src: &mut Source) -> Result<ValueSpec, String> {
+    let template = rr.text1(node, "template")?;
+    let column = rr.text1(node, "column")?;
+    let reference = rr.text1(node, "reference")?;
+    let constant = rr.prop1(node, "constant")?;
+    let n_kinds = [template.is_some(), column.is_some(), reference.is_some(), constant.is_some()]
+        .iter()
+        .filter(|b| **b)
+        .count();
+    if n_kinds != 1 {
+        return Err(format!(
+            "term map {node} must have exactly one of rr:template / rr:column / rml:reference / rr:constant (found {n_kinds})"
+        ));
+    }
+    if let Some(t) = template {
+        return Ok(ValueSpec::Template(parse_template(&t, &mut |name| src.resolve(name), false)?));
+    }
+    match (column.or(reference), constant) {
+        (Some(name), _) => Ok(ValueSpec::Column(src.resolve(&name)?)),
+        (None, Some(t)) => Ok(ValueSpec::Constant(constant_term(t, pos)?)),
+        (None, None) => Err(format!("term map {node} has no value")),
+    }
+}
+
+/// Build the [`TermSpec`] of one term-map node.
+fn term_spec(rr: &RrGraph, node: &str, pos: Position, src: &mut Source) -> Result<TermSpec, String> {
+    let value = value_spec(rr, node, pos, src)?;
     let datatype = rr.prop1(node, "datatype")?.map(|t| iri_value(t, "rr:datatype")).transpose()?;
-    let language = rr.prop1(node, "language")?.map(|t| lit_value(t, "rr:language")).transpose()?;
+    let language = rr.text1(node, "language")?;
+    let datatype_map = rr.prop1(node, "datatypeMap")?.map(term_key);
+    let language_map = rr.prop1(node, "languageMap")?.map(term_key);
+    if let Some(l) = &language {
+        check_language(l)?;
+    }
     if datatype.is_some() && language.is_some() {
         return Err(format!("term map {node} has both rr:datatype and rr:language"));
     }
-    let term_type = match rr.prop1(node, "termType")? {
-        None => {
-            // R2RML §7.4.1 defaults: object position is a Literal iff the map is
-            // column-valued or carries rr:datatype/rr:language; everything else is an IRI.
-            if pos == 2 && (column.is_some() || datatype.is_some() || language.is_some()) {
-                "Literal".to_owned()
-            } else {
-                "IRI".to_owned()
-            }
-        }
-        Some(t) => {
-            let t = iri_value(t, "rr:termType")?;
-            t.strip_prefix(RR).ok_or_else(|| format!("invalid rr:termType {t}"))?.to_owned()
-        }
-    };
-    if (datatype.is_some() || language.is_some()) && term_type != "Literal" {
+    let typed = [datatype.is_some(), language.is_some(), datatype_map.is_some(), language_map.is_some()]
+        .iter()
+        .filter(|b| **b)
+        .count();
+    if typed > 1 {
+        return Err(format!("term map {node} has more than one datatype or language"));
+    }
+    let explicit = rr.prop1(node, "termType")?.map(|t| vocabulary_value(t, "rr:termType")).transpose()?;
+    let term_type = explicit.clone().unwrap_or_else(|| {
+        // R2RML §7.4.1 defaults: object position is a Literal iff the map is
+        // column-valued or carries rr:datatype/rr:language; everything else is an IRI.
+        let literal = match pos {
+            Position::Object => typed == 1 || matches!(value, ValueSpec::Column(_)),
+            Position::Language => true,
+            _ => false,
+        };
+        if literal { "Literal" } else { "IRI" }.to_owned()
+    });
+    if typed == 1 && term_type != "Literal" {
         return Err(format!("term map {node}: rr:datatype/rr:language require rr:termType rr:Literal"));
     }
     let kind = match term_type.as_str() {
-        "IRI" => TermKind::Iri,
+        "IRI" => TermKind::Iri(IriKind::Iri),
+        "URI" => TermKind::Iri(IriKind::Uri),
+        "UnsafeIRI" => TermKind::Iri(IriKind::UnsafeIri),
+        "UnsafeURI" => TermKind::Iri(IriKind::UnsafeUri),
         "BlankNode" => {
-            if pos == 1 || pos == 3 {
+            if !matches!(pos, Position::Subject | Position::Object) {
                 // R2RML: predicate maps and graph maps must generate IRIs.
-                return Err(format!(
-                    "{} map {node} cannot be a blank node",
-                    if pos == 1 { "predicate" } else { "graph" }
-                ));
+                return Err(format!("{} map {node} cannot be a blank node", pos.name()));
             }
             TermKind::Blank
         }
         "Literal" => {
-            if pos != 2 {
+            if !matches!(pos, Position::Object | Position::Language) {
                 return Err(format!("term map {node}: rr:Literal is only valid in object position"));
             }
-            if let Some(l) = &language {
-                TermKind::LitLang(l.clone())
-            } else if let Some(dt) = &datatype {
-                if dt == XSD_STRING {
-                    TermKind::LitPlain
-                } else {
-                    TermKind::LitTyped(dt.clone())
+            match (datatype, language, datatype_map, language_map) {
+                (Some(dt), ..) if dt == XSD_STRING => TermKind::LitPlain,
+                (Some(dt), ..) => TermKind::LitTyped(dt),
+                (_, Some(l), ..) => TermKind::LitLang(l),
+                (_, _, Some(map), _) => {
+                    TermKind::LitDatatypeMap(Box::new(term_spec(rr, &map, Position::Datatype, src)?))
                 }
-            } else {
-                TermKind::LitPlain
+                (_, _, _, Some(map)) => {
+                    TermKind::LitLanguageMap(Box::new(term_spec(rr, &map, Position::Language, src)?))
+                }
+                _ => TermKind::LitNatural,
             }
         }
         other => return Err(format!("unsupported rr:termType rr:{other}")),
     };
-    let value = if let Some(t) = template {
-        ValueSpec::Template(parse_template(&t, header, false)?)
-    } else if let Some(c) = column {
-        ValueSpec::Column(resolve_col(&c, header)?)
-    } else {
-        ValueSpec::Constant(constant_term(&constant.expect("checked above"), pos)?)
-    };
+    // A constant is the term itself, so an explicit type can only repeat what it is.
+    if let (Some(explicit), ValueSpec::Constant(t)) = (&explicit, &value) {
+        let agrees = match t {
+            GenTerm::Iri(_) => matches!(kind, TermKind::Iri(_)),
+            GenTerm::Blank(_) => matches!(kind, TermKind::Blank),
+            GenTerm::Lit { .. } => explicit == "Literal",
+        };
+        if !agrees {
+            return Err(format!("term map {node}: rr:constant is not of the rr:termType rr:{explicit}"));
+        }
+    }
     Ok(TermSpec { value, kind })
 }
 
+/// The spec of a constant term. Its kind has no effect; the value is the term.
+fn constant_spec(term: GenTerm) -> TermSpec {
+    TermSpec { value: ValueSpec::Constant(term), kind: TermKind::LitPlain }
+}
+
 /// Convert an `rr:constant` (or `rr:subject`/`rr:predicate`/`rr:object` shortcut) value.
-fn constant_term(t: &oxrdf::Term, pos: u8) -> Result<GenTerm, String> {
+fn constant_term(t: &oxrdf::Term, pos: Position) -> Result<GenTerm, String> {
     match t {
         oxrdf::Term::NamedNode(n) => Ok(GenTerm::Iri(n.as_str().to_owned())),
         oxrdf::Term::Literal(l) => {
-            if pos != 2 {
+            if !matches!(pos, Position::Object | Position::Language) {
                 return Err(format!("constant literal {l} is only valid in object position"));
             }
             let lang = l.language().map(str::to_owned);
@@ -1236,93 +1718,86 @@ fn constant_term(t: &oxrdf::Term, pos: u8) -> Result<GenTerm, String> {
     }
 }
 
-/// The subject side of a triples map — `rr:subjectMap` node or the `rr:subject` constant
-/// shortcut (exactly one) — plus its `rr:class`es and its `rr:graphMap`/`rr:graph` set.
-/// Shared by [`compile_tm`] and the join pre-scan, which needs the PARENT's subject map.
-fn subject_of(
-    m: &R2rmlMapping,
-    tm_key: &str,
-    header: &[String],
-) -> Result<(TermSpec, Vec<String>, Vec<TermSpec>), String> {
+/// The subject map of a triples map — its `rr:subjectMap` node or the `rr:subject` constant
+/// shortcut (exactly one). Shared by [`compile_tm`] and the join pre-scan, which needs the
+/// PARENT's subject map.
+fn subject_of(m: &Mapping, tm_key: &str, src: &mut Source) -> Result<TermSpec, String> {
     let rr = &m.rr;
-    let sm = rr.prop1(tm_key, "subjectMap")?;
-    let s_const = rr.prop1(tm_key, "subject")?;
-    match (sm, s_const) {
-        (Some(sm), None) => {
-            let sm_key = term_key(sm);
-            let spec = term_spec(rr, &sm_key, 0, header)?;
-            let mut classes = Vec::new();
-            for c in rr.props(&sm_key, "class") {
-                classes.push(format!("<{}>", iri_value(c, "rr:class")?));
-            }
-            classes.sort();
-            Ok((spec, classes, graph_specs(rr, &sm_key, header)?))
-        }
-        (None, Some(c)) => Ok((
-            TermSpec { value: ValueSpec::Constant(constant_term(c, 0)?), kind: TermKind::Iri },
-            Vec::new(),
-            Vec::new(),
-        )),
+    match (rr.prop1(tm_key, "subjectMap")?, rr.prop1(tm_key, "subject")?) {
+        (Some(sm), None) => term_spec(rr, &term_key(sm), Position::Subject, src),
+        (None, Some(c)) => Ok(constant_spec(constant_term(c, Position::Subject)?)),
         (None, None) => Err(format!("triples map {tm_key} has no rr:subjectMap / rr:subject")),
         (Some(_), Some(_)) => Err(format!("triples map {tm_key} has both rr:subjectMap and rr:subject")),
     }
 }
 
+/// The `rr:class`es of a triples map, serialised and sorted.
+fn classes_of(rr: &RrGraph, subject_map: &str) -> Result<Vec<String>, String> {
+    let mut classes = rr
+        .props(subject_map, "class")
+        .map(|c| Ok(format!("<{}>", iri_value(c, "rr:class")?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    classes.sort();
+    Ok(classes)
+}
+
 /// The `rr:graph` constants + `rr:graphMap` term maps attached to one subject / predicate-object
 /// map node. (sq-u1z86)
-fn graph_specs(rr: &RrGraph, node: &str, header: &[String]) -> Result<Vec<TermSpec>, String> {
+fn graph_specs(rr: &RrGraph, node: &str, src: &mut Source) -> Result<Vec<TermSpec>, String> {
     let mut out: Vec<TermSpec> = Vec::new();
     for g in rr.props(node, "graph") {
-        out.push(TermSpec { value: ValueSpec::Constant(constant_term(g, 3)?), kind: TermKind::Iri });
+        out.push(constant_spec(constant_term(g, Position::Graph)?));
     }
     let mut keys: Vec<String> = rr.props(node, "graphMap").map(term_key).collect();
     keys.sort(); // deterministic emission order
     for key in keys {
-        let spec = term_spec(rr, &key, 3, header)?;
-        if spec.kind != TermKind::Iri {
-            return Err(format!("graph map {key} must generate an IRI"));
-        }
-        out.push(spec);
+        out.push(term_spec(rr, &key, Position::Graph, src)?);
     }
     Ok(out)
 }
 
-/// Opens a CSV logical table by name, returning its header + a fresh row stream. Threading it
-/// through the compiler is what lets a referencing object map pre-scan its PARENT table.
-type TableOpener<'a> = &'a mut dyn FnMut(&str) -> Result<(Vec<String>, RowIter), String>;
+/// The base for relative IRIs of one triples map: its `rml:baseIRI`, or `--base`.
+fn base_of(rr: &RrGraph, tm_key: &str, base: Option<&str>) -> Result<Option<String>, String> {
+    Ok(match rr.prop1(tm_key, "baseIRI")? {
+        Some(t) => Some(iri_value(t, "rml:baseIRI")?),
+        None => base.map(str::to_owned),
+    })
+}
 
-/// Compile one triples map against its CSV header. `provenance` is the `--row-provenance`
-/// row-IRI prefix for THIS table (`None` = off); `open` resolves parent tables for joins.
+/// Opens a logical source. Threading it through the compiler is what lets a referencing object
+/// map pre-scan the source of its PARENT.
+type SourceOpener<'a> = &'a mut dyn FnMut(&Logical) -> Result<Source, String>;
+
+/// Compile one triples map against its source. `provenance` is the `--row-provenance`
+/// row-IRI prefix for THIS source (`None` = off); `open` resolves parent sources for joins.
 fn compile_tm(
-    m: &R2rmlMapping,
+    m: &Mapping,
     tm_key: &str,
-    header: &[String],
+    src: &mut Source,
     base: Option<&str>,
     provenance: Option<&str>,
-    open: TableOpener,
+    open: SourceOpener,
 ) -> Result<CompiledMap, String> {
-    check_header(header)?;
     let rr = &m.rr;
-    let (subject, classes, graphs) = subject_of(m, tm_key, header)?;
+    let subject = subject_of(m, tm_key, src)?;
+    let (classes, graphs) = match rr.prop1(tm_key, "subjectMap")?.map(term_key) {
+        Some(sm) => (classes_of(rr, &sm)?, graph_specs(rr, &sm, src)?),
+        None => (Vec::new(), Vec::new()),
+    };
     let mut poms: Vec<CompiledPom> = Vec::new();
     let mut pom_keys: Vec<String> = rr.props(tm_key, "predicateObjectMap").map(term_key).collect();
     pom_keys.sort(); // deterministic emission order
     for pom_key in pom_keys {
         let mut predicates: Vec<TermSpec> = Vec::new();
         for p in rr.props(&pom_key, "predicate") {
-            predicates.push(TermSpec { value: ValueSpec::Constant(constant_term(p, 1)?), kind: TermKind::Iri });
+            predicates.push(constant_spec(constant_term(p, Position::Predicate)?));
         }
         for pm in rr.props(&pom_key, "predicateMap") {
-            predicates.push(term_spec(rr, &term_key(pm), 1, header)?);
+            predicates.push(term_spec(rr, &term_key(pm), Position::Predicate, src)?);
         }
         let mut objects: Vec<ObjectSpec> = Vec::new();
         for o in rr.props(&pom_key, "object") {
-            let c = constant_term(o, 2)?;
-            let kind = match &c {
-                GenTerm::Iri(_) => TermKind::Iri,
-                _ => TermKind::LitPlain, // kind is unused for constants; value wins
-            };
-            objects.push(ObjectSpec::Term(TermSpec { value: ValueSpec::Constant(c), kind }));
+            objects.push(ObjectSpec::Term(constant_spec(constant_term(o, Position::Object)?)));
         }
         let mut om_keys: Vec<String> = rr.props(&pom_key, "objectMap").map(term_key).collect();
         om_keys.sort(); // deterministic emission order
@@ -1330,14 +1805,14 @@ fn compile_tm(
             // A REFERENCING object map (rr:parentTriplesMap) joins into another table; every
             // other object map is an ordinary term map over this row.
             objects.push(match rr.prop1(&om_key, "parentTriplesMap")?.cloned() {
-                Some(parent) => ObjectSpec::Ref(compile_ref(m, &om_key, &parent, header, base, open)?),
-                None => ObjectSpec::Term(term_spec(rr, &om_key, 2, header)?),
+                Some(parent) => compile_ref(m, tm_key, &om_key, &parent, src, base, open)?,
+                None => ObjectSpec::Term(term_spec(rr, &om_key, Position::Object, src)?),
             });
         }
         if predicates.is_empty() || objects.is_empty() {
             return Err(format!("predicate-object map {pom_key} needs at least one predicate and one object"));
         }
-        poms.push(CompiledPom { predicates, objects, graphs: graph_specs(rr, &pom_key, header)? });
+        poms.push(CompiledPom { predicates, objects, graphs: graph_specs(rr, &pom_key, src)? });
     }
     Ok(CompiledMap {
         subject,
@@ -1345,92 +1820,102 @@ fn compile_tm(
         poms,
         graphs,
         provenance: provenance.map(str::to_owned),
-        base: base.map(str::to_owned),
-        width: header.len(),
+        base: base_of(rr, tm_key, base)?,
+        width: src.width(),
     })
 }
 
+/// One side of a join condition: `rr:child "x"`, or in RML an expression in `rml:childMap`.
+fn join_side(rr: &RrGraph, condition: &str, side: &str, src: &mut Source) -> Result<ValueSpec, String> {
+    let map = rr.prop1(condition, &format!("{side}Map"))?;
+    match (rr.text1(condition, side)?, map) {
+        (Some(reference), None) => Ok(ValueSpec::Column(src.resolve(&reference)?)),
+        (None, Some(map)) => value_spec(rr, &term_key(map), Position::Object, src),
+        (None, None) => Err(format!("join condition {condition} has no rr:{side}")),
+        (Some(_), Some(_)) => Err(format!("join condition {condition} has both rr:{side} and rml:{side}Map")),
+    }
+}
+
 /// (sq-u1z86) Compile a referencing object map into a [`RefJoin`]: resolve the
-/// `rr:joinCondition`s, then PRE-SCAN the parent CSV once into the `key tuple → parent
-/// subjects` hash index the child rows probe as they stream.
+/// `rr:joinCondition`s, then PRE-SCAN the parent source once into the `key tuple → parent
+/// subjects` hash index the child records probe as they stream.
 fn compile_ref(
-    m: &R2rmlMapping,
+    m: &Mapping,
+    tm_key: &str,
     om_key: &str,
     parent: &oxrdf::Term,
-    child_header: &[String],
+    child_src: &mut Source,
     base: Option<&str>,
-    open: TableOpener,
-) -> Result<RefJoin, String> {
+    open: SourceOpener,
+) -> Result<ObjectSpec, String> {
     let rr = &m.rr;
-    for p in ["template", "column", "constant", "datatype", "language", "termType"] {
+    for p in
+        ["template", "column", "reference", "constant", "datatype", "language", "datatypeMap", "languageMap", "termType"]
+    {
         if rr.prop1(om_key, p)?.is_some() {
             return Err(format!("referencing object map {om_key} must not also have rr:{p}"));
         }
     }
     let parent_key = term_key(parent);
-    let parent_table = m
-        .tms
-        .iter()
-        .find(|(k, _)| k == &parent_key)
-        .map(|(_, t)| t.clone())
-        .ok_or_else(|| format!("rr:parentTriplesMap {parent_key} is not a triples map with an rr:logicalTable"))?;
+    let logical = |key: &str| m.tms.iter().find(|(k, _)| k == key).map(|(_, l)| l);
+    let parent_logical = logical(&parent_key).ok_or_else(|| {
+        format!("rr:parentTriplesMap {parent_key} is not a triples map with an rr:logicalTable or rml:logicalSource")
+    })?;
     let mut jc_keys: Vec<String> = rr.props(om_key, "joinCondition").map(term_key).collect();
     jc_keys.sort(); // key-tuple order must be stable across child and parent
+    let parent_base = base_of(rr, &parent_key, base)?;
     if jc_keys.is_empty() {
-        return Err(format!(
-            "referencing object map {om_key} has no rr:joinCondition — this materializing subset needs an \
-             explicit rr:child/rr:parent join (R2RML's condition-free form is a SQL cross join, out of scope)"
-        ));
+        // Without a condition, R2RML runs the child's query alone (§8.1): the parent's subject
+        // map applies to the child's own record. That only makes sense over the same source.
+        if logical(tm_key) != Some(parent_logical) || parent_base != base_of(rr, tm_key, base)? {
+            return Err(format!(
+                "referencing object map {om_key} has no rr:joinCondition, and its parent reads another source"
+            ));
+        }
+        return Ok(ObjectSpec::Term(subject_of(m, &parent_key, child_src)?));
     }
-    let mut child: Vec<usize> = Vec::with_capacity(jc_keys.len());
-    let mut parent_cols: Vec<String> = Vec::with_capacity(jc_keys.len());
+    let mut parent_src =
+        open(parent_logical).map_err(|e| format!("parent logical {parent_logical} of {om_key}: {e}"))?;
+    let subject = subject_of(m, &parent_key, &mut parent_src)?;
+    let mut child: Vec<ValueSpec> = Vec::with_capacity(jc_keys.len());
+    let mut parent_values: Vec<ValueSpec> = Vec::with_capacity(jc_keys.len());
     for jc in &jc_keys {
-        let c = rr.prop1(jc, "child")?.ok_or_else(|| format!("join condition {jc} has no rr:child"))?;
-        let p = rr.prop1(jc, "parent")?.ok_or_else(|| format!("join condition {jc} has no rr:parent"))?;
-        child.push(resolve_col(&lit_value(c, "rr:child")?, child_header)?);
-        parent_cols.push(lit_value(p, "rr:parent")?);
+        child.push(join_side(rr, jc, "child", child_src)?);
+        parent_values.push(join_side(rr, jc, "parent", &mut parent_src)?);
     }
-    let (parent_header, rows) = open(&parent_table)
-        .map_err(|e| format!("parent logical table {parent_table:?} of {om_key}: {e}"))?;
-    check_header(&parent_header)?;
-    let (subject, _, _) = subject_of(m, &parent_key, &parent_header)?;
-    let parent_idx: Vec<usize> =
-        parent_cols.iter().map(|c| resolve_col(c, &parent_header)).collect::<Result<_, String>>()?;
+    let width = parent_src.width();
     let mut index: HashMap<Vec<String>, Vec<GenTerm>> = HashMap::new();
     let mut row_num: u64 = 0;
-    for row in rows {
-        let row = row.map_err(|e| format!("parent table {parent_table:?}: {e}"))?;
+    for row in parent_src.into_rows()? {
+        let row = row.map_err(|e| format!("parent {parent_logical}: {e}"))?;
         row_num += 1;
-        if row.len() != parent_header.len() {
+        if row.width() != width {
             return Err(format!(
-                "ragged CSV row {row_num} in parent table {parent_table:?}: {} field(s), header has {}",
-                row.len(),
-                parent_header.len()
+                "ragged CSV row {row_num} in parent {parent_logical}: {} field(s), header has {width}",
+                row.width()
             ));
         }
         // SQL join semantics: a NULL (empty) key cell joins to nothing, so it never enters
         // the index — and neither does a row whose subject map is itself NULL.
-        let mut key: Vec<String> = Vec::with_capacity(parent_idx.len());
-        for &i in &parent_idx {
-            if row[i].is_empty() {
-                break;
-            }
-            key.push(row[i].clone());
-        }
-        if key.len() != parent_idx.len() {
+        let keys = join_keys(&parent_values, &row, row_num)?;
+        if keys.is_empty() {
             continue;
         }
-        let Some(s) = gen_term(&subject, &row, row_num, base)? else { continue };
-        if matches!(s, GenTerm::Lit { .. }) {
-            return Err(format!("parent subject map generated a literal on row {row_num} of {parent_table:?}"));
-        }
-        let bucket = index.entry(key).or_default();
-        // The same key can repeat; the RDF output is a SET, so identical subjects collapse.
-        if !bucket.contains(&s) {
-            bucket.push(s);
-        }
+        each_term(&subject, &row, row_num, parent_base.as_deref(), &mut |s| {
+            if matches!(s, GenTerm::Lit { .. }) {
+                return Err(format!("parent subject map generated a literal on row {row_num} of {parent_logical}"));
+            }
+            for key in &keys {
+                let bucket = index.entry(key.clone()).or_default();
+                // The same key can repeat; the RDF output is a SET, so identical subjects collapse.
+                if !bucket.contains(&s) {
+                    bucket.push(s.clone());
+                }
+            }
+            Ok(())
+        })?;
     }
-    Ok(RefJoin { child, index: std::sync::Arc::new(index) })
+    Ok(ObjectSpec::Ref(RefJoin { child, index: std::sync::Arc::new(index) }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1459,16 +1944,18 @@ fn die(msg: impl std::fmt::Display) -> ! {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sparq-cli tabular <csv[.gz|.zst|.bz2]> [<name>=<csv> ...] [flags]\n\
-         \n  direct mapping (default):\
+        "usage: sparq-cli tabular <file[.gz|.zst|.bz2]> [<name>=<file> ...] [flags]\n\
+         \n  direct mapping (default, CSV files only):\
          \n    --base <iri>        vocabulary/subject base (default http://example.com/)\
          \n    --template <tpl>    subject IRI template; {{col}} + {{_row}} placeholders\
          \n                        (default <base><table>/row/{{_row}})\
          \n    --class <iri|none>  per-row rdf:type (default <base><table>)\
          \n    --no-infer          disable datatype inference (all cells plain strings)\
-         \n  R2RML:\
-         \n    --mapping <r2rml.ttl>  execute the mapping (CSV logical tables bound by\
-         \n                        rr:tableName = file stem, or explicit <name>=<csv>)\
+         \n  R2RML and RML:\
+         \n    --mapping <map.ttl> execute the mapping (CSV logical tables bound by\
+         \n                        rr:tableName = file stem, or explicit <name>=<csv>;\
+         \n                        JSON and CSV files bound by rml:source = file name, or\
+         \n                        explicit <source>=<file>)\
          \n                        joins (rr:parentTriplesMap + rr:joinCondition) and named\
          \n                        graphs (rr:graphMap/rr:graph -> N-Quads) are supported\
          \n  common:\
@@ -1608,6 +2095,65 @@ fn open_csv(path: &str, sep: u8) -> Result<(Vec<String>, FileRows), String> {
 
 type ChunkIter = Box<dyn Iterator<Item = Result<String, String>> + Send>;
 
+/// Which file an `rml:source` names: the one given as `<source>=<path>` or by the same path,
+/// else the only one with the same file name. A mapping never opens a file by itself.
+fn bind_source(files: &[(Option<String>, String)], source: &str) -> Result<usize, String> {
+    fn plain(path: &str) -> &str {
+        path.trim_start_matches("./")
+    }
+    fn file_name(path: &str) -> &str {
+        path.rsplit(['/', '\\']).next().unwrap_or(path)
+    }
+    let same_path = |i: &usize| match &files[*i] {
+        (Some(name), _) => name == source,
+        (None, path) => plain(path) == plain(source),
+    };
+    let same_name = |i: &usize| files[*i].0.is_none() && file_name(&files[*i].1) == file_name(source);
+    let mut hits: Vec<usize> = (0..files.len()).filter(same_path).collect();
+    if hits.is_empty() {
+        hits = (0..files.len()).filter(same_name).collect();
+    }
+    match hits[..] {
+        [i] => Ok(i),
+        [] => Err(format!("the mapping reads {source:?}: give that file, or {source}=<path>")),
+        _ => Err(format!("the mapping reads {source:?}, which matches several files; say which with {source}=<path>")),
+    }
+}
+
+/// Opens the file behind a logical source.
+fn open_source(logical: &Logical, path: &str, sep: u8) -> Result<Source, String> {
+    let (format, nulls) = match logical {
+        Logical::Table(_) => (&Format::Csv, Vec::new()),
+        Logical::File { format, nulls, .. } => (format, nulls.clone()),
+    };
+    let input = match format {
+        Format::Csv => {
+            let (header, rows) = open_csv(path, sep)?;
+            Source::csv(header, rows)?.input
+        }
+        Format::Json { iterator } => Input::Json(json::JsonSource::new(path, iterator.as_deref())?),
+    };
+    Ok(Source { input, nulls })
+}
+
+/// Drops the values that `rml:null` declares as NULL.
+fn without_nulls(rows: RowIter, nulls: Vec<String>) -> RowIter {
+    if nulls.is_empty() {
+        return rows;
+    }
+    Box::new(rows.map(move |row| {
+        row.map(|mut row| {
+            match &mut row {
+                Record::Text(cells) => cells.iter_mut().filter(|c| nulls.contains(c)).for_each(String::clear),
+                Record::Values(columns) => {
+                    columns.iter_mut().for_each(|c| c.retain(|v| !nulls.contains(&v.text)))
+                }
+            }
+            row
+        })
+    }))
+}
+
 /// Which CSV a logical table name binds to: exact file-stem (or `<name>=<path>`) match first,
 /// then a unique case-insensitive one; ambiguity and misses are loud.
 fn bind_table(bound: &[(String, String)], table: &str) -> Result<usize, String> {
@@ -1648,10 +2194,14 @@ fn build_sources(f: &Flags) -> Result<(Vec<ChunkIter>, bool), String> {
                 provenance: f.row_provenance,
             };
             for (name, path) in &f.files {
+                if json::is_json(path) {
+                    return Err(format!("{path}: a JSON file needs an RML mapping (--mapping <rml.ttl>)"));
+                }
                 let table = name.clone().unwrap_or_else(|| table_stem(path));
                 let (header, rows) = open_csv(path, f.sep)?;
                 let map = compile_direct(&header, &table, &opts).map_err(|e| format!("{path}: {e}"))?;
-                srcs.push(Box::new(MappedRows { rows: Box::new(rows), map, row_num: 0, failed: false }));
+                let rows = Source::csv(header, rows)?.into_rows()?;
+                srcs.push(Box::new(MappedRows { rows, map, row_num: 0, failed: false }));
             }
         }
         Some(mapping_path) => {
@@ -1659,33 +2209,39 @@ fn build_sources(f: &Flags) -> Result<(Vec<ChunkIter>, bool), String> {
             crate::open_reader(mapping_path)
                 .and_then(|mut r| r.read_to_string(&mut ttl))
                 .map_err(|e| format!("reading {mapping_path}: {e}"))?;
-            let m = parse_r2rml(&ttl)?;
-            // Bind each triples map's table name to a CSV path.
+            let m = parse_mapping(&ttl)?;
+            // Bind each triples map's table name or source to a file.
             let bound: Vec<(String, String)> = f
                 .files
                 .iter()
                 .map(|(name, path)| (name.clone().unwrap_or_else(|| table_stem(path)), path.clone()))
                 .collect();
+            let bind = |logical: &Logical| match logical {
+                Logical::Table(name) => bind_table(&bound, name),
+                Logical::File { file, .. } => bind_source(&f.files, file),
+            };
             let mut used = vec![false; bound.len()];
             {
-                // The opener the compiler also uses to PRE-SCAN a join's parent table — which
-                // is why a parent-only CSV counts as "used" and never warns.
-                let sep = f.sep;
-                let mut open = |table: &str| -> Result<(Vec<String>, RowIter), String> {
-                    let idx = bind_table(&bound, table)?;
+                // The opener the compiler also uses to PRE-SCAN a join's parent source — which
+                // is why a parent-only file counts as "used" and never warns.
+                let mut open = |logical: &Logical| -> Result<Source, String> {
+                    let idx = bind(logical)?;
                     used[idx] = true;
-                    let (header, rows) = open_csv(&bound[idx].1, sep)?;
-                    Ok((header, Box::new(rows) as RowIter))
+                    open_source(logical, &bound[idx].1, f.sep)
                 };
-                for (tm_key, table) in &m.tms {
-                    let path = bound[bind_table(&bound, table)?].1.clone();
-                    let (header, rows) = open(table)?;
+                for (tm_key, logical) in &m.tms {
+                    let (table, path) = &bound[bind(logical)?];
+                    let table = match logical {
+                        Logical::Table(name) => name,
+                        Logical::File { .. } => table,
+                    };
+                    let mut src = open(logical)?;
                     let provenance =
                         f.row_provenance.then(|| row_iri_prefix(&base, table)).transpose()?;
-                    let map = compile_tm(&m, tm_key, &header, f.base.as_deref(), provenance.as_deref(), &mut open)
-                        .map_err(|e| format!("{path} (table {table:?}): {e}"))?;
+                    let map = compile_tm(&m, tm_key, &mut src, f.base.as_deref(), provenance.as_deref(), &mut open)
+                        .map_err(|e| format!("{path} ({logical}): {e}"))?;
                     quads |= map.uses_graphs();
-                    srcs.push(Box::new(MappedRows { rows, map, row_num: 0, failed: false }));
+                    srcs.push(Box::new(MappedRows { rows: src.into_rows()?, map, row_num: 0, failed: false }));
                 }
             }
             for (i, (table, path)) in bound.iter().enumerate() {
@@ -1883,7 +2439,8 @@ mod tests {
         let mut all = CsvRows::new(Cursor::new(csv.as_bytes().to_vec()), b',');
         let header = all.next().unwrap().unwrap();
         let map = compile_direct(&header, table, opts).unwrap();
-        let mr = MappedRows { rows: Box::new(all), map, row_num: 0, failed: false };
+        let rows = Source::csv(header, all).unwrap().into_rows().unwrap();
+        let mr = MappedRows { rows, map, row_num: 0, failed: false };
         let mut lines: Vec<String> = Vec::new();
         for chunk in mr {
             lines.extend(chunk.unwrap().lines().map(str::to_owned));
@@ -1962,7 +2519,8 @@ mod tests {
         let mut all = CsvRows::new(Cursor::new(b"a,b\n1\n".to_vec()), b',');
         let header = all.next().unwrap().unwrap();
         let map = compile_direct(&header, "t", &dopts()).unwrap();
-        let err = MappedRows { rows: Box::new(all), map, row_num: 0, failed: false }
+        let rows = Source::csv(header, all).unwrap().into_rows().unwrap();
+        let err = MappedRows { rows, map, row_num: 0, failed: false }
             .collect::<Result<Vec<_>, _>>()
             .unwrap_err();
         assert!(err.contains("ragged"), "{err}");
@@ -1971,12 +2529,12 @@ mod tests {
     #[test]
     fn template_parsing_escapes_and_errors() {
         let hdr = vec!["a".to_string()];
-        assert!(parse_template("x\\{y\\}z{a}", &hdr, false).is_ok());
-        assert!(parse_template("{missing}", &hdr, false).unwrap_err().contains("not found"));
-        assert!(parse_template("{a", &hdr, false).unwrap_err().contains("unclosed"));
-        assert!(parse_template("a}b", &hdr, false).unwrap_err().contains("unbalanced"));
-        assert!(parse_template("{_row}", &hdr, false).unwrap_err().contains("_row"));
-        assert!(parse_template("{_row}", &hdr, true).is_ok());
+        assert!(parse_template("x\\{y\\}z{a}", &mut |n| resolve_col(n, &hdr), false).is_ok());
+        assert!(parse_template("{missing}", &mut |n| resolve_col(n, &hdr), false).unwrap_err().contains("not found"));
+        assert!(parse_template("{a", &mut |n| resolve_col(n, &hdr), false).unwrap_err().contains("unclosed"));
+        assert!(parse_template("a}b", &mut |n| resolve_col(n, &hdr), false).unwrap_err().contains("unbalanced"));
+        assert!(parse_template("{_row}", &mut |n| resolve_col(n, &hdr), false).unwrap_err().contains("_row"));
+        assert!(parse_template("{_row}", &mut |n| resolve_col(n, &hdr), true).is_ok());
     }
 
     #[test]
@@ -2002,25 +2560,27 @@ mod tests {
         tables: &[(&str, &str)],
         provenance: bool,
     ) -> Result<Vec<String>, String> {
-        let m = parse_r2rml(mapping)?;
+        let m = parse_mapping(mapping)?;
         let owned: Vec<(String, String)> =
             tables.iter().map(|(n, c)| ((*n).to_owned(), (*c).to_owned())).collect();
-        let mut open = |table: &str| -> Result<(Vec<String>, RowIter), String> {
+        let mut open = |logical: &Logical| -> Result<Source, String> {
+            let Logical::Table(table) = logical else { return Err("test: not a table".into()) };
             let (_, csv) = owned
                 .iter()
-                .find(|(n, _)| n == table)
+                .find(|(n, _)| *n == *table)
                 .ok_or_else(|| format!("test: no CSV for table {table}"))?;
             let mut rows = CsvRows::new(Cursor::new(csv.as_bytes().to_vec()), b',');
             let header = rows.next().ok_or("empty csv")??;
-            Ok((header, Box::new(rows) as RowIter))
+            Source::csv(header, rows)
         };
         let mut lines: Vec<String> = Vec::new();
-        for (tm_key, table) in &m.tms {
-            let (header, rows) = open(table)?;
+        for (tm_key, logical) in &m.tms {
+            let mut src = open(logical)?;
+            let Logical::Table(table) = logical else { unreachable!() };
             let prov =
                 provenance.then(|| row_iri_prefix("http://example.com/", table)).transpose()?;
-            let map = compile_tm(&m, tm_key, &header, None, prov.as_deref(), &mut open)?;
-            for chunk in (MappedRows { rows, map, row_num: 0, failed: false }) {
+            let map = compile_tm(&m, tm_key, &mut src, None, prov.as_deref(), &mut open)?;
+            for chunk in (MappedRows { rows: src.into_rows()?, map, row_num: 0, failed: false }) {
                 lines.extend(chunk?.lines().map(str::to_owned));
             }
         }
@@ -2241,7 +2801,7 @@ mod tests {
     /// Join shapes that cannot be executed honestly are loud, never silently empty.
     #[test]
     fn r2rml_join_shape_errors() {
-        // no join condition -> the SQL cross-join form, deliberately out of scope
+        // no join condition over two different tables
         let err = r2rml_nt(&join_mapping(""), &[("sport", SPORT_CSV), ("student", STUDENT_CSV)])
             .unwrap_err();
         assert!(err.contains("rr:joinCondition"), "{err}");
@@ -2273,19 +2833,20 @@ mod tests {
 
     /// Compile (without emitting) every triples map — for asserting the N-Triples/N-Quads switch.
     fn r2rml_maps(mapping: &str, tables: &[(&str, &str)]) -> Result<Vec<CompiledMap>, String> {
-        let m = parse_r2rml(mapping)?;
+        let m = parse_mapping(mapping)?;
         let owned: Vec<(String, String)> =
             tables.iter().map(|(n, c)| ((*n).to_owned(), (*c).to_owned())).collect();
-        let mut open = |table: &str| -> Result<(Vec<String>, RowIter), String> {
-            let (_, csv) = owned.iter().find(|(n, _)| n == table).ok_or("test: no CSV")?;
+        let mut open = |logical: &Logical| -> Result<Source, String> {
+            let Logical::Table(table) = logical else { return Err("test: not a table".into()) };
+            let (_, csv) = owned.iter().find(|(n, _)| *n == *table).ok_or("test: no CSV")?;
             let mut rows = CsvRows::new(Cursor::new(csv.as_bytes().to_vec()), b',');
             let header = rows.next().ok_or("empty csv")??;
-            Ok((header, Box::new(rows) as RowIter))
+            Source::csv(header, rows)
         };
         let mut out = Vec::new();
-        for (tm_key, table) in &m.tms {
-            let (header, _) = open(table)?;
-            out.push(compile_tm(&m, tm_key, &header, None, None, &mut open)?);
+        for (tm_key, logical) in &m.tms {
+            let mut src = open(logical)?;
+            out.push(compile_tm(&m, tm_key, &mut src, None, None, &mut open)?);
         }
         Ok(out)
     }
@@ -2524,7 +3085,8 @@ mod tests {
         let mut all = CsvRows::new(Cursor::new(csv.as_bytes().to_vec()), b',');
         let header = all.next().unwrap().unwrap();
         let map = compile_direct(&header, "people", &dopts()).unwrap();
-        let src: ChunkIter = Box::new(MappedRows { rows: Box::new(all), map, row_num: 0, failed: false });
+        let rows = Source::csv(header, all).unwrap().into_rows().unwrap();
+        let src: ChunkIter = Box::new(MappedRows { rows, map, row_num: 0, failed: false });
         let g = sparq_core::Graph::load_reader_parallel(NtReader::new(vec![src]), "ntriples").unwrap();
         assert_eq!(g.len(), 6); // 2 rows × (2 columns + rdf:type)
         let r = sparq_engine::query(

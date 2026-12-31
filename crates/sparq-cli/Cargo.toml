@@ -122,17 +122,17 @@ id-filter-fastpath = ["sparq-engine/id-filter-fastpath"]
 # `cargo build --release -p sparq-cli --features topk-lazy-strkey`.
 topk-lazy-strkey = ["sparq-engine/topk-lazy-strkey"]
 # (sq-lsp7k.8, epic sq-lsp7k) `tabular` — the `tabular` subcommand: MATERIALIZING
-# tabular→RDF import (CSV direct mapping + the R2RML materializing subset over CSV logical
-# tables). OFF by default — the default CLI build carries no CSV/R2RML code and the subcommand
-# is absent. ZERO new dependencies: the streaming RFC-4180 CSV reader is first-party, R2RML
-# mappings parse through sparq-core's Turtle parser, and generated triples stream as N-Triples
-# chunks into the existing parallel ingest (`Graph::load_reader_parallel`) — so `.csv.gz` /
-# `.csv.zst` / `.csv.bz2` inputs reuse `open_reader`'s transparent decompression.
-# (sq-u1z86) extends the subset with cross-CSV joins (`rr:parentTriplesMap` +
-# `rr:joinCondition`, a keyed hash join), named-graph output (`rr:graphMap`/`rr:graph` →
-# N-Quads + a dataset load) and `--row-provenance`, still with zero new dependencies.
-# Enable with `cargo build -p sparq-cli --features tabular`.
-tabular = []
+# tabular→RDF import (CSV direct mapping, the R2RML materializing subset over CSV logical
+# tables, and RML over JSON and CSV files). OFF by default — the default CLI build carries none
+# of this code and the subcommand is absent. The streaming RFC-4180 CSV reader is first-party;
+# `json-event-parser` (the JSON parser of Oxigraph, already in the lock file) reads JSON files
+# as a stream. Mappings parse through sparq-core's Turtle parser, and generated triples stream as
+# N-Triples chunks into the existing parallel ingest (`Graph::load_reader_parallel`) — so
+# `.gz` / `.zst` / `.bz2` inputs reuse `open_reader`'s transparent decompression.
+# (sq-u1z86) joins across files (`rr:parentTriplesMap` + `rr:joinCondition`, a keyed hash
+# join), named-graph output (`rr:graphMap`/`rr:graph` → N-Quads + a dataset load) and
+# `--row-provenance`. Enable with `cargo build -p sparq-cli --features tabular`.
+tabular = ["dep:json-event-parser"]
 # (sq-lsp7k.28) `diff <file-a> <file-b> [--exact]` compares the two RDF
 # triple sets and emits a deterministic N-Triples patch. OFF by default: without this
 # feature the dispatch arm, implementation, and subprocess contract tests are absent.
@@ -243,6 +243,8 @@ oxrdf.workspace = true
 sparq-codec = { path = "../sparq-codec", version = "0.2.1" }
 # Direct mmap for the compression probe (measure-first sizing of permutation indexes).
 memmap2 = { workspace = true }
+# Behind the opt-in `tabular` feature only: reads JSON files as a stream of events.
+json-event-parser = { version = "0.2", optional = true }
 
 [dev-dependencies]
 # cli_contract.rs generates gzip/zstd/bzip2 copies of the same N-Triples

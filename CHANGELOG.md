@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **sparq-cli:** `tabular` refuses a mapping without any triples map instead of importing nothing.
+  A referencing object map without a join condition works if both sides read the same source.
+  With a mapping, `--out` writes the statements in the same order on every run.
+
+### Added
+
+- **sparq-cli:** `tabular` (feature `tabular`) reads JSON and JSON Lines files with an RML mapping,
+  in the current and the first RML vocabulary, and joins them with CSV files (#8091).
+
 ## [0.2.1] - 2026-12-31
 
 0.2.0 was tagged, but its release build stopped, because the native Solid server did not
