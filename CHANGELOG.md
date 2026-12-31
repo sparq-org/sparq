@@ -278,6 +278,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   variables differ between blocks of bindings are matched by name, and only the variables of the
   pattern are kept.
 
+- **sparq-lws-core (LWS):** a `Link` header with an `anchor` for another resource gives the resource
+  being written no type and no link, and doesn't make it a container. Types stated in Turtle are read
+  however the client writes `text/turtle`, except types in the LWS namespace, which only the server
+  gives. An `&` in a `Slug` no longer cuts the name off.
 - **sparq-lws-core:** on the Solid surface, `DELETE` removes the access rules of a document or
   container together with it, so they no longer apply to a resource created later at the same
   name. With trash enabled they are kept, inactive, and come back with a restore. Rules left by
