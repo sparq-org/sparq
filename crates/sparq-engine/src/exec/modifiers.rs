@@ -89,21 +89,16 @@ fn project_block(rows: &mut [Row], cols: &[Option<usize>], recycle: bool) {
 /// matches. Keep every shared key in its original order on both sides.
 /// Projection preserves row counts, including duplicate keys.
 #[cfg(feature = "dp-planner")]
-#[cfg(test)]
-pub(super) fn join_projected(left: Bindings, right: Bindings, vars: &[Variable]) -> Bindings {
-    join_projected_to(left, right, vars, None)
-}
-
-#[cfg(feature = "dp-planner")]
-pub(super) fn join_projected_to(
-    left: Bindings, right: Bindings, vars: &[Variable], sink: Option<&mut JoinSink>,
-) -> Bindings {
-    let join_bindings = |l, r| join_bindings_to(l, r, sink);
+pub(super) fn narrow_inputs(
+    left: Bindings,
+    right: Bindings,
+    vars: &[Variable],
+) -> (Bindings, Bindings) {
     let shared = left.vars.iter().filter(|v| right.vars.contains(v)).count();
     // Shared columns appear only once in the combined row.
     let limit = Row::new().inline_size() + shared;
     if left.vars.len() + right.vars.len() <= limit {
-        return join_bindings(left, right);
+        return (left, right);
     }
     let keep = |side: &Bindings, other: &Bindings| {
         side.vars
@@ -115,7 +110,7 @@ pub(super) fn join_projected_to(
     let left_vars = keep(&left, &right);
     let right_vars = keep(&right, &left);
     if left_vars.len() + right_vars.len() > limit {
-        return join_bindings(left, right);
+        return (left, right);
     }
     #[cfg(test)]
     NARROW_JOINS.set(NARROW_JOINS.get() + 1);
@@ -124,12 +119,12 @@ pub(super) fn join_projected_to(
     let left_only = left_vars.len() + right.vars.len() <= limit;
     let right_only = left.vars.len() + right_vars.len() <= limit;
     if left_only && (!right_only || left.rows.len() <= right.rows.len()) {
-        return join_bindings(project_bindings(left, &left_vars), right);
+        return (project_bindings(left, &left_vars), right);
     }
     if right_only {
-        return join_bindings(left, project_bindings(right, &right_vars));
+        return (left, project_bindings(right, &right_vars));
     }
-    join_bindings(
+    (
         project_bindings(left, &left_vars),
         project_bindings(right, &right_vars),
     )
@@ -1381,6 +1376,12 @@ fn string_heap_matches_stable_slices_and_declines_mixed_columns() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "dp-planner")]
+    fn join_projected(left: Bindings, right: Bindings, vars: &[Variable]) -> Bindings {
+        let (left, right) = narrow_inputs(left, right, vars);
+        join_bindings(left, right)
+    }
 
     #[cfg(feature = "dp-planner")]
     #[test]

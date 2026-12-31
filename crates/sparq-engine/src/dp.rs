@@ -12,16 +12,9 @@
 //! Trees without Cross Products"*, VLDB 2006). It enumerates every connected
 //! subgraph of the BGP join graph and, for each, its connected complements, filling
 //! a DP table `best[S]` with the minimum cost and split for each pattern set `S`.
-//! It considers **bushy** trees without cross products. Generic plans minimize
-//! the sum of intermediate cardinalities (`Cout`). Indexed plans can also
-//! charge for reading each leaf, since its parent can avoid a full scan.
-//!
-//! ## Execution
-//!
-//! For a plain SELECT projection with one key at each split and no repeated
-//! slots, indexed plans can use ordered scans, bind joins and optional semijoin
-//! filters, including under a deadline or cancellation flag. Working-set and
-//! evaluation-capacity limits keep the generic plan and its intermediate sizes.
+//! It considers **bushy** trees without cross products and minimizes the rows written
+//! by all joins, weighted by their width and by whether a join needs a hash table.
+//! Reading a pattern is not charged: a join with a small input looks its keys up instead.
 //!
 //! ## Bounded blow-up: greedy fallback above a budget
 //!
@@ -199,16 +192,6 @@ pub(crate) enum JoinTree {
 
 // ---- the query graph (cardinality/adjacency inputs) ---------------------------
 
-/// One join variable (a variable shared by at least two patterns): the bitmask of
-/// patterns it appears in, plus its per-pattern distinct-value estimate. Variables
-/// confined to a single pattern never affect a join, so they are not stored here.
-struct VarEntry {
-    /// Bit `p` set iff pattern `p` contains this variable.
-    pats: u64,
-    /// `(pattern index, distinct-value estimate)` for each pattern containing it.
-    ndv: Vec<(usize, f64)>,
-}
-
 #[cfg(test)]
 thread_local! {
     pub(crate) static PAIR_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -225,10 +208,13 @@ pub(crate) struct QueryGraph {
     est: Vec<f64>,
     /// Per-pattern adjacency mask (bit `j` set iff patterns `i`,`j` share a variable).
     neigh: Vec<u64>,
-    /// Join variables (those in ≥2 patterns), for the cardinality model.
-    vars: Vec<VarEntry>,
-    /// Scan rows per indexed lookup, or None to minimize Cout alone.
-    probe_cost: Option<usize>,
+    /// For each variable in two or more patterns, those patterns and its distinct-value
+    /// estimate in them, smallest first.
+    vars: Vec<Vec<(usize, f64)>>,
+    /// The patterns of every variable, for the width of a result.
+    var_pats: Vec<u64>,
+    /// Per pattern, the neighbours whose range is in the same order, so that the two merge.
+    ordered: Vec<u64>,
 }
 
 impl QueryGraph {
@@ -248,8 +234,9 @@ impl QueryGraph {
         let n = est.len();
         let mut neigh = vec![0u64; n];
         let mut vars = Vec::new();
-        for (pats, ndv) in var_pats.into_iter().zip(var_ndv) {
+        for (pats, mut ndv) in var_pats.iter().copied().zip(var_ndv) {
             if pats.count_ones() >= 2 {
+                ndv.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
                 // Every pair of patterns sharing this variable is adjacent.
                 let mut m = pats;
                 while m != 0 {
@@ -257,7 +244,7 @@ impl QueryGraph {
                     m &= m - 1;
                     neigh[p] |= pats & !(1u64 << p);
                 }
-                vars.push(VarEntry { pats, ndv });
+                vars.push(ndv);
             }
         }
         QueryGraph {
@@ -265,16 +252,22 @@ impl QueryGraph {
             est,
             neigh,
             vars,
-            probe_cost: None,
+            var_pats,
+            ordered: Vec::new(),
         }
     }
 
-    /// Reuse the same graph if the Cout tree allows indexed repricing.
-    pub(crate) fn price_probes(&mut self, cost: usize) {
-        self.probe_cost = Some(cost);
-        for v in &mut self.vars {
-            v.ndv.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-        }
+    /// Among splits of equal cost, start with two ranges that merge without a hash table.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn prefer_pairs(mut self, merges: impl Fn(usize, usize) -> bool) -> Self {
+        self.ordered = (0..self.n)
+            .map(|i| {
+                let near = (0..self.n).filter(|&j| self.neigh[i] & (1 << j) != 0);
+                near.filter(|&j| merges(i, j))
+                    .fold(0, |mask, j| mask | 1 << j)
+            })
+            .collect();
+        self
     }
 
     /// The union of the neighbours of every node in `s`, excluding `s` itself.
@@ -320,11 +313,12 @@ impl QueryGraph {
     }
 
     /// Estimated output cardinality of joining every pattern in the set `s`.
-    /// When pricing probes, assume the smallest key domain is contained in the
-    /// others. The output is its size times each input's rows per key. Thus
-    /// two inputs divide by max(ndv), as in GOO, and a star divides by every
-    /// ndv except the smallest. Dividing repeatedly by the smallest instead
-    /// makes a selective key look like a cross product with each broad input.
+    ///
+    /// If the smallest key domain is contained in the others, the output is its size times
+    /// each input's rows per key: divide by every distinct count except the smallest. Keys
+    /// can also be missing from an input, as likely as its domain is small among all keys of
+    /// the variable. The square root lies halfway between the two assumptions. It lets an
+    /// input with few keys come before one that has them all.
     fn card(&self, s: u64) -> f64 {
         let mut c = 1.0f64;
         let mut m = s;
@@ -334,24 +328,11 @@ impl QueryGraph {
             c *= self.est[p];
         }
         for v in &self.vars {
-            let occ = (v.pats & s).count_ones();
-            if occ >= 2 {
-                if self.probe_cost.is_some() {
-                    // Sorted once when enabling probe costs. Skip the minimum in THIS subset.
-                    for &(_, d) in v.ndv.iter().filter(|(p, _)| s & (1 << p) != 0).skip(1) {
-                        c /= d.max(1.0);
-                    }
-                    continue;
-                }
-                // Preserve generic plan order (including slices and budgeted intermediates).
-                let mut ndv = f64::INFINITY;
-                for &(p, d) in &v.ndv {
-                    if (s >> p) & 1 == 1 {
-                        ndv = ndv.min(d);
-                    }
-                }
-                let ndv = ndv.max(1.0);
-                c /= ndv.powi((occ - 1) as i32);
+            let all = v.last().map_or(1.0, |&(_, d)| d.max(1.0));
+            // The first is the minimum in THIS subset.
+            for &(_, d) in v.iter().filter(|(p, _)| s & (1 << p) != 0).skip(1) {
+                let d = d.max(1.0);
+                c *= (d / all).sqrt() / d;
             }
         }
         // Map an overflowed (+∞, the product of many large `est[p]`) or ill-defined
@@ -365,6 +346,24 @@ impl QueryGraph {
         } else {
             f64::MAX
         }
+    }
+
+    /// The cost of writing the rows of the set `s`. A hash table counts like the rows again.
+    /// Among equal sizes the width takes ranges without a new variable first: they can only
+    /// drop rows.
+    fn output_cost(&self, s: u64) -> f64 {
+        let width = self.var_pats.iter().filter(|&&pats| pats & s != 0).count();
+        let first = s.trailing_zeros() as usize;
+        let merges = self
+            .ordered
+            .get(first)
+            .is_some_and(|o| s == o & s | 1 << first);
+        let hash = if merges && s.count_ones() == 2 {
+            0.0
+        } else {
+            1.0
+        };
+        self.card(s) * (1.0 + hash + width as f64 / 8.0)
     }
 
     // ---- connected-subgraph counting (budget pre-check) -----------------------
@@ -517,51 +516,36 @@ impl QueryGraph {
 /// is final by the time we process the parent in increasing union-size order.
 struct Entry {
     cost: f64,
-    /// Depends only on the subset, so compute it once across all splits.
-    card: f64,
+    /// The cost of writing its rows. It depends only on the subset, so compute it once
+    /// across all splits.
+    output: f64,
     /// Left child mask, or zero for a singleton. The disjoint right child is
     /// the rest of the parent mask.
     left: u64,
 }
 
 impl Entry {
-    fn leaf(card: f64) -> Self {
+    fn leaf() -> Self {
         Self {
             cost: 0.0,
-            card,
+            output: 0.0,
             left: 0,
         }
     }
 
-    fn join(card: f64, first_left: u64) -> Self {
+    fn join(qg: &QueryGraph, s: u64, first_left: u64) -> Self {
         Self {
             cost: f64::INFINITY,
-            card,
+            output: qg.output_cost(s),
             left: first_left,
         }
     }
 
     fn consider(&mut self, left: u64, inputs: f64) {
-        let cost = inputs + self.card;
+        let cost = inputs + self.output;
         if cost < self.cost {
             self.cost = cost;
             self.left = left;
-        }
-    }
-
-    fn inputs(a: &Self, b: &Self, probe_cost: Option<usize>) -> f64 {
-        a.input_cost(b, probe_cost) + b.input_cost(a, probe_cost)
-    }
-
-    fn input_cost(&self, sibling: &Entry, probe_cost: Option<usize>) -> f64 {
-        if let Some(cost) = probe_cost.filter(|_| self.left == 0) {
-            // A subtree drives its sibling leaf. Between two leaves this
-            // always prices the smaller as a scan and the larger as the
-            // cheaper of a scan and probes. Execution can also skip gaps
-            // by merging compatible raw ranges directly.
-            self.card.min(sibling.card * cost as f64)
-        } else {
-            self.cost
         }
     }
 }
@@ -604,85 +588,6 @@ pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
 }
 
 fn plan_general(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
-    let mut pairs = Vec::new();
-    enumerate(qg, max_subgraphs, |a, b| pairs.push((a, b)))?;
-    pairs.sort_by_key(|&(a, b)| (a | b).count_ones());
-    best_tree(qg, &[pairs], 0, false)
-}
-
-/// Score a complete join graph without collecting or sorting split pairs.
-/// Each child mask is strictly smaller than its parent, so numerical order
-/// finalizes both children before any split uses them.
-fn plan_clique(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
-    let full = (1usize << qg.n) - 1;
-    // Each pattern is left, right or absent. Exclude empty sides and
-    // count each unordered split once, using the same caps as enumerate.
-    let pairs = (3usize.pow(qg.n as u32) - 1) / 2 - full;
-    if full > max_subgraphs || pairs > max_subgraphs.saturating_mul(PAIR_BUDGET_FACTOR) {
-        return None;
-    }
-
-    let mut best = Vec::with_capacity(full + 1);
-    best.push(Entry::leaf(0.0)); // mask zero is unused
-    for s in 1..=full {
-        if s.is_power_of_two() {
-            best.push(Entry::leaf(qg.est[s.trailing_zeros() as usize]));
-            continue;
-        }
-        // Preserve DPccp tie order within this union. The lowest bit
-        // starts alone on the left. Then its extensions occur in
-        // descending submask order, excluding the whole union.
-        let first = s & s.wrapping_neg();
-        let rest = s ^ first;
-        let mut entry = Entry::join(qg.card(s as u64), first as u64);
-        let mut score = |left: usize| {
-            let inputs = Entry::inputs(&best[left], &best[s ^ left], qg.probe_cost);
-            entry.consider(left as u64, inputs);
-        };
-        score(first);
-        let mut sub = (rest - 1) & rest;
-        while sub != 0 {
-            score(first | sub);
-            sub = (sub - 1) & rest;
-        }
-        best.push(entry);
-    }
-    materialize_tree(&|mask| Some(best[mask as usize].left), full as u64)
-}
-
-/// Repricing changes the costs, never the connected splits. Keep them in
-/// increasing union size, preserving emission order within each size so
-/// ties select the same oriented tree as the stable sort in `plan`.
-#[cfg(feature = "parallel")]
-pub(crate) struct ProbeSplits {
-    by_size: Vec<Vec<(u64, u64)>>,
-    subgraphs: usize,
-}
-
-#[cfg(feature = "parallel")]
-impl ProbeSplits {
-    pub(crate) fn new(qg: &QueryGraph, max_subgraphs: usize) -> Option<Self> {
-        let mut by_size = vec![Vec::new(); qg.n.min(MAX_PATTERNS) + 1];
-        let subgraphs = enumerate(qg, max_subgraphs, |a, b| {
-            by_size[(a | b).count_ones() as usize].push((a, b));
-        })?;
-        Some(Self { by_size, subgraphs })
-    }
-
-    pub(crate) fn plan(&self, qg: &QueryGraph) -> Option<JoinTree> {
-        best_tree(qg, &self.by_size, self.subgraphs, false)
-    }
-
-    pub(crate) fn chain(&self, qg: &QueryGraph) -> Option<JoinTree> {
-        best_tree(qg, &self.by_size, self.subgraphs, true)
-    }
-}
-
-fn enumerate(
-    qg: &QueryGraph,
-    max_subgraphs: usize,
-    mut emit: impl FnMut(u64, u64),
-) -> Option<usize> {
     let n = qg.n;
     if !(3..=MAX_PATTERNS).contains(&n) || max_subgraphs == 0 {
         return None;
@@ -701,38 +606,68 @@ fn enumerate(
     // The pair count grows super-linearly in `count_csg` (≈`#csg^1.585` on a clique),
     // so the DP-table budget above does not bound this allocation + sort; cap emitted
     // pairs at `max_subgraphs * PAIR_BUDGET_FACTOR` and fall back to greedy on overflow.
+    let mut pairs = Vec::new();
     let pair_cap = max_subgraphs.saturating_mul(PAIR_BUDGET_FACTOR);
-    qg.enumerate_csg_cmp_pairs(pair_cap, &mut emit)
-        .then_some(subgraphs)
-}
-
-/// In increasing union size, both children are final before their parent.
-fn best_tree(
-    qg: &QueryGraph,
-    groups: &[Vec<(u64, u64)>],
-    capacity: usize,
-    linear: bool,
-) -> Option<JoinTree> {
-    let n = qg.n;
-    let full = (1u64 << n) - 1;
-    let mut best = FxHashMap::with_capacity_and_hasher(capacity, Default::default());
-    for v in 0..n {
-        best.insert(1u64 << v, Entry::leaf(qg.est[v]));
+    if !qg.enumerate_csg_cmp_pairs(pair_cap, &mut |a, b| pairs.push((a, b))) {
+        return None;
     }
-    for &(s1, s2) in groups.iter().flatten() {
-        // A cheaper bushy split would hide a usable chain in the same entry.
-        if linear && !s1.is_power_of_two() && !s2.is_power_of_two() {
-            continue;
-        }
+
+    // In increasing union size, both children are final before their parent.
+    pairs.sort_by_key(|&(a, b): &(u64, u64)| (a | b).count_ones());
+    let mut best = FxHashMap::with_capacity_and_hasher(subgraphs, Default::default());
+    for v in 0..n {
+        best.insert(1u64 << v, Entry::leaf());
+    }
+    for (s1, s2) in pairs {
         let s = s1 | s2;
         let inputs = match (best.get(&s1), best.get(&s2)) {
-            (Some(a), Some(b)) => Entry::inputs(a, b, qg.probe_cost),
+            (Some(a), Some(b)) => a.cost + b.cost,
             _ => continue,
         };
-        let entry = best.entry(s).or_insert_with(|| Entry::join(qg.card(s), s1));
+        let entry = best.entry(s).or_insert_with(|| Entry::join(qg, s, s1));
         entry.consider(s1, inputs);
     }
     materialize_tree(&|mask| best.get(&mask).map(|entry| entry.left), full)
+}
+
+/// Score a complete join graph without collecting or sorting split pairs.
+/// Each child mask is strictly smaller than its parent, so numerical order
+/// finalizes both children before any split uses them.
+fn plan_clique(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
+    let full = (1usize << qg.n) - 1;
+    // Each pattern is left, right or absent. Exclude empty sides and
+    // count each unordered split once, using the same caps as enumerate.
+    let pairs = (3usize.pow(qg.n as u32) - 1) / 2 - full;
+    if full > max_subgraphs || pairs > max_subgraphs.saturating_mul(PAIR_BUDGET_FACTOR) {
+        return None;
+    }
+
+    let mut best = Vec::with_capacity(full + 1);
+    best.push(Entry::leaf()); // mask zero is unused
+    for s in 1..=full {
+        if s.is_power_of_two() {
+            best.push(Entry::leaf());
+            continue;
+        }
+        // Preserve DPccp tie order within this union. The lowest bit
+        // starts alone on the left. Then its extensions occur in
+        // descending submask order, excluding the whole union.
+        let first = s & s.wrapping_neg();
+        let rest = s ^ first;
+        let mut entry = Entry::join(qg, s as u64, first as u64);
+        let mut score = |left: usize| {
+            let inputs = best[left].cost + best[s ^ left].cost;
+            entry.consider(left as u64, inputs);
+        };
+        score(first);
+        let mut sub = (rest - 1) & rest;
+        while sub != 0 {
+            score(first | sub);
+            sub = (sub - 1) & rest;
+        }
+        best.push(entry);
+    }
+    materialize_tree(&|mask| Some(best[mask as usize].left), full as u64)
 }
 
 #[cfg(test)]
@@ -788,7 +723,7 @@ mod tests {
                     && qg.is_connected(comp)
                     && qg.neighborhood(sub) & comp != 0
                 {
-                    let c = cost[sub as usize] + cost[comp as usize] + qg.card(s);
+                    let c = cost[sub as usize] + cost[comp as usize] + qg.output_cost(s);
                     if c < cost[s as usize] {
                         cost[s as usize] = c;
                     }
@@ -799,7 +734,7 @@ mod tests {
         Some(cost[full as usize])
     }
 
-    /// The `Cout` of an actual `JoinTree` (sum of every intermediate-join cardinality).
+    /// The cost of an actual `JoinTree`.
     fn tree_cost(qg: &QueryGraph, t: &JoinTree) -> (f64, u64) {
         match t {
             JoinTree::Leaf(i) => (0.0, 1u64 << i),
@@ -807,81 +742,73 @@ mod tests {
                 let (cl, sl) = tree_cost(qg, l);
                 let (cr, sr) = tree_cost(qg, r);
                 let s = sl | sr;
-                (cl + cr + qg.card(s), s)
+                (cl + cr + qg.output_cost(s), s)
             }
         }
     }
 
     #[test]
-    fn indexed_cardinality_keeps_the_smallest_domain_in_each_subset() {
-        // Each input has two rows per key. Vary the location of the
-        // minimum and exclude the global minimum in one subset.
-        let mut g = QueryGraph::build(
-            vec![40.0, 4.0, 10.0],
+    fn cardinality_divides_by_every_domain_but_the_smallest() {
+        // Two rows per key everywhere. The largest domain counts as all keys.
+        let g = QueryGraph::build(
+            vec![32.0, 2.0, 8.0],
             vec![0b111],
-            vec![vec![(0, 20.0), (1, 2.0), (2, 5.0)]],
+            vec![vec![(0, 16.0), (1, 1.0), (2, 4.0)]],
         );
-        g.price_probes(8);
-        assert_eq!(g.card(0b011), 8.0);
-        assert_eq!(g.card(0b101), 20.0);
-        assert_eq!(g.card(0b111), 16.0);
+        assert_eq!(g.card(0b011), 4.0);
+        assert_eq!(g.card(0b101), 16.0);
+        assert_eq!(g.card(0b110), 2.0);
+        assert_eq!(g.card(0b111), 4.0);
     }
 
-    #[cfg(feature = "parallel")]
     #[test]
-    fn probe_chain_retains_a_leaf_at_every_split() {
-        use JoinTree::{Join, Leaf};
-        // The unconstrained winner probes the two endpoints independently
-        // before joining on a low-cardinality middle key.
-        let mut g = qg(
-            &[1.0, 1000.0, 1000.0, 1.0],
-            &[(0b0011, 1000.0), (0b0110, 1.0), (0b1100, 1000.0)],
+    fn a_star_starts_with_the_input_that_misses_keys() {
+        // Joining the smallest input 0 with either range gives as many rows if no key is
+        // missing. Input 2 has only some of the keys.
+        let g = QueryGraph::build(
+            vec![10.0, 1000.0, 200.0],
+            vec![0b111],
+            vec![vec![(0, 10.0), (1, 1000.0), (2, 200.0)]],
         );
-        g.price_probes(8);
-        let Join(l, r) = &plan(&g, 4096).unwrap() else {
-            panic!()
+        let tree = plan(&g, 4096).unwrap();
+        let JoinTree::Join(l, r) = &tree else {
+            panic!("three patterns join");
         };
-        assert!(matches!((l.as_ref(), r.as_ref()), (Join(..), Join(..))));
-        let tree = ProbeSplits::new(&g, 4096).unwrap().chain(&g).unwrap();
-        assert_eq!(tree_cost(&g, &tree).1, 0b1111);
-        let mut node = &tree;
-        while let Join(l, r) = node {
-            node = match (l.as_ref(), r.as_ref()) {
-                (Leaf(_), rest) | (rest, Leaf(_)) => rest,
-                _ => panic!("two independent subtrees"),
-            };
-        }
-        assert!(ProbeSplits::new(&g, 0).is_none());
+        let last = [l, r]
+            .into_iter()
+            .find(|t| matches!(***t, JoinTree::Leaf(_)));
+        assert_eq!(last.unwrap().as_ref(), &JoinTree::Leaf(1));
     }
 
-    #[cfg(feature = "parallel")]
     #[test]
-    fn probe_splits_match_separate_searches_including_ties_and_budgets() {
-        // The two cliques meet at one pattern. Vary the leaf estimates
-        // from exact ties to skew and overflow, and reprice unequal NDVs.
-        for est in [[1.0; 6], [5., 30., 1., 1000., 4., 2.], [f64::MAX; 6]] {
-            let mut g = qg(&est, &[(0b001111, 1.), (0b111000, 1.)]);
-            let count = g.count_csg(usize::MAX);
-            assert!(ProbeSplits::new(&g, count - 1).is_none());
-            let splits = ProbeSplits::new(&g, count).unwrap();
-            assert_eq!(splits.plan(&g), plan(&g, count));
-
-            // Independently filter during enumeration and stable-sort
-            // the remaining splits, as in a separate linear search.
-            let mut linear = Vec::new();
-            enumerate(&g, count, |a, b| {
-                if a.count_ones() == 1 || b.count_ones() == 1 {
-                    linear.push((a, b));
-                }
-            })
-            .unwrap();
-            linear.sort_by_key(|&(a, b)| (a | b).count_ones());
-            g.vars[0].ndv[0].1 = 10.;
-            g.price_probes(8);
-            assert_eq!(splits.chain(&g), best_tree(&g, &[linear], 0, false));
+    fn ordered_ranges_join_before_a_hash_join_of_the_same_size() {
+        use JoinTree::{Join, Leaf};
+        for merges in [(0, 1), (0, 2), (1, 2)] {
+            let g = qg(&[10.0; 3], &[(0b111, 10.0)])
+                .prefer_pairs(|i, j| (i.min(j), i.max(j)) == merges);
+            let tree = plan(&g, 4096).unwrap();
+            let Join(l, r) = &tree else {
+                panic!("three patterns join");
+            };
+            let pair = if matches!(**l, Join(..)) { l } else { r };
+            assert_eq!(
+                **pair,
+                Join(Box::new(Leaf(merges.0)), Box::new(Leaf(merges.1)))
+            );
         }
-        let disconnected = qg(&[1.; 4], &[(0b0011, 1.), (0b1100, 1.)]);
-        assert!(ProbeSplits::new(&disconnected, DEFAULT_MAX_SUBGRAPHS).is_none());
+    }
+
+    #[test]
+    fn a_star_starts_with_ranges_that_add_no_variable() {
+        for wide in 0..3 {
+            // This pattern also binds a variable that no other pattern has.
+            let g = qg(&[10.0; 3], &[(0b111, 10.0), (1 << wide, 10.0)]);
+            let tree = plan(&g, 4096).unwrap();
+            let JoinTree::Join(l, r) = &tree else {
+                panic!("three patterns join");
+            };
+            assert!([l, r].iter().any(|t| ***t == JoinTree::Leaf(wide)));
+        }
     }
 
     #[test]
@@ -932,11 +859,10 @@ mod tests {
                     })
                     .collect();
                 let mut g = qg(&est, &[(full, 1.), (next() & full, 2.)]);
-                for (_, d) in &mut g.vars[0].ndv {
+                for (_, d) in &mut g.vars[0] {
                     *d = (next() % 10 + 1) as f64;
                 }
-                check(&g, true);
-                g.price_probes(8);
+                g.vars[0].sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
                 check(&g, true);
             }
         }

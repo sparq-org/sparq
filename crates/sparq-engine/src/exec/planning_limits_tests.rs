@@ -51,7 +51,7 @@ fn common_object_checks_each_probe_and_preserves_extra_keys() {
         (257, "b", 3, 65_792),
         (257, "a", 2, 256),
     ] {
-        let join = || join_dp_inputs(input("a", 256), input(name, n), None).unwrap();
+        let join = || join_inputs(input("a", 256), input(name, n), None);
         let mut expected = join();
         assert_eq!(expected.rows.len(), count);
         assert!(expected.sorted_by.is_some());
@@ -120,7 +120,7 @@ fn merge_and_hash_poll_at_join_width() {
             Bindings::new(vars, rows, sorted.then(|| Variable::new("k").unwrap()))
         };
         check_four_column_join(8, 1, || {
-            join_dp_inputs(input(&["k", "a"]), input(&["k", "b", "c"]), None).unwrap()
+            join_inputs(input(&["k", "a"]), input(&["k", "b", "c"]), None)
         });
     }
 }
@@ -139,7 +139,7 @@ fn paired_scans_poll_at_join_width() {
     let prepared = prepared_bgp(&g, "?k :wide ?v . ?k ?p ?o");
     let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
     check_four_column_join(3200, 4096, || {
-        try_project_scans(&g, &prepared, &tree, &[], Some(true), None).unwrap()
+        try_project_scans(&g, &prepared, &tree, &[]).unwrap()
     });
 }
 
@@ -153,32 +153,30 @@ fn repeated_driver_sizes_the_whole_bind_run() {
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     let prepared = prepared_bgp(&g, "?s :p ?k . ?k :q ?v");
     let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
-    let run = || eval_plain_tree(&g, &prepared, &tree, BIND_PROBE_COST, None);
-    let expected = run().unwrap();
+    let run = || eval_join_tree(&g, &prepared, &tree, &[], None);
+    let expected = run();
     assert_eq!(expected.rows.len(), 384);
     for (limit, _) in limits(384, 384 * 3 * size_of::<Id>()) {
         let (out, cause) = first_attempt(&limit, run);
         assert_eq!(cause, None);
-        assert_eq!(out.unwrap().rows, expected.rows);
+        assert_eq!(out.rows, expected.rows);
     }
     let limit = QueryBudget {
         max_rows: Some(384),
         max_bytes: Some(384 * 3 * size_of::<Id>()),
         ..Default::default()
     };
-    let (out, error) = first_attempt(&limit, || {
+    let (_, error) = first_attempt(&limit, || {
         budget::add_bytes(1);
         run()
     });
-    assert!(out.is_err());
     assert_eq!(error, Some(QueryFailure::Budget(BudgetExceeded::Bytes)));
     for (mut limit, cause) in limits(128, 128 * 3 * size_of::<Id>()) {
         // The final check observes every materialized bind row. The one
         // extra row charged for a refused run is only a size witness.
         bind_join_run_grouping::cancel_at(130..usize::MAX, 0, |watch| {
             limit.cancel.clone_from(&watch.cancel);
-            let (out, error) = first_attempt(&limit, run);
-            assert!(out.is_err());
+            let (_, error) = first_attempt(&limit, run);
             assert_eq!(error, Some(QueryFailure::Budget(cause)));
             assert!(!watch
                 .cancel
@@ -190,30 +188,34 @@ fn repeated_driver_sizes_the_whole_bind_run() {
 }
 
 #[test]
-fn projection_skips_ordinary_scans_and_marks_only_a_matching_pair() {
-    use wcoj_tests::BINDING_SCANS;
-    let g = Graph::load_str("@prefix : <urn:> . :p :k 1 . :q :k 2 .", "turtle").unwrap();
-    let prepared = prepared_bgp(&g, ":p ?k ?x . :q ?k ?y");
+fn filtered_lookups_charge_only_the_rows_they_keep() {
+    use std::fmt::Write;
+    let mut ttl = String::from("@prefix : <urn:> . :a :p :k . :b :p :k . :c :p :k .");
+    for i in 0..128 {
+        writeln!(ttl, ":k :q {i} .").unwrap();
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let prepared = prepared_bgp(&g, "?s :p ?k . ?k :q ?v");
     let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
-    let project = || try_project_scans(&g, &prepared, &tree, &[], Some(true), None);
-    let limit = QueryBudget {
-        max_rows: Some(4),
-        ..Default::default()
-    };
-    BINDING_SCANS.set(0);
-    budget::with_budget(&limit, || {
-        assert!(budget::ordinary_plan_required());
-        assert!(project().is_none());
-        assert_eq!(BINDING_SCANS.take(), 0);
-    });
-    budget::with_query_budget(&limit, EbvSemantics::Rec2013, true, || {
-        assert!(!budget::ordinary_plan_required());
-        assert!(try_project_scans(&g, &prepared, &Leaf(0), &[], None, None).is_none());
-        assert!(!budget::replanned());
-        assert_eq!(project().unwrap().rows.len(), 1);
-        assert_eq!(BINDING_SCANS.take(), 2);
-        assert!(budget::replanned());
-    });
+    let filters = [None, Some((2, ScanCmp::Num(NumCmp::Lt(40.0))))];
+    let run = || eval_join_tree(&g, &prepared, &tree, &filters, None);
+    let expected = run();
+    assert_eq!(expected.rows.len(), 120);
+    for (limit, _) in limits(120, 120 * 3 * size_of::<Id>()) {
+        let (out, cause) = first_attempt(&limit, run);
+        assert_eq!(cause, None);
+        assert_eq!(out.rows, expected.rows);
+    }
+    for (mut limit, cause) in limits(50, 50 * 3 * size_of::<Id>()) {
+        // No check sees more than the one row that a refused run adds.
+        bind_join_run_grouping::cancel_at(52..usize::MAX, 0, |watch| {
+            limit.cancel.clone_from(&watch.cancel);
+            let (_, error) = first_attempt(&limit, run);
+            assert_eq!(error, Some(QueryFailure::Budget(cause)));
+            let seen = watch.cancel.as_ref().unwrap();
+            assert!(!seen.load(std::sync::atomic::Ordering::Relaxed));
+        });
+    }
 }
 
 #[test]
@@ -227,15 +229,41 @@ fn merged_leaves_charge_the_full_output_width() {
             max_bytes: Some(cap),
             ..Default::default()
         };
-        let (out, error) = first_attempt(&limit, || {
-            eval_plain_tree(&g, &prepared, &tree, BIND_PROBE_COST, None)
-        });
-        assert_eq!(out.unwrap().rows.len(), 4);
+        let (out, error) =
+            first_attempt(&limit, || eval_join_tree(&g, &prepared, &tree, &[], None));
+        assert_eq!(out.rows.len(), 4);
         assert_eq!(
             error,
             (cap < bytes).then_some(QueryFailure::Budget(BudgetExceeded::Bytes))
         );
     }
+}
+
+#[test]
+fn projection_skips_ordinary_scans_and_marks_only_a_matching_pair() {
+    use wcoj_tests::BINDING_SCANS;
+    let g = Graph::load_str("@prefix : <urn:> . :p :k 1 . :q :k 2 .", "turtle").unwrap();
+    let prepared = prepared_bgp(&g, ":p ?k ?x . :q ?k ?y");
+    let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
+    let project = || try_project_scans(&g, &prepared, &tree, &[]);
+    let limit = QueryBudget {
+        max_rows: Some(4),
+        ..Default::default()
+    };
+    BINDING_SCANS.set(0);
+    budget::with_budget(&limit, || {
+        assert!(budget::ordinary_plan_required());
+        assert!(project().is_none());
+        assert_eq!(BINDING_SCANS.take(), 0);
+    });
+    budget::with_query_budget(&limit, EbvSemantics::Rec2013, true, || {
+        assert!(!budget::ordinary_plan_required());
+        assert!(try_project_scans(&g, &prepared, &Leaf(0), &[]).is_none());
+        assert!(!budget::replanned());
+        assert_eq!(project().unwrap().rows.len(), 1);
+        assert_eq!(BINDING_SCANS.take(), 2);
+        assert!(budget::replanned());
+    });
 }
 
 #[cfg(feature = "parallel")]
@@ -259,86 +287,25 @@ pub(in crate::exec) fn check_boundaries<T>(
 
 #[cfg(feature = "parallel")]
 #[test]
-fn large_projection_and_chain_charge_the_range_and_lookup() {
+fn large_projection_charges_the_range() {
     use std::fmt::Write;
-    use wcoj_tests::{CHAIN_BUILD, CHAIN_CAPACITY, PROBED_SCANS};
     if !sparq_core::store::BUILT.contains(&sparq_core::store::Perm::Pso) {
         return;
     }
     let mut ttl = String::from("@prefix : <urn:> .");
-    for i in 0..7000 {
-        writeln!(ttl, ":s{i} :link :k{i} .").unwrap();
-    }
     for i in 0..PAR_THRESHOLD {
-        let subject = if i < 3 { ":k1" } else { ":miss" };
-        writeln!(ttl, "{subject} :wide {i} .").unwrap();
+        writeln!(ttl, ":k :wide {i} .").unwrap();
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
-    let prepared = prepared_bgp(&g, "?s :link ?k . ?k :wide ?v");
+    let prepared = prepared_bgp(&g, "?k :wide ?v");
     let n = PAR_THRESHOLD;
-    let project = || try_project_scans(&g, &prepared, &Leaf(1), &[], None, None).unwrap();
+    let project = || try_project_scans(&g, &prepared, &Leaf(0), &[]).unwrap();
     let expected = project();
     check_boundaries(n, n * 2 * size_of::<Id>(), project, |out, fits| {
         if fits {
             assert!(out.rows == expected.rows);
         } else {
             assert!(out.rows.is_empty());
-        }
-    });
-
-    let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
-    let run = || {
-        PROBED_SCANS.set(0);
-        let out = eval_join_tree(&g, &prepared, &tree, &[], None);
-        assert_eq!(PROBED_SCANS.take(), 1);
-        out
-    };
-    let expected = run();
-    assert_eq!(expected.rows.len(), 3);
-    let (slots, _) = CHAIN_BUILD.take();
-    assert!(slots >= 7000);
-    check_boundaries(3, slots * size_of::<Id>(), run, |out, fits| {
-        if fits {
-            assert_eq!(out.rows, expected.rows);
-            assert!((4..=slots / 3 + 1).contains(&CHAIN_CAPACITY.take()));
-        }
-    });
-}
-
-#[cfg(feature = "parallel")]
-#[test]
-fn large_root_checks_keyed_driver_then_completed_join() {
-    use std::fmt::Write;
-    use wcoj_tests::KEYED_STAR_STEPS;
-    if !sparq_core::store::BUILT.contains(&sparq_core::store::Perm::Pso) {
-        return;
-    }
-    let mut ttl = String::from("@prefix : <urn:> . :k :a 1 ; :b 1 . :z :a 1 ; :b 1 . :y :a 1 ; :b 1 . :x1 :edge :k . :x2 :edge :k .");
-    for i in 0..PAR_THRESHOLD {
-        writeln!(ttl, ":k :wide {i} .").unwrap();
-    }
-    let g = Graph::load_str(&ttl, "turtle").unwrap();
-    let prepared = prepared_bgp(&g, "?k :a 1 ; :b 1 . ?x :edge ?k . ?k :wide ?v");
-    let join = |a, b| Join(Box::new(a), Box::new(b));
-    let tree = join(Leaf(3), join(Leaf(0), join(Leaf(2), Leaf(1))));
-    let run = || {
-        KEYED_STAR_STEPS.take();
-        let result = try_root_leaf(&g, &prepared, &tree, Some(&[]), None);
-        assert!(KEYED_STAR_STEPS.take().is_some());
-        result
-    };
-    for (limit, cause) in limits(1, 2 * 2 * size_of::<Id>() - 1) {
-        let (out, error) = first_attempt(&limit, run);
-        assert!(out.is_err());
-        assert_eq!(error, Some(QueryFailure::Budget(cause)));
-    }
-    let expected = run().unwrap().unwrap();
-    let n = 2 * PAR_THRESHOLD;
-    assert_eq!(expected.rows.len(), n);
-    check_boundaries(n, n * 3 * size_of::<Id>(), run, |out, fits| {
-        let out = out.unwrap().unwrap();
-        if fits {
-            assert!(out.rows == expected.rows);
         }
     });
 }

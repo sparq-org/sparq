@@ -260,18 +260,18 @@ fn deadline_keeps_single_pattern_scans_and_ask_probes() {
 #[cfg(all(test, feature = "dp-planner"))]
 #[test]
 fn cancelled_merge_stops_before_projection() {
-    let mut ttl = String::from("@prefix : <http://ex/> . :a :r :warm, :hot .\n");
+    let mut ttl = String::from("@prefix : <http://ex/> . :warm :r :a . :hot :r :a .\n");
     // Complete one group before the larger product. Merge polls report
     // completed groups even while expanding the next group.
     for i in 0..32 {
-        ttl.push_str(&format!(":x{i} :p :warm . :y{i} :q :warm .\n"));
+        ttl.push_str(&format!(":warm :p :x{i} ; :q :y{i} .\n"));
     }
     for i in 0..128 {
-        ttl.push_str(&format!(":x{i} :p :hot . :y{i} :q :hot . :a :r :k{i} .\n"));
+        ttl.push_str(&format!(":hot :p :x{i} ; :q :y{i} . :k{i} :r :a .\n"));
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     let q = crate::PreparedQuery::parse(
-        "PREFIX : <http://ex/> SELECT ?x ?y ?k WHERE { ?x :p ?k . ?y :q ?k . :a :r ?k }",
+        "PREFIX : <http://ex/> SELECT ?x ?y ?k WHERE { ?k :p ?x . ?k :q ?y . ?k :r :a }",
     )
     .unwrap();
     let spargebra::Query::Select { pattern, .. } = q.query() else {
@@ -288,7 +288,9 @@ fn cancelled_merge_stops_before_projection() {
     // The same plan with the flag left clear must preserve merge order.
     let live = crate::QueryBudget::cancelled_by(Default::default());
     let projected = budget::with_budget(&live, run).unwrap();
-    assert_eq!(projected.sorted_by, Some(Variable::new("k").unwrap()));
+    if sparq_core::store::BUILT.contains(&sparq_core::store::Perm::Pso) {
+        assert_eq!(projected.sorted_by, Some(Variable::new("k").unwrap()));
+    }
     assert_eq!(projected.rows.len(), 32 * 32 + 128 * 128);
     assert!(projected.rows.iter().all(|row| row.len() == 3));
 }
@@ -402,7 +404,7 @@ fn seek_predicate(
         let block = {
             let mut probes = block;
             if matches.rows.len() <= subjects.rows.len() / BIND_PROBE_COST {
-                while let Some(batch) = sparse_subjects::<1>(&mut probes, &mut rest) {
+                while let Some(batch) = sparse_subjects(&mut probes, &mut rest) {
                     for (&[p, s, o], found) in batch {
                         if found {
                             rows.push(smallvec::smallvec![s, p, o]);
@@ -1697,7 +1699,6 @@ fn indexed_predicate_preserves_duplicate_subjects_and_bound_predicates() {
             #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
             {
                 IRI_FILTER_USED.set(false);
-                wcoj_tests::KEYED_STAR_STEPS.take();
                 BGP_PREPARATIONS.set(0);
                 let live =
                     crate::query_prepared_with_budget(&g, &prepared, &select_deadline()).unwrap();
@@ -1705,7 +1706,6 @@ fn indexed_predicate_preserves_duplicate_subjects_and_bound_predicates() {
                 if indexed {
                     assert_eq!(BGP_PREPARATIONS.take(), 1, "{q}");
                 }
-                assert!(wcoj_tests::KEYED_STAR_STEPS.take().is_none(), "{q}");
                 assert_eq!(live.vars, expected.vars);
                 assert_eq!(live.rows, expected.rows, "{q}");
             }

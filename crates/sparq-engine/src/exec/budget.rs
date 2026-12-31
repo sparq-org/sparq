@@ -1231,8 +1231,8 @@ pub(super) fn scratch_fits(bytes: usize) -> bool {
 
 /// Charge the `bytes` of a lookup structure that the ordinary plan
 /// does not build. It holds no rows, so it only counts towards the byte cap.
-/// The bitmaps in `compose` and `next_keys` are covered by their input
-/// charge, since each uses at most one row's size per input row.
+/// The bitmaps in `compose` are covered by their input charge, since each uses
+/// at most one row's size per input row.
 #[cfg(any(test, feature = "value-join", not(target_arch = "wasm32")))]
 #[inline]
 pub(in crate::exec) fn charge_scratch(bytes: usize) {

@@ -626,15 +626,12 @@ mod tests {
             actual.0
         };
 
-        // Only the greedy plan fits at 350 rows. A refusal by the DP
-        // plan must also leave the trace of just one attempt.
+        // A refusal must also leave the trace of just one attempt.
         #[cfg(feature = "dp-planner")]
         {
-            assert_eq!(check(350).unwrap_err(), "query budget exceeded (max-rows)");
-            assert_eq!(check(400), Ok(300));
+            assert_eq!(check(250).unwrap_err(), "query budget exceeded (max-rows)");
             assert_eq!(crate::without_dp_planner(|| check(350)), Ok(300));
         }
-        #[cfg(not(feature = "dp-planner"))]
         assert_eq!(check(350), Ok(300));
     }
 
