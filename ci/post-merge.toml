@@ -245,6 +245,8 @@ workflow = "site-e2e.yml"
 hours = 3
 paths = [
   "site/**",
+  # The notebook on /surface/python.
+  "crates/sparq-py/examples/**",
   # What the site's build bundles: the shared client, and the wrapper's source and wasm recipe.
   "packages/sparq-client/**",
   "js/src/**",

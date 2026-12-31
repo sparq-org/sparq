@@ -1,0 +1,22 @@
+# Hash-pinned maturin for the wheel that runs in Pyodide (crates/sparq-py/pyodide.sh). The version in
+# python-build.txt can't configure PyO3 for Emscripten.
+#
+# Generated (do not hand-edit the body below) — regenerate after a version bump:
+#   printf 'maturin==1.17.3\n' > python-pyodide.in
+#   pip-compile --generate-hashes --allow-unsafe --no-header \
+#       --output-file=.github/requirements/python-pyodide.txt python-pyodide.in
+maturin==1.17.3 \
+    --hash=sha256:0c3eb43b2bdabbb9b2038730b7c0a6ceb1f476c396a9321aa96efa5e41067669 \
+    --hash=sha256:1f851ee515e5693d437eabda3708b2e735ad483072eafbbeb6827511d6639721 \
+    --hash=sha256:26251f284aecdc9c5d414c07e3244798d9c8c7122b9c0d5edbeb96d203dc4cf6 \
+    --hash=sha256:496a970a4a12053d2fab3256bc4cf2d9ae2744e9b7b4bde9c6507f6cbbfdce11 \
+    --hash=sha256:5da1b02868205c6617058cecd6def62aa78acae85ae36eb60f74f67efe783713 \
+    --hash=sha256:5ea73a140145b96527ff5a8dfdb73ce7a063506e38e03f37a3cd86e6fa6c52b9 \
+    --hash=sha256:6703a55d99d8c026890fc9658c0bee056eda3d94498b9ac07b46109ba8f16d5d \
+    --hash=sha256:6e38ba8ca4409f79f3809df46d92a865197318a9fa6d6483ab0bf324f70e8a73 \
+    --hash=sha256:77abe6afdccaa75f23c47c5927b85ab8fdbf9e29148c22110f56533e4e86e8df \
+    --hash=sha256:95b603954972e299388bd90f0256dd6223e68f26f931cf5649402caab1c13124 \
+    --hash=sha256:9b00f3605010486727a61e13927c01ea67f2028a1af50c6f72624c4726a4104f \
+    --hash=sha256:acda77fb73c018e01a65961abce7eb27e7efb79c289818d278733608bccd4d54 \
+    --hash=sha256:d31beb731064c63581ed0ffe627b3a5209eb7010308dcadd178bff4f812bb954 \
+    --hash=sha256:e9f32f504060acc3789c4b4b01934b5fe594bf633e72da748bf96ed053416fc7

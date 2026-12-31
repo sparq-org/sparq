@@ -30,6 +30,9 @@ Inter, `--radius 0.7rem`. Design record: `research/feature-showcase-site-design.
   Edit and run SELECT or ASK in the browser. Vector search uses an exact cosine
   scan. The label example compares spelling, not meaning. Until a bundle loads,
   or if it fails to load, the demo labels its saved answers as captured output.
+- **/surface/python** runs `crates/sparq-py` in a notebook, in [Pyodide](https://pyodide.org/) from
+  npm. `scripts/sync-python.mjs` puts both into `public/python/` (generated, git-ignored), and the
+  page loads them when a visitor runs a cell. Without the wheel it shows the recorded outputs.
 - **/about** — the honest "what runs where" matrix.
 
 The per-surface interactive demos and the three flagship demos (ZK car-hire, MPC £100k,
@@ -43,6 +46,9 @@ Solid pairs) are tracked as child beads of the showcase epic (`sq-4r4b`).
 
 # Build the optional live spatial and vector demos from the workspace root.
 (cd js && npm run build:geo-wasm && npm run build:vectors-wasm)
+
+# Build Python for the notebook on /surface/python; crates/sparq-py/pyodide.sh says what it needs.
+(cd js && npm run build:python-wheel)
 
 cd site
 npm ci

@@ -6,7 +6,7 @@ name: Python bindings
 # "Python wheels".
 #
 # HARD checks (not informational): all jobs (`maturin build + pytest`, the opt-in
-# `maturin build (arrow) + pytest` and `sdist build + install`) carry no
+# `maturin build (arrow) + pytest`, `pyodide build + pytest` and `sdist build + install`) carry no
 # `advisory`/`informational` token and no registry entry, though none is a required check.
 #
 # POST-MERGE ONLY. The maturin wheel build is a large runner claim and only `ci-fast` gates
@@ -126,6 +126,35 @@ jobs:
         # test_arrow.py is the REAL round-trip: SELECT -> Graph.query_arrow -> pyarrow.Table,
         # asserting the term-struct columns, unbound -> null struct slot, and query_json parity.
         run: pytest crates/sparq-py/tests/test_arrow.py -q
+
+  pyodide:
+    # The wheel for Python in a browser, which the notebook on the website's page /surface/python
+    # loads. Its own browser test is in the nightly site check (nightly-full-sweep.yml).
+    name: pyodide build + pytest
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-8' || format('{0}-pyodide', github.run_id) }}
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Provide the wheel
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: python
+      - name: Install Pyodide and pytest
+        run: |
+          npm ci --ignore-scripts
+          pip install --require-hashes --target "$RUNNER_TEMP/packages" -r .github/requirements/python-build.txt
+      - name: Run tests in Pyodide
+        run: node crates/sparq-py/tests/pyodide.mjs "$RUNNER_TEMP/packages" -m "not bench"
 
   sdist:
     # Off draft PR heads: ready_for_review runs this lane on the head that will merge.

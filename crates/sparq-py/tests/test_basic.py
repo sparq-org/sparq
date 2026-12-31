@@ -9,6 +9,7 @@ Run with the extension module built into the active environment:
 """
 
 import json
+import sys
 
 import pytest
 
@@ -497,7 +498,10 @@ def test_inconsistencies_after_owl_reasoning():
 
 # --- save / open ------------------------------------------------------------
 
+needs_file_locks = pytest.mark.skipif(sys.platform == "emscripten", reason="Pyodide has no file locks")
 
+
+@needs_file_locks
 def test_save_open_round_trip(tmp_path):
     d = tmp_path / "db"
     graph = g()
@@ -509,6 +513,7 @@ def test_save_open_round_trip(tmp_path):
     ) == graph.query_json("PREFIX ex: <http://ex/> SELECT ?s WHERE { ?s ex:age ?a } ORDER BY ?a")
 
 
+@needs_file_locks
 def test_save_into_own_dir_compacts(tmp_path):
     d = tmp_path / "db"
     g().save(d)
@@ -521,6 +526,7 @@ def test_save_into_own_dir_compacts(tmp_path):
     assert len(sparq.Graph.open(d)) == n
 
 
+@needs_file_locks
 def test_open_read_only_shares_with_readers(tmp_path):
     d = tmp_path / "db"
     g().save(d)
@@ -533,6 +539,7 @@ def test_open_read_only_shares_with_readers(tmp_path):
         a.update("INSERT DATA { <http://ex/x> <http://ex/p> <http://ex/o> }")
 
 
+@needs_file_locks
 def test_reason_keeps_the_directory_locked(tmp_path):
     d = tmp_path / "db"
     sparq.Graph.load(RDFS_DATA).save(d)
@@ -552,6 +559,7 @@ def test_reason_keeps_the_directory_locked(tmp_path):
     sparq.Graph.open(d)
 
 
+@needs_file_locks
 def test_a_frozen_graph_raises_instead_of_serving(tmp_path):
     d = tmp_path / "db"
     g().save(d)
@@ -583,6 +591,7 @@ def test_open_missing_dir(tmp_path):
 # --- copy -------------------------------------------------------------------
 
 
+@needs_file_locks
 def test_copy_raises_when_a_named_graph_cannot_be_opened(tmp_path):
     d = tmp_path / "db"
     data = "<http://ex/s> <http://ex/p> <http://ex/o> <http://ex/g> .\n"

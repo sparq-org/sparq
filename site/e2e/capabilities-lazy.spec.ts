@@ -133,7 +133,7 @@ test("re-collapsing then re-expanding a demo does not re-fetch its chunk", async
   expect(jsRequests.slice(afterFirstExpand)).toEqual([]);
 });
 
-test("the CLI and Python rows expand into their recorded sessions", async ({ page }) => {
+test("the CLI row expands into its recorded session", async ({ page }) => {
   await gotoSettled(page, "capabilities/");
 
   await page.getByRole("button", { name: /sparq-cli/ }).click();
@@ -143,12 +143,6 @@ test("the CLI and Python rows expand into their recorded sessions", async ({ pag
   );
   await expect(cli.getByRole("group", { name: "query-mmap session" })).toContainText(
     "$ sparq-cli query-mmap people-index",
-  );
-
-  await page.getByRole("button", { name: /import sparq/ }).click();
-  const python = page.locator('[data-demo-body="python"]');
-  await expect(python.getByRole("group", { name: "load session" })).toContainText(
-    '>>> g = sparq.Graph.load("people.ttl")',
   );
 });
 

@@ -96,12 +96,6 @@ const META: Record<LazyDemoSlug, RowMeta> = {
     readme: `${REPO_URL}/tree/main/crates/sparq-cli`,
     skill: `${REPO_URL}/blob/main/skills/cli/SKILL.md`,
   },
-  python: {
-    caveat:
-      "Recorded output of the native Python module (install sparq-rdf, import sparq), re-run and compared by the package's tests. Nothing runs in your tab.",
-    readme: `${REPO_URL}/tree/main/crates/sparq-py`,
-    skill: `${REPO_URL}/blob/main/skills/python/SKILL.md`,
-  },
   zk: {
     caveat:
       "Research-grade: the v1 ZK verifier is NOT externally audited — sound as landed under its stated threat model, pending re-review. Indicative engineering, not an audited cryptographic guarantee. Proving runs in-tab via 3rd-party bb.js UltraHonk (the ~MB prover chunk loads only on expand).",

@@ -5,6 +5,7 @@ import html
 import http.client
 import json
 import re
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -190,21 +191,18 @@ def _read(reply, deadline, limit=float("inf")):
     return b"".join(parts).decode("utf-8", "replace")
 
 
-def _ask_endpoint(url, word, sparql, update, token, timeout):
-    if not update and word not in _ANSWERS:
-        raise UsageError(f"expected SELECT, ASK, CONSTRUCT or DESCRIBE, found {word!r}")
-    kinds = () if update else _ANSWERS[word]
-    # An update has no result, but to `*/*` alone Fuseki reports success as a web page.
-    accept = "text/plain, */*;q=0.1" if update else ", ".join(kinds[:2])
-    headers = {"Accept": accept, "User-Agent": f"sparq-rdf/{__version__}"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    form = urllib.parse.urlencode({"update" if update else "query": sparql}).encode()
+def _refused(url, status, reason, detail):
+    return UsageError(_printable(f"{url} answered HTTP {status} {reason}: {detail}"))
+
+
+def _send(url, form, headers, timeout):
+    """POST a form; the content type and the text of the answer."""
     deadline = time.monotonic() + timeout
+    headers = {**headers, "User-Agent": f"sparq-rdf/{__version__}"}
     try:
-        request = urllib.request.Request(url, form, headers)
+        request = urllib.request.Request(url, form.encode(), headers)
         with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout) as reply:
-            kind, body = reply.headers.get_content_type(), _read(reply, deadline)
+            return reply.headers.get_content_type(), _read(reply, deadline)
     except urllib.error.HTTPError as error:
         with error:
             moved = error.headers.get("Location") if 300 <= error.code < 400 else None
@@ -212,10 +210,61 @@ def _ask_endpoint(url, word, sparql, update, token, timeout):
                 detail = f"it moved to {moved}" if moved else _read(error.fp, deadline, 1000)[:1000]
             except (OSError, http.client.HTTPException):
                 detail = "its message did not arrive"
-        raise UsageError(_printable(f"{url} answered HTTP {error.code} {error.reason}: {detail}")) from None
+        raise _refused(url, error.code, error.reason, detail) from None
     except (OSError, ValueError, http.client.HTTPException) as error:
         reason = getattr(error, "reason", None) or error
         raise UsageError(_printable(f"cannot reach {url}: {reason}")) from None
+
+
+_NO_REASON = (
+    "the browser does not say why. The endpoint has to allow requests from other sites (CORS), "
+    "and a page that came over https cannot use an http endpoint on another machine"
+)
+
+
+def _send_from_browser(url, form, headers, timeout):
+    """`_send` for Pyodide, as in JupyterLite, where Python has no sockets but the browser's requests."""
+    from js import URL, XMLHttpRequest
+    from pyodide.ffi import JsException
+
+    # Not `fetch`: a magic has to wait for the answer, and not every browser lets Python wait for that.
+    call = XMLHttpRequest.new()
+    try:
+        call.open("POST", url, False)
+        call.overrideMimeType("text/plain; charset=utf-8")  # how to decode it, whatever its type says
+        for name, value in {**headers, "Content-Type": "application/x-www-form-urlencoded"}.items():
+            call.setRequestHeader(name, value)
+        try:
+            call.timeout = round(timeout * 1000)
+        except JsException:
+            pass  # only a worker may set it, which is where notebooks run
+        call.send(form)
+    except JsException as error:
+        reason = {"TimeoutError": "timed out", "NetworkError": _NO_REASON}.get(error.name, error.message)
+        raise UsageError(_printable(f"cannot reach {url}: {reason}")) from None
+    # A browser follows redirects without asking, and leaves the token out for another host.
+    asked = URL.new(url)
+    asked.hash = ""
+    if call.responseURL != asked.href:
+        raise UsageError(_printable(f"{url} moved to {call.responseURL}"))
+    if not 200 <= call.status < 300:
+        raise _refused(url, call.status, call.statusText, call.responseText[:1000])
+    kind = (call.getResponseHeader("Content-Type") or "text/plain").partition(";")[0].strip().lower()
+    return kind, call.responseText
+
+
+def _ask_endpoint(url, word, sparql, update, token, timeout):
+    if not update and word not in _ANSWERS:
+        raise UsageError(f"expected SELECT, ASK, CONSTRUCT or DESCRIBE, found {word!r}")
+    kinds = () if update else _ANSWERS[word]
+    # An update has no result, but to `*/*` alone Fuseki reports success as a web page.
+    accept = "text/plain, */*;q=0.1" if update else ", ".join(kinds[:2])
+    headers = {"Accept": accept}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    form = urllib.parse.urlencode({"update" if update else "query": sparql})
+    send = _send_from_browser if sys.platform == "emscripten" else _send
+    kind, body = send(url, form, headers, timeout)
     if update:
         if kind == "text/html":
             raise UsageError(

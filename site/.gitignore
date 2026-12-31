@@ -9,6 +9,9 @@ next-env.d.ts
 # (see scripts/sync-wasm.mjs and the pages deploy workflow). Not a source artifact.
 /public/wasm/
 
+# Pyodide and the Python wheel for /surface/python (scripts/sync-python.mjs).
+/public/python/
+
 # [OPUS-4.8] sq-gum8 — paper-factory build outputs (scripts/build-papers.mjs compiles the
 # site/papers/*.typ sources into these via the Typst CLI on prebuild). Regenerable, like the
 # wasm bundle; the .typ sources under site/papers/ are the tracked source of truth.
