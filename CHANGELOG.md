@@ -377,6 +377,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-fedclient:** a brTPF binding restricts the position its variable has in the
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
+- **sparq-crdt:** a journal that is opened by a bare file name is in its directory for good
+  once it is open, also after a power cut. `missing_intervals` looks only at the dots of the
+  replica at hand, so it no longer gets slower with replicas times dots.
 
 ### Merged changes
 

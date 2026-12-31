@@ -389,9 +389,8 @@ pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), CrdtError> {
     #[cfg(test)]
     steps::at(Step::SyncDir)?;
     if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            File::open(parent)?.sync_all()?;
-        }
+        let here = parent.as_os_str().is_empty();
+        File::open(if here { Path::new(".") } else { parent })?.sync_all()?;
     }
     Ok(())
 }
@@ -1314,6 +1313,7 @@ mod tests {
         }
         let mut journal = Journal::open(&path, admission(), Limits::default()).unwrap();
         assert_eq!(journal.len(), 1);
+        assert!(!journal.is_empty());
         assert!(journal.contains(&dot(b"peer-a", 1)));
         assert_eq!(journal.get(&dot(b"peer-a", 1)).unwrap().unwrap(), bytes);
         assert_eq!(journal.get(&dot(b"peer-a", 9)).unwrap(), None);
@@ -1449,6 +1449,55 @@ mod tests {
     }
 
     /// Builds a log of `count` envelope records and returns its bytes.
+    #[test]
+    fn a_record_without_a_payload_is_whole() {
+        let log = [frame(REC_HEADER, b"x"), frame(REC_ENVELOPE, b"")].concat();
+        let (records, end, torn) = scan_records(&log).unwrap();
+        assert_eq!((records.len(), end, torn), (2, log.len() as u64, false));
+        let mut scan = RecordReader::new(&log[..], log.len() as u64);
+        while scan.next_record().unwrap().is_some() {}
+        assert_eq!((scan.offset, scan.torn), (log.len() as u64, false));
+    }
+
+    #[test]
+    fn a_path_without_a_directory_is_in_the_current_one() {
+        sync_parent_dir(Path::new("crdt.log")).unwrap();
+        assert!(sync_parent_dir(Path::new("no such directory/crdt.log")).is_err());
+    }
+
+    #[test]
+    fn a_repeated_envelope_in_the_log_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crdt.log");
+        let mut bytes = log_bytes(dir.path(), 2);
+        let end = bytes.len() as u64;
+        bytes.extend(frame(REC_ENVELOPE, &envelope(1)));
+        std::fs::write(&path, &bytes).unwrap();
+        match Journal::open(&path, admission(), Limits::default()) {
+            Err(CrdtError::CorruptJournal { offset, reason }) => {
+                assert_eq!(offset, end);
+                assert!(reason.contains("duplicate"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_record_that_is_no_envelope_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crdt.log");
+        let mut bytes = log_bytes(dir.path(), 2);
+        let end = bytes.len() as u64;
+        bytes.extend(frame(REC_SNAPSHOT, b"{}"));
+        std::fs::write(&path, &bytes).unwrap();
+        match Journal::open(&path, admission(), Limits::default()) {
+            Err(CrdtError::CorruptJournal { offset, reason }) => {
+                assert_eq!((offset, &reason[..]), (end, "unexpected record type 3"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn log_bytes(dir: &Path, count: u64) -> Vec<u8> {
         let path = dir.join("crdt.log");
         {
@@ -1850,6 +1899,15 @@ mod tests {
             Snapshot::decode(&bytes, &admission(), &limits),
             Err(CrdtError::Oversized { .. })
         ));
+        let limits = Limits {
+            max_snapshot_bytes: bytes.len(),
+            max_store_entries: 1,
+            max_dots_per_quad: 1,
+            max_clock_entries: 1,
+            max_cloud_dots: 0,
+            ..Limits::default()
+        };
+        assert_eq!(Snapshot::decode(&bytes, &admission(), &limits).unwrap(), snapshot);
         let limits = Limits { max_store_entries: 0, ..Limits::default() };
         assert!(matches!(
             Snapshot::decode(&bytes, &admission(), &limits),
@@ -1861,7 +1919,23 @@ mod tests {
         corrupt[last] ^= 0x01;
         assert!(Snapshot::decode(&corrupt, &admission(), &Limits::default()).is_err());
         // Missing magic.
-        assert!(Snapshot::decode(&bytes[8..], &admission(), &Limits::default()).is_err());
+        for wrong in [&bytes[8..], &bytes[..4], &[]] {
+            assert!(Snapshot::decode(wrong, &admission(), &Limits::default()).is_err());
+        }
+        // One record, and of the right type.
+        let payload = &bytes[8 + FRAME_OVERHEAD as usize..];
+        let snapshot = frame(REC_SNAPSHOT, payload);
+        for (records, good) in [
+            (snapshot.clone(), true),
+            ([&snapshot[..], &snapshot[..4]].concat(), false),
+            ([snapshot.clone(), snapshot].concat(), false),
+            (frame(REC_HEADER, payload), false),
+            (Vec::new(), false),
+        ] {
+            let bytes = [&SNAPSHOT_MAGIC[..], &records].concat();
+            let decoded = Snapshot::decode(&bytes, &admission(), &Limits::default());
+            assert_eq!(decoded.is_ok(), good);
+        }
     }
 
     #[test]
