@@ -78,3 +78,30 @@ test("ISTREAM over a sliding window reports each subject only once", async ({ pa
     ["[60, 100)"],
   ]);
 });
+
+test("a reading pushed after a flush opens a window that a second flush closes", async ({ page }) => {
+  const demo = await openDemo(page, "streaming-rsp");
+  const push = demo.getByRole("button", { name: "Push next reading" });
+  const flush = demo.getByRole("button", { name: "Flush", exact: true });
+  const flushed = demo.getByText(/^Stream flushed/);
+  await push.click();
+  await flush.click();
+  await expect(flush).toBeDisabled();
+  for (let reading = 2; reading <= 7; reading += 1) await push.click();
+  await expect(demo.getByText(/^7 \/ 7 readings pushed/)).toBeVisible();
+  // The last window is still open.
+  await expect(flushed).toHaveCount(0);
+
+  await flush.click();
+  await expect(flushed).toBeVisible();
+  expect((await windows(demo)).at(-1)).toEqual(["[180, 240)", ['"60.0"^^xsd:decimal']]);
+});
+
+test("the STEP slider names the kind of window it makes", async ({ page }) => {
+  const demo = await openDemo(page, "streaming-rsp");
+  await expect(demo.getByText("= RANGE ⇒ tumbling")).toBeVisible();
+  await demo.locator("#rsp-step").fill("30");
+  await expect(demo.getByText("< RANGE ⇒ sliding")).toBeVisible();
+  await demo.locator("#rsp-step").fill("90");
+  await expect(demo.getByText("> RANGE ⇒ gaps between windows")).toBeVisible();
+});

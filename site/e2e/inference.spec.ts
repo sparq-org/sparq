@@ -2,7 +2,7 @@
 // entail, and prove them from the asserted ones.
 import type { Page } from "@playwright/test";
 import { gotoAppReady } from "./support";
-import { expect, requiresBundle, test } from "./support/surface-demo";
+import { expect, holdEngine, requiresBundle, settled, test } from "./support/surface-demo";
 
 requiresBundle("reason/sparq_reason_wasm_bg.wasm");
 
@@ -77,4 +77,43 @@ ex:Tom a ex:Cat .`);
     page.getByRole("main").getByText(/^Parser error at line 1 .*prefix/),
   ).toBeVisible();
   await expect(derived(page)).toHaveCount(0);
+});
+
+test("every triple about a node without a name can be explained", async ({ page }) => {
+  await page.getByRole("textbox", { name: "Ontology and facts (Turtle)" }).fill(
+    `@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix ex: <http://ex/> .
+ex:Cat rdfs:subClassOf ex:Animal .
+ex:Ann ex:owns [ a ex:Cat ] , [ a ex:Cat ] .`,
+  );
+  await page.getByRole("button", { name: "Reason", exact: true }).click();
+  await expect(derived(page)).toHaveText([
+    /^_:\S+ rdf:type ex:Animal$/,
+    /^_:\S+ rdf:type ex:Animal$/,
+  ]);
+  const names = (await derived(page).allTextContents()).map((triple) => triple.split(" ")[0]);
+  for (const [i, name] of names.entries()) {
+    await page.getByRole("button", { name: "why?", exact: true }).nth(i).click();
+    await expect(page.locator("ol li code")).toHaveText([
+      `${name} rdf:type ex:Animal`,
+      "ex:Cat rdfs:subClassOf ex:Animal",
+      `${name} rdf:type ex:Cat`,
+    ]);
+  }
+});
+
+test.describe("while the engine still loads", () => {
+  // The service worker would fetch the engine out of reach of the test.
+  test.use({ serviceWorkers: "block" });
+
+  test("an answer that arrives after another example was chosen is not shown", async ({ page }) => {
+    const release = await holdEngine(page);
+    await gotoAppReady(page, "surface/inference/");
+    await reason(page, "Socrates (RDFS)");
+    await page.getByRole("button", { name: "Domain / range (RDFS)", exact: true }).click();
+    release();
+    await expect(page.getByText("Reasoner ready")).toBeVisible();
+    await settled(page);
+    await expect(derived(page)).toHaveCount(0);
+  });
 });

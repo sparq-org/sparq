@@ -42,14 +42,30 @@ export function severityName(iri: string): string {
   return componentName(iri);
 }
 
+const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+
 /**
- * A one-line, human summary of the report: either "Conforms" or the violation
- * count. Mirrors the conformance flag the bead asks the page to surface.
+ * A one-line, human summary of the report: either "Conforms" or the number of
+ * violations. Results of another severity are counted apart, because a warning or
+ * an info also keeps `sh:conforms` false.
  */
 export function reportSummary(report: ShaclReport): string {
   if (report.conforms) return "Conforms — no violations.";
-  const n = report.results.length;
-  return `Does not conform — ${n} ${n === 1 ? "violation" : "violations"}.`;
+  const bySeverity = new Map([["Violation", 0], ["Warning", 0], ["Info", 0]]);
+  for (const { severity } of report.results) {
+    // `sh:Violation` is the default severity.
+    const name = severity ? severityName(severity) : "Violation";
+    const known = name === severity ? "Other" : name;
+    bySeverity.set(known, (bySeverity.get(known) ?? 0) + 1);
+  }
+  const total = report.results.length;
+  const parts = [...bySeverity]
+    .filter(([, n]) => n > 0)
+    .map(([name, n]) => (name === "Other" ? `${n} other` : count(n, name.toLowerCase())));
+  if (bySeverity.get("Violation") === total) {
+    return `Does not conform — ${count(total, "violation")}.`;
+  }
+  return `Does not conform — ${count(total, "result")} (${parts.join(", ")}).`;
 }
 
 /** A message as a Turtle string literal, via the shared sparq-client writer (#6719). */

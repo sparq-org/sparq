@@ -241,3 +241,19 @@ test("an unsupported property target is reported and an alternative path stays g
   assert.ok(text.includes("(ex:a | ex:b)* ."));
   assert.match(unsupported.join(" "), /targetNode/);
 });
+
+test("a base direction is written after the language tag", () => {
+  const render = (direction) =>
+    shapesToCompact(
+      [
+        t(iri(`${EX}S`), iri(`${RDF}type`), iri(`${SH}NodeShape`)),
+        t(iri(`${EX}S`), iri(`${SH}property`), bnode("p")),
+        t(bnode("p"), iri(`${SH}path`), iri(`${EX}title`)),
+        t(bnode("p"), iri(`${SH}hasValue`), { ...lit("مرحبا"), language: "ar", direction }),
+      ],
+      PREFIXES,
+    ).text;
+  assert.match(render("rtl"), /hasValue="مرحبا"@ar--rtl/);
+  assert.match(render(undefined), /hasValue="مرحبا"@ar(?!-)/);
+  assert.throws(() => render("up"), /base direction/);
+});

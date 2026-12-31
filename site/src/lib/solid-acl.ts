@@ -28,7 +28,7 @@ export function rewriteForGraphs(sparql: string, allowed: string[]): string {
     .join("\n");
 
   // Find the pattern boundary, even without WHERE.
-  const whereIdx = findWhereIndex(sparql);
+  const { whereIdx } = scanHeader(sparql);
   if (whereIdx === -1) {
     // Leave unsupported or incomplete forms for the engine to diagnose.
     return `${sparql}\n${fromNamed}`;
@@ -37,8 +37,20 @@ export function rewriteForGraphs(sparql: string, allowed: string[]): string {
   return `${prefix}${/[ \t\r\n]$/.test(prefix) ? "" : "\n"}${fromNamed}\n${sparql.slice(whereIdx)}`;
 }
 
-/** Locate WHERE or the outer pattern, ignoring comments, IRIs, literals and nested expressions. */
-function findWhereIndex(sparql: string): number {
+/**
+ * True when the query names a dataset itself, with `FROM` or `FROM NAMED` before its pattern. Such a
+ * clause stays in the query beside the added ones, so the answer is no longer only what the pair may
+ * read. The demo asks to take it out instead of showing that answer.
+ */
+export function hasDatasetClause(sparql: string): boolean {
+  return scanHeader(sparql).hasFrom;
+}
+
+/**
+ * Locate WHERE or the outer pattern (-1 without either), ignoring comments, IRIs, literals and nested
+ * expressions, and note whether a FROM stands before it.
+ */
+function scanHeader(sparql: string): { whereIdx: number; hasFrom: boolean } {
   // Match IRIREF greedily, as the engine does, before scanning for boundary words.
   // Escaped punctuation in prefixed names must not open strings or comments.
   const iri = /<(?:[^\u0000-\u0020<>"{}|^`\\]|\\u[\da-fA-F]{4}|\\U[\da-fA-F]{8})*>/y;
@@ -46,6 +58,7 @@ function findWhereIndex(sparql: string): number {
   let depth = 0;
   let groupAllowed = false;
   let template = false;
+  let hasFrom = false;
   for (let offset = 0; offset < sparql.length;) {
     const char = sparql[offset];
     if (char === "#") {
@@ -76,13 +89,14 @@ function findWhereIndex(sparql: string): number {
         const keyword = token[0].toUpperCase();
         if (keyword === "ASK" || keyword === "SELECT" || keyword === "DESCRIBE") groupAllowed = true;
         if (keyword === "CONSTRUCT") template = true;
-        if (keyword === "WHERE") return offset;
+        if (keyword === "FROM") hasFrom = true;
+        if (keyword === "WHERE") return { whereIdx: offset, hasFrom };
       }
       offset = word.lastIndex;
       continue;
     }
     if (char === "{" && depth === 0) {
-      if (groupAllowed) return offset;
+      if (groupAllowed) return { whereIdx: offset, hasFrom };
       // The first CONSTRUCT group is its template.
       if (template) groupAllowed = true;
     }
@@ -90,5 +104,5 @@ function findWhereIndex(sparql: string): number {
     if (char === "}" || char === ")") depth -= 1;
     offset += 1;
   }
-  return -1;
+  return { whereIdx: -1, hasFrom };
 }

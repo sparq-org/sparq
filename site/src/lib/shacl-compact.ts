@@ -53,6 +53,8 @@ export type ScsTerm =
       value: string;
       datatype?: string;
       language?: string;
+      /** RDF 1.2 base direction, `ltr` or `rtl`. */
+      direction?: string;
     };
 
 /** A flat triple of the shapes graph. */
@@ -94,7 +96,7 @@ const WELL_KNOWN_PREFIXES: ScsPrefix[] = [
 
 function termKey(t: ScsTerm): string {
   if (t.termType === "Literal") {
-    return `L:${t.value} ${t.datatype ?? ""} ${t.language ?? ""}`;
+    return `L:${t.value} ${t.datatype ?? ""} ${t.language ?? ""} ${t.direction ?? ""}`;
   }
   return `${t.termType === "BlankNode" ? "B" : "N"}:${t.value}`;
 }
@@ -213,8 +215,9 @@ const SCS_ECHAR: Record<string, string> = {
   "\\": "\\\\",
 };
 
-// A quoted string literal, optionally with a language tag checked against LANGTAG.
-function quoted(value: string, language?: string): string {
+// A quoted string literal, optionally with a language tag checked against LANGTAG and a base
+// direction (`"…"@ar--rtl`, the LANG_DIR of the SHACL 1.2 compact syntax).
+function quoted(value: string, language?: string, direction?: string): string {
   if (hasLoneSurrogate(value)) {
     throw new Error(`shapesToCompact: literal ${JSON.stringify(value)} contains a lone surrogate`);
   }
@@ -223,7 +226,11 @@ function quoted(value: string, language?: string): string {
   if (!isLangTag(language)) {
     throw new Error(`shapesToCompact: language tag ${JSON.stringify(language)} is not a LANGTAG`);
   }
-  return `${lexical}@${language}`;
+  if (!direction) return `${lexical}@${language}`;
+  if (direction !== "ltr" && direction !== "rtl") {
+    throw new Error(`shapesToCompact: ${JSON.stringify(direction)} is not a base direction`);
+  }
+  return `${lexical}@${language}--${direction}`;
 }
 
 function blankNode(label: string): string {
@@ -237,7 +244,7 @@ function termToScs(t: ScsTerm, p: Prefixer): string {
   if (t.termType === "NamedNode") return p.iri(t.value);
   if (t.termType === "BlankNode") return blankNode(t.value);
   // Literal
-  if (t.language) return quoted(t.value, t.language);
+  if (t.language) return quoted(t.value, t.language, t.direction);
   const dt = t.datatype;
   if (!dt || dt === `${XSD}string`) {
     return quoted(t.value);

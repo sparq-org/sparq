@@ -29,6 +29,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
+import { useLatestRun } from "@/lib/use-latest-run";
 import {
   loadReasoner,
   prewarmReason,
@@ -82,6 +83,7 @@ export function InferencePlayground() {
   const [mode, setMode] = React.useState<InferenceMode>(DEFAULT.mode);
   const [profile, setProfile] = React.useState<ReasoningProfile>(DEFAULT.profile);
   const [state, setState] = React.useState<RunState>({ kind: "idle" });
+  const startRun = useLatestRun();
   const [engineState, setEngine] = React.useState<EngineState>("cold");
   const hydrated = useHydrated();
   const engine = hydrated && engineState === "cold" ? "warming" : engineState;
@@ -114,10 +116,13 @@ export function InferencePlayground() {
   }, []);
 
   const run = React.useCallback(async () => {
+    const isCurrent = startRun();
     setState({ kind: "running" });
     setProof(null);
     try {
       const Reasoner = await loadReasoner();
+      setEngine("ready");
+      if (!isCurrent()) return;
       const t0 = performance.now();
       let stats: MaterializeStats | null = null;
       let entailed: Triple[];
@@ -128,17 +133,17 @@ export function InferencePlayground() {
         entailed = outputTriples(Reasoner.entailed(data, "turtle", profile));
       }
       const ms = performance.now() - t0;
-      setEngine("ready");
       setState({
         kind: "result",
         result: { stats, entailed, ms, mode, profile, data },
       });
     } catch (e) {
+      if (!isCurrent()) return;
       const message = e instanceof Error ? e.message : String(e);
       setState({ kind: "error", message });
       toast.error("Reasoning failed", { description: message });
     }
-  }, [data, mode, profile]);
+  }, [data, mode, profile, startRun]);
 
   const explain = React.useCallback(
     async (triple: Triple, result: ReasonResult) => {
@@ -178,9 +183,10 @@ export function InferencePlayground() {
     setMode(ex.mode);
     setProfile(ex.profile);
     setActiveExample(id);
+    startRun(); // An answer that is still on its way belongs to the example before.
     setState({ kind: "idle" });
     setProof(null);
-  }, []);
+  }, [startRun]);
 
   const busy = state.kind === "running";
 
@@ -512,7 +518,7 @@ function ProofView({
         </p>
       ) : proof.tree === null ? (
         <p className="text-xs text-muted-foreground">
-          That triple is not entailed — no derivation.
+          The reasoner gives no derivation for this triple.
         </p>
       ) : (
         <ProofTreeView tree={proof.tree} />

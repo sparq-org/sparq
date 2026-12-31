@@ -32,6 +32,7 @@
 import { test, expect, type Page, type ConsoleMessage } from "@playwright/test";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { holdEngine, settled } from "./support/surface-demo";
 
 // Relative (no leading slash) so it resolves UNDER the baseURL's `/sparq/` basePath.
 const ROUTE = "surface/shacl/";
@@ -173,4 +174,57 @@ test("the SCS-input example parses compact shapes and validates the data against
   ).toHaveCount(1);
 
   expect(consoleErrors, `console errors: ${consoleErrors.join("\n")}`).toEqual([]);
+});
+
+test("Validate and another example leave the compact view", async ({ page }) => {
+  await gotoReady(page);
+  const report = page.getByTestId("shacl-report");
+  await page.getByRole("button", { name: "Compact syntax" }).click();
+  await expect(page.getByTestId("scs-output")).toBeVisible();
+  await page.getByRole("button", { name: "Validate" }).click();
+  await expect(report).toBeVisible();
+
+  await page.getByRole("tab", { name: "Compact syntax" }).click();
+  await expect(page.getByTestId("scs-output")).toBeVisible();
+  await page.getByRole("button", { name: "Conforming data" }).click();
+  await expect(page.getByTestId("scs-output")).toHaveCount(0);
+  await expect(page.getByText("Rendering…")).toHaveCount(0);
+});
+
+test("the banner counts warnings and infos apart, and compact shapes keep a base direction", async ({
+  page,
+}) => {
+  await gotoReady(page);
+  await page.locator("#shacl-shapes").fill(`@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ex: <http://example.org/> .
+ex:S a sh:NodeShape ; sh:targetNode ex:a ;
+  sh:property [ sh:path ex:p ; sh:minCount 1 ] ,
+    [ sh:path ex:q ; sh:minCount 1 ; sh:severity sh:Warning ] ,
+    [ sh:path ex:r ; sh:hasValue "مرحبا"@ar--rtl ; sh:severity sh:Info ] .`);
+  await page.getByRole("button", { name: "Validate" }).click();
+  await expect(page.locator("[data-conforms]")).toContainText(
+    "Does not conform — 3 results (1 violation, 1 warning, 1 info).",
+  );
+  await page.getByRole("button", { name: "Compact syntax" }).click();
+  await expect(page.getByTestId("scs-output")).toContainText('hasValue="مرحبا"@ar--rtl');
+});
+
+test.describe("while the engine still loads", () => {
+  // The service worker would fetch the engine out of reach of the test.
+  test.use({ serviceWorkers: "block" });
+
+  test("an answer that arrives after another example was chosen is not shown", async ({ page }) => {
+    const release = await holdEngine(page);
+    await page.goto(ROUTE, { waitUntil: "domcontentloaded" });
+    const examples = page.getByRole("button", { name: "Conforming data" });
+    await expect(async () => {
+      await page.getByRole("button", { name: "Validate" }).click();
+      await expect(page.getByText("Validating on the wasm engine…")).toBeVisible({ timeout: 500 });
+    }).toPass();
+    await examples.click();
+    release();
+    await expect(page.getByText("Engine ready")).toBeVisible();
+    await settled(page);
+    await expect(page.getByTestId("shacl-report")).toHaveCount(0);
+  });
 });

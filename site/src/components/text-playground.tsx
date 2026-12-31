@@ -26,8 +26,9 @@ import {
   sparqTextIndexStats,
   type TextIndexStats,
 } from "@/lib/sparq-text-wasm";
-import { resultCells } from "@/lib/text-results";
-import type { SparqlResults } from "@/lib/sparq-wasm";
+import { resultCells, resultRows } from "@/lib/text-results";
+import { askValue, isAskResult, type SparqlResults } from "@/lib/sparq-wasm";
+import { useLatestRun } from "@/lib/use-latest-run";
 import { TEXT_EXAMPLES, type TextExample } from "@/data/text-examples";
 
 type EngineState = "cold" | "warming" | "ready" | "error";
@@ -48,6 +49,7 @@ export function TextPlayground() {
   const hydrated = useHydrated();
   const engine = hydrated && engineState === "cold" ? "warming" : engineState;
   const [state, setState] = React.useState<RunState>({ kind: "idle" });
+  const startRun = useLatestRun();
 
   // Pre-warm the (separate) full-text wasm bundle on mount so the first "Search" pays no
   // cold start. A failure flips the indicator; the first query retries the load.
@@ -75,10 +77,12 @@ export function TextPlayground() {
     setExample(ex);
     setData(ex.data);
     setQuery(ex.query);
+    startRun(); // An answer that is still on its way belongs to the example before.
     setState({ kind: "idle" });
-  }, []);
+  }, [startRun]);
 
   const run = React.useCallback(async () => {
+    const isCurrent = startRun();
     setState({ kind: "running" });
     const t0 = performance.now();
     try {
@@ -89,6 +93,7 @@ export function TextPlayground() {
         sparqTextQuery(data, query, example.format),
       ]);
       setEngine("ready");
+      if (!isCurrent()) return;
       setState({
         kind: "results",
         results,
@@ -96,11 +101,12 @@ export function TextPlayground() {
         ms: Math.round(performance.now() - t0),
       });
     } catch (e) {
+      if (!isCurrent()) return;
       const message = e instanceof Error ? e.message : String(e);
       setState({ kind: "error", message });
       toast.error("Full-text query failed", { description: message });
     }
-  }, [data, query, example.format]);
+  }, [data, query, example.format, startRun]);
 
   return (
     <Card>
@@ -163,7 +169,7 @@ export function TextPlayground() {
             {state.kind === "running"
               ? "Indexing + querying on the wasm engine…"
               : state.kind === "results"
-                ? `${state.results.results.bindings.length} hit${state.results.results.bindings.length === 1 ? "" : "s"} · ${state.ms} ms`
+                ? `${answerSummary(state.results)} · ${state.ms} ms`
                 : "Edit the corpus or query, then Search."}
           </p>
         </div>
@@ -220,6 +226,13 @@ function Field({
   );
 }
 
+/** What the query found: a number of hits, or for an ASK query its answer. */
+function answerSummary(results: SparqlResults): string {
+  if (isAskResult(results)) return askValue(results) ? "yes" : "no";
+  const hits = resultRows(results).length;
+  return `${hits} hit${hits === 1 ? "" : "s"}`;
+}
+
 function IndexStats({ stats }: { stats: TextIndexStats }) {
   const kib = (stats.heapBytes / 1024).toFixed(1);
   return (
@@ -243,6 +256,16 @@ function IndexStats({ stats }: { stats: TextIndexStats }) {
 }
 
 function ResultsTable({ results }: { results: SparqlResults }) {
+  if (isAskResult(results)) {
+    return (
+      <p
+        className="rounded-lg border bg-muted/30 p-3 font-mono text-sm"
+        data-testid="text-ask-result"
+      >
+        {String(askValue(results))}
+      </p>
+    );
+  }
   const { vars, rows } = resultCells(results);
   if (rows.length === 0) {
     return (

@@ -44,6 +44,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
+import { useLatestRun } from "@/lib/use-latest-run";
 import {
   loadSparq,
   formatTerm,
@@ -56,7 +57,7 @@ import {
   type WasmStore,
 } from "@/lib/sparq-wasm";
 import { SparqlEditor } from "@/components/sparql-editor";
-import { rewriteForGraphs } from "@/lib/solid-acl";
+import { hasDatasetClause, rewriteForGraphs } from "@/lib/solid-acl";
 import {
   SESSIONS,
   SHARED_QUERY,
@@ -99,6 +100,7 @@ export function SolidPairsDemo() {
   const [state, setState] = React.useState<RunState>({ kind: "idle" });
   const [compareState, setCompareState] = React.useState<RunState>({ kind: "idle" });
   const storeRef = React.useRef<WasmStore | null>(null);
+  const startRun = useLatestRun();
 
   const session = SESSIONS.find((s) => s.id === sessionId)!;
   const compare = SESSIONS.find((s) => s.id === compareId)!;
@@ -131,12 +133,22 @@ export function SolidPairsDemo() {
   );
 
   const run = React.useCallback(async (nextSession = session, nextCompare = compare) => {
+    const isCurrent = startRun();
     // A custom query is just text — guard the empty/whitespace case before touching wasm.
     if (query.trim().length === 0) {
       const message = "Enter a SPARQL query to run.";
       setState({ kind: "error", message });
       setCompareState({ kind: "idle" });
       toast.error("Empty query", { description: message });
+      return;
+    }
+    if (hasDatasetClause(query)) {
+      const message =
+        "Take the FROM clauses out of the query. This demo adds a FROM NAMED clause for each " +
+        "document that a pair may read.";
+      setState({ kind: "error", message });
+      setCompareState({ kind: "error", message });
+      toast.error("The query names its own dataset", { description: message });
       return;
     }
     try {
@@ -148,23 +160,25 @@ export function SolidPairsDemo() {
         runFor(nextSession, query),
         runFor(nextCompare, query),
       ]);
+      if (!isCurrent()) return;
       setState({ kind: "done", result: a });
       setCompareState({ kind: "done", result: b });
     } catch (e) {
+      if (!isCurrent()) return;
       const message = e instanceof Error ? e.message : String(e);
       setState({ kind: "error", message });
       setCompareState({ kind: "error", message });
       toast.error("Query failed", { description: message });
     }
-  }, [runFor, session, compare, query]);
+  }, [runFor, session, compare, query, startRun]);
 
   const resetQuery = React.useCallback(() => {
     setQuery(SHARED_QUERY);
   }, []);
 
-  // Re-run automatically when a selector changes, if we've already run once. (Editing the
+  // Re-run automatically when a selector changes, if a run has started. (Editing the
   // query does NOT auto-run — the user drives that with the Run button.)
-  const hasRun = state.kind === "done" || state.kind === "error";
+  const hasRun = state.kind !== "idle";
 
   const busy = state.kind === "loading" || state.kind === "running";
 
@@ -283,18 +297,14 @@ export function SolidPairsDemo() {
           session={session}
           state={state}
           accent="primary"
-          otherRows={
-            compareState.kind === "done"
-              ? runRows(compareState.result)
-              : undefined
-          }
+          other={compareState.kind === "done" ? compareState.result : undefined}
         />
         <SessionResult
           pair="B"
           session={compare}
           state={compareState}
           accent="muted"
-          otherRows={state.kind === "done" ? runRows(state.result) : undefined}
+          other={state.kind === "done" ? state.result : undefined}
         />
       </div>
     </div>
@@ -413,13 +423,13 @@ function SessionResult({
   session,
   state,
   accent,
-  otherRows,
+  other,
 }: {
   pair: "A" | "B";
   session: PodSession;
   state: RunState;
   accent: "primary" | "muted";
-  otherRows?: SparqlResults["results"]["bindings"];
+  other?: RunResult;
 }) {
   const result = state.kind === "done" ? state.result : null;
   const visibleGraphs = session.authorizedGraphs;
@@ -432,7 +442,8 @@ function SessionResult({
   // row-count delta so the comparison still degrades gracefully.
   const hasGraphVar =
     !!result && resultVars(result.results).includes("graph");
-  const otherGraphs = otherRows ? graphSet(otherRows) : null;
+  const otherRows = other ? runRows(other) : [];
+  const otherGraphs = graphSet(otherRows);
   const thisGraphs = hasGraphVar ? graphSet(rows) : new Set<string>();
 
   return (
@@ -492,10 +503,11 @@ function SessionResult({
         <ResultRows state={state} session={session} />
 
         {/* The diff line vs the other pair. ASK answers have no rows to diff. */}
-        {result && !isAskResult(result.results) && otherGraphs && (
+        {result && !isAskResult(result.results) && other && (
           <DiffSummary
             thisCount={rows.length}
-            otherCount={otherRows!.length}
+            otherCount={otherRows.length}
+            sameRows={sameRows(result, other)}
             extra={[...thisGraphs].filter((g) => !otherGraphs.has(g))}
           />
         )}
@@ -511,6 +523,14 @@ function graphSet(rows: SparqlResults["results"]["bindings"]): Set<string> {
     if (g) s.add(g);
   }
   return s;
+}
+
+/** Whether two runs of one query gave the same rows, in any order. */
+function sameRows(a: RunResult, b: RunResult): boolean {
+  const vars = resultVars(a.results);
+  const keys = (r: RunResult) =>
+    runRows(r).map((row) => JSON.stringify(vars.map((v) => formatTerm(row[v])))).sort();
+  return JSON.stringify(keys(a)) === JSON.stringify(keys(b));
 }
 
 function HiddenGraphs({ visible }: { visible: string[] }) {
@@ -699,21 +719,26 @@ function compact(s: string): string {
 function DiffSummary({
   thisCount,
   otherCount,
+  sameRows,
   extra,
 }: {
   thisCount: number;
   otherCount: number;
+  sameRows: boolean;
   extra: string[];
 }) {
   const delta = thisCount - otherCount;
+  const rows = (n: number) => `${n} row${Math.abs(n) === 1 ? "" : "s"}`;
   return (
     <div className="rounded-lg bg-primary/5 p-2.5 text-xs ring-1 ring-primary/20">
       <span className="font-semibold">vs. the other pair: </span>
-      {delta === 0 && extra.length === 0 ? (
-        <span className="text-muted-foreground">same {thisCount} rows.</span>
+      {sameRows ? (
+        <span className="text-muted-foreground">same {rows(thisCount)}.</span>
       ) : (
         <span className="text-muted-foreground">
-          {delta > 0 ? `+${delta}` : delta} rows
+          {delta === 0
+            ? `also ${rows(thisCount)}, with other values`
+            : `${delta > 0 ? "+" : ""}${rows(delta)}`}
           {extra.length > 0 && (
             <>
               {" "}
