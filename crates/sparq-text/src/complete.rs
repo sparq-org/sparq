@@ -692,3 +692,54 @@ fn fold(text: &str) -> String {
 fn is_combining(c: char) -> bool {
     !c.is_ascii() && CanonicalCombiningClassMapBorrowed::new().get_u8(c) != 0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heap_bytes_counts_keys_and_entries() {
+        let graph = Graph::load_str("<x:ab> <x:ab> <y:ab> .", "turtle").unwrap();
+        let mut index = CompletionIndex::build(&graph);
+        index.keys.values_mut().for_each(Vec::shrink_to_fit);
+        let keys: Vec<(&str, usize)> = (index.keys.iter())
+            .map(|(key, entries)| (&**key, entries.len()))
+            .collect();
+        assert_eq!(keys, [("ab", 2), ("x:ab", 1), ("y:ab", 1)]);
+        let per_key = std::mem::size_of::<Box<str>>() + 24;
+        let expected = (2 + 4 + 4) + 3 * per_key + 4 * std::mem::size_of::<Entry>();
+        assert_eq!(index.heap_bytes(), expected);
+    }
+
+    /// The hits are sorted once per full buffer, not once per hit.
+    #[test]
+    fn hits_are_selected_when_the_buffer_is_full() {
+        let graph = Graph::default();
+        let entry = Entry {
+            id: 1,
+            source: Source::Iri,
+        };
+        for (limit, buffer) in [(3, HIT_BUFFER), (HIT_BUFFER, 2 * HIT_BUFFER)] {
+            let mut best = TopHits {
+                graph: &graph,
+                hits: Vec::new(),
+                limit,
+                distinct: false,
+            };
+            let mut push = || {
+                best.push(Hit {
+                    edits: 0,
+                    score: 0.0,
+                    language: 0,
+                    key: "",
+                    entry: &entry,
+                });
+                best.hits.len()
+            };
+            for held in 1..buffer {
+                assert_eq!(push(), held);
+            }
+            assert_eq!(push(), limit);
+        }
+    }
+}

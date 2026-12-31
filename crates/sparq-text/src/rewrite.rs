@@ -20,7 +20,7 @@
 //! ## The rewrite
 //!
 //! [`rewrite_query`] walks the parsed spargebra algebra; in every basic graph
-//! pattern, each magic triple pattern
+//! pattern, also inside `EXISTS` and `NOT EXISTS`, each magic triple pattern
 //!
 //! - `?lit text:matches "query"` — AND of tokens, `*`-suffix = prefix token;
 //! - `?lit text:matchesAny "query"` — OR of tokens;
@@ -34,9 +34,9 @@
 //!   budget defaults to [`DEFAULT_SLOP`] and is set by a `?lit text:slop N`
 //!   companion. Also needs a positions-enabled index.
 //! - `?lit text:score ?s` — companion to exactly one scored match on the same
-//!   `?lit` in the same BGP — `text:matches`/`text:matchesAny` (the BM25 score)
-//!   or `text:near` (the proximity score `1/(1+gap)`) — binds it as an
-//!   `xsd:double`. NOT valid for `text:phrase` (boolean adjacency, unscored).
+//!   `?lit` in the same block of triple patterns, also with property paths between
+//!   the two — `text:matches`/`text:matchesAny` (the BM25 score) or `text:near`
+//!   (the proximity score `1/(1+gap)`) — binds it as an `xsd:double`. NOT valid for `text:phrase` (boolean adjacency, unscored).
 //!
 //! is REMOVED and replaced by an inline [`Values`](GraphPattern::Values)
 //! table of the index's hits — the matching literal terms (and scores),
@@ -46,102 +46,343 @@
 //! seam ([`PreparedQuery::with_query`], retaining VERSION metadata), so the engine —
 //! planner, executor, wasm bundle — is completely unaware of text search.
 //!
+//! A query string with a language tag matches only literals in that language, by the rule of
+//! `LANGMATCHES`: `"fox"@en` also finds texts in `en-GB`. The scores are the same as without it.
+//!
 //! Result ordering: `VALUES` rows carry no order through joins — sort with
 //! `ORDER BY DESC(?s)` over a `text:score` variable.
 //!
 //! Constraints (each a hard query error, not a silent mismatch): the
 //! subject must be a variable; the query string must be a constant literal
 //! (bind-time rewriting has no per-row values); `text:score` needs exactly
-//! one match pattern for its variable; `text:phrase` requires the index to
-//! carry positions ([`TextIndex::build_with_positions`]) and rejects a
-//! `text:score` companion; `text:near` likewise requires positions, takes an
+//! one match pattern for its variable, and another variable for the score;
+//! `text:phrase` requires the index to carry positions
+//! ([`TextIndex::build_with_positions`]) and rejects a `text:score` companion; `text:near` likewise requires positions, takes an
 //! optional `text:slop N` (a non-negative integer; at most one per `?lit`,
-//! valid only beside a `text:near`); any other IRI in the `text:` namespace is
-//! unknown. The index is per-graph (dictionary-local ids), so hits come from
-//! the index you pass — typically the default graph's.
+//! valid only beside a `text:near`); a property path can't follow a `text:`
+//! predicate; any other IRI in the `text:` namespace is unknown.
+//!
+//! ## Graphs
+//!
+//! With a [`DatasetIndex`] a pattern searches in the graph that it is about: inside `GRAPH <g>`
+//! in that graph, inside `GRAPH ?g` in each named graph, and with `FROM` in the graphs that it
+//! names. The matches of one search in several graphs share one ranking, as if their literals
+//! were in one graph. A [`TextIndex`] has only the literals of the default graph, so with it
+//! such a pattern is an error.
+//!
+//! `GRAPH ?g` becomes a `UNION` with one part for each graph that has a match. What is in a
+//! `SERVICE` stays as it is, because the other endpoint evaluates it.
 
+use crate::dataset::DatasetIndex;
 use crate::index::TextIndex;
 use crate::vocab;
-use oxrdf::{Literal, Term};
-use spargebra::algebra::GraphPattern;
+use oxrdf::{BlankNode, Literal};
+use spargebra::algebra::{
+    AggregateExpression, Expression, Function, GraphPattern, OrderExpression,
+    PropertyPathExpression,
+};
 use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern, Variable};
 use spargebra::Query;
-use sparq_core::dict::Id;
 use sparq_core::Graph;
 use sparq_engine::{PreparedQuery, QueryBudget, QueryResult};
 
-/// Executes a SPARQL query that may use the `text:` magic predicates: parse,
-/// [`rewrite_query`], then evaluate with the standard engine.
-pub fn query_text(graph: &Graph, sparql: &str, index: &TextIndex) -> Result<QueryResult, String> {
-    sparq_engine::query_prepared(graph, &prepare_text(graph, sparql, index)?)
+mod graphs;
+
+/// The index that `text:` patterns search: a [`TextIndex`] of the default graph, or a
+/// [`DatasetIndex`] of all graphs. The functions here take a reference to either.
+///
+/// With a [`TextIndex`] alone, a `text:` pattern in `GRAPH` or in a query with `FROM` is an error.
+#[derive(Clone, Copy)]
+pub enum Indexes<'a> {
+    Graph(&'a TextIndex),
+    Dataset(&'a DatasetIndex),
 }
 
-/// [`query_text`] under a cooperative [`QueryBudget`].
-pub fn query_text_with_budget(
+impl<'a> From<&'a TextIndex> for Indexes<'a> {
+    fn from(index: &'a TextIndex) -> Self {
+        Self::Graph(index)
+    }
+}
+
+impl<'a> From<&'a DatasetIndex> for Indexes<'a> {
+    fn from(index: &'a DatasetIndex) -> Self {
+        Self::Dataset(index)
+    }
+}
+
+/// Executes a SPARQL query that may use the `text:` magic predicates: parse,
+/// [`rewrite_query`], then evaluate with the standard engine.
+pub fn query_text<'a>(
     graph: &Graph,
     sparql: &str,
-    index: &TextIndex,
+    index: impl Into<Indexes<'a>>,
+) -> Result<QueryResult, String> {
+    query_text_with_budget(graph, sparql, index, &QueryBudget::unlimited())
+}
+
+/// [`query_text`] under a cooperative [`QueryBudget`], which also covers the search.
+pub fn query_text_with_budget<'a>(
+    graph: &Graph,
+    sparql: &str,
+    index: impl Into<Indexes<'a>>,
     budget: &QueryBudget,
 ) -> Result<QueryResult, String> {
-    sparq_engine::query_prepared_with_budget(graph, &prepare_text(graph, sparql, index)?, budget)
+    let prepared = parse(sparql)?;
+    let query = rewrite_query_with_budget(prepared.query().clone(), graph, index, budget)?;
+    sparq_engine::query_prepared_with_budget(graph, &prepared.with_query(query), budget)
 }
 
 /// Parses and rewrites into a [`PreparedQuery`] — compose with any of the
 /// engine's `*_prepared` entry points (`ask_prepared`, `construct_prepared`,
 /// …). Note the hits are frozen at rewrite time: re-prepare after the graph
 /// (and index) change.
-pub fn prepare_text(
+pub fn prepare_text<'a>(
     graph: &Graph,
     sparql: &str,
-    index: &TextIndex,
+    index: impl Into<Indexes<'a>>,
 ) -> Result<PreparedQuery, String> {
-    let (query, versions) = sparq_engine::parse_versioned_query(spargebra::SparqlParser::new(), sparql)
-        .map_err(|e| e.to_string())?;
-    let prepared = PreparedQuery::from_query_with_versions(query, versions)?;
+    let prepared = parse(sparql)?;
     Ok(prepared.with_query(rewrite_query(prepared.query().clone(), graph, index)?))
+}
+
+fn parse(sparql: &str) -> Result<PreparedQuery, String> {
+    let (query, versions) =
+        sparq_engine::parse_versioned_query(spargebra::SparqlParser::new(), sparql)
+            .map_err(|e| e.to_string())?;
+    PreparedQuery::from_query_with_versions(query, versions)
 }
 
 /// Rewrites every `text:` magic pattern in the query into inline `VALUES`
 /// over the index's hits (see the module docs). A query without `text:`
 /// patterns passes through unchanged.
-pub fn rewrite_query(mut query: Query, graph: &Graph, index: &TextIndex) -> Result<Query, String> {
-    let pattern = match &mut query {
+pub fn rewrite_query<'a>(
+    query: Query,
+    graph: &Graph,
+    index: impl Into<Indexes<'a>>,
+) -> Result<Query, String> {
+    rewrite_query_with_budget(query, graph, index, &QueryBudget::unlimited())
+}
+
+/// [`rewrite_query`] under a [`QueryBudget`]: its deadline and its cancellation stop the search,
+/// and `max_rows` bounds the rows that the search holds and those of the tables together. The
+/// errors are those of the engine.
+pub fn rewrite_query_with_budget<'a>(
+    mut query: Query,
+    graph: &Graph,
+    index: impl Into<Indexes<'a>>,
+    budget: &QueryBudget,
+) -> Result<Query, String> {
+    let clause = query.dataset().cloned();
+    let search = graphs::Search::new(graph, index.into(), clause.as_ref(), budget);
+    search.rewrite(pattern_of(&mut query), graphs::Scope::Default)?;
+    Ok(query)
+}
+
+/// Whether the query has a `text:` pattern that [`rewrite_query`] would replace or refuse.
+pub fn uses_text(query: &Query) -> bool {
+    fn find(p: &mut GraphPattern) -> bool {
+        let found = for_each_part(p, &mut |part| {
+            let found = match part {
+                GraphPattern::Bgp { patterns } => patterns.iter().any(is_magic),
+                GraphPattern::Graph { inner, .. } => find(inner),
+                _ => false,
+            };
+            if found {
+                Err(String::new())
+            } else {
+                Ok(())
+            }
+        });
+        found.is_err()
+    }
+    find(pattern_of(&mut query.clone()))
+}
+
+fn pattern_of(query: &mut Query) -> &mut GraphPattern {
+    match query {
         Query::Select { pattern, .. }
         | Query::Construct { pattern, .. }
         | Query::Describe { pattern, .. }
         | Query::Ask { pattern, .. } => pattern,
-    };
-    rewrite_pattern(pattern, graph, index)?;
-    Ok(query)
+    }
 }
 
-/// Recursively rewrites the magic patterns inside `p`.
-fn rewrite_pattern(p: &mut GraphPattern, graph: &Graph, index: &TextIndex) -> Result<(), String> {
-    match p {
-        GraphPattern::Bgp { patterns } => {
-            let patterns = std::mem::take(patterns);
-            *p = rewrite_bgp(patterns, graph, index)?;
+fn is_magic(pattern: &TriplePattern) -> bool {
+    matches!(&pattern.predicate, NamedNodePattern::NamedNode(predicate)
+        if predicate.as_str().starts_with(vocab::TEXT_NS))
+}
+
+fn is_match(pattern: &TriplePattern) -> bool {
+    matches!(&pattern.predicate, NamedNodePattern::NamedNode(predicate)
+        if is_match_predicate(predicate.as_str()))
+}
+
+/// Calls `visit` with every basic graph pattern and every `GRAPH` in `p`, also inside `EXISTS`,
+/// after [`unite`] has brought together what belongs together, and refuses paths that follow a
+/// magic predicate. It doesn't enter a `GRAPH`, and leaves out what is in a `SERVICE`, because
+/// that is up to the other endpoint.
+fn for_each_part(
+    p: &mut GraphPattern,
+    visit: &mut impl FnMut(&mut GraphPattern) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut patterns = vec![p];
+    let mut expressions: Vec<&mut Expression> = Vec::new();
+    loop {
+        if let Some(expression) = expressions.pop() {
+            use Expression as E;
+            match expression {
+                E::Exists(pattern) => patterns.push(pattern),
+                E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => {}
+                E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => expressions.push(a),
+                E::Or(a, b)
+                | E::And(a, b)
+                | E::Equal(a, b)
+                | E::SameTerm(a, b)
+                | E::Greater(a, b)
+                | E::GreaterOrEqual(a, b)
+                | E::Less(a, b)
+                | E::LessOrEqual(a, b)
+                | E::Add(a, b)
+                | E::Subtract(a, b)
+                | E::Multiply(a, b)
+                | E::Divide(a, b) => expressions.extend([&mut **a, &mut **b]),
+                E::If(a, b, c) => expressions.extend([&mut **a, &mut **b, &mut **c]),
+                E::In(a, list) => {
+                    expressions.push(a);
+                    expressions.extend(list);
+                }
+                E::Coalesce(list) | E::FunctionCall(_, list) => expressions.extend(list),
+            }
+            continue;
         }
-        GraphPattern::Join { left, right }
-        | GraphPattern::LeftJoin { left, right, .. }
-        | GraphPattern::Union { left, right }
-        | GraphPattern::Minus { left, right }
-        | GraphPattern::Lateral { left, right } => {
-            rewrite_pattern(left, graph, index)?;
-            rewrite_pattern(right, graph, index)?;
+        let Some(p) = patterns.pop() else {
+            return Ok(());
+        };
+        match p {
+            GraphPattern::Bgp { .. } | GraphPattern::Graph { .. } => visit(p)?,
+            GraphPattern::Join { left, right } => {
+                let mut open = vec![&mut **left, &mut **right];
+                let mut joined = Vec::new();
+                while let Some(part) = open.pop() {
+                    match part {
+                        GraphPattern::Join { left, right } => {
+                            open.extend([&mut **left, &mut **right]);
+                        }
+                        part => joined.push(part),
+                    }
+                }
+                // Anything but a path ends the block.
+                let in_block =
+                    |p: &&mut _| matches!(p, GraphPattern::Bgp { .. } | GraphPattern::Path { .. });
+                for block in joined.split_mut(|part| !in_block(part)) {
+                    unite(block)?;
+                }
+                patterns.extend(joined);
+            }
+            GraphPattern::Union { left, right }
+            | GraphPattern::Minus { left, right }
+            | GraphPattern::Lateral { left, right } => patterns.extend([&mut **left, &mut **right]),
+            GraphPattern::LeftJoin {
+                left,
+                right,
+                expression,
+            } => {
+                patterns.extend([&mut **left, &mut **right]);
+                expressions.extend(expression);
+            }
+            GraphPattern::Filter {
+                expr: expression,
+                inner,
+            }
+            | GraphPattern::Extend {
+                inner, expression, ..
+            } => {
+                patterns.push(inner);
+                expressions.push(expression);
+            }
+            GraphPattern::OrderBy { inner, expression } => {
+                patterns.push(inner);
+                expressions.extend(expression.iter_mut().map(|key| match key {
+                    OrderExpression::Asc(key) | OrderExpression::Desc(key) => key,
+                }));
+            }
+            GraphPattern::Group {
+                inner, aggregates, ..
+            } => {
+                patterns.push(inner);
+                expressions.extend(aggregates.iter_mut().filter_map(|(_, call)| match call {
+                    AggregateExpression::FunctionCall { expr, .. } => Some(expr),
+                    AggregateExpression::CountSolutions { .. } => None,
+                }));
+            }
+            GraphPattern::Project { inner, .. }
+            | GraphPattern::Distinct { inner }
+            | GraphPattern::Reduced { inner }
+            | GraphPattern::Slice { inner, .. } => patterns.push(inner),
+            GraphPattern::Path { path, .. } => check_path(path)?,
+            GraphPattern::Values { .. } | GraphPattern::Service { .. } => {}
         }
-        GraphPattern::Filter { inner, .. }
-        | GraphPattern::Graph { inner, .. }
-        | GraphPattern::Extend { inner, .. }
-        | GraphPattern::OrderBy { inner, .. }
-        | GraphPattern::Project { inner, .. }
-        | GraphPattern::Distinct { inner }
-        | GraphPattern::Reduced { inner }
-        | GraphPattern::Slice { inner, .. }
-        | GraphPattern::Group { inner, .. }
-        | GraphPattern::Service { inner, .. } => rewrite_pattern(inner, graph, index)?,
-        // No BGPs inside: property paths and inline VALUES pass through.
-        GraphPattern::Path { .. } | GraphPattern::Values { .. } => {}
+    }
+}
+
+/// Moves each `text:score` and the like to the match that it is about, if that is in another of
+/// the basic graph patterns of this block of the query. A property path between the two ends the
+/// first basic graph pattern, so they can be in two of them.
+fn unite(block: &mut [&mut GraphPattern]) -> Result<(), String> {
+    let mut blocks: Vec<&mut Vec<TriplePattern>> = block
+        .iter_mut()
+        .filter_map(|part| match &mut **part {
+            GraphPattern::Bgp { patterns } => Some(patterns),
+            _ => None,
+        })
+        .collect();
+    let matches = |block: &[TriplePattern], subject: &TermPattern| {
+        block
+            .iter()
+            .any(|one| is_match(one) && one.subject == *subject)
+    };
+    let mut apart: Vec<TriplePattern> = Vec::new();
+    for block in &mut blocks {
+        let all = std::mem::take(*block);
+        let alone =
+            |one: &TriplePattern| is_magic(one) && !is_match(one) && !matches(&all, &one.subject);
+        let (go, stay): (Vec<_>, Vec<_>) = all.iter().cloned().partition(alone);
+        **block = stay;
+        apart.extend(go);
+    }
+    for companion in apart {
+        let mut homes = (0..blocks.len()).filter(|&at| matches(blocks[at], &companion.subject));
+        // Without a match anywhere, `split` refuses it.
+        let home = homes.next().unwrap_or(0);
+        if homes.next().is_some() {
+            return Err(format!(
+                "text: {} on {} is ambiguous ({1} has more than one match pattern that it can \
+                 belong to)",
+                companion.predicate, companion.subject
+            ));
+        }
+        blocks[home].push(companion);
+    }
+    Ok(())
+}
+
+/// Refuses a path that follows a magic predicate, because it would match no triple. A negated
+/// property set only names predicates to leave out, so any IRI is fine there.
+fn check_path(path: &PropertyPathExpression) -> Result<(), String> {
+    use PropertyPathExpression as P;
+    let mut open = vec![path];
+    while let Some(path) = open.pop() {
+        match path {
+            P::NamedNode(predicate) if predicate.as_str().starts_with(vocab::TEXT_NS) => {
+                return Err(format!(
+                    "text: {predicate} can't be part of a property path; write it as a triple \
+                     pattern"
+                ));
+            }
+            P::NamedNode(_) | P::NegatedPropertySet(_) => {}
+            P::Reverse(a) | P::ZeroOrMore(a) | P::OneOrMore(a) | P::ZeroOrOne(a) => open.push(a),
+            P::Sequence(a, b) | P::Alternative(a, b) => open.extend([&**a, &**b]),
+        }
     }
     Ok(())
 }
@@ -152,16 +393,11 @@ fn rewrite_pattern(p: &mut GraphPattern, graph: &Graph, index: &TextIndex) -> Re
 /// it; an explicit budget is the common case.
 pub const DEFAULT_SLOP: u32 = 0;
 
-#[cfg(feature = "fuzzy")]
 fn is_match_predicate(iri: &str) -> bool {
-    matches!(
-        iri,
-        vocab::MATCHES | vocab::MATCHES_ANY | vocab::PHRASE | vocab::NEAR | vocab::FUZZY
-    )
-}
-
-#[cfg(not(feature = "fuzzy"))]
-fn is_match_predicate(iri: &str) -> bool {
+    #[cfg(feature = "fuzzy")]
+    if iri == vocab::FUZZY {
+        return true;
+    }
     matches!(
         iri,
         vocab::MATCHES | vocab::MATCHES_ANY | vocab::PHRASE | vocab::NEAR
@@ -191,17 +427,14 @@ enum ReqKind {
 struct MatchReq {
     var: Variable,
     query: String,
+    /// The language that a match has to have, if the query string has a language tag.
+    language: Option<String>,
     kind: ReqKind,
     score: Option<Variable>,
 }
 
-/// Splits a BGP's magic patterns out, runs the index, and joins the `VALUES`
-/// hit tables onto the remaining ordinary patterns.
-fn rewrite_bgp(
-    patterns: Vec<TriplePattern>,
-    graph: &Graph,
-    index: &TextIndex,
-) -> Result<GraphPattern, String> {
+/// Splits a BGP into its ordinary patterns and what its magic patterns ask for.
+fn split(patterns: Vec<TriplePattern>) -> Result<(Vec<TriplePattern>, Vec<MatchReq>), String> {
     let mut rest: Vec<TriplePattern> = Vec::with_capacity(patterns.len());
     let mut reqs: Vec<MatchReq> = Vec::new();
     let mut scores: Vec<(Variable, Variable)> = Vec::new();
@@ -249,6 +482,7 @@ fn rewrite_bgp(
                 reqs.push(MatchReq {
                     var,
                     query: q.value().to_string(),
+                    language: q.language().map(str::to_owned),
                     kind,
                     score: None,
                 });
@@ -306,6 +540,11 @@ fn rewrite_bgp(
                         tp.object
                     ));
                 };
+                if *score_var == var {
+                    return Err(format!(
+                        "text: text:score on {var} needs another variable for the score"
+                    ));
+                }
                 scores.push((var, score_var.clone()));
             }
             _ => {
@@ -416,85 +655,50 @@ fn rewrite_bgp(
         }
     }
 
-    // Join the hit tables onto the remaining ordinary patterns.
+    Ok((rest, reqs))
+}
+
+/// A literal that a `text:` pattern matches.
+struct Match {
+    literal: Literal,
+    /// None for a `text:phrase`.
+    score: Option<f32>,
+    /// Zero if the literal is the object of a triple, else in how many triple terms, one inside
+    /// the other, it stands at most.
+    depth: usize,
+}
+
+/// The ordinary patterns of a BGP, joined with a table of matches for each request. With `check`
+/// a match has to be in a triple of the graph.
+fn join(
+    rest: Vec<TriplePattern>,
+    tables: Vec<(MatchReq, Vec<Match>)>,
+    check: bool,
+) -> GraphPattern {
     let mut out = GraphPattern::Bgp { patterns: rest };
-    for req in reqs {
-        // Each hit is a matching literal id; the scored modes (BM25 and the
-        // proximity `text:near`) also carry a score, the positional phrase mode
-        // is unscored (id only).
-        let hits: Vec<(Id, Option<f32>)> = match req.kind {
-            ReqKind::All => index
-                .search(&req.query)
-                .into_iter()
-                .map(|h| (h.id, Some(h.score)))
-                .collect(),
-            ReqKind::Any => index
-                .search_any(&req.query)
-                .into_iter()
-                .map(|h| (h.id, Some(h.score)))
-                .collect(),
-            #[cfg(feature = "fuzzy")]
-            ReqKind::Fuzzy { max_distance } => index
-                .fuzzy(
-                    &req.query,
-                    max_distance.unwrap_or(crate::fuzzy::DEFAULT_MAX_DISTANCE),
-                )
-                .map_err(|error| format!("text: {error}"))?
-                .into_iter()
-                .map(|hit| (hit.id, Some(hit.score)))
-                .collect(),
-            ReqKind::Phrase => {
-                if !index.has_positions() {
-                    return Err(
-                        "text: text:phrase requires a positions-enabled index; build it with \
-                         TextIndex::build_with_positions (the default index stores no positions)"
-                            .to_string(),
-                    );
-                }
-                index
-                    .phrase(&req.query)
-                    .into_iter()
-                    .map(|id| (id, None))
-                    .collect()
+    for (request, matches) in tables {
+        let scored = request.score.is_some();
+        let depth = matches.iter().map(|found| found.depth).max();
+        let row = |found: Match| {
+            let mut row = vec![Some(GroundTerm::Literal(found.literal))];
+            if scored {
+                let score =
+                    (found.score).expect("text:score only attaches to scored match requests");
+                row.push(Some(GroundTerm::Literal(Literal::from(f64::from(score)))));
             }
-            ReqKind::Near { slop } => {
-                if !index.has_positions() {
-                    return Err(
-                        "text: text:near requires a positions-enabled index; build it with \
-                         TextIndex::build_with_positions (the default index stores no positions)"
-                            .to_string(),
-                    );
-                }
-                let slop = slop.unwrap_or(DEFAULT_SLOP);
-                index
-                    .phrase_near(&req.query, slop)
-                    .into_iter()
-                    .map(|h| (h.id, Some(h.score)))
-                    .collect()
-            }
+            row
         };
-        let mut variables = vec![req.var];
-        if let Some(s) = &req.score {
-            variables.push(s.clone());
+        let anywhere = check.then(|| in_a_triple(&request.var, depth.unwrap_or(0)));
+        let mut values = GraphPattern::Values {
+            variables: std::iter::once(request.var).chain(request.score).collect(),
+            bindings: matches.into_iter().map(row).collect(),
+        };
+        if let Some(expr) = anywhere {
+            values = GraphPattern::Filter {
+                expr,
+                inner: Box::new(values),
+            };
         }
-        let bindings = hits
-            .iter()
-            .map(|&(id, score)| {
-                let Term::Literal(lit) = graph.dict().term(id) else {
-                    unreachable!("text index documents are literals");
-                };
-                let mut row = vec![Some(GroundTerm::Literal(lit))];
-                if req.score.is_some() {
-                    let score = score.expect("text:score only attaches to scored match requests");
-                    row.push(Some(GroundTerm::Literal(Literal::from(f64::from(score)))));
-                }
-                row
-            })
-            .collect();
-        let values = GraphPattern::Values {
-            variables,
-            bindings,
-        };
         out = match out {
             // An all-magic BGP leaves an empty Bgp behind: drop the unit table.
             GraphPattern::Bgp { ref patterns } if patterns.is_empty() => values,
@@ -504,5 +708,45 @@ fn rewrite_bgp(
             },
         };
     }
-    Ok(out)
+    out
+}
+
+/// Whether the value of a variable is the object of a triple, or of a triple term in at most
+/// `depth` others.
+fn in_a_triple(literal: &Variable, depth: usize) -> Expression {
+    // Names that no query has.
+    let new = || Variable::new_unchecked(BlankNode::default().into_string());
+    let exists = |object: Variable, condition: Option<Expression>| {
+        let mut found = GraphPattern::Bgp {
+            patterns: vec![TriplePattern {
+                subject: BlankNode::default().into(),
+                predicate: new().into(),
+                object: object.into(),
+            }],
+        };
+        if let Some(expr) = condition {
+            found = GraphPattern::Filter {
+                expr,
+                inner: Box::new(found),
+            };
+        }
+        Expression::Exists(Box::new(found))
+    };
+    let or = |one, other| Expression::Or(Box::new(one), Box::new(other));
+
+    let direct = exists(literal.clone(), None);
+    let object = new();
+    let mut inside = Expression::Variable(object.clone());
+    let deeper = (0..depth).map(|_| {
+        inside = Expression::FunctionCall(Function::Object, vec![inside.clone()]);
+        Expression::SameTerm(
+            Box::new(inside.clone()),
+            Box::new(Expression::Variable(literal.clone())),
+        )
+    });
+    match deeper.reduce(or) {
+        None => direct,
+        // This reads the whole graph, so only if it is needed.
+        Some(condition) => or(direct, exists(object, Some(condition))),
+    }
 }

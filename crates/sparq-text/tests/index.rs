@@ -1,7 +1,7 @@
 //! Index correctness: build -> query -> expected literal ids (case folding,
 //! unicode, prefix, AND/OR, what is and is not indexed, BM25 ordering).
 
-use oxrdf::Term;
+use oxrdf::{Literal, NamedNode, Term};
 use sparq_core::Graph;
 use sparq_text::{Hit, TextIndex};
 
@@ -217,4 +217,33 @@ fn duplicate_literals_are_one_document() {
     let idx = TextIndex::build(&g);
     assert_eq!(idx.len(), 1);
     assert_eq!(idx.search("shared").len(), 1);
+}
+
+/// A large dictionary is indexed in parallel. `reconcile` on an empty index reads the same
+/// terms one after another, so both must arrive at the same state.
+#[test]
+fn a_parallel_build_equals_a_serial_one() {
+    let texts: Vec<String> = (0..5000)
+        .map(|i| format!("\"w{} w{} w{i} w{}\"", i % 7, i % 7, i % 611))
+        .collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let mut graph = graph_of(&texts);
+    // The last term of the dictionary is a literal, and it counts too.
+    let node = |iri: &str| Term::NamedNode(NamedNode::new_unchecked(iri));
+    let last = Term::Literal(Literal::new_simple_literal("last"));
+    let triple = [node("http://ex/s0"), node("http://ex/comment"), last];
+    graph.apply_delta(&[triple], &[]).unwrap();
+    for (built, mut serial) in [
+        (TextIndex::build(&graph), TextIndex::default()),
+        (
+            TextIndex::build_with_positions(&graph),
+            TextIndex::with_positions(),
+        ),
+    ] {
+        assert_eq!(serial.reconcile(&graph), 5001);
+        assert_eq!(built.len(), 5001);
+        assert_eq!(built.search("last")[0].id as usize, graph.dict().len());
+        // Not `assert_eq!`: it would print both indexes.
+        assert!(built == serial);
+    }
 }

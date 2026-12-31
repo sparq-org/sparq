@@ -68,7 +68,7 @@ On the `sparq.Graph` class, except the JSON-LD document functions below. Constru
 - `g.inconsistencies() -> list[str]` — OWL 2 RL clash descriptions over ASSERTED triples (run `reason("owl")` first to surface entailed clashes); `[]` = none detected.
 - `g.text_search(query, any=False, limit=None) -> list[(Term, float)]` — BM25 search over the default graph's string literals; best-first `(literal Term, score)`. AND of tokens by default; `any=True` is OR; `*`-suffix token = prefix match; `limit` keeps top-n.
 - `g.query_text(sparql) -> QueryResult` — SELECT that may use `text:` magic predicates (see recipe below).
-- `g.build_text_index() -> int` / `g.drop_text_index() -> None` — eagerly build (returns indexed-literal count) / free the cached full-text index.
+- `g.build_text_index() -> int` / `g.drop_text_index() -> None` — eagerly build (returns the number of indexed literals of the default graph) / free the cached full-text index.
 - `g.copy() -> Graph` — a cheap, logically-independent copy (over the core's Arc-shared structural snapshot, O(pending delta), not O(triples)); the original and the copy can then be mutated separately (`update`/`reason`/`reason_n3_with` on one leaves the other untouched). Named graphs are copied; the copy lazily rebuilds its own full-text index. Raises `OSError` when a named graph cannot be opened from its directory (possible after a `save` that compacted it).
 - `len(g)` — default-graph triple count; `repr(g)` → `"Graph(N triples)"`.
 
@@ -188,7 +188,7 @@ res = g.query_text("""
     PREFIX text: <http://sparq.dev/text#>
     SELECT ?s ?score WHERE {
         ?s ?p ?lit .
-        ?lit text:matches "ali*" .          # AND of tokens (text:matchesAny = OR)
+        ?lit text:matches "ali*" .          # AND of tokens (text:matchesAny = OR, text:phrase = in this order)
         ?lit text:score ?score              # binds BM25 score as xsd:double
     } ORDER BY DESC(?score)                 # hit table carries no order through joins — sort explicitly
 """)
@@ -209,7 +209,7 @@ g4 = sparq.Graph.open("./mydb")
 - **Errors map to `ValueError`** (parse/eval failures) and **`IOError`/`OSError`** (file read / `open` missing dir). Catch `ValueError` around `query`/`update`/etc.
 - **`load(str)` path-vs-data heuristic:** a `str` is treated as a file path ONLY if a file by that name exists and the string has no newline; otherwise it is parsed as RDF. Pass `pathlib.Path` to force file semantics.
 - **`update()` / `reason()` / `reason_n3_with()` rebuild the immutable store (O(n) per call)** and mutate the `Graph` in place. Reasoning materialises over the **default graph**; named graphs are carried across untouched. `len(g)` counts default-graph triples only.
-- **Full-text indexes the default graph's plain + language-tagged string literals only** (typed literals like `42`/`xsd:integer` and named graphs are NOT indexed). The index is built lazily on first `text_search`/`query_text`, cached, and **invalidated by every mutating call** (`update`/`reason`/`reason_n3_with`) — the next text call rebuilds it. `query_text` without any `text:` pattern behaves exactly like `query`.
+- **Full-text search covers plain and language-tagged string literals only**, not typed literals like `42`/`xsd:integer`. `text_search` searches the default graph. `query_text` searches the graph that a `text:` pattern stands in: put it into `GRAPH ex:g { … }` or `GRAPH ?g { … }`, or use `FROM`. The index is built lazily on first `text_search`/`query_text`, cached, and **invalidated by every mutating call** (`update`/`reason`/`reason_n3_with`) — the next text call rebuilds it. `query_text` without any `text:` pattern behaves exactly like `query`.
 - **`reason_n3_with(rules)`:** the graph's blank nodes are renamed under a reserved `sparqg` prefix before composition, so a blank-node label in the rules can NOT alias an existing data node. RDF 1.2 triple terms have no N3 form and are rejected there.
 - **No Cargo feature flags to set as a user** (other than the opt-in `arrow` for `query_arrow`): the wheel already enables `sparq-core` `mmap` (for `save`/`open`), plus `sparq-reason` and `sparq-text`. The ZK / Noir estate is NOT part of the Python surface.
 - **GIL:** long-running calls (load, query, update, reason, text search) release the GIL, so other Python threads keep running.

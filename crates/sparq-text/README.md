@@ -72,12 +72,13 @@ let r = query_text(&graph, r#"
 
 - **`text:` magic predicates** — `text:matches` (AND), `text:matchesAny` (OR), `text:phrase` (adjacency), `text:near` (proximity/slop, relevance-ranked) with the
   `text:slop N` and `text:score ?s` companions. The query string must be a **constant**
-  literal, the match subject a variable, and an unknown `text:` IRI is a hard error.
+  literal, the match subject a variable, and an unknown `text:` IRI, or one in a property path other than `^`, is a hard error. They also work inside `EXISTS` and `NOT EXISTS`,
+  and with a `DatasetIndex` in named graphs (`GRAPH <g>`, `GRAPH ?g`, `FROM`), with one ranking for all graphs of a search.
 - **Opt-in fuzzy search** — the default-OFF `fuzzy` feature adds `TextIndex::fuzzy(term, max_distance)` and `text:fuzzy`, backed by bounded deletion-neighbour candidates and exact Levenshtein verification (default one, hard cap two). sq-lsp7k.14
 - **BM25 ranking, exact-token semantics** — UAX #29 word segmentation + Unicode
   lowercasing; **no stemming, no stopword list, no diacritic folding** (`café` ≠ `cafe`)
   — language-neutral by design. Only plain / `xsd:string` / language-tagged literals are
-  indexed (typed literals skipped); indexes are per-graph. A **differential BM25 oracle**
+  indexed (typed literals skipped). A **differential BM25 oracle**
   (`tests/bm25_oracle.rs`) pins `search`/`search_any` scores + ranking bit-for-bit
   against an independent from-scratch reference scorer, wired into the central
   scoreboard as a `sparq extension` ratchet — **honestly NOT a standards-conformance
@@ -88,13 +89,12 @@ let r = query_text(&graph, r#"
   For PageRank, enable `rank` and pass `importance(&graph)` via `CompletionQuery::scores`.
   Call `apply_delta` for every batch of inserts and deletes or rebuild. Refresh scores after updates.
 - **Index metrics / phrase positions** — `len`, `token_count`, and `total_postings` count documents, distinct tokens, and token/document posting pairs. The cheap default (`TextIndex::build`) stores **no**
-  positions (8 B per pair); `build_with_positions` enables `phrase` /
-  `phrase_near`. A phrase query against a positionless index is a **hard query error**
-  (the bare `phrase()` method panics) — only callers that need it pay for it.
-- **Incremental upkeep** — `apply_delta` indexes newly inserted string literals
-  incrementally; **deletions are a documented no-op** (the dictionary retains terms, so
+  positions (8 B per pair); `build_with_positions` enables `phrase` / `phrase_near` for 4 B more per pair
+  and 4 B per occurrence. A phrase query without positions is a **hard query error** (the bare `phrase()` panics).
+- **Incremental upkeep** — `apply_delta` indexes newly inserted string literals, also inside
+  triple terms, incrementally; **deletions are a documented no-op** (the dictionary retains terms, so
   the incremental index stays *exactly* equal to a rebuild — pinned by a differential
-  test — and orphaned ids simply join to zero triples). `Graph::compact` keeps ids valid.
+  test — and orphaned ids simply join to zero triples).
 - **Rebuild-on-boot + reconcile durability contract** — `TextIndex` has **no on-disk
   format** and is not shared between processes; the durable `Graph` is the source of
   truth. Boot rebuilds with `TextIndex::build`; a warm index is brought current in
