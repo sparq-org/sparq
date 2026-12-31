@@ -27,6 +27,7 @@ use spargebra::algebra::GraphPattern;
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 use spargebra::{Query, SparqlParser};
 use sparq_core::dict::Dict;
+use sparq_reason::dataset::{reason_each_graph, Schema};
 use std::path::Path;
 
 pub fn notes() -> Vec<String> {
@@ -178,115 +179,103 @@ fn result(entry: &TestEntry, outcome: Outcome) -> TestResult {
     }
 }
 
-/// True iff the entry's query file parses and carries its own `FROM`/`FROM NAMED`
-/// clause. An unreadable or unparsable query is left to the evaluation path to report.
-fn query_file_carries_dataset(entry: &TestEntry) -> bool {
-    let Some(path) = &entry.action.query else {
-        return false;
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    SparqlParser::new()
+/// The query of an entry. An unreadable or unparsable one is left to the evaluation path to
+/// report.
+fn parsed_query(entry: &TestEntry) -> Option<Query> {
+    let path = entry.action.query.as_ref()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let parser = SparqlParser::new()
         .with_base_iri(crate::rdf::file_iri(path))
-        .ok()
-        .and_then(|p| p.parse_query(&text).ok())
-        .is_some_and(|q| query_carries_dataset(&q))
+        .ok()?;
+    parser.parse_query(&text).ok()
 }
 
-fn run_one(entry: &TestEntry, profile: Profile, direct_sanctioned: bool) -> Outcome {
-    // sq-oy1f — the `sparql11/entailment` manifest at the pinned
-    // rdf-tests revision contains NO `qt:graphData` entries (every entailment test
-    // uses a single default-graph `qt:data` dataset), so this guard is currently
-    // unreachable: there are zero named-graph entailment cases to graduate. It is
-    // RETAINED as a fail-closed safeguard — should a future suite bump add a
-    // named-graph entailment test, it would be reported OutOfScope (honest) rather
-    // than silently materialized through the default-graph-only path below, which
-    // would give a WRONG closure (the named-graph dataset would need per-graph
-    // entailment semantics in sparq-reason, not just harness wiring). Wiring that
-    // properly is tracked as a deferred bead; do NOT drop the guard to "make it run"
-    // until the reasoner models named-graph materialization.
-    if !entry.action.graph_data.is_empty() {
-        return Outcome::OutOfScope("named-graph entailment dataset not wired".into());
-    }
-    // The same hold for a dataset the QUERY declares (#6403): the runner appends a
-    // `FROM`/`FROM NAMED` document to the graph names but, with the closure passed as the
-    // data override, never loads it, so the query would run over declared-but-empty
-    // graphs. No entailment query at the pinned rdf-tests revision carries one.
-    if query_file_carries_dataset(entry) {
-        return Outcome::OutOfScope("named-graph entailment dataset not wired".into());
-    }
-    // Load and materialize the default-graph data. The blank-node labels of
-    // the ORIGINAL data are recorded before materialization: condition (C1)'s
-    // Skolemization function is defined exactly for the blank nodes of the
-    // queried graph, so they delimit the bnode bindings that can be answers.
-    let mut dict = Dict::new();
-    let mut ids: Vec<[sparq_core::dict::Id; 3]> = Vec::new();
-    let mut data_bnodes: FxHashSet<String> = FxHashSet::default();
-    for d in &entry.action.data {
-        match crate::rdf::parse_file(d) {
-            Ok(triples) => {
-                for t in triples {
-                    let row = [
-                        Term::from(t.subject),
-                        Term::NamedNode(t.predicate),
-                        t.object,
-                    ];
-                    for term in &row {
-                        if let Term::BlankNode(b) = term {
-                            data_bnodes.insert(b.as_str().to_string());
-                        }
-                    }
-                    ids.push([
-                        dict.intern(&row[0]),
-                        dict.intern(&row[1]),
-                        dict.intern(&row[2]),
-                    ]);
-                }
-            }
-            Err(e) => return Outcome::Fail(format!("data parse error: {e}")),
-        }
-    }
+/// Adds to one graph what the regime entails for it.
+fn saturate(profile: Profile, dict: &mut Dict, ids: &mut Vec<[sparq_core::dict::Id; 3]>) {
     match profile {
         Profile::Rdfs => {
-            add_declared_reflexives(&mut dict, &mut ids, false);
-            sparq_reason::materialize(sparq_reason::Profile::Rdfs, &mut dict, &mut ids);
-            add_rdfd2(&mut dict, &mut ids);
+            add_declared_reflexives(dict, ids, false);
+            sparq_reason::materialize(sparq_reason::Profile::Rdfs, dict, ids);
+            add_rdfd2(dict, ids);
         }
-        Profile::Rdf => add_rdfd2(&mut dict, &mut ids),
+        Profile::Rdf => add_rdfd2(dict, ids),
         Profile::OwlRl => {
-            add_declared_reflexives(&mut dict, &mut ids, true);
-            sparq_reason::materialize(sparq_reason::Profile::OwlRl, &mut dict, &mut ids);
-            add_eq_ref(&mut dict, &mut ids);
+            add_declared_reflexives(dict, ids, true);
+            sparq_reason::materialize(sparq_reason::Profile::OwlRl, dict, ids);
+            add_eq_ref(dict, ids);
         }
         // sq-e5atd — D-entailment: the rdfD1 datatype-typing closure
         // under the STANDARD recognized datatype map (this suite's D tests do not
         // restrict D via a per-test set). The emitted typing triples are
-        // GENERALIZED (literal subject `"l"^^d rdf:type d`); the N-Triples
-        // serialization below DROPS literal-subject rows (they can never be a
+        // GENERALIZED (literal subject `"l"^^d rdf:type d`); the N-Quads
+        // serialization DROPS literal-subject rows (they can never be a
         // SPARQL answer — the regime answer restriction, also why `d-ent-01`
         // correctly returns NO rows), so D-entailment adds no bindable triple but
         // is computed through the real `Profile::D` materializer.
         #[cfg(feature = "d-entail")]
         Profile::D => {
-            sparq_reason::materialize(sparq_reason::Profile::D, &mut dict, &mut ids);
+            sparq_reason::materialize(sparq_reason::Profile::D, dict, ids);
+        }
+    }
+}
+
+/// The N-Quads lines of one graph. Generalized triples (literal subjects from rdfs3 range
+/// typing) cannot appear in any SPARQL answer and the loader would reject them.
+fn write_nquads(name: Option<&Term>, graph: &sparq_core::Graph, out: &mut String) {
+    let end = name.map_or(String::new(), |name| format!("{name} "));
+    for t in graph.iter_ids() {
+        let [s, p, o] = t.map(|id| graph.dict().term(id));
+        if !matches!(s, Term::Literal(_)) {
+            out.push_str(&format!("{s} {p} {o} {end}.\n"));
+        }
+    }
+}
+
+fn run_one(entry: &TestEntry, profile: Profile, direct_sanctioned: bool) -> Outcome {
+    // The dataset: the entry's data, its named graphs (`qt:graphData`) and the documents that
+    // the query's own `FROM NAMED` names (#6403). At the pinned rdf-tests revision the suite
+    // has neither, so every test there has one graph.
+    let query = parsed_query(entry);
+    let clause = query.as_ref().and_then(Query::dataset);
+    if clause.is_some_and(|dataset| !dataset.default.is_empty()) {
+        // The regimes entail from the ACTIVE graph, here the merge of the `FROM` graphs. Each
+        // graph by itself would miss what follows from two of them, and the engine renames
+        // their blank nodes, which the answer restriction below goes by.
+        return Outcome::OutOfScope("entailment from the merge of FROM graphs not wired".into());
+    }
+    let mut graph_data = entry.action.graph_data.clone();
+    run::add_dataset_clause_docs(clause, &mut graph_data);
+    let mut dataset = match run::build_nquads(&entry.action.data, &graph_data)
+        .and_then(|nquads| sparq_core::Graph::load_dataset(&nquads, "nquads"))
+    {
+        Ok(dataset) => dataset,
+        Err(e) => return Outcome::Fail(format!("data parse error: {e}")),
+    };
+
+    // The blank-node labels of the ORIGINAL data are recorded before materialization:
+    // condition (C1)'s Skolemization function is defined exactly for the blank nodes of the
+    // queried graph, so they delimit the bnode bindings that can be answers.
+    let mut data_bnodes: FxHashSet<String> = FxHashSet::default();
+    let graphs = dataset.named().iter().map(|(_, graph)| &**graph);
+    for graph in std::iter::once(&dataset).chain(graphs) {
+        for id in graph.iter_ids().flatten() {
+            if let Term::BlankNode(b) = graph.dict().term(id) {
+                data_bnodes.insert(b.as_str().to_string());
+            }
         }
     }
 
-    // Serialize the closure as N-Triples (default graph). Generalized triples
-    // (literal subjects from rdfs3 range typing) cannot appear in any SPARQL
-    // answer and the loader would reject them.
+    // Each graph entails by itself: a query matches one active graph at a time (#3202).
+    let saturated = reason_each_graph(&mut dataset, Schema::InEachGraph, |dict, ids| {
+        saturate(profile, dict, ids)
+    });
+    if let Err(e) = saturated {
+        return Outcome::Fail(format!("materialization: {e}"));
+    }
     let mut nquads = String::new();
-    let mut seen: FxHashSet<[sparq_core::dict::Id; 3]> = FxHashSet::default();
-    for t in &ids {
-        if !seen.insert(*t) {
-            continue;
-        }
-        let (s, p, o) = (dict.term(t[0]), dict.term(t[1]), dict.term(t[2]));
-        if matches!(s, Term::Literal(_)) {
-            continue;
-        }
-        nquads.push_str(&format!("{s} {p} {o} .\n"));
+    write_nquads(None, &dataset, &mut nquads);
+    for (name, graph) in dataset.named() {
+        write_nquads(Some(name), graph, &mut nquads);
     }
 
     // The regimes' answer restriction on the closure's solutions:
@@ -1292,6 +1281,7 @@ fn classify_rewrite_abstain(reason: &str) -> QlHoldReason {
 /// (condition (4): the CQ-shape gate drops `dataset` rather than honouring it,
 /// so a dataset-carrying query must be HELD, never rewritten over the wrong
 /// graph). sq-pbz04.3.4
+#[cfg(feature = "ql-experimental")]
 fn query_carries_dataset(query: &Query) -> bool {
     match query {
         Query::Select { dataset, .. }
@@ -2246,56 +2236,111 @@ mod ql_tests {
     }
 }
 
-/// #6403 — a query-declared `FROM`/`FROM NAMED` dataset is held like a manifest
-/// `qt:graphData` one, instead of evaluating over declared-but-empty named graphs.
+/// #3202, #6403 — a test with named graphs, from its manifest or from its query, is answered
+/// from the entailments of each graph by itself.
 #[cfg(test)]
-mod query_dataset_guard_tests {
+mod dataset_tests {
     use super::*;
     use crate::manifest::{EntryKind, QueryAction, TestEntry, UpdateState};
+    use std::path::PathBuf;
 
-    fn entry_with_query(dir: &Path, name: &str, query: &str) -> TestEntry {
-        let data = dir.join("data.ttl");
-        std::fs::write(&data, "<http://ex/s> <http://ex/p> <http://ex/o> .").unwrap();
-        let q = dir.join(name);
-        std::fs::write(&q, query).unwrap();
-        TestEntry {
-            id: format!("urn:test:{name}"),
-            name: name.into(),
-            suite: "sparql11/entailment".into(),
-            kind: EntryKind::QueryEval,
-            withdrawn: false,
-            action: QueryAction {
-                query: Some(q),
-                data: vec![data],
-                ..QueryAction::default()
-            },
-            result_file: None,
-            update_request: None,
-            update_pre: UpdateState::default(),
-            update_post: UpdateState::default(),
+    const SCHEMA: &str = "<http://ex/Cat> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://ex/Animal> .\n";
+    const CATS: &str = "<http://ex/tom> a <http://ex/Cat> . [] a <http://ex/Cat> .\n";
+
+    struct Suite(PathBuf);
+
+    impl Suite {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("sparq_3202_{name}_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            for (file, text) in [
+                ("schema.ttl", SCHEMA.to_owned()),
+                ("cats.ttl", CATS.to_owned()),
+                ("both.ttl", format!("{SCHEMA}{CATS}")),
+            ] {
+                std::fs::write(dir.join(file), text).unwrap();
+            }
+            Self(dir)
+        }
+
+        /// Runs `query` over the default graph `data` and the graph `<http://ex/g>` of
+        /// `named`. `animals` are the expected bindings of `?x`.
+        fn run(&self, query: &str, data: &str, named: Option<&str>, animals: &[&str]) -> Outcome {
+            let file = |name: &str, text: String| {
+                let path = self.0.join(name);
+                std::fs::write(&path, text).unwrap();
+                path
+            };
+            let rows: String = animals
+                .iter()
+                .map(|x| match x.strip_prefix("_:") {
+                    Some(b) => format!("<result><binding name='x'><bnode>{b}</bnode></binding></result>"),
+                    None => format!("<result><binding name='x'><uri>{x}</uri></binding></result>"),
+                })
+                .collect();
+            let result = format!(
+                "<?xml version='1.0'?><sparql xmlns='http://www.w3.org/2005/sparql-results#'>\
+                 <head><variable name='x'/></head><results>{rows}</results></sparql>"
+            );
+            let entry = TestEntry {
+                id: "urn:test:dataset".into(),
+                name: "dataset".into(),
+                suite: "sparql11/entailment".into(),
+                kind: EntryKind::QueryEval,
+                withdrawn: false,
+                action: QueryAction {
+                    query: Some(file("query.rq", query.to_owned())),
+                    data: vec![self.0.join(data)],
+                    graph_data: named
+                        .map(|named| ("http://ex/g".to_owned(), self.0.join(named)))
+                        .into_iter()
+                        .collect(),
+                    ..QueryAction::default()
+                },
+                result_file: Some(file("result.srx", result)),
+                update_request: None,
+                update_pre: UpdateState::default(),
+                update_post: UpdateState::default(),
+            };
+            run_one(&entry, Profile::Rdfs, false)
         }
     }
 
-    #[test]
-    fn query_declared_dataset_is_held() {
-        let dir = std::env::temp_dir().join(format!("sparq_6403_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for (name, q) in [
-            ("from.rq", "SELECT * FROM <data.ttl> WHERE { ?s ?p ?o }"),
-            (
-                "from_named.rq",
-                "SELECT * FROM NAMED <data.ttl> WHERE { GRAPH ?g { ?s ?p ?o } }",
-            ),
-        ] {
-            let e = entry_with_query(&dir, name, q);
-            assert!(query_file_carries_dataset(&e), "{name}");
-            match run_one(&e, Profile::Rdfs, false) {
-                Outcome::OutOfScope(r) => assert_eq!(r, "named-graph entailment dataset not wired"),
-                other => panic!("{name}: expected a hold, got {other:?}"),
-            }
+    impl Drop for Suite {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
-        let plain = entry_with_query(&dir, "plain.rq", "SELECT * WHERE { ?s ?p ?o }");
-        assert!(!query_file_carries_dataset(&plain));
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const IN_G: &str = "SELECT ?x { GRAPH <http://ex/g> { ?x a <http://ex/Animal> } }";
+    const TOM_AND_ANOTHER: [&str; 2] = ["http://ex/tom", "_:b"];
+
+    fn assert_pass(outcome: Outcome) {
+        assert!(matches!(outcome, Outcome::Pass), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_named_graph_entails_by_itself() {
+        let suite = Suite::new("graph_data");
+        assert_pass(suite.run(IN_G, "schema.ttl", Some("both.ttl"), &TOM_AND_ANOTHER));
+        // The schema of the default graph does not reach the named graph, and the reverse.
+        assert_pass(suite.run(IN_G, "schema.ttl", Some("cats.ttl"), &[]));
+        let in_default = "SELECT ?x { ?x a <http://ex/Animal> }";
+        assert_pass(suite.run(in_default, "cats.ttl", Some("schema.ttl"), &[]));
+        assert_pass(suite.run(in_default, "both.ttl", Some("cats.ttl"), &TOM_AND_ANOTHER));
+        // A wrong expectation is noticed.
+        let wrong = suite.run(IN_G, "schema.ttl", Some("cats.ttl"), &["http://ex/tom"]);
+        assert!(matches!(wrong, Outcome::Fail(_)), "{wrong:?}");
+    }
+
+    #[test]
+    fn a_dataset_that_the_query_declares_entails_too() {
+        let suite = Suite::new("clause");
+        let named = "SELECT ?x FROM NAMED <both.ttl> { GRAPH ?g { ?x a <http://ex/Animal> } }";
+        assert_pass(suite.run(named, "cats.ttl", None, &TOM_AND_ANOTHER));
+        // `FROM` would need the closure of the merge.
+        let merge = "SELECT ?x FROM <schema.ttl> FROM <cats.ttl> { ?x a <http://ex/Animal> }";
+        let held = suite.run(merge, "both.ttl", None, &TOM_AND_ANOTHER);
+        assert!(matches!(&held, Outcome::OutOfScope(why) if why.contains("merge")), "{held:?}");
     }
 }

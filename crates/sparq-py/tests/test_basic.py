@@ -364,16 +364,50 @@ def test_load_n3_forward_chaining():
     assert graph.ask("PREFIX ex: <http://ex/> ASK { ex:socrates a ex:Mortal }")
 
 
-def test_reason_preserves_named_graphs():
-    nq = (
-        "<http://ex/Dog> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://ex/Animal> .\n"
-        "<http://ex/rex> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex/Dog> .\n"
-        "<http://ex/c> <http://ex/p> <http://ex/d> <http://ex/g1> .\n"
-    )
-    graph = sparq.Graph.load(nq, format="nquads")
-    assert graph.reason("rdfs") >= 1
-    assert graph.ask("PREFIX ex: <http://ex/> ASK { ex:rex a ex:Animal }")
-    assert graph.ask("ASK { GRAPH <http://ex/g1> { <http://ex/c> <http://ex/p> <http://ex/d> } }")
+DATASET = """
+@prefix ex: <http://ex/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+ex:Cat rdfs:subClassOf ex:Animal ; owl:disjointWith ex:Dog .
+ex:g1 { ex:tom a ex:Cat }
+ex:g2 { ex:rex a ex:Dog , ex:Cat }
+ex:onto { ex:Dog rdfs:subClassOf ex:Animal . ex:fido a ex:Dog }
+"""
+
+
+def animals(graph):
+    """The animals of the named graphs, as pairs of graph and animal."""
+    rows = graph.query("SELECT ?g ?x { GRAPH ?g { ?x a <http://ex/Animal> } } ORDER BY ?g ?x")
+    return [tuple(row[v].value.removeprefix("http://ex/") for v in "gx") for row in rows]
+
+
+@pytest.mark.parametrize(
+    "schema_graph, added, expected",
+    [
+        # Only ex:onto has a class and its superclass.
+        (None, 1, [("onto", "fido")]),
+        ("default", 3, [("g1", "tom"), ("g2", "rex"), ("onto", "fido")]),
+        ("http://ex/onto", 2, [("g2", "rex"), ("onto", "fido")]),
+    ],
+)
+def test_reason_keeps_the_graphs_apart(schema_graph, added, expected):
+    graph = sparq.Graph.load(DATASET, format="trig")
+    assert graph.reason("rdfs", schema_graph=schema_graph) == added
+    assert animals(graph) == expected
+    assert len(graph) == 2  # nothing moved to the default graph
+    assert graph.reason("rdfs", schema_graph=schema_graph) == 0  # idempotent
+
+
+@pytest.mark.parametrize("schema_graph", ["http://ex/none", "onto", ""])
+def test_reason_needs_the_schema_graph(schema_graph):
+    graph = sparq.Graph.load(DATASET, format="trig")
+    with pytest.raises(ValueError, match="graph"):
+        graph.reason("rdfs", schema_graph=schema_graph)
+    assert animals(graph) == []
+    with pytest.raises(ValueError, match="graph"):
+        graph.inconsistencies(schema_graph=schema_graph)
+    with pytest.raises(ValueError, match="graph"):
+        graph.inconsistencies(graph=schema_graph)
 
 
 RULES = """
@@ -495,6 +529,17 @@ def test_inconsistencies_after_owl_reasoning():
     assert len(graph.inconsistencies()) >= 1
 
 
+def test_inconsistencies_of_a_named_graph():
+    graph = sparq.Graph.load(DATASET, format="trig")
+    g2, default = "http://ex/g2", "default"
+    assert graph.inconsistencies() == graph.inconsistencies(g2) == []
+    assert graph.inconsistencies("http://ex/g1", schema_graph=default) == []
+    clashes = graph.inconsistencies(g2, schema_graph=default)
+    assert len(clashes) == 1 and "rex" in clashes[0]
+    # The other way round: the triples of ex:g2 with those of the default graph.
+    assert graph.inconsistencies(schema_graph=g2) == clashes
+
+
 # --- save / open ------------------------------------------------------------
 
 
@@ -552,6 +597,30 @@ def test_reason_keeps_the_directory_locked(tmp_path):
     sparq.Graph.open(d)
 
 
+def test_reason_over_the_named_graphs_of_a_store(tmp_path):
+    d = tmp_path / "db"
+    sparq.Graph.load(DATASET, format="trig").save(d)
+    a = sparq.Graph.open(d)
+    with pytest.raises(ValueError, match="http://ex/none"):
+        a.reason("rdfs", schema_graph="http://ex/none")
+    assert a.reason("rdfs", schema_graph="default") == 3
+    expected = [("g1", "tom"), ("g2", "rex"), ("onto", "fido")]
+    assert animals(a) == expected
+    # The graph in memory shares the store's files, so it is saved elsewhere.
+    with pytest.raises(OSError, match="open from"):
+        a.save(d)
+    a.save(tmp_path / "reasoned")
+    del a
+    import gc
+
+    gc.collect()
+    assert animals(sparq.Graph.open(d)) == []
+    assert animals(sparq.Graph.open(tmp_path / "reasoned")) == expected
+    read_only = sparq.Graph.open_read_only(d)
+    with pytest.raises(ValueError):
+        read_only.reason("rdfs")
+
+
 def test_a_frozen_graph_raises_instead_of_serving(tmp_path):
     d = tmp_path / "db"
     g().save(d)
@@ -559,12 +628,14 @@ def test_a_frozen_graph_raises_instead_of_serving(tmp_path):
     assert not a.frozen
     a._freeze_for_test("injected swap failure")
     assert a.frozen
+    assert "frozen" in repr(a)
     for call in (
         lambda: a.query("SELECT * WHERE { ?s ?p ?o }"),
         lambda: a.query_json("SELECT * WHERE { ?s ?p ?o }"),
         lambda: a.ask("ASK { ?s ?p ?o }"),
         lambda: a.construct("CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }"),
         lambda: a.describe("DESCRIBE <http://ex/alice>"),
+        lambda: a.inconsistencies(),
         lambda: a.save(d),
         lambda: a.save(tmp_path / "elsewhere"),
     ):
