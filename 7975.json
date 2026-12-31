@@ -5,10 +5,19 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
  "joined": "2026-12-29T23:58:40.990851+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
- "reruns": 0,
+ "hold_from": "2026-12-31T15:48:15.273690+00:00",
+ "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "",
- "side_check_ok": ""
+ "note": "main changed .github/workflows/release.yml since the green run, so ci-fast and docs-quality were started again.",
+ "side_check_ok": "",
+ "requested": [
+  52889441340,
+  1
+ ],
+ "requested_docs": [
+  52889441344,
+  1
+ ],
+ "state": "waiting"
 }
