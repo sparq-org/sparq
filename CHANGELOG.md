@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
 
+### Fixed
+
+- **sparq-lws-wasm:** a pod that is nearly full can be restored from its snapshot. The snapshot
+  kept the body that a resource was created with beside the current one, and a separate record for
+  each insert, so `SolidServer.withSnapshot` could refuse it with "insufficient storage" and the
+  pod did not start again. Snapshots that an earlier version wrote are restored too.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
