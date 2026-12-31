@@ -9,9 +9,9 @@
  "reruns": 2,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed one of its crates, so ci-fast was started again.",
+ "note": "NOT MERGED #7966: could not verify the PR: Command '['gh', 'api', 'repos/sparq-org/sparq/pulls/7966/ccr/review_threads?per_page=100&page=1']' returned non-zero exit status 1. gh: Not Found (HTTP 404)",
  "side_check_ok": "",
- "state": "waiting",
+ "state": "stuck",
  "requested": [
   52802512912,
   2
