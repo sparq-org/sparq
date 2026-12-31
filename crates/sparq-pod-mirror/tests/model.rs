@@ -554,3 +554,27 @@ fn an_index_that_is_out_of_date_is_an_error() {
     let service = "SELECT * { SERVICE <https://a.example/> { ?s ?p ?o } }";
     assert!(mirror.query(service).unwrap_err().contains("SERVICE"));
 }
+
+/// Gives so many vectors of this length, whatever the texts are.
+struct Wrong(usize, usize);
+
+impl Embedder for Wrong {
+    fn dim(&self) -> usize {
+        2
+    }
+
+    fn embed(&self, _: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+        Ok(vec![vec![1.0; self.1]; self.0])
+    }
+}
+
+#[test]
+fn a_wrong_embedder_is_an_error() {
+    let mirror = || Mirror::with_transport(Arc::new(Fixed(String::new())));
+    assert!(mirror().nearest("a", 1).is_err());
+    for (count, length, right) in [(1, 2, true), (0, 2, false), (2, 2, false), (1, 3, false)] {
+        let mut mirror = mirror().with_embedder(Wrong(count, length));
+        let found = mirror.nearest("a", 1);
+        assert_eq!(found.is_ok(), right, "{count} {length}");
+    }
+}
