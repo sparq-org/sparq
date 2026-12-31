@@ -60,7 +60,9 @@ impl SchemaGraph {
     }
 }
 
-/// The triples of a document and what follows from them.
+/// The triples of a document and what follows from them. There is one per run, so its size
+/// does not matter.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Closure {
     /// One graph, as dictionary ids: a query builds its indexes, an export needs none.
     One { dict: Dict, triples: Vec<[Id; 3]> },
@@ -160,10 +162,11 @@ pub(crate) fn reason<R: Send>(
 ) -> Reasoned<R> {
     if let Some(mut graph) = input::dataset(path, format) {
         let start = Instant::now();
-        let graphs = reason_each_graph(&mut graph, schema.as_schema(), reason).unwrap_or_else(|e| {
-            eprintln!("cannot reason over {path}: {e}");
-            std::process::exit(2);
-        });
+        let graphs =
+            reason_each_graph(&mut graph, schema.as_schema(), reason).unwrap_or_else(|e| {
+                eprintln!("cannot reason over {path}: {e}");
+                std::process::exit(2);
+            });
         return Reasoned {
             closure: Closure::Dataset(graph),
             graphs,

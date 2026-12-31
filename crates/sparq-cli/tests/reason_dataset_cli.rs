@@ -42,7 +42,10 @@ impl Dir {
         let query = ["query", "d.trig", "trig", ANIMALS, "--format", "csv"];
         let (code, out, err) = self.run(&[&query[..], &["--reason"], flags].concat());
         assert_eq!(code, Some(0), "{flags:?}: {err}");
-        (out.trim_end().replace("http://ex/", "").replace('\n', " "), err)
+        (
+            out.trim_end().replace("http://ex/", "").replace('\n', " "),
+            err,
+        )
     }
 
     /// The lines of a file, sorted, with short names.
@@ -80,10 +83,19 @@ fn a_query_finds_the_conclusions_in_the_graph_that_has_the_premises() {
     for name in ["http://ex/onto", "<http://ex/onto>"] {
         let (rows, err) = dir.animals(&["owl", "--schema-graph", name]);
         assert_eq!(rows, "g,x g2,rex", "{name}");
-        assert!(err.contains("the triples of <http://ex/onto> counting in all"), "{err}");
+        assert!(
+            err.contains("the triples of <http://ex/onto> counting in all"),
+            "{err}"
+        );
         // Only :g2 has something that is a cat and a dog.
-        let clashes: Vec<_> = err.lines().filter(|l| l.starts_with("INCONSISTENT")).collect();
-        assert_eq!(clashes, ["INCONSISTENT — 1 clash(es) detected in <http://ex/g2>:"]);
+        let clashes: Vec<_> = err
+            .lines()
+            .filter(|l| l.starts_with("INCONSISTENT"))
+            .collect();
+        assert_eq!(
+            clashes,
+            ["INCONSISTENT — 1 clash(es) detected in <http://ex/g2>:"]
+        );
     }
 }
 
@@ -94,7 +106,15 @@ fn an_exported_closure_names_the_graph_of_each_triple() {
         let output = Command::new(env!("CARGO_BIN_EXE_sparq-cli"))
             .current_dir(&dir.0)
             .env("SPARQ_STORE_PROFILE", store)
-            .args(["reason", "d.trig", "trig", "rdfs", "out.nq", "--schema-graph", "default"])
+            .args([
+                "reason",
+                "d.trig",
+                "trig",
+                "rdfs",
+                "out.nq",
+                "--schema-graph",
+                "default",
+            ])
             .output()
             .unwrap();
         let err = String::from_utf8(output.stderr).unwrap();
@@ -120,27 +140,74 @@ fn an_exported_closure_names_the_graph_of_each_triple() {
 #[test]
 fn a_schema_graph_has_to_exist_and_to_have_a_use() {
     let dir = Dir::new("refused");
-    std::fs::write(dir.0.join("d.nt"), "<http://ex/s> <http://ex/p> <http://ex/o> .\n").unwrap();
-    std::fs::write(dir.0.join("d.n3"), "<http://ex/s> <http://ex/p> <http://ex/o> .\n").unwrap();
+    std::fs::write(
+        dir.0.join("d.nt"),
+        "<http://ex/s> <http://ex/p> <http://ex/o> .\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("d.n3"),
+        "<http://ex/s> <http://ex/p> <http://ex/o> .\n",
+    )
+    .unwrap();
     let query = "ASK { ?s ?p ?o }";
     for (args, why) in [
-        (&["reason", "d.trig", "trig", "rdfs", "--schema-graph"][..], "needs `default`"),
-        (&["reason", "d.trig", "trig", "rdfs", "--schema-graph", "onto"], "needs `default`"),
         (
-            &["reason", "d.trig", "trig", "rdfs", "--schema-graph", "http://ex/none"],
+            &["reason", "d.trig", "trig", "rdfs", "--schema-graph"][..],
+            "needs `default`",
+        ),
+        (
+            &["reason", "d.trig", "trig", "rdfs", "--schema-graph", "onto"],
+            "needs `default`",
+        ),
+        (
+            &[
+                "reason",
+                "d.trig",
+                "trig",
+                "rdfs",
+                "--schema-graph",
+                "http://ex/none",
+            ],
             "no graph <http://ex/none>",
         ),
         (
-            &["reason", "d.nt", "nt", "rdfs", "--schema-graph", "http://ex/onto"],
+            &[
+                "reason",
+                "d.nt",
+                "nt",
+                "rdfs",
+                "--schema-graph",
+                "http://ex/onto",
+            ],
             "no graph <http://ex/onto>",
         ),
-        (&["reason", "d.n3", "n3", "n3", "--schema-graph", "default"], "no effect with the n3"),
         (
-            &["query", "d.trig", "trig", query, "--schema-graph", "default"],
+            &["reason", "d.n3", "n3", "n3", "--schema-graph", "default"],
+            "no effect with the n3",
+        ),
+        (
+            &[
+                "query",
+                "d.trig",
+                "trig",
+                query,
+                "--schema-graph",
+                "default",
+            ],
             "no effect with a query without --reason",
         ),
         (
-            &["query", "d.trig", "trig", query, "--reason", "ql", "--schema-graph", "default"],
+            &[
+                "query",
+                "d.trig",
+                "trig",
+                query,
+                "--reason",
+                "ql",
+                "--schema-graph",
+                "default",
+            ],
             "no effect with the ql",
         ),
     ] {
@@ -157,10 +224,21 @@ fn a_schema_graph_has_to_exist_and_to_have_a_use() {
 #[test]
 fn rule_costs_are_listed_for_each_graph() {
     let dir = Dir::new("costs");
-    let args = ["reason", "d.trig", "trig", "rdfs", "--profile=1", "--schema-graph", "default"];
+    let args = [
+        "reason",
+        "d.trig",
+        "trig",
+        "rdfs",
+        "--profile=1",
+        "--schema-graph",
+        "default",
+    ];
     let (code, _, err) = dir.run(&args);
     assert_eq!(code, Some(0), "{err}");
-    let of = |place: &str| err.lines().any(|l| l.starts_with(&format!("in {place}: rule costs")));
+    let of = |place: &str| {
+        err.lines()
+            .any(|l| l.starts_with(&format!("in {place}: rule costs")))
+    };
     assert!(of("the default graph") && of("<http://ex/g1>"), "{err}");
     assert!(!err.contains("round "), "{err}");
 }
@@ -178,7 +256,10 @@ fn datalog_rules_run_on_each_graph() {
     let (rows, err) = dir.animals(&["datalog:r.dlog"]);
     assert_eq!(rows, "g,x");
     // :Cat in the default graph and :Dog in :onto have no member there.
-    assert!(err.contains("6 -> 8 distinct triples (+2 derived)"), "{err}");
+    assert!(
+        err.contains("6 -> 8 distinct triples (+2 derived)"),
+        "{err}"
+    );
     let (rows, err) = dir.animals(&["datalog:r.dlog", "--schema-graph", "http://ex/onto"]);
     assert_eq!(rows, "g,x g2,rex");
     assert!(err.contains("2 rule(s) in 2 stratum/strata"), "{err}");
@@ -216,11 +297,21 @@ fn each_graph_is_classified_by_itself() {
         ]
     );
     assert_eq!(dir.lines("out.nq").len(), 4);
-    let args = ["reason", "c.trig", "trig", "el", "all.nq", "--schema-graph", "default"];
+    let args = [
+        "reason",
+        "c.trig",
+        "trig",
+        "el",
+        "all.nq",
+        "--schema-graph",
+        "default",
+    ];
     let (code, _, err) = dir.run(&args);
     assert_eq!(code, Some(0), "{err}");
     assert!(err.contains("3 -> 6 triples (+3 entailed)"), "{err}");
-    assert!(dir.lines("all.nq").contains(&"<X> <subClassOf> <C> <g> .".to_owned()));
+    assert!(dir
+        .lines("all.nq")
+        .contains(&"<X> <subClassOf> <C> <g> .".to_owned()));
 }
 
 #[test]
@@ -234,8 +325,13 @@ fn a_document_that_can_hold_graphs_but_has_none_reads_as_before() {
     .unwrap();
     let (code, _, err) = dir.run(&["reason", "one.trig", "trig", "rdfs", "out.nt"]);
     assert_eq!(code, Some(0), "{err}");
-    assert!(err.contains("2 -> 3 triples (+1 entailed)") && !err.contains("graphs"), "{err}");
-    assert!(dir.lines("out.nt").contains(&"<tom> <type> <Animal> .".to_owned()));
+    assert!(
+        err.contains("2 -> 3 triples (+1 entailed)") && !err.contains("graphs"),
+        "{err}"
+    );
+    assert!(dir
+        .lines("out.nt")
+        .contains(&"<tom> <type> <Animal> .".to_owned()));
 }
 
 /// The graphs of a store in a directory change only through its log, so they are left alone.
@@ -243,14 +339,20 @@ fn a_document_that_can_hold_graphs_but_has_none_reads_as_before() {
 fn a_store_in_a_directory_is_refused_unchanged() {
     let dir = Dir::new("store");
     let store = dir.0.join("store");
-    Graph::load_dataset(DATA, "trig").unwrap().save(&store).unwrap();
+    Graph::load_dataset(DATA, "trig")
+        .unwrap()
+        .save(&store)
+        .unwrap();
     let mut opened = Graph::open(&store).unwrap();
     let sizes = |graph: &Graph| -> Vec<usize> {
         let named = graph.named().iter().map(|(_, named)| named.len());
         std::iter::once(graph.len()).chain(named).collect()
     };
-    let refused =
-        materialize_dataset(sparq_reason::Profile::Rdfs, &mut opened, Schema::DefaultGraph);
+    let refused = materialize_dataset(
+        sparq_reason::Profile::Rdfs,
+        &mut opened,
+        Schema::DefaultGraph,
+    );
     assert!(refused.unwrap_err().contains("store"));
     assert_eq!(sizes(&opened), [1, 1, 2, 2]);
     // A fork of it is in memory.

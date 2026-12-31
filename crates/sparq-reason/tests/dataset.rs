@@ -85,9 +85,7 @@ fn the_default_graph_can_be_the_schema_of_the_named_graphs() {
     // The ontology's own conclusions are in its graph only ...
     assert_eq!(
         triples(&ds),
-        expected(
-            ":Cat rdfs:subClassOf :Animal, :Thing . :Animal rdfs:subClassOf :Thing ."
-        )
+        expected(":Cat rdfs:subClassOf :Animal, :Thing . :Animal rdfs:subClassOf :Thing .")
     );
     // ... but a graph keeps a triple of its own that the ontology entails.
     assert_eq!(
@@ -108,10 +106,12 @@ fn a_named_graph_can_be_the_schema_of_all_others() {
          :g2 { :rex a :Animal }",
     );
     let onto = iri("onto");
-    let outcomes =
-        materialize_dataset(Profile::Rdfs, &mut ds, Schema::NamedGraph(&onto)).unwrap();
+    let outcomes = materialize_dataset(Profile::Rdfs, &mut ds, Schema::NamedGraph(&onto)).unwrap();
     assert_eq!(triples(&ds), expected(":felix a :Cat, :Animal, :Thing ."));
-    assert_eq!(named(&ds, &iri("g1")), expected(":tom a :Cat, :Animal, :Thing ."));
+    assert_eq!(
+        named(&ds, &iri("g1")),
+        expected(":tom a :Cat, :Animal, :Thing .")
+    );
     assert_eq!(named(&ds, &iri("g2")), expected(":rex a :Animal, :Thing ."));
     assert_eq!(
         named(&ds, &onto),
@@ -120,7 +120,11 @@ fn a_named_graph_can_be_the_schema_of_all_others() {
     // The graphs keep their order.
     let names: Vec<_> = ds.named().iter().map(|(name, _)| name.clone()).collect();
     assert_eq!(names, [iri("g1"), iri("onto"), iri("g2")]);
-    let reported: Vec<_> = outcomes.iter().skip(1).map(|o| o.graph.clone().unwrap()).collect();
+    let reported: Vec<_> = outcomes
+        .iter()
+        .skip(1)
+        .map(|o| o.graph.clone().unwrap())
+        .collect();
     assert_eq!(reported, names);
 }
 
@@ -143,7 +147,10 @@ fn a_blank_node_that_two_graphs_share_is_one_node() {
     );
     materialize_dataset(Profile::OwlRl, &mut ds, Schema::DefaultGraph).unwrap();
     let g1 = named(&ds, &iri("g1"));
-    assert!(g1.iter().any(|t| t.ends_with("<http://ex/FishEater>")), "{g1:?}");
+    assert!(
+        g1.iter().any(|t| t.ends_with("<http://ex/FishEater>")),
+        "{g1:?}"
+    );
 }
 
 #[test]
@@ -168,15 +175,23 @@ fn small_graphs_do_not_keep_the_vocabulary_of_the_reasoner() {
     for i in 0..20 {
         trig += &format!(":Class{i} rdfs:subClassOf :Other{i} .");
     }
-    let mut ds = dataset(&format!("{trig} :g1 {{ :tom a :Cat ; :age 7 }} :g2 {{ :rex a :Dog }}"));
+    let mut ds = dataset(&format!(
+        "{trig} :g1 {{ :tom a :Cat ; :age 7 }} :g2 {{ :rex a :Dog }}"
+    ));
     materialize_dataset(Profile::OwlRl, &mut ds, Schema::DefaultGraph).unwrap();
     let terms = |name: &str| ds.named_graph(&iri(name)).unwrap().dict().len();
-    assert_eq!(named(&ds, &iri("g1")), expected(":tom a :Cat, :Animal ; :age 7 ."));
+    assert_eq!(
+        named(&ds, &iri("g1")),
+        expected(":tom a :Cat, :Animal ; :age 7 .")
+    );
     assert_eq!((terms("g1"), terms("g2")), (5, 3));
     // A term that only a triple term holds is still a used one.
     let mut ds = dataset(":g1 { :r rdf:reifies <<( :tom :knows :rex )>> }");
     materialize_dataset(Profile::Rdfs, &mut ds, Schema::InEachGraph).unwrap();
-    assert_eq!(named(&ds, &iri("g1")), expected(":r rdf:reifies <<( :tom :knows :rex )>> ."));
+    assert_eq!(
+        named(&ds, &iri("g1")),
+        expected(":r rdf:reifies <<( :tom :knows :rex )>> .")
+    );
 }
 
 /// Every quad of random datasets, against the definition: a graph gets the closure of its own
@@ -247,15 +262,39 @@ fn random_datasets_agree_with_the_definition() {
             };
             let got = match g {
                 0 => triples(&ds),
-                _ => ds.named_graph(&iri(&format!("g{g}"))).map(triples).unwrap_or_default(),
+                _ => ds
+                    .named_graph(&iri(&format!("g{g}")))
+                    .map(triples)
+                    .unwrap_or_default(),
             };
-            assert_eq!(got, want, "graph {g} of {trig} with {schema:?} by {profile:?}");
+            assert_eq!(
+                got, want,
+                "graph {g} of {trig} with {schema:?} by {profile:?}"
+            );
             entailed += usize::from(want.len() > expected(body).len());
             mixed += usize::from(want != own);
         }
     }
     // The documents have enough to conclude, alone and with the ontology.
     assert!(entailed > 300 && mixed > 200, "{entailed} {mixed}");
+}
+
+#[test]
+fn any_reasoner_sees_the_ontology_and_returns_what_it_wants() {
+    let mut ds = dataset(
+        ":Cat rdfs:subClassOf :Animal . :Dog rdfs:subClassOf :Animal .
+         :g1 { :tom a :Cat . :Cat rdfs:subClassOf :Animal }",
+    );
+    let seen = |dict: &mut _, triples: &mut Vec<_>| {
+        let before = triples.len();
+        (before, materialize(Profile::Rdfs, dict, triples))
+    };
+    let alone = reason_each_graph(&mut ds.fork(), Schema::InEachGraph, seen).unwrap();
+    assert_eq!([alone[0].result, alone[1].result], [(2, 0), (2, 1)]);
+    // A triple that both graphs have is one premise.
+    let shared = reason_each_graph(&mut ds, Schema::DefaultGraph, seen).unwrap();
+    assert_eq!([shared[0].result, shared[1].result], [(2, 0), (3, 1)]);
+    assert_eq!((shared[1].before, shared[1].after), (2, 3));
 }
 
 /// With negation, the ontology's own conclusions are not premises: a graph can prevent them.

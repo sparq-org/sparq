@@ -97,7 +97,9 @@ pub fn reason_each_graph<R: Send>(
 ) -> Result<Vec<GraphOutcome<R>>, String> {
     if let Schema::NamedGraph(name) = schema {
         if dataset.named_graph(name).is_none() {
-            return Err(format!("the dataset has no graph {name} to take the schema from"));
+            return Err(format!(
+                "the dataset has no graph {name} to take the schema from"
+            ));
         }
     }
     let named = dataset.take_named()?;
@@ -188,7 +190,11 @@ impl Ontology {
         let asserted = triples.clone();
         let result = reason(dict, triples);
         let known: FxHashSet<_> = asserted.iter().copied().collect();
-        let entailed = triples.iter().copied().filter(|t| !known.contains(t)).collect();
+        let entailed = triples
+            .iter()
+            .copied()
+            .filter(|t| !known.contains(t))
+            .collect();
         let ontology = Ontology {
             dict: dict.clone(),
             asserted,
@@ -213,8 +219,22 @@ fn close<R>(
     };
     let own: FxHashSet<_> = triples.iter().copied().collect();
     let ids = dict.merge_remap(&ontology.dict);
-    let here = |t: &[Id; 3]| t.map(|id| if is_inline(id) { id } else { ids[id as usize - 1] });
-    triples.extend(ontology.asserted.iter().map(here).filter(|t| !own.contains(t)));
+    let here = |t: &[Id; 3]| {
+        t.map(|id| {
+            if is_inline(id) {
+                id
+            } else {
+                ids[id as usize - 1]
+            }
+        })
+    };
+    triples.extend(
+        ontology
+            .asserted
+            .iter()
+            .map(here)
+            .filter(|t| !own.contains(t)),
+    );
     let result = reason(dict, triples);
     let from_ontology: FxHashSet<_> = ontology
         .asserted
