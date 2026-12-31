@@ -227,6 +227,8 @@ pub fn statement_keys(f: &[Term; 3]) -> [String; 3];      // structural identity
 // Compiled/incremental APIs have no N3 query surface.
 pub fn reason_n3_query(dict: &mut Dict, data: &str, query: &str) -> Result<Vec<[Id;3]>, String>;
 pub fn reason_n3_query_terms(data: &str, query: &str) -> Result<Vec<[Term;3]>, String>; // term-level
+pub fn n3::intern_facts(dict: &mut Dict, facts: &[[Term;3]]) -> Result<Vec<[Id;3]>, String>; // a
+    // term-level result as triples, lists expanded; Err for a formula or a variable
 pub enum RuleVars { N3, VarIris }  // `?x` (re-parses as the same rule, so re-running is a
     // fixpoint) | SWAP `var:` IRIs (`--pass-all-ground`: no `?x` survives in a RULE, at any
     // depth — quoted `{ … }` formulae included — but the rule is then constants; the grounded
@@ -1396,18 +1398,20 @@ the profile.
 The npm package **`@sparq-org/eyereasoner-compat`** (`packages/eyereasoner-compat/`) is a
 drop-in for [eye-js](https://github.com/eyereasoner/eye-js)'s `n3reasoner(data, query?, options?)`,
 backed by this crate's wasm bundle (`crates/sparq-reason-wasm`) — no SWI-Prolog, a lighter
-browser payload. It maps the eye-js surface onto three wasm entry points and is HONEST about the
+browser payload. It maps the eye-js surface onto two wasm entry points and is HONEST about the
 boundary:
 
-- **Output modes.** `derivations` (default, EYE `--pass-only-new`) → `Reasoner.reasonN3New`;
-  `deductive_closure` (`--pass`) → `Reasoner.reasonN3`; `none` → empty. The `…_plus_rules` modes
-  (`--pass-all` / `--pass-all-ground`) still **throw in the npm package**: the *reasoner* half
-  now exists — `reason_n3_pass_all(src, RuleVars::…)` emits the closure plus the echoed rules
-  (`sq-xqchl.2`) — but it is not yet exposed as a `sparq-reason-wasm` entry point, so the
-  package has nothing to call. Wiring the binding + the two `switch` arms is the remaining
-  step; until it lands the modes fail loudly rather than return a different result set.
+- **Rules as quads.** `Quad[]` data and queries can hold rules, formulas, variables and lists in the
+  form N3.js parses N3 to (a blank node is the formula and the graph of its statements), and answers
+  come back in that form. String answers are N-Triples, or N3 when a fact has a formula or a literal
+  as its subject. `[string, …]` keeps the blank nodes of each document apart.
+- **Output modes.** `derivations` (default, EYE `--pass-only-new`), `deductive_closure` (`--pass`)
+  and `deductive_closure_plus_rules` (`--pass-all`, `reason_n3_pass_all`) → `Reasoner.reasonN3Text`;
+  `none` → empty. `grounded_deductive_closure_plus_rules` (`--pass-all-ground`) **throws**: EYE
+  grounds the rules before it reasons, so its answer has no derived facts, while
+  `reason_n3_pass_all` with `RuleVars::VarIris` keeps them.
 - **Query filter.** `n3reasoner(data, query)` evaluates the EYE `--query` rule over the
-  materialised closure (`Reasoner.reasonN3Query` → `reason_n3_query`). The premise runs through
+  materialised closure (`Reasoner.reasonN3Query` → `reason_n3_query_terms`). The premise runs through
   the reasoner's OWN matcher, so **builtins, `{ … }` formulae and `( … )` lists all work** in a
   query rule (`sq-xqchl.1`); the earlier SPARQL-`CONSTRUCT` translation could evaluate none of
   them and rejected them fail-closed.

@@ -8,7 +8,7 @@
 
 import type { Quad } from '@rdfjs/types';
 import { loadReasoner } from './loader.js';
-import { parseNTriples, writeQuads } from './rdf.js';
+import { joinDocuments, parseNTriples, writeQuads } from './rdf.js';
 
 export { configureWasm } from './loader.js';
 export type { WasmInput } from './loader.js';
@@ -36,7 +36,7 @@ export type Query = Data | undefined;
 
 // ---- n3reasoner ----
 
-/** Normalise the `data` overloads into the reasoner's single N3 document. */
+/** Normalise the `data` overloads into N3 documents. */
 function inputDataToStrings(data: InputData): string[] {
   if (typeof data === 'string') return [data];
   if (data.length > 0 && typeof data[0] === 'string') return data as string[];
@@ -63,7 +63,7 @@ async function run(data: InputData, query: Query, options?: Options): Promise<Qu
   }
 
   const R = await loadReasoner();
-  const dataDoc = inputDataToStrings(data).join('\n');
+  const dataDoc = joinDocuments(inputDataToStrings(data));
 
   let nt: string;
   if (query !== undefined) {
@@ -73,27 +73,22 @@ async function run(data: InputData, query: Query, options?: Options): Promise<Qu
     }
     nt = R.reasonN3Query(dataDoc, queryToString(query));
   } else {
-    const output = options?.output;
+    const output = options?.output ?? 'derivations';
     switch (output) {
-      case undefined:
-      case 'derivations':
-        nt = R.reasonN3New(dataDoc); // EYE --pass-only-new
-        break;
-      case 'deductive_closure':
-        nt = R.reasonN3(dataDoc); // EYE --pass
+      case 'derivations': // EYE --pass-only-new
+      case 'deductive_closure': // EYE --pass
+      case 'deductive_closure_plus_rules': // EYE --pass-all
+        nt = R.reasonN3Text(dataDoc, output);
         break;
       case 'none':
         nt = '';
         break;
-      case 'deductive_closure_plus_rules':
       case 'grounded_deductive_closure_plus_rules':
-        // EYE's --pass-all / --pass-all-ground echo the RULES into the output; sparq's forward
-        // chainer CONSUMES rules (it emits only entailed ground triples), so there is no sound
-        // equivalent yet. Fail loudly rather than silently return a different result set.
+        // EYE --pass-all-ground makes constants of the variables in the rules BEFORE it reasons,
+        // so its answer has no derived facts. Fail loudly rather than return a different result set.
         throw new Error(
-          `output mode '${output}' is not yet supported by @sparq-org/eyereasoner-compat `
-          + "(sparq's forward chainer consumes rules and emits only ground triples). Use "
-          + "'deductive_closure' for the ground closure. Tracked as a follow-up bead — see the README.",
+          `output mode '${output}' is not supported by @sparq-org/eyereasoner-compat. `
+          + "Use 'deductive_closure_plus_rules' for the closure with the rules, and see the README.",
         );
       default:
         throw new Error(`Unknown output option: ${String(output)}`);

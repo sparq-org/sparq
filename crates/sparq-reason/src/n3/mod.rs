@@ -2834,8 +2834,17 @@ fn query_terms_in(data: &str, query: &str, cuts: Truncation) -> Result<Vec<[Term
 /// formula, which has no dictionary representation; use the term-level entry point for a query
 /// whose conclusion is formula-valued.
 pub fn reason_n3_query(dict: &mut Dict, data: &str, query: &str) -> Result<Vec<[Id; 3]>, String> {
-    let answers = query_terms_in(data, query, Truncation::top_level())?;
-    ListExpander::new(&answers).intern_rows(dict, answers.iter())
+    intern_facts(dict, &query_terms_in(data, query, Truncation::top_level())?)
+}
+
+/// Interns the facts of a term-level result ([`reason_n3_terms`], [`reason_n3_query_terms`]), with
+/// the lists expanded as in [`reason_n3_query`].
+///
+/// # Errors
+///
+/// When a fact has a formula or a variable, which have no dictionary representation.
+pub fn intern_facts(dict: &mut Dict, facts: &[[Term; 3]]) -> Result<Vec<[Id; 3]>, String> {
+    ListExpander::new(facts).intern_rows(dict, facts.iter())
 }
 
 /// A rule conclusion's EXISTENTIALS (its blank labels — instantiated fresh once per firing) and
