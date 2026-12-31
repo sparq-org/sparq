@@ -1,0 +1,14 @@
+{
+ "pr": 8291,
+ "sha": "b8274e0fd0cd6d929f0369dc02d97100beb3970d",
+ "title": "fix(core): apply a batch of changes, and a log, in one pass",
+ "message": "New triples wait in one sorted list until the store is compacted. Each insert\nmoved half of that list, and opening a store with a log applied its records one\nby one. The time of an update grew with the number of pending triples, and the\ntime to open a store with their square. `sparq-server --persist` compacts its\nstore only when asked to, so it kept getting slower.\n\nA batch now moves the pending triples once at most, and the records of a log\nare applied as one batch. The terms keep the ids that they had when the log was\nwritten.\n\nClaude-Session: https://claude.ai/code/session_016VTbNjpTEp5vdu5uJQgNWK\n\n",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGCthMumYdoaqjAXxKFCvoeV",
+ "joined": "2026-12-31T03:09:49.382788+00:00",
+ "hold_from": "2026-12-31T03:09:49.382788+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
