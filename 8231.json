@@ -5,11 +5,19 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNHYNnUxLEctS3Hgm5rL7by",
  "joined": "2026-12-31T02:24:48.109949+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
- "reruns": 0,
+ "hold_from": "2026-12-31T15:48:15.273690+00:00",
+ "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for docs-quality to finish",
+ "note": "main changed ci/post-merge.toml since the green run, so ci-fast and docs-quality were started again.",
  "side_check_ok": "",
- "state": "waiting"
+ "state": "waiting",
+ "requested": [
+  52886022212,
+  1
+ ],
+ "requested_docs": [
+  52886022239,
+  1
+ ]
 }
