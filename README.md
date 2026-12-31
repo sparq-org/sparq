@@ -242,9 +242,8 @@ See [`AGENTS.md`](AGENTS.md) for the full crate map and what each one does.
   conformance ratchets, and the crate-README conventions) and [`SECURITY.md`](SECURITY.md).
 
 > **Note (crates.io installs):** builds installed from crates.io (e.g. `cargo install sparq-cli`)
-> resolve the upstream `spargebra` parser — the vendored SPARQL-parser conformance fixes
-> ([`vendor/spargebra/SPARQ-PATCHES.md`](vendor/spargebra/SPARQ-PATCHES.md)) apply only to git
-> builds until the upstream PRs land.
+> use the same `sparq-spargebra` parser fork as source builds. See
+> [`vendor/spargebra/SPARQ-PATCHES.md`](vendor/spargebra/SPARQ-PATCHES.md) for the changes.
 
 ## License
 
