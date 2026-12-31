@@ -10,11 +10,13 @@
 //!
 //! The conclusions are drawn in the same order, because the first of the equal ones stays the
 //! first. A premise with an atom that can read more of a row than the variables that it names,
-//! such as a scoped formula, keeps all rows. So does a run that records proofs.
+//! such as a scoped formula, keeps all rows. So does a run that records proofs, and so does a
+//! closure inside a rule: its facts become a formula, which holds them in an order that depends
+//! on how often each was derived.
 
 use super::{
-    join_order, reads_outside_joins, relation, variables, Binding, BwCtx, Func, FxHashSet,
-    Relation, Term,
+    bounded::Truncation, join_order, reads_outside_joins, relation, variables, Binding, BwCtx,
+    Func, FxHashSet, Relation, Term,
 };
 
 /// The variables of a premise that are not read again.
@@ -61,35 +63,50 @@ impl Unread {
 
     /// Keep one of the `rows` that are the same for the atoms after `last`. The atoms `from` to
     /// `last` are matched just now.
-    pub(super) fn merge(&self, rows: &mut Vec<Binding>, from: usize, last: usize) {
+    pub(super) fn merge(
+        &self,
+        rows: &mut Vec<Binding>,
+        from: usize,
+        last: usize,
+        run: &Truncation,
+    ) {
         let done = &self.done[from..=last];
-        self.keep_first(rows, |v| !done.iter().flatten().any(|d| d == v));
+        keep_first(rows, |v| !done.iter().flatten().any(|d| d == v), run);
     }
 
-    /// The same for the rows that the new facts of the join `at` start.
-    pub(super) fn merge_started(&self, rows: &mut Vec<Binding>, at: usize) {
-        self.keep_first(rows, |v| !self.own[at].iter().any(|d| d == v));
+    /// The same for the rows that the new facts of the join `at` start. The atoms before it are
+    /// still to be matched.
+    pub(super) fn merge_started(&self, rows: &mut Vec<Binding>, at: usize, run: &Truncation) {
+        keep_first(rows, |v| !self.own[at].iter().any(|d| d == v), run);
     }
+}
 
-    fn keep_first(&self, rows: &mut Vec<Binding>, read: impl Fn(&str) -> bool) {
-        if rows.len() < 2 || rows[0].iter().all(|(v, _)| read(v)) {
-            return;
-        }
-        for row in rows.iter_mut() {
-            row.retain(&read);
-        }
-        let names: Vec<_> = rows[0].map.keys().cloned().collect();
-        let mut seen = FxHashSet::default();
-        let first: Vec<bool> = rows
-            .iter()
-            .map(|row| {
-                row.len() != names.len()
-                    || seen.insert(names.iter().map(|v| row.get(v)).collect::<Vec<_>>())
-            })
-            .collect();
-        let mut first = first.into_iter();
-        rows.retain(|_| first.next().unwrap_or(true));
+/// Take the variables out of `rows` that are not `read`, and keep the first of the rows that are
+/// the same then.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "the cached fingerprint is a pure function of the immutable term and never affects equality"
+)]
+fn keep_first(rows: &mut Vec<Binding>, read: impl Fn(&str) -> bool, run: &Truncation) {
+    if rows.len() < 2 || rows[0].iter().all(|(v, _)| read(v)) {
+        return;
     }
+    for row in rows.iter_mut() {
+        row.retain(&read);
+    }
+    let names: Vec<_> = rows[0].map.keys().cloned().collect();
+    let mut seen = FxHashSet::default();
+    let first: Vec<bool> = rows
+        .iter()
+        .map(|row| {
+            let values: Option<Vec<_>> = names.iter().map(|v| row.map.get(v)).collect();
+            // A row with other variables stays. After the deadline the run is refused.
+            !run.tick(1 + names.len())
+                || values.is_none_or(|key| row.len() != names.len() || seen.insert(key))
+        })
+        .collect();
+    let mut first = first.into_iter();
+    rows.retain(|_| first.next().unwrap_or(true));
 }
 
 /// Whether `atom` reads only the variables of a row that it names: a join that compares terms,
@@ -117,10 +134,11 @@ fn reads_what_it_names(atom: &[Term; 3], bw: &BwCtx) -> bool {
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::{
-        reason_n3_proof_run, reason_n3_query_terms, reason_n3_terms, reason_n3_terms_with_limits,
-        tests::DELTA_CANDIDATES, tests::JOIN_CANDIDATES, ClosureLimits, N3Closure, NegationCycles,
-        Term,
+        bounded::Truncation, reason_n3_proof_run, reason_n3_query_terms, reason_n3_terms,
+        reason_n3_terms_with_limits, tests::DELTA_CANDIDATES, tests::JOIN_CANDIDATES, Binding,
+        BoundTerm, ClosureLimits, N3Closure, NegationCycles, Term,
     };
+    use super::Unread;
     use sparq_core::dict::Dict;
     use std::cell::Cell;
     use std::fmt::Write;
@@ -192,6 +210,10 @@ pub(super) mod tests {
             "{ ?x :kind ?k . ?x :size ?v . ?y :kind ?k . ?y :size ?w } => { ?k a :Used }",
             "{ ?x :kind ?k . ?y :kind ?k } => { ?k :new [ a :Node ] }",
             "{ ?x :size ?v . ( ?v 0 ) math:product ?w . ?y :size ?w . ?z :kind ?k } => { ?k :is ?w }",
+            // The new facts of a later round start the rows.
+            "{ ?x :kind ?k } => { ?x :sort ?k } . { ?x :sort ?k . ?y :sort ?k } => { ?k a :Used }",
+            // The joins change places.
+            "{ ?x :size ?v . ?y :all ?o . ?z :all ?o . ?x :rare ?r . ?x :next ?y } => { ?x :ok ?r }",
         ] {
             let (all, now) = tried(&format!("{}{rule} .", data(n)));
             assert!(all > n * n / 8 && now < 20 * n, "{rule}: {all} {now}");
@@ -207,6 +229,9 @@ pub(super) mod tests {
             "{ ?x :kind ?k . ?y :kind ?k . ?x log:notEqualTo ?y } => { ?x :same ?y }",
             // The list has one item for each row.
             "{ ( ?k { ?x :kind ?k . ?y :kind ?k } ?l ) log:collectAllIn ?s } => { :all :are ?l }",
+            // The facts of a closure inside a rule are the parts of a formula.
+            "{ { :a :p 1 . :b :p 1 . :c :p 1 . { ?x :p ?k . ?y :p ?k } => { ?k a :Used } }
+                log:conclusion ?c } => { :all :have ?c }",
             // The scoped formula could name any variable.
             "{ ?x :kind ?k . ?y :kind ?k . ?s log:notIncludes { ?k :no 1 } } => { ?k a :Used }",
         ] {
@@ -228,6 +253,81 @@ pub(super) mod tests {
             "{ ?s :q ?o . ?v :p ?v } => { ?s :found 1 } . { ?v :p ?v } => { :one :loop 1 } .";
         let close = |src: &str| reason_n3_terms(&format!("{PREFIXES}{src}"), None).expect("closes");
         assert_eq!(close(&format!("{data} {rule}")).derived.len(), 2);
+    }
+
+    /// A universal of the premise is not a value that a fact happens to have, so the first
+    /// match is not always the one that counts.
+    #[test]
+    fn a_premise_with_universals_reads_all_matches() {
+        let rule = "{ @forAll :u . ?s :q ?o . :u :p ?v } => { ?s :found 1 } .";
+        for (facts, found) in [(":a :p 1 .", 0), ("@forAll :w . :a :p 1 . :w :p 1 .", 1)] {
+            let src = format!("{PREFIXES}{facts} :x :q :y . {rule}");
+            let derived = reason_n3_terms(&src, None).expect("closes").derived;
+            assert_eq!(derived.len(), found, "{derived:?}");
+        }
+    }
+
+    #[test]
+    fn the_first_of_the_equal_rows_stays() {
+        let run = Truncation::top_level();
+        let row = |of: &[(&str, &str)]| {
+            let mut row = Binding::default();
+            for (v, value) in of {
+                let value = BoundTerm::Inline(Term::Iri((*value).to_owned()));
+                row.map.insert((*v).into(), value);
+            }
+            row
+        };
+        let names = |of: &[&[&str]]| -> Vec<Vec<String>> {
+            let list = |vars: &&[&str]| vars.iter().map(|v| (*v).to_owned()).collect();
+            of.iter().map(list).collect()
+        };
+        let unread = Unread {
+            own: names(&[&["x"], &[], &["w"]]),
+            done: names(&[&["x"], &["y", "k"], &["w"]]),
+        };
+        let rows = [
+            row(&[("x", "1"), ("y", "1"), ("k", "a"), ("z", "2")]),
+            row(&[("x", "2"), ("y", "2"), ("k", "a"), ("z", "1")]),
+            row(&[("x", "3"), ("y", "1"), ("k", "a"), ("z", "2")]),
+            row(&[("x", "4"), ("y", "2"), ("k", "b"), ("z", "2")]),
+            // Rows with other variables.
+            row(&[("v", "1"), ("k", "a"), ("y", "2")]),
+            row(&[("v", "2"), ("k", "a"), ("y", "2")]),
+        ];
+        let left = |merge: &dyn Fn(&mut Vec<Binding>)| {
+            let mut rows = rows.to_vec();
+            merge(&mut rows);
+            rows.iter().map(show).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            left(&|rows| unread.merge(rows, 0, 0, &run)),
+            [
+                "k=a y=1 z=2",
+                "k=a y=2 z=1",
+                "k=b y=2 z=2",
+                "k=a v=1 y=2",
+                "k=a v=2 y=2"
+            ]
+        );
+        assert_eq!(
+            left(&|rows| unread.merge(rows, 0, 1, &run)),
+            ["z=2", "z=1", "v=1", "v=2"]
+        );
+        // Atoms before it still read `?y` and `?k`.
+        assert_eq!(left(&|rows| unread.merge_started(rows, 1, &run)).len(), 6);
+    }
+
+    fn show(row: &Binding) -> String {
+        let mut parts: Vec<_> = row
+            .iter()
+            .map(|(v, value)| match value {
+                Term::Iri(iri) => format!("{v}={iri}"),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        parts.sort_unstable();
+        parts.join(" ")
     }
 
     /// Small random numbers from a seed.
@@ -288,7 +388,7 @@ pub(super) mod tests {
                     });
                 }
                 let (s, o) = (self.pick(&vars[..3]), self.pick(&vars[..3]));
-                let head = match self.below(6) {
+                let head = match self.below(10) {
                     // The names of new nodes follow the order of the rows.
                     0 => format!("{s} :new [ :of {o} ]"),
                     1 => format!(":all :lists ( {s} {o} )"),

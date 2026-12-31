@@ -5541,7 +5541,7 @@ fn match_premise_admitted(
         plan.prune(&mut seeds, k, None, Some(k));
         if depth == bounded::backward_depth() && !bw.work.is_nested() {
             if let Some(unread) = plan.unread(bw) {
-                unread.merge_started(&mut seeds, k);
+                unread.merge_started(&mut seeds, k, &bw.truncated);
             }
         }
         if seeds.is_empty() {
@@ -6054,7 +6054,7 @@ fn match_premise_admitted(
                         break;
                     }
                     if let Some(unread) = plan.unread(bw).filter(|_| !counted && end < premise.len()) {
-                        unread.merge(&mut bindings, ai, end - 1);
+                        unread.merge(&mut bindings, ai, end - 1, &bw.truncated);
                     }
                     matched_to = end;
                     continue;
@@ -6156,7 +6156,7 @@ fn match_premise_admitted(
         }
         if !counted && ai + 1 < premise.len() {
             if let Some(unread) = plan.unread(bw) {
-                unread.merge(&mut bindings, ai, ai);
+                unread.merge(&mut bindings, ai, ai, &bw.truncated);
             }
         }
     }
