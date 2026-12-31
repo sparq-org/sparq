@@ -1,0 +1,14 @@
+{
+ "pr": 8191,
+ "sha": "76c18ffbd81b5495d546dfd9051d234e62674f13",
+ "title": "test(bench): compare named graphs with Oxigraph and Jena",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGSXkU9a29uer4wBzS1guPaj",
+ "joined": "2026-12-31T01:36:13.850370+00:00",
+ "hold_from": "2026-12-31T01:36:13.850370+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
