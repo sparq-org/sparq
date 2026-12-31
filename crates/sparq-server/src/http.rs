@@ -55,6 +55,7 @@ use sparq_serve::{
     ApplyUpdates, Generation, GenerationRing, GraphApplier, PodId, WriteError, Writer, WriterConfig,
 };
 
+use crate::compactor::{Compactor, Maintain, StoreTask, StoreTasks};
 use crate::exec::{
     apply_update_dataset, prepare_parsed, DatasetOverride, ParsedQuery, PrepareError, QueryForm,
     UpdateDatasetError, UsingOverride,
@@ -605,6 +606,13 @@ pub struct ServerConfig {
     /// ALL updates. `None` (the default) is the historical purely in-memory server — updates are
     /// lost on restart. Set by the binary's `--persist <DIR>` flag / `SPARQ_PERSIST_DIR` env.
     pub persist_dir: Option<std::path::PathBuf>,
+    /// How long the logs of the [`persist_dir`](Self::persist_dir) store may get, in bytes: from
+    /// there on the server compacts the store in the background, while it goes on to serve and to
+    /// take updates. It waits longer while the logs have less than a quarter of the size of the
+    /// rest. `0` never compacts, which leaves it to `POST /admin/compact`. Set by the binary's
+    /// `--persist-compact-bytes <N>` flag / `SPARQ_PERSIST_COMPACT_BYTES`; 256 MiB by default, and
+    /// `0` on Windows, which doesn't let a directory be replaced while its files are served.
+    pub persist_compact_bytes: u64,
     /// (sq-o5bi) RESTORE-ON-START artifact path. When `Some(file)`, the binary
     /// imports the backup artifact at `file` and seeds the in-memory serving store from it
     /// BEFORE binding (fail-closed: a corrupt/mismatched artifact aborts startup with a clean
@@ -1007,6 +1015,7 @@ impl Default for ServerConfig {
             cors_allow: crate::cors_config::CorsAllowlist::default(),
             // sq-7cxr: safe default — no persistence dir = in-memory (back-compat).
             persist_dir: None,
+            persist_compact_bytes: if cfg!(windows) { 0 } else { 256 << 20 },
             // sq-o5bi: no restore-on-start by default (seed from data file / empty).
             #[cfg(feature = "backup")]
             restore: None,
@@ -1348,6 +1357,12 @@ impl ServerConfig {
         // directory (the binary's --persist flag overrides it). An empty value is "unset".
         if let Ok(v) = std::env::var("SPARQ_PERSIST_DIR") {
             cfg.persist_dir = (!v.is_empty()).then(|| std::path::PathBuf::from(v));
+        }
+        if let Ok(v) = std::env::var("SPARQ_PERSIST_COMPACT_BYTES") {
+            if !v.is_empty() {
+                cfg.persist_compact_bytes =
+                    v.parse().map_err(|e| format!("SPARQ_PERSIST_COMPACT_BYTES={v}: {e}"))?;
+            }
         }
         // sq-o5bi: SPARQ_RESTORE seeds the in-memory store from a backup artifact
         // at startup (the binary's --restore flag overrides it). An empty value is "unset".
@@ -2227,6 +2242,8 @@ struct ServerApplier {
 struct DurableStore {
     graph: Graph,
     batch: Vec<sparq_engine::UpdateEffect>,
+    /// What [`ServerApplier::maintain`] is to do.
+    tasks: Arc<StoreTasks>,
     /// A restore replaced the store on disk, but its snapshot could not be built, so the ring
     /// still serves the data from before it. Updates are evaluated on what the ring serves, so
     /// until a restore succeeds (or a restart opens the restored store) none may be written.
@@ -2250,6 +2267,7 @@ impl DurableStore {
         DurableStore {
             graph,
             batch: Vec::new(),
+            tasks: Arc::default(),
             restored_unserved: false,
             #[cfg(all(test, feature = "backup"))]
             after_restore_swap: None,
@@ -2271,7 +2289,24 @@ impl DurableStore {
                 return Err(e);
             }
         }
-        sparq_engine::apply_effects(&mut self.graph, &batch)
+        let applied = sparq_engine::apply_effects(&mut self.graph, &batch);
+        self.tasks.changed.store(true, std::sync::atomic::Ordering::Release);
+        applied
+    }
+
+    /// Does what the [`Compactor`] or [`AppState::compact`] asked for.
+    fn maintain(&mut self) -> Result<(), String> {
+        let task = self.tasks.take();
+        if let StoreTask::Vacuum = task {
+            return self.compact();
+        }
+        self.refuse_restored_unserved()?;
+        match task {
+            StoreTask::Begin => self.graph.begin_compaction().map(|begun| self.tasks.begun(begun)),
+            StoreTask::Finish(written) => self.graph.finish_compaction(*written),
+            StoreTask::Vacuum => unreachable!("done above"),
+        }
+        .map_err(|e| e.to_string())
     }
 
     /// `Err` while the store on disk is not the one being served (see `restored_unserved`).
@@ -2529,9 +2564,11 @@ impl ApplyUpdates for ServerApplier {
     /// queue as updates), so the durable graph is never accessed concurrently and the
     /// compaction folds in every write that preceded the request. No generation is published —
     /// the live triple set is preserved exactly, so readers are unaffected throughout.
+    ///
+    /// The [`Compactor`] comes the same way, with its own [`StoreTask`].
     fn maintain(&mut self) -> Result<(), String> {
         match &mut self.durable {
-            Some(d) => d.compact(),
+            Some(d) => d.maintain(),
             // In-memory server: nothing on disk to compact (erasure is immediate — the dropped
             // generations free by `Arc` drop, no WAL history survives).
             None => Ok(()),
@@ -2737,6 +2774,17 @@ fn build_ring_config(config: &ServerConfig) -> sparq_serve::RingConfig {
     }
 }
 
+impl Maintain for Writer<WriteOp, Graph> {
+    fn run_maintenance(&self) -> Result<(), String> {
+        match self.maintain() {
+            Ok(res) => res,
+            Err(WriteError::Shutdown) => Err("update writer has shut down".to_string()),
+            // `maintain` only ever returns `Ok(_)` or `Shutdown` from the writer.
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
 /// (sq-kqofk) Spawns the server's sequenced writer, installing the optional durable
 /// change-stream hook on the writer thread. Without `change-stream`, the conditional parameter and
 /// branch are compiled out and this remains the original `Writer::spawn` path.
@@ -2786,6 +2834,9 @@ pub struct AppState {
     /// compiled out of the default build entirely.
     #[cfg(feature = "backup")]
     core: Arc<ArcSwap<ServingCore>>,
+    /// How the store on disk is rewritten: on request, and by the compactor.
+    store_tasks: Arc<StoreTasks>,
+    _compactor: Option<Arc<Compactor>>,
     config: Arc<ServerConfig>,
     /// Committed generation number, advanced after every successful update. Subscription
     /// connections hold a `watch::Receiver` and re-evaluate when it changes; the watch
@@ -3209,6 +3260,11 @@ impl AppState {
         let running_queries = Arc::new(QueryRegistry::default());
         // sq-7cxr: a durable-mirroring applier when persistence is on, else the
         // historical in-memory applier.
+        let store_tasks = Arc::<StoreTasks>::default();
+        let compacted_dir = match &durable {
+            Some(g) if config.persist_compact_bytes > 0 => g.persist_dir(),
+            _ => None,
+        };
         let applier = match durable {
             Some(g) => {
                 #[allow(unused_mut)]
@@ -3218,6 +3274,9 @@ impl AppState {
                 #[cfg(any(test, feature = "test-seams"))]
                 if let (Some(d), Some(hook)) = (a.durable.as_mut(), fail_seal) {
                     d.fail_seal = Some(hook);
+                }
+                if let Some(d) = &mut a.durable {
+                    d.tasks = Arc::clone(&store_tasks);
                 }
                 a
             }
@@ -3246,6 +3305,14 @@ impl AppState {
             #[cfg(feature = "change-stream")]
             change_stream.as_deref(),
         );
+        let compactor = compacted_dir
+            .map(|dir| {
+                let writer = Arc::downgrade(&writer);
+                let tasks = Arc::clone(&store_tasks);
+                Compactor::spawn(dir, config.persist_compact_bytes, writer, tasks).map(Arc::new)
+            })
+            .transpose()
+            .map_err(|e| format!("the thread that compacts the --persist store: {e}"))?;
         // sq-gos8: open the structured access-audit sink if one is configured. A
         // failure to open (e.g. an unwritable audit-file path) is surfaced as a clean startup
         // error rather than silently dropping the trail — the operator asked for an audit log.
@@ -3288,6 +3355,8 @@ impl AppState {
             writer,
             #[cfg(feature = "backup")]
             core,
+            store_tasks,
+            _compactor: compactor,
             config,
             commits: Arc::new(tokio::sync::watch::channel(0).0),
             subs: Arc::new(crate::subscriptions::SubscriptionCounters::default()),
@@ -3633,12 +3702,7 @@ impl AppState {
     /// stays alive and reads keep being served from the last published snapshot. Blocking: call
     /// it on the blocking pool.
     pub fn compact(&self) -> Result<(), String> {
-        match self.writer().maintain() {
-            Ok(res) => res,
-            Err(WriteError::Shutdown) => Err("update writer has shut down".to_string()),
-            // `maintain` only ever returns `Ok(_)` or `Shutdown` from the writer.
-            Err(e) => Err(e.to_string()),
-        }
+        self.store_tasks.turn().run(StoreTask::Vacuum, || self.writer().run_maintenance())
     }
 
     /// (sq-o5bi) Exports an ONLINE consistent snapshot of the current generation to
@@ -3909,6 +3973,7 @@ impl AppState {
             .map_err(|e| RestoreError::Refused(e.to_string()))?;
         // Route the crash-safe durable swap through the existing writer thread (sequenced with
         // updates; no concurrent durable mutation possible). It publishes the restored snapshot.
+        let _turn = self.store_tasks.turn();
         match self.writer().restore(graph) {
             Ok(Ok(number)) => {
                 // Re-evaluate active subscriptions against the restored (now-published) generation.
@@ -14706,6 +14771,21 @@ mod from_env_tests {
             Some(std::path::PathBuf::from("/tmp/sparq-persist-test-qcnn37")),
             "SPARQ_PERSIST_DIR must set persist_dir",
         );
+    }
+
+    #[test]
+    fn from_env_reads_sparq_persist_compact_bytes() {
+        let _env = env_guard();
+        let from = |value: &str| {
+            std::env::set_var("SPARQ_PERSIST_COMPACT_BYTES", value);
+            let config = ServerConfig::from_env();
+            std::env::remove_var("SPARQ_PERSIST_COMPACT_BYTES");
+            config.map(|config| config.persist_compact_bytes)
+        };
+        assert_eq!(from("4096"), Ok(4096));
+        assert_eq!(from("0"), Ok(0));
+        assert_eq!(from(""), Ok(ServerConfig::default().persist_compact_bytes));
+        assert!(from("much").unwrap_err().contains("SPARQ_PERSIST_COMPACT_BYTES=much"));
     }
 
     // sq-qcnn.37: cover the remaining SPARQ_* env-var branches not yet exercised.
