@@ -5,6 +5,12 @@ Run with a trusted MP-SPDZ checkout. Only --compile-sum executes upstream
 Python. The standalone example takes one integer per player and opens their
 sum. It has no RDF mapping, input validation, overflow policy or output
 authorization. Never supply data. No party is started.
+
+Read JSON on stdout and compiler diagnostics on stderr. Exit 0 means the
+expected files are present and any requested compilation produced outputs.
+Exit 1 means at least one check failed. A missing party executable still
+allows a compiler-only check via the "sum" field. Neither exit status
+authorizes query execution or fallback to another backend.
 """
 
 import argparse
@@ -59,7 +65,9 @@ def compile_sum(root: Path) -> bool:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("root", type=Path, help="trusted MP-SPDZ checkout")
     parser.add_argument("--compile-sum", action="store_true", help="run upstream compiler")
     args = parser.parse_args()
