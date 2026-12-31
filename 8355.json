@@ -1,15 +1,14 @@
 {
  "pr": 8355,
- "sha": "26b369bf215acc9080189a0dcbe0b52999c8cec7",
+ "sha": "1a0d190585bec4dd6a7ad3f1beb73be6c258833c",
  "title": "fix(server): live queries keep text direction, errors and updates",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
  "joined": "2026-12-31T04:23:01.283837+00:00",
- "hold_from": "2026-12-31T04:23:01.283837+00:00",
+ "hold_from": "2026-12-31T05:55:08.778935+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
