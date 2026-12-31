@@ -258,10 +258,10 @@ test('solution streams project on demand and respect conversion and stream overr
     Object.defineProperty(Bindings.prototype, 'toMap', descriptor);
   }
 
-  const unsupported = 'SELECT * WHERE { VALUES ?s { <urn:a> <<( <urn:s> <urn:p> <urn:o> )>> } }';
-  const rows = store.querySolutionsStream(unsupported);
+  const withTripleTerm = 'SELECT * WHERE { VALUES ?s { <urn:a> <<( <urn:s> <urn:p> <urn:o> )>> } }';
+  const rows = store.querySolutionsStream(withTripleTerm);
   assert.equal(rows.next().value.get('s').value, 'urn:a');
-  assert.throws(() => rows.next(), /unsupported SPARQL JSON term type: triple/);
+  assert.equal(rows.next().value.get('s').object.value, 'urn:o');
 
   const original = store.queryBindingsStream.bind(store);
   store.queryBindingsStream = function* (q) {

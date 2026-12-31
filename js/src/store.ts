@@ -7,6 +7,7 @@
 import type * as RDF from '@rdfjs/types';
 import { Bindings } from './bindings.js';
 import { decompressToString, type CompressionCodec } from './decompress.js';
+import { matchQuery, type MatchQuery, type MatchTerm } from './match.js';
 import { checkOwlDl, normaliseOwlDlOptions, type OwlDlOptions, type OwlDlResult } from './owl-dl.js';
 import {
   detectQueryForm,
@@ -14,7 +15,6 @@ import {
   quadsToNQuads,
   SparqlJsonRowsParser,
   termFromSparqlJson,
-  termToNT,
   type SparqlJsonTerm,
 } from './sparql.js';
 import { SparqSource, type SparqSourceOptions } from './source.js';
@@ -180,8 +180,6 @@ async function* byteChunks(source: ByteChunks): AsyncGenerator<Uint8Array> {
   }
 }
 
-type MatchTerm = RDF.Term | null | undefined;
-
 /** One SPARQL-JSON solution row as an RDF/JS `Bindings`. */
 function bindingsFromRow(row: Record<string, SparqlJsonTerm>): Bindings {
   const entries: [RDF.Variable, RDF.Term][] = [];
@@ -191,14 +189,18 @@ function bindingsFromRow(row: Record<string, SparqlJsonTerm>): Bindings {
   return new Bindings(entries);
 }
 
-/** A position of a triple pattern: either an inline SPARQL constant or a variable. */
-function position(term: MatchTerm, variable: string): { sparql: string; fixed: RDF.Term | undefined } {
-  // RDF/JS match() semantics: null/undefined and Variable are wildcards.
-  if (!term || term.termType === 'Variable') return { sparql: `?${variable}`, fixed: undefined };
-  // A specific blank node cannot be written in SPARQL (a bnode in a query is a
-  // fresh variable), so scan with a variable and post-filter on the label.
-  if (term.termType === 'BlankNode') return { sparql: `?${variable}`, fixed: undefined };
-  return { sparql: termToNT(term), fixed: term };
+/** `quads` as text and its syntax: N-Triples unless a graph name needs N-Quads, because it loads several times faster. */
+function documentOf(quads: Iterable<RDF.Quad>): [text: string, format: RdfFormat] {
+  let named = false;
+  const text = quadsToNQuads(
+    (function* () {
+      for (const quad of quads) {
+        named ||= quad.graph.termType !== 'DefaultGraph';
+        yield quad;
+      }
+    })(),
+  );
+  return [text, named ? 'nquads' : 'ntriples'];
 }
 
 export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultSupport> {
@@ -344,12 +346,12 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
    * {@link fromStringSync} — the wasm engine must already be initialised).
    */
   static fromQuadsSync(quads: Iterable<RDF.Quad>, options: SparqStoreOptions = {}): SparqStore {
-    return SparqStore.fromStringSync(quadsToNQuads(quads), 'nquads', options);
+    return SparqStore.fromStringSync(...documentOf(quads), options);
   }
 
-  /** Builds a store from RDF/JS quads (serialised internally to N-Quads). */
+  /** Builds a store from RDF/JS quads (serialised internally to N-Triples or N-Quads). */
   static async fromQuads(quads: Iterable<RDF.Quad>, options: SparqStoreOptions = {}): Promise<SparqStore> {
-    return SparqStore.fromString(quadsToNQuads(quads), 'nquads', options);
+    return SparqStore.fromString(...documentOf(quads), options);
   }
 
   /**
@@ -687,28 +689,15 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
   }
 
   /**
-   * The WHERE clause scoping `pattern` to the requested `graph` position:
-   * `null`/`undefined`/Variable span the default graph AND every named graph
-   * (binding `?g`); `DefaultGraph` scopes to the default graph; a `NamedNode`
-   * to that graph; a `BlankNode` graph name scans `GRAPH ?g` for a label
-   * post-filter (SPARQL cannot name a specific bnode).
-   */
-  static #graphScope(pattern: string, graph: MatchTerm): string {
-    if (!graph || graph.termType === 'Variable') {
-      return `{ { ${pattern} } UNION { GRAPH ?g { ${pattern} } } }`;
-    }
-    if (graph.termType === 'DefaultGraph') return `{ ${pattern} }`;
-    return `{ GRAPH ${graph.termType === 'BlankNode' ? '?g' : termToNT(graph)} { ${pattern} } }`;
-  }
-
-  /**
    * RDF/JS `match`-style quad lookup via a generated SELECT.
    * `null`/`undefined`/Variable positions are wildcards (the graph wildcard
    * spans the default graph and all named graphs); blank-node positions are
    * matched by label (scanned as a variable and filtered, since SPARQL cannot
    * name a specific bnode). Stores loaded without `options.dataset` hold all
    * quads in the default graph, so a named `graph` argument matches nothing
-   * there.
+   * there. Neither does a term in a position where RDF has no such term, for
+   * example a literal as the predicate. An RDF 1.2 triple term is a `Quad` in
+   * the default graph.
    */
   match(subject?: MatchTerm, predicate?: MatchTerm, object?: MatchTerm, graph?: MatchTerm): Quad[] {
     return [...this.matchStream(subject, predicate, object, graph)];
@@ -724,55 +713,47 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
    * `null`/`undefined`/Variable positions are wildcards; blank-node positions are matched by label.
    */
   *matchStream(subject?: MatchTerm, predicate?: MatchTerm, object?: MatchTerm, graph?: MatchTerm): Generator<Quad, void, undefined> {
-    if (graph && !['Variable', 'DefaultGraph', 'NamedNode', 'BlankNode'].includes(graph.termType)) return;
+    const query = matchQuery(subject, predicate, object, graph);
+    if (!query) return;
+    for (const row of this.#rowsOf(query)) {
+      const quad = query.quad(row);
+      if (quad) yield quad;
+    }
+  }
 
-    const s = position(subject, 's');
-    const p = position(predicate, 'p');
-    const o = position(object, 'o');
-    const allFixed = Boolean(s.fixed && p.fixed && o.fixed);
-    // When all three triple positions are constants, probe with a variable
-    // subject and post-filter (the engine needs ≥1 projected variable).
-    const pattern = `${allFixed ? '?s' : s.sparql} ${p.sparql} ${o.sparql}`;
-    const sparql = `SELECT * WHERE ${SparqStore.#graphScope(pattern, graph)}`;
-
-    for (const row of this.queryBindingsStream(sparql)) {
-      const subjectTerm = s.fixed && !allFixed ? s.fixed : row.get('s')!;
-      const predicateTerm = p.fixed ?? row.get('p')!;
-      const objectTerm = o.fixed ?? row.get('o')!;
-      // ?g is bound in named-graph branches; unbound (default graph) otherwise.
-      const graphTerm = graph?.termType === 'NamedNode' ? graph : (row.get('g') as RDF.Quad_Graph | undefined);
-      // Post-filters: a fixed blank node compares by label; the all-constant
-      // probe compares the scanned subject against the requested one.
-      if (subject?.termType === 'BlankNode' && !subject.equals(subjectTerm)) continue;
-      if (predicate?.termType === 'BlankNode') continue; // predicates are never bnodes
-      if (object?.termType === 'BlankNode' && !object.equals(objectTerm)) continue;
-      if (graph?.termType === 'BlankNode' && !graph.equals(graphTerm)) continue;
-      if (allFixed && subject && !subject.equals(subjectTerm)) continue;
-      yield new Quad(
-        subjectTerm as RDF.Quad_Subject,
-        predicateTerm as RDF.Quad_Predicate,
-        objectTerm as RDF.Quad_Object,
-        graphTerm,
-      );
+  *#rowsOf(query: MatchQuery): Generator<Bindings, void, undefined> {
+    let rows = this.queryBindingsStream(`SELECT * WHERE ${query.where}`);
+    let first: IteratorResult<Bindings, void>;
+    try {
+      first = rows.next();
+    } catch {
+      // The N-Triples loader keeps addresses such as <http://e/[x]>, which SPARQL refuses.
+      rows = this.queryBindingsStream(`SELECT * WHERE ${query.scan}`);
+      first = rows.next();
+    }
+    try {
+      if (first.done) return;
+      yield first.value;
+      yield* rows;
+    } finally {
+      rows.return(); // frees the cursor if the reader stopped after the first row
     }
   }
 
   /** `match(…).length` without materialising terms where possible. */
   countQuads(subject?: MatchTerm, predicate?: MatchTerm, object?: MatchTerm, graph?: MatchTerm): number {
-    if (graph && !['Variable', 'DefaultGraph', 'NamedNode', 'BlankNode'].includes(graph.termType)) return 0;
-    const needsPostFilter =
-      subject?.termType === 'BlankNode' ||
-      object?.termType === 'BlankNode' ||
-      predicate?.termType === 'BlankNode' ||
-      graph?.termType === 'BlankNode';
-    if (needsPostFilter) return this.match(subject, predicate, object, graph).length;
-    const s = position(subject, 's');
-    const p = position(predicate, 'p');
-    const o = position(object, 'o');
-    if (!s.fixed || !p.fixed || !o.fixed) {
-      return this.#inner.count(`SELECT * WHERE ${SparqStore.#graphScope(`${s.sparql} ${p.sparql} ${o.sparql}`, graph)}`);
+    const query = matchQuery(subject, predicate, object, graph);
+    if (!query) return 0;
+    if (query.exact) {
+      try {
+        return this.#inner.count(`SELECT * WHERE ${query.where}`);
+      } catch {
+        // An address that SPARQL refuses: see #rowsOf.
+      }
     }
-    return this.match(subject, predicate, object, graph).length;
+    let count = 0;
+    for (const row of this.#rowsOf(query)) if (query.quad(row)) count++;
+    return count;
   }
 
   /**

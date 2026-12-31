@@ -152,7 +152,12 @@ export class Dataset implements RDF.Dataset {
    * `this` per the RDF/JS spec.
    */
   delete(quad: RDF.Quad): this {
-    this.#store.removeQuads([quad]);
+    try {
+      this.#store.removeQuads([quad]);
+    } catch (error) {
+      // A quad that RDF does not allow cannot be written for the engine, and it is not here either.
+      if (this.has(quad)) throw error;
+    }
     return this;
   }
 

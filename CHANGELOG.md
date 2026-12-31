@@ -235,6 +235,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BIND`, `ORDER BY` keys, aggregates, `VALUES`, `MINUS`, `OPTIONAL` conditions, update
   templates and result writing.
 
+- **@sparq-org/sparq:** RDF 1.2 triple terms work in both directions, as a `Quad` in the
+  default graph. Before, `match()`, `query()` and reading a `Dataset` failed on a store that
+  held one, and `queryQuads()` returned a wrong address in its place. The type
+  `SparqlJsonTerm` now has the triple term as well.
+- **@sparq-org/sparq:** `match()`, `countQuads()` and `Dataset.has()` find nothing for a term
+  that the store cannot hold, such as a relative address or a literal as the predicate, instead
+  of failing with a syntax error. A lookup of one whole quad no longer reads every quad with
+  the same predicate and object, and `fromQuads()` loads quads without graph names faster.
+
 - **sparq-geo:** set operations and buffers of polygons whose sides nearly coincide and
   cross each other are an ordinary error instead of running without an end.
 

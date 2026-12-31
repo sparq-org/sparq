@@ -185,7 +185,7 @@ test('SELECT bindings agree with the raw cursor across compact and general rows'
   }
 });
 
-test('a compact binding is ready before an unsupported term in the same chunk', async (t) => {
+test('a compact binding is ready before a triple term in the same chunk', async (t) => {
   const store = await SparqStore.fromString('', 'turtle');
   t.after(() => store.free());
   const query = 'SELECT * WHERE { VALUES ?x { <urn:x> <<( <urn:s> <urn:p> <urn:o> )>> } }';
@@ -193,7 +193,7 @@ test('a compact binding is ready before an unsupported term in the same chunk', 
   const rows = store.queryBindingsStream(query);
   const first = rows.next().value;
   assert.deepEqual(first.get('x'), DF.namedNode('urn:x'));
-  assert.throws(() => rows.next(), /unsupported SPARQL JSON term type: triple/);
+  assert.ok(rows.next().value.get('x').equals(DF.quad(DF.namedNode('urn:s'), DF.namedNode('urn:p'), DF.namedNode('urn:o'))));
   assert.equal(rows.next().done, true);
 });
 
