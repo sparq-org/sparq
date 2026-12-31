@@ -1,0 +1,14 @@
+{
+ "pr": 8188,
+ "sha": "bac5bb20b73bd5e7d5edd61852c763fc7f70e0a8",
+ "title": "perf(engine): count and group over joins without building every row",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
+ "joined": "2026-12-31T02:02:21.427049+00:00",
+ "hold_from": "2026-12-31T02:02:21.427049+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
