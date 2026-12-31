@@ -19,9 +19,19 @@ pub(super) fn operand(literal: &Literal) -> Option<Num> {
     {
         return miss();
     }
-    match result {
+    canonical(result)
+}
+
+/// [`operand`] for a stored literal without a language tag, read in its parts. The caller
+/// has no capacity limit.
+pub(super) fn stored(value: &str, datatype: &str) -> Option<Num> {
+    canonical(Num::of_parts(value, datatype))
+}
+
+fn canonical(operand: Option<Num>) -> Option<Num> {
+    match operand {
         Some(n @ Num::Big(_)) if budget::canonical_answers() => Some(n.narrow()),
-        _ => result,
+        _ => operand,
     }
 }
 

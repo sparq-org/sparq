@@ -4,7 +4,7 @@
 //! digits. Beyond 128 bits a sum is a double here.
 
 use sparq_core::Graph;
-use sparq_engine::{QueryResult, query};
+use sparq_engine::{QueryBudget, QueryResult, query, query_with_budget};
 
 const PREFIXES: &str = "PREFIX : <http://ex/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
 
@@ -18,15 +18,17 @@ fn shown(result: &QueryResult) -> Vec<String> {
     result.rows.iter().map(|row| row.iter().map(cell).collect::<Vec<_>>().join(" ")).collect()
 }
 
-fn value(expression: &str) -> String {
-    let graph = Graph::load_str("", "turtle").unwrap();
-    let body = format!("{PREFIXES}SELECT ({expression} AS ?r) {{}}");
-    shown(&query(&graph, &body).unwrap_or_else(|e| panic!("{expression}: {e}"))).remove(0)
+fn check(cases: &[(&str, &str)]) {
+    check_with(cases, &QueryBudget::unlimited());
 }
 
-fn check(cases: &[(&str, &str)]) {
+fn check_with(cases: &[(&str, &str)], budget: &QueryBudget) {
+    let query = |graph: &Graph, body: &str| {
+        shown(&query_with_budget(graph, body, budget).unwrap_or_else(|e| panic!("{body}: {e}")))
+    };
     for (expression, expected) in cases {
-        assert_eq!(value(expression), *expected, "{expression}");
+        let body = format!("{PREFIXES}SELECT ({expression} AS ?r) {{}}");
+        assert_eq!(query(&Graph::new(), &body), [*expected], "{expression}");
         // The same operation with a number from the data. In quotes it is a text.
         let numbers: Vec<&str> = expression
             .split(|c: char| !(c.is_ascii_digit() || c == '.'))
@@ -35,7 +37,7 @@ fn check(cases: &[(&str, &str)]) {
         if let [first, ..] = numbers[..] {
             let graph = Graph::load_str(&format!("<http://ex/s> <http://ex/p> {first} ."), "turtle").unwrap();
             let body = format!("{PREFIXES}SELECT ({} AS ?r) {{ ?s :p ?v }}", expression.replacen(first, "?v", 1));
-            assert_eq!(shown(&query(&graph, &body).unwrap()), [*expected], "{body}");
+            assert_eq!(query(&graph, &body), [*expected], "{body}");
         }
     }
 }
@@ -177,11 +179,8 @@ fn computed_large_integers_join_group_and_sort_by_value() {
 #[cfg(feature = "canonical-answers")]
 #[test]
 fn canonical_answers_keep_64_bits() {
-    use sparq_engine::{QueryBudget, query_with_budget};
-
     let budget = QueryBudget { canonical_answers: true, ..QueryBudget::unlimited() };
-    let graph = Graph::load_str(DATA, "turtle").unwrap();
-    for (expression, expected) in [
+    let cases = [
         ("9223372036854775807 + 1025", "9.223372036854778E18^double"),
         ("9223372036854775808 + 1", "9223372036854775809^decimal"),
         ("1 - 9223372036854775809", "-9223372036854775808^decimal"),
@@ -195,12 +194,27 @@ fn canonical_answers_keep_64_bits() {
         ("xsd:integer(1e19)", "-"),
         ("xsd:decimal(9223372036854775808)", "9223372036854775808^decimal"),
         ("9223372036854775807 + 1 = 9223372036854775808", "true^boolean"),
+        // A decimal keeps its type where the result is small enough for an integer.
+        ("9223372036854775808 - 1", "9223372036854775807^decimal"),
+        ("ABS(9223372036854775808)", "9223372036854775808^decimal"),
+        ("ROUND(9223372036854775808)", "9223372036854775808^decimal"),
+        ("DATATYPE(9223372036854775808 - 1) = xsd:decimal", "true^boolean"),
+    ];
+    check_with(&cases, &budget);
+    let graph = Graph::load_str(DATA, "turtle").unwrap();
+    for (pattern, sum) in [
+        (":a :p ?v", "9223372036854775807^integer"),
+        (":c :p ?v", "9223372036854775809^decimal"),
+        (":c ?p ?v", "9223372036854775812^decimal"),
+        ("?s :q ?q ; :p ?v FILTER (?q < 3)", "1.8446744073709552E19^double"),
     ] {
-        let body = format!("{PREFIXES}SELECT ({expression} AS ?r) {{}}");
-        assert_eq!(shown(&query_with_budget(&graph, &body, &budget).unwrap()), [expected], "{expression}");
+        // The second query computes the members, the first reads them from the data.
+        for body in [
+            format!("SELECT (SUM(?v) AS ?sum) {{ {pattern} }}"),
+            format!("SELECT (SUM(?v + 0) AS ?sum) {{ {pattern} }}"),
+        ] {
+            let body = format!("{PREFIXES}{body}");
+            assert_eq!(shown(&query_with_budget(&graph, &body, &budget).unwrap()), [sum], "{body}");
+        }
     }
-    let sum = format!("{PREFIXES}SELECT (SUM(?v) AS ?sum) {{ :a :p ?v }}");
-    assert_eq!(shown(&query_with_budget(&graph, &sum, &budget).unwrap()), ["9223372036854775807^integer"]);
-    let sum = format!("{PREFIXES}SELECT (SUM(?v) AS ?sum) {{ ?s :q ?q ; :p ?v FILTER (?q < 3) }}");
-    assert_eq!(shown(&query_with_budget(&graph, &sum, &budget).unwrap()), ["1.8446744073709552E19^double"]);
 }

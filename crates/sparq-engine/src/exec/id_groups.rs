@@ -459,7 +459,7 @@ impl<'a> Terms<'a> {
         Ok(match self.graph.dict().term_parts(id) {
             dict::TermParts::Lit { value, datatype, lang: None } => {
                 meter.read(value.len())?;
-                Num::of_parts(value, datatype)
+                numeric_capacity::stored(value, datatype)
             }
             _ => None,
         })

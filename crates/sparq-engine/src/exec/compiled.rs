@@ -2480,7 +2480,7 @@ fn stored_number(graph: &Graph, row: &[Id], e: &CompiledExpr) -> Option<Option<N
                             }));
                         }
                     }
-                    Num::of_parts(value, datatype)
+                    numeric_capacity::stored(value, datatype)
                 }
                 dict::TermParts::Triple(_) => return None,
                 _ => None,
