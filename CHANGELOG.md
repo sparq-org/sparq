@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **sparq-engine, sparq-cli, sparq-server, sparq-py:** `+`, `-`, `*` and `/` work with dates,
+  times and durations, by the rules of XPath: `?end - ?start` is an `xsd:dayTimeDuration`.
+  In the library this is the opt-in feature `date-arithmetic`. Before, it was a type error.
+
 - **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
   `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
   EL property chain restrictions. It reports violations with source triple indices,

@@ -100,7 +100,9 @@ arrow-schema = { workspace = true, features = ["ffi"], optional = true }
 # `--no-default-features --features jsonld`) produces a rewrite-dark wheel for
 # debugging; `--features dp-planner,algebra-rewrite,antijoin-static-decline` (all
 # in the default set) is a no-op on the default wheel.
-default = ["jsonld", "dp-planner", "algebra-rewrite", "antijoin-static-decline"]
+default = ["jsonld", "dp-planner", "algebra-rewrite", "antijoin-static-decline", "date-arithmetic"]
+# `+`, `-`, `*` and `/` with dates, times and durations in queries.
+date-arithmetic = ["sparq-engine/date-arithmetic"]
 # The feature also gates JSON-LD output: without it `Graph.serialize(format="jsonld…")` and the
 # module's document functions raise a ValueError. The code itself is still linked.
 jsonld = ["sparq-core/jsonld"]
