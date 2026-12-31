@@ -370,7 +370,8 @@ pub enum EqualitySemantics {
     Rec2013,
     /// SPARQL 1.2 Working Draft, 22 December 2026, "sameValue": such literals are not equal if
     /// both are well-formed, and the engine knows both datatypes. So `FILTER(?x != 1)` keeps a
-    /// string. An ill-formed literal or an unknown datatype is still an error.
+    /// string. An ill-formed literal is still an error. So is an unknown datatype, except that
+    /// such a literal is not equal to text with a language.
     Draft20261222,
 }
 
