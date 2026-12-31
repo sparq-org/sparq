@@ -1746,7 +1746,7 @@ curl -si -X POST http://127.0.0.1:3030/authz/decide -H 'Content-Type: applicatio
 
 **6. Hardening — flags / env / library.** Each flag overrides its `SPARQ_*` env var; the
 env overrides the default. `--flag VALUE` and `--flag=VALUE` mean the same, and `--help` lists the
-flags of the build. The server refuses to start (exit code 1, the reason on stderr) on an unknown
+flags of the build and `--version` tells its version. The server refuses to start (exit code 1, the reason on stderr) on an unknown
 flag, a second data file, a value that it can't read, in a flag or in a variable, and on
 `--auth-token-read` without `--auth-token`. It warns about a flag that has no effect without
 another one. An empty variable counts as not set. A switch in the environment is on for `1`, `true`, `yes` or `on` and
