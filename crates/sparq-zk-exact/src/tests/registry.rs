@@ -1050,6 +1050,8 @@ fn restored_requests_are_post_quantum_and_exact() {
 }
 
 /// Holder ms, verifier ms and proof bytes per shape, with SPARQ_PQ_BENCH set.
+/// SPARQ_PQ_AGE_ONLY also isolates assignment time on the three date scans.
+/// The holder measurement still includes its own verification.
 #[test]
 fn registry_bench() {
     use std::time::Instant;
@@ -1099,7 +1101,11 @@ fn registry_bench() {
             "SELECT ?a { ?a :amount ?b FILTER NOT EXISTS { ?a :flag ?f } }",
         ),
     ];
+    let age_only = std::env::var_os("SPARQ_PQ_AGE_ONLY").is_some();
     for (name, schema, docs, query, slots) in cases {
+        if age_only && !matches!(name, "age-ask" | "age-ask-4" | "wide-ask") {
+            continue;
+        }
         let (issuers, wallet) = wallet(schema, &docs);
         let mut r = pq_request(issuers, &query);
         r.max_credentials = slots;
@@ -1141,7 +1147,26 @@ fn registry_bench() {
             prove_ms[2],
             verify_ms[2]
         );
-        classic_bench(name, schema, &docs, &query, slots);
+        if age_only {
+            let plan = r.admit(r.verification_key).unwrap();
+            let selected = wallet.iter().collect::<Vec<_>>();
+            let relation = Relation::select(&r, &plan, &selected, &chosen()).unwrap();
+            // Compare every public and private wire for the same randomized
+            // relation. Keep selection, cloning and comparison out of the timer.
+            let reference = relation.clone().assign_with(t.variables, false).unwrap();
+            let mut samples = [0.0; 31];
+            for sample in &mut samples {
+                let input = relation.clone();
+                let start = Instant::now();
+                let assignment = input.assign(t.variables).unwrap();
+                *sample = start.elapsed().as_secs_f64() * 1e3;
+                assert!(assignment == reference, "assignment mismatch for {name}");
+            }
+            samples.sort_by(f64::total_cmp);
+            println!("PQAGE\t{name}\tassign_ms={:.3}", samples[samples.len() / 2]);
+        } else {
+            classic_bench(name, schema, &docs, &query, slots);
+        }
     }
 }
 
