@@ -138,6 +138,15 @@ mod tests {
     }
 
     #[test]
+    fn lane_constant_is_pinned() {
+        // Computed with the Python package `blake3`. Signed leaves contain it.
+        assert_eq!(
+            crate::field::field_to_hex(&boolean_datatype_const()),
+            "0x0016a41ff769fb752a59bb4935418e967dc090f39a433ecb9b6e32788a55857e"
+        );
+    }
+
+    #[test]
     fn lane_constant_differs_from_the_string_lane_datatype_fold() {
         // The string lane folds the bare `datatype_const(xsd:boolean IRI)`.
         assert_ne!(

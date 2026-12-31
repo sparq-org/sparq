@@ -1,0 +1,15 @@
+{
+  "@context": "https://www.w3.org/ns/activitystreams",
+  "id": "https://social.example/activities/1",
+  "type": "Create",
+  "actor": "https://social.example/users/ada",
+  "to": "https://www.w3.org/ns/activitystreams#Public",
+  "published": "2026-01-02T03:04:05Z",
+  "object": {
+    "id": "https://social.example/notes/1",
+    "type": "Note",
+    "attributedTo": "https://social.example/users/ada",
+    "content": "Hello",
+    "contentMap": { "de": "Hallo" }
+  }
+}
