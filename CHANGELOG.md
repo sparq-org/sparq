@@ -16,9 +16,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   works when the index directory is a mount point. In Rust, `Graph::compact_named_slot`
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
-- **sparq-sim:** with the `lexical` feature, `most_similar` finds similar names through an
-  index of trigrams, which the first query that needs it builds. Before, each such query read
-  every IRI of the graph. (#3501)
 
 ## [0.2.0] - 2026-12-30
 
