@@ -375,6 +375,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also apply their own `sh:expression`, `sh:nodeByExpression` and
   `sh:qualifiedValueShapesDisjoint`. A blank node in `sh:targetNode` that is no node
   expression is reported and no longer a target itself.
+- **sparq-shacl:** `sh:deactivated` of a single constraint, on the node of an `sh:sparql`
+  constraint or in an annotation such as `sh:minCount 1 {| sh:deactivated [ … ] |}`, can be a
+  node expression, as SHACL 1.2 defines. It is computed for each focus node. Before, the
+  expression was ignored without a word and the constraint always applied. A value that is
+  neither one boolean literal nor a node expression is reported as ill-formed.
 - **sparq-reason:** `MaterializedN3Graph` agreed with a fresh run only for some insert
   orders when a premise joined on the subject of a `log:uri` over a literal that is not a
   plain `xsd:string`, or read a variable written inside a triple term in a builtin

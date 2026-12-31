@@ -1521,13 +1521,11 @@ impl<'a> Validator<'a> {
                 self.data.id_of(focus)
             }
         };
-        if let Some(idx) = shape.deactivated_expr {
-            let deactivated = self.computed(idx, focus);
-            if matches!(deactivated.as_slice(), [Term::Literal(l)]
-                if l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean" && matches!(l.value(), "true" | "1"))
-            {
-                return None;
-            }
+        if shape
+            .deactivated_expr
+            .is_some_and(|idx| self.is_true_for(idx, focus))
+        {
+            return None;
         }
         if self.has_shape_conditions(sid)
             && !self.meets_conditions(&shape.conditions, focus, Some(fid))
@@ -1568,6 +1566,19 @@ impl<'a> Validator<'a> {
         self.shapes.computed[idx].eval(&self.data, self.shapes, focus, self.severity)
     }
 
+    /// Whether the expression at `idx` has `true` as its only output node.
+    fn is_true_for(&self, idx: usize, focus: &Term) -> bool {
+        matches!(self.computed(idx, focus).as_slice(), [Term::Literal(l)]
+            if l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean"
+                && matches!(l.value(), "true" | "1"))
+    }
+
+    /// Whether the annotation of a constraint deactivates it for `focus`.
+    fn is_deactivated(&self, meta: &ComponentMeta, focus: &Term) -> bool {
+        let mut by = self.shapes.deactivations(&meta.deactivated_by);
+        meta.deactivated || by.any(|idx| self.is_true_for(idx, focus))
+    }
+
     /// Evaluates the component at index `i` of shape `sid`.
     fn eval_occurrence(
         &mut self,
@@ -1596,7 +1607,7 @@ impl<'a> Validator<'a> {
         // is treated as un-annotated rather than silently skipped (a `zip` would
         // truncate the longer vector and lose the trailing component). (sq-pb0wm)
         let meta = shape.component_meta.get(i);
-        if meta.is_some_and(ComponentMeta::is_deactivated) {
+        if meta.is_some_and(|meta| self.is_deactivated(meta, focus)) {
             return; // this constraint occurrence is deactivated (sq-pb0wm)
         }
         // Set the active per-statement override so `result()` (used by every
@@ -2560,7 +2571,7 @@ impl<'a> Validator<'a> {
                             .get(comp_idx)
                             .cloned()
                             .unwrap_or_default();
-                        if !meta.is_deactivated() {
+                        if !self.is_deactivated(&meta, focus) {
                             let component_meta = self.active_meta.replace(meta);
                             out.push(self.result(
                                 sid,
@@ -2580,7 +2591,7 @@ impl<'a> Validator<'a> {
                             .get(comp_idx)
                             .cloned()
                             .unwrap_or_default();
-                        if !meta.is_deactivated() {
+                        if !self.is_deactivated(&meta, focus) {
                             let component_meta = self.active_meta.replace(meta);
                             out.push(self.result(
                                 sid,
@@ -2991,7 +3002,7 @@ impl<'a> Validator<'a> {
         if FORCE_NO_BATCH.with(Cell::get) {
             return None;
         }
-        if foci < 2 || constraint.deactivated {
+        if foci < 2 || constraint.deactivated || constraint.deactivated_by.is_some() {
             return None;
         }
         constraint.prepared.as_ref().filter(|p| p.is_batchable())
@@ -3160,7 +3171,8 @@ impl<'a> Validator<'a> {
         }
         // Per-focus fallback: a non-batchable constraint, a focus outside the primed
         // set (a nested / `sh:shape` data-graph validation), or a single-focus shape.
-        if constraint.deactivated {
+        let mut by = shapes.deactivations(&constraint.deactivated_by);
+        if constraint.deactivated || by.any(|idx| self.is_true_for(idx, focus)) {
             return;
         }
         let Some(prepared) = &constraint.prepared else {

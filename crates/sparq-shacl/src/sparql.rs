@@ -3044,6 +3044,7 @@ mod tests {
             message: None,
             severity: None,
             deactivated: false,
+            deactivated_by: None,
             prepared: None,
         };
         // (sq-0mjfd) build now returns Result<Option<_>, _>: a non-SELECT
@@ -3058,6 +3059,7 @@ mod tests {
             message: None,
             severity: None,
             deactivated: false,
+            deactivated_by: None,
             prepared: None,
         };
         assert!(matches!(PreparedSparql::build(&bad), Ok(None)));
@@ -3070,6 +3072,7 @@ mod tests {
             message: None,
             severity: None,
             deactivated: false,
+            deactivated_by: None,
             prepared: None,
         };
         assert!(matches!(PreparedSparql::build(&ok), Ok(Some(_))));
@@ -3342,6 +3345,7 @@ mod tests {
             message: None,
             severity: None,
             deactivated: false,
+            deactivated_by: None,
             prepared: None,
         };
         assert!(matches!(
@@ -3374,6 +3378,7 @@ mod tests {
             message: Some("offender {?value} via {?path}".to_string()),
             severity: None,
             deactivated: false,
+            deactivated_by: None,
             prepared: None,
         };
         let prepared = PreparedSparql::build(&constraint).unwrap().unwrap();
@@ -3433,6 +3438,7 @@ mod tests {
             message: None, // no constraint message -> fall through to ?message
             severity: None,
             deactivated: false,
+            deactivated_by: None,
             prepared: None,
         };
         let prepared = PreparedSparql::build(&constraint).unwrap().unwrap();
@@ -3473,6 +3479,7 @@ mod tests {
             message: None,
             severity: None,
             deactivated: false,
+            deactivated_by: None,
             prepared: None,
         };
         let prepared = PreparedSparql::build(&constraint).unwrap().unwrap();
@@ -3920,6 +3927,7 @@ mod tests {
             message: None,
             severity: None,
             deactivated: false,
+            deactivated_by: None,
             prepared: None,
         };
         PreparedSparql::build(&constraint)
@@ -4297,6 +4305,7 @@ mod tests {
             message: None,
             severity: None,
             deactivated: false,
+            deactivated_by: None,
             prepared: None,
         };
         let prepared = PreparedSparql::build(&constraint).unwrap().unwrap();
@@ -4366,6 +4375,7 @@ mod version_tests {
                 message: None,
                 severity: None,
                 deactivated: false,
+                deactivated_by: None,
                 prepared: None,
             };
             let prepared = PreparedSparql::build(&constraint).unwrap().unwrap();

@@ -75,6 +75,8 @@ const EXPRESSION_PREDICATES: &[&str] = &[
     #[cfg(feature = "shacl-af")]
     "nodeByExpression",
 ];
+#[cfg(not(feature = "shacl-af"))]
+const NEEDS_FEATURE: &str = "is not SPARQL-based and needs the feature shacl-af";
 const RDFS_CLASS: &str = "http://www.w3.org/2000/01/rdf-schema#Class";
 const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 const XSD_ANY_URI: &str = "http://www.w3.org/2001/XMLSchema#anyURI";
@@ -299,6 +301,9 @@ pub(crate) struct ComponentMeta {
     /// `{| sh:deactivated true |}` on this constraint statement: suppress this
     /// occurrence only (the rest of the shape still validates).
     pub deactivated: bool,
+    /// The node expressions of `{| sh:deactivated [ … ] |}`, any of which can suppress this
+    /// occurrence for a focus node. See [`ShapesModel::deactivations`].
+    pub deactivated_by: Vec<Term>,
     /// `{| sh:message "…" |}` on this statement: the result message(s) for this
     /// occurrence's violations, overriding the shape's `sh:message`. Empty ⇒ no
     /// per-statement message override (inherit the shape's). Shared, because many
@@ -386,7 +391,9 @@ impl ComponentMeta {
         let mut messages = Vec::new();
         let mut meta = Self::default();
         for r in &reifiers {
-            meta.deactivated |= is_true(g.object(r, &sh("deactivated")).as_ref());
+            let (deactivated, expression) = deactivation(g, r);
+            meta.deactivated |= deactivated;
+            meta.deactivated_by.extend(expression);
             messages.extend(g.objects(r, &sh("message")));
             if let Some(Term::NamedNode(n)) = g.object(r, &sh("severity")) {
                 meta.severity = Some(n.into_string());
@@ -400,6 +407,7 @@ impl ComponentMeta {
     /// so many bytes of messages may be copied.
     fn add(&mut self, other: &Self, fits: impl FnOnce(usize) -> bool) {
         self.deactivated |= other.deactivated;
+        self.deactivated_by.extend_from_slice(&other.deactivated_by);
         if other.severity.is_some() {
             self.severity.clone_from(&other.severity);
         }
@@ -417,13 +425,10 @@ impl ComponentMeta {
     /// Whether this carries any per-statement override (cheap "is the default"
     /// probe so eval can skip the override path for the common un-annotated case).
     pub fn is_empty(&self) -> bool {
-        !self.deactivated && self.messages.is_empty() && self.severity.is_none()
-    }
-
-    /// Whether this constraint occurrence is per-statement deactivated
-    /// (`{| sh:deactivated true |}`) — eval skips just this occurrence.
-    pub fn is_deactivated(&self) -> bool {
-        self.deactivated
+        !self.deactivated
+            && self.deactivated_by.is_empty()
+            && self.messages.is_empty()
+            && self.severity.is_none()
     }
 }
 
@@ -547,6 +552,8 @@ pub(crate) struct SparqlConstraint {
     pub severity: Option<String>,
     /// `sh:deactivated true` on the constraint node.
     pub deactivated: bool,
+    /// The node expression of `sh:deactivated` on the constraint node.
+    pub deactivated_by: Option<Term>,
     /// The parsed query; `None` if `select` did not parse as a SELECT — the
     /// constraint is then skipped.
     pub prepared: Option<crate::sparql::PreparedSparql>,
@@ -721,6 +728,9 @@ pub struct ShapesModel {
     /// or whether a shape is deactivated. Off the public surface (the type is
     /// crate-private), like `sparql` / `path_validators`.
     pub(crate) computed: Vec<Computed>,
+    /// The index in `computed` of each expression that can deactivate a single constraint. One
+    /// that cannot be evaluated is on record as ill-formed instead.
+    deactivations: FxHashMap<Term, usize>,
     /// SPARQL-based constraint COMPONENTS (`sh:ConstraintComponent`,
     /// SHACL §6) declared in the shapes graph, referenced by
     /// [`Component::CustomSparql`]. The registry is keyed (for activation) on the
@@ -858,6 +868,7 @@ impl ShapesModel {
             targeted: Vec::new(),
             sparql: Vec::new(),
             computed: Vec::new(),
+            deactivations: Default::default(),
             completed: 0,
             components: Vec::new(),
             parameter_index: FxHashMap::default(),
@@ -1335,33 +1346,68 @@ impl ShapesModel {
         let g = GraphView::new(shapes_graph);
         let first = self.completed;
         #[cfg(feature = "shacl-af")]
-        let mut expressions = Vec::new();
+        let (mut expressions, mut switches) = (Vec::new(), Vec::new());
+        // The expressions that can deactivate a constraint. Constraints can share one.
+        let mut seen: FxHashSet<Term> = FxHashSet::default();
         // An expression can hold new shapes, with expressions of their own.
         while self.completed < self.shapes.len() {
             let sid = self.completed;
             self.completed += 1;
+            #[cfg_attr(not(feature = "shacl-af"), allow(unused_mut))]
+            let mut deactivations = self.deactivations_of(sid);
             for predicate in EXPRESSION_PREDICATES {
                 for expr in self.expressions_of(&g, sid, predicate) {
                     #[cfg(not(feature = "shacl-af"))]
                     {
                         let _ = expr;
-                        let why = "is not SPARQL-based and needs the feature shacl-af";
-                        self.record_expression(sid, predicate, why);
+                        self.record_expression(sid, predicate, NEEDS_FEATURE);
                     }
                     #[cfg(feature = "shacl-af")]
                     {
                         self.register_expression_shapes(shapes_graph, &expr);
-                        expressions.push((sid, *predicate, expr));
+                        let node = &self.shapes[sid].node;
+                        let meta = ComponentMeta::of_statement(&g, node, &sh(predicate), &expr);
+                        deactivations.extend_from_slice(&meta.deactivated_by);
+                        expressions.push((sid, *predicate, expr, meta));
                     }
+                }
+            }
+            for expr in deactivations {
+                if self.deactivations.contains_key(&expr) || !seen.insert(expr.clone()) {
+                    continue;
+                }
+                if is_query_expression(&g, &expr) {
+                    if let Some(idx) = self.intern_select_expr(&g, &expr) {
+                        self.deactivations.insert(expr, idx);
+                    }
+                    continue;
+                }
+                #[cfg(not(feature = "shacl-af"))]
+                self.record_deactivation(&expr, NEEDS_FEATURE);
+                #[cfg(feature = "shacl-af")]
+                {
+                    self.register_expression_shapes(shapes_graph, &expr);
+                    switches.push(expr);
                 }
             }
         }
         self.link_siblings(first);
         #[cfg(feature = "shacl-af")]
-        for (sid, predicate, expr) in expressions {
-            match crate::node_expr::parse_node_expr(&g, self, &expr) {
-                Some(parsed) => self.attach_expression(&g, sid, predicate, &expr, parsed),
-                None => self.record_expression(sid, predicate, "is unsupported or ill-formed"),
+        {
+            for (sid, predicate, expr, meta) in expressions {
+                match crate::node_expr::parse_node_expr(&g, self, &expr) {
+                    Some(parsed) => self.attach_expression(sid, predicate, &expr, meta, parsed),
+                    None => self.record_expression(sid, predicate, "is unsupported or ill-formed"),
+                }
+            }
+            for expr in switches {
+                match crate::node_expr::parse_node_expr(&g, self, &expr) {
+                    Some(parsed) => {
+                        self.deactivations.insert(expr, self.computed.len());
+                        self.computed.push(Computed::Expression(parsed));
+                    }
+                    None => self.record_deactivation(&expr, "is unsupported or ill-formed"),
+                }
             }
         }
         for (node, predicate, message) in crate::expansion::take_notes() {
@@ -1373,6 +1419,37 @@ impl ShapesModel {
         let node = self.shapes[sid].node.clone();
         let message = format!("the sh:{predicate} node expression {why}");
         self.record_ill_formed(&node, predicate, message);
+    }
+
+    fn record_deactivation(&mut self, expr: &Term, why: &str) {
+        let message = format!("the node expression that can deactivate a constraint {why}");
+        self.record_ill_formed(expr, "deactivated", message);
+    }
+
+    /// The node expressions that can deactivate single constraints of the shape `sid`.
+    fn deactivations_of(&self, sid: usize) -> Vec<Term> {
+        let shape = &self.shapes[sid];
+        let metas = [
+            &shape.component_meta,
+            &shape.qualified_min_meta,
+            &shape.qualified_max_meta,
+        ];
+        let annotations = metas.into_iter().flatten().flat_map(|m| &m.deactivated_by);
+        let queries = shape.components.iter().filter_map(|c| match c {
+            Component::Sparql(idx) => self.sparql[*idx].deactivated_by.as_ref(),
+            _ => None,
+        });
+        annotations.chain(queries).cloned().collect()
+    }
+
+    /// The indexes in `computed` of those of the expressions `by` that can be evaluated. `by`
+    /// are the `deactivated_by` of a constraint.
+    pub(crate) fn deactivations<'a>(
+        &'a self,
+        by: impl IntoIterator<Item = &'a Term> + 'a,
+    ) -> impl Iterator<Item = usize> + 'a {
+        by.into_iter()
+            .filter_map(|expr| self.deactivations.get(expr).copied())
     }
 
     /// The values of `predicate` that are parsed as node expressions once all shapes are read.
@@ -1392,10 +1469,10 @@ impl ShapesModel {
     #[cfg(feature = "shacl-af")]
     fn attach_expression(
         &mut self,
-        g: &GraphView,
         sid: usize,
         predicate: &str,
         expr: &Term,
+        meta: ComponentMeta,
         parsed: crate::node_expr::NodeExpr,
     ) {
         if matches!(predicate, "expression" | "nodeByExpression") {
@@ -1408,7 +1485,6 @@ impl ShapesModel {
             let shape = &mut self.shapes[sid];
             shape.components.push(component);
             // The vectors stay parallel to `components`.
-            let meta = ComponentMeta::of_statement(g, &shape.node, &sh(predicate), expr);
             shape.component_meta.push(meta);
             shape.qualified_min_meta.push(ComponentMeta::default());
             shape.qualified_max_meta.push(ComponentMeta::default());
@@ -2525,10 +2601,7 @@ impl ShapesModel {
             Some(Term::Literal(l)) => Some(l.value().to_string()),
             _ => None,
         };
-        let deactivated = matches!(
-            g.object(node, &sh("deactivated")),
-            Some(Term::Literal(l)) if l.value() == "true"
-        );
+        let (deactivated, deactivated_by) = deactivation(g, node);
         // (sq-rnkdh) A constraint-level `sh:severity` IRI overrides the
         // shape's default severity for this constraint's results (SHACL 1.2).
         // (sq-c1v3e) A non-IRI value is ill-formed, as at shape level;
@@ -2553,6 +2626,7 @@ impl ShapesModel {
             message,
             severity,
             deactivated,
+            deactivated_by,
             prepared: None,
         };
         // (sq-0mjfd) A pre-binding violation is recorded as a FAILURE
@@ -2793,6 +2867,25 @@ impl<'v> std::ops::Deref for NodeView<'v> {
 fn is_integer_lexical(s: &str) -> bool {
     let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// What the `sh:deactivated` of `node`, a constraint or a reifier of its statement, says:
+/// whether it is `true`, or else the node expression that decides for each focus node.
+fn deactivation(g: &GraphView, node: &Term) -> (bool, Option<Term>) {
+    let values = g.objects(node, &sh("deactivated"));
+    let is_expression = |v: &Term| matches!(v, Term::BlankNode(_)) || is_query_expression(g, v);
+    let well_formed = match values.as_slice() {
+        [] => true,
+        [Term::Literal(l)] => is_boolean_lexical(l.value()),
+        [value] => is_expression(value),
+        _ => false,
+    };
+    if !well_formed {
+        let message = "the value of sh:deactivated must be one boolean literal or node expression";
+        crate::expansion::note(node, "deactivated", message);
+    }
+    let first = values.into_iter().next();
+    (is_true(first.as_ref()), first.filter(is_expression))
 }
 
 /// Whether a flag such as `sh:uniqueLang` is set.

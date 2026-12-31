@@ -526,7 +526,10 @@ An RDF-1.2 reified annotation on a single constraint statement —
 `{| sh:severity … |}`) — overrides JUST that constraint occurrence, distinct from the
 shape-level `sh:deactivated`/`sh:message`/`sh:severity` (which apply to the whole shape).
 `{| sh:deactivated true |}` suppresses ONLY that constraint (the shape's other constraints
-still validate); `{| sh:message "…"@en |}` sets `sh:resultMessage` for ONLY that
+still validate). Its value can also be a node expression, such as
+`{| sh:deactivated [ sh:sparqlExpr "…" ] |}`, computed for each focus node: only `true` as the
+single output node suppresses the constraint. The same holds for `sh:deactivated` on the node of
+an `sh:sparql` constraint. `{| sh:message "…"@en |}` sets `sh:resultMessage` for ONLY that
 constraint's results; `{| sh:severity sh:Warning |}` sets `sh:resultSeverity` for ONLY that
 constraint's violations. The `{| … |}` is parsed by oxttl's rdf-12 Turtle support and stored
 as `_:r rdf:reifies <<( ex:S sh:datatype xsd:integer )>> . _:r sh:deactivated|message|severity V`;
