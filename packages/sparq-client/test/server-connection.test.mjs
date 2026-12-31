@@ -104,7 +104,7 @@ const answering = (body, type) => async () =>
   new Response(body, { headers: { "Content-Type": type } });
 
 test("an answer that is not SPARQL JSON is reported as such", async () => {
-  for (const body of ["<!doctype html><title>Welcome</title>", "null", "[]", '{"head":{"vars":[]}}']) {
+  for (const body of ["<!doctype html><title>Welcome</title>", "null", "[]", '{"head":{"vars":[]}}', '{"results":{"bindings":[{}]}}']) {
     await assert.rejects(runEndpointQuery(LOCAL, "SELECT * {}", answering(body, "text/html")), (e) => {
       assert.ok(e instanceof EndpointError, String(e));
       assert.equal(e.status, 200);
@@ -168,25 +168,27 @@ function liveStream(chunks) {
   return state;
 }
 
-test("no event arrives after the handler closed the subscription", async () => {
-  const live = liveStream([frame(0) + frame(1), frame(2)]);
-  const seen = [];
-  await new Promise((closed) => {
-    const handle = openSubscription(
-      LOCAL,
-      "SELECT * {}",
-      {
-        onEvent(event) {
-          seen.push(event.notification.sequence);
-          handle.close();
+test("no event arrives after the handler closed the subscription, at once or a moment later", async () => {
+  for (const soon of [(close) => close(), queueMicrotask]) {
+    const live = liveStream(soon === queueMicrotask ? [frame(0), frame(1)] : [frame(0) + frame(1), frame(2)]);
+    const seen = [];
+    await new Promise((closed) => {
+      const handle = openSubscription(
+        LOCAL,
+        "SELECT * {}",
+        {
+          onEvent(event) {
+            seen.push(event.notification.sequence);
+            soon(() => handle.close());
+          },
+          onClose: closed,
         },
-        onClose: closed,
-      },
-      { fetchImpl: live.fetch },
-    );
-  });
-  assert.deepEqual(seen, [0]);
-  assert.equal(live.cancelled, true);
+        { fetchImpl: live.fetch },
+      );
+    });
+    assert.deepEqual(seen, [0]);
+    assert.equal(live.cancelled, true);
+  }
 });
 
 test("a handler that throws ends the subscription at the server too", async () => {

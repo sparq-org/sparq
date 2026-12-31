@@ -485,7 +485,7 @@ export async function runEndpointQuery(
   if (typeof parsed?.boolean === "boolean") {
     return { kind: "boolean", value: parsed.boolean, status: resp.status };
   }
-  if (!Array.isArray(parsed?.results?.bindings)) {
+  if (!Array.isArray(parsed?.head?.vars) || !Array.isArray(parsed.results?.bindings)) {
     const type = resp.headers.get("content-type");
     throw new EndpointError(
       `The endpoint answered (${resp.status}${type ? `, ${type}` : ""}), but not with SPARQL results in JSON. Check that the URL is that of a SPARQL endpoint.`,

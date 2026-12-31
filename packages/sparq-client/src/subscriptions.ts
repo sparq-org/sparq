@@ -395,7 +395,7 @@ export function openSubscription(
     try {
       while (!signal.aborted) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done || signal.aborted) break;
         const text = decoder.decode(value, { stream: true });
         unread.push(text);
         const recent = tail + text;
