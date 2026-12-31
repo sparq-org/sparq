@@ -1,0 +1,14 @@
+{
+ "pr": 8201,
+ "sha": "784dd61114257e80327fa9e5abff7141456e9d88",
+ "title": "fix(server): report an update that commits while an event stream opens",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG4qjSbLPtj38wduQjo8Kw4q",
+ "joined": "2026-12-31T01:43:18.562152+00:00",
+ "hold_from": "2026-12-31T01:43:18.562152+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
