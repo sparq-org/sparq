@@ -100,6 +100,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::ureq_egress::{Client, GuardedHttp};
+use crate::Relation;
 use sparq_engine::brtpf::Position;
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -123,6 +124,9 @@ pub enum FedError {
     /// `execute` points the caller at its typed `solutions` method; `Local` execute is wired
     /// in the planner/operators phases).
     Unsupported(String),
+    /// Two answers of one source would have to be compared by their blank nodes, whose names
+    /// mean nothing outside one answer.
+    BlankNode,
 }
 
 impl std::fmt::Display for FedError {
@@ -132,6 +136,9 @@ impl std::fmt::Display for FedError {
             FedError::EgressRefused(m) => write!(f, "federated source: egress refused: {m}"),
             FedError::Transport(m) => write!(f, "federated source: transport error: {m}"),
             FedError::Unsupported(m) => write!(f, "federated source: unsupported: {m}"),
+            FedError::BlankNode => f.write_str(
+                "federated source: two answers would have to be joined on a blank node",
+            ),
         }
     }
 }
@@ -235,6 +242,9 @@ pub struct Capability {
     pub property_paths: bool,
     /// Can `ORDER BY` / `LIMIT` be pushed?
     pub order_limit: bool,
+    /// Can its data have triple terms, and does it understand a query with one? `true` also if
+    /// that is unknown.
+    pub triple_terms: bool,
     /// Advertised result media types (from SD `sd:resultFormat` once discovery lands).
     /// Phase 2 seeds the SRJ default that the transport already negotiates.
     pub result_formats: Vec<String>,
@@ -251,6 +261,7 @@ impl Capability {
             aggregates: true,
             property_paths: true,
             order_limit: true,
+            triple_terms: true,
             result_formats: vec!["application/sparql-results+json".to_string()],
         }
     }
@@ -273,6 +284,7 @@ impl Capability {
             aggregates: false,
             property_paths: false,
             order_limit: false,
+            triple_terms: true,
             result_formats: vec!["application/trig".to_string()],
         }
     }
@@ -617,7 +629,16 @@ pub trait FederatedSource {
     /// forwards `sub.sparql` to the transport, and returns the raw SRJ body. The SRJ→
     /// solution parse and the streaming boundary are Phase 5. sq-rsxf.
     fn execute(&self, sub: &SubQuery) -> Result<String, FedError>;
+
+    /// Call `read`, which sends one request to this source and reads the answer. A wrapper
+    /// around a source can decide here what a failure means.
+    fn request(&self, read: Read) -> Result<Relation, FedError> {
+        read()
+    }
 }
+
+/// Sends one request and reads the solutions.
+pub type Read = Box<dyn FnOnce() -> Result<Relation, FedError> + Send>;
 
 // ─── SourceType — the enum of adapters ──────────────────────────────────────────────
 
