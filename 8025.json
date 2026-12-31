@@ -9,9 +9,9 @@
  "reruns": 3,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed .github/workflows/docs-quality.yml ci/path-ownership.toml crates/sparq-kb/ since the green run, so ci-fast and docs-quality were started again.",
+ "note": "NOT MERGED #8025: main changed .github/workflows/docs-quality.yml since the green run. Test with current main and pass BUILT_WITH=<that main sha>, or update and review the head. The three retries are used up. Update and review the head.",
  "side_check_ok": "",
- "state": "waiting",
+ "state": "stuck",
  "requested": [
   52859286686,
   3
