@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -95,8 +96,12 @@ class Fake:
     def pull(self, n):
         return self.prs[n]["pull"]
 
-    def files(self, n, count):
-        return self.prs[n]["files"]
+    def touched(self, s):
+        return next(p["files"] for p in self.prs.values() if p["pull"]["head"]["sha"] == s)
+
+    def clash(self, ours, theirs, shared):
+        assert shared
+        return self.merge(ours, theirs) is None
 
     def docs_runs(self, head):
         self.docs_reads.append(head)
@@ -216,7 +221,9 @@ class Order(unittest.TestCase):
 
         self.gh.fetch, self.gh.merge = fetch, simulate
         self.drain(4)
-        self.assertEqual(seen, [("tip-0/main", sha(1)), ("tip-1/main", sha(2)), ("tip-2/main", sha(3))])
+        # Some were read ahead with an older main too, but the last look counts.
+        self.assertEqual({head: base for base, head in seen},
+                         {sha(1): "tip-0/main", sha(2): "tip-1/main", sha(3): "tip-2/main"})
         self.assertEqual(self.gh.landed, [1, 2, 3])
 
     def test_ready_entry_passes_first_check_then_older_entry_retests_and_merges(self):
@@ -501,15 +508,15 @@ class Order(unittest.TestCase):
         for n in (1, 2, 3):
             self.gh.pr(n, ["a.md"])
             self.add(n)
-        load = q.load
+        read = self.state.read
 
-        def vanish(name):
-            if name == q.entry_path(1):
-                self.state.data.pop(name, None)
-            return load(name)
+        def vanish():
+            files = read()
+            self.state.data.pop("1.json", None)
+            return files
 
         self.gh.fetch = lambda prs: self.state.data.pop("2.json", None)
-        with patch.object(q, "load", vanish):
+        with patch.object(self.state, "read", vanish), patch.object(q, "AGE", 0):
             self.drain(1)
         self.assertEqual((self.gh.landed, self.left()), ([3], []))
 
@@ -518,16 +525,74 @@ class Order(unittest.TestCase):
         self.gh.pr(2, ["crates/b/y.rs"])
         self.add(1)
         self.add(2)
-        real = self.gh.files
+        real = self.gh.touched
 
-        def files(n, count):
-            if n == 1:
+        def touched(s):
+            if s == sha(1):
                 raise RuntimeError("offline")
-            return real(n, count)
+            return real(s)
 
-        self.gh.files = files
+        self.gh.touched = touched
         self.assertIn("offline", self.drain(3))
         self.assertEqual((self.gh.landed, self.left()), ([2], [1]))
+
+    def test_a_drain_stops_by_itself_and_says_so(self):
+        for n in (1, 2):
+            self.gh.pr(n, [f"crates/{n}/x.rs"])
+            self.add(n, n)
+        with patch.object(q, "LIMIT", -1):
+            self.assertIn("Run the same command again", self.drain(3))
+        self.assertEqual((self.gh.landed, self.left()), ([], [1, 2]))
+        self.assertNotIn(shared.LEASE, self.state.data)
+        self.assertNotIn("Run the same command again", self.drain(4))
+        self.assertEqual(self.gh.landed, [1, 2])
+
+    def test_notes_share_a_commit_but_a_merge_and_a_rerun_are_written_at_once(self):
+        for n, check in ((1, "running"), (2, "running"), (3, "success"), (4, "success"), (5, "running")):
+            self.gh.pr(n, [f"crates/{n}/x.rs"], check)
+            self.add(n, n)
+        self.gh.stale.add(4)
+        commits, change = [], self.state.change
+
+        def count(edit):
+            before = self.state.read()
+            change(edit)
+            commits.append(sorted(n for n in before.keys() | self.state.read().keys()
+                                  if before.get(n) != self.state.read().get(n) and n != shared.LEASE))
+
+        with patch.object(self.state, "change", count):
+            self.drain(6)
+        self.assertEqual([c for c in commits if c], [["1.json", "2.json", "3.json"], ["4.json"], ["5.json"]])
+
+    def test_a_hold_during_the_drain_stops_everything_but_the_fix(self):
+        for n in (1, 2, 3):
+            self.gh.pr(n, [f"crates/{n}/x.rs"])
+            self.add(n, n)
+        with patch.dict(os.environ, {"FIXES_MAIN": "1"}):
+            self.add(3, 3)
+        land = self.gh.land
+
+        def hold(entry):
+            self.state.data[q.MAIN_HOLD] = "fix #3\n"
+            return land(entry)
+
+        self.gh.land = hold
+        with patch.object(q, "AGE", 0):
+            self.drain(4)
+        self.assertEqual((self.gh.landed, self.left()), ([1, 3], [2]))
+        self.assertEqual(q.load(q.entry_path(2))["note"], "")
+
+    def test_only_a_file_that_both_change_is_compared(self):
+        self.gh.pr(1, ["docs/a.md"], "running")
+        self.gh.pr(2, ["docs/b.md"])
+        self.gh.pr(3, ["docs/a.md", "docs/c.md"])
+        for n in (1, 2, 3):
+            self.add(n, n)
+        with patch.object(self.gh, "clash", return_value=True) as clash:
+            self.assertIn("#3 (thread cmsg_3) waiting: waits for #1, which is before it: they conflict",
+                          self.drain(4))
+        self.assertEqual([call.args[1:] for call in clash.call_args_list], [(sha(1), {"docs/a.md"})])
+        self.assertEqual(self.gh.landed, [2])
 
     def test_each_stuck_thread_and_its_next_action_are_shown_even_when_another_merges(self):
         for n in (1, 2, 3):
@@ -667,6 +732,64 @@ class Git(unittest.TestCase):
             self.assertEqual(g("show", "-s", "--format=%P", after), g("rev-parse", "main"))
 
 
+    def test_the_short_comparison_agrees_with_the_whole_merge(self):
+        with tempfile.TemporaryDirectory() as d:
+            gh, lines = q.GitHub(), [f"line {n}" for n in range(40)]
+            gh.dir = d
+
+            def g(*a):
+                r = gh.git("-c", "user.name=a", "-c", "user.email=a@a", *a)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout.strip()
+
+            def branch(name, change):
+                g("checkout", "-qfB", name, "main")
+                change(Path(d))
+                g("add", "-A")
+                g("commit", "-qm", name)
+                return g("rev-parse", name)
+
+            def text(at, new, name="log.md"):
+                return lambda root: (root / name).write_text(
+                    "\n".join([*lines[:at], new, *lines[at:]]) + "\n")
+
+            g("init", "-qb", "main")
+            for name in ("log.md", "old.md"):
+                Path(d, name).write_text("\n".join(lines) + "\n")
+            Path(d, "data.bin").write_bytes(bytes(range(256)))
+            g("add", ".")
+            g("commit", "-qm", "0")
+            gh.main = g("rev-parse", "main")
+            heads = {name: branch(name.replace(" ", "-"), change) for name, change in {
+                "top": text(0, "one"), "also the top": text(0, "two"), "end": text(40, "three"),
+                "the same as top": text(0, "one"),
+                "removed": lambda root: (root / "log.md").unlink(),
+                "added": text(0, "x", "new.md"), "added too": text(3, "y", "new.md"),
+                "moved": lambda root: (root / "old.md").rename(root / "moved.md"),
+                "edited": text(5, "z", "old.md"),
+                "binary": lambda root: (root / "data.bin").write_bytes(b"\0a"),
+                "binary too": lambda root: (root / "data.bin").write_bytes(b"\0b"),
+            }.items()}
+            verdicts = {}
+            for one, a in heads.items():
+                after = gh.merge(gh.main, a)
+                for two, b in heads.items():
+                    both = set(gh.touched(a)) & set(gh.touched(b))
+                    if one != two and both:
+                        verdicts[one, two] = gh.clash(after, b, both)
+                        self.assertEqual(verdicts[one, two], gh.merge(after, b) is None, (one, two))
+            self.assertEqual(gh.touched(heads["moved"]), ["moved.md", "old.md"])
+            conflicts = {frozenset(pair) for pair, found in verdicts.items() if found}
+            self.assertEqual(conflicts, {frozenset(pair) for pair in (
+                ("top", "also the top"), ("the same as top", "also the top"), ("removed", "top"),
+                ("removed", "also the top"), ("removed", "end"), ("removed", "the same as top"),
+                ("added", "added too"), ("binary", "binary too"))})
+            # The usual case needs no whole merge.
+            after = gh.merge(gh.main, heads["top"])
+            with patch.object(gh, "merge", side_effect=AssertionError("a whole merge")):
+                self.assertFalse(gh.clash(after, heads["end"], {"log.md"}))
+
+
 class Shared(unittest.TestCase):
     """Two projects, each with a clone of one remote."""
 
@@ -771,7 +894,7 @@ class Shared(unittest.TestCase):
 
 # A different process per REST call, as in production. All writes stop in the log.
 FAKE_GH = r"""#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 
 assert sys.argv[1] == "api" and sys.argv[2].startswith("repos/sparq-org/sparq/"), sys.argv
@@ -785,6 +908,9 @@ routes = json.loads(Path(os.environ["ROUTES"]).read_text())
 result = routes.get(path, routes.get(key, "ERROR"))
 if isinstance(result, dict) and "then" in result:
     result = result["then"][min(previous, len(result["then"]) - 1)]
+if result == "STOP":  # The session stops the script that waits for this answer.
+    os.kill(os.getppid(), 15)
+    time.sleep(20)
 if result == "ERROR":
     sys.exit(f"cannot read {path}")
 if result is not None:
@@ -935,6 +1061,12 @@ class Guard(unittest.TestCase):
         git("checkout", "-qb", "dependabot/docker/debian-14", cls.tip)
         (cls.repo / "Dockerfile").write_text("FROM debian:14\n")
         cls.debian = commit(20, "Bump debian")
+        # Another pull request in the same crate, from different versions of the workflow.
+        cls.sixth = []
+        for start in (cls.old, cls.empty_version, cls.version, cls.tip):
+            git("checkout", "-qB", "older", start)
+            (cls.repo / "crates/a/kept.rs").write_text("also reviewed\n")
+            cls.sixth.append(commit(20, "older pull request"))
         git("update-ref", "refs/pull/7/head", cls.head)
         origin = "https://github.com/sparq-org/sparq"
         git("remote", "add", "origin", origin)
@@ -1091,6 +1223,15 @@ class Guard(unittest.TestCase):
         self.assertNotIn("7.json", self.remote.read())
         other.confirm(self.remote.read())
 
+    def test_a_drain_that_is_stopped_returns_the_lease(self):
+        self.data[MAIN] = "ERROR"
+        self.invoke(1, "merge-clean.sh")
+        self.data["pulls"] = "STOP"
+        started = time.monotonic()
+        self.assertIn("Stopped.", self.invoke(1, "merge_queue.py", ["drain"]))
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(sorted(self.remote.read()), ["7.json", "README.md"])
+
     def test_a_missing_pull_ref_does_not_stop_the_next_pr(self):
         self.data["pulls/8"] = {**self.pull, "number": 8}
         other = shared.Lease(self.remote)
@@ -1202,13 +1343,12 @@ class Guard(unittest.TestCase):
         self.assertEqual(self.writes, [])
 
     def test_first_check_uses_the_reviewed_workflow_and_one_run_listing(self):
-        self.data["pulls/6/files"] = [{"filename": "crates/a/kept.rs"}]
-        for head, passed, allow in (
-            (self.old, False, False),            # The step is commented out.
-            (self.empty_version, False, False),  # The step name is ambiguous.
-            (self.version, True, False),         # A prior run passed on this head.
-            (self.tip, False, True),
-        ):
+        for head, (passed, allow) in zip(self.sixth, (
+            (False, False),  # The step is commented out.
+            (False, False),  # The step name is ambiguous.
+            (True, False),   # A prior run passed on this head.
+            (False, True),
+        ), strict=True):
             with self.subTest(head=head), patch.object(q, "STATE", self.remote):
                 pull = {**self.pull, "number": 6, "head": {"sha": head, "ref": "older"}}
                 self.data["pulls/6"] = pull
@@ -1223,7 +1363,7 @@ class Guard(unittest.TestCase):
                     self.assertIn("waits for #6", out)
                 reads = [r for r in self.requests
                          if head in r[0] or r[0].startswith(("pulls/6", "actions/runs/"))]
-                self.assertEqual(reads, [["pulls/6"], ["pulls/6/files?per_page=100&page=1"], [path]])
+                self.assertEqual(sorted(reads), [[path], ["pulls/6"]])
 
     def test_a_missing_or_unrelated_origin_cannot_be_used(self):
         other = self.cwd / "other-clone"
@@ -1967,7 +2107,7 @@ class Dependabot(unittest.TestCase):
             "number": n, "state": "open", "draft": False, "merged": False, "title": f"chore(deps): bump {n}",
             "body": "thread=cmsg_changelog", "user": user, "commits": 1, "changed_files": len(changes),
             "head": {"ref": ref, "sha": head, "repo": {"full_name": "sparq-org/sparq"}},
-            "base": {"ref": "main"}, "mergeable_state": "clean",
+            "base": {"ref": "main"}, "mergeable_state": "clean", "merged_at": None,
         }
         self.gh.routes["pulls"] = [p for p in self.gh.routes["pulls"] if p["number"] != n] + [pull]
         self.gh.routes[f"pulls/{n}"] = pull
@@ -2274,13 +2414,13 @@ class Dependabot(unittest.TestCase):
     def test_looking_for_them_ends_after_a_while(self):
         self.update(7, self.ITERTOOLS)
         self.thread(9, {"docs/a.md": "new\n"})
-        clock, limits, read = iter([0, q.FINDING + 1]), [], self.state.read
+        limits, read = [], self.state.read
 
         def timed():
             limits.append((self.gh.timeout, self.state.timeout))
             return read()
 
-        with patch.object(q.time, "monotonic", lambda: next(clock)), patch.object(self.state, "read", timed):
+        with patch.object(q, "FINDING", -1), patch.object(self.state, "read", timed):
             self.assertIn("takes too long", self.drain())
         self.assertEqual(self.landed, [9])
         self.assertIn((q.ONE_REQUEST, q.ONE_REQUEST), limits)
@@ -2334,7 +2474,14 @@ class Dependabot(unittest.TestCase):
     def test_a_thread_that_cannot_be_compared_is_waited_for(self):
         self.update(7, self.ITERTOOLS)
         self.thread(9, {"docs/a.md": "new\n"}, status="in_progress")
-        self.gh.routes["pulls/9/files"] = RuntimeError("502")
+        touched, thread = self.gh.touched, self.gh.routes["pulls/9"]["head"]["sha"]
+
+        def unreadable(head):
+            if head == thread:
+                raise RuntimeError("bad object")
+            return touched(head)
+
+        self.gh.touched = unreadable
         self.assertIn("cannot compare them", self.drain())
         self.assertEqual(self.landed, [])
 

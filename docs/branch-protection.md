@@ -54,8 +54,11 @@ another session was faster, GitHub refuses the push and the script tries again f
 - **Lease.** Only its holder can merge, from the last read of `main` until GitHub confirms the
   squash. A drain keeps it for all its merges. If a session dies, its lease ends after at most
   ten minutes. Nobody has to clear it: run the same command again.
+- **Time limit.** A drain stops by itself after eight minutes and says so, because many sessions
+  may run a command for ten. Run the same command again for the rest.
 - **Hold.** If `main` is broken, run `merge_queue.py hold "<what is broken, and the PR that fixes it>"`.
-  Every merge then waits, in every project. The fix merges with `FIXES_MAIN=1`. Afterwards run
+  Every merge then waits, in every project, also in a drain that is already going. The fix merges
+  with `FIXES_MAIN=1`. Afterwards run
   `merge_queue.py resume`. During a hold, a drain checks only the fix and the caller's own entry,
   and no entry expires. `resume` starts each entry's time again but keeps its place.
 
@@ -75,7 +78,8 @@ alone and prints it at merge, even when someone else drains the queue.
 needs a reason.
 
 A ready PR can pass an older PR in the same crate while the older PR's first
-`ci-fast` check is queued or running. Conflicts still block it. The older PR
+`ci-fast` check is queued or running. Conflicts still block it. The queue compares only the
+files that both change. The older PR
 holds its crates if the queue cannot read or refresh the run. Once `ci-fast`
 passes, that head keeps its hold through reruns. Only a new reviewed head or
 an automatic rerun resets the deadline.
