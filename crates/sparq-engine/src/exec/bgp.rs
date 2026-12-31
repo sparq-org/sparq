@@ -29,11 +29,8 @@ pub(super) fn eval_path(
         /// Whether it stands for a term of the pattern, in the sense of [`PathEnds`].
         Bound(Id, bool),
     }
-    // LATERAL joins a path with the captured terms, so its endpoints stay variables.
-    #[cfg(feature = "lateral")]
-    let captured_is_term = local.lateral.is_none();
-    #[cfg(not(feature = "lateral"))]
-    let captured_is_term = true;
+    // A scope joins a path with the captured terms, so its endpoints stay variables.
+    let captured_is_term = local.scope.is_none();
     let mut resolve = |t: &TermPattern| -> Result<End, String> {
         Ok(match t {
             TermPattern::Variable(v) => {

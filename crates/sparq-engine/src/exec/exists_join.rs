@@ -78,7 +78,7 @@ pub(super) fn try_filter(
     if !conjuncts
         .iter()
         .filter_map(|e| as_exists(e))
-        .any(|(p, _)| !correlated(b, p) || Plan::new(b, p).is_some())
+        .any(|(p, _)| !correlated(b, p) || plan(local, b, p).is_some())
     {
         return Ok(false);
     }
@@ -161,6 +161,11 @@ impl<'a> Plan<'a> {
     }
 }
 
+/// The plan for `pattern`, by the rule for EXISTS that the query selects.
+fn plan<'a>(local: &LocalVocab, outer: &Bindings, pattern: &'a GraphPattern) -> Option<Plan<'a>> {
+    (!context::needed(local, pattern)).then(|| Plan::new(outer, pattern)).flatten()
+}
+
 fn certain(p: &GraphPattern) -> FxHashSet<Variable> {
     let mut vars = FxHashSet::default();
     certain_vars(p, &mut vars);
@@ -209,10 +214,22 @@ fn matches(
 ) -> Result<Option<Vec<bool>>, String> {
     if !correlated(outer, pattern) {
         // Nothing to substitute: every solution has the same verdict.
-        let found = eval_exists(graph, local, outer, &outer.rows[0], pattern)?;
-        return Ok(Some(vec![found; outer.rows.len()]));
+        if !context::needed(local, pattern) {
+            let found = eval_exists(graph, local, outer, &outer.rows[0], pattern)?;
+            return Ok(Some(vec![found; outer.rows.len()]));
+        }
+        // Here MINUS also asks whether the solution has any variable at all.
+        let mut verdicts = [None; 2];
+        let verdict = |row: &Row| {
+            let known = &mut verdicts[usize::from(row.iter().any(|&id| id != NO_ID))];
+            if known.is_none() {
+                *known = Some(eval_exists(graph, local, outer, row, pattern)?);
+            }
+            Ok(known.unwrap_or_default())
+        };
+        return outer.rows.iter().map(verdict).collect::<Result<_, String>>().map(Some);
     }
-    let Some(plan) = Plan::new(outer, pattern) else {
+    let Some(plan) = plan(local, outer, pattern) else {
         return Ok(None);
     };
     if compares_literals_only(graph, local, outer, &plan) {

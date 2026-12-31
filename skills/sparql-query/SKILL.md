@@ -60,9 +60,11 @@ An ordinary DISTINCT subquery can test a hidden outer variable with BOUND
 even if a different captured variable appears in the projection.
 [Correlated EXISTS with MINUS](exists-minus.md) documents how captured bindings
 affect solution domains, including those of eligible `SELECT DISTINCT` projections.
+A query with `VERSION "1.2"` follows [the rule of SPARQL 1.2](exists-minus.md#sparql-12):
+each group inside EXISTS starts with the tested solution.
 
-Query options can pin [EBV rules](ebv-dialects.md) to REC 2013 or the
-12 September 2026 SPARQL 1.2 draft. VERSION announcements are retained and
+Query options can pin [the rules for EBV and EXISTS](ebv-dialects.md) to REC 2013 or the
+SPARQL 1.2 drafts of 12 September and 22 December 2026. VERSION announcements are retained and
 explicit contradictions reject evaluation; this is not full 1.2 conformance.
 With your own `SparqlParser`, keep them via
 `parse_versioned_query`/`parse_versioned_update` (stable upstream parser API).
@@ -186,7 +188,7 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
 - A blank node label belongs to one basic graph pattern. `BIND` and `VALUES` end the
   pattern. A `FILTER` retains it, with a separate pattern inside `EXISTS` or `NOT EXISTS`.
   This also applies to UPDATE, where separate `WHERE` clauses cannot share labels.
-- `pub struct QueryBudget { pub ebv_semantics: Option<EbvSemantics>, pub deadline: Option<Instant> /*native only*/, pub max_rows: Option<usize>, pub max_bytes: Option<usize>, pub temporal_year_range: Option<(i64, i64)>, pub strict_numeric_capacity: bool, pub canonical_answers: bool, pub cancel: Option<Arc<AtomicBool>> }`
+- `pub struct QueryBudget { pub ebv_semantics: Option<EbvSemantics>, pub exists_semantics: Option<ExistsSemantics>, pub deadline: Option<Instant> /*native only*/, pub max_rows: Option<usize>, pub max_bytes: Option<usize>, pub temporal_year_range: Option<(i64, i64)>, pub strict_numeric_capacity: bool, pub canonical_answers: bool, pub cancel: Option<Arc<AtomicBool>> }`
   — `QueryBudget::unlimited()` is the no-op default. `max_rows` caps the working-set ROW count;
   `max_bytes` (`sq-s5is`) is the byte-accounted companion — it prices row WIDTH
   (`rows × vars × size_of::<Id>()`) plus the bytes of query-computed (BIND/aggregate/CONSTRUCT)
@@ -1315,7 +1317,7 @@ SPARQL Update `USING` identity behavior.
   generation), so the check is re-run against the LIVE graph every eval — an UPDATE inserting a
   literal object publishes a new snapshot the next query re-checks; the verdict never outlives its
   snapshot (there is no plan/inference cache across snapshots; the result cache is keyed by
-  `(query, version, resolved EBV semantics)`). The same snapshot-aware column set is now also installed at the FUSED
+  `(query, version, resolved EBV and EXISTS semantics)`). The same snapshot-aware column set is now also installed at the FUSED
   conjunctive residual-FILTER sites (`eval_flat_conjunctive`, `eval_bgp_binary_capped`), drain-safe
   via `with_idfast_nonlit_cols` (the set drains on the first consuming `apply_filter`, so a nested
   EXISTS on a different `Bindings` layout sees the empty default). A differential test witnesses the
@@ -1668,7 +1670,7 @@ SPARQL Update `USING` identity behavior.
   The `value-join` test suite compares result bags with these optimizations disabled.
 - **Materialised-view / query-result cache** is the non-default `result-cache` cargo feature (bead
   `sq-a9cn`): `ResultCache::new(capacity)` is a bounded, version-aware LRU that stores a SELECT/ASK
-  `QueryResult` keyed by algebra, graph version, EBV semantics, canonical answer rules
+  `QueryResult` keyed by algebra, graph version, EBV and EXISTS semantics, canonical answer rules
   and numeric and temporal capacity settings. You can
   serve a prepared query through `cache.get_or_eval_prepared(&graph, &query, version, &budget)` (returns an `Arc<QueryResult>`). It re-serves
   the same read query against a slowly-changing graph without re-executing. **Soundness contract**:

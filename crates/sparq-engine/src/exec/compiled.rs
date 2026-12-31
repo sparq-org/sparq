@@ -452,6 +452,9 @@ pub(super) fn eval_exists_inner(
             inner_local.correlation.insert(variable.clone(), std::sync::Arc::new(term));
         }
     }
+    if context::needed(local, inner) {
+        return context::exists(graph, &mut inner_local, inner);
+    }
 
     let correlated = inner_local
         .correlation
