@@ -1,0 +1,14 @@
+{
+ "pr": 8177,
+ "sha": "6c96af0f9d30898d02a2c620f350b3d10e8738c4",
+ "title": "fix(forms): choose the editor that fits the values a field allows",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG3rdtuAK47n6BjZdeiKgfBc",
+ "joined": "2026-12-31T01:18:01.468093+00:00",
+ "hold_from": "2026-12-31T01:18:01.468093+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
