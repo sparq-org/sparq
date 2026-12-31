@@ -261,11 +261,29 @@ fn only_a_function_is_a_term() {
     ] {
         assert_eq!(document(vec![rule]).validate(), refused);
     }
-    let short = call(Builtin::NumericAdd, &[Term::int(1)]);
-    assert!(matches!(
-        document(vec![Rule::fact(relation("p", &[short]))]).validate(),
-        Err(RifError::BadBuiltinArity { op: Builtin::NumericAdd, .. })
-    ));
+}
+
+/// The error names the closest number of arguments; that of a function counts its result.
+#[test]
+fn wrong_numbers_of_arguments() {
+    let one = Term::string("a");
+    for (op, got, want) in [
+        (Builtin::NumericAdd, 2, 3),
+        (Builtin::NumericAdd, 4, 3),
+        (Builtin::StringSubstring, 2, 3),
+        (Builtin::StringSubstring, 5, 4),
+        (Builtin::StringMatches, 0, 2),
+        (Builtin::StringMatches, 1, 2),
+        (Builtin::StringMatches, 4, 3),
+    ] {
+        let args = vec![one.clone(); got];
+        let rule = Rule::implies(vec![relation("p", &[])], vec![holds(op, &args)]);
+        assert_eq!(document(vec![rule]).validate(), Err(RifError::BadBuiltinArity { op, got, want }));
+        if !op.is_filter() {
+            let rule = Rule::fact(relation("p", &[call(op, &args[1..])]));
+            assert_eq!(document(vec![rule]).validate(), Err(RifError::BadBuiltinArity { op, got, want }));
+        }
+    }
 }
 
 /// A name for the new variable of a call never meets one of the rule.
@@ -472,6 +490,61 @@ fn questions_about_a_document() {
 }
 
 /// RIF doesn't say what `1 div 0` is, so nothing that depends on it is refuted.
+#[test]
+fn equalities_of_constants_variables_and_lists() {
+    let huge = "1".repeat(50);
+    let lit = |lex: &str, datatype: &str| Term::Lit {
+        lex: lex.to_string(),
+        datatype: format!("http://www.w3.org/2001/XMLSchema#{datatype}"),
+    };
+    // Whether `r(?x)` follows for all `p(?x)`, or `None` for an equality that is refused.
+    let follows = |left: &Term, right: &Term| {
+        let body = vec![relation("p", &[var("x")]), equal(left.clone(), right.clone())];
+        let d = document(vec![
+            Rule::fact(relation("p", &[iri("a")])),
+            Rule::implies(vec![relation("r", &[var("x")])], body),
+        ]);
+        match d.validate() {
+            Err(RifError::DistinctGroundEqual { .. }) => None,
+            other => {
+                other.unwrap();
+                Some(!found(&d, "r").is_empty())
+            }
+        }
+    };
+    fn list<const N: usize>(items: [&Term; N]) -> Term {
+        Term::List(items.map(Term::clone).to_vec())
+    }
+    let (one, x) = (Term::int(1), var("x"));
+    let wrong = lit("abc", "integer");
+    for (left, right, holds) in [
+        // One term twice is equal to itself, whatever it is.
+        (x.clone(), x.clone(), Some(true)),
+        (wrong.clone(), wrong.clone(), Some(true)),
+        (wrong.clone(), one.clone(), None),
+        // Lists are equal when their items are, and never to something else.
+        (list([&x, &one]), list([&iri("a"), &lit("1.0", "decimal")]), Some(true)),
+        (list([&x, &one]), list([&x, &lit("1.0", "decimal")]), Some(true)),
+        (list([&wrong, &one]), list([&wrong, &lit("1.0", "decimal")]), Some(true)),
+        (list([&x]), list([&iri("b")]), Some(false)),
+        (list([&one]), list([&one, &one]), Some(false)),
+        (list([]), one.clone(), Some(false)),
+        (list([&one]), one.clone(), Some(false)),
+        (list([&list([&one])]), list([&one]), Some(false)),
+        (list([&one]), wrong.clone(), Some(false)),
+        // Numbers beyond any machine type, inside and outside the bounds of their datatype.
+        (lit(&huge, "nonNegativeInteger"), lit(&huge, "integer"), Some(true)),
+        (lit(&huge, "nonNegativeInteger"), lit(&format!("{huge}.5"), "decimal"), Some(false)),
+        (lit(&format!("-{huge}"), "negativeInteger"), lit(&format!("-{huge}.0"), "decimal"), Some(true)),
+        (lit(&format!("-{huge}"), "nonNegativeInteger"), one.clone(), None),
+        (lit(&huge, "negativeInteger"), one.clone(), None),
+        (lit(&huge, "long"), one.clone(), None),
+    ] {
+        assert_eq!(follows(&left, &right), holds, "{left:?} = {right:?}");
+        assert_eq!(follows(&right, &left), holds, "{right:?} = {left:?}");
+    }
+}
+
 #[test]
 fn an_undefined_value_leaves_the_answer_open() {
     let quotient = call(Builtin::NumericDivide, &[Term::int(1), Term::int(0)]);

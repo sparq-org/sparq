@@ -337,6 +337,27 @@ fn parse_xml_tree(xml_bytes: &[u8]) -> Result<XmlNode, ImportError> {
     // `constant` trims by the datatype.
 
     let mut stack: Vec<XmlNode> = Vec::new();
+    let mut root = None;
+    // Puts a whole element into its parent.
+    let mut place = |stack: &mut Vec<XmlNode>, node: XmlNode| {
+        let node = finished(node)?;
+        match stack.last_mut() {
+            Some(parent) => parent.children.push(node),
+            None if root.is_none() => root = Some(node),
+            None => return Err(ImportError::MalformedXml(format!("<{}> comes after the root element", node.tag))),
+        }
+        Ok(())
+    };
+    // Adds text to the element that is open.
+    let write = |stack: &mut Vec<XmlNode>, text: &str| match stack.last_mut() {
+        Some(top) => {
+            // Preserve text exactly — do NOT trim here.
+            top.text.push_str(text);
+            Ok(())
+        }
+        None if blank(text) => Ok(()),
+        None => Err(ImportError::MalformedXml(format!("the text {text:?} is outside the root element"))),
+    };
 
     loop {
         let (ns, event) = reader
@@ -361,34 +382,16 @@ fn parse_xml_tree(xml_bytes: &[u8]) -> Result<XmlNode, ImportError> {
                 check_rif_namespace(&ns, &local)?;
                 let attrs = read_attrs(&e)?;
                 let node = XmlNode { tag: local, text: String::new(), attrs, children: Vec::new() };
-                let node = without_annotation(node)?;
-                if let Some(parent) = stack.last_mut() {
-                    parent.children.push(node);
-                } else {
-                    // Root self-closing element — wrap and return.
-                    return Ok(node);
-                }
+                place(&mut stack, node)?;
             }
             Event::Text(t) => {
-                let s = t.decode().map_err(|e| ImportError::MalformedXml(format!("{}", e)));
-                if let Some(top) = stack.last_mut() {
-                    // Preserve text exactly — do NOT trim here.
-                    top.text.push_str(&s?);
-                }
+                let text = t.decode().map_err(|e| ImportError::MalformedXml(format!("{}", e)))?;
+                write(&mut stack, &text)?;
             }
-            Event::CData(t) => {
-                if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&String::from_utf8_lossy(&t));
-                }
-            }
+            Event::CData(t) => write(&mut stack, &String::from_utf8_lossy(&t))?,
             Event::End(_) => {
                 if let Some(node) = stack.pop() {
-                    let node = without_annotation(node)?;
-                    if stack.is_empty() {
-                        return Ok(node);
-                    }
-                    let parent = stack.last_mut().unwrap();
-                    parent.children.push(node);
+                    place(&mut stack, node)?;
                 }
             }
             // Entity references (&amp;, &lt;, &#x26;, &#38;, etc.) are surfaced as
@@ -399,10 +402,7 @@ fn parse_xml_tree(xml_bytes: &[u8]) -> Result<XmlNode, ImportError> {
             Event::GeneralRef(r) => {
                 let name =
                     r.decode().map_err(|e| ImportError::MalformedXml(format!("{}", e)))?;
-                let resolved = resolve_xml_entity(&name)?;
-                if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&resolved);
-                }
+                write(&mut stack, &resolve_xml_entity(&name)?)?;
             }
             Event::Eof => {
                 break;
@@ -412,7 +412,24 @@ fn parse_xml_tree(xml_bytes: &[u8]) -> Result<XmlNode, ImportError> {
         }
     }
 
-    Err(ImportError::MalformedXml("unexpected end of document".to_string()))
+    root.filter(|_| stack.is_empty())
+        .ok_or_else(|| ImportError::MalformedXml("unexpected end of document".to_string()))
+}
+
+/// Whether `text` is only the white space of XML.
+fn blank(text: &str) -> bool {
+    text.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+}
+
+/// Checks a whole element: its annotation, and that it has no text beside elements or in a
+/// place where RIF has none.
+fn finished(node: XmlNode) -> Result<XmlNode, ImportError> {
+    let node = without_annotation(node)?;
+    let holds_text = ["Const", "Var", "Name", "location", "profile"].contains(&node.tag.as_str());
+    if !blank(&node.text) && !(holds_text && node.children.is_empty()) {
+        return Err(ImportError::MalformedXml(format!("<{}> can't hold the text {:?}", node.tag, node.text)));
+    }
+    Ok(node)
 }
 
 /// Checks the annotation at the start of an element, `<id>` and `<meta>`, and takes it away.

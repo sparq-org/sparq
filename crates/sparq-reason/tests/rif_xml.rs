@@ -335,6 +335,39 @@ fn nothing_is_skipped() {
     assert_eq!(rules(&[&atom("iri:p", &["<List/>"])]), [Rule::fact(relation("p", &[Term::List(vec![])]))]);
 }
 
+/// Text and elements where XML or RIF has no place for them are not passed over.
+#[test]
+fn a_document_is_read_from_start_to_end() {
+    let good = document("", &[&quantified("Forall", &["x"], &implies(&atom("iri:q", &["?x"]), &all("And", &[&atom("iri:p", &["?x"])])))]);
+    let malformed = |text: &str| assert!(matches!(import(text.as_bytes()), Err(ImportError::MalformedXml(_))), "{text}");
+    for around in ["", " \n\t\r\n", "<!-- no -->", "<?by hand?>"] {
+        assert!(import(format!("{around}{good}{around}").as_bytes()).is_ok(), "{around}");
+    }
+    for extra in ["x", "&lt;", "<![CDATA[x]]>", "\u{a0}", &good, &format!("<Group {NS}/>")] {
+        malformed(&format!("{good}{extra}"));
+        malformed(&format!("{extra}{good}"));
+    }
+    // Every part of it is a document that stops early.
+    let ends = good.char_indices().map(|(at, _)| at);
+    ends.for_each(|end| malformed(&good[..end]));
+    // White space may stand between elements, text only in some.
+    let mut tried = 0;
+    for (at, _) in good.match_indices('<').skip(1) {
+        let [spaced, text] = [" \n", "x"].map(|more| format!("{}{more}{}", &good[..at], &good[at..]));
+        let in_text = ["</Const>", "</Var>"].iter().any(|end| good[at..].starts_with(end));
+        if !in_text {
+            assert!(import(spaced.as_bytes()).is_ok(), "{spaced}");
+            malformed(&text);
+            tried += 1;
+        }
+    }
+    assert!(tried > 30, "{tried}");
+    // An element without others, and text beside another element.
+    assert!(import(format!("<Document {NS}> </Document>").as_bytes()).is_ok());
+    malformed(&format!("<Document {NS}>x</Document>"));
+    malformed(&good.replace("</Const>", "<!-- no --><Var>y</Var></Const>"));
+}
+
 /// The same document, however its text is written.
 #[test]
 fn text_and_attributes_as_xml_has_them() {
