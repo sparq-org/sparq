@@ -88,7 +88,7 @@ pub(crate) fn setup_bytes(shape: Shape) -> crate::Result<usize> {
     // Synthesis can wait for the pool. This thread may then start another
     // call, so hold no borrow here.
     let bytes = preview_bytes(&shape, &synthesize(shape.clone())?)?;
-    // Post-quantum shapes stay only in the cache that `forget_keys` clears.
+    // Post-quantum shapes stay only in the caches that `forget_keys` clears.
     if shape.pq {
         return Ok(bytes);
     }

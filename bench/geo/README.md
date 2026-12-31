@@ -11,8 +11,8 @@ asserts only result-set **sizes** and the OGC compliance **pass count** — neve
 A **FIXED CRS84 point corpus**: 100 000 seeded random `POINT(lon lat)` `geo:wktLiteral`s over an
 ~8°×8° France-ish window (`seed 20260615`, longitude `[-4, 4)`, latitude `[47, 55)`). The corpus is
 generated **deterministically** by `bench/geo/gen.sh`, which shells out to the
-`crates/sparq-geo/examples/bench_geo.rs` `gen` subcommand — so the committed `expected.tsv` counts
-and `bench_geo`'s in-process fallback corpus are **byte-identical** (no f64-formatting drift between
+`crates/sparq-geo/examples/bench_geo.rs` `gen` subcommand — so the generated file and
+`bench_geo`'s in-process fallback corpus are **byte-identical** (no f64-formatting drift between
 Rust and shell). The corpus is gitignored + regenerable (`/tmp/geo`); there is **no external
 download or toolchain** (pure Rust — no `javac`/`rapper`/Docker).
 
@@ -39,12 +39,12 @@ fixed corpus and **asserts, per workload, vs `expected.tsv`, exit 1 on any drift
 
 - **result-set SIZE** of each within / nearest / `geof:` query (the primary gate — counts only,
   derived by running, never coordinate values).
-- **`geo_compliance_pass`** — the OGC GeoSPARQL topology fixture pass count, which may only
-  **tighten** (a pass count below the pinned value is a coverage regression).
+- **`geo_compliance_pass`** — the OGC GeoSPARQL topology fixture pass count must
+  equal the pinned count.
 
 The compliance ratchet is gated cross-commit as the **deficit** `geo_compliance_deficit`
 (= `GEO_COMPLIANCE_MAX − passing`, currently `25 − 25 = 0`) — a smaller-is-better integer with
-`mode:"auto"` in `bench/perf-baseline.json`, so coverage can only ratchet **down** (gap G4 of the
+`mode:"auto"` in `bench/perf-baseline.json`, so the deficit can only ratchet **down** (gap G4 of the
 design: a larger-is-better score expressed as a deficit, zero `perf-gate.py` change). A broader
 hand-curated topology ratchet lives in `crates/sparq-geo/tests/ogc_compliance_ratchet.rs`
 (`OGC_RATCHET_FLOOR`, asserted by `cargo test`).
@@ -55,7 +55,9 @@ compares every returned subject pair against that construction and counts
 calls to the registered `geof:sfIntersects`. The GeoSPARQL step in
 `scripts/ci-bench.sh` gates `geo_join_exact_checks` against
 [`perf-baseline.json`](../perf-baseline.json) alongside the compliance deficit.
-The dashboard timings (`geo_<name>_us`) remain advisory.
+`scripts/ci-bench.sh` runs this suite on main or when `GITHUB_REF` is unset.
+`run.sh` treats `geo_<name>_us` timings as advisory. On main,
+`scripts/bench_hardzone.py` checks timings against published history.
 
 ## Running it
 
@@ -64,6 +66,9 @@ cargo build --release -p sparq-geo --example bench_geo
 bench/geo/run.sh                         # exit 1 on any count drift
 target/release/examples/bench_geo join-checks
 ```
+
+`run.sh` uses `BENCH_GEO` and takes the minimum over `ITERS` runs (default 3).
+`gen.sh` caches the corpus under `GEO_CACHE_DIR` (default `/tmp/geo`).
 
 `bench_geo bench <corpus.nt> [iters]` emits, per workload, the `name<TAB>count<TAB>us` contract the
 ci-bench hook consumes; `run.sh` asserts the deterministic `count` columns and forwards the contract.
@@ -78,10 +83,11 @@ ci-bench hook consumes; `run.sh` asserts the deterministic `count` columns and f
 | **GeoSPARQL-Jena / Fuseki-geosparql** | JVM | Apache-2.0 | `http-sparql` | **Compliance bar** — the only triplestore with full **GML + WKT**; since sparq-geo does both, the right like-for-like for *coverage*. POST the `queries/*.rq` → parse SPARQL-JSON → count. |
 | **PostGIS** | C | GPL-2.0 (server) | — (bespoke) | **LOOSE lower bound only** — relational R-tree (`rstar`-style) sub-component, **NOT** a `geof:`/SPARQL-graph-join competitor. Must match CRS/operation semantics (sparq-geo great-circle vs PostGIS geodesic/projected) or omit. |
 
-Registered in `bench/competitors.json` (with the `engines`/`values` dashboard seam **empty** in git
-per AGENTS.md — no hard-coded perf). A real `scripts/gather-competitors.sh --run --only geosparql-jena`
-writes git-ignored `bench/competitor-results/`. Docker-based competitors are inherently gather-only on
-a Docker EC2 box (no Docker on the dev box), so they add zero recurring CI cost.
+For the HTTP adapter, set `SPARQL_ENDPOINT` to a loaded endpoint and
+`SPARQL_QUERY_FILE` to a query file. `scripts/gather-competitors.sh --run --only geosparql-jena`
+writes to the ignored `bench/competitor-results/` directory. Check the scalar
+`count_value` in the adapter's `--json` output on stderr against `expected.tsv`.
+The gather saves only the number of result rows, which is one for these queries.
 
 **Honest caveat:** sparq-geo's `within*` queries use a **great-circle** metric in CRS84 long/lat
 degree space; an external endpoint must use the same metric (and `geof:distance` semantics) for the
@@ -143,8 +149,8 @@ cargo run --release -p sparq-geo --features geosparql_rewrite,geof_accessors \
   The external GPL-2.0 corpus is gitignored and never vendored.
 - **System under test** — one sparq GeoSPARQL stack driven uniformly across all 206 queries
   (nothing is special-cased per query): RDF/XML load, `sparq-reason` RDFS materialisation,
-  the `geof:` registry with `geof_accessors`, and a query entry point. The last two are
-  runtime toggles — `GSB_RDFS=0` and `GSB_REWRITE=0` — because **both change the score
+  the `geof:` registry with `geof_accessors`, and a query entry point. RDFS materialisation
+  and query rewriting have runtime toggles — `GSB_RDFS=0` and `GSB_REWRITE=0` — because **both change the score
   materially**, and a compliance number without its configuration is meaningless. The
   historical 2×2 matrix is in `research/gap-conformance-cross-engine-2026-07.md` §3.7.
   The rewrite now includes asserted triples and resolves feature and geometry-node operands.
@@ -160,5 +166,5 @@ cargo run --release -p sparq-geo --features geosparql_rewrite,geof_accessors \
   result sets for the matching failures. Every non-passing requirement in the recorded run
   was triaged this way before being written down as a gap.
 
-Comparison-only (opt-in, no CI cost, needs network): the per-commit HARD gate stays `run.sh`
-+ `expected.tsv` above, unchanged. The recorded score lives in the research record, not here.
+`.github/workflows/ci.yml` fetches this corpus for the `geosparql_benchmark` test.
+That ratchet is separate from `run.sh` and its synthetic `expected.tsv` checks.

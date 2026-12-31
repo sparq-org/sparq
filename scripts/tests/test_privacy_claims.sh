@@ -63,6 +63,9 @@ check FAIL "$ref Our design is privacy-preserving." claim_after_title
 check FAIL "- [AB23] Our scheme is privacy-preserving. *Queries.* Proceedings 2023. <https://example.org>" claim_before_title
 check FAIL "- [AB23] Our protocol is fully secure. <https://example.org/paper>" citation_lookalike
 check FAIL "- [AB23] Example. *Our protocol is fully secure.* Proceedings 2023. <https://example.org>" non_title_claim
+check PASS "The verifier is soundly implemented." different_word
+check FAIL "The verifier is sound. /* privacy-claims-allow: */" empty_block_marker
+check FAIL "The verifier is sound. no-privacy-claims-allow: sample" wrong_marker
 check FAIL "The verifier is sound. <!-- privacy-claims-allow: -->" empty_marker
 check PASS "The verifier is sound. <!-- privacy-claims-allow: rejected quote -->" justified_marker
 check FAIL "Our protocol is fully secure. The privacy-claims-allow rule applies." marker_mention
@@ -116,7 +119,7 @@ check PASS "Documents the phrase 'privacy-preserving'. privacy-claims-allow: phr
 
 # The scan reaches each kind of file, also one with a space in its name.
 mkdir -p docs site/papers
-for path in "docs/a b.md" site/papers/p.typ; do
+for path in "docs/a b.md" docs/b.mdx docs/c.ts docs/d.tsx site/papers/p.typ; do
   touch "$path"
   git add -- "$path"
   check FAIL "The ZK verifier is sound." "a claim in $path" "$path"

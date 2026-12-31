@@ -8,10 +8,16 @@
 //!
 //! # What is and is not saved
 //!
-//! The live list is what an executor has to evaluate, so an executor that works per combination
-//! does one unit of work for each entry instead of one for each member of the cross-product.
-//! `sparq-mpc`'s pipeline takes one operator routing for the whole query and no list of
-//! combinations, so nothing there gets cheaper yet.
+//! [`LiveRouting::holders_to_ask`] gives `sparq-mpc`'s pipeline the holders for each pattern
+//! ([`run_federated_by_pattern`](sparq_mpc::run_federated_by_pattern)). A holder is not asked for
+//! a pattern that only dead combinations take from it, so it evaluates less and discloses fewer
+//! rows. The pipeline joins the disclosed rows in the clear, once per pattern and not once per
+//! combination: a dead combination adds no row to that join, and leaving it out would save
+//! nothing. Its secure sum and comparison cover every holder, so they cost the same as before.
+//!
+//! An executor that joins under MPC, one combination at a time, would do one unit of work for
+//! each entry of [`LiveRouting::live`] instead of one for each member of the cross-product. There
+//! is none.
 //!
 //! # Narrowing does not change who takes part
 //!
@@ -31,6 +37,7 @@
 use std::collections::BTreeSet;
 
 use sparq_fedplan::{Bgp, SourceDescriptor, Term};
+use sparq_mpc::{HolderId, Routing};
 
 use crate::combination::{prune_source_combinations, PrunedCombinations};
 use crate::routing::{route_operators, QueryOperator, RoutingPolicy};
@@ -54,7 +61,8 @@ pub struct LiveRouting {
     pub live: Vec<Vec<usize>>,
     /// The Phase-2 selection with only the candidates that a live combination uses, in BGP
     /// pattern order. Every candidate list is empty when nothing is live. Its cross-product can
-    /// still contain dead combinations: evaluate [`live`](Self::live), not the cross-product.
+    /// still contain dead combinations. They have no answers, so they matter only to an executor
+    /// that pays for each combination: it evaluates [`live`](Self::live) instead.
     pub selected: SelectedPrivateSources,
     /// The routing of the operators, or `None` when nothing is live: the BGP then has no answer
     /// and nothing has to run.
@@ -65,6 +73,55 @@ impl LiveRouting {
     /// How many combinations were skipped.
     pub fn skipped(&self) -> u128 {
         self.total.saturating_sub(self.live.len() as u128)
+    }
+
+    /// The holders to ask for each pattern of `bgp`, for
+    /// [`run_federated_by_pattern`](sparq_mpc::run_federated_by_pattern): those that some live
+    /// combination uses. The id of a source has to be the id of its holder. Nobody is asked when
+    /// nothing is live.
+    ///
+    /// `bgp` and `operators` are the ones that this routing was computed from. The pipeline joins
+    /// the rows in the clear, so every predicate that it asks for has to be disclosed by the plan:
+    /// at least one operator reads it, and all that do are routed
+    /// [`Disclosed`](sparq_mpc::Routing::Disclosed). So leave the pattern of the private input out
+    /// of `bgp`, and route the operators on it apart from these: every holder takes part in the
+    /// secure sum, whatever is live.
+    ///
+    /// # Errors
+    ///
+    /// [`SeamError::PatternNotDisclosed`] if that is not so for a pattern.
+    pub fn holders_to_ask(
+        &self,
+        bgp: &Bgp,
+        operators: &[QueryOperator],
+    ) -> Result<Vec<Vec<HolderId>>, SeamError> {
+        let candidates = self.selected.per_pattern.iter();
+        if let Some(PrivateRouting { routing }) = &self.routing {
+            for (pattern, triple) in bgp.patterns.iter().enumerate() {
+                let mut routes = operators
+                    .iter()
+                    .zip(routing)
+                    .filter(|(operator, _)| {
+                        let mut reads = operator.operands.iter().map(|o| o.predicate());
+                        triple
+                            .predicate_iri()
+                            .is_some_and(|p| reads.any(|r| r == p))
+                    })
+                    .map(|(_, routed)| routed.routing)
+                    .peekable();
+                if routes.peek().is_none() || routes.any(|route| route != Routing::Disclosed) {
+                    return Err(SeamError::PatternNotDisclosed { pattern });
+                }
+            }
+        }
+        Ok(candidates
+            .map(|p| {
+                p.candidates
+                    .iter()
+                    .map(|c| HolderId::new(c.source_id.0.as_str()))
+                    .collect()
+            })
+            .collect())
     }
 }
 

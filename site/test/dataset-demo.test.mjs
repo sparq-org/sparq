@@ -35,3 +35,12 @@ test("live cells preserve datatypes, escaping, unbound variables and total rows"
   assert.equal(answer.rows.length, 100);
   assert.deepEqual(answer.rows[0], ["", '"\\""^^<urn:type>', "<urn:x>", ""]);
 });
+
+test("a malformed live response is not a successful empty query", () => {
+  for (const response of [{ error: "failed" }, { head: { vars: ["x"] } }, { head: {}, boolean: "false" }]) {
+    assert.throws(() => demoAnswer(VEC_QUERIES[0], "SELECT * {}", () => JSON.stringify(response)), /result/i);
+  }
+  const empty = demoAnswer(VEC_QUERIES[0], "SELECT * {}", () =>
+    '{"head":{"vars":["x"]},"results":{"bindings":[]}}');
+  assert.deepEqual(empty, { vars: ["x"], rows: [], count: 0, boolean: null });
+});

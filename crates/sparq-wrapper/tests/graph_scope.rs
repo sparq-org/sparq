@@ -2,7 +2,7 @@
 
 #![cfg(feature = "proposed-graph-scope")]
 
-use oxrdf::{Literal, NamedNode, Term};
+use oxrdf::{Literal, NamedNode, Term, Triple};
 use sparq_core::Graph;
 use sparq_wrapper::proposed::graph_scope::{GraphScope, GraphScopeError};
 use sparq_wrapper::Store;
@@ -195,6 +195,39 @@ fn literal_write_graph_is_rejected_before_a_graph_is_created() {
             scope.remove(iri("alice"), iri("knows"), iri("bob")),
             rejected
         );
+    }
+    assert!(graph.named().is_empty());
+}
+
+// #2874: a triple term went into the write graph as a subject.
+#[test]
+fn literals_and_triple_terms_are_refused_as_subjects_before_a_graph_is_created() {
+    let mut graph = Graph::new();
+    {
+        let mut scope = GraphScope::new(&mut graph, [graph_term("g1")], graph_term("g1"));
+        let statement = Triple::new(iri("s"), iri("p"), iri("o"));
+        for (subject, error, text) in [
+            (
+                Term::from(statement),
+                GraphScopeError::TripleSubject,
+                "RDF triple terms cannot be triple subjects",
+            ),
+            (
+                Literal::new_simple_literal("s").into(),
+                GraphScopeError::LiteralSubject,
+                "RDF literals cannot be triple subjects",
+            ),
+        ] {
+            assert_eq!(error.to_string(), text);
+            let error = Err(error);
+            assert_eq!(scope.insert(subject.clone(), iri("p"), iri("o")), error);
+            assert_eq!(scope.remove(subject.clone(), iri("p"), iri("o")), error);
+            assert_eq!(
+                scope.node(subject.clone()).insert(iri("p"), iri("o")),
+                error
+            );
+            assert_eq!(scope.node(subject).remove(iri("p"), iri("o")), error);
+        }
     }
     assert!(graph.named().is_empty());
 }

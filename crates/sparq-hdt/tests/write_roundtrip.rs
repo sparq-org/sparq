@@ -257,6 +257,47 @@ fn save_rejects_rdf12_triple_term_graph() {
     );
 }
 
+/// HDT ends every string with a zero byte, so it has no place for a term with one.
+#[test]
+fn save_rejects_a_literal_with_a_zero_character() {
+    let graph = Graph::load_str(
+        "<http://example.org/s> <http://example.org/p> \"a\\u0000b\", \"c\" .",
+        "turtle",
+    )
+    .unwrap();
+    let dir = scratch_dir();
+    let err = sparq_hdt::save(&graph, dir.path().join("zero.hdt")).unwrap_err();
+    assert!(matches!(err, sparq_hdt::Error::Term(_)), "{err:?}");
+    assert!(err.to_string().contains("U+0000"), "{err}");
+}
+
+/// A graph that can't be written costs neither the archive that is already there nor
+/// leaves an empty file behind.
+#[test]
+fn a_refused_graph_leaves_the_file_alone() {
+    let dir = scratch_dir();
+    let path = dir.path().join("kept.hdt");
+    let fine = Graph::load_str(ZOO, "ntriples").unwrap();
+    sparq_hdt::save(&fine, &path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let refused = Graph::load_str(
+        "<http://example.org/s> <http://example.org/says> \
+         <<( <http://example.org/a> <http://example.org/b> <http://example.org/c> )>> .\n",
+        "ntriples",
+    )
+    .unwrap();
+    sparq_hdt::save(&refused, &path).unwrap_err();
+    assert!(
+        std::fs::read(&path).unwrap() == before,
+        "the archive changed"
+    );
+
+    let new = dir.path().join("new.hdt");
+    sparq_hdt::save(&refused, &new).unwrap_err();
+    assert!(!new.exists(), "an empty file was left behind");
+}
+
 /// sq-bif: the OUTPUT-container selection (`out_container`) keys off the path's
 /// final extension, lower-cased — so the same archive is produced for `.gz`/`.GZ`/`.Gz`,
 /// and `.zst` AND its `.zstd` alias both select zstd. Only lowercase `.gz`/`.zst`/`.bz2`

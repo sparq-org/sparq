@@ -52,7 +52,7 @@
 | Cap | Control theme | Status | Maturity | How sparq addresses it | Evidence |
 |---|---|---|---|---|---|
 | 6.1 | Technical design supports the platform | Implemented & verified | 4 | Mature engine: sorted-permutation indexes, **generation-ring MVCC** (arc-swapped immutable snapshots, bounded retention, lock-free readers), **WAL durability**, opt-in **time travel**, zero-copy dataset views, mmap for larger-than-RAM, HDT + fused compressed ingest. Conformance + fuzz + Miri gated. | `crates/sparq-core/src/store.rs`; `crates/sparq-serve/src/lib.rs` (generation ring); `crates/sparq-hdt/`; `crates/sparq-conformance/`; `.github/workflows/{ci,miri,fuzz}.yml` |
-| 6.2 | Data lineage documented & auditable | Partial / Gap | 2 | Named-graph quad model + per-mutation WAL/journal + `sparq-reason` `explain` (derivation traces for inferred triples) give **partial** provenance. No first-class **W3C-PROV lineage** capturing ingest-event → graph → result across the pipeline. | `crates/sparq-engine/src/dataset.rs`; `crates/sparq-engine/src/update.rs` (WAL); `crates/sparq-reason/src/{explain.rs,incremental_explain.rs}` — see CD-1 |
+| 6.2 | Data lineage documented & auditable | Partial | 2 | Named-graph quad model + WAL/journal + reasoning `explain`, and the opt-in `sparq-prov` crate, which records W3C PROV-O for CONSTRUCT/DESCRIBE, SPARQL UPDATE and reasoner results. Still partial: loading a file and a server request are not captured, so no lineage runs from ingest to result. | `crates/sparq-prov/` (README has the coverage table); `crates/sparq-engine/src/dataset.rs`; `crates/sparq-engine/src/update.rs` (WAL); `crates/sparq-reason/src/{explain.rs,incremental_explain.rs}` — see CD-1 |
 
 ## Honesty notes (auditor anchors)
 

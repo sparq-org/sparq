@@ -45,7 +45,7 @@ cargo run -p sparq-kb --features close --bin pkg-query -- --no-tree \
   --extra-graph bench/fo-km/overlays/gufo.ttl --close owl-rl \
   --sparql 'PREFIX gufo: <http://purl.org/nemo/gufo#> SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { ?x a gufo:Event }'
 
-# no-FO arm: the same question over the incumbent (no FO category → 0 rows / can't answer)
+# no-FO arm: the same question over the incumbent (one aggregate row with count zero)
 cargo run -p sparq-kb --features close --bin pkg-query -- --no-tree \
   --extra-graph bench/fo-km/overlays/no-fo.ttl --close owl-rl \
   --sparql 'PREFIX gufo: <http://purl.org/nemo/gufo#> SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { ?x a gufo:Event }'
@@ -64,9 +64,8 @@ entailment-dependent, **CC** cross-category. Each line:
 FO honestly cannot draw that distinction); `no_fo` is what the incumbent would attempt;
 `discriminates` records why the no-FO arm genuinely cannot answer.
 
-These tasks **discriminate**: an FO arm under closure returns the gold answer; the no-FO
-arm returns 0 / can only hand-enumerate (the FO-win construction). Tasks answerable by
-plain `pkg:` terms are deliberately excluded — they would not differentiate the arms.
+The tasks were selected to distinguish the overlays on the frozen graph. The
+current graph can give different answers, including for `er01`.
 
 ## Running the A/B (the Metric-1 method)
 
@@ -76,10 +75,10 @@ The measured A/B (`RESULTS.md`) is run as **one fresh Haiku NL-tool per (arm, ta
 itself — **introspect → ground → ask**:
 
 ```bash
-# one (arm, task) sub-agent's tool invocation (it picks the SPARQL; this is the harness it drives)
+# Set arm to the overlay stem and sparql to the query chosen for the question.
 cargo run -q -p sparq-kb --features close --bin pkg-query -- --no-tree \
-  --extra-graph bench/fo-km/overlays/<arm>.ttl --close owl-rl --json \
-  --nl '<the task question>'
+  --extra-graph "bench/fo-km/overlays/${arm}.ttl" --close owl-rl --json \
+  --sparql "$sparql"
 ```
 
 The orchestrator opens each sub-agent's brief with the attribution tag
@@ -94,8 +93,9 @@ hypothesis is testing).
 transcripts into the `RESULTS.md` table. From the repo root:
 
 ```bash
-python3 bench/fo-km/analyze.py <transcript-dir> --tasks bench/fo-km/tasks.jsonl
-# self-check (no run on hand): print the grading contract + validate the tasks file
+# Set transcript_dir to the directory of agent transcripts.
+python3 bench/fo-km/analyze.py "$transcript_dir" --tasks bench/fo-km/tasks.jsonl
+# Print task counts and the grading contract without transcripts
 python3 bench/fo-km/analyze.py
 ```
 
@@ -111,9 +111,10 @@ a wrong answer. The measured verdict lives in **`RESULTS.md`** (the sanctioned n
 ## Authoring + validation
 
 - `build_tasks.py` regenerates `tasks.jsonl`.
-- `validate_tasks.py` proves every task discriminates (each FO arm answers with the
-  expected count; the no-FO arm returns 0) — run from the repo root:
-  `python3 bench/fo-km/validate_tasks.py` (needs the `close` feature).
+- `python3 bench/fo-km/validate_tasks.py` runs the queries with the `close` feature.
+  It requires nonempty answers for applicable FO queries and checks `gold_count`
+  for single queries with list-valued `gold_keys`. It expects zero for the no-FO
+  arm except on `er01`. Changed counts can fail validation on the current graph.
 
 ## Metric 3 — LLM ontological-commitment stability (`STABILITY.md`)
 

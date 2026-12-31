@@ -5,8 +5,9 @@ epic sq-3183) that runs classic graph algorithms directly over a `sparq_core::Gr
 PageRank, degree/in/out centrality, weakly-connected-component and label-propagation
 community detection — plus feature-gated exact betweenness, harmonic closeness, strongly
 connected components, boolean acyclicity checks, and topological sorting — computed from
-sparq-core's permutation indexes with no model and no network. Nothing in the workspace
-depends on it; the default engine build does not even compile it.
+sparq-core's permutation indexes with no model and no network. In the workspace only the
+optional `rank` feature of `sparq-text` uses it; the default engine build does not even
+compile it.
 
 ## 🚀 Quickstart
 
@@ -23,8 +24,8 @@ use sparq_algos::{
 
 // Project the RDF graph onto a directed node graph (subjects + entity objects = nodes,
 // each triple (s,p,o) = an edge s → o; predicates erased, parallel edges collapsed).
-let g = NodeGraph::build(&graph);                 // default: entities only (no literals)
-let g = NodeGraph::build_with(&graph, NodeFilter::All); // include literal objects too
+let g = NodeGraph::build(&graph);                 // default: IRIs and blank nodes only
+let g = NodeGraph::build_with(&graph, NodeFilter::All); // literals and triple terms too
 
 // PageRank — stationary distribution, sums to ~1.0, indexed by node index.
 let ranks = pagerank(&g, PageRankConfig::default());     // d = 0.85
@@ -60,14 +61,14 @@ let order = topological_sort(&g)?;                         // Err(CycleError) on
   the parallel loader picks — see `NodeGraph::build_with`.
 - **PageRank** — the random-surfer power method with correct dangling-node mass
   redistribution; deterministic (no RNG), converges in L1 to a configurable tolerance.
-- **Degree centrality** — In / Out / Total, raw counts or normalised to `[0, 1]`, plus a
-  deterministic `top_k`.
+- **Degree centrality** — In / Out / Total, raw counts or normalised to `[0, 1]` (the share
+  of the possible edges to other nodes, without self-loops), plus a deterministic `top_k`.
 - **Extended centrality** — with the default-OFF `centrality-extended` feature, exact
   unweighted Brandes betweenness, normalised harmonic closeness, and `core_number`
   (k-core decomposition, O(V + E)). All three treat each directed
   edge as an undirected connection; reciprocal edges and self-loops do not multiply paths.
   Harmonic closeness assigns unreachable nodes a zero contribution, so disconnected graphs
-  have finite scores.
+  have finite scores. Betweenness stays finite too, however many shortest paths there are.
 - **Community detection** — exact weakly-connected components (near-linear union-find) and
   a deterministic label-propagation heuristic; dense, ascending-order community ids.
 - **Directed topology** — with the default-OFF `topology` feature, iterative Tarjan
