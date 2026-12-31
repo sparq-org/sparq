@@ -81,6 +81,15 @@ fn each_solution_has_the_graphs_of_its_triples() {
             "SELECT ?x { ?x (:knows/:knows)+ :dan }",
             &["_:x: d1 d2 d3 d4 d5", "ben: d2 d3"],
         ),
+        // Every node of the data has a path of length zero to itself.
+        (
+            "SELECT ?x ?y { ?x :likes* ?y FILTER(?x = :dan) }",
+            &["dan dan: d3 d4", "dan tea: d4"],
+        ),
+        (
+            "SELECT ?x { ?x :likes* ?x FILTER(?x = :dan) }",
+            &["dan: d3 d4"],
+        ),
         // A blank node of the query can be any node.
         ("SELECT ?x { [] :knows ?y ; :likes ?x }", &["tea: d5"]),
         (
