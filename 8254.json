@@ -1,0 +1,14 @@
+{
+ "pr": 8254,
+ "sha": "756a132d14a3cf7a232f0b56195b7a87a3bd2308",
+ "title": "test(zk): notice planted faults in the composed circuits",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGHcYeSCgkLUr9C293LwnSnD",
+ "joined": "2026-12-31T02:39:29.236245+00:00",
+ "hold_from": "2026-12-31T02:39:29.236245+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
