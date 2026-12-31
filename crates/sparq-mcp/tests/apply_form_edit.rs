@@ -278,6 +278,9 @@ fn malformed_changes_and_options_are_tool_errors() {
         args[key] = bad;
         refused(&mut server, args, "");
     }
+    let mut args = edit(&[name("Anna")]);
+    args["based_on"] = json!("a form");
+    refused(&mut server, args, "argument `based_on` must be an object");
     for bad in [
         json!({"kind":"iri","value":"relative"}),
         json!({"kind":"literal","value":"x","dir":"rtl"}),

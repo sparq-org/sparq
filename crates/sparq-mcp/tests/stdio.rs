@@ -196,16 +196,16 @@ fn serve_rejects_an_oversized_request_line_and_keeps_serving() {
     assert!(resp.get("error").is_none(), "{resp}");
 }
 
-/// Fails once with `Interrupted` before each successful read, as a signal can do.
-struct Interrupted<'a>(&'a [u8], bool);
+/// Fails with an error of this kind before each successful read.
+struct Failing<'a>(std::io::ErrorKind, &'a [u8], bool);
 
-impl std::io::Read for Interrupted<'_> {
+impl std::io::Read for Failing<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.1 = !self.1;
-        if self.1 {
-            return Err(std::io::ErrorKind::Interrupted.into());
+        self.2 = !self.2;
+        if self.2 {
+            return Err(self.0.into());
         }
-        self.0.read(buf)
+        self.1.read(buf)
     }
 }
 
@@ -219,13 +219,23 @@ fn a_line_that_arrives_in_pieces_is_measured_and_read_as_a_whole() {
             ..Default::default()
         };
         let mut server = McpServer::with_config(Graph::default(), config);
-        let pieces = Interrupted(input.as_bytes(), false);
+        // A signal can interrupt a read, which is then tried again.
+        let pieces = Failing(std::io::ErrorKind::Interrupted, input.as_bytes(), false);
         let reader = std::io::BufReader::with_capacity(16, pieces);
         let mut out = Vec::new();
         sparq_mcp::serve(&mut server, reader, &mut out).expect("serve loop");
         let answer: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(answer.get("error").is_none(), accepted, "{answer}");
     }
+}
+
+#[test]
+fn a_failed_read_ends_the_loop_with_its_error() {
+    let mut server = McpServer::new(Graph::default());
+    let failing = Failing(std::io::ErrorKind::ConnectionReset, b"", false);
+    let reader = std::io::BufReader::new(failing);
+    let error = sparq_mcp::serve(&mut server, reader, Vec::new()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
 }
 
 #[test]
