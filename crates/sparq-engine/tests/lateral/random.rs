@@ -91,7 +91,8 @@ impl<'r> Writer<'r> {
         (0..1 + self.r.below(3) / 2)
             .map(|_| {
                 let p = if self.r.percent(88) { self.r.pick(&[":p", ":q", ":r"]) } else { self.r.pick(vars) };
-                format!("{} {p} {} . ", self.term(vars, NODES), self.term(vars, OBJECTS))
+                let s = if self.r.percent(6) { "[]" } else { self.term(vars, NODES) };
+                format!("{s} {p} {} . ", self.term(vars, OBJECTS))
             })
             .collect()
     }
@@ -127,7 +128,8 @@ impl<'r> Writer<'r> {
                 }
                 42..=51 => format!("OPTIONAL {{ {} }}", self.group(vars, depth - 1)),
                 52..=59 => {
-                    format!("{{ {} }} UNION {{ {} }}", self.group(vars, depth - 1), self.group(vars, depth - 1))
+                    let first = if self.r.percent(20) { String::new() } else { self.group(vars, depth - 1) };
+                    format!("{{ {first} }} UNION {{ {} }}", self.group(vars, depth - 1))
                 }
                 60..=66 if i > 0 => format!("MINUS {{ {} }}", self.group(vars, depth - 1)),
                 60..=73 => {
