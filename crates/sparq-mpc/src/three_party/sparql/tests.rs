@@ -1,4 +1,5 @@
 mod extended;
+mod mixed;
 
 use super::super::math::Stream;
 use super::super::run_in_process;
