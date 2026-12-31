@@ -5,11 +5,15 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
  "joined": "2026-12-31T04:39:33.488507+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
- "reruns": 0,
+ "hold_from": "2026-12-31T18:31:17.180511+00:00",
+ "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #8079, which is before it: both change crates/sparq-zk-compose/",
+ "note": "main changed one of its crates, so ci-fast was started again.",
  "side_check_ok": "",
- "state": "waiting"
+ "state": "waiting",
+ "requested": [
+  52902779689,
+  1
+ ]
 }
