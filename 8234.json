@@ -1,0 +1,14 @@
+{
+ "pr": 8234,
+ "sha": "68d12452e6c6fd08a4e2bd110dc4e9c2cd669957",
+ "title": "docs(zk): correct comments that call finished verifier work open",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGFcdXWassgvMbi3iYi4z9Ni",
+ "joined": "2026-12-31T02:49:45.981431+00:00",
+ "hold_from": "2026-12-31T02:49:45.981431+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
