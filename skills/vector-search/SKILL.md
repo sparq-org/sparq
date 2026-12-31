@@ -8,10 +8,9 @@ description: "Semantic / ANN vector search over a sparq RDF graph: build a memor
 `sparq-vectors` is an **opt-in** crate that adds embedding storage + nearest-neighbour
 (ANN) search to the sparq RDF engine. You store one f32 embedding per dictionary **term
 id** in a flat memory-mapped `.spqv` file, then query top-`k` by **cosine** with an exact
-scan, an in-RAM HNSW index, or a persistent on-disk DiskANN/Vamana graph — all
-cosine-identical so their scores are directly comparable. Embeddings are produced
-**out-of-process** (you supply the `Embedder`); the crate never runs a model and the
-default engine build does not even compile it.
+scan, an in-RAM HNSW index, or a persistent on-disk DiskANN/Vamana graph. All three
+report cosine scores. For text, supply an `Embedder` such as the local `HashEmbedder`
+or a remote provider. The default engine build does not compile this crate.
 
 ## Browser
 
@@ -34,8 +33,8 @@ the surface's existing query/ill-formed-input error policy.
 
 ## Quickstart
 
-`crates/sparq-vectors/Cargo.toml` (it consumes `sparq-core`; no features needed for the
-core flow):
+In a sibling crate under `crates/`, add these dependencies to `Cargo.toml`.
+The core flow needs no extra features.
 
 ```toml
 [dependencies]
@@ -596,10 +595,10 @@ length and declared shape are bounded against the actual file size before any bo
 Express nearest-neighbour search in plain SPARQL, mirroring `sparq-text`'s `text:` predicate:
 the rewrite runs the k-NN, inlines the hit nodes as a `VALUES` table at the spargebra-algebra
 level, and evaluates through the engine's prepared-query seam — so the **engine, planner,
-executor and lean wasm bundle are unchanged**. This is the **only** SPARQL-level hook, and it is
-**OFF by default**: the feature is the only thing that pulls `sparq-engine` into this crate, so
-without it `sparq-vectors` is a pure storage+ANN crate and the base query path carries zero
-`vec:` code (`cargo tree -p sparq-vectors` lists no `sparq-engine`/`spargebra`).
+executor and lean wasm bundle are unchanged**. The feature is **OFF by default**.
+It adds a direct dependency on `sparq-engine`. The separate `structure-shacl` feature
+pulls it in transitively. The default `cargo tree -p sparq-vectors` lists neither
+`sparq-engine` nor `spargebra`.
 
 ```toml
 sparq-vectors = { path = "../sparq-vectors", features = ["vec-predicate"] }
@@ -635,10 +634,9 @@ literal's dimension must match the store; any other `vec:` IRI is unknown. An ab
 seed IRI yields no rows. By default the unfiltered search is the **exact** full scan
 (deterministic, answer-exact — a fine default below ~10⁵ vectors), with top-k membership at a
 boundary score tie decided by ascending N-Triples codepoint order (VG-TIE-1, sq-tb9p0) so two
-answer-exact implementations return the same top-k set on the same store. The rule is fail-closed
-on the embeddable domain: a candidate containing a blank node (whose N-Triples label is
-document-local, so it has no stable key) is a hard query error wherever its term — not its score
-alone — would decide membership; IRIs, literals, and ground triple terms rank normally.
+answer-exact implementations return the same top-k set on the same store. A blank node
+in a selected term or in a tie spanning the cutoff is a hard query error because
+its N-Triples label is document-local. IRIs, literals and ground triple terms rank normally.
 
 **Approximate `vec:` for large stores (opt-in, ALSO `approx-ann`, sq-z589).** With BOTH
 `vec-predicate` *and* `approx-ann` on, `query_vec_approx` / `prepare_vec_approx` take an extra
@@ -697,12 +695,11 @@ let r = query_vec(&graph,
 ```
 
 The mask is exactly the set the engine binds to the neighbour variable when that connected
-sub-BGP is evaluated and the neighbour variable projected, so the filtered top-k is **identical to
-post-filtering the unfiltered top-k** by that same (now transitive) constraint — and therefore a
-subset of the unfiltered result. Boundary-score-tie membership in the admitted pool follows the
-same VG-TIE-1 N-Triples rule as the unfiltered path (`nearest_filtered_costed_tiebreak`,
-sq-tb9p0), with a node-seed excluded from the pool *before* the boundary is determined — so the
-post-filter equivalence holds exactly, ties included (VG-FILT-2 in answer-exact mode). A pattern **disconnected** from the neighbour variable (no
+sub-BGP is evaluated and the neighbour variable projected. Exact search filters the
+full ranking **before taking the top-k**. If the mask excludes the best hit, the next
+eligible hit can take its place. A node seed is excluded before resolving boundary
+ties by the same N-Triples rule as the unfiltered path (`nearest_filtered_costed_tiebreak`).
+A pattern **disconnected** from the neighbour variable (no
 shared-variable path) is excluded, so it never narrows the mask. Each `vec:` request in a BGP gets
 its **own** connected-component mask, derived independently. If the neighbour variable is
 **unconstrained** (no pattern mentions it) the search falls back to the plain unfiltered
@@ -796,10 +793,9 @@ assert_eq!(post, sparq_vectors::nearest_exact_filtered(&store, query, &mask, 10)
 gather into the mmap), post-filter streams `n` rows sequentially; a scattered row is modelled as
 `scatter_penalty ×` (default `2.0`) a sequential one. **Pre-filter iff `m · scatter_penalty ≤ n`** —
 default crossover ≈ half the store. `k`/`dim` cancel out of the exact-scan comparison (both branches
-do `dim`-width work per touched row, then take `k`), so they do not enter the crossover; they are
-surfaced in `CostEstimate` for a future approximate backend.
+do `dim`-width work per touched row, then take `k`). Of these two, `CostEstimate` records `k` only.
 
-**Why it is answer-safe.** `nearest_exact` returns a *complete* ranking of the store, so post-filtering
+**Why it is answer-safe.** Calling `nearest_exact` with `k = store.len()` returns a *complete* ranking of the store, so post-filtering
 it and pre-filtering the mask reduce to ranking the same admitted ids by the same comparator — the
 top-k is **byte-identical** (asserted in `tests/cost_model.rs`). There is **no over-fetch recall
 boundary** for this exact backend: a full ranking can only under-fill `k` when the mask admits fewer
@@ -877,11 +873,10 @@ let compacted = store.compact("graph.spqv", &graph)?;   // bound to graph's fing
 # Ok::<(), String>(())
 ```
 
-**Generation tie.** A delta carries the graph **generation** (the sq-32i5 fingerprint) it was built
-against; `apply_delta` rejects a delta whose generation differs from the receiving base, so its dict-ids
-can never mis-key onto a different graph. The persisted `.spqd` header carries that same generation, so
-`open_with_delta` routes the replay through `apply_delta` and a sidecar written against a *different*
-graph generation is rejected, never silently mis-keyed. **Durability (sq-7e50).** Two durability paths:
+**Generation tie.** `apply_delta` compares the delta's optional graph fingerprint
+with the base's. Both can be unbound. A match does not establish dictionary order.
+The persisted `.spqd` header carries the same fingerprint, so `open_with_delta`
+checks it on replay. **Durability (sq-7e50).** Two durability paths:
 `compact` materializes the delta into a fresh validated `.spqv`; `save_delta` persists the *delta itself*
 to a crash-durable `.spqd` (write-tmp + `fsync` + atomic rename) that `open_with_delta` replays on reopen
 — so incremental mutations survive a process restart with no compact. A truncated/torn sidecar is
@@ -1026,8 +1021,8 @@ split); the trainer sees **train only**. Only **non-schema relations** are predi
 so the closure axis is not distorted by trivially-derivable entailed types). The runnable ablation is
 `examples/kge_ablation.rs` (runs BOTH models, multi-seed; a real dataset goes behind
 `SPARQ_KGE_DATASET=/path/to/kg.nt`). **All numbers are INDICATIVE only** (the work-box is
-non-canonical) and are **never** baked into docs. **Adoption gate:** no prior is adopted from these
-synthetic, work-box, single-seed figures — adoption requires a **real dataset** (WN18RR/FB15k-237
+non-canonical) and are **never** baked into docs. **Adoption gate:** these synthetic runs
+cannot establish a prior. Adoption requires a **real dataset** (WN18RR/FB15k-237
 subset), on a **canonical machine**, under the **asymmetric model**, with **multi-seed** reporting.
 
 ### 14a. UFO/gUFO priors — answer-safe serve-time disjointness mask (opt-in, feature = `kge`)
@@ -1092,7 +1087,7 @@ Research-grade **Phase 4** of the provenance-driven GenAI-KB epic: derive a per-
 high-assurance fact contributes a full-strength training gradient and a low-assurance / low-source
 fact a down-weighted one (the CKRL confidence-weighted-loss move). `ProvenanceWeights` **mirrors
 `ShaclPriors`**: a read-only id-level scan of `pkg:confidence` / `pkg:assurance` /
-`prov:wasDerivedFrom` (the same terms the Phase-1 `sparq-nlq` join reads and the Phase-3 `pkg.ttl`
+`prov:wasDerivedFrom` (the same terms the Phase-1 `sparq-nlq` join reads and the Phase-3 [`pkg.ttl`](../../crates/sparq-kb/ontology/pkg/pkg.ttl)
 DQV terms declare) that pulls **no engine** — it consumes only `sparq-core`'s public id-scan API, so
 the `structure` feature stays lean.
 
@@ -1659,12 +1654,10 @@ gate/threshold outside its range, an all-zero/non-finite/duplicate-id input.
 
 ## Gotchas / feature flags / prerequisites
 
-- **Opt-in.** Only `sparq-terse` depends on `sparq-vectors` (optionally); the default engine
-  build does not compile it. The core Rust flow (store/ANN/embed) is a standalone library
-  over sparq-core's public read API — you wire it into application code yourself. The **one**
-  SPARQL-level integration is the optional `vec:` magic predicate (recipe 8 below), behind
-  the **non-default `vec-predicate`** feature; with it OFF this crate has zero `sparq-engine`
-  dependency and the base engine/core query path is byte-identical (see recipe 8). There is
+- **Opt-in.** `sparq-vectors-wasm` and optionally `sparq-terse` use `sparq-vectors`.
+  The default engine build does not compile it. The core Rust flow (store/ANN/embed)
+  is a standalone library over sparq-core's public read API. The SPARQL-level integration
+  is the optional `vec:` magic predicate behind `vec-predicate` (recipe 8). There is
   still no `SERVICE`/function binding. Predicate-constrained (filtered) ANN (recipe 9) is a
   separate **non-default `filtered-ann`** feature — also lean (no new dep, no engine pull).
 - **Incremental add/remove/update is the non-default `delta` feature (sq-pi44, persistence sq-7e50).**
@@ -1722,11 +1715,11 @@ gate/threshold outside its range, an all-zero/non-finite/duplicate-id input.
   dep). Approximate search is **APPROXIMATE** — recall < 1.0, NOT answer-exact (recipes 2 & 11);
   the dedup surface's recall gate is measured evidence against an exact oracle, not exactness.
 - **Reference-library verification (sq-6te5).** The recall floors are anchored not only against
-  this crate's own exact searcher but against an **established ANN library** (hnswlib/FAISS):
-  `tests/ref_lib_verify.rs` loads a committed fixture (`tests/fixtures/hnswlib_ref.tsv`, a REAL
-  hnswlib capture) and asserts (a) `nearest_exact` reproduces numpy's exact-kNN oracle exactly —
-  same metric, same corpus — and (b) sparq-vectors' DiskANN (and HNSW under `approx-ann`) clears
-  hnswlib's OWN recall on the shared oracle. **This runs in CI with no native deps** — the corpus
+  this crate's own exact searcher but against **hnswlib**.
+  `tests/ref_lib_verify.rs` uses the committed `tests/fixtures/hnswlib_ref.tsv` fixture.
+  It allows a tolerance for both the overlap of `nearest_exact` with NumPy's oracle
+  and the recall of DiskANN (and HNSW under `approx-ann`) relative to hnswlib.
+  **This runs in CI with no native deps** — the corpus
   is regenerated from a splitmix64 seed on both sides (bit-identical Python and Rust), so the
   fixture is just neighbour ids. The **live** hnswlib re-capture
   (`scripts/capture_hnswlib_ref.py`, needs numpy + hnswlib) is `#[ignore]`d / **gather-only**: run
@@ -1759,20 +1752,19 @@ gate/threshold outside its range, an all-zero/non-finite/duplicate-id input.
   `graph.named_graph(&name)` and build a store **per graph** (or over the default graph).
   Verbalization labels never cross graphs and there is no union-of-all-graphs mode — the
   quads are not merged for you. Because keys are dict ids and a named graph has its **own**
-  dictionary, a store is bound to **one** `Graph`: the per-named-graph store and the
-  default-graph store carry distinct fingerprints, so `check_graph` catches a cross-graph
-  mix-up.
+  dictionary, keep each store with its original graph. The fingerprint covers the
+  term set and triple count. Two graphs can match even when their ids differ.
+  Persist the graph with `Graph::save` and reuse it with `Graph::open` (`sparq-core` feature `mmap`).
 - **Dim must match.** `VectorStore::create(path, dim)` fixes `dim`; `embed_*` errors if
   `embedder.dim() != store.dim()`. `embed_labels`/`embed_entities` leave the store
-  **unfinalized** — call `store.finalize()` before opening/searching (or before a fresh
-  `VectorStore::open`).
+  **unfinalized**. Call `store.finalize()` before reopening the file. In-memory scans work before that.
 - **Degenerate vectors:** `put` rejects all-zero and non-finite vectors (cosine is
   undefined); a zero **query** returns no results from every searcher, so exact/HNSW/DiskANN
   agree on the degenerate case.
 - **HNSW is per-process.** `VectorIndex` is rebuilt from the mmap on `build` (~33–83 s for
   50k×32 on an M1). Use `DiskAnnIndex` for a persistent index that reopens with no rebuild;
   its **build** is single-threaded (slower than the rayon HNSW build) — only the **open** is
-  cheap. `ef_search` / `search_beam` must be ≥ the `k` you query.
+  cheap. Set HNSW `ef_search` at least as high as `k`. DiskANN raises `search_beam` to at least `k`.
 - **DiskANN honest scope:** `DiskAnnIndex` searches full-precision vectors straight from the
   mmap by default. The PQ-compressed in-RAM candidate cache that *full* DiskANN ranks on
   (`quant.rs`) exists, is tested, and **is now wired into** `search_slots` (sq-qamd / #620):
@@ -1783,8 +1775,8 @@ gate/threshold outside its range, an all-zero/non-finite/duplicate-id input.
   Without a PQ cache, search stays full-precision-from-mmap as above.
 - **Filtered ANN (`filtered-ann` feature):** predicate-constrained search returns only ids in the
   `IdMask`, and **every returned id is guaranteed in the mask**. An **empty** mask -> no results
-  (distinct from passing no mask = an unfiltered search); a **full** mask -> identical to the
-  unfiltered search. `DiskAnnIndex::nearest_filtered` is **exact** when it pre-filters (selective
+  (distinct from passing no mask = an unfiltered search). With a **full** mask, an exact scan
+  matches the unfiltered exact scan. `DiskAnnIndex::nearest_filtered` is **exact** when it pre-filters (selective
   mask) and **approximate** when it traverses (broad mask) — but pre-filter is exact, so erring
   toward it (the conservative default crossover) only costs mild throughput, never recall. The
   in-RAM `VectorIndex::nearest_filtered` is **always** the exact pre-filter (instant-distance
@@ -1794,8 +1786,8 @@ gate/threshold outside its range, an all-zero/non-finite/duplicate-id input.
 - **Canonical little-endian files.** `.spqv` readers support big-endian hosts by validating the
   complete LE container and swapping only its dense f32 region into aligned owned storage; `.spqv`
   writers remain little-endian-host only. `.spqg` still rejects big-endian hosts at create/open.
-- **Determinism:** ties break on ascending id (searchers) or first appearance (fusion);
-  HNSW/Vamana/PQ seeds are fixed by default so builds are reproducible.
+- **Determinism:** `nearest_exact` breaks ties by ascending id and fusion by first appearance.
+  Even with a fixed seed, parallel HNSW builds can produce different graphs.
 
 ## See also
 

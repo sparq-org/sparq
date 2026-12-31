@@ -55,7 +55,9 @@ let shacl = ix.to_shacl();                      // characteristic sets → SHACL
 # Ok::<(), String>(())
 ```
 
-NL→SPARQL, offline via a recorded fixture (the CI path):
+For offline replay, run from `crates/sparq-nlq` so the fixture path resolves.
+Set `text` to the contents of `bench/qlever-olympics/olympics.nt` from the repository
+root (see the [dataset instructions](../../bench/qlever-olympics/README.md)).
 
 ```rust
 use sparq_core::Graph;
@@ -392,10 +394,9 @@ match nlq.ask("a hard question") {
 **3b. Cite an answer from provenance (`--features citations`, default off).** When the
 graph carries PROV-O provenance (e.g. the PKG's Findings with `prov:wasDerivedFrom` +
 `dcterms:source` + `pkg:confidence`/`pkg:assurance`), `Answer::citations(&graph)` resolves
-each answer-row binding to a numbered footnote. Citations are **emitted from provenance,
-never generated** — every one resolves to a real in-graph source (resolution rate 1.0,
-zero fabricated refs), and a binding with no provenance is reported as "no source
-recorded", never guessed. sq-2489d.1
+each distinct IRI binding. Each distinct source link for that IRI, including its
+optional anchor, gets a numbered footnote.
+An IRI without provenance is reported as "no source recorded".
 
 ```rust
 let answer = nlq.ask("which findings are about the merge discipline?")?;
@@ -605,7 +606,7 @@ The **read-path** sibling of the terse write-path: where `K:`/`V()` help the age
 query, `sparq_vectors::compose` decides how an answer-row binding is *presented back*. It takes
 the IRIs the exact engine produced and renders each one under one of two views — `View::UriVisible`
 (the raw IRI, the NL→SPARQL incumbent) or `View::UriHidden` (a label/grounded view + a
-`ResolutionEcho`, so the IRI never reaches the agent). It reuses the `verbalize` label machinery
+`ResolutionEcho`, with a raw IRI fallback below the confidence floor). It reuses the `verbalize` label machinery
 (the feature implies `structure`), adds no new dependency, calls no model, and is **off the default
 build** (`compose` feature). sq-mztg8.1, design `research/fo-llm-bridge.md` §2.3/§3.3/§6.
 
@@ -657,7 +658,7 @@ in `bench/compose/RESULTS.md` and `bench/compose/k4/` (work-box, NON-CANONICAL).
   `sparq-nlq` explicitly. They depend only on `sparq-core`'s public scan API, so they
   work against every storage mode (raw, mmap'd, compressed).
 - **`live` feature (sparq-nlq).** OFF by default — without it there is no
-  `live::AnthropicLlm` and no network code. With it, `AnthropicLlm` reads
+  `live::AnthropicLlm`. This feature is independent of `nlq-endpoint`. `AnthropicLlm` reads
   `ANTHROPIC_API_KEY`, POSTs `https://api.anthropic.com/v1/messages` (blocking, 120 s
   timeout), default model `claude-sonnet-4-6` (configurable via `with_model`). CI
   only compile-checks this path; no test calls the network.
@@ -676,7 +677,7 @@ in `bench/compose/RESULTS.md` and `bench/compose/k4/` (work-box, NON-CANONICAL).
   `provenance` modules and `Answer::citations` are not compiled, and the lean loop carries
   zero provenance machinery. The renderer is read-only and **never invents a citation**:
   it emits only `prov:wasDerivedFrom` sources the graph actually asserts (so resolution
-  rate is 1.0 by construction), and reports un-sourced bindings as "no source recorded".
+  rate is 1.0 by construction), and reports un-sourced IRIs as "no source recorded".
   It works on any PROV-O-annotated graph; the PKG is the lowest-friction case.
 - **`citations` feature ALSO gates answer-qualification** (`qualify` module,
   `Nlq::ask_qualified`, `NlqConfig::qualify`). Reuses the SAME provenance join — no second
@@ -690,7 +691,8 @@ in `bench/compose/RESULTS.md` and `bench/compose/k4/` (work-box, NON-CANONICAL).
 - **`ReplayLlm` is exact-prompt match.** Prompts are deterministic functions of the
   graph + `NlqConfig` + examples, so a miss means the prompt template, the default
   `NlqConfig`, or the dataset drifted — re-record (e.g.
-  `cargo run -p sparq-nlq --example record_olympics --release`). The miss error
+  `cargo run -p sparq-nlq --example record_olympics --release`). Set `SPARQ_OLYMPICS_NT`
+  if the dataset is elsewhere. Without the file the recorder exits without writing. The miss error
   surfaces the question lines that *are* recorded.
 - **Generated SPARQL is untrusted.** `ask` always executes under a `QueryBudget`
   (default 10 s wall clock + 1M rows). Budget trips surface as `TurnOutcome::ExecError`
