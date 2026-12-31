@@ -5935,6 +5935,7 @@ dependencies = [
  "sparq-core",
  "sparq-engine",
  "sparq-engine-service",
+ "sparq-fedclient",
  "sparq-hdt",
  "sparq-reason",
  "sparq-reason-el",

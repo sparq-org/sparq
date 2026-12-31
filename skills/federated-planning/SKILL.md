@@ -168,6 +168,9 @@ if let Answer::Solutions(solutions) = federation.query("SELECT * { ?s ?p ?o } LI
 }
 ```
 
+From a terminal: `sparq-cli federate --source <url> --source <url> '<sparql>'`, with
+`--explain` for the steps ([`cli`](../cli/SKILL.md), opt-in feature `federate`).
+
 A `Member` can also be built by hand from any `FederatedSource`, for example an `Endpoint`
 over your own `Transport`.
 

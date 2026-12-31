@@ -54,11 +54,9 @@ cargo run --release -p sparq-cli --features ql -- query data.ttl turtle --reason
   itself included) as a standard-layout **HDT v1.0 archive** via `sparq-hdt`'s direct in-memory
   encoder; the output container is chosen by the output extension. HDT holds a single default
   graph: named graphs are dropped **loudly** (a stderr warning with the dropped counts).
-- **JSON-LD I/O is default-on** (sq-oy1f.4, user-prioritised epic sq-oy1f) — the
-  default CLI **reads** a JSON-LD document (`<in-fmt>` ∈ `jsonld` / `json-ld` / `application/ld+json`;
-  `@graph` named graphs are preserved as a dataset) AND **writes** one (the `jsonld*` out-formats
-  above), out of the box. This is a deliberate maintainer-directed exception to sparq's
-  opt-in-by-default principle. It stays toggleable: `--no-default-features --features mmap,mimalloc,dict-spill`
+- **JSON-LD I/O is default-on** (sq-oy1f.4): the CLI **reads** a JSON-LD document (`<in-fmt>` ∈ `jsonld` /
+  `json-ld` / `application/ld+json`; `@graph` named graphs are preserved as a dataset) and **writes** one
+  (the `jsonld*` out-formats above). `--no-default-features --features mmap,mimalloc,dict-spill`
   drops the JSON-LD parser and RDF/XML (such an input then errors, exit 2).
 - **RDF/XML input is default-on** (`rdfxml`) for every loading subcommand.
 - **`--reason <rdfs|owl-rl|n3>`** — opt-in forward-chaining materialization before query.
@@ -79,6 +77,8 @@ cargo run --release -p sparq-cli --features ql -- query data.ttl turtle --reason
   `owl:Thing` subject needs another class or role atom in its branch. Unsupported queries,
   rewritings exceeding 100,000 distinct CQs, a missing feature and `reason … ql` exit 2.
   Each consistency query gets a separate limit. Exceeding it leaves that axiom unchecked.
+- **`federate --source <url> … <query | ->`** (opt-in `federate`, workspace builds) answers one query over
+  several SPARQL endpoints as if their data were one dataset. `--explain` lists the requests instead.
 - **`tabular <csv[.gz|.zst|.bz2]> …`** *(opt-in `tabular` feature; sq-lsp7k.8)* —
   **materializing tabular→RDF import**: stream CSV rows through a direct mapping (subject IRI
   template `{col}`/`{_row}` via `--template`, per-column predicates, `xsd` datatype inference,

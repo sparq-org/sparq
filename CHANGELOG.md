@@ -85,6 +85,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-fedclient:** with `Federation::probing`, probes also find out which endpoints have
   triples for a pattern in a GRAPH, or in a query with FROM. Before, each endpoint was asked
   for all of them.
+- **sparq-cli:** `federate --source <url> --source <url> <sparql>` (feature `federate`, off by
+  default) answers a query over several SPARQL endpoints. `--explain` prints the requests, and
+  `--partial` goes on without the sources that fail.
 - **sparq-reason (N3):** a rule premise's own `@forAll` is supported in more places. Its
   atoms can be proved by separately quantified statements, its predicate can be a
   variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude
