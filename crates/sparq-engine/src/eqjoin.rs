@@ -1928,7 +1928,7 @@ mod tests {
             &format!(r#"{PFX} INSERT DATA {{ ex:s ex:p "hi"@en--ltr, "hi"@en--rtl, "hi"@fr }}"#),
         )
         .unwrap();
-        // A base direction makes another value. The keys leave that to the filter.
+        // The three share a key, and the check of each candidate finds the base direction.
         let rows = assert_on_off_equal(&g, &q);
         assert_eq!(rows.len(), 1);
         let oracle = q.replace(r#"?v = "hi"@EN"#, r#"!(?v != "hi"@EN)"#);

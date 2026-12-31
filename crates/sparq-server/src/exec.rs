@@ -182,14 +182,7 @@ impl PreparedRequest<'_> {
             return text.to_owned();
         }
 
-        // Display includes the rewritten dataset. VERSION labels live separately.
-        use std::fmt::Write;
-        let mut text = String::new();
-        for label in self.query.versions() {
-            writeln!(text, "VERSION \"{label}\"").expect("writing to a String");
-        }
-        write!(text, "{}", self.query.query()).expect("writing to a String");
-        text
+        sparq_engine::versioned_text(self.query.versions(), self.query.query())
     }
 }
 
@@ -291,7 +284,8 @@ pub enum UpdateDatasetError {
 ///   re-scoping that would copy nothing while `COPY` and `MOVE` still drop graphs.
 /// * Otherwise the override's `USING`/`USING NAMED` dataset is injected into every `DeleteInsert`
 ///   operation (data-only operations — `INSERT DATA`, `LOAD`, `CLEAR`, … — have no WHERE clause to
-///   re-scope and are left untouched), and the rewritten update is re-serialised for the engine.
+///   re-scope and are left untouched), and the rewritten update is re-serialised for the engine,
+///   with its `VERSION` announcements.
 ///
 /// sq-z33x.
 pub fn apply_update_dataset(
@@ -301,8 +295,9 @@ pub fn apply_update_dataset(
     if over.is_empty() {
         return Ok(update.to_string());
     }
-    let mut parsed: Update = sparq_engine::parse_update_rec2013(update)
-        .map_err(|e| UpdateDatasetError::Malformed(e.to_string()))?;
+    let (mut parsed, versions): (Update, _) =
+        sparq_engine::parse_versioned_update(SparqlParser::new(), update)
+            .map_err(|e| UpdateDatasetError::Malformed(e.to_string()))?;
     // §2.2: it is an error to supply the protocol params when ANY operation already names its WHERE
     // dataset in-string (USING / USING NAMED / WITH — all encoded as `using: Some(..)`).
     if parsed.operations.iter().any(|op| {
@@ -320,7 +315,7 @@ pub fn apply_update_dataset(
             *using = Some(dataset.clone());
         }
     }
-    Ok(parsed.to_string())
+    Ok(sparq_engine::versioned_text(&versions, &parsed))
 }
 
 #[cfg(test)]
@@ -587,18 +582,22 @@ mod tests {
     }
 
     #[test]
-    fn using_override_cannot_erase_unsupported_update_version() {
-        // Protocol dataset rewriting must reject before serialization
-        // could discard a VERSION announcement. Empty overrides retain text
-        // for the engine's same REC-only validation.
+    fn using_override_keeps_the_announced_version() {
         let over = UsingOverride { default: vec!["urn:g".into()], named: vec![] };
-        for label in ["1.2", "1.2-basic", "unknown"] {
-            let text = format!("VERSION '{label}' INSERT {{?s <urn:q> ?o}} WHERE {{?s <urn:p> ?o}}");
-            assert!(matches!(apply_update_dataset(&text, &over), Err(UpdateDatasetError::Malformed(_))));
-            let retained = apply_update_dataset(&text, &UsingOverride::default()).unwrap();
-            assert!(sparq_engine::parse_update_rec2013(&retained).is_err());
+        for over in [over, UsingOverride::default()] {
+            for labels in [&["1.1"][..], &["1.2"], &["1.2", "1.2-basic"], &["unknown"]] {
+                let announced: String = labels.iter().map(|l| format!("VERSION '{l}' ")).collect();
+                let text = format!("{announced}INSERT {{?s <urn:q> ?o}} WHERE {{?s <urn:p> ?o}}");
+                let out = apply_update_dataset(&text, &over).unwrap();
+                let (_, kept) =
+                    sparq_engine::parse_versioned_update(SparqlParser::new(), &out).unwrap();
+                assert_eq!(kept, labels, "{out}");
+                // The engine, which gets the text, refuses what it does not know.
+                let known = !labels.contains(&"unknown");
+                let update = sparq_engine::parse_update(&out, &Default::default());
+                assert_eq!(update.is_ok(), known, "{out}");
+            }
         }
-        assert!(apply_update_dataset("VERSION '1.1' INSERT {?s <urn:q> ?o} WHERE {?s <urn:p> ?o}", &over).is_ok());
     }
 
     #[test]

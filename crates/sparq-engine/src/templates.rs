@@ -280,11 +280,11 @@ impl Bound {
     /// string-driven execution path. Safe by construction: the parameter values were
     /// substituted STRUCTURALLY (the #901 algebra rewrite) and spargebra's serializer
     /// escapes every term, so the rendered text carries them as data — a hostile value
-    /// cannot re-enter as syntax.
+    /// cannot re-enter as syntax. The text keeps the VERSION announcements of the template.
     pub fn render(&self) -> String {
         match self {
-            Bound::Query(q) => q.source_query().to_string(),
-            Bound::Update(u) => u.update().to_string(),
+            Bound::Query(q) => crate::versioned_text(q.versions(), q.source_query()),
+            Bound::Update(u) => crate::versioned_text(u.versions(), u.update()),
         }
     }
 }

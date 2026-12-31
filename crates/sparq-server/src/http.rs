@@ -547,6 +547,16 @@ pub struct ServerConfig {
     /// this field is still present (so the config shape is stable) but inert: no
     /// federation code is compiled and a SERVICE clause errors at execution as before.
     pub service_allow: crate::service_config::ServiceAllowlist,
+    /// The hosts that `LOAD <http://…>` in an update may read from (`--load-allow`,
+    /// `SPARQ_LOAD_ALLOW`), with the syntax and the address checks of
+    /// [`service_allow`](Self::service_allow), but a list of its own. Empty by default: every
+    /// such `LOAD` is then a `403`.
+    #[cfg(feature = "load-http")]
+    pub load_allow: crate::service_config::ServiceAllowlist,
+    /// The most bytes that the documents of one update may have together (`--load-max-bytes`,
+    /// `SPARQ_LOAD_MAX_BYTES`).
+    #[cfg(feature = "load-http")]
+    pub load_max_bytes: u64,
     /// The JSON-LD contexts and frames a request may name in a `Link` header, by IRI
     /// (`--jsonld-document`). Empty by default: a request that names one is then a `400`.
     /// The server never fetches a context.
@@ -996,6 +1006,10 @@ impl Default for ServerConfig {
             auth_token_read: false,
             // sq-4w18: safe default — empty allowlist = deny ALL SERVICE.
             service_allow: crate::service_config::ServiceAllowlist::default(),
+            #[cfg(feature = "load-http")]
+            load_allow: crate::service_config::ServiceAllowlist::default(),
+            #[cfg(feature = "load-http")]
+            load_max_bytes: 64 << 20,
             #[cfg(feature = "jsonld")]
             jsonld_documents: crate::jsonld::JsonLdDocuments::default(),
             // sq-9xoh: no per-request override by default — every request uses the
@@ -1332,6 +1346,15 @@ impl ServerConfig {
             cfg.service_allow
                 .add_many(&v)
                 .map_err(|e| format!("SPARQ_SERVICE_ALLOW: {e}"))?;
+        }
+        #[cfg(feature = "load-http")]
+        {
+            if let Ok(v) = std::env::var("SPARQ_LOAD_ALLOW") {
+                cfg.load_allow.add_many(&v).map_err(|e| format!("SPARQ_LOAD_ALLOW: {e}"))?;
+            }
+            if let Some(n) = env_parse::<u64>("SPARQ_LOAD_MAX_BYTES") {
+                cfg.load_max_bytes = n;
+            }
         }
         // sq-o7o0: first-party CORS origin allowlist baseline from
         // SPARQ_CORS_ALLOW_ORIGIN (comma/whitespace-separated). The binary then ADDS any
@@ -2161,6 +2184,9 @@ const SHACL_GUARD_UNEVALUABLE_PREFIX: &str = "\u{1}shacl-guard-unevaluable\u{1}"
 pub(crate) enum WriteOp {
     /// SPARQL Update text.
     Sparql(String),
+    /// SPARQL Update text, and the documents that its `LOAD` operations read.
+    #[cfg(feature = "load-http")]
+    Load(String, sparq_engine::LoadedDocuments),
     /// A Solid N3 Patch, resolved against the store when the writer gets to it.
     #[cfg(feature = "n3-patch")]
     N3Patch(Box<crate::n3_patch::GraphPatch>),
@@ -2171,6 +2197,8 @@ impl WriteOp {
     fn text(&self) -> &str {
         match self {
             WriteOp::Sparql(update) => update,
+            #[cfg(feature = "load-http")]
+            WriteOp::Load(update, _) => update,
             #[cfg(feature = "n3-patch")]
             WriteOp::N3Patch(patch) => &patch.text,
         }
@@ -2333,6 +2361,32 @@ impl DurableStore {
 }
 
 impl ServerApplier {
+    /// Applies a SPARQL Update to the working copy of a batch.
+    ///
+    /// (Copilot PR#80) When mirroring durably, CAPTURE the resolved effect log of
+    /// the in-memory application so the durable graph can replay the EXACT committed delta —
+    /// never re-executing the (possibly non-deterministic / side-effecting) update text. With
+    /// no durable mirror this is `update_in_place_with_budget` exactly as before (no capture).
+    fn apply_sparql(
+        &mut self,
+        working: &mut Graph,
+        update: &str,
+        budget: &QueryBudget,
+    ) -> Result<(), String> {
+        let Some(d) = &mut self.durable else {
+            return with_engine_scope(&self.config, || {
+                sparq_engine::update_in_place_with_budget(working, update, budget)
+            });
+        };
+        let effects = with_engine_scope(&self.config, || {
+            sparq_engine::update_in_place_capturing(working, update, budget)
+        })?;
+        // Record for the durable mirror ONLY after it applied cleanly in memory — a
+        // rejected update is never persisted (it is not published either).
+        d.batch.extend(effects);
+        Ok(())
+    }
+
     fn new(config: Arc<ServerConfig>) -> Self {
         Self {
             inner: GraphApplier::default(),
@@ -2423,23 +2477,12 @@ impl ApplyUpdates for ServerApplier {
         // Records on drop: a failed update is not replayed.
         let slow = self.slow_queries.get().map(|log| log.time_update(update.text()));
         match update {
-            // (Copilot PR#80) When mirroring durably, CAPTURE the resolved effect log of
-            // the in-memory application so the durable graph can replay the EXACT committed delta —
-            // never re-executing the (possibly non-deterministic / side-effecting) update text. With
-            // no durable mirror this is `update_in_place_with_budget` exactly as before (no capture).
-            WriteOp::Sparql(update) => {
-                if let Some(d) = &mut self.durable {
-                    let effects = with_engine_scope(&self.config, || {
-                        sparq_engine::update_in_place_capturing(working, update, &budget)
-                    })?;
-                    // Record for the durable mirror ONLY after it applied cleanly in memory — a
-                    // rejected update is never persisted (it is not published either).
-                    d.batch.extend(effects);
-                } else {
-                    with_engine_scope(&self.config, || {
-                        sparq_engine::update_in_place_with_budget(working, update, &budget)
-                    })?;
-                }
+            WriteOp::Sparql(update) => self.apply_sparql(working, update, &budget)?,
+            #[cfg(feature = "load-http")]
+            WriteOp::Load(update, documents) => {
+                sparq_engine::with_loaded_documents(documents, || {
+                    self.apply_sparql(working, update, &budget)
+                })?;
             }
             #[cfg(feature = "n3-patch")]
             WriteOp::N3Patch(patch) => {
@@ -3577,6 +3620,12 @@ impl AppState {
         // default-graph / dynamically-scoped writes still fall back to the global pod
         // (conservative, never under-invalidating). See [`touched_pods`].
         let touched = touched_pods(sparql);
+        // Before the writer gets the update, so that no other update waits for the network, and
+        // a replayed batch doesn't fetch them again.
+        #[cfg(feature = "load-http")]
+        if let Some(documents) = crate::load_http::read_documents(&self.config, sparql)? {
+            return self.submit_write(WriteOp::Load(sparql.to_string(), documents), touched);
+        }
         self.submit_write(WriteOp::Sparql(sparql.to_string()), touched)
     }
 
@@ -7345,6 +7394,8 @@ pub(crate) fn make_budget(config: &ServerConfig, apply_max_results: bool) -> Que
         strict_numeric_capacity: false, // Proof-only numeric capacity is opt-in.
         canonical_answers: false,
         ebv_semantics: None, // Retain an announced version, otherwise REC 2013.
+        exists_semantics: None, // As above.
+        equality_semantics: None, // As above.
         cancel: None,
     }
 }
@@ -7372,6 +7423,8 @@ fn update_budget(config: &ServerConfig) -> QueryBudget {
         strict_numeric_capacity: false, // Proof-only numeric capacity is opt-in.
         canonical_answers: false,
         ebv_semantics: None, // Retain an announced version, otherwise REC 2013.
+        exists_semantics: None, // As above.
+        equality_semantics: None, // As above.
         cancel: None,
     }
 }
@@ -7467,7 +7520,7 @@ pub(crate) enum UpdateOutcome {
 /// at *coarse* sites (operator entry / per outer-loop iteration), so a single uninstrumented
 /// stretch can overrun the deadline before the next check — this await then answers 503 on
 /// time while the writer thread keeps running to its next budget check and discards the
-/// result; (2) the non-WHERE operations (INSERT/DELETE DATA, CLEAR/DROP/CREATE/LOAD) do not
+/// result; (2) the non-WHERE operations (INSERT/DELETE DATA, CLEAR/DROP/CREATE) do not
 /// consult the budget (they are bounded by operand size, already capped by `--max-body-bytes`);
 /// (3) updates are *sequenced* on a single writer, so a long-running update blocks the queue
 /// behind it until it finishes — this *await* cap bounds the client's own wait, not the writer's
@@ -9333,6 +9386,10 @@ pub(crate) fn engine_error_response(e: &str, config: &ServerConfig, apply_max_re
 /// hit (the memory cap / deadline tripped inside a `DELETE/INSERT … WHERE`) is a 413 / 503,
 /// exactly like a query; any other rejection (parse / semantic error) is the client's 400.
 fn update_rejection_response(e: &str, config: &ServerConfig) -> Response {
+    #[cfg(feature = "load-http")]
+    if let Some(response) = crate::load_http::rejection(e, config) {
+        return response;
+    }
     #[cfg(feature = "n3-patch")]
     if let Some(response) = crate::n3_patch::rejection(e) {
         return response;
@@ -14679,6 +14736,25 @@ mod from_env_tests {
             cfg.service_allow.engine_entries().contains(&"api.example.org".to_string()),
             "SPARQ_SERVICE_ALLOW must allowlist api.example.org",
         );
+    }
+
+    #[cfg(feature = "load-http")]
+    #[test]
+    fn from_env_reads_the_load_options() {
+        let _env = env_guard();
+        assert!(ServerConfig::default().load_allow.is_empty());
+        std::env::set_var("SPARQ_LOAD_ALLOW", "data.example.org, *.example.net:443");
+        std::env::set_var("SPARQ_LOAD_MAX_BYTES", "1000");
+        let read = ServerConfig::from_env();
+        std::env::set_var("SPARQ_LOAD_ALLOW", "*");
+        let invalid = ServerConfig::from_env();
+        std::env::remove_var("SPARQ_LOAD_ALLOW");
+        std::env::remove_var("SPARQ_LOAD_MAX_BYTES");
+        let config = read.unwrap();
+        assert_eq!(config.load_allow.engine_entries(), ["data.example.org", ".example.net:443"]);
+        assert!(config.service_allow.is_empty());
+        assert_eq!(config.load_max_bytes, 1000);
+        assert!(invalid.err().unwrap().starts_with("SPARQ_LOAD_ALLOW: invalid host pattern"));
     }
 
     #[test]

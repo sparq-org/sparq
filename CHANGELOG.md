@@ -63,6 +63,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GeoIndex::build_with_predicates` lets layers keep their own serialization
   predicates. Existing providers can decline the new operation by default (#2756).
 
+- **`LATERAL`** (SEP-0006) evaluates its right side for each solution of the left side, for
+  example to find the first few members of each group. The parser already accepted it. It works
+  in queries, updates and around `SERVICE`. The npm packages don't have it yet: the feature
+  `lateral` of `sparq-wasm` adds it to a build of your own (#8082).
+- **`EXISTS` as SPARQL 1.2 defines it**, for queries that start with `VERSION "1.2"`. Each group
+  inside starts with the tested solution, so both sides of a `MINUS` there have its variables. In
+  Rust, `QueryBudget::exists_semantics` selects the rule too. All other queries keep the rule of
+  2013 (#8181).
+- **`VERSION "1.2"` in SPARQL Update** selects the rules of SPARQL 1.2 for `WHERE`, as it does
+  for queries. Before, the engine and the server refused such an update. The label may also stand
+  before a later operation of the request. In Rust, `update_with_budget` takes the rules without a
+  label, and `parse_update` and `QueryBudget::with_versions` serve callers with their own parser.
+  Rendered templates now keep their `VERSION` (#8252).
+- **`=` between values of different kinds is false in SPARQL 1.2.** After `VERSION "1.2"`,
+  `1 = "a"` is false and no longer an error, so `FILTER(?x != 1)` and `NOT IN` keep strings, dates
+  and booleans. In Rust, `QueryBudget::equality_semantics` selects the rule too. All other requests
+  keep the error, as SPARQL 1.1 says (#8252).
+- **`LOAD <http://…>`** and `https://` in updates, for builds with the feature `load-http` of
+  `sparq-engine` or `sparq-server`, which is off by default. Only hosts that the caller names can
+  be reached (`with_load_http` in Rust, `--load-allow` for the server), with the address checks of
+  `SERVICE`. The size of the documents and the time are limited (#8083).
+
 - **OWL 2 QL query rewriting** is available in workspace builds of `sparq-cli` with
   `--features ql`. Use `query <file> <format> --reason ql '<sparql>'` for conjunctive
   SELECT and ASK queries, including unions. The CLI checks consistency and runs the
@@ -117,6 +139,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`LOAD` keeps named graphs**, as SPARQL 1.2 Update says: without `INTO GRAPH`, the graphs of a
+  TriG, N-Quads or JSON-LD document go to the graphs of the same names. With `INTO GRAPH`, a
+  document that has named graphs is now an error. Before, the triples of all its graphs went to one
+  graph (#8158).
+- **Large updates in place are much faster.** A big `LOAD`, `INSERT` or `DELETE` now takes time in
+  proportion to its size, also when it writes many graphs, and no longer to the square of it
+  (#8165).
 - **sparq-engine, sparq-server, sparq-mcp:** the triples of a `CONSTRUCT` or `DESCRIBE`
   now count against the row and byte limits. `--max-results`, `--max-query-rows` and
   `--max-query-bytes` can therefore refuse a graph result that passed before.
@@ -375,7 +404,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **sparq-engine:** `=` and `<` compare `xsd:hexBinary` and `xsd:base64Binary` values by their bytes. They compared the
   text, so `"FF"^^xsd:hexBinary` was not equal to `"ff"^^xsd:hexBinary`.
-
 - **sparq-lws-core (`odrl-authz`):** an attached policy that prohibits reading a document also closes its old versions and its
   trashed copy.
 

@@ -304,6 +304,20 @@ fn recursive_triple_comparisons_and_unrecognized_datatypes() {
             None
         ]]
     );
+    // An ill-formed literal has no value, so it isn't known to differ from a number.
+    let query = r#"SELECT ("x"^^xsd:dateTime = 1 AS ?time) ("x"^^xsd:date = 1 AS ?day)
+        ("2020-01-02"^^xsd:date = 1 AS ?known) {}"#;
+    assert_eq!(run(&graph, query, &canonical()), [vec![None, None, boolean(false)]]);
+}
+
+/// A stored term is not equal to itself only because it is stored once.
+#[test]
+fn a_stored_triple_term_with_nan() {
+    let data = r#"<urn:s> <urn:p> <<( <urn:s> <urn:p> "NaN"^^<http://www.w3.org/2001/XMLSchema#double> )>> ."#;
+    let graph = Graph::load_str(data, "nt").unwrap();
+    let query = "SELECT (?o = ?o AS ?eq) (?o != ?o AS ?ne) { ?s ?p ?o }";
+    assert_eq!(run(&graph, query, &canonical()), [vec![boolean(false), boolean(true)]]);
+    assert_eq!(run(&graph, query, &QueryBudget::default()), [vec![boolean(true), boolean(false)]]);
 }
 
 #[test]

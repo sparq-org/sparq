@@ -452,6 +452,9 @@ pub(super) fn eval_exists_inner(
             inner_local.correlation.insert(variable.clone(), std::sync::Arc::new(term));
         }
     }
+    if context::needed(local, inner) {
+        return context::exists(graph, &mut inner_local, inner);
+    }
 
     let correlated = inner_local
         .correlation
@@ -1069,8 +1072,8 @@ pub(super) enum LitKind<'a> {
     Binary(Option<Binary<'a>>),
     /// Another XSD datatype (anyURI, token, …): (datatype IRI, lexical).
     OtherXsd(&'a str, &'a str),
-    /// Language-tagged: (lowercased tag, base direction, value).
-    Lang(String, Option<oxrdf::BaseDirection>, &'a str),
+    /// Language-tagged: (lowercased tag, value, base direction).
+    Lang(String, &'a str, Option<oxrdf::BaseDirection>),
     /// A literal of a NON-XSD (unknown) datatype: open-world, never decidable.
     Unknown,
     NotLiteral,
@@ -1085,7 +1088,7 @@ pub(super) fn lit_kind(v: &Value) -> LitKind<'_> {
                 if l.direction().is_some() && budget::canonical_answers() {
                     return LitKind::Unknown;
                 }
-                return LitKind::Lang(tag.to_ascii_lowercase(), l.direction(), l.value());
+                return LitKind::Lang(tag.to_ascii_lowercase(), l.value(), l.direction());
             }
             let dt = l.datatype();
             if is_numeric_dt(l) {
@@ -1143,31 +1146,20 @@ pub(super) fn is_nan_lexical(value: &str, datatype: &str) -> bool {
 /// SPARQL `=` (and, negated, `!=`) as a three-valued result: `Some(true/false)` for a
 /// decided comparison, `None` for a type error. OPEN-WORLD rules: identical terms are
 /// equal regardless of datatype; non-literal terms decide by identity; within a
-/// comparable literal family the VALUES decide; a language-tagged literal is KNOWN
-/// different from any non-language literal; everything else — unknown datatypes,
-/// ill-formed lexicals, cross-family pairs — is a TYPE ERROR (`"a"^^ex:dt != "b"^^ex:other`
-/// filters the row out rather than evaluating to true).
+/// comparable literal family the VALUES decide. [`equal_across`] decides the other pairs.
 pub(super) fn values_equal(x: &Value, y: &Value) -> Option<bool> {
     check_comparison_capacity(x, y);
     if matches!(x, Value::Unbound | Value::Error) || matches!(y, Value::Unbound | Value::Error) {
         return None;
     }
     if let (Value::Term(p), Value::Term(q)) = (x, y) {
-        if p == q && !(matches!(p, Term::Triple(_)) && budget::canonical_answers()) {
+        if let (Term::Triple(a), Term::Triple(b)) = (p, q) {
+            return triples_equal(a, b);
+        }
+        if p == q {
             // sameTerm decides even for unknown datatypes, except a float/double NaN:
             // op:numeric-equal(NaN, NaN) is false in both capacity modes.
             return Some(!term_is_nan_literal(p));
-        }
-        // RDF 1.2 triple terms compare componentwise, with VALUE equality on the
-        // objects (`<<(:a :b 01)>> = <<(:a :b 1)>>` is true). An undecided component is
-        // an error even when another component differs.
-        if let (Term::Triple(a), Term::Triple(b)) = (p, q) {
-            let same = a.subject == b.subject && a.predicate == b.predicate;
-            // Within a triple term `NaN` is the same value as itself (`sameValue` in SPARQL 1.2).
-            if !budget::canonical_answers() && term_is_nan_literal(&a.object) && term_is_nan_literal(&b.object) {
-                return Some(same);
-            }
-            return values_equal(&Value::Term(a.object.clone()), &Value::Term(b.object.clone())).map(|o| o && same);
         }
         if !matches!(p, Term::Literal(_)) || !matches!(q, Term::Literal(_)) {
             return Some(false); // IRI / bnode: identity decides
@@ -1181,14 +1173,14 @@ pub(super) fn values_equal(x: &Value, y: &Value) -> Option<bool> {
         return Some(false);
     }
     use LitKind::*;
-    match (ka, kb) {
-        (Num(Some(a)), Num(Some(b))) => Some(comparison_num_cmp(a, b) == Some(Ordering::Equal)),
+    match (&ka, &kb) {
+        (Num(Some(a)), Num(Some(b))) => Some(comparison_num_cmp(*a, *b) == Some(Ordering::Equal)),
         (Num(_), Num(_)) => exact_value_cmp(x, y).map(|o| o == Ordering::Equal),
         (Str(a), Str(b)) => Some(a == b),
         (Bool(Some(a)), Bool(Some(b))) => Some(a == b),
         (Bool(_), Bool(_)) => None,
         (DateTime(a), DateTime(b)) | (Date(a), Date(b)) => {
-            compare_time(x, y, a, b).map(|o| o == Ordering::Equal)
+            compare_time(x, y, *a, *b).map(|o| o == Ordering::Equal)
         }
         // date and dateTime values are disjoint -> known different.
         // An ill-formed operand (e.g. a timezone-free dateTimeStamp) is not a value: error.
@@ -1196,13 +1188,52 @@ pub(super) fn values_equal(x: &Value, y: &Value) -> Option<bool> {
         // Nor is it known different from a language-tagged literal (#3902): still an error.
         (DateTime(None) | Date(None) | OtherTime(None) | Binary(None), _)
         | (_, DateTime(None) | Date(None) | OtherTime(None) | Binary(None)) => None,
-        (OtherTime(Some(a)), OtherTime(Some(b))) => a.equals(b),
-        (Binary(Some(a)), Binary(Some(b))) => a.compare(b).map(|o| o == Ordering::Equal),
-        // A language-tagged literal equals only a literal with the same (ci) tag and direction.
-        (Lang(t1, d1, v1), Lang(t2, d2, v2)) => Some(t1 == t2 && d1 == d2 && v1 == v2),
-        (Lang(..), _) | (_, Lang(..)) => Some(false),
+        (OtherTime(Some(a)), OtherTime(Some(b))) => a.equals(*b).or_else(|| equal_across(x, &ka, y, &kb)),
+        (Binary(Some(a)), Binary(Some(b))) => match a.compare(*b) {
+            Some(order) => Some(order == Ordering::Equal),
+            None => equal_across(x, &ka, y, &kb),
+        },
+        // A language-tagged literal equals only a literal with the same (ci) tag and the same
+        // direction, if any.
+        (Lang(t1, v1, d1), Lang(t2, v2, d2)) => Some(t1 == t2 && v1 == v2 && d1 == d2),
         (OtherXsd(d1, l1), OtherXsd(d2, l2)) if d1 == d2 => Some(l1 == l2),
-        // Cross-family, unknown datatypes, unknown XSD pairings: open world -> error.
+        _ => equal_across(x, &ka, y, &kb),
+    }
+}
+
+/// `=` of two triple terms (RDF 1.2), as `sameValue` of SPARQL 1.2 has it: component by
+/// component, with the values of the objects, so `<<( :s :p 01 )>>` equals `<<( :s :p 1 )>>`. An
+/// undecided pair of components is an error, even if another pair differs.
+fn triples_equal(mut a: &oxrdf::Triple, mut b: &oxrdf::Triple) -> Option<bool> {
+    let mut same = true;
+    loop {
+        same &= a.subject == b.subject && a.predicate == b.predicate;
+        match (&a.object, &b.object) {
+            (Term::Triple(x), Term::Triple(y)) => (a, b) = (x, y),
+            // `NaN` is the same value as itself here, but not in canonical answers.
+            (x, y) if !budget::canonical_answers() && term_is_nan_literal(x) && term_is_nan_literal(y) => return Some(same),
+            (x, y) => {
+                let equal = values_equal(&Value::Term(x.clone()), &Value::Term(y.clone()));
+                return equal.map(|o| o && same);
+            }
+        }
+    }
+}
+
+/// `=` of two different literals that no operator compares, because of their datatypes.
+/// Here the versions of SPARQL differ, see [`EqualitySemantics`](crate::EqualitySemantics).
+#[cold]
+fn equal_across(x: &Value, kx: &LitKind, y: &Value, ky: &LitKind) -> Option<bool> {
+    let tagged = matches!(kx, LitKind::Lang(..)) || matches!(ky, LitKind::Lang(..));
+    if budget::dialect().equality == crate::EqualitySemantics::Rec2013 {
+        // OPEN WORLD: an error, so `"a"^^ex:dt != "b"^^ex:other` filters the row out. Only a
+        // language-tagged literal is KNOWN to differ from any other.
+        return tagged.then_some(false);
+    }
+    match (recognized_family(x, kx), recognized_family(y, ky)) {
+        (Some(a), Some(b)) => (a != b).then_some(false),
+        // An unknown datatype has no values with a language, as before.
+        _ if tagged && (matches!(kx, LitKind::Unknown | LitKind::OtherXsd(..)) || matches!(ky, LitKind::Unknown | LitKind::OtherXsd(..))) => Some(false),
         _ => None,
     }
 }
@@ -1221,7 +1252,7 @@ pub(super) fn value_compare_strict(x: &Value, y: &Value) -> Option<Ordering> {
         // SPARQL maps no ordering operator to these kinds.
         (Lang(..), Lang(..)) | (OtherXsd(..), OtherXsd(..)) if budget::canonical_answers() => None,
         // Same language tag and direction: compare values (the suites' lenient extension).
-        (Lang(t1, d1, v1), Lang(t2, d2, v2)) if t1 == t2 && d1 == d2 => Some(v1.cmp(v2)),
+        (Lang(t1, v1, d1), Lang(t2, v2, d2)) if t1 == t2 && d1 == d2 => Some(v1.cmp(v2)),
         (OtherTime(Some(a)), OtherTime(Some(b))) => a.compare(b),
         // Same other-XSD datatype: lexical order.
         (OtherXsd(d1, l1), OtherXsd(d2, l2)) if d1 == d2 => Some(l1.cmp(l2)),
@@ -1239,20 +1270,29 @@ fn binary_cmp(x: &Value, y: &Value) -> Option<Ordering> {
     }
 }
 
-/// The value space of a well-typed literal of a recognized datatype. The spaces
-/// are disjoint, so literals of two families are known to differ.
-fn recognized_family(v: &Value, kind: &LitKind) -> Option<u8> {
+/// The value space of a well-typed literal of a recognized datatype, named after one of its
+/// datatypes. The spaces are disjoint, so literals of two families are known to differ.
+fn recognized_family<'a>(v: &'a Value, kind: &LitKind<'a>) -> Option<&'a str> {
     let valid_time = |time: &Option<ExactTimeline>| {
         time.is_some()
             || matches!(v, Value::Term(Term::Literal(l)) if crate::canonical::instant(l.as_ref()).is_some())
     };
+    let datatype = || match v {
+        Value::Term(Term::Literal(l)) => Some(l.datatype().as_str()),
+        _ => None,
+    };
     match kind {
-        LitKind::Num(n) if n.is_some() || beyond_tower_lexical(v).is_some() => Some(0),
-        LitKind::Str(_) => Some(1),
-        LitKind::Bool(Some(_)) => Some(2),
-        LitKind::DateTime(t) if valid_time(t) => Some(3),
-        LitKind::Date(t) if valid_time(t) => Some(4),
-        LitKind::Lang(..) => Some(5),
+        LitKind::Num(n) if n.is_some() || beyond_tower_lexical(v).is_some() => Some("decimal"),
+        LitKind::Str(_) => Some("string"),
+        LitKind::Bool(Some(_)) => Some("boolean"),
+        LitKind::DateTime(t) if valid_time(t) => Some("dateTime"),
+        LitKind::Date(t) if valid_time(t) => Some("date"),
+        LitKind::Lang(..) => Some("langString"),
+        // xsd:dayTimeDuration and xsd:yearMonthDuration are subtypes of xsd:duration.
+        LitKind::OtherTime(Some(_)) => datatype().map(|d| if d.ends_with("Duration") { "duration" } else { d.rsplit('#').next().unwrap_or(d) }),
+        LitKind::Binary(Some(_)) => datatype(),
+        // Any text is a well-formed xsd:anyURI.
+        LitKind::OtherXsd(d, _) if *d == xsd::ANY_URI.as_str() => Some(d),
         _ => None,
     }
 }
@@ -2391,7 +2431,8 @@ pub(super) fn equal_compiled(
     #[cfg(feature = "id-filter-fastpath")]
     if !budget::temporal_capacity_active() {
         if let (Some(ida), Some(idc)) = (operand_single_id(graph, row, a), operand_single_id(graph, row, c)) {
-            if ida != NO_ID && ida == idc && !id_is_nan_literal(graph, local, ida) {
+            // Canonical answers look into a triple term, where `NaN` differs from itself.
+            if ida != NO_ID && ida == idc && !budget::canonical_answers() && !id_is_nan_literal(graph, local, ida) {
                 return Ok(Value::Bool(true));
             }
         }

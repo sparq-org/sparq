@@ -348,11 +348,14 @@ embedders get the gate too. The bind posture (sq-o4qf) now refuses a non-loopbac
 bind unless `--allow-remote` is set OR the whole surface is authenticated
 (`--auth-token` AND `--auth-token-read`) — a write-token alone still leaves reads
 open, so it is not sufficient on its own; even an allowed remote bind warns. Update
-*write* via `LOAD` is constrained separately (only `file://`, default-disabled
+*write* via `LOAD` is constrained separately (by default only `file://`, disabled
 unless `with_load_base` installs an allowlisted, canonicalized, containment-checked
 base dir — `crates/sparq-engine/src/update.rs`; the server never calls
 `with_load_base`, so `file://` LOAD always fails), so SSRF via `LOAD` is *not*
-reachable.
+reachable. A build with the opt-in feature `load-http` also reads `http://` and
+`https://`, but only from hosts in `--load-allow` / `SPARQ_LOAD_ALLOW` (empty by
+default), with the address checks of `SERVICE` for each redirect too
+(`crates/sparq-engine-service/src/document.rs`) and a limit on size and time.
 *RESIDUAL GAP:* the gate is a single shared secret (no per-user identity / scopes
 / TLS of its own — deliver it over TLS via a proxy, and use a real authz layer
 such as `sparq-solid` for per-user authz), and the `/subscriptions` WebSocket

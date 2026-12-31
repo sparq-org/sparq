@@ -23,8 +23,8 @@ curl --compressed -G http://127.0.0.1:3030/sparql \
   --data-urlencode 'query=SELECT * WHERE { ?s ?p ?o }'
 ```
 
-Query VERSION metadata survives protocol dataset overrides and prepared
-execution. The query engine resolves its [scoped EBV rules](../sparql-query/ebv-dialects.md);
+The `VERSION` announcement of a query or an update survives protocol dataset overrides and
+prepared execution. The query engine resolves its [scoped rules for EBV, EXISTS and equality](../sparql-query/ebv-dialects.md);
 this is not a full SPARQL 1.2 protocol or language conformance claim.
 
 ## Quickstart
@@ -212,7 +212,7 @@ Library surface re-exported from `sparq_server` (behind the default `server` fea
   max_query_bytes: Option<usize>,
   max_decompress_ratio: usize, max_subscriptions: usize, max_subscriptions_per_conn: usize,
   verbose: bool, redact_logs: bool, allow_remote: bool, auth_token: Option<String>, auth_token_read: bool,
-  service_allow: ServiceAllowlist, /* + time_travel_* / facets / complete under their features, + audit_log under audit-log feature */ }` with
+  service_allow: ServiceAllowlist, /* + load_allow and load_max_bytes under load-http, + time_travel_* / facets / complete under their features, + audit_log under audit-log feature */ }` with
   `ServerConfig::default()` and `ServerConfig::from_env()`.
   (`update_where_timeout` = separate, typically-SHORTER writer-side WHERE deadline for SPARQL
   UPDATE that bounds writer-queue **head-of-line blocking** from a slow update — `None` =
@@ -1210,12 +1210,11 @@ advertise itself as a discoverable federation node by serving two read-only RDF 
       1.2 SD moves version negotiation off `sd:Language` onto `sd:supportedVersion`, so a
       1.2-aware federation client can discover triple-term / `dir`-lang support without probing.
       sparq advertises `version-1.0` and `version-1.1` only. `VERSION "1.2"` (or
-      `1.2-basic`) selects just the pinned draft EBV rule; unannounced queries use REC 2013,
-      temporal values keep the REC 2013 lexical space, and UPDATE supports REC 2013 only and
-      rejects non-`1.1` announcements, including through protocol dataset overrides. Because
+      `1.2-basic`) in a query or an update selects just the pinned draft rules for EBV,
+      `EXISTS` and `=`; unannounced requests use REC 2013. Because
       `sd:supportedVersion` claims the whole language version, `version-1.2` stays unadvertised
-      until those semantics follow the announcement. See the
-      [version-pinned EBV contract](../sparql-query/ebv-dialects.md) and generated
+      until the other semantics follow the announcement (#8252). See the
+      [version-pinned contract](../sparql-query/ebv-dialects.md) and generated
       conformance report for the exact tested scope;
     - `sd:resultFormat` — the four SPARQL-results serialisations (JSON/XML/CSV/TSV) plus the RDF
       graph serialisations the CONSTRUCT/DESCRIBE/GSP-read path emits (Turtle/N-Triples/RDF-XML),
@@ -1769,6 +1768,8 @@ env overrides the default.
 | `--allow-remote` | `SPARQ_ALLOW_REMOTE` | off | opt in to a non-loopback bind; without it a non-loopback `--addr` is **refused** unless the surface is fully authenticated (`--auth-token` AND `--auth-token-read`), with it it warns and proceeds |
 | `--service-allow HOST[:PORT]\|*.SUFFIX[:PORT]` (repeatable) | `SPARQ_SERVICE_ALLOW` (comma/ws-sep) | empty = **deny ALL SERVICE** | (feature `service`) allowlist a SERVICE egress host (exact or `*.suffix` wildcard); a `:PORT` makes it **port-scoped** — that host on THAT port only (else every port) (`sq-a7jw4`); CLI + file + env are all merged (combined additively) |
 | `--service-allow-file PATH` | — | — | (feature `service`) load allowlist entries, one per line (`#` comments + blanks ignored) |
+| `--load-allow HOST[:PORT]\|*.SUFFIX[:PORT]` (repeatable) | `SPARQ_LOAD_ALLOW` (comma/ws-sep) | empty = **deny every `LOAD` over HTTP** | (feature `load-http`) a host that `LOAD <http://…>` in an update may read from; the syntax of `--service-allow`, flags and env are merged, see "LOAD over HTTP" |
+| `--load-max-bytes N` | `SPARQ_LOAD_MAX_BYTES` | `67108864` | (feature `load-http`) the most bytes that the documents of one update may have together, then `413` |
 | `--jsonld-document IRI PATH` (repeatable) | — | none = **every request context or frame is a `400`** | (feature `jsonld`) a JSON-LD context or frame that requests may name in a `Link` header; read at startup, never fetched — see "Document forms" |
 | `--cors-allow-origin ORIGIN` (repeatable) | `SPARQ_CORS_ALLOW_ORIGIN` (comma/ws-sep) | empty = **no CORS headers** | allowlist a first-party browser origin (`scheme://host[:port]`); a listed `Origin` is reflected into `Access-Control-Allow-Origin` (never `*`, never credentials) + `Vary: Origin`, preflight `OPTIONS` answered; CLI + file + env merged additively — see "CORS" |
 | `--cors-allow-origin-file PATH` | — | — | load CORS origins, one per line (`#` comments + blanks ignored) |
@@ -1880,8 +1881,8 @@ quota:
    so a tiny but pathologically compressible body cannot inflate into an OOM. `0` refuses
    gzip bodies outright (fail-closed). *Bounds:* the bodies **the server itself** inflates
    (GSP `PUT`/`POST`). An unknown `Content-Encoding` is a `415`. *Caveat:* it does **not**
-   cover a compressed payload the *engine* fetches behind a SPARQL `LOAD <url>` / `SERVICE`
-   — those use their own ingest; `SERVICE` egress is bounded separately by limit 4. The
+   cover what the *engine* fetches for a `SERVICE` or a `LOAD <url>`: limit 4 says from where,
+   and `--load-max-bytes` how much a `LOAD` reads. The
    compressed bytes pass the `--max-body-bytes` gate first, and the decompressed ceiling is
    `min(ratio × compressed_len, max_body_bytes)` — so the decompressed output is itself capped
    at `max_body_bytes`, never `max_body_bytes × ratio`.
@@ -1897,6 +1898,8 @@ quota:
    The SERVICE agent ignores `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`: it always
    connects directly to the vetted address, so a proxy can never stand in for the
    destination the allowlist checked (#7012).
+   `LOAD <http://…>` (`--load-allow` / `SPARQ_LOAD_ALLOW`, default **deny ALL**, feature
+   `load-http`) has a list of its own with the same checks, see "LOAD over HTTP" below.
 
 Library callers set these on `ServerConfig` (`query_timeout`, `max_query_rows`,
 `max_query_bytes`, `max_decompress_ratio`, `service_allow`). Embedders driving the engine
@@ -2151,6 +2154,25 @@ identities and resource IRIs by design (see the privacy-boundary note above).
     one shared writer thread with no per-request header context (batch-mates may carry different
     tokens), so federated `INSERT … WHERE` updates continue to use the operator's static
     `service_allow`.
+- **LOAD over HTTP** (feature `load-http`, off by default). `LOAD <http://…>` and
+  `LOAD <https://…>` in an update read a document from another server. Without the feature this is
+  a `400`. With it, only hosts in `--load-allow` or `SPARQ_LOAD_ALLOW` can be reached, and none by
+  default. Syntax and checks are those of SERVICE above, also for each redirect, but permission
+  for SERVICE is none for `LOAD`, or the other way round.
+  - The server reads all documents of an update before the update takes its turn, so other updates
+    don't wait for the network. If one can't be read, nothing of the update is applied, except that
+    `LOAD SILENT` goes on without its document.
+  - Reading may take as long as a query (`--query-timeout`; 30 seconds if that is off) and
+    `--load-max-bytes` in total. Up to `--max-concurrent` updates can read at the same time, so
+    plan memory for that many. The loaded triples count for `--max-query-rows` and
+    `--max-query-bytes`.
+  - A host that is not allowed is a `403`, documents that are too long a `413`, too slow a `503`,
+    and any other failure a `400`. The body doesn't say more. The reason is in the log with
+    `--verbose --log-full-requests`.
+  - Formats: Turtle, TriG, N-Triples, N-Quads, and RDF/XML and JSON-LD in builds that have them. A
+    JSON-LD document whose context is another address is refused: contexts are not fetched.
+    Named graphs keep their names; with `INTO GRAPH`, a document that has any is a `400`.
+  - `LOAD <file://…>` stays refused.
 - **Feature flags.** `server` (default-on) pulls axum/tokio/tower — the binary needs it
   (`required-features = ["server"]`). `?generation=N` pinning + the `Sparq-Generation`
   header are in the **default build** (bounded to the ring's concurrency-retention window —
@@ -2182,12 +2204,13 @@ identities and resource IRIs by design (see the privacy-boundary note above).
 - **Update operations.** Engine handles `INSERT DATA`, `DELETE DATA`, `CLEAR`/`DROP`/`CREATE`
   (DEFAULT / named / ALL), `LOAD`, and `DELETE/INSERT … WHERE` — over the default graph AND
   named graphs. After an operation's `;`, `PREFIX` and `BASE` can change for later operations.
+  A `VERSION` there or at the start holds for the whole request.
   The `using-graph-uri` and `using-named-graph-uri` parameters preserve each operation's
   resolved IRIs and base for `IRI()` and `URI()`. Empty templates such as `DELETE WHERE {}`
   also accept a dataset override. These parameters apply to `WHERE` clauses, so together with `ADD`, `COPY` or `MOVE` the answer
-  is `400`; the same holds for a graph-store `PATCH` of a named graph. Put `VERSION` only in the initial prologue.
-  A failing operation is refused with `400`, atomically (no partial effect
-  published). `apply_update` **blocks** (group-commit + O(graph) fork) — never call it on the
+  is `400`; the same holds for a graph-store `PATCH` of a named graph.
+  A failing operation is refused with `400` (a `LOAD` over HTTP also with `403`, `413` or `503`),
+  atomically (no partial effect published). `apply_update` **blocks** (group-commit + O(graph) fork) — never call it on the
   async runtime directly; the HTTP handler (and the GSP write verbs) already use
   `spawn_blocking`.
 - **Multi-operation update bodies are accepted and applied ATOMICALLY (one request, one

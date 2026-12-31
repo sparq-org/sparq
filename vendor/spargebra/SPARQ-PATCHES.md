@@ -384,8 +384,9 @@ stay valid `BLANK_NODE_LABEL`s, so algebra serialized back to SPARQL reparses.
 algebra together with every version label in source order. The legacy `parse_query`
 method keeps its return type and discards this metadata explicitly. Repeated
 announcements remain valid syntax (including the pinned W3C `version-06` case);
-supported-label and semantic-option checks belong to the consuming engine. UPDATE behavior is unchanged.
-The engine's `ebv_dialects` tests cover label retention, declarations in comments
+supported-label and semantic-option checks belong to the consuming engine.
+`parse_update_with_versions` does the same for updates.
+The engine's `ebv_dialects` and `update_version` tests cover label retention, declarations in comments
 and literals, explicit conflicts, nested evaluation and metadata-preserving
 integration paths. This is local API plumbing for scoped EBV rules, not a full
 SPARQL 1.2 implementation or an upstream audit claim.
@@ -493,8 +494,8 @@ the last `;`. Upstream reads one prologue, at the start of the request. A later
 declaration adds to the earlier ones or replaces them. Each operation consumes
 its own optional separator and the declarations that follow it, so a trailing
 relative `BASE` resolves once. A separator requires a preceding operation.
-A later `VERSION` (SPARQL 1.2) is still a syntax error because the engine
-checks version labels only in the initial prologue. See `tests/update_prologue.rs`.
+A later `VERSION` (SPARQL 1.2) is retained like one at the start (§12). See
+`tests/update_prologue.rs`.
 
 ## 19. The insert behind `ADD`, `COPY` and `MOVE` can be recognised
 

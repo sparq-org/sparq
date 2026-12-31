@@ -29,7 +29,7 @@ thread_local! {
 }
 
 /// Strip negations from a conjunct that is only an EXISTS test.
-fn as_exists(e: &Expression) -> Option<(&GraphPattern, bool)> {
+pub(super) fn as_exists(e: &Expression) -> Option<(&GraphPattern, bool)> {
     let mut e = e;
     let mut wanted = true;
     while let Expression::Not(inner) = e {
@@ -80,7 +80,11 @@ pub(super) fn try_filter(
     if !conjuncts
         .iter()
         .filter_map(|e| as_exists(e))
-        .any(|(p, _)| !correlated(b, p) || Plan::new(b, p).is_some() || exists_group::applies(b, p))
+        .any(|(p, _)| {
+            !correlated(b, p)
+                || !context::needed(local, p)
+                    && (Plan::new(b, p).is_some() || exists_group::applies(b, p))
+        })
     {
         return Ok(false);
     }
@@ -211,8 +215,24 @@ fn matches(
 ) -> Result<Option<Vec<bool>>, String> {
     if !correlated(outer, pattern) {
         // Nothing to substitute: every solution has the same verdict.
-        let found = eval_exists(graph, local, outer, &outer.rows[0], pattern)?;
-        return Ok(Some(vec![found; outer.rows.len()]));
+        if !context::needed(local, pattern) {
+            let found = eval_exists(graph, local, outer, &outer.rows[0], pattern)?;
+            return Ok(Some(vec![found; outer.rows.len()]));
+        }
+        // Here MINUS also asks whether the solution has any variable at all.
+        let mut verdicts = [None; 2];
+        let verdict = |row: &Row| {
+            let known = &mut verdicts[usize::from(row.iter().any(|&id| id != NO_ID))];
+            if known.is_none() {
+                *known = Some(eval_exists(graph, local, outer, row, pattern)?);
+            }
+            Ok(known.unwrap_or_default())
+        };
+        return outer.rows.iter().map(verdict).collect::<Result<_, String>>().map(Some);
+    }
+    // Both plans follow the older rule.
+    if context::needed(local, pattern) {
+        return Ok(None);
     }
     let Some(Plan { core, conditions }) = Plan::new(outer, pattern) else {
         return exists_group::matches(graph, local, outer, pattern);
