@@ -274,6 +274,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-server:** requests that the SPARQL Protocol and the Graph Store HTTP Protocol describe
+  and the server got wrong. The W3C's protocol tests now run against it. (#2874)
+  - Relative IRIs resolve against the URL of the endpoint in queries and updates, and against the
+    name of the graph in a Graph Store body.
+  - A request with more than one `query` or `update` is a `400`; before, one of them ran.
+  - Dataset parameters in the URL of a form request are no longer dropped, and a `QUERY` form may
+    name graphs in its body.
+  - A query or update may arrive compressed with gzip.
+  - `POST /sparql/graph` accepts `multipart/form-data`, and names a new graph in `Location`.
+  - `graph=` that is empty, relative or given twice is a `400`, not a `500`.
+  - `text/*` and `application/*` in `Accept` are understood.
+  - XML results keep carriage returns, and a `405` says what is wrong.
+  - Over HTTP/2 and HTTP/3, the name of a graph under `/graphs/` keeps the host of the request.
+- **sparq-server:** faults at its less used requests (#2874).
+  - `PATCH` of a named graph with a SPARQL Update writes to that graph. Triples outside a `GRAPH`
+    block went to the default graph.
+  - `generation=N` also pins a Graph Store read. It was ignored there, as it was in the body of an
+    update form, where it is now a `400`.
+  - A query stopped with `DELETE /queries/{id}` says so, and a delta backup says why it is refused.
+  - With `--cors-allow-origin`, a page may send `PATCH` and read `Sparq-Generation`, and every answer
+    carries `Vary: Origin`. Query answers, descriptors and fragments carry `Vary: Accept`.
+  - `HEAD /sparql` answers like `GET` when it serves the service description, and the `405` there
+    names `QUERY`.
 - **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
   keys. Before, a limit was checked only after the whole group had been expanded, so a
   short query over one very common value could use far more memory than its limit allows.

@@ -11,8 +11,8 @@
 //!   `sparq_engine::construct` / `sparq_engine::describe`), serialised as
 //!   N-Triples / Turtle per content negotiation.
 
-use spargebra::algebra::QueryDataset;
-use spargebra::term::NamedNode;
+use spargebra::algebra::{GraphTarget, QueryDataset};
+use spargebra::term::{GraphName, GraphNamePattern, NamedNode};
 use spargebra::{GraphUpdateOperation, Query, SparqlParser, Update};
 
 /// The classified form of a parsed SPARQL query.
@@ -142,6 +142,7 @@ pub fn prepare_with_dataset(
 /// classification needs the syntax outcome before dataset selection.
 pub(crate) struct ParsedQuery<'a> {
     pub(crate) text: &'a str,
+    base: Option<&'a str>,
     result: Result<(Query, Vec<String>), sparq_engine::VersionedParseError>,
 }
 
@@ -153,11 +154,25 @@ thread_local! {
 
 impl<'a> ParsedQuery<'a> {
     pub(crate) fn parse(text: &'a str) -> Self {
+        Self::parse_with(SparqlParser::new(), text, None)
+    }
+
+    /// Like [`parse`](Self::parse). A query without a BASE of its own gets `base`.
+    #[cfg(feature = "server")]
+    pub(crate) fn parse_at(text: &'a str, base: &'a str) -> Self {
+        match SparqlParser::new().with_base_iri(base) {
+            Ok(parser) => Self::parse_with(parser, text, Some(base)),
+            Err(_) => Self::parse(text),
+        }
+    }
+
+    fn parse_with(parser: SparqlParser, text: &'a str, base: Option<&'a str>) -> Self {
         #[cfg(all(test, feature = "server"))]
         QUERY_PARSES.set(QUERY_PARSES.get() + 1);
         Self {
             text,
-            result: sparq_engine::parse_versioned_query(SparqlParser::new(), text),
+            base,
+            result: sparq_engine::parse_versioned_query(parser, text),
         }
     }
 
@@ -172,6 +187,7 @@ pub(crate) struct PreparedRequest<'a> {
     pub(crate) form: QueryForm,
     pub(crate) query: sparq_engine::PreparedQuery,
     original: Option<&'a str>,
+    base: Option<&'a str>,
 }
 
 impl PreparedRequest<'_> {
@@ -179,7 +195,10 @@ impl PreparedRequest<'_> {
         #[cfg(all(test, feature = "server"))]
         RUNNABLE_BUILDS.set(RUNNABLE_BUILDS.get() + 1);
         if let Some(text) = self.original {
-            return text.to_owned();
+            return match self.base {
+                Some(base) => format!("BASE <{base}> {text}"),
+                None => text.to_owned(),
+            };
         }
 
         sparq_engine::versioned_text(self.query.versions(), self.query.query())
@@ -211,6 +230,7 @@ pub(crate) fn prepare_parsed<'a>(
         form,
         query,
         original,
+        base: input.base,
     })
 }
 
@@ -316,6 +336,59 @@ pub fn apply_update_dataset(
         }
     }
     Ok(sparq_engine::versioned_text(&versions, &parsed))
+}
+
+/// `update` with the graph `iri` in place of the default graph wherever it writes: in the data and
+/// templates outside `GRAPH`, and for `LOAD`, `CLEAR DEFAULT` and `DROP DEFAULT`. What the `WHERE`
+/// clauses read is left to [`apply_update_dataset`].
+pub(crate) fn default_graph_to(update: &str, iri: &str) -> Result<String, UpdateDatasetError> {
+    let mut parsed: Update = sparq_engine::parse_update_rec2013(update)
+        .map_err(|e| UpdateDatasetError::Malformed(e.to_string()))?;
+    let graph = NamedNode::new(iri)
+        .map_err(|e| UpdateDatasetError::BadGraphUri(format!("invalid graph IRI '{iri}': {e}")))?;
+    let name = |to: &mut GraphName| {
+        if *to == GraphName::DefaultGraph {
+            *to = graph.clone().into();
+        }
+    };
+    let pattern = |to: &mut GraphNamePattern| {
+        if *to == GraphNamePattern::DefaultGraph {
+            *to = graph.clone().into();
+        }
+    };
+    for operation in &mut parsed.operations {
+        match operation {
+            GraphUpdateOperation::InsertData { data } => {
+                data.iter_mut().for_each(|quad| name(&mut quad.graph_name));
+            }
+            GraphUpdateOperation::DeleteData { data } => {
+                data.iter_mut().for_each(|quad| name(&mut quad.graph_name));
+            }
+            GraphUpdateOperation::DeleteInsert { delete, insert, .. } => {
+                delete
+                    .iter_mut()
+                    .for_each(|quad| pattern(&mut quad.graph_name));
+                insert
+                    .iter_mut()
+                    .for_each(|quad| pattern(&mut quad.graph_name));
+            }
+            GraphUpdateOperation::Load { destination, .. } => name(destination),
+            // Emptying the default graph cannot fail, so neither may this if the graph is absent.
+            GraphUpdateOperation::Clear {
+                silent,
+                graph: target,
+            }
+            | GraphUpdateOperation::Drop {
+                silent,
+                graph: target,
+            } if *target == GraphTarget::DefaultGraph => {
+                *silent = true;
+                *target = GraphTarget::NamedNode(graph.clone());
+            }
+            _ => {}
+        }
+    }
+    Ok(parsed.to_string())
 }
 
 #[cfg(test)]

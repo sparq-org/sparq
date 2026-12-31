@@ -471,7 +471,6 @@ async fn running_update_is_listed_and_killable() {
             .send()
             .await
             .unwrap()
-            .status()
     });
 
     let row = await_update_row(&base)
@@ -503,11 +502,14 @@ async fn running_update_is_listed_and_killable() {
 
     // The cancelled update is REJECTED, not committed: the writer forks per batch and only
     // seals on success, so the seed data survives intact.
-    let status = in_flight.await.unwrap();
+    let answer = in_flight.await.unwrap();
+    let status = answer.status();
     assert!(
         !status.is_success(),
         "a cancelled UPDATE must not report success; got: {status}"
     );
+    let error = answer.text().await.unwrap();
+    assert!(error.contains("stopped on the server"), "{error}");
     assert_eq!(
         remaining(&base).await,
         SEEDS,
