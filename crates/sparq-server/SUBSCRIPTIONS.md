@@ -84,8 +84,9 @@ The subscription is **refused** with an `error` message (and no slot is consumed
 * `query` is missing, malformed, or not a SELECT;
 * the connection already holds `--max-subscriptions-per-conn` subscriptions (default 16);
 * the server already holds `--max-subscriptions` subscriptions in total (default 256);
-* the initial evaluation violates the server budget — it exceeds `--max-results` rows
-  (mirroring the HTTP 413 refusal) or the `--query-timeout` deadline (mirroring the 503).
+* the initial evaluation fails, for example on a limit such as `--max-results` or
+  `--query-timeout`. The message, and on `/subscriptions/sse` the status, are those that
+  `/sparql` gives for the same query.
 
 ### unsubscribe
 
@@ -107,8 +108,8 @@ socket (cleanly or by vanishing) implicitly unsubscribes everything it held.
 
 `R` above is always a complete SPARQL JSON results object with the query's `head.vars`.
 Term encoding matches the HTTP endpoint's `application/sparql-results+json`: `uri` /
-`bnode` / `literal` (with `xml:lang`, and `datatype` for anything but plain `xsd:string`),
-plus the SPARQL 1.2 `{"type": "triple"}` encoding for RDF 1.2 triple terms.
+`bnode` / `literal` (with `xml:lang`, `its:dir` for a base direction, and `datatype` for
+anything but plain `xsd:string`), plus the SPARQL 1.2 `{"type": "triple"}` encoding for RDF 1.2 triple terms.
 
 ## Processing model: re-evaluate + diff, with coalescing
 
@@ -134,8 +135,8 @@ plus the SPARQL 1.2 `{"type": "triple"}` encoding for RDF 1.2 triple terms.
     may produce no notification at all;
   * `sequence` counts *delivered* notifications per subscription and increases by exactly
     1 each time.
-* **Failure mid-life.** If a re-evaluation violates the budget (the data grew past
-  `--max-results`, or it timed out), the server sends an `error` naming the limit and
+* **Failure mid-life.** If a re-evaluation fails (the data grew past `--max-results`, or it
+  timed out), the server sends an `error` with the reason and
   **terminates that subscription** (its slot is freed; other subscriptions on the socket
   are unaffected). Re-subscribe with a narrower query.
 

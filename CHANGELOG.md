@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
 
+### Fixed
+
+- Live query results of `sparq-server` keep the base direction of a value (`its:dir`), and a
+  change of the direction alone is reported. A live query that fails gives the status and the
+  message of `/sparql`, also for a memory limit and for a refused `SERVICE`. Live queries no
+  longer miss updates after a restore while other clients were writing. (#2874)
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
