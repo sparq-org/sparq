@@ -333,7 +333,9 @@ CONSTRUCT/DESCRIBE). <!-- sq-406acc --> An **absent / empty / `*/*` `Accept` get
 that default**; a present `Accept` that names **only unsupported media types and no wildcard is
 `406 Not Acceptable`** (Oxigraph parity, w3c/sparql-protocol#40) — sparq no longer silently
 falls back to JSON in that case (the EXPLAIN `Accept: text/x-sparq-explain` short-circuits this
-and the Graph-Store-Protocol read path keeps its lenient default):
+and the Graph-Store-Protocol read path keeps its lenient default). A type that the header names
+keeps its own weight, also `q=0`; `text/*`, `application/*` and `*/*` speak for the types that it
+does not name:
 
 | Query form | Accept | Content-Type returned |
 | --- | --- | --- |
@@ -514,8 +516,8 @@ curl -G http://127.0.0.1:3030/sparql \
 > - **Send the query** as the raw `application/sparql-query` body (preferred), OR as the
 >   `query=` value of an `application/x-www-form-urlencoded` body. No other Content-Type is
 >   accepted (else **415**); missing Content-Type is **415**.
-> - **Dataset graphs** (`default-graph-uri` / `named-graph-uri` / `union-default-graph`) ride
->   the **URL query string**, never the body — even when the query is the raw body.
+> - **Dataset graphs** (`default-graph-uri` / `named-graph-uri`) ride the **URL query string**.
+>   A form may name more of them in its body, as with POST.
 > - **Query-only:** an `update=` form field is a **400** and an `application/sparql-update`
 >   body is a **415** (it is not a valid operation under QUERY). Use POST for an update.
 > - It enforces the SAME auth / egress gates as GET/POST (a QUERY is a read — gated by
@@ -548,7 +550,9 @@ curl -G http://127.0.0.1:3030/sparql \
 > `Accept: text/csv` falls back to a JSON boolean** (CSV/TSV have no boolean serialisation). Run
 > it with
 > `cargo test -p sparq-conformance --features http-protocol --test http_protocol_suite`; the row
-> is in the central scoreboard (`W3C SPARQL 1.1 Protocol (HTTP)`).
+> is in the central scoreboard (`W3C SPARQL 1.1 Protocol (HTTP)`). The same test target sends the
+> W3C's own protocol and Graph Store manifests, after `scripts/fetch-conformance.sh` (row
+> `W3C SPARQL 1.1 Protocol and Graph Store manifests`).
 
 <!-- sq-1uuxz: comment separates the two adjacent blockquotes (markdownlint MD028). -->
 
@@ -766,7 +770,9 @@ stream with a final `event: error` frame. Both transports share one registry + c
 source, so the per-conn / server-wide subscription caps and the `sparq_active_subscriptions`
 gauge count SSE streams and WS subscriptions together.
 
-**5. Graph Store read + write + operational endpoints.**
+**5. Graph Store read + write + operational endpoints.** `graph` is one absolute IRI, else the
+answer is a `400`. Relative IRIs in the body resolve against the name of the graph, and in a
+query or an update without a `BASE` against the URL of the endpoint (`http://host/sparql`).
 
 ```sh
 # READ (GET/HEAD): serialises the addressed graph in the Accept-negotiated RDF syntax
@@ -792,9 +798,13 @@ curl -X PUT 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
 # JSON-LD is a 400 if it takes far more memory or time to expand than its size warrants, or has
 # `@list` or `@set` directly inside a term whose `@container` is `@graph`, or a `@context` that puts a
 # keyword together from parts, such as `"@vocab": "@"`.
-# POST = MERGE (additive); selector-less POST to /sparql/graph creates a fresh server-named graph:
+# POST = MERGE (additive); selector-less POST to /sparql/graph creates a fresh server-named graph
+# and names it in the Location header:
 curl -X POST 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
      -H 'content-type: application/n-triples' --data '<http://ex/s2> <http://ex/p> <http://ex/o2> .'
+# POST of several files at once (all or nothing; blank nodes stay apart by file):
+curl 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
+     -F 'a=@one.ttl;type=text/turtle' -F 'b=@two.nt;type=application/n-triples'
 # DELETE = DROP the graph (204; 404 if a named graph is absent; ?default → CLEAR DEFAULT, always 204):
 curl -X DELETE 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g'
 
@@ -1869,13 +1879,13 @@ quota:
    repeating external calls.
    A query cannot start over once part of its response has been sent.
 3. **Decompression-ratio cap** (`--max-decompress-ratio`, `SPARQ_MAX_DECOMPRESS_RATIO`,
-   default `20`×, `0`=refuse gzip). When a GSP write body arrives `Content-Encoding: gzip`
+   default `20`×, `0`=refuse gzip). When a request body arrives `Content-Encoding: gzip`
    the server inflates it with a hard ceiling of
    `min(ratio × compressed_len, max_body_bytes)`, checked **during** inflate (bounded
    `Read::take`), and refuses with `413` the moment the decompressed output would cross it —
    so a tiny but pathologically compressible body cannot inflate into an OOM. `0` refuses
    gzip bodies outright (fail-closed). *Bounds:* the bodies **the server itself** inflates
-   (GSP `PUT`/`POST`). An unknown `Content-Encoding` is a `415`. *Caveat:* it does **not**
+   (a query, an update or an RDF document). An unknown `Content-Encoding` is a `415`. *Caveat:* it does **not**
    cover a compressed payload the *engine* fetches behind a SPARQL `LOAD <url>` / `SERVICE`
    — those use their own ingest; `SERVICE` egress is bounded separately by limit 4. The
    compressed bytes pass the `--max-body-bytes` gate first, and the decompressed ceiling is

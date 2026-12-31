@@ -77,9 +77,15 @@ from a `--no-default-features --features server` build.
 | `POST` with `Content-Type: application/sparql-query` | body **is** the query | as URL query-string params |
 | `QUERY` with `Content-Type: application/sparql-query` | body **is** the query | as URL query-string params |
 
+Dataset parameters in the URL of a form request count together with the ones in the form. The
+same holds for updates below.
+
 `GET /sparql` with no `query` parameter → `400` (on a build with the opt-in
 `federation-descriptors` feature *and* its runtime flag enabled, it is a SPARQL Service
 Description instead — that variant is [unstable](#explicitly-unstable-surface)).
+A request carries exactly one `query` or `update` parameter; more than one → `400`. A relative
+IRI in a query or an update without a `BASE` resolves against the URL of the endpoint
+(`http://<Host>/sparql`).
 `QUERY` is query-only by contract: an `application/sparql-update` body → `415`; an `update=`
 form field → `400`.
 
@@ -87,18 +93,20 @@ form field → `400`.
 
 | Form | How the update travels | Dataset params |
 | --- | --- | --- |
-| `POST` with `Content-Type: application/sparql-update` | body **is** the update | `using-default-graph-uri`, `using-named-graph-uri` (repeatable) |
+| `POST` with `Content-Type: application/sparql-update` | body **is** the update | `using-graph-uri`, `using-named-graph-uri` (repeatable) |
 | `POST` with `Content-Type: application/x-www-form-urlencoded` | `update` form field | same, as form fields |
 
 A successful update → **`204 No Content`** (empty body), atomic: a failed update has **no
 partial effect**. With `--persist`, the `204` is acked only after the write is WAL-durable.
 
-A `POST /sparql` with any other `Content-Type` → `415`.
+A `POST /sparql` with any other `Content-Type` → `415`. A body may be compressed with
+`Content-Encoding: gzip`; any other encoding → `415`.
 
 ### 2. Query-result media types & negotiation
 
 Negotiation is `Accept`-header driven, q-value aware (`q=0` rejects; an exact type beats a
-wildcard at equal q). An **absent / empty / `*/*`** `Accept` selects the default and is never
+wildcard at equal q, and `text/*`, `application/*` and `*/*` choose only among types that the
+header does not name). An **absent / empty / `*/*`** `Accept` selects the default and is never
 an error. A **present, non-empty `Accept` naming no supported type and no wildcard** →
 **`406 Not Acceptable`** (Oxigraph parity) for *both* result classes below.
 
@@ -153,8 +161,9 @@ layer. Clients must treat a graph response as complete only when the transfer fi
 
 Two addressing forms, same semantics:
 
-- **Indirect** — `/sparql/graph?default` or `/sparql/graph?graph=<IRI>` (exactly one; a
-  selector-less `POST` mints a fresh server-named graph).
+- **Indirect** — `/sparql/graph?default` or `/sparql/graph?graph=<IRI>` (exactly one, and an
+  absolute IRI, else `400`; a selector-less `POST` mints a fresh server-named graph → `201`
+  with its IRI in `Location`).
 - **Direct** — `/graphs/{path}`: the graph IRI is reconstructed from the request
   (`http://<Host>/graphs/<path>`).
 
@@ -171,8 +180,10 @@ always-on → `204`; the opt-in `text/n3` N3-Patch dialect is
 **Accepted write body types:** `text/turtle` (also the default for an absent/empty
 `Content-Type`), `application/x-turtle`, `application/n-triples`, `text/plain`,
 `application/n-quads`, `application/trig`, `application/rdf+xml`, and
-`application/ld+json` *(feature: `jsonld`)*. Anything else → `415`; a malformed RDF body →
-`400`.
+`application/ld+json` *(feature: `jsonld`)*. A `POST` also takes `multipart/form-data` with
+one document per part. Anything else → `415`; a malformed RDF body → `400`. A relative IRI in
+the body resolves against the IRI of the graph; the default graph has none, so there it is a
+malformed body.
 
 ### 4. Liveness — `GET /health`
 
@@ -202,7 +213,7 @@ on full message text.
 
 | Status | Condition | Class | Stable sentinel |
 | --- | --- | --- | --- |
-| `400` | malformed query / update / RDF body; missing `query=`; bad `generation` token | permanent | — |
+| `400` | malformed query / update / RDF body; missing `query=` or more than one operation; a `graph` that is not one absolute IRI; bad `generation` token | permanent | — |
 | `401` | missing/wrong Bearer token on a gated surface | permanent | — (see §5 headers) |
 | `403` | *(feature: `service`)* non-`SILENT` `SERVICE` to a host the default-deny egress allowlist refuses | permanent (policy refusal) | `egress allowlist` |
 | `404` | unknown route; `DELETE` of an absent named graph (a `GET` serves the empty graph instead, §3); a compiled-but-flag-disabled opt-in route | permanent | `not found` (unknown route) |
