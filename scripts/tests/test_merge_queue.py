@@ -545,9 +545,9 @@ class Order(unittest.TestCase):
         for n in (1, 2):
             self.gh.pr(n, [f"crates/{n}/x.rs"])
             self.add(n, n)
-        with patch.object(q, "LIMIT", -1):
+        with patch.object(q, "LIMIT", -1), patch.object(self.gh, "newest_run") as asked:
             self.assertIn("Run the same command again", self.drain(3))
-        self.assertEqual((self.gh.landed, self.left()), ([], [1, 2]))
+        self.assertEqual((self.gh.landed, self.left(), asked.call_count), ([], [1, 2], 0))
         self.assertNotIn(shared.LEASE, self.state.data)
         self.assertNotIn("Run the same command again", self.drain(4))
         self.assertEqual(self.gh.landed, [1, 2])
@@ -588,6 +588,18 @@ class Order(unittest.TestCase):
             self.drain(4)
         self.assertEqual((self.gh.landed, self.left()), ([1, 3], [2]))
         self.assertEqual(q.load(q.entry_path(2))["note"], "")
+
+    def test_no_entry_expires_when_a_hold_begins_during_the_drain(self):
+        for n, at in ((2, 1), (1, 12 * 60)):
+            self.gh.pr(n, [f"crates/{n}/x.rs"])
+            self.add(n, at)
+
+        def hold(*args):
+            self.state.data[q.MAIN_HOLD] = "main is broken\n"
+
+        with patch.object(q, "AGE", 0), patch.object(self.gh, "fetch", hold):
+            self.drain(13 * 60)
+        self.assertEqual((self.gh.landed, self.left()), ([], [2, 1]))
 
     def test_only_a_file_that_both_change_is_compared(self):
         self.gh.pr(1, ["docs/a.md"], "running")
@@ -766,6 +778,7 @@ class Git(unittest.TestCase):
             for name in ("log.md", "old.md"):
                 Path(d, name).write_text("\n".join(lines) + "\n")
             Path(d, "data.bin").write_bytes(bytes(range(256)))
+            Path(d, "latin.txt").write_bytes("é\n".encode("latin-1") * 40)
             g("add", ".")
             g("commit", "-qm", "0")
             gh.main = g("rev-parse", "main")
@@ -776,6 +789,8 @@ class Git(unittest.TestCase):
                 "added": text(0, "x", "new.md"), "added too": text(3, "y", "new.md"),
                 "moved": lambda root: (root / "old.md").rename(root / "moved.md"),
                 "edited": text(5, "z", "old.md"),
+                "not UTF-8": lambda root: (root / "latin.txt").write_bytes(b"\xe8\n" + b"\xe9\n" * 39),
+                "nor this": lambda root: (root / "latin.txt").write_bytes(b"\xe9\n" * 39 + b"\xe8\n"),
                 "binary": lambda root: (root / "data.bin").write_bytes(b"\0a"),
                 "binary too": lambda root: (root / "data.bin").write_bytes(b"\0b"),
             }.items()}
