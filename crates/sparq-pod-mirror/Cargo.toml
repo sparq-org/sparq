@@ -13,6 +13,7 @@ oxrdf = { workspace = true }
 sparq-core = { path = "../sparq-core" }
 sparq-fedclient = { path = "../sparq-fedclient", features = ["federate"] }
 sparq-text = { path = "../sparq-text", default-features = false }
+sparq-vectors = { path = "../sparq-vectors" }
 
 [dev-dependencies]
 sparq-engine = { path = "../sparq-engine" }

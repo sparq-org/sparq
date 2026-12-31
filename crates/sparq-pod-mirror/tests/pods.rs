@@ -5,8 +5,10 @@ use oxrdf::NamedNode;
 use sparq_fedclient::{parse_srj, solutions_equal, Relation};
 use sparq_pod_mirror::{Mirror, Passage};
 use sparq_pod_testbed::{name, person, Exchange, Fault, Readers, Testbed, World};
-use sparq_text::Collection;
+use sparq_text::{Collection, Ranked};
+use sparq_vectors::{Embedder, HashEmbedder};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const STRANGER: &str = "https://people.example/stranger#me";
@@ -86,12 +88,23 @@ fn search(mirror: &mut Mirror, pods: &Testbed, reader: &str, words: &str) -> Vec
         all.insert(passage, texts);
     }
     let counts = all.count(words);
+    let want = |hits: Vec<Ranked<Passage>>| -> Vec<_> {
+        hits.into_iter().map(|hit| (hit.key, hit.score)).collect()
+    };
     let found = mirror.search(words, 10);
-    assert_eq!(found.hits, all.search(&counts, 10).unwrap(), "{words}");
+    assert_eq!(
+        found.hits,
+        want(all.search(&counts, 10).unwrap()),
+        "{words}"
+    );
     assert_eq!(found.missing, []);
     let any = mirror.search_any(words, 10);
-    assert_eq!(any.hits, all.search_any(&counts, 10).unwrap(), "{words}");
-    found.hits.into_iter().map(|hit| hit.key).collect()
+    assert_eq!(
+        any.hits,
+        want(all.search_any(&counts, 10).unwrap()),
+        "{words}"
+    );
+    found.hits.into_iter().map(|(passage, _)| passage).collect()
 }
 
 /// Property B: the answers are those of the reference.
@@ -253,6 +266,59 @@ fn a_search_forgets_what_the_reader_may_not_read_any_more() {
         assert!(!after.contains(gone));
         assert_eq!(mirror.storage_of(&gone.resource), None);
     }
+}
+
+/// Notes the texts that it embeds.
+struct Noted(Arc<Mutex<Vec<String>>>);
+
+impl Embedder for Noted {
+    fn dim(&self) -> usize {
+        256
+    }
+
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+        let mut noted = self.0.lock().unwrap();
+        noted.extend(texts.iter().map(|text| (*text).to_owned()));
+        HashEmbedder::new(256).embed(texts)
+    }
+}
+
+/// Properties A, D and E for a search by meaning.
+#[test]
+fn vectors_follow_the_view() {
+    let mut pods = Testbed::start(World::generate(1, 30));
+    let texts = Arc::new(Mutex::new(Vec::new()));
+    let taken = || std::mem::take(&mut *texts.lock().unwrap());
+    let mut mirror = load(&pods, &person(1)).with_embedder(Noted(texts.clone()));
+    pods.take_exchanges();
+    let question = "The coast road has a new cycle path.";
+    let before = mirror.nearest(question, 3).unwrap();
+    assert_disclosed_nothing(&pods, &pods.take_exchanges());
+    assert_eq!(before.missing, []);
+    let (first, score) = &before.hits[0];
+    assert!((score - 1.0).abs() < 1e-5, "{score}");
+    // Each text once, however many pods have it, and none that the reader may not read.
+    let embedded = taken();
+    let (asked, embedded) = embedded.split_first().unwrap();
+    assert_eq!(asked, question);
+    let different: BTreeSet<_> = embedded.iter().collect();
+    assert_eq!(different.len(), embedded.len());
+    assert!(embedded.contains(&"Secret 1: sourdough, chess and the salary.".to_owned()));
+    let secrets = embedded.iter().filter(|text| text.contains("Secret"));
+    assert_eq!(secrets.count(), 1);
+
+    // The best passage disappears. Only the question and a changed text are embedded again.
+    let (storage, name) = first.resource.as_str().rsplit_once('/').unwrap();
+    let pod = (0..30).find(|&pod| pods.storage(pod).trim_end_matches('/') == storage);
+    pods.set_readers(pod.unwrap(), name, Readers::Nobody);
+    let text = "<urn:n> <https://schema.org/text> \"a new text\" .\n";
+    pods.write(1, "note-0", text);
+    load_again(&mut mirror, &pods);
+    let after = mirror.nearest(question, 3).unwrap();
+    assert!(after.hits.iter().all(|(passage, _)| passage != first));
+    let mut embedded = taken();
+    embedded.sort();
+    assert_eq!(embedded, [question, "a new text"]);
 }
 
 /// Property C: each pod that fails is in the report, and no answer hides it.

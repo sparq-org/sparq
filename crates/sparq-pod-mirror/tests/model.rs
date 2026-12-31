@@ -5,6 +5,7 @@ use sparq_core::Graph;
 use sparq_fedclient::Transport;
 use sparq_pod_mirror::{Mirror, Passage};
 use sparq_text::Collection;
+use sparq_vectors::{cosine, Embedder, HashEmbedder};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -119,8 +120,8 @@ impl Rng {
     }
 }
 
-/// The texts of all documents by their passage.
-fn collection(documents: &BTreeMap<String, BTreeSet<String>>) -> Collection<Passage> {
+/// The texts of all documents by their passage, in alphabetical order.
+fn passages(documents: &BTreeMap<String, BTreeSet<String>>) -> BTreeMap<Passage, Vec<&str>> {
     let mut texts: BTreeMap<Passage, Vec<&str>> = BTreeMap::new();
     for (resource, triples) in documents {
         let triples: Vec<(&str, &str)> = triples
@@ -164,11 +165,47 @@ fn collection(documents: &BTreeMap<String, BTreeSet<String>>) -> Collection<Pass
             }
         }
     }
-    let mut collection = Collection::new();
-    for (passage, texts) in texts {
-        collection.insert(passage, texts);
+    texts.values_mut().for_each(|texts| texts.sort_unstable());
+    texts
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum By {
+    AllWords,
+    AnyWord,
+    Meaning,
+}
+
+/// The best passages, from new indexes.
+fn best(
+    texts: BTreeMap<Passage, Vec<&str>>,
+    words: &str,
+    by: By,
+    limit: usize,
+) -> Vec<(Passage, f32)> {
+    if by == By::Meaning {
+        let vector = |text: &str| embedder().embed(&[text]).unwrap().remove(0);
+        let score = |texts: Vec<&str>| cosine(&vector(words), &vector(&texts.join("\n")));
+        let mut hits: Vec<_> = texts.into_iter().map(|(p, t)| (p, score(t))).collect();
+        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        hits.truncate(limit);
+        return hits;
     }
-    collection
+    let mut all = Collection::new();
+    for (passage, texts) in texts {
+        all.insert(passage, texts);
+    }
+    let counts = all.count(words);
+    let hits = match by {
+        By::AllWords => all.search(&counts, limit),
+        _ => all.search_any(&counts, limit),
+    };
+    let hits = hits.unwrap().into_iter();
+    hits.map(|hit| (hit.key, hit.score)).collect()
+}
+
+fn embedder() -> HashEmbedder {
+    HashEmbedder::new(16)
 }
 
 fn storage(pod: usize) -> String {
@@ -186,6 +223,10 @@ fn the_mirror_has_what_the_pods_said_last() {
         let mut rng = Rng(seed);
         let memory = Arc::new(Memory(Mutex::new(vec![BTreeMap::new(); 4])));
         let mut mirror = Mirror::with_transport(memory.clone()).with_workers(seed as usize % 4);
+        let mut embeds = seed % 2 == 0;
+        if embeds {
+            mirror = mirror.with_embedder(embedder());
+        }
         // What the mirror should have now, and the pods that are missing.
         let mut want: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut missing: BTreeSet<String> = BTreeSet::new();
@@ -258,23 +299,26 @@ fn the_mirror_has_what_the_pods_said_last() {
             } else if kind == 3 {
                 let limit = 1 + rng.below(4);
                 let words = ["dog", "cat dog", "ca* and", "bird"][rng.below(4)];
-                let any = rng.below(2) == 0;
-                let found = match any {
-                    true => mirror.search_any(words, limit),
-                    false => mirror.search(words, limit),
+                let by = [By::AllWords, By::AnyWord, By::Meaning][rng.below(3)];
+                let found = match by {
+                    By::AllWords => mirror.search(words, limit),
+                    By::AnyWord => mirror.search_any(words, limit),
+                    By::Meaning => {
+                        if !embeds {
+                            assert!(mirror.nearest(words, limit).is_err());
+                            mirror = mirror.with_embedder(embedder());
+                            embeds = true;
+                        }
+                        mirror.nearest(words, limit).unwrap()
+                    }
                 };
                 let mut fresh = BTreeSet::new();
                 loop {
-                    let texts = collection(&want);
-                    let counts = texts.count(words);
-                    let hits = match any {
-                        true => texts.search_any(&counts, limit).unwrap(),
-                        false => texts.search(&counts, limit).unwrap(),
-                    };
-                    let cited = hits.iter().map(|hit| hit.key.resource.as_str().to_owned());
+                    let hits = best(passages(&want), words, by, limit);
+                    let cited = hits.iter().map(|(p, _)| p.resource.as_str().to_owned());
                     let old: BTreeSet<_> = cited.filter(|name| !fresh.contains(name)).collect();
                     if old.is_empty() {
-                        assert_eq!(found.hits, hits, "seed {seed}, step {step}: {words}");
+                        assert_eq!(found.hits, hits, "seed {seed}, step {step}: {words} {by:?}");
                         found_some += usize::from(!hits.is_empty());
                         break;
                     }
@@ -444,6 +488,29 @@ fn a_refresh_takes_nothing_that_it_did_not_ask_for() {
         .1
         .contains("was not asked for <https://a.example/2>"));
     assert_eq!(mirror.graph().named().len(), 0);
+}
+
+/// The blank nodes of a resource stay together, also inside triple terms, and apart from those of
+/// others.
+#[test]
+fn blank_nodes_belong_to_one_resource() {
+    let triples: BTreeSet<_> = [
+        "_:a <urn:says> <<( _:a <urn:likes> <<( _:b <urn:has> _:c )>> )>>",
+        "_:b <urn:name> \"b\"",
+        "_:c <urn:name> \"c\"",
+    ]
+    .map(str::to_owned)
+    .into();
+    let name = |i| format!("{}{i}", storage(0));
+    let documents = BTreeMap::from([(name(1), triples.clone()), (name(2), triples)]);
+    let mut mirror = Mirror::with_transport(Arc::new(Memory(Mutex::new(vec![documents]))));
+    mirror.load(&[(&storage(0), "0")]);
+    assert_eq!((mirror.missing(), mirror.graph().len()), (vec![], 6));
+    let query = "SELECT ?a { ?a <urn:says> <<( ?a <urn:likes> <<( ?b <urn:has> ?c )>> )>> . \
+                 ?b <urn:name> ?n . ?c <urn:name> ?m }";
+    let found = mirror.query(query).unwrap().found.unwrap();
+    assert_eq!(found.rows.len(), 2);
+    assert!(found.rows.iter().all(|row| row.sources.len() == 1));
 }
 
 #[test]

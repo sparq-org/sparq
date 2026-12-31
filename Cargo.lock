@@ -6723,6 +6723,7 @@ dependencies = [
  "sparq-fedclient",
  "sparq-pod-testbed",
  "sparq-text",
+ "sparq-vectors",
 ]
 
 [[package]]

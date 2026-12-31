@@ -3,7 +3,8 @@
 //! [`Mirror::load`] copies the reader's view of each pod with one query. After that, SPARQL and
 //! every other tool for one graph work on [`Mirror::graph`], and the pods see nothing of the
 //! question. Rights can end, so [`Mirror::query`] asks the pods again for the resources behind an
-//! answer before it returns it. [`Mirror::search`] does the same for a search by words.
+//! answer before it returns it. [`Mirror::search`] does the same for a search by words, and
+//! [`Mirror::nearest`] for one by meaning.
 //!
 //! ```no_run
 //! use sparq_fedclient::{EgressGuard, SignedHttp, Storage};
@@ -38,13 +39,11 @@ mod search;
 mod view;
 
 pub use search::{Found, Passage};
-pub use sparq_text::Ranked;
 
 use oxrdf::{NamedNode, Term};
 use sparq_core::dict::Id;
 use sparq_core::Graph;
 use sparq_fedclient::{cite, more_data_only_adds, Cited, SignedHttp, Transport};
-use sparq_text::Collection;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use view::{relabel, Triple, View};
@@ -58,8 +57,7 @@ pub struct Mirror {
     graph: Graph,
     /// The number of resources that have a triple of the default graph.
     holders: HashMap<[Id; 3], usize>,
-    /// The words of all resources, from the first search on.
-    texts: Option<Collection<Passage>>,
+    indexes: search::Indexes,
     /// How many resources were stored, to keep the blank nodes of each apart.
     stored: usize,
     revision: u64,
@@ -106,7 +104,7 @@ impl Mirror {
             pods: Vec::new(),
             graph: Graph::new(),
             holders: HashMap::new(),
-            texts: None,
+            indexes: search::Indexes::default(),
             stored: 0,
             revision: 0,
         }
@@ -251,7 +249,7 @@ impl Mirror {
 
     fn confirm_here<T>(
         &mut self,
-        mut read: impl FnMut(&Mirror) -> Result<(T, BTreeSet<NamedNode>), String>,
+        mut read: impl FnMut(&mut Mirror) -> Result<(T, BTreeSet<NamedNode>), String>,
     ) -> Result<T, String> {
         let mut fresh = BTreeSet::new();
         loop {
@@ -391,10 +389,7 @@ impl Mirror {
         let mut difference: HashMap<Triple, isize> = HashMap::new();
         for (name, new) in &changes {
             let old = self.triples_of(name);
-            if let Some(texts) = &mut self.texts {
-                search::remove(texts, name, &old);
-                new.iter().for_each(|new| search::add(texts, name, new));
-            }
+            self.indexes.change(name, &old, new.as_ref());
             for triple in old {
                 *difference.entry(triple).or_default() -= 1;
             }
