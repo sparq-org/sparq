@@ -8,24 +8,18 @@ auditor can re-run from the **repo root** plus the output to expect. NON-CANONIC
 session runs on an EC2 work box) — none of these are timing claims; they are presence/structure
 checks. Commands are deterministic source/CI scans (no build needed) unless noted.
 
-## E-1 — Container scan + Dockerfile-linter lane is ABSENT (the headline gap, GX-12)
+## E-1 — Container scan + Dockerfile linter (GX-12, closed)
 
 ```sh
-grep -rIl -E 'trivy|grype|dockle|hadolint|docker.?scout|anchore' .github/workflows/
+grep -nE '^  (hadolint|trivy):|failure-threshold|exit-code|severity:' .github/workflows/container-scan.yml .hadolint.yaml
+gh run list --workflow container-scan.yml --limit 5
 ```
 
-Expected: only `zk-toolchain.yml` and `ci-summary.yml` match, **and both are false positives** —
-verify by reading the matched lines:
-
-```sh
-grep -rInE 'trivy|grype|dockle|hadolint|docker.?scout|anchore' .github/workflows/
-#  zk-toolchain.yml:31:  ... "anchored" (substring of 'anchore')   <- comment, not a tool
-#  ci-summary.yml:145:   ... job literally named `gate` ... "anchored"  <- comment
-```
-
-Conclusion: **no** Trivy/Grype image-CVE scan and **no** Dockle/Hadolint Dockerfile linter exists.
-The only container-touching CI is the *smoke* run (E-7), which proves the image *boots and serves*,
-not that it is CVE-free or CIS-Benchmark-linted. → GX-12 (bead **sq-toze.31**).
+Expected: a `hadolint` job (it fails from severity `warning` on) and a `trivy` job, which builds the
+server image and fails on a **fixable** HIGH or CRITICAL finding in its OS and library layers. The
+accepted findings are in `.trivyignore`, one line of reason each. The workflow runs nightly, on
+dispatch and after a merge that changes the Dockerfile or the scan configuration. It does not run on
+pull requests, so a finding shows after the merge. → D-4.4, C-7.5/7.6 (bead **sq-toze.31**).
 
 ## E-2 — Runtime stage is non-root distroless, digest-pinned (D-4.1 / D-4.2 / D-4.7)
 
@@ -110,7 +104,7 @@ grep -nE 'docker-smoke|docker run|/health' .github/workflows/ci.yml
 
 This is the gate that makes a container which exits immediately un-shippable (it caught the sq-n6rv
 fail-closed-bind regression). It is **functional**, not a security scan — explicitly distinguished
-from GX-12 so the smoke job is never mistaken for vuln coverage.
+from the image scan (E-1), so the smoke job is never mistaken for vuln coverage.
 
 ## E-8 — Secure-by-default server config + loud no-auth warning (C-4.1)
 
@@ -137,7 +131,7 @@ grep -nE 'deny check|cargo vet|cyclonedx' .github/workflows/supply-chain.yml
 ```
 
 Plus daily `dependency-monitoring.yml` advisory watchdog and CodeQL SAST (`codeql.yml`). The
-*application/dependency* half of CIS 7.5/7.6 is covered; only the *image-OS* half is the GX-12 gap.
+*application/dependency* half of CIS 7.5/7.6 is covered here, the *image-OS* half by E-1.
 
 ## E-10 — CI access control + least-privilege (C-6.8)
 

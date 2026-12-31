@@ -1,6 +1,11 @@
 # ZKP query-correctness proofs for sparq — derived credentials over issuer-signed named graphs (OPTIONAL module)
 
-Status: **design v3 for review — nothing implemented, no code touched.**
+Status: **the plan of June 2026, built since in experimental crates without an external review.**
+The commitments and signatures are in [`sparq-zk`](../crates/sparq-zk/README.md), and the composed
+proofs in [`sparq-zk-compose`](../crates/sparq-zk-compose/README.md). Their READMEs say which
+queries and which statements a proof covers today. Where this plan differs from them, they are
+right.
+
 Author: research agent, 2026-06-12 (v1), revised same day (v2, v3) per
 Jesse's reviews. Reviewer: Jesse Wright.
 Inputs: `research/zkp-noir-context.md` (reconstruction of the sparql_noir /

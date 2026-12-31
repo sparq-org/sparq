@@ -1,0 +1,7 @@
+# Built by `npm run build` from the sources of N3.js and src/.
+/lib/
+/esm/
+/browser/
+/wasm/
+/upstream/
+node_modules/

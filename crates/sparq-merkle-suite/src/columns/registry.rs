@@ -17,7 +17,7 @@ use crate::{mldsa, poseidon::field_bytes};
 use ark_ff::PrimeField;
 use ml_dsa::{
     signature::{Signer, Verifier},
-    KeyInit, MlDsa44,
+    ExpandedSigningKey, KeyInit, MlDsa44,
 };
 use sha2::{Digest, Sha256};
 use sparq_canon::canonicalize_nquads_bounded;
@@ -348,6 +348,49 @@ impl SigningKey {
         let sig: ml_dsa::Signature<MlDsa44> = self.0.sign(input);
         sig.encode().to_vec()
     }
+    /// Sign the summary of a status list, see [`Key::verify_status`].
+    pub fn sign_status(&self, status: &Status<'_>) -> Vec<u8> {
+        ExpandedSigningKey::<MlDsa44>::from_seed(self.0.as_seed())
+            .sign_deterministic(&status.input(), STATUS_CONTEXT)
+            .expect("short context")
+            .encode()
+            .to_vec()
+    }
+}
+
+/// ML-DSA context string of status summaries. Messages and roots have the
+/// empty context, so no signature of one kind is valid for another.
+pub const STATUS_CONTEXT: &[u8] = b"sparq/registry/status/v1";
+
+/// What an issuer signs about a status list with its registry key. It names no
+/// registry root, so a summary stays valid when the issuer publishes a new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Status<'a> {
+    pub issuer: &'a str,
+    pub method: &'a str,
+    pub schema: u64,
+    /// The digest of the expanded list, which covers its URL and purpose.
+    pub digest: Fr,
+    pub bits: u64,
+    /// Unix seconds.
+    pub as_of: u64,
+    /// Unix seconds, exclusive.
+    pub expires: u64,
+}
+
+impl Status<'_> {
+    fn input(&self) -> Vec<u8> {
+        let mut h = Sha256::new_with_prefix(b"REGSTAT1");
+        frame(&mut h, SUITE.as_bytes());
+        frame(&mut h, self.issuer.as_bytes());
+        frame(&mut h, self.method.as_bytes());
+        h.update(self.schema.to_be_bytes());
+        h.update(field_bytes(self.digest));
+        for n in [self.bits, self.as_of, self.expires] {
+            h.update(n.to_be_bytes());
+        }
+        h.finalize().to_vec()
+    }
 }
 
 impl Key {
@@ -374,6 +417,12 @@ impl Key {
         ml_dsa::VerifyingKey::<MlDsa44>::new_from_slice(self.bytes()).is_ok_and(|v| {
             ml_dsa::Signature::<MlDsa44>::try_from(signature)
                 .is_ok_and(|s| v.verify(input, &s).is_ok())
+        })
+    }
+    pub fn verify_status(&self, status: &Status<'_>, signature: &[u8]) -> bool {
+        ml_dsa::VerifyingKey::<MlDsa44>::new_from_slice(self.bytes()).is_ok_and(|v| {
+            ml_dsa::Signature::<MlDsa44>::try_from(signature)
+                .is_ok_and(|s| v.verify_with_context(&status.input(), STATUS_CONTEXT, &s))
         })
     }
     pub fn verify_message(&self, message: Fr, signature: &[u8]) -> bool {
@@ -635,5 +684,47 @@ mod tests {
             Registry::new(leaves[..4].to_vec()).unwrap().root(),
             reg.root()
         );
+    }
+
+    #[test]
+    fn status_signatures_bind_every_field_and_no_other_kind() {
+        let sk = SigningKey::from_seed([7; 32]);
+        let pk = sk.public_key();
+        let status = Status {
+            issuer: "urn:issuer",
+            method: "urn:key:1",
+            schema: super::super::SCHEMA,
+            digest: Fr::from(5),
+            bits: 1 << 17,
+            as_of: 10,
+            expires: 20,
+        };
+        let signature = sk.sign_status(&status);
+        assert_eq!(signature.len(), SIGNATURE_BYTES);
+        assert_eq!(signature, sk.sign_status(&status));
+        assert!(pk.verify_status(&status, &signature));
+        let changes: [fn(&mut Status<'_>); 8] = [
+            |s| s.issuer = "urn:issuer2",
+            |s| s.method = "urn:key:2",
+            // Frames keep the two names apart.
+            |s| (s.issuer, s.method) = ("urn:issueru", "rn:key:1"),
+            |s| s.schema += 1,
+            |s| s.digest += Fr::from(1),
+            |s| s.bits += 1,
+            |s| s.as_of += 1,
+            |s| s.expires += 1,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut other = status;
+            change(&mut other);
+            assert!(!pk.verify_status(&other, &signature), "{i}");
+        }
+        let other = SigningKey::from_seed([8; 32]).public_key();
+        assert!(!other.verify_status(&status, &signature));
+        assert!(!pk.verify_status(&status, &signature[1..]));
+        // The same bytes signed as a message or a root are no summary.
+        let input = status.input();
+        assert!(!pk.verify_status(&status, &sk.sign(&input)));
+        assert!(!pk.check(&input, &signature));
     }
 }

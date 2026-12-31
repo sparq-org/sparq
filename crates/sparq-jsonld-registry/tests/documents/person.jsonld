@@ -1,0 +1,8 @@
+{
+  "@context": "https://schema.org/docs/jsonldcontext.jsonld",
+  "id": "https://people.example/ada",
+  "type": "Person",
+  "name": "Ada Lovelace",
+  "image": "https://people.example/ada.png",
+  "knows": { "type": "Person", "name": "Charles Babbage" }
+}

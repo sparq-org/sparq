@@ -18,6 +18,10 @@
 //!   barrier. On Windows a directory cannot be synced; `publish_rename` writes its moves
 //!   through, as it does for every other file.
 //!
+//! The base of one named graph is always synced file by file: it is a handful of files, while
+//! `syncfs` would wait for whatever else is being written to the filesystem, the logs of every
+//! other graph included.
+//!
 //! # Which errors `syncfs` reports
 //!
 //! `syncfs` does not return what writing out the dirty pages returned. It returns the errors
@@ -51,6 +55,7 @@
 //!
 //! Files written on another thread, or outside the staging directory, are synced as usual.
 
+use super::Role;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
@@ -115,9 +120,13 @@ pub(super) struct StagedSync {
 
 impl StagedSync {
     /// Postpones the syncs below `root`, an existing directory with nothing in it yet but what
-    /// was synced before.
-    pub(super) fn begin(root: &Path) -> std::io::Result<Self> {
-        let filesystem = whole_filesystem(root)?;
+    /// was synced before. `role` is that of the store to be staged there.
+    pub(super) fn begin(root: &Path, role: Role) -> std::io::Result<Self> {
+        let filesystem = if role.is_root() {
+            whole_filesystem(root)?
+        } else {
+            None
+        };
         SCOPE.with(|scope| {
             let previous = scope.borrow_mut().replace(Scope {
                 root: root.to_path_buf(),
@@ -363,7 +372,7 @@ mod tests {
         let dir = scratch("handled");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("file");
-        let sync = StagedSync::begin(&dir).unwrap();
+        let sync = StagedSync::begin(&dir, Role::Root).unwrap();
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let mut fresh = crate::FreshFile::create(&file).unwrap();
@@ -373,7 +382,7 @@ mod tests {
         });
         sync.finish().unwrap();
         std::fs::remove_file(&file).unwrap();
-        let sync = StagedSync::begin(&dir).unwrap();
+        let sync = StagedSync::begin(&dir, Role::Root).unwrap();
         std::fs::write(&file, b"contents").unwrap();
         let unsynced = std::panic::AssertUnwindSafe(|| sync.finish());
         assert!(std::panic::catch_unwind(unsynced).is_err());
@@ -404,7 +413,7 @@ mod tests {
         // Outside a staging, and where `syncfs` is not enough, the file itself is synced.
         let each = sync_contents(&refused, &path).map(|_| ());
         FORCED.set(Some(true));
-        let mut staged = StagedSync::begin(&dir).unwrap();
+        let mut staged = StagedSync::begin(&dir, Role::Root).unwrap();
         FORCED.set(None);
         sync_contents(&file, &path).unwrap();
         let contents = sync_contents(&refused, &path).map(|_| ());
@@ -468,7 +477,7 @@ mod tests {
         for fresh in [true, false] {
             let dir = scratch(&format!("rule-{fresh}"));
             std::fs::write(dir.join("before"), "contents").unwrap();
-            let staged = StagedSync::begin(&dir).unwrap();
+            let staged = StagedSync::begin(&dir, Role::Root).unwrap();
             if fresh {
                 super::super::write_fresh(&dir.join("f"), b"contents").unwrap();
             } else {

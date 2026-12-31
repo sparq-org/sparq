@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -41,6 +42,47 @@ gate = _load("check_coverage_rustflags", "check-coverage-rustflags.py")
 class PureLogic(unittest.TestCase):
     """scan_text() fixtures: a cargo-llvm-cov job with no JOB-LEVEL RUSTFLAGS is the only
     thing that trips the presence half of the gate."""
+
+    def test_quoted_selector_with_comment(self):
+        text = gate._BAD_NO_RUSTFLAGS.replace("tool: cargo-llvm-cov", "tool: 'nextest,cargo-llvm-cov' # tools")
+        self.assertEqual(gate.scan_text(text), (["coverage-measure"], {}))
+
+    def test_versioned_tool(self):
+        text = gate._BAD_NO_RUSTFLAGS.replace("tool: cargo-llvm-cov", "tool: cargo-llvm-cov@1")
+        self.assertEqual(gate.scan_text(text), (["coverage-measure"], {}))
+
+    def test_inline_tool_and_env(self):
+        text = "jobs:\n  build:\n    steps:\n      - with: {tool: 'cargo-llvm-cov,nextest'}"
+        self.assertEqual(gate.scan_text(text), (["build"], {}))
+        self.assertEqual(gate.scan_text(text + "\n    env: {RUSTFLAGS: '-C opt-level=1'}"),
+                         ([], {"build": "-C opt-level=1"}))
+
+    def test_mentions_outside_commands(self):
+        text = gate._OK_OTHER_JOB.replace("- run: cargo clippy --all-targets -- -D warnings",
+                                          "- name: cargo llvm-cov\n        run: echo ok # cargo llvm-cov")
+        self.assertEqual(gate.scan_text(text), ([], {}))
+
+    def test_quoted_flags_with_comment(self):
+        self.assertEqual(gate._scalar('"-C link-arg=#x" # shared'), "-C link-arg=#x")
+
+    def test_multiline_flags_must_agree(self):
+        text = gate._DIVERGENT_VALUES.replace('RUSTFLAGS: "', 'RUSTFLAGS: >-\n        ').replace('"', '')
+        self.assertEqual(len(set(gate.scan_text(text)[1].values())), 2)
+
+    def test_divergent_workflows_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workflows = Path(tmp) / ".github/workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "a.yaml").write_text(gate._GOOD)
+            (workflows / "b.yml").write_text(gate._GOOD.replace("lld", "other"))
+            self.assertEqual(gate.main(["--root", tmp]), 1)
+
+    def test_unreadable_workflow_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".github/workflows/missing.yml"
+            path.parent.mkdir(parents=True)
+            path.symlink_to("absent")
+            self.assertEqual(gate.main(["--root", tmp]), 1)
 
     def test_good_job_level_rustflags(self):
         offences, values = gate.scan_text(gate._GOOD)
