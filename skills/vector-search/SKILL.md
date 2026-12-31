@@ -613,6 +613,7 @@ use sparq_vectors::{query_vec, VectorStore};   // query_vec only exists with the
 //   query = a node IRI (its stored vector; the seed is excluded) OR a "f1,f2,…" vector literal.
 let r = query_vec(&graph,
     "PREFIX vec: <http://sparq.dev/vec#>
+     PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
      SELECT ?label WHERE {
        ?node vec:nearest ( <http://example.org/bolt> 5 ) .   # 5 neighbours of bolt
        ?node rdfs:label ?label .                              # join to ordinary triples
@@ -1177,7 +1178,7 @@ hand-written middle:
 use sparq_vectors::{ground_weighted, sketch_predicate, Grounding, GroundingConfig, Modality};
 use sparq_vectors::{NodeWeighting, ProvenanceWeights, WeightMode};
 # fn demo(graph: &sparq_core::Graph, store: &sparq_vectors::VectorStore,
-#         header: &sparq_vectors::SchemaHeader) -> Result<(), String> {
+#         header: &sparq_vectors::SchemaHeader, node: oxrdf::Term) -> Result<(), String> {
 let pw = ProvenanceWeights::mine(graph);
 let block_preds = [Some("http://ex/good"), None];
 

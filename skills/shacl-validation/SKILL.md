@@ -71,7 +71,7 @@ use sparq_core::Graph;
 
 let data = Graph::load_str(r#"
     @prefix ex: <http://example.org/> .
-    ex:alice a ex:Person ; ex:age "thirty" .   // age is a string, not an integer
+    ex:alice a ex:Person ; ex:age "thirty" .   # age is a string, not an integer
 "#, "turtle").unwrap();
 
 let shapes = Graph::load_str(r#"
