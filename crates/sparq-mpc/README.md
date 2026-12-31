@@ -6,9 +6,9 @@ MAC shares, hidden-value joins, robust reconstruction, and transports. The fully
 DISTINCT accept every canonical field key (`0 <= key < 2^61 - 1`), including every `encode_term` output.
 Disclosed-key sorts (`Coordinator::sort`) send each party one `Message::SwapLayer` frame per comparator layer.
 
-`three_party` is a separate engine for sums, counts and thresholds over joins: three computing parties as separate
-programs over TCP, any number of data holders, no dealer. `examples/three_party.rs` runs it from a SPARQL query. An
-experimental, unreviewed plan option checks the parties' messages before the answer opens.
+`three_party` is a separate engine for sums, counts and thresholds over joins: three parties over TCP, any number of
+data holders, no dealer, with an experimental, unreviewed option for checks. `examples/three_party.rs` runs a SPARQL
+query, and [`sparq-mpc-wasm`](../sparq-mpc-wasm/README.md) shows a whole run in one browser tab.
 
 > **Internal crate — not published** to crates.io (`publish = false`).
 > **No security guarantee — research-grade and externally unaudited (`sq-qhy4`).**

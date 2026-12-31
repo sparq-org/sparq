@@ -63,7 +63,7 @@ fn generate_u1_oracle_fail_closed() {
     let ds = personal::generate(&params);
     // Every expected decision in the WAC lane must match the oracle.
     for ed in ds.expected_decisions.iter().filter(|e| e.model == sparq_acbench::AcModel::Wac) {
-        let oracle_result = oracle_wac(&ed.request, &ds.intents);
+        let oracle_result = oracle_wac(&ed.request, &ds.intents, &ds.group_memberships);
         assert_eq!(
             oracle_result, ed.decision,
             "U1 WAC oracle mismatch for request {:?}",
@@ -153,13 +153,13 @@ fn owner_wac_shadowed_by_nearest_acl_while_acp_inherits() {
 
         let want_wac = if names_owner { Decision::Allow } else { Decision::Deny };
         assert_eq!(
-            oracle_wac(&req, &ds.intents),
+            oracle_wac(&req, &ds.intents, &ds.group_memberships),
             want_wac,
             "WAC nearest-ACL: resource {} own-ACL-names-owner={}", resource_uri, names_owner
         );
         // ACP accumulates the pod-root ancestor grant, so the owner is allowed regardless.
         assert_eq!(
-            oracle_acp(&req, &ds.intents),
+            oracle_acp(&req, &ds.intents, &ds.group_memberships),
             Decision::Allow,
             "ACP cumulative inheritance must still allow the owner on {}", resource_uri
         );
@@ -188,7 +188,7 @@ fn owner_wac_shadowed_by_nearest_acl_while_acp_inherits() {
         .filter(|e| e.model == AcModel::Wac && e.request.agent == owner_uri)
     {
         assert_eq!(
-            oracle_wac(&ed.request, &ds.intents),
+            oracle_wac(&ed.request, &ds.intents, &ds.group_memberships),
             ed.decision,
             "expected_decisions disagrees with the WAC oracle for {:?}",
             ed.request
@@ -227,7 +227,7 @@ fn unknown_agent_denied_on_private_resources() {
         .iter()
         .filter(|e| e.model == AcModel::Wac && e.request.agent == unknown)
     {
-        let oracle = sparq_acbench::oracle_wac(&ed.request, &ds.intents);
+        let oracle = sparq_acbench::oracle_wac(&ed.request, &ds.intents, &ds.group_memberships);
         assert_eq!(oracle, ed.decision, "Oracle mismatch for unknown agent request");
     }
 
@@ -238,7 +238,7 @@ fn unknown_agent_denied_on_private_resources() {
         resource: "https://pod.example/user42/nonexistent/resource999".to_string(),
         mode: AccessMode::read_only(),
     };
-    let decision = sparq_acbench::oracle_wac(&unlisted_req, &ds.intents);
+    let decision = sparq_acbench::oracle_wac(&unlisted_req, &ds.intents, &ds.group_memberships);
     assert_eq!(
         decision,
         Decision::Deny,
@@ -295,7 +295,7 @@ fn w2_fixtures_present() {
 fn expressibility_matrix_client_restricted() {
     use sparq_acbench::{
         personal, AcModel, Audience, AccessMode, Condition, Effect, Expressibility, GenParams,
-        IntentRow, Scope,
+        GroupMemberships, IntentRow, Scope,
     };
     // Build a minimal ClientRestricted intent row to probe the expressibility matrix.
     let row = IntentRow {
@@ -311,7 +311,7 @@ fn expressibility_matrix_client_restricted() {
     };
 
     let wac_expr = personal::wac_expressibility(&row);
-    let acp_expr = personal::acp_expressibility(&row, &[]);
+    let acp_expr = personal::acp_expressibility(&row, &GroupMemberships::new());
     let odrl_expr = personal::odrl_expressibility(&row);
 
     assert_eq!(
@@ -340,7 +340,7 @@ fn expressibility_matrix_client_restricted() {
 fn expressibility_matrix_group() {
     use sparq_acbench::{
         personal, AcModel, Audience, AccessMode, Condition, Effect, Expressibility, GenParams,
-        IntentRow, Scope,
+        GroupMemberships, IntentRow, Scope,
     };
     let row = IntentRow {
         audience: Audience::Group("https://pod.example/groups/friends/".to_string()),
@@ -354,10 +354,12 @@ fn expressibility_matrix_group() {
     let wac_expr = personal::wac_expressibility(&row);
     let acp_expr_resolved = personal::acp_expressibility(
         &row,
-        &[
-            "https://agent.example/a1#me".to_string(),
-            "https://agent.example/a2#me".to_string(),
-        ],
+        &GroupMemberships::from([(
+            "https://pod.example/groups/friends/".to_string(),
+            [1, 2]
+                .map(|i| format!("https://agent.example/a{i}#me"))
+                .into(),
+        )]),
     );
     let odrl_expr = personal::odrl_expressibility(&row);
 
@@ -388,7 +390,7 @@ fn generate_u1_oracle_acp_round_trip() {
     let params = GenParams::smoke();
     let ds = personal::generate(&params);
     for ed in ds.expected_decisions.iter().filter(|e| e.model == AcModel::Acp) {
-        let oracle_result = oracle_acp(&ed.request, &ds.intents);
+        let oracle_result = oracle_acp(&ed.request, &ds.intents, &ds.group_memberships);
         assert_eq!(
             oracle_result, ed.decision,
             "U1 ACP oracle mismatch for request {:?}",
@@ -404,7 +406,7 @@ fn generate_u1_oracle_odrl_round_trip() {
     let params = GenParams::smoke();
     let ds = personal::generate(&params);
     for ed in ds.expected_decisions.iter().filter(|e| e.model == AcModel::Odrl) {
-        let oracle_result = oracle_odrl(&ed.request, &ds.intents);
+        let oracle_result = oracle_odrl(&ed.request, &ds.intents, &ds.group_memberships);
         assert_eq!(
             oracle_result, ed.decision,
             "U1 ODRL oracle mismatch for request {:?}",

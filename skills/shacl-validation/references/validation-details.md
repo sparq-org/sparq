@@ -4,11 +4,9 @@
 
 - **Base SHACL is engaged purely by depending on `sparq-shacl`** (no feature
   needed). It transitively pulls in `sparq-engine` (to run `sh:sparql`/§6 queries).
-  Neither is in the **default** wasm dependency graph, so the default browser bundle
-  stays SHACL-free; they enter the wasm graph ONLY when a consumer opts in via
-  `sparq-wasm`'s non-default `shacl` feature, on which build `sparq-engine`'s defaults
-  (rayon/regex/digest) are dropped so the bundle stays lean. The native build is
-  unaffected (full engine defaults).
+  The lean `sparq-wasm` build already includes `sparq-engine` without its default
+  features. Both `shacl` and `forms` pull in `sparq-shacl`. The default npm builds
+  enable both, plus `regex` and `digest`. Native SHACL uses the engine defaults.
 - **SHACL-AF rules (`sh:rule`) are OPT-IN behind the `shacl-af` cargo feature.**
   With the feature off, the base validation path carries zero rule code/parse cost
   and the `apply_rules` / `apply_rules_with_model` / `expand` / `Inference` /
@@ -41,7 +39,7 @@
   pass) whose inferred set may be incomplete.
 - **`sh:conforms` uses the SHACL-1.2 default disallowed set {Violation,Warning,Info}**
   (sq-sx15d): a Debug/Trace-only report conforms; a Warning/Info result does NOT. For a
-  stricter "only Violation fails" gate use `conforms_violations_only()`; for a custom
+  less restrictive "only Violation fails" gate use `conforms_violations_only()`; for a custom
   `sh:conformanceDisallows` set use `conforms_with_disallowed(&[..])`.
 - **Ill-formed shapes are skipped by `validate`, reported as a failure by
   `validate_strict` (sq-11a, sq-ehq4g).** A shape never declared, an unparsable path,
@@ -62,7 +60,7 @@
   `report.diagnostics` (a `ShapeDiagnostic` carrying the shape, component, and the
   `regex` crate's error), so the skip is not silent. Earlier this wrongly flagged
   EVERY value. To express a "must NOT start with X" check, use a POSITIVE-match
-  `sh:sparql` `REGEX(?str, "^\\s*(TODO|...)")` constraint (flag when it matches) instead.
+  `sh:sparql` `REGEX(?str, "^\\s*(TODO|TBD)")` constraint (flag when it matches) instead.
 - **XPath-regex divergences are translated, not passed through (sq-8ro).** `sh:pattern`
   is matched by the Rust `regex` crate, but translated first by the function that SPARQL's
   `REGEX` uses (`sparq_substrate::xpath_regex::pattern`): the `q` flag in `sh:flags` gives
@@ -98,7 +96,8 @@
   counts as conforming (SHACL leaves recursion undefined); cyclic `sh:node`/`sh:property`
   terminate without stack overflow. A custom component on such a shape is checked like a
   built-in constraint.
-- **`sh:sparql` pre-binding:** `$this` (and `$PATH` on property shapes) is injected via
+- **`sh:sparql` pre-binding:** on property shapes, the validator substitutes
+  the property path for `$PATH` before parsing. It injects `$this` via
   an algebra-level VALUES on the parsed query — it lands below solution modifiers (so
   `LIMIT`/`ORDER BY`/`DISTINCT` behave correctly) AND propagates into every scope the
   variable can reach: both UNION branches, sibling joins, both sides of a LATERAL

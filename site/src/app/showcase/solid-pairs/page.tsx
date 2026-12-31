@@ -17,7 +17,7 @@ import { withBasePath } from "@/lib/base-path";
 export const metadata: Metadata = {
   title: "Solid (user, app)-pair result sets",
   description:
-    "The same SPARQL query over the same Solid Pod returns different result sets per (user, application) pair — because WAC/ACP access control filters which named graphs each requester may read. A faithful, live-in-tab illustration of sparq-solid's graph-level, fail-closed enforcement.",
+    "Run the same SPARQL query on a sample Solid Pod for different users and apps. The browser uses preset graph lists to illustrate WAC/ACP decisions.",
 };
 
 const REPO_URL = "https://github.com/sparq-org/sparq";
@@ -43,7 +43,7 @@ export default function SolidFlagshipPage() {
         <div className="flex flex-wrap gap-2">
           <Badge variant={TIER_VARIANT["live"]}>{TIER_LABEL["live"]}</Badge>
           <Badge variant="muted">
-            Access-control decision precomputed · restriction is live
+            Preset graph lists · live queries
           </Badge>
         </div>
       </header>
@@ -53,9 +53,8 @@ export default function SolidFlagshipPage() {
 
       {/* One-line caption. */}
       <p className="measure text-sm text-muted-foreground">
-        Run the same SPARQL over the same Pod for two different (user, app) pairs and watch the
-        answers diverge — the engine restricts each query to exactly the named graphs that pair
-        is authorized to read, with the WAC/ACP grant that produced each result shown alongside.
+        Compare the sample query for two (user, app) pairs. The demo shows each pair&rsquo;s
+        graph list, the example WAC/ACP grants and the rows the engine returns.
       </p>
 
       {/* The enforcement explanation + the full caveat — behind a closed disclosure. */}
@@ -70,25 +69,19 @@ export default function SolidFlagshipPage() {
             but on <strong className="text-foreground">which application</strong> they ask
             from. sparq models a Pod as{" "}
             <strong className="text-foreground">one named graph per document</strong> and
-            reduces enforcement to a dataset restriction: for a Session {`{ agent, client }`},
-            sparq-solid materializes exactly the named graphs that pair may read, then evaluates
-            the query only over that authorized set via a{" "}
-            <code className="font-mono">FROM NAMED</code> clause (its{" "}
-            <code className="font-mono">rewrite_for</code> path). The default is fail-closed:
-            absence of a grant is denial, and a non-authorized graph is indistinguishable from
-            absent — an ungranted requester gets the empty set, so the Pod looks empty to it.
+            uses a dataset restriction. A session can include the agent, client, issuer and
+            request time. The native <code className="font-mono">rewrite_for</code> path
+            restricts <code className="font-mono">FROM NAMED</code> to allowed graphs.
+            Without a read grant, a document contributes no triples.
           </p>
           <p>
             <strong className="text-foreground">What is real, and what is precomputed.</strong>{" "}
-            The <strong className="text-foreground">restriction you see is real</strong>: the
-            Pod is loaded into the sparq wasm engine in your tab with its named graphs
-            preserved, and the same query is rewritten per pair — the differing result sets are
-            the real engine doing the real graph-level restriction. What is{" "}
-            <strong className="text-foreground">precomputed</strong> is the access-control{" "}
-            <em>decision</em> (which named graphs each pair may read): the WAC/ACP
-            materialization runs natively / at build time, not in the browser, and ships here as
-            fixtures (the rules behind each are shown in the &ldquo;why these graphs?&rdquo;
-            panels, so nothing is hidden).
+            The <strong className="text-foreground">queries run live</strong> in the wasm
+            engine over the sample Pod in your tab. The demo adds{" "}
+            <code className="font-mono">FROM NAMED</code> clauses using{" "}
+            <strong className="text-foreground">precomputed</strong> graph lists.
+            The &ldquo;why these graphs?&rdquo; panels show the fixture grants.
+            This illustrates dataset selection without enforcing access control.
           </p>
           <p>
             Most importantly, <code className="font-mono">sparq-solid</code> is a{" "}

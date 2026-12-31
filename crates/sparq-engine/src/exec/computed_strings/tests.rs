@@ -505,6 +505,29 @@ fn nested_exists_does_not_copy_the_outer_strings_at_each_level() {
     }
 }
 
+/// A group that runs once for all solutions copies their terms, unless they are very long or
+/// the copies could exceed the bound.
+#[test]
+fn a_group_for_all_solutions_copies_few_long_strings() {
+    use crate::exec::exists_group::KEYED;
+    let g = graph();
+    let rows = (0..40).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
+    let run = |length: usize, max: usize| {
+        let q = format!(
+            "SELECT * {{ VALUES ?i {{ {rows} }} BIND(CONCAT('{}', STR(?i)) AS ?a) \
+             FILTER EXISTS {{ ?s ?p ?o OPTIONAL {{ ?s ?p ?n FILTER(CONCAT(?a, STR(?i)) != ?a) }} FILTER(BOUND(?n)) }} }}",
+            "x".repeat(length)
+        );
+        KEYED.set(0);
+        let r = with_bound(max << 10, || crate::query(&g, &q)).unwrap();
+        assert_eq!(r.rows.len(), 40);
+        KEYED.get()
+    };
+    // The vocabulary has each string twice.
+    assert_eq!((run(1 << 10, 1 << 20), run(1 << 10, 150), run(1 << 10, 120)), (1, 1, 0));
+    assert_eq!((run(2 << 10, 1 << 20), run(3 << 10, 1 << 20)), (1, 0));
+}
+
 /// An expression inside EXISTS shares a long outer term too, with the same answer.
 #[test]
 fn a_captured_long_string_is_shared_by_its_uses() {

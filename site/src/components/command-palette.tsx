@@ -36,6 +36,7 @@ import { selectedOptionStore } from "@sparq/client";
 
 import { cn } from "@/lib/utils";
 import { withBasePath } from "@/lib/base-path";
+import { isProverPage, openProverPage } from "@/lib/prover-page";
 import { Badge } from "@/components/ui/badge";
 import { Github } from "@/components/github-icon";
 import {
@@ -335,6 +336,10 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
       setOpen(false);
       if (external) {
         window.location.assign(withBasePath(href.endsWith("/") ? href : `${href}/`));
+        return;
+      }
+      if (isProverPage(href)) {
+        void openProverPage();
         return;
       }
       router.push(href);

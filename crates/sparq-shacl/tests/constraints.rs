@@ -142,6 +142,100 @@ fn less_than_or_equals_allows_equal() {
     );
 }
 
+/// Many values and limits on one node are compared like each pair on a node of its own.
+#[test]
+fn less_than_with_many_values_checks_every_pair() {
+    const FAMILIES: [&[&str]; 5] = [
+        &[
+            "1",
+            "2",
+            "3",
+            "2.0",
+            "2.5",
+            "\"7\"^^xsd:byte",
+            "\"900\"^^xsd:byte",
+        ],
+        // Neighbours that are equal once a float rounds them.
+        &[
+            "16777216",
+            "16777217",
+            "16777217.5",
+            "\"16777216\"^^xsd:float",
+            "\"16777218\"^^xsd:float",
+            "\"16777217\"^^xsd:double",
+            "\"NaN\"^^xsd:float",
+        ],
+        &[
+            "\"a\"", "\"b\"", "\"c\"", "\"b\"@en", "ex:b", "true", "false",
+        ],
+        &[
+            "\"2024-01-01T12:00:00\"^^xsd:dateTime",
+            "\"2024-01-01T12:00:00Z\"^^xsd:dateTime",
+            "\"2024-01-02T01:00:00Z\"^^xsd:dateTime",
+            "\"2024-01-02T03:00:00\"^^xsd:dateTime",
+            "\"2024-01-02T08:00:00+05:00\"^^xsd:dateTime",
+            "\"2024-01-03T03:00:00\"^^xsd:dateTime",
+        ],
+        &[
+            "\"2024-01-01\"^^xsd:date",
+            "\"2024-01-02\"^^xsd:date",
+            "\"2024-01-02Z\"^^xsd:date",
+        ],
+    ];
+    let mut seed = 1u64;
+    let mut below = |n: usize| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    let (mut conforming, mut failing) = (0, 0);
+    for i in 0..400 {
+        let relation = ["lessThan", "lessThanOrEquals"][i % 2];
+        let mut pick = || -> Vec<&str> {
+            let family = FAMILIES[i / 2 % FAMILIES.len()];
+            let mut terms: Vec<_> = (0..1 + below(3))
+                .map(|_| family[below(family.len())])
+                .collect();
+            terms.sort_unstable();
+            terms.dedup();
+            terms
+        };
+        let (values, limits) = (pick(), pick());
+        let shapes = format!(
+            "ex:S a sh:NodeShape ; sh:targetSubjectsOf ex:v ;
+               sh:property [ sh:path ex:v ; sh:{relation} ex:limit ] ."
+        );
+        let results = |data: &str| -> Vec<String> {
+            let report = run(data, &shapes);
+            let mut out: Vec<String> = report
+                .results
+                .iter()
+                .map(|r| format!("{:?} {}", r.value, r.default_message))
+                .collect();
+            out.sort();
+            out
+        };
+        let one = results(&format!(
+            "ex:n ex:v {} ; ex:limit {} .",
+            values.join(", "),
+            limits.join(", ")
+        ));
+        let mut pairs = String::new();
+        for (a, v) in values.iter().enumerate() {
+            for (b, o) in limits.iter().enumerate() {
+                pairs += &format!("ex:n{a}x{b} ex:v {v} ; ex:limit {o} .\n");
+            }
+        }
+        assert_eq!(one, results(&pairs), "{values:?} {relation} {limits:?}");
+        match one.len() {
+            0 => conforming += 1,
+            _ => failing += 1,
+        }
+    }
+    assert!(conforming > 50 && failing > 200, "{conforming} {failing}");
+}
+
 // ---- range components across string / boolean / dateTime orderings ----
 
 #[test]
