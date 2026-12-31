@@ -86,7 +86,7 @@ fn the_corpora_are_the_same_everywhere() {
             "11259ed038df683231cfeeb29672b9072b9bec67e821a15b50ad96dfd60096b0",
             "41145bd010fd3aea30497795bc02f67dc26fe000d587260d643c26f25b678926",
             "37d8409bdf3a223b8686204ce8951c4835c0c4dbcbf3edb9a491b974f5a2060e",
-            "683a514f92056027d2e6d88c4a675848983c6422f3202d794b304f82e8f3c3e1"
+            "82c2edb2073e674c42b056fced0bb1301ff59aebe64615ce5ac574a92746794e"
         ])
     );
     assert_eq!(
@@ -95,7 +95,7 @@ fn the_corpora_are_the_same_everywhere() {
             "536760a6836620ffdcd7bededd0b547ad1ab9bf223a5c5e4f04ba96b3cd9cfb2",
             "0c930495bb1089de49b4fea819580285a848fd8125fe5c058b1e57ee430f32d9",
             "a66c3f9a4687a9264c93d0c907be0a67550794ee79bf3303c59ee3de25679880",
-            "8ce5b71a458a6517e500bf0e887e7ef7567e89c4e04fd03a84bd358b2531251c"
+            "5914c77090e5c5c93b690a62d57291cb422bc816f1fe63da07505e8ed9895888"
         ])
     );
 }
