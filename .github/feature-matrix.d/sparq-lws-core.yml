@@ -51,10 +51,11 @@
   test: true
 
 # Journal publication, image restore and the native Solid replication protocol.
-# Include the optional policy gate and sync routes to exercise replica refusal.
+# Include the optional policy gate and sync routes to exercise replica refusal, and
+# Access Control Policy for its rules on a replica.
 - name: "sparq-lws-core (log-shipping)"
   crate: "sparq-lws-core"
-  features: "log-shipping,odrl-authz,crdt-sync"
+  features: "log-shipping,odrl-authz,crdt-sync,acp"
   test: true
 
 # The distributed Redis-backed DPoP-`jti` replay store (src/redis_replay.rs).
@@ -161,6 +162,14 @@
 - name: "sparq-lws-core (crdt-sync + odrl-authz)"
   crate: "sparq-lws-core"
   features: "crdt-sync,odrl-authz"
+  test: true
+
+# Access Control Policy on the Solid surface (src/authz/acp.rs): parity with the engine over
+# random ACR trees, and tests/suite/acp_http.rs, which puts every authorizing path under it. With
+# crdt-sync, so that the collaboration relay is one of them.
+- name: "sparq-lws-core (acp + crdt-sync + odrl-authz)"
+  crate: "sparq-lws-core"
+  features: "acp,crdt-sync,odrl-authz"
   test: true
 
 # The server-side provider selection: the runtime reads each provider's own settings and

@@ -122,7 +122,8 @@ free(): void                                         // also Symbol.dispose
 `checkOwlDl(tbox, abox?, options?: OwlDlOptions)` returns a promise with the OWL 2 DL
 profile, consistency, unsatisfiable classes and inferred subsumptions. An undecided answer
 includes its reason and the triples involved when available. The reasoner loads a separate
-WASM bundle on first use.
+WASM bundle on first use. The raw JSON interface rejects duplicate option names.
+Both `maxNodes` and `maxJustificationChecks` must fit an unsigned 32-bit integer.
 
 `openOwlDlSession()` returns a session for successive draft checks. Call
 `session.check(tbox, abox?, options?)` synchronously to get the same result plus `reuse`
