@@ -333,3 +333,25 @@ fn a_prefix_declaration_has_one_prefix_and_one_namespace() {
         assert_eq!(found, (results, message.to_owned()), "{declaration}");
     }
 }
+
+/// A shape inside a node expression is read when the expression is evaluated.
+#[test]
+fn a_shape_inside_a_node_expression_is_checked_too() {
+    use sparq_shacl::{eval_node_expression_result, Scope};
+    let conforming = |select: &str| {
+        let shapes = graph(&format!(
+            "ex:E ex:is [ sh:nodes ex:x; sh:filterShape [
+                sh:property [ sh:path ex:none; sh:values [ sh:select '{select}' ]; sh:in (1) ] ] ] ."
+        ));
+        let ex = |name: &str| oxrdf::NamedNode::new_unchecked(format!("http://example.org/{name}"));
+        let expression = sparq_shacl::view::GraphView::new(&shapes)
+            .object(&ex("E").into(), ex("is").as_str())
+            .unwrap();
+        let focus = ex("x").into();
+        eval_node_expression_result(&graph(""), &shapes, &expression, &focus, &Scope::default())
+    };
+    assert_eq!(conforming("SELECT (1 AS ?one) { }").unwrap().len(), 1);
+    assert_eq!(conforming("SELECT (2 AS ?two) { }").unwrap().len(), 0);
+    assert!(conforming("SELECT (1 AS ?one) {").is_err());
+    assert!(conforming("SELECT (1 AS ?one) (2 AS ?two) { }").is_err());
+}

@@ -816,13 +816,7 @@ impl ShapesModel {
         let g = GraphView::new(shapes_graph);
         crate::expansion::take_exceeded();
         crate::expansion::take_left_out();
-        let mut m = crate::expansion::shared(&g, || {
-            let mut m = Self::parse_graph(shapes_graph, version);
-            for (node, predicate, message) in crate::expansion::take_notes() {
-                m.record_ill_formed(&node, predicate, message.into());
-            }
-            m
-        });
+        let mut m = crate::expansion::shared(&g, || Self::parse_graph(shapes_graph, version));
         m.note_limits();
         m
     }
@@ -1370,6 +1364,9 @@ impl ShapesModel {
                 None => self.record_expression(sid, predicate, "is unsupported or ill-formed"),
             }
         }
+        for (node, predicate, message) in crate::expansion::take_notes() {
+            self.record_ill_formed(&node, predicate, message.into());
+        }
     }
 
     fn record_expression(&mut self, sid: usize, predicate: &str, why: &str) {
@@ -1465,8 +1462,10 @@ impl ShapesModel {
     /// constraint parse does, so a `findFirst`/`matchAll`/`nodesMatching`/
     /// `filterShape` over an anonymous `[ … ]` shape resolves at eval time.
     pub(crate) fn register_node_expr_shapes(&mut self, shapes_graph: &Graph, expr: &Term) {
-        self.register_expression_shapes(shapes_graph, expr);
-        self.complete_shapes(shapes_graph);
+        crate::expansion::shared(&GraphView::new(shapes_graph), || {
+            self.register_expression_shapes(shapes_graph, expr);
+            self.complete_shapes(shapes_graph);
+        });
     }
 
     /// Walks an expression term registering inline `sh:filterShape` / function
@@ -1512,9 +1511,11 @@ impl ShapesModel {
     /// `None` only if `node` is a literal (literals are never shapes).
     #[cfg(feature = "shacl-af")]
     pub(crate) fn ensure_shape(&mut self, shapes_graph: &Graph, node: &Term) -> Option<usize> {
-        let id = self.read_shape(shapes_graph, node);
-        self.complete_shapes(shapes_graph);
-        id
+        crate::expansion::shared(&GraphView::new(shapes_graph), || {
+            let id = self.read_shape(shapes_graph, node);
+            self.complete_shapes(shapes_graph);
+            id
+        })
     }
 
     /// As [`Self::ensure_shape`], but leaves the shape to [`Self::complete_shapes`].
