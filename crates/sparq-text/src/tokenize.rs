@@ -26,7 +26,8 @@
 //!   `東京`,`京都`), so a query for `東京` is the AND of *its* bigrams and only
 //!   matches docs where that pair actually co-occurs. A lone CJK ideograph (a
 //!   one-character run, or one isolated between non-CJK) still emits the single
-//!   character as a unigram, so single-char queries keep working. Non-CJK text
+//!   character as a unigram, so single-char queries keep working. Spaces and
+//!   punctuation end a run, so `東京 大阪` asks for both names. Non-CJK text
 //!   is segmented exactly as the default analyzer — the two analyzers agree on
 //!   every non-CJK input. This is the standard CGImm/n-gram alternative to a
 //!   heavyweight dictionary segmenter (e.g. lindera), with zero extra
@@ -100,53 +101,68 @@ pub fn tokenize(text: &str) -> Vec<String> {
 
 /// Tokenizes document text with `analyzer`. [`Analyzer::Unicode`] is exactly
 /// [`tokenize`]; [`Analyzer::CjkNgram`] additionally rewrites each maximal run
-/// of CJK ideograph tokens into its overlapping lowercase character bigrams
+/// of CJK ideographs into its overlapping lowercase character bigrams
 /// (see the module docs). sq-m3ln
 pub fn tokenize_with(text: &str, analyzer: Analyzer) -> Vec<String> {
-    let words = text.unicode_words().map(lowercase_word).map(Cow::into_owned);
+    let mut tokens = Vec::new();
+    for_each_token(text, analyzer, |token| tokens.push(token.to_owned()));
+    tokens
+}
+
+/// Passes each token of [`tokenize_with`] to `visit`, without an allocation for each.
+pub(crate) fn for_each_token(text: &str, analyzer: Analyzer, mut visit: impl FnMut(&str)) {
     match analyzer {
-        Analyzer::Unicode => words.collect(),
-        Analyzer::CjkNgram => cjk_ngram_stream(words),
+        Analyzer::Unicode => text
+            .unicode_words()
+            .for_each(|word| visit(&lowercase_word(word))),
+        Analyzer::CjkNgram => cjk_ngram_tokens(text)
+            .iter()
+            .for_each(|token| visit(&token.token)),
     }
 }
 
-/// Whether a UAX #29 word is a single CJK ideograph — the unit the n-gram
-/// analyzer accumulates into runs. UAX #29 already isolates each Han ideograph
-/// as its own word (the very behaviour this analyzer compensates for), so a
-/// run of ideographs arrives as a sequence of single-char words; we stitch
-/// CONSECUTIVE such words back together and bigram them. sq-m3ln
-fn is_cjk_word(word: &str) -> bool {
+/// The ideograph a UAX #29 word consists of, if it is a single one. UAX #29 isolates each Han
+/// ideograph as its own word, which is what the n-gram analyzer compensates for. sq-m3ln
+fn single_ideograph(word: &str) -> Option<char> {
     let mut chars = word.chars();
-    matches!((chars.next(), chars.next()), (Some(c), None) if is_cjk_ideograph(c))
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if is_cjk_ideograph(c) => Some(c),
+        _ => None,
+    }
 }
 
-/// Applies the CJK-bigram rewrite to a stream of already-lowercased UAX #29
-/// words: a maximal run of CONSECUTIVE single-ideograph words (`東`,`京`,`都`)
-/// becomes its overlapping bigrams (`東京`,`京都`); a one-character run stays a
-/// single unigram; every non-CJK word passes through unchanged. Non-CJK input
-/// therefore yields exactly the default analyzer's tokens. sq-m3ln
-fn cjk_ngram_stream(words: impl Iterator<Item = String>) -> Vec<String> {
+/// The tokens of the n-gram analyzer: a maximal run of ideographs with nothing between them
+/// (`東`,`京`,`都`) becomes its overlapping bigrams (`東京`,`京都`), a run of one stays a single
+/// character, and every other word passes through. So non-CJK input yields exactly the default
+/// analyzer's tokens. A space or a punctuation mark ends a run: `東京、大阪` has no `京大`.
+/// sq-m3ln
+fn cjk_ngram_tokens(text: &str) -> Vec<QueryToken> {
     let mut out = Vec::new();
-    // Buffer the current maximal run of single-ideograph words.
     let mut run: Vec<char> = Vec::new();
-    let flush = |run: &mut Vec<char>, out: &mut Vec<String>| {
-        match run.len() {
-            0 => {}
-            // A lone ideograph stays a single-char unigram (single-char queries
-            // keep working).
-            1 => out.push(run[0].to_string()),
-            // ≥2 ideographs: overlapping character bigrams.
-            _ => out.extend(run.windows(2).map(|pair| pair.iter().collect::<String>())),
-        }
+    let mut end = 0;
+    let flush = |run: &mut Vec<char>, out: &mut Vec<QueryToken>| {
+        let grams = run.windows(run.len().clamp(1, 2));
+        out.extend(grams.map(|gram| QueryToken {
+            token: gram.iter().collect(),
+            prefix: false,
+        }));
         run.clear();
     };
-    for w in words {
-        if is_cjk_word(&w) {
-            run.push(w.chars().next().expect("is_cjk_word => exactly one char"));
-        } else {
+    for (start, word) in text.unicode_word_indices() {
+        let word_end = start + word.len();
+        let lower = lowercase_word(word);
+        let ideograph = single_ideograph(&lower);
+        if ideograph.is_none() || start != end {
             flush(&mut run, &mut out);
-            out.push(w);
         }
+        match ideograph {
+            Some(c) => run.push(c),
+            None => out.push(QueryToken {
+                token: lower.into_owned(),
+                prefix: text[word_end..].starts_with('*'),
+            }),
+        }
+        end = word_end;
     }
     flush(&mut run, &mut out);
     out
@@ -175,44 +191,16 @@ pub fn tokenize_query(query: &str) -> Vec<QueryToken> {
 /// the same bigram vocabulary it stored. A `*` immediately after a CJK run is
 /// segmentation punctuation (bigrams are never prefix tokens). sq-m3ln
 pub fn tokenize_query_with(query: &str, analyzer: Analyzer) -> Vec<QueryToken> {
-    if analyzer == Analyzer::Unicode {
-        return query
+    match analyzer {
+        Analyzer::Unicode => query
             .unicode_word_indices()
             .map(|(start, word)| QueryToken {
                 token: lowercase_word(word).into_owned(),
                 prefix: query[start + word.len()..].starts_with('*'),
             })
-            .collect();
+            .collect(),
+        Analyzer::CjkNgram => cjk_ngram_tokens(query),
     }
-    // CjkNgram: stitch consecutive single-ideograph words into runs and bigram
-    // them (plain tokens); a non-CJK word keeps its trailing-`*` prefix marker.
-    let mut out: Vec<QueryToken> = Vec::new();
-    let mut run: Vec<char> = Vec::new();
-    let flush = |run: &mut Vec<char>, out: &mut Vec<QueryToken>| {
-        match run.len() {
-            0 => {}
-            1 => out.push(QueryToken { token: run[0].to_string(), prefix: false }),
-            _ => out.extend(run.windows(2).map(|pair| QueryToken {
-                token: pair.iter().collect(),
-                prefix: false,
-            })),
-        }
-        run.clear();
-    };
-    for (start, word) in query.unicode_word_indices() {
-        let lower = lowercase_word(word);
-        if is_cjk_word(&lower) {
-            run.push(lower.chars().next().expect("is_cjk_word => one char"));
-        } else {
-            flush(&mut run, &mut out);
-            out.push(QueryToken {
-                token: lower.into_owned(),
-                prefix: query[start + word.len()..].starts_with('*'),
-            });
-        }
-    }
-    flush(&mut run, &mut out);
-    out
 }
 
 #[cfg(test)]
@@ -351,6 +339,31 @@ mod tests {
         assert_eq!(tokenize_with("第3章", Analyzer::CjkNgram), ["第", "3", "章"]);
         // Two ideographs split by a digit: each side is its own run.
         assert_eq!(tokenize_with("北42京", Analyzer::CjkNgram), ["北", "42", "京"]);
+    }
+
+    /// Two names next to each other are not one name: `京大` is a word of its own.
+    #[test]
+    fn ngram_runs_end_at_spaces_and_punctuation() {
+        for text in [
+            "東京 大阪",
+            "東京、大阪",
+            "東京。大阪",
+            "「東京」「大阪」",
+            "東京\n大阪",
+        ] {
+            assert_eq!(
+                tokenize_with(text, Analyzer::CjkNgram),
+                ["東京", "大阪"],
+                "{text}"
+            );
+            let query: Vec<String> = tokenize_query_with(text, Analyzer::CjkNgram)
+                .into_iter()
+                .map(|token| token.token)
+                .collect();
+            assert_eq!(query, ["東京", "大阪"], "{text}");
+        }
+        assert_eq!(tokenize_with("東 京", Analyzer::CjkNgram), ["東", "京"]);
+        assert_eq!(tokenize_with("東京 都", Analyzer::CjkNgram), ["東京", "都"]);
     }
 
     #[test]

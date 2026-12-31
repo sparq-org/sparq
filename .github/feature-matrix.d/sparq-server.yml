@@ -56,6 +56,15 @@
   features: "complete-rank"
   test: true
 
+# The default-OFF `text:` predicates in queries (`--text-search`). The other features are here
+# because the suite checks that such a query is refused under per-user permissions and under the
+# audit of graphs, that templates search too, that a restore drops the index, and that a search
+# can be cancelled.
+- name: "sparq-server (text — full-text search in queries)"
+  crate: "sparq-server"
+  features: "text,solid-authz,access-audit,templates,backup,query-registry"
+  test: true
+
 # sq-21kp: the OPT-IN per-query access audit log (CDMC CD-2 /
 # ISO 27001 A.8.15 / EU CRA logging) — exercises tests/audit_log.rs, which is
 # `#![cfg(feature = "audit-log")]` and so never ran under the default build.

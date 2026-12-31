@@ -13,6 +13,7 @@ mod reason_profile;
 // opt-in `tabular` feature; the default CLI build carries none of it.
 #[cfg(feature = "tabular")]
 mod tabular;
+mod text;
 #[cfg(feature = "serialize-rdf")]
 mod jsonld_dump;
 
@@ -2866,6 +2867,7 @@ fn cmd_query(args: &[String]) {
                     eprintln!("--shapes has no effect with --reason ql, which rejects SERVICE");
                     std::process::exit(2);
                 }
+                text::note(sparql, "--reason ql can't");
                 let g = load(path, format);
                 let prepared = ql::prepare(&g, sparql);
                 return emit_bindings(&g, &prepared, count_only, out_fmt);
@@ -2930,6 +2932,15 @@ fn with_query_services(g: sparq_core::Graph, _shapes: Option<String>, f: impl Fn
 /// Shared by in-memory and mmap queries. Graph forms keep the N-Triples path.
 fn emit_query_results(g: &sparq_core::Graph, sparql: &str, count_only: bool, out_fmt: OutFormat) {
     let prepared = sparq_engine::PreparedQuery::parse(sparql).unwrap_or_else(|e| die_query(e));
+    #[cfg(feature = "text")]
+    let (prepared, sparql) = text::search(g, prepared, sparql);
+    #[cfg(feature = "text")]
+    let sparql = &sparql;
+    #[cfg(not(feature = "text"))]
+    text::note(
+        sparql,
+        "build with the opt-in `text` cargo feature for that",
+    );
     if !prepared.is_graph_form() {
         return emit_bindings(g, &prepared, count_only, out_fmt);
     }

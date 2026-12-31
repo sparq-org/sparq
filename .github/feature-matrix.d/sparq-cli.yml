@@ -145,6 +145,14 @@
   features: "shacl"
   test: true
 
+# Full-text search in `query`, `query-mmap` and `tabular --query`: tests/text_cli.rs compiles only
+# with the feature. ql is on because one test checks the note of `--reason ql`. The note of a build
+# without the feature is tested in the default lane (tests/error_paths_cli.rs).
+- name: "sparq-cli (text — full-text search in queries)"
+  crate: "sparq-cli"
+  features: "text,tabular,ql"
+  test: true
+
 # Executor for tests/emit_format_v2.rs. Kept out of the `hdt` leg so each format fails alone.
 - name: "sparq-cli (spqcprm2 — v2 on-disk format)"
   crate: "sparq-cli"

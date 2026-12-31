@@ -108,6 +108,9 @@ terse = ["dep:sparq-terse"]
 # (sq-lsp7k.2.3) `shacl` (default OFF) answers `SERVICE <urn:sparq:shacl:validate>` in
 # `query` and `query-mmap` with SHACL validation results, and adds `--shapes <file>`.
 shacl = ["dep:sparq-shacl", "sparq-shacl/validate-service", "sparq-engine/service-local"]
+# `text` (default OFF): the `text:` full-text search predicates in `query`, `query-mmap` and
+# `tabular --query`. Without it such a query runs as before, with a note on stderr.
+text = ["dep:sparq-text", "sparq-text/engine", "sparq-text/parallel"]
 # (sq-1ivw7) Forward sparq-engine's opt-in `id-filter-fastpath` — the id-level `=`/`!=`
 # FILTER fast path (subject/predicate-only + snapshot-aware predicate-range non-literal object
 # operands decided by dictionary-id (in)equality). OFF by default (the default CLI build carries
@@ -235,6 +238,8 @@ sparq-hdt = { path = "../sparq-hdt", version = "0.2.1", optional = true }
 sparq-terse = { path = "../sparq-terse", version = "0.2.1", optional = true }
 # (sq-lsp7k.2.3) Behind the opt-in `shacl` feature only.
 sparq-shacl = { path = "../sparq-shacl", version = "0.2.1", optional = true }
+# Behind the opt-in `text` feature only.
+sparq-text = { path = "../sparq-text", version = "0.2.1", default-features = false, optional = true }
 oxttl.workspace = true
 oxrdf.workspace = true
 # Streaming gzip, bzip2 and zstd, for every compressed input and output. zstd is the format for

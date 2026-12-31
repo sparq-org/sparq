@@ -63,6 +63,75 @@ fn validates_bound_and_single_term_contract() {
     assert_eq!(index.fuzzy("quick*", 1), Err(FuzzyError::PrefixNotSupported));
 }
 
+/// Random literals over words that are close to each other, against a slow search: look at
+/// each word of the corpus, rank it with the exact search, and keep the best word of each
+/// literal.
+#[test]
+fn agrees_with_a_naive_search_over_every_word() {
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    const WORDS: [&str; 12] = [
+        "quit", "quid", "quick", "quack", "quiet", "quite", "cat", "cart", "chart", "cafe", "café",
+        "care",
+    ];
+    fn distance(a: &[char], b: &[char]) -> usize {
+        match (a, b) {
+            ([], rest) | (rest, []) => rest.len(),
+            ([x, a_rest @ ..], [y, b_rest @ ..]) if x == y => distance(a_rest, b_rest),
+            ([_, a_rest @ ..], [_, b_rest @ ..]) => {
+                1 + distance(a_rest, b_rest)
+                    .min(distance(a_rest, b))
+                    .min(distance(a, b_rest))
+            }
+        }
+    }
+
+    let mut rng = StdRng::seed_from_u64(2625);
+    for _ in 0..20 {
+        let data: String = (0..30)
+            .map(|i| {
+                let text: Vec<&str> = (0..rng.random_range(1..6))
+                    .map(|_| WORDS[rng.random_range(0..WORDS.len())])
+                    .collect();
+                format!(
+                    "<http://ex/{i}> <http://ex/title> \"{}\" .\n",
+                    text.join(" ")
+                )
+            })
+            .collect();
+        let graph = Graph::load_str(&data, "ntriples").unwrap();
+        let index = TextIndex::build(&graph);
+        for query in ["quit", "cart", "quik", "caf", "xyz"] {
+            for max_distance in 0..=2 {
+                let mut expected = Vec::new();
+                for word in WORDS {
+                    let chars = |word: &str| word.chars().collect::<Vec<_>>();
+                    let edits = distance(&chars(query), &chars(word)) as u8;
+                    if edits <= max_distance {
+                        let hits = index.search(word).into_iter();
+                        expected.extend(hits.map(|hit| (edits, hit.score, word, hit.id)));
+                    }
+                }
+                expected.sort_by(|a, b| {
+                    (a.0.cmp(&b.0))
+                        .then(b.1.total_cmp(&a.1))
+                        .then(a.2.cmp(b.2))
+                        .then(a.3.cmp(&b.3))
+                });
+                let mut seen = std::collections::HashSet::new();
+                expected.retain(|hit| seen.insert(hit.3));
+                let found = index.fuzzy(query, max_distance).unwrap();
+                let found: Vec<(u8, f32, &str, u32)> = found
+                    .iter()
+                    .map(|hit| (hit.distance, hit.score, &*hit.term, hit.id))
+                    .collect();
+                assert_eq!(found, expected, "{query} within {max_distance}");
+            }
+        }
+    }
+}
+
 #[cfg(feature = "engine")]
 #[test]
 fn fuzzy_magic_predicate_uses_default_and_explicit_distance() {

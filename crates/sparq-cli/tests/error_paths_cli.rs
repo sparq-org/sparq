@@ -226,3 +226,19 @@ fn shapes_flag_misuse_exits_2() {
     assert_contract(&["query", s(&data), "ntriples", query, "--shapes", s(&data)], 2, "opt-in `shacl` cargo feature");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A search that can't work gives no rows, as before, and says why.
+#[cfg(not(feature = "text"))]
+#[test]
+fn a_text_search_without_the_feature_gets_a_note() {
+    let dir = scratch("text-disabled");
+    let data = write_nt(&dir);
+    let search = "SELECT * { ?t <http://sparq.dev/text#matches> \"fox\" }";
+    for (query, noted) in [(search, true), ("SELECT * { ?s ?p \"text\" }", false)] {
+        let output = run(&["query", s(&data), "ntriples", query]);
+        let err = String::from_utf8_lossy(&output.stderr);
+        let note = err.contains("note: ") && err.contains("opt-in `text` cargo feature");
+        assert_eq!((output.status.code(), note), (Some(0), noted), "{err}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
