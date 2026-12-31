@@ -41,9 +41,11 @@ use crate::cache::Lru;
 use crate::compact::compact_expanded;
 use crate::error::{JsonLdError, JsonLdErrorCode as E};
 use crate::expand::expand;
+use crate::fx::FxMap;
 use crate::json::Json;
+use crate::keys::{is_new, Positions};
 use crate::loader::DocumentLoader;
-use crate::node_map::{try_generate_node_map, BlankNodeIssuer};
+use crate::node_map::{try_build, BlankNodeIssuer};
 use crate::options::{JsonLdOptions, ProcessingMode};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -144,7 +146,7 @@ pub fn frame_match(
         in_opts.frame_expansion = false;
         let expanded_input = expand(input, &in_opts, loader)?;
         let input_bytes = json_bytes(&expanded_input);
-        frame_match_inner(input_bytes, |frame_default| build_graph_maps(&expanded_input, frame_default), frame_doc, options, frame_options, loader)
+        frame_match_inner(input_bytes, |frame_default| build_graph_maps(expanded_input, frame_default), frame_doc, options, frame_options, loader)
     })
 }
 
@@ -296,7 +298,7 @@ pub fn frame_expanded(
     frame_options: &FrameOptions,
 ) -> Result<Json, JsonLdError> {
     // §4.1 step 4: the graph map (+ @merged unless frameDefault).
-    let maps = build_graph_maps(expanded_input, frame_options.frame_default)?;
+    let maps = build_graph_maps(expanded_input.clone(), frame_options.frame_default)?;
     frame_maps(&maps, json_bytes(expanded_input), expanded_frame, options, frame_options)
 }
 
@@ -597,13 +599,18 @@ mod output {
                     budget.charge(8)?;
                     items.push(value.0);
                 }
-                (Json::Obj(_), Some(key)) => {
-                    if self.0.get(key).is_none() {
-                        budget.charge(key.len() + 8 + NODE_BYTES)?;
-                        self.0.set(key, Json::Arr(Vec::new()));
-                    }
+                (Json::Obj(members), Some(key)) => {
+                    // Nearly always the property added last, as its values follow each other.
+                    let at = match members.iter().rposition(|(k, _)| k == key) {
+                        Some(at) => at,
+                        None => {
+                            budget.charge(key.len() + 8 + NODE_BYTES)?;
+                            members.push((key.to_string(), Json::Arr(Vec::new())));
+                            members.len() - 1
+                        }
+                    };
                     budget.charge(8)?;
-                    if let Some(Json::Arr(items)) = self.0.get_mut(key) {
+                    if let Json::Arr(items) = &mut members[at].1 {
                         items.push(value.0);
                     }
                 }
@@ -612,27 +619,25 @@ mod output {
             Ok(())
         }
 
-        /// Adds one framed referrer to this node's `@reverse` map under `property`.
-        pub(super) fn append_reverse(&mut self, budget: &mut Budget, property: &str, item: Out) -> Result<(), JsonLdError> {
+        /// Adds the framed nodes of the array `framed` to this node's `@reverse` map under
+        /// `property`, which is there from then on, also when `framed` is empty.
+        pub(super) fn append_reverse(&mut self, budget: &mut Budget, property: &str, framed: Out) -> Result<(), JsonLdError> {
             if self.0.get("@reverse").is_none() {
                 budget.charge("@reverse".len() + 8 + NODE_BYTES)?;
                 self.0.set("@reverse", Json::obj());
             }
-            if let Some(rev) = self.0.get_mut("@reverse") {
-                let mut map = Out(std::mem::take(rev));
-                let added = map.append(budget, Some(property), item);
-                *rev = map.0;
-                added?;
+            let Some(reverse) = self.0.get_mut("@reverse") else {
+                return Ok(());
+            };
+            if reverse.get(property).is_none() {
+                budget.charge(property.len() + 8 + NODE_BYTES)?;
+                reverse.set(property, Json::Arr(Vec::new()));
+            }
+            if let (Some(Json::Arr(nodes)), Json::Arr(framed)) = (reverse.get_mut(property), framed.0) {
+                budget.charge(8 * framed.len())?;
+                nodes.extend(framed);
             }
             Ok(())
-        }
-
-        /// The items of this array.
-        pub(super) fn into_items(self) -> Vec<Out> {
-            match self.0 {
-                Json::Arr(items) => items.into_iter().map(Out).collect(),
-                _ => Vec::new(),
-            }
         }
 
         /// The finished output.
@@ -682,11 +687,11 @@ enum Embed {
     Last,
 }
 
-/// Build the framing graph maps from the expanded input: clone the node map's graphs and
+/// Build the framing graph maps from the expanded input: take the node map's graphs and
 /// (unless `frame_default`) add the `@merged` graph (Merge Node Maps, JSON-LD 1.1 API
 /// §7.3).
-fn build_graph_maps(expanded_input: &Json, frame_default: bool) -> Result<GraphMaps, JsonLdError> {
-    let graphs = try_generate_node_map(expanded_input)?
+fn build_graph_maps(expanded_input: Json, frame_default: bool) -> Result<GraphMaps, JsonLdError> {
+    let graphs = try_build(expanded_input)?
         .into_graphs()
         .map(|(name, nodes)| (name, nodes.into_iter().collect()))
         .collect();
@@ -819,49 +824,45 @@ fn finish_graph_maps(graphs: BTreeMap<String, Subjects>, frame_default: bool) ->
 /// `@merged` subject map — non-`@type` keywords copied, `@type` and ordinary property
 /// values merged without duplicates.
 fn merge_graphs(graphs: &BTreeMap<String, Rc<Subjects>>) -> Subjects {
-    let mut merged = Subjects::new();
-    for subjects in graphs.values() {
-        for (id, node) in subjects.iter() {
-            let Json::Obj(members) = node else { continue };
-            let Some(entry) = merged.get_mut(id) else {
-                // A subject's first node object: its values are already unique.
-                merged.insert(id.clone(), node.clone());
+    let mut by_id: BTreeMap<&String, Vec<&Json>> = BTreeMap::new();
+    for (id, node) in graphs.values().flat_map(|subjects| subjects.iter()) {
+        by_id.entry(id).or_default().push(node);
+    }
+    by_id.into_iter().map(|(id, nodes)| (id.clone(), merge_nodes(&nodes))).collect()
+}
+
+/// The node objects that several graphs have for one subject, as one.
+fn merge_nodes(nodes: &[&Json]) -> Json {
+    // The values of the first are unique already.
+    let mut merged = nodes[0].clone();
+    let Json::Obj(into) = &mut merged else { return merged };
+    let mut positions = Positions::default();
+    let mut seen = FxMap::default();
+    for node in &nodes[1..] {
+        let Json::Obj(members) = node else { continue };
+        for (prop, value) in members {
+            let at = positions.find(into, prop);
+            if prop.starts_with('@') && prop != "@type" {
+                match at {
+                    _ if prop == "@id" => {}
+                    Some(at) => into[at].1 = value.clone(),
+                    None => into.push((prop.clone(), value.clone())),
+                }
                 continue;
-            };
-            for (prop, value) in members {
-                if prop.starts_with('@') && prop != "@type" {
-                    if prop != "@id" {
-                        entry.set(prop, value.clone());
-                    }
-                } else {
-                    add_all_unique(entry, prop, value.items());
+            }
+            let at = at.unwrap_or_else(|| {
+                into.push((prop.clone(), Json::Arr(Vec::new())));
+                into.len() - 1
+            });
+            let Json::Arr(items) = &mut into[at].1 else { continue };
+            for value in value.items() {
+                if is_new(&mut seen, at, items, value) {
+                    items.push(value.clone());
                 }
             }
         }
     }
     merged
-}
-
-/// Adds each of `values` to the array member `prop` of `obj` (creating it) unless an
-/// equal value is already there, in time linear in the values.
-fn add_all_unique(obj: &mut Json, prop: &str, values: &[Json]) {
-    if obj.get(prop).is_none() {
-        obj.set(prop, Json::Arr(Vec::new()));
-    }
-    let Some(Json::Arr(items)) = obj.get_mut(prop) else {
-        return;
-    };
-    let key = |v: &Json| {
-        let mut s = String::new();
-        v.write(&mut s);
-        s
-    };
-    let mut seen: std::collections::HashSet<String> = items.iter().map(key).collect();
-    for v in values {
-        if seen.insert(key(v)) {
-            items.push(v.clone());
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1131,19 +1132,17 @@ fn match_frame(
             for (reverse_prop, subframe) in rprops {
                 let referrers = st.referrers(maps, reverse_prop, &id)?;
                 for sid in referrers {
-                    let mut tmp = Out::array(&mut st.budget)?;
+                    let mut framed = Out::array(&mut st.budget)?;
                     match_frame(
                         maps,
                         st,
                         &[sid],
                         subframe,
-                        &mut tmp,
+                        &mut framed,
                         Some(reverse_prop),
-                        embedded,
+                        true,
                     )?;
-                    for item in tmp.into_items() {
-                        output.append_reverse(&mut st.budget, reverse_prop, item)?;
-                    }
+                    output.append_reverse(&mut st.budget, reverse_prop, framed)?;
                 }
             }
         }
@@ -2332,7 +2331,7 @@ mod tests {
     fn from_rdf_graph_maps_match_node_map_generation() {
         fn check(doc: &Json) {
             for frame_default in [false, true] {
-                let expected = build_graph_maps(doc, frame_default).unwrap();
+                let expected = build_graph_maps(doc.clone(), frame_default).unwrap();
                 let actual = graph_maps_from_rdf(doc.clone(), frame_default);
                 let names = |m: &GraphMaps| m.graphs.keys().cloned().collect::<Vec<_>>();
                 assert_eq!(names(&actual), names(&expected), "graphs of {}", text(doc));
@@ -2448,7 +2447,7 @@ mod tests {
         let mut text = String::new();
         doc.write(&mut text);
         assert!(text.contains(r#"{"@list":[{"@list":[{"@id":"http://ex/target"}]}]}"#), "{text}");
-        let expected = build_graph_maps(&doc, false).unwrap();
+        let expected = build_graph_maps(doc.clone(), false).unwrap();
         let actual = graph_maps_from_rdf(doc.clone(), false);
         assert_eq!(*actual.graphs["@default"], *expected.graphs["@default"]);
         assert!(actual.graphs["@default"].contains_key("http://ex/target"));

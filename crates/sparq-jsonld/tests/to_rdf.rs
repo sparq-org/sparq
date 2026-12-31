@@ -377,11 +377,11 @@ mod limits {
         assert!(to_rdf_with_limits(&doc, &opts, &NoopLoader, limits)
             .unwrap()
             .is_empty());
-        // Cleanup also drops free-floating value objects, in either key order.
-        let values = Json::parse(r#"[{"@id":"a","@value":"x"},{"@value":"x","@id":"b"}]"#).unwrap();
-        assert!(to_rdf_with_limits(&values, &opts, &NoopLoader, limits)
-            .unwrap()
-            .is_empty());
+        // An invalid value object is an error, not a matter of the limit, in either key order.
+        for value in [r#"{"@id":"a","@value":"x"}"#, r#"{"@value":"x","@id":"b"}"#] {
+            let error = to_rdf_with_limits(&Json::parse(value).unwrap(), &opts, &NoopLoader, limits).unwrap_err();
+            assert_eq!(error.code(), JsonLdErrorCode::InvalidValueObject, "{value}");
+        }
     }
 
     #[test]

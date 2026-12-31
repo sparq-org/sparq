@@ -275,7 +275,9 @@ what a `@json` or `@list` term would read differently, such as a second JSON lit
 list with an `@index`. A `@json` term takes its whole value as one JSON literal, whatever its
 `@container`; under a map container, where some other processors read an object as a map,
 compaction gives an object literal another term. Where the full IRI is itself a term whose `@container` or `@json` type
-can read the value differently, compaction fails with `invalid set or list object`.
+can read the value differently, compaction fails with `invalid set or list object`. If that
+term stands for another IRI, none, or a reverse property, it fails in JSON-LD 1.1 mode with
+`IRI confused with prefix`.
 
 ### Document loading is deny-by-default
 
