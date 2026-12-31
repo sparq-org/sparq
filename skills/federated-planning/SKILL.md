@@ -219,7 +219,9 @@ match found.answer {
   NOT EXISTS, ORDER BY with LIMIT, an expression over a variable of an OPTIONAL, and an ASK
   that found nothing.
 - One request takes at most half of the time that is left, so that a source that hangs leaves
-  time for the others. `StreamOptions::workers` limits how many requests run at once.
+  time for the others. `StreamOptions::workers` limits how many requests run at once. The
+  default is 4. For many small sources, such as 100 Solid pods, set it to their number and leave
+  out `probing`, which costs more requests there than it saves.
 - A source that refuses the reader's token is `Failed`. A Solid pod that got no token answers
   from its public data, so it is `Answered`.
 
@@ -269,7 +271,8 @@ for (pod, why) in &answer.missing {
   next `load`. `refresh` reads single resources again, for example after a notification.
 - **Failures:** nothing of a pod stays here if a request to it fails. `answer.found` is then
   `None` in the same cases as with `query_partial`. `load` brings the pod back.
-- **Large pods:** `with_max_triples` leaves them out. Ask those with `Federation`.
+- **Large pods:** `with_max_triples` leaves them out. For about 100 pods, 10,000 is a good limit. Ask
+  the others with `Federation`.
 - A pod can only name resources below its own storage URL. Otherwise it is left out.
 
 `sparq_fedclient::cite(&graph, sparql)` finds the sources of each solution in any graph whose

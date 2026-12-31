@@ -16,6 +16,7 @@ see.
   `Schema::rewrite` does the same for queries to pods that are not copied.
 - A pod that fails is left out and is in `Answer::missing`. An answer that needs all pods, such
   as a count, is then `None`.
+- `cargo run --release --example measure` compares the copy with asking the pods each time.
 
 How to use it: [`skills/federated-planning/SKILL.md`](../../skills/federated-planning/SKILL.md).
 Design: [`research/search-across-solid-pods.md`](../../research/search-across-solid-pods.md).

@@ -135,7 +135,8 @@ impl Mirror {
     }
 
     /// Leaves a pod out if the reader's view has more than `max` triples. A resource without
-    /// triples counts as one. Such a pod can be asked with `sparq-fedclient` instead.
+    /// triples counts as one. Such a pod can be asked with `sparq-fedclient` instead. For about
+    /// 100 pods, 10,000 is a good limit (section 9.1 of the design). By default there is none.
     pub fn with_max_triples(mut self, max: usize) -> Mirror {
         self.max_rows = Some(max);
         self

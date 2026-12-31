@@ -1,10 +1,11 @@
 # Search and conversation over data in about 100 Solid pods
 
 **Status:** design record, 2026-12-30, for [#2948](https://github.com/sparq-org/sparq/issues/2948)
-(bead `sq-0xquh`). Steps 1 to 7 of the plan (§10) have been built since. It continues
+(bead `sq-0xquh`). Steps 1 to 7 and 9 of the plan (§10) have been built since. It continues
 [`structure-aware-vectorisation.md`](structure-aware-vectorisation.md), which covers one graph.
-Statements about the code were checked against `main` at `81173eef5`. The record holds no
-measurements of sparq. Numbers from papers carry their source.
+Statements about the code were checked against `main` at `81173eef5`. The record says
+what measurements of sparq led to (§9.1) and how to repeat them, not their numbers. Numbers from papers
+carry their source.
 
 > The request: "an investigation into how this would be done in a DECENTRALISED context. For
 > instance, how can I efficiently have a conversation over data stored across 100 different Solid
@@ -120,7 +121,7 @@ about 10,000 files. A client can hold and search that easily. Fetching 10,000 fi
 slow, while one query per pod that returns the whole authorised view with its graph names is 100 requests.
 
 Real pods can differ a lot: photos, long documents, sensor data. So the choice is made for each pod,
-from the size of the reader's view and from the owner's terms.
+from the size of the reader's view (up to 10,000 triples, §9.1) and from the owner's terms.
 
 A mirror also tells the pods the least. They learn that the reader copied their view and, from the
 check before citing (below), which resources an answer used. They learn neither the question nor values
@@ -512,6 +513,70 @@ planted in the data.
 Runs with a live model cost money and need the maintainer's consent each time. Everything else, including
 tests with recorded replies, runs without one.
 
+### 9.1 What the measurements decided
+
+The example `measure` of `sparq-pod-mirror` prints the tables behind this section:
+
+```sh
+cargo run --release -p sparq-pod-mirror --example measure -- pods 100 0,100,600,2500
+cargo run --release -p sparq-pod-mirror --example measure -- vectors 384,1024 10000,100000,1000000
+```
+
+It asks the questions of the test bed over 100 pods whose views get larger, once from the copy and once
+from the pods, and counts requests, bytes and waiting time. The results are in the pull request
+that added it. The pods run on the same machine as the client, their texts are made of random
+words, and nobody else uses them. So the counts carry over to other machines, and the times only
+as a comparison.
+
+**Copy or ask?**
+
+- **Once the copy is there, each question waits less.** Confirming an answer takes one round of
+  requests, to the pods that it cites. Asking takes one round for each pattern that joins with
+  others, to all pods.
+- **For questions with a rare constant, the copy hardly ever pays back in bytes.** What such an
+  answer moves doesn't depend on the size of the pods, and the size of the copy does. With a few
+  hundred triples in each pod it takes hundreds of questions.
+- **For a search in texts it pays back after one or two dozen questions, for pods of any size.** Here both
+  grow with the pods. The pods look for the word themselves, but the client joins the hits with the
+  rest of the question, so it reads for example the author of every text. If the reader lets
+  values go to the pods (§6.2, rule 2), asking needs about as many bytes as the copy.
+- The copy also tells the pods the least (§6.1), and it is the only way to search by
+  meaning until step 8.
+
+So the limit is not where the copy stops saving bytes. It is how long the reader waits for it at the
+start of a conversation, and that grows with the number of triples alone. **A pod is copied if the
+reader's view has at most 10,000 triples.** That is about four times the average pod of SolidBench
+(§4.1). If all 100 pods are that large, the copy still fits into the memory of a small computer, but
+it takes a while on a home connection. With vectors it needs several times that memory.
+`Mirror::with_max_triples` sets the limit. It has no default as long as nothing asks the larger pods
+instead, because they would only be missing.
+
+The answers to the copying queries repeat the same names in every row. Compressed, they take a small
+fraction of the bytes, though real texts save less than those of the test bed. That would help more
+than any other limit ([#8397](https://github.com/sparq-org/sparq/issues/8397)).
+
+**How to ask 100 pods.** Two defaults of `sparq-fedclient` are made for a few large sources
+([#8396](https://github.com/sparq-org/sparq/issues/8396)):
+
+- `StreamOptions::workers`: with fewer workers than pods, the pods wait for each other. 100 workers
+  are right for 100 pods, since each of them spends its time waiting.
+- Probes before the query (`Federation::probing`) take up to two more rounds, and more requests than
+  they save, because most of these pods have an answer to most patterns. A card (§5.1) that the
+  client has already gives the same knowledge without a request.
+
+**Exact or approximate search by meaning?** Exact. The time of an exact search grows in proportion to the
+number of vectors. If one triple in four is a text, 100 pods at the limit above have 250,000 vectors,
+and a search through them on one processor core takes about as long as the round of requests that
+confirms the hits. An approximate index would have to be repaired whenever rights end, would miss hits, and would
+save less than that round. The same holds for one pod in step 8. `VectorIndex` stays the choice for a
+million vectors and more. How long a model takes to turn the texts into vectors was not measured. It
+is likely the larger cost.
+
+**Routing by similarity?** Not now. The generated pods look alike, so they can't show whether a router
+finds the right ones. They do show that there is little to gain with 100 pods: all are asked at the
+same time, and a pod without hits returns a short answer. A router would save requests but hardly
+any waiting time, and it can miss a pod. That may change with thousands of pods.
+
 ## 10. Plan
 
 Each step is a future issue. The order puts first what others depend on and what needs no change to the
@@ -527,7 +592,7 @@ Solid server. Work in `sparq-fedclient` is agreed with whoever extends that crat
 | 6. Conversation | Turn loop over named graphs, planning without pod text, permission for values, citations with pod and resource | new crate `sparq-pod-chat`, then `sparq-mcp` | Recorded replies pass the question set, including the planted instruction |
 | 7. Inference | Collect schemas, accept axioms by authority, rewrite queries; bounded rounds for `sameAs` later | mirror crate (§7.4) | §7.1 is a property test; results equal the closure of the reference |
 | 8. Search in the pod | Segments per resource, text and vector search over the caller's view, entry in the service description | `sparq-lws-core` | Adding an unreadable resource changes no byte of any answer |
-| 9. Measure and decide | Routing by similarity, approximate search, thresholds for mirror or remote | benchmark | A decision with numbers for each |
+| 9. Measure and decide | Routing by similarity, approximate search, thresholds for mirror or remote (§9.1) | example `measure` of `sparq-pod-mirror` | A decision with numbers for each |
 
 Steps 1 to 3 are enough to answer questions in SPARQL across private pods with an honest report. Step 4
 with today's text and vector search gives a first conversation on one machine. Step 8 waits until the
@@ -537,11 +602,12 @@ server's access-control changes are merged.
 
 Taken as defaults, easy to change:
 
-- Mirror for small views, remote for the rest. The limit is a setting until step 9 gives a number.
+- Mirror for views up to 10,000 triples, remote for the rest (§9.1).
 - No values between pods without permission.
 - Best score per item across pods, no adding up.
 - Incomplete coverage never yields a count, an "all" or a "none".
-- Exact vector search first.
+- Exact vector search. No approximate index in the mirror (§9.1).
+- Every pod is asked at the same time, and no question is routed by similarity (§9.1).
 
 Open:
 
@@ -552,6 +618,8 @@ Open:
   `sparq-policy` evaluates ODRL. A shared profile is missing.
 - **Counts over many pods as a leak.** A reader who may see each single value may see their sum. But if
   answers go to third parties, combined statistics can reveal more than single resources.
+- **Compressed answers.** They would make the copy much shorter (§9.1). Neither the pod nor
+  `sparq-fedclient` supports them yet ([#8397](https://github.com/sparq-org/sparq/issues/8397)).
 - **Real data.** Generated pods look alike. How well cards separate real pods is unknown until someone
   measures it with consent.
 
