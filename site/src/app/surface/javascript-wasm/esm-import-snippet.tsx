@@ -80,7 +80,12 @@ export function EsmImportSnippet() {
         </div>
       </CardHeader>
       <CardContent className="space-y-3">
-        <pre className="overflow-x-auto rounded-lg border bg-muted/40 p-3 font-mono text-[12.5px] leading-relaxed">
+        <pre
+          tabIndex={0}
+          role="group"
+          aria-label="Import from this site"
+          className="overflow-x-auto rounded-lg border bg-muted/40 p-3 font-mono text-[12.5px] leading-relaxed"
+        >
           {SNIPPET}
         </pre>
         <p className="text-sm text-muted-foreground">
@@ -91,7 +96,12 @@ export function EsmImportSnippet() {
           first <code className="font-mono">await</code>. The same named entry is also on an
           ESM CDN (the <code className="font-mono">@sparq-org/sparq</code> npm package):
         </p>
-        <pre className="overflow-x-auto rounded-lg border bg-muted/40 p-3 font-mono text-[12.5px] leading-relaxed">
+        <pre
+          tabIndex={0}
+          role="group"
+          aria-label="Import from a CDN"
+          className="overflow-x-auto rounded-lg border bg-muted/40 p-3 font-mono text-[12.5px] leading-relaxed"
+        >
           {CDN_SNIPPET}
         </pre>
         <p className="text-sm text-muted-foreground">
@@ -100,7 +110,12 @@ export function EsmImportSnippet() {
           memoised, so it is paid at most once per page. The lower-level engine handle is
           also importable: the wasm-pack glue is itself an ESM module.
         </p>
-        <pre className="overflow-x-auto rounded-lg border bg-muted/40 p-3 font-mono text-[12.5px] leading-relaxed">
+        <pre
+          tabIndex={0}
+          role="group"
+          aria-label="Import the engine handle"
+          className="overflow-x-auto rounded-lg border bg-muted/40 p-3 font-mono text-[12.5px] leading-relaxed"
+        >
           {GLUE_SNIPPET}
         </pre>
       </CardContent>

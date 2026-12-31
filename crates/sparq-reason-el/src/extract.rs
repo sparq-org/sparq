@@ -11,7 +11,11 @@
 //   owl:Restriction + owl:onProperty + owl:hasSelf true      ∃r.Self  (local reflexivity — CR-Self)
 //   owl:oneOf ( a )            {a}  — a SINGLETON enumeration (nominal, CR6)
 //   owl:disjointWith           C ⊓ D ⊑ ⊥
+//   owl:AllDisjointClasses     the same for every two of its owl:members
 //   owl:Thing / owl:Nothing    ⊤ / ⊥
+//   rdfs:domain                ∃r.⊤ ⊑ C
+//   rdfs:range                 every ∃r.C on the right of an inclusion becomes ∃r.(C ⊓ D)
+//   owl:ReflexiveProperty      ⊤ ⊑ ∃r.Self
 //
 // [FABLE-5] sq-pbz04.2.1: nominals are the OWL 2 EL profile's `ObjectOneOf` — which admits
 // EXACTLY ONE individual — and `ObjectHasValue` (`∃r.{a}`). A multi-individual `owl:oneOf`
@@ -24,9 +28,9 @@
 // ignored" count.
 
 use crate::normal::{Expr, Names, Normal, Normalizer, BOTTOM, TOP};
-// [OPUS-4.8] sq-pbz04.2.8: the internal `Concept`/`Role` index types are also needed by the E4
+use crate::property::{PropertyAxioms, PropertyVocab};
+// [OPUS-4.8] sq-pbz04.2.8: the internal `Role` index type is also needed by the E4
 // ABox extras (`owl:hasKey` / negative-property-assertion / `owl:differentFrom`) under `abox`.
-#[cfg(any(feature = "cdomain", feature = "abox"))]
 use crate::normal::Concept;
 #[cfg(any(feature = "rbox", feature = "abox"))]
 use crate::normal::Role;
@@ -57,6 +61,9 @@ pub struct Extracted {
     pub axioms: Vec<Normal>,
     pub names: Names,
     pub report: Report,
+    /// The part of `report.skipped_axioms` that is about property axioms.
+    #[cfg(feature = "incremental")]
+    pub(crate) skipped_property_axioms: usize,
     /// Normalized RBox axioms (role inclusions + compositions). Empty/absent without `rbox`.
     #[cfg(feature = "rbox")]
     pub role_axioms: Vec<RoleAxiom>,
@@ -230,13 +237,10 @@ struct Vocab {
     different_from: Id,
     /// Predicate ids whose presence on a class node makes it non-EL (see [`NON_EL_MARKERS`]).
     non_el: FxHashSet<Id>,
-    /// RBox vocabulary — only consulted under the `rbox` feature (E2).
-    #[cfg(feature = "rbox")]
-    sub_property_of: Id,
-    #[cfg(feature = "rbox")]
-    property_chain_axiom: Id,
-    #[cfg(feature = "rbox")]
-    transitive_property: Id,
+    all_disjoint_classes: Id,
+    members: Id,
+    disjoint_union_of: Id,
+    prop: PropertyVocab,
     /// `owl:topObjectProperty` — the universal object property. The OWL 2 property-hierarchy
     /// restriction unconditionally admits every chain axiom whose SUPERPROPERTY is top, so its
     /// role id (when minted) is threaded into [`crate::rbox::told_rbox_regular`] (`NO_ID` if
@@ -288,12 +292,10 @@ impl Vocab {
                 .iter()
                 .map(|m| look(format!("{}{}", OWL, m)))
                 .collect(),
-            #[cfg(feature = "rbox")]
-            sub_property_of: look(format!("{}subPropertyOf", RDFS)),
-            #[cfg(feature = "rbox")]
-            property_chain_axiom: look(format!("{}propertyChainAxiom", OWL)),
-            #[cfg(feature = "rbox")]
-            transitive_property: look(format!("{}TransitiveProperty", OWL)),
+            all_disjoint_classes: look(format!("{}AllDisjointClasses", OWL)),
+            members: look(format!("{}members", OWL)),
+            disjoint_union_of: look(format!("{}disjointUnionOf", OWL)),
+            prop: PropertyVocab::intern(dict),
             #[cfg(feature = "rbox")]
             top_object_property: look(format!("{}topObjectProperty", OWL)),
         }
@@ -357,12 +359,10 @@ struct Idx {
     cd_abox_point: FxHashMap<Id, Concept>,
     #[cfg(all(feature = "abox", feature = "cdomain"))]
     cd_range_concepts: FxHashMap<crate::cdomain::NormRange, Concept>,
-    #[cfg(feature = "rbox")]
-    sub_property: Vec<(Id, Id)>, // (r, s) from rdfs:subPropertyOf — a role inclusion r ⊑ s
-    #[cfg(feature = "rbox")]
-    chain_head: FxHashMap<Id, Id>, // super-property -> owl:propertyChainAxiom list head
-    #[cfg(feature = "rbox")]
-    transitive: Vec<Id>, // properties typed owl:TransitiveProperty
+    all_disjoint_classes: Vec<Id>, // nodes typed owl:AllDisjointClasses
+    members: FxHashMap<Id, Option<Id>>, // node -> owl:members list head (None = more than one)
+    disjoint_unions: usize, // how many owl:disjointUnionOf axioms there are, none of them applied
+    props: PropertyAxioms,
 }
 
 /// Extracts and normalizes the EL+⊥ TBox from `triples`, returning the [`Extracted`] bundle
@@ -398,10 +398,16 @@ pub fn extract(dict: &Dict, triples: &[[Id; 3]], opts: ExtractOpts) -> Extracted
     let mut report = Report::default();
     let mut norm = Normalizer::new(&mut names);
 
+    #[cfg(feature = "abox")]
+    let abox = opts.abox;
+    #[cfg(not(feature = "abox"))]
+    let abox = false;
+    let skipped_property_axioms = add_property_axioms(&idx, &v, abox, &mut norm);
+
     // Decode every subClassOf / equivalentClass / disjointWith axiom into Expr -> Expr and
     // hand each to the normalizer. `add_class_axiom` resolves both class nodes into an `Expr`,
     // returning false (so the caller bumps the skip count) when either is a non-EL construct.
-    report.skipped_axioms = add_class_axioms(&idx, &v, &mut norm);
+    report.skipped_axioms = add_class_axioms(&idx, &v, &mut norm) + skipped_property_axioms;
 
     // [OPUS-4.8] sq-pbz04.2.5 (`abox`): internalize ABox assertions as safe-nominal axioms over
     // the SAME normalizer + name table, so nominal + role ids stay consistent with the TBox
@@ -456,7 +462,6 @@ pub fn extract(dict: &Dict, triples: &[[Id; 3]], opts: ExtractOpts) -> Extracted
     #[cfg(feature = "rbox")]
     let role_axioms = {
         let (role_axioms, regular) = normalize_rbox(&idx, &v, &mut names);
-        report.skipped_axioms += malformed_chains(&idx, &v);
         report.rbox_non_regular = !regular;
         role_axioms
     };
@@ -466,6 +471,8 @@ pub fn extract(dict: &Dict, triples: &[[Id; 3]], opts: ExtractOpts) -> Extracted
         axioms,
         names,
         report,
+        #[cfg(feature = "incremental")]
+        skipped_property_axioms,
         #[cfg(feature = "rbox")]
         role_axioms,
         #[cfg(feature = "abox")]
@@ -553,9 +560,15 @@ fn build_idx(dict: &Dict, triples: &[[Id; 3]], v: &Vocab) -> Idx {
                 // candidate — rescuing its range half would silently drop this structure.
                 idx.cd_foreign_marker.insert(s);
             }
+        } else if p == v.ty && o == v.all_disjoint_classes {
+            idx.all_disjoint_classes.push(s);
+        } else if p == v.members {
+            let head = idx.members.entry(s).or_insert(Some(o));
+            *head = head.filter(|&head| head == o);
+        } else if p == v.disjoint_union_of {
+            idx.disjoint_unions += 1;
         } else {
-            #[cfg(feature = "rbox")]
-            extract_rbox_triple(&mut idx, v, s, p, o);
+            idx.props.record(dict, &v.prop, [s, p, o]);
         }
     }
 
@@ -593,7 +606,7 @@ fn build_idx(dict: &Dict, triples: &[[Id; 3]], v: &Vocab) -> Idx {
 
 /// Decodes every class axiom of the graph through `norm`, returning how many were skipped.
 fn add_class_axioms(idx: &Idx, v: &Vocab, norm: &mut Normalizer) -> usize {
-    let mut skipped = 0;
+    let mut skipped = idx.disjoint_unions;
     for &(a, b) in &idx.sub_class {
         skipped += usize::from(!add_class_axiom(a, b, false, idx, v, norm));
     }
@@ -604,7 +617,109 @@ fn add_class_axioms(idx: &Idx, v: &Vocab, norm: &mut Normalizer) -> usize {
     for &(a, b) in &idx.disjoint {
         skipped += usize::from(!add_disjoint_axiom(a, b, idx, v, norm));
     }
+    for &node in &idx.all_disjoint_classes {
+        let mut cache = FxHashMap::default();
+        let classes = decode_members(node, idx, v).and_then(|members| {
+            let decoded = members
+                .iter()
+                .map(|&m| decode(m, idx, v, norm.names, &mut cache, 0));
+            decoded.collect::<Option<Vec<Expr>>>()
+        });
+        match classes {
+            Some(classes) => norm.add_pairwise_disjoint(&classes),
+            None => skipped += 1,
+        }
+    }
     skipped
+}
+
+/// The `owl:members` of an `owl:AllDisjointClasses` or `owl:AllDisjointProperties` node, or `None`
+/// if it does not have exactly one well-formed list of them.
+fn decode_members(node: Id, idx: &Idx, v: &Vocab) -> Option<Vec<Id>> {
+    let head = idx.members.get(&node).copied().flatten()?;
+    decode_list(head, idx, v)
+}
+
+/// Hands the property axioms to `norm`, apart from the property hierarchy and chains, which
+/// [`normalize_rbox`] turns into role axioms. Has to run before the class axioms, because a range
+/// changes how an existential is normalized. Returns how many property axioms are not applied
+/// although they could matter; if `abox`, that is every one, since an assertion can use any property.
+fn add_property_axioms(idx: &Idx, v: &Vocab, abox: bool, norm: &mut Normalizer) -> usize {
+    let props = &idx.props;
+    let chains: Vec<(Vec<Id>, Id)> = well_formed_chains(idx, v).collect();
+    let live = props.live(idx.on_prop.values().copied(), &chains);
+    let live = |p: Id| abox || live.contains(&p);
+    let mut skipped = props.unapplied(&v.prop, &live) + props.chains.len() - chains.len();
+    for &node in &props.all_disjoint {
+        let members = decode_members(node, idx, v);
+        skipped += usize::from(members.is_none_or(|ps| ps.into_iter().any(live)));
+    }
+
+    let mut cache = FxHashMap::default();
+    let mut ranges: FxHashMap<Id, Vec<Concept>> = FxHashMap::default();
+    let mut named: Vec<(Concept, Expr)> = Vec::new();
+    for (p, d) in props.class_ranges() {
+        let range = match decode(d, idx, v, norm.names, &mut cache, 0) {
+            Some(Expr::Atom(c)) => c,
+            Some(expr) => {
+                let c = norm.names.range(d);
+                named.push((c, expr));
+                c
+            }
+            None => {
+                skipped += usize::from(live(p));
+                continue;
+            }
+        };
+        ranges.entry(p).or_default().push(range);
+    }
+    #[cfg(feature = "rbox")]
+    {
+        props.inherit(&mut ranges, &chains);
+        // A composed link needs the range of its property, and only the last link of the chain can
+        // bring it. OWL 2 EL therefore forbids a chain whose last property lacks that range.
+        skipped += chains
+            .iter()
+            .filter(|(chain, sup)| {
+                let [.., last] = chain[..] else { return false };
+                let of = |p: Id| ranges.get(&p).map_or(&[][..], Vec::as_slice);
+                chain.iter().all(|&p| live(p)) && of(*sup).iter().any(|c| !of(last).contains(c))
+            })
+            .count();
+    }
+    #[cfg(not(feature = "rbox"))]
+    {
+        skipped += chains
+            .iter()
+            .filter(|(chain, _)| chain.iter().all(|&p| live(p)))
+            .count();
+    }
+    norm.set_ranges(ranges);
+    for (c, expr) in named {
+        norm.add_sub(&Expr::Atom(c), &expr);
+    }
+
+    for (p, d) in props.domains() {
+        match decode(d, idx, v, norm.names, &mut cache, 0) {
+            Some(domain) => {
+                let role = norm.names.role(p);
+                norm.add_sub(&Expr::Exists(role, Box::new(Expr::Atom(TOP))), &domain);
+            }
+            None => skipped += usize::from(live(p)),
+        }
+    }
+    for &p in &props.reflexive {
+        let role = norm.names.role(p);
+        let itself = norm.names.self_concept(role);
+        norm.add_sub(&Expr::Atom(TOP), &Expr::Atom(itself));
+    }
+    skipped
+}
+
+/// The property chains whose list is well formed, each with the property it implies.
+fn well_formed_chains<'a>(idx: &'a Idx, v: &'a Vocab) -> impl Iterator<Item = (Vec<Id>, Id)> + 'a {
+    let stated = idx.props.chains.iter();
+    stated.filter_map(|&(sup, head)| Some((decode_list(head, idx, v)?, sup)))
 }
 
 /// [SONNET-4.6] sq-clsv6: decodes ONE top-level class axiom `a ⊑ b` (or, when `equiv`, the two
@@ -649,11 +764,13 @@ fn add_disjoint_axiom(a: Id, b: Id, idx: &Idx, v: &Vocab, norm: &mut Normalizer)
 #[cfg(feature = "incremental")]
 pub(crate) struct ClassAxioms {
     pub axioms: Vec<Normal>,
-    /// Axioms not applied, as `Report::skipped_axioms` counts them.
+    /// Class axioms not applied, as `Report::skipped_axioms` counts them.
     pub skipped: usize,
+    /// Property axioms of the whole graph that are not applied, counted there too.
+    pub skipped_property_axioms: usize,
 }
 
-/// Re-extracts ALL class axioms of the post-edit graph into the EXISTING `names`, so that two
+/// Re-extracts ALL class axioms (and domains, ranges and reflexive properties) of the post-edit graph into the EXISTING `names`, so that two
 /// extractions differ exactly in the axioms the edit in between changed: every name the normalizer
 /// mints is keyed by the structure it stands for. `names` then names exactly the classes this
 /// graph mentions.
@@ -677,12 +794,12 @@ pub(crate) fn re_extract(
     let _ = changed; // role axioms are not applied
     names.begin_re_extraction();
     let mut norm = Normalizer::new(names);
+    let skipped_property_axioms = add_property_axioms(&idx, &v, false, &mut norm);
     let skipped = add_class_axioms(&idx, &v, &mut norm);
-    #[cfg(feature = "rbox")]
-    let skipped = skipped + malformed_chains(&idx, &v);
     Some(ClassAxioms {
         axioms: norm.finish(),
         skipped,
+        skipped_property_axioms,
     })
 }
 
@@ -693,9 +810,10 @@ pub(crate) fn re_extract(
 fn touches_role_axiom(idx: &Idx, v: &Vocab, changed: &[[Id; 3]]) -> bool {
     let mut cells: FxHashSet<Id> = FxHashSet::default();
     for &[s, p, o] in changed {
-        if is_term(p, v.sub_property_of)
-            || is_term(p, v.property_chain_axiom)
-            || (is_term(p, v.ty) && is_term(o, v.transitive_property))
+        if is_term(p, v.prop.sub_property_of)
+            || is_term(p, v.prop.equivalent_property)
+            || is_term(p, v.prop.chain_axiom)
+            || (is_term(p, v.ty) && is_term(o, v.prop.transitive))
         {
             return true;
         }
@@ -704,7 +822,7 @@ fn touches_role_axiom(idx: &Idx, v: &Vocab, changed: &[[Id; 3]]) -> bool {
         }
     }
     !cells.is_empty()
-        && idx.chain_head.values().any(|&head| {
+        && idx.props.chains.iter().any(|&(_, head)| {
             let mut seen = FxHashSet::default();
             std::iter::successors(Some(head), |cell| idx.rest.get(cell).copied())
                 .take_while(|&cell| seen.insert(cell))
@@ -737,6 +855,8 @@ pub(crate) fn extract_added(
     let idx = build_idx(dict, all_triples, &v);
     let mut skipped = 0usize;
     let mut norm = Normalizer::new(names);
+    let skipped_property_axioms = add_property_axioms(&idx, &v, false, &mut norm);
+    norm.discard(); // `added` states no property axiom, so the live axioms hold these already
     for &[s, p, o] in added {
         let ok = if p == v.sub_class_of {
             add_class_axiom(s, o, false, &idx, &v, &mut norm)
@@ -754,6 +874,7 @@ pub(crate) fn extract_added(
     ClassAxioms {
         axioms: norm.finish(),
         skipped,
+        skipped_property_axioms,
     }
 }
 
@@ -973,31 +1094,6 @@ fn resolve_cdomain(
     out.axioms
 }
 
-/// Routes one RBox triple into the structural index: `rdfs:subPropertyOf` (role inclusion),
-/// `owl:propertyChainAxiom` (the super-property is the SUBJECT, the chain list is the object),
-/// or an `owl:TransitiveProperty` type assertion. Bare datatype-property `subPropertyOf`s are
-/// captured too but never fire — they cannot appear in an `∃r.C` link, so a spurious inclusion
-/// among data properties is inert (kept simple rather than requiring property-type declarations).
-#[cfg(feature = "rbox")]
-fn extract_rbox_triple(idx: &mut Idx, v: &Vocab, s: Id, p: Id, o: Id) {
-    if p == v.sub_property_of {
-        idx.sub_property.push((s, o));
-    } else if p == v.property_chain_axiom {
-        idx.chain_head.insert(s, o);
-    } else if p == v.ty && o == v.transitive_property {
-        idx.transitive.push(s);
-    }
-}
-
-/// How many `owl:propertyChainAxiom`s [`normalize_rbox`] drops because their list is malformed.
-#[cfg(feature = "rbox")]
-fn malformed_chains(idx: &Idx, v: &Vocab) -> usize {
-    let lists = idx.chain_head.values();
-    lists
-        .filter(|&&head| decode_list(head, idx, v).is_none())
-        .count()
-}
-
 /// Builds the normalized [`RoleAxiom`] list from the RBox structural index, minting role ids
 /// through the shared [`Names`] table. A property chain of length `n` is left-folded into `n-1`
 /// binary compositions over fresh intermediate roles; a transitive property `r` becomes the
@@ -1013,28 +1109,23 @@ fn normalize_rbox(idx: &Idx, v: &Vocab, names: &mut Names) -> (Vec<RoleAxiom>, b
     let mut out: Vec<RoleAxiom> = Vec::new();
     let mut told_incl: Vec<(Role, Role)> = Vec::new();
     let mut told_chains: Vec<(Vec<Role>, Role)> = Vec::new();
+    // The malformed chains left out here are counted by `add_property_axioms`.
+    let chains: Vec<(Vec<Id>, Id)> = well_formed_chains(idx, v).collect();
     // r ⊑ s.
-    for &(r, s) in &idx.sub_property {
+    for (r, s) in idx.props.inclusions(&chains) {
         let (ri, si) = (names.role(r), names.role(s));
         out.push(RoleAxiom::Sub(ri, si));
         told_incl.push((ri, si));
     }
     // owl:propertyChainAxiom: r1 ∘ … ∘ rn ⊑ super.
-    for (&super_prop, &head) in &idx.chain_head {
-        let Some(members) = decode_list(head, idx, v) else {
-            continue; // counted by `malformed_chains`
-        };
+    for (members, sup) in chains.iter().filter(|(members, _)| members.len() >= 2) {
         let chain: Vec<Role> = members.iter().map(|&m| names.role(m)).collect();
-        let sup = names.role(super_prop);
-        match chain[..] {
-            [] => {}
-            [r1] => told_incl.push((r1, sup)),
-            _ => told_chains.push((chain.clone(), sup)),
-        }
+        let sup = names.role(*sup);
         fold_chain(&chain, sup, names, &mut out);
+        told_chains.push((chain, sup));
     }
     // owl:TransitiveProperty(r) ≡ r ∘ r ⊑ r.
-    for &r in &idx.transitive {
+    for &r in &idx.props.transitive {
         let ri = names.role(r);
         out.push(RoleAxiom::Chain(ri, ri, ri));
         told_chains.push((vec![ri, ri], ri));
@@ -1049,13 +1140,11 @@ fn normalize_rbox(idx: &Idx, v: &Vocab, names: &mut Names) -> (Vec<RoleAxiom>, b
 }
 
 /// Left-folds a property chain `r1 ∘ … ∘ rn ⊑ sup` into binary [`RoleAxiom::Chain`]s:
-/// `r1 ∘ r2 ⊑ f1`, `f1 ∘ r3 ⊑ f2`, …, `f_{n-2} ∘ rn ⊑ sup`. Length-1 chains degenerate to an
-/// inclusion `r1 ⊑ sup`; a length-0 chain (malformed) is dropped.
+/// `r1 ∘ r2 ⊑ f1`, `f1 ∘ r3 ⊑ f2`, …, `f_{n-2} ∘ rn ⊑ sup`, for `n ≥ 2`.
 #[cfg(feature = "rbox")]
 fn fold_chain(chain: &[Role], sup: Role, names: &mut Names, out: &mut Vec<RoleAxiom>) {
     match chain {
-        [] => {}
-        [r1] => out.push(RoleAxiom::Sub(*r1, sup)),
+        [] | [_] => {}
         [r1, r2] => out.push(RoleAxiom::Chain(*r1, *r2, sup)),
         [first, rest @ ..] => {
             let mut acc = *first;
@@ -1383,7 +1472,7 @@ fn decode_abox(dict: &Dict, triples: &[[Id; 3]], idx: &Idx, v: &Vocab, norm: &mu
                 let role = norm.names.role(p);
                 let a = norm.names.nominal(s);
                 let b = norm.names.nominal(o);
-                norm.add_sub(&Expr::Atom(a), &Expr::Exists(role, Box::new(Expr::Atom(b))));
+                norm.add_nominal_link(a, role, b);
             } else if is_literal(dict, o) {
                 // DataPropertyAssertion. [SONNET-4.6] sq-vkq9u: under `cdomain` an exact-numeric
                 // literal was minted as the point range `{o}` by the `resolve_cdomain` pre-pass,

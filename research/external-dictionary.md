@@ -1,6 +1,10 @@
 # External (spillable) term dictionary for the out-of-core build
 
-Status: DESIGN (implementation in progress on branch `dict-spill`).
+Status: built, as the feature `dict-spill` of `sparq-core`
+([`dictspill.rs`](../crates/sparq-core/src/dictspill.rs)). `sparq-cli` compiles it in, and
+`SPARQ_DICT_SPILL=1` turns it on for `build`; the [CLI guide](../skills/cli/SKILL.md) has the
+settings.
+
 Motivation: research/wikidata-lowresource-stage1.md (measured 2026-06-12) — the
 external-memory build bounds TRIPLE-sort memory but the term dictionary stays
 RAM-resident during BUILD: RSS 6.6–6.9 GiB @100M, 13.3–13.5 GiB @300M, swap-bound at

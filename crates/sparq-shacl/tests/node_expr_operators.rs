@@ -814,3 +814,25 @@ fn custom_sparql_function_arity_mismatch_is_none() {
         "arity mismatch must not parse as a function expression"
     );
 }
+
+/// The expression node can have other statements, such as a comment, in any order.
+#[test]
+fn custom_sparql_function_ignores_annotations() {
+    let shapes = |call: &str| {
+        g(&format!(
+            r#"ex:Decl ex:dbl [ {call} ] .
+            ex:double a sh:SPARQLFunction ;
+              sh:parameter [ sh:path ex:arg ] ;
+              sh:select "SELECT ((?arg * 2) AS ?result) WHERE {{ }}" ."#
+        ))
+    };
+    for annotation in ["sh:description", "shnex:note", "rdfs:comment"] {
+        for call in [
+            format!("{annotation} 'twice' ; ex:double (21)"),
+            format!("ex:double (21) ; {annotation} 'twice'"),
+        ] {
+            let result = eval(&g(""), &shapes(&call), "dbl", &iri("a"));
+            assert_eq!(lexes(&result), ["42"], "{call}");
+        }
+    }
+}

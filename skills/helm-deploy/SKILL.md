@@ -45,7 +45,7 @@ helm upgrade --install sparq ./deploy/helm/sparq \
   --set auth.existingSecret=sparq-auth-token
 ```
 
-This creates only a `ClusterIP` Service. Test it over a local port-forward:
+The Service is `ClusterIP`. Keep the port-forward running and run curl in another terminal:
 
 ```sh
 kubectl port-forward --namespace sparq svc/sparq 3030:3030
@@ -77,7 +77,9 @@ and create a controller-specific HTTPS-only route to the `ClusterIP` Service.
 Use the native `ghcr.io/sparq-org/sparq-lws-core` image with its default features.
 Supply HTTPS URLs for the public base URL and trusted OIDC issuer. Selecting
 `server=lws` automatically selects `ghcr.io/sparq-org/sparq-lws-core`, port
-3000, `SOLID_SERVER_BIND=0.0.0.0:3000`, `/livez`, and `/readyz`.
+3000, `SOLID_SERVER_BIND=0.0.0.0:3000`, `/livez`, and `/readyz`. The binary defaults
+to Solid/LDP. For LWS 1.0, add `SOLID_SERVER_PROTOCOL=lws` to the Deployment
+environment after rendering. The chart has no value for this setting.
 
 ```sh
 helm upgrade --install sparq-lws ./deploy/helm/sparq \
@@ -110,8 +112,9 @@ raising `replicaCount`.
   Verify the StorageClass or existing claim; the access mode alone is insufficient.
   Stop the single replica before backing up all of `index/`, `blobs/`, and
   `format.json` (backup procedure: #7188 P0-8).
-- For `sparq-server`, with the read-only root filesystem, give `--persist` a subdirectory of the
-  volume (`/data/store`): a compaction or restore renames the store directory and
+- For `sparq-server`, mounting a PVC alone leaves the store in memory. Set
+  `sparqServer.extraArgs` to `["--persist", "/data/store"]` in your values file.
+  A compaction or restore renames the store directory and
   needs the lock file beside it, so with `--persist /data` (lock file in `/`) the
   server starts, but `/admin/compact` and durable restores are refused.
 - Leave `image.repository` empty for the selector-dependent canonical image.

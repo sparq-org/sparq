@@ -109,3 +109,48 @@ test("numericValue: reads a finite score, null for unbound / non-numeric / uri",
   );
   assert.equal(numericValue(undefined, "score"), null);
 });
+
+test("ranked cells preserve RDF 1.2 terms and show quoted text verbatim", () => {
+  const subject = { type: "bnode", value: "b.1" };
+  const predicate = { type: "uri", value: "urn:p" };
+  const object = { type: "literal", value: 'a"\n\\b', "xml:lang": "en", "its:dir": "rtl" };
+  const triple = { type: "triple", value: { subject, predicate, object } };
+  const results = {
+    head: { vars: ["subject", "object", "constructor", "triple"] },
+    results: { bindings: [{ subject, object, triple }] },
+  };
+  assert.deepEqual(resultCells(results).rows, [[
+    "_:b.1", '"a"\n\\b"@en--rtl', "", '<<( _:b.1 <urn:p> "a"\n\\b"@en--rtl )>>',
+  ]]);
+  assert.equal(formatTerm({ type: "literal", value: "hi", "xml:lang": "fr" }), '"hi"@fr');
+});
+
+test("compact datatype display leaves the original datatype intact", () => {
+  const datatype = "urn:mirror:http://www.w3.org/2001/XMLSchema#int";
+  const term = { type: "literal", value: "1", datatype };
+  assert.equal(formatTerm(term), '"1"^^urn:mirror:xsd:int');
+  assert.equal(term.datatype, datatype);
+});
+
+test("a space in an IRI does not prevent the rest of the row from rendering", () => {
+  const results = {
+    head: { vars: ["s", "label"] },
+    results: { bindings: [{
+      s: { type: "uri", value: "http://ex/a b" },
+      label: { type: "literal", value: "still here" },
+    }] },
+  };
+  assert.deepEqual(resultCells(results).rows, [["<http://ex/a b>", '"still here"']]);
+});
+
+test("score bars ignore blanks, nondecimal syntax and numeric blank node labels", () => {
+  assert.equal(numericValue({ x: { type: "bnode", value: "42" } }, "x"), null);
+  for (const value of ["", " ", "0x10", "1e999"]) {
+    assert.equal(numericValue({ x: { type: "literal", value } }, "x"), null);
+  }
+  assert.equal(numericValue({ x: { type: "literal", value: "0" } }, "x"), 0);
+});
+
+test("no projection or solutions gives an empty table", () => {
+  assert.deepEqual(resultCells({}), { vars: [], rows: [] });
+});
