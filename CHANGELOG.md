@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
 
+### Fixed
+
+- **VoID descriptions** from `sparq-introspect`, `sparq-server` and `sparq-mcp` now say how
+  many distinct objects each property has (`void:distinctObjects`). Without that number the
+  federated planner took a pattern with a fixed object, such as `?s :status "open"`, for as
+  large as the whole property, and often started a query with the wrong pattern. (#2874)
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

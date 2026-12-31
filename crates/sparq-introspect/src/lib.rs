@@ -1064,17 +1064,15 @@ impl Introspection {
     ///
     /// It also emits one `void:classPartition` per class (with `void:class` and
     /// `void:entities` = instance count) and one `void:propertyPartition` per predicate
-    /// (with `void:property`, `void:triples`, and `void:distinctSubjects` for that
-    /// predicate). Partitions are blank nodes.
+    /// (with `void:property`, `void:triples`, `void:distinctSubjects` and
+    /// `void:distinctObjects` for that predicate, all exact; VoID counts literals as
+    /// objects too). Partitions are blank nodes. A query planner needs both distinct
+    /// counts: `triples / distinctObjects` is how many matches a pattern with a fixed
+    /// object has.
     ///
-    /// NOT emitted (honest scope): `void:distinctObjects` — the crate tracks distinct
-    /// objects only *per predicate*, never a global de-duplicated count, so a faithful
-    /// global figure is unavailable without an extra union pass; the per-predicate
-    /// partitions carry `void:distinctSubjects` but not a per-predicate
-    /// `void:distinctObjects` either (the per-predicate `distinct_objects` mixes IRIs
-    /// and literals, which VoID's `void:distinctObjects` does not distinguish — left
-    /// out rather than emitted misleadingly). `void:vocabulary`/`void:uriSpace`
-    /// linkset partitions are also out of scope here.
+    /// NOT emitted: `void:distinctObjects` of the whole dataset. The crate counts distinct
+    /// objects per predicate, and one object of two predicates would count twice in their
+    /// sum. `void:vocabulary`/`void:uriSpace` linkset partitions are also out of scope here.
     pub fn to_void(&self, dataset_iri: &str) -> String {
         use std::fmt::Write as _;
         let v = |local: &str| format!("{VOID_NS}{local}");
@@ -1130,6 +1128,12 @@ impl Introspection {
                 "{b} <{}> {} .",
                 v("distinctSubjects"),
                 int(p.distinct_subjects)
+            );
+            let _ = writeln!(
+                out,
+                "{b} <{}> {} .",
+                v("distinctObjects"),
+                int(p.distinct_objects)
             );
         }
         out
@@ -2403,6 +2407,46 @@ mod tests {
         );
         // The Person class partition's entity count (2) appears.
         assert!(nt2.contains("http://xmlns.com/foaf/0.1/Person"));
+    }
+
+    /// Each property partition has its exact counts of subjects and of objects, IRIs and
+    /// literals alike. An object that repeats counts once.
+    #[test]
+    fn void_property_partitions_count_subjects_and_objects() {
+        let g = graph(
+            ":a :status \"open\", \"late\" . :b :status \"open\" . :c :status :closed .
+             :a :part :b, :c .",
+        );
+        let nt = Introspection::build(&g).to_void("http://ex.org/dataset");
+        let objects: std::collections::HashMap<(String, String), String> =
+            oxttl::NTriplesParser::new()
+                .for_slice(nt.as_bytes())
+                .map(|t| {
+                    let t = t.expect("valid N-Triples");
+                    let object = match t.object {
+                        oxrdf::Term::Literal(l) => l.value().to_string(),
+                        o => o.to_string(),
+                    };
+                    let predicate = t.predicate.as_str().replace(VOID_NS, "");
+                    ((t.subject.to_string(), predicate), object)
+                })
+                .collect();
+        let mut partitions: Vec<[&str; 4]> = objects
+            .keys()
+            .filter(|(_, p)| p == "property")
+            .map(|(node, _)| {
+                ["property", "triples", "distinctSubjects", "distinctObjects"]
+                    .map(|p| objects[&(node.clone(), p.to_string())].as_str())
+            })
+            .collect();
+        partitions.sort();
+        assert_eq!(
+            partitions,
+            [
+                ["<http://ex.org/part>", "2", "1", "2"],
+                ["<http://ex.org/status>", "4", "3", "3"],
+            ]
+        );
     }
 
     /// sq-mr32 (federation A3/Z2): the VoID+CS export is a strict superset of
