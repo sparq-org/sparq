@@ -19,6 +19,9 @@ use super::{
     Func, FxHashSet, Relation, Term,
 };
 
+/// Rows are only left out when that may leave less than one in this many.
+const LOOK: usize = 8;
+
 /// The variables of a premise that are not read again.
 pub(super) struct Unread {
     /// For each atom the variables that nothing else reads.
@@ -61,17 +64,10 @@ impl Unread {
             })
     }
 
-    /// Keep one of the `rows` that are the same for the atoms after `last`. The atoms `from` to
-    /// `last` are matched just now.
-    pub(super) fn merge(
-        &self,
-        rows: &mut Vec<Binding>,
-        from: usize,
-        last: usize,
-        run: &Truncation,
-    ) {
-        let done = &self.done[from..=last];
-        keep_first(rows, |v| !done.iter().flatten().any(|d| d == v), run);
+    /// Keep one of the `rows` that are the same for the atoms after `last`.
+    pub(super) fn merge(&self, rows: &mut Vec<Binding>, last: usize, run: &Truncation) {
+        let done = self.done[..=last].iter().flatten();
+        keep_first(rows, |v| !done.clone().any(|d| d == v), run);
     }
 
     /// The same for the rows that the new facts of the join `at` start. The atoms before it are
@@ -81,32 +77,44 @@ impl Unread {
     }
 }
 
-/// Take the variables out of `rows` that are not `read`, and keep the first of the rows that are
-/// the same then.
+/// Keep the first of the `rows` that are the same in all variables that are `read`.
+///
+/// When the first ones are all different, at least one row in [`LOOK`] is, and the others are not
+/// worth a look.
 #[expect(
     clippy::mutable_key_type,
     reason = "the cached fingerprint is a pure function of the immutable term and never affects equality"
 )]
 fn keep_first(rows: &mut Vec<Binding>, read: impl Fn(&str) -> bool, run: &Truncation) {
-    if rows.len() < 2 || rows[0].iter().all(|(v, _)| read(v)) {
+    if rows.len() < 2 {
         return;
     }
-    for row in rows.iter_mut() {
-        row.retain(&read);
+    let names = rows[0].map.keys().cloned();
+    let (read, unread): (Vec<_>, Vec<_>) = names.partition(|v| read(v));
+    if unread.is_empty() {
+        return;
     }
-    let names: Vec<_> = rows[0].map.keys().cloned().collect();
     let mut seen = FxHashSet::default();
-    let first: Vec<bool> = rows
-        .iter()
-        .map(|row| {
-            let values: Option<Vec<_>> = names.iter().map(|v| row.map.get(v)).collect();
-            // A row with other variables stays. After the deadline the run is refused.
-            !run.tick(1 + names.len())
-                || values.is_none_or(|key| row.len() != names.len() || seen.insert(key))
-        })
-        .collect();
+    let mut first = Vec::with_capacity(rows.len());
+    let mut all = true;
+    for (at, row) in rows.iter().enumerate() {
+        if all && at > LOOK + rows.len() / LOOK || !run.tick(row.len()) {
+            return;
+        }
+        // A row with other variables stays.
+        let same = row.len() == rows[0].len() && unread.iter().all(|v| row.get(v).is_some());
+        let values: Option<Vec<_>> = read.iter().map(|v| row.map.get(v)).collect();
+        let new = !same || values.is_none_or(|values| seen.insert(values));
+        first.push(new);
+        all &= new;
+    }
     let mut first = first.into_iter();
     rows.retain(|_| first.next().unwrap_or(true));
+    for row in rows {
+        for v in &unread {
+            row.map.remove(v);
+        }
+    }
 }
 
 /// Whether `atom` reads only the variables of a row that it names: a join that compares terms,
@@ -138,7 +146,7 @@ pub(super) mod tests {
         reason_n3_terms_with_limits, tests::DELTA_CANDIDATES, tests::JOIN_CANDIDATES, Binding,
         BoundTerm, ClosureLimits, N3Closure, NegationCycles, Term,
     };
-    use super::Unread;
+    use super::{keep_first, Unread};
     use sparq_core::dict::Dict;
     use std::cell::Cell;
     use std::fmt::Write;
@@ -317,7 +325,7 @@ pub(super) mod tests {
             rows.iter().map(show).collect::<Vec<_>>()
         };
         assert_eq!(
-            left(&|rows| unread.merge(rows, 0, 0, &run)),
+            left(&|rows| unread.merge(rows, 0, &run)),
             [
                 "k=a y=1 z=2",
                 "k=a y=2 z=1",
@@ -328,7 +336,7 @@ pub(super) mod tests {
             ]
         );
         assert_eq!(
-            left(&|rows| unread.merge(rows, 0, 1, &run)),
+            left(&|rows| unread.merge(rows, 1, &run)),
             ["z=2", "z=1", "v=1", "v=2", "v=2 z=2"]
         );
         // Atoms before it still read `?y` and `?k`.
@@ -341,9 +349,30 @@ pub(super) mod tests {
             ..Default::default()
         });
         for _ in 0..1000 {
-            left(&|rows| unread.merge(rows, 0, 0, &late));
+            left(&|rows| unread.merge(rows, 0, &late));
         }
         assert!(late.refusal().is_some_and(|e| e.contains("deadline")));
+    }
+
+    #[test]
+    fn rows_that_differ_are_left_alone() {
+        let run = Truncation::top_level();
+        for (different, left) in [(1000, 1000), (100, 100), (1, 1)] {
+            let mut rows: Vec<_> = (0..1000)
+                .map(|i| {
+                    let mut row = Binding::default();
+                    for (v, of) in [("x", i), ("k", i % different)] {
+                        let value = BoundTerm::Inline(Term::Iri(of.to_string()));
+                        row.map.insert(v.into(), value);
+                    }
+                    row
+                })
+                .collect();
+            keep_first(&mut rows, |v| v == "k", &run);
+            assert_eq!(rows.len(), left);
+            // They keep all their variables then.
+            assert_eq!(rows[0].len(), 1 + usize::from(left == 1000));
+        }
     }
 
     fn show(row: &Binding) -> String {

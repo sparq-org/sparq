@@ -6054,7 +6054,7 @@ fn match_premise_admitted(
                         break;
                     }
                     if let Some(unread) = plan.unread(bw).filter(|_| !counted && end < premise.len()) {
-                        unread.merge(&mut bindings, ai, end - 1, &bw.truncated);
+                        unread.merge(&mut bindings, end - 1, &bw.truncated);
                     }
                     matched_to = end;
                     continue;
@@ -6156,7 +6156,7 @@ fn match_premise_admitted(
         }
         if !counted && ai + 1 < premise.len() {
             if let Some(unread) = plan.unread(bw) {
-                unread.merge(&mut bindings, ai, ai, &bw.truncated);
+                unread.merge(&mut bindings, ai, &bw.truncated);
             }
         }
     }

@@ -223,14 +223,13 @@ impl Joins<'_, '_> {
             };
             let ((s, s_known), (o, o_known)) = (end(0)?, end(2)?);
             let places = |postings: Option<&[usize]>| postings.map(<[usize]>::len);
-            let facts = match (s_known, o_known) {
+            cost += match (s_known, o_known) {
                 (true, true) if self.settled(at) => 1,
                 (true, true) => places(searched(pred, &s, &o, indexed))?,
                 (true, false) => places(pred.subjects.places_within(&pred.rows, &s, indexed))?,
                 (false, true) => places(pred.objects.places_within(&pred.rows, &o, indexed))?,
                 (false, false) => pred.rows.len(),
             };
-            cost += if self.once(at, b) { facts.min(1) } else { facts };
             if cost >= below {
                 return None;
             }
