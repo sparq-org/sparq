@@ -7,7 +7,8 @@
 //! It takes the credentials and the query from the page (`site/src/data/zk-car-hire.ts`),
 //! proves every part with the pinned `nargo` and `bb`, and writes the proofs and the
 //! verification keys to `site/public/zk/`. It writes nothing unless `verify_manifest`
-//! accepts the presentation.
+//! accepts the presentation. The compiled circuit that proves the age in the browser is
+//! written there too.
 //!
 //! There are two presentations, because the verifier can't check a hidden issuer and a
 //! bound holder on the same credential:
@@ -71,6 +72,18 @@ fn main() {
     write(&site.join("public/zk/car-hire-manifest.json"), &one_line_proofs(&manifest));
     let keys = serde_json::to_string_pretty(&run.keys).expect("a map of strings") + "\n";
     write(&site.join("public/zk/car-hire-keys.json"), &keys);
+    let circuit = browser_circuit(&run.prover, &CircuitId::FilterInt { d: 2 });
+    write(&site.join("public/zk/filter_int_d2.json"), &circuit);
+}
+
+/// A compiled circuit without the source files and the debug symbols, which `noir_js` can do
+/// without.
+fn browser_circuit(prover: &CircuitProver, id: &CircuitId) -> String {
+    let compiled = std::fs::read(prover.compile(id).expect("compiles")).expect("a circuit");
+    let mut circuit: serde_json::Value = serde_json::from_slice(&compiled).expect("JSON");
+    let fields = circuit.as_object_mut().expect("an object");
+    fields.retain(|name, _| ["noir_version", "hash", "abi", "bytecode"].contains(&name.as_str()));
+    circuit.to_string() + "\n"
 }
 
 struct Run {

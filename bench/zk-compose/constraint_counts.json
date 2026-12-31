@@ -2567,7 +2567,7 @@
     },
     "filter_int": {
       "layer": "query",
-      "role": "xsd:integer FILTER, string lane: operand bound via the canonical decimal-digit token under a blake3 blackbox (d = digit count).",
+      "role": "xsd:integer FILTER, string lane: operand bound via the canonical decimal-digit token under blake3 (d = digit count).",
       "parameters": [
         "d"
       ],
@@ -2577,125 +2577,107 @@
           "params": {
             "d": 1
           },
-          "circuit_size": 17416
+          "circuit_size": 6037
         },
         {
           "member": "filter_int_d2",
           "params": {
             "d": 2
           },
-          "circuit_size": 17416
+          "circuit_size": 6052
         },
         {
           "member": "filter_int_d3",
           "params": {
             "d": 3
           },
-          "circuit_size": 17416
+          "circuit_size": 6071
         },
         {
           "member": "filter_int_d4",
           "params": {
             "d": 4
           },
-          "circuit_size": 17416
+          "circuit_size": 6099
         }
       ],
-      "min_circuit_size": 17416,
-      "max_circuit_size": 17416,
+      "min_circuit_size": 6037,
+      "max_circuit_size": 6099,
       "scaling": [
         {
           "parameter": "d",
           "from_member": "filter_int_d1",
           "from_value": 1,
-          "from_circuit_size": 17416,
+          "from_circuit_size": 6037,
           "to_member": "filter_int_d2",
           "to_value": 2,
-          "to_circuit_size": 17416,
-          "delta_gates": 0,
-          "ratio": 1.0,
+          "to_circuit_size": 6052,
+          "delta_gates": 15,
+          "ratio": 1.0025,
           "held_fixed": {}
         },
         {
           "parameter": "d",
           "from_member": "filter_int_d1",
           "from_value": 1,
-          "from_circuit_size": 17416,
+          "from_circuit_size": 6037,
           "to_member": "filter_int_d3",
           "to_value": 3,
-          "to_circuit_size": 17416,
-          "delta_gates": 0,
-          "ratio": 1.0,
+          "to_circuit_size": 6071,
+          "delta_gates": 34,
+          "ratio": 1.0056,
           "held_fixed": {}
         },
         {
           "parameter": "d",
           "from_member": "filter_int_d1",
           "from_value": 1,
-          "from_circuit_size": 17416,
+          "from_circuit_size": 6037,
           "to_member": "filter_int_d4",
           "to_value": 4,
-          "to_circuit_size": 17416,
-          "delta_gates": 0,
-          "ratio": 1.0,
+          "to_circuit_size": 6099,
+          "delta_gates": 62,
+          "ratio": 1.0103,
           "held_fixed": {}
         },
         {
           "parameter": "d",
           "from_member": "filter_int_d2",
           "from_value": 2,
-          "from_circuit_size": 17416,
+          "from_circuit_size": 6052,
           "to_member": "filter_int_d3",
           "to_value": 3,
-          "to_circuit_size": 17416,
-          "delta_gates": 0,
-          "ratio": 1.0,
+          "to_circuit_size": 6071,
+          "delta_gates": 19,
+          "ratio": 1.0031,
           "held_fixed": {}
         },
         {
           "parameter": "d",
           "from_member": "filter_int_d2",
           "from_value": 2,
-          "from_circuit_size": 17416,
+          "from_circuit_size": 6052,
           "to_member": "filter_int_d4",
           "to_value": 4,
-          "to_circuit_size": 17416,
-          "delta_gates": 0,
-          "ratio": 1.0,
+          "to_circuit_size": 6099,
+          "delta_gates": 47,
+          "ratio": 1.0078,
           "held_fixed": {}
         },
         {
           "parameter": "d",
           "from_member": "filter_int_d3",
           "from_value": 3,
-          "from_circuit_size": 17416,
+          "from_circuit_size": 6071,
           "to_member": "filter_int_d4",
           "to_value": 4,
-          "to_circuit_size": 17416,
-          "delta_gates": 0,
-          "ratio": 1.0,
+          "to_circuit_size": 6099,
+          "delta_gates": 28,
+          "ratio": 1.0046,
           "held_fixed": {}
         }
       ],
-      "invariances": [
-        {
-          "parameter": "d",
-          "constant_circuit_size": 17416,
-          "over_values": [
-            1,
-            2,
-            3,
-            4
-          ],
-          "members": [
-            "filter_int_d1",
-            "filter_int_d2",
-            "filter_int_d3",
-            "filter_int_d4"
-          ],
-          "held_fixed": {}
-        }
-      ]
+      "invariances": []
     },
     "filter_signed_int": {
       "layer": "query",
@@ -2709,47 +2691,33 @@
           "params": {
             "d": 2
           },
-          "circuit_size": 17416
+          "circuit_size": 6334
         },
         {
           "member": "filter_signed_int_d4",
           "params": {
             "d": 4
           },
-          "circuit_size": 17416
+          "circuit_size": 6373
         }
       ],
-      "min_circuit_size": 17416,
-      "max_circuit_size": 17416,
+      "min_circuit_size": 6334,
+      "max_circuit_size": 6373,
       "scaling": [
         {
           "parameter": "d",
           "from_member": "filter_signed_int_d2",
           "from_value": 2,
-          "from_circuit_size": 17416,
+          "from_circuit_size": 6334,
           "to_member": "filter_signed_int_d4",
           "to_value": 4,
-          "to_circuit_size": 17416,
-          "delta_gates": 0,
-          "ratio": 1.0,
+          "to_circuit_size": 6373,
+          "delta_gates": 39,
+          "ratio": 1.0062,
           "held_fixed": {}
         }
       ],
-      "invariances": [
-        {
-          "parameter": "d",
-          "constant_circuit_size": 17416,
-          "over_values": [
-            2,
-            4
-          ],
-          "members": [
-            "filter_signed_int_d2",
-            "filter_signed_int_d4"
-          ],
-          "held_fixed": {}
-        }
-      ]
+      "invariances": []
     },
     "filter_decimal": {
       "layer": "query",
@@ -2765,11 +2733,11 @@
             "i": 3,
             "f": 2
           },
-          "circuit_size": 17416
+          "circuit_size": 6397
         }
       ],
-      "min_circuit_size": 17416,
-      "max_circuit_size": 17416,
+      "min_circuit_size": 6397,
+      "max_circuit_size": 6397,
       "scaling": [],
       "invariances": []
     },
@@ -2785,125 +2753,107 @@
           "params": {
             "d": 1
           },
-          "circuit_size": 17416
+          "circuit_size": 6844
         },
         {
           "member": "filter_f64_d2",
           "params": {
             "d": 2
           },
-          "circuit_size": 17416
+          "circuit_size": 6859
         },
         {
           "member": "filter_f64_d3",
           "params": {
             "d": 3
           },
-          "circuit_size": 17416
+          "circuit_size": 6877
         },
         {
           "member": "filter_f64_d4",
           "params": {
             "d": 4
           },
-          "circuit_size": 17416
+          "circuit_size": 6907
         }
       ],
-      "min_circuit_size": 17416,
-      "max_circuit_size": 17416,
+      "min_circuit_size": 6844,
+      "max_circuit_size": 6907,
       "scaling": [
         {
           "parameter": "d",
           "from_member": "filter_f64_d1",
           "from_value": 1,
-          "from_circuit_size": 17416,
+          "from_circuit_size": 6844,
           "to_member": "filter_f64_d2",
           "to_value": 2,
-          "to_circuit_size": 17416,
-          "delta_gates": 0,
-          "ratio": 1.0,
+          "to_circuit_size": 6859,
+          "delta_gates": 15,
+          "ratio": 1.0022,
           "held_fixed": {}
         },
         {
           "parameter": "d",
           "from_member": "filter_f64_d1",
           "from_value": 1,
-          "from_circuit_size": 17416,
+          "from_circuit_size": 6844,
           "to_member": "filter_f64_d3",
           "to_value": 3,
-          "to_circuit_size": 17416,
-          "delta_gates": 0,
-          "ratio": 1.0,
+          "to_circuit_size": 6877,
+          "delta_gates": 33,
+          "ratio": 1.0048,
           "held_fixed": {}
         },
         {
           "parameter": "d",
           "from_member": "filter_f64_d1",
           "from_value": 1,
-          "from_circuit_size": 17416,
+          "from_circuit_size": 6844,
           "to_member": "filter_f64_d4",
           "to_value": 4,
-          "to_circuit_size": 17416,
-          "delta_gates": 0,
-          "ratio": 1.0,
+          "to_circuit_size": 6907,
+          "delta_gates": 63,
+          "ratio": 1.0092,
           "held_fixed": {}
         },
         {
           "parameter": "d",
           "from_member": "filter_f64_d2",
           "from_value": 2,
-          "from_circuit_size": 17416,
+          "from_circuit_size": 6859,
           "to_member": "filter_f64_d3",
           "to_value": 3,
-          "to_circuit_size": 17416,
-          "delta_gates": 0,
-          "ratio": 1.0,
+          "to_circuit_size": 6877,
+          "delta_gates": 18,
+          "ratio": 1.0026,
           "held_fixed": {}
         },
         {
           "parameter": "d",
           "from_member": "filter_f64_d2",
           "from_value": 2,
-          "from_circuit_size": 17416,
+          "from_circuit_size": 6859,
           "to_member": "filter_f64_d4",
           "to_value": 4,
-          "to_circuit_size": 17416,
-          "delta_gates": 0,
-          "ratio": 1.0,
+          "to_circuit_size": 6907,
+          "delta_gates": 48,
+          "ratio": 1.007,
           "held_fixed": {}
         },
         {
           "parameter": "d",
           "from_member": "filter_f64_d3",
           "from_value": 3,
-          "from_circuit_size": 17416,
+          "from_circuit_size": 6877,
           "to_member": "filter_f64_d4",
           "to_value": 4,
-          "to_circuit_size": 17416,
-          "delta_gates": 0,
-          "ratio": 1.0,
+          "to_circuit_size": 6907,
+          "delta_gates": 30,
+          "ratio": 1.0044,
           "held_fixed": {}
         }
       ],
-      "invariances": [
-        {
-          "parameter": "d",
-          "constant_circuit_size": 17416,
-          "over_values": [
-            1,
-            2,
-            3,
-            4
-          ],
-          "members": [
-            "filter_f64_d1",
-            "filter_f64_d2",
-            "filter_f64_d3",
-            "filter_f64_d4"
-          ],
-          "held_fixed": {}
-        }
-      ]
+      "invariances": []
     },
     "filter_f64_raw": {
       "layer": "query",
@@ -3187,26 +3137,26 @@
   "lane_comparison": {
     "integer": {
       "string_lane_member": "filter_int_d2",
-      "string_lane_circuit_size": 17416,
+      "string_lane_circuit_size": 6052,
       "value_lane_member": "filter_value_dl_int",
       "value_lane_circuit_size": 3033,
-      "gate_reduction_x": 5.7422,
+      "gate_reduction_x": 1.9954,
       "caveat": "The value lane requires a commitment method that committed a value handle (dual-leaf), whose host-leaf encoding is NOT yet implemented and which carries the INV-VL / CR-G8 downgrade. This is a circuit-size comparison of two designs, not a claim that the value lane is available end-to-end today."
     },
     "double": {
       "string_lane_member": "filter_f64_d2",
-      "string_lane_circuit_size": 17416,
+      "string_lane_circuit_size": 6859,
       "value_lane_member": "filter_value_dl_f64",
       "value_lane_circuit_size": 4502,
-      "gate_reduction_x": 3.8685,
+      "gate_reduction_x": 1.5235,
       "caveat": "The value lane requires a commitment method that committed a value handle (dual-leaf), whose host-leaf encoding is NOT yet implemented and which carries the INV-VL / CR-G8 downgrade. This is a circuit-size comparison of two designs, not a claim that the value lane is available end-to-end today."
     },
     "decimal": {
       "string_lane_member": "filter_decimal_i3_f2",
-      "string_lane_circuit_size": 17416,
+      "string_lane_circuit_size": 6397,
       "value_lane_member": "filter_value_dl_decimal",
       "value_lane_circuit_size": 3070,
-      "gate_reduction_x": 5.673,
+      "gate_reduction_x": 2.0837,
       "caveat": "The value lane requires a commitment method that committed a value handle (dual-leaf), whose host-leaf encoding is NOT yet implemented and which carries the INV-VL / CR-G8 downgrade. This is a circuit-size comparison of two designs, not a claim that the value lane is available end-to-end today."
     }
   },
@@ -3260,6 +3210,6 @@
     "members": 97,
     "snapshot_members": 97,
     "scaling_pairs": 93,
-    "invariance_facts": 3
+    "invariance_facts": 0
   }
 }

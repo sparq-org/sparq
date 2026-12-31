@@ -13,6 +13,13 @@ upgrades"). Companion analyses: `research/zk-soundness-audit.md`,
 production circuit change is made by this record (see §4 for the decision and the
 impl beads); it is a design-for-review.
 
+> **Update, 2026-12-31.** The counts below are those of the time. Two things have changed
+> since. The value lane of §3 exists (`filter_value_dl_*`). And the string-bound members no
+> longer call the `blake3` blackbox of `bb`, whose tables made up most of the 17,416 gates:
+> `compose_core/src/short_literal.nr` writes the one compression as constraints, which
+> leaves about a third. Every constraint of §3.4 is kept. The current counts are in
+> [`gate_count_snapshot.json`](../crates/sparq-zk-compose/tests/gate_count_snapshot.json).
+
 ## Honesty framing (load-bearing — read first)
 
 The sparq v1 ZK query-proof verifier is **NOT externally audited and is documented

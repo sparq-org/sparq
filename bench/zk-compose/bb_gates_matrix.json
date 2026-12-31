@@ -78,7 +78,7 @@
       }
     },
     "filter_decimal_i3_f2": {
-      "circuit_size": 17416,
+      "circuit_size": 6397,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -135,7 +135,7 @@
       }
     },
     "filter_f64_d1": {
-      "circuit_size": 17416,
+      "circuit_size": 6844,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -154,7 +154,7 @@
       }
     },
     "filter_f64_d2": {
-      "circuit_size": 17416,
+      "circuit_size": 6859,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -173,7 +173,7 @@
       }
     },
     "filter_f64_d3": {
-      "circuit_size": 17416,
+      "circuit_size": 6877,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -192,7 +192,7 @@
       }
     },
     "filter_f64_d4": {
-      "circuit_size": 17416,
+      "circuit_size": 6907,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -211,7 +211,7 @@
       }
     },
     "filter_int_d1": {
-      "circuit_size": 17416,
+      "circuit_size": 6037,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -230,7 +230,7 @@
       }
     },
     "filter_int_d2": {
-      "circuit_size": 17416,
+      "circuit_size": 6052,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -249,7 +249,7 @@
       }
     },
     "filter_int_d3": {
-      "circuit_size": 17416,
+      "circuit_size": 6071,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -268,7 +268,7 @@
       }
     },
     "filter_int_d4": {
-      "circuit_size": 17416,
+      "circuit_size": 6099,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -287,7 +287,7 @@
       }
     },
     "filter_signed_int_d2": {
-      "circuit_size": 17416,
+      "circuit_size": 6334,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -306,7 +306,7 @@
       }
     },
     "filter_signed_int_d4": {
-      "circuit_size": 17416,
+      "circuit_size": 6373,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -2003,18 +2003,18 @@
       "value_lane_circuit_size": 3033,
       "value_lane_method": "dual-leaf-v2",
       "string_lane_member": "filter_int_d2",
-      "string_lane_circuit_size": 17416,
+      "string_lane_circuit_size": 6052,
       "string_lane_method": "string-canonical",
-      "gate_reduction_x": 5.74
+      "gate_reduction_x": 2.0
     },
     "double": {
       "value_lane_member": "filter_value_dl_f64",
       "value_lane_circuit_size": 4502,
       "value_lane_method": "dual-leaf-v2",
       "string_lane_member": "filter_f64_d2",
-      "string_lane_circuit_size": 17416,
+      "string_lane_circuit_size": 6859,
       "string_lane_method": "string-canonical",
-      "gate_reduction_x": 3.87
+      "gate_reduction_x": 1.52
     },
     "decimal": {
       "value_lane_member": "filter_value_dl_decimal",

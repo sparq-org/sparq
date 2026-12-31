@@ -9,10 +9,10 @@
   "soundness_caveat": "Composition verifier NOT-yet-sound (sq-qhy4/sq-9hrn/sq-1s2). Research-grade, NOT externally audited. MPC layer (separate) is semi-honest. A 'verified' result is not production-trustworthy.",
   "constant_family_costs": {
     "proof_bytes_noir_recursive": 14656,
-    "proof_bytes_evm_keccak": 8384,
+    "proof_bytes_evm_keccak": 7616,
     "vk_bytes": 3680,
     "verify_ms_aarch64": 12,
-    "note": "proof/vk size and verify time are constant across the whole family (ultra_honk). evm/keccak flavour proof is smaller and still zero-knowledge (disableZk:false)."
+    "note": "vk size, verify time and the size of the noir-recursive proof are constant across the whole family (ultra_honk). The evm/keccak flavour proof is smaller and still zero-knowledge (disableZk:false). Its size is that of filter_int_d2, the proof the browser makes: it grows by 384 bytes each time the circuit gets twice as large."
   },
   "members": [
     {
@@ -20,7 +20,7 @@
       "proves": "The hidden xsd:integer behind the committed term operand_enc satisfies (value op bound) == expected, without disclosing the value (1-digit).",
       "primitive": "range/comparison over a hidden integer (in-circuit blake3 operand-to-commitment binding)",
       "exercised_live": false,
-      "gate_count": 17416,
+      "gate_count": 6037,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "family_cost_curve.json prove ~1.062s (darwin/aarch64 t8, non-canonical)"
@@ -30,7 +30,7 @@
       "proves": "I know a 2-digit canonical xsd:integer whose committed N-Triples token hashes to operand_enc AND value >= 25, without disclosing the age. THE LIVE BROWSER STATEMENT.",
       "primitive": "range/comparison over a hidden integer (in-circuit blake3 operand-to-commitment binding)",
       "exercised_live": true,
-      "gate_count": 17416,
+      "gate_count": 6052,
       "prove_ms_t1": 1314,
       "prove_ms_tN": 469,
       "source": "The shipped site/public/zk/filter_int_d2.json counts the same as the snapshot. prove_ms native bb prove on an EC2 box (NON-CANONICAL, incl startup+CRS): t1 ~1314-1340ms (3 runs tight), t8 ~469-1079ms (noisy). Corroborates Node research figure ~1285-1295ms t1 / ~306-358ms t8 (~4.2x). research/zk-browser-perf-assessment.md."
@@ -40,7 +40,7 @@
       "proves": "Same as filter_int_d2 for a 3-digit hidden xsd:integer (D leaks only ceil(log10(value))).",
       "primitive": "range/comparison over a hidden integer (in-circuit blake3 operand-to-commitment binding)",
       "exercised_live": false,
-      "gate_count": 17416,
+      "gate_count": 6071,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-wto, closes 3-digit gap. Gate count flat in D (blake3 token fits one 64-byte block)."
@@ -50,7 +50,7 @@
       "proves": "Same as filter_int_d2 for a 4-digit hidden xsd:integer.",
       "primitive": "range/comparison over a hidden integer (in-circuit blake3 operand-to-commitment binding)",
       "exercised_live": false,
-      "gate_count": 17416,
+      "gate_count": 6099,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "family_cost_curve.json prove ~1.071s (non-canonical). Flat in D."
@@ -60,7 +60,7 @@
       "proves": "The hidden SIGNED xsd:integer behind operand_enc satisfies (value op bound) == expected under signed order, value bound to the committed '[-]?<digits>' token, without disclosing it (2 magnitude digits). Extends filter_int to negatives.",
       "primitive": "sign-aware range/comparison over a hidden signed xsd:integer (in-circuit blake3 operand-to-commitment binding; sign flag + magnitude digits)",
       "exercised_live": false,
-      "gate_count": 17416,
+      "gate_count": 6334,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-7lrq/sq-1q9h. Same single-block blake3 canonical-token binding as filter_int, so the same gate count. Flat in magnitude-digit count."
@@ -70,7 +70,7 @@
       "proves": "Same as filter_signed_int_d2 for a 4-magnitude-digit hidden signed xsd:integer (choosing this member leaks ceil(log10(|value|)), the documented envelope leak).",
       "primitive": "sign-aware range/comparison over a hidden signed xsd:integer (in-circuit blake3 operand-to-commitment binding)",
       "exercised_live": false,
-      "gate_count": 17416,
+      "gate_count": 6373,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-7lrq/sq-1q9h. Flat in magnitude-digit count."
@@ -80,7 +80,7 @@
       "proves": "The hidden xsd:decimal behind operand_enc satisfies (value op bound) == expected at FD=2 fixed-point places, value bound to the committed '[-]?<int>.<frac>' token, without disclosing it (3 integer + 2 fraction digits). The host pre-scales the FILTER constant to bound_scaled = round(|bound| * 100).",
       "primitive": "fixed-point comparison over a hidden xsd:decimal (in-circuit blake3 operand-to-commitment binding; sign flag + integer-part + fraction digits)",
       "exercised_live": false,
-      "gate_count": 17416,
+      "gate_count": 6397,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-7lrq/sq-1q9h. Same single-block blake3 canonical-token binding as filter_int, so the same gate count."
@@ -100,7 +100,7 @@
       "proves": "The hidden integer-valued xsd:double behind operand_enc satisfies (f64::from(value) op b_bits) == expected under IEEE semantics, value bound to the committed decimal-digit token (1-digit).",
       "primitive": "range/comparison over IEEE-754 doubles (composable; in-circuit operand-to-commitment binding, IEEE bits derived from bound value)",
       "exercised_live": false,
-      "gate_count": 17416,
+      "gate_count": 6844,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-q7e/sq-tat. Same canonical decimal-digit token as filter_int, so the same gate count. Flat in D."
@@ -110,7 +110,7 @@
       "proves": "Same as filter_f64_d1 for a 2-digit hidden xsd:double.",
       "primitive": "range/comparison over IEEE-754 doubles (composable; in-circuit operand-to-commitment binding)",
       "exercised_live": false,
-      "gate_count": 17416,
+      "gate_count": 6859,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-q7e/sq-tat. Flat in D."
@@ -120,7 +120,7 @@
       "proves": "Same as filter_f64_d1 for a 3-digit hidden xsd:double.",
       "primitive": "range/comparison over IEEE-754 doubles (composable; in-circuit operand-to-commitment binding)",
       "exercised_live": false,
-      "gate_count": 17416,
+      "gate_count": 6877,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-q7e/sq-tat. Flat in D."
@@ -130,7 +130,7 @@
       "proves": "Same as filter_f64_d1 for a 4-digit hidden xsd:double.",
       "primitive": "range/comparison over IEEE-754 doubles (composable; in-circuit operand-to-commitment binding)",
       "exercised_live": false,
-      "gate_count": 17416,
+      "gate_count": 6907,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-q7e/sq-tat. Flat in D."

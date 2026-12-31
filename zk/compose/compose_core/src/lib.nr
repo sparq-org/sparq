@@ -51,6 +51,7 @@ pub mod issuer;
 // whose compiled form is not pinned. NOT externally audited (sq-qhy4).
 pub mod digits;
 pub mod curve;
+pub mod short_literal;
 pub mod signature;
 // [OPUS-4.8] sq-xqfg (HolderPoP T5): in-circuit holder Proof-of-Possession (B2).
 pub mod holder;

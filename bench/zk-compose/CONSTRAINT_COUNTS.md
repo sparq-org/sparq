@@ -313,29 +313,25 @@ xsd:double FILTER, string lane: any spelling of up to n characters, opened from 
 
 ### `filter_int`
 
-xsd:integer FILTER, string lane: operand bound via the canonical decimal-digit token under a blake3 blackbox (d = digit count).
+xsd:integer FILTER, string lane: operand bound via the canonical decimal-digit token under blake3 (d = digit count).
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `filter_int_d1` | d=1 | 17,416 |
-| `filter_int_d2` | d=2 | 17,416 |
-| `filter_int_d3` | d=3 | 17,416 |
-| `filter_int_d4` | d=4 | 17,416 |
+| `filter_int_d1` | d=1 | 6,037 |
+| `filter_int_d2` | d=2 | 6,052 |
+| `filter_int_d3` | d=3 | 6,071 |
+| `filter_int_d4` | d=4 | 6,099 |
 
 Scaling — pairs differing in exactly one parameter:
 
 | parameter | from | to | held fixed | Δ gates | ratio |
 | --- | --- | --- | --- | --- | --- |
-| `d` | 1 (17,416) | 2 (17,416) | — | +0 | 1.0000 |
-| `d` | 1 (17,416) | 3 (17,416) | — | +0 | 1.0000 |
-| `d` | 1 (17,416) | 4 (17,416) | — | +0 | 1.0000 |
-| `d` | 2 (17,416) | 3 (17,416) | — | +0 | 1.0000 |
-| `d` | 2 (17,416) | 4 (17,416) | — | +0 | 1.0000 |
-| `d` | 3 (17,416) | 4 (17,416) | — | +0 | 1.0000 |
-
-Invariances observed in this snapshot:
-
-- `d` ∈ {1, 2, 3, 4} (held fixed: —) — constant at 17,416 gates (`filter_int_d1`, `filter_int_d2`, `filter_int_d3`, `filter_int_d4`).
+| `d` | 1 (6,037) | 2 (6,052) | — | +15 | 1.0025 |
+| `d` | 1 (6,037) | 3 (6,071) | — | +34 | 1.0056 |
+| `d` | 1 (6,037) | 4 (6,099) | — | +62 | 1.0103 |
+| `d` | 2 (6,052) | 3 (6,071) | — | +19 | 1.0031 |
+| `d` | 2 (6,052) | 4 (6,099) | — | +47 | 1.0078 |
+| `d` | 3 (6,071) | 4 (6,099) | — | +28 | 1.0046 |
 
 ### `filter_signed_int`
 
@@ -343,18 +339,14 @@ Signed-integer FILTER, string lane (sign handled above the token).
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `filter_signed_int_d2` | d=2 | 17,416 |
-| `filter_signed_int_d4` | d=4 | 17,416 |
+| `filter_signed_int_d2` | d=2 | 6,334 |
+| `filter_signed_int_d4` | d=4 | 6,373 |
 
 Scaling — pairs differing in exactly one parameter:
 
 | parameter | from | to | held fixed | Δ gates | ratio |
 | --- | --- | --- | --- | --- | --- |
-| `d` | 2 (17,416) | 4 (17,416) | — | +0 | 1.0000 |
-
-Invariances observed in this snapshot:
-
-- `d` ∈ {2, 4} (held fixed: —) — constant at 17,416 gates (`filter_signed_int_d2`, `filter_signed_int_d4`).
+| `d` | 2 (6,334) | 4 (6,373) | — | +39 | 1.0062 |
 
 ### `filter_decimal`
 
@@ -362,7 +354,7 @@ xsd:decimal FILTER, string lane (i integer digits, f fraction digits).
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `filter_decimal_i3_f2` | i=3, f=2 | 17,416 |
+| `filter_decimal_i3_f2` | i=3, f=2 | 6,397 |
 
 ### `filter_f64_composable`
 
@@ -370,25 +362,21 @@ xsd:double FILTER, string lane: manifest-composable member binding the operand v
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `filter_f64_d1` | d=1 | 17,416 |
-| `filter_f64_d2` | d=2 | 17,416 |
-| `filter_f64_d3` | d=3 | 17,416 |
-| `filter_f64_d4` | d=4 | 17,416 |
+| `filter_f64_d1` | d=1 | 6,844 |
+| `filter_f64_d2` | d=2 | 6,859 |
+| `filter_f64_d3` | d=3 | 6,877 |
+| `filter_f64_d4` | d=4 | 6,907 |
 
 Scaling — pairs differing in exactly one parameter:
 
 | parameter | from | to | held fixed | Δ gates | ratio |
 | --- | --- | --- | --- | --- | --- |
-| `d` | 1 (17,416) | 2 (17,416) | — | +0 | 1.0000 |
-| `d` | 1 (17,416) | 3 (17,416) | — | +0 | 1.0000 |
-| `d` | 1 (17,416) | 4 (17,416) | — | +0 | 1.0000 |
-| `d` | 2 (17,416) | 3 (17,416) | — | +0 | 1.0000 |
-| `d` | 2 (17,416) | 4 (17,416) | — | +0 | 1.0000 |
-| `d` | 3 (17,416) | 4 (17,416) | — | +0 | 1.0000 |
-
-Invariances observed in this snapshot:
-
-- `d` ∈ {1, 2, 3, 4} (held fixed: —) — constant at 17,416 gates (`filter_f64_d1`, `filter_f64_d2`, `filter_f64_d3`, `filter_f64_d4`).
+| `d` | 1 (6,844) | 2 (6,859) | — | +15 | 1.0022 |
+| `d` | 1 (6,844) | 3 (6,877) | — | +33 | 1.0048 |
+| `d` | 1 (6,844) | 4 (6,907) | — | +63 | 1.0092 |
+| `d` | 2 (6,859) | 3 (6,877) | — | +18 | 1.0026 |
+| `d` | 2 (6,859) | 4 (6,907) | — | +48 | 1.0070 |
+| `d` | 3 (6,877) | 4 (6,907) | — | +30 | 1.0044 |
 
 ### `filter_f64_raw`
 
@@ -545,9 +533,9 @@ The value lane binds the FILTER operand through the committed value handle of th
 
 | datatype | string lane | gates | value lane | gates | reduction |
 | --- | --- | --- | --- | --- | --- |
-| integer | `filter_int_d2` | 17,416 | `filter_value_dl_int` | 3,033 | 5.7422× |
-| double | `filter_f64_d2` | 17,416 | `filter_value_dl_f64` | 4,502 | 3.8685× |
-| decimal | `filter_decimal_i3_f2` | 17,416 | `filter_value_dl_decimal` | 3,070 | 5.6730× |
+| integer | `filter_int_d2` | 6,052 | `filter_value_dl_int` | 3,033 | 1.9954× |
+| double | `filter_f64_d2` | 6,859 | `filter_value_dl_f64` | 4,502 | 1.5235× |
+| decimal | `filter_decimal_i3_f2` | 6,397 | `filter_value_dl_decimal` | 3,070 | 2.0837× |
 
 > The value lane needs credentials that commit a value handle: the `dual-leaf-v2` method, behind the `dual-leaf` feature, which is off by default. This compares circuit sizes. It says nothing about the cost or the availability of a whole proof.
 
@@ -579,4 +567,4 @@ bench/zk-compose/scripts/constraint_pack.py --write
 bench/zk-compose/scripts/constraint_pack.py --check
 ```
 
-Coverage: 97 of 97 snapshot members across 32 families, 93 single-parameter scaling pairs, 3 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.
+Coverage: 97 of 97 snapshot members across 32 families, 93 single-parameter scaling pairs, 0 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.

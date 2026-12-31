@@ -11,7 +11,7 @@
       "circuit_size": 8033
     },
     "filter_decimal_i3_f2": {
-      "circuit_size": 17416
+      "circuit_size": 6397
     },
     "filter_double_n24": {
       "circuit_size": 14661
@@ -20,34 +20,34 @@
       "circuit_size": 3634
     },
     "filter_f64_d1": {
-      "circuit_size": 17416
+      "circuit_size": 6844
     },
     "filter_f64_d2": {
-      "circuit_size": 17416
+      "circuit_size": 6859
     },
     "filter_f64_d3": {
-      "circuit_size": 17416
+      "circuit_size": 6877
     },
     "filter_f64_d4": {
-      "circuit_size": 17416
+      "circuit_size": 6907
     },
     "filter_int_d1": {
-      "circuit_size": 17416
+      "circuit_size": 6037
     },
     "filter_int_d2": {
-      "circuit_size": 17416
+      "circuit_size": 6052
     },
     "filter_int_d3": {
-      "circuit_size": 17416
+      "circuit_size": 6071
     },
     "filter_int_d4": {
-      "circuit_size": 17416
+      "circuit_size": 6099
     },
     "filter_signed_int_d2": {
-      "circuit_size": 17416
+      "circuit_size": 6334
     },
     "filter_signed_int_d4": {
-      "circuit_size": 17416
+      "circuit_size": 6373
     },
     "filter_value_dl_bool": {
       "circuit_size": 3032

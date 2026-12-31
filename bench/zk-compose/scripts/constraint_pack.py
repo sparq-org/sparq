@@ -14,9 +14,7 @@
 #      ONE parameter, with the gate delta and ratio, so "how does the circuit grow in k / n /
 #      r / d / na / nb" is answered by data rather than by prose;
 #   3. INVARIANCES — parameter axes along which the count provably does not move in the
-#      committed snapshot (the blake3-token FILTER lanes are the load-bearing case: the
-#      canonical token fits one 64-byte blake3 block for every supported digit count, so `d`
-#      does not move the circuit at all);
+#      committed snapshot;
 #   4. the string-lane vs value-lane comparison, both sides JOINED from the snapshot;
 #   5. a RELATED-WORK block that records, per cited system, that NO figure of it is
 #      transcribed here — and why a cross-system constraint ratio would not be a measurement.
@@ -297,7 +295,7 @@ FAMILIES: list[dict] = [
         "params": ["d"],
         "layer": "query",
         "role": "xsd:integer FILTER, string lane: operand bound via the canonical "
-        "decimal-digit token under a blake3 blackbox (d = digit count).",
+        "decimal-digit token under blake3 (d = digit count).",
     },
     {
         "key": "filter_signed_int",
@@ -595,7 +593,7 @@ def invariances(rows: list[dict], family: dict) -> list[dict]:
     """Parameter axes along which the count does NOT move, over >= 2 compiled members.
 
     Reported as a fact about the committed snapshot only — not as a general theorem about
-    the construction. The blake3-token FILTER lanes are the interesting case.
+    the construction.
     """
     facts: list[dict] = []
     for p in family["params"]:

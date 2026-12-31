@@ -42,14 +42,11 @@ function ms(value: number | null): string {
   return value == null ? "—" : `${Math.round(value)} ms`;
 }
 
-/** The flat filter gate count (every filter_*_d* member is identical) — derived, not typed. */
-function filterFlatGates(): number | null {
-  const flat = ZK_MEMBERS_BY_GATES.filter(
-    (m) => m.member.startsWith("filter_int") || m.member.startsWith("filter_f64_d"),
-  );
-  if (flat.length === 0) return null;
-  const first = flat[0].gate_count;
-  return flat.every((m) => m.gate_count === first) ? first : null;
+/** The gate counts of the integer filters, from the shortest number to the longest. */
+function filterIntGates(): number[] {
+  return ZK_MEMBERS_BY_GATES.filter((m) => m.member.startsWith("filter_int"))
+    .map((m) => m.gate_count)
+    .reverse();
 }
 
 function CostRow({ m }: { m: ZkCircuitMember }) {
@@ -80,7 +77,7 @@ function CostRow({ m }: { m: ZkCircuitMember }) {
 }
 
 export function ZkCircuitCostBreakdown() {
-  const flatFilter = filterFlatGates();
+  const filterInt = filterIntGates();
   return (
     <section className="space-y-4">
       <header className="space-y-1.5">
@@ -166,13 +163,16 @@ export function ZkCircuitCostBreakdown() {
               shows that the key has a prime order by naming an eighth of it.
             </li>
           )}
-          {flatFilter != null && (
+          {filterInt.length > 0 && (
             <li>
-              <strong className="text-foreground">Filter is flat in digit-count</strong> — every{" "}
-              <code className="font-mono">filter_*</code> token-binding member is{" "}
-              <span className="tabular">{flatFilter.toLocaleString()}</span> gates (the
-              blake3 token fits one 64-byte block; <code className="font-mono">D</code>{" "}
-              only changes what leaks).
+              <strong className="text-foreground">Digits hardly count</strong> — the{" "}
+              <code className="font-mono">filter_int_*</code> members take{" "}
+              <span className="tabular">{filterInt[0].toLocaleString()}</span> to{" "}
+              <span className="tabular">
+                {filterInt[filterInt.length - 1].toLocaleString()}
+              </span>{" "}
+              gates, because the text of each number fits one 64-byte block of BLAKE3. The
+              number of digits only changes what leaks.
             </li>
           )}
           <li>
@@ -202,7 +202,8 @@ export function ZkCircuitCostBreakdown() {
               <span className="tabular text-foreground">
                 {(ZK_CONSTANT_COSTS.proof_bytes_evm_keccak / 1024).toFixed(1)} KB
               </span>{" "}
-              (evm/keccak, still zero-knowledge)
+              (evm/keccak, still zero-knowledge; the size of the browser&rsquo;s proof, and a
+              circuit twice as large adds 0.4 KB)
             </li>
             <li>
               Verifying key:{" "}

@@ -128,7 +128,7 @@ What drives the count of the operators this record covers:
 | `scan_k*_n*_r*` | Commitment recomputation: one hash for each triple the graph has room for. Completeness is one check for each triple, which names the row that holds it, so rows are cheap. `scan_k2_n64_r8` is the largest V1 scan |
 | `hidden_issuer_d*` | In-circuit signature verification: one run of doublings that `s*G` and `e*pk` share, with a small table for each. The prime order of `pk` is shown by naming an eighth of it, which costs three doublings |
 | `join_eq_na*_nb*` | Recomputing both commitments, so `na16_nb64` and `na64_nb16` are equal. A row of the join is found among the leaves by its hash |
-| `filter_int_d*`, `filter_f64_d*`, `filter_signed_int_d*`, `filter_decimal_i3_f2` | The BLAKE3 hash of the canonical token, which fits one 64-byte block. All of them tie |
+| `filter_int_d*`, `filter_f64_d*`, `filter_signed_int_d*`, `filter_decimal_i3_f2` | The BLAKE3 hash of the canonical token, which fits one 64-byte block. A digit or a sign adds a few gates |
 | `filter_f64` (raw) | No string hash and no binding to a committed term. A building block, not composable |
 | `filter_value_dl_*` | Two Poseidon2 permutations instead of the token hash. The price is trust: the issuer must commit to a value that matches the literal's text |
 | `holder_pok`, `holder_set_d*` | One multiplication of the base point, from constant tables without a doubling; the set members add a Merkle fold |
@@ -140,11 +140,13 @@ the snapshot. This record does not analyze them.
 
 Scaling: scan members scale ~linearly in `k*n`, and `r` hardly matters. Before 2026-12-31
 completeness compared every triple with every row, which made it a product of `k*n` and `r`.
-Every token-bound filter member ties because the cost driver is the single-block BLAKE3
-hash of the canonical N-Triples token, which is identical regardless of the operand's
-sign, fractional part, or digit count. These filters are therefore **flat in `D`** (the
-digit count only changes what leaks, not the gate count) and flat across the integer →
-signed → decimal extension. The signature member is dominated by elliptic-curve scalar
+The token-bound filter members differ by a few gates only, because the cost driver is the
+single-block BLAKE3 hash of the canonical N-Triples token, whatever the operand's sign,
+fractional part, or digit count. These filters are therefore **nearly flat in `D`** (the
+digit count mostly changes what leaks) and across the integer → signed → decimal
+extension. Until 2026-12-31 they used the `blake3` blackbox of `bb`, whose tables cost more
+than the hash; `compose_core/src/short_literal.nr` writes the compression as constraints.
+The signature member is dominated by elliptic-curve scalar
 multiplication, not hashing.
 
 ### Hotspots
@@ -164,9 +166,9 @@ These are the hotspots among the per-property operators in the table above.
    `pk`, and `R` needs none of its own, because the equation makes it a sum of two points
    of prime order. `result_v*` members keep the older form (`issuer.nr::schnorr_verify`),
    because their programs are pinned byte for byte.
-3. **Filter token-binding**: the BLAKE3 blackbox over the canonical
-   `"<digits>"^^xsd:integer` token is the cost driver and fits one 64-byte block — so
-   `D` does not move gates (it only leaks `ceil(log10(value))`).
+3. **Filter token-binding**: one BLAKE3 compression over the canonical
+   `"<digits>"^^xsd:integer` token is the cost driver — so `D` hardly moves gates (it
+   leaks `ceil(log10(value))`).
 
 ### Proving time (indicative, Node / native, non-canonical)
 
@@ -177,9 +179,10 @@ t8): `scan_k2_n64_r8 ~1.828 s`, `scan_k2_n16_r8 ~1.061 s`,
 `scan_k1_n16_r4 ~0.902 s`.
 
 **Proof size, vk size, and verify time are CONSTANT across the whole family**
-(UltraHonk succinctness): **14656 B** proof (noir-recursive / poseidon2 flavour) or
-**8384 B** (evm / keccak flavour, still zero-knowledge), **3680 B** vk, **~12 ms**
-verify on aarch64. (An older 2-member timing file reported a ~0.95 s scan verify on
+(UltraHonk succinctness): **14656 B** proof (noir-recursive / poseidon2 flavour),
+**3680 B** vk, **~12 ms** verify on aarch64. The evm / keccak flavour, which the browser
+uses and which is still zero-knowledge, is not padded to a fixed size: it takes 384 bytes
+more each time the circuit gets twice as large (**7616 B** for `filter_int_d2`). (An older 2-member timing file reported a ~0.95 s scan verify on
 darwin/8-thread; that looks like a cold-vk artefact and is superseded by the ~12 ms
 uniform verify in the cost curve.)
 

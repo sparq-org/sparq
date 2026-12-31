@@ -62,7 +62,7 @@ interface NoirModule {
 /** Subset of `@aztec/bb.js`'s `UltraHonkBackendOptions` we use. We pass
  *  `verifierTarget: 'evm'` (the keccak-oracle flavour) to BOTH prove and verify —
  *  it leaves `disableZk` at its default `false`, so the proof keeps its
- *  ZK masking, while shrinking the wire proof ~43% (14656 → 8384 B).
+ *  ZK masking, while halving the wire proof (14656 → 7616 B for this circuit).
  *  We NEVER pass any `*-no-zk` flavour: those set `disableZk:true` and strip the
  *  ZK masking. */
 type VerifierTarget = "evm" | "noir-recursive" | "starknet";
@@ -99,16 +99,16 @@ interface BbModule {
 
 /**
  * [OPUS-4.8] The UltraHonk proving/verifying flavour. `verifierTarget: 'evm'` selects
- * the keccak transcript oracle and yields a ~43% smaller proof (8384 B vs the default
- * poseidon2 flavour's 14656 B) at no measured time cost, while keeping `disableZk`
- * false — i.e. the proof keeps its ZK masking
+ * the keccak transcript oracle and yields a proof of half the size (7616 B for this circuit,
+ * vs 14656 B for any circuit with the default poseidon2 flavour) at no measured time cost,
+ * while keeping `disableZk` false — i.e. the proof keeps its ZK masking
  * (verified by a Node re-measurement: two proofs of the same witness differ).
  *
  * Prove and verify MUST be passed the SAME options or the in-tab self-verify fails.
  *
  * ⚠️ `@aztec/bb.js` is pinned to a NIGHTLY (see package.json). The `verifierTarget`
  * option surface can shift between nightlies — RE-TEST this flavour (size still
- * ~8384 B, `verified === true`, proofs still randomised, age still not public) on ANY
+ * ~7616 B, `verified === true`, proofs still randomised, age still not public) on ANY
  * bb.js version bump before trusting it. Never substitute a `*-no-zk` flavour.
  */
 const PROOF_OPTIONS: BbBackendOptions = { verifierTarget: "evm" };

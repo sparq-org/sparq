@@ -82,15 +82,19 @@
         "filter_int_d3",
         "filter_int_d4"
       ],
-      "circuit_size": 17416,
+      "circuit_size": 6099,
       "status": "covered",
       "flag": "HIGH_GATE_blake3_binding",
       "circuit_size_per_member": {
-        "filter_int_d1": 17416,
-        "filter_int_d2": 17416,
-        "filter_int_d3": 17416,
-        "filter_int_d4": 17416
+        "filter_int_d1": 6037,
+        "filter_int_d2": 6052,
+        "filter_int_d3": 6071,
+        "filter_int_d4": 6099
       },
+      "circuit_size_range": [
+        6037,
+        6099
+      ],
       "value_lane_member": "filter_value_dl_int",
       "value_lane_circuit_size": 3033,
       "reduction_target": "value-hook (research/zk-field-native-encoding.md \u00a72.6)",
@@ -103,13 +107,17 @@
         "filter_signed_int_d2",
         "filter_signed_int_d4"
       ],
-      "circuit_size": 17416,
+      "circuit_size": 6373,
       "status": "covered",
       "flag": "HIGH_GATE_blake3_binding",
       "circuit_size_per_member": {
-        "filter_signed_int_d2": 17416,
-        "filter_signed_int_d4": 17416
+        "filter_signed_int_d2": 6334,
+        "filter_signed_int_d4": 6373
       },
+      "circuit_size_range": [
+        6334,
+        6373
+      ],
       "reduction_target": "value-hook (research/zk-field-native-encoding.md \u00a72.6)",
       "projected_after": "ESTIMATE ~3200 \u2014 MUST be re-measured with bb gates (NOT a measurement)",
       "note": "Signed-int lane; same blake3-binding cost driver as filter_int."
@@ -120,11 +128,11 @@
       "zk_members": [
         "filter_decimal_i3_f2"
       ],
-      "circuit_size": 17416,
+      "circuit_size": 6397,
       "status": "covered",
       "flag": "HIGH_GATE_blake3_binding",
       "circuit_size_per_member": {
-        "filter_decimal_i3_f2": 17416
+        "filter_decimal_i3_f2": 6397
       },
       "value_lane_member": "filter_value_dl_decimal",
       "value_lane_circuit_size": 3070,
@@ -140,15 +148,19 @@
         "filter_f64_d3",
         "filter_f64_d4"
       ],
-      "circuit_size": 17416,
+      "circuit_size": 6907,
       "status": "covered",
       "flag": "HIGH_GATE_blake3_binding",
       "circuit_size_per_member": {
-        "filter_f64_d1": 17416,
-        "filter_f64_d2": 17416,
-        "filter_f64_d3": 17416,
-        "filter_f64_d4": 17416
+        "filter_f64_d1": 6844,
+        "filter_f64_d2": 6859,
+        "filter_f64_d3": 6877,
+        "filter_f64_d4": 6907
       },
+      "circuit_size_range": [
+        6844,
+        6907
+      ],
       "floor_member": "filter_f64",
       "floor_circuit_size": 3634,
       "value_lane_member": "filter_value_dl_f64",

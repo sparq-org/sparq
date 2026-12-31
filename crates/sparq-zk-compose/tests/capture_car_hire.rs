@@ -75,7 +75,7 @@ fn native_filter_proof_captures_into_manifest() {
     support::complete(live);
 }
 
-/// The proofs and the keys that the website ships fit the circuits as they are now.
+/// The proofs, the keys and the circuit that the website ships fit the circuits as they are now.
 ///
 /// The browser checks each proof with the key next to it, so it can't notice that a circuit
 /// has changed since. This test does.
@@ -92,6 +92,8 @@ fn the_proofs_on_the_website_fit_the_circuits() {
         .join("../../site/public/zk/car-hire-keys.json");
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../site/public/zk/car-hire-manifest.json");
+    let circuit = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../site/public/zk/filter_int_d2.json");
     let read = |path| std::fs::read_to_string(path).expect("read a file of the website");
     let keys: BTreeMap<String, String> =
         serde_json::from_str(&read(keys)).expect("an object from circuit to key");
@@ -109,6 +111,13 @@ fn the_proofs_on_the_website_fit_the_circuits() {
         CircuitId::RevokeUnset { depth: 10 },
         CircuitId::HolderPok,
     ];
+    let shipped: serde_json::Value = serde_json::from_str(&read(circuit)).expect("JSON");
+    let compiled = prover.compile(&CircuitId::FilterInt { d: 2 }).expect("compiles");
+    let compiled: serde_json::Value = serde_json::from_str(&read(compiled)).expect("JSON");
+    for part in ["abi", "bytecode"] {
+        assert_eq!(shipped[part], compiled[part], "the {part} of the circuit is old: {hint}");
+    }
+
     let current: BTreeMap<String, Vec<u8>> = circuits
         .iter()
         .map(|id| (id.package().unwrap(), prover.canonical_vk(id, &out).expect("a key")))

@@ -15,7 +15,7 @@ use crate::derivation::{
     RULE_RDFS9, row_present_in, rule_shape_ok,
 };
 use crate::filter_float::{filter_f64_check, filter_f64_composable_check};
-use crate::filter_int::{filter_int_check, OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
+use crate::filter_int::{filter_int_check, filter_int_check_blackbox, OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
 use crate::filter_signed::{filter_decimal_check, filter_signed_int_check, signed_int_encoding};
 use crate::n3::{
     BUILTIN_DIFFERENCE, BUILTIN_EQUAL_TO, BUILTIN_GREATER_THAN, BUILTIN_LESS_THAN, BUILTIN_MAX,
@@ -455,7 +455,7 @@ fn filter_int_rejects_the_byte_before_zero() {
 #[test]
 fn filter_int_holds_the_largest_u64() {
     let digits = "18446744073709551615".as_bytes();
-    filter_int_check::<20>(
+    filter_int_check_blackbox::<20>(
         enc_int_literal(digits),
         OP_EQ,
         18446744073709551615,
@@ -468,7 +468,13 @@ fn filter_int_holds_the_largest_u64() {
 #[test(should_fail_with = "attempt to add with overflow")]
 fn filter_int_rejects_a_number_beyond_u64() {
     let digits = "18446744073709551616".as_bytes();
-    filter_int_check::<20>(enc_int_literal(digits), OP_EQ, 0, true, digits);
+    filter_int_check_blackbox::<20>(enc_int_literal(digits), OP_EQ, 0, true, digits);
+}
+
+// The pinned result programs compute the encoding in another way.
+#[test(should_fail_with = "operand encoding mismatch")]
+fn filter_int_in_a_result_rejects_the_digits_of_another_number() {
+    filter_int_check_blackbox::<2>(enc_int_literal([50, 52]), OP_EQ, 25, true, [50, 53]);
 }
 
 #[test(should_fail_with = "non-canonical leading zero")]
@@ -768,7 +774,7 @@ fn filter_signed_int_every_verdict() {
         signed_int_verdicts(false, "0".as_bytes(), false, 0, EQUAL);
         // The smallest and the largest digit, and the longest number.
         signed_int_verdicts(false, "90".as_bytes(), false, 90, EQUAL);
-        signed_int_verdicts(true, "9999999999999999999".as_bytes(), true, 9999999999999999998, BELOW);
+        signed_int_verdicts(true, "99999999999999999".as_bytes(), true, 99999999999999998, BELOW);
     }
 }
 
@@ -955,10 +961,10 @@ fn filter_decimal_every_verdict() {
         // The longest number.
         decimal_verdicts(
             false,
-            "9999999999".as_bytes(),
-            "999999999".as_bytes(),
+            "99999999".as_bytes(),
+            "99999999".as_bytes(),
             false,
-            9999999999999999998,
+            9999999999999998,
             ABOVE,
         );
     }
