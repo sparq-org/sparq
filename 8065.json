@@ -5,11 +5,15 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNHYNnUxLEctS3Hgm5rL7by",
  "joined": "2026-12-30T19:08:35.854801+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
- "reruns": 0,
+ "hold_from": "2026-12-31T16:38:46.210786+00:00",
+ "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7955, which is before it: both change crates/sparq-lws-blob-object/",
+ "note": "main changed one of its crates, so ci-fast was started again.",
  "side_check_ok": "",
- "state": "waiting"
+ "state": "waiting",
+ "requested": [
+  52837722238,
+  1
+ ]
 }
