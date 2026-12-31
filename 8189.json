@@ -1,0 +1,14 @@
+{
+ "pr": 8189,
+ "sha": "64f08ace90fa580259efa4f4e7c1b720fafcffd6",
+ "title": "fix(shacl): report or evaluate every node expression in targets and values",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGDWXy84nzXfA8ZxeTGZSmG8",
+ "joined": "2026-12-31T01:38:52.081426+00:00",
+ "hold_from": "2026-12-31T01:38:52.081426+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
