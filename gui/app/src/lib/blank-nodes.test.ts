@@ -89,3 +89,13 @@ test("a long chain is cut, unless its far end is also a nearer value", () => {
   const near = [...chain.slice(0, 11), row("n0", "other", b("n10"))];
   assert.equal(unfoldTerms([b("n0")], groupBlankStatements(near), ALL).truncated, false);
 });
+
+test("a change of tag case does not repeat a statement, but direction matters", () => {
+  const tagged = { type: "literal" as const, value: "x", "xml:lang": "en" };
+  const blanks = groupBlankStatements([
+    row("b", "p", tagged),
+    row("b", "p", { ...tagged, "xml:lang": "EN" }),
+    row("b", "p", { ...tagged, "its:dir": "ltr" }),
+  ]);
+  assert.equal(blanks.get("b")?.length, 2);
+});

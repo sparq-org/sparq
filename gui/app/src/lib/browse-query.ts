@@ -20,6 +20,7 @@ import {
   type Scope,
   type TriplePattern,
 } from "./explore-query.js";
+import { keyOfSparqlTerm } from "./inferred-facts.js";
 
 /** One condition on a resource. Filters combine with AND. */
 export type BrowseFilter =
@@ -48,7 +49,7 @@ export function filterKey(filter: BrowseFilter): string {
     case "predicate":
       return JSON.stringify([filter.kind, filter.iri]);
     case "value":
-      return JSON.stringify(["value", filter.predicate, constantToken(filter.value)]);
+      return JSON.stringify(["value", filter.predicate, keyOfSparqlTerm(filter.value)]);
     case "blank-value":
       return JSON.stringify(["blank-value", filter.predicate]);
     case "links-to":
@@ -335,7 +336,7 @@ export function entityGraphQuery(scope: Scope, iri: string, limit: number): stri
 
 /** The entity's own statements, for the Query tool. */
 export function entityTableQuery(scope: Scope, iri: string): string {
-  return `SELECT ?p ?o WHERE {
+  return `SELECT DISTINCT ?p ?o WHERE {
   ${entityPattern(scope, iri, "out")}
 } ORDER BY ?p ?o`;
 }
