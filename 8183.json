@@ -1,15 +1,14 @@
 {
  "pr": 8183,
- "sha": "9aaadaf17b6e0e349a18daf0516abc157a76b922",
+ "sha": "67f04dc342ad5977f704d0821671f3a589d260ac",
  "title": "test(core): notice more faults in the storage code (#8183)",
  "message": "New tests for the code that saves, locks and recovers a store, and for the\ndictionary built on disk. They come from planted faults that no test noticed.\n\nAddresses #2625\n\nClaude-Session: https://claude.ai/code/session_016VTbNjpTEp5vdu5uJQgNWK\n",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGCthMumYdoaqjAXxKFCvoeV",
  "joined": "2026-12-31T01:21:08.656753+00:00",
- "hold_from": "2026-12-31T01:21:08.656753+00:00",
+ "hold_from": "2026-12-31T02:09:13.645462+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
