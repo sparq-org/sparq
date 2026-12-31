@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **sparq-text:** `text:` predicates work inside `EXISTS` and `NOT EXISTS`. Before, they matched
+  nothing there, so `EXISTS` was always false and `NOT EXISTS` always true. Inside a property path
+  they are now an error. `TextIndex::apply_delta` also indexes a literal that stands inside a
+  triple term, as a fresh build does. With the `highlight` feature, `snippet` keeps a leading
+  word that starts exactly where the context starts, such as the first word of the text.
+  `Analyzer::CjkNgram` makes no character pair over a space or a punctuation mark, so a query
+  for `東京 大阪` finds a text with both names.
+
 ## [0.2.1] - 2026-12-31
 
 0.2.0 was tagged, but its release build stopped, because the native Solid server did not

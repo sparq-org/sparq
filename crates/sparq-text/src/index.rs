@@ -62,8 +62,8 @@
 //! ## Incremental maintenance
 //!
 //! [`apply_delta`](TextIndex::apply_delta) mirrors a [`Graph::apply_delta`]
-//! batch: inserted triples whose object is a not-yet-indexed string literal
-//! are tokenized and added (O(batch), independent of index size). Deletions
+//! batch: not-yet-indexed string literals that are an object, or stand inside a
+//! triple term, are tokenized and added (O(batch), independent of index size). Deletions
 //! are deliberately a **no-op**: the dictionary retains terms after triple
 //! deletion (only `Graph::compact` rebuilds it), so a rebuilt index would
 //! contain the same documents — the incremental index stays EXACTLY equal to
@@ -165,6 +165,13 @@ fn bm25_idf(document_count: usize, document_frequency: usize) -> f32 {
     let n = document_count as f32;
     let df = document_frequency as f32;
     ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
+}
+
+/// The BM25 score of one term in a document of `length` tokens, `average` being the mean
+/// length. Exact and fuzzy search share it, so that both rank alike.
+fn bm25_score(idf: f32, tf: u32, length: u32, average: f32) -> f32 {
+    let (tf, length) = (tf as f32, length as f32);
+    idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * length / average))
 }
 
 /// A BM25 inverted index over the string literals of a sparq [`Graph`]'s
@@ -470,15 +477,13 @@ impl TextIndex {
             }
             let rows = self.postings.entry(token.into_boxed_str()).or_default();
             match rows.last() {
-                // Build and delta both feed increasing ids: append is the fast path.
-                None => rows.push((id, n)),
-                Some(&(last, _)) if last < id => rows.push((id, n)),
-                _ => {
-                    let i = rows.partition_point(|r| r.0 < id);
-                    if rows.get(i).is_none_or(|r| r.0 != id) {
+                Some(&(last, _)) if last >= id => {
+                    if let Err(i) = rows.binary_search_by_key(&id, |row| row.0) {
                         rows.insert(i, (id, n));
                     }
                 }
+                // Build and delta both feed increasing ids: append is the fast path.
+                _ => rows.push((id, n)),
             }
         }
     }
@@ -510,8 +515,8 @@ impl TextIndex {
 
     /// Mirrors a [`Graph::apply_delta`] batch into the index: call with the
     /// SAME graph (after its `apply_delta`) and the same insert/delete
-    /// batches. Inserted triples whose object is a not-yet-indexed string
-    /// literal are indexed; everything else is ignored, so it is safe (just a
+    /// batches. Not-yet-indexed string literals that are an object, or stand inside
+    /// a triple term, are indexed; everything else is ignored, so it is safe (just a
     /// no-op) to forward every update batch. Deletions are intentionally not
     /// mirrored — the dictionary retains deleted terms, so this keeps the
     /// index EXACTLY equal to a fresh [`build`](Self::build) (see the module
@@ -519,12 +524,19 @@ impl TextIndex {
     pub fn apply_delta(&mut self, graph: &Graph, inserts: &[[Term; 3]], deletes: &[[Term; 3]]) {
         let _ = deletes; // Documented no-op: rebuild-equality + join semantics.
         for [_, _, o] in inserts {
-            let Term::Literal(lit) = o else { continue };
+            // The dictionary also holds the literal inside a triple term, at any depth.
+            let mut term = o;
+            while let Term::Triple(triple) = term {
+                term = &triple.object;
+            }
+            let Term::Literal(lit) = term else { continue };
             if lit.language().is_none() && lit.datatype().as_str() != XSD_STRING {
                 continue;
             }
             // The literal was interned by the graph's own apply_delta.
-            let Some(id) = graph.id_of(o) else { continue };
+            let Some(id) = graph.id_of(term) else {
+                continue;
+            };
             if !self.docs.contains_key(&id) {
                 self.add_doc(id, lit.value());
             }
@@ -707,7 +719,9 @@ impl TextIndex {
         let query = &tokens[0].token;
         let n = self.docs.len() as f32;
         let avgdl = (self.total_tokens as f32 / n).max(f32::MIN_POSITIVE);
-        let mut best: FxHashMap<Id, FuzzyHit> = FxHashMap::default();
+        // Many close terms may occur in each literal. Borrow the best term per document
+        // while scanning postings, then allocate and sort only the winning hits.
+        let mut best: FxHashMap<Id, (u8, f32, &str)> = FxHashMap::default();
         for (term, distance) in self.fuzzy.candidates(query, max_distance) {
             let rows = self
                 .postings
@@ -715,27 +729,31 @@ impl TextIndex {
                 .expect("fuzzy signatures are derived from posting keys");
             let idf = bm25_idf(self.docs.len(), rows.len());
             for &(id, tf) in rows {
-                let dl = self.docs[&id] as f32;
-                let tf = tf as f32;
-                let score = idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * dl / avgdl));
-                let candidate = FuzzyHit {
-                    id,
-                    distance,
-                    score,
-                    term: term.into(),
-                };
-                let replace = best.get(&id).is_none_or(|known| {
-                    candidate.distance < known.distance
-                        || (candidate.distance == known.distance
-                            && (candidate.score > known.score
-                                || (candidate.score == known.score && candidate.term < known.term)))
-                });
-                if replace {
-                    best.insert(id, candidate);
-                }
+                let score = bm25_score(idf, tf, self.docs[&id], avgdl);
+                let candidate = (distance, score, term);
+                best.entry(id)
+                    .and_modify(|known| {
+                        if distance
+                            .cmp(&known.0)
+                            .then_with(|| known.1.total_cmp(&score))
+                            .then_with(|| term.cmp(known.2))
+                            .is_lt()
+                        {
+                            *known = candidate;
+                        }
+                    })
+                    .or_insert(candidate);
             }
         }
-        let mut hits: Vec<FuzzyHit> = best.into_values().collect();
+        let mut hits: Vec<FuzzyHit> = best
+            .into_iter()
+            .map(|(id, (distance, score, term))| FuzzyHit {
+                id,
+                distance,
+                score,
+                term: term.into(),
+            })
+            .collect();
         hits.sort_unstable_by(|a, b| {
             a.distance
                 .cmp(&b.distance)
@@ -945,9 +963,6 @@ impl TextIndex {
                 seen.push(t);
             }
         });
-        if seen.is_empty() || self.docs.is_empty() {
-            return Vec::new();
-        }
 
         let mut lists: Vec<Vec<(Id, u32)>> = Vec::with_capacity(seen.len());
         for t in &seen {
@@ -961,7 +976,7 @@ impl TextIndex {
             lists.push(rows);
         }
         if lists.is_empty() {
-            return Vec::new();
+            return Vec::new(); // No query token, no document, or no match.
         }
 
         let n = self.docs.len() as f32;
@@ -971,11 +986,8 @@ impl TextIndex {
         for rows in &lists {
             let idf = bm25_idf(self.docs.len(), rows.len());
             for &(id, tf) in rows {
-                let dl = self.docs[&id] as f32;
-                let tf = tf as f32;
-                let s = idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * dl / avgdl));
                 let e = acc.entry(id).or_insert((0.0, 0));
-                e.0 += s;
+                e.0 += bm25_score(idf, tf, self.docs[&id], avgdl);
                 e.1 += 1;
             }
         }
@@ -987,5 +999,48 @@ impl TextIndex {
             .collect();
         hits.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
         hits
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heap_bytes_counts_every_part() {
+        // A token's text, its pointer and length, and the list that belongs to it.
+        const TOKEN: usize = 3 + std::mem::size_of::<Box<str>>() + 24;
+        for (mut index, positions) in [
+            (TextIndex::default(), 0),
+            // Per token and document, and per offset.
+            (TextIndex::with_positions(), 2 * TOKEN + 3 * 16 + 5 * 4),
+        ] {
+            assert_eq!(index.heap_bytes(), 0);
+            index.add_doc(1, "fox fox fox dog");
+            index.add_doc(2, "dog");
+            index.postings.values_mut().for_each(Vec::shrink_to_fit);
+            for documents in index.positions.iter_mut().flat_map(BTreeMap::values_mut) {
+                documents.values_mut().for_each(Vec::shrink_to_fit);
+            }
+            let postings = 2 * TOKEN + 3 * 8;
+            let documents = 2 * 16;
+            #[cfg(feature = "fuzzy")]
+            let fuzzy = index.fuzzy.heap_bytes();
+            #[cfg(not(feature = "fuzzy"))]
+            let fuzzy = 0;
+            assert_eq!(index.heap_bytes(), postings + positions + documents + fuzzy);
+        }
+    }
+
+    #[test]
+    fn postings_stay_sorted_when_documents_arrive_out_of_order() {
+        let mut index = TextIndex::default();
+        for id in [5, 2, 9, 3, 1] {
+            index.add_doc(id, "fox");
+        }
+        assert_eq!(
+            index.postings["fox"],
+            [(1, 1), (2, 1), (3, 1), (5, 1), (9, 1)]
+        );
     }
 }
