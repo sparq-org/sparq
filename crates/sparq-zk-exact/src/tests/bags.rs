@@ -8,6 +8,7 @@ mod few_rows;
 mod inputs;
 mod malformed;
 mod projections;
+mod random;
 mod tail;
 mod windows;
 use super::*;
@@ -125,7 +126,7 @@ fn compare_using(
 ) {
     let query = labelled(&r.query);
     if let Some(g) = &p.statement.release.graph {
-        let plain = sparq_engine::construct(graph, &query).unwrap();
+        let plain = sparq_engine::construct_with_budget(graph, &query, budget).unwrap();
         let expected = sparq_canon::canonicalize_nquads(
             &plain.iter().map(|t| format!("{t} .\n")).collect::<String>(),
         )

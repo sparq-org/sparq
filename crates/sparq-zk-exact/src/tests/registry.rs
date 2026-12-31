@@ -87,7 +87,7 @@ pub(crate) fn pq_request(issuers: Vec<Issuer>, query: &str) -> Request {
     r
 }
 
-fn satisfied_pq(r: Relation) -> bool {
+pub(crate) fn satisfied_pq(r: Relation) -> bool {
     let (_, t) = pq_template(&r.statement.shape).unwrap();
     let z = r.assign_with(t.variables, false).unwrap();
     t.check(&z).is_ok()
