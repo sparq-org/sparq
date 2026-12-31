@@ -16,6 +16,7 @@
 //! Named graphs keep their own dictionaries (`Graph::named`), so an index is
 //! per-graph: build one over `graph` for the default graph, or over a named
 //! graph's `Graph` for that graph (ids are dictionary-local).
+//! [`DatasetIndex`](crate::DatasetIndex) keeps one for each graph of a dataset.
 //!
 //! ## Index design
 //!
@@ -131,6 +132,7 @@ use sparq_core::dict::{Id, TermParts};
 use sparq_core::Graph;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::ops::{Bound, Range};
 
 /// BM25 term-frequency saturation.
@@ -223,7 +225,7 @@ pub struct TextIndex {
 
 /// The lexical value of a string literal (plain `xsd:string` or
 /// language-tagged), `None` for every other term kind.
-fn text_value<'a>(parts: &TermParts<'a>) -> Option<&'a str> {
+pub(crate) fn text_value<'a>(parts: &TermParts<'a>) -> Option<&'a str> {
     match parts {
         TermParts::Lit {
             value,
@@ -642,12 +644,53 @@ impl TextIndex {
                 .map_or(&[][..], Postings::rows)
                 .into();
         }
-        let from = (Bound::Included(token), Bound::Unbounded);
-        let lists: Vec<&[Row]> = (self.postings.range::<str, _>(from))
-            .take_while(|(key, _)| key.starts_with(token))
-            .map(|(_, list)| list.rows())
-            .collect();
+        let lists: Vec<&[Row]> = self.expansions(token).map(Postings::rows).collect();
         union(&lists, self.lengths.len()).into()
+    }
+
+    /// How many rows [`resolve`](Self::resolve) copies for this token.
+    fn rows_to_unite(&self, t: &QueryToken) -> usize {
+        let expansions = t.prefix.then(|| self.expansions(&t.token));
+        expansions.map_or(0, |lists| lists.map(|list| list.rows().len()).sum())
+    }
+
+    /// The posting lists of the tokens that start with `prefix`.
+    fn expansions<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a Postings> {
+        let from = (Bound::Included(prefix), Bound::Unbounded);
+        (self.postings.range::<str, _>(from))
+            .take_while(move |(key, _)| key.starts_with(prefix))
+            .map(|(_, list)| list)
+    }
+
+    /// Ranks the documents in the lists of a query's tokens, best first.
+    fn rank(&self, lists: &[&[Row]], idfs: &[f32], average: f32, all: bool) -> Vec<Hit> {
+        let score = |idf, tf, id: Id| bm25_score(idf, tf, self.lengths[id as usize], average);
+        // Either way a score adds up the terms in the order of the query.
+        let mut hits = Vec::new();
+        if all {
+            for_each_common(lists, |id, rows| {
+                let mut sum = 0.0;
+                for ((&idf, list), &row) in idfs.iter().zip(lists).zip(rows) {
+                    sum += score(idf, list[row].1, id);
+                }
+                hits.push(Hit { id, score: sum });
+            });
+        } else {
+            let mut terms: Vec<(f32, Cursor)> = (idfs.iter().copied())
+                .zip(lists.iter().map(|rows| Cursor::new(rows)))
+                .collect();
+            while let Some((id, _)) = terms.iter().filter_map(|(_, cursor)| cursor.row()).min() {
+                let mut sum = 0.0;
+                for (idf, cursor) in &mut terms {
+                    if let Some((_, tf)) = cursor.row().filter(|row| row.0 == id) {
+                        sum += score(*idf, tf, id);
+                        cursor.advance();
+                    }
+                }
+                hits.push(Hit { id, score: sum });
+            }
+        }
+        best_first(hits)
     }
 
     /// Literals containing EVERY query token (`*`-suffixed tokens match as
@@ -678,54 +721,8 @@ impl TextIndex {
         query: &str,
         max_distance: u8,
     ) -> Result<Vec<crate::fuzzy::FuzzyHit>, crate::fuzzy::FuzzyError> {
-        use crate::fuzzy::{FuzzyError, FuzzyHit, MAX_DISTANCE};
-
-        if max_distance > MAX_DISTANCE {
-            return Err(FuzzyError::DistanceTooLarge {
-                requested: max_distance,
-            });
-        }
-        let tokens = tokenize_query_with(query, self.analyzer);
-        if tokens.len() != 1 {
-            return Err(FuzzyError::ExpectedSingleToken {
-                found: tokens.len(),
-            });
-        }
-        if tokens[0].prefix {
-            return Err(FuzzyError::PrefixNotSupported);
-        }
-        if self.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let query = &tokens[0].token;
-        let avgdl = self.average_length();
-        let mut hits: Vec<FuzzyHit> = Vec::new();
-        for (term, distance) in self.fuzzy.candidates(query, max_distance) {
-            let rows = self
-                .postings
-                .get(term)
-                .expect("fuzzy signatures are derived from posting keys")
-                .rows();
-            let idf = bm25_idf(self.documents, rows.len());
-            hits.extend(rows.iter().map(|&(id, tf)| FuzzyHit {
-                id,
-                distance,
-                score: bm25_score(idf, tf, self.lengths[id as usize], avgdl),
-                term: term.into(),
-            }));
-        }
-        hits.sort_unstable_by(|a, b| {
-            a.distance
-                .cmp(&b.distance)
-                .then_with(|| b.score.total_cmp(&a.score))
-                .then_with(|| a.term.cmp(&b.term))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        // Several terms of one literal can match: keep the first, which is the best.
-        let mut seen = FxHashSet::default();
-        hits.retain(|hit| seen.insert(hit.id));
-        Ok(hits)
+        let hits = fuzzy_in(&[self], query, max_distance)?.pop();
+        Ok(hits.unwrap_or_default())
     }
 
     /// Phrase query: literals where the query's tokens appear ADJACENT
@@ -826,58 +823,136 @@ impl TextIndex {
         }))
     }
 
-    /// The mean document length that BM25 compares with.
-    fn average_length(&self) -> f32 {
-        (self.total_tokens as f32 / self.documents as f32).max(f32::MIN_POSITIVE)
-    }
-
     fn run(&self, query: &str, all: bool) -> Vec<Hit> {
-        let mut qtokens = tokenize_query_with(query, self.analyzer);
-        // A duplicated token must not double-score ("fox fox" == "fox").
-        qtokens.dedup();
-        let mut seen: Vec<&QueryToken> = Vec::new();
-        qtokens.iter().for_each(|t| {
-            if !seen.contains(&t) {
-                seen.push(t);
-            }
-        });
-
-        let lists: Vec<Cow<[Row]>> = seen.iter().map(|token| self.resolve(token)).collect();
-        let lists: Vec<&[Row]> = lists.iter().map(|rows| &**rows).collect();
-        let idfs = lists
-            .iter()
-            .map(|rows| bm25_idf(self.documents, rows.len()));
-        let average = self.average_length();
-        let score = |idf, tf, id: Id| bm25_score(idf, tf, self.lengths[id as usize], average);
-
-        // Either way a score adds up the terms in the order of the query.
-        let mut hits = Vec::new();
-        if all {
-            let idfs: Vec<f32> = idfs.collect();
-            for_each_common(&lists, |id, rows| {
-                let mut sum = 0.0;
-                for ((&idf, list), &row) in idfs.iter().zip(&lists).zip(rows) {
-                    sum += score(idf, list[row].1, id);
-                }
-                hits.push(Hit { id, score: sum });
-            });
-        } else {
-            let mut terms: Vec<(f32, Cursor)> = idfs
-                .zip(lists.iter().map(|rows| Cursor::new(rows)))
-                .collect();
-            while let Some((id, _)) = terms.iter().filter_map(|(_, cursor)| cursor.row()).min() {
-                let mut sum = 0.0;
-                for (idf, cursor) in &mut terms {
-                    if let Some((_, tf)) = cursor.row().filter(|row| row.0 == id) {
-                        sum += score(*idf, tf, id);
-                        cursor.advance();
-                    }
-                }
-                hits.push(Hit { id, score: sum });
-            }
+        let found = search_in(&[self], query, all, |_| Ok::<_, Infallible>(()));
+        match found {
+            Ok(mut hits) => hits.pop().unwrap_or_default(),
+            Err(never) => match never {},
         }
-        best_first(hits)
     }
+}
+
+/// What BM25 compares a document with: the documents of all the indexes that one ranking covers.
+struct Corpus {
+    documents: usize,
+    average: f32,
+}
+
+impl Corpus {
+    fn of(indexes: &[&TextIndex]) -> Self {
+        let documents: usize = indexes.iter().map(|index| index.documents).sum();
+        let tokens: u64 = indexes.iter().map(|index| index.total_tokens).sum();
+        let average = (tokens as f32 / documents as f32).max(f32::MIN_POSITIVE);
+        Self { documents, average }
+    }
+}
+
+/// The hits of a search in each of the indexes, which have the same analyzer. They are ranked as
+/// one: how rare a word is, and how long a document usually is, is counted over all of them, so
+/// that the scores can be compared. A literal in several of them counts in each.
+///
+/// `spend` is told how many rows each step will hold, and can stop the search.
+pub(crate) fn search_in<E>(
+    indexes: &[&TextIndex],
+    query: &str,
+    all: bool,
+    mut spend: impl FnMut(usize) -> Result<(), E>,
+) -> Result<Vec<Vec<Hit>>, E> {
+    let Some(first) = indexes.first() else {
+        return Ok(Vec::new());
+    };
+    // A duplicated token must not double-score ("fox fox" == "fox").
+    let mut words: Vec<QueryToken> = Vec::new();
+    for word in tokenize_query_with(query, first.analyzer) {
+        if !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    let mut lists: Vec<Vec<Cow<[Row]>>> = Vec::with_capacity(indexes.len());
+    for index in indexes {
+        let mut found = Vec::with_capacity(words.len());
+        for word in &words {
+            spend(index.rows_to_unite(word))?;
+            found.push(index.resolve(word));
+        }
+        lists.push(found);
+    }
+    let corpus = Corpus::of(indexes);
+    let idfs: Vec<f32> = (0..words.len())
+        .map(|word| lists.iter().map(|found| found[word].len()).sum())
+        .map(|documents| bm25_idf(corpus.documents, documents))
+        .collect();
+    let ranked = indexes.iter().zip(lists).map(|(index, lists)| {
+        let lists: Vec<&[Row]> = lists.iter().map(|rows| &**rows).collect();
+        index.rank(&lists, &idfs, corpus.average, all)
+    });
+    Ok(ranked.collect())
+}
+
+/// Like [`search_in`], for words similar to the only one of the query.
+#[cfg(feature = "fuzzy")]
+pub(crate) fn fuzzy_in(
+    indexes: &[&TextIndex],
+    query: &str,
+    max_distance: u8,
+) -> Result<Vec<Vec<crate::fuzzy::FuzzyHit>>, crate::fuzzy::FuzzyError> {
+    use crate::fuzzy::{FuzzyError, FuzzyHit, MAX_DISTANCE};
+
+    if max_distance > MAX_DISTANCE {
+        return Err(FuzzyError::DistanceTooLarge {
+            requested: max_distance,
+        });
+    }
+    let Some(first) = indexes.first() else {
+        return Ok(Vec::new());
+    };
+    let tokens = tokenize_query_with(query, first.analyzer);
+    if tokens.len() != 1 {
+        return Err(FuzzyError::ExpectedSingleToken {
+            found: tokens.len(),
+        });
+    }
+    if tokens[0].prefix {
+        return Err(FuzzyError::PrefixNotSupported);
+    }
+    let similar = |index: &&TextIndex| -> Vec<(Box<str>, u8)> {
+        let candidates = index.fuzzy.candidates(&tokens[0].token, max_distance);
+        let own = |(term, distance): (&str, u8)| (Box::from(term), distance);
+        candidates.into_iter().map(own).collect()
+    };
+    let terms: Vec<Vec<(Box<str>, u8)>> = indexes.iter().map(similar).collect();
+    let mut documents: FxHashMap<&str, usize> = FxHashMap::default();
+    for (index, terms) in indexes.iter().zip(&terms) {
+        for (term, _) in terms {
+            *documents.entry(term).or_default() += index.postings[term].rows().len();
+        }
+    }
+    let corpus = Corpus::of(indexes);
+    let ranked = indexes.iter().zip(&terms).map(|(index, terms)| {
+        let mut hits: Vec<FuzzyHit> = Vec::new();
+        for (term, distance) in terms {
+            let idf = bm25_idf(corpus.documents, documents[&**term]);
+            let rows = index.postings[term].rows();
+            hits.extend(rows.iter().map(|&(id, tf)| FuzzyHit {
+                id,
+                distance: *distance,
+                score: bm25_score(idf, tf, index.lengths[id as usize], corpus.average),
+                term: term.clone(),
+            }));
+        }
+        hits.sort_unstable_by(|a, b| {
+            a.distance
+                .cmp(&b.distance)
+                .then_with(|| b.score.total_cmp(&a.score))
+                .then_with(|| a.term.cmp(&b.term))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        // Several terms of one literal can match: keep the first, which is the best.
+        let mut seen = FxHashSet::default();
+        hits.retain(|hit| seen.insert(hit.id));
+        hits
+    });
+    Ok(ranked.collect())
 }
 
 /// The hits with the highest score first, equal ones by ascending id.

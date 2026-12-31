@@ -105,6 +105,32 @@ def test_query_text_without_magic_passes_through():
     assert [str(r["s"]) for r in res] == ["http://ex/e"]
 
 
+def test_query_text_searches_in_named_graphs():
+    graph = sparq.Graph.load(
+        """
+        @prefix ex: <http://ex/> .
+        ex:a ex:comment "a fox at home" .
+        ex:g1 { ex:b ex:comment "a quick brown fox" . ex:c ex:comment "a dog" }
+        ex:g2 { ex:d ex:comment "a brown quick fox" }
+        """,
+        format="trig",
+    )
+
+    def found(query):
+        return sorted(str(row["s"])[len("http://ex/") :] for row in graph.query_text(PREFIXES + query))
+
+    pattern = '{ ?s ex:comment ?t . ?t text:matches "fox" }'
+    assert found(f"SELECT ?s {pattern}") == ["a"]
+    assert found(f"SELECT ?s {{ GRAPH ex:g1 {pattern} }}") == ["b"]
+    assert found(f"SELECT ?s {{ GRAPH ?g {pattern} }}") == ["b", "d"]
+    assert found(f"SELECT ?s FROM ex:g2 {pattern}") == ["d"]
+    phrase = '{ ?s ex:comment ?t . ?t text:phrase "quick brown" }'
+    assert found(f"SELECT ?s {{ GRAPH ?g {phrase} }}") == ["b"]
+    graph.update(PREFIXES + 'INSERT DATA { GRAPH ex:g3 { ex:e ex:comment "the last fox" } }')
+    assert found(f"SELECT ?s {{ GRAPH ?g {pattern} }}") == ["b", "d", "e"]
+    assert len(graph.text_search("fox")) == 1  # only the default graph
+
+
 def test_query_text_errors():
     graph = tg()
     with pytest.raises(ValueError, match="unknown magic predicate"):

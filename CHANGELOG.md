@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **sparq-text, sparq-py:** `text:` patterns search in named graphs. `DatasetIndex` has a
+  text index for each graph of a dataset, and with it a pattern inside `GRAPH <g>`,
+  inside `GRAPH ?g` or in a query with `FROM` finds the literals of those graphs, with
+  scores that can be compared across them. `Graph.query_text` in Python uses it, which
+  also adds `text:phrase` and `text:near` there. The search now stops at the limits of a
+  `QueryBudget`.
+
+### Changed
+
+- **sparq-text:** with a `TextIndex`, which covers one graph, a `text:` pattern in `GRAPH`
+  or in a query with `FROM` is an error. Before, it searched the default graph's literals.
+  Patterns no longer give literals whose last triple was deleted, and those inside a
+  `SERVICE` go to the other endpoint as they are.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
