@@ -7,9 +7,8 @@ surface (`PodStore::decide` / `decide_batch`) matches every row (bead `sq-t999y`
 
 **Internal tooling — not published** (`publish = false`): nothing in the shipping
 graph depends on it; sparq-core/sparq-engine are untouched. **EXPERIMENTAL** — rows
-and fixtures may grow; the row schema is stable-intent. This is the executable
-oracle the PSS-parity suite and the future `solid-server` landing (epic `sq-gg0qq`)
-assert against.
+and fixtures may grow; the row schema is stable-intent. The runner checks store
+decisions without sending HTTP requests.
 
 ## 🚀 Quickstart
 
@@ -44,7 +43,7 @@ assert!(report.passed(), "{report}");
   subjects) and an ACP `.acr` fixture (cumulative inheritance, `allOf`
   agent+client pairs, deny-overrides, `noneOf` conditional grants), both derived
   from the `sparq_solid::fixture` seed's policy-shape subtrees.
-- **All four session dimensions** — beyond agent/client, the ACP rows cover
+- **Session and provenance** — beyond agent/client, the ACP rows cover
   `acp:issuer` (a grant riding a minted `(agent, client, issuer)` triple
   principal, fail-closed when no issuer is asserted) and the
   `acp:CreatorAgent` / `acp:OwnerAgent` provenance matchers, resolved through the
@@ -61,8 +60,7 @@ assert!(report.passed(), "{report}");
   child-name variants that must never let a non-`Control` requester author or
   shadow a control document, each asserted fail-closed at the decision layer
   (`decide(…, governed_resource, Control).allow == false`) with an owner-allowed
-  non-vacuity anchor. The adversarial acceptance bar for the future POST
-  chokepoint guard (`sq-gg0qq.5`); includes a genuine-escalation cover witness.
+  non-vacuity anchor. The corpus also checks child-name canonicalisation.
 
 One opt-in cargo feature, **`odrl-bridge`** (OFF by default) — the
 `window_corpus` module, whose rows turn on `Session::now` against a persisted

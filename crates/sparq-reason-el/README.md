@@ -5,9 +5,8 @@
 </p>
 
 **Opt-in OWL 2 EL classifier** for the [sparq](../../README.md) RDF engine — a
-consequence-based reasoner that computes the **complete `rdfs:subClassOf` subsumption
-lattice** of an EL ontology, the one thing OWL 2 RL (`sparq-reason`) is **sound but silently
-incomplete** for.
+consequence-based reasoner that computes `rdfs:subClassOf` relationships between
+named classes in the supported fragment. Check `Report::skipped_axioms` for gaps.
 
 RL's rule set is complete only for *assertional* conclusions, so `--reason owl` over a biomedical
 EL ontology (GO, ChEBI, SNOMED-style) silently omits derivable subsumptions — e.g. `B ⊑ D` from
@@ -24,7 +23,7 @@ use sparq_reason_el::classify_graph;
 
 const TTL: &str = "<http://ex/a> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://ex/b> .";
 
-// Materialize the COMPLETE subsumption lattice as rdfs:subClassOf triples, in place.
+// Materialize inferred relationships between named classes as rdfs:subClassOf triples.
 let (mut dict, mut triples) = Graph::parse_to_triples(TTL, "turtle")?;
 let report = classify_graph(&mut dict, &mut triples); // emits derived subsumptions
 let g = Graph::from_parts(dict, triples);             // then query as usual
@@ -102,7 +101,7 @@ default**), incremental-addition classification (E5, `incremental`). Constructs 
 (union / complement / `allValuesFrom` / cardinality / multi-individual `oneOf`) are always skipped.
 Enable with `features = ["rbox", "hasse", "cdomain", "abox", "par", "incremental"]`. The
 `snomed_go_scale_bench` example (`--features rbox,hasse`) is a *relative* (dimensionless, no hard-coded
-ms) end-to-end scaling check confirming normalise + RBox + Hasse compose with no hidden quadratic.
+ms) scaling check on closure and Hasse edge counts.
 
 ## 📚 Learn more
 

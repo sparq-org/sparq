@@ -83,8 +83,8 @@ CLI cannot: transitive blocker chains (`pkg:dependsOn+`), the §4.1 ready-fronti
 |---|---|---|---|
 | a | conflict-safe mutation ≥ Dolt 3-way merge | ❌ | read-model has no write-path / row merge; `bd`+Dolt give 3-way merge of issue rows (biggest reason to bridge) |
 | b | frontier includes live git/gh/nproc state | ❌ | SPARQL is the dependency half only; `push-frontier.sh`'s in-flight / conflict-partition / CPU-cap are live state in no store |
-| c | ready-query latency ≈ `bd ready` (offline) | ❌ | `bd ready` is offline, sub-second, no spin-up; sparq pays graph-load per process; nlq/frontier unexposed over CLI/HTTP |
-| d | SessionStart / CLI ergonomics ≈ `bd` | ❌ | `bd` is a mature CLI + hooks + autoclose CI; sparq exposes raw SPARQL + VoID only |
+| c | ready-query latency ≈ `bd ready` (offline) | ❌ | `pkg-query --query ready-frontier` loads the graph per process and returns a count |
+| d | SessionStart / CLI ergonomics ≈ `bd` | ❌ | `bd` has hooks and autoclose CI. `pkg-query` runs canned and raw queries |
 
 **Verdict: BRIDGE.** Keep `bd` as source-of-record and mirror it into the KG — replacing the
 write/merge/latency/CLI estate buys nothing (`part2_four_criterion_replacement_gate`).
@@ -98,8 +98,8 @@ write/merge/latency/CLI estate buys nothing (`part2_four_criterion_replacement_g
   non-filler content **mandatory** on every `pkg:Finding`, and enforces a valid status / bounded
   priority / no-stale-edge on every `pkg:Task`.
 - **Literature ingestion + tiered dump** (`literature`/`literature-live`, `sq-2489d.5`/`sq-tzars.*`) —
-  `[connector]→[extract]→[ground]→[SHACL gate]→[sidecar]` on committed fixtures, ZERO network in CI;
-  live adds CORE v3 connector + fail-closed licence routing; `run_tiered` splits per-tier ARTIFACTS.
+  `literature` emits grounded findings and a sidecar. `run_tiered` splits output by licence.
+  The caller checks SHACL with `validate`. `literature-live` adds the live CORE v3 connector.
 - **Boundary-reject accounting** (`sq-tx8v9`) — what a live extractor's boundary drops is **counted,
   never silently dropped**: `RunMetrics::set_boundary_rejects` records the claimed DOI and a stable
   reason category, with no abstract-derived text.
@@ -113,7 +113,7 @@ write/merge/latency/CLI estate buys nothing (`part2_four_criterion_replacement_g
 - Design records: `research/dogfooding-sparq-knowledge-graph.md` (PR #1063), `research/provenance-driven-genai-kb.md` (§4/§5 literature, `sq-2489d.5`), `research/research-kb-program.md` (`sq-tzars`).
 - `ontology/pkg/PROVENANCE.md` — per-term reuse + `skos:closeMatch` alignment; precedent: `crates/sparq-trust/`.
 - Epic `sq-2m6zm`: ontology/shapes `.1`; ingestion `.2`; **query-the-PKG** helper + skill `.3`; bd-bridge `.5`; write-path `sq-mztg8.2`.
-- `pkg-query --extra-graph <path>` loads extra Turtle alongside the PKG; its triples join `--close owl-rl` — the FO-KM benchmark seam (`sq-mztg8` Metric 1; `bench/fo-km/`).
+- `pkg-query --extra-graph <path>` loads extra Turtle alongside the PKG. Build with `--features close` to include those triples in `--close owl-rl`.
 
 ## License
 

@@ -3,7 +3,7 @@
 
 **Training-free structural entity similarity** for the sparq RDF engine — an **opt-in**
 crate that computes similarity straight from existing permutation indexes. No embeddings,
-models, network, or extra state: the indexes stay the feature store under graph updates.
+models or network. The default configuration needs no separate similarity index.
 
 ## 🚀 Quickstart
 
@@ -57,7 +57,7 @@ weighted_jaccard(&sig_a, &sig_b);        // for callers that cache signatures
   local-name trigram-Jaccard tertiary fallback; ranks below structural; no new deps.
 - **Hybrid search with text vectors** — structural similarity knows how entities are
   *connected*, not what their labels *mean*. The opt-in [`sparq-vectors`](../sparq-vectors)
-  crate covers the text side and ships dependency-free fusion helpers (no cross-dependency):
+  crate supplies the fusion helpers. Here `index` is its `VectorIndex` (feature `approx-ann`).
 
   ```rust,ignore
   let structural = Sim::new(&graph).most_similar(&query, 50);
@@ -88,11 +88,11 @@ multi-graph dataset choose the graph (or the default graph) explicitly.
 
 ## Measured results — olympics
 
-`bench/qlever-olympics/olympics.nt` (134,730 foaf:Person + SportsTeam/SportsEvent/
-Olympics/Sport/City), ground truth = `rdf:type`, **type triples excluded** (leakage rule,
+Supply `bench/qlever-olympics/olympics.nt` or set `SPARQ_OLYMPICS_NT` to its path.
+Ground truth = `rdf:type`, **type triples excluded** (leakage rule,
 design doc §5.5), stratified per-class sampling. The `olympics_eval` example reports
-quality + latency and checks the gates (same-class precision@10; `Predicates`-mode
-class-separation AUC; `most_similar(k=10)` latency); absolute figures live on the perf
+same-class precision@10, class-separation AUC and `most_similar(k=10)` latency.
+It skips the run if the dataset is missing. Absolute figures live on the perf
 dashboard.
 
 ```sh

@@ -2,7 +2,7 @@
 
 <!-- Keep this crate README aligned with the repository template. -->
 
-`sparq-jsonld-registry` provides a small, bundled registry of well-known JSON-LD 1.1
+`sparq-jsonld-registry` bundles minimal profiles of well-known JSON-LD 1.1
 contexts. It implements `sparq_jsonld::DocumentLoader` without filesystem or network
 access. Exact registered IRIs resolve from bytes compiled into the crate; every other IRI
 fails closed with the same error as `NoopLoader`.

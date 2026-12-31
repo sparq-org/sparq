@@ -41,22 +41,22 @@ export direction over `save` (sq-8ju74).
 
 ## ✨ Features
 
-- **Direct decoder is the default binary ingest**: `load` / `load_reader` (and the
-  filtered/stats variants) decode the HDT sections locally (`src/decode.rs`) in a one-shot
-  SPO scan; the maintained [`hdt`](https://crates.io/crates/hdt) crate (KonradHoeffner/hdt, MIT)
-  remains the upstream-backed oracle/auxiliary path (`graph_from_hdt`, `write`-feature writers).
+- **Direct decoder is the default binary ingest**: `load` / `load_reader` decode the HDT
+  sections in one SPO scan (`src/decode.rs`). `stats` / `stats_reader` read counts without
+  walking the triples. `load_reader_via_upstream` uses the [`hdt`](https://crates.io/crates/hdt)
+  crate and `graph_from_hdt` as a reference for comparison.
 - **Format coverage**: the standard HDT v1.0 layout produced by hdt-cpp / hdt-java /
   the `hdt` crate — `FourSectionDictionary` (PFC) + `BitmapTriples`, SPO order. Exotic
   layouts from the W3C member submission that no mainstream tool emits (triples lists,
   alternate dictionary implementations) are rejected with an error by the direct decoder.
-- **Translation is id-level and single-pass**: each distinct HDT dictionary id is
-  decompressed once, interned into the sparq dictionary, and memoized in a flat
-  per-section table (shared-section terms are translated once even when used as
-  both subject and object) — the term set is never materialized twice.
+- **Dictionary translation**: each section decodes once into a partial dictionary.
+  The decoder merges these dictionaries and remaps the per-section id tables.
+  Subjects and objects use the same table for shared terms.
 - HDT covers IRIs, blank nodes, plain and typed literals, and language-tagged literals (tags lowercased as in other loaders).
   Stores saved from HDT by earlier versions keep `rdf:langString` for literals with a base direction. Convert the HDT file again if it contains such literals.
-- **Compressed containers** (`.hdt.gz` / `.hdt.zst` / `.hdt.bz2`): detected by magic bytes —
-  not file names — in every entry point and stream-decompressed by `sparq-codec`. The default
+- **Compressed containers** (`.hdt.gz` / `.hdt.zst` / `.hdt.bz2`): detected by magic bytes
+  and stream-decompressed by `sparq-codec` in the load, header and stats APIs.
+  `graph_from_reader` and `graph_from_reader_timed` expect uncompressed HDT. The default
   flate2 backend is pure-Rust `miniz_oxide`; the opt-in, native-only `zlib-ng` cargo
   feature (`cargo build -p sparq-hdt --features zlib-ng`) swaps in the faster zlib-ng
   C backend for gzip inflate at zero code change. Off by default and never reaches the
@@ -89,16 +89,14 @@ literals) round-tripped through a generated HDT archive must match sparq's direc
 load. `tests/write_roundtrip.rs` (the `write` feature): a saved-then-reloaded `Graph` must
 equal the original term set over the term zoo, a multi-block graph, the empty graph, all
 three compression containers, and the upstream-oracle load path — and one test asserts the
-encoder's FourSectDict PFC bytes and BitmapTriples payload are byte-for-byte identical to the
+encoder's FourSectDict PFC bytes and BitmapTriples payload for the term zoo match the
 upstream builder's output (`Hdt::read_nt` + `Hdt::write`).
 
 ## Load throughput
 
-The `bench_load` example loads ~1M synthetic triples from a `.hdt` archive vs the equivalent
-`.nt.gz`, reporting size, load time, and throughput. HDT loads faster than gunzip-and-parse;
-on real corpora with heavier term reuse HDT archives are typically several times smaller than
-gzipped N-Triples, which is the format's main draw alongside no-text-parse loading. Run it for
-the numbers (tracked figures live on the perf dashboard):
+The `bench_load` example compares loading synthetic triples from an `.hdt` archive
+and the equivalent `.nt.gz`, reporting size, load time, and throughput. It generates
+the files in `bench-data/` on the first run and reuses them on later runs.
 
 ```sh
 cargo run --release -p sparq-hdt --example bench_load

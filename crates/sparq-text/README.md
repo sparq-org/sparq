@@ -98,8 +98,8 @@ let r = query_text(&graph, r#"
 - **Rebuild-on-boot + reconcile durability contract** — `TextIndex` has **no on-disk
   format** and is not shared between processes; the durable `Graph` is the source of
   truth. Boot rebuilds with `TextIndex::build`; a warm index is brought current in
-  `O(new terms)` by `index.reconcile(&graph)`. `needs_rebuild(&graph)` flags the one
-  unrepairable case — a reopened, durably-recompacted base whose ids renumbered.
+  `O(new terms)` by `index.reconcile(&graph)`. Check `needs_rebuild(&graph)` first.
+  It only tests whether the dictionary shrank. If so, rebuild because `reconcile` would panic.
 - **Lean browser bundle** — [`sparq-text-wasm`](../sparq-text-wasm/README.md) ships the
   BM25 index + `text:` rewrite to the browser with `features = ["engine"]` only (no
   rayon/regex/digest).
