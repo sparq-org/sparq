@@ -133,10 +133,9 @@ Notes on a few that need care:
   sha256-pinned DBpedia Databus slice (CC-BY-SA; `mappingbased-objects_lang=en` 2019.09.01,
   N-Triples despite the `.ttl` ext) and emits a DETERMINISTIC head cut of 750k triples, then
   runs 13 sub-second curated FEASIBLE/DBPSB queries emitting `dbpsb_<query>_<mode>_us`
-  (trend-only) plus a HARD expected-rows correctness diff. Three unselective queries
-  (`queries-heavy/`) and the **full ~11.8M artifact** (the `.bz2` ingested directly via the
-  fused-decompress path) — up to DBpedia 'latest-core' ~1B triples — belong to the
-  EC2/nightly tier.
+  (trend-only) plus a HARD expected-rows correctness diff. The manual `dbpsb` lane runs
+  `queries-heavy/` on the verified compressed file. It requires independent full-file
+  counts in `expected-counts-ec2.tsv` before launch.
 - **`watdiv` (WatDiv) is tiered** — see [`bench/watdiv/README.md`](./watdiv/README.md). The
   per-commit path builds+caches the real Waterloo v0.6 generator (research-use; sha256-pinned,
   g++ + Boost, RNG seed-pinned to `1u`) and runs the 16 sub-ms Basic-Testing queries on a fixed

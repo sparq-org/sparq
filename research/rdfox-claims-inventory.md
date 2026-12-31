@@ -134,18 +134,10 @@ section maps *what to measure against each RDFox claim*; it records **no sparq v
 | Memory footprint bytes/triple (§2.4) | `cli-probe-compress` (B/triple raw vs delta+LEB128 vs gzip), `cli-compare-compress` (in-RAM footprint B/triple), `dict-baseline` (dict bytes/term), `wikidata-8b` (on-disk index bytes), `sparq-bench-compare` / `cli-bench-mmap` (peak RSS) | covered — sparq has both in-RAM and on-disk B/triple instruments |
 | SHACL / validation (§2.5) | `shacl` (per-workload validate time; W3C core 98/98 ratchet) | sparq instrument exists; RDFox publishes no numeric SHACL claim to target |
 | Concurrent query throughput (loosely, §2.3 "minutes → <1s") | `serve-throughput`, `memtier` | maps loosely to RDFox's latency marketing; no RDFox QPS number published |
+| G1 — Incremental reasoning / materialisation maintenance (§2.5) | [`inference-incremental`](../bench/inference/incremental-bench.md) | Batch insert and delete times and input facts/sec for RDFS, OWL 2 RL and N3. Derived facts are excluded. RDFox reports update times without a single comparable rate. |
 
 ## 5. Dimensions where sparq has NO instrument yet
 
-Listed as **proposed beads** — recorded here only; **not created** (per bead sq-hv0w3
-instructions). Each is the direct analogue of an RDFox headline with no sparq counterpart.
-
-- **G1 — Incremental reasoning / materialisation-maintenance rate.** RDFox's differentiator
-  (FBF/DRed incremental maintenance, §2.5) has **no sparq counterpart at all**: sparq reasoning
-  is batch closure (`sparq-cli reason`), with no add/delete-a-fact → re-derive-the-delta path
-  and no benchmark for it. This is a **feature gap first, instrument gap second**. Proposed
-  bead: add an incremental-maintenance capability to `sparq-reason` + an
-  add-rate/delete-rate (facts/sec) bench suite.
 - **G2 — Billions-scale in-memory materialisation *throughput* (t/s) on a big-core box.** The
   direct analogue of RDFox's 6.1 M t/s / LUBM / SPARC T5-8. sparq's reasoning suites are
   CI-scale and correctness-gated; there is no 1 B+-output OWL-RL materialisation-*rate* number

@@ -29,6 +29,9 @@ re-materialization), for **both inserts and deletes**?
   TBox deltas are the documented full-rebuild path by design). Sizes 1 / 100 / 10,000.
   After each measurement the delta is reverted, and the closure is asserted equal to a
   from-scratch run at the end (the oracle rides along).
+* **Rates.** The driver prints insert and delete rates in input facts/s. Each rate divides
+  the number of supplied triples by that operation's unrounded elapsed seconds. Derived
+  facts are excluded. A zero elapsed time gives `n/a` for both rate and speedup.
 * **Baseline:** full `materialize_rdfs` / `materialize_owl_rl` over the same base — what an
   update had to pay before incremental maintenance.
 * **Single-shot timings** (not best-of-N): the deltas are sub-millisecond, so relative

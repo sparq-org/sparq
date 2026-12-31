@@ -247,6 +247,16 @@ measure_parse() {
   fi
 }
 
+# Only an explicit request runs the full compressed DBpedia file.
+if [ "$SUITE" = dbpsb-ec2 ]; then
+  DBPSB_CLI="$CLI" python3 bench/dbpsb/run-ec2.py > "$TMP/dbpsb-ec2.tsv"
+  while IFS=$'\t' read -r name _count us; do
+    add "$name" us "$us"
+  done < "$TMP/dbpsb-ec2.tsv"
+  emit_json > "$OUT"
+  exit 0
+fi
+
 # (sq-dzfu) --parse-only: measure ONLY the TIMING metric and emit it, then exit. This is the
 # cheap re-measure path the perf-gate shells out to (best-of-N) — it deliberately skips the big corpus,
 # the wasm build, and every well-known suite so a re-measure of the noisy parse metric is fast.

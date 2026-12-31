@@ -76,6 +76,14 @@ def parse_sparql_json(text):
     return {"count": len(bindings), "boolean": None, "count_value": count_value}
 
 
+def scalar_count(parsed):
+    """Read the numeric answer of a COUNT wrapper, which returns one binding."""
+    value = parsed["count_value"]
+    if not isinstance(value, str) or not value.isdecimal():
+        raise ValueError("expected a single nonnegative COUNT value")
+    return int(value)
+
+
 def do_query(endpoint, query, accept="application/sparql-results+json", timeout=300):
     """POST a SPARQL query (application/x-www-form-urlencoded) -> response bytes."""
     data = urllib.parse.urlencode({"query": query}).encode()
@@ -229,13 +237,14 @@ def profile_http_sparql(
 
 def main(argv):
     """CLI: http_sparql_adapter.py --endpoint URL (--query Q | --query-file F)
-            [--engine NAME] [--iters N] [--json] [--profile]
+            [--engine NAME] [--iters N] [--json] [--profile] [--count-value]
        OR : --parse-only <json-file>   (offline: just run the parser, for tests)"""
     endpoint = query = None
     engine = "engine"
     iters = 1
     want_json = False
     want_profile = False
+    want_scalar = False
     parse_only = None
     i = 0
     while i < len(argv):
@@ -261,6 +270,8 @@ def main(argv):
             parse_only = argv[i]
         elif a == "--json":
             want_json = True
+        elif a == "--count-value":
+            want_scalar = True
         elif a == "--profile":
             want_profile = True
         else:
@@ -278,13 +289,15 @@ def main(argv):
     if not (endpoint and query):
         sys.stderr.write(
             "usage: http_sparql_adapter.py --endpoint URL (--query Q|--query-file F) "
-            "[--engine NAME] [--iters N] [--json] [--profile]   |   "
+            "[--engine NAME] [--iters N] [--json] [--profile] [--count-value]   |   "
             "--parse-only <json-file>\n"
         )
         return 2
     if want_profile:
         try:
             res = profile_http_sparql(endpoint, query, engine=engine, iters=iters)
+            if want_scalar:
+                res["count"] = scalar_count(res)
         except Exception as e:  # noqa: BLE001 — adapter boundary
             sys.stderr.write("http_sparql_adapter: %s\n" % e)
             return 1
@@ -297,6 +310,8 @@ def main(argv):
         return 0
     try:
         res = run_http_sparql(endpoint, query, engine=engine, iters=iters)
+        if want_scalar:
+            res["count"] = scalar_count(res)
     except Exception as e:  # noqa: BLE001 — adapter boundary
         sys.stderr.write("http_sparql_adapter: %s\n" % e)
         return 1

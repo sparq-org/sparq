@@ -36,6 +36,8 @@ ITYPE="${ITYPE:-c6i.4xlarge}"
 BRANCH="${1:-${BRANCH:-main}}"
 REPO="https://github.com/sparq-org/sparq.git"
 SP2B_TRIPLES="${SP2B_TRIPLES:-250000}"
+SP2B_Q04_COMPUTE="${SP2B_Q04_COMPUTE:-0}"
+[[ $SP2B_Q04_COMPUTE == 0 || $SP2B_Q04_COMPUTE == 1 ]] || exit 2
 WATDIV_SF="${WATDIV_SF:-1}"
 ITERS="${ITERS:-3}"
 QTO="${QTO:-300}"
@@ -140,7 +142,7 @@ cd sparq
 git fetch -q origin "$BRANCH" && git checkout -q "$BRANCH"
 step "checked out \$(git rev-parse --short HEAD)"
 
-SP2B_TRIPLES=$SP2B_TRIPLES WATDIV_SF=$WATDIV_SF ITERS=$ITERS QTO=$QTO GATHERS=$GATHERS SUITES="$SUITES" \
+SP2B_Q04_COMPUTE=$SP2B_Q04_COMPUTE SP2B_TRIPLES=$SP2B_TRIPLES WATDIV_SF=$WATDIV_SF ITERS=$ITERS QTO=$QTO GATHERS=$GATHERS SUITES="$SUITES" \
   BENCH_RESULTS_S3_URI="$EGRESS_URI" BENCH_EGRESS_REGION="$REGION" \
   bash scripts/bench/canonical-http-gather-instance.sh
 UD
