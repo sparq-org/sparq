@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **sparq-hdt:** loading an HDT file is faster, because each term goes into the graph's
+  dictionary once instead of twice. The ids stay the same. `StageTimings`, which only
+  benchmarks use, no longer has `dict_merge`. (#3517)
+
 ### Fixed
 
 - HDT files (`sparq-hdt`): `header()` failed for the whole header as soon as one text in it

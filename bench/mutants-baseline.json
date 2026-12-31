@@ -53,11 +53,11 @@
       "unviable": 468
     },
     "sparq-hdt": {
-      "_note": "Measured with --features write,load-filter. Without them encode.rs, write.rs and the filtered loaders are not compiled. The 9 that are left change nothing that a test could see: |= against ^= on bits that never overlap (5), one thread or several for the four sections (1), and a loop condition that both of its halves reach at the same step (3).",
-      "caught": 209,
-      "caught_pct": 95.89,
-      "ceiling": 11,
-      "measured_surviving": 9,
+      "_note": "Measured with --features write,load-filter. Without them encode.rs, write.rs and the filtered loaders are not compiled. The 8 that are left change nothing that a test could see: |= against ^= on bits that never overlap (5), and a loop condition that both of its halves reach at the same step (3).",
+      "caught": 205,
+      "caught_pct": 96.26,
+      "ceiling": 10,
+      "measured_surviving": 8,
       "timeout": 1,
       "unviable": 19
     },

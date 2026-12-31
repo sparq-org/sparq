@@ -119,8 +119,9 @@ its own. There is no perf *case* for the upgrade.
 
 - the **triples-section scan** (`decode.rs`, levers H1–H2) — reads `bitmap_y/z` +
   `sequence_y/z` directly and walks SPO, skipping `TriplesBitmap::new`;
-- the **PFC dictionary decode** (H3–H4, H6) — block-sequential decode of the four PFC
-  sections, interning from borrowed `&str`, the four sections decoded concurrently on rayon;
+- the **PFC dictionary decode** (H3–H4) — block-sequential decode of the four PFC
+  sections, one after the other, interning from borrowed `&str` straight into the graph's
+  dictionary;
 - the **in-memory encoder** (`encode.rs`, sq-ashy) — builds FourSectDict PFC + BitmapTriples
   directly from sparq's dict+triples, no N-Triples round-trip.
 

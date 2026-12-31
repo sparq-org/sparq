@@ -12,9 +12,10 @@ their CURRENT status against `hdt` master / 0.7.x.
 >   sparq now pins): no release through 0.7.3 ships one. Upstream DRAFT PR
 >   [`KonradHoeffner/hdt#124`](https://github.com/KonradHoeffner/hdt/pull/124)
 >   remains the tracked path, awaiting @jeswr's own review (`needs:user`).** See
->   item 2.
+>   item 2. `hdt` 0.8.0 (checked 2026-12-31, issue #3516) has none either.
 > - **`read_nt` stores literal lexical forms N-Triples-ESCAPED (spec says raw) —
 >   DOCUMENTED LIMITATION (sq-qalqs).** See item 3.
+> - **Checksums with a slow table — NOT YET PROPOSED.** See item 4.
 
 ---
 
@@ -94,6 +95,10 @@ maintainer review — so it is not merged. Tracking bead: `sq-fkj`.
 > → `QWT512`, `Rank9Sel` bitmaps → `RSNarrow`), not the eager build itself. Item
 > stays open pending the upstream PR; the local cost is already avoided because
 > sparq's direct decoder (below) is the default load path.
+>
+> **Checked again for `hdt` 0.8.0 (2026-12-31, issue #3516).** It has no decode-only entry
+> point. It also removes the public `TriplesBitmap::from_triples` that `encode.rs` uses, and
+> needs a newer Rust than this workspace, so sparq stays on 0.7.
 
 **What it adds.** `Hdt::read` eagerly calls `TriplesBitmap::new`, which builds —
 purely to serve triple-pattern / object / predicate QUERIES — a wavelet matrix
@@ -160,3 +165,18 @@ in `tests/roundtrip.rs::hdt_load_matches_ntriples_load`.
 pins the stored dictionary bytes and the exact double-escaped round-trip rendering;
 if a future `hdt` bump fixes `read_nt`, that test goes red — then delete this item
 and tighten the oracle into an exact round-trip equality. Not yet reported upstream.
+
+---
+
+## Item 4 — checksums with a slow table — NOT YET PROPOSED
+
+**Finding (issue #3517, measured with `hdt` 0.7.3).** Loading checks a CRC32-C over nearly
+the whole file. `hdt` computes it with `crc::Crc::<u32>::new`, which works through one byte
+at a time. The same crate offers `crc::Crc::<u32, crc::Table<16>>`, which takes 16 bytes at a
+time and gives the same checksum. With that type in `DictSectPFC::verify_and_construct` and
+`Sequence::read`, a load takes about as long as one without any checksums. Both are still
+that way in 0.8.0, and so are the writers.
+
+**Decision.** There is no `load_unchecked` in this crate. It would save about as much as the
+faster table does, and a damaged file would load as wrong data without an error. What is
+left to do is the change in `hdt`.
