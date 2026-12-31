@@ -247,8 +247,13 @@ pub fn prov_from_proofs<'a>(
                 );
             }
             // Lineage to each premise: the activity used it, the fact derives from it.
+            // A rule can use the same fact in two places.
+            let mut used = HashSet::new();
             for &p in &node.premises {
                 let prem = &entity_iris[p as usize];
+                if !used.insert(prem) {
+                    continue;
+                }
                 push(
                     activity.clone(),
                     prov("used"),

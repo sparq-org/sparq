@@ -275,7 +275,8 @@ pub fn derive_update(
 }
 
 /// [`derive_update`] under a cooperative [`QueryBudget`] (bounds a `… WHERE` whose
-/// pattern blows up, exactly as a budgeted `SELECT` is bounded).
+/// pattern blows up, exactly as a budgeted `SELECT` is bounded). The limits hold for all
+/// operations of the update together.
 pub fn derive_update_with_budget(
     graph: &mut Graph,
     sparql: &str,
@@ -323,13 +324,20 @@ fn apply(
         .map(|index| update.base_of(index).cloned())
         .collect();
     let (mut inserted, mut deleted) = (Vec::new(), Vec::new());
+    let mut budget = budget.clone();
     for (operation, base_iri) in update.operations.into_iter().zip(bases) {
         let update = Update {
             base_iri,
             operations: vec![operation],
             operation_bases: Vec::new(),
         };
-        let (effects, before) = apply_one(graph, &update, budget)?;
+        let (effects, before) = apply_one(graph, &update, &budget)?;
+        if let [GraphUpdateOperation::DeleteInsert { .. }] = update.operations[..] {
+            // The limit is one for all operations, but the engine sees only one at a time.
+            budget.max_bytes = budget
+                .max_bytes
+                .map(|max| max.saturating_sub(bytes(&effects)));
+        }
         let (inserts, deletes) = partition_effects(effects);
         let after: HashSet<&Quad> = inserts.iter().collect();
         let mut seen = HashSet::new();
@@ -361,9 +369,9 @@ fn apply_one(
     }
     // Only the document tells which triples a LOAD inserts, so this needs the old graphs.
     let old = match update.operations[..] {
-        [GraphUpdateOperation::Load { .. }] => {
-            Some(graph.try_fork().map_err(|error| error.to_string())?)
-        }
+        [GraphUpdateOperation::Load {
+            ref destination, ..
+        }] => Some(only(graph, destination).map_err(|error| error.to_string())?),
         _ => None,
     };
     let listed = quads_in_text(&update.operations[0]);
@@ -374,6 +382,38 @@ fn apply_one(
         before = present(&old, quads(&effects))?;
     }
     Ok((effects, before))
+}
+
+/// The default graph and at most one named graph of a dataset. No other graph is opened, so a
+/// damaged one does no harm.
+fn only(graph: &Graph, name: &GraphName) -> std::io::Result<Graph> {
+    let GraphName::NamedNode(name) = name else {
+        return Ok(graph.fork_scoped(&[]));
+    };
+    let name = Term::from(name.clone());
+    graph.try_named_graph(&name)?;
+    Ok(graph.fork_scoped(&[name]))
+}
+
+/// What the engine counts for the triples of a `DELETE` or `INSERT` with a `WHERE`.
+fn bytes(effects: &[UpdateEffect]) -> usize {
+    fn term_bytes(term: &Term) -> usize {
+        let text = match term {
+            Term::NamedNode(node) => node.as_str().len(),
+            Term::BlankNode(node) => node.as_str().len(),
+            Term::Literal(literal) => {
+                literal.value().len()
+                    + literal.datatype().as_str().len()
+                    + literal.language().map_or(0, str::len)
+            }
+            Term::Triple(_) => term.to_string().len(),
+        };
+        size_of::<Term>() + text
+    }
+    quads(effects)
+        .flat_map(|(name, terms)| name.iter().chain(terms))
+        .map(term_bytes)
+        .sum()
 }
 
 /// Those of `quads` that are in the dataset.

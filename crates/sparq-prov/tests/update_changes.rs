@@ -7,7 +7,7 @@ use oxrdf::Triple;
 use spargebra::{GraphUpdateOperation, Update};
 use sparq_core::Graph;
 use sparq_engine::QueryBudget;
-use sparq_prov::{derive_update, ProvConfig};
+use sparq_prov::{derive_update, derive_update_with_budget, ProvConfig};
 
 const PREFIX: &str = "PREFIX : <http://example.org/>\n";
 
@@ -174,6 +174,99 @@ fn a_stored_graph_keeps_its_changes() {
     assert_eq!(quads(&Graph::open(&folder).unwrap()), changed);
     assert_eq!(changed.len(), 4);
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// A LOAD needs only the graph that it writes to.
+#[test]
+fn a_damaged_graph_does_not_stop_a_load_into_another_one() {
+    let folder = folder("damaged");
+    std::fs::write(folder.join("new.ttl"), format!("{PREFIX}:a :p 1 , 2 .")).unwrap();
+    let store = folder.join("store");
+    let data = format!("{PREFIX}:a :p 1 . :g {{ :a :p 2 }}");
+    let data = Graph::load_dataset(&data, "trig").unwrap();
+    data.save(&store).unwrap();
+    let mut cut = 0;
+    for file in walk(&store.join("named")) {
+        if file.file_name().is_some_and(|name| name == "dict-meta.bin") {
+            std::fs::write(file, "").unwrap();
+            cut += 1;
+        }
+    }
+    assert_eq!(cut, 1);
+
+    let mut graph = Graph::open(&store).unwrap();
+    let mut load = |into: &str| {
+        let update = format!("{PREFIX}LOAD <file://new.ttl> {into}");
+        sparq_engine::with_load_base(&folder, || {
+            derive_update(&mut graph, &update, ProvConfig::default())
+        })
+    };
+    assert_eq!(sorted(load("").unwrap().inserted()), [":a :p 2"]);
+    let new = load("INTO GRAPH :new").unwrap();
+    assert_eq!(sorted(new.inserted()), [":a :p 1", ":a :p 2"]);
+    assert!(load("INTO GRAPH :g").is_err());
+    drop(graph);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// All files in a folder and in the folders in it.
+fn walk(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(walk(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// The limit holds for the operations of a request together, as in the engine.
+#[test]
+fn the_bytes_of_all_operations_count_together() {
+    let long = "x".repeat(6000);
+    let insert = |subject: &str| format!("INSERT {{ :{subject} :p \"{long}\" }} WHERE {{}}");
+    let delete = format!("DELETE {{ :a :p \"{long}\" }} WHERE {{ :a :p \"{long}\" }}");
+    // Every kind of term, often enough for the size of each one to matter.
+    let small: String = (0..40)
+        .map(|i| format!("_:b{i} :p {i} , \"{i}\"@en-GB , <<( :a :p :b{i} )>> . "))
+        .collect();
+    let small = format!("INSERT {{ GRAPH :g {{ {small} }} }} WHERE {{}}");
+    let mut refused = 0;
+    for update in [
+        [small.clone(), small].join(" ; "),
+        insert("a"),
+        [insert("a"), insert("b")].join(" ; "),
+        [
+            insert("a"),
+            delete,
+            "INSERT DATA { :a :p 1 }".into(),
+            insert("a"),
+        ]
+        .join(" ; "),
+    ] {
+        let update = format!("{PREFIX}{update}");
+        for max in (0..400).map(|i| i * 100 + if i < 200 { 0 } else { 40_000 }) {
+            let budget = QueryBudget {
+                max_bytes: Some(max),
+                ..Default::default()
+            };
+            let mut graph = Graph::load_str("", "turtle").unwrap();
+            let parsed = sparq_engine::parse_update_rec2013(&update).unwrap();
+            let expected = sparq_engine::update_in_place_algebra_with_budget(
+                &mut graph, &parsed, None, None, &budget,
+            );
+            let mut other = Graph::load_str("", "turtle").unwrap();
+            let config = ProvConfig::default();
+            let derived = derive_update_with_budget(&mut other, &update, config, &budget);
+            assert_eq!(derived.map(|_| ()), expected, "{max}");
+            assert_eq!(quads(&graph).len(), quads(&other).len(), "{max}");
+            refused += usize::from(expected.is_err());
+        }
+    }
+    assert!((200..1400).contains(&refused), "{refused}");
 }
 
 /// A new folder for one test.

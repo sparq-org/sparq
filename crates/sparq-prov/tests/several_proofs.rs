@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use oxrdf::Triple;
 use sparq_core::dict::{Dict, Id};
 use sparq_prov::{prov_from_proof, prov_from_proofs, ProvProofConfig};
-use sparq_reason::{MaterializedOwlGraph, ProofTree};
+use sparq_reason::{MaterializedGraph, MaterializedOwlGraph, ProofTree};
 
 /// Small numbers from a fixed sequence, so that a failure can be repeated.
 struct Dice(u64);
@@ -185,4 +185,17 @@ fn the_same_rule_with_other_premises_is_another_activity() {
     let made_by = edges(&both, &format!("{PROV}wasGeneratedBy"));
     assert_eq!(made_by.len(), 1);
     assert_eq!(made_by.values().next().unwrap().len(), 2, "{made_by:?}");
+}
+
+/// A rule can use the same fact in two places. The lineage names it once.
+#[test]
+fn a_fact_that_a_rule_uses_twice_is_listed_once() {
+    let mut dict = Dict::default();
+    let [domain, a, class] = ["rdfs:domain", "rdf:type", ":C"].map(|name| id(&mut dict, name));
+    let graph = MaterializedGraph::new(&mut dict, &[[domain, domain, class]]);
+    let proof = graph.why(&dict, [domain, a, class]).unwrap();
+    assert_eq!(proof.nodes().last().unwrap().premises.len(), 2);
+    let lineage = prov_from_proof(&proof, &ProvProofConfig::default());
+    let different: HashSet<&Triple> = lineage.iter().collect();
+    assert_eq!(different.len(), lineage.len(), "{lineage:?}");
 }
