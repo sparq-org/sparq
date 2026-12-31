@@ -1,0 +1,14 @@
+{
+ "pr": 8370,
+ "sha": "950cbc0b6203fd2b52fb380d7e68c70d9510e9ec",
+ "title": "fix(geo): repair isSimple, line differences and thin gaps, and notice planted faults",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
+ "joined": "2026-12-31T04:40:38.724604+00:00",
+ "hold_from": "2026-12-31T04:40:38.724604+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
