@@ -627,6 +627,29 @@ fn reverse_entries_redistribute_onto_reverse_terms() {
 }
 
 #[test]
+fn a_reverse_term_named_after_its_iri_round_trips_only_in_reverse() {
+    let input = r#"[{"@id":"http://ex/s","@reverse":{"http://ex/p":[{"@id":"http://ex/o"}]}}]"#;
+    // Remove the prefix after defining the term so the forward case has no other spelling.
+    let ctx = r#"[{"ex":"http://ex/","http://ex/p":{"@reverse":"ex:p"}},{"ex":null}]"#;
+    let compacted = run_default(input, ctx);
+    assert_eq!(
+        compacted,
+        format!(r#"{{"@context":{ctx},"@id":"http://ex/s","http://ex/p":{{"@id":"http://ex/o"}}}}"#)
+    );
+    let compacted = Json::parse(&compacted).unwrap();
+    let expanded = sparq_jsonld::expand(&compacted, &JsonLdOptions::default(), &NoopLoader).unwrap();
+    assert_eq!(expanded, Json::parse(input).unwrap());
+
+    let empty = Json::parse(r#"[{"@id":"http://ex/s","@reverse":{"http://ex/p":[]}}]"#).unwrap();
+    let context = Json::parse(r#"{"ex":"http://ex/","http://ex/p":{"@reverse":"ex:p","@container":"@set"}}"#).unwrap();
+    let out = compact_expanded(&empty, &context, &JsonLdOptions::default(), &NoopLoader).unwrap();
+    assert_eq!(out.get("http://ex/p"), Some(&Json::Arr(vec![])), "{out:?}");
+
+    let forward = r#"[{"@id":"http://ex/s","http://ex/p":[{"@id":"http://ex/o"}]}]"#;
+    assert_eq!(run_err(forward, ctx).code(), JsonLdErrorCode::IriConfusedWithPrefix);
+}
+
+#[test]
 fn reverse_index_container_builds_the_map_under_the_reverse_term() {
     // The t0036 shape: @index containers must be considered for REVERSE properties
     // (the spec appends @index containers before the reverse branch).

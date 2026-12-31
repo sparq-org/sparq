@@ -466,16 +466,23 @@ impl Ctx {
     }
 
     /// Fails if `value` would be written under its full IRI while that is also a term, one that
-    /// has no IRI, is a reverse property, or whose `@container` or `@json` type reads the value
-    /// differently.
-    fn check_term_holds(&self, key: &str, compacted: &str, value: &Json) -> Result<(), JsonLdError> {
+    /// changes the IRI or direction, or whose `@container` or `@json` type reads the value differently.
+    /// Inside `@reverse`, a matching reverse term moves onto the node and preserves the direction.
+    fn check_term_holds(
+        &self,
+        key: &str,
+        compacted: &str,
+        value: &Json,
+        inside_reverse: bool,
+    ) -> Result<(), JsonLdError> {
         if key != compacted || value.get("@preserve").is_some() {
             return Ok(());
         }
         match self.active.term_definition(key) {
             // JSON-LD 1.0 has no such error (W3C frame/t0010).
             Some(def)
-                if self.mode != ProcessingMode::JsonLd10 && (def.iri() != Some(key) || def.is_reverse()) =>
+                if self.mode != ProcessingMode::JsonLd10
+                    && (def.iri() != Some(key) || (def.is_reverse() && !inside_reverse)) =>
             {
                 Err(JsonLdError::with_detail(
                     E::IriConfusedWithPrefix,
@@ -921,7 +928,7 @@ fn compact_element(
         // step 12.7: an empty-array value survives as an empty array under its term.
         if matches!(expanded_value, Json::Arr(a) if a.is_empty()) {
             let iap = cur.ciri(key, Some(expanded_value), true, inside_reverse);
-            cur.check_term_holds(key, &iap, expanded_value)?;
+            cur.check_term_holds(key, &iap, expanded_value, inside_reverse)?;
             let nest = nest_target(&mut result, cur, &iap)?;
             add_value(nest, &iap, Json::Arr(Vec::new()), true);
             continue;
@@ -936,7 +943,7 @@ fn compact_element(
         for item in items.iter().flat_map(preserved) {
             // 12.8.1: the item's own term selection (container/type/language aware).
             let iap = cur.ciri(key, Some(item), true, inside_reverse);
-            cur.check_term_holds(key, &iap, item)?;
+            cur.check_term_holds(key, &iap, item, inside_reverse)?;
             let container = term_container(&cur.active, Some(&iap));
             // 12.8.4: array-ness for this term.
             let as_array = container.iter().any(|c| c == "@set")

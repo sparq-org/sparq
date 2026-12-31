@@ -280,8 +280,9 @@ list with an `@index`. A `@json` term takes its whole value as one JSON literal,
 `@container`; under a map container, where some other processors read an object as a map,
 compaction gives an object literal another term. Where the full IRI is itself a term whose `@container` or `@json` type
 can read the value differently, compaction fails with `invalid set or list object`. If that
-term stands for another IRI, none, or a reverse property, it fails in JSON-LD 1.1 mode with
-`IRI confused with prefix`.
+term changes the IRI or reverses a forward property, JSON-LD 1.1 compaction fails with
+`IRI confused with prefix`. Inside `@reverse`, a reverse term named after its own IRI
+can move onto the node without changing the direction of the relationship.
 
 ### Document loading is deny-by-default
 
