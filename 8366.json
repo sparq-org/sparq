@@ -1,0 +1,14 @@
+{
+ "pr": 8366,
+ "sha": "7b83e902af22bde58e669da36e26cae34accace4",
+ "title": "fix(bench): refuse missing, repeated and wrong results in more runners",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2026-12-31T04:39:10.012859+00:00",
+ "hold_from": "2026-12-31T04:39:10.012859+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
