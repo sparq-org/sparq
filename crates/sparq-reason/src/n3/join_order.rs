@@ -18,6 +18,7 @@
 //! the matched facts' positions, because the order of derived facts is visible (in the list
 //! that `log:collectAllIn` binds, for one).
 
+use super::equal_variables::{self, EqualVariable};
 use super::{
     atom_keys, is_atomic, is_join_atom, quantified_implication, relation, unbindable_var, unify,
     AtomProbes, Binding, BoundTerm, BwCtx, FactIndex, PredicateFacts, Premise, SharedFact,
@@ -74,7 +75,7 @@ impl Rows {
 
 /// Whether `atom` only compares terms for equality: a stored predicate with a variable or an
 /// atomic term on both sides, that no backward rule can prove.
-fn is_plain_join(atom: &[Term; 3], bw: &BwCtx) -> bool {
+pub(super) fn is_plain_join(atom: &[Term; 3], bw: &BwCtx) -> bool {
     let end = |t: &Term| match t {
         Term::Var(v) => !unbindable_var(v),
         t => is_atomic(t),
@@ -108,6 +109,11 @@ fn runs(premise: &[[Term; 3]], bw: &BwCtx) -> Vec<usize> {
     ends
 }
 
+/// The end of the run of plain joins that atom `at` belongs to.
+pub(super) fn end_of_run(plan: &Premise<'_>, at: usize, bw: &BwCtx) -> usize {
+    plan.runs.get_or_init(|| runs(plan.atoms, bw))[at]
+}
+
 /// The positions of the fewest facts to search for the one with the known ends `s` and `o`.
 /// `None` when that takes an index over more than `indexed` facts that is not built yet.
 fn searched<'f>(
@@ -133,6 +139,7 @@ struct Joins<'a, 'r> {
     /// The rows that the run extends.
     start: &'a [Binding],
     probes: &'a [AtomProbes],
+    equal: &'a [EqualVariable],
     facts: &'a FactIndex,
     bw: &'a BwCtx<'r>,
     /// The first atom of the run. The atom `at` has place `at - first + 1` in a row.
@@ -284,6 +291,14 @@ impl Joins<'_, '_> {
                 };
             }
         }
+        let run = self.first..self.first + rows.width - 1;
+        equal_variables::bind(
+            self.equal,
+            run,
+            self.premise,
+            self.facts,
+            &mut next.bindings,
+        );
         Ok(Some(next))
     }
 
@@ -393,7 +408,7 @@ pub(super) fn rest_of_run(
     {
         return Ok(None);
     }
-    let end = plan.runs.get_or_init(|| runs(premise, bw))[at];
+    let end = end_of_run(plan, at, bw);
     let left: Vec<usize> = (at..end).filter(|&i| Some(i) != skip).collect();
     if left.len() < 2 {
         return Ok(None);
@@ -406,6 +421,7 @@ pub(super) fn rest_of_run(
         start: rows,
         settled: OnceCell::new(),
         probes: &plan.probes,
+        equal: plan.equal.get().filter(|_| !counted).map_or(&[], |equal| equal),
         facts,
         bw,
         first: at,

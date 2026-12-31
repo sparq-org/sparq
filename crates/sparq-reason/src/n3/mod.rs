@@ -106,6 +106,7 @@ pub mod compiled;
 #[cfg(any(feature = "compiled-rules", feature = "datalog", feature = "rif-core"))]
 pub(crate) mod kernel;
 mod any_predicate;
+mod equal_variables;
 mod join_order;
 mod model;
 mod new_facts;
@@ -5309,6 +5310,8 @@ struct Premise<'a> {
     probes: Vec<AtomProbes>,
     /// For each atom the end of its run of plain joins ([`join_order`]).
     runs: OnceCell<Vec<usize>>,
+    /// The variables that a join can take from another one ([`equal_variables`]).
+    equal: OnceCell<Vec<equal_variables::EqualVariable>>,
     /// For a rule with premise universals (GH #6882).
     quantified: Option<Quantified<'a>>,
 }
@@ -5336,6 +5339,7 @@ impl<'a> Premise<'a> {
             atoms,
             probes: Vec::new(),
             runs: OnceCell::new(),
+            equal: OnceCell::new(),
             quantified: None,
         }
     }
@@ -5371,6 +5375,20 @@ impl<'a> Premise<'a> {
         Self {
             quantified,
             ..Self::new(atoms)
+        }
+    }
+
+    /// Bind in `rows` the variables that an equality gives to the run of joins at atom `at`.
+    fn bind_equal(&self, at: usize, rows: &mut [Binding], facts: &FactIndex, bw: &BwCtx) {
+        #[cfg(test)]
+        if equal_variables::tests::AS_WRITTEN.get() {
+            return;
+        }
+        let equal = || equal_variables::equal_variables(self.atoms, bw);
+        let equal = self.equal.get_or_init(equal);
+        if !equal.is_empty() {
+            let end = join_order::end_of_run(self, at, bw);
+            equal_variables::bind(equal, at..end, self.atoms, facts, rows);
         }
     }
 
@@ -6001,6 +6019,9 @@ fn match_premise_admitted(
         } else {
             // Join atom: selective FactIndex lookup (no full scan) for each current binding,
             // PLUS goal-directed resolution against the backward (`<=`) rules.
+            if !counted && plan.quantified.is_none() {
+                plan.bind_equal(ai, &mut bindings, facts, bw);
+            }
             match join_order::rest_of_run(plan, ai, skip, &bindings, facts, bw, counted) {
                 Ok(None) => {}
                 Ok(Some((rows, end))) => {
