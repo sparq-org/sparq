@@ -392,15 +392,15 @@ pub struct Condition {
 }
 
 impl Condition {
-    /// Rules that conclude an atom of no other rule where the condition holds, and that atom.
-    /// The local constants get names that are not `taken`.
-    fn as_rules(&self, taken: &mut BTreeSet<String>) -> (Vec<Rule>, Atom) {
+    /// Rules that conclude `goal()` where the condition holds, and `goal`, a name that no
+    /// other rule has. The local constants get names that are not `taken`.
+    fn as_rules(&self, taken: &mut BTreeSet<String>) -> (Vec<Rule>, Term) {
         let rules = self.any.iter().map(|all| Rule::implies(Vec::new(), all.clone())).collect();
         let mut asked = Document { rules };
         asked.rename_locals(taken);
-        let goal = Atom::Relation { name: Term::local(apart("goal", taken)), args: Vec::new() };
+        let goal = Term::local(apart("goal", taken));
         for rule in &mut asked.rules {
-            rule.head.push(goal.clone());
+            rule.head.push(Atom::Relation { name: goal.clone(), args: Vec::new() });
         }
         (asked.rules, goal)
     }
@@ -657,7 +657,10 @@ impl Document {
     ///
     /// `None` means that this is not known: the evaluation reached a limit, a comparison or
     /// a regular expression could not be decided, or a function had no value for some
-    /// arguments, where RIF leaves its value open. The local constants of the condition are
+    /// arguments, where RIF leaves its value open. It also means that `pred:iri-string` met
+    /// `rdf:first`, `rdf:rest`, `rdf:nil` or the name of an N3 built-in. Otherwise these IRIs
+    /// mean no more than others here, although they have the meaning of N3 in
+    /// [`Document::closure`]. The local constants of the condition are
     /// not those of this document.
     ///
     /// ```
@@ -676,22 +679,82 @@ impl Document {
     pub fn entails(&self, condition: &Condition) -> Result<Option<bool>, RifError> {
         let (asked, goal) = condition.as_rules(&mut self.locals());
         let document = Document { rules: self.rules.iter().cloned().chain(asked).collect() };
-        Ok(document.ask(&goal, &mut Dict::new())?.0)
+        document.concludes(&goal)
     }
 
-    /// Whether this document concludes `goal`, an atom without arguments, and its closure in
-    /// `dict` as far as that is known.
-    fn ask(&self, goal: &Atom, dict: &mut Dict) -> Result<(Option<bool>, Vec<[Id; 3]>), RifError> {
+    /// Whether this document concludes `goal()`.
+    fn concludes(&self, goal: &Term) -> Result<Option<bool>, RifError> {
+        self.validate()?;
         let run = Truncation::top_level();
-        let closure = self.lower()?.evaluate(self, dict, &run)?;
-        let [_, N3Term::Iri(name), _] = goal.to_n3() else { unreachable!("a relation has a name") };
-        let name = dict.lookup(&oxrdf::NamedNode::new_unchecked(name).into());
-        let answer = match &closure {
-            Ok(triples) if triples.iter().any(|t| t[1] == name) => Some(true),
+        let Plain { document, names, computed } = self.plain()?;
+        let mut dict = Dict::new();
+        let closure = document.lower()?.evaluate(&document, &mut dict, &run)?;
+        let id = |name: &Term, arity| {
+            let name = relation_iri(name, arity).expect("the name of a relation");
+            dict.lookup(&oxrdf::NamedNode::new_unchecked(name).into())
+        };
+        let (goal, computed) = (id(goal, 0), id(&computed, 1));
+        let taken = |t: &[Id; 3]| {
+            t[1] == computed
+                && matches!(dict.term(t[0]), oxrdf::Term::NamedNode(n) if names.contains(n.as_str()))
+        };
+        Ok(match &closure {
+            Ok(triples) if triples.iter().any(taken) => None,
+            Ok(triples) if triples.iter().any(|t| t[1] == goal) => Some(true),
             Ok(_) if run.exhaustive() => Some(false),
             _ => None,
+        })
+    }
+
+    /// This document with new names for the IRIs that N3 rules, which evaluate it, read in
+    /// ways of their own: `rdf:first`, `rdf:rest` and `rdf:nil` are about lists there, and
+    /// predicates such as `math:sum` are calls.
+    fn plain(&self) -> Result<Plain, RifError> {
+        let mut rules = Vec::with_capacity(self.rules.len());
+        for rule in &self.rules {
+            let Resolved { rule, satisfiable } = resolve(rule)?;
+            rules.extend(satisfiable.then_some(rule));
+        }
+        let mut document = Document { rules };
+        let mut names = BTreeSet::from([parser::RDF_FIRST, parser::RDF_REST, parser::RDF_NIL].map(String::from));
+        for atom in document.atoms() {
+            if let Atom::Frame { pred: Term::Iri(p), .. } = atom {
+                if n3::is_computed(p) {
+                    names.insert(p.clone());
+                }
+            }
+        }
+        let mut taken = self.locals();
+        let mut fresh = |name: &str| {
+            let new = apart(name, &taken);
+            taken.insert(new.clone());
+            Term::local(new)
         };
-        Ok((answer, closure.unwrap_or_default()))
+        let renamed: BTreeMap<&String, Term> = names.iter().map(|name| (name, fresh(name))).collect();
+        let mut rename = |t: &Term| {
+            t.map_leaves(&mut |leaf| match leaf {
+                Term::Iri(i) => renamed.get(i).unwrap_or(leaf).clone(),
+                other => other.clone(),
+            })
+        };
+        for rule in &mut document.rules {
+            for atom in rule.head.iter_mut().chain(&mut rule.body) {
+                *atom = atom.map(&mut rename);
+            }
+        }
+        // No built-in reads a local constant, but this one makes an IRI from a string.
+        let computed = fresh("computed");
+        let mut found = Vec::new();
+        for rule in &document.rules {
+            for (i, atom) in rule.body.iter().enumerate() {
+                if let Atom::Builtin { op: Builtin::IriString, args } = atom {
+                    let head = Atom::Relation { name: computed.clone(), args: vec![args[0].clone()] };
+                    found.push(Rule::implies(vec![head], rule.body[..=i].to_vec()));
+                }
+            }
+        }
+        document.rules.append(&mut found);
+        Ok(Plain { document, names, computed })
     }
 
     /// The predicates that hold the positional atoms of the conclusions.
@@ -832,6 +895,16 @@ fn frames_only(body: Vec<Atom>, relations: &[Term]) -> Vec<Atom> {
         out.extend(test);
     }
     out
+}
+
+/// See [`Document::plain`].
+struct Plain {
+    document: Document,
+    /// The IRIs that the document has other names for. An answer is not known if a built-in
+    /// computes one of them.
+    names: BTreeSet<String>,
+    /// The name of the relation that holds every IRI which is computed from a string.
+    computed: Term,
 }
 
 enum Lowered {

@@ -8225,6 +8225,13 @@ enum Relation {
     Stored,
 }
 
+/// Whether a premise with the predicate `iri` means something else than the triples that
+/// are stored with it.
+#[cfg(feature = "rif-core")]
+pub(crate) fn is_computed(iri: &str) -> bool {
+    iri == parser::LOG_IMPLIES || !matches!(relation(&Term::Iri(iri.into())), Relation::Stored)
+}
+
 /// Resolve a premise predicate to its registry entry.
 fn relation(p: &Term) -> Relation {
     if let Some(op) = scope_op(p) {

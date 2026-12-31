@@ -489,6 +489,56 @@ fn questions_about_a_document() {
     assert_eq!(d.entails(&free), Err(RifError::UnboundBuiltinInput { var: "n".into() }));
 }
 
+/// N3 rules read these names in ways of their own. In RIF they are names like others.
+#[test]
+fn names_with_a_meaning_in_n3() {
+    let named = |name: &str| Term::Iri(name.into());
+    let slot = |obj: Term, pred: &Term, val: Term| Atom::Frame { obj, pred: pred.clone(), val };
+    let [first, _, nil, greater, ..] = N3_NAMES.map(named);
+    let items = Term::List(vec![iri("a")]);
+    let known = [
+        relation("list", std::slice::from_ref(&items)),
+        relation("list", &[Term::List(vec![])]),
+        relation("pair", &[Term::int(2), Term::int(1)]),
+        relation("name", std::slice::from_ref(&first)),
+        slot(items.clone(), &first, iri("b")),
+        slot(Term::int(1), &greater, Term::int(2)),
+    ];
+    let d = document(known.map(Rule::fact).into());
+    let list = |name: &str| relation("list", &[var(name)]);
+    let text = |of: Term, text: &str| holds(Builtin::IriString, &[of, Term::string(text)]);
+    for (all, want) in [
+        (vec![list("l"), slot(var("l"), &first, iri("b"))], Some(true)),
+        (vec![list("l"), slot(var("l"), &first, iri("a"))], Some(false)),
+        (vec![list("l"), relation("name", &[var("p")]), slot(var("l"), &var("p"), var("x"))], Some(true)),
+        (vec![list("l"), slot(var("l"), &var("p"), iri("a"))], Some(false)),
+        (vec![slot(items.clone(), &first, var("x")), relation("name", &[var("x")])], Some(false)),
+        (vec![relation("list", std::slice::from_ref(&nil))], Some(false)),
+        (vec![equal(nil, Term::List(vec![]))], Some(false)),
+        (vec![slot(Term::int(1), &greater, Term::int(2))], Some(true)),
+        (vec![slot(Term::int(2), &greater, Term::int(1))], Some(false)),
+        (vec![relation("pair", &[var("x"), var("y")]), slot(var("x"), &greater, var("y"))], Some(false)),
+        // The other names of the evaluation have no text, and it doesn't know the computed ones.
+        (vec![relation("name", &[var("x")]), text(var("x"), N3_NAMES[0])], None),
+        (vec![list("l"), text(var("p"), N3_NAMES[0]), slot(var("l"), &var("p"), iri("a"))], None),
+        (vec![text(var("p"), N3_NAMES[3]), slot(Term::int(1), &var("p"), var("x"))], None),
+        (vec![text(var("p"), "http://ex/p"), slot(var("l"), &var("p"), iri("a"))], Some(false)),
+        (vec![text(iri("p"), "http://ex/p"), list("l")], Some(true)),
+    ] {
+        assert_eq!(asks(&d, &[&all]), want, "{all:?}");
+    }
+    // Without such a name in the document, a computed one is a name like others.
+    let plain = document(vec![Rule::fact(relation("pair", &[Term::int(2), Term::int(1)]))]);
+    let computed = [relation("pair", &[var("x"), var("y")]), text(var("p"), N3_NAMES[3])];
+    assert_eq!(asks(&plain, &[&computed]), Some(true));
+    let more = [&computed[..], &[slot(var("x"), &var("p"), var("y"))]].concat();
+    assert_eq!(asks(&plain, &[&more]), Some(false));
+    // The usual case: the document has frames with the name.
+    let usual = document(vec![Rule::fact(frame(iri("a"), "p", Term::int(1)))]);
+    let named = [text(var("p"), "http://ex/p"), slot(var("x"), &var("p"), Term::int(1))];
+    assert_eq!(asks(&usual, &[&named]), Some(true));
+}
+
 /// RIF doesn't say what `1 div 0` is, so nothing that depends on it is refuted.
 #[test]
 fn equalities_of_constants_variables_and_lists() {
@@ -880,6 +930,12 @@ fn random_documents_have_the_closure_of_the_definitions() {
         let truth = model(&with, &mut open).len() > facts.len();
         let answer = asks(&d, &[&ask]);
         *answers.entry(answer).or_insert(0) += 1;
+        // Other IRIs instead of `a` and `p` change nothing, whatever they mean in N3.
+        let names = [r.next(N3_NAMES.len()), r.next(N3_NAMES.len() - 1)];
+        let mut rename = |t: &Term| renamed(t, &[N3_NAMES[names[0]], N3_NAMES[(names[0] + names[1] + 1) % N3_NAMES.len()]]);
+        let other = document(d.rules.iter().map(|r| in_rule(r, &mut rename)).collect());
+        let other_ask: Vec<Atom> = ask.iter().map(|a| in_atom(a, &mut rename)).collect();
+        assert_eq!(asks(&other, &[&other_ask]), answer, "round {round}: {other_ask:?} of {other:?}");
         match answer {
             Some(answer) => assert_eq!(answer, truth, "round {round}: {ask:?} of {d:?}"),
             None => assert!(open && !truth, "round {round}: {ask:?} of {d:?}"),
@@ -887,6 +943,47 @@ fn random_documents_have_the_closure_of_the_definitions() {
     }
     assert!(refused > rounds / 10 && derived > rounds / 10, "{refused} {derived}");
     assert!(answers.values().all(|&n| n > rounds / 50) && answers.len() == 3, "{answers:?}");
+}
+
+/// IRIs that N3 rules read in a way of their own.
+const N3_NAMES: [&str; 7] = [
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#first",
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest",
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil",
+    "http://www.w3.org/2000/10/swap/math#greaterThan",
+    "http://www.w3.org/2000/10/swap/list#in",
+    "http://www.w3.org/2000/10/swap/log#implies",
+    "http://www.w3.org/2007/rif-builtin-function#numeric-add",
+];
+
+/// `t` with the `names` instead of `a` and `p`.
+fn renamed(t: &Term, names: &[&str; 2]) -> Term {
+    let each = |items: &[Term]| items.iter().map(|t| renamed(t, names)).collect();
+    match t {
+        Term::Iri(_) if *t == iri("a") => Term::Iri(names[0].into()),
+        Term::Iri(_) if *t == iri("p") => Term::Iri(names[1].into()),
+        Term::List(items) => Term::List(each(items)),
+        Term::External { op, args } => Term::External { op: *op, args: each(args) },
+        other => other.clone(),
+    }
+}
+
+/// A rule with `f` applied to its terms.
+fn in_rule(rule: &Rule, f: &mut impl FnMut(&Term) -> Term) -> Rule {
+    let mut all = |atoms: &[Atom]| atoms.iter().map(|a| in_atom(a, f)).collect();
+    Rule { head: all(&rule.head), body: all(&rule.body) }
+}
+
+/// An atom with `f` applied to its terms.
+fn in_atom(a: &Atom, f: &mut impl FnMut(&Term) -> Term) -> Atom {
+    match a {
+        Atom::Frame { obj, pred, val } => Atom::Frame { obj: f(obj), pred: f(pred), val: f(val) },
+        Atom::Member { obj, class } => Atom::Member { obj: f(obj), class: f(class) },
+        Atom::Subclass { sub, sup } => Atom::Subclass { sub: f(sub), sup: f(sup) },
+        Atom::Equal { left, right } => Atom::Equal { left: f(left), right: f(right) },
+        Atom::Relation { name, args } => Atom::Relation { name: f(name), args: args.iter().map(f).collect() },
+        Atom::Builtin { op, args } => Atom::Builtin { op: *op, args: args.iter().map(f).collect() },
+    }
 }
 
 fn random_constant(r: &mut Random) -> Term {
