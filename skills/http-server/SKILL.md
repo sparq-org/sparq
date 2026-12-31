@@ -400,7 +400,7 @@ for a complete result.* Two mechanisms enforce it, the second strictly on top of
    response header plus, after the last data chunk, either `X-Sparq-Complete: true` or
    `X-Sparq-Truncated: <reason>` where the reason is `deadline` | `max-rows` | `max-bytes` |
    `cancelled` | `snapshot-pressure` | `panic` | `error` — the same classification the pre-first-byte path maps to
-   `503`/`413`. A client that did NOT negotiate trailers instead sees the chunked stream abort
+   `503`/`413`/`500`. A client that did NOT negotiate trailers instead sees the chunked stream abort
    **without its terminating zero-length chunk** (a transport error), since hyper would drop a
    trailers frame for it anyway.
 
@@ -709,6 +709,9 @@ Status: aged-out generation → `410 Gone`; never-published / unparsable / pinni
 *update* (an update always applies to current) → `400`. All identical in both feature states —
 `time-travel` only changes how far back a pin can reach.
 
+A Graph Store `GET` or `HEAD` takes `generation=N` too and answers with the same header, so a whole
+graph can be read as of that generation. A Graph Store write with it is a `400`.
+
 **4. WebSocket subscriptions (SEPA-style live SELECT).** Connect to
 `ws://127.0.0.1:3030/subscriptions`, send `subscribe`, get `subscribed` + an initial
 `notification` (sequence 0 = full result as `addedResults`), then added/removed bindings
@@ -724,7 +727,9 @@ server:  {"notification": {"id": 1, "sequence": 1, "addedResults": {…}, "remov
 client:  {"unsubscribe": {"id": 1}}
 server:  {"unsubscribed": {"id": 1}}
 ```
-`addedResults`/`removedResults` are each full SPARQL-JSON results objects. Refusals and
+`addedResults`/`removedResults` are each full SPARQL-JSON results objects. Equal rows count as
+one, so a `SELECT` without `DISTINCT` reports a row once however often it occurs, and in no
+particular order. Refusals and
 failed re-evaluations come back as `{"error": {"message": …, "id"?: n}}`.
 
 sq-cxk5: when `--auth-token-read` is set, the upgrade is gated behind the read
@@ -810,11 +815,11 @@ curl -X DELETE 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g'
 
 # PATCH = atomic, graph-scoped in-place MODIFY (sq-hj4n; 204 on success). Two body dialects:
 #   1) application/sparql-update (ALWAYS-ON) — the body IS a SPARQL Update, applied atomically
-#      through the same writer, with its WHERE dataset scoped to the addressed graph:
+#      through the same writer, with the addressed graph as its default graph:
 curl -X PATCH 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
      -H 'content-type: application/sparql-update' \
-     --data 'DELETE DATA { GRAPH <http://ex/g> { <http://ex/s> <http://ex/p> <http://ex/o> } } ;
-             INSERT DATA { GRAPH <http://ex/g> { <http://ex/s> <http://ex/p> <http://ex/o2> } }'
+     --data 'DELETE DATA { <http://ex/s> <http://ex/p> <http://ex/o> } ;
+             INSERT DATA { <http://ex/s> <http://ex/p> <http://ex/o2> }'
 #   2) text/n3 (Solid N3-Patch, OPT-IN: needs the `n3-patch` build feature AND --n3-patch / SPARQ_N3_PATCH=1;
 #      else 415). solid:where must have exactly one solution and every solid:deletes triple must exist, else 409:
 curl -X PATCH 'http://127.0.0.1:3030/sparql/graph?default' \
@@ -938,8 +943,9 @@ generation/writer-seq: a header recording the `from-generation` N → the curren
 plus the per-pod epoch vector at `to`, then the **quad-set change** (inserted + deleted quads, each
 as N-Quads) between those two generations. `from` must still be **retained** by the ring — without
 the `time-travel` feature only the last few generations (the concurrency window) are retained, so a
-`from` older than that is `410 Gone` (widen retention with `time-travel`); a missing/invalid `from`
-is `400`. To recover to a chosen point, restore the base then **replay the delta chain forward**:
+`from` older than that is `410 Gone` (widen retention with `time-travel`), as is one that the store
+has not reached, which happens after a restore: the numbers start again, so take a full backup. A
+missing/invalid `from` is `400`, as is the current generation, when there is nothing to back up. To recover to a chosen point, restore the base then **replay the delta chain forward**:
 `sparq-server --restore base.spqb --restore-delta d0.spqd --restore-delta d1.spqd …` (oldest
 first; or `SPARQ_RESTORE_DELTA`). **Fail-closed:** a corrupt / version-mismatched / out-of-order /
 gapped delta aborts the whole recovery and the live store is untouched (import + full replay happen
@@ -1048,7 +1054,8 @@ currently executing SPARQL queries, providing GraphDB query-monitoring and kill 
 - **`DELETE /queries/{id}`** — WRITE-gated (fail-closed). Cooperatively cancels the named
   query by flipping the `sq-kq9ia` `Arc<AtomicBool>` cancel flag wired into its `QueryBudget`.
   The engine observes it at the next poll site and aborts. Returns `204 No Content` on success;
-  `404` if the id is not found (already finished or bad id).
+  `404` if the id is not found (already finished or bad id). The client of the stopped query gets a
+  `500` that says it was stopped, so that it does not send the query again by itself.
 - **RAII lifetime**: each executing SELECT/ASK/CONSTRUCT/DESCRIBE/**EXPLAIN (plan + analyze)**
   registers on start and deregisters on completion, error, or panic — the entry is always cleaned
   up. (EXPLAIN ANALYZE wiring added in sq-t1isr,.)
@@ -1140,13 +1147,12 @@ malformed body → `400` (an invalid `text/n3` patch → `422`); an unsupported 
 resource applies an atomic modify to the addressed graph, with two body dialects:
 
 - **`application/sparql-update` (ALWAYS-ON, no feature):** the body IS a SPARQL Update, applied
-  atomically through the shared writer. It is **scoped** to the addressed graph by defaulting the
-  update's WHERE dataset to that graph (the SPARQL 1.1 Protocol §2.2 `using-graph-uri` mechanism).
-  **Honest scope:** this scopes what the WHERE *reads*; an operation that explicitly names a
-  *different* graph (`INSERT DATA { GRAPH <other> { … } }`, or an in-body `WITH`/`USING`) still
-  targets where it says — and supplying the override alongside an in-body `USING`/`WITH` on a
-  *named*-graph PATCH is the §2.2 conflict `400`. For `?default` the scoping is a no-op (the default
-  graph is already the WHERE default). Success → `204`.
+  atomically through the shared writer. The addressed graph takes the place of the default graph:
+  every `WHERE` reads it, and triples outside a `GRAPH` block, `LOAD`, `CLEAR DEFAULT` and
+  `DROP DEFAULT` change it. An operation that names a *different* graph itself
+  (`INSERT DATA { GRAPH <other> { … } }`) still changes that one. In the PATCH of a named graph a
+  `WHERE` sees no other graph, and `USING`, `WITH`, `ADD`, `COPY` and `MOVE` are a `400`.
+  Success → `204`.
 - **`text/n3` (OPT-IN — the `n3-patch` build feature AND `--n3-patch` / `SPARQ_N3_PATCH=1`):** a
   [Solid N3 Patch](https://solidproject.org/TR/protocol#n3-patch), read by `sparq-n3-patch`, the
   same code the Solid server uses. The body holds exactly one `solid:InsertDeletePatch` with at most
@@ -1429,9 +1435,10 @@ memory, so there is no per-request data parse, and the 100k-node case where the 
 `rdf-validate-shacl` OOMs is handled natively by `sparq-shacl`).
 
 - `POST /shacl/validate` — the request **body** is the SHACL shapes graph (RDF: `text/turtle` /
-  `application/n-triples` / `application/n-quads` / `application/trig` / `application/rdf+xml`,
-  classified by `Content-Type` like a GSP write body, and gzip-decoded under the same zip-bomb
-  cap). The **data** graph is the server's pinned store snapshot.
+  `application/n-triples` / `application/n-quads` / `application/trig` / `application/rdf+xml` /
+  `application/ld+json` with `jsonld`, classified by `Content-Type` like a GSP write body, and
+  gzip-decoded under the same zip-bomb cap). The **data** graph is the default graph of the server's
+  pinned store snapshot; named graphs are not validated.
 - **Response, content-negotiated from `Accept`:** the default is the JSON projection PSS / the
   wasm `shacl` binding consume — `{ "conforms": bool, "results": [{ "focusNode", "path", "value",
   "sourceShape", "sourceConstraintComponent", "severity", "message" }] }`; `Accept: text/turtle`
@@ -1465,7 +1472,8 @@ Shapes that use the same lists, texts or queries too often to be read in full ge
 **SHACL transaction guard (`sq-lsp7k.2.4`, same `shacl` feature).** Build with
 `--features shacl`, load a shapes graph with `--shacl-shapes FILE` (env
 `SPARQ_SHACL_SHAPES`), and enable `--shacl-guard` (env `SPARQ_SHACL_GUARD=1`) to validate the
-post-state of every SPARQL Update and Graph Store write. A conforming candidate commits normally;
+post-state of the default graph after every SPARQL Update and Graph Store write (named graphs are not
+validated). A conforming candidate commits normally;
 a non-conforming candidate is rejected with **`422 Unprocessable Entity`** and the same JSON
 validation-report projection as `/shacl/validate`, and the published/durable store is unchanged.
 Validation runs on the writer's private candidate before persistence and publish, so GSP
@@ -1925,9 +1933,10 @@ SPARQ_CORS_ALLOW_ORIGIN='https://app.example.org, http://localhost:5173' \
 
 Each entry is an RFC 6454 origin `scheme://host[:port]`. CLI + `--cors-allow-origin-file` + env
 merge additively (same precedence as the SERVICE allowlist). When non-empty, a middleware in
-`harden()` reflects an **allowlisted** request `Origin` into `Access-Control-Allow-Origin` (+
-`Vary: Origin`) and answers the `OPTIONS` preflight for it; an **un-listed** origin gets **no**
-CORS header (browser blocks it). Deliberately conservative: **never** `Access-Control-Allow-
+`harden()` reflects an **allowlisted** request `Origin` into `Access-Control-Allow-Origin` and
+answers the `OPTIONS` preflight for it; an **un-listed** origin gets **no** CORS header (browser
+blocks it). Every answer carries `Vary: Origin`. A page can read the headers `Sparq-Generation`,
+`Location`, `Allow` and `WWW-Authenticate`. Deliberately conservative: **never** `Access-Control-Allow-
 Origin: *`, **never** `Access-Control-Allow-Credentials`, a `*` entry is rejected at startup. It
 is a **browser-read gate only** — it does *not* relax the Bearer-token auth gate, the bind
 posture, the body limit, the SERVICE allowlist, or the row caps (an allowlisted browser still

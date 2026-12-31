@@ -56,8 +56,8 @@ use sparq_serve::{
 };
 
 use crate::exec::{
-    apply_update_dataset, prepare_parsed, DatasetOverride, ParsedQuery, PrepareError, QueryForm,
-    UpdateDatasetError, UsingOverride,
+    apply_update_dataset, default_graph_to, prepare_parsed, DatasetOverride, ParsedQuery,
+    PrepareError, QueryForm, UpdateDatasetError, UsingOverride,
 };
 #[cfg(feature = "http2")]
 use crate::client_progress::SocketProgress;
@@ -4292,7 +4292,7 @@ async fn well_known_void(
     // Pin the current generation; generate against its immutable snapshot.
     let pin = state.current();
     match crate::descriptors::void_descriptor(pin.snapshot(), &dataset_iri, accept) {
-        Ok(d) => text_response(StatusCode::OK, d.content_type, d.body, false),
+        Ok(d) => vary_by_accept(text_response(StatusCode::OK, d.content_type, d.body, false)),
         // (sq-kfel, ASVS-G3) `e` is an internal serializer error — withhold it.
         Err(e) => sanitized_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -4339,7 +4339,7 @@ fn service_description_response(
             &named_graphs,
             accept,
         ) {
-            Ok(d) => text_response(StatusCode::OK, d.content_type, d.body, false),
+            Ok(d) => vary_by_accept(text_response(StatusCode::OK, d.content_type, d.body, false)),
             // (sq-kfel, ASVS-G3) `e` is an internal serializer error — withhold it.
             Err(e) => sanitized_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -4735,7 +4735,12 @@ async fn tpf_endpoint(
     // sq-oy1f.1: route through the shared graph serialiser so the JSON-LD arm is
     // covered uniformly (and the match stays exhaustive when the `jsonld` feature is on).
     match serialise_graph_within(&triples, fmt, &QueryBudget::unlimited()) {
-        Ok(body) => text_response(StatusCode::OK, fmt.content_type(), body, head_only),
+        Ok(body) => vary_by_accept(text_response(
+            StatusCode::OK,
+            fmt.content_type(),
+            body,
+            head_only,
+        )),
         Err(e) => execution_error(&e, state.config().redact_logs),
     }
 }
@@ -4868,8 +4873,7 @@ fn parse_shapes_graph(body: &Bytes, content_type: &str, redact: bool) -> Result<
         }
         None => Err(json_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "SHACL shapes body must be RDF: Content-Type 'text/turtle', 'application/n-triples', \
-             'application/n-quads', 'application/trig' or 'application/rdf+xml'",
+            &GSP_WRITE_BODY_415.replace("GSP write body", "SHACL shapes body"),
         )),
     }
 }
@@ -5999,12 +6003,17 @@ fn resolve_pin(
     url_params: &HashMap<String, String>,
     body_params: Option<&HashMap<String, String>>,
 ) -> Result<PinnedGen, Response> {
-    let raw = match body_params
+    let raw = body_params
         .and_then(|m| m.get("generation"))
-        .or_else(|| url_params.get("generation"))
-    {
-        Some(raw) => raw,
-        None => return Ok(state.current()),
+        .or_else(|| url_params.get("generation"));
+    pinned(state, raw.map(String::as_str))
+}
+
+/// The snapshot that the `generation` parameter `raw` names, or the current one without it.
+#[allow(clippy::result_large_err)] // as in `resolve_pin`
+fn pinned(state: &AppState, raw: Option<&str>) -> Result<PinnedGen, Response> {
+    let Some(raw) = raw else {
+        return Ok(state.current());
     };
     // (sq-ci2d6) Positional format args throughout (CodeQL `rust/unused-variable`
     // false-positive on inline captures — this path is now compiled into the DEFAULT build).
@@ -6052,6 +6061,15 @@ fn resolve_pin(
             ),
         )
     })
+}
+
+/// Refuses a write with a `generation`: a pin is for reading, and a write goes to the current
+/// generation, so ignoring the pin would change data that the client did not look at.
+fn pinned_write() -> Response {
+    bad_request(
+        "the 'generation' parameter pins queries to a retained generation; \
+         updates always apply to the current generation",
+    )
 }
 
 /// Stamps the `Sparq-Generation` response header: the generation number the response was
@@ -6185,17 +6203,11 @@ async fn sparql_endpoint(
                 // `federation-descriptors` feature is compiled in AND the config flag is set).
                 // Otherwise the historical 400.
                 #[cfg(feature = "federation-descriptors")]
-                None if method != Method::HEAD => {
-                    match service_description_response(
-                        &state,
-                        &headers,
-                        &uri,
-                        transport,
-                    ) {
-                        Some(resp) => resp,
-                        None => bad_request("missing 'query' parameter"),
-                    }
-                }
+                None => match service_description_response(&state, &headers, &uri, transport) {
+                    Some(resp) => resp,
+                    None => bad_request("missing 'query' parameter"),
+                },
+                #[cfg(not(feature = "federation-descriptors"))]
                 None => bad_request("missing 'query' parameter"),
             }
         }
@@ -6211,8 +6223,13 @@ async fn sparql_endpoint(
         // the SAME `handle_post` downstream — query execution, Accept negotiation and the auth /
         // egress gates are shared, so QUERY cannot bypass them.
         ref m if m.as_str() == "QUERY" => handle_post(&state, &headers, &body, &url, true).await,
-        _ => method_not_allowed(&[Method::GET, Method::HEAD, Method::POST]),
+        _ => method_not_allowed(&[Method::GET, Method::HEAD, Method::POST, query_method()]),
     }
+}
+
+/// The `QUERY` method, which `http::Method` has no constant for.
+fn query_method() -> Method {
+    Method::from_bytes(b"QUERY").expect("a method name")
 }
 
 /// What the URL of a `/sparql` request says.
@@ -6408,11 +6425,12 @@ async fn handle_post(
             // (sq-ci2d6) `?generation` is a READ pin (default build, bounded to the
             // ring's concurrency-retention window); an update always applies to the current
             // generation, so pinning one is an HONEST refusal, never a silent ignore.
-            if url_params.contains_key("generation") {
-                let resp = bad_request(
-                    "the 'generation' parameter pins queries to a retained generation; \
-                     updates always apply to the current generation",
-                );
+            if [Some(url_params), params]
+                .into_iter()
+                .flatten()
+                .any(|p| p.contains_key("generation"))
+            {
+                let resp = pinned_write();
                 #[cfg(feature = "audit-log")]
                 if let Some(a) = audit {
                     a.emit(&resp);
@@ -6514,10 +6532,7 @@ async fn handle_post(
         // the ring's concurrency-retention window): an update can only apply to the current
         // generation, so a `generation` pin on an update is an honest refusal, not a silent ignore.
         if url_params.contains_key("generation") {
-            let resp = bad_request(
-                "the 'generation' parameter pins queries to a retained generation; \
-                 updates always apply to the current generation",
-            );
+            let resp = pinned_write();
             #[cfg(feature = "audit-log")]
             if let Some(a) = audit {
                 a.emit(&resp);
@@ -6832,13 +6847,29 @@ async fn admin_backup_delta(
             )
         }
     };
+    let current = state.current().number();
+    if from > current {
+        return json_error(
+            StatusCode::GONE,
+            &format!(
+                "this store has no generation {} (current generation: {}); the numbers start again \
+                 after a restore, so take a full backup first",
+                from, current
+            ),
+        );
+    }
+    if from == current {
+        return bad_request(
+            "nothing has changed since the `from` generation, which is the current one",
+        );
+    }
     let st = state.clone();
     let task = tokio::task::spawn_blocking(move || {
         let mut buf = Vec::new();
         st.export_delta_from(from, &mut buf).map(|meta| (meta, buf))
     });
     match task.await {
-        // `from` is no longer retained (aged out / never published): 410 Gone, mirroring time-travel.
+        // `from` is no longer retained: 410 Gone, mirroring time-travel.
         Ok(Ok((None, _))) => json_error(
             StatusCode::GONE,
             "the `from` generation is no longer retained (aged out of the retention window); \
@@ -6858,7 +6889,7 @@ async fn admin_backup_delta(
             )
             .body(axum::body::Body::from(bytes))
             .unwrap(),
-        // A range/serialisation error (e.g. `from` >= current): the store is untouched (read-only).
+        // A range/serialisation error: the store is untouched (read-only).
         Ok(Err(e)) => sanitized_error(
             StatusCode::BAD_REQUEST,
             "backup-delta",
@@ -6917,7 +6948,7 @@ async fn run_query(
 ) -> Response {
     let number = gen.number();
     let resp = run_query_pinned(state, query, headers, head_only, explain, gen, dataset).await;
-    with_generation_header(resp, number)
+    with_generation_header(vary_by_accept(resp), number)
 }
 
 /// The engine answers a ground triple by dictionary lookup and an exact
@@ -9281,6 +9312,13 @@ pub(crate) fn engine_error_response(e: &str, config: &ServerConfig, apply_max_re
             &format!("result exceeds the server's working-set byte limit ({max} bytes, --max-query-bytes (memory cap)); narrow the query (e.g. project fewer variables, add LIMIT) or raise the limit"),
         );
     }
+    // Not a 503: a client would send the query again that somebody has just stopped.
+    if e.contains("query budget exceeded (cancelled)") {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "stopped on the server before it finished (DELETE /queries/{id}); an update changed nothing",
+        );
+    }
     // (sq-iu0c) A SERVICE to a host the egress allowlist / default-deny SSRF
     // policy blocked is a POLICY decision, not a server fault — surface it as an honest 403
     // (Forbidden), distinct from the generic 500 below, so clients and alerting can tell a
@@ -9378,6 +9416,14 @@ enum GraphRef {
     Named(String),
 }
 
+/// The `generation` a Graph Store request names. The last value counts, as on `/sparql`.
+fn pin_param(params: &[(String, String)]) -> Option<String> {
+    params
+        .iter()
+        .rfind(|(key, _)| key == "generation")
+        .map(|(_, value)| value.clone())
+}
+
 /// Indirect graph identification: `?default` or `?graph=<iri>`.
 async fn graph_store_indirect(
     State(state): State<AppState>,
@@ -9386,6 +9432,7 @@ async fn graph_store_indirect(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let pin = pin_param(&params);
     let is_default = params.iter().any(|(key, _)| key == "default");
     let mut named = params
         .into_iter()
@@ -9404,7 +9451,7 @@ async fn graph_store_indirect(
             let iri = mint_graph_iri();
             let location = header::HeaderValue::from_str(&iri).expect("a minted IRI is ASCII");
             let mut resp =
-                graph_store(&state, &method, GraphRef::Named(iri), &headers, body).await;
+                graph_store(&state, &method, GraphRef::Named(iri), pin, &headers, body).await;
             if resp.status() == StatusCode::CREATED {
                 resp.headers_mut().insert(header::LOCATION, location);
             }
@@ -9417,7 +9464,7 @@ async fn graph_store_indirect(
         }
         _ => return bad_request("indirect graph identification accepts exactly one of '?default' or '?graph=<uri>', not both"),
     };
-    graph_store(&state, &method, graph, &headers, body).await
+    graph_store(&state, &method, graph, pin, &headers, body).await
 }
 
 /// Direct graph identification: the request URI IS the graph's resource (RFC 3986). The
@@ -9428,6 +9475,7 @@ async fn graph_store_direct(
     State(state): State<AppState>,
     method: Method,
     axum::extract::Path(path): axum::extract::Path<String>,
+    Query(params): Query<Vec<(String, String)>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -9436,6 +9484,7 @@ async fn graph_store_direct(
         &state,
         &method,
         GraphRef::Named(escape_iri(&iri)),
+        pin_param(&params),
         &headers,
         body,
     )
@@ -9475,6 +9524,7 @@ async fn graph_store(
     state: &AppState,
     method: &Method,
     graph: GraphRef,
+    pin: Option<String>,
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -9525,10 +9575,16 @@ async fn graph_store(
         return resp;
     }
     let resp = match *method {
-        Method::GET | Method::HEAD => {
-            let head_only = *method == Method::HEAD;
-            serialise_graph(state, graph, headers, head_only).await
-        }
+        Method::GET | Method::HEAD => match pinned(state, pin.as_deref()) {
+            Ok(gen) => {
+                let number = gen.number();
+                let head_only = *method == Method::HEAD;
+                let resp = serialise_graph(state, gen, graph, headers, head_only).await;
+                with_generation_header(resp, number)
+            }
+            Err(resp) => resp,
+        },
+        _ if pin.is_some() => pinned_write(),
         Method::PUT => gsp_put(state, graph, headers, &body).await,
         Method::POST => gsp_post(state, graph, headers, &body).await,
         Method::DELETE => gsp_delete(state, graph).await,
@@ -9979,7 +10035,14 @@ async fn gsp_patch(
                     named: Vec::new(),
                 },
             };
-            match rewrite_update(update, base_iri(&graph), &over, state.config().redact_logs) {
+            let redact = state.config().redact_logs;
+            let addressed = |update: String| match &graph {
+                GraphRef::Default => Ok(update),
+                GraphRef::Named(iri) => {
+                    default_graph_to(&update, iri).map_err(|e| update_dataset_error(e, redact))
+                }
+            };
+            match rewrite_update(update, base_iri(&graph), &over, redact).and_then(addressed) {
                 // Reuse the shared update path: atomic group-commit, 204 on success, the same
                 // budget/timeout/sanitized-rejection discipline as the /sparql update body.
                 Ok(rewritten) => run_update(state, rewritten).await,
@@ -10065,6 +10128,7 @@ fn graph_exists(state: &AppState, graph: &GraphRef) -> bool {
 /// that does not exist serialises as the empty graph (200, empty body) per GSP read.
 async fn serialise_graph(
     state: &AppState,
+    gen: PinnedGen,
     graph: GraphRef,
     headers: &HeaderMap,
     head_only: bool,
@@ -10076,8 +10140,6 @@ async fn serialise_graph(
         Err(response) => return response,
     };
     let budget = make_budget(&config, false);
-    // Pinned for the whole dump: the serialisation is consistent with request start.
-    let gen = state.current();
     let cfg = config.clone();
     let task = tokio::task::spawn_blocking(move || {
         match graph_dump_triples(gen.snapshot(), &graph, &budget) {
@@ -10102,6 +10164,16 @@ async fn serialise_graph(
 fn vary_by_negotiation(mut response: Response) -> Response {
     let by = if cfg!(feature = "jsonld") { "Accept, Link" } else { "Accept" };
     response.headers_mut().append(header::VARY, header::HeaderValue::from_static(by));
+    response
+}
+
+/// The same for the other answers that `Accept` chose the form of. A graph read says it itself.
+fn vary_by_accept(mut response: Response) -> Response {
+    if response.status().is_success() && !response.headers().contains_key(header::VARY) {
+        response
+            .headers_mut()
+            .insert(header::VARY, header::HeaderValue::from_static("Accept"));
+    }
     response
 }
 
@@ -10448,7 +10520,11 @@ fn rewrite_update(
     if over.is_empty() {
         return Ok(update);
     }
-    apply_update_dataset(&update, over).map_err(|e| match e {
+    apply_update_dataset(&update, over).map_err(|e| update_dataset_error(e, redact))
+}
+
+fn update_dataset_error(e: UpdateDatasetError, redact: bool) -> Response {
+    match e {
         UpdateDatasetError::Malformed(msg) => content_error(
             StatusCode::BAD_REQUEST,
             "update-parse",
@@ -10462,7 +10538,7 @@ fn rewrite_update(
              an in-update USING / USING NAMED / WITH clause (SPARQL 1.1 Protocol §2.2), nor with \
              ADD, COPY or MOVE, which have no WHERE clause",
         ),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -10831,12 +10907,15 @@ fn security_headers(mut resp: Response) -> Response {
 // ---------------------------------------------------------------------------
 
 /// The methods advertised in a CORS preflight response. The HTTP surface accepts GET /
-/// HEAD / POST (SPARQL query + the GSP read/write verbs) plus OPTIONS itself; PUT /
+/// HEAD / POST (SPARQL query + the GSP read/write verbs) plus OPTIONS itself; PUT / PATCH /
 /// DELETE are the GSP write verbs; QUERY is the SPARQL Protocol query verb
 /// (w3c/sparql-protocol#40, sq-b3df9) so a browser can preflight a `fetch(…, {method:
 /// 'QUERY'})`. A browser's actual request is still subject to every other guard (auth,
 /// body limit, …) — advertising a method here does not bypass them.
-const CORS_ALLOW_METHODS: &str = "GET, HEAD, POST, PUT, DELETE, QUERY, OPTIONS";
+const CORS_ALLOW_METHODS: &str = "GET, HEAD, POST, PUT, PATCH, DELETE, QUERY, OPTIONS";
+
+/// The response headers that a script may read, besides those that every script may.
+const CORS_EXPOSE_HEADERS: &str = "Sparq-Generation, Location, Allow, WWW-Authenticate";
 
 /// The request headers advertised as allowed in a preflight when the browser does not
 /// send its own `Access-Control-Request-Headers` (we otherwise reflect that list). Covers
@@ -10858,7 +10937,7 @@ const CORS_MAX_AGE: &str = "600";
 /// with a `204` + the allowed methods/headers/max-age, WITHOUT running the inner stack.
 /// Any other request runs the inner stack normally and the actual-request CORS headers are
 /// stamped onto its response. A request with no `Origin`, or with an un-listed `Origin`,
-/// passes through completely untouched (no CORS header at all).
+/// gets no CORS header, only `Vary: Origin`.
 async fn cors_layer(
     allow: crate::cors_config::CorsAllowlist,
     req: axum::extract::Request,
@@ -10926,15 +11005,20 @@ async fn cors_layer(
 
     // Actual (non-preflight) request: run the inner stack, then stamp the CORS
     // response headers for an allowlisted origin. `Vary: Origin` is APPENDED (not
-    // inserted) so we never clobber a `Vary` a handler already set.
+    // inserted) so we never clobber a `Vary` a handler already set. It goes on every answer: a
+    // cache must not give an allowlisted page the copy it stored for a request without `Origin`.
     let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
     if let Some(origin) = origin_allowed {
-        let h = resp.headers_mut();
         if let Ok(v) = header::HeaderValue::from_str(&origin) {
             h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
         }
-        h.append(header::VARY, header::HeaderValue::from_static("Origin"));
+        h.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            header::HeaderValue::from_static(CORS_EXPOSE_HEADERS),
+        );
     }
+    h.append(header::VARY, header::HeaderValue::from_static("Origin"));
     resp
 }
 

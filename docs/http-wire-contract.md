@@ -174,8 +174,8 @@ created/replaced distinction is advisory, see `status_contract`); `POST` merges 
 (`204`; `201` when it creates); `DELETE` drops
 (`204`; `404` for an absent named graph; `?default` always `204` — CLEAR DEFAULT); `PATCH`
 applies an **atomic graph-scoped SPARQL Update** (`Content-Type: application/sparql-update`,
-always-on → `204`; the opt-in `text/n3` N3-Patch dialect is
-[unstable](#explicitly-unstable-surface)).
+always-on → `204`; the addressed graph takes the place of the default graph; the opt-in
+`text/n3` N3-Patch dialect is [unstable](#explicitly-unstable-surface)).
 
 **Accepted write body types:** `text/turtle` (also the default for an absent/empty
 `Content-Type`), `application/x-turtle`, `application/n-triples`, `text/plain`,
@@ -224,6 +224,7 @@ on full message text.
 | `415` | unsupported request `Content-Type` (§1, §3) | permanent | — |
 | `429` | concurrency cap: request shed **before it ran** | **transient** | — |
 | `500` | caught handler panic / unclassified internal error | defect — surface, do not hot-retry | — |
+| `500` | *(feature: `query-registry`)* query or update stopped with `DELETE /queries/{id}` | permanent: somebody stopped it on purpose | `stopped on the server` |
 | `503` | query/update timeout; durable-write refusal (write **not** applied); subscription capacity | **transient** | `timed out` (timeout case) |
 
 **Transient = `429` and `503` only; everything else is permanent.** The full
