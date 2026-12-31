@@ -212,7 +212,7 @@ Library surface re-exported from `sparq_server` (behind the default `server` fea
   max_query_bytes: Option<usize>,
   max_decompress_ratio: usize, max_subscriptions: usize, max_subscriptions_per_conn: usize,
   verbose: bool, redact_logs: bool, allow_remote: bool, auth_token: Option<String>, auth_token_read: bool,
-  service_allow: ServiceAllowlist, /* + time_travel_* / facets / complete under their features, + audit_log under audit-log feature */ }` with
+  service_allow: ServiceAllowlist, /* + time_travel_* / facets / complete / text_search under their features, + audit_log under audit-log feature */ }` with
   `ServerConfig::default()` and `ServerConfig::from_env()`.
   (`update_where_timeout` = separate, typically-SHORTER writer-side WHERE deadline for SPARQL
   UPDATE that bounds writer-queue **head-of-line blocking** from a slow update — `None` =
@@ -1331,6 +1331,33 @@ The first request builds the index on the blocking pool and the first ranked req
 PageRank. Concurrent requests share those results. After an update or restore, the next request
 uses the new graph, including deletions.
 
+**5c-quater. Full-text search in queries (OPT-IN; feature `text`).** With `--text-search` a query
+can use the `text:` predicates of `sparq-text` (all but `text:fuzzy`), described in the
+[full-text-search skill](../full-text-search/SKILL.md):
+
+```sh
+cargo run -p sparq-server --features text -- data.ttl --text-search
+curl -G http://127.0.0.1:3030/sparql --data-urlencode 'query=
+  PREFIX text: <http://sparq.dev/text#>
+  SELECT ?s ?title ?score {
+    ?s <http://ex/title> ?title .
+    ?title text:matches "quick fo*" ; text:score ?score
+  } ORDER BY DESC(?score) LIMIT 10'
+```
+
+- It works on `/sparql` in every query form and result format, with `explain`, in subscriptions
+  (a new match is a notification) and in `/templates` queries. A pattern searches the graphs that
+  it is about: the default graph, those of `GRAPH`, `FROM` or the protocol's `default-graph-uri`.
+- The first such query after a write brings the index up to date. It reads all texts for that, and
+  indexes the new ones. The indexes of the last two generations asked for stay in memory.
+- Eight searches run at a time and the others wait. The query timeout, `--max-query-rows` and
+  `--max-query-bytes` apply to the search and again to the query after it. An index that takes
+  longer than the timeout is still finished, so a later query finds it.
+- A `text:` pattern without a constant string to search for, or with a subject that is no variable,
+  is a `400`. So is a `text:` predicate in the `WHERE` of an update.
+- With `--solid-authz` or `--access-audit-graphs` such a query is a `403`: the search can neither
+  apply per-user graph permissions nor record which graphs it reads.
+
 **5d. Triple Pattern Fragments / LDF source endpoint (OPT-IN, `sq-bzh1`).** A server can expose
 itself as a low-cost [Linked Data Fragments](http://linkeddatafragments.org/) /
 [Triple Pattern Fragments](https://www.hydra-cg.com/spec/latest/triple-pattern-fragments/)
@@ -1774,6 +1801,7 @@ env overrides the default.
 | `--federation-descriptors` | `SPARQ_FEDERATION_DESCRIPTORS` | off | (feature `federation-descriptors`) serve a VoID at `/.well-known/void` + a SPARQL Service Description on `GET /sparql` with no query — see "Federation discovery" |
 | `--facets` | `SPARQ_FACETS` | off | (feature `facets`) serve `POST /facets` grouped type/predicate/value counts over a pinned snapshot; read-gated — see "Grouped facet counts" (sq-lsp7k.5.2) |
 | `--complete` | `SPARQ_COMPLETE` | off | (feature `complete`) serve `GET /complete?q=<text>` IRI/local-name/label completion over the default graph; read-gated, refused under `--solid-authz` — see "IRI/label completion" (sq-lsp7k.9.3) |
+| `--text-search` | `SPARQ_TEXT_SEARCH` | off | (feature `text`) full-text search in queries with the `text:` predicates; refused under `--solid-authz` and `--access-audit-graphs` — see "Full-text search in queries" |
 | `--tpf` | `SPARQ_TPF` | off | (feature `tpf`) serve a Triple Pattern Fragments / LDF source endpoint at `GET /tpf?subject=&predicate=&object=` (paged, full Hydra paging incl. `first`/`last`, read-only); same flag also serves brTPF bind-restricted fragments (`values` param / `POST` body) when built with the `brtpf` feature — see "Triple Pattern Fragments" |
 | `--shacl` | `SPARQ_SHACL` | off | (feature `shacl`) serve the SHACL validate endpoint `POST /shacl/validate` — POST a shapes graph, the server validates its loaded data graph against it; JSON report (default) or W3C report Turtle (`Accept: text/turtle`); read-only — see "SHACL validation endpoint" |
 | `--shacl-guard` | `SPARQ_SHACL_GUARD` | off | (feature `shacl`) reject non-conforming UPDATE/GSP post-states with `422` + JSON validation report; store unchanged |
@@ -2164,6 +2192,8 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   `complete` (default **off**, `sq-lsp7k.9.3`) pulls `sparq-text` with its default
   features disabled and serves `GET /complete`, still gated at runtime by `--complete`;
   `complete-rank` (default **off**) implies it, pulls `sparq-algos` and adds `rank=importance`.
+  `text` (default **off**) pulls `sparq-text` for the `text:` predicates in queries, still gated
+  at runtime by `--text-search`.
   Run feature tests: `cargo test -p sparq-server --features time-travel` / `--features geo` /
   `--features federation-descriptors` / `--features facets` / `--features complete`.
 - **Named graphs are real (since conformance round 3).** The engine stores the FULL dataset

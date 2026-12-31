@@ -11,6 +11,7 @@
 //!                [--max-results N] [--max-query-rows N] [--max-decompress-ratio N]
 //!                [--max-subscriptions N] [--max-subscriptions-per-conn N]
 //!                [--complete]
+//!                [--text-search]
 //!                [--service-allow HOST|*.SUFFIX]... [--service-allow-file PATH]
 //!                [--jsonld-document IRI PATH]...
 //!                [--cors-allow-origin ORIGIN]... [--cors-allow-origin-file PATH]
@@ -120,6 +121,9 @@
 //!   --complete                [sq-lsp7k.9.3] (feature `complete`) serve the OPT-IN
 //!                             prefix-completion endpoint `GET /complete`. Read-only. Off by default
 //!                                                                        [off, env SPARQ_COMPLETE=1]
+//!   --text-search             (feature `text`) full-text search in queries: the predicates
+//!                             text:matches, text:matchesAny, text:phrase, text:near, text:score
+//!                                                                        [off, env SPARQ_TEXT_SEARCH=1]
 //!   --brtpf-max-bindings N    [sq-r74h] (feature `brtpf`) DoS cap on the brTPF binding-set
 //!                             MAPPING COUNT — one index scan runs per mapping, so cost is super-linear
 //!                             in the count, not the bytes (413 beyond), 0 off
@@ -534,6 +538,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             // AppState cache. Read-only. Off by default (env SPARQ_COMPLETE=1).
             #[cfg(feature = "complete")]
             "--complete" => config.complete = true,
+            #[cfg(feature = "text")]
+            "--text-search" => config.text_search = true,
             // sq-bzh1 (epic sq-3183): OPT-IN Triple Pattern Fragments / LDF source
             // endpoint — serve a paged RDF fragment of a triple pattern at GET /tpf with Hydra
             // controls. Read-only. Off by default (env SPARQ_TPF=1).
@@ -672,6 +678,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     ""
                 };
+                let text = if cfg!(feature = "text") {
+                    " [--text-search]"
+                } else {
+                    ""
+                };
                 // sq-r74h: surface the brTPF binding-set DoS caps in --help (feature brtpf).
                 let brtpf = if cfg!(feature = "brtpf") {
                     " [--brtpf-max-bindings N] [--brtpf-max-values-bytes N]"
@@ -737,7 +748,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                      [--max-body-bytes N] [--max-concurrent N] [--max-stale-streams N] [--stale-stream-timeout SECS] \
                      [--max-results N] [--max-query-rows N] [--max-query-bytes N] [--max-decompress-ratio N] \
                      [--max-subscriptions N] \
-                     [--max-subscriptions-per-conn N]{time_travel}{service}{jsonld}{facets}{complete}{brtpf}{shacl}{n3_patch}{terse}{templates}{backup}{change_stream} \
+                     [--max-subscriptions-per-conn N]{time_travel}{service}{jsonld}{facets}{complete}{text}{brtpf}{shacl}{n3_patch}{terse}{templates}{backup}{change_stream} \
                      [--cors-allow-origin ORIGIN]... [--cors-allow-origin-file PATH] [--verbose] \
                      [--log-full-requests]{slow_query}{access_audit}{http3} [DATA_FILE]\n  \
                      or: sparq-server --health-probe [--health-probe-addr HOST:PORT]\n\n  \

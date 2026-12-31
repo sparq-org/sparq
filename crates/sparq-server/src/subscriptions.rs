@@ -499,6 +499,9 @@ enum RefuseKind {
     Timeout,
     /// `query budget exceeded (max-rows)` → 413 (the result is too large, NOT a capacity problem).
     RowCap,
+    /// A `text:` pattern that can't be searched for (see [`crate::text`]).
+    #[cfg(feature = "text")]
+    Search(StatusCode),
     /// Any other engine error (a denied SERVICE, a worker panic) → 500, like `execution_error`.
     Other,
 }
@@ -510,6 +513,8 @@ impl EvalError {
         match self.kind {
             RefuseKind::Timeout => StatusCode::SERVICE_UNAVAILABLE,
             RefuseKind::RowCap => StatusCode::PAYLOAD_TOO_LARGE,
+            #[cfg(feature = "text")]
+            RefuseKind::Search(status) => status,
             RefuseKind::Other => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -524,6 +529,19 @@ async fn evaluate(state: &AppState, query: String) -> Result<(Vec<String>, HashM
     // Pin the current generation for this evaluation (lock-free; never blocked by the
     // writer). Each re-evaluation pins afresh, so it always sees the latest commit.
     let gen = state.current();
+    #[cfg(feature = "text")]
+    let query = match crate::text::search_text(state, query, &gen).await {
+        Ok(query) => query,
+        Err(crate::text::SearchError::Refused {
+            status, message, ..
+        }) => {
+            return Err(EvalError {
+                message: message.into(),
+                kind: RefuseKind::Search(status),
+            })
+        }
+        Err(crate::text::SearchError::Engine(error)) => return Err(budget_error(&error, &config)),
+    };
     // sq-4w18: the SERVICE egress allowlist applies to subscription SELECTs
     // exactly as to /sparql ones — a federated subscription is gated like a read.
     let cfg = config.clone();

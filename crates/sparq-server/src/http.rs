@@ -677,6 +677,16 @@ pub struct ServerConfig {
     /// store, so the endpoint is gated by the read auth.
     #[cfg(feature = "complete")]
     pub complete: bool,
+    /// Full-text search in queries: the `text:` predicates of `sparq-text` find literals of the
+    /// default graph and of named graphs. The index of a generation is made by the first such
+    /// query after a write, from the one before. Off by default; the binary's `--text-search`
+    /// or `SPARQ_TEXT_SEARCH=1` sets it.
+    ///
+    /// The search can't apply permissions of a user or record which graphs it reads. So such a
+    /// query gets a `403` when `solid_authz` is set too, or with
+    /// [`AppState::with_graph_read_audit`].
+    #[cfg(feature = "text")]
+    pub text_search: bool,
     /// (sq-bzh1, epic sq-3183) OPT-IN Triple Pattern Fragments / Linked Data
     /// Fragments READ-ONLY source endpoint. When `true`, the server serves a paged RDF
     /// fragment of the triples matching one triple pattern at `GET /tpf?subject=&predicate=&
@@ -1029,6 +1039,8 @@ impl Default for ServerConfig {
             // in; the operator opts in via --complete / SPARQ_COMPLETE=1.
             #[cfg(feature = "complete")]
             complete: false,
+            #[cfg(feature = "text")]
+            text_search: false,
             // sq-bzh1: safe default — the TPF / LDF source endpoint is OFF even when
             // the feature is compiled in (the operator opts in deliberately via --tpf / SPARQ_TPF=1).
             #[cfg(feature = "tpf")]
@@ -1391,6 +1403,10 @@ impl ServerConfig {
         #[cfg(feature = "complete")]
         if let Ok(v) = std::env::var("SPARQ_COMPLETE") {
             cfg.complete = env_truthy(&v);
+        }
+        #[cfg(feature = "text")]
+        if let Ok(v) = std::env::var("SPARQ_TEXT_SEARCH") {
+            cfg.text_search = env_truthy(&v);
         }
         // sq-bzh1: SPARQ_TPF truthy ("1"/"true"/"yes"/"on") serves the Triple Pattern
         // Fragments / LDF source endpoint. Off by default. Only present with the `tpf` feature.
@@ -2800,6 +2816,9 @@ pub struct AppState {
     /// The completion index of the generation it was last asked for (see [`crate::complete`]).
     #[cfg(feature = "complete")]
     completions: Arc<crate::complete::CompletionCache>,
+    /// The text indexes of the generations that were searched last (see [`crate::text`]).
+    #[cfg(feature = "text")]
+    text_indexes: Arc<crate::text::TextIndexes>,
     /// (sq-gos8) The opt-in structured access-audit sink. `None` unless the operator
     /// configured one (`--access-audit` / `SPARQ_ACCESS_AUDIT`); shared across handlers.
     #[cfg(feature = "access-audit")]
@@ -2879,7 +2898,7 @@ pub struct AppState {
 /// the small per-entry view; cancellation flips an atomic flag while holding the lock.
 #[cfg(feature = "query-registry")]
 #[derive(Default)]
-struct QueryRegistry {
+pub(crate) struct QueryRegistry {
     next_id: std::sync::atomic::AtomicU64,
     entries: std::sync::Mutex<std::collections::HashMap<String, RegistryEntry>>,
 }
@@ -3295,6 +3314,8 @@ impl AppState {
             slow_queries,
             #[cfg(feature = "complete")]
             completions: Arc::default(),
+            #[cfg(feature = "text")]
+            text_indexes: Arc::default(),
             #[cfg(feature = "access-audit")]
             access_audit_sink,
             #[cfg(feature = "access-audit")]
@@ -3493,6 +3514,16 @@ impl AppState {
     #[cfg(feature = "complete")]
     pub(crate) fn completions(&self) -> &crate::complete::CompletionCache {
         &self.completions
+    }
+
+    #[cfg(feature = "text")]
+    pub(crate) fn text_indexes(&self) -> &crate::text::TextIndexes {
+        &self.text_indexes
+    }
+
+    #[cfg(all(feature = "text", feature = "query-registry"))]
+    pub(crate) fn running_queries(&self) -> &Arc<QueryRegistry> {
+        &self.running_queries
     }
 
     /// Pins the serving lineage and its generation together for authorization caching.
@@ -3838,6 +3869,8 @@ impl AppState {
         // Release the replaced graph's index without waiting for another request.
         #[cfg(feature = "complete")]
         self.completions.clear();
+        #[cfg(feature = "text")]
+        self.text_indexes.clear();
         // Advance the commit watch so active subscriptions re-evaluate against the restored store.
         let restored_gen = self.current().number();
         self.commits.send_replace(restored_gen);
@@ -6888,6 +6921,10 @@ async fn admin_backup_delta(
 }
 
 pub(crate) async fn run_update(state: &AppState, update: String) -> Response {
+    #[cfg(feature = "text")]
+    if crate::text::in_update(state, &update) {
+        return bad_request("text: predicates work in queries only, not in an update");
+    }
     run_write(state, move |st| st.apply_update(&update)).await
 }
 
@@ -7040,7 +7077,12 @@ async fn run_query_pinned(
         }
         let config = state.config.clone();
         let cfg = config.clone();
-        let q = sparql.to_string();
+        #[cfg(feature = "text")]
+        let prepared = match crate::text::search(state, prepared, &gen, reads.is_some()).await {
+            Ok(prepared) => prepared,
+            Err(error) => return error.response(state.config()),
+        };
+        let q = prepared.runnable();
         let analyze = explain == ExplainMode::Analyze;
         // (sq-t1isr) Register EXPLAIN ANALYZE with the running-query registry
         // (feature `query-registry`), mirroring the SELECT/CONSTRUCT pattern from sq-qsm5z.
@@ -7127,6 +7169,11 @@ async fn run_query_pinned(
         .slow_queries
         .get()
         .map(|log| log.time_query(sparql, prepared.query.query().dataset().is_some(), &gen));
+    #[cfg(feature = "text")]
+    let prepared = match crate::text::search(state, prepared, &gen, reads.is_some()).await {
+        Ok(prepared) => prepared,
+        Err(error) => return error.response(state.config()),
+    };
 
     match prepared.form {
         QueryForm::Select | QueryForm::Ask => {
@@ -14842,5 +14889,17 @@ mod from_env_tests {
         std::env::remove_var("SPARQ_COMPLETE");
         let cfg = result.expect("SPARQ_COMPLETE=1 must succeed");
         assert!(cfg.complete, "SPARQ_COMPLETE=1 must enable completion");
+    }
+
+    #[cfg(feature = "text")]
+    #[test]
+    fn from_env_reads_sparq_text_search() {
+        let _env = env_guard();
+        for (value, on) in [("1", true), ("0", false)] {
+            std::env::set_var("SPARQ_TEXT_SEARCH", value);
+            let result = ServerConfig::from_env();
+            std::env::remove_var("SPARQ_TEXT_SEARCH");
+            assert_eq!(result.unwrap().text_search, on);
+        }
     }
 }

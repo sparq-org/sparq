@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scores that can be compared across them. `Graph.query_text` in Python uses it, which
   also adds `text:phrase` and `text:near` there. The search now stops at the limits of a
   `QueryBudget`.
+- **sparq-server:** full-text search in queries. With the feature `text` and `--text-search`
+  (`SPARQ_TEXT_SEARCH=1`), the `text:` predicates work on `/sparql`, in subscriptions and in
+  templates, in the default graph and in named graphs. The index follows updates. Off by
+  default, and refused with `--solid-authz` and `--access-audit-graphs`.
 
 ### Changed
 
