@@ -82,6 +82,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Python:** the `%%sparq` notebook magic queries a graph in the notebook or a SPARQL
   endpoint, and `Term.n3()` returns a term in N-Triples syntax.
 
+- **sparq-prov:** `explain_missing` (feature `why-not`) says why a query does not return an
+  expected answer: the pattern without a match and the closest match, the `FILTER` that
+  rejects it, each branch of a `UNION`, an `OPTIONAL`, `MINUS`, an aggregate with another
+  value, `LIMIT` and more.
+
 ### Changed
 
 - **sparq-engine, sparq-server, sparq-mcp:** the triples of a `CONSTRUCT` or `DESCRIBE`
