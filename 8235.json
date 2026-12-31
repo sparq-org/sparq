@@ -1,0 +1,14 @@
+{
+ "pr": 8235,
+ "sha": "008e6412cc3d65d671d20f847446f548b9e59684",
+ "title": "fix(kb): keep abstracts, charges and histories of the knowledge graph whole",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2026-12-31T02:27:46.381672+00:00",
+ "hold_from": "2026-12-31T02:27:46.381672+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
