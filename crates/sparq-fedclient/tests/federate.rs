@@ -876,7 +876,7 @@ fn random_queries_without_all_sources_give_nothing_wrong() {
             let got = partial(&query, &members, None);
             for (source, outcome) in sources.iter().zip(&got.outcomes) {
                 let want = match source.asked.load(Ordering::Relaxed) {
-                    0 => Outcome::NotAsked,
+                    0 => Outcome::NotNeeded,
                     n if n <= source.good => Outcome::Answered,
                     _ => Outcome::Failed(FedError::Transport("down".into())),
                 };
@@ -926,7 +926,7 @@ fn a_report_names_each_missing_source() {
             assert!(!got.is_complete(), "{query}");
             let answer = got.answer.map(|answer| lines(&answer).join(" "));
             assert_eq!(answer.as_deref(), want, "{query}");
-            let [first, Outcome::Failed(error), Outcome::NotAsked] = &got.outcomes[..] else {
+            let [first, Outcome::Failed(error), Outcome::NotNeeded] = &got.outcomes[..] else {
                 panic!("{query}: {:?}", got.outcomes);
             };
             assert_eq!(*first == Outcome::Answered, query.contains("<urn:p>"), "{query}");

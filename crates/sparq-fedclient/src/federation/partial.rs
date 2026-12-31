@@ -42,8 +42,9 @@ impl PartialAnswer {
 pub enum Outcome {
     /// All that it was asked for.
     Answered,
-    /// It was not asked. Its statistics exclude it, or the other sources left nothing to ask.
-    NotAsked,
+    /// Nothing from it was needed. Its statistics exclude it, or the other sources left nothing
+    /// to ask.
+    NotNeeded,
     /// This request failed. The source was asked for nothing after that.
     Failed(FedError),
     /// It did not answer in time.
@@ -85,7 +86,7 @@ impl Federation<'_> {
             Arc::new(Watched {
                 source: Arc::clone(&member.source),
                 until,
-                outcome: Mutex::new(Outcome::NotAsked),
+                outcome: Mutex::new(Outcome::NotNeeded),
             })
         };
         let watched = Watching(self.members.iter().map(watch).collect());
