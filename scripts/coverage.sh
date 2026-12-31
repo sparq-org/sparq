@@ -271,6 +271,7 @@ PER_COMMIT_CRATES=(
   sparq-merkle-suite
   sparq-metamorph
   sparq-n3-patch
+  sparq-n3js-wasm
   sparq-prov-wasm
   sparq-query-protocol
   sparq-reason-diff
@@ -356,6 +357,7 @@ SHARD_GROUPS=(
     sparq-metamorph
     sparq-mpc
     sparq-n3-patch
+    sparq-n3js-wasm
     sparq-nlq
     sparq-policy
     sparq-reason-diff

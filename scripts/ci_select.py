@@ -399,6 +399,7 @@ _LANE_SEEDS: dict[str, list[str]] = {
         "sparq-dl-wasm",
         "sparq-zk-exact-wasm",
         "sparq-policy-wasm",
+        "sparq-n3js-wasm",
         "sparq-introspect",
         "sparq-solid",
         # sq-98c: not a bundle crate — the wasm job build+clippy-gates that

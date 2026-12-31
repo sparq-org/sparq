@@ -37,6 +37,7 @@ BUNDLES = {
     "vectors": ("sparq-vectors-wasm", "release-wasm", "js", "build:vectors-wasm", ("crates/sparq-vectors-wasm/pkg",)),
     "policy": ("sparq-policy-wasm", "release-wasm", "js", "build:policy-wasm", ("crates/sparq-policy-wasm/pkg",)),
     "eye": ("sparq-reason-wasm", "release", "packages/eyereasoner-compat", "build:wasm", ("packages/eyereasoner-compat/wasm",)),
+    "n3js": ("sparq-n3js-wasm", "release-wasm", "packages/n3-compat", "build:wasm", ("packages/n3-compat/wasm",)),
     "lws": ("sparq-lws-wasm", "release-wasm", "packages/solid-server", "build:lws-wasm", ("packages/solid-server/wasm",)),
 }
 

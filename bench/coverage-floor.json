@@ -189,6 +189,9 @@
       "floor": 0,
       "seed_pending": true
     },
+    "sparq-n3js-wasm": {
+      "floor": 90
+    },
     "sparq-nlq": {
       "floor": 91,
       "note": "[OPUS-4.8] sq-1jte: behavioural tests for the lowest-covered module (constrain.rs algebra walk — UNION/MINUS/OPTIONAL/FILTER-EXISTS/BIND/IF/COALESCE/property-path variants/GRAPH/SERVICE/VALUES/CONSTRUCT/ASK/quoted-triple descent + dedup + suggestion ranking) lifted constrain.rs line% 69.31 -> 93.65 and the crate 88.52 -> 93.44; floor = floor(measured) - 2 margin."

@@ -16,6 +16,7 @@
 #   - sparq-forms-wasm  (the workbench form editor)
 #   - sparq-fedplan-wasm (the federated query planner bundle behind the site's federation demo)
 #   - sparq-fedclient-wasm (offline federation plans in the workbench)
+#   - sparq-n3js-wasm (the lexer and parser behind packages/n3-compat)
 #   - sparq-prov-wasm (workspace derivations and PROV-O records)
 #   - sparq-geo-wasm (GeoSPARQL and geometry display)
 #   - sparq-vectors-wasm (exact vector search)
@@ -47,6 +48,7 @@ BUNDLES=(
   sparq-fedplan-wasm
   sparq-forms-wasm
   sparq-geo-wasm
+  sparq-n3js-wasm
   sparq-policy-wasm
   sparq-prov-wasm
   sparq-reason-wasm

@@ -1,14 +1,34 @@
 // The WebAssembly module behind the lexer, the parser and the store.
 import * as glue from '../wasm/sparq_n3js_wasm_bg.js';
-import binary from '../wasm/binary.js';
+import { text, frequent } from '../wasm/binary.js';
 
 let memory = null;
 
+// The place of a character among those of the text, which leave out `"`, `<` and `\`
+const place = code => code - 0x20 - (code > 0x22) - (code > 0x3C) - (code > 0x5C);
+
+// Returns the bytes that `encode` in scripts/encode.mjs wrote as text: one character for each of
+// the frequent ones, two for the others
+function decode() {
+  const values = frequent.match(/../g).map(digits => parseInt(digits, 16)), single = values.length;
+  for (let byte = 0; byte < 256; byte++) {
+    if (!values.includes(byte))
+      values.push(byte);
+  }
+  const bytes = new Uint8Array(text.length);
+  let length = 0;
+  for (let i = 0; i < text.length; i++) {
+    let value = place(text.charCodeAt(i));
+    if (value >= single)
+      value = single + (value - single) * 92 + place(text.charCodeAt(++i));
+    bytes[length++] = values[value];
+  }
+  return bytes.subarray(0, length);
+}
+
 // Compiles the module at its first use, which is synchronous like the API of N3.js
 function load() {
-  const text = atob(binary), bytes = new Uint8Array(text.length);
-  for (let i = 0; i < bytes.length; i++)
-    bytes[i] = text.charCodeAt(i);
+  const bytes = decode();
   const { exports } = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
     './sparq_n3js_wasm_bg.js': glue,
   });

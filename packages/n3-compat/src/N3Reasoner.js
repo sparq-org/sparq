@@ -7,14 +7,13 @@ import QuadIndex, { hash } from './QuadIndex';
  * Gets rules from a dataset. This will only collect horn rules declared using log:implies.
  */
 export function getRulesFromDataset(dataset) {
-  function read(...pattern) {
-    return dataset.getQuads ? dataset.getQuads(...pattern) : [...dataset.match(...pattern)];
+  const rules = [];
+  for (const { subject, object } of dataset.match(null, DF.namedNode('http://www.w3.org/2000/10/swap/log#implies'), null, DF.defaultGraph())) {
+    const premise = [...dataset.match(null, null, null, subject)];
+    const conclusion = [...dataset.match(null, null, null, object)];
+    rules.push({ premise, conclusion });
   }
-  return read(null, DF.namedNode('http://www.w3.org/2000/10/swap/log#implies'), null, DF.defaultGraph())
-    .map(({ subject, object }) => ({
-      premise: read(null, null, null, subject),
-      conclusion: read(null, null, null, object),
-    }));
+  return rules;
 }
 
 // Finds the quads with certain numbers in some of their places, which are the bits of `places`.

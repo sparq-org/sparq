@@ -139,7 +139,3 @@ metrics/runtime/
 
 # Instrumented test binaries spawned without LLVM_PROFILE_FILE write these beside the crate.
 *.profraw
-
-# N3.js replacement: the module and the bundle are built, see packages/n3-compat/README.md
-/packages/n3-compat/wasm/
-/packages/n3-compat/dist/
