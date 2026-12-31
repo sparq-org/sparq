@@ -2623,6 +2623,72 @@ mod tests {
         assert_eq!(shapes, Some(MEMO_SHAPES));
     }
 
+    /// A remembered IRI Compaction is used only for a value that reads the same, in whatever
+    /// order the values come, and then it is used, not computed and stored once more.
+    #[test]
+    fn remembered_iris_are_those_a_new_context_gives() {
+        let context = Json::parse(
+            r#"{"known":"http://ex/known","reversed":{"@reverse":"http://ex/p"},
+            "plain":{"@id":"http://ex/p","@language":null},
+            "english":{"@id":"http://ex/p","@language":"en"},
+            "number":{"@id":"http://ex/p","@type":"http://ex/number"},
+            "json":{"@id":"http://ex/p","@type":"@json"},
+            "link":{"@id":"http://ex/p","@type":"@id"},
+            "name":{"@id":"http://ex/p","@type":"@vocab"},
+            "list":{"@id":"http://ex/p","@container":"@list"},
+            "graph":{"@id":"http://ex/p","@container":"@graph"},
+            "index":{"@id":"http://ex/p","@container":"@index"}}"#,
+        )
+        .unwrap();
+        let new = || {
+            let active = ActiveContext::new(None)
+                .process(&context, None, &NoopLoader, &JsonLdOptions::default())
+                .unwrap();
+            Ctx::new(active, ProcessingMode::JsonLd11)
+        };
+        // Each with the term it is written under, and whether that is remembered.
+        let values = [
+            ("null", "link", true),
+            (r#"{"@value":"v"}"#, "plain", true),
+            (r#"{"@value":1}"#, "plain", true),
+            (r#"{"@value":"v","@language":"en"}"#, "english", true),
+            (r#"{"@value":"v","@language":"de"}"#, "index", true),
+            (r#"{"@value":"v","@type":"http://ex/number"}"#, "number", true),
+            (r#"{"@value":"v","@type":"http://ex/other"}"#, "index", true),
+            (r#"{"@value":"v","@type":"@json"}"#, "json", false),
+            (r#"{"@value":"v","@direction":"ltr"}"#, "index", false),
+            (r#"{"@value":"v","@index":"i"}"#, "index", false),
+            (r#"{"@id":"http://ex/known"}"#, "name", false),
+            (r#"{"@id":"http://ex/new"}"#, "link", true),
+            (r#"{"http://ex/q":[]}"#, "link", true),
+            (r#"{"@id":"http://ex/new","@index":"i"}"#, "index", false),
+            (r#"{"@list":[]}"#, "list", false),
+            (r#"{"@list":[{"@value":"v","@language":"en"}]}"#, "list", false),
+            (r#"{"@graph":[]}"#, "graph", false),
+        ]
+        .map(|(value, term, kept)| (Json::parse(value).unwrap(), term, kept));
+        let ask = |ctx: &Ctx, value: &Json, reverse| {
+            ctx.ciri("http://ex/p", (!value.is_null()).then_some(value), true, reverse)
+        };
+        let count = |ctx: &Ctx| ctx.memo.borrow().get("http://ex/p").map_or(0, Vec::len);
+        for (value, term, kept) in &values {
+            let ctx = new();
+            for _ in 0..2 {
+                assert_eq!(ask(&ctx, value, false), *term, "{value:?}");
+                assert_eq!(count(&ctx), usize::from(*kept), "{value:?}");
+            }
+            if *kept {
+                assert_eq!(ask(&ctx, value, true), "reversed", "{value:?}");
+                assert_eq!(count(&ctx), 2, "{value:?}");
+            }
+            for (other, expected, _) in &values {
+                let ctx = new();
+                ask(&ctx, value, false);
+                assert_eq!(ask(&ctx, other, false), *expected, "{other:?} after {value:?}");
+            }
+        }
+    }
+
     /// Only a context that reaches neither a remote context nor an `@import`, at any depth,
     /// may be kept for other calls, whose loader can answer differently.
     #[test]
