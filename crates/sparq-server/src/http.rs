@@ -6290,6 +6290,10 @@ async fn handle_post(
         using: url_using,
         base,
     } = url;
+    // The body carries the operation here. One in the URL besides it would be dropped silently.
+    if url_params.contains_key("query") || url_params.contains_key("update") {
+        return bad_request(ONE_OPERATION);
+    }
     let ct = content_type(headers);
     let body = match decode_request_body(body, headers, state.config()) {
         Ok(body) => body,
@@ -10463,6 +10467,9 @@ fn update_dataset_override(raw: &str) -> UsingOverride {
     }
 }
 
+const ONE_OPERATION: &str =
+    "a request carries exactly one 'query' or exactly one 'update', a POST or QUERY in its body";
+
 /// Refuses a request with more than one operation: the protocol allows exactly one `query` or
 /// exactly one `update`, and running one of several would drop the others silently.
 // clippy: Err is axum's `Response`, as at `resolve_pin`.
@@ -10476,9 +10483,7 @@ fn one_operation(raw: &str) -> Result<(), Response> {
         .map(|pair| form_decode(pair.split_once('=').map_or(pair, |(key, _)| key)))
         .filter(|key| key == "query" || key == "update");
     if operations.count() > 1 {
-        return Err(bad_request(
-            "a request carries exactly one 'query' or exactly one 'update' parameter",
-        ));
+        return Err(bad_request(ONE_OPERATION));
     }
     Ok(())
 }
@@ -11034,10 +11039,25 @@ fn load_untrusted(text: &str, format: &str, base: Option<&str>) -> Result<Graph,
             None => Graph::load_str(text, format),
         }
     };
-    // JSON-LD drops a relative IRI that has no base, the other formats refuse the document. So
-    // those take the faster parsers without a base first, which most documents don't need.
-    if base.is_none() || format == "jsonld" {
-        return load(base);
+    // Without a base JSON-LD drops the triples of a relative IRI, the other formats refuse the
+    // document. So those take the faster parsers without a base first, which most documents
+    // don't need, and JSON-LD takes a base that shows where it was used.
+    if format == "jsonld" {
+        const NO_BASE: &str = "x-sparq-no-base:";
+        let graph = load(Some(base.unwrap_or("x-sparq-no-base://none/")))?;
+        use sparq_core::dict::TermParts;
+        let relative = |term: TermParts| match term {
+            TermParts::Iri { prefix, .. } => prefix.starts_with(NO_BASE),
+            TermParts::Lit { datatype, .. } => datatype.starts_with(NO_BASE),
+            _ => false,
+        };
+        if base.is_none() && graph.dict().iter().any(|(_, term)| relative(term)) {
+            return Err("a relative IRI without a base".to_owned());
+        }
+        return Ok(graph);
+    }
+    if base.is_none() {
+        return load(None);
     }
     load(None).or_else(|e| match sparq_core::untrusted::is_limit(&e) {
         true => Err(e),

@@ -158,6 +158,20 @@ async fn one_request_carries_one_operation() {
         server.form("POST", "/sparql", &format!("{ask}&{clear}")),
         server.form("POST", "/sparql", &format!("{clear}&u%70date=CLEAR+ALL")),
         server.form("QUERY", "/sparql", &format!("{ask}&{ask}")),
+        // One in the URL and one in the body.
+        server.form("POST", &format!("/sparql?{ask}"), clear),
+        server.form("POST", &format!("/sparql?{clear}"), ask),
+        server.form("QUERY", &format!("/sparql?{ask}"), ask),
+        server.typed(
+            &format!("/sparql?{ask}"),
+            "application/sparql-update",
+            "CLEAR ALL",
+        ),
+        server.typed(
+            &format!("/sparql?{clear}"),
+            "application/sparql-query",
+            "ASK {}",
+        ),
     ] {
         let (status, error) = refused(request).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -267,12 +281,33 @@ async fn relative_iris_in_a_graph_resolve_against_its_name() {
     assert_eq!(patched, "o http://ex/dir/doc");
 
     // The default graph has no name that would do.
-    let default = server.typed(
-        "/sparql/graph?default",
-        "text/turtle",
-        "<> <http://ex/q> 1 .",
+    let before = server.csv(OBJECTS).await;
+    for (content_type, body) in [
+        ("text/turtle", "<> <http://ex/q> 1 ."),
+        ("application/ld+json", r#"{"@id":"other","http://ex/q":1}"#),
+        (
+            "application/ld+json",
+            r#"{"@id":"http://ex/s","http://ex/q":{"@id":""}}"#,
+        ),
+        (
+            "application/ld+json",
+            r#"{"http://ex/q":{"@value":"1","@type":"../type"}}"#,
+        ),
+        ("application/ld+json", r#"{"@id":"//ex/s","http://ex/q":1}"#),
+    ] {
+        let put = server.request(Method::PUT, "/sparql/graph?default");
+        let put = put.header("content-type", content_type).body(body);
+        assert_eq!(refused(put).await.0, StatusCode::BAD_REQUEST, "{body}");
+    }
+    assert_eq!(server.csv(OBJECTS).await, before);
+    let absolute = server.request(Method::PUT, "/sparql/graph?default");
+    let absolute = absolute.header("content-type", "application/ld+json");
+    text(absolute.body(r#"{"@id":"http://ex/s","http://ex/q":{"@id":"_:b","http://ex/q":"x"}}"#))
+        .await;
+    assert_eq!(
+        server.csv("SELECT (COUNT(*) AS ?n) { ?s ?p ?o }").await,
+        "n 2"
     );
-    assert_eq!(refused(default).await.0, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

@@ -192,22 +192,30 @@ fn choose_format<F: Copy>(
     #[cfg(test)]
     RANGE_PARSES.set(RANGE_PARSES.get() + 1);
     let ranges: Vec<_> = sparq_core::accept::media_ranges(accept).collect();
-    // A type that the header names has the weight given there, also zero. A wildcard speaks for
-    // the others.
+    // The most specific range decides about a type, also with the weight zero. So `text/*` speaks
+    // for the types that the header doesn't name, and `*/*` for the rest.
     let unnamed: Vec<_> = formats
         .iter()
         .filter(|(name, _)| ranges.iter().all(|range| range.essence != *name))
         .collect();
+    let of_type = |name: &str, kind: &str| name.split_once('/').is_some_and(|(of, _)| of == kind);
+    let type_named = |name: &str| {
+        let mut kinds = ranges
+            .iter()
+            .filter_map(|range| range.essence.strip_suffix("/*"));
+        kinds.any(|kind| of_type(name, kind))
+    };
     let mut best = None;
     for range in &ranges {
         if range.q <= 0.0 {
             continue;
         }
         let found = match range.essence.strip_suffix("/*") {
-            Some("*") => unnamed.first().map(|&&(_, format)| (format, ANY)),
+            Some("*") => (unnamed.iter().find(|(name, _)| !type_named(name)))
+                .map(|&&(_, format)| (format, ANY)),
             Some(kind) => unnamed
                 .iter()
-                .find(|(name, _)| name.split_once('/').is_some_and(|(of, _)| of == kind))
+                .find(|(name, _)| of_type(name, kind))
                 .map(|&&(_, format)| (format, TYPE_RANGE)),
             None => lookup(&range.essence),
         };
@@ -346,6 +354,13 @@ mod tests {
             ("text/csv;q=0, text/*", Ok(Format::Tsv)),
             ("text/*, text/csv;q=0.1", Ok(Format::Tsv)),
             ("application/sparql-results+json;q=0, */*", Ok(Format::Xml)),
+            ("application/*;q=0, */*;q=1", Ok(Format::Csv)),
+            ("application/*;q=0.2, */*;q=0.1", Ok(Format::Json)),
+            (
+                "application/*;q=0.1, text/csv;q=0, */*;q=0.2",
+                Ok(Format::Tsv),
+            ),
+            ("application/*;q=0, text/*;q=0, */*", Err(NotAcceptable)),
             (
                 "text/csv;q=0, text/tab-separated-values;q=0, text/*",
                 Err(NotAcceptable),
