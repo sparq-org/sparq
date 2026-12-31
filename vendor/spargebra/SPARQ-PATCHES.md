@@ -645,3 +645,10 @@ a set (section "SELECT Expressions"). `SELECT ?x (1 AS ?x)` stays an error, as t
 
 `tests/grouping.rs` has the cases, and `crates/sparq-engine/tests/groups_in_every_form.rs` the
 answers.
+
+## 30. All names of the grammar
+
+`src/parser.rs`, rules `PN_LOCAL` and `PN_CHARS_BASE`. Upstream reads the part after the prefix up
+to the second group of dots, so `dbr:J._R._R._Tolkien` and `ex:v1.0.2` were errors. It also leaves
+out the letters from U+10000 to U+EFFFF, in every kind of name. `tests/names.rs` tries every short
+text against the grammar, for prefixed names, prefixes, blank node labels and variables.

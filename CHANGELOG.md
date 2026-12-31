@@ -246,6 +246,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   comment before the bracket, like all other functions. Queries with many function calls
   parse faster, and the browser packages are smaller.
 
+- **sparq-spargebra:** names in SPARQL may have several dots, for example
+  `dbr:J._R._R._Tolkien` or `ex:v1.0.2`, and letters above U+FFFF. Before, such queries were
+  syntax errors.
+
 - **sparq-spargebra:** two triples in the data or the templates of an update need a dot
   between them, as SPARQL requires. Before, `INSERT DATA { :a :b :c :d :e :f }` was read as two
   triples; now it is a syntax error, so a forgotten object or dot is noticed.
