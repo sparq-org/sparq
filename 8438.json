@@ -1,0 +1,14 @@
+{
+ "pr": 8438,
+ "sha": "76c8425f2103710b3ac7b107179a7af2e56537c8",
+ "title": "fix(merge): verify review threads via GraphQL on CCR HTTP 404",
+ "message": "",
+ "thread": "",
+ "joined": "2026-12-31T22:55:06.631185+00:00",
+ "hold_from": "2026-12-31T22:55:06.631185+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
