@@ -14,7 +14,9 @@
 //! the options (`compactArrays`, `compactToRelative`, `ordered`).
 
 use sparq_jsonld::compact::{compact, compact_expanded};
-use sparq_jsonld::{Json, JsonLdError, JsonLdErrorCode, JsonLdOptions, NoopLoader};
+use sparq_jsonld::{Json, JsonLdError, JsonLdErrorCode, JsonLdOptions, NoopLoader, ProcessingMode};
+
+mod common;
 
 /// Parse, compact, and serialise. The input is a (compact or expanded) JSON-LD
 /// document; `compact()` expands it natively first — so these tests exercise the
@@ -827,4 +829,147 @@ fn an_empty_list_is_not_written_under_a_reverse_term() {
         run(doc, ctx, &JsonLdOptions::default()),
         format!(r#"{{"@context":{ctx},"@id":"http://ex/s","long":{{"@list":[]}}}}"#)
     );
+}
+
+/// A property that no term fits is written as its IRI. If that IRI is the name of a term with
+/// another meaning, the value would come back under another property, or not at all.
+#[test]
+fn an_iri_that_is_also_the_name_of_another_term_is_an_error() {
+    let doc = r#"[{"@id":"http://ex/s","http://ex/p":[{"@id":"http://ex/o"}]}]"#;
+    for term in [
+        r#"null"#,
+        r#"{"@id":null}"#,
+        r#"{"@reverse":"http://ex/q"}"#,
+    ] {
+        let error = run_err(doc, &format!(r#"{{"http://ex/p":{term}}}"#));
+        assert_eq!(error.code(), JsonLdErrorCode::IriConfusedWithPrefix, "{term}");
+        assert!(error.to_string().contains("http://ex/p"), "{error}");
+    }
+    // Written in another way it is no problem.
+    assert_eq!(
+        run_default(doc, r#"{"http://ex/p":null,"ex":"http://ex/"}"#),
+        r#"{"@context":{"http://ex/p":null,"ex":"http://ex/"},"@id":"ex:s","ex:p":{"@id":"ex:o"}}"#
+    );
+}
+
+/// The same for a prefix whose name is no URI scheme.
+#[test]
+fn a_relative_property_with_the_name_of_a_prefix_is_an_error() {
+    let error = run_err(r#"[{"my_p:x":[{"@value":1}]}]"#, r#"{"my_p":"http://ex/"}"#);
+    assert_eq!(error.code(), JsonLdErrorCode::IriConfusedWithPrefix);
+}
+
+#[test]
+fn a_number_or_boolean_keeps_its_direction() {
+    for value in ["1", "true"] {
+        let doc = format!(r#"[{{"http://ex/p":[{{"@value":{value},"@direction":"rtl"}}]}}]"#);
+        for ctx in [r#"{"p":"http://ex/p"}"#, r#"{"p":{"@id":"http://ex/p","@direction":"rtl"}}"#] {
+            assert_eq!(
+                run_default(&doc, ctx),
+                format!(r#"{{"@context":{ctx},"p":{{"@value":{value},"@direction":"rtl"}}}}"#)
+            );
+        }
+    }
+}
+
+#[test]
+fn an_iri_that_is_a_term_which_reads_the_value_differently_is_an_error() {
+    let context = r#"{"http://ex/p":{"@id":"http://ex/p","@container":"@list"}}"#;
+    // Written under the full IRI, the value would come back as a list.
+    let value = r#"[{"http://ex/p":[{"@value":"v"}]}]"#;
+    assert_eq!(run_err(value, context).code(), JsonLdErrorCode::InvalidSetOrListObject);
+    let list = r#"[{"http://ex/p":[{"@list":[{"@value":"v"}]}]}]"#;
+    assert_eq!(run_default(list, context), format!(r#"{{"@context":{context},"http://ex/p":["v"]}}"#));
+}
+
+/// What an IRI compacts to is remembered, for each role and kind of value apart.
+#[test]
+fn one_iri_compacts_differently_in_each_role() {
+    let context = r#"{
+        "@vocab":"http://ex/",
+        "xsd":"http://www.w3.org/2001/XMLSchema#",
+        "p":"http://ex/x",
+        "r":{"@reverse":"http://ex/x"},
+        "n":{"@id":"http://ex/x","@type":"xsd:integer"},
+        "i":{"@id":"http://ex/x","@type":"@id"},
+        "l":{"@id":"http://ex/x","@language":"en"}
+    }"#;
+    let node = |id: &str| {
+        format!(
+            r#"{{"@id":"{id}","@type":["http://ex/x"],
+            "http://ex/x":[
+                {{"@value":"v"}},
+                {{"@value":"5","@type":"http://www.w3.org/2001/XMLSchema#integer"}},
+                {{"@value":"w","@language":"en"}},
+                {{"@id":"http://ex/o"}},
+                {{"http://ex/q":[{{"@value":true}}]}},
+                {{"@value":"u","@language":"de"}},
+                {{"@value":7}}
+            ],
+            "@reverse":{{"http://ex/x":[{{"@id":"http://ex/s"}}]}}}}"#
+        )
+    };
+    let expected = |id: &str| {
+        format!(
+            r#"{{"@id":"{id}","r":{{"@id":"http://ex/s"}},"@type":"i","p":["v",{{"@language":"de","@value":"u"}},7],"n":"5","l":"w","i":["http://ex/o",{{"q":true}}]}}"#
+        )
+    };
+    // The second node finds everything remembered.
+    let input = format!("[{},{}]", node("http://ex/x"), node("http://ex/y"));
+    let got = Json::parse(&run_default(&input, context)).unwrap();
+    let nodes = Json::parse(&format!("[{},{}]", expected("http://ex/x"), expected("http://ex/y"))).unwrap();
+    let graph = got.get("@graph").expect("two nodes");
+    assert!(common::json_ld_equal(graph, &nodes), "{graph:?}");
+}
+
+// ---------------------------------------------------------------------------
+// The top level of the result
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_document_without_nodes_compacts_to_an_empty_object() {
+    assert_eq!(run_default("[]", "{}"), "{}");
+    let context = r#"{"p":"http://ex/p"}"#;
+    assert_eq!(run_default("[]", context), r#"{"@context":{"p":"http://ex/p"}}"#);
+    // Also under a context that would put a lone node into @graph.
+    let context = r#"{"@propagate":false,"p":"http://ex/p"}"#;
+    let expected = r#"{"@context":{"@propagate":false,"p":"http://ex/p"}}"#;
+    assert_eq!(run_default("[]", context), expected);
+    assert_eq!(run_default(r#"[{}]"#, context), expected);
+}
+
+#[test]
+fn a_lone_node_stays_below_a_context_that_does_not_propagate() {
+    let context = r#"{"@propagate":false,"p":"http://ex/p"}"#;
+    let input = r#"[{"@id":"http://ex/a","http://ex/p":[{"@value":"v"}]}]"#;
+    let got = run_default(input, context);
+    let nodes = r#"[{"@id":"http://ex/a","http://ex/p":"v"}]"#;
+    assert_eq!(got, format!(r#"{{"@context":{context},"@graph":{nodes}}}"#));
+}
+
+#[test]
+fn only_1_1_writes_values_without_a_key_in_a_map() {
+    let context = r#"{"i":{"@id":"http://ex/i","@container":"@index"},"l":{"@id":"http://ex/l","@container":"@language"}}"#;
+    let input = r#"[{"http://ex/i":[{"@value":"x"}],"http://ex/l":[{"@value":"y"}]}]"#;
+    let mut opts = JsonLdOptions::default();
+    let written = |opts: &JsonLdOptions| run(input, context, opts).replace(&format!(r#""@context":{context},"#), "");
+    assert_eq!(written(&opts), r#"{"i":{"@none":"x"},"l":{"@none":"y"}}"#);
+    opts.processing_mode = ProcessingMode::JsonLd10;
+    assert_eq!(written(&opts), r#"{"http://ex/i":"x","http://ex/l":"y"}"#);
+}
+
+/// The second list goes under the full IRI, which must then mean that IRI.
+#[test]
+fn a_second_list_needs_an_iri_that_reads_back() {
+    let parse = |s: &str| Json::parse(s).unwrap();
+    let input = r#"{"urn:p":[{"@list":[1]},{"@list":[2]}]}"#;
+    let list = r#"{"p":{"@id":"urn:p","@container":"@list"}}"#;
+    let compacted = |context: &str| {
+        compact(&parse(input), &parse(context), &JsonLdOptions::default(), &NoopLoader).map_err(|e| e.code())
+    };
+    let both = compacted(list).unwrap();
+    assert_eq!((both.get("p"), both.get("urn:p")), (Some(&parse("[1]")), Some(&parse(r#"{"@list":[2]}"#))));
+    for other in [r#"{"urn":"http://other.example/"}"#, r#"{"@protected":true,"urn:p":{"@type":"@id"}}"#] {
+        assert_eq!(compacted(&format!("[{list},{other}]")), Err(JsonLdErrorCode::InvalidSetOrListObject), "{other}");
+    }
 }

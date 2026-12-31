@@ -422,27 +422,17 @@ impl ActiveContext {
                 if prefix == "_" || suffix.starts_with("//") {
                     return Some(Cow::Borrowed(value));
                 }
-                // sq-oy1f.45 — a colon in a fragment (e.g. `#Test:2`) does
-                // NOT mark a compact-IRI prefix; the prefix must be a valid RFC 3986 URI
-                // scheme (ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )).  A non-scheme
-                // prefix (starting with `#`, containing non-scheme chars, etc.) means the
-                // value is a relative reference — fall through to base resolution (step 8).
-                // W3C expand/0109: `#Test:2` must resolve against the base, not be returned
-                // as-is as if it were an absolute IRI.
-                if !is_valid_scheme(prefix) {
-                    // Not a compact IRI (prefix is not a valid scheme); fall through to
-                    // vocab / base resolution.
-                } else {
-                    // If the prefix is a term flagged `@prefix`, concatenate.
-                    if let Some(pdef) = self.term_definitions.get(prefix) {
-                        if pdef.prefix {
-                            if let Some(piri) = &pdef.iri {
-                                spend_iri(piri);
-                                return Some(Cow::Owned(format!("{}{}", piri, suffix)));
-                            }
-                        }
+                // A prefix is any term with that flag. It can have a name that is no URI scheme,
+                // as in `my_terms:x`.
+                if let Some(pdef) = self.term_definitions.get(prefix).filter(|pdef| pdef.prefix) {
+                    if let Some(piri) = &pdef.iri {
+                        spend_iri(piri);
+                        return Some(Cow::Owned(format!("{piri}{suffix}")));
                     }
-                    // Otherwise the value already contains a valid scheme: treat as absolute IRI.
+                }
+                // Otherwise the value is an IRI if a scheme precedes the colon. If not, as in
+                // `#Test:2`, it is a relative reference (W3C expand/0109).
+                if is_valid_scheme(prefix) {
                     return Some(Cow::Borrowed(value));
                 }
             }
@@ -497,13 +487,9 @@ pub(crate) fn expand_iri_in_context(
     // step 3: if the local context defines `value` and it is not yet built, build it.
     ensure_defined(active, value, local, env)?;
     // step 6.3: for a compact IRI, ensure its prefix term is built too.
-    if let Some(colon) = value.find(':') {
-        if colon > 0 {
-            let prefix = &value[..colon];
-            let suffix = &value[colon + 1..];
-            if prefix != "_" && !suffix.starts_with("//") {
-                ensure_defined(active, prefix, local, env)?;
-            }
+    if let Some((prefix, suffix)) = value.split_once(':') {
+        if !matches!(prefix, "" | "_") && !suffix.starts_with("//") {
+            ensure_defined(active, prefix, local, env)?;
         }
     }
     Ok(active.expand_iri(value, document_relative, vocab))
@@ -517,7 +503,7 @@ fn ensure_defined(
     local: &mut LocalContext,
     env: &mut Env,
 ) -> Result<(), JsonLdError> {
-    if let Some(index) = local.find(term).filter(|&index| !local.is_defined(index)) {
+    if let Some(index) = local.find(term) {
         create_term_definition(active, local, index, false, env)?;
     }
     Ok(())
@@ -734,10 +720,9 @@ pub(crate) fn relativize_iri(base: &str, iri: &str) -> Option<String> {
         // fragment reference would wrongly inherit the base's query).
     }
 
-    // Base "directory": path up to and including the last '/'.
-    // e.g. "/a/b" → "/a/"   "/a/" → "/a/"   "/" → "/"
-    let base_dir_end = b.path.rfind('/').map(|i| i + 1).unwrap_or(0);
-    let base_dir = &b.path[..base_dir_end];
+    // Base "directory": path up to the last '/'.
+    // e.g. "/a/b" → "/a"   "/a/" → "/a"   "/" → ""
+    let base_dir = b.path.rsplit_once('/').map_or("", |(dir, _)| dir);
     let base_segs: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
 
     // IRI directory and filename:
@@ -796,11 +781,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dots_at_the_end_of_a_path_without_a_slash_are_removed() {
+        for (path, rest) in [(".", ""), ("..", ""), ("./a", "a"), ("../a", "a"), ("/a/.", "/a/"), ("/a/..", "/"), ("...", "...")] {
+            assert_eq!(remove_dot_segments(path), rest, "{path}");
+        }
+    }
+
+    #[test]
     fn scheme_and_absolute_iri_predicates() {
         assert!(is_valid_scheme("http"));
         assert!(is_valid_scheme("urn"));
         assert!(!is_valid_scheme("1http")); // must start with ALPHA
         assert!(!is_valid_scheme(""));
+        for scheme in ["a+b", "a-b", "a.b", "a1"] {
+            assert!(is_valid_scheme(scheme), "{scheme}");
+        }
         assert!(is_absolute_iri("http://example.org/a"));
         assert!(is_absolute_iri("mailto:a@example.org"));
         assert!(!is_absolute_iri("example.org/a"));
@@ -844,6 +839,7 @@ mod tests {
         assert!(is_absolute_iri("http://\u{4f8b}\u{3048}.jp/\u{30d1}\u{30b9}"));
         assert!(is_absolute_iri("http://example.com/\u{f900}"));
         assert!(is_absolute_iri("http://example.com/\u{10000}"));
+        assert!(is_absolute_iri("http://example.com/\u{e1000}"));
 
         // Negative: C1 control, BMP noncharacters, and the excluded plane-14 tag block.
         assert!(!is_absolute_iri("http://example.com/\u{80}"));
@@ -880,6 +876,7 @@ mod tests {
         assert!(!is_absolute_iri("http://[::1"));
         assert!(!is_absolute_iri("http://]/"));
         assert!(!is_absolute_iri("http://a[b]c/"));
+        assert!(!is_absolute_iri("http://a[b@c/"));
         // port = *DIGIT
         assert!(!is_absolute_iri("http://example.com:bad-port"));
         assert!(!is_absolute_iri("http://example.com:80a/"));
@@ -892,6 +889,7 @@ mod tests {
         assert!(!is_absolute_iri("http://[1:2:3:4:5:6:7]/"));
         assert!(!is_absolute_iri("http://[1::2::3]/"));
         assert!(!is_absolute_iri("http://[::ffff:999.1.1.1]/"));
+        assert!(!is_absolute_iri("http://[::ffff:1.2.3]/"));
         assert!(!is_absolute_iri("http://[gggg::1]/"));
         assert!(!is_absolute_iri("http://[v.a]/")); // IPvFuture needs 1*HEXDIG
         assert!(!is_absolute_iri("http://[vF.]/")); // ...and a non-empty tail
@@ -908,6 +906,7 @@ mod tests {
         assert!(is_absolute_iri("http://[2001:db8::1]:8080/p"));
         assert!(is_absolute_iri("http://[1:2:3:4:5:6:7:8]/"));
         assert!(is_absolute_iri("http://[::ffff:192.168.0.1]/"));
+        assert!(is_absolute_iri("http://[1:2:3:4:5:6:192.168.0.1]/"));
         assert!(is_absolute_iri("http://[v7.host:name]/"));
         // IPv4 and reg-name hosts, with and without userinfo / port.
         assert!(is_absolute_iri("http://192.168.0.1:80/p"));

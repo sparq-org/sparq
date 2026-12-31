@@ -131,6 +131,21 @@ mod tests {
         assert_eq!(hits() - before, 1);
     }
 
+    /// The room for contexts is counted by what an entry has, its context and the result.
+    #[test]
+    fn a_context_of_middling_size_is_kept() {
+        let terms: Vec<_> = (0..100).map(|i| format!(r#""t{i}":"https://ex/{i}""#)).collect();
+        let doc = parse(&format!(
+            r#"{{"@context":{{"p":{{"@id":"https://ex/p","@context":{{{}}}}}}},"p":{{"t1":1}}}}"#,
+            terms.join(",")
+        ));
+        let before = hits();
+        for _ in 0..3 {
+            expand(&doc, &JsonLdOptions::default(), &NoopLoader).unwrap();
+        }
+        assert_eq!(hits() - before, 2);
+    }
+
     #[test]
     fn different_frames_can_share_a_scope_without_sharing_matches() {
         use crate::frame::{frame_match, FrameOptions};

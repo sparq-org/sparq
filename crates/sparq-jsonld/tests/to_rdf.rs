@@ -268,6 +268,41 @@ mod limits {
     }
 
     #[test]
+    fn a_limit_is_reported_before_what_is_wrong_further_on() {
+        let run = |text: &str, max_context_work: usize| {
+            let limits = ToRdfLimits { max_context_work, ..Default::default() };
+            to_rdf_sink_str(text, &JsonLdOptions::default(), &NoopLoader, limits, &mut Recorder::default()).unwrap_err()
+        };
+        let text = r#"[{"@context":{"p":"urn:p","q":"urn:q"},"p":1},{"#;
+        overflow(run(text, 4), "work budget");
+        assert_eq!(run(text, 1 << 20).code(), JsonLdErrorCode::LoadingDocumentFailed);
+        // An error in the meaning of an item gives way to one in the text.
+        let text = r#"[{"@context":{"p":5},"p":1},{"#;
+        assert_eq!(run(text, 1 << 20).code(), JsonLdErrorCode::LoadingDocumentFailed);
+    }
+
+    #[test]
+    fn a_language_counts_with_the_text() {
+        let doc = format!(r#"{{"@id":"urn:s","urn:p":{{"@value":"{}","@language":"en"}}}}"#, "a".repeat(200));
+        let limits = |max_bytes| ToRdfLimits { max_bytes, ..Default::default() };
+        assert_eq!(limited(&doc, limits(300)).unwrap(), 1);
+        overflow(limited(&doc, limits(210)).unwrap_err(), "size");
+    }
+
+    #[test]
+    fn a_context_that_is_not_json_is_no_matter_of_the_limits() {
+        struct Broken;
+        impl DocumentLoader for Broken {
+            fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+                Ok(RemoteDocument::new("{", url))
+            }
+        }
+        let doc = Json::parse(r#"{"@context":"urn:context","p":1}"#).unwrap();
+        let error = to_rdf(&doc, &JsonLdOptions::default(), &Broken).unwrap_err();
+        assert_eq!(error.code(), JsonLdErrorCode::InvalidRemoteContext);
+    }
+
+    #[test]
     fn a_context_does_not_depend_on_the_entry_depth() {
         let mut terms: Vec<_> = (0..89)
             .map(|i| (format!("t{i}"), Json::Str(format!("t{}", i + 1))))
@@ -377,11 +412,12 @@ mod limits {
         assert!(to_rdf_with_limits(&doc, &opts, &NoopLoader, limits)
             .unwrap()
             .is_empty());
-        // Cleanup also drops free-floating value objects, in either key order.
-        let values = Json::parse(r#"[{"@id":"a","@value":"x"},{"@value":"x","@id":"b"}]"#).unwrap();
-        assert!(to_rdf_with_limits(&values, &opts, &NoopLoader, limits)
-            .unwrap()
-            .is_empty());
+        // An invalid value object is an error, not a matter of the limit, in either key order.
+        let limits = ToRdfLimits { max_bytes: 100, ..limits };
+        for value in [r#"{"@id":"a","@value":"x"}"#, r#"{"@value":"x","@id":"b"}"#] {
+            let error = to_rdf_with_limits(&Json::parse(value).unwrap(), &opts, &NoopLoader, limits).unwrap_err();
+            assert_eq!(error.code(), JsonLdErrorCode::InvalidValueObject, "{value}");
+        }
     }
 
     #[test]

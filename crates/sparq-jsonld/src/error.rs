@@ -343,6 +343,16 @@ mod tests {
     }
 
     #[test]
+    fn errors_are_equal_with_the_same_code_and_detail() {
+        let error = |code, detail: &str| JsonLdError::with_detail(code, detail);
+        let (one, two) = (JsonLdErrorCode::LoadingDocumentFailed, JsonLdErrorCode::InvalidFrame);
+        assert_eq!(error(one, "a"), error(one, "a"));
+        assert_ne!(error(one, "a"), error(one, "b"));
+        assert_ne!(error(one, "a"), error(two, "a"));
+        assert_ne!(error(one, "a"), JsonLdError::new(one));
+    }
+
+    #[test]
     fn display_includes_detail_when_present() {
         let bare = JsonLdError::new(JsonLdErrorCode::LoadingDocumentFailed);
         assert_eq!(bare.to_string(), "loading document failed");

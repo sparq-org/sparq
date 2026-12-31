@@ -945,6 +945,53 @@ fn container_string_is_still_valid_in_1_0_mode() {
 }
 
 #[test]
+fn language_maps_are_valid_in_1_0_mode() {
+    let mut opts = JsonLdOptions::default();
+    opts.processing_mode = ProcessingMode::JsonLd10;
+    let input = json(
+        r#"{"@context": {"label": {"@id": "http://example.com/label", "@container": "@language"}},
+            "label": {"en": "house"}}"#,
+    );
+    let got = expand(&input, &opts, &NoopLoader).expect("JSON-LD 1.0 has language maps");
+    assert_eq!(
+        canon(&got),
+        canon(&json(r#"[{"http://example.com/label": [{"@value": "house", "@language": "en"}]}]"#))
+    );
+    for container in ["@id", "@type", "@graph"] {
+        assert_error_1_0(
+            &format!(r#"{{"@context": {{"p": {{"@id": "http://example.com/p", "@container": "{container}"}}}}}}"#),
+            JsonLdErrorCode::InvalidContainerMapping,
+        );
+    }
+}
+
+#[test]
+fn keywords_of_1_1_are_left_out_in_1_0_mode() {
+    let mut opts = JsonLdOptions::default();
+    opts.processing_mode = ProcessingMode::JsonLd10;
+    for (input, expected) in [
+        (r#"{"http://ex/p": {"@value": "x", "@direction": "rtl"}}"#, r#"[{"http://ex/p": [{"@value": "x"}]}]"#),
+        // What is left out is not read either.
+        (r#"{"http://ex/p": {"@value": "x", "@direction": 1}}"#, r#"[{"http://ex/p": [{"@value": "x"}]}]"#),
+        (r#"{"@id": "http://ex/s", "@included": 1, "http://ex/p": 1}"#, r#"[{"@id": "http://ex/s", "http://ex/p": [{"@value": 1}]}]"#),
+    ] {
+        let got = expand(&json(input), &opts, &NoopLoader).expect(input);
+        assert_eq!(canon(&got), canon(&json(expected)), "{input}");
+    }
+}
+
+#[test]
+fn only_1_1_merges_types_and_reads_json_literals() {
+    let types = r#"{"@context": {"a": "@type", "b": "@type"}, "a": "http://ex/A", "b": "http://ex/B"}"#;
+    assert_error_1_0(types, JsonLdErrorCode::CollidingKeywords);
+    let literal = r#"{"http://ex/p": {"@value": {}, "@type": "@json"}}"#;
+    assert_error_1_0(literal, JsonLdErrorCode::InvalidValueObjectValue);
+    for input in [types, literal] {
+        expand(&json(input), &JsonLdOptions::default(), &NoopLoader).expect(input);
+    }
+}
+
+#[test]
 fn relative_vocab_is_invalid_in_1_0_mode() {
     // §4.1.2 step 5.8 tests the RAW value: "if value is neither an IRI nor a blank node
     // identifier, an invalid vocab mapping error". Resolving a relative reference (the
@@ -1002,5 +1049,98 @@ fn a_property_scoped_context_may_redefine_protected_terms_around_a_scalar() {
     assert_eq!(
         exp(&format!("{{{context},\"p\":\"v\"}}")),
         json(r#"[{"http://ex/p":[{"@value":"v","@language":"en"}]}]"#)
+    );
+}
+
+/// JSON-LD 1.1 API, IRI Expansion step 6.4: any term with the prefix flag is a prefix, also one
+/// whose name is no URI scheme.
+#[test]
+fn a_prefix_may_have_a_name_that_is_no_uri_scheme() {
+    for prefix in ["my_terms", "1st", "é", "a b"] {
+        let doc = format!(
+            r#"{{"@context":{{"{prefix}":"http://ex/"}},"@id":"{prefix}:s","@type":"{prefix}:T","{prefix}:p":1}}"#
+        );
+        assert_eq!(
+            exp_base(&doc, "http://base/"),
+            json(r#"[{"@id":"http://ex/s","@type":["http://ex/T"],"http://ex/p":[{"@value":1}]}]"#),
+            "{prefix}"
+        );
+    }
+    // Without such a term it is a relative reference.
+    assert_eq!(
+        exp_base(r#"{"@id":"my_terms:s","http://ex/p":1}"#, "http://base/"),
+        json(r#"[{"@id":"http://base/my_terms:s","http://ex/p":[{"@value":1}]}]"#)
+    );
+}
+
+#[test]
+fn an_empty_included_block_keeps_its_node() {
+    for included in ["[]", "[[]]"] {
+        assert_eq!(
+            exp(&format!(r#"{{"@id":"http://ex/s","@included":{included}}}"#)),
+            json(r#"[{"@id":"http://ex/s","@included":[]}]"#)
+        );
+    }
+    assert_eq!(
+        exp(r#"{"@context":{"i":"@included"},"@included":[],"i":[{"@id":"http://ex/a","http://ex/p":1}]}"#),
+        json(r#"[{"@included":[{"@id":"http://ex/a","http://ex/p":[{"@value":1}]}]}]"#)
+    );
+}
+
+/// An invalid value object is an error also where a valid one would be dropped.
+#[test]
+fn an_invalid_value_object_without_a_property_is_an_error() {
+    for value in [
+        r#"{"@value":"x","@id":"http://ex/a"}"#,
+        r#"{"@value":"x","http://ex/p":1}"#,
+        r#"{"@value":"x","@type":"http://ex/T","@language":"en"}"#,
+        r#"{"@value":["x"]}"#,
+    ] {
+        for doc in [value.to_string(), format!(r#"{{"@graph":[{value}]}}"#)] {
+            let error = expand(&json(&doc), &JsonLdOptions::default(), &NoopLoader).unwrap_err();
+            assert!(
+                [JsonLdErrorCode::InvalidValueObject, JsonLdErrorCode::InvalidValueObjectValue].contains(&error.code()),
+                "{doc}: {error:?}"
+            );
+        }
+    }
+    for value in [r#"{"@value":"x"}"#, r#"{"@value":"x","@index":"i"}"#, r#"{"@list":["x"]}"#] {
+        assert_eq!(exp(value), json("[]"), "{value}");
+    }
+}
+
+/// JSON-LD 1.1 API, Create Term Definition (corrected in 2023): the steps after 13 hold for
+/// `@reverse` definitions too.
+#[test]
+fn a_reverse_term_can_have_a_scoped_context() {
+    let doc = r#"{"@context":{"@version":1.1,
+            "madeBy":{"@reverse":"http://ex/made","@context":{"name":"http://ex/name"}}},
+        "@id":"http://ex/thing","madeBy":{"@id":"http://ex/maker","name":"Ada"}}"#;
+    assert_eq!(
+        exp(doc),
+        json(
+            r#"[{"@id":"http://ex/thing","@reverse":{"http://ex/made":[
+                {"@id":"http://ex/maker","http://ex/name":[{"@value":"Ada"}]}]}}]"#
+        )
+    );
+}
+
+#[test]
+fn a_value_has_at_most_one_datatype() {
+    let read = |types: &str| {
+        let input = format!(r#"{{"urn:p":{{"@value":"v","@type":{types}}}}}"#);
+        expand(&json(&input), &JsonLdOptions::default(), &NoopLoader).map_err(|e| e.code())
+    };
+    assert_eq!(read(r#"["urn:a"]"#), read(r#""urn:a""#));
+    assert!(read(r#""urn:a""#).is_ok());
+    assert_eq!(read(r#"["urn:a","urn:b"]"#), Err(JsonLdErrorCode::InvalidTypedValue));
+}
+
+/// Such a term is no compact IRI, so it need not expand to what it is defined as.
+#[test]
+fn a_term_may_start_with_a_colon() {
+    assert_expands(
+        r#"{"@context":{"@vocab":"urn:v#",":a":"urn:a",":b":{"@type":"@id"}},":a":1,":b":"urn:c"}"#,
+        r#"[{"urn:a":[{"@value":1}],"urn:v#:b":[{"@id":"urn:c"}]}]"#,
     );
 }

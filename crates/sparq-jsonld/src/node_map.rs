@@ -15,8 +15,9 @@
 //!
 //! Spec: <https://www.w3.org/TR/json-ld11-api/#node-map-generation>.
 
-use crate::fx::{FxMap, FxSet};
+use crate::fx::FxMap;
 use crate::json::Json;
+use crate::keys::{is_new, Positions, Values, SHORT};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -70,19 +71,10 @@ pub struct GraphMap {
     nodes: Vec<(String, Json)>,
     /// subject `@id` → its position in `nodes`, so lookups don't scan.
     index: FxMap<String, usize>,
-    /// (node position, property) → the serialized values of that property, kept once
-    /// the property holds [`LINEAR_DEDUP`] values so duplicate checks stay constant-time.
-    seen: FxMap<(usize, String), FxSet<String>>,
-}
-
-/// Up to this many values, a property's duplicate check scans its array.
-const LINEAR_DEDUP: usize = 16;
-
-/// A value's identity for duplicate checks: its serialization.
-fn value_key(value: &Json) -> String {
-    let mut s = String::new();
-    value.write(&mut s);
-    s
+    /// node position → where its members are, once it has more than [`SHORT`].
+    long: FxMap<usize, Positions>,
+    /// (node position, member position) → the values of that property, once it has [`SHORT`].
+    seen: FxMap<(usize, usize), Values>,
 }
 
 impl GraphMap {
@@ -100,59 +92,52 @@ impl GraphMap {
         self.index.get(subject).map(|&pos| &self.nodes[pos].1)
     }
 
-    /// Ensures a node object exists for `subject`, creating `{ "@id": subject }` if absent,
-    /// and returns a mutable reference to it (§7.2 the "reference a node" step).
-    fn ensure(&mut self, subject: &str) -> &mut Json {
-        let pos = self.position(subject);
-        &mut self.nodes[pos].1
-    }
-
-    /// The position in `nodes` of `subject`'s node object, created as in [`Self::ensure`].
+    /// The position in `nodes` of `subject`'s node object, created as `{ "@id": subject }` if
+    /// absent (§7.2 the "reference a node" step).
     fn position(&mut self, subject: &str) -> usize {
-        match self.index.get(subject) {
-            Some(&pos) => pos,
-            None => {
-                let node = Json::Obj(vec![("@id".to_string(), Json::Str(subject.to_string()))]);
-                self.nodes.push((subject.to_string(), node));
-                self.index.insert(subject.to_string(), self.nodes.len() - 1);
-                self.nodes.len() - 1
-            }
+        if let Some(&pos) = self.index.get(subject) {
+            return pos;
+        }
+        let node = Json::Obj(vec![("@id".to_string(), Json::Str(subject.to_string()))]);
+        self.nodes.push((subject.to_string(), node));
+        self.index.insert(subject.to_string(), self.nodes.len() - 1);
+        self.nodes.len() - 1
+    }
+
+    /// The members of the node object at `node`.
+    fn members(&mut self, node: usize) -> &mut Vec<(String, Json)> {
+        match &mut self.nodes[node].1 {
+            Json::Obj(members) => members,
+            _ => unreachable!("position() makes objects"),
         }
     }
 
-    /// Adds `value` to `subject`'s `property` array unless an equal value is already
-    /// there; list objects are always added (equal lists are distinct list nodes).
-    fn merge(&mut self, subject: &str, property: &str, value: Json) {
-        let dedup = !value.is_list_object();
-        let pos = self.position(subject);
-        let Json::Obj(members) = &mut self.nodes[pos].1 else { return };
-        let Some(slot) = members.iter_mut().find(|(k, _)| k == property) else {
-            members.push((property.to_string(), Json::Arr(vec![value])));
-            return;
+    /// The position of `property` among the members of `node`, created with an empty array if
+    /// absent. Members are only ever added at the end, so it stays valid.
+    fn slot(&mut self, node: usize, property: Cow<'_, str>) -> usize {
+        let Json::Obj(members) = &mut self.nodes[node].1 else {
+            unreachable!("position() makes objects")
         };
-        let Json::Arr(items) = &mut slot.1 else { return };
-        if dedup {
-            if items.len() < LINEAR_DEDUP {
-                if items.contains(&value) {
-                    return;
-                }
-            } else {
-                let seen = self
-                    .seen
-                    .entry((pos, property.to_string()))
-                    .or_insert_with(|| {
-                        items
-                            .iter()
-                            .filter(|v| !v.is_list_object())
-                            .map(value_key)
-                            .collect()
-                    });
-                if !seen.insert(value_key(&value)) {
-                    return;
-                }
-            }
+        let found = if members.len() <= SHORT {
+            members.iter().position(|(k, _)| *k == property)
+        } else {
+            self.long.entry(node).or_default().find(members, &property)
+        };
+        found.unwrap_or_else(|| {
+            members.push((property.into_owned(), Json::Arr(Vec::new())));
+            members.len() - 1
+        })
+    }
+
+    /// Adds `value` to the array in `slot` of `node` unless an equal value is already there
+    /// (the algorithm's "if node does not already contain value"). List objects are always
+    /// added: two equal lists are distinct list nodes (W3C flatten/0042).
+    fn add(&mut self, (node, slot): (usize, usize), value: Json) {
+        let Json::Obj(members) = &mut self.nodes[node].1 else { return };
+        let Json::Arr(items) = &mut members[slot].1 else { return };
+        if value.is_list_object() || is_new(&mut self.seen, (node, slot), items, &value) {
+            items.push(value);
         }
-        items.push(value);
     }
 }
 
@@ -169,20 +154,22 @@ pub struct NodeMap {
 impl NodeMap {
     fn new() -> Self {
         let mut nm = NodeMap::default();
-        nm.graph_mut("@default");
+        nm.position("@default");
         nm
     }
 
-    fn graph_mut(&mut self, name: &str) -> &mut GraphMap {
-        let pos = match self.index.get(name) {
-            Some(&pos) => pos,
-            None => {
-                self.graphs.push((name.to_string(), GraphMap::new()));
-                self.index.insert(name.to_string(), self.graphs.len() - 1);
-                self.graphs.len() - 1
-            }
-        };
-        &mut self.graphs[pos].1
+    /// The position in `graphs` of the graph `name`, created if absent.
+    fn position(&mut self, name: &str) -> usize {
+        if let Some(&pos) = self.index.get(name) {
+            return pos;
+        }
+        self.graphs.push((name.to_string(), GraphMap::new()));
+        self.index.insert(name.to_string(), self.graphs.len() - 1);
+        self.graphs.len() - 1
+    }
+
+    fn graph_at(&mut self, position: usize) -> &mut GraphMap {
+        &mut self.graphs[position].1
     }
 
     /// Borrows the [`GraphMap`] for graph `name`, or `None` if it has no entry.
@@ -212,340 +199,191 @@ impl NodeMap {
 ///
 /// (sq-oy1f.26)
 pub fn generate_node_map(element: &Json) -> NodeMap {
-    let mut node_map = NodeMap::new();
-    let mut issuer = BlankNodeIssuer::new();
-    // The top-level id (if the whole document is a single node) is not needed here.
-    let _ = node_map_gen(
-        element,
-        &mut node_map,
-        "@default",
-        None,
-        None,
-        &mut None,
-        &mut issuer,
-    );
-    node_map
+    build(element.clone())
 }
 
 /// Generate a node map, rejecting conflicting `@index` values for the same node.
 pub fn try_generate_node_map(element: &Json) -> Result<NodeMap, crate::JsonLdError> {
-    let map = generate_node_map(element);
-    if let Some(code) = map.error {
-        return Err(crate::JsonLdError::new(code));
-    }
-    Ok(map)
+    try_build(element.clone())
 }
 
-/// The recursive core (§7.2 steps). `active_graph` is the graph currently being built;
-/// `active_subject`/`active_property` are the node/property this element is a value of (both
-/// `None` at the top level); `list` is `Some(items)` when we are collecting the members of a
-/// `@list` (the algorithm's `list` reference argument).
-///
-/// Returns `Some(id)` when `element` was a node object (the id it was materialised under), so
-/// the `@reverse` handler can attach the back-reference to the SAME node without minting a
-/// duplicate. Returns `None` for arrays, value objects, list objects, and scalars.
-fn node_map_gen(
-    element: &Json,
-    node_map: &mut NodeMap,
-    active_graph: &str,
-    active_subject: Option<&str>,
-    active_property: Option<&str>,
-    list: &mut Option<Vec<Json>>,
-    issuer: &mut BlankNodeIssuer,
-) -> Option<String> {
-    match element {
-        // step 1: an array — recurse over each item.
-        Json::Arr(items) => {
-            for item in items {
-                node_map_gen(
-                    item,
-                    node_map,
-                    active_graph,
-                    active_subject,
-                    active_property,
-                    list,
-                    issuer,
-                );
-            }
-            None
-        }
-        Json::Obj(members) => {
-            // A value object or a list object is a *value*, not a node — append it to the
-            // active subject's property (or the active list), unchanged for a value object,
-            // recursively flattened for a list.
-            if element.is_value_object() {
-                let value = element.clone();
-                append_value(
-                    node_map, active_graph, active_subject, active_property, list, value,
-                );
-                return None;
-            }
-            if let Some(list_items) = members.iter().find(|(k, _)| k == "@list").map(|(_, v)| v) {
-                // step 6: a list object. Generate a fresh list, recurse its items into it,
-                // then append `{ "@list": result }` to the active property.
-                let mut inner: Option<Vec<Json>> = Some(Vec::new());
-                node_map_gen(
-                    list_items,
-                    node_map,
-                    active_graph,
-                    active_subject,
-                    active_property,
-                    &mut inner,
-                    issuer,
-                );
-                let result = Json::Obj(vec![(
-                    "@list".to_string(),
-                    Json::Arr(inner.unwrap_or_default()),
-                )]);
-                append_value(
-                    node_map,
-                    active_graph,
-                    active_subject,
-                    active_property,
-                    list,
-                    result,
-                );
-                return None;
-            }
-
-            // Otherwise `element` is a node object (step 5). Determine/mint its @id.
-            if element.get("@id").is_some_and(Json::is_null) {
-                append_value(node_map, active_graph, active_subject, active_property, list, element.clone());
-                return None;
-            }
-            let id = node_identifier(members, issuer);
-
-            // Add a reference `{ "@id": id }` to the active subject's property (or list)
-            // when this node is nested under one (step 5.2 / 5.3).
-            if active_subject.is_some() || list.is_some() {
-                let reference = Json::Obj(vec![("@id".to_string(), Json::Str(id.clone()))]);
-                append_value(
-                    node_map,
-                    active_graph,
-                    active_subject,
-                    active_property,
-                    list,
-                    reference,
-                );
-            }
-
-            // Ensure the node exists in the active graph (step 5.4).
-            node_map.graph_mut(active_graph).ensure(&id);
-
-            process_node_members(members, node_map, active_graph, &id, issuer);
-            Some(id)
-        }
-        // A bare scalar (string/raw) reaching here is a value under a property — append it.
-        _ => {
-            append_value(
-                node_map,
-                active_graph,
-                active_subject,
-                active_property,
-                list,
-                element.clone(),
-            );
-            None
-        }
+/// [`try_generate_node_map`] over a document given away, whose values move into the map.
+pub(crate) fn try_build(element: Json) -> Result<NodeMap, crate::JsonLdError> {
+    let map = build(element);
+    match map.error {
+        Some(code) => Err(crate::JsonLdError::new(code)),
+        None => Ok(map),
     }
 }
 
-/// Determine the `@id` of a node object, minting a blank-node label when absent or when it
-/// is already a blank node (so the whole document shares one issuer namespace).
-fn node_identifier(members: &[(String, Json)], issuer: &mut BlankNodeIssuer) -> String {
-    match members.iter().find(|(k, _)| k == "@id").map(|(_, v)| v) {
-        Some(Json::Str(id)) if id.starts_with("_:") => issuer.issue(Some(id)),
-        Some(Json::Str(id)) => id.clone(),
-        _ => issuer.issue(None),
-    }
+/// [`generate_node_map`] over a document given away.
+pub(crate) fn build(element: Json) -> NodeMap {
+    let mut generator = Generator {
+        map: NodeMap::new(),
+        issuer: BlankNodeIssuer::new(),
+    };
+    generator.element(element, 0, &mut Target::Nowhere);
+    generator.map
 }
 
-/// Process every member of a node object (steps 5.5–5.7), re-parenting values under the
-/// node's entry in `active_graph`, recursing `@type`, `@reverse`, `@included`, `@graph`, and
-/// ordinary properties.
-fn process_node_members(
-    members: &[(String, Json)],
-    node_map: &mut NodeMap,
-    active_graph: &str,
-    id: &str,
-    issuer: &mut BlankNodeIssuer,
-) {
-    for (key, value) in members {
-        match key.as_str() {
-            "@id" => {}
-            // step 5.5: @type — relabel blank-node types via the issuer, then merge into the
-            // node's @type array (deduplicated).
-            "@type" => {
-                let relabelled = relabel_types(value, issuer);
-                for t in relabelled {
-                    merge_into_property(node_map, active_graph, id, "@type", t);
+struct Generator {
+    map: NodeMap,
+    issuer: BlankNodeIssuer,
+}
+
+/// Where the values met next belong.
+enum Target {
+    /// Nowhere: at the top level, or in `@graph`, `@included` or `@reverse`.
+    Nowhere,
+    /// A property of a node of the graph being built: the node's position, and the property's.
+    Property((usize, usize)),
+    /// The list object being read.
+    List(Vec<Json>),
+}
+
+impl Generator {
+    /// The recursive core (§7.2). `graph` is the position of the graph being built. The result is
+    /// the position of the node that `element` stands for, if it is a node object.
+    fn element(&mut self, element: Json, graph: usize, target: &mut Target) -> Option<usize> {
+        let mut members = match element {
+            // step 1: an array. Each item in turn.
+            Json::Arr(items) => {
+                for item in items {
+                    self.element(item, graph, target);
                 }
+                return None;
             }
-            // step 5.6: @included — a set of node objects to fold into this graph.
-            "@included" => {
-                node_map_gen(
-                    value,
-                    node_map,
-                    active_graph,
-                    None,
-                    None,
-                    &mut None,
-                    issuer,
-                );
+            Json::Obj(members) => members,
+            // A bare scalar under a property.
+            scalar => {
+                self.add(graph, target, scalar);
+                return None;
             }
-            // step 5.7 (@reverse): each reverse property points from its objects back at
-            // this node. Materialise each reverse value ONCE via node-map generation
-            // (which mints its id and captures its own properties), then attach the
-            // back-reference `{ "@id": id }` to that SAME node under the reverse property.
-            // (Minting via a separate `node_identifier` call AND recursing would create a
-            // duplicate node — the 0039 bug.)
-            "@reverse" => {
-                if let Json::Obj(reverse_map) = value {
-                    let reference =
-                        Json::Obj(vec![("@id".to_string(), Json::Str(id.to_string()))]);
-                    for (property, values) in reverse_map {
-                        let property = relabel_property(property, issuer);
-                        for v in as_array(values) {
-                            // Recurse as a top-level node (no active subject/property): this
-                            // mints the reverse object's id and folds its own members in.
-                            if let Some(sub) = node_map_gen(
-                                &v,
-                                node_map,
-                                active_graph,
-                                None,
-                                None,
-                                &mut None,
-                                issuer,
-                            ) {
-                                merge_into_property(
-                                    node_map,
-                                    active_graph,
-                                    &sub,
-                                    &property,
-                                    reference.clone(),
-                                );
+        };
+        let position = |key: &str| members.iter().position(|(k, _)| k == key);
+        let is_value = position("@value").is_some();
+        // step 5: a list object, with its items flattened.
+        if let Some(list) = position("@list").filter(|_| !is_value) {
+            let mut inner = Target::List(Vec::new());
+            self.element(members.swap_remove(list).1, graph, &mut inner);
+            if let Target::List(items) = inner {
+                self.add(graph, target, Json::Obj(vec![("@list".to_string(), Json::Arr(items))]));
+            }
+            return None;
+        }
+        // step 4: a value object, unchanged. Nor does an `@id` that expanded to null name a node.
+        if is_value || position("@id").is_some_and(|id| members[id].1.is_null()) {
+            self.add(graph, target, Json::Obj(members));
+            return None;
+        }
+
+        // step 6: a node object.
+        let id = self.identifier(&mut members);
+        if !matches!(target, Target::Nowhere) {
+            self.add(graph, target, Json::Obj(vec![("@id".to_string(), Json::Str(id.clone()))]));
+        }
+        let node = self.map.graph_at(graph).position(&id);
+        self.members(members, graph, node, &id);
+        Some(node)
+    }
+
+    /// Adds `value` to `target`. Without one it is dropped.
+    fn add(&mut self, graph: usize, target: &mut Target, value: Json) {
+        match target {
+            Target::Nowhere => {}
+            Target::Property(place) => self.map.graph_at(graph).add(*place, value),
+            Target::List(items) => items.push(value),
+        }
+    }
+
+    /// The `@id` of a node object, taken out of `members`. A node without one gets a blank node
+    /// identifier, and existing blank nodes a new label, so that all are named alike.
+    fn identifier(&mut self, members: &mut [(String, Json)]) -> String {
+        let id = members.iter_mut().find(|(k, _)| k == "@id").map(|(_, v)| std::mem::take(v));
+        match id {
+            Some(Json::Str(id)) if id.starts_with("_:") => self.issuer.issue(Some(&id)),
+            Some(Json::Str(id)) => id,
+            _ => self.issuer.issue(None),
+        }
+    }
+
+    /// Adds the members of a node object (steps 6.6 to 6.12) to `node`, whose `@id` is `id`.
+    fn members(&mut self, members: Vec<(String, Json)>, graph: usize, node: usize, id: &str) {
+        for (key, value) in members {
+            match key.as_str() {
+                "@id" => {}
+                "@type" => {
+                    for mut name in into_items(value) {
+                        if let Json::Str(label) = &mut name {
+                            if label.starts_with("_:") {
+                                *label = self.issuer.issue(Some(label));
                             }
+                        }
+                        let graph = self.map.graph_at(graph);
+                        let slot = graph.slot(node, Cow::Borrowed("@type"));
+                        graph.add((node, slot), name);
+                    }
+                }
+                "@included" => {
+                    self.element(value, graph, &mut Target::Nowhere);
+                }
+                "@reverse" => {
+                    let Json::Obj(properties) = value else { continue };
+                    for (property, values) in properties {
+                        let property = self.property(property);
+                        for value in into_items(values) {
+                            let Some(from) = self.element(value, graph, &mut Target::Nowhere) else {
+                                continue;
+                            };
+                            let graph = self.map.graph_at(graph);
+                            let slot = graph.slot(from, Cow::Borrowed(&property));
+                            let reference = Json::Obj(vec![("@id".to_string(), Json::Str(id.to_string()))]);
+                            graph.add((from, slot), reference);
                         }
                     }
                 }
+                "@graph" => {
+                    let named = self.map.position(id);
+                    self.element(value, named, &mut Target::Nowhere);
+                }
+                "@index" => self.index(graph, node, value),
+                // An ordinary property. It is there even without values.
+                _ => {
+                    let property = self.property(key);
+                    let slot = self.map.graph_at(graph).slot(node, Cow::Owned(property));
+                    self.element(value, graph, &mut Target::Property((node, slot)));
+                }
             }
-            // step 5.8 (@graph): recurse into a new graph named by this node's @id.
-            "@graph" => {
-                node_map.graph_mut(id);
-                node_map_gen(value, node_map, id, None, None, &mut None, issuer);
+        }
+    }
+
+    /// Properties and node identifiers share the blank node labels.
+    fn property(&mut self, property: String) -> String {
+        if property.starts_with("_:") {
+            self.issuer.issue(Some(&property))
+        } else {
+            property
+        }
+    }
+
+    /// Two occurrences of a node cannot give it different indexes.
+    fn index(&mut self, graph: usize, node: usize, index: Json) {
+        let members = self.map.graph_at(graph).members(node);
+        match members.iter().find(|(k, _)| k == "@index") {
+            Some((_, existing)) if *existing != index => {
+                self.map.error = Some(crate::JsonLdErrorCode::ConflictingIndexes);
             }
-            // @index on a node object is preserved verbatim on the node.
-            "@index" => {
-                set_scalar_member(node_map, active_graph, id, "@index", value.clone());
-            }
-            // step 5.9: an ordinary property. Ensure it exists (even if empty), then recurse
-            // its values as being under (active_graph, id, key).
-            _ => {
-                let property = relabel_property(key, issuer);
-                ensure_property(node_map, active_graph, id, &property);
-                let mut no_list = None;
-                node_map_gen(
-                    value,
-                    node_map,
-                    active_graph,
-                    Some(id),
-                    Some(&property),
-                    &mut no_list,
-                    issuer,
-                );
-            }
+            Some(_) => {}
+            None => members.push(("@index".to_string(), index)),
         }
     }
 }
 
-/// Property labels and node identifiers share one blank-node namespace.
-fn relabel_property<'a>(property: &'a str, issuer: &mut BlankNodeIssuer) -> Cow<'a, str> {
-    if property.starts_with("_:") {
-        Cow::Owned(issuer.issue(Some(property)))
-    } else {
-        Cow::Borrowed(property)
-    }
-}
-
-/// Relabel a node's `@type` value(s), minting fresh labels for blank-node types.
-fn relabel_types(value: &Json, issuer: &mut BlankNodeIssuer) -> Vec<Json> {
-    as_array(value)
-        .into_iter()
-        .map(|t| match &t {
-            Json::Str(s) if s.starts_with("_:") => Json::Str(issuer.issue(Some(s))),
-            _ => t,
-        })
-        .collect()
-}
-
-/// Append `value` to wherever the recursion is currently writing: into the active `list`
-/// accumulator if one is open, otherwise onto `active_subject`'s `active_property` array in
-/// `active_graph`. A top-level value with no subject and no list is dropped (it cannot occur
-/// for a well-formed expanded document).
-fn append_value(
-    node_map: &mut NodeMap,
-    active_graph: &str,
-    active_subject: Option<&str>,
-    active_property: Option<&str>,
-    list: &mut Option<Vec<Json>>,
-    value: Json,
-) {
-    if let Some(items) = list.as_mut() {
-        items.push(value);
-        return;
-    }
-    if let (Some(subject), Some(property)) = (active_subject, active_property) {
-        merge_into_property(node_map, active_graph, subject, property, value);
-    }
-}
-
-/// Ensure `subject` has a `property` member in `active_graph` initialised to an empty array
-/// (§7.2 the "create a new property" step, so an empty list-valued property survives).
-fn ensure_property(node_map: &mut NodeMap, active_graph: &str, subject: &str, property: &str) {
-    let node = node_map.graph_mut(active_graph).ensure(subject);
-    if node.get(property).is_none() {
-        node.set(property, Json::Arr(Vec::new()));
-    }
-}
-
-/// Merge `value` into `subject`'s `property` array in `active_graph`, avoiding duplicate
-/// entries (the algorithm's "if node does not already contain value" guard). A **list
-/// object** (`{ "@list": … }`) is exempt from the dedup: two structurally-equal lists are
-/// distinct list nodes and must both be retained (the `list-equivalence` case #t0042).
-fn merge_into_property(
-    node_map: &mut NodeMap,
-    active_graph: &str,
-    subject: &str,
-    property: &str,
-    value: Json,
-) {
-    node_map.graph_mut(active_graph).merge(subject, property, value);
-}
-
-/// Set a scalar (non-array) member such as `@index` on `subject`'s node in `active_graph`.
-fn set_scalar_member(
-    node_map: &mut NodeMap,
-    active_graph: &str,
-    subject: &str,
-    key: &str,
-    value: Json,
-) {
-    if node_map.graph(active_graph).and_then(|g| g.get(subject)).and_then(|n| n.get(key))
-        .is_some_and(|existing| *existing != value) {
-        node_map.error = Some(crate::JsonLdErrorCode::ConflictingIndexes);
-        return;
-    }
-    node_map
-        .graph_mut(active_graph)
-        .ensure(subject)
-        .set(key, value);
-}
-
-/// Normalise a value to an array of its items (a plain value becomes a one-element array).
-fn as_array(value: &Json) -> Vec<Json> {
+/// The items of an array; anything else is its own only item.
+fn into_items(value: Json) -> Vec<Json> {
     match value {
-        Json::Arr(items) => items.clone(),
-        other => vec![other.clone()],
+        Json::Arr(items) => items,
+        other => vec![other],
     }
 }
 
@@ -660,5 +498,19 @@ mod tests {
         );
         let g = nm.graph("http://ex/g").expect("named graph");
         assert!(g.get("http://ex/a").is_some());
+    }
+
+    /// `try_generate_node_map` gives the same map, unless one node has two indexes.
+    #[test]
+    fn a_node_with_two_indexes_is_an_error() {
+        let doc = |second: &str| {
+            parse(&format!(
+                r#"[{{"@id":"http://ex/a","@index":"i"}},{{"@id":"http://ex/a","@index":"{second}"}}]"#
+            ))
+        };
+        let map = try_generate_node_map(&doc("i")).expect("the index is the same");
+        assert_eq!(map.graph("@default").and_then(|g| g.get("http://ex/a")), Some(&doc("i").items()[0]));
+        let error = try_generate_node_map(&doc("j")).err().expect("two indexes");
+        assert_eq!(error.code(), crate::JsonLdErrorCode::ConflictingIndexes);
     }
 }

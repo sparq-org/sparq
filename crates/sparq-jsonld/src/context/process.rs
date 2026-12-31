@@ -303,11 +303,13 @@ pub(crate) fn process_inner(
         if let Json::Str(iri) = context {
             let resolved = env.resolve(iri)?;
             // 5.2.2: skip a context already loaded when not re-validating.
-            if !env.validate_scoped && env.remote_contexts.contains(&resolved) {
+            let recurs = env.remote_contexts.contains(&resolved);
+            if recurs && !env.validate_scoped {
                 continue;
             }
-            // 5.2.3: recursion guard.
-            if env.remote_contexts.len() >= MAX_REMOTE_CONTEXTS {
+            // 5.2.3: recursion guard. A context inside itself would come back to this point for
+            // ever, so it need not be loaded again to find out.
+            if recurs || env.remote_contexts.len() >= MAX_REMOTE_CONTEXTS {
                 return Err(JsonLdError::new(E::ContextOverflow));
             }
             env.remote_contexts.push(resolved.clone());
@@ -319,13 +321,9 @@ pub(crate) fn process_inner(
             // suppressed), then popped so a *sibling* context in this same array is
             // processed as if freshly invoked (matching the spec's per-invocation
             // `remote contexts` copy semantics).
-            let saved_base = env.base_url.take();
-            let saved_validate = env.validate_scoped;
-            env.base_url = Some(Arc::clone(&loaded.0.document_url));
-            env.validate_scoped = false;
+            let saved_base = env.base_url.replace(Arc::clone(&loaded.0.document_url));
             let recursed = loaded.0.process(&result, override_protected, propagate, env);
             env.base_url = saved_base;
-            env.validate_scoped = saved_validate;
             env.remote_contexts.pop();
             result = recursed?;
             continue;
@@ -503,7 +501,6 @@ fn merge_import(import_members: &[(String, Json)], context: &Json) -> Json {
             import_members.iter().enumerate().map(|(i, (k, _))| (k, i)).collect();
         for (k, v) in members {
             match positions.get(k) {
-                _ if k == "@import" => {}
                 Some(&i) => merged[i].1 = v.clone(),
                 None => merged.push((k.clone(), v.clone())),
             }
@@ -558,11 +555,6 @@ impl<'a> LocalContext<'a> {
         } else {
             self.members.iter().position(|(k, _)| k == term)
         }
-    }
-
-    /// Whether the definition of the member at `index` is complete.
-    pub(crate) fn is_defined(&self, index: usize) -> bool {
-        self.defined[index] == Some(true)
     }
 }
 
@@ -671,11 +663,15 @@ pub(crate) fn create_term_definition(
         def.type_mapping = Some(expanded);
     }
 
-    // step 13: @reverse — a self-contained branch that stores and returns.
+    // step 13: @reverse. The rest of the definition is processed as for any other term.
     if let Some(rev) = value.get("@reverse") {
-        return create_reverse_definition(active, local, index, env, &value, rev, def, previous_definition);
+        match reverse_mapping(active, local, env, &value, rev)? {
+            Some((iri, container)) => (def.iri, def.container) = (Some(iri), container),
+            None => return ignore_definition(active, local, index, previous_definition),
+        }
+        def.reverse = true;
+        return finish_definition(active, local, index, env, &value, def, previous_definition);
     }
-    def.reverse = false;
 
     // step 14: derive the IRI mapping.
     let id_entry = value.get("@id");
@@ -807,18 +803,15 @@ fn derive_iri(
     }
 }
 
-/// Builds and stores a reverse-property definition (§4.2.2 step 13).
-#[allow(clippy::too_many_arguments)]
-fn create_reverse_definition(
+/// The IRI and the container mapping of a `@reverse` definition (Create Term Definition, step
+/// 13), or `None` if its value only looks like a keyword.
+fn reverse_mapping(
     active: &mut ActiveContext,
     local: &mut LocalContext,
-    index: usize,
     env: &mut Env,
     value: &Json,
     rev: &Json,
-    mut def: TermDefinition,
-    previous_definition: Option<TermDefinition>,
-) -> Result<(), JsonLdError> {
+) -> Result<Option<(String, Vec<String>)>, JsonLdError> {
     if value.get("@id").is_some() || value.get("@nest").is_some() {
         return Err(JsonLdError::new(E::InvalidReverseProperty));
     }
@@ -826,39 +819,18 @@ fn create_reverse_definition(
         return Err(JsonLdError::new(E::InvalidIriMapping));
     };
     if has_keyword_form(rs) && !is_keyword(rs) {
-        return ignore_definition(active, local, index, previous_definition);
+        return Ok(None);
     }
-    match expand_iri_in_context(active, rs, false, true, local, env)? {
-        Some(e) if is_absolute_iri(&e) || is_blank_node(&e) => def.iri = Some(e),
+    let iri = match expand_iri_in_context(active, rs, false, true, local, env)? {
+        Some(e) if is_absolute_iri(&e) || is_blank_node(&e) => e,
         _ => return Err(JsonLdError::new(E::InvalidIriMapping)),
-    }
-    if let Some(c) = value.get("@container") {
-        def.container = match c {
-            Json::Str(s) if s == "@set" || s == "@index" => vec![s.clone()],
-            j if j.is_null() => vec![],
-            _ => return Err(JsonLdError::new(E::InvalidReverseProperty)),
-        };
-    }
-    // sq-oy1f.45 — §4.2.2 step 18: `@index` applies to `@container @index`
-    // terms including reverse properties (W3C expand/0131: a `@reverse` + `@container @index`
-    // + `@index "predicate"` combination).  The non-reverse path processes `@index` inside
-    // `finish_definition`, but `create_reverse_definition` returns early before reaching
-    // `finish_definition`.  Apply it here so the property-valued-index key is stored.
-    if let Some(idx) = value.get("@index") {
-        if env.mode == ProcessingMode::JsonLd10 || !def.container.iter().any(|m| m == "@index") {
-            return Err(JsonLdError::new(E::InvalidTermDefinition));
-        }
-        let Json::Str(is) = idx else {
-            return Err(JsonLdError::new(E::InvalidTermDefinition));
-        };
-        match expand_iri_in_context(active, is, false, true, local, env)? {
-            Some(e) if is_absolute_iri(&e) => {}
-            _ => return Err(JsonLdError::new(E::InvalidTermDefinition)),
-        }
-        def.index = Some(is.clone());
-    }
-    def.reverse = true;
-    store_definition(active, local, index, def, previous_definition)
+    };
+    let container = match value.get("@container") {
+        Some(Json::Str(s)) if s == "@set" || s == "@index" => vec![s.clone()],
+        Some(j) if !j.is_null() => return Err(JsonLdError::new(E::InvalidReverseProperty)),
+        _ => vec![],
+    };
+    Ok(Some((iri, container)))
 }
 
 /// Leaves the term at `index` without a definition, unless it has a protected one: that stays.
@@ -913,8 +885,8 @@ fn finish_definition(
     previous_definition: Option<TermDefinition>,
 ) -> Result<(), JsonLdError> {
     let term = &local.members[index].0;
-    // @container.
-    if let Some(c) = value.get("@container") {
+    // @container. That of a reverse term is already set.
+    if let Some(c) = value.get("@container").filter(|_| !def.reverse) {
         let members = normalize_container(c).ok_or_else(|| JsonLdError::new(E::InvalidContainerMapping))?;
         if !valid_container(&members, env.mode, matches!(c, Json::Str(_))) {
             return Err(JsonLdError::new(E::InvalidContainerMapping));
@@ -1058,7 +1030,7 @@ fn normalize_container(c: &Json) -> Option<Vec<String>> {
 
 /// Validates an `@container` mapping against the allowed keyword combinations (§4.2.2
 /// container-mapping rules), honouring the JSON-LD 1.0 restriction to a single
-/// `@list`/`@set`/`@index`.
+/// `@list`/`@set`/`@index`/`@language`.
 ///
 /// `raw_is_string` reports whether the `@container` entry was written as a bare string
 /// rather than an array. sq-gzsky — §4.2.2 step 21.2 rejects a container value
@@ -1074,7 +1046,7 @@ fn valid_container(members: &[String], mode: ProcessingMode, raw_is_string: bool
     if mode == ProcessingMode::JsonLd10 {
         return raw_is_string
             && members.len() == 1
-            && matches!(members[0].as_str(), "@list" | "@set" | "@index");
+            && matches!(members[0].as_str(), "@list" | "@set" | "@index" | "@language");
     }
     if members.len() == 1 {
         return matches!(
@@ -1131,6 +1103,47 @@ mod previous_tests {
         assert!(apply(1_000, false).is_ok());
         assert!(apply(1_000_000, false).is_err_and(|e| e.is_limit));
         assert!(apply(1_000_000, true).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+    use crate::context::budget;
+    use crate::NoopLoader;
+
+    /// The units that `context` costs after one with 800 terms.
+    fn units(context: &str) -> usize {
+        let terms: Vec<_> = (0..800).map(|i| format!(r#""t{i}":"u:{i}""#)).collect();
+        let options = JsonLdOptions::default();
+        budget::with_budget(|| {
+            let large = Json::parse(&format!("{{{}}}", terms.join(","))).unwrap();
+            let active = ActiveContext::new(None).process(&large, None, &NoopLoader, &options).unwrap();
+            let before = budget::remaining();
+            active.process(&Json::parse(context).unwrap(), None, &NoopLoader, &options).unwrap();
+            before - budget::remaining()
+        })
+    }
+
+    /// What is charged for copying the table of 800 terms and for dropping it.
+    #[test]
+    fn a_table_costs_work_when_it_is_copied_or_dropped() {
+        let none = units("{}");
+        assert_eq!(units(r#"{"@language":"en"}"#), none);
+        assert_eq!(units("null"), none + 100);
+        assert_eq!(units(r#"{"a":"u:a"}"#), none + 200 + budget::DEFINITION);
+        // The first definition copies it, for all that follow.
+        assert_eq!(units(r#"[{"a":"u:a"},{"b":"u:b"}]"#), none + 200 + 2 * budget::DEFINITION);
+    }
+
+    #[test]
+    fn a_failed_context_says_why_except_in_the_definition_of_a_term() {
+        let error = || JsonLdError::with_detail(E::LoadingDocumentFailed, "gone");
+        let loading = context_error(E::LoadingRemoteContextFailed, error());
+        assert_eq!(loading.code(), E::LoadingRemoteContextFailed);
+        assert!(loading.detail().unwrap().contains("gone"));
+        let scoped = context_error(E::InvalidScopedContext, error());
+        assert_eq!((scoped.code(), scoped.detail()), (E::InvalidScopedContext, None));
     }
 }
 

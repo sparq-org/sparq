@@ -43,6 +43,7 @@ use crate::error::{JsonLdError, JsonLdErrorCode as E};
 use crate::expand::{expand, expand_value};
 use crate::fx::FxMap;
 use crate::json::{Json, MAX_DEPTH};
+use crate::keys::{Positions, SHORT};
 use crate::loader::DocumentLoader;
 use crate::options::{JsonLdOptions, ProcessingMode};
 use std::cell::{Cell, RefCell};
@@ -465,13 +466,23 @@ impl Ctx {
         }
     }
 
-    /// Fails if `value` would be written under its full IRI while that is also a term, one whose
-    /// `@container` or `@json` type reads the value differently.
+    /// Fails if `value` would be written under its full IRI while that is also a term, one that
+    /// has no IRI, is a reverse property, or whose `@container` or `@json` type reads the value
+    /// differently.
     fn check_term_holds(&self, key: &str, compacted: &str, value: &Json) -> Result<(), JsonLdError> {
         if key != compacted || value.get("@preserve").is_some() {
             return Ok(());
         }
         match self.active.term_definition(key) {
+            // JSON-LD 1.0 has no such error (W3C frame/t0010).
+            Some(def)
+                if self.mode != ProcessingMode::JsonLd10 && (def.iri() != Some(key) || def.is_reverse()) =>
+            {
+                Err(JsonLdError::with_detail(
+                    E::IriConfusedWithPrefix,
+                    format!("{key} is a term that stands for something else"),
+                ))
+            }
             Some(def) if !term_holds(&self.active, def, value) => Err(JsonLdError::with_detail(
                 E::InvalidSetOrListObject,
                 format!("the term {key} would change a value of its IRI"),
@@ -685,7 +696,7 @@ fn compact_element(
     let type_scoped = ctx;
 
     // step 2: scalars (and null) are already in compact form.
-    if element.is_scalar() || element.is_null() {
+    if let Json::Str(_) | Json::Raw(_) = element {
         return Ok(element.clone());
     }
     env.visit()?;
@@ -887,10 +898,7 @@ fn compact_element(
             }
             // step 12.4: @preserve (framing) — compact the payload, keep the keyword.
             "@preserve" => {
-                let compacted = compact_element(cur, active_property, expanded_value, read, env)?;
-                if !matches!(expanded_value, Json::Arr(a) if a.is_empty()) {
-                    result.set("@preserve", compacted);
-                }
+                result.set("@preserve", compact_element(cur, active_property, expanded_value, read, env)?);
                 continue;
             }
             // step 12.5: an @index re-expressed by the active property's @index
@@ -923,6 +931,7 @@ fn compact_element(
             Json::Arr(a) => a.as_slice(),
             other => std::slice::from_ref(other),
         };
+        let mut maps = Maps::default();
         for item in items.iter().flat_map(preserved) {
             // 12.8.1: the item's own term selection (container/type/language aware).
             let iap = cur.ciri(key, Some(item), true, inside_reverse);
@@ -1017,7 +1026,7 @@ fn compact_element(
             // property. A @list-container term's bare array, a @graph map's entries and a
             // bare @graph container's lone node are read as the property's values.
             let has = |k: &str| container.iter().any(|c| c == k);
-            let simple = item_is_graph && is_simple_graph(item);
+            let simple = is_simple_graph(item);
             // An empty graph only survives as an explicit graph object (see
             // `compact_graph_item`).
             let filled = !matches!(inner, Json::Arr(a) if a.is_empty());
@@ -1071,14 +1080,16 @@ fn compact_element(
                     check_read(cur, &wrapper, item)?;
                     add_value(&mut result, key, wrapper, !env.options.compact_arrays);
                 } else {
-                    place_wrapper(&mut result, cur, &iap, container, item, wrapper, as_array)?;
+                    place_wrapper(&mut result, &mut maps, cur, &iap, container, item, wrapper, as_array)?;
                 }
                 continue;
             }
 
             // 12.8.7: graph objects — the four @graph container forms.
             if item_is_graph {
-                compact_graph_item(&mut result, cur, wctx, &iap, container, item, compacted_item, as_array)?;
+                compact_graph_item(
+                    &mut result, &mut maps, cur, wctx, &iap, container, item, compacted_item, as_array,
+                )?;
                 continue;
             }
 
@@ -1093,6 +1104,7 @@ fn compact_element(
                 if !container.iter().any(|c| c == "@graph") {
                     add_to_container_map(
                         &mut result,
+                        &mut maps,
                         cur,
                         &iap,
                         kind,
@@ -1126,6 +1138,7 @@ fn compact_element(
 #[allow(clippy::too_many_arguments)]
 fn compact_graph_item(
     result: &mut Json,
+    maps: &mut Maps,
     cur: &Ctx,
     wctx: &Ctx,
     iap: &str,
@@ -1148,8 +1161,7 @@ fn compact_graph_item(
             None => cur.ciri("@none", None, true, false),
         };
         let nest = nest_target(result, cur, iap)?;
-        let map_obj = get_or_create_map(nest, iap);
-        add_value(map_obj, &map_key, compacted_item, as_array);
+        maps.add(nest, iap, &map_key, compacted_item, as_array);
         return Ok(());
     }
     let plain_index = cur.active.term_definition(iap).is_some_and(|d| d.index().is_none());
@@ -1164,8 +1176,7 @@ fn compact_graph_item(
             .map(str::to_string)
             .unwrap_or_else(|| cur.ciri("@none", None, true, false));
         let nest = nest_target(result, cur, iap)?;
-        let map_obj = get_or_create_map(nest, iap);
-        add_value(map_obj, &map_key, compacted_item, as_array);
+        maps.add(nest, iap, &map_key, compacted_item, as_array);
         return Ok(());
     }
     // Expansion reads a wrapper's keys under `wctx`, the context it gives the
@@ -1212,14 +1223,16 @@ fn compact_graph_item(
         add_value(nest, iap, wrapper, as_array);
         return Ok(());
     }
-    place_wrapper(result, cur, iap, container, item, wrapper, as_array)
+    place_wrapper(result, maps, cur, iap, container, item, wrapper, as_array)
 }
 
 /// Adds the list or graph object `wrapper` (for `item`) under `iap`. A map container
 /// would read the wrapper's own keys as map keys, so there it goes under the map's
 /// `@none` key, which expansion adds nothing for.
+#[allow(clippy::too_many_arguments)]
 fn place_wrapper(
     result: &mut Json,
+    maps: &mut Maps,
     cur: &Ctx,
     iap: &str,
     container: &[String],
@@ -1240,7 +1253,7 @@ fn place_wrapper(
         add_value(nest, iap, wrapper, as_array);
     } else {
         let none = cur.ciri("@none", None, true, false);
-        add_value(get_or_create_map(nest, iap), &none, wrapper, as_array);
+        maps.add(nest, iap, &none, wrapper, as_array);
     }
     Ok(())
 }
@@ -1498,6 +1511,7 @@ fn type_ctx(
 #[allow(clippy::too_many_arguments)]
 fn add_to_container_map(
     result: &mut Json,
+    maps: &mut Maps,
     cur: &Ctx,
     iap: &str,
     kind: &str,
@@ -1660,8 +1674,7 @@ fn add_to_container_map(
     // 12.8.9.9: an absent key files under (a possibly aliased) @none.
     let map_key = map_key.unwrap_or_else(|| cur.ciri("@none", None, true, false));
     let nest = nest_target(result, cur, iap)?;
-    let map_obj = get_or_create_map(nest, iap);
-    add_value(map_obj, &map_key, compacted_item, as_array);
+    maps.add(nest, iap, &map_key, compacted_item, as_array);
     Ok(())
 }
 
@@ -1739,7 +1752,9 @@ fn value_compact(cur: &Ctx, active_property: Option<&str>, value: &Json, index_k
     };
     if let Some(v) = value.get("@value") {
         if !matches!(v, Json::Str(_)) {
-            return if index_ok && !coerces(false) { Some(v.clone()) } else { None };
+            // Nor could it say the direction. (The text drops it.)
+            let bare = index_ok && !coerces(false) && value.get("@direction").is_none();
+            return bare.then(|| v.clone());
         }
         if coerces(true) {
             return None;
@@ -1769,10 +1784,37 @@ fn value_compact(cur: &Ctx, active_property: Option<&str>, value: &Json, index_k
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// The container maps that one property's values go into: by term, where their keys are.
+#[derive(Default)]
+struct Maps(FxMap<String, Positions>);
+
+impl Maps {
+    /// Adds `value` under `key` to the map that `parent` has for `term`, created when absent.
+    fn add(&mut self, parent: &mut Json, term: &str, key: &str, value: Json, as_array: bool) {
+        let Json::Obj(members) = get_or_create_map(parent, term) else { return };
+        let at = if members.len() <= SHORT {
+            members.iter().position(|(k, _)| k == key)
+        } else {
+            if !self.0.contains_key(term) {
+                self.0.insert(term.to_string(), Positions::default());
+            }
+            self.0.get_mut(term).expect("just ensured").find(members, key)
+        };
+        add_value_at(members, at, key, value, as_array);
+    }
+}
+
 /// The spec's **add value** helper: adds `value` to `obj[key]`, promoting to (or
 /// creating) an array per `as_array`, and flattening array values element-wise. It looks `key` up
 /// once, however many values there are.
 fn add_value(obj: &mut Json, key: &str, value: Json, as_array: bool) {
+    let Json::Obj(members) = obj else { return };
+    let at = members.iter().position(|(k, _)| k == key);
+    add_value_at(members, at, key, value, as_array);
+}
+
+/// [`add_value`] with `at`, the position of `key` among `members`, if it is there.
+fn add_value_at(members: &mut Vec<(String, Json)>, at: Option<usize>, key: &str, value: Json, as_array: bool) {
     fn add(slot: &mut Option<Json>, value: Json) {
         if let Json::Arr(items) = value {
             return items.into_iter().for_each(|v| add(slot, v));
@@ -1786,8 +1828,6 @@ fn add_value(obj: &mut Json, key: &str, value: Json, as_array: bool) {
             Some(existing) => Json::Arr(vec![existing, value]),
         });
     }
-    let Json::Obj(members) = obj else { return };
-    let at = members.iter().position(|(k, _)| k == key);
     let mut slot = at.map(|at| std::mem::take(&mut members[at].1));
     if as_array {
         slot = Some(match slot {
@@ -1830,7 +1870,6 @@ fn nest_target<'a>(
     Ok(result.get_mut(&nest_term).expect("nest entry just ensured"))
 }
 
-/// Removes and returns the `key` member of a JSON object, if present.
 /// JSON equality ignoring the order of object members.
 fn same_entries(a: &Json, b: &Json) -> bool {
     match (a, b) {
@@ -1845,6 +1884,7 @@ fn same_entries(a: &Json, b: &Json) -> bool {
     }
 }
 
+/// Removes and returns the `key` member of a JSON object, if present.
 fn take_entry(obj: &mut Json, key: &str) -> Option<Json> {
     match obj {
         Json::Obj(members) => {
@@ -1872,11 +1912,7 @@ fn term_container<'a>(active: &'a ActiveContext, term: Option<&str>) -> &'a [Str
 
 /// The string members of a `@type` value (a string or an array of strings).
 fn type_strings(j: &Json) -> Vec<&str> {
-    match j {
-        Json::Str(s) => vec![s.as_str()],
-        Json::Arr(a) => a.iter().filter_map(Json::as_str).collect(),
-        _ => Vec::new(),
-    }
+    j.items().iter().filter_map(Json::as_str).collect()
 }
 
 /// True iff `j` is a graph object: a map with `@graph` whose other entries are at most
@@ -1913,6 +1949,15 @@ fn context_is_empty(ctx: &Json) -> bool {
 mod tests {
     use super::*;
     use crate::NoopLoader;
+
+    #[test]
+    fn entries_are_the_same_in_any_order() {
+        let same = |a: &str, b: &str| same_entries(&Json::parse(a).unwrap(), &Json::parse(b).unwrap());
+        assert!(same(r#"{"a":[1,{"b":2,"c":3}],"d":4}"#, r#"{"d":4,"a":[1,{"c":3,"b":2}]}"#));
+        for (a, b) in [("[1]", "[1,2]"), ("[1,2]", "[2,1]"), (r#"{"a":1}"#, r#"{"a":1,"b":2}"#), (r#"{"a":1}"#, r#"{"b":1}"#)] {
+            assert!(!same(a, b) && !same(b, a), "{a} {b}");
+        }
+    }
 
     #[test]
     fn distinct_frames_reuse_cached_inverse_contexts() {
@@ -2113,6 +2158,52 @@ mod tests {
         let out = compact_expanded(&doc, &ctx, &opts, &NoopLoader).unwrap();
         let back = expand(&out, &opts, &NoopLoader).unwrap();
         assert!(same_entries(&back, &doc), "round trip changed the data: {back:?}");
+    }
+
+    #[test]
+    fn a_derived_context_counts_with_those_it_reverts_to() {
+        let (options, root) = (JsonLdOptions::default(), Ctx::new(ActiveContext::new(None), ProcessingMode::JsonLd11));
+        let env = Env { loader: &NoopLoader, options: &options, root: &root, visits: Cell::new(2) };
+        let key = |base| DerivedKey::Scoped { lookup: 0, base, term: "t".to_string(), type_scoped: false };
+        let with_terms = |count: usize, previous: Option<ActiveContext>| {
+            let terms: Vec<String> = (0..count).map(|i| format!(r#""t{i}":"u:{i}""#)).collect();
+            let json = Json::parse(&format!("{{{}}}", terms.join(","))).unwrap();
+            let mut context = ActiveContext::new(None).process(&json, None, &NoopLoader, &options).unwrap();
+            if let Some(previous) = previous {
+                context.set_previous(previous).unwrap();
+            }
+            context
+        };
+        let context = with_terms(10, Some(with_terms(300, Some(with_terms(4_000, None)))));
+        let units = budget::with_budget(|| {
+            let before = budget::remaining();
+            env.derived(key(0), || Ok(context)).unwrap();
+            before - budget::remaining()
+        });
+        assert_eq!(units, 10 * budget::DEFINITION + 1);
+        assert_eq!(root.retained.get(), 4_313);
+        budget::with_budget(|| {
+            // The first one is known, so these fill the cache.
+            for id in 0..DERIVED_CAP as u64 {
+                env.derived(key(id), || Ok(with_terms(0, None))).unwrap();
+            }
+            assert_eq!((root.derived.borrow().len(), root.overflowed.get()), (DERIVED_CAP, false));
+            env.derived(key(u64::MAX), || Ok(with_terms(0, None))).unwrap();
+        });
+        assert_eq!((root.derived.borrow().len(), root.overflowed.get()), (DERIVED_CAP, true));
+        // Compaction may walk as many arrays and objects as it was given.
+        assert_eq!([env.visit().is_ok(), env.visit().is_ok(), env.visit().is_ok()], [true, true, false]);
+    }
+
+    #[test]
+    fn a_full_memo_stays_until_it_is_too_large() {
+        let ctx = Ctx::new(ActiveContext::new(None), ProcessingMode::JsonLd11);
+        for (used, kept) in [(MEMO_CAP, 1), (MEMO_CAP + 1, 0)] {
+            ctx.ciri("http://ex/n", None, false, false);
+            ctx.memo_used.set(used);
+            ctx.trim_memos();
+            assert_eq!(ctx.memo.borrow().len(), kept);
+        }
     }
 
     // Within one call, new IRIs stop being memoised once the shared budget is spent.
@@ -2577,6 +2668,119 @@ mod tests {
             let memo = c.memo.borrow();
             memo.get("http://ex/p").map(Vec::len)
         });
-        assert!(shapes.is_some_and(|n| n <= MEMO_SHAPES), "shapes {shapes:?}");
+        assert_eq!(shapes, Some(MEMO_SHAPES));
+    }
+
+    /// A remembered IRI Compaction is used only for a value that reads the same, in whatever
+    /// order the values come, and then it is used, not computed and stored once more.
+    #[test]
+    fn remembered_iris_are_those_a_new_context_gives() {
+        let context = Json::parse(
+            r#"{"known":"http://ex/known","reversed":{"@reverse":"http://ex/p"},
+            "plain":{"@id":"http://ex/p","@language":null},
+            "english":{"@id":"http://ex/p","@language":"en"},
+            "number":{"@id":"http://ex/p","@type":"http://ex/number"},
+            "json":{"@id":"http://ex/p","@type":"@json"},
+            "link":{"@id":"http://ex/p","@type":"@id"},
+            "name":{"@id":"http://ex/p","@type":"@vocab"},
+            "list":{"@id":"http://ex/p","@container":"@list"},
+            "graph":{"@id":"http://ex/p","@container":"@graph"},
+            "index":{"@id":"http://ex/p","@container":"@index"}}"#,
+        )
+        .unwrap();
+        let new = || {
+            let active = ActiveContext::new(None)
+                .process(&context, None, &NoopLoader, &JsonLdOptions::default())
+                .unwrap();
+            Ctx::new(active, ProcessingMode::JsonLd11)
+        };
+        // Each with the term it is written under, and whether that is remembered.
+        let values = [
+            ("null", "link", true),
+            (r#"{"@value":"v"}"#, "plain", true),
+            (r#"{"@value":1}"#, "plain", true),
+            (r#"{"@value":"v","@language":"en"}"#, "english", true),
+            (r#"{"@value":"v","@language":"de"}"#, "index", true),
+            (r#"{"@value":"v","@type":"http://ex/number"}"#, "number", true),
+            (r#"{"@value":"v","@type":"http://ex/other"}"#, "index", true),
+            (r#"{"@value":"v","@type":"@json"}"#, "json", false),
+            (r#"{"@value":"v","@direction":"ltr"}"#, "index", false),
+            (r#"{"@value":"v","@index":"i"}"#, "index", false),
+            (r#"{"@id":"http://ex/known"}"#, "name", false),
+            (r#"{"@id":"http://ex/new"}"#, "link", true),
+            (r#"{"http://ex/q":[]}"#, "link", true),
+            (r#"{"@id":"http://ex/new","@index":"i"}"#, "index", false),
+            (r#"{"@list":[]}"#, "list", false),
+            (r#"{"@list":[{"@value":"v","@language":"en"}]}"#, "list", false),
+            (r#"{"@graph":[]}"#, "graph", false),
+        ]
+        .map(|(value, term, kept)| (Json::parse(value).unwrap(), term, kept));
+        let ask = |ctx: &Ctx, value: &Json, reverse| {
+            ctx.ciri("http://ex/p", (!value.is_null()).then_some(value), true, reverse)
+        };
+        let count = |ctx: &Ctx| ctx.memo.borrow().get("http://ex/p").map_or(0, Vec::len);
+        for (value, term, kept) in &values {
+            let ctx = new();
+            for _ in 0..2 {
+                assert_eq!(ask(&ctx, value, false), *term, "{value:?}");
+                assert_eq!(count(&ctx), usize::from(*kept), "{value:?}");
+            }
+            if *kept {
+                assert_eq!(ask(&ctx, value, true), "reversed", "{value:?}");
+                assert_eq!(count(&ctx), 2, "{value:?}");
+            }
+            for (other, expected, _) in &values {
+                let ctx = new();
+                ask(&ctx, value, false);
+                assert_eq!(ask(&ctx, other, false), *expected, "{other:?} after {value:?}");
+            }
+        }
+    }
+
+    /// Only a context that reaches neither a remote context nor an `@import`, at any depth,
+    /// may be kept for other calls, whose loader can answer differently.
+    #[test]
+    fn contexts_that_ask_the_loader_are_not_self_contained() {
+        let answer = |text: &str| self_contained(&Json::parse(text).unwrap());
+        for local in [
+            "null",
+            "{}",
+            r#"{"p":"http://ex/p","@vocab":"http://ex/"}"#,
+            r#"[{},{"p":{"@id":"http://ex/p","@context":[null,{"q":"http://ex/q"}]}}]"#,
+        ] {
+            assert!(answer(local), "{local}");
+        }
+        for remote in [
+            r#""http://ex/c""#,
+            r#"[{},"http://ex/c"]"#,
+            r#"{"@import":"http://ex/c"}"#,
+            r#"{"p":{"@id":"http://ex/p","@context":"http://ex/c"}}"#,
+            r#"{"p":{"@id":"http://ex/p","@context":[{},"http://ex/c"]}}"#,
+            r#"{"p":{"@id":"http://ex/p","@context":{"@import":"http://ex/c"}}}"#,
+            r#"{"p":{"@context":{"q":{"@context":{"r":{"@context":"http://ex/c"}}}}}}"#,
+        ] {
+            assert!(!answer(remote), "{remote}");
+        }
+    }
+
+    /// Nor may one nested too deeply to be checked.
+    #[test]
+    fn contexts_are_checked_down_to_the_depth_limit() {
+        let member = |key: &str, inner| Json::Obj(vec![(key.to_string(), inner)]);
+        let wrappers: [&dyn Fn(Json) -> Json; 3] =
+            [&|c| Json::Arr(vec![c]), &|c| member("p", c), &|c| member("@context", c)];
+        for (kind, wrap) in wrappers.iter().enumerate() {
+            let mut context = Json::obj();
+            for depth in 0..=MAX_DEPTH {
+                assert_eq!(self_contained(&context), depth < MAX_DEPTH, "{kind} at {depth}");
+                context = wrap(context);
+            }
+        }
+        // Arrays as values: the innermost one is at an odd depth.
+        let mut context = member("p", Json::Arr(Vec::new()));
+        for depth in (1..MAX_DEPTH + 2).step_by(2) {
+            assert_eq!(self_contained(&context), depth < MAX_DEPTH, "array at {depth}");
+            context = member("p", Json::Arr(vec![context]));
+        }
     }
 }

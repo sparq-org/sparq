@@ -102,6 +102,15 @@ struct Entry {
     result: ActiveContext,
 }
 
+impl Entry {
+    fn is_for(&self, parent: &ActiveContext, local: Local<'_>, base_url: Option<&Arc<str>>, mode: Mode) -> bool {
+        self.mode == mode
+            && super::address(self.base_url.as_ref()) == super::address(base_url)
+            && self.parent.is_same(parent)
+            && local.is(&self.local)
+    }
+}
+
 #[derive(Default)]
 struct Kept {
     entries: FxMap<u64, Entry>,
@@ -226,11 +235,7 @@ impl Memo {
         local.hash(&mut state);
         let key = state.finish();
         if let Some(entry) = self.0.borrow().entries.get(&key) {
-            if entry.mode == mode
-                && super::address(entry.base_url.as_ref()) == super::address(base_url)
-                && entry.parent.is_same(parent)
-                && local.is(&entry.local)
-            {
+            if entry.is_for(parent, local, base_url, mode) {
                 return Ok(entry.result.clone());
             }
         }
@@ -267,6 +272,94 @@ mod tests {
 
     fn with_nulls(n: usize) -> String {
         format!(r#"{{"x":{{"@id":"u:x","@context":[{}]}}}}"#, vec!["null"; n].join(","))
+    }
+
+    /// Two entries can have the same hash.
+    #[test]
+    fn an_entry_answers_only_what_it_was_made_for() {
+        let (parent, kept, url) = (ActiveContext::new(None), local(r#"{"a":"u:a"}"#), Arc::<str>::from("u:url"));
+        let mode = Mode::new(true, true);
+        let entry = Entry {
+            parent: parent.clone(),
+            local: kept.clone(),
+            base_url: Some(url.clone()),
+            mode,
+            result: parent.clone(),
+        };
+        let (same, another) = (local(r#"{"a":"u:a"}"#), local(r#"{"a":"u:b"}"#));
+        assert!(entry.is_for(&parent, Local::Scoped(&kept), Some(&url), mode));
+        assert!(entry.is_for(&parent, Local::Embedded(&same), Some(&url), mode));
+        assert!(!entry.is_for(&ActiveContext::new(None), Local::Scoped(&kept), Some(&url), mode));
+        assert!(!entry.is_for(&parent, Local::Scoped(&same), Some(&url), mode));
+        assert!(!entry.is_for(&parent, Local::Embedded(&another), Some(&url), mode));
+        assert!(!entry.is_for(&parent, Local::Scoped(&kept), None, mode));
+        assert!(!entry.is_for(&parent, Local::Scoped(&kept), Some(&url), Mode::new(true, false)));
+    }
+
+    #[test]
+    fn hashes_tell_contexts_and_ways_to_apply_them_apart() {
+        let hash = |json: &str| {
+            let mut state = FxBuild::default().build_hasher();
+            hash_json(&Json::parse(json).unwrap(), &mut state);
+            state.finish()
+        };
+        let texts = [r#""1""#, "1", "2", "[1]", "[1,1]", "[[1]]", "{}", r#"{"a":1}"#, r#"{"b":1}"#, r#"{"a":2}"#, "[]", "null"];
+        let mut hashes = texts.map(hash).to_vec();
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), texts.len());
+
+        let (memo, parent, context) = (Memo::default(), ActiveContext::new(None), Json::obj());
+        let modes = [false, true].map(|overriding| [false, true].map(|propagate| Mode::new(overriding, propagate)));
+        for mode in modes.into_iter().flatten().flat_map(|mode| [mode, Mode { item: true, ..mode }]) {
+            let result = || Ok(parent.clone());
+            budget::with_budget(|| memo.get_or(&parent, Local::Embedded(&context), None, mode, result)).unwrap();
+        }
+        assert_eq!(memo.0.borrow().entries.len(), 8);
+    }
+
+    #[test]
+    fn a_context_kept_costs_little_and_more_after_many_nulls() {
+        let (memo, context) = (Memo::default(), Json::parse(r#"{"a":"u:a"}"#).unwrap());
+        let mut parent = ActiveContext::new(None);
+        let (mode, options) = (Mode::new(false, true), JsonLdOptions::default());
+        let mut cost = |previous_count| {
+            parent.previous_count = previous_count;
+            let apply = || memo.apply(&parent, Local::Embedded(&context), None, mode, &NoopLoader, &options);
+            budget::with_budget(|| {
+                apply().unwrap();
+                let before = budget::remaining();
+                apply().unwrap();
+                before - budget::remaining()
+            })
+        };
+        assert_eq!([cost(0), cost(7), cost(80)], [1, 1, 11]);
+    }
+
+    /// Only the items of an array that needs the loader are kept one by one.
+    #[test]
+    fn the_items_of_an_array_are_kept_if_one_is_loaded() {
+        struct Loader;
+        impl DocumentLoader for Loader {
+            fn load_document(&self, url: &str) -> Result<crate::RemoteDocument, JsonLdError> {
+                Ok(crate::RemoteDocument::new(r#"{"@context":{"a":"u:a"}}"#, url))
+            }
+        }
+        let (parent, mode, options) = (ActiveContext::new(None), Mode::new(false, true), JsonLdOptions::default());
+        let kept = |contexts: &[&str]| {
+            let memo = Memo::default();
+            for context in contexts {
+                let context = Json::parse(context).unwrap();
+                let apply = || memo.apply(&parent, Local::Embedded(&context), None, mode, &Loader, &options);
+                assert!(budget::with_budget(apply).unwrap().has_term("a"));
+            }
+            let entries = memo.0.borrow().entries.len();
+            entries
+        };
+        assert_eq!(kept(&[r#"["u:x"]"#]), 1);
+        assert_eq!(kept(&[r#"[{"a":"u:a"},{"b":"u:b"}]"#]), 1);
+        // The URL is kept once for both arrays.
+        assert_eq!(kept(&[r#"["u:x",{"b":"u:b"}]"#, r#"["u:x",{"c":"u:c"}]"#]), 5);
     }
 
     #[test]

@@ -41,9 +41,11 @@ use crate::cache::Lru;
 use crate::compact::compact_expanded;
 use crate::error::{JsonLdError, JsonLdErrorCode as E};
 use crate::expand::expand;
+use crate::fx::FxMap;
 use crate::json::Json;
+use crate::keys::{is_new, Positions};
 use crate::loader::DocumentLoader;
-use crate::node_map::{try_generate_node_map, BlankNodeIssuer};
+use crate::node_map::{try_build, BlankNodeIssuer};
 use crate::options::{JsonLdOptions, ProcessingMode};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -144,7 +146,7 @@ pub fn frame_match(
         in_opts.frame_expansion = false;
         let expanded_input = expand(input, &in_opts, loader)?;
         let input_bytes = json_bytes(&expanded_input);
-        frame_match_inner(input_bytes, |frame_default| build_graph_maps(&expanded_input, frame_default), frame_doc, options, frame_options, loader)
+        frame_match_inner(input_bytes, |frame_default| build_graph_maps(expanded_input, frame_default), frame_doc, options, frame_options, loader)
     })
 }
 
@@ -296,7 +298,7 @@ pub fn frame_expanded(
     frame_options: &FrameOptions,
 ) -> Result<Json, JsonLdError> {
     // §4.1 step 4: the graph map (+ @merged unless frameDefault).
-    let maps = build_graph_maps(expanded_input, frame_options.frame_default)?;
+    let maps = build_graph_maps(expanded_input.clone(), frame_options.frame_default)?;
     frame_maps(&maps, json_bytes(expanded_input), expanded_frame, options, frame_options)
 }
 
@@ -312,7 +314,6 @@ fn frame_maps(
     // Normalise the expanded frame to a one-object array (an empty frame `{}` expands to
     // `[]`; re-materialise the match-everything object).
     let frame_arr = match expanded_frame {
-        Json::Arr(items) if items.is_empty() => Cow::Owned(Json::Arr(vec![Json::obj()])),
         Json::Arr(_) => Cow::Borrowed(expanded_frame),
         other => Cow::Owned(Json::Arr(vec![other.clone()])),
     };
@@ -322,17 +323,7 @@ fn frame_maps(
         "@merged"
     };
 
-    let mut st = FState {
-        options,
-        graph: graph.to_string(),
-        subject_stack: Vec::new(),
-        unique_embeds: BTreeMap::new(),
-        bnode_counts: BTreeMap::new(),
-        last_ids: BTreeSet::new(),
-        budget: Budget::new(output_bound(input_bytes, &frame_arr)),
-        reverse: BTreeMap::new(),
-        implicit_frames: Default::default(),
-    };
+    let mut st = FState::new(options, graph, output_bound(input_bytes, &frame_arr));
 
     // §4.1 steps 5–6: match the frame over every subject of the active graph.
     let subjects: Vec<String> = maps
@@ -433,6 +424,22 @@ fn output_bound(input_bytes: usize, frame: &Json) -> usize {
         .saturating_add(OUTPUT_FLOOR)
 }
 
+impl<'a> FState<'a> {
+    fn new(options: &'a JsonLdOptions, graph: &str, budget: usize) -> Self {
+        FState {
+            options,
+            graph: graph.to_string(),
+            subject_stack: Vec::new(),
+            unique_embeds: BTreeMap::new(),
+            bnode_counts: BTreeMap::new(),
+            last_ids: BTreeSet::new(),
+            budget: Budget::new(budget),
+            reverse: BTreeMap::new(),
+            implicit_frames: Default::default(),
+        }
+    }
+}
+
 impl FState<'_> {
     /// The implicit sub-frame carrying `flags` forward ([`implicit_frame`]), built once
     /// per distinct set of flags.
@@ -509,6 +516,11 @@ mod output {
     impl Budget {
         pub(super) fn new(left: usize) -> Self {
             Budget { left }
+        }
+
+        #[cfg(test)]
+        pub(super) fn left(&self) -> usize {
+            self.left
         }
 
         /// Charges `n` bytes before they are allocated.
@@ -597,13 +609,18 @@ mod output {
                     budget.charge(8)?;
                     items.push(value.0);
                 }
-                (Json::Obj(_), Some(key)) => {
-                    if self.0.get(key).is_none() {
-                        budget.charge(key.len() + 8 + NODE_BYTES)?;
-                        self.0.set(key, Json::Arr(Vec::new()));
-                    }
+                (Json::Obj(members), Some(key)) => {
+                    // Nearly always the property added last, as its values follow each other.
+                    let at = match members.iter().rposition(|(k, _)| k == key) {
+                        Some(at) => at,
+                        None => {
+                            budget.charge(key.len() + 8 + NODE_BYTES)?;
+                            members.push((key.to_string(), Json::Arr(Vec::new())));
+                            members.len() - 1
+                        }
+                    };
                     budget.charge(8)?;
-                    if let Some(Json::Arr(items)) = self.0.get_mut(key) {
+                    if let Json::Arr(items) = &mut members[at].1 {
                         items.push(value.0);
                     }
                 }
@@ -612,27 +629,30 @@ mod output {
             Ok(())
         }
 
-        /// Adds one framed referrer to this node's `@reverse` map under `property`.
-        pub(super) fn append_reverse(&mut self, budget: &mut Budget, property: &str, item: Out) -> Result<(), JsonLdError> {
+        /// Adds the framed nodes of the array `framed` to this node's `@reverse` map under
+        /// `property`, which is there from then on, also when `framed` is empty.
+        pub(super) fn append_reverse(&mut self, budget: &mut Budget, property: &str, framed: Out) -> Result<(), JsonLdError> {
             if self.0.get("@reverse").is_none() {
                 budget.charge("@reverse".len() + 8 + NODE_BYTES)?;
                 self.0.set("@reverse", Json::obj());
             }
-            if let Some(rev) = self.0.get_mut("@reverse") {
-                let mut map = Out(std::mem::take(rev));
-                let added = map.append(budget, Some(property), item);
-                *rev = map.0;
-                added?;
+            let Some(reverse) = self.0.get_mut("@reverse") else {
+                return Ok(());
+            };
+            if reverse.get(property).is_none() {
+                budget.charge(property.len() + 8 + NODE_BYTES)?;
+                reverse.set(property, Json::Arr(Vec::new()));
+            }
+            if let (Some(Json::Arr(nodes)), Json::Arr(framed)) = (reverse.get_mut(property), framed.0) {
+                budget.charge(8 * framed.len())?;
+                nodes.extend(framed);
             }
             Ok(())
         }
 
-        /// The items of this array.
-        pub(super) fn into_items(self) -> Vec<Out> {
-            match self.0 {
-                Json::Arr(items) => items.into_iter().map(Out).collect(),
-                _ => Vec::new(),
-            }
+        #[cfg(test)]
+        pub(super) fn bytes(&self) -> usize {
+            json_bytes(&self.0)
         }
 
         /// The finished output.
@@ -682,11 +702,11 @@ enum Embed {
     Last,
 }
 
-/// Build the framing graph maps from the expanded input: clone the node map's graphs and
+/// Build the framing graph maps from the expanded input: take the node map's graphs and
 /// (unless `frame_default`) add the `@merged` graph (Merge Node Maps, JSON-LD 1.1 API
 /// §7.3).
-fn build_graph_maps(expanded_input: &Json, frame_default: bool) -> Result<GraphMaps, JsonLdError> {
-    let graphs = try_generate_node_map(expanded_input)?
+fn build_graph_maps(expanded_input: Json, frame_default: bool) -> Result<GraphMaps, JsonLdError> {
+    let graphs = try_build(expanded_input)?
         .into_graphs()
         .map(|(name, nodes)| (name, nodes.into_iter().collect()))
         .collect();
@@ -782,7 +802,6 @@ fn relabel_node(node: &mut Json, issuer: &mut BlankNodeIssuer) {
                 }
             }
             "@graph" => items.iter_mut().for_each(|n| relabel_node(n, issuer)),
-            k if k.starts_with('@') => {}
             _ => items.iter_mut().for_each(|v| relabel_value(v, issuer)),
         }
     }
@@ -819,49 +838,44 @@ fn finish_graph_maps(graphs: BTreeMap<String, Subjects>, frame_default: bool) ->
 /// `@merged` subject map — non-`@type` keywords copied, `@type` and ordinary property
 /// values merged without duplicates.
 fn merge_graphs(graphs: &BTreeMap<String, Rc<Subjects>>) -> Subjects {
-    let mut merged = Subjects::new();
-    for subjects in graphs.values() {
-        for (id, node) in subjects.iter() {
-            let Json::Obj(members) = node else { continue };
-            let Some(entry) = merged.get_mut(id) else {
-                // A subject's first node object: its values are already unique.
-                merged.insert(id.clone(), node.clone());
+    let mut by_id: BTreeMap<&String, Vec<&Json>> = BTreeMap::new();
+    for (id, node) in graphs.values().flat_map(|subjects| subjects.iter()) {
+        by_id.entry(id).or_default().push(node);
+    }
+    by_id.into_iter().map(|(id, nodes)| (id.clone(), merge_nodes(&nodes))).collect()
+}
+
+/// The node objects that several graphs have for one subject, as one.
+fn merge_nodes(nodes: &[&Json]) -> Json {
+    // The values of the first are unique already.
+    let mut merged = nodes[0].clone();
+    let Json::Obj(into) = &mut merged else { return merged };
+    let mut positions = Positions::default();
+    let mut seen = FxMap::default();
+    for node in &nodes[1..] {
+        let Json::Obj(members) = node else { continue };
+        for (prop, value) in members {
+            let at = positions.find(into, prop);
+            if prop.starts_with('@') && prop != "@type" {
+                match at {
+                    Some(at) => into[at].1 = value.clone(),
+                    None => into.push((prop.clone(), value.clone())),
+                }
                 continue;
-            };
-            for (prop, value) in members {
-                if prop.starts_with('@') && prop != "@type" {
-                    if prop != "@id" {
-                        entry.set(prop, value.clone());
-                    }
-                } else {
-                    add_all_unique(entry, prop, value.items());
+            }
+            let at = at.unwrap_or_else(|| {
+                into.push((prop.clone(), Json::Arr(Vec::new())));
+                into.len() - 1
+            });
+            let Json::Arr(items) = &mut into[at].1 else { continue };
+            for value in value.items() {
+                if is_new(&mut seen, at, items, value) {
+                    items.push(value.clone());
                 }
             }
         }
     }
     merged
-}
-
-/// Adds each of `values` to the array member `prop` of `obj` (creating it) unless an
-/// equal value is already there, in time linear in the values.
-fn add_all_unique(obj: &mut Json, prop: &str, values: &[Json]) {
-    if obj.get(prop).is_none() {
-        obj.set(prop, Json::Arr(Vec::new()));
-    }
-    let Some(Json::Arr(items)) = obj.get_mut(prop) else {
-        return;
-    };
-    let key = |v: &Json| {
-        let mut s = String::new();
-        v.write(&mut s);
-        s
-    };
-    let mut seen: std::collections::HashSet<String> = items.iter().map(key).collect();
-    for v in values {
-        if seen.insert(key(v)) {
-            items.push(v.clone());
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1131,19 +1145,17 @@ fn match_frame(
             for (reverse_prop, subframe) in rprops {
                 let referrers = st.referrers(maps, reverse_prop, &id)?;
                 for sid in referrers {
-                    let mut tmp = Out::array(&mut st.budget)?;
+                    let mut framed = Out::array(&mut st.budget)?;
                     match_frame(
                         maps,
                         st,
                         &[sid],
                         subframe,
-                        &mut tmp,
+                        &mut framed,
                         Some(reverse_prop),
-                        embedded,
+                        true,
                     )?;
-                    for item in tmp.into_items() {
-                        output.append_reverse(&mut st.budget, reverse_prop, item)?;
-                    }
+                    output.append_reverse(&mut st.budget, reverse_prop, framed)?;
                 }
             }
         }
@@ -1239,11 +1251,12 @@ fn frame_flag_bool(frame_obj: &Json, key: &str, default: bool) -> bool {
         return default;
     };
     match flag_scalar(v) {
-        Some(Json::Raw(r)) if r == "true" => true,
-        Some(Json::Raw(r)) if r == "false" => false,
         // The suite also spells flags as strings ("@omitDefault": "true").
-        Some(Json::Str(s)) if s == "true" => true,
-        Some(Json::Str(s)) if s == "false" => false,
+        Some(Json::Raw(flag) | Json::Str(flag)) => match flag.as_str() {
+            "true" => true,
+            "false" => false,
+            _ => default,
+        },
         _ => default,
     }
 }
@@ -1575,10 +1588,7 @@ fn value_match(pattern: &Json, value: &Json) -> bool {
 /// parent in place), expressed as a walk over the finished per-top-level-match tree.
 fn demote_all_but_last_embed(element: &mut Json, id: &str) {
     let total = count_embeds(element, id);
-    if total > 1 {
-        let mut seen = 0usize;
-        demote_embeds(element, id, total - 1, &mut seen);
-    }
+    demote_embeds(element, id, total.saturating_sub(1), &mut 0);
 }
 
 /// Count the full embeds of each of `ids` in `j` (node objects with that `@id` and
@@ -1751,24 +1761,16 @@ fn cleanup_preserve(j: Json, compact_arrays: bool) -> Json {
             }
             Json::Arr(cleaned)
         }
-        Json::Obj(members) => {
-            // An object carrying @preserve is replaced by its preserved value.
-            if let Some(pos) = members.iter().position(|(k, _)| k == "@preserve") {
-                let preserved = members[pos].1.clone();
-                let unwrapped = match preserved {
-                    Json::Str(s) if s == "@null" => Json::null(),
-                    Json::Arr(items) if items.len() == 1 && compact_arrays => {
-                        items.into_iter().next().unwrap()
-                    }
+        Json::Obj(mut members) => {
+            // Compaction keeps @preserve only around "@null" and around arrays that hold it or
+            // are empty.
+            if let Some(at) = members.iter().position(|(k, _)| k == "@preserve") {
+                return match members.swap_remove(at).1 {
                     Json::Arr(mut items) => {
                         items.retain(|item| item.as_str() != Some("@null"));
                         Json::Arr(items)
                     }
-                    other => other,
-                };
-                return match unwrapped {
-                    Json::Str(s) if s == "@null" => Json::null(),
-                    other => cleanup_preserve(other, compact_arrays),
+                    _ => Json::null(),
                 };
             }
             Json::Obj(
@@ -1882,6 +1884,7 @@ fn is_empty_obj(v: &Json) -> bool {
 /// `@id`), else `None`. In an expanded document every node under a property is a
 /// reference into the node map, so this is the "recurse into subject" discriminator.
 fn subject_reference_id(v: &Json) -> Option<&str> {
+    // (Expansion of an id map adds an @id to a value or a list too.)
     if v.is_value_object() || v.is_list_object() {
         return None;
     }
@@ -1895,6 +1898,122 @@ mod tests {
 
     fn parse(s: &str) -> Json {
         Json::parse(s).expect("valid JSON fixture")
+    }
+
+    /// The output bound holds only if each step charges for what it allocates. It may charge a
+    /// little more, but not so much that a small output fails.
+    #[test]
+    fn output_is_charged_for_what_it_takes() {
+        const LEFT: usize = 1 << 20;
+        let long = "x".repeat(1_000);
+        let value = parse(r#"[{"@value":"abc"},{"@value":"de"}]"#);
+        // `more`: what a step charges beyond that, for items that only pass through an array.
+        let check = |step: &str, takes: usize, more: usize, budget: &Budget| {
+            assert_eq!(LEFT - budget.left(), takes + more, "{step}");
+        };
+        type Make<'a> = &'a dyn Fn(&mut Budget) -> Result<Out, JsonLdError>;
+        let makes: [(&str, usize, Make<'_>); 7] = [
+            ("array", 0, &|b| Out::array(b)),
+            ("node", 0, &|b| Out::node(b, &long)),
+            ("list", 0, &|b| Out::list(b)),
+            ("copy", 0, &|b| Out::copy(b, &value)),
+            ("no default", 3, &|b| Out::default_fill(b, None, false)),
+            ("default", 32, &|b| Out::default_fill(b, Some(&value), false)),
+            ("default of @type", 113, &|b| Out::default_fill(b, Some(&value), true)),
+        ];
+        for (step, more, make) in makes {
+            let mut budget = Budget::new(LEFT);
+            let made = make(&mut budget).unwrap().into_json();
+            check(step, json_bytes(&made), more, &budget);
+        }
+
+        // Steps that add to an output: twice, as the second time the member is there (setting one
+        // again takes nothing).
+        type Change<'a> = &'a dyn Fn(&mut Out, &mut Budget, Out) -> Result<(), JsonLdError>;
+        let changes: [(&str, &[usize], Make<'_>, Change<'_>); 4] = [
+            ("set", &[0], &|b| Out::node(b, "u:x"), &|out, b, value| out.set(b, &long, value)),
+            ("append", &[8, 8], &|b| Out::node(b, "u:x"), &|out, b, value| out.append(b, Some(&long), value)),
+            ("append to an array", &[8, 8], &|b| Out::array(b), &|out, b, value| out.append(b, None, value)),
+            ("append to @reverse", &[48, 16], &|b| Out::node(b, "u:x"), &|out, b, value| out.append_reverse(b, &long, value)),
+        ];
+        for (step, rounds, make, change) in changes {
+            let free = &mut Budget::new(LEFT);
+            let mut out = make(free).unwrap();
+            for &more in rounds {
+                let before = out.bytes();
+                let mut budget = Budget::new(LEFT);
+                change(&mut out, &mut budget, Out::copy(free, &value).unwrap()).unwrap();
+                // The value was charged when it was made.
+                let takes = (out.bytes() - before).saturating_sub(json_bytes(&value));
+                check(step, takes, more, &budget);
+            }
+        }
+    }
+
+    /// Framing goes through every member of a node and of a frame, also where the output gets
+    /// nothing from it.
+    #[test]
+    fn members_are_charged_for_the_time_they_take() {
+        let options = JsonLdOptions::default();
+        let charged = |node: &str, frame: &str| {
+            let maps = build_graph_maps(parse(&format!(r#"[{{"@id":"u:a","u:x":[{{"@value":1}}]{node}}}]"#)), false).unwrap();
+            let mut state = FState::new(&options, "@merged", 1 << 20);
+            let mut out = Out::array(&mut state.budget).unwrap();
+            let before = state.budget.left();
+            let frame = parse(&format!(r#"[{{"@id":["u:a"],"@explicit":[{{"@value":true}}],"@omitDefault":[{{"@value":true}}]{frame}}}]"#));
+            match_frame(&maps, &mut state, &["u:a".to_string()], &frame, &mut out, None, false).unwrap();
+            assert_eq!(out.into_json(), parse(r#"[{"@id":"u:a"}]"#));
+            before - state.budget.left()
+        };
+        let members = |value: &str| (0..100).map(|i| format!(r#","u:{i}":{value}"#)).collect::<String>();
+        let few = charged("", "");
+        let reverse = |members: &str| format!(r#","@reverse":{{{}}}"#, members.trim_start_matches(','));
+        // An array in the output for each.
+        assert_eq!(charged("", &reverse(&members("[{}]"))) - charged("", &reverse("")), 800 + 800);
+        assert_eq!(charged(&members(r#"[{"@value":2}]"#), "") - few, 800);
+        assert_eq!(charged("", &members(r#"[{"@omitDefault":[{"@value":true}]}]"#)) - few, 800);
+    }
+
+    #[test]
+    fn an_implicit_frame_is_built_and_charged_once() {
+        let options = JsonLdOptions::default();
+        let mut state = FState::new(&options, "@merged", 1 << 20);
+        for round in 0..2 {
+            for embed in [Embed::Always, Embed::Once, Embed::Never, Embed::Last] {
+                for (explicit, require_all) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let flags = Flags { embed, explicit, require_all };
+                    let before = state.budget.left();
+                    let frame = state.implicit(&flags).unwrap();
+                    assert_eq!(*frame, implicit_frame(&flags));
+                    let charged = if round == 0 { json_bytes(&frame) } else { 0 };
+                    assert_eq!(before - state.budget.left(), charged);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lists_of_subjects_are_charged() {
+        let input = parse(
+            r#"[{"@id":"u:one","u:p":[{"@id":"u:three"},{"@id":"u:three"},{"@value":1}]},{"@id":"u:two","u:p":[{"@id":"u:three"}]}]"#,
+        );
+        let maps = build_graph_maps(input, false).unwrap();
+        let options = JsonLdOptions::default();
+        let mut state = FState::new(&options, "@merged", 1 << 20);
+        let mut charged = |what: &mut dyn FnMut(&mut FState<'_>) -> Vec<String>| {
+            let before = state.budget.left();
+            let found = what(&mut state);
+            (found.join(" "), before - state.budget.left())
+        };
+        let subjects = &maps.graphs["@merged"];
+        assert_eq!(charged(&mut |s| s.subject_ids(subjects).unwrap()), ("u:one u:three u:two".to_string(), 17 + 3 * 8));
+        let mut referrers = |id: &str| charged(&mut |s| s.referrers(&maps, "u:p", id).unwrap());
+        // The index of the property takes 8 for each subject, and for each reference both
+        // names and 16 more. The answer takes its names and 8 for each.
+        let index = 3 * 8 + (5 + 7 + 16) + (5 + 7 + 16);
+        assert_eq!(referrers("u:three"), ("u:one u:two".to_string(), index + 10 + 2 * 8));
+        assert_eq!(referrers("u:three"), ("u:one u:two".to_string(), 10 + 2 * 8));
+        assert_eq!(referrers("u:two"), (String::new(), 0));
     }
 
     #[test]
@@ -1980,6 +2099,10 @@ mod tests {
     fn validate_frame_rejects_bnode_patterns() {
         assert!(validate_frame(&parse(r#"{"@id": ["http://ex/a", {}]}"#)).is_ok());
         assert!(validate_frame(&parse(r#"{"@type": ["http://ex/T"]}"#)).is_ok());
+        for pattern in [r#"{"@id": [{"x": 1}]}"#, r#"{"@type": [{"x": 1}]}"#, r#"{"@id": [{"@default": 1}]}"#] {
+            assert!(validate_frame(&parse(pattern)).is_err(), "{pattern}");
+        }
+        assert!(validate_frame(&parse(r#"{"@type": [{"@default": "http://ex/T"}]}"#)).is_ok());
         let e = validate_frame(&parse(r#"{"@id": ["_:b0"]}"#)).unwrap_err();
         assert_eq!(e.code(), E::InvalidFrame);
         let e = validate_frame(&parse(r#"{"@type": ["_:T"]}"#)).unwrap_err();
@@ -2332,7 +2455,7 @@ mod tests {
     fn from_rdf_graph_maps_match_node_map_generation() {
         fn check(doc: &Json) {
             for frame_default in [false, true] {
-                let expected = build_graph_maps(doc, frame_default).unwrap();
+                let expected = build_graph_maps(doc.clone(), frame_default).unwrap();
                 let actual = graph_maps_from_rdf(doc.clone(), frame_default);
                 let names = |m: &GraphMaps| m.graphs.keys().cloned().collect::<Vec<_>>();
                 assert_eq!(names(&actual), names(&expected), "graphs of {}", text(doc));
@@ -2448,7 +2571,7 @@ mod tests {
         let mut text = String::new();
         doc.write(&mut text);
         assert!(text.contains(r#"{"@list":[{"@list":[{"@id":"http://ex/target"}]}]}"#), "{text}");
-        let expected = build_graph_maps(&doc, false).unwrap();
+        let expected = build_graph_maps(doc.clone(), false).unwrap();
         let actual = graph_maps_from_rdf(doc.clone(), false);
         assert_eq!(*actual.graphs["@default"], *expected.graphs["@default"]);
         assert!(actual.graphs["@default"].contains_key("http://ex/target"));

@@ -642,6 +642,14 @@ mod tests {
     }
 
     #[test]
+    fn terms_compare_by_name_alone() {
+        let term = |name: &str, prefix| Term(Arc::new((name.to_string(), TermDefinition { prefix, ..Default::default() }, None)));
+        assert_eq!(term("a", true), term("a", false));
+        assert_ne!(term("a", true), term("b", true));
+        assert_eq!(term("a", true).partial_cmp(&term("b", false)), Some(Ordering::Less));
+    }
+
+    #[test]
     fn override_is_set_discriminates() {
         assert!(!Override::<String>::Unset.is_set());
         assert!(Override::<String>::Null.is_set());
@@ -709,6 +717,86 @@ mod tests {
             ..base.clone()
         };
         assert!(!base.same_except_protected(&different));
+        let scoped = TermDefinition {
+            context: Some(Arc::new(ScopedContext::new(Json::obj()))),
+            ..base.clone()
+        };
+        assert!(!base.same_except_protected(&scoped));
+        assert!(!scoped.same_except_protected(&base));
+        assert!(scoped.same_except_protected(&scoped));
+    }
+
+    /// The limits on memory and work rest on these sums.
+    #[test]
+    fn a_context_counts_all_its_text() {
+        let text = |bytes: usize| "x".repeat(bytes);
+        let definition = TermDefinition {
+            iri: Some(text(1)),
+            type_mapping: Some(text(20)),
+            index: Some(text(300)),
+            nest: Some(text(4_000)),
+            language: Override::Set(text(50_000)),
+            ..Default::default()
+        };
+        assert_eq!(definition.text_len(), 321);
+        assert_eq!(definition.held(), 54_321);
+        let scoped = ScopedContext::new(Json::Str(text(600_000)));
+        let context = scoped.held();
+        assert!(context >= 600_000);
+        let with_context = TermDefinition { context: Some(Arc::new(scoped)), ..definition.clone() };
+        assert_eq!(definition_held("term", &with_context), 512 + 4 + 54_321 + context);
+
+        // Definitions of one context share their base URL.
+        let mut table = TermTable::default();
+        let (one, two): (Arc<str>, Arc<str>) = (text(1_000).into(), text(20_000).into());
+        for (term, url) in [("a", &one), ("b", &one), ("c", &one), ("d", &two)] {
+            let definition = TermDefinition { base_url: Some(url.clone()), ..Default::default() };
+            table.insert(term, definition).expect("no limit");
+        }
+        table.insert("e", TermDefinition::default()).expect("no limit");
+        assert_eq!(table.held(), 5 * 513 + 21_000);
+
+        let mut context = ActiveContext::new(Some(&text(10)));
+        assert_eq!((context.size(), context.iris_size()), (20, 10));
+        context.vocabulary_mapping = Some(text(300).into());
+        assert_eq!((context.size(), context.iris_size()), (320, 310));
+        context.default_language = Some(text(4_000).into());
+        assert_eq!((context.size(), context.iris_size()), (4_320, 310));
+        context.term_definitions_mut().insert("ab", definition).expect("no limit");
+        assert_eq!((context.size(), context.iris_size()), (4_322 + 54_321, 310));
+    }
+
+    #[test]
+    fn a_context_has_a_limited_number_of_previous_ones() {
+        let mut previous = ActiveContext::new(None);
+        previous.previous_count = MAX_PREVIOUS_CONTEXTS - 1;
+        let mut last = ActiveContext::new(None);
+        last.set_previous(previous).expect("the last one allowed");
+        assert_eq!(last.previous_count, MAX_PREVIOUS_CONTEXTS);
+        assert!(ActiveContext::new(None).set_previous(last).is_err());
+    }
+
+    #[test]
+    fn contexts_that_differ_have_different_hashes() {
+        use std::hash::Hasher;
+        let hash = |context: &ActiveContext| {
+            let mut hasher = std::hash::DefaultHasher::new();
+            context.hash_identity(&mut hasher);
+            hasher.finish()
+        };
+        let context = ActiveContext::new(None);
+        assert_eq!(hash(&context), hash(&context.clone()));
+        let mut others = vec![hash(&context)];
+        for direction in [Direction::Ltr, Direction::Rtl] {
+            others.push(hash(&ActiveContext { default_base_direction: Some(direction), ..context.clone() }));
+        }
+        others.push(hash(&ActiveContext { default_language: Some("en".into()), ..context.clone() }));
+        others.push(hash(&ActiveContext { previous_context: Some(Arc::new(context.clone())), ..context.clone() }));
+        others.push(hash(&ActiveContext::new(None)));
+        let count = others.len();
+        others.sort_unstable();
+        others.dedup();
+        assert_eq!(others.len(), count);
     }
 
     #[test]

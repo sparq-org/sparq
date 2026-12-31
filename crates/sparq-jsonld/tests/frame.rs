@@ -526,3 +526,160 @@ fn warm_caches_give_the_results_of_a_cold_run() {
     }
     assert!(framed > 200 && failed > 20, "{framed} {failed}");
 }
+
+/// JSON-LD 1.1 Framing 4.1, the last step for `@reverse`: whatever refers to the node is there, as
+/// a reference if it is already embedded, encloses this node, or `@embed` says so.
+#[test]
+fn a_reverse_property_lists_every_referrer() {
+    let context = r#""@context":{"ex":"http://ex/"}"#;
+    let reverse = |input: &str, frame_doc: &str, id: &str| {
+        let out = run(&format!("{{{context},\"@graph\":{input}}}"), &format!("{{{context},{frame_doc}}}"));
+        let nodes = out.get("@graph").map_or_else(|| vec![out.clone()], |g| match g {
+            Json::Arr(nodes) => nodes.clone(),
+            node => vec![node.clone()],
+        });
+        let node = nodes.iter().find(|n| n.get("@id").and_then(Json::as_str) == Some(id)).expect("the node");
+        node.get("@reverse").map(text)
+    };
+    // The node refers to itself.
+    assert_eq!(
+        reverse(r#"[{"@id":"ex:a","ex:p":{"@id":"ex:a"}}]"#, r#""@reverse":{"ex:p":{}}"#, "ex:a").as_deref(),
+        Some(r#"{"ex:p":{"@id":"ex:a"}}"#)
+    );
+    // The node embeds the one that refers to it.
+    assert_eq!(
+        reverse(
+            r#"[{"@id":"ex:a","ex:q":{"@id":"ex:b"}},{"@id":"ex:b","ex:p":{"@id":"ex:a"}}]"#,
+            r#""@id":"ex:a","@reverse":{"ex:p":{}}"#,
+            "ex:a"
+        )
+        .as_deref(),
+        Some(r#"{"ex:p":{"@id":"ex:b"}}"#)
+    );
+    let two = r#"[{"@id":"ex:a"},{"@id":"ex:b","ex:p":{"@id":"ex:a"},"ex:n":1}]"#;
+    assert_eq!(
+        reverse(two, r#""@id":"ex:a","@reverse":{"ex:p":{"@embed":"@never"}}"#, "ex:a").as_deref(),
+        Some(r#"{"ex:p":{"@id":"ex:b"}}"#)
+    );
+    // Something refers to the node, but does not match the frame.
+    assert_eq!(
+        reverse(two, r#""@id":"ex:a","@reverse":{"ex:p":{"ex:n":[]}}"#, "ex:a").as_deref(),
+        Some(r#"{"ex:p":[]}"#)
+    );
+    assert_eq!(reverse(two, r#""@id":"ex:a","@reverse":{"ex:q":{}}"#, "ex:a"), None);
+}
+
+/// The flags of a frame may be strings, as in the W3C frames g005 and g008. Another string
+/// leaves the option as it is.
+#[test]
+fn flags_may_be_strings() {
+    let input = r#"{"@context":{"ex":"http://ex/"},"@id":"ex:a","ex:p":1}"#;
+    let shown = |flag: &str, explicit: bool| {
+        let frame_doc = format!(r#"{{"@context":{{"ex":"http://ex/"}},"@explicit":{flag}}}"#);
+        let mut options = JsonLdOptions::default();
+        options.explicit = explicit;
+        run_opts(input, &frame_doc, &options, &FrameOptions::default()).expect("frame ok").get("ex:p").is_some()
+    };
+    for (flag, by_default, with_option) in [
+        (r#""true""#, false, false),
+        (r#""false""#, true, true),
+        (r#""no""#, true, false),
+        ("true", false, false),
+        ("false", true, true),
+        (r#"{"@value":"false"}"#, true, true),
+    ] {
+        assert_eq!(shown(flag, false), by_default, "{flag}");
+        assert_eq!(shown(flag, true), with_option, "{flag}");
+    }
+}
+
+/// A frame is one map, perhaps in an array. No map at all matches everything, like `{}`.
+#[test]
+fn a_frame_is_one_map() {
+    let input = r#"{"@id":"http://ex/a","http://ex/p":1}"#;
+    assert_eq!(run(input, "[]"), run(input, "{}"));
+    assert_eq!(run(input, r#"[{"http://ex/p":{}}]"#).get("@id").and_then(Json::as_str), Some("http://ex/a"));
+    let two = run_opts(input, "[{},{}]", &JsonLdOptions::default(), &FrameOptions::default());
+    assert_eq!(two.map_err(|e| e.code()), Err(JsonLdErrorCode::InvalidFrame));
+}
+
+#[test]
+fn an_empty_default_adds_no_node() {
+    let input = r#"{"@id":"http://ex/a","http://ex/q":1}"#;
+    for container in ["@set", "@language", "@index", "@id", "@type"] {
+        let frame = format!(
+            r#"{{"@context":{{"p":{{"@id":"http://ex/p","@container":"{container}"}}}},"http://ex/q":{{}},"p":[{{"@default":[]}}]}}"#
+        );
+        let framed = run(input, &frame);
+        let p = framed.get("p").or_else(|| framed.get("http://ex/p"));
+        assert_eq!(p, Some(&Json::Arr(vec![])), "{container}: {}", text(&framed));
+    }
+    let framed = run(input, r#"{"http://ex/q":{},"http://ex/p":{"@default":[]}}"#);
+    assert_eq!(framed.get("http://ex/p"), Some(&Json::Arr(vec![])));
+}
+
+/// Expansion gives every entry of an id map an `@id`, also a value or a list.
+#[test]
+fn a_value_in_an_id_map_is_no_node() {
+    for value in [r#""x""#, r#"{"@list":[1,2]}"#] {
+        let input = format!(
+            r#"{{"@context":{{"e":{{"@id":"http://ex/p","@container":"@id"}}}},"@id":"http://ex/a","e":{{"http://ex/k":{value}}}}}"#
+        );
+        let expected = format!(r#"{{"@id":"http://ex/a","http://ex/p":{value}}}"#);
+        assert_eq!(run(&input, r#"{"@id":"http://ex/a"}"#), parse(&expected));
+    }
+}
+
+#[test]
+fn a_wildcard_type_may_stand_in_an_array() {
+    let input = r#"[{"@id":"http://ex/a","@type":"http://ex/T","http://ex/p":1},{"@id":"http://ex/b","http://ex/p":1}]"#;
+    let ids = |frame: &str| {
+        let framed = run(input, frame);
+        let nodes = match framed.get("@graph") {
+            Some(Json::Arr(nodes)) => nodes.as_slice(),
+            _ => std::slice::from_ref(&framed),
+        };
+        nodes.iter().filter_map(|n| n.get("@id")?.as_str()?.chars().last()).collect::<String>()
+    };
+    assert_eq!(ids(r#"{"@type":{}}"#), "a");
+    assert_eq!(ids(r#"{"@type":[{}]}"#), "a");
+    assert_eq!(ids(r#"{"@type":["http://ex/T",{}]}"#), "a");
+    assert_eq!(ids(r#"{"@type":[]}"#), "b");
+    assert_eq!(ids("{}"), "ab");
+}
+
+/// A frame in an array, and a node in an array of it, can name a context as well.
+#[test]
+fn a_frame_that_loads_a_context_is_read_again() {
+    use sparq_jsonld::{DocumentLoader, RemoteDocument};
+    struct Vocabulary(&'static str);
+    impl DocumentLoader for Vocabulary {
+        fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+            Ok(RemoteDocument::new(format!(r#"{{"@context":{{"@vocab":"{}"}}}}"#, self.0), url))
+        }
+    }
+    let input = parse(r#"{"@id":"http://ex/a","http://ex/two/p":{"@id":"http://ex/b","http://ex/two/q":2}}"#);
+    for frame_doc in [r#"[{"@context":"http://ex/context","p":{}}]"#, r#"{"http://ex/two/p":[{"@context":"http://ex/context","q":{}}]}"#] {
+        let read = |vocabulary| {
+            let result = frame(&input, &parse(frame_doc), &JsonLdOptions::default(), &FrameOptions::default(), &Vocabulary(vocabulary));
+            result.map(|framed| text(&framed)).map_err(|e| e.code())
+        };
+        let first = read("http://ex/two/");
+        assert_ne!(first, read("http://ex/none/"), "{frame_doc}");
+        assert_eq!(first, read("http://ex/two/"), "{frame_doc}");
+    }
+}
+
+#[test]
+fn a_value_pattern_needs_a_value() {
+    let input = r#"[{"@id":"http://ex/a","http://ex/q":1},
+        {"@id":"http://ex/b","http://ex/p":{"@value":null,"@type":"@json"}},{"@id":"http://ex/c","http://ex/p":1}]"#;
+    let ids = |pattern: &str| {
+        let framed = text(&run(input, &format!(r#"{{"http://ex/p":{pattern}}}"#)));
+        ["a", "b", "c"].into_iter().filter(|id| framed.contains(&format!("http://ex/{id}\""))).collect::<String>()
+    };
+    assert_eq!(ids(r#"{"@value":[]}"#), "bc");
+    assert_eq!(ids(r#"{"@value":null,"@type":"@json"}"#), "b");
+    assert_eq!(ids(r#"{"@value":1}"#), "c");
+    assert_eq!(ids("[]"), "a");
+}

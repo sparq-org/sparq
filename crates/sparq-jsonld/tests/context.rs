@@ -425,6 +425,31 @@ fn invalid_reverse_property_with_id() {
     );
 }
 
+/// The entries that any definition can have are read in a `@reverse` definition too, and an unknown
+/// or invalid one is an error there.
+#[test]
+fn a_reverse_definition_is_read_to_its_end() {
+    let definition = |more: &str| format!(r#"{{"x": {{"@reverse": "http://example.org/r", {more}}}}}"#);
+    for (more, code) in [
+        (r#""@unknown": 1"#, JsonLdErrorCode::InvalidTermDefinition),
+        (r#""@context": {"@vocab": 1}"#, JsonLdErrorCode::InvalidScopedContext),
+        (r#""@context": {"y": 1}"#, JsonLdErrorCode::InvalidScopedContext),
+        (r#""@prefix": "yes""#, JsonLdErrorCode::InvalidPrefixValue),
+        (r#""@language": 1"#, JsonLdErrorCode::InvalidLanguageMapping),
+        (r#""@index": "i""#, JsonLdErrorCode::InvalidTermDefinition),
+        (r#""@container": "@list""#, JsonLdErrorCode::InvalidReverseProperty),
+        (r#""@container": ["@set"]"#, JsonLdErrorCode::InvalidReverseProperty),
+        (r#""@nest": "@nest""#, JsonLdErrorCode::InvalidReverseProperty),
+    ] {
+        assert_eq!(err_code(&definition(more)), code, "{more}");
+    }
+    let context = ok(&definition(r#""@container": "@set", "@context": {"y": "http://example.org/y"}"#));
+    let term = context.term_definition("x").unwrap();
+    assert!(term.is_reverse() && term.context().is_some());
+    assert_eq!(term.container(), &["@set".to_string()]);
+    assert!(ok(&definition(r#""@container": null"#)).term_definition("x").unwrap().container().is_empty());
+}
+
 #[test]
 fn invalid_container_mapping_error() {
     // @list cannot combine with @set.
@@ -542,6 +567,40 @@ fn remote_context_loads_through_an_explicit_loader() {
         ac.term_definition("name").unwrap().iri(),
         Some("http://schema.org/name")
     );
+}
+
+#[test]
+fn a_context_that_loads_itself_is_an_error_except_to_define_a_term() {
+    let read = |context: &str| {
+        let document = format!(r#"{{"@context": {context}}}"#);
+        let loader = MapLoader([("http://c.example/a".to_string(), document)].into());
+        let context = Json::Str("http://c.example/a".into());
+        ActiveContext::new(None)
+            .process(&context, None, &loader, &JsonLdOptions::default())
+            .map(|active| active.term_definition("p").is_some())
+            .map_err(|error| error.code())
+    };
+    for context in [r#""http://c.example/a""#, r#"[{"p": "ex:p"}, "a"]"#, r#"["a", "a"]"#] {
+        assert_eq!(read(context), Err(JsonLdErrorCode::ContextOverflow), "{context}");
+    }
+    for scoped in [r#""http://c.example/a""#, r#"[{"q": "ex:q"}, "a"]"#] {
+        let context = format!(r#"{{"p": {{"@id": "ex:p", "@context": {scoped}}}}}"#);
+        assert_eq!(read(&context), Ok(true), "{context}");
+    }
+
+    // Each document of a circle is asked for once.
+    struct Circle(std::cell::Cell<usize>);
+    impl DocumentLoader for Circle {
+        fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+            self.0.set(self.0.get() + 1);
+            let next = if url.ends_with('a') { "b" } else { "a" };
+            Ok(RemoteDocument::new(format!(r#"{{"@context": "{next}"}}"#), url))
+        }
+    }
+    let loader = Circle(Default::default());
+    let context = Json::Str("http://c.example/a".into());
+    let read = ActiveContext::new(None).process(&context, None, &loader, &JsonLdOptions::default());
+    assert_eq!((read.unwrap_err().code(), loader.0.get()), (JsonLdErrorCode::ContextOverflow, 2));
 }
 
 #[test]
