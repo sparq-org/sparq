@@ -534,8 +534,11 @@ stanza and the crate is `publish = false`). A **second** workflow fires on a `v*
 (`crates/sparq-lws-core/tests/container-smoke.sh`) and Trivy-scans a native amd64 image, then
 pushes a multi-arch `linux/amd64,linux/arm64` index to
 `ghcr.io/sparq-org/sparq-lws-core:{X.Y.Z, X.Y, latest}` with SBOM and max-mode build
-provenance. It is also `workflow_dispatch`-able, which tags only `:latest` — that is the form
-the demo and the `deploy/` templates reference. Nothing else about the LWS binary is published.
+provenance. To publish `main` between two releases, run
+`gh workflow run lws-container.yml --ref main -f publish=true`. That moves only `:latest`, the
+form the demo and the `deploy/` templates reference. Every other run of the workflow (after a
+merge that changes the image, or by hand without `publish`) builds, starts and scans the image and
+publishes nothing. Nothing else about the LWS binary is published.
 
 Why not a `dist`/`release` archive:
 
