@@ -107,8 +107,11 @@ const EXPENSIVE_JOIN: &str = "?s :p ?x . ?s :q ?y . FILTER(?x != ?y)";
 /// Asserts the witness pair: the SELECT twin of `body` trips the row budget
 /// (non-vacuity — the full materialisation genuinely exceeds it), while the ASK
 /// under the same budget early-exits and answers `expected` without erroring.
+/// The twin runs the ordinary plan, because another one can start from the keys
+/// of a small operand and need far fewer rows.
 fn assert_budget_witness(g: &Graph, budget: &QueryBudget, body: &str, expected: bool) {
-    let twin = query_with_budget(g, &format!("{PFX}SELECT * WHERE {{ {body} }}"), budget);
+    let twin = format!("{PFX}SELECT * WHERE {{ {body} }}");
+    let twin = sparq_engine::with_ordinary_plans(|| query_with_budget(g, &twin, budget));
     assert!(
         twin.as_ref().is_err_and(|e| e.contains("budget")),
         "the SELECT twin must trip the row budget (got {:?} rows / err) for: {body}",

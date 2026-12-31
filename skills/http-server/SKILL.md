@@ -1540,15 +1540,12 @@ is the auditable expansion the agent can inspect, never an opaque oracle.
   `{ "canonical_sparql", "keywords": [{ "keyword", "iri", "legendVersion" }], "resolutions": [],
   "warnings": [], "legendVersion" }`.
 - The whole **contract** is `canonical_sparql` — standard SPARQL the agent then runs through the
-  normal `/sparql` path. The endpoint **never executes** the query and never reads the store.
+  normal `/sparql` path. The endpoint **never executes** the query.
 - **Loud-fail**, never a silent guess: an unknown `K:<name>` keyword, a `PREFIX K:` collision, or
   non-conformant input (the canary) is a `400` carrying the transpiler's own message; a non-`POST`
   method is a `405`.
-- `resolutions` is always `[]` in this server build: `V("phrase")` concept resolution needs a
-  graph-bound resolver + an embedder (the crate's `vectors` feature), a **future** extension, so a
-  `V(...)` construct is a `400` here rather than guessed. **Caveat (`sq-26fdp`):** the lexical
-  linker can loud-fail a phrase that IS a verbatim `skos:prefLabel` when it shares a token with a
-  sibling — a known soundness-conservative behaviour, fix tracked separately.
+- `resolutions` lists the entity of each `V("phrase")`. That needs the feature `terse-vectors`;
+  without it a `V(...)` is a `400`.
 
 ```sh
 cargo run -p sparq-server --features terse -- data.ttl --terse
@@ -1559,6 +1556,35 @@ curl -X POST --data-binary 'SELECT ?s WHERE { ?s K:derivedFrom ?o }' \
 #    "keywords":[{"keyword":"derivedFrom","iri":"http://www.w3.org/ns/prov#wasDerivedFrom",
 #    "legendVersion":"pkg-keywords/v1"}],"resolutions":[],"warnings":[],"legendVersion":"pkg-keywords/v1"}
 ```
+
+**Phrases (feature `terse-vectors`, which includes `terse`).** `V("phrase")` becomes the entity of
+the default graph with that label (`skos:prefLabel`, `schema:name`, `foaf:name`, `dcterms:title`,
+`dc:title` or `rdfs:label`, without regard to case). A part of a label also matches if only one
+entity has it. Two entities that fit equally well are a `400` with `candidates`, so write the IRI
+of the one you mean.
+
+If no label matches, a vector can find the nearest entity. The server has no model: the client
+embeds the phrase, with the model that made the store, and sends the vector in a JSON body.
+
+```sh
+cargo run -p sparq-server --features terse-vectors -- --persist ./db --terse --terse-vectors terms.spqv
+curl -X POST -H 'Content-Type: application/json' http://127.0.0.1:3030/terse/transpile \
+  -d '{"query": "SELECT ?d WHERE { ?d <http://ex/about> V(\"kitten\") }", "vectors": {"kitten": [0.9, 0.2]}}'
+# → "resolutions":[{"phrase":"kitten","iri":"http://ex/cat","score":0.99,"runnerUp":"http://ex/dog",
+#    "runnerUpScore":0.31,"confidence":0.68,"method":"vector"}]
+```
+
+- `--terse-vectors FILE` / `SPARQ_TERSE_VECTORS` opens a `.spqv` store (see the `vector-search`
+  skill). Build it from `Graph::open(<dir>)` and use that directory for `--persist`. Startup
+  requires `--terse`, an existing database and no `--restore`. It cannot verify the term ids.
+- When no label matches, the vector lookup returns `409` if the graph fingerprint differs from
+  the store's, even if the request omitted the vector. The fingerprint covers the dictionary
+  term set and default graph triple count. A write can leave both unchanged, and a new import
+  can assign different ids to the same terms. Rebuild the store and restart the server after
+  writes, imports or restores. A live restore drops the loaded vector store.
+- Otherwise a phrase without a label and without a vector is a `400`, and so is a vector of the wrong
+  length. At most 8 phrases of 256 bytes and 1 MiB of JSON per request.
+- A server with `--solid-authz` refuses phrases (`403`): labels are not filtered per user.
 
 **Double opt-in**, OFF by default: compiled only with the `terse` cargo feature **and** served only
 when `--terse` / `SPARQ_TERSE=1` is also set (mirrors `shacl` / `tpf`). Without the feature, zero

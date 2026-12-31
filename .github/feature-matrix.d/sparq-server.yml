@@ -116,6 +116,13 @@
   features: "terse"
   test: true
 
+# `V("phrase")` against the served graph and a vector store: tests/terse_phrases.rs. `backup` and
+# `solid-authz` are on for the tests of a restore and of per-user permissions.
+- name: "sparq-server (terse-vectors, backup, solid-authz)"
+  crate: "sparq-server"
+  features: "terse-vectors,backup,solid-authz"
+  test: true
+
 # sq-abhuq: outbound gzip/zstd response negotiation is opt-in and its
 # middleware + integration suite are cfg-gated, so compile and test the real
 # response-compression surface explicitly.
