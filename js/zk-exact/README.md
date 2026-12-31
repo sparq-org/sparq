@@ -98,8 +98,9 @@ lists, data conditions and pseudonyms.
 - **Anonymity floor.** `minRegistry` is the least number of credentials that each accepted issuer's
   list must have. The issuer states this number, and the proof does not check it.
 
-A bundler must support `new Worker(new URL(…, import.meta.url), { type: 'module' })`. A page with a
-content security policy needs `'wasm-unsafe-eval'` in `script-src` and its own origin in `worker-src`.
+Vite and webpack 5 bundle the package without settings. Another bundler must support
+`new Worker(new URL(…, import.meta.url), { type: 'module' })`. A page with a content security policy
+needs `'wasm-unsafe-eval'` in `script-src` and its own origin in `worker-src`.
 
 `npm run test:browser` runs both parties in Chromium and needs Playwright.
 
