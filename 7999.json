@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7975, which is before it: both change crates/sparq-zk-exact-wasm/",
+ "note": "NOT MERGED #7999: could not verify the PR: Command '['gh', 'api', 'repos/sparq-org/sparq/pulls/7999/ccr/review_threads?per_page=100&page=1']' returned non-zero exit status 1. gh: Not Found (HTTP 404)",
  "side_check_ok": "",
- "state": "waiting"
+ "state": "stuck"
 }
