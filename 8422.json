@@ -1,0 +1,14 @@
+{
+ "pr": 8422,
+ "sha": "6669e13aab35c3f3080943c315f766a251988490",
+ "title": "test(sparq-fedclient): notice the planted faults that no test saw",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8CkAPdXEJ9xkkGbFNHLbAq",
+ "joined": "2026-12-31T05:45:06.734053+00:00",
+ "hold_from": "2026-12-31T05:45:06.734053+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
