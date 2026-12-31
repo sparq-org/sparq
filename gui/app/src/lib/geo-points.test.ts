@@ -181,3 +181,25 @@ test("a whole geometry is omitted at the page budget and wide results limit wasm
   assert.match(result.skipped[0], /^5 more geometries/);
   assert.equal(fitView(Array(300000).fill({ lat: 0, long: 1 }), 2).north, 0.01);
 });
+
+test("a resource at the same point is listed once regardless of JSON field order", () => {
+  const { places } = collectPlaces([
+    wgs("urn:s", "1", "2"),
+    { s: { value: "urn:s", type: "uri" }, wkt: lit("POINT(2 1)") },
+  ]);
+  assert.deepEqual(places[0].resources, [uri("urn:s")]);
+});
+
+test("a declared WKT dimension must match the coordinates", () => {
+  for (const text of ["POINT Z (1 2)", "POINT M (1 2 3 4)", "POINT ZM (1 2 3)"]) {
+    assert.equal(parseWktPoint(text), "invalid", text);
+  }
+  assert.deepEqual(parseWktPoint("POINT ZM (1 2 3 4)"), { lat: 2, long: 1 });
+});
+
+test("a different CRS with a familiar suffix does not determine axis order", () => {
+  for (const suffix of ["EPSG/0/4326", "OGC/1.3/CRS84"]) {
+    assert.equal(parseWktPoint(`<https://example.org/${suffix}> POINT(10 20)`), "crs");
+  }
+  assert.deepEqual(parseWktPoint("<https://www.opengis.net/def/crs/EPSG/9.9.1/4326> POINT(10 20)"), { lat: 10, long: 20 });
+});

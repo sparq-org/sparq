@@ -9,6 +9,10 @@ use serde_json::Value;
 /// The features the image does without, and why.
 const LEFT_OUT: &[(&str, &str)] = &[
     (
+        "acp",
+        "a separate Solid policy option that the deployment templates do not offer",
+    ),
+    (
         "authn-saml",
         "few deployments use SAML, and it brings an XML signature stack",
     ),

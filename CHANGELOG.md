@@ -415,6 +415,10 @@ Only container images were published. Use 0.2.1.
   and byte limits, also when a `FILTER` selects the graphs by a prefix. `SERVICE` answers whose
   variables differ between blocks of bindings are matched by name, and only the variables of the
   pattern are kept.
+- **sparq-engine (`service`):** an XML answer that ends early or holds no `<results>`, such as an
+  HTML page, now fails the `SERVICE` call; it used to count as a shorter or empty answer. So does a
+  variable, binding or literal with an unreadable attribute, which used to be ignored. A
+  self-closing `<result/>` counts as a solution.
 
 - **sparq-lws-core:** on the Solid surface, `DELETE` removes the access rules of a document or
   container together with it, so they no longer apply to a resource created later at the same

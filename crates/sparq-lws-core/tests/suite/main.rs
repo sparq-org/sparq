@@ -7,6 +7,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod acp_http;
 mod adversarial_invariants;
 mod append_without_read;
 mod auth_cache_integration;

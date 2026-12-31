@@ -706,7 +706,9 @@ ETags, so equal bodies need not have equal tags.
 ## Authenticate requests
 
 Except for public reads and discovery/health routes, requests pass through
-Solid-OIDC access-token verification and DPoP proof verification, then WAC.
+Solid-OIDC access-token verification and DPoP proof verification, then WAC (or, in a build with
+the default-off `acp` feature and `SOLID_SERVER_ACCESS_CONTROL=acp`, Access Control Policy: see
+[access-control-policy.md](references/access-control-policy.md)).
 Supply both headers:
 
 ```text
@@ -895,7 +897,8 @@ representation selected; otherwise the whole body is served. As with a concrete
 ETag validator, a writer without Read on the target is refused rather than told
 the outcome.
 On the Solid surface, `DELETE` of a document or an empty container also deletes its own access
-rules, the `.acl` document named after it, in the same index update. A resource created at that
+rules, the `.acl` document named after it ([under ACP](references/access-control-policy.md) its
+`.acr`), in the same index update. The document of the system that is not in force stays. A resource created at that
 name later starts from the rules it inherits. With trash enabled a document's rules wait with
 its entry instead ([history](references/history.md#access-rules-of-a-document)). The rules are
 not a member of their container, so they never keep it from being empty. `DELETE` of the
@@ -938,9 +941,10 @@ applies, `is_control_document_name` (shared through the dependency-free `sparq-c
 crate): `.acl` and `.acr`, in any case, percent-encoded, or with trailing slashes or dots. A
 `POST` whose `Slug` reads as one is refused for everyone. A `PUT` or `PATCH` to such a name, a
 missing ancestor container of such a name, and a restore from trash to one need `acl:Control`; for
-every spelling but `.acl` that is in addition to the mode the operation needs on any name. Only
-`.acl` itself governs access: what is stored under the other names is read and deleted as an
-ordinary resource. `WAC-Allow` leaves `write` (and, on a document, `append`) out for a caller who may
+every spelling but `.acl` that is in addition to the mode the operation needs on any name. Under
+WAC, only `.acl` itself governs access: what is stored under the other names is read and deleted
+as an ordinary resource. (Under [Access Control Policy](references/access-control-policy.md) it is
+`.acr` that governs, and `.acr` and `.acl` both need Control for every operation.) `WAC-Allow` leaves `write` (and, on a document, `append`) out for a caller who may
 not `PUT` such a name, although a holder of `acl:Write` may still delete it. A name ending in `.meta` (any case, %-decoded too)
 is where the LWS surface keeps a resource's linkset record, so the LDP surface answers `404` for
 it on every method a request is routed for (a CORS preflight is answered before routing),
@@ -964,7 +968,7 @@ The server reads UTF-8 JSON-LD with `sparq-jsonld`, resolving relative IRIs agai
 the resource IRI and refusing remote contexts. Only default-graph triples enter
 the resource. Nested nodes can precede their links in re-serialised output. An object with
 the same key twice is a `400`. A stored access control document that does not parse grants
-nothing.
+nothing, and the server's log names it once.
 
 A JSON-LD body whose arrays and objects nest more than about 125 levels deep, or whose
 `@context` chains term definitions more than about 125 long (or holds an array of more than 128

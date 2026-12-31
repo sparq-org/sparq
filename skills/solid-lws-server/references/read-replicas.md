@@ -104,7 +104,7 @@ network and use TLS. Never route the feed back through a pool of replicas.
   response. In-memory replay is refused on a replica. A writer using it can
   publish images, but no replica can serve from that feed.
 - Keep authentication and authorization settings aligned yourself. Use
-  identical `SOLID_SERVER_TRUSTED_ISSUER`, `SOLID_SERVER_AUDIENCE`,
+  identical `SOLID_SERVER_ACCESS_CONTROL`, `SOLID_SERVER_TRUSTED_ISSUER`, `SOLID_SERVER_AUDIENCE`,
   `SOLID_SERVER_BIDIRECTIONAL`, `SOLID_SERVER_JWKS_CACHE_TTL_SECS`, identity
   host settings, trusted keys, WebID checks, accepted proof windows and
   clock settings. Match the public Host and URL seen by proof verification,
