@@ -1,0 +1,14 @@
+{
+ "pr": 8173,
+ "sha": "973c308331e90fdc3308509e821f98a14f5979bf",
+ "title": "feat(engine): calculate with dates, times and durations",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGUgFCYPSuFPKjt5TC4qePxg",
+ "joined": "2026-12-31T01:08:49.529604+00:00",
+ "hold_from": "2026-12-31T01:08:49.529604+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
