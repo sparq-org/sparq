@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
+ "note": "draft, mark it ready and check the review",
  "side_check_ok": "",
  "state": "stuck"
 }
