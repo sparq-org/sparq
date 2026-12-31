@@ -679,10 +679,19 @@ impl Graph {
         limit: Option<usize>,
     ) -> Vec<(Term, f64)> {
         self.ensure_text_index(py);
-        let index = self.text.as_ref().expect("ensure_text_index just built it").default_graph();
+        let index = self
+            .text
+            .as_ref()
+            .expect("ensure_text_index just built it")
+            .default_graph();
         let inner = &self.inner;
-        let mut hits =
-            py.detach(|| if any { index.search_any(query) } else { index.search(query) });
+        let mut hits = py.detach(|| {
+            if any {
+                index.search_any(query)
+            } else {
+                index.search(query)
+            }
+        });
         if let Some(n) = limit {
             hits.truncate(n);
         }
@@ -732,7 +741,11 @@ impl Graph {
     fn build_text_index(&mut self, py: Python<'_>) -> usize {
         self.text = None;
         self.ensure_text_index(py);
-        self.text.as_ref().expect("ensure_text_index just built it").default_graph().len()
+        self.text
+            .as_ref()
+            .expect("ensure_text_index just built it")
+            .default_graph()
+            .len()
     }
 
     /// Drop the cached full-text index, freeing its memory. Purely a resource

@@ -182,7 +182,11 @@ pub fn uses_text(query: &Query) -> bool {
                 GraphPattern::Graph { inner, .. } => find(inner),
                 _ => false,
             };
-            if found { Err(String::new()) } else { Ok(()) }
+            if found {
+                Err(String::new())
+            } else {
+                Ok(())
+            }
         });
         found.is_err()
     }
