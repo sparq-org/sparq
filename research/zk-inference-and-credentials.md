@@ -91,8 +91,8 @@ This is the load-bearing table. Each feature below cites which row it stands on.
 | P4 | Entailment-regime gate (`bind_entailment`) | **structural re-check, sound-as-landed; NOT ZK, NOT in-circuit, antecedents DISCLOSED** | `verifier.rs:4401`; `derivation.rs` |
 | P5 | Hidden-issuer set-membership (`pk_i ∈ K`) | **wired, NOT-yet-sound** (`sq-qhy4`) | `issuer.rs`; `issuer.nr`; `verifier.rs:3002` |
 | P6 | Hidden-holder PoK (`hpk = hsk·G`, digest match) | **wired, NOT-yet-sound** (`sq-qhy4`) | `holder.nr`; `verifier.rs:3158` |
-| A1 | In-circuit ZK-over-hidden-antecedent derivation (`sq-rsd3v.2`) | **relation landed, NOT-yet-sound (`sq-qhy4`); compiled members with gate counts; no zk-trace mapper, no dispatch** (§3.3 Status) | `derivation.nr` |
-| A2 | Witnessed-rule-shape N3 derivation step (`sq-rsd3v.3`) | **relation + host mirror landed; NOT-yet-sound (`sq-qhy4`), NOT `bb`-measured, NOT manifest-dispatched, no `ProofStep`→slot mapper** (§4.4) | `n3.nr`; `n3.rs` |
+| A1 | In-circuit ZK-over-hidden-antecedent derivation (`sq-rsd3v.2`) | **relation landed, NOT-yet-sound (`sq-qhy4`); compiled members with gate counts; inputs made from a proof of the reasoner; no dispatch** (§3.3 Status) | `derivation.nr`; `crates/sparq-zk-inference` |
+| A2 | Witnessed-rule-shape N3 derivation step (`sq-rsd3v.3`) | **relation + host mirror landed; NOT-yet-sound (`sq-qhy4`), compiled members with gate counts; inputs made from a proof of the reasoner; NOT manifest-dispatched** (§4.4) | `n3.nr`; `n3.rs`; `crates/sparq-zk-inference` |
 | A3 | Single-use nullifier (computed in-circuit) (`sq-rsd3v.1`) | **relation + host mirror landed, NOT-yet-sound (`sq-qhy4`); compiled members with gate counts, NOT manifest-dispatched** (§6.3 Status) | `nullifier.nr`; `sparq-zk` `nullifier.rs` |
 | A4 | Delegation chain-carry + per-request key-proof (`sq-rsd3v.4`) | **ZERO substrate today** | — (§5 deliverable) |
 | A5 | `sparq-trust` admission gate (`admit`) (`sq-rsd3v.8`) | **PoC only** (`sq-pfae.10`, PR #966); not the generalised gate | `crates/sparq-trust` (PoC) |
@@ -185,10 +185,10 @@ encoding-equality for internal DAG nodes (2), and DAG-leaf anchoring via the
 closed). It is **research-grade and NOT externally audited (`sq-qhy4`)**. Compiled
 members `derivation_k{K}_n{N}_m{M}` exist; their gate counts are in
 `bench/zk-compose/CONSTRAINT_COUNTS.md`, and
-`crates/sparq-zk-compose/tests/inference_circuits.rs` makes real proofs with them. Still
-to land: the off-circuit **zk-trace mapper** (`sparq-reason explain` `ProofTree` →
-witness slot indices), and the verifier dispatch that binds a `derivation_check` proof
-into `verify_manifest`.
+`crates/sparq-zk-compose/tests/inference_circuits.rs` makes real proofs with them. The
+**zk-trace mapper** is the crate `sparq-zk-inference`: it turns a `ProofTree` of
+`sparq-reason` into the inputs of the smallest member that has room. Still to land: the
+verifier dispatch that binds a `derivation_check` proof into `verify_manifest`.
 
 **One RDFS circuit, not two.** A second relation, `entail.nr` (one application of `rdfs7`
 or `rdfs9`, with the rule and the source graphs public), was removed before it got a
@@ -501,9 +501,13 @@ The in-circuit RELATION landed as `zk/compose/compose_core/src/n3.nr`
   never reach the circuit; the circuit independently re-checks the same conditions
   so a hand-rolled witness cannot bypass the host gate.
 
-**What is NOT built (do not read the above as more than it says):** the
-off-circuit witness generator that maps `sparq-reason`'s `reason_n3_proof` /
-`n3_proof_tree` `ProofStep`s onto these slots; and any `ProofManifest` / `CircuitId` / `verify_manifest` dispatch that would bind such a
+**Inputs.** `sparq_zk_inference::n3` reads a rule document, refuses what is outside the
+subset, and turns a `ProofTree` of `sparq-reason` into the inputs. It does not trust the
+order in which the reasoner lists the premises: it finds the substitution again, by
+matching the patterns with the facts of the step and repeating each calculation.
+
+**What is NOT built (do not read the above as more than it says):** any
+`ProofManifest` / `CircuitId` / `verify_manifest` dispatch that would bind such a
 proof. Nothing here makes the composition verifier sound, and the whole member
 inherits §3's caveats — research-grade, **NOT externally audited (`sq-qhy4`)**.
 As with `derivation.nr` (§3.3) and `sameas.nr` (§3.5.1), `zk-toolchain.yml` runs the
@@ -714,11 +718,12 @@ Each is a **separate opt-in crate or cargo feature** so the core
 mandate). Nothing in the workspace depends on these by default; feature-off is
 byte-identical to today.
 
-1. **`sparq-zk-inference`** (`sq-rsd3v.2`) — §3. The in-circuit `derivation_step`
-   member (row A1, greenfield) + the zk-trace `ProofTree` → witness mapper.
+1. **`sparq-zk-inference`** (`sq-rsd3v.2`) — §3. **Built** as the zk-trace `ProofTree` →
+   witness mapper; the in-circuit members (row A1) went into `zk/compose`.
    RDFS-first; `owl:sameAs` behind its own bead (`sq-rsd3v.6`).
-2. **`sparq-zk-n3`** (`sq-rsd3v.3`) — §4. Witnessed-rule-shape `derivation_step` +
-   the builtin gadget whitelist. Depends on (1).
+2. **`sparq-zk-n3`** (`sq-rsd3v.3`) — §4. **Built**, not as a crate of its own: the
+   relation and the builtin gadget whitelist are in `zk/compose` and
+   `sparq_zk_compose::n3`, the mapper is `sparq_zk_inference::n3`.
 3. **delegation-binding challenge** (`sq-rsd3v.4`) — §5. The `ZKSIG_DG` variant +
    per-request PoK reuse + chain-carry (host plumbing in `sparq-solid`). Depends
    on the nullifier (4).

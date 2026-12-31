@@ -135,6 +135,7 @@ live tests/holder_set_binding.rs::hidden_holder_set_forged_set_root_rejected_end
 live tests/holder_set_binding.rs::hidden_holder_set_in_set_verifies_end_to_end
 live tests/holder_set_binding.rs::hidden_holder_set_out_of_set_holder_is_unprovable_end_to_end
 live tests/inference_circuits.rs::n3_conclusions_have_proofs
+live tests/inference_circuits.rs::proofs_of_the_reasoner_have_proofs
 live tests/inference_circuits.rs::rdfs_conclusions_have_proofs
 live tests/inference_circuits.rs::same_as_conclusions_have_proofs
 live tests/join_forge.rs::bb_forge_join_commitment_not_binding_value_unsatisfiable

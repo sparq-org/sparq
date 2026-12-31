@@ -390,6 +390,10 @@
       "had_integration_dir": true,
       "min_tests": 4
     },
+    "sparq-zk-inference": {
+      "had_integration_dir": true,
+      "min_tests": 12
+    },
     "sparq-zk-query": {
       "had_integration_dir": true,
       "min_tests": 414

@@ -82,10 +82,9 @@
 //! - **Status.** Research-grade, NOT externally audited (`sq-qhy4`); it
 //!   inherits every soundness caveat of `sq-rsd3v.2`. This module is the host
 //!   MIRROR + commitment builder: no `ProofManifest` schema, [`crate::CircuitId`]
-//!   or `verify_manifest` dispatch binds an N3 proof yet, and the off-circuit
-//!   witness generator that maps `sparq-reason`'s `reason_n3_proof` /
-//!   `n3_proof_tree` `ProofStep`s onto these slots is a follow-up. The compiled
-//!   `n3_*` packages are proved and verified in `tests/inference_circuits.rs` only.
+//!   or `verify_manifest` dispatch binds an N3 proof yet. The crate
+//!   `sparq-zk-inference` turns a proof of `sparq-reason` into the inputs of the
+//!   compiled `n3_*` packages, and `tests/inference_circuits.rs` proves and verifies them.
 
 use std::collections::BTreeSet;
 
