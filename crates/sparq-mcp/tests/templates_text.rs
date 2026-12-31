@@ -339,3 +339,44 @@ fn text_search_observes_updates_via_reconcile() {
         .unwrap()
         .contains("zebra"));
 }
+
+/// The index keeps the text of a literal after the last triple that has it is deleted.
+#[test]
+fn text_search_leaves_out_deleted_literals() {
+    let mut server = server_with(Vec::new(), true);
+    let search = json!({"query": "fox dog", "mode": "any"});
+    let (before, _) = tool_text(&tool_call(&mut server, "text_search", search.clone()));
+    let before: Value = serde_json::from_str(&before).unwrap();
+    assert_eq!(before["total_matches"], 2);
+    let delete = "DELETE { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(CONTAINS(STR(?o), \"fox\")) }";
+    let (text, is_err) = tool_text(&tool_call(&mut server, "update", json!({"sparql": delete})));
+    assert!(!is_err, "{text}");
+    let (after, _) = tool_text(&tool_call(&mut server, "text_search", search));
+    let after: Value = serde_json::from_str(&after).unwrap();
+    assert_eq!(after["total_matches"], 1, "{after}");
+    assert_eq!(after["returned"], 1);
+    assert!(!after.to_string().contains("fox"), "{after}");
+}
+
+#[test]
+fn text_search_refuses_a_limit_or_mode_of_the_wrong_kind() {
+    let mut server = server_with(Vec::new(), false);
+    for (arguments, message) in [
+        (
+            json!({"query": "fox", "limit": 0}),
+            "argument `limit` must be an integer from 1 to 1000",
+        ),
+        (
+            json!({"query": "fox", "limit": "5"}),
+            "argument `limit` must be an integer from 1 to 1000",
+        ),
+        (
+            json!({"query": "fox", "mode": 3}),
+            "argument `mode` must be a string",
+        ),
+    ] {
+        let (text, is_err) = tool_text(&tool_call(&mut server, "text_search", arguments));
+        assert!(is_err, "{text}");
+        assert_eq!(text, message);
+    }
+}

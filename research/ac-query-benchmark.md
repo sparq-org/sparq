@@ -6,12 +6,16 @@
 > answers the six design questions the directive poses, and decomposes the program into
 > file-disjoint child beads the fleet can implement in parallel.
 
-**Status:** DESIGN / decomposition. **Epic:** `sq-i6du2` (issue #1613).
-**Maintainer directive (verbatim, from #1613):** *"could you make one of the papers a
-benchmark for access controlled queries (which can benchmark WAC, ACP and ODRL by having
-benchmarks for each) on datasets that effectively represent different use cases (e.g.
-personal data storage, commercial project management like graph metrix, financial
-services usage, other ...) and an evaluation of sparq against that benchmark."*
+**Status:** built, except for the paper (B10). The generators and the oracle are
+[`crates/sparq-acbench`](../crates/sparq-acbench/README.md), the runner and the comparison with ODRE
+are in [`bench/ac`](../bench/ac/README.md), and [`bench/ac/RESULTS.md`](../bench/ac/RESULTS.md) has
+the provisional results. **Epic:** `sq-i6du2` (issue 1613).
+
+**Maintainer directive (verbatim, from the issue):** *"could you make one of the papers a benchmark
+for access controlled queries (which can benchmark WAC, ACP and ODRL by having benchmarks for each)
+on datasets that effectively represent different use cases (e.g. personal data storage, commercial
+project management like graph metrix, financial services usage, other ...) and an evaluation of
+sparq against that benchmark."*
 
 ---
 

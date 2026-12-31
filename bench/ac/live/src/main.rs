@@ -1001,7 +1001,15 @@ fn run_w2_queries(uc: &str, model: &AcModel, ds: &LiveDataset) -> Outcome {
                 };
             }
         };
-        solutions += solutions_in(query, &rows);
+        let Some(total) = solutions_in(query, &rows).and_then(|n| solutions.checked_add(n)) else {
+            return Outcome::Failed {
+                mismatch: format!(
+                    "W2 queries {uc}/{ml}: invalid solution count in {}",
+                    query.sparql
+                ),
+            };
+        };
+        solutions = total;
         if *model == AcModel::Odrl && only_lacks_rows(query, &rows) {
             fewer_rows += 1;
             continue;
@@ -1084,19 +1092,24 @@ fn odrl_store_for_query(ds: &LiveDataset, query: &QueryFixture) -> Result<PodSto
     Ok(store)
 }
 
-/// How many solutions `rows`, an answer to `query`, stand for: a count says it.
-fn solutions_in(query: &QueryFixture, rows: &[String]) -> usize {
+/// COUNT must return exactly one nonnegative integer, even when no solution matched.
+fn solutions_in(query: &QueryFixture, rows: &[String]) -> Option<usize> {
     if query.class != QueryClass::Aggregate {
-        return rows.len();
+        return Some(rows.len());
     }
-    let count = rows.first().and_then(|row| row.split('"').nth(1));
-    count.and_then(|count| count.parse().ok()).unwrap_or(0)
+    let [row] = rows else { return None };
+    row.strip_prefix('"')?
+        .strip_suffix("\"^^<http://www.w3.org/2001/XMLSchema#integer>")?
+        .parse()
+        .ok()
 }
 
 /// Whether `rows` lack some that the query should have, and have none that it shouldn't.
 fn only_lacks_rows(query: &QueryFixture, rows: &[String]) -> bool {
     let expected = &query.expected_rows;
-    solutions_in(query, rows) < solutions_in(query, expected)
+    solutions_in(query, rows)
+        .zip(solutions_in(query, expected))
+        .is_some_and(|(actual, wanted)| actual < wanted)
         && (query.class == QueryClass::Aggregate || rows.iter().all(|r| expected.contains(r)))
 }
 
@@ -1570,6 +1583,36 @@ mod tests {
     use super::*;
     use sparq_acbench::Audience;
     use sparq_core::Graph;
+
+    #[test]
+    fn odrl_only_accepts_a_single_lower_integer_count_as_missing_rows() {
+        let count = |n: &str| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+        let query = QueryFixture {
+            class: QueryClass::Aggregate,
+            sparql: "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }".into(),
+            solutions: Vec::new(),
+            expected_rows: vec![count("3")],
+            agent: String::new(),
+            model: AcModel::Odrl,
+        };
+        assert!(only_lacks_rows(&query, &[count("2")]));
+        assert!(only_lacks_rows(&query, &[count("0")]));
+        assert!(!only_lacks_rows(&query, &[count("3")]));
+        assert!(!only_lacks_rows(&query, &[count("4")]));
+        for rows in [
+            vec![],
+            vec![count("1"), count("2")],
+            vec![count("3"), count("3")],
+            vec![count("-1")],
+            vec![count("oops")],
+            vec!["\"1\"".into()],
+            vec!["\"1\"^^<http://www.w3.org/2001/XMLSchema#decimal>".into()],
+            vec![format!("{} <urn:extra>", count("1"))],
+        ] {
+            assert_eq!(solutions_in(&query, &rows), None, "{rows:?}");
+            assert!(!only_lacks_rows(&query, &rows), "{rows:?}");
+        }
+    }
 
     /// Harness soundness: anti-vacuity check must pass (`PodStore` with no policy denies all).
     #[test]

@@ -66,9 +66,6 @@ ALLOWED_ON_PULL_REQUEST = {
     "codeql.yml": "operationally disabled (docs/branch-protection.md): it claims no runner "
                   "on any trigger today, and PR code scanning is the posture the ruleset's "
                   "code_scanning rule assumes if it is ever re-enabled",
-    "lws-container.yml": "its registry steps are keyed to `github.event_name != "
-                         "'pull_request'`, so a push leg would publish `:latest` on every "
-                         "main push; moving it needs that rework first",
 }
 
 # The suites that run on main after merges: ci/post-merge.toml. It must name every suite of the
@@ -77,7 +74,8 @@ ALLOWED_ON_PULL_REQUEST = {
 TABLE = post_merge.suites()
 BESIDES_THE_RELEASE_SUITES = frozenset({
     "bench.yml", "container-scan.yml", "deploy-lint.yml",
-    "deploy-terraform-lint.yml", "docs-quality.yml", "pages.yml", "pkg-ingest.yml",
+    "deploy-terraform-lint.yml", "docs-quality.yml", "lws-container.yml", "pages.yml",
+    "pkg-ingest.yml",
     "supply-chain.yml", "vectorized-feature-off.yml"})
 # The long checks that no release waits for, with the hours between two runs.
 DAILY_CHECKS = dict.fromkeys((

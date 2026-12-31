@@ -559,6 +559,7 @@ def test_a_frozen_graph_raises_instead_of_serving(tmp_path):
     assert not a.frozen
     a._freeze_for_test("injected swap failure")
     assert a.frozen
+    assert "frozen" in repr(a)
     for call in (
         lambda: a.query("SELECT * WHERE { ?s ?p ?o }"),
         lambda: a.query_json("SELECT * WHERE { ?s ?p ?o }"),

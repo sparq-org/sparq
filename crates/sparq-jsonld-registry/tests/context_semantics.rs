@@ -13,7 +13,7 @@ const CONTEXT_CASES: &[ContextCase] = &[
     ContextCase {
         iri: "https://schema.org/docs/jsonldcontext.jsonld",
         compact: r#"{"@context":"https://schema.org/docs/jsonldcontext.jsonld","name":"Ada"}"#,
-        expanded: r#"[{"https://schema.org/name":[{"@value":"Ada"}]}]"#,
+        expanded: r#"[{"http://schema.org/name":[{"@value":"Ada"}]}]"#,
     },
     ContextCase {
         iri: "https://www.w3.org/ns/activitystreams",
@@ -28,7 +28,7 @@ const CONTEXT_CASES: &[ContextCase] = &[
     ContextCase {
         iri: "https://www.w3.org/ns/did/v1",
         compact: r#"{"@context":"https://www.w3.org/ns/did/v1","controller":"did:example:123"}"#,
-        expanded: r#"[{"https://www.w3.org/ns/did#controller":[{"@id":"did:example:123"}]}]"#,
+        expanded: r#"[{"https://w3id.org/security#controller":[{"@id":"did:example:123"}]}]"#,
     },
 ];
 

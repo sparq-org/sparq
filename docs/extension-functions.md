@@ -14,7 +14,7 @@ use oxrdf::{Literal, Term};
 use sparq_core::Graph;
 use sparq_engine::{query_with_functions, FunctionRegistry};
 
-// ex:double(?n) — parse the argument as an integer, return its double.
+// fn:double(?n) — parse the argument as an integer, return its double.
 let mut reg = FunctionRegistry::new();
 reg.register("http://ex/fn#double", |args: &[Term]| {
     let [Term::Literal(l)] = args else {
@@ -39,7 +39,7 @@ assert_eq!(r.rows[0][0].as_ref().unwrap().to_string(),
 | --- | --- |
 | `ExtFn` | `Arc<dyn Fn(&[Term]) -> Result<Term, String> + Send + Sync>` — concrete RDF terms in, one concrete RDF term out |
 | `FunctionRegistry` | `register(iri, f)` / `get(iri)`; cheaply cloneable (`Arc`-shared functions), `Send + Sync` — build once, reuse across queries and threads |
-| `query_with_functions(graph, sparql, &reg)` | [`query`] with the registry installed |
+| `query_with_functions(graph, sparql, &reg)` | `query` with the registry installed |
 | `query_with_functions_and_budget(graph, sparql, &reg, &budget)` | the same under a cooperative `QueryBudget` |
 | `with_functions(&reg, closure)` | scopes the registry over **any** other entry point — `ask`, `construct`, `describe`, `update`, `query_json_chunks_with_budget`, `explain_analyze`, … |
 
@@ -69,8 +69,8 @@ BIND / aggregate evaluation sees it too.
   hard `unsupported SPARQL function` query error — same as without a registry.
 - **Precedence**: builtins and XSD constructor casts win; a registration under
   `http://www.w3.org/2001/XMLSchema#integer` cannot shadow `xsd:integer(?x)`.
-- **No-registry cost**: the registry-free entry points (`query`, `ask`, …)
-  never consult a registry — their behaviour and hot-path cost are unchanged.
+- `query`, `ask` and the other entry points use the active registry
+  inside `with_functions`. On return the previous registry is restored.
 
 ## Ready-made registries
 

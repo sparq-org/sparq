@@ -33,6 +33,7 @@ on:
       - gui
       - js
       - kani
+      - LWS container release
       - lws-conformance
       - lws-flip-drill
       - metamorph
