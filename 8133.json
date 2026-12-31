@@ -1,0 +1,14 @@
+{
+ "pr": 8133,
+ "sha": "4fb08feaa53e09862b989e065995c3ff1681a3da",
+ "title": "test(site): refresh the pictures of the command palette",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGX6rERL2sndo3byws5Axapj",
+ "joined": "2026-12-31T00:09:33.114355+00:00",
+ "hold_from": "2026-12-31T00:09:33.114355+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
