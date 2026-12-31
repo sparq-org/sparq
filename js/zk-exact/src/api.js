@@ -99,8 +99,8 @@ const holder = (engine, { record } = {}) => ({
 });
 
 export function parties(spawn) {
-  const open = async (role, options) => {
-    const engine = new Engine(spawn);
+  const open = async (role, options, maxPending) => {
+    const engine = new Engine(spawn, maxPending);
     const party = role(engine, options);
     try {
       await engine.call('ready');
@@ -119,7 +119,7 @@ export function parties(spawn) {
     }
   };
   return {
-    openVerifier: (options) => open(verifier, options),
+    openVerifier: (options) => open(verifier, options, options?.maxPending),
     openHolder: (options) => open(holder, options),
     issue: once('issue'),
     signStatusList: once('signStatusList'),

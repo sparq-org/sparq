@@ -70,6 +70,12 @@ lists, data conditions and pseudonyms.
 - **One worker per party.** Proving does not block the page or the server. `close()` ends the
   worker. If the engine stops, for example without memory, open calls fail with the code `Engine`
   and the next call starts a new worker.
+- **Limit concurrent calls on mobile.** Use `await openVerifier({ store, maxPending: 2 })`
+  to bound how many calls this verifier sends to its worker at once. A positive safe integer
+  sets the limit. Omit it for the original unlimited behavior. Excess calls reject with
+  `Busy` before the worker copies their inputs. Wait for an outstanding call to finish before
+  retrying. A replay decision still occupies a slot until the final worker reply.
+  This limits queued copies per verifier, not input bytes, WebAssembly memory or other workers.
 - **One second for every outcome.** `present` settles in the second `releaseAt`, whether the person
   agrees, refuses or does not decide, and whether the credentials fit or not. The verifier then
   learns nothing from the time. Choose the second before you look at the wallet and leave time to

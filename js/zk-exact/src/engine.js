@@ -20,7 +20,13 @@ export class Engine {
   #calls = new Map();
   #next = 0;
 
-  constructor(spawn) {
+  #maxPending;
+
+  constructor(spawn, maxPending) {
+    if (maxPending !== undefined && !(Number.isSafeInteger(maxPending) && maxPending > 0)) {
+      throw new TypeError('maxPending must be a positive safe integer');
+    }
+    this.#maxPending = maxPending ?? Infinity;
     this.#spawn = spawn;
   }
 
@@ -30,11 +36,18 @@ export class Engine {
    */
   call(op, input, reply) {
     if (this.#closed) return Promise.reject(new ZkExactError('Closed'));
+    if (this.#calls.size >= this.#maxPending) return Promise.reject(new ZkExactError('Busy'));
     return new Promise((resolve, reject) => {
       const id = this.#next++;
       const worker = (this.#worker ??= this.#start());
-      worker.post({ id, op, input }); // throws for a value that cannot be sent
       this.#calls.set(id, { resolve, reject, reply });
+      // Reserve before structured cloning, which may itself run application getters.
+      try {
+        worker.post({ id, op, input });
+      } catch (error) {
+        this.#calls.delete(id);
+        throw error;
+      }
       worker.idle(false);
     });
   }
