@@ -1,15 +1,14 @@
 {
  "pr": 7977,
- "sha": "236daf7a3f6caabcf3e4b2456053f8ddcf7551a9",
+ "sha": "cf6f5b72d7ee897928430b94ce062b693411e680",
  "title": "feat(server,cli): resolve V(\"phrase\") in terse queries",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
  "joined": "2026-12-30T00:11:20.934442+00:00",
- "hold_from": "2026-12-31T16:32:08.029445+00:00",
+ "hold_from": "2026-12-31T16:44:44.029918+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
