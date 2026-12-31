@@ -9,7 +9,7 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7981, which is before it: both change crates/sparq-cli/",
+ "note": "waits for #7973, which is before it: both change crates/sparq-nlq/",
  "side_check_ok": "",
  "state": "waiting",
  "requested": [
