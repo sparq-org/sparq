@@ -116,3 +116,20 @@ modeled or assumed. Slot flags stand for length tests. The right input must
 already be complete. These proofs do not establish completeness from the
 dataset, cover correlated evaluation or verify generated constraints.
 All four reported theorems use `propext`, `Classical.choice` and `Quot.sound`.
+
+#### Generated date fixture
+
+After the build, run `python3 -B date_fixture.py` here with Python 3.11+
+and the repository Rust toolchain. This uses the existing `assure_generated`
+example to lower ten supplied-cell queries and generate Noir and witness TOML.
+All five comparisons use both the Unix epoch and 2024 leap day as pivots.
+Lean checks the complete packed keys against Python Gregorian day offsets
+and the prefix and scale from `temporal_payload_for_class`. It applies
+the extracted comparison with the generated parameter and opcode to the
+scan rows and checks the filtered list in order. The adapter also checks
+the public projection by term identity, since it omits comparison keys.
+
+These are finite positive checks for timezone-free `xsd:date`. They rely on
+the adapter's term dictionary and current generated syntax. They do not
+execute Noir, authenticate credentials or prove the calendar conversion
+for other dates. Generated data stays local and outside the source tree.
