@@ -98,7 +98,7 @@ export function tokenizeSparql(input: string): SparqlToken[] {
     // Comment: `#` to end of line.
     if (c === "#") {
       let j = i + 1;
-      while (j < n && input[j] !== "\n") j++;
+      while (j < n && input[j] !== "\n" && input[j] !== "\r") j++;
       push(input.slice(i, j), "comment");
       i = j;
       continue;

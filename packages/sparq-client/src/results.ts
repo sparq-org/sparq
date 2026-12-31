@@ -146,7 +146,7 @@ const XSD = "http://www.w3.org/2001/XMLSchema#";
 const BARE_LITERALS: ReadonlyMap<string | undefined, RegExp> = new Map([
   [`${XSD}integer`, /^[+-]?\d+$/],
   [`${XSD}decimal`, /^[+-]?\d*\.\d+$/],
-  [`${XSD}double`, /^[+-]?(?:\d+\.?\d*|\.\d+)[eE][+-]?\d+$/],
+  [`${XSD}double`, /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+$/],
   [`${XSD}boolean`, /^(?:true|false)$/],
 ]);
 
@@ -170,7 +170,8 @@ function tsvCell(t: SparqlTerm, inTriple = false): string {
     case "uri":
       return iri(t.value);
     case "bnode":
-      return `_:${t.value.replace(/\s/g, "_")}`;
+      // U+1680 is a space, but labels may have it.
+      return `_:${t.value.replace(/(?!\u1680)\s/g, "_")}`;
     case "triple": {
       const { subject, predicate, object } = t.value;
       return `<<( ${[subject, predicate, object].map((part) => tsvCell(part, true)).join(" ")} )>>`;

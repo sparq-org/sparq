@@ -37,12 +37,14 @@ const column = (...terms) => ({
 const TSV_CELLS = [
   [uri("http://example.org/s1"), "<http://example.org/s1>"],
   [{ type: "bnode", value: "b0" }, "_:b0"],
+  [{ type: "bnode", value: "a\u1680b" }, "_:a\u1680b"],
   [literal("1"), '"1"'],
   [typed("1", "string"), '"1"'],
   [typed("2.2", "decimal"), "2.2"],
   [typed(".5", "decimal"), ".5"],
   [typed("+42", "integer"), "+42"],
   [typed("1.0E6", "double"), "1.0E6"],
+  [typed("1.e6", "double"), "1.e6"],
   [typed("true", "boolean"), "true"],
   [typed("1", "double"), `"1"^^<${XSD}double>`],
   [typed("1.", "decimal"), `"1."^^<${XSD}decimal>`],
@@ -69,6 +71,11 @@ test("a term that no grammar accepts does not stop a TSV file or break its lines
   const odd = [uri("http://e/a b\n"), { type: "bnode", value: "node ID\t1" }, literal("\uD800")];
   const lines = resultsToTsv(column(...odd)).split("\n");
   assert.deepEqual(lines, ["?x", "<http://e/a\\u0020b\\u000A>", "_:node_ID_1", '"\uD800"', ""]);
+});
+
+test("a long number without an exponent is written at once", { timeout: 10_000 }, () => {
+  const digits = "1".repeat(200_000);
+  assert.equal(resultsToTsv(column(typed(digits, "double"))), `?x\n"${digits}"^^<${XSD}double>\n`);
 });
 
 test("a CSV file marks blank nodes, and keeps a row without values", () => {
@@ -126,6 +133,14 @@ test("a declaration in a comment does not hide a missing prefix", () => {
   const query = "# PREFIX foaf: <http://xmlns.com/foaf/0.1/>\nSELECT * { ?s foaf:name ?n }";
   assert.deepEqual(missingCommonPrefixes(query).map((b) => b.prefix), ["foaf"]);
   assert.match(withPrefixes(query, missingCommonPrefixes(query)), /^PREFIX foaf: </);
+});
+
+test("a comment ends at a carriage return as well", () => {
+  const query = "# note\rPREFIX foaf: <urn:local:>\nSELECT * { ?s foaf:name ?o }";
+  assert.deepEqual(missingCommonPrefixes(query), []);
+  for (const tokenize of [tokenizeSparql, tokenizeTurtle]) {
+    assert.equal(tokenize("# note\r<urn:a>").at(-1).type, "iri");
+  }
 });
 
 test("declarations are read with any label, and without spaces between them", () => {

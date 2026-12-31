@@ -82,7 +82,7 @@ export function tokenizeTurtle(input: string): TurtleToken[] {
     // already handled because those are consumed whole below.)
     if (c === "#") {
       let j = i + 1;
-      while (j < n && input[j] !== "\n") j++;
+      while (j < n && input[j] !== "\n" && input[j] !== "\r") j++;
       push(input.slice(i, j), "comment");
       i = j;
       continue;
