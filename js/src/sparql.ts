@@ -442,12 +442,15 @@ export function isObject(term: RDF.Term): boolean {
 }
 
 /** Whether `quad` is an RDF 1.2 triple term: no graph name, and in each position a term that RDF allows there. */
-function isTripleTerm(quad: RDF.BaseQuad): boolean {
+const isTripleTerm = (quad: RDF.BaseQuad): boolean => quad.graph.termType === 'DefaultGraph' && isRdfQuad(quad);
+
+/** Whether each position of `quad` has a term that RDF 1.2 allows there. */
+export function isRdfQuad({ subject, predicate, object, graph }: RDF.BaseQuad): boolean {
   return (
-    quad.graph.termType === 'DefaultGraph' &&
-    (quad.subject.termType === 'NamedNode' || quad.subject.termType === 'BlankNode') &&
-    quad.predicate.termType === 'NamedNode' &&
-    isObject(quad.object)
+    (subject.termType === 'NamedNode' || subject.termType === 'BlankNode') &&
+    predicate.termType === 'NamedNode' &&
+    isObject(object) &&
+    (graph.termType === 'DefaultGraph' || graph.termType === 'NamedNode' || graph.termType === 'BlankNode')
   );
 }
 

@@ -295,12 +295,16 @@ a.equals(n3);
 > `toCanonical` returns the **RDFC-1.0** (RDF Dataset Canonicalization) canonical
 > N-Quads — blank nodes relabelled to `_:c14nN`, lines canonically sorted — so two
 > datasets that are RDF-isomorphic (differ only in blank-node labels and/or quad
-> order) canonicalise byte-identically. `equals` is isomorphism-aware (it compares
-> canonical forms) and `contains` recognises a relabelled subgraph (a blank-node
-> homomorphism), so "differences in blank node labels are ignored" per the RDF/JS
-> spec. Backed by the engine's RDFC-1.0 implementation surfaced over wasm. (RDF-1.2
-> triple terms are outside the W3C RDFC-1.0 data model and `toCanonical` throws on
-> them.)
+> order) canonicalise byte-identically. It is
+> the engine's RDFC-1.0 implementation, and it throws on triple terms and on
+> literals with a text direction, which the W3C RDFC-1.0 data model does not have.
+>
+> `equals` and `contains` also ignore the labels of blank nodes, as the RDF/JS spec
+> asks, and they do take the RDF 1.2 terms. `equals` tells whether the blank nodes can
+> be renamed so that both datasets are the same. `contains` looks for a blank node of
+> the dataset for each blank node of the operand, and two of them may stand for the
+> same one. Both throw for artificial data in which so many blank nodes look alike
+> that the search would not end; they never guess.
 
 Because the instance methods are
 synchronous, you obtain an instance through an **async factory** —

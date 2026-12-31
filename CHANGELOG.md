@@ -251,6 +251,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that the store cannot hold, such as a relative address or a literal as the predicate, instead
   of failing with a syntax error. A lookup of one whole quad no longer reads every quad with
   the same predicate and object, and `fromQuads()` loads quads without graph names faster.
+- **@sparq-org/sparq:** `Dataset.contains()` no longer answers `false` for data that is there
+  but has a chain or list of about 20 alike blank nodes, and `Dataset.equals()` no longer fails
+  on longer ones or on RDF 1.2 terms next to blank nodes. If blank nodes are too much alike to
+  decide, both throw. `Dataset.has()` no longer reads a variable as "any term".
 
 - **sparq-geo:** set operations and buffers of polygons whose sides nearly coincide and
   cross each other are an ordinary error instead of running without an end.
