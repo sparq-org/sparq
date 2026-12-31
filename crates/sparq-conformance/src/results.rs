@@ -1,6 +1,7 @@
 //! Expected-result parsing: SPARQL XML results (`.srx`), JSON results (`.srj`),
 //! TSV results (`.tsv`), and DAWG result-set graphs (`.ttl` / `.rdf` using the
-//! `rs:` vocabulary).
+//! `rs:` vocabulary). These readers are kept apart from the one `SERVICE` uses
+//! (`sparq-engine-service`), so that a fault in one of them shows in the federation tests.
 
 use crate::rdf::{as_node, MiniGraph};
 use oxrdf::{Literal, NamedNode, Term};
@@ -11,16 +12,9 @@ use std::path::Path;
 
 const RS: &str = "http://www.w3.org/2001/sw/DataAccess/tests/result-set#";
 
-// quick-xml 0.40 removed `BytesText::unescape()` / deprecated
-// `Attribute::unescape_value()`. Both used to decode + resolve the XML
-// predefined entities (`&amp;`/`&lt;`/`&gt;`/`&apos;`/`&quot;` and numeric
-// char-refs) without applying attribute-value whitespace folding. We replicate
-// that EXACT semantics here — `quick_xml::escape::unescape` is
-// `unescape_with(resolve_predefined_entity)`, the same resolver the old
-// methods called — so the SPARQL-XML-results parse path is byte-for-byte
-// unchanged (CONFORMANCE-CRITICAL: this file feeds the W3C ratchet). We
-// deliberately do NOT switch to 0.40's `normalized_value`/`xml_content`, which
-// would add AVN whitespace folding / EOL normalization the old path never did.
+// Decodes `raw` and replaces its references (predefined entities and numeric character
+// references). quick-xml's `normalized_value` would also fold white space, but an expected
+// value must keep its exact characters: this file feeds the W3C ratchet.
 fn unescape_utf8(raw: &[u8]) -> Result<String, String> {
     let s = std::str::from_utf8(raw).map_err(|e| e.to_string())?;
     quick_xml::escape::unescape(s)
@@ -689,5 +683,46 @@ mod tests {
         for doc in ["?\n\n", "\n1\n", "?x\t?y\n\n"] {
             assert!(parse_expected(&f.write("result.tsv", doc)).is_err());
         }
+    }
+
+    fn srx_rows(name: &str, results: &str) -> Vec<Binding> {
+        let path = std::env::temp_dir().join(format!("sparq-{name}-{}.srx", std::process::id()));
+        let body = format!(
+            "<sparql><head><variable name=\"v\"/></head><results>{results}</results></sparql>"
+        );
+        std::fs::write(&path, body).unwrap();
+        let parsed = parse_expected(&path);
+        std::fs::remove_file(&path).unwrap();
+        match parsed.unwrap() {
+            Expected::Bindings { rows, .. } => rows,
+            Expected::Boolean(_) => panic!("a SELECT result"),
+        }
+    }
+
+    #[test]
+    fn srx_references_are_part_of_the_value() {
+        let rows = srx_rows(
+            "references",
+            "<result><binding name=\"v\"><literal>a &lt; b &amp;&#38; c&#x20;</literal></binding>\
+             </result><result><binding name=\"v\"><uri>http://ex/?a=1&amp;b=2</uri></binding>\
+             </result>",
+        );
+        let literal = Literal::new_simple_literal("a < b && c ");
+        let iri = NamedNode::new_unchecked("http://ex/?a=1&b=2");
+        assert_eq!(
+            rows,
+            [
+                [("v".to_string(), literal.into())],
+                [("v".to_string(), iri.into())]
+            ]
+        );
+    }
+
+    #[test]
+    fn srx_self_closing_result_is_a_row() {
+        assert_eq!(
+            srx_rows("empty-result", "<result/><result></result>").len(),
+            2
+        );
     }
 }
