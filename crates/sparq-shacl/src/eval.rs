@@ -4493,9 +4493,14 @@ mod tests {
                  ex:Item sh:property [ sh:path ex:name ] {extra} ."
             ));
             let model = ShapesModel::parse(&shapes);
-            let before = crate::view::ID_LOOKUPS.with(Cell::get);
+            let count = || crate::view::ID_LOOKUPS.with(Cell::get);
+            let before = count();
+            // Every validation looks up the paths of all shapes once.
+            drop(Validator::new(&data, &model, SeverityPolicy::Shacl12));
+            let paths = count() - before;
+            let before = count();
             let report = crate::validate_with_model(&data, &model);
-            let lookups = crate::view::ID_LOOKUPS.with(Cell::get) - before;
+            let lookups = count() - before - paths;
             assert_eq!(report.results.len(), 1);
             assert_eq!(
                 report.results[0].path,
