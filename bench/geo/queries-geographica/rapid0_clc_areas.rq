@@ -1,0 +1,15 @@
+# Geographica rapid mapping scenario, "QUERY 0 - Get_CLC_areas" (macro_rapidmapping.lst,
+# geographica2.di.uoa.gr).
+# Changed from upstream (bench/geo/README.md): no GRAPH wrapper, a count instead of the rows.
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX clc: <http://geo.linkedopendata.gr/corine/ontology#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+SELECT (COUNT(*) AS ?n) WHERE {
+  ?a rdf:type clc:Area ;
+     clc:hasID ?aID ;
+     clc:hasLandUse ?aLandUse ;
+     clc:hasGeometry ?aGeo .
+  ?aGeo clc:asWKT ?aGeoWKT .
+  FILTER(geof:sfIntersects(?aGeoWKT, "POLYGON((20.7858013633644 36.9947301001973,20.6070018260972 40.8452031365591,26.111857027467 40.875795540161,26.0004221014641 37.02141161985,20.7858013633644 36.9947301001973))"^^geo:wktLiteral))
+}

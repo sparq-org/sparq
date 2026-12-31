@@ -1,0 +1,21 @@
+# Geographica rapid mapping scenario, "QUERY 4 - Get_coniferous_forests_in_fire"
+# (macro_rapidmapping.lst, geographica2.di.uoa.gr).
+# Changed from upstream (bench/geo/README.md): no GRAPH wrapper, a count instead of the rows.
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX clc: <http://geo.linkedopendata.gr/corine/ontology#>
+PREFIX noa: <http://teleios.di.uoa.gr/ontologies/noaOntology.owl#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT (COUNT(*) AS ?n) WHERE {
+  ?h rdf:type noa:Hotspot ;
+     noa:hasGeometry ?hGeo ;
+     noa:hasAcquisitionTime "2007-07-26T00:45:00"^^xsd:dateTime .
+  ?hGeo noa:asWKT ?hWKT .
+  ?a rdf:type clc:Area ;
+     clc:hasGeometry ?aGeo ;
+     clc:hasLandUse clc:coniferousForest .
+  ?aGeo clc:asWKT ?aWKT .
+  FILTER(geof:sfIntersects(?hWKT, ?aWKT))
+  FILTER(geof:sfIntersects(?aWKT, "POLYGON((20.7858013633644 36.9947301001973,20.6070018260972 40.8452031365591,26.111857027467 40.875795540161,26.0004221014641 37.02141161985,20.7858013633644 36.9947301001973))"^^geo:wktLiteral))
+}

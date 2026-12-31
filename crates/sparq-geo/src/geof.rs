@@ -938,7 +938,7 @@ fn dimension(g: &Geometry<f64>) -> Option<u8> {
 
 /// The geometry as a multipolygon, if it is polygonal (POLYGON, MULTIPOLYGON,
 /// or the rect/triangle shorthands). `None` for points, curves, collections.
-fn polygonal(g: &Geometry<f64>) -> Option<MultiPolygon<f64>> {
+pub(crate) fn polygonal(g: &Geometry<f64>) -> Option<MultiPolygon<f64>> {
     match g {
         Geometry::Polygon(p) => Some(MultiPolygon(vec![p.clone()])),
         Geometry::MultiPolygon(mp) => Some(mp.clone()),
@@ -973,7 +973,7 @@ fn empty_of_dimension(dim: u8) -> Geometry<f64> {
 }
 
 /// Every constituent [`Coord`] of a 0-dimensional operand (POINT / MULTIPOINT).
-fn point_coords(g: &Geometry<f64>) -> Vec<Coord<f64>> {
+pub(crate) fn point_coords(g: &Geometry<f64>) -> Vec<Coord<f64>> {
     match g {
         Geometry::Point(p) => vec![p.0],
         Geometry::MultiPoint(mp) => mp.0.iter().map(|p| p.0).collect(),
@@ -983,7 +983,7 @@ fn point_coords(g: &Geometry<f64>) -> Vec<Coord<f64>> {
 
 /// Every constituent [`LineString`] of a 1-dimensional operand. A bare `Line`
 /// is promoted to a two-vertex `LineString`.
-fn line_strings(g: &Geometry<f64>) -> Vec<LineString<f64>> {
+pub(crate) fn line_strings(g: &Geometry<f64>) -> Vec<LineString<f64>> {
     match g {
         Geometry::Line(l) => vec![LineString(vec![l.start, l.end])],
         Geometry::LineString(ls) => vec![ls.clone()],
@@ -1005,7 +1005,7 @@ fn coord_eq(a: Coord<f64>, b: Coord<f64>) -> bool {
 }
 
 /// Collect a MULTIPOINT result, de-duplicating coincident coords.
-fn collect_points(coords: Vec<Coord<f64>>) -> Geometry<f64> {
+pub(crate) fn collect_points(coords: Vec<Coord<f64>>) -> Geometry<f64> {
     // Coords that `coord_eq` accepts fall in the same or in adjacent cells.
     let mut cells: HashMap<[u64; 2], Vec<Coord<f64>>> = HashMap::new();
     let cell = |v: f64, step: f64| (((v / 4e-12).floor() + step) + 0.0).to_bits();
@@ -1029,7 +1029,7 @@ fn collect_points(coords: Vec<Coord<f64>>) -> Geometry<f64> {
 /// Collect line pieces as the narrowest single 1-D geometry: a lone piece as a
 /// LINESTRING, several as a MULTILINESTRING, an empty set as an empty
 /// MULTILINESTRING.
-fn collect_lines(lines: Vec<LineString<f64>>) -> Geometry<f64> {
+pub(crate) fn collect_lines(lines: Vec<LineString<f64>>) -> Geometry<f64> {
     match lines.len() {
         0 => empty_of_dimension(1),
         1 => Geometry::LineString(lines.into_iter().next().unwrap()),
@@ -1037,7 +1037,7 @@ fn collect_lines(lines: Vec<LineString<f64>>) -> Geometry<f64> {
     }
 }
 
-fn collect_polygons(mut polygons: MultiPolygon<f64>) -> Geometry<f64> {
+pub(crate) fn collect_polygons(mut polygons: MultiPolygon<f64>) -> Geometry<f64> {
     if polygons.0.len() == 1 {
         Geometry::Polygon(polygons.0.pop().unwrap())
     } else {
@@ -1050,7 +1050,7 @@ fn collect_polygons(mut polygons: MultiPolygon<f64>) -> Geometry<f64> {
 ///
 /// The result is not validated. It can, rarely, be invalid, such as a hole that touches
 /// itself where many edges almost coincide.
-fn polygon_overlay(
+pub(crate) fn polygon_overlay(
     a: &MultiPolygon<f64>,
     b: &MultiPolygon<f64>,
     rule: OverlayRule,

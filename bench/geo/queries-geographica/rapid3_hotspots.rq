@@ -1,0 +1,25 @@
+# Geographica rapid mapping scenario, "QUERY 3 - Get_hotspots" (macro_rapidmapping.lst,
+# geographica2.di.uoa.gr).
+# Changed from upstream (bench/geo/README.md): no GRAPH wrapper, a count instead of the rows.
+# Upstream misspells the object of hasGeometry, which pairs each hotspot with the shapes of all
+# others; here it is the hotspot's own.
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX noa: <http://teleios.di.uoa.gr/ontologies/noaOntology.owl#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT (COUNT(*) AS ?n) WHERE {
+  ?h rdf:type noa:Hotspot ;
+     noa:isDerivedFromSensor ?sensor ;
+     noa:hasConfidence ?confidence ;
+     noa:isProducedBy ?producer ;
+     noa:isDerivedFromSatellite ?satellite ;
+     noa:producedFromProcessingChain ?chain ;
+     noa:hasConfirmation ?confirmation ;
+     noa:hasAcquisitionTime "2007-07-26T00:45:00"^^xsd:dateTime ;
+     noa:hasGeometry ?geometry .
+  OPTIONAL { ?h noa:refinedBy ?r }
+  FILTER(!BOUND(?r))
+  ?geometry noa:asWKT ?wkt .
+  FILTER(geof:sfIntersects(?wkt, "POLYGON((20.7858013633644 36.9947301001973,20.6070018260972 40.8452031365591,26.111857027467 40.875795540161,26.0004221014641 37.02141161985,20.7858013633644 36.9947301001973))"^^geo:wktLiteral))
+}
