@@ -167,6 +167,15 @@ impl<S: Store> Store for CountingStore<S> {
     async fn delete(&self, iri: &str, parent: Option<&str>) -> ServerResult<()> {
         self.inner.delete(iri, parent).await
     }
+    async fn delete_with_rules(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        rules: &str,
+    ) -> ServerResult<DeleteOutcome> {
+        self.inner.delete_with_rules(iri, parent, rules).await
+    }
+
     async fn delete_container_if_empty(
         &self,
         iri: &str,

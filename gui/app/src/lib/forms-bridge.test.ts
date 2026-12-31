@@ -264,6 +264,32 @@ test("replacing a snapshot frees the previous workspace and closing frees the la
   assert.deepEqual(freed, ["first", "second"]);
 });
 
+test("a review that arrives after closing leaves no workspace open", async () => {
+  const { parsed, freed, Workspace } = fixture();
+  let finish!: () => void;
+  const loading = new Promise<void>((resolve) => { finish = resolve; });
+  const cache = createFormCache(async () => {
+    await loading;
+    return Workspace;
+  });
+  // Closed before the bundle has loaded, and again after that.
+  const early = derive(cache, "first");
+  cache.free();
+  finish();
+  await assert.rejects(early, /superseded/);
+  await assert.rejects(async () => cache.review("late", "first"), /closed/);
+  await derive(cache, "first");
+  cache.free();
+  await assert.rejects(async () => cache.review("late", "first"), /closed/);
+  assert.deepEqual(parsed, ["first"]);
+  assert.deepEqual(freed, parsed);
+  // Another selection opens it again.
+  await derive(cache, "second");
+  assert.equal(cache.review("edit", "second"), "secondedit");
+  cache.free();
+  assert.deepEqual(freed, parsed);
+});
+
 test("loading is lazy and a failed load can be retried", async () => {
   const { Workspace } = fixture();
   let attempts = 0;

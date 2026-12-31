@@ -1127,8 +1127,49 @@ pub fn update_delete_resource_with_parent_fenced(
     ))
 }
 
-/// Read the blob key captured atomically by a fenced resource delete.
-/// No row means the resource had no metadata pointer when the delete committed.
+/// Delete a resource and the record stored at `rules`, with their edges in `parent`, in one
+/// fenced modify, if the resource is indexed and has no members. As in
+/// [`update_delete_container_if_empty`], the WHERE is evaluated once, before any change: the
+/// completion marker is written iff everything named was deleted. The receipt holds the blob key
+/// of each record deleted ([`select_deleted_blob_key`]).
+pub fn update_delete_with_rules_fenced(
+    resource: &str,
+    parent: Option<&str>,
+    rules: &str,
+    nonce: &str,
+    epoch: u64,
+) -> Result<String, BuildError> {
+    let (g, rg) = (iri(resource)?, iri(rules)?);
+    let rec = iri_const(&s_record());
+    let contains = iri_const(LDP_CONTAINS);
+    let edges = parent
+        .map(|p| -> Result<String, BuildError> {
+            Ok(format!(
+                "GRAPH {} {{ {rec} {contains} {g}, {rg} }}",
+                iri(p)?
+            ))
+        })
+        .transpose()?
+        .unwrap_or_default();
+    Ok(format!(
+        "DELETE {{ GRAPH {g} {{ ?s ?p ?o }} GRAPH {rg} {{ ?rs ?rp ?ro }} {edges} }} \
+         INSERT {{ {marker} GRAPH {mg} {{ {receipt} <{PSS_NS}deletedBlobKey> ?key }} }} \
+         WHERE {{ GRAPH {g} {{ {rec} {pct} ?ct }} \
+         FILTER NOT EXISTS {{ GRAPH {g} {{ {rec} {contains} ?child }} }} \
+         {{ GRAPH {g} {{ ?s ?p ?o }} }} UNION {{ GRAPH {rg} {{ ?rs ?rp ?ro }} }} \
+         UNION {{ GRAPH {g} {{ {rec} {pbk} ?key }} }} UNION {{ GRAPH {rg} {{ {rec} {pbk} ?key }} }} \
+         {guard} }}",
+        marker = completion_marker(resource, nonce)?,
+        mg = iri_const(&g_delete_markers()),
+        receipt = delete_receipt(nonce)?,
+        pct = iri_const(&p_content_type()),
+        pbk = iri_const(&p_blob_key()),
+        guard = fence_guard(Some(epoch), nonce),
+    ))
+}
+
+/// Read the blob key captured atomically by a fenced resource delete (or the keys, when it
+/// deleted more than one record). No row means that nothing deleted had a metadata pointer.
 pub fn select_deleted_blob_key(nonce: &str) -> Result<String, BuildError> {
     Ok(format!(
         "SELECT ?bk WHERE {{ GRAPH {} {{ {} {} ?bk }} }}",

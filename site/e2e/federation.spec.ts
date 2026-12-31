@@ -125,10 +125,8 @@ test.describe("live planner", () => {
   });
 });
 
-// The failed download intentionally logs a network error. Block the service
-// worker so it cannot fetch the bundle past the route.
+// The failed download intentionally logs a network error.
 retryTest.describe("retry", () => {
-  retryTest.use({ serviceWorkers: "block" });
   retryTest("trying again loads the planner once it can be fetched", async ({ page }) => {
     await openFederation(page, "captured");
     await page.unroute(bundleRoute);

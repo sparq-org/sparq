@@ -62,9 +62,11 @@ use crate::exec::{
 #[cfg(feature = "http2")]
 use crate::client_progress::SocketProgress;
 use crate::client_progress::{ClientProgress, ObservedStream};
+use crate::graph_reads::{audited, ReadAudit};
 use crate::negotiate::{
     negotiate_graph, negotiate_graph_or_406, negotiate_or_406, Format, GraphFormat,
 };
+use crate::partial::{Part, Partial};
 use crate::results;
 use crate::slow_query::{Held, Queued, SlowQueries, Timer};
 use crate::stream_pin::{PinnedSender, StalePins, StreamPin};
@@ -350,8 +352,8 @@ pub struct ServerConfig {
     /// Peak heap is roughly `max_query_rows × (per-row term cost)`, so it is a *cardinality*
     /// ceiling, not a hard byte guarantee: a query that materialises few but very wide rows
     /// (many projected vars, or huge string literals) can still use more memory than the row
-    /// count suggests, and the engine's non-row allocations (dictionary growth on UPDATE, a
-    /// CONSTRUCT template, sort/group scratch) are outside this bound. It is also approximate
+    /// count suggests, and the engine's non-row allocations (dictionary growth on UPDATE,
+    /// sort/group scratch) are outside this bound. It is also approximate
     /// in *time*: the budget is checked at coarse sites (operator entry / per outer loop
     /// iteration), so a single uninstrumented stretch can transiently exceed it before the
     /// next check. Treat it as a blunt anti-OOM circuit-breaker, NOT an RSS quota. `None`
@@ -361,8 +363,8 @@ pub struct ServerConfig {
     /// Distinct from `max_results`: this caps the working set on *all* forms, whereas
     /// `max_results` is folded into the budget only on the paths that pass
     /// `make_budget(_, true)` — SELECT (the final projection) AND CONSTRUCT/DESCRIBE (their
-    /// WHERE-pattern solution count) AND EXPLAIN ANALYZE. It is NOT applied on the
-    /// `make_budget(_, false)` paths — ASK and GSP-read — nor to UPDATE (`update_budget`,
+    /// WHERE-pattern solutions and their triples, each on its own) AND EXPLAIN ANALYZE. It is
+    /// NOT applied on the `make_budget(_, false)` paths — ASK and GSP-read — nor to UPDATE (`update_budget`,
     /// which has no projection). When both apply, the effective cap is the tighter of the two.
     pub max_query_rows: Option<usize>,
     /// (sq-s5is) **Byte-accounted memory cap.** The byte-accounted companion to
@@ -389,6 +391,9 @@ pub struct ServerConfig {
     /// width/literal-aware than the row cap, not a hardware-enforced quota. `None` (the
     /// default) disables it; it composes with `--max-query-rows` and `--max-results`
     /// (whichever ceiling trips first aborts).
+    ///
+    /// Without this cap the engine still bounds the strings a query COMPUTES
+    /// ([`QueryBudget::max_bytes`]), with the same 413. Setting it replaces those defaults.
     pub max_query_bytes: Option<usize>,
     /// (sq-ebii) **Decompression-ratio cap (zip-bomb guard).** When a request
     /// body arrives `Content-Encoding: gzip` (the GSP write / RDF-load path), the server
@@ -661,9 +666,9 @@ pub struct ServerConfig {
     #[cfg(feature = "facets")]
     pub facets: bool,
     /// (sq-lsp7k.9.3) OPT-IN completion endpoint. When `true`, the server serves
-    /// `GET /complete?q=<text>` from a `sparq_text::CompletionIndex` of the default graph in one
-    /// pinned generation. The index is cached in [`AppState`] and rebuilt on the blocking pool
-    /// by the first request after a write. Results are capped at 100 candidates. It cannot apply
+    /// `GET /complete?q=<text>` from a `sparq_text::CompletionIndex` of the default graph, or of the
+    /// named graph `graph=<iri>`, in one pinned generation. The index is cached in [`AppState`] and
+    /// rebuilt on the blocking pool by the first request after a write. Results are capped at 100 candidates. It cannot apply
     /// per-user graph permissions, so it answers `403` when `solid_authz` is also set. `false`
     /// (the default) leaves the endpoint off: `/complete` is `404`.
     ///
@@ -2793,13 +2798,16 @@ pub struct AppState {
     metrics: Arc<crate::metrics::Metrics>,
     /// Set by `with_slow_query_log`.
     slow_queries: SlowQueries,
-    /// The completion index of the generation it was last asked for (see [`crate::complete`]).
+    /// The completion indexes of the generation it was last asked for (see [`crate::complete`]).
     #[cfg(feature = "complete")]
     completions: Arc<crate::complete::CompletionCache>,
     /// (sq-gos8) The opt-in structured access-audit sink. `None` unless the operator
     /// configured one (`--access-audit` / `SPARQ_ACCESS_AUDIT`); shared across handlers.
     #[cfg(feature = "access-audit")]
     access_audit_sink: Option<Arc<dyn crate::access_audit::AuditSink>>,
+    /// Also record which graphs each query reads ([`AppState::with_graph_read_audit`]).
+    #[cfg(feature = "access-audit")]
+    audit_graph_reads: bool,
     /// (sq-kqofk) The opt-in durable CDC adapter. The append handle lives inside the
     /// writer-thread commit hook, while handlers poll through a separate read handle. Recording
     /// therefore rides group commit and never holds a caller-side lock across `submit`.
@@ -3290,6 +3298,8 @@ impl AppState {
             completions: Arc::default(),
             #[cfg(feature = "access-audit")]
             access_audit_sink,
+            #[cfg(feature = "access-audit")]
+            audit_graph_reads: false,
             #[cfg(feature = "change-stream")]
             change_stream,
             // sq-fy8ci: no restore in flight at boot (restore-on-start runs on the
@@ -3350,6 +3360,38 @@ impl AppState {
             crate::slow_query::SlowQueryLog::new(threshold, capacity, self.config.redact_logs)
         });
         self
+    }
+
+    /// Also writes a [`GraphReadEvent`](crate::access_audit::GraphReadEvent) to the access-audit
+    /// sink for every query that `/sparql` evaluates: which graphs of the store the engine read for
+    /// it. Without a sink ([`ServerConfig::access_audit`]) this does nothing.
+    #[cfg(feature = "access-audit")]
+    pub fn with_graph_read_audit(mut self) -> Self {
+        self.audit_graph_reads = true;
+        self
+    }
+
+    /// The audit of what this query reads, if the operator asked for one.
+    #[cfg(feature = "access-audit")]
+    fn read_audit(&self, headers: &HeaderMap, sparql: &str) -> Option<ReadAudit> {
+        let sink = self
+            .access_audit_sink
+            .as_ref()
+            .filter(|_| self.audit_graph_reads)?;
+        Some(ReadAudit {
+            sink: Arc::clone(sink),
+            actor: crate::access_audit::Actor::from_session(
+                forwarded_webid(&self.config, headers),
+                bearer_token(headers),
+            ),
+            fingerprint: crate::access_audit::fingerprint(sparql),
+        })
+    }
+
+    #[cfg(not(feature = "access-audit"))]
+    #[inline(always)]
+    fn read_audit(&self, _: &HeaderMap, _: &str) -> Option<ReadAudit> {
+        None
     }
 
     /// (sq-t1isr) Test-only: returns the current count of registered queries.
@@ -4713,7 +4755,7 @@ async fn tpf_endpoint(
     let fmt = negotiate_tpf(headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()));
     // sq-oy1f.1: route through the shared graph serialiser so the JSON-LD arm is
     // covered uniformly (and the match stays exhaustive when the `jsonld` feature is on).
-    match serialise_graph_triples(&triples, fmt) {
+    match serialise_graph_within(&triples, fmt, &QueryBudget::unlimited()) {
         Ok(body) => text_response(StatusCode::OK, fmt.content_type(), body, head_only),
         Err(e) => execution_error(&e, state.config().redact_logs),
     }
@@ -4773,9 +4815,25 @@ async fn shacl_validate_endpoint(
         negotiate_shacl_report_turtle(headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()));
     let gen = state.current();
     // Validation is CPU-bound (index scans over the whole store + any `sh:sparql`), so run it
-    // on the blocking pool under the same wall-clock cap the query paths use.
+    // on the blocking pool under the same wall-clock cap the query paths use. The budget makes
+    // the worker itself stop there, and applies the row and byte caps of a query.
+    let config = state.config().clone();
+    let budget = make_budget(&config, false);
     let task = tokio::task::spawn_blocking(move || {
-        let report = sparq_shacl::validate(gen.snapshot(), &shapes);
+        let report = match sparq_shacl::with_query_budget(budget, |_| {
+            let model = sparq_shacl::ShapesModel::parse(&shapes);
+            (!model.is_incomplete())
+                .then(|| sparq_shacl::validate_with_model(gen.snapshot(), &model))
+        }) {
+            Ok(Some(report)) => report,
+            Ok(None) => {
+                return json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "the shapes use the same lists, texts, paths or queries too often to validate with all of them",
+                )
+            }
+            Err(e) => return engine_error_response(&e, &config, false),
+        };
         if turtle {
             text_response(
                 StatusCode::OK,
@@ -5956,19 +6014,36 @@ fn explain_mode(
 /// published but no longer retained → **410 Gone** (it aged out of the retention window —
 /// gone permanently, retrying that pin cannot help; re-read the current generation and
 /// restart pagination).
+///
+/// A `partial` token pins the generation that it was given out for, see [`Partial`].
 #[allow(clippy::result_large_err)] // Err is axum's Response; boxing would desync the call-site match
 fn resolve_pin(
     state: &AppState,
     url_params: &HashMap<String, String>,
     body_params: Option<&HashMap<String, String>>,
-) -> Result<PinnedGen, Response> {
-    let raw = match body_params
+) -> Result<Read, Response> {
+    let raw = body_params
         .and_then(|m| m.get("generation"))
-        .or_else(|| url_params.get("generation"))
-    {
-        Some(raw) => raw,
-        None => return Ok(state.current()),
+        .or_else(|| url_params.get("generation"));
+    let partial = Partial::requested(url_params, body_params)?;
+    if let Some(partial) = partial {
+        if let Some(number) = partial.generation(raw)? {
+            let gen = state.ring().at(number).filter(|gen| partial.fits(gen));
+            return Ok(Read {
+                gen: gen.ok_or_else(crate::partial::gone)?,
+                partial: Some(partial),
+            });
+        }
+    }
+    let gen = match raw {
+        Some(raw) => pinned_generation(state, raw)?,
+        None => state.current(),
     };
+    Ok(Read { gen, partial })
+}
+
+#[allow(clippy::result_large_err)]
+fn pinned_generation(state: &AppState, raw: &str) -> Result<PinnedGen, Response> {
     // (sq-ci2d6) Positional format args throughout (CodeQL `rust/unused-variable`
     // false-positive on inline captures — this path is now compiled into the DEFAULT build).
     let number: u64 = raw.parse().map_err(|_| {
@@ -6015,6 +6090,18 @@ fn resolve_pin(
             ),
         )
     })
+}
+
+/// The generation a query reads, and the part of the answer it asks for.
+struct Read {
+    gen: PinnedGen,
+    partial: Option<Partial>,
+}
+
+impl From<PinnedGen> for Read {
+    fn from(gen: PinnedGen) -> Self {
+        Self { gen, partial: None }
+    }
 }
 
 /// Stamps the `Sparq-Generation` response header: the generation number the response was
@@ -6873,11 +6960,11 @@ async fn run_query(
     headers: &HeaderMap,
     head_only: bool,
     explain: ExplainMode,
-    gen: PinnedGen,
+    read: Read,
     dataset: &DatasetOverride,
 ) -> Response {
-    let number = gen.number();
-    let resp = run_query_pinned(state, query, headers, head_only, explain, gen, dataset).await;
+    let number = read.gen.number();
+    let resp = run_query_pinned(state, query, headers, head_only, explain, read, dataset).await;
     with_generation_header(resp, number)
 }
 
@@ -6930,7 +7017,7 @@ async fn run_query_pinned(
     headers: &HeaderMap,
     head_only: bool,
     explain: ExplainMode,
-    gen: PinnedGen,
+    Read { gen, partial }: Read,
     // sq-z33x: the SPARQL 1.1 Protocol §2.1.4 dataset override
     // (`default-graph-uri` / `named-graph-uri`); empty for the common in-query / no-dataset case.
     dataset: &DatasetOverride,
@@ -6953,6 +7040,23 @@ async fn run_query_pinned(
         // sq-z33x: a `default-graph-uri` / `named-graph-uri` value that is not a valid
         // absolute IRI is a client error (the protocol parameter is caller input).
         Err(PrepareError::BadGraphUri(msg)) => return bad_request(&msg),
+    };
+    let reads = state.read_audit(headers, sparql);
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let part = match partial {
+        None => None,
+        Some(partial) => {
+            if explain != ExplainMode::Off
+                || prepared.form != QueryForm::Select
+                || !matches!(negotiate_or_406(accept), Ok(Format::Json))
+            {
+                return bad_request("'partial' works only for SELECT with JSON results");
+            }
+            match partial.part(sparql, dataset, &gen) {
+                Ok(part) => Some(part),
+                Err(resp) => return resp,
+            }
+        }
     };
     // The generation was pinned ONCE per request (the caller's `resolve_pin`: the
     // current generation, or — under the `time-travel` feature — the requested
@@ -7017,7 +7121,9 @@ async fn run_query_pinned(
             if wants_json {
                 let r = with_engine_scope_allow(&allow, || {
                     if analyze {
-                        sparq_engine::explain_plan_analyze_with_budget(graph, &q, &budget)
+                        audited(reads, || {
+                            sparq_engine::explain_plan_analyze_with_budget(graph, &q, &budget)
+                        })
                     } else {
                         sparq_engine::explain_plan(graph, &q)
                     }
@@ -7042,7 +7148,9 @@ async fn run_query_pinned(
             // per-request override hook is installed).
             let r = with_engine_scope_allow(&allow, || {
                 if analyze {
-                    sparq_engine::explain_analyze_with_budget(graph, &q, &budget)
+                    audited(reads, || {
+                        sparq_engine::explain_analyze_with_budget(graph, &q, &budget)
+                    })
                 } else {
                     sparq_engine::explain(graph, &q)
                 }
@@ -7059,7 +7167,6 @@ async fn run_query_pinned(
         });
         return await_worker(task, &config).await;
     }
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let config = state.config.clone();
     // sq-9xoh: the per-request SERVICE egress allowlist for this read (the static
     // `service_allow` unless a per-request override hook is installed). Resolved here while the
@@ -7104,20 +7211,31 @@ async fn run_query_pinned(
                 let Some(slot) = state.try_stream_worker() else {
                     return stream_workers_exhausted();
                 };
-                let mut held = StreamHeld { qr_guard, slot, slow: None };
+                let inline = reads.is_none();
+                let mut held = StreamHeld {
+                    qr_guard,
+                    slot,
+                    slow: None,
+                    reads,
+                };
                 if let Some(select) = select {
                     held.slow = slow.map(Timer::hand_off);
                     return stream_select_rendered(gen, select, fmt, budget, allow, held, &config)
                         .await;
                 }
-                if let Some(body) =
-                    crate::small_query::select_json(gen.snapshot(), &prepared.query, &budget)
-                {
+                // Only the engine knows what a query reads, so an audited one goes there.
+                let small = (inline && part.is_none())
+                    .then(|| {
+                        crate::small_query::select_json(gen.snapshot(), &prepared.query, &budget)
+                    })
+                    .flatten();
+                if let Some(body) = small {
                     return text_response(StatusCode::OK, fmt.select_content_type(), body, head_only);
                 }
                 let shape = StreamShape {
                     head_only,
                     trailers_ok: client_accepts_trailers(headers),
+                    part,
                 };
                 let query = prepared.query;
                 held.slow = slow.map(Timer::hand_off);
@@ -7126,7 +7244,7 @@ async fn run_query_pinned(
             }
             let cfg = config.clone();
             let pquery = prepared.query;
-            let small = if is_ask {
+            let small = if is_ask && reads.is_none() {
                 crate::small_query::ask(gen.snapshot(), &pquery, &budget)
             } else {
                 None
@@ -7138,7 +7256,7 @@ async fn run_query_pinned(
                 // Hold qr_guard alive for the duration of the engine call.
                 let _guard = qr_guard;
                 let _slow = queued.map(Queued::start);
-                with_engine_scope_allow(&allow, || {
+                let evaluate = || {
                     if let Some(select) = select {
                         render_select(gen.snapshot(), &select, fmt, head_only, &budget, &cfg)
                     } else {
@@ -7164,7 +7282,8 @@ async fn run_query_pinned(
                             Err(e) => engine_error_response(&e, &cfg, false),
                         }
                     }
-                })
+                };
+                with_engine_scope_allow(&allow, || audited(reads, evaluate))
             };
             if inline {
                 return run_inline_ask(execute);
@@ -7174,8 +7293,8 @@ async fn run_query_pinned(
         // CONSTRUCT / DESCRIBE (T16): an RDF graph result, negotiated between
         // `application/n-triples` (default) and `text/turtle` (the N-Triples body is a
         // syntactic subset of Turtle). DESCRIBE returns concise bounded descriptions.
-        // The engine's row budget applies to the WHERE-pattern solutions, the deadline
-        // to the whole evaluation — same guard semantics as SELECT.
+        // The engine's row budget applies to the WHERE-pattern solutions and to the triples, the
+        // deadline to the whole evaluation — same guard semantics as SELECT.
         QueryForm::Construct | QueryForm::Describe => {
             // sq-406acc: same Oxigraph-parity strictness for the RDF-graph result — a
             // PRESENT-but-unsatisfiable `Accept` (no supported RDF media type and no wildcard) is
@@ -7212,9 +7331,13 @@ async fn run_query_pinned(
                 let Some(slot) = state.try_stream_worker() else {
                     return stream_workers_exhausted();
                 };
-                let held = StreamHeld { qr_guard, slot, slow: slow.map(Timer::hand_off) };
-                return stream_graph_result(gen, query, output, budget, allow, held, &config)
-                    .await;
+                let held = StreamHeld {
+                    qr_guard,
+                    slot,
+                    slow: slow.map(Timer::hand_off),
+                    reads,
+                };
+                return stream_graph_result(gen, query, output, budget, allow, held, &config).await;
             }
             let cfg = config.clone();
             let queued = slow.map(Timer::hand_off);
@@ -7226,10 +7349,16 @@ async fn run_query_pinned(
                 // RDF/XML — rather than always emitting N-Triples.
                 // sq-9xoh: under the request-resolved SERVICE egress allowlist.
                 match with_engine_scope_allow(&allow, || {
-                    sparq_engine::construct_or_describe_with_budget(gen.snapshot(), &query, &budget)
+                    audited(reads, || {
+                        sparq_engine::construct_or_describe_with_budget(
+                            gen.snapshot(),
+                            &query,
+                            &budget,
+                        )
+                    })
                 }) {
                     Ok(triples) => {
-                        match output.render(&triples) {
+                        match output.render(&triples, &budget) {
                             Ok(body) => vary_by_negotiation(text_response(
                                 StatusCode::OK,
                                 output.content_type(),
@@ -7257,8 +7386,8 @@ async fn run_query_pinned(
 /// (SELECT/ASK/CONSTRUCT/DESCRIBE/GSP-read), so a join blow-up aborts (413) instead of
 /// OOMing. `--max-results` is the narrower result/solution cap: callers pass
 /// `apply_max_results = true` on SELECT (the final projection), CONSTRUCT/DESCRIBE (their
-/// WHERE-pattern solution count) and EXPLAIN ANALYZE; `false` on ASK and GSP-read (which
-/// have no projection to cap). Both map onto the single engine `max_rows` budget, so the
+/// WHERE-pattern solutions and their triples, each on its own) and EXPLAIN ANALYZE; `false` on
+/// ASK and GSP-read (which have no projection to cap). Both map onto the single engine `max_rows` budget, so the
 /// effective ceiling on a path where both apply is their min.
 pub(crate) fn make_budget(config: &ServerConfig, apply_max_results: bool) -> QueryBudget {
     let results_cap = if apply_max_results {
@@ -7689,6 +7818,9 @@ pub(crate) enum StreamItem {
     Chunk(Bytes),
     /// The engine returned `Ok` — every chunk of the complete result has been handed over.
     Done,
+    /// Every chunk of a document that says itself that rows are missing (see
+    /// [`crate::partial`]), and the reason.
+    Partial(&'static str),
     /// The engine returned `Err` (budget row/byte cap, deadline, cancellation) — the chunks
     /// already handed over are a PREFIX of a result that will never be finished.
     Failed(String),
@@ -7842,7 +7974,7 @@ impl StreamingJsonBody {
     /// precede them, because the `]` that closes `results.bindings` is written exactly once,
     /// together with the two closing braces, at the end of the document.
     fn closes_document(chunk: &Bytes) -> bool {
-        chunk.ends_with(b"]}}")
+        chunk.ends_with(b"]}}") || crate::partial::closes(chunk)
     }
 
     /// Records a truncation: DROPS the withheld closing bytes (so the body can never be parsed
@@ -7953,9 +8085,12 @@ impl http_body::Body for StreamingJsonBody {
                             }
                             return Poll::Ready(Some(Ok(http_body::Frame::data(bytes))));
                         }
-                        StreamItem::Done => {
+                        StreamItem::Done | StreamItem::Partial(_) => {
                             this.rx = None;
-                            this.state = BodyState::Trailers(None);
+                            this.state = BodyState::Trailers(match item {
+                                StreamItem::Partial(reason) => Some(reason),
+                                _ => None,
+                            });
                             if let Some(closing) = this.held.take() {
                                 // Complete: the closing bytes are safe to put on the wire.
                                 return Poll::Ready(Some(Ok(http_body::Frame::data(closing))));
@@ -7983,6 +8118,8 @@ struct StreamShape {
     /// The client sent `TE: trailers` (see [`client_accepts_trailers`]), so the completeness
     /// verdict can travel as a trailer instead of an aborted chunked framing.
     trailers_ok: bool,
+    /// The part of the answer to send, if the request allows partial answers.
+    part: Option<Part>,
 }
 
 /// What a streamed-body worker holds until it exits: the running-query registry row (a
@@ -7995,6 +8132,8 @@ struct StreamHeld {
     slot: tokio::sync::OwnedSemaphorePermit,
     /// The slow-query timer, started when the worker runs.
     slow: Option<Queued>,
+    /// Records which graphs the evaluation reads.
+    reads: Option<ReadAudit>,
 }
 
 /// Every query-worker slot is still held: shed the request exactly as the
@@ -8030,7 +8169,7 @@ async fn stream_select_json(
     // (sq-7d3dj.34.1) The query PARSED ONCE in `prepare` — the engine runs it via
     // `query_json_stream_prepared_with_budget` without re-parsing (the HTTP floor win).
     query: sparq_engine::PreparedQuery,
-    budget: QueryBudget,
+    mut budget: QueryBudget,
     // (sq-7d3dj.26) `HEAD`-ness and `TE: trailers` negotiation, both read off the
     // request head by the caller — see [`StreamShape`].
     shape: StreamShape,
@@ -8040,8 +8179,23 @@ async fn stream_select_json(
     held: StreamHeld,
     config: &ServerConfig,
 ) -> Response {
-    let StreamShape { head_only, trailers_ok } = shape;
+    let StreamShape {
+        head_only,
+        trailers_ok,
+        part,
+    } = shape;
     let mut limits = SendLimits::for_budget(&budget);
+    // Whether --max-results limits the evaluation.
+    let mut results_cap = true;
+    if let Some(part) = &part {
+        part.limit(&mut budget, config);
+        results_cap = config.max_query_rows.is_none();
+    }
+    let max_results = config.max_results;
+    let refuse = |e: &str| match e {
+        crate::partial::MOVED => crate::partial::gone(),
+        e => engine_error_response(e, config, results_cap),
+    };
     let read_deadline = limits.deadline;
     let outcome = Arc::new(StreamOutcome::default());
     let worker_outcome = Arc::clone(&outcome);
@@ -8067,7 +8221,14 @@ async fn stream_select_json(
                     std::ops::ControlFlow::Break(())
                 }
             };
-            let result = sparq_engine::query_json_stream_prepared_with_budget(gen.snapshot(), &query, &budget, &mut sink);
+            let graph = gen.snapshot();
+            let result = audited(held.reads.take(), || match &part {
+                None => sparq_engine::query_json_stream_prepared_with_budget(
+                    graph, &query, &budget, &mut sink,
+                )
+                .map(|()| StreamItem::Done),
+                Some(part) => part.run(graph, &query, &budget, max_results, &mut sink),
+            });
             // A stopped stream is missing chunks, so it must never claim completion: post no
             // marker and let the body report the closed channel with the recorded reason.
             if stopped {
@@ -8090,7 +8251,7 @@ async fn stream_select_json(
             // ever come from the engine actually returning `Ok`. If the marker cannot be
             // delivered (cancelled, past the deadline), record the reason instead.
             let (item, failure) = match result {
-                Ok(()) => (StreamItem::Done, None),
+                Ok(end) => (end, None),
                 Err(e) => (StreamItem::Failed(e.clone()), Some(e)),
             };
             if let Err(stop) = limits.send(&tx, item) {
@@ -8106,14 +8267,14 @@ async fn stream_select_json(
     // pre-first-byte failure still maps to the right status.
     let first = match recv_first_chunk(&mut rx, config).await {
         Ok(Some(StreamItem::Chunk(bytes))) => bytes,
-        Ok(Some(StreamItem::Failed(e))) => return engine_error_response(&e, config, true),
+        Ok(Some(StreamItem::Failed(e))) => return refuse(&e),
         // The worker stopped before the first chunk and recorded why (cancel / deadline).
         Ok(None) if outcome.reason().is_some() => {
-            return engine_error_response(outcome.reason().unwrap_or_default(), config, true)
+            return refuse(outcome.reason().unwrap_or_default())
         }
         // The engine reported completion without emitting anything, or the worker died before
         // the first chunk. Nothing is committed, so this is still an honest 500.
-        Ok(Some(StreamItem::Done)) | Ok(None) => {
+        Ok(Some(StreamItem::Done | StreamItem::Partial(_))) | Ok(None) => {
             return stream_ended("query produced no result stream")
         }
         Err(()) => return timeout_response(config),
@@ -8126,19 +8287,22 @@ async fn stream_select_json(
         Err(()) => return timeout_response(config),
     };
     match second {
-        Some(StreamItem::Done) => {
+        Some(end @ (StreamItem::Done | StreamItem::Partial(_))) => {
             let len = first.len();
             let body = if head_only {
                 axum::body::Body::empty()
             } else {
                 axum::body::Body::from(first)
             };
-            Response::builder()
+            let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, ct)
-                .header(header::CONTENT_LENGTH, len)
-                .body(body)
-                .unwrap()
+                .header(header::CONTENT_LENGTH, len);
+            // A body with a length has no trailers.
+            if let StreamItem::Partial(reason) = end {
+                builder = builder.header(TRAILER_TRUNCATED, reason);
+            }
+            builder.body(body).unwrap()
         }
         // (sq-7d3dj.34.2) The engine produced the (only) chunk and THEN failed —
         // e.g. a row/byte cap that the single-pattern scan only confirms after emitting the
@@ -8147,13 +8311,13 @@ async fn stream_select_json(
         // the correct refusal (413 / 503), exactly like the buffered path — never a truncated
         // 200. (A cap tripped on a genuinely multi-chunk result — both peeked items are
         // chunks — cannot be un-committed and is truncated mid-stream; see below.)
-        Some(StreamItem::Failed(e)) => engine_error_response(&e, config, true),
+        Some(StreamItem::Failed(e)) => refuse(&e),
         // (sq-7d3dj.26) The worker vanished without a terminal marker (a panic in
         // the engine or the serialiser) having produced exactly one chunk. Nothing has been
         // flushed to the socket, so the status is NOT yet committed: answer with the honest
         // 500 rather than a truncated 200.
         None => match outcome.reason() {
-            Some(reason) => engine_error_response(reason, config, true),
+            Some(reason) => refuse(reason),
             None => stream_ended("streaming query worker ended before completing the result"),
         },
         Some(StreamItem::Chunk(second)) => {
@@ -8286,6 +8450,15 @@ impl ChunkSink {
     fn send(&mut self, chunk: Vec<u8>) -> std::io::Result<()> {
         self.sent = true;
         self.limits.send(&self.tx, Ok(Bytes::from(chunk))).map_err(|stop| {
+            self.stopped = Some(stop);
+            std::io::Error::other(stop.message())
+        })
+    }
+
+    /// Fails, and records why, once the deadline has passed or the query is cancelled.
+    #[cfg(feature = "jsonld")]
+    fn check(&mut self) -> std::io::Result<()> {
+        self.limits.check().map(drop).map_err(|stop| {
             self.stopped = Some(stop);
             std::io::Error::other(stop.message())
         })
@@ -8436,7 +8609,7 @@ where
         let mut slow = held.slow.take().map(Queued::start);
         limits.stalled = slow.as_mut().map(Timer::stall_counter);
         with_engine_scope_allow(&allow, || {
-            let result = eval(gen.snapshot(), &budget);
+            let result = audited(held.reads.take(), || eval(gen.snapshot(), &budget));
             // The result owns its terms: release the generation before waiting for the client.
             drop(gen);
             if let Some(slow) = &mut slow {
@@ -8588,6 +8761,58 @@ mod chunk_sink_tests {
             out.push(b.to_vec());
         }
         out
+    }
+
+    #[test]
+    fn a_buffered_graph_stops_with_the_query() {
+        let node = |i: usize| oxrdf::NamedNode::new_unchecked(format!("urn:{i}"));
+        let triples: Vec<_> = (0..5_000).map(|i| oxrdf::Triple::new(node(i), node(i), node(i))).collect();
+        let cancelled = QueryBudget::cancelled_by(Arc::new(true.into()));
+        let late = QueryBudget {
+            deadline: std::time::Instant::now().checked_sub(TIMEOUT_GRACE * 2),
+            ..QueryBudget::unlimited()
+        };
+        for format in [GraphFormat::NTriples, GraphFormat::Turtle, GraphFormat::RdfXml] {
+            for (budget, reason) in [(&cancelled, "(cancelled)"), (&late, "(timeout)")] {
+                let error = serialise_graph_within(&triples, format, budget).unwrap_err();
+                assert!(error.contains(&format!("query budget exceeded {reason}")), "{error}");
+            }
+        }
+        let text = serialise_graph_within(&triples, GraphFormat::NTriples, &QueryBudget::unlimited());
+        assert_eq!(text.unwrap(), sparq_engine::triples_to_ntriples(&triples));
+    }
+
+    /// A context or frame is applied to the whole document before its first byte.
+    #[cfg(feature = "jsonld")]
+    #[test]
+    fn applying_a_context_or_frame_stops_with_the_query() {
+        let iri = "http://ex/template";
+        let mut documents = crate::jsonld::JsonLdDocuments::default();
+        documents.add(iri, r#"{"@context": {"@vocab": "urn:"}}"#.into()).unwrap();
+        let node = |i: usize| oxrdf::NamedNode::new_unchecked(format!("urn:{i}"));
+        let triples: Vec<_> = (0..500).map(|i| oxrdf::Triple::new(node(0), node(i), node(i))).collect();
+        for (profile, link) in [("compacted", "context"), ("framed", "frame")] {
+            let ns = "http://www.w3.org/ns/json-ld#";
+            let accept = format!("application/ld+json;profile=\"{ns}{profile}\"");
+            let links = [format!("<{iri}>; rel=\"{ns}{link}\"").into()];
+            let document = crate::jsonld::JsonLdOutput::negotiate(Some(&accept), &links, &documents).unwrap();
+            let output = GraphOutput { format: GraphFormat::JsonLd, document };
+
+            let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let budget = QueryBudget::cancelled_by(flag.clone());
+            let text = output.render(&triples, &budget).unwrap();
+            let (mut streamed, rx) = sink();
+            output.write_to(&triples, &mut streamed).unwrap();
+            streamed.finish().unwrap();
+            assert_eq!(drain(rx).concat(), text.as_bytes());
+
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            assert_eq!(output.render(&triples, &budget).unwrap_err(), "query budget exceeded (cancelled)");
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let mut stopped = ChunkSink::new(tx, SendLimits::for_budget(&budget));
+            assert!(output.write_to(&triples, &mut stopped).is_err());
+            assert_eq!(stopped.stopped, Some(SendStop::Cancelled));
+        }
     }
 
     #[test]
@@ -8986,6 +9211,31 @@ mod truncation_safety_tests {
         assert_eq!(out.text().trim_end(), HEAD, "no part of the closing chunk's rows is sent");
     }
 
+    /// The end of a partial answer waits for the worker's verdict as well.
+    #[tokio::test]
+    async fn a_partial_document_is_closed_only_by_its_own_verdict() {
+        for tail in [
+            "]},\"partial\":{\"reason\":\"deadline\",\"next\":null,\"rows\":1}}",
+            "]},\"partial\":false}",
+        ] {
+            let document = format!("{HEAD}{tail}");
+            for (trailers_ok, trailer) in [(true, Some("deadline")), (false, None)] {
+                let out = drain(
+                    vec![chunk(HEAD), chunk(tail), StreamItem::Partial("deadline")],
+                    trailers_ok,
+                )
+                .await;
+                assert_eq!((out.text(), out.failed), (document.clone(), false));
+                assert_eq!(out.trailer(TRAILER_TRUNCATED).as_deref(), trailer);
+                assert_eq!(out.trailer(TRAILER_COMPLETE), None);
+            }
+            let failed = StreamItem::Failed("query budget exceeded (cancelled)".into());
+            let out = drain(vec![chunk(HEAD), chunk(tail), failed], true).await;
+            assert_eq!(out.text(), HEAD);
+            assert_eq!(out.trailer(TRAILER_TRUNCATED).as_deref(), Some("cancelled"));
+        }
+    }
+
     /// THE LOAD-BEARING CASE. The engine's streaming scan appends `]}}` when its cooperative
     /// row cap breaks the loop, and only THEN reports the abort — so the closing chunk and the
     /// failure both arrive. The body must drop the closing chunk: the client receives an
@@ -9169,7 +9419,13 @@ pub(crate) fn engine_error_response(e: &str, config: &ServerConfig, apply_max_re
     // (sq-s5is) the byte-accounted cap tripped — an honest 413, same class as the
     // row cap, naming the byte knob (this path applies on EVERY form, so no `--max-results`).
     if e.contains("query budget exceeded (max-bytes)") {
-        let max = config.max_query_bytes.unwrap_or(0);
+        let Some(max) = config.max_query_bytes else {
+            // No byte cap is set, so the engine's own bound on computed strings refused it.
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "the query computes strings beyond the server's default byte limit; shorten them (e.g. a CONCAT, REPLACE or GROUP_CONCAT result, or a computed REGEX pattern), or set --max-query-bytes (memory cap) to choose the limit",
+            );
+        };
         return json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             &format!("result exceeds the server's working-set byte limit ({max} bytes, --max-query-bytes (memory cap)); narrow the query (e.g. project fewer variables, add LIMIT) or raise the limit"),
@@ -9921,7 +10177,7 @@ async fn serialise_graph(
     let cfg = config.clone();
     let task = tokio::task::spawn_blocking(move || {
         match graph_dump_triples(gen.snapshot(), &graph, &budget) {
-            Ok(triples) => match output.render(&triples) {
+            Ok(triples) => match output.render(&triples, &budget) {
                 Ok(body) => vary_by_negotiation(text_response(
                     StatusCode::OK,
                     output.content_type(),
@@ -10015,30 +10271,32 @@ impl GraphOutput {
         self.format.content_type()
     }
 
-    fn write_to<W: std::io::Write>(
-        &self,
-        triples: &[oxrdf::Triple],
-        w: &mut W,
-    ) -> std::io::Result<()> {
+    fn write_to(&self, triples: &[oxrdf::Triple], w: &mut ChunkSink) -> std::io::Result<()> {
         #[cfg(feature = "jsonld")]
         if let Some(document) = &self.document {
-            let text = document
-                .write(triples)?
+            let limits = w.limits.clone();
+            let written = document.write(triples, move || limits.check().is_err())?;
+            w.check()?;
+            let text = written
                 .map_err(|e| std::io::Error::other(format!("{JSONLD_FORM_PREFIX}{e}")))?;
-            return w.write_all(text.as_bytes());
+            return std::io::Write::write_all(w, text.as_bytes());
         }
         serialise_graph_triples_to(triples, self.format, w)
     }
 
-    fn render(&self, triples: &[oxrdf::Triple]) -> Result<String, String> {
+    fn render(&self, triples: &[oxrdf::Triple], budget: &QueryBudget) -> Result<String, String> {
         #[cfg(feature = "jsonld")]
         if let Some(document) = &self.document {
-            return document
-                .write(triples)
-                .map_err(|e| format!("starting a thread to write the result: {e}"))?
+            let limits = SendLimits::for_budget(budget);
+            let stopped = limits.clone();
+            let written = document
+                .write(triples, move || stopped.check().is_err())
+                .map_err(|e| format!("starting a thread to write the result: {e}"))?;
+            limits.check().map_err(|stop| stop.engine_reason().unwrap_or(stop.message()))?;
+            return written
                 .map_err(|e| format!("serialising the result: {JSONLD_FORM_PREFIX}{e}"));
         }
-        serialise_graph_triples(triples, self.format)
+        serialise_graph_within(triples, self.format, budget)
     }
 }
 
@@ -10050,15 +10308,43 @@ impl GraphOutput {
 /// sq-0kq6k: implemented BY [`serialise_graph_triples_to`] over an in-memory buffer,
 /// so the buffered response body and the streamed one are the same bytes by construction.
 ///
-/// The in-memory writer cannot fail, but the serialiser can refuse the graph (RDF/XML cannot
+/// It ends with the engine's budget error soon after the query is cancelled or its deadline
+/// passes, like the streamed form. The serialiser can also refuse the graph (RDF/XML cannot
 /// encode some predicates); that is an `Err`, never a truncated document.
-fn serialise_graph_triples(triples: &[oxrdf::Triple], gfmt: GraphFormat) -> Result<String, String> {
-    let mut out: Vec<u8> = Vec::with_capacity(triples.len() * 64);
+fn serialise_graph_within(
+    triples: &[oxrdf::Triple],
+    gfmt: GraphFormat,
+    budget: &QueryBudget,
+) -> Result<String, String> {
+    let limits = SendLimits::for_budget(budget);
+    let mut out = LimitedBuffer { text: Vec::with_capacity(triples.len() * 64), checked: 0, limits };
     serialise_graph_triples_to(triples, gfmt, &mut out).map_err(|e| format!("serialising the graph result: {e}"))?;
-    String::from_utf8(out).map_err(|e| format!("serialising the graph result: {e}"))
+    String::from_utf8(out.text).map_err(|e| format!("serialising the graph result: {e}"))
 }
 
-/// sq-0kq6k: the sink-shaped twin of [`serialise_graph_triples`] — renders the graph
+/// A buffer that looks at `limits` each time it has grown by [`GRAPH_STREAM_CHUNK_BYTES`].
+struct LimitedBuffer {
+    text: Vec<u8>,
+    checked: usize,
+    limits: SendLimits,
+}
+
+impl std::io::Write for LimitedBuffer {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.text.extend_from_slice(data);
+        if self.text.len() - self.checked >= GRAPH_STREAM_CHUNK_BYTES {
+            self.checked = self.text.len();
+            self.limits.check().map_err(|stop| std::io::Error::other(stop.engine_reason().unwrap_or(stop.message())))?;
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// sq-0kq6k: the sink-shaped twin of [`serialise_graph_within`] — renders the graph
 /// in the negotiated syntax straight into `w` instead of into a `String`. Feeding it a
 /// [`ChunkSink`] is what makes a large CONSTRUCT / DESCRIBE a chunked-transfer response whose
 /// first bytes reach the socket before the last triple is rendered.
@@ -10732,7 +11018,7 @@ async fn cors_layer(
 /// client-facing message back to its detailed cause. This is for operator detail (a path, an I/O
 /// error); a detail drawn from the request or the data goes through [`content_error`], which
 /// honours `ServerConfig::redact_logs`.
-fn sanitized_error(status: StatusCode, class: &str, safe_msg: &str, detail: &str) -> Response {
+pub(crate) fn sanitized_error(status: StatusCode, class: &str, safe_msg: &str, detail: &str) -> Response {
     // Detail (the echoed token / path / input) goes ONLY to the server log, gated behind the
     // operator's opt-in subscriber — never into the response body.
     tracing::warn!(target: "sparq_server", class = class, detail = %detail, "request error (detail withheld from client)");
@@ -12606,7 +12892,7 @@ mod inline_probe_tests {
                         &headers,
                         head_only,
                         ExplainMode::Off,
-                        raw.current(),
+                        raw.current().into(),
                         &dataset,
                     );
                     let got = check_inline(run).await;
@@ -12618,12 +12904,14 @@ mod inline_probe_tests {
                         StreamShape {
                             head_only,
                             trailers_ok: false,
+                            part: None,
                         },
                         raw.config.resolve_service_allow(&headers),
                         StreamHeld {
                             qr_guard: None,
                             slot: raw.try_stream_worker().unwrap(),
                             slow: None,
+                            reads: None,
                         },
                         &raw.config,
                     )
@@ -12727,7 +13015,7 @@ mod inline_probe_tests {
                 &headers,
                 false,
                 ExplainMode::Off,
-                s.current(),
+                s.current().into(),
                 &dataset,
             )
         };
@@ -12768,7 +13056,7 @@ mod inline_probe_tests {
                         &headers,
                         head,
                         ExplainMode::Off,
-                        state.current(),
+                        state.current().into(),
                         &dataset,
                     )
                 };
@@ -12826,7 +13114,7 @@ mod inline_probe_tests {
                         &headers,
                         head,
                         ExplainMode::Off,
-                        state.current(),
+                        state.current().into(),
                         &dataset,
                     )
                 };
@@ -12913,7 +13201,7 @@ mod inline_probe_tests {
             &HeaderMap::new(),
             false,
             ExplainMode::Off,
-            state.current(),
+            state.current().into(),
             &DatasetOverride::default(),
         )
         .now_or_never()
@@ -13074,6 +13362,16 @@ mod budget_envelope_tests {
         let body = body_of(resp).await;
         assert!(body.contains("1000 bytes"), "expected '1000 bytes' in: {}", body);
         assert!(body.contains("--max-query-bytes"), "expected '--max-query-bytes' in: {}", body);
+    }
+
+    /// Without a configured byte cap the engine's own string bound can still trip.
+    #[tokio::test]
+    async fn default_string_bound_produces_413_without_a_made_up_limit() {
+        let resp = engine_error_response("query budget exceeded (max-bytes)", &ServerConfig::default(), true);
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = body_of(resp).await;
+        assert!(body.contains("byte limit") && body.contains("--max-query-bytes"), "{body}");
+        assert!(!body.contains("0 bytes"), "{body}");
     }
 
     #[tokio::test]
@@ -13258,7 +13556,7 @@ async fn sparql_builds_runnable_text_only_for_string_entry_points() {
                     &headers,
                     head,
                     ExplainMode::Off,
-                    state.current(),
+                    state.current().into(),
                     &dataset,
                 )
                 .await;

@@ -49,7 +49,7 @@ flag where sparq also satisfies **silver/gold**.
 - **`floss_license`** — Met — MIT ([`LICENSE`](../../LICENSE)), an OSI-approved FLOSS license.
 - **`license_location`** — Met — `LICENSE` at repo root; SPDX `MIT`.
 - **`documentation_basics`** — Met — `README.md` + per-crate READMEs + `skills/<surface>/SKILL.md`.
-- **`documentation_interface`** — Met — docs.rs rustdoc (`#![doc = include_str!("../README.md")]`); HTTP API in `skills/server/SKILL.md`.
+- **`documentation_interface`** — Met — docs.rs rustdoc (`#![doc = include_str!("../README.md")]`); HTTP API in `skills/http-server/SKILL.md`.
 - **`sites_https`** — Met — GitHub-hosted (HTTPS).
 - **`discussion`** — Met — GitHub Discussions/Issues.
 - **`english`** — Met — all docs in English; `Preferred-Languages: en` in `security.txt`.

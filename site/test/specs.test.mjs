@@ -262,3 +262,16 @@ test("code blocks and tables take the keyboard focus under unique names from the
       '<div class="table-scroll" tabindex="0" role="group" aria-label="Table in 1.1. ASK form"><table class="t"></table></div>',
   );
 });
+
+test("a formula that a phone cannot show whole scrolls in a box of its own", () => {
+  const short = "<math><mi>a</mi><mo>&lt;</mo><mi>b</mi></math>";
+  const long = `<math>${"<mi>a</mi><mo>&lt;</mo>".repeat(8)}</math>`;
+  const block = '<math display="block"><mi>a</mi></math>';
+  const attributes = (n) => `tabindex="0" role="group" aria-label="Formula${n}"`;
+  assert.equal(
+    makeScrollersFocusable(`<p>${short} ${long}</p>${block}<table><td>${long}</td></table>`),
+    `<p>${short} <span class="math-scroll" ${attributes("")}>${long}</span></p>` +
+      `<div class="math-scroll" ${attributes(" (2)")}>${block}</div>` +
+      `<div class="table-scroll" tabindex="0" role="group" aria-label="Table"><table><td>${long}</td></table></div>`,
+  );
+});

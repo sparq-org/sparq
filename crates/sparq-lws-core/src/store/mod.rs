@@ -176,7 +176,7 @@ impl Lifecycle {
     /// Whether the backend has stopped for good: readiness then reports 503, so an operator or
     /// load balancer replaces the instance.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn has_stopped(&self) -> bool {
+    pub fn has_stopped(&self) -> bool {
         self.stopped.load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -590,6 +590,24 @@ pub trait Store: Send + Sync {
         iri: &str,
         parent: Option<&str>,
     ) -> ServerResult<DeleteOutcome>;
+
+    /// Delete a document or an empty container together with its own access rules, stored at
+    /// `rules`, in ONE index operation ([`SparqClient::delete_with_rules`]): the Solid surface's
+    /// DELETE. Only the surface knows that a document of that name belongs to `iri` (on the LWS
+    /// surface it may be a resource of its own), so it names it.
+    ///
+    /// The default refuses: two separate deletes could leave the one without the other.
+    async fn delete_with_rules(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        rules: &str,
+    ) -> ServerResult<DeleteOutcome> {
+        let _ = (iri, parent, rules);
+        Err(ServerError::Storage(
+            "atomic delete with access rules unsupported".into(),
+        ))
+    }
 
     /// List the direct children of a container — the authoritative `ldp:contains` membership — each as a
     /// [`ValidatedChildIri`] (RFC-3987-validated at THIS boundary, so a malformed/injected row never
@@ -1755,7 +1773,7 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
             .await
             .map_err(|e| match e {
                 SparqError::Backend(s) if s.starts_with("Conflict:") => ServerError::Conflict(
-                    "restore requires an absent target and an existing parent".into(),
+                    "restore requires an absent target without access rules of its own and an existing parent".into(),
                 ),
                 e => map_sparq(e),
             })
@@ -1773,7 +1791,10 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
             let tree = history::Subtree::retained(self, entry).await?;
             return self.change_subtree(&tree, history::SubtreeOp::Purge).await;
         }
-        self.delete(member, None).await
+        // With the rules kept beside it; an entry already gone took them along.
+        self.delete_with_rules(member, None, &crate::authz::mode::acl_of(member))
+            .await
+            .map(|_| ())
     }
     async fn sweep_history(&self, now: std::time::SystemTime, limit: usize) -> ServerResult<usize> {
         self.lifecycle.require_writer().map_err(map_sparq)?;
@@ -2262,6 +2283,22 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
                 self.reclaim_blob(&key).await;
             }
         }
+        Ok(outcome)
+    }
+
+    async fn delete_with_rules(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        rules: &str,
+    ) -> ServerResult<DeleteOutcome> {
+        refuse_marker(&[Some(iri), parent, Some(rules)])?;
+        let (outcome, keys) = self
+            .sparq
+            .delete_with_rules(iri, parent, rules)
+            .await
+            .map_err(map_sparq)?;
+        self.reclaim_blobs(keys).await;
         Ok(outcome)
     }
 
@@ -3170,6 +3207,14 @@ mod tests {
         ) -> Result<DeleteOutcome, SparqError> {
             self.0.delete_meta_if_empty(iri, parent).await
         }
+        async fn delete_with_rules(
+            &self,
+            iri: &str,
+            parent: Option<&str>,
+            rules: &str,
+        ) -> Result<(DeleteOutcome, Vec<String>), SparqError> {
+            self.0.delete_with_rules(iri, parent, rules).await
+        }
         async fn create_child(
             &self,
             container: &str,
@@ -3683,6 +3728,9 @@ mod tests {
                 refused(client.delete_meta_if_empty(iri, parent).await.map(|_| ()));
                 refused(client.delete_resource(iri, parent).await.map(|_| ()));
             }
+            for (iri, rules) in [(&marker, &container), (&container, &marker)] {
+                refused(client.delete_with_rules(iri, None, rules).await.map(|_| ()));
+            }
             for (container, child) in [(&marker, &container), (&container, &marker)] {
                 refused(client.create_child(container, child, lower()).await);
                 refused(
@@ -3727,6 +3775,7 @@ mod tests {
                                     trashed_at: std::time::SystemTime::UNIX_EPOCH,
                                     deleted_by: None,
                                     deleter_could_read: false,
+                                    rules: None,
                                 },
                             )
                             .await,

@@ -1,4 +1,4 @@
-//! Stands in for `stream_pipeline.rs` without the feature `stream-joins`. No value of these types
+//! Stands in for the join sinks without the feature `stream-joins`. No value of these types
 //! can exist, so the compiler removes every branch that would send a block.
 
 use super::*;
@@ -18,6 +18,7 @@ impl<'s> Sink<'s> {
         _pattern: &'s GraphPattern,
         _flush: usize,
         _emit: &'s mut dyn FnMut(String) -> ControlFlow<()>,
+        _part: Option<&'s mut answer_part::Part>,
     ) -> Option<Self> {
         None
     }
@@ -37,6 +38,14 @@ impl<'s> Sink<'s> {
     }
 
     pub(super) fn started(&self) -> bool {
+        match self.0 {}
+    }
+
+    pub(super) fn close(
+        self,
+        _error: Option<String>,
+        _close: &mut dyn FnMut(&crate::AnswerPart) -> String,
+    ) -> Result<crate::AnswerPart, String> {
         match self.0 {}
     }
 

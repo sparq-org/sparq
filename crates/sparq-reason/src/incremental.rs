@@ -1471,8 +1471,8 @@ fn tc_pairs(pairs: &FxHashSet<(Id, Id)>) -> FxHashSet<(Id, Id)> {
 //     rest of the premise; any other SWAP-vocabulary predicate (math:/list:/time:/other
 //     log:/string:) disqualifies;
 //   - negation as failure ONLY in the engine's documented store-scoped idiom — `?UNSCOPED
-//     log:notIncludes { pattern }` with an unbound, otherwise-unused subject — and only
-//     where no negated predicate depends on the negating rule's conclusions.
+//     log:notIncludes { pattern }` whose subject is a variable that the rule uses for nothing
+//     but such scopes — and only where no negated predicate depends on the negating rule's conclusions.
 //
 // * **Order**: `n3::strata::maintenance_order` groups the rules into the strongly connected
 //   components of the dependency graph the batch engine stratifies by, dependencies first. A
@@ -2488,24 +2488,20 @@ fn n3_compile(parsed: &n3p::Parsed) -> Result<N3Compiled, String> {
                  — outside the counting profile"
             ));
         }
-        // The guard subject (?UNSCOPED) must stay unbound: at most this one occurrence.
-        for sv in &guard_subject_vars {
-            let occurrences: usize = ordered
-                .iter()
-                .flat_map(|pat| pat.iter())
-                .chain(rule.conclusion.iter().flat_map(|c| c.iter()))
-                .map(|t| {
-                    let mut vs = FxHashSet::default();
-                    n3_term_vars(t, &mut vs);
-                    usize::from(vs.contains(sv.as_str()))
-                })
-                .sum();
-            if occurrences > 1 {
-                return Err(format!(
-                    "rule {rix}: notIncludes subject {} is used elsewhere",
-                    crate::n3::serialize::display_lossy(&N3Term::Var(sv.clone()))
-                ));
-            }
+        // The scope variable (?UNSCOPED) must stay unbound: it may only name scopes.
+        let mut named = FxHashSet::default();
+        for pat in &ordered {
+            let scope = n3_pred_iri(&pat[1]) == Some(not_includes.as_str());
+            pat.iter().skip(usize::from(scope)).for_each(|t| n3_term_vars(t, &mut named));
+        }
+        for c in &rule.conclusion {
+            c.iter().for_each(|t| n3_term_vars(t, &mut named));
+        }
+        if let Some(sv) = guard_subject_vars.iter().find(|sv| named.contains(sv.as_str())) {
+            return Err(format!(
+                "rule {rix}: notIncludes subject {} is used elsewhere",
+                crate::n3::serialize::display_lossy(&N3Term::Var(sv.clone()))
+            ));
         }
         // Conclusions: simple ground-predicate atoms, no blanks (existentials).
         for c in &rule.conclusion {

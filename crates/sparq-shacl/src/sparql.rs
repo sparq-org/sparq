@@ -73,6 +73,55 @@ pub(crate) type Binding<'a> = (&'a str, &'a Term);
 /// [`check_pre_binding`], which takes the pre-bound name set.
 const PRE_BOUND_THIS: &[&str] = &["this", "currentShape", "shapesGraph"];
 
+/// Which of `$currentShape` and `$shapesGraph` a query of a constraint or validator reads.
+/// Only those are pre-bound: `$shapesGraph` needs a dataset that holds the shapes graph.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ShapeVariables {
+    current_shape: bool,
+    pub(crate) shapes_graph: bool,
+}
+
+impl ShapeVariables {
+    fn of(pattern: &GraphPattern) -> Self {
+        Self {
+            current_shape: mentions_variable(pattern, "currentShape"),
+            shapes_graph: mentions_variable(pattern, "shapesGraph"),
+        }
+    }
+
+    /// Leaves out the names that `taken` reports.
+    pub(crate) fn without(self, taken: impl Fn(&str) -> bool) -> Self {
+        Self {
+            current_shape: self.current_shape && !taken("currentShape"),
+            shapes_graph: self.shapes_graph && !taken("shapesGraph"),
+        }
+    }
+
+    fn any(self) -> bool {
+        self.current_shape || self.shapes_graph
+    }
+
+    /// The name of the shapes graph, if the query reads it.
+    pub(crate) fn graph_name(self) -> Option<Term> {
+        self.shapes_graph
+            .then(crate::functions::shapes_graph)
+            .flatten()
+    }
+
+    /// The bindings for a constraint of `shape`, with the result of [`Self::graph_name`].
+    pub(crate) fn bindings<'a>(
+        self,
+        shape: Option<&'a Term>,
+        graph_name: Option<&'a Term>,
+    ) -> impl Iterator<Item = Binding<'a>> + Clone {
+        let shape = shape.filter(|_| self.current_shape);
+        let shape = shape.map(|shape| ("currentShape", shape));
+        shape
+            .into_iter()
+            .chain(graph_name.map(|name| ("shapesGraph", name)))
+    }
+}
+
 /// A query violates the SHACL 1.2 pre-binding admission rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PreBindingViolation {
@@ -115,8 +164,7 @@ pub(crate) struct PreparedSparql {
     query: PreparedQuery,
     /// Whether the query has no scope/modifier requiring per-focus evaluation.
     batchable: bool,
-    shapes_graph: bool,
-    current_shape: bool,
+    variables: ShapeVariables,
 }
 
 #[derive(Default)]
@@ -528,14 +576,12 @@ impl PreparedSparql {
             other => other,
         };
         check_pre_binding(body, PRE_BOUND_THIS)?;
-        let shapes_graph = mentions_variable(pattern, "shapesGraph");
-        let current_shape = mentions_variable(pattern, "currentShape");
-        let batchable = query_batchable(pattern) && !shapes_graph && !current_shape;
+        let variables = ShapeVariables::of(pattern);
+        let batchable = query_batchable(pattern) && !variables.any();
         Ok(Some(PreparedSparql {
             query,
             batchable,
-            shapes_graph,
-            current_shape,
+            variables,
         }))
     }
 
@@ -557,30 +603,19 @@ impl PreparedSparql {
         mut make_result: impl FnMut(ResultFields) -> ValidationResult,
         out: &mut Vec<ValidationResult>,
     ) {
-        let shapes_graph = self
-            .shapes_graph
-            .then(crate::functions::shapes_graph)
-            .flatten();
-        let mut bindings = [("this", focus); 3];
-        let mut binding_count = 1;
-        if self.current_shape {
-            if let Some(shape) = &constraint.current_shape {
-                bindings[binding_count] = ("currentShape", shape);
-                binding_count += 1;
-            }
-        }
-        if self.shapes_graph {
-            if let Some(name) = &shapes_graph {
-                bindings[binding_count] = ("shapesGraph", name);
-                binding_count += 1;
-            }
-        }
-        let Some(bound) = pre_bind_select(self.query.query(), &bindings[..binding_count]) else {
+        let graph_name = self.variables.graph_name();
+        let mut bindings = vec![("this", focus)];
+        bindings.extend(
+            self.variables
+                .bindings(constraint.current_shape.as_ref(), graph_name.as_ref()),
+        );
+        let Some(bound) = pre_bind_select(self.query.query(), &bindings) else {
             return; // focus node not expressible as a VALUES ground term (unreachable today)
         };
         bump_exec_count();
         let prepared = self.query.with_query(bound);
-        let Ok(result) = crate::functions::query(data, &prepared, self.shapes_graph) else {
+        let Ok(result) = crate::functions::query(data, &prepared, self.variables.shapes_graph)
+        else {
             return; // a runtime query error → no solutions (lenient; never panics validate())
         };
         if result.rows.is_empty() {
@@ -722,6 +757,10 @@ impl SolutionColumns {
         focus: Option<&Term>,
         fallback: Option<&str>,
     ) -> ResultFields {
+        let limits = crate::limits::Limits::current();
+        if !limits.count([], 0) {
+            return ResultFields::default(); // The results are not used.
+        }
         let messages = if let Some(Some(Term::Literal(l))) = self.message.and_then(|i| row.get(i)) {
             vec![substitute_literal(l, &self.names, row)]
         } else {
@@ -745,6 +784,7 @@ impl SolutionColumns {
             Some(Term::NamedNode(n)) => Some(crate::path::Path::Predicate(n.into_string())),
             _ => None,
         };
+        limits.count(value.iter().chain(&messages), default_message.len());
         ResultFields {
             value,
             path,
@@ -893,7 +933,7 @@ fn expression_mentions(e: &Expression, name: &str) -> bool {
 
 /// The per-solution fields the SPARQL evaluation contributes; the caller fills in
 /// the shape-owned fields (focus node, source shape/component, severity, messages).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct ResultFields {
     pub value: Option<Term>,
     pub path: Option<crate::path::Path>,
@@ -955,11 +995,13 @@ impl PreparedSelectExpr {
         Self::run(data, self.query.with_query(bound))
     }
 
-    /// (sq-rnkdh) Evaluates the expression as a **target** query — with
-    /// no `$this` pre-binding (a target SELECT computes the focus nodes itself) —
-    /// returning the bindings of the FIRST result variable as the focus-node set.
-    pub(crate) fn eval_target(&self, data: &sparq_core::Graph) -> Vec<Term> {
-        Self::run(data, self.query.clone())
+    /// Whether the query keeps to the pre-binding rules when the variables `names` are
+    /// pre-bound.
+    pub(crate) fn check(&self, names: &[&str]) -> Result<(), PreBindingViolation> {
+        match self.query.query() {
+            Query::Select { pattern, .. } => check_pre_binding(pattern, names),
+            _ => Ok(()),
+        }
     }
 
     /// (sq-7d3dj.33.5) Batch-evaluates the node expression for ALL
@@ -1036,10 +1078,13 @@ pub(crate) fn expression_query(
         view,
         &view.objects(expr, &crate::model::sh("prefixes")),
     );
+    let fits = |local, query: &str| {
+        crate::expansion::take_query(view, expr, local, prefixes.len(), query.len())
+    };
     if let Some(Term::Literal(l)) = view.object(expr, &crate::model::sh("select")) {
-        PreparedSelectExpr::build_select(&prefixes, l.value())
+        fits("select", l.value()).then(|| PreparedSelectExpr::build_select(&prefixes, l.value()))?
     } else if let Some(Term::Literal(l)) = view.object(expr, &crate::model::sh("sparqlExpr")) {
-        PreparedSelectExpr::build_expr(&prefixes, l.value())
+        fits("sparqlExpr", l.value()).then(|| PreparedSelectExpr::build_expr(&prefixes, l.value()))?
     } else {
         None
     }
@@ -1080,12 +1125,9 @@ pub(crate) fn function_bindings(
     ))
 }
 
+/// The CONSTRUCT `query` with `bindings` pre-bound.
 #[cfg(feature = "shacl-af")]
-pub(crate) fn construct_bound(
-    data: &sparq_core::Graph,
-    query: &Query,
-    bindings: &[Binding],
-) -> Result<Vec<oxrdf::Triple>, String> {
+pub(crate) fn pre_bind_construct(query: &Query, bindings: &[Binding]) -> Result<Query, String> {
     let Query::Construct {
         template,
         dataset,
@@ -1095,7 +1137,7 @@ pub(crate) fn construct_bound(
     else {
         return Err("Expected CONSTRUCT".into());
     };
-    let bound = Query::Construct {
+    Ok(Query::Construct {
         template: template.clone(),
         dataset: dataset.clone(),
         base_iri: base_iri.clone(),
@@ -1108,8 +1150,17 @@ pub(crate) fn construct_bound(
                 bindings.iter().map(|(n, _)| *n),
             )
         },
+    })
+}
+
+/// A rule's CONSTRUCT that pre-binds `$this`. `None` for any other query.
+#[cfg(feature = "shacl-af")]
+pub(crate) fn prepare_construct(text: &str) -> Option<Result<PreparedQuery, PreBindingViolation>> {
+    let prepared = parse_prepared(text)?;
+    let Query::Construct { pattern, .. } = prepared.query() else {
+        return None;
     };
-    crate::functions::limits().construct(data, &bound.to_string())
+    Some(check_pre_binding(pattern, &["this"]).map(|()| prepared))
 }
 
 /// Even a host with federation enabled must keep shapes queries local.
@@ -1984,7 +2035,8 @@ fn expand_message(
     row: &[Option<Term>],
     capacity: usize,
 ) -> String {
-    let mut out = String::with_capacity(capacity);
+    let limits = crate::limits::Limits::current();
+    let mut out = String::with_capacity(if limits.fits(capacity) { capacity } else { 0 });
     let mut next = 0;
     for slot in slots {
         let Some(term) = row.get(slot.column).and_then(Option::as_ref) else {
@@ -1992,6 +2044,10 @@ fn expand_message(
         };
         out.push_str(&template[next..slot.start]);
         if let Some((prefix, value)) = lexical_parts(term) {
+            // A message can name a long value very many times.
+            if !limits.fits(out.len() + value.len()) {
+                return out;
+            }
             out.push_str(prefix);
             out.push_str(value);
         } else {
@@ -2030,6 +2086,17 @@ pub(crate) enum PreparedValidator {
 }
 
 impl PreparedValidator {
+    /// Which variables about the shape the query reads.
+    pub(crate) fn shape_variables(&self) -> ShapeVariables {
+        let (Self::Ask(query) | Self::Select(query)) = self;
+        match query.query() {
+            Query::Select { pattern, .. } | Query::Ask { pattern, .. } => {
+                ShapeVariables::of(pattern)
+            }
+            _ => ShapeVariables::default(),
+        }
+    }
+
     /// Parses a validator's query text (prefixes already prepended): an ASK form
     /// is an [`Ask`](Self::Ask), a SELECT form a [`Select`](Self::Select), any
     /// other form (or an unparsable query) is `None` (ill-formed → skipped).
@@ -2112,12 +2179,13 @@ pub(crate) fn ask_violates(
     query: &PreparedQuery,
     data: &sparq_core::Graph,
     bindings: &[Binding],
+    shapes_graph: bool,
 ) -> bool {
     let Some(bound) = pre_bind_ask(query.query(), bindings) else {
         return false;
     };
     let prepared = query.with_query(bound);
-    match crate::functions::ask(data, &prepared) {
+    match crate::functions::ask(data, &prepared, shapes_graph) {
         Ok(holds) => !holds, // ASK true = conforms; ASK false = violation
         Err(_) => false,
     }
@@ -2134,6 +2202,7 @@ pub(crate) fn select_validate(
     data: &sparq_core::Graph,
     focus: &Term,
     bindings: &[Binding],
+    shapes_graph: bool,
     messages: &[Term],
     mut make_result: impl FnMut(ResultFields) -> ValidationResult,
     out: &mut Vec<ValidationResult>,
@@ -2142,7 +2211,7 @@ pub(crate) fn select_validate(
         return;
     };
     let prepared = query.with_query(bound);
-    let Ok(result) = crate::functions::query(data, &prepared, false) else {
+    let Ok(result) = crate::functions::query(data, &prepared, shapes_graph) else {
         return;
     };
     if result.rows.is_empty() {
@@ -2730,6 +2799,7 @@ mod tests {
             &data,
             &focus,
             bindings,
+            false,
             &[],
             |f: ResultFields| ValidationResult {
                 focus_node: focus.clone(),
@@ -2792,6 +2862,7 @@ mod tests {
             &query.clone().into(),
             &data,
             &[("this", &this), ("value", value)],
+            false,
         )
     }
 
@@ -2838,7 +2909,7 @@ mod tests {
             current_shape: None,
             node: Term::NamedNode(NamedNode::new("http://example.org/c").unwrap()),
             select: "ASK { ?s ?p ?o }".to_string(),
-            prefixes: String::new(),
+            prefixes: "".into(),
             message: None,
             severity: None,
             deactivated: false,
@@ -2852,7 +2923,7 @@ mod tests {
             current_shape: None,
             node: Term::NamedNode(NamedNode::new("http://example.org/c").unwrap()),
             select: "SELECT ??? garbage".to_string(),
-            prefixes: String::new(),
+            prefixes: "".into(),
             message: None,
             severity: None,
             deactivated: false,
@@ -2864,7 +2935,7 @@ mod tests {
             current_shape: None,
             node: Term::NamedNode(NamedNode::new("http://example.org/c").unwrap()),
             select: "SELECT ?this WHERE { ?this ?p ?o }".to_string(),
-            prefixes: String::new(),
+            prefixes: "".into(),
             message: None,
             severity: None,
             deactivated: false,
@@ -2911,7 +2982,12 @@ mod tests {
         let q = SparqlParser::new()
             .parse_query("ASK { FILTER (STRLEN(STR($value)) <= 3) }")
             .unwrap();
-        assert!(ask_violates(&q.clone().into(), &data, &[("value", &bnode)]));
+        assert!(ask_violates(
+            &q.clone().into(),
+            &data,
+            &[("value", &bnode)],
+            false
+        ));
     }
 
     #[test]
@@ -2928,6 +3004,7 @@ mod tests {
             &data,
             &bnode,
             &[("this", &bnode)],
+            false,
             &[],
             |_f: ResultFields| unreachable!("no solutions for an inexpressible focus"),
             &mut out,
@@ -3087,7 +3164,12 @@ mod tests {
             .parse_query("ASK { SERVICE <http://example.org/remote> { ?s ?p ?o } }")
             .unwrap();
         // ask_prepared returns Err -> ask_violates returns false (conforms).
-        assert!(!ask_violates(&q.clone().into(), &data, &[("this", &this)]));
+        assert!(!ask_violates(
+            &q.clone().into(),
+            &data,
+            &[("this", &this)],
+            false
+        ));
     }
 
     #[test]
@@ -3105,6 +3187,7 @@ mod tests {
             &data,
             &focus,
             &[("this", &focus)],
+            false,
             &[],
             |_f: ResultFields| unreachable!("a runtime query error yields no solutions"),
             &mut out,
@@ -3124,7 +3207,7 @@ mod tests {
             node: Term::NamedNode(NamedNode::new("http://example.org/c").unwrap()),
             select: "SELECT ?this WHERE { SERVICE <http://example.org/remote> { ?this ?p ?o } }"
                 .to_string(),
-            prefixes: String::new(),
+            prefixes: "".into(),
             message: None,
             severity: None,
             deactivated: false,
@@ -3156,7 +3239,7 @@ mod tests {
                        BIND(<http://example.org/knows> AS ?path) \
                        ?this <http://example.org/knows> ?value }"
                 .to_string(),
-            prefixes: String::new(),
+            prefixes: "".into(),
             message: Some("offender {?value} via {?path}".to_string()),
             severity: None,
             deactivated: false,
@@ -3215,7 +3298,7 @@ mod tests {
             select: "SELECT ?this ?message WHERE { ?this <http://example.org/age> ?v . \
                        BIND(\"row-level reason\" AS ?message) }"
                 .to_string(),
-            prefixes: String::new(),
+            prefixes: "".into(),
             message: None, // no constraint message -> fall through to ?message
             severity: None,
             deactivated: false,
@@ -3255,7 +3338,7 @@ mod tests {
             current_shape: None,
             node: Term::NamedNode(NamedNode::new("http://example.org/c").unwrap()),
             select: "SELECT ?this WHERE { ?this ?p ?o }".to_string(),
-            prefixes: String::new(),
+            prefixes: "".into(),
             message: None,
             severity: None,
             deactivated: false,
@@ -3291,6 +3374,7 @@ mod tests {
             &data,
             &focus,
             &[("this", &focus)],
+            false,
             &[],
             |f: ResultFields| ValidationResult {
                 focus_node: focus.clone(),
@@ -3333,6 +3417,7 @@ mod tests {
             &data,
             &focus,
             &[("this", &focus)],
+            false,
             &[],
             |f: ResultFields| ValidationResult {
                 focus_node: focus.clone(),
@@ -3422,15 +3507,15 @@ mod tests {
     }
 
     #[test]
-    fn select_expr_eval_target_runs_unbound_and_collects_first_var() {
-        // sh:targetNode [ sh:select ]: no $this, the query SELECTs the focus nodes.
+    fn select_expr_without_this_collects_the_first_variable() {
+        // sh:targetNode [ sh:select ]: `$this` is the shape, which this query doesn't use.
         let data = graph(EXPR_DATA);
         let expr = PreparedSelectExpr::build_select(
             "PREFIX ex: <http://example.org/>",
             "SELECT ?p WHERE { ?p ex:age ?a . FILTER (?a < 18) }",
         )
         .unwrap();
-        let nodes = expr.eval_target(&data);
+        let nodes = expr.eval(&data, &iri("http://example.org/S"));
         assert_eq!(nodes, vec![iri("http://example.org/bob")]);
     }
 
@@ -3705,7 +3790,7 @@ mod tests {
             current_shape: None,
             node: iri("urn:constraint"),
             select: q.into(),
-            prefixes: String::new(),
+            prefixes: "".into(),
             message: None,
             severity: None,
             deactivated: false,
@@ -4082,7 +4167,7 @@ mod tests {
             select: "SELECT $this ?value WHERE { $this <http://example.org/age> ?value . \
                      FILTER(?value < 0) }"
                 .to_string(),
-            prefixes: String::new(),
+            prefixes: "".into(),
             message: None,
             severity: None,
             deactivated: false,
@@ -4142,7 +4227,6 @@ mod version_tests {
             let text = format!("VERSION '{label}' SELECT (7 AS ?v) WHERE {{{body}}}");
             let expr = PreparedSelectExpr::build_select("", &text).unwrap();
             assert_eq!(expr.eval(&graph, &focus).len(), count);
-            assert_eq!(expr.eval_target(&graph).len(), count);
             assert_eq!(
                 expr.eval_batch(&graph, std::slice::from_ref(&focus))[&focus].len(),
                 count
@@ -4152,7 +4236,7 @@ mod version_tests {
                 current_shape: None,
                 node: focus.clone(),
                 select: select.clone(),
-                prefixes: String::new(),
+                prefixes: "".into(),
                 message: None,
                 severity: None,
                 deactivated: false,
@@ -4181,6 +4265,7 @@ mod version_tests {
                 &graph,
                 &focus,
                 &[("this", &focus)],
+                false,
                 &[],
                 |_| record(&focus),
                 &mut out,
@@ -4192,7 +4277,7 @@ mod version_tests {
                 panic!("ASK validator")
             };
             assert_eq!(
-                ask_violates(&query, &graph, &[("this", &focus)]),
+                ask_violates(&query, &graph, &[("this", &focus)], false),
                 count == 0
             );
         }

@@ -82,6 +82,21 @@ provide (it would link two *different* graphs, plausibly by common issuance orig
 That is a violation of the audit-#9 discipline in its own right and is the condition
 under which this verdict, like premise (D1) in §5, must be revisited.
 
+**Decision (2026-12-31, issue #4507): (A1) stays a documented trust assumption on the
+issuer.** `SaltMint` (`crates/sparq-zk/src/ingest.rs`) draws every salt from the operating
+system's random source, refuses one it has issued before, and starts from the salts of an
+existing registry with `SaltMint::from_registry`. Honest issuers practically never collide: a
+salt has 248 random bits. Neither proposed check would let a verifier rely on more:
+
+- a salt derived from the graph can only be checked by someone who holds the graph, or
+  inside a circuit, and if the derivation is public it adds nothing that a guesser lacks;
+- a public registry of issued salts would itself be a list to link presentations against.
+
+An issuer that breaks (A1) on purpose gets no false answer accepted: within one manifest
+`SaltReused` refuses it. Across manifests it shows verifiers that two graphs belong
+together, but an issuer that wants this can also hide a mark of its own in salts that all
+differ, so a uniqueness check would not stop it.
+
 Consequence for the proposed remedy: replacing the disclosed salt with an in-circuit
 salt-commitment leaves `C(G)` public on the *same* manifest entry. The presentation
 stays exactly as linkable as before. The sq-ayv analogy does not carry: there, the
@@ -115,8 +130,15 @@ Three reasons this is not sq-93h and not a reason to build the salt-commitment:
    Withholding the salt while `C(G)` stays unblinded still leaves every bnode-free
    graph confirmable, so a salt-commitment would not close it either.
 
-Captured as a separate follow-up; it is not in this bead's scope and must not be
-claimed as fixed by anything here.
+**Decision (2026-12-31, issue #4502): accepted and documented, not a gap to close here.**
+The composed method commits so that a verifier can recognise a graph: one that already
+holds the graph recomputes `C(G)` and compares. A blinder would take that away, change
+every scan member and its anchored key, and make each issued commitment and signature
+unusable. Whoever needs the content to stay unconfirmed uses another method: the
+`sparq-zk-exact` methods publish a blinded commitment to the data, freshly drawn for each
+answer. So the rule for the composed method is: do not present a graph with it whose
+contents someone could guess and must not be able to confirm, such as a yes/no fact about
+a named person. Nothing in this record claims that the exposure is fixed.
 
 ## 5. The precondition, and the trip-wire that guards it
 

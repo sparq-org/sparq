@@ -196,7 +196,8 @@ proofs. The circuit keeps its own row order and blank numbering.
   proof-scoped key and order views by hash, then by key bytes. For direct
   bridge use, pass `&sd::EcdsaSd2023` to
   `sparq_zk::vc_bridge_sd::verify_disclosed_proof` with decoded derived CBOR
-  bytes, expanded RDF and the independently resolved issuer key.
+  bytes, expanded RDF and the independently resolved issuer key. For a derived
+  JSON-LD credential, `sparq_zk::vc_bridge_json::parse_sd_vc_json` makes both.
 - `SelectiveDisclosureBbs` reads `Wallet::bbs`. Use
   `sd::issue_bbs(&triples, method, None, &secret)?` with a
   `sparq_zkrdf::bbs::SecretKey` and trust `Key::Bbs2023(secret.public_key())`.
@@ -422,7 +423,7 @@ verifier relies on issuers deduplicating triples before signing.
 
 **Answers cover only the credentials the holder presents.** The holder can omit other eligible credentials, changing counts, rankings and absence. Set `min_credentials` to at least one for non-monotone plans. Admission conservatively requires this for negation, MINUS, OPTIONAL, groups, aggregates, slicing (including ORDER BY with LIMIT), IF and existence or compound Boolean values. For completeness use an issuer-certified collection or an agreed dataset. Include a credential count in the query if the verifier needs to see it.
 
-Upgrade both endpoints together to experimental, externally unaudited `algebra-bn254-v15` for every exact shape, including age and linkable answers. Regenerate pre-v15 setup, pin the compiler revision with the full artifact and verifier key digests in trusted configuration and recreate requests. Method identifiers stay unchanged.
+Upgrade both endpoints together to experimental, externally unaudited `algebra-bn254-v16` for every exact shape, including age and linkable answers. Regenerate pre-v16 setup, pin the compiler revision with the full artifact and verifier key digests in trusted configuration and recreate requests. Method identifiers stay unchanged.
 In [exact comparisons](references/exact-queries.md), a missing dateTime zone means UTC.
 Different recognized literal classes compare unequal. ORDER BY, MIN and MAX
 keep the [exact method’s tie rules](references/exact-order.md#ordering-and-aggregates).
@@ -563,6 +564,14 @@ commitment as `input_commitment` and supply the agreement in `Inputs::agreement`
 Keep the opening private. Reuse links presentations. Linkable suites are refused under
 this method.
 
+[Data conditions](references/exact-queries.md#data-conditions),
+[signed status](references/exact-status.md) and
+[pseudonyms](references/exact-pseudonym.md#post-quantum-method) work here too.
+Registry issuers sign a status summary with `Snapshot::sign_registry`. A new registry
+root keeps the summary valid. A pseudonym uses the same hash holder secret in every
+selected credential. The method needs `few-rows` for fewer queries than Groth16, so take the
+conditions from `Request::explain().conditions` and not from `Plan::with_schema`.
+
 ### Post-quantum answers in JavaScript
 
 The unpublished [`sparq-zk-exact-wasm`](../../crates/sparq-zk-exact-wasm/README.md) crate
@@ -573,23 +582,38 @@ between it and native builds. Build the bindings from source.
   the 32-byte session, then `VerifierRequest.restore(carrier, issuers, session)` and
   `await verify(presentation, domain, acceptOnce)`. The callback must check the window and
   record the challenge in one durable transaction. Only `"accepted"` accepts.
-  Parse the returned JSON for `session`, `answer` and any `select` or `graph` result.
+  Parse the returned JSON for `session`, `answer` and any `select`, `graph`, `conditions`
+  and `pseudonym`. For a request with a pseudonym also pass
+  `acceptPseudonym(challenge, from, until, pseudonym)`, which records both values in one
+  transaction. Without it the verifier refuses.
 - As holder, call `HolderRequest.read(carrier, issuers)`, `explain()`, then
   `present(origin, wallet, selection, minRegistry, at, clock, consent)` with a `Wallet`
   filled by `importCredential`, `addHolderSecret` and `addStatusSnapshot`.
   Pass wallet indices as a `Uint32Array` in dataset order. Use Rust for presenting
   against an input commitment. JavaScript supports verification of these requests.
+  A last argument `{allowConditions: true, chooseUse: (domain, label, uses) => index}`
+  opts in to data conditions and to a pseudonym.
 - The template is JSON with `query`, `domain`, `from`, `until`, `maxBytes`, `maxResults`,
   `minCredentials`, `maxCredentials`, `allowedTypes` and either `issuers` or
   `trustList: {url, content}`. Optional members are `inputCommitment` and `checks`
   (`validityTime` and `earliestCreated` in milliseconds, `holderBinding` as a list of
-  issuers where an empty list binds all, `status: {accepted, allowMissing}`). `from` and
+  issuers where an empty list binds all, `status: {accepted, allowMissing}`,
+  `signedStatus: {maxAgeSeconds, lists: [{issuer, summary}]}` with the position of the issuer
+  and the exact text that it signed, `pseudonym: {label, uses}` and `conditions` as a list
+  of names). `from` and
   `until` are seconds. Set `allowedTypes` to `["https://licensing.example/vocab#DrivingLicence"]`.
-  Parse `explainTemplate(JSON.stringify(template))` for `encodedBytes`, `firstFailure`
-  and `publicTail`, which is true if the verifier evaluates the final expressions itself.
+  Parse `explainTemplate(JSON.stringify(template))` for `encodedBytes`, `firstFailure`,
+  the `conditions` that the query needs, and `publicTail`, which is true if the verifier
+  evaluates the final expressions itself.
 - JSON binary members use multibase `u`. Encode the bytes from `pinIssuers` for
   `trustList.content`. Pass the raw bytes to `readPinned` and `restorePinned`.
   Native issuers encode keys, credentials and registrations with `wire::encode_*`.
+- To sign data in JavaScript, call `issueCredentials(schema, method, seed, documents)` with a
+  tag such as `LICENCE3`, a random 32-byte seed and N-Triples documents of one issuer in the
+  [signed-table profile](../merkle-credentials/SKILL.md#signed-tables). Each document needs one
+  root with the types `cred:VerifiableCredential` and `DrivingLicence`. Parse the result for
+  `issuers` and `credentials`. Every call starts a new registry, so sign all documents of a
+  registry together. `minRegistry` counts them.
 - `Refused` is the holder's only error for a request. Keep verifier diagnostics local.
 
 ### General exact queries
@@ -598,7 +622,7 @@ Use the [setup, credential and result guide](references/exact-queries.md) for ea
 
 A presentation shows that the data met the listed conditions, and a refusal can mean that it did not. The verifier must therefore name the conditions in the request, and the consent callback receives the proved list in `Evidence::conditions`.
 
-Read `Plan::conditions()` or `Plan::explain(query, slots, max_results, schema).conditions`. Set `request.checks.conditions` to exactly that list. The canonical order is `no-blank-key`, `short-iri`, `short-text`, `total-range`. An empty list omits `dataConditions`. See [which rows each condition checks](references/exact-queries.md#data-conditions).
+Read `Plan::conditions()` or `Plan::explain(query, slots, max_results, schema).conditions`. Set `request.checks.conditions` to exactly that list. The canonical order is `few-rows`, `no-blank-key`, `short-iri`, `short-text`, `total-range`. An empty list omits `dataConditions`. See [which rows each condition checks](references/exact-queries.md#data-conditions).
 Use `Inputs { allow_conditions: true, ..Default::default() }` with `prove_many` or `present_many` only after authorizing the conditions. Keep `Error::OutsideConditions(condition)` private. It precedes consent and the scheduled service reports only a refusal. The comparison adapter uses `Wallet::allow_conditions` and returns the list in `AnswerPresentation::conditions`.
 
 ### Query profile

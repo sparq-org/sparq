@@ -282,6 +282,7 @@ struct Env<'a> {
 impl Env<'_> {
     /// Charges one call of [`compact_element`].
     fn visit(&self) -> Result<(), JsonLdError> {
+        budget::poll()?;
         let left = self.visits.get();
         if left == 0 {
             return Err(JsonLdError::with_detail(
@@ -782,7 +783,7 @@ fn compact_element(
 
     let mut entries: Vec<(&str, &Json)> = members.iter().map(|(k, v)| (k.as_str(), v)).collect();
     if env.options.ordered {
-        entries.sort_by(|a, b| a.0.cmp(b.0));
+        crate::sort::sort_by(&mut entries, |a, b| a.0.cmp(b.0));
     }
 
     for (key, expanded_value) in entries {
@@ -1769,31 +1770,37 @@ fn value_compact(cur: &Ctx, active_property: Option<&str>, value: &Json, index_k
 // ---------------------------------------------------------------------------
 
 /// The spec's **add value** helper: adds `value` to `obj[key]`, promoting to (or
-/// creating) an array per `as_array`, and flattening array values element-wise.
+/// creating) an array per `as_array`, and flattening array values element-wise. It looks `key` up
+/// once, however many values there are.
 fn add_value(obj: &mut Json, key: &str, value: Json, as_array: bool) {
-    if as_array {
-        match obj.get_mut(key) {
-            None => obj.set(key, Json::Arr(Vec::new())),
-            Some(Json::Arr(_)) => {}
-            Some(existing) => {
-                let e = std::mem::replace(existing, Json::Arr(Vec::new()));
-                *existing = Json::Arr(vec![e]);
+    fn add(slot: &mut Option<Json>, value: Json) {
+        if let Json::Arr(items) = value {
+            return items.into_iter().for_each(|v| add(slot, v));
+        }
+        *slot = Some(match slot.take() {
+            None => value,
+            Some(Json::Arr(mut items)) => {
+                items.push(value);
+                Json::Arr(items)
             }
-        }
+            Some(existing) => Json::Arr(vec![existing, value]),
+        });
     }
-    if let Json::Arr(items) = value {
-        for v in items {
-            add_value(obj, key, v, false);
-        }
-        return;
+    let Json::Obj(members) = obj else { return };
+    let at = members.iter().position(|(k, _)| k == key);
+    let mut slot = at.map(|at| std::mem::take(&mut members[at].1));
+    if as_array {
+        slot = Some(match slot {
+            None => Json::Arr(Vec::new()),
+            Some(items @ Json::Arr(_)) => items,
+            Some(existing) => Json::Arr(vec![existing]),
+        });
     }
-    match obj.get_mut(key) {
-        None => obj.set(key, value),
-        Some(Json::Arr(items)) => items.push(value),
-        Some(existing) => {
-            let e = std::mem::replace(existing, Json::Arr(Vec::new()));
-            *existing = Json::Arr(vec![e, value]);
-        }
+    add(&mut slot, value);
+    match (at, slot) {
+        (Some(at), Some(slot)) => members[at].1 = slot,
+        (None, Some(slot)) => members.push((key.to_string(), slot)),
+        (_, None) => {}
     }
 }
 

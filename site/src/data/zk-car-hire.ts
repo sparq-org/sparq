@@ -64,13 +64,12 @@ export const DISCLOSURE: DisclosureRow[] = [
   },
 ];
 
-/** The circuit family that composes the full manifest (gate counts are the measured
- *  `bb gates -s ultra_honk` snapshot — non-canonical, for scale only). The age-gate
- *  member (`filter_int`) is the one this page proves LIVE in your tab. */
+/** The circuit family that composes the full manifest. `name` is the compiled member, and
+ *  the page looks its gate count up in zk-circuit-costs.json. The age-gate member
+ *  (`filter_int`) is the one this page proves LIVE in your tab. */
 export interface CircuitRow {
   name: string;
   role: string;
-  gates: number;
   live: boolean;
 }
 
@@ -78,37 +77,31 @@ export const CIRCUIT_FAMILY: CircuitRow[] = [
   {
     name: "filter_int_d2",
     role: "age ≥ 25 over the hidden integer age — proven live on this page",
-    gates: 17416,
     live: true,
   },
   {
     name: "scan_k2_n64_r8",
     role: "BGP scan over each committed credential graph",
-    gates: 34821,
     live: false,
   },
   {
     name: "join_eq_na16_nb16",
     role: "both credentials share one holder, without disclosing who",
-    gates: 7025,
     live: false,
   },
   {
     name: "hidden_issuer_d4",
     role: "signed by a trusted issuer, without revealing which key",
-    gates: 24452,
     live: false,
   },
   {
     name: "revoke_unset_d10",
     role: "the licence is not revoked, at a hidden status-list index",
-    gates: 899,
     live: false,
   },
   {
     name: "holder_pok",
     role: "the presenter possesses the bound holder key",
-    gates: 10334,
     live: false,
   },
 ];
@@ -200,7 +193,7 @@ export const PUBLIC_INPUT_LABELS = [
   "operand_enc (committed age-term anchor)",
   "op = 3 (≥)",
   "bound = 25",
-  "expected (the verdict)",
+  "expected = true (the claim)",
 ];
 
 /** [OPUS-4.8] sq-1s2 — the plain-language "what each circuit-family member proves"

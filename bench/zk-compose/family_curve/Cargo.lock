@@ -1009,7 +1009,7 @@ checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
 name = "sparq-canon"
-version = "0.1.10"
+version = "0.2.1"
 dependencies = [
  "base16ct",
  "digest 0.10.7",
@@ -1026,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-core"
-version = "0.1.10"
+version = "0.2.1"
 dependencies = [
  "hashbrown 0.17.1",
  "memchr",
@@ -1035,12 +1035,13 @@ dependencies = [
  "oxttl 0.2.3",
  "rayon",
  "rustc-hash",
+ "sparq-jsonld",
  "sparq-spargebra",
 ]
 
 [[package]]
 name = "sparq-engine"
-version = "0.1.10"
+version = "0.2.1"
 dependencies = [
  "md-5",
  "oxiri",
@@ -1059,7 +1060,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld"
-version = "0.1.10"
+version = "0.2.1"
 
 [[package]]
 name = "sparq-spargebra"
@@ -1075,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.1.10"
+version = "0.2.1"
 dependencies = [
  "hashbrown 0.17.1",
  "oxrdf 0.3.3",
@@ -1086,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk"
-version = "0.1.10"
+version = "0.2.1"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -1107,7 +1108,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-compose"
-version = "0.1.10"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "libc",

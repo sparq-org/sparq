@@ -31,10 +31,15 @@ pub mod cs;
 mod cs_gate;
 mod dataset;
 mod exec;
+pub use exec::answer_part::{AnswerPart, PartEnd, Position};
 pub use exec::is_builtin_cast;
 mod query_failure;
 pub use query_failure::{BudgetExceeded, EvaluationCapacity, QueryFailure};
 mod explain;
+#[cfg(feature = "read-trace")]
+mod read_trace;
+#[cfg(feature = "read-trace")]
+pub use read_trace::{with_read_trace, GraphReads, ReadTrace};
 #[cfg(feature = "persistent-stats")]
 pub mod stats;
 // [OPUS-4.8] (sq-u4lgr, #902) Structured EXPLAIN: typed `PlanNode` plan tree + JSON +
@@ -136,7 +141,8 @@ pub use versioned_parse::{parse_versioned_query, parse_versioned_update, Version
 #[cfg(feature = "zk")]
 pub mod zk;
 pub use construct::{
-    construct, construct_ntriples, construct_ntriples_with_budget, construct_or_describe,
+    construct, construct_ntriples, construct_ntriples_prepared_with_budget,
+    construct_ntriples_with_budget, construct_or_describe,
     construct_or_describe_with_budget, construct_prepared, construct_prepared_with_budget,
     construct_prepared_with_budget_detailed,
     construct_with_budget, describe, describe_prepared, describe_prepared_with_budget,
@@ -225,7 +231,7 @@ pub mod distinct_pushdown_testing {
 
 /// Test-only surface for the streamed joins of [`query_json_stream_with_budget`]. The
 /// settings and counters belong to the current thread. NOT part of the stable query API.
-#[cfg(all(feature = "stream-joins", not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod stream_pipeline_testing {
     use crate::exec::stream_pipeline::testing::{CONFIG, STATS};
@@ -337,7 +343,8 @@ pub enum EbvSemantics {
 /// A cooperative resource budget for one query evaluation (T15 server hardening).
 ///
 /// The executor checks it at coarse sites only (operator entry, once per outer
-/// iteration of the big scan/join loops), so enforcement is approximate but cheap:
+/// iteration of the big scan/join loops, every few hundred rows of a loop that evaluates
+/// expressions or writes output), so enforcement is approximate but cheap:
 /// an unlimited budget (the default) costs nothing on the hot paths. When a limit
 /// trips, evaluation stops and the query fails with
 /// `"query budget exceeded (timeout)"` / `"query budget exceeded (max-rows)"` /
@@ -360,7 +367,8 @@ pub struct QueryBudget {
     pub deadline: Option<std::time::Instant>,
     /// Upper bound on the rows of any materialised (intermediate or final) result.
     /// This is a *working-set* bound: a query whose intermediate result exceeds it
-    /// is refused even if a later operator (e.g. LIMIT) would have shrunk it.
+    /// is refused even if a later operator (e.g. LIMIT) would have shrunk it. The triples of
+    /// a CONSTRUCT or DESCRIBE are such a result too.
     /// If a faster plan exceeds this or `max_bytes`, a repeatable query retries
     /// once with the ordinary plan before emitting output. Queries containing
     /// SERVICE or calls to registered functions or aggregates run only once.
@@ -374,13 +382,19 @@ pub struct QueryBudget {
     /// the estimated heap footprint of the id-level working set: `rows × width ×
     /// size_of::<Id>()` for each materialised intermediate, PLUS the bytes of any
     /// query-computed terms (BIND / aggregate / CONSTRUCT scratch) interned into the
-    /// per-query local vocabulary. Checked cooperatively at the same coarse sites as
+    /// per-query local vocabulary, and of the triples of a CONSTRUCT or DESCRIBE. Checked cooperatively at the same coarse sites as
     /// `max_rows` (operator entry / per outer-loop iteration); a query whose estimate
     /// crosses it aborts with `"query budget exceeded (max-bytes)"`. The estimate is a
     /// portable LOWER bound on real heap (it ignores allocator overhead and `SmallVec`
     /// inline storage), so it is conservative in the SAME direction `max_rows` is — a blunt
     /// anti-OOM ceiling, not an exact RSS quota. `None` (the default) disables it; it
     /// composes with `max_rows` (whichever trips first aborts).
+    ///
+    /// Computed strings are bounded even when this is `None`: one string to 64 MiB, a computed
+    /// regular expression to 16 KiB, and the strings held at once to 1 GiB (the first 128 bytes
+    /// of each are not counted; repeated constants of a CONSTRUCT template are). A function
+    /// that would cross a bound fails the query with the same `max-bytes` error before it
+    /// allocates the string. Setting `max_bytes` replaces both defaults, up or down.
     pub max_bytes: Option<usize>,
     /// Inclusive year range for temporal evaluation and construction.
     /// With `None`, canonical date comparisons also support years beyond the
@@ -1004,6 +1018,8 @@ pub fn ask_view_with_budget(v: &DatasetView, sparql: &str, budget: &QueryBudget)
 /// clause lists cannot be opened from its store. Boxed so that `None` moves a pointer through the
 /// `Result` rather than a whole `Graph`.
 pub(crate) fn active_dataset(graph: &Graph, q: &Query) -> Result<Option<Box<Graph>>, String> {
+    #[cfg(feature = "read-trace")]
+    read_trace::query(q);
     q.dataset()
         .map(|ds| dataset::build_active(graph, ds).map(Box::new))
         .transpose()
@@ -1655,6 +1671,48 @@ pub fn query_json_stream_prepared_with_budget(
             }
             _ => Err("only SELECT and ASK queries are supported".into()),
         }
+    })
+}
+
+/// Passes one part of a SELECT answer in SPARQL JSON to `sink`: the rows after `after`, until the
+/// answer or the budget ends. `max_rows` limits the rows of the part, but not the evaluation.
+///
+/// Where [`query_json_stream_prepared_with_budget`] fails at a row, byte or time limit, a part that
+/// has rows ends there and says where the next one starts. `close` returns the text that follows
+/// the last row, such as `]}}`.
+///
+/// Each part evaluates the query again. The rows of earlier parts are passed over and compared, so
+/// that the parts together are the complete answer in its order.
+pub fn query_json_part_prepared_with_budget(
+    graph: &Graph,
+    prepared: &PreparedQuery,
+    budget: &QueryBudget,
+    after: Position,
+    max_rows: Option<usize>,
+    mut close: impl FnMut(&AnswerPart) -> String,
+    mut sink: impl FnMut(String) -> std::ops::ControlFlow<()>,
+) -> Result<AnswerPart, String> {
+    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
+    let q = prepared.query_for_budget(budget);
+    let Query::Select { pattern, .. } = q else {
+        return Err("only SELECT queries can be answered in parts".into());
+    };
+    let active = active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
+    let _view_scope = view_scope(&active);
+    let repeatable = exec::budget::repeatable(budget, q);
+    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+        let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
+        let max_rows = max_rows.into_iter().chain(budget.max_rows).min();
+        let mut part = exec::answer_part::Part::new(after, max_rows, pattern);
+        exec::answer_part::eval_select_json_part(
+            graph,
+            pattern,
+            JSON_CHUNK_BYTES,
+            &mut part,
+            &mut close,
+            &mut sink,
+        )
     })
 }
 

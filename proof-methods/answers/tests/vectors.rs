@@ -568,6 +568,93 @@ fn json_and_v5_bind_the_same_mldsa44_verification_method() {
 }
 
 #[test]
+fn derived_json_documents_verify_in_both_suites() {
+    use sparq_zk::vc_bridge_json::parse_sd_vc_json;
+    use sparq_zk::vc_bridge_sd::ingest_disclosed_vc;
+    use sparq_zk_answers::sd::{Bbs2023, issue, issue_bbs};
+
+    let url = "https://www.w3.org/ns/credentials/v2";
+    let contexts = [(
+        url,
+        include_str!("../../../crates/sparq-vc/tests/api-fixtures/contexts/credentials-v2.jsonld"),
+    )];
+    let doc = parse(concat!(
+        "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n",
+        "<urn:vc> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n",
+        "<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n",
+        "<urn:subject> <urn:city> \"London\" .\n",
+        "<urn:subject> <urn:birthDate> \"1990-01-01\" .\n",
+    ));
+    let shown = |t: &Triple| {
+        matches!(
+            t.predicate.as_str().rsplit(['#', ':']).next(),
+            Some("city" | "credentialSubject")
+        )
+    };
+    let (method, created) = ("urn:issuer#key", Some("2026-01-01T00:00:00Z"));
+    let ecdsa = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+    let bbs = sparq_zkrdf::bbs::SecretKey::generate();
+    let bbs_verifier = Bbs2023 {
+        presentation_header: b"request",
+    };
+    let ecdsa_base = issue(&doc, method, created, &ecdsa).unwrap();
+    let bbs_base = issue_bbs(&doc, method, created, &bbs).unwrap();
+    let ecdsa_key = ecdsa.verifying_key().to_sec1_point(true);
+    for (suite, verifier, key, derived, base) in [
+        (
+            SdCryptosuite::EcdsaSd2023,
+            &EcdsaSd2023 as &dyn SelectiveDisclosureVerifier,
+            ecdsa_key.as_bytes().to_vec(),
+            ecdsa_base.derive(shown).unwrap().signature,
+            &ecdsa_base.proof_value,
+        ),
+        (
+            SdCryptosuite::Bbs2023,
+            &bbs_verifier,
+            bbs.public_key().to_bytes().to_vec(),
+            bbs_base.derive_bbs(b"request", shown).unwrap().signature,
+            &bbs_base.proof_value,
+        ),
+    ] {
+        // The holder's document has the disclosed statements only.
+        let vc = serde_json::json!({
+            "@context": [url, {"city": "urn:city"}],
+            "id": "urn:vc", "type": "VerifiableCredential", "issuer": "urn:issuer",
+            "credentialSubject": {"id": "urn:subject", "city": "London"},
+            "proof": {
+                "type": "DataIntegrityProof", "cryptosuite": suite.token(),
+                "created": created, "verificationMethod": method,
+                "proofPurpose": "assertionMethod",
+                "proofValue": format!("u{}", URL_SAFE_NO_PAD.encode(&derived))
+            }
+        });
+        let ingest = |vc: &serde_json::Value| {
+            let envelope = parse_sd_vc_json(&vc.to_string(), &contexts).unwrap();
+            assert_eq!(envelope.verification_method, method);
+            ingest_disclosed_vc(
+                oxrdf::NamedNode::new("urn:vc").unwrap(),
+                &envelope.presentation(&key),
+                verifier,
+                1u64.into(),
+            )
+        };
+        let ingested = ingest(&vc).unwrap();
+        assert_eq!(ingested.source_cryptosuite, suite);
+        assert_eq!(ingested.commitment.leaves.len(), 4);
+        for (path, value) in [
+            ("/credentialSubject/city", "Paris"),
+            ("/proof/created", "2026-01-02T00:00:00Z"),
+            // The issuer's base proof also decodes, and the verifier refuses it.
+            ("/proof/proofValue", base),
+        ] {
+            let mut changed = vc.clone();
+            *changed.pointer_mut(path).unwrap() = value.into();
+            assert!(ingest(&changed).is_err(), "{suite:?} {path}");
+        }
+    }
+}
+
+#[test]
 fn rdfc_and_jwt_signature_bytes() {
     let key = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
     let document = parse("<urn:s> <urn:p> <urn:o> .\n");

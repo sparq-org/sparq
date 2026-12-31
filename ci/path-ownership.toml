@@ -96,7 +96,9 @@ wasm = [
   "sparq-shacl-wasm",
   "sparq-dl-wasm",
   "sparq-zk-exact-wasm",
+  "sparq-mpc-wasm",
   "sparq-policy-wasm",
+  "sparq-n3js-wasm",
   "sparq-introspect",
   "sparq-solid",
   # [FABLE-5] sq-98c: rlib-only wasm smoke — memmap2 target-gated out on wasm32.
@@ -354,18 +356,21 @@ crates = ["sparq-conformance"]
 pattern = "fuzz/seeds/**"
 crates = ["sparq-conformance", "sparq-canon", "sparq-reason"]
 
-# [FABLE-5] sq-1s2.4 (PR #3622): the browser age-gate's precomputed `operand_enc`
-# anchors, read at runtime by sparq-zk-compose's build-time drift guard
-# (tests/site_age_enc_drift.rs) which pins the committed site constants against the
-# native encode_int_literal encoder. FIRST-MATCH-WINS: these two file entries sit
-# BEFORE the `site/**` safe entry below, so an anchor edit re-runs the drift guard
-# while the rest of site/ stays inert for the Rust matrix.
+# The site's age encodings, which sparq-zk-compose's tests/site_age_enc_drift.rs checks
+# against the native encoder. Matched before the site/** safe entry (first match wins).
 [[map]]
-pattern = "site/src/lib/zk-prover.ts"
+pattern = "site/src/data/zk-age-operand-enc.generated.json"
+crates = ["sparq-zk-compose"]
+
+# The website's copies of the gate counts. sparq-zk-compose's tests/gate_count.rs runs
+# bench/zk-compose/scripts/gate_files.py, which compares them with the snapshot. Matched
+# before the site/** safe entry (first match wins).
+[[map]]
+pattern = "site/src/data/zk-circuit-costs.json"
 crates = ["sparq-zk-compose"]
 
 [[map]]
-pattern = "site/scripts/capture-zk-manifest.mjs"
+pattern = "site/src/data/zk-sparql-catalog.generated.json"
 crates = ["sparq-zk-compose"]
 
 # The recorded CLI sessions the website replays; sparq-cli's tests/site_walkthrough.rs
@@ -716,9 +721,9 @@ crates = ["sparq-conformance"]
 pattern = "scripts/fetch-odrl-suite.sh"
 crates = ["sparq-policy"]
 
-# The generator behind sparq-shaclc's vendored parser artefacts and the SHA pin its
-# provenance-drift test asserts against: a change to the generator is a change to what
-# that test would expect after a regeneration.
+# The generator behind the vendored parser artefacts of sparq-shaclc and sparq-reason, and
+# the SHA pin their provenance tests assert against: a change to the generator is a change
+# to what those tests would expect after a regeneration.
 [[map]]
 pattern = "scripts/regen-shuttle-parsers.sh"
-crates = ["sparq-shaclc"]
+crates = ["sparq-shaclc", "sparq-reason"]

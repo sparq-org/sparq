@@ -49,6 +49,7 @@
 #                                   resolved versions are ALWAYS logged for provenance
 #   BEIR_VENV_DIR=/root/beir-venv / SENTINEL_DIR=/root   overridden ONLY by the
 #                                   hermetic self-test (test_beir_gather_sentinel.sh)
+#   BEIR_CONSOLE=/dev/console      log mirror, redirected by the self-test
 set -uo pipefail   # NOT -e: one failed cut/provision step must never kill the gather
 
 # DEFINE HOME/USER/LOGNAME BEFORE ANYTHING ELSE — cloud-init's root
@@ -65,9 +66,10 @@ export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 
 # Mirror all output to the serial console — the only zero-dependency telemetry channel
 # on a self-terminating box (`aws ec2 get-console-output`). Best-effort: fall through
-# untee'd when /dev/console is not writable (a local test run).
-if [ -w /dev/console ] 2>/dev/null; then
-  exec > >(tee -a /dev/console) 2>&1
+# untee'd when the console is not writable.
+BEIR_CONSOLE="${BEIR_CONSOLE:-/dev/console}"
+if [ -w "$BEIR_CONSOLE" ] 2>/dev/null; then
+  exec > >(tee -a "$BEIR_CONSOLE") 2>&1
 fi
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
