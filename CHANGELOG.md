@@ -387,6 +387,11 @@ Only container images were published. Use 0.2.1.
 - **sparq-geo:** set operations and buffers of polygons whose sides nearly coincide and
   cross each other are an ordinary error instead of running without an end.
 
+- **Workbench:** a triple term in a stream result no longer closes the whole workbench. Shape
+  files keep their own blank nodes, so two files that both use `_:p` are no longer mixed. Two
+  files with the same name are both imported, the message about a faulty N3 rule names its file,
+  and a JSON-LD export says when it cannot keep triple terms.
+
 - **sparq-core, sparq-cli, sparq-wasm:** Turtle, TriG, N-Triples and N-Quads with triple
   terms nested more than 128 deep are an ordinary error from every loader. Before, some
   loaders overflowed the stack, which ended the process or broke the WebAssembly instance.
