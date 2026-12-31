@@ -6,6 +6,8 @@ use sparq_core::dict::{Dict, Id};
 use std::io::Read;
 use std::time::Instant;
 
+mod args;
+mod input;
 #[cfg(feature = "reason-profile")]
 mod reason_profile;
 // (sq-lsp7k.8) Materializing tabular→RDF import (CSV direct mapping + the R2RML
@@ -416,16 +418,21 @@ fn cmd_bench_remap(args: &[String]) {
 /// see precisely where each part plateaus. On a many-core box pass e.g. `1,2,4,8,16,32,64,128,192`.
 ///   sparq-cli scaling `<data-file>` `<format>` `<queries-dir>` [threads=auto] [iters=3]
 fn cmd_scaling(args: &[String]) {
+    const SCALING_USAGE: &str =
+        "sparq-cli scaling <data-file> <format> <queries-dir> [threads=1,2,4,8,…] [iters=3]";
+    args::at_most(args, 5, SCALING_USAGE);
     let (path, format, qdir) = match (args.get(2), args.get(3), args.get(4)) {
         (Some(p), Some(f), Some(d)) => (p.clone(), f.clone(), d.clone()),
         _ => {
-            eprintln!("usage: sparq-cli scaling <data-file> <format> <queries-dir> [threads=1,2,4,8,…] [iters=3]");
+            eprintln!("usage: {SCALING_USAGE}");
             std::process::exit(2);
         }
     };
     let threads: Vec<usize> = match args.get(5) {
         Some(s) => {
-            let mut v: Vec<usize> = s.split(',').filter_map(|t| t.trim().parse().ok()).filter(|&n| n >= 1).collect();
+            let count =
+                |t: &str| args::number(Some(&t.trim().to_owned()), 1, "threads", SCALING_USAGE);
+            let mut v: Vec<usize> = s.split(',').map(count).collect();
             v.dedup();
             v
         }
@@ -443,11 +450,7 @@ fn cmd_scaling(args: &[String]) {
             v
         }
     };
-    let iters: usize = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(3);
-    if threads.is_empty() {
-        eprintln!("no valid thread counts");
-        std::process::exit(2);
-    }
+    let iters = args::number(args.get(6), 3, "iters", SCALING_USAGE);
     let base = threads[0];
     eprintln!(
         "scaling sweep: threads={threads:?} iters={iters}  (efficiency = speedup ÷ (threads/{base}); 1.0 = linear)"
@@ -536,15 +539,21 @@ fn cmd_scaling(args: &[String]) {
 ///   full   — + collect triples and build the permutation indexes; capped.
 /// Reports triples/s and extrapolates to full Wikidata truthy (~8.0B triples).
 fn cmd_ingest(args: &[String]) {
+    const USAGE: &str = "sparq-cli ingest <file[.gz|.bz2|.zst]> [parse|intern|full] [max_millions]";
+    args::at_most(args, 3, USAGE);
     let path = match args.get(2) {
         Some(p) => p.clone(),
         None => {
-            eprintln!("usage: sparq-cli ingest <file[.gz|.bz2|.zst]> [parse|intern|full] [max_millions]");
+            eprintln!("usage: {USAGE}");
             std::process::exit(2);
         }
     };
     let mode = args.get(3).map(String::as_str).unwrap_or("parse");
-    let cap: u64 = args.get(4).and_then(|s| s.parse::<u64>().ok()).map(|m| m * 1_000_000).unwrap_or(u64::MAX);
+    if !matches!(mode, "parse" | "intern" | "full") {
+        args::refuse(&format!("unknown mode '{mode}'"), USAGE);
+    }
+    let cap = args::number(args.get(4), usize::MAX, "max_millions", USAGE);
+    let cap = (cap as u64).saturating_mul(1_000_000);
 
     let reader = open_reader(&path).unwrap_or_else(|e| {
         eprintln!("open {path}: {e}");
@@ -711,6 +720,7 @@ fn with_emit_v2<R>(_v2: bool, f: impl FnOnce() -> R) -> R {
 /// `SPQCPRM1` (opt-in `spqcprm2` builds only; see the emit-flag notes above).
 fn cmd_save(args: &[String]) {
     let (args, v2) = take_emit_v2(args, SAVE_USAGE);
+    args::at_most(&args, 4, SAVE_USAGE);
     let (path, format, dir) = match (args.get(2), args.get(3), args.get(4)) {
         (Some(p), Some(f), Some(d)) => (p.as_str(), f.as_str(), d.as_str()),
         _ => {
@@ -718,7 +728,7 @@ fn cmd_save(args: &[String]) {
             std::process::exit(2);
         }
     };
-    let compressed = args.get(5).map(String::as_str) == Some("compressed");
+    let compressed = args::switch(args.get(5), "compressed", SAVE_USAGE);
     if v2 && !compressed {
         eprintln!("error: --format-v2 selects the SPQCPRM2 *compressed*-permutation format; add the `compressed` positional\nusage: {}", SAVE_USAGE);
         std::process::exit(2);
@@ -736,8 +746,8 @@ fn cmd_save(args: &[String]) {
         std::process::exit(1);
     });
     eprintln!(
-        "saved {} triples to {dir}{} in {:.3}s",
-        g.len(),
+        "saved {} to {dir}{} in {:.3}s",
+        input::size(&g),
         match (compressed, v2) {
             (true, true) => " (compressed perms, SPQCPRM2)",
             (true, false) => " (compressed perms)",
@@ -788,8 +798,8 @@ fn cmd_recompress(args: &[String]) {
     // Only claim a format when the FLAG chose it: an `SPARQ_EMIT_FORMAT=v2` process writes V2
     // without the flag, so an unconditional "(SPQCPRM1)" here would be a false report.
     eprintln!(
-        "recompressed {} triples {src} -> {dst}{} in {:.3}s",
-        g.len(),
+        "recompressed {} {src} -> {dst}{} in {:.3}s",
+        input::size(&g),
         if v2 { " (SPQCPRM2)" } else { "" },
         t.elapsed().as_secs_f64()
     );
@@ -830,7 +840,7 @@ fn cmd_compact(args: &[String]) {
             eprintln!("open error ({dir}): {e}");
             std::process::exit(1);
         });
-    let before = g.len();
+    let before = input::size(&g);
     let t = Instant::now();
     // (sq-x32t) ERASURE-GRADE vacuum: atomic, crash-safe rewrite of the on-disk store
     // to only the live triples + a fresh dictionary (so orphaned term VALUES are purged too) +
@@ -840,11 +850,11 @@ fn cmd_compact(args: &[String]) {
         eprintln!("compact error ({dir}): {e}");
         std::process::exit(1);
     });
-    let after = g.len();
-    // `len` is invariant across compaction (the live set is preserved exactly); print it as a
+    let after = input::size(&g);
+    // The size is invariant across compaction (the live set is preserved exactly); print it as a
     // round-trip sanity signal, not as a deletion count (the purged data was already retracted).
     eprintln!(
-        "compacted {dir}: {} live triples (was {before}) in {:.3}s — superseded/erased data physically removed from the on-disk WAL history",
+        "compacted {dir}: {} live (was {before}) in {:.3}s — superseded/erased data physically removed from the on-disk WAL history",
         after,
         t.elapsed().as_secs_f64()
     );
@@ -853,25 +863,12 @@ fn cmd_compact(args: &[String]) {
 /// Infers an RDF input format from a path, after removing one compression extension.
 #[cfg(feature = "diff")]
 fn diff_format(path: &str) -> &'static str {
-    let lower = path.to_ascii_lowercase();
-    let (uncompressed, _) = sparq_codec::split_extension(&lower);
-    match std::path::Path::new(uncompressed)
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-    {
-        Some("nt" | "ntriples") => "ntriples",
-        Some("ttl" | "turtle") => "turtle",
-        Some("nq" | "nquads") => "nquads",
-        Some("trig") => "trig",
-        Some("jsonld") => "jsonld",
-        Some("rdf" | "owl") => "rdfxml",
-        _ => {
-            eprintln!(
-                "cannot infer RDF format from `{path}`; expected .nt, .ttl, .nq, .trig, .jsonld, .rdf, or .owl (optionally compressed)"
-            );
-            std::process::exit(2);
-        }
-    }
+    input::format_of_name(path).unwrap_or_else(|| {
+        eprintln!(
+            "cannot infer RDF format from `{path}`; expected .nt, .ttl, .nq, .trig, .jsonld, .rdf, or .owl (optionally compressed)"
+        );
+        std::process::exit(2);
+    })
 }
 
 /// Renders every triple in a loaded RDF document as a canonical set of N-Triples lines.
@@ -947,31 +944,24 @@ fn cmd_diff(args: &[String]) {
 /// distinct terms; SPARQ_DICT_SPILL_DISK_FLOOR_MB (default 1024) aborts before filling the
 /// disk. Output is byte-identical. See research/external-dictionary.md.
 fn cmd_build(args: &[String]) {
+    const USAGE: &str = "sparq-cli build <file[.gz|.bz2|.zst]> <format> <dir> [chunk_millions]\n  \
+         (set SPARQ_BUILD_COMPRESSED=1 to write block-compressed perms directly, no recompress pass)";
+    args::at_most(args, 4, USAGE);
     let (path, format, dir) = match (args.get(2), args.get(3), args.get(4)) {
         (Some(p), Some(f), Some(d)) => (p.as_str(), f.as_str(), d.as_str()),
         _ => {
             // sq-vkz7: `SPARQ_BUILD_COMPRESSED=1` makes the external build emit
             // block-compressed (SPQCPRM1) perms in ONE pass — skipping a later `recompress`.
-            eprintln!(
-                "usage: sparq-cli build <file[.gz|.bz2|.zst]> <format> <dir> [chunk_millions]\n  \
-                 (set SPARQ_BUILD_COMPRESSED=1 to write block-compressed perms directly, no recompress pass)"
-            );
+            eprintln!("usage: {USAGE}");
             std::process::exit(2);
         }
     };
-    // `build` calls Graph::build_external directly (not load_quiet), which shares
-    // the same Turtle catch-all — so reject an unknown format here too (bug sq-q50l). HDT is
-    // not a build target (build streams text formats), so it is excluded from the accepted set.
-    if !is_known_format(format) || format == "hdt" {
-        die_unknown_format(format);
+    let format = input::rdf_format(format);
+    // `build` streams its input, which HDT and JSON-LD do not allow.
+    if matches!(format, "hdt" | "jsonld") {
+        args::refuse(&format!("build cannot read {format}; use save"), USAGE);
     }
-    let chunk = args.get(5).and_then(|s| s.parse::<usize>().ok()).unwrap_or(16) * 1_000_000;
-
-    let reader = open_reader(path).unwrap_or_else(|e| {
-        eprintln!("open {path}: {e}");
-        std::process::exit(1);
-    });
-    let reader = std::io::BufReader::with_capacity(1 << 22, reader);
+    let chunk = args::number(args.get(5), 16, "chunk_millions", USAGE).saturating_mul(1_000_000);
 
     let t = Instant::now();
     // (sq-5atq) Quad formats (N-Quads / TriG) build OUT-OF-CORE *with* their named
@@ -979,11 +969,30 @@ fn cmd_build(args: &[String]) {
     // on-disk layout `save_named` emits) — a default-graph-only `build_external` would silently
     // FLATTEN every quad into the default graph, losing the dataset's named graphs (the PSS
     // shape). Triple formats keep the existing single-graph external path unchanged.
-    let build_result = match format {
-        "nquads" | "n-quads" | "trig" | "application/trig" => {
-            sparq_core::Graph::build_external_quads(reader, format, std::path::Path::new(dir), chunk)
+    let build = |base: Option<&str>| {
+        let reader = open_reader(path).unwrap_or_else(|e| {
+            eprintln!("open {path}: {e}");
+            std::process::exit(1);
+        });
+        // On the first line, so that the line numbers of errors stay right.
+        let base = base.map_or(String::new(), |base| format!("@base <{base}> . "));
+        let reader = std::io::Cursor::new(base).chain(reader);
+        let reader = std::io::BufReader::with_capacity(1 << 22, reader);
+        match format {
+            "nquads" | "trig" => sparq_core::Graph::build_external_quads(
+                reader,
+                format,
+                std::path::Path::new(dir),
+                chunk,
+            ),
+            _ => {
+                sparq_core::Graph::build_external(reader, format, std::path::Path::new(dir), chunk)
+            }
         }
-        _ => sparq_core::Graph::build_external(reader, format, std::path::Path::new(dir), chunk),
+    };
+    let build_result = match format {
+        "turtle" | "trig" => input::with_base(path, format, build),
+        _ => build(None),
     };
     build_result.unwrap_or_else(|e| {
         eprintln!("build error: {e}");
@@ -1155,23 +1164,19 @@ fn cmd_compare_compress(args: &[String]) {
             let mut len = 0;
             for _ in 0..5 {
                 let t = Instant::now();
-                len = sparq_engine::query_json(g, q).map(|s| s.len()).unwrap_or(0);
+                len = sparq_engine::query_json(g, q)
+                    .unwrap_or_else(|e| die_query(e))
+                    .len();
                 best = best.min(t.elapsed().as_secs_f64() * 1e3);
             }
             (len, best)
         };
-        let (rn, rt) = bench(&raw_reload(path, format));
+        let (rn, rt) = bench(&load_quiet_raw(path, format));
         let (cn, ct) = bench(&cmp);
         println!("  raw        : {rn} bytes of JSON in {rt:.3} ms");
         println!("  compressed : {cn} bytes of JSON in {ct:.3} ms  ({:.2}x raw)", ct / rt);
         assert_eq!(rn, cn, "compressed returned different JSON length!");
     }
-}
-
-/// Reloads a fresh raw graph (the original was consumed by `into_compressed`).
-fn raw_reload(path: &str, format: &str) -> sparq_core::Graph {
-    let text = std::fs::read_to_string(path).unwrap();
-    sparq_core::Graph::load_str(&text, format).unwrap()
 }
 
 /// All reasoning profiles produce dictionary IDs before any query indexes are built.
@@ -1200,14 +1205,7 @@ fn load_reasoned(
     profile: sparq_reason::Profile,
     materialize: impl FnOnce(sparq_reason::Profile, &mut Dict, &mut Vec<[Id; 3]>) -> usize,
 ) -> Closure {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
-        eprintln!("error reading {path}: {e}");
-        std::process::exit(1);
-    });
-    let (mut dict, mut triples) = sparq_core::Graph::parse_to_triples(&text, format).unwrap_or_else(|e| {
-        eprintln!("parse error: {e}");
-        std::process::exit(1);
-    });
+    let (mut dict, mut triples) = input::parse_triples(path, format);
     let base = triples.len();
     let t = Instant::now();
     let added = materialize(profile, &mut dict, &mut triples);
@@ -1378,18 +1376,11 @@ fn datalog_rules_arg(profile: &str) -> Option<&str> {
 #[cfg(feature = "datalog")]
 fn load_datalog(path: &str, format: &str, rules_path: &str) -> Closure {
     use sparq_reason::datalog;
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
-        eprintln!("error reading {}: {}", path, e);
-        std::process::exit(1);
-    });
     let rules_src = std::fs::read_to_string(rules_path).unwrap_or_else(|e| {
         eprintln!("error reading datalog rules {}: {}", rules_path, e);
         std::process::exit(1);
     });
-    let (mut dict, triples) = sparq_core::Graph::parse_to_triples(&text, format).unwrap_or_else(|e| {
-        eprintln!("parse error: {}", e);
-        std::process::exit(1);
-    });
+    let (mut dict, triples) = input::parse_triples(path, format);
     let program = datalog::parse_program(&mut dict, &rules_src).unwrap_or_else(|e| {
         eprintln!("datalog rule error in {}: {}", rules_path, e);
         std::process::exit(1);
@@ -1431,10 +1422,7 @@ fn load_datalog(path: &str, format: &str, rules_path: &str) -> Closure {
 
 /// Parse a Notation3 document (facts + `{…}=>{…}` rules) and run the rule closure.
 fn load_n3(path: &str) -> Closure {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
-        eprintln!("error reading {path}: {e}");
-        std::process::exit(1);
-    });
+    let text = input::read_n3(path);
     let mut dict = sparq_core::dict::Dict::new();
     let t = Instant::now();
     let triples = sparq_reason::reason_n3(&mut dict, &text).unwrap_or_else(|e| {
@@ -1462,14 +1450,7 @@ fn el_classify_parts(
     path: &str,
     format: &str,
 ) -> (sparq_core::dict::Dict, Vec<[sparq_core::dict::Id; 3]>, sparq_reason_el::Report) {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
-        eprintln!("error reading {path}: {e}");
-        std::process::exit(1);
-    });
-    let (mut dict, mut triples) = sparq_core::Graph::parse_to_triples(&text, format).unwrap_or_else(|e| {
-        eprintln!("parse error: {e}");
-        std::process::exit(1);
-    });
+    let (mut dict, mut triples) = input::parse_triples(path, format);
     let base = triples.len();
     let t = Instant::now();
     let report = sparq_reason_el::classify_graph(&mut dict, &mut triples);
@@ -1582,10 +1563,7 @@ fn cmd_reason(args: &[String]) {
         && profile.eq_ignore_ascii_case("n3")
         && args.iter().any(|a| a == "--proof")
     {
-        let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
-            eprintln!("error reading {path}: {e}");
-            std::process::exit(1);
-        });
+        let text = input::read_n3(path);
         let mut dict = sparq_core::dict::Dict::new();
         let (closure, proof) = sparq_reason::reason_n3_proof(&mut dict, &text).unwrap_or_else(|e| {
             eprintln!("n3 reasoning error: {e}");
@@ -1696,12 +1674,10 @@ fn write_closure_rows(
 /// count-only line (`<n> solutions/triples in <ms>ms`). The only difference from `query` is
 /// the data source: an mmap-backed `Graph::open` instead of an in-RAM `load`.
 fn cmd_query_mmap(args: &[String]) {
-    let (dir, sparql) = match (args.get(2), args.get(3)) {
-        (Some(d), Some(q)) => (d.as_str(), q.as_str()),
-        _ => {
-            eprintln!("usage: sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>]");
-            std::process::exit(2);
-        }
+    const USAGE: &str = "sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>]";
+    let [dir, sparql] = args::positional(args, &QUERY_FLAGS[1..], 2, USAGE)[..] else {
+        eprintln!("usage: {USAGE}");
+        std::process::exit(2);
     };
     // (sq-iwyy) Same flag surface as `query`: `--count` for the legacy count-only
     // line, `--format` for the SELECT/ASK serialisation (default table).
@@ -1718,8 +1694,8 @@ fn cmd_query_mmap(args: &[String]) {
             std::process::exit(1);
         });
     eprintln!(
-        "opened {} triples (indexes MEMORY-MAPPED) in {:.3}s | store-heap ~{:.2} GB (mmap'd perms not counted), dict ~{:.2} GB",
-        g.len(),
+        "opened {} (indexes MEMORY-MAPPED) in {:.3}s | store-heap ~{:.2} GB (mmap'd perms not counted), dict ~{:.2} GB",
+        input::size(&g),
         t.elapsed().as_secs_f64(),
         g.heap_bytes() as f64 / 1e9,
         g.dict().heap_bytes() as f64 / 1e9,
@@ -1727,44 +1703,6 @@ fn cmd_query_mmap(args: &[String]) {
     // The mmap-backed Graph borrows its on-disk permutations for the whole of `g`'s scope;
     // `emit_query_results` takes `&g` and finishes before `g` drops, so the borrow is sound.
     with_query_services(g, shapes, |g| emit_query_results(g, sparql, count_only, out_fmt));
-}
-
-/// Whether `format` is an RDF serialization this CLI accepts. Kept in lock-step
-/// with the format arms in `load_quiet` / `cmd_build` and with `sparq_core::parse_to_triples`.
-/// `parse_to_triples` falls back to Turtle for ANY unrecognised string, so the CLI must
-/// gate on this set itself to honour the "unsupported format → non-zero exit" contract.
-fn is_known_format(format: &str) -> bool {
-    // (sq-oy1f.4) JSON-LD input is recognised in the DEFAULT build (the `jsonld`
-    // feature is in the CLI default set — a maintainer-directed exception). Without the feature
-    // (`--no-default-features`) the JSON-LD parser is not linked, so the JSON-LD tokens are
-    // NOT "known" and a `jsonld` input format errors (exit 2) rather than mis-parsing as Turtle.
-    #[cfg(feature = "jsonld")]
-    if matches!(format, "jsonld" | "json-ld" | "application/ld+json") {
-        return true;
-    }
-    // RDF/XML likewise: known only when its parser is linked (`rdfxml`, in the default set).
-    #[cfg(feature = "rdfxml")]
-    if matches!(format, "rdfxml" | "rdf-xml" | "application/rdf+xml") {
-        return true;
-    }
-    matches!(
-        format,
-        "hdt"
-            | "ntriples"
-            | "n-triples"
-            | "nt"
-            | "application/n-triples"
-            | "nquads"
-            | "n-quads"
-            | "nq"
-            | "application/n-quads"
-            | "trig"
-            | "application/trig"
-            | "turtle"
-            | "ttl"
-            | "text/turtle"
-            | "application/turtle"
-    )
 }
 
 /// Report an unknown `--format` value and exit 2 (usage error).
@@ -1790,11 +1728,24 @@ fn with_named_open(graph: sparq_core::Graph) -> std::io::Result<sparq_core::Grap
 
 /// Opens a possibly compressed document as a streaming reader. gzip, bzip2 and zstd are
 /// recognised by content and decompressed on the fly: the decompressed bytes are never all held
-/// at once. `Send` lets the loaders run decompression on its own (overlapping) thread.
+/// at once. A byte order mark is left out. `Send` lets the loaders run decompression on its own
+/// (overlapping) thread.
 fn open_reader(path: &str) -> std::io::Result<Box<dyn Read + Send>> {
     #[cfg(test)]
     post_load_tests::record(post_load_tests::Event::Reader);
-    Ok(Box::new(open_noting_plain(path)?))
+    let mut reader = open_noting_plain(path)?;
+    let start = without_byte_order_mark(&mut reader)?;
+    Ok(Box::new(std::io::Cursor::new(start).chain(reader)))
+}
+
+/// The first bytes of a document, or none if they are a byte order mark.
+fn without_byte_order_mark(reader: &mut impl Read) -> std::io::Result<Vec<u8>> {
+    let mut start = Vec::new();
+    reader.take(3).read_to_end(&mut start)?;
+    if start == "\u{feff}".as_bytes() {
+        start.clear();
+    }
+    Ok(start)
 }
 
 /// Opens `path`, with a warning when its name says it is compressed and its content is not:
@@ -1807,15 +1758,20 @@ fn open_noting_plain(path: &str) -> std::io::Result<sparq_codec::Reader<std::fs:
     Ok(reader)
 }
 
-/// Whether `path` is a regular file holding uncompressed data. A pipe is left unread, and so is
+/// Whether `path` is a regular file that the loaders can read as it is: neither compressed nor
+/// with a byte order mark. A pipe is left unread, and so is
 /// a descriptor path: on some systems `/dev/stdin` shares its position with every later open.
 fn is_plain_file(path: &str) -> std::io::Result<bool> {
     let descriptor = path == "/dev/stdin"
         || path.starts_with("/dev/fd/")
         || path.starts_with("/proc/") && is_descriptor_or_device_path(std::path::Path::new(path));
-    Ok(!descriptor
-        && std::fs::metadata(path)?.is_file()
-        && open_noting_plain(path)?.codec().is_none())
+    if descriptor || !std::fs::metadata(path)?.is_file() {
+        return Ok(false);
+    }
+    let mut reader = open_noting_plain(path)?;
+    Ok(reader.codec().is_none()
+        && (!without_byte_order_mark(&mut reader)?.is_empty()
+            || std::fs::metadata(path)?.len() == 0))
 }
 
 #[cfg(test)]
@@ -1953,14 +1909,9 @@ fn load_quiet(path: &str, format: &str) -> sparq_core::Graph {
 /// [`load_quiet`] for a JSON-LD document whose relative IRIs resolve against `base`.
 #[cfg(feature = "serialize-rdf")]
 fn load_jsonld_with_base(path: &str, format: &str, base: &str) -> sparq_core::Graph {
-    if !is_known_format(format) {
-        die_unknown_format(format);
-    }
-    let mut text = String::new();
-    let g = open_reader(path)
-        .and_then(|mut r| r.read_to_string(&mut text))
-        .map_err(|e| e.to_string())
-        .and_then(|_| sparq_core::Graph::load_dataset_with_base(&text, format, base))
+    let format = input::rdf_format(format);
+    let g = input::read_text(path)
+        .and_then(|text| sparq_core::Graph::load_dataset_with_base(&text, format, base))
         .unwrap_or_else(|e| {
             eprintln!("error loading {path}: {e}");
             std::process::exit(1);
@@ -1977,15 +1928,6 @@ fn load_quiet_raw(path: &str, format: &str) -> sparq_core::Graph {
         eprintln!("error loading {path}: {e}");
         std::process::exit(1);
     };
-    // Reject an unknown format argument up-front (exit 2 = usage error).
-    // sparq-core's `parse_to_triples` treats ANY unrecognised format string as Turtle
-    // (a catch-all `_ => Turtle` arm), so without this guard a typo'd / unsupported
-    // format value would SILENTLY parse the input as Turtle and exit 0 — the opposite
-    // of the "unsupported format → non-zero exit" CLI contract (bug sq-q50l).
-    let ext_routed = path.ends_with(".hdt") || path.ends_with(".hdt.gz");
-    if !is_known_format(format) && !ext_routed {
-        die_unknown_format(format);
-    }
     // HDT archives — `hdt` as the format argument, or a `.hdt`/`.hdt.gz` file
     // extension — route through sparq-hdt (gzip is sniffed by magic bytes
     // there, so a mislabelled extension still loads). Opt-in cargo feature:
@@ -1996,41 +1938,35 @@ fn load_quiet_raw(path: &str, format: &str) -> sparq_core::Graph {
         #[cfg(not(feature = "hdt"))]
         die("HDT support is not compiled into this binary: rebuild with `cargo build -p sparq-cli --features hdt`".to_string());
     }
+    // Reject an unknown format argument (exit 2 = usage error).
+    let format = input::rdf_format(format);
     // N-Triples streams block-by-block (parallel parse, no full decompressed copy in RAM); other
     // formats need the whole document buffered for the parallel statement-splitter.
-    if matches!(format, "ntriples" | "n-triples") {
+    if format == "ntriples" {
         let reader = open_reader(path).unwrap_or_else(|e| die(e.to_string()));
-        sparq_core::Graph::load_reader_parallel(reader, format).unwrap_or_else(|e| die(e))
-    } else {
-        // N-Quads / TriG (and — sq-oy1f.4 — JSON-LD, whose `@graph` carries named
-        // graphs) load as a DATASET so GRAPH queries and full-dataset re-serialisation (`dump …
-        // jsonld`) see the named graphs instead of folding them into the default graph.
-        #[cfg(feature = "jsonld")]
-        let dataset = matches!(
-            format,
-            "nquads" | "n-quads" | "trig" | "application/trig"
-                | "jsonld" | "json-ld" | "application/ld+json"
-        );
-        #[cfg(not(feature = "jsonld"))]
-        let dataset = matches!(format, "nquads" | "n-quads" | "trig" | "application/trig");
-        // Hand the core loader the file so it can read ranges in parallel and
-        // release the input before merging dictionaries and building indexes.
-        if !dataset && is_plain_file(path).unwrap_or_else(|e| die(e.to_string())) {
-            return sparq_core::Graph::load_file(path, format)
-                .unwrap_or_else(|e| die(e.to_string()));
-        }
-        let mut bytes = Vec::new();
-        open_reader(path)
-            .and_then(|mut r| r.read_to_end(&mut bytes))
-            .unwrap_or_else(|e| die(e.to_string()));
-        let text = String::from_utf8(bytes)
-            .unwrap_or_else(|_| die("stream did not contain valid UTF-8".to_owned()));
-        if dataset {
-            sparq_core::Graph::load_dataset(&text, format).unwrap_or_else(|e| die(e))
-        } else {
-            sparq_core::Graph::load_str(&text, format).unwrap_or_else(|e| die(e))
-        }
+        return sparq_core::Graph::load_reader_parallel(reader, format).unwrap_or_else(|e| die(e));
     }
+    // Hand the core loader the file so it can read ranges in parallel and
+    // release the input before merging dictionaries and building indexes.
+    if !input::has_named_graphs(format)
+        && is_plain_file(path).unwrap_or_else(|e| die(e.to_string()))
+    {
+        return input::with_base(path, format, |base| match base {
+            Some(base) => input::read_text(path)
+                .and_then(|text| sparq_core::Graph::load_dataset_with_base(&text, format, base)),
+            None => sparq_core::Graph::load_file(path, format).map_err(|e| e.to_string()),
+        })
+        .unwrap_or_else(|e| die(e));
+    }
+    // N-Quads / TriG (and — sq-oy1f.4 — JSON-LD, whose `@graph` carries named graphs) load as a
+    // DATASET so GRAPH queries and full-dataset re-serialisation (`dump … jsonld`) see the named
+    // graphs instead of folding them into the default graph.
+    let text = input::read_text(path).unwrap_or_else(|e| die(e));
+    input::with_base(path, format, |base| match base {
+        Some(base) => sparq_core::Graph::load_dataset_with_base(&text, format, base),
+        None => sparq_core::Graph::load_dataset(&text, format),
+    })
+    .unwrap_or_else(|e| die(e))
 }
 
 fn load(path: &str, format: &str) -> sparq_core::Graph {
@@ -2039,13 +1975,14 @@ fn load(path: &str, format: &str) -> sparq_core::Graph {
     let secs = t.elapsed().as_secs_f64();
     let heap = g.heap_bytes();
     let dict = g.dict().heap_bytes();
+    let triples = g.len() + input::named_graphs(&g).1;
     eprintln!(
-        "loaded {} triples in {:.3}s ({:.2} M/s) | store ~{:.2} GB ({:.0} B/triple), dict ~{:.2} GB ({} terms, {:.0} B/term)",
-        g.len(),
+        "loaded {} in {:.3}s ({:.2} M/s) | store ~{:.2} GB ({:.0} B/triple), dict ~{:.2} GB ({} terms, {:.0} B/term)",
+        input::size(&g),
         secs,
-        g.len() as f64 / 1e6 / secs,
+        triples as f64 / 1e6 / secs,
         heap as f64 / 1e9,
-        heap as f64 / g.len().max(1) as f64,
+        heap as f64 / triples.max(1) as f64,
         dict as f64 / 1e9,
         g.dict().len(),
         dict as f64 / g.dict().len().max(1) as f64,
@@ -2071,15 +2008,17 @@ fn load(path: &str, format: &str) -> sparq_core::Graph {
 /// line says which. Resolve the profile once and include the shared post-load
 /// collection in `load_s` before sampling resident memory.
 fn cmd_memstat(args: &[String]) {
+    const USAGE: &str = "sparq-cli memstat <data-file> <format> [compressed]";
+    args::at_most(args, 3, USAGE);
     let (path, format) = match (args.get(2), args.get(3)) {
         (Some(p), Some(f)) => (p.as_str(), f.as_str()),
         _ => {
-            eprintln!("usage: sparq-cli memstat <data-file> <format> [compressed]");
+            eprintln!("usage: {USAGE}");
             std::process::exit(2);
         }
     };
     // Preserve the positional override and finish the load just like a query.
-    let profile = if args.get(4).map(String::as_str) == Some("compressed") {
+    let profile = if args::switch(args.get(4), "compressed", USAGE) {
         StoreProfile::Compressed
     } else {
         store_profile_from_env()
@@ -2177,12 +2116,12 @@ mod post_load_tests {
             ("ttl", turtle, false),
             ("text/turtle", turtle, false),
             ("application/turtle", turtle, false),
-            ("nt", triples, false),
-            ("application/n-triples", triples, false),
+            ("nt", triples, true),
+            ("application/n-triples", triples, true),
             ("ntriples", triples, true),
             ("n-triples", triples, true),
-            ("nq", quad, false),
-            ("application/n-quads", quad, false),
+            ("nq", quad, true),
+            ("application/n-quads", quad, true),
             ("nquads", quad, true),
             ("n-quads", quad, true),
             ("trig", "<urn:g> { <urn:s> <urn:p> <urn:o> . }", true),
@@ -2193,12 +2132,7 @@ mod post_load_tests {
             encoder.write_all(text.as_bytes()).unwrap();
             std::fs::write(&gzip, encoder.finish().unwrap()).unwrap();
             std::fs::copy(&gzip, &misnamed).unwrap();
-            let expected = if matches!(format, "nquads" | "n-quads" | "trig") {
-                sparq_core::Graph::load_dataset(text, format)
-            } else {
-                sparq_core::Graph::load_str(text, format)
-            }
-            .unwrap();
+            let expected = sparq_core::Graph::load_dataset(text, format).unwrap();
             for (path, compressed) in [(&base, false), (&gzip, true), (&misnamed, true)] {
                 let graph = load_quiet_raw(path.to_str().unwrap(), format);
                 let events = EVENTS.take();
@@ -2334,12 +2268,14 @@ mod post_load_tests {
         let actual = std::fs::read(&out).unwrap();
         std::fs::remove_file(out).unwrap();
         assert_eq!(actual, scan_bytes(&oracle));
-        // N3 reads its source directly, bypassing open_reader in both profiles.
-        let closure_events = match profile {
-            StoreProfile::Raw => &expected[2..],
-            StoreProfile::Compressed => &expected[1..],
-        };
-        assert_eq!(EVENTS.take(), closure_events, "standalone closure");
+        let mut closure_events = expected.iter().collect::<Vec<_>>();
+        if profile == StoreProfile::Raw {
+            closure_events.remove(1);
+        }
+        assert!(
+            EVENTS.take().iter().eq(closure_events),
+            "standalone closure"
+        );
 
         let mut args = vec![
             String::new(),
@@ -2456,6 +2392,12 @@ fn cmd_dump(args: &[String]) {
         Some(base) => load_jsonld_with_base(path, in_fmt, base),
         None => load_quiet(path, in_fmt),
     };
+    if matches!(
+        out_fmt,
+        "turtle" | "ttl" | "turtle-pretty" | "ttl-pretty" | "ntriples" | "n-triples" | "nt"
+    ) {
+        warn_of_dropped_graphs(&g, out_fmt);
+    }
     // (sq-0kq6k) The two out-formats that HAVE a streaming writer go straight to
     // stdout instead of through the `serialized` String below, so `dump` never holds the whole
     // rendered document in memory on top of the loaded store. Byte-identical to the buffered
@@ -2468,8 +2410,7 @@ fn cmd_dump(args: &[String]) {
         return;
     }
     if let Some(document) = options.serialize(&g, out_fmt) {
-        print!("{document}");
-        return;
+        return print_out(&document);
     }
     use sparq_engine::serialize::JsonLdForm;
     let serialized = match out_fmt {
@@ -2486,7 +2427,7 @@ fn cmd_dump(args: &[String]) {
         "trig-pretty" => sparq_engine::serialize::graph_to_trig_pretty(&g),
         #[cfg(not(feature = "streaming-serialization"))]
         "trig" => sparq_engine::serialize::graph_to_trig(&g),
-        "nquads" | "n-quads" => sparq_engine::serialize::graph_to_nquads(&g),
+        "nquads" | "n-quads" | "nq" => sparq_engine::serialize::graph_to_nquads(&g),
         "jsonld" | "json-ld" | "jsonld-expanded" => {
             sparq_engine::serialize::graph_to_jsonld(&g, JsonLdForm::Expanded)
         }
@@ -2504,7 +2445,7 @@ fn cmd_dump(args: &[String]) {
             sparq_engine::serialize::graph_to_jsonld_pretty(&g, JsonLdForm::Compacted)
         }
         // N-Triples stays on the always-on writer (the default graph as `s p o .` lines).
-        "ntriples" | "n-triples" => {
+        "ntriples" | "n-triples" | "nt" => {
             let triples: Vec<oxrdf::Triple> = g
                 .iter_ids()
                 .map(|[s, p, o]| {
@@ -2533,7 +2474,7 @@ fn cmd_dump(args: &[String]) {
             std::process::exit(2);
         }
     };
-    print!("{serialized}");
+    print_out(&serialized);
 }
 
 /// (sq-0kq6k) Streams a `dump` in Turtle or TriG straight to stdout via the engine's
@@ -2571,6 +2512,24 @@ fn dump_streaming(g: &sparq_core::Graph, out_fmt: &str) {
     }
 }
 
+/// Honesty over silence: a format without named graphs loses those of a dataset input (TriG /
+/// N-Quads / JSON-LD `@graph`). Count what is dropped and say so.
+#[cfg(any(feature = "serialize-rdf", feature = "hdt-write"))]
+fn warn_of_dropped_graphs(g: &sparq_core::Graph, format: &str) {
+    let (mut named_graphs, mut named_triples) = (0usize, 0usize);
+    g.for_named_graphs_with_prefix("", |_, sub| {
+        named_graphs += 1;
+        named_triples += sub.len();
+    });
+    if named_graphs > 0 {
+        eprintln!(
+            "warning: {format} carries a single default graph — dropping {named_graphs} named graph(s) \
+             ({named_triples} triple(s)); only the {} default-graph triple(s) are written",
+            g.len()
+        );
+    }
+}
+
 /// (sq-8ju74) `to-hdt <data-file[.gz|.bz2|.zst]> <format> <out.hdt[.gz|.zst|.bz2]>` —
 /// load an RDF document through the shared load path (any ingestible format, `.hdt` itself
 /// included) and EXPORT it as a standard-layout HDT v1.0 archive (FourSectionDictionary +
@@ -2596,20 +2555,7 @@ fn cmd_to_hdt(args: &[String]) {
         }
     };
     let g = load_quiet(path, format);
-    // Honesty over silence: HDT has no place for named graphs, so a dataset input (TriG /
-    // N-Quads / JSON-LD `@graph`) loses them in the archive. Count what is dropped and say so.
-    let (mut named_graphs, mut named_triples) = (0usize, 0usize);
-    g.for_named_graphs_with_prefix("", |_, sub| {
-        named_graphs += 1;
-        named_triples += sub.len();
-    });
-    if named_graphs > 0 {
-        eprintln!(
-            "warning: HDT carries a single default graph — dropping {named_graphs} named graph(s) \
-             ({named_triples} triple(s)); only the {} default-graph triple(s) are written",
-            g.len()
-        );
-    }
+    warn_of_dropped_graphs(&g, "HDT");
     let t = Instant::now();
     sparq_hdt::save(&g, out).unwrap_or_else(|e| {
         eprintln!("error writing {out}: {e}");
@@ -2841,22 +2787,21 @@ const QUERY_USAGE: &str = "sparq-cli query <data-file> <format> <sparql> \
     --reason ql rewrites conjunctive SELECT/ASK queries (workspace build with --features ql)\n    \
     QL requires another atom on each owl:Thing subject and permits up to 100,000 distinct CQs.";
 
+/// The flags of `query`, and whether a value follows. `query-mmap` has all but the first.
+const QUERY_FLAGS: [(&str, bool); 4] = [
+    ("--reason", true),
+    ("--format", true),
+    ("--shapes", true),
+    ("--count", false),
+];
+
 fn cmd_query(args: &[String]) {
     let profile = reason_flag(args);
     let count_only = args.iter().any(|a| a == "--count");
     let out_fmt = out_format_flag(args);
     let shapes = shapes_flag(args);
 
-    // Query flags may precede or follow the SPARQL argument.
-    let mut pos = 4;
-    while let Some(flag) = args.get(pos) {
-        pos += match flag.as_str() {
-            "--reason" | "--format" | "--shapes" => 2,
-            "--count" => 1,
-            _ => break,
-        };
-    }
-    let (Some(path), Some(format), Some(sparql)) = (args.get(2), args.get(3), args.get(pos)) else {
+    let [path, format, sparql] = args::positional(args, &QUERY_FLAGS, 3, QUERY_USAGE)[..] else {
         eprintln!("usage: {QUERY_USAGE}");
         std::process::exit(2);
     };
@@ -2912,11 +2857,7 @@ fn with_query_services(g: sparq_core::Graph, shapes: Option<String>, f: impl FnO
     let mut service = sparq_shacl::service::ValidateService::new(g.clone());
     if let Some(path) = shapes {
         // The file name selects the format, as the data's format argument does not apply.
-        let format = match sparq_codec::split_extension(&path).0.rsplit('.').next() {
-            Some("rdf" | "owl") => "rdfxml",
-            Some(format) if is_known_format(format) => format,
-            _ => "turtle",
-        };
+        let format = input::format_of_name(&path).unwrap_or("turtle");
         service = service.with_shapes(Arc::new(load_quiet_raw(&path, format)));
     }
     let mut services = sparq_engine::LocalServiceRegistry::new();
@@ -2945,7 +2886,7 @@ fn emit_query_results(g: &sparq_core::Graph, sparql: &str, count_only: bool, out
         );
     } else {
         let nt = sparq_engine::construct_ntriples(g, sparql).unwrap_or_else(|e| die_query(e));
-        print!("{nt}");
+        print_out(&nt);
     }
 }
 
@@ -2975,9 +2916,9 @@ fn emit_bindings(
             Err(e) => die_query(e),
         };
         match out_fmt {
-            OutFormat::Json => println!("{}", sparq_server::results::ask_to_json(value)),
-            OutFormat::Xml => print!("{}", sparq_server::results::ask_to_xml(value)),
-            _ => println!("{value}"),
+            OutFormat::Json => print_out(&(sparq_server::results::ask_to_json(value) + "\n")),
+            OutFormat::Xml => print_out(&sparq_server::results::ask_to_xml(value)),
+            _ => print_out(&format!("{value}\n")),
         }
         return;
     }
@@ -2986,7 +2927,7 @@ fn emit_bindings(
     // other formats reuse sparq-server's W3C SELECT serialisers over the QueryResult.
     if out_fmt == OutFormat::Json {
         match sparq_engine::query_json_prepared(g, prepared) {
-            Ok(s) => println!("{s}"),
+            Ok(s) => print_out(&(s + "\n")),
             Err(e) => die_query(e),
         }
         return;
@@ -2996,14 +2937,28 @@ fn emit_bindings(
         Err(e) => die_query(e),
     };
     match out_fmt {
-        OutFormat::Table => print!("{}", select_to_table(&r)),
-        OutFormat::Tsv => print!("{}", sparq_server::results::select_to_tsv(&r)),
-        OutFormat::Csv => print!("{}", sparq_server::results::select_to_csv(&r)),
-        OutFormat::Xml => print!("{}", sparq_server::results::select_to_xml(&r)),
+        OutFormat::Table => print_out(&select_to_table(&r)),
+        OutFormat::Tsv => print_out(&sparq_server::results::select_to_tsv(&r)),
+        OutFormat::Csv => print_out(&sparq_server::results::select_to_csv(&r)),
+        OutFormat::Xml => print_out(&sparq_server::results::select_to_xml(&r)),
         // A SELECT has no graph form, so N-Triples is meaningless for bindings — fall back
         // to TSV (the closest line-oriented bindings format) rather than error.
-        OutFormat::NTriples => print!("{}", sparq_server::results::select_to_tsv(&r)),
+        OutFormat::NTriples => print_out(&sparq_server::results::select_to_tsv(&r)),
         OutFormat::Json => unreachable!("json handled above"),
+    }
+}
+
+/// Writes a result to stdout. A reader that has seen enough (`sparq-cli … | head`) ends the
+/// command quietly; any other error is reported.
+fn print_out(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("error writing to stdout: {e}");
+        std::process::exit(1);
     }
 }
 
@@ -3045,21 +3000,28 @@ fn take_json_flag(args: &[String]) -> (Vec<String>, Option<String>) {
     (out, json_path)
 }
 
-fn cmd_bench(args: &[String]) {
-    let (args, json_path) = take_json_flag(args);
-    let (path, format, dir) = match (args.get(2), args.get(3), args.get(4)) {
-        (Some(p), Some(f), Some(d)) => (p, f, d),
-        _ => {
-            eprintln!("usage: sparq-cli bench <data-file> <format> <queries-dir> [iters] [count|materialize|json] [--json <results.json>]");
-            std::process::exit(2);
-        }
-    };
-    let iters: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(5);
-    let mode = args.get(6).map(String::as_str).unwrap_or("materialize");
+fn bench_mode<'a>(arg: Option<&'a String>, default: &'a str) -> &'a str {
+    let mode = arg.map_or(default, String::as_str);
     if !matches!(mode, "count" | "materialize" | "json") {
         eprintln!("unknown mode `{mode}`; expected count | materialize | json");
         std::process::exit(2);
     }
+    mode
+}
+
+fn cmd_bench(args: &[String]) {
+    const USAGE: &str = "sparq-cli bench <data-file> <format> <queries-dir> [iters] [count|materialize|json] [--json <results.json>]";
+    let (args, json_path) = take_json_flag(args);
+    args::at_most(&args, 5, USAGE);
+    let (path, format, dir) = match (args.get(2), args.get(3), args.get(4)) {
+        (Some(p), Some(f), Some(d)) => (p, f, d),
+        _ => {
+            eprintln!("usage: {USAGE}");
+            std::process::exit(2);
+        }
+    };
+    let iters = args::number(args.get(5), 5, "iters", USAGE);
+    let mode = bench_mode(args.get(6), "materialize");
     let g = load(path, format);
     run_query_suite(&g, dir, iters, mode, json_path.as_deref());
 }
@@ -3069,16 +3031,19 @@ fn cmd_bench(args: &[String]) {
 /// be measured without loading it into RAM. Used to compare sparq's compute against the
 /// stored QLever baselines at 100M+ on a 16 GB machine.
 fn cmd_bench_mmap(args: &[String]) {
+    const USAGE: &str = "sparq-cli bench-mmap <index-dir> <queries-dir> [iters] [count|materialize|json] [decompress] [--json <results.json>]";
     let (args, json_path) = take_json_flag(args);
+    args::at_most(&args, 5, USAGE);
     let (dir, qdir) = match (args.get(2), args.get(3)) {
         (Some(d), Some(q)) => (d.as_str(), q.as_str()),
         _ => {
-            eprintln!("usage: sparq-cli bench-mmap <index-dir> <queries-dir> [iters] [count|materialize|json] [decompress] [--json <results.json>]");
+            eprintln!("usage: {USAGE}");
             std::process::exit(2);
         }
     };
-    let iters: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(5);
-    let mode = args.get(5).map(String::as_str).unwrap_or("count");
+    let iters = args::number(args.get(4), 5, "iters", USAGE);
+    let mode = bench_mode(args.get(5), "count");
+    let decompress = args::switch(args.get(6), "decompress", USAGE);
     let t = Instant::now();
     // Read-only (a shared lock): several readers may bench one index side by side.
     let mut g = sparq_core::Graph::open_read_only(std::path::Path::new(dir))
@@ -3089,7 +3054,7 @@ fn cmd_bench_mmap(args: &[String]) {
         });
     eprintln!("opened {} triples (mmap) in {:.3}s | committed heap ~{:.3} GB", g.len(), t.elapsed().as_secs_f64(), g.heap_bytes() as f64 / 1e9);
     // Load-time decompression mode: decode compressed perms to raw RAM before querying.
-    if args.get(6).map(String::as_str) == Some("decompress") {
+    if decompress {
         let t = Instant::now();
         g.decompress_indexes();
         eprintln!("decompressed indexes to RAM in {:.3}s | committed heap ~{:.3} GB", t.elapsed().as_secs_f64(), g.heap_bytes() as f64 / 1e9);
@@ -3128,7 +3093,10 @@ fn run_query_suite(g: &sparq_core::Graph, dir: &str, iters: usize, mode: &str, j
     let mut results: Vec<SuiteRow> = Vec::with_capacity(entries.len());
     for path in entries {
         let name = path.file_stem().unwrap().to_string_lossy().to_string();
-        let sparql = std::fs::read_to_string(&path).unwrap();
+        let sparql = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            eprintln!("error reading {}: {e}", path.display());
+            std::process::exit(1);
+        });
         // Route the graph-valued forms (CONSTRUCT / DESCRIBE) through the
         // construct/describe executor — count()/query()/query_json() only handle SELECT/ASK.
         // This lets the operator-coverage suite (bench/operators/queries) exercise every
@@ -3165,7 +3133,7 @@ fn run_query_suite(g: &sparq_core::Graph, dir: &str, iters: usize, mode: &str, j
         }
         match &err {
             None => println!("{name}\t{rows}\t{best:.1}"),
-            Some(e) => println!("{name}\tERROR\t{e}"),
+            Some(e) => println!("{name}\tERROR\t{}", e.replace(['\n', '\r', '\t'], " ")),
         }
         let outcome = match err {
             None => Ok((rows, best)),

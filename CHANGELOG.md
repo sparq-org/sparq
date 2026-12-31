@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-cli:** every name of a format now means the same in every command. `nq` and
+  `application/n-quads` lost the named graphs, and `build` read `nq`, `text/turtle` and
+  other names as N-Triples.
+- **sparq-cli:** relative IRIs resolve against the `file:` URL of the document. Before,
+  Turtle, TriG and RDF/XML were refused, JSON-LD lost those triples, and N3 rules wrote
+  relative IRIs into N-Triples. A byte order mark is skipped.
+- **sparq-cli:** `reason`, `classify` and `--reason` read compressed files and HDT, and
+  say that named graphs count as part of the one graph they work on.
+- **sparq-cli:** an unknown option, a surplus argument, an unknown mode and a count of
+  zero exit 2 instead of being ignored. `| head` no longer ends in a panic. `dump`
+  warns about named graphs that Turtle and N-Triples cannot hold, and the messages of
+  `query`, `save` and other commands count the triples of all graphs.
+
 - HDT files (`sparq-hdt`): `header()` failed for the whole header as soon as one text in it
   contained a quotation mark, a backslash or a line break; it now reads them. `save` wrote
   the classes of the dataset and the formats of its parts as text, so that a search for

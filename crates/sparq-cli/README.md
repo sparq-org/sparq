@@ -32,7 +32,7 @@ cargo run --release -p sparq-cli --features ql -- query data.ttl turtle --reason
 ## ✨ Features
 
 - **`query`** — load a file and run one query; SELECT/ASK output as table / tsv / csv / xml /
-  json (`--format`), CONSTRUCT/DESCRIBE as N-Triples.
+  json (`--format`), CONSTRUCT/DESCRIBE as N-Triples. Relative IRIs resolve against the file's own URL.
 - **`--shapes <shapes-file>`** on `query` / `query-mmap` *(opt-in `shacl`)* — read SHACL validation results
   of the loaded graph as rows of `SERVICE <urn:sparq:shacl:validate> { … }`, and join them with the data.
 - **`build` / `query-mmap`** — build on-disk indexes once and query them memory-mapped.
@@ -47,8 +47,8 @@ cargo run --release -p sparq-cli --features ql -- query data.ttl turtle --reason
   runs full W3C JSON-LD 1.1 Compaction against `--context <ctx.jsonld>` and `jsonld-framed[-pretty]` Framing
   with `--frame <frame.jsonld>` (`--jsonld-base`, `--rdf-direction`, opt-in `--allow-remote-contexts`). The matrix is the `serialize-rdf`
   feature (default-on via `jsonld`). <!-- sq-0kq6k --> Opt-in **`streaming-serialization`** streams
-  `turtle`/`trig` straight to stdout (byte-identical, no whole-document `String`); a broken pipe
-  (`dump … | head`) exits quietly instead of panicking.
+  `turtle`/`trig` straight to stdout (byte-identical, no whole-document `String`). Turtle and
+  N-Triples hold one graph: a warning counts the named graphs that they leave out.
 - **`to-hdt <file> <in-fmt> <out.hdt[.gz|.zst|.bz2]>`** *(opt-in `hdt-write` feature, which
   implies `hdt`; sq-8ju74)* — export a loaded document (any ingestible format, HDT
   itself included) as a standard-layout **HDT v1.0 archive** via `sparq-hdt`'s direct in-memory
