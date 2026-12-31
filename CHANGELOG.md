@@ -275,6 +275,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an error now, which names the limit. A join asks again with fewer bindings first. A pattern with a
   `LIMIT` of its own up to that of the endpoint works as before.
 
+- **sparq-engine, sparq-fedclient:** an answer of a Virtuoso server that contains a blank node is read
+  now, in `SERVICE` and in the federated client. Its labels, such as `nodeID://b10014`, were refused,
+  and the whole query failed.
+
 - **sparq-lws-core:** on the Solid surface, `DELETE` removes the access rules of a document or
   container together with it, so they no longer apply to a resource created later at the same
   name. With trash enabled they are kept, inactive, and come back with a restore. Rules left by

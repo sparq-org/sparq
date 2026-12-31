@@ -42,6 +42,9 @@ let _ = out;
 - **No silent parts** — Virtuoso reports a success also for an answer that it cut off at its limit
   of solutions or at a timeout. Its headers are read, and such an answer is an error unless the
   query itself asks for no more.
+- **Any label of a blank node** — the result formats allow any text, and Virtuoso writes
+  `nodeID://b10014`. A label that Turtle doesn't allow is spelled so that it does, and different
+  labels stay different.
 - **Streaming result parse** — SPARQL-Results-**JSON** (`serde` `DeserializeSeed`, one
   binding at a time — never a whole-document DOM) and SPARQL-Results-**XML** (`quick-xml`,
   event-driven), content-sniffed by the first byte. Bounded by a body-byte cap so an

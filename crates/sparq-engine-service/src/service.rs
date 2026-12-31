@@ -868,6 +868,34 @@ mod srj_stream {
     }
 }
 
+/// The blank node that an answer calls `label`.
+///
+/// The result formats allow any text as a label, and Virtuoso, the server of DBpedia, writes
+/// `nodeID://b10014`. A label that Turtle doesn't allow is spelled with the characters that it
+/// does allow. Two labels never get the same spelling: every other character is written as a
+/// number, and a label that already looks like such a spelling is spelled too.
+#[cfg(feature = "service")]
+fn blank_node(label: &str) -> Result<BlankNode, String> {
+    const SPELLED: &str = "x--";
+    if label.is_empty() {
+        return Err("SERVICE: bad bnode: it has no label".into());
+    }
+    if !label.starts_with(SPELLED) {
+        if let Ok(node) = BlankNode::new(label) {
+            return Ok(node);
+        }
+    }
+    let mut spelled = String::from(SPELLED);
+    for byte in label.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            spelled.push(char::from(byte));
+        } else {
+            spelled.push_str(&format!("_{byte:02x}"));
+        }
+    }
+    BlankNode::new(&spelled).map_err(|e| format!("SERVICE: bad bnode {label:?}: {e}"))
+}
+
 /// Reconstruct one term from an SRJ binding value object. Mirrors the conformance
 /// suite's `srj_term` (uri / bnode / literal / SPARQL-1.2 triple terms). Public so
 /// `sparq-fedclient` decodes remote results with the same function as SERVICE.
@@ -882,10 +910,8 @@ pub fn srj_term(val: &serde_json::Value) -> Result<Term, String> {
             ))
         }
         Some("bnode") => {
-            let id = get("value").unwrap_or_default();
-            Ok(Term::BlankNode(
-                BlankNode::new(id).map_err(|e| format!("SERVICE: bad bnode {id:?}: {e}"))?,
-            ))
+            let label = get("value").unwrap_or_default();
+            Ok(Term::BlankNode(blank_node(label)?))
         }
         // Both "literal" and the legacy "typed-literal" (pre-2013 endpoints) map here.
         Some("literal") | Some("typed-literal") | None => {
@@ -1026,11 +1052,7 @@ impl SrxValue {
             "uri" => Ok(Term::NamedNode(
                 NamedNode::new(&text).map_err(|e| format!("SERVICE: bad IRI {text:?}: {e}"))?,
             )),
-            "bnode" => {
-                Ok(Term::BlankNode(BlankNode::new(&text).map_err(|e| {
-                    format!("SERVICE: bad bnode {text:?}: {e}")
-                })?))
-            }
+            "bnode" => Ok(Term::BlankNode(blank_node(&text)?)),
             _ => literal(
                 text,
                 self.lang.as_deref(),
@@ -2517,6 +2539,60 @@ mod tests {
         assert!(parse_srx(&srx(max)).is_ok());
         let err = parse_srx(&srx(max + 1)).unwrap_err();
         assert!(err.contains("nests triple terms"), "{err}");
+    }
+
+    #[test]
+    fn a_blank_node_can_have_any_label() {
+        // Virtuoso's spelling, and labels that could get mixed up with ours.
+        let labels = [
+            "nodeID://b10014",
+            "nodeID://b10015",
+            "nodeID:__b10014",
+            "x--nodeID_3a_2f_2fb10014",
+            "x--b0",
+            "b0",
+            "a b",
+            "a_20b",
+            "é.",
+            "-",
+        ];
+        let json: Vec<String> = labels
+            .iter()
+            .map(|l| format!(r#"{{"b":{{"type":"bnode","value":"{l}"}}}}"#))
+            .collect();
+        let json = format!(
+            r#"{{"head":{{"vars":["b"]}},"results":{{"bindings":[{0},{0}]}}}}"#,
+            json.join(",")
+        );
+        let xml: String = labels
+            .iter()
+            .map(|l| format!(r#"<result><binding name="b"><bnode>{l}</bnode></binding></result>"#))
+            .collect();
+        let xml = format!(
+            r#"<sparql xmlns="http://www.w3.org/2005/sparql-results#"><head><variable name="b"/></head>
+               <results>{xml}{xml}</results></sparql>"#
+        );
+        let from_json = parse_srj(&json).unwrap().rows;
+        let from_xml = parse_srx(&xml).unwrap().rows;
+        assert_eq!(from_json, from_xml);
+        let nodes: Vec<String> = from_json
+            .iter()
+            .map(|row| match &row[0] {
+                Some(Term::BlankNode(node)) => node.as_str().to_owned(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        // The same label is the same node, another label is another node.
+        let (first, second) = nodes.split_at(labels.len());
+        assert_eq!(first, second);
+        let different: std::collections::BTreeSet<&String> = first.iter().collect();
+        assert_eq!(different.len(), labels.len(), "{first:?}");
+        // An ordinary label stays as it is, and every other one is valid in Turtle.
+        assert_eq!(first[5], "b0");
+        assert_eq!(first[0], "x--nodeID_3a_2f_2fb10014");
+        for node in first {
+            assert!(BlankNode::new(node).is_ok(), "{node}");
+        }
     }
 
     #[test]
