@@ -11,7 +11,7 @@ export function MetricTable({ rows }: { rows: MetricRow[] }) {
         <thead>
           <tr className="border-b bg-muted/40 text-left">
             <th className="px-3 py-2 font-medium">Benchmark</th>
-            <th className="px-3 py-2 text-right font-medium">sparq</th>
+            <th className="w-24 px-3 py-2 text-right font-medium">sparq</th>
             <th className="px-3 py-2 text-left font-medium">Unit</th>
           </tr>
         </thead>
@@ -22,7 +22,9 @@ export function MetricTable({ rows }: { rows: MetricRow[] }) {
                 <span className="block">{r.label}</span>
                 <code className="text-[11px] text-muted-foreground">{r.name}</code>
               </td>
-              <td className="px-3 py-2 text-right font-mono tabular-nums">
+              {/* data-vr-mask: the numbers change with the stored benchmark copy; the fixed width
+                  of the column keeps them from moving the others. */}
+              <td data-vr-mask className="px-3 py-2 text-right font-mono tabular-nums">
                 {fmtNum(r.value)}
               </td>
               <td className="px-3 py-2 text-muted-foreground">{r.unit}</td>

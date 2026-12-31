@@ -61,7 +61,11 @@ export default async function BenchmarkTypePage({
         <h1 className="text-2xl font-semibold">{family.title}</h1>
         <p className="measure text-sm text-muted-foreground">{family.blurb}</p>
         <p className="text-xs text-muted-foreground">
-          Latest commit {commit} · every metric smaller-is-better · each group header shows
+          Latest commit{" "}
+          <code data-vr-mask className="font-mono">
+            {commit}
+          </code>{" "}
+          · every metric smaller-is-better · each group header shows
           a competitive summary computed live from real same-box competitor numbers (or an
           honest placeholder where none exist yet).
         </p>

@@ -7,12 +7,10 @@
 //   • Top-level content routes: /capabilities, /app, /examples
 //   • Papers: /papers index + one representative per-paper page
 //   • Specs: /specs index + one representative per-spec page
-//   • Benchmarks: /benchmarks index (the per-family chart pages are excluded pending
-//     data-vr-mask on chart containers — adding that mask is a follow-up bead)
+//   • Benchmarks: /benchmarks index + one representative per-family page
 //   • Surface deep pages: /surface/sparql, data-formats, javascript-wasm, shacl, inference
-//   • Showcase pages: /showcase/solid-pairs, verifiable-credentials (mpc-100k is per-PR;
-//     zk-car-hire is excluded because its ZK prover auto-starts on mount, making the
-//     pre-interaction snapshot non-deterministic without a state waiter — follow-up bead)
+//   • Showcase pages: /showcase/solid-pairs, verifiable-credentials, zk-car-hire (mpc-100k is
+//     per-PR)
 //
 // ANTI-FLAKE DISCIPLINE. Every capture inherits the full determinism harness from the shared
 // `test` (frozen clock, seeded random, animations-off, reducedMotion, hermetic network,
@@ -132,17 +130,28 @@ test("specs — first spec page", async ({ page }, testInfo) => {
   await expect(page).toHaveScreenshot(`specs-${spec.slug}.png`, { mask: vrMasks(page) });
 });
 
-// ── Benchmarks (index only; per-family chart pages deferred pending data-vr-mask) ─────────
-// The /benchmarks index page shows family cards (names, labels, counts) — fully static
-// content from the committed benchmarks.generated.json. Per-family pages render SVG charts
-// whose axis labels are derived from the benchmark data; those pages will be added once
-// data-vr-mask is applied to the chart containers (follow-up bead sq-ledny.2).
+// ── Benchmarks ────────────────────────────────────────────────────────────────────────────
+// The numbers and counts come from the stored benchmark copy, so they are masked.
 
 test("benchmarks index — family cards", async ({ page }) => {
   await gotoAppReady(page, "benchmarks/");
   await expect(page.getByRole("heading", { level: 1, name: /Benchmarks/i })).toBeVisible();
   await fontsReady(page);
   await expect(page).toHaveScreenshot("benchmarks-index.png", { mask: vrMasks(page) });
+});
+
+// Representative family page: the one with the most suites.
+test("benchmarks — SPARQL family page", async ({ page }) => {
+  await gotoAppReady(page, "benchmarks/sparql/");
+  const heading = page.getByRole("heading", { level: 1, name: /SPARQL/ });
+  await expect(heading).toBeVisible();
+  await fontsReady(page);
+  // On a phone the list of families fills the first screen; the page itself is below it.
+  await heading.evaluate((el) => {
+    el.style.scrollMarginTop = "96px"; // clear of the sticky header
+    el.scrollIntoView();
+  });
+  await expect(page).toHaveScreenshot("benchmarks-sparql.png", { mask: vrMasks(page) });
 });
 
 // ── Surface deep pages ────────────────────────────────────────────────────────────────────
@@ -162,10 +171,7 @@ for (const slug of ["sparql", "data-formats", "javascript-wasm", "shacl", "infer
 }
 
 // ── Showcase pages ────────────────────────────────────────────────────────────────────────
-// mpc-100k is covered by key-layouts.spec.ts (per-PR). zk-car-hire is excluded from this
-// spec because its ZK prover auto-starts on route mount (the prewarm mechanism), making
-// the pre-interaction snapshot non-deterministic without a dedicated state waiter — add it
-// in a follow-up bead once the prover-ready state is observable (data-state attribute).
+// mpc-100k is covered by key-layouts.spec.ts (per-PR).
 
 test("showcase — solid-pairs (pre-interaction idle state)", async ({ page }) => {
   // The solid-pairs demo starts in idle state (no auto-run on mount). The pre-interaction
@@ -187,4 +193,19 @@ test("showcase — verifiable-credentials (pre-interaction idle state)", async (
     "showcase-verifiable-credentials.png",
     { mask: vrMasks(page) },
   );
+});
+
+test.describe("zk-car-hire", () => {
+  // A request that the service worker repeats would get past the route below.
+  test.use({ serviceWorkers: "block" });
+
+  test("showcase — zk-car-hire (prover still loading)", async ({ page }) => {
+    // The prover starts by itself and needs a download from outside. Without its circuit it stays
+    // in the state that a visitor sees first.
+    await page.route("**/zk/filter_int_d2.json", () => {});
+    await gotoAppReady(page, "showcase/zk-car-hire/");
+    await expect(page.locator('[data-prover="warming"]')).toBeVisible();
+    await fontsReady(page);
+    await expect(page).toHaveScreenshot("showcase-zk-car-hire.png", { mask: vrMasks(page) });
+  });
 });
