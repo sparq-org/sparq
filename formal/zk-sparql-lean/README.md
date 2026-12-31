@@ -2,8 +2,8 @@
 
 This is a hand-written model of a fragment of the research-grade, externally
 unaudited [query compiler](../../crates/sparq-zk-query/README.md) and its
-[Noir gadgets](../../zk/noir-query/core/src). Lean checks the model. There is no
-extraction from Noir or Rust, and no cryptographic verification here.
+[Noir gadgets](../../zk/noir-query/core/src). The default build checks the model.
+See below for opt-in partial Noir extraction. There is no cryptographic verification.
 
 Run `lake build` in this directory with Elan on PATH. The project pins Lean
 4.24.0 and uses only its standard library. The default target checks the proofs,
@@ -92,7 +92,7 @@ and the pinned Lean toolchain. The script inserts selected expressions from
 with warnings treated as errors. This keeps the standard build independent
 of Python and avoids maintaining a second copy of the comparison dispatch.
 
-`Date.lean.in` checks the five numeric opcodes, operand directions and
+`Date.lean.in` checks the five comparison opcodes, operand directions and
 inclusive bounds from `expr_compare.nr` against natural order for all pairs
 of 64-bit keys. Assume the same temporal tag and class, valid bound inputs,
 no error or capacity refusal and ordinary unsigned ordering of bounded fields.
@@ -100,3 +100,19 @@ This starts after key construction. It does not verify lexical conversion,
 timezone normalization, class selection, error handling or the Noir compiler.
 The narrow text translator assumes the current source syntax and control
 flow. Review its matches when editing the circuit. Research grade, unaudited.
+
+`Optional.lean.in` uses gates from `ops_closed_negation.nr`. The induction
+in `scan_eq` carries the incoming matched bit through arbitrary right slots.
+It identifies the emitted list with all passing extensions followed by one
+fallback exactly when a live left occurrence has no match. `check_iff` lifts
+this to the existing canonical bag check. `minus_spec` and `semi_spec` use
+a fold invariant to distinguish a shared-domain match from compatibility
+alone, including for an empty right side and either semi-join polarity.
+
+Only the Boolean expressions are extracted here. Loop order, append wiring,
+left projection, condition evaluation (an absent condition means true),
+schema alignment, compatibility, shared domain and canonicalization are
+modeled or assumed. Slot flags stand for length tests. The right input must
+already be complete. These proofs do not establish completeness from the
+dataset, cover correlated evaluation or verify generated constraints.
+All four reported theorems use `propext`, `Classical.choice` and `Quot.sound`.

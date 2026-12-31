@@ -49,5 +49,40 @@ def check(name, definitions):
                         "-DautoImplicit=false", str(path)], check=True)
 
 
+def optional():
+    src = (CORE / "ops_closed_negation.nr").read_text()
+    # Scope each gate to its operator, excluding helpers and tests.
+    loop = one(r"pub fn left_join_indexed<(.+?)assert_table\(canonicalize\(expected\), out\);", src)
+    minus = one(r"pub fn minus<(.+?)assert_table\(expected, out\);", src)
+    semi = one(r"pub fn semi_join<(.+?)flags\[i\].value = found;", src)
+    gates = [
+        ("initial", "", r"let mut matched = (.*?);"),
+        ("passGate", "value err", r"passes = (predicate\.[^;]+);"),
+        ("enabled", "live rightLive compat passes", r"let active = (.*?);"),
+        ("update", "matched active", r"matched = (matched [^;]+);"),
+        ("fallback", "live matched", r"project_row\(left.rows\[i\], ac\), (.*?)\);"),
+    ]
+    gates = [(loop, *gate) for gate in gates] + [
+        (minus, "startRemove", "", r"let mut remove = (.*?);"),
+        (minus, "removeStep", "remove rightLive hit common", r"remove = (remove [^;]+);"),
+        (minus, "keep", "live remove", r"left.rows\[i\], (\(i < left.len\).*?)\);"),
+        (semi, "startFound", "", r"let mut found = (.*?);"),
+        (semi, "foundStep", "found rightLive hit", r"found = (found [^;]+);"),
+    ]
+    definitions = []
+    for source, name, params, pattern in gates:
+        expr = one(pattern, source)
+        for old, new in [
+            ("(i < left.len)", "live"), ("(j < right.len)", "rightLive"),
+            ("predicate.value", "value"), ("predicate.is_error", "err"),
+            ("compatible", "compat"), ("shared", "common"), ("matches", "hit"), ("&", "&&"), ("|", "||"),
+        ]:
+            expr = expr.replace(old, new)
+        binders = f"({params} : Bool)" if params else ""
+        definitions.append(f"def {name} {binders} : Bool := {expr}")
+    return "\n".join(definitions)
+
+
 if __name__ == "__main__":
     check("Date", date())
+    check("Optional", optional())
