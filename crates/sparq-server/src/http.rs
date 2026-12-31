@@ -2314,6 +2314,10 @@ impl DurableStore {
         if self.graph.check_writable().is_err() {
             self.ahead = true;
             if let Err(e) = self.reopen() {
+                // The root can be writable even though a named slot failed to open. Keep the
+                // published snapshot for reads and refuse this batch at seal (503). Otherwise
+                // forking the incomplete store turns the I/O failure into a bad request (400).
+                self.graph.poison_txn();
                 tracing::warn!(target: "sparq_server", detail = %e, "the durable store takes no writes");
             }
         }

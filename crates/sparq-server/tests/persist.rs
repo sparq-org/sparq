@@ -1080,3 +1080,35 @@ async fn a_failed_writer_is_answered_with_500() {
         assert_eq!(count_rows(&cl, &base, ALL).await, 0);
     }
 }
+
+#[tokio::test]
+async fn a_named_slot_that_cannot_reopen_refuses_writes_until_it_recovers() {
+    use reqwest::Method;
+    let scratch = ScratchDir::new();
+    let cl = reqwest::Client::new();
+    let s = Server::start(persist_config(scratch.path())).await;
+    let triple = "<http://ex/s> <http://ex/p> 0 .";
+    assert_eq!(write_graph(&cl, &s.base, Method::PUT, triple).await.0, 201);
+    s.stop().await;
+
+    // Start with a checkpointed named graph so opening the root needs no replay into it.
+    let s = Server::start(persist_config(scratch.path())).await;
+    let update = "INSERT DATA { <http://ex/new> <http://ex/p> 1 }";
+    let blocked = BlockedLog::new(&scratch, "txn.log");
+    assert_eq!(post_update(&cl, &s.base, update).await, 503);
+    blocked.free();
+
+    let slot = scratch.path().join("named").join("0");
+    let aside = scratch.path().join("slot-aside");
+    std::fs::rename(&slot, &aside).unwrap();
+    let new_triple = "<http://ex/rejected> <http://ex/p> 2 .";
+    let (status, answer) = write_graph(&cl, &s.base, Method::POST, new_triple).await;
+    assert_eq!(status, 503, "{answer}");
+    assert!(answer.contains("NOT applied"), "{answer}");
+    assert_eq!(post_update(&cl, &s.base, update).await, 503);
+    assert_eq!(count_rows(&cl, &s.base, ALL).await, 1);
+    std::fs::rename(aside, slot).unwrap();
+    assert_eq!(post_update(&cl, &s.base, update).await, 204);
+    assert_eq!(count_rows(&cl, &s.base, ALL).await, 2);
+    s.stop().await;
+}
