@@ -587,9 +587,7 @@ pub fn with_local_services<T>(reg: &LocalServiceRegistry, f: impl FnOnce() -> T)
 mod aggregate;
 #[cfg(feature = "window-functions")]
 pub mod window;
-// Inline `OVER(…)` window-clause SYNTAX (sq-h564) — a source-rewrite front end over
-// the programmatic `window` pass, on the dedicated `query_over` entry point only. It
-// does NOT touch the (conformance-tracking) vendored spargebra parser. [OPUS-4.8]
+// The `OVER` syntax, for `query_over` only. The vendored parser doesn't know it.
 #[cfg(feature = "window-functions")]
 mod window_syntax;
 #[cfg(feature = "window-functions")]
@@ -1963,10 +1961,9 @@ mod temporal_cache_tests {
         assert!(max.contains("08:00:00-05:00"), "MAX must keep the last of equal members, got {max}");
     }
 
-    /// xsd:time must stay on the lexical (OtherXsd) comparison path — the cache must
-    /// not pull it onto the timeline.
+    /// xsd:time is outside the date cache and compares with other times of day.
     #[test]
-    fn time_stays_lexical() {
+    fn time_compares_without_the_date_cache() {
         let data = r#"@prefix ex: <http://ex/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
             ex:a ex:t "09:00:00"^^xsd:time . ex:b ex:t "13:00:00"^^xsd:time .
         "#;
@@ -1977,7 +1974,7 @@ mod temporal_cache_tests {
                SELECT ?s WHERE { ?s ex:t ?v . FILTER(?v < "12:00:00"^^xsd:time) }"#,
         )
         .unwrap();
-        assert_eq!(r.rows.len(), 1); // lexical "09:..." < "12:..." — same answer as before
+        assert_eq!(r.rows.len(), 1);
     }
 
     /// Computed (BIND) integers in the inline range resolve to inline ids without a

@@ -117,3 +117,31 @@ pub(crate) fn all_expr(e: &Expression, visitor: &mut impl Visitor) -> bool {
             Expression::FunctionCall(_, args) => args.iter().all(|e| all_expr(e, visitor)),
         }
 }
+
+/// The operands of an expression. `EXISTS` has none, it holds a pattern.
+#[cfg(feature = "window-functions")]
+pub(crate) fn children_mut(e: &mut Expression) -> Vec<&mut Expression> {
+    match e {
+        Expression::NamedNode(_)
+        | Expression::Literal(_)
+        | Expression::Variable(_)
+        | Expression::Bound(_)
+        | Expression::Exists(_) => Vec::new(),
+        Expression::Or(a, b)
+        | Expression::And(a, b)
+        | Expression::Equal(a, b)
+        | Expression::SameTerm(a, b)
+        | Expression::Greater(a, b)
+        | Expression::GreaterOrEqual(a, b)
+        | Expression::Less(a, b)
+        | Expression::LessOrEqual(a, b)
+        | Expression::Add(a, b)
+        | Expression::Subtract(a, b)
+        | Expression::Multiply(a, b)
+        | Expression::Divide(a, b) => vec![a, b],
+        Expression::UnaryPlus(a) | Expression::UnaryMinus(a) | Expression::Not(a) => vec![a],
+        Expression::In(a, list) => std::iter::once(&mut **a).chain(list).collect(),
+        Expression::If(a, b, c) => vec![a, b, c],
+        Expression::Coalesce(list) | Expression::FunctionCall(_, list) => list.iter_mut().collect(),
+    }
+}

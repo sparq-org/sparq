@@ -333,3 +333,18 @@ impl Rng {
         }
     }
 }
+
+#[cfg(feature = "window-functions")]
+#[test]
+fn a_window_reads_what_is_below_it() {
+    for (group, want) in [
+        ("?s ?p ?o", vec!["-"]),
+        ("GRAPH <urn:g1> { ?s ?p ?o }", vec!["urn:g1"]),
+    ] {
+        let q = format!("SELECT ?s (ROW_NUMBER() OVER (ORDER BY ?s) AS ?n) {{ {group} }}");
+        let store = store();
+        let (answer, reads) = traced(|| sparq_engine::query_over(&store, &q));
+        answer.unwrap();
+        assert_eq!(names(&reads), want, "{q}");
+    }
+}

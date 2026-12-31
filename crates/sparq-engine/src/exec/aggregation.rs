@@ -464,15 +464,12 @@ pub(super) fn eval_aggregate(graph: &Graph, local: &LocalVocab, b: &Bindings, me
                 // stay decimal (exact), floats/doubles promote. Any non-numeric or
                 // errored member invalidates the sum. AVG returns integer zero
                 // when COUNT is zero, before inspecting the sum (SPARQL 18.5.1.4).
-                AggregateFunction::Sum => Ok(sum_values(&vals, errored).map(num_canonical_term).unwrap_or(Value::Error)),
+                AggregateFunction::Sum => Ok(sum_values(&vals, errored).map_or(Value::Error, Sum::total)),
                 AggregateFunction::Avg => {
                     if vals.is_empty() {
                         return Ok(Value::Num(Num::Int(0))); // AVG({}) = 0 per SPARQL
                     }
-                    Ok(sum_values(&vals, errored)
-                        .and_then(|s| numeric_capacity::binop(s, Num::Int(vals.len() as i64), ArithOp::Div))
-                        .map(Value::Num)
-                        .unwrap_or(Value::Error))
+                    Ok(sum_values(&vals, errored).map_or(Value::Error, |sum| sum.mean(vals.len() as i64)))
                 }
                 // MIN/MAX select an input RDF term. Numeric comparisons
                 // must not replace its lexical form or datatype with a new term.
@@ -568,20 +565,74 @@ pub(super) fn eval_custom_aggregate(
     }
 }
 
-/// Typed SUM with XPath promotion; `None` (a type error) if any member was non-numeric
-/// or errored. The empty sum is `"0"^^xsd:integer`.
-pub(super) fn sum_values(vals: &[Value], errored: bool) -> Option<Num> {
+/// What SUM and AVG have added up so far. The empty sum is `"0"^^xsd:integer`.
+#[derive(Clone, Copy)]
+pub(super) enum Sum {
+    /// Numbers, with XPath promotion.
+    Number(Num),
+    #[cfg(feature = "sep-0002")]
+    Duration(date_arithmetic::Length),
+}
+
+impl Sum {
+    pub(super) const EMPTY: Self = Self::Number(Num::Int(0));
+
+    /// Adds a member. `first` says that the sum is still empty. `None` is a type error.
+    pub(super) fn plus(self, v: &Value, first: bool) -> Option<Self> {
+        if let Some(n) = as_numeric(v) {
+            return match self {
+                Self::Number(sum) => numeric_capacity::binop(sum, n, ArithOp::Add).map(Self::Number),
+                #[cfg(feature = "sep-0002")]
+                Self::Duration(_) => None,
+            };
+        }
+        #[cfg(feature = "sep-0002")]
+        {
+            let next = date_arithmetic::duration(v)?;
+            match self {
+                Self::Duration(sum) => sum.plus(next).map(Self::Duration),
+                Self::Number(_) => first.then_some(Self::Duration(next)),
+            }
+        }
+        #[cfg(not(feature = "sep-0002"))]
+        {
+            let _ = first;
+            None
+        }
+    }
+
+    /// The answer of SUM.
+    pub(super) fn total(self) -> Value {
+        match self {
+            Self::Number(sum) => num_canonical_term(sum),
+            #[cfg(feature = "sep-0002")]
+            Self::Duration(sum) => sum.value(),
+        }
+    }
+
+    /// The answer of AVG for `count` members.
+    pub(super) fn mean(self, count: i64) -> Value {
+        match self {
+            Self::Number(sum) => numeric_capacity::binop(sum, Num::Int(count), ArithOp::Div).map_or(Value::Error, Value::Num),
+            #[cfg(feature = "sep-0002")]
+            Self::Duration(sum) => sum.over(Num::Int(count)).map_or(Value::Error, |mean| mean.value()),
+        }
+    }
+}
+
+/// `None` (a type error) if any member can't be added or errored.
+pub(super) fn sum_values(vals: &[Value], errored: bool) -> Option<Sum> {
     if errored {
         return None;
     }
-    let mut acc = Num::Int(0);
-    for v in vals {
+    let mut sum = Sum::EMPTY;
+    for (i, v) in vals.iter().enumerate() {
         if budget::stop_after(1) {
             return None;
         }
-        acc = numeric_capacity::binop(acc, as_numeric(v)?, ArithOp::Add)?;
+        sum = sum.plus(v, i == 0)?;
     }
-    Some(acc)
+    Some(sum)
 }
 
 /// The order MIN and MAX give two members, each with its exact number if it has one.

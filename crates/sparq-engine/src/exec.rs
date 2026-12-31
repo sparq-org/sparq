@@ -12,7 +12,7 @@ use oxrdf::{BlankNode, Literal, NamedOrBlankNode, Term, Variable};
 use rustc_hash::FxHashMap;
 use sparq_core::dict::{self, Id, NO_ID};
 use sparq_core::store::Pattern as IdPattern;
-use sparq_core::temporal::{ExactTemporal, ExactTimeline, Temporal};
+use sparq_core::temporal::{ExactTemporal, ExactTimeline, OtherTime, Temporal};
 use sparq_core::Graph;
 // sq-ev41x (epic sq-qonbz): the id-level numeric value tower (`Num` / `Dec` /
 // `ArithOp` / `RoundMode` and the XSD lexical helpers) now lives in the `sparq-substrate`
@@ -88,6 +88,10 @@ fn filter_reordering_allowed() -> bool {
 
 #[path = "numeric_capacity.rs"]
 mod numeric_capacity;
+#[cfg(feature = "sep-0002")]
+mod date_arithmetic;
+#[cfg(feature = "sep-0002")]
+mod date_functions;
 
 // ---- Cooperative query budget (T15 server hardening) -------------------------
 //
@@ -227,6 +231,10 @@ pub(crate) mod local_services;
 // byte-identical.
 #[cfg(feature = "window-functions")]
 pub(crate) mod aggregates;
+#[cfg(feature = "window-functions")]
+mod over;
+#[cfg(feature = "window-functions")]
+pub(crate) mod window_sum;
 
 // ---- MULTIPLICITY() context (sq-v411r, survey §B2) -----------------------------
 //

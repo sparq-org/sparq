@@ -17,6 +17,8 @@ mod vectorized_exec_differential;
 mod chunk_select_tri_mask;
 #[path = "differentials/window_inline_over.rs"]
 mod window_inline_over;
+#[path = "differentials/window_ways.rs"]
+mod window_ways;
 #[path = "differentials/zk_trace_differential.rs"]
 mod zk_trace_differential;
 #[path = "differentials/zk_trace_operators.rs"]

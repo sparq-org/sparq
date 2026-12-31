@@ -121,7 +121,12 @@ fn names_default_graph(q: &Query) -> bool {
             }
         }
         fn descend(&mut self, p: &GraphPattern) -> bool {
-            !matches!(p, GraphPattern::Graph { .. } | GraphPattern::Service { .. })
+            match p {
+                #[cfg(feature = "window-functions")]
+                GraphPattern::Service { name, .. } if crate::window_syntax::is_window(name) => true,
+                GraphPattern::Graph { .. } | GraphPattern::Service { .. } => false,
+                _ => true,
+            }
         }
     }
     match q {

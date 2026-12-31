@@ -230,6 +230,13 @@ per-comparison reparsing. Forks start with an empty memo; dictionary appends ext
 initialized entries only for new temporal IDs. Cold mmap lookup still scans temporal
 flags and parses all cached temporal literals; selective cold-read performance remains
 unmeasured. See [cache work and benchmark scope](temporal-cache-work.md).
+
+`xsd:time`, the three duration datatypes and the Gregorian ones (`xsd:gYear`, ...) also
+compare by value, outside that cache: `"PT60M"^^xsd:duration = "PT1H"^^xsd:duration`.
+The order is the partial one of XSD, so `<` between `P1M` and `P30D` is an error, as is
+any comparison of a time with a zone against one without at most 14 hours away. `ORDER BY`,
+`MIN` and `MAX` place such pairs deterministically. Durations of all three datatypes sort
+together. `xsd:hexBinary` and `xsd:base64Binary` still compare by their text.
 SECONDS preserves all validated
 fractional digits as an xsd:decimal result; this does not expand finite decimal
 arithmetic. See [exact temporal scope](../zk-query-proofs/references/exact-temporals.md).
@@ -268,7 +275,8 @@ Each alias must be fresh, including when the existing column is unbound.
 Use `GROUP BY ?x` to group on the original variable directly.
 The parser's default-off `sep-0002-algebra` feature exposes the ADJUST
 enum variant for visitors. Parsing that extension requires `sep-0002`,
-which is also off by default. The engine does not evaluate ADJUST.
+which is also off by default. The engine's feature `sep-0002` turns it on
+and evaluates ADJUST (see "Dates, times and durations" below).
 
 For incremental rule evaluation, `query_bgp_with_pattern_source(graph, patterns,
 (index, store), input, budget)` evaluates a basic graph pattern with one
@@ -412,11 +420,8 @@ Extension functions (SPARQL 17.6) and dataset views:
   &[Option<Term>]| -> Result<Option<Term>, String>)`; `query_with_aggregates(&Graph, &str, &reg)`
   (+ `_and_budget`) parses+installs, `with_aggregates(&reg, || …)` scopes it. Window functions:
   `window::{WindowSpec, WindowFunction, WindowAggregate, WindowFrame, FrameUnit, FrameBound, SortKey,
-  apply_window}` (programmatic pass), or `query_over(&Graph, &str)` (+ `_with_budget`) for the inline
-  `OVER(…)` query syntax (a source rewrite over the engine; covers `ROW_NUMBER`/`RANK`/`DENSE_RANK`,
-  the windowed aggregates `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` (sq-imj8), the offset/positional
-  `LAG`/`LEAD(?x[, n[, default]])` and `NTILE(n)` (sq-hqhc), `PARTITION BY`/`ORDER BY`,
-  `ROWS`/`RANGE` frames, and a reusable named `WINDOW w AS (…)` clause (sq-hqhc)).
+  apply_window}` for a table of results, or `query_over(&Graph, &str)` (+ `_with_budget`) for
+  `OVER (…)` and `WINDOW w AS (…)` in the query itself.
 
 Introspection: `explain(&Graph, &str)` (plan-only) and `explain_analyze(&Graph, &str)` (plan + per-
 operator execution trace) return human-readable TEXT (the default). Dry plans follow ASK
@@ -489,8 +494,8 @@ assert!(result.rows.windows(2).all(|w| {
   sort by cells alone. The outer SELECT applies these ties before slicing when
   it has an `ORDER BY`. Projection order follows SELECT, or variable names by
   code point for `SELECT *`. Without `ORDER BY`, the engine leaves rows unsorted.
-  For inline windows, `query_over_with_budget` uses value keys for peers and
-  the same extrema rules.
+  Windows in `query_over_with_budget` use the same value keys, so equal values tie,
+  and the same extrema rules.
 
 ## Common recipes
 
@@ -552,9 +557,35 @@ This follows SPARQL's declared integer argument signature; the linked XPath
 SPARQL signature interpretation rather than a claim about all XPath calls.
 Its integer arguments clip
 its original one-based interval, so `SUBSTR("abcd", -1, 3)` yields `"a"`.
-Date accessors require typed dateTime operands, and calendar/timezone validation
-is shared with stored comparison caches. Valid `24:00:00` exposes next-day
-components and hour zero. Ill-typed or malformed Unicode literals
+
+**Dates, times and durations** can be calculated with if the cargo feature `sep-0002` is on.
+It is off in the library, and on in `sparq-cli`, `sparq-server` and the Python package. It
+follows SEP-0002, a proposal of the SPARQL community group, and the rules of XPath behind it.
+SPARQL 1.1 leaves room for such operators (§17.3.1), so another engine may report an error.
+
+| Expression | Result |
+| --- | --- |
+| `"2024-01-31"^^xsd:date + "P1M"^^xsd:yearMonthDuration` | `2024-02-29`, the last day of the shorter month |
+| `?end - ?start`, both `xsd:dateTime`, `xsd:date` or `xsd:time` | an `xsd:dayTimeDuration` such as `P1DT2H` |
+| `"PT2H"^^xsd:dayTimeDuration * 1.5`, also `/ 1.5` | `PT3H` |
+| `"P1D"^^xsd:dayTimeDuration / "PT1H"^^xsd:dayTimeDuration` | `24.0`, an `xsd:decimal` |
+| `YEAR`, `MONTH`, `DAY`, `TIMEZONE`, `TZ` of an `xsd:date` | as for an `xsd:dateTime` |
+| `HOURS`, `MINUTES`, `SECONDS`, `TIMEZONE`, `TZ` of an `xsd:time` | as for an `xsd:dateTime` |
+| `ADJUST("10:00:00Z"^^xsd:time, "PT2H"^^xsd:dayTimeDuration)` | `12:00:00+02:00`, the same instant in that time zone |
+| `xsd:time(?dateTime)` | the time of day |
+| `xsd:duration(?x)`, `xsd:dayTimeDuration(?x)`, `xsd:yearMonthDuration(?x)` | the duration in a string, or the part of a duration that the datatype can hold |
+
+A point of time keeps its time zone. `?end - ?start` is an error if only one of them has a time
+zone. An `xsd:duration` can be added to a point of time or to another duration, which XPath does
+not allow, but not multiplied. `P1M` minus `P1D` is an error, because a duration has one sign.
+`ADJUST` gives its time zone to a value without one, and takes whole minutes up to 14 hours.
+`SUM` and `AVG` take numbers or durations, but not both in one group: `SUM(?end - ?start)`
+is the total time. Of nothing they are `0`, as without the feature. `canonical_answers` keeps
+all of this an error, and so do proofs, which follow SPARQL 1.1.
+
+Date accessors require typed dateTime operands (or dates and times, as above), and
+calendar/timezone validation is shared with stored comparison caches. Valid `24:00:00`
+exposes next-day components and hour zero. Ill-typed or malformed Unicode literals
 fail soft. These controls target the published SPARQL 1.1 Recommendation and
 the current snapshot's datatype rules; they do not establish complete builtin conformance.
 Numeric integer facets retain XSD 1.1 sign handling (including `+1` and `-0` for
@@ -827,20 +858,22 @@ solutions, each weighted by its bag cardinality (per the Set-Function algebra), 
 is an expression error → unbound. An aggregate that never mentions it is byte-for-byte unchanged.
 
 **Window functions** (opt-in `window-functions` feature) — **NON-STANDARD extension**: SPARQL has no
-W3C-REC `OVER (PARTITION BY … ORDER BY …)` syntax, so sparq exposes windowing two ways, both following
-the SQL:2003 window model (the surface Stardog / AnzoGraph expose) and neither touching the engine's
-W3C-conformance SPARQL surface.
+`OVER (PARTITION BY … ORDER BY …)`, so only `query_over` reads it, and `window::apply_window` computes
+the same for a table of results. Both follow SQL. The other entry points stay standard SPARQL.
 
 *(a) Programmatic pass over a `QueryResult`* — the full surface. Run an ordinary SELECT, then apply a
 `WindowSpec` (`ROW_NUMBER` / `RANK` / `DENSE_RANK`; the offset/positional `Lag` / `Lead` / `Ntile`
 (sq-hqhc); or a windowed aggregate over the whole partition, or — sq-imj8 — over an explicit
 `ROWS`/`RANGE` frame). One column is appended and row order is preserved.
 
-For both window entry points, ascending `ORDER BY` places valid numeric literals before
-other literals. It compares numeric values exactly when their floating-point images tie,
+`apply_window` places valid numeric literals before other literals when it sorts upwards. It compares numeric values exactly when their floating-point images tie,
 so numeric keys with equal values compare equal across lexical spellings and numeric
 datatypes. Other literals, including ill-typed numerics, compare by datatype, language tag,
-and lexical form.
+and lexical form. `query_over` sorts as the `ORDER BY` of a query does, also dates and times by value.
+
+In both, `SUM` and `AVG` over a window calculate as the plain aggregates do: integers and decimals stay
+exact, and a value that can't be added, such as the string `"5"`, leaves the frame without an
+answer. Unbound cells don't count, and `AVG` of a frame without values is unbound.
 
 ```rust
 use sparq_engine::window::{apply_window, SortKey, WindowFunction, WindowSpec};
@@ -863,43 +896,36 @@ let ranked = apply_window(&result, &spec).unwrap(); // ?rank appended; RANK has 
 // (no numeric RANGE offset). `frame: None` keeps the whole-partition default.
 ```
 
-*(b) Inline `OVER(…)` query syntax* (sq-h564) — write the window directly in the SELECT projection and
-run it with `query_over` / `query_over_with_budget`. This is a **source rewrite in front of the engine**
-(it does NOT change the vendored `spargebra` parser): `query_over` lifts each `(FN() OVER (…) AS ?out)`
-item out of the projection, runs the window-stripped SELECT through the ordinary engine, applies the
-programmatic pass above, then reprojects. **Covered subset:** the ranking functions `ROW_NUMBER()`,
-`RANK()`, `DENSE_RANK()`, the windowed aggregates `COUNT(?x)` / `SUM(?x)` / `AVG(?x)` / `MIN(?x)` /
-`MAX(?x)` (sq-imj8 — single `?var` argument; case-insensitive), and the offset/positional functions
-`LAG(?x[, n[, default]])` / `LEAD(…)` / `NTILE(n)` (sq-hqhc). A spec can be reused via a named
-`WINDOW w AS (…)` clause and `OVER w` (sq-hqhc). `PARTITION BY ?v …`, `ORDER BY` over
-projected variables **or computed expressions** (sq-c1jv) — e.g. `ORDER BY (?a + ?b)`, `DESC(?sales + 0)`,
-`STRLEN(?s)`; each expression is bound to a fresh helper var in the rewritten inner SELECT and dropped
-from the output — in both `DESC(…)` and `… DESC` spellings, an explicit `ROWS`/`RANGE` frame on an
-aggregate (sq-imj8 — `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`, `ROWS n PRECEDING`,
-`RANGE BETWEEN … AND CURRENT ROW`, etc.), multiple window columns, and `SELECT *`. A query with no
-`OVER` clause is run unchanged (so `query_over` is a strict superset of `query` for non-window queries):
+*(b) `OVER` in the query* — run it with `query_over` or `query_over_with_budget`:
 
 ```rust
 // Cargo.toml: sparq-engine = { version = "0.1", features = ["window-functions"] }
-let r = sparq_engine::query_over(&g,
+let best = sparq_engine::query_over(&g,
     "PREFIX ex: <http://ex/> \
-     SELECT ?emp (ROW_NUMBER() OVER (PARTITION BY ?dept ORDER BY DESC(?sales)) AS ?rn) \
-     WHERE { ?emp ex:dept ?dept ; ex:sales ?sales }").unwrap(); // ?rn = per-?dept rank, descending by ?sales
+     SELECT ?dept ?emp ?total { \
+       { SELECT ?dept ?emp (ROW_NUMBER() OVER (PARTITION BY ?dept ORDER BY DESC(?sales)) AS ?n) \
+                (SUM(?sales) OVER w AS ?total) \
+         WHERE { ?emp ex:dept ?dept ; ex:sales ?sales } \
+         WINDOW w AS (PARTITION BY ?dept) } \
+       FILTER(?n <= 3) }").unwrap(); // the three best of each department, with its total
 ```
 
-**Inline-OVER caveats (HONEST):** the `OVER` surface (and the `WINDOW` clause) is a sparq extension, not
-W3C SPARQL, recognised ONLY on the `query_over` entry point (a `(… OVER …)` clause / `WINDOW` clause is
-still a parse error on `query`/the standard surface). A ranking function call must be empty
-(`ROW_NUMBER()`); a windowed aggregate takes a single `?var` argument (`SUM(?x)`); `LAG`/`LEAD` take a
-bare `?var` plus an optional integer offset and a constant default, `NTILE` a positive integer; the
-`AS ?out` alias is required. The `OVER` operand is either an inline `(…)` spec or a name bound by a
-trailing `WINDOW name AS (…)` clause. `ORDER BY` keys may be projected variables OR computed expressions
-(sq-c1jv) but `PARTITION BY` keys must be projected variables. A `ROWS`/`RANGE` frame is valid only on an
-aggregate (a frame on a ranking or offset function errors), and `RANGE` supports only the peer-group
-bounds (`UNBOUNDED …` / `CURRENT ROW`), not a numeric `RANGE n PRECEDING` offset. **Deferred
-(programmatic API only, beaded):** a `DISTINCT` windowed aggregate (`COUNT(DISTINCT ?x) OVER …`), an
-aggregate / `LAG`/`LEAD` argument over a computed-expression, numeric `RANGE` offsets, and `PARTITION BY`
-over a computed expression.
+- **Functions:** `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `NTILE(n)`, `LAG(expr[, n[, default]])`,
+  `LEAD(…)`, `COUNT(*)`, and `COUNT`, `SUM`, `AVG`, `MIN` and `MAX` of an expression. The default of
+  `LAG` and `LEAD` is an expression too, read at the current row.
+- **Place:** anywhere in an expression of `SELECT`, `ORDER BY` or `BIND`, also in a subquery. To filter
+  by a window, put it in a subquery as above. In `FILTER`, `HAVING`, an aggregate, `EXISTS`, `LATERAL`
+  or `SERVICE` it is an error, and so is a window inside another one: name the first with `AS ?x` and
+  use `?x`. `SELECT * (… AS ?x)` is allowed here. A query can have 50 windows, in 20 places (a `SELECT` or a `BIND`).
+- **Rows:** a window sees the solutions after `GROUP BY` and `HAVING`, so `RANK() OVER (ORDER BY
+  SUM(?x))` ranks groups. The query's own `ORDER BY`, `DISTINCT` and `LIMIT` come after the window.
+- **Keys:** `PARTITION BY` and `ORDER BY` take variables and expressions, with or without commas.
+  `DESC(?x)` and `?x DESC` mean the same.
+- **Frames**, for aggregates only: `ROWS` or `RANGE`, then `BETWEEN … AND …` or one bound, which ends at
+  the current row. As in SQL, an aggregate without a frame reads the rows up to the current one and
+  those that tie with it, and the whole partition if there is no `ORDER BY`. (`frame: None` of
+  `apply_window` is always the whole partition.)
+- **Not supported:** `DISTINCT` in a window, and `RANGE` with a number.
 
 **Budgets / timeouts / ASK-style early exit** — a `QueryBudget` is checked cooperatively at coarse
 sites; tripping it fails with `"query budget exceeded (timeout)"` / `"... (max-rows)"` /
@@ -1114,21 +1140,10 @@ SPARQL Update `USING` identity behavior.
   variable `SERVICE ?ep` and a nested non-`SILENT` `SERVICE` are documented divergences (the loopback
   fixture serves a plain graph with onward federation disabled), tracked-not-asserted under sq-my8wd.
 - **Window functions + custom aggregate registry** are the non-default `window-functions` cargo
-  feature. **Window functions are a NON-STANDARD extension** — there is no W3C-REC SPARQL `OVER`
-  syntax. sparq exposes them as a programmatic pass over a `QueryResult` (the SQL:2003 model
-  Stardog/AnzoGraph expose), `ROW_NUMBER`/`RANK`/`DENSE_RANK`, the offset/positional
-  `LAG`/`LEAD`/`NTILE` (sq-hqhc), + a windowed aggregate over the whole partition or an explicit
-  `ROWS`/`RANGE` frame (sq-imj8),
-  AND as an inline `OVER(…)` query syntax via the dedicated `query_over` entry point (a *source rewrite*
-  in front of the engine — it does NOT change the vendored parser, so the standard `query`/`ask`/… surface
-  stays exactly SPARQL 1.1 and conformance is unaffected; `OVER` is a parse error everywhere except
-  `query_over`). The inline syntax covers the three ranking functions, the windowed aggregates
-  `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` with `PARTITION BY`/`ORDER BY` and `ROWS`/`RANGE` frames (sq-imj8), the
-  offset/positional `LAG`/`LEAD`/`NTILE` and a reusable named `WINDOW w AS (…)` clause (sq-hqhc);
-  `DISTINCT`/computed-expression function arguments, numeric `RANGE` offsets and a computed-expression
-  `PARTITION BY` are inline-deferred (use the programmatic API). The custom-aggregate side DOES ride real SPARQL `GROUP BY` (a declared aggregate
-  IRI is part of the SPARQL 1.1 extension grammar). When the feature is off, zero window/aggregate-registry
-  code compiles and the default build is byte-identical (no new dependencies). See the recipes above.
+  feature. **Window functions are a NON-STANDARD extension**: only `query_over` reads `OVER` and
+  `WINDOW`, everywhere else they are a parse error. The custom aggregates do use real SPARQL
+  `GROUP BY` (a declared aggregate IRI is part of the SPARQL 1.1 extension grammar). When the feature
+  is off, none of this code compiles. See the recipes above.
 - **Parameterized prepared queries (SPARQL-injection mitigation)** are the non-default `params`
   cargo feature (bead `sq-rp3um`, #901). When you build a query/update from untrusted input, do NOT
   concatenate it into the string — parse a *template* once and `bind` typed values. Binding is a
