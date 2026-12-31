@@ -355,6 +355,8 @@ Only container images were published. Use 0.2.1.
 
 ### Fixed
 
+- **sparq-lws-core:** the `embedded-sparq` and `log-shipping` features compile without the
+  default features. They used a dependency that only `sparql-endpoint` turned on.
 - **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
   keys. Before, a limit was checked only after the whole group had been expanded, so a
   short query over one very common value could use far more memory than its limit allows.
