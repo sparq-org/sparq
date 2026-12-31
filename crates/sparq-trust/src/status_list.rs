@@ -277,7 +277,7 @@ pub struct Flate2GzipDecoder;
 impl GzipDecoder for Flate2GzipDecoder {
     fn inflate(&self, gzipped: &[u8]) -> Result<Vec<u8>, String> {
         use std::io::Read as _;
-        let mut decoder = flate2::read::GzDecoder::new(gzipped);
+        let mut decoder = flate2::read::MultiGzDecoder::new(gzipped);
         let mut out = Vec::new();
         decoder
             .read_to_end(&mut out)
@@ -870,7 +870,9 @@ impl StatusJustification {
 /// The activity (a fresh blank node) is a `prov:Activity` (also `trust:StatusCheck`) that
 /// `prov:generated` the grant entity; the activity `prov:used` the named
 /// `statusListCredential` entity and carries the checked index, the purpose, the decision
-/// (`trust:statusDecision` = `live` / the deny reason), and (when supplied) `prov:atTime`.
+/// (`trust:statusDecision` = `live` / the deny reason). A supplied instant sets both
+/// `prov:startedAtTime` and `prov:endedAtTime` to the same UTC `xsd:dateTime`.
+/// Without an instant the activity has neither property.
 /// For a DENY the decision token is the [`LiveStatus::reason`] — the *minimal denial
 /// justification* the bead names.
 ///
@@ -960,13 +962,11 @@ pub fn justify_status_decision(
         trust("grantPredicate"),
         Term::NamedNode(grant.predicate.clone()),
     ));
-    // Optional activity timestamp.
     if let Some(t) = at_time_unix_secs {
-        triples.push(Triple::new(
-            activity,
-            prov("atTime"),
-            Term::Literal(Literal::new_typed_literal(t.to_string(), xsd::INTEGER)),
-        ));
+        let time = Literal::new_typed_literal(sparq_core::civil::format_utc(t), xsd::DATE_TIME);
+        for property in ["startedAtTime", "endedAtTime"] {
+            triples.push(Triple::new(activity.clone(), prov(property), time.clone()));
+        }
     }
     StatusJustification { triples }
 }
