@@ -335,6 +335,38 @@ pub enum EbvSemantics {
     Draft20260912,
 }
 
+/// What a variable of the tested solution means inside `EXISTS`, not a full dialect claim.
+///
+/// The two rules differ in a few patterns only: a `MINUS` inside `EXISTS`, and a path of
+/// length zero from a term that the graph does not contain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ExistsSemantics {
+    /// Published SPARQL 1.1 Recommendation, 21 March 2013, section 18.6: the variable is
+    /// replaced by its value. So it is no variable that the two sides of a `MINUS` share.
+    #[default]
+    Rec2013,
+    /// SPARQL 1.2 Working Draft, 22 December 2026, "Evaluation Semantics": each group inside
+    /// `EXISTS` starts with the tested solution. So both sides of a `MINUS` have its variables.
+    Draft20261222,
+}
+
+/// The rules that a VERSION announcement selects.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Dialect {
+    pub(crate) ebv: EbvSemantics,
+    pub(crate) exists: ExistsSemantics,
+}
+
+impl Dialect {
+    /// The rules for algebra without any announcement.
+    pub(crate) fn of(budget: &QueryBudget) -> Self {
+        Self {
+            ebv: budget.ebv_semantics.unwrap_or_default(),
+            exists: budget.exists_semantics.unwrap_or_default(),
+        }
+    }
+}
+
 /// A cooperative resource budget for one query evaluation (T15 server hardening).
 ///
 /// The executor checks it at coarse sites only (operator entry, once per outer
@@ -355,6 +387,9 @@ pub struct QueryBudget {
     /// or REC 2013 when absent. A conflicting announcement is rejected.
     /// This selects EBV behavior only, not full SPARQL version conformance.
     pub ebv_semantics: Option<EbvSemantics>,
+    /// The rule for `EXISTS`. `None` uses a query VERSION announcement, or REC 2013 when
+    /// absent. A conflicting announcement is rejected, as for [`Self::ebv_semantics`].
+    pub exists_semantics: Option<ExistsSemantics>,
     /// Wall-clock deadline. Native only: `std::time::Instant` is unusable on
     /// `wasm32-unknown-unknown` (it panics), so the field does not exist there —
     /// the row budget below stays fully portable.
@@ -1180,6 +1215,31 @@ impl PreparedQuery {
         Ok(explicit.or(announced).unwrap_or_default())
     }
 
+    /// Resolves the rule for `EXISTS`, rejecting unsupported labels and explicit conflicts.
+    /// Programmatic algebra without metadata uses the supplied option or REC 2013.
+    ///
+    /// # Errors
+    /// Rejects what [`Self::resolve_ebv_semantics`] rejects, and explicit-option conflicts.
+    pub fn resolve_exists_semantics(&self, explicit: Option<ExistsSemantics>) -> Result<ExistsSemantics, String> {
+        // Each label selects both rules, so conflicts between labels show there.
+        let announced = match self.resolve_ebv_semantics(None)? {
+            _ if self.versions.is_empty() => None,
+            EbvSemantics::Rec2013 => Some(ExistsSemantics::Rec2013),
+            EbvSemantics::Draft20260912 => Some(ExistsSemantics::Draft20261222),
+        };
+        if explicit.zip(announced).is_some_and(|(a, b)| a != b) {
+            return Err("SPARQL VERSION contradicts explicit EXISTS semantics".into());
+        }
+        Ok(explicit.or(announced).unwrap_or_default())
+    }
+
+    pub(crate) fn resolve_dialect(&self, budget: &QueryBudget) -> Result<Dialect, String> {
+        Ok(Dialect {
+            ebv: self.resolve_ebv_semantics(budget.ebv_semantics)?,
+            exists: self.resolve_exists_semantics(budget.exists_semantics)?,
+        })
+    }
+
     /// The wrapped `spargebra` algebra (e.g. to inspect the query form or dataset
     /// clause before execution).
     pub fn query(&self) -> &Query {
@@ -1442,13 +1502,13 @@ pub fn query_prepared_with_budget_detailed(
     prepared: &PreparedQuery,
     budget: &QueryBudget,
 ) -> Result<QueryResult, QueryFailure> {
-    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics).map_err(QueryFailure::Evaluation)?;
+    let dialect = prepared.resolve_dialect(budget).map_err(QueryFailure::Evaluation)?;
     let q = prepared.query_for_budget(budget);
     let active = active_dataset(graph, q).map_err(QueryFailure::Evaluation)?;
     let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
-    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+    exec::budget::with_dialect(budget, dialect, repeatable, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         let result = (|| match q {
             Query::Select { pattern, .. } => exec::eval_select(graph, pattern),
@@ -1491,9 +1551,9 @@ pub fn query_bgp_with_pattern_source(
             "Alternate BGP indexes are unavailable during query tracing".into(),
         ));
     }
-    let semantics = budget.ebv_semantics.unwrap_or_default();
+    let dialect = Dialect::of(budget);
     let repeatable = input.is_none_or(|p| exec::budget::repeatable_pattern(budget, p));
-    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+    exec::budget::with_dialect(budget, dialect, repeatable, || {
         let _query_base = exec::set_query_base(None);
         exec::eval_select_with_pattern_source(graph, patterns, alternate, input)
             .map_err(|message| exec::budget::failure().unwrap_or(QueryFailure::Evaluation(message)))
@@ -1519,13 +1579,13 @@ pub fn ask_prepared(graph: &Graph, prepared: &PreparedQuery) -> Result<bool, Str
 
 /// [`ask_prepared`] under a cooperative [`QueryBudget`] (deadline / max result rows).
 pub fn ask_prepared_with_budget(graph: &Graph, prepared: &PreparedQuery, budget: &QueryBudget) -> Result<bool, String> {
-    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
+    let dialect = prepared.resolve_dialect(budget)?;
     let q = prepared.query_for_budget(budget);
     let active = active_dataset(graph, q)?;
     let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
-    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+    exec::budget::with_dialect(budget, dialect, repeatable, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         match q {
             Query::Ask { pattern, .. } => exec::eval_ask(graph, pattern),
@@ -1558,13 +1618,13 @@ pub fn query_json_prepared_with_budget(
     prepared: &PreparedQuery,
     budget: &QueryBudget,
 ) -> Result<String, String> {
-    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
+    let dialect = prepared.resolve_dialect(budget)?;
     let q = prepared.query_for_budget(budget);
     let active = active_dataset(graph, q)?;
     let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
-    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+    exec::budget::with_dialect(budget, dialect, repeatable, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         match q {
             Query::Select { pattern, .. } => exec::eval_select_json(graph, pattern),
@@ -1586,13 +1646,13 @@ const JSON_CHUNK_BYTES: usize = 64 * 1024;
 /// document of [`query_json_stream_with_budget`], including its order of solutions.
 pub fn query_json_chunks_with_budget(graph: &Graph, sparql: &str, budget: &QueryBudget) -> Result<Vec<String>, String> {
     let prepared = PreparedQuery::parse(sparql)?;
-    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
+    let dialect = prepared.resolve_dialect(budget)?;
     let q = prepared.query_for_budget(budget);
     let active = active_dataset(graph, q)?;
     let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
-    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+    exec::budget::with_dialect(budget, dialect, repeatable, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         match q {
             Query::Select { pattern, .. } => exec::eval_select_json_chunks(graph, pattern, Some(JSON_CHUNK_BYTES)),
@@ -1641,7 +1701,7 @@ pub fn query_json_stream_prepared_with_budget(
     budget: &QueryBudget,
     mut sink: impl FnMut(String) -> std::ops::ControlFlow<()>,
 ) -> Result<(), String> {
-    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
+    let dialect = prepared.resolve_dialect(budget)?;
     let q = prepared.query_for_budget(budget);
     let active = active_dataset(graph, q)?;
     let graph = active.as_deref().unwrap_or(graph);
@@ -1651,7 +1711,7 @@ pub fn query_json_stream_prepared_with_budget(
         sink(chunk)
     };
     let repeatable = exec::budget::repeatable(budget, q);
-    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+    exec::budget::with_dialect(budget, dialect, repeatable, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         match q {
             Query::Select { pattern, .. } => {
@@ -1686,13 +1746,13 @@ pub fn count_prepared(graph: &Graph, prepared: &PreparedQuery) -> Result<usize, 
 
 /// [`count_prepared`] under a cooperative [`QueryBudget`].
 pub fn count_prepared_with_budget(graph: &Graph, prepared: &PreparedQuery, budget: &QueryBudget) -> Result<usize, String> {
-    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
+    let dialect = prepared.resolve_dialect(budget)?;
     let q = prepared.query_for_budget(budget);
     let active = active_dataset(graph, q)?;
     let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
-    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+    exec::budget::with_dialect(budget, dialect, repeatable, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         match q {
             Query::Select { pattern, .. } => exec::count_select(graph, pattern),

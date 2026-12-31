@@ -1,0 +1,41 @@
+{
+  "id": "replay/a-transition-without-parents",
+  "requirements": ["ED-6"],
+  "why": "The administrator begins e1 before any commit was seen. t1 has no parents, so it closes every commit that has no epoch root. a1 is one, and does not count. a2 belongs to e1.",
+  "epochs": {
+    "e0": {"epoch": 0, "publishers": ["alice"]},
+    "e1": {"epoch": 1, "publishers": ["alice"]}
+  },
+  "commits": {
+    "a1": {
+      "by": "alice", "in": "e0", "parents": [], "clock": 1,
+      "deltas": [{
+        "origin": "YQ", "sequence": "1", "basis": {"clock": {}, "cloud": []},
+        "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+        "removes": []
+      }]
+    },
+    "t1": {"by": "admin", "closes": "e0", "in": "e1", "parents": [], "clock": 1},
+    "a2": {
+      "by": "alice", "in": "e1", "parents": ["t1"], "clock": 2,
+      "deltas": [{
+        "origin": "YQ", "sequence": "2", "basis": {"clock": {"YQ": "1"}, "cloud": []},
+        "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}],
+        "removes": []
+      }]
+    }
+  },
+  "steps": [
+    {
+      "everyOrder": {
+        "access": ["e0", "e1"],
+        "of": ["a1", "t1", "a2"],
+        "counts": ["t1", "a2"],
+        "closedOut": ["a1"],
+        "epoch": 1,
+        "frontier": ["a2"],
+        "store": {"<http://e/s2> <http://e/p> \"1\" .": [["YQ", "2"]]}
+      }
+    }
+  ]
+}

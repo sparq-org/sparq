@@ -1,0 +1,329 @@
+{
+  "id": "objects/not-a-block",
+  "requirements": ["CORE-1"],
+  "why": "Block a breaks one rule for encoding or for the fields of a block. Such octets match no digest, whether the author took the digest of the correct block or of just these octets. So the block has not been received, and the object is incomplete. Values under a negative key are ignored, but the rules for encoding and the fixed limits hold inside them.",
+  "epochs": {"e0": {"epoch": 0, "publishers": ["alice"]}},
+  "cases": {
+    "an integer in 2 octets": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "encoding": "an integer in 2 octets"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "an integer in 2 octets, hashed like this": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {
+          "name": "a",
+          "text": "a ",
+          "encoding": "an integer in 2 octets",
+          "digestOf": "these octets"
+        },
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "an integer in 3 octets": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "encoding": "an integer in 3 octets"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "an integer in 3 octets, hashed like this": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {
+          "name": "a",
+          "text": "a ",
+          "encoding": "an integer in 3 octets",
+          "digestOf": "these octets"
+        },
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "an integer in 5 octets": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "encoding": "an integer in 5 octets"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "an integer in 5 octets, hashed like this": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {
+          "name": "a",
+          "text": "a ",
+          "encoding": "an integer in 5 octets",
+          "digestOf": "these octets"
+        },
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "an integer in 9 octets": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "encoding": "an integer in 9 octets"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "an integer in 9 octets, hashed like this": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {
+          "name": "a",
+          "text": "a ",
+          "encoding": "an integer in 9 octets",
+          "digestOf": "these octets"
+        },
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "keys out of order": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "encoding": "keys out of order"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "keys out of order, hashed like this": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "encoding": "keys out of order", "digestOf": "these octets"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "a key twice": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "encoding": "a key twice"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "a key twice, hashed like this": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "encoding": "a key twice", "digestOf": "these octets"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "an unknown key": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "encoding": "an unknown key"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "an unknown key, hashed like this": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "encoding": "an unknown key", "digestOf": "these octets"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "an indefinite length": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "encoding": "an indefinite length"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "an indefinite length, hashed like this": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "encoding": "an indefinite length", "digestOf": "these octets"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "a trailing octet": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "encoding": "a trailing octet"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "a trailing octet, hashed like this": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "encoding": "a trailing octet", "digestOf": "these octets"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "the last octet is missing": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "encoding": "the last octet is missing"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "the last octet is missing, hashed like this": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {
+          "name": "a",
+          "text": "a ",
+          "encoding": "the last octet is missing",
+          "digestOf": "these octets"
+        },
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "an unknown key in the root": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"], "encoding": "an unknown key"},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "another version": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "fields": {"1": 1}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "another version, changed after it was hashed": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "changedAfterwards": {"1": 1}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "an empty string as its version, changed after it was hashed": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "changedAfterwards": {"1": {"octets": 0}}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "another suite": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "suite": "urn:jeswr:w3id:e2ee-ng:draft:2026-07#suite-v1"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "a short identifier": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "fields": {"3": {"octets": 31}}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "a long nonce": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "fields": {"7": {"octets": 25}}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "a text as its position": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "fields": {"4": "1"}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "no commitment": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "fields": {"10": null}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "ignored: a text as a key": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "ignored": "a text as a key"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "ignored: keys out of order": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "ignored": "keys out of order"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "ignored: a key twice": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "ignored": "a key twice"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "ignored: an integer in 2 octets": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "ignored": "an integer in 2 octets"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "ignored: an indefinite length": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "ignored": "an indefinite length"},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "ignored: a map of 65": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "ignored": {"map of": 65}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "ignored: an array of 4097": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "ignored": {"array of": 4097}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    },
+    "ignored: 17 levels": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a ", "ignored": {"levels": 17}},
+        {"name": "b", "text": "b "}
+      ],
+      "expect": "incomplete"
+    }
+  }
+}

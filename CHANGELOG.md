@@ -30,6 +30,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GeoIndex::build_with_predicates` lets layers keep their own serialization
   predicates. Existing providers can decline the new operation by default (#2756).
 
+- **`LATERAL`** (SEP-0006) evaluates its right side for each solution of the left side, for
+  example to find the first few members of each group. The parser already accepted it. It works
+  in queries, updates and around `SERVICE`. The npm packages don't have it yet: the feature
+  `lateral` of `sparq-wasm` adds it to a build of your own (#8082).
+- **`EXISTS` as SPARQL 1.2 defines it**, for queries that start with `VERSION "1.2"`. Each group
+  inside starts with the tested solution, so both sides of a `MINUS` there have its variables. In
+  Rust, `QueryBudget::exists_semantics` selects the rule too. All other queries keep the rule of
+  2013 (#8181).
+
 - **OWL 2 QL query rewriting** is available in workspace builds of `sparq-cli` with
   `--features ql`. Use `query <file> <format> --reason ql '<sparql>'` for conjunctive
   SELECT and ASK queries, including unions. The CLI checks consistency and runs the

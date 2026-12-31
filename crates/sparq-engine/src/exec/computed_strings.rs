@@ -159,7 +159,10 @@ impl ComputedStrings {
     }
 
     /// Ends one [`Self::hold_bytes`].
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "parallel", not(feature = "vectorized"))))]
+    #[cfg(any(
+        feature = "lateral",
+        all(not(target_arch = "wasm32"), any(feature = "parallel", not(feature = "vectorized")))
+    ))]
     #[inline]
     pub(super) fn release(&self, bytes: usize) {
         if bytes != 0 {
@@ -204,11 +207,7 @@ impl ComputedStrings {
     }
 
     /// Reverses [`Self::retain`] for the terms from position `mark`.
-    #[cfg(any(
-        all(not(target_arch = "wasm32"), not(feature = "vectorized")),
-        feature = "service",
-        feature = "service-local"
-    ))]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "service", feature = "service-local"))]
     pub(super) fn forget_from(&mut self, mark: usize) {
         let bytes: usize = self.long.drain(mark.min(self.long.len())..).sum();
         let held = self.held.get_mut();

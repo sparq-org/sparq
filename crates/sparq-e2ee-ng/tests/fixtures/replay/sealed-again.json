@@ -1,0 +1,47 @@
+{
+  "id": "replay/sealed-again",
+  "requirements": ["BR-6", "ED-4", "ED-5"],
+  "why": "Somebody who can read a1 sealed its record again. copy has the right secret, so it is the same commit under another identifier, and a2 can count with either of them. hidden is under a secret that nobody knows, so it stays unread. wrong is under a secret that the member was given for epoch 0, too, but that is not the one whose digest the administrator signed (f0). This copy is rejected, and a1 still counts.",
+  "epochs": {
+    "e0": {"epoch": 0, "publishers": ["alice"]},
+    "f0": {"epoch": 0, "publishers": ["alice"]}
+  },
+  "commits": {
+    "a1": {
+      "by": "alice", "in": "e0", "parents": [], "clock": 1,
+      "deltas": [{
+        "origin": "YQ", "sequence": "1", "basis": {"clock": {}, "cloud": []},
+        "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+        "removes": []
+      }]
+    },
+    "copy": {"sealedAgain": "a1", "in": "e0"},
+    "hidden": {"sealedAgain": "a1", "in": "e0", "sealedUnder": "a made-up secret"},
+    "wrong": {"sealedAgain": "a1", "in": "e0", "sealedUnder": "f0"},
+    "a2": {
+      "by": "alice", "in": "e0", "parents": ["a1"], "clock": 2,
+      "deltas": [{
+        "origin": "YQ", "sequence": "2", "basis": {"clock": {"YQ": "1"}, "cloud": []},
+        "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}],
+        "removes": []
+      }]
+    }
+  },
+  "steps": [
+    {
+      "everyOrder": {
+        "access": ["e0", "f0"],
+        "of": ["a1", "copy", "hidden", "wrong", "a2"],
+        "counts": ["a1", "copy", "a2"],
+        "unread": ["hidden"],
+        "rejected": ["wrong"],
+        "epoch": 0,
+        "frontier": ["a2"],
+        "store": {
+          "<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]],
+          "<http://e/s2> <http://e/p> \"1\" .": [["YQ", "2"]]
+        }
+      }
+    }
+  ]
+}
