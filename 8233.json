@@ -1,0 +1,14 @@
+{
+ "pr": 8233,
+ "sha": "bb74e6a1704c2fd02d4c06f4c0166ae0ffcd87a3",
+ "title": "perf(text): keep one sorted list with its offsets for each token",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNDRnoou2gtdF51g3ZaPv6U",
+ "joined": "2026-12-31T02:26:45.603853+00:00",
+ "hold_from": "2026-12-31T02:26:45.603853+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
