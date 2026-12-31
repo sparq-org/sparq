@@ -1,0 +1,14 @@
+{
+ "pr": 8345,
+ "sha": "001a6f0064a93cda325980a0662c3dc8279d4991",
+ "title": "ci(main): compile the released programs for Windows before a tag does",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGFcdXWassgvMbi3iYi4z9Ni",
+ "joined": "2026-12-31T04:13:44.007742+00:00",
+ "hold_from": "2026-12-31T04:13:44.007742+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
