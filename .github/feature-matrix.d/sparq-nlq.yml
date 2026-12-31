@@ -41,17 +41,19 @@
   test: true
 
 # sq-2m6zm.6 (PKG NL-tool PRODUCT flavor): the configurable,
-# provider-agnostic OpenAI-compatible endpoint client (`EndpointLlm`). Unlike `live`
-# (a real Anthropic network call, never tested in CI), the `nlq-endpoint` tests drive
+# provider-agnostic OpenAI-compatible endpoint client (`EndpointLlm`). Unlike the
+# evaluation of `live` (a real network call, never made in CI), the `nlq-endpoint` tests drive
 # the REAL request/response/parse path against a loopback `TcpListener` stub
 # (`tests/endpoint_stub.rs`, `#![cfg(feature = "nlq-endpoint")]`) — fully offline, no
 # live network — so this leg gates the productized NL-tool round-trip. `cargo test -p
 # sparq-nlq --features nlq-endpoint --all-targets` runs the in-`endpoint.rs` unit tests
 # plus the stub integration suite; `clippy --all-targets -D warnings` covers the
 # feature-ON state. The DEFAULT (feature-OFF) build is covered by the workspace lane.
+# `live` is on for the unit tests of `src/live.rs`, which also use a loopback stub. The one
+# test that calls the real API stays `#[ignore]`d.
 - name: "sparq-nlq (nlq-endpoint — configurable OpenAI-compatible endpoint client)"
   crate: "sparq-nlq"
-  features: "nlq-endpoint"
+  features: "nlq-endpoint,live"
   test: true
 
 # sq-kufo1: policy accessors are compiled and tested only under the
