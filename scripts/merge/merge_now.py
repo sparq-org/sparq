@@ -175,7 +175,7 @@ def reviews(gh: GitHub, pr: int, sha: str) -> None:
                                 text=True, timeout=gh.timeout)
         headers, separator, body = result.stdout.partition("\n\n")
         status = re.fullmatch(r"HTTP/\d+(?:\.\d+)? (\d{3})(?: .*)?", headers.partition("\n")[0])
-        if separator and status and status[1] == "404" and result.returncode == 1:
+        if page == 1 and separator and status and status[1] == "404" and result.returncode == 1:
             return graphql_reviews(gh, pr, sha)
         result.check_returncode()
         if not separator or not status or status[1] != "200":

@@ -1279,6 +1279,17 @@ class Guard(unittest.TestCase):
         pull = {"number": 7, "headRefOid": self.head, "reviewThreads": page}
         return {"data": {"repository": {"nameWithOwner": "sparq-org/sparq", "pullRequest": pull}}}
 
+    def test_later_ccr_404_cannot_restart_with_empty_graphql(self):
+        second = f"{REVIEWS}?per_page=100&page=2"
+        self.data[REVIEWS] = [{"resolved": True} for _ in range(100)]
+        self.data[second] = 404
+        self.data["graphql"] = self.thread_page()
+        self.invoke(1)
+        paths = [request[0] for request in self.requests]
+        self.assertIn(second, paths)
+        self.assertNotIn("graphql", paths)
+        self.assertNotIn(MERGE_PR, paths)
+
     def test_only_ccr_http_404_uses_graphql(self):
         self.data["graphql"] = self.thread_page()
         for failure in (401, 403, 500, "ERROR", {"status": 404}, None):
