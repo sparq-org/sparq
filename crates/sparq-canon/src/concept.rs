@@ -838,6 +838,13 @@ mod tests {
                 err
             );
         }
+        // A body of the largest length is read.
+        assert_eq!(MAX_MULTIBASE_BODY_LEN, 164);
+        let widest_body = "00".repeat(82);
+        assert_eq!(
+            Multibase::Base16Lower.decode(&widest_body).unwrap(),
+            [0; 82]
+        );
         // Same for a body that is entirely valid base58btc characters and long
         // enough that decoding it would be the expensive path.
         let urn = format!("{}z{}", URN_PREFIX, "Q".repeat(4096));
@@ -978,10 +985,13 @@ mod tests {
             ConceptUrn::parse("http://ex/not-a-urn"),
             Err(ConceptError::NotConceptUrn)
         ));
-        assert!(matches!(
-            ConceptUrn::parse("urn:concept:"),
-            Err(ConceptError::NotConceptUrn)
-        ));
+        // The last name has a character across the end of the prefix.
+        for name in ["urn:concept:", "urn:concept", "urn:concept\u{e9}f1220"] {
+            assert!(matches!(
+                ConceptUrn::parse(name),
+                Err(ConceptError::NotConceptUrn)
+            ));
+        }
         assert!(matches!(
             ConceptUrn::parse("urn:concept:Q1220ff"),
             Err(ConceptError::UnknownMultibase('Q'))

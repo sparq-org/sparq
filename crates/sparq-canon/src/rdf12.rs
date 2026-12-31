@@ -756,7 +756,7 @@ impl CanonState {
                 let mut recursion_list: Vec<String> = Vec::new();
                 let mut skip = false;
 
-                for (i, related) in perm.iter().map(|&j| &blank_node_list[j]).enumerate() {
+                for related in perm.iter().map(|&j| &blank_node_list[j]) {
                     if let Some(cid) = self.canonical_issuer.get(related) {
                         path.push_str(&format!("_:{}", cid));
                     } else {
@@ -765,13 +765,9 @@ impl CanonState {
                         }
                         path.push_str(&format!("_:{}", issuer_copy.issue(related)));
                     }
-                    // Equality skips only when more will be appended (SPARQ PATCH §2),
-                    // so a complete tie reaches the tie-break below.
                     if !chosen_path.is_empty()
                         && path.len() >= chosen_path.len()
-                        && (path > chosen_path
-                            || (path == chosen_path
-                                && (i + 1 < perm.len() || !recursion_list.is_empty())))
+                        && path > chosen_path
                     {
                         skip = true;
                         break;
@@ -781,7 +777,7 @@ impl CanonState {
                     continue;
                 }
 
-                for (k, related) in recursion_list.iter().enumerate() {
+                for related in &recursion_list {
                     let result = self.hash_n_degree_quads::<D>(related, &issuer_copy, counter)?;
                     path.push_str(&format!("_:{}", issuer_copy.issue(related)));
                     path.push('<');
@@ -790,8 +786,7 @@ impl CanonState {
                     issuer_copy = result.issuer;
                     if !chosen_path.is_empty()
                         && path.len() >= chosen_path.len()
-                        && (path > chosen_path
-                            || (path == chosen_path && k + 1 < recursion_list.len()))
+                        && path > chosen_path
                     {
                         skip = true;
                         break;

@@ -87,9 +87,10 @@ canonical identifiers issued in step 5.3.1. `_:b1` and `_:b5` get different N-de
 hashes, so §1 never sees this tie.
 
 **Patch.** In `hash_n_degree_quads`:
-- Steps 5.4.4.3 and 5.4.5.5 skip a permutation on equality only when more will still
-  be appended to the path. In that case the final path is strictly greater, so this
-  skips exactly what upstream skipped, except a complete tie.
+- Steps 5.4.4.3 and 5.4.5.5 skip a permutation only when its path is greater, as the
+  specification says. A path that equals the chosen one is always complete, because all
+  paths have the same number of parts in the end. So the only paths that go on here and
+  not upstream are complete ties.
 - In step 5.4.6, a complete tie whose issuer differs from the chosen issuer is
   resolved by `path_tie_break_key`. That key covers the quads of the nodes the
   candidate issued on top of the Hn entry's starting issuer, with blank nodes written

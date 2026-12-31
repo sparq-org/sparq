@@ -52,6 +52,24 @@ fn nquads_text_entry_point_rejects_directional_literal_with_typed_error() {
     assert_directional(sparq_canon::canonicalize_nquads(doc));
 }
 
+/// A dataset with both unsupported terms is refused for its triple term.
+#[test]
+fn a_triple_term_is_reported_before_a_directional_literal() {
+    let triple_term = Quad::new(
+        BlankNode::new("b0").unwrap(),
+        NamedNode::new("http://ex/p").unwrap(),
+        directional_triple(),
+        GraphName::DefaultGraph,
+    );
+    for dataset in [
+        [directional_quad(), triple_term.clone()],
+        [triple_term, directional_quad()],
+    ] {
+        let error = sparq_canon::canonicalize_quads(&dataset).unwrap_err();
+        assert!(matches!(error, CanonError::TripleTerm), "{error:?}");
+    }
+}
+
 #[test]
 fn directional_literal_error_names_the_rdf12_profile() {
     let msg = CanonError::DirectionalLiteral.to_string();

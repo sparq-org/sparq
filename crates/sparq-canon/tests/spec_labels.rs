@@ -3,7 +3,9 @@
 //!
 //! `fixtures/rdf-canonize-5.0.0.txt` holds random datasets and what the JavaScript package
 //! `rdf-canonize` 5.0.0 makes of them (`canonize(quads, {algorithm: 'RDFC-1.0'})`), as
-//! `input`, a line `==`, `output`, a line `%%`.
+//! `input`, a line `==`, `output`, a line `%%`. The last fourteen consist of two or three
+//! copies of one component, so that only Hash N-Degree Quads tells most nodes apart, also
+//! by their place as a graph name.
 
 use sha2::{Digest, Sha256};
 use sparq_canon::{
@@ -33,7 +35,7 @@ fn labels_agree_with_rdf_canonize() {
         assert_eq!(canonical(input), expected, "input:\n{input}");
         datasets += 1;
     }
-    assert_eq!(datasets, 40);
+    assert_eq!(datasets, 54);
 }
 
 /// 4.4.3 (2.1) puts a quad into the map once for each blank node in it, so the hash of

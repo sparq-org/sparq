@@ -354,3 +354,101 @@ fn bounded_appendix_a_labels_preserve_signature_encoding() {
     assert_eq!(labels["x"], "c14n0");
     assert_eq!(labels["y"], "c14n1");
 }
+
+/// Each limit is the largest size that is accepted.
+#[test]
+fn a_dataset_may_be_as_large_as_the_limits() {
+    let line = "<urn:s> <urn:p> <urn:o> .\n";
+    let document = format!("{line}<urn:s> <urn:p> <urn:o> <urn:g> .\n");
+    let quads = sparq_canon::parse_nquads(&document).unwrap();
+    let exact = CanonicalizationLimits {
+        max_quads: 2,
+        max_input_bytes: document.len(),
+        max_output_bytes: document.len(),
+        max_hndq_calls: 0,
+        max_permutation_steps: 0,
+    };
+    let results = |cap: &CanonicalizationLimits| {
+        [
+            canonicalize_nquads_bounded(&document, cap),
+            canonicalize_quads_bounded_with::<Sha256>(&quads, cap),
+        ]
+        .map(|result| result.map_err(|error| error.to_string()))
+    };
+    assert_eq!(
+        results(&exact),
+        [Ok(document.clone()), Ok(document.clone())]
+    );
+    for (cap, message) in [
+        (
+            CanonicalizationLimits {
+                max_quads: 1,
+                ..exact
+            },
+            "input quad capacity",
+        ),
+        (
+            CanonicalizationLimits {
+                max_input_bytes: document.len() - 1,
+                ..exact
+            },
+            "input byte capacity",
+        ),
+        (
+            CanonicalizationLimits {
+                max_output_bytes: document.len() - 1,
+                ..exact
+            },
+            "output capacity",
+        ),
+    ] {
+        for result in results(&cap) {
+            assert!(
+                result.as_ref().is_err_and(|error| error.contains(message)),
+                "{result:?}"
+            );
+        }
+    }
+
+    // What the parser skips counts too.
+    let padded = format!("{}{line}", "\n".repeat(document.len()));
+    let error = canonicalize_nquads_bounded(&padded, &exact).unwrap_err();
+    assert!(error.to_string().contains("input byte capacity"), "{error}");
+}
+
+/// The output limit has to leave room for a canonical label at each place where a blank node
+/// stands: subject, object and graph name.
+#[test]
+fn every_blank_node_needs_room_for_its_label() {
+    let document = "_:a <urn:p> _:b _:c .\n_:a <urn:q> _:b .\n";
+    let quads = sparq_canon::parse_nquads(document).unwrap();
+    let mut cap = limits();
+    cap.max_output_bytes = document.len() + 5 * "c14n0".len();
+    assert_eq!(
+        issue_quads_bounded_with::<Sha256>(&quads, &cap)
+            .unwrap()
+            .len(),
+        3
+    );
+    cap.max_output_bytes -= 1;
+    let error = issue_quads_bounded_with::<Sha256>(&quads, &cap).unwrap_err();
+    assert!(error.to_string().contains("output capacity"), "{error}");
+}
+
+/// Two nodes that point at each other: each one leads to the other, which makes four calls.
+/// In a call, the other node is related in two ways, each with one order.
+#[test]
+fn the_work_limits_are_the_work_of_a_ring_of_two() {
+    let graph = [edge("a", "p", "b"), edge("b", "p", "a")];
+    let accepted = |calls, permutations| {
+        let cap = CanonicalizationLimits {
+            max_hndq_calls: calls,
+            max_permutation_steps: permutations,
+            ..limits()
+        };
+        canonicalize_quads_bounded_with::<Sha256>(&graph, &cap).is_ok()
+    };
+    assert!(accepted(4, 8));
+    assert!(!accepted(3, 8));
+    assert!(!accepted(4, 7));
+}

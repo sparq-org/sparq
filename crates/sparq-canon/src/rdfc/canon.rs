@@ -1154,8 +1154,7 @@ fn hash_n_degree_quads<D: Digest>(
             #[cfg(feature = "log")]
             debug!("with:");
 
-            let p_len = p.len();
-            for (i, related) in p.into_iter().enumerate() {
+            for related in p {
                 #[cfg(feature = "log")]
                 debug!(indent = 1, "- related: {}", related);
 
@@ -1187,13 +1186,8 @@ fn hash_n_degree_quads<D: Digest>(
                 debug!(indent = 2, "path: \"{}\"", path);
 
                 // [SPARQ PATCH §2] Upstream also skips when path EQUALS chosen path,
-                // which drops a tied candidate before 5.4.6 can compare it. Skip on
-                // equality only when more will still be appended (the final path is then
-                // strictly greater); a complete tie goes on to the 5.4.6 tie-break.
-                if !chosen_path.is_empty()
-                    && path.len() >= chosen_path.len()
-                    && (path > chosen_path
-                        || (path == chosen_path && (i + 1 < p_len || !recursion_list.is_empty())))
+                // which drops a tied candidate before 5.4.6 can compare it.
+                if !chosen_path.is_empty() && path.len() >= chosen_path.len() && path > chosen_path
                 {
                     continue 'perm_loop;
                 }
@@ -1220,8 +1214,7 @@ fn hash_n_degree_quads<D: Digest>(
                 }
             }
 
-            let recursion_len = recursion_list.len();
-            for (k, related) in recursion_list.into_iter().enumerate() {
+            for related in recursion_list {
                 #[cfg(feature = "log")]
                 debug!(indent = 1, "- related: {}", related);
 
@@ -1273,10 +1266,8 @@ fn hash_n_degree_quads<D: Digest>(
                 // 5.4.5.5) If chosen path is not empty and the length of path is greater
                 // than or equal to the length of chosen path and path is greater than
                 // chosen path when considering code point order, then skip to the next p.
-                // [SPARQ PATCH §2] As in 5.4.4.3: equality skips only if more follows.
-                if !chosen_path.is_empty()
-                    && path.len() >= chosen_path.len()
-                    && (path > chosen_path || (path == chosen_path && k + 1 < recursion_len))
+                // [SPARQ PATCH §2] As in 5.4.4.3: not if they are equal.
+                if !chosen_path.is_empty() && path.len() >= chosen_path.len() && path > chosen_path
                 {
                     continue 'perm_loop;
                 }

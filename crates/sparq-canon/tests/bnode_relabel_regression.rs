@@ -184,3 +184,35 @@ fn rdf12_path_agrees_with_standard_path_on_tie_cases() {
         }
     }
 }
+
+/// The choice between tied nodes follows neither the labels nor the order of the quads, and
+/// both paths choose alike, also where the next identifiers have a digit more.
+#[test]
+fn ties_do_not_follow_the_order_of_the_quads() {
+    let with_others = |text: &str, others: usize| -> Vec<String> {
+        let mut lines: Vec<String> = text.lines().map(|line| format!("{line}\n")).collect();
+        lines.extend((0..others).map(|i| format!("_:other{i} <http://ex/p> \"{i}\" .\n")));
+        lines
+    };
+    for (text, others) in [(ORIGINAL, 0), (ORIGINAL, 7), (EXTENDED, 0), (EXTENDED, 7)] {
+        let mut lines = with_others(text, others);
+        let reference = canonicalize_nquads(&lines.concat()).unwrap();
+        for turn in 0..2 * lines.len() {
+            if turn == lines.len() {
+                lines.reverse();
+            }
+            lines.rotate_left(1);
+            let document = lines.concat();
+            for document in [document.replace("_:b2 ", "_:c2 "), document] {
+                let quads = parse_nquads(&document).unwrap();
+                assert_eq!(canonicalize_quads(&quads).unwrap(), reference, "{document}");
+                #[cfg(feature = "rdf12-triple-terms")]
+                assert_eq!(
+                    sparq_canon::canonicalize_rdf12(&quads).unwrap(),
+                    reference,
+                    "{document}"
+                );
+            }
+        }
+    }
+}
