@@ -1,0 +1,14 @@
+{
+ "pr": 8439,
+ "sha": "bc42f28f8149218741b8ffeb4da8bcc64b069e26",
+ "title": "docs(zk-spec): few-rows condition, post-quantum status lists and pseudonyms",
+ "message": "Completes the text for #7976 and #7999: the order of data conditions, compacted scans, PQX-31, the exact-whir parameters schema, the security analysis and test vectors.\n\nClaude-Session: https://claude.ai/code/session_01KLrUeunDmZC7WGUPyExbhL\n",
+ "thread": "",
+ "joined": "2026-12-31T22:24:32.233768+00:00",
+ "hold_from": "2026-12-31T22:24:32.233768+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
