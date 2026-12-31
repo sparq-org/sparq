@@ -671,3 +671,77 @@ fn a_party_that_sends_wrong_messages_gets_no_false_evidence() {
         assert!(!field[at] && at + 4 < field.len(), "{id} {at}");
     }
 }
+
+#[test]
+fn larger_table_framed_contributions() {
+    use crate::tests::{issuer, licence};
+    use sparq_merkle_suite::{columns, poseidon::keypair_from_seed};
+    use std::fmt::Write;
+    use std::io::Read;
+
+    let mut r = req(
+        "SELECT (COUNT(*) AS ?n) { GRAPH ?g { ?s :category ?v } }",
+        2,
+    );
+    r.issuers = (1..=2).map(issuer).collect();
+    for key in &mut r.issuers {
+        key.schema = columns::WIDE_SCHEMA;
+    }
+    let make = |i: u8, n: usize, entries: usize| {
+        let mut doc = licence(i, &[], false).document;
+        // Repeated triples across different credential graphs count separately.
+        for j in 0..entries {
+            writeln!(doc, "<urn:s{j}> <urn:payments:category> <urn:value> .").unwrap();
+        }
+        for j in doc.lines().count()..n {
+            writeln!(doc, "<urn:s{j}> <urn:other> <urn:value> .").unwrap();
+        }
+        let c = columns::issue_for(
+            columns::WIDE_SCHEMA,
+            &doc,
+            &issuer(i).method,
+            &keypair_from_seed(&[i; 32]),
+            [i; 32],
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(columns::open(&c).unwrap().count, n);
+        Imported::import(&c).unwrap()
+    };
+    let wallet = [make(1, columns::WIDE_CAPACITY, 16), make(2, 80, 11)];
+    let (r, key) = approve_request(r);
+    let session = key.joint(&r, &r.domain).unwrap();
+    let (digests, pieces) = split(&session, &wallet);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = Local::trio()
+            .into_iter()
+            .enumerate()
+            .map(|(id, mut link)| {
+                let mut frames: Vec<_> = pieces
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, p)| {
+                        assert_eq!(session.piece_bytes(id, slot).unwrap(), p[id].len());
+                        let (first, rest) = p[id].split_at(37);
+                        first.chain(rest)
+                    })
+                    .collect();
+                let (session, digests) = (&session, &digests);
+                scope.spawn(move || {
+                    session
+                        .compute_from_readers(id, digests, &mut frames, &mut link)
+                        .unwrap()
+                        .0
+                })
+            })
+            .collect();
+        for worker in workers {
+            let e = worker.join().unwrap();
+            key.verifier.verify(&r, &e).unwrap();
+            assert_eq!(
+                cell(&e),
+                r#""27"^^<http://www.w3.org/2001/XMLSchema#integer>"#
+            );
+        }
+    });
+}
