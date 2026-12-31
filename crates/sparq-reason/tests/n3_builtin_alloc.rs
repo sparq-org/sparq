@@ -386,6 +386,27 @@ fn cases() -> Vec<Case> {
             "the result of the builtin Append",
         ),
         case(
+            // The parts of all cuts of one list are charged together.
+            "list:append that cuts",
+            format!(":a :l (\"{x}\" 1 2 3 4 5 6 7).\n"),
+            "{ :a :l ?l. (?s ?t) list:append ?l } => { :a :out ?s }.",
+            "{ :a :l ?l. ?l list:length ?n } => { :a :ok true }.",
+            8 * S,
+            "the result of the builtin Append",
+        ),
+        case(
+            // A data list again. The two big members stay, `:d` goes.
+            "list:remove",
+            format!(
+                ":c rdf:first \"{x}\"; rdf:rest :c1. :c1 rdf:first \"{x}\"; rdf:rest :c2.\n\
+                 :c2 rdf:first :d; rdf:rest rdf:nil.\n"
+            ),
+            "{ (:c :d) list:remove ?t } => { :a :out ?t }.",
+            "{ (:c :d) list:length ?n } => { :a :ok true }.",
+            2 * S,
+            "the result of the builtin Remove",
+        ),
+        case(
             // Four solutions of 4 KiB, each collected as a list naming it eight times: every
             // item fits, the list of them does not.
             "log:collectAllIn",
@@ -570,6 +591,17 @@ fn cases() -> Vec<Case> {
         checked(
             Check::Allocated,
             case(
+                "list:memberAt",
+                format!(":a :l (\"{}\").\n", y),
+                "{ :a :l ?l. (?l ?i) list:memberAt ?m } => { :a :out ?m }.",
+                "{ :a :l ?l. ?l list:length ?n } => { :a :ok true }.",
+                BIG,
+                "the result of the builtin MemberAt",
+            ),
+        ),
+        checked(
+            Check::Allocated,
+            case(
                 "list:first",
                 format!(":a :l (\"{}\").\n", y),
                 "{ :a :l ?l. ?l list:first ?m } => { :a :out ?m }.",
@@ -611,17 +643,6 @@ fn cases() -> Vec<Case> {
                 "{ :a :f ?f. ?f log:includes { :s :p ?l. ?l rdf:first ?h } } => { :a :ok true }.",
                 BIG,
                 "the rest of a list (rdf:rest)",
-            ),
-        ),
-        checked(
-            Check::Allocated,
-            case(
-                "time:timeZone",
-                format!(":a :p \"2020-01-01T00:00:00+{}\".\n", "0".repeat(BIG)),
-                "{ :a :p ?s. ?s time:timeZone ?t } => { :a :out ?t }.",
-                "{ :a :p ?s. ?s string:length ?n } => { :a :ok true }.",
-                BIG,
-                "the result of the builtin TimeZone",
             ),
         ),
         checked(

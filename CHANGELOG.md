@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **More built-ins in N3 rules**, as in the EYE reasoner. `log:equalTo` gives a variable its
+  value from the other side, `( ?x ?y ) list:append ( 1 2 3 )` gives every way to cut the
+  list, and `list:memberAt` and `list:remove` are new. (#2874)
+
 ### Changed
 
 - **Native Solid server:** a running server now folds the logs of its index one graph at a
@@ -16,6 +22,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   works when the index directory is a mount point. In Rust, `Graph::compact_named_slot`
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
+
+### Fixed
+
+- **Numbers and dates in N3 rules**, found by comparing random calls with the EYE reasoner.
+  `math:integerQuotient` rounds down for a negative divisor too: `(-7 -2)` gives 3, not 4.
+  `math:exponentiation` over integers and decimals binds nothing where there is no finite
+  value, such as `(0 -2)`, instead of `"inf"^^xsd:decimal`. `math:rounded` no longer moves
+  a double that lies just below a half or past 2^52. The words `nan`, `inf` and `infinity`
+  are not numbers. `time:day` reads the day of a date with a time zone, and
+  `time:timeZone` its time zone. (#2874)
 
 ## [0.2.0] - 2026-12-30
 

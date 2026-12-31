@@ -1977,6 +1977,9 @@ fn a_filter_on_an_uninstantiated_universal_is_undecided() {
         "?SCOPE log:notIncludes { ?SCOPE log:notIncludes { ?y log:equalTo :m } }.",
         "( { ?y log:equalTo :m } { :c :never :c } ) log:forAllIn ?SCOPE.",
         "( :t { ?y log:equalTo :m } () ) log:collectAllIn ?SCOPE.",
+        // The value of `?new` doesn't settle the rest.
+        "?SCOPE log:notIncludes { ( ?new ?y ) log:equalTo ( 1 :m ) }.",
+        "?SCOPE log:notIncludes { ( 1 :m ) log:equalTo ( ?new ?y ) }.",
     ] {
         assert!(!says(universal, filter), "{filter}");
         // A document's own quickvar is a universal of it too.
@@ -2001,9 +2004,15 @@ fn a_filter_no_value_can_change_is_decided() {
         "?f log:notEqualTo { @forAll :w. :w :p :b }.",
         "?SCOPE log:notIncludes { ( ?y :a ) log:equalTo ( :m :b ) }.",
         "( { ?y :k ?f } { ?y log:equalTo ?y } ) log:forAllIn ?SCOPE.",
+        "?SCOPE log:notIncludes { ( ?new ?new ) log:equalTo ( 1 2 ) }.",
     ] {
         assert!(says(universal, filter), "{filter}");
     }
+    // A formula's own universal is not open: no value turns the formula into `:m`.
+    assert!(says(
+        ":n :k :v ; :holds { @forAll :w. :w :p :b }.",
+        "?y :holds ?g. ?SCOPE log:notIncludes { ( ?new ?g ) log:equalTo ( 1 :m ) }."
+    ));
     for filter in [
         "?y log:notEqualTo ?y.",
         "( ?y :a ) log:equalTo ( :m :b ).",
