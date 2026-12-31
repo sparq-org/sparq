@@ -1,11 +1,11 @@
 {
  "pr": 8130,
- "sha": "e2bb95c71cda238be038fb83c8530b96f3030c86",
+ "sha": "18b5971bbdbcb93f59ba3b0245db99b1c52d8bbc",
  "title": "feat(engine): evaluate LATERAL (SEP-0006)",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGYKgvZMFGGRm4EsQyYrRpTu",
  "joined": "2026-12-31T00:07:12.503296+00:00",
- "hold_from": "2026-12-31T04:24:04.111792+00:00",
+ "hold_from": "2026-12-31T05:55:00.819288+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
