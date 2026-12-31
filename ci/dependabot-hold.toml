@@ -21,7 +21,7 @@ helpers = [
   "async-trait", "axum", "base16ct", "base64", "bs58", "chrono", "ciborium", "flate2", "hex",
   "itertools", "js-sys", "libc", "multiversion", "rayon", "regex-syntax", "reqwest", "rustix",
   "rustversion", "safe_arch", "serde", "serde_json", "tempfile", "thiserror", "tokio", "tower",
-  "tracing", "wasm-bindgen", "wasm-bindgen-futures", "zeroize",
+  "tracing", "wasm-bindgen", "wasm-bindgen-futures", "web-time", "zeroize",
 ]
 
 # ---- Any change to a file below these paths ----
@@ -118,7 +118,7 @@ names = ["@aztec/bb.js", "@noir-lang/*"]
 reason = "the Noir toolchain, which moves by hand as a whole"
 
 [[always]]
-names = ["geo", "i_overlay", "proj4rs"]
+names = ["geo", "proj4rs"]
 reason = "an earlier update changed GeoSPARQL answers"
 
 # ---- Only a breaking version of these: a new major, or a new minor of 0.x ----
