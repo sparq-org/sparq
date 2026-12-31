@@ -37,7 +37,8 @@ cargo run -p sparq-server -- --format turtle data.ttl
 # no data file => empty default graph (still answers queries, just no rows)
 cargo run -p sparq-server
 # custom bind addr / format (turtle | ntriples | nquads | trig, and jsonld | rdfxml through the
-# default-on features of those names). Named graphs in the file stay named graphs.
+# default-on features of those names). Named graphs in the file stay named graphs; one without
+# triples is not kept.
 # A NON-loopback bind (e.g. 0.0.0.0) is REFUSED unless --allow-remote / SPARQ_ALLOW_REMOTE=1 (no auth — see below).
 cargo run -p sparq-server -- --addr 0.0.0.0:8080 --allow-remote --format ntriples data.nt
 ```
