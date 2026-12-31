@@ -46,7 +46,8 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
   `NOW`/`RAND`/`UUID`/`STRUUID` (`volatile-builtins`: host `Date` clock,
   `crypto.getRandomValues` entropy) are compiled OUT of the lean default bundle,
   where they fail with an `"unsupported SPARQL function"` `JsError`. The published
-  npm bundles enable all three.
+  npm bundles enable all three. `LATERAL` (`lateral`) is opt-in too, and no
+  published bundle enables it.
 - **Opt-in JSON-LD and SHACL.** `jsonld` enables parsing. `jsonld-contexts` adds
   `Store.loadDatasetWithContexts(text, [[url, contextText], …])`, and `loadJsonLdWithContexts` to fold named
   graphs. `shacl` adds stateless `Store.validate(data, shapes, format)` and `Store.validateStore(shapes, format)`.

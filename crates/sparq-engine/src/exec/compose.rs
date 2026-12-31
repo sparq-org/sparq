@@ -148,6 +148,10 @@ fn optional_right(
     if let Some(r) = try_bound_join_service(graph, local, _left, right)? {
         return Ok(r);
     }
+    #[cfg(feature = "lateral")]
+    if local.lateral.is_some() {
+        return lateral::operand(graph, local, _left, right);
+    }
     eval_graph_pattern(graph, local, right)
 }
 

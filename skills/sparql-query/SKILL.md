@@ -80,7 +80,7 @@ methods documented in [data formats](../data-formats/named-accessors.md).
 ```toml
 [dependencies]
 sparq-core = "0.1"
-sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers, spatial-join
+sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers, spatial-join, lateral
 oxrdf = { version = "0.3", features = ["rdf-12"] }   # only if you build Terms yourself
 ```
 
@@ -519,6 +519,30 @@ sparq_engine::query(&g,
 sparq_engine::query(&g,
     "SELECT ?s WHERE { { SELECT ?s WHERE { ?s <http://ex/age> ?a } ORDER BY DESC(?a) LIMIT 1 } }").unwrap();
 ```
+
+<a id="lateral"></a>**The first few for each solution: `LATERAL`** ([SEP-0006](https://github.com/w3c/sparql-dev/blob/main/SEP/SEP-0006/sep-0006.md),
+an extension of SPARQL). `A LATERAL { B }` evaluates `B` for each solution of `A`, whose values `B`
+sees. A sub-`SELECT` alone can't do this, because its `LIMIT` counts over all solutions:
+
+```rust
+sparq_engine::query(&g, "PREFIX ex: <http://ex/>
+    SELECT * WHERE {
+      ?team a ex:Team
+      LATERAL { SELECT ?team ?member ?age { ?member ex:team ?team ; ex:age ?age } ORDER BY DESC(?age) LIMIT 2 }
+    }").unwrap(); // the two oldest members of each team
+```
+
+- A sub-`SELECT` has to return the shared variable (`?team` above). Otherwise the `?team` in it is
+  another variable, as in every sub-`SELECT`. The same holds for `GROUP BY`.
+- `FILTER`, `BIND`, `OPTIONAL` and `MINUS` in `B` see the values of `A`. `BIND … AS` and `VALUES` in
+  `B` can't assign a variable of `A`: that is a syntax error.
+- A `B` that is an ordinary join is planned and evaluated as one. Otherwise each distinct set of
+  values that `B` uses costs one evaluation, which starts from these values. `EXPLAIN` then shows
+  `Lateral`, and `EXPLAIN ANALYZE` the sums over all evaluations.
+- With `SERVICE` in `B` (feature `service`), the endpoint gets the values in the text of the request,
+  and `SERVICE ?endpoint` can take its address from `A`. Unless it is an ordinary join, each distinct
+  set of values is one request. A limit on requests is checked before the first.
+- A query with `LATERAL` has no zero-knowledge trace.
 
 `GROUP_CONCAT` skips unbound members. An expression error or a bound blank node or
 triple term leaves the aggregate unbound, including with `DISTINCT`. IRIs and literals
@@ -1764,13 +1788,14 @@ SPARQL Update `USING` identity behavior.
   });
   # Ok::<(), String>(())
   ```
-- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`, `spatial-join`):
+- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`, `spatial-join`, `lateral`):
   `canonical-answers` adds [canonical answers](#canonical-answers); `spatial-join` joins geometries
   through an installed spatial index; `regex` powers REGEX/REPLACE; `digest`
-  powers MD5/SHA*; `parallel` enables rayon scan/join/sort/aggregate. The **wasm** crate
-  (`sparq-wasm`) disables defaults, so on `wasm32-unknown-unknown` REGEX/hash builtins and
-  `QueryBudget::deadline` are absent (`max_rows` still works) unless `sparq-wasm` forwards its
-  `regex` / `digest` features. NOW()/RAND()/UUID()/STRUUID() need `wasm-volatile-builtins` on
+  powers MD5/SHA*; `lateral` evaluates [`LATERAL`](#lateral); `parallel` enables rayon
+  scan/join/sort/aggregate. The **wasm** crate
+  (`sparq-wasm`) disables defaults, so on `wasm32-unknown-unknown` REGEX/hash builtins, `LATERAL`
+  and `QueryBudget::deadline` are absent (`max_rows` still works) unless `sparq-wasm` forwards its
+  `regex` / `digest` / `lateral` features. NOW()/RAND()/UUID()/STRUUID() need `wasm-volatile-builtins` on
   wasm32. Standalone browser builds can generate blank node identifiers without enabling
   those functions. Native builds always include them.
 - **Composition**: `with_functions` and `with_view` install thread-locally (propagated into rayon

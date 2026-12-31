@@ -421,6 +421,15 @@ fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d:
             ));
             render_pattern(graphs, inner, out, d + 1, first)
         }
+        #[cfg(feature = "lateral")]
+        GraphPattern::Lateral { left, right } => {
+            if let Some(join) = exec::lateral::as_join(left, right) {
+                return render_pattern(graphs, &join, out, d, cap);
+            }
+            line("Lateral (the right side is evaluated for each solution of the left side)".into());
+            render_pattern(graphs, left, out, d + 1, first)?;
+            render_pattern(graphs, right, out, d + 1, second)
+        }
         other => {
             line(format!("{other:?}"));
             Ok(())

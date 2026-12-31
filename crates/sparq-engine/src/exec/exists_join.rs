@@ -28,7 +28,7 @@ thread_local! {
 }
 
 /// Strip negations from a conjunct that is only an EXISTS test.
-fn as_exists(e: &Expression) -> Option<(&GraphPattern, bool)> {
+pub(super) fn as_exists(e: &Expression) -> Option<(&GraphPattern, bool)> {
     let mut e = e;
     let mut wanted = true;
     while let Expression::Not(inner) = e {

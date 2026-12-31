@@ -33,6 +33,13 @@ pub(super) fn eval_modifiers(
                 order_canonical(graph, local, &mut b, expression, variables)?;
                 return Ok(project_bindings(b, variables));
             }
+            #[cfg(feature = "lateral")]
+            if local.lateral.is_some() {
+                let b = lateral::within(local, |v| variables.contains(v), |local| {
+                    eval_project_input(graph, local, inner, variables)
+                })?;
+                return Ok(project_bindings(b, variables));
+            }
             let b = match sink {
                 Some(sink) => sink.input(graph, local, inner, false)?,
                 None => eval_project_input(graph, local, inner, variables)?,
@@ -137,6 +144,10 @@ pub(super) fn eval_modifiers(
             if let Some(b) = id_groups::try_group_scan(graph, local, inner, variables, aggregates)? {
                 return Ok(b);
             }
+            #[cfg(feature = "lateral")]
+            if local.lateral.is_some() {
+                return lateral::group(graph, local, inner, variables, aggregates);
+            }
             let b = eval_graph_pattern(graph, local, inner)?;
             group_aggregate(graph, local, b, variables, aggregates)
         }
@@ -179,6 +190,13 @@ pub(super) fn try_topk_orderby(
 ) -> Result<Option<Bindings>, String> {
     match inner {
         GraphPattern::Project { inner: proj_inner, variables } => {
+            #[cfg(feature = "lateral")]
+            if local.lateral.is_some() {
+                let b = lateral::within(local, |v| variables.contains(v), |local| {
+                    try_topk_orderby(graph, local, proj_inner, row_budget)
+                })?;
+                return Ok(b.map(|b| project_bindings(b, variables)));
+            }
             Ok(try_topk_orderby(graph, local, proj_inner, row_budget)?
                 .map(|b| project_bindings(b, variables)))
         }
@@ -1657,6 +1675,10 @@ pub(super) fn try_capped(
             };
             Ok(Some(extend_bindings(graph, local, b, variable, expression)?))
         }
+        #[cfg(feature = "lateral")]
+        GraphPattern::Lateral { left, right } => {
+            lateral::try_capped(graph, local, left, right, cap, usage)
+        }
         _ => Ok(None),
     }
 }
@@ -2486,6 +2508,8 @@ pub(super) fn eval_graph_named_pref(
             correlation: local.correlation.clone(),
             substitute_exists_domains: local.substitute_exists_domains,
             substitute_nested_exists: local.substitute_nested_exists,
+            #[cfg(feature = "lateral")]
+            lateral: local.lateral.clone(),
             ..local.nested()
         };
         let b = eval_graph_pattern(sub, &mut sub_local, inner)?;
@@ -2775,16 +2799,25 @@ pub(crate) fn trace_label(p: &GraphPattern, _allow_components: bool) -> String {
         GraphPattern::Slice { .. } => "Slice".into(),
         GraphPattern::OrderBy { .. } => "OrderBy".into(),
         GraphPattern::Group { .. } => "Group".into(),
+        #[cfg(feature = "lateral")]
+        GraphPattern::Lateral { left, right } => match lateral::as_join(left, right) {
+            Some(join) => trace_label(&join, _allow_components),
+            None => "Lateral".into(),
+        },
         _ => "Other".into(),
     }
 }
 
 
-fn eval_graph_pattern_inner(
+pub(super) fn eval_graph_pattern_inner(
     graph: &Graph, local: &mut LocalVocab, p: &GraphPattern, minus_operand: bool,
 ) -> Result<Bindings, String> {
     if !local.substitute_exists_domains {
         return eval_graph_pattern_unsubstituted(graph, local, p, None);
+    }
+    #[cfg(feature = "lateral")]
+    if local.lateral.is_some() {
+        return lateral::eval_right(graph, local, p);
     }
     let bindings = if exists_domain::independent_projected_set(p, &local.correlation, minus_operand) {
         exists_domain::eval_projected_set(graph, local, p)?
@@ -2889,9 +2922,17 @@ pub(super) fn eval_pattern_to(
                     return Ok(b);
                 }
             }
+            #[cfg(all(feature = "lateral", not(target_arch = "wasm32")))]
+            if local.lateral.is_some() {
+                return lateral::filter(graph, local, inner, expr);
+            }
             let mut b = eval_filter_input(graph, local, inner, expr)?;
             filter_solutions(graph, local, inner, &mut b, expr)?;
             Ok(b)
+        }
+        #[cfg(feature = "lateral")]
+        GraphPattern::Join { left, right } if local.lateral.is_some() => {
+            lateral::join(graph, local, left, right)
         }
         GraphPattern::Join { left, right } => {
             #[cfg(not(target_arch = "wasm32"))]
@@ -2957,9 +2998,16 @@ pub(super) fn eval_pattern_to(
             #[cfg(feature = "zk")]
             let _zk = crate::zk::op_scope(crate::zk::Op::Minus);
             let l = eval_graph_pattern_in_scope(graph, local, left, true)?;
+            #[cfg(feature = "lateral")]
+            if local.lateral.is_some() {
+                let r = lateral::operand(graph, local, &l, right)?;
+                return Ok(minus_bindings(l, r));
+            }
             let r = eval_graph_pattern_in_scope(graph, local, right, true)?;
             Ok(minus_bindings(l, r))
         }
+        #[cfg(feature = "lateral")]
+        GraphPattern::Lateral { left, right } => lateral::eval(graph, local, left, right),
         GraphPattern::Values { variables, bindings } => values_bindings(graph, local, variables, bindings),
         GraphPattern::Path { subject, path, object } => {
             // zk-trace: property-path expansion scans the store without
@@ -3004,6 +3052,7 @@ pub(super) fn eval_pattern_to(
         | GraphPattern::Slice { .. }
         | GraphPattern::OrderBy { .. }
         | GraphPattern::Group { .. } => eval_modified(graph, local, p),
+        #[cfg(not(all(feature = "lateral", any(feature = "service", feature = "service-local"))))]
         other => Err(format!("unsupported graph pattern: {other:?}")),
     }
 }

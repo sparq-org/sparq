@@ -159,7 +159,10 @@ impl ComputedStrings {
     }
 
     /// Ends one [`Self::hold_bytes`].
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "parallel", not(feature = "vectorized"))))]
+    #[cfg(any(
+        feature = "lateral",
+        all(not(target_arch = "wasm32"), any(feature = "parallel", not(feature = "vectorized")))
+    ))]
     #[inline]
     pub(super) fn release(&self, bytes: usize) {
         if bytes != 0 {

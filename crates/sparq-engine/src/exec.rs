@@ -409,6 +409,9 @@ pub struct LocalVocab<'dataset> {
     /// A surrounding projection or OPTIONAL also governs nested tests,
     /// even if this level has no bound captures to substitute.
     substitute_nested_exists: bool,
+    /// Set in the right side of a LATERAL, whose captures keep their columns.
+    #[cfg(feature = "lateral")]
+    lateral: Option<std::sync::Arc<lateral::Scope>>,
     /// All descendants must respect non-repeatable calls in the enclosing query.
     #[cfg(not(target_arch = "wasm32"))]
     path_groups: bool,
@@ -685,6 +688,9 @@ use self::compose::*;
 mod antijoin;
 use self::antijoin::*;
 
+#[cfg(feature = "lateral")]
+pub(crate) mod lateral;
+
 /// Evaluation seeded from the keys of an already known operand.
 #[cfg(not(target_arch = "wasm32"))]
 mod restrict;
@@ -873,6 +879,8 @@ mod path_pushdown_tests;
 /// the SILENT/variable-endpoint branches with a mocked transport.
 #[cfg(all(test, feature = "service"))]
 mod service_exec_tests;
+#[cfg(all(test, feature = "service", feature = "lateral"))]
+mod lateral_service_tests;
 /// sq-53ti (gh-49) — SPARQL 1.1 aggregate-over-EMPTY-multiset semantics.
 ///
 /// Pins the §18.5.1 "Set Functions over an empty group" contract that downstream
