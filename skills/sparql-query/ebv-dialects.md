@@ -69,8 +69,7 @@ with Rayon workers. Nested public engine invocations use their own option or
 default and restore the outer query on return/unwind. Per-row EBV does not
 read a global or thread-local selector. The PATHS extension remains
 REC 2013 only and rejects other VERSION labels. So do updates of the Solid and LWS servers,
-of SHACL rules, of `sparq-crdt`, `sparq-forms` and `sparq-prov`. The parser still
-accepts every label syntactically; syntax acceptance does not establish an executable dialect.
+of `sparq-crdt` and `sparq-forms`. The parser still accepts every label syntactically; syntax acceptance does not establish an executable dialect.
 
 Custom-aggregate parsing, inline OVER rewriting and text/structured EXPLAIN
 ANALYZE preserve the same announcements. The opt-in engine result cache includes the resolved rules in
