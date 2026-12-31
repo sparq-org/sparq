@@ -50,3 +50,14 @@ test("a malformed (non-'/'-leading) value falls back to the Pages default", () =
   assert.equal(basePath(), "/sparq");
   assert.equal(withBasePath("/logo.svg"), "/sparq/logo.svg");
 });
+
+test("asset prefixes end at a path segment", () => {
+  process.env[KEY] = "/demo///";
+  assert.equal(withBasePath("/logo.svg"), "/demo/logo.svg");
+  process.env[KEY] = "/";
+  assert.equal(withBasePath("/logo.svg"), "/logo.svg");
+  for (const bad of ["//example.org", "/demo?query", "/demo#part", "/demo\\sub"]) {
+    process.env[KEY] = bad;
+    assert.equal(withBasePath("/logo.svg"), "/sparq/logo.svg");
+  }
+});

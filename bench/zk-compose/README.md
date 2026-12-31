@@ -181,23 +181,32 @@ hand-typed that could drift:
   (`crates/sparq-zk-compose/src/dispatch.rs`, `resolve_circuit`, sq-cfmv): value-lane
   members (`filter_value_dl_*`) are legal only against a method that committed a
   value handle (`dual-leaf-v2` / the `value-only` research dial). V1 value members
-  return `LegacyV1ValueMember`, including legacy use. The value-lane gate stays
-  CLOSED. String-lane members
-  (scan, join, path, revoke, issuer, holder, the blake3-token `filter_*` lanes) are
-  legal against `string-canonical` / `dual-leaf` but not `value-only`.
-  [OPUS-5.5] Successful-result members (`result_v1_*` through `result_v4_*`) are
-  legal against `string-canonical` only, because they authenticate whole
+  return `LegacyV1ValueMember`, including legacy use. The V2 scan and join members
+  (`scan_v2dl_*`, `join_eq_v2dl_*`) are legal against `dual-leaf-v2` only, and the
+  opaque `scan_k*` / `join_eq_na*` members against `string-canonical` and
+  `dual-leaf` (V1) only. The other string-lane members (path, revoke, issuer,
+  holder, the blake3-token `filter_*` lanes) are legal against every method except
+  `value-only`.
+  Successful-result members (`result_v1_*` through `result_v5_*`) are legal
+  against `string-canonical` only, because they authenticate whole
   string-canonical graphs; the generator fails on any other `result_` version.
 
-**`legal: true` means DISPATCH-COMPATIBLE, not end-to-end provable today.** It says
+**`legal: true` means DISPATCH-COMPATIBLE, not end-to-end provable.** It says
 the `(method, circuit)` pair is *admitted* by the resolver rule — nothing more. It
 does **not** assert the configuration can currently be committed, proved, and
-verified end to end: the `dual-leaf` host-leaf encoding (sq-j506) is **not yet
-implemented**, and `resolve_circuit` is **not yet wired into `verify_manifest`**. So
-a `legal: true` cell records design-level (structural) legality under the still-
-unwired resolver, not an operational provable path — a distinction that is
-load-bearing on a ZK surface. Only `string-canonical` is implemented end-to-end
-today.
+verified end to end. What exists beyond the rule:
+
+- `string-canonical` is the default method and works end to end.
+- `dual-leaf-v2` (OFF-by-default `dual-leaf` feature) has a host commitment builder,
+  `verify_manifest` consults `resolve_circuit` with the method authenticated from
+  the issuer signature, and the flat verifier accepts V2 scans, joins and value
+  FILTERs (the `live_v2_*` tests in `crates/sparq-zk-compose/tests/e2e.rs`). It has
+  one compiled size each for scan and join and no general builder for their
+  component witnesses, and the extended verifier refuses it.
+- `dual-leaf` (V1) is superseded: only already-issued credentials, string-lane
+  checks only.
+- `value-only` has no leaf encoder, so none of its `legal: true` cells can be
+  committed or proved.
 
 An **illegal** cell carries `legal: false` + the fail-closed `reason` and NO
 per-cell gate number (the config does not exist, so it has no cost); the circuit's

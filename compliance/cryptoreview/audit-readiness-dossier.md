@@ -73,7 +73,7 @@ collaborative / multi-prover (MPC) path is **explicitly out of scope for `sq-qhy
 
 ### 1.2 The verifier (`crates/sparq-zk-compose/src/verifier.rs`)
 
-This single file (~5.5k lines) is the highest-risk surface — it is the seam between a
+This single file is the highest-risk surface — it is the seam between a
 prover-supplied manifest JSON and the detached Barretenberg proof. The
 audit-relevant symbols (cite **by symbol name**; line numbers move with the tree, so
 the auditor should `grep -n` against the checkout rather than trust any number quoted
@@ -91,8 +91,11 @@ in the older research docs):
   relying party's query; obligation audit-#5/#6/#10.
 - `bind_revocation` / `bind_hidden_revocation` — status-list liveness gates;
   obligation audit-#12.
-- `bind_holder_pop` — holder proof-of-possession gate (see §6.2 for its documented
-  limit).
+- `bind_holder_pop` / `bind_holder_binding` — holder proof-of-possession gate, bound to
+  the credential (see §6.2 for its documented limit).
+- `value_obligation::derive` and `dispatch::resolve_circuit` (separate files, feature
+  `dual-leaf`) — which value-FILTER sub-proofs the query demands, and which circuit is
+  legal for the authenticated commitment method; obligation CR-G9.
 - the `SeenNonces` trait + `record_fresh` (declared trait + file-backed impl) — the
   single-use nonce / replay store; obligation audit-#4.
 - `derive_id` — re-derives the `CircuitId` (size bucket / parameters); obligation
@@ -120,7 +123,12 @@ layout the verifier must reconstruct.
 **Deployed circuit binaries** (size buckets, each with its own `main`):
 `scan_k{1,2}_n{16,64}_r{4,8}`, `filter_int_d{1..4}`, `filter_signed_int_d{2,4}`,
 `filter_decimal_i3_f2`, `filter_f64`, `filter_f64_d{1..4}`, `join_eq_na{16,64}_nb{16,64}`,
-`holder_pok`, `holder_set_d4`, `hidden_issuer_d4`, `revoke_unset_d10`.
+`holder_pok`, `holder_set_d4`, `hidden_issuer_d4`, `revoke_unset_d10`,
+`revoke_hidden_ref_d10_a4`; with the OFF-by-default `dual-leaf` feature also the
+`filter_value_dl_*`, `scan_v2dl_*` and `join_eq_v2dl_*` members, with
+`extended-fragment` the `path_reach_*` members. The separate `result_v*` family has its
+own statement and verifier. The complete, CI-checked list is
+[`gate_count_snapshot.json`](../../crates/sparq-zk-compose/tests/gate_count_snapshot.json).
 
 ### 1.4 The composition seam (the auditor's load-bearing focus)
 
@@ -138,15 +146,14 @@ re-examine that:
    no omitted `pub`, no included private parameter, and no missed `-> pub` return,
    for **every** member including the f64 and k=2 buckets.
 
-## 2. The full obligation set (CR-G1..CR-G8)
+## 2. The full obligation set (CR-G1..CR-G9)
 
-This consolidates the gap register (`gap-register.md`, gaps CR-G1..CR-G7) **plus a
-new entry CR-G8** derived from the dual-leaf adversarial review (`#793`/`#794`,
-`research/zk-dual-leaf-issuer-desync-review.md`). **CR-G8 is introduced here for the
-auditor's benefit and is NOT yet reflected in `gap-register.md`** — registering it
-there is a tracked follow-up (§8, the §9.3 bead from the review). The auditor should
-treat CR-G8 as a design-decision-with-named-cost the dossier surfaces, not an
-established register entry.
+This consolidates the gap register (`gap-register.md`, gaps CR-G1..CR-G9). CR-G8 comes
+from the dual-leaf adversarial review (`#793`/`#794`,
+`research/zk-dual-leaf-issuer-desync-review.md`), CR-G9 from the configurable-commitment
+program (`research/zk-configurable-commitment-security.md` §7). Both are registered in
+`gap-register.md`, which is authoritative where the wording differs. The auditor should
+treat CR-G8 as a design decision with a named cost.
 
 | ID | Obligation (framed as "what an auditor must verify / what is NOT yet externally established") | Severity | Status |
 |---|---|---|---|
@@ -155,9 +162,10 @@ established register entry.
 | **CR-G3** | Public-input empirical anchors were missing for `filter_f64_d*` + k=2 scan members; without them a toolchain bump could silently drift serialization. Probe-captured anchors landed — verify they exist and the lane recaptures-and-compares them. | HIGH | ADDRESSED — verify before relying (`sq-f9tl` closed) |
 | **CR-G4** | No FIPS 140-3 validated module; the negative claim is stated (`fips-posture.md`). The auditor need not act, but should note the ZK primitives (BN254 / Poseidon2 / Schnorr-over-Baby-JubJub) are **not** FIPS-approved. | LOW | ADDRESSED → audit-ready negative claim (`sq-cu32` landed) |
 | **CR-G5** | No instrumented constant-time / side-channel measurement; a **source-level** review exists (`side-channel-analysis.md`). Present exposure is argued LOW by *architectural placement* (verify path carries no secret; signing is issuance-side), **not** by constant-time primitives. `sq-j3b9` has since removed the square-and-multiply control-flow shape from the two secret-scalar multiplications on the signing path (a sparq-owned fixed-width always-add ladder replaces arkworks' bit-branching `mul_bigint`), but the arkworks **field-op** residual — the actual curve/dep swap — remains open and the "not asserted constant-time" posture is deliberately UNCHANGED. The auditor must judge whether an instrumented `dudect`/`ctgrind` pass is required for the threat model. | P2 | ADDRESSED-by-analysis (`sq-egx6`; hardening beads `sq-u8a8`/`sq-19ej`/`sq-it50`/`sq-7ltf`/`sq-8jv7` landed; `sq-j3b9` PARTIAL — scalar-mul shape only) |
-| **CR-G6** | Residual ZK privacy / binding **deferrals** (not soundness breaks): in-circuit salt binding not done (salt verified verifier-side-clear); per-graph salt + list-IRI/version disclosed in the clear (linkability handles); `bind_holder_pop` is not credential-bound (see §6.2). The auditor must confirm these are deferrals, not soundness re-openings. | MEDIUM (privacy) | OPEN — tracked (`sq-hyhj`, `sq-93h`, `sq-i1dt`, `sq-42e3` under `sq-1s2`) |
+| **CR-G6** | Residual ZK privacy / binding **deferrals** (not soundness breaks): in-circuit salt binding not done (salt verified verifier-side-clear); per-graph salt disclosed in the clear; list-IRI/version disclosed on the clear-index and committed-index revocation paths (linkability handles). The salt on the hidden-only path is a known, accepted disclosure: `sq-93h` was assessed NO-BUILD ([record](../../research/zk-hidden-path-salt-disclosure.md)), because under its issuance assumption the clear `C(G)` already links whatever the salt links; hiding the salt alone is not the remedy. The auditor must confirm these are deferrals, not soundness re-openings, and check that record's assumptions (A1) and (D1). The holder credential-binding deferral has closed (§6.2). | MEDIUM (privacy) | OPEN — tracked (`sq-hyhj`, `sq-6qe` under `sq-1s2`) |
 | **CR-G7** | `sparq-mpc` malicious security / collaborative-proof (M4) is **deferred**: no malicious-security, no distributed-signature-over-secret-shared-witness. Out of scope for `sq-qhy4` (single-prover only). | HIGH (for any MPC reliance) | NOT-SOUND (research-only) / deferred (`sq-bjl`, `sq-34ml`, `sq-ox16`; coZK re-audit `sq-9hrn`) |
-| **CR-G8** | **NEW (from `#793`/`#794`).** A *proposed* dual-leaf term encoding (issue `#769`) would **REMOVE an in-circuit invariant the current circuit enforces** — INV-VL (value = parse(committed lexical), enforced against arbitrary/malicious committers) — replacing it with an honest-issuer-for-value assumption. This is a **trust-model regression for the value-FILTER lane**, not a free gate win. The auditor must (a) confirm INV-VL **holds today** in `filter_int.nr`/`filter_signed.nr`/`filter_float.nr`, and (b) decide whether the dual-leaf's honest-issuer-only value lane is acceptable for the target deployments. See §3 and §5.1. | HIGH (if dual-leaf adopted) | DESIGN-DECISION (proposed; not implemented). Register-entry follow-up tracked (§8). |
+| **CR-G8** | **From `#793`/`#794`.** The dual-leaf term encoding (issue `#769`), implemented behind the OFF-by-default `dual-leaf` feature, **REMOVES an in-circuit invariant the string-canonical circuits enforce** — INV-VL (value = parse(committed lexical), enforced against arbitrary/malicious committers) — replacing it with an honest-issuer-for-value assumption. This is a **trust-model regression for the value-FILTER lane**, not a free gate win. The auditor must (a) confirm INV-VL **holds today** in `filter_int.nr`/`filter_signed.nr`/`filter_float.nr`, and (b) decide whether the dual-leaf's honest-issuer-only value lane is acceptable for the target deployments. See §3 and §5.1. | HIGH (if dual-leaf adopted) | DESIGN-DECISION, implemented as an opt-in; registered in `gap-register.md`; not externally audited. |
+| **CR-G9** | The `(commitment method × circuit × signature)` compatibility matrix must refuse every illegal pair. `verify_manifest` authenticates the method from the issuer signature and, with the `dual-leaf` feature, resolves each sub-proof's circuit against it (`dispatch::resolve_circuit`). The auditor must confirm the matrix is enforced fail-closed end to end; the full obligation is in `gap-register.md`. | HIGH | OPEN / EXTERNAL-REQUIRED (`sq-qhy4`) |
 
 ### 2.1 Cross-document map (so the auditor sees the chain)
 
@@ -299,8 +307,8 @@ resolved here.
   value-FILTER while its lexical/term identity is "5"** — there is no desync state
   reachable today. (Call this INV-VL: *value = parse(committed lexical), enforced
   in-circuit against an arbitrary committer.*)
-- **Confirm the dual-leaf would DELETE INV-VL.** The proposed dual-leaf FILTER member
-  introduces two *independent* witnesses (a value hook and a lexical-component
+- **Confirm the dual-leaf DELETES INV-VL.** The dual-leaf FILTER members
+  (`filter_value_dl_*`, OFF-by-default `dual-leaf` feature) use two *independent* witnesses (a value hook and a lexical-component
   witness); nothing constrains `value_hook == parse(preimage(lexical_component))`
   in-circuit without re-introducing the lexical parse the change exists to delete. The
   reviewer must judge that this is a **strict trust-model regression for the
@@ -326,14 +334,16 @@ resolved here.
 
 ### 5.2 Holder-PoK / hidden-issuer in-circuit Schnorr
 
-- **Credential-binding gap (the headline).** The currently-shipped `bind_holder_pop`
-  checks only that the holder is in the registry and proves a Schnorr PoP over the
-  nonce — it reads **no commitment, attestation, or issuer signature**, so it binds
-  the *nonce*, not the *credential*. The auditor must confirm this means **among
-  trusted holders, one could present another's credential**, and that closing it
-  (the `zk-holder-pop-design.md` design, bead `sq-c2ql`) requires the
-  `holder_pk_digest` to be folded **into the issuer signature** (a new domain tag),
-  never read from a prover JSON field — a JSON-only check is **audit-#1 reopened**.
+- **Credential binding (the headline).** `bind_holder_pop` checks that the holder is in
+  the registry and that the PoP signs the verifier's nonce, and then
+  (`bind_holder_binding`) that the presented key matches the `holder_pk_digest` the
+  issuer folded **into its signature** for that credential
+  (`commitment_message_with_holder`). The auditor must confirm that the digest is taken
+  only from the verified issuer signature, never from a prover JSON field — a JSON-only
+  check is **audit-#1 reopened** — and that **no trusted holder can present another's
+  holder-bound credential**. Without a holder binding a credential is a bearer
+  credential: `HolderBindingPolicy::allow_bearer()` (the default) accepts it,
+  `require_binding()` refuses it.
 - **In-circuit hidden-key tier (`holder.nr` `holder_pok`).** The auditor must verify
   the circuit asserts: on-curve `hpk`; identity-key rejection
   (`!((hpk.x == 0) & (hpk.y == 1))`); `assert_lt_l(hsk)` (canonical scalar, `s < L`);
@@ -345,9 +355,11 @@ resolved here.
   sharing its own secret (non-transferability is out of scope); does **not** prove the
   holder is a human; the clear-key tier does **not** hide *which* holder (linkability);
   it does **not** retroactively fix bearer credentials.
-- **Status.** The credential-bound holder PoK is **design-for-review / not yet
-  implemented**; opt-in by policy when built. Gate count unmeasured (must be measured
-  + regression-gated before any figure is published).
+- **Status.** Implemented and opt-in by policy (`require_in_circuit_pok`,
+  `bind_holder_pok`); internal tests only (`holder_pop_forge.rs`,
+  `holder_pok_binding.rs`), not externally audited. Gate counts of `holder_pok` and
+  `holder_set_d4` are baselined in
+  [`gate_count_snapshot.json`](../../crates/sparq-zk-compose/tests/gate_count_snapshot.json).
 
 ### 5.3 Nullifier / replay
 
@@ -404,12 +416,16 @@ To prevent re-litigation, the auditor should treat these as existing controls (t
   SHA-256 release digests, RDFC-1.0 canonicalisation, OS-CSPRNG sourcing.
 - Containment: `publish = false` + wasm exclusion (CR-13).
 
-### 6.2 The documented holder-binding limit (cite as a KNOWN deferral, CR-G6 / NEW-2a)
+### 6.2 The documented holder-binding limit (bearer credentials)
 
-`bind_holder_pop` proves possession of a *trusted holder key* over the nonce but does
-**not** bind it to the specific credential. This is a documented deferral (re-audit
-NEW-2a), not a soundness re-opening — a revoked/forged credential still fails, an
-untrusted holder still fails. Closing it is bead `sq-c2ql` (§5.2).
+The re-audit recorded as NEW-2a that `bind_holder_pop` was not bound to the specific
+credential. That deferral has closed (`sq-z8s7`, `sq-c2ql`, `sq-i1dt`, `sq-42e3`):
+the gate compares the presented key with the holder digest the issuer signed, and
+`holder_pop_forge.rs` pins the refusal of trusted holder A with trusted holder B's
+credential (`HolderKeyMismatch`). The limit that remains: a credential issued
+**without** a holder binding has nothing to compare with and is accepted as a bearer
+credential, unless the relying party sets `HolderBindingPolicy::require_binding()`
+(§5.2).
 
 ## 7. The MPC / collaborative boundary (out of scope for `sq-qhy4`)
 
@@ -428,7 +444,13 @@ path is separately gated and **must not be folded into this audit**:
   C all pass, the honest-majority malicious-security MPC line lands, **and** a separate
   external cryptographer audit covers the multi-prover construction.
 
-## 8. The proposed CR-G8 register follow-up (tracked, doc-only)
+## 8. The CR-G8 register follow-up (history)
+
+Items 1 and 2 below have landed: `gap-register.md` has the CR-G8 row, and the host
+encoders in `crates/sparq-zk/src/dual_leaf*.rs` compute both components from the same
+canonical bytes and refuse a non-canonical lexical form
+(`crates/sparq-zk/tests/dual_leaf_identity_guard.rs` tests the refusal). The original
+proposal is kept as written:
 
 The dual-leaf review recommends (its §6/§8, doc-only, no code) that **before the
 auditor sees the dual-leaf draft**, the design's threat-model framing be corrected to
@@ -511,7 +533,7 @@ external, accredited human cryptographer to:
    `issuer.nr` / `holder.nr`) — domain separation, nonce derivation, `s < L`, on-curve,
    identity rejection, challenge reduction — and the constant-time posture.
 4. **Resolve the CR-G8 / INV-VL question** (§5.1): confirm INV-VL holds today, confirm
-   the dual-leaf would remove it, and rule on whether an honest-issuer-only value lane
+   the dual-leaf removes it, and rule on whether an honest-issuer-only value lane
    is acceptable for the target deployments.
 5. **Rule on the holder-binding, nullifier/replay, and public-input-binding open
    questions** (§5.2-§5.4).

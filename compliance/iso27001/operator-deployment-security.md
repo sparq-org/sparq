@@ -80,7 +80,8 @@ network services), A.8.22 (segregation of networks), A.8.23 (web filtering).
 
 **Operator MUST supply:**
 
-- **TLS / transport encryption.** sparq speaks **plaintext HTTP only**; it does **not**
+- **TLS / transport encryption.** The stock build speaks **plaintext HTTP only** (a build with
+  the opt-in `http2` or `http3` feature can serve TLS with `--tls-cert`/`--tls-key`). It does **not**
   terminate TLS and **deliberately does not emit `Strict-Transport-Security`** (HSTS belongs
   on the fronting TLS proxy). Bearer tokens and SPARQL payloads are **sniffable on the wire**
   unless the operator terminates TLS at a reverse proxy / load balancer / service mesh in
@@ -89,9 +90,9 @@ network services), A.8.22 (segregation of networks), A.8.23 (web filtering).
   sparq to loopback or a private network and let the proxy be the only ingress.
 - **Network segmentation / firewalling.** Restrict who can reach the port; place the server on
   a private subnet. sparq has **no** firewall, IP allow-list, or rate-limit-by-source.
-- **CORS, if a browser app calls it.** sparq is a no-CORS data API by design (it emits **no**
-  `Access-Control-*` headers); a browser origin needing cross-origin access must obtain it at
-  the operator's gateway.
+- **CORS, if a browser app calls it.** sparq emits **no** `Access-Control-*` headers by default. A
+  browser app on another origin needs either `--cors-allow-origin <ORIGIN>` for its exact origin
+  or a rule at the operator's gateway.
 
 ---
 
