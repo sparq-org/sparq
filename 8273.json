@@ -9,6 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "",
- "side_check_ok": ""
+ "note": "head moved, get the new head reviewed and add it again",
+ "side_check_ok": "",
+ "state": "stuck"
 }
