@@ -1,0 +1,14 @@
+{
+ "pr": 8126,
+ "sha": "bd5a4044bd47298fc0555739be2dd7ca8a42d3de",
+ "title": "fix(engine): read regular expressions as XPath defines them",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGUgFCYPSuFPKjt5TC4qePxg",
+ "joined": "2026-12-31T00:01:38.192279+00:00",
+ "hold_from": "2026-12-31T00:01:38.192279+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
