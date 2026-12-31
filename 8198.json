@@ -1,15 +1,14 @@
 {
  "pr": 8198,
- "sha": "eaaeef2308f287f47fb40c0c17af2958236ef2de",
+ "sha": "1734418c7283ccbf60afc3f15b35039d6d211f91",
  "title": "fix(jsonld): read remote contexts and HTML pages as specified",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGB137HxFwUprtqttjJHRQ6W",
  "joined": "2026-12-31T01:39:14.873214+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T02:55:44.823182+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
