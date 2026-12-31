@@ -170,8 +170,8 @@ function tsvCell(t: SparqlTerm, inTriple = false): string {
     case "uri":
       return iri(t.value);
     case "bnode":
-      // U+1680 is a space, but labels may have it.
-      return `_:${t.value.replace(/(?!\u1680)\s/g, "_")}`;
+      // JavaScript counts U+1680 and U+FEFF as whitespace, but both are valid in labels.
+      return `_:${t.value.replace(/(?![\u1680\uFEFF])\s/g, "_")}`;
     case "triple": {
       const { subject, predicate, object } = t.value;
       return `<<( ${[subject, predicate, object].map((part) => tsvCell(part, true)).join(" ")} )>>`;

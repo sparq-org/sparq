@@ -67,6 +67,11 @@ test("a TSV file holds every term whole, as sparq-server writes it", () => {
   );
 });
 
+test("TSV preserves distinct blank nodes when a label contains U+FEFF", () => {
+  const results = column({ type: "bnode", value: "a\uFEFFb" }, { type: "bnode", value: "a_b" });
+  assert.equal(resultsToTsv(results), "?x\n_:a\uFEFFb\n_:a_b\n");
+});
+
 test("a term that no grammar accepts does not stop a TSV file or break its lines", () => {
   const odd = [uri("http://e/a b\n"), { type: "bnode", value: "node ID\t1" }, literal("\uD800")];
   const lines = resultsToTsv(column(...odd)).split("\n");
