@@ -56,6 +56,8 @@ const TERMS: &[(Kind, &str)] = &[
     (Value("duration", "12 months"), "'P12M'^^xsd:yearMonthDuration"),
     (Value("duration", "1 day"), "'PT24H'^^xsd:dayTimeDuration"),
     (Value("hexBinary", "0"), "'00'^^xsd:hexBinary"),
+    (Value("hexBinary", "255"), "'ff'^^xsd:hexBinary"),
+    (Value("hexBinary", "255"), "'FF'^^xsd:hexBinary"),
     (Value("base64Binary", "0"), "'AA=='^^xsd:base64Binary"),
     (Value("anyURI", "a"), "'a'^^xsd:anyURI"),
     (Value("anyURI", "1"), "'1'^^xsd:anyURI"),
@@ -253,6 +255,16 @@ fn the_option_selects_the_rule() {
         assert_eq!(prepared.resolve_equality_semantics(None), Ok(rule));
         assert_eq!(prepared.resolve_equality_semantics(Some(rule)), Ok(rule));
         assert_eq!(prepared.resolve_equality_semantics(Some(wrong)).unwrap_err(), error);
+    }
+    // A result cache keeps the rules apart.
+    #[cfg(feature = "result-cache")]
+    {
+        let cache = sparq_engine::ResultCache::new(8);
+        let prepared = PreparedQuery::parse(&text).unwrap();
+        for (rule, rows) in [(Rec2013, old), (Draft20261222, new), (Rec2013, old)] {
+            let found = cache.get_or_eval_prepared(&graph, &prepared, 1, &budget(rule)).unwrap();
+            assert_eq!(found.rows.len(), rows, "{rule:?}");
+        }
     }
     // An update follows it too.
     for (version, added) in [("", old), ("VERSION '1.2' ", new)] {
