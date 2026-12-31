@@ -1,0 +1,14 @@
+{
+ "pr": 8323,
+ "sha": "a92552a8a640c4fc67568a6becfcda3025b8e2f1",
+ "title": "fix(hdt): write files that hdt-java and hdt-cpp can read",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNDRnoou2gtdF51g3ZaPv6U",
+ "joined": "2026-12-31T03:57:26.898918+00:00",
+ "hold_from": "2026-12-31T03:57:26.898918+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
