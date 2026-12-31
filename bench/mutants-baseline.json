@@ -144,12 +144,12 @@
     },
     "sparq-text": {
       "_note": "Measured with --features fuzzy,highlight,rank beside the defaults. Without them fuzzy.rs, snippet.rs and rank.rs are not compiled. The 7 that are left change nothing that a test could see: how much of the completion index (2) and of a posting list (2) is skipped, and when and into how many parts the build is split (3).",
-      "caught": 591,
-      "caught_pct": 98.85,
+      "caught": 626,
+      "caught_pct": 98.91,
       "ceiling": 8,
       "measured_surviving": 7,
-      "timeout": 10,
-      "unviable": 51
+      "timeout": 8,
+      "unviable": 52
     },
     "sparq-zk": {
       "caught": 283,
