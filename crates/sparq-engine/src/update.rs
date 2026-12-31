@@ -6,7 +6,8 @@
 //! INSERT DATA / DELETE DATA with `GRAPH` blocks, `DELETE/INSERT … WHERE` with graph templates
 //! (including variable graph names) and `USING (NAMED)` dataset re-scoping, CLEAR / DROP /
 //! CREATE (ADD / COPY / MOVE arrive from the parser desugared into DROP + DELETE/INSERT),
-//! and LOAD for `file://` sources. The rebuild path ([`update`]) is correct-and-simple O(n);
+//! and LOAD for `file://` sources (and for `http:` and `https:` with the feature `load-http`).
+//! The rebuild path ([`update`]) is correct-and-simple O(n);
 //! the delta-overlay path ([`update_in_place`]) keeps data operations O(batch) per graph.
 //!
 //! Failure policy: operations whose failure the spec leaves optional (CLEAR/DROP of an absent
@@ -367,7 +368,7 @@ fn instantiate_templates(
         let mut keep = |out: &mut Vec<SlotTriple>, quad: Option<SlotTriple>, copies: &Copies| {
             budget::check_row()?;
             if let Some(quad) = quad {
-                charge_quad(out.len() + 1, &quad)?;
+                charge_quad(out.len() + 1, &quad.0, &quad.1)?;
                 copies.count(row, &mut bytes)?;
                 out.push(quad);
             }
@@ -385,7 +386,7 @@ fn instantiate_templates(
 }
 
 /// Counts the `n`th quad that an update deletes, or the `n`th it inserts, against the limits.
-fn charge_quad(n: usize, (slot, triple): &SlotTriple) -> Result<(), String> {
+fn charge_quad(n: usize, slot: &GraphSlot, triple: &TripleTerms) -> Result<(), String> {
     budget::charge_output(n, || {
         slot.iter().chain(triple).map(crate::exec::local_term_bytes).sum()
     })
@@ -441,14 +442,73 @@ pub fn with_load_base<R>(base: impl Into<std::path::PathBuf>, f: impl FnOnce() -
     f()
 }
 
-/// Reads and parses a `file://` document for LOAD. `file://` is REJECTED unless an allowlisted
-/// base directory is installed (see [`with_load_base`]); when one is, the resolved path is
-/// canonicalised and must lie UNDER it. Non-file schemes are an error — `LOAD SILENT` turns any
-/// of these into a no-op at the call sites.
-fn load_document(source: &str) -> Result<TripleSet, String> {
+/// The triples of the document that a LOAD names, by the graph that they go to. Without `INTO
+/// GRAPH` the document is a dataset and its named graphs keep their names; with it, a document
+/// that has named graphs is an error (SPARQL 1.2 Update §3.1.4).
+///
+/// LOAD merges, so the blank nodes of the document, also those that name its graphs, are
+/// standardised apart from those already in the store: one fresh node per document label, never a
+/// store's (or an earlier LOAD's) `_:b` (#4160). `LOAD SILENT` turns an error into a no-op at the
+/// call sites.
+fn load_document(
+    source: &str,
+    destination: &GraphName,
+) -> Result<Vec<(GraphSlot, Vec<TripleTerms>)>, String> {
+    #[cfg(all(feature = "load-http", not(target_arch = "wasm32")))]
+    if crate::load_http::is_http(source) {
+        return crate::load_http::with_document(source, |g| merge_document(g, source, destination));
+    }
+    merge_document(&load_file(source)?, source, destination)
+}
+
+fn merge_document(
+    document: &Graph,
+    source: &str,
+    destination: &GraphName,
+) -> Result<Vec<(GraphSlot, Vec<TripleTerms>)>, String> {
+    check_destination(document, source, destination)?;
+    let mut fresh = FreshBnodes { map: FxHashMap::default() };
+    let named = document.named().iter().map(|(name, graph)| (Some(name.clone()), &**graph));
+    let mut graphs = Vec::new();
+    for (slot, graph) in std::iter::once((graph_name_slot(destination), document)).chain(named) {
+        let slot = slot.map(|name| freshen_term(&name, &mut fresh));
+        let mut merged = |t: &TripleTerms| t.each_ref().map(|x| freshen_term(x, &mut fresh));
+        let triples: Vec<_> = decode_triples(graph).iter().map(&mut merged).collect();
+        // The graph after INTO GRAPH is created also for an empty document.
+        if slot.is_some() || !triples.is_empty() {
+            graphs.push((slot, triples));
+        }
+    }
+    Ok(graphs)
+}
+
+/// Refuses a document with named graphs for `LOAD … INTO GRAPH`.
+pub(crate) fn check_destination(
+    document: &Graph,
+    source: &str,
+    destination: &GraphName,
+) -> Result<(), String> {
+    match destination {
+        GraphName::NamedNode(name) if !document.named().is_empty() => Err(format!(
+            "LOAD <{source}> INTO GRAPH {name}: the document has named graphs (LOAD without INTO \
+             GRAPH keeps them)"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Reads and parses a `file://` document. `file://` is REJECTED unless an allowlisted base
+/// directory is installed (see [`with_load_base`]); when one is, the resolved path is
+/// canonicalised and must lie UNDER it. Every other scheme is an error.
+fn load_file(source: &str) -> Result<Graph, String> {
+    const ONLY: &str = if cfg!(all(feature = "load-http", not(target_arch = "wasm32"))) {
+        "only file://, http:// and https:// URIs"
+    } else {
+        "only file:// URIs; http:// and https:// need the feature load-http"
+    };
     let raw = source
         .strip_prefix("file://")
-        .ok_or_else(|| format!("LOAD source not supported (only file:// URIs): {source}"))?;
+        .ok_or_else(|| format!("LOAD source not supported ({ONLY}): {source}"))?;
     // `file:///abs` -> "/abs"; keep the literal-strip behaviour for the relative-path form the
     // conformance suites use, but require an installed allowlist either way.
     let Some(base) = load_policy::base() else {
@@ -471,12 +531,7 @@ fn load_document(source: &str) -> Result<TripleSet, String> {
         Some("trig") => "trig",
         _ => "turtle",
     };
-    let g = Graph::load_str(&text, format).map_err(|e| format!("LOAD {source}: {e}"))?;
-    // LOAD merges the document into the destination (SPARQL 1.1 Update §3.1.5), and an RDF
-    // merge standardises the incoming blank nodes apart from those already in the store: one
-    // fresh node per document label, never a store's (or an earlier LOAD's) `_:b` (#4160).
-    let mut fresh = FreshBnodes { map: FxHashMap::default() };
-    Ok(decode_triples(&g).iter().map(|t| t.each_ref().map(|x| freshen_term(x, &mut fresh))).collect())
+    Graph::load_dataset(&text, format).map_err(|e| format!("LOAD {source}: {e}"))
 }
 
 // --- the rebuild path ----------------------------------------------------------------------------
@@ -541,8 +596,12 @@ fn apply_op(ds: &mut Dataset, op: &GraphUpdateOperation) -> Result<(), String> {
             ds.graph_mut(&Term::NamedNode(graph.clone()));
         }
         GraphUpdateOperation::Load { silent, source, destination } => {
-            match load_document(source.as_str()) {
-                Ok(triples) => ds.slot_mut(&graph_name_slot(destination)).extend(triples),
+            match load_document(source.as_str(), destination) {
+                Ok(graphs) => {
+                    for (slot, triples) in graphs {
+                        ds.slot_mut(&slot).extend(triples);
+                    }
+                }
                 Err(e) => {
                     if !silent {
                         return Err(e);
@@ -609,8 +668,8 @@ pub fn parse_update_rec2013(sparql: &str) -> Result<Update, String> {
 ///
 /// `Some(names)` permits evaluation on [`Graph::fork_scoped`] with those names;
 /// the default graph is always included by that fork. `None` requires a full
-/// [`Graph::fork`] for variable graph names, NAMED/ALL targets, SERVICE or
-/// either form of BNODE, which needs the entire store for fresh labels.
+/// [`Graph::fork`] for variable graph names, NAMED/ALL targets, LOAD without INTO GRAPH, SERVICE
+/// or either form of BNODE, which needs the entire store for fresh labels.
 /// Analyze the exact algebra that will be evaluated,
 /// including every operation in a request, before creating the working copy.
 /// Commit captured effects to the complete dataset; never publish the partial fork.
@@ -702,6 +761,8 @@ pub fn update_graph_scope(update: &Update) -> Option<Vec<Term>> {
                     return None;
                 }
             }
+            // Without INTO GRAPH, the document says which graphs change.
+            GraphUpdateOperation::Load { destination: GraphName::DefaultGraph, .. } => return None,
             GraphUpdateOperation::Load { destination, .. } => scope.graph(destination),
             GraphUpdateOperation::Create { graph, .. } => scope.add(graph),
             GraphUpdateOperation::Clear { graph, .. }
@@ -739,6 +800,8 @@ fn apply_update_rebuild(graph: &Graph, upd: &Update) -> Result<Graph, String> {
     // A graph that refuses writes (opened read-only) is not updated, not even into a copy.
     graph.check_writable()?;
     crate::exec::budget::with_dialect(&crate::QueryBudget::unlimited(), crate::Dialect::default(), false, || {
+        #[cfg(all(feature = "load-http", not(target_arch = "wasm32")))]
+        let _documents = crate::load_http::prepare(upd)?;
         let mut ds = Dataset::decode(graph)?;
         let _shared = crate::exec::query_base_worker_install(&upd.base_iri);
         for (index, op) in upd.operations.iter().enumerate() {
@@ -771,6 +834,8 @@ pub(crate) fn update_prepared_impl(graph: &Graph, upd: &Update) -> Result<Graph,
 /// instantiated templates are about to change, after the WHERE is evaluated and before
 /// anything is applied; an `Err` aborts the update with that error. The graphs it sees
 /// are exactly the graphs the operation then writes, from the same single evaluation.
+/// It is also called once per `LOAD`, with the graphs that the document adds to: without `INTO
+/// GRAPH`, only the document says which graphs those are.
 /// Operations applied before the failing one stay applied.
 pub fn update_in_place_algebra_with_budget(
     graph: &mut Graph,
@@ -806,10 +871,10 @@ pub fn update_in_place_algebra_capturing(
     Ok(effects)
 }
 
-/// The graphs one `DELETE`/`INSERT … WHERE` is about to change, handed to the authorizer of
-/// [`update_in_place_algebra_with_budget`]: the distinct graphs it deletes from, then the
-/// distinct graphs it inserts into (`None` is the default graph). Only graphs a
-/// template quad was instantiated for appear.
+/// The graphs one `DELETE`/`INSERT … WHERE` or `LOAD` is about to change, handed to the authorizer
+/// of [`update_in_place_algebra_with_budget`]: the distinct graphs it deletes from, then the
+/// distinct graphs it inserts into (`None` is the default graph). Only graphs that a template quad
+/// was instantiated for, or that a `LOAD` adds to, appear.
 pub type WriteAuthorizer<'a> =
     dyn FnMut(&[Option<Term>], &[Option<Term>]) -> Result<(), String> + 'a;
 
@@ -920,10 +985,11 @@ pub fn update_in_place(graph: &mut Graph, sparql: &str) -> Result<(), String> {
 /// whose WHERE pattern blows up is bounded EXACTLY as a budgeted query's `SELECT` is: the
 /// cross-product allocation is capped up-front (`budget::cap_alloc`) and the evaluation
 /// aborts at the deadline / row cap (`"query budget exceeded (timeout|max-rows)"`), instead
-/// of running the writer thread to an OOM. The non-WHERE operations (INSERT/DELETE DATA,
-/// CLEAR/DROP/CREATE/LOAD) do not consult the budget — they are bounded by their operand
-/// size, which the request body-size limit already caps — so an unlimited budget (the
-/// default, via [`update_in_place`]) is byte-for-byte the previous behaviour.
+/// of running the writer thread to an OOM. The triples that a LOAD inserts count too. The other
+/// operations (INSERT/DELETE DATA, CLEAR/DROP/CREATE) do not consult the budget — they are
+/// bounded by their operand size, which the request body-size limit already caps — so an
+/// unlimited budget (the default, via [`update_in_place`]) is byte-for-byte the previous
+/// behaviour.
 ///
 /// When an operation fails, the ones before it stay applied. Use
 /// [`update_in_place_atomic_with_budget`] to apply all or none.
@@ -1106,6 +1172,8 @@ fn apply_update_in_place(
     mut authorize: Option<&mut WriteAuthorizer<'_>>,
 ) -> Result<(), String> {
     graph.check_writable()?;
+    #[cfg(all(feature = "load-http", not(target_arch = "wasm32")))]
+    let _documents = crate::load_http::prepare(upd)?;
     let _shared = crate::exec::query_base_worker_install(&upd.base_iri);
     for (index, op) in upd.operations.iter().enumerate() {
         let _base = operation_base(upd, index);
@@ -1180,15 +1248,27 @@ fn apply_update_in_place(
                 }
             }
             GraphUpdateOperation::Load { silent, source, destination } => {
-                match load_document(source.as_str()) {
-                    Ok(triples) => {
-                        let slot = graph_name_slot(destination);
-                        let ins: Vec<TripleTerms> = triples.into_iter().collect();
-                        apply_slot_delta(graph, &slot, &ins, &[])?;
-                        // Capture the RESOLVED loaded triples: a re-LOAD on the durable graph
-                        // could fetch different remote content, so we mirror what was actually
-                        // committed in memory, not a second fetch.
-                        record_delta(&mut sink, slot, ins, Vec::new());
+                match load_document(source.as_str(), destination) {
+                    Ok(graphs) => {
+                        let quads = graphs.iter().flat_map(|(g, ts)| ts.iter().map(move |t| (g, t)));
+                        for (n, (slot, triple)) in quads.enumerate() {
+                            charge_quad(n + 1, slot, triple)?;
+                        }
+                        if let Some(authorize) = authorize.as_deref_mut() {
+                            let slots: Vec<_> = graphs.iter().map(|(slot, _)| slot.clone()).collect();
+                            authorize(&[], &slots)?;
+                        }
+                        for (slot, ins) in graphs {
+                            if let (Some(name), true) = (&slot, ins.is_empty()) {
+                                graph.ensure_named(name)?;
+                                sink.iter_mut().for_each(|s| s.push(UpdateEffect::Create(name.clone())));
+                            }
+                            apply_slot_delta(graph, &slot, &ins, &[])?;
+                            // Capture the RESOLVED loaded triples: a re-LOAD on the durable graph
+                            // could fetch different remote content, so we mirror what was actually
+                            // committed in memory, not a second fetch.
+                            record_delta(&mut sink, slot, ins, Vec::new());
+                        }
                     }
                     Err(e) => {
                         if !silent {

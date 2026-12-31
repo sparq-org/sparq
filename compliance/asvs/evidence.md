@@ -151,6 +151,8 @@ cargo deny check advisories bans sources licenses
   — enforced on the **resolved** address (no DNS-rebinding TOCTOU).
 - **Tests.** `crates/sparq-server/tests/service_allowlist.rs` (empty allowlist refuses SERVICE
   **before any dial**); `is_forbidden_ip` unit tests in `crates/sparq-core/src/net.rs`.
+- **`LOAD <http://…>`** (feature `load-http`, off by default): the same resolver, and a list of its own that is empty by default
+  (`--load-allow` / `SPARQ_LOAD_ALLOW`). Tests: `crates/sparq-server/tests/load_http.rs`.
 - **No static-file serving sink.** `grep -rn "ServeDir\|ServeFile\|fs::read.*req\|\.\./" crates/sparq-server/src` returns no path-traversal sink; routes are SPARQL + Graph-Store protocol only.
 
 ## V13 — API & web service

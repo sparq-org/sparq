@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inside starts with the tested solution, so both sides of a `MINUS` there have its variables. In
   Rust, `QueryBudget::exists_semantics` selects the rule too. All other queries keep the rule of
   2013 (#8181).
+- **`LOAD <http://…>`** and `https://` in updates, for builds with the feature `load-http` of
+  `sparq-engine` or `sparq-server`, which is off by default. Only hosts that the caller names can
+  be reached (`with_load_http` in Rust, `--load-allow` for the server), with the address checks of
+  `SERVICE`. The size of the documents and the time are limited (#8083).
 
 - **OWL 2 QL query rewriting** is available in workspace builds of `sparq-cli` with
   `--features ql`. Use `query <file> <format> --reason ql '<sparql>'` for conjunctive
@@ -93,6 +97,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`LOAD` keeps named graphs**, as SPARQL 1.2 Update says: without `INTO GRAPH`, the graphs of a
+  TriG, N-Quads or JSON-LD document go to the graphs of the same names. With `INTO GRAPH`, a
+  document that has named graphs is now an error. Before, the triples of all its graphs went to one
+  graph (#8158).
 - **sparq-engine, sparq-server, sparq-mcp:** the triples of a `CONSTRUCT` or `DESCRIBE`
   now count against the row and byte limits. `--max-results`, `--max-query-rows` and
   `--max-query-bytes` can therefore refuse a graph result that passed before.

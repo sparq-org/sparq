@@ -133,6 +133,8 @@ fn unbounded_constructs_require_full_forks_even_when_nested() {
         "INSERT { GRAPH ?g { <urn:s> <urn:p> 1 } } WHERE { VALUES ?g { <urn:a> } }",
         "DELETE { GRAPH ?g { ?s ?p ?o } } WHERE { VALUES ?g { <urn:a> } GRAPH <urn:a> { ?s ?p ?o } }",
         "CLEAR NAMED", "CLEAR ALL", "DROP ALL", "DROP NAMED",
+        // The document may have named graphs.
+        "LOAD <file:///missing>",
         "COPY DEFAULT TO <urn:x>; INSERT { <urn:s> <urn:p> 1 } WHERE { GRAPH ?g {} }",
         "INSERT { <urn:s> <urn:p> 1 } WHERE { FILTER NOT EXISTS { GRAPH ?g {} } }",
         "INSERT { <urn:s> <urn:p> ?x } WHERE { BIND(IF(EXISTS { GRAPH ?g {} }, 1, 0) AS ?x) }",
@@ -233,8 +235,8 @@ fn successful_load_effects_match_full_forks() {
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("input.ttl"), "<urn:loaded> <urn:p> <urn:o> .").unwrap();
     sparq_engine::with_load_base(&dir, || {
-        for destination in ["", " INTO GRAPH <urn:a>", " INTO GRAPH <urn:absent>"] {
-            let text = format!("LOAD <file://input.ttl>{destination}");
+        for destination in ["a", "absent"] {
+            let text = format!("LOAD <file://input.ttl> INTO GRAPH <urn:{destination}>");
             assert!(!assert_effects_equivalent(&fixture(5), &text).is_empty());
         }
         let text = "LOAD <file://input.ttl> INTO GRAPH <urn:new>; INSERT { GRAPH <urn:later> { ?s ?p ?o } } WHERE { GRAPH <urn:new> { ?s ?p ?o } }";

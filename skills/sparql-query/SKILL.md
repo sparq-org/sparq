@@ -345,12 +345,13 @@ An empty pair of templates prints as `INSERT { }` before `WHERE` or `USING`.
   algebra it checked. `reads: Option<&Arc<FxHashSet<Term>>>` evaluates every WHERE under a read view
   of those graphs (empty default graph). `authorize: Option<&mut WriteAuthorizer>` is called per
   `DELETE`/`INSERT … WHERE` with the graphs its instantiated templates delete from and insert into,
-  before that operation is applied; an `Err` aborts, leaving earlier operations applied.
+  and per `LOAD` with the graphs that the document adds to, before that operation is applied; an
+  `Err` aborts, leaving earlier operations applied.
 - `update_graph_scope(&spargebra::Update) -> Option<Vec<Term>>` — analyze the exact parsed
   request before effect capture. `Some(names)` permits `Graph::fork_scoped(&names)`;
   the default graph is always copied. Concrete template, WHERE, USING/WITH and operation
-  graph names are included across the whole request. Variable graphs, NAMED/ALL targets
-  and SERVICE return `None` and require `Graph::fork()`. So do `BNODE()` and `BNODE(str)`
+  graph names are included across the whole request. Variable graphs, NAMED/ALL targets, `LOAD`
+  without `INTO GRAPH` and SERVICE return `None` and require `Graph::fork()`. So do `BNODE()` and `BNODE(str)`
   anywhere in the request, including nested expressions. They reserve labels against
   the whole destination store even when USING, WITH or a read view narrows WHERE. Use
   `update_in_place_algebra_capturing` on that same algebra, then apply the effects to the
@@ -1030,8 +1031,33 @@ SPARQL Update `USING` identity behavior.
 - **`update` vs `update_in_place` vs `update_in_place_atomic`** — `update` returns a fresh `Graph`
   (input borrowed, untouched, atomic by construction); `update_in_place(&mut g, …)` mutates via the
   delta overlay (call `Graph::compact` periodically) but is NON-atomic on error; `update_in_place_atomic`
-  forks-and-seals so an in-place mutation is all-or-nothing. `LOAD` only resolves `file://`; set the
-  base dir with `with_load_base(path, || update(...))`.
+  forks-and-seals so an in-place mutation is all-or-nothing.
+- <a id="load"></a>**`LOAD`** reads nothing without permission. For `file://`, set the base directory:
+  `with_load_base(path, || update(...))`. For `http://` and `https://`, build with the feature
+  `load-http` (not in the default set, not on wasm) and name the hosts:
+
+  ```rust,ignore
+  use sparq_engine::{update_in_place, with_load_http, LoadHttp};
+  let policy = LoadHttp::new(true, ["data.example.org".to_string()]); // these hosts, and no others
+  with_load_http(policy, || update_in_place(&mut g, "LOAD <https://data.example.org/people.ttl>"))?;
+  ```
+
+  - A TriG, N-Quads or JSON-LD document can have named graphs. `LOAD <doc>` adds each to the graph of
+    the same name (one that a blank node names gets a new name). `LOAD <doc> INTO GRAPH <g>` is an
+    error for such a document, also if its default graph is empty.
+  - The entries and address checks are those of `SERVICE` below, for redirects too, but permission
+    for one is none for the other. With `false` instead of `true`, every other host with a public
+    address is allowed too.
+  - An update reads all its documents before its first operation, each one once. If one can't be read,
+    nothing changes, unless the operation is `LOAD SILENT`, which then loads nothing.
+  - `max_bytes` (64 MiB) and `timeout` (30 seconds, or less with the deadline of the `QueryBudget`)
+    hold for all documents of an update together. The loaded triples count for `max_rows` and
+    `max_bytes` of the budget.
+  - `Content-Type` decides the format, then the extension, and otherwise it is Turtle. RDF/XML and
+    JSON-LD need the features `rdfxml` and `jsonld` of `sparq-core`.
+  - If updates run one at a time, read before it is their turn: `policy.read_documents(sparql,
+    &budget)?` gives `Some(documents)`, or `None` if the update names none, and
+    `with_loaded_documents(&documents, || update_in_place(...))` fetches nothing.
 - **SPARQL `SERVICE` federation** is the non-default `service` cargo feature (pulls `ureq`; off on
   wasm). Internally the SERVICE client (HTTP transport, SPARQL-Results JSON/XML parse, bound-join
   batching, SSRF egress policy) is housed in the `sparq-engine-service` sub-crate (published only to satisfy `sparq-engine`'s
