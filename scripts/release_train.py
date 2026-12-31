@@ -449,10 +449,13 @@ def propose(repo, info, patch, artifact):
     github.check_app()
     main = live_main(repo, info.base)
     commit = branch.create_commit(repo, info, tree)
-    if not branch.current(repo, commit, plan, main):
-        raise Advanced
     head = github.ref(f"heads/{branch.BRANCH}")
     pr = github.proposal(head)
+    # Only a PR for the due version can hold the merge queue during its refresh. So open one even if
+    # main moved during the build. It cannot land before that refresh.
+    opened = pr and pr["title"] == branch.title(info.version)
+    if opened and not branch.current(repo, commit, plan, main):
+        raise Advanced
     if head:
         # The decision job detects foreign proposals. Only the merge job files issues.
         verified(repo, head, info.base)
