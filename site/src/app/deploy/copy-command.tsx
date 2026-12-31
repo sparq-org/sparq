@@ -50,7 +50,7 @@ export function CopyCommand({
           <span aria-live="polite">{copied ? "Copied" : "Copy"}</span>
         </Button>
       </div>
-      <pre className="overflow-x-auto p-3 text-xs leading-relaxed">
+      <pre tabIndex={0} className="overflow-x-auto p-3 text-xs leading-relaxed">
         <code>{command}</code>
       </pre>
     </div>

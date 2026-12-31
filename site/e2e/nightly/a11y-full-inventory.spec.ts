@@ -72,6 +72,7 @@ const BENCHMARK_FAMILY_KEYS = [
   "zk",
   "solid",
   "hdt",
+  "update",
   "rsp",
   "genai",
   "gpu",
@@ -104,6 +105,12 @@ const STATIC_ROUTES: RouteEntry[] = [
   // [SONNET-4.6] sq-yk2ho — previously-unlinked content routes now in inventory.
   { path: "assurance/", name: "/assurance" },
   { path: "assurance/served-conformance/", name: "/assurance/served-conformance" },
+  { path: "assurance/jsonld-conformance/", name: "/assurance/jsonld-conformance" },
+  { path: "assurance/packages/", name: "/assurance/packages" },
+  { path: "capabilities/shacl-forms/", name: "/capabilities/shacl-forms" },
+  { path: "compare/", name: "/compare" },
+  { path: "deploy/", name: "/deploy" },
+  { path: "genai-retrieval/", name: "/genai-retrieval" },
   { path: "dogfooding/", name: "/dogfooding" },
 ];
 

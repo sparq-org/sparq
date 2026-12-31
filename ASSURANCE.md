@@ -8,7 +8,10 @@ sparq makes strong claims (W3C conformance, memory safety, honest documentation)
 the walkthrough for **verifying those claims yourself without reading the codebase**: the
 5-minute health check first, then one short section per assurance layer — what it checks, where
 to watch it run, what green means, and what it does **not** mean. Every claim links the artifact
-that enforces it. Related front doors: [`SECURITY.md`](SECURITY.md) (threat model + disclosure)
+that enforces it. For one package instead of the whole project, the website page
+"Why each package is correct" (`/assurance/packages`) has a short argument for
+each and says what it does not show
+([source](site/src/data/package-assurance.ts)). Related front doors: [`SECURITY.md`](SECURITY.md) (threat model + disclosure)
 and [`CONTRIBUTING.md`](CONTRIBUTING.md) (the contributor-facing gate).
 
 ## The 5-minute version
