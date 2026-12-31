@@ -104,14 +104,20 @@ pub fn tokenize(text: &str) -> Vec<String> {
 /// of CJK ideographs into its overlapping lowercase character bigrams
 /// (see the module docs). sq-m3ln
 pub fn tokenize_with(text: &str, analyzer: Analyzer) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for_each_token(text, analyzer, |token| tokens.push(token.to_owned()));
+    tokens
+}
+
+/// Passes each token of [`tokenize_with`] to `visit`, without an allocation for each.
+pub(crate) fn for_each_token(text: &str, analyzer: Analyzer, mut visit: impl FnMut(&str)) {
     match analyzer {
         Analyzer::Unicode => text
             .unicode_words()
-            .map(|word| lowercase_word(word).into_owned())
-            .collect(),
-        Analyzer::CjkNgram => (cjk_ngram_tokens(text).into_iter())
-            .map(|token| token.token)
-            .collect(),
+            .for_each(|word| visit(&lowercase_word(word))),
+        Analyzer::CjkNgram => cjk_ngram_tokens(text)
+            .iter()
+            .for_each(|token| visit(&token.token)),
     }
 }
 

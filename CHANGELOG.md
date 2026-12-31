@@ -219,6 +219,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such as `@e` is an error, where it used to give Turtle that could not be loaded. Error
   messages differ and still name the line. (#3709)
 
+- **sparq-text:** `TextIndex` is several times faster to build, most searches are faster, and an
+  index with positions takes less than half the memory. A token has one sorted list with the
+  offsets beside it, instead of a small table for every token in every document. Hits, scores
+  and their order stay the same. `heap_bytes` no longer depends on the number of threads.
+
 ### Deprecated
 
 - **sparq-shacl:** `parse_scs` and `parse_scs_to_graph` (`scs::parse`,

@@ -71,6 +71,14 @@ pub(crate) struct FuzzyTerms {
 }
 
 impl FuzzyTerms {
+    pub(crate) fn of(terms: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        let mut all = Self::default();
+        for term in terms {
+            all.insert(term.as_ref());
+        }
+        all
+    }
+
     pub(crate) fn insert(&mut self, term: &str) {
         for signature in deletion_signatures(term, MAX_DISTANCE) {
             let terms = self

@@ -88,8 +88,8 @@ let r = query_text(&graph, r#"
   For PageRank, enable `rank` and pass `importance(&graph)` via `CompletionQuery::scores`.
   Call `apply_delta` for every batch of inserts and deletes or rebuild. Refresh scores after updates.
 - **Index metrics / phrase positions** — `len`, `token_count`, and `total_postings` count documents, distinct tokens, and token/document posting pairs. The cheap default (`TextIndex::build`) stores **no**
-  positions (8 B per pair); `build_with_positions` enables `phrase` /
-  `phrase_near`. A phrase query against a positionless index is a **hard query error**
+  positions (8 B per pair); `build_with_positions` enables `phrase` / `phrase_near` for 4 B more
+  per pair and 4 B per occurrence. A phrase query against a positionless index is a **hard query error**
   (the bare `phrase()` method panics) — only callers that need it pay for it.
 - **Incremental upkeep** — `apply_delta` indexes newly inserted string literals, also inside
   triple terms, incrementally; **deletions are a documented no-op** (the dictionary retains terms, so
