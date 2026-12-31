@@ -199,7 +199,15 @@ fn compact<W: Maintain>(writer: &Weak<W>, tasks: &StoreTasks, in_files: u64) -> 
     let Some(begun) = lock(&tasks.begun).take() else {
         return Ok(()); // nothing was pending
     };
-    let written = begun.write().map_err(|e| e.to_string())?;
+    // A store that is served from its files may not fit into memory.
+    let begun = if tasks.in_files() {
+        Ok(begun)
+    } else {
+        begun.without_unused_terms()
+    };
+    let written = begun
+        .and_then(Compaction::write)
+        .map_err(|e| e.to_string())?;
     let size = written.size().map_err(|e| e.to_string())?;
     let before = tasks.in_files();
     tasks.set_in_files(size.base >= in_files);

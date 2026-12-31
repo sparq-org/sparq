@@ -26,6 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`sparq-server` no longer needs more and more memory for data whose values change all the
+  time.** Every value that ever was in the data stayed in memory, and with `--persist` in its
+  files. The server now drops the values that nothing uses when they are most of what it holds.
+  In Rust, `GraphApplier::dropping_unused_terms` (sparq-serve) turns this on for a writer of your
+  own, `Compaction::without_unused_terms` (sparq-core) does it for a store in a directory, and
+  `Graph::unused_terms` counts them. `Graph::vacuum` of a graph in memory now keeps compressed
+  indexes compressed.
 - **`sparq-server --persist` and stores in a directory** no longer slow down with the number of
   changes since the last compaction. Each new triple moved all pending triples, during updates
   and again when the store was opened, so that a restart with a long log took very long. Now

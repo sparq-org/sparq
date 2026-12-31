@@ -318,6 +318,9 @@ re-export of the runtime-agnostic concurrency wrapper. No axum/tokio, no HTTP.
   `TimeTravelConfig`) — the SAME `fork → update → publish` + generation-pinning model
   `sparq-server` wraps behind its endpoint. A reader `ring.current()` pins an
   immutable snapshot; the writer publishes new generations without blocking readers.
+  `GraphApplier::dropping_unused_terms()` lets the writer drop terms that no triple uses any
+  more, which renumbers the others: only without an index that follows the term ids from one
+  generation to the next.
 - **Stability — API tier-1 (proposed-stable):** the proposed semver-stable embedding
   surface in the [API stability & deprecation policy](../../docs/api-stability.md), but
   **NOT yet frozen** — the formal freeze is the maintainer's to ratify on #1248 / #1346
@@ -2235,7 +2238,11 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   room for the whole store again: with less, or after another failure, the server logs a warning,
   keeps the logs and tries again after an hour. `0` leaves compaction to `/admin/compact`, and is
   the default on Windows, which doesn't let `DIR` be replaced while its files are served. This
-  does not replace `/admin/compact` for erasure: deleted values stay in the dictionary on disk.
+  does not replace `/admin/compact` for erasure: deleted values can stay in the dictionary on disk.
+- **Values that change all the time take no more and more memory.** A value that no triple has any
+  more stays in the dictionary at first. When such values are more than half of the dictionary, the
+  next fold of the changes in memory drops them, and the next compaction leaves them out of the new
+  base. A store that is served from its files (see below) keeps them until `/admin/compact`.
 - **A large store stays in its files.** Queries read a `--persist` store from its files, and the
   operating system keeps in memory what they need. New changes are held in memory. Every few
   thousand changes the server folds them into the indexes: for a store below

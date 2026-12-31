@@ -114,6 +114,9 @@ pub mod strdist;
 pub mod temporal;
 #[cfg(feature = "untrusted-rdf")]
 pub mod untrusted;
+mod unused_terms;
+#[cfg(test)]
+mod unused_terms_tests;
 
 use dict::{Dict, Id};
 use temporal::Temporal;
@@ -5861,23 +5864,20 @@ impl Graph {
     }
 
     /// (sq-x32t, epic sq-toze.33) ERASURE-GRADE VACUUM. Like [`compact`](Self::compact)
-    /// it physically rewrites a directory-backed store to contain only the current LIVE triples —
-    /// but it additionally PURGES THE DICTIONARY: it re-interns every live term into a FRESH
-    /// dictionary, so a term string (an IRI or a literal VALUE — e.g. personal data) that is no
-    /// longer referenced by any live triple after a `DELETE` / `DROP GRAPH` is physically gone
-    /// from the on-disk dictionary blob too, not just from the triple indexes.
+    /// it physically rewrites a directory-backed store to contain only the current LIVE triples,
+    /// but it also drops every term that no live triple uses. So the text of a term (an IRI or a
+    /// literal VALUE, e.g. personal data) that a `DELETE` / `DROP GRAPH` took the last triple of
+    /// is physically gone from the on-disk dictionary too, not just from the triple indexes.
     ///
-    /// Why this exists separately from `compact`: `compact` keeps the dictionary as-is (ids stay
-    /// stable, which makes the serving-path fold O(triples) with no re-interning); orphaned term
-    /// strings linger in the dict until a full reload. That is the right trade for the periodic
-    /// serving compaction, but NOT for erasure — a deleted literal's bytes would survive. `vacuum`
-    /// pays the O(terms) re-intern so erasure is complete down to the value bytes.
+    /// `compact` keeps the dictionary, so ids stay the same: right for the periodic compaction of
+    /// a server, but NOT for erasure, because a deleted literal's bytes survive it.
     ///
-    /// The live dataset (default graph + every named graph, recursively) is dumped to `[Term; 3]`
-    /// and re-interned into a brand-new [`Graph`] with an empty [`Dict`]; that fresh image is then
-    /// swapped in via the SAME rollback-safe `persist_swap` the compaction
-    /// uses (atomic, crash-safe, WAL-truncated). The live triple set is preserved EXACTLY
-    /// (round-trip). For an in-memory graph it just replaces the dictionary/store in place.
+    /// The terms that stay get new ids in the order of the old ones, in the default graph and in
+    /// every named graph. A store in a directory is replaced by the rewritten one through the
+    /// same rollback-safe `persist_swap` as in a compaction (atomic, crash-safe, WAL-truncated).
+    /// The live triple set is preserved EXACTLY. A graph in memory is rebuilt in place, and stays
+    /// as it is if there is nothing to drop; [`unused_terms`](Self::unused_terms) tells how much
+    /// there is.
     ///
     /// This scrubs the index and dictionary. The separate ship log can retain old
     /// frames, including deleted terms, until its segments expire. Vacuum also
@@ -5895,60 +5895,28 @@ impl Graph {
         self.wal.refuse_if_poisoned("a vacuum")?;
         #[cfg(feature = "mmap")]
         self.begin_durable_write()?;
-        // A vacuum re-interns the whole tree, so every slot is opened (and recovered) first.
+        // A vacuum rewrites the whole tree, so every slot is opened (and recovered) first.
         #[cfg(feature = "mmap")]
         self.open_all_named_mut().map_err(|e| e.to_string())?;
         #[cfg(feature = "mmap")]
         self.checkpoint_before_base_rewrite().map_err(|e| e.to_string())?;
-        // Re-intern the whole live dataset into a fresh graph with an EMPTY dictionary, so any
-        // term orphaned by a prior delete/drop is dropped (it is never re-interned).
-        let mut fresh = self.reintern_live()?;
         // Durable: the SAME publish-or-freeze half the compaction uses, writing `fresh`'s image
         // as the new base. The staging step runs while this graph still holds its log.
         #[cfg(feature = "mmap")]
         if self.wal.is_durable() {
+            let mut fresh = self.try_fork().map_err(|e| e.to_string())?;
+            fresh.vacuum_in_memory().map_err(|e| e.to_string())?;
             // `fresh`'s image becomes the new base through the crash-safe swap: `self` releases
             // its files in the directory before the renames, keeps its lock (the same `Arc`)
             // throughout, and adopts the graph re-opened from the new base with a fresh WAL, so
             // subsequent updates WAL-append to it (`publish_staged_base_or_freeze`).
-            self.publish_staged_base_or_freeze(|_, new_dir, role| fresh.save_unlocked(new_dir, role))
+            self.publish_staged_base_or_freeze(move |_, new_dir, role| fresh.save_unlocked(new_dir, role))
                 .map_err(|e| e.to_string())?;
             // What was erased is still in the replaced tree: wait until that is gone.
             tree.removal.wait();
             return Ok(());
         }
-        // Adopt the freshly re-interned image in place.
-        std::mem::swap(self, &mut fresh);
-        Ok(())
-    }
-
-    /// (sq-x32t) Builds a fresh in-memory [`Graph`] holding exactly this graph's LIVE
-    /// triples (default + named, recursively), re-interned into a brand-new [`Dict`] — so terms
-    /// orphaned by a delete/drop are absent from the result. Carries NO directory/WAL association
-    /// (the caller's swap gives the swapped-in graph its own).
-    fn reintern_live(&self) -> Result<Graph, String> {
-        // Dump the live default-graph triples as Terms (overlay already merged by `scan`).
-        let live: Vec<[Term; 3]> = {
-            let scan = self.store.scan(&[None, None, None]);
-            scan.rows
-                .iter()
-                .map(|r| {
-                    let spo = scan.to_spo(r);
-                    [self.dict.term(spo[0]), self.dict.term(spo[1]), self.dict.term(spo[2])]
-                })
-                .collect()
-        };
-        let mut fresh = Graph::from_parts(Dict::new(), Vec::new());
-        if !live.is_empty() {
-            fresh.apply_delta(&live, &[])?;
-        }
-        // Named graphs: re-intern each recursively and attach it as an IN-MEMORY sub-graph (no
-        // directory/WAL — the parent's `save` writes the whole `named/` sub-tree afresh).
-        for (name, sub) in &self.named {
-            let sub_fresh = sub.reintern_live()?;
-            fresh.push_named(name.clone(), sub_fresh);
-        }
-        Ok(fresh)
+        self.vacuum_in_memory().map_err(|e| e.to_string())
     }
 }
 

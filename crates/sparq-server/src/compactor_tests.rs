@@ -326,6 +326,62 @@ fn after_a_vacuum_the_new_files_are_served() {
     }
 }
 
+/// Five rows get new values all the time. The terms of the old ones go, but for a store that may
+/// be too large for memory.
+#[cfg(not(windows))]
+#[test]
+fn a_compaction_leaves_old_values_out() {
+    for (in_files, terms) in [(u64::MAX, 11..=22), (0, 36..=36)] {
+        let scratch = Scratch::new("old-values");
+        let dir = scratch.store();
+        let state = server_in_files(&dir, 1, in_files);
+        for n in 0..6 {
+            // Long enough for a quarter of the base.
+            let value = n.to_string().repeat(4_000);
+            let rows: Vec<_> = (0..5)
+                .map(|row| format!("<http://e/s{row}> <http://e/p> \"{row}-{value}\""))
+                .collect();
+            let update = format!(
+                "DELETE WHERE {{ ?s <http://e/p> ?o }}; INSERT DATA {{ {} }}",
+                rows.join(" . ")
+            );
+            state.apply_update(&update).unwrap();
+            until("an empty log", || {
+                size(&dir).is_some_and(|size| size.logs == 0)
+            });
+        }
+        let expected = values(&state);
+        assert_eq!(expected.len(), 5);
+        drop(state);
+        assert_eq!(values(&server(&dir, 0)), expected);
+        let stored = Graph::open(&dir).unwrap().stored_terms();
+        assert!(
+            terms.contains(&stored),
+            "{stored} terms, in files from {in_files} bytes"
+        );
+    }
+}
+
+/// The same for the data in memory, which is folded when an update changes this much.
+#[test]
+fn old_values_leave_the_memory() {
+    let state = AppState::new(Graph::new());
+    for n in 0..5 {
+        let rows: Vec<_> = (0..6_000)
+            .map(|row| format!("<http://e/s{row}> <http://e/p> \"{row}-{n}\""))
+            .collect();
+        let update = format!(
+            "DELETE WHERE {{ ?s <http://e/p> ?o }}; INSERT DATA {{ {} }}",
+            rows.join(" . ")
+        );
+        state.apply_update(&update).unwrap();
+    }
+    assert_eq!(values(&state).len(), 6_000);
+    // 6,000 subjects, the predicate, and the values of at most three updates.
+    let terms = state.current().snapshot().stored_terms();
+    assert!(terms <= 24_001, "{terms}");
+}
+
 /// Without compactions the changes could only stay in memory, so they are folded there.
 #[test]
 fn without_compactions_no_store_stays_in_its_files() {

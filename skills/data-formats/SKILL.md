@@ -1102,6 +1102,11 @@ Rules that follow:
   rewrites of the store fail. `StoreSize::of(dir)?` says how long the logs are (`logs`), the rest
   (`base`), and what a compaction needs on the volume (`needed()`, `free`);
   `WrittenCompaction::size()?` gives the same for the new base.
+- **Terms that no triple uses.** `compact` keeps every term, so that ids stay the same. Where
+  values change all the time, compare `graph.unused_terms()`, which reads every triple, with
+  `graph.stored_terms()`: `vacuum` drops the unused ones and gives the others new ids in the old
+  order. `compaction.without_unused_terms()?` before `write()?` does so for a store that takes
+  updates meanwhile, if more than half are unused. That needs memory for the whole store.
 - **A failed swap** (`compact`, `vacuum`, `restore_in_place`) leaves the directory old-or-new,
   never lost: it is recovered at once, under the graph's lock. Completed, the call succeeds and
   the graph is the new store; rolled back, the error is returned and the graph keeps logging to

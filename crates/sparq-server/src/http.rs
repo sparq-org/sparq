@@ -2396,7 +2396,7 @@ impl DurableStore {
         );
         self.refuse_restored_unserved()?;
         // (sq-x32t) Use the ERASURE-GRADE `vacuum`, not the serving-path `compact`:
-        // vacuum re-interns into a fresh dictionary so a term VALUE orphaned by a DELETE / DROP
+        // vacuum drops every term that no triple uses, so a VALUE orphaned by a DELETE / DROP
         // GRAPH (e.g. a personal-data literal) is physically purged from the on-disk dict blob,
         // not just from the triple indexes. `compact` keeps the dict for O(triples) folding,
         // which would leave the orphaned bytes on disk — not erasure-complete.
@@ -2407,7 +2407,7 @@ impl DurableStore {
 impl ServerApplier {
     fn new(config: Arc<ServerConfig>) -> Self {
         Self {
-            inner: GraphApplier::default(),
+            inner: GraphApplier::default().dropping_unused_terms(),
             config,
             durable: None,
             #[cfg(feature = "query-registry")]
@@ -2437,7 +2437,7 @@ impl ServerApplier {
     /// committed batch is re-applied to it WAL-durably in [`seal`] before publish.
     fn with_durable(config: Arc<ServerConfig>, graph: Graph) -> Self {
         Self {
-            inner: GraphApplier::default(),
+            inner: GraphApplier::default().dropping_unused_terms(),
             config,
             durable: Some(DurableStore::new(graph)),
             #[cfg(feature = "query-registry")]

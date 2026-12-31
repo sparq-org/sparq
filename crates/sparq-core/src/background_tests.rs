@@ -99,15 +99,23 @@ fn random_updates_during_compactions_are_kept() {
     let tmp = TempDir::new();
     let dir = tmp.0.join("store");
     let mut graph = store(&dir);
-    for round in 0..30 {
+    let mut renumbered = 0;
+    for round in 0..30u8 {
+        // Each round has values of its own, and those of the round before last go.
+        let first = |round: u8| round * 6;
+        let old = first(round.saturating_sub(2));
+        let gone: Vec<_> = (0..=5)
+            .flat_map(|g| (old..first(round.saturating_sub(1))).map(move |v| delete(g, v)))
+            .collect();
+        commit(&mut graph, &gone);
         let mut change = |graph: &mut Graph| {
             for _ in 0..random(4) {
                 let ops: Vec<_> = (0..=random(6))
                     .map(|_| match (random(9), random(5), random(6)) {
                         (0, g, _) => TxnOp::Drop(name(g + 1)),
                         (1, g, _) => TxnOp::Create(name(g + 1)),
-                        (2..=4, g, value) => delete(g, value),
-                        (_, g, value) => insert(g, value),
+                        (2..=4, g, value) => delete(g, first(round) + value),
+                        (_, g, value) => insert(g, first(round) + value),
                     })
                     .collect();
                 commit(graph, &ops);
@@ -117,8 +125,13 @@ fn random_updates_during_compactions_are_kept() {
         let started = graph.begin_compaction().unwrap();
         change(&mut graph);
         let expected = state(&graph);
-        if let Some(compaction) = started {
+        if let Some(mut compaction) = started {
+            if round % 2 == 0 {
+                compaction = compaction.without_unused_terms().unwrap();
+            }
+            let terms = graph.stored_terms();
             graph.finish_compaction(compaction.write().unwrap()).unwrap();
+            renumbered += u8::from(graph.stored_terms() < terms);
         }
         assert_eq!(state(&graph), expected, "round {round}");
         if round % 3 == 0 {
@@ -127,6 +140,72 @@ fn random_updates_during_compactions_are_kept() {
             assert_eq!(state(&graph), expected, "round {round}, opened again");
         }
     }
+    assert!(renumbered > 5, "{renumbered}");
+}
+
+/// The dictionary of a store whose values change grows with every value, also over compactions,
+/// until one leaves out what no triple uses.
+#[test]
+fn a_compaction_can_leave_unused_terms_out() {
+    let tmp = TempDir::new();
+    let dir = tmp.0.join("store");
+    let mut graph = store(&dir);
+    graph.open_all_named_mut().unwrap(); // to count their terms
+    let compacted = |graph: &mut Graph, meanwhile: &dyn Fn(&mut Graph)| {
+        let compaction = graph
+            .begin_compaction()
+            .unwrap()
+            .unwrap()
+            .without_unused_terms()
+            .unwrap();
+        meanwhile(graph);
+        let expected = state(graph);
+        graph
+            .finish_compaction(compaction.write().unwrap())
+            .unwrap();
+        assert_eq!(state(graph), expected);
+    };
+    // Each graph has its triples, and two terms that all of them share.
+    let terms = |graph: &Graph| (graph.stored_terms(), graph.unused_terms());
+    assert_eq!(terms(&graph), (5 + 5 + 5 + 3, 0));
+    for value in 3..20 {
+        commit(
+            &mut graph,
+            &[
+                insert(0, value),
+                delete(0, value - 1),
+                insert(1, value),
+                delete(1, value - 1),
+            ],
+        );
+        if value == 4 {
+            // Less than half of the terms are unused: they stay, and so do the ids.
+            compacted(&mut graph, &|_| ());
+            assert_eq!(terms(&graph), (7 + 7 + 5 + 3, 4));
+        }
+    }
+    assert_eq!(terms(&graph), (22 + 22 + 5 + 3, 34));
+    let other = |graph: &mut Graph| {
+        // A value comes back, one that is kept goes, and a graph is made anew.
+        commit(
+            graph,
+            &[
+                insert(0, 3),
+                delete(0, 0),
+                TxnOp::Drop(name(1)),
+                insert(1, 7),
+                insert(2, 30),
+            ],
+        );
+    };
+    compacted(&mut graph, &other);
+    // All were left out. The log then brought 3, 7 and 30, and took the last use of four others.
+    assert_eq!(terms(&graph), (6 + 6 + 6 + 3, 4));
+    let expected = state(&graph);
+    drop(graph);
+    let graph = Graph::open(&dir).unwrap();
+    assert_eq!(state(&graph), expected); // This opens the named graphs.
+    assert_eq!(terms(&graph), (21, 4));
 }
 
 /// The process dies at each step in turn, and the power fails with it: what was not synced of a

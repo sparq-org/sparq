@@ -12,6 +12,8 @@ use super::*;
 pub struct Compaction {
     staging: Staging,
     image: Graph,
+    /// What to write in place of `image`, which [`Graph::finish_compaction`] compares with.
+    renumbered: Option<Graph>,
 }
 
 /// What a store in a directory takes up, to decide when to compact it.
@@ -74,15 +76,37 @@ pub struct WrittenCompaction {
 }
 
 impl Compaction {
+    /// Leaves the terms that no triple uses any more out of the new base, if they are most of
+    /// the terms. The new dictionary and indexes are then built in memory first.
+    ///
+    /// This keeps a store small whose values change all the time. It is no promise that a
+    /// deleted value is gone: that is [`Graph::vacuum`].
+    ///
+    /// # Errors
+    /// A named graph cannot be read. The store is as it was.
+    pub fn without_unused_terms(mut self) -> std::io::Result<Self> {
+        if self.image.unused_terms() > self.image.stored_terms() / 2 {
+            let mut renumbered = self.image.try_fork()?;
+            renumbered.vacuum_in_memory()?;
+            self.renumbered = Some(renumbered);
+        }
+        Ok(self)
+    }
+
     /// Writes the new base beside the store. This takes as long as [`Graph::compact`], and the
     /// store can be read and changed meanwhile.
     ///
     /// # Errors
     /// The base cannot be written. The store is as it was.
     pub fn write(self) -> std::io::Result<WrittenCompaction> {
-        let Self { staging, image } = self;
+        let Self {
+            staging,
+            image,
+            renumbered,
+        } = self;
+        let written = renumbered.as_ref().unwrap_or(&image);
         let base = staging
-            .write(|dir, role| image.save_image(dir, role, ImageLayout::Compact))
+            .write(|dir, role| written.save_image(dir, role, ImageLayout::Compact))
             .map_err(std::io::Error::from)?;
         Ok(WrittenCompaction { base, image })
     }
@@ -137,7 +161,11 @@ impl Graph {
         }
         let image = self.try_fork()?;
         let staging = prepare_staging(&dir, self.lock.as_deref())?;
-        Ok(Some(Compaction { staging, image }))
+        Ok(Some(Compaction {
+            staging,
+            image,
+            renumbered: None,
+        }))
     }
 
     /// Puts the new base in place that [`Compaction::write`] wrote. What changed in the store
