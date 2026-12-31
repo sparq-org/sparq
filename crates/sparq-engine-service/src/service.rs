@@ -97,6 +97,10 @@
 
 use oxrdf::{BlankNode, Literal, NamedNode, NamedOrBlankNode, Term, Triple, Variable};
 
+#[cfg(all(feature = "service", not(target_arch = "wasm32")))]
+#[path = "cut.rs"]
+mod cut;
+
 /// Shorthand for the streaming row-sink contract (bead sq-my8wd.4): called once per
 /// parsed solution row, positionally projected over the result's variables (`None` =
 /// unbound). Returning `Err` ABORTS the parse and the error string is propagated to
@@ -412,6 +416,10 @@ pub fn with_service_bound_join_block_size<R>(n: usize, f: impl FnOnce() -> R) ->
 /// honest `429`/`403`-style status) rather than a server fault, and it is deliberately
 /// generic (it names no endpoint) so it is safe to surface to the client.
 pub const SERVICE_REMOTE_CAP_MARKER: &str = "SERVICE remote-request cap exceeded";
+
+/// Part of the error for an answer that the endpoint cut off at its limit of solutions. The same
+/// request for fewer bindings can still get a whole answer, so a bound join asks again.
+pub const SERVICE_CUT_MARKER: &str = "cut the answer off at its limit";
 
 /// The per-query SERVICE remote-request cap in force for the current scope, or `None`
 /// when no cap is active (the default). (sq-b93pv)
@@ -2112,6 +2120,8 @@ impl HttpTransport {
             })?;
             let status = response.status().as_u16();
             if !response.status().is_redirection() {
+                let header = |name| response.headers().get(name)?.to_str().ok();
+                cut::check(&target, query, status, header)?;
                 return Ok(response);
             }
             target = response
@@ -4647,6 +4657,28 @@ mod tests {
                 "HTTP/1.1 {status} X\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
+        }
+
+        #[test]
+        fn an_answer_that_is_cut_off_fails() {
+            let many = "SELECT * { ?s ?p ?o }";
+            let few = "SELECT * { ?s ?p ?o } LIMIT 5";
+            for (header, query, error) in [
+                ("X-SPARQL-MaxRows: 5\r\n", many, Some(SERVICE_CUT_MARKER)),
+                ("X-SPARQL-MaxRows: 5\r\n", few, None),
+                ("X-SQL-State: S1TAT\r\n", few, Some("ran out of time")),
+                ("", many, None),
+            ] {
+                let (port, served) = serve(vec![answer(200, header)]);
+                let fetched = with_service_egress_allow([format!("127.0.0.1:{port}")], || {
+                    HttpTransport::with_budget(None).fetch(&format!("http://127.0.0.1:{port}/"), query)
+                });
+                match error {
+                    None => assert!(fetched.unwrap().contains("bindings"), "{header}"),
+                    Some(error) => assert!(fetched.unwrap_err().contains(error), "{header}"),
+                }
+                served.join().unwrap();
+            }
         }
 
         #[test]

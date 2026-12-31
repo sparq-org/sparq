@@ -3615,7 +3615,8 @@ pub(super) fn bound_join_to_endpoint(
     let vocab_mark = local.savepoint();
     let byte_mark = budget::byte_savepoint();
 
-    for chunk in tuples.chunks(block) {
+    let mut blocks: Vec<_> = tuples.chunks(block).rev().collect();
+    while let Some(chunk) = blocks.pop() {
         let first = acc_rows.len();
         let values = sparq_engine_service::service::render_values_block(&join_vars, chunk);
         // Inject the VALUES inside the SELECT * group, alongside the inner pattern, so
@@ -3653,6 +3654,11 @@ pub(super) fn bound_join_to_endpoint(
                 }
                 Some(_) => {}
             },
+            // Too many solutions for the endpoint. It said so ahead of the first one.
+            Err(e) if chunk.len() > 1 && e.contains(sparq_engine_service::service::SERVICE_CUT_MARKER) => {
+                let (first, second) = chunk.split_at(chunk.len() / 2);
+                blocks.extend([second, first]);
+            }
             // SILENT: a failed block means the SERVICE as a whole must behave EXACTLY
             // as the verbatim single-request SILENT path — which yields the JOIN
             // IDENTITY (a single empty solution) so the surrounding bindings are KEPT

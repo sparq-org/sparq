@@ -278,6 +278,55 @@ fn bound_join_block_boundary_unions_all_blocks() {
     assert_eq!(seen.borrow().len(), 3, "block size 1 over 3 subjects => 3 requests");
 }
 
+/// An endpoint that returns at most `most` solutions.
+struct Limited {
+    endpoint: RemoteGraph,
+    most: usize,
+}
+impl Transport for Limited {
+    fn fetch(&self, e: &str, q: &str) -> Result<String, String> {
+        let answer = self.endpoint.fetch(e, q)?;
+        if crate::query(&self.endpoint.remote, q)?.rows.len() < self.most {
+            return Ok(answer);
+        }
+        Err(sparq_engine_service::service::SERVICE_CUT_MARKER.into())
+    }
+}
+
+/// A block of bindings with too many solutions is sent again in halves, down to one binding.
+#[test]
+fn a_cut_answer_is_asked_for_in_halves() {
+    let mut names = String::from("@prefix ex: <http://ex/> .\n");
+    for (person, count) in [("alice", 3), ("bob", 1), ("carol", 2)] {
+        (0..count).for_each(|n| names += &format!("ex:{person} ex:name \"{person} {n}\" .\n"));
+    }
+    let ask = |most, silent| {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let remote = Graph::load_str(&names, "turtle").unwrap();
+        let endpoint = RemoteGraph { remote, seen: Rc::clone(&seen) };
+        let _g = service_transport::install(Box::new(Limited { endpoint, most }));
+        let q = format!(
+            "PREFIX ex: <http://ex/> SELECT ?s ?name WHERE \
+             {{ ?s a ex:Person . SERVICE {silent} <http://r/> {{ ?s ex:name ?name }} }}"
+        );
+        let res = eval_select(&three_persons(), &pattern(&q));
+        let requests = seen.borrow().len();
+        (res.map(|res| canon(&res)), requests)
+    };
+    let (whole, requests) = ask(100, "");
+    let whole = whole.unwrap();
+    assert_eq!((whole.len(), requests), (6, 1));
+    // All three, the first person, then the other two.
+    assert_eq!(ask(4, ""), (Ok(whole), 3));
+    let (res, _) = ask(3, "");
+    assert!(res.unwrap_err().contains(sparq_engine_service::service::SERVICE_CUT_MARKER));
+    // Nothing of the halves that came before stays.
+    let (rows, _) = ask(2, "SILENT");
+    let rows = rows.unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row[1].is_none()));
+}
+
 /// Answers each request with the next of its documents.
 struct InTurn(RefCell<std::vec::IntoIter<String>>);
 impl Transport for InTurn {

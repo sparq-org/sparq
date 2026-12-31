@@ -39,6 +39,9 @@ let _ = out;
   spargebra `Display`), POSTs it to the remote endpoint, and streams the parsed rows back
   into the surrounding query. A redirect repeats the POST at the new address, which the egress
   policy checks too. `SILENT` yields the join identity on any failure.
+- **No silent parts** — Virtuoso reports a success also for an answer that it cut off at its limit
+  of solutions or at a timeout. Its headers are read, and such an answer is an error unless the
+  query itself asks for no more.
 - **Streaming result parse** — SPARQL-Results-**JSON** (`serde` `DeserializeSeed`, one
   binding at a time — never a whole-document DOM) and SPARQL-Results-**XML** (`quick-xml`,
   event-driven), content-sniffed by the first byte. Bounded by a body-byte cap so an

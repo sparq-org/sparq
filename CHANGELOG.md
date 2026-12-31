@@ -270,6 +270,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-engine-service:** a redirect no longer loses the query: it is sent again to the new address,
   which passes the same egress filter.
 
+- **sparq-engine:** `SERVICE` no longer computes with a part of an answer. Virtuoso, for example at
+  DBpedia, cuts an answer off at a limit of solutions or at a timeout and reports a success. That is
+  an error now, which names the limit. A join asks again with fewer bindings first. A pattern with a
+  `LIMIT` of its own up to that of the endpoint works as before.
+
 - **sparq-lws-core:** on the Solid surface, `DELETE` removes the access rules of a document or
   container together with it, so they no longer apply to a resource created later at the same
   name. With trash enabled they are kept, inactive, and come back with a restore. Rules left by

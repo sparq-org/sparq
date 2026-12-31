@@ -1062,6 +1062,12 @@ SPARQL Update `USING` identity behavior.
   solution under test, also for `FILTER`, `OPTIONAL` and `?ep`; that is one request per solution. An
   HTTP redirect repeats the request with its query at the new address, which passes the same egress
   filter.
+- **`SERVICE` and endpoints with a limit** — Virtuoso (DBpedia and many others) returns at most a
+  fixed number of solutions and reports a success; only its headers tell. sparq gives an error that
+  names the limit instead of computing with a part. A bound join first asks again with fewer bindings
+  per request. To take a part on purpose, write the limit into the pattern:
+  `SERVICE <…> { SELECT * { … } LIMIT 10000 }`. An answer that Virtuoso ended at a timeout is an
+  error too. Under `SILENT` both count as a failure of the endpoint.
 - **Per-query `SERVICE ?ep` remote-request cap** (`sq-b93pv`) — a `SERVICE ?ep` whose endpoint
   variable binds to **many distinct endpoint IRIs** fans out into one remote dispatch per distinct
   endpoint, so a hostile / high-cardinality `?ep` can amplify one client query into a burst of
