@@ -1,0 +1,14 @@
+{
+ "pr": 8314,
+ "sha": "2e38cd1bbb33b539fedc4e0f4a8886659810fb6c",
+ "title": "perf(core): read RDF/XML straight into the dictionary, in parts",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGC1w4MnhD8pu33AoSaq7Mke",
+ "joined": "2026-12-31T03:38:52.932924+00:00",
+ "hold_from": "2026-12-31T03:38:52.932924+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
