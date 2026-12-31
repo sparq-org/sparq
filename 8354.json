@@ -1,0 +1,14 @@
+{
+ "pr": 8354,
+ "sha": "66712a02480af071d36ecbe6220633f02fda3825",
+ "title": "fix(gui): importing by address resolves short IRIs and asks for RDF",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
+ "joined": "2026-12-31T04:21:30.518187+00:00",
+ "hold_from": "2026-12-31T04:21:30.518187+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
