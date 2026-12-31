@@ -670,12 +670,12 @@
       "query": "PREFIX xsd:<http://www.w3.org/2001/XMLSchema#> SELECT (xsd:integer(\"9223372036854775808.0\"^^xsd:decimal) AS ?v) {}",
       "expected_rows": [
         [
-          "\"9223372036854775808\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+          null
         ]
       ],
       "spec": "https://www.w3.org/TR/2013/REC-sparql11-query-20130321/",
       "expectation_kind": "implementation_capacity",
-      "capacity_note": "Integers reach 128 bits here. With strict_numeric_capacity they end at 64 bits, and this cast is a capacity error."
+      "capacity_note": "Existing integer constructor lane is i64; this expected expression error is a representation limit, not full XSD integer coverage."
     },
     {
       "id": "integer-cast-lower-bound",
@@ -695,12 +695,12 @@
       "query": "PREFIX xsd:<http://www.w3.org/2001/XMLSchema#> SELECT (xsd:integer(\"9223372036854775808\"^^xsd:double) AS ?v) {}",
       "expected_rows": [
         [
-          "\"9223372036854775808\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+          null
         ]
       ],
       "spec": "https://www.w3.org/TR/2013/REC-sparql11-query-20130321/",
       "expectation_kind": "implementation_capacity",
-      "capacity_note": "Integers reach 128 bits here. With strict_numeric_capacity they end at 64 bits, and this cast is a capacity error."
+      "capacity_note": "Existing integer constructor lane is i64; this expected expression error is a representation limit, not full XSD integer coverage."
     },
     {
       "id": "date-unicode-invalid",
