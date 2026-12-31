@@ -8,6 +8,7 @@ The guest compiler is a separate step. Install its exported pin with --pin.
 from __future__ import annotations
 
 import argparse
+import difflib
 import re
 import subprocess
 import sys
@@ -124,6 +125,74 @@ def package_plan(text, previous, version, names, changed):
     }
 
 
+def section(text, version):
+    """The span of one released version's body, or None."""
+    head = re.search(rf"^## \[{re.escape(version)}\].*\n", text, re.MULTILINE)
+    if not head:
+        return None
+    end = re.search(r"^(?:## \[|\[Unreleased\]:)", text[head.end() :], re.MULTILINE)
+    return head.end(), head.end() + end.start() if end else len(text)
+
+
+def entries(lines):
+    """(subheading, text, first line, end) for each subheading, bullet and paragraph."""
+    found, heading, after_blank = [], "", True
+    for at, line in enumerate(lines):
+        if not line.strip():
+            after_blank = True
+            continue
+        if line.startswith("### "):
+            heading = line
+            found.append((heading, "", at, at + 1))
+        elif line.startswith("- ") or not found or not found[-1][1] or (after_blank and not line[0].isspace()):
+            found.append((heading, line, at, at + 1))
+        else:
+            first = found[-1][2]
+            found[-1] = (heading, "\n".join(lines[first : at + 1]), first, at + 1)
+        after_blank = False
+    return found
+
+
+def reclaim_late_entries(text, tagged, released):
+    """Move entries that landed under a version after its tag back to Unreleased.
+
+    A pull request opened before a release adds its entry next to lines that the version
+    commit has since put under the new version, and Git merges that without a conflict.
+    Only new entries move. A corrected entry stays where it is.
+    """
+    now, then = section(text, released), section(tagged, released)
+    if not now or not then:
+        return text
+    lines = text[slice(*now)].splitlines()
+    old, new = entries(tagged[slice(*then)].splitlines()), entries(lines)
+    late = []
+    matcher = difflib.SequenceMatcher(None, [e[:2] for e in old], [e[:2] for e in new], autojunk=False)
+    for op, a, b, c, d in matcher.get_opcodes():
+        if op in ("insert", "replace") and d - c > b - a:
+            before = [e[1] for e in old[a:b]]
+            late += [e for e in new[c:d] if not (e[1] and difflib.get_close_matches(e[1], before, 1))]
+    moved = [(heading, entry) for heading, entry, _, _ in late if entry]
+    if not moved:
+        return text
+    dropped = {at for _, _, first, end in late for at in range(first, end)}
+    body = "\n".join(line for at, line in enumerate(lines) if at not in dropped).strip("\n")
+    body = re.sub(r"\n{3,}", "\n\n", body)
+    text = f"{text[: now[0]]}\n{body}\n\n{text[now[1] :]}"
+
+    start, stop = section(text, "Unreleased")
+    pending = text[start:stop].strip("\n")
+    for heading, entry in moved:
+        if heading and heading not in pending.splitlines():
+            pending = f"{pending}\n\n{heading}\n\n{entry}".lstrip("\n")
+            continue
+        at = re.search(rf"^{re.escape(heading)}\n", pending, re.MULTILINE).end() if heading else 0
+        following = re.search(r"^### ", pending[at:], re.MULTILINE)
+        cut = at + following.start() if following else len(pending)
+        rest = f"\n\n{pending[cut:]}" if following else ""
+        pending = f"{pending[:cut].rstrip()}\n\n{entry}".lstrip("\n") + rest
+    return f"{text[:start]}\n{pending}\n\n{text[stop:]}"
+
+
 def changelog(text, previous, version, day, changes, packages=None):
     heading = "## [Unreleased]\n"
     if text.count(heading) != 1 or f"## [{version}]" in text:
@@ -193,6 +262,7 @@ def prepare(repo: Path, commit="HEAD", version=None, day=None) -> Plan:
             changes = candidates or [Change("change", "", "Rebuild with unknown inputs", "", False, False)]
         target = next_version(inputs.version, changes, version)
         text = (root / "CHANGELOG.md").read_text()
+        text = reclaim_late_entries(text, git(repo, "show", f"{tag}:CHANGELOG.md"), tag[1:])
         packages = package_plan(text, tag, target, products, changed)
         edited = files.edits(root, inputs, target, packages)
         edited["CHANGELOG.md"] = changelog(text, tag, target, day, changes, packages).encode()

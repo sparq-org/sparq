@@ -110,6 +110,8 @@ notes give the usable image tag.
 
 The committed changelog records the offline package plan and links to the
 release. The registry decisions and reasons appear in the workflow summaries.
+Entries that a pull request adds under a version after its tag move to the next
+version when that one is prepared.
 The package changelog in the GitHub Release records the verified published and
 retained versions, including corrections from a partial retry. That is the
 installation reference if a registry missed an earlier publication. The tagged
