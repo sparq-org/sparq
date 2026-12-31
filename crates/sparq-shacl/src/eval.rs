@@ -302,6 +302,13 @@ pub(crate) fn conditions_met(
         || Validator::new(data, shapes, severity).meets_conditions(conditions, focus, None)
 }
 
+/// Whether `output`, the nodes of a `sh:deactivated` expression, is `true` alone.
+pub(crate) fn is_deactivating(output: &[Term]) -> bool {
+    matches!(output, [Term::Literal(l)]
+        if l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean"
+            && matches!(l.value(), "true" | "1"))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Conformance {
     Conforms,
@@ -1566,11 +1573,9 @@ impl<'a> Validator<'a> {
         self.shapes.computed[idx].eval(&self.data, self.shapes, focus, self.severity)
     }
 
-    /// Whether the expression at `idx` has `true` as its only output node.
+    /// Whether the `sh:deactivated` expression at `idx` is true for `focus`.
     fn is_true_for(&self, idx: usize, focus: &Term) -> bool {
-        matches!(self.computed(idx, focus).as_slice(), [Term::Literal(l)]
-            if l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean"
-                && matches!(l.value(), "true" | "1"))
+        is_deactivating(&self.computed(idx, focus))
     }
 
     /// Whether the annotation of a constraint deactivates it for `focus`.

@@ -351,6 +351,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `shnex:nodesMatching` finds literals too. `shnex:if` takes only the term `true` for true. An
   expression with two functions, such as `shnex:orderBy` with `shnex:limit`, or with a `limit`,
   `offset` or `desc` of the wrong type is refused; before, a part of it was ignored.
+- **sparq-shacl:** SHACL 1.2 rules (`rules12`, `sh:entailment`) take every node expression in
+  `sh:subject`, `sh:predicate` and `sh:object` and in the derived values that a rule expects.
+  Before, rules with one of most kinds, such as `shnex:sum` or a filter shape, were refused. In a
+  rule without a shape, an expression that needs a focus node is a failure, as the draft says. A
+  shape that `sh:deactivated [ … ]` switches off for a node gives that node no rules and no
+  derived values. Annotations of derived triples are dropped with them. A template can be a
+  subclass of `sh:SPARQLRule`.
 - **sparq-server, sparq-cli:** XML and TSV results keep the base direction of a literal
   (`its:dir` and `@en--rtl`). They dropped it.
 

@@ -155,7 +155,7 @@ fn expression_failure_is_not_an_empty_success() {
     let s=graph("ex:S sh:targetNode ex:a ; sh:rule [a sh:TripleRule ; sh:predicate ex:p ; sh:object [shnex:count [shnex:pathValues ex:q ; shnex:focusNode (ex:a ex:b)]]] .");
     let error = rules12::apply_rules(&graph(""), &s, None).unwrap_err();
     assert!(
-        error.contains("Path expression requires one focus node"),
+        error.contains("Path focus must have at most one node"),
         "{error}"
     );
 }
@@ -613,9 +613,11 @@ fn nested_property_values_are_the_derived_focus_nodes() {
 }
 
 #[test]
-fn empty_focus_and_expression_errors_follow_the_pinned_draft() {
-    assert!(run("", "ex:R a sh:TripleRule ; sh:subject [shnex:pathValues ex:p] ; sh:predicate ex:q ; sh:object ex:b .").is_empty());
+fn missing_focus_and_expression_errors_follow_the_draft() {
     for object in [
+        "[shnex:pathValues ex:p]",
+        "[shnex:var 'focusNode']",
+        "[shnex:count sh:this]",
         "[shnex:instancesOf 42]",
         "[<http://www.w3.org/ns/sparql#multiply> ( [] (1 2) )]",
         "[<http://www.w3.org/ns/sparql#multiply> ( 'bad' 2 )]",

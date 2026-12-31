@@ -53,6 +53,9 @@ pub(crate) enum NodeExpr {
 /// `focusNode` always denotes the current focus. An absent name has no output.
 pub type Scope = FxHashMap<String, Vec<Term>>;
 
+/// Why an expression that uses the focus node fails where there is none.
+pub(super) const NO_FOCUS: &str = "The expression needs a focus node";
+
 /// Internal scope retains RDF argument keys separately from string variable names.
 #[derive(Default)]
 pub(super) struct EvalScope {
@@ -123,7 +126,7 @@ impl NodeExpr {
             graph,
             view,
             model,
-            focus,
+            Some(focus),
             &EvalScope {
                 variables: scope.clone(),
                 ..Default::default()
@@ -138,12 +141,26 @@ impl NodeExpr {
         }
     }
 
+    /// The output nodes, or why the evaluation failed. A global rule has no focus node.
+    #[cfg(feature = "shacl-af")]
+    pub(crate) fn output(
+        &self,
+        view: &GraphView,
+        model: &ShapesModel,
+        focus: Option<&Term>,
+        severity: SeverityPolicy,
+    ) -> Result<Vec<Term>, String> {
+        let scope = EvalScope::default();
+        self.try_eval(view.graph(), view, model, focus, &scope, severity)
+    }
+
+    /// Without a `focus`, an expression that uses it is a failure.
     pub(super) fn try_eval(
         &self,
         graph: &Graph,
         view: &GraphView,
         model: &ShapesModel,
-        focus: &Term,
+        focus: Option<&Term>,
         scope: &EvalScope,
         severity: SeverityPolicy,
     ) -> Result<Vec<Term>, String> {
@@ -159,7 +176,7 @@ impl NodeExpr {
         DEPTH.with(|d| d.set(d.get() + 1));
         let _guard = Guard;
         Ok(match self {
-            Self::This => vec![focus.clone()],
+            Self::This => vec![focus.ok_or(NO_FOCUS)?.clone()],
             Self::Constant(t) => vec![t.clone()],
             Self::Path {
                 nodes,
@@ -248,7 +265,8 @@ pub(crate) fn eval_function_body(
             })
             .collect(),
     };
-    expr.try_eval(data, &GraphView::new(data), model, focus, &scope, severity)
+    let view = GraphView::new(data);
+    expr.try_eval(data, &view, model, Some(focus), &scope, severity)
 }
 
 /// Parses a shared node expression value (see [`NodeExpr`]).
@@ -502,7 +520,7 @@ impl<'a> NodeExpressions<'a> {
         let evaluate = || {
             crate::functions::with_validation(data, self.shapes, severity, || {
                 let view = GraphView::new(data);
-                parsed.try_eval(data, &view, &self.model, focus, &scope, severity)
+                parsed.try_eval(data, &view, &self.model, Some(focus), &scope, severity)
             })
             .0
         };

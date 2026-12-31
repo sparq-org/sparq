@@ -503,7 +503,7 @@ impl Func {
         graph: &sparq_core::Graph,
         view: &GraphView,
         model: &ShapesModel,
-        focus: &Term,
+        focus: Option<&Term>,
         scope: &EvalScope,
         severity: SeverityPolicy,
     ) -> Result<Vec<Term>, String> {
@@ -549,7 +549,7 @@ impl Func {
         graph: &sparq_core::Graph,
         view: &GraphView,
         model: &ShapesModel,
-        focus: &Term,
+        focus: Option<&Term>,
         scope: &EvalScope,
         severity: SeverityPolicy,
     ) -> Result<Vec<Term>, String> {
@@ -602,7 +602,7 @@ impl Func {
             Op::FlatMap { nodes, body } => {
                 let mut out = Vec::new();
                 for n in eval(nodes)? {
-                    out.extend(body.try_eval(graph, view, model, &n, scope, severity)?);
+                    out.extend(body.try_eval(graph, view, model, Some(&n), scope, severity)?);
                 }
                 out
             }
@@ -617,7 +617,7 @@ impl Func {
                 let mut keyed = Vec::new();
                 for n in eval(nodes)? {
                     let k = key
-                        .try_eval(graph, view, model, &n, scope, severity)?
+                        .try_eval(graph, view, model, Some(&n), scope, severity)?
                         .into_iter()
                         .next();
                     keyed.push((n, k));
@@ -634,7 +634,7 @@ impl Func {
             }
             Op::Var(name) => {
                 if name == "focusNode" {
-                    vec![focus.clone()]
+                    vec![focus.ok_or(super::NO_FOCUS)?.clone()]
                 } else {
                     scope.variables.get(name).cloned().unwrap_or_default()
                 }
@@ -707,8 +707,10 @@ impl Func {
                 )?)]
             }
             Op::Select(query) => {
-                let mut names = vec!["this".to_string()];
-                let mut owned = vec![("this".to_string(), focus.clone())];
+                // Without a focus node, `?this` is a variable like any other.
+                let this = |focus: &Term| ("this".to_string(), focus.clone());
+                let mut owned: Vec<_> = focus.map(this).into_iter().collect();
+                let mut names: Vec<_> = owned.iter().map(|(name, _)| name.clone()).collect();
                 for (name, values) in &scope.variables {
                     if name == "this" || oxrdf::Variable::new(name).is_err() {
                         return Err("Invalid scope variable".into());
